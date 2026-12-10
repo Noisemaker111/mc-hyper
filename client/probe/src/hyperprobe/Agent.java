@@ -185,6 +185,21 @@ public final class Agent {
         }
     }
 
+    static final Map<String, Integer> apiIds = new HashMap<>();
+
+    static synchronized int apiId(String name) {
+        Integer id = apiIds.get(name);
+        if (id == null) {
+            if (apiIds.size() >= hyperprobe.boot.Bridge.api.length) {
+                return -1;
+            }
+            id = apiIds.size();
+            apiIds.put(name, id);
+            hyperprobe.boot.Bridge.apiNames[id] = name;
+        }
+        return id;
+    }
+
     static boolean callsJni(MethodNode m) {
         for (AbstractInsnNode in = m.instructions.getFirst(); in != null; in = in.getNext()) {
             if (in instanceof MethodInsnNode && ((MethodInsnNode) in).owner.equals("org/lwjgl/system/JNI")) {
@@ -214,6 +229,11 @@ public final class Agent {
                 pre.add(new MethodInsnNode(Opcodes.INVOKESTATIC, BRIDGE, "call", "()V", false));
             }
             if (hook != null) {
+                int id = apiId(normalize(m.name));
+                if (id >= 0) {
+                    pre.add(new LdcInsnNode(id));
+                    pre.add(new MethodInsnNode(Opcodes.INVOKESTATIC, BRIDGE, "api", "(I)V", false));
+                }
                 if (hook[0] > 100) {
                     pre.add(new LdcInsnNode(hook[0] - 100));
                     pre.add(argLong(params, hook[1]));

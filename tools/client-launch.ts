@@ -36,7 +36,7 @@ export function scoped(o: { cmd: string[]; cwd: string; env: Record<string, stri
       "-p", `CPUQuota=${o.cores * 100}%`, "-p", `MemoryMax=${o.memGB}G`, "-p", "MemorySwapMax=0", ...o.cmd];
   }
   const proc = Bun.spawn(cmd, {
-    cwd: o.cwd, env, stdin: o.stdin ?? "ignore",
+    cwd: o.cwd, env, stdin: o.stdin ?? "ignore", windowsHide: true,
     stdout: o.stdoutFile ? Bun.file(o.stdoutFile) : "pipe", stderr: o.stdoutFile ? Bun.file(o.stdoutFile + ".err") : "inherit",
   });
   let stopped = false;
@@ -129,6 +129,7 @@ export function launchHidden(cmd: string[], cwd: string, desktopName: string): {
 
 /** NVIDIA GPU utilisation and memory (null without nvidia-smi). Used to wait while someone else (Jon playing) uses the GPU. */
 export function gpuStatus(): { util: number; usedMB: number; name: string } | null {
+  if (!Bun.which("nvidia-smi")) return null;
   const r = Bun.spawnSync(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,name", "--format=csv,noheader,nounits"], { stderr: "ignore" });
   if (r.exitCode !== 0) return null;
   const [util, used, ...name] = r.stdout.toString().trim().split("\n")[0].split(",").map((s) => s.trim());

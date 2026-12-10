@@ -1,7 +1,8 @@
 // Client benchmark: real Minecraft clients (vanilla GL/Vulkan, Sodium, Sodium+Nvidium) on a seeded world and fixed camera path, per-frame JSONL + screenshot parity.
 //
 //   bun tools/client-bench.ts run [--version 26.3] [--configs a,b] [--repeats 2] [--size 1280x720] [--rd 8] [--hold 20] [--seed 4242]
-//                                 [--cores 3] [--mem 6] [--tag mesa] [--shots xvfb|gl|none]
+//                                 [--cores 3] [--mem 6] [--tag mesa] [--shots xvfb|gl|none] [--jfr]
+//                                 --jfr: JFR profile of the camera path per run -> results/client/<run>/profile/ (driver/game/mod split)
 //   bun tools/client-bench.ts report [runId]     per-segment table of a run under results/client/
 //   bun tools/client-bench.ts parity [runId]     screenshot diffs against vanilla-gl and vanilla-vs-vanilla noise
 //
@@ -15,6 +16,7 @@ import { gzipSync } from "node:zlib";
 import { buildProbe, fetchClient, fetchFabric, fetchJdk, fetchModrinth, fetchServer, IS_WIN, rulesAllow, versionJson, type VersionJson } from "./client-fetch.ts";
 import { decodePng, diff, encodePng, fromRaw, shrink, blank, type Img } from "./client-image.ts";
 import { gpuStatus, launchHidden, scoped, startXvfb, type Display } from "./client-launch.ts";
+import { summarize } from "./client-profile.ts";
 import { frameStats, parse, segments, topThreads } from "./client-stats.ts";
 import { benchPath, copyWorld, createWorld, dataPackFormat, pathTicks, worldCacheDir, writeDatapack, type Path } from "./client-world.ts";
 
@@ -37,7 +39,7 @@ const MODS: Record<string, Record<string, string>> = {
 
 type Opts = {
   version: string; configs: string[]; repeats: number; w: number; h: number; rd: number; holdSecs: number; seed: string;
-  cores: number; memGB: number; tag: string; shots: "xvfb" | "gl" | "none"; port: number;
+  cores: number; memGB: number; tag: string; shots: "xvfb" | "gl" | "none"; port: number; jfr: boolean;
 };
 
 function parseArgs(argv: string[]): { cmd: string; o: Opts; rest: string[] } {
@@ -52,6 +54,7 @@ function parseArgs(argv: string[]): { cmd: string; o: Opts; rest: string[] } {
     repeats: +get("repeats", "2"), w, h, rd: +get("rd", "8"), holdSecs: +get("hold", IS_WIN ? "10" : "20"), seed: get("seed", "4242"),
     cores: +get("cores", "3"), memGB: +get("mem", "6"), tag: get("tag", IS_WIN ? "gpu" : "mesa"),
     shots: get("shots", IS_WIN ? "gl" : "xvfb") as Opts["shots"], port: +get("port", "26600"),
+    jfr: argv.includes("--jfr"),
   };
   for (const c of o.configs) if (!CONFIGS[c]) throw new Error(`unknown config ${c}; known: ${Object.keys(CONFIGS).join(", ")}`);
   return { cmd, o, rest: argv.slice(1).filter((a, i, all) => !a.startsWith("--") && !(i > 0 && all[i - 1].startsWith("--"))) };
@@ -103,7 +106,7 @@ function optionsTxt(rd: number): string {
 
 type Ctx = { o: Opts; v: VersionJson; java: string; client: Awaited<ReturnType<typeof fetchClient>>; probe: { agent: string; boot: string }; fabric?: Awaited<ReturnType<typeof fetchFabric>>; mods: Record<string, { path: string; version: string }>; format: [number, number] };
 
-type RunOut = { ok: boolean; reason: string; dir: string; probe: string; shots: Record<string, string>; settle: Record<string, ReturnType<typeof diff>> };
+type RunOut = { ok: boolean; reason: string; backend?: string; dir: string; probe: string; shots: Record<string, string>; settle: Record<string, ReturnType<typeof diff>> };
 
 async function runClient(ctx: Ctx, cfgName: string, dir: string, worldSrc: string, path: Path, shots: boolean): Promise<RunOut> {
   const { o, v } = ctx;
@@ -123,6 +126,7 @@ async function runClient(ctx: Ctx, cfgName: string, dir: string, worldSrc: strin
   const probeOut = join(dir, "probe.jsonl");
   const probeArgs = [`out=${probeOut}`, `boot=${ctx.probe.boot}`, `log=${join(gameDir, "logs", "latest.log")}`];
   if (shots && o.shots === "gl") probeArgs.push(`shots=${shotDir}`, `w=${o.w}`, `h=${o.h}`);
+  if (shots && o.jfr) probeArgs.push(`jfr=${join(dir, "path.jfr")}`);
   const extraJvm = [`-javaagent:${ctx.probe.agent}=${probeArgs.join(",")}`, `-Xmx${Math.max(2, o.memGB - 2)}G`, `-XX:ActiveProcessorCount=${o.cores}`];
   let classpath = ctx.client.classpath, mainClass = v.mainClass;
   if (cfg.loader === "fabric") {
@@ -139,6 +143,8 @@ async function runClient(ctx: Ctx, cfgName: string, dir: string, worldSrc: strin
   if (!IS_WIN) {
     display = await startXvfb(o.w, o.h, join(dir, "fb"));
     Object.assign(env, display.env, {
+      // Xvfb's GLX has no sRGB-capable visual, which 26.x's GL backend requires; EGL on X11 has one.
+      SDL_VIDEO_FORCE_EGL: "1", SDL_VIDEO_X11_FORCE_EGL: "1",
       vblank_mode: "0", LP_NUM_THREADS: String(Math.max(1, o.cores - 1)), __GLX_VENDOR_LIBRARY_NAME: "mesa",
       VK_DRIVER_FILES: "/usr/share/vulkan/icd.d/lvp_icd.json", VK_ICD_FILENAMES: "/usr/share/vulkan/icd.d/lvp_icd.json",
     });
@@ -152,6 +158,7 @@ async function runClient(ctx: Ctx, cfgName: string, dir: string, worldSrc: strin
   const out: RunOut = { ok: false, reason: "", dir, probe: probeOut, shots: {}, settle: {} };
   const logFile = join(gameDir, "logs", "latest.log");
   let pos = 0, partial = "", lastGrowth = Date.now(), lastProbe = 0, lastMark = Date.now(), endAt = 0;
+  let fellBack = false;
   const segLimitMs = (pathTicks(path) / 20) * 3000 + 600_000; // no new hyper mark for 3x the whole path + 10 min = stuck
   const pending: { at: number; label: string }[] = [];
   const grab = (label: string) => {
@@ -197,6 +204,15 @@ async function runClient(ctx: Ctx, cfgName: string, dir: string, worldSrc: strin
               if (m[1] === "end") endAt = Date.now();
             }
             if (/Game crashed|Crash report saved|Exception in thread "Render thread"|Failed to create backend/.test(line)) log(`  ${cfgName}: ${line.slice(0, 200)}`);
+            const be = /Using graphics backend (\w+)/.exec(line);
+            if (be) {
+              out.backend = be[1].toLowerCase();
+              // A silent fallback (GL -> Vulkan or back) would measure the wrong renderer: fail the run instead.
+              if (out.backend !== cfg.backend) {
+                out.reason = `asked for ${cfg.backend}, game fell back to ${out.backend}`;
+                fellBack = true;
+              }
+            }
           }
         }
       }
@@ -234,6 +250,10 @@ async function runClient(ctx: Ctx, cfgName: string, dir: string, worldSrc: strin
   for (const [label, f] of Object.entries(out.shots)) {
     const b = out.shots[`${label}-b`];
     if (b && !label.endsWith("-b")) out.settle[label] = diff(decodePng(readFileSync(f)), decodePng(readFileSync(b)));
+  }
+  if (fellBack && shots) {
+    out.ok = false;
+    out.reason = `asked for ${cfg.backend}, game fell back to ${out.backend}`;
   }
   rmSync(join(dir, "fb"), { recursive: true, force: true });
   return out;
@@ -323,6 +343,10 @@ async function run(o: Opts) {
       for (const [label, f] of Object.entries(r.shots)) {
         if (label.endsWith("-b")) continue;
         writeFileSync(join(resDir, "shots", `${cfg}-r${rep}-${label}.png`), encodePng(shrink(decodePng(readFileSync(f)), 4)));
+      }
+      if (o.jfr && existsSync(join(dir, "path.jfr"))) {
+        mkdirSync(join(resDir, "profile"), { recursive: true });
+        writeFileSync(join(resDir, "profile", `${cfg}-r${rep}.json`), JSON.stringify(summarize(join(dir, "path.jfr"), ctx.java), null, 1));
       }
       log(`  ${cfg} rep ${rep}: ${r.ok ? "ok" : "FAILED"} (${r.reason}); ${p.frames.length} frames, ${segs.length} segments`);
       writeFileSync(join(resDir, "summary.jsonl"), summary.join("\n") + "\n");

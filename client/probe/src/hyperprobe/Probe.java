@@ -45,6 +45,8 @@ public final class Probe {
     static volatile boolean closeRequested;
     static volatile String shotLabel;
     static String shotsDir;
+    static String jfrFile;
+    static Object recording;
     static int shotW, shotH;
 
     // render-thread state
@@ -64,6 +66,7 @@ public final class Probe {
         String path = opts.getOrDefault("out", "hyper-probe.jsonl");
         out = new BufferedWriter(new OutputStreamWriter(new FileOutputStream(path), StandardCharsets.UTF_8), 1 << 20);
         shotsDir = opts.get("shots");
+        jfrFile = opts.get("jfr");
         shotW = Integer.parseInt(opts.getOrDefault("w", "0"));
         shotH = Integer.parseInt(opts.getOrDefault("h", "0"));
         emit("{\"k\":\"info\",\"stage\":\"premain\",\"java\":" + q(System.getProperty("java.version"))
@@ -145,6 +148,7 @@ public final class Probe {
 
         String m;
         while ((m = marks.poll()) != null) {
+            emitApi();
             emit("{\"k\":\"mark\",\"i\":" + frame + ",\"t\":" + (now - t0) + ",\"label\":" + q(m) + "}");
             if (m.startsWith("cp:") && shotsDir != null) {
                 shotLabel = m.substring(3);
@@ -199,6 +203,20 @@ public final class Probe {
             emitFrame(rec, lastTs < 0 ? -1 : ts - lastTs);
             lastTs = ts;
         }
+    }
+
+    /** Cumulative calls per hooked API, so the harness can diff them per segment. */
+    static void emitApi() {
+        StringBuilder b = new StringBuilder("{\"k\":\"api\",\"i\":").append(frame).append(",\"counts\":{");
+        boolean first = true;
+        for (int i = 0; i < Bridge.apiNames.length && Bridge.apiNames[i] != null; i++) {
+            if (Bridge.api[i] == 0) {
+                continue;
+            }
+            b.append(first ? "" : ",").append(q(Bridge.apiNames[i])).append(':').append(Bridge.api[i]);
+            first = false;
+        }
+        emit(b.append("}}").toString());
     }
 
     static void emitFrame(long[] r, long gpu) {
@@ -380,6 +398,12 @@ public final class Probe {
                     Matcher m = MARK.matcher(line);
                     if (m.find()) {
                         String label = m.group(1) + (m.group(2) != null ? ":" + m.group(2) : "");
+                        if (jfrFile != null && label.equals("seg:fly")) {
+                            startJfr();
+                        }
+                        if (m.group(1).equals("end")) {
+                            stopJfr();
+                        }
                         marks.add(label);
                         if (m.group(1).equals("end")) {
                             closeRequested = true;
@@ -390,6 +414,36 @@ public final class Probe {
                 return;
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    /** JFR "profile" settings over the camera path only (from the fly segment to the end), not game start-up. Reflection keeps Java 8 builds. */
+    static void startJfr() {
+        try {
+            Class<?> conf = Class.forName("jdk.jfr.Configuration");
+            Object c = conf.getMethod("getConfiguration", String.class).invoke(null, "profile");
+            Class<?> rec = Class.forName("jdk.jfr.Recording");
+            recording = rec.getConstructor(conf).newInstance(c);
+            rec.getMethod("start").invoke(recording);
+            note("jfr", "started");
+        } catch (Throwable e) {
+            note("jfr-failed", e.toString());
+        }
+    }
+
+    static void stopJfr() {
+        Object r = recording;
+        recording = null;
+        if (r == null) {
+            return;
+        }
+        try {
+            r.getClass().getMethod("stop").invoke(r);
+            r.getClass().getMethod("dump", java.nio.file.Path.class).invoke(r, new File(jfrFile).toPath());
+            r.getClass().getMethod("close").invoke(r);
+            note("jfr", "written");
+        } catch (Throwable e) {
+            note("jfr-failed", e.toString());
         }
     }
 
@@ -432,6 +486,7 @@ public final class Probe {
                 emitFrame(rec, -1);
             }
             pending.clear();
+            emitApi();
             emit("{\"k\":\"end\",\"frames\":" + (frame + 1) + "}");
             flush();
         }

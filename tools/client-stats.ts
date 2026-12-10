@@ -3,10 +3,10 @@ type Frame = { i: number; t: number; dt: number; cpu: number; gpu: number | null
 type Threads = { t: number; i: number; cpu: Record<string, number> };
 type Mark = { i: number; t: number; label: string };
 
-export type Parsed = { frames: Frame[]; threads: Threads[]; marks: Mark[]; info: Record<string, unknown>[]; notes: Record<string, unknown>[]; hooks: string[]; vram: { i: number; usedKB: number }[] };
+export type Parsed = { frames: Frame[]; threads: Threads[]; marks: Mark[]; info: Record<string, unknown>[]; notes: Record<string, unknown>[]; hooks: string[]; vram: { i: number; usedKB: number }[]; api: { i: number; counts: Record<string, number> }[] };
 
 export function parse(text: string): Parsed {
-  const p: Parsed = { frames: [], threads: [], marks: [], info: [], notes: [], hooks: [], vram: [] };
+  const p: Parsed = { frames: [], threads: [], marks: [], info: [], notes: [], hooks: [], vram: [], api: [] };
   for (const line of text.split("\n")) {
     if (!line) continue;
     let r: Record<string, unknown>;
@@ -21,6 +21,7 @@ export function parse(text: string): Parsed {
     else if (r.k === "info") p.info.push(r);
     else if (r.k === "note") p.notes.push(r);
     else if (r.k === "hooks") p.hooks = r.methods as string[];
+    else if (r.k === "api") p.api.push(r as unknown as { i: number; counts: Record<string, number> });
     else if (r.k === "vram") p.vram.push(r as unknown as { i: number; usedKB: number });
   }
   p.frames.sort((a, b) => a.i - b.i);
@@ -58,7 +59,7 @@ export function segments(p: Parsed): SegStats[] {
     const settled = name === "settle" || name.startsWith("hold");
     if (settled) fs = fs.slice(Math.floor(fs.length / 2));
     if (fs.length < 2) continue;
-    out.push({ segment: name, ...frameStats(fs, p.threads) });
+    out.push({ segment: name, ...frameStats(fs, p.threads), api: apiPerFrame(p, m.i, endI) });
   }
   return out;
 }
@@ -98,6 +99,18 @@ export function frameStats(fs: Frame[], threads: Threads[]): Record<string, numb
     upload_MBps: rate("upload"), copy_MBps: rate("copy"), mapped_MBps: rate("mapped"), texels_Mps: rate("texels"), submits: per("submits"),
     cores,
   };
+}
+
+/** Calls per frame of each hooked API between two marks (the probe writes cumulative counts at every mark). */
+export function apiPerFrame(p: Parsed, from: number, to: number): Record<string, number | null> {
+  const a = p.api.find((x) => x.i === from), b = p.api.find((x) => x.i === to) ?? p.api.at(-1);
+  if (!a || !b || b.i <= a.i) return {};
+  const out: Record<string, number | null> = {};
+  for (const [k, v] of Object.entries(b.counts)) {
+    const d = (v - (a.counts[k] ?? 0)) / (b.i - a.i);
+    if (d >= 0.05) out[k] = r2(d);
+  }
+  return Object.fromEntries(Object.entries(out).sort((x, y) => (y[1] ?? 0) - (x[1] ?? 0)));
 }
 
 /** Thread names with their CPU over the whole run, heaviest first (so new names can be grouped). */

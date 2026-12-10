@@ -23,6 +23,9 @@ public final class Bridge {
     public static final int N = 11;
 
     public static final long[] c = new long[N];
+    /** Calls per hooked API (index assigned by the agent at transform time); cumulative, never cleared. */
+    public static final long[] api = new long[512];
+    public static final String[] apiNames = new String[512];
 
     // Hook kinds, one per argument shape (see hyperprobe.Agent's table).
     public static final int K_DRAW = 1, K_MULTI = 2, K_UPLOAD_IF = 3, K_UPLOAD = 4, K_COPY = 5, K_MAP = 6, K_TEX = 7,
@@ -38,6 +41,10 @@ public final class Bridge {
     }
 
     private Bridge() {
+    }
+
+    public static void api(int i) {
+        api[i]++;
     }
 
     public static void call() {

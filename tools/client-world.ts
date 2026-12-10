@@ -16,7 +16,7 @@ export function benchPath(holdTicks: number): Path {
   return {
     start: [0.5, 110, 0.5, 0, 20],
     segs: [
-      { name: "settle", ticks: holdTicks, shotAt: shot },
+      { name: "settle", ticks: holdTicks * 2, shotAt: holdTicks * 2 - 40 }, // world load + first meshing of every visible section
       { name: "fly", ticks: 600, move: [0, 0, 1, 0, 0] },
       { name: "hold-far", ticks: holdTicks, shotAt: shot },
       { name: "pan", ticks: 180, move: [0, 0, 0, 1.5, 0] },
