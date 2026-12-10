@@ -78,22 +78,30 @@ export async function startXvfb(w: number, h: number, fbdir: string): Promise<Di
   };
 }
 
-/** Windows: runs cmd on a new invisible desktop so the window never appears on Jon's screen. Returns a pollable handle. */
-export function launchHidden(cmd: string[], cwd: string, desktopName: string): { pid: number; exitCode: () => number | null; kill: () => void } {
-  const { dlopen, FFIType, ptr } = require("bun:ffi") as typeof import("bun:ffi");
+/** Windows: runs cmd on a new invisible desktop so the window never appears on Jon's screen. Returns a pollable handle.
+ *  windows() counts the process's visible top-level windows on the hidden desktop and on Jon's Default desktop: the run proves
+ *  hidden > 0 and onScreen === 0 while the game is up, and kills it the moment onScreen > 0. */
+export function launchHidden(cmd: string[], cwd: string, desktopName: string): { pid: number; exitCode: () => number | null; kill: () => void; windows: () => { hidden: number; onScreen: number } } {
+  onExitStopAll();
+  const { dlopen, FFIType, ptr, JSCallback } = require("bun:ffi") as typeof import("bun:ffi");
+  type P = import("bun:ffi").Pointer;
   const user32 = dlopen("user32.dll", {
     CreateDesktopW: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.u32, FFIType.ptr], returns: FFIType.ptr },
+    OpenDesktopW: { args: [FFIType.ptr, FFIType.u32, FFIType.i32, FFIType.u32], returns: FFIType.ptr },
+    CloseDesktop: { args: [FFIType.ptr], returns: FFIType.i32 },
+    EnumDesktopWindows: { args: [FFIType.ptr, FFIType.function, FFIType.i64], returns: FFIType.i32 },
+    GetWindowThreadProcessId: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.u32 },
+    IsWindowVisible: { args: [FFIType.ptr], returns: FFIType.i32 },
   });
   const k32 = dlopen("kernel32.dll", {
     CreateProcessW: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.i32, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
     GetExitCodeProcess: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
     TerminateProcess: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+    CloseHandle: { args: [FFIType.ptr], returns: FFIType.i32 },
+    WaitForSingleObject: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.u32 },
     GetLastError: { args: [], returns: FFIType.u32 },
   });
-  const w = (s: string) => {
-    const b = Buffer.from(s + "\0", "utf16le");
-    return b;
-  };
+  const w = (s: string) => Buffer.from(s + "\0", "utf16le");
   const deskName = w(desktopName);
   const GENERIC_ALL = 0x10000000;
   const desk = user32.symbols.CreateDesktopW(ptr(deskName), null, null, 0, GENERIC_ALL, null);
@@ -109,22 +117,56 @@ export function launchHidden(cmd: string[], cwd: string, desktopName: string): {
   const cwdW = w(cwd);
   const CREATE_NO_WINDOW = 0x08000000;
   const ok = k32.symbols.CreateProcessW(null, ptr(line), null, null, 0, CREATE_NO_WINDOW, null, ptr(cwdW), ptr(si), ptr(pi));
-  if (!ok) throw new Error(`CreateProcessW failed: ${k32.symbols.GetLastError()}`);
+  if (!ok) {
+    const err = k32.symbols.GetLastError();
+    user32.symbols.CloseDesktop(desk);
+    throw new Error(`CreateProcessW failed: ${err}`);
+  }
   const pdv = new DataView(pi.buffer);
-  const hProcess = Number(pdv.getBigUint64(0, true));
+  const hProcess = Number(pdv.getBigUint64(0, true)) as unknown as P;
+  k32.symbols.CloseHandle(Number(pdv.getBigUint64(8, true)) as unknown as P); // thread handle: unused
   const pid = pdv.getUint32(16, true);
   const codeBuf = new Uint8Array(4);
-  return {
-    pid,
-    exitCode: () => {
-      k32.symbols.GetExitCodeProcess(hProcess as unknown as import("bun:ffi").Pointer, ptr(codeBuf));
-      const c = new DataView(codeBuf.buffer).getUint32(0, true);
-      return c === 259 ? null : c;
-    },
-    kill: () => {
-      k32.symbols.TerminateProcess(hProcess as unknown as import("bun:ffi").Pointer, 1);
-    },
+  const exitCode = () => {
+    k32.symbols.GetExitCodeProcess(hProcess, ptr(codeBuf));
+    const c = new DataView(codeBuf.buffer).getUint32(0, true);
+    return c === 259 ? null : c;
   };
+  // Visible top-level windows of pid on a desktop (EnumDesktopWindows; DESKTOP_READOBJECTS | DESKTOP_ENUMERATE to open Default).
+  const pidBuf = new Uint32Array(1);
+  let count = 0;
+  const cb = new JSCallback((hwnd: P) => {
+    user32.symbols.GetWindowThreadProcessId(hwnd, ptr(pidBuf));
+    if (pidBuf[0] === pid && user32.symbols.IsWindowVisible(hwnd)) count++;
+    return 1;
+  }, { args: [FFIType.ptr, FFIType.i64], returns: FFIType.i32 });
+  const onDesk = (d: P) => {
+    count = 0;
+    user32.symbols.EnumDesktopWindows(d, cb.ptr, 0);
+    return count;
+  };
+  const defaultName = w("Default");
+  const windows = () => {
+    const def = user32.symbols.OpenDesktopW(ptr(defaultName), 0, 0, 0x0001 | 0x0040);
+    const onScreen = def ? onDesk(def) : -1;
+    if (def) user32.symbols.CloseDesktop(def);
+    return { hidden: onDesk(desk), onScreen };
+  };
+  let closed = false;
+  const kill = () => {
+    if (closed) return;
+    closed = true;
+    live.delete(kill);
+    if (exitCode() === null) {
+      k32.symbols.TerminateProcess(hProcess, 1);
+      k32.symbols.WaitForSingleObject(hProcess, 10_000); // termination is async: wait until it has let go of its files
+    }
+    k32.symbols.CloseHandle(hProcess);
+    user32.symbols.CloseDesktop(desk);
+    cb.close();
+  };
+  live.add(kill);
+  return { pid, exitCode: () => (closed ? 1 : exitCode()), kill, windows };
 }
 
 /** NVIDIA GPU utilisation and memory (null without nvidia-smi). Used to wait while someone else (Jon playing) uses the GPU. */

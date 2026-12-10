@@ -141,6 +141,7 @@ async function runClient(ctx: Ctx, cfgName: string, dir: string, worldSrc: strin
 
   let display: Display | null = null;
   let proc: { exit: () => number | null; stop: () => void };
+  let hiddenWin: (() => { hidden: number; onScreen: number }) | null = null;
   const env: Record<string, string> = {};
   if (!IS_WIN) {
     display = await startXvfb(o.w, o.h, join(dir, "fb"));
@@ -155,12 +156,14 @@ async function runClient(ctx: Ctx, cfgName: string, dir: string, worldSrc: strin
   } else {
     const h = launchHidden([ctx.java, ...args], gameDir, `mchyper-${process.pid}`);
     proc = { exit: h.exitCode, stop: h.kill };
+    hiddenWin = h.windows;
   }
 
   const out: RunOut = { ok: false, reason: "", dir, probe: probeOut, shots: {}, settle: {} };
   const logFile = join(gameDir, "logs", "latest.log");
   let pos = 0, partial = "", lastGrowth = Date.now(), lastProbe = 0, lastMark = Date.now(), endAt = 0;
   let fellBack = false;
+  let lastWinCheck = 0, sawHidden = false;
   const segLimitMs = (pathTicks(path) / 20) * 3000 + 600_000; // no new hyper mark for 3x the whole path + 10 min = stuck
   const pending: { at: number; label: string }[] = [];
   const grab = (label: string) => {
@@ -216,6 +219,20 @@ async function runClient(ctx: Ctx, cfgName: string, dir: string, worldSrc: strin
               }
             }
           }
+        }
+      }
+      // Jon's screen stays his: the game's window must live on the hidden desktop only. One on Default = kill and fail.
+      if (hiddenWin && Date.now() - lastWinCheck > 1000) {
+        lastWinCheck = Date.now();
+        const wn = hiddenWin();
+        if (wn.onScreen !== 0) {
+          out.reason = `window on Jon's desktop (${wn.onScreen}); killed`;
+          log(`  ${cfgName}: ${out.reason}`);
+          break;
+        }
+        if (wn.hidden > 0 && !sawHidden) {
+          sawHidden = true;
+          log(`  ${cfgName}: game window on the hidden desktop, none on Jon's`);
         }
       }
       for (let i = pending.length - 1; i >= 0; i--) {
@@ -417,21 +434,28 @@ async function doctor(o: Opts) {
   res.probe = await buildProbe(java);
   res.gpu = gpuStatus();
   if (IS_WIN) {
-    const h = launchHidden([java, "-version"], process.cwd(), `mchyper-doctor-${process.pid}`);
-    let code: number | null = null;
-    for (let i = 0; i < 600 && code === null; i++) {
+    // A real window (Swing frame, single-file source launch) on the hidden desktop: proves it opens there and never on Jon's screen.
+    const dir = join(RUNS, `doctor-${process.pid}`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "Win.java"), 'public class Win { public static void main(String[] a) throws Exception { javax.swing.JFrame f = new javax.swing.JFrame("mchyper-doctor"); f.setSize(320, 240); f.setVisible(true); Thread.sleep(60000); System.exit(0); } }\n');
+    const h = launchHidden([java, "Win.java"], dir, `mchyper-doctor-${process.pid}`);
+    let wn = { hidden: 0, onScreen: 0 };
+    for (let i = 0; i < 400 && h.exitCode() === null; i++) {
+      wn = h.windows();
+      if (wn.hidden > 0 || wn.onScreen !== 0) break;
       await Bun.sleep(50);
-      code = h.exitCode();
     }
-    if (code === null) h.kill();
-    res.hiddenLaunch = code === 0 ? "ok" : `failed (exit ${code})`;
+    const code = h.exitCode();
+    h.kill();
+    rmSync(dir, { recursive: true, force: true });
+    res.hiddenLaunch = wn.onScreen !== 0 ? `FAILED: ${wn.onScreen} window(s) on Jon's desktop` : wn.hidden > 0 ? "ok (window on hidden desktop, none on Jon's)" : `failed (no window; exit ${code})`;
   } else {
     const d = await startXvfb(320, 240, join(RUNS, `doctor-${process.pid}`));
     res.xvfb = d.grab() ? "ok" : "no framebuffer";
     d.stop();
     rmSync(join(RUNS, `doctor-${process.pid}`), { recursive: true, force: true });
   }
-  res.timingValid = IS_WIN && !!res.gpu;
+  res.timingValid = IS_WIN && !!res.gpu && String(res.hiddenLaunch).startsWith("ok");
   console.log(JSON.stringify(res, null, 1));
 }
 

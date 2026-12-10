@@ -230,9 +230,9 @@ export async function buildProbe(javaExe: string): Promise<{ agent: string; boot
     const r = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe" });
     if (r.exitCode !== 0) throw new Error(`${cmd.slice(0, 2).join(" ")} failed:\n${r.stderr.toString()}${r.stdout.toString()}`);
   };
-  const inDir = (f: string, d: string) => f.includes(`${join("probe", d)}${IS_WIN ? "\\" : "/"}`);
+  const inDir = (f: string, d: string) => f.includes(join("probe", d) + (IS_WIN ? "\\" : "/"));
   const bootSrc = files.filter((f) => inDir(f, "boot"));
-  const buildSrc = files.filter((f) => inDir(f, "build"));
+  const buildSrc = files.filter((f) => inDir(f, "relocate"));
   const agentSrc = files.filter((f) => !bootSrc.includes(f) && !buildSrc.includes(f));
   const [asmCore, asmTree] = asmJars;
   run([javac, "--release", "8", "-nowarn", "-Xlint:-options", "-d", join(out, "boot"), ...bootSrc]);
