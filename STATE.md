@@ -13,7 +13,7 @@ One drop-in (`-javaagent:mc-hyper.jar` + `libmchyper.so`) that makes any Minecra
 3. Native only where batching pays: per-tick batches of entity boxes, tracking sweeps and compression go through one JNI/FFM call over off-heap buffers; per-entity native calls are a loss.
 4. Every patch ships with a parity verdict from the differential oracle (same seed, same bot script, stock vs patched, compare world, entities and packets).
 
-## Tracks (sub-threads, push to `hyper-v1`)
+## Tracks (sub-threads, push to `hyper-v1`; all three started 2026-12-10)
 
 | track | owns | first proof |
 | --- | --- | --- |
