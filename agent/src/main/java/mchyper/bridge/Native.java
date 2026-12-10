@@ -36,5 +36,5 @@ public final class Native {
     public static native long kernelContextNew();
     public static native void kernelContextFree(long ctx);
     public static native int aabbQuery(long ctx, int sectionFilter, long boxes, int n, int boxStride, long queries, int m, int queryStride, long offsets, long indices, int cap);
-    public static native long trackXZ(long ctx, int shape, long players, int p, int playerStride, long entities, int e, int entityStride, long out);
+    public static native long trackXZ(long ctx, int shape, long players, int p, int playerStride, long entities, int e, int entityStride, long seen, long out);
 }
