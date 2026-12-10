@@ -46,8 +46,29 @@ public final class Bridge {
     private Bridge() {
     }
 
+    /** "api <- caller <- caller <- caller" -> samples; one stack walk per 4096 calls of an API (and its first call). */
+    public static final java.util.concurrent.ConcurrentHashMap<String, Long> callers = new java.util.concurrent.ConcurrentHashMap<>();
+
     public static void api(int i) {
-        api[i]++;
+        if ((api[i]++ & 4095) == 0) {
+            sampleCaller(i);
+        }
+    }
+
+    static void sampleCaller(int i) {
+        StringBuilder b = new StringBuilder(apiNames[i]);
+        int n = 0;
+        for (StackTraceElement e : new Throwable().getStackTrace()) {
+            String c = e.getClassName();
+            if (c.startsWith("org.lwjgl.") || c.startsWith("hyperprobe.") || c.startsWith("java.") || c.startsWith("jdk.")) {
+                continue;
+            }
+            b.append(" <- ").append(c).append('.').append(e.getMethodName());
+            if (++n == 4) {
+                break;
+            }
+        }
+        callers.merge(b.toString(), 1L, Long::sum);
     }
 
     public static void call() {

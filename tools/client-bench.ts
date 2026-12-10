@@ -340,7 +340,7 @@ async function run(o: Opts) {
       const segs = segments(p);
       for (const s of segs) summary.push(JSON.stringify({ run: runId, config: cfg, rep, ok: r.ok, ...s }));
       const whole = p.frames.length > 2 ? frameStats(p.frames, p.threads) : null;
-      summary.push(JSON.stringify({ run: runId, config: cfg, rep, ok: r.ok, reason: r.reason, segment: "_run", renderer: info.glRenderer ?? null, glVersion: info.glVersion ?? null, frameKind: info.frameKind ?? null, hooks: p.hooks.length, notes: p.notes, settle: r.settle, topThreads: topThreads(p), ...(whole ?? {}) }));
+      summary.push(JSON.stringify({ run: runId, config: cfg, rep, ok: r.ok, reason: r.reason, segment: "_run", renderer: info.glRenderer ?? null, glVersion: info.glVersion ?? null, frameKind: info.frameKind ?? null, hooks: p.hooks.length, notes: p.notes, settle: r.settle, topThreads: topThreads(p), callers: Object.fromEntries(Object.entries(p.callers).sort((a, b) => b[1] - a[1]).slice(0, 30)), ...(whole ?? {}) }));
       // Small previews go in git; full-size shots stay in .runs.
       for (const [label, f] of Object.entries(r.shots)) {
         if (label.endsWith("-b")) continue;

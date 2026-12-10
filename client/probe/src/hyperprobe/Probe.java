@@ -495,6 +495,13 @@ public final class Probe {
             }
             pending.clear();
             emitApi();
+            StringBuilder cb = new StringBuilder("{\"k\":\"callers\",\"every\":4096,\"samples\":{");
+            boolean first = true;
+            for (Map.Entry<String, Long> e : Bridge.callers.entrySet()) {
+                cb.append(first ? "" : ",").append(q(e.getKey())).append(':').append(e.getValue());
+                first = false;
+            }
+            emit(cb.append("}}").toString());
             emit("{\"k\":\"end\",\"frames\":" + (frame + 1) + "}");
             flush();
         }

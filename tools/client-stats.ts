@@ -3,10 +3,10 @@ type Frame = { i: number; t: number; dt: number; cpu: number; gpu: number | null
 type Threads = { t: number; i: number; cpu: Record<string, number> };
 type Mark = { i: number; t: number; label: string };
 
-export type Parsed = { frames: Frame[]; threads: Threads[]; marks: Mark[]; info: Record<string, unknown>[]; notes: Record<string, unknown>[]; hooks: string[]; vram: { i: number; usedKB: number }[]; api: { i: number; counts: Record<string, number> }[] };
+export type Parsed = { frames: Frame[]; threads: Threads[]; marks: Mark[]; info: Record<string, unknown>[]; notes: Record<string, unknown>[]; hooks: string[]; vram: { i: number; usedKB: number }[]; api: { i: number; counts: Record<string, number> }[]; callers: Record<string, number> };
 
 export function parse(text: string): Parsed {
-  const p: Parsed = { frames: [], threads: [], marks: [], info: [], notes: [], hooks: [], vram: [], api: [] };
+  const p: Parsed = { frames: [], threads: [], marks: [], info: [], notes: [], hooks: [], vram: [], api: [], callers: {} };
   for (const line of text.split("\n")) {
     if (!line) continue;
     let r: Record<string, unknown>;
@@ -21,6 +21,7 @@ export function parse(text: string): Parsed {
     else if (r.k === "info") p.info.push(r);
     else if (r.k === "note") p.notes.push(r);
     else if (r.k === "hooks") p.hooks = r.methods as string[];
+    else if (r.k === "callers") p.callers = r.samples as Record<string, number>;
     else if (r.k === "api") p.api.push(r as unknown as { i: number; counts: Record<string, number> });
     else if (r.k === "vram") p.vram.push(r as unknown as { i: number; usedKB: number });
   }
