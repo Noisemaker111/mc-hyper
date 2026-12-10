@@ -12,6 +12,10 @@ public final class Cli {
     private Cli() {}
 
     public static void main(String[] a) throws Exception {
+        if (a.length >= 3 && a[0].equals("facts")) {
+            facts(new File(a[1]), new HashSet<String>(Arrays.asList(a).subList(2, a.length)));
+            return;
+        }
         if (a.length < 2 || !a[0].equals("discover")) {
             System.out.println("usage: java -jar mc-hyper.jar discover JAR|DIR... [--out FILE] [--rules FILE]\n"
                 + "as an agent: -javaagent:mc-hyper.jar[=mode=discover|patch,out=DIR,backend=native|java|off,native=PATH,fault=deflate|inflate,shadow=all|N/M]");
@@ -44,6 +48,35 @@ public final class Cli {
         else {
             Writer w = new OutputStreamWriter(new FileOutputStream(outFile), Charset.forName("UTF-8"));
             try { w.write(json); } finally { w.close(); }
+        }
+    }
+
+    /** `facts JAR CLASS...`: prints the bytecode facts rules see for the named classes (internal names, slashes), for writing rules. */
+    static void facts(File jar, final Set<String> want) throws IOException {
+        InputStream in = new FileInputStream(jar);
+        try {
+            factsIn(new ZipInputStream(new BufferedInputStream(in)), want);
+        } finally {
+            in.close();
+        }
+    }
+
+    static void factsIn(ZipInputStream z, Set<String> want) throws IOException {
+        for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
+            String n = e.getName();
+            if (n.endsWith(".jar")) factsIn(new ZipInputStream(new ByteArrayInputStream(readAll(z, false))), want);
+            if (!n.endsWith(".class") || !want.contains(n.substring(0, n.length() - 6))) continue;
+            mchyper.discovery.Facts f = mchyper.discovery.Facts.of(readAll(z, false));
+            System.out.println(f.name + " extends " + f.superName + " implements " + f.interfaces);
+            for (mchyper.discovery.Facts.Field fd : f.fields) System.out.println("  field " + (fd.isStatic() ? "static " : "") + (fd.isFinal() ? "final " : "") + fd.desc + " " + fd.name);
+            for (mchyper.discovery.Facts.Method m : f.methods) {
+                System.out.println("  method " + m.id() + " insns=" + m.instructions + " loop=" + m.loop + " clock=" + m.clockCalls + " dcmp=" + m.dcmp
+                    + " dmul=" + m.dmul + " darith=" + m.darith + " ownD=" + m.ownDoubleReads + " ints=" + m.ints + " longs=" + m.longs);
+                Set<String> calls = new TreeSet<String>();
+                for (String c : m.calls) if (c.indexOf('(') < 0) calls.add(c);
+                if (!calls.isEmpty()) System.out.println("    calls " + calls);
+                if (!m.news.isEmpty()) System.out.println("    news " + m.news);
+            }
         }
     }
 

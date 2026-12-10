@@ -210,6 +210,19 @@ public final class Rule {
                         if (k.equals("ints") ? m.ints.contains(((Number) o).intValue()) : m.longs.contains(((Number) o).longValue())) found = true;
                     check(v, found, "uses constant " + o, "never uses constant " + o);
                 }
+            } else if (k.equals("uses")) {
+                // calls a method on, or constructs, the class another rule found
+                for (String s : strings(val)) {
+                    String owner = sub(s + ".", f, r);
+                    owner = owner.substring(0, owner.length() - 1);
+                    boolean found = false;
+                    for (Facts.Method m : f.methods) {
+                        if (m.news.contains(owner)) found = true;
+                        for (String call : m.calls) if (call.startsWith(owner + ".")) { found = true; break; }
+                        if (found) break;
+                    }
+                    check(v, found, "uses " + s, "never uses " + s);
+                }
             } else if (k.equals("not")) {
                 Verdict inner = new Verdict();
                 cond(f, (Map<String, Object>) val, inner, r);
