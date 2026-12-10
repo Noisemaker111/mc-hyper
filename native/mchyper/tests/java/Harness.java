@@ -81,7 +81,7 @@ public final class Harness {
             double x, y, z;
             if (world && (next() & 3) != 0) {
                 int k = (int) ((next() >>> 1) % 8);
-                double r = (k < 2) ? 2.0 : 24.0; // two dense farms, six loose clusters
+                double r = (k < 2) ? Math.max(2.0, Math.sqrt(n / 85.0)) : 24.0; // two dense farms (about 8 mobs per block, like entity-cramming farms), six loose clusters
                 x = cx[k] + (f() - 0.5) * r;
                 z = cz[k] + (f() - 0.5) * r;
                 y = 64 + Math.floor(f() * 4);
@@ -95,7 +95,11 @@ public final class Harness {
                 z = Math.rint(z * 2) / 2;
             }
             double w, h, d;
-            switch ((int) ((next() >>> 1) % 10)) {
+            if (world) { // real entity sizes: item 0.25, player/zombie 0.6, cow 0.9, horse 1.4, rare 4-block ghast
+                double[][] sz = {{0.25, 0.25}, {0.6, 1.8}, {0.6, 1.95}, {0.9, 1.4}, {1.3965, 1.6}, {0.6, 1.8}, {0.25, 0.25}, {0.9, 1.4}};
+                double[] s = (next() % 200 == 0) ? new double[]{4.0, 4.0} : sz[(int) ((next() >>> 1) % sz.length)];
+                w = s[0]; h = s[1]; d = s[0];
+            } else switch ((int) ((next() >>> 1) % 10)) {
                 case 0: w = 16; h = 8; d = 16; break;
                 case 1: w = 0; h = 0; d = 0; break;
                 case 2: w = 1; h = 1; d = 1; break;
@@ -522,9 +526,9 @@ public final class Harness {
             }
         };
         final int st = stride(n);
-        final ByteBuffer bb = alloc(72L * st), qb = alloc(72L * st), off = alloc(4L * (n + 1)), idx = alloc(4L * n * 64);
+        final ByteBuffer bb = alloc(72L * st), qb = alloc(72L * st), off = alloc(4L * (n + 1)), idx = alloc(4L * n * 256);
         final long ba = Native.address(bb), qa = Native.address(qb), oa = Native.address(off), ia = Native.address(idx);
-        final int cap = n * 64;
+        final int cap = n * 256;
         Runnable nat = new Runnable() {
             public void run() {
                 // copy Java-shaped objects into SoA (boxes and inflated queries), one JNI call, read every result
@@ -536,6 +540,7 @@ public final class Harness {
                     qb.putDouble(8 * (3 * st + i), b.maxX + 0.2); qb.putDouble(8 * (4 * st + i), b.maxY + 0.2); qb.putDouble(8 * (5 * st + i), b.maxZ + 0.2);
                 }
                 int total = Native.aabbQuery(ctx, 0, ba, n, st, qa, n, st, oa, ia, cap);
+                if (total > cap) throw new IllegalStateException("bench index buffer too small: " + total);
                 long s = 0;
                 for (int t = 0; t < total; t++) s += idx.getInt(4 * t);
                 sink = s;

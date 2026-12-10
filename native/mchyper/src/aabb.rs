@@ -4,17 +4,20 @@
 //! intersects, touching boxes do not intersect). Results come back in input-index order, so a caller that
 //! fills the box array in the order Java would have iterated gets the same list Java would have built.
 //!
-//! Method: a uniform XZ hash grid (cell 4 blocks, box filed under the cell of its min corner) built by a
+//! Method: a uniform XZ hash grid (cell 2 blocks, box filed under the cell of its min corner) built by a
 //! counting sort into aligned SoA buckets, scanned 4 boxes per AVX2 op with ordered-quiet compares. Boxes
-//! the grid can't place safely (wider than 3 blocks, non-finite, |coord| >= 2^40) and queries it can't
+//! the grid can't place safely (wider than 1.5 blocks, non-finite, |coord| >= 2^40) and queries it can't
 //! bound safely are tested against everything, so the result is always the exact brute-force answer.
 
 use crate::cpu;
 
-pub const CELL: f64 = 4.0;
-const INV_CELL: f64 = 0.25;
-/// Boxes up to this width in X and Z go in the grid; with CELL = 4 the one-cell lower margin stays exact.
-const MAX_GRID_WIDTH: f64 = 3.0;
+pub const CELL: f64 = 2.0;
+const INV_CELL: f64 = 0.5;
+/// Boxes up to this width in X and Z go in the grid (every common mob; wider ones go to the big list).
+const MAX_GRID_WIDTH: f64 = 1.5;
+/// Lower search margin: a grid box with b.minX > q.minX - MAX_GRID_WIDTH can intersect, and the extra half block
+/// absorbs every rounding of `q.minX - MARGIN` below GRID_LIMIT (ulp <= 2^-12 there).
+const MARGIN: f64 = 2.0;
 /// Coordinates the grid will place; below this every f64 has ulp <= 2^-12, far inside the 1-block slack.
 const GRID_LIMIT: f64 = (1u64 << 40) as f64;
 /// A query covering more cells than this scans everything instead.
@@ -125,15 +128,38 @@ impl Col {
     }
 }
 
+/// Six aligned columns plus each slot's original index.
+#[derive(Default)]
+struct Packed {
+    cols: [Col; 6],
+    idx: Vec<u32>,
+}
+
+impl Packed {
+    fn reserve(&mut self, n: usize) {
+        for c in &mut self.cols {
+            c.reserve(n);
+        }
+        if self.idx.len() < n + 4 {
+            self.idx.resize(n + 4, 0);
+        }
+    }
+    fn ptrs(&self) -> [*const f64; 6] {
+        std::array::from_fn(|k| self.cols[k].cptr())
+    }
+}
+
 /// Reusable scratch for one thread's calls. Grows to the largest batch seen, then never allocates.
 #[derive(Default)]
 pub struct Ctx {
-    cols: [Col; 6],
-    idx: Vec<u32>,
+    grid: Packed,
+    big: Packed,
+    nbig: usize,
     bucket: Vec<u32>,
     start: Vec<u32>,
-    big: Vec<u32>,
+    cursor: Vec<u32>,
     hits: Vec<u32>,
+    visited: Vec<u32>,
     table_bits: u32,
 }
 
@@ -153,7 +179,7 @@ fn hash(cx: i64, cz: i64, bits: u32) -> usize {
 fn grid_safe_box(b: &[f64; 6]) -> bool {
     let w = b[3] - b[0];
     let d = b[5] - b[2];
-    // Comparisons are false for NaN, so NaN or infinite boxes fail here and go to the brute list.
+    // Comparisons are false for NaN, so NaN or infinite boxes fail here and go to the big list.
     b[0].abs() < GRID_LIMIT && b[2].abs() < GRID_LIMIT && w <= MAX_GRID_WIDTH && d <= MAX_GRID_WIDTH
         && w >= -GRID_LIMIT && d >= -GRID_LIMIT
 }
@@ -163,6 +189,8 @@ impl Ctx {
         Self::default()
     }
 
+    /// Counting sort of the boxes into hash buckets of 4x4-block XZ cells (stable, so each bucket keeps input
+    /// order); boxes the grid can't place go to `big`, also in input order.
     fn build(&mut self, boxes: Soa) {
         let n = boxes.len();
         let bits = (n.max(16).next_power_of_two().trailing_zeros() + 1).min(30);
@@ -171,7 +199,9 @@ impl Ctx {
         self.start.clear();
         self.start.resize(t + 1, 0);
         self.bucket.clear();
-        self.big.clear();
+        self.big.reserve(n);
+        let bigp: [*mut f64; 6] = std::array::from_fn(|k| self.big.cols[k].ptr());
+        let mut nbig = 0;
         for i in 0..n {
             let b = boxes.get(i);
             if grid_safe_box(&b) {
@@ -180,36 +210,33 @@ impl Ctx {
                 self.start[h + 1] += 1;
             } else {
                 self.bucket.push(u32::MAX);
-                self.big.push(i as u32);
+                for k in 0..6 {
+                    unsafe { *bigp[k].add(nbig) = b[k] };
+                }
+                self.big.idx[nbig] = i as u32;
+                nbig += 1;
             }
         }
+        self.nbig = nbig;
         for h in 0..t {
             self.start[h + 1] += self.start[h];
         }
-        let placed = self.start[t] as usize;
-        for c in &mut self.cols {
-            c.reserve(placed);
-        }
-        self.idx.clear();
-        self.idx.resize(placed + 4, 0);
-        let mut cursor: Vec<u32> = std::mem::take(&mut self.hits); // reuse a scratch vec as cursors
-        cursor.clear();
-        cursor.extend_from_slice(&self.start[..t]);
-        let ptrs: [*mut f64; 6] = std::array::from_fn(|k| self.cols[k].ptr());
+        self.grid.reserve(self.start[t] as usize);
+        self.cursor.clear();
+        self.cursor.extend_from_slice(&self.start[..t]);
+        let ptrs: [*mut f64; 6] = std::array::from_fn(|k| self.grid.cols[k].ptr());
         for i in 0..n {
             let h = self.bucket[i];
             if h == u32::MAX {
                 continue;
             }
-            let at = cursor[h as usize] as usize;
-            cursor[h as usize] += 1;
+            let at = self.cursor[h as usize] as usize;
+            self.cursor[h as usize] += 1;
             for (k, p) in ptrs.iter().enumerate() {
                 unsafe { *p.add(at) = boxes.col[k][i] };
             }
-            self.idx[at] = i as u32;
+            self.grid.idx[at] = i as u32;
         }
-        cursor.clear();
-        self.hits = cursor;
     }
 
     /// The exact answer of `query_reference`, through the grid, with AVX2 when available.
@@ -219,48 +246,71 @@ impl Ctx {
 
     /// `avx2 = false` runs the scalar path (also the fallback on CPUs without AVX2).
     pub fn query_with(&mut self, avx2: bool, boxes: Soa, queries: Soa, sections: Option<Sections>, out: &mut Out) {
-        let avx2 = avx2 && cfg!(target_arch = "x86_64");
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            return unsafe { self.query_avx2(boxes, queries, sections, out) };
+        }
+        let _ = avx2;
+        self.query_impl::<false>(boxes, queries, sections, out)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn query_avx2(&mut self, boxes: Soa, queries: Soa, sections: Option<Sections>, out: &mut Out) {
+        self.query_impl::<true>(boxes, queries, sections, out)
+    }
+
+    #[inline(always)]
+    fn query_impl<const AVX: bool>(&mut self, boxes: Soa, queries: Soa, sections: Option<Sections>, out: &mut Out) {
         let n = boxes.len();
         let mut hits = std::mem::take(&mut self.hits);
+        let mut visited = std::mem::take(&mut self.visited);
         let grid = n >= GRID_MIN_BOXES;
         if grid {
             self.build(boxes);
         }
         let bits = self.table_bits;
-        let sorted = Soa { col: std::array::from_fn(|k| unsafe { std::slice::from_raw_parts(self.cols[k].cptr(), self.idx.len()) }) };
+        let gp = self.grid.ptrs();
+        let bp = self.big.ptrs();
+        let java: [*const f64; 6] = std::array::from_fn(|k| boxes.col[k].as_ptr());
         for q in 0..queries.len() {
             out.offsets[q] = out.total as i32;
             let qb = queries.get(q);
             hits.clear();
             let grid_ok = grid && qb[0].abs() < GRID_LIMIT && qb[2].abs() < GRID_LIMIT && qb[3].abs() < GRID_LIMIT && qb[5].abs() < GRID_LIMIT;
             let (x0, x1, z0, z1) = if grid_ok {
-                (cell(qb[0] - CELL), cell(qb[3]), cell(qb[2] - CELL), cell(qb[5]))
+                (cell(qb[0] - MARGIN), cell(qb[3]), cell(qb[2] - MARGIN), cell(qb[5]))
             } else {
                 (0, -1, 0, -1)
             };
             let cells = (x1 - x0 + 1).max(0).saturating_mul((z1 - z0 + 1).max(0));
             if !grid_ok || cells > MAX_QUERY_CELLS {
-                if !qb.iter().any(|v| v.is_nan()) {
-                    scan_all(avx2, boxes, qb, &mut hits); // ascending already
-                }
+                // Java's own columns, no padding: scan_run's tail is scalar for them.
+                scan_run::<AVX>(java, None, 0, n, false, &qb, &mut hits);
             } else {
+                visited.clear();
+                let mut sorted = true;
                 for cz in z0..=z1 {
                     for cx in x0..=x1 {
                         let h = hash(cx, cz, bits);
                         let (s, e) = (self.start[h] as usize, self.start[h + 1] as usize);
-                        if s < e {
-                            scan_bucket(avx2, sorted, &self.idx, s, e, qb, &mut hits);
+                        // two cells hashing to one bucket: scan it once
+                        if s == e || visited.contains(&(h as u32)) {
+                            continue;
                         }
+                        visited.push(h as u32);
+                        let before = hits.len();
+                        scan_run::<AVX>(gp, Some(&self.grid.idx), s, e, true, &qb, &mut hits);
+                        sorted &= before == 0 || hits.len() == before || hits[before - 1] < hits[before];
                     }
                 }
-                for &i in &self.big {
-                    if intersects(boxes.get(i as usize), qb) {
-                        hits.push(i);
-                    }
+                if self.nbig > 0 {
+                    let before = hits.len();
+                    scan_run::<AVX>(bp, Some(&self.big.idx), 0, self.nbig, true, &qb, &mut hits);
+                    sorted &= before == 0 || hits.len() == before || hits[before - 1] < hits[before];
                 }
-                if hits.len() > 1 {
-                    hits.sort_unstable();
-                    hits.dedup(); // two visited cells can hash to the same bucket
+                if !sorted {
+                    hits.sort_unstable(); // runs from several buckets; each run is already ascending
                 }
             }
             match sections {
@@ -270,46 +320,56 @@ impl Ctx {
         }
         out.offsets[queries.len()] = out.total as i32;
         self.hits = hits;
+        self.visited = visited;
     }
 }
 
-fn scan_all(avx2: bool, boxes: Soa, q: [f64; 6], hits: &mut Vec<u32>) {
+/// Pushes the index of every box in slots `s..e` that intersects `q`, ascending. `idx` maps slots to input
+/// indices (None: slot = index). `padded` columns may be read 4 at a time past `e` (lanes past `e` are masked
+/// off); unpadded ones (Java's own buffers) finish the tail scalar.
+#[inline(always)]
+fn scan_run<const AVX: bool>(p: [*const f64; 6], idx: Option<&[u32]>, s: usize, e: usize, padded: bool, q: &[f64; 6], hits: &mut Vec<u32>) {
+    let map = |j: usize| match idx {
+        Some(ix) => unsafe { *ix.get_unchecked(j) },
+        None => j as u32,
+    };
+    let mut j = s;
     #[cfg(target_arch = "x86_64")]
-    if avx2 {
-        unsafe { avx::scan_all(boxes, q, hits) };
-        return;
-    }
-    let _ = avx2;
-    for i in 0..boxes.len() {
-        if intersects(boxes.get(i), q) {
-            hits.push(i as u32);
+    if AVX {
+        unsafe {
+            let qv = avx::bq(q);
+            let vec_end = if padded { e } else { s + (e - s) / 4 * 4 };
+            while j < vec_end {
+                let mut m = avx::mask4(p, j, &qv) as u32;
+                let left = e - j;
+                if left < 4 {
+                    m &= (1u32 << left) - 1;
+                }
+                while m != 0 {
+                    hits.push(map(j + m.trailing_zeros() as usize));
+                    m &= m - 1;
+                }
+                j += 4;
+            }
         }
     }
-}
-
-fn scan_bucket(avx2: bool, sorted: Soa, idx: &[u32], s: usize, e: usize, q: [f64; 6], hits: &mut Vec<u32>) {
-    #[cfg(target_arch = "x86_64")]
-    if avx2 {
-        unsafe { avx::scan_bucket(sorted, idx, s, e, q, hits) };
-        return;
-    }
-    let _ = avx2;
-    for j in s..e {
-        if intersects(sorted.get(j), q) {
-            hits.push(idx[j]);
+    while j < e {
+        let b: [f64; 6] = std::array::from_fn(|k| unsafe { *p[k].add(j) });
+        if intersects(b, *q) {
+            hits.push(map(j));
         }
+        j += 1;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 mod avx {
-    use super::*;
     use std::arch::x86_64::*;
 
     /// 4 boxes vs one query: the six ordered-quiet compares of `intersects`, ANDed. NaN lanes are false,
     /// exactly like Java's `<`/`>`.
     #[inline(always)]
-    unsafe fn mask4(p: [*const f64; 6], at: usize, q: &[__m256d; 6]) -> i32 {
+    pub unsafe fn mask4(p: [*const f64; 6], at: usize, q: &[__m256d; 6]) -> i32 {
         unsafe {
             let a = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_loadu_pd(p[0].add(at)), q[3]);
             let b = _mm256_cmp_pd::<_CMP_GT_OQ>(_mm256_loadu_pd(p[3].add(at)), q[0]);
@@ -323,51 +383,8 @@ mod avx {
     }
 
     #[inline(always)]
-    fn bq(q: [f64; 6]) -> [__m256d; 6] {
+    pub unsafe fn bq(q: &[f64; 6]) -> [__m256d; 6] {
         unsafe { std::array::from_fn(|k| _mm256_set1_pd(q[k])) }
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn scan_all(boxes: Soa, q: [f64; 6], out: &mut Vec<u32>) {
-        let n = boxes.len();
-        let p: [*const f64; 6] = std::array::from_fn(|k| boxes.col[k].as_ptr());
-        let qv = bq(q);
-        let mut i = 0;
-        while i + 4 <= n {
-            let mut m = unsafe { mask4(p, i, &qv) } as u32;
-            while m != 0 {
-                out.push((i + m.trailing_zeros() as usize) as u32);
-                m &= m - 1;
-            }
-            i += 4;
-        }
-        // Java's buffers carry no padding, so the tail is scalar.
-        while i < n {
-            if intersects(boxes.get(i), q) {
-                out.push(i as u32);
-            }
-            i += 1;
-        }
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn scan_bucket(sorted: Soa, idx: &[u32], s: usize, e: usize, q: [f64; 6], hits: &mut Vec<u32>) {
-        // The sorted columns carry a spare lane, so loads past `e` are in bounds; lanes past `e` are masked off.
-        let p: [*const f64; 6] = std::array::from_fn(|k| sorted.col[k].as_ptr());
-        let qv = bq(q);
-        let mut j = s;
-        while j < e {
-            let mut m = unsafe { mask4(p, j, &qv) } as u32;
-            let left = e - j;
-            if left < 4 {
-                m &= (1u32 << left) - 1;
-            }
-            while m != 0 {
-                hits.push(unsafe { *idx.get_unchecked(j + m.trailing_zeros() as usize) });
-                m &= m - 1;
-            }
-            j += 4;
-        }
     }
 }
 

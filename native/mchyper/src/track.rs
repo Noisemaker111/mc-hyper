@@ -102,65 +102,97 @@ mod avx {
     use super::*;
     use std::arch::x86_64::*;
 
+    /// Entities per tile: x, z and r² of 1,024 entities is 24 KB, so a tile stays in L1 while every player
+    /// sweeps it (the whole array would spill L2 above ~10k entities and be re-read from L3 per player).
+    const TILE: usize = 1024;
+
     #[target_feature(enable = "avx2")]
     pub unsafe fn sweep(shape: i32, players: Side, entities: Side, out: &mut [u64], scratch: &mut Scratch) -> u64 {
         let ne = entities.len();
         let w = words(ne);
-        let full = ne & !3;
-        // For non-negative ranges, (double) min(a, b) squared == min(fl(a*a), fl(b*b)) (squaring is monotonic and
-        // rounding is monotonic), so the per-pair int min, convert and multiply become one min_pd.
+        // For non-negative ranges, (double) min(a, b) squared == min(fl(a*a), fl(b*b)) (squaring and rounding are
+        // both monotonic), so the per-pair int min, convert and multiply become one min_pd on precomputed squares.
         let nonneg = entities.range.iter().all(|&r| r >= 0) && players.range.iter().all(|&r| r >= 0);
-        let pre = shape == CIRCLE && nonneg;
-        if pre {
+        if shape == CIRCLE && nonneg {
             scratch.r2.clear();
             scratch.r2.extend(entities.range.iter().map(|&r| (r as f64) * (r as f64)));
         }
-        let (ex, ez, er, er2) = (entities.x.as_ptr(), entities.z.as_ptr(), entities.range.as_ptr(), scratch.r2.as_ptr());
-        let mut total = 0u64;
-        for p in 0..players.len() {
-            let (px, pz, pr) = (players.x[p], players.z[p], players.range[p]);
-            let row = &mut out[p * w..(p + 1) * w];
-            row.fill(0);
+        out[..players.len() * w].fill(0);
+        let mut t = 0;
+        while t < ne {
+            let te = (t + TILE).min(ne);
+            for p in 0..players.len() {
+                let row = &mut out[p * w..(p + 1) * w];
+                unsafe {
+                    match (shape == CIRCLE, nonneg) {
+                        (true, true) => tile::<0>(players, p, entities, &scratch.r2, t, te, row),
+                        (true, false) => tile::<1>(players, p, entities, &scratch.r2, t, te, row),
+                        _ => tile::<2>(players, p, entities, &scratch.r2, t, te, row),
+                    }
+                }
+            }
+            t = te;
+        }
+        out[..players.len() * w].iter().map(|x| x.count_ones() as u64).sum()
+    }
+
+    /// Entities `t..te` (t a multiple of 64) for one player. MODE 0: circle with precomputed r², 1: circle with
+    /// per-pair int min (negative ranges present), 2: square.
+    #[inline(always)]
+    unsafe fn tile<const MODE: u8>(players: Side, p: usize, entities: Side, r2: &[f64], t: usize, te: usize, row: &mut [u64]) {
+        let (px, pz, pr) = (players.x[p], players.z[p], players.range[p]);
+        let (ex, ez, er, er2) = (entities.x.as_ptr(), entities.z.as_ptr(), entities.range.as_ptr(), r2.as_ptr());
+        unsafe {
             let (pxv, pzv, prv) = (_mm256_set1_pd(px), _mm256_set1_pd(pz), _mm_set1_epi32(pr));
             let pr2 = _mm256_set1_pd((pr as f64) * (pr as f64));
-            let mut i = 0;
-            while i < full {
-                let m = unsafe {
-                    let dx = _mm256_sub_pd(pxv, _mm256_loadu_pd(ex.add(i)));
-                    let dz = _mm256_sub_pd(pzv, _mm256_loadu_pd(ez.add(i)));
-                    if shape == CIRCLE {
-                        let r2 = if pre {
-                            _mm256_min_pd(_mm256_loadu_pd(er2.add(i)), pr2)
-                        } else {
-                            let r = _mm256_cvtepi32_pd(_mm_min_epi32(_mm_loadu_si128(er.add(i) as *const __m128i), prv));
-                            _mm256_mul_pd(r, r)
-                        };
-                        // separate multiplies and add, in Java's order: (dx*dx) + (dz*dz); never FMA
-                        let d1 = _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dz, dz));
-                        _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LE_OQ>(d1, r2))
+            let lanes4 = |i: usize| -> u64 {
+                let dx = _mm256_sub_pd(pxv, _mm256_loadu_pd(ex.add(i)));
+                let dz = _mm256_sub_pd(pzv, _mm256_loadu_pd(ez.add(i)));
+                let m = if MODE == 2 {
+                    let ri = _mm_min_epi32(_mm_loadu_si128(er.add(i) as *const __m128i), prv);
+                    let hi = _mm256_cvtepi32_pd(ri);
+                    let lo = _mm256_cvtepi32_pd(_mm_sub_epi32(_mm_setzero_si128(), ri));
+                    let a = _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(dx, lo), _mm256_cmp_pd::<_CMP_LE_OQ>(dx, hi));
+                    let b = _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(dz, lo), _mm256_cmp_pd::<_CMP_LE_OQ>(dz, hi));
+                    _mm256_and_pd(a, b)
+                } else {
+                    let rr = if MODE == 0 {
+                        _mm256_min_pd(_mm256_loadu_pd(er2.add(i)), pr2)
                     } else {
-                        let ri = _mm_min_epi32(_mm_loadu_si128(er.add(i) as *const __m128i), prv);
-                        let hi = _mm256_cvtepi32_pd(ri);
-                        let lo = _mm256_cvtepi32_pd(_mm_sub_epi32(_mm_setzero_si128(), ri));
-                        let a = _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(dx, lo), _mm256_cmp_pd::<_CMP_LE_OQ>(dx, hi));
-                        let b = _mm256_and_pd(_mm256_cmp_pd::<_CMP_GE_OQ>(dz, lo), _mm256_cmp_pd::<_CMP_LE_OQ>(dz, hi));
-                        _mm256_movemask_pd(_mm256_and_pd(a, b))
-                    }
-                } as u64;
-                unsafe { *row.get_unchecked_mut(i >> 6) |= m << (i & 63) };
+                        let r = _mm256_cvtepi32_pd(_mm_min_epi32(_mm_loadu_si128(er.add(i) as *const __m128i), prv));
+                        _mm256_mul_pd(r, r)
+                    };
+                    // separate multiplies then the add, in Java's order: (dx*dx) + (dz*dz); never FMA
+                    let d1 = _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dz, dz));
+                    _mm256_cmp_pd::<_CMP_LE_OQ>(d1, rr)
+                };
+                _mm256_movemask_pd(m) as u64
+            };
+            let mut i = t;
+            // whole words: 16 groups of 4 accumulate in a register, one store per 64 entities
+            while i + 64 <= te {
+                let mut word = 0u64;
+                for k in 0..16 {
+                    word |= lanes4(i + 4 * k) << (4 * k);
+                }
+                *row.get_unchecked_mut(i >> 6) = word;
+                i += 64;
+            }
+            let mut word = 0u64;
+            while i + 4 <= te {
+                word |= lanes4(i) << (i & 63);
                 i += 4;
             }
-            while i < ne {
-                if pair(shape, px, pz, pr, entities.x[i], entities.z[i], entities.range[i]) {
-                    row[i >> 6] |= 1 << (i & 63);
+            while i < te {
+                if pair(if MODE == 2 { SQUARE } else { CIRCLE }, px, pz, pr, entities.x[i], entities.z[i], entities.range[i]) {
+                    word |= 1 << (i & 63);
                 }
                 i += 1;
             }
-            for &word in row.iter() {
-                total += word.count_ones() as u64;
+            if te & 63 != 0 {
+                *row.get_unchecked_mut(te >> 6) |= word;
             }
         }
-        total
     }
 }
 
