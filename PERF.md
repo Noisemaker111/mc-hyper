@@ -33,7 +33,7 @@ One row per target × scenario, stock server, bots on the same box in their own 
 | target | scenario | TPS | main CPU ms/tick | wall ms/tick | MSPT avg / p99 | GC ms/min (max) | Netty CPU % | bots CPU % | RTT p50 ms | other CPU % | JSONL |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | vanilla 1.21.1 | Super-Heavy (80 bots, ~5,900 entities), 3 repeats | 1.92 (1.78–2.00) | 520 (494–556) | 523 (500–561) | 158 (149–164) / 225 (192–251) | 303 (max 54) | 27.7 (26.9–28.6), kernel 4.6 | 6.9 | 2,987 | 132–416 | [1](results/20261210-072508-vanilla-1.21.1-heavy-stock.jsonl) [2](results/20261210-074745-vanilla-1.21.1-heavy-stock.jsonl) [3](results/20261210-075146-vanilla-1.21.1-heavy-stock.jsonl) [prof](results/20261210-054645-vanilla-1.21.1-heavy-stock-prof.jsonl) |
-| Forge 1.20.1 + 31 mod jars | Super-Heavy (80 bots, ~6,100 entities) | 1.10 | 871 | 909 | 524 / 1,076 | 748 (126) | 66 | 23.7 | 3,950 | 306 | [prof](results/20261210-064655-forge-1.20.1-heavy-stock-prof.jsonl) |
+| Forge 1.20.1 + 31 mod jars | Super-Heavy (80 bots, ~6,100 entities), 3 repeats | 1.02 (0.91–1.12) | 953 (859–1,059) | 983 (889–1,101) | 520 (507–544) / 854 (713–965) | 416 (max 144) | 66.4 (59.1–73.2), **kernel 41.3** | 26.0 | 4,394 | 198–378 | [1](results/20261210-075944-forge-1.20.1-heavy-stock.jsonl) [2](results/20261210-080619-forge-1.20.1-heavy-stock.jsonl) [3](results/20261210-081639-forge-1.20.1-heavy-stock.jsonl) [prof](results/20261210-064655-forge-1.20.1-heavy-stock-prof.jsonl) |
 | vanilla 1.21.1 | Load (20 bots) | running | | | | | | | | | |
 | Forge 1.20.1 + 31 mod jars | Load (20 bots) | running | | | | | | | | | |
 | vanilla 1.21.1 | Idle | running | | | | | | | | | |
