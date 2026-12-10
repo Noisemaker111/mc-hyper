@@ -42,6 +42,7 @@ const { values: a, positionals } = parseArgs({
     "server-cpus": { type: "string", default: "4" },
     "bot-cpus": { type: "string", default: "1.5" },
     "keep-run": { type: "boolean", default: false },
+    strace: { type: "boolean", default: false },
     "measure-s": { type: "string" },
     "no-wait": { type: "boolean", default: false },
   },
@@ -52,7 +53,7 @@ interface Variant { name: string; agent?: string; jvmArgs: string[] }
 const serverDirFor = (id: string) => join(RUNS, id);
 const waitForQuietBox = () => waitForQuietBoxIn(log, !!a["no-wait"]);
 const startServer = (id: string, t: Target, prep: Prepared, dir: string, extraJvm: string[], probeOut: string) =>
-  startServerIn({ id, t, prep, dir, extraJvm, probeOut, cpus: Number(a["server-cpus"]),
+  startServerIn({ id, t, prep, dir, extraJvm, probeOut, cpus: Number(a["server-cpus"]), strace: a.strace ? join(dir, "strace.txt") : undefined,
     properties: { "allow-flight": true, "view-distance": VIEW, "simulation-distance": VIEW, "sync-chunk-writes": false, "network-compression-threshold": 256, "rate-limit": 0 } });
 
 /** Bot swarm in its own scope; "go"/"stop" go over its stdin. */
@@ -273,6 +274,24 @@ async function runOnce(o: RunOpts) {
   } finally {
     if (swarm) await swarm.stop();
     await server.stop();
+  }
+  const straceFile = join(dir, "strace.txt");
+  if (a.strace && existsSync(straceFile) && result.summary) {
+    // strace -c table: "% time seconds usecs/call calls errors syscall"; whole run (setup included), so per-packet ratios
+    // use the bots' whole-run packet totals
+    const calls: Record<string, number> = {};
+    for (const l of readFileSync(straceFile, "utf8").split("\n")) {
+      const m = l.trim().match(/^[\d.]+\s+[\d.]+\s+\d+\s+(\d+)\s+(?:\d+\s+)?([a-z_0-9]+)$/);
+      if (m && m[2] !== "total") calls[m[2]] = Number(m[1]);
+    }
+    const bl = existsSync(botsOut) ? readFileSync(botsOut, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+    const pin = bl.reduce((x, b) => x + b.packetsIn, 0), pout = bl.reduce((x, b) => x + b.packetsOut, 0);
+    const sock = (re: RegExp) => Object.entries(calls).filter(([k]) => re.test(k)).reduce((x, [, v]) => x + v, 0);
+    result.summary.strace = { calls, packetsToBots: pin, packetsFromBots: pout,
+      sendSyscallsPerPacketOut: +(sock(/^(write|writev|sendto|sendmsg)$/) / Math.max(1, pin)).toFixed(3),
+      recvSyscallsPerPacketIn: +(sock(/^(read|readv|recvfrom|recvmsg)$/) / Math.max(1, pout)).toFixed(3),
+      epollWaitsPerS: +(sock(/^epoll_p?wait$/) / Math.max(1, (Date.now() - startedAt) / 1000)).toFixed(0) };
+    result.meta.strace = true;
   }
   if (captureFrom) {
     // ranges: EntityType clientTrackingRange (chunks) of vanilla 1.20/1.21, x16, capped by view distance (ChunkMap.TrackedEntity)

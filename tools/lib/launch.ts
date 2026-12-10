@@ -50,7 +50,7 @@ export async function waitForQuietBox(log: (m: string) => void, skip = false) {
   }
 }
 
-export interface StartOpts { id: string; t: Target; prep: Prepared; dir: string; extraJvm: string[]; probeOut: string; properties: Record<string, string | number | boolean>; cpus: number }
+export interface StartOpts { id: string; t: Target; prep: Prepared; dir: string; extraJvm: string[]; probeOut: string; properties: Record<string, string | number | boolean>; cpus: number; strace?: string }
 
 export async function startServer(o: StartOpts) {
   const port = await freePort();
@@ -60,8 +60,11 @@ export async function startServer(o: StartOpts) {
     for (const m of o.prep.mods) { const d = join(o.dir, "mods", basename(m)); if (!existsSync(d)) cpSync(m, d); }
   }
   const s = new Server({
-    id: o.id, dir: o.dir, java: jdk(o.t.java),
-    jvmArgs: [`-Xms${o.t.heapMb}M`, `-Xmx${o.t.heapMb}M`, `-javaagent:${probe}=out=${o.probeOut}`, ...o.extraJvm],
+    // --strace (diagnostic only): ptrace_scope=1 lets strace trace only its descendants, so it launches the JVM; seccomp-bpf
+    // stops only on the listed socket/epoll calls, and -c writes per-syscall totals for the whole run to o.strace
+    id: o.id, dir: o.dir, java: o.strace ? "/usr/bin/strace" : jdk(o.t.java),
+    jvmArgs: [...(o.strace ? ["-f", "--seccomp-bpf", "-c", "-o", o.strace, "-e", "trace=read,write,readv,writev,recvfrom,sendto,recvmsg,sendmsg,epoll_wait,epoll_pwait,io_uring_enter", jdk(o.t.java)] : []),
+      `-Xms${o.t.heapMb}M`, `-Xmx${o.t.heapMb}M`, `-javaagent:${probe}=out=${o.probeOut}`, ...o.extraJvm],
     launch: o.prep.launch, port, rconPort: port + 1,
     properties: { "level-seed": o.t.seed, "max-players": 500, "spawn-protection": 0, "enforce-secure-profile": false, "max-tick-time": -1, ...o.properties },
     cpuQuotaPct: Math.round(o.cpus * 100), memoryMaxMb: o.t.heapMb + 3072, links: o.prep.links,
