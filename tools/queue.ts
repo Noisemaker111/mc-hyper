@@ -27,6 +27,18 @@ async function waitForCleanTree() {
   }
 }
 
+// Stopping the queue stops the running step the way Ctrl-C would: forward the signal and wait for its own cleanup
+// (it stops its server and bot scopes), then exit. Run it as a unit with KillMode=mixed so only this process gets the
+// signal: systemd-run --user --unit=mchyper-track3-queue -p KillMode=mixed -p TimeoutStopSec=300 bun tools/queue.ts plan.txt
+let current: ReturnType<typeof Bun.spawn> | null = null;
+for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const)
+  process.on(sig, async () => {
+    appendFileSync(log, `\n=== ${sig}: stopping the current step and its servers\n`);
+    if (current) { current.kill(sig); await current.exited; }
+    appendFileSync(log, `=== QUEUE STOPPED ${new Date().toISOString()}\n`);
+    process.exit(143);
+  });
+
 const lines = (await Bun.file(planFile).text()).split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
 for (const [i, line] of lines.entries()) {
   if (i + 1 < from) continue;
@@ -34,7 +46,7 @@ for (const [i, line] of lines.entries()) {
   const head = (await $`git -C ${ROOT} rev-parse --short HEAD`.text()).trim();
   const argv = line.split(/\s+/);
   appendFileSync(log, `\n=== [${i + 1}/${lines.length}] ${new Date().toISOString()} @${head} bun ${line}\n`);
-  const p = Bun.spawn(["bun", ...argv], { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
+  const p = (current = Bun.spawn(["bun", ...argv], { cwd: ROOT, stdout: "pipe", stderr: "pipe" }));
   const pump = async (s: ReadableStream<Uint8Array>) => { for await (const c of s) appendFileSync(log, c); };
   await Promise.all([pump(p.stdout), pump(p.stderr), p.exited]);
   appendFileSync(log, `=== exit ${p.exitCode}\n`);
