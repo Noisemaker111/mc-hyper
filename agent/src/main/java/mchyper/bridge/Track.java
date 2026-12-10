@@ -68,7 +68,7 @@ public final class Track {
         volatile boolean sparse;
         volatile boolean p2;                // pass 2 armed: sweeps read TrackStore, no gather
         volatile String p2state = "not tried";
-        int[] order = new int[0];           // pass 2: slot + 1 of the entry at each position of the previous sweep
+        int[] next = new int[0];            // pass 2: slot + 1 that followed each slot (index slot + 1; index 0 = first) last sweep
 
         Site(int id, String outer, String t, String u, String udesc) {
             this.id = id; this.outer = outer; this.t = t; this.u = u; this.udesc = udesc;
@@ -246,7 +246,7 @@ public final class Track {
     // ---- pass 2 ----
     private static double px, pz, r2;
     private static Object player0;
-    private static int seq;
+    private static int prevSlot;
     private static Object own, seenKey;
     private static int row, rowsVersion;
 
@@ -289,7 +289,7 @@ public final class Track {
         }
         s.gatherNs += System.nanoTime() - t0;
         own = null;
-        seq = 0;
+        prevSlot = -1;
         n = -1;
         player = p;
         thread = Thread.currentThread();
@@ -314,21 +314,28 @@ public final class Track {
             r2 = r * r;
         }
         s.pairs++;
-        // entries come in the same order sweep after sweep: try the slot this position held last time, probe only on a miss
-        int i = seq++;
-        int[] order = s.order;
-        if (i >= order.length) s.order = order = Arrays.copyOf(order, Math.max(1024, i * 2));
-        int sl = order[i] - 1;
+        // entries come in the same order sweep after sweep: try the slot that followed the previous entry last time (an entity
+        // added or removed breaks one link, not every position after it), probe the hash only on a miss
+        int[] next = s.next;
+        if (next.length < TrackStore.cap + 1) s.next = next = Arrays.copyOf(next, TrackStore.cap + 1);
+        int link = prevSlot + 1; // next[0] = first entry's slot; next[k + 1] = the slot after slot k
+        int sl = next[link] - 1;
         if (sl < 0 || sl >= TrackStore.hi || TrackStore.tes[sl] != te) {
             sl = TrackStore.teMap.get(te);
             if (sl < 0) {
-                order[i] = TrackStore.bind(te) + 1;
+                sl = TrackStore.bind(te);
+                if (sl >= 0) {
+                    if (s.next.length < TrackStore.cap + 1) s.next = Arrays.copyOf(s.next, TrackStore.cap + 1);
+                    s.next[link] = sl + 1;
+                }
+                prevSlot = sl;
                 s.called++;
                 ops.update(te, p);
                 return true;
             }
-            order[i] = sl + 1;
+            next[link] = sl + 1;
         }
+        prevSlot = sl;
         TrackStore.visit[sl] = TrackStore.epoch;
         int f = TrackStore.flags[sl];
         if ((f & TrackStore.STOCK) != 0) { s.called++; ops.update(te, p); return true; }
