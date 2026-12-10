@@ -16,8 +16,17 @@ export class FmlHandshake {
     const body = new Reader(r.bytes(len));
     const wrap = (payload: Buffer) => new Writer().str(inner).varInt(payload.length).push(payload).done();
     if (inner !== "fml:handshake") {
-      // Another mod's login channel: we cannot know its reply, so answer "not understood" and let the server decide.
-      this.log?.(`fml: unknown login channel ${inner}, answering not-understood`);
+      const rule = MOD_LOGIN_REPLIES[inner];
+      const payload = body.rest();
+      if (rule && payload[0] === rule.query) {
+        // a client with the same config answers with the same fields under the reply index
+        const reply = Buffer.from(payload);
+        reply[0] = rule.reply;
+        this.respond(tx, wrap(reply));
+        return;
+      }
+      // Unknown mod login channel: answer "not understood" and let the server decide (most mods accept it).
+      this.log?.(`fml: unknown login channel ${inner} (index ${payload[0]}), answering not-understood`);
       this.respond(tx, null);
       return;
     }
@@ -38,6 +47,13 @@ export class FmlHandshake {
     }
   }
 }
+
+/** Mod login queries that must be answered (the server kicks on "not understood"): SimpleChannel index of the query and
+ * of the client's reply, whose fields equal the query's. Zeta (Quark's library): S2CLoginFlag 98 -> C2SLoginFlag 99,
+ * both {BitSet flags, int expectedLength, int expectedHash} (ZetaModInternalNetwork, Zeta 1.0-31). */
+const MOD_LOGIN_REPLIES: Record<string, { query: number; reply: number }> = {
+  "zeta:main": { query: 98, reply: 99 },
+};
 
 function list<T>(r: Reader, f: (r: Reader) => T): T[] {
   const n = r.varInt();
