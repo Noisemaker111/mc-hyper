@@ -12,7 +12,10 @@
 | `java -jar build/mc-hyper.jar track JAR` | lists the per-player tracking sweeps the tracking patch would rewrite in a server jar, with the proved formula and the accessor trees, and why other range loops stay stock |
 | `java -jar build/mc-hyper.jar facts JAR CLASS...` | prints the facts rules see for those classes (internal names); use it to write or debug a rule |
 | `bun agent/check.ts MANIFEST...` | grades manifests against Mojang's official mappings (`server.txt` next to the jar) or runtime names; exits 1 on a misidentified class |
-| `bun agent/prof.ts PROFILE --ticks N [--under REGEX] [--by child\|self\|leaf2]` | main-thread ms/tick under a frame of a bench profile (`.runs/runs/<id>/profile.deobf.collapsed`), split by callee or self frame; the true split of `ChunkMap.move` while `profile.ts` still labels the patch's own frames "chunk sending" |
+| `bun agent/prof.ts PROFILE --ticks N [--under REGEX] [--by child\|self\|leaf2]` | main-thread ms/tick under a frame of a bench profile (`.runs/runs/<id>/profile.deobf.collapsed`), split by callee or self frame |
+| `bun agent/stage.ts RUN_ID...` | tracking stage of profiled runs including the agent's own sweep frames: ms/tick and % of a core |
+| `bun agent/absum.ts --target T --tag TAG [--since PREFIX] [--md]` | interleaved A/B summary per variant (mean and range of TPS, main CPU, chunks/s, RTT, box load) from `results/*.jsonl` |
+| `bun agent/verdict.ts OUT_DIR...` | parity verdict of patched runs from their `out=` manifests: shadow mismatches per patch, tracking pairs skipped/checked, store state; exit 1 on any mismatch |
 | `bun agent/smoke.ts --target T [--bot DIR]` | real server per mode (stock, discover, patch) in a 2-core systemd scope on ports 26000–26299: start, bot joins, clean stop, log errors diffed against stock. Targets: `forge-1.12.2`, `forge-1.20.1` (Track 3's 31 mods), `fabric-1.21` (Fabric API, Lithium, FerriteCore, Krypton). Results in `results/agent/<target>/` |
 
 ## Agent options
