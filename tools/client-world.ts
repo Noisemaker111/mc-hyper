@@ -65,9 +65,12 @@ export function heavyPath(holdTicks: number, sites: Sites): Path {
     ...base.segs,
     // No kill here: /kill plays death animations and poof particles; the base path's mobs just unload 4,000 blocks behind the camera.
     // Three holds long, because at render distance 32 the server's chunk sending is what paces the fill.
+    // Two steps, like the village: `positioned over` reads an unloaded chunk's height as the world floor, so the first teleport goes
+    // to a fixed height (that starts the chunk loads, and the pop-in clock), and 10 ticks later the camera drops to 30 above the ground.
     {
       name: "tp-new", ticks: 3 * H, pos: NEW_TERRAIN, popin: true, shots: popShots("tp-new"), shotAt: 3 * H - 40,
-      run: [`execute positioned ${nx}.5 0 ${nz}.5 positioned over motion_blocking run tp @a ~ ~30 ~ 0 20`],
+      run: [`tp @a ${nx}.5 200 ${nz}.5 0 20`],
+      later: [[10, `execute positioned ${nx}.5 0 ${nz}.5 positioned over motion_blocking run tp @a ~ ~30 ~ 0 20`]],
     },
     { name: "fast-fly", ticks: 400, move: [0, 0, 1.6, 0, 0] },
     { name: "stop-fast", ticks: 2 * H, popin: true, shots: popShots("stop-fast"), shotAt: 2 * H - 40 },

@@ -450,6 +450,8 @@ async function run(o: Opts) {
         const p = parse(text);
         const info = Object.assign({}, ...p.info);
         const segs = segments(p, popin);
+        // A pop-in scene that streamed no terrain means the camera never reached new ground (a failed teleport): say so loudly.
+        for (const s of segs) if (popin.has(s.segment as string) && s.segment !== "stop-fast" && !s.stream_MB) log(`  WARNING ${cfg}: ${s.segment} streamed no terrain; did the camera move?`);
         for (const s of segs) {
           // GPU busy per frame = share of the segment the GPU was executing × mean frame time (gpu_p50 is the GPU's frame period, not its busy time).
           const g = segGpu(r, s.segment as string);
