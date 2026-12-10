@@ -26,12 +26,22 @@ function onExitStopAll() {
   process.on("exit", all);
 }
 
+let scopesOk: boolean | null = null;
+/** systemd user scopes work here (dev-box: yes; a fresh pool VM or container without a user session: no, so the job runs unscoped). */
+function userScopes(): boolean {
+  if (scopesOk === null) {
+    scopesOk = !!Bun.which("systemd-run") && Bun.spawnSync(["systemd-run", "--user", "--scope", "--quiet", "--collect", "true"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+    if (!scopesOk) console.log("[client-launch] no systemd user scopes on this machine; processes run without a cgroup cap");
+  }
+  return scopesOk;
+}
+
 /** Starts cmd in its own cgroup scope (CPU quota, memory cap). stop() tears down the whole scope, children included. */
 export function scoped(o: { cmd: string[]; cwd: string; env: Record<string, string>; cores: number; memGB: number; unit: string; stdin?: "pipe"; stdoutFile?: string }): Scoped {
   onExitStopAll();
   const env = { ...process.env, ...o.env } as Record<string, string>;
   let cmd = o.cmd;
-  if (!IS_WIN) {
+  if (!IS_WIN && userScopes()) {
     cmd = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit", o.unit,
       "-p", `CPUQuota=${o.cores * 100}%`, "-p", `MemoryMax=${o.memGB}G`, "-p", "MemorySwapMax=0", ...o.cmd];
   }
@@ -44,7 +54,7 @@ export function scoped(o: { cmd: string[]; cwd: string; env: Record<string, stri
     if (stopped) return;
     stopped = true;
     live.delete(stop);
-    if (!IS_WIN) Bun.spawnSync(["systemctl", "--user", "stop", `${o.unit}.scope`], { stderr: "ignore" });
+    if (!IS_WIN && userScopes()) Bun.spawnSync(["systemctl", "--user", "stop", `${o.unit}.scope`], { stderr: "ignore" });
     try {
       proc.kill("SIGKILL");
     } catch { /* already gone */ }

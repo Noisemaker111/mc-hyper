@@ -1,4 +1,4 @@
-// Client bench profiles: JFR execution + native-method samples per thread group, split into driver / game / mod / JDK time and top frames.
+// Client bench profiles: JFR execution + native-method samples per thread group, split into driver / game / mod / JDK time, top frames, and per-segment render-thread stages.
 import { join, dirname } from "node:path";
 import { IS_WIN } from "./client-fetch.ts";
 import { threadGroup } from "./client-stats.ts";
@@ -21,13 +21,46 @@ function kind(frames: string[]): string {
   return frames.length && firstOwn === "" ? "jdk" : "other";
 }
 
-/** Runs `jfr print` on a recording and aggregates samples by thread group. */
-export function summarize(jfrFile: string, java: string): Record<string, unknown> {
+/**
+ * Which render stage a render-thread stack belongs to, from any frame on it (first rule that matches wins). This is a measurement
+ * label, not patch logic: it reads the game's and Sodium's own package and class words. "models" is the batched model submit that
+ * 26.x shares between entities and block entities (FeatureRenderDispatcher / ModelFeatureRenderer): in a mob scene it is entity
+ * time, in the storage room block-entity time.
+ */
+const STAGES: [string, RegExp][] = [
+  ["block entities", /blockentity|BlockEntity/],
+  ["meshing (compile/upload)", /SectionCompiler|ChunkBuilder|[Cc]ompileSection|uploadTerrain|[Uu]pload(Chunk|Section|Mesh)|processChunkBuild|ChunkJobResult|BuilderTask|RebuildTask|SortTask|\.compile\b|scheduleRebuild|SectionRenderDispatcher\.(lock|unlock)|buildMesh/],
+  ["entities", /\.entity\.|Entity(Render|Model)|EntityRenderDispatcher|[Ee]xtract(Visible)?Entit|renderEntit|LivingEntity/],
+  ["models (entity/BE submit)", /FeatureRenderDispatcher|ModelFeatureRenderer|SubmitNode|\.model\.|ModelPart/],
+  ["terrain (cull + draw)", /prepareChunkRender|ChunkSectionsToRender|SectionOcclusionGraph|chunk\.|RenderSection|ChunkRenderer|LevelRenderer\.(renderSectionLayer|drawSection|setupRender|cullTerrain)|sodium\.client\.render\.(chunk|viewport)/],
+  ["particles", /[Pp]article/],
+  ["sky/weather/fog", /Sky|Weather|Fog|Cloud/],
+  ["gui/hud", /\.gui\.|Gui(Graphics|Renderer)|Screen/],
+];
+
+function stage(frames: string[]): string {
+  for (const [name, re] of STAGES) if (frames.some((f) => re.test(f))) return name;
+  return "other";
+}
+
+const isDriver = (k: string) => k === "driver (GL/VK call)" || k === "window/swap" || k === "lwjgl other";
+
+export type Window = { name: string; fromWall?: number; toWall?: number };
+
+/** jfr print's "startTime = 14:41:58.123 (2026-12-10)" in this machine's local time -> epoch ms. */
+function startMs(t: string): number | null {
+  const m = /= (\d\d:\d\d:\d\d(?:\.\d+)?) \((\d{4}-\d\d-\d\d)\)/.exec(t);
+  return m ? new Date(`${m[2]}T${m[1]}`).getTime() : null;
+}
+
+/** Runs `jfr print` on a recording and aggregates samples by thread group; with windows, also splits render-thread samples per segment by stage. */
+export function summarize(jfrFile: string, java: string, windows: Window[] = []): Record<string, unknown> {
   const jfr = join(dirname(java), IS_WIN ? "jfr.exe" : "jfr");
-  const r = Bun.spawnSync([jfr, "print", "--events", "jdk.ExecutionSample,jdk.NativeMethodSample", "--stack-depth", "40", jfrFile], { stdout: "pipe", stderr: "pipe", maxBuffer: 2 ** 31 });
+  const r = Bun.spawnSync([jfr, "print", "--events", "jdk.ExecutionSample,jdk.NativeMethodSample", "--stack-depth", "64", jfrFile], { stdout: "pipe", stderr: "pipe", maxBuffer: 2 ** 31 });
   if (r.exitCode !== 0) return { error: r.stderr.toString().slice(0, 400) };
   const groups: Record<string, Bucket> = {};
-  let thread = "", native = false, frames: string[] = [], inStack = false;
+  const segs: Record<string, { samples: number; stages: Record<string, { all: number; driver: number }>; kinds: Record<string, number>; self: Record<string, number> }> = {};
+  let thread = "", native = false, frames: string[] = [], inStack = false, at: number | null = null;
   const flush = () => {
     if (!thread) return;
     const g = threadGroup(thread);
@@ -38,6 +71,19 @@ export function summarize(jfrFile: string, java: string): Record<string, unknown
     b.kinds[k] = (b.kinds[k] ?? 0) + 1;
     if (frames[0]) b.self[frames[0]] = (b.self[frames[0]] ?? 0) + 1;
     for (const f of new Set(frames)) b.inclusive[f] = (b.inclusive[f] ?? 0) + 1;
+    if (g === "render" && at !== null) {
+      const w = windows.find((x) => x.fromWall !== undefined && x.toWall !== undefined && at! >= x.fromWall && at! < x.toWall);
+      if (w) {
+        const s = (segs[w.name] ??= { samples: 0, stages: {}, kinds: {}, self: {} });
+        s.samples++;
+        const st = (s.stages[stage(frames)] ??= { all: 0, driver: 0 });
+        st.all++;
+        if (isDriver(k)) st.driver++;
+        s.kinds[k] = (s.kinds[k] ?? 0) + 1;
+        const own = frames.find((f) => !/^(java|jdk|org\.lwjgl|hyperprobe)/.test(f));
+        if (own) s.self[own] = (s.self[own] ?? 0) + 1;
+      }
+    }
   };
   for (const line of r.stdout.toString().split("\n")) {
     const t = line.trim();
@@ -47,6 +93,9 @@ export function summarize(jfrFile: string, java: string): Record<string, unknown
       frames = [];
       native = t.startsWith("jdk.Native");
       inStack = false;
+      at = null;
+    } else if (t.startsWith("startTime = ")) {
+      at = startMs(t);
     } else if (t.startsWith("sampledThread = ")) {
       thread = /"([^"]*)"/.exec(t)?.[1] ?? "";
     } else if (t.startsWith("stackTrace = [")) {
@@ -67,5 +116,12 @@ export function summarize(jfrFile: string, java: string): Record<string, unknown
       inclusive: top(Object.fromEntries(Object.entries(b.inclusive).filter(([k]) => !/^(java|jdk)\./.test(k))), 25, b.samples),
     };
   }
+  // Per segment, render thread: % of samples per stage, and how much of that stage is inside the driver (GL/VK calls, swap).
+  out.renderSegments = Object.fromEntries(Object.entries(segs).map(([name, s]) => [name, {
+    samples: s.samples,
+    stages: Object.fromEntries(Object.entries(s.stages).sort((a, b) => b[1].all - a[1].all).map(([k, v]) => [k, { pct: +((100 * v.all) / s.samples).toFixed(1), driverPct: +((100 * v.driver) / s.samples).toFixed(1) }])),
+    kinds: Object.fromEntries(top(s.kinds, 8, s.samples)),
+    topOwnFrames: top(s.self, 8, s.samples),
+  }]));
   return out;
 }

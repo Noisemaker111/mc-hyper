@@ -1,14 +1,22 @@
 // Client benchmark: real Minecraft clients (vanilla GL/Vulkan, Sodium, Sodium+Nvidium) on a seeded world and fixed camera path, per-frame JSONL + screenshot parity.
 //
-//   bun tools/client-bench.ts run [--version 26.3] [--configs a,b] [--repeats 2] [--size 1280x720] [--rd 8] [--hold 20] [--seed 4242]
-//                                 [--cores 3] [--mem 6] [--tag mesa] [--shots xvfb|gl|none] [--jfr]
-//                                 --jfr: JFR profile of the camera path per run -> results/client/<run>/profile/ (driver/game/mod split)
+//   bun tools/client-bench.ts run [--version 26.3] [--configs a,b] [--repeats 2] [--size 1280x720] [--rd 8|16,32] [--hold 20] [--seed 4242]
+//                                 [--scene base|heavy] [--cores 3] [--mem 6] [--tag mesa] [--shots xvfb|gl|none] [--jfr]
+//                                 --scene heavy: the base path plus teleport into new terrain, 32 blocks/s flight and stop (pop-in),
+//                                   a village, a ~2,600 block-entity storage room, 1,000 and 3,000 mob farms (client-world.ts heavyPath)
+//                                 --rd 16,32: every render distance in one run, interleaved with the configs (one world covers the largest)
+//                                 --jfr: JFR profile of the camera path per run -> results/client/<run>/profile/ (driver/game/mod split, per-segment stages)
+//   bun tools/client-bench.ts world [--scene heavy] [--rd 32]   pregenerate the seeded world with the dedicated server only (no GPU), and pack it
+//                                 as .runs/client/worlds/<name>.tar.gz; run it in the pool so the PC never generates terrain:
+//                                 compute --cloud --out ".runs/client/worlds/*" -- bun tools/client-bench.ts world --scene heavy --rd 32
+//                                 A run unpacks that tarball into the cache when the cache lacks the world.
 //   bun tools/client-bench.ts doctor             seconds-long check (JDK, probe build, GPU, hidden desktop or Xvfb) before a real run
 //   bun tools/client-bench.ts report [runId]     per-segment table of a run under results/client/
 //   bun tools/client-bench.ts profile [runId]    re-summarize a run's JFR recordings
 //   bun tools/client-bench.ts parity [runId]     screenshot diffs against vanilla-gl and vanilla-vs-vanilla noise
 //   bun tools/client-bench.ts means [runId]      means.jsonl: each config × segment averaged over repeats (with p50/p99/GPU ranges), the PERF tables' source
 //
+// Per-frame logs stay in .runs/client/<run>/frames; results/ keeps summary, means, parity, profiles and per-segment frame-time histograms.
 // Linux (dev-box): each client runs in a systemd --user scope (CPU quota, memory cap) on its own Xvfb with Mesa (llvmpipe / lavapipe):
 // correctness and parity only, never timing claims. Windows (Jon's RTX 3070): `compute run --need rtx3070 -- bun tools/client-bench.ts run --tag 3070`
 // launches every client on an invisible desktop and waits while the GPU is busy with something it did not start.
@@ -16,12 +24,12 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statS
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { buildProbe, fetchClient, fetchFabric, fetchJdk, fetchModrinth, fetchServer, IS_WIN, rulesAllow, versionJson, type VersionJson } from "./client-fetch.ts";
+import { buildProbe, fetchClient, fetchFabric, fetchJdk, fetchModrinth, fetchServer, IS_WIN, rulesAllow, versionJson, WIN_TAR, type VersionJson } from "./client-fetch.ts";
 import { decodePng, diff, encodePng, fromRaw, shrink, blank, type Img } from "./client-image.ts";
 import { gpuStatus, launchHidden, scoped, startXvfb, type Display } from "./client-launch.ts";
 import { summarize } from "./client-profile.ts";
-import { frameStats, parse, segments, topThreads } from "./client-stats.ts";
-import { benchPath, copyWorld, createWorld, dataPackFormat, pathTicks, worldCacheDir, writeDatapack, type Path } from "./client-world.ts";
+import { frameStats, HIST_EDGES, parse, segments, segWindows, topThreads } from "./client-stats.ts";
+import { benchPath, copyWorld, dataPackFormat, heavyPath, pathTicks, pregenWorld, shotLabels, worldCacheDir, writeDatapack, type Path, type Sites } from "./client-world.ts";
 
 const REPO = join(import.meta.dir, "..");
 const RUNS = join(REPO, ".runs", "client");
@@ -41,7 +49,7 @@ const MODS: Record<string, Record<string, string>> = {
 };
 
 type Opts = {
-  version: string; configs: string[]; repeats: number; w: number; h: number; rd: number; holdSecs: number; seed: string;
+  version: string; configs: string[]; repeats: number; w: number; h: number; rds: number[]; holdSecs: number; seed: string; scene: "base" | "heavy";
   cores: number; memGB: number; tag: string; shots: "xvfb" | "gl" | "none"; port: number; jfr: boolean;
 };
 
@@ -54,11 +62,13 @@ function parseArgs(argv: string[]): { cmd: string; o: Opts; rest: string[] } {
   const [w, h] = get("size", IS_WIN ? "1920x1080" : "1280x720").split("x").map(Number);
   const o: Opts = {
     version: get("version", "26.3"), configs: get("configs", Object.keys(CONFIGS).join(",")).split(","),
-    repeats: +get("repeats", "2"), w, h, rd: +get("rd", "8"), holdSecs: +get("hold", IS_WIN ? "10" : "20"), seed: get("seed", "4242"),
-    cores: +get("cores", "3"), memGB: +get("mem", "6"), tag: get("tag", IS_WIN ? "gpu" : "mesa"),
+    repeats: +get("repeats", "2"), w, h, rds: get("rd", "8").split(",").map(Number), scene: get("scene", "base") as Opts["scene"], holdSecs: +get("hold", IS_WIN ? "10" : "20"), seed: get("seed", "4242"),
+    // Windows: 8 cores (a typical gaming CPU; 3 was the dev-box cgroup size and starves meshing), 10 GB so render distance 32 fits.
+    cores: +get("cores", IS_WIN ? "8" : "3"), memGB: +get("mem", IS_WIN ? "10" : "6"), tag: get("tag", IS_WIN ? "gpu" : "mesa"),
     shots: get("shots", IS_WIN ? "gl" : "xvfb") as Opts["shots"], port: +get("port", "26600"),
     jfr: argv.includes("--jfr"),
   };
+  if (o.scene !== "base" && o.scene !== "heavy") throw new Error(`unknown scene ${o.scene}`);
   for (const c of o.configs) if (!CONFIGS[c]) throw new Error(`unknown config ${c}; known: ${Object.keys(CONFIGS).join(", ")}`);
   return { cmd, o, rest: argv.slice(1).filter((a, i, all) => !a.startsWith("--") && !(i > 0 && all[i - 1].startsWith("--"))) };
 }
@@ -151,7 +161,7 @@ function segGpu(r: RunOut, seg: string): { gpu_util: number; gpu_mhz: number } |
   return { gpu_util: m("util"), gpu_mhz: m("mhz") };
 }
 
-async function runClient(ctx: Ctx, cfgName: string, dir: string, worldSrc: string, path: Path, shots: boolean): Promise<RunOut> {
+async function runClient(ctx: Ctx, cfgName: string, dir: string, worldSrc: string, path: Path, shots: boolean, rd: number): Promise<RunOut> {
   const { o, v } = ctx;
   const cfg = CONFIGS[cfgName];
   rmSync(dir, { recursive: true, force: true });
@@ -161,7 +171,7 @@ async function runClient(ctx: Ctx, cfgName: string, dir: string, worldSrc: strin
   mkdirSync(shotDir, { recursive: true });
   copyWorld(worldSrc, join(gameDir, "saves", "bench"));
   writeDatapack(join(gameDir, "saves", "bench"), path, ctx.format);
-  writeFileSync(join(gameDir, "options.txt"), optionsTxt(o.rd));
+  writeFileSync(join(gameDir, "options.txt"), optionsTxt(rd));
   if (cfg.mods.length) {
     mkdirSync(join(gameDir, "mods"), { recursive: true });
     for (const m of cfg.mods) cpSync(ctx.mods[m].path, join(gameDir, "mods", ctx.mods[m].path.split(/[\\/]/).pop()!));
@@ -340,22 +350,54 @@ async function setup(o: Opts): Promise<Ctx> {
   return { o, v, java, client, probe, fabric, mods, format: await dataPackFormat(client.clientJar) };
 }
 
-/** Seeded world with the whole path generated: dedicated server creates it, one vanilla client flies the path once and saves on exit. */
-async function template(ctx: Ctx, path: Path): Promise<string> {
-  const { o } = ctx;
+function scenePath(scene: Opts["scene"], holdTicks: number, sites: Sites): Path {
+  return scene === "heavy" ? heavyPath(holdTicks, sites) : benchPath(holdTicks);
+}
+
+type World = { dir: string; sites: Sites; name: string };
+const worldName = (o: Opts) => `${o.scene}-rd${Math.max(...o.rds)}`;
+const worldTar = (o: Opts) => join(RUNS, "worlds", `${o.version}-seed${o.seed}-${worldName(o)}.tar.gz`);
+
+/** Pregenerates the scene's world for the largest render distance asked (server only) and packs it into .runs/client/worlds for transport. */
+async function world(o: Opts): Promise<World> {
+  const v = await versionJson(o.version);
+  const java = await fetchJdk(v.javaVersion?.majorVersion ?? 8);
+  const client = await fetchClient(v);
+  const format = await dataPackFormat(client.clientJar);
   const base = worldCacheDir(o.version, o.seed);
-  const tpl = join(base, `template-rd${o.rd}`);
-  if (existsSync(join(tpl, "level.dat"))) return tpl;
-  log(`creating world seed ${o.seed} for ${o.version}`);
-  const serverJar = await fetchServer(ctx.v);
-  const world = await createWorld({ java: ctx.java, serverJar, dir: join(base, "server"), seed: o.seed, port: o.port, datapack: (w) => writeDatapack(w, path, ctx.format), log });
-  log("generating the camera path's chunks with one vanilla client pass");
-  const prepCfg = ctx.o.configs.find((c) => CONFIGS[c].loader === "vanilla") ?? "vanilla-gl";
-  const r = await runClient(ctx, prepCfg, join(RUNS, `prep-${o.version}-${o.seed}`), world, path, false);
-  const saved = join(r.dir, "game", "saves", "bench");
-  if (!r.ok || !existsSync(join(saved, "level.dat"))) throw new Error(`prep run failed: ${r.reason}; see ${r.dir}`);
-  copyWorld(saved, tpl);
-  return tpl;
+  const name = worldName(o);
+  const g = await pregenWorld({
+    java, serverJar: await fetchServer(v), dir: join(base, `server-${name}`), seed: o.seed, port: o.port, rd: Math.max(...o.rds),
+    cores: o.cores, memGB: Math.max(o.memGB, 6), format, path: (s) => scenePath(o.scene, Math.round(o.holdSecs * 20), s), log,
+  });
+  const dir = join(base, name);
+  copyWorld(g.world, dir);
+  writeFileSync(join(dir, "hyper-world.json"), JSON.stringify({ scene: o.scene, rd: Math.max(...o.rds), seed: o.seed, version: o.version, sites: g.sites, chunks: g.chunks, pregenSecs: g.secs, host: hostname() }, null, 1));
+  rmSync(join(base, `server-${name}`), { recursive: true, force: true });
+  mkdirSync(join(RUNS, "worlds"), { recursive: true });
+  const tar = worldTar(o);
+  const r = Bun.spawnSync(IS_WIN ? [WIN_TAR, "-czf", tar, "-C", base, name] : ["tar", "-czf", tar, "-C", base, name], { stderr: "pipe" });
+  if (r.exitCode !== 0) throw new Error(`could not pack ${dir}: ${r.stderr.toString()}`);
+  log(`world ${name}: ${g.chunks} chunks, village ${JSON.stringify(g.sites.village)}; packed ${(statSync(tar).size / 1e6).toFixed(0)} MB -> ${tar}`);
+  return { dir, sites: g.sites, name };
+}
+
+/** The run's world: the cache, else the tarball a pool job brought back, else generated here (slow, CPU-heavy: prefer `world` in the pool). */
+async function template(o: Opts): Promise<World> {
+  const name = worldName(o);
+  const base = worldCacheDir(o.version, o.seed);
+  const dir = join(base, name);
+  const metaFile = join(dir, "hyper-world.json");
+  if (!existsSync(metaFile) && existsSync(worldTar(o))) {
+    log(`unpacking ${worldTar(o)}`);
+    mkdirSync(base, { recursive: true });
+    rmSync(dir, { recursive: true, force: true });
+    const r = Bun.spawnSync(IS_WIN ? [WIN_TAR, "-xzf", worldTar(o), "-C", base] : ["tar", "-xzf", worldTar(o), "-C", base], { stderr: "pipe" });
+    if (r.exitCode !== 0) throw new Error(`could not unpack ${worldTar(o)}: ${r.stderr.toString()}`);
+  }
+  if (existsSync(metaFile)) return { dir, sites: JSON.parse(readFileSync(metaFile, "utf8")).sites, name };
+  log(`no pregenerated ${name} world; generating it on this machine (use the pool: bun tools/client-bench.ts world in compute --cloud)`);
+  return world(o);
 }
 
 async function waitForIdleGpu() {
@@ -372,53 +414,70 @@ async function waitForIdleGpu() {
   }
 }
 
+/** One client run's directory name under .runs/client/<run>/ (runs from before multi-rd have no rd in the name). */
+const runDir = (meta: { rds?: number[] }, cfg: string, rd: number, rep: number) => (meta.rds ? `${cfg}-rd${rd}-r${rep}` : `${cfg}-r${rep}`);
+
 async function run(o: Opts) {
   const ctx = await setup(o);
-  const path = benchPath(Math.round(o.holdSecs * 20));
-  const tpl = await template(ctx, path);
+  const tpl = await template(o);
+  const path = scenePath(o.scene, Math.round(o.holdSecs * 20), tpl.sites);
   const runId = `${new Date().toISOString().slice(0, 10)}-${o.tag}-${o.version}`;
   const resDir = join(RESULTS, runId);
-  mkdirSync(join(resDir, "frames"), { recursive: true });
   mkdirSync(join(resDir, "shots"), { recursive: true });
+  mkdirSync(join(RUNS, runId, "frames"), { recursive: true });
   const meta = {
     runId, version: o.version, host: hostname(), os: process.platform, configs: o.configs, repeats: o.repeats, size: `${o.w}x${o.h}`,
-    renderDistance: o.rd, holdSecs: o.holdSecs, seed: o.seed, cores: o.cores, memGB: o.memGB, java: ctx.java, fabricLoader: ctx.fabric?.loader,
-    mods: Object.fromEntries(Object.entries(ctx.mods).map(([k, m]) => [k, m.version])), gpu: gpuStatus()?.name ?? null,
-    path, timingValid: IS_WIN && !!gpuStatus(), started: new Date().toISOString(),
+    scene: o.scene, rds: o.rds, renderDistance: o.rds[0], world: tpl.name, sites: tpl.sites, holdSecs: o.holdSecs, seed: o.seed, cores: o.cores, memGB: o.memGB,
+    java: ctx.java, fabricLoader: ctx.fabric?.loader, mods: Object.fromEntries(Object.entries(ctx.mods).map(([k, m]) => [k, m.version])), gpu: gpuStatus()?.name ?? null,
+    histEdgesMs: HIST_EDGES, path, timingValid: IS_WIN && !!gpuStatus(), started: new Date().toISOString(),
   };
   writeFileSync(join(resDir, "run.json"), JSON.stringify(meta, null, 1));
+  const popin = new Set(path.segs.filter((s) => s.popin).map((s) => s.name));
+  const { steps } = shotLabels(path);
   const summary: string[] = [];
-  // Interleave: every config once per repeat, so drift on a shared box hits all configs alike.
+  // Interleave: every config at every render distance once per repeat, so drift on a shared box hits all of them alike.
   for (let rep = 1; rep <= o.repeats; rep++) {
-    for (const cfg of o.configs) {
-      if (IS_WIN) await waitForIdleGpu();
-      log(`${cfg} rep ${rep}/${o.repeats}`);
-      const dir = join(RUNS, runId, `${cfg}-r${rep}`);
-      const r = await runClient(ctx, cfg, dir, tpl, path, o.shots !== "none");
-      const text = existsSync(r.probe) ? readFileSync(r.probe, "utf8") : "";
-      writeFileSync(join(resDir, "frames", `${cfg}-r${rep}.jsonl.gz`), gzipSync(text));
-      const p = parse(text);
-      const info = Object.assign({}, ...p.info);
-      const segs = segments(p);
-      for (const s of segs) {
-        // GPU busy per frame = share of the segment the GPU was executing × mean frame time (gpu_p50 is the GPU's frame period, not its busy time).
-        const g = segGpu(r, s.segment as string);
-        const busy = g && typeof s.fps === "number" ? Math.round((g.gpu_util / 100) * (1000 / s.fps) * 1000) / 1000 : null;
-        summary.push(JSON.stringify({ run: runId, config: cfg, rep, ok: r.ok, ...s, ...(g ?? {}), gpu_busy_ms: busy }));
+    for (const rd of o.rds) {
+      for (const cfg of o.configs) {
+        if (IS_WIN) await waitForIdleGpu();
+        log(`${cfg} rd ${rd} rep ${rep}/${o.repeats}`);
+        const name = runDir(meta, cfg, rd, rep);
+        const dir = join(RUNS, runId, name);
+        const r = await runClient(ctx, cfg, dir, tpl.dir, path, o.shots !== "none", rd);
+        const text = existsSync(r.probe) ? readFileSync(r.probe, "utf8") : "";
+        // Per-frame logs stay out of git: .runs/client/<run>/frames.
+        writeFileSync(join(RUNS, runId, "frames", `${name}.jsonl.gz`), gzipSync(text));
+        const p = parse(text);
+        const info = Object.assign({}, ...p.info);
+        const segs = segments(p, popin);
+        for (const s of segs) {
+          // GPU busy per frame = share of the segment the GPU was executing × mean frame time (gpu_p50 is the GPU's frame period, not its busy time).
+          const g = segGpu(r, s.segment as string);
+          const busy = g && typeof s.fps === "number" ? Math.round((g.gpu_util / 100) * (1000 / s.fps) * 1000) / 1000 : null;
+          summary.push(JSON.stringify({ run: runId, config: cfg, rd, rep, ok: r.ok, ...s, ...(g ?? {}), gpu_busy_ms: busy }));
+        }
+        // Pop-in seen on screen (GL readback only): each step shot vs its segment's settled checkpoint, % pixels off by > 8/255.
+        const converge: Record<string, number> = {};
+        for (const st of steps) {
+          const a = r.shots[st.label], b = r.shots[st.seg];
+          if (a && b) converge[st.label] = diff(decodePng(readFileSync(a)), decodePng(readFileSync(b))).pctOver8;
+        }
+        const whole = p.frames.length > 2 ? frameStats(p.frames, p.threads) : null;
+        summary.push(JSON.stringify({ run: runId, config: cfg, rd, rep, ok: r.ok, reason: r.reason, segment: "_run", renderer: info.glRenderer ?? null, glVersion: info.glVersion ?? null, frameKind: info.frameKind ?? null, hooks: p.hooks.length, notes: p.notes, settle: r.settle, converge, modLines: r.modLines, gpuSamples: r.gpuSamples.length, topThreads: topThreads(p), callers: Object.fromEntries(Object.entries(p.callers).sort((a, b) => b[1] - a[1]).slice(0, 30)), ...(whole ?? {}) }));
+        // Small previews go in git (rep 1: checkpoints, plus vanilla's pop-in steps); full-size shots stay in .runs.
+        if (rep === 1) {
+          for (const [label, f] of Object.entries(r.shots)) {
+            if (label.endsWith("-b") || (steps.some((s) => s.label === label) && !cfg.startsWith("vanilla"))) continue;
+            writeFileSync(join(resDir, "shots", `${cfg}-rd${rd}-${label}.png`), encodePng(shrink(decodePng(readFileSync(f)), 4)));
+          }
+        }
+        if (o.jfr && existsSync(join(dir, "path.jfr"))) {
+          mkdirSync(join(resDir, "profile"), { recursive: true });
+          writeFileSync(join(resDir, "profile", `${name}.json`), JSON.stringify(summarize(join(dir, "path.jfr"), ctx.java, segWindows(p)), null, 1));
+        }
+        log(`  ${cfg} rd ${rd} rep ${rep}: ${r.ok ? "ok" : "FAILED"} (${r.reason}); ${p.frames.length} frames, ${segs.length} segments`);
+        writeFileSync(join(resDir, "summary.jsonl"), summary.join("\n") + "\n");
       }
-      const whole = p.frames.length > 2 ? frameStats(p.frames, p.threads) : null;
-      summary.push(JSON.stringify({ run: runId, config: cfg, rep, ok: r.ok, reason: r.reason, segment: "_run", renderer: info.glRenderer ?? null, glVersion: info.glVersion ?? null, frameKind: info.frameKind ?? null, hooks: p.hooks.length, notes: p.notes, settle: r.settle, modLines: r.modLines, gpuSamples: r.gpuSamples.length, topThreads: topThreads(p), callers: Object.fromEntries(Object.entries(p.callers).sort((a, b) => b[1] - a[1]).slice(0, 30)), ...(whole ?? {}) }));
-      // Small previews go in git; full-size shots stay in .runs.
-      for (const [label, f] of Object.entries(r.shots)) {
-        if (label.endsWith("-b")) continue;
-        writeFileSync(join(resDir, "shots", `${cfg}-r${rep}-${label}.png`), encodePng(shrink(decodePng(readFileSync(f)), 4)));
-      }
-      if (o.jfr && existsSync(join(dir, "path.jfr"))) {
-        mkdirSync(join(resDir, "profile"), { recursive: true });
-        writeFileSync(join(resDir, "profile", `${cfg}-r${rep}.json`), JSON.stringify(summarize(join(dir, "path.jfr"), ctx.java), null, 1));
-      }
-      log(`  ${cfg} rep ${rep}: ${r.ok ? "ok" : "FAILED"} (${r.reason}); ${p.frames.length} frames, ${segs.length} segments`);
-      writeFileSync(join(resDir, "summary.jsonl"), summary.join("\n") + "\n");
     }
   }
   await parity(runId);
@@ -426,28 +485,37 @@ async function run(o: Opts) {
   report(runId);
 }
 
-/** Each config × segment averaged over its repeats -> results/client/<run>/means.jsonl (ranges kept for p50, p99 and GPU busy). */
+/** Each config × render distance × segment averaged over its repeats -> results/client/<run>/means.jsonl (ranges kept for p50, p99, GPU busy, pop-in). */
 function means(runId: string) {
+  const meta = JSON.parse(readFileSync(join(RESULTS, runId, "run.json"), "utf8"));
   const rows = readFileSync(join(RESULTS, runId, "summary.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  const keys = ["fps", "ft_p50", "ft_p95", "ft_p99", "cpu_mean", "gpu_util", "gpu_busy_ms", "calls", "drawCalls", "draws"];
-  const ranged = new Set(["ft_p50", "ft_p99", "gpu_busy_ms"]);
+  const keys = ["fps", "ft_p50", "ft_p95", "ft_p99", "ft_p999", "ft_max", "over144_pct", "over60_pct", "cpu_mean", "gpu_util", "gpu_busy_ms", "calls", "drawCalls", "draws",
+    "stream_MB", "drawn50_ms", "drawn90_ms", "drawn99_ms", "drawn100_ms"];
+  const ranged = new Set(["ft_p50", "ft_p99", "gpu_busy_ms", "drawn90_ms", "drawn100_ms"]);
   const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
   const out: string[] = [];
-  const pairs = [...new Set(rows.filter((r) => r.segment !== "_run").map((r) => `${r.config}\u0000${r.segment}`))];
-  for (const pair of pairs) {
-    const [config, segment] = pair.split("\u0000");
-    const rs = rows.filter((r) => r.config === config && r.segment === segment);
-    const o: Record<string, unknown> = { config, segment, n: rs.length };
+  const rdOf = (r: { rd?: number }) => r.rd ?? meta.renderDistance;
+  const keysOf = [...new Set(rows.filter((r) => r.segment !== "_run").map((r) => `${r.config}\u0000${rdOf(r)}\u0000${r.segment}`))];
+  for (const key of keysOf) {
+    const [config, rdS, segment] = key.split("\u0000");
+    const rs = rows.filter((r) => r.config === config && String(rdOf(r)) === rdS && r.segment === segment);
+    const o: Record<string, unknown> = { config, rd: +rdS, segment, n: rs.length };
     for (const k of keys) {
       const v = rs.map((r) => r[k]).filter((x): x is number => typeof x === "number");
+      if (!v.length && k.startsWith("drawn")) continue;
+      if (!v.length && k === "stream_MB") continue;
       o[k] = v.length ? +avg(v).toFixed(3) : null;
       if (ranged.has(k) && v.length) o[`${k}_range`] = [Math.min(...v), Math.max(...v)];
     }
     o.render_cores = +avg(rs.map((r) => r.cores?.render ?? 0)).toFixed(2);
+    o.mesh_cores = +avg(rs.map((r) => r.cores?.mesh ?? 0)).toFixed(2);
+    // Summed frame-time histogram over the repeats (edges in run.json histEdgesMs): the downsampled stand-in for per-frame logs.
+    const hs = rs.map((r) => r.hist).filter(Array.isArray) as number[][];
+    if (hs.length) o.hist = hs[0].map((_, i) => hs.reduce((n, h) => n + (h[i] ?? 0), 0));
     out.push(JSON.stringify(o));
   }
   writeFileSync(join(RESULTS, runId, "means.jsonl"), out.join("\n") + "\n");
-  log(`means: ${out.length} config × segment rows -> results/client/${runId}/means.jsonl`);
+  log(`means: ${out.length} config × rd × segment rows -> results/client/${runId}/means.jsonl`);
 }
 
 function latest(): string {
@@ -456,29 +524,31 @@ function latest(): string {
   return runs[0];
 }
 
-/** Each config's checkpoint shots vs vanilla-gl rep 1; vanilla-gl rep 2 vs rep 1 is the noise floor. Full-size shots from .runs. */
+/** Each config's checkpoint shots vs vanilla-gl rep 1 at the same render distance; vanilla-gl rep 2+ vs rep 1 is the noise floor. Full-size shots from .runs. */
 async function parity(runId: string) {
   const meta = JSON.parse(readFileSync(join(RESULTS, runId, "run.json"), "utf8"));
-  const shot = (cfg: string, rep: number, label: string) => join(RUNS, runId, `${cfg}-r${rep}`, "shots", `${label}.png`);
-  const labels = (meta.path as Path).segs.filter((s) => s.shotAt !== undefined).map((s) => s.name);
+  const rds: number[] = meta.rds ?? [meta.renderDistance];
+  const shot = (cfg: string, rd: number, rep: number, label: string) => join(RUNS, runId, runDir(meta, cfg, rd, rep), "shots", `${label}.png`);
+  const labels = shotLabels(meta.path as Path).checkpoints;
   const base = "vanilla-gl";
   const lines: string[] = [];
-  for (const cfg of meta.configs as string[]) {
+  for (const rd of rds) for (const cfg of meta.configs as string[]) {
     for (let rep = 1; rep <= meta.repeats; rep++) {
       if (cfg === base && rep === 1) continue;
       for (const label of labels) {
-        const a = shot(base, 1, label), b = shot(cfg, rep, label);
+        const a = shot(base, rd, 1, label), b = shot(cfg, rd, rep, label);
+        const other = runDir(meta, cfg, rd, rep);
         if (!existsSync(a) || !existsSync(b)) {
-          lines.push(JSON.stringify({ run: runId, label, base: `${base}-r1`, other: `${cfg}-r${rep}`, missing: true }));
+          lines.push(JSON.stringify({ run: runId, rd, label, base: runDir(meta, base, rd, 1), other, missing: true }));
           continue;
         }
         const A = decodePng(readFileSync(a)), B = decodePng(readFileSync(b));
         const heat: Img = blank(A.w, A.h);
         const d = diff(A, B, heat);
-        writeFileSync(join(RUNS, runId, `${cfg}-r${rep}`, "shots", `${label}-vs-${base}.png`), encodePng(heat));
+        writeFileSync(join(RUNS, runId, other, "shots", `${label}-vs-${base}.png`), encodePng(heat));
         const kind = cfg === base ? "noise" : "config";
-        lines.push(JSON.stringify({ run: runId, label, base: `${base}-r1`, other: `${cfg}-r${rep}`, kind, ...d }));
-        if (cfg !== base && rep === 1) writeFileSync(join(RESULTS, runId, "shots", `${cfg}-${label}-diff.png`), encodePng(shrink(heat, 4)));
+        lines.push(JSON.stringify({ run: runId, rd, label, base: runDir(meta, base, rd, 1), other, kind, ...d }));
+        if (cfg !== base && rep === 1) writeFileSync(join(RESULTS, runId, "shots", `${cfg}-rd${rd}-${label}-diff.png`), encodePng(shrink(heat, 4)));
       }
     }
   }
@@ -488,11 +558,11 @@ async function parity(runId: string) {
 
 function report(runId: string) {
   const rows = readFileSync(join(RESULTS, runId, "summary.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  const cols = ["config", "rep", "segment", "fps", "ft_p50", "ft_p95", "ft_p99", "cpu_mean", "gpu_p50", "gpu_util", "gpu_busy_ms", "calls", "drawCalls", "draws", "upload_MBps", "copy_MBps"];
+  const cols = ["config", "rd", "rep", "segment", "fps", "ft_p50", "ft_p99", "ft_max", "over144_pct", "cpu_mean", "gpu_util", "gpu_busy_ms", "calls", "draws", "copy_MBps", "drawn90_ms", "drawn100_ms"];
   console.log(`\nresults/client/${runId}/summary.jsonl`);
   console.log(cols.join("\t") + "\tmesh cores\tserver cores");
   for (const r of rows.filter((r) => r.segment !== "_run")) console.log(cols.map((c) => r[c] ?? "-").join("\t") + `\t${r.cores?.mesh ?? "-"}\t${r.cores?.server ?? "-"}`);
-  for (const r of rows.filter((r) => r.segment === "_run")) console.log(`${r.config} r${r.rep}: ${r.ok ? "ok" : "FAILED"} ${r.reason}; renderer ${r.renderer}; frame hook ${r.frameKind}; ${r.hooks} hooked methods; settle ${JSON.stringify(Object.fromEntries(Object.entries(r.settle ?? {}).map(([k, v]) => [k, (v as { pctOver8: number }).pctOver8])))}`);
+  for (const r of rows.filter((r) => r.segment === "_run")) console.log(`${r.config} rd ${r.rd ?? "-"} r${r.rep}: ${r.ok ? "ok" : "FAILED"} ${r.reason}; renderer ${r.renderer}; frame hook ${r.frameKind}; ${r.hooks} hooked methods; converge ${JSON.stringify(r.converge ?? {})}`);
   const par = join(RESULTS, runId, "parity.jsonl");
   if (existsSync(par)) {
     console.log("\nparity vs vanilla-gl r1 (% pixels off by > 8/255, mean abs diff)");
@@ -544,10 +614,13 @@ else if (cmd === "profile") {
   mkdirSync(join(RESULTS, runId, "profile"), { recursive: true });
   for (const d of readdirSync(join(RUNS, runId))) {
     const f = join(RUNS, runId, d, "path.jfr");
-    if (existsSync(f)) writeFileSync(join(RESULTS, runId, "profile", `${d}.json`), JSON.stringify(summarize(f, java), null, 1));
+    const probe = join(RUNS, runId, d, "probe.jsonl");
+    const windows = existsSync(probe) ? segWindows(parse(readFileSync(probe, "utf8"))) : [];
+    if (existsSync(f)) writeFileSync(join(RESULTS, runId, "profile", `${d}.json`), JSON.stringify(summarize(f, java, windows), null, 1));
   }
   log(`profiles -> results/client/${runId}/profile/`);
 }
+else if (cmd === "world") await world(o);
 else if (cmd === "report") report(rest[0] ?? latest());
 else if (cmd === "means") means(rest[0] ?? latest());
 else if (cmd === "parity") await parity(rest[0] ?? latest()).then(() => report(rest[0] ?? latest()));

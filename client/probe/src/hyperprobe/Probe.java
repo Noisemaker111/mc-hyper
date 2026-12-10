@@ -31,7 +31,7 @@ import hyperprobe.boot.Bridge;
  * Records (one JSON object per line, "k" = kind):
  *   frame   i, t (ns since first frame), dt (ns since previous boundary), cpu (render-thread CPU ns), gpu (ns or null), counters
  *   threads t, cpu {thread name: cumulative CPU ns}       every 250 ms
- *   mark    i, t, label                                  from "hyper:<kind>:<label>" lines in the game log
+ *   mark    i, t, wall (epoch ms), label                 from "hyper:<kind>:<label>" lines in the game log
  *   info / note / vram / hooks / end
  */
 public final class Probe {
@@ -149,7 +149,8 @@ public final class Probe {
         String m;
         while ((m = marks.poll()) != null) {
             emitApi();
-            emit("{\"k\":\"mark\",\"i\":" + frame + ",\"t\":" + (now - t0) + ",\"label\":" + q(m) + "}");
+            // wall = epoch ms, so JFR samples (wall-clock stamped) can be split per segment.
+            emit("{\"k\":\"mark\",\"i\":" + frame + ",\"t\":" + (now - t0) + ",\"wall\":" + System.currentTimeMillis() + ",\"label\":" + q(m) + "}");
             if (m.startsWith("cp:") && shotsDir != null) {
                 shotLabel = m.substring(3);
             }
