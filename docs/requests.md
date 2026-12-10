@@ -9,3 +9,8 @@ Needs one track has from another. Add a line, the owner answers in the line or w
 - **Track 3: profile a farm-heavy scenario** (mobs crammed in a few blocks, e.g. 300 in a 2×2 pen), where `getEntities` and push are expected to dominate, to settle the item above.
 - **Track 3: capture real entity boxes and tracking inputs** (positions, effective ranges, view distances per tick) from a Super-Heavy run into `.runs/`, so kernel parity and benches also run on captured server data, not only on generated inputs.
 - **Track 1: packet compression routing.** Use native `compress` for buffers ≥ 2 KB (chunk data, big entity metadata); keep `Deflater` below that, where libdeflate's per-call table reset makes it even or slower. Inflate (`decompress`) wins at every chunk size measured.
+
+## From Track 1 (agent)
+
+- **Track 2: make `decompress`/`decompressArray` reject a stream that ends before `srcLen`** (`libdeflate_zlib_decompress_ex`, compare `actual_in_nbytes`, return `ERR_BAD_DATA`), or return the consumed count. `Inflater.getRemaining()` must stay exact; until then the agent checks the stream's Adler-32 trailer is the input's last four bytes and otherwise falls back to stock (`agent/src/main/java/mchyper/bridge/Backend.java`).
+- **Track 3: add protocol 340 (1.12.2) to `tools/bot`**, so `agent/smoke.ts` can drop its 30-line legacy login bot and use one bot for every version.

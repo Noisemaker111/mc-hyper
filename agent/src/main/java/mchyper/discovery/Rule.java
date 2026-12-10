@@ -84,7 +84,9 @@ public final class Rule {
             Object dc = m.get("descContains");
             if (dc instanceof String && literal((String) dc)) t.contains.add((String) dc);
             for (String k : new String[] {"news", "calls"}) for (String v : strings(m.get(k))) if (literal(v)) t.cls.add(owner(v));
+            callsAny(m.get("callsAny"), t);
         }
+        callsAny(c.get("callsAny"), t);
         if (c.get("anyOf") instanceof List) {
             List<Tokens> g = new ArrayList<Tokens>();
             for (Object alt : (List<Object>) c.get("anyOf")) {
@@ -94,6 +96,18 @@ public final class Rule {
             }
             t.anyOf.add(g);
         }
+    }
+
+    /** callsAny: the class must reference at least one of the owners. */
+    private static void callsAny(Object any, Tokens t) {
+        List<Tokens> g = new ArrayList<Tokens>();
+        for (String v : strings(any)) {
+            if (!literal(v)) return; // a {rule} owner is unknown at prefilter time: no constraint
+            Tokens a = new Tokens();
+            a.cls.add(owner(v));
+            g.add(a);
+        }
+        if (!g.isEmpty()) t.anyOf.add(g);
     }
 
     static String owner(String call) {
