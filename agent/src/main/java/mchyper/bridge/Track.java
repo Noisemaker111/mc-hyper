@@ -38,6 +38,8 @@ public final class Track {
     public static volatile Kernel kernel;
     /** Sweeps over fewer entries stay stock: below Track 2's measured break-even the native call costs more than it saves. */
     public static volatile int minEntries = 128;
+    /** After this many masked sweeps a site whose loop called the update for fewer than 1/SPARSE_RATIO of its entries goes stock. */
+    static final long SPARSE_AFTER = 64, SPARSE_RATIO = 8;
     /** Fault injection: shrink the bound to a quarter, a deliberately wrong mask the shadow must catch. */
     public static volatile boolean fault;
     /** Builds the accessors for a site once its tracker class is loaded; installed by the agent (mchyper.patch.TrackSweep). */
@@ -54,7 +56,10 @@ public final class Track {
         Class<?> tracker;
         Object lookup;                      // the sweep class's own full-privilege Lookup, for defining the accessors in its nest
         final Shadow shadow;
-        long sweeps, masks, small, fallbacks, pairs, skipped, called, checked, gatherNs, kernelNs;
+        long sweeps, masks, small, fallbacks, pairs, skipped, called, checked, gatherNs, kernelNs, entries;
+        /** The loop calls the update for too few of its entries for a whole-collection mask to pay (a conditional body, such as
+         *  "entities in this chunk"): the site runs stock from then on. */
+        volatile boolean sparse;
 
         Site(int id, String outer, String t, String u, String udesc) {
             this.id = id; this.outer = outer; this.t = t; this.u = u; this.udesc = udesc;
@@ -104,7 +109,15 @@ public final class Track {
         s.sweeps++;
         if (shadowSweep && last == s && !s.shadow.disabled()) s.shadow.verified(); // the previous sampled sweep passed
         last = null;
-        if (s.tried && !s.masked) return;
+        if (s.sparse || (s.tried && !s.masked)) return;
+        if (s.masks == SPARSE_AFTER && s.pairs * SPARSE_RATIO < s.entries) {
+            s.sparse = true;
+            s.state = "stock";
+            s.detail = "the loop called the update for " + s.pairs + " of " + s.entries + " entries over " + s.masks
+                + " sweeps (a conditional body), so a mask over every entry costs more than it saves";
+            Log.info("entity tracking: " + s.outer + " sweep back to stock: " + s.detail);
+            return;
+        }
         Kernel k = kernel;
         if (k == null || s.shadow.disabled() || !(coll instanceof Iterable)) return;
         long t0 = System.nanoTime();
@@ -156,6 +169,7 @@ public final class Track {
         thread = Thread.currentThread();
         shadowSweep = s.shadow.sample();
         s.masks++;
+        s.entries += count;
         cur = s;
         last = s;
     }
