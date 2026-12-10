@@ -34,10 +34,12 @@ One row per target × scenario, stock server, bots on the same box in their own 
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | vanilla 1.21.1 | Super-Heavy (80 bots, ~5,900 entities), 3 repeats | 1.92 (1.78–2.00) | 520 (494–556) | 523 (500–561) | 158 (149–164) / 225 (192–251) | 303 (max 54) | 27.7 (26.9–28.6), kernel 4.6 | 6.9 | 2,987 | 132–416 | [1](results/20261210-072508-vanilla-1.21.1-heavy-stock.jsonl) [2](results/20261210-074745-vanilla-1.21.1-heavy-stock.jsonl) [3](results/20261210-075146-vanilla-1.21.1-heavy-stock.jsonl) [prof](results/20261210-054645-vanilla-1.21.1-heavy-stock-prof.jsonl) |
 | Forge 1.20.1 + 31 mod jars | Super-Heavy (80 bots, ~6,100 entities), 3 repeats | 1.02 (0.91–1.12) | 953 (859–1,059) | 983 (889–1,101) | 520 (507–544) / 854 (713–965) | 416 (max 144) | 66.4 (59.1–73.2), **kernel 41.3** | 26.0 | 4,394 | 198–378 | [1](results/20261210-075944-forge-1.20.1-heavy-stock.jsonl) [2](results/20261210-080619-forge-1.20.1-heavy-stock.jsonl) [3](results/20261210-081639-forge-1.20.1-heavy-stock.jsonl) [prof](results/20261210-064655-forge-1.20.1-heavy-stock-prof.jsonl) |
-| vanilla 1.21.1 | Load (20 bots) | running | | | | | | | | | |
-| Forge 1.20.1 + 31 mod jars | Load (20 bots) | running | | | | | | | | | |
+| vanilla 1.21.1 | Load (20 bots, ~890 entities), profiled | 20.0 | 40.1 | 49.5 (idle wait) | 33.6 / 51.0 | 505 (71) | 45.5, kernel 2.8 | 7.0 (0.35 per bot) | 10.9 | 124 | [prof](results/20261210-082453-vanilla-1.21.1-load-stock-prof.jsonl) |
+| Forge 1.20.1 + 31 mod jars | Load (20 bots, ~1,030 entities), profiled | **12.7** | 78.8 | 78.7 | 65.1 / 401 | 235 (64) | 31.3, kernel 9.9 | 8.4 (0.42 per bot) | 34.4 | 188 | [prof](results/20261210-083016-forge-1.20.1-load-stock-prof.jsonl) |
 | vanilla 1.21.1 | Idle | running | | | | | | | | | |
 | Forge 1.20.1 + 31 mod jars | Idle | running | | | | | | | | | |
+
+Forge with mods does not hold 20 TPS even at Load: 20 players and ~1,000 entities cost 78.8 ms of main-thread CPU per tick (entity ticking 33, chunk tick 8, between-tick tracking 7.5), against vanilla's 40 ms for the same scenario. Chunk latency (`chunkLatMs`) in runs before commit 3c61222 is wrong (the bot timed re-sent chunks from their first entry a lap earlier), so no table uses it yet.
 
 Forge Super-Heavy profile (main thread, ms/tick): entity ticking 414 (movement + collision 116, goal selectors 82, `getEntities` 53, brains 39, pathfinding 33), between-tick tracking 228, chunk tick 16, chunk sending 15. Code in the mods' own packages is only ~4% of samples (Mixin-merged code counts as the game's), and itable/vtable stubs are 17%: the same hot loops as vanilla, made ~3× heavier by more entity types and deeper call chains, not a few slow mods.
 
