@@ -214,12 +214,14 @@ export class Bot {
         break;
       }
       case "unload_chunk": {
-        // 1.20.1: x, z as two ints; 1.20.2+: one ChunkPos long (z high? no: x low, z high) — either way we only drop it from "have"
+        // up to 1.20.1 (protocol 763): int x, int z. 1.20.2+ (764): ChunkPos.toLong = x low 32 bits, z high, big-endian,
+        // so z comes first on the wire
         const b = r.rest();
         if (b.length >= 8) {
-          const a = b.readInt32BE(0), c = b.readInt32BE(4);
-          // both encodings carry the two ints in some order; drop both candidates
-          this.have.delete(key(a, c)); this.have.delete(key(c, a));
+          const first = b.readInt32BE(0), second = b.readInt32BE(4);
+          const k = this.table.protocol >= 764 ? key(second, first) : key(first, second);
+          this.have.delete(k);
+          this.inRangeSince.delete(k); // a later re-send starts a fresh clock when the chunk is next in view
         }
         break;
       }
@@ -242,24 +244,29 @@ export class Bot {
 
   /** Records when chunks first come within view range of the position we just told the server. Servers send a roughly
    * circular area (1.20.1 `ChunkMap.isChunkInRange`, 1.20.2+ `ChunkTrackingView`), so only chunks inside radius v-1,
-   * which every version sends, start a clock; square corners would arrive only after the bot moves and read as minutes. */
+   * which every version sends, start a clock; square corners would arrive only after the bot moves and read as minutes.
+   * A clock stops when its chunk leaves the circle (or is unloaded), so a chunk that comes back is timed from its
+   * return, not from its first entry a lap earlier. */
   private markView(now: number) {
     const cx = Math.floor(this.x) >> 4, cz = Math.floor(this.z) >> 4;
     if (cx === this.lastCx && cz === this.lastCz) return;
     this.lastCx = cx; this.lastCz = cz;
     const v = this.o.viewDistance, r2 = (v - 1) * (v - 1);
+    for (const [k] of this.inRangeSince) {
+      const dx = (k >>> 16) - 32768 - cx, dz = (k & 0xffff) - 32768 - cz;
+      if (dx * dx + dz * dz > r2) this.inRangeSince.delete(k);
+    }
     for (let dx = -v; dx <= v; dx++)
       for (let dz = -v; dz <= v; dz++) {
         if (dx * dx + dz * dz > r2) continue;
         const k = key(cx + dx, cz + dz);
         if (!this.inRangeSince.has(k)) this.inRangeSince.set(k, now);
       }
-    // forget entries far outside the view so re-entry later counts again
-    if (this.inRangeSince.size > (2 * v + 1) ** 2 * 3)
-      for (const [k, _] of this.inRangeSince) {
-        const kx = (k >>> 16) - 32768, kz = (k & 0xffff) - 32768;
-        if (Math.abs(kx - cx) > v + 2 || Math.abs(kz - cz) > v + 2) { this.inRangeSince.delete(k); this.have.delete(k); }
-      }
+    // the client keeps chunks the server never unloaded explicitly; forget those far outside any view
+    for (const k of this.have) {
+      const dx = (k >>> 16) - 32768 - cx, dz = (k & 0xffff) - 32768 - cz;
+      if (Math.abs(dx) > v + 3 || Math.abs(dz) > v + 3) this.have.delete(k);
+    }
   }
 
   moveTo(x: number, y: number, z: number, yaw: number) {
