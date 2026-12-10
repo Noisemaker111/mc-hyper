@@ -198,8 +198,8 @@ impl Uring {
         let mut send_bufs: Vec<Vec<u8>> = (0..n).map(|_| vec![0u8; send_cap]).collect();
         let iovs: Vec<libc::iovec> = send_bufs.iter_mut().map(|b| libc::iovec { iov_base: b.as_mut_ptr() as *mut _, iov_len: b.len() }).collect();
         unsafe { ring.submitter().register_buffers(&iovs).map_err(|e| io::Error::other(format!("register_buffers: {e}")))? };
-        // receive buffers: a registered buffer ring (5.19+) when the kernel takes it; Ubuntu 6.8.0-151 on this box answers
-        // EINVAL even to the raw syscall, so fall back to legacy provided buffers (5.7+), re-provided in the tick's submit
+        // receive buffers: a registered buffer ring (5.19+; works on this box's 6.8.0-151 with this page-aligned mmap), else
+        // legacy provided buffers (5.7+), re-provided in the tick's submit; name() reports which one ran
         let nbufs: u16 = (n * 4).next_power_of_two().clamp(64, 32768) as u16;
         let bytes = (nbufs as usize * std::mem::size_of::<types::BufRingEntry>()).max(4096);
         let mem = unsafe { libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANONYMOUS | libc::MAP_PRIVATE, -1, 0) };

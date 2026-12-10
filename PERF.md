@@ -88,6 +88,18 @@ Two tools, both A/B against stock epoll on this box:
 
 Found so far:
 
-- **Buffer rings are unavailable on this kernel.** `IORING_REGISTER_PBUF_RING` returns `EINVAL` on 6.8.0-151 even through the raw syscall with a page-aligned ring, so `mchyper-net` falls back to legacy `IORING_OP_PROVIDE_BUFFERS` (same multishot receive, one extra SQE per re-provided buffer, batched into the next submit). The backend reports which path it took (`uring` vs `uring-legacy-pbuf`).
-- **Syscalls per tick, first small run** (4 players × 10 packets): epoll per packet 48, epoll batched 10.4, io_uring 1.0. CPU per tick 301 / 73 / 62.5 µs. Full-size runs at the Super-Heavy and Load shapes are queued.
+- **Buffer rings work on this kernel** (correction: an earlier line here said 6.8.0-151 rejects `IORING_REGISTER_PBUF_RING` with `EINVAL`; that came from an early version of the code and was not re-checked; the current mmap'd page-aligned ring registers at every size tried, 4–80 players, and both full-size runs below used it). The legacy `IORING_OP_PROVIDE_BUFFERS` fallback stays for kernels before 5.19; the backend name says which path ran (`uring` = buffer ring, `uring-legacy-pbuf`).
+- **netbench, Minecraft-shaped loopback traffic, 3 interleaved repeats each** (server-side CPU per tick on one thread, every frame delivered in every run):
+
+| shape | backend | CPU per tick | ns per packet | syscalls per tick | send→receive latency p50 / p99 |
+| --- | --- | --- | --- | --- | --- |
+| Super-Heavy: 80 players × 600 packets × 12 B | epoll, one `write` per packet | 240–246 ms | 5,008–5,121 | 48,160 | 120 / 250 ms (cannot keep up with 20 Hz) |
+| | epoll, one `write` per player per tick | 0.88–2.40 ms | 18–50 | 225–232 | 0.7–2.0 / 1.6–5.4 ms |
+| | raw io_uring, 1 submit per tick | 1.50–1.99 ms | 31–41 | 1 | 1.3–2.1 / 5.6–5.8 ms |
+| Load: 20 players × 60 packets × 24 B | epoll per packet | 7.1–14.9 ms | 5,923–12,387 | 1,236–1,241 | 3.5–6.4 / 8.5–23 ms |
+| | epoll batched | 0.21–0.56 ms | 177–471 | 56–61 | 0.19–0.43 / 0.38–1.1 ms |
+| | io_uring | 0.20–0.49 ms | 164–412 | 1 | 0.19–0.51 / 0.71–1.2 ms |
+
+  ([heavy shape](results/20261210-104208-netbench-vanilla-heavy-shape.jsonl), [load shape](results/20261210-104940-netbench-load-shape.jsonl)). Reading: **batching is the lever, 100–270× over a syscall per packet; io_uring on top of batching removes the remaining syscalls (≈230 → 1 per tick) but its CPU falls inside batched epoll's spread at both shapes.** The floor for the Super-Heavy shape is ~0.2 ms (576 KB of frames per tick at memory speed plus 80 kernel TCP sends of ~1–2 µs); io_uring is ~8× above it, and most of that is building 48,000 frames, not I/O.
+- **Where real servers sit** (`bench --strace`, exact socket syscalls for a whole run): Forge 1.20.1 + mods at Load makes **1.10 `sendto` per packet sent** (1,135,022 for 1,200,908 packets; 43% of all traced syscall time), the per-packet row above. That is why its Netty threads spend 41% of a core in the kernel at Super-Heavy, against vanilla 1.21.1's 4.6%: vanilla's Netty already batches its flushes ([Forge Load strace](results/20261210-101446-forge-1.20.1-load-stock.jsonl)).
 - **Vanilla 1.21.1 cannot load Netty's io_uring transport by itself.** The bundler loads Netty in its own `URLClassLoader`, and Netty's `NativeLibraryLoader` binds the `.so` to whichever loader resolves `NativeLibraryUtil`, so JNI could not see the transport classes until the test loader defined its own copy. Forge 1.20.1 ships Netty 4.1.82 in a module layer; the A/B runs on vanilla first.
