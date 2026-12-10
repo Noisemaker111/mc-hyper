@@ -72,16 +72,20 @@ export function tables(resDir: string): string {
   // Render-thread split per segment, averaged over repeats, from profile/<cfg>-rd<rd>-r<rep>.json.
   const profDir = join(resDir, "profile");
   if (existsSync(profDir)) {
-    out.push("", "## Render-thread split (JFR)", "", "% of render-thread samples per stage (driver first: any sample inside a GL/VK call or present; the rest is Java by stage). \"entity/BE models\" is 26.x's batched model submit that entities and block entities share; in a mob scene it is entity time, in the storage room block-entity time.", "");
-    out.push(`| scene | rd | config | samples | ${STAGE_COLS.map(([n]) => n).join(" | ")} | other |`, `| --- | --- | --- | --- | ${STAGE_COLS.map(() => "---").join(" | ")} | --- |`);
+    out.push("", "## Render-thread split (JFR)", "", "Busy ms = frame time × (1 − share of samples in the frame cap's wait); the stage columns are % of the busy samples (driver first: any sample inside a GL/VK call or present; the rest is Java by stage). \"entity/BE models\" is 26.x's batched model submit that entities and block entities share: in a mob scene it is entity time, in the storage room block-entity time.", "");
+    out.push(`| scene | rd | config | busy ms | ${STAGE_COLS.map(([n]) => n).join(" | ")} | other |`, `| --- | --- | --- | --- | ${STAGE_COLS.map(() => "---").join(" | ")} | --- |`);
     const files = readdirSync(profDir);
     for (const seg of segs) for (const rd of rds) for (const c of configs) {
       const ps = files.filter((f) => f.startsWith(`${c}-rd${rd}-r`)).map((f) => JSON.parse(readFileSync(join(profDir, f), "utf8")).renderSegments?.[seg]).filter(Boolean);
       if (!ps.length) continue;
-      const col = (names: string[]) => avg(ps.map((p: Row) => names.reduce((n, k) => n + (p.stages[k] ?? 0), 0)));
+      // Per profile: stage share of the non-idle samples, then averaged over repeats.
+      const busyShare = (p: Row) => 1 - (p.stages["idle (frame cap wait)"] ?? 0) / 100;
+      const col = (names: string[]) => avg(ps.map((p: Row) => names.reduce((n, k) => n + (p.stages[k] ?? 0), 0) / Math.max(busyShare(p), 1e-9)));
       const vals = STAGE_COLS.map(([, names]) => col(names));
       const other = 100 - vals.reduce((a, b) => a + b, 0);
-      out.push(`| ${seg} | ${rd} | ${c} | ${f0(avg(ps.map((p: Row) => p.samples)))} | ${vals.map((v) => f1(v)).join(" | ")} | ${f1(other)} |`);
+      const r = m(c, rd, seg);
+      const busyMs = r?.fps ? (1000 / r.fps) * avg(ps.map(busyShare)) : NaN;
+      out.push(`| ${seg} | ${rd} | ${c} | ${f1(busyMs, 2)} | ${vals.map((v) => f1(v)).join(" | ")} | ${f1(other)} |`);
     }
   }
   out.push("", `Frame-time histograms (edges ${JSON.stringify(meta.histEdgesMs)} ms, summed over repeats) are in \`means.jsonl\` (\`hist\`); per-frame logs stay in \`.runs/\`.`, "");

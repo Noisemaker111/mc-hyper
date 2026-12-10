@@ -51,7 +51,9 @@ function javaStage(frames: string[]): string {
 }
 
 const DRIVER = "driver (GL/VK calls, present)";
-const stage = (frames: string[], k: string) => (isDriver(k) ? DRIVER : javaStage(frames));
+/** The game's frame cap waits on the render thread (it spins in Java), so under --max-fps it is its own stage, never "work". */
+export const IDLE = "idle (frame cap wait)";
+const stage = (frames: string[], k: string) => (frames.some((f) => /FramerateLimiter|limitDisplayFPS/.test(f)) ? IDLE : isDriver(k) ? DRIVER : javaStage(frames));
 
 export type Window = { name: string; fromWall?: number; toWall?: number };
 
