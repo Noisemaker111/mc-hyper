@@ -7,6 +7,7 @@
 //   bun tools/client-bench.ts report [runId]     per-segment table of a run under results/client/
 //   bun tools/client-bench.ts profile [runId]    re-summarize a run's JFR recordings
 //   bun tools/client-bench.ts parity [runId]     screenshot diffs against vanilla-gl and vanilla-vs-vanilla noise
+//   bun tools/client-bench.ts means [runId]      means.jsonl: each config × segment averaged over repeats (with p50/p99/GPU ranges), the PERF tables' source
 //
 // Linux (dev-box): each client runs in a systemd --user scope (CPU quota, memory cap) on its own Xvfb with Mesa (llvmpipe / lavapipe):
 // correctness and parity only, never timing claims. Windows (Jon's RTX 3070): `compute run --need rtx3070 -- bun tools/client-bench.ts run --tag 3070`
@@ -421,7 +422,32 @@ async function run(o: Opts) {
     }
   }
   await parity(runId);
+  means(runId);
   report(runId);
+}
+
+/** Each config × segment averaged over its repeats -> results/client/<run>/means.jsonl (ranges kept for p50, p99 and GPU busy). */
+function means(runId: string) {
+  const rows = readFileSync(join(RESULTS, runId, "summary.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const keys = ["fps", "ft_p50", "ft_p95", "ft_p99", "cpu_mean", "gpu_util", "gpu_busy_ms", "calls", "drawCalls", "draws"];
+  const ranged = new Set(["ft_p50", "ft_p99", "gpu_busy_ms"]);
+  const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+  const out: string[] = [];
+  const pairs = [...new Set(rows.filter((r) => r.segment !== "_run").map((r) => `${r.config}\u0000${r.segment}`))];
+  for (const pair of pairs) {
+    const [config, segment] = pair.split("\u0000");
+    const rs = rows.filter((r) => r.config === config && r.segment === segment);
+    const o: Record<string, unknown> = { config, segment, n: rs.length };
+    for (const k of keys) {
+      const v = rs.map((r) => r[k]).filter((x): x is number => typeof x === "number");
+      o[k] = v.length ? +avg(v).toFixed(3) : null;
+      if (ranged.has(k) && v.length) o[`${k}_range`] = [Math.min(...v), Math.max(...v)];
+    }
+    o.render_cores = +avg(rs.map((r) => r.cores?.render ?? 0)).toFixed(2);
+    out.push(JSON.stringify(o));
+  }
+  writeFileSync(join(RESULTS, runId, "means.jsonl"), out.join("\n") + "\n");
+  log(`means: ${out.length} config × segment rows -> results/client/${runId}/means.jsonl`);
 }
 
 function latest(): string {
@@ -523,5 +549,6 @@ else if (cmd === "profile") {
   log(`profiles -> results/client/${runId}/profile/`);
 }
 else if (cmd === "report") report(rest[0] ?? latest());
+else if (cmd === "means") means(rest[0] ?? latest());
 else if (cmd === "parity") await parity(rest[0] ?? latest()).then(() => report(rest[0] ?? latest()));
 else console.log(readFileSync(import.meta.path, "utf8").split("\n").filter((l) => l.startsWith("//")).join("\n"));

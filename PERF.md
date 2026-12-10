@@ -72,29 +72,61 @@ What the counts say:
 - Meshing: JFR puts 43–54% of the mesh threads in section compile (the rest of `Worker-Main` is the integrated server's world loading); vanilla's meshing time is 41% ambient-occlusion lighting and 20% block-state lookups through `PalettedContainer`. CPU ÷ 6,733 non-empty sections the fly brings into view (counted from the save), rebuilds included; the cgroup is shared with llvmpipe, so treat as ±30%.
 - Parity: Sodium differs from vanilla on side-face smooth lighting (diff images in `shots/`), above noise at every checkpoint; Sodium is not pixel-exact against vanilla. GL and Vulkan vanilla agree within 0.08%. The probe's GL readback (the Windows screenshot path) is pixel-identical to the Xvfb framebuffer.
 
+### Frame time on the RTX 3070 (Jon's PC, 2026-12-10)
+
+Run: [`results/client/2026-12-10-3070-26.3/`](results/client/2026-12-10-3070-26.3/) (`means.jsonl` = the tables below, `summary.jsonl` per segment and repeat, `frames/` per frame, `parity.jsonl`, `profile/` render-thread JFR, `shots/`). `compute run --need rtx3070 -- bun tools/client-bench.ts run --tag 3070 --repeats 3 --jfr`: 1920×1080, render distance 8, vsync off, uncapped, 5 configs × 3 interleaved repeats, all 15 runs ok, every client on a hidden desktop (checked every second: no window on Jon's). Means of 3 repeats; p50 spread across repeats ≤ 0.1 ms in the steady scene. Render-thread CPU is the per-segment mean (Windows charges thread CPU in 15.6 ms ticks, so per-frame percentiles are meaningless there). GPU busy = nvidia-smi utilisation sampled every 100 ms over the segment × mean frame time; the probe's `gpu_p50` is the GPU's frame period (end-of-frame timestamp deltas), which equals frame time whenever the CPU is the limit. Nvidium was active: the log says `Enabling Nvidium` and it issues 31–41 draws per frame against Sodium's 571. Vulkan configs have no screenshots on Windows (the readback is GL), so no parity for them in this run.
+
+Steady scene (second half of the hold after the pan):
+
+| config | FPS | frame ms p50 / p95 / p99 | render-thread CPU ms | GPU busy ms (util) | GL/VK calls | draws | pixels off vs vanilla GL (noise 0%) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| vanilla GL | 1,783 | 0.53 / 0.73 / 1.19 | 0.54 | 0.29 (51%) | 252 | 604 | — |
+| vanilla Vulkan | 3,398 | 0.29 / 0.34 / 0.57 | 0.27 | 0.20 (67%) | 101 | 603 | no shots |
+| Sodium GL | 1,995 | 0.47 / 0.61 / 1.04 | 0.48 | 0.35 (69%) | 302 | 571 | 1.1–4.7% |
+| Sodium Vulkan | 3,555 | 0.28 / 0.32 / 0.49 | 0.23 | 0.16 (59%) | 140 | 571 | no shots |
+| Sodium + Nvidium | 1,783 | 0.51 / 0.71 / 1.11 | 0.53 | 0.44 (78%) | 302 | 37 | 1.5–20.9% |
+
+256 still mobs in view:
+
+| config | FPS | frame ms p50 / p95 / p99 | render-thread CPU ms | GPU busy ms | CPU per mob per frame | GPU per mob per frame |
+| --- | --- | --- | --- | --- | --- | --- |
+| vanilla GL | 301 | 3.06 / 4.73 / 6.88 | 3.24 | 1.03 | 10.5 µs | 2.9 µs |
+| vanilla Vulkan | 445 | 2.14 / 3.54 / 4.84 | 2.25 | 0.76 | 7.7 µs | 2.2 µs |
+| Sodium GL | 480 | 1.82 / 3.56 / 5.32 | 2.01 | 0.72 | 6.0 µs | 1.5 µs |
+| Sodium Vulkan | 634 | 1.45 / 2.26 / 4.01 | 1.53 | 0.56 | 5.1 µs | 1.5 µs |
+| Sodium + Nvidium | 456 | 1.98 / 3.47 / 5.44 | 2.12 | 0.77 | 6.2 µs | 1.3 µs |
+
+(per mob = entities segment minus the steady hold, ÷ 256.)
+
+Render thread, JFR over the whole path (rep 1; execution + native samples): Sodium GL 49% inside GL calls + 18% window/swap, 17.5% game Java, 7.7% Sodium Java; vanilla GL 51% GL calls (40.7% of samples sit in the game's own `glGetError`, where NVIDIA's threaded driver makes the caller wait for its worker thread), 41.5% game Java (top: `BufferBuilder.addVertex` 8.9%); Sodium Vulkan 55% in Vulkan calls, 24% game, 9% Sodium (top Java: `EntityRenderer.renderCuboid`). Nvidium: 51% GL, 18.5% swap, 20% game, 0.3% Nvidium itself.
+
+Parity: vanilla GL repeats are pixel-identical (0% at every checkpoint), and both mods are deterministic (identical numbers in all 3 repeats). Sodium is 1.1–4.7% off, the side-face lighting difference Mesa already showed. Nvidium draws the same geometry but shades top faces slightly differently (mean 3/255): 1.5% with mobs, 7% at the far holds, 21% on the snow-covered spawn view where top faces fill the screen. Neither is pixel-exact against vanilla.
+
+Where the frame goes on real hardware: the render thread, in every config. It is busy 90–96% of the frame (CPU ms ≈ frame ms) while the GPU is busy only 50–78% of it, so the 3070 waits on one CPU thread. In the steady scene that thread's time is mostly the GL driver, not Java: two thirds of Sodium GL's render-thread samples are inside GL calls or swap, about 1 µs per call across ~300 calls (0.3 ms of a 0.47 ms frame). The same work through Vulkan takes half the CPU (0.23 ms, 140 calls), and Nvidium's mesh shaders don't help here because terrain submission was never the cost (37 draws, but the same 302 GL calls and a slightly slower frame). The biggest gap in absolute frame time is entities: 256 mobs add 1.5 ms of render-thread CPU to Sodium GL's frame (6 µs per mob per frame, Java vertex building plus the calls that upload it) against 0.37 ms of GPU work. That's 3–4× more CPU than GPU for the same mobs, and it is the only segment where frames leave 1 ms. A GPU-skinned entity path (pose matrices up, vertices built on the GPU) attacks exactly that, and a lower-overhead submission path (Vulkan or a GL path with few, fat calls) is the steady-scene lever. Caveat: a hidden desktop is never composited, so present cost is not in these numbers. At 0.3–3 ms frames that is a fixed cost all configs share.
+
 ### Floor table (client)
 
 Hardware: RTX 3070 (GA104 spec sheet: 5,888 FP32 lanes at 1.73 GHz boost = 20.3 TFLOP/s, 96 ROPs = 166 Gpixel/s, 448 GB/s GDDR6, 8 GB, PCIe 4.0 x16 = 31.5 GB/s, 6 GPCs); meshing on this Xeon, one core.
 
 | stage | work that cannot be skipped | floor | Sodium now | vanilla now | gap × (Sodium) |
 | --- | --- | --- | --- | --- | --- |
-| driver submission per frame | terrain: one indirect(-count) draw per pass; animated sprites: one batched draw | ~5–10 calls | 488 GL / 218 VK calls | 2,634 GL / 754 VK | per-call cost needs the 3070 run (render-thread JFR native share ÷ calls) |
+| driver submission per frame | terrain: one indirect(-count) draw per pass; animated sprites: one batched draw | ~5–10 calls | 488 GL / 218 VK calls (Mesa, 720p); 3070, 1080p: 302 GL calls ≈ 0.3 ms of render thread (~1 µs per call incl. swap), 140 VK calls = 0.23 ms whole frame CPU | 2,634 GL / 754 VK (Mesa); 3070: 252 GL / 101 VK | 30–60× in calls; ~0.3 ms of a 0.47 ms Sodium GL frame, the largest steady-scene cost |
 | terrain vertex memory, rd 8 view (spawn) | 1.16 M visible faces | 9.2 MB at 8 B/face (kernel output) | 92 MB (20 B × 4 vertices) | 129 MB (28 B × 4) | 10× (Nvidium 16 B × 4 = 74 MB); rd 32 ≈ 16× more |
 | chunk upload over PCIe while flying 20 blocks/s | new sections' vertices | bytes ÷ 31.5 GB/s | 6.8–8.8 MB/s measured | 7.7–8.8 MB/s | none: 0.03% of the bus |
-| triangle setup + fill, rd 8, 1080p | 238k triangles (Sodium, measured); 2.07 Mpixel × overdraw | ~23 µs at 6 tri/clk × 1.73 GHz; ~12.5 µs per full-screen layer at 166 Gpix/s | GPU ms from the 3070 run | GPU ms from the 3070 run | to measure |
+| triangle setup + fill, rd 8, 1080p | 238k triangles (Sodium, measured); 2.07 Mpixel × overdraw | ~23 µs at 6 tri/clk × 1.73 GHz; ~12.5 µs per full-screen layer at 166 Gpix/s (≈ 0.05 ms with a few layers) | GPU busy 0.35 ms per frame (GL), 0.16 ms (VK); Nvidium 0.44 ms | 0.29 ms (GL), 0.20 ms (VK) | ~3–7×, but not the limit: the GPU idles 22–50% of every frame waiting on the render thread |
 | chunk meshing CPU | face culling + per-corner AO + emit, per non-empty section | 14 µs/section measured ([`results/client/floor/mesh-floor.jsonl`](results/client/floor/mesh-floor.jsonl), full cubes only, real sections) | 0.8–0.96 ms | 1.0–1.37 ms | ~60× measured; ≥10× after allowing for models, fluids, tint and rebuilds |
-| entity rendering CPU | per entity: pose matrices to the GPU, skinning on the GPU | <1 µs/entity (estimate: ~1 KB of bone matrices) | ~13 µs/mob | ~30 µs/mob | ~10× (estimate, floor not measured yet) |
+| entity rendering CPU | per entity: pose matrices to the GPU, skinning on the GPU | <1 µs/entity (estimate: ~1 KB of bone matrices) | ~13 µs/mob (Xeon, Mesa); 3070 PC: 6.0 µs (GL) / 5.1 µs (VK) per mob per frame, + 1.5 µs GPU | ~30 µs/mob (Xeon); 3070 PC: 10.5 µs (GL) / 7.7 µs (VK) | ~6× (floor still an estimate); 256 mobs = 1.5 ms of a 1.8 ms Sodium GL frame, the largest absolute gap measured |
 
 ### Where is the next order of magnitude after Sodium?
 
-Evidence so far (counts and CPU; GPU timing waits for the 3070):
+Evidence (counts and CPU on Mesa, frame and GPU time on the 3070):
 
 1. Not terrain draw submission on 26.x. Vanilla already draws terrain with 3 GPU-indirect calls, and Sodium's ~15 terrain multidraws plus ~25 other draws are small. Nvidium's mesh-shader path removes CPU work that is already small, and it is NVIDIA-only.
 2. Not PCIe or upload bandwidth (0.03% of the bus while flying).
 3. Not GPU raster at normal render distances: the 3070's floor for a render-distance-8 terrain frame is tens of µs. The GPU-side lever is memory: 8-byte packed faces instead of 80 bytes per quad is 10× less VRAM and vertex fetch, which is what makes render distance 32+ cheap (Distant Horizons/Voxy territory).
 4. Yes for chunk meshing: Java meshers spend ~1 ms per section where a bitmask kernel on the same real sections needs ~14 µs. This buys pop-in latency and CPU (cores freed for the render thread), not steady FPS.
-5. Likely yes for entities and other per-frame Java work on the render thread: entities cost 13–30 µs each per frame on this CPU, all Java vertex building, while the GPU could skin them from a few matrices. This is the one that moves FPS in real worlds (farms, mob-heavy bases); the 3070 run's entity segment and render-thread JFR will size it against everything else.
+5. Yes for entities, measured on the 3070: every config is render-thread bound (CPU busy ≈ frame time, GPU 50–78% busy), and 256 mobs add 1.5 ms of render-thread CPU to Sodium GL's frame against 0.37 ms of GPU work (6 µs vs 1.5 µs per mob per frame). This is the one that moves FPS in real worlds (farms, mob-heavy bases). Second lever, steady scenes: per-call driver cost (~1 µs per GL call, two thirds of the render thread; Vulkan halves the frame's CPU). Nvidium's mesh shaders cut terrain draws 15× and make the frame slightly slower, confirming item 1.
 
 Version-agnostic? The native cores are (a mesher that takes block ids, opacity and baked quads; an instanced entity path that takes pose matrices). The glue is not: finding a version's section compiler, baked model API and entity model calls is per-version work today (Sodium is per-version mixins, and 26.3 alone renamed its palette format to `{id, properties}`). Discovery by structure is plausible for the meshing input (a 16³ paletted container is a stable shape) and unproven for entity models. The cheapest proof is a native mesher behind 26.3's section compile, A/B'd with this bench for pop-in CPU and screenshot parity.
 
-Blocked on the GPU route: frame time, GPU ms, per-call driver cost and Nvidium. The Windows path (hidden desktop, GL readback shots, GPU-idle wait) is written; the readback is proven on Mesa, the hidden-desktop launch is untested until `doctor` runs on the PC.
+The Windows path is proven: `doctor` opens a real window on the hidden desktop and checks none lands on Jon's, every run re-checks each second, and the 3070 run above went through `compute run --need rtx3070` (the GPU broker stops the job if Jon starts a game).
