@@ -73,6 +73,10 @@ Forge Super-Heavy profile (main thread, ms/tick): entity ticking 414 (movement +
 
 `bun tools/oracle.ts prove --target <t>` (≈6 min on vanilla) learns the stock noise mask and proves the oracle; `bun tools/oracle.ts run --target <t> --agent <jar> --name hyper` then `bun tools/oracle.ts compare <stock>/snap.json <hyper>/snap.json` is the gate for any patch (exit 1 on any difference outside the committed mask). It covers sliding and wall contact at 4 speeds on two floors, a 1-wide gap that a 0.6-wide mob fits and a 0.9-wide mob does not, drops onto 20 partial block shapes, a crowd of 16 mobs pushing each other, water flow, minecarts, boats, falling blocks and arrows. It does not cover mob AI (random by design); the bench's run-level counts do that coarsely.
 
+Since commit 33e5b81 the course builds its own sealed stone box (air inside, solid floor) and compares only blocks inside it, and the game drives the run in ticks (build when every corner is loaded, `say` markers the tool waits on). Reason: Forge 1.20.1 + mods ignores `level-type=flat`, so the first Forge proof put the course in deepslate caves next to lava lakes that leaked in on run-dependent timing and failed held-out stock ([NOT PROVEN, kept](results/oracle-proof-forge-1.20.1-2026-12-10-eps0.03.jsonl) in git history at 61d9bd8). Snapshots from before and after that commit are not comparable: compare a patched run only with stock runs of the same course.
+
+**Forge 1.20.1 + 31 mod jars: PROVEN** ([proof](results/oracle-proof-forge-1.20.1-2026-12-10-eps0.03.jsonl), [mask](results/oracle-mask-forge-1.20.1.json)): 247 entities × 6 snapshots + 5,581 blocks identical across three stock runs; the injected eps 0.03 bug changes 51 of them (minecarts 11, creepers 11, armor stands 10, boats 8, slimes 8, iron golems 3; max Δpos 9.2). Gap: all 71 dropped items differ stock-vs-stock on Forge (8 on vanilla) and are masked, so item physics is not covered on Forge yet.
+
 ## Networking (Track 3, io_uring)
 
 Two tools, both A/B against stock epoll on this box:
