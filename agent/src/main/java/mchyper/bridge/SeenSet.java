@@ -17,6 +17,8 @@ final class SeenSet<E> extends AbstractSet<E> {
     SeenSet(Set<E> d) { this.d = d; }
 
     @Override public boolean add(E e) {
+        // already present by the watcher bit (kept equal to contains, checked on sampled sweeps): add would change nothing
+        if (slot >= 0 && TrackStore.present(this, e)) return false;
         boolean r = d.add(e);
         if (r) TrackStore.seenChanged(this, e, true);
         return r;

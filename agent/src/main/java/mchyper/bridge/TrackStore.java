@@ -40,7 +40,7 @@ public final class TrackStore {
     private static final IdMap overridden = new IdMap();
     private static final ConcurrentLinkedQueue<Object> offMoves = new ConcurrentLinkedQueue<Object>();
     private static volatile boolean offSeen;
-    static long binds, frees, barrierHits, offThread;
+    static long binds, frees, barrierHits, offThread, fastAdds;
 
     /** Called by the patched tracker constructor in place of storing its watcher set: the same set, observed. */
     public static Object wrapSeen(Object set) {
@@ -85,6 +85,24 @@ public final class TrackStore {
             stop("a watcher-set update failed: " + t);
         }
     }
+
+    /** The current sweep's player key and its row (Track.beginP2), so the common add during a sweep needs no hash probe. */
+    static Object curKey;
+    static int curRow = -1;
+
+    /** Whether the watcher bit says key is in ss (only on the game thread, for a bound set and a key with a row). */
+    static boolean present(SeenSet<?> ss, Object key) {
+        if (!on || fastAddOff || offSeen || Thread.currentThread() != main) return false; // bits wait for a rebuild after off-thread changes
+        int r = key == curKey ? curRow : -1;
+        if (r < 0) return false;
+        int s = ss.slot;
+        if (s < 0 || (rows[r][s >>> 6] & (1L << s)) == 0) return false;
+        fastAdds++;
+        return true;
+    }
+
+    /** Option trackFastAdd=off: every add goes to the set. */
+    public static volatile boolean fastAddOff;
 
     static void seenCleared(SeenSet<?> ss) {
         if (!on) return;
@@ -135,7 +153,9 @@ public final class TrackStore {
         cap = hi = nfree = words = nrows = 0;
         rows = new long[0][]; rowKeys = new Object[0];
         offMoves.clear();
-        binds = frees = barrierHits = offThread = 0;
+        curKey = null;
+        curRow = -1;
+        binds = frees = barrierHits = offThread = fastAdds = 0;
     }
 
     static void sweepStart() {
@@ -224,6 +244,7 @@ public final class TrackStore {
         }
         rows[nrows] = new long[words];
         rowKeys[nrows] = key;
+        if (key == curKey) curRow = nrows;
         rowMap.put(key, nrows);
         rowsVersion++;
         return nrows++;
@@ -285,6 +306,6 @@ public final class TrackStore {
             if ((flags[s] & NOSEEN) != 0) noseen++;
         }
         return mchyper.agent.Json.map("on", on, "stopped", stopped, "slots", live, "stockSlots", stock, "unwrappedWatcherSets", noseen, "binds", binds, "frees", frees,
-            "barrierWrites", barrierHits, "offThreadWrites", offThread, "seenRows", nrows);
+            "barrierWrites", barrierHits, "noOpAddsByBit", fastAdds, "offThreadWrites", offThread, "seenRows", nrows);
     }
 }

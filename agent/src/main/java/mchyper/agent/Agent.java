@@ -20,7 +20,7 @@ import mchyper.patch.ZipSwap;
 public final class Agent {
     public static final String VERSION = "0.1.0";
 
-    /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate+inflate+track,shadow=all|WARMUP/EVERY,rules=FILE,track=on|off,trackMin=N,trackPass=1|2 (fault also takes trackpos) */
+    /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate+inflate+track,shadow=all|WARMUP/EVERY,rules=FILE,track=on|off,trackMin=N,trackPass=1|2,trackFastAdd=on|off (fault also takes trackpos) */
     static String mode = "patch", backend = "native", nativePath, fault, rulesFile;
     static File out = new File("mc-hyper");
     static long warmup = 1000, every = 64;
@@ -58,6 +58,7 @@ public final class Agent {
             else if (k.equals("track")) track = !v.equals("off");
             else if (k.equals("trackMin")) trackMin = Integer.parseInt(v);
             else if (k.equals("trackPass")) trackPass = Integer.parseInt(v);
+            else if (k.equals("trackFastAdd")) mchyper.bridge.TrackStore.fastAddOff = v.equals("off");
             else if (k.equals("shadow")) {
                 if (v.equals("all")) { warmup = Long.MAX_VALUE; every = 1; }
                 else { String[] p = v.split("/"); warmup = Long.parseLong(p[0]); if (p.length > 1) every = Long.parseLong(p[1]); }

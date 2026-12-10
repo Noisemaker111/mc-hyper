@@ -283,6 +283,8 @@ public final class Track {
             seenKey = ops.seenKey(p);
             row = TrackStore.row(seenKey);
             rowsVersion = TrackStore.rowsVersion;
+            TrackStore.curKey = seenKey;
+            TrackStore.curRow = row;
         } catch (RuntimeException e) {
             s.fallbacks++;
             return;
