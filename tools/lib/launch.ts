@@ -6,6 +6,7 @@ import { $ } from "bun";
 import type { Target } from "../targets.ts";
 import { ROOT, vanilla, forge, jdk, agentJar, resolveMods, modFiles } from "./fetch.ts";
 import { Server, freePort } from "./server.ts";
+import { boxCpu } from "./stats.ts";
 
 export type Prepared = Awaited<ReturnType<typeof prepareServer>>;
 
@@ -30,10 +31,22 @@ export async function waitForQuietBox(log: (m: string) => void, skip = false) {
   if (skip) return;
   for (let i = 0; ; i++) {
     const others = (await $`pgrep -a java`.quiet().nothrow().text()).split("\n").filter((l) => /^\d+ \S*\/java /.test(l) && / nogui\b/.test(l));
-    if (!others.length) return;
+    if (!others.length) break;
     if (i === 0) log(`waiting for other Minecraft server JVMs to finish:\n  ${others.map((l) => l.slice(0, 160)).join("\n  ")}`);
     if (i > 360) throw new Error("other server JVMs still running after 60 min; rerun with --no-wait to stack anyway");
     await Bun.sleep(10_000);
+  }
+  // then for the box itself to be calm: the live ARK servers alone use ~1.5 cores, so wait (up to 20 min) while
+  // everything else on the box together uses more than `maxBusyCores` over a 5 s sample
+  const maxBusyCores = Number(process.env.MCHYPER_MAX_BUSY ?? 2.5);
+  for (let i = 0; ; i++) {
+    const a0 = boxCpu();
+    await Bun.sleep(5000);
+    const a1 = boxCpu();
+    const cores = ((a1.busy - a0.busy) / (a1.total - a0.total)) * navigator.hardwareConcurrency;
+    if (cores <= maxBusyCores) { if (i) log(`box calm (${cores.toFixed(1)} cores busy)`); return; }
+    if (i === 0) log(`box busy (${cores.toFixed(1)} cores > ${maxBusyCores}); waiting for it to calm down`);
+    if (i > 240) { log(`box still busy after 20 min (${cores.toFixed(1)} cores); running anyway, the run records it`); return; }
   }
 }
 

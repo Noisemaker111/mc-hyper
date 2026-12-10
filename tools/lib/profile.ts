@@ -69,6 +69,7 @@ export function summariseProfile(file: string, mappings: string, tsrg: string | 
     let owner = "game + loader + JDK";
     for (let i = frames.length - 1; i >= 0; i--) {
       const f = frames[i];
+      if (f.includes("$Lambda") || f.startsWith("[")) continue; // lambdas and VM frames belong to their caller
       const cls = f.slice(0, f.lastIndexOf("."));
       if (cls.includes(".") && !GAME.test(cls)) { owner = cls.split(".").slice(0, 3).join("."); break; }
     }

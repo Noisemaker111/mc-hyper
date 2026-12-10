@@ -46,33 +46,29 @@ function courseBuild(): string[] {
 function courseEntities(): string[] {
   const out: string[] = [];
   let n = 0;
-  const tag = () => `Tags:["p","p${n++}"]`;
+  const sum = (k: string, x: number, y: number, z: number, nbt: string) => out.push(`summon minecraft:${k} ${x.toFixed(2)} ${y.toFixed(2)} ${z.toFixed(2)} {${nbt},Tags:["p","p${n++}","k_${k}"]}`);
   const mob = `NoAI:1b,Silent:1b,PersistenceRequired:1b,Rotation:[0f,0f]`;
+  // no zombies (they burn in daylight on a random roll) and no chickens (random egg timer)
   const kinds = [
     ["armor_stand", "Rotation:[0f,0f]"], ["item", `Item:{id:"minecraft:cobblestone",Count:1b,count:1},PickupDelay:32767s,Age:-32768s,Rotation:[0f,0f]`],
     ["minecart", "Rotation:[0f,0f]"], ["boat", "Rotation:[-90f,0f]"], ["falling_block", `BlockState:{Name:"minecraft:sand"},Time:1,Rotation:[0f,0f]`],
-    ["pig", mob], ["zombie", mob], ["slime", `${mob},Size:0`], ["chicken", mob], ["arrow", "pickup:0b,Rotation:[0f,0f]"],
+    ["pig", mob], ["creeper", mob], ["slime", `${mob},Size:0`], ["cow", mob], ["arrow", "pickup:0b,Rotation:[0f,0f]"],
   ];
   const speeds = [0.3, 0.8, 1.6, 3.2];
   // lanes A and B: each kind at each speed, spread across the lane width
-  for (const [lz, label] of [[3, "A"], [11, "B"]] as const)
-    kinds.forEach(([k, nbt], ki) => speeds.forEach((v, si) => {
-      const x = 3 + si * 0.37, z = lz + (ki % 4) * 0.9 + 0.13;
-      out.push(`summon minecraft:${k} ${x.toFixed(2)} ${Y0 + (k === "arrow" ? 0.6 : 0.05)} ${z.toFixed(2)} {${nbt},Motion:[${v}d,0d,0d],${tag()}}`);
-    }));
-  // lane C: who fits through the 1-wide hole at x=30, z=20 (zombie 0.6 wide, pig 0.9, armor stand 0.5, minecart 0.98)
-  for (const [k, nbt] of [["zombie", mob], ["pig", mob], ["armor_stand", "Rotation:[0f,0f]"], ["minecart", "Rotation:[0f,0f]"], ["chicken", mob]])
-    for (const dz of [-0.05, 0, 0.05]) out.push(`summon minecraft:${k} 4 ${Y0 + 0.05} ${(20.5 + dz).toFixed(2)} {${nbt},Motion:[1.2d,0d,0d],${tag()}}`);
+  for (const lz of [3, 11])
+    kinds.forEach(([k, nbt], ki) => speeds.forEach((v, si) => sum(k, 3 + si * 0.37, Y0 + (k === "arrow" ? 0.6 : 0.05), lz + (ki % 4) * 0.9 + 0.13, `${nbt},Motion:[${v}d,0d,0d]`)));
+  // lane C: who fits through the 1-wide hole at x=30, z=20 (creeper 0.6 wide, pig 0.9, armor stand 0.5, minecart 0.98, golem 1.4)
+  for (const [k, nbt] of [["creeper", mob], ["pig", mob], ["armor_stand", "Rotation:[0f,0f]"], ["minecart", "Rotation:[0f,0f]"], ["iron_golem", mob]])
+    for (const dz of [-0.05, 0, 0.05]) sum(k, 4, Y0 + 0.05, 20.5 + dz, `${nbt},Motion:[1.2d,0d,0d]`);
   // drop field: bodies and falling blocks dropped from 9 blocks onto each shape at three offsets
   const droppers = [["armor_stand", "Rotation:[0f,0f]"], ["falling_block", `BlockState:{Name:"minecraft:gravel"},Time:1`], ["pig", mob], ["item", `Item:{id:"minecraft:stone",Count:1b,count:1},PickupDelay:32767s,Rotation:[0f,0f]`], ["slime", `${mob},Size:1`]];
   for (let col = 0; col < 20; col++)
-    droppers.forEach(([k, nbt], di) => [0.2, 0.5, 0.85].forEach((off, oi) => {
-      out.push(`summon minecraft:${k} ${(2 + col * 2 + off).toFixed(2)} ${Y0 + 9} ${(28 + di * 3 + oi * 0.9).toFixed(2)} {${nbt},${tag()}}`);
-    }));
+    droppers.forEach(([k, nbt], di) => [0.2, 0.5, 0.85].forEach((off, oi) => sum(k, 2 + col * 2 + off, Y0 + 9, 28 + di * 3 + oi * 0.9, nbt)));
   // crowd pit: 16 pigs in a 4x4 pit, all starting almost on top of each other
-  for (let i = 0; i < 16; i++) out.push(`summon minecraft:pig ${(46 + (i % 4) * 0.01).toFixed(2)} ${Y0 + 0.05} ${(46 + Math.floor(i / 4) * 0.01).toFixed(2)} {${mob},${tag()}}`);
-  // water channel: items and armor stands carried into the wall at x=30
-  for (let i = 0; i < 6; i++) out.push(`summon minecraft:item ${4 + i * 0.5} ${Y0 + 0.2} 51.5 {Item:{id:"minecraft:oak_log",Count:1b,count:1},PickupDelay:32767s,Rotation:[0f,0f],${tag()}}`);
+  for (let i = 0; i < 16; i++) sum("pig", 46 + (i % 4) * 0.01, Y0 + 0.05, 46 + Math.floor(i / 4) * 0.01, mob);
+  // water channel: items carried into the wall at x=30
+  for (let i = 0; i < 6; i++) sum("item", 4 + i * 0.5, Y0 + 0.2, 51.5, `Item:{id:"minecraft:oak_log",Count:1b,count:1},PickupDelay:32767s,Rotation:[0f,0f]`);
   return out;
 }
 
@@ -165,32 +161,45 @@ function snapshot(dir: string): any {
 // ---------------- compare ----------------
 // Fields that legitimately differ between two identical runs (identity, wall-clock, per-JVM counters).
 const IGNORE = new Set(["UUID", "UUIDMost", "UUIDLeast", "Brain", "Paper.Origin", "Paper.OriginWorld", "Spigot.ticksLived", "WorldUUIDMost", "WorldUUIDLeast"]);
+// Lists the game saves from hash maps (attribute order is identity-hash order, different every JVM): compared as sets.
+const UNORDERED = /^(attributes|Attributes|modifiers|Modifiers|active_effects|ActiveEffects)$/;
 
 function flatten(o: any, prefix = "", out: Record<string, any> = {}) {
-  if (o && typeof o === "object" && !Array.isArray(o)) { for (const [k, v] of Object.entries(o)) if (!IGNORE.has(k)) flatten(v, prefix ? `${prefix}.${k}` : k, out); }
-  else if (Array.isArray(o)) o.forEach((v, i) => flatten(v, `${prefix}[${i}]`, out));
+  if (o && typeof o === "object" && !Array.isArray(o)) {
+    for (const [k, v] of Object.entries(o)) {
+      if (IGNORE.has(k)) continue;
+      const val = UNORDERED.test(k) && Array.isArray(v) ? [...v].sort((x: any, y: any) => String(x?.id ?? x?.Name ?? JSON.stringify(x)).localeCompare(String(y?.id ?? y?.Name ?? JSON.stringify(y)))) : v;
+      flatten(val, prefix ? `${prefix}.${k}` : k, out);
+    }
+  } else if (Array.isArray(o)) o.forEach((v, i) => flatten(v, `${prefix}[${i}]`, out));
   else out[prefix] = o;
   return out;
 }
+const kindOf = (e: any) => (e?.Tags as string[] | undefined)?.find((x) => x.startsWith("k_"))?.slice(2) ?? "?";
 
-export function compare(aFile: string, bFile: string) {
+/** Compares two snapshots; tags in `mask` (entities stock itself does not reproduce) are skipped. */
+export function compare(aFile: string, bFile: string, mask: Set<string> = new Set()) {
   const A = JSON.parse(readFileSync(aFile, "utf8")), B = JSON.parse(readFileSync(bFile, "utf8"));
   const diffs: { where: string; field: string; a: any; b: any }[] = [];
+  const differingTags = new Set<string>(), comparedTags = new Set<string>(), kindsDiffering = new Map<string, number>();
   let maxPosDelta = 0, entitiesDiffering = 0, compared = 0;
   for (const snapKey of new Set([...Object.keys(A.entities), ...Object.keys(B.entities)])) {
     const ea = A.entities[snapKey] ?? {}, eb = B.entities[snapKey] ?? {};
     for (const tag of new Set([...Object.keys(ea), ...Object.keys(eb)])) {
-      compared++;
-      if (!ea[tag] || !eb[tag]) { diffs.push({ where: `${snapKey}/${tag}`, field: "(exists)", a: !!ea[tag], b: !!eb[tag] }); entitiesDiffering++; continue; }
-      const fa = flatten(ea[tag]), fb = flatten(eb[tag]);
+      if (mask.has(tag)) continue;
+      compared++; comparedTags.add(tag);
       let differs = false;
-      for (const k of new Set([...Object.keys(fa), ...Object.keys(fb)])) {
-        if (fa[k] === fb[k]) continue;
-        differs = true;
-        diffs.push({ where: `${snapKey}/${tag} ${ea[tag].id}`, field: k, a: fa[k], b: fb[k] });
-        if (/^Pos\[\d\]$/.test(k) && typeof fa[k] === "number" && typeof fb[k] === "number") maxPosDelta = Math.max(maxPosDelta, Math.abs(fa[k] - fb[k]));
+      if (!ea[tag] || !eb[tag]) { diffs.push({ where: `${snapKey}/${tag} ${kindOf(ea[tag] ?? eb[tag])}`, field: "(exists)", a: !!ea[tag], b: !!eb[tag] }); differs = true; }
+      else {
+        const fa = flatten(ea[tag]), fb = flatten(eb[tag]);
+        for (const k of new Set([...Object.keys(fa), ...Object.keys(fb)])) {
+          if (fa[k] === fb[k]) continue;
+          differs = true;
+          diffs.push({ where: `${snapKey}/${tag} ${kindOf(ea[tag])}`, field: k, a: fa[k], b: fb[k] });
+          if (/^Pos\[\d\]$/.test(k) && typeof fa[k] === "number" && typeof fb[k] === "number") maxPosDelta = Math.max(maxPosDelta, Math.abs(fa[k] - fb[k]));
+        }
       }
-      if (differs) entitiesDiffering++;
+      if (differs) { entitiesDiffering++; if (!differingTags.has(tag)) kindsDiffering.set(kindOf(ea[tag] ?? eb[tag]), (kindsDiffering.get(kindOf(ea[tag] ?? eb[tag])) ?? 0) + 1); differingTags.add(tag); }
     }
   }
   let blockDiffs = 0;
@@ -198,18 +207,23 @@ export function compare(aFile: string, bFile: string) {
   const fields = new Map<string, number>();
   for (const d of diffs) { const f = d.field.replace(/\[\d+\]/g, "[]"); fields.set(f, (fields.get(f) ?? 0) + 1); }
   return {
-    same: diffs.length === 0, a: A.meta, b: B.meta, entityStatesCompared: compared, entityStatesDiffering: entitiesDiffering, blocksCompared: Object.keys(A.blocks).length, blockDiffs, maxPosDelta,
-    fieldsDiffering: Object.fromEntries([...fields.entries()].sort((x, y) => y[1] - x[1])), examples: diffs.slice(0, 12),
+    same: diffs.length === 0, a: A.meta, b: B.meta, masked: mask.size, entitiesCompared: comparedTags.size, entitiesDiffering: differingTags.size,
+    entityStatesCompared: compared, entityStatesDiffering: entitiesDiffering, blocksCompared: Object.keys(A.blocks).length, blockDiffs, maxPosDelta,
+    kindsDiffering: Object.fromEntries(kindsDiffering), differingTags: [...differingTags],
+    fieldsDiffering: Object.fromEntries([...fields.entries()].sort((x, y) => y[1] - x[1]).slice(0, 20)), examples: diffs.slice(0, 12),
   };
 }
 
-function printCompare(c: ReturnType<typeof compare>) {
-  console.log(`${c.same ? "SAME" : "DIFFERENT"}: ${c.a.name} vs ${c.b.name} — ${c.entityStatesDiffering}/${c.entityStatesCompared} entity states differ, ${c.blockDiffs}/${c.blocksCompared} blocks differ, max |Δpos| ${c.maxPosDelta.toPrecision(3)}`);
+function printCompare(label: string, c: ReturnType<typeof compare>) {
+  console.log(`${label}: ${c.same ? "SAME" : "DIFFERENT"} — ${c.entitiesDiffering}/${c.entitiesCompared} entities differ (${c.masked} masked), ${c.blockDiffs}/${c.blocksCompared} blocks differ, max |Δpos| ${c.maxPosDelta.toPrecision(3)}`);
   if (!c.same) {
-    console.log(`  fields: ${JSON.stringify(c.fieldsDiffering).slice(0, 400)}`);
-    for (const d of c.examples.slice(0, 6)) console.log(`  ${d.where} ${d.field}: ${JSON.stringify(d.a)} vs ${JSON.stringify(d.b)}`);
+    console.log(`  kinds: ${JSON.stringify(c.kindsDiffering)}  fields: ${JSON.stringify(c.fieldsDiffering).slice(0, 300)}`);
+    for (const d of c.examples.slice(0, 4)) console.log(`  ${d.where} ${d.field}: ${JSON.stringify(d.a)} vs ${JSON.stringify(d.b)}`);
   }
 }
+
+const maskFile = (t: Target) => join(ROOT, "results", `oracle-mask-${t.id}.json`);
+const loadMask = (t: Target) => new Set<string>(existsSync(maskFile(t)) ? JSON.parse(readFileSync(maskFile(t), "utf8")).masked : []);
 
 // ---------------- main ----------------
 const { values: a, positionals } = parseArgs({
@@ -219,19 +233,31 @@ const { values: a, positionals } = parseArgs({
 const cmd = positionals[0];
 try {
   const t = TARGETS[a.target!];
-  if (cmd === "run") await runOracle(t, a.name!, a.agent, a["jvm-arg"]!, a["no-wait"]!);
-  else if (cmd === "compare") { const c = compare(positionals[1], positionals[2]); printCompare(c); process.exitCode = c.same ? 0 : 1; }
+  const nw = a["no-wait"]!;
+  if (cmd === "run") await runOracle(t, a.name!, a.agent, a["jvm-arg"]!, nw);
+  else if (cmd === "compare") { const c = compare(positionals[1], positionals[2], loadMask(t)); printCompare("compare", c); process.exitCode = c.same ? 0 : 1; }
   else if (cmd === "prove") {
+    // 1) learn which entities stock itself does not reproduce (stock-1 vs stock-2), 2) check that mask on a held-out
+    // third stock run, 3) the injected collision bug must still show on what remains.
     const inject = await agentJar("inject", "mchyper.inject.Inject", [await asmJar()]);
-    const s1 = await runOracle(t, "stock-1", undefined, [], a["no-wait"]!);
-    const s2 = await runOracle(t, "stock-2", undefined, [], a["no-wait"]!);
-    const bug = await runOracle(t, `bug-eps${a.eps}`, `${inject}=eps=${a.eps}`, [], a["no-wait"]!);
-    const ss = compare(s1, s2), sb = compare(s1, bug);
-    printCompare(ss); printCompare(sb);
-    const verdict = ss.same && !sb.same ? "PROVEN" : "NOT PROVEN";
-    console.log(`oracle ${verdict}: stock-vs-stock ${ss.same ? "passes" : "FAILS"}, injected bug ${sb.same ? "MISSED" : "caught"}`);
-    const file = join(ROOT, "results", `oracle-proof-${t.id}-${new Date().toISOString().slice(0, 10)}-eps${a.eps}.jsonl`);
-    writeFileSync(file, [{ type: "oracle-proof", target: t.id, verdict, eps: Number(a.eps), snapshotsTicks: SNAPS }, { type: "stock-vs-stock", ...ss }, { type: "stock-vs-bug", ...sb }].map((x) => JSON.stringify(x)).join("\n") + "\n");
+    const s1 = await runOracle(t, "stock-1", undefined, [], nw);
+    const s2 = await runOracle(t, "stock-2", undefined, [], nw);
+    const s3 = await runOracle(t, "stock-3", undefined, [], nw);
+    const bug = await runOracle(t, `bug-eps${a.eps}`, `${inject}=eps=${a.eps}`, [], nw);
+    const learn = compare(s1, s2);
+    const mask = new Set(learn.differingTags);
+    const held1 = compare(s1, s3, mask), held2 = compare(s2, s3, mask), caught = compare(s1, bug, mask), caughtRaw = compare(s1, bug);
+    printCompare("stock-1 vs stock-2 (learn noise)", learn);
+    printCompare("stock-1 vs stock-3 (held out, masked)", held1);
+    printCompare("stock-2 vs stock-3 (held out, masked)", held2);
+    printCompare(`stock-1 vs bug eps=${a.eps} (masked)`, caught);
+    const verdict = held1.same && held2.same && !caught.same ? "PROVEN" : "NOT PROVEN";
+    console.log(`oracle ${verdict}: ${caught.entitiesCompared} deterministic entities + ${caught.blocksCompared} blocks; held-out stock ${held1.same && held2.same ? "passes" : "FAILS"}, injected bug ${caught.same ? "MISSED" : `caught (${caught.entitiesDiffering} entities)`}`);
+    const day = new Date().toISOString().slice(0, 10);
+    writeFileSync(maskFile(t), JSON.stringify({ target: t.id, learnedFrom: [learn.a.id, learn.b.id], masked: [...mask].sort(), kinds: learn.kindsDiffering }, null, 1) + "\n");
+    const file = join(ROOT, "results", `oracle-proof-${t.id}-${day}-eps${a.eps}.jsonl`);
+    const strip = (c: any) => ({ ...c, differingTags: c.differingTags.length });
+    writeFileSync(file, [{ type: "oracle-proof", target: t.id, verdict, eps: Number(a.eps), snapshotsTicks: SNAPS }, { type: "learn", ...strip(learn) }, { type: "held-out-1", ...strip(held1) }, { type: "held-out-2", ...strip(held2) }, { type: "bug-masked", ...strip(caught) }, { type: "bug-unmasked", ...strip(caughtRaw) }].map((x) => JSON.stringify(x)).join("\n") + "\n");
     log(`wrote ${file}`);
     process.exitCode = verdict === "PROVEN" ? 0 : 1;
   } else throw new Error("usage: oracle.ts run|compare|prove");
