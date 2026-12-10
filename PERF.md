@@ -36,8 +36,10 @@ One row per target × scenario, stock server, bots on the same box in their own 
 | Forge 1.20.1 + 31 mod jars | Super-Heavy (80 bots, ~6,100 entities), 3 repeats | 1.02 (0.91–1.12) | 953 (859–1,059) | 983 (889–1,101) | 520 (507–544) / 854 (713–965) | 416 (max 144) | 66.4 (59.1–73.2), **kernel 41.3** | 26.0 | 4,394 | 198–378 | [1](results/20261210-075944-forge-1.20.1-heavy-stock.jsonl) [2](results/20261210-080619-forge-1.20.1-heavy-stock.jsonl) [3](results/20261210-081639-forge-1.20.1-heavy-stock.jsonl) [prof](results/20261210-064655-forge-1.20.1-heavy-stock-prof.jsonl) |
 | vanilla 1.21.1 | Load (20 bots, ~890 entities), profiled | 20.0 | 40.1 | 49.5 (idle wait) | 33.6 / 51.0 | 505 (71) | 45.5, kernel 2.8 | 7.0 (0.35 per bot) | 10.9 | 124 | [prof](results/20261210-082453-vanilla-1.21.1-load-stock-prof.jsonl) |
 | Forge 1.20.1 + 31 mod jars | Load (20 bots, ~1,030 entities), profiled | **12.7** | 78.8 | 78.7 | 65.1 / 401 | 235 (64) | 31.3, kernel 9.9 | 8.4 (0.42 per bot) | 34.4 | 188 | [prof](results/20261210-083016-forge-1.20.1-load-stock-prof.jsonl) |
-| vanilla 1.21.1 | Idle | running | | | | | | | | | |
-| Forge 1.20.1 + 31 mod jars | Idle | running | | | | | | | | | |
+| vanilla 1.21.1 | Idle (no players, 12 entities), profiled | 20.0 | 3.5 (3.1 of it parked waiting) | 50.0 | 0.20 / 0.51 | 0 | 0 | — | — | 166 | [prof](results/20261210-084430-vanilla-1.21.1-idle-stock-prof.jsonl) |
+| Forge 1.20.1 + 31 mod jars | Idle (no players, 157 entities), profiled | 20.0 | 5.3 (1.6 parked) | 50.0 | 1.14 / 2.44 | 0 | 0 | — | — | 94 | [prof](results/20261210-084846-forge-1.20.1-idle-stock-prof.jsonl) |
+
+Idle memory: vanilla 852 MB RSS (345 MB heap used), Forge + mods 5,076 MB RSS (2,138 MB heap used) and 28% of a core with nobody online.
 
 Forge with mods does not hold 20 TPS even at Load: 20 players and ~1,000 entities cost 78.8 ms of main-thread CPU per tick (entity ticking 33, chunk tick 8, between-tick tracking 7.5), against vanilla's 40 ms for the same scenario. Chunk latency (`chunkLatMs`) in runs before commit 3c61222 is wrong (the bot timed re-sent chunks from their first entry a lap earlier), so no table uses it yet.
 
