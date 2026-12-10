@@ -60,11 +60,14 @@ export function heavyPath(holdTicks: number, sites: Sites): Path {
   const steps = [10, 20, 40, 80]; // 0.5, 1, 2, 4 s after the segment starts
   const popShots = (name: string) => steps.map((at) => ({ at, label: `${name}.t${at}` }));
   const [nx, nz] = NEW_TERRAIN;
+  const farm = mobBlock(...FARM, 30, 25, 18);
   const segs: Seg[] = [
     ...base.segs,
+    // No kill here: /kill plays death animations and poof particles; the base path's mobs just unload 4,000 blocks behind the camera.
+    // Three holds long, because at render distance 32 the server's chunk sending is what paces the fill.
     {
-      name: "tp-new", ticks: 2 * H, pos: NEW_TERRAIN, popin: true, shots: popShots("tp-new"), shotAt: 2 * H - 40,
-      run: [`kill @e[tag=${TAG}]`, `execute positioned ${nx}.5 0 ${nz}.5 positioned over motion_blocking run tp @a ~ ~30 ~ 0 20`],
+      name: "tp-new", ticks: 3 * H, pos: NEW_TERRAIN, popin: true, shots: popShots("tp-new"), shotAt: 3 * H - 40,
+      run: [`execute positioned ${nx}.5 0 ${nz}.5 positioned over motion_blocking run tp @a ~ ~30 ~ 0 20`],
     },
     { name: "fast-fly", ticks: 400, move: [0, 0, 1.6, 0, 0] },
     { name: "stop-fast", ticks: 2 * H, popin: true, shots: popShots("stop-fast"), shotAt: 2 * H - 40 },
@@ -79,8 +82,9 @@ export function heavyPath(holdTicks: number, sites: Sites): Path {
   }
   segs.push(
     { name: "hold-storage", ticks: H + 20, pos: STORAGE, shotAt: H - 20, run: [...storageRoom(...STORAGE), `tp @a ${STORAGE[0] + 0.5} 206 ${STORAGE[1] - 5.5} 0 35`] },
-    { name: "hold-mobs1000", ticks: H + 20, pos: FARM, shotAt: H - 20, run: [`tp @a ${FARM[0] + 0.5} 200 ${FARM[1] + 0.5} 0 0`, ...mobBlock(...FARM, 25, 10, 15)] },
-    { name: "hold-mobs3000", ticks: H + 20, shotAt: H - 20, run: [`kill @e[tag=${TAG}]`, ...mobBlock(...FARM, 30, 25, 18)] },
+    // 3,000 = the 1,000 already there plus 2,000 more rows behind them (no kill: no death animations or particles in the window).
+    { name: "hold-mobs1000", ticks: H + 20, pos: FARM, shotAt: H - 20, run: [`tp @a ${FARM[0] + 0.5} 200 ${FARM[1] + 0.5} 0 0`, ...farm.slice(0, 1000)] },
+    { name: "hold-mobs3000", ticks: H + 20, shotAt: H - 20, run: farm.slice(1000) },
   );
   const sq = ([x, z]: [number, number]): [number, number, number, number] => [x - 40, z - 40, x + 40, z + 80];
   return { scene: "heavy", start: base.start, segs, forceload: [sq(STORAGE), sq(FARM)] };
@@ -94,12 +98,15 @@ function storageRoom(x: number, z: number): string[] {
   return out;
 }
 
-/** nx wide x nz deep x 4 layers of mixed still mobs in front of a camera at (x, 200, z) looking +z; spacing clears every hitbox so none push. */
+/**
+ * nx wide x nz deep x 4 layers of mixed still mobs in front of a camera at (x, 200, z) looking +z; spacing clears every hitbox so none
+ * push. Ordered nearest row first, so any prefix is a smaller farm in the same place.
+ */
 function mobBlock(x: number, z: number, nx: number, nz: number, z0: number): string[] {
   const kinds = ["cow", "pig", "sheep", "chicken", "villager", "creeper", "wolf"];
   const out: string[] = [];
   let k = 0;
-  for (let l = 0; l < 4; l++) for (let j = 0; j < nz; j++) for (let i = 0; i < nx; i++) {
+  for (let j = 0; j < nz; j++) for (let l = 0; l < 4; l++) for (let i = 0; i < nx; i++) {
     const kind = kinds[k++ % kinds.length];
     const px = (x + 0.5 + (i - (nx - 1) / 2) * 1.3).toFixed(2), py = (196.7 + l * 2.1).toFixed(2), pz = (z + 0.5 + z0 + j * 1.3).toFixed(2);
     out.push(`summon ${kind} ${px} ${py} ${pz} {${MOB_NBT}${kind === "sheep" ? ",Color:0b" : ""}}`);

@@ -490,7 +490,7 @@ function means(runId: string) {
   const meta = JSON.parse(readFileSync(join(RESULTS, runId, "run.json"), "utf8"));
   const rows = readFileSync(join(RESULTS, runId, "summary.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
   const keys = ["fps", "ft_p50", "ft_p95", "ft_p99", "ft_p999", "ft_max", "over144_pct", "over60_pct", "cpu_mean", "gpu_util", "gpu_busy_ms", "calls", "drawCalls", "draws",
-    "stream_MB", "drawn50_ms", "drawn90_ms", "drawn99_ms", "drawn100_ms"];
+    "stream_MB", "still_streaming", "drawn50_ms", "drawn90_ms", "drawn99_ms", "drawn100_ms"];
   const ranged = new Set(["ft_p50", "ft_p99", "gpu_busy_ms", "drawn90_ms", "drawn100_ms"]);
   const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
   const out: string[] = [];
@@ -503,7 +503,7 @@ function means(runId: string) {
     for (const k of keys) {
       const v = rs.map((r) => r[k]).filter((x): x is number => typeof x === "number");
       if (!v.length && k.startsWith("drawn")) continue;
-      if (!v.length && k === "stream_MB") continue;
+      if (!v.length && (k === "stream_MB" || k === "still_streaming")) continue;
       o[k] = v.length ? +avg(v).toFixed(3) : null;
       if (ranged.has(k) && v.length) o[`${k}_range`] = [Math.min(...v), Math.max(...v)];
     }

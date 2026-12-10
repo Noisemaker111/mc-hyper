@@ -98,8 +98,11 @@ export function popinStats(fs: Frame[], t0: number): Record<string, number | nul
     for (const x of hits) if ((acc += x.b) >= q * total) return r2(x.t);
     return null;
   };
+  const segEnd = (fs.at(-1)!.t - t0) / 1e6;
   return {
     stream_MB: r2(total / 1e6), upload_frames: hits.length,
+    // Terrain still arriving in the segment's last second: the drawn times are lower bounds, not the full fill.
+    still_streaming: hits.length && segEnd - hits.at(-1)!.t < 1000 ? 1 : 0,
     drawn50_ms: total ? when(0.5) : null, drawn90_ms: total ? when(0.9) : null, drawn99_ms: total ? when(0.99) : null, drawn100_ms: hits.length ? r2(hits.at(-1)!.t) : null,
   };
 }

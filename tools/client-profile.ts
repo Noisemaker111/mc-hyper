@@ -29,21 +29,29 @@ function kind(frames: string[]): string {
  */
 const STAGES: [string, RegExp][] = [
   ["block entities", /blockentity|BlockEntity/],
-  ["meshing (compile/upload)", /SectionCompiler|ChunkBuilder|[Cc]ompileSection|uploadTerrain|[Uu]pload(Chunk|Section|Mesh)|processChunkBuild|ChunkJobResult|BuilderTask|RebuildTask|SortTask|\.compile\b|scheduleRebuild|SectionRenderDispatcher\.(lock|unlock)|buildMesh/],
+  ["meshing (compile/upload)", /SectionCompiler|ChunkBuilder|[Cc]ompileSection|uploadTerrain|[Uu]pload(Chunk|Section|Mesh)|processChunkBuild|ChunkJobResult|BuilderTask|RebuildTask|SortTask|scheduleRebuild|SectionRenderDispatcher\.(lock|unlock)/],
+  ["models (entity/BE submit)", /FeatureRenderDispatcher|ModelFeatureRenderer|SubmitNode|ModelPart|immediate\.model\./],
   ["entities", /\.entity\.|Entity(Render|Model)|EntityRenderDispatcher|[Ee]xtract(Visible)?Entit|renderEntit|LivingEntity/],
-  ["models (entity/BE submit)", /FeatureRenderDispatcher|ModelFeatureRenderer|SubmitNode|\.model\.|ModelPart/],
   ["terrain (cull + draw)", /prepareChunkRender|ChunkSectionsToRender|SectionOcclusionGraph|chunk\.|RenderSection|ChunkRenderer|LevelRenderer\.(renderSectionLayer|drawSection|setupRender|cullTerrain)|sodium\.client\.render\.(chunk|viewport)/],
   ["particles", /[Pp]article/],
   ["sky/weather/fog", /Sky|Weather|Fog|Cloud/],
   ["gui/hud", /\.gui\.|Gui(Graphics|Renderer)|Screen/],
 ];
 
-function stage(frames: string[]): string {
+/**
+ * Driver first: a sample inside a GL/VK call or present is driver time whoever called it (vanilla GL's glGetError, where NVIDIA's
+ * threaded driver makes the caller wait, sits under whichever stage syncs first, so charging it to that stage would mislead).
+ * Everything else is Java time in the first stage that matches.
+ */
+const isDriver = (k: string) => k === "driver (GL/VK call)" || k === "window/swap" || k === "lwjgl other";
+
+function javaStage(frames: string[]): string {
   for (const [name, re] of STAGES) if (frames.some((f) => re.test(f))) return name;
   return "other";
 }
 
-const isDriver = (k: string) => k === "driver (GL/VK call)" || k === "window/swap" || k === "lwjgl other";
+const DRIVER = "driver (GL/VK calls, present)";
+const stage = (frames: string[], k: string) => (isDriver(k) ? DRIVER : javaStage(frames));
 
 export type Window = { name: string; fromWall?: number; toWall?: number };
 
@@ -76,9 +84,10 @@ export function summarize(jfrFile: string, java: string, windows: Window[] = [])
       if (w) {
         const s = (segs[w.name] ??= { samples: 0, stages: {}, kinds: {}, self: {} });
         s.samples++;
-        const st = (s.stages[stage(frames)] ??= { all: 0, driver: 0 });
+        const st = (s.stages[stage(frames, k)] ??= { all: 0, driver: 0 });
         st.all++;
-        if (isDriver(k)) st.driver++;
+        // Driver time is also tallied by the stage that made the call (stored under "driver by: <stage>").
+        if (isDriver(k)) ((s.stages[`driver by: ${javaStage(frames)}`] ??= { all: 0, driver: 0 }).driver++);
         s.kinds[k] = (s.kinds[k] ?? 0) + 1;
         const own = frames.find((f) => !/^(java|jdk|org\.lwjgl|hyperprobe)/.test(f));
         if (own) s.self[own] = (s.self[own] ?? 0) + 1;
@@ -116,10 +125,12 @@ export function summarize(jfrFile: string, java: string, windows: Window[] = [])
       inclusive: top(Object.fromEntries(Object.entries(b.inclusive).filter(([k]) => !/^(java|jdk)\./.test(k))), 25, b.samples),
     };
   }
-  // Per segment, render thread: % of samples per stage, and how much of that stage is inside the driver (GL/VK calls, swap).
+  // Per segment, render thread: % of samples per stage (driver first, then Java by stage), and the driver's % split by the stage that called it.
+  const pctOf = (n: number, of: number) => +((100 * n) / of).toFixed(1);
   out.renderSegments = Object.fromEntries(Object.entries(segs).map(([name, s]) => [name, {
     samples: s.samples,
-    stages: Object.fromEntries(Object.entries(s.stages).sort((a, b) => b[1].all - a[1].all).map(([k, v]) => [k, { pct: +((100 * v.all) / s.samples).toFixed(1), driverPct: +((100 * v.driver) / s.samples).toFixed(1) }])),
+    stages: Object.fromEntries(Object.entries(s.stages).filter(([k]) => !k.startsWith("driver by: ")).sort((a, b) => b[1].all - a[1].all).map(([k, v]) => [k, pctOf(v.all, s.samples)])),
+    driverBy: Object.fromEntries(Object.entries(s.stages).filter(([k]) => k.startsWith("driver by: ")).sort((a, b) => b[1].driver - a[1].driver).map(([k, v]) => [k.slice(11), pctOf(v.driver, s.samples)])),
     kinds: Object.fromEntries(top(s.kinds, 8, s.samples)),
     topOwnFrames: top(s.self, 8, s.samples),
   }]));
