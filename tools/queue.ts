@@ -7,7 +7,9 @@ import { appendFileSync, watch } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { $ } from "bun";
 
-const [planFile] = process.argv.slice(2);
+// bun tools/queue.ts <plan.txt> [--from N]   (N = 1-based step to resume at after the queue was stopped)
+const [planFile, , fromArg] = process.argv.slice(2);
+const from = process.argv.includes("--from") ? Number(fromArg) : 1;
 const log = planFile.replace(/\.txt$/, ".log");
 const ROOT = resolve(dirname(Bun.main), "..");
 const gitDir = (await $`git -C ${ROOT} rev-parse --absolute-git-dir`.text()).trim();
@@ -27,6 +29,7 @@ async function waitForCleanTree() {
 
 const lines = (await Bun.file(planFile).text()).split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
 for (const [i, line] of lines.entries()) {
+  if (i + 1 < from) continue;
   await waitForCleanTree();
   const head = (await $`git -C ${ROOT} rev-parse --short HEAD`.text()).trim();
   const argv = line.split(/\s+/);
