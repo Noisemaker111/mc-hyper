@@ -75,6 +75,8 @@ Forge Super-Heavy profile (main thread, ms/tick): entity ticking 414 (movement +
 
 Since commit 33e5b81 the course builds its own sealed stone box (air inside, solid floor) and compares only blocks inside it, and the game drives the run in ticks (build when every corner is loaded, `say` markers the tool waits on). Reason: Forge 1.20.1 + mods ignores `level-type=flat`, so the first Forge proof put the course in deepslate caves next to lava lakes that leaked in on run-dependent timing and failed held-out stock ([NOT PROVEN, kept](results/oracle-proof-forge-1.20.1-2026-12-10-eps0.03.jsonl) in git history at 61d9bd8). Snapshots from before and after that commit are not comparable: compare a patched run only with stock runs of the same course.
 
+**Vanilla 1.21.1 on the sealed course: PROVEN** again ([proof](results/oracle-proof-vanilla-1.21.1-2026-12-10-eps0.03.jsonl), [mask](results/oracle-mask-vanilla-1.21.1.json)): 310 entities × 6 snapshots + 5,581 blocks identical across three stock runs; the injected bug changes 64 entities.
+
 **Forge 1.20.1 + 31 mod jars: PROVEN** ([proof](results/oracle-proof-forge-1.20.1-2026-12-10-eps0.03.jsonl), [mask](results/oracle-mask-forge-1.20.1.json)): 247 entities × 6 snapshots + 5,581 blocks identical across three stock runs; the injected eps 0.03 bug changes 51 of them (minecarts 11, creepers 11, armor stands 10, boats 8, slimes 8, iron golems 3; max Δpos 9.2). Gap: all 71 dropped items differ stock-vs-stock on Forge (8 on vanilla) and are masked, so item physics is not covered on Forge yet.
 
 ## Networking (Track 3, io_uring)
