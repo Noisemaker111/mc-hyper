@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync
 import { join, basename } from "node:path";
 import { $ } from "bun";
 import { TARGETS, SCENARIOS, type Target, type Scenario } from "./targets.ts";
-import { ROOT, CACHE, asyncProfiler } from "./lib/fetch.ts";
+import { ROOT, CACHE, asyncProfiler, netswapAgent } from "./lib/fetch.ts";
 import { runCleanups, stopScope, onCleanup } from "./lib/server.ts";
 import { prepareServer, cgroupOf, waitForQuietBox as waitForQuietBoxIn, startServer as startServerIn, type Prepared } from "./lib/launch.ts";
 import { threadIo, summary, cgroupCpuUs, cgroupMemBytes, boxCpu, loadavg, mean, stdev } from "./lib/stats.ts";
@@ -215,6 +215,8 @@ async function runOnce(o: RunOpts) {
     const cpuByGroup: Record<string, number> = {};
     for (const p of inWin) for (const [k, ns] of Object.entries<number>(p.cpuNs)) cpuByGroup[k] = (cpuByGroup[k] ?? 0) + ns;
     const winS = (t1 - t0) / 1000;
+    // the server socket threads, whatever transport names them (Netty Epoll/IOUring/NIO Server IO #)
+    const netIoPct = +(Object.entries(cpuByGroup).filter(([k]) => /^Netty .*IO/.test(k)).reduce((x, [, ns]) => x + ns, 0) / 1e7 / winS).toFixed(1);
     const threadPct = Object.fromEntries(Object.entries(cpuByGroup).filter(([, ns]) => ns / 1e7 / winS >= 0.5).sort((x, y) => y[1] - x[1]).map(([k, ns]) => [k, +(ns / 1e7 / winS).toFixed(1)]));
     let bots: any = null;
     if (existsSync(botsOut)) {
@@ -259,7 +261,7 @@ async function runOnce(o: RunOpts) {
       ticksOver50ms: ticksMs.filter((x) => x > 50).length,
       heapUsedMb: summary(inWin.map((p) => p.heapUsedMb), 0),
       gc: { pauses: gcPauses.length, totalMs: gcPauses.reduce((x: number, y: number) => x + y, 0), maxMs: Math.max(0, ...gcPauses), pausePerMinMs: +((gcPauses.reduce((x: number, y: number) => x + y, 0) / winS) * 60).toFixed(0) },
-      cpu: { serverPct: +(mean(windows.map((w) => w.serverCpuPct)) ?? 0).toFixed(1), botsPct: +(mean(windows.map((w) => w.botsCpuPct)) ?? 0).toFixed(1), threadsPct: threadPct },
+      cpu: { serverPct: +(mean(windows.map((w) => w.serverCpuPct)) ?? 0).toFixed(1), botsPct: +(mean(windows.map((w) => w.botsCpuPct)) ?? 0).toFixed(1), netIoPct, threadsPct: threadPct },
       box: { load1: summary(loads, 2), otherCpuPct: +(mean(windows.map((w) => w.otherCpuPct)) ?? 0).toFixed(1) },
       serverRssMb: Math.max(...windows.map((w) => w.serverRssMb)),
       entities: { start: entStart, end: entEnd }, players: Number(players ?? NaN),
@@ -341,6 +343,7 @@ function printRun(file: string, vsFile?: string) {
     ["heap used p50 MB", s.heapUsedMb.p50, q?.heapUsedMb.p50], ["server RSS MB", s.serverRssMb, q?.serverRssMb],
     ["GC pauses /min ms", s.gc.pausePerMinMs, q?.gc.pausePerMinMs], ["GC max pause ms", s.gc.maxMs, q?.gc.maxMs],
     ["server CPU %", s.cpu.serverPct, q?.cpu.serverPct], ["  main thread %", s.cpu.threadsPct["Server thread"], q?.cpu.threadsPct["Server thread"]],
+    ["  network I/O threads %", s.cpu.netIoPct, q?.cpu.netIoPct],
     ["bots CPU %", s.cpu.botsPct, q?.cpu.botsPct],
     ["main RTT p50 ms", s.bots?.mainRttMs.p50, q?.bots?.mainRttMs.p50], ["main RTT p99 ms", s.bots?.mainRttMs.p99, q?.bots?.mainRttMs.p99],
     ["chunk latency p50 ms", s.bots?.chunkLatMs.p50, q?.bots?.chunkLatMs.p50], ["chunk latency p95 ms", s.bots?.chunkLatMs.p95, q?.bots?.chunkLatMs.p95],
@@ -398,6 +401,11 @@ try {
   const t = TARGETS[a.target!];
   const s0 = SCENARIOS[a.scenario!];
   if (cmd !== "report" && (!t || !s0)) throw new Error(`unknown target/scenario; targets: ${Object.keys(TARGETS)}, scenarios: ${Object.keys(SCENARIOS)}`);
+  // named test agents, built on demand: @netswap = Netty's server socket on io_uring (tools/netswap)
+  const named = async (v?: string) => (v === "@netswap" ? await netswapAgent() : v);
+  a.agent = await named(a.agent);
+  a["a-agent"] = await named(a["a-agent"]);
+  a["b-agent"] = await named(a["b-agent"]);
   if (cmd === "report") report();
   else if (cmd === "template") await ensureTemplate(t, s0, await prepareServer(t));
   else if (cmd === "run") {

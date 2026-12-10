@@ -160,3 +160,18 @@ export async function agentJar(name: string, mainClass: string, libs: string[] =
 }
 
 export const asmJar = () => download("https://repo1.maven.org/maven2/org/ow2/asm/asm/9.7.1/asm-9.7.1.jar", join(CACHE, "lib", "asm-9.7.1.jar"));
+
+/** Netty's io_uring transport built against the same Netty (4.1.97) the vanilla 1.21.x bundler ships; classes + x86_64 native. */
+const URING = "0.0.22.Final";
+export async function nettyUringJars() {
+  const base = `https://repo1.maven.org/maven2/io/netty/incubator`;
+  return [
+    await download(`${base}/netty-incubator-transport-classes-io_uring/${URING}/netty-incubator-transport-classes-io_uring-${URING}.jar`, join(CACHE, "lib", `netty-uring-classes-${URING}.jar`)),
+    await download(`${base}/netty-incubator-transport-native-io_uring/${URING}/netty-incubator-transport-native-io_uring-${URING}-linux-x86_64.jar`, join(CACHE, "lib", `netty-uring-native-${URING}.jar`)),
+  ];
+}
+
+/** `-javaagent` value for the io_uring A/B: tools/netswap (Netty's server socket on io_uring, everything else unchanged). */
+export async function netswapAgent() {
+  return `${await agentJar("netswap", "mchyper.netswap.NetSwap", [await asmJar()])}=jars=${(await nettyUringJars()).join(":")}`;
+}
