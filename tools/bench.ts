@@ -230,7 +230,11 @@ async function runOnce(o: RunOpts) {
     result.windows = windows;
     result.summary = {
       type: "summary",
+      // mspt = time inside tickServer (what the game reports); wallMsPerTick and mainCpuMsPerTick also count work the main
+      // thread does between ticks (packet handlers run as tasks there), which is what players feel when TPS drops.
       mspt: summary(ticksMs, 2), tps: +Math.min(20, tps).toFixed(2), ticks: ticksMs.length,
+      wallMsPerTick: +((winS * 1000) / Math.max(1, ticksMs.length)).toFixed(2),
+      mainCpuMsPerTick: +((cpuByGroup["Server thread"] ?? 0) / 1e6 / Math.max(1, ticksMs.length)).toFixed(2),
       ticksOver50ms: ticksMs.filter((x) => x > 50).length,
       heapUsedMb: summary(inWin.map((p) => p.heapUsedMb), 0),
       gc: { pauses: gcPauses.length, totalMs: gcPauses.reduce((x: number, y: number) => x + y, 0), maxMs: Math.max(0, ...gcPauses), pausePerMinMs: +((gcPauses.reduce((x: number, y: number) => x + y, 0) / winS) * 60).toFixed(0) },
@@ -282,7 +286,7 @@ function printRun(file: string, vsFile?: string) {
   console.log(`\n${r.meta.id}  (${r.meta.botsJoined}/${r.meta.bots} bots, ${r.meta.measureS.toFixed(0)}s, git ${r.meta.git})`);
   if (p) console.log(`  vs ${p.meta.id}\n  ${"".padEnd(26)} ${"this".padStart(10)}  ${"previous".padStart(10)}`);
   const lines = [
-    ["MSPT avg", s.mspt.avg, q?.mspt.avg], ["MSPT p50", s.mspt.p50, q?.mspt.p50], ["MSPT p95", s.mspt.p95, q?.mspt.p95], ["MSPT p99", s.mspt.p99, q?.mspt.p99], ["MSPT max", s.mspt.max, q?.mspt.max],
+    ["main CPU ms/tick", s.mainCpuMsPerTick, q?.mainCpuMsPerTick], ["wall ms/tick", s.wallMsPerTick, q?.wallMsPerTick], ["MSPT avg", s.mspt.avg, q?.mspt.avg], ["MSPT p50", s.mspt.p50, q?.mspt.p50], ["MSPT p95", s.mspt.p95, q?.mspt.p95], ["MSPT p99", s.mspt.p99, q?.mspt.p99], ["MSPT max", s.mspt.max, q?.mspt.max],
     ["TPS", s.tps, q?.tps, false], ["ticks > 50 ms", s.ticksOver50ms, q?.ticksOver50ms],
     ["heap used p50 MB", s.heapUsedMb.p50, q?.heapUsedMb.p50], ["server RSS MB", s.serverRssMb, q?.serverRssMb],
     ["GC pauses /min ms", s.gc.pausePerMinMs, q?.gc.pausePerMinMs], ["GC max pause ms", s.gc.maxMs, q?.gc.maxMs],
@@ -325,6 +329,19 @@ function abSummary(files: string[]) {
   }
 }
 
+/** Recomputes the profile line of a finished run from its kept capture (after a stage-rule or deobf change). */
+async function reprofile(file: string) {
+  const lines = readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const meta = lines.find((l) => l.type === "run"), sum = lines.find((l) => l.type === "summary");
+  const prep = await prepareServer(TARGETS[meta.target]);
+  const cap = join(serverDirFor(meta.id), "profile.collapsed");
+  const p: any = { type: "profile", ...summariseProfile(cap, prep.mappings, prep.tsrg, sum.ticks, 1) };
+  writeFileSync(join(serverDirFor(meta.id), "profile.deobf.collapsed"), p._deobf);
+  delete p._deobf;
+  writeFileSync(file, [...lines.filter((l) => l.type !== "profile"), p].map((l) => JSON.stringify(l)).join("\n") + "\n");
+  printRun(file);
+}
+
 // ---------------- main ----------------
 const cmd = positionals[0] ?? "run";
 try {
@@ -344,6 +361,7 @@ try {
       for (const v of i % 2 ? [B, A] : [A, B]) files.push(await runOnce({ t, s: s0, v, tag: a.tag!, profile: false, group, rep: i }));
     abSummary(files);
   } else if (cmd === "ab-report") abSummary(positionals.slice(1));
+  else if (cmd === "reprofile") await reprofile(positionals[1]);
   else throw new Error(`unknown command ${cmd}`);
 } catch (e: any) {
   console.error(`bench failed: ${e.stack ?? e}`);

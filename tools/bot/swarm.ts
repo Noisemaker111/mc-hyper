@@ -42,7 +42,7 @@ const path = (i: number) => {
 let joinErrors = 0;
 for (let i = 0; i < count; i++) {
   const b = new Bot({ host: a.host!, port: Number(a.port), name: `${a.prefix}_${i}`, version: a.version!, forge: a.forge, viewDistance: Number(a.view), chunksPerTick: Number(a["chunks-per-tick"]), log: i === 0 ? log : undefined });
-  b.onClose = (reason) => { log(`${b.o.name} closed: ${reason}`); };
+  b.onClose = (reason) => { if (reason !== "swarm stop") log(`${b.o.name} closed: ${reason}`); };
   bots.push(b);
   b.start().catch((e) => { joinErrors++; log(`${b.o.name} connect failed: ${e.message}`); });
   await Bun.sleep(Number(a["join-gap-ms"]));

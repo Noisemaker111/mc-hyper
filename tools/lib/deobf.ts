@@ -66,7 +66,7 @@ export class Deobf {
     const core = suffix ? f.slice(0, -suffix.length) : f;
     const paren = core.indexOf("(");
     const head = paren >= 0 ? core.slice(0, paren) : core;
-    const desc = paren >= 0 ? core.slice(paren) : "";
+    const desc = paren >= 0 ? core.slice(paren).replace(/\|/g, ";").replace(/\./g, "/") : "";
     const dot = head.lastIndexOf(".");
     if (dot < 0) return f;
     const c = head.slice(0, dot).replace(/\./g, "/"), m = head.slice(dot + 1);

@@ -1,5 +1,5 @@
 // Turns an async-profiler collapsed (-t --sig, itimer) capture into "which stage owns the tick": main-thread CPU ms per
-// tick by stage, entity sub-stages, CPU by thread group, top self frames and which code packages (game, loader, mods) own it.
+// tick by stage (work done between ticks, e.g. packet handlers, is labelled so: vanilla MSPT does not count it), entity sub-stages, CPU by thread group, top self frames and which code packages (game, loader, mods) own it.
 import { readFileSync } from "node:fs";
 import { Deobf } from "./deobf.ts";
 
@@ -53,12 +53,14 @@ export function summariseProfile(file: string, mappings: string, tsrg: string | 
     if (thread !== "[Server thread]") continue;
     mainTotal += n;
     let stage = "outside tick loop", sub = "";
-    let inEntity = false;
+    let inEntity = false, inTick = false;
     for (const f of frames) {
+      if (f.startsWith("MinecraftServer.tickServer")) inTick = true;
       const name = f.replace(/_\[[a-z0-9]\]$/, "");
       for (const [st, re] of STAGES) if (re.test(name)) { stage = st; if (st === "entity ticking") inEntity = true; }
       if (inEntity) for (const [s2, re] of ENTITY_SUB) if (re.test(name)) sub = s2;
     }
+    if (!inTick && stage !== "outside tick loop") stage = `between ticks: ${stage}`;
     if (stage === "entity ticking") subSamples.set(sub || "other entity code", (subSamples.get(sub || "other entity code") ?? 0) + n);
     stageSamples.set(stage, (stageSamples.get(stage) ?? 0) + n);
     const leaf = frames[frames.length - 1]?.replace(/_\[[a-z0-9]\]$/, "") ?? "?";
