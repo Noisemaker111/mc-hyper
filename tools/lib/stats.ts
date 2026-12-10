@@ -40,8 +40,11 @@ export function boxCpu() {
 export const loadavg = () => Number(readFileSync("/proc/loadavg", "utf8").split(" ")[0]);
 
 /** Read/write syscalls and CPU ticks per thread group (comm with digits folded) of a process, from /proc (no ptrace). */
-export function threadIo(pid: number): Map<string, { syscr: number; syscw: number; rchar: number; wchar: number }> {
-  const out = new Map<string, { syscr: number; syscw: number; rchar: number; wchar: number }>();
+/** Per thread group (digits in the name -> #): syscalls and bytes from /proc task io, and user vs kernel CPU (clock ticks)
+ * from task stat. Kernel time on the network threads bounds what any transport change (io_uring, bypass) can save. */
+export type ThreadIo = { syscr: number; syscw: number; rchar: number; wchar: number; utime: number; stime: number };
+export function threadIo(pid: number): Map<string, ThreadIo> {
+  const out = new Map<string, ThreadIo>();
   const { readdirSync } = require("node:fs");
   let tids: string[] = [];
   try { tids = readdirSync(`/proc/${pid}/task`); } catch { return out; }
@@ -49,8 +52,11 @@ export function threadIo(pid: number): Map<string, { syscr: number; syscw: numbe
     try {
       const comm = readFileSync(`/proc/${pid}/task/${tid}/comm`, "utf8").trim().replace(/\d+/g, "#");
       const io = Object.fromEntries(readFileSync(`/proc/${pid}/task/${tid}/io`, "utf8").trim().split("\n").map((l) => { const [k, v] = l.split(": "); return [k, Number(v)]; }));
-      const g = out.get(comm) ?? { syscr: 0, syscw: 0, rchar: 0, wchar: 0 };
+      const st = readFileSync(`/proc/${pid}/task/${tid}/stat`, "utf8");
+      const f = st.slice(st.lastIndexOf(")") + 2).split(" "); // f[0] is field 3 (state): utime = field 14, stime = 15
+      const g = out.get(comm) ?? { syscr: 0, syscw: 0, rchar: 0, wchar: 0, utime: 0, stime: 0 };
       g.syscr += io.syscr; g.syscw += io.syscw; g.rchar += io.rchar; g.wchar += io.wchar;
+      g.utime += Number(f[11]); g.stime += Number(f[12]);
       out.set(comm, g);
     } catch {}
   }

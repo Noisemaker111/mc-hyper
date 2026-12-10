@@ -235,12 +235,14 @@ async function runOnce(o: RunOpts) {
     }
     const tps = ticksMs.length / winS;
     // syscalls per second by thread group (read-like + write-like, /proc/<pid>/task/*/io); epoll_wait is not counted
-    const syscalls: Record<string, { readPerS: number; writePerS: number; readKBs: number; writeKBs: number }> = {};
+    const syscalls: Record<string, { readPerS: number; writePerS: number; readKBs: number; writeKBs: number; userPct: number; kernelPct: number }> = {};
+    const HZ = 100; // USER_HZ for /proc stat clock ticks
     for (const [k, v] of io1) {
       const u = io0.get(k);
       if (!u) continue;
       const r = (v.syscr - u.syscr) / winS, w = (v.syscw - u.syscw) / winS;
-      if (r + w >= 1) syscalls[k] = { readPerS: Math.round(r), writePerS: Math.round(w), readKBs: +((v.rchar - u.rchar) / 1024 / winS).toFixed(1), writeKBs: +((v.wchar - u.wchar) / 1024 / winS).toFixed(1) };
+      const userPct = +(((v.utime - u.utime) / HZ / winS) * 100).toFixed(1), kernelPct = +(((v.stime - u.stime) / HZ / winS) * 100).toFixed(1);
+      if (r + w >= 1 || userPct + kernelPct >= 1) syscalls[k] = { readPerS: Math.round(r), writePerS: Math.round(w), readKBs: +((v.rchar - u.rchar) / 1024 / winS).toFixed(1), writeKBs: +((v.wchar - u.wchar) / 1024 / winS).toFixed(1), userPct, kernelPct };
     }
     const git = (await $`git -C ${ROOT} rev-parse --short HEAD`.quiet().nothrow().text()).trim();
     result.meta = {
@@ -344,6 +346,7 @@ function printRun(file: string, vsFile?: string) {
     ["GC pauses /min ms", s.gc.pausePerMinMs, q?.gc.pausePerMinMs], ["GC max pause ms", s.gc.maxMs, q?.gc.maxMs],
     ["server CPU %", s.cpu.serverPct, q?.cpu.serverPct], ["  main thread %", s.cpu.threadsPct["Server thread"], q?.cpu.threadsPct["Server thread"]],
     ["  network I/O threads %", s.cpu.netIoPct, q?.cpu.netIoPct],
+    ["    of which kernel %", netKernel(s), q && netKernel(q)],
     ["bots CPU %", s.cpu.botsPct, q?.cpu.botsPct],
     ["main RTT p50 ms", s.bots?.mainRttMs.p50, q?.bots?.mainRttMs.p50], ["main RTT p99 ms", s.bots?.mainRttMs.p99, q?.bots?.mainRttMs.p99],
     ["chunk latency p50 ms", s.bots?.chunkLatMs.p50, q?.bots?.chunkLatMs.p50], ["chunk latency p95 ms", s.bots?.chunkLatMs.p95, q?.bots?.chunkLatMs.p95],
@@ -357,8 +360,11 @@ function printRun(file: string, vsFile?: string) {
   }
 }
 
+/** kernel CPU % of the Netty I/O threads (comm is cut to 15 chars: "Netty Epoll Ser", "Netty IOUring S") */
+const netKernel = (s: any) => s.syscalls ? +Object.entries<any>(s.syscalls).filter(([k]) => /^Netty /.test(k)).reduce((x, [, v]) => x + (v.kernelPct ?? 0), 0).toFixed(1) : undefined;
 function report() {
-  const files = readdirSync(RESULTS).filter((f) => f.endsWith(".jsonl")).sort();
+  // bench runs only (stamp-target-scenario…), not oracle proofs or netbench files
+  const files = readdirSync(RESULTS).filter((f) => /^\d{8}-\d{6}-/.test(f) && f.endsWith(".jsonl") && !f.includes("-netbench-")).sort();
   const target = positionals[1] ? positionals[1] : join(RESULTS, files.at(-1)!);
   let vs = a.vs;
   if (!vs) {
