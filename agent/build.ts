@@ -79,7 +79,7 @@ async function build(): Promise<string> {
 async function test(jar: string) {
   const tests = join(out, "agent-test-classes");
   fresh(tests);
-  await $`${join(jdk(17), "bin", "javac")} --release 8 -Xlint:-options -encoding UTF-8 -nowarn -d ${tests} -cp ${jar} ${javaFiles(join(agent, "src", "test", "java"))}`;
+  await $`${join(jdk(17), "bin", "javac")} --release 8 -Xlint:-options -encoding UTF-8 -nowarn -d ${tests} -cp ${jar}:${join(out, "agent-classes")} ${javaFiles(join(agent, "src", "test", "java"))}`;
   // Every JVM runs the suite on the JDK-zlib reference backend, and on libmchyper.so when it is built (cargo build --release -p mchyper).
   const lib = join(root, "target", "release", "libmchyper.so");
   const backends = existsSync(lib) ? [[], [`-Dmchyper.native=${lib}`]] : [[]];
@@ -87,7 +87,7 @@ async function test(jar: string) {
   let failed = 0;
   for (const f of [8, 17, 21, 25]) {
     for (const extra of backends) {
-      const r = await $`${join(jdk(f), "bin", "java")} ${extra} -cp ${tests}:${jar} mchyper.test.Tests ${tests}`.nothrow();
+      const r = await $`${join(jdk(f), "bin", "java")} ${extra} -cp ${tests}:${jar} mchyper.test.TestMain ${tests}`.nothrow();
       if (r.exitCode !== 0) failed++;
     }
   }

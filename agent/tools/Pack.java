@@ -9,6 +9,7 @@ import org.objectweb.asm.commons.*;
 
 public final class Pack {
     static final String FROM = "org/objectweb/asm/", TO = "mchyper/shaded/asm/";
+    static final Set<String> HIDDEN = new HashSet<>(Arrays.asList("mchyper/bridge/HyperDeflater.class", "mchyper/bridge/HyperInflater.class"));
 
     public static void main(String[] a) throws Exception {
         Path jar = Paths.get(a[0]), classes = Paths.get(a[1]), resources = Paths.get(a[2]);
@@ -28,7 +29,12 @@ public final class Pack {
         try (Stream<Path> s = Files.walk(classes)) {
             for (Path p : (Iterable<Path>) s.filter(Files::isRegularFile)::iterator) {
                 String n = classes.relativize(p).toString().replace('\\', '/');
-                entries.put(n, n.endsWith(".class") ? relocate(Files.readAllBytes(p), remapper) : Files.readAllBytes(p));
+                byte[] b = n.endsWith(".class") ? relocate(Files.readAllBytes(p), remapper) : Files.readAllBytes(p);
+                // Classes that patched game code references are stored as .bin and defined into the boot loader by
+                // Bridge.defineHidden: a loader that refuses classes it finds as resources in unknown jars (Fabric's Knot)
+                // then finds no resource and delegates to the platform/boot loader instead.
+                if (HIDDEN.contains(n)) n = n.substring(0, n.length() - ".class".length()) + ".bin";
+                entries.put(n, b);
             }
         }
         if (Files.isDirectory(resources)) try (Stream<Path> s = Files.walk(resources)) {

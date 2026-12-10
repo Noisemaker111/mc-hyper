@@ -40,6 +40,74 @@ public final class Bridge {
 
     public static String status() { return status; }
 
+    // ---- the classes patched game code references ----
+
+    public static final String[] HIDDEN = {"mchyper.bridge.HyperDeflater", "mchyper.bridge.HyperInflater"};
+    private static final Class<?>[] defined = new Class<?>[HIDDEN.length];
+    private static volatile String hiddenStatus = "not defined";
+
+    /**
+     * Defines HyperDeflater/HyperInflater in this class's loader (the boot loader under the agent) from the .bin entries
+     * Pack stored them as. Java 9+: Lookup.defineClass; Java 8: sun.misc.Unsafe.defineClass. Returns whether both exist.
+     */
+    public static synchronized boolean defineHidden() {
+        if (defined[HIDDEN.length - 1] != null) return true;
+        try {
+            for (int i = 0; i < HIDDEN.length; i++) {
+                String res = "/" + HIDDEN[i].replace('.', '/') + ".bin";
+                java.io.InputStream in = Bridge.class.getResourceAsStream(res);
+                if (in == null) {
+                    // a plain build (tests compiled against classes): the class is an ordinary .class resource
+                    defined[i] = Class.forName(HIDDEN[i], false, Bridge.class.getClassLoader());
+                    continue;
+                }
+                byte[] b;
+                try {
+                    java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    for (int n; (n = in.read(buf)) > 0; ) o.write(buf, 0, n);
+                    b = o.toByteArray();
+                } finally {
+                    in.close();
+                }
+                defined[i] = define(HIDDEN[i], b);
+            }
+            hiddenStatus = "defined in " + (Bridge.class.getClassLoader() == null ? "the boot loader" : Bridge.class.getClassLoader());
+            return true;
+        } catch (Throwable t) {
+            hiddenStatus = "could not define the bridge classes: " + t;
+            return false;
+        }
+    }
+
+    private static Class<?> define(String name, byte[] b) throws Exception {
+        try {
+            Object lookup = java.lang.invoke.MethodHandles.lookup();
+            return (Class<?>) lookup.getClass().getMethod("defineClass", byte[].class).invoke(lookup, (Object) b);
+        } catch (NoSuchMethodException java8) {
+            java.lang.reflect.Field f = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+            f.setAccessible(true);
+            Object unsafe = f.get(null);
+            return (Class<?>) unsafe.getClass().getMethod("defineClass", String.class, byte[].class, int.class, int.class, ClassLoader.class,
+                java.security.ProtectionDomain.class).invoke(unsafe, name, b, 0, b.length, Bridge.class.getClassLoader(), Bridge.class.getProtectionDomain());
+        }
+    }
+
+    public static String hiddenStatus() { return hiddenStatus; }
+
+    /** Whether code defined by {@code loader} resolves both bridge classes to exactly ours; if not, patching its classes would break them. */
+    public static boolean visibleFrom(ClassLoader loader) {
+        if (!defineHidden()) return false;
+        for (int i = 0; i < HIDDEN.length; i++) {
+            try {
+                if (Class.forName(HIDDEN[i], false, loader) != defined[i]) return false;
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** Test hook: installs a backend directly. */
     public static void testBackend(String which, String fault) { configure(which, null, null, fault, Shadow.warmup, Shadow.every); }
 }

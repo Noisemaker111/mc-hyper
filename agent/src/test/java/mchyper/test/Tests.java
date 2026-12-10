@@ -17,6 +17,7 @@ public final class Tests {
 
     public static void main(String[] a) throws Exception {
         String classes = a.length > 0 ? a[0] : null;
+        run("bridge: game-referenced classes ship as .bin and are defined from them", Tests::hidden);
         String lib = System.getProperty("mchyper.native");
         BACKEND = lib != null ? "native" : "java";
         if (lib != null) check(mchyper.bridge.NativeLib.load(lib, null), "native library: " + mchyper.bridge.NativeLib.status());
@@ -94,6 +95,13 @@ public final class Tests {
         }
         d.reset();
         return out.toByteArray();
+    }
+
+    /** Fabric's Knot refuses classes it finds as resources in jars it doesn't know; ours must not be findable as .class. */
+    static void hidden() {
+        for (String n : Bridge.HIDDEN) check(Tests.class.getClassLoader().getResource(n.replace('.', '/') + ".class") == null, n + " is a .class resource");
+        check(Bridge.defineHidden(), Bridge.hiddenStatus());
+        check(Bridge.visibleFrom(Tests.class.getClassLoader()), "not visible from the test loader");
     }
 
     static void deflateSequence() throws Exception {

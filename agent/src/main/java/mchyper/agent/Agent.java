@@ -57,7 +57,8 @@ public final class Agent {
                 Log.info("native access: " + Class.forName("mchyper.agent.NativeAccess", true, null)
                     .getMethod("enable", Instrumentation.class).invoke(null, inst));
             }
-            Bridge.configure(backend, nativePath, jar, fault, warmup, every);
+            if (Bridge.defineHidden()) Bridge.configure(backend, nativePath, jar, fault, warmup, every);
+            Log.info("bridge classes: " + Bridge.hiddenStatus());
         }
         ClassFileTransformer t = modular() ? (ClassFileTransformer) Class.forName("mchyper.agent.ModuleTransformer", true, null)
             .getConstructor().newInstance() : new Transformer();
@@ -120,6 +121,7 @@ public final class Agent {
                 if (!Bridge.active()) { patch(m.rule.id, cls, "skipped", "compression backend unavailable (" + Bridge.status() + ")"); continue; }
                 if (discovery.matchedSoFar(m.rule.id) > m.rule.max) { patch(m.rule.id, cls, "skipped", "more classes match than the rule allows (" + m.rule.max + ")"); continue; }
                 if (!reads.ensure()) { patch(m.rule.id, cls, "skipped", "its module cannot read the bridge"); continue; }
+                if (!visible(loader)) { patch(m.rule.id, cls, "skipped", "its class loader (" + loaderName(loader) + ") does not resolve the bridge classes to the agent's"); continue; }
                 ZipSwap.Result r = ZipSwap.apply(result != null ? result : bytes);
                 if (r.bytes == null) { patch(m.rule.id, cls, "skipped", r.detail); continue; }
                 result = r.bytes;
@@ -130,6 +132,20 @@ public final class Agent {
             Log.info("transform " + name + " failed, left stock: " + t);
             return null;
         }
+    }
+
+    private static final Map<ClassLoader, Boolean> VISIBLE = new WeakHashMap<ClassLoader, Boolean>();
+
+    /** Fail closed per loader: patched code must resolve HyperDeflater/HyperInflater to exactly the agent's classes. */
+    static boolean visible(ClassLoader loader) {
+        synchronized (VISIBLE) {
+            Boolean v = VISIBLE.get(loader);
+            if (v != null) return v;
+        }
+        boolean v = Bridge.visibleFrom(loader);
+        synchronized (VISIBLE) { VISIBLE.put(loader, v); }
+        Log.info("bridge " + (v ? "visible" : "NOT visible") + " from " + loader);
+        return v;
     }
 
     static void patch(String rule, String cls, String status, String detail) {

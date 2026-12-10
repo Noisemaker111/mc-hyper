@@ -36,6 +36,12 @@ function track3Mods(): Mod[] {
   return lock.files.map((f: any) => ({ file: f.file, url: f.url, sha1: f.sha1 }));
 }
 
+const FABRIC_MODS: Mod[] = [
+  { file: "fabric-api-0.102.0+1.21.jar", url: "https://cdn.modrinth.com/data/P7dR8mSH/versions/oGwyXeEI/fabric-api-0.102.0%2B1.21.jar", sha1: "43035a1c6f506285a9910bc8038d1b1b925f8dd1" },
+  { file: "lithium-fabric-0.15.2+mc1.21.1.jar", url: "https://cdn.modrinth.com/data/gvQqBUqZ/versions/Yu6L8EnD/lithium-fabric-0.15.2%2Bmc1.21.1.jar", sha1: "72d9c51e9ece62018f290bfbbf7bbb87190cc7ed" },
+  { file: "ferritecore-7.0.0-fabric.jar", url: "https://cdn.modrinth.com/data/uXXizFIs/versions/wmIZ4wP4/ferritecore-7.0.0-fabric.jar", sha1: "95b18b0f1673bbbe328812c3052cc1a921591f0f" },
+];
+
 const TARGETS: Record<string, Target> = {
   "forge-1.12.2": {
     java: 8,
@@ -55,21 +61,22 @@ const TARGETS: Record<string, Target> = {
     bot: { kind: "track3", version: "1.20.1", forge: true },
     done: /Done \([\d.]+s\)!/,
   },
-  "fabric-1.21": {
+  "fabric-1.21": fabric121(FABRIC_MODS),
+  // Krypton swaps in its own native packet codecs, so vanilla's are never loaded: the agent must find nothing to patch and stay out.
+  "fabric-1.21-krypton": fabric121([...FABRIC_MODS, { file: "krypton-0.2.8.jar", url: "https://cdn.modrinth.com/data/fQEb0iXm/versions/Acz3ttTp/krypton-0.2.8.jar", sha1: "73e792eb5f120787becda4b87b6ff18b26caea50" }]),
+};
+
+function fabric121(mods: Mod[]): Target {
+  return {
     java: 21,
     install: join(MMT, "packs/loaders/fabric-1.21-0.20.1"),
     link: ["libraries", "server.jar", "fabric-server-launch.jar"],
     launch: ["-jar", "fabric-server-launch.jar", "nogui"],
-    mods: [
-      { file: "fabric-api-0.102.0+1.21.jar", url: "https://cdn.modrinth.com/data/P7dR8mSH/versions/oGwyXeEI/fabric-api-0.102.0%2B1.21.jar", sha1: "43035a1c6f506285a9910bc8038d1b1b925f8dd1" },
-      { file: "lithium-fabric-0.15.2+mc1.21.1.jar", url: "https://cdn.modrinth.com/data/gvQqBUqZ/versions/Yu6L8EnD/lithium-fabric-0.15.2%2Bmc1.21.1.jar", sha1: "72d9c51e9ece62018f290bfbbf7bbb87190cc7ed" },
-      { file: "ferritecore-7.0.0-fabric.jar", url: "https://cdn.modrinth.com/data/uXXizFIs/versions/wmIZ4wP4/ferritecore-7.0.0-fabric.jar", sha1: "95b18b0f1673bbbe328812c3052cc1a921591f0f" },
-      { file: "krypton-0.2.8.jar", url: "https://cdn.modrinth.com/data/fQEb0iXm/versions/Acz3ttTp/krypton-0.2.8.jar", sha1: "73e792eb5f120787becda4b87b6ff18b26caea50" },
-    ],
+    mods,
     bot: { kind: "track3", version: "1.21.1", forge: false },
     done: /Done \([\d.]+s\)!/,
-  },
-};
+  };
+}
 
 const { values: a } = parseArgs({
   options: {

@@ -1,4 +1,4 @@
-// Checks discovery manifests against Mojang's official mappings (`bun agent/check.ts MANIFEST.json... [--mappings server.txt]`); mappings only grade the rules, never feed them.
+// Checks discovery manifests against Mojang's official mappings (`bun agent/check.ts MANIFEST.json... [--mappings server.txt] [--intermediary x.tiny]`); mappings only grade the rules, never feed them.
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -36,6 +36,18 @@ export function loadMappings(file: string): Map<string, string> {
   return m;
 }
 
+/** Fabric's intermediary (tiny v2, official -> intermediary) folded into an official-obf map: intermediary name -> official name. */
+export function viaIntermediary(tiny: string, obfToOfficial: Map<string, string>): Map<string, string> {
+  const m = new Map<string, string>();
+  for (const line of readFileSync(tiny, "utf8").split("\n")) {
+    if (!line.startsWith("c\t")) continue;
+    const [, obf, inter] = line.split("\t");
+    const off = obfToOfficial.get(obf.replace(/\//g, "."));
+    if (off) m.set(inter.replace(/\//g, "."), off);
+  }
+  return m;
+}
+
 function guessMappings(manifest: string, json: any): string | undefined {
   const inputs: string[] = json.agent?.inputs ?? [];
   for (const i of inputs) {
@@ -48,25 +60,29 @@ function guessMappings(manifest: string, json: any): string | undefined {
 }
 
 const args = process.argv.slice(2);
-let mappingsArg: string | undefined;
+let mappingsArg: string | undefined, tinyArg: string | undefined;
 const files: string[] = [];
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--mappings") mappingsArg = args[++i];
+  else if (args[i] === "--intermediary") tinyArg = args[++i];
   else files.push(args[i]);
 }
 let bad = 0;
 for (const f of files) {
   const json = JSON.parse(readFileSync(f, "utf8"));
   const mf = mappingsArg ?? guessMappings(f, json);
-  const map = mf ? loadMappings(mf) : new Map<string, string>();
+  let map = mf ? loadMappings(mf) : new Map<string, string>();
+  if (tinyArg) map = viaIntermediary(tinyArg, map);
   console.log(`\n${f}  (${mf ? "mappings " + basename(mf) : "no mappings: names as the runtime saw them"})`);
   for (const s of json.subsystems) {
     const found: string[] = (s.found ?? []).map((x: any) => map.get(x.class) ?? x.class);
     const ok = EXPECTED[s.id];
     // Obfuscated names with no mapping (pre-1.14.4 vanilla) can't be graded here; Forge's runtime names can.
     const unnamed = found.some((c) => !c.includes("."));
-    const wrong = found.filter((c) => !ok?.includes(c));
-    const verdict = s.status !== "found" ? s.status : unnamed ? "unchecked" : wrong.length ? "MISIDENTIFIED" : "ok";
+    // A mod's own class can implement the same subsystem (Lithium's VoxelShapes): listed as "mod", for a human to confirm.
+    const wrong = found.filter((c) => !ok?.includes(c) && c.startsWith("net.minecraft."));
+    const mods = found.filter((c) => !c.startsWith("net.minecraft."));
+    const verdict = s.status !== "found" ? s.status : unnamed ? "unchecked" : wrong.length ? "MISIDENTIFIED" : mods.length ? "ok+mod" : "ok";
     if (verdict === "MISIDENTIFIED") bad++;
     console.log(`  ${verdict.padEnd(14)} ${s.id.padEnd(26)} ${found.join(", ") || "-"}`);
   }
