@@ -27,8 +27,9 @@ public final class TrackPass2 implements Opcodes {
     public static boolean wrappedIn(ClassLoader l, String name) { return wrapped.contains(key(l, name)); }
 
     /**
-     * The tracker class as it is defined: every store of the watcher-set field goes through TrackStore.wrapSeen. Only when the field
-     * is private (nothing outside the class can store another set) and interface-typed (the wrapper is assignable). Null = unchanged.
+     * The tracker class as it is defined: every store of the watcher-set field goes through TrackStore.wrapSeen. Only when nothing
+     * outside the class can store another set there (the field is private, or final: the JVM lets only the declaring class's
+     * constructors store a final field) and it is interface-typed (the wrapper is assignable). Null = unchanged.
      */
     public static byte[] wrapSeen(ClassLoader loader, String name, byte[] bytes) {
         TrackShape.Spec s = specs.get(name);
@@ -37,7 +38,7 @@ public final class TrackPass2 implements Opcodes {
         new ClassReader(bytes).accept(cn, 0);
         FieldNode fn = null;
         for (FieldNode f : cn.fields) if (f.name.equals(s.seenField) && f.desc.equals(s.seenFieldDesc)) fn = f;
-        if (fn == null || (fn.access & ACC_PRIVATE) == 0 || (fn.access & ACC_STATIC) != 0) { s.p2fail = "the watcher-set field is not a private instance field"; return null; }
+        if (fn == null || (fn.access & (ACC_PRIVATE | ACC_FINAL)) == 0 || (fn.access & ACC_STATIC) != 0) { s.p2fail = "the watcher-set field is neither private nor final, so code outside its class may store another set"; return null; }
         int n = 0;
         for (MethodNode m : cn.methods)
             for (AbstractInsnNode p = m.instructions.getFirst(); p != null; p = p.getNext()) {
@@ -156,6 +157,41 @@ public final class TrackPass2 implements Opcodes {
             }
         }
         return new String[] {getOwner != null ? dn : null, gName, barriers.get(key(d.getClassLoader(), dn))};
+    }
+
+    /** The arm-time barrier and wrapper checks, run on a jar offline (track CLI): what pass 2 would hook, or why it would not. */
+    public static String offline(Sym.Classes classes, TrackShape.Spec s) {
+        if (s.p2fail != null) return "no (" + s.p2fail + ")";
+        ClassNode t = classes.get(s.t);
+        FieldNode seen = null;
+        if (t != null) for (FieldNode f : t.fields) if (f.name.equals(s.seenField) && f.desc.equals(s.seenFieldDesc)) seen = f;
+        if (seen == null || (seen.access & (ACC_PRIVATE | ACC_FINAL)) == 0 || (seen.access & ACC_STATIC) != 0) return "no (the watcher-set field is neither private nor final)";
+        String field = s.pos.k == Sym.Val.K.FIELD ? s.pos.name : null, desc = null;
+        ClassNode d = null;
+        for (String n = s.pos.owner; n != null; ) {
+            ClassNode c = classes.get(n);
+            if (c == null) return "no (cannot read " + n + ")";
+            if (field == null ? Sym.find(c, s.pos.name, s.pos.desc) != null : hasField(c, field)) { d = c; break; }
+            n = c.superName;
+        }
+        if (d == null) return "no (" + s.pos.name + " not declared on " + s.pos.owner + " or above)";
+        if (field == null) {
+            FieldInsnNode g = trivialGetter(d, s.pos.name, s.pos.desc);
+            if (g == null) return "no (the position getter " + d.name + "." + s.pos.name + " is not a plain field read)";
+            field = g.name;
+            desc = g.desc;
+        }
+        FieldNode fn = null;
+        for (FieldNode f : d.fields) if (f.name.equals(field) && (desc == null || f.desc.equals(desc))) fn = f;
+        if (fn == null || (fn.access & ACC_PRIVATE) == 0 || (fn.access & ACC_STATIC) != 0) return "no (the position field " + field + " is not a private instance field)";
+        int n = 0;
+        for (MethodNode m : d.methods) {
+            if (m.name.equals("<init>")) continue;
+            for (AbstractInsnNode p = m.instructions.getFirst(); p != null; p = p.getNext())
+                if (p.getOpcode() == PUTFIELD && ((FieldInsnNode) p).owner.equals(d.name) && ((FieldInsnNode) p).name.equals(fn.name)) n++;
+        }
+        if (n == 0) return "no (no write of " + fn.name + " outside constructors)";
+        return "yes: barrier on " + n + " write(s) of " + d.name.replace('/', '.') + "." + fn.name + " (via " + s.pos + "), watcher set " + s.t.replace('/', '.') + "." + s.seenField + " wrapped";
     }
 
     private static boolean hasField(ClassNode c, String name) {
