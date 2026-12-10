@@ -243,6 +243,14 @@ public final class Probe {
         try {
             Class<?> mu = lw("org.lwjgl.system.MemoryUtil");
             MethodHandle get = mh(mu, "memGetLong", long.class, long.class);
+            MethodHandle geti = mh(mu, "memGetInt", int.class, long.class);
+            Bridge.memInt = a -> {
+                try {
+                    return (int) geti.invokeExact(a);
+                } catch (Throwable e) {
+                    return 0;
+                }
+            };
             Bridge.mem = a -> {
                 try {
                     return (long) get.invokeExact(a);

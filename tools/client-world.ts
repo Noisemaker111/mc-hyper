@@ -6,7 +6,7 @@ import { CACHE, IS_WIN } from "./client-fetch.ts";
 import { scoped } from "./client-launch.ts";
 
 /** One camera-path segment. Moves are per tick and relative; holds keep the camera still so meshing settles and shots compare. */
-export type Seg = { name: string; ticks: number; move?: [number, number, number, number, number]; shotAt?: number };
+export type Seg = { name: string; ticks: number; move?: [number, number, number, number, number]; shotAt?: number; run?: string[] };
 
 export type Path = { start: [number, number, number, number, number]; segs: Seg[] };
 
@@ -21,8 +21,20 @@ export function benchPath(holdTicks: number): Path {
       { name: "hold-far", ticks: holdTicks, shotAt: shot },
       { name: "pan", ticks: 180, move: [0, 0, 0, 1.5, 0] },
       { name: "hold-pan", ticks: holdTicks, shotAt: shot },
+      // 256 still mobs in a 16x16 grid in front of the camera (local ^ coordinates, NoAI so they never move or fall):
+      // entity rendering is the cost terrain-only paths miss.
+      { name: "entities", ticks: holdTicks, shotAt: shot, run: entityGrid(16, 16) },
     ],
   };
+}
+
+function entityGrid(nx: number, nz: number): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < nx; i++) for (let j = 0; j < nz; j++) {
+    const kind = (i + j) % 2 ? "minecraft:villager" : "minecraft:cow";
+    out.push(`execute as @a at @s run summon ${kind} ^${(i - nx / 2) * 1.5} ^-4 ^${6 + j * 1.5} {NoAI:1b,Silent:1b,PersistenceRequired:1b,Invulnerable:1b}`);
+  }
+  return out;
 }
 
 export function pathTicks(p: Path): number {
@@ -78,7 +90,6 @@ export function writeDatapack(world: string, path: Path, format: [number, number
   const [x, y, z, yaw, pitch] = path.start;
   const tick: string[] = [
     "execute if entity @a run scoreboard players add #t hyper 1",
-    "kill @e[type=!minecraft:player]",
     `execute if score #t hyper matches 1 run gamemode spectator @a`,
     `execute if score #t hyper matches 1 run tp @a ${x} ${y} ${z} ${yaw} ${pitch}`,
     `execute if score #t hyper matches 1 run time set 6000`,
@@ -87,6 +98,7 @@ export function writeDatapack(world: string, path: Path, format: [number, number
   let t = 1;
   for (const s of path.segs) {
     tick.push(`execute if score #t hyper matches ${t} run say hyper:seg:${s.name}`);
+    for (const c of s.run ?? []) tick.push(`execute if score #t hyper matches ${t} run ${c}`);
     if (s.move) {
       const [dx, dy, dz, dyaw, dpitch] = s.move;
       const r = (v: number) => (v === 0 ? "~" : `~${v}`);
@@ -96,6 +108,16 @@ export function writeDatapack(world: string, path: Path, format: [number, number
     t += s.ticks;
   }
   tick.push(`execute if score #t hyper matches ${t} run say hyper:end`);
+  // Every other mob (world-gen animals in newly loaded chunks) dies each tick, so all configs see the same scene; the entity segment keeps its own.
+  const keep = (() => {
+    let u = 1;
+    for (const s of path.segs) {
+      if (s.run?.length) return `${u}..${u + s.ticks - 1}`;
+      u += s.ticks;
+    }
+    return null;
+  })();
+  tick.splice(1, 0, keep ? `execute unless score #t hyper matches ${keep} run kill @e[type=!minecraft:player]` : "kill @e[type=!minecraft:player]");
   const load = ["scoreboard objectives add hyper dummy", "scoreboard players set #t hyper 0"];
   for (const dir of ["function", "functions"]) {
     mkdirSync(join(root, "data", "hyper", dir), { recursive: true });

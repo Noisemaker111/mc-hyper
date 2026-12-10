@@ -215,8 +215,8 @@ export async function buildProbe(javaExe: string): Promise<{ agent: string; boot
   const files = walk(src).filter((f) => f.endsWith(".java")).sort();
   const h = createHash("sha1");
   for (const f of files) h.update(f.slice(src.length)).update(await Bun.file(f).text());
-  const asm = ["asm", "asm-tree"].map((a) => ({ a, rel: `org/ow2/asm/${a}/9.10.1/${a}-9.10.1.jar` }));
-  const asmJars = await Promise.all(asm.map(({ rel }) => download(`https://repo1.maven.org/maven2/${rel}`, join(CACHE, "libraries", rel))));
+  const asm = ["asm", "asm-tree", "asm-commons"].map((a) => `org/ow2/asm/${a}/9.10.1/${a}-9.10.1.jar`);
+  const asmJars = await Promise.all(asm.map((rel) => download(`https://repo1.maven.org/maven2/${rel}`, join(CACHE, "libraries", rel))));
   const out = join(CACHE, "probe", h.digest("hex").slice(0, 12));
   const agent = join(out, "probe.jar");
   const boot = join(out, "probe-boot.jar");
@@ -230,24 +230,21 @@ export async function buildProbe(javaExe: string): Promise<{ agent: string; boot
     const r = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe" });
     if (r.exitCode !== 0) throw new Error(`${cmd.slice(0, 2).join(" ")} failed:\n${r.stderr.toString()}${r.stdout.toString()}`);
   };
-  const bootSrc = files.filter((f) => f.includes(`${join("probe", "boot")}`));
-  const agentSrc = files.filter((f) => !bootSrc.includes(f));
+  const inDir = (f: string, d: string) => f.includes(`${join("probe", d)}${IS_WIN ? "\\" : "/"}`);
+  const bootSrc = files.filter((f) => inDir(f, "boot"));
+  const buildSrc = files.filter((f) => inDir(f, "build"));
+  const agentSrc = files.filter((f) => !bootSrc.includes(f) && !buildSrc.includes(f));
+  const [asmCore, asmTree] = asmJars;
   run([javac, "--release", "8", "-nowarn", "-Xlint:-options", "-d", join(out, "boot"), ...bootSrc]);
-  run([javac, "--release", "8", "-nowarn", "-Xlint:-options", "-cp", [join(out, "boot"), ...asmJars].join(sep), "-d", join(out, "agent"), ...agentSrc]);
-  // ASM goes inside the agent jar unrelocated: Fabric ships the same ASM 9.10.1 earlier on the class path, vanilla ships none.
+  run([javac, "--release", "8", "-nowarn", "-Xlint:-options", "-cp", [join(out, "boot"), asmCore, asmTree].join(sep), "-d", join(out, "agent"), ...agentSrc]);
+  run([javac, "-nowarn", "-cp", asmJars.join(sep), "-d", join(out, "reloc"), ...buildSrc]);
+  // ASM is relocated into hyperprobe/shaded/asm, with the agent's references, so it never clashes with a loader's own ASM (Fabric refuses duplicates).
+  run([javaExe, "-cp", [join(out, "reloc"), ...asmJars].join(sep), "Relocate", join(out, "shaded"), join(out, "agent"), asmCore, asmTree]);
   const manifest = join(out, "MANIFEST.MF");
   await Bun.write(manifest, "Premain-Class: hyperprobe.Agent\nCan-Retransform-Classes: true\nCan-Set-Native-Method-Prefix: true\n");
   run([jar, "cf", boot, "-C", join(out, "boot"), "."]);
-  run([jar, "cfm", agent, manifest, "-C", join(out, "agent"), "."]);
-  // Merge ASM classes (keeping package paths) into the agent jar.
-  const asmTmp = join(out, "asm");
-  mkdirSync(asmTmp, { recursive: true });
-  for (const j of asmJars) {
-    const r = Bun.spawnSync(IS_WIN ? ["tar", "-xf", j, "-C", asmTmp] : ["unzip", "-oq", j, "org/*", "-d", asmTmp]);
-    if (r.exitCode !== 0) throw new Error(`could not unpack ${j}`);
-  }
-  run([jar, "uf", agent, "-C", asmTmp, "org"]);
-  for (const d of ["boot", "agent", "agent-asm", "asm"]) rmSync(join(out, d), { recursive: true, force: true });
+  run([jar, "cfm", agent, manifest, "-C", join(out, "shaded"), "."]);
+  for (const d of ["boot", "agent", "reloc", "shaded"]) rmSync(join(out, d), { recursive: true, force: true });
   return { agent, boot };
 }
 

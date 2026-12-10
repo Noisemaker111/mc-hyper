@@ -29,10 +29,13 @@ public final class Bridge {
 
     // Hook kinds, one per argument shape (see hyperprobe.Agent's table).
     public static final int K_DRAW = 1, K_MULTI = 2, K_UPLOAD_IF = 3, K_UPLOAD = 4, K_COPY = 5, K_MAP = 6, K_TEX = 7,
-            K_SUBMIT = 8, K_VKCOPY = 9, K_VKCOPY2 = 10, K_BIND = 11, K_MESH = 12, K_MESH_MULTI = 13, K_VKMAP = 14;
+            K_SUBMIT = 8, K_VKCOPY = 9, K_VKCOPY2 = 10, K_BIND = 11, K_MESH = 12, K_MESH_MULTI = 13, K_VKMAP = 14,
+            K_MULTI_COUNTS = 15, K_VK_MULTI = 16;
 
     /** Reads a long from native memory; set by the probe from LWJGL's MemoryUtil so no Unsafe is needed here. */
     public static volatile LongUnaryOperator mem;
+    /** Reads an int from native memory (never reads past it). */
+    public static volatile java.util.function.LongToIntFunction memInt;
     /** Frame boundary sink: (kind, window or queue handle). Set by the probe. */
     public static volatile FrameSink sink;
 
@@ -49,6 +52,23 @@ public final class Bridge {
 
     public static void call() {
         c[CALLS]++;
+    }
+
+    /** Multidraw with a CPU-side count array: a = drawcount, b = address of int counts, c = stride in bytes (0 = 4) at offset off. */
+    public static void ev3(int kind, long a, long b, long st) {
+        c[DRAW_CALLS]++;
+        c[DRAWS] += a;
+        java.util.function.LongToIntFunction m = memInt;
+        if (m == null || b == 0 || a <= 0 || a > 1_000_000) {
+            return;
+        }
+        long stride = kind == K_VK_MULTI && st > 0 ? st : 4;
+        long off = kind == K_VK_MULTI ? 4 : 0; // VkMultiDraw(Indexed)InfoEXT: {first, count, ...}
+        long sum = 0;
+        for (long i = 0; i < a; i++) {
+            sum += m.applyAsInt(b + i * stride + off) & 0xffffffffL;
+        }
+        c[VERTS] += sum;
     }
 
     public static void ev(int kind, long a, long b) {

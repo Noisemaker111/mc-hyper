@@ -40,7 +40,11 @@ public final class Agent {
     static final Map<String, int[]> HOOKS = new HashMap<>();
 
     static void h(String name, int kind, int a, int b) {
-        HOOKS.put(name, new int[]{kind, a, b});
+        HOOKS.put(name, new int[]{kind, a, b, -1});
+    }
+
+    static void h3(String name, int kind, int a, int b, int c) {
+        HOOKS.put(name, new int[]{kind, a, b, c});
     }
 
     static {
@@ -59,9 +63,10 @@ public final class Agent {
         h("glDrawRangeElementsBaseVertex", D, 3, -1);
         h("glDrawArraysIndirect", M, -2, -1);
         h("glDrawElementsIndirect", M, -2, -1);
-        h("glMultiDrawArrays", M, 3, -1);
-        h("glMultiDrawElements", M, 4, -1);
-        h("glMultiDrawElementsBaseVertex", M, 4, -1);
+        int MC = 15, VKM = 16;
+        h3("glMultiDrawArrays", MC, 3, 2, -1);
+        h3("glMultiDrawElements", MC, 4, 1, -1);
+        h3("glMultiDrawElementsBaseVertex", MC, 4, 1, -1);
         h("glMultiDrawArraysIndirect", M, 2, -1);
         h("glMultiDrawElementsIndirect", M, 3, -1);
         h("glMultiDrawArraysIndirectCount", M, 3, -1);
@@ -101,8 +106,8 @@ public final class Agent {
             h("vkCmdDrawIndirectCount" + s, M, 5, -1);
             h("vkCmdDrawIndexedIndirectCount" + s, M, 5, -1);
         }
-        h("vkCmdDrawMultiEXT", M, 1, -1);
-        h("vkCmdDrawMultiIndexedEXT", M, 1, -1);
+        h3("vkCmdDrawMultiEXT", VKM, 1, 2, 5);
+        h3("vkCmdDrawMultiIndexedEXT", VKM, 1, 2, 5);
         h("vkCmdDrawMeshTasksEXT", MESH, 1, -1);
         h("vkCmdDrawMeshTasksIndirectEXT", MESHM, 3, -1);
         h("vkCmdDrawMeshTasksIndirectCountEXT", MESHM, 5, -1);
@@ -238,6 +243,12 @@ public final class Agent {
                     pre.add(new LdcInsnNode(hook[0] - 100));
                     pre.add(argLong(params, hook[1]));
                     pre.add(new MethodInsnNode(Opcodes.INVOKESTATIC, BRIDGE, "frame", "(IJ)V", false));
+                } else if (hook[0] == 15 || hook[0] == 16) {
+                    pre.add(new LdcInsnNode(hook[0]));
+                    pre.add(argLong(params, hook[1]));
+                    pre.add(argLong(params, hook[2]));
+                    pre.add(argLong(params, hook[3]));
+                    pre.add(new MethodInsnNode(Opcodes.INVOKESTATIC, BRIDGE, "ev3", "(IJJJ)V", false));
                 } else {
                     pre.add(new LdcInsnNode(hook[0]));
                     pre.add(argLong(params, hook[1]));
