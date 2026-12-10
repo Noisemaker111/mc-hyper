@@ -1,0 +1,145 @@
+// Bot swarm process: N protocol bots that join, wait for "go" on stdin, then fly circles that stream chunks; prints
+// one JSON line per second (bytes, packets, chunk latency, main-thread RTT, own CPU and event-loop lag) to --out.
+// Usage: bun tools/bot/swarm.ts --port 25600 --version 1.21.1 [--forge] --count 20 --plan plan.json --out bots.jsonl
+// Protocol on stdout: {"event":"spawned","bots":[{name,x,y,z}]} once all joined; reads "go" / "stop" lines on stdin.
+import { Bot } from "./bot.ts";
+import { parseArgs } from "node:util";
+import { appendFileSync } from "node:fs";
+
+const { values: a } = parseArgs({
+  options: {
+    host: { type: "string", default: "127.0.0.1" },
+    port: { type: "string" },
+    version: { type: "string" },
+    forge: { type: "boolean", default: false },
+    count: { type: "string", default: "1" },
+    plan: { type: "string" },
+    out: { type: "string" },
+    view: { type: "string", default: "10" },
+    "chunks-per-tick": { type: "string", default: "25" },
+    prefix: { type: "string", default: "mhb" },
+    "join-gap-ms": { type: "string", default: "150" },
+  },
+});
+
+export interface Plan { groups: { cx: number; cz: number }[]; flyY: number; speed: number; radii: number[] }
+const plan: Plan = a.plan ? await Bun.file(a.plan).json() : { groups: [{ cx: 0, cz: 0 }], flyY: 300, speed: 0.5, radii: [32] };
+const count = Number(a.count);
+const out = a.out!;
+const log = (m: string) => console.error(`[swarm] ${m}`);
+const emit = (o: any) => process.stdout.write(JSON.stringify(o) + "\n");
+
+const bots: Bot[] = [];
+const path = (i: number) => {
+  const g = plan.groups[i % plan.groups.length];
+  const k = Math.floor(i / plan.groups.length);
+  const r = plan.radii[k % plan.radii.length];
+  const theta0 = (i * 2.399963) % (2 * Math.PI); // golden angle spread
+  const dir = i % 2 ? 1 : -1;
+  return { g, r, theta0, w: dir * plan.speed / r };
+};
+
+let joinErrors = 0;
+for (let i = 0; i < count; i++) {
+  const b = new Bot({ host: a.host!, port: Number(a.port), name: `${a.prefix}_${i}`, version: a.version!, forge: a.forge, viewDistance: Number(a.view), chunksPerTick: Number(a["chunks-per-tick"]), log: i === 0 ? log : undefined });
+  b.onClose = (reason) => { log(`${b.o.name} closed: ${reason}`); };
+  bots.push(b);
+  b.start().catch((e) => { joinErrors++; log(`${b.o.name} connect failed: ${e.message}`); });
+  await Bun.sleep(Number(a["join-gap-ms"]));
+}
+const t0 = Date.now();
+while (bots.some((b) => !b.spawned && !b.closed)) {
+  if (Date.now() - t0 > 180_000) { log("timed out waiting for bots to spawn"); break; }
+  await Bun.sleep(50);
+}
+const live = bots.filter((b) => b.spawned && !b.closed);
+log(`${live.length}/${count} bots spawned (${joinErrors} connect errors)`);
+emit({
+  event: "spawned",
+  bots: bots.map((b, i) => {
+    const p = path(i);
+    return { name: b.o.name, ok: b.spawned && !b.closed, x: p.g.cx + p.r * Math.cos(p.theta0), y: plan.flyY, z: p.g.cz + p.r * Math.sin(p.theta0), reason: b.closeReason };
+  }),
+});
+
+let moving = false, goAt = 0;
+const stdinLines = (async () => {
+  const dec = new TextDecoder();
+  let carry = "";
+  for await (const chunk of Bun.stdin.stream()) {
+    const lines = (carry + dec.decode(chunk)).split("\n");
+    carry = lines.pop()!;
+    for (const l of lines) {
+      if (l.trim() === "go") { moving = true; goAt = performance.now(); log("moving"); }
+      if (l.trim() === "stop") { shutdown(); }
+    }
+  }
+  shutdown();
+})();
+
+// movement: every 50 ms each bot advances along its circle at plan.speed blocks per tick
+let lastTick = performance.now();
+const lag: number[] = [];
+const mover = setInterval(() => {
+  const now = performance.now();
+  lag.push(now - lastTick - 50);
+  lastTick = now;
+  if (!moving) return;
+  const t = (now - goAt) / 50; // ticks since go
+  for (let i = 0; i < bots.length; i++) {
+    const b = bots[i];
+    if (!b.spawned || b.closed) continue;
+    const p = path(i);
+    const th = p.theta0 + p.w * t;
+    const x = p.g.cx + p.r * Math.cos(th), z = p.g.cz + p.r * Math.sin(th);
+    const yaw = (Math.atan2(Math.sin(th) * p.w, Math.cos(th) * p.w) * 180) / Math.PI;
+    b.moveTo(x, plan.flyY, z, yaw);
+  }
+}, 50);
+
+// main-thread round trip: each bot asks once per second, staggered
+let pingIdx = 0;
+const pinger = setInterval(() => {
+  const n = Math.max(1, Math.ceil(bots.length / 10));
+  for (let k = 0; k < n; k++) bots[(pingIdx++) % bots.length]?.ping();
+}, 100);
+
+let lastCpu = process.cpuUsage();
+let prev = { bytesIn: 0, bytesOut: 0, packetsIn: 0, packetsOut: 0, chunks: 0 };
+const reporter = setInterval(() => {
+  const agg = { bytesIn: 0, bytesOut: 0, packetsIn: 0, packetsOut: 0, chunks: 0 };
+  const chunkLat: number[] = [], rtt: number[] = [];
+  let online = 0, deaths = 0;
+  for (const b of bots) {
+    const s = b.snapshot();
+    agg.bytesIn += s.bytesIn; agg.bytesOut += s.bytesOut; agg.packetsIn += s.packetsIn; agg.packetsOut += s.packetsOut; agg.chunks += s.chunks;
+    for (const v of s.chunkLatMs) chunkLat.push(Math.round(v));
+    for (const v of s.rttMs) rtt.push(Math.round(v * 10) / 10);
+    deaths += s.deaths;
+    if (b.spawned && !b.closed) online++;
+  }
+  const cpu = process.cpuUsage(lastCpu);
+  lastCpu = process.cpuUsage();
+  const line = {
+    ts: Date.now(), moving, online,
+    bytesIn: agg.bytesIn - prev.bytesIn, bytesOut: agg.bytesOut - prev.bytesOut,
+    packetsIn: agg.packetsIn - prev.packetsIn, packetsOut: agg.packetsOut - prev.packetsOut,
+    chunks: agg.chunks - prev.chunks, chunkLatMs: chunkLat, rttMs: rtt, deaths,
+    cpuUs: cpu.user + cpu.system, loopLagMaxMs: Math.round(Math.max(0, ...lag)), rssMb: Math.round(process.memoryUsage().rss / 2 ** 20),
+  };
+  lag.length = 0;
+  prev = agg;
+  appendFileSync(out, JSON.stringify(line) + "\n");
+}, 1000);
+
+let down = false;
+function shutdown() {
+  if (down) return;
+  down = true;
+  clearInterval(mover); clearInterval(pinger); clearInterval(reporter);
+  for (const b of bots) b.close("swarm stop");
+  setTimeout(() => process.exit(0), 200);
+}
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+await stdinLines;

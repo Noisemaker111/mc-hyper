@@ -1,0 +1,353 @@
+// bench.ts: stock vs MC Hyper on real Minecraft servers with real protocol bots. One JSONL per run in results/.
+//   bun tools/bench.ts run --target vanilla-1.21.1 --scenario heavy [--agent mc-hyper.jar] [--jvm-arg X]... [--profile] [--tag T]
+//   bun tools/bench.ts ab --target T --scenario S --repeat 3 [--a-agent J] [--b-agent J] [--b-jvm-arg X]...  (interleaved A,B,A,B…)
+//   bun tools/bench.ts report [results/<file>.jsonl] [--vs results/<other>.jsonl]
+//   bun tools/bench.ts template --target T --scenario S        (pregenerate the world all runs of that layout copy)
+// Every JVM and bot process runs in a systemd --user scope and is stopped by this tool, also on failure and Ctrl-C.
+import { parseArgs } from "node:util";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, cpSync } from "node:fs";
+import { join, basename } from "node:path";
+import { $ } from "bun";
+import { TARGETS, SCENARIOS, type Target, type Scenario } from "./targets.ts";
+import { ROOT, CACHE, asyncProfiler } from "./lib/fetch.ts";
+import { runCleanups, stopScope, onCleanup } from "./lib/server.ts";
+import { prepareServer, cgroupOf, waitForQuietBox as waitForQuietBoxIn, startServer as startServerIn, type Prepared } from "./lib/launch.ts";
+import { summary, cgroupCpuUs, cgroupMemBytes, boxCpu, loadavg, mean, stdev } from "./lib/stats.ts";
+import { VIEW, layoutKey, baseArea, forceloadCmds, waitLoaded, writeDatapack, copyWorld, templateDir, hasTemplate } from "./lib/world.ts";
+import { summariseProfile } from "./lib/profile.ts";
+
+const RESULTS = join(ROOT, "results");
+const RUNS = join(ROOT, ".runs", "runs");
+const log = (m: string) => console.error(`[bench ${new Date().toLocaleTimeString("en-US", { hour12: false })}] ${m}`);
+
+const { values: a, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    target: { type: "string", default: "vanilla-1.21.1" },
+    scenario: { type: "string", default: "heavy" },
+    agent: { type: "string" },
+    "jvm-arg": { type: "string", multiple: true, default: [] },
+    "a-agent": { type: "string" },
+    "a-jvm-arg": { type: "string", multiple: true, default: [] },
+    "b-agent": { type: "string" },
+    "b-jvm-arg": { type: "string", multiple: true, default: [] },
+    "a-name": { type: "string", default: "stock" },
+    "b-name": { type: "string", default: "hyper" },
+    repeat: { type: "string", default: "1" },
+    profile: { type: "boolean", default: false },
+    tag: { type: "string", default: "" },
+    vs: { type: "string" },
+    "server-cpus": { type: "string", default: "4" },
+    "bot-cpus": { type: "string", default: "1.5" },
+    "keep-run": { type: "boolean", default: false },
+    "measure-s": { type: "string" },
+    "no-wait": { type: "boolean", default: false },
+  },
+});
+
+interface Variant { name: string; agent?: string; jvmArgs: string[] }
+
+const serverDirFor = (id: string) => join(RUNS, id);
+const waitForQuietBox = () => waitForQuietBoxIn(log, !!a["no-wait"]);
+const startServer = (id: string, t: Target, prep: Prepared, dir: string, extraJvm: string[], probeOut: string) =>
+  startServerIn({ id, t, prep, dir, extraJvm, probeOut, cpus: Number(a["server-cpus"]),
+    properties: { "allow-flight": true, "view-distance": VIEW, "simulation-distance": VIEW, "sync-chunk-writes": false, "network-compression-threshold": 256, "rate-limit": 0 } });
+
+/** Bot swarm in its own scope; "go"/"stop" go over its stdin. */
+function swarmWithStdin(id: string, t: Target, s: Scenario, port: number, out: string, count: number, speed?: number) {
+  const plan = { groups: s.groups, flyY: s.flyY, speed: speed ?? s.speed, radii: s.radii };
+  const planFile = out.replace(/\.jsonl$/, ".plan.json");
+  writeFileSync(planFile, JSON.stringify(plan));
+  const unit = `mchyper-bots-${id}`;
+  const argv = ["systemd-run", "--user", "--scope", "--quiet", `--unit=${unit}`, "-p", `CPUQuota=${Math.round(Number(a["bot-cpus"]) * 100)}%`, "-p", "MemoryMax=4096M",
+    process.execPath, join(ROOT, "tools", "bot", "swarm.ts"), "--port", String(port), "--version", t.protocol, ...(t.loader === "forge" ? ["--forge"] : []), "--count", String(count), "--plan", planFile, "--out", out, "--view", String(VIEW)];
+  const proc = Bun.spawn(argv, { cwd: ROOT, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+  const remove = onCleanup(async () => { try { proc.stdin.write("stop\n"); proc.stdin.end(); } catch {} await Promise.race([proc.exited, Bun.sleep(3000)]); await stopScope(unit); });
+  const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+  const spawned = (async () => {
+    let buf = "";
+    const dec = new TextDecoder();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error("swarm exited before all bots spawned");
+      buf += dec.decode(value);
+      const nl = buf.indexOf("\n");
+      if (nl >= 0) return JSON.parse(buf.slice(0, nl));
+    }
+  })();
+  return {
+    unit, proc, spawned,
+    go: () => proc.stdin.write("go\n"),
+    stop: async () => { try { proc.stdin.write("stop\n"); proc.stdin.end(); } catch {} await Promise.race([proc.exited, Bun.sleep(5000)]); await stopScope(unit); remove(); },
+  };
+}
+
+async function placeBots(rcon: any, spawnedMsg: any) {
+  await rcon.cmd("gamemode creative @a");
+  for (const b of spawnedMsg.bots) if (b.ok) await rcon.cmd(`tp ${b.name} ${b.x.toFixed(2)} ${b.y} ${b.z.toFixed(2)}`);
+}
+
+async function ensureTemplate(t: Target, s: Scenario, prep: Prepared) {
+  const key = layoutKey(t, s);
+  const dir = templateDir(CACHE, key);
+  if (hasTemplate(dir)) return dir;
+  log(`pregenerating template world ${key} (one time per target/seed/layout)`);
+  await waitForQuietBox();
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const id = `tmpl-${t.id}-${Date.now().toString(36)}`;
+  const s0 = await startServer(id, t, prep, dir, [], join(dir, "probe.jsonl"));
+  try {
+    const rcon = s0.rcon!;
+    for (const g of s.groups) {
+      const area = baseArea(s, g);
+      for (const c of forceloadCmds(area, "add")) log(`  ${c}: ${await rcon.cmd(c)}`);
+      await waitLoaded(rcon, area, 30 * 60_000, log);
+      for (const c of forceloadCmds(area, "remove")) await rcon.cmd(c);
+      log(`  base ${g.cx},${g.cz} generated`);
+    }
+    await rcon.cmd("save-all flush");
+  } finally {
+    await s0.stop();
+  }
+  for (const f of ["probe.jsonl", "console.log", "logs", "crash-reports"]) rmSync(join(dir, f), { recursive: true, force: true });
+  writeFileSync(join(dir, "READY"), new Date().toISOString());
+  return dir;
+}
+
+interface RunOpts { t: Target; s: Scenario; v: Variant; tag: string; profile: boolean; group?: string; rep?: number }
+
+async function runOnce(o: RunOpts) {
+  const { t, s, v } = o;
+  const prep = await prepareServer(t);
+  const tmpl = await ensureTemplate(t, s, prep);
+  await waitForQuietBox();
+  const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-");
+  const id = `${stamp}-${t.id}-${s.id}-${v.name}${o.profile ? "-prof" : ""}`;
+  const dir = serverDirFor(id);
+  mkdirSync(dir, { recursive: true });
+  copyWorld(join(tmpl, "world"), join(dir, "world"));
+  writeDatapack(join(dir, "world"), s);
+  const probeOut = join(dir, "probe.jsonl"), botsOut = join(dir, "bots.jsonl");
+  const extra = [...(v.agent ? [`-javaagent:${v.agent}`] : []), ...v.jvmArgs];
+  log(`run ${id}: ${s.bots} bots, ${s.entitiesPerGroup * s.groups.length} summoned entities, ${s.warmupS}s warmup + ${s.measureS}s measure`);
+  const startedAt = Date.now();
+  const server = await startServer(id, t, prep, dir, extra, probeOut);
+  const bootMs = Date.now() - startedAt;
+  const rcon = server.rcon!;
+  let swarm: ReturnType<typeof swarmWithStdin> | null = null;
+  const result: any = { meta: null, windows: [], summary: null };
+  try {
+    let spawnedOk = 0;
+    if (s.bots > 0) {
+      swarm = swarmWithStdin(id, t, s, server.spec.port, botsOut, s.bots);
+      const msg = await swarm.spawned;
+      spawnedOk = msg.bots.filter((b: any) => b.ok).length;
+      if (spawnedOk < s.bots) log(`only ${spawnedOk}/${s.bots} bots joined: ${msg.bots.filter((b: any) => !b.ok).slice(0, 3).map((b: any) => b.reason).join(" | ")}`);
+      if (spawnedOk === 0) throw new Error("no bot could join");
+      await placeBots(rcon, msg);
+    }
+    if (s.entitiesPerGroup > 0) {
+      for (const g of s.groups) {
+        const area = { x0: (g.cx - 96) >> 4, z0: (g.cz - 96) >> 4, x1: (g.cx + 96) >> 4, z1: (g.cz + 96) >> 4 };
+        for (const c of forceloadCmds(area, "add")) await rcon.cmd(c);
+        await waitLoaded(rcon, area, 5 * 60_000, log);
+        const r = await rcon.cmd(`execute positioned ${g.cx} 0 ${g.cz} run function mchyper:spawn`);
+        log(`  base ${g.cx},${g.cz}: ${r.trim() || "spawned"}`);
+        for (const c of forceloadCmds(area, "remove")) await rcon.cmd(c);
+      }
+    }
+    const entStart = Number((await rcon.cmd("execute if entity @e")).match(/(\d+)/)?.[1] ?? NaN);
+    log(`entities after setup: ${entStart}`);
+    swarm?.go();
+    log(`warmup ${s.warmupS}s`);
+    await Bun.sleep(s.warmupS * 1000);
+
+    const measureS = Number(a["measure-s"] ?? s.measureS);
+    const cgServer = await cgroupOf(server.unit), cgBots = swarm ? await cgroupOf(swarm.unit) : "";
+    const c0 = { srv: cgroupCpuUs(cgServer), bots: cgBots ? cgroupCpuUs(cgBots) : 0, box: boxCpu(), wall: performance.now() };
+    const t0 = Date.now();
+    let profFile = "";
+    let prof: Promise<any> | null = null;
+    if (o.profile) {
+      const ap = await asyncProfiler();
+      profFile = join(dir, "profile.collapsed");
+      prof = $`${ap.bin} -e itimer -i 1ms -d ${measureS} --sig -t -o collapsed -f ${profFile} ${server.pid}`.quiet().nothrow();
+    }
+    const windows: any[] = [];
+    const loads: number[] = [];
+    const wS = 10;
+    let prev = c0;
+    for (let w = 0; w < measureS / wS; w++) {
+      await Bun.sleep(wS * 1000);
+      const c = { srv: cgroupCpuUs(cgServer), bots: cgBots ? cgroupCpuUs(cgBots) : 0, box: boxCpu(), wall: performance.now() };
+      const wallUs = (c.wall - prev.wall) * 1000;
+      const boxPct = (100 * (c.box.busy - prev.box.busy)) / (c.box.total - prev.box.total) * 8; // in cores*100
+      const srvPct = (100 * (c.srv - prev.srv)) / wallUs, botsPct = (100 * (c.bots - prev.bots)) / wallUs;
+      loads.push(loadavg());
+      windows.push({ t: Math.round((Date.now() - t0) / 1000), serverCpuPct: +srvPct.toFixed(1), botsCpuPct: +botsPct.toFixed(1), boxCpuPct: +boxPct.toFixed(1), otherCpuPct: +(boxPct - srvPct - botsPct).toFixed(1), load1: loads.at(-1), serverRssMb: Math.round(cgroupMemBytes(cgServer) / 2 ** 20) });
+      prev = c;
+    }
+    const t1 = Date.now();
+    if (prof) await prof;
+    const entEnd = Number((await rcon.cmd("execute if entity @e")).match(/(\d+)/)?.[1] ?? NaN);
+    const players = (await rcon.cmd("list")).match(/There are (\d+)/)?.[1];
+
+    // ---- summarise ----
+    const probeLines = readFileSync(probeOut, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    const inWin = probeLines.filter((p) => p.ts && p.ts > t0 && p.ts <= t1 + 500);
+    const ticksMs = inWin.flatMap((p) => p.ticks.map((n: number) => n / 1e6));
+    const gc = inWin.flatMap((p) => p.gc);
+    const gcPauses = gc.filter((g: any) => !/concurrent cycle/i.test(g[1])).map((g: any) => g[2]);
+    const cpuByGroup: Record<string, number> = {};
+    for (const p of inWin) for (const [k, ns] of Object.entries<number>(p.cpuNs)) cpuByGroup[k] = (cpuByGroup[k] ?? 0) + ns;
+    const winS = (t1 - t0) / 1000;
+    const threadPct = Object.fromEntries(Object.entries(cpuByGroup).filter(([, ns]) => ns / 1e7 / winS >= 0.5).sort((x, y) => y[1] - x[1]).map(([k, ns]) => [k, +(ns / 1e7 / winS).toFixed(1)]));
+    let bots: any = null;
+    if (existsSync(botsOut)) {
+      const bl = readFileSync(botsOut, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((b) => b.ts > t0 && b.ts <= t1 + 500);
+      const sum = (k: string) => bl.reduce((x, b) => x + b[k], 0);
+      bots = {
+        online: Math.min(...bl.map((b) => b.online)),
+        wireInKBs: +(sum("bytesIn") / 1024 / winS).toFixed(1), wireOutKBs: +(sum("bytesOut") / 1024 / winS).toFixed(1),
+        packetsInPerS: Math.round(sum("packetsIn") / winS), packetsOutPerS: Math.round(sum("packetsOut") / winS),
+        chunksPerS: +(sum("chunks") / winS).toFixed(1),
+        chunkLatMs: summary(bl.flatMap((b) => b.chunkLatMs), 0),
+        mainRttMs: summary(bl.flatMap((b) => b.rttMs), 1),
+        swarmLoopLagMaxMs: Math.max(...bl.map((b) => b.loopLagMaxMs)),
+        cpuPerBotPct: spawnedOk ? +((mean(windows.map((w) => w.botsCpuPct)) ?? 0) / spawnedOk).toFixed(2) : null,
+      };
+    }
+    const tps = ticksMs.length / winS;
+    const git = (await $`git -C ${ROOT} rev-parse --short HEAD`.quiet().nothrow().text()).trim();
+    result.meta = {
+      type: "run", id, target: t.id, mc: t.mc, loader: t.loader, scenario: s.id, variant: v.name, agent: v.agent ? basename(v.agent) : null, jvmArgs: v.jvmArgs,
+      tag: o.tag, group: o.group ?? null, rep: o.rep ?? null, profiled: o.profile, git, startedAt: new Date(startedAt).toISOString(), bootMs,
+      bots: s.bots, botsJoined: spawnedOk, summonedEntities: s.entitiesPerGroup * s.groups.length, warmupS: s.warmupS, measureS: winS,
+      java: t.java, heapMb: t.heapMb, serverCpus: Number(a["server-cpus"]), botCpus: Number(a["bot-cpus"]), mods: prep.mods.length,
+      host: { cpu: "Xeon E3-1270 v6 4c/8t", kernel: (await $`uname -r`.text()).trim() },
+    };
+    result.windows = windows;
+    result.summary = {
+      type: "summary",
+      mspt: summary(ticksMs, 2), tps: +Math.min(20, tps).toFixed(2), ticks: ticksMs.length,
+      ticksOver50ms: ticksMs.filter((x) => x > 50).length,
+      heapUsedMb: summary(inWin.map((p) => p.heapUsedMb), 0),
+      gc: { pauses: gcPauses.length, totalMs: gcPauses.reduce((x: number, y: number) => x + y, 0), maxMs: Math.max(0, ...gcPauses), pausePerMinMs: +((gcPauses.reduce((x: number, y: number) => x + y, 0) / winS) * 60).toFixed(0) },
+      cpu: { serverPct: +(mean(windows.map((w) => w.serverCpuPct)) ?? 0).toFixed(1), botsPct: +(mean(windows.map((w) => w.botsCpuPct)) ?? 0).toFixed(1), threadsPct: threadPct },
+      box: { load1: summary(loads, 2), otherCpuPct: +(mean(windows.map((w) => w.otherCpuPct)) ?? 0).toFixed(1) },
+      serverRssMb: Math.max(...windows.map((w) => w.serverRssMb)),
+      entities: { start: entStart, end: entEnd }, players: Number(players ?? NaN),
+      bots,
+    };
+    if (o.profile && existsSync(profFile)) {
+      result.profile = { type: "profile", ...summariseProfile(profFile, prep.mappings, prep.tsrg, ticksMs.length, 1) };
+      writeFileSync(join(dir, "profile.deobf.collapsed"), result.profile._deobf);
+      delete result.profile._deobf;
+    }
+  } finally {
+    if (swarm) await swarm.stop();
+    await server.stop();
+  }
+  mkdirSync(RESULTS, { recursive: true });
+  const outFile = join(RESULTS, `${id}.jsonl`);
+  const lines = [result.meta, ...result.windows.map((w: any) => ({ type: "window", ...w })), result.summary, ...(result.profile ? [result.profile] : [])];
+  writeFileSync(outFile, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  log(`wrote ${outFile}`);
+  if (!a["keep-run"]) for (const d of ["world", "mods", "logs", "libraries"]) rmSync(join(dir, d), { recursive: true, force: true });
+  printRun(outFile);
+  return outFile;
+}
+
+// ---------------- report ----------------
+function load(file: string) {
+  const lines = readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  return { file, meta: lines.find((l) => l.type === "run"), summary: lines.find((l) => l.type === "summary"), profile: lines.find((l) => l.type === "profile") };
+}
+
+function row(label: string, x: any, y?: any, lowerBetter = true) {
+  const f = (v: any) => (v === null || v === undefined || Number.isNaN(v) ? "—" : typeof v === "number" ? String(v) : String(v));
+  let d = "";
+  if (y !== undefined && typeof x === "number" && typeof y === "number" && y !== 0) {
+    const ch = ((x - y) / Math.abs(y)) * 100;
+    d = `${ch >= 0 ? "+" : ""}${ch.toFixed(1)}%${Math.abs(ch) >= 2 ? (ch < 0 === lowerBetter ? " better" : " worse") : ""}`;
+  }
+  return `  ${label.padEnd(26)} ${f(x).padStart(10)}${y !== undefined ? `  ${f(y).padStart(10)}  ${d}` : ""}`;
+}
+
+function printRun(file: string, vsFile?: string) {
+  const r = load(file);
+  const p = vsFile ? load(vsFile) : undefined;
+  const s = r.summary, q = p?.summary;
+  console.log(`\n${r.meta.id}  (${r.meta.botsJoined}/${r.meta.bots} bots, ${r.meta.measureS.toFixed(0)}s, git ${r.meta.git})`);
+  if (p) console.log(`  vs ${p.meta.id}\n  ${"".padEnd(26)} ${"this".padStart(10)}  ${"previous".padStart(10)}`);
+  const lines = [
+    ["MSPT avg", s.mspt.avg, q?.mspt.avg], ["MSPT p50", s.mspt.p50, q?.mspt.p50], ["MSPT p95", s.mspt.p95, q?.mspt.p95], ["MSPT p99", s.mspt.p99, q?.mspt.p99], ["MSPT max", s.mspt.max, q?.mspt.max],
+    ["TPS", s.tps, q?.tps, false], ["ticks > 50 ms", s.ticksOver50ms, q?.ticksOver50ms],
+    ["heap used p50 MB", s.heapUsedMb.p50, q?.heapUsedMb.p50], ["server RSS MB", s.serverRssMb, q?.serverRssMb],
+    ["GC pauses /min ms", s.gc.pausePerMinMs, q?.gc.pausePerMinMs], ["GC max pause ms", s.gc.maxMs, q?.gc.maxMs],
+    ["server CPU %", s.cpu.serverPct, q?.cpu.serverPct], ["  main thread %", s.cpu.threadsPct["Server thread"], q?.cpu.threadsPct["Server thread"]],
+    ["bots CPU %", s.cpu.botsPct, q?.cpu.botsPct],
+    ["main RTT p50 ms", s.bots?.mainRttMs.p50, q?.bots?.mainRttMs.p50], ["main RTT p99 ms", s.bots?.mainRttMs.p99, q?.bots?.mainRttMs.p99],
+    ["chunk latency p50 ms", s.bots?.chunkLatMs.p50, q?.bots?.chunkLatMs.p50], ["chunk latency p95 ms", s.bots?.chunkLatMs.p95, q?.bots?.chunkLatMs.p95],
+    ["chunks/s", s.bots?.chunksPerS, q?.bots?.chunksPerS, false], ["wire to bots KB/s", s.bots?.wireInKBs, q?.bots?.wireInKBs],
+    ["entities (end)", s.entities.end, q?.entities.end, false], ["box other CPU %", s.box.otherCpuPct, q?.box.otherCpuPct], ["box load1 avg", s.box.load1.avg, q?.box.load1.avg],
+  ] as const;
+  for (const [l, x, y, lb] of lines) console.log(row(l, x, p ? y : undefined, lb ?? true));
+  if (r.profile) {
+    console.log(`  profile (main thread CPU ms per tick):`);
+    for (const st of r.profile.stages.slice(0, 14)) console.log(`    ${st.stage.padEnd(36)} ${String(st.msPerTick).padStart(7)} ms  ${String(st.pct).padStart(5)}%`);
+  }
+}
+
+function report() {
+  const files = readdirSync(RESULTS).filter((f) => f.endsWith(".jsonl")).sort();
+  const target = positionals[1] ? positionals[1] : join(RESULTS, files.at(-1)!);
+  let vs = a.vs;
+  if (!vs) {
+    const me = load(target);
+    const prev = files.map((f) => join(RESULTS, f)).filter((f) => f !== target && f < target).map(load).filter((x) => x.meta?.target === me.meta.target && x.meta?.scenario === me.meta.scenario && !!x.meta?.profiled === !!me.meta.profiled).at(-1);
+    vs = prev?.file;
+  }
+  printRun(target, vs);
+}
+
+/** Groups runs by (target, scenario, variant, group) and prints mean ± stdev for an A/B set. */
+function abSummary(files: string[]) {
+  const runs = files.map(load);
+  const by = new Map<string, any[]>();
+  for (const r of runs) { const k = r.meta.variant; by.set(k, [...(by.get(k) ?? []), r]); }
+  const keys = [["MSPT avg", (s: any) => s.mspt.avg], ["MSPT p95", (s: any) => s.mspt.p95], ["MSPT p99", (s: any) => s.mspt.p99], ["server CPU %", (s: any) => s.cpu.serverPct], ["main RTT p99", (s: any) => s.bots?.mainRttMs.p99], ["chunk lat p95", (s: any) => s.bots?.chunkLatMs.p95], ["GC ms/min", (s: any) => s.gc.pausePerMinMs]] as const;
+  console.log(`\nA/B (${runs.length} runs): mean ± stdev [min..max]`);
+  for (const [label, f] of keys) {
+    const parts = [...by.entries()].map(([v, rs]) => { const xs = rs.map((r) => f(r.summary)).filter((x) => typeof x === "number"); return `${v} ${mean(xs)?.toFixed(2)} ± ${stdev(xs).toFixed(2)} [${Math.min(...xs)}..${Math.max(...xs)}]`; });
+    console.log(`  ${label.padEnd(14)} ${parts.join("   ")}`);
+  }
+}
+
+// ---------------- main ----------------
+const cmd = positionals[0] ?? "run";
+try {
+  const t = TARGETS[a.target!];
+  const s0 = SCENARIOS[a.scenario!];
+  if (cmd !== "report" && (!t || !s0)) throw new Error(`unknown target/scenario; targets: ${Object.keys(TARGETS)}, scenarios: ${Object.keys(SCENARIOS)}`);
+  if (cmd === "report") report();
+  else if (cmd === "template") await ensureTemplate(t, s0, await prepareServer(t));
+  else if (cmd === "run") {
+    for (let i = 0; i < Number(a.repeat); i++) await runOnce({ t, s: s0, v: { name: a.agent || a["jvm-arg"]!.length ? "custom" : "stock", agent: a.agent, jvmArgs: a["jvm-arg"]! }, tag: a.tag!, profile: a.profile!, rep: i });
+  } else if (cmd === "ab") {
+    const group = `ab-${Date.now().toString(36)}`;
+    const A: Variant = { name: a["a-name"]!, agent: a["a-agent"], jvmArgs: a["a-jvm-arg"]! };
+    const B: Variant = { name: a["b-name"]!, agent: a["b-agent"], jvmArgs: a["b-jvm-arg"]! };
+    const files: string[] = [];
+    for (let i = 0; i < Number(a.repeat); i++)
+      for (const v of i % 2 ? [B, A] : [A, B]) files.push(await runOnce({ t, s: s0, v, tag: a.tag!, profile: false, group, rep: i }));
+    abSummary(files);
+  } else if (cmd === "ab-report") abSummary(positionals.slice(1));
+  else throw new Error(`unknown command ${cmd}`);
+} catch (e: any) {
+  console.error(`bench failed: ${e.stack ?? e}`);
+  process.exitCode = 1;
+} finally {
+  await runCleanups();
+}

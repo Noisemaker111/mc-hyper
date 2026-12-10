@@ -1,0 +1,58 @@
+// Shared by bench.ts and oracle.ts: get a target's server files (and mods), wait for a quiet box, start the server
+// with the measuring probe and any extra agent/JVM args, and resolve a unit's cgroup.
+import { existsSync, mkdirSync, readdirSync, cpSync } from "node:fs";
+import { join, basename } from "node:path";
+import { $ } from "bun";
+import type { Target } from "../targets.ts";
+import { ROOT, vanilla, forge, jdk, agentJar, resolveMods, modFiles } from "./fetch.ts";
+import { Server, freePort } from "./server.ts";
+
+export type Prepared = Awaited<ReturnType<typeof prepareServer>>;
+
+export async function prepareServer(t: Target) {
+  if (t.loader === "vanilla") {
+    const v = await vanilla(t.mc);
+    return { launch: ["-jar", v.jar, "nogui"], links: {} as Record<string, string>, mappings: v.mappings, tsrg: undefined as string | undefined, mods: [] as string[] };
+  }
+  const f = await forge(t.mc, t.forge!);
+  const lockFile = join(ROOT, "tools", "targets", t.mods!);
+  const lock = await resolveMods(lockFile, t.mc, "forge", (await Bun.file(lockFile).json()).roots);
+  const mods = await modFiles(lock);
+  const mcp = join(f.dir, "libraries", "de", "oceanlabs", "mcp", "mcp_config");
+  const tsrg = readdirSync(mcp).map((d) => join(mcp, d, `mcp_config-${d}-mappings-merged.txt`)).find(existsSync);
+  return { launch: [`@${join(f.dir, "user_jvm_args.txt")}`, `@${f.argsFile}`, "nogui"], links: { libraries: join(f.dir, "libraries") } as Record<string, string>, mappings: f.mappings, tsrg, mods };
+}
+
+export const cgroupOf = async (unit: string) => (await $`systemctl --user show -p ControlGroup --value ${unit}.scope`.quiet().nothrow().text()).trim();
+
+/** Waits while another Minecraft server JVM (java ... nogui, e.g. another track's) runs, so runs never stack. */
+export async function waitForQuietBox(log: (m: string) => void, skip = false) {
+  if (skip) return;
+  for (let i = 0; ; i++) {
+    const others = (await $`pgrep -a java`.quiet().nothrow().text()).split("\n").filter((l) => /^\d+ \S*\/java /.test(l) && / nogui\b/.test(l));
+    if (!others.length) return;
+    if (i === 0) log(`waiting for other Minecraft server JVMs to finish:\n  ${others.map((l) => l.slice(0, 160)).join("\n  ")}`);
+    if (i > 360) throw new Error("other server JVMs still running after 60 min; rerun with --no-wait to stack anyway");
+    await Bun.sleep(10_000);
+  }
+}
+
+export interface StartOpts { id: string; t: Target; prep: Prepared; dir: string; extraJvm: string[]; probeOut: string; properties: Record<string, string | number | boolean>; cpus: number }
+
+export async function startServer(o: StartOpts) {
+  const port = await freePort();
+  const probe = await agentJar("probe", "mchyper.probe.Probe");
+  if (o.prep.mods.length) {
+    mkdirSync(join(o.dir, "mods"), { recursive: true });
+    for (const m of o.prep.mods) { const d = join(o.dir, "mods", basename(m)); if (!existsSync(d)) cpSync(m, d); }
+  }
+  const s = new Server({
+    id: o.id, dir: o.dir, java: jdk(o.t.java),
+    jvmArgs: [`-Xms${o.t.heapMb}M`, `-Xmx${o.t.heapMb}M`, `-javaagent:${probe}=out=${o.probeOut}`, ...o.extraJvm],
+    launch: o.prep.launch, port, rconPort: port + 1,
+    properties: { "level-seed": o.t.seed, "max-players": 500, "spawn-protection": 0, "enforce-secure-profile": false, "max-tick-time": -1, ...o.properties },
+    cpuQuotaPct: Math.round(o.cpus * 100), memoryMaxMb: o.t.heapMb + 3072, links: o.prep.links,
+  });
+  await s.start();
+  return s;
+}
