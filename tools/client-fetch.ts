@@ -6,6 +6,8 @@ import { dirname, join } from "node:path";
 
 export const CACHE = process.env.HYPER_CLIENT_CACHE ?? join(homedir(), ".mmt", "client");
 export const IS_WIN = platform() === "win32";
+/** Windows' own bsdtar: a Git Bash PATH puts GNU tar first, which reads "C:\\..." as a remote host. */
+export const WIN_TAR = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
 export const OS_NAME = IS_WIN ? "windows" : platform() === "darwin" ? "osx" : "linux";
 const REPO = join(import.meta.dir, "..");
 
@@ -186,7 +188,7 @@ export async function fetchJdk(major: number): Promise<string> {
   const tmp = `${target}.unpack`;
   rmSync(tmp, { recursive: true, force: true });
   mkdirSync(tmp, { recursive: true });
-  const cmd = IS_WIN ? ["tar", "-xf", archive, "-C", tmp] : ["tar", "-xzf", archive, "-C", tmp];
+  const cmd = IS_WIN ? [WIN_TAR, "-xf", archive, "-C", tmp] : ["tar", "-xzf", archive, "-C", tmp];
   if (Bun.spawnSync(cmd).exitCode !== 0) throw new Error(`could not unpack ${archive}`);
   const inner = readdirSync(tmp)[0];
   const { renameSync } = await import("node:fs");
@@ -200,7 +202,7 @@ export async function fetchJdk(major: number): Promise<string> {
 async function unzip(jar: string, dir: string, keep: (name: string) => boolean) {
   const tmp = `${dir}.unzip${process.pid}`;
   mkdirSync(tmp, { recursive: true });
-  const r = Bun.spawnSync(IS_WIN ? ["tar", "-xf", jar, "-C", tmp] : ["unzip", "-oq", jar, "-d", tmp]);
+  const r = Bun.spawnSync(IS_WIN ? [WIN_TAR, "-xf", jar, "-C", tmp] : ["unzip", "-oq", jar, "-d", tmp]);
   if (r.exitCode !== 0) throw new Error(`could not unpack ${jar}`);
   for (const f of walk(tmp)) {
     const rel = f.slice(tmp.length + 1).replaceAll("\\", "/");
