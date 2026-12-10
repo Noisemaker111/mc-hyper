@@ -2,7 +2,7 @@
 //! 1. Kernel-only timings in Rust (no JNI) against this CPU's floor, AVX2 vs scalar reference.
 //! 2. End-to-end in a real JVM (tests/java/Harness.java bench mode): copy from Java objects into off-heap SoA,
 //!    one JNI call, read every result back, against the same work done in plain Java.
-//! Writes results/native-bench-<unix>.jsonl (one JSON object per line) and prints a summary.
+//! Writes results/<utc stamp>-native-kernels-bench.jsonl (one JSON object per line) and prints a summary.
 
 #[path = "../tests/common/jvm.rs"]
 mod jvm;
@@ -135,7 +135,8 @@ fn main() {
     let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let dir = jvm::manifest().join("../../results");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("native-bench-{unix}.jsonl"));
+    let stamp = std::process::Command::new("date").args(["-u", "+%Y%m%d-%H%M%S"]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_else(|_| unix.to_string());
+    let path = dir.join(format!("{stamp}-native-kernels-bench.jsonl"));
     let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
     let mut f = std::fs::File::create(&path).unwrap();
     writeln!(f, r#"{{"meta":true,"cpu":"Xeon E3-1270 v6","loadavg":"{}","jdk":{jdk}}}"#, load.trim()).unwrap();
