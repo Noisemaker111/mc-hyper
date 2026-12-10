@@ -1,0 +1,34 @@
+# MC Hyper state
+
+Living state for the Lead and anyone picking the project up. Last updated 2026-12-10.
+
+## Goal
+
+One drop-in (`-javaagent:mc-hyper.jar` + `libmchyper.so`) that makes any Minecraft server (any version, any loader, any modpack) measurably faster with zero gameplay difference, proven by A/B runs against the same stock server across at least two versions/loaders.
+
+## Approach
+
+1. Measure stock first: `tools/bench.ts` runs real unmodified servers (Fabric 1.21.x and Forge 1.20.1 with real mods to start) at Idle, Load (20 bots) and Super-Heavy (60–100 bots, 5,000+ entities, chunk streaming), and profiles each, so we build for the stages that actually cost time.
+2. Discovery by structure, not names: the agent finds hot code by what it calls (JDK and library APIs that every version shares: `java.util.zip.Deflater`, Netty channels and pipelines, `AABB`-shaped double math, entity list iteration) and verifies the shape before patching; anything unsure stays stock.
+3. Native only where batching pays: per-tick batches of entity boxes, tracking sweeps and compression go through one JNI/FFM call over off-heap buffers; per-entity native calls are a loss.
+4. Every patch ships with a parity verdict from the differential oracle (same seed, same bot script, stock vs patched, compare world, entities and packets).
+
+## Tracks (sub-threads, push to `hyper-v1`)
+
+| track | owns | first proof |
+| --- | --- | --- |
+| 1 agent | `agent/` | agent loads on 2+ versions/loaders, logs what it found by structure, patches nothing it can't verify, server behaves identically |
+| 2 native | `native/mchyper` | SIMD kernels + JNI/FFM bridge, bit-exact vs scalar reference on real captured entity data, measured speedup per kernel |
+| 3 harness + net | `tools/`, `results/`, `native/mchyper-net` | stock baselines on 2 versions × 3 scenarios in `PERF.md`, bot swarm, parity oracle; then io_uring transport A/B |
+
+## Prior art to build on
+
+- Lithium (CaffeineMC): exact-parity optimisations as per-version Fabric mixins; its parity bar is ours.
+- Paper / Pufferfish / Purpur: already use Velocity's native libdeflate for packet compression and Moonrise's chunk system; Folia splits the world into regions ticked in parallel.
+- Krypton (Fabric): Velocity natives + Netty pipeline tweaks for Fabric. C2ME: parallel chunk generation. ScalableLux/Starlight: lighting. FerriteCore/ModernFix: memory.
+- Netty 4.2: io_uring transport built in (was incubator); Minecraft already uses epoll on Linux.
+
+## Open questions
+
+- Which stages dominate stock MSPT on each scenario (profiles pending).
+- Whether a version-agnostic structural match can find entity collision and tracking safely on 1.12.2 through 1.21.x, or only JDK/library-level hooks (compression, Netty, GC) are truly version-agnostic.
