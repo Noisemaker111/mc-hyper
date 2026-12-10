@@ -15,8 +15,8 @@ Floors are computed from the hardware numbers above for the Super-Heavy scenario
 | stage (per tick unless noted) | work that cannot be skipped | floor | stock now | gap × |
 | --- | --- | --- | --- | --- |
 | whole tick | sum of the rows below | ~1 ms (est.) | — | — |
-| entity movement + collision broadphase | 5,000 AABBs (24 B each, 120 KB, fits L2/L3) against a spatial grid, ~20 neighbours each = 100k box tests, 8 per AVX2 op | ~10–30 µs | — | — |
-| entity tracking / relevancy | 100 players × 5,000 entities = 500k distance tests, 8 per op | ~20 µs | — | — |
+| entity movement + collision broadphase | 5,000 AABBs (6 doubles, 48 B each, 240 KB, fits L3) against a spatial grid, ~20 neighbours each = 100k box tests, 4 f64 lanes per AVX2 op (Minecraft uses double) | ~10–30 µs | — | — |
+| entity tracking / relevancy | 100 players × 5,000 entities = 500k distance tests, 4 f64 lanes per op | ~20 µs | — | — |
 | entity AI / pathfinding | mob logic; mostly branchy Java, cannot be vectorised safely | to measure | — | — |
 | chunk send compression (Netty threads: lowers CPU and chunk latency, MSPT only if the tick waits on it) | 100 players × new chunks per tick when moving; libdeflate level 6 ~2–3× zlib throughput on whole buffers | bytes ÷ ~300 MB/s/core | — | — |
 | network I/O | ~100 sockets × ~20–40 packets/tick; one batched `io_uring` submit per tick vs one syscall per flush | ~10–50 µs | — | — |
