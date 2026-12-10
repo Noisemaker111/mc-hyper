@@ -1,7 +1,9 @@
 // Client benchmark: real Minecraft clients (vanilla GL/Vulkan, Sodium, Sodium+Nvidium) on a seeded world and fixed camera path, per-frame JSONL + screenshot parity.
 //
 //   bun tools/client-bench.ts run [--version 26.3] [--configs a,b] [--repeats 2] [--size 1280x720] [--rd 8|16,32] [--hold 20] [--seed 4242]
-//                                 [--scene base|heavy] [--cores 3] [--mem 6] [--tag mesa] [--shots xvfb|gl|none] [--jfr]
+//                                 [--scene base|heavy] [--cores 3] [--mem 6] [--tag mesa] [--shots xvfb|gl|none] [--jfr] [--max-fps 260]
+//                                 --max-fps 240: the game's own frame cap (260 = unlimited). Uncapped light scenes run at 1,500+ FPS and
+//                                   heat the 3070 past the GPU broker's 80 C stop; frames slower than the cap measure exactly the same.
 //                                 --scene heavy: the base path plus teleport into new terrain, 32 blocks/s flight and stop (pop-in),
 //                                   a village, a ~2,600 block-entity storage room, 1,000 and 3,000 mob farms (client-world.ts heavyPath)
 //                                 --rd 16,32: every render distance in one run, interleaved with the configs (one world covers the largest)
@@ -50,7 +52,7 @@ const MODS: Record<string, Record<string, string>> = {
 
 type Opts = {
   version: string; configs: string[]; repeats: number; w: number; h: number; rds: number[]; holdSecs: number; seed: string; scene: "base" | "heavy";
-  cores: number; memGB: number; tag: string; shots: "xvfb" | "gl" | "none"; port: number; jfr: boolean;
+  cores: number; memGB: number; tag: string; shots: "xvfb" | "gl" | "none"; port: number; jfr: boolean; maxFps: number;
 };
 
 function parseArgs(argv: string[]): { cmd: string; o: Opts; rest: string[] } {
@@ -66,7 +68,7 @@ function parseArgs(argv: string[]): { cmd: string; o: Opts; rest: string[] } {
     // Windows: 8 cores (a typical gaming CPU; 3 was the dev-box cgroup size and starves meshing), 10 GB so render distance 32 fits.
     cores: +get("cores", IS_WIN ? "8" : "3"), memGB: +get("mem", IS_WIN ? "10" : "6"), tag: get("tag", IS_WIN ? "gpu" : "mesa"),
     shots: get("shots", IS_WIN ? "gl" : "xvfb") as Opts["shots"], port: +get("port", "26600"),
-    jfr: argv.includes("--jfr"),
+    jfr: argv.includes("--jfr"), maxFps: +get("max-fps", "260"),
   };
   if (o.scene !== "base" && o.scene !== "heavy") throw new Error(`unknown scene ${o.scene}`);
   for (const c of o.configs) if (!CONFIGS[c]) throw new Error(`unknown config ${c}; known: ${Object.keys(CONFIGS).join(", ")}`);
@@ -107,10 +109,11 @@ function launchArgs(v: VersionJson, o: { classpath: string[]; mainClass: string;
   return [...o.extraJvm, ...jvm, o.mainClass, ...game];
 }
 
-function optionsTxt(rd: number): string {
+function optionsTxt(rd: number, maxFps: number): string {
   return [
     // inactivityFpsLimit "afk" (the default) caps the game at 30 fps after a minute without input: a scripted camera is no input.
-    `renderDistance:${rd}`, "simulationDistance:5", "maxFps:260", "enableVsync:false", 'inactivityFpsLimit:"minimized"', "pauseOnLostFocus:false", 'renderClouds:"false"',
+    // maxFps 260 is the game's "unlimited".
+    `renderDistance:${rd}`, "simulationDistance:5", `maxFps:${maxFps}`, "enableVsync:false", 'inactivityFpsLimit:"minimized"', "pauseOnLostFocus:false", 'renderClouds:"false"',
     "chatVisibility:2", "onboardAccessibility:false", "tutorialStep:none", "soundCategory_master:0.0", "narrator:0", "fullscreen:false",
     "guiScale:2", "skipMultiplayerWarning:true", "joinedFirstServer:true", "hideServerAddress:true", "autoJump:false",
   ].join("\n") + "\n";
@@ -171,7 +174,7 @@ async function runClient(ctx: Ctx, cfgName: string, dir: string, worldSrc: strin
   mkdirSync(shotDir, { recursive: true });
   copyWorld(worldSrc, join(gameDir, "saves", "bench"));
   writeDatapack(join(gameDir, "saves", "bench"), path, ctx.format);
-  writeFileSync(join(gameDir, "options.txt"), optionsTxt(rd));
+  writeFileSync(join(gameDir, "options.txt"), optionsTxt(rd, o.maxFps));
   if (cfg.mods.length) {
     mkdirSync(join(gameDir, "mods"), { recursive: true });
     for (const m of cfg.mods) cpSync(ctx.mods[m].path, join(gameDir, "mods", ctx.mods[m].path.split(/[\\/]/).pop()!));
@@ -427,7 +430,7 @@ async function run(o: Opts) {
   mkdirSync(join(RUNS, runId, "frames"), { recursive: true });
   const meta = {
     runId, version: o.version, host: hostname(), os: process.platform, configs: o.configs, repeats: o.repeats, size: `${o.w}x${o.h}`,
-    scene: o.scene, rds: o.rds, renderDistance: o.rds[0], world: tpl.name, sites: tpl.sites, holdSecs: o.holdSecs, seed: o.seed, cores: o.cores, memGB: o.memGB,
+    scene: o.scene, rds: o.rds, renderDistance: o.rds[0], maxFps: o.maxFps, world: tpl.name, sites: tpl.sites, holdSecs: o.holdSecs, seed: o.seed, cores: o.cores, memGB: o.memGB,
     java: ctx.java, fabricLoader: ctx.fabric?.loader, mods: Object.fromEntries(Object.entries(ctx.mods).map(([k, m]) => [k, m.version])), gpu: gpuStatus()?.name ?? null,
     histEdgesMs: HIST_EDGES, path, timingValid: IS_WIN && !!gpuStatus(), started: new Date().toISOString(),
   };
