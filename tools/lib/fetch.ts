@@ -161,17 +161,20 @@ export async function agentJar(name: string, mainClass: string, libs: string[] =
 
 export const asmJar = () => download("https://repo1.maven.org/maven2/org/ow2/asm/asm/9.7.1/asm-9.7.1.jar", join(CACHE, "lib", "asm-9.7.1.jar"));
 
-/** Netty's io_uring transport built against the same Netty (4.1.97) the vanilla 1.21.x bundler ships; classes + x86_64 native. */
-const URING = "0.0.22.Final";
-export async function nettyUringJars() {
+/** Netty's io_uring transport releases and the Netty each was built on (parent pom's netty.version on Maven Central);
+ * the agent picks the newest one not newer than the server's own Netty. Classes + x86_64 native per release. */
+const URING_BUILDS: Record<string, string> = { "0.0.15.Final": "4.1.81", "0.0.22.Final": "4.1.97" };
+export async function nettyUringJars(rel: string) {
   const base = `https://repo1.maven.org/maven2/io/netty/incubator`;
   return [
-    await download(`${base}/netty-incubator-transport-classes-io_uring/${URING}/netty-incubator-transport-classes-io_uring-${URING}.jar`, join(CACHE, "lib", `netty-uring-classes-${URING}.jar`)),
-    await download(`${base}/netty-incubator-transport-native-io_uring/${URING}/netty-incubator-transport-native-io_uring-${URING}-linux-x86_64.jar`, join(CACHE, "lib", `netty-uring-native-${URING}.jar`)),
+    await download(`${base}/netty-incubator-transport-classes-io_uring/${rel}/netty-incubator-transport-classes-io_uring-${rel}.jar`, join(CACHE, "lib", `netty-uring-classes-${rel}.jar`)),
+    await download(`${base}/netty-incubator-transport-native-io_uring/${rel}/netty-incubator-transport-native-io_uring-${rel}-linux-x86_64.jar`, join(CACHE, "lib", `netty-uring-native-${rel}.jar`)),
   ];
 }
 
 /** `-javaagent` value for the io_uring A/B: tools/netswap (Netty's server socket on io_uring, everything else unchanged). */
 export async function netswapAgent() {
-  return `${await agentJar("netswap", "mchyper.netswap.NetSwap", [await asmJar()])}=jars=${(await nettyUringJars()).join(":")}`;
+  const builds: string[] = [];
+  for (const [rel, netty] of Object.entries(URING_BUILDS)) builds.push(`${netty}=${(await nettyUringJars(rel)).join(":")}`);
+  return `${await agentJar("netswap", "mchyper.netswap.NetSwap", [await asmJar()])}=${builds.join(",")}`;
 }

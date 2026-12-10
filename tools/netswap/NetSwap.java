@@ -2,16 +2,24 @@
 // transport alone. Hooks only Netty's own API, no game names: AbstractBootstrap.channel(Class) and
 // ServerBootstrap.group(EventLoopGroup, EventLoopGroup) get, at entry, their arguments passed through a Function kept in
 // System properties (java.base is visible from every class loader; the game's bundler gives Netty a loader that cannot
-// see this agent). The Function loads Netty's io_uring transport (jars=a.jar:b.jar) in a child of Netty's own loader and
-// maps EpollServerSocketChannel -> IOUringServerSocketChannel, EpollEventLoopGroup -> IOUringEventLoopGroup.
+// see this agent). The Function loads Netty's io_uring transport in a child of Netty's own loader and maps
+// EpollServerSocketChannel -> IOUringServerSocketChannel, EpollEventLoopGroup -> IOUringEventLoopGroup.
+// Args: one or more `4.1.97=a.jar:b.jar` (the Netty version a transport build was compiled against = its jars). The agent
+// reads the server's Netty version from Netty's own META-INF/io.netty.versions.properties and uses the newest build
+// that is not newer; none fits = unpatched.
 package mchyper.netswap;
 
 import java.io.File;
+import java.io.InputStream;
 import java.lang.instrument.*;
 import java.lang.reflect.Constructor;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.security.ProtectionDomain;
+import java.util.Enumeration;
+import java.util.Map;
+import java.util.Properties;
+import java.util.TreeMap;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -19,28 +27,56 @@ import org.objectweb.asm.*;
 
 public final class NetSwap implements ClassFileTransformer, Function<Object, Object> {
   static final String KEY = "mchyper.netswap";
-  private final URL[] jars;
+  /** built-on Netty version (as a sortable long) -> that build's jars */
+  private final TreeMap<Long, URL[]> builds;
   private volatile ClassLoader uringLoader;
 
-  private NetSwap(URL[] jars) { this.jars = jars; }
+  private NetSwap(TreeMap<Long, URL[]> builds) { this.builds = builds; }
 
-  public static void premain(String args, Instrumentation inst) throws Exception {
-    String paths = "";
-    if (args != null) for (String kv : args.split(",")) if (kv.startsWith("jars=")) paths = kv.substring(5);
-    String[] ps = paths.split(":");
-    URL[] urls = new URL[ps.length];
-    for (int i = 0; i < ps.length; i++) urls[i] = new File(ps[i]).toURI().toURL();
-    NetSwap s = new NetSwap(urls);
-    System.getProperties().put(KEY, s);
-    inst.addTransformer(s);
-    System.err.println("[mchyper-netswap] will run the server socket on io_uring (" + paths + ")");
+  /** "4.1.82.Final" -> 4_001_082 (major, minor, patch); -1 if unparsable */
+  static long ver(String v) {
+    String[] p = v.split("[.]");
+    try { return Long.parseLong(p[0]) * 1_000_000L + Long.parseLong(p[1]) * 1_000L + Long.parseLong(p[2]); }
+    catch (RuntimeException e) { return -1; }
   }
 
-  private ClassLoader loaderFor(Object nettyThing) {
+  public static void premain(String args, Instrumentation inst) throws Exception {
+    TreeMap<Long, URL[]> builds = new TreeMap<>();
+    if (args != null) for (String kv : args.split(",")) {
+      int eq = kv.indexOf('=');
+      if (eq < 0) continue;
+      String[] ps = kv.substring(eq + 1).split(":");
+      URL[] urls = new URL[ps.length];
+      for (int i = 0; i < ps.length; i++) urls[i] = new File(ps[i]).toURI().toURL();
+      builds.put(ver(kv.substring(0, eq)), urls);
+    }
+    NetSwap s = new NetSwap(builds);
+    System.getProperties().put(KEY, s);
+    inst.addTransformer(s);
+    System.err.println("[mchyper-netswap] will run the server socket on io_uring if a build fits (" + args + ")");
+  }
+
+  /** The server's netty-transport version, from the properties file every Netty jar carries. */
+  static long nettyVersion(ClassLoader netty) throws Exception {
+    Enumeration<URL> e = netty.getResources("META-INF/io.netty.versions.properties");
+    while (e.hasMoreElements()) {
+      Properties p = new Properties();
+      try (InputStream in = e.nextElement().openStream()) { p.load(in); }
+      String v = p.getProperty("netty-transport.version");
+      if (v != null) return ver(v);
+    }
+    return -1;
+  }
+
+  private ClassLoader loaderFor(Object nettyThing) throws Exception {
     if (uringLoader == null) synchronized (this) {
       if (uringLoader == null) {
         ClassLoader netty = (nettyThing instanceof Class ? (Class<?>) nettyThing : nettyThing.getClass()).getClassLoader();
-        uringLoader = new Child(jars, netty);
+        long nv = nettyVersion(netty);
+        Map.Entry<Long, URL[]> b = nv < 0 ? null : builds.floorEntry(nv);
+        if (b == null) throw new IllegalStateException("no io_uring build fits server Netty " + nv + " (have " + builds.keySet() + ")");
+        System.err.println("[mchyper-netswap] server Netty " + nv + ", using the io_uring build made on " + b.getKey());
+        uringLoader = new Child(b.getValue(), netty);
       }
     }
     return uringLoader;
