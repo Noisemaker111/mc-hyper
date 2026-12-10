@@ -14,6 +14,13 @@ public interface TrackOps {
     Object owner(Object te);
     /** Whether the out-of-range path of the stock update would remove something (the player is in te's watcher set). */
     boolean seen(Object te, Object player);
+    /** Pass 2 (TrackStore): the entity the entry's position is read through, its x and z read from a position object, the
+     *  entry's watcher set object and the player's key in it. Throw when the shape did not prove them. */
+    Object entity(Object te);
+    double vx(Object pos);
+    double vz(Object pos);
+    Object seenSet(Object te);
+    Object seenKey(Object player);
     /** The stock per-pair update, called exactly as the original call site did. */
     void update(Object te, Object player);
 }

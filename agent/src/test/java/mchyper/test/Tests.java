@@ -37,8 +37,11 @@ public final class Tests {
         if (classes != null) {
             run("zipswap: rewrites construction sites and the class still runs", () -> zipSwap(new File(classes)));
             run("rules: synthetic shapes match and decoys are rejected", () -> rules(new File(classes)));
-            run("tracking: patched sweep matches stock add/remove for every pair, skips most pairs", () -> tracking(new File(classes), false));
-            run("tracking: a wrong range mask is caught by the shadow and the sweep returns to stock", () -> tracking(new File(classes), true));
+            run("tracking: patched sweep matches stock add/remove for every pair, skips most pairs", () -> tracking(new File(classes), "", false));
+            run("tracking: a wrong range mask is caught by the shadow and the sweep returns to stock", () -> tracking(new File(classes), "track", false));
+            run("tracking pass 2: barrier-kept positions and watcher bits match stock add/remove for every pair", () -> tracking(new File(classes), "", true));
+            run("tracking pass 2: a wrong range bound is caught by the shadow", () -> tracking(new File(classes), "track", true));
+            run("tracking pass 2: position writes the barrier misses are caught by the shadow", () -> tracking(new File(classes), "trackpos", true));
         }
         System.out.println(passed + " passed, " + failed + " failed, backend " + BACKEND + ", Java " + System.getProperty("java.version"));
         if (failed > 0) System.exit(1);
@@ -390,7 +393,11 @@ public final class Tests {
                     byte[] b = java.nio.file.Files.readAllBytes(new File(root, name.replace('.', '/') + ".class").toPath());
                     String in = name.replace('.', '/');
                     if (patch) {
-                        if (mchyper.patch.TrackSweep.wanted(in)) mchyper.patch.TrackSweep.capture(this, in, b);
+                        if (mchyper.patch.TrackSweep.wanted(in)) {
+                            mchyper.patch.TrackSweep.capture(this, in, b);
+                            byte[] w = mchyper.patch.TrackPass2.wrapSeen(this, in, b);
+                            if (w != null) b = w;
+                        }
                         if (mchyper.patch.TrackSweep.prefilter(b)) {
                             mchyper.patch.TrackSweep.Found f = mchyper.patch.TrackSweep.find(b, this, mchyper.patch.TrackSweep.classes(this));
                             rejected.addAll(f.rejected);
@@ -442,12 +449,17 @@ public final class Tests {
         }
     }
 
-    static void tracking(File root, boolean fault) throws Exception {
+    static void tracking(File root, String faultKind, boolean pass2) throws Exception {
         if (!mchyper.patch.TrackSweep.supported()) { System.out.println("  tracking: needs Java 15+ hidden classes, skipped on " + System.getProperty("java.version")); return; }
+        if (pass2 && mchyper.patch.TrackPass2.inst == null) throw new AssertionError("pass 2 needs the test agent (bun agent/build.ts test runs with it)");
+        boolean fault = !faultKind.isEmpty();
         if (mchyper.bridge.NativeLib.loaded()) mchyper.bridge.Track.useNative(); else mchyper.bridge.Track.kernel = new RefKernel();
         mchyper.bridge.Track.armer = mchyper.patch.TrackSweep.ARMER;
         mchyper.bridge.Track.minEntries = 64;
-        mchyper.bridge.Track.fault = fault;
+        mchyper.bridge.Track.fault = faultKind.equals("track");
+        mchyper.bridge.Track.pass2 = pass2;
+        mchyper.bridge.TrackStore.faultPos(faultKind.equals("trackpos"));
+        mchyper.patch.TrackSweep.testResetStore();
         Shadow.testReset("entity-tracking");
         Shadow.testSampling(fault ? 1000 : 12, 9);
         try {
@@ -463,7 +475,9 @@ public final class Tests {
             List<mchyper.test.fixture.TrackMob> mobs = new ArrayList<mchyper.test.fixture.TrackMob>(), players = new ArrayList<mchyper.test.fixture.TrackMob>();
             int[] ranges = {48, 80, 128, 160, 1 << 20};
             for (int i = 0; i < 600; i++) {
-                mchyper.test.fixture.TrackMob m = new mchyper.test.fixture.TrackMob(i, r.nextDouble() * 800 - 400, r.nextDouble() * 800 - 400);
+                double x = r.nextDouble() * 800 - 400, z = r.nextDouble() * 800 - 400;
+                // a few entities override the position getter: the field the barrier watches is not what stock reads for them
+                mchyper.test.fixture.TrackMob m = i % 37 == 5 ? new mchyper.test.fixture.TrackOddMob(i, x, z) : new mchyper.test.fixture.TrackMob(i, x, z);
                 m.hidden = r.nextInt(20) == 0;
                 int range = ranges[r.nextInt(ranges.length)];
                 mobs.add(m);
@@ -478,16 +492,18 @@ public final class Tests {
             int ticks = fault ? 40 : 250;
             for (int t = 0; t < ticks; t++) {
                 for (mchyper.test.fixture.TrackMob p : players) {
-                    double x = p.position.x, z = p.position.z;
+                    double x = p.position().x, z = p.position().z;
                     if (r.nextInt(40) == 0) { x = r.nextDouble() * 900 - 450; z = r.nextDouble() * 900 - 450; } // teleport
                     else { x += r.nextGaussian() * 6; z += r.nextGaussian() * 6; }
                     if (r.nextInt(100) == 0) p.requested = 2 + r.nextInt(12);
                     if (r.nextInt(200) == 0) x = Double.NaN; // a broken coordinate must behave as stock (out of range)
-                    p.position = new mchyper.test.fixture.TrackPos(x, 64, Double.isNaN(x) ? z : z);
+                    p.setPos(new mchyper.test.fixture.TrackPos(x, 64, z));
                 }
                 for (int i = 0; i < 30; i++) {
                     mchyper.test.fixture.TrackMob m = mobs.get(r.nextInt(mobs.size()));
-                    m.position = new mchyper.test.fixture.TrackPos(m.position.x + r.nextGaussian() * 3, 64, m.position.z + r.nextGaussian() * 3);
+                    // moves big enough to cross range borders between sweeps, so a stale stored position would change the result
+                    double step = faultKind.equals("trackpos") ? 60 : 3;
+                    m.setPos(new mchyper.test.fixture.TrackPos(m.position().x + r.nextGaussian() * step, 64, m.position().z + r.nextGaussian() * step));
                     if (r.nextInt(50) == 0) m.hidden = !m.hidden;
                 }
                 if (r.nextInt(60) == 0) { int vd = 4 + r.nextInt(10); stock.w.getClass().getField("viewDistance").setInt(stock.w, vd); patched.w.getClass().getField("viewDistance").setInt(patched.w, vd); }
@@ -495,7 +511,7 @@ public final class Tests {
                     stock.move.invoke(stock.w, p);
                     patched.move.invoke(patched.w, p);
                 }
-                for (mchyper.test.fixture.TrackMob p : players) if (Double.isNaN(p.position.x)) p.position = new mchyper.test.fixture.TrackPos(0, 64, 0);
+                for (mchyper.test.fixture.TrackMob p : players) if (Double.isNaN(p.position().x)) p.setPos(new mchyper.test.fixture.TrackPos(0, 64, 0));
                 if (!stock.events.equals(patched.events)) {
                     int i = 0;
                     while (i < Math.min(stock.events.size(), patched.events.size()) && stock.events.get(i).equals(patched.events.get(i))) i++;
@@ -505,20 +521,22 @@ public final class Tests {
             }
             check(stock.events.size() > 500, "scenario too quiet: " + stock.events.size() + " events");
             mchyper.bridge.Track.Site s = mchyper.bridge.Track.site(mchyper.bridge.Track.sites() - 1);
+            check(s.pass2() == pass2, "pass 2 " + (pass2 ? "not armed: " : "armed when off: ") + s.pass2State());
             Shadow sh = Shadow.get("entity-tracking");
             if (fault) {
                 check(sh != null && sh.disabled() && sh.mismatches() > 0, "fault not caught: " + Shadow.report());
-                System.out.println("  tracking fault: caught after " + s.masks() + " masked sweeps; " + stock.events.size() + " events identical to stock");
+                System.out.println("  tracking " + (pass2 ? "pass 2 " : "") + "fault " + faultKind + ": caught after " + s.masks() + " masked sweeps; " + stock.events.size() + " events identical to stock");
             } else {
                 check(sh == null || sh.mismatches() == 0, "shadow mismatch on a correct mask: " + Shadow.report());
                 check(s.masks() > ticks * players.size() / 2, "few masked sweeps: " + s.masks() + " (" + s.state() + ")");
                 check(s.skipped() > s.masks() * 300, "few skipped pairs: " + s.skipped() + " over " + s.masks() + " sweeps");
                 check(s.checked() > 0, "shadow never checked a skipped pair");
-                System.out.println("  tracking: " + stock.events.size() + " add/remove events identical; " + s.masks() + " masked sweeps skipped "
-                    + s.skipped() + " pairs, shadow re-ran " + s.checked() + "; " + s.state());
+                System.out.println("  tracking" + (pass2 ? " pass 2" : "") + ": " + stock.events.size() + " add/remove events identical; " + s.masks() + " masked sweeps skipped "
+                    + s.skipped() + " pairs, shadow re-ran " + s.checked() + "; " + (pass2 ? s.pass2State() + "; " + mchyper.bridge.Track.report().get(mchyper.bridge.Track.report().size() - 1) : s.state()));
             }
         } finally {
             mchyper.bridge.Track.fault = false;
+            mchyper.bridge.TrackStore.faultPos(false);
             Shadow.testSampling(1000, 64);
         }
     }

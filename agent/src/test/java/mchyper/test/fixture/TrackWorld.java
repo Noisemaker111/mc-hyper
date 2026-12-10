@@ -32,7 +32,7 @@ public class TrackWorld {
     public class Entry {
         final TrackMob entity;
         final int range;
-        final Set<Object> seenBy = Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
+        private final Set<Object> seenBy = Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
 
         Entry(TrackMob entity, int range) {
             this.entity = entity;

@@ -26,6 +26,11 @@ public final class TrackShape implements Opcodes {
         public String setOwner;
         public boolean setItf;
         public String summary;
+        // pass 2 (TrackStore): ex = pos.fx, ez = pos.fz with pos = ent.getter() or ent.field, ent = p0.field; null p2fail = proved
+        public Val ent, pos;
+        public String fxOwner, fx, fz;
+        public String seenField, seenFieldDesc;
+        public String p2fail;
     }
 
     private TrackShape() {}
@@ -100,9 +105,32 @@ public final class TrackShape implements Opcodes {
         Val[] dx = diff(d1.args[0], te, player), dz = diff(d1.args[1], te, player);
         if (dx[0].same(dz[0]) || dx[1].same(dz[1])) throw new Fail("both terms read the same coordinate: " + d1);
         s.px = dx[0]; s.ex = dx[1]; s.pz = dz[0]; s.ez = dz[1];
+        pass2(s, te);
         s.summary = "d = " + d1 + " <= (double)" + rInt + "^2; mask bound B = " + s.range
             + (s.seenSet != null ? "; out-of-range path only " + s.seenSet + ".remove(" + s.seenKey + ")" : "; out-of-range path does nothing");
         return s;
+    }
+
+    /** The shape pass 2 needs: both coordinates are fields of one position object read through a direct field of the entry,
+     *  and the watcher set is a field of the entry called through an interface with a key that reads only the player. */
+    private static void pass2(Spec s, Val te) {
+        try {
+            if (s.ex.k != Val.K.FIELD || s.ez.k != Val.K.FIELD || !s.ex.args[0].same(s.ez.args[0]) || !s.ex.owner.equals(s.ez.owner))
+                throw new Fail("entity x and z are not two fields of one position object");
+            Val pos = s.ex.args[0];
+            boolean getter = pos.k == Val.K.CALL && pos.op == INVOKEVIRTUAL && pos.args.length == 1 && pos.desc.startsWith("()L");
+            if (!getter && !(pos.k == Val.K.FIELD && pos.type.startsWith("L"))) throw new Fail("the position is not read by a getter or a field: " + pos);
+            Val ent = pos.args[0];
+            if (ent.k != Val.K.FIELD || ent.args[0] != te || !ent.type.startsWith("L")) throw new Fail("the entity is not a field of the entry: " + ent);
+            if (s.seenSet == null) throw new Fail("no watcher set on the out-of-range path");
+            if (s.seenSet.k != Val.K.FIELD || s.seenSet.args[0] != te || !s.setItf) throw new Fail("the watcher set is not an interface-typed field of the entry: " + s.seenSet);
+            if (!s.seenKey.deps().equals(Collections.singleton(1))) throw new Fail("the watcher key reads more than the player: " + s.seenKey);
+            s.pos = pos; s.ent = ent;
+            s.fxOwner = s.ex.owner; s.fx = s.ex.name; s.fz = s.ez.name;
+            s.seenField = s.seenSet.name; s.seenFieldDesc = s.seenSet.desc;
+        } catch (Fail f) {
+            s.p2fail = f.getMessage();
+        }
     }
 
     private static boolean square(Val v) {
@@ -169,6 +197,21 @@ public final class TrackShape implements Opcodes {
             sn.visitMethodInsn(s.setItf ? INVOKEINTERFACE : INVOKEVIRTUAL, s.setOwner, "contains", "(Ljava/lang/Object;)Z", s.setItf);
         } else sn.visitInsn(ICONST_0);
         sn.visitInsn(IRETURN); sn.visitMaxs(0, 0); sn.visitEnd();
+        boolean p2 = s != null && s.p2fail == null;
+        method(w, "entity", "(Ljava/lang/Object;)Ljava/lang/Object;", p2 ? s.ent : null, t, p, true);
+        method(w, "seenSet", "(Ljava/lang/Object;)Ljava/lang/Object;", p2 ? s.seenSet : null, t, p, true);
+        method(w, "seenKey", "(Ljava/lang/Object;)Ljava/lang/Object;", p2 ? s.seenKey : null, t, p, false);
+        for (String[] vc : new String[][] {{"vx", p2 ? s.fx : null}, {"vz", p2 ? s.fz : null}}) {
+            MethodVisitor v = w.visitMethod(ACC_PUBLIC, vc[0], "(Ljava/lang/Object;)D", null, null);
+            v.visitCode();
+            if (vc[1] == null) {
+                v.visitTypeInsn(NEW, "java/lang/IllegalStateException"); v.visitInsn(DUP);
+                v.visitMethodInsn(INVOKESPECIAL, "java/lang/IllegalStateException", "<init>", "()V", false); v.visitInsn(ATHROW);
+            } else {
+                v.visitVarInsn(ALOAD, 1); v.visitTypeInsn(CHECKCAST, s.fxOwner); v.visitFieldInsn(GETFIELD, s.fxOwner, vc[1], "D"); v.visitInsn(DRETURN);
+            }
+            v.visitMaxs(0, 0); v.visitEnd();
+        }
         w.visitEnd();
         return w.toByteArray();
     }
@@ -182,7 +225,8 @@ public final class TrackShape implements Opcodes {
             mv.visitTypeInsn(NEW, "java/lang/IllegalStateException"); mv.visitInsn(DUP);
             mv.visitMethodInsn(INVOKESPECIAL, "java/lang/IllegalStateException", "<init>", "()V", false); mv.visitInsn(ATHROW);
         } else {
-            if (!ret.getDescriptor().equals(v.type)) throw new Fail(name + " is " + v.type + ", needs " + ret.getDescriptor());
+            boolean ref = ret.getSort() == Type.OBJECT && (v.type.startsWith("L") || v.type.startsWith("["));
+            if (!ret.getDescriptor().equals(v.type) && !ref) throw new Fail(name + " is " + v.type + ", needs " + ret.getDescriptor());
             boolean two = Type.getArgumentTypes(desc).length == 2;
             emit(mv, v, t, p, entryFirst ? 1 : 0, two ? 2 : 1);
             mv.visitInsn(ret.getOpcode(IRETURN));

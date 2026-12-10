@@ -43,7 +43,13 @@ public final class Track {
     /** Fault injection: shrink the bound to a quarter, a deliberately wrong mask the shadow must catch. */
     public static volatile boolean fault;
     /** Builds the accessors for a site once its tracker class is loaded; installed by the agent (mchyper.patch.TrackSweep). */
-    public interface Armer { TrackOps arm(Site s, Class<?> tracker, Object lookup, boolean forwardOnly) throws Exception; }
+    public interface Armer {
+        TrackOps arm(Site s, Class<?> tracker, Object lookup, boolean forwardOnly) throws Exception;
+        /** Arms pass 2 (TrackStore) for an armed site: watcher sets wrapped, position barrier in place. Returns what it hooked. */
+        String arm2(Site s, Object firstEntry, Object player) throws Exception;
+    }
+    /** Pass 2 wanted (option trackPass=2, the default): positions and watcher bits kept by TrackStore instead of gathered per sweep. */
+    public static volatile boolean pass2 = true;
     public static volatile Armer armer;
 
     public static final class Site {
@@ -60,6 +66,8 @@ public final class Track {
         /** The loop calls the update for too few of its entries for a whole-collection mask to pay (a conditional body, such as
          *  "entities in this chunk"): the site runs stock from then on. */
         volatile boolean sparse;
+        volatile boolean p2;                // pass 2 armed: sweeps read TrackStore, no gather
+        volatile String p2state = "not tried";
 
         Site(int id, String outer, String t, String u, String udesc) {
             this.id = id; this.outer = outer; this.t = t; this.u = u; this.udesc = udesc;
@@ -67,6 +75,10 @@ public final class Track {
         }
 
         public long skipped() { return skipped; }
+        public TrackOps ops() { return ops; }
+        public Class<?> tracker() { return tracker; }
+        public boolean pass2() { return p2; }
+        public String pass2State() { return p2state; }
         public long masks() { return masks; }
         public long checked() { return checked; }
         public String state() { return state + (detail != null ? ": " + detail : ""); }
@@ -110,6 +122,7 @@ public final class Track {
         if (shadowSweep && last == s && !s.shadow.disabled()) s.shadow.verified(); // the previous sampled sweep passed
         last = null;
         if (s.sparse || (s.tried && !s.masked)) return;
+        if (s.p2) { beginP2(s, coll, p); return; }
         if (s.masks == SPARSE_AFTER && s.pairs * SPARSE_RATIO < s.entries) {
             s.sparse = true;
             s.state = "stock";
@@ -130,12 +143,16 @@ public final class Track {
         if (filled > count) Arrays.fill(a, count, filled, null); // drop references a longer earlier sweep left
         filled = count;
         if (count < minEntries) { s.small++; return; }
-        if (!s.tried && !arm(s, a[0])) return;
+        if (!s.tried) {
+            if (!arm(s, a[0])) return;
+            if (pass2) { player0 = p; arm2(s, a[0]); player0 = null; }
+        }
         TrackOps ops = s.ops;
         Class<?> tc = s.tracker;
         try {
             Object own = ops.owner(a[0]);
             int range = ops.range(a[0], p);
+            if (s.masks == 0) ops.seen(a[0], p); // every accessor update() uses links here, inside this try, or the site goes stock
             if (range < 0) { s.fallbacks++; return; }
             buffers(count, k);
             for (int i = 0; i < count; i++) {
@@ -177,6 +194,11 @@ public final class Track {
     public static void update(Object te, Object p, int id) {
         Site s = cur;
         if (s != null && s.id == id && p == player && Thread.currentThread() == thread) {
+            if (n < 0) {
+                if (updateP2(s, te, p)) return;
+                forward(sites[id], te, p);
+                return;
+            }
             Object[] a = snap;
             int i = cursor;
             while (i < n && a[i] != te) i++; // entries stock skipped (its own branch for the player's entry) are passed over
@@ -218,6 +240,115 @@ public final class Track {
             ops = s.ops;
         }
         ops.update(te, p);
+    }
+
+    // ---- pass 2 ----
+    private static double px, pz, r2;
+    private static Object player0;
+    private static Object own, seenKey;
+    private static int row, rowsVersion;
+
+    private static void arm2(Site s, Object first) {
+        synchronized (s) {
+            try {
+                String d = armer.arm2(s, first, player0);
+                s.p2 = true;
+                s.p2state = "armed: " + d;
+                Log.info("entity tracking: " + s.outer + " pass 2 armed (" + d + ")");
+            } catch (Throwable e) {
+                s.p2state = "pass 1: " + (e.getMessage() != null ? e.getMessage() : String.valueOf(e));
+                Log.info("entity tracking: " + s.outer + " stays on pass 1: " + s.p2state);
+            }
+        }
+    }
+
+    private static void beginP2(Site s, Object coll, Object p) {
+        if (s.shadow.disabled()) { TrackStore.on = false; return; }
+        if (!TrackStore.on) {
+            s.p2 = false;
+            s.p2state = "pass 1: the store stopped: " + TrackStore.stopped;
+            Log.info("entity tracking: " + s.outer + " back to pass 1: " + s.p2state);
+            return;
+        }
+        int count = coll instanceof Collection ? ((Collection<?>) coll).size() : Integer.MAX_VALUE;
+        if (count < minEntries) { s.small++; return; }
+        TrackOps ops = s.ops;
+        long t0 = System.nanoTime();
+        try {
+            TrackStore.sweepStart();
+            px = ops.px(p);
+            pz = ops.pz(p);
+            seenKey = ops.seenKey(p);
+            row = TrackStore.row(seenKey);
+            rowsVersion = TrackStore.rowsVersion;
+        } catch (RuntimeException e) {
+            s.fallbacks++;
+            return;
+        }
+        s.gatherNs += System.nanoTime() - t0;
+        own = null;
+        n = -1;
+        player = p;
+        thread = Thread.currentThread();
+        shadowSweep = s.shadow.sample();
+        s.masks++;
+        if (count != Integer.MAX_VALUE) s.entries += count;
+        cur = s;
+        last = s;
+    }
+
+    /** One pair of a pass-2 sweep; false = run this pair stock. */
+    private static boolean updateP2(Site s, Object te, Object p) {
+        if (te == null || te.getClass() != s.tracker) { s.fallbacks++; return false; }
+        TrackOps ops = s.ops;
+        Object o = ops.owner(te);
+        if (o != own) {
+            if (own != null) return false;
+            int rr = ops.range(te, p);
+            if (rr < 0) { cur = null; s.fallbacks++; return false; }
+            own = o;
+            double r = fault ? (double) (rr >> 2) : (double) rr;
+            r2 = r * r;
+        }
+        s.pairs++;
+        int sl = TrackStore.teMap.get(te);
+        if (sl < 0) {
+            TrackStore.bind(te);
+            s.called++;
+            ops.update(te, p);
+            return true;
+        }
+        TrackStore.visit[sl] = TrackStore.epoch;
+        int f = TrackStore.flags[sl];
+        if ((f & TrackStore.STOCK) != 0) { s.called++; ops.update(te, p); return true; }
+        if (row < 0 && rowsVersion != TrackStore.rowsVersion) { row = TrackStore.row(seenKey); rowsVersion = TrackStore.rowsVersion; }
+        boolean seen = (f & TrackStore.NOSEEN) != 0 ? ops.seen(te, p) : TrackStore.seenBit(row, sl);
+        double dx = px - TrackStore.xs[sl], dz = pz - TrackStore.zs[sl];
+        if (dx * dx + dz * dz <= r2 || seen) {
+            if (shadowSweep && seen != ops.seen(te, p)) p2mismatch(s, "the watcher bit of an entry disagrees with its watcher set");
+            s.called++;
+            ops.update(te, p);
+            return true;
+        }
+        if (!shadowSweep) { s.skipped++; return true; }
+        // sampled sweep: the store must match live state, and stock must leave the skipped pair untouched
+        if (Double.doubleToRawLongBits(TrackStore.xs[sl]) != Double.doubleToRawLongBits(ops.ex(te))
+            || Double.doubleToRawLongBits(TrackStore.zs[sl]) != Double.doubleToRawLongBits(ops.ez(te))) {
+            p2mismatch(s, "the stored position of a skipped entry is stale (a position write the barrier did not see)");
+            ops.update(te, p);
+            return true;
+        }
+        if (ops.seen(te, p)) { p2mismatch(s, "a skipped entry's watcher bit is clear but the player is in its watcher set"); ops.update(te, p); return true; }
+        ops.update(te, p);
+        s.checked++;
+        if (ops.seen(te, p)) p2mismatch(s, "a skipped pair was added by stock");
+        return true;
+    }
+
+    private static void p2mismatch(Site s, String why) {
+        s.shadow.mismatch(why);
+        cur = null;
+        TrackStore.stop("shadow mismatch: " + why);
     }
 
     private static boolean arm(Site s, Object first) {
@@ -288,8 +419,9 @@ public final class Track {
             out.add(Json.map("sweep", s.outer, "tracker", s.t.replace('/', '.') + "." + s.u + s.udesc, "state", s.shadow.disabled() ? "disabled by shadow" : s.state,
                 "detail", s.detail, "sweeps", s.sweeps, "maskedSweeps", s.masks, "smallSweeps", s.small, "fallbackSweeps", s.fallbacks,
                 "pairs", s.pairs, "skippedPairs", s.skipped, "stockPairs", s.called, "shadowCheckedPairs", s.checked,
-                "gatherNanos", s.gatherNs, "kernelNanos", s.kernelNs));
+                "gatherNanos", s.gatherNs, "kernelNanos", s.kernelNs, "pass2", s.p2state));
         }
+        if (TrackStore.ops != null) out.add(Json.map("store", TrackStore.report()));
         return out;
     }
 }

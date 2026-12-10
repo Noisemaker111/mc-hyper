@@ -1,6 +1,6 @@
 // Builds and tests the MC Hyper Java agent: `bun agent/build.ts [build|test]` → build/mc-hyper.jar (Java 8 bytecode, ASM shaded to mchyper.shaded.asm).
 import { $ } from "bun";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
@@ -80,6 +80,14 @@ async function test(jar: string) {
   const tests = join(out, "agent-test-classes");
   fresh(tests);
   await $`${join(jdk(17), "bin", "javac")} --release 8 -Xlint:-options -encoding UTF-8 -nowarn -d ${tests} -cp ${jar}:${join(out, "agent-classes")} ${javaFiles(join(agent, "src", "test", "java"))}`;
+  // The tracking worlds are Java 17 class files, as the game's are: their entries are nestmates of the sweep class, so the
+  // accessors (hidden nestmates) read private fields as they do in the game. Only Java 15+ runs load them (by name).
+  const fixture = join(agent, "src", "test", "java", "mchyper", "test", "fixture");
+  await $`${join(jdk(17), "bin", "javac")} --release 17 -encoding UTF-8 -nowarn -d ${tests} -cp ${tests}:${jar} ${join(fixture, "TrackWorld.java")} ${join(fixture, "TrackDecoy.java")}`;
+  // A test agent (mchyper.test.TestAgent) hands Instrumentation to tracking pass 2, which retransforms the fixture entity class.
+  const testAgent = join(out, "test-agent.jar");
+  writeFileSync(join(out, "test-agent.mf"), "Premain-Class: mchyper.test.TestAgent\nCan-Retransform-Classes: true\n");
+  await $`${join(jdk(17), "bin", "jar")} cfm ${testAgent} ${join(out, "test-agent.mf")} -C ${tests} mchyper/test/TestAgent.class`;
   // Every JVM runs the suite on the JDK-zlib reference backend, and on libmchyper.so when it is built (cargo build --release -p mchyper).
   const lib = join(root, "target", "release", "libmchyper.so");
   const backends = existsSync(lib) ? [[], [`-Dmchyper.native=${lib}`]] : [[]];
@@ -87,7 +95,7 @@ async function test(jar: string) {
   let failed = 0;
   for (const f of [8, 17, 21, 25]) {
     for (const extra of backends) {
-      const r = await $`${join(jdk(f), "bin", "java")} ${extra} -cp ${tests}:${jar} mchyper.test.TestMain ${tests}`.nothrow();
+      const r = await $`${join(jdk(f), "bin", "java")} ${extra} -javaagent:${testAgent} -cp ${tests}:${jar} mchyper.test.TestMain ${tests}`.nothrow();
       if (r.exitCode !== 0) failed++;
     }
   }

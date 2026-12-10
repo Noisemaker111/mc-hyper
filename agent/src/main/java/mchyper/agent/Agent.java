@@ -20,12 +20,13 @@ import mchyper.patch.ZipSwap;
 public final class Agent {
     public static final String VERSION = "0.1.0";
 
-    /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate+inflate+track,shadow=all|WARMUP/EVERY,rules=FILE,track=on|off,trackMin=N */
+    /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate+inflate+track,shadow=all|WARMUP/EVERY,rules=FILE,track=on|off,trackMin=N,trackPass=1|2 (fault also takes trackpos) */
     static String mode = "patch", backend = "native", nativePath, fault, rulesFile;
     static File out = new File("mc-hyper");
     static long warmup = 1000, every = 64;
     static boolean track = true;
     static int trackMin = -1;
+    static int trackPass = 2;
     /** Track (a hidden bridge class, defined only in patch mode) is configured; never touch it otherwise. */
     static volatile boolean tracking;
     /** Why entity tracking is or is not patched this run; null until decided. */
@@ -56,6 +57,7 @@ public final class Agent {
             else if (k.equals("deflateMin")) Bridge.minDeflate = Integer.parseInt(v);
             else if (k.equals("track")) track = !v.equals("off");
             else if (k.equals("trackMin")) trackMin = Integer.parseInt(v);
+            else if (k.equals("trackPass")) trackPass = Integer.parseInt(v);
             else if (k.equals("shadow")) {
                 if (v.equals("all")) { warmup = Long.MAX_VALUE; every = 1; }
                 else { String[] p = v.split("/"); warmup = Long.parseLong(p[0]); if (p.length > 1) every = Long.parseLong(p[1]); }
@@ -80,8 +82,12 @@ public final class Agent {
                 Track.armer = TrackSweep.ARMER;
                 Track.fault = fault != null && fault.contains("track");
                 if (trackMin >= 0) Track.minEntries = trackMin;
+                Track.pass2 = trackPass >= 2;
+                if (Track.pass2) mchyper.patch.TrackPass2.inst = inst;
+                mchyper.bridge.TrackStore.faultPos(fault != null && fault.contains("trackpos"));
                 tracking = true;
-                trackStatus = "on: native trackXZ range mask" + (Track.fault ? "; FAULT INJECTION track (bound shrunk to a quarter)" : "");
+                trackStatus = "on: native trackXZ range mask" + (Track.pass2 ? ", pass 2 (persistent positions and watcher bits) where proved" : ", pass 1 only")
+                    + (Track.fault ? "; FAULT INJECTION track (bound shrunk to a quarter)" : "") + (fault != null && fault.contains("trackpos") ? "; FAULT INJECTION trackpos (barrier drops writes)" : "");
             }
             Log.info("entity tracking: " + trackStatus);
         }
@@ -153,10 +159,13 @@ public final class Agent {
             || name.startsWith("com/sun/") || name.startsWith("mchyper/")) return null;
         try {
             boolean patching = mode.equals("patch");
-            if (patching && TrackSweep.wanted(name)) TrackSweep.capture(loader, name, bytes);
+            byte[] result = null;
+            if (patching && TrackSweep.wanted(name)) {
+                TrackSweep.capture(loader, name, bytes);
+                if (tracking && reads.ensure() && visible(loader)) result = mchyper.patch.TrackPass2.wrapSeen(loader, name, bytes);
+            }
             List<Discovery.Match> matches = discovery.observe(bytes, loaderName(loader));
             if (!patching) return null;
-            byte[] result = null;
             for (Discovery.Match m : matches) {
                 if (!"zip-swap".equals(m.rule.patch)) continue;
                 String cls = name.replace('/', '.');

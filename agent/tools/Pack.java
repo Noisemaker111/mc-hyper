@@ -10,7 +10,7 @@ import org.objectweb.asm.commons.*;
 public final class Pack {
     static final String FROM = "org/objectweb/asm/", TO = "mchyper/shaded/asm/";
     static final Set<String> HIDDEN = new HashSet<>(Arrays.asList("mchyper/bridge/HyperDeflater.class", "mchyper/bridge/HyperInflater.class",
-        "mchyper/bridge/TrackOps.class", "mchyper/bridge/Track.class"));
+        "mchyper/bridge/TrackOps.class", "mchyper/bridge/TrackStore.class", "mchyper/bridge/Track.class"));
 
     public static void main(String[] a) throws Exception {
         Path jar = Paths.get(a[0]), classes = Paths.get(a[1]), resources = Paths.get(a[2]);
@@ -24,7 +24,7 @@ public final class Pack {
         at.putValue("Agent-Class", "mchyper.agent.Boot");
         at.putValue("Main-Class", "mchyper.agent.Cli");
         at.putValue("Can-Redefine-Classes", "false");
-        at.putValue("Can-Retransform-Classes", "false");
+        at.putValue("Can-Retransform-Classes", "true"); // tracking pass 2 puts a write barrier on an already-loaded entity class
         at.putValue("Implementation-Title", "mc-hyper");
         TreeMap<String, byte[]> entries = new TreeMap<>();
         try (Stream<Path> s = Files.walk(classes)) {

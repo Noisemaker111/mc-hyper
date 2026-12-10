@@ -81,6 +81,7 @@ public final class TrackSweep implements Opcodes {
         MethodInsnNode iterator, call;
         int param;
         public String tracker, update, desc, summary;
+        TrackShape.Spec spec;
         String owner;
         public String where() { return owner.replace('/', '.') + "." + method.name + " over " + tracker.replace('/', '.') + "." + update; }
     }
@@ -130,6 +131,7 @@ public final class TrackSweep implements Opcodes {
                 l.owner = cn.name;
                 if (v instanceof TrackShape.Spec) {
                     l.summary = ((TrackShape.Spec) v).summary;
+                    l.spec = (TrackShape.Spec) v;
                     f.loops.add(l);
                 } else if (!((String) v).isEmpty()) f.rejected.add(cn.name.replace('/', '.') + "." + m.name + " over " + v);
             }
@@ -233,6 +235,7 @@ public final class TrackSweep implements Opcodes {
         for (Loop l : f.loops) {
             int site = Track.register(outer + "." + l.method.name, l.tracker, l.update, l.desc, l.summary);
             wanted.add(l.tracker);
+            TrackPass2.specs.put(l.tracker, l.spec);
             InsnList pre = new InsnList();
             pre.add(new InsnNode(DUP));
             pre.add(new VarInsnNode(ALOAD, l.param));
@@ -263,6 +266,8 @@ public final class TrackSweep implements Opcodes {
     }
 
     public static final Track.Armer ARMER = new Track.Armer() {
+        @Override public String arm2(Track.Site s, Object first, Object player) throws Exception { return TrackSweep.arm2(s, first, player); }
+
         @Override public TrackOps arm(Track.Site s, Class<?> tracker, Object lookup, boolean forwardOnly) throws Exception {
             TrackShape.Spec spec = null;
             if (!forwardOnly) {
@@ -270,6 +275,7 @@ public final class TrackSweep implements Opcodes {
                 if (b == null) throw new Exception(s.t + " was defined before its sweep was patched, so its final bytes were not seen");
                 spec = TrackShape.analyze(classes(tracker.getClassLoader()), s.t, s.u, s.udesc);
                 Track.detail(s, spec.summary);
+                armed.put(s.id, spec);
             }
             if (!(lookup instanceof java.lang.invoke.MethodHandles.Lookup)) throw new Exception("no lookup from the sweep class");
             java.lang.invoke.MethodHandles.Lookup in = (java.lang.invoke.MethodHandles.Lookup) lookup;
@@ -284,6 +290,46 @@ public final class TrackSweep implements Opcodes {
             }
         }
     };
+
+    static final Map<Integer, TrackShape.Spec> armed = new ConcurrentHashMap<Integer, TrackShape.Spec>();
+    private static Track.Site storeSite;
+
+    /** Test hook: forget which site owns the store, and clear the store. */
+    public static synchronized void testResetStore() {
+        storeSite = null;
+        mchyper.bridge.TrackStore.testReset();
+    }
+
+    static String arm2(Track.Site s, Object first, Object player) throws Exception {
+        TrackShape.Spec spec = armed.get(s.id);
+        if (spec == null) throw new Exception("not armed");
+        if (spec.p2fail != null) throw new Exception(spec.p2fail);
+        if (TrackPass2.inst == null) throw new Exception("no Instrumentation");
+        TrackShape.Spec loadSpec = TrackPass2.specs.get(s.t);
+        if (loadSpec != null && loadSpec.p2fail != null) throw new Exception(loadSpec.p2fail);
+        if (!TrackPass2.wrappedIn(s.tracker().getClassLoader(), s.t)) throw new Exception("the tracker's watcher sets are not wrapped (" + s.t + " was not seen loading after its sweep)");
+        synchronized (TrackSweep.class) {
+            if (storeSite != null) {
+                if (storeSite.tracker() != s.tracker()) throw new Exception("pass 2 already serves another tracker class");
+                return "shares the store of " + storeSite.outer;
+            }
+            // every accessor the store, the barrier and update() use links and runs here, before anything depends on it
+            mchyper.bridge.TrackOps ops = s.ops();
+            Object ent = ops.entity(first);
+            if (ent == null) throw new Exception("first entry has no entity");
+            ops.seenSet(first);
+            ops.seenKey(player);
+            ops.seen(first, player);
+            Object pos = spec.pos.k == Sym.Val.K.CALL ? ent.getClass().getMethod(spec.pos.name).invoke(ent) : null;
+            if (pos != null && (Double.doubleToRawLongBits(ops.vx(pos)) != Double.doubleToRawLongBits(ops.ex(first))
+                || Double.doubleToRawLongBits(ops.vz(pos)) != Double.doubleToRawLongBits(ops.ez(first))))
+                throw new Exception("the position accessors disagree on the first entry");
+            String[] b = TrackPass2.barrier(spec, ent.getClass());
+            mchyper.bridge.TrackStore.start(s.ops(), Thread.currentThread(), b[0], b[1]);
+            storeSite = s;
+            return "barrier on " + b[2] + (b[1] != null ? " (getter " + b[1] + ")" : "") + "; watcher sets wrapped";
+        }
+    }
 
     /** Defines bytes as a hidden class in the nest of the lookup class (whose own Lookup, passed by the patched code, has full privilege). */
     static Object defineHidden(java.lang.invoke.MethodHandles.Lookup in, byte[] bytes) throws Throwable {
