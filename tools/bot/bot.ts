@@ -96,8 +96,11 @@ export class Bot {
         this.send("set_protocol", new Writer().varInt(this.table.protocol).str(host).u16(this.o.port).varInt(2), "handshaking");
         this.state = "login";
         const w = new Writer().str(this.o.name);
-        if (this.o.version.startsWith("1.20.1") || this.o.version === "1.20") w.bool(true).push(offlineUuid(this.o.name));
-        else w.push(offlineUuid(this.o.name));
+        // by protocol number: <=758 (1.18.2) name only; 761-763 (1.19.3-1.20.1) has-uuid flag + uuid; 764+ uuid
+        const pv = this.table.protocol as number;
+        if (pv >= 764) w.push(offlineUuid(this.o.name));
+        else if (pv >= 761) w.bool(true).push(offlineUuid(this.o.name));
+        else if (pv > 758) throw new Error(`login_start for protocol ${pv} (1.19-1.19.2 signature data) is not implemented`);
         this.send("login_start", w);
         resolve();
       });
@@ -126,7 +129,11 @@ export class Bot {
 
   private clientInfo(state: State) {
     // locale, view distance, chat mode, chat colors, skin parts, main hand, text filtering, server listing
-    this.send("settings", new Writer().str("en_us").u8(this.o.viewDistance).varInt(0).bool(true).u8(0x7f).varInt(1).bool(false).bool(true), state);
+    const w = new Writer().str("en_us").u8(this.o.viewDistance).varInt(0).bool(true).u8(0x7f).varInt(1);
+    const pv = this.table.protocol as number;
+    if (pv >= 755) w.bool(false); // text filtering (1.17+)
+    if (pv >= 757) w.bool(true); // server listing (1.18+)
+    this.send("settings", w, state);
   }
 
   private handle(id: number, r: Reader) {
@@ -218,7 +225,7 @@ export class Bot {
       }
       case "chunk_batch_finished": this.send("chunk_batch_received", new Writer().f32(this.o.chunksPerTick)); break;
       case "tab_complete": {
-        const tx = r.varInt();
+        const tx = this.table.protocol < 393 ? this.rttPending.keys().next().value ?? -1 : r.varInt(); // pre-1.13: no id, answers in order
         const t0 = this.rttPending.get(tx);
         if (t0 !== undefined) { this.stats.rttMs.push(performance.now() - t0); this.rttPending.delete(tx); }
         break;
@@ -265,7 +272,8 @@ export class Bot {
     const tx = this.rttSeq++;
     this.rttPending.set(tx, performance.now());
     if (this.rttPending.size > 50) this.rttPending.delete(this.rttPending.keys().next().value!);
-    this.send("tab_complete", new Writer().varInt(tx).str("/he"));
+    if (this.table.protocol < 393) this.send("tab_complete", new Writer().str("/he").bool(false).bool(false)); // text, assumeCommand, hasPosition
+    else this.send("tab_complete", new Writer().varInt(tx).str("/he"));
   }
 
   snapshot(): BotStats {

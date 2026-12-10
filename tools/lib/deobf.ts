@@ -10,8 +10,8 @@ export class Deobf {
   meth = new Map<string, string>(); // "obfCls.obfName(obfDesc)" -> named method; also "obfCls.obfName" when unique
   srg = new Map<string, string>(); // "m_8793_" -> named
 
-  constructor(proguardPath: string, tsrgPath?: string) {
-    const lines = readFileSync(proguardPath, "utf8").split("\n");
+  constructor(proguardPath: string | undefined, tsrgPath?: string) {
+    const lines = proguardPath ? readFileSync(proguardPath, "utf8").split("\n") : []; // no mappings (< 1.14.4): names stay obfuscated
     const pending: [string, string, string, string][] = []; // obfCls, ret, name(args), obf
     let curObf = "";
     for (const l of lines) {

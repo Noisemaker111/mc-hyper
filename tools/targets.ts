@@ -20,6 +20,8 @@ export interface Scenario {
   id: string;
   bots: number;
   entitiesPerGroup: number; // summoned (persistent) on top of whatever the world spawns naturally
+  farm?: { pens: number; perPen: number; penSize: number; y: number }; // per base: walled pens on a sky platform, crammed
+  gamerules?: Record<string, string | number | boolean>;
   groups: { cx: number; cz: number }[];
   radii: number[];
   flyY: number;
@@ -36,6 +38,9 @@ export const SCENARIOS: Record<string, Scenario> = {
   idle: { id: "idle", bots: 0, entitiesPerGroup: 0, groups: GROUPS, radii: RADII, flyY: 150, speed: 0.5, warmupS: 30, measureS: 60 },
   load: { id: "load", bots: 20, entitiesPerGroup: 0, groups: GROUPS, radii: RADII, flyY: 150, speed: 0.5, warmupS: 30, measureS: 90 },
   heavy: { id: "heavy", bots: 80, entitiesPerGroup: 1300, groups: GROUPS, radii: RADII, flyY: 150, speed: 0.5, warmupS: 45, measureS: 120 },
+  // Track 2's question: do getEntities / push dominate when mobs are crammed? 4 bases x 8 pens (3x3) x 150 animals on a
+  // sky platform at y=200, 20 bots drifting slowly above them. maxEntityCramming 0 keeps pens full (a common farm-server setting).
+  farm: { id: "farm", bots: 20, entitiesPerGroup: 0, farm: { pens: 8, perPen: 150, penSize: 3, y: 200 }, gamerules: { maxEntityCramming: 0 }, groups: GROUPS, radii: RADII, flyY: 215, speed: 0.1, warmupS: 45, measureS: 90 },
 };
 
 /** The summoned mix per group (vanilla ids every version 1.14+ has): passive herds, persistent hostiles, villagers. */

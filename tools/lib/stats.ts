@@ -38,3 +38,21 @@ export function boxCpu() {
   return { busy: total - idle, total };
 }
 export const loadavg = () => Number(readFileSync("/proc/loadavg", "utf8").split(" ")[0]);
+
+/** Read/write syscalls and CPU ticks per thread group (comm with digits folded) of a process, from /proc (no ptrace). */
+export function threadIo(pid: number): Map<string, { syscr: number; syscw: number; rchar: number; wchar: number }> {
+  const out = new Map<string, { syscr: number; syscw: number; rchar: number; wchar: number }>();
+  const { readdirSync } = require("node:fs");
+  let tids: string[] = [];
+  try { tids = readdirSync(`/proc/${pid}/task`); } catch { return out; }
+  for (const tid of tids) {
+    try {
+      const comm = readFileSync(`/proc/${pid}/task/${tid}/comm`, "utf8").trim().replace(/\d+/g, "#");
+      const io = Object.fromEntries(readFileSync(`/proc/${pid}/task/${tid}/io`, "utf8").trim().split("\n").map((l) => { const [k, v] = l.split(": "); return [k, Number(v)]; }));
+      const g = out.get(comm) ?? { syscr: 0, syscw: 0, rchar: 0, wchar: 0 };
+      g.syscr += io.syscr; g.syscw += io.syscw; g.rchar += io.rchar; g.wchar += io.wchar;
+      out.set(comm, g);
+    } catch {}
+  }
+  return out;
+}

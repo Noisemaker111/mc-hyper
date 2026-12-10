@@ -34,7 +34,7 @@ const ENTITY_SUB: [string, RegExp][] = [
 ];
 const GAME = /^(net\.minecraft|com\.mojang|net\.minecraftforge|cpw|org\.spongepowered|java|jdk|sun|io\.netty|it\.unimi|com\.google|org\.apache|org\.slf4j|org\.objectweb|net\.neoforged|net\.fabricmc|org\.joml)\b/;
 
-export function summariseProfile(file: string, mappings: string, tsrg: string | undefined, ticks: number, intervalMs: number) {
+export function summariseProfile(file: string, mappings: string | undefined, tsrg: string | undefined, ticks: number, intervalMs: number) {
   const d = new Deobf(mappings, tsrg);
   const stageSamples = new Map<string, number>(), subSamples = new Map<string, number>(), threadSamples = new Map<string, number>();
   const selfMain = new Map<string, number>(), pkgMain = new Map<string, number>();

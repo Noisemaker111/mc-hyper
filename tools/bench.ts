@@ -12,8 +12,9 @@ import { TARGETS, SCENARIOS, type Target, type Scenario } from "./targets.ts";
 import { ROOT, CACHE, asyncProfiler } from "./lib/fetch.ts";
 import { runCleanups, stopScope, onCleanup } from "./lib/server.ts";
 import { prepareServer, cgroupOf, waitForQuietBox as waitForQuietBoxIn, startServer as startServerIn, type Prepared } from "./lib/launch.ts";
-import { summary, cgroupCpuUs, cgroupMemBytes, boxCpu, loadavg, mean, stdev } from "./lib/stats.ts";
-import { VIEW, layoutKey, baseArea, forceloadCmds, waitLoaded, writeDatapack, copyWorld, templateDir, hasTemplate } from "./lib/world.ts";
+import { threadIo, summary, cgroupCpuUs, cgroupMemBytes, boxCpu, loadavg, mean, stdev } from "./lib/stats.ts";
+import { readNbtFile } from "./lib/nbt.ts";
+import { CAPTURE_TICKS, VIEW, layoutKey, baseArea, forceloadCmds, waitLoaded, writeDatapack, copyWorld, templateDir, hasTemplate } from "./lib/world.ts";
 import { summariseProfile } from "./lib/profile.ts";
 
 const RESULTS = join(ROOT, "results");
@@ -35,6 +36,7 @@ const { values: a, positionals } = parseArgs({
     "b-name": { type: "string", default: "hyper" },
     repeat: { type: "string", default: "1" },
     profile: { type: "boolean", default: false },
+    capture: { type: "boolean", default: false },
     tag: { type: "string", default: "" },
     vs: { type: "string" },
     "server-cpus": { type: "string", default: "4" },
@@ -136,6 +138,7 @@ async function runOnce(o: RunOpts) {
   const bootMs = Date.now() - startedAt;
   const rcon = server.rcon!;
   let swarm: ReturnType<typeof swarmWithStdin> | null = null;
+  let captureFrom = "";
   const result: any = { meta: null, windows: [], summary: null };
   try {
     let spawnedOk = 0;
@@ -147,7 +150,8 @@ async function runOnce(o: RunOpts) {
       if (spawnedOk === 0) throw new Error("no bot could join");
       await placeBots(rcon, msg);
     }
-    if (s.entitiesPerGroup > 0) {
+    for (const [k, v] of Object.entries(s.gamerules ?? {})) await rcon.cmd(`gamerule ${k} ${v}`);
+    if (s.entitiesPerGroup > 0 || s.farm) {
       for (const g of s.groups) {
         const area = { x0: (g.cx - 96) >> 4, z0: (g.cz - 96) >> 4, x1: (g.cx + 96) >> 4, z1: (g.cz + 96) >> 4 };
         for (const c of forceloadCmds(area, "add")) await rcon.cmd(c);
@@ -167,6 +171,7 @@ async function runOnce(o: RunOpts) {
     const cgServer = await cgroupOf(server.unit), cgBots = swarm ? await cgroupOf(swarm.unit) : "";
     const c0 = { srv: cgroupCpuUs(cgServer), bots: cgBots ? cgroupCpuUs(cgBots) : 0, box: boxCpu(), wall: performance.now() };
     const t0 = Date.now();
+    const io0 = threadIo(server.pid);
     let profFile = "";
     let prof: Promise<any> | null = null;
     if (o.profile) {
@@ -189,7 +194,14 @@ async function runOnce(o: RunOpts) {
       prev = c;
     }
     const t1 = Date.now();
+    const io1 = threadIo(server.pid);
     if (prof) await prof;
+    if (a.capture) {
+      await rcon.cmd("function mchyper:cap_start");
+      for (let i = 0; i < 600 && !/passed/.test(await rcon.cmd(`execute if data storage mchyper:cap t${CAPTURE_TICKS - 1}`)); i++) await Bun.sleep(100);
+      await rcon.cmd("save-all flush");
+      captureFrom = join(dir, "world", "data", "command_storage_mchyper.dat");
+    }
     const entEnd = Number((await rcon.cmd("execute if entity @e")).match(/(\d+)/)?.[1] ?? NaN);
     const players = (await rcon.cmd("list")).match(/There are (\d+)/)?.[1];
 
@@ -219,11 +231,19 @@ async function runOnce(o: RunOpts) {
       };
     }
     const tps = ticksMs.length / winS;
+    // syscalls per second by thread group (read-like + write-like, /proc/<pid>/task/*/io); epoll_wait is not counted
+    const syscalls: Record<string, { readPerS: number; writePerS: number; readKBs: number; writeKBs: number }> = {};
+    for (const [k, v] of io1) {
+      const u = io0.get(k);
+      if (!u) continue;
+      const r = (v.syscr - u.syscr) / winS, w = (v.syscw - u.syscw) / winS;
+      if (r + w >= 1) syscalls[k] = { readPerS: Math.round(r), writePerS: Math.round(w), readKBs: +((v.rchar - u.rchar) / 1024 / winS).toFixed(1), writeKBs: +((v.wchar - u.wchar) / 1024 / winS).toFixed(1) };
+    }
     const git = (await $`git -C ${ROOT} rev-parse --short HEAD`.quiet().nothrow().text()).trim();
     result.meta = {
       type: "run", id, target: t.id, mc: t.mc, loader: t.loader, scenario: s.id, variant: v.name, agent: v.agent ? basename(v.agent) : null, jvmArgs: v.jvmArgs,
       tag: o.tag, group: o.group ?? null, rep: o.rep ?? null, profiled: o.profile, git, startedAt: new Date(startedAt).toISOString(), bootMs,
-      bots: s.bots, botsJoined: spawnedOk, summonedEntities: s.entitiesPerGroup * s.groups.length, warmupS: s.warmupS, measureS: winS,
+      bots: s.bots, botsJoined: spawnedOk, summonedEntities: (s.entitiesPerGroup + (s.farm ? s.farm.pens * s.farm.perPen : 0)) * s.groups.length, gamerules: s.gamerules ?? {}, warmupS: s.warmupS, measureS: winS,
       java: t.java, heapMb: t.heapMb, serverCpus: Number(a["server-cpus"]), botCpus: Number(a["bot-cpus"]), mods: prep.mods.length,
       host: { cpu: "Xeon E3-1270 v6 4c/8t", kernel: (await $`uname -r`.text()).trim() },
     };
@@ -243,6 +263,7 @@ async function runOnce(o: RunOpts) {
       serverRssMb: Math.max(...windows.map((w) => w.serverRssMb)),
       entities: { start: entStart, end: entEnd }, players: Number(players ?? NaN),
       bots,
+      syscalls,
     };
     if (o.profile && existsSync(profFile)) {
       result.profile = { type: "profile", ...summariseProfile(profFile, prep.mappings, prep.tsrg, ticksMs.length, 1) };
@@ -252,6 +273,16 @@ async function runOnce(o: RunOpts) {
   } finally {
     if (swarm) await swarm.stop();
     await server.stop();
+  }
+  if (captureFrom) {
+    // ranges: EntityType clientTrackingRange (chunks) of vanilla 1.20/1.21, x16, capped by view distance (ChunkMap.TrackedEntity)
+    const st: any = readNbtFile(captureFrom);
+    const c = st.data.contents.cap;
+    const ticks = Array.from({ length: CAPTURE_TICKS }, (_, i) => Object.fromEntries(Object.entries<any>(c[`t${i}`] ?? {}).map(([k, v]) => [k, v.map((p: number[]) => [...p])])));
+    const out = join(ROOT, ".runs", "capture", `${id}.json`);
+    mkdirSync(join(ROOT, ".runs", "capture"), { recursive: true });
+    writeFileSync(out, JSON.stringify({ run: id, target: t.id, viewDistance: VIEW, trackingRangeChunks: { player: 32, item: 6, experience_orb: 6, arrow: 4, villager: 10, cow: 10, sheep: 10, pig: 10, chicken: 10, horse: 10, donkey: 10, llama: 10, goat: 10, rabbit: 8, fox: 8, wolf: 10, parrot: 8, turtle: 10, frog: 10, axolotl: 10, dolphin: 5, squid: 5, glow_squid: 10, cod: 4, salmon: 4, tropical_fish: 4, bat: 5, default_monster: 8 }, ticks }));
+    log(`captured ${CAPTURE_TICKS} ticks of positions -> ${out}`);
   }
   mkdirSync(RESULTS, { recursive: true });
   const outFile = join(RESULTS, `${id}.jsonl`);

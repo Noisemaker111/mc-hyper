@@ -51,12 +51,13 @@ export async function mojangVersion(mc: string) {
 export async function vanilla(mc: string) {
   const dir = join(CACHE, "vanilla", mc);
   const jar = join(dir, "server.jar"), map = join(dir, "server_mappings.txt");
-  if (existsSync(jar) && existsSync(map)) return { jar, mappings: map, javaMajor: await javaMajorFor(mc) };
+  // Mojang publishes mappings from 1.14.4 on; older versions profile with obfuscated names
+  if (existsSync(jar) && existsSync(join(dir, "java.txt"))) return { jar, mappings: existsSync(map) ? map : undefined, javaMajor: await javaMajorFor(mc) };
   const v = await mojangVersion(mc);
   await download(v.downloads.server.url, jar, v.downloads.server.sha1);
-  await download(v.downloads.server_mappings.url, map, v.downloads.server_mappings.sha1);
-  await Bun.write(join(dir, "java.txt"), String(v.javaVersion?.majorVersion ?? 21));
-  return { jar, mappings: map, javaMajor: v.javaVersion?.majorVersion ?? 21 };
+  if (v.downloads.server_mappings) await download(v.downloads.server_mappings.url, map, v.downloads.server_mappings.sha1);
+  await Bun.write(join(dir, "java.txt"), String(v.javaVersion?.majorVersion ?? 8));
+  return { jar, mappings: existsSync(map) ? map : undefined, javaMajor: v.javaVersion?.majorVersion ?? 8 };
 }
 
 async function javaMajorFor(mc: string) {
