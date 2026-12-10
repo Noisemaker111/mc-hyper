@@ -1,4 +1,4 @@
-// Parity oracle: does a server behave exactly like stock? A deterministic physics course (superflat, frozen randomness,
+// Parity oracle: does a server behave exactly like stock? A deterministic physics course (its own sealed box, frozen randomness,
 // every entity summoned in one tick, full entity NBT captured at fixed tick offsets by scheduled functions) is run twice
 // and compared bit for bit: entity state at each snapshot plus every block of the course after it settles.
 //   bun tools/oracle.ts run --target T [--agent J] [--jvm-arg X]... [--name N]        -> .runs/oracle/<id>/snap.json
@@ -17,15 +17,27 @@ import { readNbtFile, readRegion, sectionBlocks } from "./lib/nbt.ts";
 const log = (m: string) => console.error(`[oracle ${new Date().toLocaleTimeString("en-US", { hour12: false })}] ${m}`);
 const OUT = join(ROOT, ".runs", "oracle");
 const SNAPS = [1, 5, 20, 60, 120, 200];
-const Y0 = -60; // first air layer above the default superflat (grass at -61)
+const Y0 = -60; // first air layer above the course floor (y -61), inside the sealed box courseBuild makes
 
 // ---------------- the course ----------------
 // Lanes run +X on slippery floors into walls; a gap lane tests fit (0.6-wide passes a 1-wide hole, 0.9 does not);
 // a drop field lands bodies and falling blocks on partial shapes; a crowd field pushes boxes against each other.
+/** `fill` split along z so no command exceeds the game's 32,768-block limit. */
+function fillSplit(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, block: string): string[] {
+  const per = Math.max(1, Math.floor(32768 / ((x2 - x1 + 1) * (y2 - y1 + 1))));
+  const out: string[] = [];
+  for (let z = z1; z <= z2; z += per) out.push(`fill ${x1} ${y1} ${z} ${x2} ${y2} ${Math.min(z2, z + per - 1)} ${block}`);
+  return out;
+}
+
 function courseBuild(): string[] {
   const c: string[] = [];
   const y = Y0, f = Y0 - 1;
-  c.push(`fill -2 ${f} -2 50 ${f} 60 minecraft:smooth_stone`, `fill -2 ${y} -2 50 ${y + 8} 60 minecraft:air`);
+  // The course builds its own sealed box (stone shell, air inside, solid floor) instead of trusting the world type:
+  // Forge 1.20.1 + mods generated normal terrain despite level-type=flat, so the course sat in deepslate caves with
+  // lava lakes that flowed in on run-dependent timing. Inside the shell every run starts from the same blocks.
+  c.push(...fillSplit(-5, -64, -5, 53, -45, 63, "minecraft:stone"), ...fillSplit(-4, Y0, -4, 52, -46, 62, "minecraft:air"));
+  c.push(`fill -2 ${f} -2 50 ${f} 60 minecraft:smooth_stone`);
   // lane A (z 2..6) packed ice into a stone wall at x=41
   c.push(`fill 2 ${f} 2 40 ${f} 6 minecraft:packed_ice`, `fill 41 ${y} 1 41 ${y + 4} 7 minecraft:stone`, `fill 2 ${y} 1 40 ${y + 4} 1 minecraft:glass`, `fill 2 ${y} 7 40 ${y + 4} 7 minecraft:glass`);
   // lane B (z 10..14) blue ice with slab and stair bumps, glass wall at x=41
@@ -75,9 +87,16 @@ function courseEntities(): string[] {
 function writeOraclePack(worldDir: string) {
   const root = join(worldDir, "datapacks", "mchyper_oracle");
   rmSync(root, { recursive: true, force: true });
+  // The game drives the whole run in ticks and reports to the server log (`say`), which the tool waits on:
+  // go (every tick until the box is loaded) -> begin: build, "built", spawn 100 ticks later (water and gravity settle)
+  // -> snapshots at SNAPS -> 60 ticks after the last one (falling blocks landed) "settled" -> tool saves and stops.
+  const corners = "if loaded -5 0 -5 if loaded 53 0 63 if loaded -5 0 63 if loaded 53 0 -5";
   const fns: Record<string, string[]> = {
+    go: [`execute ${corners} run function mchyper:begin`, `execute unless data storage mchyper:ctl begun run schedule function mchyper:go 1t`],
+    begin: ["data modify storage mchyper:ctl begun set value 1b", "function mchyper:build", "say mchyper-oracle built", "schedule function mchyper:spawn 100t"],
     build: courseBuild(),
-    spawn: [...courseEntities(), ...SNAPS.map((t) => `schedule function mchyper:snap${t} ${t}t`)],
+    spawn: [...courseEntities(), ...SNAPS.map((t) => `schedule function mchyper:snap${t} ${t}t`), `schedule function mchyper:settled ${SNAPS.at(-1)! + 60}t`],
+    settled: ["say mchyper-oracle settled"],
   };
   for (const t of SNAPS) fns[`snap${t}`] = [`data modify storage mchyper:snap t${t} set value []`, `execute as @e[tag=p] run data modify storage mchyper:snap t${t} append from entity @s`];
   for (const dir of ["function", "functions"]) {
@@ -85,7 +104,7 @@ function writeOraclePack(worldDir: string) {
     for (const [k, lines] of Object.entries(fns)) writeFileSync(join(root, "data", "mchyper", dir, `${k}.mcfunction`), lines.join("\n") + "\n");
   }
   writeFileSync(join(root, "pack.mcmeta"), JSON.stringify({ pack: { pack_format: 15, supported_formats: [15, 99], description: "mc-hyper parity oracle" } }));
-  return fns.spawn.length - SNAPS.length;
+  return fns.spawn.length - SNAPS.length - 1; // summon lines only
 }
 
 // ---------------- one oracle run ----------------
@@ -105,13 +124,9 @@ async function runOracle(t: Target, name: string, agent: string | undefined, jvm
     const rc = s.rcon!;
     for (const g of ["doMobSpawning false", "randomTickSpeed 0", "doDaylightCycle false", "doWeatherCycle false", "doFireTick false", "doPatrolSpawning false", "doTraderSpawning false", "doInsomnia false", "doWardenSpawning false"]) await rc.cmd(`gamerule ${g}`);
     log(`${id}: ${await rc.cmd("forceload add -16 -16 63 63")}`);
-    for (let i = 0; i < 600 && !/passed/.test(await rc.cmd("execute if loaded 56 0 56")); i++) await Bun.sleep(100);
-    log(`build: ${(await rc.cmd("function mchyper:build")).trim()}`);
-    // let water and gravity blocks settle before the course starts: 100 ticks, counted by a scheduled function
-    await rc.cmd("schedule function mchyper:spawn 100t");
-    for (let i = 0; i < 1200 && !/passed/.test(await rc.cmd(`execute if data storage mchyper:snap t${SNAPS.at(-1)}`)); i++) await Bun.sleep(100);
-    const settle = 60; // ticks after the last snapshot before blocks are read (falling blocks have landed)
-    await Bun.sleep(settle * 50 + 1000);
+    await rc.cmd("function mchyper:go");
+    log(await s.waitLog(/mchyper-oracle built/, 120_000));
+    log(await s.waitLog(/mchyper-oracle settled/, 180_000));
     await rc.cmd("save-all flush");
   } finally {
     await s.stop();
@@ -150,6 +165,7 @@ function snapshot(dir: string): any {
           if (b === "minecraft:air") continue;
           const x = cx * 16 + (i & 15), z = cz * 16 + ((i >> 4) & 15), y = -64 + (i >> 8);
           if (y < Y0 - 1) continue;
+          if (x < -4 || x > 52 || z < -4 || z > 62) continue; // only inside the sealed box; outside is the world's own terrain
           blocks[`${x},${y},${z}`] = b;
         }
       }
