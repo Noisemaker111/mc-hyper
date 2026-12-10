@@ -72,6 +72,15 @@ public final class Shadow {
         }
     }
 
+    /** Test hooks: sampling rate, and a fresh state for one patch id. */
+    public static void testSampling(long w, long e) { warmup = w; every = e; }
+
+    public static void testReset(String id) { ALL.remove(id); }
+
+    public static Shadow get(String id) { return ALL.get(id); }
+
+    public long mismatches() { return mismatches.get(); }
+
     public static List<Object> report() {
         List<Object> out = new ArrayList<Object>();
         for (Shadow s : new TreeMap<String, Shadow>(ALL).values()) {

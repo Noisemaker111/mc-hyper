@@ -44,13 +44,13 @@ public final class Bridge {
 
     // ---- the classes patched game code references ----
 
-    public static final String[] HIDDEN = {"mchyper.bridge.HyperDeflater", "mchyper.bridge.HyperInflater"};
+    public static final String[] HIDDEN = {"mchyper.bridge.HyperDeflater", "mchyper.bridge.HyperInflater", "mchyper.bridge.TrackOps", "mchyper.bridge.Track"};
     private static final Class<?>[] defined = new Class<?>[HIDDEN.length];
     private static volatile String hiddenStatus = "not defined";
 
     /**
-     * Defines HyperDeflater/HyperInflater in this class's loader (the boot loader under the agent) from the .bin entries
-     * Pack stored them as. Java 9+: Lookup.defineClass; Java 8: sun.misc.Unsafe.defineClass. Returns whether both exist.
+     * Defines the classes patched game code references (HIDDEN) in this class's loader (the boot loader under the agent) from the .bin entries
+     * Pack stored them as. Java 9+: Lookup.defineClass; Java 8: sun.misc.Unsafe.defineClass. Returns whether all exist.
      */
     public static synchronized boolean defineHidden() {
         if (defined[HIDDEN.length - 1] != null) return true;
@@ -97,7 +97,7 @@ public final class Bridge {
 
     public static String hiddenStatus() { return hiddenStatus; }
 
-    /** Whether code defined by {@code loader} resolves both bridge classes to exactly ours; if not, patching its classes would break them. */
+    /** Whether code defined by {@code loader} resolves every bridge class to exactly ours; if not, patching its classes would break them. */
     public static boolean visibleFrom(ClassLoader loader) {
         if (!defineHidden()) return false;
         for (int i = 0; i < HIDDEN.length; i++) {

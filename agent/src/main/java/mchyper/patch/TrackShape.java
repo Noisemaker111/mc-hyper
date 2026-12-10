@@ -1,0 +1,219 @@
+// Proves, from bytecode alone, that a per-(entity, player) tracking update is a circle range test that does nothing for out-of-range unseen pairs, and generates the accessors the native mask needs.
+package mchyper.patch;
+
+import java.util.*;
+import mchyper.patch.Sym.Fail;
+import mchyper.patch.Sym.Val;
+import org.objectweb.asm.*;
+import org.objectweb.asm.tree.*;
+
+/**
+ * The shape, as 1.18+ {@code ChunkMap.TrackedEntity.updatePlayer} has it (names here only for the reader; nothing matches them):
+ * {@code d = P(player) - E(this)} on two double fields, {@code r = (double) Math.min(A, B)},
+ * {@code if (dx*dx + dz*dz <= r*r && ...) {add path} else {if (set.remove(key)) {...}}}. The evaluator follows the
+ * out-of-range path and requires that its only effect is {@code set.remove(key)} guarding everything else; then for a pair
+ * with {@code dx*dx + dz*dz > B*B} (B the player-only bound) and {@code !set.contains(key)} the method provably does nothing
+ * and may be skipped. Assumptions the proof cannot see: calls used for their value before the compare are side-effect free,
+ * the position type is not subclassed with other arithmetic, and the other range operand A is not negative.
+ */
+public final class TrackShape implements Opcodes {
+    public static final class Spec {
+        public String t, u, udesc, p;     // tracker class, its update method, the player type (internal names)
+        public Val ex, ez, px, pz;        // positions: p0 = tracker entry, p1 = player
+        public Val range;                 // int bound B on the effective range, reading only p1 and {@link #owner}
+        public Val owner;                 // the one object B reads through the entry (e.g. its outer instance), or null
+        public Val seenSet, seenKey;      // set.remove(key) on the out-of-range path, or null when that path does nothing at all
+        public String setOwner;
+        public boolean setItf;
+        public String summary;
+    }
+
+    private TrackShape() {}
+
+    public static Spec analyze(Sym.Classes classes, String t, String u, String udesc) throws Fail {
+        ClassNode tc = classes.get(t);
+        if (tc == null) throw new Fail("cannot read " + t);
+        MethodNode m = Sym.find(tc, u, udesc);
+        if (m == null || (m.access & ACC_STATIC) != 0) throw new Fail(t + "." + u + udesc + " not found");
+        Type[] at = Type.getArgumentTypes(udesc);
+        if (at.length != 1 || at[0].getSort() != Type.OBJECT || Type.getReturnType(udesc).getSort() != Type.VOID) throw new Fail("not (Player)V");
+        final Val te = Val.param(0, "L" + t + ";"), player = Val.param(1, at[0].getDescriptor());
+        final Spec s = new Spec();
+        s.t = t; s.u = u; s.udesc = udesc; s.p = at[0].getInternalName();
+        final Val[] cmp = new Val[2];      // d1, r*r
+        final boolean[] out = {false};
+        final Sym sym = new Sym(classes);
+        Sym.Policy policy = new Sym.Policy() {
+            @Override public int branch(Sym y, JumpInsnNode j, Val a, Val b, int depth) throws Fail {
+                int op = j.getOpcode();
+                if (!out[0] && b == null && a.k == Val.K.OP && (a.op == DCMPG || a.op == DCMPL)) {
+                    Val l = a.args[0], r = a.args[1];
+                    // the out-of-range side must also be where NaN goes, as the native compare treats NaN as out of range
+                    int taken;
+                    if (a.op == DCMPG && square(r) && !square(l) && (op == IFGT || op == IFLE)) { cmp[0] = l; cmp[1] = r; taken = op == IFGT ? 1 : 0; }
+                    else if (a.op == DCMPL && square(l) && !square(r) && (op == IFLT || op == IFGE)) { cmp[0] = r; cmp[1] = l; taken = op == IFLT ? 1 : 0; }
+                    else throw new Fail("range compare " + a + " opcode " + op + " sends NaN or equality to the other side");
+                    out[0] = true;
+                    return taken;
+                }
+                if (out[0] && b == null && (op == IFEQ || op == IFNE) && a.k == Val.K.CALL && removal(a)) {
+                    if (s.seenSet != null) throw new Fail("two removals on the out-of-range path");
+                    s.seenSet = a.args[0]; s.seenKey = a.args[1]; s.setOwner = a.owner; s.setItf = a.itf;
+                    return op == IFEQ ? 1 : 0; // the key is absent: remove returned false
+                }
+                return -1;
+            }
+
+            @Override public boolean inlineVoid(MethodInsnNode mi, Val[] args, int depth) {
+                return out[0] && mi.getOpcode() != INVOKESTATIC && mi.owner.equals(t) && args[0] == te;
+            }
+
+            @Override public void valueCall(MethodInsnNode mi, Val[] args, int depth) throws Fail {
+                if (out[0] && !(mi.owner.startsWith("java/util/") && mi.name.equals("remove") && mi.desc.equals("(Ljava/lang/Object;)Z")))
+                    throw new Fail("out-of-range path calls " + mi.owner + "." + mi.name + mi.desc);
+            }
+        };
+        sym.run(t, m, Sym.locals(m, te, player), policy, 0);
+        if (!out[0]) throw new Fail("no squared-distance compare on the path");
+
+        // r*r: r = (double) R; R = Math.min(A, B) or one bound
+        Val rInt = cmp[1].args[0].args[0];
+        List<Val> cands = new ArrayList<Val>();
+        if (rInt.k == Val.K.CALL && rInt.op == INVOKESTATIC && rInt.owner.equals("java/lang/Math") && rInt.name.equals("min") && rInt.desc.equals("(II)I")) {
+            cands.add(rInt.args[0]); cands.add(rInt.args[1]);
+        } else cands.add(rInt);
+        for (Val c : cands) {
+            if (!"I".equals(c.type)) continue;
+            List<Val> owners = new ArrayList<Val>();
+            if (!playerOnly(c, te, owners)) continue;
+            for (Val o : owners) if (!o.same(owners.get(0))) { owners = null; break; }
+            if (owners == null) continue;
+            if (s.range != null) throw new Fail("both range operands read only the player: " + cands);
+            s.range = c;
+            s.owner = owners.isEmpty() ? null : owners.get(0);
+        }
+        if (s.range == null) throw new Fail("no range bound that reads only the player: " + rInt);
+
+        // d1 = dx*dx + dz*dz, dx = P - E on one double each
+        Val d1 = Sym.normalize(sym.resolve(cmp[0]));
+        if (d1.k != Val.K.OP || d1.op != DADD) throw new Fail("distance is not a sum: " + d1);
+        Val[] dx = diff(d1.args[0], te, player), dz = diff(d1.args[1], te, player);
+        if (dx[0].same(dz[0]) || dx[1].same(dz[1])) throw new Fail("both terms read the same coordinate: " + d1);
+        s.px = dx[0]; s.ex = dx[1]; s.pz = dz[0]; s.ez = dz[1];
+        s.summary = "d = " + d1 + " <= (double)" + rInt + "^2; mask bound B = " + s.range
+            + (s.seenSet != null ? "; out-of-range path only " + s.seenSet + ".remove(" + s.seenKey + ")" : "; out-of-range path does nothing");
+        return s;
+    }
+
+    private static boolean square(Val v) {
+        return v.k == Val.K.OP && v.op == DMUL && v.args[0].same(v.args[1]) && v.args[0].k == Val.K.OP && v.args[0].op == I2D;
+    }
+
+    private static boolean removal(Val a) {
+        return a.owner.startsWith("java/util/") && a.name.equals("remove") && a.desc.equals("(Ljava/lang/Object;)Z");
+    }
+
+    /** True when v reads the player, constants, and the entry only through direct object fields of it (collected in owners). */
+    private static boolean playerOnly(Val v, Val te, List<Val> owners) {
+        if (v.k == Val.K.FIELD && v.args[0] == te && v.type.startsWith("L")) { owners.add(v); return true; }
+        if (v == te || v.k == Val.K.NEW) return false;
+        if (v.k == Val.K.PARAM) return true;
+        for (Val a : v.args) if (!playerOnly(a, te, owners)) return false;
+        return true;
+    }
+
+    /** m = s*s with s = P - E (or E - P; the square is the same): returns {P, E}. */
+    private static Val[] diff(Val m, Val te, Val player) throws Fail {
+        if (m.k != Val.K.OP || m.op != DMUL || !m.args[0].same(m.args[1])) throw new Fail("not a square: " + m);
+        Val s = m.args[0];
+        if (s.k != Val.K.OP || s.op != DSUB) throw new Fail("not a difference: " + s);
+        Set<Integer> a = s.args[0].deps(), b = s.args[1].deps();
+        Set<Integer> p = Collections.singleton(1), e = Collections.singleton(0);
+        if (a.equals(p) && b.equals(e)) return new Val[] {s.args[0], s.args[1]};
+        if (a.equals(e) && b.equals(p)) return new Val[] {s.args[1], s.args[0]};
+        throw new Fail("difference does not split into player and entity: " + s);
+    }
+
+    // ---- accessor class -------------------------------------------------------------------------------------------
+
+    static final String OPS = "mchyper/bridge/TrackOps";
+
+    /** The hidden accessor class (same package and nest as t). With spec == null only update() works. */
+    public static byte[] generate(String t, String u, String udesc, Spec s, String name) throws Fail {
+        String p = Type.getArgumentTypes(udesc)[0].getInternalName();
+        ClassWriter w = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        w.visit(V15, ACC_PUBLIC | ACC_FINAL | ACC_SUPER, name, null, "java/lang/Object", new String[] {OPS});
+        MethodVisitor c = w.visitMethod(ACC_PUBLIC, "<init>", "()V", null, null);
+        c.visitCode(); c.visitVarInsn(ALOAD, 0); c.visitMethodInsn(INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false); c.visitInsn(RETURN);
+        c.visitMaxs(0, 0); c.visitEnd();
+
+        MethodVisitor up = w.visitMethod(ACC_PUBLIC, "update", "(Ljava/lang/Object;Ljava/lang/Object;)V", null, null);
+        up.visitCode();
+        up.visitVarInsn(ALOAD, 1); up.visitTypeInsn(CHECKCAST, t); up.visitVarInsn(ALOAD, 2); up.visitTypeInsn(CHECKCAST, p);
+        up.visitMethodInsn(INVOKEVIRTUAL, t, u, udesc, false); up.visitInsn(RETURN); up.visitMaxs(0, 0); up.visitEnd();
+
+        method(w, "ex", "(Ljava/lang/Object;)D", s == null ? null : s.ex, t, p, true);
+        method(w, "ez", "(Ljava/lang/Object;)D", s == null ? null : s.ez, t, p, true);
+        method(w, "px", "(Ljava/lang/Object;)D", s == null ? null : s.px, t, p, false);
+        method(w, "pz", "(Ljava/lang/Object;)D", s == null ? null : s.pz, t, p, false);
+        method(w, "range", "(Ljava/lang/Object;Ljava/lang/Object;)I", s == null ? null : s.range, t, p, true);
+        MethodVisitor o = w.visitMethod(ACC_PUBLIC, "owner", "(Ljava/lang/Object;)Ljava/lang/Object;", null, null);
+        o.visitCode();
+        if (s != null && s.owner != null) emit(o, s.owner, t, p, 1, 0); else o.visitInsn(ACONST_NULL);
+        o.visitInsn(ARETURN); o.visitMaxs(0, 0); o.visitEnd();
+        MethodVisitor sn = w.visitMethod(ACC_PUBLIC, "seen", "(Ljava/lang/Object;Ljava/lang/Object;)Z", null, null);
+        sn.visitCode();
+        if (s != null && s.seenSet != null) {
+            emit(sn, s.seenSet, t, p, 1, 2);
+            emit(sn, s.seenKey, t, p, 1, 2);
+            sn.visitMethodInsn(s.setItf ? INVOKEINTERFACE : INVOKEVIRTUAL, s.setOwner, "contains", "(Ljava/lang/Object;)Z", s.setItf);
+        } else sn.visitInsn(ICONST_0);
+        sn.visitInsn(IRETURN); sn.visitMaxs(0, 0); sn.visitEnd();
+        w.visitEnd();
+        return w.toByteArray();
+    }
+
+    /** Emits a method returning tree v; the tracker entry is local 1, the player local 1 (one-argument getters) or 2. */
+    private static void method(ClassWriter w, String name, String desc, Val v, String t, String p, boolean entryFirst) throws Fail {
+        MethodVisitor mv = w.visitMethod(ACC_PUBLIC, name, desc, null, null);
+        mv.visitCode();
+        Type ret = Type.getReturnType(desc);
+        if (v == null) {
+            mv.visitTypeInsn(NEW, "java/lang/IllegalStateException"); mv.visitInsn(DUP);
+            mv.visitMethodInsn(INVOKESPECIAL, "java/lang/IllegalStateException", "<init>", "()V", false); mv.visitInsn(ATHROW);
+        } else {
+            if (!ret.getDescriptor().equals(v.type)) throw new Fail(name + " is " + v.type + ", needs " + ret.getDescriptor());
+            boolean two = Type.getArgumentTypes(desc).length == 2;
+            emit(mv, v, t, p, entryFirst ? 1 : 0, two ? 2 : 1);
+            mv.visitInsn(ret.getOpcode(IRETURN));
+        }
+        mv.visitMaxs(0, 0); mv.visitEnd();
+    }
+
+    private static void emit(MethodVisitor mv, Val v, String t, String p, int teSlot, int pSlot) throws Fail {
+        switch (v.k) {
+            case PARAM: {
+                int slot = v.index == 0 ? teSlot : pSlot;
+                if (slot == 0) throw new Fail("accessor needs p" + v.index);
+                mv.visitVarInsn(ALOAD, slot);
+                mv.visitTypeInsn(CHECKCAST, v.index == 0 ? t : p);
+                return;
+            }
+            case CONST:
+                if (v.cst == null) mv.visitInsn(ACONST_NULL); else mv.visitLdcInsn(v.cst);
+                return;
+            case FIELD: emit(mv, v.args[0], t, p, teSlot, pSlot); mv.visitFieldInsn(GETFIELD, v.owner, v.name, v.desc); return;
+            case SFIELD: mv.visitFieldInsn(GETSTATIC, v.owner, v.name, v.desc); return;
+            case CALL:
+                for (Val a : v.args) emit(mv, a, t, p, teSlot, pSlot);
+                mv.visitMethodInsn(v.op == INVOKESPECIAL ? INVOKEVIRTUAL : v.op, v.owner, v.name, v.desc, v.itf);
+                return;
+            case OP:
+                for (Val a : v.args) emit(mv, a, t, p, teSlot, pSlot);
+                mv.visitInsn(v.op);
+                return;
+            case CAST: emit(mv, v.args[0], t, p, teSlot, pSlot); mv.visitTypeInsn(CHECKCAST, v.name); return;
+            default: throw new Fail("cannot re-emit " + v);
+        }
+    }
+}

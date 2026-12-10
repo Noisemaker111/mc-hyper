@@ -37,6 +37,8 @@ public final class Tests {
         if (classes != null) {
             run("zipswap: rewrites construction sites and the class still runs", () -> zipSwap(new File(classes)));
             run("rules: synthetic shapes match and decoys are rejected", () -> rules(new File(classes)));
+            run("tracking: patched sweep matches stock add/remove for every pair, skips most pairs", () -> tracking(new File(classes), false));
+            run("tracking: a wrong range mask is caught by the shadow and the sweep returns to stock", () -> tracking(new File(classes), true));
         }
         System.out.println(passed + " passed, " + failed + " failed, backend " + BACKEND + ", Java " + System.getProperty("java.version"));
         if (failed > 0) System.exit(1);
@@ -362,5 +364,162 @@ public final class Tests {
         check("mchyper.test.fixture.Vec".equals(found.get("phys.vec3")), "vec3: " + found);
         check("mchyper.test.fixture.Tracker".equals(found.get("entity.tracker")), "tracker: " + found);
         check("not-found".equals(found.get("tick.loop")), "tick.loop should not match: " + found);
+    }
+
+    // ---- entity tracking ----
+
+    /** Loads the tracking fixtures child-first, patched (as the agent would) or stock; TrackMob/TrackPos stay shared. */
+    static final class FixtureLoader extends ClassLoader {
+        final File root;
+        final boolean patch;
+        final List<String> rejected = new ArrayList<String>();
+        final Set<String> rewritten = new HashSet<String>();
+
+        FixtureLoader(File root, boolean patch) {
+            super(Tests.class.getClassLoader());
+            this.root = root;
+            this.patch = patch;
+        }
+
+        @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (!name.startsWith("mchyper.test.fixture.TrackWorld") && !name.startsWith("mchyper.test.fixture.TrackDecoy")) return super.loadClass(name, resolve);
+            synchronized (getClassLoadingLock(name)) {
+                Class<?> c = findLoadedClass(name);
+                if (c != null) return c;
+                try {
+                    byte[] b = java.nio.file.Files.readAllBytes(new File(root, name.replace('.', '/') + ".class").toPath());
+                    String in = name.replace('.', '/');
+                    if (patch) {
+                        if (mchyper.patch.TrackSweep.wanted(in)) mchyper.patch.TrackSweep.capture(this, in, b);
+                        if (mchyper.patch.TrackSweep.prefilter(b)) {
+                            mchyper.patch.TrackSweep.Found f = mchyper.patch.TrackSweep.find(b, this, mchyper.patch.TrackSweep.classes(this));
+                            rejected.addAll(f.rejected);
+                            if (!f.loops.isEmpty()) { b = mchyper.patch.TrackSweep.rewrite(f); rewritten.add(name); }
+                        }
+                    }
+                    return defineClass(name, b, 0, b.length);
+                } catch (IOException e) {
+                    throw new ClassNotFoundException(name, e);
+                }
+            }
+        }
+    }
+
+    /** The trackXZ circle contract in plain Java, used only when libmchyper.so is not loaded (tests of the Java side). */
+    static final class RefKernel implements mchyper.bridge.Track.Kernel {
+        @Override public long track(java.nio.ByteBuffer pb, long pa, java.nio.ByteBuffer eb, long ea, int n, int stride, java.nio.ByteBuffer ob, long oa) {
+            double px = pb.getDouble(0), pz = pb.getDouble(32);
+            int pr = pb.getInt(64);
+            long set = 0;
+            for (int w = 0; w < (n + 63) >>> 6; w++) ob.putLong(w << 3, 0);
+            for (int i = 0; i < n; i++) {
+                double dx = px - eb.getDouble(i << 3), dz = pz - eb.getDouble((stride + i) << 3);
+                double r = (double) Math.min(eb.getInt(16 * stride + 4 * i), pr);
+                if (dx * dx + dz * dz <= r * r) {
+                    ob.putLong((i >>> 6) << 3, ob.getLong((i >>> 6) << 3) | (1L << i));
+                    set++;
+                }
+            }
+            return set;
+        }
+        @Override public boolean nativeMemory() { return false; }
+    }
+
+    /** One world driven by reflection (each loader has its own TrackWorld class). */
+    static final class World {
+        final Object w;
+        final java.lang.reflect.Method track, move, seen;
+        final List<String> events;
+
+        @SuppressWarnings("unchecked")
+        World(ClassLoader l) throws Exception {
+            Class<?> c = Class.forName("mchyper.test.fixture.TrackWorld", true, l);
+            w = c.getConstructor().newInstance();
+            track = c.getMethod("track", mchyper.test.fixture.TrackMob.class, int.class);
+            move = c.getMethod("move", mchyper.test.fixture.TrackMob.class);
+            seen = c.getMethod("seen", mchyper.test.fixture.TrackMob.class);
+            events = (List<String>) c.getField("events").get(w);
+        }
+    }
+
+    static void tracking(File root, boolean fault) throws Exception {
+        if (!mchyper.patch.TrackSweep.supported()) { System.out.println("  tracking: needs Java 15+ hidden classes, skipped on " + System.getProperty("java.version")); return; }
+        if (mchyper.bridge.NativeLib.loaded()) mchyper.bridge.Track.useNative(); else mchyper.bridge.Track.kernel = new RefKernel();
+        mchyper.bridge.Track.armer = mchyper.patch.TrackSweep.ARMER;
+        mchyper.bridge.Track.minEntries = 64;
+        mchyper.bridge.Track.fault = fault;
+        Shadow.testReset("entity-tracking");
+        Shadow.testSampling(fault ? 1000 : 12, 9);
+        try {
+            FixtureLoader stockL = new FixtureLoader(root, false), patchL = new FixtureLoader(root, true);
+            World stock = new World(stockL), patched = new World(patchL);
+            check(patchL.rewritten.contains("mchyper.test.fixture.TrackWorld"), "TrackWorld.move not rewritten; rejected: " + patchL.rejected);
+            // the decoy's out-of-range path writes a field: it must stay stock, with the reason recorded
+            Class.forName("mchyper.test.fixture.TrackDecoy", true, patchL);
+            check(!patchL.rewritten.contains("mchyper.test.fixture.TrackDecoy"), "decoy with a side effect on the out-of-range path was rewritten");
+            check(patchL.rejected.toString().contains("writes field"), "decoy rejected for the wrong reason: " + patchL.rejected);
+
+            Random r = new Random(fault ? 7 : 42);
+            List<mchyper.test.fixture.TrackMob> mobs = new ArrayList<mchyper.test.fixture.TrackMob>(), players = new ArrayList<mchyper.test.fixture.TrackMob>();
+            int[] ranges = {48, 80, 128, 160, 1 << 20};
+            for (int i = 0; i < 600; i++) {
+                mchyper.test.fixture.TrackMob m = new mchyper.test.fixture.TrackMob(i, r.nextDouble() * 800 - 400, r.nextDouble() * 800 - 400);
+                m.hidden = r.nextInt(20) == 0;
+                int range = ranges[r.nextInt(ranges.length)];
+                mobs.add(m);
+                stock.track.invoke(stock.w, m, range);
+                patched.track.invoke(patched.w, m, range);
+            }
+            for (int i = 0; i < 8; i++) {
+                mchyper.test.fixture.TrackMob p = mobs.get(i * 50); // players are tracked entities too (their own entry takes the skip branch)
+                p.requested = 2 + r.nextInt(12);
+                players.add(p);
+            }
+            int ticks = fault ? 40 : 250;
+            for (int t = 0; t < ticks; t++) {
+                for (mchyper.test.fixture.TrackMob p : players) {
+                    double x = p.position.x, z = p.position.z;
+                    if (r.nextInt(40) == 0) { x = r.nextDouble() * 900 - 450; z = r.nextDouble() * 900 - 450; } // teleport
+                    else { x += r.nextGaussian() * 6; z += r.nextGaussian() * 6; }
+                    if (r.nextInt(100) == 0) p.requested = 2 + r.nextInt(12);
+                    if (r.nextInt(200) == 0) x = Double.NaN; // a broken coordinate must behave as stock (out of range)
+                    p.position = new mchyper.test.fixture.TrackPos(x, 64, Double.isNaN(x) ? z : z);
+                }
+                for (int i = 0; i < 30; i++) {
+                    mchyper.test.fixture.TrackMob m = mobs.get(r.nextInt(mobs.size()));
+                    m.position = new mchyper.test.fixture.TrackPos(m.position.x + r.nextGaussian() * 3, 64, m.position.z + r.nextGaussian() * 3);
+                    if (r.nextInt(50) == 0) m.hidden = !m.hidden;
+                }
+                if (r.nextInt(60) == 0) { int vd = 4 + r.nextInt(10); stock.w.getClass().getField("viewDistance").setInt(stock.w, vd); patched.w.getClass().getField("viewDistance").setInt(patched.w, vd); }
+                for (mchyper.test.fixture.TrackMob p : players) {
+                    stock.move.invoke(stock.w, p);
+                    patched.move.invoke(patched.w, p);
+                }
+                for (mchyper.test.fixture.TrackMob p : players) if (Double.isNaN(p.position.x)) p.position = new mchyper.test.fixture.TrackPos(0, 64, 0);
+                if (!stock.events.equals(patched.events)) {
+                    int i = 0;
+                    while (i < Math.min(stock.events.size(), patched.events.size()) && stock.events.get(i).equals(patched.events.get(i))) i++;
+                    throw new AssertionError("tick " + t + ": events differ at " + i + ": stock " + stock.events.subList(i, Math.min(i + 5, stock.events.size()))
+                        + " patched " + patched.events.subList(i, Math.min(i + 5, patched.events.size())));
+                }
+            }
+            check(stock.events.size() > 500, "scenario too quiet: " + stock.events.size() + " events");
+            mchyper.bridge.Track.Site s = mchyper.bridge.Track.site(mchyper.bridge.Track.sites() - 1);
+            Shadow sh = Shadow.get("entity-tracking");
+            if (fault) {
+                check(sh != null && sh.disabled() && sh.mismatches() > 0, "fault not caught: " + Shadow.report());
+                System.out.println("  tracking fault: caught after " + s.masks() + " masked sweeps; " + stock.events.size() + " events identical to stock");
+            } else {
+                check(sh == null || sh.mismatches() == 0, "shadow mismatch on a correct mask: " + Shadow.report());
+                check(s.masks() > ticks * players.size() / 2, "few masked sweeps: " + s.masks() + " (" + s.state() + ")");
+                check(s.skipped() > s.masks() * 300, "few skipped pairs: " + s.skipped() + " over " + s.masks() + " sweeps");
+                check(s.checked() > 0, "shadow never checked a skipped pair");
+                System.out.println("  tracking: " + stock.events.size() + " add/remove events identical; " + s.masks() + " masked sweeps skipped "
+                    + s.skipped() + " pairs, shadow re-ran " + s.checked() + "; " + s.state());
+            }
+        } finally {
+            mchyper.bridge.Track.fault = false;
+            Shadow.testSampling(1000, 64);
+        }
     }
 }

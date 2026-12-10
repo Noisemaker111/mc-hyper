@@ -1,4 +1,4 @@
-// Offline discovery: `java -jar mc-hyper.jar discover JAR|DIR... [--out FILE] [--rules FILE]` runs the same rules over every class in server jars (bundler and nested jars included).
+// Offline discovery: `java -jar mc-hyper.jar discover JAR|DIR... [--out FILE] [--rules FILE]` runs the same rules over every class in server jars (bundler and nested jars included); `track JAR` lists the tracking sweeps the patch would rewrite.
 package mchyper.agent;
 
 import java.io.*;
@@ -12,6 +12,10 @@ public final class Cli {
     private Cli() {}
 
     public static void main(String[] a) throws Exception {
+        if (a.length >= 2 && a[0].equals("track")) {
+            track(new File(a[1]));
+            return;
+        }
         if (a.length >= 3 && a[0].equals("facts")) {
             facts(new File(a[1]), new HashSet<String>(Arrays.asList(a).subList(2, a.length)));
             return;
@@ -77,6 +81,47 @@ public final class Cli {
                 if (!calls.isEmpty()) System.out.println("    calls " + calls);
                 if (!m.news.isEmpty()) System.out.println("    news " + m.news);
             }
+        }
+    }
+
+    /** `track JAR`: the per-player tracking sweeps TrackSweep finds and proves in a server jar, with what each stays stock for. */
+    static void track(File jar) throws Exception {
+        final Map<String, byte[]> classes = new HashMap<String, byte[]>();
+        InputStream in = new FileInputStream(jar);
+        try { collect(new ZipInputStream(new BufferedInputStream(in)), classes); } finally { in.close(); }
+        mchyper.patch.Sym.Classes from = new mchyper.patch.Sym.Classes() {
+            final Map<String, org.objectweb.asm.tree.ClassNode> cache = new HashMap<String, org.objectweb.asm.tree.ClassNode>();
+            @Override public org.objectweb.asm.tree.ClassNode get(String name) {
+                if (cache.containsKey(name)) return cache.get(name);
+                byte[] b = classes.get(name);
+                org.objectweb.asm.tree.ClassNode cn = null;
+                if (b != null) { cn = new org.objectweb.asm.tree.ClassNode(); new org.objectweb.asm.ClassReader(b).accept(cn, org.objectweb.asm.ClassReader.SKIP_FRAMES); }
+                cache.put(name, cn);
+                return cn;
+            }
+        };
+        int scanned = 0, found = 0;
+        for (Map.Entry<String, byte[]> e : new TreeMap<String, byte[]>(classes).entrySet()) {
+            if (!mchyper.patch.TrackSweep.prefilter(e.getValue())) continue;
+            scanned++;
+            mchyper.patch.TrackSweep.Found f = mchyper.patch.TrackSweep.find(e.getValue(), null, from);
+            for (mchyper.patch.TrackSweep.Loop l : f.loops) {
+                found++;
+                System.out.println("SWEEP " + l.where() + "\n  " + l.summary);
+                mchyper.patch.TrackShape.Spec spec = mchyper.patch.TrackShape.analyze(from, l.tracker, l.update, l.desc);
+                byte[] ops = mchyper.patch.TrackShape.generate(l.tracker, l.update, l.desc, spec, l.tracker.substring(0, l.tracker.lastIndexOf('/') + 1) + "MchyperTrackOps");
+                System.out.println("  accessors " + ops.length + " bytes: ex=" + spec.ex + " ez=" + spec.ez + " px=" + spec.px + " pz=" + spec.pz + " seen=" + spec.seenSet + ".contains(" + spec.seenKey + ")");
+            }
+            for (String r : f.rejected) System.out.println("STOCK " + r);
+        }
+        System.out.println(scanned + " classes with loops scanned, " + found + " sweeps proved");
+    }
+
+    static void collect(ZipInputStream z, Map<String, byte[]> out) throws IOException {
+        for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
+            String n = e.getName();
+            if (n.endsWith(".class") && !n.endsWith("module-info.class") && !n.startsWith("META-INF/")) out.put(n.substring(0, n.length() - 6), readAll(z, false));
+            else if (n.endsWith(".jar") && !n.startsWith("META-INF/libraries/")) collect(new ZipInputStream(new ByteArrayInputStream(readAll(z, false))), out);
         }
     }
 

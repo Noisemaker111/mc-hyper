@@ -10,17 +10,26 @@ import java.security.ProtectionDomain;
 import java.text.SimpleDateFormat;
 import java.util.*;
 import mchyper.bridge.Bridge;
+import mchyper.bridge.NativeLib;
+import mchyper.bridge.Track;
 import mchyper.bridge.Shadow;
 import mchyper.discovery.Discovery;
+import mchyper.patch.TrackSweep;
 import mchyper.patch.ZipSwap;
 
 public final class Agent {
     public static final String VERSION = "0.1.0";
 
-    /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate,shadow=all|WARMUP/EVERY,rules=FILE */
+    /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate+inflate+track,shadow=all|WARMUP/EVERY,rules=FILE,track=on|off,trackMin=N */
     static String mode = "patch", backend = "native", nativePath, fault, rulesFile;
     static File out = new File("mc-hyper");
     static long warmup = 1000, every = 64;
+    static boolean track = true;
+    static int trackMin = -1;
+    /** Track (a hidden bridge class, defined only in patch mode) is configured; never touch it otherwise. */
+    static volatile boolean tracking;
+    /** Why entity tracking is or is not patched this run; null until decided. */
+    static String trackStatus = "off (discover mode)";
 
     static Discovery discovery;
     static Instrumentation inst;
@@ -45,6 +54,8 @@ public final class Agent {
             else if (k.equals("fault")) fault = v;
             else if (k.equals("rules")) rulesFile = v;
             else if (k.equals("deflateMin")) Bridge.minDeflate = Integer.parseInt(v);
+            else if (k.equals("track")) track = !v.equals("off");
+            else if (k.equals("trackMin")) trackMin = Integer.parseInt(v);
             else if (k.equals("shadow")) {
                 if (v.equals("all")) { warmup = Long.MAX_VALUE; every = 1; }
                 else { String[] p = v.split("/"); warmup = Long.parseLong(p[0]); if (p.length > 1) every = Long.parseLong(p[1]); }
@@ -60,6 +71,19 @@ public final class Agent {
             }
             if (Bridge.defineHidden()) Bridge.configure(backend, nativePath, jar, fault, warmup, every);
             Log.info("bridge classes: " + Bridge.hiddenStatus());
+            if (!track) trackStatus = "off (track=off)";
+            else if (!TrackSweep.supported()) trackStatus = "off: needs Java 15+ hidden classes, this is " + System.getProperty("java.version");
+            else if (!Bridge.visibleFrom(null)) trackStatus = "off: bridge classes not defined (" + Bridge.hiddenStatus() + ")";
+            else if (!NativeLib.loaded()) trackStatus = "off: no native kernel (" + NativeLib.status() + ")";
+            else {
+                Track.useNative();
+                Track.armer = TrackSweep.ARMER;
+                Track.fault = fault != null && fault.contains("track");
+                if (trackMin >= 0) Track.minEntries = trackMin;
+                tracking = true;
+                trackStatus = "on: native trackXZ range mask" + (Track.fault ? "; FAULT INJECTION track (bound shrunk to a quarter)" : "");
+            }
+            Log.info("entity tracking: " + trackStatus);
         }
         ClassFileTransformer t = modular() ? (ClassFileTransformer) Class.forName("mchyper.agent.ModuleTransformer", true, null)
             .getConstructor().newInstance() : new Transformer();
@@ -69,7 +93,7 @@ public final class Agent {
                 while (true) {
                     try {
                         Thread.sleep(5000);
-                        if (written != discovery.version() + patches.size()) writeManifest("running");
+                        if (mode.equals("patch") || written != discovery.version() + patches.size()) writeManifest("running");
                     } catch (InterruptedException e) {
                         return;
                     } catch (Throwable e) {
@@ -85,6 +109,21 @@ public final class Agent {
         }, "mc-hyper shutdown"));
         Log.say("v" + VERSION + " mode=" + mode + (mode.equals("patch") ? " compression=" + Bridge.status() : "") + "; " + discovery.rules.size()
             + " rules; manifest " + new File(out, "manifest.json").getAbsolutePath());
+    }
+
+    /** Rewrites per-player tracking sweeps in one class (TrackSweep) once their per-pair update is proved; null when nothing changes. */
+    static byte[] track(ClassLoader loader, String name, byte[] bytes, Reads reads) {
+        String cls = name.replace('/', '.');
+        TrackSweep.Found f = TrackSweep.find(bytes, loader, TrackSweep.classes(loader));
+        for (String r : f.rejected) patch("entity.tracking", cls, "skipped", "per-pair update not proved, stays stock: " + r);
+        if (f.loops.isEmpty()) return null;
+        if (!reads.ensure()) { patch("entity.tracking", cls, "skipped", "its module cannot read the bridge"); return null; }
+        if (!visible(loader)) { patch("entity.tracking", cls, "skipped", "its class loader (" + loaderName(loader) + ") does not resolve the bridge classes to the agent's"); return null; }
+        byte[] out = TrackSweep.rewrite(f);
+        StringBuilder d = new StringBuilder();
+        for (TrackSweep.Loop l : f.loops) d.append(d.length() > 0 ? "; " : "").append(l.where()).append(": ").append(l.summary);
+        patch("entity.tracking", cls, "applied", d + "; stock update runs for masked or seen pairs only; shadow-verified at run time");
+        return out;
     }
 
     static boolean modular() {
@@ -113,8 +152,10 @@ public final class Agent {
         if (name.startsWith("java/") || name.startsWith("javax/") || name.startsWith("jdk/") || name.startsWith("sun/")
             || name.startsWith("com/sun/") || name.startsWith("mchyper/")) return null;
         try {
+            boolean patching = mode.equals("patch");
+            if (patching && TrackSweep.wanted(name)) TrackSweep.capture(loader, name, bytes);
             List<Discovery.Match> matches = discovery.observe(bytes, loaderName(loader));
-            if (matches.isEmpty() || !mode.equals("patch")) return null;
+            if (!patching) return null;
             byte[] result = null;
             for (Discovery.Match m : matches) {
                 if (!"zip-swap".equals(m.rule.patch)) continue;
@@ -127,6 +168,10 @@ public final class Agent {
                 if (r.bytes == null) { patch(m.rule.id, cls, "skipped", r.detail); continue; }
                 result = r.bytes;
                 patch(m.rule.id, cls, "applied", r.detail + "; shadow-verified at run time");
+            }
+            if (tracking && TrackSweep.prefilter(bytes)) {
+                byte[] t = track(loader, name, result != null ? result : bytes, reads);
+                if (t != null) result = t;
             }
             return result;
         } catch (Throwable t) {
@@ -168,7 +213,10 @@ public final class Agent {
                 "java", System.getProperty("java.version"), "vm", System.getProperty("java.vm.name"),
                 "pid", ManagementFactory.getRuntimeMXBean().getName(), "started", iso.format(new Date(started)),
                 "written", iso.format(new Date()), "uptimeSeconds", (System.currentTimeMillis() - started) / 1000));
-            if (mode.equals("patch")) m.put("compressionBackend", Bridge.status());
+            if (mode.equals("patch")) {
+                m.put("compressionBackend", Bridge.status());
+                m.put("entityTracking", Json.map("status", trackStatus, "sweeps", tracking ? Track.report() : new ArrayList<Object>()));
+            }
             m.put("subsystems", discovery.report());
             synchronized (patches) { m.put("patches", new ArrayList<Object>(patches)); }
             m.put("shadow", Shadow.report());
