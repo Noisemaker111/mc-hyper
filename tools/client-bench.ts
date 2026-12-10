@@ -16,6 +16,7 @@
 //   bun tools/client-bench.ts report [runId]     per-segment table of a run under results/client/
 //   bun tools/client-bench.ts profile [runId]    re-summarize a run's JFR recordings
 //   bun tools/client-bench.ts parity [runId]     screenshot diffs against vanilla-gl and vanilla-vs-vanilla noise
+//   bun tools/client-bench.ts tables [runId]     tables.md: per-scene frame time, render thread/GPU, pop-in and JFR stage split (client-tables.ts)
 //   bun tools/client-bench.ts means [runId]      means.jsonl: each config × segment averaged over repeats (with p50/p99/GPU ranges), the PERF tables' source
 //
 // Per-frame logs stay in .runs/client/<run>/frames; results/ keeps summary, means, parity, profiles and per-segment frame-time histograms.
@@ -30,6 +31,7 @@ import { buildProbe, fetchClient, fetchFabric, fetchJdk, fetchModrinth, fetchSer
 import { decodePng, diff, encodePng, fromRaw, shrink, blank, type Img } from "./client-image.ts";
 import { gpuStatus, launchHidden, scoped, startXvfb, type Display } from "./client-launch.ts";
 import { summarize } from "./client-profile.ts";
+import { tables } from "./client-tables.ts";
 import { frameStats, HIST_EDGES, parse, segments, segWindows, topThreads } from "./client-stats.ts";
 import { benchPath, copyWorld, dataPackFormat, heavyPath, pathTicks, pregenWorld, shotLabels, worldCacheDir, writeDatapack, type Path, type Sites } from "./client-world.ts";
 
@@ -488,6 +490,7 @@ async function run(o: Opts) {
   await parity(runId);
   means(runId);
   report(runId);
+  tables(resDir);
 }
 
 /** Each config × render distance × segment averaged over its repeats -> results/client/<run>/means.jsonl (ranges kept for p50, p99, GPU busy, pop-in). */
@@ -628,5 +631,6 @@ else if (cmd === "profile") {
 else if (cmd === "world") await world(o);
 else if (cmd === "report") report(rest[0] ?? latest());
 else if (cmd === "means") means(rest[0] ?? latest());
+else if (cmd === "tables") console.log(tables(join(RESULTS, rest[0] ?? latest())));
 else if (cmd === "parity") await parity(rest[0] ?? latest()).then(() => report(rest[0] ?? latest()));
 else console.log(readFileSync(import.meta.path, "utf8").split("\n").filter((l) => l.startsWith("//")).join("\n"));
