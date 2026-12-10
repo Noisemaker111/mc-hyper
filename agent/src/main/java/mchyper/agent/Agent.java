@@ -52,7 +52,13 @@ public final class Agent {
         if (!mode.equals("discover") && !mode.equals("patch")) throw new IllegalArgumentException("mode must be discover or patch, not " + mode);
         Log.open(out);
         discovery = new Discovery(rulesFile != null ? read(new File(rulesFile)) : Discovery.builtinRules());
-        if (mode.equals("patch")) Bridge.configure(backend, nativePath, jar, fault, warmup, every);
+        if (mode.equals("patch")) {
+            if (backend.equals("native") && modular()) {
+                Log.info("native access: " + Class.forName("mchyper.agent.NativeAccess", true, null)
+                    .getMethod("enable", Instrumentation.class).invoke(null, inst));
+            }
+            Bridge.configure(backend, nativePath, jar, fault, warmup, every);
+        }
         ClassFileTransformer t = modular() ? (ClassFileTransformer) Class.forName("mchyper.agent.ModuleTransformer", true, null)
             .getConstructor().newInstance() : new Transformer();
         inst.addTransformer(t, false);

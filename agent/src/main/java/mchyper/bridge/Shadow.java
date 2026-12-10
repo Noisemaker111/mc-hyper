@@ -38,6 +38,15 @@ public final class Shadow {
         return n <= warmup || n % every == 0;
     }
 
+    /** Whether the next call would be sampled, without counting it (racy by design: at worst one call more or less is sampled). */
+    boolean peekSample() {
+        long n = calls.get() + 1;
+        return n <= warmup || n % every == 0;
+    }
+
+    /** Counts a patched call that was not sampled. */
+    void count() { calls.incrementAndGet(); }
+
     void verified() { verified.incrementAndGet(); }
 
     void fallback() { fallbacks.incrementAndGet(); }

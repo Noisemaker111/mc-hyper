@@ -18,8 +18,8 @@ public final class Bridge {
         Shadow.every = Math.max(1, every);
         Backend b = null;
         if ("native".equals(which)) {
-            if (Native.load(nativePath, agentJar)) b = new Backend.NativeBackend();
-            status = "native: " + Native.status();
+            if (NativeLib.load(nativePath, agentJar)) b = new Backend.NativeBackend();
+            status = "native: " + NativeLib.status();
         } else if ("java".equals(which)) {
             b = new Backend.JavaBackend();
             status = "java-reference backend (test only, no speed-up)";

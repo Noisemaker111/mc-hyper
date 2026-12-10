@@ -1,64 +1,40 @@
-// Java side of the JNI bridge to libmchyper.so (contract: docs/bridge.md). Never relocated; loads the library once from the bootstrap loader, stock fallback if absent.
+// JNI declarations for libmchyper.so, copied verbatim from docs/bridge.md (Track 2 owns the contract; cargo test compiles this block). Loading lives in NativeLib.
 package mchyper.bridge;
 
-import java.io.File;
+import java.nio.ByteBuffer;
 
+/** Bindings to libmchyper.so. Contract, layouts and parity rules: docs/bridge.md. */
 public final class Native {
-    /** Bumped when a native signature or buffer layout in docs/bridge.md changes; the library must report the same number. */
-    public static final int ABI = 1;
-
-    private static volatile boolean loaded;
-    private static volatile String status = "not loaded";
-
     private Native() {}
 
-    // ---- native methods (implemented by native/mchyper, see docs/bridge.md) ----
+    /** Must equal abiVersion(), or the agent keeps the server stock. */
+    public static final int ABI = 1;
 
-    /** The ABI version the library was built for. */
-    static native int abi();
+    public static final int CPU_AVX2 = 1, CPU_FMA = 2, CPU_BMI2 = 4, CPU_AVX2_ACTIVE = 0x100;
+    public static final int FORMAT_RAW = 0, FORMAT_ZLIB = 1, FORMAT_GZIP = 2;
+    public static final int ERR_BAD_DATA = -1, ERR_SHORT_OUTPUT = -2, ERR_ARGS = -3;
+    public static final int TRACK_CIRCLE = 0, TRACK_SQUARE = 1;
 
-    /** Upper bound of a zlib-wrapped deflate of {@code len} bytes. */
-    static native int zlibCompressBound(int len);
+    public static native int abiVersion();
+    public static native int cpuFeatures();
+    public static native void forceScalar(boolean on);
 
-    /**
-     * zlib-wrapped (RFC 1950) deflate of in[inOff, inOff+inLen) into out[outOff, outOff+outCap) at zlib level -1..9 (-1 means 6).
-     * Returns bytes written, or -1 when outCap is too small. Never throws, never keeps the arrays.
-     */
-    static native int zlibCompress(byte[] in, int inOff, int inLen, byte[] out, int outOff, int outCap, int level);
+    public static native ByteBuffer allocAligned(long bytes);
+    public static native void freeAligned(ByteBuffer buf);
+    public static native long address(ByteBuffer buf);
 
-    /**
-     * Inflates one complete zlib stream from in[inOff, inOff+inLen) into out[outOff, outOff+outCap).
-     * Returns (consumedInput << 32) | written on success; -1 bad data, -2 output larger than outCap, -3 input ends before the stream.
-     */
-    static native long zlibDecompress(byte[] in, int inOff, int inLen, byte[] out, int outOff, int outCap);
+    public static native long compressorNew(int level);
+    public static native void compressorFree(long compressor);
+    public static native int compressBound(long compressor, int format, int srcLen);
+    public static native int compress(long compressor, int format, long src, int srcLen, long dst, int dstCap);
+    public static native int compressArray(long compressor, int format, byte[] src, int srcOff, int srcLen, byte[] dst, int dstOff, int dstCap);
+    public static native long decompressorNew();
+    public static native void decompressorFree(long decompressor);
+    public static native int decompress(long decompressor, int format, long src, int srcLen, long dst, int dstCap);
+    public static native int decompressArray(long decompressor, int format, byte[] src, int srcOff, int srcLen, byte[] dst, int dstOff, int dstCap);
 
-    // ---- loading ----
-
-    /** Loads the library from {@code path} (or next to the agent jar when null). Returns whether native calls are usable. */
-    public static synchronized boolean load(String path, File agentJar) {
-        if (loaded) return true;
-        File f = path != null ? new File(path) : agentJar == null ? null : new File(agentJar.getParentFile(), "libmchyper.so");
-        if (f == null || !f.isFile()) {
-            status = "no library at " + f;
-            return false;
-        }
-        try {
-            System.load(f.getAbsolutePath());
-            int abi = abi();
-            if (abi != ABI) {
-                status = f + " has ABI " + abi + ", agent needs " + ABI;
-                return false;
-            }
-            loaded = true;
-            status = "loaded " + f;
-            return true;
-        } catch (Throwable t) {
-            status = f + ": " + t;
-            return false;
-        }
-    }
-
-    public static boolean loaded() { return loaded; }
-
-    public static String status() { return status; }
+    public static native long kernelContextNew();
+    public static native void kernelContextFree(long ctx);
+    public static native int aabbQuery(long ctx, int sectionFilter, long boxes, int n, int boxStride, long queries, int m, int queryStride, long offsets, long indices, int cap);
+    public static native long trackXZ(long ctx, int shape, long players, int p, int playerStride, long entities, int e, int entityStride, long out);
 }

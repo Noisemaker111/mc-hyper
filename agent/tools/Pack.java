@@ -66,7 +66,12 @@ public final class Pack {
         ClassReader r = new ClassReader(bytes);
         ClassWriter w = new ClassWriter(0);
         r.accept(new ClassRemapper(w, remapper), 0);
-        return w.toByteArray();
+        byte[] out = w.toByteArray();
+        // Every class ships as Java 8 (major 52): old loaders (Forge 1.12.2's FML) scan every classpath jar with an ASM that
+        // rejects newer class files. The src/java9 classes only load on 9+, where their Java 9 API references resolve fine.
+        int major = ((out[6] & 0xFF) << 8) | (out[7] & 0xFF);
+        if (major > 52) { out[6] = 0; out[7] = 52; }
+        return out;
     }
 
     static byte[] readAll(InputStream in) throws IOException {

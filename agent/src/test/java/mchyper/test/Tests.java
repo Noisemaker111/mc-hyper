@@ -13,10 +13,15 @@ import mchyper.bridge.Shadow;
 
 public final class Tests {
     static int passed, failed;
+    static String BACKEND;
 
     public static void main(String[] a) throws Exception {
         String classes = a.length > 0 ? a[0] : null;
-        Bridge.testBackend("java", null);
+        String lib = System.getProperty("mchyper.native");
+        BACKEND = lib != null ? "native" : "java";
+        if (lib != null) check(mchyper.bridge.NativeLib.load(lib, null), "native library: " + mchyper.bridge.NativeLib.status());
+        Bridge.testBackend(BACKEND, null);
+        check(Bridge.active(), "backend " + BACKEND + ": " + Bridge.status());
         run("deflate: Minecraft encoder sequence round-trips", Tests::deflateSequence);
         run("deflate: random sizes and levels match stock content", Tests::deflateRandom);
         run("deflate: streaming input falls back to stock", Tests::deflateStreaming);
@@ -32,7 +37,7 @@ public final class Tests {
             run("zipswap: rewrites construction sites and the class still runs", () -> zipSwap(new File(classes)));
             run("rules: synthetic shapes match and decoys are rejected", () -> rules(new File(classes)));
         }
-        System.out.println(passed + " passed, " + failed + " failed on Java " + System.getProperty("java.version"));
+        System.out.println(passed + " passed, " + failed + " failed, backend " + BACKEND + ", Java " + System.getProperty("java.version"));
         if (failed > 0) System.exit(1);
     }
 
@@ -110,8 +115,8 @@ public final class Tests {
                 byte[] in = sample(r, r.nextInt(5000));
                 byte[] hz = encodeLikeMinecraft(h, in), sz = encodeLikeMinecraft(s, in);
                 check(Arrays.equals(inflateStock(hz, hz.length, in.length), in), "level " + level);
-                // java-reference backend uses the JDK's zlib, so here the bytes match too
-                check(Arrays.equals(hz, sz), "java backend bytes differ at level " + level);
+                // the java-reference backend uses the JDK's zlib, so its bytes match too; libdeflate's may differ
+                if (BACKEND.equals("java")) check(Arrays.equals(hz, sz), "java backend bytes differ at level " + level);
             }
         }
     }
@@ -256,7 +261,7 @@ public final class Tests {
     }
 
     static void shadowDeflate() throws Exception {
-        Bridge.testBackend("java", "deflate");
+        Bridge.testBackend(BACKEND, "deflate");
         try {
             Random r = new Random(10);
             Deflater d = new HyperDeflater();
@@ -270,12 +275,12 @@ public final class Tests {
             check(s != null && "disabled".equals(s.get("state")) && ((Long) s.get("mismatches")) >= 1, "shadow state " + s);
             check(new HyperDeflater().getClass() != null, "");
         } finally {
-            Bridge.testBackend("java", null);
+            Bridge.testBackend(BACKEND, null);
         }
     }
 
     static void shadowInflate() throws Exception {
-        Bridge.testBackend("java", "inflate");
+        Bridge.testBackend(BACKEND, "inflate");
         try {
             Random r = new Random(11);
             Inflater f = new HyperInflater();
@@ -291,7 +296,7 @@ public final class Tests {
             Map<?, ?> s = shadowState("inflate");
             check(s != null && "disabled".equals(s.get("state")) && ((Long) s.get("mismatches")) >= 1, "shadow state " + s);
         } finally {
-            Bridge.testBackend("java", null);
+            Bridge.testBackend(BACKEND, null);
         }
     }
 

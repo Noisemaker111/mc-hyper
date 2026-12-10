@@ -10,23 +10,80 @@ public abstract class Backend {
 
     public abstract int compressBound(int len);
 
-    /** Same contract as {@link Native#zlibCompress}. */
+    /** zlib-wrapped deflate of in[inOff, +inLen) into out[outOff, +outCap) at level 0..9. Returns bytes written, or -1 when outCap is too small. */
     public abstract int compress(byte[] in, int inOff, int inLen, byte[] out, int outOff, int outCap, int level);
 
-    /** Same contract as {@link Native#zlibDecompress}. */
+    /**
+     * Inflates one complete zlib stream that ends exactly at inOff+inLen. Returns (consumedInput << 32) | written, or
+     * BAD_DATA / TOO_SMALL / TRUNCATED; on error the stock Inflater redoes the call.
+     */
     public abstract long decompress(byte[] in, int inOff, int inLen, byte[] out, int outOff, int outCap);
 
-    public static final long BAD_DATA = -1, TOO_SMALL = -2, TRUNCATED = -3;
+    /** Same as {@link #decompress} on direct-buffer addresses; UNSUPPORTED when the backend has no address form. */
+    public long decompressAddress(long in, int inLen, long out, int outCap) { return UNSUPPORTED; }
 
-    /** libdeflate through JNI. */
+    public static final long BAD_DATA = -1, TOO_SMALL = -2, TRUNCATED = -3, UNSUPPORTED = -4;
+
+    /**
+     * libdeflate through Track 2's JNI (docs/bridge.md). Handles are not thread-safe, so each thread keeps its own.
+     * The contract's decompress does not report consumed input; a stream counts as ending at the buffer's end only when its
+     * Adler-32 trailer is the buffer's last four bytes, otherwise the call goes to stock (which handles trailing data exactly).
+     */
     static final class NativeBackend extends Backend {
-        @Override public String name() { return "native"; }
-        @Override public int compressBound(int len) { return Native.zlibCompressBound(len); }
-        @Override public int compress(byte[] in, int inOff, int inLen, byte[] out, int outOff, int outCap, int level) {
-            return Native.zlibCompress(in, inOff, inLen, out, outOff, outCap, level);
+        private final ThreadLocal<long[]> compressors = new ThreadLocal<long[]>() {
+            @Override protected long[] initialValue() { return new long[10]; }
+        };
+        private final ThreadLocal<long[]> decompressor = new ThreadLocal<long[]>() {
+            @Override protected long[] initialValue() { return new long[] {Native.decompressorNew()}; }
+        };
+        private final ThreadLocal<java.util.zip.Adler32> adlers = new ThreadLocal<java.util.zip.Adler32>() {
+            @Override protected java.util.zip.Adler32 initialValue() { return new java.util.zip.Adler32(); }
+        };
+
+        private long compressor(int level) {
+            long[] c = compressors.get();
+            if (c[level] == 0) c[level] = Native.compressorNew(level);
+            return c[level];
         }
+
+        @Override public String name() { return "native"; }
+
+        @Override public int compressBound(int len) { return Native.compressBound(compressor(6), Native.FORMAT_ZLIB, len); }
+
+        @Override public int compress(byte[] in, int inOff, int inLen, byte[] out, int outOff, int outCap, int level) {
+            long c = compressor(level);
+            if (c == 0) return -1;
+            int n = Native.compressArray(c, Native.FORMAT_ZLIB, in, inOff, inLen, out, outOff, outCap);
+            return n > 0 ? n : -1;
+        }
+
+        private static long result(int n, int inLen) {
+            if (n >= 0) return ((long) inLen << 32) | n;
+            return n == Native.ERR_SHORT_OUTPUT ? TOO_SMALL : BAD_DATA;
+        }
+
+        private static int trailer(byte[] b, int end) {
+            return ((b[end - 4] & 0xFF) << 24) | ((b[end - 3] & 0xFF) << 16) | ((b[end - 2] & 0xFF) << 8) | (b[end - 1] & 0xFF);
+        }
+
         @Override public long decompress(byte[] in, int inOff, int inLen, byte[] out, int outOff, int outCap) {
-            return Native.zlibDecompress(in, inOff, inLen, out, outOff, outCap);
+            long d = decompressor.get()[0];
+            if (d == 0 || inLen < 6) return BAD_DATA;
+            int n = Native.decompressArray(d, Native.FORMAT_ZLIB, in, inOff, inLen, out, outOff, outCap);
+            if (n >= 0) {
+                java.util.zip.Adler32 a = adlers.get();
+                a.reset();
+                a.update(out, outOff, n);
+                if ((int) a.getValue() != trailer(in, inOff + inLen)) return BAD_DATA;
+            }
+            return result(n, inLen);
+        }
+
+        @Override public long decompressAddress(long in, int inLen, long out, int outCap) {
+            long d = decompressor.get()[0];
+            if (d == 0 || inLen < 6) return BAD_DATA;
+            int n = Native.decompress(d, Native.FORMAT_ZLIB, in, inLen, out, outCap);
+            return n >= 0 ? ((long) inLen << 32) | n : result(n, inLen);
         }
     }
 

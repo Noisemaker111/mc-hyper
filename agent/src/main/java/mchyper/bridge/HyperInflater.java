@@ -131,6 +131,45 @@ public class HyperInflater extends Inflater {
         return n;
     }
 
+    /**
+     * Zero-copy path: direct input and output buffers go to native by address. Only for calls the shadow does not sample
+     * (sampled calls take the copying path so the result can be compared before the caller sees it). Returns -1 to decline.
+     */
+    private int inflateDirect(ByteBuffer o) {
+        Backend b = Bridge.backend();
+        if (b == null || SHADOW.disabled() || inBuf == null || !inBuf.isDirect() || !o.isDirect() || SHADOW.peekSample()) return -1;
+        long t0 = System.nanoTime();
+        long src = Native.address(inBuf), dst = Native.address(o);
+        int len = inBuf.remaining(), cap = o.remaining();
+        if (src == 0 || dst == 0 || len < 6) return -1;
+        long r = b.decompressAddress(src + inBuf.position(), len, dst + o.position(), cap);
+        if (r == Backend.UNSUPPORTED) return -1;
+        if (r < 0) { SHADOW.fallback(); return -1; }
+        int n = (int) r;
+        // The stream must end exactly at the input's end: its Adler-32 trailer is the last four input bytes.
+        java.util.zip.Adler32 a = ADLER.get();
+        a.reset();
+        ByteBuffer outView = o.duplicate();
+        outView.limit(o.position() + n);
+        a.update(outView);
+        int lim = inBuf.limit();
+        int trailer = ((inBuf.get(lim - 4) & 0xFF) << 24) | ((inBuf.get(lim - 3) & 0xFF) << 16) | ((inBuf.get(lim - 2) & 0xFF) << 8) | (inBuf.get(lim - 1) & 0xFF);
+        if ((int) a.getValue() != trailer) { SHADOW.fallback(); return -1; }
+        SHADOW.count();
+        consumed = len;
+        written = n;
+        adler = trailer;
+        inBuf.position(lim);
+        o.position(o.position() + n);
+        mode = DONE;
+        SHADOW.work(len, n, System.nanoTime() - t0);
+        return n;
+    }
+
+    private static final ThreadLocal<java.util.zip.Adler32> ADLER = new ThreadLocal<java.util.zip.Adler32>() {
+        @Override protected java.util.zip.Adler32 initialValue() { return new java.util.zip.Adler32(); }
+    };
+
     private boolean matchesStock(byte[] src, int off, int len, int cap, int n, int used) {
         Inflater f = CHECK.get();
         f.reset();
@@ -240,6 +279,8 @@ public class HyperInflater extends Inflater {
     /** Overrides Inflater.inflate(ByteBuffer) on Java 11+. */
     public int inflate(ByteBuffer o) throws DataFormatException {
         if (mode == FRESH && hasInput && o != null && !o.isReadOnly()) {
+            int d = inflateDirect(o);
+            if (d >= 0) return d;
             int n = inflateHeld(o.remaining());
             if (n >= 0) {
                 o.put(scratch, 0, n);
