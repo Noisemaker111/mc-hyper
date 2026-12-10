@@ -44,6 +44,7 @@ public final class Agent {
             else if (k.equals("native")) nativePath = v;
             else if (k.equals("fault")) fault = v;
             else if (k.equals("rules")) rulesFile = v;
+            else if (k.equals("deflateMin")) Bridge.minDeflate = Integer.parseInt(v);
             else if (k.equals("shadow")) {
                 if (v.equals("all")) { warmup = Long.MAX_VALUE; every = 1; }
                 else { String[] p = v.split("/"); warmup = Long.parseLong(p[0]); if (p.length > 1) every = Long.parseLong(p[1]); }

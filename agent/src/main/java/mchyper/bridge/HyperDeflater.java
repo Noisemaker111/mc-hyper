@@ -128,6 +128,7 @@ public class HyperDeflater extends Deflater {
             off = inOff;
             len = inLen;
         }
+        if (len < Bridge.minDeflate) return false; // below this libdeflate is no faster than zlib (Track 2, docs/requests.md)
         int cap = b.compressBound(len);
         if (cap <= 0) return false;
         if (out.length < cap) out = new byte[Math.max(cap, 1024)];

@@ -15,7 +15,7 @@
 
 ## Agent options
 
-Comma-separated after `=`: `mode=discover|patch` (default patch), `out=DIR` (manifest and `mc-hyper.log`, default `./mc-hyper`), `backend=native|java|off`, `native=PATH` (default `libmchyper.so` next to the jar), `shadow=all|WARMUP/EVERY` (default `1000/64`: every call until 1000, then 1 in 64), `fault=deflate|inflate` (corrupts the patched result on purpose, to prove the shadow check), `rules=FILE`.
+Comma-separated after `=`: `mode=discover|patch` (default patch), `out=DIR` (manifest and `mc-hyper.log`, default `./mc-hyper`), `backend=native|java|off`, `native=PATH` (default `libmchyper.so` next to the jar), `shadow=all|WARMUP/EVERY` (default `1000/64`: every call until 1000, then 1 in 64), `deflateMin=N` (deflate inputs below N bytes stay on zlib, default 2048, where Track 2 measured libdeflate stops winning), `fault=deflate|inflate` (corrupts the patched result on purpose, to prove the shadow check), `rules=FILE`.
 
 ## How it fits together
 

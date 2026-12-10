@@ -1,6 +1,6 @@
 // Agent smoke proof on real servers: `bun agent/smoke.ts --target forge-1.12.2|forge-1.20.1|fabric-1.21 [--modes stock,discover,patch] [--agent-args X]`.
 // Each mode starts the server in a systemd --user scope (2 cores, 4 GB, port 26000-26299), joins a bot, stops it cleanly, and
-// checks the log has no errors the stock run didn't have. Writes results/agent/<target>/<mode>.{manifest.json,log-errors.txt} and smoke.jsonl.
+// checks the log has no errors the stock run didn't have. Writes results/agent/<target>/<mode>[-<tag>].{manifest.json,log-errors.txt} and smoke.jsonl.
 import { spawn, type ChildProcess } from "node:child_process";
 import { connect } from "node:net";
 import { createHash } from "node:crypto";
@@ -226,11 +226,11 @@ async function runMode(mode: string): Promise<RunResult> {
   for (const f of ["logs/latest.log"]) if (existsSync(join(dir, f))) log += "\n" + readFileSync(join(dir, f), "utf8");
   writeFileSync(join(dir, "console.log"), log);
   res.errors = logErrors(log);
-  writeFileSync(join(out, `${mode}.log-errors.txt`), res.errors.join("\n") + "\n");
+  writeFileSync(join(out, `${mode}${a.tag ? "-" + a.tag : ""}.log-errors.txt`), res.errors.join("\n") + "\n");
   const mf = join(dir, "mc-hyper", "manifest.json");
   if (existsSync(mf)) {
     res.manifest = JSON.parse(readFileSync(mf, "utf8"));
-    cpSync(mf, join(out, `${mode}.manifest.json`));
+    cpSync(mf, join(out, `${mode}${a.tag ? "-" + a.tag : ""}.manifest.json`));
   }
   res.ok = res.started && res.joined && res.stoppedCleanly && !res.error;
   return res;

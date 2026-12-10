@@ -5,6 +5,8 @@ import java.io.File;
 
 public final class Bridge {
     private static volatile Backend backend;
+    /** Deflate inputs shorter than this stay on stock zlib (agent option deflateMin). */
+    public static volatile int minDeflate = 2048;
     private static volatile String status = "off";
 
     private Bridge() {}
