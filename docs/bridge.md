@@ -48,6 +48,26 @@ One bit per (player, entity): is the entity within that player's tracking range,
 - `entityRange` is the entity's int effective range; `playerRange` is the int Java computed for that player (26.3: `getPlayerViewDistance(player) * 16`; 1.16: `(viewDistance - 1) * 16`).
 - Layout, players (`playerStride` slots) and entities (`entityStride` slots), each: `double x[], z[]` then at byte offset `16 * stride` `int range[]`.
 - Output: `p` rows of `ceil(e / 64)` longs, row `j` at `out + 8 * j * ceil(e / 64)`; bit `i % 64` of word `i / 64` is entity `i`. Returns the number of set bits, or `ERR_ARGS`.
+- `seen` (0 = none): a bitmap in the same layout, ORed into the output; must not overlap `out`. Java keeps bit (player, entity) set while the player's connection is in that entity's `seenBy` (flip it where stock adds or removes the pairing, a plain off-heap write). Then the output marks exactly the pairs where stock `updatePlayer` can do something: in range, or currently seen. For every other pair stock computes `flag = false` and calls `seenBy.remove` on an absent key, a no-op, so Java may skip it. This makes the kernel a conservative prefilter: Java still runs the stock method for every marked pair, so its result is stock's by construction.
+- Use in 1.18+ `ChunkMap.move(player)` (65.6% of main-thread CPU on vanilla 1.21.1 Super-Heavy per Track 3's profile, about 760 ns per pair in stock): one call per moving player (`p = 1`) over all tracked entities. Entities do not move between ticks except through packet handling (vehicles, teleports), so the entity columns can be written once per tick plus on each such move.
+
+## When native wins (break-even, measured end to end)
+
+Numbers include copying Java objects into the SoA buffers, the JNI call and reading every result back (`cargo run --release -p mchyper --example bench`, Java 21, results under `results/native-bench-*.jsonl`, rows in `PERF.md`). Below the break-even the agent should leave the call in Java.
+
+| kernel | break-even | at Super-Heavy size |
+| --- | --- | --- |
+| `trackXZ` | ~100–200 pairs (1 × 64: native 177 ns vs Java 146 ns; 4 × 256: 2.9× faster) | 100 players × 5,000 entities: 1.06 ms → 0.15 ms (6.9×) |
+| `aabbQuery` | ~400 boxes (128: 2.3× slower; 512: 1.4× faster) | 5,000 boxes × 5,000 queries: 6.7 ms → 1.6 ms (4.2×) |
+| `compress` (level 6) | ~1–2 KB per buffer (256 B: 12% slower; 1 KB: even; 4 KB: 1.6× faster) | whole chunks: 2.1× faster, 1.4% smaller |
+| `decompress` | every chunk size measured | real region chunks: 3.1× faster |
+
+## Snapshot rule (parity)
+
+The kernels answer against the data as passed. A batch is exact only if nothing it read changes before Java uses the answer the way stock would have computed it at that moment.
+
+- `trackXZ`: safe as one batch per tick in the tracking pass (stock reads positions after all entities have ticked; nothing moves during the sweep). Ranges and positions must be read the same way stock reads them in that pass.
+- `aabbQuery`: stock code such as `pushEntities` queries mid-tick while entities move one after another, so one batch at the start of the tick would read stale boxes and is **not** parity-safe there. It is safe only for queries issued against a fixed snapshot (a phase where no box in the batch moves between the copy and the query). A per-query form against a persistent native grid that Java updates when a box changes is the design that fits mid-tick queries; it is not in ABI 1 (see `docs/requests.md`).
 
 ## FFM fast path (Java 22+)
 
@@ -93,6 +113,6 @@ public final class Native {
     public static native long kernelContextNew();
     public static native void kernelContextFree(long ctx);
     public static native int aabbQuery(long ctx, int sectionFilter, long boxes, int n, int boxStride, long queries, int m, int queryStride, long offsets, long indices, int cap);
-    public static native long trackXZ(long ctx, int shape, long players, int p, int playerStride, long entities, int e, int entityStride, long out);
+    public static native long trackXZ(long ctx, int shape, long players, int p, int playerStride, long entities, int e, int entityStride, long seen, long out);
 }
 ```

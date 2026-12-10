@@ -242,7 +242,8 @@ pub unsafe extern "system" fn Java_mchyper_bridge_Native_trackXZ(
     entities: jlong,
     e: jint,
     entity_stride: jint,
+    seen: jlong,
     out: jlong,
 ) -> jlong {
-    unsafe { mchyper_track_xz(ctx as *mut _, shape, players as *const u8, p, player_stride, entities as *const u8, e, entity_stride, out as *mut u64) }
+    unsafe { mchyper_track_xz(ctx as *mut _, shape, players as *const u8, p, player_stride, entities as *const u8, e, entity_stride, seen as *const u64, out as *mut u64) }
 }

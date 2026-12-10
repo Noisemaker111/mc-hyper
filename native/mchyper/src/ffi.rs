@@ -200,7 +200,8 @@ fn side_ok(p: *const u8, n: i32, stride: i32) -> bool {
     n >= 0 && stride >= n && (n == 0 || !p.is_null())
 }
 
-/// Number of set bits, or `ERR_ARGS`. `out` gets `p * ceil(e / 64)` u64 words, row per player.
+/// Number of set bits, or `ERR_ARGS`. `out` gets `p * ceil(e / 64)` u64 words, row per player: the in-range bits ORed
+/// with `seen` (same layout; null = none). `seen` must not overlap `out`.
 ///
 /// # Safety
 /// Buffers valid as laid out in docs/bridge.md; `ctx` used by one thread at a time.
@@ -214,6 +215,7 @@ pub unsafe extern "C" fn mchyper_track_xz(
     entities: *const u8,
     e: i32,
     entity_stride: i32,
+    seen: *const u64,
     out: *mut u64,
 ) -> i64 {
     if ctx.is_null() || !(shape == track::CIRCLE || shape == track::SQUARE) || !side_ok(players, p, player_stride) || !side_ok(entities, e, entity_stride) {
@@ -227,6 +229,10 @@ pub unsafe extern "C" fn mchyper_track_xz(
         let ps = track::Side::from_raw(players, p as usize, player_stride as usize);
         let es = track::Side::from_raw(entities, e as usize, entity_stride as usize);
         let o = if words == 0 { &mut [][..] } else { std::slice::from_raw_parts_mut(out, words) };
-        track::sweep(shape, ps, es, o, &mut (*ctx).track) as i64
+        if !seen.is_null() && words > 0 && (seen as usize) < (out as usize) + 8 * words && (out as usize) < (seen as usize) + 8 * words {
+            return ERR_ARGS as i64;
+        }
+        let s = (!seen.is_null() && words > 0).then(|| std::slice::from_raw_parts(seen, words));
+        track::sweep(shape, ps, es, s, o, &mut (*ctx).track) as i64
     }
 }

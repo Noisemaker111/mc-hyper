@@ -255,6 +255,12 @@ public final class Harness {
         int pst = stride(np), est = stride(ne);
         ByteBuffer pb = alloc(20L * pst), eb = alloc(20L * est), out = alloc(8L * np * words);
         putSide(pb, px, pz, pr, pst);
+        ByteBuffer seen = alloc(8L * np * words);
+        for (int k = 0; k < np * words; k++) {
+            long v = next() & next() & next();
+            int valid = (k % words == words - 1 && ne % 64 != 0) ? ne % 64 : 64;
+            seen.putLong(8 * k, valid == 64 ? v : v & ((1L << valid) - 1));
+        }
         putSide(eb, ex, ez, er, est);
         for (int shape = 0; shape <= 1; shape++) {
             long[] want = new long[np * words];
@@ -291,15 +297,24 @@ public final class Harness {
             }
             for (int scalar = 0; scalar <= 1; scalar++) {
                 Native.forceScalar(scalar == 1);
-                long got = Native.trackXZ(ctx, shape, Native.address(pb), np, pst, Native.address(eb), ne, est, Native.address(out));
-                LongBuffer lb = out.asLongBuffer();
-                boolean same = got == bits;
-                for (int k = 0; same && k < want.length; k++) same = lb.get(k) == want[k];
-                if (!same) fail("track shape=" + shape + " scalar=" + scalar + " np=" + np + " ne=" + ne + " got " + got + " want " + bits);
+                for (int withSeen = 0; withSeen <= 1; withSeen++) {
+                    long expBits = 0;
+                    long[] exp = new long[want.length];
+                    for (int k = 0; k < want.length; k++) {
+                        exp[k] = want[k] | (withSeen == 1 ? seen.getLong(8 * k) : 0);
+                        expBits += Long.bitCount(exp[k]);
+                    }
+                    long got = Native.trackXZ(ctx, shape, Native.address(pb), np, pst, Native.address(eb), ne, est, withSeen == 1 ? Native.address(seen) : 0, Native.address(out));
+                    LongBuffer lb = out.asLongBuffer();
+                    boolean same = got == expBits;
+                    for (int k = 0; same && k < exp.length; k++) same = lb.get(k) == exp[k];
+                    if (!same) fail("track shape=" + shape + " scalar=" + scalar + " seen=" + withSeen + " np=" + np + " ne=" + ne + " got " + got + " want " + expBits);
+                }
             }
             Native.forceScalar(false);
             trackPairs += np * ne;
         }
+        Native.freeAligned(seen);
         Native.freeAligned(pb);
         Native.freeAligned(eb);
         Native.freeAligned(out);
@@ -588,14 +603,14 @@ public final class Harness {
             public void run() {
                 for (int i = 0; i < np; i++) { pb.putDouble(8 * i, ps[i].x); pb.putDouble(8 * (pst + i), ps[i].z); pb.putInt(16 * pst + 4 * i, ps[i].range); }
                 for (int i = 0; i < ne; i++) { eb.putDouble(8 * i, es[i].x); eb.putDouble(8 * (est + i), es[i].z); eb.putInt(16 * est + 4 * i, es[i].range); }
-                long bits = Native.trackXZ(ctx, 0, pa, np, pst, ea, ne, est, oa);
+                long bits = Native.trackXZ(ctx, 0, pa, np, pst, ea, ne, est, 0, oa);
                 long s = 0; // read every word back, as the caller walking set bits would
                 for (int w = 0; w < np * words; w++) s ^= out.getLong(8 * w);
                 sink = bits + s;
             }
         };
         Runnable callOnly = new Runnable() {
-            public void run() { sink = Native.trackXZ(ctx, 0, pa, np, pst, ea, ne, est, oa); }
+            public void run() { sink = Native.trackXZ(ctx, 0, pa, np, pst, ea, ne, est, 0, oa); }
         };
         int reps = Math.max(20, 20_000_000 / Math.max(np * ne, 1));
         for (int w = 0; w < 3; w++) { time(java, reps); time(nat, reps); time(callOnly, reps); }
@@ -606,6 +621,72 @@ public final class Harness {
         emit("track", "native-call-scalar", ne, np, time(callOnly, reps), "");
         Native.forceScalar(false);
         Native.freeAligned(pb); Native.freeAligned(eb); Native.freeAligned(out);
+    }
+
+    /** ChunkMap.move shape: each moving player checks every tracked entity (p = 1 per call), entity columns written
+     *  once per tick, the player's seen row ORed in, then Java walks the marked entities (what it would hand to the
+     *  stock updatePlayer). The Java variant is only the range math on objects; stock pays ~760 ns per pair on top. */
+    static void benchMove(final long ctx, final int np, final int ne, final double spread) {
+        final Ent[] ps = new Ent[np], es = new Ent[ne];
+        int[] normal = {48, 64, 80, 128, 160};
+        for (int k = 0; k < np + ne; k++) {
+            Ent e = new Ent();
+            e.x = (f() - 0.5) * spread; e.z = (f() - 0.5) * spread;
+            e.range = k < np ? 160 : normal[(int) ((next() >>> 1) % normal.length)];
+            if (k < np) ps[k] = e; else es[k - np] = e;
+        }
+        final int words = (ne + 63) / 64, est = stride(ne);
+        final ByteBuffer pb = alloc(128), eb = alloc(20L * est), out = alloc(8L * words), seen = alloc(8L * np * words);
+        final long pa = Native.address(pb), ea = Native.address(eb), oa = Native.address(out), sa = Native.address(seen);
+        // seen rows: the entities each player saw after the previous tick (in range then)
+        for (int p = 0; p < np; p++) for (int i = 0; i < ne; i++) {
+            double dx = ps[p].x - es[i].x, dz = ps[p].z - es[i].z, r = Math.min(es[i].range, ps[p].range);
+            if (dx * dx + dz * dz <= r * r) seen.putLong(8 * (p * words + i / 64), seen.getLong(8 * (p * words + i / 64)) | (1L << (i % 64)));
+        }
+        Runnable snapshot = new Runnable() {
+            public void run() {
+                for (int i = 0; i < ne; i++) { eb.putDouble(8 * i, es[i].x); eb.putDouble(8 * (est + i), es[i].z); eb.putInt(16 * est + 4 * i, es[i].range); }
+            }
+        };
+        Runnable java = new Runnable() {
+            public void run() {
+                long in = 0;
+                for (Ent p : ps) for (Ent e : es) {
+                    double dx = p.x - e.x, dz = p.z - e.z, r = (double) Math.min(e.range, p.range);
+                    if (dx * dx + dz * dz <= r * r) in++;
+                }
+                sink = in;
+            }
+        };
+        final long[] marked = new long[1];
+        Runnable nat = new Runnable() {
+            public void run() {
+                long m = 0;
+                for (int p = 0; p < np; p++) {
+                    pb.putDouble(0, ps[p].x); pb.putDouble(32, ps[p].z); pb.putInt(64, ps[p].range);
+                    Native.trackXZ(ctx, 0, pa, 1, 4, ea, ne, est, sa + 8L * p * words, oa);
+                    for (int w = 0; w < words; w++) {
+                        long bits = out.getLong(8 * w);
+                        while (bits != 0) { m += (w << 6) + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    }
+                }
+                marked[0] = m;
+            }
+        };
+        snapshot.run();
+        // count the marked pairs once
+        long count = 0;
+        for (int p = 0; p < np; p++) {
+            pb.putDouble(0, ps[p].x); pb.putDouble(32, ps[p].z); pb.putInt(64, ps[p].range);
+            count += Native.trackXZ(ctx, 0, pa, 1, 4, ea, ne, est, sa + 8L * p * words, oa);
+        }
+        int reps = 50;
+        for (int w = 0; w < 5; w++) { java.run(); nat.run(); snapshot.run(); }
+        String extra = ",\"spread\":" + spread + ",\"marked_pairs\":" + count + ",\"pairs\":" + (long) np * ne;
+        emit("move", "java-math", ne, np, time(java, reps), extra);
+        emit("move", "native-e2e", ne, np, time(nat, reps), extra);
+        emit("move", "entity-snapshot", ne, np, time(snapshot, reps), extra);
+        Native.freeAligned(pb); Native.freeAligned(eb); Native.freeAligned(out); Native.freeAligned(seen);
     }
 
     static void benchCompression(List<byte[]> raws) throws Exception {
@@ -729,7 +810,7 @@ public final class Harness {
             // argument checks
             if (Native.aabbQuery(ctx, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0) != Native.ERR_ARGS) fail("bad section flag accepted");
             if (Native.aabbQuery(ctx, 0, 0, 5, 4, 0, 0, 0, 0, 0, 0) != Native.ERR_ARGS) fail("stride < n accepted");
-            if (Native.trackXZ(ctx, 9, 0, 0, 0, 0, 0, 0, 0) != Native.ERR_ARGS) fail("bad shape accepted");
+            if (Native.trackXZ(ctx, 9, 0, 0, 0, 0, 0, 0, 0, 0) != Native.ERR_ARGS) fail("bad shape accepted");
             if (Native.address(ByteBuffer.allocate(8)) != 0) fail("heap buffer has an address");
             ByteBuffer a = Native.allocAligned(1000);
             if (Native.address(a) % 64 != 0) fail("allocAligned not 64-byte aligned");
@@ -760,6 +841,8 @@ public final class Harness {
         } else {
             for (int n : new int[]{16, 48, 128, 512, 2000, 5000, 20000}) benchAabb(ctx, n);
             for (int[] d : new int[][]{{1, 64}, {4, 256}, {10, 1000}, {20, 2000}, {100, 5000}}) benchTrack(ctx, d[0], d[1]);
+            benchMove(ctx, 80, 5200, 400);  // Track 3 Super-Heavy: 80 bots, 5,200 mobs, everyone near spawn
+            benchMove(ctx, 80, 5200, 4000); // same crowd spread over a 4,000-block square
             if (!raws.isEmpty()) benchCompression(raws);
         }
         Native.kernelContextFree(ctx);

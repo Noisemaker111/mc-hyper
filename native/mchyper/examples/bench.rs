@@ -51,7 +51,7 @@ fn main() {
     // ---- tracking sweep: kernel only. Floor: 4 f64 lanes/op, ~7 vector ops per 4 pairs at ~2 ops/cycle on 4.2 GHz,
     // so ~0.9 ns per 4 pairs; 500k pairs (100 players x 5,000 entities) -> ~105 us of pure ALU at 1 core.
     let mut r = Rng(42);
-    for &(np, ne) in &[(1usize, 64usize), (10, 1000), (100, 5000), (100, 20000)] {
+    for &(np, ne) in &[(1usize, 64usize), (10, 1000), (100, 5000), (100, 20000), (1, 5200)] {
         let p: Vec<(f64, f64, i32)> = (0..np).map(|_| ((r.f() - 0.5) * 2000.0, (r.f() - 0.5) * 2000.0, 160)).collect();
         let e: Vec<(f64, f64, i32)> = (0..ne).map(|_| ((r.f() - 0.5) * 2000.0, (r.f() - 0.5) * 2000.0, [48, 64, 80, 128, 160][(r.next() % 5) as usize])).collect();
         let (px, pz, pr): (Vec<f64>, Vec<f64>, Vec<i32>) = (p.iter().map(|v| v.0).collect(), p.iter().map(|v| v.1).collect(), p.iter().map(|v| v.2).collect());
@@ -63,7 +63,7 @@ fn main() {
         let reps = (50_000_000 / (np * ne)).clamp(20, 20000);
         for (variant, avx2) in [("rust-scalar", false), ("rust-avx2", true)] {
             let ns = best_ns(reps, || {
-                black_box(track::sweep_with(avx2, track::CIRCLE, ps, es, &mut out, &mut sc));
+                black_box(track::sweep_with(avx2, track::CIRCLE, ps, es, None, &mut out, &mut sc));
             });
             let pairs = (np * ne) as f64;
             rec(format!(

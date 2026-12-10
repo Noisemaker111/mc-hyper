@@ -60,19 +60,23 @@ pub fn pair(shape: i32, px: f64, pz: f64, pr: i32, ex: f64, ez: f64, er: i32) ->
     }
 }
 
-/// Parity reference. `out` has `players.len() * words(entities.len())` words; returns the number of set bits.
-pub fn sweep_reference(shape: i32, players: Side, entities: Side, out: &mut [u64]) -> u64 {
+/// Parity reference. `out` has `players.len() * words(entities.len())` words: the in-range bits, ORed with `seen`
+/// (same layout) when given; returns the number of set bits.
+pub fn sweep_reference(shape: i32, players: Side, entities: Side, seen: Option<&[u64]>, out: &mut [u64]) -> u64 {
     let w = words(entities.len());
     let mut total = 0;
     for p in 0..players.len() {
         let row = &mut out[p * w..(p + 1) * w];
-        row.fill(0);
+        match seen {
+            Some(s) => row.copy_from_slice(&s[p * w..(p + 1) * w]),
+            None => row.fill(0),
+        }
         for e in 0..entities.len() {
             if pair(shape, players.x[p], players.z[p], players.range[p], entities.x[e], entities.z[e], entities.range[e]) {
                 row[e / 64] |= 1 << (e % 64);
-                total += 1;
             }
         }
+        total += row.iter().map(|x| x.count_ones() as u64).sum::<u64>();
     }
     total
 }
@@ -83,18 +87,18 @@ pub struct Scratch {
     r2: Vec<f64>,
 }
 
-pub fn sweep(shape: i32, players: Side, entities: Side, out: &mut [u64], scratch: &mut Scratch) -> u64 {
-    sweep_with(crate::cpu::use_avx2(), shape, players, entities, out, scratch)
+pub fn sweep(shape: i32, players: Side, entities: Side, seen: Option<&[u64]>, out: &mut [u64], scratch: &mut Scratch) -> u64 {
+    sweep_with(crate::cpu::use_avx2(), shape, players, entities, seen, out, scratch)
 }
 
 /// `avx2 = false` runs the scalar reference (also the fallback on CPUs without AVX2).
-pub fn sweep_with(avx2: bool, shape: i32, players: Side, entities: Side, out: &mut [u64], scratch: &mut Scratch) -> u64 {
+pub fn sweep_with(avx2: bool, shape: i32, players: Side, entities: Side, seen: Option<&[u64]>, out: &mut [u64], scratch: &mut Scratch) -> u64 {
     #[cfg(target_arch = "x86_64")]
     if avx2 {
-        return unsafe { avx::sweep(shape, players, entities, out, scratch) };
+        return unsafe { avx::sweep(shape, players, entities, seen, out, scratch) };
     }
     let _ = (scratch, avx2);
-    sweep_reference(shape, players, entities, out)
+    sweep_reference(shape, players, entities, seen, out)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -107,17 +111,22 @@ mod avx {
     const TILE: usize = 1024;
 
     #[target_feature(enable = "avx2")]
-    pub unsafe fn sweep(shape: i32, players: Side, entities: Side, out: &mut [u64], scratch: &mut Scratch) -> u64 {
+    pub unsafe fn sweep(shape: i32, players: Side, entities: Side, seen: Option<&[u64]>, out: &mut [u64], scratch: &mut Scratch) -> u64 {
         let ne = entities.len();
         let w = words(ne);
         // For non-negative ranges, (double) min(a, b) squared == min(fl(a*a), fl(b*b)) (squaring and rounding are
         // both monotonic), so the per-pair int min, convert and multiply become one min_pd on precomputed squares.
-        let nonneg = entities.range.iter().all(|&r| r >= 0) && players.range.iter().all(|&r| r >= 0);
+        // Precomputing pays only when several players reuse it; with one player per call (ChunkMap.move) it would cost
+        // as much as the sweep, so small batches take the per-pair min/convert/multiply path (same result).
+        let nonneg = players.len() >= 4 && entities.range.iter().all(|&r| r >= 0) && players.range.iter().all(|&r| r >= 0);
         if shape == CIRCLE && nonneg {
             scratch.r2.clear();
             scratch.r2.extend(entities.range.iter().map(|&r| (r as f64) * (r as f64)));
         }
-        out[..players.len() * w].fill(0);
+        match seen {
+            Some(s) => out[..players.len() * w].copy_from_slice(&s[..players.len() * w]),
+            None => out[..players.len() * w].fill(0),
+        }
         let mut t = 0;
         while t < ne {
             let te = (t + TILE).min(ne);
@@ -137,7 +146,7 @@ mod avx {
     }
 
     /// Entities `t..te` (t a multiple of 64) for one player. MODE 0: circle with precomputed r², 1: circle with
-    /// per-pair int min (negative ranges present), 2: square.
+    /// per-pair int min (small batches or negative ranges), 2: square.
     #[inline(always)]
     unsafe fn tile<const MODE: u8>(players: Side, p: usize, entities: Side, r2: &[f64], t: usize, te: usize, row: &mut [u64]) {
         let (px, pz, pr) = (players.x[p], players.z[p], players.range[p]);
@@ -175,7 +184,7 @@ mod avx {
                 for k in 0..16 {
                     word |= lanes4(i + 4 * k) << (4 * k);
                 }
-                *row.get_unchecked_mut(i >> 6) = word;
+                *row.get_unchecked_mut(i >> 6) |= word;
                 i += 64;
             }
             let mut word = 0u64;
@@ -251,11 +260,20 @@ mod tests {
             let e = make(&mut r, ne, weird);
             let (ps, es) = (Side { x: &p.0, z: &p.1, range: &p.2 }, Side { x: &e.0, z: &e.1, range: &e.2 });
             for shape in [CIRCLE, SQUARE] {
-                let mut want = vec![0; np * words(ne)];
-                let wt = sweep_reference(shape, ps, es, &mut want);
-                let mut got = vec![!0; np * words(ne)];
-                let gt = sweep_with(std::arch::is_x86_feature_detected!("avx2"), shape, ps, es, &mut got, &mut scratch);
-                assert_eq!((gt, &got), (wt, &want), "round {round} shape {shape}");
+                // seen mask: sparse random bits, only on real entity slots (tail bits of the last word stay 0)
+                let seen: Vec<u64> = (0..np * words(ne))
+                    .map(|k| {
+                        let valid = if (k % words(ne)) == words(ne) - 1 && ne % 64 != 0 { (1u64 << (ne % 64)) - 1 } else { !0 };
+                        r.next() & r.next() & r.next() & valid
+                    })
+                    .collect();
+                for s in [None, Some(seen.as_slice())] {
+                    let mut want = vec![0; np * words(ne)];
+                    let wt = sweep_reference(shape, ps, es, s, &mut want);
+                    let mut got = vec![!0; np * words(ne)];
+                    let gt = sweep_with(std::arch::is_x86_feature_detected!("avx2"), shape, ps, es, s, &mut got, &mut scratch);
+                    assert_eq!((gt, &got), (wt, &want), "round {round} shape {shape} seen {}", s.is_some());
+                }
             }
         }
     }
@@ -268,9 +286,9 @@ mod tests {
         let ps = Side { x: &px, z: &pz, range: &pr };
         let es = Side { x: &ex, z: &ez, range: &er };
         let mut got = vec![0u64; 1];
-        sweep(CIRCLE, ps, es, &mut got, &mut Scratch::default());
+        sweep(CIRCLE, ps, es, None, &mut got, &mut Scratch::default());
         assert_eq!(got[0], 0b00101);
-        sweep(SQUARE, ps, es, &mut got, &mut Scratch::default());
+        sweep(SQUARE, ps, es, None, &mut got, &mut Scratch::default());
         assert_eq!(got[0], 0b10101);
     }
 }
