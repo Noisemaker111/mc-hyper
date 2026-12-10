@@ -26,6 +26,21 @@ Floors are computed from the hardware numbers above for the Super-Heavy scenario
 | region/NBT save | dirty chunks only, off the main thread | 0 on the tick | not seen in the 60 s window (autosave every 5 min) | — |
 | GC | allocation rate × pause model; off-heap hot state removes the churn | ~0 ms pauses (ZGC/Shenandoah or no churn) | G1, 6 GB heap: 325 ms of pauses per minute, max 23 ms | — |
 
+## Stock baselines
+
+One row per target × scenario, stock server, bots on the same box in their own cgroup (server 4 cores, bots 1.5). Main CPU and wall are per tick; MSPT is the game's own number (in-tick only, see above). "Other CPU" is what the rest of the box used during the window. Repeats add a ± spread when they land.
+
+| target | scenario | TPS | main CPU ms/tick | wall ms/tick | MSPT avg / p99 | GC ms/min (max) | Netty CPU % | bots CPU % | RTT p50 ms | other CPU % | JSONL |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| vanilla 1.21.1 | Super-Heavy (80 bots, ~5,950 entities) | 1.87 | 484 (profile) | 535 | 161 / 365 | 325 (23) | 28 | 7.1 | 2,922 | 311 | [prof](results/20261210-054645-vanilla-1.21.1-heavy-stock-prof.jsonl) |
+| Forge 1.20.1 + 31 mod jars | Super-Heavy (80 bots, ~6,100 entities) | 1.10 | 871 | 909 | 524 / 1,076 | 748 (126) | 66 | 23.7 | 3,950 | 306 | [prof](results/20261210-064655-forge-1.20.1-heavy-stock-prof.jsonl) |
+| vanilla 1.21.1 | Load (20 bots) | running | | | | | | | | | |
+| Forge 1.20.1 + 31 mod jars | Load (20 bots) | running | | | | | | | | | |
+| vanilla 1.21.1 | Idle | running | | | | | | | | | |
+| Forge 1.20.1 + 31 mod jars | Idle | running | | | | | | | | | |
+
+Forge Super-Heavy profile (main thread, ms/tick): entity ticking 414 (movement + collision 116, goal selectors 82, `getEntities` 53, brains 39, pathfinding 33), between-tick tracking 228, chunk tick 16, chunk sending 15. Code in the mods' own packages is only ~4% of samples (Mixin-merged code counts as the game's), and itable/vtable stubs are 17%: the same hot loops as vanilla, made ~3× heavier by more entity types and deeper call chains, not a few slow mods.
+
 ## Assumptions (law, requirement or choice)
 
 | assumption | kind | note |
@@ -51,3 +66,16 @@ Floors are computed from the hardware numbers above for the Super-Heavy scenario
 ## Parity oracle
 
 `bun tools/oracle.ts prove --target <t>` (≈6 min on vanilla) learns the stock noise mask and proves the oracle; `bun tools/oracle.ts run --target <t> --agent <jar> --name hyper` then `bun tools/oracle.ts compare <stock>/snap.json <hyper>/snap.json` is the gate for any patch (exit 1 on any difference outside the committed mask). It covers sliding and wall contact at 4 speeds on two floors, a 1-wide gap that a 0.6-wide mob fits and a 0.9-wide mob does not, drops onto 20 partial block shapes, a crowd of 16 mobs pushing each other, water flow, minecarts, boats, falling blocks and arrows. It does not cover mob AI (random by design); the bench's run-level counts do that coarsely.
+
+## Networking (Track 3, io_uring)
+
+Two tools, both A/B against stock epoll on this box:
+
+- `bun tools/netbench.ts --label L -- --players N --packets P --size B` runs the same Minecraft-shaped traffic (N sockets, P frames of B bytes per player per tick at 20 Hz, one 40-byte move back per player per tick) through three server loops in `native/mchyper-net`: epoll with one `write` per packet (Netty's worst case), epoll with one `write` per player per tick (Netty's flush batching), and raw `io_uring` (one registered buffer per player, one `WriteFixed` per player, one `submit` per tick, multishot `RecvMulti` into a provided-buffer group). It reports server CPU µs per tick, ns per packet, syscalls per tick and send→receive latency, interleaved over repeats.
+- `bun tools/bench.ts ab --b-name uring --b-agent @netswap` runs the real server with Netty's own socket on Netty's io_uring transport (`tools/netswap`, test-only: swaps `EpollServerSocketChannel`/`EpollEventLoopGroup` for the incubator's `IOUring*` classes built on the same Netty 4.1.97; nothing else changes). bench records Netty-thread CPU split into user and kernel time, so the kernel share bounds what any transport change can save.
+
+Found so far:
+
+- **Buffer rings are unavailable on this kernel.** `IORING_REGISTER_PBUF_RING` returns `EINVAL` on 6.8.0-151 even through the raw syscall with a page-aligned ring, so `mchyper-net` falls back to legacy `IORING_OP_PROVIDE_BUFFERS` (same multishot receive, one extra SQE per re-provided buffer, batched into the next submit). The backend reports which path it took (`uring` vs `uring-legacy-pbuf`).
+- **Syscalls per tick, first small run** (4 players × 10 packets): epoll per packet 48, epoll batched 10.4, io_uring 1.0. CPU per tick 301 / 73 / 62.5 µs. Full-size runs at the Super-Heavy and Load shapes are queued.
+- **Vanilla 1.21.1 cannot load Netty's io_uring transport by itself.** The bundler loads Netty in its own `URLClassLoader`, and Netty's `NativeLibraryLoader` binds the `.so` to whichever loader resolves `NativeLibraryUtil`, so JNI could not see the transport classes until the test loader defined its own copy. Forge 1.20.1 ships Netty 4.1.82 in a module layer; the A/B runs on vanilla first.
