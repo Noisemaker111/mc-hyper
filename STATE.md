@@ -33,3 +33,9 @@ One drop-in (`-javaagent:mc-hyper.jar` + `libmchyper.so`) that makes any Minecra
 
 - Which stages dominate stock MSPT on each scenario (profiles pending).
 - Whether a version-agnostic structural match can find entity collision and tracking safely on 1.12.2 through 1.21.x, or only JDK/library-level hooks (compression, Netty, GC) are truly version-agnostic.
+
+## Client side (idea, not started; Jon's call on when)
+
+Sodium's approach (compact vertices, one GPU buffer per region with multidraw, visibility culling, off-thread meshing into native memory) is the client-side version of this project; Nvidium (mesh shaders) and VulkanMod go further. If it starts, it reuses:
+- `~/Projects/modding-accelerator/coverage/changes/*.json`: the game's change map between every version pair from 1.10.2 to 26.2, including rendering, so version-to-version renderer changes are looked up, not rediscovered.
+- GPU proofs on Jon's RTX 3070 through `pc-sandbox` with `compute run --need rtx3070`, the client always on a hidden desktop (never on Jon's screen; pattern in `asa-render/lib/hidden-launch.ts`); builds and headless checks stay on dev-box.
