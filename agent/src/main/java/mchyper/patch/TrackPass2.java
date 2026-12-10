@@ -92,6 +92,7 @@ public final class TrackPass2 implements Opcodes {
             if (getOwner != null ? Sym.find(cn, member, s.pos.desc) != null : hasField(cn, member)) break;
         }
         if (d == null) throw new Exception(member + " not declared on " + owner + " or above");
+        if (!mchyper.bridge.Bridge.visibleFrom(d.getClassLoader())) throw new Exception(d.getName() + "'s loader does not resolve the bridge classes to the agent's");
         final String dn = d.getName().replace('.', '/');
         final String gName = getOwner != null ? member : null, gDesc = getOwner != null ? s.pos.desc : null;
         final String fieldIfDirect = getOwner == null ? member : null;

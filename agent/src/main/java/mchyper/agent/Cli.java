@@ -111,6 +111,7 @@ public final class Cli {
                 mchyper.patch.TrackShape.Spec spec = mchyper.patch.TrackShape.analyze(from, l.tracker, l.update, l.desc);
                 byte[] ops = mchyper.patch.TrackShape.generate(l.tracker, l.update, l.desc, spec, l.tracker.substring(0, l.tracker.lastIndexOf('/') + 1) + "MchyperTrackOps");
                 System.out.println("  accessors " + ops.length + " bytes: ex=" + spec.ex + " ez=" + spec.ez + " px=" + spec.px + " pz=" + spec.pz + " seen=" + spec.seenSet + ".contains(" + spec.seenKey + ")");
+                System.out.println("  pass 2: " + (spec.p2fail != null ? "no (" + spec.p2fail + ")" : "entity " + spec.ent + ", position " + spec.pos + " (barrier on the field it returns, checked when armed), watcher set field " + spec.seenField + " " + spec.seenFieldDesc));
             }
             for (String r : f.rejected) System.out.println("STOCK " + r);
         }
