@@ -98,7 +98,8 @@ function launchArgs(v: VersionJson, o: { classpath: string[]; mainClass: string;
 
 function optionsTxt(rd: number): string {
   return [
-    `renderDistance:${rd}`, "simulationDistance:5", "maxFps:260", "enableVsync:false", "pauseOnLostFocus:false", 'renderClouds:"false"',
+    // inactivityFpsLimit "afk" (the default) caps the game at 30 fps after a minute without input: a scripted camera is no input.
+    `renderDistance:${rd}`, "simulationDistance:5", "maxFps:260", "enableVsync:false", 'inactivityFpsLimit:"minimized"', "pauseOnLostFocus:false", 'renderClouds:"false"',
     "chatVisibility:2", "onboardAccessibility:false", "tutorialStep:none", "soundCategory_master:0.0", "narrator:0", "fullscreen:false",
     "guiScale:2", "skipMultiplayerWarning:true", "joinedFirstServer:true", "hideServerAddress:true", "autoJump:false",
   ].join("\n") + "\n";
@@ -108,7 +109,46 @@ function optionsTxt(rd: number): string {
 
 type Ctx = { o: Opts; v: VersionJson; java: string; client: Awaited<ReturnType<typeof fetchClient>>; probe: { agent: string; boot: string }; fabric?: Awaited<ReturnType<typeof fetchFabric>>; mods: Record<string, { path: string; version: string }>; format: [number, number] };
 
-type RunOut = { ok: boolean; reason: string; backend?: string; dir: string; probe: string; shots: Record<string, string>; settle: Record<string, ReturnType<typeof diff>> };
+type RunOut = {
+  ok: boolean; reason: string; backend?: string; dir: string; probe: string; shots: Record<string, string>; settle: Record<string, ReturnType<typeof diff>>;
+  /** Wall-clock (harness) time each seg/end mark appeared in the game log, and nvidia-smi samples over the run: GPU busy per segment. */
+  marksWall: { label: string; at: number }[]; gpuSamples: { at: number; util: number; mhz: number }[];
+  /** Game log lines naming a mod's renderer state (e.g. Nvidium enabling or refusing), so "active" is read, not assumed. */
+  modLines: string[];
+};
+
+/** nvidia-smi sampling every 100 ms while a client runs (Windows GPU box): utilisation % = share of time a kernel/draw was executing. */
+function gpuSampler(): { samples: RunOut["gpuSamples"]; stop: () => void } {
+  const samples: RunOut["gpuSamples"] = [];
+  if (!IS_WIN || !Bun.which("nvidia-smi")) return { samples, stop: () => {} };
+  const p = Bun.spawn(["nvidia-smi", "--query-gpu=utilization.gpu,clocks.gr", "--format=csv,noheader,nounits", "-lms", "100"], { stdout: "pipe", stderr: "ignore", windowsHide: true });
+  void (async () => {
+    let buf = "";
+    for await (const chunk of p.stdout as ReadableStream<Uint8Array>) {
+      buf += new TextDecoder().decode(chunk);
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const [u, c] = buf.slice(0, nl).split(",").map((s) => +s.trim());
+        buf = buf.slice(nl + 1);
+        if (Number.isFinite(u)) samples.push({ at: Date.now(), util: u, mhz: c });
+      }
+    }
+  })();
+  return { samples, stop: () => p.kill() };
+}
+
+/** Mean GPU utilisation over one segment's wall window (holds: second half, like the frame stats). */
+function segGpu(r: RunOut, seg: string): { gpu_util: number; gpu_mhz: number } | null {
+  const i = r.marksWall.findIndex((m) => m.label === `seg:${seg}`);
+  if (i < 0 || !r.marksWall[i + 1]) return null;
+  let a = r.marksWall[i].at;
+  const b = r.marksWall[i + 1].at;
+  if (seg === "settle" || seg.startsWith("hold")) a = (a + b) / 2;
+  const s = r.gpuSamples.filter((x) => x.at > a && x.at <= b);
+  if (s.length < 3) return null;
+  const m = (k: "util" | "mhz") => Math.round((s.reduce((n, x) => n + x[k], 0) / s.length) * 10) / 10;
+  return { gpu_util: m("util"), gpu_mhz: m("mhz") };
+}
 
 async function runClient(ctx: Ctx, cfgName: string, dir: string, worldSrc: string, path: Path, shots: boolean): Promise<RunOut> {
   const { o, v } = ctx;
@@ -159,7 +199,8 @@ async function runClient(ctx: Ctx, cfgName: string, dir: string, worldSrc: strin
     hiddenWin = h.windows;
   }
 
-  const out: RunOut = { ok: false, reason: "", dir, probe: probeOut, shots: {}, settle: {} };
+  const gpuS = gpuSampler();
+  const out: RunOut = { ok: false, reason: "", dir, probe: probeOut, shots: {}, settle: {}, marksWall: [], gpuSamples: gpuS.samples, modLines: [] };
   const logFile = join(gameDir, "logs", "latest.log");
   let pos = 0, partial = "", lastGrowth = Date.now(), lastProbe = 0, lastMark = Date.now(), endAt = 0;
   let fellBack = false;
@@ -199,8 +240,10 @@ async function runClient(ctx: Ctx, cfgName: string, dir: string, worldSrc: strin
             const line = partial.slice(0, nl);
             partial = partial.slice(nl + 1);
             const m = /hyper:(cp|seg|end)(?::([A-Za-z0-9_.-]+))?/.exec(line);
+            if (/nvidium|sodium/i.test(line) && /enabl|disabl|requirement|support|not |active|mesh/i.test(line) && out.modLines.length < 40) out.modLines.push(line.trim().slice(0, 300));
             if (m) {
               lastMark = Date.now();
+              if (m[1] === "seg" || m[1] === "end") out.marksWall.push({ label: m[1] === "end" ? "end" : `seg:${m[2]}`, at: Date.now() });
               if (m[1] === "cp" && shots) {
                 grab(m[2]);
                 pending.push({ at: Date.now() + 1500, label: `${m[2]}-b` });
@@ -259,6 +302,7 @@ async function runClient(ctx: Ctx, cfgName: string, dir: string, worldSrc: strin
   } finally {
     proc.stop();
     display?.stop();
+    gpuS.stop();
   }
   for (const f of readdirSync(shotDir).filter((f) => f.endsWith(".rgba"))) {
     const png = join(shotDir, f.replace(/\.rgba$/, ".png"));
@@ -355,9 +399,14 @@ async function run(o: Opts) {
       const p = parse(text);
       const info = Object.assign({}, ...p.info);
       const segs = segments(p);
-      for (const s of segs) summary.push(JSON.stringify({ run: runId, config: cfg, rep, ok: r.ok, ...s }));
+      for (const s of segs) {
+        // GPU busy per frame = share of the segment the GPU was executing × mean frame time (gpu_p50 is the GPU's frame period, not its busy time).
+        const g = segGpu(r, s.segment as string);
+        const busy = g && typeof s.fps === "number" ? Math.round((g.gpu_util / 100) * (1000 / s.fps) * 1000) / 1000 : null;
+        summary.push(JSON.stringify({ run: runId, config: cfg, rep, ok: r.ok, ...s, ...(g ?? {}), gpu_busy_ms: busy }));
+      }
       const whole = p.frames.length > 2 ? frameStats(p.frames, p.threads) : null;
-      summary.push(JSON.stringify({ run: runId, config: cfg, rep, ok: r.ok, reason: r.reason, segment: "_run", renderer: info.glRenderer ?? null, glVersion: info.glVersion ?? null, frameKind: info.frameKind ?? null, hooks: p.hooks.length, notes: p.notes, settle: r.settle, topThreads: topThreads(p), callers: Object.fromEntries(Object.entries(p.callers).sort((a, b) => b[1] - a[1]).slice(0, 30)), ...(whole ?? {}) }));
+      summary.push(JSON.stringify({ run: runId, config: cfg, rep, ok: r.ok, reason: r.reason, segment: "_run", renderer: info.glRenderer ?? null, glVersion: info.glVersion ?? null, frameKind: info.frameKind ?? null, hooks: p.hooks.length, notes: p.notes, settle: r.settle, modLines: r.modLines, gpuSamples: r.gpuSamples.length, topThreads: topThreads(p), callers: Object.fromEntries(Object.entries(p.callers).sort((a, b) => b[1] - a[1]).slice(0, 30)), ...(whole ?? {}) }));
       // Small previews go in git; full-size shots stay in .runs.
       for (const [label, f] of Object.entries(r.shots)) {
         if (label.endsWith("-b")) continue;
@@ -413,7 +462,7 @@ async function parity(runId: string) {
 
 function report(runId: string) {
   const rows = readFileSync(join(RESULTS, runId, "summary.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  const cols = ["config", "rep", "segment", "fps", "ft_p50", "ft_p95", "ft_p99", "cpu_p50", "gpu_p50", "calls", "drawCalls", "draws", "upload_MBps", "copy_MBps"];
+  const cols = ["config", "rep", "segment", "fps", "ft_p50", "ft_p95", "ft_p99", "cpu_mean", "gpu_p50", "gpu_util", "gpu_busy_ms", "calls", "drawCalls", "draws", "upload_MBps", "copy_MBps"];
   console.log(`\nresults/client/${runId}/summary.jsonl`);
   console.log(cols.join("\t") + "\tmesh cores\tserver cores");
   for (const r of rows.filter((r) => r.segment !== "_run")) console.log(cols.map((c) => r[c] ?? "-").join("\t") + `\t${r.cores?.mesh ?? "-"}\t${r.cores?.server ?? "-"}`);
@@ -421,7 +470,7 @@ function report(runId: string) {
   const par = join(RESULTS, runId, "parity.jsonl");
   if (existsSync(par)) {
     console.log("\nparity vs vanilla-gl r1 (% pixels off by > 8/255, mean abs diff)");
-    for (const l of readFileSync(par, "utf8").trim().split("\n").map((x) => JSON.parse(x))) console.log(`${l.other}\t${l.label}\t${l.missing ? "missing" : `${l.pctOver8}%\t${l.meanAbs}\tpsnr ${l.psnr}`}`);
+    for (const l of readFileSync(par, "utf8").split("\n").filter(Boolean).map((x) => JSON.parse(x))) console.log(`${l.other}\t${l.label}\t${l.missing ? "missing" : `${l.pctOver8}%\t${l.meanAbs}\tpsnr ${l.psnr}`}`);
   }
 }
 
