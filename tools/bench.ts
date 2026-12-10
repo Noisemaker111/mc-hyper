@@ -11,7 +11,7 @@ import { $ } from "bun";
 import { TARGETS, SCENARIOS, type Target, type Scenario } from "./targets.ts";
 import { ROOT, CACHE, asyncProfiler, netswapAgent } from "./lib/fetch.ts";
 import { runCleanups, stopScope, onCleanup } from "./lib/server.ts";
-import { prepareServer, cgroupOf, waitForQuietBox as waitForQuietBoxIn, startServer as startServerIn, type Prepared } from "./lib/launch.ts";
+import { prepareServer, cgroupOf, waitForQuietBox as waitForQuietBoxIn, startServer as startServerIn, releaseBox, type Prepared } from "./lib/launch.ts";
 import { threadIo, summary, cgroupCpuUs, cgroupMemBytes, boxCpu, loadavg, mean, stdev } from "./lib/stats.ts";
 import { readNbtFile } from "./lib/nbt.ts";
 import { CAPTURE_TICKS, VIEW, layoutKey, baseArea, forceloadCmds, waitLoaded, writeDatapack, copyWorld, templateDir, hasTemplate } from "./lib/world.ts";
@@ -112,6 +112,7 @@ async function ensureTemplate(t: Target, s: Scenario, prep: Prepared) {
     await rcon.cmd("save-all flush");
   } finally {
     await s0.stop();
+    releaseBox();
   }
   for (const f of ["probe.jsonl", "console.log", "logs", "crash-reports"]) rmSync(join(dir, f), { recursive: true, force: true });
   writeFileSync(join(dir, "READY"), new Date().toISOString());
@@ -278,6 +279,7 @@ async function runOnce(o: RunOpts) {
   } finally {
     if (swarm) await swarm.stop();
     await server.stop();
+    releaseBox(); // the next run (or another tool) may start while this one writes its results
   }
   const straceFile = join(dir, "strace.txt");
   if (a.strace && existsSync(straceFile) && result.summary) {
@@ -432,4 +434,5 @@ try {
   process.exitCode = 1;
 } finally {
   await runCleanups();
+  process.exit(); // leftover timers and log pumps must not keep a finished or failed run alive
 }

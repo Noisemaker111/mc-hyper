@@ -7,6 +7,8 @@ import type { Target } from "../targets.ts";
 import { ROOT, vanilla, forge, jdk, agentJar, resolveMods, modFiles } from "./fetch.ts";
 import { Server, freePort } from "./server.ts";
 import { boxCpu } from "./stats.ts";
+import { acquireBox } from "./lock.ts";
+export { releaseBox } from "./lock.ts";
 
 export type Prepared = Awaited<ReturnType<typeof prepareServer>>;
 
@@ -27,8 +29,12 @@ export async function prepareServer(t: Target) {
 export const cgroupOf = async (unit: string) => (await $`systemctl --user show -p ControlGroup --value ${unit}.scope`.quiet().nothrow().text()).trim();
 
 /** Waits while another Minecraft server JVM (java ... nogui, e.g. another track's) runs, so runs never stack. */
+/** The gate before a measured run: take the box lease (one bench/oracle/netbench run on the box at a time, held until
+ * the caller's releaseBox() after its scopes stop), then wait for other server JVMs to end and the box to calm down.
+ * skip (--no-wait) stacks deliberately: no lease, no waiting; ports are still reserved per process. */
 export async function waitForQuietBox(log: (m: string) => void, skip = false) {
   if (skip) return;
+  await acquireBox(log, `${process.argv.slice(1).join(" ").slice(0, 160)}`);
   for (let i = 0; ; i++) {
     const others = (await $`pgrep -a java`.quiet().nothrow().text()).split("\n").filter((l) => /^\d+ \S*\/java /.test(l) && / nogui\b/.test(l));
     if (!others.length) break;

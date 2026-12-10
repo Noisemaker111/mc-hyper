@@ -11,7 +11,7 @@ import { $ } from "bun";
 import { TARGETS, type Target } from "./targets.ts";
 import { ROOT, agentJar, asmJar } from "./lib/fetch.ts";
 import { runCleanups } from "./lib/server.ts";
-import { prepareServer, startServer, waitForQuietBox } from "./lib/launch.ts";
+import { prepareServer, startServer, waitForQuietBox, releaseBox } from "./lib/launch.ts";
 import { readNbtFile, readRegion, sectionBlocks } from "./lib/nbt.ts";
 
 const log = (m: string) => console.error(`[oracle ${new Date().toLocaleTimeString("en-US", { hour12: false })}] ${m}`);
@@ -130,6 +130,7 @@ async function runOracle(t: Target, name: string, agent: string | undefined, jvm
     await rc.cmd("save-all flush");
   } finally {
     await s.stop();
+    releaseBox();
   }
   const storage = join(dir, "world", "data", "command_storage_mchyper.dat");
   if (!existsSync(storage)) throw new Error(`no snapshot storage in ${dir}; see ${join(dir, "console.log")}`);
@@ -282,4 +283,5 @@ try {
   process.exitCode = 1;
 } finally {
   await runCleanups();
+  process.exit(); // leftover timers and log pumps must not keep a finished or failed run alive
 }

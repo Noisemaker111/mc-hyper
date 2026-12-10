@@ -1,13 +1,37 @@
 // Runs a list of bench/oracle commands one after another (each waits for a calm box by itself), logging to one file,
 // and keeps going past a failed step. Usage: bun tools/queue.ts <plan.txt>   (one argument list per line, # comments)
-import { appendFileSync } from "node:fs";
+// Steps run from this checkout, so a step never starts while tools/ or native/ has uncommitted edits: it waits for the
+// commit (watching git's index) and logs the commit each step ran on. 2026-12-10: a queue started mid-edit burned 11
+// steps in two seconds on a half-applied change.
+import { appendFileSync, watch } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { $ } from "bun";
+
 const [planFile] = process.argv.slice(2);
 const log = planFile.replace(/\.txt$/, ".log");
+const ROOT = resolve(dirname(Bun.main), "..");
+const gitDir = (await $`git -C ${ROOT} rev-parse --absolute-git-dir`.text()).trim();
+const dirty = async () => (await $`git -C ${ROOT} status --porcelain -- tools native`.text()).trim();
+
+async function waitForCleanTree() {
+  for (let i = 0; ; i++) {
+    const d = await dirty();
+    if (!d) return;
+    if (i === 0) appendFileSync(log, `waiting for uncommitted edits to be committed:\n${d}\n`);
+    await new Promise<void>((res) => {
+      const w = watch(gitDir, () => { w.close(); clearTimeout(t); res(); });
+      const t = setTimeout(() => { w.close(); res(); }, 30_000); // recheck: an edit can be reverted without touching the index; watch-run: ok
+    });
+  }
+}
+
 const lines = (await Bun.file(planFile).text()).split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
 for (const [i, line] of lines.entries()) {
+  await waitForCleanTree();
+  const head = (await $`git -C ${ROOT} rev-parse --short HEAD`.text()).trim();
   const argv = line.split(/\s+/);
-  appendFileSync(log, `\n=== [${i + 1}/${lines.length}] ${new Date().toISOString()} bun ${line}\n`);
-  const p = Bun.spawn(["bun", ...argv], { stdout: "pipe", stderr: "pipe" });
+  appendFileSync(log, `\n=== [${i + 1}/${lines.length}] ${new Date().toISOString()} @${head} bun ${line}\n`);
+  const p = Bun.spawn(["bun", ...argv], { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
   const pump = async (s: ReadableStream<Uint8Array>) => { for await (const c of s) appendFileSync(log, c); };
   await Promise.all([pump(p.stdout), pump(p.stderr), p.exited]);
   appendFileSync(log, `=== exit ${p.exitCode}\n`);

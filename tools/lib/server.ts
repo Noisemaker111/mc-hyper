@@ -4,6 +4,7 @@ import { connect } from "node:net";
 import { existsSync, mkdirSync, symlinkSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { $ } from "bun";
+import { reservePort, releasePort } from "./lock.ts";
 
 const cleanups = new Set<() => Promise<void>>();
 let exiting = false;
@@ -21,7 +22,8 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
 /** Ports this track owns (25565-25799); refuses any port a process already listens on. */
 export async function freePort(from = 25600, to = 25799): Promise<number> {
   const used = new Set((await $`ss -Hltn`.text()).split("\n").map((l) => Number(l.trim().split(/\s+/)[3]?.split(":").pop())));
-  for (let p = from; p <= to; p += 2) if (!used.has(p) && !used.has(p + 1)) return p;
+  // a pair is free if nothing listens on it now and no live bench/oracle process has reserved it (it may not be bound yet)
+  for (let p = from; p <= to; p += 2) if (!used.has(p) && !used.has(p + 1) && reservePort(p)) return p;
   throw new Error("no free port pair in 25600-25799");
 }
 
@@ -186,6 +188,7 @@ export class Server {
     await Promise.race([proc.exited, Bun.sleep(10_000)]);
     if (!this.exited) { try { process.kill(proc.pid, "SIGKILL"); } catch {} }
     await stopScope(this.unit);
+    releasePort(this.spec.port);
     this.removeCleanup();
   }
 }
