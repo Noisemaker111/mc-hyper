@@ -1,5 +1,5 @@
 // Client bench world: the camera-path datapack (written per version's pack format) and a seeded world made by the real dedicated server.
-import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { CACHE, IS_WIN } from "./client-fetch.ts";
@@ -279,6 +279,8 @@ export async function pregenWorld(opts: {
     `level-seed=${opts.seed}`, `server-port=${opts.port}`, "server-ip=127.0.0.1", "online-mode=false", "gamemode=spectator", "spawn-protection=0",
     "view-distance=8", "simulation-distance=5", "level-name=world", "max-players=1", "motd=mc-hyper client bench",
     "sync-chunk-writes=false", "enable-query=false", "enable-rcon=false", `query.port=${opts.port}`,
+    // Offline pregeneration: a tick that stalls for a minute while thousands of chunks unload and save is fine; the watchdog would kill it.
+    "max-tick-time=-1",
   ].join("\n") + "\n");
   const p = scoped({
     cmd: [opts.java, `-Xmx${Math.max(2, opts.memGB - 2)}G`, `-XX:ActiveProcessorCount=${opts.cores}`, "-jar", opts.serverJar, "--nogui"],
@@ -311,8 +313,12 @@ export async function pregenWorld(opts: {
     stdin.write(cmds.join("\n") + "\n");
     stdin.flush();
   };
-  const died = p.proc.exited.then((c): never => {
-    throw new Error(`world server exited ${c}; see ${join(dir, "server-stdout.log")}`);
+  const died = p.proc.exited.then(async (c): Promise<never> => {
+    await reader;
+    out.flush();
+    // The log stays on the machine that ran it (often a pool VM that is deleted next), so the error carries its tail.
+    const tail = readFileSync(join(dir, "server-stdout.log"), "utf8").split("\n").filter((l) => !/^WARNING|^\s*$/.test(l)).slice(-25).join("\n");
+    throw new Error(`world server exited ${c}; last log lines:\n${tail}`);
   });
   died.catch(() => {});
   /** The first stdout line matching re; register before sending the command that prints it. Rejects if the server dies first. */
