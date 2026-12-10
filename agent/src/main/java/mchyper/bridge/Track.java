@@ -68,6 +68,7 @@ public final class Track {
         volatile boolean sparse;
         volatile boolean p2;                // pass 2 armed: sweeps read TrackStore, no gather
         volatile String p2state = "not tried";
+        int[] order = new int[0];           // pass 2: slot + 1 of the entry at each position of the previous sweep
 
         Site(int id, String outer, String t, String u, String udesc) {
             this.id = id; this.outer = outer; this.t = t; this.u = u; this.udesc = udesc;
@@ -245,6 +246,7 @@ public final class Track {
     // ---- pass 2 ----
     private static double px, pz, r2;
     private static Object player0;
+    private static int seq;
     private static Object own, seenKey;
     private static int row, rowsVersion;
 
@@ -287,6 +289,7 @@ public final class Track {
         }
         s.gatherNs += System.nanoTime() - t0;
         own = null;
+        seq = 0;
         n = -1;
         player = p;
         thread = Thread.currentThread();
@@ -311,12 +314,20 @@ public final class Track {
             r2 = r * r;
         }
         s.pairs++;
-        int sl = TrackStore.teMap.get(te);
-        if (sl < 0) {
-            TrackStore.bind(te);
-            s.called++;
-            ops.update(te, p);
-            return true;
+        // entries come in the same order sweep after sweep: try the slot this position held last time, probe only on a miss
+        int i = seq++;
+        int[] order = s.order;
+        if (i >= order.length) s.order = order = Arrays.copyOf(order, Math.max(1024, i * 2));
+        int sl = order[i] - 1;
+        if (sl < 0 || sl >= TrackStore.hi || TrackStore.tes[sl] != te) {
+            sl = TrackStore.teMap.get(te);
+            if (sl < 0) {
+                order[i] = TrackStore.bind(te) + 1;
+                s.called++;
+                ops.update(te, p);
+                return true;
+            }
+            order[i] = sl + 1;
         }
         TrackStore.visit[sl] = TrackStore.epoch;
         int f = TrackStore.flags[sl];
