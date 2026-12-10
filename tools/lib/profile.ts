@@ -14,8 +14,11 @@ const STAGES: [string, RegExp][] = [
   ["block events", /^ServerLevel\.runBlockEvents$/],
   ["chunk tick: spawning, random ticks", /^ServerChunkCache\.tickChunks$|^NaturalSpawner\./],
   ["chunk system: load/unload, tickets", /^ServerChunkCache\.(tick|runDistanceManagerUpdates|getChunk\w*)$|^DistanceManager\.|^ChunkMap\.(processUnloads|scheduleUnload|promoteChunkMap|runGenerationTasks)|^ChunkHolder\./],
-  ["entity tracking + update packets", /^ChunkMap\.tick$|^ChunkMap\$TrackedEntity\.|^ServerEntity\./],
-  ["chunk sending", /^PlayerChunkSender\.|^ChunkMap\.(updateChunkTracking|playerLoadedChunk|markChunkPendingToSend|move|updatePlayerPos)|^ClientboundLevelChunkWithLightPacket\.<init>|^ClientboundLevelChunkPacketData\.<init>/],
+  // ChunkMap.move does both jobs on a player move: its own loop is entity tracking (every tracked entity), and its
+  // deeper chunk calls (updateChunkTracking…) win as chunk sending. The MC Hyper agent's tracking sweep (Track 4's
+  // request: mchyper/bridge/Track*, generated MchyperTrackOps) replaces stock tracking work, so it counts as tracking.
+  ["entity tracking + update packets", /^ChunkMap\.(tick|move)$|^ChunkMap\$TrackedEntity\.|^ServerEntity\.|^mchyper\/bridge\/Track(Store)?\.|(^|[/.$])MchyperTrackOps\./],
+  ["chunk sending", /^PlayerChunkSender\.|^ChunkMap\.(updateChunkTracking|playerLoadedChunk|markChunkPendingToSend|updatePlayerPos)|^ClientboundLevelChunkWithLightPacket\.<init>|^ClientboundLevelChunkPacketData\.<init>/],
   ["lighting", /^(ThreadedLevelLightEngine|LevelLightEngine|LightEngine|BlockLightEngine|SkyLightEngine)\./],
   ["packet handling (players)", /^ServerConnectionListener\.tick$|^Connection\.(tick|send\w*)$|^ServerGamePacketListenerImpl\.|^ServerCommonPacketListenerImpl\.|^PacketUtils\./],
   ["player tick", /^ServerPlayer\.(tick|doTick)$|^PlayerList\.tick$/],

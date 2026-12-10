@@ -20,11 +20,17 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
   });
 
 /** Ports this track owns (25565-25799); refuses any port a process already listens on. */
-export async function freePort(from = 25600, to = 25799): Promise<number> {
+/** A free (game, RCON) port pair. Range: MCHYPER_PORTS=lo-hi if set (each track has its own: Track 3 25600–25799,
+ * Track 4 26000–26599), else 25600–25799. */
+export async function freePort(
+  from = Number(process.env.MCHYPER_PORTS?.split("-")[0] ?? 25600),
+  to = Number(process.env.MCHYPER_PORTS?.split("-")[1] ?? 25799),
+): Promise<number> {
+  if (!(from > 1024 && to >= from + 1)) throw new Error(`bad MCHYPER_PORTS ${process.env.MCHYPER_PORTS}; want lo-hi`);
   const used = new Set((await $`ss -Hltn`.text()).split("\n").map((l) => Number(l.trim().split(/\s+/)[3]?.split(":").pop())));
   // a pair is free if nothing listens on it now and no live bench/oracle process has reserved it (it may not be bound yet)
   for (let p = from; p <= to; p += 2) if (!used.has(p) && !used.has(p + 1) && reservePort(p)) return p;
-  throw new Error("no free port pair in 25600-25799");
+  throw new Error(`no free port pair in ${from}-${to}`);
 }
 
 export interface ScopeOpts { unit: string; cpuQuotaPct: number; memoryMaxMb: number }
