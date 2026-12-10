@@ -7,7 +7,8 @@ type Bucket = { samples: number; native: number; kinds: Record<string, number>; 
 
 /** What a stack is doing, from its frames' packages (library and loader packages, never game class names). */
 function kind(frames: string[]): string {
-  const top = frames[0] ?? "";
+  // LWJGL's generic JNI trampolines (Vulkan, SDL) sit above the API method; classify by the first frame below them.
+  const top = frames.find((f) => !/^(org\.lwjgl\.system\.JNI|hyperprobe)/.test(f)) ?? "";
   if (/^org\.lwjgl\.(opengl|vulkan)\./.test(top)) return "driver (GL/VK call)";
   if (/^org\.lwjgl\.(sdl|glfw)\./.test(top)) return "window/swap";
   if (/^org\.lwjgl\./.test(top)) return "lwjgl other";

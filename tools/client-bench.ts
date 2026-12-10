@@ -3,7 +3,9 @@
 //   bun tools/client-bench.ts run [--version 26.3] [--configs a,b] [--repeats 2] [--size 1280x720] [--rd 8] [--hold 20] [--seed 4242]
 //                                 [--cores 3] [--mem 6] [--tag mesa] [--shots xvfb|gl|none] [--jfr]
 //                                 --jfr: JFR profile of the camera path per run -> results/client/<run>/profile/ (driver/game/mod split)
+//   bun tools/client-bench.ts doctor             seconds-long check (JDK, probe build, GPU, hidden desktop or Xvfb) before a real run
 //   bun tools/client-bench.ts report [runId]     per-segment table of a run under results/client/
+//   bun tools/client-bench.ts profile [runId]    re-summarize a run's JFR recordings
 //   bun tools/client-bench.ts parity [runId]     screenshot diffs against vanilla-gl and vanilla-vs-vanilla noise
 //
 // Linux (dev-box): each client runs in a systemd --user scope (CPU quota, memory cap) on its own Xvfb with Mesa (llvmpipe / lavapipe):
@@ -406,8 +408,47 @@ function report(runId: string) {
   }
 }
 
+/** Seconds-long check of everything a run needs on this OS, without starting the game: JDK, probe build, GPU, hidden launch or Xvfb. */
+async function doctor(o: Opts) {
+  const res: Record<string, unknown> = { os: process.platform, host: hostname() };
+  const v = await versionJson(o.version);
+  const java = await fetchJdk(v.javaVersion?.majorVersion ?? 8);
+  res.java = java;
+  res.probe = await buildProbe(java);
+  res.gpu = gpuStatus();
+  if (IS_WIN) {
+    const h = launchHidden([java, "-version"], process.cwd(), `mchyper-doctor-${process.pid}`);
+    let code: number | null = null;
+    for (let i = 0; i < 600 && code === null; i++) {
+      await Bun.sleep(50);
+      code = h.exitCode();
+    }
+    if (code === null) h.kill();
+    res.hiddenLaunch = code === 0 ? "ok" : `failed (exit ${code})`;
+  } else {
+    const d = await startXvfb(320, 240, join(RUNS, `doctor-${process.pid}`));
+    res.xvfb = d.grab() ? "ok" : "no framebuffer";
+    d.stop();
+    rmSync(join(RUNS, `doctor-${process.pid}`), { recursive: true, force: true });
+  }
+  res.timingValid = IS_WIN && !!res.gpu;
+  console.log(JSON.stringify(res, null, 1));
+}
+
 const { cmd, o, rest } = parseArgs(process.argv.slice(2));
 if (cmd === "run") await run(o);
+else if (cmd === "doctor") await doctor(o);
+else if (cmd === "profile") {
+  // Re-summarize the JFR recordings of a run (kept in .runs) after changing client-profile.ts.
+  const runId = rest[0] ?? latest();
+  const java = await fetchJdk((await versionJson(JSON.parse(readFileSync(join(RESULTS, runId, "run.json"), "utf8")).version)).javaVersion?.majorVersion ?? 8);
+  mkdirSync(join(RESULTS, runId, "profile"), { recursive: true });
+  for (const d of readdirSync(join(RUNS, runId))) {
+    const f = join(RUNS, runId, d, "path.jfr");
+    if (existsSync(f)) writeFileSync(join(RESULTS, runId, "profile", `${d}.json`), JSON.stringify(summarize(f, java), null, 1));
+  }
+  log(`profiles -> results/client/${runId}/profile/`);
+}
 else if (cmd === "report") report(rest[0] ?? latest());
 else if (cmd === "parity") await parity(rest[0] ?? latest()).then(() => report(rest[0] ?? latest()));
 else console.log(readFileSync(import.meta.path, "utf8").split("\n").filter((l) => l.startsWith("//")).join("\n"));
