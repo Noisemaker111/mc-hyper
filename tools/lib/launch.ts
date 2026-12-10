@@ -1,11 +1,11 @@
 // Shared by bench.ts and oracle.ts: get a target's server files (and mods), wait for a quiet box, start the server
 // with the measuring probe and any extra agent/JVM args, and resolve a unit's cgroup.
-import { existsSync, mkdirSync, readdirSync, cpSync } from "node:fs";
-import { join, basename } from "node:path";
+import { existsSync, mkdirSync, readdirSync, cpSync, readFileSync, statSync, watch } from "node:fs";
+import { join, basename, dirname } from "node:path";
 import { $ } from "bun";
 import type { Target } from "../targets.ts";
 import { ROOT, vanilla, forge, jdk, agentJar, resolveMods, modFiles } from "./fetch.ts";
-import { Server, freePort } from "./server.ts";
+import { Server, freePort, scopePids } from "./server.ts";
 import { boxCpu } from "./stats.ts";
 import { acquireBox } from "./lock.ts";
 export { releaseBox } from "./lock.ts";
@@ -57,6 +57,19 @@ export async function waitForQuietBox(log: (m: string) => void, skip = false) {
 }
 
 export interface StartOpts { id: string; t: Target; prep: Prepared; dir: string; extraJvm: string[]; probeOut: string; properties: Record<string, string | number | boolean>; cpus: number; strace?: string }
+
+/** Ends a --strace run's tracing before the server stops: SIGINT makes strace detach and write its -c table, and the
+ * JVM then saves and stops untraced (traced, vanilla's save outran the 90 s stop and the scope kill lost the table). */
+export async function detachStrace(unit: string, file: string, log: (m: string) => void) {
+  const pid = (await scopePids(unit)).find((p) => { try { return readFileSync(`/proc/${p}/comm`, "utf8").trim() === "strace"; } catch { return false; } });
+  if (!pid) return log("strace: no strace process in the scope");
+  process.kill(pid, "SIGINT");
+  const has = () => existsSync(file) && statSync(file).size > 0;
+  for (let i = 0; i < 30 && !has(); i++) {
+    await new Promise<void>((res) => { const w = watch(dirname(file), () => { w.close(); clearTimeout(t); res(); }); const t = setTimeout(() => { w.close(); res(); }, 1000); }); // watch-run: ok (strace writes its table once, on detach)
+  }
+  log(has() ? `strace detached, table in ${file}` : "strace: no table after 30 s");
+}
 
 export async function startServer(o: StartOpts) {
   const port = await freePort();

@@ -11,7 +11,7 @@ import { $ } from "bun";
 import { TARGETS, SCENARIOS, type Target, type Scenario } from "./targets.ts";
 import { ROOT, CACHE, asyncProfiler, netswapAgent } from "./lib/fetch.ts";
 import { runCleanups, stopScope, onCleanup } from "./lib/server.ts";
-import { prepareServer, cgroupOf, waitForQuietBox as waitForQuietBoxIn, startServer as startServerIn, releaseBox, type Prepared } from "./lib/launch.ts";
+import { prepareServer, cgroupOf, waitForQuietBox as waitForQuietBoxIn, startServer as startServerIn, releaseBox, detachStrace, type Prepared } from "./lib/launch.ts";
 import { threadIo, summary, cgroupCpuUs, cgroupMemBytes, boxCpu, loadavg, mean, stdev } from "./lib/stats.ts";
 import { readNbtFile } from "./lib/nbt.ts";
 import { CAPTURE_TICKS, VIEW, layoutKey, baseArea, forceloadCmds, waitLoaded, writeDatapack, copyWorld, templateDir, hasTemplate } from "./lib/world.ts";
@@ -278,6 +278,7 @@ async function runOnce(o: RunOpts) {
     }
   } finally {
     if (swarm) await swarm.stop();
+    if (a.strace) await detachStrace(server.unit, join(dir, "strace.txt"), log);
     await server.stop();
     releaseBox(); // the next run (or another tool) may start while this one writes its results
   }
