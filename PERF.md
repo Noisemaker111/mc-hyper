@@ -38,6 +38,7 @@ One row per target × scenario, stock server, bots on the same box in their own 
 | Forge 1.20.1 + 31 mod jars | Load (20 bots, ~1,030 entities), profiled | **12.7** | 78.8 | 78.7 | 65.1 / 401 | 235 (64) | 31.3, kernel 9.9 | 8.4 (0.42 per bot) | 34.4 | 188 | [prof](results/20261210-083016-forge-1.20.1-load-stock-prof.jsonl) |
 | vanilla 1.21.1 | Idle (no players, 12 entities), profiled | 20.0 | 3.5 (3.1 of it parked waiting) | 50.0 | 0.20 / 0.51 | 0 | 0 | — | — | 166 | [prof](results/20261210-084430-vanilla-1.21.1-idle-stock-prof.jsonl) |
 | Forge 1.20.1 + 31 mod jars | Idle (no players, 157 entities), profiled | 20.0 | 5.3 (1.6 parked) | 50.0 | 1.14 / 2.44 | 0 | 0 | — | — | 94 | [prof](results/20261210-084846-forge-1.20.1-idle-stock-prof.jsonl) |
+| vanilla 1.21.1 | Farm (32 pens × 150 animals in 3×3, 20 bots, ~4,950 entities), profiled | 2.54 | 392 (`getEntities` 122: 51% from `Entity.collide`, 47.5% from `pushEntities`) | 393 | 237 / 277 | 139 (14) | 16.9, kernel 2.0 | 2.9 | 1,685 | 88 | [prof](results/20261210-085349-vanilla-1.21.1-farm-stock-prof.jsonl) |
 
 Idle memory: vanilla 852 MB RSS (345 MB heap used), Forge + mods 5,076 MB RSS (2,138 MB heap used) and 28% of a core with nobody online.
 
