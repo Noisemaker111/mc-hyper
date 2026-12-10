@@ -1,0 +1,78 @@
+// Build-time packer for mc-hyper.jar: relocates ASM to mchyper/shaded/asm in our classes and ASM's, adds resources and the agent manifest.
+import java.io.*;
+import java.nio.file.*;
+import java.util.*;
+import java.util.jar.*;
+import java.util.stream.*;
+import org.objectweb.asm.*;
+import org.objectweb.asm.commons.*;
+
+public final class Pack {
+    static final String FROM = "org/objectweb/asm/", TO = "mchyper/shaded/asm/";
+
+    public static void main(String[] a) throws Exception {
+        Path jar = Paths.get(a[0]), classes = Paths.get(a[1]), resources = Paths.get(a[2]);
+        Remapper remapper = new Remapper() {
+            @Override public String map(String name) { return name.startsWith(FROM) ? TO + name.substring(FROM.length()) : name; }
+        };
+        Manifest mf = new Manifest();
+        Attributes at = mf.getMainAttributes();
+        at.put(Attributes.Name.MANIFEST_VERSION, "1.0");
+        at.putValue("Premain-Class", "mchyper.agent.Boot");
+        at.putValue("Agent-Class", "mchyper.agent.Boot");
+        at.putValue("Main-Class", "mchyper.agent.Cli");
+        at.putValue("Can-Redefine-Classes", "false");
+        at.putValue("Can-Retransform-Classes", "false");
+        at.putValue("Implementation-Title", "mc-hyper");
+        TreeMap<String, byte[]> entries = new TreeMap<>();
+        try (Stream<Path> s = Files.walk(classes)) {
+            for (Path p : (Iterable<Path>) s.filter(Files::isRegularFile)::iterator) {
+                String n = classes.relativize(p).toString().replace('\\', '/');
+                entries.put(n, n.endsWith(".class") ? relocate(Files.readAllBytes(p), remapper) : Files.readAllBytes(p));
+            }
+        }
+        if (Files.isDirectory(resources)) try (Stream<Path> s = Files.walk(resources)) {
+            for (Path p : (Iterable<Path>) s.filter(Files::isRegularFile)::iterator)
+                entries.put(resources.relativize(p).toString().replace('\\', '/'), Files.readAllBytes(p));
+        }
+        for (int i = 3; i < a.length; i++) try (JarFile lib = new JarFile(a[i])) {
+            for (JarEntry e : Collections.list(lib.entries())) {
+                String n = e.getName();
+                if (e.isDirectory() || !n.startsWith(FROM) || !n.endsWith(".class")) continue;
+                try (InputStream in = lib.getInputStream(e)) {
+                    entries.put(TO + n.substring(FROM.length()), relocate(readAll(in), remapper));
+                }
+            }
+        }
+        Files.createDirectories(jar.getParent());
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar), mf)) {
+            Set<String> dirs = new HashSet<>();
+            for (Map.Entry<String, byte[]> e : entries.entrySet()) {
+                String n = e.getKey();
+                for (int i = n.indexOf('/'); i >= 0; i = n.indexOf('/', i + 1)) {
+                    String d = n.substring(0, i + 1);
+                    if (dirs.add(d)) { JarEntry de = new JarEntry(d); de.setTime(0); out.putNextEntry(de); out.closeEntry(); }
+                }
+                JarEntry je = new JarEntry(n);
+                je.setTime(0); // reproducible jar
+                out.putNextEntry(je);
+                out.write(e.getValue());
+                out.closeEntry();
+            }
+        }
+    }
+
+    static byte[] relocate(byte[] bytes, Remapper remapper) {
+        ClassReader r = new ClassReader(bytes);
+        ClassWriter w = new ClassWriter(0);
+        r.accept(new ClassRemapper(w, remapper), 0);
+        return w.toByteArray();
+    }
+
+    static byte[] readAll(InputStream in) throws IOException {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        for (int n; (n = in.read(buf)) > 0; ) b.write(buf, 0, n);
+        return b.toByteArray();
+    }
+}

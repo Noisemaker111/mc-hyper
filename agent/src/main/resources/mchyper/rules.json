@@ -1,0 +1,149 @@
+{
+  "about": "MC Hyper discovery rules. Each rule names a server subsystem by bytecode facts every version shares: JDK and library APIs (java.util.zip, java.nio, Netty, a logger), field and method shapes, constants and loops. No Minecraft or mod class, method or field name may appear here; {rule.id} refers to the class another rule found, $self to the class under test. Schema and every condition: agent/README.md.",
+  "rules": [
+    {
+      "id": "net.compression-encoder",
+      "title": "packet compression encoder (Netty encoder that owns a zlib Deflater)",
+      "confidence": "high",
+      "patch": "zip-swap",
+      "max": 1,
+      "anchor": {"extends": "io/netty/handler/codec/MessageToByteEncoder", "news": "java/util/zip/Deflater"},
+      "require": [
+        {"calls": ["java/util/zip/Deflater.setInput", "java/util/zip/Deflater.finish", "java/util/zip/Deflater.deflate"]},
+        {"method": {"label": "encode", "params": ["Lio/netty/channel/ChannelHandlerContext;", "Lio/netty/buffer/ByteBuf;"], "calls": "java/util/zip/Deflater.deflate", "why": "encode(ctx, msg, out) drives the Deflater"}}
+      ]
+    },
+    {
+      "id": "net.compression-decoder",
+      "title": "packet decompression decoder (Netty decoder that owns a zlib Inflater)",
+      "confidence": "high",
+      "patch": "zip-swap",
+      "max": 1,
+      "anchor": {"extends": "io/netty/handler/codec/ByteToMessageDecoder", "news": "java/util/zip/Inflater"},
+      "require": [
+        {"calls": ["java/util/zip/Inflater.setInput", "java/util/zip/Inflater.inflate"]},
+        {"method": {"label": "decode", "params": ["Lio/netty/channel/ChannelHandlerContext;", "Lio/netty/buffer/ByteBuf;", "Ljava/util/List;"], "why": "decode(ctx, in, out)"}}
+      ]
+    },
+    {
+      "id": "net.server-bootstrap",
+      "title": "network listener (binds the Netty server socket, picks epoll or NIO)",
+      "confidence": "high",
+      "max": 1,
+      "note": "transport target for Track 3's io_uring work; discover only",
+      "anchor": {"calls": ["io/netty/bootstrap/ServerBootstrap.childHandler", "io/netty/bootstrap/AbstractBootstrap.bind"]},
+      "require": [
+        {"method": {"label": "bind", "calls": ["io/netty/bootstrap/ServerBootstrap.childHandler", "io/netty/bootstrap/AbstractBootstrap.bind"], "why": "configures child handler and binds"}},
+        {"calls": "io/netty/channel/epoll/Epoll.isAvailable"}
+      ]
+    },
+    {
+      "id": "net.connection",
+      "title": "player connection (Netty inbound handler holding the channel, sends packets)",
+      "confidence": "medium",
+      "max": 1,
+      "prefer": "mostReferenced",
+      "note": "per-packet send path; batching flushes needs Track 3's profile first; discover only",
+      "anchor": {"extends": "io/netty/channel/SimpleChannelInboundHandler", "fields": {"desc": "Lio/netty/channel/Channel;", "static": false}},
+      "require": [
+        {"callsAny": ["io/netty/channel/Channel.writeAndFlush", "io/netty/channel/Channel.write"]},
+        {"calls": "io/netty/channel/Channel.eventLoop"},
+        {"method": {"label": "channelRead0", "params": ["Lio/netty/channel/ChannelHandlerContext;"], "paramCount": 2, "returns": "V", "why": "channelRead0(ctx, packet)"}}
+      ]
+    },
+    {
+      "id": "phys.vec3",
+      "title": "3D vector (three final doubles, distance math)",
+      "confidence": "medium",
+      "max": 1,
+      "prefer": "mostReferenced",
+      "anchor": {"fields": {"desc": "D", "static": false, "final": true, "count": 3}, "method": {"desc": "($self)D", "count": [1, null]}},
+      "require": [
+        {"not": {"fields": {"desc": "D", "static": false, "count": [4, null]}}},
+        {"method": {"label": "distance", "desc": "($self)D", "dmul": 3, "why": "takes another vector, returns a double built from 3 products (distance or dot)"}},
+        {"method": {"label": "add", "returns": "$self", "params": ["D", "D", "D"], "why": "returns a new vector from (x, y, z)"}}
+      ]
+    },
+    {
+      "id": "phys.aabb",
+      "title": "axis-aligned box (six final doubles; intersect and move math)",
+      "confidence": "high",
+      "max": 1,
+      "prefer": "mostReferenced",
+      "note": "boxes are immutable and created per move; batching collision needs the caller's whole candidate list (phys.collision-clip), see manifest of that rule",
+      "anchor": {"fields": {"desc": "D", "static": false, "final": true, "count": 6}, "method": {"returns": "$self", "params": ["D", "D", "D"]}},
+      "require": [
+        {"not": {"fields": {"desc": "D", "static": false, "count": [7, null]}}},
+        {"method": {"label": "ctor6", "ctor": true, "desc": "(DDDDDD)V", "count": 1, "why": "built from six doubles"}},
+        {"method": {"label": "intersects", "desc": "($self)Z", "dcmp": 4, "why": "box-vs-box test: boolean from at least 4 double compares"}},
+        {"method": {"label": "move", "returns": "$self", "params": ["D", "D", "D"], "darith": 6, "why": "offset/expand: new box from (dx, dy, dz) with 6+ double adds"}}
+      ]
+    },
+    {
+      "id": "phys.collision-clip",
+      "title": "collision clipping (box against shapes along one axis: (box, motion) -> allowed motion)",
+      "confidence": "medium",
+      "max": 12,
+      "note": "called once per entity per axis from the entity move code; a batch boundary needs every entity's candidate shapes for the tick, which no stock method holds, so this stays stock (Jon 2026-12-10: no per-entity JNI calls)",
+      "anchor": {"method": {"descContains": "D)D", "dcmp": 2}},
+      "require": [
+        {"method": {"label": "clip", "descContains": "{phys.aabb}", "returns": "D", "dcmp": 2, "why": "takes the found box and a double, returns the clipped double, with 2+ double compares"}}
+      ]
+    },
+    {
+      "id": "entity.tracker",
+      "title": "entity tracker entry (per entity: which players see it, by distance)",
+      "confidence": "medium",
+      "max": 1,
+      "prefer": "mostReferenced",
+      "note": "per (entity, player) range test in Java; batching needs every pair's positions per tick (Track 2 kernel), wiring waits on Track 3's profile",
+      "anchor": {"fields": {"desc": "Ljava/util/Set;", "static": false, "final": true}, "method": {"calls": ["java/util/Set.add", "java/util/Set.remove"], "paramCount": 1, "returns": "V"}},
+      "require": [
+        {"method": {"label": "updatePlayer", "calls": ["java/util/Set.add", "java/util/Set.remove"], "paramCount": 1, "returns": "V", "dmul": 2, "dcmp": 1, "why": "one player in, adds or removes it from the watcher set after a squared-distance compare"}},
+        {"method": {"label": "broadcast", "paramCount": 1, "returns": "V", "calls": ["java/util/Set.iterator", "java/util/Iterator.next"], "loop": true, "why": "loops over the watcher set to send one thing"}}
+      ]
+    },
+    {
+      "id": "tick.loop",
+      "title": "server main loop (reads a clock many times, loops forever, warns when behind)",
+      "confidence": "medium",
+      "max": 1,
+      "prefer": "mostReferenced",
+      "note": "timing anchor for MSPT; discover only",
+      "anchor": {"method": {"desc": "()V", "loop": true, "clockCalls": 3, "callsAny": ["org/slf4j/Logger.warn", "org/apache/logging/log4j/Logger.warn"]}},
+      "require": [
+        {"method": {"label": "run", "desc": "()V", "loop": true, "clockCalls": 3, "callsAny": ["org/slf4j/Logger.warn", "org/apache/logging/log4j/Logger.warn"], "why": "a void no-arg loop that reads a static ()J clock 3+ times and logs a warning"}},
+        {"callsAny": ["java/lang/Thread.sleep", "java/util/concurrent/locks/LockSupport.parkNanos", "java/lang/Thread.yield"]}
+      ]
+    },
+    {
+      "id": "world.region-file",
+      "title": "region file (4 KiB sectors, 1024-entry chunk offset table)",
+      "confidence": "high",
+      "max": 1,
+      "note": "chunk I/O; compression here goes through Deflater/Inflater streams, see world.chunk-compression",
+      "anchor": {"anyOf": [{"fields": {"desc": "Ljava/nio/channels/FileChannel;", "static": false}}, {"fields": {"desc": "Ljava/io/RandomAccessFile;", "static": false}}]},
+      "require": [
+        {"ints": [4096, 1024]},
+        {"not": {"interface": true}}
+      ]
+    },
+    {
+      "id": "world.chunk-compression",
+      "title": "chunk and NBT stream compression (wraps streams in zlib or gzip)",
+      "confidence": "medium",
+      "max": 3,
+      "note": "streaming java.util.zip API: one Deflater per stream, data arrives in pieces; the whole-buffer patch does not apply, so this stays stock until a buffered-stream patch exists",
+      "anchor": {"anyOf": [{"news": "java/util/zip/InflaterInputStream"}, {"news": "java/util/zip/GZIPInputStream"}]},
+      "require": [
+        {"anyOf": [{"news": "java/util/zip/DeflaterOutputStream"}, {"news": "java/util/zip/GZIPOutputStream"}]},
+        {"anyOf": [
+          {"method": {"descContains": "Ljava/io/DataInput", "static": true}},
+          {"method": {"descContains": "Ljava/io/InputStream;)Ljava/io/InputStream;"}},
+          {"method": {"descContains": "Ljava/io/InputStream;)Ljava/io/DataInputStream;"}}
+        ]},
+        {"not": {"extends": "io/netty/handler/codec/ByteToMessageDecoder"}}
+      ]
+    }
+  ]
+}

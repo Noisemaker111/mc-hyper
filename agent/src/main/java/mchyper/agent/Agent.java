@@ -1,0 +1,175 @@
+// The running agent (bootstrap-loaded): parses options, registers the transformer, runs discovery on every class, applies verified patches, writes the manifest.
+package mchyper.agent;
+
+import java.io.*;
+import java.lang.instrument.ClassFileTransformer;
+import java.lang.instrument.Instrumentation;
+import java.lang.management.ManagementFactory;
+import java.nio.charset.Charset;
+import java.security.ProtectionDomain;
+import java.text.SimpleDateFormat;
+import java.util.*;
+import mchyper.bridge.Bridge;
+import mchyper.bridge.Shadow;
+import mchyper.discovery.Discovery;
+import mchyper.patch.ZipSwap;
+
+public final class Agent {
+    public static final String VERSION = "0.1.0";
+
+    /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate,shadow=all|WARMUP/EVERY,rules=FILE */
+    static String mode = "patch", backend = "native", nativePath, fault, rulesFile;
+    static File out = new File("mc-hyper");
+    static long warmup = 1000, every = 64;
+
+    static Discovery discovery;
+    static Instrumentation inst;
+    static String args;
+    static final long started = System.currentTimeMillis();
+    static final List<Map<String, Object>> patches = Collections.synchronizedList(new ArrayList<Map<String, Object>>());
+    private static volatile int written = -1;
+
+    private Agent() {}
+
+    public static void start(String a, Instrumentation instrumentation, File jar) throws Exception {
+        args = a == null ? "" : a;
+        inst = instrumentation;
+        for (String kv : args.split(",")) {
+            int eq = kv.indexOf('=');
+            if (eq < 0) continue;
+            String k = kv.substring(0, eq).trim(), v = kv.substring(eq + 1).trim();
+            if (k.equals("mode")) mode = v;
+            else if (k.equals("out")) out = new File(v);
+            else if (k.equals("backend")) backend = v;
+            else if (k.equals("native")) nativePath = v;
+            else if (k.equals("fault")) fault = v;
+            else if (k.equals("rules")) rulesFile = v;
+            else if (k.equals("shadow")) {
+                if (v.equals("all")) { warmup = Long.MAX_VALUE; every = 1; }
+                else { String[] p = v.split("/"); warmup = Long.parseLong(p[0]); if (p.length > 1) every = Long.parseLong(p[1]); }
+            }
+        }
+        if (!mode.equals("discover") && !mode.equals("patch")) throw new IllegalArgumentException("mode must be discover or patch, not " + mode);
+        Log.open(out);
+        discovery = new Discovery(rulesFile != null ? read(new File(rulesFile)) : Discovery.builtinRules());
+        if (mode.equals("patch")) Bridge.configure(backend, nativePath, jar, fault, warmup, every);
+        ClassFileTransformer t = modular() ? (ClassFileTransformer) Class.forName("mchyper.agent.ModuleTransformer", true, null)
+            .getConstructor().newInstance() : new Transformer();
+        inst.addTransformer(t, false);
+        Thread writer = new Thread(new Runnable() {
+            @Override public void run() {
+                while (true) {
+                    try {
+                        Thread.sleep(5000);
+                        if (written != discovery.version() + patches.size()) writeManifest("running");
+                    } catch (InterruptedException e) {
+                        return;
+                    } catch (Throwable e) {
+                        Log.info("manifest write failed: " + e);
+                    }
+                }
+            }
+        }, "mc-hyper manifest");
+        writer.setDaemon(true);
+        writer.start();
+        Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+            @Override public void run() { writeManifest("shutdown"); }
+        }, "mc-hyper shutdown"));
+        Log.say("v" + VERSION + " mode=" + mode + (mode.equals("patch") ? " compression=" + Bridge.status() : "") + "; " + discovery.rules.size()
+            + " rules; manifest " + new File(out, "manifest.json").getAbsolutePath());
+    }
+
+    static boolean modular() {
+        try {
+            Class.forName("java.lang.Module");
+            return true;
+        } catch (ClassNotFoundException e) {
+            return false;
+        }
+    }
+
+    /** Hook for the Java 9+ transformer: make a named module able to see mchyper.bridge before code in it is patched to use it. */
+    public interface Reads { boolean ensure(); }
+
+    static final Reads ALWAYS = new Reads() { @Override public boolean ensure() { return true; } };
+
+    static final class Transformer implements ClassFileTransformer {
+        @Override public byte[] transform(ClassLoader loader, String name, Class<?> redefined, ProtectionDomain pd, byte[] bytes) {
+            return Agent.transform(loader, name, bytes, ALWAYS);
+        }
+    }
+
+    /** Runs for every class any loader defines. Returns patched bytes or null (unchanged). Never throws. */
+    public static byte[] transform(ClassLoader loader, String name, byte[] bytes, Reads reads) {
+        if (loader == null || name == null || bytes == null) return null;
+        if (name.startsWith("java/") || name.startsWith("javax/") || name.startsWith("jdk/") || name.startsWith("sun/")
+            || name.startsWith("com/sun/") || name.startsWith("mchyper/")) return null;
+        try {
+            List<Discovery.Match> matches = discovery.observe(bytes, loaderName(loader));
+            if (matches.isEmpty() || !mode.equals("patch")) return null;
+            byte[] result = null;
+            for (Discovery.Match m : matches) {
+                if (!"zip-swap".equals(m.rule.patch)) continue;
+                String cls = name.replace('/', '.');
+                if (!Bridge.active()) { patch(m.rule.id, cls, "skipped", "compression backend unavailable (" + Bridge.status() + ")"); continue; }
+                if (discovery.matchedSoFar(m.rule.id) > m.rule.max) { patch(m.rule.id, cls, "skipped", "more classes match than the rule allows (" + m.rule.max + ")"); continue; }
+                if (!reads.ensure()) { patch(m.rule.id, cls, "skipped", "its module cannot read the bridge"); continue; }
+                ZipSwap.Result r = ZipSwap.apply(result != null ? result : bytes);
+                if (r.bytes == null) { patch(m.rule.id, cls, "skipped", r.detail); continue; }
+                result = r.bytes;
+                patch(m.rule.id, cls, "applied", r.detail + "; shadow-verified at run time");
+            }
+            return result;
+        } catch (Throwable t) {
+            Log.info("transform " + name + " failed, left stock: " + t);
+            return null;
+        }
+    }
+
+    static void patch(String rule, String cls, String status, String detail) {
+        patches.add(Json.map("rule", rule, "class", cls, "status", status, "detail", detail));
+        Log.info("patch " + status + ": " + rule + " in " + cls + " (" + detail + ")");
+    }
+
+    static String loaderName(ClassLoader l) {
+        String n = l.getClass().getName();
+        return n.substring(n.lastIndexOf('.') + 1);
+    }
+
+    static synchronized void writeManifest(String phase) {
+        try {
+            int v = discovery.version() + patches.size();
+            Map<String, Object> m = new LinkedHashMap<String, Object>();
+            SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX");
+            m.put("agent", Json.map("version", VERSION, "mode", mode, "args", args, "phase", phase,
+                "java", System.getProperty("java.version"), "vm", System.getProperty("java.vm.name"),
+                "pid", ManagementFactory.getRuntimeMXBean().getName(), "started", iso.format(new Date(started)),
+                "written", iso.format(new Date()), "uptimeSeconds", (System.currentTimeMillis() - started) / 1000));
+            if (mode.equals("patch")) m.put("compressionBackend", Bridge.status());
+            m.put("subsystems", discovery.report());
+            synchronized (patches) { m.put("patches", new ArrayList<Object>(patches)); }
+            m.put("shadow", Shadow.report());
+            m.put("stats", discovery.stats());
+            out.mkdirs();
+            File tmp = new File(out, "manifest.json.tmp"), dst = new File(out, "manifest.json");
+            Writer w = new OutputStreamWriter(new FileOutputStream(tmp), Charset.forName("UTF-8"));
+            try { w.write(Json.write(m)); } finally { w.close(); }
+            if (!tmp.renameTo(dst)) { dst.delete(); tmp.renameTo(dst); }
+            written = v;
+        } catch (Throwable t) {
+            Log.info("manifest write failed: " + t);
+        }
+    }
+
+    static String read(File f) throws IOException {
+        InputStream in = new FileInputStream(f);
+        try {
+            ByteArrayOutputStream b = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            for (int n; (n = in.read(buf)) > 0; ) b.write(buf, 0, n);
+            return new String(b.toByteArray(), Charset.forName("UTF-8"));
+        } finally {
+            in.close();
+        }
+    }
+}

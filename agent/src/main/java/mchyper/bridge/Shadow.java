@@ -1,0 +1,77 @@
+// Runtime shadow verification: a sample of patched calls also runs stock and compares; the first mismatch disables that patch for the rest of the run.
+package mchyper.bridge;
+
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import mchyper.agent.Json;
+import mchyper.agent.Log;
+
+public final class Shadow {
+    private static final Map<String, Shadow> ALL = new ConcurrentHashMap<String, Shadow>();
+    /** Every call is verified until this many calls, then one in {@link #every}. */
+    static volatile long warmup = 1000, every = 64;
+
+    public final String id;
+    private volatile boolean disabled;
+    private volatile String disabledWhy;
+    private final AtomicLong calls = new AtomicLong(), verified = new AtomicLong(), mismatches = new AtomicLong(),
+        fallbacks = new AtomicLong(), bytesIn = new AtomicLong(), bytesOut = new AtomicLong(), nanos = new AtomicLong();
+
+    private Shadow(String id) { this.id = id; }
+
+    public static Shadow of(String id) {
+        Shadow s = ALL.get(id);
+        if (s == null) {
+            Shadow fresh = new Shadow(id);
+            s = ((ConcurrentHashMap<String, Shadow>) ALL).putIfAbsent(id, fresh);
+            if (s == null) s = fresh;
+        }
+        return s;
+    }
+
+    public boolean disabled() { return disabled; }
+
+    /** Counts one patched call and says whether it must also run stock and compare. */
+    boolean sample() {
+        long n = calls.incrementAndGet();
+        return n <= warmup || n % every == 0;
+    }
+
+    void verified() { verified.incrementAndGet(); }
+
+    void fallback() { fallbacks.incrementAndGet(); }
+
+    void work(long in, long out, long ns) { bytesIn.addAndGet(in); bytesOut.addAndGet(out); nanos.addAndGet(ns); }
+
+    /** Stock and patched disagreed: the patch is off for the rest of this run, and the call that saw it returns the stock result. */
+    void mismatch(String detail) {
+        mismatches.incrementAndGet();
+        if (!disabled) {
+            disabledWhy = detail;
+            disabled = true;
+            Log.say("SHADOW MISMATCH in " + id + ": " + detail + "; patch disabled for the rest of this run, stock code serves every call");
+        }
+    }
+
+    /** Called when a call sequence leaves the emulated contract: the patch stays correct for this call but is switched off. */
+    void unsupported(String detail) {
+        if (!disabled) {
+            disabledWhy = "unsupported call sequence: " + detail;
+            disabled = true;
+            Log.say("patch " + id + " disabled: " + disabledWhy);
+        }
+    }
+
+    public static List<Object> report() {
+        List<Object> out = new ArrayList<Object>();
+        for (Shadow s : new TreeMap<String, Shadow>(ALL).values()) {
+            Map<String, Object> m = Json.map("id", s.id, "state", s.disabled ? "disabled" : "active", "calls", s.calls.get(),
+                "verified", s.verified.get(), "mismatches", s.mismatches.get(), "stockFallbacks", s.fallbacks.get(),
+                "bytesIn", s.bytesIn.get(), "bytesOut", s.bytesOut.get(), "patchedNanos", s.nanos.get());
+            if (s.disabledWhy != null) m.put("disabledBecause", s.disabledWhy);
+            out.add(m);
+        }
+        return out;
+    }
+}
