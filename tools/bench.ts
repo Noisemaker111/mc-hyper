@@ -6,7 +6,7 @@
 // Every JVM and bot process runs in a systemd --user scope and is stopped by this tool, also on failure and Ctrl-C.
 import { parseArgs } from "node:util";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, cpSync } from "node:fs";
-import { join, basename } from "node:path";
+import { join, basename, resolve } from "node:path";
 import { $ } from "bun";
 import { TARGETS, SCENARIOS, type Target, type Scenario } from "./targets.ts";
 import { ROOT, CACHE, asyncProfiler, netswapAgent } from "./lib/fetch.ts";
@@ -365,7 +365,7 @@ const netKernel = (s: any) => s.syscalls ? +Object.entries<any>(s.syscalls).filt
 function report() {
   // bench runs only (stamp-target-scenario…), not oracle proofs or netbench files
   const files = readdirSync(RESULTS).filter((f) => /^\d{8}-\d{6}-/.test(f) && f.endsWith(".jsonl") && !f.includes("-netbench-")).sort();
-  const target = positionals[1] ? positionals[1] : join(RESULTS, files.at(-1)!);
+  const target = positionals[1] ? resolve(positionals[1]) : join(RESULTS, files.at(-1)!);
   let vs = a.vs;
   if (!vs) {
     const me = load(target);

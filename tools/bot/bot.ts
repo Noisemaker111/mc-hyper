@@ -240,14 +240,17 @@ export class Bot {
     }
   }
 
-  /** Records when chunks first come within (square) view range of the position we just told the server. */
+  /** Records when chunks first come within view range of the position we just told the server. Servers send a roughly
+   * circular area (1.20.1 `ChunkMap.isChunkInRange`, 1.20.2+ `ChunkTrackingView`), so only chunks inside radius v-1,
+   * which every version sends, start a clock; square corners would arrive only after the bot moves and read as minutes. */
   private markView(now: number) {
     const cx = Math.floor(this.x) >> 4, cz = Math.floor(this.z) >> 4;
     if (cx === this.lastCx && cz === this.lastCz) return;
     this.lastCx = cx; this.lastCz = cz;
-    const v = this.o.viewDistance;
+    const v = this.o.viewDistance, r2 = (v - 1) * (v - 1);
     for (let dx = -v; dx <= v; dx++)
       for (let dz = -v; dz <= v; dz++) {
+        if (dx * dx + dz * dz > r2) continue;
         const k = key(cx + dx, cz + dz);
         if (!this.inRangeSince.has(k)) this.inRangeSince.set(k, now);
       }
