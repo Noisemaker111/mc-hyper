@@ -27,7 +27,9 @@ public final class TrackStore {
     static String getterOwner, getterName; // the position getter's declaring class (internal name) and name, or null for a field read
 
     static final IdMap teMap = new IdMap(), entMap = new IdMap(), rowMap = new IdMap();
-    static Object[] tes = new Object[0], ents = new Object[0];
+    static Object[] tes = new Object[0], ents = new Object[0], owners = new Object[0];
+    /** The entry field the range bound reads (owner) is final, so a bound slot keeps its owner and a hit needs no read of the entry. */
+    static boolean ownerFixed;
     static double[] xs = new double[0], zs = new double[0];
     static int[] visit = new int[0];
     static byte[] flags = new byte[0];
@@ -124,7 +126,8 @@ public final class TrackStore {
     }
 
     /** Starts the store on the game thread with the armed accessors. */
-    public static void start(TrackOps o, Thread t, String gOwner, String gName) {
+    public static void start(TrackOps o, Thread t, String gOwner, String gName, boolean fixedOwner) {
+        ownerFixed = fixedOwner;
         stopped = null;
         ops = o;
         main = t;
@@ -148,7 +151,7 @@ public final class TrackStore {
         stopped = null;
         ops = null;
         teMap.clear(); entMap.clear(); rowMap.clear(); overridden.clear();
-        tes = new Object[0]; ents = new Object[0]; xs = new double[0]; zs = new double[0];
+        tes = new Object[0]; ents = new Object[0]; owners = new Object[0]; xs = new double[0]; zs = new double[0];
         visit = new int[0]; flags = new byte[0]; free = new int[0];
         cap = hi = nfree = words = nrows = 0;
         rows = new long[0][]; rowKeys = new Object[0];
@@ -186,6 +189,7 @@ public final class TrackStore {
         int s = nfree > 0 ? free[--nfree] : hi++;
         tes[s] = te;
         ents[s] = ent;
+        owners[s] = ops.owner(te);
         teMap.put(te, s);
         entMap.put(ent, s);
         visit[s] = epoch;
@@ -224,6 +228,7 @@ public final class TrackStore {
         clearColumn(s);
         tes[s] = null;
         ents[s] = null;
+        owners[s] = null;
         xs[s] = zs[s] = Double.NaN;
         flags[s] = 0;
         free[nfree++] = s;
@@ -268,6 +273,7 @@ public final class TrackStore {
         int n = Math.max(1024, cap * 2);
         tes = Arrays.copyOf(tes, n);
         ents = Arrays.copyOf(ents, n);
+        owners = Arrays.copyOf(owners, n);
         xs = Arrays.copyOf(xs, n);
         zs = Arrays.copyOf(zs, n);
         visit = Arrays.copyOf(visit, n);

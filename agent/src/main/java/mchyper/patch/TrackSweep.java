@@ -325,10 +325,23 @@ public final class TrackSweep implements Opcodes {
                 || Double.doubleToRawLongBits(ops.vz(pos)) != Double.doubleToRawLongBits(ops.ez(first))))
                 throw new Exception("the position accessors disagree on the first entry");
             String[] b = TrackPass2.barrier(spec, ent.getClass());
-            mchyper.bridge.TrackStore.start(s.ops(), Thread.currentThread(), b[0], b[1]);
+            boolean ownerFixed = spec.owner == null || finalField(classes(s.tracker().getClassLoader()), spec.owner.owner, spec.owner.name, spec.owner.desc);
+            mchyper.bridge.TrackStore.start(s.ops(), Thread.currentThread(), b[0], b[1], ownerFixed);
             storeSite = s;
-            return "barrier on " + b[2] + (b[1] != null ? " (getter " + b[1] + ")" : "") + "; watcher sets wrapped";
+            return "barrier on " + b[2] + (b[1] != null ? " (getter " + b[1] + ")" : "") + "; watcher sets wrapped" + (ownerFixed ? "; owner kept per slot" : "; owner read per pair (not final)");
         }
+    }
+
+    /** Whether the instance field (resolved from owner up its superclasses, as the JVM does) is final; unreadable = no. */
+    static boolean finalField(Sym.Classes classes, String owner, String name, String desc) {
+        for (String n = owner; n != null; ) {
+            ClassNode c = classes.get(n);
+            if (c == null) return false;
+            for (FieldNode f : c.fields)
+                if (f.name.equals(name) && f.desc.equals(desc)) return (f.access & Opcodes.ACC_FINAL) != 0 && (f.access & Opcodes.ACC_STATIC) == 0;
+            n = c.superName;
+        }
+        return false;
     }
 
     /** Defines bytes as a hidden class in the nest of the lookup class (whose own Lookup, passed by the patched code, has full privilege). */

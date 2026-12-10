@@ -304,9 +304,18 @@ public final class Track {
 
     /** One pair of a pass-2 sweep; false = run this pair stock. */
     private static boolean updateP2(Site s, Object te, Object p) {
-        if (te == null || te.getClass() != s.tracker) { s.fallbacks++; return false; }
+        // entries come in the same order sweep after sweep: try the slot that followed the previous entry last time (an entity
+        // added or removed breaks one link, not every position after it), probe the hash only on a miss. A hit reads only the
+        // store's arrays, never the entry object (a cache miss per pair): its class was checked when it was bound, and its owner
+        // is the bound one when that field is final.
+        int[] next = s.next;
+        if (next.length < TrackStore.cap + 1) s.next = next = Arrays.copyOf(next, TrackStore.cap + 1);
+        int link = prevSlot + 1; // next[0] = first entry's slot; next[k + 1] = the slot after slot k
+        int sl = next[link] - 1;
+        boolean hit = te != null && sl >= 0 && sl < TrackStore.hi && TrackStore.tes[sl] == te;
+        if (!hit && (te == null || te.getClass() != s.tracker)) { s.fallbacks++; return false; }
         TrackOps ops = s.ops;
-        Object o = ops.owner(te);
+        Object o = hit && TrackStore.ownerFixed ? TrackStore.owners[sl] : ops.owner(te);
         if (o != own) {
             if (own != null) return false;
             int rr = ops.range(te, p);
@@ -316,13 +325,7 @@ public final class Track {
             r2 = r * r;
         }
         s.pairs++;
-        // entries come in the same order sweep after sweep: try the slot that followed the previous entry last time (an entity
-        // added or removed breaks one link, not every position after it), probe the hash only on a miss
-        int[] next = s.next;
-        if (next.length < TrackStore.cap + 1) s.next = next = Arrays.copyOf(next, TrackStore.cap + 1);
-        int link = prevSlot + 1; // next[0] = first entry's slot; next[k + 1] = the slot after slot k
-        int sl = next[link] - 1;
-        if (sl < 0 || sl >= TrackStore.hi || TrackStore.tes[sl] != te) {
+        if (!hit) {
             sl = TrackStore.teMap.get(te);
             if (sl < 0) {
                 sl = TrackStore.bind(te);
@@ -352,6 +355,7 @@ public final class Track {
         }
         if (!shadowSweep) { s.skipped++; return true; }
         // sampled sweep: the store must match live state, and stock must leave the skipped pair untouched
+        if (TrackStore.owners[sl] != ops.owner(te)) { p2mismatch(s, "a bound entry's owner changed"); ops.update(te, p); return true; }
         if (Double.doubleToRawLongBits(TrackStore.xs[sl]) != Double.doubleToRawLongBits(ops.ex(te))
             || Double.doubleToRawLongBits(TrackStore.zs[sl]) != Double.doubleToRawLongBits(ops.ez(te))) {
             p2mismatch(s, "the stored position of a skipped entry is stale (a position write the barrier did not see)");
