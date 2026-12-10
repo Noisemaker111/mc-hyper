@@ -14,7 +14,7 @@ export type Path = { start: [number, number, number, number, number]; segs: Seg[
 export function benchPath(holdTicks: number): Path {
   const shot = holdTicks - 40; // two seconds before the hold ends; the harness grabs again 1.5 s later to prove it settled
   return {
-    start: [0.5, 110, 0.5, 0, 20],
+    start: [0.5, 150, 0.5, 0, 20], // above the highest terrain on the path (y 133), so the view is open play-like terrain, not cave interiors
     segs: [
       { name: "settle", ticks: holdTicks * 2, shotAt: holdTicks * 2 - 40 }, // world load + first meshing of every visible section
       { name: "fly", ticks: 600, move: [0, 0, 1, 0, 0] },

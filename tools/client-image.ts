@@ -9,7 +9,7 @@ export function fromXwd(b: Uint8Array): Img {
   const u = (i: number) => dv.getUint32(i * 4, false);
   const headerSize = u(0), w = u(4), h = u(5), byteOrder = u(7), bpp = u(11), bpl = u(12), ncolors = u(19);
   if (bpp !== 32) throw new Error(`XWD with ${bpp} bpp is not supported`);
-  const red = u(15), blue = u(17);
+  const red = u(14), blue = u(16); // XWD header: 14 red_mask, 15 green_mask, 16 blue_mask
   const off = headerSize + ncolors * 12;
   const rgba = new Uint8Array(w * h * 4);
   const le = byteOrder === 0;
