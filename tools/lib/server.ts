@@ -1,7 +1,7 @@
 // Starts a real Minecraft server inside a systemd --user cgroup scope, talks to it over RCON, and always stops it
 // (stop command, then SIGTERM to the scope, then SIGKILL) — on success, on error, and on Ctrl-C via the cleanup registry.
 import { connect } from "node:net";
-import { existsSync, mkdirSync, symlinkSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, symlinkSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { $ } from "bun";
 import { reservePort, releasePort } from "./lock.ts";
@@ -35,20 +35,43 @@ export async function freePort(
 
 export interface ScopeOpts { unit: string; cpuQuotaPct: number; memoryMaxMb: number }
 
+/** Whether this machine has a systemd user session. Sandboxes (Colab, containers) don't: there a server runs as a plain
+ * child process, uncapped (the sandbox is the cap), measured from /proc, and killed by pid. */
+let userSystemd: boolean | undefined;
+export const hasUserSystemd = () => (userSystemd ??= Bun.spawnSync(["systemctl", "--user", "show-environment"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0);
+const unscoped = new Map<string, number>(); // unit -> pid, without systemd
+
 /** Spawns argv inside `systemd-run --user --scope` so CPU/RAM are capped and every child dies with the scope. */
 export function spawnScoped(argv: string[], s: ScopeOpts, opts: { cwd: string; stdout?: any; stderr?: any; stdin?: "ignore" | "pipe"; env?: Record<string, string> }) {
-  const full = ["systemd-run", "--user", "--scope", "--quiet", `--unit=${s.unit}`, "-p", `CPUQuota=${s.cpuQuotaPct}%`, "-p", `MemoryMax=${s.memoryMaxMb}M`, "-p", "MemorySwapMax=0", ...argv];
+  const full = hasUserSystemd() ? ["systemd-run", "--user", "--scope", "--quiet", `--unit=${s.unit}`, "-p", `CPUQuota=${s.cpuQuotaPct}%`, "-p", `MemoryMax=${s.memoryMaxMb}M`, "-p", "MemorySwapMax=0", ...argv] : argv;
   const proc = Bun.spawn(full, { cwd: opts.cwd, stdout: opts.stdout ?? "pipe", stderr: opts.stderr ?? "pipe", stdin: opts.stdin ?? "ignore", env: { ...process.env, ...opts.env } });
+  if (!hasUserSystemd()) unscoped.set(s.unit, proc.pid);
   return proc;
 }
 
 export async function stopScope(unit: string) {
+  if (!hasUserSystemd()) {
+    const pid = unscoped.get(unit);
+    for (const p of pid ? procTree(pid).reverse() : []) { try { process.kill(p, "SIGKILL"); } catch {} }
+    unscoped.delete(unit);
+    return;
+  }
   await $`systemctl --user stop ${unit}.scope`.quiet().nothrow();
   await $`systemctl --user reset-failed ${unit}.scope`.quiet().nothrow();
 }
 
+/** A process and all its descendants, from /proc. */
+export function procTree(pid: number): number[] {
+  const out = [pid];
+  for (const t of (() => { try { return readdirSync(`/proc/${pid}/task`); } catch { return []; } })())
+    for (const c of (() => { try { return readFileSync(`/proc/${pid}/task/${t}/children`, "utf8").split(" ").filter(Boolean).map(Number); } catch { return []; } })())
+      out.push(...procTree(c));
+  return out;
+}
+
 /** The java process's pid inside a scope (systemd-run exec()s, so the spawned pid is the JVM; this double-checks via cgroup). */
 export async function scopePids(unit: string): Promise<number[]> {
+  if (!hasUserSystemd()) { const p = unscoped.get(unit); return p ? procTree(p) : []; }
   const cg = (await $`systemctl --user show -p ControlGroup --value ${unit}.scope`.quiet().nothrow().text()).trim();
   if (!cg) return [];
   const f = `/sys/fs/cgroup${cg}/cgroup.procs`;

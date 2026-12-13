@@ -17,7 +17,7 @@ import { existsSync, mkdirSync, cpSync, symlinkSync, rmSync, readFileSync, appen
 import { join, resolve, basename } from "node:path";
 import { $ } from "bun";
 import { ROOT, CACHE, vanilla, jdk, ensureJdk, asyncProfiler } from "./lib/fetch.ts";
-import { Server, freePort, runCleanups } from "./lib/server.ts";
+import { Server, freePort, runCleanups, procTree } from "./lib/server.ts";
 import { cgroupOf, waitForQuietBox, releaseBox } from "./lib/launch.ts";
 import { cgroupCpuUs, loadavg } from "./lib/stats.ts";
 import { forceloadCmds } from "./lib/world.ts";
@@ -221,9 +221,23 @@ function summariseProfile(file: string, STAGES: [string, RegExp][]) {
   return { samples: total, stages: rows(stage).map(({ k, ...r }) => ({ stage: k, ...r })), owners: rows(owner).slice(0, 40).map(({ k, ...r }) => ({ owner: k, ...r })) };
 }
 
-const memPeakMb = (cg: string) => {
-  for (const f of ["memory.peak", "memory.current"]) { const p = `/sys/fs/cgroup${cg}/${f}`; if (existsSync(p)) return Math.round(Number(readFileSync(p, "utf8")) / 1e6); }
-  return NaN;
+// With a systemd scope (dev-box) CPU and peak memory come from the server's cgroup; without one (sandboxes) from /proc:
+// utime + stime of the process tree, and the sum of VmHWM (peak resident) over it.
+const HZ = Number(Bun.spawnSync(["getconf", "CLK_TCK"]).stdout.toString().trim()) || 100;
+const cpuUs = (s: Server, cg: string) => {
+  if (cg) return cgroupCpuUs(cg);
+  let ticks = 0;
+  for (const p of procTree(s.pid)) { try { const f = readFileSync(`/proc/${p}/stat`, "utf8").split(") ")[1].split(" "); ticks += Number(f[11]) + Number(f[12]); } catch {} }
+  return (ticks / HZ) * 1e6;
+};
+const memPeakMb = (s: Server, cg: string) => {
+  if (cg) {
+    for (const f of ["memory.peak", "memory.current"]) { const p = `/sys/fs/cgroup${cg}/${f}`; if (existsSync(p)) return Math.round(Number(readFileSync(p, "utf8")) / 1e6); }
+    return NaN;
+  }
+  let kb = 0;
+  for (const p of procTree(s.pid)) { try { kb += Number(readFileSync(`/proc/${p}/status`, "utf8").match(/VmHWM:\s+(\d+)/)?.[1] ?? 0); } catch {} }
+  return Math.round((kb * 1024) / 1e6);
 };
 
 async function runOnce(l: Launch, round: number) {
@@ -258,11 +272,11 @@ async function runOnce(l: Launch, round: number) {
   const ap = a.profile && l.jvmArgs.length ? await asyncProfiler() : null; // Calcite is not a JVM
   const profFile = join(dir, "generation.collapsed");
   if (ap) await $`${ap.bin} start -e itimer -i 1ms --sig -t ${s.pid}`.quiet();
-  const cpu0 = cgroupCpuUs(cg), g0 = performance.now();
+  const cpu0 = cpuUs(s, cg), g0 = performance.now();
   const area = { x0: 0, z0: 0, x1: N - 1, z1: N - 1 };
   for (const c of forceloadCmds(area, "add")) await s.rcon!.cmd(c);
   await waitAllLoaded(s, area, 60 * 60_000);
-  const genS = (performance.now() - g0) / 1000, cpuS = (cgroupCpuUs(cg) - cpu0) / 1e6, peakMb = memPeakMb(cg);
+  const genS = (performance.now() - g0) / 1000, cpuS = (cpuUs(s, cg) - cpu0) / 1e6, peakMb = memPeakMb(s, cg);
   let profile: ReturnType<typeof summariseProfile> | undefined;
   if (ap) {
     await $`${ap.bin} stop -o collapsed -f ${profFile} ${s.pid}`.quiet();
