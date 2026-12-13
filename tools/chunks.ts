@@ -52,16 +52,19 @@ async function gameJar(mc: string) {
 }
 
 /** `<server>#<name>=<jvm args>` runs a JVM variant of a server next to the plain one, e.g.
- * `pack:~/atm10/server#zgc=-XX:-UseG1GC -XX:+UseZGC -XX:+ZGenerational` (later flags win over the pack's own). */
+ * `pack:~/atm10/server#zgc=-XX:-UseG1GC -XX:+UseZGC -XX:+ZGenerational` (later flags win over the pack's own);
+ * a `java:<major>` word picks another JDK from ~/.mmt/jdks (`#j25=java:25`). */
 async function launchFor(full: string): Promise<Launch> {
   const [spec, variant] = full.split("#");
   const l = await launchBase(spec);
   if (!variant) return l;
   const eq = variant.indexOf("=");
   const name = eq < 0 ? variant : variant.slice(0, eq);
-  const extra = eq < 0 ? [] : variant.slice(eq + 1).trim().split(/\s+/).filter(Boolean);
-  if (l.jvmArgs.length === 0 && extra.length) throw new Error(`${spec} is not a JVM; it takes no JVM args`);
-  return { ...l, label: `${l.label}-${name}`, jvmArgs: [...l.jvmArgs, ...extra] };
+  const words = eq < 0 ? [] : variant.slice(eq + 1).trim().split(/\s+/).filter(Boolean);
+  const javaWord = words.find((w) => /^java:\d+$/.test(w)); // java:25 runs this variant on another JDK
+  const extra = words.filter((w) => w !== javaWord);
+  if (l.jvmArgs.length === 0 && words.length) throw new Error(`${spec} is not a JVM; it takes no JVM args`);
+  return { ...l, label: `${l.label}-${name}`, jvmArgs: [...l.jvmArgs, ...extra], java: javaWord ? jdk(Number(javaWord.slice(5))) : l.java };
 }
 
 async function launchBase(spec: string): Promise<Launch> {
