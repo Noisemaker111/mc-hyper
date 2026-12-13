@@ -128,6 +128,8 @@ export class Server {
   constructor(public spec: ServerSpec) { this.unit = `mchyper-${spec.id}`; }
 
   async start(readyTimeoutMs = 15 * 60_000) {
+    // after Ctrl-C/SIGTERM the cleanups stop what runs; a caller's loop must not start the next server meanwhile
+    if (exiting) throw new Error("stopping: not starting another server");
     const s = this.spec;
     mkdirSync(s.dir, { recursive: true });
     for (const [name, target] of Object.entries(s.links ?? {})) if (!existsSync(join(s.dir, name))) symlinkSync(target, join(s.dir, name));
