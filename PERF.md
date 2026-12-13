@@ -76,6 +76,23 @@ ATM10 generation profile (async-profiler itimer, every thread, [results/chunks-2
 
 By owner (self time) `net.minecraft.world` is 43% and no mod package reaches 1.5%: ATM10's terrain cost is the vanilla generator plus GC and JIT, made heavier by more biomes, features and structures, not one slow mod. The main thread (11.5% of samples) spent its time blocked inside `/forceload` (`ForceLoadCommand` → `ServerLevel.setChunkForced` → `ServerChunkCache.getChunk`, 35%; the same synchronous path on every server) running chunk-completion tasks while it waited, 29% of it `FlowingFluid.tick`; and in mods' server-started handlers that run after "Done": ComputerCraft rebuilding creative tabs (`CommonHooks.onServerStarted` → `CreativeModeTabs.tryRebuildTabContents`, 2.6 s sampled) and MEGA Cells scanning every recipe (`CompressionService.loadRecipes`, ~2.4 s sampled), so "Done" is not ready on ATM10. A first chunks.ts version asked over RCON one chunk at a time and measured Calcite at 55.7 s: Calcite answers one RCON command per tick, so the test measured RCON.
 
+### ATM10 start-up (2.5 minutes)
+
+`chunks.ts --profile-start` (async-profiler as a JVM agent from the first instruction to "Done", itimer, every thread; shares, since itimer under-samples). Two runs, 151 s and 183 s wall (box shared with two workers):
+
+| stage (deepest matching frame) | share of sampled CPU |
+| --- | --- |
+| GC + JIT compiling | 45% / 45% |
+| datapacks: recipes, tags, loot, advancements | 13% / 15% |
+| registries | 12% / 13% |
+| mod construction + events | 10% |
+| world creation + spawn chunks | 6% |
+| mod discovery + jar scanning | 6% |
+| class loading + bytecode transform (Mixin, loader) | 5% |
+| KubeJS scripts | 0.3% |
+
+Reading: the Java runtime warming up and collecting is half of start-up; the game's own data loading is a quarter; Mixin rewriting and KubeJS are small. The next profiles split JIT from GC (`b56df85`). After "Done", mods' server-started handlers keep the main thread busy for seconds more (see the generation profile above).
+
 ## Assumptions (law, requirement or choice)
 
 | assumption | kind | note |
