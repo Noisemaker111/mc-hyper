@@ -33,6 +33,7 @@ const { values: a } = parseArgs({
     name: { type: "string" }, // label suffix for --jvm-arg runs
     "keep-run": { type: "boolean", default: false },
     profile: { type: "boolean", default: false },
+    "profile-start": { type: "boolean", default: false }, // async-profiler from JVM start to "Done"
     "memory-max": { type: "string" }, // GB cap for the server's cgroup (default: heap + 6 GB for packs, 16 GB otherwise) // async-profiler (itimer, every thread) over the generation window
     "no-wait": { type: "boolean", default: false },
   },
@@ -154,7 +155,20 @@ const GEN_STAGES: [string, RegExp][] = [
   ["GC + JIT", /^\[?(GC|G1|C2 CompilerThre|C1 CompilerThre)|\bG1\w+::|\bCompileBroker::/],
 ];
 
-function summariseGeneration(file: string) {
+// Start-up, from JVM start to "Done": the same deepest-frame rule. Package names cover NeoForge/Forge (FML, ModLauncher,
+// Mixin), Fabric and vanilla, by what the code does, not by mod.
+const START_STAGES: [string, RegExp][] = [
+  ["class loading + bytecode transform (Mixin, loader)", /ClassLoader\.(loadClass|findClass|defineClass)|TransformingClassLoader|ModuleClassLoader|cpw[./]mods[./]modlauncher|org[./]spongepowered[./]asm[./]mixin[./]transformer|ClassTransformer|net[./]fabricmc[./]loader[./]impl[./]launch/],
+  ["mod discovery + jar scanning", /moddiscovery|ModFileParser|ModFileScanData|Scanner\.scan|JarContents|UnionFileSystem|net[./]neoforged[./]fml[./]loading/],
+  ["mod construction + events", /ModContainer\.|FMLModContainer|constructMod|ModLoader\.|EventBus\.post|IEventBus|ModLoadingContext/],
+  ["registries", /RegisterEvent|DeferredRegister|RegistryManager|MappedRegistry\.|BuiltInRegistries|RegistryDataLoader/],
+  ["KubeJS scripts", /dev[./]latvian[./]mods[./](kubejs|rhino)/],
+  ["datapacks: recipes, tags, loot, advancements", /ReloadableServerResources|SimpleJsonResourceReloadListener|SimplePreparableReloadListener|RecipeManager|TagLoader|TagManager|LootDataManager|ServerAdvancementManager|ReloadableServerRegistries|SimpleReloadInstance/],
+  ["world creation + spawn chunks", /MinecraftServer\.(createLevels|prepareLevels|loadLevel)|ServerLevel\.<init>|ChunkMap\.|NoiseBasedChunkGenerator|ChunkGenerator\./],
+  ["GC + JIT", /^\[?(GC|G1|C2 CompilerThre|C1 CompilerThre)|\bG1\w+::|\bCompileBroker::/],
+];
+
+function summariseProfile(file: string, STAGES: [string, RegExp][]) {
   const stage = new Map<string, number>(), owner = new Map<string, number>();
   let total = 0;
   for (const line of readFileSync(file, "utf8").split("\n")) {
@@ -164,7 +178,7 @@ function summariseGeneration(file: string) {
     const frames = line.slice(0, sp).split(";");
     total += n;
     let st = "other";
-    for (const [name, re] of GEN_STAGES) if (frames.some((f) => re.test(f))) st = name;
+    for (const [name, re] of STAGES) if (frames.some((f) => re.test(f))) st = name;
     stage.set(st, (stage.get(st) ?? 0) + n);
     // the self frame's owner: first three package parts of the deepest Java frame (mods are named by their package)
     const clean = (f: string) => f.replace(/_\[[a-z0-9]\]$/, "").replace(/^L/, "");
@@ -193,10 +207,22 @@ async function runOnce(l: Launch, round: number) {
     properties: { "level-seed": a.seed, "level-type": "minecraft:normal", "generate-structures": true, "spawn-protection": 0, "max-tick-time": -1, "pause-when-empty-seconds": 0, "view-distance": 10, "simulation-distance": 10 },
     cpuQuotaPct: navigator.hardwareConcurrency * 100, memoryMaxMb: a["memory-max"] ? Number(a["memory-max"]) * 1024 : l.memoryMaxMb,
   });
+  // --profile-start: async-profiler as a JVM agent from the first instruction until "Done", every thread
+  const apStart = a["profile-start"] && l.jvmArgs.length ? await asyncProfiler() : null;
+  if (apStart) s.spec.jvmArgs = [`-agentpath:${apStart.lib}=start,event=itimer,interval=1ms,sig,threads`, ...s.spec.jvmArgs];
   const load0 = loadavg();
   const t0 = performance.now();
   await s.start(40 * 60_000);
   const startS = (performance.now() - t0) / 1000;
+  let startup: ReturnType<typeof summariseProfile> | undefined;
+  if (apStart) {
+    const f = join(dir, "startup.collapsed");
+    await $`${apStart.bin} stop -o collapsed -f ${f} ${s.pid}`.quiet();
+    startup = summariseProfile(f, START_STAGES);
+    log(`  start-up, ${startS.toFixed(1)} s wall, ${(startup.samples / 1000).toFixed(1)} sampled CPU s:`);
+    for (const st of startup.stages) log(`    ${st.stage.padEnd(44)} ${String(st.cpuS).padStart(7)} CPU s  ${String(st.pct).padStart(5)}%`);
+    log(`    top code by owner (self time): ${startup.owners.slice(0, 12).map((o) => `${o.owner} ${o.pct}%`).join(", ")}`);
+  }
   const cg = await cgroupOf(s.unit);
   await Bun.sleep(5000); // watch-run: ok (the same 5 s settle Calcite's bench-chunks.sh takes before its clock starts)
   const ap = a.profile && l.jvmArgs.length ? await asyncProfiler() : null; // Calcite is not a JVM
@@ -207,15 +233,15 @@ async function runOnce(l: Launch, round: number) {
   for (const c of forceloadCmds(area, "add")) await s.rcon!.cmd(c);
   await waitAllLoaded(s, area, 60 * 60_000);
   const genS = (performance.now() - g0) / 1000, cpuS = (cgroupCpuUs(cg) - cpu0) / 1e6, peakMb = memPeakMb(cg);
-  let profile: ReturnType<typeof summariseGeneration> | undefined;
+  let profile: ReturnType<typeof summariseProfile> | undefined;
   if (ap) {
     await $`${ap.bin} stop -o collapsed -f ${profFile} ${s.pid}`.quiet();
-    profile = summariseGeneration(profFile);
+    profile = summariseProfile(profFile, GEN_STAGES);
     for (const st of profile.stages) log(`  ${st.stage.padEnd(34)} ${String(st.cpuS).padStart(7)} CPU s  ${String(st.pct).padStart(5)}%`);
     log(`  top code by owner (self time): ${profile.owners.slice(0, 12).map((o) => `${o.owner} ${o.pct}%`).join(", ")}`);
   }
   await s.stop();
-  const row = { at: new Date().toISOString(), server: l.label, round, chunks: N * N, seed: a.seed, startS: +startS.toFixed(1), genS: +genS.toFixed(2), cpuS: +cpuS.toFixed(1), peakMb, loadBefore: load0, cores: navigator.hardwareConcurrency, jvmArgs: l.jvmArgs, ...(profile ? { profile } : {}) };
+  const row = { at: new Date().toISOString(), server: l.label, round, chunks: N * N, seed: a.seed, startS: +startS.toFixed(1), genS: +genS.toFixed(2), cpuS: +cpuS.toFixed(1), peakMb, loadBefore: load0, cores: navigator.hardwareConcurrency, jvmArgs: l.jvmArgs, ...(profile ? { profile } : {}), ...(startup ? { startup } : {}) };
   appendFileSync(join(ROOT, "results", `chunks-${new Date().toISOString().slice(0, 10)}.jsonl`), JSON.stringify(row) + "\n");
   log(`${l.label} round ${round}: start ${row.startS} s, ${N * N} chunks in ${row.genS} s, ${row.cpuS} s CPU, peak ${peakMb} MB`);
   if (!a["keep-run"]) rmSync(dir, { recursive: true, force: true });
