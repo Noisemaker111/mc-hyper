@@ -5,16 +5,18 @@
 //   calcite:<binary>[@mc] a Calcite release binary (game data from that vanilla version's jar; mc defaults to 26.4)
 //   pack:<server dir>     an installed modpack server (e.g. ATM10's ServerFiles with NeoForge installed), run with the
 //                         pack's own user_jvm_args.txt and loader args file, exactly as its run.sh does
+//   pack:<name>=<url>     the same from a server-files zip URL, downloaded and installed once into ~/.mmt/packs/<name>
+//                         (JDKs come from ~/.mmt/jdks, downloaded from Adoptium when missing, so a bare sandbox works)
 //   bun tools/chunks.ts --server vanilla:26.4 --server calcite:/path/calcite-26.4-beta-4-linux-x86_64 [--chunks 32] [--rounds 3]
 //   bun tools/chunks.ts --server pack:~/.mmt/packs/atm10-8.7/server --chunks 32 --rounds 1 [--jvm-arg -javaagent:...]
 //   bun tools/chunks.ts --server pack:<dir> --server "pack:<dir>#zgc=-XX:-UseG1GC -XX:+UseZGC -XX:+ZGenerational"  (JVM A/B)
 // Rounds interleave the servers (A, B, A, B...). Each run gets a fresh world under .runs/chunks/ and one JSONL row in
 // results/chunks-<date>.jsonl: start-up seconds, generation seconds, CPU seconds, peak memory, box load.
 import { parseArgs } from "node:util";
-import { existsSync, mkdirSync, cpSync, symlinkSync, rmSync, readFileSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, cpSync, symlinkSync, rmSync, readFileSync, appendFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve, basename } from "node:path";
 import { $ } from "bun";
-import { ROOT, CACHE, vanilla, jdk, asyncProfiler } from "./lib/fetch.ts";
+import { ROOT, CACHE, vanilla, jdk, ensureJdk, asyncProfiler } from "./lib/fetch.ts";
 import { Server, freePort, runCleanups } from "./lib/server.ts";
 import { cgroupOf, waitForQuietBox, releaseBox } from "./lib/launch.ts";
 import { cgroupCpuUs, loadavg } from "./lib/stats.ts";
@@ -65,7 +67,32 @@ async function launchFor(full: string): Promise<Launch> {
   const javaWord = words.find((w) => /^java:\d+$/.test(w)); // java:25 runs this variant on another JDK
   const extra = words.filter((w) => w !== javaWord);
   if (l.jvmArgs.length === 0 && words.length) throw new Error(`${spec} is not a JVM; it takes no JVM args`);
-  return { ...l, label: `${l.label}-${name}`, jvmArgs: [...l.jvmArgs, ...extra], java: javaWord ? jdk(Number(javaWord.slice(5))) : l.java };
+  return { ...l, label: `${l.label}-${name}`, jvmArgs: [...l.jvmArgs, ...extra], java: javaWord ? await ensureJdk(Number(javaWord.slice(5))) : l.java };
+}
+
+/** `pack:<name>=<url of a server-files zip>` (e.g. `atm10-8.7=https://edge.forgecdn.net/files/10130/202/ServerFiles-8.7.zip`):
+ * downloads and unpacks it to ~/.mmt/packs/<name>/server once and runs the loader installer it ships (or names), as a
+ * host does; the zip is deleted afterwards. A pack zipped inside one top folder is used from that folder. */
+async function packFromUrl(arg: string) {
+  const eq = arg.indexOf("=");
+  const url = arg.slice(eq + 1);
+  const name = eq > 0 ? arg.slice(0, eq) : basename(new URL(url).pathname).replace(/\.zip$/i, "");
+  const base = join(process.env.HOME!, ".mmt", "packs", name);
+  let server = join(base, "server");
+  const top = () => { const d = readdirSync(server); return d.length === 1 && statSync(join(server, d[0])).isDirectory() ? join(server, d[0]) : server; };
+  if (existsSync(server) && existsSync(join(top(), "libraries"))) return top();
+  rmSync(server, { recursive: true, force: true });
+  mkdirSync(server, { recursive: true });
+  const zip = join(base, "server-files.zip");
+  log(`downloading ${url}`);
+  await $`curl -fsSL --limit-rate 60M -o ${zip} ${url}`;
+  await $`unzip -q -o ${zip} -d ${server} && rm ${zip}`;
+  server = top();
+  const installer = readdirSync(server).find((f) => /(neoforge|forge)-.*-installer\.jar$/.test(f));
+  if (!installer) throw new Error(`${url}: no NeoForge/Forge installer jar at the top of the server files`);
+  log(`installing ${installer}`);
+  await $`${await ensureJdk(Number(a.java))} -jar ${installer} --installServer > install.log 2>&1`.cwd(server);
+  return server;
 }
 
 async function launchBase(spec: string): Promise<Launch> {
@@ -73,7 +100,7 @@ async function launchBase(spec: string): Promise<Launch> {
   const arg = rest.join(":");
   if (kind === "vanilla") {
     const v = await vanilla(arg);
-    return { label: `vanilla-${arg}${a.name ? `-${a.name}` : ""}`, java: jdk(v.javaMajor), jvmArgs: [`-Xmx${a.heap}`, ...a["jvm-arg"]!], launch: ["-jar", v.jar, "nogui"], prepare: async () => {}, memoryMaxMb: 16384, links: {} };
+    return { label: `vanilla-${arg}${a.name ? `-${a.name}` : ""}`, java: await ensureJdk(v.javaMajor), jvmArgs: [`-Xmx${a.heap}`, ...a["jvm-arg"]!], launch: ["-jar", v.jar, "nogui"], prepare: async () => {}, memoryMaxMb: 16384, links: {} };
   }
   if (kind === "calcite") {
     const [bin, mc = "26.4"] = arg.split("@");
@@ -90,7 +117,8 @@ async function launchBase(spec: string): Promise<Launch> {
     };
   }
   if (kind === "pack") {
-    const src = home(arg);
+    const src = /=?https?:\/\//.test(arg) ? await packFromUrl(arg) : home(arg);
+    await ensureJdk(Number(a.java));
     const argsFile = (await $`find ${join(src, "libraries")} -name unix_args.txt`.quiet().text()).split("\n").filter((f) => /neoforge|minecraftforge/.test(f))[0];
     if (!argsFile) throw new Error(`${src}: no loader unix_args.txt under libraries/ (run the pack's installer with --installServer first)`);
     const heap = readFileSync(join(src, "user_jvm_args.txt"), "utf8").match(/-Xmx(\d+)G/i);
@@ -98,7 +126,7 @@ async function launchBase(spec: string): Promise<Launch> {
     // mods/ symlinked, NeoForge 21.1 could not read crash_assistant.mixins.json from its jar and ATM10 stopped at start.
     // config/ and kubejs/ are real copies, because mods and scripts write into them.
     return {
-      label: `${basename(resolve(src, ".."))}${a.name ? `-${a.name}` : ""}`, java: jdk(Number(a.java)),
+      label: `${src.match(/\/packs\/([^/]+)\//)?.[1] ?? basename(resolve(src, ".."))}${a.name ? `-${a.name}` : ""}`, java: jdk(Number(a.java)),
       jvmArgs: [`@${join(src, "user_jvm_args.txt")}`, ...a["jvm-arg"]!], launch: [`@${argsFile.slice(src.length + 1)}`, "nogui"],
       memoryMaxMb: (heap ? Number(heap[1]) : 8) * 1024 + 6144, links: {},
       prepare: async (dir) => {

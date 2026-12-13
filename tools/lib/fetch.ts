@@ -19,6 +19,21 @@ export function jdk(major: number): string {
   throw new Error(`no JDK ${major} in ${base}; fetch it with ~/Projects/modding-accelerator (./mmt) first`);
 }
 
+/** jdk(), downloading Temurin from Adoptium (sha256-checked) when ~/.mmt/jdks lacks it: sandboxes without mmt. */
+export async function ensureJdk(major: number): Promise<string> {
+  try { return jdk(major); } catch {}
+  const dir = join(process.env.HOME!, ".mmt", "jdks", `temurin-${major}-linux-x64`);
+  const [asset] = await json(`https://api.adoptium.net/v3/assets/latest/${major}/hotspot?architecture=x64&image_type=jdk&os=linux&vendor=eclipse`);
+  const pkg = asset.binary.package;
+  const tgz = `${dir}.tar.gz`;
+  mkdirSync(dir, { recursive: true });
+  await $`curl -fsSL --limit-rate 60M -o ${tgz} ${pkg.link}`;
+  const sum = (await $`sha256sum ${tgz}`.text()).split(" ")[0];
+  if (sum !== pkg.checksum) throw new Error(`${pkg.link}: sha256 ${sum} != ${pkg.checksum}`);
+  await $`tar -xzf ${tgz} -C ${dir} --strip-components=1 && rm ${tgz}`;
+  return jdk(major);
+}
+
 async function download(url: string, dest: string, sha1?: string) {
   if (existsSync(dest)) return dest;
   mkdirSync(dirname(dest), { recursive: true });
