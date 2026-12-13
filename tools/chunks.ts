@@ -7,6 +7,7 @@
 //                         pack's own user_jvm_args.txt and loader args file, exactly as its run.sh does
 //   bun tools/chunks.ts --server vanilla:26.4 --server calcite:/path/calcite-26.4-beta-4-linux-x86_64 [--chunks 32] [--rounds 3]
 //   bun tools/chunks.ts --server pack:~/.mmt/packs/atm10-8.7/server --chunks 32 --rounds 1 [--jvm-arg -javaagent:...]
+//   bun tools/chunks.ts --server pack:<dir> --server "pack:<dir>#zgc=-XX:-UseG1GC -XX:+UseZGC -XX:+ZGenerational"  (JVM A/B)
 // Rounds interleave the servers (A, B, A, B...). Each run gets a fresh world under .runs/chunks/ and one JSONL row in
 // results/chunks-<date>.jsonl: start-up seconds, generation seconds, CPU seconds, peak memory, box load.
 import { parseArgs } from "node:util";
@@ -49,7 +50,20 @@ async function gameJar(mc: string) {
   return out;
 }
 
-async function launchFor(spec: string): Promise<Launch> {
+/** `<server>#<name>=<jvm args>` runs a JVM variant of a server next to the plain one, e.g.
+ * `pack:~/atm10/server#zgc=-XX:-UseG1GC -XX:+UseZGC -XX:+ZGenerational` (later flags win over the pack's own). */
+async function launchFor(full: string): Promise<Launch> {
+  const [spec, variant] = full.split("#");
+  const l = await launchBase(spec);
+  if (!variant) return l;
+  const eq = variant.indexOf("=");
+  const name = eq < 0 ? variant : variant.slice(0, eq);
+  const extra = eq < 0 ? [] : variant.slice(eq + 1).trim().split(/\s+/).filter(Boolean);
+  if (l.jvmArgs.length === 0 && extra.length) throw new Error(`${spec} is not a JVM; it takes no JVM args`);
+  return { ...l, label: `${l.label}-${name}`, jvmArgs: [...l.jvmArgs, ...extra] };
+}
+
+async function launchBase(spec: string): Promise<Launch> {
   const [kind, ...rest] = spec.split(":");
   const arg = rest.join(":");
   if (kind === "vanilla") {
