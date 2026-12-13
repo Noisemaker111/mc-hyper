@@ -46,6 +46,20 @@ Forge with mods does not hold 20 TPS even at Load: 20 players and ~1,000 entitie
 
 Forge Super-Heavy profile (main thread, ms/tick): entity ticking 414 (movement + collision 116, goal selectors 82, `getEntities` 53, brains 39, pathfinding 33), between-tick tracking 228, chunk tick 16, chunk sending 15. Code in the mods' own packages is only ~4% of samples (Mixin-merged code counts as the game's), and itable/vtable stubs are 17%: the same hot loops as vanilla, made ~3× heavier by more entity types and deeper call chains, not a few slow mods.
 
+## Terrain generation (Calcite's chunk test)
+
+`bun tools/chunks.ts`: brand-new world, seed 12345, normal terrain with structures, `forceload add` over 32 × 32 chunks, timed until every chunk answers `execute if loaded` (checks typed on the console in batches every 250 ms, as Calcite's `tools/bench-chunks.sh` does). CPU is the server's cgroup CPU over the generation window; peak is the cgroup's memory peak for the whole run (start-up included). Rows in `results/chunks-2026-12-13.jsonl`. Calcite's site: vanilla 14.2 s / Calcite 4.4 s on an i5-8500 (6 cores, 3.0 GHz).
+
+| server | how | rounds | 1,024 chunks | CPU | peak memory | start-up |
+| --- | --- | --- | --- | --- | --- | --- |
+| vanilla 26.4 (-Xmx4G) | Calcite's own script, interleaved | 3 | 18.4 / 19.3 / 19.7 s | 96–101 s | 1.05–1.13 GB (VmHWM) | — |
+| Calcite 26.4 beta 4 | Calcite's own script, interleaved | 3 | 5.6 / 5.7 / 6.2 s | 26–27 s | 0.30–0.31 GB (VmHWM) | — |
+| vanilla 26.4 (-Xmx4G) | chunks.ts, interleaved | 2 | 18.8 / 21.5 s | 98–105 s | 1.15–1.19 GB | 10.8–10.9 s |
+| Calcite 26.4 beta 4 | chunks.ts, interleaved | 2 | 5.6 / 6.1 s | 27 s | 0.29–0.30 GB | 1.1 s |
+| vanilla 1.21.1 (-Xmx4G) | chunks.ts | 1 | 40.4 s | 166 s | 1.84 GB | 16.3 s |
+
+Reading: Calcite's claim holds on this box (3.4× faster, 3.8× less CPU, 3.6× less memory). Vanilla already spreads generation over ~5 cores (100 CPU-s in 19 s); Calcite also uses ~4.6 cores, so its win is CPU per chunk, not more threads. Vanilla 1.21.1, the version ATM10 runs, is 2× slower than 26.4 on the same test. A first chunks.ts version asked over RCON one chunk at a time and measured Calcite at 55.7 s: Calcite answers one RCON command per tick, so the test measured RCON.
+
 ## Assumptions (law, requirement or choice)
 
 | assumption | kind | note |
