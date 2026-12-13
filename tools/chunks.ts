@@ -152,7 +152,8 @@ const GEN_STAGES: [string, RegExp][] = [
   ["lighting", /\b(ThreadedLevelLightEngine|LevelLightEngine|LightEngine|BlockLightEngine|SkyLightEngine)\./],
   ["loading to full chunk + block entities", /\bChunkStatusTasks\.(full|postLoadProtoChunk)|\bLevelChunk\.(<init>|runPostLoad|registerAllBlockEntitiesAfterLevelLoad)/],
   ["saving", /\bChunkSerializer\.|\bSerializableChunkData\.|\bRegionFile|\bNbtIo\.|\bIOWorker\./],
-  ["GC + JIT", /^\[?(GC|G1|C2 CompilerThre|C1 CompilerThre)|\bG1\w+::|\bCompileBroker::/],
+  ["JIT compiler threads", /^\[?(C2 CompilerThre|C1 CompilerThre)|\bCompileBroker::/],
+  ["GC (G1 threads and pauses)", /^\[?(GC Thread|G1 )|\bG1\w+::|OopOopIterate|\bVM_G1/],
 ];
 
 // Start-up, from JVM start to "Done": the same deepest-frame rule. Package names cover NeoForge/Forge (FML, ModLauncher,
@@ -165,7 +166,8 @@ const START_STAGES: [string, RegExp][] = [
   ["KubeJS scripts", /dev[./]latvian[./]mods[./](kubejs|rhino)/],
   ["datapacks: recipes, tags, loot, advancements", /ReloadableServerResources|SimpleJsonResourceReloadListener|SimplePreparableReloadListener|RecipeManager|TagLoader|TagManager|LootDataManager|ServerAdvancementManager|ReloadableServerRegistries|SimpleReloadInstance/],
   ["world creation + spawn chunks", /MinecraftServer\.(createLevels|prepareLevels|loadLevel)|ServerLevel\.<init>|ChunkMap\.|NoiseBasedChunkGenerator|ChunkGenerator\./],
-  ["GC + JIT", /^\[?(GC|G1|C2 CompilerThre|C1 CompilerThre)|\bG1\w+::|\bCompileBroker::/],
+  ["JIT compiler threads", /^\[?(C2 CompilerThre|C1 CompilerThre)|\bCompileBroker::/],
+  ["GC (G1 threads and pauses)", /^\[?(GC Thread|G1 )|\bG1\w+::|OopOopIterate|\bVM_G1/],
 ];
 
 function summariseProfile(file: string, STAGES: [string, RegExp][]) {
