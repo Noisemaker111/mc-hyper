@@ -32,7 +32,8 @@ const { values: a } = parseArgs({
     "jvm-arg": { type: "string", multiple: true, default: [] }, // extra JVM args for java servers (e.g. the mc-hyper agent)
     name: { type: "string" }, // label suffix for --jvm-arg runs
     "keep-run": { type: "boolean", default: false },
-    profile: { type: "boolean", default: false }, // async-profiler (itimer, every thread) over the generation window
+    profile: { type: "boolean", default: false },
+    "memory-max": { type: "string" }, // GB cap for the server's cgroup (default: heap + 6 GB for packs, 16 GB otherwise) // async-profiler (itimer, every thread) over the generation window
     "no-wait": { type: "boolean", default: false },
   },
 });
@@ -187,7 +188,7 @@ async function runOnce(l: Launch, round: number) {
   const s = new Server({
     id, dir, java: l.java, jvmArgs: l.jvmArgs, launch: l.launch, port, rconPort: port + 1, links: l.links, console: true,
     properties: { "level-seed": a.seed, "level-type": "minecraft:normal", "generate-structures": true, "spawn-protection": 0, "max-tick-time": -1, "pause-when-empty-seconds": 0, "view-distance": 10, "simulation-distance": 10 },
-    cpuQuotaPct: navigator.hardwareConcurrency * 100, memoryMaxMb: l.memoryMaxMb,
+    cpuQuotaPct: navigator.hardwareConcurrency * 100, memoryMaxMb: a["memory-max"] ? Number(a["memory-max"]) * 1024 : l.memoryMaxMb,
   });
   const load0 = loadavg();
   const t0 = performance.now();
