@@ -7,7 +7,7 @@ Living state for the Lead and anyone picking the project up. Last updated 2026-1
 - **Calcite's claim holds on our box.** Calcite 26.4-beta-4 vs vanilla 26.4, Calcite's own chunk script (its repo's tools/bench-chunks.sh) (1,024 new chunks, seed 12345), 3 interleaved rounds on the dev-box Xeon: vanilla 18.4–19.7 s, Calcite 5.6–6.2 s (3.4× faster; site says 14.2 vs 4.4 s on an i5-8500), 96–101 vs 26–27 CPU-seconds, 1.05–1.13 GB vs 0.30–0.31 GB peak. `tools/chunks.ts` reproduces it (vanilla 18.8–21.5 s, Calcite 5.6–6.1 s), so the same test now runs on any server, modded ones included.
 - **Calcite cannot run mods, by design.** It is 18 MB of Rust that re-implements the vanilla 26.4 server; mods are Java bytecode written against the Java server's own classes. Running ATM10 on it would mean re-implementing NeoForge and every class 468 mods touch. So the goal is pursued here: a drop-in Java agent plus native code inside the real modded server, borrowing Calcite's measured ideas, never its premise.
 - **Calcite is AGPL-3.0.** Reading it for ideas is free; copying its code into MC Hyper makes MC Hyper AGPL when distributed. Jon decides before any of its code is ported (open question below).
-- ATM10 8.7 (NeoForge 21.1.268, Minecraft 1.21.1, 468 server mods from its official ServerFiles-8.7.zip) installs and runs on dev-box at `~/.mmt/packs/atm10-8.7/server`; chunk-generation baseline: see the Stage 1 row in PERF.md.
+- **ATM10 baseline** (8.7: NeoForge 21.1.268, Minecraft 1.21.1, 468 server mods from its official ServerFiles-8.7.zip, at `~/.mmt/packs/atm10-8.7/server` on dev-box): 1,024 new chunks in 92–106 s (vanilla 1.21.1: 40–42 s; Calcite 26.4: 5.6–6.2 s), 283–303 CPU-s, 8.2–8.5 GB peak, 143–146 s start-up (vanilla 16 s). Profile: GC + JIT 31%, vanilla noise/density 29%, decoration features 14%, surface rules 7%; no mod package above 1.5% of self time. So the cost is the vanilla generator plus the JVM, made heavier, which is good news: the fixes are version- and mod-agnostic.
 - Server agent (branch `hyper-v1`, PR #1): loads fail-closed on Forge 1.12.2, Fabric 1.21, Forge 1.20.1 + 31 mods and vanilla 1.21.1; entity-tracking patch measured 318 → 100 ms/tick at Super-Heavy with 0 shadow mismatches and oracle SAME; compression (libdeflate ≥ 2 KiB) on. Not yet run on NeoForge or ATM10.
 - Client side (branch `client-v1`, PR #2): GPU benches on the 3070; separate from the server plan below.
 
@@ -18,9 +18,9 @@ Each stage ends on a measured number in PERF.md. Slots inside a stage touch disj
 ### Stage 1: baselines a host recognises (in progress)
 
 - 1.1 done: Calcite vs vanilla chunk test verified; `tools/chunks.ts` (vanilla / calcite / pack servers, same method).
-- 1.2 ATM10 vs vanilla 1.21.1 chunk generation, start-up time, peak memory (`bun tools/chunks.ts --server vanilla:1.21.1 --server pack:~/.mmt/packs/atm10-8.7/server`).
-- 1.3 ATM10 chunk-generation profile: async-profiler (itimer) over the generation window, split into noise/density, surface and carvers, features (vanilla vs each mod's), structures, lighting, saving, and mod event hooks. This picks Stage 4's first target.
-- 1.4 ATM10 idle and start-up: resident memory and CPU with nobody online, start-up seconds split by phase (mod loading, registries, KubeJS scripts, datapack reload, spawn prep).
+- 1.2 done: ATM10 vs vanilla 1.21.1 chunk generation, start-up, peak memory (PERF.md "Terrain generation").
+- 1.3 done (first pass): ATM10 generation profile by stage and owner. Next pass: wall-clock mode (`-e wall`) to see what worker threads wait on, since ATM10 keeps only ~3 of 8 cores busy, and deobfuscated vanilla 1.21.1 for a like-for-like split (`tools/lib/deobf.ts`).
+- 1.4 ATM10 idle and start-up: resident memory and CPU with nobody online, the 143 s start-up split by phase (mod loading, registries, KubeJS, datapack reload, spawn prep), and the post-"Done" server-started handlers (ComputerCraft creative tabs, MEGA Cells recipe scan) that keep the main thread busy after "Done".
 
 ### Stage 2: ATM10 under players
 
@@ -38,8 +38,9 @@ Each stage ends on a measured number in PERF.md. Slots inside a stage touch disj
 
 Calcite's lesson, from its numbers: it does not win by using more cores (vanilla already spreads generation over ~5 cores) but by spending 3.8× less CPU per chunk. Its worldgen compiles the data-driven density-function graph into a small program with interval analysis that skips work whose result cannot matter.
 
-- 4.1 Measure what ATM10's generation actually spends (from 1.3) and the floor for each part.
-- 4.2 Density functions: the 1.21.1 noise router is data (vanilla and mod-added), so a compiled evaluator (JVM bytecode, or batched native with Java's exact operation order) can apply to any pack; unknown function types stay on the stock path. Bit-exact against stock heightmaps and block states for seeded worlds.
+- 4.0 The JVM first, since GC + JIT is 31% of ATM10's generation CPU and start-up is 143 s: A/B the pack's G1 flags against generational ZGC and heap sizes, and Java 25 with an AOT cache (training run at first start, JEP 483/514/515) for start-up and JIT warm-up, if NeoForge 21.1 runs on 25. No gameplay code changes, so parity is trivially kept; it only goes in if the numbers move.
+- 4.1 The floor for each part ATM10 spends on (noise, features, surface rules), from 1.3's numbers.
+- 4.2 Density functions (29%, the biggest piece of real work): the 1.21.1 noise router is data (vanilla and mod-added), so a compiled evaluator (JVM bytecode, or batched native with Java's exact operation order) can apply to any pack; unknown function types stay on the stock path. Bit-exact against stock heightmaps and block states for seeded worlds.
 - 4.3 Whatever 4.1 ranks next (feature placement, structure search, lighting, saving), each its own A/B.
 
 ### Stage 5: drop-in packaging

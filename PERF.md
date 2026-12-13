@@ -56,9 +56,25 @@ Forge Super-Heavy profile (main thread, ms/tick): entity ticking 414 (movement +
 | Calcite 26.4 beta 4 | Calcite's own script, interleaved | 3 | 5.6 / 5.7 / 6.2 s | 26–27 s | 0.30–0.31 GB (VmHWM) | — |
 | vanilla 26.4 (-Xmx4G) | chunks.ts, interleaved | 2 | 18.8 / 21.5 s | 98–105 s | 1.15–1.19 GB | 10.8–10.9 s |
 | Calcite 26.4 beta 4 | chunks.ts, interleaved | 2 | 5.6 / 6.1 s | 27 s | 0.29–0.30 GB | 1.1 s |
-| vanilla 1.21.1 (-Xmx4G) | chunks.ts | 1 | 40.4 s | 166 s | 1.84 GB | 16.3 s |
+| vanilla 1.21.1 (-Xmx4G) | chunks.ts | 2 (1 profiled) | 40.4 / 41.8 s | 166–172 s | 1.62–1.84 GB | 16.3–16.4 s |
+| **ATM10 8.7** (NeoForge 21.1.268, 468 mods, its own user_jvm_args: G1, -Xms4G -Xmx8G, AlwaysPreTouch) | chunks.ts | 2 (1 profiled) | **91.7 / 105.7 s** | 283–303 s | 8.2–8.5 GB | **143–146 s** |
 
-Reading: Calcite's claim holds on this box (3.4× faster, 3.8× less CPU, 3.6× less memory). Vanilla already spreads generation over ~5 cores (100 CPU-s in 19 s); Calcite also uses ~4.6 cores, so its win is CPU per chunk, not more threads. Vanilla 1.21.1, the version ATM10 runs, is 2× slower than 26.4 on the same test. A first chunks.ts version asked over RCON one chunk at a time and measured Calcite at 55.7 s: Calcite answers one RCON command per tick, so the test measured RCON.
+Reading: Calcite's claim holds on this box (3.4× faster, 3.8× less CPU, 3.6× less memory). Vanilla already spreads generation over ~5 cores (100 CPU-s in 19 s); Calcite also uses ~4.6 cores, so its win is CPU per chunk, not more threads. Vanilla 1.21.1, the version ATM10 runs, is 2× slower than 26.4 on the same test. ATM10 is 2.3× slower than vanilla 1.21.1 and 16× slower than Calcite, keeps only ~3 cores busy (vanilla ~4), and its first `execute if loaded` answers came ~80 s into the run: the main thread was blocked first.
+
+ATM10 generation profile (async-profiler itimer, every thread, [results/chunks-2026-12-13.jsonl](results/chunks-2026-12-13.jsonl) row with `profile`). itimer under-samples on this many threads (134 sampled CPU-s against 303 measured by the cgroup), so read shares, not seconds:
+
+| stage (deepest matching frame) | share of sampled CPU |
+| --- | --- |
+| GC + JIT (C2 compiler 9.8%, G1 concurrent marking 9%) | 30.9% |
+| noise: density functions + aquifers (vanilla code) | 28.8% |
+| features: decoration (ores, trees, mod features) | 13.7% |
+| other | 7.8% |
+| surface rules | 6.8% |
+| chunk system, tickets, scheduling | 4.9% |
+| structure starts + references | 2.5% |
+| lighting 1.6%, carvers 1.1%, biomes 1.0%, saving 0.5%, structure pieces 0.4% | 4.6% |
+
+By owner (self time) `net.minecraft.world` is 43% and no mod package reaches 1.5%: ATM10's terrain cost is the vanilla generator plus GC and JIT, made heavier by more biomes, features and structures, not one slow mod. The main thread (11.5% of samples) spent its time blocked inside `/forceload` (`ForceLoadCommand` → `ServerLevel.setChunkForced` → `ServerChunkCache.getChunk`, 35%; the same synchronous path on every server) running chunk-completion tasks while it waited, 29% of it `FlowingFluid.tick`; and in mods' server-started handlers that run after "Done": ComputerCraft rebuilding creative tabs (`CommonHooks.onServerStarted` → `CreativeModeTabs.tryRebuildTabContents`, 2.6 s sampled) and MEGA Cells scanning every recipe (`CompressionService.loadRecipes`, ~2.4 s sampled), so "Done" is not ready on ATM10. A first chunks.ts version asked over RCON one chunk at a time and measured Calcite at 55.7 s: Calcite answers one RCON command per tick, so the test measured RCON.
 
 ## Assumptions (law, requirement or choice)
 

@@ -12,8 +12,10 @@ It is not ready for real servers yet. This page says what works, what we measure
 | --- | --- | --- | --- | --- |
 | vanilla 26.4 | 18.4–21.5 s | 96–108 s | 1.1–1.3 GB | 10–11 s |
 | Calcite 26.4 beta 4 | 5.6–6.2 s | 26–27 s | 0.29–0.33 GB | 1.1 s |
+| vanilla 1.21.1 | 40–42 s | 166–172 s | 1.6–1.8 GB | 16 s |
+| All the Mods 10 (8.7, 1.21.1) | 92–106 s | 283–303 s | 8.2–8.5 GB | 143–146 s |
 
-Its claim (14.2 s vs 4.4 s on an i5-8500) holds: about 3.4× faster with a quarter of the CPU and memory. But Calcite runs vanilla 26.4 only. Mods are Java code written against the Java server's own classes, and Calcite has none of those, so a modpack like All the Mods 10 (468 server mods on NeoForge 1.21.1) can never run on it.
+Its claim (14.2 s vs 4.4 s on an i5-8500) holds: about 3.4× faster with a quarter of the CPU and memory. A modpack is where the pain is: ATM10 takes 16× as long as Calcite for the same terrain and 2.5 minutes to start. But Calcite runs vanilla 26.4 only. Mods are Java code written against the Java server's own classes, and Calcite has none of those, so a modpack like All the Mods 10 (468 server mods on NeoForge 1.21.1) can never run on it.
 
 MC Hyper goes the other way: it stays inside the real Java server, so every mod keeps working, and swaps the server's hottest work for faster code that gives exactly the same results.
 
