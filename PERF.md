@@ -57,7 +57,7 @@ Forge Super-Heavy profile (main thread, ms/tick): entity ticking 414 (movement +
 | vanilla 26.4 (-Xmx4G) | chunks.ts, interleaved | 2 | 18.8 / 21.5 s | 98–105 s | 1.15–1.19 GB | 10.8–10.9 s |
 | Calcite 26.4 beta 4 | chunks.ts, interleaved | 2 | 5.6 / 6.1 s | 27 s | 0.29–0.30 GB | 1.1 s |
 | vanilla 1.21.1 (-Xmx4G) | chunks.ts | 2 (1 profiled) | 40.4 / 41.8 s | 166–172 s | 1.62–1.84 GB | 16.3–16.4 s |
-| **ATM10 8.7** (NeoForge 21.1.268, 468 mods, its own user_jvm_args: G1, -Xms4G -Xmx8G, AlwaysPreTouch) | chunks.ts | 2 (1 profiled) | **91.7 / 105.7 s** | 283–303 s | 8.2–8.5 GB | **143–146 s** |
+| **ATM10 8.7** (NeoForge 21.1.268, 468 mods, its own user_jvm_args: G1, -Xms4G -Xmx8G, AlwaysPreTouch) | chunks.ts | 3 (1 profiled) | **91.7 / 105.7 / 114.1 s** | 283–333 s | 8.2–8.5 GB | **143–167 s** |
 
 Reading: Calcite's claim holds on this box (3.4× faster, 3.8× less CPU, 3.6× less memory). Vanilla already spreads generation over ~5 cores (100 CPU-s in 19 s); Calcite also uses ~4.6 cores, so its win is CPU per chunk, not more threads. Vanilla 1.21.1, the version ATM10 runs, is 2× slower than 26.4 on the same test. ATM10 is 2.3× slower than vanilla 1.21.1 and 16× slower than Calcite, keeps only ~3 cores busy (vanilla ~4), and its first `execute if loaded` answers came ~80 s into the run: the main thread was blocked first.
 
