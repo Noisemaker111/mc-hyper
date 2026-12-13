@@ -6,7 +6,7 @@ Living state for the Lead and anyone picking the project up. Last updated 2026-1
 
 - **Calcite's claim holds on our box.** Calcite 26.4-beta-4 vs vanilla 26.4, Calcite's own chunk script (its repo's tools/bench-chunks.sh) (1,024 new chunks, seed 12345), 3 interleaved rounds on the dev-box Xeon: vanilla 18.4–19.7 s, Calcite 5.6–6.2 s (3.4× faster; site says 14.2 vs 4.4 s on an i5-8500), 96–101 vs 26–27 CPU-seconds, 1.05–1.13 GB vs 0.30–0.31 GB peak. `tools/chunks.ts` reproduces it (vanilla 18.8–21.5 s, Calcite 5.6–6.1 s), so the same test now runs on any server, modded ones included.
 - **Calcite cannot run mods, by design.** It is 18 MB of Rust that re-implements the vanilla 26.4 server; mods are Java bytecode written against the Java server's own classes. Running ATM10 on it would mean re-implementing NeoForge and every class 468 mods touch. So the goal is pursued here: a drop-in Java agent plus native code inside the real modded server, borrowing Calcite's measured ideas, never its premise.
-- **Calcite is AGPL-3.0.** Reading it for ideas is free; copying its code into MC Hyper makes MC Hyper AGPL when distributed. Jon decides before any of its code is ported (open question below).
+- **Calcite is AGPL-3.0: ideas only** (Jon, 2026-12-13). We read and measure it; none of its code, tables or data files come into this repo.
 - **ATM10 baseline** (8.7: NeoForge 21.1.268, Minecraft 1.21.1, 468 server mods from its official ServerFiles-8.7.zip, at `~/.mmt/packs/atm10-8.7/server` on dev-box): 1,024 new chunks in 92–106 s (vanilla 1.21.1: 40–42 s; Calcite 26.4: 5.6–6.2 s), 283–303 CPU-s, 8.2–8.5 GB peak, 143–146 s start-up (vanilla 16 s). Profile: GC + JIT 31%, vanilla noise/density 29%, decoration features 14%, surface rules 7%; no mod package above 1.5% of self time. So the cost is the vanilla generator plus the JVM, made heavier, which is good news: the fixes are version- and mod-agnostic.
 - Server agent (branch `hyper-v1`, PR #1): loads fail-closed on Forge 1.12.2, Fabric 1.21, Forge 1.20.1 + 31 mods and vanilla 1.21.1; entity-tracking patch measured 318 → 100 ms/tick at Super-Heavy with 0 shadow mismatches and oracle SAME; compression (libdeflate ≥ 2 KiB) on. Not yet run on NeoForge or ATM10.
 - Client side (branch `client-v1`, PR #2): GPU benches on the 3070; separate from the server plan below.
@@ -50,7 +50,6 @@ Calcite's lesson, from its numbers: it does not win by using more cores (vanilla
 
 ## Open questions for Jon
 
-- Port Calcite code (AGPL-3.0) or only its ideas? Ideas only keeps MC Hyper's license free; porting is faster for the density-function compiler.
 - Third-party performance mods (C2ME, Lithium's NeoForge build and others) that ATM10 does not ship: in scope as a measured "recommended mods" report, or out of scope because the pack author owns the mod list?
 
 ## Prior art
