@@ -91,7 +91,8 @@ async function packFromUrl(arg: string) {
   const installer = readdirSync(server).find((f) => /(neoforge|forge)-.*-installer\.jar$/.test(f));
   if (!installer) throw new Error(`${url}: no NeoForge/Forge installer jar at the top of the server files`);
   log(`installing ${installer}`);
-  await $`${await ensureJdk(Number(a.java))} -jar ${installer} --installServer > install.log 2>&1`.cwd(server);
+  const install = Bun.spawn([await ensureJdk(Number(a.java)), "-jar", installer, "--installServer"], { cwd: server, stdout: Bun.file(join(server, "install.log")), stderr: "inherit" });
+  if ((await install.exited) !== 0) throw new Error(`${installer} --installServer failed; see ${join(server, "install.log")}`);
   return server;
 }
 
