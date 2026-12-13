@@ -1,0 +1,222 @@
+// chunks.ts: how fast a server generates new terrain, measured the way Calcite measures it (tools/bench-chunks.sh in
+// github.com/tinuxongit/calcite): brand-new world, seed 12345, normal terrain with structures, `forceload add` over an
+// N x N chunk square, timed until every chunk answers `execute if loaded`. Any server goes through the same steps:
+//   vanilla:<mc>          Mojang's server jar (any version with /forceload and /execute if loaded: 1.19.4+)
+//   calcite:<binary>[@mc] a Calcite release binary (game data from that vanilla version's jar; mc defaults to 26.4)
+//   pack:<server dir>     an installed modpack server (e.g. ATM10's ServerFiles with NeoForge installed), run with the
+//                         pack's own user_jvm_args.txt and loader args file, exactly as its run.sh does
+//   bun tools/chunks.ts --server vanilla:26.4 --server calcite:/path/calcite-26.4-beta-4-linux-x86_64 [--chunks 32] [--rounds 3]
+//   bun tools/chunks.ts --server pack:~/.mmt/packs/atm10-8.7/server --chunks 32 --rounds 1 [--jvm-arg -javaagent:...]
+// Rounds interleave the servers (A, B, A, B...). Each run gets a fresh world under .runs/chunks/ and one JSONL row in
+// results/chunks-<date>.jsonl: start-up seconds, generation seconds, CPU seconds, peak memory, box load.
+import { parseArgs } from "node:util";
+import { existsSync, mkdirSync, cpSync, symlinkSync, rmSync, readFileSync, appendFileSync } from "node:fs";
+import { join, resolve, basename } from "node:path";
+import { $ } from "bun";
+import { ROOT, CACHE, vanilla, jdk, asyncProfiler } from "./lib/fetch.ts";
+import { Server, freePort, runCleanups } from "./lib/server.ts";
+import { cgroupOf, waitForQuietBox, releaseBox } from "./lib/launch.ts";
+import { cgroupCpuUs, loadavg } from "./lib/stats.ts";
+import { forceloadCmds } from "./lib/world.ts";
+
+const log = (m: string) => console.error(`[chunks ${new Date().toLocaleTimeString("en-US", { hour12: false })}] ${m}`);
+const { values: a } = parseArgs({
+  options: {
+    server: { type: "string", multiple: true, default: [] },
+    chunks: { type: "string", default: "32" },
+    rounds: { type: "string", default: "3" },
+    seed: { type: "string", default: "12345" },
+    heap: { type: "string", default: "4G" }, // vanilla only; a pack uses its own user_jvm_args.txt
+    java: { type: "string", default: "21" }, // a pack's Java major version
+    "jvm-arg": { type: "string", multiple: true, default: [] }, // extra JVM args for java servers (e.g. the mc-hyper agent)
+    name: { type: "string" }, // label suffix for --jvm-arg runs
+    "keep-run": { type: "boolean", default: false },
+    profile: { type: "boolean", default: false }, // async-profiler (itimer, every thread) over the generation window
+    "no-wait": { type: "boolean", default: false },
+  },
+});
+if (!a.server!.length) throw new Error("give at least one --server vanilla:<mc> | calcite:<binary>[@mc] | pack:<dir>");
+const N = Number(a.chunks), ROUNDS = Number(a.rounds);
+const home = (p: string) => resolve(p.replace(/^~(?=\/)/, process.env.HOME!));
+
+interface Launch { label: string; java: string; jvmArgs: string[]; launch: string[]; prepare: (dir: string) => Promise<void>; memoryMaxMb: number; links: Record<string, string> }
+
+/** Mojang's bundler jar holds the game jar at META-INF/versions/<mc>/server-<mc>.jar; Calcite reads game data from it. */
+async function gameJar(mc: string) {
+  const v = await vanilla(mc);
+  const out = join(CACHE, "vanilla", mc, `server-${mc}.jar`);
+  if (!existsSync(out)) await $`unzip -p ${v.jar} META-INF/versions/${mc}/server-${mc}.jar > ${out}.part && mv ${out}.part ${out}`.quiet();
+  return out;
+}
+
+async function launchFor(spec: string): Promise<Launch> {
+  const [kind, ...rest] = spec.split(":");
+  const arg = rest.join(":");
+  if (kind === "vanilla") {
+    const v = await vanilla(arg);
+    return { label: `vanilla-${arg}${a.name ? `-${a.name}` : ""}`, java: jdk(v.javaMajor), jvmArgs: [`-Xmx${a.heap}`, ...a["jvm-arg"]!], launch: ["-jar", v.jar, "nogui"], prepare: async () => {}, memoryMaxMb: 16384, links: {} };
+  }
+  if (kind === "calcite") {
+    const [bin, mc = "26.4"] = arg.split("@");
+    const exe = home(bin);
+    if (!existsSync(exe)) throw new Error(`no Calcite binary at ${exe}`);
+    const jar = await gameJar(mc);
+    return {
+      label: basename(exe).replace(/-linux-x86_64$/, ""), java: exe, jvmArgs: [], launch: ["nogui"], memoryMaxMb: 16384, links: {},
+      prepare: async (dir) => {
+        mkdirSync(join(dir, "versions", mc), { recursive: true });
+        symlinkSync(jar, join(dir, "versions", mc, `server-${mc}.jar`));
+        await Bun.write(join(dir, "calcite.properties"), "heartbeat=false\nauto-update=off\nprofile-upload=false\n");
+      },
+    };
+  }
+  if (kind === "pack") {
+    const src = home(arg);
+    const argsFile = (await $`find ${join(src, "libraries")} -name unix_args.txt`.quiet().text()).split("\n").filter((f) => /neoforge|minecraftforge/.test(f))[0];
+    if (!argsFile) throw new Error(`${src}: no loader unix_args.txt under libraries/ (run the pack's installer with --installServer first)`);
+    const heap = readFileSync(join(src, "user_jvm_args.txt"), "utf8").match(/-Xmx(\d+)G/i);
+    // Each run gets the whole server folder as a hard-linked tree (no extra disk, a fresh world). Not symlinks: with
+    // mods/ symlinked, NeoForge 21.1 could not read crash_assistant.mixins.json from its jar and ATM10 stopped at start.
+    // config/ and kubejs/ are real copies, because mods and scripts write into them.
+    return {
+      label: `${basename(resolve(src, ".."))}${a.name ? `-${a.name}` : ""}`, java: jdk(Number(a.java)),
+      jvmArgs: [`@${join(src, "user_jvm_args.txt")}`, ...a["jvm-arg"]!], launch: [`@${argsFile.slice(src.length + 1)}`, "nogui"],
+      memoryMaxMb: (heap ? Number(heap[1]) : 8) * 1024 + 6144, links: {},
+      prepare: async (dir) => {
+        await $`cp -al ${src}/. ${dir}/`.quiet();
+        for (const d of ["config", "kubejs"]) if (existsSync(join(src, d))) { rmSync(join(dir, d), { recursive: true }); cpSync(join(src, d), join(dir, d), { recursive: true }); }
+        for (const f of ["world", "server.properties", "eula.txt", "logs", "crash-reports"]) rmSync(join(dir, f), { recursive: true, force: true });
+      },
+    };
+  }
+  throw new Error(`unknown server kind in ${spec}`);
+}
+
+/** Types `execute if loaded` for every chunk still pending on the console at once, every 250 ms, and reads the answers
+ * from the log in order, as Calcite's bench-chunks.sh does. Asking over RCON one command at a time measures RCON, not
+ * generation: Calcite answers one RCON command per tick (1,024 checks took 51 s of a 56 s run). */
+async function waitAllLoaded(s: Server, ar: { x0: number; z0: number; x1: number; z1: number }, timeoutMs: number) {
+  let pending: [number, number][] = [];
+  for (let x = ar.x0; x <= ar.x1; x++) for (let z = ar.z0; z <= ar.z1; z++) pending.push([x, z]);
+  const t0 = Date.now();
+  let lastLog = t0;
+  while (pending.length) {
+    const answers: boolean[] = [];
+    const all = new Promise<void>((done) => {
+      s.onLine = (line) => { const m = line.match(/Test (passed|failed)/); if (m && answers.push(m[1] === "passed") >= pending.length) done(); };
+    });
+    s.console(pending.map(([x, z]) => `execute if loaded ${x * 16 + 8} 64 ${z * 16 + 8}`));
+    let timer: Timer | undefined;
+    const silent = new Promise<never>((_, fail) => { timer = setTimeout(() => fail(new Error(`the server stopped answering execute if loaded (${answers.length}/${pending.length})`)), 5 * 60_000); });
+    try { await Promise.race([all, silent]); } finally { clearTimeout(timer); s.onLine = null; }
+    pending = pending.filter((_, i) => !answers[i]);
+    if (!pending.length) return;
+    if (Date.now() - t0 > timeoutMs) throw new Error(`${pending.length} chunks still not loaded after ${timeoutMs} ms`);
+    if (Date.now() - lastLog > 30_000) { log(`  ${pending.length} chunks still loading`); lastLog = Date.now(); }
+    await Bun.sleep(250); // watch-run: ok (the poll interval of Calcite's bench-chunks.sh; the server has no load event)
+  }
+}
+
+// Where generation CPU goes, over every thread (generation runs on worker threads, not the main thread). A sample
+// belongs to the deepest stage whose frame is on its stack. Names are Mojang's: NeoForge 1.21+ runs with them; an
+// obfuscated vanilla jar lands in "other" (its owner table still shows game vs library time).
+const GEN_STAGES: [string, RegExp][] = [
+  ["chunk system, tickets, scheduling", /\b(ChunkMap|ServerChunkCache|DistanceManager|ChunkHolder|GenerationChunkHolder|ChunkTaskDispatcher|ChunkTaskPriorityQueue)\./],
+  ["structure starts + references", /\bChunkGenerator\.(createStructures|createReferences|tryGenerateStructure)|\bStructure\.generate|\bStructureCheck\./],
+  ["biomes", /\bChunkGenerator\.createBiomes|NoiseBasedChunkGenerator\.(createBiomes|doCreateBiomes)|\bClimate\$Sampler|\bMultiNoiseBiomeSource\./],
+  ["noise: density functions + aquifers", /NoiseBasedChunkGenerator\.(fillFromNoise|doFill)|\bNoiseChunk\.|\bDensityFunctions?\b|\bAquifer/],
+  ["surface rules", /NoiseBasedChunkGenerator\.buildSurface|\bSurfaceSystem\.|\bSurfaceRules/],
+  ["carvers", /ChunkGenerator\.applyCarvers|\bWorldCarver\.|\bCaveWorldCarver\./],
+  ["features: decoration (ores, trees, mod features)", /ChunkGenerator\.applyBiomeDecoration|\bPlacedFeature\.|\bConfiguredFeature\.|\bFeature\.place/],
+  ["structure pieces placed", /\bStructureStart\.placeInChunk|\bStructurePiece\.|\bStructureTemplate\.placeInWorld/],
+  ["mob spawning at generation", /ChunkGenerator\.spawnOriginalMobs|NaturalSpawner\.spawnMobsForChunkGeneration/],
+  ["lighting", /\b(ThreadedLevelLightEngine|LevelLightEngine|LightEngine|BlockLightEngine|SkyLightEngine)\./],
+  ["loading to full chunk + block entities", /\bChunkStatusTasks\.(full|postLoadProtoChunk)|\bLevelChunk\.(<init>|runPostLoad|registerAllBlockEntitiesAfterLevelLoad)/],
+  ["saving", /\bChunkSerializer\.|\bSerializableChunkData\.|\bRegionFile|\bNbtIo\.|\bIOWorker\./],
+  ["GC + JIT", /^\[?(GC|G1|C2 CompilerThre|C1 CompilerThre)|\bG1\w+::|\bCompileBroker::/],
+];
+
+function summariseGeneration(file: string) {
+  const stage = new Map<string, number>(), owner = new Map<string, number>();
+  let total = 0;
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    const sp = line.lastIndexOf(" ");
+    if (sp < 0) continue;
+    const n = Number(line.slice(sp + 1));
+    const frames = line.slice(0, sp).split(";");
+    total += n;
+    let st = "other";
+    for (const [name, re] of GEN_STAGES) if (frames.some((f) => re.test(f))) st = name;
+    stage.set(st, (stage.get(st) ?? 0) + n);
+    // the self frame's owner: first three package parts of the deepest Java frame (mods are named by their package)
+    const clean = (f: string) => f.replace(/_\[[a-z0-9]\]$/, "").replace(/^L/, "");
+    const self = [...frames].reverse().map(clean).find((f) => /^[a-z][\w]*[./][\w./$]+\.[\w$<>]+/.test(f)) ?? clean(frames.at(-1) ?? "?");
+    const pkg = self.split(/[./]/).slice(0, 3).join(".");
+    owner.set(pkg, (owner.get(pkg) ?? 0) + n);
+  }
+  // -i 1ms: one sample is one millisecond of CPU
+  const rows = (m: Map<string, number>) => [...m].sort((x, y) => y[1] - x[1]).map(([k, v]) => ({ k, cpuS: +(v / 1000).toFixed(1), pct: +((100 * v) / Math.max(1, total)).toFixed(1) }));
+  return { samples: total, stages: rows(stage).map(({ k, ...r }) => ({ stage: k, ...r })), owners: rows(owner).slice(0, 40).map(({ k, ...r }) => ({ owner: k, ...r })) };
+}
+
+const memPeakMb = (cg: string) => {
+  for (const f of ["memory.peak", "memory.current"]) { const p = `/sys/fs/cgroup${cg}/${f}`; if (existsSync(p)) return Math.round(Number(readFileSync(p, "utf8")) / 1e6); }
+  return NaN;
+};
+
+async function runOnce(l: Launch, round: number) {
+  const id = `chunks-${Date.now().toString(36)}`;
+  const dir = join(ROOT, ".runs", "chunks", `${l.label}-${id}`);
+  mkdirSync(dir, { recursive: true });
+  await l.prepare(dir);
+  const port = await freePort();
+  const s = new Server({
+    id, dir, java: l.java, jvmArgs: l.jvmArgs, launch: l.launch, port, rconPort: port + 1, links: l.links, console: true,
+    properties: { "level-seed": a.seed, "level-type": "minecraft:normal", "generate-structures": true, "spawn-protection": 0, "max-tick-time": -1, "pause-when-empty-seconds": 0, "view-distance": 10, "simulation-distance": 10 },
+    cpuQuotaPct: navigator.hardwareConcurrency * 100, memoryMaxMb: l.memoryMaxMb,
+  });
+  const load0 = loadavg();
+  const t0 = performance.now();
+  await s.start(40 * 60_000);
+  const startS = (performance.now() - t0) / 1000;
+  const cg = await cgroupOf(s.unit);
+  await Bun.sleep(5000); // watch-run: ok (the same 5 s settle Calcite's bench-chunks.sh takes before its clock starts)
+  const ap = a.profile && l.jvmArgs.length ? await asyncProfiler() : null; // Calcite is not a JVM
+  const profFile = join(dir, "generation.collapsed");
+  if (ap) await $`${ap.bin} start -e itimer -i 1ms --sig -t ${s.pid}`.quiet();
+  const cpu0 = cgroupCpuUs(cg), g0 = performance.now();
+  const area = { x0: 0, z0: 0, x1: N - 1, z1: N - 1 };
+  for (const c of forceloadCmds(area, "add")) await s.rcon!.cmd(c);
+  await waitAllLoaded(s, area, 60 * 60_000);
+  const genS = (performance.now() - g0) / 1000, cpuS = (cgroupCpuUs(cg) - cpu0) / 1e6, peakMb = memPeakMb(cg);
+  let profile: ReturnType<typeof summariseGeneration> | undefined;
+  if (ap) {
+    await $`${ap.bin} stop -o collapsed -f ${profFile} ${s.pid}`.quiet();
+    profile = summariseGeneration(profFile);
+    for (const st of profile.stages) log(`  ${st.stage.padEnd(34)} ${String(st.cpuS).padStart(7)} CPU s  ${String(st.pct).padStart(5)}%`);
+    log(`  top code by owner (self time): ${profile.owners.slice(0, 12).map((o) => `${o.owner} ${o.pct}%`).join(", ")}`);
+  }
+  await s.stop();
+  const row = { at: new Date().toISOString(), server: l.label, round, chunks: N * N, seed: a.seed, startS: +startS.toFixed(1), genS: +genS.toFixed(2), cpuS: +cpuS.toFixed(1), peakMb, loadBefore: load0, cores: navigator.hardwareConcurrency, jvmArgs: l.jvmArgs, ...(profile ? { profile } : {}) };
+  appendFileSync(join(ROOT, "results", `chunks-${new Date().toISOString().slice(0, 10)}.jsonl`), JSON.stringify(row) + "\n");
+  log(`${l.label} round ${round}: start ${row.startS} s, ${N * N} chunks in ${row.genS} s, ${row.cpuS} s CPU, peak ${peakMb} MB`);
+  if (!a["keep-run"]) rmSync(dir, { recursive: true, force: true });
+  return row;
+}
+
+try {
+  const launches = [];
+  for (const spec of a.server!) launches.push(await launchFor(spec));
+  await waitForQuietBox(log, !!a["no-wait"]);
+  const rows = [];
+  for (let r = 1; r <= ROUNDS; r++) for (const l of launches) rows.push(await runOnce(l, r));
+  console.log(`\n| server | rounds | start s | ${N * N} chunks s | CPU s | peak MB |\n| --- | --- | --- | --- | --- | --- |`);
+  const med = (xs: number[]) => { const s = [...xs].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
+  for (const l of launches) {
+    const rs = rows.filter((x) => x.server === l.label);
+    console.log(`| ${l.label} | ${rs.length} | ${med(rs.map((x) => x.startS))} | ${med(rs.map((x) => x.genS))} (${rs.map((x) => x.genS).join(", ")}) | ${med(rs.map((x) => x.cpuS))} | ${med(rs.map((x) => x.peakMb))} |`);
+  }
+} finally {
+  await runCleanups();
+  releaseBox();
+}

@@ -36,9 +36,9 @@ export async function freePort(
 export interface ScopeOpts { unit: string; cpuQuotaPct: number; memoryMaxMb: number }
 
 /** Spawns argv inside `systemd-run --user --scope` so CPU/RAM are capped and every child dies with the scope. */
-export function spawnScoped(argv: string[], s: ScopeOpts, opts: { cwd: string; stdout?: any; stderr?: any; env?: Record<string, string> }) {
+export function spawnScoped(argv: string[], s: ScopeOpts, opts: { cwd: string; stdout?: any; stderr?: any; stdin?: "ignore" | "pipe"; env?: Record<string, string> }) {
   const full = ["systemd-run", "--user", "--scope", "--quiet", `--unit=${s.unit}`, "-p", `CPUQuota=${s.cpuQuotaPct}%`, "-p", `MemoryMax=${s.memoryMaxMb}M`, "-p", "MemorySwapMax=0", ...argv];
-  const proc = Bun.spawn(full, { cwd: opts.cwd, stdout: opts.stdout ?? "pipe", stderr: opts.stderr ?? "pipe", stdin: "ignore", env: { ...process.env, ...opts.env } });
+  const proc = Bun.spawn(full, { cwd: opts.cwd, stdout: opts.stdout ?? "pipe", stderr: opts.stderr ?? "pipe", stdin: opts.stdin ?? "ignore", env: { ...process.env, ...opts.env } });
   return proc;
 }
 
@@ -112,6 +112,7 @@ export interface ServerSpec {
   cpuQuotaPct: number;
   memoryMaxMb: number;
   links?: Record<string, string>; // name in dir -> target (shared libraries/, mods/)
+  console?: boolean; // keep the server's stdin open for console(): a whole batch of commands runs in one tick there
 }
 
 export class Server {
@@ -120,6 +121,7 @@ export class Server {
   readonly unit: string;
   pid = 0;
   logLines: string[] = [];
+  onLine: ((line: string) => void) | null = null; // sees every log line as it arrives
   private removeCleanup: () => void = () => {};
   private exited = false;
 
@@ -134,7 +136,7 @@ export class Server {
     await Bun.write(join(s.dir, "server.properties"), Object.entries(props).map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
     const logFile = Bun.file(join(s.dir, "console.log")).writer();
     this.removeCleanup = onCleanup(() => this.stop());
-    this.proc = spawnScoped([s.java, ...s.jvmArgs, ...s.launch], { unit: this.unit, cpuQuotaPct: s.cpuQuotaPct, memoryMaxMb: s.memoryMaxMb }, { cwd: s.dir, stdout: "pipe", stderr: "pipe" });
+    this.proc = spawnScoped([s.java, ...s.jvmArgs, ...s.launch], { unit: this.unit, cpuQuotaPct: s.cpuQuotaPct, memoryMaxMb: s.memoryMaxMb }, { cwd: s.dir, stdout: "pipe", stderr: "pipe", stdin: s.console ? "pipe" : "ignore" });
     this.proc.exited.then(() => { this.exited = true; });
     let ready = false, failed = "";
     const pump = async (stream: ReadableStream<Uint8Array>) => {
@@ -147,6 +149,7 @@ export class Server {
         carry = lines.pop()!;
         for (const line of lines) {
           this.logLines.push(line);
+          this.onLine?.(line);
           if (this.logLines.length > 5000) this.logLines.splice(0, 1000);
           if (/\bDone \([\d.,]+s\)!/.test(line)) ready = true;
           if (/FAILED TO BIND|Encountered an unexpected exception|Exception in server tick loop|Failed to start the minecraft server/.test(line)) failed ||= line;
@@ -165,6 +168,14 @@ export class Server {
     this.pid = (await scopePids(this.unit)).find(Boolean) ?? this.proc.pid;
     this.rcon = await Rcon.connect(s.rconPort, "mchyper");
     return this;
+  }
+
+  /** Types lines on the server console (spec.console), the way an admin does; answers arrive in the log. */
+  console(lines: string[]) {
+    const stdin = this.proc?.stdin as import("bun").FileSink | undefined;
+    if (!stdin || typeof stdin === "number") throw new Error("server started without console: true");
+    stdin.write(lines.join("\n") + "\n");
+    stdin.flush();
   }
 
   /** Waits until the log shows a line matching re (event-driven poll over the in-memory log tail). */
