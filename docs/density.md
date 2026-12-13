@@ -6,7 +6,7 @@ Why: noise and density functions are 29% of ATM10's generation CPU (PERF.md "Ter
 
 A chunk's noise fill walks a tree of `DensityFunction` objects (the noise router: final density, aquifer and ore-vein inputs) at the corners of 4 × 8 × 4 cells and interpolates inside each cell. Most nodes are tiny (add, mul, clamp, min, max, abs, squeeze, spline, range choice); the leaves sample Perlin octave noise. Each evaluation is an interface call per node, so the JIT sees megamorphic `compute` calls it cannot inline, and every node is evaluated even when its value cannot change the result (a `max(a, b)` where `a`'s lowest value is above `b`'s highest, a `range_choice` whose input range sits wholly on one side).
 
-## Plan, each step measured with `tools/density/run.ts` (ns/chunk + checksum)
+## Plan, each step measured with the scorecard (ns/chunk + checksum; its runner lands with step 1 under tools/density)
 
 1. Scorecard (4.2a, in progress): stock ns/chunk single-threaded for the 1,024 chunks of the chunk test, a checksum of every block state and density, and the node-type table.
 2. Ranges (4.2b): every node already reports `minValue()`/`maxValue()`. Use them to prove, once per router, which children can never affect a parent (min/max dominance, clamp saturation, range-choice sides). Only a proof made with outward-rounded bounds counts; anything unproved is evaluated as stock. Output: the same checksum, fewer node evaluations; count them.
