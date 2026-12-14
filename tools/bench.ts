@@ -96,7 +96,9 @@ function swarmWithStdin(id: string, t: Target, s: Scenario, port: number, out: s
   return {
     child, spawned,
     go: () => child.write(["go"]),
-    stop: async () => { await child.stop({ stallS: 5 }); },
+    // The bots have nothing to save: their packets and logs never count as progress, so a swarm that ignores "stop"
+    // (Super-Heavy ATM10 run, 2026-12-14: 36 silent minutes after warm-up) gets SIGTERM, then SIGKILL, 5 s apart.
+    stop: async () => { await child.stop({ stallS: 5, progress: false }); },
   };
 }
 
@@ -311,7 +313,13 @@ async function runOnce(o: RunOpts) {
     }
     const t1 = Date.now();
     const io1 = threadIo(server.pid);
-    if (prof) await prof;
+    // The profiler was told to run measureS; it gets one more minute to write its file, then the run goes on without it.
+    if (prof) {
+      log("measured; collecting the profile");
+      const done = await Promise.race([prof.then(() => true), server.child!.died().then(() => true), Bun.sleep(60_000).then(() => false)]); // watch-run: ok (bound past the profiler's own -d duration, not a settle wait)
+      if (!done) { log("  the profiler did not finish a minute past its duration; going on without a profile"); profFile = ""; }
+    }
+    if (swarm) log("stopping the bots");
     if (a.capture) {
       await rcon.cmd("function mchyper:cap_start");
       for (let i = 0; i < 600 && !/passed/.test(await rcon.cmd(`execute if data storage mchyper:cap t${CAPTURE_TICKS - 1}`)); i++) await Bun.sleep(100);

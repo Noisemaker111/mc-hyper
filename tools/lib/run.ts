@@ -199,11 +199,13 @@ export class Child {
    * busy, nothing printed or written) for `spinS` seconds in a row. Progress, not a guessed deadline: a JVM saving a
    * world or dumping a cache at exit writes, so the wait goes on; ATM10's server thread spinning in
    * ChunkMap.processUnloads after `stop` (100% CPU, nothing written, never exits) does not. */
-  async waitExit(stallS: number, spinS = 120): Promise<{ exited: boolean; why: string }> {
+  async waitExit(stallS: number, spinS = 120, progress = true): Promise<{ exited: boolean; why: string }> {
     let lastCpu = this.cpuUs(), lastOut = this.outputCount, lastW = this.writtenBytes(), idleS = 0, spinningS = 0;
     while (!this.exit) {
       const done = await Promise.race([this.exited.then(() => true), Bun.sleep(1000).then(() => false)]); // watch-run: ok (progress sampling; exit itself is the event raced here)
       if (done) return { exited: true, why: "" };
+      // A child with no work to finish at exit (the bot swarm): its packets and log lines are not progress toward exiting.
+      if (!progress) { if (++idleS >= stallS) return { exited: false, why: `no exit in ${stallS} s` }; continue; }
       const cpu = this.cpuUs(), out = this.outputCount, w = this.writtenBytes();
       const wrote = out !== lastOut || w !== lastW;
       const cpuBusy = cpu - lastCpu > 50_000 || !Number.isFinite(cpu);
@@ -217,18 +219,19 @@ export class Child {
   }
 
   /** The one stop sequence: console stop line -> wait while working -> SIGTERM the group -> wait while working -> SIGKILL. */
-  async stop(o: { stallS?: number; spinS?: number } = {}): Promise<ExitInfo> {
+  /** `progress: false` for a child with nothing to finish at exit: it gets `stallS` seconds per step, however busy. */
+  async stop(o: { stallS?: number; spinS?: number; progress?: boolean } = {}): Promise<ExitInfo> {
     if (this.exit) return this.exit;
-    const stallS = o.stallS ?? 30, spinS = o.spinS ?? 120;
+    const stallS = o.stallS ?? 30, spinS = o.spinS ?? 120, progress = o.progress ?? true;
     this.stopRequested = true;
     if (this.o.stopLine && this.o.stdin === "pipe") {
       try { this.write([this.o.stopLine]); } catch {}
-      const w = await this.waitExit(stallS, spinS);
+      const w = await this.waitExit(stallS, spinS, progress);
       if (w.exited) return this.exit!;
       this.run.log(`${this.name}: ${w.why} after "${this.o.stopLine}"; sending SIGTERM`);
     }
     this.signal("SIGTERM");
-    const w = await this.waitExit(stallS, spinS);
+    const w = await this.waitExit(stallS, spinS, progress);
     if (w.exited) return this.exit!;
     this.run.log(`${this.name}: ${w.why} after SIGTERM; sending SIGKILL`);
     this.signal("SIGKILL");

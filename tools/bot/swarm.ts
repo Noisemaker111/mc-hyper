@@ -173,9 +173,9 @@ let down = false;
 function shutdown() {
   if (down) return;
   down = true;
+  setTimeout(() => process.exit(0), 200); // first: a bot whose close throws must not keep the swarm alive
   clearInterval(mover); clearInterval(pinger); clearInterval(reporter);
-  for (const b of bots) b.close("swarm stop");
-  setTimeout(() => process.exit(0), 200);
+  for (const b of bots) { try { b.close("swarm stop"); } catch (e) { log(`${b.o.name} close: ${e}`); } }
 }
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);

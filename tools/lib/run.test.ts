@@ -93,6 +93,16 @@ test("a busy exit that keeps writing (a world save) is not mistaken for a spin",
   expect(e.signal).toBeNull();
 }, 30_000);
 
+test("a chatty child with nothing to save (the bot swarm) that ignores stop is killed, not waited on forever", async () => {
+  // keeps printing and writing, ignores "stop" and SIGTERM: under progress counting this would wait forever
+  const c = run.spawn("chatty", [process.execPath, script("chatty", `process.on("SIGTERM", () => {}); setInterval(() => console.log("packet"), 50); for await (const l of console) {}`)], { cwd: T, stdin: "pipe", stopLine: "stop", quiet: true });
+  await Bun.sleep(300);
+  const t0 = Date.now();
+  const e = await c.stop({ stallS: 2, progress: false });
+  expect(e.signal).toBe("SIGKILL");
+  expect(Date.now() - t0).toBeLessThan(15_000);
+}, 30_000);
+
 test("the whole process group stops, not just the leader", async () => {
   const c = run.spawn("tree", ["bash", "-c", "sleep 300 & sleep 300 & wait"], { cwd: T, quiet: true });
   await Bun.sleep(300);
