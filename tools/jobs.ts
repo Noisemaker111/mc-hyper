@@ -20,6 +20,11 @@ export const RECIPES: Record<string, Recipe> = {
     steps: [[...DENSITY], [...DENSITY, "--compiled"], [...DENSITY, "--calcite"], [...DENSITY], [...DENSITY, "--compiled"], [...DENSITY, "--calcite"]],
     quiet: true,
   },
+  "density-fill": {
+    about: "the whole noise fill, one pinned core, each side in its own JVM (no shared JIT profiles): stock vs the compiled fill (CompiledFill, bit-identical), interleaved twice",
+    steps: [[...DENSITY, "--fill", "stock"], [...DENSITY, "--fill", "compiled"], [...DENSITY, "--fill", "stock"], [...DENSITY, "--fill", "compiled"]],
+    quiet: true,
+  },
   "bench-load-heavy": {
     about: "server under protocol bots, stock: vanilla 1.21.1 and ATM10 8.7, Load (20 bots) and Super-Heavy (80 bots, 5,200 entities)",
     steps: [

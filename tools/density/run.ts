@@ -39,6 +39,7 @@ const { values: a, positionals } = parseArgs({
     nodes: { type: "boolean", default: false },
     compiled: { type: "boolean", default: false },
     calcite: { type: "boolean", default: false },
+    fill: { type: "string" }, // compiled | stock | ab (implies --compiled for the sides to exist)
     profile: { type: "boolean", default: false },
     seed: { type: "string", default: "12345" },
     size: { type: "string", default: "32" },
@@ -56,6 +57,7 @@ const { values: a, positionals } = parseArgs({
 // The JVM runs with cwd=.runs/density (below), so absolutize against the caller's cwd.
 const dumpPath = a.dump ? resolve(a.dump) : undefined;
 const comparePath = a.compare ? resolve(a.compare) : undefined;
+if (a.fill && !["ab", "compiled", "stock"].includes(a.fill)) { console.error(`--fill must be ab, compiled or stock, got ${a.fill}`); process.exit(2); }
 const explicitJar = a.jar ?? process.env.MCHYPER_DENSITY_JAR;
 const explicitLibs = a.libs ?? process.env.MCHYPER_DENSITY_LIBS;
 
@@ -241,15 +243,17 @@ await main("density", () => {
     ...(process.env.MCHYPER_NOPRUNE ? ["-Dmchyper.compiled.noprune=true"] : []),
     ...(process.env.MCHYPER_BISECT ? [`-Dmchyper.compiled.bisect=${process.env.MCHYPER_BISECT}`] : []),
     ...(process.env.MCHYPER_DEBUG_REJECTS ? ["-Dmchyper.compiled.debugrejects=true"] : []),
+    // --fill compiled|stock|ab: which noise-fill sides run in this JVM (CompiledFill); the point evaluator is skipped
+    ...(a.fill ? [`-Dmchyper.fill=${a.fill}`, "-Dmchyper.fill.nopoints=true"] : []),
     ...(a.profile ? [`-agentpath:${apLib}=start,event=itimer,interval=1ms,sig,threads,file=${profFile},format=collapsed`] : []),
     "-cp", `${classes}:${cp}`, "mchyper.density.DensityBench",
     "--seed", a.seed!, "--size", a.size!, "--repeats", a.repeats!, "--warmup", a.warmup!,
     ...(a.nodes ? ["--nodes"] : []),
     ...(dumpPath ? ["--dump", dumpPath] : []),
-    ...(a.compiled ? ["--compiled"] : []),
+    ...(a.compiled || a.fill ? ["--compiled"] : []),
   ];
   run.log(a.nodes ? "listing router nodes" : `timing on core ${core}${taskset ? "" : " (no taskset on this machine: unpinned)"}`);
-  const row: Record<string, unknown> = { mc: MC, mode: a.nodes ? "nodes" : a.compiled ? "compiled" : "stock", seed: a.seed, size: Number(a.size), repeats: Number(a.repeats), warmup: Number(a.warmup), core: taskset ? Number(core) : null, java, jar };
+  const row: Record<string, unknown> = { mc: MC, mode: a.nodes ? "nodes" : a.fill ? `fill-${a.fill}` : a.compiled ? "compiled" : "stock", seed: a.seed, size: Number(a.size), repeats: Number(a.repeats), warmup: Number(a.warmup), core: taskset ? Number(core) : null, java, jar };
   let status = "failed";
   let child;
   try {
