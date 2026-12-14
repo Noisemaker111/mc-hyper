@@ -15,8 +15,19 @@
 // finalDensity values sampled on the noise-cell grid (every cellWidth/cellHeight, offset
 // by half a cell). Any faster evaluator must reproduce both parts bit for bit.
 //
+// --compiled runs the same fill a second time per repeat on a RandomState whose router
+// CompiledFill replaced, and throws unless every repeat's block hash equals stock's
+// (fill_repeat / fill_median / fill_checksum / compiled_fill_stats lines). It also checks
+// the other users of a NoiseChunk against stock (fill_consumers: base heights and
+// columns, the climate sampler, the aquifer at single points), a non-NoiseChunk visitor
+// (fill_foreign_walk) and a chunk with a non-empty Blender (fill_blended), then runs the
+// older point evaluator's self-check and timing. -Dmchyper.fill=ab|compiled|stock picks
+// the sides run in this JVM (default ab); -Dmchyper.fill.nopoints=true skips the point
+// evaluator. Design: docs/density.md, "The compiled fill".
+//
 // --nodes prints the router's density-function node types and counts instead of timing.
-// --dump <file> additionally writes the first timed repeat's noise fill to <file>: one
+// --dump <file> additionally writes the first timed repeat's noise fill (the compiled
+// fill's under --compiled) to <file>: one
 // little-endian u16 per block position (index of the block's registry name into the
 // name table at <file>.names.txt, one name per line, line N = index N), in checksum
 // traversal order (chunks x-major then z, sections bottom-to-top, then y, z, x).
@@ -61,9 +72,15 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.world.level.chunk.UpgradeData;
 import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.NoiseColumn;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.Aquifer;
 import net.minecraft.world.level.levelgen.DensityFunction;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
+import net.minecraft.world.level.levelgen.NoiseChunk;
 import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
+import net.minecraft.world.level.levelgen.NoiseRouter;
 import net.minecraft.world.level.levelgen.NoiseSettings;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.blending.Blender;
@@ -84,6 +101,8 @@ public final class DensityBench {
     Method doFill;
     StructureManager structures;
     NoiseBasedChunkGenerator generator;
+    RandomState compiledState;      // same seed, router replaced by CompiledFill (--compiled)
+    CompiledFill.Stats fillStats;
   }
 
   public static void main(String[] args) throws Exception {
@@ -122,45 +141,98 @@ public final class DensityBench {
     System.out.printf("density seed=%d chunks=%d (%dx%d) minY=%d height=%d cellWidth=%d cellHeight=%d warmup=%d repeats=%d%n",
         seed, chunks, size, size, c.minY, c.height, c.noiseSettings.getCellWidth(), c.noiseSettings.getCellHeight(), warmup, repeats);
 
+    // --compiled: the full fill with the compiled router (CompiledFill), interleaved with the
+    // stock fill in this JVM. -Dmchyper.fill=compiled|stock runs one side only (a JVM whose
+    // JIT never saw the other side); the default "ab" runs stock then compiled per repeat.
+    String fillMode = compiled ? System.getProperty("mchyper.fill", "ab") : "stock";
+    if (!fillMode.equals("ab") && !fillMode.equals("compiled") && !fillMode.equals("stock"))
+      throw new IllegalArgumentException("mchyper.fill must be ab, compiled or stock");
+    boolean runStock = !fillMode.equals("compiled"), runCompiledFill = !fillMode.equals("stock");
+    if (runCompiledFill) {
+      c.compiledState = RandomState.create(c.registries.asGetterLookup(), NoiseGeneratorSettings.OVERWORLD, seed);
+      c.fillStats = CompiledFill.install(c.compiledState);
+      foreignWalkCheck(c);   // before any NoiseChunk exists: the first visitor the router meets is not one
+    }
+
     // Warm-up passes run the identical fill so JIT/GC settle before the timed repeats.
     // They are not checksummed: the timed repeats verify bit-exactness between themselves.
     for (int w = 0; w < warmup; w++) {
-      fillPass(c, size);
+      if (runStock) fillPass(c, size, c.randomState);
+      if (runCompiledFill) fillPass(c, size, c.compiledState);
       System.out.printf("warmup %d: done loadavg=%s%n", w + 1, loadavg());
     }
 
     // Full checksum (blocks + density) on the first timed repeat; block-only after that
     // (blocks already encode the density outcome, and single-point density sampling is
-    // the expensive part). All repeats must agree on the block hash.
+    // the expensive part). All repeats, stock and compiled, must agree on the block hash.
     double[] nsPerChunk = new double[repeats];
+    double[] compiledNs = new double[repeats];
     String checksum = null;
     String blockChecksum = null;
     ChunkAccess[] dumpPass = null;
+    ChunkAccess[] lastStock = null, lastCompiled = null;   // every 16th chunk of the last repeat (consumersCheck)
     for (int r = 0; r < repeats; r++) {
-      ChunkAccess[] pass = new ChunkAccess[chunks];
-      long t0 = System.nanoTime();
-      fillInto(c, size, pass);
-      long ns = System.nanoTime() - t0;
-      if (r == 0) dumpPass = pass;
-      nsPerChunk[r] = (double) ns / chunks;
-      String sum = checksum(c, pass, size, r == 0);
-      String blocks = sum.split("/")[0];
-      if (blockChecksum == null) { blockChecksum = blocks; checksum = sum; }
-      else if (!blockChecksum.equals(blocks)) throw new AssertionError("checksum changed between repeats: " + blockChecksum + " vs " + blocks);
-      System.out.printf("repeat %d: %.1f ns/chunk (total %.3f s) checksum=%s loadavg=%s%n", r + 1, nsPerChunk[r], ns / 1e9, sum, loadavg());
+      String line = "";
+      if (runStock) {
+        ChunkAccess[] pass = new ChunkAccess[chunks];
+        long t0 = System.nanoTime();
+        fillInto(c, size, pass, c.randomState);
+        long ns = System.nanoTime() - t0;
+        if (r == 0 && !runCompiledFill) dumpPass = pass;
+        if (r == repeats - 1) lastStock = everySixteenth(pass);
+        nsPerChunk[r] = (double) ns / chunks;
+        String sum = checksum(c, pass, size, checksum == null);
+        String blocks = sum.split("/")[0];
+        if (blockChecksum == null) { blockChecksum = blocks; checksum = sum; }
+        else if (!blockChecksum.equals(blocks)) throw new AssertionError("checksum changed between repeats: " + blockChecksum + " vs " + blocks);
+        System.out.printf("repeat %d: %.1f ns/chunk (total %.3f s) checksum=%s loadavg=%s%n", r + 1, nsPerChunk[r], ns / 1e9, sum, loadavg());
+      }
+      if (runCompiledFill) {
+        ChunkAccess[] pass = new ChunkAccess[chunks];
+        long t0 = System.nanoTime();
+        fillInto(c, size, pass, c.compiledState);
+        long ns = System.nanoTime() - t0;
+        if (r == 0) dumpPass = pass;
+        if (r == repeats - 1) lastCompiled = everySixteenth(pass);
+        compiledNs[r] = (double) ns / chunks;
+        String sum = checksum(c, pass, size, checksum == null);
+        String blocks = sum.split("/")[0];
+        if (blockChecksum == null) { blockChecksum = blocks; checksum = sum; }
+        else if (!blockChecksum.equals(blocks))
+          throw new AssertionError("compiled fill block checksum differs: expected " + blockChecksum + " got " + blocks + " (repeat " + (r + 1) + ")");
+        System.out.printf("fill_repeat %d: compiled=%.1f ns/chunk%s blocks=%s match=true loadavg=%s%n", r + 1, compiledNs[r],
+            runStock ? String.format(" stock=%.1f ns/chunk speedup=%.3fx", nsPerChunk[r], nsPerChunk[r] / compiledNs[r]) : "", blocks, loadavg());
+      }
     }
 
-    double[] sorted = nsPerChunk.clone();
-    Arrays.sort(sorted);
-    double median = sorted[sorted.length / 2];
-    System.out.printf("median_ns_per_chunk=%.1f spread_ns_per_chunk=[%.1f, %.1f] min=%.1f max=%.1f loadavg=%s%n",
-        median, sorted[0], sorted[sorted.length - 1], sorted[0], sorted[sorted.length - 1], loadavg());
-    System.out.printf("repeats_ns_per_chunk=%s%n", joinDoubles(nsPerChunk));
+    if (runStock) {
+      double[] sorted = nsPerChunk.clone();
+      Arrays.sort(sorted);
+      double median = sorted[sorted.length / 2];
+      System.out.printf("median_ns_per_chunk=%.1f spread_ns_per_chunk=[%.1f, %.1f] min=%.1f max=%.1f loadavg=%s%n",
+          median, sorted[0], sorted[sorted.length - 1], sorted[0], sorted[sorted.length - 1], loadavg());
+      System.out.printf("repeats_ns_per_chunk=%s%n", joinDoubles(nsPerChunk));
+    }
+    if (runCompiledFill) {
+      double cMed = median(compiledNs);
+      System.out.printf("fill_median compiled=%.1f spread_compiled=[%.1f, %.1f]%s%n", cMed, min(compiledNs), max(compiledNs),
+          runStock ? String.format(" stock=%.1f spread_stock=[%.1f, %.1f] speedup=%.3f", median(nsPerChunk), min(nsPerChunk), max(nsPerChunk), median(nsPerChunk) / cMed) : "");
+      System.out.printf("fill_repeats_ns_per_chunk compiled=%s%n", joinDoubles(compiledNs));
+      if (runStock) {
+        consumersCheck(c, size, lastStock, lastCompiled);
+        blendedCheck(c);
+      }
+      // every repeat above already threw unless its block hash equals this one
+      System.out.printf("fill_checksum mode=%s blocks=%s all_repeats_match=true%n", fillMode, blockChecksum);
+      System.out.println("compiled_fill_stats " + c.fillStats);
+      if (c.fillStats.sessions.sum() == 0 || c.fillStats.cellsFast.sum() == 0)
+        throw new AssertionError("compiled fill did not run compiled (see compiled_fill_stats): the block hash above is stock's own");
+    }
     System.out.println("checksum=" + checksum);
     // Outside every timed section (like the checksum): the dump is the first timed
-    // repeat's fill, whose block hash the repeats above already verified.
+    // repeat's fill (the compiled fill's under --compiled), whose block hash the repeats verified.
     if (dump != null) writeDump(dumpPass, Path.of(dump));
-    if (compiled) runCompiled(c, size, repeats, checksum);
+    if (compiled && !Boolean.getBoolean("mchyper.fill.nopoints")) runCompiled(c, size, repeats, checksum);
   }
 
   /** Writes one little-endian u16 per block position: the index of the block's registry
@@ -439,25 +511,28 @@ public final class DensityBench {
         List.of(com.mojang.datafixers.util.Pair.of(point, plains))));
   }
 
-  private static ChunkAccess[] fillPass(Ctx c, int size) throws Exception {
+  private static ChunkAccess[] fillPass(Ctx c, int size, RandomState state) throws Exception {
     ChunkAccess[] pass = new ChunkAccess[size * size];
-    fillInto(c, size, pass);
+    fillInto(c, size, pass, state);
     return pass;
   }
 
   /** Stock doFill for chunk (x, z) in 0..size-1, mirroring fillFromNoise's cell-row maths
    *  (firstCellY, cellCountY) so the reflective call is the exact fill a server performs. */
-  private static void fillInto(Ctx c, int size, ChunkAccess[] pass) throws Exception {
+  private static void fillInto(Ctx c, int size, ChunkAccess[] pass, RandomState state) throws Exception {
+    fillInto(c, size, pass, state, Blender.empty());
+  }
+
+  private static void fillInto(Ctx c, int size, ChunkAccess[] pass, RandomState state, Blender blender) throws Exception {
     int firstCellY = Math.floorDiv(c.noiseSettings.minY(), c.noiseSettings.getCellHeight());
     int cellCountY = Math.floorDiv(c.noiseSettings.height(), c.noiseSettings.getCellHeight());
     LevelHeightAccessor heightAccessor = LevelHeightAccessor.create(c.minY, c.height);
-    Blender blender = Blender.empty();
     int i = 0;
     for (int x = 0; x < size; x++) {
       for (int z = 0; z < size; z++) {
         ProtoChunk chunk = new ProtoChunk(new ChunkPos(x, z), UpgradeData.EMPTY, heightAccessor, c.biomeRegistry, null);
         try {
-          c.doFill.invoke(c.generator, blender, c.structures, c.randomState, chunk, firstCellY, cellCountY);
+          c.doFill.invoke(c.generator, blender, c.structures, state, chunk, firstCellY, cellCountY);
         } catch (InvocationTargetException e) {
           if (e.getCause() instanceof Exception ex) throw ex;
           throw e;
@@ -465,6 +540,111 @@ public final class DensityBench {
         pass[i++] = chunk;
       }
     }
+  }
+
+  private static ChunkAccess[] everySixteenth(ChunkAccess[] pass) {
+    ChunkAccess[] out = new ChunkAccess[(pass.length + 15) / 16];
+    for (int i = 0; i < out.length; i++) out[i] = pass[i * 16];
+    return out;
+  }
+
+  /** A visitor that is not a NoiseChunk's (a mod walking the router, RandomState's own
+   *  wiring pass) must be handed the stock graph. Its first walk may meet one marker per
+   *  router field that stock does not have (how the visitor's kind is learnt); every later
+   *  walk by that visitor class must be node for node the stock walk. */
+  private static void foreignWalkCheck(Ctx c) {
+    int fields = NoiseRouter.class.getRecordComponents().length;
+    int stock = countWalk(c.randomState.router());
+    int first = countWalk(c.compiledState.router()), again = countWalk(c.compiledState.router());
+    System.out.printf("fill_foreign_walk stock_nodes=%d compiled_first=%d compiled_again=%d%n", stock, first, again);
+    if (again != stock || first < stock || first > stock + fields)
+      throw new AssertionError("a non-NoiseChunk visitor did not get the stock graph from the compiled router");
+  }
+
+  private static int countWalk(NoiseRouter router) {
+    int[] n = new int[1];
+    router.mapAll(new DensityFunction.Visitor() {
+      @Override public DensityFunction apply(DensityFunction f) { n[0]++; return f; }
+    });
+    return n[0];
+  }
+
+  /** The other users of a NoiseChunk built from the compiled router, against stock: base
+   *  heights and columns (structure placement; a one-cell NoiseChunk per call), the cached
+   *  climate sampler (biomes), and the aquifer asked at single points (carvers). */
+  private static void consumersCheck(Ctx c, int size, ChunkAccess[] stock, ChunkAccess[] comp) throws Exception {
+    LevelHeightAccessor level = LevelHeightAccessor.create(c.minY, c.height);
+    java.util.Random rnd = new java.util.Random(0x5eedL);
+    int span = size * 16, heights = 0, columns = 0, climate = 0, substance = 0;
+    Heightmap.Types[] types = {Heightmap.Types.WORLD_SURFACE_WG, Heightmap.Types.OCEAN_FLOOR_WG};
+    for (int i = 0; i < 768; i++) {
+      // a third inside the filled square, the rest up to 30,000 blocks out, negative coordinates included
+      int x = i % 3 == 0 ? rnd.nextInt(span) : rnd.nextInt(60001) - 30000;
+      int z = i % 3 == 0 ? rnd.nextInt(span) : rnd.nextInt(60001) - 30000;
+      for (Heightmap.Types t : types) {
+        int a = c.generator.getBaseHeight(x, z, t, level, c.randomState), b = c.generator.getBaseHeight(x, z, t, level, c.compiledState);
+        if (a != b) throw new AssertionError("getBaseHeight differs at " + x + "," + z + " " + t + ": stock " + a + " compiled " + b);
+        heights++;
+      }
+      NoiseColumn ca = c.generator.getBaseColumn(x, z, level, c.randomState), cb = c.generator.getBaseColumn(x, z, level, c.compiledState);
+      for (int y = c.minY; y < c.minY + c.height; y++)
+        if (ca.getBlock(y) != cb.getBlock(y)) throw new AssertionError("getBaseColumn differs at " + x + "," + y + "," + z);
+      columns++;
+    }
+    Method sampler = NoiseChunk.class.getDeclaredMethod("cachedClimateSampler", NoiseRouter.class, List.class);
+    sampler.setAccessible(true);
+    for (int i = 0; i < stock.length; i++) {
+      NoiseChunk na = stock[i].getOrCreateNoiseChunk(ch -> { throw new IllegalStateException("the fill left no NoiseChunk"); });
+      NoiseChunk nb = comp[i].getOrCreateNoiseChunk(ch -> { throw new IllegalStateException("the fill left no NoiseChunk"); });
+      if (!stock[i].getPos().equals(comp[i].getPos())) throw new AssertionError("chunk samples out of step");
+      int bx = stock[i].getPos().getMinBlockX(), bz = stock[i].getPos().getMinBlockZ();
+      Climate.Sampler sa = (Climate.Sampler) sampler.invoke(na, c.randomState.router(), c.settings.spawnTarget());
+      Climate.Sampler sb = (Climate.Sampler) sampler.invoke(nb, c.compiledState.router(), c.settings.spawnTarget());
+      for (int qy = c.minY >> 2; qy < (c.minY + c.height) >> 2; qy++) {
+        for (int dz = 0; dz < 4; dz++) {
+          for (int dx = 0; dx < 4; dx++) {
+            int qx = (bx >> 2) + dx, qz = (bz >> 2) + dz;
+            if (!sa.sample(qx, qy, qz).equals(sb.sample(qx, qy, qz)))
+              throw new AssertionError("climate sample differs at quart " + qx + "," + qy + "," + qz);
+            climate++;
+          }
+        }
+      }
+      Aquifer aa = na.aquifer(), ab = nb.aquifer();
+      for (int k = 0; k < 256; k++) {
+        DensityFunction.SinglePointContext p =
+            new DensityFunction.SinglePointContext(bx + rnd.nextInt(16), c.minY + rnd.nextInt(c.height), bz + rnd.nextInt(16));
+        BlockState ba = aa.computeSubstance(p, 0.0), bb = ab.computeSubstance(p, 0.0);
+        if (ba != bb || aa.shouldScheduleFluidUpdate() != ab.shouldScheduleFluidUpdate())
+          throw new AssertionError("aquifer substance differs at " + p.blockX() + "," + p.blockY() + "," + p.blockZ());
+        substance++;
+      }
+    }
+    System.out.printf("fill_consumers heights=%d columns=%d climate=%d substance=%d match=true%n", heights, columns, climate, substance);
+  }
+
+  /** A NoiseChunk that blends old terrain must get the stock mapping. A Blender that is
+   *  not the empty singleton but holds no old chunks makes NoiseChunk take that path while
+   *  blending nothing, so both sides must produce the plain fill's blocks. */
+  private static void blendedCheck(Ctx c) throws Exception {
+    var ctor = Blender.class.getDeclaredConstructor(it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap.class,
+        it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap.class);
+    ctor.setAccessible(true);
+    Blender blender = (Blender) ctor.newInstance(new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(),
+        new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>());
+    int size = 3;
+    ChunkAccess[] plain = new ChunkAccess[size * size], a = new ChunkAccess[size * size], b = new ChunkAccess[size * size];
+    fillInto(c, size, plain, c.randomState);
+    long before = c.fillStats.stockSessions.sum(), compiledBefore = c.fillStats.sessions.sum();
+    fillInto(c, size, a, c.randomState, blender);
+    fillInto(c, size, b, c.compiledState, blender);
+    String want = checksum(c, plain, size, false), sa = checksum(c, a, size, false), sb = checksum(c, b, size, false);
+    long stockSessions = c.fillStats.stockSessions.sum() - before, compiledSessions = c.fillStats.sessions.sum() - compiledBefore;
+    if (!sa.equals(want) || !sb.equals(want)) throw new AssertionError("blended fill differs: plain " + want + " stock " + sa + " compiled " + sb);
+    if (stockSessions != size * size || compiledSessions != 0)
+      throw new AssertionError("a NoiseChunk with a non-empty Blender was not mapped stock: stock_sessions=" + stockSessions + " compiled_sessions=" + compiledSessions);
+    System.out.printf("fill_blended chunks=%d blocks=%s stock_sessions=%d compiled_sessions=%d match=true%n",
+        size * size, sb.split("/")[0], stockSessions, compiledSessions);
   }
 
   /** FNV-1a (64-bit) over every filled block state, then (when withDensity) over
