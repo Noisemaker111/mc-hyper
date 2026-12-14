@@ -30,6 +30,15 @@ export const RECIPES: Record<string, Recipe> = {
     ],
     quiet: true,
   },
+  "census-limits": {
+    about: "where ATM10 8.7 spends CPU past the limits in docs/limits.md: chunk generation with every thread profiled (why ~3 of 16 cores are busy), Load (20 bots) profiled, then Load stock vs generational ZGC interleaved",
+    steps: [
+      ["tools/chunks.ts", "--server", "pack:atm10-8.7", "--chunks", "32", "--rounds", "1", "--profile"],
+      ["tools/bench.ts", "run", "--target", "pack:atm10-8.7", "--scenario", "load", "--profile", "--tag", "census"],
+      ["tools/bench.ts", "ab", "--target", "pack:atm10-8.7", "--scenario", "load", "--repeat", "2", "--b-name", "zgc-gen", "--b-jvm-arg=-XX:+UseZGC", "--b-jvm-arg=-XX:+ZGenerational"],
+    ],
+    quiet: true,
+  },
   // ---- smoke: each tool's smallest real case (CI on a bare container, and before handing a change to a timed job) ----
   "smoke-chunks": { about: "chunks.ts: vanilla 1.21.1, 2x2 new chunks, 1 round", steps: [["tools/chunks.ts", "--server", "vanilla:1.21.1", "--chunks", "2", "--rounds", "1", "--no-wait"]] },
   "smoke-bench": { about: "bench.ts: vanilla 1.21.1, smoke scenario (1 base, 2 bots, 10 s)", steps: [["tools/bench.ts", "run", "--target", "vanilla-1.21.1", "--scenario", "smoke", "--heap", "2048", "--no-wait"]] },

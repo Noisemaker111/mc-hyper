@@ -18,6 +18,10 @@ import { gitHead } from "./lib/run.ts";
 import { preflightJob } from "./lib/steps.ts";
 
 const args = process.argv.slice(2);
+// Strict: an unknown flag (a guessed --dry-run once started a full ATM10 run on the PC) stops here instead of being ignored
+const unknown = args.filter((x) => x.startsWith("-") && x !== "--list" && x !== "--check");
+if (unknown.length) { console.error(`[job] unknown option ${unknown.join(" ")}; options: --list, --check (every step's preflight, then exit)`); process.exit(2); }
+const checkOnly = args.includes("--check");
 const name = args.find((x) => !x.startsWith("-"));
 if (args.includes("--list") || !name) {
   for (const [k, r] of Object.entries(RECIPES)) console.log(`${k.padEnd(18)} ${r.quiet ? "[quiet] " : ""}${r.about}`);
@@ -61,6 +65,7 @@ if (!pf.ok) {
   writeJobRow("preflight", 2, +((Date.now() - tPre) / 1000).toFixed(1), [], { causes: pf.report.split("\n") });
   process.exit(2);
 }
+if (checkOnly) { console.error(`[job] ${name}: every step's preflight passed here in ${((Date.now() - tPre) / 1000).toFixed(1)} s (--check: nothing run)`); process.exit(0); }
 
 let current: ReturnType<typeof Bun.spawn> | null = null;
 let stopping = "";
