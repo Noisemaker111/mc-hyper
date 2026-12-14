@@ -16,7 +16,7 @@ Living state for the Lead and anyone picking the project up. Last updated 2026-1
 
 Each stage ends on a measured number in PERF.md. Slots inside a stage touch disjoint files and can run in parallel.
 
-### Stage 0: tools that run right the first time (Jon 12/14: "why is it so badly engineered all this really focus on that first")
+### Stage 0: tools that run right the first time (done 12/14, 66f0f5c merged in 7f8803f; GitHub Actions `tools.yml` runs every tool's smallest real case on a bare ubuntu:24.04; timed jobs: `compute --need quiet,cpu:16g -- tools/job.sh <recipe>`) (Jon 12/14: "why is it so badly engineered all this really focus on that first")
 
 Tonight 15+ runs were lost to the tools, not to Minecraft: a JDK found only on local disk, systemd assumed, a Bun shell string that broke, a missing data step, the wrong cargo profile, Ctrl-C starting the next round, a stop that SIGKILLed a JVM's exit hook, a JVM that died with only "exited during start", a lock held through a 10-minute hang, output lost through `| tail`, busy-box rows thrown away, two workers editing the same files. Root causes (blind review + Lead, evidence in the review thread "Blind review: MC Hyper engineering"):
 1. Each tool works out the machine on its own, mid-run (two JDK helpers until 4934982, `systemd-run` called directly in bench.ts/netbench.ts, JDK majors hardcoded per loader, hidden `~/.mmt` defaults, Bun unpinned). Cost grows as tools x machine kinds.
