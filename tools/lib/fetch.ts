@@ -1,7 +1,7 @@
 // Downloads and caches everything a bench run needs under .runs/cache: vanilla server jars + Mojang mappings, Forge servers
 // (installed by Forge's own installer), Modrinth mod sets pinned by a committed lock file, async-profiler, and the probe agent jar.
-// JDKs come from ~/.mmt/jdks (fetched by ~/Projects/modding-accelerator).
-import { existsSync, mkdirSync, readdirSync } from "node:fs";
+// JDKs come from ~/.mmt/jdks (mmt's) or are downloaded there by jdk().
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { createHash } from "node:crypto";
 import { $ } from "bun";
@@ -10,28 +10,60 @@ export const ROOT = join(import.meta.dir, "..", "..");
 export const CACHE = process.env.MCHYPER_CACHE ?? join(process.env.HOME!, ".mmt", "mc-hyper"); // shared by every worktree
 const UA = { "User-Agent": "mc-hyper-bench/0.1 (github.com/Noisemaker111/mc-hyper)" };
 
+/** The `java` binary of Temurin JDK `major`: ~/.mmt/jdks (mmt's layout, nested or flat), else downloaded from Adoptium
+ *  (sha256-checked) into the same place. Synchronous so every caller, sync or not, gets a JDK on a bare sandbox; the
+ *  archive is unpacked beside the target and renamed into place, so two processes installing at once never see half a JDK. */
 export function jdk(major: number): string {
-  const base = join(process.env.HOME!, ".mmt", "jdks");
-  const dir = join(base, `temurin-${major}-linux-x64`);
-  // mmt unpacks the JDK under one nested folder or directly
-  for (const cand of [join(dir, "bin", "java"), ...(existsSync(dir) ? readdirSync(dir).map((d) => join(dir, d, "bin", "java")) : [])])
-    if (existsSync(cand)) return cand;
-  throw new Error(`no JDK ${major} in ${base}; fetch it with ~/Projects/modding-accelerator (./mmt) first`);
+  const found = findJdk(major);
+  if (found) return found;
+  installJdk(major);
+  const got = findJdk(major);
+  if (!got) throw new Error(`JDK ${major}: installed but no bin/java under ${jdkDir(major)}`);
+  return got;
 }
 
-/** jdk(), downloading Temurin from Adoptium (sha256-checked) when ~/.mmt/jdks lacks it: sandboxes without mmt. */
+/** Kept for callers that await it; jdk() already downloads. */
 export async function ensureJdk(major: number): Promise<string> {
-  try { return jdk(major); } catch {}
-  const dir = join(process.env.HOME!, ".mmt", "jdks", `temurin-${major}-linux-x64`);
-  const [asset] = await json(`https://api.adoptium.net/v3/assets/latest/${major}/hotspot?architecture=x64&image_type=jdk&os=linux&vendor=eclipse`);
-  const pkg = asset.binary.package;
-  const tgz = `${dir}.tar.gz`;
-  mkdirSync(dir, { recursive: true });
-  await $`curl -fsSL --limit-rate 60M -o ${tgz} ${pkg.link}`;
-  const sum = (await $`sha256sum ${tgz}`.text()).split(" ")[0];
-  if (sum !== pkg.checksum) throw new Error(`${pkg.link}: sha256 ${sum} != ${pkg.checksum}`);
-  await $`tar -xzf ${tgz} -C ${dir} --strip-components=1 && rm ${tgz}`;
   return jdk(major);
+}
+
+const jdkDir = (major: number) => join(process.env.HOME!, ".mmt", "jdks", `temurin-${major}-linux-x64`);
+
+function findJdk(major: number): string | undefined {
+  const dir = jdkDir(major);
+  for (const cand of [join(dir, "bin", "java"), ...(existsSync(dir) ? readdirSync(dir).map((d) => join(dir, d, "bin", "java")) : [])])
+    if (existsSync(cand)) return cand;
+}
+
+function run(cmd: string[]): string {
+  const r = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe" });
+  if (r.exitCode !== 0) throw new Error(`${cmd.join(" ")}: exit ${r.exitCode}: ${r.stderr.toString().trim().slice(-400)}`);
+  return r.stdout.toString();
+}
+
+function installJdk(major: number) {
+  const dir = jdkDir(major);
+  const api = `https://api.adoptium.net/v3/assets/latest/${major}/hotspot?architecture=x64&image_type=jdk&os=linux&vendor=eclipse`;
+  const [asset] = JSON.parse(run(["curl", "-fsSL", "-A", UA["User-Agent"], api]));
+  if (!asset) throw new Error(`Adoptium has no JDK ${major} for linux x64`);
+  const pkg = asset.binary.package;
+  const part = `${dir}.part-${process.pid}`;
+  rmSync(part, { recursive: true, force: true });
+  mkdirSync(part, { recursive: true });
+  const tgz = `${part}.tar.gz`;
+  try {
+    run(["curl", "-fsSL", "--limit-rate", "60M", "-o", tgz, pkg.link]);
+    const sum = run(["sha256sum", tgz]).split(" ")[0];
+    if (sum !== pkg.checksum) throw new Error(`${pkg.link}: sha256 ${sum} != ${pkg.checksum}`);
+    run(["tar", "-xzf", tgz, "-C", part, "--strip-components=1"]);
+    if (!findJdk(major)) {
+      rmSync(dir, { recursive: true, force: true }); // an empty or broken leftover, never a working JDK (findJdk checked)
+      renameSync(part, dir);
+    }
+  } finally {
+    rmSync(tgz, { force: true });
+    rmSync(part, { recursive: true, force: true });
+  }
 }
 
 async function download(url: string, dest: string, sha1?: string) {

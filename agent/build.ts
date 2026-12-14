@@ -2,14 +2,13 @@
 import { $ } from "bun";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { homedir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
+import { jdk as javaBin } from "../tools/lib/fetch.ts";
 
 const root = join(import.meta.dir, "..");
 const agent = import.meta.dir;
 const out = join(root, "build");
 const deps = join(root, ".runs", "deps");
-const jdks = join(homedir(), ".mmt", "jdks");
 
 /** Pinned build inputs. asm + asm-tree are shaded and relocated into the jar, so Forge/Fabric/Paper's own ASM never meets ours; asm-commons only runs the relocation. */
 const ASM = "9.11.1";
@@ -20,11 +19,9 @@ const DEPS: Record<string, { url: string; sha256: string }> = {
   "asm-commons": { url: maven("asm-commons"), sha256: "6a5095ec53726156a78b2cd2efd45bc4e877754eca7c234f61224a53d6bfa661" },
 };
 
-/** Temurin JDK home under ~/.mmt/jdks (mmt fetches them; Java 8 via `mmt start-check --minecraft 1.12.2 --loader forge`). */
+/** Temurin JDK home (the folder holding bin/java): tools/lib/fetch.ts finds it under ~/.mmt/jdks or downloads it. */
 export function jdk(feature: number): string {
-  const home = join(jdks, `temurin-${feature}-linux-x64`);
-  if (!existsSync(join(home, "bin", "java"))) throw new Error(`JDK ${feature} missing at ${home}`);
-  return home;
+  return dirname(dirname(javaBin(feature)));
 }
 
 async function dep(name: string): Promise<string> {
