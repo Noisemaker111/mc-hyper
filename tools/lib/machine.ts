@@ -87,6 +87,7 @@ export function findPinnedJdk(major: number): string | undefined {
   const want = jdkPin(major).release;
   if (!existsSync(JDKS)) return undefined;
   for (const d of readdirSync(JDKS)) {
+    if (d.includes(".part-")) continue; // an install in progress (fetch.ts unpacks beside the target, then renames)
     const dir = join(JDKS, d);
     for (const home of [dir, ...(existsSync(dir) ? (() => { try { return readdirSync(dir).map((x) => join(dir, x)); } catch { return []; } })() : [])])
       if (jdkReleaseOf(home) === want && existsSync(join(home, "bin", "java"))) return join(home, "bin", "java");

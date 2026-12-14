@@ -33,7 +33,7 @@ export function forceloadCmds(a: { x0: number; z0: number; x1: number; z1: numbe
  * bench-chunks.sh does. One RCON command per chunk measures RCON, not generation (Calcite answers one RCON command per
  * tick: 1,024 checks took 51 s of a 56 s run), so every tool waits this way (STATE.md Stage 0 cause 4: the fix had
  * landed only in chunks.ts). Fails at once if the server exits, and when it stops answering while idle. */
-export async function waitLoaded(s: Server, a: { x0: number; z0: number; x1: number; z1: number }, log: (m: string) => void, stallS = 300) {
+export async function waitLoaded(s: Server, a: { x0: number; z0: number; x1: number; z1: number }, log: (m: string) => void, stallS = 120) {
   let pending: [number, number][] = [];
   for (let x = a.x0; x <= a.x1; x++) for (let z = a.z0; z <= a.z1; z++) pending.push([x, z]);
   const total = pending.length;
