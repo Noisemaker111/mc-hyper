@@ -142,7 +142,7 @@ export async function preflight(tool: string, needs: Needs = {}): Promise<Machin
       if (!existsSync(join(PACKS, name, "server"))) { bins.add("curl").add("unzip"); downloadGb += ((p.size ?? 2e9) / 1e9) * 4; hosts.add(new URL(p.url).origin + "/"); }
     } catch (e) { problems.push((e as Error).message); }
   }
-  if (needs.cargo) bins.add("cargo");
+  if (needs.cargo) bins.add("cargo").add("cc"); // rustc links through the system C compiler: a bare image has cargo from rustup but no cc
   for (const b of bins) if (!Bun.which(b)) problems.push(`\`${b}\` is not on PATH${INSTALL_HINT[b] ? `: ${INSTALL_HINT[b]}` : ""}`);
   for (const f of needs.files ?? []) if (!existsSync(f.path)) problems.push(`${f.what} not found at ${f.path}: ${f.fix}`);
   const wantGb = (needs.diskGb ?? 1) + downloadGb;
@@ -169,6 +169,7 @@ export async function preflight(tool: string, needs: Needs = {}): Promise<Machin
 const INSTALL_HINT: Record<string, string> = {
   curl: "apt-get install -y curl ca-certificates", tar: "apt-get install -y tar", unzip: "apt-get install -y unzip",
   git: "apt-get install -y git", jq: "apt-get install -y jq", bash: "apt-get install -y bash", cargo: "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal",
+  cc: "apt-get install -y gcc libc6-dev (cargo links Rust binaries with it)",
 };
 
 export { NotPinned };

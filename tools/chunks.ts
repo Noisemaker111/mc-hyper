@@ -282,8 +282,9 @@ async function runOnce(run: Run, l: Launch, round: number) {
   } finally {
     await s?.stop().catch(() => {});
     run.row(`chunks-${new Date().toISOString().slice(0, 10)}.jsonl`, { ...row, status, cores: run.machine.cores });
-    if (!a["keep-run"] && status === "ok") rmSync(dir, { recursive: true, force: true });
-    else if (existsSync(dir)) run.log(`kept ${dir}`);
+    // every outcome frees the disk (shared, ~90% full); the server's output is in s.logPath, beside run.log
+    if (!a["keep-run"]) rmSync(dir, { recursive: true, force: true });
+    else if (existsSync(dir)) run.log(`kept ${dir} (--keep-run: delete it when done)`);
   }
 }
 

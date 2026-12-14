@@ -96,6 +96,8 @@ export class Server {
   constructor(readonly run: Run, readonly spec: ServerSpec) {}
 
   get logLines(): string[] { return this.child?.lines ?? []; }
+  /** The server's console output, beside the run's own log, so it outlives the server folder (deleted after every run). */
+  get logPath() { return join(this.run.dir, `${this.spec.id}.console.log`); }
   get unit() { return this.child?.unit; }
   get exited() { return !!this.child?.exit; }
 
@@ -107,7 +109,7 @@ export class Server {
     const props = { "server-port": s.port, "server-ip": "127.0.0.1", "online-mode": false, "enable-rcon": true, "rcon.port": s.rconPort, "rcon.password": "mchyper", ...s.properties };
     await Bun.write(join(s.dir, "server.properties"), Object.entries(props).map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
     const child = this.child = this.run.spawn(`server-${s.id}`, [s.java, ...s.jvmArgs, ...s.launch], {
-      cwd: s.dir, stdin: "pipe", stopLine: "stop", logFile: join(s.dir, "console.log"), quiet: true,
+      cwd: s.dir, stdin: "pipe", stopLine: "stop", logFile: this.logPath, quiet: true,
       cpuQuotaPct: s.cpuQuotaPct, memoryMaxMb: s.memoryMaxMb,
     });
     this.run.defer(() => releasePort(s.port));
@@ -121,14 +123,14 @@ export class Server {
     const stallS = s.startStallS ?? 180;
     let lastCpu = child.cpuUs(), lastOut = child.outputCount, idle = 0;
     while (!ready) {
-      if (failed) throw new RunFailure(`server failed to start: ${failed.trim()}\n  log ${join(s.dir, "console.log")}`);
+      if (failed) throw new RunFailure(`server failed to start: ${failed.trim()}\n  log ${this.logPath}`);
       if (child.exit) throw new RunFailure(`server exited during start: ${child.describeExit()}`);
       this.run.check();
       await Promise.race([child.exited, Bun.sleep(1000)]); // watch-run: ok (start-up progress sampling; exit is the raced event)
       const cpu = child.cpuUs(), out = child.outputCount;
       idle = cpu - lastCpu > 50_000 || out !== lastOut ? 0 : idle + 1;
       lastCpu = cpu; lastOut = out;
-      if (idle >= stallS && !ready) throw new RunFailure(`server stalled during start: no log line and under 5% of a core for ${stallS} s\n  log ${join(s.dir, "console.log")}, last lines:\n${child.lines.slice(-6).map((l) => `    ${l}`).join("\n")}`);
+      if (idle >= stallS && !ready) throw new RunFailure(`server stalled during start: no log line and under 5% of a core for ${stallS} s\n  log ${this.logPath}, last lines:\n${child.lines.slice(-6).map((l) => `    ${l}`).join("\n")}`);
     }
     this.pid = child.pid; // systemd-run --scope exec()s, so the spawned pid is the server itself on both paths
     this.rcon = await Rcon.connect(s.rconPort, "mchyper");

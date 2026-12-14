@@ -384,13 +384,15 @@ async function runOnce(o: RunOpts) {
     const m = machine();
     mkdirSync(RESULTS, { recursive: true });
     const failFile = join(RESULTS, `${id}.jsonl`);
-    writeFileSync(failFile, JSON.stringify({ ...baseMeta, status: run.stopping ? "interrupted" : "failed", cause: causeOf(e), git: gitHead(), host: { id: m.id, cpu: m.cpu, cores: m.cores, memGb: m.memGb, kernel: m.kernel, systemd: m.systemd, container: m.container, load1: m.load1 }, job: m.job, log: run.logPath, serverLog: join(dir, "console.log") }) + "\n");
+    writeFileSync(failFile, JSON.stringify({ ...baseMeta, status: run.stopping ? "interrupted" : "failed", cause: causeOf(e), git: gitHead(), host: { id: m.id, cpu: m.cpu, cores: m.cores, memGb: m.memGb, kernel: m.kernel, systemd: m.systemd, container: m.container, load1: m.load1 }, job: m.job, log: run.logPath, serverLog: server?.logPath ?? null }) + "\n");
     log(`wrote ${failFile} (status ${run.stopping ? "interrupted" : "failed"})`);
     throw e;
   } finally {
     if (swarm) await swarm.stop();
     if (a.strace && server) await detachStrace(server, join(dir, "strace.txt"), log);
     await server?.stop();
+    // every outcome frees the disk (shared, ~90% full); console.log stays, it is what a failed row points at
+    if (!a["keep-run"]) for (const d of ["world", "mods", "logs", "libraries"]) rmSync(join(dir, d), { recursive: true, force: true });
   }
   const straceFile = join(dir, "strace.txt");
   if (a.strace && existsSync(straceFile) && result.summary) {
@@ -425,7 +427,6 @@ async function runOnce(o: RunOpts) {
   const lines = [result.meta, ...result.windows.map((w: any) => ({ type: "window", ...w })), result.summary, ...(result.profile ? [result.profile] : [])];
   writeFileSync(outFile, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
   log(`wrote ${outFile}`);
-  if (!a["keep-run"]) for (const d of ["world", "mods", "logs", "libraries"]) rmSync(join(dir, d), { recursive: true, force: true });
   printRun(outFile);
   return outFile;
 }

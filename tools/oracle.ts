@@ -133,7 +133,7 @@ async function runOracle(t: Target, name: string, agent: string | undefined, jvm
     await s.stop();
   }
   const storage = join(dir, "world", "data", "command_storage_mchyper.dat");
-  if (!existsSync(storage)) throw new Error(`no snapshot storage in ${dir}; see ${join(dir, "console.log")}`);
+  if (!existsSync(storage)) throw new Error(`no snapshot storage in ${dir}; see ${s.logPath}`);
   const snap = snapshot(dir);
   snap.meta = { id, target: t.id, name, agent: agent ? basename(agent) : null, jvmArgs, summoned: nEnt };
   writeFileSync(join(dir, "snap.json"), JSON.stringify(snap, (_k, v) => (typeof v === "bigint" ? `${v}L` : ArrayBuffer.isView(v) ? Array.from(v as any, (x: any) => (typeof x === "bigint" ? `${x}L` : x)) : v)));
