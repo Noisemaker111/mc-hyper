@@ -16,6 +16,17 @@ Living state for the Lead and anyone picking the project up. Last updated 2026-1
 
 Each stage ends on a measured number in PERF.md. Slots inside a stage touch disjoint files and can run in parallel.
 
+### Stage 0: tools that run right the first time (Jon 12/14: "why is it so badly engineered all this really focus on that first")
+
+Tonight 15+ runs were lost to the tools, not to Minecraft: a JDK found only on local disk, systemd assumed, a Bun shell string that broke, a missing data step, the wrong cargo profile, Ctrl-C starting the next round, a stop that SIGKILLed a JVM's exit hook, a JVM that died with only "exited during start", a lock held through a 10-minute hang, output lost through `| tail`, busy-box rows thrown away, two workers editing the same files. Root causes (blind review + Lead, evidence in the review thread "Blind review: MC Hyper engineering"):
+1. Each tool works out the machine on its own, mid-run (two JDK helpers until 4934982, `systemd-run` called directly in bench.ts/netbench.ts, JDK majors hardcoded per loader, hidden `~/.mmt` defaults, Bun unpinned). Cost grows as tools x machine kinds.
+2. Each tool starts and stops processes its own way (server.ts signal handler, SIGKILL-only stop without systemd, no exit code or OOM in errors, lease taken before waiting).
+3. Failures leave no record (rows only on success, no run log, no machine/job id on rows).
+4. A class of bug gets fixed in one place and left next door (symlinked `mods/` fixed, `libraries/` still symlinked; RCON timing fixed only in chunks.ts).
+5. Zero tests and no CI for 23 tool entry points while several workers edit tools/lib; the Lead wrote a new inline `compute -- bash -c` script for every job, and briefed two workers on the same file.
+
+Fix (one worker, one branch, nothing else edits tools/lib meanwhile): one pinned manifest (Calcite's vanilla.toml model: every input with its checksum, Bun version, JDK major from the version's or pack's own metadata, cargo profile), one machine layer with a seconds-long preflight every tool calls before the lease or any download, one run lifecycle (run dir + log, process group, console stop -> wait -> TERM -> KILL on every path, exit code/OOM named, a row in `finally` with status and machine/job id), committed job recipes for compute instead of inline bash, and a CI job on a bare container (no systemd, empty ~/.mmt) that runs each tool's smallest real case in minutes (modding-accelerator's portable.yml pattern). Duplicate paths are deleted, not kept beside the new one.
+
 ### Stage 1: baselines a host recognises (in progress)
 
 - 1.1 done: Calcite vs vanilla chunk test verified; `tools/chunks.ts` (vanilla / calcite / pack servers, same method).
