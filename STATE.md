@@ -30,7 +30,7 @@ Each stage ends on a measured number in PERF.md. Slots inside a stage touch disj
 
 ### Stage 3: today's agent on ATM10
 
-- 3.0 Why this route (Jon asked 12/14 why Calcite can't take mods): ATM10's 253 mixin-carrying mods ship 2,368 server patch classes over 673 vanilla classes (110 in terrain; `Entity` by 48 mods), 238 use access transformers, 12 ship coremods. Calcite has none of those classes, so the speed has to come from inside the Java server (README "Why not just use Calcite?").
+- 3.0 Why this route (Jon asked 12/14 why Calcite can't take mods): ATM10's 217 mods with server mixins ship 2,368 patch classes over 673 vanilla classes (`bun tools/mixins.ts <mods-dir>`, 2 s) (110 in terrain; `Entity` by 48 mods), 238 use access transformers, 12 ship coremods. Calcite has none of those classes, so the speed has to come from inside the Java server (README "Why not just use Calcite?").
 - 3.1 Agent loads fail-closed on NeoForge 1.21.1 + ATM10, logs what it found by structure, shadow check on. Each takeover checks the post-mixin bytecode of the method it replaces and stays stock where a mod patched it.
 - 3.2 Tracking and compression patches A/B on ATM10 Load and Super-Heavy, oracle SAME.
 - 3.3 Forge's per-packet `sendto` (1.10 per packet measured on Forge 1.20.1): check whether NeoForge 1.21.1 inherited it; if so, flush batching (one write per player per tick) is the fix.
