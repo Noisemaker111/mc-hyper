@@ -15,6 +15,10 @@ export function parseSummary(lines: string[]) {
       r.fill = { ...(r.fill as object), compiledNs: Number(m[1]), ...(m[2] ? { stockNs: Number(m[2]), speedup: Number(m[3]) } : {}) };
     if ((m = l.match(/^fill_repeats_ns_per_chunk compiled=(.*)$/))) r.fill = { ...(r.fill as object), compiledRepeatsNs: m[1] };
     if ((m = l.match(/^fill_checksum mode=(\S+) blocks=(\S+) all_repeats_match=(\S+)/))) r.fill = { ...(r.fill as object), blocks: m[2], allRepeatsMatch: m[3] === "true" };
+    if ((m = l.match(/^fill_checksum .* postprocess=(\S+)/)) || (m = l.match(/^fill_postprocess stock=(\S+)/))) r.postprocess = m[1];
+    if ((m = l.match(/^fill_cpu_median compiled=([\d.]+)(?: stock=([\d.]+) speedup=([\d.]+))?/)))
+      r.fill = { ...(r.fill as object), cpuCompiledNs: Number(m[1]), ...(m[2] ? { cpuStockNs: Number(m[2]), cpuSpeedup: Number(m[3]) } : {}) };
+    if ((m = l.match(/^compiled_fill_stats .* aquifers=(\d+) aquifer_stock=(\d+)/))) r.aquifer = { compiled: Number(m[1]), stock: Number(m[2]) };
   }
   const fill = r.fill as { compiledNs?: number; compiledRepeatsNs?: string } | undefined;
   if (r.medianNsPerChunk === undefined && fill?.compiledNs !== undefined) {

@@ -75,6 +75,9 @@ public final class CompiledFill {
     public final LongAdder sessions = new LongAdder(), stockSessions = new LongAdder(), foreignVisitors = new LongAdder();
     public final LongAdder cellsFast = new LongAdder(), cellsSlow = new LongAdder(), columns = new LongAdder();
     public final Map<String, LongAdder> slowWhy = new ConcurrentHashMap<>();
+    /** NoiseChunks whose aquifer CompiledAquifer replaced, and those that kept stock's (reasons in aquiferStockWhy). */
+    public final LongAdder aquifers = new LongAdder(), aquiferStock = new LongAdder();
+    public final Map<String, LongAdder> aquiferStockWhy = new ConcurrentHashMap<>();
     public final Map<String, Integer> markerKinds = new TreeMap<>();
     public final List<String> stockFields = new ArrayList<>();
     public volatile int regions, bytes, nodes, memoNodes, columnNodes, interpLeaves, flatLeaves, stockLeaves, assumedConsts;
@@ -89,11 +92,13 @@ public final class CompiledFill {
     @Override public String toString() {
       StringBuilder why = new StringBuilder();
       for (Map.Entry<String, LongAdder> e : new TreeMap<>(slowWhy).entrySet()) why.append(' ').append(e.getKey().replace(' ', '_')).append('=').append(e.getValue().sum());
+      StringBuilder aq = new StringBuilder();
+      for (Map.Entry<String, LongAdder> e : new TreeMap<>(aquiferStockWhy).entrySet()) aq.append(' ').append(e.getKey().replace(' ', '_')).append('=').append(e.getValue().sum());
       return String.format("disabled=%s compile_ms=%d regions=%d bytes=%d nodes=%d memo=%d column_scope=%d interp_leaves=%d flat_leaves=%d stock_leaves=%d assumed_consts=%d stock_fields=%s markers=%s "
-              + "sessions=%d stock_sessions=%d foreign_visitors=%d columns=%d cells_fast=%d cells_slow=%d%s",
+              + "sessions=%d stock_sessions=%d foreign_visitors=%d columns=%d cells_fast=%d cells_slow=%d aquifers=%d aquifer_stock=%d%s%s",
           disabled.isEmpty() ? "no" : '"' + disabled + '"', compileMs, regions, bytes, nodes, memoNodes, columnNodes, interpLeaves, flatLeaves, stockLeaves, assumedConsts,
           stockFields, markerKinds, sessions.sum(), stockSessions.sum(), foreignVisitors.sum(), columns.sum(), cellsFast.sum(), cellsSlow.sum(),
-          why.length() == 0 ? "" : " slow_why:" + why);
+          aquifers.sum(), aquiferStock.sum(), why.length() == 0 ? "" : " slow_why:" + why, aq.length() == 0 ? "" : " aquifer_stock_why:" + aq);
     }
   }
 
@@ -169,6 +174,7 @@ public final class CompiledFill {
     protected int pgen = 1, cgen = 1;
     private boolean fresh = true;
     Stats stats;
+    Session session;
 
     // Column tracking (interpolator inners): the arrays NoiseChunk asked this segment to fill
     // for the two most recent x slices, keyed by z. They are the interpolator's own slices.
@@ -218,7 +224,13 @@ public final class CompiledFill {
       for (int i = 0; i < a.length; i++) { enter(p.forIndex(i)); a[i] = root(); }
     }
 
-    @Override public final DensityFunction mapAll(DensityFunction.Visitor v) { return v.apply(this); }
+    /** A bound segment mapped again by its chunk's visitor: NoiseChunk does this after it built
+     *  its aquifer (cache_all_in_cell(add(finalDensity, beardifier))), the moment to replace it. */
+    @Override public final DensityFunction mapAll(DensityFunction.Visitor v) {
+      Session s = session;
+      if (s != null && !s.aquiferDone) s.aquiferDone = CompiledAquifer.tryInstall(v, stats) == CompiledAquifer.Install.DONE;
+      return v.apply(this);
+    }
     @Override public final double minValue() { return minV; }
     @Override public final double maxValue() { return maxV; }
     @Override public final KeyDispatchDataCodec<? extends DensityFunction> codec() { return stock.codec(); }
@@ -529,6 +541,7 @@ public final class CompiledFill {
   static final class Session {
     final Program prog;
     final DensityFunction[] bound;
+    boolean aquiferDone;
 
     Session(Program prog) { this.prog = prog; this.bound = new DensityFunction[prog.slots]; }
 
@@ -548,6 +561,7 @@ public final class CompiledFill {
         try { seg = (Seg) r.ctor.newInstance(refs, r.root, r.minV, r.maxV); }
         catch (ReflectiveOperationException e) { throw new RuntimeException(e); }
         seg.stats = prog.stats;
+        seg.session = this;
         seg.track = r.kind == RKind.INTERP_INNER;
         if (!r.interps.isEmpty()) {
           DensityFunction[] in = new DensityFunction[r.interps.size()];

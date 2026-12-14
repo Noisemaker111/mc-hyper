@@ -10,6 +10,9 @@
 //                                           with --compare, diff it against another dump in
 //                                           that format (tools/density/compare.ts)
 //   bun tools/density/run.ts --compiled     stock fill, plus the compiled-router point evaluator (see CompiledRouter.java)
+//   bun tools/density/run.ts --fill compiled|stock|ab [--aquifer stock]
+//                                           the real noise fill per side (CompiledFill; the compiled side also replaces
+//                                           the aquifer, CompiledAquifer, unless --aquifer stock)
 //   bun tools/density/run.ts --calcite      the same square through Calcite's worldgen (terrain_1211 example of the fork
 //                                           pinned in tools/manifest.toml [calcite], built with its pinned [cargo]
 //                                           profile `dist`; AGPL: fetched and built at run time, never vendored)
@@ -41,6 +44,7 @@ const { values: a, positionals } = parseArgs({
     compiled: { type: "boolean", default: false },
     calcite: { type: "boolean", default: false },
     fill: { type: "string" }, // compiled | stock | ab (implies --compiled for the sides to exist)
+    aquifer: { type: "string" }, // compiled (default) | stock: whether the compiled fill also replaces the aquifer (CompiledAquifer)
     profile: { type: "boolean", default: false },
     seed: { type: "string", default: "12345" },
     size: { type: "string", default: "32" },
@@ -59,6 +63,7 @@ const { values: a, positionals } = parseArgs({
 const dumpPath = a.dump ? resolve(a.dump) : undefined;
 const comparePath = a.compare ? resolve(a.compare) : undefined;
 if (a.fill && !["ab", "compiled", "stock"].includes(a.fill)) { console.error(`--fill must be ab, compiled or stock, got ${a.fill}`); process.exit(2); }
+if (a.aquifer && !["compiled", "stock"].includes(a.aquifer)) { console.error(`--aquifer must be compiled or stock, got ${a.aquifer}`); process.exit(2); }
 const explicitJar = a.jar ?? process.env.MCHYPER_DENSITY_JAR;
 const explicitLibs = a.libs ?? process.env.MCHYPER_DENSITY_LIBS;
 
@@ -231,6 +236,8 @@ await main("density", () => {
     ...(process.env.MCHYPER_DEBUG_REJECTS ? ["-Dmchyper.compiled.debugrejects=true"] : []),
     // --fill compiled|stock|ab: which noise-fill sides run in this JVM (CompiledFill); the point evaluator is skipped
     ...(a.fill ? [`-Dmchyper.fill=${a.fill}`, "-Dmchyper.fill.nopoints=true"] : []),
+    // --aquifer stock: the compiled fill keeps every stock aquifer (the A/B of CompiledAquifer alone)
+    ...(a.aquifer ? [`-Dmchyper.fill.aquifer=${a.aquifer}`] : []),
     ...(a.profile ? [`-agentpath:${apLib}=start,event=itimer,interval=1ms,sig,threads,file=${profFile},format=collapsed`] : []),
     "-cp", `${classes}:${cp}`, "mchyper.density.DensityBench",
     "--seed", a.seed!, "--size", a.size!, "--repeats", a.repeats!, "--warmup", a.warmup!,
@@ -239,7 +246,7 @@ await main("density", () => {
     ...(a.compiled || a.fill ? ["--compiled"] : []),
   ];
   run.log(a.nodes ? "listing router nodes" : `timing on core ${core}${taskset ? "" : " (no taskset on this machine: unpinned)"}`);
-  const row: Record<string, unknown> = { mc: MC, mode: a.nodes ? "nodes" : a.fill ? `fill-${a.fill}` : a.compiled ? "compiled" : "stock", seed: a.seed, size: Number(a.size), repeats: Number(a.repeats), warmup: Number(a.warmup), core: taskset ? Number(core) : null, java, jar };
+  const row: Record<string, unknown> = { mc: MC, mode: a.nodes ? "nodes" : a.fill ? `fill-${a.fill}${a.aquifer === "stock" ? "-stock-aquifer" : ""}` : a.compiled ? "compiled" : "stock", seed: a.seed, size: Number(a.size), repeats: Number(a.repeats), warmup: Number(a.warmup), core: taskset ? Number(core) : null, java, jar };
   let status = "failed";
   let child;
   try {

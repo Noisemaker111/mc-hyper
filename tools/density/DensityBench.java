@@ -167,17 +167,24 @@ public final class DensityBench {
     // the expensive part). All repeats, stock and compiled, must agree on the block hash.
     double[] nsPerChunk = new double[repeats];
     double[] compiledNs = new double[repeats];
+    // Thread CPU time per chunk beside the wall time: on a shared box it moves less with other
+    // load than wall time does (still not evidence; the quiet-machine job's wall time is).
+    double[] stockCpu = new double[repeats], compiledCpu = new double[repeats];
+    java.lang.management.ThreadMXBean tmx = java.lang.management.ManagementFactory.getThreadMXBean();
     String checksum = null;
     String blockChecksum = null;
+    String postChecksum = null;     // fluid-update marks (the aquifer's flag): stock and compiled must agree
     ChunkAccess[] dumpPass = null;
     ChunkAccess[] lastStock = null, lastCompiled = null;   // every 16th chunk of the last repeat (consumersCheck)
     for (int r = 0; r < repeats; r++) {
       String line = "";
       if (runStock) {
         ChunkAccess[] pass = new ChunkAccess[chunks];
+        long cpu0 = tmx.getCurrentThreadCpuTime();
         long t0 = System.nanoTime();
         fillInto(c, size, pass, c.randomState);
         long ns = System.nanoTime() - t0;
+        stockCpu[r] = (double) (tmx.getCurrentThreadCpuTime() - cpu0) / chunks;
         if (r == 0 && !runCompiledFill) dumpPass = pass;
         if (r == repeats - 1) lastStock = everySixteenth(pass);
         nsPerChunk[r] = (double) ns / chunks;
@@ -185,13 +192,18 @@ public final class DensityBench {
         String blocks = sum.split("/")[0];
         if (blockChecksum == null) { blockChecksum = blocks; checksum = sum; }
         else if (!blockChecksum.equals(blocks)) throw new AssertionError("checksum changed between repeats: " + blockChecksum + " vs " + blocks);
+        String post = postChecksum(pass);
+        if (postChecksum == null) postChecksum = post;
+        else if (!postChecksum.equals(post)) throw new AssertionError("fluid-update marks changed between repeats: " + postChecksum + " vs " + post);
         System.out.printf("repeat %d: %.1f ns/chunk (total %.3f s) checksum=%s loadavg=%s%n", r + 1, nsPerChunk[r], ns / 1e9, sum, loadavg());
       }
       if (runCompiledFill) {
         ChunkAccess[] pass = new ChunkAccess[chunks];
+        long cpu0 = tmx.getCurrentThreadCpuTime();
         long t0 = System.nanoTime();
         fillInto(c, size, pass, c.compiledState);
         long ns = System.nanoTime() - t0;
+        compiledCpu[r] = (double) (tmx.getCurrentThreadCpuTime() - cpu0) / chunks;
         if (r == 0) dumpPass = pass;
         if (r == repeats - 1) lastCompiled = everySixteenth(pass);
         compiledNs[r] = (double) ns / chunks;
@@ -200,11 +212,16 @@ public final class DensityBench {
         if (blockChecksum == null) { blockChecksum = blocks; checksum = sum; }
         else if (!blockChecksum.equals(blocks))
           throw new AssertionError("compiled fill block checksum differs: expected " + blockChecksum + " got " + blocks + " (repeat " + (r + 1) + ")");
+        String post = postChecksum(pass);
+        if (postChecksum == null) postChecksum = post;
+        else if (!postChecksum.equals(post))
+          throw new AssertionError("compiled fill fluid-update marks differ: expected " + postChecksum + " got " + post + " (repeat " + (r + 1) + ")");
         System.out.printf("fill_repeat %d: compiled=%.1f ns/chunk%s blocks=%s match=true loadavg=%s%n", r + 1, compiledNs[r],
             runStock ? String.format(" stock=%.1f ns/chunk speedup=%.3fx", nsPerChunk[r], nsPerChunk[r] / compiledNs[r]) : "", blocks, loadavg());
       }
     }
 
+    if (!runCompiledFill && postChecksum != null) System.out.println("fill_postprocess stock=" + postChecksum);
     if (runStock) {
       double[] sorted = nsPerChunk.clone();
       Arrays.sort(sorted);
@@ -218,15 +235,31 @@ public final class DensityBench {
       System.out.printf("fill_median compiled=%.1f spread_compiled=[%.1f, %.1f]%s%n", cMed, min(compiledNs), max(compiledNs),
           runStock ? String.format(" stock=%.1f spread_stock=[%.1f, %.1f] speedup=%.3f", median(nsPerChunk), min(nsPerChunk), max(nsPerChunk), median(nsPerChunk) / cMed) : "");
       System.out.printf("fill_repeats_ns_per_chunk compiled=%s%n", joinDoubles(compiledNs));
+      System.out.printf("fill_cpu_median compiled=%.1f%s (thread CPU ns/chunk)%n", median(compiledCpu),
+          runStock ? String.format(" stock=%.1f speedup=%.3f", median(stockCpu), median(stockCpu) / median(compiledCpu)) : "");
       if (runStock) {
         consumersCheck(c, size, lastStock, lastCompiled);
         blendedCheck(c);
       }
+      aquiferFailClosedCheck(c);
       // every repeat above already threw unless its block hash equals this one
-      System.out.printf("fill_checksum mode=%s blocks=%s all_repeats_match=true%n", fillMode, blockChecksum);
+      System.out.printf("fill_checksum mode=%s blocks=%s all_repeats_match=true postprocess=%s%n", fillMode, blockChecksum, postChecksum);
       System.out.println("compiled_fill_stats " + c.fillStats);
+      if (CompiledAquifer.COUNT) {
+        System.out.println("compiled_aquifer_paths " + CompiledAquifer.counts());
+        if (runStock) {   // fluid statuses each side computed over the same chunks (every 16th of the last repeat)
+          long ns = 0, nc = 0;
+          for (int i = 0; i < lastStock.length; i++) {
+            ns += CompiledAquifer.statusCount(lastStock[i].getOrCreateNoiseChunk(ch -> { throw new IllegalStateException(); }).aquifer());
+            nc += CompiledAquifer.statusCount(lastCompiled[i].getOrCreateNoiseChunk(ch -> { throw new IllegalStateException(); }).aquifer());
+          }
+          System.out.printf("compiled_aquifer_statuses chunks=%d stock=%d compiled=%d%n", lastStock.length, ns, nc);
+        }
+      }
       if (c.fillStats.sessions.sum() == 0 || c.fillStats.cellsFast.sum() == 0)
         throw new AssertionError("compiled fill did not run compiled (see compiled_fill_stats): the block hash above is stock's own");
+      if (!CompiledAquifer.OFF && c.fillStats.aquifers.sum() == 0)
+        throw new AssertionError("no NoiseChunk got the compiled aquifer (see compiled_fill_stats aquifer_stock_why)");
     }
     System.out.println("checksum=" + checksum);
     // Outside every timed section (like the checksum): the dump is the first timed
@@ -645,6 +678,69 @@ public final class DensityBench {
       throw new AssertionError("a NoiseChunk with a non-empty Blender was not mapped stock: stock_sessions=" + stockSessions + " compiled_sessions=" + compiledSessions);
     System.out.printf("fill_blended chunks=%d blocks=%s stock_sessions=%d compiled_sessions=%d match=true%n",
         size * size, sb.split("/")[0], stockSessions, compiledSessions);
+  }
+
+  /** FNV-1a over every chunk's post-processing marks (doFill marks fluid blocks for an update
+   *  when the aquifer's shouldScheduleFluidUpdate says so): section index, then each packed position. */
+  private static String postChecksum(ChunkAccess[] pass) {
+    long h = 0xcbf29ce484222325L;
+    for (ChunkAccess chunk : pass) {
+      it.unimi.dsi.fastutil.shorts.ShortList[] lists = chunk.getPostProcessing();
+      for (int i = 0; i < lists.length; i++) {
+        if (lists[i] == null) continue;
+        h ^= i; h *= 0x100000001b3L;
+        for (int k = 0; k < lists[i].size(); k++) { h ^= lists[i].getShort(k) & 0xffffL; h *= 0x100000001b3L; }
+      }
+      h ^= 0xff; h *= 0x100000001b3L;
+    }
+    return String.format("%016x", h);
+  }
+
+  /** Where the compiled aquifer must not run, it does not: (1) a generator whose settings turn
+   *  aquifers off hands NoiseChunk the disabled aquifer, a class of another shape, so every
+   *  chunk keeps it (and blocks equal stock's for those settings); (2) the stock aquifer class
+   *  with one constant changed, as a mixin or another version would change it, does not hash
+   *  to the shape the compiled aquifer reimplements. */
+  private static void aquiferFailClosedCheck(Ctx c) throws Exception {
+    NoiseGeneratorSettings s = c.settings;
+    NoiseGeneratorSettings dry = new NoiseGeneratorSettings(s.noiseSettings(), s.defaultBlock(), s.defaultFluid(), s.noiseRouter(),
+        s.surfaceRule(), s.spawnTarget(), s.seaLevel(), s.disableMobGeneration(), false, s.oreVeinsEnabled(), s.useLegacyRandomSource());
+    NoiseBasedChunkGenerator gen = new NoiseBasedChunkGenerator(c.generator.getBiomeSource(), Holder.direct(dry));
+    NoiseBasedChunkGenerator saved = c.generator;
+    int size = 2;
+    ChunkAccess[] a = new ChunkAccess[size * size], b = new ChunkAccess[size * size];
+    long stockBefore = c.fillStats.aquiferStock.sum(), compiledBefore = c.fillStats.aquifers.sum();
+    try {
+      c.generator = gen;
+      fillInto(c, size, a, c.randomState);
+      fillInto(c, size, b, c.compiledState);
+    } finally { c.generator = saved; }
+    String sa = checksum(c, a, size, false), sb = checksum(c, b, size, false);
+    long stockAq = c.fillStats.aquiferStock.sum() - stockBefore, compiledAq = c.fillStats.aquifers.sum() - compiledBefore;
+    if (!sa.equals(sb)) throw new AssertionError("aquifers-off fill differs: stock " + sa + " compiled " + sb);
+    if (!CompiledAquifer.OFF && (stockAq != size * size || compiledAq != 0))
+      throw new AssertionError("the disabled aquifer was replaced: aquifer_stock=" + stockAq + " aquifers=" + compiledAq);
+
+    Class<?> cls = Class.forName("net.minecraft.world.level.levelgen.Aquifer$NoiseBasedAquifer");
+    byte[] bytes = CompiledAquifer.classBytes(cls);
+    String real = CompiledAquifer.fingerprint(bytes, cls.getClassLoader());
+    org.objectweb.asm.ClassWriter cw = new org.objectweb.asm.ClassWriter(0);
+    boolean[] changed = {false};
+    new org.objectweb.asm.ClassReader(bytes).accept(new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9, cw) {
+      @Override public org.objectweb.asm.MethodVisitor visitMethod(int acc, String n, String d, String sig, String[] ex) {
+        return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9, super.visitMethod(acc, n, d, sig, ex)) {
+          @Override public void visitLdcInsn(Object v) {   // the similarity divisor 25.0 -> 24.0
+            if (!changed[0] && v instanceof Double dv && dv == 25.0) { changed[0] = true; v = 24.0; }
+            super.visitLdcInsn(v);
+          }
+        };
+      }
+    }, 0);
+    String patched = CompiledAquifer.fingerprint(cw.toByteArray(), cls.getClassLoader());
+    if (!changed[0] || patched.equals(CompiledAquifer.EXPECTED) || !real.equals(CompiledAquifer.EXPECTED))
+      throw new AssertionError("aquifer fingerprint: stock " + real + " patched " + patched + " expected " + CompiledAquifer.EXPECTED);
+    System.out.printf("fill_aquifer_failclosed aquifers_off_chunks=%d blocks=%s match=true aquifer_stock=%d aquifers=%d stock_class=%s patched_class=%s patched_accepted=false%n",
+        size * size, sb.split("/")[0], stockAq, compiledAq, real, patched);
   }
 
   /** FNV-1a (64-bit) over every filled block state, then (when withDensity) over
