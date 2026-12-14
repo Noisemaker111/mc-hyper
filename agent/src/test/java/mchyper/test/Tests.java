@@ -42,6 +42,8 @@ public final class Tests {
             run("tracking pass 2: barrier-kept positions and watcher bits match stock add/remove for every pair", () -> tracking(new File(classes), "", true));
             run("tracking pass 2: a wrong range bound is caught by the shadow", () -> tracking(new File(classes), "track", true));
             run("tracking pass 2: position writes the barrier misses are caught by the shadow", () -> tracking(new File(classes), "trackpos", true));
+            run("tracking: a real heavily modded tracker class stays stock (its range flag is rewritten after the compare)", () -> moddedTracker(new File(classes)));
+            run("tracking: a sweep proved on jar bytes goes stock before its first sweep when the defined tracker fails the proof", () -> moddedTrackerDefined(new File(classes)));
         }
         System.out.println(passed + " passed, " + failed + " failed, backend " + BACKEND + ", Java " + System.getProperty("java.version"));
         if (failed > 0) System.exit(1);
@@ -367,6 +369,64 @@ public final class Tests {
         check("mchyper.test.fixture.Vec".equals(found.get("phys.vec3")), "vec3: " + found);
         check("mchyper.test.fixture.Tracker".equals(found.get("entity.tracker")), "tracker: " + found);
         check("not-found".equals(found.get("tick.loop")), "tick.loop should not match: " + found);
+    }
+
+    /**
+     * The fixture is a real server tracker class as defined by a running modded server (ATM10, NeoForge 1.21.1, every
+     * mixin applied; captured from the JVM, never from its jar): mods rewrote the boolean the range compare feeds, so
+     * an out-of-range pair can still be added. TrackShape must refuse every one-argument update in it, for that reason.
+     */
+    static void moddedTracker(File root) throws Exception {
+        byte[] bytes = java.nio.file.Files.readAllBytes(new File(root, "mchyper/test/fixture/atm10-tracked-entity.bin").toPath());
+        final mchyper.shaded.asm.tree.ClassNode tc = new mchyper.shaded.asm.tree.ClassNode();
+        new mchyper.shaded.asm.ClassReader(bytes).accept(tc, mchyper.shaded.asm.ClassReader.SKIP_FRAMES | mchyper.shaded.asm.ClassReader.SKIP_DEBUG);
+        mchyper.patch.Sym.Classes classes = new mchyper.patch.Sym.Classes() {
+            @Override public mchyper.shaded.asm.tree.ClassNode get(String name) { return tc.name.equals(name) ? tc : null; }
+        };
+        boolean sawRangeFlagRewrite = false;
+        for (mchyper.shaded.asm.tree.MethodNode m : tc.methods) {
+            mchyper.shaded.asm.Type[] at = mchyper.shaded.asm.Type.getArgumentTypes(m.desc);
+            if (at.length != 1 || at[0].getSort() != mchyper.shaded.asm.Type.OBJECT || mchyper.shaded.asm.Type.getReturnType(m.desc).getSort() != mchyper.shaded.asm.Type.VOID) continue;
+            try {
+                mchyper.patch.TrackShape.analyze(classes, tc.name, m.name, m.desc);
+                throw new AssertionError(tc.name + "." + m.name + " was proved, but a mod rewrites its range flag");
+            } catch (mchyper.patch.Sym.Fail e) {
+                if (e.getMessage().startsWith("out-of-range path calls ")) sawRangeFlagRewrite = true;
+            }
+        }
+        check(sawRangeFlagRewrite, "no update was refused for rewriting the range flag on the out-of-range path");
+    }
+
+    /**
+     * The order a modded server loads in: the sweep class is rewritten first (its proof read the tracker's jar bytes), then the
+     * tracker is defined with mods' hooks in it. The re-proof on the defined bytes must refuse it, put every sweep over it in
+     * stock before any sweep runs, and drop the pass-2 spec so its watcher set is not wrapped.
+     */
+    static void moddedTrackerDefined(File root) throws Exception {
+        byte[] bytes = java.nio.file.Files.readAllBytes(new File(root, "mchyper/test/fixture/atm10-tracked-entity.bin").toPath());
+        String name = new mchyper.shaded.asm.ClassReader(bytes).getClassName();
+        mchyper.shaded.asm.tree.ClassNode tc = new mchyper.shaded.asm.tree.ClassNode();
+        new mchyper.shaded.asm.ClassReader(bytes).accept(tc, mchyper.shaded.asm.ClassReader.SKIP_CODE);
+        ClassLoader loader = new java.net.URLClassLoader(new java.net.URL[0], null);
+        mchyper.patch.TrackSweep.capture(loader, name, bytes);
+        // the update a sweep calls: the one-argument void method that fails on its out-of-range path
+        String update = null, desc = null;
+        for (mchyper.shaded.asm.tree.MethodNode m : tc.methods) {
+            mchyper.shaded.asm.Type[] at = mchyper.shaded.asm.Type.getArgumentTypes(m.desc);
+            if (at.length != 1 || at[0].getSort() != mchyper.shaded.asm.Type.OBJECT || !m.desc.endsWith(")V")) continue;
+            try {
+                mchyper.patch.TrackShape.analyze(mchyper.patch.TrackSweep.classes(loader), name, m.name, m.desc);
+            } catch (mchyper.patch.Sym.Fail e) {
+                if (e.getMessage().startsWith("out-of-range path calls ")) { update = m.name; desc = m.desc; }
+            }
+        }
+        check(update != null, "no update in the fixture fails on its out-of-range path");
+        int id = mchyper.bridge.Track.register("test.ModdedSweep.move", name, update, desc, "proved on jar bytes (test)");
+        String why = mchyper.patch.TrackSweep.reprove(loader, name);
+        check(why != null && why.contains("out-of-range path calls "), "the defined tracker was proved: " + why);
+        mchyper.bridge.Track.Site s = mchyper.bridge.Track.site(id);
+        check(s.state().equals("stock: " + why), "site not stock before its first sweep: " + s.state() + " / " + s.detail());
+        check(mchyper.patch.TrackPass2.wrapSeen(loader, name, bytes) == null, "the watcher set of an unproved tracker was wrapped");
     }
 
     // ---- entity tracking ----

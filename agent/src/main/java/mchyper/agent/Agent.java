@@ -128,7 +128,8 @@ public final class Agent {
         if (!visible(loader)) { patch("entity.tracking", cls, "skipped", "its class loader (" + loaderName(loader) + ") does not resolve the bridge classes to the agent's"); return null; }
         byte[] out = TrackSweep.rewrite(f);
         StringBuilder d = new StringBuilder();
-        for (TrackSweep.Loop l : f.loops) d.append(d.length() > 0 ? "; " : "").append(l.where()).append(": ").append(l.summary);
+        for (TrackSweep.Loop l : f.loops) d.append(d.length() > 0 ? "; " : "").append(l.where()).append(": ").append(l.summary)
+            .append(l.provisional ? " (proved on the tracker's jar bytes; proved again on the bytes it is defined with, which decide)" : "");
         patch("entity.tracking", cls, "applied", d + "; stock update runs for masked or seen pairs only; shadow-verified at run time");
         return out;
     }
@@ -163,7 +164,9 @@ public final class Agent {
             byte[] result = null;
             if (patching && TrackSweep.wanted(name)) {
                 TrackSweep.capture(loader, name, bytes);
-                if (tracking && reads.ensure() && visible(loader)) result = mchyper.patch.TrackPass2.wrapSeen(loader, name, bytes);
+                String why = tracking ? TrackSweep.reprove(loader, name) : null;
+                if (why != null) patch("entity.tracking", name.replace('/', '.'), "skipped", "per-pair update not proved on the defined class, its sweeps stay stock: " + why);
+                else if (tracking && reads.ensure() && visible(loader)) result = mchyper.patch.TrackPass2.wrapSeen(loader, name, bytes);
             }
             List<Discovery.Match> matches = discovery.observe(bytes, loaderName(loader));
             if (!patching) return null;

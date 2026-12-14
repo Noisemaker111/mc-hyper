@@ -76,6 +76,7 @@ public final class Track {
         }
 
         public long skipped() { return skipped; }
+        public String detail() { return detail; }
         public TrackOps ops() { return ops; }
         public Class<?> tracker() { return tracker; }
         public boolean pass2() { return p2; }
@@ -415,6 +416,27 @@ public final class Track {
     }
 
     public static void detail(Site s, String d) { s.detail = d; }
+
+    /**
+     * The tracker class as defined (after every other transformer and mixin) failed the per-pair proof: every sweep over it
+     * stays stock before its first sweep, so it is never masked (begin returns at once and update calls the update unchanged).
+     */
+    public static int refuse(String tracker, String why) {
+        int n = 0;
+        for (Site s : sites) {
+            if (!s.t.equals(tracker)) continue;
+            synchronized (s) {
+                if (s.tried && !s.masked) continue;
+                s.tried = true;
+                s.masked = false;
+                s.state = "stock";
+                s.detail = why;
+            }
+            n++;
+            Log.info("entity tracking: " + s.outer + " sweep stays stock: " + why);
+        }
+        return n;
+    }
 
     private static void buffers(int count, Kernel k) {
         if (eb != null && count <= stride) return;

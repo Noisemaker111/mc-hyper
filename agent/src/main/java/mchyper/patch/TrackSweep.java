@@ -31,6 +31,32 @@ public final class TrackSweep implements Opcodes {
         }
     }
 
+    /**
+     * Called as a tracker class is defined, with the bytes the JVM gets (after every other transformer and mixin). The sweep
+     * was rewritten when its own class loaded, and the proof then may have read the tracker from its jar, before a loader
+     * patched it. The proof reruns here on the defined bytes and decides: null = proved (the spec pass 2 uses is replaced by
+     * this one), else why every sweep over this tracker stays stock.
+     */
+    public static String reprove(ClassLoader loader, String name) {
+        Sym.Classes c = classes(loader);
+        TrackShape.Spec first = null;
+        for (int i = 0; i < Track.sites(); i++) {
+            Track.Site s = Track.site(i);
+            if (!s.t.equals(name)) continue;
+            try {
+                TrackShape.Spec spec = TrackShape.analyze(c, s.t, s.u, s.udesc);
+                if (first == null) first = spec;
+            } catch (Sym.Fail e) {
+                String why = name.replace('/', '.') + "." + s.u + " as defined (after other transformers and mixins): " + e.getMessage();
+                Track.refuse(name, why);
+                TrackPass2.specs.remove(name);
+                return why;
+            }
+        }
+        if (first != null) TrackPass2.specs.put(name, first);
+        return null;
+    }
+
     static byte[] captured(ClassLoader loader, String name) {
         synchronized (captured) {
             Map<String, byte[]> m = captured.get(loader);
@@ -83,6 +109,8 @@ public final class TrackSweep implements Opcodes {
         public String tracker, update, desc, summary;
         TrackShape.Spec spec;
         String owner;
+        /** The tracker was not defined yet, so the proof read its jar bytes; it reruns on the defined bytes (reprove). */
+        public boolean provisional;
         public String where() { return owner.replace('/', '.') + "." + method.name + " over " + tracker.replace('/', '.') + "." + update; }
     }
 
@@ -129,6 +157,7 @@ public final class TrackSweep implements Opcodes {
                     verdicts.put(key, v);
                 }
                 l.owner = cn.name;
+                l.provisional = captured(loader, l.tracker) == null;
                 if (v instanceof TrackShape.Spec) {
                     l.summary = ((TrackShape.Spec) v).summary;
                     l.spec = (TrackShape.Spec) v;

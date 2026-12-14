@@ -81,6 +81,8 @@ async function test(jar: string) {
   // accessors (hidden nestmates) read private fields as they do in the game. Only Java 15+ runs load them (by name).
   const fixture = join(agent, "src", "test", "java", "mchyper", "test", "fixture");
   await $`${join(jdk(17), "bin", "javac")} --release 17 -encoding UTF-8 -nowarn -d ${tests} -cp ${tests}:${jar} ${join(fixture, "TrackWorld.java")} ${join(fixture, "TrackDecoy.java")}`;
+  // A real modded tracker class captured from a running server (see Tests.moddedTracker): kept as bytes, not compiled.
+  copyFileSync(join(agent, "src", "test", "java", "mchyper", "test", "fixture", "atm10-tracked-entity.bin"), join(tests, "mchyper", "test", "fixture", "atm10-tracked-entity.bin"));
   // A test agent (mchyper.test.TestAgent) hands Instrumentation to tracking pass 2, which retransforms the fixture entity class.
   const testAgent = join(out, "test-agent.jar");
   writeFileSync(join(out, "test-agent.mf"), "Premain-Class: mchyper.test.TestAgent\nCan-Retransform-Classes: true\n");
