@@ -30,12 +30,14 @@ Every finder and every fix family is structural. They match bytecode shapes and 
 
 ## Commands
 
-1. `bun tools/map/scan.ts <mods dir | jar>...` reads bytecode only, with no server, in seconds. It writes a `found` row for every match of every finder.
-2. `bun tools/map/exercise.ts --target pack:<dir> --scenario lived-in` runs the lived-in base scenario (`docs/real-lag.md`) with the profiler. It attaches measured ms/tick to each found row and ranks them.
-3. `bun tools/map/fix.ts <row>` applies the row's fix family in the agent with the shadow check on. It runs the oracle and the interleaved A/B and writes the verdict.
-4. `bun tools/map/show.ts` prints the map and builds the page, as the Porting Map does.
+Four commands, built in this order (M1 to M4) in a new tools folder named map. This doc names each one by its file once that file exists.
 
-The map data lives in `map/` (one JSONL per corpus, committed). Profiles and A/B rows stay in `results/` as usual.
+1. scan: takes a mods folder or jars and reads bytecode only, with no server, in seconds. It writes a `found` row for every match of every finder.
+2. exercise: runs the lived-in base scenario (`docs/real-lag.md`) on a pack with the profiler. It attaches measured ms/tick to each found row and ranks them.
+3. fix: applies one row's fix family in the agent with the shadow check on. It runs the oracle and the interleaved A/B and writes the verdict.
+4. show: prints the map and builds the page, as the Porting Map does.
+
+The map data is one committed JSONL per corpus, in a top-level folder also named map. Profiles and A/B rows stay in `results/` as usual.
 
 ## Finders and fix families, seeded from real ATM10 evidence
 
