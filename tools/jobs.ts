@@ -21,8 +21,11 @@ export const RECIPES: Record<string, Recipe> = {
     quiet: true,
   },
   "density-fill": {
-    about: "the whole noise fill, one pinned core, each side in its own JVM (no shared JIT profiles): stock vs the compiled fill (CompiledFill, bit-identical), interleaved twice",
-    steps: [[...DENSITY, "--fill", "stock"], [...DENSITY, "--fill", "compiled"], [...DENSITY, "--fill", "stock"], [...DENSITY, "--fill", "compiled"]],
+    about: "the whole noise fill, one pinned core, each side in its own JVM (no shared JIT profiles): stock vs the compiled fill with the compiled aquifer vs the compiled fill with stock's aquifer (CompiledFill, CompiledAquifer, bit-identical), interleaved twice",
+    steps: [
+      [...DENSITY, "--fill", "stock"], [...DENSITY, "--fill", "compiled"], [...DENSITY, "--fill", "compiled", "--aquifer", "stock"],
+      [...DENSITY, "--fill", "stock"], [...DENSITY, "--fill", "compiled"], [...DENSITY, "--fill", "compiled", "--aquifer", "stock"],
+    ],
     quiet: true,
   },
   "bench-load-heavy": {
