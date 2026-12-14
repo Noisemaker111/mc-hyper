@@ -9,12 +9,13 @@
 // its own preflight in seconds before downloading anything. The job stops at the first failed step, writes one line to
 // results/jobs-<date>.jsonl (recipe, steps, codes, seconds, machine) and exits with that step's code. Ctrl-C stops the
 // running step the way the tool's own Ctrl-C does (its servers stop cleanly) and starts no further step.
-import { mkdirSync, appendFileSync } from "node:fs";
+import { mkdirSync, appendFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { RECIPES } from "./jobs.ts";
 import { BUN_VERSION } from "./lib/manifest.ts";
 import { ROOT, RESULTS, machine, describeMachine, installMissing } from "./lib/machine.ts";
 import { gitHead } from "./lib/run.ts";
+import { preflightJob } from "./lib/steps.ts";
 
 const args = process.argv.slice(2);
 const name = args.find((x) => !x.startsWith("-"));
@@ -41,29 +42,23 @@ console.error(`[job] ${job} on ${describeMachine(m)}`);
 if (recipe.quiet && !m.place && !process.env.MCHYPER_JOB_HERE)
   console.error(`[job] note: ${name} is a timed recipe; numbers count only from a machine to itself (compute --need quiet,cpu:16g -- tools/job.sh ${name})`);
 
-/** Every step's own preflight (MCHYPER_PREFLIGHT_ONLY, tools/lib/run.ts main()), so a missing program for step 5 fails
- * the job now, not after steps 1-4 ran. Returns the programs missing and whether anything else is wrong. */
-function preflightAll(quiet: boolean) {
-  const missing = new Set<string>();
-  let other = false;
-  for (const argv of recipe.steps.filter((a) => a[0].endsWith(".ts"))) {
-    const r = Bun.spawnSync([process.execPath, ...argv], { cwd: ROOT, stdout: "pipe", stderr: quiet ? "pipe" : "inherit", env: { ...process.env, MCHYPER_PREFLIGHT_ONLY: "1" } });
-    if (r.exitCode === 0) continue;
-    const marker = r.stdout.toString().match(/^@@mchyper-preflight (.*)$/m);
-    const p: { missing: string[]; other: number } = marker ? JSON.parse(marker[1]) : { missing: [], other: 1 };
-    p.missing.forEach((b) => missing.add(b));
-    if (p.other) other = true;
-  }
-  return { missing: [...missing], other };
+function writeJobRow(status: string, code: number, seconds: number, steps: { argv: string[]; code: number; seconds: number }[], extra: Record<string, unknown> = {}) {
+  const line = { at: new Date().toISOString(), job, recipe: name, status, code, seconds, steps, ...extra, git: gitHead(), machine: { id: m.id, cpu: m.cpu, cores: m.cores, memGb: m.memGb, kernel: m.kernel, systemd: m.systemd, container: m.container, place: m.place } };
+  mkdirSync(RESULTS, { recursive: true });
+  appendFileSync(join(RESULTS, `jobs-${new Date().toISOString().slice(0, 10)}.jsonl`), JSON.stringify(line) + "\n");
+  return line;
 }
-let pf = preflightAll(true);
-if (pf.missing.length) {
-  const left = installMissing(pf.missing, (msg) => console.error(`[job] ${msg}`));
-  if (left.length < pf.missing.length) pf = preflightAll(true);
-}
-if (pf.missing.length || pf.other) {
-  console.error(`[job] ${name} cannot run here; each step's preflight:`);
-  preflightAll(false);
+
+// Every step's own preflight before step 1 (a missing program for step 5 fails the job now, not after steps 1-4 ran).
+// What they lack is installed on a disposable machine, then they are asked once more; the report always comes from
+// the pass that decided (tools/lib/steps.ts).
+const tPre = Date.now();
+const pf = preflightJob(recipe.steps, (bins) => installMissing(bins, (msg) => console.error(`[job] ${msg}`)));
+if (!pf.ok) {
+  const text = `[job] ${name} cannot run here:\n${pf.report}\n`;
+  // synchronous, both streams: compute and CI may show only one, and nothing may be lost to the exit right after
+  for (const fd of [2, 1]) { try { writeSync(fd, text); } catch {} }
+  writeJobRow("preflight", 2, +((Date.now() - tPre) / 1000).toFixed(1), [], { causes: pf.report.split("\n") });
   process.exit(2);
 }
 
@@ -88,8 +83,6 @@ for (const [i, argv] of recipe.steps.entries()) {
   if (c !== 0) { code = c; console.error(`[job] step ${i + 1} exited ${c}; stopping (each tool's log is under .runs/logs/)`); break; }
 }
 const status = code === 0 ? "ok" : stopping ? "interrupted" : "failed";
-const line = { at: new Date().toISOString(), job, recipe: name, status, code, seconds: +((Date.now() - t0) / 1000).toFixed(1), steps, git: gitHead(), machine: { id: m.id, cpu: m.cpu, cores: m.cores, memGb: m.memGb, kernel: m.kernel, systemd: m.systemd, container: m.container, place: m.place } };
-mkdirSync(RESULTS, { recursive: true });
-appendFileSync(join(RESULTS, `jobs-${new Date().toISOString().slice(0, 10)}.jsonl`), JSON.stringify(line) + "\n");
+const line = writeJobRow(status, code, +((Date.now() - t0) / 1000).toFixed(1), steps);
 console.error(`\n[job] ${name} ${status} in ${line.seconds} s: ${steps.map((s, i) => `step ${i + 1} exit ${s.code} (${s.seconds} s)`).join(", ")}`);
 process.exit(code);
