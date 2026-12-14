@@ -54,6 +54,24 @@ The fresh-world profile can't find these, so the next scenario builds them.
 - **F. Mekanism:** about 30 transporters fed by a sorter from a full chest into slow sinks.
 - **G. Multiblocks:** 10 idle Hephaestus forges or runic altars, some under time wands.
 
+## Lived-in base (built: `bench.ts --scenario lived-in`)
+
+`bun tools/bench.ts run --target pack:atm10-8.7 --scenario lived-in [--base pipes=4000,drawers=1700,...]` builds parts A, B and E into the template world once, force-loads them (as a chunk loader keeps a real base ticking), and measures them with 10 bots flying above and scripted player actions. Every size is a knob (`--base`), and each size gets its own template, so cost can be plotted against size. The code is in `tools/base/`: `plan.ts` (positions and commands, pure and unit-tested), `build.ts` (typed on the console in batches, then proven), `actions.ts` (the actions and their tick cost), `ids.ts` (each block and item id is checked in the server's jars before any server starts; a missing one fails with its name).
+
+- **A. Pipez:** one serpentine item network (rows of 96 pipes, 3 blocks apart, joined at the ends). Extracting pipes sit under full barrels and carry an ultimate upgrade. Destination barrels hang under other pipes, each with 24 of 27 slots full, so they fill up within minutes and every extractor then checks every destination on every tick. Default: 2,000 pipes, 150 extractors, 300 destinations.
+- **B. Functional Storage + AE2:** a storage controller with its drawers in its linking range (up to 2,312, each holding 1,000 of one of 32 items, none empty), linked through the controller's `connectedDrawers` NBT. West of it sits an AE2 cable bus, powered by a creative energy cell, with a storage bus on the controller and an import bus on a barrel of dirt, an item that fits in no drawer. Default: 800 drawers.
+- **E. Entities:** a glass-floored, roofed yard with four pens: animals, villagers with bee hives, persistent hostiles (husk, spider, creeper, witch, slime), and 2,500 item entities (non-stacking gear that never despawns and cannot be picked up). Default: 800 mobs.
+- **Scripted actions**, one every 4 s, in turn: a pipe is placed at the far end of the network, then broken the next turn; a stack that fits goes into the import bus's barrel (AE2 moves it through the storage bus into a drawer); a bot right-clicks the controller holding dirt. Actions are typed on the console, so they run inside a tick, and the click is a real use-item-on packet. The run row reports, for each action kind, the worst tick in the 3 s after each action (`summary.base.actions.byKind`). It also reports the ticks outside every action window (`quiet`), and the usual MSPT p50/p99/max and ticks over 50 ms for the whole window.
+
+Building it taught three things that a command builder has to respect:
+- Pipez walks the whole connected network on every neighbour update. Barrels therefore go down before pipes (an extracting side with nothing to extract from is cleared), then each row on its own, then the joins, all in one console batch.
+- An AE2 import bus created from NBT alone came up with only fluids enabled and imported nothing. The plan sets `enabledKeyTypes` the way a player-placed bus has it.
+- `BlockPos` longs in NBT must be the signed values. An unsigned one past 2^63 did not link a single drawer, and the build gave no error.
+
+The template build proves each part before the world is kept (`base.json` beside the template, copied into every run row as `baseBuilt`): every pipe present with its planned connections, destination barrels that received items, every drawer present and linked, the import bus emptying the barrel's fitting stack into a cobblestone drawer, and the entity counts.
+
+Not built yet: C (AE2 storage and export buses at scale need a controller and dense cabling for channels), D (Sophisticated Storage controller), F (Mekanism transporters) and G (Hephaestus forges). `tools/base/console.ts` keeps one modpack server running and takes commands from other shells (`bun tools/base/console.ts "data get block ..."`, `--build --base ...`). Use it to look up a mod block's NBT before adding a part.
+
 ## Not verified
 
 - Twelve expired spark links (listed in the research hand-back).

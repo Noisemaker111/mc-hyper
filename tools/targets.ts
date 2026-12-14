@@ -5,6 +5,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolvePack, packLaunchInfo } from "./lib/pack.ts";
+import type { BaseSpec } from "./base/plan.ts";
 
 export interface Target {
   id: string;
@@ -50,6 +51,9 @@ export interface Scenario {
   entitiesPerGroup: number; // summoned (persistent) on top of whatever the world spawns naturally
   farm?: { pens: number; perPen: number; penSize: number; y: number }; // per base: walled pens on a sky platform, crammed
   gamerules?: Record<string, string | number | boolean>;
+  // a lived-in base (tools/base/plan.ts) built into the template world at the first group's centre, force-loaded, with
+  // scripted player actions while measuring; sizes are knobs (bench.ts --base pipes=4000,drawers=1700,...)
+  base?: BaseSpec;
   groups: { cx: number; cz: number }[];
   radii: number[];
   flyY: number;
@@ -71,6 +75,14 @@ export const SCENARIOS: Record<string, Scenario> = {
   // Track 2's question: do getEntities / push dominate when mobs are crammed? 4 bases x 8 pens (3x3) x 150 animals on a
   // sky platform at y=200, 20 bots drifting slowly above them. maxEntityCramming 0 keeps pens full (a common farm-server setting).
   farm: { id: "farm", bots: 20, entitiesPerGroup: 0, farm: { pens: 8, perPen: 150, penSize: 3, y: 200 }, gamerules: { maxEntityCramming: 0 }, groups: GROUPS, radii: RADII, flyY: 215, speed: 0.1, warmupS: 45, measureS: 90 },
+  // What real ATM10 servers lag from (docs/real-lag.md): a built base. Pipez network (A), Functional Storage drawer wall
+  // behind an AE2 storage bus with an import bus holding an item that fits nowhere (B), mobs and dropped gear (E), with a
+  // pipe placed and broken at the network's far end, an AE2 insert and a bot right-clicking the controller in turn.
+  // 10 bots circle above it; the base is force-loaded, as a chunk loader keeps a real one ticking.
+  "lived-in": {
+    id: "lived-in", bots: 10, entitiesPerGroup: 0, groups: [{ cx: 0, cz: 0 }], radii: [32, 64, 96], flyY: 240, speed: 0.3, warmupS: 60, measureS: 180,
+    base: { y: 200, pipes: 2000, extractors: 150, destinations: 300, drawers: 800, mobs: 800, items: 2500, actions: { everyS: 4, windowS: 3 } },
+  },
 };
 
 /** The summoned mix per group (vanilla ids every version 1.14+ has): passive herds, persistent hostiles, villagers. */

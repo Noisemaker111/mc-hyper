@@ -380,6 +380,17 @@ export class Bot {
     this.markView(performance.now());
   }
 
+  /** Right-click a block face with the main hand (use_item_on / block_place, 1.19+ layout: hand, position, face,
+   * cursor inside the block, inside flag, sequence). Face: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. */
+  private useSeq = 1;
+  useItemOn(x: number, y: number, z: number, face: number) {
+    if (!this.spawned || this.closed) return false;
+    const pos = (BigInt(x & 0x3ffffff) << 38n) | (BigInt(z & 0x3ffffff) << 12n) | BigInt(y & 0xfff);
+    const c = [[0.5, 0, 0.5], [0.5, 1, 0.5], [0.5, 0.5, 0], [0.5, 0.5, 1], [0, 0.5, 0.5], [1, 0.5, 0.5]][face];
+    this.send("block_place", new Writer().varInt(0).i64(BigInt.asIntN(64, pos)).varInt(face).f32(c[0]).f32(c[1]).f32(c[2]).bool(false).varInt(this.useSeq++));
+    return true;
+  }
+
   /** Main-thread round trip: a command-suggestion request is answered from the server tick, in every version. */
   ping() {
     if (!this.spawned || this.closed) return;
