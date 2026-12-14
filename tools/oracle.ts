@@ -245,19 +245,20 @@ const loadMask = (t: Target) => new Set<string>(existsSync(maskFile(t)) ? JSON.p
 // ---------------- main ----------------
 const { values: a, positionals } = parseArgs({
   allowPositionals: true,
-  options: { target: { type: "string", default: "vanilla-1.21.1" }, agent: { type: "string" }, "jvm-arg": { type: "string", multiple: true, default: [] }, name: { type: "string", default: "stock" }, eps: { type: "string", default: "0.03" }, "no-wait": { type: "boolean", default: false } },
+  options: { target: { type: "string", default: "vanilla-1.21.1" }, agent: { type: "string" }, "jvm-arg": { type: "string", multiple: true, default: [] }, name: { type: "string", default: "stock" }, eps: { type: "string", default: "0.03" }, heap: { type: "string" } /* MB: a smaller heap for smoke checks on small runners */, "no-wait": { type: "boolean", default: false } },
 });
 const cmd = positionals[0];
 const usage = "usage: oracle.ts run|compare|prove [--target T]";
+const target = () => { const t = TARGETS[a.target!]; return t && a.heap ? { ...t, heapMb: Number(a.heap) } : t; };
 await main(`oracle-${cmd ?? "usage"}`, () => {
   if (!["run", "compare", "prove"].includes(cmd)) throw new Error(usage);
-  const t = TARGETS[a.target!];
+  const t = target();
   if (!t) throw new Error(`unknown target ${a.target}; targets: ${Object.keys(TARGETS).join(", ")}`);
   if (cmd === "compare") return { files: positionals.slice(1, 3).map((f) => ({ path: f, what: "snapshot", fix: "run oracle.ts run first" })) };
   return { vanilla: [t.mc], jdks: [17, javaForMc(t.mc)], diskGb: 2, memGb: Math.ceil(t.heapMb / 1024) + 2 };
 }, async (r) => {
   run = r;
-  const t = TARGETS[a.target!];
+  const t = target()!;
   const nw = a["no-wait"]!;
   if (cmd === "run") await runOracle(t, a.name!, a.agent, a["jvm-arg"]!, nw);
   else if (cmd === "compare") { const c = compare(positionals[1], positionals[2], loadMask(t)); printCompare("compare", c); return c.same ? 0 : 1; }

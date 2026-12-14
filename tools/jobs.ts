@@ -32,8 +32,8 @@ export const RECIPES: Record<string, Recipe> = {
   },
   // ---- smoke: each tool's smallest real case (CI on a bare container, and before handing a change to a timed job) ----
   "smoke-chunks": { about: "chunks.ts: vanilla 1.21.1, 2x2 new chunks, 1 round", steps: [["tools/chunks.ts", "--server", "vanilla:1.21.1", "--chunks", "2", "--rounds", "1", "--no-wait"]] },
-  "smoke-bench": { about: "bench.ts: vanilla 1.21.1, smoke scenario (1 base, 2 bots, 10 s)", steps: [["tools/bench.ts", "run", "--target", "vanilla-1.21.1", "--scenario", "smoke", "--no-wait"]] },
-  "smoke-oracle": { about: "oracle.ts: one stock vanilla 1.21.1 course run and its snapshot", steps: [["tools/oracle.ts", "run", "--target", "vanilla-1.21.1", "--name", "smoke", "--no-wait"]] },
+  "smoke-bench": { about: "bench.ts: vanilla 1.21.1, smoke scenario (1 base, 2 bots, 10 s)", steps: [["tools/bench.ts", "run", "--target", "vanilla-1.21.1", "--scenario", "smoke", "--heap", "2048", "--no-wait"]] },
+  "smoke-oracle": { about: "oracle.ts: one stock vanilla 1.21.1 course run and its snapshot", steps: [["tools/oracle.ts", "run", "--target", "vanilla-1.21.1", "--name", "smoke", "--heap", "2048", "--no-wait"]] },
   "smoke-netbench": { about: "netbench.ts: 4 players, 20 ticks, every backend", steps: [["tools/netbench.ts", "--label", "smoke", "--no-wait", "--", "--players", "4", "--packets", "10", "--size", "24", "--ticks", "20", "--repeat", "1"]] },
   "smoke-density": { about: "density/run.ts: 2x2 chunks, stock and compiled", steps: [["tools/density/run.ts", "--size", "2", "--repeats", "1", "--warmup", "0", "--no-wait"], ["tools/density/run.ts", "--size", "2", "--repeats", "1", "--warmup", "0", "--compiled", "--no-wait"]] },
   "smoke-join": { about: "bot/join-check.ts: 2 bots join vanilla 1.21.1 and fly 5 s", steps: [["tools/bot/join-check.ts", "--vanilla", "1.21.1", "--bots", "2", "--seconds", "5", "--no-wait"]] },

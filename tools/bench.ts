@@ -34,6 +34,7 @@ const { values: a, positionals } = parseArgs({
   options: {
     target: { type: "string", default: "vanilla-1.21.1" },
     scenario: { type: "string", default: "heavy" },
+    heap: { type: "string" }, // MB, overrides a vanilla target's heap (recorded as meta.heapMb); for smoke checks on small runners, never for baselines
     agent: { type: "string" },
     "jvm-arg": { type: "string", multiple: true, default: [] },
     "a-agent": { type: "string" },
@@ -526,7 +527,7 @@ function needsOf(): Needs {
   if (!known && !spec.startsWith("pack:")) throw new Error(`unknown target ${spec}; targets: ${Object.keys(TARGETS).join(", ")}, or pack:<name or dir>`);
   if (!SCENARIOS[a.scenario!]) throw new Error(`unknown scenario ${a.scenario}; scenarios: ${Object.keys(SCENARIOS).join(", ")}`);
   const n: Needs = { jdks: [17], diskGb: 2, memGb: 6, bins: a.profile ? ["tar"] : [] }; // 17 builds the probe agent
-  if (known) { n.vanilla = [known.mc]; n.jdks!.push(javaForMc(known.mc)); n.memGb = Math.ceil(known.heapMb / 1024) + 2; }
+  if (known) { n.vanilla = [known.mc]; n.jdks!.push(javaForMc(known.mc)); n.memGb = Math.ceil((a.heap ? Number(a.heap) : known.heapMb) / 1024) + 2; }
   else {
     const p = parsePackArg(spec.slice(5));
     if (p.name) n.packs = [p.name];
@@ -540,7 +541,8 @@ await main(`bench-${cmd}`, needsOf, async (r) => {
   run = r;
   const s0 = SCENARIOS[a.scenario!];
   // `report` reads finished runs and needs no target; every other command resolves pack: specs too.
-  const t = cmd === "report" ? TARGETS[a.target!] : await resolveTarget(a.target!, { java: a.java ? Number(a.java) : undefined });
+  const t0 = cmd === "report" ? TARGETS[a.target!] : await resolveTarget(a.target!, { java: a.java ? Number(a.java) : undefined });
+  const t = a.heap && t0 ? { ...t0, heapMb: Number(a.heap) } : t0;
   // named test agents, built on demand: @netswap = Netty's server socket on io_uring (tools/netswap)
   const named = async (v?: string) => (v === "@netswap" ? await netswapAgent() : v);
   a.agent = await named(a.agent);
