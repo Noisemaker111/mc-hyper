@@ -93,9 +93,11 @@ public final class DensityBench {
     int warmup = 3;
     boolean nodes = false;
     String dump = null;
+    boolean compiled = false;
     for (int i = 0; i < args.length; i++) {
       switch (args[i]) {
         case "--nodes" -> nodes = true;
+        case "--compiled" -> compiled = true;
         case "--dump" -> {
           if (i + 1 >= args.length) throw new IllegalArgumentException("--dump needs a file path");
           dump = args[++i];
@@ -158,6 +160,7 @@ public final class DensityBench {
     // Outside every timed section (like the checksum): the dump is the first timed
     // repeat's fill, whose block hash the repeats above already verified.
     if (dump != null) writeDump(dumpPass, Path.of(dump));
+    if (compiled) runCompiled(c, size, repeats, checksum);
   }
 
   /** Writes one little-endian u16 per block position: the index of the block's registry
@@ -196,6 +199,167 @@ public final class DensityBench {
     Files.writeString(namesFile, names.toString());
     System.out.printf("dump=%s entries=%d chunks=%d names=%d sidecar=%s%n", file, entries, pass.length, ids.size(), namesFile);
   }
+
+  /** --compiled: compile finalDensity's point graph (CompiledRouter), prove it bit-identical
+   *  to stock compute() on the checksum grid plus a deterministic random point set, then time
+   *  stock vs compiled compute() interleaved over the same per-chunk corner points NoiseChunk
+   *  evaluates (cell corners: (16/cellWidth + 1)^2 x (height/cellHeight + 1) per chunk).
+   *  The stock doFill median above stays the context number; the ratio here is same-work. */
+  private static void runCompiled(Ctx c, int size, int repeats, String stockChecksum) throws Exception {
+    DensityFunction stockFn = c.randomState.router().finalDensity();
+    long ct0 = System.nanoTime();
+    CompiledRouter.Result r = CompiledRouter.compile(stockFn);
+    long compileMs = (System.nanoTime() - ct0) / 1_000_000;
+    System.out.printf("compiled_stats compile_ms=%d distinct=%d compiled=%d pruned=%d called_through=%d instrs=%d segments=%d temps=%d prunes_range=%d prunes_minmax=%d prunes_clamp=%d%n",
+        compileMs, r.distinctReachable, r.nodesCompiled, r.nodesPruned, r.nodesCalledThrough, r.instructions, r.segments, r.temps,
+        r.prunesRange, r.prunesMinMax, r.prunesClamp);
+    System.out.println("compiled_kinds=" + r.byKind);
+    System.out.println("compiled_called_through_types=" + r.calledThroughTypes);
+    DensityFunction fn = r.fn;
+
+    // Bit-exactness: checksum grid (identical loops to checksum()) ...
+    int cw = c.noiseSettings.getCellWidth();
+    int ch = c.noiseSettings.getCellHeight();
+    long stockDensityHash = 0xcbf29ce484222325L;
+    long compiledDensityHash = 0xcbf29ce484222325L;
+    for (int cx = 0; cx < size; cx++) {
+      for (int cz = 0; cz < size; cz++) {
+        for (int y = c.minY + ch / 2; y < c.minY + c.height; y += ch) {
+          for (int z = cz * 16 + cw / 2; z < (cz + 1) * 16; z += cw) {
+            for (int x = cx * 16 + cw / 2; x < (cx + 1) * 16; x += cw) {
+              var ctx = new DensityFunction.SinglePointContext(x, y, z);
+              double sv = stockFn.compute(ctx);
+              double cv = fn.compute(ctx);
+              if (Double.doubleToLongBits(sv) != Double.doubleToLongBits(cv))
+                throw new AssertionError("compiled mismatch on checksum grid at (" + x + "," + y + "," + z + "): stock=" + sv + " compiled=" + cv);
+              stockDensityHash ^= Double.doubleToLongBits(sv); stockDensityHash *= 0x100000001b3L;
+              compiledDensityHash ^= Double.doubleToLongBits(cv); compiledDensityHash *= 0x100000001b3L;
+            }
+          }
+        }
+      }
+    }
+    String stockDensityPart = stockChecksum.split("/")[1];
+    String compiledDensityPart = String.format("%016x", compiledDensityHash);
+    System.out.printf("compiled_density_hash=%s stock_density_hash=%s match=%s%n",
+        compiledDensityPart, stockDensityPart, compiledDensityPart.equals(stockDensityPart));
+    if (!compiledDensityPart.equals(stockDensityPart))
+      throw new AssertionError("compiled density hash != stock density hash");
+
+    // ... plus a deterministic pseudo-random point set well outside the checksum grid.
+    long rng = 0x9E3779B97F4A7C15L;
+    for (int i = 0; i < 20000; i++) {
+      rng = rng * 6364136223846793005L + 1442695040888963407L;
+      int x = (int) ((rng >>> 33) % 8192) - 4096;
+      rng = rng * 6364136223846793005L + 1442695040888963407L;
+      int y = (int) ((rng >>> 33) % 640) - 128;
+      rng = rng * 6364136223846793005L + 1442695040888963407L;
+      int z = (int) ((rng >>> 33) % 8192) - 4096;
+      var ctx = new DensityFunction.SinglePointContext(x, y, z);
+      double sv = stockFn.compute(ctx);
+      double cv = fn.compute(ctx);
+      if (Double.doubleToLongBits(sv) != Double.doubleToLongBits(cv)) {
+        String where = findMismatch(stockFn, ctx, new java.util.IdentityHashMap<>());
+        throw new AssertionError("compiled mismatch at random point (" + x + "," + y + "," + z + "): stock=" + sv + " compiled=" + cv + " first bad node: " + where);
+      }
+    }
+    System.out.println("compiled_selfcheck=pass (checksum grid + 20000 random points, bit-identical)");
+
+    // Pruning mechanism proof on a synthetic graph whose bounds are provable: yClampedGradient
+    // in [-1,1]; min(grad,-5) is always -5, rangeChoice(grad,2,3,7,9) always takes the
+    // out-of-range side (9), clamp(grad,2,3) always saturates (2). The vanilla graph above
+    // has no provable instances under stock bounds (pruned=0 there is the honest count).
+    {
+      var grad = net.minecraft.world.level.levelgen.DensityFunctions.yClampedGradient(-64, 320, -1.0, 1.0);
+      var synth = net.minecraft.world.level.levelgen.DensityFunctions.add(
+          net.minecraft.world.level.levelgen.DensityFunctions.add(
+              net.minecraft.world.level.levelgen.DensityFunctions.min(grad, net.minecraft.world.level.levelgen.DensityFunctions.constant(-5.0)),
+              net.minecraft.world.level.levelgen.DensityFunctions.rangeChoice(grad, 2.0, 3.0,
+                  net.minecraft.world.level.levelgen.DensityFunctions.constant(7.0), net.minecraft.world.level.levelgen.DensityFunctions.constant(9.0))),
+          grad.clamp(2.0, 3.0));
+      CompiledRouter.Result sr = CompiledRouter.compile(synth);
+      long r2 = 0x123456789L;
+      for (int i = 0; i < 2000; i++) {
+        r2 = r2 * 6364136223846793005L + 1442695040888963407L;
+        int x = (int) ((r2 >>> 33) % 8192) - 4096;
+        r2 = r2 * 6364136223846793005L + 1442695040888963407L;
+        int y = (int) ((r2 >>> 33) % 640) - 128;
+        var ctx = new DensityFunction.SinglePointContext(x, y, x * 3 + y);
+        double sv = synth.compute(ctx), cv = sr.fn.compute(ctx);
+        if (Double.doubleToLongBits(sv) != Double.doubleToLongBits(cv))
+          throw new AssertionError("synthetic prune-test mismatch at (" + x + "," + y + "): stock=" + sv + " compiled=" + cv);
+      }
+      System.out.printf("compiled_prune_test range=%d minmax=%d clamp=%d match=true%n", sr.prunesRange, sr.prunesMinMax, sr.prunesClamp);
+      if (sr.prunesRange < 1 || sr.prunesMinMax < 1 || sr.prunesClamp < 1)
+        throw new AssertionError("synthetic prune test: expected all three prune kinds to fire");
+    }
+
+    // Timing over the chunk corner points, stock and compiled interleaved per repeat.
+    int chunks = size * size;
+    int nx = 16 / cw + 1, ny = c.noiseSettings.height() / ch + 1;
+    int perChunk = nx * nx * ny;
+    int[] px = new int[chunks * perChunk];
+    int[] py = new int[chunks * perChunk];
+    int[] pz = new int[chunks * perChunk];
+    int idx = 0;
+    for (int cx = 0; cx < size; cx++) for (int cz = 0; cz < size; cz++)
+      for (int iy = 0; iy < ny; iy++) for (int iz = 0; iz < nx; iz++) for (int ix = 0; ix < nx; ix++) {
+        px[idx] = cx * 16 + ix * cw; py[idx] = c.minY + iy * ch; pz[idx] = cz * 16 + iz * cw; idx++;
+      }
+    long sink = 0;
+    // one warm-up pass each (untimed; JIT + generated-class verification already ran above)
+    for (int i = 0; i < px.length; i++) sink = sink * 0x100000001b3L ^ Double.doubleToLongBits(fn.compute(new DensityFunction.SinglePointContext(px[i], py[i], pz[i])));
+    for (int i = 0; i < px.length; i++) sink = sink * 0x100000001b3L ^ Double.doubleToLongBits(stockFn.compute(new DensityFunction.SinglePointContext(px[i], py[i], pz[i])));
+    double[] stockNs = new double[repeats], compNs = new double[repeats];
+    for (int rep = 0; rep < repeats; rep++) {
+      long t0 = System.nanoTime();
+      for (int i = 0; i < px.length; i++) sink = sink * 0x100000001b3L ^ Double.doubleToLongBits(stockFn.compute(new DensityFunction.SinglePointContext(px[i], py[i], pz[i])));
+      long sNs = System.nanoTime() - t0;
+      t0 = System.nanoTime();
+      for (int i = 0; i < px.length; i++) sink = sink * 0x100000001b3L ^ Double.doubleToLongBits(fn.compute(new DensityFunction.SinglePointContext(px[i], py[i], pz[i])));
+      long cNs = System.nanoTime() - t0;
+      stockNs[rep] = (double) sNs / chunks;
+      compNs[rep] = (double) cNs / chunks;
+      System.out.printf("compiled_repeat %d: stock_points=%.1f ns/chunk compiled_points=%.1f ns/chunk speedup=%.3fx points_per_chunk=%d sink=%016x loadavg=%s%n",
+          rep + 1, stockNs[rep], compNs[rep], stockNs[rep] / compNs[rep], perChunk, sink, loadavg());
+    }
+    double sMed = median(stockNs), cMed = median(compNs);
+    System.out.printf("compiled_median stock_points=%.1f compiled_points=%.1f speedup=%.3f spread_compiled=[%.1f, %.1f] sink=%016x%n",
+        sMed, cMed, sMed / cMed, min(compNs), max(compNs), sink);
+  }
+
+  /** Diagnostic walk: smallest subtree whose compiled value differs from stock at ctx. */
+  private static String findMismatch(DensityFunction n, DensityFunction.FunctionContext ctx,
+                                       Map<DensityFunction, DensityFunction> compiledCache) {
+    DensityFunction cf = compiledCache.computeIfAbsent(n, k -> CompiledRouter.compile(k).fn);
+    double sv = n.compute(ctx), cv = cf.compute(ctx);
+    String self = n.getClass().getSimpleName() + " kind=" + CompiledRouter.debugKind(n) + " stock=" + sv + " compiled=" + cv;
+    if (Double.doubleToLongBits(sv) == Double.doubleToLongBits(cv)) return null;
+    for (DensityFunction child : CompiledRouter.debugChildren(n)) {
+      String sub = findMismatch(child, ctx, compiledCache);
+      if (sub != null) return self + " -> " + sub;
+    }
+    return self + " (children agree; this node's own emission is wrong) components=" + describe(n);
+  }
+
+  private static String describe(Object n) {
+    if (!n.getClass().isRecord()) return n.getClass().getName();
+    StringBuilder sb = new StringBuilder();
+    for (var rc : n.getClass().getRecordComponents()) {
+      try {
+        var acc = rc.getAccessor(); acc.setAccessible(true);
+        Object v = acc.invoke(n);
+        sb.append(rc.getName()).append('=').append(v == null ? "null" : v.getClass().getSimpleName() + ":" + v).append(' ');
+      } catch (Exception e) { sb.append(rc.getName()).append("=<err> "); }
+    }
+    return sb.toString();
+  }
+
+  private static double median(double[] xs) {
+    double[] s = xs.clone(); Arrays.sort(s); return s[s.length / 2];
+  }
+  private static double min(double[] xs) { double m = xs[0]; for (double v : xs) m = Math.min(m, v); return m; }
+  private static double max(double[] xs) { double m = xs[0]; for (double v : xs) m = Math.max(m, v); return m; }
 
   /** /proc/loadavg's 1/5/15-minute loads, recorded next to every timing line so a busy
    *  box's numbers carry their own caveat. "?" when unreadable (non-Linux). */

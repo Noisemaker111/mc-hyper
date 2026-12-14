@@ -6,6 +6,8 @@ on one pinned core, with a checksum any faster evaluator must match bit for bit:
 ```
 bun tools/density/run.ts            # 1,024 chunks (0..31 x 0..31), seed 12345, 5 timed repeats after 3 warm-ups
 bun tools/density/run.ts --nodes    # density-function node types/counts in the overworld router
+bun tools/density/run.ts --compiled # stock fill, plus the compiled-router evaluator vs stock compute() (below)
+bun tools/density/run.ts --profile  # async-profiler itimer over the run -> .runs/density/profile.collapsed (see PROFILE.md)
 bun tools/density/run.ts --no-wait  # skip the box lease / quiet-box gate (stacks deliberately)
 bun tools/density/run.ts --dump .runs/density/java.dump --compare <other.dump>   # write the fill, then diff it
 ```
@@ -52,3 +54,29 @@ outside the timed section), with `/proc/loadavg` recorded on every timing line, 
 checksum over every filled block state plus
 `finalDensity` sampled on the noise-cell grid. `--nodes` walks the router with a
 `DensityFunction.Visitor` and prints per-field and per-type node counts.
+
+## The compiled evaluator (`--compiled`, Stage 4.2c prototype)
+
+`CompiledRouter.java` reads the graph `NoiseChunk` evaluates for a point (router
+graph with Holders resolved and Markers transparent — their `compute` delegates)
+and emits one ASM-generated class per graph: straight-line segment methods over
+a `double[]` temp array, shared node objects computed once, stock's exact
+operation order throughout (including `dcmpl`/`dcmpg` NaN and signed-zero edges
+in min/max/range-choice, and float-for-float Hermite math in splines). Nodes are
+recognised by record-component shape and then *proved* by probing their own
+`compute` against candidate stock formulas bit-for-bit over a 581-context
+stream (a candidate is accepted only when uniquely viable with discriminating
+contexts, or when all viable candidates provably agree over the children's
+stock bounds); anything unproved — `BlendedNoise`, blends, mod-added types —
+is called through its own `compute`. Range pruning (range-choice sides,
+min/max dominance, clamp saturation) uses outward-rounded bounds
+(`nextDown`/`nextUp` of stock bounds intersected with rule bounds) and fires
+only on a proof; the vanilla graph has no provable instances under stock
+bounds (pruned=0 there), and a synthetic-graph check in the harness proves all
+three prune kinds fire and stay bit-identical where bounds do prove them.
+`--compiled` verifies the evaluator bit-identical to stock `compute` on the
+checksum grid (so the density checksum matches) plus 20,000 pseudo-random
+points, then times stock vs compiled `compute` interleaved over the same
+1,225 cell-corner points per chunk. It does not replace `doFill`'s
+interpolation/cache machinery — see PROFILE.md for what that leaves on the
+table. The generated class is single-threaded (one instance per thread).
