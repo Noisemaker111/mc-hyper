@@ -36,6 +36,8 @@ export function vanillaPin(mc: string): VanillaPin {
 /** The JDK major a Minecraft version runs on: Mojang's javaVersion.majorVersion for it (pinned beside its jar). Loaders
  * and packs on that version use the same JDK, so no tool hardcodes 8/17/21 per loader. */
 export const javaForMc = (mc: string) => vanillaPin(mc).java;
+/** Mojang's content-addressed download for a pinned sha1 (server jar or mappings); preflight checks this same host. */
+export const vanillaUrl = (sha1: string, file: "server.jar" | "server.txt") => `https://piston-data.mojang.com/v1/objects/${sha1}/${file}`;
 
 export function jdkPin(major: number): JdkPin {
   const p = manifest.jdk?.[String(major)];

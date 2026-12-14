@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, createReadStrea
 import { join, dirname } from "node:path";
 import { createHash } from "node:crypto";
 import { ROOT, CACHE, JDKS, findPinnedJdk } from "./machine.ts";
-import { jdkPin, vanillaPin, javaForMc, loaderPin, filePin } from "./manifest.ts";
+import { jdkPin, vanillaPin, javaForMc, loaderPin, filePin, vanillaUrl } from "./manifest.ts";
 import { exec, execSync } from "./proc.ts";
 
 export { ROOT, CACHE, javaForMc };
@@ -81,8 +81,8 @@ export async function vanilla(mc: string) {
   const pin = vanillaPin(mc);
   const dir = join(CACHE, "vanilla", mc);
   const jar = join(dir, "server.jar"), map = join(dir, "server_mappings.txt");
-  await download(`https://piston-data.mojang.com/v1/objects/${pin.server_sha1}/server.jar`, jar, { sha1: pin.server_sha1 });
-  if (pin.mappings_sha1) await download(`https://piston-data.mojang.com/v1/objects/${pin.mappings_sha1}/server.txt`, map, { sha1: pin.mappings_sha1 });
+  await download(vanillaUrl(pin.server_sha1, "server.jar"), jar, { sha1: pin.server_sha1 });
+  if (pin.mappings_sha1) await download(vanillaUrl(pin.mappings_sha1, "server.txt"), map, { sha1: pin.mappings_sha1 });
   return { jar, mappings: pin.mappings_sha1 ? map : undefined, javaMajor: pin.java };
 }
 

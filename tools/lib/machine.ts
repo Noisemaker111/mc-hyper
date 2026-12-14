@@ -6,7 +6,7 @@ import { existsSync, readFileSync, statfsSync, mkdirSync, readdirSync } from "no
 import { availableParallelism, hostname, release, totalmem } from "node:os";
 import { createHash } from "node:crypto";
 import { join, dirname } from "node:path";
-import { BUN_VERSION, NotPinned, jdkPin, vanillaPin, packPin } from "./manifest.ts";
+import { BUN_VERSION, NotPinned, jdkPin, vanillaPin, packPin, vanillaUrl } from "./manifest.ts";
 
 export const ROOT = join(import.meta.dir, "..", "..");
 /** Shared download cache of every worktree (server jars, loaders, worlds, agents). */
@@ -144,7 +144,9 @@ export interface Needs {
   check?: () => string[] | Promise<string[]>; // tool-specific checks, each returned string a problem with its fix
 }
 
-const NET_HOSTS: Record<string, string> = { jdk: "https://api.adoptium.net/", vanilla: "https://piston-meta.mojang.com/", pack: "https://edge.forgecdn.net/" };
+/** The host a download comes from, taken from the very URL fetch.ts downloads (the first Colab run checked
+ * api.adoptium.net and piston-meta while JDKs come from github.com and jars from piston-data). */
+const hostOf = (url: string) => new URL(url).origin + "/";
 
 /** Seconds-long checks before the lease or any download. Throws PreflightError listing every problem with its fix. */
 export async function preflight(tool: string, needs: Needs = {}): Promise<Machine> {
@@ -157,19 +159,19 @@ export async function preflight(tool: string, needs: Needs = {}): Promise<Machin
   const hosts = new Set<string>();
   for (const major of needs.jdks ?? []) {
     try {
-      if (!findPinnedJdk(major)) { bins.add("curl").add("tar"); downloadGb += 0.6; hosts.add(NET_HOSTS.jdk); }
+      if (!findPinnedJdk(major)) { bins.add("curl").add("tar"); downloadGb += 0.6; hosts.add(hostOf(jdkPin(major).url)); }
     } catch (e) { problems.push((e as Error).message); }
   }
   for (const mc of needs.vanilla ?? []) {
     try {
       vanillaPin(mc);
-      if (!existsSync(join(CACHE, "vanilla", mc, "server.jar"))) { downloadGb += 0.1; hosts.add(NET_HOSTS.vanilla); }
+      if (!existsSync(join(CACHE, "vanilla", mc, "server.jar"))) { downloadGb += 0.1; hosts.add(hostOf(vanillaUrl("0", "server.jar"))); }
     } catch (e) { problems.push((e as Error).message); }
   }
   for (const name of needs.packs ?? []) {
     try {
       const p = packPin(name);
-      if (!existsSync(join(PACKS, name, "server"))) { bins.add("curl").add("unzip"); downloadGb += ((p.size ?? 2e9) / 1e9) * 4; hosts.add(new URL(p.url).origin + "/"); }
+      if (!existsSync(join(PACKS, name, "server"))) { bins.add("curl").add("unzip"); downloadGb += ((p.size ?? 2e9) / 1e9) * 4; hosts.add(hostOf(p.url)); }
     } catch (e) { problems.push((e as Error).message); }
   }
   if (needs.cargo) bins.add("cargo").add("cc"); // rustc links through the system C compiler: a bare image has cargo from rustup but no cc
@@ -187,9 +189,15 @@ export async function preflight(tool: string, needs: Needs = {}): Promise<Machin
   if (needs.check) problems.push(...(await needs.check()));
   // network last, and only when something has to be downloaded: one HEAD per host, in parallel
   if (hosts.size && !problems.length) {
+    // a definite failure (no DNS answer, refused, TLS) stops the run; a slow answer is not proof of anything (a cold
+    // Colab VM's first connection), so it is named and the download itself decides
     const res = await Promise.all([...hosts].map(async (h) => {
       try { await fetch(h, { method: "HEAD", signal: AbortSignal.timeout(8000) }); return ""; }
-      catch (e) { return `${h} is unreachable (${(e as Error).message}) and this run has to download from it`; }
+      catch (e) {
+        const err = e as Error;
+        if (err.name === "TimeoutError" || err.name === "AbortError") { process.stderr.write(`[preflight] note: ${h} did not answer a HEAD within 8 s; continuing, the download will tell\n`); return ""; }
+        return `${h} is unreachable (${err.message}) and this run has to download from it`;
+      }
     }));
     problems.push(...res.filter(Boolean));
   }
