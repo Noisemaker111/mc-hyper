@@ -17,7 +17,7 @@ import { RESULTS } from "./lib/machine.ts";
 let run!: Run;
 const log = (m: string) => run.log(m);
 const OUT = join(ROOT, ".runs", "oracle");
-const SNAPS = [1, 5, 20, 60, 120, 200];
+export const SNAPS = [1, 5, 20, 60, 120, 200];
 const Y0 = -60; // first air layer above the course floor (y -61), inside the sealed box courseBuild makes
 
 // ---------------- the course ----------------
@@ -85,7 +85,7 @@ function courseEntities(): string[] {
   return out;
 }
 
-function writeOraclePack(worldDir: string) {
+export function writeOraclePack(worldDir: string) {
   const root = join(worldDir, "datapacks", "mchyper_oracle");
   rmSync(root, { recursive: true, force: true });
   // The game drives the whole run in ticks and reports to the server log (`say`), which the tool waits on:
@@ -108,6 +108,12 @@ function writeOraclePack(worldDir: string) {
   return fns.spawn.length - SNAPS.length - 1; // summon lines only
 }
 
+/** Console commands that freeze the world's randomness around the course, then the one that starts it (the course
+ * reports "mchyper-oracle built" and "mchyper-oracle settled" in the log). Shared with tools/warmstart, which runs the
+ * course on a restored server. */
+export const ORACLE_SETUP = [...["doMobSpawning false", "randomTickSpeed 0", "doDaylightCycle false", "doWeatherCycle false", "doFireTick false", "doPatrolSpawning false", "doTraderSpawning false", "doInsomnia false", "doWardenSpawning false"].map((g) => `gamerule ${g}`), "forceload add -16 -16 63 63"];
+export const ORACLE_GO = "function mchyper:go";
+
 // ---------------- one oracle run ----------------
 async function runOracle(t: Target, name: string, agent: string | undefined, jvmArgs: string[], noWait: boolean) {
   const prep = await prepareServer(t);
@@ -123,9 +129,8 @@ async function runOracle(t: Target, name: string, agent: string | undefined, jvm
   });
   try {
     const rc = s.rcon!;
-    for (const g of ["doMobSpawning false", "randomTickSpeed 0", "doDaylightCycle false", "doWeatherCycle false", "doFireTick false", "doPatrolSpawning false", "doTraderSpawning false", "doInsomnia false", "doWardenSpawning false"]) await rc.cmd(`gamerule ${g}`);
-    log(`${id}: ${await rc.cmd("forceload add -16 -16 63 63")}`);
-    await rc.cmd("function mchyper:go");
+    for (const c of ORACLE_SETUP) log(`${id}: ${await rc.cmd(c)}`);
+    await rc.cmd(ORACLE_GO);
     log(await s.waitLog(/mchyper-oracle built/, 120_000));
     log(await s.waitLog(/mchyper-oracle settled/, 180_000));
     await rc.cmd("save-all flush");
@@ -143,7 +148,7 @@ async function runOracle(t: Target, name: string, agent: string | undefined, jvm
   return join(dir, "snap.json");
 }
 
-function snapshot(dir: string): any {
+export function snapshot(dir: string): any {
   const storage: any = readNbtFile(join(dir, "world", "data", "command_storage_mchyper.dat"));
   const contents = storage.data?.contents?.["mchyper:snap"] ?? storage.data?.contents?.snap ?? Object.values(storage.data?.contents ?? {})[0];
   const entities: Record<string, Record<string, any>> = {};
@@ -195,8 +200,8 @@ function flatten(o: any, prefix = "", out: Record<string, any> = {}) {
 const kindOf = (e: any) => (e?.Tags as string[] | undefined)?.find((x) => x.startsWith("k_"))?.slice(2) ?? "?";
 
 /** Compares two snapshots; tags in `mask` (entities stock itself does not reproduce) are skipped. */
-export function compare(aFile: string, bFile: string, mask: Set<string> = new Set()) {
-  const A = JSON.parse(readFileSync(aFile, "utf8")), B = JSON.parse(readFileSync(bFile, "utf8"));
+export function compare(aFile: string | any, bFile: string | any, mask: Set<string> = new Set()) {
+  const A = typeof aFile === "string" ? JSON.parse(readFileSync(aFile, "utf8")) : aFile, B = typeof bFile === "string" ? JSON.parse(readFileSync(bFile, "utf8")) : bFile;
   const diffs: { where: string; field: string; a: any; b: any }[] = [];
   const differingTags = new Set<string>(), comparedTags = new Set<string>(), kindsDiffering = new Map<string, number>();
   let maxPosDelta = 0, entitiesDiffering = 0, compared = 0;
@@ -243,48 +248,51 @@ const maskFile = (t: Target) => join(ROOT, "results", `oracle-mask-${t.id}.json`
 const loadMask = (t: Target) => new Set<string>(existsSync(maskFile(t)) ? JSON.parse(readFileSync(maskFile(t), "utf8")).masked : []);
 
 // ---------------- main ----------------
-const { values: a, positionals } = parseArgs({
-  allowPositionals: true,
-  options: { target: { type: "string", default: "vanilla-1.21.1" }, agent: { type: "string" }, "jvm-arg": { type: "string", multiple: true, default: [] }, name: { type: "string", default: "stock" }, eps: { type: "string", default: "0.03" }, heap: { type: "string" } /* MB: a smaller heap for smoke checks on small runners */, "no-wait": { type: "boolean", default: false } },
-});
-const cmd = positionals[0];
-const usage = "usage: oracle.ts run|compare|prove [--target T]";
-const target = () => { const t = TARGETS[a.target!]; return t && a.heap ? { ...t, heapMb: Number(a.heap) } : t; };
-await main(`oracle-${cmd ?? "usage"}`, () => {
-  if (!["run", "compare", "prove"].includes(cmd)) throw new Error(usage);
-  const t = target();
-  if (!t) throw new Error(`unknown target ${a.target}; targets: ${Object.keys(TARGETS).join(", ")}`);
-  if (cmd === "compare") return { files: positionals.slice(1, 3).map((f) => ({ path: f, what: "snapshot", fix: "run oracle.ts run first" })) };
-  return { vanilla: [t.mc], jdks: [17, javaForMc(t.mc)], diskGb: 2, memGb: Math.ceil(t.heapMb / 1024) + 2 };
-}, async (r) => {
-  run = r;
-  const t = target()!;
-  const nw = a["no-wait"]!;
-  if (cmd === "run") await runOracle(t, a.name!, a.agent, a["jvm-arg"]!, nw);
-  else if (cmd === "compare") { const c = compare(positionals[1], positionals[2], loadMask(t)); printCompare("compare", c); return c.same ? 0 : 1; }
-  else if (cmd === "prove") {
-    // 1) learn which entities stock itself does not reproduce (stock-1 vs stock-2), 2) check that mask on a held-out
-    // third stock run, 3) the injected collision bug must still show on what remains.
-    const inject = await agentJar("inject", "mchyper.inject.Inject", [await asmJar()]);
-    const s1 = await runOracle(t, "stock-1", undefined, [], nw);
-    const s2 = await runOracle(t, "stock-2", undefined, [], nw);
-    const s3 = await runOracle(t, "stock-3", undefined, [], nw);
-    const bug = await runOracle(t, `bug-eps${a.eps}`, `${inject}=eps=${a.eps}`, [], nw);
-    const learn = compare(s1, s2);
-    const mask = new Set(learn.differingTags);
-    const held1 = compare(s1, s3, mask), held2 = compare(s2, s3, mask), caught = compare(s1, bug, mask), caughtRaw = compare(s1, bug);
-    printCompare("stock-1 vs stock-2 (learn noise)", learn);
-    printCompare("stock-1 vs stock-3 (held out, masked)", held1);
-    printCompare("stock-2 vs stock-3 (held out, masked)", held2);
-    printCompare(`stock-1 vs bug eps=${a.eps} (masked)`, caught);
-    const verdict = held1.same && held2.same && !caught.same ? "PROVEN" : "NOT PROVEN";
-    console.log(`oracle ${verdict}: ${caught.entitiesCompared} deterministic entities + ${caught.blocksCompared} blocks; held-out stock ${held1.same && held2.same ? "passes" : "FAILS"}, injected bug ${caught.same ? "MISSED" : `caught (${caught.entitiesDiffering} entities)`}`);
-    const day = new Date().toISOString().slice(0, 10);
-    writeFileSync(maskFile(t), JSON.stringify({ target: t.id, learnedFrom: [learn.a.id, learn.b.id], masked: [...mask].sort(), kinds: learn.kindsDiffering }, null, 1) + "\n");
-    const file = join(RESULTS, `oracle-proof-${t.id}-${day}-eps${a.eps}.jsonl`);
-    const strip = (c: any) => ({ ...c, differingTags: c.differingTags.length });
-    writeFileSync(file, [{ type: "oracle-proof", target: t.id, verdict, eps: Number(a.eps), snapshotsTicks: SNAPS }, { type: "learn", ...strip(learn) }, { type: "held-out-1", ...strip(held1) }, { type: "held-out-2", ...strip(held2) }, { type: "bug-masked", ...strip(caught) }, { type: "bug-unmasked", ...strip(caughtRaw) }].map((x) => JSON.stringify(x)).join("\n") + "\n");
-    log(`wrote ${file}`);
-    return verdict === "PROVEN" ? 0 : 1;
-  }
-});
+// Only when run as a tool: tools/warmstart imports the course and the comparison.
+if (import.meta.main) {
+  const { values: a, positionals } = parseArgs({
+    allowPositionals: true,
+    options: { target: { type: "string", default: "vanilla-1.21.1" }, agent: { type: "string" }, "jvm-arg": { type: "string", multiple: true, default: [] }, name: { type: "string", default: "stock" }, eps: { type: "string", default: "0.03" }, heap: { type: "string" } /* MB: a smaller heap for smoke checks on small runners */, "no-wait": { type: "boolean", default: false } },
+  });
+  const cmd = positionals[0];
+  const usage = "usage: oracle.ts run|compare|prove [--target T]";
+  const target = () => { const t = TARGETS[a.target!]; return t && a.heap ? { ...t, heapMb: Number(a.heap) } : t; };
+  await main(`oracle-${cmd ?? "usage"}`, () => {
+    if (!["run", "compare", "prove"].includes(cmd)) throw new Error(usage);
+    const t = target();
+    if (!t) throw new Error(`unknown target ${a.target}; targets: ${Object.keys(TARGETS).join(", ")}`);
+    if (cmd === "compare") return { files: positionals.slice(1, 3).map((f) => ({ path: f, what: "snapshot", fix: "run oracle.ts run first" })) };
+    return { vanilla: [t.mc], jdks: [17, javaForMc(t.mc)], diskGb: 2, memGb: Math.ceil(t.heapMb / 1024) + 2 };
+  }, async (r) => {
+    run = r;
+    const t = target()!;
+    const nw = a["no-wait"]!;
+    if (cmd === "run") await runOracle(t, a.name!, a.agent, a["jvm-arg"]!, nw);
+    else if (cmd === "compare") { const c = compare(positionals[1], positionals[2], loadMask(t)); printCompare("compare", c); return c.same ? 0 : 1; }
+    else if (cmd === "prove") {
+      // 1) learn which entities stock itself does not reproduce (stock-1 vs stock-2), 2) check that mask on a held-out
+      // third stock run, 3) the injected collision bug must still show on what remains.
+      const inject = await agentJar("inject", "mchyper.inject.Inject", [await asmJar()]);
+      const s1 = await runOracle(t, "stock-1", undefined, [], nw);
+      const s2 = await runOracle(t, "stock-2", undefined, [], nw);
+      const s3 = await runOracle(t, "stock-3", undefined, [], nw);
+      const bug = await runOracle(t, `bug-eps${a.eps}`, `${inject}=eps=${a.eps}`, [], nw);
+      const learn = compare(s1, s2);
+      const mask = new Set(learn.differingTags);
+      const held1 = compare(s1, s3, mask), held2 = compare(s2, s3, mask), caught = compare(s1, bug, mask), caughtRaw = compare(s1, bug);
+      printCompare("stock-1 vs stock-2 (learn noise)", learn);
+      printCompare("stock-1 vs stock-3 (held out, masked)", held1);
+      printCompare("stock-2 vs stock-3 (held out, masked)", held2);
+      printCompare(`stock-1 vs bug eps=${a.eps} (masked)`, caught);
+      const verdict = held1.same && held2.same && !caught.same ? "PROVEN" : "NOT PROVEN";
+      console.log(`oracle ${verdict}: ${caught.entitiesCompared} deterministic entities + ${caught.blocksCompared} blocks; held-out stock ${held1.same && held2.same ? "passes" : "FAILS"}, injected bug ${caught.same ? "MISSED" : `caught (${caught.entitiesDiffering} entities)`}`);
+      const day = new Date().toISOString().slice(0, 10);
+      writeFileSync(maskFile(t), JSON.stringify({ target: t.id, learnedFrom: [learn.a.id, learn.b.id], masked: [...mask].sort(), kinds: learn.kindsDiffering }, null, 1) + "\n");
+      const file = join(RESULTS, `oracle-proof-${t.id}-${day}-eps${a.eps}.jsonl`);
+      const strip = (c: any) => ({ ...c, differingTags: c.differingTags.length });
+      writeFileSync(file, [{ type: "oracle-proof", target: t.id, verdict, eps: Number(a.eps), snapshotsTicks: SNAPS }, { type: "learn", ...strip(learn) }, { type: "held-out-1", ...strip(held1) }, { type: "held-out-2", ...strip(held2) }, { type: "bug-masked", ...strip(caught) }, { type: "bug-unmasked", ...strip(caughtRaw) }].map((x) => JSON.stringify(x)).join("\n") + "\n");
+      log(`wrote ${file}`);
+      return verdict === "PROVEN" ? 0 : 1;
+    }
+  });
+}

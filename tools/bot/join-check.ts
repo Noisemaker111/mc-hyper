@@ -3,7 +3,8 @@
 // chunks per bot and stop everything. Exit 0 only when every bot joined, none was kicked, and every bot got chunks.
 //   bun tools/bot/join-check.ts --pack atm10-8.7 --bots 20         (a pinned pack name, or an installed server folder)
 //   bun tools/bot/join-check.ts --vanilla 1.21.1 --bots 1
-//   bun tools/bot/join-check.ts --attach 127.0.0.1:26000 --bots 20   (bots only, against a server already up; implies NeoForge discovery)
+//   bun tools/bot/join-check.ts --attach 127.0.0.1:26000 --bots 20   (bots only, against a server already up; implies NeoForge discovery,
+//                                                                     unless --vanilla <mc> says it is a vanilla server)
 import { parseArgs } from "node:util";
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -43,7 +44,7 @@ const N = Number(a.bots), SECONDS = Number(a.seconds);
 let pack: string | undefined; // the installed server folder, once resolved
 const attach = a.attach ? a.attach.split(":") : undefined;
 let version = a.version ?? (a.vanilla ?? "1.21.1"); // a pack overrides this from its loader args file below
-let neoforge = !!attach;
+let neoforge = !!attach && !a.vanilla; // --attach is a NeoForge server unless --vanilla names it
 let packLoader: string | undefined;
 
 let server: Server | undefined;

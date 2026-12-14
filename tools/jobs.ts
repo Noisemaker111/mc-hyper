@@ -44,6 +44,24 @@ export const RECIPES: Record<string, Recipe> = {
     ],
     quiet: true,
   },
+  warmstart: {
+    about: "ATM10 8.7 warm start (docs/warmstart.md): checkpoint after a warm pass, then cold boot vs restore interleaved for 3 rounds (time to a joined client, RSS, first 1,024 new chunks), then parity (oracle course against the checkpoint's own reference, 20 bots on a restore and a cold boot). Needs docker with privileged containers",
+    steps: [
+      ["tools/warmstart/warmstart.ts", "checkpoint", "--server", "pack:atm10-8.7", "--name", "atm10", "--oracle"],
+      ["tools/warmstart/warmstart.ts", "measure", "--name", "atm10", "--rounds", "3"],
+      ["tools/warmstart/warmstart.ts", "parity", "--name", "atm10"],
+    ],
+    quiet: true,
+  },
+  // not smoke-*: CI's bare container cannot start privileged containers; run it where docker can
+  "check-warmstart": {
+    about: "warmstart: vanilla 1.21.1 checkpoint (8x8 warm chunks, oracle course), one cold vs restore round on 4x4 chunks, the restore-refusal tests",
+    steps: [
+      ["tools/warmstart/warmstart.ts", "checkpoint", "--server", "vanilla:1.21.1", "--name", "v1211", "--warm-chunks", "8", "--oracle", "--no-wait"],
+      ["tools/warmstart/warmstart.ts", "measure", "--name", "v1211", "--rounds", "1", "--chunks", "4", "--no-wait"],
+      ["test", "tools/warmstart"],
+    ],
+  },
   // ---- smoke: each tool's smallest real case (CI on a bare container, and before handing a change to a timed job) ----
   "smoke-chunks": { about: "chunks.ts: vanilla 1.21.1, 2x2 new chunks, 1 round", steps: [["tools/chunks.ts", "--server", "vanilla:1.21.1", "--chunks", "2", "--rounds", "1", "--no-wait"]] },
   "smoke-bench": { about: "bench.ts: vanilla 1.21.1, smoke scenario (1 base, 2 bots, 10 s)", steps: [["tools/bench.ts", "run", "--target", "vanilla-1.21.1", "--scenario", "smoke", "--heap", "2048", "--no-wait"]] },
