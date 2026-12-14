@@ -16,8 +16,16 @@
 // by half a cell). Any faster evaluator must reproduce both parts bit for bit.
 //
 // --nodes prints the router's density-function node types and counts instead of timing.
+// --dump <file> additionally writes the first timed repeat's noise fill to <file>: one
+// little-endian u16 per block position (index of the block's registry name into the
+// name table at <file>.names.txt, one name per line, line N = index N), in checksum
+// traversal order (chunks x-major then z, sections bottom-to-top, then y, z, x).
+// Block-state properties are not encoded; the comparable unit is the block name.
+// See README.md for the full format and tools/density/compare.ts for the diff step.
 package mchyper.density;
 
+import java.io.BufferedOutputStream;
+import java.io.OutputStream;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
@@ -34,6 +42,7 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.Registry;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.resources.ResourceKey;
@@ -83,9 +92,14 @@ public final class DensityBench {
     int repeats = 5;
     int warmup = 3;
     boolean nodes = false;
+    String dump = null;
     for (int i = 0; i < args.length; i++) {
       switch (args[i]) {
         case "--nodes" -> nodes = true;
+        case "--dump" -> {
+          if (i + 1 >= args.length) throw new IllegalArgumentException("--dump needs a file path");
+          dump = args[++i];
+        }
         case "--seed" -> seed = Long.parseLong(args[++i]);
         case "--size" -> size = Integer.parseInt(args[++i]);
         case "--repeats" -> repeats = Integer.parseInt(args[++i]);
@@ -94,6 +108,7 @@ public final class DensityBench {
       }
     }
     if (size < 1 || repeats < 1 || warmup < 0) throw new IllegalArgumentException("bad size/repeats/warmup");
+    if (nodes && dump != null) throw new IllegalArgumentException("--dump and --nodes are mutually exclusive");
 
     Ctx c = bootstrap(seed);
     if (nodes) {
@@ -118,11 +133,13 @@ public final class DensityBench {
     double[] nsPerChunk = new double[repeats];
     String checksum = null;
     String blockChecksum = null;
+    ChunkAccess[] dumpPass = null;
     for (int r = 0; r < repeats; r++) {
       ChunkAccess[] pass = new ChunkAccess[chunks];
       long t0 = System.nanoTime();
       fillInto(c, size, pass);
       long ns = System.nanoTime() - t0;
+      if (r == 0) dumpPass = pass;
       nsPerChunk[r] = (double) ns / chunks;
       String sum = checksum(c, pass, size, r == 0);
       String blocks = sum.split("/")[0];
@@ -138,6 +155,46 @@ public final class DensityBench {
         median, sorted[0], sorted[sorted.length - 1], sorted[0], sorted[sorted.length - 1], loadavg());
     System.out.printf("repeats_ns_per_chunk=%s%n", joinDoubles(nsPerChunk));
     System.out.println("checksum=" + checksum);
+    // Outside every timed section (like the checksum): the dump is the first timed
+    // repeat's fill, whose block hash the repeats above already verified.
+    if (dump != null) writeDump(dumpPass, Path.of(dump));
+  }
+
+  /** Writes one little-endian u16 per block position: the index of the block's registry
+   *  name in <file>.names.txt (one name per line, line N = index N, assigned in order of
+   *  first appearance). Traversal is the checksum's: the pass array (chunks x-major then
+   *  z), sections in getSections() order, then y, z, x. */
+  private static void writeDump(ChunkAccess[] pass, Path file) throws Exception {
+    if (file.getParent() != null) Files.createDirectories(file.getParent());
+    Map<String, Integer> ids = new java.util.LinkedHashMap<>();
+    long entries = 0;
+    try (OutputStream out = new BufferedOutputStream(Files.newOutputStream(file), 1 << 20)) {
+      for (ChunkAccess chunk : pass) {
+        for (LevelChunkSection section : chunk.getSections()) {
+          for (int y = 0; y < 16; y++) {
+            for (int z = 0; z < 16; z++) {
+              for (int x = 0; x < 16; x++) {
+                String name = BuiltInRegistries.BLOCK.getKey(section.getBlockState(x, y, z).getBlock()).toString();
+                Integer id = ids.get(name);
+                if (id == null) {
+                  if (ids.size() > 0xffff) throw new IllegalStateException("more than 65536 distinct block names in fill");
+                  id = ids.size();
+                  ids.put(name, id);
+                }
+                out.write(id & 0xff);
+                out.write((id >>> 8) & 0xff);
+                entries++;
+              }
+            }
+          }
+        }
+      }
+    }
+    Path namesFile = file.resolveSibling(file.getFileName() + ".names.txt");
+    StringBuilder names = new StringBuilder();
+    for (String name : ids.keySet()) names.append(name).append('\n');
+    Files.writeString(namesFile, names.toString());
+    System.out.printf("dump=%s entries=%d chunks=%d names=%d sidecar=%s%n", file, entries, pass.length, ids.size(), namesFile);
   }
 
   /** /proc/loadavg's 1/5/15-minute loads, recorded next to every timing line so a busy
