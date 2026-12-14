@@ -4,6 +4,11 @@
 //
 //   bun tools/density/run.ts [--nodes] [--seed 12345] [--size 32] [--repeats 5] [--warmup 3] [--no-wait]
 //   bun tools/density/run.ts --nodes        list the router's density-function node types/counts
+//   bun tools/density/run.ts --dump <file> [--compare <other.dump>]
+//                                           write the noise fill as u16 block-name indices
+//                                           (+ <file>.names.txt sidecar; see README.md) and,
+//                                           with --compare, diff it against another dump in
+//                                           that format (tools/density/compare.ts)
 //   bun tools/density/run.ts --jar <server-...-srg.jar> [--libs <libraries dir>]
 //
 // Vanilla (Mojang-named -srg jar + libraries/) resolution, in order: --jar /
@@ -30,6 +35,8 @@ const { values: a, positionals } = parseArgs({
     repeats: { type: "string", default: "5" },
     warmup: { type: "string", default: "3" },
     heap: { type: "string", default: "4G" },
+    dump: { type: "string" },
+    compare: { type: "string" },
     jar: { type: "string" },
     libs: { type: "string" },
     "no-wait": { type: "boolean", default: false },
@@ -37,6 +44,10 @@ const { values: a, positionals } = parseArgs({
   allowPositionals: true,
 });
 if (positionals.length) throw new Error(`unknown args: ${positionals.join(" ")}`);
+if (a.compare && !a.dump) throw new Error("--compare needs --dump (the Java fill to diff against)");
+// The JVM runs with cwd=.runs/density (below), so absolutize against the caller's cwd.
+const dumpPath = a.dump ? resolve(a.dump) : undefined;
+const comparePath = a.compare ? resolve(a.compare) : undefined;
 
 const home = (p: string) => resolve(p.replace(/^~(?=\/)/, process.env.HOME!));
 // ensureJdk (fetches Temurin when ~/.mmt/jdks lacks it) landed in fetch.ts after this
@@ -193,6 +204,7 @@ try {
     "-cp", `${classes}:${cp}`, "mchyper.density.DensityBench",
     "--seed", a.seed!, "--size", a.size!, "--repeats", a.repeats!, "--warmup", a.warmup!,
     ...(a.nodes ? ["--nodes"] : []),
+    ...(dumpPath ? ["--dump", dumpPath] : []),
   ];
   log(a.nodes ? "listing router nodes" : `timing on core ${core}${taskset ? "" : " (no taskset on this box)"}`);
   const cmd = taskset ? [taskset, "-c", core, java, ...benchArgs] : [java, ...benchArgs];
@@ -201,6 +213,13 @@ try {
   const proc = Bun.spawn(cmd, { cwd: workdir, stdout: "inherit", stderr: "inherit" });
   const code = await proc.exited;
   if (code !== 0) throw new Error(`DensityBench exited ${code}`);
+  if (dumpPath && comparePath) {
+    const cmp = Bun.spawn([process.execPath, join(ROOT, "tools", "density", "compare.ts"), dumpPath, comparePath, "--size", a.size!], {
+      stdout: "inherit", stderr: "inherit",
+    });
+    const cmpCode = await cmp.exited;
+    if (cmpCode !== 0) process.exitCode = cmpCode; // 1 = mismatches found, 2 = compare failed
+  }
 } finally {
   releaseBox();
 }
