@@ -76,7 +76,7 @@ public final class CompiledRouter {
    *  undecidable when every probe lands on one side, so candidates must match at all of
    *  these contexts, including deterministic pseudo-random ones across the whole height
    *  range. Wrong candidates exit on their first mismatching context. */
-  private static final DensityFunction.SinglePointContext[] ALL_PROBES;
+  static final DensityFunction.SinglePointContext[] ALL_PROBES;
   static {
     DensityFunction.SinglePointContext[] wide = new DensityFunction.SinglePointContext[PROBES.length + 64];
     System.arraycopy(PROBES, 0, wide, 0, PROBES.length);
@@ -129,15 +129,16 @@ public final class CompiledRouter {
 
   // ---------------------------------------------------------------- classification
 
-  private enum Kind {
+  enum Kind {
     UNKNOWN, CONST, ALIAS, NOISE, SHIFT, SHIFTED, YCLAMP, AP2, RANGE_CHOICE,
     CLAMP, MULARG, ADDARG, MAPPED, WEIRD, BLEND, SPLINE, CALLTHROUGH
   }
 
-  private enum Sub { NONE, SHIFT_ALL, SHIFT_A, SHIFT_B, ADD, MUL, MIN, MAX,
+  enum Sub { NONE, SHIFT_ALL, SHIFT_A, SHIFT_B, ADD, MUL, MIN, MAX,
       ABS, SQUARE, CUBE, HALF_NEG, QUARTER_NEG, SQUEEZE }
 
-  private static final class Plan {
+  static final class Plan {
+    Object markerType;   // non-null: the (Enum type, wrapped) marker shape; this is its enum constant
     Kind kind = Kind.UNKNOWN;
     Sub sub = Sub.NONE;
     DensityFunction[] children = new DensityFunction[0];
@@ -177,9 +178,12 @@ public final class CompiledRouter {
   private static float evalMultipoint(SplineData sd, DensityFunction.FunctionContext ctx, double[] t) {
     float f = (float) t[sd.coordSlot];
     float[] locs = sd.locations;
-    int idx = -1;
-    for (int i = 0; i < locs.length; i++) { if (locs[i] <= f) idx = i; else break; }
-    int last = locs.length - 1;
+    int lo = 0, n = locs.length;
+    while (n > 0) {               // Mth.binarySearch(0, length, i -> f < locs[i]), NaN included
+      int half = n / 2, mid = lo + half;
+      if (f < locs[mid]) n = half; else { lo = mid + 1; n -= half + 1; }
+    }
+    int idx = lo - 1, last = locs.length - 1;
     if (idx < 0) return linearExtend(f, locs[0], evalSplineValue(sd.values[0], ctx, t), sd.derivatives[0]);
     if (idx == last) return linearExtend(f, locs[last], evalSplineValue(sd.values[last], ctx, t), sd.derivatives[last]);
     float x0 = locs[idx], x1 = locs[idx + 1];
@@ -209,30 +213,48 @@ public final class CompiledRouter {
     return cs.apply(new net.minecraft.world.level.levelgen.DensityFunctions.Spline.Point(ctx));
   }
 
-  /** Extract a SplineData tree by shape (record component names/types); null if the shape
+  /** Extract a SplineData tree by shape (record component types); null if the shape
    *  is not a multipoint/constant spline tree over DensityFunction coordinates. */
   private static SplineData extractSpline(Object spline, IdentityHashMap<DensityFunction, Boolean> coordSet,
                                           List<DensityFunction> coordList, List<SplineData> allData) {
     Class<?> cls = spline.getClass();
     if (!cls.isRecord()) return null;
     RecordComponent[] comps = cls.getRecordComponents();
-    Map<String, RecordComponent> byName = new LinkedHashMap<>();
-    for (RecordComponent rc : comps) byName.put(rc.getName(), rc);
     // constant leaf: one float component
     if (comps.length == 1 && comps[0].getType() == float.class) {
       SplineData sd = new SplineData();
       sd.constant = ((Number) compVal(spline, comps[0])).floatValue();
       return sd;
     }
-    if (!(byName.containsKey("coordinate") && byName.containsKey("locations")
-        && byName.containsKey("values") && byName.containsKey("derivatives"))) return null;
-    Object coordObj = compVal(spline, byName.get("coordinate"));
-    DensityFunction coordFn = extractCoordinate(coordObj);
+    // Multipoint, by component types (never names): one coordinate object, one List of
+    // nested splines, two float[] (locations and derivatives), any number of plain floats
+    // (bounds). Which float[] is which: locations are strictly ascending (the binary search
+    // needs it); when both are, declaration order. A wrong reading cannot survive, because
+    // the caller accepts the extraction only if it reproduces the spline's own apply bit
+    // for bit at every probe.
+    RecordComponent coordC = null, listC = null, arrA = null, arrB = null;
+    for (RecordComponent rc : comps) {
+      Class<?> t = rc.getType();
+      if (t == float.class) continue;
+      if (t == float[].class) {
+        if (arrA == null) arrA = rc; else if (arrB == null) arrB = rc; else return null;
+      } else if (List.class.isAssignableFrom(t)) {
+        if (listC != null) return null;
+        listC = rc;
+      } else {
+        if (coordC != null) return null;
+        coordC = rc;
+      }
+    }
+    if (coordC == null || listC == null || arrA == null || arrB == null) return null;
+    DensityFunction coordFn = extractCoordinate(compVal(spline, coordC));
     if (coordFn == null) return null;
-    float[] locs = (float[]) compVal(spline, byName.get("locations"));
-    float[] ders = (float[]) compVal(spline, byName.get("derivatives"));
-    @SuppressWarnings("unchecked") List<Object> vals = (List<Object>) compVal(spline, byName.get("values"));
-    if (locs == null || ders == null || vals == null || vals.size() != locs.length) return null;
+    float[] a = (float[]) compVal(spline, arrA), b = (float[]) compVal(spline, arrB);
+    @SuppressWarnings("unchecked") List<Object> vals = (List<Object>) compVal(spline, listC);
+    if (a == null || b == null || vals == null || vals.isEmpty() || vals.size() != a.length || b.length != a.length) return null;
+    boolean swap = strictlyAscending(b) && !strictlyAscending(a);
+    float[] locs = swap ? b : a, ders = swap ? a : b;
+    if (!strictlyAscending(locs)) return null;
     SplineData sd = new SplineData();
     sd.locations = locs; sd.derivatives = ders; sd.coordFn = coordFn;
     sd.values = new Object[vals.size()];
@@ -246,6 +268,11 @@ public final class CompiledRouter {
     return sd;
   }
 
+  private static boolean strictlyAscending(float[] xs) {
+    for (int i = 1; i < xs.length; i++) if (!(xs[i - 1] < xs[i])) return false;
+    return true;
+  }
+
   private static DensityFunction extractCoordinate(Object coordObj) {
     if (coordObj == null || !coordObj.getClass().isRecord()) return null;
     RecordComponent[] comps = coordObj.getClass().getRecordComponents();
@@ -254,7 +281,7 @@ public final class CompiledRouter {
     return held instanceof DensityFunction df ? df : null;
   }
 
-  private static Class<?> noiseHolderClass;
+  static Class<?> noiseHolderClass;
   private static Class<?> cubicSplineClass;
 
   private static void initClasses(ClassLoader cl) {
@@ -265,7 +292,7 @@ public final class CompiledRouter {
     } catch (ReflectiveOperationException e) { throw new RuntimeException(e); }
   }
 
-  private static Object compVal(Object node, RecordComponent rc) {
+  static Object compVal(Object node, RecordComponent rc) {
     try {
       Method acc = rc.getAccessor();
       acc.setAccessible(true); // several node records are package-private classes
@@ -275,7 +302,7 @@ public final class CompiledRouter {
 
   private static double num(Object o) { return ((Number) o).doubleValue(); }
 
-  private static boolean bitsEq(double a, double b) {
+  static boolean bitsEq(double a, double b) {
     return Double.doubleToLongBits(a) == Double.doubleToLongBits(b);
   }
 
@@ -329,7 +356,7 @@ public final class CompiledRouter {
     };
   }
 
-  private static Plan classify(DensityFunction node) {
+  static Plan classify(DensityFunction node) {
     Plan p = new Plan();
     p.self = node;
     Class<?> cls = node.getClass();
@@ -352,7 +379,10 @@ public final class CompiledRouter {
     }
     // Marker shape: (Enum type, DensityFunction wrapped), computing as wrapped.
     if (comps.length == 2 && types[0].isEnum() && DensityFunction.class.isAssignableFrom(types[1])) {
-      p.kind = Kind.ALIAS; p.children = new DensityFunction[]{(DensityFunction) vals[1]};
+      DensityFunction in = (DensityFunction) vals[1];
+      for (DensityFunction.SinglePointContext pc : ALL_PROBES)
+        if (!bitsEq(stock(node, pc), stock(in, pc))) { p.kind = Kind.CALLTHROUGH; return p; }
+      p.kind = Kind.ALIAS; p.children = new DensityFunction[]{in}; p.markerType = vals[0];
       return p;
     }
     // Constant shape: one double component, min==max==value, context-free.
