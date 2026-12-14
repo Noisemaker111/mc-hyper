@@ -12,11 +12,11 @@ Living state for the Lead and anyone picking the project up. Last updated 2026-1
 - Server agent (branch `hyper-v1`, PR #1): loads fail-closed on Forge 1.12.2, Fabric 1.21, Forge 1.20.1 + 31 mods and vanilla 1.21.1; entity-tracking patch measured 318 → 100 ms/tick at Super-Heavy with 0 shadow mismatches and oracle SAME; compression (libdeflate ≥ 2 KiB) on. Not yet run on NeoForge or ATM10.
 - Client side (branch `client-v1`, PR #2): GPU benches on the 3070; separate from the server plan below.
 
-## In flight (2026-12-14, Lead now runs from the mc-hyper worktree; old scratch-folder logs stay where they were)
+## In flight (2026-12-14 evening, Lead runs on the dev-box from /srv/t3/.t3/worktrees/mc-hyper/hyper-v1)
 
-- Timed: census-limits (quiet Xeon VM; step 1 recorded in docs/limits.md, steps 2-3 Load profile and Load stock vs generational ZGC running). density-fill done: compiled fill 1.15-1.21x on the fill, identical blocks (PERF.md).
-- Dev-box workers (briefs in /srv/t3/.handoffs/mc-hyper/2026-12-14-*): agent-atm10 (3.1), parallel-census (5.0), ram-census (6.0), warm-start (7.0), compiled-aquifer (4.2d, the aquifer is 38% of what the compiled fill leaves).
-- Next, sized by the Load profile: early-exit world queries and an entity grid, then fixed-point sleep.
+- New direction (Jon, 12/14): the server map (docs/server-map.md). Mods are scanned and fixed ahead of time by universal finders and fix families, proven per jar, and loaded as data. No analysis at server start. M1 workers on the dev-box (briefs in /srv/t3/.handoffs/mc-hyper/2026-12-14-*): server-map-scan (F1-F4 finders over ATM10's 468 jars), lived-in-base (docs/real-lag.md A-G in bench.ts), track-with-mixins (G1: tracking on in ATM10 with mod hooks kept).
+- Blocked on a quiet machine: the dev-box has no route to one (`compute --need quiet` exit 69: boat, colab and gcloud CLIs not installed here; the full-access link to Jon's PC is unreachable). Waiting: atm10-ticks (the per-tick bar chart), agent-ab, density-fill (compiled aquifer timing), census-limits steps 2-3.
+- Stopped 12/14 on Jon's word and not relaunched: parallel-census (5.0), ram-census (6.0), warm-start (7.0). Merged: agent-atm10 (3.1), compiled-aquifer (4.2d, untimed).
 
 ## Plan
 
