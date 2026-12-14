@@ -12,81 +12,20 @@
 // agent still checks the post-mixin bytecode of every method it takes over at class load.
 import { readdirSync, readFileSync } from "node:fs";
 import { join, basename } from "node:path";
-import { inflateRawSync } from "node:zlib";
-
-type Entry = { name: string; read: () => Buffer };
-
-/** Central-directory zip reader: stored and deflated entries, which is what jars use. */
-function zipEntries(buf: Buffer): Entry[] {
-  let eocd = -1;
-  for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) {
-    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
-  }
-  if (eocd < 0) throw new Error("no end-of-central-directory record");
-  const count = buf.readUInt16LE(eocd + 10);
-  let p = buf.readUInt32LE(eocd + 16);
-  const out: Entry[] = [];
-  for (let n = 0; n < count; n++) {
-    if (buf.readUInt32LE(p) !== 0x02014b50) throw new Error("bad central directory entry");
-    const method = buf.readUInt16LE(p + 10);
-    const size = buf.readUInt32LE(p + 20);
-    const nameLen = buf.readUInt16LE(p + 28);
-    const extraLen = buf.readUInt16LE(p + 30);
-    const commentLen = buf.readUInt16LE(p + 32);
-    const local = buf.readUInt32LE(p + 42);
-    const name = buf.toString("utf8", p + 46, p + 46 + nameLen);
-    out.push({
-      name,
-      read: () => {
-        const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
-        const data = buf.subarray(start, start + size);
-        if (method === 0) return Buffer.from(data);
-        if (method === 8) return inflateRawSync(data);
-        throw new Error(`zip method ${method} in ${name}`);
-      },
-    });
-    p += 46 + nameLen + extraLen + commentLen;
-  }
-  return out;
-}
+import { zipEntries, parseClass, type Entry } from "./lib/jar.ts";
 
 /** Vanilla classes named in a class file's annotations (the @Mixin value and targets). */
 function mixinTargets(b: Buffer): string[] {
-  const cp: (string | null)[] = [null];
-  let i = 10;
-  const n = b.readUInt16BE(8);
-  for (let k = 1; k < n; k++) {
-    const t = b[i];
-    if (t === 1) { const l = b.readUInt16BE(i + 1); cp.push(b.toString("utf8", i + 3, i + 3 + l)); i += 3 + l; }
-    else if (t === 5 || t === 6) { cp.push(null, null); i += 9; k++; }
-    else if (t === 7 || t === 8 || t === 16 || t === 19 || t === 20) { cp.push(null); i += 3; }
-    else if (t === 3 || t === 4 || t === 9 || t === 10 || t === 11 || t === 12 || t === 17 || t === 18) { cp.push(null); i += 5; }
-    else if (t === 15) { cp.push(null); i += 4; }
-    else return [];
-  }
-  i += 6;
-  i += 2 + 2 * b.readUInt16BE(i); // interfaces
-  for (let s = 0; s < 2; s++) { // fields, then methods
-    const c = b.readUInt16BE(i); i += 2;
-    for (let m = 0; m < c; m++) {
-      i += 6;
-      const a = b.readUInt16BE(i); i += 2;
-      for (let x = 0; x < a; x++) i += 6 + b.readUInt32BE(i + 2);
-    }
-  }
+  const cf = parseClass(b, { code: false });
   const out = new Set<string>();
-  const attrs = b.readUInt16BE(i); i += 2;
-  for (let x = 0; x < attrs; x++) {
-    const name = cp[b.readUInt16BE(i)];
-    const len = b.readUInt32BE(i + 2);
-    const body = b.subarray(i + 6, i + 6 + len);
-    i += 6 + len;
+  for (const { name, body } of cf.attrs) {
     if (name !== "RuntimeInvisibleAnnotations" && name !== "RuntimeVisibleAnnotations") continue;
     // Class literals (tag 'c') and string targets (tag 's') anywhere in the annotations.
     for (let j = 0; j + 2 < body.length; j++) {
       if (body[j] !== 0x63 && body[j] !== 0x73) continue;
-      const s = cp[body.readUInt16BE(j + 1)];
-      if (typeof s !== "string") continue;
+      const k = body.readUInt16BE(j + 1);
+      if (k <= 0 || k >= cf.cp.tags.length || cf.cp.tags[k] !== 1) continue;
+      const s = cf.cp.utf8(k);
       if (s.startsWith("Lnet/minecraft/") && s.endsWith(";")) out.add(s.slice(1, -1));
       else if (s.startsWith("net.minecraft.") || s.startsWith("net/minecraft/")) out.add(s.replaceAll(".", "/"));
     }
