@@ -1,4 +1,5 @@
-// Small stats helpers for bench results: percentiles, mean, spread, and cgroup / box CPU counters.
+// Small stats helpers for bench results: percentiles, mean, spread, box CPU counters (a child's own CPU and memory come
+// from tools/lib/run.ts Child, which reads its cgroup or, without one, its process tree).
 import { readFileSync, existsSync } from "node:fs";
 
 export function pct(sorted: number[], p: number) {
@@ -16,18 +17,6 @@ export function stdev(a: number[]) {
   const m = mean(a);
   if (m === null || a.length < 2) return 0;
   return Math.sqrt(a.reduce((x, y) => x + (y - m) ** 2, 0) / (a.length - 1));
-}
-
-/** cgroup v2 CPU usage in microseconds for a systemd --user unit (scope). */
-export function cgroupCpuUs(cgPath: string): number {
-  const f = `/sys/fs/cgroup${cgPath}/cpu.stat`;
-  if (!existsSync(f)) return NaN;
-  const m = readFileSync(f, "utf8").match(/usage_usec (\d+)/);
-  return m ? Number(m[1]) : NaN;
-}
-export function cgroupMemBytes(cgPath: string): number {
-  const f = `/sys/fs/cgroup${cgPath}/memory.current`;
-  return existsSync(f) ? Number(readFileSync(f, "utf8")) : NaN;
 }
 
 /** Whole-box busy and total jiffies from /proc/stat, for the box's own load during a run. */

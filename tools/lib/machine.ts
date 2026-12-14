@@ -1,0 +1,173 @@
+// The machine layer: what this machine is (worked out once, in milliseconds) and a preflight every tool runs before the
+// box lease and before any download. Preflight collects every problem it finds and fails with all of them at once,
+// each with its fix, so a fresh VM, a bare container or a worker's worktree fails in seconds naming the cause instead of
+// an hour in (STATE.md Stage 0, root cause 1: each tool used to discover the machine on its own, mid-run).
+import { existsSync, readFileSync, statfsSync, mkdirSync, readdirSync } from "node:fs";
+import { availableParallelism, hostname, release, totalmem } from "node:os";
+import { createHash } from "node:crypto";
+import { join, dirname } from "node:path";
+import { BUN_VERSION, NotPinned, jdkPin, vanillaPin, packPin } from "./manifest.ts";
+
+export const ROOT = join(import.meta.dir, "..", "..");
+/** Shared download cache of every worktree (server jars, loaders, worlds, agents). */
+export const CACHE = process.env.MCHYPER_CACHE ?? join(process.env.HOME ?? "/tmp", ".mmt", "mc-hyper");
+/** JDKs live where mmt keeps them (~/Projects/modding-accelerator), so both tools share one download. */
+export const JDKS = join(process.env.HOME ?? "/tmp", ".mmt", "jdks");
+/** Installed modpack servers (`pack:<name>`). */
+export const PACKS = join(process.env.HOME ?? "/tmp", ".mmt", "packs");
+/** Where result rows go: results/ in the checkout, or MCHYPER_RESULTS (CI and smoke runs keep theirs out of git). */
+export const RESULTS = process.env.MCHYPER_RESULTS ?? join(ROOT, "results");
+
+export interface Machine {
+  id: string; // hostname + a short hash of /etc/machine-id: two VMs with the same hostname stay apart
+  host: string;
+  cpu: string;
+  cores: number;
+  memGb: number;
+  kernel: string;
+  systemd: boolean; // a systemd user session: servers run in capped `systemd-run --user --scope` units
+  container: boolean;
+  bun: string;
+  job: string | null; // MCHYPER_JOB (tools/job.ts) or compute's COMPUTE_JOB_ID: rows of one job compare with each other only
+  place: string | null; // compute's COMPUTE_PLACE
+  load1: number;
+}
+
+const read = (f: string) => { try { return readFileSync(f, "utf8"); } catch { return ""; } };
+
+let cached: Machine | undefined;
+export function machine(): Machine {
+  if (cached) return { ...cached, load1: loadavg() };
+  const mid = read("/etc/machine-id").trim();
+  const cpu = read("/proc/cpuinfo").match(/^model name\s*:\s*(.+)$/m)?.[1]?.trim() ?? "unknown";
+  // a container's memory limit is its cgroup's memory.max, not the host's MemTotal
+  const cgMax = Number(read(`/sys/fs/cgroup${ownCgroup()}/memory.max`).trim());
+  const mem = Number.isFinite(cgMax) && cgMax > 0 ? Math.min(cgMax, totalmem()) : totalmem();
+  cached = {
+    id: `${hostname()}-${createHash("sha1").update(mid || hostname()).digest("hex").slice(0, 8)}`,
+    host: hostname(), cpu, cores: availableParallelism(), memGb: +(mem / 2 ** 30).toFixed(1), kernel: release(),
+    systemd: hasUserSystemd(), container: existsSync("/.dockerenv") || existsSync("/run/.containerenv") || /docker|containerd|kubepods/.test(read("/proc/1/cgroup")),
+    bun: Bun.version, job: process.env.MCHYPER_JOB ?? process.env.COMPUTE_JOB_ID ?? null, place: process.env.COMPUTE_PLACE ?? null,
+    load1: loadavg(),
+  };
+  return cached;
+}
+
+export const loadavg = () => Number(read("/proc/loadavg").split(" ")[0]) || 0;
+export const ownCgroup = () => read("/proc/self/cgroup").match(/^0::(.*)$/m)?.[1]?.trim() ?? "";
+
+function hasUserSystemd(): boolean {
+  if (process.env.MCHYPER_NO_SYSTEMD) return false; // lets the dev-box rehearse the VM/container path
+  if (!Bun.which("systemd-run") || !Bun.which("systemctl")) return false;
+  try { return Bun.spawnSync(["systemctl", "--user", "show-environment"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0; } catch { return false; }
+}
+
+export const describeMachine = (m: Machine) =>
+  `${m.id}: ${m.cores}x ${m.cpu}, ${m.memGb} GB, ${m.systemd ? "systemd scopes" : m.container ? "container, process groups" : "process groups"}, load ${m.load1}, bun ${m.bun}${m.job ? `, job ${m.job}` : ""}`;
+
+/** Free GB on the filesystem holding `path` (its nearest existing parent). */
+export function freeGb(path: string): number {
+  let p = path;
+  while (!existsSync(p) && dirname(p) !== p) p = dirname(p);
+  const s = statfsSync(p);
+  return (s.bavail * s.bsize) / 1e9;
+}
+
+/** The release name of a JDK directory (`jdk-21.0.13.1+2`, `jdk8u514-b01`), from its `release` file. */
+export function jdkReleaseOf(dir: string): string | undefined {
+  const rel = read(join(dir, "release"));
+  const rt = rel.match(/^JAVA_RUNTIME_VERSION="([^"]+)"/m)?.[1];
+  if (rt) return `jdk-${rt.replace(/-LTS$/, "")}`;
+  const full = rel.match(/^FULL_VERSION="1\.8\.0_(\d+)-(b\d+)"/m);
+  return full ? `jdk8u${full[1]}-${full[2]}` : undefined;
+}
+
+/** The java binary of the pinned JDK release for `major` if this machine has it (mmt's layout, flat or nested). */
+export function findPinnedJdk(major: number): string | undefined {
+  const want = jdkPin(major).release;
+  if (!existsSync(JDKS)) return undefined;
+  for (const d of readdirSync(JDKS)) {
+    const dir = join(JDKS, d);
+    for (const home of [dir, ...(existsSync(dir) ? (() => { try { return readdirSync(dir).map((x) => join(dir, x)); } catch { return []; } })() : [])])
+      if (jdkReleaseOf(home) === want && existsSync(join(home, "bin", "java"))) return join(home, "bin", "java");
+  }
+  return undefined;
+}
+
+export class PreflightError extends Error {
+  constructor(public tool: string, public problems: string[]) {
+    super(`${tool} cannot run on this machine:\n${problems.map((p) => `  - ${p}`).join("\n")}`);
+  }
+}
+
+/** What a tool needs before it may start. Everything is checked without downloading anything. */
+export interface Needs {
+  bins?: string[]; // executables on PATH
+  diskGb?: number; // free space for run folders (.runs) and downloads (the cache), beyond the downloads counted below
+  memGb?: number; // RAM the run needs (a server's MemoryMax)
+  jdks?: number[]; // JDK majors: present at the pinned release, or downloadable (curl + tar, ~0.2 GB each)
+  vanilla?: string[]; // Minecraft versions whose jars it fetches (must be pinned)
+  packs?: string[]; // `pack:` names (pinned) it installs when missing
+  files?: { path: string; what: string; fix: string }[]; // inputs that must already exist
+  cargo?: boolean; // builds Rust
+  check?: () => string[] | Promise<string[]>; // tool-specific checks, each returned string a problem with its fix
+}
+
+const NET_HOSTS: Record<string, string> = { jdk: "https://api.adoptium.net/", vanilla: "https://piston-meta.mojang.com/", pack: "https://edge.forgecdn.net/" };
+
+/** Seconds-long checks before the lease or any download. Throws PreflightError listing every problem with its fix. */
+export async function preflight(tool: string, needs: Needs = {}): Promise<Machine> {
+  const m = machine();
+  const problems: string[] = [];
+  if (Bun.version !== BUN_VERSION)
+    problems.push(`bun ${Bun.version} runs this, tools/manifest.toml pins ${BUN_VERSION}: curl -fsSL https://bun.sh/install | bash -s bun-v${BUN_VERSION}`);
+  const bins = new Set(needs.bins ?? []);
+  let downloadGb = 0;
+  const hosts = new Set<string>();
+  for (const major of needs.jdks ?? []) {
+    try {
+      if (!findPinnedJdk(major)) { bins.add("curl").add("tar"); downloadGb += 0.6; hosts.add(NET_HOSTS.jdk); }
+    } catch (e) { problems.push((e as Error).message); }
+  }
+  for (const mc of needs.vanilla ?? []) {
+    try {
+      vanillaPin(mc);
+      if (!existsSync(join(CACHE, "vanilla", mc, "server.jar"))) { downloadGb += 0.1; hosts.add(NET_HOSTS.vanilla); }
+    } catch (e) { problems.push((e as Error).message); }
+  }
+  for (const name of needs.packs ?? []) {
+    try {
+      const p = packPin(name);
+      if (!existsSync(join(PACKS, name, "server"))) { bins.add("curl").add("unzip"); downloadGb += ((p.size ?? 2e9) / 1e9) * 4; hosts.add(new URL(p.url).origin + "/"); }
+    } catch (e) { problems.push((e as Error).message); }
+  }
+  if (needs.cargo) bins.add("cargo");
+  for (const b of bins) if (!Bun.which(b)) problems.push(`\`${b}\` is not on PATH${INSTALL_HINT[b] ? `: ${INSTALL_HINT[b]}` : ""}`);
+  for (const f of needs.files ?? []) if (!existsSync(f.path)) problems.push(`${f.what} not found at ${f.path}: ${f.fix}`);
+  const wantGb = (needs.diskGb ?? 1) + downloadGb;
+  for (const [what, dir] of [["run folders", join(ROOT, ".runs")], ["the download cache", CACHE]] as const) {
+    const free = freeGb(dir);
+    if (free < wantGb) problems.push(`${free.toFixed(1)} GB free for ${what} (${dir}), this run needs ~${wantGb.toFixed(1)} GB: delete kept run folders (.runs/) or old caches`);
+  }
+  if (needs.memGb && m.memGb < needs.memGb) problems.push(`${m.memGb} GB RAM here, this run needs ${needs.memGb} GB: run it with compute --need quiet,cpu:${Math.ceil(needs.memGb)}g`);
+  try { mkdirSync(join(ROOT, ".runs"), { recursive: true }); mkdirSync(CACHE, { recursive: true }); }
+  catch (e) { problems.push(`cannot create ${join(ROOT, ".runs")} or ${CACHE}: ${(e as Error).message}`); }
+  if (needs.check) problems.push(...(await needs.check()));
+  // network last, and only when something has to be downloaded: one HEAD per host, in parallel
+  if (hosts.size && !problems.length) {
+    const res = await Promise.all([...hosts].map(async (h) => {
+      try { await fetch(h, { method: "HEAD", signal: AbortSignal.timeout(8000) }); return ""; }
+      catch (e) { return `${h} is unreachable (${(e as Error).message}) and this run has to download from it`; }
+    }));
+    problems.push(...res.filter(Boolean));
+  }
+  if (problems.length) throw new PreflightError(tool, problems);
+  return m;
+}
+
+const INSTALL_HINT: Record<string, string> = {
+  curl: "apt-get install -y curl ca-certificates", tar: "apt-get install -y tar", unzip: "apt-get install -y unzip",
+  git: "apt-get install -y git", jq: "apt-get install -y jq", bash: "apt-get install -y bash", cargo: "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal",
+};
+
+export { NotPinned };

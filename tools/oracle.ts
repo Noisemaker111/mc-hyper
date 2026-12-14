@@ -7,14 +7,15 @@
 import { parseArgs } from "node:util";
 import { mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync } from "node:fs";
 import { join, basename } from "node:path";
-import { $ } from "bun";
 import { TARGETS, type Target } from "./targets.ts";
-import { ROOT, agentJar, asmJar } from "./lib/fetch.ts";
-import { runCleanups } from "./lib/server.ts";
-import { prepareServer, startServer, waitForQuietBox, releaseBox } from "./lib/launch.ts";
+import { ROOT, agentJar, asmJar, javaForMc } from "./lib/fetch.ts";
+import { prepareServer, startServer } from "./lib/launch.ts";
 import { readNbtFile, readRegion, sectionBlocks } from "./lib/nbt.ts";
+import { main, type Run } from "./lib/run.ts";
+import { RESULTS } from "./lib/machine.ts";
 
-const log = (m: string) => console.error(`[oracle ${new Date().toLocaleTimeString("en-US", { hour12: false })}] ${m}`);
+let run!: Run;
+const log = (m: string) => run.log(m);
 const OUT = join(ROOT, ".runs", "oracle");
 const SNAPS = [1, 5, 20, 60, 120, 200];
 const Y0 = -60; // first air layer above the course floor (y -61), inside the sealed box courseBuild makes
@@ -110,12 +111,12 @@ function writeOraclePack(worldDir: string) {
 // ---------------- one oracle run ----------------
 async function runOracle(t: Target, name: string, agent: string | undefined, jvmArgs: string[], noWait: boolean) {
   const prep = await prepareServer(t);
-  await waitForQuietBox(log, noWait);
+  await run.lease({ wait: !noWait });
   const id = `${new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-")}-${t.id}-${name}`;
   const dir = join(OUT, id);
   mkdirSync(join(dir, "world", "datapacks"), { recursive: true });
   const nEnt = writeOraclePack(join(dir, "world"));
-  const s = await startServer({
+  const s = await startServer(run, {
     id: `oracle-${id}`, t, prep, dir, probeOut: join(dir, "probe.jsonl"), cpus: 4,
     extraJvm: [...(agent ? [`-javaagent:${agent}`] : []), ...jvmArgs],
     properties: { "level-type": "minecraft:flat", "generate-structures": false, "spawn-monsters": false, "spawn-animals": false, "spawn-npcs": false, "view-distance": 4, "simulation-distance": 4, "region-file-compression": "deflate" },
@@ -130,7 +131,6 @@ async function runOracle(t: Target, name: string, agent: string | undefined, jvm
     await rc.cmd("save-all flush");
   } finally {
     await s.stop();
-    releaseBox();
   }
   const storage = join(dir, "world", "data", "command_storage_mchyper.dat");
   if (!existsSync(storage)) throw new Error(`no snapshot storage in ${dir}; see ${join(dir, "console.log")}`);
@@ -239,7 +239,7 @@ function printCompare(label: string, c: ReturnType<typeof compare>) {
   }
 }
 
-const maskFile = (t: Target) => join(ROOT, "results", `oracle-mask-${t.id}.json`);
+const maskFile = (t: Target) => join(ROOT, "results", `oracle-mask-${t.id}.json`); // committed input, read from the checkout
 const loadMask = (t: Target) => new Set<string>(existsSync(maskFile(t)) ? JSON.parse(readFileSync(maskFile(t), "utf8")).masked : []);
 
 // ---------------- main ----------------
@@ -248,11 +248,19 @@ const { values: a, positionals } = parseArgs({
   options: { target: { type: "string", default: "vanilla-1.21.1" }, agent: { type: "string" }, "jvm-arg": { type: "string", multiple: true, default: [] }, name: { type: "string", default: "stock" }, eps: { type: "string", default: "0.03" }, "no-wait": { type: "boolean", default: false } },
 });
 const cmd = positionals[0];
-try {
+const usage = "usage: oracle.ts run|compare|prove [--target T]";
+await main(`oracle-${cmd ?? "usage"}`, () => {
+  if (!["run", "compare", "prove"].includes(cmd)) throw new Error(usage);
+  const t = TARGETS[a.target!];
+  if (!t) throw new Error(`unknown target ${a.target}; targets: ${Object.keys(TARGETS).join(", ")}`);
+  if (cmd === "compare") return { files: positionals.slice(1, 3).map((f) => ({ path: f, what: "snapshot", fix: "run oracle.ts run first" })) };
+  return { vanilla: [t.mc], jdks: [17, javaForMc(t.mc)], diskGb: 2, memGb: Math.ceil(t.heapMb / 1024) + 2 };
+}, async (r) => {
+  run = r;
   const t = TARGETS[a.target!];
   const nw = a["no-wait"]!;
   if (cmd === "run") await runOracle(t, a.name!, a.agent, a["jvm-arg"]!, nw);
-  else if (cmd === "compare") { const c = compare(positionals[1], positionals[2], loadMask(t)); printCompare("compare", c); process.exitCode = c.same ? 0 : 1; }
+  else if (cmd === "compare") { const c = compare(positionals[1], positionals[2], loadMask(t)); printCompare("compare", c); return c.same ? 0 : 1; }
   else if (cmd === "prove") {
     // 1) learn which entities stock itself does not reproduce (stock-1 vs stock-2), 2) check that mask on a held-out
     // third stock run, 3) the injected collision bug must still show on what remains.
@@ -272,16 +280,10 @@ try {
     console.log(`oracle ${verdict}: ${caught.entitiesCompared} deterministic entities + ${caught.blocksCompared} blocks; held-out stock ${held1.same && held2.same ? "passes" : "FAILS"}, injected bug ${caught.same ? "MISSED" : `caught (${caught.entitiesDiffering} entities)`}`);
     const day = new Date().toISOString().slice(0, 10);
     writeFileSync(maskFile(t), JSON.stringify({ target: t.id, learnedFrom: [learn.a.id, learn.b.id], masked: [...mask].sort(), kinds: learn.kindsDiffering }, null, 1) + "\n");
-    const file = join(ROOT, "results", `oracle-proof-${t.id}-${day}-eps${a.eps}.jsonl`);
+    const file = join(RESULTS, `oracle-proof-${t.id}-${day}-eps${a.eps}.jsonl`);
     const strip = (c: any) => ({ ...c, differingTags: c.differingTags.length });
     writeFileSync(file, [{ type: "oracle-proof", target: t.id, verdict, eps: Number(a.eps), snapshotsTicks: SNAPS }, { type: "learn", ...strip(learn) }, { type: "held-out-1", ...strip(held1) }, { type: "held-out-2", ...strip(held2) }, { type: "bug-masked", ...strip(caught) }, { type: "bug-unmasked", ...strip(caughtRaw) }].map((x) => JSON.stringify(x)).join("\n") + "\n");
     log(`wrote ${file}`);
-    process.exitCode = verdict === "PROVEN" ? 0 : 1;
-  } else throw new Error("usage: oracle.ts run|compare|prove");
-} catch (e: any) {
-  console.error(`oracle failed: ${e.stack ?? e}`);
-  process.exitCode = 1;
-} finally {
-  await runCleanups();
-  process.exit(); // leftover timers and log pumps must not keep a finished or failed run alive
-}
+    return verdict === "PROVEN" ? 0 : 1;
+  }
+});

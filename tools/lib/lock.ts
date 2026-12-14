@@ -1,13 +1,14 @@
-// Cross-process locks for the shared box (Track 1's request in docs/requests.md): one exclusive "box" lease held by
-// bench/oracle/netbench from the quiet-box gate until their scopes stop, and per-port reservations so two tools never
-// pick the same port pair even when one stacks with --no-wait. A lock is a file created with O_EXCL holding the owner's
-// pid; a file whose pid is dead is stale and taken over. Waiting watches the lock directory for the file to go away.
+// Cross-process locks for the shared box: one exclusive "box" lease (one measured run at a time, see run.lease()) and
+// per-port reservations so two tools never pick the same port pair even when one stacks with --no-wait. A lock is a
+// file created with O_EXCL holding the owner's pid; a file whose pid is dead is stale and taken over. Waiting watches the
+// lock directory for the file to go away. Every lock this process holds is released on exit, whatever the exit path.
 import { openSync, writeSync, closeSync, readFileSync, unlinkSync, mkdirSync, watch } from "node:fs";
 import { join, dirname } from "node:path";
-import { CACHE } from "./fetch.ts";
-import { onCleanup } from "./server.ts";
+import { CACHE } from "./machine.ts";
 
 const LOCKS = join(CACHE, "locks");
+const held = new Set<string>();
+process.on("exit", () => releaseAllLocks());
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e?.code === "EPERM"; } };
 
@@ -19,11 +20,13 @@ function tryTake(path: string, note: string): boolean {
       const fd = openSync(path, "wx");
       writeSync(fd, `${process.pid} ${note}\n`);
       closeSync(fd);
+      held.add(path);
       return true;
     } catch (e: any) {
       if (e?.code !== "EEXIST") throw e;
-      const pid = Number(readFileSync(path, "utf8").split(" ")[0]);
-      if (pid === process.pid) return true;
+      let pid = 0;
+      try { pid = Number(readFileSync(path, "utf8").split(" ")[0]); } catch { continue; }
+      if (pid === process.pid) { held.add(path); return true; }
       if (pid && alive(pid)) return false;
       try { unlinkSync(path); } catch {} // stale: owner died without releasing
     }
@@ -32,8 +35,11 @@ function tryTake(path: string, note: string): boolean {
 }
 
 function release(path: string) {
+  held.delete(path);
   try { if (Number(readFileSync(path, "utf8").split(" ")[0]) === process.pid) unlinkSync(path); } catch {}
 }
+
+export function releaseAllLocks() { for (const p of [...held]) release(p); }
 
 /** Resolves when something changes in the lock directory, or after `recheckMs` so a holder that died is noticed. */
 function changed(recheckMs: number) {
@@ -43,28 +49,20 @@ function changed(recheckMs: number) {
   });
 }
 
-let boxHeld: (() => void) | null = null;
-
-/** Exclusive lease on the box for one measured run. Re-entrant within a process; released by releaseBox() or on exit. */
-export async function acquireBox(log: (m: string) => void, note: string) {
-  if (boxHeld) return;
+/** Exclusive lease on the box for one measured run. Re-entrant within a process; released by releaseAllLocks() (run
+ * end) or process exit. `check` throws to abandon the wait (Ctrl-C). */
+export async function acquireBox(log: (m: string) => void, note: string, check: () => void = () => {}) {
   const path = join(LOCKS, "box.lock");
+  if (held.has(path)) return;
   for (let i = 0; !tryTake(path, note); i++) {
-    if (i === 0) log(`waiting for the box lease held by: ${readFileSync(path, "utf8").trim()}`);
+    check();
+    if (i === 0) { let who = "?"; try { who = readFileSync(path, "utf8").trim(); } catch {} log(`waiting for the box lease held by: ${who}`); }
     await changed(5000);
   }
-  const remove = onCleanup(async () => release(path));
-  boxHeld = () => { release(path); remove(); };
 }
 
-export function releaseBox() { boxHeld?.(); boxHeld = null; }
+export function releaseBox() { release(join(LOCKS, "box.lock")); }
 
-/** Reserves a port pair (game port p and RCON p+1) for this process until releasePort(p). */
-export function reservePort(p: number): boolean {
-  const path = join(LOCKS, `port-${p}.lock`);
-  if (!tryTake(path, "port")) return false;
-  onCleanup(async () => release(path));
-  return true;
-}
-
+/** Reserves a port pair (game port p and RCON p+1) for this process until releasePort(p) or exit. */
+export function reservePort(p: number): boolean { return tryTake(join(LOCKS, `port-${p}.lock`), "port"); }
 export function releasePort(p: number) { release(join(LOCKS, `port-${p}.lock`)); }

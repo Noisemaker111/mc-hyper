@@ -1,82 +1,32 @@
-// Starts a real Minecraft server inside a systemd --user cgroup scope, talks to it over RCON, and always stops it
-// (stop command, then SIGTERM to the scope, then SIGKILL) — on success, on error, and on Ctrl-C via the cleanup registry.
-import { connect } from "node:net";
-import { existsSync, mkdirSync, symlinkSync, readFileSync, readdirSync } from "node:fs";
+// A real Minecraft (or Calcite) server as a child of the run (tools/lib/run.ts): started with its console on stdin and
+// RCON, ready on "Done (", stopped by the run's one stop sequence (console `stop` -> wait while it works -> TERM -> KILL)
+// on every path. Start-up fails the moment the process exits (with its exit code, OOM kills and last log lines) or stops
+// making progress, never after a guessed 15- or 40-minute timeout.
+import { connect, createServer } from "node:net";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { $ } from "bun";
 import { reservePort, releasePort } from "./lock.ts";
+import { RunFailure, type Child, type Run } from "./run.ts";
 
-const cleanups = new Set<() => Promise<void>>();
-let exiting = false;
-export function onCleanup(fn: () => Promise<void>) { cleanups.add(fn); return () => cleanups.delete(fn); }
-export async function runCleanups() { for (const fn of [...cleanups].reverse()) { try { await fn(); } catch (e) { console.error("cleanup:", e); } cleanups.delete(fn); } }
-for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
-  process.on(sig, async () => {
-    if (exiting) return;
-    exiting = true;
-    console.error(`\n${sig}: stopping everything this run started`);
-    await runCleanups();
-    process.exit(130);
-  });
-
-/** Ports this track owns (25565-25799); refuses any port a process already listens on. */
-/** A free (game, RCON) port pair. Range: MCHYPER_PORTS=lo-hi if set (each track has its own: Track 3 25600–25799,
- * Track 4 26000–26599), else 25600–25799. */
+/** A free (game, RCON) port pair: nothing listens on either (a bind test, no `ss` needed) and no live tool reserved it.
+ * Range: MCHYPER_PORTS=lo-hi if set, else 25600-25799. */
 export async function freePort(
   from = Number(process.env.MCHYPER_PORTS?.split("-")[0] ?? 25600),
   to = Number(process.env.MCHYPER_PORTS?.split("-")[1] ?? 25799),
 ): Promise<number> {
   if (!(from > 1024 && to >= from + 1)) throw new Error(`bad MCHYPER_PORTS ${process.env.MCHYPER_PORTS}; want lo-hi`);
-  const used = new Set((await $`ss -Hltn`.text()).split("\n").map((l) => Number(l.trim().split(/\s+/)[3]?.split(":").pop())));
-  // a pair is free if nothing listens on it now and no live bench/oracle process has reserved it (it may not be bound yet)
-  for (let p = from; p <= to; p += 2) if (!used.has(p) && !used.has(p + 1) && reservePort(p)) return p;
+  for (let p = from; p + 1 <= to; p += 2) {
+    if (!(await bindable(p)) || !(await bindable(p + 1))) continue;
+    if (reservePort(p)) return p;
+  }
   throw new Error(`no free port pair in ${from}-${to}`);
 }
 
-export interface ScopeOpts { unit: string; cpuQuotaPct: number; memoryMaxMb: number }
-
-/** Whether this machine has a systemd user session. Sandboxes (Colab, containers) don't: there a server runs as a plain
- * child process, uncapped (the sandbox is the cap), measured from /proc, and killed by pid. */
-let userSystemd: boolean | undefined;
-export const hasUserSystemd = () => (userSystemd ??= Bun.spawnSync(["systemctl", "--user", "show-environment"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0);
-const unscoped = new Map<string, number>(); // unit -> pid, without systemd
-
-/** Spawns argv inside `systemd-run --user --scope` so CPU/RAM are capped and every child dies with the scope. */
-export function spawnScoped(argv: string[], s: ScopeOpts, opts: { cwd: string; stdout?: any; stderr?: any; stdin?: "ignore" | "pipe"; env?: Record<string, string> }) {
-  const full = hasUserSystemd() ? ["systemd-run", "--user", "--scope", "--quiet", `--unit=${s.unit}`, "-p", `CPUQuota=${s.cpuQuotaPct}%`, "-p", `MemoryMax=${s.memoryMaxMb}M`, "-p", "MemorySwapMax=0", ...argv] : argv;
-  const proc = Bun.spawn(full, { cwd: opts.cwd, stdout: opts.stdout ?? "pipe", stderr: opts.stderr ?? "pipe", stdin: opts.stdin ?? "ignore", env: { ...process.env, ...opts.env } });
-  if (!hasUserSystemd()) unscoped.set(s.unit, proc.pid);
-  return proc;
-}
-
-export async function stopScope(unit: string) {
-  if (!hasUserSystemd()) {
-    const pid = unscoped.get(unit);
-    for (const p of pid ? procTree(pid).reverse() : []) { try { process.kill(p, "SIGKILL"); } catch {} }
-    unscoped.delete(unit);
-    return;
-  }
-  await $`systemctl --user stop ${unit}.scope`.quiet().nothrow();
-  await $`systemctl --user reset-failed ${unit}.scope`.quiet().nothrow();
-}
-
-/** A process and all its descendants, from /proc. */
-export function procTree(pid: number): number[] {
-  const out = [pid];
-  for (const t of (() => { try { return readdirSync(`/proc/${pid}/task`); } catch { return []; } })())
-    for (const c of (() => { try { return readFileSync(`/proc/${pid}/task/${t}/children`, "utf8").split(" ").filter(Boolean).map(Number); } catch { return []; } })())
-      out.push(...procTree(c));
-  return out;
-}
-
-/** The java process's pid inside a scope (systemd-run exec()s, so the spawned pid is the JVM; this double-checks via cgroup). */
-export async function scopePids(unit: string): Promise<number[]> {
-  if (!hasUserSystemd()) { const p = unscoped.get(unit); return p ? procTree(p) : []; }
-  const cg = (await $`systemctl --user show -p ControlGroup --value ${unit}.scope`.quiet().nothrow().text()).trim();
-  if (!cg) return [];
-  const f = `/sys/fs/cgroup${cg}/cgroup.procs`;
-  return existsSync(f) ? readFileSync(f, "utf8").split("\n").filter(Boolean).map(Number) : [];
-}
+const bindable = (port: number) => new Promise<boolean>((res) => {
+  const s = createServer();
+  s.once("error", () => res(false));
+  s.listen({ port, host: "0.0.0.0", exclusive: true }, () => s.close(() => res(true)));
+});
 
 export class Rcon {
   private sock: any;
@@ -124,9 +74,9 @@ export class Rcon {
 }
 
 export interface ServerSpec {
-  id: string; // run id, also the scope unit suffix
+  id: string; // short name for the child and its scope unit
   dir: string; // server working dir (world, logs, properties)
-  java: string;
+  java: string; // the java binary (or a native server binary such as Calcite's)
   jvmArgs: string[];
   launch: string[]; // e.g. ["-jar", jar, "nogui"] or ["@libraries/.../unix_args.txt", "nogui"]
   port: number;
@@ -134,103 +84,83 @@ export interface ServerSpec {
   properties: Record<string, string | number | boolean>;
   cpuQuotaPct: number;
   memoryMaxMb: number;
-  links?: Record<string, string>; // name in dir -> target (shared libraries/, mods/)
-  console?: boolean; // keep the server's stdin open for console(): a whole batch of commands runs in one tick there
+  startStallS?: number; // start-up fails when the server neither logs nor uses CPU for this long (default 180)
 }
 
 export class Server {
-  proc: ReturnType<typeof Bun.spawn> | null = null;
+  child: Child | null = null;
   rcon: Rcon | null = null;
-  readonly unit: string;
   pid = 0;
-  logLines: string[] = [];
   onLine: ((line: string) => void) | null = null; // sees every log line as it arrives
-  private removeCleanup: () => void = () => {};
-  private exited = false;
 
-  constructor(public spec: ServerSpec) { this.unit = `mchyper-${spec.id}`; }
+  constructor(readonly run: Run, readonly spec: ServerSpec) {}
 
-  async start(readyTimeoutMs = 15 * 60_000) {
-    // after Ctrl-C/SIGTERM the cleanups stop what runs; a caller's loop must not start the next server meanwhile
-    if (exiting) throw new Error("stopping: not starting another server");
+  get logLines(): string[] { return this.child?.lines ?? []; }
+  get unit() { return this.child?.unit; }
+  get exited() { return !!this.child?.exit; }
+
+  async start() {
     const s = this.spec;
+    this.run.check(); // after Ctrl-C the run is stopping: never start another server
     mkdirSync(s.dir, { recursive: true });
-    for (const [name, target] of Object.entries(s.links ?? {})) if (!existsSync(join(s.dir, name))) symlinkSync(target, join(s.dir, name));
     await Bun.write(join(s.dir, "eula.txt"), "# accepted for a throwaway local benchmark server\neula=true\n");
     const props = { "server-port": s.port, "server-ip": "127.0.0.1", "online-mode": false, "enable-rcon": true, "rcon.port": s.rconPort, "rcon.password": "mchyper", ...s.properties };
     await Bun.write(join(s.dir, "server.properties"), Object.entries(props).map(([k, v]) => `${k}=${v}`).join("\n") + "\n");
-    const logFile = Bun.file(join(s.dir, "console.log")).writer();
-    this.removeCleanup = onCleanup(() => this.stop());
-    this.proc = spawnScoped([s.java, ...s.jvmArgs, ...s.launch], { unit: this.unit, cpuQuotaPct: s.cpuQuotaPct, memoryMaxMb: s.memoryMaxMb }, { cwd: s.dir, stdout: "pipe", stderr: "pipe", stdin: s.console ? "pipe" : "ignore" });
-    this.proc.exited.then(() => { this.exited = true; });
+    const child = this.child = this.run.spawn(`server-${s.id}`, [s.java, ...s.jvmArgs, ...s.launch], {
+      cwd: s.dir, stdin: "pipe", stopLine: "stop", logFile: join(s.dir, "console.log"), quiet: true,
+      cpuQuotaPct: s.cpuQuotaPct, memoryMaxMb: s.memoryMaxMb,
+    });
+    this.run.defer(() => releasePort(s.port));
     let ready = false, failed = "";
-    const pump = async (stream: ReadableStream<Uint8Array>) => {
-      const dec = new TextDecoder();
-      let carry = "";
-      for await (const chunk of stream) {
-        const text = dec.decode(chunk, { stream: true });
-        logFile.write(text);
-        const lines = (carry + text).split("\n");
-        carry = lines.pop()!;
-        for (const line of lines) {
-          this.logLines.push(line);
-          this.onLine?.(line);
-          if (this.logLines.length > 5000) this.logLines.splice(0, 1000);
-          if (/\bDone \([\d.,]+s\)!/.test(line)) ready = true;
-          if (/FAILED TO BIND|Encountered an unexpected exception|Exception in server tick loop|Failed to start the minecraft server/.test(line)) failed ||= line;
-        }
-      }
+    child.onLine = (line) => {
+      this.onLine?.(line);
+      if (/\bDone \([\d.,]+s\)!/.test(line)) ready = true;
+      if (/FAILED TO BIND|Encountered an unexpected exception|Exception in server tick loop|Failed to start the minecraft server/.test(line)) failed ||= line;
     };
-    pump(this.proc.stdout as ReadableStream<Uint8Array>);
-    pump(this.proc.stderr as ReadableStream<Uint8Array>);
-    const t0 = Date.now();
+    // ready, failed, exited or stalled: progress is CPU or log output; a long but busy start (ATM10: 150-290 s) is fine
+    const stallS = s.startStallS ?? 180;
+    let lastCpu = child.cpuUs(), lastOut = child.outputCount, idle = 0;
     while (!ready) {
-      if (failed) throw new Error(`server failed: ${failed}`);
-      if (this.exited) throw new Error(`server exited during start; see ${join(s.dir, "console.log")}`);
-      if (Date.now() - t0 > readyTimeoutMs) throw new Error("server start timed out");
-      await Bun.sleep(200);
+      if (failed) throw new RunFailure(`server failed to start: ${failed.trim()}\n  log ${join(s.dir, "console.log")}`);
+      if (child.exit) throw new RunFailure(`server exited during start: ${child.describeExit()}`);
+      this.run.check();
+      await Promise.race([child.exited, Bun.sleep(1000)]); // watch-run: ok (start-up progress sampling; exit is the raced event)
+      const cpu = child.cpuUs(), out = child.outputCount;
+      idle = cpu - lastCpu > 50_000 || out !== lastOut ? 0 : idle + 1;
+      lastCpu = cpu; lastOut = out;
+      if (idle >= stallS && !ready) throw new RunFailure(`server stalled during start: no log line and under 5% of a core for ${stallS} s\n  log ${join(s.dir, "console.log")}, last lines:\n${child.lines.slice(-6).map((l) => `    ${l}`).join("\n")}`);
     }
-    this.pid = (await scopePids(this.unit)).find(Boolean) ?? this.proc.pid;
+    this.pid = child.pid; // systemd-run --scope exec()s, so the spawned pid is the server itself on both paths
     this.rcon = await Rcon.connect(s.rconPort, "mchyper");
     return this;
   }
 
-  /** Types lines on the server console (spec.console), the way an admin does; answers arrive in the log. */
+  /** Types lines on the server console, the way an admin does; answers arrive in the log. A whole batch runs in one tick. */
   console(lines: string[]) {
-    const stdin = this.proc?.stdin as import("bun").FileSink | undefined;
-    if (!stdin || typeof stdin === "number") throw new Error("server started without console: true");
-    stdin.write(lines.join("\n") + "\n");
-    stdin.flush();
+    if (!this.child) throw new Error("server not started");
+    this.child.write(lines);
   }
 
-  /** Waits until the log shows a line matching re (event-driven poll over the in-memory log tail). */
+  /** Waits until the log shows a line matching re; fails at once if the server exits. */
   async waitLog(re: RegExp, timeoutMs: number) {
-    const start = this.logLines.length;
+    const child = this.child!;
+    const start = child.outputCount;
     const t0 = Date.now();
-    while (Date.now() - t0 < timeoutMs) {
-      for (let i = Math.max(0, start - 5); i < this.logLines.length; i++) if (re.test(this.logLines[i])) return this.logLines[i];
-      if (this.exited) throw new Error("server exited");
-      await Bun.sleep(100);
+    for (;;) {
+      const fresh = child.outputCount - start;
+      for (const l of child.lines.slice(-Math.min(child.lines.length, fresh + 5))) if (re.test(l)) return l;
+      if (child.exit) throw new RunFailure(`server exited while waiting for ${re}: ${child.describeExit()}`);
+      if (Date.now() - t0 > timeoutMs) throw new RunFailure(`timed out waiting for ${re}`);
+      this.run.check();
+      await Promise.race([child.exited, Bun.sleep(100)]); // watch-run: ok (log tail check; exit is the raced event)
     }
-    throw new Error(`timed out waiting for ${re}`);
   }
 
+  /** The one stop sequence (run.ts Child.stop). Idempotent. */
   async stop() {
-    if (!this.proc) return;
-    const proc = this.proc;
-    this.proc = null;
-    try {
-      if (this.rcon && !this.exited) {
-        await Promise.race([this.rcon.cmd("stop"), Bun.sleep(5000)]);
-        this.rcon.close();
-      }
-      await Promise.race([proc.exited, Bun.sleep(90_000)]);
-    } catch {}
-    if (!this.exited) await stopScope(this.unit);
-    await Promise.race([proc.exited, Bun.sleep(10_000)]);
-    if (!this.exited) { try { process.kill(proc.pid, "SIGKILL"); } catch {} }
-    await stopScope(this.unit);
+    this.rcon?.close();
+    this.rcon = null;
+    if (this.child) await this.child.stop();
     releasePort(this.spec.port);
-    this.removeCleanup();
   }
 }

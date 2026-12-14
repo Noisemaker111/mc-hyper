@@ -63,6 +63,8 @@ const GROUPS = [{ cx: 0, cz: 0 }, { cx: 1024, cz: 0 }, { cx: 0, cz: 1024 }, { cx
 const RADII = [24, 48, 72, 96];
 
 export const SCENARIOS: Record<string, Scenario> = {
+  // the smallest real case (CI, tools/job.ts smoke recipes): one base, 2 bots, seconds of measuring
+  smoke: { id: "smoke", bots: 2, entitiesPerGroup: 20, groups: [{ cx: 0, cz: 0 }], radii: [16], flyY: 150, speed: 0.5, warmupS: 5, measureS: 10 },
   idle: { id: "idle", bots: 0, entitiesPerGroup: 0, groups: GROUPS, radii: RADII, flyY: 150, speed: 0.5, warmupS: 30, measureS: 60 },
   load: { id: "load", bots: 20, entitiesPerGroup: 0, groups: GROUPS, radii: RADII, flyY: 150, speed: 0.5, warmupS: 30, measureS: 90 },
   heavy: { id: "heavy", bots: 80, entitiesPerGroup: 1300, groups: GROUPS, radii: RADII, flyY: 150, speed: 0.5, warmupS: 45, measureS: 120 },
