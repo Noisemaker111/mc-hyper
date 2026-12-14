@@ -4,6 +4,8 @@
 //
 //   bun tools/density/run.ts [--nodes] [--seed 12345] [--size 32] [--repeats 5] [--warmup 3] [--no-wait]
 //   bun tools/density/run.ts --nodes        list the router's density-function node types/counts
+//   bun tools/density/run.ts --compiled     stock fill, plus the compiled-router point evaluator (see CompiledRouter.java)
+//   bun tools/density/run.ts --profile      async-profiler (itimer) over the whole JVM run, collapsed stacks to .runs/density/profile.collapsed
 //   bun tools/density/run.ts --jar <server-...-srg.jar> [--libs <libraries dir>]
 //
 // Vanilla (Mojang-named -srg jar + libraries/) resolution, in order: --jar /
@@ -25,6 +27,8 @@ const log = (m: string) => console.error(`[density ${new Date().toLocaleTimeStri
 const { values: a, positionals } = parseArgs({
   options: {
     nodes: { type: "boolean", default: false },
+    compiled: { type: "boolean", default: false },
+    profile: { type: "boolean", default: false },
     seed: { type: "string", default: "12345" },
     size: { type: "string", default: "32" },
     repeats: { type: "string", default: "5" },
@@ -163,7 +167,7 @@ async function extractVersion(extra: string, out: string) {
     await $`unzip -p ${extra} version.json > ${join(out, "version.json")}`.quiet();
 }
 
-async function compile(cp: string, jar: string): Promise<string> {
+async function compile(cp: string, jar: string, extraCp = ""): Promise<string> {
   const src = join(ROOT, "tools", "density");
   const out = join(ROOT, ".runs", "density", "classes");
   rmSync(out, { recursive: true, force: true });
@@ -173,12 +177,16 @@ async function compile(cp: string, jar: string): Promise<string> {
   // -extra jar has it; put just that file at the classes root.
   await extractVersion(jar.replace(/-srg\.jar$/, "-extra.jar"), out);
   const srcs = readdirSync(src).filter((f) => f.endsWith(".java")).map((f) => join(src, f));
-  await $`${javac} -proc:none -cp ${cp} -d ${out} ${srcs}`.quiet();
+  await $`${javac} -proc:none -cp ${extraCp ? `${cp}:${extraCp}` : cp} -d ${out} ${srcs}`.quiet();
   return out;
 }
 
 const { jar, libs } = await resolveVanilla();
-const cp = classpath(jar, libs);
+// ASM (the compiler's bytecode emitter, CompiledRouter.java) rides on the compile/runtime
+// classpath in every mode so the harness sources always compile the same way; stock timing
+// and checksum code paths do not reference it. Cached by fetch.ts after one download.
+const asm = fetchMod.asmJar ? await fetchMod.asmJar() : join(CACHE, "lib", "asm-9.7.1.jar");
+const cp = classpath(jar, libs) + ":" + asm;
 const classes = await compile(cp, jar);
 log(`vanilla ${jar}`);
 log(`jdk     ${java}`);
@@ -188,19 +196,33 @@ const taskset = (await $`which taskset`.quiet().nothrow().text()).trim();
 
 try {
   await waitForQuietBox(log, !!a["no-wait"]);
+  const workdir = join(ROOT, ".runs", "density");
+  mkdirSync(workdir, { recursive: true }); // vanilla's logger drops logs/ in the cwd; keep it out of the repo
+  const profFile = join(workdir, "profile.collapsed");
+  let apLib = "";
+  if (a.profile) {
+    const ap = fetchMod.asyncProfiler ? await fetchMod.asyncProfiler() : null;
+    if (!ap) throw new Error("--profile needs asyncProfiler() from tools/lib/fetch.ts");
+    apLib = ap.lib;
+    rmSync(profFile, { force: true });
+  }
   const benchArgs = [
     `-Xmx${a.heap}`,
+    ...(process.env.MCHYPER_NOPRUNE ? ["-Dmchyper.compiled.noprune=true"] : []),
+    ...(process.env.MCHYPER_BISECT ? [`-Dmchyper.compiled.bisect=${process.env.MCHYPER_BISECT}`] : []),
+    ...(process.env.MCHYPER_DEBUG_REJECTS ? ["-Dmchyper.compiled.debugrejects=true"] : []),
+    ...(a.profile ? [`-agentpath:${apLib}=start,event=itimer,interval=1ms,sig,threads,file=${profFile},format=collapsed`] : []),
     "-cp", `${classes}:${cp}`, "mchyper.density.DensityBench",
     "--seed", a.seed!, "--size", a.size!, "--repeats", a.repeats!, "--warmup", a.warmup!,
     ...(a.nodes ? ["--nodes"] : []),
+    ...(a.compiled ? ["--compiled"] : []),
   ];
   log(a.nodes ? "listing router nodes" : `timing on core ${core}${taskset ? "" : " (no taskset on this box)"}`);
   const cmd = taskset ? [taskset, "-c", core, java, ...benchArgs] : [java, ...benchArgs];
-  const workdir = join(ROOT, ".runs", "density");
-  mkdirSync(workdir, { recursive: true }); // vanilla's logger drops logs/ in the cwd; keep it out of the repo
   const proc = Bun.spawn(cmd, { cwd: workdir, stdout: "inherit", stderr: "inherit" });
   const code = await proc.exited;
   if (code !== 0) throw new Error(`DensityBench exited ${code}`);
+  if (a.profile) log(existsSync(profFile) ? `profile: ${profFile}` : `profile: no file written to ${profFile} (profiler stop?)`);
 } finally {
   releaseBox();
 }
