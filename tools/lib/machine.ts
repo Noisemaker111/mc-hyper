@@ -65,6 +65,36 @@ function hasUserSystemd(): boolean {
 export const describeMachine = (m: Machine) =>
   `${m.id}: ${m.cores}x ${m.cpu}, ${m.memGb} GB, ${m.systemd ? "systemd scopes" : m.container ? "container, process groups" : "process groups"}, load ${m.load1}, bun ${m.bun}${m.job ? `, job ${m.job}` : ""}`;
 
+/**
+ * Whether this process may create an io_uring, asked the only reliable way: one io_uring_setup(2) through libc, then
+ * close. Kernel config, kernel.io_uring_disabled and a seccomp filter (Docker's default profile answers EPERM; so did
+ * the bare-container CI rehearsal, 2026-12-14) all look the same from outside, so the reason is worked out after.
+ */
+export function ioUring(): { ok: true } | { ok: false; why: string } {
+  const nr = process.arch === "x64" || process.arch === "arm64" ? 425 : 0; // io_uring_setup, same number on both since 5.1
+  if (!nr) return { ok: false, why: `io_uring probe not written for ${process.arch}` };
+  const { dlopen, FFIType, ptr, read: mem } = require("bun:ffi") as typeof import("bun:ffi");
+  const libc = dlopen(process.platform === "linux" ? "libc.so.6" : "libc.dylib", {
+    syscall: { args: [FFIType.i64, FFIType.i64, FFIType.ptr], returns: FFIType.i64 },
+    close: { args: [FFIType.i32], returns: FFIType.i32 },
+    __errno_location: { args: [], returns: FFIType.ptr },
+  });
+  try {
+    const params = new Uint8Array(120); // struct io_uring_params, zeroed
+    const fd = Number(libc.symbols.syscall(nr, 1, ptr(params)));
+    if (fd >= 0) { libc.symbols.close(fd); return { ok: true }; }
+    const errno = mem.i32(libc.symbols.__errno_location()!, 0);
+    const disabled = read("/proc/sys/kernel/io_uring_disabled").trim();
+    const seccomp = read("/proc/self/status").match(/^Seccomp:\s*(\d)/m)?.[1];
+    const why = errno === 38 ? "the kernel has no io_uring (ENOSYS)"
+      : disabled === "2" ? "kernel.io_uring_disabled = 2"
+      : disabled === "1" ? "kernel.io_uring_disabled = 1 and this user is not in kernel.io_uring_group"
+      : seccomp === "2" ? "a seccomp filter blocks it (Docker's default profile does; start the container with --security-opt seccomp=unconfined)"
+      : `io_uring_setup failed with errno ${errno}`;
+    return { ok: false, why };
+  } finally { libc.close(); }
+}
+
 /** Free GB on the filesystem holding `path` (its nearest existing parent). */
 export function freeGb(path: string): number {
   let p = path;

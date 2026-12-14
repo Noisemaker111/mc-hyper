@@ -5,7 +5,7 @@
 // Usage: bun tools/netbench.ts --label heavy [--no-wait] -- --players 80 --packets 600 --size 12 --ticks 200 --repeat 3
 import { join } from "node:path";
 import { writeFileSync, mkdirSync } from "node:fs";
-import { ROOT, RESULTS, machine } from "./lib/machine.ts";
+import { ROOT, RESULTS, machine, ioUring } from "./lib/machine.ts";
 import { cargoProfile } from "./lib/manifest.ts";
 import { exec } from "./lib/proc.ts";
 import { main } from "./lib/run.ts";
@@ -18,7 +18,16 @@ const noWait = own.includes("--no-wait");
 const passthru = sep >= 0 ? argv.slice(sep + 1) : [];
 const profile = cargoProfile("mchyper");
 
-await main("netbench", { cargo: true, diskGb: 1 }, async (run) => {
+const backends = passthru.includes("--backends") ? passthru[passthru.indexOf("--backends") + 1].split(",") : ["epoll-packet", "epoll-batch", "uring"];
+
+await main("netbench", {
+  cargo: true, diskGb: 1,
+  check: () => {
+    if (!backends.includes("uring")) return [];
+    const u = ioUring();
+    return u.ok ? [] : [`io_uring is not available to this process: ${u.why}; or measure only epoll with -- --backends epoll-packet,epoll-batch`];
+  },
+}, async (run) => {
   run.log(`cargo build --profile ${profile} -p mchyper-net --bin netbench`);
   await exec(["cargo", "build", "--profile", profile, "-q", "-p", "mchyper-net", "--bin", "netbench"], { cwd: ROOT });
   await run.lease({ wait: !noWait });
