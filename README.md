@@ -6,14 +6,16 @@ It is not ready for real servers yet. This page says what works, what we measure
 
 ## Why not just use Calcite?
 
-[Calcite](https://calcite.commonpowered.com) rewrote the vanilla server in Rust. We ran its own benchmark on our test box (Xeon E3-1270 v6, 3 interleaved rounds, 1,024 new chunks, seed 12345):
+[Calcite](https://calcite.commonpowered.com) rewrote the vanilla server in Rust. We ran its benchmark (1,024 new chunks, seed 12345, its batched `execute if loaded` checks) on a quiet 8-vCPU cloud machine (AMD EPYC 7B12), all five servers interleaved for 3 rounds in one job (`bun tools/chunks.ts`):
 
 | server | 1,024 new chunks | CPU time | peak memory | start-up |
 | --- | --- | --- | --- | --- |
-| vanilla 26.4 | 18.4–21.5 s | 96–108 s | 1.1–1.3 GB | 10–11 s |
-| Calcite 26.4 beta 4 | 5.6–6.2 s | 26–27 s | 0.29–0.33 GB | 1.1 s |
-| vanilla 1.21.1 | 40–42 s | 166–172 s | 1.6–1.8 GB | 16 s |
-| All the Mods 10 (8.7, 1.21.1) | 92–114 s | 283–333 s | 8.2–8.5 GB | 143–167 s |
+| vanilla 26.4 | 18.6–19.4 s | 103–106 s | 1.2–1.3 GB | 13 s |
+| Calcite 26.4 beta 4 | 5.9–6.1 s | 25–27 s | 0.30 GB | 1.1 s |
+| vanilla 1.21.1 | 37.5–38.7 s | 167–170 s | 1.5–1.6 GB | 16–18 s |
+| All the Mods 10 (8.7, 1.21.1) | 86–88 s | 290–293 s | 8.0–8.5 GB | 151–166 s |
+
+Calcite's own script on our Xeon E3-1270 v6 test box gave the same ratio (vanilla 18.4–19.7 s, Calcite 5.6–6.2 s).
 
 Its claim (14.2 s vs 4.4 s on an i5-8500) holds: about 3.4× faster with a quarter of the CPU and memory. A modpack is where the pain is: ATM10 takes 16× as long as Calcite for the same terrain and 2.5 minutes to start. But Calcite runs vanilla 26.4 only. Mods are Java code written against the Java server's own classes, and Calcite has none of those, so a modpack like All the Mods 10 (468 server mods on NeoForge 1.21.1) can never run on it.
 
