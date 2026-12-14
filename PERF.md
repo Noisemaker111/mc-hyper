@@ -92,6 +92,19 @@ Vanilla 1.21.1's stock noise fill (`NoiseBasedChunkGenerator` doFill, no structu
 | 1 | 29.7 | 29.2–29.9 | e5e6e21218315f16/eb5ebca22104d9d7/1332bc6c030f7743 |
 | 2 | 32.5 | 32.3–32.8 | same |
 
+### Calcite's terrain engine vs Java vs the compiled router (quiet GCP e2-standard-8, Intel Xeon 2.20 GHz, load 1.0, 2026-12-14)
+
+Same 1,024 chunks, one pinned core, Calcite fork `mods/terrain-1.21` e51dff6 built with its shipping `dist` profile (opt-level 3, thin LTO; no PGO), interleaved round by round. Log: [results/density-calcite-vs-java-2026-12-14.log](results/density-calcite-vs-java-2026-12-14.log).
+
+| engine | blocks vs Java | round 1 | round 2 | round 3 |
+| --- | --- | --- | --- | --- |
+| Java stock fill | reference | 56.3 ms/chunk | 53.6 | (cut off) |
+| Calcite, its own f32 path | 15 of 100.7M differ | 55.6 | 55.4 | 55.3 |
+| Calcite, exact f64 mode | identical | 144.7 | 144.9 | (cut off) |
+| Compiled router, finalDensity points only | identical | 2.40x faster than stock points | 2.52x | (cut off) |
+
+Reading: on ATM10's terrain, Calcite's engine is no faster than Java (f32) and 2.6x slower when it has to match Java exactly, so a Calcite-engine fork buys no speed here. The compiled Java router is 2.4-2.5x faster on the same math with identical results; it covers point evaluation only, so the fill-level gain is the next measurement (wiring it into NoiseChunk's cell interpolation).
+
 The spread inside a JVM is under 2%, but the two JVMs differ by 9% (JIT decisions differ per run), so a faster evaluator has to beat stock across several JVMs, not one. The checksum matches the dev-box runs bit for bit, so it holds across machines. At ~30 ms/chunk, the 1,024 chunks are ~31 core-seconds of noise fill, against 167 CPU-s for vanilla 1.21.1's whole chunk test.
 
 By owner (self time) `net.minecraft.world` is 43% and no mod package reaches 1.5%: ATM10's terrain cost is the vanilla generator plus GC and JIT, made heavier by more biomes, features and structures, not one slow mod. The main thread (11.5% of samples) spent its time blocked inside `/forceload` (`ForceLoadCommand` → `ServerLevel.setChunkForced` → `ServerChunkCache.getChunk`, 35%; the same synchronous path on every server) running chunk-completion tasks while it waited, 29% of it `FlowingFluid.tick`; and in mods' server-started handlers that run after "Done": ComputerCraft rebuilding creative tabs (`CommonHooks.onServerStarted` → `CreativeModeTabs.tryRebuildTabContents`, 2.6 s sampled) and MEGA Cells scanning every recipe (`CompressionService.loadRecipes`, ~2.4 s sampled), so "Done" is not ready on ATM10. A first chunks.ts version asked over RCON one chunk at a time and measured Calcite at 55.7 s: Calcite answers one RCON command per tick, so the test measured RCON.
