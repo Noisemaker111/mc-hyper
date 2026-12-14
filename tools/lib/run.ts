@@ -398,7 +398,8 @@ export async function main(tool: string, needs: Needs | ((run: Run) => Needs | P
   let code = 0;
   try {
     run.machine = machine();
-    const n = typeof needs === "function" ? await needs(run) : needs;
+    // a tool working out its needs (parsing its arguments, reading pins) fails as preflight: exit 2, cause, no stack
+    const n = typeof needs === "function" ? await Promise.resolve().then(() => needs(run)).catch((e) => { throw e instanceof PreflightError ? e : new PreflightError(tool, [(e as Error).message]); }) : needs;
     run.machine = await preflight(tool, n);
     // tools/job.ts asks every step before running any: preflight only, then nothing (no run folder left behind)
     if (process.env.MCHYPER_PREFLIGHT_ONLY) { rmSync(run.dir, { recursive: true, force: true }); process.exit(0); }

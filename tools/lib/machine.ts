@@ -193,7 +193,7 @@ export async function preflight(tool: string, needs: Needs = {}): Promise<Machin
     }));
     problems.push(...res.filter(Boolean));
   }
-  if (problems.length) throw new PreflightError(tool, problems, missing);
+  if (problems.length) throw new PreflightError(tool, [...new Set(problems)], missing); // a pin a tool and preflight both read is one problem
   return m;
 }
 

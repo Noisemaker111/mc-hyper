@@ -59,7 +59,8 @@ interface Launch { label: string; java: string; jvmArgs: string[]; launch: strin
 function needsOf(): Needs {
   if (!a.server!.length) throw new Error("give at least one --server vanilla:<mc> | calcite:<binary>[@mc] | pack:<name or dir>");
   const n: Required<Pick<Needs, "jdks" | "vanilla" | "packs" | "files" | "bins">> = { jdks: [], vanilla: [], packs: [], files: [], bins: [] };
-  for (const full of a.server!) {
+  const problems: string[] = []; // every spec is checked, so one bad --server does not hide the next one's problem
+  for (const full of a.server!) try {
     const [spec, variant] = full.split("#");
     const [kind, ...rest] = spec.split(":");
     const arg = rest.join(":");
@@ -76,10 +77,10 @@ function needsOf(): Needs {
       else n.files.push({ path: home(arg), what: "pack server folder", fix: "install it first, or use a pinned pack:<name> (tools/manifest.toml [packs])" });
       if (optJava) n.jdks.push(optJava);
     } else throw new Error(`unknown server kind in ${spec}; want vanilla:<mc> | calcite:<binary>[@mc] | pack:<name or dir>`);
-  }
+  } catch (e) { problems.push((e as Error).message); }
   if (a.profile || a["profile-start"]) n.bins.push("tar");
   const packs = n.packs.length || a.server!.some((s) => s.startsWith("pack:"));
-  return { ...n, diskGb: packs ? 4 : 1, memGb: a["memory-max"] ? Number(a["memory-max"]) : packs ? 12 : 4 };
+  return { ...n, check: () => problems, diskGb: packs ? 4 : 1, memGb: a["memory-max"] ? Number(a["memory-max"]) : packs ? 12 : 4 };
 }
 
 /** `<server>#<name>=<jvm args>` runs a JVM variant of a server next to the plain one, e.g.
