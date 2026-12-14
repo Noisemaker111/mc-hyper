@@ -46,6 +46,19 @@ Forge with mods does not hold 20 TPS even at Load: 20 players and ~1,000 entitie
 
 Forge Super-Heavy profile (main thread, ms/tick): entity ticking 414 (movement + collision 116, goal selectors 82, `getEntities` 53, brains 39, pathfinding 33), between-tick tracking 228, chunk tick 16, chunk sending 15. Code in the mods' own packages is only ~4% of samples (Mixin-merged code counts as the game's), and itable/vtable stubs are 17%: the same hot loops as vanilla, made ~3× heavier by more entity types and deeper call chains, not a few slow mods.
 
+## ATM10 under players (quiet GCP e2-standard-8, Intel Xeon 2.20 GHz, 2026-12-14)
+
+`bun tools/bench.ts run --target pack:atm10-8.7=<ServerFiles-8.7.zip> --scenario load|heavy`, stock, its own JVM args; vanilla 1.21.1 in the same job. Rows: results/20261214-04*-pack-atm10-8.7-*-stock.jsonl and 20261214-0*-vanilla-1.21.1-*-stock.jsonl.
+
+| scenario | server | TPS | MSPT avg (p99) | main CPU ms/tick | heap used p50 | chunks/s to bots |
+| --- | --- | --- | --- | --- | --- | --- |
+| Load (20 bots) | ATM10 x3 | 6.7-6.9 | 103-106 (151-169) | 145-149 | 4.3-4.7 GB | 103-107 |
+| Load (20 bots) | vanilla 1.21.1 | 19.7 | 42 (55) | 50 | 2.2 GB | 253 |
+| Super-Heavy (80 bots, ~5,700 entities) | ATM10 x3 | 0.02 | 1,990-2,420 | (tick probe overruns) | 6.1-6.2 GB | 1.4-5.6 |
+| Super-Heavy | vanilla 1.21.1 | 1.66 | 225 (281) | 600 | 2.2 GB | 8.2 |
+
+Reading: with only 20 players ATM10 already runs at a third of full speed (2.5x vanilla's MSPT); under Super-Heavy it collapses to 0.02 TPS (vanilla holds 1.7). The tick profile under Super-Heavy (where the time goes, split into replaceable vanilla code, mixin-patched vanilla code and mod code) is the next measurement.
+
 ## Terrain generation (Calcite's chunk test)
 
 `bun tools/chunks.ts`: brand-new world, seed 12345, normal terrain with structures, `forceload add` over 32 × 32 chunks, timed until every chunk answers `execute if loaded` (checks typed on the console in batches every 250 ms, as Calcite's `tools/bench-chunks.sh` does). CPU is the server's cgroup CPU over the generation window; peak is the cgroup's memory peak for the whole run (start-up included). Rows in `results/chunks-2026-12-13.jsonl`. Calcite's site: vanilla 14.2 s / Calcite 4.4 s on an i5-8500 (6 cores, 3.0 GHz).
