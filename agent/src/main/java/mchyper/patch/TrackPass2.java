@@ -114,9 +114,18 @@ public final class TrackPass2 implements Opcodes {
                     }
                     FieldNode fn = null;
                     for (FieldNode f : cn.fields) if (f.name.equals(field) && (fdesc == null || f.desc.equals(fdesc))) fn = f;
-                    if (fn == null || (fn.access & ACC_PRIVATE) == 0 || (fn.access & ACC_STATIC) != 0) {
-                        result[1] = "the position field " + field + " is not a private instance field, so code outside " + name + " may write it";
+                    if (fn == null || (fn.access & ACC_STATIC) != 0) {
+                        result[1] = "the position field " + field + " is not an instance field of " + name;
                         return null;
+                    }
+                    if ((fn.access & ACC_PRIVATE) == 0) {
+                        // a mod made it non-private (ATM10: an access transformer): exact only while no other class writes it
+                        String fw = Writes.foreignWriters(name, fn.name);
+                        if (fw != null) {
+                            result[1] = "the position field " + field + " is not private and " + fw;
+                            return null;
+                        }
+                        Writes.watch(name, fn.name);
                     }
                     int n = 0;
                     for (MethodNode m : cn.methods) {
@@ -266,7 +275,8 @@ public final class TrackPass2 implements Opcodes {
         }
         FieldNode fn = null;
         for (FieldNode f : d.fields) if (f.name.equals(field) && (desc == null || f.desc.equals(desc))) fn = f;
-        if (fn == null || (fn.access & ACC_PRIVATE) == 0 || (fn.access & ACC_STATIC) != 0) return "no (the position field " + field + " is not a private instance field)";
+        if (fn == null || (fn.access & ACC_STATIC) != 0) return "no (the position field " + field + " is not an instance field)";
+        String open = (fn.access & ACC_PRIVATE) == 0 ? " (position field not private: at run time pass 2 needs the write index to show no other writer)" : "";
         int n = 0;
         for (MethodNode m : d.methods) {
             if (m.name.equals("<init>")) continue;
@@ -274,7 +284,7 @@ public final class TrackPass2 implements Opcodes {
                 if (p.getOpcode() == PUTFIELD && ((FieldInsnNode) p).owner.equals(d.name) && ((FieldInsnNode) p).name.equals(fn.name)) n++;
         }
         if (n == 0) return "no (no write of " + fn.name + " outside constructors)";
-        return "yes: barrier on " + n + " write(s) of " + d.name.replace('/', '.') + "." + fn.name + " (via " + s.pos + "), watcher set " + s.t.replace('/', '.') + "." + s.seenField + " wrapped";
+        return "yes: barrier on " + n + " write(s) of " + d.name.replace('/', '.') + "." + fn.name + " (via " + s.pos + "), watcher set " + s.t.replace('/', '.') + "." + s.seenField + " wrapped" + open;
     }
 
     private static boolean hasField(ClassNode c, String name) {

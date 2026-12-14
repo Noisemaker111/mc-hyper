@@ -111,6 +111,8 @@ public final class Cli {
                 mchyper.patch.TrackShape.Spec spec = mchyper.patch.TrackShape.analyze(from, l.tracker, l.update, l.desc);
                 byte[] ops = mchyper.patch.TrackShape.generate(l.tracker, l.update, l.desc, spec, l.tracker.substring(0, l.tracker.lastIndexOf('/') + 1) + "MchyperTrackOps");
                 System.out.println("  accessors " + ops.length + " bytes: ex=" + spec.ex + " ez=" + spec.ez + " px=" + spec.px + " pz=" + spec.pz + " seen=" + spec.seenSet + ".contains(" + spec.seenKey + ")");
+                System.out.println("  mode: " + (spec.residual ? "residual: a skipped pair runs " + mchyper.patch.TrackShape.FAR + ", the update with its compare (instruction " + spec.cmpAt + ") fixed to out of range"
+                    : "strict: a skipped pair does nothing"));
                 System.out.println("  pass 2: " + mchyper.patch.TrackPass2.offline(from, spec));
             }
             for (String r : f.rejected) System.out.println("STOCK " + r);
