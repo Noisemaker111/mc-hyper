@@ -25,7 +25,7 @@ Each stage ends on a measured number in PERF.md. Slots inside a stage touch disj
 
 ### Stage 2: ATM10 under players
 
-- 2.1 Bots on NeoForge 1.21.1: the swarm (`tools/bot`) speaks Forge 1.20.1's FML handshake; NeoForge's configuration-phase channel negotiation is the gap. A run that gets 20 bots in is the proof.
+- 2.1 Done (28ca479): 20 protocol bots join ATM10 and stay 60 s, 0 kicked, 8,578 chunks streamed (`bun tools/bot/join-check.ts --pack <server dir> --bots 20`). Channels come from NeoForge's negotiation plus the pack's jars (`tools/bot/harvest.ts`), corrected from the server's mismatch replies. Limit: a mod whose configuration task waits for its own reply needs one (today Zeta and Unrestricted's account report, in fml.ts and bot.ts); the next pack can bring another. The universal fix is a real headless client per pack for the join and protocol bots after it, not more replies.
 - 2.2 `bench.ts` gains pack targets (any installed server folder, like `chunks.ts`), then ATM10 Idle / Load / Super-Heavy baselines with profiles.
 - 2.3 Parity oracle proven on ATM10 (three stock runs identical after the masked noise, injected bug caught).
 
