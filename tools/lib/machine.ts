@@ -18,6 +18,11 @@ export const PACKS = join(process.env.HOME ?? "/tmp", ".mmt", "packs");
 /** Where result rows go: results/ in the checkout, or MCHYPER_RESULTS (CI and smoke runs keep theirs out of git). */
 export const RESULTS = process.env.MCHYPER_RESULTS ?? join(ROOT, "results");
 
+/** A program on PATH as it is now. Bun.which without a PATH reads the PATH the process started with, so a program
+ * installed mid-run (rustup's ~/.cargo/bin, added by installMissing) stayed "missing" and agent-ab failed preflight
+ * after Rust installed (2026-12-14). Every PATH lookup in tools/ goes through here (tools/lib/lint.test.ts). */
+export const which = (bin: string) => Bun.which(bin, { PATH: process.env.PATH ?? "" });
+
 export interface Machine {
   id: string; // hostname + a short hash of /etc/machine-id: two VMs with the same hostname stay apart
   host: string;
@@ -58,7 +63,7 @@ export const ownCgroup = () => read("/proc/self/cgroup").match(/^0::(.*)$/m)?.[1
 
 function hasUserSystemd(): boolean {
   if (process.env.MCHYPER_NO_SYSTEMD) return false; // lets the dev-box rehearse the VM/container path
-  if (!Bun.which("systemd-run") || !Bun.which("systemctl")) return false;
+  if (!which("systemd-run") || !which("systemctl")) return false;
   try { return Bun.spawnSync(["systemctl", "--user", "show-environment"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0; } catch { return false; }
 }
 
@@ -175,7 +180,7 @@ export async function preflight(tool: string, needs: Needs = {}): Promise<Machin
     } catch (e) { problems.push((e as Error).message); }
   }
   if (needs.cargo) bins.add("cargo").add("cc"); // rustc links through the system C compiler: a bare image has cargo from rustup but no cc
-  const missing = [...bins].filter((b) => !Bun.which(b));
+  const missing = [...bins].filter((b) => !which(b));
   for (const b of missing) problems.push(`\`${b}\` is not on PATH${INSTALL[b] ? `: ${installHint(b)}` : ""}`);
   for (const f of needs.files ?? []) if (!existsSync(f.path)) problems.push(`${f.what} not found at ${f.path}: ${f.fix}`);
   const wantGb = (needs.diskGb ?? 1) + downloadGb;
@@ -224,13 +229,13 @@ export function installMissing(bins: string[], log: (m: string) => void): string
   const m = machine();
   const disposable = m.container || !!m.place || !!process.env.CI;
   const sudo = process.getuid?.() === 0 ? [] : Bun.spawnSync(["sudo", "-n", "true"], { stderr: "ignore" }).exitCode === 0 ? ["sudo", "-n"] : null;
-  if (!disposable || !sudo || !Bun.which("apt-get")) {
+  if (!disposable || !sudo || !which("apt-get")) {
     log(`not installing ${bins.join(", ")} here (${!disposable ? "a shared machine: install them yourself" : !sudo ? "no root or passwordless sudo" : "no apt-get"})`);
     return bins;
   }
   const apt = [...new Set(bins.flatMap((b) => INSTALL[b]?.apt ?? []))];
-  if (bins.includes("cargo") && !Bun.which("curl")) apt.push("curl", "ca-certificates");
-  if (bins.includes("cargo") && !bins.includes("cc") && !Bun.which("cc")) apt.push("gcc", "libc6-dev");
+  if (bins.includes("cargo") && !which("curl")) apt.push("curl", "ca-certificates");
+  if (bins.includes("cargo") && !bins.includes("cc") && !which("cc")) apt.push("gcc", "libc6-dev");
   const env = { ...process.env, DEBIAN_FRONTEND: "noninteractive" };
   if (apt.length) {
     log(`installing ${apt.join(" ")} (apt)`);
@@ -243,7 +248,7 @@ export function installMissing(bins: string[], log: (m: string) => void): string
     if (r.exitCode !== 0) return bins;
     process.env.PATH = `${join(process.env.HOME ?? "/root", ".cargo", "bin")}:${process.env.PATH}`;
   }
-  return bins.filter((b) => !Bun.which(b));
+  return bins.filter((b) => !which(b));
 }
 
 export { NotPinned };

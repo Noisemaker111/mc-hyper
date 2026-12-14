@@ -31,6 +31,7 @@ import { exec } from "../lib/proc.ts";
 import { main, causeOf, type Run } from "../lib/run.ts";
 import { home } from "../lib/pack.ts";
 import { parseSummary, requireTiming } from "./summary.ts";
+import { which } from "../lib/machine.ts";
 
 const MC = "1.21.1"; // the version DensityBench.java is written against
 const NEOFORGE = "neoforge-21.1.268"; // tools/manifest.toml [loaders]: the fetched tree's srg jar (ATM10's loader release)
@@ -217,7 +218,7 @@ await main("density", () => {
   run.log(`vanilla ${jar}`);
   run.log(`jdk     ${java}`);
   const core = process.env.MCHYPER_DENSITY_CORE ?? String(Math.max(0, run.machine.cores - 1));
-  const taskset = Bun.which("taskset");
+  const taskset = which("taskset");
   const workdir = join(ROOT, ".runs", "density");
   mkdirSync(workdir, { recursive: true }); // vanilla's logger drops logs/ in the cwd; keep it out of the repo
   const profFile = join(workdir, "profile.collapsed");
@@ -270,7 +271,7 @@ await main("density", () => {
 async function calciteRun(run: Run, jar: string) {
   const bin = await calciteTerrain(run);
   const core = process.env.MCHYPER_DENSITY_CORE ?? String(Math.max(0, run.machine.cores - 1));
-  const taskset = Bun.which("taskset");
+  const taskset = which("taskset");
   await run.lease({ wait: !a["no-wait"] });
   const argv = [bin, "--jar", jar, "--seed", a.seed!, "--size", a.size!, "--repeats", a.repeats!, "--warmup", a.warmup!, "--exact", ...(dumpPath ? ["--dump", dumpPath] : [])];
   const row: Record<string, unknown> = { mc: MC, mode: "calcite", calcite: manifest.calcite.commit.slice(0, 12), profile: cargoProfile("calcite"), seed: a.seed, size: Number(a.size), repeats: Number(a.repeats), warmup: Number(a.warmup), core: taskset ? Number(core) : null, jar };
