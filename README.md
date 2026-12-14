@@ -14,6 +14,9 @@ It is not ready for real servers yet. This page says what works, what we measure
 | Calcite 26.4 beta 4 | 5.9–6.1 s | 25–27 s | 0.30 GB | 1.1 s |
 | vanilla 1.21.1 | 37.5–38.7 s | 167–170 s | 1.5–1.6 GB | 16–18 s |
 | All the Mods 10 (8.7, 1.21.1) | 86–88 s | 290–293 s | 8.0–8.5 GB | 151–166 s |
+| RLCraft (2.9.3, Forge 1.12.2)\* | 28–30 s | 54–56 s | 4.0–4.1 GB | 64–71 s |
+
+\*RLCraft ran on the busier dev-box (its vanilla 1.21.1 control there took 44.6 s, about 17% slower than above), and 1.12 has no `forceload`, so it is timed with Forge's own `/forge gen` over the same 32 × 32 area, which generated 737–786 new chunks per round on the main thread. Compare its CPU time, not its wall time, with the rows above.
 
 Calcite's own script on our Xeon E3-1270 v6 test box gave the same ratio (vanilla 18.4–19.7 s, Calcite 5.6–6.2 s).
 

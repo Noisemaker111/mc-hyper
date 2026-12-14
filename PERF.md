@@ -56,6 +56,8 @@ Forge Super-Heavy profile (main thread, ms/tick): entity ticking 414 (movement +
 | Calcite 26.4 beta 4 | quiet sandbox | 3 | 5.96 / 5.86 / 6.11 s | 25–27 s | 0.30–0.31 GB | 1.1–1.2 s |
 | vanilla 1.21.1 (-Xmx4G) | quiet sandbox | 3 | 37.74 / 37.52 / 38.72 s | 167–170 s | 1.50–1.64 GB | 16.2–18.0 s |
 | **ATM10 8.7** (its own user_jvm_args) | quiet sandbox | 3 | **88.14 / 86.22 / 88.19 s** | 290–293 s | 8.0–8.6 GB | **151–166 s** |
+| RLCraft 2.9.3 (Forge 1.12.2 14.23.5.2859, Java 8, -Xmx8G; the pack ships no JVM args) | dev-box (load 2.6–5.7), `/forge gen 520 64 520 1024 0` timed to its "Finished generating" line; 737 / 783 / 786 new chunks of the 1,024 positions | 3 | 28.05 / 29.89 / 30.48 s | 53.5–55.8 s | 4.04–4.07 GB | 64.1–70.8 s |
+| vanilla 1.21.1 control, same job | dev-box, forceload | 1 | 44.57 s | 179.5 s | 1.45 GB | 17.1 s |
 | ATM10 8.7 + `-XX:InitiatingHeapOccupancyPercent=45 -XX:G1MixedGCLiveThresholdPercent=85` | quiet sandbox | 3 | 86.99 / 90.24 / 91.41 s | 285–303 s | 8.1–8.7 GB | 156–161 s |
 | vanilla 26.4 (-Xmx4G) | Calcite's own script, interleaved, dev-box | 3 | 18.4 / 19.3 / 19.7 s | 96–101 s | 1.05–1.13 GB (VmHWM) | — |
 | Calcite 26.4 beta 4 | Calcite's own script, interleaved | 3 | 5.6 / 5.7 / 6.2 s | 26–27 s | 0.30–0.31 GB (VmHWM) | — |
