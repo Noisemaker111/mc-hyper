@@ -37,14 +37,19 @@ public final class Tests {
         if (classes != null) {
             run("zipswap: rewrites construction sites and the class still runs", () -> zipSwap(new File(classes)));
             run("rules: synthetic shapes match and decoys are rejected", () -> rules(new File(classes)));
-            run("tracking: patched sweep matches stock add/remove for every pair, skips most pairs", () -> tracking(new File(classes), "", false));
-            run("tracking: a wrong range mask is caught by the shadow and the sweep returns to stock", () -> tracking(new File(classes), "track", false));
-            run("tracking pass 2: barrier-kept positions and watcher bits match stock add/remove for every pair", () -> tracking(new File(classes), "", true));
-            run("tracking pass 2: a wrong range bound is caught by the shadow", () -> tracking(new File(classes), "track", true));
-            run("tracking pass 2: position writes the barrier misses are caught by the shadow", () -> tracking(new File(classes), "trackpos", true));
-            run("tracking: a real heavily modded tracker class stays stock (its range flag is rewritten after the compare)", () -> moddedTracker(new File(classes)));
+            run("tracking: patched sweep matches stock add/remove for every pair, skips most pairs", () -> tracking(new File(classes), "", false, false));
+            run("tracking: a wrong range mask is caught by the shadow and the sweep returns to stock", () -> tracking(new File(classes), "track", false, false));
+            run("tracking pass 2: barrier-kept positions and watcher bits match stock add/remove for every pair", () -> tracking(new File(classes), "", true, false));
+            run("tracking pass 2: a wrong range bound is caught by the shadow", () -> tracking(new File(classes), "track", true, false));
+            run("tracking pass 2: position writes the barrier misses are caught by the shadow", () -> tracking(new File(classes), "trackpos", true, false));
+            run("tracking with mod hooks past the compare: skipped pairs run the residual copy, every hook runs for every pair as in stock", () -> tracking(new File(classes), "", false, true));
+            run("tracking with mod hooks: a wrong range mask is caught by stock's own compare on sampled pairs", () -> tracking(new File(classes), "track", false, true));
+            run("tracking pass 2 with mod hooks: residual copy on stored positions, no-op adds and removes by bit, same events and hook calls", () -> tracking(new File(classes), "", true, true));
+            run("tracking pass 2 with mod hooks: a wrong range bound is caught", () -> tracking(new File(classes), "track", true, true));
+            run("tracking pass 2 with mod hooks: position writes the barrier misses are caught", () -> tracking(new File(classes), "trackpos", true, true));
+            run("tracking: a real heavily modded tracker class (hooks rewrite its range flag after the compare) is proved in residual mode", () -> moddedTracker(new File(classes)));
             run("tracking pass 2: a position whose coordinates are not final as defined (a mod accessor stripped final) is refused", Tests::mutablePosition);
-            run("tracking: a sweep proved on jar bytes goes stock before its first sweep when the defined tracker fails the proof", () -> moddedTrackerDefined(new File(classes)));
+            run("tracking: the real modded tracker as defined gets its residual copy: the update instruction for instruction but the compare", () -> moddedTrackerDefined(new File(classes)));
         }
         System.out.println(passed + " passed, " + failed + " failed, backend " + BACKEND + ", Java " + System.getProperty("java.version"));
         if (failed > 0) System.exit(1);
@@ -374,60 +379,116 @@ public final class Tests {
 
     /**
      * The fixture is a real server tracker class as defined by a running modded server (ATM10, NeoForge 1.21.1, every
-     * mixin applied; captured from the JVM, never from its jar): mods rewrote the boolean the range compare feeds, so
-     * an out-of-range pair can still be added. TrackShape must refuse every one-argument update in it, for that reason.
+     * mixin applied; captured from the JVM, never from its jar): two mods' hooks rewrite the boolean the range compare feeds,
+     * so an out-of-range pair can still be added. The strict proof (skip the pair) must not hold; the residual one must, on
+     * the one update that has the squared-distance compare, with the watcher set found past the hooks (for pass 2's bits).
      */
     static void moddedTracker(File root) throws Exception {
         byte[] bytes = java.nio.file.Files.readAllBytes(new File(root, "mchyper/test/fixture/atm10-tracked-entity.bin").toPath());
         final mchyper.shaded.asm.tree.ClassNode tc = new mchyper.shaded.asm.tree.ClassNode();
         new mchyper.shaded.asm.ClassReader(bytes).accept(tc, mchyper.shaded.asm.ClassReader.SKIP_FRAMES | mchyper.shaded.asm.ClassReader.SKIP_DEBUG);
+        // the position type as ATM10 defines it (Bumblezone's setters in it), so the proof follows subtract into its constructor
+        final mchyper.shaded.asm.tree.ClassNode vc = new mchyper.shaded.asm.tree.ClassNode();
+        new mchyper.shaded.asm.ClassReader(java.nio.file.Files.readAllBytes(new File(root, "mchyper/test/fixture/atm10-vec3.bin").toPath()))
+            .accept(vc, mchyper.shaded.asm.ClassReader.SKIP_FRAMES | mchyper.shaded.asm.ClassReader.SKIP_DEBUG);
         mchyper.patch.Sym.Classes classes = new mchyper.patch.Sym.Classes() {
-            @Override public mchyper.shaded.asm.tree.ClassNode get(String name) { return tc.name.equals(name) ? tc : null; }
+            @Override public mchyper.shaded.asm.tree.ClassNode get(String name) { return tc.name.equals(name) ? tc : vc.name.equals(name) ? vc : null; }
         };
-        boolean sawRangeFlagRewrite = false;
+        int proved = 0;
         for (mchyper.shaded.asm.tree.MethodNode m : tc.methods) {
             mchyper.shaded.asm.Type[] at = mchyper.shaded.asm.Type.getArgumentTypes(m.desc);
             if (at.length != 1 || at[0].getSort() != mchyper.shaded.asm.Type.OBJECT || mchyper.shaded.asm.Type.getReturnType(m.desc).getSort() != mchyper.shaded.asm.Type.VOID) continue;
+            mchyper.patch.TrackShape.Spec s;
             try {
-                mchyper.patch.TrackShape.analyze(classes, tc.name, m.name, m.desc);
-                throw new AssertionError(tc.name + "." + m.name + " was proved, but a mod rewrites its range flag");
+                s = mchyper.patch.TrackShape.analyze(classes, tc.name, m.name, m.desc);
             } catch (mchyper.patch.Sym.Fail e) {
-                if (e.getMessage().startsWith("out-of-range path calls ")) sawRangeFlagRewrite = true;
+                continue; // updates without the compare (removePlayer, broadcast...)
             }
+            proved++;
+            check(s.residual, m.name + " proved without residual mode, but hooks rewrite its range flag: " + s.summary);
+            check(s.residualWhy != null && s.residualWhy.startsWith("out-of-range path calls "), "residual for another reason: " + s.residualWhy);
+            int k = 0;
+            mchyper.shaded.asm.tree.AbstractInsnNode c = null;
+            for (mchyper.shaded.asm.tree.AbstractInsnNode p = m.instructions.getFirst(); p != null; p = p.getNext()) if (p.getOpcode() >= 0 && k++ == s.cmpAt) c = p;
+            check(c != null && c.getOpcode() == s.cmpOp && s.cmpOp == mchyper.shaded.asm.Opcodes.DCMPG, "compare ordinal " + s.cmpAt + " is not the dcmpg: " + c);
+            check(s.seenSet != null && "seenBy".equals(s.seenSet.name) && s.p2fail == null, "watcher set not found past the hooks: " + s.seenSet + " / " + s.p2fail);
+            check(s.range != null && s.range.toString().contains("getPlayerViewDistance"), "bound B: " + s.range);
         }
-        check(sawRangeFlagRewrite, "no update was refused for rewriting the range flag on the out-of-range path");
+        check(proved == 1, proved + " updates proved, expected updatePlayer only");
     }
 
     /**
      * The order a modded server loads in: the sweep class is rewritten first (its proof read the tracker's jar bytes), then the
-     * tracker is defined with mods' hooks in it. The re-proof on the defined bytes must refuse it, put every sweep over it in
-     * stock before any sweep runs, and drop the pass-2 spec so its watcher set is not wrapped.
+     * tracker is defined with mods' hooks in it. The re-proof on the defined bytes holds in residual mode, and the bytes the JVM
+     * gets carry the residual copy: the update instruction for instruction except the compare (pop2, pop2, iconst_1), frames,
+     * handlers and line numbers kept, plus the watcher set wrapped where pass 2 can use it.
      */
     static void moddedTrackerDefined(File root) throws Exception {
         byte[] bytes = java.nio.file.Files.readAllBytes(new File(root, "mchyper/test/fixture/atm10-tracked-entity.bin").toPath());
         String name = new mchyper.shaded.asm.ClassReader(bytes).getClassName();
         mchyper.shaded.asm.tree.ClassNode tc = new mchyper.shaded.asm.tree.ClassNode();
-        new mchyper.shaded.asm.ClassReader(bytes).accept(tc, mchyper.shaded.asm.ClassReader.SKIP_CODE);
+        new mchyper.shaded.asm.ClassReader(bytes).accept(tc, 0);
         ClassLoader loader = new java.net.URLClassLoader(new java.net.URL[0], null);
         mchyper.patch.TrackSweep.capture(loader, name, bytes);
-        // the update a sweep calls: the one-argument void method that fails on its out-of-range path
+        byte[] vec = java.nio.file.Files.readAllBytes(new File(root, "mchyper/test/fixture/atm10-vec3.bin").toPath());
+        mchyper.patch.TrackSweep.capture(loader, new mchyper.shaded.asm.ClassReader(vec).getClassName(), vec);
         String update = null, desc = null;
         for (mchyper.shaded.asm.tree.MethodNode m : tc.methods) {
             mchyper.shaded.asm.Type[] at = mchyper.shaded.asm.Type.getArgumentTypes(m.desc);
             if (at.length != 1 || at[0].getSort() != mchyper.shaded.asm.Type.OBJECT || !m.desc.endsWith(")V")) continue;
             try {
-                mchyper.patch.TrackShape.analyze(mchyper.patch.TrackSweep.classes(loader), name, m.name, m.desc);
+                if (mchyper.patch.TrackShape.analyze(mchyper.patch.TrackSweep.classes(loader), name, m.name, m.desc).residual) { update = m.name; desc = m.desc; }
             } catch (mchyper.patch.Sym.Fail e) {
-                if (e.getMessage().startsWith("out-of-range path calls ")) { update = m.name; desc = m.desc; }
+                // not the update
             }
         }
-        check(update != null, "no update in the fixture fails on its out-of-range path");
+        check(update != null, "no update in the fixture is proved in residual mode");
         int id = mchyper.bridge.Track.register("test.ModdedSweep.move", name, update, desc, "proved on jar bytes (test)");
         String why = mchyper.patch.TrackSweep.reprove(loader, name);
-        check(why != null && why.contains("out-of-range path calls "), "the defined tracker was proved: " + why);
+        check(why == null, "the defined tracker was refused: " + why);
         mchyper.bridge.Track.Site s = mchyper.bridge.Track.site(id);
-        check(s.state().equals("stock: " + why), "site not stock before its first sweep: " + s.state() + " / " + s.detail());
-        check(mchyper.patch.TrackPass2.wrapSeen(loader, name, bytes) == null, "the watcher set of an unproved tracker was wrapped");
+        check(!s.state().startsWith("stock"), "site stock before its first sweep: " + s.state());
+        byte[] out = mchyper.patch.TrackSweep.defined(loader, name, bytes);
+        check(out != null, "the defined tracker was handed to the JVM unchanged");
+        mchyper.shaded.asm.tree.ClassNode oc = new mchyper.shaded.asm.tree.ClassNode();
+        new mchyper.shaded.asm.ClassReader(out).accept(oc, 0);
+        mchyper.shaded.asm.tree.MethodNode orig = mchyper.patch.Sym.find(tc, update, desc), far = mchyper.patch.Sym.find(oc, mchyper.patch.TrackShape.FAR, desc);
+        check(far != null, "no " + mchyper.patch.TrackShape.FAR + desc + " in the defined bytes");
+        List<String> a = listing(orig), b = listing(far);
+        int diff = 0;
+        for (int i = 0, j = 0; i < a.size() || j < b.size(); i++, j++) {
+            if (i < a.size() && j < b.size() && a.get(i).equals(b.get(j))) continue;
+            // the one change: dcmpg -> pop2, pop2, iconst_1
+            check(diff++ == 0 && a.get(i).equals("op " + mchyper.shaded.asm.Opcodes.DCMPG) && b.get(j).equals("op " + mchyper.shaded.asm.Opcodes.POP2)
+                && b.get(j + 1).equals("op " + mchyper.shaded.asm.Opcodes.POP2) && b.get(j + 2).equals("op " + mchyper.shaded.asm.Opcodes.ICONST_1),
+                "residual copy differs at " + i + ": " + a.subList(i, Math.min(i + 3, a.size())) + " vs " + b.subList(j, Math.min(j + 3, b.size())));
+            j += 2;
+        }
+        check(diff == 1, "residual copy has " + diff + " changes, expected exactly the compare");
+        check(far.tryCatchBlocks.size() == orig.tryCatchBlocks.size(), "handlers not copied");
+        // and the original update is untouched
+        check(listing(mchyper.patch.Sym.find(oc, update, desc)).equals(a), "the stock update changed");
+    }
+
+    /** Real instructions and frames of a method, with labels as their position, for comparing a copy with its source. */
+    static List<String> listing(mchyper.shaded.asm.tree.MethodNode m) {
+        Map<mchyper.shaded.asm.tree.LabelNode, Integer> at = new HashMap<mchyper.shaded.asm.tree.LabelNode, Integer>();
+        int k = 0;
+        for (mchyper.shaded.asm.tree.AbstractInsnNode p = m.instructions.getFirst(); p != null; p = p.getNext()) if (p instanceof mchyper.shaded.asm.tree.LabelNode) at.put((mchyper.shaded.asm.tree.LabelNode) p, k++);
+        List<String> out = new ArrayList<String>();
+        for (mchyper.shaded.asm.tree.AbstractInsnNode p = m.instructions.getFirst(); p != null; p = p.getNext()) {
+            if (p instanceof mchyper.shaded.asm.tree.FrameNode) { out.add("frame " + ((mchyper.shaded.asm.tree.FrameNode) p).type + " " + ((mchyper.shaded.asm.tree.FrameNode) p).local + " " + ((mchyper.shaded.asm.tree.FrameNode) p).stack); continue; }
+            if (p.getOpcode() < 0) continue;
+            StringBuilder sb = new StringBuilder("op " + p.getOpcode());
+            if (p instanceof mchyper.shaded.asm.tree.JumpInsnNode) sb.append(" -> L").append(at.get(((mchyper.shaded.asm.tree.JumpInsnNode) p).label));
+            if (p instanceof mchyper.shaded.asm.tree.MethodInsnNode) { mchyper.shaded.asm.tree.MethodInsnNode mi = (mchyper.shaded.asm.tree.MethodInsnNode) p; sb.append(' ').append(mi.owner).append('.').append(mi.name).append(mi.desc); }
+            if (p instanceof mchyper.shaded.asm.tree.FieldInsnNode) { mchyper.shaded.asm.tree.FieldInsnNode fi = (mchyper.shaded.asm.tree.FieldInsnNode) p; sb.append(' ').append(fi.owner).append('.').append(fi.name); }
+            if (p instanceof mchyper.shaded.asm.tree.VarInsnNode) sb.append(" v").append(((mchyper.shaded.asm.tree.VarInsnNode) p).var);
+            if (p instanceof mchyper.shaded.asm.tree.IntInsnNode) sb.append(" #").append(((mchyper.shaded.asm.tree.IntInsnNode) p).operand);
+            if (p instanceof mchyper.shaded.asm.tree.LdcInsnNode) sb.append(" ldc ").append(((mchyper.shaded.asm.tree.LdcInsnNode) p).cst);
+            out.add(sb.toString());
+        }
+        return out;
     }
 
     /** Bumblezone's accessors make 1.21.1's Vec3 x/y/z non-final at run time (seen in ATM10's defined Vec3); this shape. */
@@ -455,7 +516,8 @@ public final class Tests {
         }
 
         @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
-            if (!name.startsWith("mchyper.test.fixture.TrackWorld") && !name.startsWith("mchyper.test.fixture.TrackDecoy")) return super.loadClass(name, resolve);
+            if (!name.startsWith("mchyper.test.fixture.TrackWorld") && !name.startsWith("mchyper.test.fixture.TrackHookWorld")
+                && !name.startsWith("mchyper.test.fixture.TrackDecoy")) return super.loadClass(name, resolve);
             synchronized (getClassLoadingLock(name)) {
                 Class<?> c = findLoadedClass(name);
                 if (c != null) return c;
@@ -463,10 +525,14 @@ public final class Tests {
                     byte[] b = java.nio.file.Files.readAllBytes(new File(root, name.replace('.', '/') + ".class").toPath());
                     String in = name.replace('.', '/');
                     if (patch) {
-                        if (mchyper.patch.TrackSweep.wanted(in)) {
+                        if (mchyper.patch.TrackSweep.wanted(in)) { // as the agent does when a tracker class is defined
                             mchyper.patch.TrackSweep.capture(this, in, b);
-                            byte[] w = mchyper.patch.TrackPass2.wrapSeen(this, in, b);
-                            if (w != null) b = w;
+                            String why = mchyper.patch.TrackSweep.reprove(this, in);
+                            if (why != null) rejected.add(why);
+                            else {
+                                byte[] w = mchyper.patch.TrackSweep.defined(this, in, b);
+                                if (w != null) b = w;
+                            }
                         }
                         if (mchyper.patch.TrackSweep.prefilter(b)) {
                             mchyper.patch.TrackSweep.Found f = mchyper.patch.TrackSweep.find(b, this, mchyper.patch.TrackSweep.classes(this));
@@ -507,19 +573,27 @@ public final class Tests {
         final Object w;
         final java.lang.reflect.Method track, move, seen;
         final List<String> events;
+        final boolean hooks;
 
         @SuppressWarnings("unchecked")
-        World(ClassLoader l) throws Exception {
-            Class<?> c = Class.forName("mchyper.test.fixture.TrackWorld", true, l);
+        World(ClassLoader l, boolean hooks) throws Exception {
+            this.hooks = hooks;
+            Class<?> c = Class.forName(hooks ? "mchyper.test.fixture.TrackHookWorld" : "mchyper.test.fixture.TrackWorld", true, l);
             w = c.getConstructor().newInstance();
             track = c.getMethod("track", mchyper.test.fixture.TrackMob.class, int.class);
             move = c.getMethod("move", mchyper.test.fixture.TrackMob.class);
             seen = c.getMethod("seen", mchyper.test.fixture.TrackMob.class);
             events = (List<String>) c.getField("events").get(w);
         }
+
+        Object field(String f) throws Exception { return w.getClass().getField(f).get(w); }
+        @SuppressWarnings("unchecked") List<mchyper.test.fixture.TrackPos> frames() throws Exception { return (List<mchyper.test.fixture.TrackPos>) field("frames"); }
+        @SuppressWarnings("unchecked") Map<mchyper.test.fixture.TrackMob, mchyper.test.fixture.TrackPos> cameras() throws Exception { return (Map<mchyper.test.fixture.TrackMob, mchyper.test.fixture.TrackPos>) field("cameras"); }
+        @SuppressWarnings("unchecked") Set<Integer> always() throws Exception { return (Set<Integer>) field("always"); }
+        String hookLog() throws Exception { return hooks ? field("hookCalls") + " calls, hash " + field("hookHash") : ""; }
     }
 
-    static void tracking(File root, String faultKind, boolean pass2) throws Exception {
+    static void tracking(File root, String faultKind, boolean pass2, boolean hooks) throws Exception {
         if (!mchyper.patch.TrackSweep.supported()) { System.out.println("  tracking: needs Java 15+ hidden classes, skipped on " + System.getProperty("java.version")); return; }
         if (pass2 && mchyper.patch.TrackPass2.inst == null) throw new AssertionError("pass 2 needs the test agent (bun agent/build.ts test runs with it)");
         boolean fault = !faultKind.isEmpty();
@@ -534,12 +608,13 @@ public final class Tests {
         Shadow.testSampling(fault ? 1000 : 12, 9);
         try {
             FixtureLoader stockL = new FixtureLoader(root, false), patchL = new FixtureLoader(root, true);
-            World stock = new World(stockL), patched = new World(patchL);
-            check(patchL.rewritten.contains("mchyper.test.fixture.TrackWorld"), "TrackWorld.move not rewritten; rejected: " + patchL.rejected);
-            // the decoy's out-of-range path writes a field: it must stay stock, with the reason recorded
+            World stock = new World(stockL, hooks), patched = new World(patchL, hooks);
+            String worldName = hooks ? "mchyper.test.fixture.TrackHookWorld" : "mchyper.test.fixture.TrackWorld";
+            check(patchL.rewritten.contains(worldName), worldName + ".move not rewritten; rejected: " + patchL.rejected);
+            // the decoy's range compare can run twice (a retry loop): it must stay stock, with the reason recorded
             Class.forName("mchyper.test.fixture.TrackDecoy", true, patchL);
-            check(!patchL.rewritten.contains("mchyper.test.fixture.TrackDecoy"), "decoy with a side effect on the out-of-range path was rewritten");
-            check(patchL.rejected.toString().contains("writes field"), "decoy rejected for the wrong reason: " + patchL.rejected);
+            check(!patchL.rewritten.contains("mchyper.test.fixture.TrackDecoy"), "decoy whose range compare can run twice was rewritten");
+            check(patchL.rejected.toString().contains("backward jump reaches the range compare"), "decoy rejected for the wrong reason: " + patchL.rejected);
 
             Random r = new Random(fault ? 7 : 42);
             List<mchyper.test.fixture.TrackMob> mobs = new ArrayList<mchyper.test.fixture.TrackMob>(), players = new ArrayList<mchyper.test.fixture.TrackMob>();
@@ -559,6 +634,12 @@ public final class Tests {
                 p.requested = 2 + r.nextInt(12);
                 players.add(p);
             }
+            if (hooks) for (World w : new World[] {stock, patched}) {
+                // a few watched spots, a few always-tracked entities: far pairs the hooks keep tracked
+                Random h = new Random(5);
+                for (int i = 0; i < 3; i++) w.frames().add(new mchyper.test.fixture.TrackPos(h.nextDouble() * 800 - 400, 64, h.nextDouble() * 800 - 400));
+                for (int i = 0; i < 6; i++) w.always().add(h.nextInt(600));
+            }
             int ticks = fault ? 40 : 250;
             for (int t = 0; t < ticks; t++) {
                 for (mchyper.test.fixture.TrackMob p : players) {
@@ -577,6 +658,12 @@ public final class Tests {
                     if (r.nextInt(50) == 0) m.hidden = !m.hidden;
                 }
                 if (r.nextInt(60) == 0) { int vd = 4 + r.nextInt(10); stock.w.getClass().getField("viewDistance").setInt(stock.w, vd); patched.w.getClass().getField("viewDistance").setInt(patched.w, vd); }
+                if (hooks && r.nextInt(10) == 0) {
+                    // a player mounts a camera somewhere far, or leaves it
+                    mchyper.test.fixture.TrackMob p = players.get(r.nextInt(players.size()));
+                    mchyper.test.fixture.TrackPos cam = r.nextBoolean() ? new mchyper.test.fixture.TrackPos(r.nextDouble() * 900 - 450, 64, r.nextDouble() * 900 - 450) : null;
+                    for (World w : new World[] {stock, patched}) { if (cam == null) w.cameras().remove(p); else w.cameras().put(p, cam); }
+                }
                 for (mchyper.test.fixture.TrackMob p : players) {
                     stock.move.invoke(stock.w, p);
                     patched.move.invoke(patched.w, p);
@@ -588,10 +675,24 @@ public final class Tests {
                     throw new AssertionError("tick " + t + ": events differ at " + i + ": stock " + stock.events.subList(i, Math.min(i + 5, stock.events.size()))
                         + " patched " + patched.events.subList(i, Math.min(i + 5, patched.events.size())));
                 }
+                check(stock.hookLog().equals(patched.hookLog()), "tick " + t + ": hooks ran differently: stock " + stock.hookLog() + ", patched " + patched.hookLog());
             }
             check(stock.events.size() > 500, "scenario too quiet: " + stock.events.size() + " events");
             mchyper.bridge.Track.Site s = mchyper.bridge.Track.site(mchyper.bridge.Track.sites() - 1);
             check(s.pass2() == pass2, "pass 2 " + (pass2 ? "not armed: " : "armed when off: ") + s.pass2State());
+            check(s.residual() == hooks, "residual mode " + s.residual() + " on " + worldName + ": " + s.detail());
+            if (hooks && !fault) {
+                check(s.residualPairs() > s.masks() * 300, "few pairs ran the residual copy: " + s.residualPairs() + " over " + s.masks() + " sweeps");
+                // far pairs the hooks keep tracked: an always-tracked entity is added for every player wherever they are
+                Set<String> adds = new HashSet<String>(stock.events);
+                int everywhere = 0;
+                for (int a : stock.always()) {
+                    int n = 0;
+                    for (mchyper.test.fixture.TrackMob p : players) if (p.id != a && adds.contains("+" + a + "/" + p.id)) n++;
+                    if (n >= players.size() - 1) everywhere++;
+                }
+                check(everywhere > 0, "no always-tracked entity was added for every player: the hooks never added a far pair");
+            }
             Shadow sh = Shadow.get("entity-tracking");
             if (fault) {
                 check(sh != null && sh.disabled() && sh.mismatches() > 0, "fault not caught: " + Shadow.report());

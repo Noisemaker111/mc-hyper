@@ -170,7 +170,7 @@ public final class Agent {
                 TrackSweep.capture(loader, name, bytes);
                 String why = tracking ? TrackSweep.reprove(loader, name) : null;
                 if (why != null) patch("entity.tracking", name.replace('/', '.'), "skipped", "per-pair update not proved on the defined class, its sweeps stay stock: " + why);
-                else if (tracking && reads.ensure() && visible(loader)) result = mchyper.patch.TrackPass2.wrapSeen(loader, name, bytes);
+                else if (tracking && reads.ensure() && visible(loader)) result = TrackSweep.defined(loader, name, bytes);
             }
             List<Discovery.Match> matches = discovery.observe(bytes, loaderName(loader));
             if (!patching) return null;

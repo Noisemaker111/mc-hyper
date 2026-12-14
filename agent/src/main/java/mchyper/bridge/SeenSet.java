@@ -25,6 +25,8 @@ final class SeenSet<E> extends AbstractSet<E> {
     }
 
     @Override public boolean remove(Object o) {
+        // absent by the watcher bit (kept equal to contains, checked on sampled sweeps): remove would change nothing
+        if (slot >= 0 && TrackStore.absent(this, o)) return false;
         boolean r = d.remove(o);
         if (r) TrackStore.seenChanged(this, o, false);
         return r;

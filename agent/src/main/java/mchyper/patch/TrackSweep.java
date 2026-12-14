@@ -57,6 +57,31 @@ public final class TrackSweep implements Opcodes {
         return null;
     }
 
+    /**
+     * The tracker's bytes as the agent hands them to the JVM, after {@link #reprove} accepted them: in residual mode the
+     * residual copy of the update is added (TrackShape.addFar), and for pass 2 the watcher set is wrapped (TrackPass2.wrapSeen).
+     * Null = unchanged. A residual spec whose copy cannot be added sends every sweep over the tracker to stock.
+     */
+    public static byte[] defined(ClassLoader loader, String name, byte[] bytes) {
+        byte[] b = bytes;
+        TrackShape.Spec s = TrackPass2.specs.get(name);
+        if (s != null && s.residual) {
+            ClassNode cn = new ClassNode();
+            new ClassReader(b).accept(cn, 0);
+            if (!TrackShape.addFar(cn, s)) {
+                Track.refuse(name, name.replace('/', '.') + "." + s.u + ": the residual copy could not be added to the bytes that were proved");
+                TrackPass2.specs.remove(name);
+                return null;
+            }
+            ClassWriter w = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+            cn.accept(w);
+            b = w.toByteArray();
+        }
+        byte[] wrapped = TrackPass2.wrapSeen(loader, name, b);
+        if (wrapped != null) b = wrapped;
+        return b == bytes ? null : b;
+    }
+
     static byte[] captured(ClassLoader loader, String name) {
         synchronized (captured) {
             Map<String, byte[]> m = captured.get(loader);
@@ -303,6 +328,8 @@ public final class TrackSweep implements Opcodes {
                 byte[] b = captured(tracker.getClassLoader(), s.t);
                 if (b == null) throw new Exception(s.t + " was defined before its sweep was patched, so its final bytes were not seen");
                 spec = TrackShape.analyze(classes(tracker.getClassLoader()), s.t, s.u, s.udesc);
+                if (spec.residual && !declares(tracker, TrackShape.FAR))
+                    throw new Exception(s.t + " needs the residual copy " + TrackShape.FAR + " but was defined without it");
                 Track.detail(s, spec.summary);
                 armed.put(s.id, spec);
             }
@@ -364,6 +391,11 @@ public final class TrackSweep implements Opcodes {
             storeSite = s;
             return "barrier on " + b[2] + (b[1] != null ? " (getter " + b[1] + ")" : "") + "; watcher sets wrapped" + (ownerFixed ? "; owner kept per slot" : "; owner read per pair (not final)");
         }
+    }
+
+    static boolean declares(Class<?> c, String method) {
+        for (Method m : c.getDeclaredMethods()) if (m.getName().equals(method)) return true;
+        return false;
     }
 
     /** Whether the instance field of a loaded class (looked up from it through its superclasses, as the JVM resolves it) is final. */
