@@ -43,6 +43,7 @@ public final class Tests {
             run("tracking pass 2: a wrong range bound is caught by the shadow", () -> tracking(new File(classes), "track", true));
             run("tracking pass 2: position writes the barrier misses are caught by the shadow", () -> tracking(new File(classes), "trackpos", true));
             run("tracking: a real heavily modded tracker class stays stock (its range flag is rewritten after the compare)", () -> moddedTracker(new File(classes)));
+            run("tracking pass 2: a position whose coordinates are not final as defined (a mod accessor stripped final) is refused", Tests::mutablePosition);
             run("tracking: a sweep proved on jar bytes goes stock before its first sweep when the defined tracker fails the proof", () -> moddedTrackerDefined(new File(classes)));
         }
         System.out.println(passed + " passed, " + failed + " failed, backend " + BACKEND + ", Java " + System.getProperty("java.version"));
@@ -427,6 +428,15 @@ public final class Tests {
         mchyper.bridge.Track.Site s = mchyper.bridge.Track.site(id);
         check(s.state().equals("stock: " + why), "site not stock before its first sweep: " + s.state() + " / " + s.detail());
         check(mchyper.patch.TrackPass2.wrapSeen(loader, name, bytes) == null, "the watcher set of an unproved tracker was wrapped");
+    }
+
+    /** Bumblezone's accessors make 1.21.1's Vec3 x/y/z non-final at run time (seen in ATM10's defined Vec3); this shape. */
+    static final class MutablePos { public double x, y, z; }
+
+    static void mutablePosition() {
+        check(mchyper.patch.TrackSweep.finalField(mchyper.test.fixture.TrackPos.class, "x"), "TrackPos.x is final");
+        check(!mchyper.patch.TrackSweep.finalField(MutablePos.class, "x"), "a non-final coordinate passed as final");
+        check(!mchyper.patch.TrackSweep.finalField(MutablePos.class, "w"), "a missing field passed as final");
     }
 
     // ---- entity tracking ----

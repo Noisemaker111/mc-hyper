@@ -353,12 +353,30 @@ public final class TrackSweep implements Opcodes {
             if (pos != null && (Double.doubleToRawLongBits(ops.vx(pos)) != Double.doubleToRawLongBits(ops.ex(first))
                 || Double.doubleToRawLongBits(ops.vz(pos)) != Double.doubleToRawLongBits(ops.ez(first))))
                 throw new Exception("the position accessors disagree on the first entry");
+            // the barrier sees writes of the entity's position reference only: the coordinates inside the position object must
+            // be final in the class as defined (a mod's accessor can strip final, then the object may change in place)
+            Class<?> posClass = Class.forName(spec.fxOwner.replace('/', '.'), false, s.tracker().getClassLoader());
+            for (String f : new String[] {spec.fx, spec.fz}) if (!finalField(posClass, f))
+                throw new Exception(spec.fxOwner.replace('/', '.') + "." + f + " is not final as defined, so a position can change without a write the barrier sees");
             String[] b = TrackPass2.barrier(spec, ent.getClass());
             boolean ownerFixed = spec.owner == null || finalField(classes(s.tracker().getClassLoader()), spec.owner.owner, spec.owner.name, spec.owner.desc);
             mchyper.bridge.TrackStore.start(s.ops(), Thread.currentThread(), b[0], b[1], ownerFixed);
             storeSite = s;
             return "barrier on " + b[2] + (b[1] != null ? " (getter " + b[1] + ")" : "") + "; watcher sets wrapped" + (ownerFixed ? "; owner kept per slot" : "; owner read per pair (not final)");
         }
+    }
+
+    /** Whether the instance field of a loaded class (looked up from it through its superclasses, as the JVM resolves it) is final. */
+    public static boolean finalField(Class<?> c, String name) {
+        for (; c != null; c = c.getSuperclass()) {
+            try {
+                int m = c.getDeclaredField(name).getModifiers();
+                return java.lang.reflect.Modifier.isFinal(m) && !java.lang.reflect.Modifier.isStatic(m);
+            } catch (NoSuchFieldException e) {
+                // declared higher up
+            }
+        }
+        return false;
     }
 
     /** Whether the instance field (resolved from owner up its superclasses, as the JVM does) is final; unreadable = no. */
