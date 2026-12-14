@@ -10,29 +10,35 @@
 //                                           with --compare, diff it against another dump in
 //                                           that format (tools/density/compare.ts)
 //   bun tools/density/run.ts --compiled     stock fill, plus the compiled-router point evaluator (see CompiledRouter.java)
+//   bun tools/density/run.ts --calcite      the same square through Calcite's worldgen (terrain_1211 example of the fork
+//                                           pinned in tools/manifest.toml [calcite], built with its pinned [cargo]
+//                                           profile `dist`; AGPL: fetched and built at run time, never vendored)
 //   bun tools/density/run.ts --profile      async-profiler (itimer) over the whole JVM run, collapsed stacks to .runs/density/profile.collapsed
 //   bun tools/density/run.ts --jar <server-...-srg.jar> [--libs <libraries dir>]
 //
-// Vanilla (Mojang-named -srg jar + libraries/) resolution, in order: --jar /
-// $MCHYPER_DENSITY_JAR (pass it in on a bare sandbox; libraries derived from its
-// libraries/net/minecraft/server/<ver>/ path, or --libs / $MCHYPER_DENSITY_LIBS), the
-// installed ATM10 server tree, then fetched: the NeoForge 21.1.268 installer run with
-// --installServer into the shared cache (its tree carries the same srg jar). JDK 21 comes
-// from ensureJdk in tools/lib/fetch.ts when present (fetches Temurin on a bare sandbox),
-// else jdk(). Nothing here needs systemd or a server: the box lease is a lock file and
-// the JVM is a plain pinned child. Pinned core: $MCHYPER_DENSITY_CORE.
+// Vanilla (Mojang-named -srg jar + libraries/): --jar (or $MCHYPER_DENSITY_JAR) with its libraries/ (derived from the
+// jar's libraries/net/minecraft/server/<ver>/ path, or --libs / $MCHYPER_DENSITY_LIBS); otherwise the NeoForge
+// installer pinned in tools/manifest.toml, run once with --installServer into the shared cache (its tree carries the
+// same srg jar). No local pack folder is assumed: on a fresh VM the same command fetches what it needs. JDK: the pinned
+// release Mojang ships 1.21.1 with. Each timing run appends a row to results/density-<date>.jsonl (median ns/chunk,
+// checksum, compiled speedup when --compiled) in `finally`, with its status. Pinned core: $MCHYPER_DENSITY_CORE.
 import { parseArgs } from "node:util";
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, renameSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { $ } from "bun";
-import { ROOT, CACHE, jdk } from "../lib/fetch.ts";
-import { waitForQuietBox, releaseBox } from "../lib/launch.ts";
+import { ROOT, CACHE, jdk, jdkTool, javaForMc, asmJar, asyncProfiler, download, gameJar } from "../lib/fetch.ts";
+import { loaderPin, manifest, cargoProfile } from "../lib/manifest.ts";
+import { exec } from "../lib/proc.ts";
+import { main, causeOf, type Run } from "../lib/run.ts";
+import { home } from "../lib/pack.ts";
 
-const log = (m: string) => console.error(`[density ${new Date().toLocaleTimeString("en-US", { hour12: false })}] ${m}`);
+const MC = "1.21.1"; // the version DensityBench.java is written against
+const NEOFORGE = "neoforge-21.1.268"; // tools/manifest.toml [loaders]: the fetched tree's srg jar (ATM10's loader release)
+
 const { values: a, positionals } = parseArgs({
   options: {
     nodes: { type: "boolean", default: false },
     compiled: { type: "boolean", default: false },
+    calcite: { type: "boolean", default: false },
     profile: { type: "boolean", default: false },
     seed: { type: "string", default: "12345" },
     size: { type: "string", default: "32" },
@@ -47,21 +53,11 @@ const { values: a, positionals } = parseArgs({
   },
   allowPositionals: true,
 });
-if (positionals.length) throw new Error(`unknown args: ${positionals.join(" ")}`);
-if (a.compare && !a.dump) throw new Error("--compare needs --dump (the Java fill to diff against)");
 // The JVM runs with cwd=.runs/density (below), so absolutize against the caller's cwd.
 const dumpPath = a.dump ? resolve(a.dump) : undefined;
 const comparePath = a.compare ? resolve(a.compare) : undefined;
-
-const home = (p: string) => resolve(p.replace(/^~(?=\/)/, process.env.HOME!));
-// ensureJdk (fetches Temurin when ~/.mmt/jdks lacks it) landed in fetch.ts after this
-// branch forked; use it when the tree provides it, else the local-only jdk() lookup.
-const fetchMod: any = await import("../lib/fetch.ts");
-const java: string = fetchMod.ensureJdk ? await fetchMod.ensureJdk(21) : jdk(21);
-const javac = resolve(dirname(java), "javac");
-const jarTool = resolve(dirname(java), "jar");
-
-const NEOFORGE = "21.1.268"; // the fetched-fallback installer (ATM10's loader release)
+const explicitJar = a.jar ?? process.env.MCHYPER_DENSITY_JAR;
+const explicitLibs = a.libs ?? process.env.MCHYPER_DENSITY_LIBS;
 
 /** libraries/ for a jar at libraries/net/minecraft/server/<ver>/<jar>, else the jar's own dir. */
 function libsForJar(jar: string): string {
@@ -69,46 +65,28 @@ function libsForJar(jar: string): string {
   return existsSync(join(derived, "net", "minecraft", "server")) ? derived : dirname(jar);
 }
 
-/** Fetched fallback: install NeoForge into the shared cache and use its tree's srg jar. */
-async function installedJar(): Promise<{ jar: string; libs: string }> {
-  const dir = join(CACHE, "density", `neoforge-${NEOFORGE}`);
+/** The pinned NeoForge installer, run once into the shared cache; its tree's srg jar is vanilla with Mojang names. */
+async function installedJar(run: Run, java: string): Promise<{ jar: string; libs: string }> {
+  const dir = join(CACHE, "density", NEOFORGE);
   const libs = join(dir, "libraries");
   const found = () => findFile(join(libs, "net", "minecraft", "server"), /-srg\.jar$/);
   let jar = found();
   if (!jar) {
-    const installer = join(CACHE, "density", `neoforge-${NEOFORGE}-installer.jar`);
-    if (!existsSync(installer)) {
-      mkdirSync(dirname(installer), { recursive: true });
-      log(`fetching NeoForge ${NEOFORGE} installer (no local vanilla jar; network needed once)`);
-      const res = await fetch(`https://maven.neoforged.net/releases/net/neoforged/neoforge/${NEOFORGE}/neoforge-${NEOFORGE}-installer.jar`);
-      if (!res.ok) throw new Error(`NeoForge installer fetch: ${res.status}`);
-      await Bun.write(installer + ".part", Buffer.from(await res.arrayBuffer()));
-      await $`mv ${installer + ".part"} ${installer}`.quiet();
-    }
-    log(`installing NeoForge ${NEOFORGE} server files into ${dir} (one-off, downloads libraries)`);
-    mkdirSync(dir, { recursive: true });
-    const proc = Bun.spawn([java, "-jar", installer, "--installServer", dir], { stdout: "inherit", stderr: "inherit" });
-    if ((await proc.exited) !== 0) throw new Error("NeoForge --installServer failed");
+    const pin = loaderPin(NEOFORGE);
+    const installer = await download(pin.url, join(CACHE, "density", `${NEOFORGE}-installer.jar`), pin);
+    run.log(`installing ${NEOFORGE} server files into ${dir} (one-off, downloads libraries)`);
+    const part = `${dir}.part-${process.pid}`;
+    rmSync(part, { recursive: true, force: true });
+    mkdirSync(part, { recursive: true });
+    const child = run.spawn("neoforge-install", [java, "-jar", installer, "--installServer", part], { cwd: part, quiet: true });
+    const e = await child.exited;
+    if (e.code !== 0) throw new Error(`NeoForge --installServer failed: ${child.describeExit()}`);
+    rmSync(dir, { recursive: true, force: true });
+    renameSync(part, dir);
     jar = found();
   }
   if (!jar) throw new Error(`NeoForge install at ${dir} produced no -srg jar under libraries/net/minecraft/server`);
   return { jar, libs };
-}
-
-/** Pass-in (--jar/env) first, then the installed ATM10 tree, then fetched. */
-async function resolveVanilla(): Promise<{ jar: string; libs: string }> {
-  const explicit = a.jar ?? process.env.MCHYPER_DENSITY_JAR;
-  if (explicit) {
-    const jar = home(explicit);
-    const libs = a.libs ?? process.env.MCHYPER_DENSITY_LIBS ? home(a.libs ?? process.env.MCHYPER_DENSITY_LIBS!) : libsForJar(jar);
-    if (!existsSync(jar)) throw new Error(`no vanilla jar at ${jar} (--jar)`);
-    if (!existsSync(libs)) throw new Error(`no libraries tree at ${libs} (--libs)`);
-    return { jar, libs };
-  }
-  const libs = home(process.env.MCHYPER_DENSITY_LIBS ?? "~/.mmt/packs/atm10-8.7/server/libraries");
-  const jar = findFile(join(libs, "net", "minecraft", "server"), /-srg\.jar$/);
-  if (jar) return { jar, libs };
-  return installedJar();
 }
 
 function findFile(dir: string, re: RegExp): string | undefined {
@@ -170,53 +148,94 @@ function classpath(jar: string, libs: string): string {
   return parts.join(":");
 }
 
-/** version.json out of the sibling -extra jar, via the JDK jar tool (no unzip needed). */
-async function extractVersion(extra: string, out: string) {
-  if (!existsSync(extra)) return;
-  const p = Bun.spawn([jarTool, "--extract", "--file", extra, "version.json"], { cwd: out, stdout: "ignore", stderr: "ignore" });
-  if ((await p.exited) !== 0 || !existsSync(join(out, "version.json")))
-    await $`unzip -p ${extra} version.json > ${join(out, "version.json")}`.quiet();
-}
-
-async function compile(cp: string, jar: string, extraCp = ""): Promise<string> {
+async function compile(java: string, cp: string, jar: string): Promise<string> {
   const src = join(ROOT, "tools", "density");
-  const out = join(ROOT, ".runs", "density", "classes");
+  const out = join(ROOT, ".runs", "density", `classes-${process.pid}`);
   rmSync(out, { recursive: true, force: true });
   mkdirSync(out, { recursive: true });
-  // The -srg jar carries no version.json, but SharedConstants.tryDetectVersion (needed
-  // before Bootstrap boots the registries) reads one from the classpath. The sibling
-  // -extra jar has it; put just that file at the classes root.
-  await extractVersion(jar.replace(/-srg\.jar$/, "-extra.jar"), out);
+  // The -srg jar carries no version.json, but SharedConstants.tryDetectVersion (needed before Bootstrap boots the
+  // registries) reads one from the classpath. The sibling -extra jar has it; put just that file at the classes root.
+  const extra = jar.replace(/-srg\.jar$/, "-extra.jar");
+  if (existsSync(extra)) await exec([jdkTool(java, "jar"), "--extract", "--file", extra, "version.json"], { cwd: out });
   const srcs = readdirSync(src).filter((f) => f.endsWith(".java")).map((f) => join(src, f));
-  await $`${javac} -proc:none -cp ${extraCp ? `${cp}:${extraCp}` : cp} -d ${out} ${srcs}`.quiet();
+  await exec([jdkTool(java, "javac"), "-proc:none", "-cp", cp, "-d", out, ...srcs]);
   return out;
 }
 
-const { jar, libs } = await resolveVanilla();
-// ASM (the compiler's bytecode emitter, CompiledRouter.java) rides on the compile/runtime
-// classpath in every mode so the harness sources always compile the same way; stock timing
-// and checksum code paths do not reference it. Cached by fetch.ts after one download.
-const asm = fetchMod.asmJar ? await fetchMod.asmJar() : join(CACHE, "lib", "asm-9.7.1.jar");
-const cp = classpath(jar, libs) + ":" + asm;
-const classes = await compile(cp, jar);
-log(`vanilla ${jar}`);
-log(`jdk     ${java}`);
+/** The pinned Calcite fork's terrain_1211 example, built once per commit with Calcite's measured profile (`dist`: its
+ * `release` is opt-level 1, and timing a `--release` build was one of the runs lost on 2026-12-13). */
+async function calciteTerrain(run: Run): Promise<string> {
+  const { repo, commit } = manifest.calcite;
+  const profile = cargoProfile("calcite");
+  const dir = join(CACHE, "calcite", commit.slice(0, 12));
+  const bin = join(dir, "target", profile, "examples", "terrain_1211");
+  if (existsSync(bin)) return bin;
+  if (!existsSync(join(dir, ".git"))) {
+    run.log(`fetching Calcite ${commit.slice(0, 12)} from ${repo}`);
+    mkdirSync(dir, { recursive: true });
+    await exec(["git", "init", "-q"], { cwd: dir });
+    await exec(["git", "fetch", "-q", "--depth", "1", repo, commit], { cwd: dir });
+    await exec(["git", "checkout", "-q", "FETCH_HEAD"], { cwd: dir });
+  }
+  // Calcite's own one fetch step (its tools/vanilla.sh: pinned vanilla jar, JDK, datagen, decompile) that its build reads
+  const version = readFileSync(join(dir, "vanilla.toml"), "utf8").match(/^version = "(.+)"$/m)?.[1];
+  if (version && !existsSync(join(dir, ".vanilla", version, "generated"))) {
+    run.log(`running Calcite's tools/vanilla.sh for ${version} (one-off: downloads and decompiles the vanilla server)`);
+    const v = run.spawn("calcite-vanilla", ["bash", "tools/vanilla.sh"], { cwd: dir, quiet: true });
+    if ((await v.exited).code !== 0) throw new Error(`Calcite's tools/vanilla.sh failed: ${v.describeExit()}`);
+  }
+  run.log(`cargo build --profile ${profile} -p calcite-worldgen --example terrain_1211 (Calcite ${commit.slice(0, 12)})`);
+  const b = run.spawn("calcite-build", ["cargo", "build", "--profile", profile, "-q", "-p", "calcite-worldgen", "--example", "terrain_1211"], { cwd: dir, quiet: true });
+  if ((await b.exited).code !== 0) throw new Error(`Calcite build failed: ${b.describeExit()}`);
+  if (!existsSync(bin)) throw new Error(`Calcite built but ${bin} is missing`);
+  return bin;
+}
 
-const core = process.env.MCHYPER_DENSITY_CORE ?? String(Math.max(0, (await import("node:os")).cpus().length - 1));
-const taskset = (await $`which taskset`.quiet().nothrow().text()).trim();
+/** key=value pairs from DensityBench's summary lines. */
+function parseSummary(lines: string[]) {
+  const r: Record<string, unknown> = {};
+  for (const raw of lines) {
+    const l = raw.replace(/^.*\[STDOUT\]: /, ""); // after Bootstrap, vanilla's log4j wraps System.out lines
+    let m;
+    if ((m = l.match(/^median(?:_fill)?_ns_per_chunk=([\d.]+)/))) r.medianNsPerChunk = Number(m[1]);
+    if ((m = l.match(/^repeats_ns_per_chunk=(.*)$/))) r.repeatsNsPerChunk = m[1];
+    if ((m = l.match(/^checksum=(\S+)/))) r.checksum = m[1];
+    if ((m = l.match(/^compiled_median stock_points=([\d.]+) compiled_points=([\d.]+) speedup=([\d.]+)/))) r.compiled = { stockPointsNs: Number(m[1]), compiledPointsNs: Number(m[2]), speedup: Number(m[3]) };
+    if ((m = l.match(/^compiled_density_hash=(\S+) stock_density_hash=(\S+) match=(\S+)/))) r.compiledMatch = m[3] === "true";
+  }
+  return r;
+}
 
-try {
-  await waitForQuietBox(log, !!a["no-wait"]);
+await main("density", () => {
+  if (positionals.length) throw new Error(`unknown args: ${positionals.join(" ")}`);
+  if (a.compare && !a.dump) throw new Error("--compare needs --dump (the Java fill to diff against)");
+  const files = [];
+  if (explicitJar) files.push({ path: home(explicitJar), what: "vanilla -srg jar (--jar)", fix: "point --jar at libraries/net/minecraft/server/<ver>/server-<ver>-srg.jar of a NeoForge install, or drop --jar to fetch the pinned one" });
+  if (explicitLibs) files.push({ path: home(explicitLibs), what: "libraries tree (--libs)", fix: "point --libs at the install's libraries/" });
+  if (comparePath) files.push({ path: comparePath, what: "dump to compare against (--compare)", fix: "write it first with --dump" });
+  return { jdks: [javaForMc(MC)], files, bins: [...(a.profile ? ["tar"] : []), ...(a.calcite ? ["git", "jq", "curl", "unzip", "bash"] : [])], cargo: a.calcite, vanilla: a.calcite ? [MC] : [], diskGb: a.calcite ? 4 : 1 };
+}, async (run) => {
+  const java = jdk(javaForMc(MC));
+  const { jar, libs } = explicitJar
+    ? { jar: home(explicitJar), libs: explicitLibs ? home(explicitLibs) : libsForJar(home(explicitJar)) }
+    : await installedJar(run, java);
+  // ASM (the compiler's bytecode emitter, CompiledRouter.java) rides on the classpath in every mode so the harness
+  // sources always compile the same way; stock timing and checksum paths do not reference it.
+  // Calcite reads worldgen data (data/minecraft/worldgen/...), which NeoForge keeps out of the -srg classes jar: give it
+  // Mojang's pinned 1.21.1 game jar, the same data the srg jar's game was built from
+  if (a.calcite) return calciteRun(run, await gameJar(MC));
+  const cp = classpath(jar, libs) + ":" + (await asmJar());
+  const classes = await compile(java, cp, jar);
+  run.log(`vanilla ${jar}`);
+  run.log(`jdk     ${java}`);
+  const core = process.env.MCHYPER_DENSITY_CORE ?? String(Math.max(0, run.machine.cores - 1));
+  const taskset = Bun.which("taskset");
   const workdir = join(ROOT, ".runs", "density");
   mkdirSync(workdir, { recursive: true }); // vanilla's logger drops logs/ in the cwd; keep it out of the repo
   const profFile = join(workdir, "profile.collapsed");
-  let apLib = "";
-  if (a.profile) {
-    const ap = fetchMod.asyncProfiler ? await fetchMod.asyncProfiler() : null;
-    if (!ap) throw new Error("--profile needs asyncProfiler() from tools/lib/fetch.ts");
-    apLib = ap.lib;
-    rmSync(profFile, { force: true });
-  }
+  const apLib = a.profile ? (await asyncProfiler()).lib : "";
+  if (a.profile) rmSync(profFile, { force: true });
+  await run.lease({ wait: !a["no-wait"] });
   const benchArgs = [
     `-Xmx${a.heap}`,
     ...(process.env.MCHYPER_NOPRUNE ? ["-Dmchyper.compiled.noprune=true"] : []),
@@ -229,19 +248,53 @@ try {
     ...(dumpPath ? ["--dump", dumpPath] : []),
     ...(a.compiled ? ["--compiled"] : []),
   ];
-  log(a.nodes ? "listing router nodes" : `timing on core ${core}${taskset ? "" : " (no taskset on this box)"}`);
-  const cmd = taskset ? [taskset, "-c", core, java, ...benchArgs] : [java, ...benchArgs];
-  const proc = Bun.spawn(cmd, { cwd: workdir, stdout: "inherit", stderr: "inherit" });
-  const code = await proc.exited;
-  if (code !== 0) throw new Error(`DensityBench exited ${code}`);
-  if (dumpPath && comparePath) {
-    const cmp = Bun.spawn([process.execPath, join(ROOT, "tools", "density", "compare.ts"), dumpPath, comparePath, "--size", a.size!], {
-      stdout: "inherit", stderr: "inherit",
-    });
-    const cmpCode = await cmp.exited;
-    if (cmpCode !== 0) process.exitCode = cmpCode; // 1 = mismatches found, 2 = compare failed
+  run.log(a.nodes ? "listing router nodes" : `timing on core ${core}${taskset ? "" : " (no taskset on this machine: unpinned)"}`);
+  const row: Record<string, unknown> = { mc: MC, mode: a.nodes ? "nodes" : a.compiled ? "compiled" : "stock", seed: a.seed, size: Number(a.size), repeats: Number(a.repeats), warmup: Number(a.warmup), core: taskset ? Number(core) : null, java, jar };
+  let status = "failed";
+  let child;
+  try {
+    child = run.spawn("density", taskset ? [taskset, "-c", core, java, ...benchArgs] : [java, ...benchArgs], { cwd: workdir, stdout: true });
+    const e = await child.exited;
+    if (e.code !== 0) throw new Error(`DensityBench failed: ${child.describeExit()}`);
+    Object.assign(row, parseSummary(child.lines));
+    rmSync(join(ROOT, ".runs", "density", `classes-${process.pid}`), { recursive: true, force: true });
+    status = "ok";
+  } catch (e) {
+    status = run.stopping ? "interrupted" : "failed";
+    row.cause = causeOf(e);
+    throw e;
+  } finally {
+    if (!a.nodes && !dumpPath) run.row(`density-${new Date().toISOString().slice(0, 10)}.jsonl`, { ...row, status });
   }
-  if (a.profile) log(existsSync(profFile) ? `profile: ${profFile}` : `profile: no file written to ${profFile} (profiler stop?)`);
-} finally {
-  releaseBox();
+  if (a.profile) run.log(existsSync(profFile) ? `profile: ${profFile}` : `profile: no file written to ${profFile} (profiler stop?)`);
+  if (dumpPath && comparePath) {
+    const cmp = run.spawn("compare", [process.execPath, join(ROOT, "tools", "density", "compare.ts"), dumpPath, comparePath, "--size", a.size!], { cwd: ROOT, stdout: true });
+    const e = await cmp.exited;
+    return e.code ?? 2; // 1 = mismatches found, 2 = compare failed
+  }
+});
+
+/** --calcite: the same seed and square through Calcite's terrain fill in exact 1.21.1 double semantics (`--exact`), on
+ * the same pinned core, reading the same srg jar's worldgen data; one row like the Java modes'. */
+async function calciteRun(run: Run, jar: string) {
+  const bin = await calciteTerrain(run);
+  const core = process.env.MCHYPER_DENSITY_CORE ?? String(Math.max(0, run.machine.cores - 1));
+  const taskset = Bun.which("taskset");
+  await run.lease({ wait: !a["no-wait"] });
+  const argv = [bin, "--jar", jar, "--seed", a.seed!, "--size", a.size!, "--repeats", a.repeats!, "--warmup", a.warmup!, "--exact", ...(dumpPath ? ["--dump", dumpPath] : [])];
+  const row: Record<string, unknown> = { mc: MC, mode: "calcite", calcite: manifest.calcite.commit.slice(0, 12), profile: cargoProfile("calcite"), seed: a.seed, size: Number(a.size), repeats: Number(a.repeats), warmup: Number(a.warmup), core: taskset ? Number(core) : null, jar };
+  let status = "failed";
+  try {
+    const child = run.spawn("calcite", taskset ? [taskset, "-c", core, ...argv] : argv, { cwd: join(ROOT, ".runs", "density"), stdout: true });
+    const e = await child.exited;
+    if (e.code !== 0) throw new Error(`terrain_1211 failed: ${child.describeExit()}`);
+    Object.assign(row, parseSummary(child.lines));
+    status = "ok";
+  } catch (e) {
+    status = run.stopping ? "interrupted" : "failed";
+    row.cause = causeOf(e);
+    throw e;
+  } finally {
+    if (!dumpPath) run.row(`density-${new Date().toISOString().slice(0, 10)}.jsonl`, { ...row, status });
+  }
 }

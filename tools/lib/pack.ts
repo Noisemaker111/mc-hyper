@@ -1,13 +1,16 @@
 // Shared modpack-server handling for chunks.ts, bench.ts and the bot join-check: a pack is an installed server
 // folder (its own user_jvm_args.txt and loader unix_args.txt, exactly as its run.sh launches it) or a server-files
-// zip URL downloaded and installed once into ~/.mmt/packs/<name>. Every run gets the whole folder as a hard-linked
-// tree (no extra disk, a fresh world); config/, kubejs/ and scripts/ are real copies, because mods and scripts
-// write into them. Not symlinks: with mods/ symlinked, NeoForge 21.1 could not read a mod mixin config through it
-// and the server stopped at start. JDKs come from ~/.mmt/jdks (downloaded from Adoptium when missing).
+// pinned pack name (tools/manifest.toml [packs]) downloaded, checked and installed once into ~/.mmt/packs/<name>.
+// Every run gets the whole folder as a hard-linked tree (no extra disk, a fresh world); config/, kubejs/ and scripts/
+// are real copies, because mods and scripts write into them. Not symlinks: with mods/ symlinked, NeoForge 21.1 could
+// not read a mod mixin config through it and the server stopped at start. The JDK is the one Mojang ships the pack's
+// Minecraft version with (tools/manifest.toml), never a per-loader constant.
 import { existsSync, mkdirSync, cpSync, rmSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve, basename } from "node:path";
-import { $ } from "bun";
-import { ensureJdk, forgeLatest } from "./fetch.ts";
+import { jdk, forgeLatest, download, javaForMc } from "./fetch.ts";
+import { packPin, loaderPin, manifest, NotPinned } from "./manifest.ts";
+import { PACKS } from "./machine.ts";
+import { exec, linkTree } from "./proc.ts";
 
 const log = (m: string) => console.error(`[pack ${new Date().toLocaleTimeString("en-US", { hour12: false })}] ${m}`);
 export const home = (p: string) => resolve(p.replace(/^~(?=\/)/, process.env.HOME!));
@@ -80,41 +83,57 @@ async function fetchLegacyInstaller(server: string): Promise<string> {
   const forgeVer = await forgeLatest(mc);
   if (!forgeVer) throw new Error(`${server}: Forge has no build for Minecraft ${mc}`);
   const name = `forge-${mc}-${forgeVer}-installer.jar`;
-  if (!existsSync(join(server, name))) { log(`no Forge installer in the pack files; fetching ${name} for Minecraft ${mc}`); await $`curl -fsSL --limit-rate 60M -o ${join(server, name)} ${`https://maven.minecraftforge.net/net/minecraftforge/forge/${mc}-${forgeVer}/${name}`}`; }
+  const url = `https://maven.minecraftforge.net/net/minecraftforge/forge/${mc}-${forgeVer}/${name}`;
+  let pin;
+  try { pin = loaderPin(`forge-${mc}-${forgeVer}`); }
+  catch { throw new NotPinned(`loader installer forge-${mc}-${forgeVer} (the pack ships none)`, `pin it with: bun tools/pin.ts loader forge-${mc}-${forgeVer} ${url}`); }
+  if (!existsSync(join(server, name))) { log(`no Forge installer in the pack files; fetching ${name} for Minecraft ${mc}`); await download(pin.url, join(server, name), pin); }
   return name;
 }
 
 /** Runs a loader installer in the pack dir, as a host does. Tweaker-era installers take the target path as an argument
  * and run on Java 8; modern ones install into the working directory. */
 export async function runPackInstaller(server: string, installer: string, optJava?: number) {
-  const mc = installer.match(/^forge-(\d+\.\d+(?:\.\d+)?)-/)?.[1];
+  const mc = installerMc(installer);
   const legacy = mc !== undefined && isLegacyMc(mc);
-  const javaMajor = optJava ?? (legacy ? 8 : 21);
+  // the installer runs on the JDK of the Minecraft version it installs; an installer whose version cannot be read
+  // from its name runs on the newest pinned JDK (modern installers run on any newer JDK)
+  const javaMajor = optJava ?? (mc ? javaForMc(mc) : Math.max(...Object.keys(manifest.jdk).map(Number)));
   log(`installing ${installer} on Java ${javaMajor}`);
-  const install = Bun.spawn([await ensureJdk(javaMajor), "-jar", installer, "--installServer", ...(legacy ? [server] : [])], { cwd: server, stdout: Bun.file(join(server, "install.log")), stderr: "inherit" });
-  if ((await install.exited) !== 0) throw new Error(`${installer} --installServer failed; see ${join(server, "install.log")}`);
+  const install = Bun.spawn([jdk(javaMajor), "-jar", installer, "--installServer", ...(legacy ? [server] : [])], { cwd: server, stdout: Bun.file(join(server, "install.log")), stderr: "inherit" });
+  if ((await install.exited) !== 0) throw new Error(`${installer} --installServer failed (exit ${install.exitCode}); see ${join(server, "install.log")}`);
 }
 
-/** `pack:<name>=<url of a server-files zip>` (e.g. `atm10-8.7=https://edge.forgecdn.net/files/10130/202/ServerFiles-8.7.zip`):
- * downloads and unpacks it to ~/.mmt/packs/<name>/server once and runs the loader installer it ships (or names), as a
- * host does; the zip is deleted afterwards. A pack zipped inside one top folder is used from that folder. */
-export async function packFromUrl(arg: string, opts: PackOpts = {}) {
-  const eq = arg.indexOf("=");
-  const url = arg.slice(eq + 1);
-  const name = eq > 0 ? arg.slice(0, eq) : basename(new URL(url).pathname).replace(/\.zip$/i, "");
-  const base = join(process.env.HOME!, ".mmt", "packs", name);
+/** The Minecraft version an installer installs: forge-<mc>-<ver>-installer.jar, or NeoForge's <minor>.<patch>.<build>
+ * (neoforge-21.1.268 is Minecraft 1.21.1). */
+export function installerMc(installer: string): string | undefined {
+  const f = installer.match(/^forge-(\d+\.\d+(?:\.\d+)?)-/)?.[1];
+  if (f) return f;
+  const n = installer.match(/^neoforge-(\d+)\.(\d+)\.\d+/);
+  if (n) return Number(n[2]) ? `1.${n[1]}.${n[2]}` : `1.${n[1]}`;
+  return undefined;
+}
+
+/** Whether a folder is an installed pack server: a modern loader's unix_args.txt, or a tweaker-era forge-<mc>-<ver>.jar. */
+const installed = (d: string) => existsSync(join(d, "libraries")) && (loaderArgsFile(d) !== undefined || legacyForgeJar(d) !== undefined);
+const topOf = (server: string) => { const d = readdirSync(server); return d.length === 1 && statSync(join(server, d[0])).isDirectory() ? join(server, d[0]) : server; };
+
+/** A pinned pack (tools/manifest.toml [packs]): its server-files zip is downloaded and sha256-checked once, unpacked to
+ * ~/.mmt/packs/<name>/server, and the loader installer it ships (or names) is run there, as a host does. A pack zipped
+ * inside one top folder is used from that folder. */
+export async function packFromPin(name: string, opts: PackOpts = {}) {
+  const pin = packPin(name);
+  const base = join(PACKS, name);
   let server = join(base, "server");
-  const top = () => { const d = readdirSync(server); return d.length === 1 && statSync(join(server, d[0])).isDirectory() ? join(server, d[0]) : server; };
-  // Already installed once: a modern pack has its loader unix_args.txt, a tweaker-era pack its forge-<mc>-<ver>.jar.
-  const installed = (d: string) => existsSync(join(d, "libraries")) && ((Bun.spawnSync(["find", join(d, "libraries"), "-name", "unix_args.txt"]).stdout.toString().split("\n").some((f) => /neoforge|minecraftforge/.test(f))) || legacyForgeJar(d) !== undefined);
-  if (existsSync(server) && installed(top())) return top();
+  if (existsSync(server) && installed(topOf(server))) return topOf(server);
   rmSync(server, { recursive: true, force: true });
   mkdirSync(server, { recursive: true });
   const zip = join(base, "server-files.zip");
-  log(`downloading ${url}`);
-  await $`curl -fsSL --limit-rate 60M -o ${zip} ${url}`;
-  await $`unzip -q -o ${zip} -d ${server} && rm ${zip}`;
-  server = top();
+  log(`downloading ${pin.url}`);
+  await download(pin.url, zip, pin);
+  await exec(["unzip", "-q", "-o", zip, "-d", server]);
+  rmSync(zip, { force: true });
+  server = topOf(server);
   if (legacyForgeJar(server) && existsSync(join(server, "libraries"))) return server; // the pack ships a ready-to-run tweaker-era install
   // The installer the pack ships, or (tweaker-era packs often ship none) the one for the Minecraft version its mods declare.
   const installer = readdirSync(server).find((f) => /(neoforge|forge)-.*-installer\.jar$/.test(f)) ?? await fetchLegacyInstaller(server);
@@ -122,17 +141,46 @@ export async function packFromUrl(arg: string, opts: PackOpts = {}) {
   return server;
 }
 
-/** The `pack:` argument spellings chunks.ts accepts: `<name>=<url>` installs/downloads once, anything else is a
- * server folder (`~` expands). Returns the installed server folder. */
+/** The `pack:` spellings: `<name>` (pinned in tools/manifest.toml), `<name>=<url>` (the same, the URL must match the
+ * pin), or a server folder (`~` expands). Returns the installed server folder. */
 export async function resolvePack(arg: string, opts: PackOpts = {}): Promise<string> {
-  return /=?https?:\/\//.test(arg) ? await packFromUrl(arg, opts) : home(arg);
+  const { name, url } = parsePackArg(arg);
+  if (name === undefined) return home(arg);
+  const pin = packPin(name);
+  if (url && url !== pin.url) throw new Error(`pack:${arg}: tools/manifest.toml pins ${name} to ${pin.url}, not ${url}; pin another name with: bun tools/pin.ts pack <name> ${url}`);
+  return packFromPin(name, opts);
+}
+
+/** `<name>` or `<name>=<url>` -> the pinned name; a path (has a /, starts with ~ or .) -> no name. */
+export function parsePackArg(arg: string): { name?: string; url?: string } {
+  const eq = arg.indexOf("=");
+  if (eq > 0 && /^https?:\/\//.test(arg.slice(eq + 1))) return { name: arg.slice(0, eq), url: arg.slice(eq + 1) };
+  if (/^https?:\/\//.test(arg)) throw new Error(`pack:${arg}: give the pack a name (pack:<name>, pinned with bun tools/pin.ts pack <name> <url>)`);
+  if (arg.includes("/") || arg.startsWith("~") || arg.startsWith(".")) return {};
+  return { name: arg };
+}
+
+/** The loader's unix_args.txt under libraries/ (NeoForge or Forge 1.17+), absolute, if installed. */
+export function loaderArgsFile(src: string): string | undefined {
+  const walk = (d: string, depth: number): string | undefined => {
+    if (depth > 8) return undefined;
+    let ents; try { ents = readdirSync(d, { withFileTypes: true }); } catch { return undefined; }
+    for (const e of ents) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) { const hit = walk(p, depth + 1); if (hit) return hit; }
+      else if (e.name === "unix_args.txt" && /neoforge|minecraftforge/.test(p)) return p;
+    }
+    return undefined;
+  };
+  for (const sub of [["net", "neoforged"], ["net", "minecraftforge"]]) { const hit = walk(join(src, "libraries", ...sub), 0); if (hit) return hit; }
+  return undefined;
 }
 
 /** Copies a pack's server folder into a run dir: the whole tree hard-linked, config//kubejs//scripts/ as real
  * copies (mods and scripts write into them), and no world/properties/logs carried over (the caller owns those). */
 export function packPrepare(src: string): (dir: string) => Promise<void> {
   return async (dir: string) => {
-    await $`cp -al ${src}/. ${dir}/`.quiet();
+    linkTree(src, dir);
     for (const d of ["config", "kubejs", "scripts"]) if (existsSync(join(src, d))) { rmSync(join(dir, d), { recursive: true }); cpSync(join(src, d), join(dir, d), { recursive: true }); }
     for (const f of ["world", "server.properties", "eula.txt", "logs", "crash-reports"]) rmSync(join(dir, f), { recursive: true, force: true });
   };
@@ -156,10 +204,11 @@ export async function packLaunchInfo(srcIn: string, opts: PackOpts = {}): Promis
   const labelBase = `${src.match(/\/packs\/([^/]+)\//)?.[1] ?? basename(resolve(src, ".."))}`;
   const prepare = packPrepare(src);
   const heap = opts.heap ?? "4G";
-  const argsFile = existsSync(join(src, "libraries")) ? (await $`find ${join(src, "libraries")} -name unix_args.txt`.quiet().text()).split("\n").filter((f) => /neoforge|minecraftforge/.test(f))[0] : undefined;
+  const argsFile = loaderArgsFile(src);
   if (argsFile) {
-    const javaMajor = opts.java ?? 21;
-    await ensureJdk(javaMajor);
+    const mc = packMcFromArgs(argsFile, src);
+    if (!mc && !opts.java) throw new Error(`${src}: cannot tell its Minecraft version (no --fml.mcVersion in ${argsFile}, no minecraft server jar under libraries/), so not its JDK; pass --java <major>`);
+    const javaMajor = opts.java ?? javaForMc(mc!);
     const userArgs = join(src, "user_jvm_args.txt");
     const userTextRaw = existsSync(userArgs) ? readFileSync(userArgs, "utf8") : undefined;
     // Strip `#` comments before reading flags: pack files document an example `-Xmx3G` in a comment before the real one.
@@ -168,7 +217,7 @@ export async function packLaunchInfo(srcIn: string, opts: PackOpts = {}): Promis
     const argsText = readFileSync(argsFile, "utf8");
     const loader = /\/neoforged\/neoforge\//.test(argsFile) || /--fml\.neoForgeVersion\b/.test(argsText) ? "neoforge" as const : "forge" as const;
     return {
-      src, labelBase, gen: "forceload" as const, loader, mc: packMcFromArgs(argsFile, src), javaMajor,
+      src, labelBase, gen: "forceload" as const, loader, mc, javaMajor,
       heapMb: userText ? heapMbOf(userText) : undefined, userJvmArgs: userText ? userArgs : undefined,
       argsFileRel: argsFile.slice(src.length + 1), levelType: packProps["level-type"] ?? "minecraft:normal", packProps,
       jvmArgsBase: [existsSync(userArgs) ? `@${userArgs}` : `-Xmx${heap}`],
@@ -180,12 +229,12 @@ export async function packLaunchInfo(srcIn: string, opts: PackOpts = {}): Promis
   // caller's heap applies, as it does for vanilla.
   const legacyJar = legacyForgeJar(src);
   if (!legacyJar) throw new Error(`${src}: no loader unix_args.txt under libraries/ and no legacy Forge launch jar (forge-<mc>-<ver>.jar) at its root (run the pack's installer with --installServer first; pack:<name>=<url> does this)`);
-  const javaMajor = opts.java ?? 8;
-  await ensureJdk(javaMajor);
+  const legacyMc = legacyJar.match(/^forge-(\d+\.\d+(?:\.\d+)?)-/)?.[1];
+  const javaMajor = opts.java ?? javaForMc(legacyMc ?? "1.12.2");
   const userJvm = join(src, "user_jvm_args.txt");
   const packArgs = existsSync(userJvm) ? readFileSync(userJvm, "utf8").split("\n").map((l) => l.replace(/#.*$/, "").trim()).filter(Boolean).join(" ").split(/\s+/) : [`-Xmx${heap}`];
   return {
-    src, labelBase, gen: "forge-gen" as const, loader: "forge", mc: legacyJar.match(/^forge-(\d+\.\d+(?:\.\d+)?)-/)?.[1], javaMajor,
+    src, labelBase, gen: "forge-gen" as const, loader: "forge", mc: legacyMc, javaMajor,
     heapMb: heapMbOf(packArgs.join(" ")), legacyJar, levelType: packProps["level-type"] ?? "DEFAULT", packProps,
     jvmArgsBase: packArgs, memoryMaxMb: (heapMbOf(packArgs.join(" ")) ?? heapMbOf(heap) ?? 4) * 1024 + 6144, prepare,
   };

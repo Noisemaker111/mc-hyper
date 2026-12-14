@@ -5,30 +5,36 @@
 //   bun tools/bench.ts ab --target T --scenario S --repeat 3 [--a-agent J] [--b-agent J] [--b-jvm-arg X]...  (interleaved A,B,A,B…)
 //   bun tools/bench.ts report [results/<file>.jsonl] [--vs results/<other>.jsonl]
 //   bun tools/bench.ts template --target T --scenario S        (pregenerate the world all runs of that layout copy)
-// Every JVM and bot process runs in a systemd --user scope and is stopped by this tool, also on failure and Ctrl-C.
+// Every JVM and bot process is a child of the run (tools/lib/run.ts): a capped systemd scope where the machine has one,
+// a process group elsewhere, stopped by the one stop sequence on success, failure and Ctrl-C. A run that fails still
+// writes its results file, with status and cause in the run line.
 import { parseArgs } from "node:util";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, rmSync, cpSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, rmSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, basename, resolve } from "node:path";
-import { $ } from "bun";
 import { TARGETS, SCENARIOS, resolveTarget, type Target, type Scenario } from "./targets.ts";
-import { ROOT, CACHE, asyncProfiler, netswapAgent } from "./lib/fetch.ts";
-import { runCleanups, stopScope, onCleanup } from "./lib/server.ts";
-import { prepareServer, cgroupOf, waitForQuietBox as waitForQuietBoxIn, startServer as startServerIn, releaseBox, detachStrace, type Prepared } from "./lib/launch.ts";
-import { threadIo, summary, cgroupCpuUs, cgroupMemBytes, boxCpu, loadavg, mean, stdev } from "./lib/stats.ts";
+import { ROOT, CACHE, asyncProfiler, netswapAgent, javaForMc } from "./lib/fetch.ts";
+import { prepareServer, startServer as startServerIn, detachStrace, type Prepared } from "./lib/launch.ts";
+import { threadIo, summary, boxCpu, loadavg, mean, stdev } from "./lib/stats.ts";
 import { readNbtFile } from "./lib/nbt.ts";
 import { CAPTURE_TICKS, VIEW, layoutKey, baseArea, forceloadCmds, waitLoaded, writeDatapack, copyWorld, templateDir, hasTemplate } from "./lib/world.ts";
 import { summariseProfile } from "./lib/profile.ts";
+import { main, causeOf, gitHead, type Run, type Child } from "./lib/run.ts";
+import { RESULTS, machine, type Needs } from "./lib/machine.ts";
+import { parsePackArg, home } from "./lib/pack.ts";
+import { exec } from "./lib/proc.ts";
+import type { Server } from "./lib/server.ts";
 
-const RESULTS = join(ROOT, "results");
 const RUNS = join(ROOT, ".runs", "runs");
-const log = (m: string) => console.error(`[bench ${new Date().toLocaleTimeString("en-US", { hour12: false })}] ${m}`);
+let run!: Run;
+const log = (m: string) => run.log(m);
 
 const { values: a, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     target: { type: "string", default: "vanilla-1.21.1" },
     scenario: { type: "string", default: "heavy" },
+    heap: { type: "string" }, // MB, overrides a vanilla target's heap (recorded as meta.heapMb); for smoke checks on small runners, never for baselines
     agent: { type: "string" },
     "jvm-arg": { type: "string", multiple: true, default: [] },
     "a-agent": { type: "string" },
@@ -56,9 +62,9 @@ const { values: a, positionals } = parseArgs({
 interface Variant { name: string; agent?: string; jvmArgs: string[] }
 
 const serverDirFor = (id: string) => join(RUNS, id);
-const waitForQuietBox = () => waitForQuietBoxIn(log, !!a["no-wait"]);
+const waitForQuietBox = () => run.lease({ wait: !a["no-wait"] });
 const startServer = (id: string, t: Target, prep: Prepared, dir: string, extraJvm: string[], probeOut: string) =>
-  startServerIn({ id, t, prep, dir, extraJvm, probeOut, cpus: Number(a["server-cpus"]), strace: a.strace ? join(dir, "strace.txt") : undefined,
+  startServerIn(run, { id, t, prep, dir, extraJvm, probeOut, cpus: Number(a["server-cpus"]), strace: a.strace ? join(dir, "strace.txt") : undefined,
     // A pack's own generation-relevant properties (level-type, difficulty, ...) come first; the bench's fixed
     // measurement properties (view/simulation distance, chunk writes, ...) always win over them.
     properties: { ...(prep.packProps ?? {}), "allow-flight": true, "view-distance": VIEW, "simulation-distance": VIEW, "sync-chunk-writes": false, "network-compression-threshold": 256, "rate-limit": 0 } });
@@ -70,36 +76,27 @@ function swarmWithStdin(id: string, t: Target, s: Scenario, port: number, out: s
   const plan = { groups: s.groups, flyY: s.flyY, speed: speed ?? s.speed, radii: s.radii };
   const planFile = out.replace(/\.jsonl$/, ".plan.json");
   writeFileSync(planFile, JSON.stringify(plan));
-  const unit = `mchyper-bots-${id}`;
   // Loader handshake and (NeoForge) channel negotiation, reusing the learned set when one is cached for this pack.
   const loaderArgs = t.loader === "neoforge"
     ? o.channelsFile ? ["--neoforge-channels", o.channelsFile] : ["--neoforge", ...(o.packDir ? ["--pack-dir", o.packDir] : [])]
     : t.loader === "forge" ? ["--forge"] : [];
   const adhoc = [...new Set(o.adhocChannels ?? [])];
-  const argv = ["systemd-run", "--user", "--scope", "--quiet", `--unit=${unit}`, "-p", `CPUQuota=${Math.round(Number(a["bot-cpus"]) * 100)}%`, "-p", "MemoryMax=4096M",
-    process.execPath, join(ROOT, "tools", "bot", "swarm.ts"), "--port", String(port), "--version", t.protocol, ...loaderArgs, ...(adhoc.length ? ["--adhoc-channels", adhoc.join(",")] : []),
+  const argv = [process.execPath, join(ROOT, "tools", "bot", "swarm.ts"), "--port", String(port), "--version", t.protocol, ...loaderArgs, ...(adhoc.length ? ["--adhoc-channels", adhoc.join(",")] : []),
     // NeoForge configuration (registry sync per bot) is seconds of main-thread work per join; staggering joins
     // keeps the server's keepalive timeout from dropping bots that queued behind it. The swarm also reconnects drops.
     ...(t.loader === "neoforge" ? ["--join-gap-ms", "500"] : []),
     "--count", String(count), "--plan", planFile, "--out", out, "--view", String(VIEW)];
-  const proc = Bun.spawn(argv, { cwd: ROOT, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
-  const remove = onCleanup(async () => { try { proc.stdin.write("stop\n"); proc.stdin.end(); } catch {} await Promise.race([proc.exited, Bun.sleep(3000)]); await stopScope(unit); });
-  const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
-  const spawned = (async () => {
-    let buf = "";
-    const dec = new TextDecoder();
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) throw new Error("swarm exited before all bots spawned");
-      buf += dec.decode(value);
-      const nl = buf.indexOf("\n");
-      if (nl >= 0) return JSON.parse(buf.slice(0, nl));
-    }
-  })();
+  const child: Child = run.spawn(`bots-${id.slice(-24)}`, argv, { cwd: ROOT, stdin: "pipe", stopLine: "stop", cpuQuotaPct: Math.round(Number(a["bot-cpus"]) * 100), memoryMaxMb: 4096, logFile: out.replace(/\.jsonl$/, ".swarm.log") });
+  // the swarm prints {"event":"spawned",...} on stdout once every bot joined; its own log lines go to stderr
+  const spawned = new Promise<any>((res, rej) => {
+    child.onLine = (line) => { if (line.startsWith("{")) { try { const m = JSON.parse(line); if (m.event === "spawned") { child.onLine = null; res(m); } } catch {} } };
+    child.exited.then(() => rej(new Error(`swarm exited before all bots spawned: ${child.describeExit()}`)));
+  });
+  spawned.catch(() => {});
   return {
-    unit, proc, spawned,
-    go: () => proc.stdin.write("go\n"),
-    stop: async () => { try { proc.stdin.write("stop\n"); proc.stdin.end(); } catch {} await Promise.race([proc.exited, Bun.sleep(5000)]); await stopScope(unit); remove(); },
+    child, spawned,
+    go: () => child.write(["go"]),
+    stop: async () => { await child.stop({ stallS: 5 }); },
   };
 }
 
@@ -124,14 +121,13 @@ async function ensureTemplate(t: Target, s: Scenario, prep: Prepared) {
     for (const g of s.groups) {
       const area = baseArea(s, g);
       for (const c of forceloadCmds(area, "add")) log(`  ${c}: ${await rcon.cmd(c)}`);
-      await waitLoaded(rcon, area, 30 * 60_000, log);
+      await waitLoaded(s0, area, log);
       for (const c of forceloadCmds(area, "remove")) await rcon.cmd(c);
       log(`  base ${g.cx},${g.cz} generated`);
     }
     await rcon.cmd("save-all flush");
   } finally {
     await s0.stop();
-    releaseBox();
   }
   for (const f of ["probe.jsonl", "console.log", "logs", "crash-reports"]) rmSync(join(dir, f), { recursive: true, force: true });
   // A pack template dir held a whole (hard-linked) pack copy just to boot once; keep only the world. Removing
@@ -166,7 +162,7 @@ function neoforgeChannelsCacheFile(t: Target): string | undefined {
  * the negotiated set (harvesting candidates from the pack's jars), and if the server log then names a payload it
  * cannot send to an undeclared channel, that channel joins the ad-hoc set and the swarm reconnects — the same
  * loop join-check runs, driven here off the live server's log. The full learned set is cached for the next run. */
-async function spawnSwarmWithLearning(id: string, t: Target, s: Scenario, port: number, server: any, botsOut: string) {
+async function spawnSwarmWithLearning(id: string, t: Target, s: Scenario, port: number, server: Server, botsOut: string) {
   const cacheFile = neoforgeChannelsCacheFile(t);
   const readCache = () => { try { return cacheFile && existsSync(cacheFile) ? JSON.parse(readFileSync(cacheFile, "utf8")) : undefined; } catch { return undefined; } };
   let channelsFile = cacheFile && !a["fresh-channels"] ? readCache() && cacheFile : undefined;
@@ -186,7 +182,7 @@ async function spawnSwarmWithLearning(id: string, t: Target, s: Scenario, port: 
       (async () => {
         while (!settled) {
           for (const [channel, n] of blockedPayloadCounts(server)) if (n > (baseCounts.get(channel) ?? 0) && !adhoc.includes(channel)) return { kind: "blocked" as const, channel };
-          await Bun.sleep(250); // watch-run: ok (polls the server log tail; the swarm has no event for a blocked channel)
+          await Promise.race([Bun.sleep(250), server.child!.died()]); // watch-run: ok (polls the server log tail; the swarm has no event for a blocked channel)
         }
         return { kind: "blocked" as const, channel: "" };
       })(),
@@ -233,13 +229,15 @@ async function runOnce(o: RunOpts) {
   const extra = [...(v.agent ? [`-javaagent:${v.agent}`] : []), ...v.jvmArgs];
   log(`run ${id}: ${s.bots} bots, ${s.entitiesPerGroup * s.groups.length} summoned entities, ${s.warmupS}s warmup + ${s.measureS}s measure`);
   const startedAt = Date.now();
-  const server = await startServer(id, t, prep, dir, extra, probeOut);
-  const bootMs = Date.now() - startedAt;
-  const rcon = server.rcon!;
+  const result: any = { meta: null, windows: [], summary: null };
+  const baseMeta = { type: "run", id, target: t.id, targetSpec: t.pack ? `pack:${t.pack}` : t.id, mc: t.mc, loader: t.loader, scenario: s.id, variant: v.name, agent: v.agent ? basename(v.agent) : null, jvmArgs: v.jvmArgs, tag: o.tag, group: o.group ?? null, rep: o.rep ?? null, profiled: o.profile, startedAt: new Date(startedAt).toISOString() };
+  let server: Server | undefined;
   let swarm: ReturnType<typeof swarmWithStdin> | null = null;
   let captureFrom = "";
-  const result: any = { meta: null, windows: [], summary: null };
   try {
+  server = await startServer(id, t, prep, dir, extra, probeOut);
+  const bootMs = Date.now() - startedAt;
+  const rcon = server.rcon!;
     let spawnedOk = 0;
     if (s.bots > 0) {
       const spawned = await spawnSwarmWithLearning(id, t, s, server.spec.port, server, botsOut);
@@ -255,7 +253,7 @@ async function runOnce(o: RunOpts) {
       for (const g of s.groups) {
         const area = { x0: (g.cx - 96) >> 4, z0: (g.cz - 96) >> 4, x1: (g.cx + 96) >> 4, z1: (g.cz + 96) >> 4 };
         for (const c of forceloadCmds(area, "add")) await rcon.cmd(c);
-        await waitLoaded(rcon, area, 5 * 60_000, log);
+        await waitLoaded(server, area, log);
         const r = await rcon.cmd(`execute positioned ${g.cx} 0 ${g.cz} run function mchyper:spawn`);
         log(`  base ${g.cx},${g.cz}: ${r.trim() || "spawned"}`);
         for (const c of forceloadCmds(area, "remove")) await rcon.cmd(c);
@@ -265,11 +263,11 @@ async function runOnce(o: RunOpts) {
     log(`entities after setup: ${entStart}`);
     swarm?.go();
     log(`warmup ${s.warmupS}s`);
-    await Bun.sleep(s.warmupS * 1000);
+    await Promise.race([Bun.sleep(s.warmupS * 1000), server.child!.died()]);
 
     const measureS = Number(a["measure-s"] ?? s.measureS);
-    const cgServer = await cgroupOf(server.unit), cgBots = swarm ? await cgroupOf(swarm.unit) : "";
-    const c0 = { srv: cgroupCpuUs(cgServer), bots: cgBots ? cgroupCpuUs(cgBots) : 0, box: boxCpu(), wall: performance.now() };
+    const srvChild = server.child!, botsChild = swarm?.child;
+    const c0 = { srv: srvChild.cpuUs(), bots: botsChild ? botsChild.cpuUs() : 0, box: boxCpu(), wall: performance.now() };
     const t0 = Date.now();
     const io0 = threadIo(server.pid);
     let profFile = "";
@@ -277,20 +275,20 @@ async function runOnce(o: RunOpts) {
     if (o.profile) {
       const ap = await asyncProfiler();
       profFile = join(dir, "profile.collapsed");
-      prof = $`${ap.bin} -e itimer -i 1ms -d ${measureS} --sig -t -o collapsed -f ${profFile} ${server.pid}`.quiet().nothrow();
+      prof = exec([ap.bin, "-e", "itimer", "-i", "1ms", "-d", String(measureS), "--sig", "-t", "-o", "collapsed", "-f", profFile, String(server.pid)], { allowFail: true });
     }
     const windows: any[] = [];
     const loads: number[] = [];
     const wS = 10;
     let prev = c0;
     for (let w = 0; w < measureS / wS; w++) {
-      await Bun.sleep(wS * 1000);
-      const c = { srv: cgroupCpuUs(cgServer), bots: cgBots ? cgroupCpuUs(cgBots) : 0, box: boxCpu(), wall: performance.now() };
+      await Promise.race([Bun.sleep(wS * 1000), srvChild.died()]);
+      const c = { srv: srvChild.cpuUs(), bots: botsChild ? botsChild.cpuUs() : 0, box: boxCpu(), wall: performance.now() };
       const wallUs = (c.wall - prev.wall) * 1000;
-      const boxPct = (100 * (c.box.busy - prev.box.busy)) / (c.box.total - prev.box.total) * 8; // in cores*100
+      const boxPct = (100 * (c.box.busy - prev.box.busy)) / (c.box.total - prev.box.total) * run.machine.cores; // in cores*100
       const srvPct = (100 * (c.srv - prev.srv)) / wallUs, botsPct = (100 * (c.bots - prev.bots)) / wallUs;
       loads.push(loadavg());
-      windows.push({ t: Math.round((Date.now() - t0) / 1000), serverCpuPct: +srvPct.toFixed(1), botsCpuPct: +botsPct.toFixed(1), boxCpuPct: +boxPct.toFixed(1), otherCpuPct: +(boxPct - srvPct - botsPct).toFixed(1), load1: loads.at(-1), serverRssMb: Math.round(cgroupMemBytes(cgServer) / 2 ** 20) });
+      windows.push({ t: Math.round((Date.now() - t0) / 1000), serverCpuPct: +srvPct.toFixed(1), botsCpuPct: +botsPct.toFixed(1), boxCpuPct: +boxPct.toFixed(1), otherCpuPct: +(boxPct - srvPct - botsPct).toFixed(1), load1: loads.at(-1), serverRssMb: Math.round(srvChild.memBytes() / 2 ** 20) });
       prev = c;
     }
     const t1 = Date.now();
@@ -352,13 +350,12 @@ async function runOnce(o: RunOpts) {
       const userPct = +(((v.utime - u.utime) / HZ / winS) * 100).toFixed(1), kernelPct = +(((v.stime - u.stime) / HZ / winS) * 100).toFixed(1);
       if (r + w >= 1 || userPct + kernelPct >= 1) syscalls[k] = { readPerS: Math.round(r), writePerS: Math.round(w), readKBs: +((v.rchar - u.rchar) / 1024 / winS).toFixed(1), writeKBs: +((v.wchar - u.wchar) / 1024 / winS).toFixed(1), userPct, kernelPct };
     }
-    const git = (await $`git -C ${ROOT} rev-parse --short HEAD`.quiet().nothrow().text()).trim();
+    const m = machine();
     result.meta = {
-      type: "run", id, target: t.id, targetSpec: t.pack ? `pack:${t.pack}` : t.id, mc: t.mc, loader: t.loader, scenario: s.id, variant: v.name, agent: v.agent ? basename(v.agent) : null, jvmArgs: v.jvmArgs,
-      tag: o.tag, group: o.group ?? null, rep: o.rep ?? null, profiled: o.profile, git, startedAt: new Date(startedAt).toISOString(), bootMs,
+      ...baseMeta, status: "ok", git: gitHead(), bootMs,
       bots: s.bots, botsJoined: spawnedOk, summonedEntities: (s.entitiesPerGroup + (s.farm ? s.farm.pens * s.farm.perPen : 0)) * s.groups.length, gamerules: s.gamerules ?? {}, warmupS: s.warmupS, measureS: winS,
       java: t.java, heapMb: t.heapMb, serverCpus: Number(a["server-cpus"]), botCpus: Number(a["bot-cpus"]), mods: prep.mods.length,
-      host: { cpu: "Xeon E3-1270 v6 4c/8t", kernel: (await $`uname -r`.text()).trim() },
+      host: { id: m.id, cpu: m.cpu, cores: m.cores, memGb: m.memGb, kernel: m.kernel, systemd: m.systemd, container: m.container }, job: m.job, log: run.logPath,
     };
     result.windows = windows;
     result.summary = {
@@ -383,11 +380,20 @@ async function runOnce(o: RunOpts) {
       writeFileSync(join(dir, "profile.deobf.collapsed"), result.profile._deobf);
       delete result.profile._deobf;
     }
+  } catch (e) {
+    // a failed or interrupted run still leaves its results file: the run line says why, with machine and job
+    const m = machine();
+    mkdirSync(RESULTS, { recursive: true });
+    const failFile = join(RESULTS, `${id}.jsonl`);
+    writeFileSync(failFile, JSON.stringify({ ...baseMeta, status: run.stopping ? "interrupted" : "failed", cause: causeOf(e), git: gitHead(), host: { id: m.id, cpu: m.cpu, cores: m.cores, memGb: m.memGb, kernel: m.kernel, systemd: m.systemd, container: m.container, load1: m.load1 }, job: m.job, log: run.logPath, serverLog: server?.logPath ?? null }) + "\n");
+    log(`wrote ${failFile} (status ${run.stopping ? "interrupted" : "failed"})`);
+    throw e;
   } finally {
     if (swarm) await swarm.stop();
-    if (a.strace) await detachStrace(server.unit, join(dir, "strace.txt"), log);
-    await server.stop();
-    releaseBox(); // the next run (or another tool) may start while this one writes its results
+    if (a.strace && server) await detachStrace(server, join(dir, "strace.txt"), log);
+    await server?.stop();
+    // every outcome frees the disk (shared, ~90% full); console.log stays, it is what a failed row points at
+    if (!a["keep-run"]) for (const d of ["world", "mods", "logs", "libraries"]) rmSync(join(dir, d), { recursive: true, force: true });
   }
   const straceFile = join(dir, "strace.txt");
   if (a.strace && existsSync(straceFile) && result.summary) {
@@ -422,7 +428,6 @@ async function runOnce(o: RunOpts) {
   const lines = [result.meta, ...result.windows.map((w: any) => ({ type: "window", ...w })), result.summary, ...(result.profile ? [result.profile] : [])];
   writeFileSync(outFile, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
   log(`wrote ${outFile}`);
-  if (!a["keep-run"]) for (const d of ["world", "mods", "logs", "libraries"]) rmSync(join(dir, d), { recursive: true, force: true });
   printRun(outFile);
   return outFile;
 }
@@ -513,11 +518,31 @@ async function reprofile(file: string) {
 
 // ---------------- main ----------------
 const cmd = positionals[0] ?? "run";
-try {
+
+/** What the command needs, without downloading (tools/lib/machine.ts preflight). */
+function needsOf(): Needs {
+  if (cmd === "report" || cmd === "ab-report") return {};
+  const spec = a.target!;
+  const known = TARGETS[spec];
+  if (!known && !spec.startsWith("pack:")) throw new Error(`unknown target ${spec}; targets: ${Object.keys(TARGETS).join(", ")}, or pack:<name or dir>`);
+  if (!SCENARIOS[a.scenario!]) throw new Error(`unknown scenario ${a.scenario}; scenarios: ${Object.keys(SCENARIOS).join(", ")}`);
+  const n: Needs = { jdks: [17], diskGb: 2, memGb: 6, bins: a.profile ? ["tar"] : [] }; // 17 builds the probe agent
+  if (known) { n.vanilla = [known.mc]; n.jdks!.push(javaForMc(known.mc)); n.memGb = Math.ceil((a.heap ? Number(a.heap) : known.heapMb) / 1024) + 2; }
+  else {
+    const p = parsePackArg(spec.slice(5));
+    if (p.name) n.packs = [p.name];
+    else n.files = [{ path: home(spec.slice(5)), what: "pack server folder", fix: "install it first, or use a pinned pack:<name> (tools/manifest.toml [packs])" }];
+    n.diskGb = 4; n.memGb = 12;
+  }
+  return n;
+}
+
+await main(`bench-${cmd}`, needsOf, async (r) => {
+  run = r;
   const s0 = SCENARIOS[a.scenario!];
   // `report` reads finished runs and needs no target; every other command resolves pack: specs too.
-  const t = cmd === "report" ? TARGETS[a.target!] : await resolveTarget(a.target!, { java: a.java ? Number(a.java) : undefined });
-  if (cmd !== "report" && (!t || !s0)) throw new Error(`unknown target/scenario; targets: ${Object.keys(TARGETS)}, scenarios: ${Object.keys(SCENARIOS)}`);
+  const t0 = cmd === "report" ? TARGETS[a.target!] : await resolveTarget(a.target!, { java: a.java ? Number(a.java) : undefined });
+  const t = a.heap && t0 ? { ...t0, heapMb: Number(a.heap) } : t0;
   // named test agents, built on demand: @netswap = Netty's server socket on io_uring (tools/netswap)
   const named = async (v?: string) => (v === "@netswap" ? await netswapAgent() : v);
   a.agent = await named(a.agent);
@@ -526,22 +551,16 @@ try {
   if (cmd === "report") report();
   else if (cmd === "template") await ensureTemplate(t, s0, await prepareServer(t));
   else if (cmd === "run") {
-    for (let i = 0; i < Number(a.repeat); i++) await runOnce({ t, s: s0, v: { name: a.agent || a["jvm-arg"]!.length ? "custom" : "stock", agent: a.agent, jvmArgs: a["jvm-arg"]! }, tag: a.tag!, profile: a.profile!, rep: i });
+    for (let i = 0; i < Number(a.repeat); i++) { run.check(); await runOnce({ t, s: s0, v: { name: a.agent || a["jvm-arg"]!.length ? "custom" : "stock", agent: a.agent, jvmArgs: a["jvm-arg"]! }, tag: a.tag!, profile: a.profile!, rep: i }); }
   } else if (cmd === "ab") {
     const group = `ab-${Date.now().toString(36)}`;
     const A: Variant = { name: a["a-name"]!, agent: a["a-agent"], jvmArgs: a["a-jvm-arg"]! };
     const B: Variant = { name: a["b-name"]!, agent: a["b-agent"], jvmArgs: a["b-jvm-arg"]! };
     const files: string[] = [];
     for (let i = 0; i < Number(a.repeat); i++)
-      for (const v of i % 2 ? [B, A] : [A, B]) files.push(await runOnce({ t, s: s0, v, tag: a.tag!, profile: false, group, rep: i }));
+      for (const v of i % 2 ? [B, A] : [A, B]) { run.check(); files.push(await runOnce({ t, s: s0, v, tag: a.tag!, profile: false, group, rep: i })); }
     abSummary(files);
   } else if (cmd === "ab-report") abSummary(positionals.slice(1));
   else if (cmd === "reprofile") await reprofile(positionals[1]);
   else throw new Error(`unknown command ${cmd}`);
-} catch (e: any) {
-  console.error(`bench failed: ${e.stack ?? e}`);
-  process.exitCode = 1;
-} finally {
-  await runCleanups();
-  process.exit(); // leftover timers and log pumps must not keep a finished or failed run alive
-}
+});

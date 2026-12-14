@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, rmSync, cpSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { ENTITY_MIX, type Scenario, type Target } from "../targets.ts";
-import type { Rcon } from "./server.ts";
+import type { Server } from "./server.ts";
 
 export const VIEW = 10;
 
@@ -28,18 +28,38 @@ export function forceloadCmds(a: { x0: number; z0: number; x1: number; z1: numbe
   return out;
 }
 
-/** Waits until every chunk in the area answers `execute if loaded` (rcon), checking a shrinking set. */
-export async function waitLoaded(rcon: Rcon, a: { x0: number; z0: number; x1: number; z1: number }, timeoutMs: number, log: (m: string) => void) {
-  const todo: [number, number][] = [];
-  for (let x = a.x0; x <= a.x1; x++) for (let z = a.z0; z <= a.z1; z++) todo.push([x, z]);
-  const t0 = Date.now();
-  let i = 0, lastLog = 0;
-  while (i < todo.length) {
-    const [x, z] = todo[i];
-    if (/passed/i.test(await rcon.cmd(`execute if loaded ${x * 16 + 8} 64 ${z * 16 + 8}`))) { i++; continue; }
-    if (Date.now() - t0 > timeoutMs) throw new Error(`chunks still not loaded after ${timeoutMs} ms: ${i}/${todo.length}`);
-    if (Date.now() - lastLog > 10_000) { log(`  loaded ${i}/${todo.length} chunks`); lastLog = Date.now(); }
-    await Bun.sleep(250);
+/** Waits until every chunk in the area answers `execute if loaded`: the checks for every pending chunk are typed on the
+ * console at once and answered in one tick, re-asked every 250 ms for the ones still loading, as Calcite's
+ * bench-chunks.sh does. One RCON command per chunk measures RCON, not generation (Calcite answers one RCON command per
+ * tick: 1,024 checks took 51 s of a 56 s run), so every tool waits this way (STATE.md Stage 0 cause 4: the fix had
+ * landed only in chunks.ts). Fails at once if the server exits, and when it stops answering while idle. */
+export async function waitLoaded(s: Server, a: { x0: number; z0: number; x1: number; z1: number }, log: (m: string) => void, stallS = 120) {
+  let pending: [number, number][] = [];
+  for (let x = a.x0; x <= a.x1; x++) for (let z = a.z0; z <= a.z1; z++) pending.push([x, z]);
+  const total = pending.length;
+  let lastLog = Date.now();
+  while (pending.length) {
+    const answers: boolean[] = [];
+    let done!: () => void;
+    const all = new Promise<void>((r) => { done = r; });
+    s.onLine = (line) => { const m = line.match(/Test (passed|failed)/); if (m && answers.push(m[1] === "passed") >= pending.length) done(); };
+    s.console(pending.map(([x, z]) => `execute if loaded ${x * 16 + 8} 64 ${z * 16 + 8}`));
+    // no answer yet: keep waiting while the server works (CPU) or answers; fail when it is idle and silent for stallS
+    let idle = 0, lastCpu = s.child!.cpuUs(), lastN = 0;
+    try {
+      for (;;) {
+        const r = await Promise.race([all.then(() => "all"), s.child!.died(), Bun.sleep(1000).then(() => "tick")]); // watch-run: ok (answers are the event; the tick samples progress)
+        if (r === "all") break;
+        const cpu = s.child!.cpuUs();
+        idle = cpu - lastCpu > 50_000 || answers.length !== lastN ? 0 : idle + 1;
+        lastCpu = cpu; lastN = answers.length;
+        if (idle >= stallS) throw new Error(`the server stopped answering execute if loaded (${answers.length}/${pending.length}) and was idle for ${stallS} s`);
+      }
+    } finally { s.onLine = null; }
+    pending = pending.filter((_, i) => !answers[i]);
+    if (!pending.length) return;
+    if (Date.now() - lastLog > 30_000) { log(`  ${total - pending.length}/${total} chunks loaded`); lastLog = Date.now(); }
+    await Bun.sleep(250); // watch-run: ok (the poll interval of Calcite's bench-chunks.sh; the server has no load event)
   }
 }
 
