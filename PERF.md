@@ -81,6 +81,17 @@ ATM10 generation profile (async-profiler itimer, every thread, [results/chunks-2
 | structure starts + references | 2.5% |
 | lighting 1.6%, carvers 1.1%, biomes 1.0%, saving 0.5%, structure pieces 0.4% | 4.6% |
 
+### Noise fill scorecard (Stage 4.2a, `bun tools/density/run.ts`)
+
+Vanilla 1.21.1's stock noise fill (`NoiseBasedChunkGenerator` doFill, no structures) for the same 1,024 chunks, seed 12345, one pinned core, 3 warm-ups then 5 timed repeats per JVM. Quiet GCP e2-standard-8 (AMD EPYC 7B12, load ~1.2), two JVMs in one compute job, 2026-12-14:
+
+| JVM | median ms/chunk | spread | checksum |
+| --- | --- | --- | --- |
+| 1 | 29.7 | 29.2–29.9 | e5e6e21218315f16/eb5ebca22104d9d7/1332bc6c030f7743 |
+| 2 | 32.5 | 32.3–32.8 | same |
+
+The spread inside a JVM is under 2%, but the two JVMs differ by 9% (JIT decisions differ per run), so a faster evaluator has to beat stock across several JVMs, not one. The checksum matches the dev-box runs bit for bit, so it holds across machines. At ~30 ms/chunk, the 1,024 chunks are ~31 core-seconds of noise fill, against 167 CPU-s for vanilla 1.21.1's whole chunk test.
+
 By owner (self time) `net.minecraft.world` is 43% and no mod package reaches 1.5%: ATM10's terrain cost is the vanilla generator plus GC and JIT, made heavier by more biomes, features and structures, not one slow mod. The main thread (11.5% of samples) spent its time blocked inside `/forceload` (`ForceLoadCommand` → `ServerLevel.setChunkForced` → `ServerChunkCache.getChunk`, 35%; the same synchronous path on every server) running chunk-completion tasks while it waited, 29% of it `FlowingFluid.tick`; and in mods' server-started handlers that run after "Done": ComputerCraft rebuilding creative tabs (`CommonHooks.onServerStarted` → `CreativeModeTabs.tryRebuildTabContents`, 2.6 s sampled) and MEGA Cells scanning every recipe (`CompressionService.loadRecipes`, ~2.4 s sampled), so "Done" is not ready on ATM10. A first chunks.ts version asked over RCON one chunk at a time and measured Calcite at 55.7 s: Calcite answers one RCON command per tick, so the test measured RCON.
 
 ### ATM10 start-up (2.5 minutes)
