@@ -3,6 +3,13 @@
 import { connect, type Socket } from "node:net";
 import { Framer, Reader, Writer, offlineUuid, printable } from "./proto.ts";
 import { FmlHandshake } from "./fml.ts";
+import {
+  BUILTIN_CHANNELS, PROTO_CONFIGURATION, PROTO_PLAY, FLOW_SERVERBOUND,
+  cloneNfChannels, decodeDinnerbone, discoverNeoForgeChannels, discoverOptionalChannels, encodeCommonRegister, encodeCommonVersion,
+  encodeDinnerbone, encodeKnownDataMapsReply, encodeModdedQuery, neoforgeInternalChannels,
+  parseCommonRegister, parseCommonVersion, parseKnownDataMaps, parseNetworkSetup, parseSetupFailed,
+  type NfChannels, type NfFailure, type NfProbeResult,
+} from "./neoforge.ts";
 import packetTable from "./packets.json";
 
 type Dir = "toClient" | "toServer";
@@ -14,6 +21,8 @@ export interface BotOptions {
   name: string;
   version: string; // key in packets.json, e.g. "1.21.1"
   forge?: boolean; // send the FML3 marker and answer the Forge login handshake
+  neoforge?: NfChannels | boolean; // answer NeoForge's configuration-phase negotiation with these declared channels (true: NeoForge's own)
+  adhocChannels?: string[]; // extra ids registered ad-hoc (minecraft:register) after negotiation, so the server may send us on them
   viewDistance: number;
   chunksPerTick: number; // what this client reports in chunk_batch_received (1.20.2+)
   log?: (msg: string) => void;
@@ -55,6 +64,11 @@ export class Bot {
   private rttPending = new Map<number, number>();
   private rttSeq = 1;
   private fml?: FmlHandshake;
+  private nf?: NfChannels;
+  private splitParts: Buffer[] = [];
+  private seenConfigChannels = new Set<string>();
+  onNeoforgeFailed?: (failures: NfFailure[]) => void;
+  onNegotiatedSetup?: (setup: Map<number, string[]>) => void;
   private lastCx = 1 << 30; private lastCz = 1 << 30;
   onSpawn?: () => void;
   onClose?: (reason: string) => void;
@@ -70,6 +84,7 @@ export class Bot {
       }
     this.framer = new Framer((id, r) => this.handle(id, r));
     if (o.forge) this.fml = new FmlHandshake((tx, data) => this.loginResponse(tx, data), o.log);
+    if (o.neoforge) this.nf = o.neoforge === true ? neoforgeInternalChannels() : cloneNfChannels(o.neoforge);
   }
 
   private id(state: State, dir: Dir, name: string): number {
@@ -139,6 +154,27 @@ export class Bot {
   private handle(id: number, r: Reader) {
     this.stats.packetsIn++;
     const name = this.inv[this.state]?.toClient?.[id] ?? `?${id}`;
+    // NeoForge's GenericPacketSplitter wraps oversized packets in neoforge:split fragments (slices of the
+    // encoded packet, first byte = state 1 first / 0 middle / 2 last); reassemble before dispatch.
+    if (this.nf && name === "custom_payload" && (this.state === "configuration" || this.state === "play")) {
+      const save = r.off;
+      try {
+        if (r.str() === "neoforge:split") {
+          const len = r.varInt(), frag = r.bytes(len);
+          if (!frag.length) return;
+          if (frag[0] === 1) this.splitParts = [];
+          this.splitParts.push(Buffer.from(frag.subarray(1)));
+          if (frag[0] === 2) {
+            const full = Buffer.concat(this.splitParts);
+            this.splitParts = [];
+            const rr = new Reader(full);
+            this.handle(rr.varInt(), rr);
+          }
+          return;
+        }
+      } catch {}
+      r.off = save;
+    }
     switch (this.state) {
       case "login": return this.handleLogin(name, r);
       case "configuration": return this.handleConfig(name, r);
@@ -178,6 +214,71 @@ export class Bot {
       case "select_known_packs": this.send("select_known_packs", r.rest()); break; // we "know" exactly the packs the server offers
       case "finish_configuration": this.send("finish_configuration"); this.state = "play"; break;
       case "disconnect": this.close(`config disconnect: ${printable(r.rest())}`); break;
+      case "custom_payload": if (this.nf) this.neoforgeConfig(r); break;
+    }
+  }
+
+  private sendPayload(channel: string, body: Buffer, state: State) {
+    this.send("custom_payload", new Writer().str(channel).push(body), state);
+  }
+
+  /** NeoForge configuration-phase payloads (neoforge.ts has the wire formats and sources). */
+  private neoforgeConfig(r: Reader) {
+    const channel = r.str();
+    const body = new Reader(r.rest());
+    switch (channel) {
+      case "neoforge:register": // server's empty query trigger: answer with our whole registry
+        this.sendPayload(channel, encodeModdedQuery(this.nf!), "configuration");
+        break;
+      case "neoforge:network": { // negotiated setup: register builtin + configuration channels, as a real client does
+        const setup = parseNetworkSetup(body);
+        this.o.log?.(`neoforge setup parsed: ${[...setup.entries()].map(([p, ids]) => `proto ${p}=${ids.length}`).join(", ")}`);
+        this.onNegotiatedSetup?.(setup);
+        const config = setup.get(PROTO_CONFIGURATION) ?? [...(this.nf!.get(PROTO_CONFIGURATION)?.keys() ?? [])];
+        this.sendPayload("minecraft:register", encodeDinnerbone(new Set([...BUILTIN_CHANNELS, ...config, ...(this.o.adhocChannels ?? [])])), "configuration");
+        break;
+      }
+      case "neoforge:modded_network_setup_failed": {
+        const failures = parseSetupFailed(body);
+        this.onNeoforgeFailed?.(failures);
+        this.close(`neoforge negotiation failed: ${failures.map((f) => `${f.kind} ${f.id}`).join(", ")}`);
+        break;
+      }
+      case "c:version": {
+        const versions = parseCommonVersion(body);
+        this.sendPayload(channel, encodeCommonVersion(versions.length ? versions : [1]), "configuration");
+        break;
+      }
+      case "c:register": {
+        const parsed = parseCommonRegister(body);
+        // a real client replies with its optional CLIENTBOUND play channels for the play protocol
+        const channels = [...new Set([...(this.nf!.get(PROTO_PLAY)?.values() ?? [])
+          .filter((c) => c.optional && c.flow !== FLOW_SERVERBOUND).map((c) => c.id), ...(this.o.adhocChannels ?? [])])];
+        this.sendPayload(channel, encodeCommonRegister(parsed.version, "play", channels), "configuration");
+        break;
+      }
+      case "neoforge:frozen_registry_sync_completed": // registry sync task ends on this reply
+        this.sendPayload(channel, Buffer.alloc(0), "configuration");
+        break;
+      case "neoforge:known_registry_data_maps":
+        this.sendPayload("neoforge:known_registry_data_maps_reply", encodeKnownDataMapsReply(parseKnownDataMaps(body)), "configuration");
+        break;
+      case "neoforge:extensible_enum_data":
+        this.sendPayload("neoforge:extensible_enum_ack", Buffer.alloc(0), "configuration");
+        break;
+      case "neoforge:feature_flags":
+        this.sendPayload("neoforge:feature_flags_ack", Buffer.alloc(0), "configuration");
+        break;
+      case "unrestricted:server_settings": // Unrestricted AccountCheckTask waits for AccountReportPayload (5 bools); offline bot = no MSA account (AccountStatus.report)
+        this.sendPayload("unrestricted:account_report", new Writer().bool(false).bool(false).bool(false).bool(true).bool(true).done(), "configuration");
+        break;
+      case "minecraft:register": // channels the server now listens on; recorded channels are for the server's sends, not ours
+        this.o.log?.(`neoforge: server registers ${decodeDinnerbone(body.rest()).length} channels`);
+        break;
+      default: {
+        if (!this.seenConfigChannels.has(channel)) { this.seenConfigChannels.add(channel); this.o.log?.(`neoforge: config payload ${channel} (first of its kind)`); }
+        break; // frozen_registry(_sync_start), config_file, brand, mod channels: accepting them silently is enough here
+      }
     }
   }
 
@@ -185,6 +286,8 @@ export class Bot {
     switch (name) {
       case "login":
         if (!this.has("configuration", "toServer", "settings")) this.clientInfo("play");
+        // re-affirm ad-hoc channels in the play phase (a real client re-registers its channels here too)
+        if (this.nf && this.o.adhocChannels?.length) this.sendPayload("minecraft:register", encodeDinnerbone(this.o.adhocChannels), "play");
         break;
       case "keep_alive": this.send("keep_alive", new Writer().i64(r.i64())); this.stats.keepalives++; break;
       case "ping": this.send("pong", new Writer().i32(r.i32())); break;
@@ -237,6 +340,7 @@ export class Bot {
         if (hp <= 0) { this.stats.deaths++; this.send("client_command", new Writer().varInt(0)); }
         break;
       }
+      case "custom_payload": break; // NeoForge play payloads (sync attachments, data maps, mod channels): the bot needs none of them
       case "kick_disconnect": this.close(`kicked: ${printable(r.rest())}`); break;
       case "start_configuration": this.send("configuration_acknowledged"); this.state = "configuration"; break;
     }
@@ -292,6 +396,38 @@ export class Bot {
     this.stats = { ...s, chunkLatMs: [], rttMs: [] };
     return s;
   }
+}
+
+/** One throwaway connection that answers a single neoforge:register query with `declared` and reports
+ * whether negotiation succeeded (neoforge:network received) or failed (the failure payload). */
+export function probeNeoforge(host: string, port: number, version: string, declared: NfChannels, name: string, timeoutMs = 120_000): Promise<NfProbeResult> {
+  return new Promise((resolve) => {
+    const bot = new Bot({ host, port, name, version, viewDistance: 10, chunksPerTick: 25, neoforge: declared });
+    let done = false;
+    const finish = (r: NfProbeResult) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      bot.close("probe done");
+      resolve(r);
+    };
+    const timer = setTimeout(() => finish({ ok: false, failures: [] }), timeoutMs);
+    bot.onNeoforgeFailed = (failures) => finish({ ok: false, failures });
+    bot.onNegotiatedSetup = (setup) => finish({ ok: true, setup });
+    bot.onClose = (reason) => { if (reason !== "probe done") console.error(`[neoforge probe] ${name} closed: ${reason}`); finish({ ok: false, failures: [] }); };
+    bot.start().catch((e) => finish({ ok: false, failures: [] }));
+  });
+}
+
+/** Discovers a NeoForge server's mandatory channels (see discoverNeoForgeChannels in neoforge.ts),
+ * then, when harvested candidates are given, its optional ones too. */
+export async function discoverServerNeoforgeChannels(host: string, port: number, version: string, log?: (m: string) => void, candidates?: string[]): Promise<NfChannels> {
+  let n = 0;
+  const probe = (declared: NfChannels) => probeNeoforge(host, port, version, declared, `mhpr${n++}`);
+  const mandatory = await discoverNeoForgeChannels(probe, log);
+  if (!candidates?.length) return mandatory;
+  log?.(`neoforge optional discovery: ${candidates.length} harvested candidates`);
+  return discoverOptionalChannels(probe, mandatory, candidates, log);
 }
 
 function key(cx: number, cz: number) { return ((cx + 32768) << 16) | ((cz + 32768) & 0xffff); }
