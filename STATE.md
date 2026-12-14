@@ -12,6 +12,12 @@ Living state for the Lead and anyone picking the project up. Last updated 2026-1
 - Server agent (branch `hyper-v1`, PR #1): loads fail-closed on Forge 1.12.2, Fabric 1.21, Forge 1.20.1 + 31 mods and vanilla 1.21.1; entity-tracking patch measured 318 → 100 ms/tick at Super-Heavy with 0 shadow mismatches and oracle SAME; compression (libdeflate ≥ 2 KiB) on. Not yet run on NeoForge or ATM10.
 - Client side (branch `client-v1`, PR #2): GPU benches on the 3070; separate from the server plan below.
 
+## In flight (2026-12-14, Lead now runs from the mc-hyper worktree; old scratch-folder logs stay where they were)
+
+- Timed: census-limits (quiet Xeon VM; step 1 recorded in docs/limits.md, steps 2-3 Load profile and Load stock vs generational ZGC running). density-fill done: compiled fill 1.15-1.21x on the fill, identical blocks (PERF.md).
+- Dev-box workers (briefs in /srv/t3/.handoffs/mc-hyper/2026-12-14-*): agent-atm10 (3.1), parallel-census (5.0), ram-census (6.0), warm-start (7.0), compiled-aquifer (4.2d, the aquifer is 38% of what the compiled fill leaves).
+- Next, sized by the Load profile: early-exit world queries and an entity grid, then fixed-point sleep.
+
 ## Plan
 
 Each stage ends on a measured number in PERF.md. Slots inside a stage touch disjoint files and can run in parallel.
