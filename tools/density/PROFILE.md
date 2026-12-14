@@ -77,27 +77,30 @@ branches it does not take, and an eager evaluator would lose both.
 # The fill by phase, stock and compiled (Stage 4.2c, `CompiledFill`)
 
 Same method (`--profile --no-wait --size 16 --repeats 3 --warmup 2`, 256 chunks,
-box load 4.5–5, so shares only). Shares are inclusive, of `doFill`'s samples.
-The compiled column is a JVM that ran only the compiled fill
+box load 3–5, so shares only). Shares are inclusive, of `doFill`'s samples
+(36,224 for stock). The compiled column is a JVM that ran only the compiled fill
 (`JAVA_TOOL_OPTIONS="-Dmchyper.fill=compiled -Dmchyper.fill.nopoints=true"`).
+In those two runs stock took 28.5 ms per chunk and compiled 21.6 ms, which the
+last two columns use to turn shares into time.
 
-| phase of `doFill` | stock | compiled | what it is |
-| --- | --- | --- | --- |
-| `getInterpolatedState` | 36.4% | 44.9% | per block: aquifer, then ore veins |
-| of which `Aquifer.computeSubstance` | 31.1% (19.2% self) | 37.8% (25.4% self) | stock in both |
-| `selectCellYZ` | 25.2% | 15.4% | 128 evaluations of the graph above the interpolators per cell |
-| `fillSlice` | 20.6% | 17.6% | cell-corner columns under `interpolated` (the Perlin sampling) |
-| `updateForY/X/Z` | ~4% | 10.8% | per-block interpolator lerps (`ArrayList.forEach` over the interpolator list) |
-| `setBlockState` | 4.6% | 6.1% | block writes |
-| `createNoiseChunk` | 4.5% | – | flat caches, per-chunk setup |
+| phase of `doFill` | stock | compiled | stock ms | compiled ms | what it is |
+| --- | --- | --- | --- | --- | --- |
+| `getInterpolatedState` | 38.4% | 44.9% | 10.9 | 9.7 | per block: aquifer, then ore veins |
+| of which `Aquifer.computeSubstance` | 32.6% (20.3% self) | 37.8% (25.4% self) | 9.3 | 8.2 | stock in both |
+| `selectCellYZ` | 22.2% | 15.4% | 6.3 | 3.3 | 128 evaluations of the graph above the interpolators per cell |
+| `fillSlice` | 20.0% | 17.6% | 5.7 | 3.8 | cell-corner columns under `interpolated` (the Perlin sampling) |
+| `updateForY/X/Z` | 6.9% | 10.8% | 2.0 | 2.3 | per-block interpolator lerps (`ArrayList.forEach` over the interpolator list) |
+| `setBlockState` | 4.5% | 6.1% | 1.3 | 1.3 | block writes |
+| `createNoiseChunk` | 5.0% | not split out | 1.4 | – | flat caches, per-chunk setup |
 
-The compiled JVM spent 21.6 ms per chunk (median of 26.2, 21.6, 21.4) against
-about 31 ms for stock alone under the same load: the shares in the compiled
-column are of a total about 1.45× smaller, so `selectCellYZ` fell to under half
-its stock time and `fillSlice` by about 40%, while the phases that are still
-stock (aquifer, per-block interpolator updates, block writes) grew in share only.
-These timings come from a loaded box and are not a claim; the quiet-machine A/B
-is the Lead's.
+So the compiled fill halves `selectCellYZ` and takes a third off `fillSlice`;
+the phases that are still stock (aquifer, per-block interpolator updates, block
+writes) cost what they did and now make up most of the fill. The milliseconds
+come from a loaded box and two separate captures: they place the phases, they
+are not a speed claim. Across this session's dev-box runs the compiled fill was
+1.2–1.5× stock per repeat with identical blocks (1,024 chunks, one JVM,
+interleaved: 37.6 and 40.7 ms stock against 32.2 and 27.2 ms compiled; a
+compiled-only JVM: 22.3 and 22.1 ms). The quiet-machine A/B is the Lead's.
 
 What is left in the compiled fill, largest first:
 
