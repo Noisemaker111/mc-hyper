@@ -240,6 +240,7 @@ async function runOnce(run: Run, l: Launch, round: number) {
     await s.start();
     const startS = (performance.now() - t0) / 1000;
     row.startS = +startS.toFixed(1);
+    run.log(`${l.label} round ${round}: up in ${row.startS} s, generating ${N * N} chunks (${l.gen}); server output ${s.logPath}`);
     if (apStart) {
       const f = join(dir, "startup.collapsed");
       await exec([apStart.bin, "stop", "-o", "collapsed", "-f", f, String(s.pid)]);
