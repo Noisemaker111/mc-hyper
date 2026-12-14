@@ -30,6 +30,7 @@ import { loaderPin, manifest, cargoProfile } from "../lib/manifest.ts";
 import { exec } from "../lib/proc.ts";
 import { main, causeOf, type Run } from "../lib/run.ts";
 import { home } from "../lib/pack.ts";
+import { parseSummary, requireTiming } from "./summary.ts";
 
 const MC = "1.21.1"; // the version DensityBench.java is written against
 const NEOFORGE = "neoforge-21.1.268"; // tools/manifest.toml [loaders]: the fetched tree's srg jar (ATM10's loader release)
@@ -193,21 +194,6 @@ async function calciteTerrain(run: Run): Promise<string> {
   return bin;
 }
 
-/** key=value pairs from DensityBench's summary lines. */
-function parseSummary(lines: string[]) {
-  const r: Record<string, unknown> = {};
-  for (const raw of lines) {
-    const l = raw.replace(/^.*\[STDOUT\]: /, ""); // after Bootstrap, vanilla's log4j wraps System.out lines
-    let m;
-    if ((m = l.match(/^median(?:_fill)?_ns_per_chunk=([\d.]+)/))) r.medianNsPerChunk = Number(m[1]);
-    if ((m = l.match(/^repeats_ns_per_chunk=(.*)$/))) r.repeatsNsPerChunk = m[1];
-    if ((m = l.match(/^checksum=(\S+)/))) r.checksum = m[1];
-    if ((m = l.match(/^compiled_median stock_points=([\d.]+) compiled_points=([\d.]+) speedup=([\d.]+)/))) r.compiled = { stockPointsNs: Number(m[1]), compiledPointsNs: Number(m[2]), speedup: Number(m[3]) };
-    if ((m = l.match(/^compiled_density_hash=(\S+) stock_density_hash=(\S+) match=(\S+)/))) r.compiledMatch = m[3] === "true";
-  }
-  return r;
-}
-
 await main("density", () => {
   if (positionals.length) throw new Error(`unknown args: ${positionals.join(" ")}`);
   if (a.compare && !a.dump) throw new Error("--compare needs --dump (the Java fill to diff against)");
@@ -261,6 +247,7 @@ await main("density", () => {
     const e = await child.exited;
     if (e.code !== 0) throw new Error(`DensityBench failed: ${child.describeExit()}`);
     Object.assign(row, parseSummary(child.lines));
+    if (!a.nodes && !dumpPath) requireTiming(row);
     rmSync(join(ROOT, ".runs", "density", `classes-${process.pid}`), { recursive: true, force: true });
     status = "ok";
   } catch (e) {
@@ -293,6 +280,7 @@ async function calciteRun(run: Run, jar: string) {
     const e = await child.exited;
     if (e.code !== 0) throw new Error(`terrain_1211 failed: ${child.describeExit()}`);
     Object.assign(row, parseSummary(child.lines));
+    if (!dumpPath) requireTiming(row);
     status = "ok";
   } catch (e) {
     status = run.stopping ? "interrupted" : "failed";

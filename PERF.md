@@ -105,6 +105,19 @@ Vanilla 1.21.1's stock noise fill (`NoiseBasedChunkGenerator` doFill, no structu
 | 1 | 29.7 | 29.2–29.9 | e5e6e21218315f16/eb5ebca22104d9d7/1332bc6c030f7743 |
 | 2 | 32.5 | 32.3–32.8 | same |
 
+### The compiled fill in the real fill (Stage 4.2c, quiet GCP e2-standard-8, AMD EPYC 7B12, load 1.1-1.3, 2026-12-14)
+
+`compute --need quiet,cpu:16g -- tools/job.sh density-fill`: the same 1,024 chunks, one pinned core, 3 warm-ups then 5 timed repeats, each side in its own JVM (`--fill stock` / `--fill compiled`, so neither JIT sees the other side's types), interleaved stock, compiled, stock, compiled. Rows: [results/density-2026-12-14.jsonl](results/density-2026-12-14.jsonl) (job `density-fill-20261214-062958-b8db05d1061d-6df72df4`, commit 8a9ea90), log: [results/density-fill-2026-12-14.log](results/density-fill-2026-12-14.log).
+
+| JVM | fill | median ms/chunk | spread | block checksum |
+| --- | --- | --- | --- | --- |
+| 1 | stock | 25.37 | 25.22-25.67 | e5e6e21218315f16 |
+| 2 | compiled | 22.13 | 22.02-22.41 | e5e6e21218315f16, every repeat |
+| 3 | stock | 25.44 | 25.28-25.73 | e5e6e21218315f16 |
+| 4 | compiled | 21.05 | 21.03-21.36 | e5e6e21218315f16, every repeat |
+
+Reading: the compiled fill is 13-17% less CPU per chunk than stock's fill with identical blocks (1.15-1.21x; every cell took the fast path, `cells_slow=0`, compile 2.5-2.7 s once per JVM). That is the fill only, about a quarter of ATM10's generation CPU, so on its own it is ~4% of a chunk; the compiled fill's own profile puts the aquifer at 38% of what is left, which is why the compiled aquifer is next. The two compiled rows were written without their timing (density/run.ts did not parse `fill_median`); they were filled in from the job's log, and run.ts now parses it and refuses a timed row without a number (tools/lib/density-summary.test.ts).
+
 ### Calcite's terrain engine vs Java vs the compiled router (quiet GCP e2-standard-8, Intel Xeon 2.20 GHz, load 1.0, 2026-12-14)
 
 Same 1,024 chunks, one pinned core, Calcite fork `mods/terrain-1.21` e51dff6 built with its shipping `dist` profile (opt-level 3, thin LTO; no PGO), interleaved round by round. Log: [results/density-calcite-vs-java-2026-12-14.log](results/density-calcite-vs-java-2026-12-14.log).
