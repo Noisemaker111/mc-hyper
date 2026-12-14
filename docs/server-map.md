@@ -32,7 +32,7 @@ Every finder and every fix family is structural. They match bytecode shapes and 
 
 Four commands, built in this order (M1 to M4) in a new tools folder named map. This doc names each one by its file once that file exists.
 
-1. scan: takes a mods folder or jars and reads bytecode only, with no server, in seconds. It writes a `found` row for every match of every finder.
+1. `bun tools/map/scan.ts <mods dir | jar>... --out map/<corpus>.jsonl [--expect map/<corpus>.expect.json]` reads bytecode only, with no server. It writes a `found` row for every match of every finder (see Finders below). `bun tools/map/inspect.ts <rows> --mods <dir> [--finder F1] [--random N --seed S | --top N | --class <text>]` prints rows with an annotated disassembly for hand-checking.
 2. exercise: runs the lived-in base scenario (`docs/real-lag.md`) on a pack with the profiler. It attaches measured ms/tick to each found row and ranks them.
 3. fix: applies one row's fix family in the agent with the shadow check on. It runs the oracle and the interleaved A/B and writes the verdict.
 4. show: prints the map and builds the page, as the Porting Map does.
@@ -56,3 +56,43 @@ The map data is one committed JSONL per corpus, in a top-level folder also named
 - M3: F1 fixed in the agent with shadow and oracle, so the first proven rows land for ATM10's jars. Then F2–F4.
 - M4: `show.ts` and the map page; `mmt server` as the front door in mmt (fit mods with JarPort, then start with the map).
 - M5: corpus beyond ATM10 (the same top mods per loader × version that the Porting Map covers), older versions and loaders (RLCraft 1.12.2, 1.7.10).
+
+## Finders (M1)
+
+`tools/map/` holds the scan: `tools/lib/jar.ts` reads zips and class files (shared with `tools/mixins.ts`), `bytecode.ts` builds each method's control-flow graph, natural loops and a value-provenance dataflow, `finders.ts` matches F1–F4 per jar on worker threads, and `corpus.ts` settles each candidate against every mod jar, the pack's `libraries/` folder and the JDK's `java.base` (type hierarchy, `equals`/`hashCode`, which callers loop). Nested `META-INF/jarjar` jars are scanned as their own mods. Rows carry the jar's sha256, mod id and version from its metadata, class, method, descriptor, pc, a shape hash (sha256 of the normalized instruction stream) and the finder's facts. The finder logic names only JDK types; `tools/lib/map.test.ts` fails on any mod, package or game name in it and checks one positive and one negative fixture per finder (`tools/map/fixtures/src`, compiled by `bun tools/map/fixtures.ts`).
+
+What each finder matches:
+
+- F1 `linear-membership-in-loop`: `contains`, `indexOf`, `lastIndexOf` or `remove(Object)` on a receiver whose type is a `List`, `Queue` or `Deque` and not a `Set` or `Map`. Two variants. visited-list: the call runs in a loop (here, in a lambda run by a JDK iterating call, or in a callee of a loop in the same jar), and the same list is added to in that loop or its call tree. held-list-per-call: the list is a field or a stable getter chain of the object (not a local, not per element), and the method is called in a loop of a caller, in this jar or another (Functional Storage's `contains` has no loop and no growth of its own; the loop is every other mod's per-slot `getStackInSlot`). Facts: the call, the list's key, kind and static type, the loop (self, caller with the path, or other-jar), the growth sites, the element's static type with its `equals`/`hashCode` verdict (both, neither, equals-only and hashCode-only block the fix, unknown for interfaces and unresolved types), and whether the list escapes (returned, stored elsewhere, passed out). Score = loop depth × max(1, growth sites).
+- F2 `whole-network-walk-per-change`: a loop takes from a collection (`poll`, `pop`, `remove`, `next`) that the same loop adds to, i.e. a worklist walk, and its method is reached (within 4 calls) from an overridable instance method that another class can call back. The entry callbacks are listed; neighbour-change and tick callbacks are not told apart yet.
+- F3 `notify-per-member`: a no-argument `void` call on a receiver that does not change across the loop (or on `this` inside a per-element chain), whose callee is repeat-safe: within 3 calls it never adds to or takes from a collection, never stores a field from its own value, a counter or a new object, and never writes an array. That is the "marks dirty, notifies" shape; `push`/`pop`-like callees (3,414 candidates on ATM10) are dropped.
+- F4 `full-slot-scan-per-attempt`: a loop whose counter is compared against `R.m()I` on a non-JDK object, calls `R.n(i, …)` per index, compares or passes a value that is fixed across the loop (the attempt: an item, a predicate) against each slot's value, exits early on success, and itself runs per attempt (a nested loop, a caller's loop, or a loop in another jar). Containers that are `Iterable` or `CharSequence` are dropped (lists, NBT lists, strings).
+
+ATM10 8.7 census (`bun tools/map/scan.ts ~/.mmt/packs/atm10-8.7/server/mods --out map/atm10-8.7.jsonl --expect map/atm10-8.7.expect.json`, 2026-12-14): 468 jars (94 nested, 15 duplicate copies skipped), 141,477 classes, 1,146,337 methods, 0 analysis errors, 2,149 rows.
+
+| finder | rows | methods | mods | split |
+| --- | ---: | ---: | ---: | --- |
+| F1 | 714 | 578 | 151 | held-list-per-call 477, visited-list 237; element equality both 411, neither 174, unknown 127, equals-only 2; escapes 441 |
+| F2 | 71 | 66 | 34 | |
+| F3 | 1,049 | 845 | 154 | callee declared in this jar 776, library 163, JDK 59, another mod 51 |
+| F4 | 315 | 290 | 92 | per attempt: caller loop 175, nested loop 106, other jar 34 |
+
+All seven expected cases in `map/atm10-8.7.expect.json` match (the scan exits 1 on a miss): Functional Storage `ControllerInventoryHandler.getStackInSlot`/`insertItem`/`extractItem` (F1 held-list, loop in other jars, element `IItemHandler`: unknown, an interface, so the fix needs the runtime class), Pipez `PipeTileEntity.addToDirtyList` (F1 visited-list, `ArrayList` and `LinkedList` of `BlockPos`, equality both) and `markPipesDirty` (F2), Sophisticated Core `ControllerBlockEntityBase` setting `setChanged()` per storage through `onLoad` → `forEach` → `Optional.ifPresent` (F3), Create `ItemHelper.extract` (F4, nested loop).
+
+Time: 144.6 s wall, 89.7 s user + 9.7 s system CPU, 8.3 GB peak RSS on the dev-box at load 41 on 8 threads (ARK servers, other builds). That is not a timing claim. The slowest jars alone take 3.2 s (minecolonies) and 5.4 s (ars_nouveau) of CPU, so a quiet 8-core machine should finish in roughly 15 s; it needs a `compute --need quiet` run to say so.
+
+F1 hand-check (`bun tools/map/inspect.ts map/atm10-8.7.jsonl --mods <mods> --finder F1 --random 20 --seed 7` and `--top 10`), each row judged from its disassembly as a real O(n²) risk on a running server, the real shape with small n or off the tick path (load, GUI build, datagen), or a false positive (the list is bounded and tiny, or GUI-only):
+
+| sample | real risk | real shape, small n or off-tick | false positive |
+| --- | ---: | ---: | ---: |
+| random 20 | 3: Functional Storage `extractItem`; Eternal Starlight `StarlightGolemSmashPhase.tick` (a `BlockPos` visited list in an entity tick); Flywheel `Storage.remove` per removed visual (client) | 6: Bouldershroom growth, MineColonies recipe inputs and concrete-mixer load, SecurityCraft linked blocks on load, Astral Sorcery datagen, Copycats creative-tab ordering | 11: slot-index lists, tooltip and GUI lists, shaded Lucene segment lists, config tiers, bounded state history, small blacklists |
+| top 10 by depth × growth | 3: MineColonies `BlueprintFrameIterator.<init>` ×2 (dedupe list in triple loop, per blueprint); RFTools Storage `StorageScannerTileEntity.inventoryAddNew` | 1: SFM `CodeCompletionCore.collectFollowSets` (editor, small) | 6: `Direction` list (≤6), LaserIO filter-tag lists ×5 |
+
+So 15% of random F1 rows and 30% of the top 10 are real risks; 45% and 40% have the real shape. The main false-positive source is a list that is bounded by construction (6 directions, a filter card's tags, a few config entries), which bytecode alone cannot tell from an unbounded one. M2's measured ms/tick is what ranks them; the static score is not a ranking.
+
+Known gaps:
+
+- Receivers typed only as a mod's own `List` subclass (e.g. a fastutil or game list) count only when the hierarchy resolves to `java/util/List`; elements typed as interfaces get `unknown` equality.
+- F2 finds worklist walks, not recursive ones (a walk by recursion has no loop to match).
+- F3 and F4 were not hand-checked to an FP rate in M1; their counts are candidates for M2 to rank.
+- Held-list size is unknown statically; the bounded-list false positives above need M2's measurement or a size fact.
