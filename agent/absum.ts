@@ -1,17 +1,19 @@
 // Summarises interleaved A/B bench runs (results/*.jsonl) per variant: mean and range of TPS, main CPU ms/tick, wall ms/tick, MSPT, chunks/s, RTT, box load.
-//   bun agent/absum.ts --target forge-1.20.1 --tag p2 [--since 20261210-0930] [--md]
+//   bun agent/absum.ts --target forge-1.20.1 --scenario heavy --tag p2 [--since 20261210-0930] [--until 20261210-1200] [--md]
 import { parseArgs } from "node:util";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-const { values: a } = parseArgs({ options: { target: { type: "string" }, tag: { type: "string" }, since: { type: "string", default: "" }, md: { type: "boolean", default: false }, dir: { type: "string", default: join(import.meta.dir, "..", "results") } } });
+const { values: a } = parseArgs({ options: { target: { type: "string" }, scenario: { type: "string" }, tag: { type: "string" }, since: { type: "string", default: "" }, until: { type: "string", default: "" }, md: { type: "boolean", default: false }, dir: { type: "string", default: join(import.meta.dir, "..", "results") } } });
 const rows: { variant: string; file: string; run: any; s: any }[] = [];
 for (const f of readdirSync(a.dir!).filter((f) => f.endsWith(".jsonl")).sort()) {
   if (a.since && f < a.since) continue;
+  if (a.until && f >= a.until) continue;
   const lines = readFileSync(join(a.dir!, f), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
   const run = lines.find((l) => l.type === "run"), s = lines.find((l) => l.type === "summary");
   if (!run || !s || run.profiled || !run.group) continue;
   if (a.target && run.target !== a.target) continue;
+  if (a.scenario && run.scenario !== a.scenario) continue;
   if (a.tag && run.tag !== a.tag) continue;
   rows.push({ variant: run.variant, file: f, run, s });
 }
