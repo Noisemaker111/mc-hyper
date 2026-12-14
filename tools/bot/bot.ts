@@ -5,7 +5,7 @@ import { Framer, Reader, Writer, offlineUuid, printable } from "./proto.ts";
 import { FmlHandshake } from "./fml.ts";
 import {
   BUILTIN_CHANNELS, PROTO_CONFIGURATION, PROTO_PLAY, FLOW_SERVERBOUND,
-  cloneNfChannels, decodeDinnerbone, discoverNeoForgeChannels, encodeCommonRegister, encodeCommonVersion,
+  cloneNfChannels, decodeDinnerbone, discoverNeoForgeChannels, discoverOptionalChannels, encodeCommonRegister, encodeCommonVersion,
   encodeDinnerbone, encodeKnownDataMapsReply, encodeModdedQuery, neoforgeInternalChannels,
   parseCommonRegister, parseCommonVersion, parseKnownDataMaps, parseNetworkSetup, parseSetupFailed,
   type NfChannels, type NfFailure, type NfProbeResult,
@@ -66,6 +66,7 @@ export class Bot {
   private fml?: FmlHandshake;
   private nf?: NfChannels;
   private splitParts: Buffer[] = [];
+  private seenConfigChannels = new Set<string>();
   onNeoforgeFailed?: (failures: NfFailure[]) => void;
   onNegotiatedSetup?: (setup: Map<number, string[]>) => void;
   private lastCx = 1 << 30; private lastCz = 1 << 30;
@@ -231,6 +232,7 @@ export class Bot {
         break;
       case "neoforge:network": { // negotiated setup: register builtin + configuration channels, as a real client does
         const setup = parseNetworkSetup(body);
+        this.o.log?.(`neoforge setup parsed: ${[...setup.entries()].map(([p, ids]) => `proto ${p}=${ids.length}`).join(", ")}`);
         this.onNegotiatedSetup?.(setup);
         const config = setup.get(PROTO_CONFIGURATION) ?? [...(this.nf!.get(PROTO_CONFIGURATION)?.keys() ?? [])];
         this.sendPayload("minecraft:register", encodeDinnerbone(new Set([...BUILTIN_CHANNELS, ...config, ...(this.o.adhocChannels ?? [])])), "configuration");
@@ -267,10 +269,16 @@ export class Bot {
       case "neoforge:feature_flags":
         this.sendPayload("neoforge:feature_flags_ack", Buffer.alloc(0), "configuration");
         break;
+      case "unrestricted:server_settings": // Unrestricted AccountCheckTask waits for AccountReportPayload (5 bools); offline bot = no MSA account (AccountStatus.report)
+        this.sendPayload("unrestricted:account_report", new Writer().bool(false).bool(false).bool(false).bool(true).bool(true).done(), "configuration");
+        break;
       case "minecraft:register": // channels the server now listens on; recorded channels are for the server's sends, not ours
         this.o.log?.(`neoforge: server registers ${decodeDinnerbone(body.rest()).length} channels`);
         break;
-      default: break; // frozen_registry(_sync_start), config_file, brand, mod channels: accepting them silently is enough here
+      default: {
+        if (!this.seenConfigChannels.has(channel)) { this.seenConfigChannels.add(channel); this.o.log?.(`neoforge: config payload ${channel} (first of its kind)`); }
+        break; // frozen_registry(_sync_start), config_file, brand, mod channels: accepting them silently is enough here
+      }
     }
   }
 
@@ -405,19 +413,21 @@ export function probeNeoforge(host: string, port: number, version: string, decla
     };
     const timer = setTimeout(() => finish({ ok: false, failures: [] }), timeoutMs);
     bot.onNeoforgeFailed = (failures) => finish({ ok: false, failures });
-    bot.onNegotiatedSetup = () => finish({ ok: true });
+    bot.onNegotiatedSetup = (setup) => finish({ ok: true, setup });
     bot.onClose = (reason) => { if (reason !== "probe done") console.error(`[neoforge probe] ${name} closed: ${reason}`); finish({ ok: false, failures: [] }); };
     bot.start().catch((e) => finish({ ok: false, failures: [] }));
   });
 }
 
-/** Discovers a NeoForge server's mandatory channels (see discoverNeoForgeChannels in neoforge.ts). */
-export async function discoverServerNeoforgeChannels(host: string, port: number, version: string, log?: (m: string) => void): Promise<NfChannels> {
+/** Discovers a NeoForge server's mandatory channels (see discoverNeoForgeChannels in neoforge.ts),
+ * then, when harvested candidates are given, its optional ones too. */
+export async function discoverServerNeoforgeChannels(host: string, port: number, version: string, log?: (m: string) => void, candidates?: string[]): Promise<NfChannels> {
   let n = 0;
-  return discoverNeoForgeChannels(
-    (declared) => probeNeoforge(host, port, version, declared, `mhpr${n++}`),
-    log,
-  );
+  const probe = (declared: NfChannels) => probeNeoforge(host, port, version, declared, `mhpr${n++}`);
+  const mandatory = await discoverNeoForgeChannels(probe, log);
+  if (!candidates?.length) return mandatory;
+  log?.(`neoforge optional discovery: ${candidates.length} harvested candidates`);
+  return discoverOptionalChannels(probe, mandatory, candidates, log);
 }
 
 function key(cx: number, cz: number) { return ((cx + 32768) << 16) | ((cz + 32768) & 0xffff); }

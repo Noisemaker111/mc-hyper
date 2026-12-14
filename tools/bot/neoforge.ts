@@ -115,7 +115,8 @@ export function parseNetworkSetup(r: Reader): Map<number, string[]> {
   const np = r.varInt();
   for (let i = 0; i < np; i++) {
     const proto = r.varInt(), nc = r.varInt(), ids: string[] = [];
-    for (let j = 0; j < nc; j++) { ids.push(r.str()); r.str(); } // NetworkChannel: id, chosen version
+    // entries are (map key id, NetworkChannel(id, chosen version)): the id appears twice
+    for (let j = 0; j < nc; j++) { r.str(); ids.push(r.str()); r.str(); }
     out.set(proto, ids);
   }
   return out;
@@ -240,7 +241,7 @@ export function failureServerFlow(f: NfFailure): number | undefined | null {
   }
 }
 
-export type NfProbeResult = { ok: true } | { ok: false; failures: NfFailure[] };
+export type NfProbeResult = { ok: true; setup?: Map<number, string[]> } | { ok: false; failures: NfFailure[] };
 
 function declaredFor(stage: number, learned: NfChannels): NfChannels {
   const out = neoforgeInternalChannels();
@@ -273,7 +274,7 @@ export async function discoverNeoForgeChannels(
       log(`neoforge discovery: negotiation ok on attempt ${attempt + 1} (${[...full.values()].reduce((n, m) => n + m.size, 0)} channels declared)`);
       return full;
     }
-    if (!res.failures.length) throw new Error("neoforge discovery: probe failed with no failure reasons");
+    if (!res.failures.length) { log("neoforge discovery: probe disconnected with no failure reasons, retrying"); continue; }
     const proto = protoOf();
     const learnedHere = learned.get(proto)!;
     const declaredHere = declared.get(proto)!;
@@ -319,6 +320,84 @@ export async function discoverNeoForgeChannels(
     if (!changed) throw new Error(`neoforge discovery made no progress: ${res.failures.map((f) => `${f.kind} ${f.id} [${f.args.join(", ")}] strings=${JSON.stringify(f.strings)}`).join("; ")}`);
   }
   throw new Error("neoforge discovery: too many attempts");
+}
+
+/** Second discovery phase: declare harvested optional candidates (version "1", bidirectional) in both
+ * protocols on top of the mandatory set from discoverNeoForgeChannels. Matched candidates with a wrong
+ * guess fail negotiation with the server's flow/version in the reason (same as mandatory mismatches);
+ * unmatched ones are dropped silently. The server negotiates CONFIGURATION before PLAY, so a failure
+ * belongs to the earliest protocol not yet known-good: track that frontier, and when an entry that was
+ * already corrected at the frontier fails again, it belongs to the other protocol. On success the
+ * negotiated setup (neoforge:network) prunes the declaration to channels the server actually has. */
+export async function discoverOptionalChannels(
+  probe: (m: NfChannels) => Promise<NfProbeResult>,
+  base: NfChannels,
+  candidates: string[],
+  log: (m: string) => void = () => {},
+): Promise<NfChannels> {
+  const declared = cloneNfChannels(base);
+  for (const id of candidates) for (const proto of [PROTO_CONFIGURATION, PROTO_PLAY]) {
+    if (!declared.get(proto)!.has(id)) put(declared, proto, { id, version: "1", optional: true });
+  }
+  let stage = PROTO_CONFIGURATION;
+  const other = (p: number) => (p === PROTO_CONFIGURATION ? PROTO_PLAY : PROTO_CONFIGURATION);
+  // Flow and version are corrected in separate rounds (flow is validated first), and the same id may
+  // legitimately have different flows/versions in the two protocols, so track them separately: a
+  // failure kind already corrected at the frontier protocol must belong to the other protocol.
+  const correctedFlow = new Set<string>(), correctedVersion = new Set<string>();
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const res = await probe(cloneNfChannels(declared));
+    if (res.ok) {
+      if (res.setup) {
+        log(`neoforge optional discovery: setup sizes ${[...res.setup.entries()].map(([pr, ids]) => `proto ${pr}=${ids.length}`).join(", ")}`);
+        const pruned = nfChannels();
+        for (const [proto, ids] of res.setup) for (const id of ids) {
+          const c = nfComponent(declared, proto, id);
+          if (c) put(pruned, proto, c);
+        }
+        const prunedCount = [...pruned.values()].reduce((n, m) => n + m.size, 0);
+        const baseCount = [...base.values()].reduce((n, m) => n + m.size, 0);
+        log(`neoforge optional discovery: ok on attempt ${attempt + 1}, ${prunedCount} channels negotiated`);
+        if (prunedCount >= baseCount) return pruned;
+        log(`neoforge optional discovery: setup looks truncated (${prunedCount} < mandatory ${baseCount}); keeping declared set`);
+        return declared;
+      }
+      log(`neoforge optional discovery: ok on attempt ${attempt + 1} (no setup payload to prune by)`);
+      return declared;
+    }
+    if (!res.failures.length) { log("neoforge optional discovery: probe disconnected with no failure reasons, retrying"); continue; }
+    let changed = false;
+    for (const f of res.failures) {
+      const seenSet = f.kind.startsWith("flow.") ? correctedFlow : correctedVersion;
+      let proto = stage;
+      if (seenSet.has(`${proto}:${f.id}`) && !seenSet.has(`${other(proto)}:${f.id}`)) proto = other(proto);
+      if (!declared.get(proto)!.has(f.id) && declared.get(other(proto))!.has(f.id)) proto = other(proto);
+      if (proto !== stage) { log(`neoforge optional discovery: frontier now protocol ${proto}`); stage = proto; }
+      const map = declared.get(proto)!;
+      let comp = map.get(f.id);
+      if (f.kind === "missing.server.client") {
+        if (!comp) { put(declared, proto, { id: f.id, version: "1", optional: false }); changed = true; }
+      } else if (f.kind === "missing.client.server") {
+        if (comp) { map.delete(f.id); changed = true; }
+      } else if (f.kind.startsWith("flow.")) {
+        const flow = failureServerFlow(f);
+        if (flow !== null) {
+          comp ??= (put(declared, proto, { id: f.id, version: "1", optional: true }), map.get(f.id)!);
+          if (comp.flow !== flow) { comp.flow = flow; changed = true; }
+          correctedFlow.add(`${proto}:${f.id}`);
+        }
+      } else if (f.kind === "version.mismatch") {
+        if (f.args[1]) {
+          comp ??= (put(declared, proto, { id: f.id, version: f.args[1], optional: true }), map.get(f.id)!);
+          if (comp.version !== f.args[1]) { comp.version = f.args[1]; changed = true; }
+          correctedVersion.add(`${proto}:${f.id}`);
+        }
+      } else log(`neoforge optional discovery: unclassified failure ${f.id} strings=${JSON.stringify(f.strings)}`);
+    }
+    log(`neoforge optional discovery attempt ${attempt + 1}: ${res.failures.length} failures, first: ${res.failures.slice(0, 3).map((f) => `${f.kind}:${f.id}`).join(" ")}`);
+    if (!changed) throw new Error(`neoforge optional discovery made no progress: ${res.failures.map((f) => `${f.kind} ${f.id} [${f.args.join(", ")}]`).join("; ")}`);
+  }
+  throw new Error("neoforge optional discovery: too many attempts");
 }
 
 /** Reads one unnamed NBT tag (NetworkRegistry failure components) into JS values:

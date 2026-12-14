@@ -4,6 +4,8 @@
 // Protocol on stdout: {"event":"spawned","bots":[{name,x,y,z}]} once all joined; reads "go" / "stop" lines on stdin.
 import { Bot, discoverServerNeoforgeChannels } from "./bot.ts";
 import { deserializeNfChannels } from "./neoforge.ts";
+import { harvestModsDir } from "./harvest.ts";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { appendFileSync } from "node:fs";
 
@@ -16,6 +18,7 @@ const { values: a } = parseArgs({
     neoforge: { type: "boolean", default: false },
     "neoforge-channels": { type: "string" }, // JSON file from join-check (--channels-out): skip discovery, declare these
     "adhoc-channels": { type: "string", default: "" }, // comma-separated extra ad-hoc channel ids
+    "pack-dir": { type: "string" }, // pack server folder: harvest optional-channel candidates from its mods/ before discovery
     count: { type: "string", default: "1" },
     plan: { type: "string" },
     out: { type: "string" },
@@ -47,7 +50,9 @@ let joinErrors = 0;
 // NeoForge servers negotiate channels from the client's own registrations; learn this server's
 // mandatory set with probe connections first, then every bot declares the same list.
 const channelsFile = a["neoforge-channels"] ? await Bun.file(a["neoforge-channels"]).json() : undefined;
-const neoforgeChannels = channelsFile ? deserializeNfChannels(channelsFile.channels) : a.neoforge ? await discoverServerNeoforgeChannels(a.host!, Number(a.port), a.version!, log) : undefined;
+const candidates = a["pack-dir"] && !channelsFile ? harvestModsDir(join(a["pack-dir"], "mods")) : undefined;
+if (candidates) log(`harvested ${candidates.length} candidate channels from ${join(a["pack-dir"], "mods")}`);
+const neoforgeChannels = channelsFile ? deserializeNfChannels(channelsFile.channels) : a.neoforge ? await discoverServerNeoforgeChannels(a.host!, Number(a.port), a.version!, log, candidates) : undefined;
 const adhocChannels = [...(channelsFile?.adhoc ?? []), ...String(a["adhoc-channels"]).split(",").filter(Boolean)];
 for (let i = 0; i < count; i++) {
   const b = new Bot({ host: a.host!, port: Number(a.port), name: `${a.prefix}_${i}`, version: a.version!, forge: a.forge, neoforge: neoforgeChannels, adhocChannels, viewDistance: Number(a.view), chunksPerTick: Number(a["chunks-per-tick"]), log: i === 0 ? log : undefined });

@@ -10,6 +10,7 @@ import { join, resolve, basename } from "node:path";
 import { $ } from "bun";
 import { Bot, discoverServerNeoforgeChannels } from "./bot.ts";
 import { serializeNfChannels, deserializeNfChannels } from "./neoforge.ts";
+import { harvestModsDir } from "./harvest.ts";
 import { ROOT, vanilla, jdk } from "../lib/fetch.ts";
 import { Server, freePort, runCleanups } from "../lib/server.ts";
 import { waitForQuietBox, releaseBox } from "../lib/launch.ts";
@@ -83,7 +84,7 @@ try {
     server = new Server({
       id: `joincheck-${Date.now().toString(36)}`, dir: l.dir, java: l.java, jvmArgs: l.jvmArgs, launch: l.launch,
       port, rconPort: port + 1, console: false, cpuQuotaPct: navigator.hardwareConcurrency * 100, memoryMaxMb: l.memoryMaxMb,
-      properties: { "level-seed": a.seed, "level-type": "minecraft:normal", "spawn-protection": 0, "enforce-secure-profile": false, "max-tick-time": -1, "max-players": 500, "view-distance": 10, "simulation-distance": 10 },
+      properties: { "level-seed": a.seed, "level-type": "minecraft:normal", "spawn-protection": 0, "enforce-secure-profile": false, "max-tick-time": -1, "max-players": 500, "view-distance": 10, "simulation-distance": 10, "allow-flight": true },
     });
     log(`starting ${pack ? `pack ${pack}` : `vanilla ${version}`} on port ${port} (dir ${l.dir})`);
     const t0 = Date.now();
@@ -93,8 +94,10 @@ try {
 
   const adhocChannels: string[] = [];
   const channelsIn = a["channels-in"] ? await Bun.file(a["channels-in"]).json() : undefined;
+  const candidates = pack && !channelsIn ? harvestModsDir(join(pack, "mods")) : undefined;
+  if (candidates) log(`harvested ${candidates.length} candidate channels from ${join(pack!, "mods")}`);
   const neoforgeChannels = channelsIn ? deserializeNfChannels(channelsIn.channels)
-    : neoforge ? await discoverServerNeoforgeChannels(host, port, version, log) : undefined;
+    : neoforge ? await discoverServerNeoforgeChannels(host, port, version, log, candidates) : undefined;
   if (channelsIn?.adhoc) adhocChannels.push(...channelsIn.adhoc);
   if (neoforgeChannels) log(`neoforge channels declared: ${[...neoforgeChannels.values()].reduce((n, m) => n + m.size, 0)}`);
 
