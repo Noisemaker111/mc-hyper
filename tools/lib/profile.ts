@@ -73,6 +73,10 @@ export function summariseProfile(file: string, mappings: string | undefined, tsr
     for (let i = frames.length - 1; i >= 0; i--) {
       const f = frames[i];
       if (f.includes("$Lambda") || f.startsWith("[")) continue; // lambdas and VM frames belong to their caller
+      // A mod's mixin code is merged into the game's class, but Mixin names the method after the mod
+      // ("handler$zza000$securitycraft$onUpdate"), so it is the mod's time, not the game's.
+      const mixin = f.match(/\.(?:handler|redirect|modify\w*|wrapOperation|wrapWithCondition|localvar)\$\w+?\$([a-z][\w-]*?)\$\w/);
+      if (mixin) { owner = `mixin: ${mixin[1]}`; break; }
       const cls = f.slice(0, f.lastIndexOf("."));
       if (cls.includes(".") && !GAME.test(cls)) { owner = cls.split(".").slice(0, 3).join("."); break; }
     }

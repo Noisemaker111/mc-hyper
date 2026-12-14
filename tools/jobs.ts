@@ -56,6 +56,15 @@ export const RECIPES: Record<string, Recipe> = {
     ],
     quiet: true,
   },
+  "atm10-ticks": {
+    about: "where an ATM10 8.7 tick goes, stock: Load (20 players) and Super-Heavy (80) profiled on the main thread by stage and by owning mod (mixin handlers count as their mod), vanilla 1.21.1 Load profiled beside them; bring the raw profiles back with --out '.runs/**/profile.deobf.collapsed'",
+    steps: [
+      ["tools/bench.ts", "run", "--target", "pack:atm10-8.7", "--scenario", "load", "--profile", "--tag", "ticks"],
+      ["tools/bench.ts", "run", "--target", "vanilla-1.21.1", "--scenario", "load", "--profile", "--tag", "ticks"],
+      ["tools/bench.ts", "run", "--target", "pack:atm10-8.7", "--scenario", "heavy", "--profile", "--tag", "ticks"],
+    ],
+    quiet: true,
+  },
   // ---- smoke: each tool's smallest real case (CI on a bare container, and before handing a change to a timed job) ----
   "smoke-chunks": { about: "chunks.ts: vanilla 1.21.1, 2x2 new chunks, 1 round", steps: [["tools/chunks.ts", "--server", "vanilla:1.21.1", "--chunks", "2", "--rounds", "1", "--no-wait"]] },
   "smoke-bench": { about: "bench.ts: vanilla 1.21.1, smoke scenario (1 base, 2 bots, 10 s)", steps: [["tools/bench.ts", "run", "--target", "vanilla-1.21.1", "--scenario", "smoke", "--heap", "2048", "--no-wait"]] },

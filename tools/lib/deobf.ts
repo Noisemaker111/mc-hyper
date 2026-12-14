@@ -65,14 +65,18 @@ export class Deobf {
     const suffix = f.match(/_\[[a-z0-9]\]$/)?.[0] ?? "";
     const core = suffix ? f.slice(0, -suffix.length) : f;
     const paren = core.indexOf("(");
-    const head = paren >= 0 ? core.slice(0, paren) : core;
+    // A hidden class (lambda forms, the agent's generated ops, the event bus's listeners) carries ".0x<address>" per JVM.
+    const head = (paren >= 0 ? core.slice(0, paren) : core).replace(/\.0x[0-9a-f]+(?=\.)/, "");
     const desc = paren >= 0 ? core.slice(paren).replace(/\|/g, ";").replace(/\./g, "/") : "";
     const dot = head.lastIndexOf(".");
     if (dot < 0) return f;
     const c = head.slice(0, dot).replace(/\./g, "/"), m = head.slice(dot + 1);
     if (m.startsWith("m_") && this.srg.has(m)) return `${this.short(c)}.${this.srg.get(m)}${suffix}`;
     const named = this.cls.get(c);
-    if (!named) return paren >= 0 ? `${head}${suffix}` : f;
+    // Not an obfuscated name: already Mojang-named at runtime (NeoForge 1.20.5+, Fabric with Mojang names) or a JDK or
+    // mod class. Give it the same short form as a renamed frame, or every stage rule misses it (ATM10's Super-Heavy
+    // profile filed 96% of the main thread as "idle" because ChunkMap$TrackedEntity stayed a full slash path).
+    if (!named) return /^[\w$]+(\/[\w$]+)+$/.test(c) ? `${this.short(c)}.${m}${suffix}` : paren >= 0 ? `${head}${suffix}` : f;
     let mn = this.meth.get(`${c}.${m}${desc}`) ?? this.meth.get(`${c}.${m}`);
     if (!mn || mn === "?") mn = m;
     return `${this.short(named)}.${mn}${suffix}`;
