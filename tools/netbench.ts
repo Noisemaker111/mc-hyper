@@ -30,7 +30,7 @@ await main("netbench", {
 }, async (run) => {
   run.log(`cargo build --profile ${profile} -p mchyper-net --bin netbench`);
   await exec(["cargo", "build", "--profile", profile, "-q", "-p", "mchyper-net", "--bin", "netbench"], { cwd: ROOT });
-  await run.lease({ wait: !noWait });
+  await run.lease({ wait: !noWait, slot: false }); // native loops only, no game JVM
   const out: string[] = [];
   const child = run.spawn("netbench", [join(ROOT, "target", profile, "netbench"), ...passthru], { cwd: ROOT, cpuQuotaPct: 200, memoryMaxMb: 2048 });
   child.onLine = (l) => { if (l.startsWith("{")) out.push(l); };

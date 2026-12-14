@@ -28,7 +28,7 @@ Every tool checks the machine before it takes the lease or downloads anything an
 - `bun tools/oracle.ts run --target <t> --agent <jar> --name hyper`, then `bun tools/oracle.ts compare <stock>/snap.json <hyper>/snap.json`
 - `bun tools/density/run.ts [--compiled | --calcite]` (rows in `results/density-<date>.jsonl`)
 - `cargo test --release -p mchyper` (kernels bit-exact against Java's operation order)
-- Correctness checks may stack on a busy box with `--no-wait` (no lease); timings from them are not evidence.
+- Correctness checks may run on a busy box with `--no-wait` (no measured-run lease, no quiet wait); timings from them are not evidence. Every run, `--no-wait` included, still waits for the host's one server slot, so two game JVMs never stack on the shared box.
 
 ## Rules, and why
 

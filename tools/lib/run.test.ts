@@ -153,3 +153,32 @@ test("an RCON request to a frozen server ends with the cause instead of waiting 
   await c.stop({ stallS: 1 });
   silent.close();
 }, 30_000);
+
+test("--no-wait runs still queue for the server slot: a second game run waits until the first one ends (dev-box load 37, 2026-12-14)", async () => {
+  const cache = join(T, "slot-cache");
+  rmSync(cache, { recursive: true, force: true });
+  const holder = script("slot-holder", `import { acquireServerSlot } from ${JSON.stringify(join(ROOT, "tools/lib/lock.ts"))};
+await acquireServerSlot(() => {}, "first");
+console.log("held");
+for await (const l of console) { if (l === "stop") process.exit(0); }`);
+  const waiter = script("slot-waiter", `import { acquireServerSlot } from ${JSON.stringify(join(ROOT, "tools/lib/lock.ts"))};
+await acquireServerSlot((m) => console.log(m), "second");
+console.log("got slot");`);
+  const env = { ...process.env, MCHYPER_CACHE: cache };
+  const a = Bun.spawn(["bun", holder], { env, stdin: "pipe", stdout: "pipe" });
+  const ra = a.stdout.getReader();
+  expect(new TextDecoder().decode((await ra.read()).value)).toContain("held");
+  const b = Bun.spawn(["bun", waiter], { env, stdout: "pipe" });
+  const out: string[] = [];
+  const rb = b.stdout.getReader();
+  const gotSlot = (async () => { for (;;) { const r = await rb.read(); if (r.done) return; out.push(new TextDecoder().decode(r.value)); if (out.join("").includes("got slot")) return; } })();
+  // the waiter says who holds the slot, and does not get it while the holder lives
+  for (let i = 0; i < 100 && !out.join("").includes("waiting for the server-slot lease held by"); i++) await Bun.sleep(50); // watch-run: ok (test reads a child's stdout)
+  expect(out.join("")).toContain("held by: " + a.pid + " first");
+  expect(out.join("")).not.toContain("got slot");
+  a.stdin.write("stop\n"); a.stdin.end();
+  await a.exited;
+  await gotSlot;
+  expect(out.join("")).toContain("got slot");
+  await b.exited;
+}, 30_000);

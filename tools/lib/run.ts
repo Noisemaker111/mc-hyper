@@ -14,7 +14,7 @@
 import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeSync, closeSync, writeFileSync, watch } from "node:fs";
 import { join, dirname } from "node:path";
 import { ROOT, RESULTS, machine, preflight, describeMachine, PreflightError, ownCgroup, type Machine, type Needs } from "./machine.ts";
-import { acquireBox, releaseAllLocks } from "./lock.ts";
+import { acquireBox, acquireServerSlot, releaseAllLocks } from "./lock.ts";
 
 const stamp = () => new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-");
 const hhmmss = () => new Date().toLocaleTimeString("en-US", { hour12: false });
@@ -308,10 +308,14 @@ export class Run {
   }
 
   /** The box lease: one measured run on a shared box at a time. Taken after preflight and preparation (downloads,
-   * installs, builds never hold it), released when the run ends. `wait: false` (--no-wait) stacks deliberately. */
-  async lease(o: { wait?: boolean; quiet?: boolean } = {}) {
+   * installs, builds never hold it), released when the run ends. Every run first takes the server slot (one game JVM
+   * per host, lock.ts); `wait: false` (--no-wait) then skips only the measured-run lease and the quiet-CPU wait.
+   * `slot: false` is for runs that start no game JVM (netbench's native loops). */
+  async lease(o: { wait?: boolean; quiet?: boolean; slot?: boolean } = {}) {
+    const note = `${this.tool} ${process.argv.slice(2).join(" ")}`.slice(0, 160);
+    if (o.slot !== false) await acquireServerSlot(this.log, note, () => this.check());
     if (o.wait === false) return;
-    await acquireBox(this.log, `${this.tool} ${process.argv.slice(2).join(" ")}`.slice(0, 160), () => this.check());
+    await acquireBox(this.log, note, () => this.check());
     if (o.quiet !== false) await waitForQuietBox(this);
   }
 
