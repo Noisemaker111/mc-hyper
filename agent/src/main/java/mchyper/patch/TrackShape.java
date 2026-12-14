@@ -31,20 +31,49 @@ public final class TrackShape implements Opcodes {
         public String fxOwner, fx, fz;
         public String seenField, seenFieldDesc;
         public String p2fail;
+        /**
+         * Residual mode: the out-of-range path does more than remove the key (mods' hooks rewrite the range flag after the
+         * compare, or add per-pair work). A pair the mask skips then runs {@link #FAR}, the stock update copied into the tracker
+         * class with only the proved compare replaced by its out-of-range result, so every hook runs for it exactly as in stock.
+         */
+        public boolean residual;
+        public String residualWhy;         // what on the out-of-range path the strict proof could not cover
+        public int cmpAt, cmpOp;           // the compare instruction (ordinal among real instructions of the update) and its opcode
+        public Val cmpD, cmpRR;            // the compare's operands as stock computes them: d1 and r*r (for the shadow's inRange)
     }
+
+    /** The residual copy of the update, added to the tracker class as it is defined (see {@link #addFar}). */
+    public static final String FAR = "mchyper$far";
 
     private TrackShape() {}
 
+    /** A failure on the out-of-range path, after the range compare was proved: the residual mode can still cover it. */
+    static final class PastCompare extends Fail {
+        PastCompare(String m) { super(m); }
+    }
+
     public static Spec analyze(Sym.Classes classes, String t, String u, String udesc) throws Fail {
+        try {
+            return analyze(classes, t, u, udesc, null);
+        } catch (PastCompare f) {
+            return analyze(classes, t, u, udesc, f.getMessage());
+        }
+    }
+
+    /** residualWhy null: the strict proof (a skipped pair does nothing); else residual mode, for that reason. */
+    private static Spec analyze(Sym.Classes classes, String t, String u, String udesc, String residualWhy) throws Fail {
+        final boolean residual = residualWhy != null;
         ClassNode tc = classes.get(t);
         if (tc == null) throw new Fail("cannot read " + t);
-        MethodNode m = Sym.find(tc, u, udesc);
+        final MethodNode m = Sym.find(tc, u, udesc);
         if (m == null || (m.access & ACC_STATIC) != 0) throw new Fail(t + "." + u + udesc + " not found");
         Type[] at = Type.getArgumentTypes(udesc);
         if (at.length != 1 || at[0].getSort() != Type.OBJECT || Type.getReturnType(udesc).getSort() != Type.VOID) throw new Fail("not (Player)V");
         final Val te = Val.param(0, "L" + t + ";"), player = Val.param(1, at[0].getDescriptor());
         final Spec s = new Spec();
         s.t = t; s.u = u; s.udesc = udesc; s.p = at[0].getInternalName();
+        s.residual = residual;
+        s.residualWhy = residualWhy;
         final Val[] cmp = new Val[2];      // d1, r*r
         final boolean[] out = {false};
         final Sym sym = new Sym(classes);
@@ -58,6 +87,14 @@ public final class TrackShape implements Opcodes {
                     if (a.op == DCMPG && square(r) && !square(l) && (op == IFGT || op == IFLE)) { cmp[0] = l; cmp[1] = r; taken = op == IFGT ? 1 : 0; }
                     else if (a.op == DCMPL && square(l) && !square(r) && (op == IFLT || op == IFGE)) { cmp[0] = r; cmp[1] = l; taken = op == IFLT ? 1 : 0; }
                     else throw new Fail("range compare " + a + " opcode " + op + " sends NaN or equality to the other side");
+                    if (residual) {
+                        // the residual copy replaces this very instruction, so it must be the compare the branch tests
+                        if (depth != 0) throw new Fail("the range compare is in a callee, so a copy of the update cannot fix it");
+                        AbstractInsnNode c = prevReal(j);
+                        if (c == null || c.getOpcode() != a.op) throw new Fail("the range compare is not right before its branch");
+                        s.cmpAt = ordinal(m, c);
+                        s.cmpOp = a.op;
+                    }
                     out[0] = true;
                     return taken;
                 }
@@ -66,6 +103,9 @@ public final class TrackShape implements Opcodes {
                     s.seenSet = a.args[0]; s.seenKey = a.args[1]; s.setOwner = a.owner; s.setItf = a.itf;
                     return op == IFEQ ? 1 : 0; // the key is absent: remove returned false
                 }
+                // residual mode only looks for the watcher set past the compare (pass 2's bits; never for exactness): a flag a
+                // hook returned is followed as false, the path where the hooks left the pair out of range
+                if (residual && out[0] && b == null && (op == IFEQ || op == IFNE) && a.k == Val.K.CALL && "Z".equals(a.type)) return op == IFEQ ? 1 : 0;
                 return -1;
             }
 
@@ -74,12 +114,23 @@ public final class TrackShape implements Opcodes {
             }
 
             @Override public void valueCall(MethodInsnNode mi, Val[] args, int depth) throws Fail {
-                if (out[0] && !(mi.owner.startsWith("java/util/") && mi.name.equals("remove") && mi.desc.equals("(Ljava/lang/Object;)Z")))
+                if (out[0] && !residual && !(mi.owner.startsWith("java/util/") && mi.name.equals("remove") && mi.desc.equals("(Ljava/lang/Object;)Z")))
                     throw new Fail("out-of-range path calls " + mi.owner + "." + mi.name + mi.desc);
             }
         };
-        sym.run(t, m, Sym.locals(m, te, player), policy, 0);
+        try {
+            sym.run(t, m, Sym.locals(m, te, player), policy, 0);
+        } catch (Fail f) {
+            if (!out[0]) throw f;
+            if (!residual) throw new PastCompare(f.getMessage());
+            // residual mode: the scan for the watcher set ended; what the path does past the compare runs as stock code
+        }
         if (!out[0]) throw new Fail("no squared-distance compare on the path");
+        if (residual) {
+            onlyOnce(m, s.cmpAt);
+            s.cmpD = cmp[0];
+            s.cmpRR = cmp[1];
+        }
 
         // r*r: r = (double) R; R = Math.min(A, B) or one bound
         Val rInt = cmp[1].args[0].args[0];
@@ -107,8 +158,89 @@ public final class TrackShape implements Opcodes {
         s.px = dx[0]; s.ex = dx[1]; s.pz = dz[0]; s.ez = dz[1];
         pass2(s, te);
         s.summary = "d = " + d1 + " <= (double)" + rInt + "^2; mask bound B = " + s.range
-            + (s.seenSet != null ? "; out-of-range path only " + s.seenSet + ".remove(" + s.seenKey + ")" : "; out-of-range path does nothing");
+            + (s.residual ? "; out-of-range path does more than a removal (" + s.residualWhy + "), so a skipped pair runs the stock update with only this compare fixed to out of range ("
+                + FAR + ", every injected call still runs per pair)" + (s.seenSet != null ? "; watcher set " + s.seenSet + " keyed by " + s.seenKey : "")
+              : s.seenSet != null ? "; out-of-range path only " + s.seenSet + ".remove(" + s.seenKey + ")" : "; out-of-range path does nothing");
         return s;
+    }
+
+    private static AbstractInsnNode prevReal(AbstractInsnNode p) {
+        p = p == null ? null : p.getPrevious();
+        while (p != null && p.getOpcode() < 0) p = p.getPrevious();
+        return p;
+    }
+
+    /** Position of a real instruction among the method's real instructions: stable whether frames and debug info were read. */
+    static int ordinal(MethodNode m, AbstractInsnNode x) {
+        int k = 0;
+        for (AbstractInsnNode p = m.instructions.getFirst(); p != null; p = p.getNext()) {
+            if (p == x) return k;
+            if (p.getOpcode() >= 0) k++;
+        }
+        return -1;
+    }
+
+    /**
+     * The compare runs at most once per call, and only at the end of the path the proof walked: no jump, switch or exception
+     * handler lands at or before it except forward jumps from before it (which the proof decided: constant, or a guard that
+     * returns). A loop around the compare could run it again with other values, which the mask says nothing about.
+     */
+    static void onlyOnce(MethodNode m, int cmpAt) throws Fail {
+        Map<LabelNode, Integer> at = new HashMap<LabelNode, Integer>();
+        int k = 0;
+        for (AbstractInsnNode p = m.instructions.getFirst(); p != null; p = p.getNext()) {
+            if (p instanceof LabelNode) at.put((LabelNode) p, k);
+            if (p.getOpcode() >= 0) k++;
+        }
+        k = 0;
+        for (AbstractInsnNode p = m.instructions.getFirst(); p != null; p = p.getNext()) {
+            if (p.getOpcode() < 0) continue;
+            List<LabelNode> to = new ArrayList<LabelNode>();
+            if (p instanceof JumpInsnNode) to.add(((JumpInsnNode) p).label);
+            if (p instanceof TableSwitchInsnNode) { to.add(((TableSwitchInsnNode) p).dflt); to.addAll(((TableSwitchInsnNode) p).labels); }
+            if (p instanceof LookupSwitchInsnNode) { to.add(((LookupSwitchInsnNode) p).dflt); to.addAll(((LookupSwitchInsnNode) p).labels); }
+            for (LabelNode l : to) {
+                int target = at.get(l);
+                if (target <= cmpAt && target <= k) throw new Fail("a backward jump reaches the range compare, which could run twice");
+            }
+            k++;
+        }
+        for (TryCatchBlockNode b : m.tryCatchBlocks)
+            if (at.get(b.handler) <= cmpAt) throw new Fail("an exception handler before the range compare could run it again");
+    }
+
+    /**
+     * Adds {@link #FAR} to the tracker class as it is defined: the proved update copied instruction for instruction (frames,
+     * handlers and line numbers kept), except the range compare, which becomes its out-of-range result. The stack shape at
+     * every instruction is the stock one, so the stock frames stay valid. False when the bytes are not the ones proved.
+     */
+    public static boolean addFar(ClassNode cn, Spec s) {
+        MethodNode m = Sym.find(cn, s.u, s.udesc);
+        if (m == null || Sym.find(cn, FAR, s.udesc) != null || !s.residual) return false;
+        MethodNode f = new MethodNode(ACC_PUBLIC | ACC_SYNTHETIC | (m.access & ACC_STRICT), FAR, m.desc, m.signature,
+            m.exceptions == null ? null : m.exceptions.toArray(new String[0]));
+        Map<LabelNode, LabelNode> map = new HashMap<LabelNode, LabelNode>();
+        for (AbstractInsnNode p = m.instructions.getFirst(); p != null; p = p.getNext()) if (p instanceof LabelNode) map.put((LabelNode) p, new LabelNode());
+        int k = 0;
+        boolean replaced = false;
+        for (AbstractInsnNode p = m.instructions.getFirst(); p != null; p = p.getNext()) {
+            if (p.getOpcode() >= 0 && k++ == s.cmpAt) {
+                if (p.getOpcode() != s.cmpOp) return false;
+                // d and r*r are dropped and the compare's result for d > r*r (or NaN) is pushed: 1 for dcmpg, -1 for dcmpl
+                f.instructions.add(new InsnNode(POP2));
+                f.instructions.add(new InsnNode(POP2));
+                f.instructions.add(new InsnNode(s.cmpOp == DCMPG ? ICONST_1 : ICONST_M1));
+                replaced = true;
+                continue;
+            }
+            f.instructions.add(p.clone(map));
+        }
+        if (!replaced) return false;
+        for (TryCatchBlockNode b : m.tryCatchBlocks) f.tryCatchBlocks.add(new TryCatchBlockNode(map.get(b.start), map.get(b.end), map.get(b.handler), b.type));
+        f.maxLocals = m.maxLocals;
+        f.maxStack = m.maxStack;
+        cn.methods.add(f);
+        return true;
     }
 
     /** The shape pass 2 needs: both coordinates are fields of one position object read through a direct field of the entry,
@@ -212,6 +344,31 @@ public final class TrackShape implements Opcodes {
             }
             v.visitMaxs(0, 0); v.visitEnd();
         }
+        boolean res = s != null && s.residual;
+        MethodVisitor rv = w.visitMethod(ACC_PUBLIC, "residual", "()Z", null, null);
+        rv.visitCode(); rv.visitInsn(res ? ICONST_1 : ICONST_0); rv.visitInsn(IRETURN); rv.visitMaxs(0, 0); rv.visitEnd();
+        MethodVisitor fv = w.visitMethod(ACC_PUBLIC, "far", "(Ljava/lang/Object;Ljava/lang/Object;)V", null, null);
+        fv.visitCode();
+        if (res) {
+            fv.visitVarInsn(ALOAD, 1); fv.visitTypeInsn(CHECKCAST, t); fv.visitVarInsn(ALOAD, 2); fv.visitTypeInsn(CHECKCAST, p);
+            fv.visitMethodInsn(INVOKEVIRTUAL, t, FAR, udesc, false); fv.visitInsn(RETURN);
+        } else {
+            fv.visitTypeInsn(NEW, "java/lang/IllegalStateException"); fv.visitInsn(DUP);
+            fv.visitMethodInsn(INVOKESPECIAL, "java/lang/IllegalStateException", "<init>", "()V", false); fv.visitInsn(ATHROW);
+        }
+        fv.visitMaxs(0, 0); fv.visitEnd();
+        // stock's compare on its own operands: in range iff (d1 dcmpg r*r) <= 0, as (cmp - 1) >>> 31 (no branch, so no frames)
+        MethodVisitor iv = w.visitMethod(ACC_PUBLIC, "inRange", "(Ljava/lang/Object;Ljava/lang/Object;)Z", null, null);
+        iv.visitCode();
+        if (res) {
+            emit(iv, s.cmpD, t, p, 1, 2);
+            emit(iv, s.cmpRR, t, p, 1, 2);
+            iv.visitInsn(DCMPG); iv.visitInsn(ICONST_1); iv.visitInsn(ISUB); iv.visitIntInsn(BIPUSH, 31); iv.visitInsn(IUSHR); iv.visitInsn(IRETURN);
+        } else {
+            iv.visitTypeInsn(NEW, "java/lang/IllegalStateException"); iv.visitInsn(DUP);
+            iv.visitMethodInsn(INVOKESPECIAL, "java/lang/IllegalStateException", "<init>", "()V", false); iv.visitInsn(ATHROW);
+        }
+        iv.visitMaxs(0, 0); iv.visitEnd();
         w.visitEnd();
         return w.toByteArray();
     }

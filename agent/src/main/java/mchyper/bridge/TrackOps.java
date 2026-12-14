@@ -23,4 +23,10 @@ public interface TrackOps {
     Object seenKey(Object player);
     /** The stock per-pair update, called exactly as the original call site did. */
     void update(Object te, Object player);
+    /** Residual mode (the out-of-range path runs more than a removal, e.g. mods' hooks): skipped pairs run {@link #far}. */
+    boolean residual();
+    /** The stock update with only its range compare fixed to out of range (TrackShape.FAR); exact for a pair stock finds out of range. */
+    void far(Object te, Object player);
+    /** Stock's own range compare on this pair, evaluated as stock does (shadow check of a pair the mask sent to far). */
+    boolean inRange(Object te, Object player);
 }

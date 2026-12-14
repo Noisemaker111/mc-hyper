@@ -66,6 +66,10 @@ public final class Track {
         /** The loop calls the update for too few of its entries for a whole-collection mask to pay (a conditional body, such as
          *  "entities in this chunk"): the site runs stock from then on. */
         volatile boolean sparse;
+        /** Residual mode (TrackShape): a pair the mask skips runs ops.far, the stock update with its compare fixed to out of
+         *  range, so code injected past the compare (mods' hooks) runs for it as in stock. Set when armed. */
+        volatile boolean residual;
+        long far;                           // pairs that ran the residual copy
         volatile boolean p2;                // pass 2 armed: sweeps read TrackStore, no gather
         volatile String p2state = "not tried";
         int[] next = new int[0];            // pass 2: slot + 1 that followed each slot (index slot + 1; index 0 = first) last sweep
@@ -80,6 +84,8 @@ public final class Track {
         public TrackOps ops() { return ops; }
         public Class<?> tracker() { return tracker; }
         public boolean pass2() { return p2; }
+        public boolean residual() { return residual; }
+        public long residualPairs() { return far; }
         public String pass2State() { return p2state; }
         public long masks() { return masks; }
         public long checked() { return checked; }
@@ -154,7 +160,10 @@ public final class Track {
         try {
             Object own = ops.owner(a[0]);
             int range = ops.range(a[0], p);
-            if (s.masks == 0) ops.seen(a[0], p); // every accessor update() uses links here, inside this try, or the site goes stock
+            if (s.masks == 0) { // every accessor update() uses links here, inside this try, or the site goes stock
+                ops.seen(a[0], p);
+                if (s.residual) ops.inRange(a[0], p);
+            }
             if (range < 0) { s.fallbacks++; return; }
             buffers(count, k);
             for (int i = 0; i < count; i++) {
@@ -209,6 +218,24 @@ public final class Track {
                 a[i] = null;
                 TrackOps ops = s.ops;
                 s.pairs++;
+                if (s.residual) {
+                    if ((bits[i >>> 6] & (1L << i)) != 0) { s.called++; ops.update(te, p); return; }
+                    if (shadowSweep) {
+                        // sampled sweep: stock's own compare must put the pair out of range, the one case far is exact for
+                        s.checked++;
+                        if (ops.inRange(te, p)) {
+                            s.shadow.mismatch("entry " + i + " of " + n + " was skipped by the range mask but stock's range compare puts it in range");
+                            cur = null;
+                            s.called++;
+                            ops.update(te, p);
+                            return;
+                        }
+                    }
+                    s.skipped++;
+                    s.far++;
+                    ops.far(te, p);
+                    return;
+                }
                 if ((bits[i >>> 6] & (1L << i)) != 0 || ops.seen(te, p)) { s.called++; ops.update(te, p); return; }
                 if (!shadowSweep) { s.skipped++; return; }
                 // sampled sweep: run stock on the pair the mask would skip; it must stay a no-op
@@ -346,8 +373,9 @@ public final class Track {
         int f = TrackStore.flags[sl];
         if ((f & TrackStore.STOCK) != 0) { s.called++; ops.update(te, p); return true; }
         if (row < 0 && rowsVersion != TrackStore.rowsVersion) { row = TrackStore.row(seenKey); rowsVersion = TrackStore.rowsVersion; }
-        boolean seen = (f & TrackStore.NOSEEN) != 0 ? ops.seen(te, p) : TrackStore.seenBit(row, sl);
         double dx = px - TrackStore.xs[sl], dz = pz - TrackStore.zs[sl];
+        if (s.residual) return residualP2(s, te, p, ops, sl, f, dx * dx + dz * dz <= r2);
+        boolean seen = (f & TrackStore.NOSEEN) != 0 ? ops.seen(te, p) : TrackStore.seenBit(row, sl);
         if (dx * dx + dz * dz <= r2 || seen) {
             if (shadowSweep && seen != ops.seen(te, p)) p2mismatch(s, "the watcher bit of an entry disagrees with its watcher set");
             s.called++;
@@ -370,6 +398,41 @@ public final class Track {
         return true;
     }
 
+    /**
+     * A pass-2 pair of a residual site: in range by the stored position runs stock, out of range runs the residual copy (the
+     * watcher bit does not decide anything here; it only answers the set's no-op adds and removes, which sampled sweeps check).
+     */
+    private static boolean residualP2(Site s, Object te, Object p, TrackOps ops, int sl, int f, boolean near) {
+        if (shadowSweep && (f & TrackStore.NOSEEN) == 0 && TrackStore.seenBit(row, sl) != ops.seen(te, p)) {
+            p2mismatch(s, "the watcher bit of an entry disagrees with its watcher set");
+            s.called++;
+            ops.update(te, p);
+            return true;
+        }
+        if (near) { s.called++; ops.update(te, p); return true; }
+        if (shadowSweep) {
+            if (TrackStore.owners[sl] != ops.owner(te)) { p2mismatch(s, "a bound entry's owner changed"); s.called++; ops.update(te, p); return true; }
+            if (Double.doubleToRawLongBits(TrackStore.xs[sl]) != Double.doubleToRawLongBits(ops.ex(te))
+                || Double.doubleToRawLongBits(TrackStore.zs[sl]) != Double.doubleToRawLongBits(ops.ez(te))) {
+                p2mismatch(s, "the stored position of a skipped entry is stale (a position write the barrier did not see)");
+                s.called++;
+                ops.update(te, p);
+                return true;
+            }
+            s.checked++;
+            if (ops.inRange(te, p)) {
+                p2mismatch(s, "a pair the stored positions put out of range is in range by stock's own compare");
+                s.called++;
+                ops.update(te, p);
+                return true;
+            }
+        }
+        s.skipped++;
+        s.far++;
+        ops.far(te, p);
+        return true;
+    }
+
     private static void p2mismatch(Site s, String why) {
         s.shadow.mismatch(why);
         cur = null;
@@ -383,6 +446,7 @@ public final class Track {
             try {
                 s.tracker = trackerClass(s, first);
                 TrackOps full = armer.arm(s, s.tracker, s.lookup, false);
+                s.residual = full.residual();
                 s.ops = full;
                 s.masked = true;
                 s.state = "armed";
@@ -464,7 +528,7 @@ public final class Track {
         for (Site s : sites) {
             out.add(Json.map("sweep", s.outer, "tracker", s.t.replace('/', '.') + "." + s.u + s.udesc, "state", s.shadow.disabled() ? "disabled by shadow" : s.state,
                 "detail", s.detail, "sweeps", s.sweeps, "maskedSweeps", s.masks, "smallSweeps", s.small, "fallbackSweeps", s.fallbacks,
-                "pairs", s.pairs, "skippedPairs", s.skipped, "stockPairs", s.called, "shadowCheckedPairs", s.checked,
+                "pairs", s.pairs, "skippedPairs", s.skipped, "stockPairs", s.called, "shadowCheckedPairs", s.checked, "residual", s.residual, "residualPairs", s.far,
                 "gatherNanos", s.gatherNs, "kernelNanos", s.kernelNs, "pass2", s.p2state));
         }
         if (TrackStore.ops != null) out.add(Json.map("store", TrackStore.report()));

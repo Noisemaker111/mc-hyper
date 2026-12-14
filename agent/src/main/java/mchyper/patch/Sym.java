@@ -70,7 +70,7 @@ public final class Sym implements Opcodes {
         OPS[I2F] = "i2f"; OPS[DCMPG] = "cmpg"; OPS[DCMPL] = "cmpl"; OPS[IAND] = "&"; OPS[IOR] = "|";
     }
 
-    public static final class Fail extends Exception {
+    public static class Fail extends Exception {
         public Fail(String m) { super(m); }
         @Override public synchronized Throwable fillInStackTrace() { return this; }
     }
