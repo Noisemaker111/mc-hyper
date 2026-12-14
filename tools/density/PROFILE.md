@@ -117,3 +117,30 @@ What is left in the compiled fill, largest first:
    keep the stock interpolators' state current. The compiled cell kernel does not
    read that state, but the aquifer and ore veins read interpolated values
    through it, so it stays.
+
+# The compiled fill with the compiled aquifer (Stage 4.2d, `CompiledAquifer`)
+
+Same method on a JVM that ran only the compiled fill (`bun tools/density/run.ts --fill compiled
+--profile --size 16 --repeats 3 --warmup 2 --no-wait`, 36,687 `doFill` samples, box load 15–25:
+shares only). Inclusive shares of `doFill`:
+
+| phase | compiled fill, stock aquifer (above) | compiled fill, compiled aquifer |
+| --- | --- | --- |
+| aquifer (`computeSubstance`, all of it) | 37.8% | 14.0% |
+| of which fluid statuses (stock's own method, incl. surface sampling) | – | 4.3% |
+| of which the full decision (below the sky threshold) | – | 3.6% |
+| `fillSlice` | 17.6% | 25.4% |
+| `selectCellYZ` | 15.4% | 19.5% |
+| `updateForY/X/Z` | 10.8% | 17.2% |
+| `setBlockState` | 6.1% | 7.5% |
+
+The aquifer went from the largest phase to the fifth. What is left of it is mostly the fluid
+statuses (computed by stock's method; the sky threshold computes 1,172 where stock computes
+736 over the same four chunks, mostly cheap ones high above the surface) and the 7% of calls
+that run the full decision. The fill is now bound by the Perlin leaves under the interpolators
+(`fillSlice`), the cell kernel, and stock's per-block interpolator updates.
+
+On the same loaded dev box, thread CPU per chunk, stock against the compiled fill in one JVM
+(256 chunks, 3 repeats): 1.83× with the compiled aquifer and 1.31× with the stock aquifer
+(`--aquifer stock`). Blocks and fluid-update marks were identical in both. These are not
+evidence; the quiet-machine job is.

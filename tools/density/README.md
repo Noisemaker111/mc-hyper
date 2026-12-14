@@ -80,3 +80,13 @@ points, then times stock vs compiled `compute` interleaved over the same
 1,225 cell-corner points per chunk. It does not replace `doFill`'s
 interpolation/cache machinery — see PROFILE.md for what that leaves on the
 table. The generated class is single-threaded (one instance per thread).
+
+## The compiled aquifer (`CompiledAquifer.java`, Stage 4.2d)
+
+Under `--fill compiled|ab`, each NoiseChunk on the compiled side also has its aquifer
+replaced, when the stock aquifer's class has the exact shape reimplemented (a name-free
+bytecode hash). Blocks and fluid-update marks (`postprocess=` on `fill_checksum`) must equal
+stock's. `compiled_fill_stats` counts `aquifers=` / `aquifer_stock=` with reasons, and
+`fill_aquifer_failclosed` shows the cases that must stay stock. `--aquifer stock` keeps
+stock's aquifer (an A/B of this file alone), and `-Dmchyper.fill.aquifer.count=true` (via
+`JAVA_TOOL_OPTIONS`) prints which path each block took. Design: docs/density.md, "The aquifer".
