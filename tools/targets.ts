@@ -1,14 +1,42 @@
 // Bench targets (server versions/loaders) and scenarios (bots, entities, timing). Add a target or scenario here only.
+// A pack target is dynamic: `--target pack:<dir>` or `--target pack:<name>=<url>` (the chunks.ts spellings) resolves
+// through tools/lib/pack.ts to whatever server folder that names — loader and Minecraft version come from the pack's
+// own loader args file, never from its name.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { resolvePack, packLaunchInfo } from "./lib/pack.ts";
+
 export interface Target {
   id: string;
-  loader: "vanilla" | "forge";
+  loader: "vanilla" | "forge" | "neoforge";
   mc: string;
   forge?: string;
   protocol: string; // key in tools/bot/packets.json
   java: number;
   heapMb: number;
-  mods?: string; // Modrinth lock file in tools/targets/
+  mods?: string; // Modrinth lock file in tools/targets/ (static targets); for packs, the pack spec (world-template hash input)
   seed: string;
+  pack?: string; // pack targets only: the argument after `pack:`
+  packSrc?: string; // pack targets only: the resolved installed server folder
+}
+
+/** A bench target by name (`vanilla-1.21.1`) or pack spec (`pack:<dir>`, `pack:<name>=<url>`). Pack targets fail
+ * closed: a tweaker-era (pre-1.13) Forge pack has no forceload/datapack scenario support, and a pack whose Minecraft
+ * version or bot protocol table cannot be determined is not guessed at. */
+export async function resolveTarget(spec: string, opts: { java?: number } = {}): Promise<Target> {
+  const known = TARGETS[spec];
+  if (known) return known;
+  if (!spec.startsWith("pack:")) throw new Error(`unknown target ${spec}; targets: ${Object.keys(TARGETS).join(", ")}, or pack:<dir> / pack:<name>=<url>`);
+  const arg = spec.slice("pack:".length);
+  if (!arg) throw new Error("pack target needs a server folder or <name>=<url>: pack:<dir> / pack:<name>=<url>");
+  const src = await resolvePack(arg, { java: opts.java });
+  const info = await packLaunchInfo(src, { java: opts.java });
+  if (info.gen !== "forceload") throw new Error(`${spec}: tweaker-era Forge packs have no forceload / execute-if-loaded, so bench scenarios cannot run on them (chunks.ts /forge-gen packs are not bench targets)`);
+  if (!info.mc) throw new Error(`${spec} (${src}): cannot determine the Minecraft version (no --fml.mcVersion in the loader args file and no minecraft server jar under libraries/); refusing to guess a bot protocol`);
+  if (!Object.hasOwn(JSON.parse(readFileSync(join(import.meta.dir, "bot", "packets.json"), "utf8")), info.mc))
+    throw new Error(`${spec}: no bot packet table for Minecraft ${info.mc} (run bun tools/bot/gen-packets.ts ${info.mc} first)`);
+  const id = `pack-${info.labelBase.replace(/[^A-Za-z0-9._-]+/g, "-")}`;
+  return { id, loader: info.loader, mc: info.mc, protocol: info.mc, java: info.javaMajor, heapMb: info.heapMb ?? 8192, seed: "mchyper", pack: arg, packSrc: src, mods: `pack:${arg}` };
 }
 
 export const TARGETS: Record<string, Target> = {

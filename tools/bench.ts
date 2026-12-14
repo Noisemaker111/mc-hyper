@@ -1,14 +1,17 @@
 // bench.ts: stock vs MC Hyper on real Minecraft servers with real protocol bots. One JSONL per run in results/.
 //   bun tools/bench.ts run --target vanilla-1.21.1 --scenario heavy [--agent mc-hyper.jar] [--jvm-arg X]... [--profile] [--tag T]
+//   bun tools/bench.ts run --target pack:~/.mmt/packs/<pack>/server --scenario load   (any installed pack folder, as chunks.ts runs one)
+//   bun tools/bench.ts run --target pack:<name>=<server-files zip url> --scenario heavy   (downloaded/installed once)
 //   bun tools/bench.ts ab --target T --scenario S --repeat 3 [--a-agent J] [--b-agent J] [--b-jvm-arg X]...  (interleaved A,B,A,B…)
 //   bun tools/bench.ts report [results/<file>.jsonl] [--vs results/<other>.jsonl]
 //   bun tools/bench.ts template --target T --scenario S        (pregenerate the world all runs of that layout copy)
 // Every JVM and bot process runs in a systemd --user scope and is stopped by this tool, also on failure and Ctrl-C.
 import { parseArgs } from "node:util";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync, cpSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, rmSync, cpSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join, basename, resolve } from "node:path";
 import { $ } from "bun";
-import { TARGETS, SCENARIOS, type Target, type Scenario } from "./targets.ts";
+import { TARGETS, SCENARIOS, resolveTarget, type Target, type Scenario } from "./targets.ts";
 import { ROOT, CACHE, asyncProfiler, netswapAgent } from "./lib/fetch.ts";
 import { runCleanups, stopScope, onCleanup } from "./lib/server.ts";
 import { prepareServer, cgroupOf, waitForQuietBox as waitForQuietBoxIn, startServer as startServerIn, releaseBox, detachStrace, type Prepared } from "./lib/launch.ts";
@@ -45,6 +48,8 @@ const { values: a, positionals } = parseArgs({
     strace: { type: "boolean", default: false },
     "measure-s": { type: "string" },
     "no-wait": { type: "boolean", default: false },
+    java: { type: "string" }, // pack targets only: JDK major (default: the pack resolves its own)
+    "fresh-channels": { type: "boolean", default: false }, // pack targets only: ignore the cached NeoForge channel set and re-learn it
   },
 });
 
@@ -54,16 +59,29 @@ const serverDirFor = (id: string) => join(RUNS, id);
 const waitForQuietBox = () => waitForQuietBoxIn(log, !!a["no-wait"]);
 const startServer = (id: string, t: Target, prep: Prepared, dir: string, extraJvm: string[], probeOut: string) =>
   startServerIn({ id, t, prep, dir, extraJvm, probeOut, cpus: Number(a["server-cpus"]), strace: a.strace ? join(dir, "strace.txt") : undefined,
-    properties: { "allow-flight": true, "view-distance": VIEW, "simulation-distance": VIEW, "sync-chunk-writes": false, "network-compression-threshold": 256, "rate-limit": 0 } });
+    // A pack's own generation-relevant properties (level-type, difficulty, ...) come first; the bench's fixed
+    // measurement properties (view/simulation distance, chunk writes, ...) always win over them.
+    properties: { ...(prep.packProps ?? {}), "allow-flight": true, "view-distance": VIEW, "simulation-distance": VIEW, "sync-chunk-writes": false, "network-compression-threshold": 256, "rate-limit": 0 } });
 
 /** Bot swarm in its own scope; "go"/"stop" go over its stdin. */
-function swarmWithStdin(id: string, t: Target, s: Scenario, port: number, out: string, count: number, speed?: number) {
+interface SwarmOpts { channelsFile?: string; adhocChannels?: string[]; packDir?: string }
+
+function swarmWithStdin(id: string, t: Target, s: Scenario, port: number, out: string, count: number, speed?: number, o: SwarmOpts = {}) {
   const plan = { groups: s.groups, flyY: s.flyY, speed: speed ?? s.speed, radii: s.radii };
   const planFile = out.replace(/\.jsonl$/, ".plan.json");
   writeFileSync(planFile, JSON.stringify(plan));
   const unit = `mchyper-bots-${id}`;
+  // Loader handshake and (NeoForge) channel negotiation, reusing the learned set when one is cached for this pack.
+  const loaderArgs = t.loader === "neoforge"
+    ? o.channelsFile ? ["--neoforge-channels", o.channelsFile] : ["--neoforge", ...(o.packDir ? ["--pack-dir", o.packDir] : [])]
+    : t.loader === "forge" ? ["--forge"] : [];
+  const adhoc = [...new Set(o.adhocChannels ?? [])];
   const argv = ["systemd-run", "--user", "--scope", "--quiet", `--unit=${unit}`, "-p", `CPUQuota=${Math.round(Number(a["bot-cpus"]) * 100)}%`, "-p", "MemoryMax=4096M",
-    process.execPath, join(ROOT, "tools", "bot", "swarm.ts"), "--port", String(port), "--version", t.protocol, ...(t.loader === "forge" ? ["--forge"] : []), "--count", String(count), "--plan", planFile, "--out", out, "--view", String(VIEW)];
+    process.execPath, join(ROOT, "tools", "bot", "swarm.ts"), "--port", String(port), "--version", t.protocol, ...loaderArgs, ...(adhoc.length ? ["--adhoc-channels", adhoc.join(",")] : []),
+    // NeoForge configuration (registry sync per bot) is seconds of main-thread work per join; staggering joins
+    // keeps the server's keepalive timeout from dropping bots that queued behind it. The swarm also reconnects drops.
+    ...(t.loader === "neoforge" ? ["--join-gap-ms", "500"] : []),
+    "--count", String(count), "--plan", planFile, "--out", out, "--view", String(VIEW)];
   const proc = Bun.spawn(argv, { cwd: ROOT, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
   const remove = onCleanup(async () => { try { proc.stdin.write("stop\n"); proc.stdin.end(); } catch {} await Promise.race([proc.exited, Bun.sleep(3000)]); await stopScope(unit); });
   const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
@@ -98,6 +116,7 @@ async function ensureTemplate(t: Target, s: Scenario, prep: Prepared) {
   await waitForQuietBox();
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
+  if (prep.prepareDir) await prep.prepareDir(dir); // pack target: the template server is the pack itself, in this dir
   const id = `tmpl-${t.id}-${Date.now().toString(36)}`;
   const s0 = await startServer(id, t, prep, dir, [], join(dir, "probe.jsonl"));
   try {
@@ -115,8 +134,83 @@ async function ensureTemplate(t: Target, s: Scenario, prep: Prepared) {
     releaseBox();
   }
   for (const f of ["probe.jsonl", "console.log", "logs", "crash-reports"]) rmSync(join(dir, f), { recursive: true, force: true });
+  // A pack template dir held a whole (hard-linked) pack copy just to boot once; keep only the world. Removing
+  // hard links cannot touch the installed pack's files.
+  if (prep.prepareDir) for (const f of readdirSync(dir)) if (f !== "world") rmSync(join(dir, f), { recursive: true, force: true });
   writeFileSync(join(dir, "READY"), new Date().toISOString());
   return dir;
+}
+
+
+/** Server-log counts of "Payload X may not be sent to the client" lines (the join-check adhoc-channel signal). */
+function blockedPayloadCounts(server: any): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const line of server.logLines) {
+    const m = String(line).match(/Payload ([a-z0-9_.-]+:[a-z0-9_./-]+) may not be sent to the client/);
+    if (m) counts.set(m[1], (counts.get(m[1]) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/** Where a pack's learned NeoForge channel set is cached, keyed by the pack's mod jars (names + sizes): bots
+ * re-learn once per pack contents, then every later run declares the cached set instead of re-negotiating. */
+function neoforgeChannelsCacheFile(t: Target): string | undefined {
+  if (t.loader !== "neoforge" || !t.packSrc) return undefined;
+  const modsDir = join(t.packSrc, "mods");
+  const mods = existsSync(modsDir) ? readdirSync(modsDir).filter((f) => f.endsWith(".jar")).sort().map((f) => `${f}:${statSync(join(modsDir, f)).size}`).join("\n") : "";
+  const h = createHash("sha1").update([t.mc, t.packSrc, mods].join("\n")).digest("hex").slice(0, 10);
+  return join(CACHE, "pack-channels", `${t.id}-${h}.json`);
+}
+
+/** Spawns the bot swarm, learning a NeoForge pack's channels on the way when none are cached: the swarm discovers
+ * the negotiated set (harvesting candidates from the pack's jars), and if the server log then names a payload it
+ * cannot send to an undeclared channel, that channel joins the ad-hoc set and the swarm reconnects — the same
+ * loop join-check runs, driven here off the live server's log. The full learned set is cached for the next run. */
+async function spawnSwarmWithLearning(id: string, t: Target, s: Scenario, port: number, server: any, botsOut: string) {
+  const cacheFile = neoforgeChannelsCacheFile(t);
+  const readCache = () => { try { return cacheFile && existsSync(cacheFile) ? JSON.parse(readFileSync(cacheFile, "utf8")) : undefined; } catch { return undefined; } };
+  let channelsFile = cacheFile && !a["fresh-channels"] ? readCache() && cacheFile : undefined;
+  let adhoc: string[] = channelsFile ? [...(readCache()?.adhoc ?? [])] : [];
+  for (let attempt = 0; ; attempt++) {
+    const swarm = swarmWithStdin(id, t, s, port, botsOut, s.bots, undefined, { channelsFile, adhocChannels: adhoc, packDir: t.packSrc });
+    if (t.loader !== "neoforge") {
+      try {
+        const msg = await swarm.spawned;
+        return { swarm, msg };
+      } catch (e) { await swarm.stop().catch(() => {}); throw e; }
+    }
+    const baseCounts = blockedPayloadCounts(server);
+    let settled = false;
+    const outcome = await Promise.race([
+      swarm.spawned.then((msg) => { settled = true; return { kind: "spawned" as const, msg }; }, (e) => { settled = true; return { kind: "error" as const, e }; }),
+      (async () => {
+        while (!settled) {
+          for (const [channel, n] of blockedPayloadCounts(server)) if (n > (baseCounts.get(channel) ?? 0) && !adhoc.includes(channel)) return { kind: "blocked" as const, channel };
+          await Bun.sleep(250); // watch-run: ok (polls the server log tail; the swarm has no event for a blocked channel)
+        }
+        return { kind: "blocked" as const, channel: "" };
+      })(),
+    ]);
+    if (outcome.kind === "error") { await swarm.stop().catch(() => {}); throw outcome.e; }
+    if (outcome.kind === "blocked") {
+      if (!outcome.channel || attempt >= 24) { await swarm.stop().catch(() => {}); throw new Error(`NeoForge bots never spawned (attempt ${attempt + 1}, adhoc: ${adhoc.join(", ") || "none"})`); }
+      adhoc.push(outcome.channel);
+      log(`server cannot send ${outcome.channel} to the bots yet; registering it ad-hoc and reconnecting`);
+      await swarm.stop();
+      await Bun.sleep(500); // watch-run: ok (settle: let the server process the disconnects before the same names reconnect)
+      continue;
+    }
+    const msg = outcome.msg;
+    if (cacheFile) {
+      const channels = msg.neoforge ?? (channelsFile ? readCache()?.channels : undefined);
+      if (channels) {
+        mkdirSync(join(CACHE, "pack-channels"), { recursive: true });
+        writeFileSync(cacheFile, JSON.stringify({ channels, adhoc: [...new Set(adhoc)] }));
+        log(`cached NeoForge channels for ${t.id} -> ${cacheFile} (${adhoc.length} ad-hoc)`);
+      }
+    }
+    return { swarm, msg };
+  }
 }
 
 interface RunOpts { t: Target; s: Scenario; v: Variant; tag: string; profile: boolean; group?: string; rep?: number }
@@ -130,6 +224,9 @@ async function runOnce(o: RunOpts) {
   const id = `${stamp}-${t.id}-${s.id}-${v.name}${o.profile ? "-prof" : ""}`;
   const dir = serverDirFor(id);
   mkdirSync(dir, { recursive: true });
+  // Pack targets: the run dir is a hard-linked copy of the whole pack, populated before the template world lands
+  // in it (the pack copy itself carries no world — prepareDir removes any it shipped with).
+  if (prep.prepareDir) await prep.prepareDir(dir);
   copyWorld(join(tmpl, "world"), join(dir, "world"));
   writeDatapack(join(dir, "world"), s);
   const probeOut = join(dir, "probe.jsonl"), botsOut = join(dir, "bots.jsonl");
@@ -145,8 +242,9 @@ async function runOnce(o: RunOpts) {
   try {
     let spawnedOk = 0;
     if (s.bots > 0) {
-      swarm = swarmWithStdin(id, t, s, server.spec.port, botsOut, s.bots);
-      const msg = await swarm.spawned;
+      const spawned = await spawnSwarmWithLearning(id, t, s, server.spec.port, server, botsOut);
+      swarm = spawned.swarm;
+      const msg = spawned.msg;
       spawnedOk = msg.bots.filter((b: any) => b.ok).length;
       if (spawnedOk < s.bots) log(`only ${spawnedOk}/${s.bots} bots joined: ${msg.bots.filter((b: any) => !b.ok).slice(0, 3).map((b: any) => b.reason).join(" | ")}`);
       if (spawnedOk === 0) throw new Error("no bot could join");
@@ -204,8 +302,17 @@ async function runOnce(o: RunOpts) {
       await rcon.cmd("save-all flush");
       captureFrom = join(dir, "world", "data", "command_storage_mchyper.dat");
     }
-    const entEnd = Number((await rcon.cmd("execute if entity @e")).match(/(\d+)/)?.[1] ?? NaN);
-    const players = (await rcon.cmd("list")).match(/There are (\d+)/)?.[1];
+    // Stop the bots before the end-of-run queries: at Super-Heavy their movement packets can keep the main
+    // thread's task queue ahead of RCON for minutes on a collapsed stock server, which would hang the run
+    // after it has already measured. The queries also time out (recorded as NaN) rather than hang if the
+    // queue does not drain.
+    if (swarm) { await swarm.stop(); swarm = null; }
+    const rconEnd = async (cmd: string) => {
+      try { return await Promise.race([rcon.cmd(cmd), Bun.sleep(120_000).then(() => { throw new Error("timeout"); })]); } // watch-run: ok (timeout bound on the RCON reply event above, not a settle wait)
+      catch { log(`  end-of-run query timed out: ${cmd}`); return ""; }
+    };
+    const entEnd = Number((await rconEnd("execute if entity @e")).match(/(\d+)/)?.[1] ?? NaN);
+    const players = (await rconEnd("list")).match(/There are (\d+)/)?.[1];
 
     // ---- summarise ----
     const probeLines = readFileSync(probeOut, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
@@ -247,7 +354,7 @@ async function runOnce(o: RunOpts) {
     }
     const git = (await $`git -C ${ROOT} rev-parse --short HEAD`.quiet().nothrow().text()).trim();
     result.meta = {
-      type: "run", id, target: t.id, mc: t.mc, loader: t.loader, scenario: s.id, variant: v.name, agent: v.agent ? basename(v.agent) : null, jvmArgs: v.jvmArgs,
+      type: "run", id, target: t.id, targetSpec: t.pack ? `pack:${t.pack}` : t.id, mc: t.mc, loader: t.loader, scenario: s.id, variant: v.name, agent: v.agent ? basename(v.agent) : null, jvmArgs: v.jvmArgs,
       tag: o.tag, group: o.group ?? null, rep: o.rep ?? null, profiled: o.profile, git, startedAt: new Date(startedAt).toISOString(), bootMs,
       bots: s.bots, botsJoined: spawnedOk, summonedEntities: (s.entitiesPerGroup + (s.farm ? s.farm.pens * s.farm.perPen : 0)) * s.groups.length, gamerules: s.gamerules ?? {}, warmupS: s.warmupS, measureS: winS,
       java: t.java, heapMb: t.heapMb, serverCpus: Number(a["server-cpus"]), botCpus: Number(a["bot-cpus"]), mods: prep.mods.length,
@@ -395,7 +502,7 @@ function abSummary(files: string[]) {
 async function reprofile(file: string) {
   const lines = readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
   const meta = lines.find((l) => l.type === "run"), sum = lines.find((l) => l.type === "summary");
-  const prep = await prepareServer(TARGETS[meta.target]);
+  const prep = await prepareServer(await resolveTarget(meta.targetSpec ?? meta.target));
   const cap = join(serverDirFor(meta.id), "profile.collapsed");
   const p: any = { type: "profile", ...summariseProfile(cap, prep.mappings, prep.tsrg, sum.ticks, 1) };
   writeFileSync(join(serverDirFor(meta.id), "profile.deobf.collapsed"), p._deobf);
@@ -407,8 +514,9 @@ async function reprofile(file: string) {
 // ---------------- main ----------------
 const cmd = positionals[0] ?? "run";
 try {
-  const t = TARGETS[a.target!];
   const s0 = SCENARIOS[a.scenario!];
+  // `report` reads finished runs and needs no target; every other command resolves pack: specs too.
+  const t = cmd === "report" ? TARGETS[a.target!] : await resolveTarget(a.target!, { java: a.java ? Number(a.java) : undefined });
   if (cmd !== "report" && (!t || !s0)) throw new Error(`unknown target/scenario; targets: ${Object.keys(TARGETS)}, scenarios: ${Object.keys(SCENARIOS)}`);
   // named test agents, built on demand: @netswap = Netty's server socket on io_uring (tools/netswap)
   const named = async (v?: string) => (v === "@netswap" ? await netswapAgent() : v);

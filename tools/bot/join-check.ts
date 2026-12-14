@@ -5,8 +5,8 @@
 //   bun tools/bot/join-check.ts --vanilla 1.21.1 --bots 1
 //   bun tools/bot/join-check.ts --attach 127.0.0.1:26000 --bots 20   (bots only, against a server already up; implies NeoForge discovery)
 import { parseArgs } from "node:util";
-import { existsSync, mkdirSync, cpSync, rmSync, readFileSync } from "node:fs";
-import { join, resolve, basename } from "node:path";
+import { mkdirSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { $ } from "bun";
 import { Bot, discoverServerNeoforgeChannels } from "./bot.ts";
 import { serializeNfChannels, deserializeNfChannels } from "./neoforge.ts";
@@ -14,6 +14,7 @@ import { harvestModsDir } from "./harvest.ts";
 import { ROOT, vanilla, jdk } from "../lib/fetch.ts";
 import { Server, freePort, runCleanups } from "../lib/server.ts";
 import { waitForQuietBox, releaseBox } from "../lib/launch.ts";
+import { packLaunchInfo } from "../lib/pack.ts";
 
 process.env.MCHYPER_PORTS ??= "26000-26599";
 
@@ -41,8 +42,9 @@ const home = (p: string) => resolve(p.replace(/^~(?=\/)/, process.env.HOME!));
 const N = Number(a.bots), SECONDS = Number(a.seconds);
 const pack = a.pack ? home(a.pack) : undefined;
 const attach = a.attach ? a.attach.split(":") : undefined;
-const version = a.version ?? (pack || attach ? "1.21.1" : (a.vanilla ?? "1.21.1"));
-const neoforge = !!pack || !!attach;
+let version = a.version ?? (a.vanilla ?? "1.21.1"); // a pack overrides this from its loader args file below
+let neoforge = !!attach;
+let packLoader: string | undefined;
 
 let server: Server | undefined;
 let dir: string | undefined;
@@ -50,18 +52,16 @@ const bots: Bot[] = [];
 const closeReasons = new Map<string, number>();
 
 async function launchPack(src: string) {
-  const argsFile = (await $`find ${join(src, "libraries")} -name unix_args.txt`.quiet().text()).split("\n").filter((f) => /neoforge|minecraftforge/.test(f))[0];
-  if (!argsFile) throw new Error(`${src}: no loader unix_args.txt under libraries/ (run the pack's installer with --installServer first)`);
-  const heap = readFileSync(join(src, "user_jvm_args.txt"), "utf8").match(/-Xmx(\d+)G/i);
-  const d = join(ROOT, ".runs", "join-check", `${basename(resolve(src, ".."))}-${Date.now().toString(36)}`);
+  // Same install/launch as chunks.ts and bench.ts pack targets (tools/lib/pack.ts): the pack's own
+  // user_jvm_args.txt and loader unix_args.txt, the whole folder hard-linked into the run dir.
+  const info = await packLaunchInfo(src, { java: Number(a.java) });
+  if (info.gen !== "forceload" || !info.argsFileRel) throw new Error(`${src}: join-check needs a modern loader pack (unix_args.txt under libraries/)`);
+  const d = join(ROOT, ".runs", "join-check", `${info.labelBase}-${Date.now().toString(36)}`);
   mkdirSync(d, { recursive: true });
-  // Whole folder as a hard-linked tree with real config//kubejs copies, same as chunks.ts (symlinked mods/ breaks NeoForge).
-  await $`cp -al ${src}/. ${d}/`.quiet();
-  for (const sub of ["config", "kubejs"]) if (existsSync(join(src, sub))) { rmSync(join(d, sub), { recursive: true }); cpSync(join(src, sub), join(d, sub), { recursive: true }); }
-  for (const f of ["world", "server.properties", "eula.txt", "logs", "crash-reports"]) rmSync(join(d, f), { recursive: true, force: true });
+  await info.prepare(d);
   return {
-    dir: d, java: jdk(Number(a.java)), jvmArgs: [`@${join(src, "user_jvm_args.txt")}`],
-    launch: [`@${argsFile.slice(src.length + 1)}`, "nogui"], memoryMaxMb: (heap ? Number(heap[1]) : 8) * 1024 + 6144,
+    dir: d, java: jdk(info.javaMajor), jvmArgs: info.jvmArgsBase,
+    launch: [`@${info.argsFileRel}`, "nogui"], memoryMaxMb: info.memoryMaxMb, mc: info.mc, loader: info.loader,
   };
 }
 
@@ -69,7 +69,7 @@ async function launchVanilla(mc: string) {
   const v = await vanilla(mc);
   const d = join(ROOT, ".runs", "join-check", `vanilla-${mc}-${Date.now().toString(36)}`);
   mkdirSync(d, { recursive: true });
-  return { dir: d, java: jdk(v.javaMajor), jvmArgs: [`-Xmx${a.heap}`], launch: ["-jar", v.jar, "nogui"], memoryMaxMb: 16384 };
+  return { dir: d, java: jdk(v.javaMajor), jvmArgs: [`-Xmx${a.heap}`], launch: ["-jar", v.jar, "nogui"], memoryMaxMb: 16384, mc, loader: "vanilla" as const };
 }
 
 let joined = 0, kicked = 0, ok = false;
@@ -79,6 +79,7 @@ try {
   if (attach) { host = attach[0] ?? host; port = Number(attach[1]); }
   else {
     const l = pack ? await launchPack(pack) : await launchVanilla(version);
+    if (pack) { version = a.version ?? l.mc ?? version; neoforge = l.loader === "neoforge"; packLoader = l.loader; }
     dir = l.dir;
     port = await freePort();
     server = new Server({
@@ -122,7 +123,7 @@ try {
   for (let attempt = 0; ; attempt++) {
     bots.length = 0;
     for (let i = 0; i < N; i++) {
-      const b = new Bot({ host, port, name: `mhjoin${i}`, version, neoforge: neoforgeChannels, adhocChannels, viewDistance: 10, chunksPerTick: 25, log: i === 0 ? log : undefined });
+      const b = new Bot({ host, port, name: `mhjoin${i}`, version, forge: packLoader === "forge", neoforge: neoforgeChannels, adhocChannels, viewDistance: 10, chunksPerTick: 25, log: i === 0 ? log : undefined });
       b.onClose = (reason) => { if (reason !== "join-check stop") closeReasons.set(reason, (closeReasons.get(reason) ?? 0) + 1); };
       bots.push(b);
       b.start().catch((e) => { log(`${b.o.name} connect failed: ${e.message}`); b.close(`connect failed: ${e.message}`); });

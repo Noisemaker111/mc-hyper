@@ -3,7 +3,7 @@
 // Usage: bun tools/bot/swarm.ts --port 25600 --version 1.21.1 [--forge] --count 20 --plan plan.json --out bots.jsonl
 // Protocol on stdout: {"event":"spawned","bots":[{name,x,y,z}]} once all joined; reads "go" / "stop" lines on stdin.
 import { Bot, discoverServerNeoforgeChannels } from "./bot.ts";
-import { deserializeNfChannels } from "./neoforge.ts";
+import { deserializeNfChannels, serializeNfChannels } from "./neoforge.ts";
 import { harvestModsDir } from "./harvest.ts";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -54,22 +54,45 @@ const candidates = a["pack-dir"] && !channelsFile ? harvestModsDir(join(a["pack-
 if (candidates) log(`harvested ${candidates.length} candidate channels from ${join(a["pack-dir"], "mods")}`);
 const neoforgeChannels = channelsFile ? deserializeNfChannels(channelsFile.channels) : a.neoforge ? await discoverServerNeoforgeChannels(a.host!, Number(a.port), a.version!, log, candidates) : undefined;
 const adhocChannels = [...(channelsFile?.adhoc ?? []), ...String(a["adhoc-channels"]).split(",").filter(Boolean)];
-for (let i = 0; i < count; i++) {
+const makeBot = (i: number) => {
   const b = new Bot({ host: a.host!, port: Number(a.port), name: `${a.prefix}_${i}`, version: a.version!, forge: a.forge, neoforge: neoforgeChannels, adhocChannels, viewDistance: Number(a.view), chunksPerTick: Number(a["chunks-per-tick"]), log: i === 0 ? log : undefined });
   b.onClose = (reason) => { if (reason !== "swarm stop") log(`${b.o.name} closed: ${reason}`); };
-  bots.push(b);
-  b.start().catch((e) => { joinErrors++; log(`${b.o.name} connect failed: ${e.message}`); });
+  b.start().catch((e) => { joinErrors++; log(`${b.o.name} connect failed: ${e.message}`); b.close(`connect failed: ${e.message}`); });
+  return b;
+};
+const waitSpawned = async () => {
+  const t0 = Date.now();
+  while (bots.some((b) => !b.spawned && !b.closed)) {
+    if (Date.now() - t0 > 180_000) { log("timed out waiting for bots to spawn"); break; }
+    await Bun.sleep(50);
+  }
+};
+for (let i = 0; i < count; i++) {
+  bots.push(makeBot(i));
   await Bun.sleep(Number(a["join-gap-ms"]));
 }
-const t0 = Date.now();
-while (bots.some((b) => !b.spawned && !b.closed)) {
-  if (Date.now() - t0 > 180_000) { log("timed out waiting for bots to spawn"); break; }
-  await Bun.sleep(50);
+await waitSpawned();
+// A server joining many bots at once drops some to its keepalive timeout while their configuration tasks queue
+// on the main thread (a modpack's per-bot registry sync is seconds of main-thread work). Those bots are dead
+// connections, not scenario results: reconnect them in later, quieter waves (same slot/name) before reporting.
+for (let round = 1; round <= 3; round++) {
+  const retry = bots.flatMap((b, i) => (b.closed ? [i] : []));
+  if (!retry.length) break;
+  log(`respawn round ${round}: reconnecting ${retry.length} dropped bots`);
+  for (const i of retry) {
+    bots[i] = makeBot(i);
+    await Bun.sleep(Number(a["join-gap-ms"]));
+  }
+  await waitSpawned();
 }
 const live = bots.filter((b) => b.spawned && !b.closed);
 log(`${live.length}/${count} bots spawned (${joinErrors} connect errors)`);
 emit({
   event: "spawned",
+  // The channel set these bots declared, when NeoForge discovery ran (absent when loaded from --neoforge-channels):
+  // bench.ts caches it per pack so later runs skip discovery.
+  ...(neoforgeChannels && !channelsFile ? { neoforge: serializeNfChannels(neoforgeChannels) } : {}),
+  adhocChannels: [...new Set(adhocChannels)],
   bots: bots.map((b, i) => {
     const p = path(i);
     return { name: b.o.name, ok: b.spawned && !b.closed, x: p.g.cx + p.r * Math.cos(p.theta0), y: plan.flyY, z: p.g.cz + p.r * Math.sin(p.theta0), reason: b.closeReason };
