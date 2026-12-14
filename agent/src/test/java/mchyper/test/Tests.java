@@ -48,7 +48,9 @@ public final class Tests {
             run("tracking pass 2 with mod hooks: a wrong range bound is caught", () -> tracking(new File(classes), "track", true, true));
             run("tracking pass 2 with mod hooks: position writes the barrier misses are caught", () -> tracking(new File(classes), "trackpos", true, true));
             run("tracking: a real heavily modded tracker class (hooks rewrite its range flag after the compare) is proved in residual mode", () -> moddedTracker(new File(classes)));
-            run("tracking pass 2: a position whose coordinates are not final as defined (a mod accessor stripped final) is refused", Tests::mutablePosition);
+            run("tracking pass 2: finalField tells final coordinates from ones a mod accessor made writable", Tests::mutablePosition);
+            run("tracking pass 2: the write index finds in-place writers of a position's coordinates (another class, a subclass's inherited field), not readers", () -> writeIndex(new File(classes)));
+            run("tracking pass 2: non-final coordinates: the position class's own in-place writes are barriered, constructor stores into the new object are not", () -> inPlaceBarrier(new File(classes)));
             run("tracking: the real modded tracker as defined gets its residual copy: the update instruction for instruction but the compare", () -> moddedTrackerDefined(new File(classes)));
         }
         System.out.println(passed + " passed, " + failed + " failed, backend " + BACKEND + ", Java " + System.getProperty("java.version"));
@@ -498,6 +500,85 @@ public final class Tests {
         check(mchyper.patch.TrackSweep.finalField(mchyper.test.fixture.TrackPos.class, "x"), "TrackPos.x is final");
         check(!mchyper.patch.TrackSweep.finalField(MutablePos.class, "x"), "a non-final coordinate passed as final");
         check(!mchyper.patch.TrackSweep.finalField(MutablePos.class, "w"), "a missing field passed as final");
+    }
+
+    static final String MUT = "mchyper/test/fixture/MutPos";
+
+    static void observe(File root, String... names) throws IOException {
+        for (String n : names) mchyper.patch.Writes.observe("mchyper/test/fixture/" + n, classBytes(root, "mchyper/test/fixture/" + n));
+    }
+
+    static Object storeField(String f) throws Exception {
+        java.lang.reflect.Field x = mchyper.bridge.TrackStore.class.getDeclaredField(f);
+        x.setAccessible(true);
+        return x.get(null);
+    }
+
+    /** A do-nothing TrackOps, enough to start the store (the hooks under test never call it). */
+    static mchyper.bridge.TrackOps stubOps() {
+        return (mchyper.bridge.TrackOps) java.lang.reflect.Proxy.newProxyInstance(Tests.class.getClassLoader(), new Class<?>[] {mchyper.bridge.TrackOps.class},
+            (proxy, m, args) -> m.getReturnType() == boolean.class ? Boolean.FALSE : m.getReturnType() == double.class ? 0.0 : m.getReturnType() == int.class ? 0 : null);
+    }
+
+    static void writeIndex(File root) throws Exception {
+        mchyper.patch.Writes.start();
+        mchyper.patch.Writes.testReset();
+        observe(root, "MutPos", "MutPosReader");
+        check(foreign("x") == null && foreign("z") == null, "a reader or the class itself counted as a writer: " + foreign("x") + " / " + foreign("z"));
+        observe(root, "MutPosUser", "MutPosSub");
+        check(foreign("x") != null && foreign("x").contains("MutPosUser") && !foreign("x").contains("MutPosReader"), "x writers: " + foreign("x"));
+        check(foreign("z") != null && foreign("z").contains("MutPosSub"), "a subclass's write of the inherited z was missed: " + foreign("z"));
+        check(foreign("y") == null, "y has no foreign writer: " + foreign("y"));
+        // armed on MutPos: a writer defined from now on stops the store before it runs
+        mchyper.patch.Writes.testReset();
+        observe(root, "MutPos");
+        mchyper.bridge.TrackStore.testReset();
+        mchyper.bridge.TrackStore.start(stubOps(), Thread.currentThread(), null, null, true);
+        java.lang.reflect.Method watch = mchyper.patch.Writes.class.getDeclaredMethod("watch", String.class, String.class, String.class);
+        watch.setAccessible(true);
+        watch.invoke(null, MUT, "x", "z");
+        observe(root, "MutPosReader");
+        check(storeField("stopped") == null, "a reader stopped the store: " + storeField("stopped"));
+        observe(root, "MutPosUser");
+        check(storeField("stopped") != null && String.valueOf(storeField("stopped")).contains("MutPosUser"), "a writer defined after arming did not stop the store: " + storeField("stopped"));
+        mchyper.bridge.TrackStore.testReset();
+        mchyper.patch.Writes.testReset();
+    }
+
+    static String foreign(String f) throws Exception {
+        java.lang.reflect.Method m = mchyper.patch.Writes.class.getDeclaredMethod("foreignWriters", String.class, String.class);
+        m.setAccessible(true);
+        return (String) m.invoke(null, MUT, f);
+    }
+
+    static void inPlaceBarrier(File root) throws Exception {
+        if (mchyper.patch.TrackPass2.inst == null) throw new AssertionError("needs the test agent (bun agent/build.ts test runs with it)");
+        mchyper.patch.Writes.start();
+        mchyper.patch.Writes.testReset();
+        observe(root, "MutPos", "MutPosReader");
+        mchyper.patch.TrackShape.Spec s = new mchyper.patch.TrackShape.Spec();
+        s.fxOwner = MUT; s.fx = "x"; s.fz = "z";
+        mchyper.test.fixture.MutPos before = new mchyper.test.fixture.MutPos(1, 2, 3); // loaded before the barrier, as Vec3 is
+        String r = mchyper.patch.TrackPass2.inPlace(s, mchyper.test.fixture.MutPos.class);
+        check(r.startsWith("2 in-place write(s)") && r.contains("(2 constructor store(s)"), "barrier: " + r);
+        mchyper.bridge.TrackStore.testReset();
+        mchyper.bridge.TrackStore.start(stubOps(), Thread.currentThread(), null, null, true);
+        new mchyper.test.fixture.MutPos(4, 5, 6);
+        check(!(Boolean) storeField("dirty"), "a constructor marked the store dirty");
+        before.setX(9);
+        check((Boolean) storeField("dirty") && ((Long) storeField("inPlaceWrites")) == 1, "an in-place write was not seen");
+        check(before.x == 9, "the write itself was lost");
+        // a foreign writer known when arming refuses
+        observe(root, "MutPosUser");
+        String refused = null;
+        try {
+            mchyper.patch.TrackPass2.inPlace(s, mchyper.test.fixture.MutPos.class);
+        } catch (Exception e) {
+            refused = e.getMessage();
+        }
+        check(refused != null && refused.contains("MutPosUser"), "a foreign writer did not refuse: " + refused);
+        mchyper.bridge.TrackStore.testReset();
+        mchyper.patch.Writes.testReset();
     }
 
     // ---- entity tracking ----

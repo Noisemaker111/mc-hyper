@@ -253,6 +253,9 @@ public final class Track {
         forward(sites[id], te, p);
     }
 
+    /** The current masked sweep runs stock from here on (TrackStore.inPlace: a position changed in place mid-sweep). */
+    static void abort() { cur = null; }
+
     private static void forward(Site s, Object te, Object p) {
         TrackOps ops = s.ops;
         if (ops == null) {

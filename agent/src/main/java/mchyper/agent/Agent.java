@@ -87,7 +87,7 @@ public final class Agent {
                 Track.fault = fault != null && fault.contains("track");
                 if (trackMin >= 0) Track.minEntries = trackMin;
                 Track.pass2 = trackPass >= 2;
-                if (Track.pass2) mchyper.patch.TrackPass2.inst = inst;
+                if (Track.pass2) { mchyper.patch.TrackPass2.inst = inst; mchyper.patch.Writes.start(); }
                 mchyper.bridge.TrackStore.faultPos(fault != null && fault.contains("trackpos"));
                 tracking = true;
                 trackStatus = "on: native trackXZ range mask" + (Track.pass2 ? ", pass 2 (persistent positions and watcher bits) where proved" : ", pass 1 only")
@@ -190,9 +190,11 @@ public final class Agent {
                 byte[] t = track(loader, name, result != null ? result : bytes, reads);
                 if (t != null) result = t;
             }
+            if (tracking && Track.pass2) mchyper.patch.Writes.observe(name, result != null ? result : bytes);
             return result;
         } catch (Throwable t) {
             Log.info("transform " + name + " failed, left stock: " + t);
+            if (tracking && Track.pass2) mchyper.patch.Writes.observe(name, bytes);
             return null;
         }
     }
@@ -246,7 +248,8 @@ public final class Agent {
                 "written", iso.format(new Date()), "uptimeSeconds", (System.currentTimeMillis() - started) / 1000));
             if (mode.equals("patch")) {
                 m.put("compressionBackend", Bridge.status());
-                m.put("entityTracking", Json.map("status", trackStatus, "sweeps", tracking ? Track.report() : new ArrayList<Object>()));
+                m.put("entityTracking", Json.map("status", trackStatus, "sweeps", tracking ? Track.report() : new ArrayList<Object>(),
+                    "writeIndex", tracking && Track.pass2 ? mchyper.patch.Writes.report() : "off"));
             }
             m.put("subsystems", discovery.report());
             synchronized (patches) { m.put("patches", new ArrayList<Object>(patches)); }
