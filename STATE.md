@@ -70,3 +70,5 @@ Calcite's lesson, from its numbers: it does not win by using more cores (vanilla
 ## Client side
 
 Sodium-style rendering on `client-v1` (PR #2), measured on Jon's 3070 through pc-sandbox with the client on a hidden desktop. Next there: GPU-instanced entities (mob farms are the one scene far below 144 Hz), then baking static block entities into section meshes.
+
+- 2026-12-14: the Dec 10 client build worker (mob rendering) never started: Opus hit its rate limit. Its first slice, a walking-mob baseline (AI on) on the 3070, is briefed at dev-box `~/.handoffs/mc-hyper/2026-12-14-client-mob-baseline/brief.md` for an Ember worker on pc-sandbox; launching it failed because pc-sandbox did not answer (127.0.0.1:3774 tunnel). Launch again when `t3_environment_links` shows it reachable.
