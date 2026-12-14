@@ -39,7 +39,7 @@ const job = process.env.MCHYPER_JOB ?? `${name}-${stamp}-${m.id}`;
 console.error(`[job] ${name}: ${recipe.about}`);
 console.error(`[job] ${job} on ${describeMachine(m)}`);
 if (recipe.quiet && !m.place && !process.env.MCHYPER_JOB_HERE)
-  console.error(`[job] note: ${name} is a timed recipe; numbers count only from a machine to itself (compute --need quiet,cpu:16g -- bun tools/job.ts ${name})`);
+  console.error(`[job] note: ${name} is a timed recipe; numbers count only from a machine to itself (compute --need quiet,cpu:16g -- tools/job.sh ${name})`);
 
 /** Every step's own preflight (MCHYPER_PREFLIGHT_ONLY, tools/lib/run.ts main()), so a missing program for step 5 fails
  * the job now, not after steps 1-4 ran. Returns the programs missing and whether anything else is wrong. */

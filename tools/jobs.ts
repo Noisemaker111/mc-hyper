@@ -1,6 +1,6 @@
 // Committed job recipes: what a timed or CI job runs, as data, so nobody writes a new inline `compute -- bash -c` script
 // per job (STATE.md Stage 0 cause 5). Run one with `bun tools/job.ts <recipe>`, on a quiet machine with
-// `compute --need quiet,cpu:16g -- bun tools/job.ts <recipe>`. Every step is one tool invocation; an A/B is interleaved
+// `compute --need quiet,cpu:16g -- tools/job.sh <recipe>`. Every step is one tool invocation; an A/B is interleaved
 // inside its tool (chunks.ts rounds, bench.ts ab), so rows of one job compare with each other (they share MCHYPER_JOB).
 // The smoke-* recipes are each tool's smallest real case: CI runs them on a bare container (.github/workflows/tools.yml).
 
@@ -9,7 +9,7 @@ export interface Recipe { about: string; steps: string[][]; quiet?: boolean /* t
 const DENSITY = ["tools/density/run.ts", "--size", "32", "--repeats", "5", "--warmup", "3"];
 
 export const RECIPES: Record<string, Recipe> = {
-  // ---- timed jobs (compute --need quiet,cpu:16g -- bun tools/job.ts <name>) ----
+  // ---- timed jobs (compute --need quiet,cpu:16g -- tools/job.sh <name>) ----
   "chunk-ab": {
     about: "terrain generation, vanilla 1.21.1 vs ATM10 8.7: 1,024 new chunks, 3 interleaved rounds (PERF.md Terrain generation)",
     steps: [["tools/chunks.ts", "--server", "vanilla:1.21.1", "--server", "pack:atm10-8.7", "--chunks", "32", "--rounds", "3"]],
