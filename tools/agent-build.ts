@@ -3,8 +3,8 @@
 // a run log, a status). It fails instead of shipping a jar without its library: agent/build.ts alone prints a note and
 // builds a jar whose compression then runs stock, which would time the wrong thing.
 //   bun tools/agent-build.ts            (job recipe agent-ab runs it first; bench copies the jar into each run dir)
-import { existsSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { copyFileSync, existsSync, statSync } from "node:fs";
+import { basename, join } from "node:path";
 import { main } from "./lib/run.ts";
 import { ROOT } from "./lib/machine.ts";
 import { cargoProfile } from "./lib/manifest.ts";
@@ -13,15 +13,16 @@ const profile = cargoProfile("mchyper");
 
 await main("agent-build", { cargo: true, jdks: [8, 17, 21, 25], diskGb: 2 }, async (run) => {
   run.log(`cargo build --profile ${profile} -p mchyper`);
-  const c = run.spawn("cargo", ["cargo", "build", "--profile", profile, "-q", "-p", "mchyper"], { cwd: ROOT, quiet: true });
+  // cargo's own artifact messages name the library: the target dir moves (CARGO_TARGET_DIR on compute machines put it
+  // outside the checkout, and a guessed target/release path failed the first agent-ab job).
+  const c = run.spawn("cargo", ["cargo", "build", "--profile", profile, "-q", "-p", "mchyper", "--message-format=json-render-diagnostics"], { cwd: ROOT, quiet: true, stdout: true });
   if ((await c.exited).code !== 0) throw new Error(`cargo build failed: ${c.describeExit()}`);
-  const dir = profile === "dev" ? "debug" : profile;
-  const lib = join(ROOT, "target", dir, "libmchyper.so");
-  if (!existsSync(lib)) throw new Error(`cargo built but ${lib} is missing`);
-  if (dir !== "release") throw new Error(`agent/build.ts copies target/release/libmchyper.so; the pinned profile ${profile} builds target/${dir}`);
+  const lib = c.lines.flatMap((l) => { try { const m = JSON.parse(l); return m.reason === "compiler-artifact" ? (m.filenames as string[]) : []; } catch { return []; } }).find((f) => basename(f) === "libmchyper.so");
+  if (!lib || !existsSync(lib)) throw new Error(`cargo build named no libmchyper.so among its artifacts`);
   const b = run.spawn("agent-build", [process.execPath, join(ROOT, "agent", "build.ts"), "build"], { cwd: ROOT, quiet: true });
   if ((await b.exited).code !== 0) throw new Error(`agent/build.ts failed: ${b.describeExit()}`);
   const jar = join(ROOT, "build", "mc-hyper.jar"), so = join(ROOT, "build", "libmchyper.so");
-  for (const f of [jar, so]) if (!existsSync(f)) throw new Error(`agent build finished without ${f}`);
+  copyFileSync(lib, so); // the agent loads libmchyper.so from beside its jar
+  if (!existsSync(jar)) throw new Error(`agent build finished without ${jar}`);
   run.log(`built ${jar} (${statSync(jar).size} bytes) with ${so}`);
 });

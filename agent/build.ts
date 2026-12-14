@@ -67,7 +67,7 @@ async function build(): Promise<string> {
   const jar = join(out, "mc-hyper.jar");
   await $`${java} -cp ${tools}:${asm}:${commons} Pack ${jar} ${classes} ${join(agent, "src", "main", "resources")} ${asm} ${tree}`;
   // The agent loads libmchyper.so from next to its jar by default, so -javaagent:build/mc-hyper.jar alone runs native.
-  const lib = join(root, "target", "release", "libmchyper.so");
+  const lib = join(process.env.CARGO_TARGET_DIR ?? join(root, "target"), "release", "libmchyper.so");
   if (existsSync(lib)) copyFileSync(lib, join(out, "libmchyper.so"));
   else console.log("no target/release/libmchyper.so (cargo build --release -p mchyper): the agent will run compression stock");
   return jar;
@@ -88,7 +88,7 @@ async function test(jar: string) {
   writeFileSync(join(out, "test-agent.mf"), "Premain-Class: mchyper.test.TestAgent\nCan-Retransform-Classes: true\n");
   await $`${join(jdk(17), "bin", "jar")} cfm ${testAgent} ${join(out, "test-agent.mf")} -C ${tests} mchyper/test/TestAgent.class`;
   // Every JVM runs the suite on the JDK-zlib reference backend, and on libmchyper.so when it is built (cargo build --release -p mchyper).
-  const lib = join(root, "target", "release", "libmchyper.so");
+  const lib = join(process.env.CARGO_TARGET_DIR ?? join(root, "target"), "release", "libmchyper.so");
   const backends = existsSync(lib) ? [[], [`-Dmchyper.native=${lib}`]] : [[]];
   if (!existsSync(lib)) console.log(`no ${relative(root, lib)}: native backend not tested`);
   let failed = 0;
