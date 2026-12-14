@@ -20,13 +20,15 @@ import mchyper.patch.ZipSwap;
 public final class Agent {
     public static final String VERSION = "0.1.0";
 
-    /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate+inflate+track,shadow=all|WARMUP/EVERY,rules=FILE,track=on|off,trackMin=N,trackPass=1|2,trackFastAdd=on|off (fault also takes trackpos) */
+    /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate+inflate+track,shadow=all|WARMUP/EVERY,rules=FILE,track=on|off,trackMin=N,trackPass=1|2,trackFastAdd=on|off,dump=CLASS+CLASS (fault also takes trackpos) */
     static String mode = "patch", backend = "native", nativePath, fault, rulesFile;
     static File out = new File("mc-hyper");
     static long warmup = 1000, every = 64;
     static boolean track = true;
     static int trackMin = -1;
     static int trackPass = 2;
+    /** Classes (internal names) whose bytes, as the JVM is handed them after every loader transform and mixin, go to out/classes. */
+    static final Set<String> dump = new HashSet<String>();
     /** Track (a hidden bridge class, defined only in patch mode) is configured; never touch it otherwise. */
     static volatile boolean tracking;
     /** Why entity tracking is or is not patched this run; null until decided. */
@@ -58,6 +60,7 @@ public final class Agent {
             else if (k.equals("track")) track = !v.equals("off");
             else if (k.equals("trackMin")) trackMin = Integer.parseInt(v);
             else if (k.equals("trackPass")) trackPass = Integer.parseInt(v);
+            else if (k.equals("dump")) { for (String c : v.split("\\+")) if (!c.isEmpty()) dump.add(c.replace('.', '/')); }
             else if (k.equals("trackFastAdd")) mchyper.bridge.TrackStore.fastAddOff = v.equals("off");
             else if (k.equals("shadow")) {
                 if (v.equals("all")) { warmup = Long.MAX_VALUE; every = 1; }
@@ -128,7 +131,8 @@ public final class Agent {
         if (!visible(loader)) { patch("entity.tracking", cls, "skipped", "its class loader (" + loaderName(loader) + ") does not resolve the bridge classes to the agent's"); return null; }
         byte[] out = TrackSweep.rewrite(f);
         StringBuilder d = new StringBuilder();
-        for (TrackSweep.Loop l : f.loops) d.append(d.length() > 0 ? "; " : "").append(l.where()).append(": ").append(l.summary);
+        for (TrackSweep.Loop l : f.loops) d.append(d.length() > 0 ? "; " : "").append(l.where()).append(": ").append(l.summary)
+            .append(l.provisional ? " (proved on the tracker's jar bytes; proved again on the bytes it is defined with, which decide)" : "");
         patch("entity.tracking", cls, "applied", d + "; stock update runs for masked or seen pairs only; shadow-verified at run time");
         return out;
     }
@@ -159,11 +163,14 @@ public final class Agent {
         if (name.startsWith("java/") || name.startsWith("javax/") || name.startsWith("jdk/") || name.startsWith("sun/")
             || name.startsWith("com/sun/") || name.startsWith("mchyper/")) return null;
         try {
+            if (!dump.isEmpty() && dump.contains(name)) dumpClass(loader, name, bytes);
             boolean patching = mode.equals("patch");
             byte[] result = null;
             if (patching && TrackSweep.wanted(name)) {
                 TrackSweep.capture(loader, name, bytes);
-                if (tracking && reads.ensure() && visible(loader)) result = mchyper.patch.TrackPass2.wrapSeen(loader, name, bytes);
+                String why = tracking ? TrackSweep.reprove(loader, name) : null;
+                if (why != null) patch("entity.tracking", name.replace('/', '.'), "skipped", "per-pair update not proved on the defined class, its sweeps stay stock: " + why);
+                else if (tracking && reads.ensure() && visible(loader)) result = mchyper.patch.TrackPass2.wrapSeen(loader, name, bytes);
             }
             List<Discovery.Match> matches = discovery.observe(bytes, loaderName(loader));
             if (!patching) return null;
@@ -187,6 +194,20 @@ public final class Agent {
         } catch (Throwable t) {
             Log.info("transform " + name + " failed, left stock: " + t);
             return null;
+        }
+    }
+
+    /** Writes a class's defined bytes (out/classes/NAME.class; a second loader's copy gets @loader appended) for offline facts and tests. */
+    static void dumpClass(ClassLoader loader, String name, byte[] bytes) {
+        try {
+            File f = new File(out, "classes/" + name + ".class");
+            if (f.exists()) f = new File(out, "classes/" + name + "@" + Integer.toHexString(System.identityHashCode(loader)) + ".class");
+            f.getParentFile().mkdirs();
+            FileOutputStream o = new FileOutputStream(f);
+            try { o.write(bytes); } finally { o.close(); }
+            Log.info("dumped " + name + " (" + bytes.length + " bytes, " + loaderName(loader) + ") to " + f);
+        } catch (Throwable t) {
+            Log.info("dump of " + name + " failed: " + t);
         }
     }
 

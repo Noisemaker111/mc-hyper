@@ -1,0 +1,467 @@
+{
+  "agent": {
+    "version": "0.1.0",
+    "mode": "patch",
+    "args": "mode=patch,shadow=all,out=/srv/t3/.t3/worktrees/mc-hyper/t3-agent-atm10-5ab4fee9355ba8af/.runs/agent-atm10/load2",
+    "phase": "running",
+    "java": "21.0.13.1",
+    "vm": "OpenJDK 64-Bit Server VM",
+    "pid": "569364@dev-box",
+    "started": "2026-12-14T07:12:28.371Z",
+    "written": "2026-12-14T07:26:02.081Z",
+    "uptimeSeconds": 813
+  },
+  "compressionBackend": "native: loaded /srv/t3/.t3/worktrees/mc-hyper/t3-agent-atm10-5ab4fee9355ba8af/.runs/agent-atm10/jar-f6c1366/libmchyper.so (cpu 0x107, AVX2 kernels)",
+  "entityTracking": {
+    "status": "on: native trackXZ range mask, pass 2 (persistent positions and watcher bits) where proved",
+    "sweeps": [
+      {
+        "sweep": "net.minecraft.server.level.ChunkMap.move",
+        "tracker": "net.minecraft.server.level.ChunkMap$TrackedEntity.updatePlayer(Lnet/minecraft/server/level/ServerPlayer;)V",
+        "state": "stock",
+        "detail": "net.minecraft.server.level.ChunkMap$TrackedEntity.updatePlayer as defined (after other transformers and mixins): out-of-range path calls net/minecraft/server/level/ChunkMap$TrackedEntity.localvar$bfg000$securitycraft$modifyFlag(ZLnet/minecraft/server/level/ServerPlayer;D)Z",
+        "sweeps": 47535,
+        "maskedSweeps": 0,
+        "smallSweeps": 0,
+        "fallbackSweeps": 0,
+        "pairs": 0,
+        "skippedPairs": 0,
+        "stockPairs": 0,
+        "shadowCheckedPairs": 0,
+        "gatherNanos": 0,
+        "kernelNanos": 0,
+        "pass2": "not tried"
+      }
+    ]
+  },
+  "subsystems": [
+    {
+      "id": "net.compression-encoder",
+      "title": "packet compression encoder (Netty encoder that owns a zlib Deflater)",
+      "status": "found",
+      "confidence": "high",
+      "patch": "zip-swap",
+      "found": [
+        {
+          "class": "net.minecraft.network.CompressionEncoder",
+          "loader": "TransformingClassLoader",
+          "referencedBy": 1,
+          "why": ["extends io/netty/handler/codec/MessageToByteEncoder", "instantiates java/util/zip/Deflater", "calls java/util/zip/Deflater.setInput", "calls java/util/zip/Deflater.finish", "calls java/util/zip/Deflater.deflate", "1 method(s) encode(ctx, msg, out) drives the Deflater"],
+          "methods": {
+            "encode": ["encode(Lio/netty/channel/ChannelHandlerContext;Lio/netty/buffer/ByteBuf;Lio/netty/buffer/ByteBuf;)V"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "net.compression-decoder",
+      "title": "packet decompression decoder (Netty decoder that owns a zlib Inflater)",
+      "status": "found",
+      "confidence": "high",
+      "patch": "zip-swap",
+      "found": [
+        {
+          "class": "net.minecraft.network.CompressionDecoder",
+          "loader": "TransformingClassLoader",
+          "referencedBy": 2,
+          "why": ["extends io/netty/handler/codec/ByteToMessageDecoder", "instantiates java/util/zip/Inflater", "calls java/util/zip/Inflater.setInput", "calls java/util/zip/Inflater.inflate", "4 method(s) decode(ctx, in, out)"],
+          "methods": {
+            "decode": ["decode(Lio/netty/channel/ChannelHandlerContext;Lio/netty/buffer/ByteBuf;Ljava/util/List;)V", "handler$zzf000$connectivity$disabledLimit(Lio/netty/channel/ChannelHandlerContext;Lio/netty/buffer/ByteBuf;Ljava/util/List;Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V", "handler$zzf000$connectivity$restoreLimit(Lio/netty/channel/ChannelHandlerContext;Lio/netty/buffer/ByteBuf;Ljava/util/List;Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V", "handler$zzf000$connectivity$onError(Lio/netty/channel/ChannelHandlerContext;Lio/netty/buffer/ByteBuf;Ljava/util/List;Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "net.server-bootstrap",
+      "title": "network listener (binds the Netty server socket that player connections come in on)",
+      "status": "found",
+      "confidence": "high",
+      "note": "transport target for Track 3's io_uring work; discover only",
+      "found": [
+        {
+          "class": "net.minecraft.server.network.ServerConnectionListener",
+          "loader": "TransformingClassLoader",
+          "referencedBy": 4,
+          "why": ["calls io/netty/bootstrap/ServerBootstrap.childHandler", "2 method(s) configures the child handler and binds the server socket", "uses {net.connection}"],
+          "methods": {
+            "bind": ["startTcpServerListener(Ljava/net/InetAddress;I)V", "startMemoryChannel()Ljava/net/SocketAddress;"]
+          }
+        }
+      ],
+      "rejected": [
+        {
+          "class": "io.netty.bootstrap.ServerBootstrapConfig",
+          "loader": "ModuleClassLoader",
+          "why": "0 method(s) configures the child handler and binds the server socket, wanted >=1"
+        }
+      ]
+    },
+    {
+      "id": "net.connection",
+      "title": "player connection (Netty inbound handler holding the channel, sends packets)",
+      "status": "found",
+      "confidence": "medium",
+      "note": "per-packet send path; batching flushes needs Track 3's profile first; discover only",
+      "found": [
+        {
+          "class": "net.minecraft.network.Connection",
+          "loader": "TransformingClassLoader",
+          "referencedBy": 52,
+          "why": ["extends io/netty/channel/SimpleChannelInboundHandler", "1 fields like [desc=Lio/netty/channel/Channel; static=false]", "calls io/netty/channel/Channel.write", "calls io/netty/channel/Channel.eventLoop", "6 method(s) channelRead0(ctx, packet)"],
+          "methods": {
+            "channelRead0": ["exceptionCaught(Lio/netty/channel/ChannelHandlerContext;Ljava/lang/Throwable;)V", "channelRead0(Lio/netty/channel/ChannelHandlerContext;Lnet/minecraft/network/protocol/Packet;)V", "channelRead0(Lio/netty/channel/ChannelHandlerContext;Ljava/lang/Object;)V", "lambda$setupOutboundProtocol$9(ZLio/netty/channel/ChannelHandlerContext;)V", "lambda$setupOutboundProtocol$8(Lnet/minecraft/network/PacketBundleUnpacker;Lio/netty/channel/ChannelHandlerContext;)V", "lambda$setupInboundProtocol$7(Lnet/minecraft/network/PacketBundlePacker;Lio/netty/channel/ChannelHandlerContext;)V"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "phys.vec3",
+      "title": "3D vector (three final doubles, distance math)",
+      "status": "not-found"
+    },
+    {
+      "id": "phys.aabb",
+      "title": "axis-aligned box (six final doubles; intersect and move math)",
+      "status": "not-found",
+      "note": "boxes are immutable and created per move; batching collision needs the caller's whole candidate list (phys.collision-clip), see manifest of that rule"
+    },
+    {
+      "id": "phys.collision-clip",
+      "title": "collision clipping (box against shapes along one axis: (box, motion) -> allowed motion)",
+      "status": "not-found",
+      "note": "called once per entity per axis from the entity move code; a batch boundary needs every entity's candidate shapes for the tick, which no stock method holds, so this stays stock (Jon 2026-12-10: no per-entity JNI calls)",
+      "rejected": [
+        {
+          "class": "net.minecraft.util.Mth",
+          "loader": "TransformingClassLoader",
+          "why": "0 method(s) takes the found box and a double, returns the clipped double, with 2+ double compares, wanted >=1"
+        },
+        {
+          "class": "net.minecraft.world.entity.Entity",
+          "loader": "TransformingClassLoader",
+          "why": "0 method(s) takes the found box and a double, returns the clipped double, with 2+ double compares, wanted >=1"
+        },
+        {
+          "class": "net.minecraft.world.phys.shapes.VoxelShape",
+          "loader": "TransformingClassLoader",
+          "why": "0 method(s) takes the found box and a double, returns the clipped double, with 2+ double compares, wanted >=1"
+        },
+        {
+          "class": "net.minecraft.world.level.levelgen.synth.SimplexNoise",
+          "loader": "TransformingClassLoader",
+          "why": "0 method(s) takes the found box and a double, returns the clipped double, with 2+ double compares, wanted >=1"
+        },
+        {
+          "class": "net.minecraft.world.level.levelgen.NoiseRouterData$QuantizedSpaghettiRarity",
+          "loader": "TransformingClassLoader",
+          "why": "0 method(s) takes the found box and a double, returns the clipped double, with 2+ double compares, wanted >=1"
+        },
+        {
+          "class": "net.minecraft.world.level.levelgen.DensityFunctions$Mapped",
+          "loader": "TransformingClassLoader",
+          "why": "0 method(s) takes the found box and a double, returns the clipped double, with 2+ double compares, wanted >=1"
+        },
+        {
+          "class": "org.joml.Math",
+          "loader": "ModuleClassLoader",
+          "why": "0 method(s) takes the found box and a double, returns the clipped double, with 2+ double compares, wanted >=1"
+        },
+        {
+          "class": "com.oracle.truffle.js.runtime.builtins.JSDate",
+          "loader": "UnsafeHelper$UnsafeFallbackClassLoader",
+          "why": "0 method(s) takes the found box and a double, returns the clipped double, with 2+ double compares, wanted >=1"
+        },
+        {
+          "class": "com.oracle.truffle.js.runtime.JSRuntime",
+          "loader": "UnsafeHelper$UnsafeFallbackClassLoader",
+          "why": "0 method(s) takes the found box and a double, returns the clipped double, with 2+ double compares, wanted >=1"
+        },
+        {
+          "class": "com.breakinblocks.neovitae.common.blockentity.SpiritAccumulatorBlockEntity",
+          "loader": "TransformingClassLoader",
+          "why": "0 method(s) takes the found box and a double, returns the clipped double, with 2+ double compares, wanted >=1"
+        },
+        {
+          "class": "com.breakinblocks.neovitae.common.blockentity.SpiritusCrystalBlockEntity",
+          "loader": "TransformingClassLoader",
+          "why": "0 method(s) takes the found box and a double, returns the clipped double, with 2+ double compares, wanted >=1"
+        },
+        {
+          "class": "it.hurts.shatterbyte.reliquified_artifacts.items.necklace.CharmOfShrinkingItem",
+          "loader": "TransformingClassLoader",
+          "why": "0 method(s) takes the found box and a double, returns the clipped double, with 2+ double compares, wanted >=1"
+        }
+      ],
+      "rejectedMore": 29
+    },
+    {
+      "id": "entity.tracker",
+      "title": "entity tracker entry (per entity: which players see it, by distance)",
+      "status": "found",
+      "confidence": "medium",
+      "note": "patched by the entity.tracking sweep patch (see patches and entityTracking) when the per-pair update is proved by TrackShape; 1.12-1.17 shapes stay stock",
+      "found": [
+        {
+          "class": "net.minecraft.server.level.ChunkMap$TrackedEntity",
+          "loader": "TransformingClassLoader",
+          "referencedBy": 3,
+          "why": ["1 fields like [desc=Ljava/util/Set; static=false final=true]", "1 method(s) [calls=[java/util/Set.add] paramCount=1 returns=V]", "one of: [1 method(s) one player in, added to the watcher set after an inline squared-distance compare]", "2 method(s) removes one player from the watcher set", "1 method(s) loops over the watcher set to send one thing"],
+          "methods": {
+            "updatePlayer": ["updatePlayer(Lnet/minecraft/server/level/ServerPlayer;)V"],
+            "removePlayer": ["removePlayer(Lnet/minecraft/server/level/ServerPlayer;)V", "updatePlayer(Lnet/minecraft/server/level/ServerPlayer;)V"],
+            "broadcast": ["broadcast(Lnet/minecraft/network/protocol/Packet;)V"]
+          }
+        }
+      ],
+      "rejected": [
+        {
+          "class": "cpw.mods.jarhandling.impl.ModuleJarMetadata$ModFileVisitor",
+          "loader": "ClassLoaders$AppClassLoader",
+          "why": "none of the alternatives hold (last: 0 method(s) a per-player range test: boolean from 4+ double compares, wanted >=1)"
+        },
+        {
+          "class": "org.apache.logging.log4j.util.PropertiesUtil$Environment",
+          "loader": "ModuleClassLoader",
+          "why": "none of the alternatives hold (last: 0 method(s) a per-player range test: boolean from 4+ double compares, wanted >=1)"
+        },
+        {
+          "class": "com.electronwill.nightconfig.toml.TomlParser",
+          "loader": "ModuleClassLoader",
+          "why": "none of the alternatives hold (last: 0 method(s) a per-player range test: boolean from 4+ double compares, wanted >=1)"
+        },
+        {
+          "class": "org.spongepowered.asm.launch.platform.MixinConnectorManager",
+          "loader": "ModuleClassLoader",
+          "why": "none of the alternatives hold (last: 0 method(s) a per-player range test: boolean from 4+ double compares, wanted >=1)"
+        },
+        {
+          "class": "org.spongepowered.asm.service.modlauncher.ModLauncherClassTracker",
+          "loader": "ModuleClassLoader",
+          "why": "none of the alternatives hold (last: 0 method(s) a per-player range test: boolean from 4+ double compares, wanted >=1)"
+        },
+        {
+          "class": "net.neoforged.fml.loading.LaunchContext",
+          "loader": "ModuleClassLoader",
+          "why": "none of the alternatives hold (last: 0 method(s) a per-player range test: boolean from 4+ double compares, wanted >=1)"
+        },
+        {
+          "class": "org.openjdk.nashorn.internal.codegen.LocalVariableTypesCalculator",
+          "loader": "ModuleClassLoader",
+          "why": "none of the alternatives hold (last: 0 method(s) a per-player range test: boolean from 4+ double compares, wanted >=1)"
+        },
+        {
+          "class": "org.openjdk.nashorn.internal.codegen.ClassEmitter",
+          "loader": "ModuleClassLoader",
+          "why": "none of the alternatives hold (last: 0 method(s) a per-player range test: boolean from 4+ double compares, wanted >=1)"
+        },
+        {
+          "class": "org.spongepowered.asm.mixin.transformer.MixinCoprocessorPassthrough",
+          "loader": "ModuleClassLoader",
+          "why": "none of the alternatives hold (last: 0 method(s) a per-player range test: boolean from 4+ double compares, wanted >=1)"
+        },
+        {
+          "class": "org.spongepowered.asm.mixin.transformer.MixinCoprocessorSyntheticInner",
+          "loader": "ModuleClassLoader",
+          "why": "none of the alternatives hold (last: 0 method(s) a per-player range test: boolean from 4+ double compares, wanted >=1)"
+        },
+        {
+          "class": "com.llamalad7.mixinextras.transformer.MixinTransformerExtension",
+          "loader": "TransformingClassLoader",
+          "why": "none of the alternatives hold (last: 0 method(s) a per-player range test: boolean from 4+ double compares, wanted >=1)"
+        },
+        {
+          "class": "org.spongepowered.asm.mixin.transformer.TargetClassContext",
+          "loader": "ModuleClassLoader",
+          "why": "none of the alternatives hold (last: 0 method(s) a per-player range test: boolean from 4+ double compares, wanted >=1)"
+        }
+      ],
+      "rejectedMore": 157
+    },
+    {
+      "id": "tick.loop",
+      "title": "server main loop (reads a clock many times, loops forever, warns when behind)",
+      "status": "found",
+      "confidence": "medium",
+      "note": "timing anchor for MSPT; discover only",
+      "found": [
+        {
+          "class": "net.minecraft.server.MinecraftServer",
+          "loader": "TransformingClassLoader",
+          "referencedBy": 1173,
+          "why": ["1 method(s) [desc=()V loop=true clockCalls=2 callsAny=[org/slf4j/Logger.warn, org/apache/logging/log4j/Logger.warn]]", "1 method(s) a void no-arg loop that reads a static ()J clock 2+ times and logs a warning"],
+          "methods": {
+            "run": ["runServer()V"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "world.region-file",
+      "title": "region file (4 KiB sectors, 1024-entry chunk offset table)",
+      "status": "found",
+      "confidence": "high",
+      "note": "chunk I/O; compression here goes through Deflater/Inflater streams, see world.chunk-compression",
+      "found": [
+        {
+          "class": "net.minecraft.world.level.chunk.storage.RegionFile",
+          "loader": "TransformingClassLoader",
+          "referencedBy": 4,
+          "why": ["one of: [1 fields like [desc=Ljava/nio/channels/FileChannel; static=false]]", "uses constant 4096", "uses constant 1024", "not ({interface=true})"]
+        }
+      ],
+      "rejected": [
+        {
+          "class": "org.apache.logging.log4j.core.appender.rolling.RollingRandomAccessFileManager",
+          "loader": "ModuleClassLoader",
+          "why": "never uses constant 1024"
+        },
+        {
+          "class": "net.minecraft.util.DirectoryLock",
+          "loader": "TransformingClassLoader",
+          "why": "never uses constant 1024"
+        },
+        {
+          "class": "io.netty.channel.DefaultFileRegion",
+          "loader": "ModuleClassLoader",
+          "why": "never uses constant 1024"
+        }
+      ]
+    },
+    {
+      "id": "world.chunk-compression",
+      "title": "chunk and NBT stream compression (wraps streams in zlib or gzip)",
+      "status": "found",
+      "confidence": "medium",
+      "note": "streaming java.util.zip API: one Deflater per stream, data arrives in pieces; the whole-buffer patch does not apply, so this stays stock until a buffered-stream patch exists",
+      "found": [
+        {
+          "class": "net.minecraft.world.level.chunk.storage.RegionFileVersion",
+          "loader": "TransformingClassLoader",
+          "referencedBy": 5,
+          "why": ["one of: [instantiates java/util/zip/InflaterInputStream]", "one of: [instantiates java/util/zip/DeflaterOutputStream]", "one of: [5 method(s) [descContains=Ljava/io/InputStream;)Ljava/io/InputStream;]]", "not ({extends=io/netty/handler/codec/ByteToMessageDecoder})"]
+        },
+        {
+          "class": "net.minecraft.nbt.NbtIo",
+          "loader": "TransformingClassLoader",
+          "referencedBy": 42,
+          "why": ["one of: [instantiates java/util/zip/GZIPInputStream]", "one of: [instantiates java/util/zip/GZIPOutputStream]", "one of: [7 method(s) [descContains=Ljava/io/DataInput static=true]]", "not ({extends=io/netty/handler/codec/ByteToMessageDecoder})"]
+        }
+      ],
+      "rejected": [
+        {
+          "class": "com.simibubi.create.content.schematics.SchematicItem",
+          "loader": "TransformingClassLoader",
+          "why": "none of the alternatives hold (last: never instantiates java/util/zip/GZIPOutputStream)"
+        },
+        {
+          "class": "observable.net.BetterChannel$codec$1",
+          "loader": "TransformingClassLoader",
+          "why": "none of the alternatives hold (last: 0 method(s) [descContains=Ljava/io/InputStream;)Ljava/io/DataInputStream;], wanted >=1)"
+        },
+        {
+          "class": "com.hollingsworth.arsnouveau.api.spell.Spell",
+          "loader": "TransformingClassLoader",
+          "why": "none of the alternatives hold (last: 0 method(s) [descContains=Ljava/io/InputStream;)Ljava/io/DataInputStream;], wanted >=1)"
+        },
+        {
+          "class": "dev.uncandango.kubejstweaks.kubejs.plugin.KJSTPluginUtils",
+          "loader": "TransformingClassLoader",
+          "why": "none of the alternatives hold (last: never instantiates java/util/zip/GZIPOutputStream)"
+        },
+        {
+          "class": "com.glodblock.github.ae2netanalyser.common.me.ticker.ProfileData",
+          "loader": "TransformingClassLoader",
+          "why": "none of the alternatives hold (last: 0 method(s) [descContains=Ljava/io/InputStream;)Ljava/io/DataInputStream;], wanted >=1)"
+        },
+        {
+          "class": "net.neoforged.fml.VersionChecker$1",
+          "loader": "ModuleClassLoader",
+          "why": "none of the alternatives hold (last: never instantiates java/util/zip/GZIPOutputStream)"
+        },
+        {
+          "class": "com.brandon3055.brandonscore.command.BCUtilCommands",
+          "loader": "TransformingClassLoader",
+          "why": "none of the alternatives hold (last: 0 method(s) [descContains=Ljava/io/InputStream;)Ljava/io/DataInputStream;], wanted >=1)"
+        }
+      ]
+    }
+  ],
+  "patches": [
+    {
+      "rule": "entity.tracking",
+      "class": "com.simibubi.create.content.trains.GlobalRailwayManager",
+      "status": "skipped",
+      "detail": "per-pair update not proved, stays stock: com.simibubi.create.content.trains.GlobalRailwayManager.tickTrains over com.simibubi.create.content.trains.entity.Train.tick: void call com/simibubi/create/content/trains/GlobalRailwayManager.markTracksDirty()V (a side effect)"
+    },
+    {
+      "rule": "entity.tracking",
+      "class": "com.simibubi.create.content.trains.GlobalRailwayManager",
+      "status": "skipped",
+      "detail": "per-pair update not proved, stays stock: com.simibubi.create.content.trains.GlobalRailwayManager.tickTrains over com.simibubi.create.content.trains.entity.Train.tick: void call com/simibubi/create/content/trains/GlobalRailwayManager.markTracksDirty()V (a side effect)"
+    },
+    {
+      "rule": "entity.tracking",
+      "class": "net.minecraft.server.level.ChunkMap",
+      "status": "applied",
+      "detail": "net.minecraft.server.level.ChunkMap.move over net.minecraft.server.level.ChunkMap$TrackedEntity.updatePlayer: d = (((p1.position().x -D p0.entity.position().x) *D (p1.position().x -D p0.entity.position().x)) +D ((p1.position().z -D p0.entity.position().z) *D (p1.position().z -D p0.entity.position().z))) <= (double)Math.min(p0.getEffectiveRange(),(p0.this$0.getPlayerViewDistance(p1) * 16))^2; mask bound B = (p0.this$0.getPlayerViewDistance(p1) * 16); out-of-range path only p0.seenBy.remove(p1.connection) (proved on the tracker's jar bytes; proved again on the bytes it is defined with, which decide); stock update runs for masked or seen pairs only; shadow-verified at run time"
+    },
+    {
+      "rule": "entity.tracking",
+      "class": "net.minecraft.server.level.ChunkMap$TrackedEntity",
+      "status": "skipped",
+      "detail": "per-pair update not proved on the defined class, its sweeps stay stock: net.minecraft.server.level.ChunkMap$TrackedEntity.updatePlayer as defined (after other transformers and mixins): out-of-range path calls net/minecraft/server/level/ChunkMap$TrackedEntity.localvar$bfg000$securitycraft$modifyFlag(ZLnet/minecraft/server/level/ServerPlayer;D)Z"
+    },
+    {
+      "rule": "net.compression-decoder",
+      "class": "net.minecraft.network.CompressionDecoder",
+      "status": "applied",
+      "detail": "swapped 0 Deflater and 1 Inflater construction(s); shadow-verified at run time"
+    },
+    {
+      "rule": "net.compression-encoder",
+      "class": "net.minecraft.network.CompressionEncoder",
+      "status": "applied",
+      "detail": "swapped 1 Deflater and 0 Inflater construction(s); shadow-verified at run time"
+    }
+  ],
+  "shadow": [
+    {
+      "id": "deflate",
+      "state": "active",
+      "calls": 15951,
+      "verified": 15951,
+      "mismatches": 0,
+      "stockFallbacks": 0,
+      "bytesIn": 1340441986,
+      "bytesOut": 257330717,
+      "patchedNanos": 46203379557
+    },
+    {
+      "id": "entity-tracking",
+      "state": "active",
+      "calls": 0,
+      "verified": 0,
+      "mismatches": 0,
+      "stockFallbacks": 0,
+      "bytesIn": 0,
+      "bytesOut": 0,
+      "patchedNanos": 0
+    },
+    {
+      "id": "inflate",
+      "state": "active",
+      "calls": 84,
+      "verified": 84,
+      "mismatches": 0,
+      "stockFallbacks": 0,
+      "bytesIn": 748104,
+      "bytesOut": 2880864,
+      "patchedNanos": 82095434
+    }
+  ],
+  "stats": {
+    "classesSeen": 72204,
+    "classesParsed": 10726,
+    "errors": []
+  }
+}

@@ -31,6 +31,32 @@ public final class TrackSweep implements Opcodes {
         }
     }
 
+    /**
+     * Called as a tracker class is defined, with the bytes the JVM gets (after every other transformer and mixin). The sweep
+     * was rewritten when its own class loaded, and the proof then may have read the tracker from its jar, before a loader
+     * patched it. The proof reruns here on the defined bytes and decides: null = proved (the spec pass 2 uses is replaced by
+     * this one), else why every sweep over this tracker stays stock.
+     */
+    public static String reprove(ClassLoader loader, String name) {
+        Sym.Classes c = classes(loader);
+        TrackShape.Spec first = null;
+        for (int i = 0; i < Track.sites(); i++) {
+            Track.Site s = Track.site(i);
+            if (!s.t.equals(name)) continue;
+            try {
+                TrackShape.Spec spec = TrackShape.analyze(c, s.t, s.u, s.udesc);
+                if (first == null) first = spec;
+            } catch (Sym.Fail e) {
+                String why = name.replace('/', '.') + "." + s.u + " as defined (after other transformers and mixins): " + e.getMessage();
+                Track.refuse(name, why);
+                TrackPass2.specs.remove(name);
+                return why;
+            }
+        }
+        if (first != null) TrackPass2.specs.put(name, first);
+        return null;
+    }
+
     static byte[] captured(ClassLoader loader, String name) {
         synchronized (captured) {
             Map<String, byte[]> m = captured.get(loader);
@@ -83,6 +109,8 @@ public final class TrackSweep implements Opcodes {
         public String tracker, update, desc, summary;
         TrackShape.Spec spec;
         String owner;
+        /** The tracker was not defined yet, so the proof read its jar bytes; it reruns on the defined bytes (reprove). */
+        public boolean provisional;
         public String where() { return owner.replace('/', '.') + "." + method.name + " over " + tracker.replace('/', '.') + "." + update; }
     }
 
@@ -129,6 +157,7 @@ public final class TrackSweep implements Opcodes {
                     verdicts.put(key, v);
                 }
                 l.owner = cn.name;
+                l.provisional = captured(loader, l.tracker) == null;
                 if (v instanceof TrackShape.Spec) {
                     l.summary = ((TrackShape.Spec) v).summary;
                     l.spec = (TrackShape.Spec) v;
@@ -324,12 +353,30 @@ public final class TrackSweep implements Opcodes {
             if (pos != null && (Double.doubleToRawLongBits(ops.vx(pos)) != Double.doubleToRawLongBits(ops.ex(first))
                 || Double.doubleToRawLongBits(ops.vz(pos)) != Double.doubleToRawLongBits(ops.ez(first))))
                 throw new Exception("the position accessors disagree on the first entry");
+            // the barrier sees writes of the entity's position reference only: the coordinates inside the position object must
+            // be final in the class as defined (a mod's accessor can strip final, then the object may change in place)
+            Class<?> posClass = Class.forName(spec.fxOwner.replace('/', '.'), false, s.tracker().getClassLoader());
+            for (String f : new String[] {spec.fx, spec.fz}) if (!finalField(posClass, f))
+                throw new Exception(spec.fxOwner.replace('/', '.') + "." + f + " is not final as defined, so a position can change without a write the barrier sees");
             String[] b = TrackPass2.barrier(spec, ent.getClass());
             boolean ownerFixed = spec.owner == null || finalField(classes(s.tracker().getClassLoader()), spec.owner.owner, spec.owner.name, spec.owner.desc);
             mchyper.bridge.TrackStore.start(s.ops(), Thread.currentThread(), b[0], b[1], ownerFixed);
             storeSite = s;
             return "barrier on " + b[2] + (b[1] != null ? " (getter " + b[1] + ")" : "") + "; watcher sets wrapped" + (ownerFixed ? "; owner kept per slot" : "; owner read per pair (not final)");
         }
+    }
+
+    /** Whether the instance field of a loaded class (looked up from it through its superclasses, as the JVM resolves it) is final. */
+    public static boolean finalField(Class<?> c, String name) {
+        for (; c != null; c = c.getSuperclass()) {
+            try {
+                int m = c.getDeclaredField(name).getModifiers();
+                return java.lang.reflect.Modifier.isFinal(m) && !java.lang.reflect.Modifier.isStatic(m);
+            } catch (NoSuchFieldException e) {
+                // declared higher up
+            }
+        }
+        return false;
     }
 
     /** Whether the instance field (resolved from owner up its superclasses, as the JVM does) is final; unreadable = no. */
