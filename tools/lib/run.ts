@@ -11,7 +11,7 @@
 //   and the last lines it printed.
 //   Ctrl-C / SIGTERM: the run is marked stopping (run.check() and starting a new child throw), every child is stopped
 //   with the same sequence, the body unwinds, status "interrupted", exit 130. A second signal kills the groups at once.
-import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, writeSync, closeSync, writeFileSync, watch } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, writeSync, closeSync, writeFileSync, watch } from "node:fs";
 import { join, dirname } from "node:path";
 import { ROOT, RESULTS, machine, preflight, describeMachine, PreflightError, ownCgroup, type Machine, type Needs } from "./machine.ts";
 import { acquireBox, releaseAllLocks } from "./lock.ts";
@@ -229,7 +229,7 @@ export class Child {
     if (!e) return `${this.name} is still running`;
     const parts = [e.signal ? `killed by ${e.signal}` : `exit code ${e.code}`];
     if (e.oomKills > 0) parts.push(`the kernel OOM killer killed it (oom_kill ${e.oomKills}${this.o.memoryMaxMb ? `, MemoryMax ${this.o.memoryMaxMb} MB` : ""})`);
-    else if (e.signal === "SIGKILL" && !e.requested) parts.push(`nothing in this tool sent SIGKILL: the kernel or the machine's memory limit did (${machine().memGb} GB here)`);
+    else if (e.signal === "SIGKILL" && !e.requested) parts.push(`nothing in this tool sent SIGKILL: another process did (kill -9, a supervisor) or the kernel ran the whole machine (${machine().memGb} GB) out of memory${this.cgroup ? "; its own cgroup counted no OOM kill" : ""}`);
     const oomLine = this.lines.find((l) => /java\.lang\.OutOfMemoryError/.test(l));
     if (oomLine) parts.push(`the JVM ran out of heap: ${oomLine.trim().slice(0, 160)}`);
     const errLine = this.lines.find((l) => /UnsupportedClassVersionError|Could not find or load main class|Error occurred during initialization of VM|Invalid maximum heap size|Address already in use|FAILED TO BIND/.test(l));
@@ -320,6 +320,7 @@ export function gitHead(): string {
     const dirty = Bun.spawnSync(["git", "-C", ROOT, "status", "--porcelain", "--", "tools", "native", "agent"], { stdout: "pipe", stderr: "ignore" }).stdout.toString().trim();
     gitCached = r.exitCode === 0 ? r.stdout.toString().trim() + (dirty ? "+dirty" : "") : "";
   } catch { gitCached = ""; }
+  gitCached ||= process.env.GITHUB_SHA?.slice(0, 7) ?? ""; // a CI checkout without git (actions/checkout's API download)
   return gitCached;
 }
 
@@ -392,6 +393,8 @@ export async function main(tool: string, needs: Needs | ((run: Run) => Needs | P
     run.machine = machine();
     const n = typeof needs === "function" ? await needs(run) : needs;
     run.machine = await preflight(tool, n);
+    // tools/job.ts asks every step before running any: preflight only, then nothing (no run folder left behind)
+    if (process.env.MCHYPER_PREFLIGHT_ONLY) { rmSync(run.dir, { recursive: true, force: true }); process.exit(0); }
     run.log(`machine ${describeMachine(run.machine)}`);
     run.log(`log ${run.logPath}`);
     const r = await body(run);
@@ -399,15 +402,19 @@ export async function main(tool: string, needs: Needs | ((run: Run) => Needs | P
     if (code !== 0) { run.status = "failed"; run.cause ||= `exit ${code}`; }
   } catch (e) {
     if (run.stopping) { run.status = "interrupted"; run.cause = `interrupted by ${run.stopping}`; code = 130; }
-    else if (e instanceof PreflightError) { run.status = "preflight"; run.cause = e.problems.join("; "); code = 2; }
+    else if (e instanceof PreflightError) {
+      run.status = "preflight"; run.cause = e.problems.join("; "); code = 2;
+      if (process.env.MCHYPER_PREFLIGHT_ONLY) console.log(`@@mchyper-preflight ${JSON.stringify({ missing: e.missing, other: e.problems.length - e.missing.length })}`);
+    }
     else { run.status = "failed"; run.cause = causeOf(e); code = 1; }
     const text = e instanceof PreflightError || e instanceof RunFailure || e instanceof Interrupted ? (e as Error).message : (e as Error)?.stack ?? String(e);
     run.log(`${run.status === "preflight" ? "" : "FAILED: "}${text}`);
   } finally {
     await run.close();
     const status = { tool, run: run.id, status: run.status, cause: run.cause || undefined, code, seconds: run.elapsedS(), argv: process.argv.slice(2), machine: run.machine ?? machine(), git: gitHead(), log: run.logPath, at: new Date().toISOString() };
-    try { writeFileSync(join(run.dir, "status.json"), JSON.stringify(status, null, 1) + "\n"); appendFileSync(join(ROOT, ".runs", "runs.jsonl"), JSON.stringify(status) + "\n"); } catch {}
-    run.log(`${run.status}${run.cause ? ` (${run.cause.slice(0, 160)})` : ""} in ${run.elapsedS()} s; log ${run.logPath}`);
+    if (process.env.MCHYPER_PREFLIGHT_ONLY) rmSync(run.dir, { recursive: true, force: true });
+    else try { writeFileSync(join(run.dir, "status.json"), JSON.stringify(status, null, 1) + "\n"); appendFileSync(join(ROOT, ".runs", "runs.jsonl"), JSON.stringify(status) + "\n"); } catch {}
+    run.log(`${run.status}${run.cause ? ` (${run.cause.slice(0, 160)})` : ""} in ${run.elapsedS()} s${process.env.MCHYPER_PREFLIGHT_ONLY ? "" : `; log ${run.logPath}`}`);
   }
   process.exit(code);
 }

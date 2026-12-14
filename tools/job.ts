@@ -1,17 +1,19 @@
 // Runs a committed recipe (tools/jobs.ts) end to end on whatever machine it lands on:
-//   bun tools/job.ts <recipe>          e.g. compute --need quiet,cpu:16g -- bun tools/job.ts chunk-ab
+//   tools/job.sh <recipe>              e.g. compute --need quiet,cpu:16g -- tools/job.sh chunk-ab (a bare VM: no Bun yet)
+//   bun tools/job.ts <recipe>          where the pinned Bun is installed
 //   bun tools/job.ts --list
-// The machine layer first: if this Bun is not the pinned one (a fresh VM's `curl bun.sh/install` gets the latest), the
-// pinned Bun is fetched into ~/.bun-pinned and the job re-runs under it. Then every step runs as its own tool invocation
+// On a bare machine start it as tools/job.sh <recipe> (installs the pinned Bun). Every step's preflight runs first; on a
+// disposable machine (container, compute VM, CI) what they lack is installed (tools/lib/machine.ts installMissing), anywhere
+// else the job stops in seconds with every problem and its fix. Then every step runs as its own tool invocation
 // with MCHYPER_JOB set, so every row it writes carries the job id (rows compare only within one job). Each tool does
 // its own preflight in seconds before downloading anything. The job stops at the first failed step, writes one line to
 // results/jobs-<date>.jsonl (recipe, steps, codes, seconds, machine) and exits with that step's code. Ctrl-C stops the
 // running step the way the tool's own Ctrl-C does (its servers stop cleanly) and starts no further step.
-import { existsSync, mkdirSync, chmodSync, renameSync, rmSync, appendFileSync } from "node:fs";
+import { mkdirSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { RECIPES } from "./jobs.ts";
 import { BUN_VERSION } from "./lib/manifest.ts";
-import { ROOT, RESULTS, machine, describeMachine } from "./lib/machine.ts";
+import { ROOT, RESULTS, machine, describeMachine, installMissing } from "./lib/machine.ts";
 import { gitHead } from "./lib/run.ts";
 
 const args = process.argv.slice(2);
@@ -23,31 +25,13 @@ if (args.includes("--list") || !name) {
 const recipe = RECIPES[name];
 if (!recipe) { console.error(`no recipe ${name}; recipes: ${Object.keys(RECIPES).join(", ")}`); process.exit(2); }
 
-/** Re-runs this job under the pinned Bun when another one started it (downloaded once; the official release zip). */
-async function pinnedBun(): Promise<never | void> {
-  if (Bun.version === BUN_VERSION) return;
-  const dir = join(process.env.HOME ?? "/tmp", ".bun-pinned", BUN_VERSION);
-  const bin = join(dir, "bun");
-  if (!existsSync(bin)) {
-    console.error(`[job] bun ${Bun.version} started this; fetching the pinned bun ${BUN_VERSION}`);
-    const part = `${dir}.part-${process.pid}`;
-    mkdirSync(part, { recursive: true });
-    const zip = join(part, "bun.zip");
-    const url = `https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64.zip`;
-    for (const argv of [["curl", "-fsSL", "--retry", "3", "-o", zip, url], ["unzip", "-q", "-o", zip, "-d", part]]) {
-      const r = Bun.spawnSync(argv, { stdout: "inherit", stderr: "inherit" });
-      if (r.exitCode !== 0) { console.error(`[job] ${argv.join(" ")} failed (exit ${r.exitCode}); install it yourself: curl -fsSL https://bun.sh/install | bash -s bun-v${BUN_VERSION}`); process.exit(2); }
-    }
-    mkdirSync(dir, { recursive: true });
-    renameSync(join(part, "bun-linux-x64", "bun"), bin);
-    chmodSync(bin, 0o755);
-    rmSync(part, { recursive: true, force: true });
-  }
-  const p = Bun.spawn([bin, ...process.argv.slice(1)], { stdio: ["inherit", "inherit", "inherit"] });
+// Another Bun started this: tools/job.sh is the one place the pinned Bun gets installed (and checksum-checked)
+if (Bun.version !== BUN_VERSION) {
+  console.error(`[job] bun ${Bun.version} started this, tools/manifest.toml pins ${BUN_VERSION}: handing over to tools/job.sh`);
+  const p = Bun.spawn(["bash", join(ROOT, "tools", "job.sh"), ...args], { stdio: ["inherit", "inherit", "inherit"] });
   for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(sig, () => p.kill(sig));
   process.exit(await p.exited);
 }
-await pinnedBun();
 
 const m = machine();
 const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-");
@@ -56,6 +40,32 @@ console.error(`[job] ${name}: ${recipe.about}`);
 console.error(`[job] ${job} on ${describeMachine(m)}`);
 if (recipe.quiet && !m.place && !process.env.MCHYPER_JOB_HERE)
   console.error(`[job] note: ${name} is a timed recipe; numbers count only from a machine to itself (compute --need quiet,cpu:16g -- bun tools/job.ts ${name})`);
+
+/** Every step's own preflight (MCHYPER_PREFLIGHT_ONLY, tools/lib/run.ts main()), so a missing program for step 5 fails
+ * the job now, not after steps 1-4 ran. Returns the programs missing and whether anything else is wrong. */
+function preflightAll(quiet: boolean) {
+  const missing = new Set<string>();
+  let other = false;
+  for (const argv of recipe.steps.filter((a) => a[0].endsWith(".ts"))) {
+    const r = Bun.spawnSync([process.execPath, ...argv], { cwd: ROOT, stdout: "pipe", stderr: quiet ? "pipe" : "inherit", env: { ...process.env, MCHYPER_PREFLIGHT_ONLY: "1" } });
+    if (r.exitCode === 0) continue;
+    const marker = r.stdout.toString().match(/^@@mchyper-preflight (.*)$/m);
+    const p: { missing: string[]; other: number } = marker ? JSON.parse(marker[1]) : { missing: [], other: 1 };
+    p.missing.forEach((b) => missing.add(b));
+    if (p.other) other = true;
+  }
+  return { missing: [...missing], other };
+}
+let pf = preflightAll(true);
+if (pf.missing.length) {
+  const left = installMissing(pf.missing, (msg) => console.error(`[job] ${msg}`));
+  if (left.length < pf.missing.length) pf = preflightAll(true);
+}
+if (pf.missing.length || pf.other) {
+  console.error(`[job] ${name} cannot run here; each step's preflight:`);
+  preflightAll(false);
+  process.exit(2);
+}
 
 let current: ReturnType<typeof Bun.spawn> | null = null;
 let stopping = "";

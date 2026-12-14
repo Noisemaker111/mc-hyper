@@ -126,7 +126,7 @@ export function findPinnedJdk(major: number): string | undefined {
 }
 
 export class PreflightError extends Error {
-  constructor(public tool: string, public problems: string[]) {
+  constructor(public tool: string, public problems: string[], public missing: string[] = []) {
     super(`${tool} cannot run on this machine:\n${problems.map((p) => `  - ${p}`).join("\n")}`);
   }
 }
@@ -173,7 +173,8 @@ export async function preflight(tool: string, needs: Needs = {}): Promise<Machin
     } catch (e) { problems.push((e as Error).message); }
   }
   if (needs.cargo) bins.add("cargo").add("cc"); // rustc links through the system C compiler: a bare image has cargo from rustup but no cc
-  for (const b of bins) if (!Bun.which(b)) problems.push(`\`${b}\` is not on PATH${INSTALL_HINT[b] ? `: ${INSTALL_HINT[b]}` : ""}`);
+  const missing = [...bins].filter((b) => !Bun.which(b));
+  for (const b of missing) problems.push(`\`${b}\` is not on PATH${INSTALL[b] ? `: ${installHint(b)}` : ""}`);
   for (const f of needs.files ?? []) if (!existsSync(f.path)) problems.push(`${f.what} not found at ${f.path}: ${f.fix}`);
   const wantGb = (needs.diskGb ?? 1) + downloadGb;
   for (const [what, dir] of [["run folders", join(ROOT, ".runs")], ["the download cache", CACHE]] as const) {
@@ -192,14 +193,49 @@ export async function preflight(tool: string, needs: Needs = {}): Promise<Machin
     }));
     problems.push(...res.filter(Boolean));
   }
-  if (problems.length) throw new PreflightError(tool, problems);
+  if (problems.length) throw new PreflightError(tool, problems, missing);
   return m;
 }
 
-const INSTALL_HINT: Record<string, string> = {
-  curl: "apt-get install -y curl ca-certificates", tar: "apt-get install -y tar", unzip: "apt-get install -y unzip",
-  git: "apt-get install -y git", jq: "apt-get install -y jq", bash: "apt-get install -y bash", cargo: "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal",
-  cc: "apt-get install -y gcc libc6-dev (cargo links Rust binaries with it)",
+/** How each program a tool may need gets onto an Ubuntu machine (the CI container, compute's GCP image). */
+const INSTALL: Record<string, { apt?: string[]; rustup?: true; why?: string }> = {
+  curl: { apt: ["curl", "ca-certificates"] }, tar: { apt: ["tar"] }, unzip: { apt: ["unzip"] }, git: { apt: ["git"] },
+  jq: { apt: ["jq"] }, bash: { apt: ["bash"] }, cargo: { rustup: true }, cc: { apt: ["gcc", "libc6-dev"], why: "cargo links Rust binaries with it" },
 };
+const installHint = (b: string) => {
+  const i = INSTALL[b];
+  return `${i.apt ? `apt-get install -y ${i.apt.join(" ")}` : "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"}${i.why ? ` (${i.why})` : ""}`;
+};
+
+/**
+ * Installs missing programs, only where that is the machine's purpose: a container, a compute job's own VM or CI (never
+ * the shared dev-box, whose packages are Jon's), as root or with passwordless sudo. Returns what it could not install.
+ * The same apt and rustup lines modding-accelerator's .github/workflows/portable.yml runs on its bare runners.
+ */
+export function installMissing(bins: string[], log: (m: string) => void): string[] {
+  const m = machine();
+  const disposable = m.container || !!m.place || !!process.env.CI;
+  const sudo = process.getuid?.() === 0 ? [] : Bun.spawnSync(["sudo", "-n", "true"], { stderr: "ignore" }).exitCode === 0 ? ["sudo", "-n"] : null;
+  if (!disposable || !sudo || !Bun.which("apt-get")) {
+    log(`not installing ${bins.join(", ")} here (${!disposable ? "a shared machine: install them yourself" : !sudo ? "no root or passwordless sudo" : "no apt-get"})`);
+    return bins;
+  }
+  const apt = [...new Set(bins.flatMap((b) => INSTALL[b]?.apt ?? []))];
+  if (bins.includes("cargo") && !Bun.which("curl")) apt.push("curl", "ca-certificates");
+  if (bins.includes("cargo") && !bins.includes("cc") && !Bun.which("cc")) apt.push("gcc", "libc6-dev");
+  const env = { ...process.env, DEBIAN_FRONTEND: "noninteractive" };
+  if (apt.length) {
+    log(`installing ${apt.join(" ")} (apt)`);
+    for (const argv of [["apt-get", "update", "-qq"], ["apt-get", "install", "-y", "-qq", "--no-install-recommends", ...apt]])
+      if (Bun.spawnSync([...sudo, ...argv], { env, stdout: "ignore", stderr: "inherit" }).exitCode !== 0) return bins;
+  }
+  if (bins.includes("cargo")) {
+    log("installing Rust (rustup, minimal profile)");
+    const r = Bun.spawnSync(["sh", "-c", "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"], { env, stdout: "ignore", stderr: "inherit" });
+    if (r.exitCode !== 0) return bins;
+    process.env.PATH = `${join(process.env.HOME ?? "/root", ".cargo", "bin")}:${process.env.PATH}`;
+  }
+  return bins.filter((b) => !Bun.which(b));
+}
 
 export { NotPinned };
