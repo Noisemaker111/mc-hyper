@@ -75,3 +75,27 @@ await main("fail", {}, async (run) => {
   expect(st.status).toBe("failed");
   expect(st.cause).toContain("server exited during start");
 }, 30_000);
+
+test("Ctrl-C while the body awaits something nothing will settle: the lease is freed and the tool exits 130 (lock held through a hang)", async () => {
+  const cache = join(T, "cache");
+  const p = tool("stuck", `
+await main("stuck", {}, async (run) => {
+  await run.lease({ quiet: false });
+  run.spawn("frozen", [process.execPath, "-e", 'console.log("up"); setInterval(() => {}, 1 << 30)'], { cwd: ${JSON.stringify(T)}, stdin: "pipe" });
+  console.error("leased");
+  await new Promise(() => {}); // an unguarded wait, like the RCON request to a SIGSTOPped server before Rcon had a guard
+});`);
+  const proc = Bun.spawn([process.execPath, p], { stdout: "pipe", stderr: "pipe", env: { ...process.env, MCHYPER_CACHE: cache } });
+  const reader = proc.stderr.getReader();
+  let err = "";
+  while (!err.includes("leased")) { const { value, done } = await reader.read(); if (done) break; err += new TextDecoder().decode(value); }
+  expect(readFileSync(join(cache, "locks", "box.lock"), "utf8")).toContain("stuck");
+  const t0 = Date.now();
+  proc.kill("SIGINT");
+  const code = await proc.exited;
+  for (;;) { const { value, done } = await reader.read(); if (done) break; err += new TextDecoder().decode(value); }
+  expect(code).toBe(130);
+  expect(Date.now() - t0).toBeLessThan(40_000); // the child ignores "stop": SIGTERM after a 30 s stall, nothing more
+  expect(() => readFileSync(join(cache, "locks", "box.lock"))).toThrow();
+  expect(statusOf(err).status).toBe("interrupted");
+}, 60_000);

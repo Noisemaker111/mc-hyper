@@ -28,24 +28,32 @@ const bindable = (port: number) => new Promise<boolean>((res) => {
   s.listen({ port, host: "0.0.0.0", exclusive: true }, () => s.close(() => res(true)));
 });
 
+/**
+ * RCON client. Every request ends: with the answer, or with a RunFailure when the server exits, the connection closes, or
+ * the server is idle and silent for `stallS` (under 5% of a core: hung or frozen; a busy command keeps it alive). Before
+ * this a request to a frozen server waited forever while its run held the box lease (STATE.md Stage 0, SIGSTOP replay).
+ */
 export class Rcon {
   private sock: any;
   private buf = Buffer.alloc(0);
-  private waiters = new Map<number, (s: string) => void>();
+  private waiters = new Map<number, { res: (s: string | null) => void; rej: (e: Error) => void }>();
   private nextId = 1;
-  private constructor() {}
+  private constructor(private guard: Child | null, private stallS: number) {}
 
-  static async connect(port: number, password: string): Promise<Rcon> {
-    const r = new Rcon();
+  static async connect(port: number, password: string, guard: Child | null = null, stallS = 120): Promise<Rcon> {
+    const r = new Rcon(guard, stallS);
     await new Promise<void>((res, rej) => {
       r.sock = connect({ host: "127.0.0.1", port }, () => res());
       r.sock.on("error", rej);
       r.sock.on("data", (d: Buffer) => r.onData(d));
+      r.sock.on("close", () => r.failAll(new RunFailure(`RCON connection to port ${port} closed${guard?.exit ? `: ${guard.describeExit()}` : ""}`)));
     });
     const ok = await r.request(3, password);
     if (ok === null) throw new Error("rcon auth failed");
     return r;
   }
+
+  private failAll(e: Error) { for (const [k, w] of this.waiters) { this.waiters.delete(k); w.rej(e); } }
 
   private onData(d: Buffer) {
     this.buf = Buffer.concat([this.buf, d]);
@@ -56,17 +64,31 @@ export class Rcon {
       const body = this.buf.subarray(12, 4 + len - 2).toString("utf8");
       this.buf = this.buf.subarray(4 + len);
       const w = this.waiters.get(id);
-      if (w) { this.waiters.delete(id); w(body); }
-      else if (id === -1) for (const [k, fn] of this.waiters) { this.waiters.delete(k); fn("\0AUTHFAIL"); }
+      if (w) { this.waiters.delete(id); w.res(body); }
+      else if (id === -1) for (const [k, fn] of this.waiters) { this.waiters.delete(k); fn.res(null); }
     }
   }
 
-  private request(type: number, body: string): Promise<string | null> {
+  private async request(type: number, body: string): Promise<string | null> {
     const id = this.nextId++;
     const b = Buffer.from(body, "utf8");
     const pkt = Buffer.alloc(14 + b.length);
     pkt.writeInt32LE(10 + b.length, 0); pkt.writeInt32LE(id, 4); pkt.writeInt32LE(type, 8); b.copy(pkt, 12);
-    return new Promise((res) => { this.waiters.set(id, (s) => res(s === "\0AUTHFAIL" ? null : s)); this.sock.write(pkt); });
+    const answer = new Promise<string | null>((res, rej) => { this.waiters.set(id, { res, rej }); this.sock.write(pkt); });
+    const g = this.guard;
+    if (!g) return answer;
+    let idle = 0, last = g.cpuUs();
+    for (;;) {
+      const r = await Promise.race([answer.then((v) => ({ v })), g.died(), Bun.sleep(1000).then(() => null)]); // watch-run: ok (the answer and the exit are the events; the tick samples CPU for the stall rule)
+      if (r) return r.v;
+      const cpu = g.cpuUs();
+      idle = cpu - last > 50_000 ? 0 : idle + 1;
+      last = cpu;
+      if (idle >= this.stallS) {
+        this.waiters.delete(id);
+        throw new RunFailure(`${g.name} stopped answering RCON \`${body.slice(0, 80)}\`: no reply and under 5% of a core for ${this.stallS} s (hung or frozen)\n  log ${g.logPath}`);
+      }
+    }
   }
 
   async cmd(c: string): Promise<string> { return (await this.request(2, c)) ?? ""; }
@@ -133,7 +155,7 @@ export class Server {
       if (idle >= stallS && !ready) throw new RunFailure(`server stalled during start: no log line and under 5% of a core for ${stallS} s\n  log ${this.logPath}, last lines:\n${child.lines.slice(-6).map((l) => `    ${l}`).join("\n")}`);
     }
     this.pid = child.pid; // systemd-run --scope exec()s, so the spawned pid is the server itself on both paths
-    this.rcon = await Rcon.connect(s.rconPort, "mchyper");
+    this.rcon = await Rcon.connect(s.rconPort, "mchyper", child);
     return this;
   }
 

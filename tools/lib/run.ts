@@ -251,6 +251,10 @@ export class Run {
   readonly logPath: string;
   machine!: Machine;
   stopping: string | null = null;
+  /** Rejects once a signal has stopped every child: main() then finishes the run even if the body awaits something
+   * nothing will ever settle (an unguarded wait on a server that is gone; STATE.md Stage 0 "lock held through a hang"). */
+  readonly interrupted: Promise<never>;
+  interrupt!: (e: Error) => void;
   status: "ok" | "failed" | "interrupted" | "preflight" = "ok";
   cause = "";
   readonly children = new Set<Child>();
@@ -258,6 +262,8 @@ export class Run {
   private t0 = Date.now();
 
   constructor(readonly tool: string) {
+    this.interrupted = new Promise<never>((_, rej) => { this.interrupt = rej; });
+    this.interrupted.catch(() => {}); // handled by main()'s race; no unhandled rejection when the body already finished
     this.id = `${stamp()}-${Math.random().toString(36).slice(2, 6)}`;
     this.dir = join(ROOT, ".runs", "logs", `${tool.replace(/[^A-Za-z0-9_.-]/g, "-")}-${this.id}`);
     mkdirSync(this.dir, { recursive: true });
@@ -378,8 +384,9 @@ function installSignals(run: Run) {
       }
       r.stopping = sig;
       r.log(`${sig}: stopping everything this run started (again to kill at once)`);
-      // stop children now; the body then fails out of whatever it awaits, and main()'s finally writes the status
-      for (const c of r.children) c.stop().catch(() => {});
+      // stop children now; the body fails out of whatever it awaits (died()), and main()'s finally writes the status.
+      // One event-loop turn after the last child stopped, main() stops waiting for a body that did not.
+      Promise.all([...r.children].map((c) => c.stop().catch(() => {}))).then(() => setImmediate(() => r.interrupt(new Interrupted(sig))));
     });
 }
 
@@ -397,7 +404,7 @@ export async function main(tool: string, needs: Needs | ((run: Run) => Needs | P
     if (process.env.MCHYPER_PREFLIGHT_ONLY) { rmSync(run.dir, { recursive: true, force: true }); process.exit(0); }
     run.log(`machine ${describeMachine(run.machine)}`);
     run.log(`log ${run.logPath}`);
-    const r = await body(run);
+    const r = await Promise.race([body(run), run.interrupted]);
     code = typeof r === "number" ? r : 0;
     if (code !== 0) { run.status = "failed"; run.cause ||= `exit ${code}`; }
   } catch (e) {
@@ -408,7 +415,7 @@ export async function main(tool: string, needs: Needs | ((run: Run) => Needs | P
     }
     else { run.status = "failed"; run.cause = causeOf(e); code = 1; }
     const text = e instanceof PreflightError || e instanceof RunFailure || e instanceof Interrupted ? (e as Error).message : (e as Error)?.stack ?? String(e);
-    run.log(`${run.status === "preflight" ? "" : "FAILED: "}${text}`);
+    run.log(run.status === "preflight" ? text : run.status === "interrupted" ? `${run.cause}; the body was at: ${text.split("\n")[0]}` : `FAILED: ${text}`);
   } finally {
     await run.close();
     const status = { tool, run: run.id, status: run.status, cause: run.cause || undefined, code, seconds: run.elapsedS(), argv: process.argv.slice(2), machine: run.machine ?? machine(), git: gitHead(), log: run.logPath, at: new Date().toISOString() };

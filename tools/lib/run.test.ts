@@ -108,3 +108,18 @@ test("preflight lists every problem at once, with its fix, in well under a secon
   expect(msg).toContain("bun tools/pin.ts jdk 99");
   expect(performance.now() - t0).toBeLessThan(1000);
 });
+
+test("an RCON request to a frozen server ends with the cause instead of waiting forever", async () => {
+  const { Rcon } = await import("./server.ts");
+  const { createServer } = await import("node:net");
+  const silent = createServer(() => {}); // accepts, never answers: a SIGSTOPped JVM's RCON port looks like this
+  await new Promise<void>((r) => silent.listen(0, "127.0.0.1", () => r()));
+  const port = (silent.address() as any).port;
+  const c = run.spawn("frozen", ["sleep", "infinity"], { cwd: T });
+  const t0 = Date.now();
+  const err = await Rcon.connect(port, "x", c, 2).then(() => null, (e) => e as Error);
+  expect(err?.message).toContain("stopped answering RCON");
+  expect(Date.now() - t0).toBeLessThan(6000);
+  await c.stop({ stallS: 1 });
+  silent.close();
+}, 30_000);
