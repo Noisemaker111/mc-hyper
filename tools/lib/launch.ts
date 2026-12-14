@@ -5,17 +5,43 @@ import { join, basename, dirname } from "node:path";
 import { $ } from "bun";
 import type { Target } from "../targets.ts";
 import { ROOT, vanilla, forge, jdk, agentJar, resolveMods, modFiles } from "./fetch.ts";
+import { packLaunchInfo } from "./pack.ts";
 import { Server, freePort, scopePids } from "./server.ts";
 import { boxCpu } from "./stats.ts";
 import { acquireBox } from "./lock.ts";
 export { releaseBox } from "./lock.ts";
 
-export type Prepared = Awaited<ReturnType<typeof prepareServer>>;
+export interface Prepared {
+  launch: string[];
+  links: Record<string, string>;
+  mappings?: string;
+  tsrg?: string;
+  mods: string[];
+  jvmArgs?: string[]; // extra JVM args appended after the probe agent (a pack's own @user_jvm_args.txt)
+  prepareDir?: (dir: string) => Promise<void>; // packs only: populate a run/template dir with the pack folder before startServer; the caller owns ordering vs. world copies
+  packSrc?: string;
+  packProps?: Record<string, string>;
+  memoryMaxMb?: number;
+}
 
-export async function prepareServer(t: Target) {
+export async function prepareServer(t: Target): Promise<Prepared> {
   if (t.loader === "vanilla") {
     const v = await vanilla(t.mc);
-    return { launch: ["-jar", v.jar, "nogui"], links: {} as Record<string, string>, mappings: v.mappings, tsrg: undefined as string | undefined, mods: [] as string[] };
+    return { launch: ["-jar", v.jar, "nogui"], links: {}, mappings: v.mappings, tsrg: undefined, mods: [] };
+  }
+  if (t.packSrc) {
+    // A pack run gets the whole server folder (hard-linked, see tools/lib/pack.ts), so mods and libraries/
+    // are already in the run dir when prepareDir has run; nothing is symlinked.
+    const info = await packLaunchInfo(t.packSrc, { java: t.java });
+    if (info.gen !== "forceload" || !info.argsFileRel) throw new Error(`${t.packSrc}: not a modern loader pack (no unix_args.txt under libraries/); bench targets need one`);
+    const modsDir = join(t.packSrc, "mods");
+    const mods = existsSync(modsDir) ? readdirSync(modsDir).filter((f) => f.endsWith(".jar")).sort().map((f) => join(modsDir, f)) : [];
+    const v = await vanilla(t.mc);
+    return {
+      launch: [`@${info.argsFileRel}`, "nogui"], links: {}, mappings: v.mappings, tsrg: undefined, mods,
+      jvmArgs: info.userJvmArgs ? [`@${info.userJvmArgs}`] : [], prepareDir: info.prepare, packSrc: t.packSrc,
+      packProps: info.packProps, memoryMaxMb: info.memoryMaxMb,
+    };
   }
   const f = await forge(t.mc, t.forge!);
   const lockFile = join(ROOT, "tools", "targets", t.mods!);
@@ -23,7 +49,7 @@ export async function prepareServer(t: Target) {
   const mods = await modFiles(lock);
   const mcp = join(f.dir, "libraries", "de", "oceanlabs", "mcp", "mcp_config");
   const tsrg = readdirSync(mcp).map((d) => join(mcp, d, `mcp_config-${d}-mappings-merged.txt`)).find(existsSync);
-  return { launch: [`@${join(f.dir, "user_jvm_args.txt")}`, `@${f.argsFile}`, "nogui"], links: { libraries: join(f.dir, "libraries") } as Record<string, string>, mappings: f.mappings, tsrg, mods };
+  return { launch: [`@${join(f.dir, "user_jvm_args.txt")}`, `@${f.argsFile}`, "nogui"], links: { libraries: join(f.dir, "libraries") }, mappings: f.mappings, tsrg, mods };
 }
 
 export const cgroupOf = async (unit: string) => (await $`systemctl --user show -p ControlGroup --value ${unit}.scope`.quiet().nothrow().text()).trim();
@@ -83,10 +109,10 @@ export async function startServer(o: StartOpts) {
     // stops only on the listed socket/epoll calls, and -c writes per-syscall totals for the whole run to o.strace
     id: o.id, dir: o.dir, java: o.strace ? "/usr/bin/strace" : jdk(o.t.java),
     jvmArgs: [...(o.strace ? ["-f", "--seccomp-bpf", "-c", "-o", o.strace, "-e", "trace=read,write,readv,writev,recvfrom,sendto,recvmsg,sendmsg,epoll_wait,epoll_pwait,io_uring_enter", jdk(o.t.java)] : []),
-      `-Xms${o.t.heapMb}M`, `-Xmx${o.t.heapMb}M`, `-javaagent:${probe}=out=${o.probeOut}`, ...o.extraJvm],
+      `-Xms${o.t.heapMb}M`, `-Xmx${o.t.heapMb}M`, `-javaagent:${probe}=out=${o.probeOut}`, ...(o.prep.jvmArgs ?? []), ...o.extraJvm],
     launch: o.prep.launch, port, rconPort: port + 1,
     properties: { "level-seed": o.t.seed, "max-players": 500, "spawn-protection": 0, "enforce-secure-profile": false, "max-tick-time": -1, ...o.properties },
-    cpuQuotaPct: Math.round(o.cpus * 100), memoryMaxMb: o.t.heapMb + 3072, links: o.prep.links,
+    cpuQuotaPct: Math.round(o.cpus * 100), memoryMaxMb: o.prep.memoryMaxMb ?? o.t.heapMb + 3072, links: o.prep.links,
   });
   await s.start();
   return s;
