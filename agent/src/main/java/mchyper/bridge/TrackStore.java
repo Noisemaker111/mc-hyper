@@ -92,10 +92,16 @@ public final class TrackStore {
 
     /** Stops the store for good (pass 2 is never trusted again this run): sweeps go back to pass 1. */
     public static void stopFor(String why) {
-        if (ops == null) return; // not started: arming checks the write index itself
+        if (ops == null) { // arming (the write index is watched from before the store starts): the store never starts
+            if (refused == null) refused = why;
+            return;
+        }
         stop(why);
         mchyper.agent.Log.info("entity tracking: pass 2 store stopped: " + why);
     }
+
+    /** A writer of a watched field was defined while pass 2 was arming: start() refuses. */
+    static volatile String refused;
 
     static void seenChanged(SeenSet<?> ss, Object key, boolean added) {
         if (!on) return;
@@ -168,6 +174,7 @@ public final class TrackStore {
 
     /** Starts the store on the game thread with the armed accessors. */
     public static void start(TrackOps o, Thread t, String gOwner, String gName, boolean fixedOwner) {
+        if (refused != null) throw new IllegalStateException(refused);
         ownerFixed = fixedOwner;
         stopped = null;
         ops = o;
@@ -201,6 +208,7 @@ public final class TrackStore {
         curRow = -1;
         binds = frees = barrierHits = offThread = fastAdds = fastRemoves = inPlaceWrites = 0;
         dirty = false;
+        refused = null;
     }
 
     static void sweepStart() {

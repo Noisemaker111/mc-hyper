@@ -534,9 +534,9 @@ public final class Tests {
         observe(root, "MutPos");
         mchyper.bridge.TrackStore.testReset();
         mchyper.bridge.TrackStore.start(stubOps(), Thread.currentThread(), null, null, true);
-        java.lang.reflect.Method watch = mchyper.patch.Writes.class.getDeclaredMethod("watch", String.class, String.class, String.class);
+        java.lang.reflect.Method watch = mchyper.patch.Writes.class.getDeclaredMethod("watch", String.class, String[].class);
         watch.setAccessible(true);
-        watch.invoke(null, MUT, "x", "z");
+        watch.invoke(null, MUT, new String[] {"x", "z"});
         observe(root, "MutPosReader");
         check(storeField("stopped") == null, "a reader stopped the store: " + storeField("stopped"));
         observe(root, "MutPosUser");
