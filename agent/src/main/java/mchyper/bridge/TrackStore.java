@@ -70,6 +70,33 @@ public final class TrackStore {
         }
     }
 
+    /** A position object's coordinate may have changed in place (stored positions all re-read at the next sweep). */
+    static volatile boolean dirty;
+    static volatile long inPlaceWrites;
+
+    /**
+     * Called by the patched position class before each write of a coordinate outside its constructors (only when a mod made
+     * the coordinates non-final; TrackPass2.inPlace). Which entity owns the object is unknown, so every stored position is
+     * re-read before the next sweep uses it, and a masked sweep running now on the game thread runs stock from here on.
+     */
+    public static void inPlace() {
+        if (!on) return;
+        try {
+            dirty = true;
+            inPlaceWrites++;
+            if (Thread.currentThread() == main) Track.abort();
+        } catch (Throwable t) {
+            stop("the in-place barrier failed: " + t);
+        }
+    }
+
+    /** Stops the store for good (pass 2 is never trusted again this run): sweeps go back to pass 1. */
+    public static void stopFor(String why) {
+        if (ops == null) return; // not started: arming checks the write index itself
+        stop(why);
+        mchyper.agent.Log.info("entity tracking: pass 2 store stopped: " + why);
+    }
+
     static void seenChanged(SeenSet<?> ss, Object key, boolean added) {
         if (!on) return;
         try {
@@ -172,11 +199,16 @@ public final class TrackStore {
         offMoves.clear();
         curKey = null;
         curRow = -1;
-        binds = frees = barrierHits = offThread = fastAdds = fastRemoves = 0;
+        binds = frees = barrierHits = offThread = fastAdds = fastRemoves = inPlaceWrites = 0;
+        dirty = false;
     }
 
     static void sweepStart() {
         epoch++;
+        if (dirty) {
+            dirty = false;
+            for (int s = 0; s < hi; s++) if (tes[s] != null) refresh(s);
+        }
         if (!offMoves.isEmpty()) {
             Object e;
             while ((e = offMoves.poll()) != null) {
@@ -326,6 +358,6 @@ public final class TrackStore {
             if ((flags[s] & NOSEEN) != 0) noseen++;
         }
         return mchyper.agent.Json.map("on", on, "stopped", stopped, "slots", live, "stockSlots", stock, "unwrappedWatcherSets", noseen, "binds", binds, "frees", frees,
-            "barrierWrites", barrierHits, "noOpAddsByBit", fastAdds, "noOpRemovesByBit", fastRemoves, "offThreadWrites", offThread, "seenRows", nrows);
+            "barrierWrites", barrierHits, "noOpAddsByBit", fastAdds, "noOpRemovesByBit", fastRemoves, "inPlaceWrites", inPlaceWrites, "offThreadWrites", offThread, "seenRows", nrows);
     }
 }

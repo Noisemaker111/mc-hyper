@@ -380,16 +380,29 @@ public final class TrackSweep implements Opcodes {
             if (pos != null && (Double.doubleToRawLongBits(ops.vx(pos)) != Double.doubleToRawLongBits(ops.ex(first))
                 || Double.doubleToRawLongBits(ops.vz(pos)) != Double.doubleToRawLongBits(ops.ez(first))))
                 throw new Exception("the position accessors disagree on the first entry");
-            // the barrier sees writes of the entity's position reference only: the coordinates inside the position object must
-            // be final in the class as defined (a mod's accessor can strip final, then the object may change in place)
+            // the barrier sees writes of the entity's position reference; when the coordinates inside the position object are
+            // not final as defined (a mod's accessor strips final), their in-place writes need a barrier of their own
             Class<?> posClass = Class.forName(spec.fxOwner.replace('/', '.'), false, s.tracker().getClassLoader());
-            for (String f : new String[] {spec.fx, spec.fz}) if (!finalField(posClass, f))
-                throw new Exception(spec.fxOwner.replace('/', '.') + "." + f + " is not final as defined, so a position can change without a write the barrier sees");
+            String inPlace = null;
+            if (!finalField(posClass, spec.fx) || !finalField(posClass, spec.fz)) {
+                try {
+                    inPlace = TrackPass2.inPlace(spec, posClass);
+                } catch (Exception e) {
+                    throw new Exception(spec.fxOwner.replace('/', '.') + "'s coordinates are not final as defined, and their in-place writes cannot all be seen: " + e.getMessage());
+                }
+            }
             String[] b = TrackPass2.barrier(spec, ent.getClass());
             boolean ownerFixed = spec.owner == null || finalField(classes(s.tracker().getClassLoader()), spec.owner.owner, spec.owner.name, spec.owner.desc);
             mchyper.bridge.TrackStore.start(s.ops(), Thread.currentThread(), b[0], b[1], ownerFixed);
+            if (inPlace != null) {
+                // a writer defined while arming, before the store could be stopped by it
+                String late = null;
+                for (String f : new String[] {spec.fx, spec.fz}) if (late == null) late = Writes.foreignWriters(spec.fxOwner, f);
+                if (late != null) { mchyper.bridge.TrackStore.stopFor(late); throw new Exception(late); }
+            }
             storeSite = s;
-            return "barrier on " + b[2] + (b[1] != null ? " (getter " + b[1] + ")" : "") + "; watcher sets wrapped" + (ownerFixed ? "; owner kept per slot" : "; owner read per pair (not final)");
+            return "barrier on " + b[2] + (b[1] != null ? " (getter " + b[1] + ")" : "") + (inPlace != null ? "; coordinates not final: " + inPlace : "")
+                + "; watcher sets wrapped" + (ownerFixed ? "; owner kept per slot" : "; owner read per pair (not final)");
         }
     }
 

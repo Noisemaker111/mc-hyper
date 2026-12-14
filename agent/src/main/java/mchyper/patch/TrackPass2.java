@@ -159,6 +159,89 @@ public final class TrackPass2 implements Opcodes {
         return new String[] {getOwner != null ? dn : null, gName, barriers.get(key(d.getClassLoader(), dn))};
     }
 
+    /**
+     * The position type's coordinates are not final as defined (a mod accessor stripped final), so a position object can change
+     * in place. Pass 2 stays exact only if every such write is seen: no class other than the position class writes them (the
+     * write index, built as every class loaded, says so; a later one stops the store as it is defined), and the position class's
+     * own writes outside constructors call TrackStore.inPlace() first (all stored positions are re-read before the next sweep,
+     * and a sweep running now goes stock). A constructor's {@code aload_0; dload; putfield} stores into the object being built
+     * (no tracker holds it yet) and is left alone; any other constructor store is barriered too. Returns what it hooked.
+     */
+    public static String inPlace(TrackShape.Spec s, final Class<?> posClass) throws Exception {
+        final String p = s.fxOwner;
+        for (String f : new String[] {s.fx, s.fz}) {
+            String w = Writes.foreignWriters(p, f);
+            if (w != null) throw new Exception(w);
+        }
+        if (inst == null || !inst.isRetransformClassesSupported()) throw new Exception("the JVM cannot retransform classes");
+        if (!mchyper.bridge.Bridge.visibleFrom(posClass.getClassLoader())) throw new Exception(posClass.getName() + "'s loader does not resolve the bridge classes to the agent's");
+        Writes.watch(p, s.fx, s.fz);
+        final Set<String> fields = new HashSet<String>(Arrays.asList(s.fx, s.fz));
+        final String[] result = new String[2];
+        synchronized (TrackPass2.class) {
+            String done = barriers.get(key(posClass.getClassLoader(), p));
+            if (done != null) return done;
+            ClassFileTransformer t = new ClassFileTransformer() {
+                @Override public byte[] transform(ClassLoader loader, String name, Class<?> redefined, ProtectionDomain pd, byte[] bytes) {
+                    if (redefined != posClass) return null;
+                    try {
+                        ClassNode cn = new ClassNode();
+                        new ClassReader(bytes).accept(cn, 0);
+                        int n = 0, kept = 0;
+                        for (MethodNode m : cn.methods) {
+                            boolean ctor = m.name.equals("<init>") && !storesThis(m);
+                            for (AbstractInsnNode q = m.instructions.getFirst(); q != null; q = q.getNext()) {
+                                if (q.getOpcode() != PUTFIELD) continue;
+                                FieldInsnNode f = (FieldInsnNode) q;
+                                if (!f.owner.equals(p) || !fields.contains(f.name)) continue;
+                                if (ctor && ownStore(q)) { kept++; continue; }
+                                m.instructions.insertBefore(q, new MethodInsnNode(INVOKESTATIC, STORE, "inPlace", "()V", false));
+                                n++;
+                            }
+                        }
+                        result[0] = n + " in-place write(s) of " + p.replace('/', '.') + "." + s0(fields) + " barriered (" + kept + " constructor store(s) into the new object left alone)";
+                        if (n == 0) return null;
+                        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+                        cn.accept(cw);
+                        return cw.toByteArray();
+                    } catch (Throwable e) {
+                        result[1] = "in-place barrier rewrite failed: " + e;
+                        return null;
+                    }
+                }
+            };
+            inst.addTransformer(t, true);
+            try {
+                inst.retransformClasses(posClass);
+            } finally {
+                inst.removeTransformer(t);
+            }
+            if (result[0] == null) throw new Exception(result[1] != null ? result[1] : "the retransform did not reach " + p);
+            barriers.put(key(posClass.getClassLoader(), p), result[0]);
+        }
+        return result[0];
+    }
+
+    private static String s0(Set<String> f) { return new TreeSet<String>(f).toString(); }
+
+    private static boolean storesThis(MethodNode m) {
+        for (AbstractInsnNode q = m.instructions.getFirst(); q != null; q = q.getNext())
+            if (q.getOpcode() == ASTORE && ((VarInsnNode) q).var == 0) return true;
+        return false;
+    }
+
+    /** {@code aload_0; dload k; putfield}: a constructor storing a parameter into the object it builds. */
+    private static boolean ownStore(AbstractInsnNode put) {
+        AbstractInsnNode v = prev(put), r = prev(v);
+        return v != null && v.getOpcode() == DLOAD && r != null && r.getOpcode() == ALOAD && ((VarInsnNode) r).var == 0;
+    }
+
+    private static AbstractInsnNode prev(AbstractInsnNode p) {
+        p = p == null ? null : p.getPrevious();
+        while (p != null && p.getOpcode() < 0) p = p.getPrevious();
+        return p;
+    }
+
     /** The arm-time barrier and wrapper checks, run on a jar offline (track CLI): what pass 2 would hook, or why it would not. */
     public static String offline(Sym.Classes classes, TrackShape.Spec s) {
         if (s.p2fail != null) return "no (" + s.p2fail + ")";
