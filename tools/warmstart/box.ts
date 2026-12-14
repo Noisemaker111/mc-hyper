@@ -36,7 +36,7 @@ export async function rootChown(paths: string[]) {
 
 export interface BoxSpec {
   id: string;
-  mode: "boot" | "restore";
+  mode: "boot" | "restore" | "restore-lazy"; // restore-lazy: memory paged in on demand (entry.sh)
   ctl: string; // host dir with console.in (FIFO) and console.log
   lowers: string[]; // overlay lower dirs, top first
   upper: string;
@@ -132,6 +132,8 @@ export class Box {
   /** The container's CPU time (every process in it: the server, and criu while it restores). */
   cpuUs(): number { const m = read(join(this.cgroup, "cpu.stat")).match(/^usage_usec (\d+)/m); return m ? Number(m[1]) : 0; }
   memPeakMb(): number { const v = Number(read(join(this.cgroup, "memory.peak")).trim()); return v ? Math.round(v / 1048576) : 0; }
+  /** Anonymous memory of the container (the JVM's heap, code and stacks; no page cache). */
+  anonMb(): number { const m = read(join(this.cgroup, "memory.stat")).match(/^anon (\d+)/m); return m ? Math.round(Number(m[1]) / 1048576) : 0; }
   memCurrentMb(): number { const v = Number(read(join(this.cgroup, "memory.current")).trim()); return v ? Math.round(v / 1048576) : 0; }
 
   /** The server JVM's pid on the host and inside the container (NSpid), from the container's cgroup. */

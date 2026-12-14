@@ -39,5 +39,12 @@ case "$mode" in
     # as after a dropped connection; listening sockets come back listening.
     exec criu restore -D "$img" --file-locks --tcp-close -v3 -o /ws/restore.log
     ;;
+  restore-lazy)
+    img=$1
+    # The same restore, but memory comes in on demand (userfaultfd): criu lazy-pages serves each page the first time the
+    # server touches it, so the server runs before its whole image is read. The daemon exits once every page is in.
+    criu lazy-pages -D "$img" --daemon -v2 -o /ws/lazy-pages.log # --daemon: returns once its socket listens
+    exec criu restore -D "$img" --lazy-pages --file-locks --tcp-close -v3 -o /ws/restore.log
+    ;;
   *) echo "entry.sh: unknown mode $mode" >&2; exit 2 ;;
 esac

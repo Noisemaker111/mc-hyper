@@ -12,6 +12,7 @@
 //       the oracle course (tools/oracle.ts) on two cold boots (they learn the noise mask) and two restores, compared
 //       within that mask, and 20 bots joining and flying on a restore and on a cold boot (needs a --oracle checkpoint)
 //   bun tools/warmstart/warmstart.ts check --name atm10             only the restore checks: may this machine restore it?
+//   bun tools/warmstart/warmstart.ts packets <dir A> <dir B>        two servers' raw login packets (<run log dir>/<id>.packets), key by key
 //
 // Everything runs in a privileged container of tools/warmstart/Dockerfile (CRIU needs CAP_SYS_ADMIN or
 // CAP_CHECKPOINT_RESTORE plus ptrace); the checkpoints live in .runs/warmstart/images/<name>.
@@ -27,7 +28,7 @@ import { jdkReleaseOf, CACHE, type Needs } from "../lib/machine.ts";
 import type { Server } from "../lib/server.ts";
 import { Box, ensureImage, rootRm, rootChown, IMAGE } from "./box.ts";
 import { treeFingerprint, cpuFacts, containerImageId, criuVersion, restoreChecks, scanFds, type Manifest } from "./image.ts";
-import { joinFingerprint, fingerprintDiff, type JoinResult, type ChannelSet } from "./join.ts";
+import { joinFingerprint, fingerprintDiff, diffPacketDirs, type JoinResult, type ChannelSet } from "./join.ts";
 import { writeOraclePack, snapshot, compare, ORACLE_SETUP, ORACLE_GO } from "../oracle.ts";
 
 const { values: a, positionals } = parseArgs({
@@ -39,6 +40,7 @@ const { values: a, positionals } = parseArgs({
     "warm-chunks": { type: "string", default: "32" }, // N x N chunks generated before the checkpoint
     "warm-at": { type: "string", default: "4096" }, // chunk coordinate of the warm area's corner (far from spawn and the measured area)
     oracle: { type: "boolean", default: false }, // put the oracle course's datapack in the world (parity needs it)
+    lazy: { type: "boolean", default: false }, // measure: also time lazy restores (pages served on demand by criu lazy-pages)
     rounds: { type: "string", default: "2" },
     chunks: { type: "string", default: "32" },
     bots: { type: "string", default: "20" },
@@ -222,23 +224,24 @@ function runDirs(id: string, ctlFrom?: string) {
   return { d, ctl, upper: join(d, "upper"), work: join(d, "work") };
 }
 
-async function startBox(kind: "cold" | "restore", m: Manifest, id: string, img = mainImage()) {
-  const r = runDirs(id, kind === "restore" ? img.ctl : undefined);
-  const box = new Box(run, kind === "restore"
-    ? { id, mode: "restore", ctl: r.ctl, lowers: [img.fs, img.lower], upper: r.upper, work: r.work, image: img.criu, memoryMb: m.memoryMb }
+type Kind = "cold" | "restore" | "restore-lazy";
+async function startBox(kind: Kind, m: Manifest, id: string, img = mainImage()) {
+  const r = runDirs(id, kind !== "cold" ? img.ctl : undefined);
+  const box = new Box(run, kind !== "cold"
+    ? { id, mode: kind, ctl: r.ctl, lowers: [img.fs, img.lower], upper: r.upper, work: r.work, image: img.criu, memoryMb: m.memoryMb }
     : { id, mode: "boot", ctl: r.ctl, lowers: [img.lower], upper: r.upper, work: r.work, argv: m.argv, memoryMb: m.memoryMb });
   run.defer(async () => { if (!a["keep-run"]) await rootRm([r.d]); else log(`kept ${r.d}`); });
   await box.start();
-  return { box, dirs: r, layers: kind === "restore" ? [r.upper, img.fs, img.lower] : [r.upper, img.lower] };
+  return { box, dirs: r, layers: kind !== "cold" ? [r.upper, img.fs, img.lower] : [r.upper, img.lower] };
 }
 
 /** Joins one bot as soon as the server takes connections: retried while the port refuses (a restore brings the
  * listening socket back with the process), within `boundS`. */
-async function joinWhenUp(box: Box, mc: string, nf: ChannelSet | undefined, boundS: number): Promise<JoinResult> {
+async function joinWhenUp(box: Box, mc: string, nf: ChannelSet | undefined, boundS: number, rawDir?: string): Promise<JoinResult> {
   const t0 = performance.now();
   for (;;) {
     try {
-      const r = await joinFingerprint(box.ip, PORT, mc, nf, boundS, (msg) => { if (/fail|error|kick/i.test(msg)) log(`  bot: ${msg}`); });
+      const r = await joinFingerprint(box.ip, PORT, mc, nf, boundS, (msg) => { if (/fail|error|kick/i.test(msg)) log(`  bot: ${msg}`); }, rawDir);
       if (r.spawned || !/ECONNREFUSED|EHOSTUNREACH|socket closed|ECONNRESET/.test(r.closeReason)) return r;
     } catch (e) {
       if (!/ECONNREFUSED|EHOSTUNREACH|ECONNRESET/.test((e as Error).message)) throw e;
@@ -250,16 +253,16 @@ async function joinWhenUp(box: Box, mc: string, nf: ChannelSet | undefined, boun
 }
 
 /** One server from start to joined: "cold" boots the pack, "restore" restores the checkpoint. Times are from `docker run`. */
-async function bringUp(kind: "cold" | "restore", m: Manifest, id: string, img = mainImage()) {
+async function bringUp(kind: Kind, m: Manifest, id: string, img = mainImage()) {
   const { box, dirs, layers } = await startBox(kind, m, id, img);
   const nf = m.channels as ChannelSet | undefined;
   const mc = m.mc;
   let doneS: number | null = null;
   if (kind === "cold") { await box.waitLog(/\bDone \([\d.,]+s\)!/, { fromCount: 0, stallS: 300 }); doneS = (performance.now() - box.startedAt) / 1000; }
-  const fp = await joinWhenUp(box, mc, nf, kind === "cold" ? 600 : 120);
+  const fp = await joinWhenUp(box, mc, nf, kind === "cold" ? 600 : 120, join(run.dir, `${id}.packets`));
   const joinedS = (performance.now() - box.startedAt) / 1000;
   if (!fp.spawned) throw new RunFailure(`${kind}: the bot did not join: ${fp.closeReason}`);
-  const restoreLog = kind === "restore" ? await exec(["docker", "exec", box.containerId, "cat", "/ws/restore.log"], { allowFail: true }) : ""; // root's file
+  const restoreLog = kind !== "cold" ? await exec(["docker", "exec", box.containerId, "cat", "/ws/restore.log"], { allowFail: true }) : ""; // root's file
   const criuS = restoreLog ? Number([...restoreLog.matchAll(/^\((\d+\.\d+)\)/gm)].at(-1)?.[1] ?? NaN) : null;
   return { box, dirs, layers, fp, doneS, joinedS, criuS, mc };
 }
@@ -268,7 +271,7 @@ async function restoreHold() {
   const m = loadManifest();
   checkOrRefuse(m);
   await ensureImage(log);
-  const { box, joinedS } = await bringUp("restore", m, `hold-${run.id}`);
+  const { box, joinedS } = await bringUp(a.lazy ? "restore-lazy" : "restore", m, `hold-${run.id}`);
   log(`restored ${a.name}: a client joined ${joinedS.toFixed(2)} s after docker run; server at ${box.ip}:${PORT}, console ${box.logPath}; Ctrl-C stops it (saving)`);
   await box.died().catch(() => {});
 }
@@ -282,14 +285,15 @@ async function measure() {
   await run.lease({ wait: !a["no-wait"] });
   const N = Number(a.chunks), R = Number(a.rounds);
   const fps: { kind: string; round: number; fp: JoinResult }[] = [];
-  for (let round = 1; round <= R; round++) for (const kind of ["cold", "restore"] as const) {
+  const kinds: Kind[] = ["cold", "restore", ...(a.lazy ? ["restore-lazy" as const] : [])];
+  for (let round = 1; round <= R; round++) for (const kind of kinds) {
     run.check();
     const id = `${kind}-${round}-${run.id}`;
     const row: Record<string, unknown> = { kind, image: a.name, server: m.pack.label, round, chunks: N * N, loadBefore: run.machine.load1 };
     let status = "failed";
     try {
       const up = await bringUp(kind, m, id);
-      Object.assign(row, { dockerRunS: +up.box.runS.toFixed(2), doneS: up.doneS && +up.doneS.toFixed(1), joinedS: +up.joinedS.toFixed(2), criuS: up.criuS, botJoinS: up.fp.joinS, rssMb: up.box.rssMb(), memMb: up.box.memCurrentMb() });
+      Object.assign(row, { dockerRunS: +up.box.runS.toFixed(2), doneS: up.doneS && +up.doneS.toFixed(1), joinedS: +up.joinedS.toFixed(2), criuS: up.criuS, botJoinS: up.fp.joinS, rssMb: up.box.rssMb(), memMb: up.box.memCurrentMb(), anonMb: up.box.anonMb() });
       fps.push({ kind, round, fp: up.fp });
       writeFileSync(join(run.dir, `${id}.fingerprint.json`), JSON.stringify(up.fp, null, 1));
       const ref = fps.find((f) => f.kind === "cold")!.fp;
@@ -303,10 +307,12 @@ async function measure() {
       await waitLoaded(up.box as unknown as Server, area, log);
       row.genS = +((performance.now() - g0) / 1000).toFixed(2);
       row.cpuS = +((up.box.cpuUs() - cpu0) / 1e6).toFixed(1);
-      row.peakMb = up.box.memPeakMb();
+      row.peakMb = up.box.memPeakMb(); // the container's cgroup peak, page cache included (a restore reads its image through it)
+      row.anonMb = up.box.anonMb();
       row.rssAfterGenMb = up.box.rssMb();
       log(`${kind} ${round}: ${N * N} chunks in ${row.genS} s, ${row.cpuS} CPU s, peak ${row.peakMb} MB`);
       await up.box.stop();
+      if (!a["keep-run"]) await rootRm([up.dirs.d]); // free the disk now, not at the end of every round
       status = "ok";
     } catch (e) {
       row.cause = (e as Error).message.split("\n")[0];
@@ -333,6 +339,8 @@ function mergedWorld(layers: string[], into: string) {
         if (!want(rel) || seen.has(rel)) continue;
         seen.add(rel);
         if (st.isCharacterDevice()) continue; // overlay whiteout: deleted in this layer
+        if (rel.endsWith(".mca") && st.size === 0) continue; // region opened but never written (ATM10 leaves these): no chunks
+        if (rel.endsWith(".mca") && st.size < 8192) throw new Error(`${p}: ${st.size} B is shorter than a region header (8192 B), truncated`);
         mkdirSync(dirname(join(into, rel)), { recursive: true });
         copyFileSync(p, join(into, rel));
       }
@@ -389,7 +397,7 @@ async function parity() {
   await rootChown([pimg]);
   rmSync(join(img.ctl, "console.in"), { force: true });
   log(`checkpointed the original without stopping it (${dumpS.toFixed(1)} s); it goes on`);
-  const fpO = await joinWhenUp(orig.box, m.mc, nf, 600);
+  const fpO = await joinWhenUp(orig.box, m.mc, nf, 600, join(run.dir, `${oid}.packets`));
   const so = await course(orig.box, orig.layers, oid);
   const rs: { file: string; fp: JoinResult }[] = [];
   for (const i of [1, 2]) {
@@ -435,7 +443,8 @@ async function parity() {
 
 function needsOf(): Needs {
   const usage = "usage: warmstart.ts checkpoint --server <pack:..|vanilla:..> --name N | restore|measure|parity|check --name N";
-  if (!["checkpoint", "restore", "measure", "parity", "check"].includes(cmd)) throw new Error(usage);
+  if (!["checkpoint", "restore", "measure", "parity", "check", "packets"].includes(cmd)) throw new Error(usage);
+  if (cmd === "packets") return { files: positionals.slice(1, 3).map((f) => ({ path: f, what: "raw login packet dir", fix: "give two <run log dir>/<id>.packets dirs" })) };
   if (!a.name) throw new Error(`--name is required\n${usage}`);
   const needs: Needs = { bins: ["docker", "du"], diskGb: 20, memGb: 12 };
   needs.check = () => {
@@ -459,6 +468,13 @@ await main(`warmstart-${cmd ?? "usage"}`, needsOf, async (r) => {
   if (cmd === "restore") return restoreHold();
   if (cmd === "measure") return measure();
   if (cmd === "parity") return parity();
+  if (cmd === "packets") {
+    const rows = diffPacketDirs(positionals[1], positionals[2]);
+    const by = (v: string) => rows.filter((r) => r.verdict === v);
+    log(`${rows.length} kinds of login packet: ${by("same").length} same, ${by("order").length} same packets in another order, ${by("differs").length} differ`);
+    for (const r of by("differs")) log(`  ${r.key}: ${r.detail}`);
+    return by("differs").length ? 1 : 0;
+  }
   if (cmd === "check") {
     const m = loadManifest();
     const { refuse, notes } = restoreChecks(m, m.pack.src);
