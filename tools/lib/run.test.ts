@@ -73,6 +73,26 @@ test("stop escalates to SIGKILL for a hung child, in bounded time", async () => 
   expect(Date.now() - t0).toBeLessThan(10_000);
 }, 20_000);
 
+// ATM10 8.7 after `stop`: the server thread spins in ChunkMap.processUnloads at 100% CPU, prints and writes nothing,
+// never exits; CPU alone counted as progress, so the stop never reached SIGTERM (agent-atm10 report, 2026-12-14).
+test("stop escalates to SIGKILL for a child that spins (CPU busy, nothing written), in bounded time", async () => {
+  const c = run.spawn("spinner", [process.execPath, script("spinner", `process.on("SIGTERM", () => {}); for await (const l of console) if (l === "stop") { let x = 0; for (;;) x += Math.sqrt(x + 1); }`)], { cwd: T, stdin: "pipe", stopLine: "stop", quiet: true });
+  await Bun.sleep(300);
+  const t0 = Date.now();
+  const e = await c.stop({ stallS: 2, spinS: 3 });
+  expect(e.signal).toBe("SIGKILL");
+  expect(Date.now() - t0).toBeLessThan(15_000);
+}, 30_000);
+
+test("a busy exit that keeps writing (a world save) is not mistaken for a spin", async () => {
+  const out = join(T, "save-out");
+  // on "stop": 6 s of CPU work writing a chunk to a file every ~100 ms, then exit 0; spinS is 3
+  const c = run.spawn("saver", [process.execPath, script("saver", `const fs = require("node:fs"); for await (const l of console) if (l === "stop") { const t = Date.now(); let x = 0, last = 0; while (Date.now() - t < 6000) { x += Math.sqrt(x + 1); if (Date.now() - last > 100) { fs.appendFileSync(${JSON.stringify(out)}, "chunk\\n"); last = Date.now(); } } process.exit(0); }`)], { cwd: T, stdin: "pipe", stopLine: "stop", quiet: true });
+  const e = await c.stop({ stallS: 2, spinS: 3 });
+  expect(e.code).toBe(0);
+  expect(e.signal).toBeNull();
+}, 30_000);
+
 test("the whole process group stops, not just the leader", async () => {
   const c = run.spawn("tree", ["bash", "-c", "sleep 300 & sleep 300 & wait"], { cwd: T, quiet: true });
   await Bun.sleep(300);

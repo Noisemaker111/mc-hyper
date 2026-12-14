@@ -188,35 +188,49 @@ export class Child {
     if (this.unit) Bun.spawnSync(["systemctl", "--user", "kill", `--signal=${sig}`, `${this.unit}.scope`], { stdout: "ignore", stderr: "ignore" });
   }
 
-  /** Resolves true when the child exits, false when it stops making progress (CPU under 5% of a core and no output) for
-   * `stallS` seconds in a row. Progress, not a guessed deadline: a JVM saving or dumping at exit keeps it waiting. */
-  async waitExit(stallS: number): Promise<boolean> {
-    let lastCpu = this.cpuUs(), lastOut = this.outputCount, idleS = 0;
+  /** Bytes the child's process tree has written through write syscalls (files, pipes, sockets; /proc/<pid>/io wchar). */
+  writtenBytes(): number {
+    let n = 0;
+    for (const p of procTree(this.pid)) n += Number(read(`/proc/${p}/io`).match(/wchar:\s+(\d+)/)?.[1] ?? 0);
+    return n;
+  }
+
+  /** Waits for the child to exit; gives up when it stops making progress for `stallS` seconds in a row, or spins (CPU
+   * busy, nothing printed or written) for `spinS` seconds in a row. Progress, not a guessed deadline: a JVM saving a
+   * world or dumping a cache at exit writes, so the wait goes on; ATM10's server thread spinning in
+   * ChunkMap.processUnloads after `stop` (100% CPU, nothing written, never exits) does not. */
+  async waitExit(stallS: number, spinS = 120): Promise<{ exited: boolean; why: string }> {
+    let lastCpu = this.cpuUs(), lastOut = this.outputCount, lastW = this.writtenBytes(), idleS = 0, spinningS = 0;
     while (!this.exit) {
       const done = await Promise.race([this.exited.then(() => true), Bun.sleep(1000).then(() => false)]); // watch-run: ok (progress sampling; exit itself is the event raced here)
-      if (done) return true;
-      const cpu = this.cpuUs(), out = this.outputCount;
-      const busy = cpu - lastCpu > 50_000 || out !== lastOut || !Number.isFinite(cpu);
-      lastCpu = cpu; lastOut = out;
-      idleS = busy ? 0 : idleS + 1;
-      if (idleS >= stallS) return false;
+      if (done) return { exited: true, why: "" };
+      const cpu = this.cpuUs(), out = this.outputCount, w = this.writtenBytes();
+      const wrote = out !== lastOut || w !== lastW;
+      const cpuBusy = cpu - lastCpu > 50_000 || !Number.isFinite(cpu);
+      lastCpu = cpu; lastOut = out; lastW = w;
+      idleS = wrote || cpuBusy ? 0 : idleS + 1;
+      spinningS = wrote ? 0 : cpuBusy ? spinningS + 1 : 0;
+      if (idleS >= stallS) return { exited: false, why: `no exit and no progress ${stallS} s` };
+      if (spinningS >= spinS) return { exited: false, why: `spinning (CPU busy ${spinS} s, nothing printed or written)` };
     }
-    return true;
+    return { exited: true, why: "" };
   }
 
   /** The one stop sequence: console stop line -> wait while working -> SIGTERM the group -> wait while working -> SIGKILL. */
-  async stop(o: { stallS?: number } = {}): Promise<ExitInfo> {
+  async stop(o: { stallS?: number; spinS?: number } = {}): Promise<ExitInfo> {
     if (this.exit) return this.exit;
-    const stallS = o.stallS ?? 30;
+    const stallS = o.stallS ?? 30, spinS = o.spinS ?? 120;
     this.stopRequested = true;
     if (this.o.stopLine && this.o.stdin === "pipe") {
       try { this.write([this.o.stopLine]); } catch {}
-      if (await this.waitExit(stallS)) return this.exit!;
-      this.run.log(`${this.name}: no exit and no progress ${stallS} s after "${this.o.stopLine}"; sending SIGTERM`);
+      const w = await this.waitExit(stallS, spinS);
+      if (w.exited) return this.exit!;
+      this.run.log(`${this.name}: ${w.why} after "${this.o.stopLine}"; sending SIGTERM`);
     }
     this.signal("SIGTERM");
-    if (await this.waitExit(stallS)) return this.exit!;
-    this.run.log(`${this.name}: no exit and no progress ${stallS} s after SIGTERM; sending SIGKILL`);
+    const w = await this.waitExit(stallS, spinS);
+    if (w.exited) return this.exit!;
+    this.run.log(`${this.name}: ${w.why} after SIGTERM; sending SIGKILL`);
     this.signal("SIGKILL");
     await Promise.race([this.exited, Bun.sleep(10_000)]); // watch-run: ok (bounded wait for the kernel to reap after SIGKILL)
     if (this.unit) Bun.spawnSync(["systemctl", "--user", "stop", `${this.unit}.scope`], { stdout: "ignore", stderr: "ignore" });

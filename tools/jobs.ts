@@ -44,6 +44,15 @@ export const RECIPES: Record<string, Recipe> = {
     ],
     quiet: true,
   },
+  "agent-ab": {
+    about: "the MC Hyper agent on ATM10 8.7: stock vs -javaagent:build/mc-hyper.jar (native library beside it), Load then Super-Heavy, 3 interleaved repeats each (Stage 3.2)",
+    steps: [
+      ["tools/agent-build.ts"],
+      ["tools/bench.ts", "ab", "--target", "pack:atm10-8.7", "--scenario", "load", "--repeat", "3", "--b-name", "hyper", "--b-agent", "build/mc-hyper.jar"],
+      ["tools/bench.ts", "ab", "--target", "pack:atm10-8.7", "--scenario", "heavy", "--repeat", "3", "--b-name", "hyper", "--b-agent", "build/mc-hyper.jar"],
+    ],
+    quiet: true,
+  },
   // ---- smoke: each tool's smallest real case (CI on a bare container, and before handing a change to a timed job) ----
   "smoke-chunks": { about: "chunks.ts: vanilla 1.21.1, 2x2 new chunks, 1 round", steps: [["tools/chunks.ts", "--server", "vanilla:1.21.1", "--chunks", "2", "--rounds", "1", "--no-wait"]] },
   "smoke-bench": { about: "bench.ts: vanilla 1.21.1, smoke scenario (1 base, 2 bots, 10 s)", steps: [["tools/bench.ts", "run", "--target", "vanilla-1.21.1", "--scenario", "smoke", "--heap", "2048", "--no-wait"]] },

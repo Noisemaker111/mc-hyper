@@ -9,9 +9,9 @@
 // a process group elsewhere, stopped by the one stop sequence on success, failure and Ctrl-C. A run that fails still
 // writes its results file, with status and cause in the run line.
 import { parseArgs } from "node:util";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, rmSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { join, basename, resolve } from "node:path";
+import { join, basename, dirname, resolve } from "node:path";
 import { TARGETS, SCENARIOS, resolveTarget, type Target, type Scenario } from "./targets.ts";
 import { ROOT, CACHE, asyncProfiler, netswapAgent, javaForMc } from "./lib/fetch.ts";
 import { prepareServer, startServer as startServerIn, detachStrace, type Prepared } from "./lib/launch.ts";
@@ -211,6 +211,23 @@ async function spawnSwarmWithLearning(id: string, t: Target, s: Scenario, port: 
 
 interface RunOpts { t: Target; s: Scenario; v: Variant; tag: string; profile: boolean; group?: string; rep?: number }
 
+/** Copies a `-javaagent` value's jar (and libmchyper.so beside it, which the agent loads from its own folder) into the
+ * run dir, so rebuilding the agent mid-run cannot swap the classes under a live server (agent-atm10 lost a Super-Heavy
+ * run to NoClassDefFoundError that way), and records the jar's sha256. Options after `=` are kept. */
+function snapshotAgent(value: string, dir: string) {
+  const m = value.match(/^(.*?\.jar)(=.*)?$/);
+  if (!m) throw new Error(`agent ${value} is not a .jar path`);
+  const src = resolve(m[1]);
+  if (!existsSync(src)) throw new Error(`agent jar ${src} does not exist`);
+  const into = join(dir, "agent");
+  mkdirSync(into, { recursive: true });
+  const jar = join(into, basename(src));
+  copyFileSync(src, jar);
+  const lib = join(dirname(src), "libmchyper.so");
+  if (existsSync(lib)) copyFileSync(lib, join(into, "libmchyper.so"));
+  return { jar, arg: jar + (m[2] ?? ""), sha256: createHash("sha256").update(readFileSync(jar)).digest("hex") };
+}
+
 async function runOnce(o: RunOpts) {
   const { t, s, v } = o;
   const prep = await prepareServer(t);
@@ -226,11 +243,12 @@ async function runOnce(o: RunOpts) {
   copyWorld(join(tmpl, "world"), join(dir, "world"));
   writeDatapack(join(dir, "world"), s);
   const probeOut = join(dir, "probe.jsonl"), botsOut = join(dir, "bots.jsonl");
-  const extra = [...(v.agent ? [`-javaagent:${v.agent}`] : []), ...v.jvmArgs];
+  const agent = v.agent ? snapshotAgent(v.agent, dir) : null;
+  const extra = [...(agent ? [`-javaagent:${agent.arg}`] : []), ...v.jvmArgs];
   log(`run ${id}: ${s.bots} bots, ${s.entitiesPerGroup * s.groups.length} summoned entities, ${s.warmupS}s warmup + ${s.measureS}s measure`);
   const startedAt = Date.now();
   const result: any = { meta: null, windows: [], summary: null };
-  const baseMeta = { type: "run", id, target: t.id, targetSpec: t.pack ? `pack:${t.pack}` : t.id, mc: t.mc, loader: t.loader, scenario: s.id, variant: v.name, agent: v.agent ? basename(v.agent) : null, jvmArgs: v.jvmArgs, tag: o.tag, group: o.group ?? null, rep: o.rep ?? null, profiled: o.profile, startedAt: new Date(startedAt).toISOString() };
+  const baseMeta = { type: "run", id, target: t.id, targetSpec: t.pack ? `pack:${t.pack}` : t.id, mc: t.mc, loader: t.loader, scenario: s.id, variant: v.name, agent: agent ? basename(agent.jar) : null, agentSha256: agent?.sha256 ?? null, jvmArgs: v.jvmArgs, tag: o.tag, group: o.group ?? null, rep: o.rep ?? null, profiled: o.profile, startedAt: new Date(startedAt).toISOString() };
   let server: Server | undefined;
   let swarm: ReturnType<typeof swarmWithStdin> | null = null;
   let captureFrom = "";
