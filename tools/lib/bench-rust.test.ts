@@ -1,0 +1,169 @@
+// bench-rust: pure parsers, comparisons, table formatting and CLI validation.
+// No Rust compilation, no subprocess: every sample below is the real output shape
+// printed by mchyper-server and the two audit example binaries.
+import { expect, test } from "bun:test";
+import {
+  STOCK_BASELINES,
+  computeComparisons,
+  formatSummaryTable,
+  parseArgs,
+  parseBenchModLine,
+  parseCorpusAuditLine,
+  parseSaveAuditLine,
+  parseTraceLine,
+  type BenchReceipt,
+} from "../bench-rust.ts";
+
+const TRACE_LINE =
+  "trace written: .runs/bench-trace.json ticks=100 p50_us=8421 p95_us=19337";
+const BENCH_LINE =
+  "bench-mod method=walkVisited n=3000 result=3000 linear_result=3000 f1_result=3000 linear_us=152400 f1_us=12700 speedup_x=12.00 linear_bytes=512 f1_bytes=472 linear_contains_calls=3000 indexed_contains_calls=3000";
+const SAVE_OUT = [
+  "/world/region/r.0.0.mca chunks=2809 tags=67648 diffs=0 dataVersion=Some(3955) sections=67416",
+  "files=1 chunks=2809 tags=67648 diffs=0 failures=0 elapsedMs=812",
+].join("\n");
+const CORPUS_LINE =
+  "jars=468 java=0 loaders=NeoForge:468 mixin_configs=591 mixin_entries=3267 classes=130092 classes_failed=12 lifted_methods=683180 skipped_methods=4102 f1_rewritten=611 f1_ops=900 map_hits=300 corpus_hits=317 unparseable=0 elapsed_ms=10180";
+
+test("parseTraceLine extracts ticks, p50 and p95 from the real server line", () => {
+  expect(parseTraceLine(TRACE_LINE)).toEqual({ ticks: 100, p50_us: 8421, p95_us: 19337 });
+});
+
+test("parseTraceLine returns null on garbage instead of inventing numbers", () => {
+  expect(parseTraceLine("trace written: nothing here")).toBeNull();
+  expect(parseTraceLine("")).toBeNull();
+  expect(parseTraceLine("p50_us=5 only")).toBeNull();
+});
+
+test("parseBenchModLine extracts linear, f1, speedup and the agreed result", () => {
+  const p = parseBenchModLine(BENCH_LINE);
+  expect(p).toEqual({
+    n: 3000, result: 3000, linear_result: 3000, f1_result: 3000,
+    linear_us: 152400, f1_us: 12700, speedup_x: 12,
+  });
+  expect(p!.linear_result).toBe(p!.f1_result);
+  expect(p!.result).toBe(p!.n);
+});
+
+test("parseBenchModLine returns null when a required field is missing", () => {
+  expect(parseBenchModLine("bench-mod n=3000 result=3000 linear_us=10")).toBeNull();
+  expect(parseBenchModLine("unrelated output")).toBeNull();
+});
+
+test("parseSaveAuditLine picks the files= summary, not the per-file line", () => {
+  expect(parseSaveAuditLine(SAVE_OUT)).toEqual({
+    files: 1, chunks: 2809, tags: 67648, diffs: 0, elapsedMs: 812,
+  });
+});
+
+test("parseSaveAuditLine returns null without a summary line", () => {
+  expect(parseSaveAuditLine("/only/per-file.mca chunks=3 tags=9 diffs=0")).toBeNull();
+});
+
+test("parseCorpusAuditLine extracts jars, classes, lifted, f1 and corpus hits", () => {
+  expect(parseCorpusAuditLine(CORPUS_LINE)).toEqual({
+    jars: 468, classes: 130092, lifted_methods: 683180,
+    f1_rewritten: 611, corpus_hits: 317, elapsed_ms: 10180,
+  });
+});
+
+test("parseCorpusAuditLine returns null without the elapsed field", () => {
+  expect(parseCorpusAuditLine("jars=1 classes=2 lifted_methods=3")).toBeNull();
+});
+
+test("computeComparisons divides the pinned stock baselines by the measured rust numbers", () => {
+  const c = computeComparisons({
+    cold_boot_ms: 170,
+    trace: { ticks: 100, p50_us: 7600, p95_us: 12000 },
+    benchMod: parseBenchModLine(BENCH_LINE),
+  });
+  expect(c.boot_speedup_vs_vanilla_x).toBe(100); // 17000 / 170
+  expect(c.boot_speedup_vs_atm10_x).toBeCloseTo(929.41, 2); // 158000 / 170
+  expect(c.tick_speedup_vs_atm10_x).toBe(10); // 76000 / 7600
+  expect(c.f1_speedup_x).toBe(12);
+});
+
+test("computeComparisons yields null ratios for missing measurements, never NaN or Infinity", () => {
+  expect(computeComparisons({})).toEqual({
+    boot_speedup_vs_vanilla_x: null,
+    boot_speedup_vs_atm10_x: null,
+    tick_speedup_vs_atm10_x: null,
+    f1_speedup_x: null,
+  });
+  expect(computeComparisons({ cold_boot_ms: 0, p50_us: 0 }).boot_speedup_vs_vanilla_x).toBeNull();
+  expect(computeComparisons({ cold_boot_ms: 0 }).tick_speedup_vs_atm10_x).toBeNull();
+});
+
+test("pinned baselines match the STATE.md stock receipts the brief names", () => {
+  expect(STOCK_BASELINES.vanilla_boot_ms).toBe(17000);
+  expect(STOCK_BASELINES.vanilla_ram_mb).toBe(1100);
+  expect(STOCK_BASELINES.atm10_boot_ms).toBe(158000);
+  expect(STOCK_BASELINES.atm10_ram_mb).toBe(8250);
+  expect(STOCK_BASELINES.atm10_tick_p50_low_us).toBe(76000);
+  expect(STOCK_BASELINES.atm10_tick_p50_high_us).toBe(268000);
+});
+
+function sampleReceipt(over: Partial<BenchReceipt> = {}): BenchReceipt {
+  const trace = { ticks: 100, p50_us: 8421, p95_us: 19337, elapsed_ms: 900 };
+  const bench = { ...parseBenchModLine(BENCH_LINE)!, elapsed_ms: 40 };
+  return {
+    tool: "bench-rust", profile: "release", n: 3000,
+    baselines: STOCK_BASELINES,
+    cold_boot_ms: 170, cold_boot_rss_mb: 12.5,
+    trace, bench_mod: bench,
+    save_audit: { ...parseSaveAuditLine(SAVE_OUT)!, elapsed_ms: 812 },
+    corpus_audit: { ...parseCorpusAuditLine(CORPUS_LINE)!, elapsed_ms: 10180 },
+    comparisons: computeComparisons({ cold_boot_ms: 170, trace, benchMod: bench }),
+    ...over,
+  };
+}
+
+test("formatSummaryTable stays within 2 KB and shows every subsystem plus speedups", () => {
+  const table = formatSummaryTable(sampleReceipt());
+  expect(table.length).toBeLessThanOrEqual(2048);
+  expect(table).toContain("cold_boot_ms");
+  expect(table).toContain("100.00x"); // boot vs vanilla 17000/170
+  expect(table).toContain("tick_p50_us");
+  expect(table).toContain("f1_speedup_x");
+  expect(table).toContain("save_audit");
+  expect(table).toContain("chunks=2809");
+  expect(table).toContain("corpus_audit");
+  expect(table).toContain("corpus_hits=317");
+  expect(table).toContain("result=3000");
+});
+
+test("formatSummaryTable handles absent audits without crashing", () => {
+  const table = formatSummaryTable(sampleReceipt({
+    save_audit: null, corpus_audit: null, trace: null, bench_mod: null,
+    cold_boot_ms: null, cold_boot_rss_mb: null,
+    comparisons: computeComparisons({}),
+  }));
+  expect(table.length).toBeLessThanOrEqual(2048);
+  expect(table).not.toContain("NaN");
+});
+
+test("parseArgs defaults to release profile and n=3000", () => {
+  expect(parseArgs([])).toEqual({ profile: "release", n: 3000, json: false });
+});
+
+test("parseArgs accepts every documented flag", () => {
+  expect(parseArgs([
+    "--profile", "debug", "--world", "/w/region", "--mods", "/m/mods",
+    "--map", "map/x.jsonl", "--n", "500", "--out", ".runs/r.json", "--json",
+  ])).toEqual({
+    profile: "debug", world: "/w/region", mods: "/m/mods",
+    map: "map/x.jsonl", n: 500, out: ".runs/r.json", json: true,
+  });
+});
+
+test("parseArgs rejects unknown flags, missing values and invalid values", () => {
+  expect(() => parseArgs(["--bogus"])).toThrow("Unknown flag: --bogus");
+  expect(() => parseArgs(["positional"])).toThrow("Unknown flag: positional");
+  expect(() => parseArgs(["--world"])).toThrow("Missing value for --world");
+  expect(() => parseArgs(["--world", "--json"])).toThrow("Missing value for --world");
+  expect(() => parseArgs(["--profile", "fast"])).toThrow("Invalid --profile fast");
+  expect(() => parseArgs(["--n", "0"])).toThrow("Invalid --n 0");
+  expect(() => parseArgs(["--n", "-3"])).toThrow("Invalid --n -3");
+  expect(() => parseArgs(["--n", "abc"])).toThrow("Invalid --n abc");
+  expect(() => parseArgs(["--n", "1.5"])).toThrow("Invalid --n 1.5");
+});
