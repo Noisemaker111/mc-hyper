@@ -4,6 +4,10 @@
 //! family, or a zero shape hash never matches anything, and a non-zero
 //! row only matches a byte-identical candidate shape.
 
+pub mod loader;
+pub mod map_jsonl;
+pub mod optimize;
+
 use mchyper_core::ShapeHash;
 pub use mchyper_ir::IrType;
 
@@ -19,6 +23,14 @@ pub enum FixFamily {
     Vectorized,
     /// Replace the shape with a batched JNI kernel.
     BatchedJni,
+    /// F1: linear list membership converted to indexed lookup.
+    F1IndexedList,
+    /// F2: recursive worklist converted to an explicit worklist.
+    F2Worklist,
+    /// F3: repeated notifications coalesced.
+    F3NotifyCoalesce,
+    /// F4: repeated slot scans replaced with a direct scan.
+    F4SlotScan,
 }
 
 impl FixFamily {
