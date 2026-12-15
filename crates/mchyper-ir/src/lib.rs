@@ -3,6 +3,11 @@
 //! they were lifted from. This is the contract the AOT crate consumes;
 //! op semantics grow wave by wave, but the types are stable from day one.
 
+pub mod classfile;
+pub mod java_src;
+pub mod lower;
+
+pub use lower::{compute_ir_shape_hash, verify_func, IrError};
 pub use mchyper_core::ShapeHash;
 
 /// The type of an IR value.
@@ -57,6 +62,71 @@ pub enum IrOp {
     Eq(IrValue, IrValue),
     /// Return the operand from the function.
     Ret(IrValue),
+    /// The `index`-th function parameter (0-based, counting `this`).
+    Param(u32),
+    /// A constant 64-bit integer.
+    ConstI64(i64),
+    /// `a / b` (32-bit, wrapping at the IR level).
+    Div(IrValue, IrValue),
+    /// `a % b` (32-bit).
+    Rem(IrValue, IrValue),
+    /// `a != b`.
+    Ne(IrValue, IrValue),
+    /// `a < b`.
+    Lt(IrValue, IrValue),
+    /// `a <= b`.
+    Le(IrValue, IrValue),
+    /// `a > b`.
+    Gt(IrValue, IrValue),
+    /// `a >= b`.
+    Ge(IrValue, IrValue),
+    /// Unconditionally transfer to the named block.
+    Jump(u32),
+    /// Conditionally transfer to `then_block` or `else_block`.
+    BranchIf {
+        /// The boolean condition value.
+        cond: IrValue,
+        /// Block taken when `cond` is true.
+        then_block: u32,
+        /// Block taken when `cond` is false.
+        else_block: u32,
+    },
+    /// Allocate a new growable list.
+    ListNew,
+    /// Append `elem` to `list`.
+    ListPush {
+        /// The list value.
+        list: IrValue,
+        /// The element value.
+        elem: IrValue,
+    },
+    /// Test whether `list` contains `elem`.
+    ListContains {
+        /// The list value.
+        list: IrValue,
+        /// The element value.
+        elem: IrValue,
+    },
+    /// Index of `elem` in `list`, or -1.
+    ListIndexOf {
+        /// The list value.
+        list: IrValue,
+        /// The element value.
+        elem: IrValue,
+    },
+    /// Length of `list`.
+    ListLen(IrValue),
+    /// Call a host hook (2-arg maximum keeps `IrOp: Copy`).
+    CallHost {
+        /// Interned hook id (see `lower::hook_id`).
+        hook_id: u32,
+        /// First argument, if any.
+        arg0: Option<IrValue>,
+        /// Second argument, if any.
+        arg1: Option<IrValue>,
+    },
+    /// Return with no value.
+    RetVoid,
 }
 
 /// One IR instruction: an optional SSA result, its type, and its operation.

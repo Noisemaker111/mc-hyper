@@ -1,0 +1,1410 @@
+//! Pure-Rust JVM `.class` / `.jar` frontend: a bounds-checked classfile
+//! parser, a minimal ZIP reader for jar entries, and an abstract
+//! stack-to-SSA bytecode lifter into the shared [`crate::IrFunc`].
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::io::Read as _;
+
+use crate::lower::{compute_ir_shape_hash, hook_id, verify_func};
+use crate::{IrFunc, IrInst, IrOp, IrType, IrValue};
+
+/// Errors from the classfile/ZIP frontend. Malformed input always
+/// returns one of these — never a panic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClassError {
+    /// The classfile magic is not `0xCAFEBABE`.
+    BadMagic(u32),
+    /// Input ended before a required field.
+    Truncated(String),
+    /// Structurally invalid classfile/ZIP.
+    Malformed(String),
+    /// A byte offset/constant index is out of range.
+    BadIndex(u16),
+    /// The named method does not exist in the class.
+    MethodNotFound(String),
+    /// The method exists but has no `Code` attribute.
+    NoCode(String),
+    /// Unsupported JVM opcode at a pc.
+    UnsupportedOpcode(u8, usize),
+    /// The abstract operand stack underflowed.
+    StackUnderflow(usize),
+    /// A branch targets a non-instruction offset.
+    InvalidTarget(usize),
+    /// The lifted function failed verification.
+    Verify(String),
+}
+
+impl fmt::Display for ClassError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadMagic(m) => write!(f, "bad classfile magic 0x{m:08x}"),
+            Self::Truncated(what) => write!(f, "truncated input reading {what}"),
+            Self::Malformed(what) => write!(f, "malformed input: {what}"),
+            Self::BadIndex(i) => write!(f, "constant pool index {i} out of range"),
+            Self::MethodNotFound(n) => write!(f, "method {n} not found"),
+            Self::NoCode(n) => write!(f, "method {n} has no Code attribute"),
+            Self::UnsupportedOpcode(op, pc) => write!(f, "unsupported opcode 0x{op:02x} at pc {pc}"),
+            Self::StackUnderflow(pc) => write!(f, "operand stack underflow at pc {pc}"),
+            Self::InvalidTarget(pc) => write!(f, "branch target {pc} is not an instruction"),
+            Self::Verify(msg) => write!(f, "lifted function failed verification: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ClassError {}
+
+// ---------------------------------------------------------------- ZIP
+
+fn u16le(bytes: &[u8], off: usize) -> Result<u16, ClassError> {
+    let slice = bytes
+        .get(off..off + 2)
+        .ok_or_else(|| ClassError::Truncated("zip field".into()))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn u32le(bytes: &[u8], off: usize) -> Result<u32, ClassError> {
+    let slice = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| ClassError::Truncated("zip field".into()))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Extracts `.class` entries from a jar (ZIP) byte stream, supporting
+/// Stored (0) and Deflated (8) entries via the central directory.
+pub fn extract_jar_classes(jar_bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, ClassError> {
+    if jar_bytes.len() < 22 {
+        return Err(ClassError::Truncated("zip end-of-central-directory".into()));
+    }
+    // Find the EOCD record scanning backwards (record may have a comment).
+    let window_start = jar_bytes.len().saturating_sub(22 + 65_535);
+    let mut eocd = None;
+    let mut pos = jar_bytes.len() - 22;
+    loop {
+        if u32le(jar_bytes, pos)? == 0x0605_4b50 {
+            let comment_len = u16le(jar_bytes, pos + 20)? as usize;
+            if pos + 22 + comment_len <= jar_bytes.len() {
+                eocd = Some(pos);
+                break;
+            }
+        }
+        if pos == window_start {
+            break;
+        }
+        pos -= 1;
+    }
+    let eocd = eocd.ok_or_else(|| ClassError::Malformed("zip EOCD record not found".into()))?;
+    let count = u16le(jar_bytes, eocd + 10)? as usize;
+    let mut cursor = u32le(jar_bytes, eocd + 16)? as usize;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        if u32le(jar_bytes, cursor)? != 0x0201_4b50 {
+            return Err(ClassError::Malformed("bad central directory entry".into()));
+        }
+        let method = u16le(jar_bytes, cursor + 10)?;
+        let compressed_size = u32le(jar_bytes, cursor + 20)? as usize;
+        let uncompressed_size = u32le(jar_bytes, cursor + 24)? as usize;
+        let name_len = u16le(jar_bytes, cursor + 28)? as usize;
+        let extra_len = u16le(jar_bytes, cursor + 30)? as usize;
+        let comment_len = u16le(jar_bytes, cursor + 32)? as usize;
+        let local_offset = u32le(jar_bytes, cursor + 42)? as usize;
+        let name_start = cursor + 46;
+        let name_bytes = jar_bytes
+            .get(name_start..name_start + name_len)
+            .ok_or_else(|| ClassError::Truncated("zip entry name".into()))?;
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        cursor = name_start + name_len + extra_len + comment_len;
+        if !name.ends_with(".class") {
+            continue;
+        }
+        if u32le(jar_bytes, local_offset)? != 0x0403_4b50 {
+            return Err(ClassError::Malformed("bad local file header".into()));
+        }
+        let local_name_len = u16le(jar_bytes, local_offset + 26)? as usize;
+        let local_extra_len = u16le(jar_bytes, local_offset + 28)? as usize;
+        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        let data = jar_bytes
+            .get(data_start..data_start + compressed_size)
+            .ok_or_else(|| ClassError::Truncated("zip entry data".into()))?;
+        let bytes = match method {
+            0 => data.to_vec(),
+            8 => {
+                let mut decoder = flate2::read::DeflateDecoder::new(data);
+                let mut buf = Vec::with_capacity(uncompressed_size);
+                decoder
+                    .read_to_end(&mut buf)
+                    .map_err(|e| ClassError::Malformed(format!("deflate entry {name}: {e}")))?;
+                buf
+            }
+            other => {
+                return Err(ClassError::Malformed(format!(
+                    "unsupported zip compression method {other} for {name}"
+                )));
+            }
+        };
+        if bytes.len() != uncompressed_size {
+            return Err(ClassError::Malformed(format!(
+                "zip entry {name} size mismatch: {} != {uncompressed_size}",
+                bytes.len()
+            )));
+        }
+        out.push((name, bytes));
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------- parser
+
+/// One constant-pool entry (index 0 and the second slot of
+/// `Long`/`Double` are [`CpEntry::Unusable`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CpEntry {
+    /// Unusable slot.
+    Unusable,
+    /// Modified UTF-8 string constant.
+    Utf8(String),
+    /// 32-bit integer constant.
+    Integer(i32),
+    /// 32-bit float bits.
+    Float(u32),
+    /// 64-bit integer constant.
+    Long(i64),
+    /// 64-bit double bits.
+    Double(u64),
+    /// Class reference (index into a `Utf8` name).
+    Class(u16),
+    /// String constant (index into a `Utf8`).
+    String(u16),
+    /// Field reference.
+    Fieldref { class: u16, name_and_type: u16 },
+    /// Method reference.
+    Methodref { class: u16, name_and_type: u16 },
+    /// Interface method reference.
+    InterfaceMethodref { class: u16, name_and_type: u16 },
+    /// Name-and-type pair.
+    NameAndType { name: u16, descriptor: u16 },
+    /// Method handle.
+    MethodHandle { kind: u8, reference: u16 },
+    /// Method type (descriptor index).
+    MethodType(u16),
+    /// Dynamic constant (`invokedynamic` bootstrap pair).
+    Dynamic { bootstrap: u16, name_and_type: u16 },
+    /// Invoke-dynamic constant.
+    InvokeDynamic { bootstrap: u16, name_and_type: u16 },
+    /// Module reference.
+    Module(u16),
+    /// Package reference.
+    Package(u16),
+}
+
+/// A parsed `Code` attribute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCode {
+    /// Maximum operand-stack depth.
+    pub max_stack: u16,
+    /// Maximum local-variable slots.
+    pub max_locals: u16,
+    /// Raw bytecode.
+    pub code: Vec<u8>,
+}
+
+/// A parsed class field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedField {
+    /// Field name.
+    pub name: String,
+    /// Field descriptor.
+    pub descriptor: String,
+    /// Access flags.
+    pub access: u16,
+}
+
+/// A parsed class method.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedMethod {
+    /// Method name.
+    pub name: String,
+    /// Method descriptor.
+    pub descriptor: String,
+    /// Access flags.
+    pub access: u16,
+    /// `Code` attribute, when concrete.
+    pub code: Option<ParsedCode>,
+}
+
+/// A parsed `.class` file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedClass {
+    /// Internal name of this class (`a/b/C`).
+    pub name: String,
+    /// Internal name of the superclass, when present.
+    pub super_name: Option<String>,
+    /// Internal names of direct interfaces.
+    pub interfaces: Vec<String>,
+    /// Declared fields.
+    pub fields: Vec<ParsedField>,
+    /// Declared methods.
+    pub methods: Vec<ParsedMethod>,
+    /// Constant pool; index 0 is unused.
+    pub cp: Vec<CpEntry>,
+    /// Minor/major classfile version.
+    pub version: (u16, u16),
+    /// Class access flags.
+    pub access: u16,
+}
+
+impl ParsedClass {
+    /// The `Utf8` constant at `index`, if any.
+    pub fn utf8(&self, index: u16) -> Option<&str> {
+        match self.cp.get(usize::from(index)) {
+            Some(CpEntry::Utf8(text)) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Internal class name for a `Class` constant index.
+    pub fn class_name(&self, index: u16) -> Option<String> {
+        match self.cp.get(usize::from(index)) {
+            Some(CpEntry::Class(name_idx)) => self.utf8(*name_idx).map(ToOwned::to_owned),
+            _ => None,
+        }
+    }
+
+    /// `(name, descriptor)` for a `NameAndType` constant.
+    pub fn name_and_type(&self, index: u16) -> Option<(String, String)> {
+        match self.cp.get(usize::from(index)) {
+            Some(CpEntry::NameAndType { name, descriptor }) => Some((
+                self.utf8(*name)?.to_owned(),
+                self.utf8(*descriptor)?.to_owned(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// `(owner, name, descriptor)` for a member reference constant.
+    pub fn member_ref(&self, index: u16) -> Option<(String, String, String)> {
+        let (class_idx, nat_idx) = match self.cp.get(usize::from(index)) {
+            Some(CpEntry::Fieldref { class, name_and_type })
+            | Some(CpEntry::Methodref { class, name_and_type })
+            | Some(CpEntry::InterfaceMethodref { class, name_and_type }) => (*class, *name_and_type),
+            _ => return None,
+        };
+        let owner = self.class_name(class_idx)?;
+        let (name, descriptor) = self.name_and_type(nat_idx)?;
+        Some((owner, name, descriptor))
+    }
+
+    /// Looks up a method by exact name.
+    pub fn method(&self, name: &str) -> Option<&ParsedMethod> {
+        self.methods.iter().find(|m| m.name == name)
+    }
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize, what: &str) -> Result<&'a [u8], ClassError> {
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + n)
+            .ok_or_else(|| ClassError::Truncated(what.into()))?;
+        self.pos += n;
+        Ok(slice)
+    }
+
+    fn u8(&mut self, what: &str) -> Result<u8, ClassError> {
+        Ok(self.take(1, what)?[0])
+    }
+
+    fn u16(&mut self, what: &str) -> Result<u16, ClassError> {
+        let b = self.take(2, what)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn u32(&mut self, what: &str) -> Result<u32, ClassError> {
+        let b = self.take(4, what)?;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u64(&mut self, what: &str) -> Result<u64, ClassError> {
+        let b = self.take(8, what)?;
+        Ok(u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+}
+
+/// Decodes JVM modified UTF-8 without panicking on malformed input.
+fn decode_modified_utf8(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            out.push(char::from(b));
+            i += 1;
+        } else if b & 0xe0 == 0xc0 && i + 1 < bytes.len() {
+            let cp = (u32::from(b & 0x1f) << 6) | u32::from(bytes[i + 1] & 0x3f);
+            out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+            i += 2;
+        } else if b & 0xf0 == 0xe0 && i + 2 < bytes.len() {
+            let cp = (u32::from(b & 0x0f) << 12)
+                | (u32::from(bytes[i + 1] & 0x3f) << 6)
+                | u32::from(bytes[i + 2] & 0x3f);
+            // Surrogate pair halves (supplementary characters).
+            if (0xd800..0xdc00).contains(&cp)
+                && i + 5 < bytes.len()
+                && bytes[i + 3] & 0xf0 == 0xe0
+            {
+                let low = (u32::from(bytes[i + 3] & 0x0f) << 12)
+                    | (u32::from(bytes[i + 4] & 0x3f) << 6)
+                    | u32::from(bytes[i + 5] & 0x3f);
+                if (0xdc00..0xe000).contains(&low) {
+                    let combined = 0x1_0000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+                    out.push(char::from_u32(combined).unwrap_or('\u{fffd}'));
+                    i += 6;
+                    continue;
+                }
+            }
+            out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+            i += 3;
+        } else {
+            out.push('\u{fffd}');
+            i += 1;
+        }
+    }
+    out
+}
+
+fn skip_attributes(reader: &mut Reader<'_>) -> Result<(), ClassError> {
+    let count = reader.u16("attribute count")?;
+    for _ in 0..count {
+        reader.u16("attribute name index")?;
+        let len = reader.u32("attribute length")? as usize;
+        reader.take(len, "attribute body")?;
+    }
+    Ok(())
+}
+
+fn parse_code_attribute(body: &[u8]) -> Result<ParsedCode, ClassError> {
+    let mut reader = Reader { bytes: body, pos: 0 };
+    let max_stack = reader.u16("Code.max_stack")?;
+    let max_locals = reader.u16("Code.max_locals")?;
+    let code_len = reader.u32("Code.code_length")? as usize;
+    let code = reader.take(code_len, "Code.code")?.to_vec();
+    let exceptions = reader.u16("exception table length")?;
+    reader.take(exceptions as usize * 8, "exception table")?;
+    skip_attributes(&mut reader)?;
+    Ok(ParsedCode { max_stack, max_locals, code })
+}
+
+/// Parses a complete `.class` file with strict bounds checks.
+pub fn parse_class(bytes: &[u8]) -> Result<ParsedClass, ClassError> {
+    let mut reader = Reader { bytes, pos: 0 };
+    let magic = reader.u32("class magic")?;
+    if magic != 0xcafe_babe {
+        return Err(ClassError::BadMagic(magic));
+    }
+    let minor = reader.u16("minor version")?;
+    let major = reader.u16("major version")?;
+    let cp_count = reader.u16("constant_pool_count")? as usize;
+    if cp_count == 0 {
+        return Err(ClassError::Malformed("constant_pool_count is zero".into()));
+    }
+    let mut cp: Vec<CpEntry> = vec![CpEntry::Unusable];
+    while cp.len() < cp_count {
+        let tag = reader.u8("constant pool tag")?;
+        let entry = match tag {
+            1 => {
+                let len = reader.u16("Utf8 length")? as usize;
+                let raw = reader.take(len, "Utf8 bytes")?;
+                CpEntry::Utf8(decode_modified_utf8(raw))
+            }
+            3 => CpEntry::Integer(reader.u32("Integer constant")? as i32),
+            4 => CpEntry::Float(reader.u32("Float constant")?),
+            5 => CpEntry::Long(reader.u64("Long constant")? as i64),
+            6 => CpEntry::Double(reader.u64("Double constant")?),
+            7 => CpEntry::Class(reader.u16("Class name index")?),
+            8 => CpEntry::String(reader.u16("String index")?),
+            9 => {
+                let class = reader.u16("Fieldref.class")?;
+                let name_and_type = reader.u16("Fieldref.name_and_type")?;
+                CpEntry::Fieldref { class, name_and_type }
+            }
+            10 => {
+                let class = reader.u16("Methodref.class")?;
+                let name_and_type = reader.u16("Methodref.name_and_type")?;
+                CpEntry::Methodref { class, name_and_type }
+            }
+            11 => {
+                let class = reader.u16("InterfaceMethodref.class")?;
+                let name_and_type = reader.u16("InterfaceMethodref.name_and_type")?;
+                CpEntry::InterfaceMethodref { class, name_and_type }
+            }
+            12 => {
+                let name = reader.u16("NameAndType.name")?;
+                let descriptor = reader.u16("NameAndType.descriptor")?;
+                CpEntry::NameAndType { name, descriptor }
+            }
+            15 => {
+                let kind = reader.u8("MethodHandle.ref_kind")?;
+                let reference = reader.u16("MethodHandle.reference")?;
+                CpEntry::MethodHandle { kind, reference }
+            }
+            16 => CpEntry::MethodType(reader.u16("MethodType.descriptor")?),
+            17 => {
+                let bootstrap = reader.u16("Dynamic.bootstrap")?;
+                let name_and_type = reader.u16("Dynamic.name_and_type")?;
+                CpEntry::Dynamic { bootstrap, name_and_type }
+            }
+            18 => {
+                let bootstrap = reader.u16("InvokeDynamic.bootstrap")?;
+                let name_and_type = reader.u16("InvokeDynamic.name_and_type")?;
+                CpEntry::InvokeDynamic { bootstrap, name_and_type }
+            }
+            19 => CpEntry::Module(reader.u16("Module index")?),
+            20 => CpEntry::Package(reader.u16("Package index")?),
+            other => {
+                return Err(ClassError::Malformed(format!(
+                    "unknown constant pool tag {other} at index {}",
+                    cp.len()
+                )));
+            }
+        };
+        let two_slots = matches!(entry, CpEntry::Long(_) | CpEntry::Double(_));
+        cp.push(entry);
+        if two_slots {
+            cp.push(CpEntry::Unusable);
+        }
+    }
+    // Temporary class shell so helpers can resolve names mid-parse.
+    let shell = ParsedClass {
+        name: String::new(),
+        super_name: None,
+        interfaces: Vec::new(),
+        fields: Vec::new(),
+        methods: Vec::new(),
+        cp,
+        version: (minor, major),
+        access: 0,
+    };
+    let access = reader.u16("class access flags")?;
+    let this_class = reader.u16("this_class")?;
+    let super_class = reader.u16("super_class")?;
+    let name = shell
+        .class_name(this_class)
+        .ok_or(ClassError::BadIndex(this_class))?;
+    let super_name = if super_class == 0 {
+        None
+    } else {
+        Some(shell.class_name(super_class).ok_or(ClassError::BadIndex(super_class))?)
+    };
+    let interface_count = reader.u16("interfaces_count")?;
+    let mut interfaces = Vec::new();
+    for _ in 0..interface_count {
+        let idx = reader.u16("interface index")?;
+        interfaces.push(shell.class_name(idx).ok_or(ClassError::BadIndex(idx))?);
+    }
+    let field_count = reader.u16("fields_count")?;
+    let mut fields = Vec::new();
+    for _ in 0..field_count {
+        let flags = reader.u16("field access")?;
+        let name_idx = reader.u16("field name index")?;
+        let desc_idx = reader.u16("field descriptor index")?;
+        let field_name = shell.utf8(name_idx).ok_or(ClassError::BadIndex(name_idx))?.to_owned();
+        let descriptor = shell.utf8(desc_idx).ok_or(ClassError::BadIndex(desc_idx))?.to_owned();
+        fields.push(ParsedField { name: field_name, descriptor, access: flags });
+        skip_attributes(&mut reader)?;
+    }
+    let method_count = reader.u16("methods_count")?;
+    let mut methods = Vec::new();
+    for _ in 0..method_count {
+        let flags = reader.u16("method access")?;
+        let name_idx = reader.u16("method name index")?;
+        let desc_idx = reader.u16("method descriptor index")?;
+        let method_name = shell.utf8(name_idx).ok_or(ClassError::BadIndex(name_idx))?.to_owned();
+        let descriptor = shell.utf8(desc_idx).ok_or(ClassError::BadIndex(desc_idx))?.to_owned();
+        let attr_count = reader.u16("method attribute count")?;
+        let mut code = None;
+        for _ in 0..attr_count {
+            let attr_name_idx = reader.u16("method attribute name")?;
+            let attr_len = reader.u32("method attribute length")? as usize;
+            let body = reader.take(attr_len, "method attribute body")?;
+            if shell.utf8(attr_name_idx) == Some("Code") {
+                code = Some(parse_code_attribute(body)?);
+            }
+        }
+        methods.push(ParsedMethod { name: method_name, descriptor, access: flags, code });
+    }
+    skip_attributes(&mut reader)?;
+    Ok(ParsedClass { name, super_name, interfaces, fields, methods, cp: shell.cp, version: (minor, major), access })
+}
+
+// ---------------------------------------------------------- descriptors
+
+struct DescriptorInfo {
+    params: Vec<(IrType, usize)>,
+    param_slots: usize,
+    ret: IrType,
+}
+
+fn parse_field_type(bytes: &[u8], pos: &mut usize) -> Result<(IrType, usize), ClassError> {
+    let b = *bytes
+        .get(*pos)
+        .ok_or_else(|| ClassError::Malformed("truncated descriptor".into()))?;
+    *pos += 1;
+    match b {
+        b'Z' => Ok((IrType::Bool, 1)),
+        b'B' | b'C' | b'S' | b'I' => Ok((IrType::I32, 1)),
+        b'J' => Ok((IrType::I64, 2)),
+        b'F' => Ok((IrType::F64, 1)),
+        b'D' => Ok((IrType::F64, 2)),
+        b'V' => Ok((IrType::Void, 0)),
+        b'L' => {
+            while *pos < bytes.len() && bytes[*pos] != b';' {
+                *pos += 1;
+            }
+            if *pos >= bytes.len() {
+                return Err(ClassError::Malformed("unterminated descriptor type".into()));
+            }
+            *pos += 1;
+            Ok((IrType::Ref, 1))
+        }
+        b'[' => {
+            let (_, _) = parse_field_type(bytes, pos)?;
+            Ok((IrType::Ref, 1))
+        }
+        _ => Err(ClassError::Malformed(format!(
+            "bad descriptor byte {}",
+            char::from(b)
+        ))),
+    }
+}
+
+fn parse_method_descriptor(descriptor: &str) -> Result<DescriptorInfo, ClassError> {
+    let bytes = descriptor.as_bytes();
+    if bytes.first() != Some(&b'(') {
+        return Err(ClassError::Malformed(format!("bad method descriptor {descriptor}")));
+    }
+    let mut pos = 1;
+    let mut params = Vec::new();
+    let mut slots = 0;
+    while bytes.get(pos) != Some(&b')') {
+        if pos >= bytes.len() {
+            return Err(ClassError::Malformed("unterminated descriptor params".into()));
+        }
+        let (ty, n) = parse_field_type(bytes, &mut pos)?;
+        params.push((ty, n));
+        slots += n;
+    }
+    pos += 1;
+    let (ret, _) = parse_field_type(bytes, &mut pos)?;
+    Ok(DescriptorInfo { params, param_slots: slots, ret })
+}
+
+fn type_from_descriptor(descriptor: &str) -> IrType {
+    let mut pos = 0;
+    parse_field_type(descriptor.as_bytes(), &mut pos).map(|(ty, _)| ty).unwrap_or(IrType::Ref)
+}
+
+// -------------------------------------------------------------- lifter
+
+fn instr_len(code: &[u8], pc: usize) -> Result<usize, ClassError> {
+    let op = *code.get(pc).ok_or(ClassError::Truncated("bytecode".into()))?;
+    let need = |n: usize| -> Result<usize, ClassError> {
+        if pc + n <= code.len() {
+            Ok(n)
+        } else {
+            Err(ClassError::Truncated("bytecode instruction".into()))
+        }
+    };
+    match op {
+        0x10 | 0x12 | 0x15..=0x19 | 0x36..=0x3a => need(2),
+        0x11 | 0x13 | 0x14 | 0xa9 | 0xb2..=0xb8 | 0xbb | 0xbd
+        | 0xc0 | 0xc1 | 0x99..=0xa8 => need(3),
+        0x84 => need(3),
+        0xb9 | 0xba | 0xc8 | 0xc9 => need(5),
+        0xc5 => need(4),
+        0xc4 => {
+            // wide
+            let sub = *code.get(pc + 1).ok_or(ClassError::Truncated("wide".into()))?;
+            if sub == 0x84 {
+                need(6)
+            } else {
+                need(4)
+            }
+        }
+        0xaa => {
+            let pad = (4 - ((pc + 1) % 4)) % 4;
+            let base = pc + 1 + pad;
+            let low = i32::from_be_bytes(b4(code, base + 4)?);
+            let high = i32::from_be_bytes(b4(code, base + 8)?);
+            let count = (high - low).saturating_add(1).max(0) as usize;
+            need(base - pc + 12 + count * 4)
+        }
+        0xab => {
+            let pad = (4 - ((pc + 1) % 4)) % 4;
+            let base = pc + 1 + pad;
+            let pairs = i32::from_be_bytes(b4(code, base + 4)?).max(0) as usize;
+            need(base - pc + 8 + pairs * 8)
+        }
+        _ => Ok(1),
+    }
+}
+
+fn b4(code: &[u8], off: usize) -> Result<[u8; 4], ClassError> {
+    let slice = code
+        .get(off..off + 4)
+        .ok_or_else(|| ClassError::Truncated("switch header".into()))?;
+    Ok([slice[0], slice[1], slice[2], slice[3]])
+}
+
+fn be_i16(code: &[u8], off: usize) -> i16 {
+    i16::from_be_bytes([code.get(off).copied().unwrap_or(0), code.get(off + 1).copied().unwrap_or(0)])
+}
+
+fn be_u16(code: &[u8], off: usize) -> u16 {
+    u16::from_be_bytes([code.get(off).copied().unwrap_or(0), code.get(off + 1).copied().unwrap_or(0)])
+}
+
+fn be_i32(code: &[u8], pc: usize) -> Result<i32, ClassError> {
+    Ok(i32::from_be_bytes(b4(code, pc)?))
+}
+
+fn branch_targets(code: &[u8], pc: usize) -> Vec<usize> {
+    let op = code.get(pc).copied().unwrap_or(0);
+    let target_of = |off: i32| pc.wrapping_add(off as usize);
+    match op {
+        0x99..=0xa7 => vec![target_of(i32::from(be_i16(code, pc + 1)))],
+        0xaa => {
+            let pad = (4 - ((pc + 1) % 4)) % 4;
+            let base = pc + 1 + pad;
+            let default = be_i32(code, base).unwrap_or(0);
+            let low = be_i32(code, base + 4).unwrap_or(0);
+            let high = be_i32(code, base + 8).unwrap_or(0);
+            let mut targets = vec![target_of(default)];
+            let mut value = low;
+            while value <= high {
+                if let Ok(case) = be_i32(code, base + 12 + (value - low) as usize * 4) {
+                    targets.push(target_of(case));
+                }
+                value = value.wrapping_add(1);
+                if value == i32::MAX {
+                    break;
+                }
+            }
+            targets
+        }
+        0xab => {
+            let pad = (4 - ((pc + 1) % 4)) % 4;
+            let base = pc + 1 + pad;
+            let default = be_i32(code, base).unwrap_or(0);
+            let pairs = be_i32(code, base + 4).unwrap_or(0).max(0);
+            let mut targets = vec![target_of(default)];
+            for i in 0..pairs {
+                if let Ok(case) = be_i32(code, base + 8 + i as usize * 8 + 4) {
+                    targets.push(target_of(case));
+                }
+            }
+            targets
+        }
+        0xc8 | 0xc9 => match be_i32(code, pc + 1) {
+            Ok(off) => vec![target_of(off)],
+            Err(_) => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+fn is_branch_like(op: u8) -> bool {
+    matches!(op, 0x99..=0xc9) || op == 0xaa || op == 0xab
+}
+
+fn is_terminating_opcode(op: u8) -> bool {
+    is_branch_like(op)
+        || matches!(op, 0xac..=0xb1 | 0xbf) // returns + athrow
+}
+
+struct Lifter<'a> {
+    class: &'a ParsedClass,
+    code: &'a [u8],
+    func: IrFunc,
+    current: u32,
+    terminated: bool,
+    stack: Vec<IrValue>,
+    locals: Vec<Option<IrValue>>,
+    pc_to_block: HashMap<usize, u32>,
+    leaders: HashSet<usize>,
+    ret_ty: IrType,
+}
+
+fn is_collection_owner(owner: &str) -> bool {
+    matches!(
+        owner,
+        "java/util/List"
+            | "java/util/Collection"
+            | "java/util/Set"
+            | "java/util/ArrayList"
+            | "java/util/LinkedList"
+            | "java/util/HashSet"
+            | "java/util/ArrayDeque"
+    ) || owner.contains("List")
+        || owner.contains("Collection")
+}
+
+impl<'a> Lifter<'a> {
+    fn emit_value(&mut self, op: IrOp, ty: IrType) -> IrValue {
+        let result = self.func.alloc_value();
+        self.func.push_inst(self.current, IrInst::new(Some(result), ty, op));
+        result
+    }
+
+    fn emit_no_result(&mut self, op: IrOp, ty: IrType) {
+        self.func.push_inst(self.current, IrInst::new(None, ty, op));
+    }
+
+    fn emit_term(&mut self, op: IrOp) {
+        self.emit_no_result(op, IrType::Void);
+        self.terminated = true;
+    }
+
+    fn push_const_i32(&mut self, value: i32) -> IrValue {
+        self.emit_value(IrOp::ConstI32(value), IrType::I32)
+    }
+
+    fn pop(&mut self, pc: usize) -> Result<IrValue, ClassError> {
+        self.stack.pop().ok_or(ClassError::StackUnderflow(pc))
+    }
+
+    fn pop_binary(&mut self, pc: usize) -> Result<(IrValue, IrValue), ClassError> {
+        let b = self.pop(pc)?;
+        let a = self.pop(pc)?;
+        Ok((a, b))
+    }
+
+    fn ensure_locals(&mut self, slot: usize) {
+        while self.locals.len() <= slot {
+            self.locals.push(None);
+        }
+    }
+
+    fn local_get(&mut self, slot: usize, ty: IrType, _pc: usize) -> IrValue {
+        self.ensure_locals(slot);
+        if let Some(value) = self.locals[slot] {
+            return value;
+        }
+        let value = match ty {
+            IrType::Bool => self.emit_value(IrOp::ConstBool(false), ty),
+            IrType::I64 => self.emit_value(IrOp::ConstI64(0), ty),
+            _ => self.emit_value(IrOp::ConstI32(0), ty),
+        };
+        self.locals[slot] = Some(value);
+        value
+    }
+
+    fn local_set(&mut self, slot: usize, value: IrValue) {
+        self.ensure_locals(slot);
+        self.locals[slot] = Some(value);
+    }
+
+    fn block_for(&self, pc: usize) -> Result<u32, ClassError> {
+        self.pc_to_block.get(&pc).copied().ok_or(ClassError::InvalidTarget(pc))
+    }
+
+    fn switch_to(&mut self, pc: usize) -> Result<(), ClassError> {
+        let target = self.block_for(pc)?;
+        if target == self.current {
+            return Ok(());
+        }
+        if !self.terminated {
+            self.emit_term(IrOp::Jump(target));
+        }
+        self.current = target;
+        self.terminated = false;
+        Ok(())
+    }
+
+    fn const_for(&mut self, ty: IrType) -> IrValue {
+        match ty {
+            IrType::Bool => self.emit_value(IrOp::ConstBool(false), ty),
+            IrType::I64 => self.emit_value(IrOp::ConstI64(0), ty),
+            _ => self.emit_value(IrOp::ConstI32(0), ty),
+        }
+    }
+
+    fn hook(&mut self, name: &str, ty: IrType, arg0: Option<IrValue>, arg1: Option<IrValue>) -> IrValue {
+        self.emit_value(IrOp::CallHost { hook_id: hook_id(name), arg0, arg1 }, ty)
+    }
+
+    fn list_op_for(&mut self, owner: &str, name: &str, receiver: IrValue, arg: Option<IrValue>, _ret: IrType) -> Option<IrValue> {
+        if !is_collection_owner(owner) {
+            return None;
+        }
+        let elem = arg.unwrap_or(receiver);
+        match name {
+            "add" => Some(self.emit_value(IrOp::ListPush { list: receiver, elem }, IrType::Bool)),
+            "contains" => Some(self.emit_value(IrOp::ListContains { list: receiver, elem }, IrType::Bool)),
+            "indexOf" => Some(self.emit_value(IrOp::ListIndexOf { list: receiver, elem }, IrType::I32)),
+            "size" => Some(self.emit_value(IrOp::ListLen(receiver), IrType::I32)),
+            _ => None,
+        }
+    }
+
+    fn execute_branch(&mut self, pc: usize, next_pc: usize, cmp: IrOp) -> Result<(), ClassError> {
+        let target = self.block_for(branch_targets(self.code, pc).into_iter().next().unwrap_or(usize::MAX))?;
+        let fallthrough = self.block_for(next_pc)?;
+        let cond = self.emit_value(cmp, IrType::Bool);
+        self.emit_term(IrOp::BranchIf { cond, then_block: target, else_block: fallthrough });
+        Ok(())
+    }
+
+    fn run(&mut self) -> Result<(), ClassError> {
+        let code = self.code;
+        let mut pc = 0usize;
+        while pc < code.len() {
+            if pc != 0 && self.leaders.contains(&pc) {
+                self.switch_to(pc)?;
+            }
+            let op = code[pc];
+            let len = instr_len(code, pc)?;
+            let next_pc = pc + len;
+            self.step(op, pc, next_pc)?;
+            pc = next_pc;
+        }
+        if !self.terminated {
+            if self.ret_ty == IrType::Void {
+                self.emit_term(IrOp::RetVoid);
+            } else {
+                let zero = self.const_for(self.ret_ty);
+                self.emit_term(IrOp::Ret(zero));
+            }
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, op: u8, pc: usize, next_pc: usize) -> Result<(), ClassError> {
+        let code = self.code;
+        match op {
+            0x02..=0x08 => {
+                let value = self.push_const_i32(i32::from(op) - 3);
+                self.stack.push(value);
+            }
+            0x09 | 0x0a => {
+                let value = self.emit_value(IrOp::ConstI64(i64::from(op - 0x09)), IrType::I64);
+                self.stack.push(value);
+            }
+            0x10 => {
+                let value = self.push_const_i32(i32::from(code[pc + 1] as i8));
+                self.stack.push(value);
+            }
+            0x11 => {
+                let value = self.push_const_i32(i32::from(be_i16(code, pc + 1)));
+                self.stack.push(value);
+            }
+            0x12..=0x14 => {
+                let idx = if op == 0x12 { u16::from(code[pc + 1]) } else { be_u16(code, pc + 1) };
+                let value = match self.class.cp.get(usize::from(idx)) {
+                    Some(CpEntry::Integer(v)) => self.emit_value(IrOp::ConstI32(*v), IrType::I32),
+                    Some(CpEntry::Long(v)) => self.emit_value(IrOp::ConstI64(*v), IrType::I64),
+                    Some(CpEntry::String(_)) => self.hook("const.string", IrType::Ref, None, None),
+                    Some(CpEntry::Float(_)) => self.hook("const.float", IrType::F64, None, None),
+                    _ => self.hook("const.ref", IrType::Ref, None, None),
+                };
+                self.stack.push(value);
+            }
+            0x15..=0x19 => {
+                let slot = usize::from(code[pc + 1]);
+                let ty = match op {
+                    0x15 => IrType::I32,
+                    0x16 => IrType::I64,
+                    0x17 => IrType::F64,
+                    0x18 => IrType::F64,
+                    _ => IrType::Ref,
+                };
+                let value = self.local_get(slot, ty, pc);
+                self.stack.push(value);
+            }
+            0x1a..=0x1d => {
+                let value = self.local_get(usize::from(op - 0x1a), IrType::I32, pc);
+                self.stack.push(value);
+            }
+            0x1e..=0x21 => {
+                let value = self.local_get(usize::from(op - 0x1e), IrType::I64, pc);
+                self.stack.push(value);
+            }
+            0x22..=0x25 => {
+                let value = self.local_get(usize::from(op - 0x22), IrType::F64, pc);
+                self.stack.push(value);
+            }
+            0x26..=0x29 => {
+                let value = self.local_get(usize::from(op - 0x26), IrType::F64, pc);
+                self.stack.push(value);
+            }
+            0x2a..=0x2d => {
+                let value = self.local_get(usize::from(op - 0x2a), IrType::Ref, pc);
+                self.stack.push(value);
+            }
+            0x36..=0x3a => {
+                let slot = usize::from(code[pc + 1]);
+                let value = self.pop(pc)?;
+                self.local_set(slot, value);
+            }
+            0x3b..=0x3e => {
+                let value = self.pop(pc)?;
+                self.local_set(usize::from(op - 0x3b), value);
+            }
+            0x3f..=0x42 => {
+                let value = self.pop(pc)?;
+                self.local_set(usize::from(op - 0x3f), value);
+            }
+            0x43..=0x46 => {
+                let value = self.pop(pc)?;
+                self.local_set(usize::from(op - 0x43), value);
+            }
+            0x47..=0x4a => {
+                let value = self.pop(pc)?;
+                self.local_set(usize::from(op - 0x47), value);
+            }
+            0x4b..=0x4e => {
+                let value = self.pop(pc)?;
+                self.local_set(usize::from(op - 0x4b), value);
+            }
+            0x84 => {
+                let slot = usize::from(code[pc + 1]);
+                let delta = i32::from(code[pc + 2] as i8);
+                self.iinc(slot, delta, pc);
+            }
+            0x57 => {
+                self.pop(pc)?;
+            }
+            0x58 => {
+                // pop2: our values are all single-slot, so pop two entries
+                self.pop(pc)?;
+                if self.stack.len() > 1 {
+                    self.stack.pop();
+                }
+            }
+            0x59 => {
+                let top = *self.stack.last().ok_or(ClassError::StackUnderflow(pc))?;
+                self.stack.push(top);
+            }
+            0x5a => {
+                if self.stack.len() < 2 {
+                    return Err(ClassError::StackUnderflow(pc));
+                }
+                let n = self.stack.len();
+                self.stack.swap(n - 2, n - 1);
+                let top = self.stack[n - 1];
+                self.stack.push(top);
+            }
+            0x5b => {
+                if self.stack.len() < 3 {
+                    return Err(ClassError::StackUnderflow(pc));
+                }
+                let n = self.stack.len();
+                let c = self.stack[n - 1];
+                self.stack.swap(n - 1, n - 3);
+                self.stack.push(c);
+            }
+            0x5c => {
+                if self.stack.len() < 2 {
+                    return Err(ClassError::StackUnderflow(pc));
+                }
+                let n = self.stack.len();
+                let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
+                self.stack.push(a);
+                self.stack.push(b);
+            }
+            0x5d | 0x5e => {
+                // dup2_x1 / dup2_x2 on single-slot values: approximate as dup of top pair.
+                if self.stack.len() < 2 {
+                    return Err(ClassError::StackUnderflow(pc));
+                }
+                let n = self.stack.len();
+                let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
+                self.stack.push(a);
+                self.stack.push(b);
+            }
+            0x5f => {
+                if self.stack.len() < 2 {
+                    return Err(ClassError::StackUnderflow(pc));
+                }
+                let n = self.stack.len();
+                self.stack.swap(n - 2, n - 1);
+            }
+            0x60..=0x63 => self.arith(pc, IrOp::Add, IrType::I32)?,
+            0x64 => self.arith(pc, IrOp::Sub, IrType::I32)?,
+            0x68 => self.arith(pc, IrOp::Mul, IrType::I32)?,
+            0x6c => self.arith(pc, IrOp::Div, IrType::I32)?,
+            0x70 => self.arith(pc, IrOp::Rem, IrType::I32)?,
+            0x65 => self.arith(pc, IrOp::Sub, IrType::I64)?,
+            0x69 => self.arith(pc, IrOp::Mul, IrType::I64)?,
+            0x6d => self.arith(pc, IrOp::Div, IrType::I64)?,
+            0x71 => self.arith(pc, IrOp::Rem, IrType::I64)?,
+            0x74 => {
+                let x = self.pop(pc)?;
+                let zero = self.push_const_i32(0);
+                let value = self.emit_value(IrOp::Sub(zero, x), IrType::I32);
+                self.stack.push(value);
+            }
+            0x00 => {}
+            0x99..=0x9e => {
+                let v = self.pop(pc)?;
+                let zero = self.push_const_i32(0);
+                let cmp = match op {
+                    0x99 => IrOp::Eq(v, zero),
+                    0x9a => IrOp::Ne(v, zero),
+                    0x9b => IrOp::Lt(v, zero),
+                    0x9c => IrOp::Le(v, zero),
+                    0x9d => IrOp::Gt(v, zero),
+                    _ => IrOp::Ge(v, zero),
+                };
+                self.execute_branch(pc, next_pc, cmp)?;
+            }
+            0x9f..=0xa4 => {
+                let (a, b) = self.pop_binary(pc)?;
+                let cmp = match op {
+                    0x9f => IrOp::Eq(a, b),
+                    0xa0 => IrOp::Ne(a, b),
+                    0xa1 => IrOp::Lt(a, b),
+                    0xa2 => IrOp::Ge(a, b),
+                    0xa3 => IrOp::Gt(a, b),
+                    _ => IrOp::Le(a, b),
+                };
+                self.execute_branch(pc, next_pc, cmp)?;
+            }
+            0xa5 | 0xa6 => {
+                let (a, b) = self.pop_binary(pc)?;
+                let cmp = if op == 0xa5 { IrOp::Eq(a, b) } else { IrOp::Ne(a, b) };
+                self.execute_branch(pc, next_pc, cmp)?;
+            }
+            0xa7 | 0xc8 => {
+                let target_pc = branch_targets(code, pc).into_iter().next().unwrap_or(usize::MAX);
+                let target = self.block_for(target_pc)?;
+                self.emit_term(IrOp::Jump(target));
+            }
+            0xc6 | 0xc7 => {
+                let v = self.pop(pc)?;
+                let zero = self.push_const_i32(0);
+                let cmp = if op == 0xc6 { IrOp::Eq(v, zero) } else { IrOp::Ne(v, zero) };
+                self.execute_branch(pc, next_pc, cmp)?;
+            }
+            0xaa | 0xab => {
+                let _popped = self.pop(pc).unwrap_or_else(|_| IrValue::new(0));
+                let zero = self.push_const_i32(0);
+                let target_pc = branch_targets(code, pc).into_iter().next().unwrap_or(usize::MAX);
+                let target = self.block_for(target_pc)?;
+                let fallthrough = self.block_for(next_pc)?;
+                let cond = self.emit_value(IrOp::Eq(zero, zero), IrType::Bool);
+                self.emit_term(IrOp::BranchIf { cond, then_block: target, else_block: fallthrough });
+            }
+            0xc4 => {
+                let sub = code[pc + 1];
+                match sub {
+                    0x15..=0x19 => {
+                        let slot = usize::from(be_u16(code, pc + 2));
+                        let ty = match sub {
+                            0x15 => IrType::I32,
+                            0x16 => IrType::I64,
+                            0x19 => IrType::Ref,
+                            _ => IrType::F64,
+                        };
+                        let value = self.local_get(slot, ty, pc);
+                        self.stack.push(value);
+                    }
+                    0x36..=0x3a => {
+                        let slot = usize::from(be_u16(code, pc + 2));
+                        let value = self.pop(pc)?;
+                        self.local_set(slot, value);
+                    }
+                    0x84 => {
+                        let slot = usize::from(be_u16(code, pc + 2));
+                        let delta = i32::from(be_i16(code, pc + 4));
+                        self.iinc(slot, delta, pc);
+                    }
+                    _ => return Err(ClassError::UnsupportedOpcode(sub, pc)),
+                }
+            }
+            0xac..=0xb0 => {
+                let value = self.pop(pc)?;
+                self.emit_term(IrOp::Ret(value));
+            }
+            0xb1 => {
+                self.emit_term(IrOp::RetVoid);
+            }
+            0xbf => {
+                let value = self.pop(pc)?;
+                self.hook("athrow", IrType::Ref, Some(value), None);
+                self.emit_term(IrOp::RetVoid);
+            }
+            0xbb => {
+                let idx = be_u16(code, pc + 1);
+                let class_name = self.class.class_name(idx).unwrap_or_default();
+                let value = if matches!(class_name.as_str(), "java/util/ArrayList" | "java/util/LinkedList" | "java/util/HashSet") {
+                    self.emit_value(IrOp::ListNew, IrType::Ref)
+                } else {
+                    self.hook(&format!("new:{class_name}"), IrType::Ref, None, None)
+                };
+                self.stack.push(value);
+            }
+            0xb2 => {
+                let idx = be_u16(code, pc + 1);
+                let (owner, name, desc) = self.class.member_ref(idx).ok_or(ClassError::BadIndex(idx))?;
+                let ty = type_from_descriptor(&desc);
+                let value = self.hook(&format!("getstatic:{owner}.{name}"), ty, None, None);
+                self.stack.push(value);
+            }
+            0xb3 => {
+                let idx = be_u16(code, pc + 1);
+                let (owner, name, _) = self.class.member_ref(idx).ok_or(ClassError::BadIndex(idx))?;
+                let value = self.pop(pc)?;
+                self.emit_no_result(
+                    IrOp::CallHost { hook_id: hook_id(&format!("putstatic:{owner}.{name}")), arg0: Some(value), arg1: None },
+                    IrType::Void,
+                );
+            }
+            0xb4 => {
+                let idx = be_u16(code, pc + 1);
+                let (owner, name, desc) = self.class.member_ref(idx).ok_or(ClassError::BadIndex(idx))?;
+                let receiver = self.pop(pc)?;
+                let ty = type_from_descriptor(&desc);
+                let value = self.hook(&format!("getfield:{owner}.{name}"), ty, Some(receiver), None);
+                self.stack.push(value);
+            }
+            0xb5 => {
+                let idx = be_u16(code, pc + 1);
+                let (owner, name, _) = self.class.member_ref(idx).ok_or(ClassError::BadIndex(idx))?;
+                let value = self.pop(pc)?;
+                let receiver = self.pop(pc)?;
+                self.emit_no_result(
+                    IrOp::CallHost { hook_id: hook_id(&format!("putfield:{owner}.{name}")), arg0: Some(receiver), arg1: Some(value) },
+                    IrType::Void,
+                );
+            }
+            0xb6..=0xba => {
+                self.invoke(op, pc)?;
+            }
+            0xbd => {
+                let _idx = be_u16(code, pc + 1);
+                let count = self.pop(pc)?;
+                let value = self.hook("newarray", IrType::Ref, Some(count), None);
+                self.stack.push(value);
+            }
+            0xbc => {
+                let count = self.pop(pc)?;
+                let value = self.hook("newarray", IrType::Ref, Some(count), None);
+                self.stack.push(value);
+            }
+            0xc2 | 0xc3 => {
+                let value = self.pop(pc)?;
+                self.emit_no_result(
+                    IrOp::CallHost { hook_id: hook_id("monitor"), arg0: Some(value), arg1: None },
+                    IrType::Void,
+                );
+            }
+            0xc0 => {
+                // checkcast: value passes through unchanged
+            }
+            0xc1 => {
+                let value = self.pop(pc)?;
+                let result = self.hook("instanceof", IrType::Bool, Some(value), None);
+                self.stack.push(result);
+            }
+            0xbe => {
+                let value = self.pop(pc)?;
+                let result = self.hook("arraylength", IrType::I32, Some(value), None);
+                self.stack.push(result);
+            }
+            // Conversions pass the value through (skeleton IR).
+            0x85..=0x93 => {
+                let value = self.pop(pc)?;
+                let result = self.emit_value(IrOp::CallHost { hook_id: hook_id("convert"), arg0: Some(value), arg1: None }, IrType::I32);
+                self.stack.push(result);
+            }
+            // Bitwise/shift ops on ints/longs -> host hook.
+            0x78..=0x83 => {
+                let (a, b) = self.pop_binary(pc)?;
+                let result = self.hook("bitwise", IrType::I32, Some(a), Some(b));
+                self.stack.push(result);
+            }
+            0xa8 | 0xc9 => {
+                return Err(ClassError::UnsupportedOpcode(op, pc));
+            }
+            0xa9 => {
+                return Err(ClassError::UnsupportedOpcode(op, pc));
+            }
+            _ => {
+                return Err(ClassError::UnsupportedOpcode(op, pc));
+            }
+        }
+        Ok(())
+    }
+
+    fn arith<F>(&mut self, pc: usize, make: F, ty: IrType) -> Result<(), ClassError>
+    where
+        F: FnOnce(IrValue, IrValue) -> IrOp,
+    {
+        let (a, b) = self.pop_binary(pc)?;
+        let value = self.emit_value(make(a, b), ty);
+        self.stack.push(value);
+        Ok(())
+    }
+
+    fn iinc(&mut self, slot: usize, delta: i32, pc: usize) {
+        let old = self.local_get(slot, IrType::I32, pc);
+        let amount = self.push_const_i32(delta);
+        let value = self.emit_value(IrOp::Add(old, amount), IrType::I32);
+        self.local_set(slot, value);
+    }
+
+    fn invoke(&mut self, op: u8, pc: usize) -> Result<(), ClassError> {
+        let code = self.code;
+        let idx = be_u16(code, pc + 1);
+        let (owner, name, descriptor) = if op == 0xba {
+            match self.class.cp.get(usize::from(idx)) {
+                Some(CpEntry::InvokeDynamic { name_and_type, .. }) => {
+                    let (n, d) = self.class.name_and_type(*name_and_type).ok_or(ClassError::BadIndex(idx))?;
+                    (String::new(), n, d)
+                }
+                _ => return Err(ClassError::BadIndex(idx)),
+            }
+        } else {
+            self.class.member_ref(idx).ok_or(ClassError::BadIndex(idx))?
+        };
+        let info = parse_method_descriptor(&descriptor)?;
+        let static_call = op == 0xb8;
+        // Pop arguments (reverse order), then the receiver.
+        let mut args: Vec<IrValue> = Vec::new();
+        for _ in 0..info.params.len() {
+            args.push(self.pop(pc)?);
+        }
+        args.reverse();
+        let receiver = if static_call { None } else { Some(self.pop(pc)?) };
+
+        // Constructor: the `new` value below the dup stays on the stack.
+        if name == "<init>" {
+            return Ok(());
+        }
+        if let Some(recv) = receiver {
+            if name == "isEmpty" && is_collection_owner(&owner) {
+                let len = self.emit_value(IrOp::ListLen(recv), IrType::I32);
+                let zero = self.push_const_i32(0);
+                let empty = self.emit_value(IrOp::Eq(len, zero), IrType::Bool);
+                self.stack.push(empty);
+                return Ok(());
+            }
+            if let Some(value) = self.list_op_for(&owner, &name, recv, args.first().copied(), info.ret) {
+                if info.ret != IrType::Void {
+                    self.stack.push(value);
+                }
+                return Ok(());
+            }
+        }
+        let arg0 = receiver.or_else(|| args.first().copied());
+        let arg1 = if receiver.is_some() {
+            args.first().copied()
+        } else {
+            args.get(1).copied()
+        };
+        if info.ret != IrType::Void {
+            let value = self.hook(&format!("call:{owner}.{name}"), info.ret, arg0, arg1);
+            self.stack.push(value);
+        } else {
+            self.emit_no_result(
+                IrOp::CallHost { hook_id: hook_id(&format!("call:{owner}.{name}")), arg0, arg1 },
+                IrType::Void,
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Lifts one concrete method of a parsed class into verified SSA IR.
+pub fn lift_class_method(class: &ParsedClass, method_name: &str) -> Result<IrFunc, ClassError> {
+    let method = class
+        .method(method_name)
+        .ok_or_else(|| ClassError::MethodNotFound(method_name.to_string()))?;
+    let code_attr = method.code.as_ref().ok_or_else(|| ClassError::NoCode(method_name.to_string()))?;
+    if code_attr.code.is_empty() {
+        return Err(ClassError::Malformed("empty Code attribute".into()));
+    }
+    let info = parse_method_descriptor(&method.descriptor)?;
+    let is_static = method.access & 0x0008 != 0;
+    let code = &code_attr.code;
+
+    // Pre-scan: instruction starts, leaders, branch targets.
+    let mut starts: HashSet<usize> = HashSet::new();
+    let mut leaders: HashSet<usize> = HashSet::from([0usize]);
+    let mut pc = 0usize;
+    while pc < code.len() {
+        starts.insert(pc);
+        let op = code[pc];
+        let len = instr_len(code, pc)?;
+        for target in branch_targets(code, pc) {
+            leaders.insert(target);
+        }
+        if is_terminating_opcode(op) && pc + len < code.len() {
+            leaders.insert(pc + len);
+        }
+        pc += len;
+    }
+    for &target in &leaders {
+        if target != 0 && !starts.contains(&target) {
+            return Err(ClassError::InvalidTarget(target));
+        }
+    }
+    let mut sorted_leaders: Vec<usize> = leaders.into_iter().filter(|&p| starts.contains(&p)).collect();
+    sorted_leaders.sort_unstable();
+    let mut pc_to_block: HashMap<usize, u32> = HashMap::new();
+    for (i, leader) in sorted_leaders.iter().enumerate() {
+        pc_to_block.insert(*leader, i as u32);
+    }
+
+    let mut func = IrFunc::new(method_name, info.ret, crate::ShapeHash::ZERO);
+    for _ in 0..sorted_leaders.len() {
+        func.add_block();
+    }
+
+    let max_locals = usize::from(code_attr.max_locals).max(info.param_slots + usize::from(!is_static)).max(1);
+    let mut lifter = Lifter {
+        class,
+        code,
+        func,
+        current: 0,
+        terminated: false,
+        stack: Vec::new(),
+        locals: vec![None; max_locals],
+        pc_to_block,
+        leaders: sorted_leaders.iter().copied().collect(),
+        ret_ty: info.ret,
+    };
+
+    // Emit Param definitions for `this` + declared parameters.
+    let mut slot = 0usize;
+    let mut param_index = 0u32;
+    if !is_static {
+        let value = lifter.emit_value(IrOp::Param(0), IrType::Ref);
+        lifter.local_set(0, value);
+        slot = 1;
+        param_index = 1;
+    }
+    for (ty, slots) in &info.params {
+        let value = lifter.emit_value(IrOp::Param(param_index), *ty);
+        lifter.local_set(slot, value);
+        let slots = *slots;
+        if slots == 2 {
+            lifter.local_set(slot + 1, value);
+        }
+        slot += slots;
+        param_index += 1;
+    }
+    lifter.run()?;
+    let mut func = lifter.func;
+    func.shape = compute_ir_shape_hash(&func);
+    if func.shape.is_zero() {
+        return Err(ClassError::Malformed("zero shape hash for non-empty function".into()));
+    }
+    verify_func(&func).map_err(|e| ClassError::Verify(e.to_string()))?;
+    Ok(func)
+}
