@@ -2,23 +2,22 @@
 
 Updated: `2026-12-15` | Branch: `t3/continue-unfinished-work` (based on `hyper-v1`) | Vision: `NORTH_STAR.md` | Plan: `docs/PLAN_PHASE0.md`.
 
-## Active Stage: Phase 3 Complete -> Phase 4 Launching (Full Live Mod Execution + Chunk Streaming + Real ATM10 Benchmark)
+## Active Stage: Phase 4 Complete -> Phase 5 Launching (O(1) IndexedVec Fix, Canonical ATM10 ShapeHash, Real Chunk Streaming & Head-to-Head Receipts)
 
 Jon locked the full project vision on `2026-12-15`: **100% pure-Rust, zero-JVM Minecraft server rewritten for mods (10× faster)** with a **Rust MMT compatibility + Server Map auto-optimization layer** accepting **both `.jar` bytecode and `.java` source mods**.
 
-### Completed Phases (16/16 parallel `$0` Ember worktrees, 0 conflicts, 0 stubs)
-- [x] **Phase 0 (Toolshed + 8-Crate Skeleton):** `cargo-sift`, `crate-shovel`, `mod-scoop`, `aot-bucket`, `parity-diff`, `native-check`, `land`, `fixtures/golden/`, 8-crate `crates/*` workspace (`warnings = "deny"`, `stubs=0`).
-- [x] **Phase 1 (Ground-Truth Extractors + Sub-2s Harness):** `src-index` (`27,978` classes / `321,338` methods / `94,782` fields in `3.2s`), `gen-layouts` (`223` packets, `26,684` block states), pure-Rust `.mca` + NBT save auditor (`2,809` Vanilla chunks / `1.58M` tags in `2.0s`, `15,876` ATM10 chunks / `12.66M` tags in `19.6s`, `0` diffs), `1 ms` TCP loopback client, and 10k-step seeded fuzzers (`0.01–0.28s`) with planted-bug self-checks.
-- [x] **Phase 2 (Dual IR + MMT + Cranelift JIT + Runnable Server):** Unified `.class`/`.jar` + `.java` SSA IR (`mchyper-ir`), real 2,149-row ATM10 Server Map + multi-version/loader MMT (`mchyper-mmt`), Cranelift `0.138` native JIT (`200/200` bit-identical, zero JVM), and runnable 1.21.1 pure-Rust server (`716.8 ms` parallel load of `2,809` Vanilla chunks, `45.1 ms` live TCP play + save + reboot + reload E2E).
-- [x] **Phase 3 Wave 3A (`mchyper-jvmrt`):** Pure-Rust C-ABI runtime host hooks (stock linear lists, F1 O(1) indexed lists, world block hooks) — **15.52× speedup** (`66.6 ms -> 4.3 ms` at `N=4,000`) with 2,000-op bit-identical parity.
-- [x] **Phase 3 Wave 3B (`mchyper-mmt`):** Structural F1 IR rewriter (auto-rewrites visited-list loops to O(1) indexed hooks, negative controls untouched) + unified `.jar`/`.class`/`.java` mod bundle loader + DCE fixpoint fix.
-- [x] **Phase 3 Wave 3C (`mchyper-aot`):** Full multi-block Cranelift loop, branch, param & host-call JIT (`compile_with_ctx`) — **21.54× native machine-code speedup** (`41.09 ms -> 1.91 ms` at `N=3,000`, `200 B` native code, zero JVM).
-- [x] **Phase 3 Wave 3D (`mchyper-server`):** Deterministic 20 TPS tick engine (`44 µs` p50 / `73 µs` p95 Linux, `0 µs` p50 / `22 µs` p95 Windows), real `.mca` chunk metadata (`2,809` chunks, `DataVersion=3955`, `24` sections), and `parity-diff.ts` `SAME (10 ticks compared)`.
+### Completed Phases (20/20 parallel `$0` Ember worktrees, 0 conflicts, 0 stubs)
+- [x] **Phase 0–3 (Toolshed, Extractors, Dual IR, MMT, Cranelift JIT, Host ABI, Tick Engine):** 16/16 worktrees landed; 8-crate zero-JVM workspace green on Linux + Windows.
+- [x] **Phase 4 Wave 4A (`mchyper-world`):** Flat SoA paletted chunk decoder & 1.21.1 wire section serializer — decoded all **2,809 real Vanilla 1.21.1 chunks (`67,416` sections, `38,307,611` non-air blocks, bedrock verified at `y=-64`)**.
+- [x] **Phase 4 Wave 4B (`mchyper-proto`):** Real threshold compression framing (`8 KiB -> 171 B`, `2.09%` ratio), `ChunkData` (`0x27`), `SetCenterChunk` (`0x54`), `SynchronizePlayerPosition` (`0x40`), and 4-version wire adapter (`1.7.10` / `1.12.2` / `1.20.1` / `1.21.1`).
+- [x] **Phase 4 Wave 4C (`mchyper-mmt`):** Pure-Rust Mixin weaver (`*.mixins.json`, `@Mixin`/`@Inject`/`@Redirect` conflict fail-closed), unified Forge/NeoForge/Fabric `EventBus`, and **468-jar real ATM10 8.7 zero-JVM audit in 10.18s** (`130,092` classes, `591` mixin configs / `3,267` entries, `683,180` methods lifted to SSA IR, `0` crashes).
+- [x] **Phase 4 Wave 4D (`mchyper-server`):** Full end-to-end live `--mods` pipeline inside `mchyper-server` loading BOTH `.jar` and `.java` mods + `2,149`-row ATM10 Server Map, auto-optimizing F1, Cranelift-compiling to native CPU code (`472 B`), and executing live across server ticks (`1.54×` release / `11.99×` debug before incremental `IndexedVec` fix).
 
-### Next Stage: Phase 4 — Unified Live `--mods` Pipeline, Real Chunk Streaming, Mixin/Event Weaving & Real ATM10 Proof
-- Wire `.jar`/`.java` -> `mchyper-mmt` -> `mchyper-aot` -> `mchyper-jvmrt` directly inside `mchyper-server --mods <dir> --map <map.jsonl>` so mods compile to native Cranelift machine code at server boot and execute live on every tick with zero JVM.
-- Real Minecraft 1.21.1 Chunk Data (`0x27`) wire encoding & streaming from hydrated `.mca` sections (`mchyper-world` -> `mchyper-proto`) so real/headless clients receive actual terrain sections over TCP.
-- Real Mixin (`@Mixin`/`@Inject`/`@Redirect`) & loader event-bus (`@SubscribeEvent` / Fabric callbacks) lowering in `mchyper-ir` + `mchyper-mmt`, plus bulk real ATM10 468-jar structural lifting & F1/F2/F3/F4 corpus coverage audit (`aot-bucket` + release-mode speedup receipts).
+### Phase 5 (Current Wave — Real-World Performance Breakthroughs & Playable Streaming Server)
+- **Wave 5A (`mchyper-jvmrt`):** Fix O(N²) `IndexedVec::push` full-index rebuild to O(1) incremental maintenance + fast integer hash (`>20×–100×` release F1 speedup, 10k-step fuzzer verified).
+- **Wave 5B (`mchyper-ir` + `mchyper-mmt`):** Canonical JVM bytecode `ShapeHash` matching `tools/map/bytecode.ts` & `map/atm10-8.7.jsonl` bit-for-bit, proving `corpus_hits >= 300` across all 468 real ATM10 jars!
+- **Wave 5C (`mchyper-server`):** Wire real `SetCompression` + `SetCenterChunk` + decoded `.mca` `ChunkData` (`0x27`) + `SynchronizePlayerPosition` streaming over live TCP in `HyperServer` (joining client receives real Vanilla 1.21.1 terrain chunks compressed over TCP!).
+- **Wave 5D (Head-to-Head Benchmark Harness):** Pure-Rust vs Stock Vanilla 1.21.1 / ATM10 8.7 benchmark receipt generator (boot time, 2,809-chunk load, 15,876-chunk save audit, 468-jar scan, tick p50/p95, peak RSS, and release F1 speedup).
 
 ### Completed Reference Assets (reused as stock baselines & Server Map data)
 - **Server Map M1–M4 (`map/atm10-8.7.jsonl`):** `2,149` structural rows across `468` ATM10 jars (`7/7` expect cases), `352/714` F1 rows planned (`5/5` Pipez & Functional Storage expect cases), `tools/map/{scan,inspect,exercise,fix,show}.ts`, `ShapeHash` bit-exact across TS & Java (`37/37` fixtures + `54/54` ATM10 methods).
