@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,7 +28,10 @@ use mchyper_proto::packets::{
     ProtocolVersion, SetBlockAction, SetPlayerPosition, StatusRequest, StatusResponse,
 };
 
+use mchyper_jvmrt::host_abi::RuntimeContext;
+
 use crate::layouts_1_21_1;
+use crate::mod_runtime::{ModMethodTickStat, ModRuntime, ModRuntimeError, WorldStoreBridge};
 use crate::tick_engine::{ModTickHook, TickEngine, TickMetrics};
 use crate::world_store::{SaveReceipt, WorldStats, WorldStore, WorldStoreError};
 
@@ -45,6 +48,8 @@ pub enum ServerError {
     Io(String),
     /// The world store failed.
     World(String),
+    /// Loading or attaching native mods failed.
+    Mod(String),
 }
 
 impl fmt::Display for ServerError {
@@ -52,6 +57,7 @@ impl fmt::Display for ServerError {
         match self {
             Self::Io(message) => write!(f, "server I/O error: {message}"),
             Self::World(message) => write!(f, "server world error: {message}"),
+            Self::Mod(message) => write!(f, "server mod error: {message}"),
         }
     }
 }
@@ -70,6 +76,12 @@ impl From<WorldStoreError> for ServerError {
     }
 }
 
+impl From<ModRuntimeError> for ServerError {
+    fn from(err: ModRuntimeError) -> Self {
+        Self::Mod(err.to_string())
+    }
+}
+
 /// Server configuration. `bind_addr` may be `127.0.0.1:0` for an
 /// ephemeral test port.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +96,11 @@ pub struct ServerConfig {
     pub max_players: i32,
     /// View distance in chunks, sent in PlayLogin.
     pub view_distance: i32,
+    /// Live mod path (`.jar`/`.class`/`.java` file or directory);
+    /// `None` runs vanilla-only, preserving existing callers.
+    pub mods_dir: Option<PathBuf>,
+    /// Server Map `map.jsonl` path for F1 corpus binding.
+    pub server_map: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -94,6 +111,8 @@ impl Default for ServerConfig {
             motd: "MC Hyper pure-Rust zero-JVM Minecraft 1.21.1".to_string(),
             max_players: 20,
             view_distance: 10,
+            mods_dir: None,
+            server_map: None,
         }
     }
 }
@@ -166,6 +185,8 @@ pub struct ServerState {
     pub(crate) world: WorldStore,
     /// Deterministic tick engine with registered mod hooks.
     pub(crate) tick_engine: TickEngine,
+    /// Counters recorded by the attached native mod tick hook.
+    pub(crate) mod_tick_stats: Option<Arc<Mutex<Vec<ModMethodTickStat>>>>,
 }
 
 impl ServerState {
@@ -563,6 +584,8 @@ impl HyperServer {
             std::env::temp_dir().join(format!("mchyper-server-{}", std::process::id()))
         });
         let world = WorldStore::open(&world_dir)?;
+        let mods_path = config.mods_dir.clone();
+        let map_path = config.server_map.clone();
         let state = Arc::new(Mutex::new(ServerState {
             tick: TickId::ZERO,
             entities: EntityTable::new(),
@@ -571,6 +594,7 @@ impl HyperServer {
             next_wire_entity_id: FIRST_WIRE_ENTITY_ID,
             world,
             tick_engine: TickEngine::default(),
+            mod_tick_stats: None,
         }));
         let config = Arc::new(config);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -590,13 +614,50 @@ impl HyperServer {
                 std::thread::spawn(move || handle_connection(stream, conn_state, conn_config));
             }
         });
-        Ok(Self {
+        let mut server = Self {
             addr,
             config,
             state,
             shutdown,
             accept_thread: Some(accept_thread),
-        })
+        };
+        if let Some(mods_dir) = mods_path {
+            let runtime = ModRuntime::load_from_path(&mods_dir, map_path.as_deref())?;
+            let summary = *runtime.summary();
+            eprintln!(
+                "mods loaded: mods={} methods={} f1={} native_bytes={} skipped={} map_rows={} map_enabled={}",
+                summary.mods_loaded,
+                summary.methods_compiled,
+                summary.methods_f1_optimized,
+                summary.total_native_bytes,
+                runtime.skipped_methods(),
+                summary.server_map_rows,
+                summary.server_map_enabled,
+            );
+            let tick_method = runtime
+                .methods()
+                .first()
+                .map(|method| method.method_name.clone())
+                .ok_or_else(|| ServerError::Mod("no compilable mod methods".to_string()))?;
+            server
+                .attach_mod_runtime(runtime, &tick_method, 0)
+                .map_err(ServerError::Mod)?;
+        }
+        Ok(server)
+    }
+
+    /// Starts a server with live native mods loaded from `mods_path`
+    /// (with an optional Server Map corpus at `map_path`), ticking the
+    /// first compiled method on every tick step.
+    pub fn start_with_mods(
+        config: ServerConfig,
+        mods_path: &Path,
+        map_path: Option<&Path>,
+    ) -> Result<Self, ServerError> {
+        let mut config = config;
+        config.mods_dir = Some(mods_path.to_path_buf());
+        config.server_map = map_path.map(Path::to_path_buf);
+        Self::start(config)
     }
 
     /// The bound address (ephemeral port resolved when bound to `:0`).
@@ -668,6 +729,99 @@ impl HyperServer {
             .map_err(|_| "state lock poisoned".to_string())?;
         state.tick_engine.register_hook(name, hook);
         Ok(())
+    }
+
+    /// Attaches a live native [`ModRuntime`]: on every tick step, each
+    /// compiled method named `tick_method` (one per mod origin) runs
+    /// against a fresh host `RuntimeContext` bridged to this server's
+    /// [`WorldStore`], and its result/counters are recorded.
+    pub fn attach_mod_runtime(
+        &mut self,
+        runtime: ModRuntime,
+        tick_method: &str,
+        arg0: i32,
+    ) -> Result<(), String> {
+        // `CompiledNativeFn` owns a Cranelift JIT module that is `Send`
+        // but not `Sync`; the tick hook therefore owns the runtime
+        // behind a mutex (native calls never re-enter the runtime).
+        let runtime = Arc::new(Mutex::new(runtime));
+        let stats: Arc<Mutex<Vec<ModMethodTickStat>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| "state lock poisoned".to_string())?;
+            state.mod_tick_stats = Some(Arc::clone(&stats));
+        }
+        let hook_runtime = Arc::clone(&runtime);
+        let hook_stats = Arc::clone(&stats);
+        let hook_method = tick_method.to_string();
+        self.register_tick_hook(
+            format!("mod:{tick_method}"),
+            Box::new(move |tick_ctx| {
+                let tick = tick_ctx.tick.get();
+                let runtime_guard = hook_runtime
+                    .lock()
+                    .map_err(|_| "mod runtime lock poisoned".to_string())?;
+                for method in runtime_guard
+                    .methods()
+                    .iter()
+                    .filter(|method| method.method_name == hook_method)
+                {
+                    let mut runtime_ctx = RuntimeContext::with_world(WorldStoreBridge::new(
+                        tick_ctx.world as *mut WorldStore,
+                        tick,
+                    ));
+                    let result = runtime_guard
+                        .call_method_1_compiled(method, &mut runtime_ctx, arg0)
+                        .map_err(|error| error.to_string())?;
+                    if let Ok(mut entries) = hook_stats.lock() {
+                        let entry = entries.iter_mut().find(|entry| {
+                            entry.mod_id == method.mod_id
+                                && entry.class_name == method.class_name
+                                && entry.method_name == method.method_name
+                        });
+                        match entry {
+                            Some(entry) => {
+                                entry.invocations += 1;
+                                entry.last_result = result;
+                                entry.indexed_contains_calls +=
+                                    runtime_ctx.indexed_contains_calls;
+                                entry.linear_contains_calls +=
+                                    runtime_ctx.linear_contains_calls;
+                            }
+                            None => entries.push(ModMethodTickStat {
+                                mod_id: method.mod_id.clone(),
+                                class_name: method.class_name.clone(),
+                                method_name: method.method_name.clone(),
+                                source_kind: method.source_kind,
+                                invocations: 1,
+                                last_result: result,
+                                indexed_contains_calls: runtime_ctx.indexed_contains_calls,
+                                linear_contains_calls: runtime_ctx.linear_contains_calls,
+                            }),
+                        }
+                    }
+                    tick_ctx.emitted_packets.push(format!(
+                        "mod_tick:{}:{}={result}",
+                        method.mod_id, method.method_name
+                    ));
+                }
+                Ok(())
+            }),
+        )
+    }
+
+    /// Counters recorded by the attached native mod tick hook, in
+    /// first-invocation order (empty when no runtime is attached).
+    pub fn mod_tick_stats(&self) -> Vec<ModMethodTickStat> {
+        let Ok(state) = self.state.lock() else {
+            return Vec::new();
+        };
+        let Some(stats) = &state.mod_tick_stats else {
+            return Vec::new();
+        };
+        stats.lock().map_or_else(|_| Vec::new(), |entries| entries.clone())
     }
 
     /// Steps the deterministic tick engine `n` times (entity velocity
@@ -794,7 +948,11 @@ pub fn serve(config: ServerConfig, max_ticks: Option<u64>) -> Result<(), ServerE
     let mut ticks: u64 = 0;
     loop {
         std::thread::sleep(Duration::from_millis(50));
-        server.tick_once();
+        // Stepping the tick engine (not just the counter) runs any
+        // attached native mod hooks against the live world each tick.
+        if let Err(error) = server.step_ticks(1) {
+            eprintln!("mchyper-server tick failed: {error}");
+        }
         ticks += 1;
         if let Some(limit) = max_ticks
             && ticks >= limit

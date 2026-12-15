@@ -2,15 +2,22 @@
 //!
 //! The binary in `main.rs` is a thin CLI over this library: auto-generated
 //! 1.21.1 protocol/registry tables ([`layouts_1_21_1`]), a real `.mca`
-//! world store ([`world_store`]), and a live TCP protocol server
-//! ([`server`]) built on `mchyper-proto`, `mchyper-core`, and
-//! `mchyper-world`.
+//! world store ([`world_store`]), a live TCP protocol server ([`server`])
+//! built on `mchyper-proto`, `mchyper-core`, and `mchyper-world`, and a
+//! live native mod pipeline ([`mod_runtime`]) lifting `.jar`/`.java` mods
+//! through `mchyper-mmt` to Cranelift machine code from `mchyper-aot`
+//! executed on the `mchyper-jvmrt` host ABI inside the tick engine.
 
 pub mod layouts_1_21_1;
+pub mod mod_runtime;
 pub mod server;
 pub mod tick_engine;
 pub mod world_store;
 
+pub use mod_runtime::{
+    CompiledModMethod, ModBenchResult, ModLoadSummary, ModMethodTickStat, ModRuntime,
+    ModRuntimeError, WorldStoreBridge,
+};
 pub use server::{HyperServer, PlayerSnapshot, ServerConfig, ServerError, ServerSnapshot};
 pub use tick_engine::{
     ModTickHook, TickContext, TickEngine, TickMetrics, TickTraceEntry, TracedEntity,

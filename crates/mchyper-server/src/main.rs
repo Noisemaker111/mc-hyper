@@ -7,13 +7,16 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use mchyper_server::mod_runtime::ModRuntime;
 use mchyper_server::server::{HyperServer, ServerConfig, serve};
 
 const USAGE: &str = "Usage: mchyper-server [--version] [--help]";
 const SERVE_USAGE: &str = concat!(
     "       --serve --bind <addr> [--world <dir>] [--max-ticks <n>]\n",
     "       [--motd <text>] [--max-players <n>] [--view-distance <n>]\n",
-    "       --trace-ticks <n> --trace-out <path.json> [--world <dir>]"
+    "       [--mods <path>] [--map <map.jsonl>]\n",
+    "       --trace-ticks <n> --trace-out <path.json> [--world <dir>]\n",
+    "       --bench-mod <file.java> --method <name> [--n <n>]"
 );
 
 /// Exercises each sibling crate once and reports whether every result
@@ -67,7 +70,7 @@ fn run_serve(args: &[String]) -> ExitCode {
         index += 1;
         match flag {
             "--bind" | "--world" | "--motd" | "--max-ticks" | "--max-players"
-            | "--view-distance" => {
+            | "--view-distance" | "--mods" | "--map" => {
                 let Some(value) = args.get(index) else {
                     return usage_error(&format!("missing value for {flag}"));
                 };
@@ -94,6 +97,8 @@ fn run_serve(args: &[String]) -> ExitCode {
                             return usage_error(&format!("invalid --view-distance value: {error}"));
                         }
                     },
+                    "--mods" => config.mods_dir = Some(PathBuf::from(value)),
+                    "--map" => config.server_map = Some(PathBuf::from(value)),
                     _ => return usage_error(&format!("unknown flag: {flag}")),
                 }
             }
@@ -192,6 +197,72 @@ fn run_trace(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn run_bench_mod(args: &[String]) -> ExitCode {
+    let mut file: Option<PathBuf> = None;
+    let mut method = "walkVisited".to_string();
+    let mut n: i32 = 3000;
+    let mut index = 0usize;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        index += 1;
+        match flag {
+            "--bench-mod" | "--method" | "--n" => {
+                let Some(value) = args.get(index) else {
+                    return usage_error(&format!("missing value for {flag}"));
+                };
+                index += 1;
+                match flag {
+                    "--bench-mod" => file = Some(PathBuf::from(value)),
+                    "--method" => method.clone_from(value),
+                    "--n" => match value.parse::<i32>() {
+                        Ok(parsed) => n = parsed,
+                        Err(error) => {
+                            return usage_error(&format!("invalid --n value: {error}"));
+                        }
+                    },
+                    _ => return usage_error(&format!("unknown flag: {flag}")),
+                }
+            }
+            _ => return usage_error(&format!("unknown flag: {flag}")),
+        }
+    }
+    let Some(file) = file else {
+        return usage_error("--bench-mod <file.java> is required");
+    };
+    let java_src = match std::fs::read_to_string(&file) {
+        Ok(src) => src,
+        Err(error) => {
+            eprintln!("mchyper-server failed: cannot read {}: {error}", file.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    match ModRuntime::run_bench_unoptimized_vs_f1(&java_src, &method, n) {
+        Ok(bench) => {
+            println!(
+                "bench-mod method={method} n={} result={} linear_result={} f1_result={} \
+                 linear_us={} f1_us={} speedup_x={:.2} linear_bytes={} f1_bytes={} \
+                 linear_contains_calls={} indexed_contains_calls={}",
+                bench.n,
+                bench.result,
+                bench.linear_result,
+                bench.f1_result,
+                bench.linear_us,
+                bench.f1_us,
+                bench.speedup_x,
+                bench.linear_bytes,
+                bench.f1_bytes,
+                bench.linear_contains_calls,
+                bench.indexed_contains_calls,
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("mchyper-server bench-mod failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -221,6 +292,7 @@ fn main() -> ExitCode {
         }
         [first, ..] if first == "--serve" => run_serve(&args[1..]),
         [first, ..] if first == "--trace-ticks" => run_trace(&args),
+        [first, ..] if first == "--bench-mod" => run_bench_mod(&args),
         _ => {
             eprintln!("Unknown arguments: {}\n{USAGE}", args.join(" "));
             ExitCode::from(2)
