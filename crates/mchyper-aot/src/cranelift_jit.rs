@@ -2,20 +2,73 @@
 //! Cranelift IR, compiled to host machine code (x86-64 / ARM64) in
 //! process, and executed directly — zero JVM. Fail-closed: anything
 //! outside the proven subset is rejected, never compiled "anyway".
+//!
+//! Lowering is multi-block: one Cranelift block per IR block, one
+//! Cranelift SSA `Variable` per IR value, so loop-carried values get
+//! phi nodes from the Cranelift frontend with no manual phi plumbing.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{AbiParam, InstBuilder, UserFuncName, Value, types};
+use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, UserFuncName, Value, types};
 use cranelift_codegen::settings::{self, Configurable};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module, default_libcall_names};
 use mchyper_ir::{IrFunc, IrOp, IrType, IrValue};
 
 use crate::{CompileResult, CompileUnit, Compiler};
+
+/// Canonical hook id: create a linear list (`Vec`-backed).
+pub const HOOK_LIST_NEW: u32 = 1;
+/// Canonical hook id: append to a linear list.
+pub const HOOK_LIST_PUSH: u32 = 2;
+/// Canonical hook id: linear membership test.
+pub const HOOK_LIST_CONTAINS: u32 = 3;
+/// Canonical hook id: linear index-of search.
+pub const HOOK_LIST_INDEX_OF: u32 = 4;
+/// Canonical hook id: linear list length.
+pub const HOOK_LIST_LEN: u32 = 5;
+/// Canonical hook id: create an F1-indexed list (hash-backed).
+pub const HOOK_INDEXED_LIST_NEW: u32 = 101;
+/// Canonical hook id: append to an F1-indexed list.
+pub const HOOK_INDEXED_LIST_PUSH: u32 = 102;
+/// Canonical hook id: indexed membership test.
+pub const HOOK_INDEXED_LIST_CONTAINS: u32 = 103;
+/// Canonical hook id: indexed index-of search.
+pub const HOOK_INDEXED_LIST_INDEX_OF: u32 = 104;
+/// Canonical hook id: indexed list length.
+pub const HOOK_INDEXED_LIST_LEN: u32 = 105;
+/// Canonical hook id: read a world block.
+pub const HOOK_WORLD_GET_BLOCK: u32 = 201;
+/// Canonical hook id: write a world block.
+pub const HOOK_WORLD_SET_BLOCK: u32 = 202;
+/// Canonical hook id: current tick count.
+pub const HOOK_TICK_COUNT: u32 = 203;
+
+/// Uniform cross-OS C-ABI every registered host hook uses.
+pub type HostHookFn = extern "C" fn(ctx: *mut (), arg0: i32, arg1: i32) -> i32;
+
+thread_local! {
+    /// Hooks registered on this thread by the most recent
+    /// [`CraneliftCompiler::with_host_hooks`] (or cleared by
+    /// [`CraneliftCompiler::new`]). Thread-local because
+    /// `CraneliftCompiler` is a preserved zero-sized public API:
+    /// existing callers construct it as a unit value, so hook state
+    /// cannot live in a field. Compilation snapshots this list.
+    static HOST_HOOKS: RefCell<Vec<(u32, *const u8)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn set_host_hooks(hooks: Vec<(u32, *const u8)>) {
+    HOST_HOOKS.with(|cell| *cell.borrow_mut() = hooks);
+}
+
+fn snapshot_host_hooks() -> Vec<(u32, *const u8)> {
+    HOST_HOOKS.with(|cell| cell.borrow().clone())
+}
 
 /// Why native compilation (or a native call) refused. Fail-closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,17 +122,21 @@ fn module_err<E: fmt::Display>(e: E) -> JitError {
 fn cranelift_type(ty: IrType) -> Result<types::Type, JitError> {
     match ty {
         IrType::I32 => Ok(types::I32),
+        IrType::I64 => Ok(types::I64),
         // Booleans cross the ABI as i8 (0/1); Cranelift's b1 is not an ABI type.
         IrType::Bool => Ok(types::I8),
+        // Reference handles cross the host ABI as opaque i32 ids.
+        IrType::Ref => Ok(types::I32),
         other => Err(JitError::UnsupportedOp(format!("native type {other:?}"))),
     }
 }
 
-fn lookup(
-    env: &HashMap<IrValue, (IrType, Value)>,
-    v: IrValue,
-) -> Result<(IrType, Value), JitError> {
-    env.get(&v).copied().ok_or(JitError::UndefinedValue(v))
+fn ret_type(ty: IrType) -> Result<Option<types::Type>, JitError> {
+    match ty {
+        IrType::Void => Ok(None),
+        IrType::I32 | IrType::I64 | IrType::Bool => Ok(Some(cranelift_type(ty)?)),
+        other => Err(JitError::UnsupportedOp(format!("return type {other:?}"))),
+    }
 }
 
 /// A live, callable native function. Owning the [`JITModule`] keeps the
@@ -93,6 +150,12 @@ pub struct CompiledNativeFn {
     pub ret: IrType,
     /// Emitted native machine-code length in bytes (> 0 on success).
     pub machine_code_bytes: usize,
+    /// Whether the native signature starts with a host `ctx` pointer
+    /// (compiled via `compile_with_ctx`, or inferred for param/host
+    /// functions through `compile_executable`).
+    pub has_ctx: bool,
+    /// Number of `i32` parameters after `ctx` (0 for legacy signatures).
+    pub param_count: usize,
 }
 
 impl fmt::Debug for CompiledNativeFn {
@@ -101,6 +164,8 @@ impl fmt::Debug for CompiledNativeFn {
             .field("code_ptr", &self.code_ptr)
             .field("ret", &self.ret)
             .field("machine_code_bytes", &self.machine_code_bytes)
+            .field("has_ctx", &self.has_ctx)
+            .field("param_count", &self.param_count)
             .finish_non_exhaustive()
     }
 }
@@ -112,8 +177,18 @@ impl CompiledNativeFn {
         &self.module
     }
 
+    fn require_legacy(&self) -> Result<(), JitError> {
+        if self.has_ctx {
+            return Err(JitError::UnsupportedOp(
+                "function takes a ctx/parameter signature; use call_ctx_*".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Calls the native function, which must return `I32`.
     pub fn call_i32(&self) -> Result<i32, JitError> {
+        self.require_legacy()?;
         if self.ret != IrType::I32 {
             return Err(JitError::WrongReturnType {
                 expected: IrType::I32,
@@ -128,6 +203,7 @@ impl CompiledNativeFn {
 
     /// Calls the native function, which must return `Bool` (ABI i8 != 0).
     pub fn call_bool(&self) -> Result<bool, JitError> {
+        self.require_legacy()?;
         if self.ret != IrType::Bool {
             return Err(JitError::WrongReturnType {
                 expected: IrType::Bool,
@@ -138,27 +214,312 @@ impl CompiledNativeFn {
         let f: extern "C" fn() -> i8 = unsafe { std::mem::transmute(self.code_ptr) };
         Ok(f() != 0)
     }
+
+    fn require_ctx(&self, params: usize) -> Result<(), JitError> {
+        if !self.has_ctx || self.param_count != params {
+            return Err(JitError::UnsupportedOp(format!(
+                "function compiled with {} i32 params (ctx={}); call_ctx_{params} does not match",
+                self.param_count, self.has_ctx
+            )));
+        }
+        if self.ret != IrType::I32 {
+            return Err(JitError::WrongReturnType {
+                expected: IrType::I32,
+                actual: self.ret,
+            });
+        }
+        Ok(())
+    }
+
+    /// Calls a `ctx`-signature native function with no `i32` parameters.
+    pub fn call_ctx_0(&self, ctx: *mut ()) -> Result<i32, JitError> {
+        self.require_ctx(0)?;
+        // SAFETY: module alive; signature is extern "C" fn(*mut ()) -> i32.
+        let f: extern "C" fn(*mut ()) -> i32 = unsafe { std::mem::transmute(self.code_ptr) };
+        Ok(f(ctx))
+    }
+
+    /// Calls a `ctx`-signature native function with one `i32` parameter.
+    pub fn call_ctx_1(&self, ctx: *mut (), p0: i32) -> Result<i32, JitError> {
+        self.require_ctx(1)?;
+        // SAFETY: module alive; signature is fn(*mut (), i32) -> i32.
+        let f: extern "C" fn(*mut (), i32) -> i32 = unsafe { std::mem::transmute(self.code_ptr) };
+        Ok(f(ctx, p0))
+    }
+
+    /// Calls a `ctx`-signature native function with two `i32` parameters.
+    pub fn call_ctx_2(&self, ctx: *mut (), p0: i32, p1: i32) -> Result<i32, JitError> {
+        self.require_ctx(2)?;
+        // SAFETY: module alive; signature is fn(*mut (), i32, i32) -> i32.
+        let f: extern "C" fn(*mut (), i32, i32) -> i32 =
+            unsafe { std::mem::transmute(self.code_ptr) };
+        Ok(f(ctx, p0, p1))
+    }
+}
+
+/// How the native signature is chosen for one compilation.
+#[derive(Debug, Clone, Copy)]
+enum SigMode {
+    /// Infer from the function: legacy `()` signature when it takes no
+    /// parameters and calls no host hooks, `ctx` signature otherwise.
+    Inferred,
+    /// Always `extern "C" fn(ctx, p0, ...) -> ret` with this many params.
+    WithCtx(usize),
+}
+
+struct Analysis {
+    /// Declared type of every statically defined SSA value.
+    value_types: HashMap<IrValue, IrType>,
+    /// Highest `Param(idx)` seen, if any.
+    max_param: Option<usize>,
+    /// Whether any list/host op occurs.
+    uses_host: bool,
+    /// Hook ids required, in first-use order.
+    needed_hooks: Vec<u32>,
+}
+
+fn hook_for_op(op: &IrOp) -> Option<u32> {
+    match op {
+        IrOp::ListNew => Some(HOOK_LIST_NEW),
+        IrOp::ListPush { .. } => Some(HOOK_LIST_PUSH),
+        IrOp::ListContains { .. } => Some(HOOK_LIST_CONTAINS),
+        IrOp::ListIndexOf { .. } => Some(HOOK_LIST_INDEX_OF),
+        IrOp::ListLen(_) => Some(HOOK_LIST_LEN),
+        IrOp::CallHost { hook_id, .. } => Some(*hook_id),
+        _ => None,
+    }
+}
+
+fn operands_of(op: &IrOp) -> [Option<IrValue>; 2] {
+    match op {
+        IrOp::Add(a, b)
+        | IrOp::Sub(a, b)
+        | IrOp::Mul(a, b)
+        | IrOp::Div(a, b)
+        | IrOp::Rem(a, b)
+        | IrOp::Eq(a, b)
+        | IrOp::Ne(a, b)
+        | IrOp::Lt(a, b)
+        | IrOp::Le(a, b)
+        | IrOp::Gt(a, b)
+        | IrOp::Ge(a, b) => [Some(*a), Some(*b)],
+        IrOp::Ret(v) | IrOp::ListLen(v) => [Some(*v), None],
+        IrOp::ListPush { list, elem }
+        | IrOp::ListContains { list, elem }
+        | IrOp::ListIndexOf { list, elem } => [Some(*list), Some(*elem)],
+        IrOp::BranchIf { cond, .. } => [Some(*cond), None],
+        IrOp::CallHost { arg0, arg1, .. } => [*arg0, *arg1],
+        _ => [None, None],
+    }
+}
+
+fn analyze(func: &IrFunc) -> Result<Analysis, JitError> {
+    if func.blocks.is_empty() {
+        return Err(JitError::EmptyFunction(func.name.clone()));
+    }
+    let mut block_ids = std::collections::HashSet::new();
+    for block in &func.blocks {
+        if !block_ids.insert(block.id) {
+            return Err(JitError::TypeMismatch(format!(
+                "duplicate block id {} in `{}`",
+                block.id, func.name
+            )));
+        }
+    }
+    // Return type must be ABI-representable before anything else emits.
+    ret_type(func.ret).map_err(|_| {
+        JitError::UnsupportedOp(format!(
+            "return type {:?} for function `{}`",
+            func.ret, func.name
+        ))
+    })?;
+
+    let mut analysis = Analysis {
+        value_types: HashMap::new(),
+        max_param: None,
+        uses_host: false,
+        needed_hooks: Vec::new(),
+    };
+    let mut saw_ret = false;
+    for block in &func.blocks {
+        if block.insts.is_empty() {
+            return Err(JitError::MissingRet(func.name.clone()));
+        }
+        for (idx, inst) in block.insts.iter().enumerate() {
+            let is_terminator = matches!(
+                inst.op,
+                IrOp::Jump(_) | IrOp::BranchIf { .. } | IrOp::Ret(_) | IrOp::RetVoid
+            );
+            if is_terminator && idx + 1 != block.insts.len() {
+                return Err(JitError::UnsupportedOp(format!(
+                    "instructions after terminator in block {} of `{}`",
+                    block.id, func.name
+                )));
+            }
+            if is_terminator && idx + 1 == block.insts.len() {
+                match inst.op {
+                    IrOp::Ret(_) | IrOp::RetVoid => saw_ret = true,
+                    IrOp::Jump(target) => {
+                        if !block_ids.contains(&target) {
+                            return Err(JitError::UnsupportedOp(format!(
+                                "jump to unknown block {target} in `{}`",
+                                func.name
+                            )));
+                        }
+                    }
+                    IrOp::BranchIf {
+                        then_block,
+                        else_block,
+                        ..
+                    } => {
+                        for target in [then_block, else_block] {
+                            if !block_ids.contains(&target) {
+                                return Err(JitError::UnsupportedOp(format!(
+                                    "branch to unknown block {target} in `{}`",
+                                    func.name
+                                )));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let IrOp::Param(p) = inst.op {
+                let p = usize::try_from(p).unwrap_or(usize::MAX);
+                analysis.max_param = Some(analysis.max_param.map_or(p, |m: usize| m.max(p)));
+            }
+            if let Some(hook) = hook_for_op(&inst.op) {
+                analysis.uses_host = true;
+                if !analysis.needed_hooks.contains(&hook) {
+                    analysis.needed_hooks.push(hook);
+                }
+            }
+            if let Some(result) = inst.result {
+                if matches!(inst.ty, IrType::Void | IrType::F64) {
+                    return Err(JitError::UnsupportedOp(format!(
+                        "value type {:?} in `{}`",
+                        inst.ty, func.name
+                    )));
+                }
+                // The same IrValue may be defined again at a loop back-edge
+                // (loop-carried variable) provided the type agrees: one
+                // Cranelift Variable per IrValue turns redefinitions into
+                // phi nodes. A type-changing redefinition is rejected.
+                if let Some(prev) = analysis.value_types.insert(result, inst.ty)
+                    && prev != inst.ty
+                {
+                    return Err(JitError::TypeMismatch(format!(
+                        "SSA value {} redefined with type {prev:?} then {:?}",
+                        result.get(),
+                        inst.ty
+                    )));
+                }
+            }
+        }
+        // Every block must end in a terminator (checked above per inst);
+        // a final non-terminator means control would fall off the block.
+        let last = block.insts.last().expect("non-empty block checked");
+        if !matches!(
+            last.op,
+            IrOp::Jump(_) | IrOp::BranchIf { .. } | IrOp::Ret(_) | IrOp::RetVoid
+        ) {
+            return Err(JitError::MissingRet(func.name.clone()));
+        }
+    }
+    if !saw_ret {
+        return Err(JitError::MissingRet(func.name.clone()));
+    }
+    // Every operand must be defined somewhere in the function.
+    for block in &func.blocks {
+        for inst in &block.insts {
+            for operand in operands_of(&inst.op).into_iter().flatten() {
+                if !analysis.value_types.contains_key(&operand) {
+                    return Err(JitError::UndefinedValue(operand));
+                }
+            }
+        }
+    }
+    Ok(analysis)
 }
 
 /// Compiles [`IrFunc`]s to real native machine code via Cranelift JIT.
+///
+/// Zero-sized by preserved API design; host hooks are registered
+/// thread-locally by [`CraneliftCompiler::with_host_hooks`] and
+/// snapshotted at compile time on the calling thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CraneliftCompiler;
 
 impl CraneliftCompiler {
+    /// A compiler with no registered host hooks.
+    pub fn new() -> Self {
+        set_host_hooks(Vec::new());
+        Self
+    }
+
+    /// A compiler whose compilations may call the given host hooks.
+    /// Each hook is `extern "C" fn(ctx: *mut (), arg0: i32, arg1: i32) -> i32`
+    /// addressed by its canonical hook id (see the `HOOK_*` constants).
+    /// Replaces any hooks previously registered on this thread.
+    pub fn with_host_hooks(hooks: Vec<(u32, *const u8)>) -> Self {
+        set_host_hooks(hooks);
+        Self
+    }
+
     /// Lowers `func` to Cranelift IR, compiles it to native host code,
     /// and returns the live callable function (zero JVM).
-    #[allow(unreachable_patterns)]
+    ///
+    /// Zero-parameter, zero-host functions keep the legacy
+    /// `extern "C" fn() -> ret` signature ([`CompiledNativeFn::call_i32`] /
+    /// [`CompiledNativeFn::call_bool`]). Functions using `Param` or host
+    /// calls get the `ctx` signature inferred from their largest
+    /// `Param(idx)` and are called via `call_ctx_*`.
     pub fn compile_executable(&self, func: &IrFunc) -> Result<CompiledNativeFn, JitError> {
-        let entry = func
-            .blocks
-            .first()
-            .ok_or_else(|| JitError::EmptyFunction(func.name.clone()))?;
-        let ret_ty = cranelift_type(func.ret).map_err(|_| {
-            JitError::UnsupportedOp(format!(
-                "return type {:?} for function `{}`",
-                func.ret, func.name
-            ))
-        })?;
+        self.compile_impl(func, SigMode::Inferred)
+    }
+
+    /// Compiles `func` with signature
+    /// `extern "C" fn(ctx: *mut (), p0: i32, ...) -> ret` supporting
+    /// `0..=4` `i32` parameters. Call via `call_ctx_*`.
+    pub fn compile_with_ctx(
+        &self,
+        func: &IrFunc,
+        param_count: usize,
+    ) -> Result<CompiledNativeFn, JitError> {
+        if param_count > 4 {
+            return Err(JitError::UnsupportedOp(format!(
+                "param_count {param_count} exceeds supported maximum 4"
+            )));
+        }
+        self.compile_impl(func, SigMode::WithCtx(param_count))
+    }
+
+    fn compile_impl(&self, func: &IrFunc, mode: SigMode) -> Result<CompiledNativeFn, JitError> {
+        let analysis = analyze(func)?;
+        let (has_ctx, param_count) = match mode {
+            SigMode::WithCtx(n) => (true, n),
+            SigMode::Inferred if analysis.max_param.is_some() || analysis.uses_host => {
+                (true, analysis.max_param.map_or(0, |m| m + 1))
+            }
+            SigMode::Inferred => (false, 0),
+        };
+        if let Some(max) = analysis.max_param
+            && max >= param_count
+        {
+            return Err(JitError::UnsupportedOp(format!(
+                "Param({max}) used but signature carries {param_count} params in `{}`",
+                func.name
+            )));
+        }
+        let hooks = snapshot_host_hooks();
+        for hook in &analysis.needed_hooks {
+            if !hooks.iter().any(|(id, _)| id == hook) {
+                return Err(JitError::UnsupportedOp(format!(
+                    "host hook {hook} required by `{}` is not registered",
+                    func.name
+                )));
+            }
+        }
 
         let mut flag_builder = settings::builder();
         flag_builder
@@ -174,116 +535,105 @@ impl CraneliftCompiler {
         let isa = isa_builder
             .finish(settings::Flags::new(flag_builder))
             .map_err(module_err)?;
-        let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
+        let pointer_ty = isa.pointer_type();
+
+        let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
+        for hook in &analysis.needed_hooks {
+            let ptr = hooks
+                .iter()
+                .find(|(id, _)| id == hook)
+                .map(|(_, p)| *p)
+                .expect("needed hook registered above");
+            builder.symbol(format!("mchyper_host_{hook}"), ptr);
+        }
+        let mut module = JITModule::new(builder);
 
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let sym = format!("mchyper_{n}");
         let mut sig = module.make_signature();
-        sig.returns.push(AbiParam::new(ret_ty));
+        if has_ctx {
+            sig.params.push(AbiParam::new(pointer_ty));
+            for _ in 0..param_count {
+                sig.params.push(AbiParam::new(types::I32));
+            }
+        }
+        if let Some(ret_ty) = ret_type(func.ret)? {
+            sig.returns.push(AbiParam::new(ret_ty));
+        }
         let func_id = module
             .declare_function(&sym, Linkage::Local, &sig)
             .map_err(module_err)?;
 
+        // Declare every needed host hook as an import in this module.
+        let mut hook_func_ids: HashMap<u32, cranelift_module::FuncId> = HashMap::new();
+        for hook in &analysis.needed_hooks {
+            let mut hook_sig = module.make_signature();
+            hook_sig.params.push(AbiParam::new(pointer_ty));
+            hook_sig.params.push(AbiParam::new(types::I32));
+            hook_sig.params.push(AbiParam::new(types::I32));
+            hook_sig.returns.push(AbiParam::new(types::I32));
+            let hook_id = module
+                .declare_function(&format!("mchyper_host_{hook}"), Linkage::Import, &hook_sig)
+                .map_err(module_err)?;
+            hook_func_ids.insert(*hook, hook_id);
+        }
+
         let mut ctx = module.make_context();
         ctx.func.signature = sig;
         ctx.func.name = UserFuncName::user(0, func_id.as_u32());
+        let mut hook_refs: HashMap<u32, FuncRef> = HashMap::new();
+        for (hook, module_id) in &hook_func_ids {
+            let fref = module.declare_func_in_func(*module_id, &mut ctx.func);
+            hook_refs.insert(*hook, fref);
+        }
+
         let mut func_ctx = FunctionBuilderContext::new();
-        let mut env: HashMap<IrValue, (IrType, Value)> = HashMap::new();
-        let mut saw_ret = false;
         {
             let mut bcx = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
-            // The lowering subset is straight-line SSA with no parameters;
-            // declare one Cranelift variable per IR value is unnecessary
-            // because values are consumed in definition order via env.
-            let block = bcx.create_block();
-            bcx.switch_to_block(block);
-            for inst in &entry.insts {
-                if saw_ret {
-                    return Err(JitError::UnsupportedOp(format!(
-                        "instructions after Ret in function `{}`",
-                        func.name
-                    )));
-                }
-                match inst.op {
-                    IrOp::ConstBool(b) => {
-                        if inst.ty != IrType::Bool {
-                            return Err(JitError::TypeMismatch(format!(
-                                "ConstBool declared {:?}",
-                                inst.ty
-                            )));
-                        }
-                        let result = inst.result.ok_or(JitError::MissingResult)?;
-                        let v = bcx.ins().iconst(types::I8, i64::from(b));
-                        define(&mut env, result, IrType::Bool, v)?;
-                    }
-                    IrOp::ConstI32(x) => {
-                        if inst.ty != IrType::I32 {
-                            return Err(JitError::TypeMismatch(format!(
-                                "ConstI32 declared {:?}",
-                                inst.ty
-                            )));
-                        }
-                        let result = inst.result.ok_or(JitError::MissingResult)?;
-                        let v = bcx.ins().iconst(types::I32, i64::from(x));
-                        define(&mut env, result, IrType::I32, v)?;
-                    }
-                    IrOp::Add(a, b) | IrOp::Sub(a, b) | IrOp::Mul(a, b) => {
-                        if inst.ty != IrType::I32 {
-                            return Err(JitError::TypeMismatch(format!(
-                                "{:?} declared {:?}",
-                                inst.op, inst.ty
-                            )));
-                        }
-                        let av = as_i32(&env, a)?;
-                        let bv = as_i32(&env, b)?;
-                        let v = match inst.op {
-                            IrOp::Add(..) => bcx.ins().iadd(av, bv),
-                            IrOp::Sub(..) => bcx.ins().isub(av, bv),
-                            _ => bcx.ins().imul(av, bv),
-                        };
-                        let result = inst.result.ok_or(JitError::MissingResult)?;
-                        define(&mut env, result, IrType::I32, v)?;
-                    }
-                    IrOp::Eq(a, b) => {
-                        if inst.ty != IrType::Bool {
-                            return Err(JitError::TypeMismatch(format!(
-                                "Eq declared {:?}",
-                                inst.ty
-                            )));
-                        }
-                        let (ta, av) = lookup(&env, a)?;
-                        let (tb, bv) = lookup(&env, b)?;
-                        if ta != tb || !matches!(ta, IrType::I32 | IrType::Bool) {
-                            return Err(JitError::TypeMismatch(format!(
-                                "Eq operands {ta:?} and {tb:?}"
-                            )));
-                        }
-                        let cond = bcx.ins().icmp(IntCC::Equal, av, bv);
-                        let one = bcx.ins().iconst(types::I8, 1);
-                        let zero = bcx.ins().iconst(types::I8, 0);
-                        let v = bcx.ins().select(cond, one, zero);
-                        let result = inst.result.ok_or(JitError::MissingResult)?;
-                        define(&mut env, result, IrType::Bool, v)?;
-                    }
-                    IrOp::Ret(v) => {
-                        let (ty, value) = lookup(&env, v)?;
-                        if ty != func.ret {
-                            return Err(JitError::TypeMismatch(format!(
-                                "Ret operand {ty:?} != declared return {:?}",
-                                func.ret
-                            )));
-                        }
-                        bcx.ins().return_(&[value]);
-                        saw_ret = true;
-                    }
-                    other => {
-                        return Err(JitError::UnsupportedOp(format!("{other:?}")));
-                    }
+            // One Cranelift block per IR block, up front.
+            let mut blocks: HashMap<u32, Block> = HashMap::new();
+            let mut ordered_blocks: Vec<Block> = Vec::with_capacity(func.blocks.len());
+            for block in &func.blocks {
+                let cb = bcx.create_block();
+                blocks.insert(block.id, cb);
+                ordered_blocks.push(cb);
+            }
+            // One Cranelift SSA variable per IR value: loop-carried and
+            // cross-block values become phi nodes automatically.
+            let mut vars: HashMap<IrValue, Variable> = HashMap::new();
+            for (value, ty) in &analysis.value_types {
+                let var = bcx.declare_var(cranelift_type(*ty)?);
+                vars.insert(*value, var);
+            }
+            // Function parameters are the entry block's parameters.
+            let entry_block = ordered_blocks[0];
+            let mut ctx_val: Option<Value> = None;
+            let mut param_vals: Vec<Value> = Vec::new();
+            if has_ctx {
+                ctx_val = Some(bcx.append_block_param(entry_block, pointer_ty));
+                for _ in 0..param_count {
+                    param_vals.push(bcx.append_block_param(entry_block, types::I32));
                 }
             }
-            if !saw_ret {
-                return Err(JitError::MissingRet(func.name.clone()));
+
+            {
+                let mut lowerer = Lowerer {
+                    bcx: &mut bcx,
+                    types: &analysis.value_types,
+                    vars: &vars,
+                    blocks: &blocks,
+                    hook_refs: &hook_refs,
+                    ctx_val,
+                    param_vals: &param_vals,
+                    func_ret: func.ret,
+                };
+                for (block, cblock) in func.blocks.iter().zip(&ordered_blocks) {
+                    lowerer.bcx.switch_to_block(*cblock);
+                    for inst in &block.insts {
+                        lowerer.lower(inst)?;
+                    }
+                }
             }
             bcx.seal_all_blocks();
             bcx.finalize(module.target_config());
@@ -307,33 +657,9 @@ impl CraneliftCompiler {
             code_ptr,
             ret: func.ret,
             machine_code_bytes,
+            has_ctx,
+            param_count,
         })
-    }
-}
-
-fn define(
-    env: &mut HashMap<IrValue, (IrType, Value)>,
-    result: IrValue,
-    ty: IrType,
-    value: Value,
-) -> Result<(), JitError> {
-    if env.contains_key(&result) {
-        return Err(JitError::TypeMismatch(format!(
-            "SSA value {} defined more than once",
-            result.get()
-        )));
-    }
-    env.insert(result, (ty, value));
-    Ok(())
-}
-
-fn as_i32(env: &HashMap<IrValue, (IrType, Value)>, v: IrValue) -> Result<Value, JitError> {
-    match lookup(env, v)? {
-        (IrType::I32, value) => Ok(value),
-        (ty, _) => Err(JitError::TypeMismatch(format!(
-            "expected I32 operand for value {}, found {ty:?}",
-            v.get()
-        ))),
     }
 }
 
@@ -347,5 +673,333 @@ impl Compiler for CraneliftCompiler {
                 reason: e.to_string(),
             },
         }
+    }
+}
+
+struct Lowerer<'a, 'b> {
+    bcx: &'b mut FunctionBuilder<'a>,
+    types: &'b HashMap<IrValue, IrType>,
+    vars: &'b HashMap<IrValue, Variable>,
+    blocks: &'b HashMap<u32, Block>,
+    hook_refs: &'b HashMap<u32, FuncRef>,
+    ctx_val: Option<Value>,
+    param_vals: &'b [Value],
+    func_ret: IrType,
+}
+
+impl Lowerer<'_, '_> {
+    fn operand(&mut self, v: IrValue) -> Result<(IrType, Value), JitError> {
+        let ty = self
+            .types
+            .get(&v)
+            .copied()
+            .ok_or(JitError::UndefinedValue(v))?;
+        let var = self
+            .vars
+            .get(&v)
+            .copied()
+            .ok_or(JitError::UndefinedValue(v))?;
+        Ok((ty, self.bcx.use_var(var)))
+    }
+
+    fn operand_i32(&mut self, v: IrValue) -> Result<Value, JitError> {
+        let (ty, value) = self.operand(v)?;
+        Ok(match ty {
+            IrType::I32 | IrType::Ref => value,
+            IrType::Bool => self.bcx.ins().uextend(types::I32, value),
+            IrType::I64 => self.bcx.ins().ireduce(types::I32, value),
+            other => {
+                return Err(JitError::TypeMismatch(format!(
+                    "expected integer operand for host arg, found {other:?}"
+                )));
+            }
+        })
+    }
+
+    fn define(&mut self, result: Option<IrValue>, value: Value) -> Result<(), JitError> {
+        let result = result.ok_or(JitError::MissingResult)?;
+        let var = self
+            .vars
+            .get(&result)
+            .copied()
+            .ok_or(JitError::UndefinedValue(result))?;
+        self.bcx.def_var(var, value);
+        Ok(())
+    }
+
+    fn require_ty(&self, declared: IrType, expected: IrType, what: &str) -> Result<(), JitError> {
+        if declared != expected {
+            return Err(JitError::TypeMismatch(format!(
+                "{what} declared {declared:?}, expected {expected:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn bool_from_i32(&mut self, value: Value) -> Value {
+        let zero = self.bcx.ins().iconst(types::I32, 0);
+        let cond = self.bcx.ins().icmp(IntCC::NotEqual, value, zero);
+        let one = self.bcx.ins().iconst(types::I8, 1);
+        let zero8 = self.bcx.ins().iconst(types::I8, 0);
+        self.bcx.ins().select(cond, one, zero8)
+    }
+
+    fn cmp_to_bool(&mut self, cc: IntCC, a: Value, b: Value) -> Value {
+        let cond = self.bcx.ins().icmp(cc, a, b);
+        let one = self.bcx.ins().iconst(types::I8, 1);
+        let zero = self.bcx.ins().iconst(types::I8, 0);
+        self.bcx.ins().select(cond, one, zero)
+    }
+
+    fn host_call(&mut self, hook_id: u32, arg0: Value, arg1: Value) -> Result<Value, JitError> {
+        let fref = self.hook_refs.get(&hook_id).copied().ok_or_else(|| {
+            JitError::UnsupportedOp(format!("host hook {hook_id} not registered"))
+        })?;
+        let ctx = self.ctx_val.ok_or_else(|| {
+            JitError::UnsupportedOp("host call in a function without a ctx signature".into())
+        })?;
+        let call = self.bcx.ins().call(fref, &[ctx, arg0, arg1]);
+        Ok(self.bcx.func.dfg.first_result(call))
+    }
+
+    fn block_of(&self, id: u32) -> Result<Block, JitError> {
+        self.blocks
+            .get(&id)
+            .copied()
+            .ok_or_else(|| JitError::UnsupportedOp(format!("unknown block {id}")))
+    }
+
+    /// Guarded signed divide/remainder: divisor 0 yields 0, and the
+    /// `MIN / -1` overflow yields `MIN` (div) or `0` (rem), matching the
+    /// reference interpreter exactly — never a native trap.
+    fn div_rem(&mut self, is_div: bool, ty: IrType, a: Value, b: Value) -> Value {
+        let (zero, one, minus_one, min) = match ty {
+            IrType::I32 => (
+                self.bcx.ins().iconst(types::I32, 0),
+                self.bcx.ins().iconst(types::I32, 1),
+                self.bcx.ins().iconst(types::I32, -1),
+                self.bcx.ins().iconst(types::I32, i64::from(i32::MIN)),
+            ),
+            _ => (
+                self.bcx.ins().iconst(types::I64, 0),
+                self.bcx.ins().iconst(types::I64, 1),
+                self.bcx.ins().iconst(types::I64, -1),
+                self.bcx.ins().iconst(types::I64, i64::MIN),
+            ),
+        };
+        let b_is_zero = self.bcx.ins().icmp(IntCC::Equal, b, zero);
+        let safe_b = self.bcx.ins().select(b_is_zero, one, b);
+        let raw = if is_div {
+            self.bcx.ins().sdiv(a, safe_b)
+        } else {
+            self.bcx.ins().srem(a, safe_b)
+        };
+        let a_is_min = self.bcx.ins().icmp(IntCC::Equal, a, min);
+        let b_is_minus_one = self.bcx.ins().icmp(IntCC::Equal, b, minus_one);
+        // Overflow arm: div -> MIN, rem -> 0. Nested selects give the
+        // AND semantics without b1 logic ops.
+        let overflow_value = if is_div { min } else { zero };
+        let on_overflow = self.bcx.ins().select(b_is_minus_one, overflow_value, raw);
+        let guarded = self.bcx.ins().select(a_is_min, on_overflow, raw);
+        self.bcx.ins().select(b_is_zero, zero, guarded)
+    }
+
+    fn lower(&mut self, inst: &mchyper_ir::IrInst) -> Result<(), JitError> {
+        match inst.op {
+            IrOp::ConstBool(b) => {
+                self.require_ty(inst.ty, IrType::Bool, "ConstBool")?;
+                let v = self.bcx.ins().iconst(types::I8, i64::from(b));
+                self.define(inst.result, v)?;
+            }
+            IrOp::ConstI32(x) => {
+                self.require_ty(inst.ty, IrType::I32, "ConstI32")?;
+                let v = self.bcx.ins().iconst(types::I32, i64::from(x));
+                self.define(inst.result, v)?;
+            }
+            IrOp::ConstI64(x) => {
+                self.require_ty(inst.ty, IrType::I64, "ConstI64")?;
+                let v = self.bcx.ins().iconst(types::I64, x);
+                self.define(inst.result, v)?;
+            }
+            IrOp::Param(idx) => {
+                let idx = usize::try_from(idx).unwrap_or(usize::MAX);
+                let value = self.param_vals.get(idx).copied().ok_or_else(|| {
+                    JitError::UnsupportedOp(format!("Param({idx}) has no signature parameter"))
+                })?;
+                if inst.ty == IrType::Ref {
+                    self.define(inst.result, value)?;
+                } else {
+                    self.require_ty(inst.ty, IrType::I32, "Param")?;
+                    self.define(inst.result, value)?;
+                }
+            }
+            IrOp::Add(a, b) | IrOp::Sub(a, b) | IrOp::Mul(a, b) => {
+                let (ta, av) = self.operand(a)?;
+                let (tb, bv) = self.operand(b)?;
+                if ta != tb || !matches!(ta, IrType::I32 | IrType::I64) {
+                    return Err(JitError::TypeMismatch(format!(
+                        "arithmetic operands {ta:?} and {tb:?}"
+                    )));
+                }
+                self.require_ty(inst.ty, ta, "arithmetic result")?;
+                let v = match inst.op {
+                    IrOp::Add(..) => self.bcx.ins().iadd(av, bv),
+                    IrOp::Sub(..) => self.bcx.ins().isub(av, bv),
+                    _ => self.bcx.ins().imul(av, bv),
+                };
+                self.define(inst.result, v)?;
+            }
+            IrOp::Div(a, b) | IrOp::Rem(a, b) => {
+                let is_div = matches!(inst.op, IrOp::Div(..));
+                let (ta, av) = self.operand(a)?;
+                let (tb, bv) = self.operand(b)?;
+                if ta != tb || !matches!(ta, IrType::I32 | IrType::I64) {
+                    return Err(JitError::TypeMismatch(format!(
+                        "div/rem operands {ta:?} and {tb:?}"
+                    )));
+                }
+                self.require_ty(inst.ty, ta, "div/rem result")?;
+                let v = self.div_rem(is_div, ta, av, bv);
+                self.define(inst.result, v)?;
+            }
+            IrOp::Eq(a, b)
+            | IrOp::Ne(a, b)
+            | IrOp::Lt(a, b)
+            | IrOp::Le(a, b)
+            | IrOp::Gt(a, b)
+            | IrOp::Ge(a, b) => {
+                self.require_ty(inst.ty, IrType::Bool, "comparison result")?;
+                let (ta, av) = self.operand(a)?;
+                let (tb, bv) = self.operand(b)?;
+                if ta != tb || !matches!(ta, IrType::I32 | IrType::I64 | IrType::Bool | IrType::Ref)
+                {
+                    return Err(JitError::TypeMismatch(format!(
+                        "comparison operands {ta:?} and {tb:?}"
+                    )));
+                }
+                let cc = match inst.op {
+                    IrOp::Eq(..) => IntCC::Equal,
+                    IrOp::Ne(..) => IntCC::NotEqual,
+                    IrOp::Lt(..) => IntCC::SignedLessThan,
+                    IrOp::Le(..) => IntCC::SignedLessThanOrEqual,
+                    IrOp::Gt(..) => IntCC::SignedGreaterThan,
+                    _ => IntCC::SignedGreaterThanOrEqual,
+                };
+                let v = self.cmp_to_bool(cc, av, bv);
+                self.define(inst.result, v)?;
+            }
+            IrOp::Jump(target) => {
+                let block = self.block_of(target)?;
+                self.bcx.ins().jump(block, &[]);
+            }
+            IrOp::BranchIf {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                let (ct, cv) = self.operand(cond)?;
+                if ct != IrType::Bool {
+                    return Err(JitError::TypeMismatch(format!(
+                        "BranchIf condition type {ct:?}"
+                    )));
+                }
+                let zero = self.bcx.ins().iconst(types::I8, 0);
+                let cond_b1 = self.bcx.ins().icmp(IntCC::NotEqual, cv, zero);
+                let then_b = self.block_of(then_block)?;
+                let else_b = self.block_of(else_block)?;
+                self.bcx.ins().brif(cond_b1, then_b, &[], else_b, &[]);
+            }
+            IrOp::Ret(v) => {
+                let (ty, value) = self.operand(v)?;
+                if ty != self.func_ret {
+                    return Err(JitError::TypeMismatch(format!(
+                        "Ret operand {ty:?} != declared return {:?}",
+                        self.func_ret
+                    )));
+                }
+                self.bcx.ins().return_(&[value]);
+            }
+            IrOp::RetVoid => {
+                if self.func_ret != IrType::Void {
+                    return Err(JitError::TypeMismatch(format!(
+                        "RetVoid in function returning {:?}",
+                        self.func_ret
+                    )));
+                }
+                self.bcx.ins().return_(&[]);
+            }
+            IrOp::ListNew => {
+                self.require_ty(inst.ty, IrType::Ref, "ListNew")?;
+                let zero = self.bcx.ins().iconst(types::I32, 0);
+                let v = self.host_call(HOOK_LIST_NEW, zero, zero)?;
+                self.define(inst.result, v)?;
+            }
+            IrOp::ListPush { list, elem } => {
+                let list_v = self.operand_i32(list)?;
+                let elem_v = self.operand_i32(elem)?;
+                let v = self.host_call(HOOK_LIST_PUSH, list_v, elem_v)?;
+                if let Some(result) = inst.result {
+                    self.define(Some(result), v)?;
+                }
+            }
+            IrOp::ListContains { list, elem } => {
+                self.require_ty(inst.ty, IrType::Bool, "ListContains")?;
+                let list_v = self.operand_i32(list)?;
+                let elem_v = self.operand_i32(elem)?;
+                let raw = self.host_call(HOOK_LIST_CONTAINS, list_v, elem_v)?;
+                let v = self.bool_from_i32(raw);
+                self.define(inst.result, v)?;
+            }
+            IrOp::ListIndexOf { list, elem } => {
+                self.require_ty(inst.ty, IrType::I32, "ListIndexOf")?;
+                let list_v = self.operand_i32(list)?;
+                let elem_v = self.operand_i32(elem)?;
+                let v = self.host_call(HOOK_LIST_INDEX_OF, list_v, elem_v)?;
+                self.define(inst.result, v)?;
+            }
+            IrOp::ListLen(list) => {
+                self.require_ty(inst.ty, IrType::I32, "ListLen")?;
+                let list_v = self.operand_i32(list)?;
+                let zero = self.bcx.ins().iconst(types::I32, 0);
+                let v = self.host_call(HOOK_LIST_LEN, list_v, zero)?;
+                self.define(inst.result, v)?;
+            }
+            IrOp::CallHost {
+                hook_id,
+                arg0,
+                arg1,
+            } => {
+                let zero = self.bcx.ins().iconst(types::I32, 0);
+                let a0 = match arg0 {
+                    Some(v) => self.operand_i32(v)?,
+                    None => zero,
+                };
+                let a1 = match arg1 {
+                    Some(v) => self.operand_i32(v)?,
+                    None => zero,
+                };
+                let raw = self.host_call(hook_id, a0, a1)?;
+                match inst.ty {
+                    IrType::Bool => {
+                        let v = self.bool_from_i32(raw);
+                        self.define(inst.result, v)?;
+                    }
+                    IrType::I32 | IrType::Ref => {
+                        self.define(inst.result, raw)?;
+                    }
+                    IrType::I64 => {
+                        let v = self.bcx.ins().sextend(types::I64, raw);
+                        self.define(inst.result, v)?;
+                    }
+                    IrType::Void => {}
+                    other => {
+                        return Err(JitError::UnsupportedOp(format!(
+                            "CallHost result type {other:?}"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
