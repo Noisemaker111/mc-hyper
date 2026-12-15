@@ -3,8 +3,10 @@
 //! into a single palette index (`y` major, then `z`, then `x`).
 
 pub mod audit;
+pub mod chunk;
 pub mod mca;
 pub mod nbt;
+pub mod palette;
 
 use mchyper_core::BlockPos;
 
