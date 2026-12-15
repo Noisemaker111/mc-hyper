@@ -2,6 +2,10 @@
 //! and the packing of a block's local coordinates inside a 16x16x16 section
 //! into a single palette index (`y` major, then `z`, then `x`).
 
+pub mod audit;
+pub mod mca;
+pub mod nbt;
+
 use mchyper_core::BlockPos;
 
 /// Blocks along one axis of a section.
