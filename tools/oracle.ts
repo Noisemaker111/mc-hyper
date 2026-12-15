@@ -6,7 +6,7 @@
 //   bun tools/oracle.ts prove --target T   stock vs stock must pass, stock vs injected collision bug must fail; writes results/
 import { parseArgs } from "node:util";
 import { mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, rmSync } from "node:fs";
-import { join, basename } from "node:path";
+import { join, basename, resolve } from "node:path";
 import { TARGETS, type Target } from "./targets.ts";
 import { ROOT, agentJar, asmJar, javaForMc } from "./lib/fetch.ts";
 import { prepareServer, startServer } from "./lib/launch.ts";
@@ -108,8 +108,18 @@ function writeOraclePack(worldDir: string) {
   return fns.spawn.length - SNAPS.length - 1; // summon lines only
 }
 
+/** Resolves a `--agent jar[=opts]` path (and any `map=path` option inside it) to absolute paths because the server runs in its own dir. */
+function resolveAgentArg(value: string): string {
+  const m = value.match(/^(.*?\.jar)(=.*)?$/);
+  if (!m) return resolve(value);
+  const jar = resolve(m[1]);
+  const opts = (m[2] ?? "").replace(/([=,])map=([^,]+)/, (_all, sep, p) => `${sep}map=${resolve(p)}`);
+  return jar + opts;
+}
+
 // ---------------- one oracle run ----------------
 async function runOracle(t: Target, name: string, agent: string | undefined, jvmArgs: string[], noWait: boolean) {
+  const agentArg = agent ? resolveAgentArg(agent) : undefined;
   const prep = await prepareServer(t);
   await run.lease({ wait: !noWait });
   const id = `${new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-")}-${t.id}-${name}`;
@@ -118,7 +128,7 @@ async function runOracle(t: Target, name: string, agent: string | undefined, jvm
   const nEnt = writeOraclePack(join(dir, "world"));
   const s = await startServer(run, {
     id: `oracle-${id}`, t, prep, dir, probeOut: join(dir, "probe.jsonl"), cpus: 4,
-    extraJvm: [...(agent ? [`-javaagent:${agent}`] : []), ...jvmArgs],
+    extraJvm: [...(agentArg ? [`-javaagent:${agentArg}`] : []), ...jvmArgs],
     properties: { "level-type": "minecraft:flat", "generate-structures": false, "spawn-monsters": false, "spawn-animals": false, "spawn-npcs": false, "view-distance": 4, "simulation-distance": 4, "region-file-compression": "deflate" },
   });
   try {
