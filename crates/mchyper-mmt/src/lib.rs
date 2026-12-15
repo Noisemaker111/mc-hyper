@@ -5,8 +5,10 @@
 //! row only matches a byte-identical candidate shape.
 
 pub mod bundle;
+pub mod events;
 pub mod loader;
 pub mod map_jsonl;
+pub mod mixin;
 pub mod optimize;
 
 use mchyper_core::ShapeHash;
