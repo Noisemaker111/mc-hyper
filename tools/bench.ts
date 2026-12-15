@@ -5,6 +5,8 @@
 //   bun tools/bench.ts ab --target T --scenario S --repeat 3 [--a-agent J] [--b-agent J] [--b-jvm-arg X]...  (interleaved A,B,A,B…)
 //   bun tools/bench.ts report [results/<file>.jsonl] [--vs results/<other>.jsonl]
 //   bun tools/bench.ts template --target T --scenario S        (pregenerate the world all runs of that layout copy)
+//   bun tools/bench.ts run --target pack:atm10-8.7 --scenario lived-in [--base pipes=4000,drawers=1700,...]
+//     (a built base with scripted player actions: tools/base/, docs/real-lag.md "Lived-in base"; every size is a knob)
 // Every JVM and bot process is a child of the run (tools/lib/run.ts): a capped systemd scope where the machine has one,
 // a process group elsewhere, stopped by the one stop sequence on success, failure and Ctrl-C. A run that fails still
 // writes its results file, with status and cause in the run line.
@@ -24,6 +26,9 @@ import { RESULTS, machine, type Needs } from "./lib/machine.ts";
 import { parsePackArg, home } from "./lib/pack.ts";
 import { exec } from "./lib/proc.ts";
 import type { Server } from "./lib/server.ts";
+import { planBase, withOverrides, FITS_NOWHERE, type BasePlan } from "./base/plan.ts";
+import { buildBase, checkIds } from "./base/build.ts";
+import { startActions, actionCosts } from "./base/actions.ts";
 
 const RUNS = join(ROOT, ".runs", "runs");
 let run!: Run;
@@ -56,6 +61,7 @@ const { values: a, positionals } = parseArgs({
     "no-wait": { type: "boolean", default: false },
     java: { type: "string" }, // pack targets only: JDK major (default: the pack resolves its own)
     "fresh-channels": { type: "boolean", default: false }, // pack targets only: ignore the cached NeoForge channel set and re-learn it
+    base: { type: "string" }, // lived-in scenarios: size knobs over the scenario's base, e.g. pipes=4000,drawers=1700,everyS=5
   },
 });
 
@@ -107,7 +113,17 @@ async function placeBots(rcon: any, spawnedMsg: any) {
   for (const b of spawnedMsg.bots) if (b.ok) await rcon.cmd(`tp ${b.name} ${b.x.toFixed(2)} ${b.y} ${b.z.toFixed(2)}`);
 }
 
-async function ensureTemplate(t: Target, s: Scenario, prep: Prepared) {
+/** The scenario's lived-in base, planned at its first group's centre; undefined for scenarios without one. */
+const basePlan = (s: Scenario): BasePlan | undefined => s.base ? planBase(s.base, { x: s.groups[0].cx, z: s.groups[0].cz }) : undefined;
+/** Fails before any server starts when the target's jars lack a block or item the base uses (fails closed, by id). */
+function checkBaseIds(t: Target, prep: Prepared, plan?: BasePlan) {
+  if (!plan) return;
+  const modsDir = t.packSrc ? join(t.packSrc, "mods") : prep.mods.length ? dirname(prep.mods[0]) : join(ROOT, ".runs", "no-mods");
+  checkIds(plan, modsDir);
+}
+
+async function ensureTemplate(t: Target, s: Scenario, prep: Prepared): Promise<string> {
+  if (s.base) return ensureBaseTemplate(t, s, prep);
   const key = layoutKey(t, s);
   const dir = templateDir(CACHE, key);
   if (hasTemplate(dir)) return dir;
@@ -131,12 +147,44 @@ async function ensureTemplate(t: Target, s: Scenario, prep: Prepared) {
   } finally {
     await s0.stop();
   }
+  return finishTemplate(dir, prep);
+}
+
+/** Keeps only the template's world (a pack template dir held a whole hard-linked pack copy just to boot once; removing
+ * hard links cannot touch the installed pack's files) and marks it ready. */
+function finishTemplate(dir: string, prep: Prepared) {
   for (const f of ["probe.jsonl", "console.log", "logs", "crash-reports"]) rmSync(join(dir, f), { recursive: true, force: true });
-  // A pack template dir held a whole (hard-linked) pack copy just to boot once; keep only the world. Removing
-  // hard links cannot touch the installed pack's files.
-  if (prep.prepareDir) for (const f of readdirSync(dir)) if (f !== "world") rmSync(join(dir, f), { recursive: true, force: true });
+  if (prep.prepareDir) for (const f of readdirSync(dir)) if (f !== "world" && f !== "base.json") rmSync(join(dir, f), { recursive: true, force: true });
   writeFileSync(join(dir, "READY"), new Date().toISOString());
   return dir;
+}
+
+/** A lived-in base's template: the layout's terrain template (cached on its own, so a base that fails its proof is
+ * rebuilt on a copy instead of regenerating ~1,400 ATM10 chunks), with the base built, force-loaded for good (forced
+ * chunks are saved with the world), run and proven. Keyed by the build's sizes, not the action timing. */
+async function ensureBaseTemplate(t: Target, s: Scenario, prep: Prepared): Promise<string> {
+  const { actions: _, ...build } = s.base!;
+  const key = `${layoutKey(t, s)}-base-${createHash("sha1").update(JSON.stringify(build)).digest("hex").slice(0, 8)}`;
+  const dir = templateDir(CACHE, key);
+  if (hasTemplate(dir)) return dir;
+  const plan = basePlan(s)!;
+  checkBaseIds(t, prep, plan);
+  const terrain = await ensureTemplate(t, { ...s, base: undefined }, prep);
+  log(`building the lived-in base into template ${key} (${JSON.stringify(build)})`);
+  await waitForQuietBox();
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  if (prep.prepareDir) await prep.prepareDir(dir);
+  copyWorld(join(terrain, "world"), join(dir, "world"));
+  const s0 = await startServer(`tmpl-${t.id}-${Date.now().toString(36)}`, t, prep, dir, [], join(dir, "probe.jsonl"));
+  try {
+    const proof = await buildBase(s0, plan, log);
+    await s0.rcon!.cmd("save-all flush");
+    writeFileSync(join(dir, "base.json"), JSON.stringify({ spec: build, proof, at: new Date().toISOString(), git: gitHead() }) + "\n");
+  } finally {
+    await s0.stop();
+  }
+  return finishTemplate(dir, prep);
 }
 
 
@@ -233,7 +281,10 @@ function snapshotAgent(value: string, dir: string) {
 async function runOnce(o: RunOpts) {
   const { t, s, v } = o;
   const prep = await prepareServer(t);
+  const plan = basePlan(s);
+  checkBaseIds(t, prep, plan);
   const tmpl = await ensureTemplate(t, s, prep);
+  const baseBuilt = plan ? JSON.parse(readFileSync(join(tmpl, "base.json"), "utf8")) : null;
   await waitForQuietBox();
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-");
   const id = `${stamp}-${t.id}-${s.id}-${v.name}${o.profile ? "-prof" : ""}`;
@@ -250,10 +301,12 @@ async function runOnce(o: RunOpts) {
   log(`run ${id}: ${s.bots} bots, ${s.entitiesPerGroup * s.groups.length} summoned entities, ${s.warmupS}s warmup + ${s.measureS}s measure`);
   const startedAt = Date.now();
   const result: any = { meta: null, windows: [], summary: null };
-  const baseMeta = { type: "run", id, target: t.id, targetSpec: t.pack ? `pack:${t.pack}` : t.id, mc: t.mc, loader: t.loader, scenario: s.id, variant: v.name, agent: agent ? basename(agent.jar) : null, agentSha256: agent?.sha256 ?? null, jvmArgs: v.jvmArgs, tag: o.tag, group: o.group ?? null, rep: o.rep ?? null, profiled: o.profile, startedAt: new Date(startedAt).toISOString() };
+  const baseMeta = { type: "run", id, target: t.id, targetSpec: t.pack ? `pack:${t.pack}` : t.id, mc: t.mc, loader: t.loader, scenario: s.id, ...(s.base ? { base: s.base, baseBuilt } : {}), variant: v.name, agent: agent ? basename(agent.jar) : null, agentSha256: agent?.sha256 ?? null, jvmArgs: v.jvmArgs, tag: o.tag, group: o.group ?? null, rep: o.rep ?? null, profiled: o.profile, startedAt: new Date(startedAt).toISOString() };
   let server: Server | undefined;
   let swarm: ReturnType<typeof swarmWithStdin> | null = null;
   let captureFrom = "";
+  let click: ((x: number, y: number, z: number, face: number) => void) | undefined;
+  let actions: ReturnType<typeof startActions> | null = null;
   try {
   server = await startServer(id, t, prep, dir, extra, probeOut);
   const bootMs = Date.now() - startedAt;
@@ -267,6 +320,15 @@ async function runOnce(o: RunOpts) {
       if (spawnedOk < s.bots) log(`only ${spawnedOk}/${s.bots} bots joined: ${msg.bots.filter((b: any) => !b.ok).slice(0, 3).map((b: any) => b.reason).join(" | ")}`);
       if (spawnedOk === 0) throw new Error("no bot could join");
       await placeBots(rcon, msg);
+      // the base's player: the first bot leaves its circle, stands at the storage controller's face holding an item that
+      // fits in no drawer, and right-clicks it when its turn comes
+      const clicker = msg.bots.find((b: any) => b.ok)?.name;
+      if (plan && plan.spec.drawers > 0 && clicker) {
+        const sw = swarm!, c = plan.geo.clickerAt;
+        sw.child.write([`park ${clicker}`]);
+        log(`  ${clicker} -> controller: ${(await rcon.cmd(`tp ${clicker} ${c.x} ${c.y} ${c.z}`)).trim()}; ${(await rcon.cmd(`give ${clicker} ${FITS_NOWHERE} 64`)).trim()}`);
+        click = (x, y, z, face) => sw.child.write([`click ${clicker} ${x} ${y} ${z} ${face}`]);
+      }
     }
     for (const [k, v] of Object.entries(s.gamerules ?? {})) await rcon.cmd(`gamerule ${k} ${v}`);
     if (s.entitiesPerGroup > 0 || s.farm) {
@@ -297,6 +359,7 @@ async function runOnce(o: RunOpts) {
       profFile = join(dir, "profile.collapsed");
       prof = exec([ap.bin, "-e", "itimer", "-i", "1ms", "-d", String(measureS), "--sig", "-t", "-o", "collapsed", "-f", profFile, String(server.pid)], { allowFail: true });
     }
+    if (plan) actions = startActions({ server, plan, click, log });
     const windows: any[] = [];
     const loads: number[] = [];
     const wS = 10;
@@ -313,6 +376,8 @@ async function runOnce(o: RunOpts) {
     }
     const t1 = Date.now();
     const io1 = threadIo(server.pid);
+    const actionEvents = actions ? await actions.stop() : [];
+    actions = null;
     // The profiler was told to run measureS; it gets one more minute to write its file, then the run goes on without it.
     if (prof) {
       log("measured; collecting the profile");
@@ -337,6 +402,10 @@ async function runOnce(o: RunOpts) {
     };
     const entEnd = Number((await rconEnd("execute if entity @e")).match(/(\d+)/)?.[1] ?? NaN);
     const players = (await rconEnd("list")).match(/There are (\d+)/)?.[1];
+    const baseEnd = plan ? {
+      entities: Number((await rconEnd(`execute if entity @e[tag=${plan.geo.tag}]`)).match(/(\d+)/)?.[1] ?? NaN),
+      items: Number((await rconEnd(`execute if entity @e[type=minecraft:item,tag=${plan.geo.tag}]`)).match(/(\d+)/)?.[1] ?? NaN),
+    } : null;
 
     // ---- summarise ----
     const probeLines = readFileSync(probeOut, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
@@ -398,6 +467,7 @@ async function runOnce(o: RunOpts) {
       box: { load1: summary(loads, 2), otherCpuPct: +(mean(windows.map((w) => w.otherCpuPct)) ?? 0).toFixed(1) },
       serverRssMb: Math.max(...windows.map((w) => w.serverRssMb)),
       entities: { start: entStart, end: entEnd }, players: Number(players ?? NaN),
+      ...(plan ? { base: { end: baseEnd, actions: actionCosts(actionEvents, inWin, plan.spec.actions.windowS) } } : {}),
       bots,
       syscalls,
     };
@@ -415,6 +485,7 @@ async function runOnce(o: RunOpts) {
     log(`wrote ${failFile} (status ${run.stopping ? "interrupted" : "failed"})`);
     throw e;
   } finally {
+    if (actions) await actions.stop().catch(() => {});
     if (swarm) await swarm.stop();
     if (a.strace && server) await detachStrace(server, join(dir, "strace.txt"), log);
     await server?.stop();
@@ -495,6 +566,16 @@ function printRun(file: string, vsFile?: string) {
     ["entities (end)", s.entities.end, q?.entities.end, false], ["box other CPU %", s.box.otherCpuPct, q?.box.otherCpuPct], ["box load1 avg", s.box.load1.avg, q?.box.load1.avg],
   ] as const;
   for (const [l, x, y, lb] of lines) console.log(row(l, x, p ? y : undefined, lb ?? true));
+  const ba = s.base?.actions, qa = q?.base?.actions;
+  if (ba) {
+    console.log(`  lived-in base: ${JSON.stringify(r.meta.base ? Object.fromEntries(Object.entries(r.meta.base).filter(([k]) => k !== "actions")) : {})}; base entities at end ${s.base.end?.entities} (${s.base.end?.items} items)`);
+    console.log(row("MSPT p50 outside actions", ba.quiet.p50, qa?.quiet.p50));
+    console.log(row("MSPT max outside actions", ba.quiet.max, qa?.quiet.max));
+    for (const [k, v] of Object.entries<any>(ba.byKind)) {
+      console.log(row(`${k} worst tick p50 ms`, v.worstMs.p50, qa?.byKind[k]?.worstMs.p50));
+      console.log(row(`${k} worst tick max ms`, v.worstMs.max, qa?.byKind[k]?.worstMs.max) + `  (n=${v.n}, window ${ba.windowS} s)`);
+    }
+  }
   if (r.profile) {
     console.log(`  profile (main thread CPU ms per tick):`);
     for (const st of r.profile.stages.slice(0, 14)) console.log(`    ${st.stage.padEnd(36)} ${String(st.msPerTick).padStart(7)} ms  ${String(st.pct).padStart(5)}%`);
@@ -565,7 +646,9 @@ function needsOf(): Needs {
 
 await main(`bench-${cmd}`, needsOf, async (r) => {
   run = r;
-  const s0 = SCENARIOS[a.scenario!];
+  const sDef = SCENARIOS[a.scenario!];
+  if (a.base && !sDef.base) throw new Error(`--base sizes a lived-in base; scenario ${sDef.id} has none (${Object.values(SCENARIOS).filter((x) => x.base).map((x) => x.id).join(", ")} do)`);
+  const s0: Scenario = sDef.base ? { ...sDef, base: withOverrides(sDef.base, a.base) } : sDef;
   // `report` reads finished runs and needs no target; every other command resolves pack: specs too.
   const t0 = cmd === "report" ? TARGETS[a.target!] : await resolveTarget(a.target!, { java: a.java ? Number(a.java) : undefined });
   const t = a.heap && t0 ? { ...t0, heapMb: Number(a.heap) } : t0;

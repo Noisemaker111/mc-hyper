@@ -100,6 +100,7 @@ emit({
 });
 
 let moving = false, goAt = 0;
+const parked = new Set<string>();
 const stdinLines = (async () => {
   const dec = new TextDecoder();
   let carry = "";
@@ -109,6 +110,15 @@ const stdinLines = (async () => {
     for (const l of lines) {
       if (l.trim() === "go") { moving = true; goAt = performance.now(); log("moving"); }
       if (l.trim() === "stop") { shutdown(); }
+      // scripted players (bench lived-in base): `park <name>` stops a bot's circle so the bench can /tp it to a block;
+      // `click <name> <x> <y> <z> <face>` right-clicks that block face with the main hand
+      const w = l.trim().split(/\s+/);
+      if (w[0] === "park") parked.add(w[1]);
+      if (w[0] === "click") {
+        const b = bots.find((x) => x.o.name === w[1]);
+        const ok = b?.useItemOn(Number(w[2]), Number(w[3]), Number(w[4]), Number(w[5]));
+        emit({ event: "clicked", name: w[1], ok: !!ok });
+      }
     }
   }
   shutdown();
@@ -125,7 +135,7 @@ const mover = setInterval(() => {
   const t = (now - goAt) / 50; // ticks since go
   for (let i = 0; i < bots.length; i++) {
     const b = bots[i];
-    if (!b.spawned || b.closed) continue;
+    if (!b.spawned || b.closed || parked.has(b.o.name)) continue;
     const p = path(i);
     const th = p.theta0 + p.w * t;
     const x = p.g.cx + p.r * Math.cos(th), z = p.g.cz + p.r * Math.sin(th);
