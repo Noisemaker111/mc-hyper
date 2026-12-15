@@ -4,15 +4,18 @@
 //! stays allocation-light and lookups by value return every position —
 //! duplicates included — in insertion order.
 
+pub mod host_abi;
+
 use std::collections::HashMap;
 use std::hash::Hash;
 
 /// A list that preserves insertion order and duplicates, with a lazily
 /// built hash index from value to positions.
 ///
-/// `push` only appends and marks the index dirty; the index is rebuilt
-/// on the first lookup after a batch of pushes. Iteration always sees
-/// strict insertion order, whether or not the index has been built.
+/// `push` appends; if the index is warm it is maintained incrementally
+/// in O(1), otherwise it stays dirty and is rebuilt on the first lookup
+/// after a batch of pushes. Iteration always sees strict insertion
+/// order, whether or not the index has been built.
 #[derive(Debug, Clone, Default)]
 pub struct IndexedVec<T> {
     items: Vec<T>,
@@ -57,11 +60,20 @@ impl<T> IndexedVec<T> {
 }
 
 impl<T: Clone + Eq + Hash> IndexedVec<T> {
-    /// Appends a value. The hash index is marked stale and rebuilt
-    /// lazily on the next lookup — push never pays for indexing.
+    /// Appends a value. When the index is warm the new position is
+    /// indexed incrementally (O(1), so alternating `contains`/`push`
+    /// visited-list loops stay O(1) per step instead of rebuilding the
+    /// whole index after every push); when the index is stale it stays
+    /// dirty and is rebuilt lazily on the next lookup.
     pub fn push(&mut self, value: T) {
+        let position = self.items.len();
         self.items.push(value);
-        self.dirty = true;
+        if !self.dirty {
+            self.index
+                .entry(self.items[position].clone())
+                .or_default()
+                .push(position);
+        }
     }
 
     /// Rebuilds the hash index if pushes happened since it was built.
@@ -213,7 +225,7 @@ mod tests {
     fn index_is_rebuilt_lazily_after_later_pushes() {
         let mut v = words();
         assert_eq!(v.count_of(&"a"), 3); // builds the index
-        v.push("a"); // marks it stale; push itself does no indexing
+        v.push("a"); // warm index is maintained incrementally
         assert_eq!(v.positions_of(&"a"), &[0, 2, 5, 6]);
         assert_eq!(v.count_of(&"a"), 4);
     }
