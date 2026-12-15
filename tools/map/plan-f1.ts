@@ -9,6 +9,7 @@ import type { Row } from "./corpus.ts";
 export type F1ListKind = "ArrayList" | "LinkedList";
 
 export interface F1Alloc {
+  kind: F1ListKind;
   class: string;
   method: string;
   desc: string;
@@ -19,7 +20,7 @@ export interface F1Alloc {
 export interface F1Fix {
   family: "F1-indexed-list";
   kind: F1ListKind;
-  alloc: F1Alloc;
+  allocs: F1Alloc[];
 }
 
 export interface F1PlanResult {
@@ -54,25 +55,31 @@ function ctorSupported(cf: ClassFile, m: MethodInfo, newPc: number, kind: F1List
   return !!init && SUPPORTED_CTORS[kind].has(init.desc);
 }
 
-function makeFix(cf: ClassFile, m: MethodInfo, pc: number): F1Fix | null {
+function makeAlloc(cf: ClassFile, m: MethodInfo, pc: number): F1Alloc | null {
   const kind = kindOfNew(cf, m, pc);
   if (!kind || !m.code) return null;
   if (!ctorSupported(cf, m, pc, kind)) return null;
   return {
-    family: "F1-indexed-list",
     kind,
-    alloc: {
-      class: cf.name,
-      method: m.name,
-      desc: m.desc,
-      pc,
-      shapeHash: shapeHash(cf.cp, m.code.bytes),
-    },
+    class: cf.name,
+    method: m.name,
+    desc: m.desc,
+    pc,
+    shapeHash: shapeHash(cf.cp, m.code.bytes),
   };
 }
 
-function findFieldAlloc(cf: ClassFile, fieldName: string): F1Fix[] {
-  const found: F1Fix[] = [];
+function packFix(allocs: F1Alloc[]): F1Fix | null {
+  if (allocs.length === 0 || allocs.length > 8) return null;
+  return {
+    family: "F1-indexed-list",
+    kind: allocs[0].kind,
+    allocs,
+  };
+}
+
+function findFieldAllocs(cf: ClassFile, fieldName: string): F1Alloc[] {
+  const found: F1Alloc[] = [];
   const seen = new Set<string>();
   for (const m of cf.methods) {
     if (!m.code) continue;
@@ -82,11 +89,10 @@ function findFieldAlloc(cf: ClassFile, fieldName: string): F1Fix[] {
       if (pf.owner !== cf.name || pf.name !== fieldName) continue;
       const nm = pf.value.k.match(/^new@(\d+)$/);
       if (!nm) continue;
-      const pc = Number(nm[1]);
-      const fix = makeFix(cf, m, pc);
-      if (fix) {
-        const key = `${fix.alloc.class}.${fix.alloc.method}${fix.alloc.desc}@${fix.alloc.pc}`;
-        if (!seen.has(key)) { seen.add(key); found.push(fix); }
+      const alloc = makeAlloc(cf, m, Number(nm[1]));
+      if (alloc) {
+        const key = `${alloc.class}.${alloc.method}${alloc.desc}@${alloc.pc}`;
+        if (!seen.has(key)) { seen.add(key); found.push(alloc); }
       }
     }
   }
@@ -131,8 +137,8 @@ export function planF1Row(row: Row, classes: Map<string, ClassFile>): F1PlanResu
   if (on.kind === "local") {
     const nm = on.key.match(/^new@(\d+)$/);
     if (!nm) return { reason: `local receiver ${on.key} is not a direct allocation` };
-    const fix = makeFix(cf, method, Number(nm[1]));
-    return fix ? { fix } : { reason: `local ${on.key} is not a supported ArrayList/LinkedList constructor` };
+    const alloc = makeAlloc(cf, method, Number(nm[1]));
+    return alloc ? { fix: packFix([alloc])! } : { reason: `local ${on.key} is not a supported ArrayList/LinkedList constructor` };
   }
 
   // Case 2: field of `this` (`f(this).name`) or static field (`s:owner.name`)
@@ -146,9 +152,10 @@ export function planF1Row(row: Row, classes: Map<string, ClassFile>): F1PlanResu
     if (!fieldName) return { reason: `unsupported field provenance ${on.key}` };
     const ownerCf = classes.get(owner);
     if (!ownerCf) return { reason: `field owner ${owner} not in jar` };
-    const allocs = findFieldAlloc(ownerCf, fieldName);
-    if (allocs.length === 1) return { fix: allocs[0] };
-    return { reason: allocs.length === 0 ? `no supported ArrayList/LinkedList store to ${owner}.${fieldName}` : `ambiguous (${allocs.length} allocations for ${owner}.${fieldName})` };
+    const allocs = findFieldAllocs(ownerCf, fieldName);
+    const fix = packFix(allocs);
+    if (fix) return { fix };
+    return { reason: allocs.length === 0 ? `no supported ArrayList/LinkedList store to ${owner}.${fieldName}` : `too many allocations (${allocs.length}) for ${owner}.${fieldName}` };
   }
 
   // Case 3: parameter (`p<slot>`) passed by a caller in the same jar
@@ -160,12 +167,11 @@ export function planF1Row(row: Row, classes: Map<string, ClassFile>): F1PlanResu
     const argIdx = isStatic ? paramNum : paramNum - 1;
     if (argIdx < 0) return { reason: `invalid parameter index ${on.key}` };
 
-    const found: F1Fix[] = [];
+    const found: F1Alloc[] = [];
     const seen = new Set<string>();
     for (const callerCf of classes.values()) {
       for (const cm of callerCf.methods) {
         if (!cm.code) continue;
-        // Skip self-recursive calls
         if (callerCf.name === cf.name && cm.name === method.name && cm.desc === method.desc) continue;
         const facts = analyzeMethod(callerCf, cm);
         if (!facts) continue;
@@ -175,25 +181,26 @@ export function planF1Row(row: Row, classes: Map<string, ClassFile>): F1PlanResu
           if (!arg) continue;
           const nm = arg.k.match(/^new@(\d+)$/);
           if (nm) {
-            const fix = makeFix(callerCf, cm, Number(nm[1]));
-            if (fix) {
-              const key = `${fix.alloc.class}.${fix.alloc.method}${fix.alloc.desc}@${fix.alloc.pc}`;
-              if (!seen.has(key)) { seen.add(key); found.push(fix); }
+            const alloc = makeAlloc(callerCf, cm, Number(nm[1]));
+            if (alloc) {
+              const key = `${alloc.class}.${alloc.method}${alloc.desc}@${alloc.pc}`;
+              if (!seen.has(key)) { seen.add(key); found.push(alloc); }
             }
           } else {
             const fm = arg.k.match(/^f\(this\)\.(.+)$/);
             if (fm) {
-              for (const fix of findFieldAlloc(callerCf, fm[1])) {
-                const key = `${fix.alloc.class}.${fix.alloc.method}${fix.alloc.desc}@${fix.alloc.pc}`;
-                if (!seen.has(key)) { seen.add(key); found.push(fix); }
+              for (const alloc of findFieldAllocs(callerCf, fm[1])) {
+                const key = `${alloc.class}.${alloc.method}${alloc.desc}@${alloc.pc}`;
+                if (!seen.has(key)) { seen.add(key); found.push(alloc); }
               }
             }
           }
         }
       }
     }
-    if (found.length === 1) return { fix: found[0] };
-    return { reason: found.length === 0 ? `no same-jar caller passes a supported ArrayList/LinkedList for ${on.key}` : `ambiguous (${found.length} caller allocations for ${on.key})` };
+    const fix = packFix(found);
+    if (fix) return { fix };
+    return { reason: found.length === 0 ? `no same-jar caller passes a supported ArrayList/LinkedList for ${on.key}` : `too many caller allocations (${found.length}) for ${on.key}` };
   }
 
   // Case 4: getter chain (`r(<recv>).<getter>()<retDesc>`) returning a field allocated in the same jar
@@ -204,9 +211,10 @@ export function planF1Row(row: Row, classes: Map<string, ClassFile>): F1PlanResu
     if (!recvOwner) return { reason: `cannot resolve getter receiver ${gm[1]}` };
     const target = findGetterReturnField(classes, recvOwner, gm[2], gm[3]);
     if (!target) return { reason: `getter ${recvOwner}.${gm[2]}() does not return a single field in this jar` };
-    const allocs = findFieldAlloc(target.cf, target.field);
-    if (allocs.length === 1) return { fix: allocs[0] };
-    return { reason: allocs.length === 0 ? `no supported ArrayList/LinkedList store to ${target.cf.name}.${target.field}` : `ambiguous (${allocs.length} allocations for ${target.cf.name}.${target.field})` };
+    const allocs = findFieldAllocs(target.cf, target.field);
+    const fix = packFix(allocs);
+    if (fix) return { fix };
+    return { reason: allocs.length === 0 ? `no supported ArrayList/LinkedList store to ${target.cf.name}.${target.field}` : `too many allocations (${allocs.length}) for ${target.cf.name}.${target.field}` };
   }
 
   return { reason: `unsupported receiver kind ${on.kind}` };

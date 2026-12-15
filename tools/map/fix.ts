@@ -96,7 +96,8 @@ if (plannedRows.length) {
   for (const r of plannedRows.slice(0, topN)) {
     const f = r.fix as any;
     const cost = r.cost ? ` [${r.cost.msPerTick.toFixed(3)} ms/tick]` : "";
-    console.log(`  ${r.jar.modId.padEnd(20)} ${r.where.class.split("/").pop()}.${r.where.method}@${r.where.pc} -> ${f.kind} at ${f.alloc.class.split("/").pop()}.${f.alloc.method}@${f.alloc.pc} (${f.alloc.shapeHash})${cost}`);
+    const sites = (f.allocs as any[]).map((a) => `${a.kind}@${a.class.split("/").pop()}.${a.method}@${a.pc}(${a.shapeHash})`).join(", ");
+    console.log(`  ${r.jar.modId.padEnd(20)} ${r.where.class.split("/").pop()}.${r.where.method}@${r.where.pc} -> ${sites}${cost}`);
   }
 }
 if (skipReasons.size) {

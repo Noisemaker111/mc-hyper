@@ -36,18 +36,19 @@ test("planF1Row resolves local visited-list and held-list field allocations to e
   expect(resWalk.fix).toBeDefined();
   expect(resWalk.fix?.family).toBe("F1-indexed-list");
   expect(resWalk.fix?.kind).toBe("ArrayList");
-  expect(resWalk.fix?.alloc.class).toBe("mod/Network");
-  expect(resWalk.fix?.alloc.method).toBe("walk");
-  expect(resWalk.fix?.alloc.shapeHash).toBe(netWalk.where.shapeHash);
+  expect(resWalk.fix?.allocs.length).toBe(1);
+  expect(resWalk.fix?.allocs[0].class).toBe("mod/Network");
+  expect(resWalk.fix?.allocs[0].method).toBe("walk");
+  expect(resWalk.fix?.allocs[0].shapeHash).toBe(netWalk.where.shapeHash);
 
   const ctrlGet = rows.find((r) => r.finder === "F1" && r.where.class === "mod/ControllerHandler" && r.where.method === "get")!;
   expect(ctrlGet).toBeDefined();
   const resCtrl = planF1Row(ctrlGet, modParsed);
   expect(resCtrl.fix).toBeDefined();
   expect(resCtrl.fix?.kind).toBe("ArrayList");
-  expect(resCtrl.fix?.alloc.class).toBe("mod/ControllerHandler");
-  expect(resCtrl.fix?.alloc.method).toBe("<init>");
-  expect(resCtrl.fix?.alloc.shapeHash).toMatch(/^[0-9a-f]{16}$/);
+  expect(resCtrl.fix?.allocs[0].class).toBe("mod/ControllerHandler");
+  expect(resCtrl.fix?.allocs[0].method).toBe("<init>");
+  expect(resCtrl.fix?.allocs[0].shapeHash).toMatch(/^[0-9a-f]{16}$/);
 });
 
 test("planF1Row rejects rows with mismatched equals-only or hashCode-only element contracts", () => {

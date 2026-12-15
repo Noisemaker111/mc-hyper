@@ -80,28 +80,49 @@ public final class ServerMap {
                 if (fix == null) continue;
                 String family = str(fix.get("family"));
                 if (!"F1-indexed-list".equals(family)) continue;
-                Map<String, Object> alloc = asMap(fix.get("alloc"));
-                if (alloc == null) continue;
+                List<Map<String, Object>> allocList = new ArrayList<Map<String, Object>>();
+                Object rawAllocs = fix.get("allocs");
+                if (rawAllocs instanceof List) {
+                    for (Object item : (List<?>) rawAllocs) {
+                        Map<String, Object> am = asMap(item);
+                        if (am != null) allocList.add(am);
+                    }
+                } else {
+                    Map<String, Object> single = asMap(fix.get("alloc"));
+                    if (single != null) allocList.add(single);
+                }
+                if (allocList.isEmpty()) continue;
                 Map<String, Object> jar = asMap(row.get("jar"));
                 Map<String, Object> where = asMap(row.get("where"));
-                String allocClass = str(alloc.get("class"));
-                String allocMethod = str(alloc.get("method"));
-                String allocDesc = str(alloc.get("desc"));
-                String allocShapeHash = str(alloc.get("shapeHash"));
-                String listKind = str(fix.get("kind"));
-                Number pcNum = (Number) alloc.get("pc");
-                if (allocClass == null || allocMethod == null || allocDesc == null || allocShapeHash == null || listKind == null || pcNum == null) continue;
+                String defaultKind = str(fix.get("kind"));
                 String modId = jar != null && str(jar.get("modId")) != null ? str(jar.get("modId")) : "unknown";
                 String jarSha = jar != null ? str(jar.get("sha256")) : null;
-                String whereMethod = where != null && str(where.get("method")) != null ? str(where.get("method")) : allocMethod;
-                String id = "f1:" + modId + ":" + allocClass + "." + allocMethod + "@" + pcNum.intValue()
-                    + (whereMethod.equals(allocMethod) ? "" : "->" + whereMethod);
-                Entry e = new Entry(id, status, str(row.get("finder")), family, listKind, jarSha, modId,
-                    allocClass, allocMethod, allocDesc, pcNum.intValue(), allocShapeHash);
-                List<Entry> list = byClass.get(allocClass);
-                if (list == null) { list = new ArrayList<Entry>(); byClass.put(allocClass, list); }
-                list.add(e);
-                active++;
+                String whereMethod = where != null && str(where.get("method")) != null ? str(where.get("method")) : "";
+                boolean addedAny = false;
+                for (Map<String, Object> alloc : allocList) {
+                    String allocClass = str(alloc.get("class"));
+                    String allocMethod = str(alloc.get("method"));
+                    String allocDesc = str(alloc.get("desc"));
+                    String allocShapeHash = str(alloc.get("shapeHash"));
+                    String listKind = str(alloc.get("kind")) != null ? str(alloc.get("kind")) : defaultKind;
+                    Number pcNum = (Number) alloc.get("pc");
+                    if (allocClass == null || allocMethod == null || allocDesc == null || allocShapeHash == null || listKind == null || pcNum == null) continue;
+                    String siteKey = allocClass + "." + allocMethod + allocDesc + "@" + pcNum.intValue();
+                    List<Entry> list = byClass.get(allocClass);
+                    if (list == null) { list = new ArrayList<Entry>(); byClass.put(allocClass, list); }
+                    boolean dup = false;
+                    for (Entry ex : list) {
+                        if (siteKey.equals(ex.allocClass + "." + ex.allocMethod + ex.allocDesc + "@" + ex.allocPc)) { dup = true; break; }
+                    }
+                    if (dup) continue;
+                    String id = "f1:" + modId + ":" + allocClass + "." + allocMethod + "@" + pcNum.intValue()
+                        + (whereMethod.isEmpty() || whereMethod.equals(allocMethod) ? "" : "->" + whereMethod);
+                    Entry e = new Entry(id, status, str(row.get("finder")), family, listKind, jarSha, modId,
+                        allocClass, allocMethod, allocDesc, pcNum.intValue(), allocShapeHash);
+                    list.add(e);
+                    addedAny = true;
+                }
+                if (addedAny) active++;
             }
         } finally {
             r.close();

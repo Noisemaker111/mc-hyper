@@ -40,6 +40,7 @@ public final class Tests {
         if (classes != null) {
             run("f1: F1Patch rewrites verified ArrayList and LinkedList sites by shapeHash+pc and matches stock", () -> f1PatchRewrite(new File(classes)));
             run("f1: F1Patch fails closed when post-mixin shapeHash mismatches", () -> f1PatchShapeMismatch(new File(classes)));
+            run("f1: ServerMap loads JSONL multi-site allocs and deduplicates shared sites", () -> f1ServerMapLoad(new File(classes)));
             run("zipswap: rewrites construction sites and the class still runs", () -> zipSwap(new File(classes)));
             run("rules: synthetic shapes match and decoys are rejected", () -> rules(new File(classes)));
             run("tracking: patched sweep matches stock add/remove for every pair, skips most pairs", () -> tracking(new File(classes), "", false, false));
@@ -1020,5 +1021,29 @@ public final class Tests {
         mchyper.map.F1Patch.Outcome out = mchyper.map.F1Patch.apply(raw, entries);
         check(out.bytes == null, "mismatched shapeHash must fail closed (null bytes)");
         check(out.applied.isEmpty() && out.skipped.size() == 1 && out.skipped.get(0).contains("shapeHash mismatch"), "expected shapeHash skip: " + out.skipped);
+    }
+
+    static void f1ServerMapLoad(File classes) throws Exception {
+        byte[] raw = java.nio.file.Files.readAllBytes(new File(classes, "mchyper/test/fixture/F1Fixture.class").toPath());
+        String walkHash = mchyper.map.ShapeHash.ofMethod(raw, "walk", "(I)Ljava/util/List;");
+        File tmp = File.createTempFile("mchyper-map-", ".jsonl");
+        tmp.deleteOnExit();
+        String row1 = "{\"status\":\"proven\",\"finder\":\"F1\",\"jar\":{\"sha256\":\"deadbeef\",\"modId\":\"fixture\"},\"where\":{\"class\":\"mchyper/test/fixture/F1Fixture\",\"method\":\"walk\"},\"fix\":{\"family\":\"F1-indexed-list\",\"kind\":\"ArrayList\",\"allocs\":[{\"kind\":\"ArrayList\",\"class\":\"mchyper/test/fixture/F1Fixture\",\"method\":\"walk\",\"desc\":\"(I)Ljava/util/List;\",\"pc\":0,\"shapeHash\":\"" + walkHash + "\"},{\"kind\":\"LinkedList\",\"class\":\"mchyper/test/fixture/F1Fixture\",\"method\":\"walk\",\"desc\":\"(I)Ljava/util/List;\",\"pc\":8,\"shapeHash\":\"" + walkHash + "\"}]}}\n";
+        // Second row pointing at the same allocation site (like getStackInSlot + extractItem sharing one field) must deduplicate
+        String row2 = "{\"status\":\"fixed\",\"finder\":\"F1\",\"jar\":{\"sha256\":\"deadbeef\",\"modId\":\"fixture\"},\"where\":{\"class\":\"mchyper/test/fixture/F1Fixture\",\"method\":\"walk2\"},\"fix\":{\"family\":\"F1-indexed-list\",\"kind\":\"ArrayList\",\"allocs\":[{\"kind\":\"ArrayList\",\"class\":\"mchyper/test/fixture/F1Fixture\",\"method\":\"walk\",\"desc\":\"(I)Ljava/util/List;\",\"pc\":0,\"shapeHash\":\"" + walkHash + "\"}]}}\n";
+        java.nio.file.Files.write(tmp.toPath(), (row1 + row2).getBytes(java.nio.charset.Charset.forName("UTF-8")));
+
+        // mode=proven loads only row1 (2 unique alloc sites)
+        mchyper.map.ServerMap provenOnly = mchyper.map.ServerMap.load(tmp, "proven", false);
+        check(provenOnly.loadedRows == 2 && provenOnly.activeRows == 1, "provenOnly counts: " + provenOnly.loadedRows + "/" + provenOnly.activeRows);
+        List<mchyper.map.ServerMap.Entry> entries = provenOnly.forClass("mchyper/test/fixture/F1Fixture");
+        check(entries != null && entries.size() == 2, "expected 2 entries, got " + (entries == null ? 0 : entries.size()));
+
+        // mode=fixed deduplicates row2's overlapping site so still only 2 unique sites
+        mchyper.map.ServerMap fixedMap = mchyper.map.ServerMap.load(tmp, "fixed", false);
+        check(fixedMap.forClass("mchyper/test/fixture/F1Fixture").size() == 2, "duplicate alloc site must deduplicate");
+
+        mchyper.map.F1Patch.Outcome out = mchyper.map.F1Patch.apply(raw, entries);
+        check(out.bytes != null && out.applied.size() == 2 && out.skipped.isEmpty(), "expected 2 applied from JSONL map: " + out.applied + " / " + out.skipped);
     }
 }
