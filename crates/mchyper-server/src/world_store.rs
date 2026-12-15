@@ -1,0 +1,323 @@
+//! Real `.mca` Anvil world store with a deterministic block-mutation
+//! overlay.
+//!
+//! [`WorldStore::open`] scans a world directory (and its `region/`
+//! subdirectory when present) for `r.<rx>.<rz>.mca` files, hydrating each
+//! one through `mchyper_world::mca::RegionFile::from_bytes`. Block
+//! mutations live in a sorted overlay persisted as `mchyper-blocks.bin`
+//! (`[count: u32 LE, (x: i32 LE, y: i32 LE, z: i32 LE, state: i32 LE)*]`)
+//! so mutations persist across save/reload even at coordinates outside
+//! any pre-generated `.mca` chunk, while [`WorldStore::save`] also
+//! flushes every loaded region back through `RegionFile::to_bytes`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use mchyper_core::BlockPos;
+use mchyper_world::mca::{McaError, RegionFile};
+
+/// File name of the block-mutation overlay inside the world directory.
+pub const OVERLAY_FILE: &str = "mchyper-blocks.bin";
+
+/// Why opening, reading, or saving a world failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorldStoreError {
+    /// Filesystem I/O failed.
+    Io(String),
+    /// A `.mca` region failed to parse or serialise.
+    Mca(McaError),
+    /// The mutation overlay was truncated or malformed.
+    InvalidOverlay(String),
+}
+
+impl fmt::Display for WorldStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(message) => write!(f, "world store I/O error: {message}"),
+            Self::Mca(err) => write!(f, "world store region error: {err}"),
+            Self::InvalidOverlay(message) => write!(f, "invalid block overlay: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for WorldStoreError {}
+
+impl From<io::Error> for WorldStoreError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err.to_string())
+    }
+}
+
+impl From<McaError> for WorldStoreError {
+    fn from(err: McaError) -> Self {
+        Self::Mca(err)
+    }
+}
+
+/// Counts of what a [`WorldStore`] has loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WorldStats {
+    /// Loaded `.mca` region files.
+    pub regions: usize,
+    /// Populated chunk slots across all loaded regions.
+    pub chunks: usize,
+    /// Block-mutation overlay entries.
+    pub overrides: usize,
+}
+
+/// Receipt returned by [`WorldStore::save`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveReceipt {
+    /// Region files flushed.
+    pub regions: usize,
+    /// Populated chunks across the flushed regions.
+    pub chunks: usize,
+    /// Overlay entries written.
+    pub overrides: usize,
+    /// Total bytes written (regions + overlay).
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct RegionEntry {
+    rx: i32,
+    rz: i32,
+    path: PathBuf,
+    region: RegionFile,
+}
+
+/// A hydrated `.mca` world plus its block-mutation overlay.
+#[derive(Debug, Clone)]
+pub struct WorldStore {
+    dir: PathBuf,
+    regions: Vec<RegionEntry>,
+    overrides: HashMap<BlockPos, i32>,
+}
+
+/// Parses `r.<rx>.<rz>.mca` into `(rx, rz)`, or `None` for other names.
+fn parse_region_name(name: &str) -> Option<(i32, i32)> {
+    let stem = name.strip_suffix(".mca")?;
+    let body = stem.strip_prefix("r.")?;
+    let mut parts = body.split('.');
+    let rx = parts.next()?.parse::<i32>().ok()?;
+    let rz = parts.next()?.parse::<i32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((rx, rz))
+}
+
+fn temp_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map_or_else(
+        || "mchyper.tmp".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    name.push_str(".tmp");
+    path.with_file_name(name)
+}
+
+/// Writes `bytes` to `path` via a sibling temp file then rename, so a
+/// crash mid-save never truncates the previous good file.
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), WorldStoreError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = temp_path(path);
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn encode_overlay(overrides: &HashMap<BlockPos, i32>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + overrides.len() * 16);
+    let count = u32::try_from(overrides.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&count.to_le_bytes());
+    let mut entries: Vec<(&BlockPos, &i32)> = overrides.iter().collect();
+    entries.sort_by_key(|(pos, _)| (pos.x, pos.y, pos.z));
+    for (pos, state) in entries {
+        out.extend_from_slice(&pos.x.to_le_bytes());
+        out.extend_from_slice(&pos.y.to_le_bytes());
+        out.extend_from_slice(&pos.z.to_le_bytes());
+        out.extend_from_slice(&(*state).to_le_bytes());
+    }
+    out
+}
+
+fn decode_overlay(bytes: &[u8]) -> Result<HashMap<BlockPos, i32>, WorldStoreError> {
+    if bytes.len() < 4 {
+        return Err(WorldStoreError::InvalidOverlay(
+            "overlay shorter than its count header".to_string(),
+        ));
+    }
+    let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let expected = count
+        .checked_mul(16)
+        .and_then(|n| n.checked_add(4))
+        .ok_or_else(|| WorldStoreError::InvalidOverlay("overlay size overflow".to_string()))?;
+    if bytes.len() != expected {
+        return Err(WorldStoreError::InvalidOverlay(format!(
+            "overlay has {} bytes for count {count} (expected {expected})",
+            bytes.len()
+        )));
+    }
+    let mut overrides = HashMap::new();
+    for entry in bytes[4..].as_chunks::<16>().0 {
+        let read = |offset: usize| {
+            i32::from_le_bytes([
+                entry[offset],
+                entry[offset + 1],
+                entry[offset + 2],
+                entry[offset + 3],
+            ])
+        };
+        let pos = BlockPos::new(read(0), read(4), read(8));
+        overrides.insert(pos, read(12));
+    }
+    Ok(overrides)
+}
+
+impl WorldStore {
+    /// Opens the world at `dir`, creating the directory when missing.
+    ///
+    /// Scans `dir` and `dir/region` (when present) for `r.<rx>.<rz>.mca`
+    /// files, hydrating each via `RegionFile::from_bytes`, then loads the
+    /// mutation overlay (`mchyper-blocks.bin` in `dir`, falling back to
+    /// `dir/region`) when present.
+    pub fn open(dir: &Path) -> Result<Self, WorldStoreError> {
+        std::fs::create_dir_all(dir)?;
+
+        // Prefer `dir/region` over `dir` itself for the same coordinates:
+        // it is the canonical layout of a real world folder.
+        let mut by_coord: BTreeMap<(i32, i32), PathBuf> = BTreeMap::new();
+        for candidate in [dir.to_path_buf(), dir.join("region")] {
+            if !candidate.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(&candidate)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Some(coord) = parse_region_name(&name) {
+                    by_coord.insert(coord, entry.path());
+                }
+            }
+        }
+
+        // Hydrate regions in parallel batches: each file still goes
+        // through `RegionFile::from_bytes`, but independent region files
+        // decode concurrently so a multi-region world loads in roughly
+        // one region's time instead of the sum of all of them.
+        let pending: Vec<((i32, i32), PathBuf)> = by_coord.into_iter().collect();
+        let batch_size = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8));
+        let mut regions = Vec::with_capacity(pending.len());
+        for batch in pending.chunks(batch_size) {
+            let loaded: Vec<RegionEntry> =
+                std::thread::scope(|scope| -> Result<Vec<RegionEntry>, WorldStoreError> {
+                    let handles: Vec<_> = batch
+                        .iter()
+                        .map(|entry| {
+                            let (rx, rz) = entry.0;
+                            let path = &entry.1;
+                            scope.spawn(move || {
+                                let bytes = std::fs::read(path)?;
+                                let region = RegionFile::from_bytes(&bytes)?;
+                                Ok(RegionEntry {
+                                    rx,
+                                    rz,
+                                    path: path.clone(),
+                                    region,
+                                })
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().map_err(|_| {
+                                WorldStoreError::Io("region load thread panicked".to_string())
+                            })?
+                        })
+                        .collect::<Result<Vec<_>, WorldStoreError>>()
+                })?;
+            regions.extend(loaded);
+        }
+        regions.sort_by_key(|entry| (entry.rx, entry.rz));
+
+        let mut overrides = HashMap::new();
+        for candidate in [
+            dir.join(OVERLAY_FILE),
+            dir.join("region").join(OVERLAY_FILE),
+        ] {
+            if candidate.is_file() {
+                let bytes = std::fs::read(&candidate)?;
+                overrides = decode_overlay(&bytes)?;
+                break;
+            }
+        }
+
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            regions,
+            overrides,
+        })
+    }
+
+    /// The directory this store was opened from.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Region coordinates loaded, in sorted order.
+    pub fn region_coords(&self) -> Vec<(i32, i32)> {
+        self.regions
+            .iter()
+            .map(|entry| (entry.rx, entry.rz))
+            .collect()
+    }
+
+    /// The overlay state at `pos`, if this store mutated that block.
+    pub fn get_block(&self, pos: BlockPos) -> Option<i32> {
+        self.overrides.get(&pos).copied()
+    }
+
+    /// Records a block mutation at `pos`.
+    pub fn set_block(&mut self, pos: BlockPos, state_id: i32) {
+        self.overrides.insert(pos, state_id);
+    }
+
+    /// Loaded-region and overlay counts.
+    pub fn stats(&self) -> WorldStats {
+        WorldStats {
+            regions: self.regions.len(),
+            chunks: self
+                .regions
+                .iter()
+                .map(|entry| entry.region.populated_chunks())
+                .sum(),
+            overrides: self.overrides.len(),
+        }
+    }
+
+    /// Flushes every loaded region (via `RegionFile::to_bytes`) and the
+    /// mutation overlay, each atomically via write-temp-then-rename.
+    pub fn save(&self) -> Result<SaveReceipt, WorldStoreError> {
+        std::fs::create_dir_all(&self.dir)?;
+        let mut total_bytes: u64 = 0;
+        for entry in &self.regions {
+            let bytes = entry.region.to_bytes()?;
+            total_bytes += bytes.len() as u64;
+            atomic_write(&entry.path, &bytes)?;
+        }
+        let overlay = encode_overlay(&self.overrides);
+        total_bytes += overlay.len() as u64;
+        atomic_write(&self.dir.join(OVERLAY_FILE), &overlay)?;
+        let stats = self.stats();
+        Ok(SaveReceipt {
+            regions: stats.regions,
+            chunks: stats.chunks,
+            overrides: stats.overrides,
+            bytes: total_bytes,
+        })
+    }
+}

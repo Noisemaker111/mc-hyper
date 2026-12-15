@@ -1,0 +1,722 @@
+//! Live pure-Rust Minecraft 1.21.1 TCP server.
+//!
+//! [`HyperServer`] binds a real `TcpListener` (including `127.0.0.1:0`
+//! ephemeral ports for tests), speaks the `mchyper-proto` wire protocol
+//! through Handshaking -> Status and Handshaking -> Login ->
+//! Configuration -> Play, and keeps live server state behind
+//! `Arc<Mutex<ServerState>>`: tick counter, the generational
+//! `mchyper_core::EntityTable` with its chunk index, per-player
+//! `mchyper_core::Inventory`s, and the `.mca` [`WorldStore`].
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io::{self, Write as _};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use mchyper_core::entity::{EntityId, EntityTable};
+use mchyper_core::inventory::{Inventory, ItemId};
+use mchyper_core::{BlockPos, ChunkPos, TickId};
+use mchyper_proto::codec::{DEFAULT_MAX_PACKET_BYTES, RawFrame, encode_frame, read_frame_from};
+use mchyper_proto::packets::{
+    AcknowledgeFinishConfiguration, BlockUpdate, ClientInformation, ConnectionState,
+    FinishConfiguration, Handshake, KeepAliveClientbound, KeepAliveServerbound, LoginAcknowledged,
+    LoginStart, LoginSuccess, Packet, PingRequest, PlayDisconnect, PlayLogin, PongResponse,
+    ProtocolVersion, SetBlockAction, SetPlayerPosition, StatusRequest, StatusResponse,
+};
+
+use crate::layouts_1_21_1;
+use crate::world_store::{SaveReceipt, WorldStats, WorldStore, WorldStoreError};
+
+/// Keep-alive id issued to every player right after PlayLogin.
+pub const KEEP_ALIVE_ID: i64 = 0x5A5A_1234_9ABC_DEF0u64.cast_signed();
+
+/// First wire entity id handed out by a fresh server.
+pub const FIRST_WIRE_ENTITY_ID: i32 = 42;
+
+/// Why starting or running the server failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerError {
+    /// Socket or filesystem I/O failed.
+    Io(String),
+    /// The world store failed.
+    World(String),
+}
+
+impl fmt::Display for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(message) => write!(f, "server I/O error: {message}"),
+            Self::World(message) => write!(f, "server world error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ServerError {}
+
+impl From<io::Error> for ServerError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err.to_string())
+    }
+}
+
+impl From<WorldStoreError> for ServerError {
+    fn from(err: WorldStoreError) -> Self {
+        Self::World(err.to_string())
+    }
+}
+
+/// Server configuration. `bind_addr` may be `127.0.0.1:0` for an
+/// ephemeral test port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerConfig {
+    /// Address to bind, e.g. `127.0.0.1:25565`.
+    pub bind_addr: String,
+    /// World directory to open; `None` uses a per-process temp directory.
+    pub world_dir: Option<PathBuf>,
+    /// Server-list MOTD shown in the status JSON.
+    pub motd: String,
+    /// Advertised (and enforced at status) player capacity.
+    pub max_players: i32,
+    /// View distance in chunks, sent in PlayLogin.
+    pub view_distance: i32,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: "127.0.0.1:25565".to_string(),
+            world_dir: None,
+            motd: "MC Hyper pure-Rust zero-JVM Minecraft 1.21.1".to_string(),
+            max_players: 20,
+            view_distance: 10,
+        }
+    }
+}
+
+/// A snapshot of one connected player's server-side state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerSnapshot {
+    /// Player username.
+    pub username: String,
+    /// Player UUID.
+    pub uuid: [u8; 16],
+    /// Generational entity handle in the entity table.
+    pub entity_id: EntityId,
+    /// Wire entity id sent in PlayLogin.
+    pub wire_entity_id: i32,
+    /// World position `(x, y, z)`.
+    pub position: [f64; 3],
+    /// Chunk column containing the player (kept in sync by the table).
+    pub chunk: ChunkPos,
+    /// Whether the player last reported being on the ground.
+    pub on_ground: bool,
+    /// Whether the player has answered the issued keep-alive.
+    pub keep_alive_acked: bool,
+    /// Most recent keep-alive id answered (0 if none yet).
+    pub last_keep_alive_id: i64,
+    /// Slots in the player's inventory.
+    pub inventory_slots: usize,
+    /// Total items across the player's inventory.
+    pub inventory_items: u64,
+}
+
+/// A snapshot of the whole server state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerSnapshot {
+    /// Current tick.
+    pub(crate) tick: TickId,
+    /// Connected players, sorted by username.
+    pub players: Vec<PlayerSnapshot>,
+    /// Live entities in the entity table.
+    pub live_entities: usize,
+    /// World region/chunk/overlay counts.
+    pub world: WorldStats,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PlayerRecord {
+    uuid: [u8; 16],
+    entity_id: EntityId,
+    wire_entity_id: i32,
+    position: [f64; 3],
+    on_ground: bool,
+    keep_alive_acked: bool,
+    last_keep_alive_id: i64,
+}
+
+/// Shared mutable server state behind `Arc<Mutex<..>>`.
+#[derive(Debug)]
+pub struct ServerState {
+    /// Monotonic tick counter, advanced on Play packets and serve loops.
+    pub(crate) tick: TickId,
+    /// Generational entity table with chunk index.
+    pub(crate) entities: EntityTable,
+    /// Per-player inventories keyed by username.
+    pub(crate) inventories: HashMap<String, Inventory>,
+    /// Connected players keyed by username.
+    pub(crate) players: HashMap<String, PlayerRecord>,
+    /// Next wire entity id to hand out.
+    pub(crate) next_wire_entity_id: i32,
+    /// The `.mca` world store.
+    pub(crate) world: WorldStore,
+}
+
+impl ServerState {
+    fn snapshot(&self) -> ServerSnapshot {
+        let mut players: Vec<PlayerSnapshot> = Vec::new();
+        for (username, record) in &self.players {
+            let chunk = self
+                .entities
+                .get(record.entity_id)
+                .map_or_else(|| record_chunk(record.position), |entity| entity.chunk);
+            let inventory = self.inventories.get(username);
+            players.push(PlayerSnapshot {
+                username: username.clone(),
+                uuid: record.uuid,
+                entity_id: record.entity_id,
+                wire_entity_id: record.wire_entity_id,
+                position: record.position,
+                chunk,
+                on_ground: record.on_ground,
+                keep_alive_acked: record.keep_alive_acked,
+                last_keep_alive_id: record.last_keep_alive_id,
+                inventory_slots: inventory.map_or(0, Inventory::slot_count),
+                inventory_items: inventory.map_or(0, |inv| inv.item_totals().values().sum()),
+            });
+        }
+        players.sort_by(|a, b| a.username.cmp(&b.username));
+        ServerSnapshot {
+            tick: self.tick,
+            players,
+            live_entities: self.entities.live_count(),
+            world: self.world.stats(),
+        }
+    }
+}
+
+fn record_chunk(position: [f64; 3]) -> ChunkPos {
+    BlockPos::new(
+        position[0].floor() as i32,
+        position[1].floor() as i32,
+        position[2].floor() as i32,
+    )
+    .chunk()
+}
+
+fn player_entity_kind() -> u16 {
+    layouts_1_21_1::ENTITY_REGISTRY
+        .iter()
+        .find(|&&(_, name)| name == "minecraft:player")
+        .map_or(0, |(id, _)| id.cast_unsigned() as u16)
+}
+
+fn stone_item_id() -> u32 {
+    layouts_1_21_1::ITEM_REGISTRY
+        .iter()
+        .find(|&&(_, name)| name == "minecraft:stone")
+        .map_or(0, |(id, _)| id.cast_unsigned())
+}
+
+fn escape_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn status_json(config: &ServerConfig, online: usize) -> String {
+    format!(
+        "{{\"version\":{{\"name\":\"1.21.1\",\"protocol\":{},\"block_states\":{}}},\
+         \"players\":{{\"max\":{},\"online\":{}}},\
+         \"description\":{{\"text\":\"{}\"}}}}",
+        ProtocolVersion::V1_21_1.get(),
+        layouts_1_21_1::BLOCK_STATE_COUNT,
+        config.max_players,
+        online,
+        escape_json(&config.motd),
+    )
+}
+
+fn send_packet<P: Packet>(stream: &mut TcpStream, packet: &P) -> bool {
+    let frame = encode_frame(P::ID, &packet.encode());
+    stream.write_all(&frame).is_ok() && stream.flush().is_ok()
+}
+
+/// Per-connection context for the Play phase, cleaned up on disconnect.
+struct Session {
+    username: String,
+    uuid: [u8; 16],
+    entity_id: Option<EntityId>,
+}
+
+fn despawn_session(shared: &Arc<Mutex<ServerState>>, session: &Session) {
+    if session.username.is_empty() {
+        return;
+    }
+    if let Ok(mut state) = shared.lock() {
+        if let Some(entity_id) = session.entity_id {
+            state.entities.despawn(entity_id);
+        }
+        state.players.remove(&session.username);
+        state.inventories.remove(&session.username);
+    }
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    shared: Arc<Mutex<ServerState>>,
+    config: Arc<ServerConfig>,
+) {
+    let configured = stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .is_ok()
+        && stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .is_ok()
+        && stream.set_nodelay(true).is_ok();
+    if !configured {
+        return;
+    }
+    let mut state = ConnectionState::Handshaking;
+    let mut session = Session {
+        username: String::new(),
+        uuid: [0; 16],
+        entity_id: None,
+    };
+    // Clean EOF and read timeouts close the connection; any spawned
+    // entity is despawned below either way.
+    while let Ok(frame) = read_frame_from(&mut stream, DEFAULT_MAX_PACKET_BYTES) {
+        let accepted = handle_frame(
+            &mut stream,
+            &shared,
+            &config,
+            &frame,
+            &mut state,
+            &mut session,
+        );
+        if !accepted {
+            break;
+        }
+    }
+    despawn_session(&shared, &session);
+    if stream.shutdown(Shutdown::Both).is_err() {
+        // Socket will fully close on drop; nothing else to clean up.
+    }
+}
+
+fn handle_frame(
+    stream: &mut TcpStream,
+    shared: &Arc<Mutex<ServerState>>,
+    config: &ServerConfig,
+    frame: &RawFrame,
+    state: &mut ConnectionState,
+    session: &mut Session,
+) -> bool {
+    match *state {
+        ConnectionState::Handshaking => {
+            if frame.packet_id != Handshake::ID {
+                return false;
+            }
+            let Ok(handshake) = Handshake::decode(&frame.payload) else {
+                return false;
+            };
+            match handshake.next_state {
+                1 => *state = ConnectionState::Status,
+                2 => *state = ConnectionState::Login,
+                _ => return false,
+            }
+            true
+        }
+        ConnectionState::Status => match frame.packet_id {
+            x if x == StatusRequest::ID => {
+                if StatusRequest::decode(&frame.payload).is_err() {
+                    return false;
+                }
+                let online = shared.lock().map_or(0, |s| s.players.len());
+                send_packet(
+                    stream,
+                    &StatusResponse {
+                        json: status_json(config, online),
+                    },
+                )
+            }
+            x if x == PingRequest::ID => {
+                let Ok(ping) = PingRequest::decode(&frame.payload) else {
+                    return false;
+                };
+                send_packet(
+                    stream,
+                    &PongResponse {
+                        payload: ping.payload,
+                    },
+                )
+            }
+            _ => false,
+        },
+        ConnectionState::Login => match frame.packet_id {
+            x if x == LoginStart::ID => {
+                let Ok(start) = LoginStart::decode(&frame.payload) else {
+                    return false;
+                };
+                session.username.clone_from(&start.name);
+                session.uuid = start.uuid;
+                if let Ok(mut shared_state) = shared.lock() {
+                    let mut inventory = Inventory::new(36);
+                    let stone = stone_item_id();
+                    if stone > 0 {
+                        inventory.insert(ItemId(stone), 1, 64);
+                    }
+                    shared_state
+                        .inventories
+                        .insert(start.name.clone(), inventory);
+                }
+                send_packet(
+                    stream,
+                    &LoginSuccess {
+                        uuid: start.uuid,
+                        username: start.name,
+                    },
+                )
+            }
+            x if x == LoginAcknowledged::ID => {
+                if LoginAcknowledged::decode(&frame.payload).is_err() {
+                    return false;
+                }
+                *state = ConnectionState::Configuration;
+                true
+            }
+            _ => false,
+        },
+        ConnectionState::Configuration => match frame.packet_id {
+            x if x == ClientInformation::ID => {
+                if ClientInformation::decode(&frame.payload).is_err() {
+                    return false;
+                }
+                send_packet(stream, &FinishConfiguration)
+            }
+            x if x == AcknowledgeFinishConfiguration::ID => {
+                if AcknowledgeFinishConfiguration::decode(&frame.payload).is_err() {
+                    return false;
+                }
+                let (entity_id, wire_id) = {
+                    let Ok(mut shared_state) = shared.lock() else {
+                        return false;
+                    };
+                    let Ok(entity_id) = shared_state.entities.spawn(
+                        player_entity_kind(),
+                        [0.0, 64.0, 0.0],
+                        [0.0; 3],
+                    ) else {
+                        return false;
+                    };
+                    let wire_id = shared_state.next_wire_entity_id;
+                    shared_state.next_wire_entity_id += 1;
+                    shared_state.players.insert(
+                        session.username.clone(),
+                        PlayerRecord {
+                            uuid: session.uuid,
+                            entity_id,
+                            wire_entity_id: wire_id,
+                            position: [0.0, 64.0, 0.0],
+                            on_ground: false,
+                            keep_alive_acked: false,
+                            last_keep_alive_id: 0,
+                        },
+                    );
+                    (entity_id, wire_id)
+                };
+                session.entity_id = Some(entity_id);
+                *state = ConnectionState::Play;
+                send_packet(
+                    stream,
+                    &PlayLogin {
+                        entity_id: wire_id,
+                        hardcore: false,
+                        dimension_name: "minecraft:overworld".to_owned(),
+                        max_players: config.max_players,
+                        view_distance: config.view_distance,
+                        simulation_distance: config.view_distance,
+                    },
+                ) && send_packet(stream, &KeepAliveClientbound { id: KEEP_ALIVE_ID })
+            }
+            _ => false,
+        },
+        ConnectionState::Play => handle_play_frame(stream, shared, frame, session),
+    }
+}
+
+fn handle_play_frame(
+    stream: &mut TcpStream,
+    shared: &Arc<Mutex<ServerState>>,
+    frame: &RawFrame,
+    session: &mut Session,
+) -> bool {
+    if frame.packet_id == PlayDisconnect::ID {
+        // A client sending the disconnect packet leaves cleanly; the
+        // outer loop despawns its entity.
+        match PlayDisconnect::decode(&frame.payload) {
+            Ok(disconnect) => {
+                eprintln!("{} disconnected: {}", session.username, disconnect.reason);
+            }
+            Err(error) => {
+                eprintln!("malformed disconnect packet: {error:?}");
+            }
+        }
+        return false;
+    }
+    match frame.packet_id {
+        x if x == KeepAliveServerbound::ID => {
+            let Ok(reply) = KeepAliveServerbound::decode(&frame.payload) else {
+                return false;
+            };
+            if reply.id != KEEP_ALIVE_ID {
+                return false;
+            }
+            if let Ok(mut shared_state) = shared.lock() {
+                shared_state.tick = shared_state.tick.next();
+                if let Some(record) = shared_state.players.get_mut(&session.username) {
+                    record.keep_alive_acked = true;
+                    record.last_keep_alive_id = reply.id;
+                }
+            }
+            true
+        }
+        x if x == SetPlayerPosition::ID => {
+            let Ok(movement) = SetPlayerPosition::decode(&frame.payload) else {
+                return false;
+            };
+            let Some(entity_id) = session.entity_id else {
+                return false;
+            };
+            let Ok(mut shared_state) = shared.lock() else {
+                return false;
+            };
+            if shared_state
+                .entities
+                .set_motion(entity_id, [movement.x, movement.y, movement.z], [0.0; 3])
+                .is_err()
+            {
+                return false;
+            }
+            shared_state.tick = shared_state.tick.next();
+            if let Some(record) = shared_state.players.get_mut(&session.username) {
+                record.position = [movement.x, movement.y, movement.z];
+                record.on_ground = movement.on_ground;
+            }
+            true
+        }
+        x if x == SetBlockAction::ID => {
+            let Ok(action) = SetBlockAction::decode(&frame.payload) else {
+                return false;
+            };
+            let core_pos = BlockPos::new(action.pos.x, action.pos.y, action.pos.z);
+            if let Ok(mut shared_state) = shared.lock() {
+                shared_state.tick = shared_state.tick.next();
+                shared_state
+                    .world
+                    .set_block(core_pos, action.block_state_id);
+            }
+            send_packet(
+                stream,
+                &BlockUpdate {
+                    pos: action.pos,
+                    block_state_id: action.block_state_id,
+                },
+            )
+        }
+        _ => false,
+    }
+}
+
+/// A running pure-Rust Minecraft server. Dropping it (or calling
+/// [`HyperServer::shutdown`]) stops the accept loop.
+pub struct HyperServer {
+    addr: SocketAddr,
+    config: Arc<ServerConfig>,
+    state: Arc<Mutex<ServerState>>,
+    shutdown: Arc<AtomicBool>,
+    accept_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HyperServer {
+    /// Binds `config.bind_addr`, opens the world, and starts accepting
+    /// connections on a background thread.
+    pub fn start(config: ServerConfig) -> Result<Self, ServerError> {
+        let listener = TcpListener::bind(&config.bind_addr)?;
+        let addr = listener.local_addr()?;
+        let world_dir = config.world_dir.clone().unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("mchyper-server-{}", std::process::id()))
+        });
+        let world = WorldStore::open(&world_dir)?;
+        let state = Arc::new(Mutex::new(ServerState {
+            tick: TickId::ZERO,
+            entities: EntityTable::new(),
+            inventories: HashMap::new(),
+            players: HashMap::new(),
+            next_wire_entity_id: FIRST_WIRE_ENTITY_ID,
+            world,
+        }));
+        let config = Arc::new(config);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_state = Arc::clone(&state);
+        let thread_config = Arc::clone(&config);
+        let thread_shutdown = Arc::clone(&shutdown);
+        let accept_thread = std::thread::spawn(move || {
+            while !thread_shutdown.load(Ordering::SeqCst) {
+                let Ok((stream, _)) = listener.accept() else {
+                    break;
+                };
+                if thread_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                let conn_state = Arc::clone(&thread_state);
+                let conn_config = Arc::clone(&thread_config);
+                std::thread::spawn(move || handle_connection(stream, conn_state, conn_config));
+            }
+        });
+        Ok(Self {
+            addr,
+            config,
+            state,
+            shutdown,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    /// The bound address (ephemeral port resolved when bound to `:0`).
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// The configuration this server was started with.
+    pub fn config(&self) -> &ServerConfig {
+        &self.config
+    }
+
+    /// Snapshot of tick, players, entities, and world counts.
+    pub fn state_snapshot(&self) -> ServerSnapshot {
+        self.state.lock().map_or_else(
+            |_| ServerSnapshot {
+                tick: TickId::ZERO,
+                players: Vec::new(),
+                live_entities: 0,
+                world: WorldStats::default(),
+            },
+            |state| state.snapshot(),
+        )
+    }
+
+    /// Snapshot of one player by username, if connected.
+    pub fn player_snapshot(&self, username: &str) -> Option<PlayerSnapshot> {
+        self.state_snapshot()
+            .players
+            .into_iter()
+            .find(|player| player.username == username)
+    }
+
+    /// Verifies entity-table and inventory invariants.
+    pub fn check_invariants(&self) -> Result<(), String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        state.entities.check_invariants()?;
+        for inventory in state.inventories.values() {
+            inventory.check_invariants()?;
+        }
+        Ok(())
+    }
+
+    /// Advances the tick counter by one.
+    pub fn tick_once(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.tick = state.tick.next();
+        }
+    }
+
+    /// Current tick.
+    pub fn tick(&self) -> TickId {
+        self.state_snapshot().tick
+    }
+
+    /// The block state recorded in the world overlay at `pos`.
+    pub fn get_block(&self, pos: BlockPos) -> Option<i32> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.world.get_block(pos))
+    }
+
+    /// Flushes the world to disk and returns the save receipt.
+    pub fn save_world(&self) -> Result<SaveReceipt, ServerError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| ServerError::Io("state lock poisoned".to_string()))?;
+        Ok(state.world.save()?)
+    }
+
+    /// Stops accepting connections and joins the accept thread.
+    pub fn shutdown(mut self) {
+        self.stop();
+    }
+
+    fn stop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Ok(wake) = TcpStream::connect(self.addr) {
+            drop(wake);
+        }
+        if let Some(thread) = self.accept_thread.take()
+            && thread.join().is_err()
+        {
+            eprintln!("hyper server accept thread panicked during shutdown");
+        }
+    }
+}
+
+impl Drop for HyperServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Runs a server in the foreground: prints the bind address, ticks every
+/// 50 ms, and (after `max_ticks` when given, otherwise forever) saves the
+/// world and shuts down cleanly.
+pub fn serve(config: ServerConfig, max_ticks: Option<u64>) -> Result<(), ServerError> {
+    let server = HyperServer::start(config)?;
+    println!(
+        "mchyper-server listening on {} (pure Rust, zero JVM)",
+        server.addr()
+    );
+    let mut ticks: u64 = 0;
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        server.tick_once();
+        ticks += 1;
+        if let Some(limit) = max_ticks
+            && ticks >= limit
+        {
+            break;
+        }
+    }
+    let receipt = server.save_world()?;
+    println!(
+        "world saved: regions={} chunks={} overrides={} bytes={}",
+        receipt.regions, receipt.chunks, receipt.overrides, receipt.bytes
+    );
+    server.shutdown();
+    Ok(())
+}

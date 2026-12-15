@@ -1,11 +1,19 @@
 //! `mchyper-server`: MC Hyper's pure-Rust binary entry point. No JVM, no
-//! native libraries — it prints a version banner and runs a one-shot
-//! self-check across every sibling crate so a broken link between crates
-//! fails loudly at startup instead of mid-tick.
+//! native libraries — with no arguments it prints a version banner and
+//! runs a one-shot self-check across every sibling crate so a broken link
+//! between crates fails loudly at startup instead of mid-tick. With
+//! `--serve` it runs the live pure-Rust Minecraft 1.21.1 server.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
+use mchyper_server::server::{ServerConfig, serve};
+
 const USAGE: &str = "Usage: mchyper-server [--version] [--help]";
+const SERVE_USAGE: &str = concat!(
+    "       --serve --bind <addr> [--world <dir>] [--max-ticks <n>]\n",
+    "       [--motd <text>] [--max-players <n>] [--view-distance <n>]"
+);
 
 /// Exercises each sibling crate once and reports whether every result
 /// was the expected one. Returns `false` on the first surprise.
@@ -44,6 +52,62 @@ fn self_check() -> bool {
         && indexed.count_of(&pos) == 2
 }
 
+fn usage_error(message: &str) -> ExitCode {
+    eprintln!("{message}\n{USAGE}\n{SERVE_USAGE}");
+    ExitCode::from(2)
+}
+
+fn run_serve(args: &[String]) -> ExitCode {
+    let mut config = ServerConfig::default();
+    let mut max_ticks: Option<u64> = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        index += 1;
+        match flag {
+            "--bind" | "--world" | "--motd" | "--max-ticks" | "--max-players"
+            | "--view-distance" => {
+                let Some(value) = args.get(index) else {
+                    return usage_error(&format!("missing value for {flag}"));
+                };
+                index += 1;
+                match flag {
+                    "--bind" => config.bind_addr.clone_from(value),
+                    "--world" => config.world_dir = Some(PathBuf::from(value)),
+                    "--motd" => config.motd.clone_from(value),
+                    "--max-ticks" => match value.parse::<u64>() {
+                        Ok(parsed) => max_ticks = Some(parsed),
+                        Err(error) => {
+                            return usage_error(&format!("invalid --max-ticks value: {error}"));
+                        }
+                    },
+                    "--max-players" => match value.parse::<i32>() {
+                        Ok(parsed) => config.max_players = parsed,
+                        Err(error) => {
+                            return usage_error(&format!("invalid --max-players value: {error}"));
+                        }
+                    },
+                    "--view-distance" => match value.parse::<i32>() {
+                        Ok(parsed) => config.view_distance = parsed,
+                        Err(error) => {
+                            return usage_error(&format!("invalid --view-distance value: {error}"));
+                        }
+                    },
+                    _ => return usage_error(&format!("unknown flag: {flag}")),
+                }
+            }
+            _ => return usage_error(&format!("unknown flag: {flag}")),
+        }
+    }
+    match serve(config, max_ticks) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("mchyper-server failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -68,9 +132,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         [flag] if flag == "--help" || flag == "-h" => {
-            println!("{USAGE}");
+            println!("{USAGE}\n{SERVE_USAGE}");
             ExitCode::SUCCESS
         }
+        [first, ..] if first == "--serve" => run_serve(&args[1..]),
         _ => {
             eprintln!("Unknown arguments: {}\n{USAGE}", args.join(" "));
             ExitCode::from(2)
