@@ -1,0 +1,588 @@
+//! Typed packets for the vanilla 1.21.1 (protocol 767) connection
+//! lifecycle: Handshaking -> Status or Login -> Configuration -> Play.
+//!
+//! Each packet's [`Packet::encode`] returns its payload bytes only (no
+//! packet id, no frame length); use [`crate::codec::encode_frame`] with
+//! the packet's `ID` to frame it, and [`Packet::decode`] on a frame's
+//! payload to parse it back. Decoding is strict: truncation and trailing
+//! bytes are errors.
+
+use crate::ProtoError;
+use crate::codec::{BlockPos, WireReader, WireWriter};
+
+/// Connection lifecycle states, in transition order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConnectionState {
+    /// Before the handshake packet chooses Status or Login.
+    Handshaking,
+    /// Server-list ping/pong.
+    Status,
+    /// Authentication/login exchange.
+    Login,
+    /// Client settings + registries, before gameplay.
+    Configuration,
+    /// Gameplay.
+    Play,
+}
+
+/// Wire protocol version. Newtypes around the protocol number so new
+/// versions slot in without reshaping packets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ProtocolVersion(pub i32);
+
+impl ProtocolVersion {
+    /// Minecraft 1.21.1.
+    pub const V1_21_1: Self = Self(767);
+
+    /// Creates a version from its protocol number.
+    pub const fn new(protocol: i32) -> Self {
+        Self(protocol)
+    }
+
+    /// The raw protocol number.
+    pub const fn get(self) -> i32 {
+        self.0
+    }
+}
+
+impl Default for ProtocolVersion {
+    fn default() -> Self {
+        Self::V1_21_1
+    }
+}
+
+/// Common packet behaviour: payload-only encode/decode with a fixed id.
+pub trait Packet: Sized {
+    /// The vanilla packet id for this packet.
+    const ID: i32;
+
+    /// Encodes the payload (no frame length, no packet id).
+    fn encode(&self) -> Vec<u8>;
+
+    /// Decodes a payload produced by [`Packet::encode`], rejecting
+    /// truncation and trailing bytes.
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError>;
+}
+
+fn finish(reader: &WireReader<'_>) -> Result<(), ProtoError> {
+    reader.ensure_done()
+}
+
+/// Serverbound handshake (0x00): protocol, address, port, next state
+/// (1 = Status, 2 = Login).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handshake {
+    /// Negotiated wire protocol number.
+    pub protocol_version: i32,
+    /// Address the client connected to.
+    pub server_addr: String,
+    /// Port the client connected to.
+    pub server_port: u16,
+    /// Next state after handshake (1 = Status, 2 = Login).
+    pub next_state: i32,
+}
+
+impl Packet for Handshake {
+    const ID: i32 = 0x00;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_varint(self.protocol_version);
+        w.write_string(&self.server_addr);
+        w.write_u16(self.server_port);
+        w.write_varint(self.next_state);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            protocol_version: r.read_varint()?,
+            server_addr: r.read_string()?,
+            server_port: r.read_u16()?,
+            next_state: r.read_varint()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Serverbound status request (0x00), empty payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusRequest;
+
+impl Packet for StatusRequest {
+    const ID: i32 = 0x00;
+
+    fn encode(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        WireReader::new(bytes).ensure_done()?;
+        Ok(Self)
+    }
+}
+
+/// Clientbound status response (0x00): the server-list JSON document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusResponse {
+    /// The JSON status document.
+    pub json: String,
+}
+
+impl Packet for StatusResponse {
+    const ID: i32 = 0x00;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_string(&self.json);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            json: r.read_string()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Serverbound status ping (0x01): an opaque i64 echoed back as pong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PingRequest {
+    /// Opaque payload echoed in the pong.
+    pub payload: i64,
+}
+
+impl Packet for PingRequest {
+    const ID: i32 = 0x01;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_i64(self.payload);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            payload: r.read_i64()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Clientbound status pong (0x01): the ping payload echoed verbatim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PongResponse {
+    /// The ping payload, echoed.
+    pub payload: i64,
+}
+
+impl Packet for PongResponse {
+    const ID: i32 = 0x01;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_i64(self.payload);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            payload: r.read_i64()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Serverbound login start (0x00): claimed name and UUID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginStart {
+    /// Player name.
+    pub name: String,
+    /// Player UUID (16 big-endian bytes).
+    pub uuid: [u8; 16],
+}
+
+impl Packet for LoginStart {
+    const ID: i32 = 0x00;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_string(&self.name);
+        w.write_uuid(&self.uuid);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            name: r.read_string()?,
+            uuid: r.read_uuid()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Clientbound login success (0x02): accepted UUID and username.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginSuccess {
+    /// Accepted player UUID.
+    pub uuid: [u8; 16],
+    /// Accepted username.
+    pub username: String,
+}
+
+impl Packet for LoginSuccess {
+    const ID: i32 = 0x02;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_uuid(&self.uuid);
+        w.write_string(&self.username);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            uuid: r.read_uuid()?,
+            username: r.read_string()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Serverbound login acknowledged (0x03), empty payload: moves the
+/// connection into Configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginAcknowledged;
+
+impl Packet for LoginAcknowledged {
+    const ID: i32 = 0x03;
+
+    fn encode(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        WireReader::new(bytes).ensure_done()?;
+        Ok(Self)
+    }
+}
+
+/// Serverbound client information (Configuration 0x00): locale and
+/// gameplay display preferences.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientInformation {
+    /// Client locale, e.g. `en_US`.
+    pub locale: String,
+    /// View distance in chunks.
+    pub view_distance: u8,
+    /// Chat visibility mode.
+    pub chat_mode: i32,
+    /// Whether chat colors are enabled.
+    pub chat_colors: bool,
+    /// Shown skin parts bitmask.
+    pub skin_parts: u8,
+    /// Main hand (0 = left, 1 = right).
+    pub main_hand: i32,
+}
+
+impl Packet for ClientInformation {
+    const ID: i32 = 0x00;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_string(&self.locale);
+        w.write_u8(self.view_distance);
+        w.write_varint(self.chat_mode);
+        w.write_bool(self.chat_colors);
+        w.write_u8(self.skin_parts);
+        w.write_varint(self.main_hand);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            locale: r.read_string()?,
+            view_distance: r.read_u8()?,
+            chat_mode: r.read_varint()?,
+            chat_colors: r.read_bool()?,
+            skin_parts: r.read_u8()?,
+            main_hand: r.read_varint()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Clientbound finish configuration (Configuration 0x03), empty payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinishConfiguration;
+
+impl Packet for FinishConfiguration {
+    const ID: i32 = 0x03;
+
+    fn encode(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        WireReader::new(bytes).ensure_done()?;
+        Ok(Self)
+    }
+}
+
+/// Serverbound acknowledge finish configuration (Configuration 0x03),
+/// empty payload: moves the connection into Play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcknowledgeFinishConfiguration;
+
+impl Packet for AcknowledgeFinishConfiguration {
+    const ID: i32 = 0x03;
+
+    fn encode(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        WireReader::new(bytes).ensure_done()?;
+        Ok(Self)
+    }
+}
+
+/// Clientbound play login (0x2B): assigns the player entity and world
+/// parameters on entering Play.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayLogin {
+    /// Assigned entity id.
+    pub entity_id: i32,
+    /// Whether the world is hardcore.
+    pub hardcore: bool,
+    /// Dimension identifier, e.g. `minecraft:overworld`.
+    pub dimension_name: String,
+    /// Max players on the server.
+    pub max_players: i32,
+    /// View distance in chunks.
+    pub view_distance: i32,
+    /// Simulation distance in chunks.
+    pub simulation_distance: i32,
+}
+
+impl Packet for PlayLogin {
+    const ID: i32 = 0x2B;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_i32(self.entity_id);
+        w.write_bool(self.hardcore);
+        w.write_string(&self.dimension_name);
+        w.write_varint(self.max_players);
+        w.write_varint(self.view_distance);
+        w.write_varint(self.simulation_distance);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            entity_id: r.read_i32()?,
+            hardcore: r.read_bool()?,
+            dimension_name: r.read_string()?,
+            max_players: r.read_varint()?,
+            view_distance: r.read_varint()?,
+            simulation_distance: r.read_varint()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Clientbound keep-alive (Play 0x26): the client must echo the id back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepAliveClientbound {
+    /// Keep-alive id to echo.
+    pub id: i64,
+}
+
+impl Packet for KeepAliveClientbound {
+    const ID: i32 = 0x26;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_i64(self.id);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            id: r.read_i64()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Serverbound keep-alive reply (Play 0x18): echoes the clientbound id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepAliveServerbound {
+    /// Echoed keep-alive id.
+    pub id: i64,
+}
+
+impl Packet for KeepAliveServerbound {
+    const ID: i32 = 0x18;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_i64(self.id);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            id: r.read_i64()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Serverbound set player position (Play 0x1A).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SetPlayerPosition {
+    /// Player x coordinate.
+    pub x: f64,
+    /// Player y coordinate.
+    pub y: f64,
+    /// Player z coordinate.
+    pub z: f64,
+    /// Whether the player is on the ground.
+    pub on_ground: bool,
+}
+
+impl Packet for SetPlayerPosition {
+    const ID: i32 = 0x1A;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_f64(self.x);
+        w.write_f64(self.y);
+        w.write_f64(self.z);
+        w.write_bool(self.on_ground);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            x: r.read_f64()?,
+            y: r.read_f64()?,
+            z: r.read_f64()?,
+            on_ground: r.read_bool()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Clientbound block update (Play 0x09): a single block changed state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockUpdate {
+    /// Position of the changed block.
+    pub pos: BlockPos,
+    /// New block state id.
+    pub block_state_id: i32,
+}
+
+impl Packet for BlockUpdate {
+    const ID: i32 = 0x09;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_block_pos(self.pos);
+        w.write_varint(self.block_state_id);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            pos: r.read_block_pos()?,
+            block_state_id: r.read_varint()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Serverbound set-block action (Play, loopback mutation request —
+/// loopback-only id 0x7F, not a vanilla packet): asks the server to set
+/// a block state, which it answers with a clientbound [`BlockUpdate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetBlockAction {
+    /// Position to mutate.
+    pub pos: BlockPos,
+    /// Requested block state id.
+    pub block_state_id: i32,
+}
+
+impl Packet for SetBlockAction {
+    const ID: i32 = 0x7F;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_block_pos(self.pos);
+        w.write_varint(self.block_state_id);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            pos: r.read_block_pos()?,
+            block_state_id: r.read_varint()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Clientbound play disconnect (0x1D): kicks the player with a reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayDisconnect {
+    /// Human-readable disconnect reason.
+    pub reason: String,
+}
+
+impl Packet for PlayDisconnect {
+    const ID: i32 = 0x1D;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_string(&self.reason);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            reason: r.read_string()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}

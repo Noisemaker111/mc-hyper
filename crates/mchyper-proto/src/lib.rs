@@ -3,6 +3,10 @@
 //! small header every batched packet carries. Encode/decode are exact
 //! inverses for every `i32`, including the extremes.
 
+pub mod codec;
+pub mod loopback;
+pub mod packets;
+
 use mchyper_core::TickId;
 
 /// Header stamped on every batched packet: which tick produced it and
@@ -32,6 +36,18 @@ pub enum ProtoError {
     TooLong,
     /// Five bytes that do not fit in 32 bits.
     Overflow,
+    /// Bytes that are not valid UTF-8 where a string was expected.
+    InvalidUtf8,
+    /// A declared length exceeds the configured maximum.
+    TooLarge,
+    /// A structurally invalid value (negative length, bad boolean, ...).
+    InvalidData,
+    /// Bytes remain after a packet's last field was decoded.
+    TrailingBytes,
+    /// A packet arrived in a connection state that does not allow it.
+    InvalidState,
+    /// The underlying reader/writer failed (other than clean EOF).
+    Io,
 }
 
 /// Encodes an `i32` as a Minecraft VarInt: 7 payload bits per byte,
