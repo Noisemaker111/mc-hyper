@@ -29,6 +29,7 @@ use mchyper_proto::packets::{
 };
 
 use crate::layouts_1_21_1;
+use crate::tick_engine::{ModTickHook, TickEngine, TickMetrics};
 use crate::world_store::{SaveReceipt, WorldStats, WorldStore, WorldStoreError};
 
 /// Keep-alive id issued to every player right after PlayLogin.
@@ -163,6 +164,8 @@ pub struct ServerState {
     pub(crate) next_wire_entity_id: i32,
     /// The `.mca` world store.
     pub(crate) world: WorldStore,
+    /// Deterministic tick engine with registered mod hooks.
+    pub(crate) tick_engine: TickEngine,
 }
 
 impl ServerState {
@@ -567,6 +570,7 @@ impl HyperServer {
             players: HashMap::new(),
             next_wire_entity_id: FIRST_WIRE_ENTITY_ID,
             world,
+            tick_engine: TickEngine::default(),
         }));
         let config = Arc::new(config);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -649,6 +653,92 @@ impl HyperServer {
     /// Current tick.
     pub fn tick(&self) -> TickId {
         self.state_snapshot().tick
+    }
+
+    /// Registers a pure-Rust / AOT mod tick hook, run in registration
+    /// order on every deterministic tick step.
+    pub fn register_tick_hook(
+        &self,
+        name: impl Into<String>,
+        hook: ModTickHook,
+    ) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        state.tick_engine.register_hook(name, hook);
+        Ok(())
+    }
+
+    /// Steps the deterministic tick engine `n` times (entity velocity
+    /// integration, then mod hooks) and returns percentile metrics.
+    pub fn step_ticks(&self, n: u64) -> Result<TickMetrics, String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        let ServerState {
+            tick_engine,
+            world,
+            entities,
+            tick: state_tick,
+            ..
+        } = &mut *state;
+        let metrics = tick_engine.step_n(n, world, entities)?;
+        *state_tick = tick_engine.tick();
+        Ok(metrics)
+    }
+
+    /// Percentile metrics over ticks stepped through the tick engine.
+    pub fn tick_metrics(&self) -> TickMetrics {
+        self.state.lock().map_or_else(
+            |_| TickMetrics::default(),
+            |state| state.tick_engine.metrics(),
+        )
+    }
+
+    /// Re-seeds the tick engine RNG (deterministic parity runs).
+    pub fn set_tick_seed(&self, seed: u64) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        state.tick_engine.reseed(seed);
+        Ok(())
+    }
+
+    /// Exports the recorded deterministic trace as `mchyper-trace-v1`
+    /// JSON compatible with `bun tools/parity-diff.ts`.
+    pub fn export_parity_trace_json(&self) -> String {
+        self.state.lock().map_or_else(
+            |_| TickEngine::default().export_parity_trace_json(),
+            |state| state.tick_engine.export_parity_trace_json(),
+        )
+    }
+
+    /// Spawns a live entity in the entity table (chunk-indexed).
+    pub fn spawn_entity(
+        &self,
+        kind: u16,
+        pos: [f64; 3],
+        vel: [f64; 3],
+    ) -> Result<EntityId, String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        state
+            .entities
+            .spawn(kind, pos, vel)
+            .map_err(|err| format!("spawn failed: {err:?}"))
+    }
+
+    /// Snapshot of one live entity record, if it resolves.
+    pub fn entity_snapshot(&self, id: EntityId) -> Option<mchyper_core::entity::EntityRecord> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.entities.get(id).copied())
     }
 
     /// The block state recorded in the world overlay at `pos`.

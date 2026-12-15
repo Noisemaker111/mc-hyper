@@ -7,12 +7,13 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use mchyper_server::server::{ServerConfig, serve};
+use mchyper_server::server::{HyperServer, ServerConfig, serve};
 
 const USAGE: &str = "Usage: mchyper-server [--version] [--help]";
 const SERVE_USAGE: &str = concat!(
     "       --serve --bind <addr> [--world <dir>] [--max-ticks <n>]\n",
-    "       [--motd <text>] [--max-players <n>] [--view-distance <n>]"
+    "       [--motd <text>] [--max-players <n>] [--view-distance <n>]\n",
+    "       --trace-ticks <n> --trace-out <path.json> [--world <dir>]"
 );
 
 /// Exercises each sibling crate once and reports whether every result
@@ -108,6 +109,89 @@ fn run_serve(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_trace(args: &[String]) -> ExitCode {
+    let mut ticks: Option<u64> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut world_dir: Option<PathBuf> = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        index += 1;
+        match flag {
+            "--trace-ticks" | "--trace-out" | "--world" => {
+                let Some(value) = args.get(index) else {
+                    return usage_error(&format!("missing value for {flag}"));
+                };
+                index += 1;
+                match flag {
+                    "--trace-ticks" => match value.parse::<u64>() {
+                        Ok(parsed) => ticks = Some(parsed),
+                        Err(error) => {
+                            return usage_error(&format!("invalid --trace-ticks value: {error}"));
+                        }
+                    },
+                    "--trace-out" => out = Some(PathBuf::from(value)),
+                    "--world" => world_dir = Some(PathBuf::from(value)),
+                    _ => return usage_error(&format!("unknown flag: {flag}")),
+                }
+            }
+            _ => return usage_error(&format!("unknown flag: {flag}")),
+        }
+    }
+    let (Some(ticks), Some(out)) = (ticks, out) else {
+        return usage_error("--trace-ticks <n> and --trace-out <path.json> are required");
+    };
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        world_dir,
+        ..ServerConfig::default()
+    };
+    let server = match HyperServer::start(config) {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!("mchyper-server failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let metrics = match server.step_ticks(ticks) {
+        Ok(metrics) => metrics,
+        Err(error) => {
+            eprintln!("mchyper-server tick failed: {error}");
+            server.shutdown();
+            return ExitCode::FAILURE;
+        }
+    };
+    let json = server.export_parity_trace_json();
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        eprintln!(
+            "mchyper-server failed: cannot create {}: {error}",
+            parent.display()
+        );
+        server.shutdown();
+        return ExitCode::FAILURE;
+    }
+    if let Err(error) = std::fs::write(&out, &json) {
+        eprintln!(
+            "mchyper-server failed: cannot write {}: {error}",
+            out.display()
+        );
+        server.shutdown();
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "trace written: {} ticks={} p50_us={} p95_us={}",
+        out.display(),
+        metrics.ticks_run,
+        metrics.p50_us,
+        metrics.p95_us
+    );
+    server.shutdown();
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -136,6 +220,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         [first, ..] if first == "--serve" => run_serve(&args[1..]),
+        [first, ..] if first == "--trace-ticks" => run_trace(&args),
         _ => {
             eprintln!("Unknown arguments: {}\n{USAGE}", args.join(" "));
             ExitCode::from(2)

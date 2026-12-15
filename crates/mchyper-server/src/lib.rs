@@ -8,7 +8,11 @@
 
 pub mod layouts_1_21_1;
 pub mod server;
+pub mod tick_engine;
 pub mod world_store;
 
 pub use server::{HyperServer, PlayerSnapshot, ServerConfig, ServerError, ServerSnapshot};
-pub use world_store::{SaveReceipt, WorldStats, WorldStore, WorldStoreError};
+pub use tick_engine::{
+    ModTickHook, TickContext, TickEngine, TickMetrics, TickTraceEntry, TracedEntity,
+};
+pub use world_store::{ChunkSummary, SaveReceipt, WorldStats, WorldStore, WorldStoreError};

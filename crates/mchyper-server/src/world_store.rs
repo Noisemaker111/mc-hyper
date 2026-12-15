@@ -15,7 +15,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use mchyper_core::BlockPos;
+use mchyper_core::{BlockPos, ChunkPos};
 use mchyper_world::mca::{McaError, RegionFile};
 
 /// File name of the block-mutation overlay inside the world directory.
@@ -78,6 +78,17 @@ pub struct SaveReceipt {
     pub overrides: usize,
     /// Total bytes written (regions + overlay).
     pub bytes: u64,
+}
+
+/// Real metadata for one populated `.mca` chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkSummary {
+    /// World chunk position.
+    pub pos: ChunkPos,
+    /// Chunk `DataVersion`, when present in its NBT.
+    pub data_version: Option<i32>,
+    /// Number of sections in the chunk NBT.
+    pub section_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -284,6 +295,53 @@ impl WorldStore {
     /// Records a block mutation at `pos`.
     pub fn set_block(&mut self, pos: BlockPos, state_id: i32) {
         self.overrides.insert(pos, state_id);
+    }
+
+    /// Every populated chunk position across loaded regions, sorted.
+    pub fn loaded_chunk_positions(&self) -> Vec<ChunkPos> {
+        let mut positions = Vec::new();
+        for entry in &self.regions {
+            for (index, chunk) in entry.region.chunks.iter().enumerate() {
+                if chunk.is_some() {
+                    let local_x = i32::try_from(index % 32).expect("slot local x < 32");
+                    let local_z = i32::try_from(index / 32).expect("slot local z < 32");
+                    positions.push(ChunkPos::new(
+                        entry.rx.wrapping_mul(32).wrapping_add(local_x),
+                        entry.rz.wrapping_mul(32).wrapping_add(local_z),
+                    ));
+                }
+            }
+        }
+        positions.sort();
+        positions
+    }
+
+    /// Real metadata for the chunk at `pos`, extracted from its hydrated
+    /// `RegionFile` NBT, or `None` when that chunk is not loaded.
+    pub fn chunk_summary(&self, pos: ChunkPos) -> Option<ChunkSummary> {
+        let rx = pos.x.div_euclid(32);
+        let rz = pos.z.div_euclid(32);
+        let entry = self.regions.iter().find(|e| e.rx == rx && e.rz == rz)?;
+        let local_x = pos.x.rem_euclid(32);
+        let local_z = pos.z.rem_euclid(32);
+        let index = usize::try_from(local_z.wrapping_mul(32).wrapping_add(local_x)).ok()?;
+        let chunk = entry.region.chunk(index)?;
+        Some(ChunkSummary {
+            pos,
+            data_version: chunk.data_version(),
+            section_count: chunk.section_count(),
+        })
+    }
+
+    /// Block-mutation overlay entries sorted by position.
+    pub fn block_overrides_sorted(&self) -> Vec<(BlockPos, i32)> {
+        let mut entries: Vec<(BlockPos, i32)> = self
+            .overrides
+            .iter()
+            .map(|(&pos, &state)| (pos, state))
+            .collect();
+        entries.sort_by_key(|(pos, _)| (pos.x, pos.y, pos.z));
+        entries
     }
 
     /// Loaded-region and overlay counts.

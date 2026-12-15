@@ -12,6 +12,7 @@ use mchyper_proto::loopback::HeadlessClient;
 use mchyper_proto::packets::ClientInformation;
 use mchyper_server::layouts_1_21_1;
 use mchyper_server::server::{HyperServer, ServerConfig};
+use mchyper_server::tick_engine::TickMetrics;
 use mchyper_server::world_store::WorldStore;
 use mchyper_world::mca::{COMPRESSION_ZLIB, RegionChunk, RegionFile};
 use mchyper_world::nbt::{NbtCompound, NbtRoot, NbtTag};
@@ -70,6 +71,102 @@ fn stone_default_state() -> i32 {
             || panic!("minecraft:stone missing from DEFAULT_BLOCK_STATES"),
             |&(_, id)| i32::try_from(id).expect("stone state id fits i32"),
         )
+}
+
+fn block_state_by_name(name: &str) -> i32 {
+    layouts_1_21_1::DEFAULT_BLOCK_STATES
+        .iter()
+        .find(|&&(block_name, _)| block_name == name)
+        .map_or_else(
+            || panic!("{name} missing from DEFAULT_BLOCK_STATES"),
+            |&(_, id)| i32::try_from(id).expect("block state id fits i32"),
+        )
+}
+
+fn pig_kind() -> u16 {
+    layouts_1_21_1::ENTITY_REGISTRY
+        .iter()
+        .find(|&&(_, name)| name == "minecraft:pig")
+        .map_or_else(
+            || panic!("minecraft:pig missing from ENTITY_REGISTRY"),
+            |&(id, _)| u16::try_from(id).expect("pig kind fits u16"),
+        )
+}
+
+fn run_tick_scenario(
+    tag: &str,
+) -> (
+    String,
+    TickMetrics,
+    mchyper_core::entity::EntityRecord,
+    Vec<(BlockPos, i32)>,
+) {
+    let world_dir = temp_world_dir(tag);
+    let server = HyperServer::start(ServerConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        world_dir: Some(world_dir.clone()),
+        ..ServerConfig::default()
+    })
+    .expect("start tick scenario server");
+    server
+        .set_tick_seed(0x4D43_4859_5045_5201)
+        .expect("set tick seed");
+    let entity_id = server
+        .spawn_entity(pig_kind(), [8.0, 64.0, 8.0], [0.5, 0.0, -0.25])
+        .expect("spawn moving entity");
+    assert_eq!(
+        server
+            .entity_snapshot(entity_id)
+            .expect("entity before ticks")
+            .chunk,
+        ChunkPos::new(0, 0)
+    );
+    let stone = block_state_by_name("minecraft:stone");
+    let cobble = block_state_by_name("minecraft:cobblestone");
+    let mut placed: i32 = 0;
+    server
+        .register_tick_hook(
+            "place_every_5",
+            Box::new(
+                move |ctx: &mut mchyper_server::tick_engine::TickContext<'_>| {
+                    if ctx.tick.get().is_multiple_of(5) {
+                        let state = if placed % 2 == 0 { stone } else { cobble };
+                        let pos = BlockPos::new(placed, 64, 0);
+                        ctx.world.set_block(pos, state);
+                        ctx.emitted_packets
+                            .push(format!("block_update:{},{},{}", pos.x, pos.y, pos.z));
+                        placed += 1;
+                    }
+                    Ok(())
+                },
+            ),
+        )
+        .expect("register tick hook");
+    let metrics = server.step_ticks(20).expect("step 20 ticks");
+    let record = server
+        .entity_snapshot(entity_id)
+        .expect("entity after ticks");
+    server.check_invariants().expect("invariants after ticks");
+    let expected = vec![
+        (BlockPos::new(0, 64, 0), stone),
+        (BlockPos::new(1, 64, 0), cobble),
+        (BlockPos::new(2, 64, 0), stone),
+        (BlockPos::new(3, 64, 0), cobble),
+    ];
+    for &(pos, state) in &expected {
+        assert_eq!(server.get_block(pos), Some(state), "block at {pos:?}");
+    }
+    let overrides = server.state_snapshot().world.overrides;
+    assert_eq!(overrides, 4, "mod hook must mutate exactly 4 blocks");
+    let trace = server.export_parity_trace_json();
+    assert!(
+        trace.contains("\"schema\":\"mchyper-trace-v1\""),
+        "trace={trace}"
+    );
+    server.shutdown();
+    let removed = std::fs::remove_dir_all(&world_dir);
+    assert!(removed.is_ok(), "cleanup temp tick world failed");
+    (trace, metrics, record, expected)
 }
 
 #[test]
@@ -279,4 +376,71 @@ fn real_vanilla_1_21_1_world_loads_fast() {
         elapsed < Duration::from_millis(2000),
         "vanilla world load too slow: {elapsed:?}"
     );
+}
+
+#[test]
+fn tick_engine_mod_hook_determinism_and_parity_json() {
+    let (trace_a, metrics_a, record_a, blocks_a) = run_tick_scenario("tick-a");
+    let (trace_b, metrics_b, record_b, blocks_b) = run_tick_scenario("tick-b");
+    assert_eq!(
+        record_a.pos,
+        [18.0, 64.0, 3.0],
+        "entity moved +10 X, -5 Z in 20 ticks"
+    );
+    assert_eq!(record_a.pos[0] - 8.0, 10.0);
+    assert_eq!(record_a.pos[2] - 8.0, -5.0);
+    assert_eq!(
+        record_a.chunk,
+        ChunkPos::new(1, 0),
+        "entity crossed into chunk (1,0)"
+    );
+    assert_eq!(record_b.pos, record_a.pos);
+    assert_eq!(blocks_a.len(), 4);
+    assert_eq!(blocks_a, blocks_b);
+    assert_eq!(trace_a, trace_b, "parity traces must be byte-identical");
+    assert_eq!(metrics_a.ticks_run, 20);
+    for metrics in [&metrics_a, &metrics_b] {
+        assert!(metrics.p50_us < 50_000, "p50_us={}", metrics.p50_us);
+        assert!(metrics.p95_us < 50_000, "p95_us={}", metrics.p95_us);
+    }
+    eprintln!(
+        "tick determinism: p50_us={} p95_us={} max_us={} trace_bytes={}",
+        metrics_a.p50_us,
+        metrics_a.p95_us,
+        metrics_a.max_us,
+        trace_a.len()
+    );
+}
+
+#[test]
+fn real_vanilla_world_chunk_summaries() {
+    let region_dir = Path::new(VANILLA_REGION_DIR);
+    if !region_dir.is_dir() {
+        eprintln!("skipping vanilla chunk summaries: {VANILLA_REGION_DIR} not present");
+        return;
+    }
+    let store = WorldStore::open(region_dir).expect("open real vanilla region");
+    let positions = store.loaded_chunk_positions();
+    eprintln!("vanilla loaded_chunk_positions={}", positions.len());
+    assert_eq!(positions.len(), 2809);
+    let first = positions.first().copied().expect("first loaded chunk");
+    let summary = store.chunk_summary(first).expect("first chunk summary");
+    eprintln!(
+        "vanilla chunk_summary pos=({},{}) data_version={:?} section_count={}",
+        summary.pos.x, summary.pos.z, summary.data_version, summary.section_count
+    );
+    assert_eq!(summary.pos, first);
+    assert!(
+        summary.data_version.is_some_and(|v| v == 3955 || v > 0),
+        "data_version={:?}",
+        summary.data_version
+    );
+    assert!(summary.section_count > 0, "section_count must be > 0");
+    assert!(chunk_summary_missing_is_none(&store));
+}
+
+fn chunk_summary_missing_is_none(store: &WorldStore) -> bool {
+    store
+        .chunk_summary(ChunkPos::new(1_000_000, 1_000_000))
+        .is_none()
 }
