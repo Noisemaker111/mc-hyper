@@ -4,6 +4,7 @@
 //! family, or a zero shape hash never matches anything, and a non-zero
 //! row only matches a byte-identical candidate shape.
 
+pub mod bundle;
 pub mod loader;
 pub mod map_jsonl;
 pub mod optimize;
