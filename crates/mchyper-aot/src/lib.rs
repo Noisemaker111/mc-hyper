@@ -5,6 +5,9 @@
 //! counting compiler that exercises the contract end to end; real
 //! lowering lands in later waves behind the same trait.
 
+pub mod cranelift_jit;
+pub mod interp;
+
 pub use mchyper_ir::IrFunc;
 
 /// One unit of compilation: a single IR function plus (later) the target
