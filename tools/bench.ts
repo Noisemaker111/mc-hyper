@@ -275,7 +275,15 @@ function snapshotAgent(value: string, dir: string) {
   copyFileSync(src, jar);
   const lib = join(dirname(src), "libmchyper.so");
   if (existsSync(lib)) copyFileSync(lib, join(into, "libmchyper.so"));
-  return { jar, arg: jar + (m[2] ?? ""), sha256: createHash("sha256").update(readFileSync(jar)).digest("hex") };
+  let opts = m[2] ?? "";
+  opts = opts.replace(/([=,])map=([^,]+)/, (_all, sep, p) => {
+    const abs = resolve(p);
+    if (!existsSync(abs)) throw new Error(`server map ${abs} does not exist`);
+    const dst = join(into, basename(abs));
+    copyFileSync(abs, dst);
+    return `${sep}map=${dst}`;
+  });
+  return { jar, arg: jar + opts, sha256: createHash("sha256").update(readFileSync(jar)).digest("hex") };
 }
 
 async function runOnce(o: RunOpts) {

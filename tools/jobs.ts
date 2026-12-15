@@ -78,6 +78,14 @@ export const RECIPES: Record<string, Recipe> = {
       ["tools/map/exercise.ts", "map/atm10-8.7.jsonl", "--target", "pack:atm10-8.7", "--scenario", "lived-in", "--base", "pipes=200,extractors=10,destinations=20,drawers=64,mobs=40,items=100", "--no-wait", "--tag", "lived-in-smoke"],
     ],
   },
+  "map-f1-ab": {
+    about: "Server Map M3 A/B: stock vs MC Hyper (G1 + F1 indexed-list map) on ATM10 8.7 lived-in base, 2 interleaved repeats",
+    steps: [
+      ["tools/agent-build.ts"],
+      ["tools/bench.ts", "ab", "--target", "pack:atm10-8.7", "--scenario", "lived-in", "--repeat", "2", "--b-name", "hyper-f1", "--b-agent", "build/mc-hyper.jar=map=map/atm10-8.7.jsonl,mapMode=fixed"],
+    ],
+    quiet: true,
+  },
   // ---- smoke: each tool's smallest real case (CI on a bare container, and before handing a change to a timed job) ----
   "smoke-chunks": { about: "chunks.ts: vanilla 1.21.1, 2x2 new chunks, 1 round", steps: [["tools/chunks.ts", "--server", "vanilla:1.21.1", "--chunks", "2", "--rounds", "1", "--no-wait"]] },
   "smoke-bench": { about: "bench.ts: vanilla 1.21.1, smoke scenario (1 base, 2 bots, 10 s)", steps: [["tools/bench.ts", "run", "--target", "vanilla-1.21.1", "--scenario", "smoke", "--heap", "2048", "--no-wait"]] },
