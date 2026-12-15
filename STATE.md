@@ -2,15 +2,21 @@
 
 Updated: `2026-12-15` | Branch: `t3/continue-unfinished-work` (based on `hyper-v1`) | Vision: `NORTH_STAR.md` | Plan: `docs/PLAN_PHASE0.md`.
 
-## Active Stage: Phase 0 — Micro-to-Macro Rewrite Tooling (Pure-Rust Zero-JVM Pivot)
+## Active Stage: Phase 0 Complete -> Phase 1 Ready (Pure-Rust Zero-JVM Rewrite)
 
-Jon locked the full project vision on `2026-12-15`: **100% pure-Rust, zero-JVM Minecraft server rewritten for mods (10× faster)** with a **Rust MMT compatibility + Server Map auto-optimization layer** accepting **both `.jar` bytecode and `.java` source mods**. Per Jon's directive, we consulted OpenARK (`33.4 GB -> 4.3 GB`, `28/28` `$0` Ember wins) and Tokens & Context (49.7B-token forensics) first and are building the Phase 0 Perpetual Toolshed before bulk server/compiler code.
+Jon locked the full project vision on `2026-12-15`: **100% pure-Rust, zero-JVM Minecraft server rewritten for mods (10× faster)** with a **Rust MMT compatibility + Server Map auto-optimization layer** accepting **both `.jar` bytecode and `.java` source mods**.
 
-### Phase 0 Workbench (4 parallel `$0` Ember worktrees)
-- [ ] **Wave 0A:** `tools/cargo-sift.ts` (compact `<=8`-error Cargo JSON sift) + `tools/crate-shovel.ts` (`cargo metadata` DAG & disjoint ownership checker).
-- [ ] **Wave 0B:** `tools/mod-scoop.ts` (`<=2 KB` `.jar`/`.java` IR/Mixin/symbol scoop) + `tools/aot-bucket.ts` (tiered `.jar`+`.java` AOT regression bucket + anti-stub gate).
-- [ ] **Wave 0C:** `tools/parity-diff.ts` (first-divergence golden bucket + read-only `fixtures/golden/` anti-Goodharting guard).
-- [ ] **Wave 0D:** `crates/*` pure-Rust workspace skeleton (`warnings = "deny"`) + `tools/native-check.ts` (batched local/cloud Rust+TS gate) + `tools/land.ts` (batch worktree lander).
+### Phase 0 Perpetual Toolshed (DONE — 4/4 parallel `$0` Ember worktrees, 0 conflicts)
+- [x] **Wave 0A:** `tools/cargo-sift.ts` (deduped `<=8`-error Cargo JSON sift) + `tools/crate-shovel.ts` (`cargo metadata` DAG & disjoint brief scope checker).
+- [x] **Wave 0B:** `tools/mod-scoop.ts` (`<=2 KB` `.jar`/`.class`/`.java` IR/Mixin/symbol scoop) + `tools/aot-bucket.ts` (tiered AOT regression bucket + anti-stub gate, `28` fixtures, `stubs=0`).
+- [x] **Wave 0C:** `tools/parity-diff.ts` (first-divergence golden differ + `--negative-control` + read-only `fixtures/golden/` anti-Goodharting guard).
+- [x] **Wave 0D:** 8-crate pure-Rust workspace (`crates/*`, `warnings = "deny"`, `34` Rust tests, clippy clean, `mchyper-server 0.1.0 (pure Rust, zero JVM)`) + `tools/native-check.ts` + `tools/land.ts`.
+
+### Next Stage: Phase 1 — Ground-Truth Extractors & Sub-2s Verification Harness
+- Auto-generated vanilla/mod wire & registry tables (`mchyper-proto`, `mchyper-core`) from pinned Minecraft/mod artifacts with non-zero round-trip tests per packet.
+- Whole-engine decompiled source index for instant symbol lookups (no serial bytecode hunts).
+- Sub-second headless loopback wire client (`mchyper-proto`) proving login -> gameplay -> save -> reload in `<2s`.
+- Real `.mca` world/save auditor (`mchyper-world`) + 10k-step seeded property fuzzer with planted-bug self-check.
 
 ### Completed Reference Assets (reused as stock baselines & Server Map data)
 - **Server Map M1–M4 (`map/atm10-8.7.jsonl`):** `2,149` structural rows across `468` ATM10 jars (`7/7` expect cases), `352/714` F1 rows planned (`5/5` Pipez & Functional Storage expect cases), `tools/map/{scan,inspect,exercise,fix,show}.ts`, `ShapeHash` bit-exact across TS & Java (`37/37` fixtures + `54/54` ATM10 methods).
