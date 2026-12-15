@@ -1,49 +1,26 @@
-# MC Hyper state
+# MC Hyper State
 
-Live workbench on `hyper-v1` (updated `2026-12-15`). Goal and floor: `NORTH_STAR.md`. Measurements: `PERF.md`. Completed stages and ruled-out experiments: `docs/HISTORY.md`.
+Updated: `2026-12-15` | Branch: `t3/continue-unfinished-work` (based on `hyper-v1`) | Vision: `NORTH_STAR.md` | Plan: `docs/PLAN_PHASE0.md`.
 
-## Active focus: Server Map (M1–M4 built; quiet ATM10 proof & promotion next)
+## Active Stage: Phase 0 — Micro-to-Macro Rewrite Tooling (Pure-Rust Zero-JVM Pivot)
 
-Jon shifted the server track on `2026-12-14` to the Server Map (`docs/server-map.md`): run universal bytecode finders and fix families ahead of time over real modpacks, measure and prove every fix per jar hash, and load proven rows as data with zero analysis at server startup.
+Jon locked the full project vision on `2026-12-15`: **100% pure-Rust, zero-JVM Minecraft server rewritten for mods (10× faster)** with a **Rust MMT compatibility + Server Map auto-optimization layer** accepting **both `.jar` bytecode and `.java` source mods**. Per Jon's directive, we consulted OpenARK (`33.4 GB -> 4.3 GB`, `28/28` `$0` Ember wins) and Tokens & Context (49.7B-token forensics) first and are building the Phase 0 Perpetual Toolshed before bulk server/compiler code.
 
-- M1 landed (`b82eda7`): `bun tools/map/scan.ts` scanned all `468` ATM10 8.7 jars offline and wrote `2,149` `found` rows in `map/atm10-8.7.jsonl` (`F1` `714`, `F2` `71`, `F3` `1,049`, `F4` `315`), matching `7/7` known real-lag cases (`map/atm10-8.7.expect.json`). Known M1 follow-ups: scanner RSS (`8.3 GB`) and `F2` recursive walks.
-- M2 landed: merged `lived-in-base` (`tools/base/` + `bench.ts --scenario lived-in`) and built `tools/map/exercise.ts` + `cost.ts`. Live ATM10 8.7 `lived-in-smoke` (`pipes=200,drawers=64`, `results/20261215-214632-pack-atm10-8.7-lived-in-stock-prof.jsonl`) passed every base proof (`200/200` pipes connected, `20/20` destinations fed, `64/64` drawers linked + AE2 import moving items, `40/40` mobs, `100/100` items) and measured real action spikes (`76 ms` quiet p50 -> `207–268 ms` p50 on pipe-place/break, AE2 insert, and controller click, `2,398.5 ms` max).
-- G1 + M3 F1 + M4 landed: merged `track-with-mixins` (G1 mixin-safe residual tracking + pass 2 non-final/non-private position barrier), implemented the F1 indexed-list fix family (`IndexedArrayList`/`IndexedLinkedList` with runtime `equals`/`hashCode` guard + shadow verification, byte-exact `ShapeHash`, `ServerMap` loader, `F1Patch`, `tools/map/fix.ts`) and `tools/map/show.ts`. Verified: `35/35` Java tests pass across JDK 8/17/21/25 (JDK + native), vanilla 1.21.1 oracle parity `SAME` (`0/310` entities, `0/5,581` blocks), `ShapeHash` bit-identical TS vs Java (`37/37` fixtures + `54/54` real ATM10 methods), and `352/714` ATM10 F1 rows planned in `map/atm10-8.7.jsonl` (including `5/5` Pipez & Functional Storage expect cases).
-- Next: run quiet `map-exercise` (full-size lived-in base attaching `ms/tick` to `map/atm10-8.7.jsonl`) and `map-f1-ab` (interleaved stock vs MC Hyper G1+F1 on ATM10 lived-in base) to promote proven rows, then build `F2`–`F4` fix families and `mmt server` integration.
+### Phase 0 Workbench (4 parallel `$0` Ember worktrees)
+- [ ] **Wave 0A:** `tools/cargo-sift.ts` (compact `<=8`-error Cargo JSON sift) + `tools/crate-shovel.ts` (`cargo metadata` DAG & disjoint ownership checker).
+- [ ] **Wave 0B:** `tools/mod-scoop.ts` (`<=2 KB` `.jar`/`.java` IR/Mixin/symbol scoop) + `tools/aot-bucket.ts` (tiered `.jar`+`.java` AOT regression bucket + anti-stub gate).
+- [ ] **Wave 0C:** `tools/parity-diff.ts` (first-divergence golden bucket + read-only `fixtures/golden/` anti-Goodharting guard).
+- [ ] **Wave 0D:** `crates/*` pure-Rust workspace skeleton (`warnings = "deny"`) + `tools/native-check.ts` (batched local/cloud Rust+TS gate) + `tools/land.ts` (batch worktree lander).
 
-## Paused unmerged branches
+### Completed Reference Assets (reused as stock baselines & Server Map data)
+- **Server Map M1–M4 (`map/atm10-8.7.jsonl`):** `2,149` structural rows across `468` ATM10 jars (`7/7` expect cases), `352/714` F1 rows planned (`5/5` Pipez & Functional Storage expect cases), `tools/map/{scan,inspect,exercise,fix,show}.ts`, `ShapeHash` bit-exact across TS & Java (`37/37` fixtures + `54/54` ATM10 methods).
+- **Lived-in ATM10 Base (`tools/base/`):** live-proven on ATM10 8.7 (`results/20261215-214632-pack-atm10-8.7-lived-in-stock-prof.jsonl`: `200/200` pipes connected, `64/64` drawers linked + AE2 import working, `76 ms` quiet p50 -> `207–268 ms` p50 action spikes, `2.4 s` max click).
+- **Archived Java Add-On (`agent/`):** G1 mixin-safe tracking + F1 indexed-list rewrite (`35/35` tests across JDK 8/17/21/25, vanilla 1.21.1 oracle `SAME`). Kept as reference/comparison baseline; new server & MMT runtime is 100% Rust.
 
-Each paused branch is on `origin` (`lived-in-base` and `track-with-mixins` are now integrated):
-
-| branch | scope | status | next step |
-| --- | --- | --- | --- |
-| `origin/t3/warm-start` | Stage 7.0 checkpoint/restore fast startup | prototype (`c98afb4`) | paused; revisit when startup work resumes |
-| `origin/t3/ram-census` | Stage 6.0 heap root paths and duplicate-array census | dev-box branch (`7b8720c`) | paused; revisit when memory work resumes |
-
-## Queued quiet-machine recipes
-
-Quiet timing runs work from Jon's PC via `compute --need quiet,cpu:16g -- tools/job.sh <recipe>` (Boat.dev, Colab, and GCP are live from PC; `dev-box` only runs `--no-wait` correctness checks).
-
-- `map-exercise`: full ATM10 8.7 lived-in base with profiling, attaching real `ms/tick` to `map/atm10-8.7.jsonl`.
-- `map-f1-ab`: interleaved stock vs MC Hyper (`G1` + `F1` map) on ATM10 8.7 lived-in base (`2` repeats).
-- `atm10-ticks`: main-thread stage and mod-owner breakdown for ATM10 Load/Super-Heavy vs vanilla 1.21.1 Load.
-- `agent-ab`: interleaved stock vs `mc-hyper.jar` on ATM10 Load and Super-Heavy (`3` repeats each).
-- `density-fill`: quiet timing for merged `CompiledAquifer` + `CompiledFill` (`3c89899`).
-- `census-limits`: multi-thread chunk-gen and ZGC census steps.
-
-## Current baselines (`1,024` new chunks, quiet 8-vCPU)
+## Reference Baselines (`1,024` new chunks, quiet 8-vCPU)
 
 | server | chunk gen | start-up | peak RAM | notes |
 | --- | --- | --- | --- | --- |
-| Calcite 26.4 | `5.9–6.1 s` | `<1 s` | `0.3 GB` | Rust vanilla bar (no mods) |
-| Vanilla 26.4 | `18.6–19.4 s` | `~16 s` | `1.1 GB` | stock reference |
+| Calcite 26.4 | `5.9–6.1 s` | `<1 s` | `0.3 GB` | Rust vanilla bar (no mods, AGPL ref only) |
 | Vanilla 1.21.1 | `37.5–38.7 s` | `16–18 s` | `1.1 GB` | ATM10 base version |
-| ATM10 8.7 (468 mods) | `86–88 s` | `151–166 s` | `8.0–8.5 GB` | `31%` GC/JIT, `29%` noise/density, `14%` features, `7%` surface |
-
-## Open question for Jon
-
-- Third-party performance mods that ATM10 omits (`C2ME`, `Lithium` NeoForge): include a measured recommendation report, or keep MC Hyper strictly standalone?
-
-## Client track (`client-v1`, PR #2)
-
-Separate rendering track targeting `144+ Hz` on RTX 3070 via hidden desktop (`pc-sandbox`). Heavy-scene profiling ranked mob farms (`3,000` mobs at `38–62 FPS`) as the top drop below `144 Hz`, driven by render-thread Java entity posing and vertex building (`57–69%`), with block-entity rooms second. Next slice: walking-mob baseline on `pc-sandbox` once reachable, then GPU-instanced entities.
+| ATM10 8.7 (468 mods) | `86–88 s` | `151–166 s` | `8.0–8.5 GB` | Target to beat by ~10× in pure Rust |
