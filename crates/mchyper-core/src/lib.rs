@@ -3,6 +3,9 @@
 //! RNG. No external dependencies; everything here is `Copy`-friendly value
 //! semantics so JNI batches can move plain data across the boundary.
 
+pub mod entity;
+pub mod inventory;
+
 /// A block position in world coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct BlockPos {
@@ -45,7 +48,7 @@ impl BlockPos {
 }
 
 /// A chunk column position.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct ChunkPos {
     /// Chunk column east-west index.
     pub x: i32,

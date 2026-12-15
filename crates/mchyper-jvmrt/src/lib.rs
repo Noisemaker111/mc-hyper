@@ -76,6 +76,78 @@ impl<T: Clone + Eq + Hash> IndexedVec<T> {
         self.dirty = false;
     }
 
+    /// Removes and returns the last item, or `None` when empty.
+    pub fn pop(&mut self) -> Option<T> {
+        let popped = self.items.pop();
+        if popped.is_some() {
+            self.dirty = true;
+        }
+        popped
+    }
+
+    /// Removes the item at `index`, preserving order of the rest.
+    ///
+    /// # Panics
+    /// Panics if `index` is out of bounds (same as `Vec::remove`).
+    pub fn remove(&mut self, index: usize) -> T {
+        let removed = self.items.remove(index);
+        self.dirty = true;
+        removed
+    }
+
+    /// Removes the item at `index` by swapping in the last item.
+    /// Order of the remaining items is not preserved.
+    ///
+    /// # Panics
+    /// Panics if `index` is out of bounds (same as `Vec::swap_remove`).
+    pub fn swap_remove(&mut self, index: usize) -> T {
+        let removed = self.items.swap_remove(index);
+        self.dirty = true;
+        removed
+    }
+
+    /// Inserts `value` at `index`, shifting later items right.
+    /// `index == len` appends.
+    ///
+    /// # Panics
+    /// Panics if `index > len` (same as `Vec::insert`).
+    pub fn insert(&mut self, index: usize, value: T) {
+        self.items.insert(index, value);
+        self.dirty = true;
+    }
+
+    /// Removes the first occurrence of `value` in insertion order,
+    /// using the hash index when it is warm. Returns whether a
+    /// matching item was present.
+    pub fn remove_first(&mut self, value: &T) -> bool {
+        match self.index_of(value) {
+            Some(position) => {
+                self.remove(position);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// First position holding `value`, in insertion order.
+    pub fn index_of(&mut self, value: &T) -> Option<usize> {
+        self.ensure_index();
+        self.index.get(value).and_then(|positions| positions.first().copied())
+    }
+
+    /// Last position holding `value`, in insertion order.
+    pub fn last_index_of(&mut self, value: &T) -> Option<usize> {
+        self.ensure_index();
+        self.index.get(value).and_then(|positions| positions.last().copied())
+    }
+
+    /// Removes every item.
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.index.clear();
+        self.dirty = true;
+    }
+
     /// Every position holding `value`, in insertion order (duplicates
     /// included). Empty when the value was never pushed.
     pub fn positions_of(&mut self, value: &T) -> &[usize] {
@@ -169,6 +241,30 @@ mod tests {
         sections.push(SectionIdx::from_block_y(-20));
         assert_eq!(sections.count_of(&SectionIdx::new(-1)), 1);
         assert!(sections.contains(&SectionIdx::new(-2)));
+    }
+
+    #[test]
+    fn mutations_keep_index_consistent_across_duplicates() {
+        let mut v = words();
+        assert_eq!(v.index_of(&"a"), Some(0));
+        assert_eq!(v.last_index_of(&"a"), Some(5));
+        assert_eq!(v.remove(0), "a");
+        assert_eq!(v.items(), &["b", "a", "c", "b", "a"]);
+        assert_eq!(v.positions_of(&"a"), &[1, 4]);
+        assert!(v.remove_first(&"a"));
+        assert_eq!(v.items(), &["b", "c", "b", "a"]);
+        assert_eq!(v.positions_of(&"a"), &[3]);
+        assert!(!v.remove_first(&"missing"));
+        v.insert(1, "a");
+        assert_eq!(v.items(), &["b", "a", "c", "b", "a"]);
+        assert_eq!(v.swap_remove(0), "b");
+        assert_eq!(v.items(), &["a", "a", "c", "b"]);
+        assert_eq!(v.pop(), Some("b"));
+        assert_eq!(v.count_of(&"a"), 2);
+        v.clear();
+        assert!(v.is_empty());
+        assert_eq!(v.pop(), None);
+        assert!(!v.contains(&"a"));
     }
 
     #[test]
