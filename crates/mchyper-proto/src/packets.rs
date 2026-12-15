@@ -586,3 +586,183 @@ impl Packet for PlayDisconnect {
         Ok(packet)
     }
 }
+
+/// Clientbound login set-compression (Login 0x03): switches the
+/// connection to threshold compression from the next packet onward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetCompression {
+    /// Compression threshold in bytes; packets at or above it are
+    /// zlib-compressed, smaller ones are sent verbatim.
+    pub threshold: i32,
+}
+
+impl Packet for SetCompression {
+    const ID: i32 = 0x03;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_varint(self.threshold);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            threshold: r.read_varint()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Clientbound level chunk with light (Play 0x27, 1.21.1): one full
+/// chunk column of section data plus its light masks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkDataPacket {
+    /// Chunk column x coordinate.
+    pub chunk_x: i32,
+    /// Chunk column z coordinate.
+    pub chunk_z: i32,
+    /// Serialized heightmaps NBT bytes (VarInt length-prefixed).
+    pub heightmaps_nbt: Vec<u8>,
+    /// Serialized chunk-section data bytes (VarInt length-prefixed).
+    pub section_data: Vec<u8>,
+    /// Number of block entities carried separately from the sections.
+    pub block_entity_count: i32,
+    /// Sky-light section bitmask words (VarInt count + big-endian i64s).
+    pub sky_light_mask: Vec<i64>,
+    /// Block-light section bitmask words (VarInt count + big-endian i64s).
+    pub block_light_mask: Vec<i64>,
+}
+
+fn write_i64_vec(w: &mut WireWriter, values: &[i64]) {
+    w.write_varint(i32::try_from(values.len()).unwrap_or(i32::MAX));
+    for value in values {
+        w.write_i64(*value);
+    }
+}
+
+fn read_i64_vec(r: &mut WireReader<'_>) -> Result<Vec<i64>, ProtoError> {
+    let count = r.read_varint()?;
+    if count < 0 {
+        return Err(ProtoError::InvalidData);
+    }
+    let mut out = Vec::new();
+    for _ in 0..count {
+        out.push(r.read_i64()?);
+    }
+    Ok(out)
+}
+
+impl Packet for ChunkDataPacket {
+    const ID: i32 = 0x27;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_i32(self.chunk_x);
+        w.write_i32(self.chunk_z);
+        w.write_byte_slice(&self.heightmaps_nbt);
+        w.write_byte_slice(&self.section_data);
+        w.write_varint(self.block_entity_count);
+        write_i64_vec(&mut w, &self.sky_light_mask);
+        write_i64_vec(&mut w, &self.block_light_mask);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            chunk_x: r.read_i32()?,
+            chunk_z: r.read_i32()?,
+            heightmaps_nbt: r.read_byte_slice()?,
+            section_data: r.read_byte_slice()?,
+            block_entity_count: r.read_varint()?,
+            sky_light_mask: read_i64_vec(&mut r)?,
+            block_light_mask: read_i64_vec(&mut r)?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Clientbound set chunk cache center (Play 0x54, 1.21.1): recenters
+/// the client's chunk loading around this column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetCenterChunk {
+    /// New center chunk x coordinate.
+    pub chunk_x: i32,
+    /// New center chunk z coordinate.
+    pub chunk_z: i32,
+}
+
+impl Packet for SetCenterChunk {
+    const ID: i32 = 0x54;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_i32(self.chunk_x);
+        w.write_i32(self.chunk_z);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            chunk_x: r.read_i32()?,
+            chunk_z: r.read_i32()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Clientbound synchronize player position (Play 0x40, 1.21.1):
+/// teleports/syncs the player to an absolute position and rotation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SynchronizePlayerPosition {
+    /// Player x coordinate.
+    pub x: f64,
+    /// Player y coordinate.
+    pub y: f64,
+    /// Player z coordinate.
+    pub z: f64,
+    /// Player yaw in degrees.
+    pub yaw: f32,
+    /// Player pitch in degrees.
+    pub pitch: f32,
+    /// Relative-movement flag bitmask.
+    pub flags: u8,
+    /// Teleport id the client echoes in its confirmation packet.
+    pub teleport_id: i32,
+}
+
+impl Packet for SynchronizePlayerPosition {
+    const ID: i32 = 0x40;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_f64(self.x);
+        w.write_f64(self.y);
+        w.write_f64(self.z);
+        w.write_f32(self.yaw);
+        w.write_f32(self.pitch);
+        w.write_u8(self.flags);
+        w.write_varint(self.teleport_id);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            x: r.read_f64()?,
+            y: r.read_f64()?,
+            z: r.read_f64()?,
+            yaw: r.read_f32()?,
+            pitch: r.read_f32()?,
+            flags: r.read_u8()?,
+            teleport_id: r.read_varint()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}

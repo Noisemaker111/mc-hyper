@@ -5,7 +5,11 @@
 //! returns [`ProtoError`] instead of panicking on truncated or malformed
 //! input.
 
-use std::io::Read;
+use std::io::{Read, Write as _};
+
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 
 use crate::{ProtoError, decode_varint, encode_varint};
 
@@ -464,5 +468,117 @@ pub fn read_frame_from<R: Read>(
     Ok(RawFrame {
         packet_id,
         payload: body[id_used..].to_vec(),
+    })
+}
+
+fn varint_len(value: i32) -> usize {
+    encode_varint(value).len()
+}
+
+/// Encodes one threshold-compressed frame (Minecraft compression framing).
+///
+/// `inner = VarInt(packet_id) || payload`. Below `threshold` the frame is
+/// stored verbatim with a zero `data_length`; at or above it, `inner` is
+/// zlib-compressed. `threshold < 0` disables compression entirely and
+/// falls back to plain [`encode_frame`].
+pub fn encode_compressed_frame(
+    packet_id: i32,
+    payload: &[u8],
+    threshold: i32,
+) -> Result<Vec<u8>, ProtoError> {
+    if threshold < 0 {
+        return Ok(encode_frame(packet_id, payload));
+    }
+    let mut inner = encode_varint(packet_id);
+    inner.extend_from_slice(payload);
+    let threshold_usize = threshold.cast_unsigned() as usize;
+    if inner.len() < threshold_usize {
+        // VarInt(1 + inner.len()) || VarInt(0) || inner ; the 1 is the
+        // VarInt length of the zero data_length field itself.
+        let mut out = encode_varint(len_as_i32(inner.len() + 1));
+        out.extend_from_slice(&encode_varint(0));
+        out.extend_from_slice(&inner);
+        return Ok(out);
+    }
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&inner).map_err(|_| ProtoError::Io)?;
+    let compressed = encoder.finish().map_err(|_| ProtoError::Io)?;
+    let body_len = varint_len(len_as_i32(inner.len())) + compressed.len();
+    let mut out = encode_varint(len_as_i32(body_len));
+    out.extend_from_slice(&encode_varint(len_as_i32(inner.len())));
+    out.extend_from_slice(&compressed);
+    Ok(out)
+}
+
+/// Reads one threshold-compressed frame; exact inverse of
+/// [`encode_compressed_frame`]. `threshold < 0` reads a plain frame via
+/// [`read_frame_from`]. Fails closed on negative or over-limit
+/// `data_length`, corrupt zlib, or a decompressed size that does not
+/// match the declared `data_length`.
+pub fn read_compressed_frame_from<R: Read>(
+    reader: &mut R,
+    threshold: i32,
+    max_packet_bytes: usize,
+) -> Result<RawFrame, ProtoError> {
+    if threshold < 0 {
+        return read_frame_from(reader, max_packet_bytes);
+    }
+    let mut len_bytes = [0u8; 5];
+    let mut len_used = 0usize;
+    let frame_len: i32 = loop {
+        let mut byte = [0u8; 1];
+        read_exact_or_truncated(reader, &mut byte)?;
+        len_bytes[len_used] = byte[0];
+        len_used += 1;
+        if byte[0] & 0x80 == 0 {
+            break decode_varint(&len_bytes[..len_used])?.0;
+        }
+        if len_used == 5 {
+            return Err(ProtoError::TooLong);
+        }
+    };
+    if frame_len < 0 {
+        return Err(ProtoError::InvalidData);
+    }
+    let frame_len = frame_len.cast_unsigned() as usize;
+    if frame_len > max_packet_bytes {
+        return Err(ProtoError::TooLarge);
+    }
+    let mut body = Vec::with_capacity(frame_len);
+    let mut chunk = [0u8; 4096];
+    let mut left = frame_len;
+    while left > 0 {
+        let want = left.min(chunk.len());
+        read_exact_or_truncated(reader, &mut chunk[..want])?;
+        body.extend_from_slice(&chunk[..want]);
+        left -= want;
+    }
+    let (data_length, used) = decode_varint(&body)?;
+    if data_length < 0 {
+        return Err(ProtoError::InvalidData);
+    }
+    let data_length = data_length.cast_unsigned() as usize;
+    if data_length > max_packet_bytes {
+        return Err(ProtoError::TooLarge);
+    }
+    let rest = &body[used..];
+    let inner = if data_length == 0 {
+        rest.to_vec()
+    } else {
+        let cap = (data_length as u64).saturating_add(1);
+        let mut decoder = ZlibDecoder::new(rest).take(cap);
+        let mut out = Vec::with_capacity(data_length.min(8192));
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|_| ProtoError::InvalidData)?;
+        if out.len() != data_length {
+            return Err(ProtoError::InvalidData);
+        }
+        out
+    };
+    let (packet_id, id_used) = decode_varint(&inner)?;
+    Ok(RawFrame {
+        packet_id,
+        payload: inner[id_used..].to_vec(),
     })
 }
