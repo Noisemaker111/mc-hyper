@@ -11,7 +11,7 @@ import { Corpus, type Row } from "../map/corpus.ts";
 
 const FIX = join(ROOT, "tools", "map", "fixtures");
 const walk = (d: string): string[] => readdirSync(d).flatMap((f) => statSync(join(d, f)).isDirectory() ? walk(join(d, f)) : [join(d, f)]);
-const load = (set: string) => walk(join(FIX, "classes", set)).filter((f) => f.endsWith(".class")).map((f) => ({ name: relative(join(FIX, "classes", set), f).slice(0, -6), buf: readFileSync(f) }));
+const load = (set: string) => walk(join(FIX, "classes", set)).filter((f) => f.endsWith(".class")).map((f) => ({ name: relative(join(FIX, "classes", set), f).replaceAll("\\", "/").slice(0, -6), buf: readFileSync(f) }));
 const entries = (cls: { name: string; buf: Buffer }[]): Entry[] => cls.map((c) => ({ name: `${c.name}.class`, size: c.buf.length, read: () => c.buf }));
 
 function scan(): Row[] {
@@ -30,7 +30,7 @@ const at = (finder: string, cls: string, method?: string) => rows.filter((r) => 
 
 test("every fixture source has its compiled class (rebuild: bun tools/map/fixtures.ts)", () => {
   for (const set of ["platform", "mod", "other"]) {
-    const src = walk(join(FIX, "src", set)).filter((f) => f.endsWith(".java")).map((f) => relative(join(FIX, "src", set), f).slice(0, -5));
+    const src = walk(join(FIX, "src", set)).filter((f) => f.endsWith(".java")).map((f) => relative(join(FIX, "src", set), f).replaceAll("\\", "/").slice(0, -5));
     const cls = new Set(load(set).map((c) => c.name));
     for (const s of src) expect(cls.has(s), `${set}/${s}`).toBe(true);
   }

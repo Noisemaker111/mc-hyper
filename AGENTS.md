@@ -1,46 +1,43 @@
 # MC Hyper
 
-A drop-in accelerator for Minecraft servers, modpacks first: `-javaagent:mc-hyper.jar` plus a native Rust library (`libmchyper.so`). The bar is Calcite (a Rust rewrite of vanilla that generates terrain ~3.4× faster on our box) brought to the servers people run, like All the Mods 10 on NeoForge. It must work on any Minecraft version and loader (Vanilla, Fabric, Forge, NeoForge, Paper) without hardcoded names for one version, and it must never change gameplay.
+Drop-in speed-up add-on for modded Minecraft servers (`-javaagent:mc-hyper.jar` + `libmchyper.so`), aiming for Calcite-class efficiency on real modpacks like ATM10 across any Minecraft version and loader with zero gameplay change.
 
-Read first: `NORTH_STAR.md` (the goal and its floor), `STATE.md` (where things stand, the staged plan, open questions), `PERF.md` (every number, hardware floors, experiments). `README.md` is the outside view.
+Read `NORTH_STAR.md` for the goal, `STATE.md` for active work and paused branches, `docs/server-map.md` for the Server Map architecture, and `PERF.md` for every measurement. Repo-local workflows live in `.agents/skills/server-map/SKILL.md` and `.agents/skills/mc-bench/SKILL.md`.
 
 ## Layout
 
-| path | what |
-| --- | --- |
-| `agent/` | Java agent: finds hot server code by structure at startup, patches only what it verified, otherwise does nothing |
-| `native/*` | Rust crates (Cargo workspace root is `Cargo.toml`): SIMD kernels, compression, JNI/FFM bridge, io_uring networking |
-| `tools/bench.ts` | stock vs accelerated servers with protocol bots (Idle / Load / Super-Heavy / Farm), profiles, A/B |
-| `tools/chunks.ts` | terrain generation the way Calcite measures it: `--server vanilla:<mc>`, `calcite:<binary>`, `pack:<server folder>` |
-| `tools/oracle.ts` | parity gate: stock vs patched world, entities and blocks on a sealed course |
-| `tools/netbench.ts`, `native/mchyper-net` | Minecraft-shaped network traffic through epoll and io_uring loops |
-| `results/` | one JSONL per run, committed; PERF.md links each claim to its file |
-| `.runs/` | ignored scratch: server jars, worlds, logs of one run |
+- `agent/`: Java bytecode transformer (`mc-hyper.jar`); discovers targets structurally, loads proven Server Map rows, fails closed to stock when unsure.
+- `native/*`: Cargo workspace (`Cargo.toml`) for `mchyper` AVX2/JNI/libdeflate kernels and `mchyper-net` networking benches.
+- `tools/`: Bun + TypeScript harness (`status.ts`, `job.ts`, `jobs.ts`, `bench.ts`, `chunks.ts`, `oracle.ts`, `density/`, `map/`, `bot/`, `lib/`).
+- `map/`: committed Server Map JSONL corpuses and expectations (`map/atm10-8.7.jsonl`).
+- `results/`: committed JSONL benchmark rows linked from `PERF.md`.
+- `.runs/`: ignored scratch logs, worlds, and downloaded jars.
 
-## Commands (run on dev-box, `ssh t3`, checkout `~/Projects/mc-hyper`)
+## Commands
 
-Every tool checks the machine before it takes the lease or downloads anything and lists what is missing with its fix (exit 2). Each run writes `.runs/logs/<tool>-<id>/run.log` and `status.json` (exit 0 ok, 1 failed, 2 preflight, 130 interrupted), and every row in `results/` carries its status, machine, job and git commit. Inputs (game jars, JDKs, packs, loaders, libraries, the Calcite commit, cargo profiles) are pinned with checksums in `tools/manifest.toml`; add one with `bun tools/pin.ts`.
+Run `bun tools/status.ts` for a `<1s` project cockpit (branch state, unmerged branches, map rows, recent results, recipes).
 
-- Timed runs are committed recipes: `compute --need quiet,cpu:16g -- tools/job.sh <recipe>` (`bun tools/job.ts --list`: `chunk-ab`, `density`, `bench-load-heavy`). `job.sh` puts the pinned Bun on a bare VM; `job.ts` checks every step before the first and, on a disposable machine only, installs what they lack. Compare only rows of the same job.
-- `bun tools/job.ts smoke` runs each tool's smallest real case and `bun tools/job.ts unit` (`bun test tools/lib`) replays the Stage 0 incidents; CI runs both from a bare container (`.github/workflows/tools.yml`).
-- `bun tools/chunks.ts --server vanilla:1.21.1 --server pack:atm10-8.7 --rounds 2` (1,024 chunks, interleaved rounds, a row per round in `results/chunks-<date>.jsonl`; a pinned pack installs itself)
-- `bun tools/bench.ts ab --target vanilla-1.21.1 --scenario heavy --repeat 3 --b-agent <jar>`
-- `bun tools/oracle.ts run --target <t> --agent <jar> --name hyper`, then `bun tools/oracle.ts compare <stock>/snap.json <hyper>/snap.json`
-- `bun tools/density/run.ts [--compiled | --calcite]` (rows in `results/density-<date>.jsonl`)
-- `cargo test --release -p mchyper` (kernels bit-exact against Java's operation order)
-- Correctness checks may run on a busy box with `--no-wait` (no measured-run lease, no quiet wait); timings from them are not evidence. Every run, `--no-wait` included, still waits for the host's one server slot, so two game JVMs never stack on the shared box.
+- Fast local gate: `bun test tools/lib` (`tools/lib/lint.test.ts` blocks Stage 0 regressions) and `cargo test --release -p mchyper`.
+- Smoke gate: `bun tools/job.ts smoke` (runs every `smoke-*` recipe; matches `.github/workflows/tools.yml`).
+- Quiet timed A/B (from Jon's PC via cloud pool): `compute --need quiet,cpu:16g -- tools/job.sh <recipe>` (`bun tools/job.ts --list`).
+- Dev-box correctness runs (Linux `ssh t3`, `~/Projects/mc-hyper`): pass `--no-wait` for non-timed checks; every run still acquires the host server-slot lock (`tools/lib/lock.ts`).
+- Server Map scan and review: `bun tools/map/scan.ts <mods-dir> --out map/<corpus>.jsonl` and `bun tools/map/inspect.ts map/<corpus>.jsonl --mods <mods-dir> --top 20`.
+- Build add-on + native lib: `bun tools/agent-build.ts`.
+- Pin new inputs with checksums: `bun tools/pin.ts` (`tools/manifest.toml`).
 
-## Rules, and why
+<!-- commands:start names — generated by `repo-map --commands --write` from each tool's header; to change it, edit the tool's `Command:` line or first comment, not this list -->
+`bash tools/job.sh`, `bun tools/map/fixtures.ts`, `bun tools/map/inspect.ts`, `bun tools/map/scan.ts`, `bun tools/mixins.ts`, `bun tools/queue.ts`, `bun tools/status.ts`, `bun run status`, `bun run bench`, `bun run job`, `bun run test`, `bun run test:fast`
+<!-- commands:end -->
 
-- Parity beats speed. A patch that changes any observable result (world, entities, packets, mod behaviour) is a bug even if it is faster, so every speed claim in `PERF.md` comes with the parity oracle's verdict for the same run.
-- Get close to the hardware where it buys big wins (Jon, 2026-12-10: "get barebones to the hardware so huge improvements is possible"). Porting Java to ordinary Rust gains little; the order-of-magnitude wins come from data laid out for the CPU (aligned structure-of-arrays that stays in cache, branchless, no allocations in the hot path), explicit SIMD where the compiler doesn't vectorise, batched I/O, libdeflate, and compiling data-driven work (density functions) instead of interpreting it. Each kernel reports its number against the Xeon's own floor. The Java side hands whole off-heap arrays to native once per tick, never one call per entity. Minecraft's boxes are `double` (4 lanes per AVX2 op), and FMA rounds differently from Java's separate multiply and add, so FMA and 8-wide `float` run only in conservative prefilters whose survivors are confirmed with Java's exact operation order.
-- No version or mod names in patch logic. The next version and the next modpack must work for free; anything matched by name breaks on the next release. Discovery is structural (call graphs, bytecode shapes, JDK and library APIs every version uses) and fails closed: unsure means unpatched.
-- Measure stock first, then change one thing. Every claim is an A/B against the same unmodified server, interleaved on this box, with the run's JSONL committed under `results/`. Rivals (Calcite, Paper, C2ME) are measured with the same tool, never quoted from their sites.
-- Measure on a quiet machine. The dev-box is shared with the ARK project's builds, test servers and Wine clients (load 11 on 8 threads on 2026-12-13 turned ATM10's start-up into 151–289 s), and the box lease only coordinates mc-hyper. Timed A/Bs go through `compute --need quiet` (a cloud machine to itself, never the dev-box; from the dev-box it fails at once until the box has cloud credentials, so prove correctness there and hand timing to the Lead) as one committed recipe that runs every variant interleaved: `compute --need quiet,cpu:16g -- tools/job.sh <recipe>` (recipes in `tools/jobs.ts`; add one there rather than writing inline bash). The tools install the pinned pack and JDKs themselves and run without systemd there. Every row records the machine (CPU, cores, load) and the job id; compare only rows from the same job.
-- Measure the server, not the harness: Calcite answers one RCON command per tick, so 1,024 RCON checks took 51 s of a 56 s run. `chunks.ts` types its checks on the server console in one batch, as Calcite's own script does.
-- Run a modpack from its official server files exactly as a host does (its `user_jvm_args.txt` and loader args file). Each run gets a hard-linked copy of the server folder (`cp -al`), never symlinked `mods/`: NeoForge 21.1 could not read a mod's mixin config through a symlinked `mods/` and ATM10 stopped at start.
-- Calcite is AGPL-3.0: no Calcite code, tables or data files in this repo (Jon, 2026-12-13). Jon wants a fork tried (2026-12-14): experiments live on a branch of the Calcite clone (~/Projects/calcite on dev-box), and nothing from it is linked into MC Hyper until Jon picks the licence (AGPL for tinuxongit/calcite, or the MIT ellipog/calcite).
-- This box runs live ARK servers for real players. Never touch `/srv/ark`, `/srv/asa`, their services or ports (7777–7799, 7877–7878, 8080, 8790, 27015–27035, 27115, 27120). Minecraft test servers use ports 25565–26999, run inside a cgroup scope (`systemd-run --user --scope`), and are stopped by the tool that started them, also on failure. One measured run at a time (`tools/lib/lock.ts` box lease).
-- Downloaded game jars, mods, modpacks and worlds live in `.runs/` or `~/.mmt` (ATM10: `~/.mmt/packs/atm10-8.7/`), never in git. The disk is shared and ~90% full: delete run folders you kept with `--keep-run` when done. No real player data in fixtures.
-- `perf` is blocked on this box (`perf_event_paranoid=4`, no sudo): profile JVMs with async-profiler in `itimer` mode or JFR.
-- Sibling repo `~/Projects/modding-accelerator` (`mmt`) already fetches JDKs (`~/.mmt/jdks`: Temurin 8/17/21/25), game jars and modpacks (CurseForge exports and instances, Modrinth packs), starts real servers with a bot (`server-check`, `pack-check`) and records seeded world fingerprints. Reuse it before writing a new fetcher or launcher.
+## Hard rules and traps
+
+- Parity beats speed: every optimization requires shadow verification and `tools/oracle.ts` parity (`SAME` or within measured RNG eps per `docs/limits.md`) before turning on by default.
+- Structural matching only: finders, fix families, and bytecode patches inspect bytecode shapes and JDK/library contracts only (`tools/lib/map.test.ts` fails on any mod, game, or version name). Unsure stays stock.
+- Hardware-floor discipline: batch off-heap SoA arrays across JNI once per tick; use 4-wide `f64` in Java operation order for exact checks and restrict `f32`/FMA to conservative prefilters confirmed in exact order.
+- Committed recipes only: add timed jobs in `tools/jobs.ts` and run via `tools/job.sh <recipe>` so preflight (exit `2`), logs (`.runs/logs/<tool>-<id>/`), and JSONL receipts run identically on every host. Compare only rows from the same job.
+- Hard-link server folders (`cp -al` via `tools/lib/proc.ts` `linkTree`), never symlink `mods/` or `libraries/` (NeoForge 21.1 fails to load mixin configs through symlinks).
+- Calcite (`github.com/tinuxongit/calcite`) is AGPL-3.0: keep zero Calcite source, tables, or data files in this repo (`~/Projects/calcite` on `dev-box` holds experiments only).
+- Shared `dev-box` safety: live ARK servers share `dev-box`; leave `/srv/ark`, `/srv/asa`, their services, and ports `7777–7799`, `7877–7878`, `8080`, `8790`, `27015–27035`, `27115`, `27120` untouched. Minecraft runs stay on ports `25565–26999` inside `tools/lib/run.ts` cgroup scopes.
+- Profiling on `dev-box`: `perf` is blocked (`perf_event_paranoid=4`); profile JVMs with async-profiler `itimer` mode or JFR.
+- Reuse sibling `~/Projects/modding-accelerator` (`mmt`) for JDKs (`~/.mmt/jdks`), pack downloads, and world fingerprints before building new fetchers.
+- Naming in replies to Jon: call `mc-hyper.jar` MC Hyper or the speed-up add-on (keep "agent" for AI agents).
