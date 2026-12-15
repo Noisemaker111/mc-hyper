@@ -16,7 +16,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use mchyper_core::{BlockPos, ChunkPos};
+use mchyper_world::chunk::ChunkColumn;
 use mchyper_world::mca::{McaError, RegionFile};
+use mchyper_world::nbt::{NbtCompound, NbtRoot, encode_nbt};
+
+use crate::layouts_1_21_1;
 
 /// File name of the block-mutation overlay inside the world directory.
 pub const OVERLAY_FILE: &str = "mchyper-blocks.bin";
@@ -139,6 +143,36 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), WorldStoreError> {
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Minimal empty root-compound NBT used as ChunkData heightmaps.
+fn minimal_root_compound_nbt() -> Vec<u8> {
+    encode_nbt(&NbtRoot {
+        name: String::new(),
+        value: NbtCompound::new(),
+    })
+}
+
+/// Real 1.21.1 default block-state id for `block_name` via binary search
+/// over name-sorted `DEFAULT_BLOCK_STATES` (0 = air when unknown).
+fn lookup_default_state_id(block_name: &str) -> i32 {
+    match layouts_1_21_1::DEFAULT_BLOCK_STATES
+        .binary_search_by(|(name, _)| (*name).cmp(block_name))
+    {
+        Ok(index) => i32::try_from(layouts_1_21_1::DEFAULT_BLOCK_STATES[index].1).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// Block name for an overlay `state_id`: registry block id first, then
+/// the default-state table (whose ids are the overlay's state ids).
+fn overlay_block_name(state_id: i32) -> Option<&'static str> {
+    layouts_1_21_1::block_name_by_id(state_id).or_else(|| {
+        layouts_1_21_1::DEFAULT_BLOCK_STATES
+            .iter()
+            .find(|&&(_, id)| i32::try_from(id).unwrap_or(-1) == state_id)
+            .map(|&(name, _)| name)
+    })
 }
 
 fn encode_overlay(overrides: &HashMap<BlockPos, i32>) -> Vec<u8> {
@@ -330,6 +364,54 @@ impl WorldStore {
             pos,
             data_version: chunk.data_version(),
             section_count: chunk.section_count(),
+        })
+    }
+
+    /// Decodes the real `ChunkColumn` at `pos` from its `.mca` NBT,
+    /// with persisted block overrides applied, or `None` when the chunk
+    /// is not loaded or its NBT does not decode.
+    pub fn decode_chunk(&self, pos: ChunkPos) -> Option<ChunkColumn> {
+        let rx = pos.x.div_euclid(32);
+        let rz = pos.z.div_euclid(32);
+        let entry = self.regions.iter().find(|e| e.rx == rx && e.rz == rz)?;
+        let local_x = pos.x.rem_euclid(32);
+        let local_z = pos.z.rem_euclid(32);
+        let index = usize::try_from(local_z.wrapping_mul(32).wrapping_add(local_x)).ok()?;
+        let chunk = entry.region.chunk(index)?;
+        let mut column = ChunkColumn::from_nbt(&chunk.root).ok()?;
+        for (&block_pos, &state_id) in &self.overrides {
+            if block_pos.chunk() != pos {
+                continue;
+            }
+            let Some(name) = overlay_block_name(state_id) else {
+                continue;
+            };
+            let lx = u8::try_from(block_pos.x.rem_euclid(16)).ok();
+            let lz = u8::try_from(block_pos.z.rem_euclid(16)).ok();
+            if let (Some(lx), Some(lz)) = (lx, lz) {
+                column.set_block_at(lx, block_pos.y, lz, name);
+            }
+        }
+        Some(column)
+    }
+
+    /// Serializes the decoded chunk at `pos` as a 1.21.1
+    /// `ChunkDataPacket` (empty light masks, no block entities), or
+    /// `None` when the chunk cannot be decoded.
+    pub fn encode_chunk_packet(
+        &self,
+        pos: ChunkPos,
+    ) -> Option<mchyper_proto::packets::ChunkDataPacket> {
+        let column = self.decode_chunk(pos)?;
+        let section_data = column.encode_all_sections_wire_1_21_1(lookup_default_state_id);
+        Some(mchyper_proto::packets::ChunkDataPacket {
+            chunk_x: pos.x,
+            chunk_z: pos.z,
+            heightmaps_nbt: minimal_root_compound_nbt(),
+            section_data,
+            block_entity_count: 0,
+            sky_light_mask: Vec::new(),
+            block_light_mask: Vec::new(),
         })
     }
 

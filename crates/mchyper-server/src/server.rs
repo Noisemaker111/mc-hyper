@@ -20,12 +20,16 @@ use std::time::Duration;
 use mchyper_core::entity::{EntityId, EntityTable};
 use mchyper_core::inventory::{Inventory, ItemId};
 use mchyper_core::{BlockPos, ChunkPos, TickId};
-use mchyper_proto::codec::{DEFAULT_MAX_PACKET_BYTES, RawFrame, encode_frame, read_frame_from};
+use mchyper_proto::codec::{
+    DEFAULT_MAX_PACKET_BYTES, RawFrame, encode_compressed_frame, encode_frame,
+    read_compressed_frame_from, read_frame_from,
+};
 use mchyper_proto::packets::{
-    AcknowledgeFinishConfiguration, BlockUpdate, ClientInformation, ConnectionState,
-    FinishConfiguration, Handshake, KeepAliveClientbound, KeepAliveServerbound, LoginAcknowledged,
-    LoginStart, LoginSuccess, Packet, PingRequest, PlayDisconnect, PlayLogin, PongResponse,
-    ProtocolVersion, SetBlockAction, SetPlayerPosition, StatusRequest, StatusResponse,
+    AcknowledgeFinishConfiguration, BlockUpdate, ChunkDataPacket, ClientInformation,
+    ConnectionState, FinishConfiguration, Handshake, KeepAliveClientbound, KeepAliveServerbound,
+    LoginAcknowledged, LoginStart, LoginSuccess, Packet, PingRequest, PlayDisconnect, PlayLogin,
+    PongResponse, ProtocolVersion, SetBlockAction, SetCenterChunk, SetCompression,
+    SetPlayerPosition, StatusRequest, StatusResponse, SynchronizePlayerPosition,
 };
 
 use mchyper_jvmrt::host_abi::RuntimeContext;
@@ -115,6 +119,15 @@ impl Default for ServerConfig {
             server_map: None,
         }
     }
+}
+
+/// Threshold-compression chunk-streaming options for a joining client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamConfig {
+    /// zlib threshold sent in `SetCompression` (login 0x03).
+    pub compression_threshold: i32,
+    /// Chunk radius streamed around the spawn chunk after PlayLogin.
+    pub chunk_radius: i32,
 }
 
 /// A snapshot of one connected player's server-side state.
@@ -274,7 +287,18 @@ fn status_json(config: &ServerConfig, online: usize) -> String {
 }
 
 fn send_packet<P: Packet>(stream: &mut TcpStream, packet: &P) -> bool {
-    let frame = encode_frame(P::ID, &packet.encode());
+    send_packet_with(stream, packet, None)
+}
+
+/// Sends `packet` plain, or threshold-compressed when `threshold` is set.
+fn send_packet_with<P: Packet>(stream: &mut TcpStream, packet: &P, threshold: Option<i32>) -> bool {
+    let frame = match threshold {
+        Some(thr) => match encode_compressed_frame(P::ID, &packet.encode(), thr) {
+            Ok(frame) => frame,
+            Err(_) => return false,
+        },
+        None => encode_frame(P::ID, &packet.encode()),
+    };
     stream.write_all(&frame).is_ok() && stream.flush().is_ok()
 }
 
@@ -283,6 +307,8 @@ struct Session {
     username: String,
     uuid: [u8; 16],
     entity_id: Option<EntityId>,
+    /// Active compression threshold once SetCompression has been sent.
+    compression_threshold: Option<i32>,
 }
 
 fn despawn_session(shared: &Arc<Mutex<ServerState>>, session: &Session) {
@@ -302,6 +328,7 @@ fn handle_connection(
     mut stream: TcpStream,
     shared: Arc<Mutex<ServerState>>,
     config: Arc<ServerConfig>,
+    stream_cfg: Option<StreamConfig>,
 ) {
     let configured = stream
         .set_read_timeout(Some(Duration::from_secs(30)))
@@ -318,14 +345,24 @@ fn handle_connection(
         username: String::new(),
         uuid: [0; 16],
         entity_id: None,
+        compression_threshold: None,
     };
     // Clean EOF and read timeouts close the connection; any spawned
-    // entity is despawned below either way.
-    while let Ok(frame) = read_frame_from(&mut stream, DEFAULT_MAX_PACKET_BYTES) {
+    // entity is despawned below either way. Once SetCompression has
+    // been sent the reader switches to threshold-compressed framing.
+    loop {
+        let frame = match session.compression_threshold {
+            Some(thr) => {
+                read_compressed_frame_from(&mut stream, thr, DEFAULT_MAX_PACKET_BYTES)
+            }
+            None => read_frame_from(&mut stream, DEFAULT_MAX_PACKET_BYTES),
+        };
+        let Ok(frame) = frame else { break };
         let accepted = handle_frame(
             &mut stream,
             &shared,
             &config,
+            stream_cfg,
             &frame,
             &mut state,
             &mut session,
@@ -344,6 +381,7 @@ fn handle_frame(
     stream: &mut TcpStream,
     shared: &Arc<Mutex<ServerState>>,
     config: &ServerConfig,
+    stream_cfg: Option<StreamConfig>,
     frame: &RawFrame,
     state: &mut ConnectionState,
     session: &mut Session,
@@ -406,12 +444,26 @@ fn handle_frame(
                         .inventories
                         .insert(start.name.clone(), inventory);
                 }
-                send_packet(
+                if let Some(cfg) = stream_cfg {
+                    // SetCompression goes out plain; every packet after
+                    // it (incl. LoginSuccess) uses compressed framing.
+                    if !send_packet(
+                        stream,
+                        &SetCompression {
+                            threshold: cfg.compression_threshold,
+                        },
+                    ) {
+                        return false;
+                    }
+                    session.compression_threshold = Some(cfg.compression_threshold);
+                }
+                send_packet_with(
                     stream,
                     &LoginSuccess {
                         uuid: start.uuid,
                         username: start.name,
                     },
+                    session.compression_threshold,
                 )
             }
             x if x == LoginAcknowledged::ID => {
@@ -428,7 +480,11 @@ fn handle_frame(
                 if ClientInformation::decode(&frame.payload).is_err() {
                     return false;
                 }
-                send_packet(stream, &FinishConfiguration)
+                send_packet_with(
+                    stream,
+                    &FinishConfiguration,
+                    session.compression_threshold,
+                )
             }
             x if x == AcknowledgeFinishConfiguration::ID => {
                 if AcknowledgeFinishConfiguration::decode(&frame.payload).is_err() {
@@ -463,7 +519,33 @@ fn handle_frame(
                 };
                 session.entity_id = Some(entity_id);
                 *state = ConnectionState::Play;
-                send_packet(
+                // Streaming burst: real decoded `.mca` chunks within
+                // the configured radius of the spawn (or first loaded)
+                // chunk, collected under the state lock before sending.
+                let streaming_burst: Option<(ChunkPos, Vec<ChunkDataPacket>)> =
+                    stream_cfg.map(|cfg| {
+                        let Ok(state_guard) = shared.lock() else {
+                            return (ChunkPos::new(0, 0), Vec::new());
+                        };
+                        let positions = state_guard.world.loaded_chunk_positions();
+                        let center = if positions.contains(&ChunkPos::new(0, 0)) {
+                            ChunkPos::new(0, 0)
+                        } else {
+                            positions.first().copied().unwrap_or_else(|| ChunkPos::new(0, 0))
+                        };
+                        let mut packets = Vec::new();
+                        for dz in -cfg.chunk_radius..=cfg.chunk_radius {
+                            for dx in -cfg.chunk_radius..=cfg.chunk_radius {
+                                let pos = ChunkPos::new(center.x + dx, center.z + dz);
+                                if let Some(packet) = state_guard.world.encode_chunk_packet(pos) {
+                                    packets.push(packet);
+                                }
+                            }
+                        }
+                        (center, packets)
+                    });
+                let thr = session.compression_threshold;
+                let mut ok = send_packet_with(
                     stream,
                     &PlayLogin {
                         entity_id: wire_id,
@@ -473,7 +555,40 @@ fn handle_frame(
                         view_distance: config.view_distance,
                         simulation_distance: config.view_distance,
                     },
-                ) && send_packet(stream, &KeepAliveClientbound { id: KEEP_ALIVE_ID })
+                    thr,
+                );
+                if ok && let Some((center, packets)) = &streaming_burst {
+                    ok = send_packet_with(
+                        stream,
+                        &SetCenterChunk {
+                            chunk_x: center.x,
+                            chunk_z: center.z,
+                        },
+                        thr,
+                    );
+                    for packet in packets {
+                        if !send_packet_with(stream, packet, thr) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        ok = send_packet_with(
+                            stream,
+                            &SynchronizePlayerPosition {
+                                x: 0.0,
+                                y: 64.0,
+                                z: 0.0,
+                                yaw: 0.0,
+                                pitch: 0.0,
+                                flags: 0,
+                                teleport_id: 1,
+                            },
+                            thr,
+                        );
+                    }
+                }
+                ok && send_packet_with(stream, &KeepAliveClientbound { id: KEEP_ALIVE_ID }, thr)
             }
             _ => false,
         },
@@ -552,12 +667,13 @@ fn handle_play_frame(
                     .world
                     .set_block(core_pos, action.block_state_id);
             }
-            send_packet(
+            send_packet_with(
                 stream,
                 &BlockUpdate {
                     pos: action.pos,
                     block_state_id: action.block_state_id,
                 },
+                session.compression_threshold,
             )
         }
         _ => false,
@@ -569,6 +685,7 @@ fn handle_play_frame(
 pub struct HyperServer {
     addr: SocketAddr,
     config: Arc<ServerConfig>,
+    stream_cfg: Option<StreamConfig>,
     state: Arc<Mutex<ServerState>>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<std::thread::JoinHandle<()>>,
@@ -576,8 +693,25 @@ pub struct HyperServer {
 
 impl HyperServer {
     /// Binds `config.bind_addr`, opens the world, and starts accepting
-    /// connections on a background thread.
+    /// connections on a background thread (uncompressed login/play).
     pub fn start(config: ServerConfig) -> Result<Self, ServerError> {
+        Self::start_inner(config, None)
+    }
+
+    /// Like [`Self::start`], but joining clients get threshold
+    /// compression plus real decoded `.mca` chunk streaming after
+    /// PlayLogin (SetCenterChunk, ChunkData, SynchronizePlayerPosition).
+    pub fn start_with_streaming(
+        config: ServerConfig,
+        stream: StreamConfig,
+    ) -> Result<Self, ServerError> {
+        Self::start_inner(config, Some(stream))
+    }
+
+    fn start_inner(
+        config: ServerConfig,
+        stream_cfg: Option<StreamConfig>,
+    ) -> Result<Self, ServerError> {
         let listener = TcpListener::bind(&config.bind_addr)?;
         let addr = listener.local_addr()?;
         let world_dir = config.world_dir.clone().unwrap_or_else(|| {
@@ -600,6 +734,7 @@ impl HyperServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_state = Arc::clone(&state);
         let thread_config = Arc::clone(&config);
+        let thread_stream = stream_cfg;
         let thread_shutdown = Arc::clone(&shutdown);
         let accept_thread = std::thread::spawn(move || {
             while !thread_shutdown.load(Ordering::SeqCst) {
@@ -611,12 +746,15 @@ impl HyperServer {
                 }
                 let conn_state = Arc::clone(&thread_state);
                 let conn_config = Arc::clone(&thread_config);
-                std::thread::spawn(move || handle_connection(stream, conn_state, conn_config));
+                std::thread::spawn(move || {
+                    handle_connection(stream, conn_state, conn_config, thread_stream)
+                });
             }
         });
         let mut server = Self {
             addr,
             config,
+            stream_cfg,
             state,
             shutdown,
             accept_thread: Some(accept_thread),
@@ -668,6 +806,11 @@ impl HyperServer {
     /// The configuration this server was started with.
     pub fn config(&self) -> &ServerConfig {
         &self.config
+    }
+
+    /// The streaming options this server was started with, if any.
+    pub fn stream_config(&self) -> Option<StreamConfig> {
+        self.stream_cfg
     }
 
     /// Snapshot of tick, players, entities, and world counts.
