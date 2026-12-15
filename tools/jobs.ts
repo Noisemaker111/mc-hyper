@@ -65,6 +65,19 @@ export const RECIPES: Record<string, Recipe> = {
     ],
     quiet: true,
   },
+  "map-exercise": {
+    about: "Server Map M2: run ATM10 8.7 lived-in base with profiling and attach measured ms/tick to map/atm10-8.7.jsonl rows",
+    steps: [
+      ["tools/map/exercise.ts", "map/atm10-8.7.jsonl", "--target", "pack:atm10-8.7", "--scenario", "lived-in", "--out", "map/atm10-8.7.jsonl"],
+    ],
+    quiet: true,
+  },
+  "lived-in-smoke": {
+    about: "correctness smoke for the lived-in base builder, actions, and M2 exercise attribution on ATM10 8.7 (small base, --no-wait)",
+    steps: [
+      ["tools/map/exercise.ts", "map/atm10-8.7.jsonl", "--target", "pack:atm10-8.7", "--scenario", "lived-in", "--base", "pipes=200,extractors=10,destinations=20,drawers=64,mobs=40,items=100", "--no-wait", "--tag", "lived-in-smoke"],
+    ],
+  },
   // ---- smoke: each tool's smallest real case (CI on a bare container, and before handing a change to a timed job) ----
   "smoke-chunks": { about: "chunks.ts: vanilla 1.21.1, 2x2 new chunks, 1 round", steps: [["tools/chunks.ts", "--server", "vanilla:1.21.1", "--chunks", "2", "--rounds", "1", "--no-wait"]] },
   "smoke-bench": { about: "bench.ts: vanilla 1.21.1, smoke scenario (1 base, 2 bots, 10 s)", steps: [["tools/bench.ts", "run", "--target", "vanilla-1.21.1", "--scenario", "smoke", "--heap", "2048", "--no-wait"]] },

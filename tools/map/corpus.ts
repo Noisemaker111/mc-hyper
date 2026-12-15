@@ -14,14 +14,34 @@ type Known = ClassHeader & { where: Where; set?: Set<string> };
 /** Whether a known class declares an instance method (the set is built the first time it is asked). */
 const declares = (k: Known, nameDesc: string) => (k.set ??= new Set(k.methods.split("\n"))).has(nameDesc);
 
+export type RowStatus = "found" | "measured" | "fixed" | "proven" | "rejected";
+
+export type RowCost = {
+  scenario: string;
+  target: string;
+  profile: string;
+  ticks: number;
+  intervalMs: number;
+  samples: number;
+  selfSamples: number;
+  msPerTick: number;
+  selfMsPerTick: number;
+  pctMain: number;
+  hotCallee?: string;
+  measuredAt: string;
+};
+
 export type Row = {
-  status: "found";
+  status: RowStatus;
   finder: FinderId;
   shape: string;
   jar: { sha256: string; file: string; nested: string | null; modId: string; version: string };
   where: { class: string; method: string; desc: string; pc: number; shapeHash: string };
   facts: Record<string, unknown>;
   score: number;
+  cost?: RowCost;
+  fix?: Record<string, unknown>;
+  proof?: Record<string, unknown>;
 };
 
 type Safe = { ok: boolean; why: string };

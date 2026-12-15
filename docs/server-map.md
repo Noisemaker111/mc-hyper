@@ -33,7 +33,7 @@ Every finder and every fix family is structural. They match bytecode shapes and 
 Four commands, built in this order (M1 to M4) in a new tools folder named map. This doc names each one by its file once that file exists.
 
 1. `bun tools/map/scan.ts <mods dir | jar>... --out map/<corpus>.jsonl [--expect map/<corpus>.expect.json]` reads bytecode only, with no server. It writes a `found` row for every match of every finder (see Finders below). `bun tools/map/inspect.ts <rows> --mods <dir> [--finder F1] [--random N --seed S | --top N | --class <text>]` prints rows with an annotated disassembly for hand-checking.
-2. exercise: runs the lived-in base scenario (`docs/real-lag.md`) on a pack with the profiler. It attaches measured ms/tick to each found row and ranks them.
+2. `bun tools/map/exercise.ts map/<corpus>.jsonl --target <target> [--scenario lived-in] [--out map/<corpus>.jsonl]` (or offline `--profile <collapsed> --bench <result.jsonl>`): runs the lived-in base scenario (`docs/real-lag.md`) on a pack with the profiler, attaches measured `ms/tick` to each matching `found` row, ranks them, and surfaces unmapped hot methods.
 3. fix: applies one row's fix family in the agent with the shadow check on. It runs the oracle and the interleaved A/B and writes the verdict.
 4. show: prints the map and builds the page, as the Porting Map does.
 
