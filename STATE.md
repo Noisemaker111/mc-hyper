@@ -2,22 +2,21 @@
 
 Live workbench on `hyper-v1` (updated `2026-12-15`). Goal and floor: `NORTH_STAR.md`. Measurements: `PERF.md`. Completed stages and ruled-out experiments: `docs/HISTORY.md`.
 
-## Active focus: Server Map (M1 done, M2–M4 next)
+## Active focus: Server Map (M1–M4 built; quiet ATM10 proof & promotion next)
 
 Jon shifted the server track on `2026-12-14` to the Server Map (`docs/server-map.md`): run universal bytecode finders and fix families ahead of time over real modpacks, measure and prove every fix per jar hash, and load proven rows as data with zero analysis at server startup.
 
-- M1 landed (`b82eda7`): `bun tools/map/scan.ts` scanned all `468` ATM10 8.7 jars offline and wrote `2,149` `found` rows in `map/atm10-8.7.jsonl` (`F1` `714`, `F2` `71`, `F3` `1,049`, `F4` `315`), matching `7/7` known real-lag cases (`map/atm10-8.7.expect.json`). Random hand-check put `F1` true positives at `3/20`, confirming M2 profiling should rank candidates before fixing. Known M1 follow-ups: scanner RSS (`8.3 GB`) and `F2` recursive walks.
-- Next (M2): finish and merge `origin/t3/lived-in-base` so `bench.ts` runs real player bases (`docs/real-lag.md` scenarios A–G), then build `exercise.ts` to attach real ms/tick to `map/atm10-8.7.jsonl` rows.
-- After M2 (M3 -> M4): implement the `F1` fix family (shadow-verified hash index beside non-escaping lists) in `agent/` with oracle parity, then `F2`–`F4`, `show.ts`, and `mmt server` integration.
+- M1 landed (`b82eda7`): `bun tools/map/scan.ts` scanned all `468` ATM10 8.7 jars offline and wrote `2,149` `found` rows in `map/atm10-8.7.jsonl` (`F1` `714`, `F2` `71`, `F3` `1,049`, `F4` `315`), matching `7/7` known real-lag cases (`map/atm10-8.7.expect.json`). Known M1 follow-ups: scanner RSS (`8.3 GB`) and `F2` recursive walks.
+- M2 landed: merged `lived-in-base` (`tools/base/` + `bench.ts --scenario lived-in`) and built `tools/map/exercise.ts` + `cost.ts`. Live ATM10 8.7 `lived-in-smoke` (`pipes=200,drawers=64`, `results/20261215-214632-pack-atm10-8.7-lived-in-stock-prof.jsonl`) passed every base proof (`200/200` pipes connected, `20/20` destinations fed, `64/64` drawers linked + AE2 import moving items, `40/40` mobs, `100/100` items) and measured real action spikes (`76 ms` quiet p50 -> `207–268 ms` p50 on pipe-place/break, AE2 insert, and controller click, `2,398.5 ms` max).
+- G1 + M3 F1 + M4 landed: merged `track-with-mixins` (G1 mixin-safe residual tracking + pass 2 non-final/non-private position barrier), implemented the F1 indexed-list fix family (`IndexedArrayList`/`IndexedLinkedList` with runtime `equals`/`hashCode` guard + shadow verification, byte-exact `ShapeHash`, `ServerMap` loader, `F1Patch`, `tools/map/fix.ts`) and `tools/map/show.ts`. Verified: `35/35` Java tests pass across JDK 8/17/21/25 (JDK + native), vanilla 1.21.1 oracle parity `SAME` (`0/310` entities, `0/5,581` blocks), `ShapeHash` bit-identical TS vs Java (`37/37` fixtures + `54/54` real ATM10 methods), and `352/714` ATM10 F1 rows planned in `map/atm10-8.7.jsonl` (including `5/5` Pipez & Functional Storage expect cases).
+- Next: run quiet `map-exercise` (full-size lived-in base attaching `ms/tick` to `map/atm10-8.7.jsonl`) and `map-f1-ab` (interleaved stock vs MC Hyper G1+F1 on ATM10 lived-in base) to promote proven rows, then build `F2`–`F4` fix families and `mmt server` integration.
 
 ## Paused unmerged branches
 
-All work paused cleanly on Jon's word (`2026-12-14`); each branch is pushed on `origin` and ready to review or resume:
+Each paused branch is on `origin` (`lived-in-base` and `track-with-mixins` are now integrated):
 
 | branch | scope | status | next step |
 | --- | --- | --- | --- |
-| `origin/t3/lived-in-base` | `tools/base` builder + lived-in base scenario in `bench.ts` | WIP, unproven (`05094cd`) | finish correctness smoke and merge for M2 |
-| `origin/t3/track-with-mixins` | G1 mixin-safe entity tracking + non-private position barrier | coded (`06af3d4`) | verify shadow + oracle on ATM10, then merge |
 | `origin/t3/warm-start` | Stage 7.0 checkpoint/restore fast startup | prototype (`c98afb4`) | paused; revisit when startup work resumes |
 | `origin/t3/ram-census` | Stage 6.0 heap root paths and duplicate-array census | dev-box branch (`7b8720c`) | paused; revisit when memory work resumes |
 
@@ -25,6 +24,8 @@ All work paused cleanly on Jon's word (`2026-12-14`); each branch is pushed on `
 
 Quiet timing runs work from Jon's PC via `compute --need quiet,cpu:16g -- tools/job.sh <recipe>` (Boat.dev, Colab, and GCP are live from PC; `dev-box` only runs `--no-wait` correctness checks).
 
+- `map-exercise`: full ATM10 8.7 lived-in base with profiling, attaching real `ms/tick` to `map/atm10-8.7.jsonl`.
+- `map-f1-ab`: interleaved stock vs MC Hyper (`G1` + `F1` map) on ATM10 8.7 lived-in base (`2` repeats).
 - `atm10-ticks`: main-thread stage and mod-owner breakdown for ATM10 Load/Super-Heavy vs vanilla 1.21.1 Load.
 - `agent-ab`: interleaved stock vs `mc-hyper.jar` on ATM10 Load and Super-Heavy (`3` repeats each).
 - `density-fill`: quiet timing for merged `CompiledAquifer` + `CompiledFill` (`3c89899`).

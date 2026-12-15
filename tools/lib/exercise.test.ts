@@ -122,3 +122,29 @@ test("parseCollapsedProfile supports deobfuscated dot-path profiles without desc
   expect(attr.byMethod.get("x/y/Pipe.markDirty")?.inclusive).toBe(12);
   expect(attr.byExact.size).toBe(0);
 });
+
+test("exercise.ts CLI attaches collapsed profile costs and writes updated JSONL cleanly", () => {
+  const { mkdirSync, rmSync, writeFileSync, readFileSync } = require("node:fs");
+  const { join } = require("node:path");
+  const { ROOT } = require("./machine.ts");
+  const dir = join(ROOT, ".runs", "test-exercise-cli");
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  try {
+    const mapIn = join(dir, "in.jsonl");
+    const mapOut = join(dir, "out.jsonl");
+    const prof = join(dir, "profile.collapsed");
+    writeFileSync(mapIn, JSON.stringify(sampleRow({ cls: "a/b/Store", method: "get", desc: "(IIZ)I" })) + "\n");
+    writeFileSync(prof, "[Server thread tid=1];a/b/Store.get(IIZ)I_[j];java/util/ArrayList.contains(Ljava/lang/Object;)Z_[j] 25\n");
+    const res = Bun.spawnSync([process.execPath, join(ROOT, "tools", "map", "exercise.ts"), mapIn, "--profile", prof, "--ticks", "50", "--scenario", "lived-in", "--target", "test", "--out", mapOut], { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
+    expect(res.exitCode).toBe(0);
+    const stdout = new TextDecoder().decode(res.stdout);
+    expect(stdout).toContain("matched 1 of 1 rows (1 newly measured)");
+    expect(stdout).toContain("Store.get@12");
+    const written = JSON.parse(readFileSync(mapOut, "utf8").trim()) as Row;
+    expect(written.status).toBe("measured");
+    expect(written.cost?.msPerTick).toBe(0.5);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
