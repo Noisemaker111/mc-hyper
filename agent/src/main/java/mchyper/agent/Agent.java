@@ -14,14 +14,19 @@ import mchyper.bridge.NativeLib;
 import mchyper.bridge.Track;
 import mchyper.bridge.Shadow;
 import mchyper.discovery.Discovery;
+import mchyper.map.F1Patch;
+import mchyper.map.ServerMap;
 import mchyper.patch.TrackSweep;
 import mchyper.patch.ZipSwap;
 
 public final class Agent {
     public static final String VERSION = "0.1.0";
 
-    /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate+inflate+track,shadow=all|WARMUP/EVERY,rules=FILE,track=on|off,trackMin=N,trackPass=1|2,trackFastAdd=on|off,dump=CLASS+CLASS (fault also takes trackpos) */
-    static String mode = "patch", backend = "native", nativePath, fault, rulesFile;
+    /** Options: -javaagent:mc-hyper.jar=mode=discover,out=DIR,backend=native|java|off,native=PATH,fault=deflate+inflate+track+f1,shadow=all|WARMUP/EVERY,rules=FILE,map=FILE,mapMode=proven|fixed|all,mapVerifyJar=on|off,track=on|off,trackMin=N,trackPass=1|2,trackFastAdd=on|off,dump=CLASS+CLASS (fault also takes trackpos) */
+    static String mode = "patch", backend = "native", nativePath, fault, rulesFile, mapFile, mapMode = "proven";
+    static boolean mapVerifyJar = true;
+    static ServerMap serverMap;
+    static String serverMapStatus = "off (no map= option)";
     static File out = new File("mc-hyper");
     static long warmup = 1000, every = 64;
     static boolean track = true;
@@ -56,6 +61,9 @@ public final class Agent {
             else if (k.equals("native")) nativePath = v;
             else if (k.equals("fault")) fault = v;
             else if (k.equals("rules")) rulesFile = v;
+            else if (k.equals("map")) mapFile = v;
+            else if (k.equals("mapMode")) mapMode = v;
+            else if (k.equals("mapVerifyJar")) mapVerifyJar = !v.equals("off");
             else if (k.equals("deflateMin")) Bridge.minDeflate = Integer.parseInt(v);
             else if (k.equals("track")) track = !v.equals("off");
             else if (k.equals("trackMin")) trackMin = Integer.parseInt(v);
@@ -94,6 +102,16 @@ public final class Agent {
                     + (Track.fault ? "; FAULT INJECTION track (bound shrunk to a quarter)" : "") + (fault != null && fault.contains("trackpos") ? "; FAULT INJECTION trackpos (barrier drops writes)" : "");
             }
             Log.info("entity tracking: " + trackStatus);
+            if (mapFile != null && !mapFile.isEmpty()) {
+                try {
+                    serverMap = ServerMap.load(new File(mapFile), mapMode, mapVerifyJar);
+                    serverMapStatus = "on: " + serverMap.activeRows + " active of " + serverMap.loadedRows + " rows (" + mapFile + ", mode=" + mapMode + ", verifyJar=" + mapVerifyJar + ")";
+                } catch (Throwable t) {
+                    serverMap = null;
+                    serverMapStatus = "failed to load " + mapFile + ": " + t;
+                }
+                Log.info("server map: " + serverMapStatus);
+            }
         }
         ClassFileTransformer t = modular() ? (ClassFileTransformer) Class.forName("mchyper.agent.ModuleTransformer", true, null)
             .getConstructor().newInstance() : new Transformer();
@@ -153,12 +171,17 @@ public final class Agent {
 
     static final class Transformer implements ClassFileTransformer {
         @Override public byte[] transform(ClassLoader loader, String name, Class<?> redefined, ProtectionDomain pd, byte[] bytes) {
-            return Agent.transform(loader, name, bytes, ALWAYS);
+            return Agent.transform(loader, name, pd, bytes, ALWAYS);
         }
     }
 
-    /** Runs for every class any loader defines. Returns patched bytes or null (unchanged). Never throws. */
+    /** Backwards-compatible overload for tests without a ProtectionDomain. */
     public static byte[] transform(ClassLoader loader, String name, byte[] bytes, Reads reads) {
+        return transform(loader, name, null, bytes, reads);
+    }
+
+    /** Runs for every class any loader defines. Returns patched bytes or null (unchanged). Never throws. */
+    public static byte[] transform(ClassLoader loader, String name, ProtectionDomain pd, byte[] bytes, Reads reads) {
         if (loader == null || name == null || bytes == null) return null;
         if (name.startsWith("java/") || name.startsWith("javax/") || name.startsWith("jdk/") || name.startsWith("sun/")
             || name.startsWith("com/sun/") || name.startsWith("mchyper/")) return null;
@@ -190,6 +213,13 @@ public final class Agent {
                 byte[] t = track(loader, name, result != null ? result : bytes, reads);
                 if (t != null) result = t;
             }
+            if (serverMap != null) {
+                List<ServerMap.Entry> entries = serverMap.forClass(name);
+                if (entries != null && !entries.isEmpty()) {
+                    byte[] m = applyServerMap(loader, name, pd, result != null ? result : bytes, entries, reads);
+                    if (m != null) result = m;
+                }
+            }
             if (tracking && Track.pass2) mchyper.patch.Writes.observe(name, result != null ? result : bytes);
             return result;
         } catch (Throwable t) {
@@ -197,6 +227,22 @@ public final class Agent {
             if (tracking && Track.pass2) mchyper.patch.Writes.observe(name, bytes);
             return null;
         }
+    }
+
+    static byte[] applyServerMap(ClassLoader loader, String name, ProtectionDomain pd, byte[] bytes, List<ServerMap.Entry> entries, Reads reads) {
+        String cls = name.replace('/', '.');
+        List<ServerMap.Entry> matched = new ArrayList<ServerMap.Entry>();
+        for (ServerMap.Entry e : entries) {
+            if (!serverMap.jarMatches(e, pd)) patch("server-map.F1", cls, "skipped", e.id + ": jar sha256 mismatch or absent");
+            else matched.add(e);
+        }
+        if (matched.isEmpty()) return null;
+        if (!reads.ensure()) { patch("server-map.F1", cls, "skipped", "its module cannot read the bridge"); return null; }
+        if (!visible(loader)) { patch("server-map.F1", cls, "skipped", "its class loader (" + loaderName(loader) + ") does not resolve the bridge classes to the agent's"); return null; }
+        F1Patch.Outcome out = F1Patch.apply(bytes, matched);
+        for (String s : out.skipped) patch("server-map.F1", cls, "skipped", s);
+        for (String a : out.applied) patch("server-map.F1", cls, "applied", a + "; shadow-verified at run time");
+        return out.bytes;
     }
 
     /** Writes a class's defined bytes (out/classes/NAME.class; a second loader's copy gets @loader appended) for offline facts and tests. */
@@ -250,6 +296,7 @@ public final class Agent {
                 m.put("compressionBackend", Bridge.status());
                 m.put("entityTracking", Json.map("status", trackStatus, "sweeps", tracking ? Track.report() : new ArrayList<Object>(),
                     "writeIndex", tracking && Track.pass2 ? mchyper.patch.Writes.report() : "off"));
+                m.put("serverMap", Json.map("status", serverMapStatus));
             }
             m.put("subsystems", discovery.report());
             synchronized (patches) { m.put("patches", new ArrayList<Object>(patches)); }

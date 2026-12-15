@@ -28,6 +28,7 @@ public final class Bridge {
         } else {
             status = "off";
         }
+        ListIndex.fault = fault != null && fault.contains("f1");
         if (b != null && fault != null && !fault.isEmpty()) {
             b = new Backend.Faulty(b, fault);
             status += "; FAULT INJECTION " + fault;
@@ -44,7 +45,7 @@ public final class Bridge {
 
     // ---- the classes patched game code references ----
 
-    public static final String[] HIDDEN = {"mchyper.bridge.HyperDeflater", "mchyper.bridge.HyperInflater", "mchyper.bridge.TrackOps", "mchyper.bridge.TrackStore", "mchyper.bridge.Track"};
+    public static final String[] HIDDEN = {"mchyper.bridge.HyperDeflater", "mchyper.bridge.HyperInflater", "mchyper.bridge.TrackOps", "mchyper.bridge.TrackStore", "mchyper.bridge.Track", "mchyper.bridge.IndexedArrayList", "mchyper.bridge.IndexedLinkedList"};
     private static final Class<?>[] defined = new Class<?>[HIDDEN.length];
     private static volatile String hiddenStatus = "not defined";
 
@@ -109,6 +110,9 @@ public final class Bridge {
         }
         return true;
     }
+
+    /** Test hook: toggles F1 fault injection directly. */
+    public static void testF1Fault(boolean on) { ListIndex.fault = on; }
 
     /** Test hook: installs a backend directly. */
     public static void testBackend(String which, String fault) { configure(which, null, null, fault, Shadow.warmup, Shadow.every); }

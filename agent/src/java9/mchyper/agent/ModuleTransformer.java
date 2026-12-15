@@ -11,7 +11,7 @@ public final class ModuleTransformer implements ClassFileTransformer {
 
     @Override
     public byte[] transform(Module module, ClassLoader loader, String name, Class<?> redefined, ProtectionDomain pd, byte[] bytes) {
-        return Agent.transform(loader, name, bytes, () -> {
+        return Agent.transform(loader, name, pd, bytes, () -> {
             if (module == null || !module.isNamed() || module.canRead(BRIDGE)) return true;
             try {
                 Agent.inst.redefineModule(module, Set.of(BRIDGE), Collections.emptyMap(), Collections.emptyMap(), Collections.emptySet(), Collections.emptyMap());
@@ -25,6 +25,6 @@ public final class ModuleTransformer implements ClassFileTransformer {
 
     @Override
     public byte[] transform(ClassLoader loader, String name, Class<?> redefined, ProtectionDomain pd, byte[] bytes) {
-        return Agent.transform(loader, name, bytes, Agent.ALWAYS);
+        return Agent.transform(loader, name, pd, bytes, Agent.ALWAYS);
     }
 }

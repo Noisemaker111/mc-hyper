@@ -34,8 +34,8 @@ Four commands, built in this order (M1 to M4) in a new tools folder named map. T
 
 1. `bun tools/map/scan.ts <mods dir | jar>... --out map/<corpus>.jsonl [--expect map/<corpus>.expect.json]` reads bytecode only, with no server. It writes a `found` row for every match of every finder (see Finders below). `bun tools/map/inspect.ts <rows> --mods <dir> [--finder F1] [--random N --seed S | --top N | --class <text>]` prints rows with an annotated disassembly for hand-checking.
 2. `bun tools/map/exercise.ts map/<corpus>.jsonl --target <target> [--scenario lived-in] [--out map/<corpus>.jsonl]` (or offline `--profile <collapsed> --bench <result.jsonl>`): runs the lived-in base scenario (`docs/real-lag.md`) on a pack with the profiler, attaches measured `ms/tick` to each matching `found` row, ranks them, and surfaces unmapped hot methods.
-3. fix: applies one row's fix family in the agent with the shadow check on. It runs the oracle and the interleaved A/B and writes the verdict.
-4. show: prints the map and builds the page, as the Porting Map does.
+3. `bun tools/map/fix.ts map/<corpus>.jsonl --mods <mods-dir> [--finder F1] [--out map/<corpus>.jsonl]`: plans structural fixes (starting with `F1-indexed-list` allocation-site specs carrying `pc` + `shapeHash`) for MC Hyper (`-javaagent:mc-hyper.jar=map=<file>`) to apply with post-mixin shape checks and runtime shadow verification.
+4. `bun tools/map/show.ts map/<corpus>.jsonl [--html <file.html>]`: prints the map breakdown (by status, finder, measured hotspots, planned/proven fixes, and top mods) and optionally writes a standalone HTML report.
 
 The map data is one committed JSONL per corpus, in a top-level folder also named map. Profiles and A/B rows stay in `results/` as usual.
 

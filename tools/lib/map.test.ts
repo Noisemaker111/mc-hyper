@@ -91,7 +91,7 @@ test("rows name the jar, the method and a shape hash that does not depend on the
 
 test("no mod, package or game class names in finder logic (rejected-fixes #7): only JDK types are named", () => {
   const bad: string[] = [];
-  for (const f of ["bytecode.ts", "finders.ts", "corpus.ts", "jarscan.ts", "scan.ts", "cost.ts", "exercise.ts"]) {
+  for (const f of ["bytecode.ts", "finders.ts", "corpus.ts", "jarscan.ts", "scan.ts", "cost.ts", "exercise.ts", "plan-f1.ts", "fix.ts", "show.ts"]) {
     readFileSync(join(ROOT, "tools", "map", f), "utf8").split("\n").forEach((l, i) => {
       if (/^\s*(\/\/|\/\*|\*)/.test(l)) return;
       const code = l.replace(/\/\/.*$/, "");

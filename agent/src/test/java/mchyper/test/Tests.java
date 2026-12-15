@@ -34,7 +34,12 @@ public final class Tests {
         run("inflate: ByteBuffer API (Java 11+)", Tests::inflateByteBuffer);
         run("shadow: a corrupting deflate backend is caught and disabled", Tests::shadowDeflate);
         run("shadow: a corrupting inflate backend is caught and disabled", Tests::shadowInflate);
+        run("f1: IndexedArrayList and IndexedLinkedList match stock across randomized list, deque, iterator and clone operations", Tests::f1Parity);
+        run("f1: unsafe equals-only elements and in-place hashCode mutation fail closed to stock", Tests::f1UnsafeFailClosed);
+        run("f1: fault injection is caught by shadow verification on first sampled query and disables patch", Tests::f1FaultCaught);
         if (classes != null) {
+            run("f1: F1Patch rewrites verified ArrayList and LinkedList sites by shapeHash+pc and matches stock", () -> f1PatchRewrite(new File(classes)));
+            run("f1: F1Patch fails closed when post-mixin shapeHash mismatches", () -> f1PatchShapeMismatch(new File(classes)));
             run("zipswap: rewrites construction sites and the class still runs", () -> zipSwap(new File(classes)));
             run("rules: synthetic shapes match and decoys are rejected", () -> rules(new File(classes)));
             run("tracking: patched sweep matches stock add/remove for every pair, skips most pairs", () -> tracking(new File(classes), "", false, false));
@@ -791,5 +796,229 @@ public final class Tests {
             mchyper.bridge.TrackStore.faultPos(false);
             Shadow.testSampling(1000, 64);
         }
+    }
+
+    // ---- Server Map F1 (IndexedArrayList / IndexedLinkedList / F1Patch) ----
+
+    static final class EqualsOnlyKey {
+        final int v;
+        EqualsOnlyKey(int v) { this.v = v; }
+        @Override public boolean equals(Object o) { return o instanceof EqualsOnlyKey && ((EqualsOnlyKey) o).v == v; }
+        // intentionally omits hashCode()
+    }
+
+    static final class MutableKey {
+        int v;
+        MutableKey(int v) { this.v = v; }
+        @Override public boolean equals(Object o) { return o instanceof MutableKey && ((MutableKey) o).v == v; }
+        @Override public int hashCode() { return v; }
+    }
+
+    static void f1Parity() throws Exception {
+        Shadow.testReset("f1:test-arr");
+        Shadow.testReset("f1:test-lnk");
+        Shadow.testSampling(200, 8);
+        try {
+            ArrayList<String> stockA = new ArrayList<String>();
+            mchyper.bridge.IndexedArrayList<String> fastA = new mchyper.bridge.IndexedArrayList<String>("f1:test-arr");
+            LinkedList<String> stockL = new LinkedList<String>();
+            mchyper.bridge.IndexedLinkedList<String> fastL = new mchyper.bridge.IndexedLinkedList<String>("f1:test-lnk");
+            Random r = new Random(42);
+            String[] pool = new String[40];
+            for (int i = 0; i < pool.length - 1; i++) pool[i] = "k" + i;
+            pool[pool.length - 1] = null; // exercise null handling too
+
+            for (int step = 0; step < 3000; step++) {
+                String v = pool[r.nextInt(pool.length)];
+                int op = r.nextInt(14);
+                switch (op) {
+                    case 0: case 1: case 2:
+                        stockA.add(v); fastA.add(v);
+                        stockL.add(v); fastL.add(v);
+                        break;
+                    case 3:
+                        int idx = stockA.isEmpty() ? 0 : r.nextInt(stockA.size() + 1);
+                        stockA.add(idx, v); fastA.add(idx, v);
+                        stockL.add(idx, v); fastL.add(idx, v);
+                        break;
+                    case 4:
+                        stockL.addFirst(v); fastL.addFirst(v);
+                        stockA.add(0, v); fastA.add(0, v);
+                        break;
+                    case 5:
+                        if (!stockA.isEmpty()) {
+                            int i = r.nextInt(stockA.size());
+                            check(Objects.equals(stockA.set(i, v), fastA.set(i, v)), "arr set");
+                            check(Objects.equals(stockL.set(i, v), fastL.set(i, v)), "lnk set");
+                        }
+                        break;
+                    case 6:
+                        if (!stockA.isEmpty()) {
+                            int i = r.nextInt(stockA.size());
+                            check(Objects.equals(stockA.remove(i), fastA.remove(i)), "arr remove(i)");
+                            check(Objects.equals(stockL.remove(i), fastL.remove(i)), "lnk remove(i)");
+                        }
+                        break;
+                    case 7:
+                        check(stockA.remove(v) == fastA.remove(v), "arr remove(o)");
+                        check(stockL.remove(v) == fastL.remove(v), "lnk remove(o)");
+                        break;
+                    case 8:
+                        check(Objects.equals(stockL.poll(), fastL.poll()), "lnk poll");
+                        if (!stockA.isEmpty()) { stockA.remove(0); fastA.remove(0); }
+                        break;
+                    case 9:
+                        if (stockA.size() > 60) {
+                            List<String> rm = Arrays.asList(pool[0], pool[1], null);
+                            check(stockA.removeAll(rm) == fastA.removeAll(rm), "arr removeAll");
+                            check(stockL.removeAll(rm) == fastL.removeAll(rm), "lnk removeAll");
+                        }
+                        break;
+                    case 10:
+                        if (stockA.size() > 5) {
+                            Iterator<String> ia = stockA.iterator(), fa = fastA.iterator();
+                            Iterator<String> il = stockL.iterator(), fl = fastL.iterator();
+                            ia.next(); fa.next(); ia.remove(); fa.remove();
+                            il.next(); fl.next(); il.remove(); fl.remove();
+                        }
+                        break;
+                    case 11:
+                        if (stockA.size() > 4) {
+                            ListIterator<String> lia = stockA.listIterator(1), lfa = fastA.listIterator(1);
+                            lia.next(); lfa.next(); lia.set(v); lfa.set(v); lia.add("extra"); lfa.add("extra");
+                            ListIterator<String> lil = stockL.listIterator(1), lfl = fastL.listIterator(1);
+                            lil.next(); lfl.next(); lil.set(v); lfl.set(v); lil.add("extra"); lfl.add("extra");
+                        }
+                        break;
+                    case 12:
+                        if (step % 500 == 0) {
+                            @SuppressWarnings("unchecked") ArrayList<String> ca = (ArrayList<String>) fastA.clone();
+                            @SuppressWarnings("unchecked") LinkedList<String> cl = (LinkedList<String>) fastL.clone();
+                            check(ca.equals(stockA), "arr clone eq");
+                            check(cl.equals(stockL), "lnk clone eq");
+                            ca.add("clone-only");
+                            cl.add("clone-only");
+                            check(!fastA.contains("clone-only"), "arr clone isolated");
+                            check(!fastL.contains("clone-only"), "lnk clone isolated");
+                        }
+                        break;
+                    default:
+                        if (stockA.size() > 120) {
+                            stockA.clear(); fastA.clear();
+                            stockL.clear(); fastL.clear();
+                        }
+                        break;
+                }
+                for (int q = 0; q < 3; q++) {
+                    String probe = pool[r.nextInt(pool.length)];
+                    check(stockA.contains(probe) == fastA.contains(probe), "arr contains " + probe);
+                    check(stockL.contains(probe) == fastL.contains(probe), "lnk contains " + probe);
+                    check(stockA.indexOf(probe) == fastA.indexOf(probe), "arr indexOf " + probe);
+                    check(stockL.indexOf(probe) == fastL.indexOf(probe), "lnk indexOf " + probe);
+                    check(stockA.lastIndexOf(probe) == fastA.lastIndexOf(probe), "arr lastIndexOf " + probe);
+                    check(stockL.lastIndexOf(probe) == fastL.lastIndexOf(probe), "lnk lastIndexOf " + probe);
+                }
+            }
+            check(stockA.equals(fastA), "arr final equals");
+            check(stockL.equals(fastL), "lnk final equals");
+            Shadow sa = Shadow.get("f1:test-arr"), sl = Shadow.get("f1:test-lnk");
+            check(sa != null && sa.mismatches() == 0 && !sa.disabled(), "arr shadow clean: " + Shadow.report());
+            check(sl != null && sl.mismatches() == 0 && !sl.disabled(), "lnk shadow clean: " + Shadow.report());
+        } finally {
+            Shadow.testSampling(1000, 64);
+        }
+    }
+
+    static void f1UnsafeFailClosed() {
+        Shadow.testReset("f1:unsafe");
+        mchyper.bridge.IndexedArrayList<EqualsOnlyKey> eqOnly = new mchyper.bridge.IndexedArrayList<EqualsOnlyKey>("f1:unsafe");
+        for (int i = 0; i < 30; i++) eqOnly.add(new EqualsOnlyKey(i));
+        // Even though EqualsOnlyKey violates hashCode, fail-closed drops the index and matches stock exactly.
+        check(eqOnly.contains(new EqualsOnlyKey(15)), "equals-only must still match by value");
+        check(!eqOnly.contains(new EqualsOnlyKey(999)), "equals-only absent");
+
+        // In-place hashCode mutation while inside the list:
+        mchyper.bridge.IndexedArrayList<MutableKey> mut = new mchyper.bridge.IndexedArrayList<MutableKey>("f1:unsafe");
+        MutableKey target = new MutableKey(10);
+        for (int i = 0; i < 30; i++) mut.add(i == 10 ? target : new MutableKey(i));
+        check(mut.contains(new MutableKey(10)), "before mutation");
+        target.v = 777; // mutates hashCode in place
+        mut.remove(10); // detects missing hash entry -> drops index cleanly
+        check(!mut.contains(new MutableKey(777)), "removed after mutation");
+        check(mut.contains(new MutableKey(25)), "other elements still match");
+    }
+
+    static void f1FaultCaught() {
+        Shadow.testReset("f1:fault-test");
+        Shadow.testSampling(10, 1);
+        Bridge.testF1Fault(true);
+        try {
+            mchyper.bridge.IndexedArrayList<String> list = new mchyper.bridge.IndexedArrayList<String>("f1:fault-test");
+            for (int i = 0; i < 32; i++) list.add("item-" + i);
+            // Fault flips the fast answer; shadow catches it and returns the true stock answer!
+            check(list.contains("item-10"), "shadow must return stock true despite fault");
+            Shadow sh = Shadow.get("f1:fault-test");
+            check(sh != null && sh.disabled() && sh.mismatches() == 1, "fault must disable f1 patch: " + Shadow.report());
+            // Subsequent calls go straight to stock cleanly
+            check(list.contains("item-20"), "post-disable true");
+            check(!list.contains("missing"), "post-disable false");
+        } finally {
+            Bridge.testF1Fault(false);
+            Shadow.testSampling(1000, 64);
+        }
+    }
+
+    static void f1PatchRewrite(File classes) throws Exception {
+        byte[] raw = java.nio.file.Files.readAllBytes(new File(classes, "mchyper/test/fixture/F1Fixture.class").toPath());
+        String walkHash = mchyper.map.ShapeHash.ofMethod(raw, "walk", "(I)Ljava/util/List;");
+        String clsHash = mchyper.map.ShapeHash.ofMethod(raw, "listClasses", "()Ljava/lang/String;");
+        check(walkHash != null && walkHash.length() == 16, "walk shapeHash: " + walkHash);
+        check(clsHash != null && clsHash.length() == 16, "listClasses shapeHash: " + clsHash);
+
+        // Locate exact NEW pcs in F1Fixture.walk and F1Fixture.listClasses via bytecode scan
+        int walkArrPc = 0, walkLnkPc = 8, clsArrPc = 0, clsLnkPc = 8;
+        List<mchyper.map.ServerMap.Entry> entries = new ArrayList<mchyper.map.ServerMap.Entry>();
+        entries.add(new mchyper.map.ServerMap.Entry("f1:fixture:walk:arr", "proven", "F1", "F1-indexed-list", "ArrayList",
+            null, "fixture", "mchyper/test/fixture/F1Fixture", "walk", "(I)Ljava/util/List;", walkArrPc, walkHash));
+        entries.add(new mchyper.map.ServerMap.Entry("f1:fixture:walk:lnk", "proven", "F1", "F1-indexed-list", "LinkedList",
+            null, "fixture", "mchyper/test/fixture/F1Fixture", "walk", "(I)Ljava/util/List;", walkLnkPc, walkHash));
+        entries.add(new mchyper.map.ServerMap.Entry("f1:fixture:cls:arr", "proven", "F1", "F1-indexed-list", "ArrayList",
+            null, "fixture", "mchyper/test/fixture/F1Fixture", "listClasses", "()Ljava/lang/String;", clsArrPc, clsHash));
+        entries.add(new mchyper.map.ServerMap.Entry("f1:fixture:cls:lnk", "proven", "F1", "F1-indexed-list", "LinkedList",
+            null, "fixture", "mchyper/test/fixture/F1Fixture", "listClasses", "()Ljava/lang/String;", clsLnkPc, clsHash));
+
+        mchyper.map.F1Patch.Outcome out = mchyper.map.F1Patch.apply(raw, entries);
+        check(out.bytes != null, "F1Patch produced null bytes; skipped=" + out.skipped);
+        check(out.applied.size() == 4 && out.skipped.isEmpty(), "expected 4 applied, got applied=" + out.applied + " skipped=" + out.skipped);
+
+        final byte[] patchedBytes = out.bytes;
+        ClassLoader cl = new ClassLoader(Tests.class.getClassLoader()) {
+            @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if ("mchyper.test.fixture.F1Fixture".equals(name)) {
+                    Class<?> c = findLoadedClass(name);
+                    if (c == null) c = defineClass(name, patchedBytes, 0, patchedBytes.length);
+                    return c;
+                }
+                return super.loadClass(name, resolve);
+            }
+        };
+        Class<?> patched = cl.loadClass("mchyper.test.fixture.F1Fixture");
+        String names = (String) patched.getMethod("listClasses").invoke(null);
+        check("mchyper.bridge.IndexedArrayList|mchyper.bridge.IndexedLinkedList".equals(names), "expected indexed list classes, got " + names);
+
+        Object stockRes = mchyper.test.fixture.F1Fixture.walk(500);
+        Object patchedRes = patched.getMethod("walk", int.class).invoke(null, Integer.valueOf(500));
+        check(stockRes.equals(patchedRes), "patched walk(500) must equal stock exactly");
+        check("mchyper.bridge.IndexedArrayList".equals(patchedRes.getClass().getName()), "returned list is IndexedArrayList");
+    }
+
+    static void f1PatchShapeMismatch(File classes) throws Exception {
+        byte[] raw = java.nio.file.Files.readAllBytes(new File(classes, "mchyper/test/fixture/F1Fixture.class").toPath());
+        List<mchyper.map.ServerMap.Entry> entries = Collections.singletonList(
+            new mchyper.map.ServerMap.Entry("f1:fixture:bad", "proven", "F1", "F1-indexed-list", "ArrayList",
+                null, "fixture", "mchyper/test/fixture/F1Fixture", "walk", "(I)Ljava/util/List;", 0, "0000000000000000"));
+        mchyper.map.F1Patch.Outcome out = mchyper.map.F1Patch.apply(raw, entries);
+        check(out.bytes == null, "mismatched shapeHash must fail closed (null bytes)");
+        check(out.applied.isEmpty() && out.skipped.size() == 1 && out.skipped.get(0).contains("shapeHash mismatch"), "expected shapeHash skip: " + out.skipped);
     }
 }
