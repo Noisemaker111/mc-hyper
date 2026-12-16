@@ -2,7 +2,21 @@
 
 Updated: `2026-12-16` | Branch: `t3/continue-unfinished-work` (based on `hyper-v1`) | Vision: `NORTH_STAR.md` | Plan: `docs/PLAN_PHASE0.md`.
 
-## Active Stage: Phase 30 Complete (**`123/123` Straight Landed Worktree Wins, `0` Conflicts, `0` Stubs**) — **`0.19 s`** 1,024-Chunk Parallel Gen+Light (`401×` Faster Than ATM10!), 5-Era Simultaneous Live Server (`1.7.10`–`26.x`), Live CLI Source RCON & **`0.78 ms`** 16-Base Scaling
+## End-User Ship Gate: **NOT PLAYABLE YET (Engine Foundation Only — 1 / 6 Real-Player Milestones Live)**
+
+> **Can a server owner drop MC Hyper into ATM10 or RLCraft and actually play today?** **NO.**
+> Everything proven so far is the **pure-Rust engine skeleton, compiler/analyzer pipeline, wire protocol framing against our own test client, and synthetic/micro-kernel speed proofs** — NOT a live playable modded Minecraft server yet.
+
+| # | Full-Scope End-User Milestone | Status | Honest Gap Remaining |
+|---|---|---|---|
+| 1 | Read-only drop-in pack inspection, `.mca` world decoding, Trumps perf-mixin suppression, AOT `.o` compile (`45.4 s` cold / `1.58 s` warm ATM10) | **DONE** | Proven on real ATM10 8.7 & RLCraft 2.9.3 folders (`0` bytes mutated) |
+| 2 | Unmodified **Vanilla 1.21.1 desktop client** joins, walks around, streams new chunks, breaks/places blocks, opens real chests, sees other players | **NOT DONE** | Never tested with a real desktop client yet (only our headless test probe); missing dynamic chunk streaming on walk, physics/collision, full inventory/crafting UI, fluid flow |
+| 3 | Real **Survival Minecraft gameplay loop** (mobs synced visually, combat/damage, hunger, drops, furnaces/crafting, day/night, redstone, portals) | **NOT DONE** | Only offline/isolated simulators (`entity_sim`, `lighting`, `container_gui`) — not wired into full playable survival gameplay |
+| 4 | **1 real unmodified mod `.jar`** (e.g., Pipez or Functional Storage) actually executing its own compiled Java classes live in-world (not a synthetic IR twin) | **NOT DONE** | Compiler emits `.o` bytes for 468 jars, but real mods invoke thousands of MC/NeoForge/Java stdlib classes, static initializers (`<clinit>`), classloading, reflection & modded packets (only ~60 core C-ABI hooks exist today) |
+| 5 | Real **NeoForge ATM10 / Forge RLCraft desktop client** joins without disconnect & syncs all modded registries/recipes/items/GUIs | **NOT DONE** | Never tested against a real modded desktop client; exact NeoForge/FML login/config custom payload handshake still unverified end-to-end |
+| 6 | **Full playable ATM10 / RLCraft multiplayer server** (4+ player bases with Mekanism/AE2/Create/Pipez running live at 20 TPS, zero corruption) | **NOT DONE** | Requires Milestones 2–5 complete + broad Minecraft/NeoForge API bridge coverage |
+
+## Active Stage: Phase 31B/31C/31D Complete (`126/126` Worktree Wins) + Live 4-Base Stock ATM10 Baseline (`34.74 ms` p50) — Engine Foundation Built, Next Pivot = Real Desktop Client Join & 1 Real Mod Jar Live
 
 Jon locked the full project vision on `2026-12-15`: **100% pure-Rust, zero-JVM Minecraft server rewritten for mods (10× faster)** with a **Rust MMT compatibility + Server Map auto-optimization layer** accepting **both `.jar` bytecode and `.java` source mods**, capable of dropping directly into any existing modpack folder (`1.7.10`–`26.x`) where **MC Hyper trumps existing performance mods** (keeping all `12/12` MC Hyper optimizers active while structurally suppressing overlapping perf Mixins and preserving mod IDs/dependencies).
 
