@@ -32,6 +32,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Linkage, Module, ModuleReloc, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use mchyper_ir::classfile::{extract_jar_classes, lift_class_method, parse_class};
+use mchyper_ir::inline_pass::{InlineConfig, InlineStats, optimize_module};
 use mchyper_ir::sha256::sha256;
 use mchyper_ir::{IrFunc, IrOp, IrType, IrValue};
 
@@ -749,6 +750,37 @@ impl AotObjectCompiler {
         ))
     }
 
+    /// Runs [`optimize_module`] (helper inlining, fixed-point constant
+    /// folding, algebraic simplification, and pure DCE) across `funcs`
+    /// while preserving function order and exported names
+    /// `mchyper_mod_<idx>_<sanitized>`, then compiles via
+    /// [`Self::compile_batch_to_object`].
+    pub fn compile_batch_optimized_to_object(
+        &self,
+        module_name: &str,
+        funcs: &[(&str, &IrFunc, usize)],
+        inline_cfg: &InlineConfig,
+    ) -> Result<(Vec<u8>, InlineStats), AotObjectError> {
+        optimize_and_compile(funcs, inline_cfg, |opt_refs| {
+            self.compile_batch_to_object(module_name, opt_refs)
+        })
+    }
+
+    /// Policy-aware counterpart to [`Self::compile_batch_optimized_to_object`]:
+    /// runs [`optimize_module`] and delegates to [`Self::compile_batch_with_policy`].
+    pub fn compile_batch_optimized_with_policy(
+        &self,
+        module_name: &str,
+        funcs: &[(&str, &IrFunc, usize)],
+        policy: &ColdCompilePolicy,
+        inline_cfg: &InlineConfig,
+    ) -> Result<(Vec<u8>, usize, usize, InlineStats), AotObjectError> {
+        let ((bytes, emitted, guarded), stats) = optimize_and_compile(funcs, inline_cfg, |opt_refs| {
+            self.compile_batch_with_policy(module_name, opt_refs, policy)
+        })?;
+        Ok((bytes, emitted, guarded, stats))
+    }
+
     /// Like [`Self::compile_batch_counted`], also returning `(batch_idx, symbol_name)`
     /// for every function emitted into the object file.
     fn compile_batch_with_emitted(
@@ -817,6 +849,22 @@ struct EmittedBatch {
     symbols: Vec<(usize, String)>,
     guarded_oversize: usize,
     timing: JarTimingBreakdown,
+}
+
+fn optimize_and_compile<T>(
+    funcs: &[(&str, &IrFunc, usize)],
+    inline_cfg: &InlineConfig,
+    compile: impl FnOnce(&[(&str, &IrFunc, usize)]) -> Result<T, AotObjectError>,
+) -> Result<(T, InlineStats), AotObjectError> {
+    let owned: Vec<IrFunc> = funcs.iter().map(|&(_, func, _)| func.clone()).collect();
+    let (opt_funcs, stats) = optimize_module(&owned, inline_cfg);
+    let opt_refs: Vec<(&str, &IrFunc, usize)> = funcs
+        .iter()
+        .zip(opt_funcs.iter())
+        .map(|(&(name, _, param_hint), opt_func)| (name, opt_func, param_hint))
+        .collect();
+    let compiled = compile(&opt_refs)?;
+    Ok((compiled, stats))
 }
 
 fn build_target_isa(fast_opt_level: bool) -> Result<Arc<dyn TargetIsa>, AotObjectError> {
