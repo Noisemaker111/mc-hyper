@@ -5,6 +5,7 @@
 //! duplicates included — in insertion order.
 
 pub mod capability_thunks;
+pub mod energy_fluid_thunks;
 pub mod heap;
 pub mod host_abi;
 pub mod mc_thunks;

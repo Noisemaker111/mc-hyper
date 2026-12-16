@@ -23,6 +23,7 @@
 //! `0..=64` on every write).
 
 use crate::capability_thunks::CapabilityTable;
+use crate::energy_fluid_thunks::EnergyFluidTable;
 use crate::heap::{
     ClassId, HeapError, JValue, ObjHandle, ObjectHeap, VTable, CLASS_BLOCK_POS, CLASS_ITEM_STACK,
 };
@@ -107,6 +108,8 @@ pub struct McRuntime {
     pub hash_set_table: HashSetTable,
     /// World blocks + `IItemHandler` capability state.
     pub capability_table: CapabilityTable,
+    /// FE/RF energy, fluid tanks, redstone, and dirty-wake state.
+    pub energy_fluid_table: EnergyFluidTable,
 }
 
 impl Default for McRuntime {
@@ -129,6 +132,7 @@ impl McRuntime {
             string_pool: StringPool::new(),
             hash_set_table: HashSetTable::new(),
             capability_table: CapabilityTable::new(),
+            energy_fluid_table: EnergyFluidTable::new(),
         }
     }
 
@@ -175,12 +179,18 @@ impl McRuntime {
         mc_thunk_hooks()
     }
 
-    /// All 21 extended stdlib + capability `(hook_id,
-    /// function-pointer)` pairs; identical to
-    /// [`register_all_extended_hooks`](crate::capability_thunks::register_all_extended_hooks).
+    /// All 37 extended stdlib + capability + energy/fluid/redstone
+    /// `(hook_id, function-pointer)` pairs; identical to
+    /// [`register_all_extended_hooks`].
     pub fn extended_hooks(&self) -> Vec<(u32, HostHookFn)> {
-        crate::capability_thunks::register_all_extended_hooks()
+        register_all_extended_hooks()
     }
+}
+
+/// All 37 extended `(hook_id, function-pointer)` pairs across stdlib,
+/// item/world capabilities, and energy/fluid/redstone/dirty-wake thunks.
+pub fn register_all_extended_hooks() -> Vec<(u32, HostHookFn)> {
+    crate::energy_fluid_thunks::register_all_extended_hooks()
 }
 
 /// Resolves the mutable runtime behind `ctx`, or `None` when null.
