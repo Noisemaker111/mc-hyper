@@ -99,6 +99,54 @@ pub const HOOK_REDSTONE_SET: u32 = 561;
 pub const HOOK_BE_MARK_DIRTY: u32 = 562;
 /// Canonical hook id for `getDirtyVersion` / `getStateVersion`.
 pub const HOOK_BE_GET_VERSION: u32 = 563;
+/// Canonical hook id for `spawnEntity`.
+pub const HOOK_ENTITY_SPAWN: u32 = 570;
+/// Canonical hook id for `entityGetX`.
+pub const HOOK_ENTITY_GET_X: u32 = 571;
+/// Canonical hook id for `entityGetY`.
+pub const HOOK_ENTITY_GET_Y: u32 = 572;
+/// Canonical hook id for `entityGetZ`.
+pub const HOOK_ENTITY_GET_Z: u32 = 573;
+/// Canonical hook id for `stepMove`.
+pub const HOOK_ENTITY_STEP_MOVE: u32 = 574;
+/// Canonical hook id for `queryNearbyEntities`.
+pub const HOOK_ENTITY_QUERY_NEARBY: u32 = 575;
+/// Canonical hook id for `pathStep`.
+pub const HOOK_ENTITY_PATH_STEP: u32 = 576;
+/// Canonical hook id for `getBackoffTicks`.
+pub const HOOK_ENTITY_GET_BACKOFF_TICKS: u32 = 577;
+/// Canonical hook id for `getSkippedPathEvals`.
+pub const HOOK_ENTITY_GET_SKIPPED_PATH_EVALS: u32 = 578;
+/// Canonical hook id for `setEntityHealth`.
+pub const HOOK_ENTITY_SET_HEALTH: u32 = 579;
+/// Canonical hook id for `registerRecipe`.
+pub const HOOK_RECIPE_REGISTER: u32 = 580;
+/// Canonical hook id for `setRecipeCost`.
+pub const HOOK_RECIPE_SET_COST: u32 = 581;
+/// Canonical hook id for `matchRecipe`.
+pub const HOOK_RECIPE_MATCH: u32 = 582;
+/// Canonical hook id for `createCraftingStation`.
+pub const HOOK_CRAFTING_STATION_CREATE: u32 = 583;
+/// Canonical hook id for `tickCraftingStation`.
+pub const HOOK_CRAFTING_STATION_TICK: u32 = 584;
+/// Canonical hook id for `getCraftingProgress`.
+pub const HOOK_CRAFTING_PROGRESS_GET: u32 = 585;
+/// Canonical hook id for `getCompletedCrafts`.
+pub const HOOK_CRAFTING_COMPLETED_GET: u32 = 586;
+/// Canonical hook id for `createMultiblock`.
+pub const HOOK_MULTIBLOCK_CREATE: u32 = 590;
+/// Canonical hook id for `validateMultiblock`.
+pub const HOOK_MULTIBLOCK_VALIDATE: u32 = 591;
+/// Canonical hook id for `attachMultiblockPorts`.
+pub const HOOK_MULTIBLOCK_ATTACH_PORTS: u32 = 592;
+/// Canonical hook id for `tickMultiblock`.
+pub const HOOK_MULTIBLOCK_TICK: u32 = 593;
+/// Canonical hook id for `isMultiblockFormed`.
+pub const HOOK_MULTIBLOCK_IS_FORMED: u32 = 594;
+/// Canonical hook id for `getMultiblockTotalFe`.
+pub const HOOK_MULTIBLOCK_GET_TOTAL_FE: u32 = 595;
+/// Canonical hook id for `getMultiblockValidations`.
+pub const HOOK_MULTIBLOCK_GET_VALIDATIONS: u32 = 596;
 
 use crate::lower::{compute_ir_shape_hash, hook_id, verify_func};
 use crate::{IrFunc, IrInst, IrOp, IrType, IrValue};
@@ -1517,6 +1565,36 @@ fn canonical_energy_fluid_redstone_hook(method: &str) -> Option<(u32, IrType)> {
     })
 }
 
+fn canonical_gameplay_hook(method: &str) -> Option<(u32, IrType)> {
+    Some(match method {
+        "spawnEntity" => (HOOK_ENTITY_SPAWN, IrType::I32),
+        "entityGetX" => (HOOK_ENTITY_GET_X, IrType::I32),
+        "entityGetY" => (HOOK_ENTITY_GET_Y, IrType::I32),
+        "entityGetZ" => (HOOK_ENTITY_GET_Z, IrType::I32),
+        "stepMove" => (HOOK_ENTITY_STEP_MOVE, IrType::I32),
+        "queryNearbyEntities" => (HOOK_ENTITY_QUERY_NEARBY, IrType::I32),
+        "pathStep" => (HOOK_ENTITY_PATH_STEP, IrType::I32),
+        "getBackoffTicks" => (HOOK_ENTITY_GET_BACKOFF_TICKS, IrType::I32),
+        "getSkippedPathEvals" => (HOOK_ENTITY_GET_SKIPPED_PATH_EVALS, IrType::I32),
+        "setEntityHealth" => (HOOK_ENTITY_SET_HEALTH, IrType::I32),
+        "registerRecipe" => (HOOK_RECIPE_REGISTER, IrType::I32),
+        "setRecipeCost" => (HOOK_RECIPE_SET_COST, IrType::I32),
+        "matchRecipe" => (HOOK_RECIPE_MATCH, IrType::I32),
+        "createCraftingStation" => (HOOK_CRAFTING_STATION_CREATE, IrType::I32),
+        "tickCraftingStation" => (HOOK_CRAFTING_STATION_TICK, IrType::I32),
+        "getCraftingProgress" => (HOOK_CRAFTING_PROGRESS_GET, IrType::I32),
+        "getCompletedCrafts" => (HOOK_CRAFTING_COMPLETED_GET, IrType::I32),
+        "createMultiblock" => (HOOK_MULTIBLOCK_CREATE, IrType::I32),
+        "validateMultiblock" => (HOOK_MULTIBLOCK_VALIDATE, IrType::I32),
+        "attachMultiblockPorts" => (HOOK_MULTIBLOCK_ATTACH_PORTS, IrType::I32),
+        "tickMultiblock" => (HOOK_MULTIBLOCK_TICK, IrType::I32),
+        "isMultiblockFormed" => (HOOK_MULTIBLOCK_IS_FORMED, IrType::Bool),
+        "getMultiblockTotalFe" => (HOOK_MULTIBLOCK_GET_TOTAL_FE, IrType::I32),
+        "getMultiblockValidations" => (HOOK_MULTIBLOCK_GET_VALIDATIONS, IrType::I32),
+        _ => return None,
+    })
+}
+
 fn type_to_ir(ty: &str) -> IrType {
     match simple_type_name(ty) {
         "void" => IrType::Void,
@@ -1816,11 +1894,42 @@ impl Builder {
                             | "Collections"
                     )
                 );
-                if !receiver_is_type
-                    && !is_non_capability_stdlib
-                    && let Some((hook_id, ret_ty)) = canonical_energy_fluid_redstone_hook(method.as_str())
-                {
-                    let call_recv = recv_value.or_else(|| self.env.get("this").copied());
+                let is_stdlib_type = receiver_is_type
+                    && matches!(
+                        receiver.as_deref(),
+                        Some(Expr::Var(n))
+                            if matches!(
+                                simple_type_name(n),
+                                "String"
+                                    | "List"
+                                    | "ArrayList"
+                                    | "LinkedList"
+                                    | "ArrayDeque"
+                                    | "Set"
+                                    | "HashSet"
+                                    | "Map"
+                                    | "HashMap"
+                                    | "Arrays"
+                                    | "Collections"
+                                    | "Math"
+                                    | "System"
+                                    | "Objects"
+                            )
+                    );
+                let canonical_call = if !receiver_is_type && !is_non_capability_stdlib {
+                    canonical_energy_fluid_redstone_hook(method.as_str())
+                        .or_else(|| canonical_gameplay_hook(method.as_str()))
+                } else if receiver_is_type && !is_stdlib_type {
+                    canonical_gameplay_hook(method.as_str())
+                } else {
+                    None
+                };
+                if let Some((hook_id, ret_ty)) = canonical_call {
+                    let call_recv = if receiver_is_type {
+                        None
+                    } else {
+                        recv_value.or_else(|| self.env.get("this").copied())
+                    };
                     let call_arg0 = call_recv.or_else(|| arg_values.first().copied());
                     let call_arg1 = if call_recv.is_some() {
                         arg_values.first().copied()
@@ -2321,24 +2430,26 @@ impl Builder {
             }
             Stmt::While { cond, body } => {
                 let pre_env = self.env.clone();
-                let header = self.new_block();
                 let body_block = self.new_block();
+                let header = self.new_block();
                 let end_block = self.new_block();
+                let blocks_before_body = self.func.blocks.len();
                 if !self.terminated {
                     self.term(IrOp::Jump(header));
                 }
-                self.switch(header);
-                let cond_value = self.eval(cond);
-                let header_env = self.env.clone();
-                self.term(IrOp::BranchIf { cond: cond_value, then_block: body_block, else_block: end_block });
                 self.switch(body_block);
-                self.env = header_env;
                 self.loops.push((header, end_block));
                 self.exec_block(body);
                 self.loops.pop();
                 if !self.terminated {
                     self.term(IrOp::Jump(header));
                 }
+                self.switch(header);
+                if self.func.blocks.len() != blocks_before_body {
+                    self.env = pre_env.clone();
+                }
+                let cond_value = self.eval(cond);
+                self.term(IrOp::BranchIf { cond: cond_value, then_block: body_block, else_block: end_block });
                 self.switch(end_block);
                 self.env = pre_env;
             }

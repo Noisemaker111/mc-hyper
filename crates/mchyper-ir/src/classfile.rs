@@ -799,7 +799,7 @@ fn canonical_hook_id(owner: &str, name: &str) -> Option<u32> {
         }),
         _ => {}
     }
-    if owner.starts_with("java/lang/") || owner.starts_with("java/util/") || is_collection_owner(owner) {
+    if is_stdlib_owner(owner) {
         return None;
     }
     // World/capability/energy/fluid/redstone methods: distinctive names across eras/loaders.
@@ -825,8 +825,48 @@ fn canonical_hook_id(owner: &str, name: &str) -> Option<u32> {
         "setRedstoneSignal" => 561,
         "setChanged" | "markDirty" => 562,
         "getDirtyVersion" | "getStateVersion" => 563,
+        _ => return canonical_gameplay_hook_id(owner, name),
+    })
+}
+
+/// Canonical Entity AI (`570..=579`), Crafting Station (`580..=586`), and
+/// Multiblock Controller (`590..=596`) hook ids, shared between `.class`
+/// and `.java` frontends for both instance and static invocations.
+fn canonical_gameplay_hook_id(owner: &str, name: &str) -> Option<u32> {
+    if is_stdlib_owner(owner) {
+        return None;
+    }
+    Some(match name {
+        "spawnEntity" => 570,
+        "entityGetX" => 571,
+        "entityGetY" => 572,
+        "entityGetZ" => 573,
+        "stepMove" => 574,
+        "queryNearbyEntities" => 575,
+        "pathStep" => 576,
+        "getBackoffTicks" => 577,
+        "getSkippedPathEvals" => 578,
+        "setEntityHealth" => 579,
+        "registerRecipe" => 580,
+        "setRecipeCost" => 581,
+        "matchRecipe" => 582,
+        "createCraftingStation" => 583,
+        "tickCraftingStation" => 584,
+        "getCraftingProgress" => 585,
+        "getCompletedCrafts" => 586,
+        "createMultiblock" => 590,
+        "validateMultiblock" => 591,
+        "attachMultiblockPorts" => 592,
+        "tickMultiblock" => 593,
+        "isMultiblockFormed" => 594,
+        "getMultiblockTotalFe" => 595,
+        "getMultiblockValidations" => 596,
         _ => return None,
     })
+}
+
+fn is_stdlib_owner(owner: &str) -> bool {
+    owner.starts_with("java/lang/") || owner.starts_with("java/util/") || is_collection_owner(owner)
 }
 
 fn is_collection_owner(owner: &str) -> bool {
@@ -1712,23 +1752,7 @@ impl<'a> Lifter<'a> {
             if let Some(hook_id) = canonical_hook_id(&owner, &name) {
                 let arg0 = Some(recv);
                 let arg1 = args.first().copied();
-                if info.ret == IrType::Void {
-                    self.emit_no_result(
-                        IrOp::CallHost { hook_id, arg0, arg1 },
-                        IrType::Void,
-                    );
-                } else {
-                    let ret_cat2 = descriptor
-                        .split(')')
-                        .nth(1)
-                        .map(|ret| matches!(ret.as_bytes().first(), Some(b'J') | Some(b'D')))
-                        .unwrap_or(false);
-                    let value = self.emit_value(
-                        IrOp::CallHost { hook_id, arg0, arg1 },
-                        info.ret,
-                    );
-                    self.push_stack(value, ret_cat2);
-                }
+                self.emit_call_host_result(hook_id, arg0, arg1, info.ret, &descriptor);
                 return Ok(());
             }
             if let Some(value) = self.list_op_for(&owner, &name, recv, args.first().copied(), info.ret) {
@@ -1737,6 +1761,11 @@ impl<'a> Lifter<'a> {
                 }
                 return Ok(());
             }
+        } else if let Some(hook_id) = canonical_gameplay_hook_id(&owner, &name) {
+            let arg0 = args.first().copied();
+            let arg1 = args.get(1).copied();
+            self.emit_call_host_result(hook_id, arg0, arg1, info.ret, &descriptor);
+            return Ok(());
         }
         let arg0 = receiver.or_else(|| args.first().copied());
         let arg1 = if receiver.is_some() {
@@ -1744,21 +1773,35 @@ impl<'a> Lifter<'a> {
         } else {
             args.get(1).copied()
         };
-        if info.ret != IrType::Void {
+        self.emit_call_host_result(
+            hook_id(&format!("call:{owner}.{name}")),
+            arg0,
+            arg1,
+            info.ret,
+            &descriptor,
+        );
+        Ok(())
+    }
+
+    fn emit_call_host_result(
+        &mut self,
+        hook_id: u32,
+        arg0: Option<IrValue>,
+        arg1: Option<IrValue>,
+        ret: IrType,
+        descriptor: &str,
+    ) {
+        if ret == IrType::Void {
+            self.emit_no_result(IrOp::CallHost { hook_id, arg0, arg1 }, IrType::Void);
+        } else {
             let ret_cat2 = descriptor
                 .split(')')
                 .nth(1)
-                .map(|ret| matches!(ret.as_bytes().first(), Some(b'J') | Some(b'D')))
+                .map(|r| matches!(r.as_bytes().first(), Some(b'J') | Some(b'D')))
                 .unwrap_or(false);
-            let value = self.hook(&format!("call:{owner}.{name}"), info.ret, arg0, arg1);
+            let value = self.emit_value(IrOp::CallHost { hook_id, arg0, arg1 }, ret);
             self.push_stack(value, ret_cat2);
-        } else {
-            self.emit_no_result(
-                IrOp::CallHost { hook_id: hook_id(&format!("call:{owner}.{name}")), arg0, arg1 },
-                IrType::Void,
-            );
         }
-        Ok(())
     }
 }
 
