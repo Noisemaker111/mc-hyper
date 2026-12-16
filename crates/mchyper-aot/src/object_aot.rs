@@ -11,18 +11,24 @@
 //! are skipped cleanly; emitted symbols are uniquely named
 //! `mchyper_mod_<idx>_<sanitized>` so two methods never collide.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, UserFuncName, Value, types};
+use cranelift_codegen::ir::{
+    AbiParam, Block, FuncRef, InstBuilder, Signature, UserFuncName, Value, types,
+};
+use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_module::{Linkage, Module, default_libcall_names};
+use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use mchyper_ir::classfile::{extract_jar_classes, lift_class_method, parse_class};
 use mchyper_ir::sha256::sha256;
@@ -152,11 +158,120 @@ pub struct AotModuleSummary {
     pub elapsed_ms: u64,
 }
 
-struct Analysis {
-    value_types: HashMap<IrValue, IrType>,
+/// Per-stage timing breakdown for compiling one jar or batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct JarTimingBreakdown {
+    /// Milliseconds spent extracting, parsing, and lifting `.class` methods.
+    pub lift_ms: u64,
+    /// Milliseconds spent analyzing and lowering/compiling IR functions.
+    pub codegen_ms: u64,
+    /// Milliseconds spent serializing final `.o` bytes (`ObjectModule::finish().emit()`).
+    pub emit_ms: u64,
+    /// Slowest single-method codegen time in microseconds.
+    pub max_method_us: u64,
+}
+
+/// Per-jar timing entry paired with its jar filename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JarTimingEntry {
+    /// Jar file name (matching [`JarAotReceipt::jar_name`]).
+    pub jar_name: String,
+    /// Per-stage timing breakdown for this jar.
+    pub timing: JarTimingBreakdown,
+}
+
+const DENSE_ID_LIMIT: usize = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ValueMeta {
+    ty: IrType,
+    def_block: u32,
+    def_inst: u32,
+    def_count: u8,
+    needs_var: bool,
+}
+
+struct AnalysisScratch {
+    dense_block_seen: Vec<bool>,
+    sparse_block_ids: HashSet<u32>,
+    dense_vals: Vec<Option<ValueMeta>>,
+    sparse_vals: HashMap<IrValue, ValueMeta>,
+    defined_ids: Vec<IrValue>,
+    use_dense_blocks: bool,
+    use_dense_vals: bool,
     max_param: Option<usize>,
     uses_host: bool,
     needed_hooks: Vec<u32>,
+}
+
+impl AnalysisScratch {
+    fn new() -> Self {
+        Self {
+            dense_block_seen: Vec::new(),
+            sparse_block_ids: HashSet::new(),
+            dense_vals: Vec::new(),
+            sparse_vals: HashMap::new(),
+            defined_ids: Vec::new(),
+            use_dense_blocks: true,
+            use_dense_vals: true,
+            max_param: None,
+            uses_host: false,
+            needed_hooks: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, block_cap: usize, val_cap: usize, use_dense_blocks: bool, use_dense_vals: bool) {
+        for &id in &self.defined_ids {
+            let idx = id.get() as usize;
+            if idx < self.dense_vals.len() {
+                self.dense_vals[idx] = None;
+            }
+        }
+        self.defined_ids.clear();
+        self.sparse_vals.clear();
+        self.sparse_block_ids.clear();
+        self.use_dense_blocks = use_dense_blocks;
+        self.use_dense_vals = use_dense_vals;
+        if use_dense_blocks {
+            if self.dense_block_seen.len() < block_cap {
+                self.dense_block_seen.resize(block_cap, false);
+            }
+            self.dense_block_seen[..block_cap].fill(false);
+        }
+        if use_dense_vals && self.dense_vals.len() < val_cap {
+            self.dense_vals.resize(val_cap, None);
+        }
+        self.max_param = None;
+        self.uses_host = false;
+        self.needed_hooks.clear();
+    }
+
+    #[inline]
+    fn has_block(&self, id: u32) -> bool {
+        if self.use_dense_blocks {
+            self.dense_block_seen.get(id as usize).copied().unwrap_or(false)
+        } else {
+            self.sparse_block_ids.contains(&id)
+        }
+    }
+
+    #[inline]
+    fn get_val(&self, v: IrValue) -> Option<&ValueMeta> {
+        if self.use_dense_vals {
+            self.dense_vals.get(v.get() as usize).and_then(Option::as_ref)
+        } else {
+            self.sparse_vals.get(&v)
+        }
+    }
+
+    #[inline]
+    fn get_val_mut(&mut self, v: IrValue) -> Option<&mut ValueMeta> {
+        if self.use_dense_vals {
+            self.dense_vals.get_mut(v.get() as usize).and_then(Option::as_mut)
+        } else {
+            self.sparse_vals.get_mut(&v)
+        }
+    }
 }
 
 fn hook_for_op(op: &IrOp) -> Option<u32> {
@@ -171,41 +286,13 @@ fn hook_for_op(op: &IrOp) -> Option<u32> {
     }
 }
 
-fn operands_of(op: &IrOp) -> [Option<IrValue>; 2] {
-    match op {
-        IrOp::Add(a, b)
-        | IrOp::Sub(a, b)
-        | IrOp::Mul(a, b)
-        | IrOp::Div(a, b)
-        | IrOp::Rem(a, b)
-        | IrOp::Eq(a, b)
-        | IrOp::Ne(a, b)
-        | IrOp::Lt(a, b)
-        | IrOp::Le(a, b)
-        | IrOp::Gt(a, b)
-        | IrOp::Ge(a, b) => [Some(*a), Some(*b)],
-        IrOp::Ret(v) | IrOp::ListLen(v) => [Some(*v), None],
-        IrOp::ListPush { list, elem }
-        | IrOp::ListContains { list, elem }
-        | IrOp::ListIndexOf { list, elem } => [Some(*list), Some(*elem)],
-        IrOp::BranchIf { cond, .. } => [Some(*cond), None],
-        IrOp::CallHost { arg0, arg1, .. } => [*arg0, *arg1],
-        _ => [None, None],
-    }
-}
-
-fn analyze(func: &IrFunc) -> Result<Analysis, AotObjectError> {
+/// Validates IR structure, types, and SSA def/use locality into `analysis`.
+/// Any value defined once and used strictly later within its defining block
+/// is marked `!needs_var` so lowering uses direct Cranelift SSA `Value`s
+/// without `declare_var`/`seal_all_blocks` O(values * blocks) work.
+fn analyze_and_precheck(func: &IrFunc, analysis: &mut AnalysisScratch) -> Result<(), AotObjectError> {
     if func.blocks.is_empty() {
         return Err(AotObjectError::EmptyFunction(func.name.clone()));
-    }
-    let mut block_ids = HashSet::new();
-    for block in &func.blocks {
-        if !block_ids.insert(block.id) {
-            return Err(AotObjectError::TypeMismatch(format!(
-                "duplicate block id {} in `{}`",
-                block.id, func.name
-            )));
-        }
     }
     ret_type(func.ret).map_err(|_| {
         AotObjectError::UnsupportedOp(format!(
@@ -214,33 +301,71 @@ fn analyze(func: &IrFunc) -> Result<Analysis, AotObjectError> {
         ))
     })?;
 
-    let mut analysis = Analysis {
-        value_types: HashMap::new(),
-        max_param: None,
-        uses_host: false,
-        needed_hooks: Vec::new(),
-    };
-    let mut saw_ret = false;
+    let mut max_block_id = 0u32;
     for block in &func.blocks {
+        max_block_id = max_block_id.max(block.id);
+    }
+    let mut max_val_id = func.value_count().saturating_sub(1);
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let Some(r) = inst.result {
+                max_val_id = max_val_id.max(r.get());
+            }
+        }
+    }
+    let use_dense_blocks = (max_block_id as usize) < DENSE_ID_LIMIT;
+    let use_dense_vals = (max_val_id as usize) < DENSE_ID_LIMIT;
+    analysis.reset(
+        max_block_id as usize + 1,
+        max_val_id as usize + 1,
+        use_dense_blocks,
+        use_dense_vals,
+    );
+
+    if use_dense_blocks {
+        for block in &func.blocks {
+            let slot = &mut analysis.dense_block_seen[block.id as usize];
+            if *slot {
+                return Err(AotObjectError::TypeMismatch(format!(
+                    "duplicate block id {} in `{}`",
+                    block.id, func.name
+                )));
+            }
+            *slot = true;
+        }
+    } else {
+        for block in &func.blocks {
+            if !analysis.sparse_block_ids.insert(block.id) {
+                return Err(AotObjectError::TypeMismatch(format!(
+                    "duplicate block id {} in `{}`",
+                    block.id, func.name
+                )));
+            }
+        }
+    }
+
+    let mut saw_ret = false;
+    for (b_idx, block) in func.blocks.iter().enumerate() {
         if block.insts.is_empty() {
             return Err(AotObjectError::MissingRet(func.name.clone()));
         }
-        for (idx, inst) in block.insts.iter().enumerate() {
+        let b_idx_u32 = b_idx as u32;
+        for (i_idx, inst) in block.insts.iter().enumerate() {
             let is_terminator = matches!(
                 inst.op,
                 IrOp::Jump(_) | IrOp::BranchIf { .. } | IrOp::Ret(_) | IrOp::RetVoid
             );
-            if is_terminator && idx + 1 != block.insts.len() {
+            if is_terminator && i_idx + 1 != block.insts.len() {
                 return Err(AotObjectError::UnsupportedOp(format!(
                     "instructions after terminator in block {} of `{}`",
                     block.id, func.name
                 )));
             }
-            if is_terminator && idx + 1 == block.insts.len() {
+            if is_terminator && i_idx + 1 == block.insts.len() {
                 match inst.op {
                     IrOp::Ret(_) | IrOp::RetVoid => saw_ret = true,
                     IrOp::Jump(target) => {
-                        if !block_ids.contains(&target) {
+                        if !analysis.has_block(target) {
                             return Err(AotObjectError::UnsupportedOp(format!(
                                 "jump to unknown block {target} in `{}`",
                                 func.name
@@ -253,7 +378,7 @@ fn analyze(func: &IrFunc) -> Result<Analysis, AotObjectError> {
                         ..
                     } => {
                         for target in [then_block, else_block] {
-                            if !block_ids.contains(&target) {
+                            if !analysis.has_block(target) {
                                 return Err(AotObjectError::UnsupportedOp(format!(
                                     "branch to unknown block {target} in `{}`",
                                     func.name
@@ -281,14 +406,31 @@ fn analyze(func: &IrFunc) -> Result<Analysis, AotObjectError> {
                         inst.ty, func.name
                     )));
                 }
-                if let Some(prev) = analysis.value_types.insert(result, inst.ty)
-                    && prev != inst.ty
-                {
-                    return Err(AotObjectError::TypeMismatch(format!(
-                        "SSA value {} redefined with type {prev:?} then {:?}",
-                        result.get(),
-                        inst.ty
-                    )));
+                if let Some(prev) = analysis.get_val_mut(result) {
+                    if prev.ty != inst.ty {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "SSA value {} redefined with type {:?} then {:?}",
+                            result.get(),
+                            prev.ty,
+                            inst.ty
+                        )));
+                    }
+                    prev.def_count = prev.def_count.saturating_add(1);
+                    prev.needs_var = true;
+                } else {
+                    let meta = ValueMeta {
+                        ty: inst.ty,
+                        def_block: b_idx_u32,
+                        def_inst: i_idx as u32,
+                        def_count: 1,
+                        needs_var: false,
+                    };
+                    if analysis.use_dense_vals {
+                        analysis.dense_vals[result.get() as usize] = Some(meta);
+                    } else {
+                        analysis.sparse_vals.insert(result, meta);
+                    }
+                    analysis.defined_ids.push(result);
                 }
             }
         }
@@ -303,38 +445,28 @@ fn analyze(func: &IrFunc) -> Result<Analysis, AotObjectError> {
     if !saw_ret {
         return Err(AotObjectError::MissingRet(func.name.clone()));
     }
-    for block in &func.blocks {
-        for inst in &block.insts {
-            for operand in operands_of(&inst.op).into_iter().flatten() {
-                if !analysis.value_types.contains_key(&operand) {
-                    return Err(AotObjectError::UndefinedValue(operand));
-                }
-            }
-        }
-    }
-    Ok(analysis)
-}
 
-/// Mirrors every type/result check the lowering pass itself makes, so a
-/// function that passes here lowers without error into the shared
-/// object module (no half-defined function can poison the batch).
-/// Functions failing here are skipped cleanly by the batch compiler.
-fn precheck_lowering(func: &IrFunc, analysis: &Analysis) -> Result<(), AotObjectError> {
-    let ty_of = |v: IrValue| -> Result<IrType, AotObjectError> {
-        analysis
-            .value_types
-            .get(&v)
-            .copied()
-            .ok_or(AotObjectError::UndefinedValue(v))
-    };
+    // Combined pass: check operand types (matching Lowerer) AND mark any
+    // cross-block, loop-carried, or non-forward use as `needs_var = true`.
     let need_result = |inst: &mchyper_ir::IrInst| -> Result<(), AotObjectError> {
         if inst.result.is_none() {
             return Err(AotObjectError::MissingResult);
         }
         Ok(())
     };
-    for block in &func.blocks {
-        for inst in &block.insts {
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        let b_idx_u32 = b_idx as u32;
+        for (i_idx, inst) in block.insts.iter().enumerate() {
+            let i_idx_u32 = i_idx as u32;
+            let mut use_op = |v: IrValue| -> Result<IrType, AotObjectError> {
+                let meta = analysis
+                    .get_val_mut(v)
+                    .ok_or(AotObjectError::UndefinedValue(v))?;
+                if meta.def_block != b_idx_u32 || i_idx_u32 <= meta.def_inst {
+                    meta.needs_var = true;
+                }
+                Ok(meta.ty)
+            };
             match inst.op {
                 IrOp::ConstBool(_) => {
                     need_result(inst)?;
@@ -381,7 +513,7 @@ fn precheck_lowering(func: &IrFunc, analysis: &Analysis) -> Result<(), AotObject
                 | IrOp::Div(a, b)
                 | IrOp::Rem(a, b) => {
                     need_result(inst)?;
-                    let (ta, tb) = (ty_of(a)?, ty_of(b)?);
+                    let (ta, tb) = (use_op(a)?, use_op(b)?);
                     if ta == IrType::F64 || tb == IrType::F64 {
                         if ta != IrType::F64 || tb != IrType::F64 || inst.ty != IrType::F64 {
                             return Err(AotObjectError::TypeMismatch(format!(
@@ -414,7 +546,7 @@ fn precheck_lowering(func: &IrFunc, analysis: &Analysis) -> Result<(), AotObject
                             inst.ty
                         )));
                     }
-                    let (ta, tb) = (ty_of(a)?, ty_of(b)?);
+                    let (ta, tb) = (use_op(a)?, use_op(b)?);
                     let ok = (ta == IrType::F64 && tb == IrType::F64)
                         || wider_int_type(ta, tb).is_some();
                     if !ok {
@@ -425,15 +557,15 @@ fn precheck_lowering(func: &IrFunc, analysis: &Analysis) -> Result<(), AotObject
                 }
                 IrOp::Jump(_) => {}
                 IrOp::BranchIf { cond, .. } => {
-                    if ty_of(cond)? != IrType::Bool {
+                    let ct = use_op(cond)?;
+                    if ct != IrType::Bool {
                         return Err(AotObjectError::TypeMismatch(format!(
-                            "BranchIf condition {:?}",
-                            ty_of(cond)?
+                            "BranchIf condition {ct:?}"
                         )));
                     }
                 }
                 IrOp::Ret(v) => {
-                    let ty = ty_of(v)?;
+                    let ty = use_op(v)?;
                     let ok =
                         ty == func.ret || (int_rank(ty).is_some() && int_rank(func.ret).is_some());
                     if !ok {
@@ -461,7 +593,7 @@ fn precheck_lowering(func: &IrFunc, analysis: &Analysis) -> Result<(), AotObject
                     }
                 }
                 IrOp::ListPush { list, elem } => {
-                    let _operands = (ty_of(list)?, ty_of(elem)?);
+                    let _operands = (use_op(list)?, use_op(elem)?);
                 }
                 IrOp::ListContains { list, elem } => {
                     need_result(inst)?;
@@ -471,7 +603,7 @@ fn precheck_lowering(func: &IrFunc, analysis: &Analysis) -> Result<(), AotObject
                             inst.ty
                         )));
                     }
-                    let _operands = (ty_of(list)?, ty_of(elem)?);
+                    let _operands = (use_op(list)?, use_op(elem)?);
                 }
                 IrOp::ListIndexOf { list, elem } => {
                     need_result(inst)?;
@@ -481,7 +613,7 @@ fn precheck_lowering(func: &IrFunc, analysis: &Analysis) -> Result<(), AotObject
                             inst.ty
                         )));
                     }
-                    let _operands = (ty_of(list)?, ty_of(elem)?);
+                    let _operands = (use_op(list)?, use_op(elem)?);
                 }
                 IrOp::ListLen(list) => {
                     need_result(inst)?;
@@ -491,14 +623,14 @@ fn precheck_lowering(func: &IrFunc, analysis: &Analysis) -> Result<(), AotObject
                             inst.ty
                         )));
                     }
-                    let _operand = ty_of(list)?;
+                    let _operand = use_op(list)?;
                 }
                 IrOp::CallHost { arg0, arg1, .. } => {
                     if let Some(v) = arg0 {
-                        let _operand = ty_of(v)?;
+                        let _operand = use_op(v)?;
                     }
                     if let Some(v) = arg1 {
-                        let _operand = ty_of(v)?;
+                        let _operand = use_op(v)?;
                     }
                     if inst.ty != IrType::Void {
                         need_result(inst)?;
@@ -510,64 +642,8 @@ fn precheck_lowering(func: &IrFunc, analysis: &Analysis) -> Result<(), AotObject
     Ok(())
 }
 
-struct Prepared<'a> {
-    idx: usize,
-    raw_name: &'a str,
-    func: &'a IrFunc,
-    param_hint: usize,
-    analysis: Analysis,
-}
-
-impl Prepared<'_> {
-    fn param_count(&self) -> usize {
-        let inferred = self.analysis.max_param.map_or(0, |m| m + 1);
-        self.param_hint.max(inferred)
-    }
-
-    fn has_ctx(&self) -> bool {
-        self.analysis.uses_host || self.analysis.max_param.is_some() || self.param_hint > 0
-    }
-}
-
 fn is_oversize(func: &IrFunc, policy: &ColdCompilePolicy) -> bool {
     func.inst_count() > policy.max_insts_per_method || func.blocks.len() > policy.max_blocks_per_method
-}
-
-fn prepare_with_policy<'a>(
-    funcs: &'a [(&str, &IrFunc, usize)],
-    policy: &ColdCompilePolicy,
-) -> (Vec<Prepared<'a>>, Option<AotObjectError>, usize) {
-    let mut prepared = Vec::new();
-    let mut first_err: Option<AotObjectError> = None;
-    let mut guarded_oversize = 0usize;
-    for (idx, (name, func, hint)) in funcs.iter().enumerate() {
-        if is_oversize(func, policy) {
-            guarded_oversize += 1;
-            continue;
-        }
-        match analyze(func) {
-            Ok(analysis) => match precheck_lowering(func, &analysis) {
-                Ok(()) => prepared.push(Prepared {
-                    idx,
-                    raw_name: name,
-                    func,
-                    param_hint: *hint,
-                    analysis,
-                }),
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            },
-            Err(e) => {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-        }
-    }
-    (prepared, first_err, guarded_oversize)
 }
 
 fn sanitize_symbol(idx: usize, raw: &str) -> String {
@@ -653,6 +729,23 @@ impl AotObjectCompiler {
         Ok((batch.bytes, batch.symbols.len(), batch.guarded_oversize))
     }
 
+    /// Like [`Self::compile_batch_with_policy`], also returning per-stage
+    /// `codegen_ms` / `emit_ms` / `max_method_us` timing telemetry.
+    pub fn compile_batch_with_policy_timed(
+        &self,
+        module_name: &str,
+        funcs: &[(&str, &IrFunc, usize)],
+        policy: &ColdCompilePolicy,
+    ) -> Result<(Vec<u8>, usize, usize, JarTimingBreakdown), AotObjectError> {
+        let batch = self.compile_batch_with_emitted_policy(module_name, funcs, policy)?;
+        Ok((
+            batch.bytes,
+            batch.symbols.len(),
+            batch.guarded_oversize,
+            batch.timing,
+        ))
+    }
+
     /// Like [`Self::compile_batch_counted`], also returning `(batch_idx, symbol_name)`
     /// for every function emitted into the object file.
     fn compile_batch_with_emitted(
@@ -676,24 +769,20 @@ impl AotObjectCompiler {
         funcs: &[(&str, &IrFunc, usize)],
         policy: &ColdCompilePolicy,
     ) -> Result<EmittedBatch, AotObjectError> {
-        let (prepared, first_err, guarded_oversize) = prepare_with_policy(funcs, policy);
-        if prepared.is_empty() {
-            return Err(first_err.unwrap_or_else(|| {
-                AotObjectError::NoFunctionsEmitted(format!("module `{module_name}` batch is empty"))
-            }));
+        if funcs.is_empty() {
+            return Err(AotObjectError::NoFunctionsEmitted(format!(
+                "module `{module_name}` batch is empty"
+            )));
         }
         let mut excluded: HashSet<usize> = HashSet::new();
         loop {
-            match compile_prepared(module_name, &prepared, &excluded, policy.fast_opt_level) {
-                Ok(mut batch) => {
-                    batch.guarded_oversize = guarded_oversize;
-                    return Ok(batch);
-                }
+            match compile_prepared(module_name, funcs, &excluded, policy) {
+                Ok(batch) => return Ok(batch),
                 Err((idx, err)) => {
                     if idx == usize::MAX || !excluded.insert(idx) {
                         return Err(err);
                     }
-                    if excluded.len() >= prepared.len() {
+                    if excluded.len() >= funcs.len() {
                         return Err(err);
                     }
                 }
@@ -719,12 +808,10 @@ struct EmittedBatch {
     bytes: Vec<u8>,
     symbols: Vec<(usize, String)>,
     guarded_oversize: usize,
+    timing: JarTimingBreakdown,
 }
 
-fn build_object_module(
-    module_name: &str,
-    fast_opt_level: bool,
-) -> Result<(ObjectModule, types::Type), AotObjectError> {
+fn build_target_isa(fast_opt_level: bool) -> Result<Arc<dyn TargetIsa>, AotObjectError> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("use_colocated_libcalls", "false")
@@ -739,70 +826,218 @@ fn build_object_module(
     };
     flag_builder.set("is_pic", is_pic).map_err(module_err)?;
     let isa_builder = cranelift_native::builder().map_err(module_err)?;
-    let isa = isa_builder
+    isa_builder
         .finish(settings::Flags::new(flag_builder))
-        .map_err(module_err)?;
+        .map_err(module_err)
+}
+
+fn shared_target_isa(fast_opt_level: bool) -> Result<Arc<dyn TargetIsa>, AotObjectError> {
+    static ISA_FAST: OnceLock<Result<Arc<dyn TargetIsa>, String>> = OnceLock::new();
+    static ISA_SPEED: OnceLock<Result<Arc<dyn TargetIsa>, String>> = OnceLock::new();
+    let slot = if fast_opt_level {
+        &ISA_FAST
+    } else {
+        &ISA_SPEED
+    };
+    let res = slot.get_or_init(|| build_target_isa(fast_opt_level).map_err(|e| e.to_string()));
+    match res {
+        Ok(isa) => Ok(Arc::clone(isa)),
+        Err(msg) => Err(AotObjectError::Cranelift(msg.clone())),
+    }
+}
+
+fn build_object_module(
+    module_name: &str,
+    fast_opt_level: bool,
+) -> Result<(ObjectModule, types::Type), AotObjectError> {
+    let isa = shared_target_isa(fast_opt_level)?;
     let pointer_ty = isa.pointer_type();
     let builder = ObjectBuilder::new(isa, module_name.to_string(), default_libcall_names())
         .map_err(module_err)?;
     Ok((ObjectModule::new(builder), pointer_ty))
 }
 
-/// Compiles `funcs` in one module, skipping `excluded` batch indices.
-/// On a per-function failure returns that function's batch index so the
-/// caller can exclude it and retry with a fresh module.
-fn compile_prepared(
-    module_name: &str,
-    prepared: &[Prepared<'_>],
-    excluded: &HashSet<usize>,
-    fast_opt_level: bool,
-) -> Result<EmittedBatch, (usize, AotObjectError)> {
-    let included: Vec<&Prepared<'_>> = prepared
-        .iter()
-        .filter(|p| !excluded.contains(&p.idx))
-        .collect();
-    if included.is_empty() {
-        return Err((
-            usize::MAX,
-            AotObjectError::NoFunctionsEmitted(module_name.to_string()),
-        ));
+struct CompileScratch {
+    ctx: Context,
+    func_ctx: FunctionBuilderContext,
+    sig: Signature,
+    ordered_blocks: Vec<Block>,
+    dense_blocks: Vec<Option<Block>>,
+    sparse_blocks: HashMap<u32, Block>,
+    dense_direct_vals: Vec<Option<Value>>,
+    sparse_direct_vals: HashMap<IrValue, Value>,
+    dense_vars: Vec<Option<Variable>>,
+    sparse_vars: HashMap<IrValue, Variable>,
+    hook_refs: Vec<(u32, FuncRef)>,
+    param_vals: Vec<Value>,
+}
+
+impl CompileScratch {
+    fn new(module: &ObjectModule) -> Self {
+        Self {
+            ctx: module.make_context(),
+            func_ctx: FunctionBuilderContext::new(),
+            sig: module.make_signature(),
+            ordered_blocks: Vec::new(),
+            dense_blocks: Vec::new(),
+            sparse_blocks: HashMap::new(),
+            dense_direct_vals: Vec::new(),
+            sparse_direct_vals: HashMap::new(),
+            dense_vars: Vec::new(),
+            sparse_vars: HashMap::new(),
+            hook_refs: Vec::new(),
+            param_vals: Vec::new(),
+        }
     }
 
-    let (mut module, pointer_ty) =
-        build_object_module(module_name, fast_opt_level).map_err(|e| (usize::MAX, e))?;
+    fn reset_for_func(&mut self, analysis: &AnalysisScratch, func: &IrFunc) {
+        self.sig.params.clear();
+        self.sig.returns.clear();
+        self.ordered_blocks.clear();
+        if analysis.use_dense_blocks {
+            let cap = analysis.dense_block_seen.len();
+            if self.dense_blocks.len() < cap {
+                self.dense_blocks.resize(cap, None);
+            }
+            for block in &func.blocks {
+                self.dense_blocks[block.id as usize] = None;
+            }
+        }
+        self.sparse_blocks.clear();
+        if analysis.use_dense_vals {
+            let needed = func.value_count() as usize;
+            let cap = needed.max(analysis.dense_vals.len());
+            if self.dense_direct_vals.len() < cap {
+                self.dense_direct_vals.resize(cap, None);
+            }
+            if self.dense_vars.len() < cap {
+                self.dense_vars.resize(cap, None);
+            }
+            for &v in &analysis.defined_ids {
+                let idx = v.get() as usize;
+                if idx < self.dense_direct_vals.len() {
+                    self.dense_direct_vals[idx] = None;
+                }
+                if idx < self.dense_vars.len() {
+                    self.dense_vars[idx] = None;
+                }
+            }
+        }
+        self.sparse_direct_vals.clear();
+        self.sparse_vars.clear();
+        self.hook_refs.clear();
+        self.param_vals.clear();
+    }
+}
 
-    // Declare every needed host hook once, as an imported C-ABI symbol.
-    let mut needed_hooks: Vec<u32> = Vec::new();
-    for p in &included {
-        for hook in &p.analysis.needed_hooks {
-            if !needed_hooks.contains(hook) {
-                needed_hooks.push(*hook);
+fn ensure_hook_declared(
+    module: &mut ObjectModule,
+    hook_func_ids: &mut HashMap<u32, FuncId>,
+    hook: u32,
+    pointer_ty: types::Type,
+) -> Result<FuncId, AotObjectError> {
+    if let Some(&id) = hook_func_ids.get(&hook) {
+        return Ok(id);
+    }
+    let mut hook_sig = module.make_signature();
+    hook_sig.params.push(AbiParam::new(pointer_ty));
+    hook_sig.params.push(AbiParam::new(types::I32));
+    hook_sig.params.push(AbiParam::new(types::I32));
+    hook_sig.returns.push(AbiParam::new(types::I32));
+    let hook_id = module
+        .declare_function(&format!("mchyper_hook_{hook}"), Linkage::Import, &hook_sig)
+        .map_err(module_err)?;
+    hook_func_ids.insert(hook, hook_id);
+    Ok(hook_id)
+}
+
+/// Compiles `funcs` in one module, skipping `excluded` batch indices.
+/// Analysis, precheck, and Cranelift lowering run with reused per-batch
+/// scratch buffers before touching `ObjectModule::declare_function` /
+/// `define_function`. On a `define_function` failure returns that
+/// function's batch index so the caller can exclude it and retry.
+fn compile_prepared(
+    module_name: &str,
+    funcs: &[(&str, &IrFunc, usize)],
+    excluded: &HashSet<usize>,
+    policy: &ColdCompilePolicy,
+) -> Result<EmittedBatch, (usize, AotObjectError)> {
+    let codegen_started = Instant::now();
+    let (mut module, pointer_ty) =
+        build_object_module(module_name, policy.fast_opt_level).map_err(|e| (usize::MAX, e))?;
+
+    let mut analysis = AnalysisScratch::new();
+    let mut scratch = CompileScratch::new(&module);
+    let mut hook_func_ids: HashMap<u32, FuncId> = HashMap::new();
+    let mut emitted_syms: Vec<(usize, String)> = Vec::with_capacity(funcs.len());
+    let mut guarded_oversize = 0usize;
+    let mut first_err: Option<AotObjectError> = None;
+    let mut max_method_us = 0u64;
+
+    for (idx, &(raw_name, func, param_hint)) in funcs.iter().enumerate() {
+        if excluded.contains(&idx) {
+            continue;
+        }
+        if is_oversize(func, policy) {
+            guarded_oversize += 1;
+            continue;
+        }
+        let method_started = Instant::now();
+        if let Err(err) = analyze_and_precheck(func, &mut analysis) {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+            continue;
+        }
+        match compile_one_reused(
+            &mut module,
+            idx,
+            raw_name,
+            func,
+            param_hint,
+            &analysis,
+            &mut hook_func_ids,
+            &mut scratch,
+            pointer_ty,
+        ) {
+            Ok(Some(sym)) => {
+                emitted_syms.push((idx, sym));
+                let us = u64::try_from(method_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                max_method_us = max_method_us.max(us);
+            }
+            Ok(None) => {}
+            Err(CompileOneErr::PreDeclare(err)) => {
+                // Lowering failed cleanly before `declare_function`; module is untainted.
+                scratch.func_ctx = FunctionBuilderContext::new();
+                module.clear_context(&mut scratch.ctx);
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            Err(CompileOneErr::DefineFailed(err)) => {
+                scratch.func_ctx = FunctionBuilderContext::new();
+                module.clear_context(&mut scratch.ctx);
+                return Err((idx, err));
             }
         }
     }
-    let mut hook_func_ids: HashMap<u32, cranelift_module::FuncId> = HashMap::new();
-    for hook in &needed_hooks {
-        let mut hook_sig = module.make_signature();
-        hook_sig.params.push(AbiParam::new(pointer_ty));
-        hook_sig.params.push(AbiParam::new(types::I32));
-        hook_sig.params.push(AbiParam::new(types::I32));
-        hook_sig.returns.push(AbiParam::new(types::I32));
-        let hook_id = module
-            .declare_function(&format!("mchyper_hook_{hook}"), Linkage::Import, &hook_sig)
-            .map_err(|e| (usize::MAX, module_err(e)))?;
-        hook_func_ids.insert(*hook, hook_id);
-    }
 
-    let mut emitted_syms: Vec<(usize, String)> = Vec::with_capacity(included.len());
-    for p in &included {
-        let sym = compile_one(&mut module, p, &hook_func_ids, pointer_ty).map_err(|e| (p.idx, e))?;
-        emitted_syms.push((p.idx, sym));
+    if emitted_syms.is_empty() {
+        return Err((
+            usize::MAX,
+            first_err.unwrap_or_else(|| {
+                AotObjectError::NoFunctionsEmitted(format!("module `{module_name}` batch is empty"))
+            }),
+        ));
     }
+    let codegen_ms = millis_since(codegen_started);
 
+    let emit_started = Instant::now();
     let bytes = module
         .finish()
         .emit()
         .map_err(|e| (usize::MAX, module_err(e)))?;
+    let emit_ms = millis_since(emit_started);
     if !is_valid_object_magic(&bytes) {
         return Err((
             usize::MAX,
@@ -814,114 +1049,157 @@ fn compile_prepared(
     Ok(EmittedBatch {
         bytes,
         symbols: emitted_syms,
-        guarded_oversize: 0,
+        guarded_oversize,
+        timing: JarTimingBreakdown {
+            lift_ms: 0,
+            codegen_ms,
+            emit_ms,
+            max_method_us,
+        },
     })
 }
 
-fn compile_one(
-    module: &mut ObjectModule,
-    p: &Prepared<'_>,
-    hook_func_ids: &HashMap<u32, cranelift_module::FuncId>,
-    pointer_ty: types::Type,
-) -> Result<String, AotObjectError> {
-    let func = p.func;
-    let param_count = p.param_count();
-    let has_ctx = p.has_ctx();
+enum CompileOneErr {
+    PreDeclare(AotObjectError),
+    DefineFailed(AotObjectError),
+}
 
-    let symbol = sanitize_symbol(
-        p.idx,
-        if p.raw_name.is_empty() {
-            &func.name
-        } else {
-            p.raw_name
-        },
-    );
-    let mut sig = module.make_signature();
+#[allow(clippy::too_many_arguments)]
+fn compile_one_reused(
+    module: &mut ObjectModule,
+    idx: usize,
+    raw_name: &str,
+    func: &IrFunc,
+    param_hint: usize,
+    analysis: &AnalysisScratch,
+    hook_func_ids: &mut HashMap<u32, FuncId>,
+    scratch: &mut CompileScratch,
+    pointer_ty: types::Type,
+) -> Result<Option<String>, CompileOneErr> {
+    let inferred = analysis.max_param.map_or(0, |m| m + 1);
+    let param_count = param_hint.max(inferred);
+    let has_ctx = analysis.uses_host || analysis.max_param.is_some() || param_hint > 0;
+
+    let symbol = sanitize_symbol(idx, if raw_name.is_empty() { &func.name } else { raw_name });
+    scratch.reset_for_func(analysis, func);
+
     if has_ctx {
-        sig.params.push(AbiParam::new(pointer_ty));
+        scratch.sig.params.push(AbiParam::new(pointer_ty));
         for _ in 0..param_count {
-            sig.params.push(AbiParam::new(types::I32));
+            scratch.sig.params.push(AbiParam::new(types::I32));
         }
     }
-    if let Some(ret_ty) = ret_type(func.ret)? {
-        sig.returns.push(AbiParam::new(ret_ty));
-    }
-    let func_id = module
-        .declare_function(&symbol, Linkage::Export, &sig)
-        .map_err(module_err)?;
-
-    let mut ctx = module.make_context();
-    ctx.func.signature = sig;
-    ctx.func.name = UserFuncName::user(0, func_id.as_u32());
-    let mut hook_refs: HashMap<u32, FuncRef> = HashMap::new();
-    for hook in &p.analysis.needed_hooks {
-        let module_id = hook_func_ids
-            .get(hook)
-            .copied()
-            .ok_or_else(|| AotObjectError::UnsupportedOp(format!("host hook {hook} undeclared")))?;
-        let fref = module.declare_func_in_func(module_id, &mut ctx.func);
-        hook_refs.insert(*hook, fref);
+    if let Some(ret_ty) = ret_type(func.ret).map_err(CompileOneErr::PreDeclare)? {
+        scratch.sig.returns.push(AbiParam::new(ret_ty));
     }
 
-    let mut func_ctx = FunctionBuilderContext::new();
+    scratch.ctx.func.signature.call_conv = scratch.sig.call_conv;
+    scratch.ctx.func.signature.params.clear();
+    scratch
+        .ctx
+        .func
+        .signature
+        .params
+        .extend_from_slice(&scratch.sig.params);
+    scratch.ctx.func.signature.returns.clear();
+    scratch
+        .ctx
+        .func
+        .signature
+        .returns
+        .extend_from_slice(&scratch.sig.returns);
+    scratch.ctx.func.name = UserFuncName::user(0, u32::try_from(idx).unwrap_or(u32::MAX));
+
+    for &hook in &analysis.needed_hooks {
+        let module_id = ensure_hook_declared(module, hook_func_ids, hook, pointer_ty)
+            .map_err(CompileOneErr::PreDeclare)?;
+        let fref = module.declare_func_in_func(module_id, &mut scratch.ctx.func);
+        scratch.hook_refs.push((hook, fref));
+    }
+
     {
-        let mut bcx = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
-        let mut blocks: HashMap<u32, Block> = HashMap::new();
-        let mut ordered_blocks: Vec<Block> = Vec::with_capacity(func.blocks.len());
+        let mut bcx = FunctionBuilder::new(&mut scratch.ctx.func, &mut scratch.func_ctx);
+        scratch.ordered_blocks.reserve(func.blocks.len());
         for block in &func.blocks {
             let cb = bcx.create_block();
-            blocks.insert(block.id, cb);
-            ordered_blocks.push(cb);
+            if analysis.use_dense_blocks {
+                scratch.dense_blocks[block.id as usize] = Some(cb);
+            } else {
+                scratch.sparse_blocks.insert(block.id, cb);
+            }
+            scratch.ordered_blocks.push(cb);
         }
-        let mut vars: HashMap<IrValue, Variable> = HashMap::new();
-        for (value, ty) in &p.analysis.value_types {
-            let var = bcx.declare_var(cranelift_type(*ty)?);
-            vars.insert(*value, var);
+        for &val_id in &analysis.defined_ids {
+            if let Some(meta) = analysis.get_val(val_id)
+                && meta.needs_var
+            {
+                let cty = cranelift_type(meta.ty).map_err(CompileOneErr::PreDeclare)?;
+                let var = bcx.declare_var(cty);
+                if analysis.use_dense_vals {
+                    scratch.dense_vars[val_id.get() as usize] = Some(var);
+                } else {
+                    scratch.sparse_vars.insert(val_id, var);
+                }
+            }
         }
-        let entry_block = ordered_blocks[0];
+        let entry_block = scratch.ordered_blocks[0];
         let mut ctx_val: Option<Value> = None;
-        let mut param_vals: Vec<Value> = Vec::new();
         if has_ctx {
             ctx_val = Some(bcx.append_block_param(entry_block, pointer_ty));
             for _ in 0..param_count {
-                param_vals.push(bcx.append_block_param(entry_block, types::I32));
+                scratch
+                    .param_vals
+                    .push(bcx.append_block_param(entry_block, types::I32));
             }
         }
 
         {
             let mut lowerer = Lowerer {
                 bcx: &mut bcx,
-                types: &p.analysis.value_types,
-                vars: &vars,
-                blocks: &blocks,
-                hook_refs: &hook_refs,
+                analysis,
+                dense_direct_vals: &mut scratch.dense_direct_vals,
+                sparse_direct_vals: &mut scratch.sparse_direct_vals,
+                dense_vars: &scratch.dense_vars,
+                sparse_vars: &scratch.sparse_vars,
+                dense_blocks: &scratch.dense_blocks,
+                sparse_blocks: &scratch.sparse_blocks,
+                hook_refs: &scratch.hook_refs,
                 ctx_val,
-                param_vals: &param_vals,
+                param_vals: &scratch.param_vals,
                 func_ret: func.ret,
             };
-            for (block, cblock) in func.blocks.iter().zip(&ordered_blocks) {
-                lowerer.bcx.switch_to_block(*cblock);
+            for (block, &cblock) in func.blocks.iter().zip(&scratch.ordered_blocks) {
+                lowerer.bcx.switch_to_block(cblock);
                 for inst in &block.insts {
-                    lowerer.lower(inst)?;
+                    lowerer.lower(inst).map_err(CompileOneErr::PreDeclare)?;
                 }
             }
         }
         bcx.seal_all_blocks();
         bcx.finalize(module.target_config());
     }
+
+    let func_id = module
+        .declare_function(&symbol, Linkage::Export, &scratch.sig)
+        .map_err(|e| CompileOneErr::DefineFailed(module_err(e)))?;
+    scratch.ctx.func.name = UserFuncName::user(0, func_id.as_u32());
     module
-        .define_function(func_id, &mut ctx)
-        .map_err(module_err)?;
-    module.clear_context(&mut ctx);
-    Ok(symbol)
+        .define_function(func_id, &mut scratch.ctx)
+        .map_err(|e| CompileOneErr::DefineFailed(module_err(e)))?;
+    module.clear_context(&mut scratch.ctx);
+    Ok(Some(symbol))
 }
 
 struct Lowerer<'a, 'b> {
     bcx: &'b mut FunctionBuilder<'a>,
-    types: &'b HashMap<IrValue, IrType>,
-    vars: &'b HashMap<IrValue, Variable>,
-    blocks: &'b HashMap<u32, Block>,
-    hook_refs: &'b HashMap<u32, FuncRef>,
+    analysis: &'b AnalysisScratch,
+    dense_direct_vals: &'b mut Vec<Option<Value>>,
+    sparse_direct_vals: &'b mut HashMap<IrValue, Value>,
+    dense_vars: &'b [Option<Variable>],
+    sparse_vars: &'b HashMap<IrValue, Variable>,
+    dense_blocks: &'b [Option<Block>],
+    sparse_blocks: &'b HashMap<u32, Block>,
+    hook_refs: &'b [(u32, FuncRef)],
     ctx_val: Option<Value>,
     param_vals: &'b [Value],
     func_ret: IrType,
@@ -929,17 +1207,30 @@ struct Lowerer<'a, 'b> {
 
 impl Lowerer<'_, '_> {
     fn operand(&mut self, v: IrValue) -> Result<(IrType, Value), AotObjectError> {
-        let ty = self
-            .types
-            .get(&v)
-            .copied()
+        let meta = self
+            .analysis
+            .get_val(v)
             .ok_or(AotObjectError::UndefinedValue(v))?;
-        let var = self
-            .vars
-            .get(&v)
-            .copied()
+        let val = if meta.needs_var {
+            let var = if self.analysis.use_dense_vals {
+                self.dense_vars.get(v.get() as usize).and_then(|o| *o)
+            } else {
+                self.sparse_vars.get(&v).copied()
+            }
             .ok_or(AotObjectError::UndefinedValue(v))?;
-        Ok((ty, self.bcx.use_var(var)))
+            self.bcx.use_var(var)
+        } else if self.analysis.use_dense_vals {
+            self.dense_direct_vals
+                .get(v.get() as usize)
+                .and_then(|o| *o)
+                .ok_or(AotObjectError::UndefinedValue(v))?
+        } else {
+            self.sparse_direct_vals
+                .get(&v)
+                .copied()
+                .ok_or(AotObjectError::UndefinedValue(v))?
+        };
+        Ok((meta.ty, val))
     }
 
     fn operand_i32(&mut self, v: IrValue) -> Result<Value, AotObjectError> {
@@ -959,12 +1250,23 @@ impl Lowerer<'_, '_> {
 
     fn define(&mut self, result: Option<IrValue>, value: Value) -> Result<(), AotObjectError> {
         let result = result.ok_or(AotObjectError::MissingResult)?;
-        let var = self
-            .vars
-            .get(&result)
-            .copied()
+        let meta = self
+            .analysis
+            .get_val(result)
             .ok_or(AotObjectError::UndefinedValue(result))?;
-        self.bcx.def_var(var, value);
+        if meta.needs_var {
+            let var = if self.analysis.use_dense_vals {
+                self.dense_vars.get(result.get() as usize).and_then(|o| *o)
+            } else {
+                self.sparse_vars.get(&result).copied()
+            }
+            .ok_or(AotObjectError::UndefinedValue(result))?;
+            self.bcx.def_var(var, value);
+        } else if self.analysis.use_dense_vals {
+            self.dense_direct_vals[result.get() as usize] = Some(value);
+        } else {
+            self.sparse_direct_vals.insert(result, value);
+        }
         Ok(())
     }
 
@@ -1040,9 +1342,13 @@ impl Lowerer<'_, '_> {
         arg0: Value,
         arg1: Value,
     ) -> Result<Value, AotObjectError> {
-        let fref = self.hook_refs.get(&hook_id).copied().ok_or_else(|| {
-            AotObjectError::UnsupportedOp(format!("host hook {hook_id} not declared"))
-        })?;
+        let fref = self
+            .hook_refs
+            .iter()
+            .find_map(|&(id, fref)| (id == hook_id).then_some(fref))
+            .ok_or_else(|| {
+                AotObjectError::UnsupportedOp(format!("host hook {hook_id} not declared"))
+            })?;
         let ctx = self.ctx_val.ok_or_else(|| {
             AotObjectError::UnsupportedOp("host call in a function without a ctx signature".into())
         })?;
@@ -1051,10 +1357,12 @@ impl Lowerer<'_, '_> {
     }
 
     fn block_of(&self, id: u32) -> Result<Block, AotObjectError> {
-        self.blocks
-            .get(&id)
-            .copied()
-            .ok_or_else(|| AotObjectError::UnsupportedOp(format!("unknown block {id}")))
+        let found = if self.analysis.use_dense_blocks {
+            self.dense_blocks.get(id as usize).and_then(|o| *o)
+        } else {
+            self.sparse_blocks.get(&id).copied()
+        };
+        found.ok_or_else(|| AotObjectError::UnsupportedOp(format!("unknown block {id}")))
     }
 
     fn div_rem(&mut self, is_div: bool, ty: IrType, a: Value, b: Value) -> Value {
@@ -1700,18 +2008,46 @@ fn combined_map_hash_with_policy(
     sha256(&buf)
 }
 
-/// Whether `class` (internal `a/b/C` or dotted `a.b.C`) matches a
-/// suppressed entry exactly, by simple name, or by `/`-suffixed path.
-fn is_suppressed_class(class: &str, suppressed: &BTreeSet<String>) -> bool {
-    if suppressed.is_empty() {
-        return false;
+struct SuppressedMatcher {
+    patterns: HashSet<String>,
+    path_suffixes: Vec<String>,
+}
+
+impl SuppressedMatcher {
+    fn new(suppressed: &BTreeSet<String>) -> Self {
+        let mut patterns = HashSet::with_capacity(suppressed.len());
+        let mut path_suffixes = Vec::new();
+        for raw in suppressed {
+            let pat = raw.trim().trim_start_matches(['/', '.']).replace('.', "/");
+            if pat.contains('/') {
+                path_suffixes.push(format!("/{pat}"));
+            }
+            patterns.insert(pat);
+        }
+        Self {
+            patterns,
+            path_suffixes,
+        }
     }
-    let class_norm = class.trim().trim_start_matches('/').replace('.', "/");
-    let simple = class_norm.rsplit('/').next().unwrap_or(&class_norm);
-    suppressed.iter().any(|raw| {
-        let pat = raw.trim().trim_start_matches(['/', '.']).replace('.', "/");
-        pat == class_norm || pat == simple || class_norm.ends_with(&format!("/{pat}"))
-    })
+
+    fn matches(&self, class: &str) -> bool {
+        if self.patterns.is_empty() {
+            return false;
+        }
+        let trimmed = class.trim().trim_start_matches('/');
+        let class_norm: Cow<'_, str> = if trimmed.contains('.') {
+            Cow::Owned(trimmed.replace('.', "/"))
+        } else {
+            Cow::Borrowed(trimmed)
+        };
+        let simple = class_norm.rsplit('/').next().unwrap_or(&class_norm);
+        self.patterns.contains(class_norm.as_ref())
+            || self.patterns.contains(simple)
+            || self
+                .path_suffixes
+                .iter()
+                .any(|suffix| class_norm.ends_with(suffix.as_str()))
+    }
 }
 
 fn pack_module_name(path: &Path) -> String {
@@ -1803,9 +2139,9 @@ fn compile_one_jar(
     path: &Path,
     cache_dir: &Path,
     combined_map: &[u8; 32],
-    suppressed: &BTreeSet<String>,
+    suppressed: &SuppressedMatcher,
     policy: &ColdCompilePolicy,
-) -> Result<JarAotReceipt, AotObjectError> {
+) -> Result<(JarAotReceipt, JarTimingBreakdown), AotObjectError> {
     compile_one_jar_inner(path, cache_dir, combined_map, suppressed, policy, false)
 }
 
@@ -1813,10 +2149,10 @@ fn compile_one_jar_inner(
     path: &Path,
     cache_dir: &Path,
     combined_map: &[u8; 32],
-    suppressed: &BTreeSet<String>,
+    suppressed: &SuppressedMatcher,
     policy: &ColdCompilePolicy,
     force_cold: bool,
-) -> Result<JarAotReceipt, AotObjectError> {
+) -> Result<(JarAotReceipt, JarTimingBreakdown), AotObjectError> {
     let started = Instant::now();
     let jar_name = path.file_name().map_or_else(
         || path.to_string_lossy().into_owned(),
@@ -1835,21 +2171,25 @@ fn compile_one_jar_inner(
         && is_valid_object_magic(&header)
     {
         let (methods, classes_suppressed, methods_guarded_oversize) = read_pack_meta(&object_path);
-        return Ok(JarAotReceipt {
-            jar_name,
-            jar_path: path.to_path_buf(),
-            cache_hit: true,
-            methods_compiled: methods,
-            methods_guarded_oversize,
-            classes_suppressed,
-            object_bytes: usize::try_from(metadata.len()).unwrap_or(usize::MAX),
-            object_path,
-            elapsed_ms: millis_since(started),
-        });
+        return Ok((
+            JarAotReceipt {
+                jar_name,
+                jar_path: path.to_path_buf(),
+                cache_hit: true,
+                methods_compiled: methods,
+                methods_guarded_oversize,
+                classes_suppressed,
+                object_bytes: usize::try_from(metadata.len()).unwrap_or(usize::MAX),
+                object_path,
+                elapsed_ms: millis_since(started),
+            },
+            JarTimingBreakdown::default(),
+        ));
     }
 
     // Cold path: lift every coded method, skipping suppressed classes
     // and oversize methods before any Cranelift regalloc2 touches them.
+    let lift_started = Instant::now();
     let mut names: Vec<String> = Vec::new();
     let mut lifted: Vec<IrFunc> = Vec::new();
     let mut candidates: Vec<CandidateSymbol> = Vec::new();
@@ -1858,14 +2198,14 @@ fn compile_one_jar_inner(
     let classes = extract_jar_classes(&jar_bytes).unwrap_or_default();
     for (entry_name, class_bytes) in &classes {
         let entry_class = entry_name.strip_suffix(".class").unwrap_or(entry_name.as_str());
-        if is_suppressed_class(entry_class, suppressed) {
+        if suppressed.matches(entry_class) {
             classes_suppressed += 1;
             continue;
         }
         let Ok(parsed) = parse_class(class_bytes) else {
             continue;
         };
-        if is_suppressed_class(&parsed.name, suppressed) {
+        if suppressed.matches(&parsed.name) {
             classes_suppressed += 1;
             continue;
         }
@@ -1890,6 +2230,7 @@ fn compile_one_jar_inner(
             }
         }
     }
+    let lift_ms = millis_since(lift_started);
 
     let funcs: Vec<(&str, &IrFunc, usize)> = names
         .iter()
@@ -1897,22 +2238,32 @@ fn compile_one_jar_inner(
         .map(|(name, func)| (name.as_str(), func, 0usize))
         .collect();
     let compiler = AotObjectCompiler::new();
-    let (bytes, emitted_syms) =
+    let (bytes, emitted_syms, mut timing) =
         match compiler.compile_batch_with_emitted_policy(&module_name, &funcs, policy) {
             Ok(batch) => {
                 methods_guarded_oversize += batch.guarded_oversize;
-                (batch.bytes, batch.symbols)
+                (batch.bytes, batch.symbols, batch.timing)
             }
             Err(_compile_err) => {
                 // No eligible unsuppressed method (or every candidate was
                 // skipped/guarded): still cache a valid empty object so
                 // the pack run stays deterministic.
+                let emit_started = Instant::now();
+                let empty_bytes = empty_object_bytes(&module_name, policy.fast_opt_level)?;
+                let emit_ms = millis_since(emit_started);
                 (
-                    empty_object_bytes(&module_name, policy.fast_opt_level)?,
+                    empty_bytes,
                     Vec::new(),
+                    JarTimingBreakdown {
+                        lift_ms: 0,
+                        codegen_ms: 0,
+                        emit_ms,
+                        max_method_us: 0,
+                    },
                 )
             }
         };
+    timing.lift_ms = lift_ms;
     let emitted = emitted_syms.len();
     if !is_valid_object_magic(&bytes) {
         return Err(AotObjectError::InvalidObject(format!(
@@ -1942,17 +2293,20 @@ fn compile_one_jar_inner(
     )?;
     let syms_path = object_path.with_extension("syms");
     save_jar_sidecar(&syms_path, &sidecar_syms)?;
-    Ok(JarAotReceipt {
-        jar_name,
-        jar_path: path.to_path_buf(),
-        cache_hit: false,
-        methods_compiled: emitted,
-        methods_guarded_oversize,
-        classes_suppressed,
-        object_bytes: bytes.len(),
-        object_path,
-        elapsed_ms: millis_since(started),
-    })
+    Ok((
+        JarAotReceipt {
+            jar_name,
+            jar_path: path.to_path_buf(),
+            cache_hit: false,
+            methods_compiled: emitted,
+            methods_guarded_oversize,
+            classes_suppressed,
+            object_bytes: bytes.len(),
+            object_path,
+            elapsed_ms: millis_since(started),
+        },
+        timing,
+    ))
 }
 
 /// Orders `sorted_paths` indices by jar file size descending (tie-broken
@@ -1988,7 +2342,19 @@ pub fn compile_pack_jars_parallel_with_policy(
     req: &PackAotRequest,
     policy: &ColdCompilePolicy,
 ) -> Result<PackAotSummary, AotObjectError> {
+    let (summary, _timings) = compile_pack_jars_parallel_with_policy_timed(req, policy)?;
+    Ok(summary)
+}
+
+fn compile_pack_jars_parallel_with_policy_timed(
+    req: &PackAotRequest,
+    policy: &ColdCompilePolicy,
+) -> Result<(PackAotSummary, Vec<JarTimingEntry>), AotObjectError> {
     let started = Instant::now();
+    // Build the TargetIsa once per policy tier before worker threads fan out.
+    drop(shared_target_isa(policy.fast_opt_level)?);
+    let suppressed_matcher = SuppressedMatcher::new(&req.suppressed_classes);
+
     let mut sorted_paths: Vec<&PathBuf> = req.jar_paths.iter().collect();
     sorted_paths.sort_by(|a, b| {
         let an = a.file_name().unwrap_or_default();
@@ -2009,7 +2375,8 @@ pub fn compile_pack_jars_parallel_with_policy(
     let combined_map =
         combined_map_hash_with_policy(&req.map_hash, &req.suppressed_classes, policy);
 
-    let mut slots: Vec<Option<Result<JarAotReceipt, AotObjectError>>> = Vec::new();
+    type JarJobResult = Result<(JarAotReceipt, JarTimingBreakdown), AotObjectError>;
+    let mut slots: Vec<Option<JarJobResult>> = Vec::new();
     slots.resize_with(sorted_paths.len(), || None);
 
     if threads <= 1 {
@@ -2018,7 +2385,7 @@ pub fn compile_pack_jars_parallel_with_policy(
                 sorted_paths[orig_idx].as_path(),
                 &req.cache_dir,
                 &combined_map,
-                &req.suppressed_classes,
+                &suppressed_matcher,
                 policy,
             );
             slots[orig_idx] = Some(result);
@@ -2035,10 +2402,9 @@ pub fn compile_pack_jars_parallel_with_policy(
                 let next_ref = &next;
                 let cache_ref = &req.cache_dir;
                 let combined_ref = &combined_map;
-                let suppressed_ref = &req.suppressed_classes;
+                let suppressed_ref = &suppressed_matcher;
                 handles.push(scope.spawn(move || {
-                    let mut mine: Vec<(usize, Result<JarAotReceipt, AotObjectError>)> =
-                        Vec::new();
+                    let mut mine: Vec<(usize, JarJobResult)> = Vec::new();
                     loop {
                         let pos = next_ref.fetch_add(1, Ordering::Relaxed);
                         let Some(&orig_idx) = schedule_ref.get(pos) else {
@@ -2083,9 +2449,17 @@ pub fn compile_pack_jars_parallel_with_policy(
     }
 
     let mut receipts: Vec<JarAotReceipt> = Vec::with_capacity(sorted_paths.len());
+    let mut timings: Vec<JarTimingEntry> = Vec::with_capacity(sorted_paths.len());
     for slot in slots {
         match slot {
-            Some(result) => receipts.push(result?),
+            Some(result) => {
+                let (receipt, timing) = result?;
+                timings.push(JarTimingEntry {
+                    jar_name: receipt.jar_name.clone(),
+                    timing,
+                });
+                receipts.push(receipt);
+            }
             None => {
                 return Err(AotObjectError::Cranelift(
                     "pack AOT worker result missing".into(),
@@ -2117,7 +2491,7 @@ pub fn compile_pack_jars_parallel_with_policy(
         summary.total_object_bytes += receipt.object_bytes;
     }
     summary.elapsed_ms = millis_since(started);
-    Ok(summary)
+    Ok((summary, timings))
 }
 
 // ------------------------------------------------- O(1) AOT symbol manifest
@@ -2516,8 +2890,18 @@ pub fn compile_pack_with_manifest_policy(
     req: &PackAotRequest,
     policy: &ColdCompilePolicy,
 ) -> Result<(PackAotSummary, AotSymbolManifest), AotObjectError> {
+    let (summary, manifest, _timings) = compile_pack_with_manifest_policy_timed(req, policy)?;
+    Ok((summary, manifest))
+}
+
+/// Like [`compile_pack_with_manifest_policy`], also returning per-jar
+/// [`JarTimingEntry`] telemetry (`lift_ms`, `codegen_ms`, `emit_ms`, `max_method_us`).
+pub fn compile_pack_with_manifest_policy_timed(
+    req: &PackAotRequest,
+    policy: &ColdCompilePolicy,
+) -> Result<(PackAotSummary, AotSymbolManifest, Vec<JarTimingEntry>), AotObjectError> {
     let started = Instant::now();
-    let mut summary = compile_pack_jars_parallel_with_policy(req, policy)?;
+    let (mut summary, timings) = compile_pack_jars_parallel_with_policy_timed(req, policy)?;
     let combined_map =
         combined_map_hash_with_policy(&req.map_hash, &req.suppressed_classes, policy);
     let pack_hash = compute_pack_hash(&combined_map, &summary.per_jar);
@@ -2529,9 +2913,10 @@ pub fn compile_pack_with_manifest_policy(
         && loaded.jars_indexed == summary.jars_processed
     {
         summary.elapsed_ms = millis_since(started);
-        return Ok((summary, loaded));
+        return Ok((summary, loaded, timings));
     }
 
+    let suppressed_matcher = SuppressedMatcher::new(&req.suppressed_classes);
     let mut entries = Vec::with_capacity(summary.methods_compiled);
     for receipt in &summary.per_jar {
         let syms_path = receipt.object_path.with_extension("syms");
@@ -2540,11 +2925,11 @@ pub fn compile_pack_with_manifest_policy(
             _ => {
                 // Pre-sidecar or corrupt `.syms`: rebuild this single jar
                 // cleanly so the manifest stays complete and fail-closed.
-                let rebuilt = compile_one_jar_inner(
+                let (rebuilt, _) = compile_one_jar_inner(
                     &receipt.jar_path,
                     &req.cache_dir,
                     &combined_map,
-                    &req.suppressed_classes,
+                    &suppressed_matcher,
                     policy,
                     true,
                 )?;
@@ -2569,7 +2954,7 @@ pub fn compile_pack_with_manifest_policy(
         AotSymbolManifest::from_entries_with_meta(entries, summary.jars_processed, pack_hash);
     manifest.save_to_file(&manifest_path)?;
     summary.elapsed_ms = millis_since(started);
-    Ok((summary, manifest))
+    Ok((summary, manifest, timings))
 }
 
 #[cfg(test)]
@@ -2687,5 +3072,72 @@ mod fast_cold_tests {
         );
 
         let _cleanup = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_local_ssa_skips_variable_and_cross_block_uses_variable() {
+        use mchyper_ir::{IrInst, ShapeHash};
+
+        let mut func = IrFunc::new("ssa_locality", IrType::I32, ShapeHash::new([4; 8]));
+        let b0 = func.add_block();
+        let b1 = func.add_block();
+        let b2 = func.add_block();
+
+        let local_a = func.alloc_value();
+        let local_b = func.alloc_value();
+        let local_sum = func.alloc_value();
+        let cross_acc = func.alloc_value();
+        let one = func.alloc_value();
+        let cond = func.alloc_value();
+
+        // b0: local_a, local_b, local_sum strictly block-local; cross_acc & one used across blocks
+        assert!(func.push_inst(b0, IrInst::new(Some(local_a), IrType::I32, IrOp::ConstI32(10))));
+        assert!(func.push_inst(b0, IrInst::new(Some(local_b), IrType::I32, IrOp::ConstI32(20))));
+        assert!(func.push_inst(
+            b0,
+            IrInst::new(Some(local_sum), IrType::I32, IrOp::Add(local_a, local_b))
+        ));
+        assert!(func.push_inst(
+            b0,
+            IrInst::new(Some(cross_acc), IrType::I32, IrOp::Add(local_sum, local_a))
+        ));
+        assert!(func.push_inst(b0, IrInst::new(Some(one), IrType::I32, IrOp::ConstI32(1))));
+        assert!(func.push_inst(b0, IrInst::new(None, IrType::Void, IrOp::Jump(b1))));
+
+        // b1: updates cross_acc (def_count > 1 and cross-block), self-loop or exit
+        assert!(func.push_inst(
+            b1,
+            IrInst::new(Some(cross_acc), IrType::I32, IrOp::Add(cross_acc, one))
+        ));
+        assert!(func.push_inst(b1, IrInst::new(Some(cond), IrType::Bool, IrOp::Lt(cross_acc, one))));
+        assert!(func.push_inst(
+            b1,
+            IrInst::new(
+                None,
+                IrType::Void,
+                IrOp::BranchIf {
+                    cond,
+                    then_block: b1,
+                    else_block: b2,
+                },
+            )
+        ));
+
+        // b2: returns cross_acc
+        assert!(func.push_inst(b2, IrInst::new(None, IrType::Void, IrOp::Ret(cross_acc))));
+
+        let mut scratch = AnalysisScratch::new();
+        analyze_and_precheck(&func, &mut scratch).expect("analyze_and_precheck succeeds");
+        assert!(!scratch.get_val(local_a).unwrap().needs_var);
+        assert!(!scratch.get_val(local_b).unwrap().needs_var);
+        assert!(!scratch.get_val(local_sum).unwrap().needs_var);
+        assert!(!scratch.get_val(cond).unwrap().needs_var);
+        assert!(scratch.get_val(cross_acc).unwrap().needs_var);
+        assert!(scratch.get_val(one).unwrap().needs_var);
+
+        let bytes = AotObjectCompiler::new()
+            .compile_batch_to_object("ssa_locality_test", &[("ssa_locality", &func, 0)])
+            .expect("compile_batch_to_object succeeds");
+        assert!(is_valid_object_magic(&bytes));
     }
 }

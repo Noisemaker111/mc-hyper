@@ -10,7 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use mchyper_aot::object_aot::{
     AotObjectCompiler, ColdCompilePolicy, PackAotRequest, compile_pack_with_manifest_policy,
-    is_valid_object_magic,
+    compile_pack_with_manifest_policy_timed, is_valid_object_magic,
 };
 use mchyper_ir::sha256::sha256;
 use mchyper_ir::{IrFunc, IrInst, IrOp, IrType, ShapeHash};
@@ -603,8 +603,8 @@ fn real_atm10_fast_cold_aot_benchmark_hook() {
     };
 
     let policy = ColdCompilePolicy::default();
-    let (cold_summary, cold_manifest) =
-        compile_pack_with_manifest_policy(&req, &policy)
+    let (cold_summary, cold_manifest, cold_timings) =
+        compile_pack_with_manifest_policy_timed(&req, &policy)
             .expect("cold ATM10 compile_pack_with_manifest_policy");
     assert_eq!(cold_summary.jars_processed, jars.len());
     assert_eq!(cold_summary.jars_compiled_cold, jars.len());
@@ -618,6 +618,30 @@ fn real_atm10_fast_cold_aot_benchmark_hook() {
     assert_eq!(warm_summary.jars_compiled_cold, 0);
     assert_eq!(warm_manifest, cold_manifest);
 
+    let mut ranked: Vec<(usize, u64)> = cold_summary
+        .per_jar
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (i, r.elapsed_ms))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (rank, &(idx, elapsed_ms)) in ranked.iter().take(5).enumerate() {
+        let receipt = &cold_summary.per_jar[idx];
+        let timing = &cold_timings[idx].timing;
+        println!(
+            "atm10_slowest[{rank}]: jar={} methods={} guarded={} elapsed_ms={} lift_ms={} codegen_ms={} emit_ms={} max_method_us={} o_bytes={}",
+            receipt.jar_name,
+            receipt.methods_compiled,
+            receipt.methods_guarded_oversize,
+            elapsed_ms,
+            timing.lift_ms,
+            timing.codegen_ms,
+            timing.emit_ms,
+            timing.max_method_us,
+            receipt.object_bytes,
+        );
+    }
+
     println!(
         "atm10_fast_cold_aot: jars={} symbols={} guarded={} o_bytes={} cold_ms={} warm_ms={} cache_hits={}",
         cold_summary.jars_processed,
@@ -629,4 +653,146 @@ fn real_atm10_fast_cold_aot_benchmark_hook() {
         warm_summary.jars_cache_hit,
     );
     let _cleanup = std::fs::remove_dir_all(&base);
+}
+
+fn make_pathological_200_block_1200_inst_func(name: &str) -> IrFunc {
+    let mut func = IrFunc::new(name, IrType::I32, ShapeHash::new([9; 8]));
+    let mut blocks = Vec::with_capacity(200);
+    for _ in 0..200 {
+        blocks.push(func.add_block());
+    }
+    let acc = func.alloc_value();
+    let iter = func.alloc_value();
+    let limit = func.alloc_value();
+    let one = func.alloc_value();
+
+    // Block 0: 14 insts (4 loop-carried setup + 9 local arithmetic + Jump(1))
+    assert!(func.push_inst(blocks[0], IrInst::new(Some(acc), IrType::I32, IrOp::ConstI32(0))));
+    assert!(func.push_inst(blocks[0], IrInst::new(Some(iter), IrType::I32, IrOp::ConstI32(0))));
+    assert!(func.push_inst(blocks[0], IrInst::new(Some(limit), IrType::I32, IrOp::ConstI32(10))));
+    assert!(func.push_inst(blocks[0], IrInst::new(Some(one), IrType::I32, IrOp::ConstI32(1))));
+    let mut local_seed = func.alloc_value();
+    assert!(func.push_inst(blocks[0], IrInst::new(Some(local_seed), IrType::I32, IrOp::ConstI32(5))));
+    for _ in 0..8 {
+        let next = func.alloc_value();
+        assert!(func.push_inst(blocks[0], IrInst::new(Some(next), IrType::I32, IrOp::Add(local_seed, one))));
+        local_seed = next;
+    }
+    assert!(func.push_inst(blocks[0], IrInst::new(None, IrType::Void, IrOp::Jump(blocks[1]))));
+
+    // Block 1: loop header (2 insts)
+    let cond = func.alloc_value();
+    assert!(func.push_inst(blocks[1], IrInst::new(Some(cond), IrType::Bool, IrOp::Lt(iter, limit))));
+    assert!(func.push_inst(
+        blocks[1],
+        IrInst::new(
+            None,
+            IrType::Void,
+            IrOp::BranchIf {
+                cond,
+                then_block: blocks[2],
+                else_block: blocks[199],
+            },
+        ),
+    ));
+
+    // Blocks 2..=197: 196 blocks * 6 insts = 1,176 insts (5 block-local values + loop-carried acc + Jump)
+    for b in 2..=197 {
+        let c1 = func.alloc_value();
+        let c2 = func.alloc_value();
+        let t1 = func.alloc_value();
+        let t2 = func.alloc_value();
+        assert!(func.push_inst(blocks[b], IrInst::new(Some(c1), IrType::I32, IrOp::ConstI32(b as i32))));
+        assert!(func.push_inst(blocks[b], IrInst::new(Some(c2), IrType::I32, IrOp::ConstI32(3))));
+        assert!(func.push_inst(blocks[b], IrInst::new(Some(t1), IrType::I32, IrOp::Add(c1, c2))));
+        assert!(func.push_inst(blocks[b], IrInst::new(Some(t2), IrType::I32, IrOp::Mul(t1, c2))));
+        assert!(func.push_inst(blocks[b], IrInst::new(Some(acc), IrType::I32, IrOp::Add(acc, t2))));
+        assert!(func.push_inst(blocks[b], IrInst::new(None, IrType::Void, IrOp::Jump(blocks[b + 1]))));
+    }
+
+    // Block 198: latch (7 insts): local values + update acc & iter + back-edge to Block 1
+    let c1 = func.alloc_value();
+    let c2 = func.alloc_value();
+    let t1 = func.alloc_value();
+    let t2 = func.alloc_value();
+    assert!(func.push_inst(blocks[198], IrInst::new(Some(c1), IrType::I32, IrOp::ConstI32(198))));
+    assert!(func.push_inst(blocks[198], IrInst::new(Some(c2), IrType::I32, IrOp::ConstI32(7))));
+    assert!(func.push_inst(blocks[198], IrInst::new(Some(t1), IrType::I32, IrOp::Add(c1, c2))));
+    assert!(func.push_inst(blocks[198], IrInst::new(Some(t2), IrType::I32, IrOp::Mul(t1, c2))));
+    assert!(func.push_inst(blocks[198], IrInst::new(Some(acc), IrType::I32, IrOp::Add(acc, t2))));
+    assert!(func.push_inst(blocks[198], IrInst::new(Some(iter), IrType::I32, IrOp::Add(iter, one))));
+    assert!(func.push_inst(blocks[198], IrInst::new(None, IrType::Void, IrOp::Jump(blocks[1]))));
+
+    // Block 199: exit (1 inst) -> total 14 + 2 + 1176 + 7 + 1 = 1200 insts
+    assert!(func.push_inst(blocks[199], IrInst::new(None, IrType::Void, IrOp::Ret(acc))));
+    func
+}
+
+#[test]
+fn synthetic_pathological_200_block_1200_inst_ssa_stress_test() {
+    let func = make_pathological_200_block_1200_inst_func("synthetic/Stress.loop200");
+    assert_eq!(func.blocks.len(), 200);
+    assert_eq!(func.inst_count(), 1_200);
+
+    let compiler = AotObjectCompiler::new();
+    let batch = [("synthetic/Stress.loop200", &func, 0usize)];
+    let started = Instant::now();
+    let (bytes, emitted, guarded, timing) = compiler
+        .compile_batch_with_policy_timed("stress_200_1200", &batch, &ColdCompilePolicy::default())
+        .expect("compile 200-block/1200-inst function");
+    let elapsed_ms = started.elapsed().as_millis();
+    println!(
+        "stress_200_1200: elapsed_ms={} codegen_ms={} emit_ms={} max_method_us={} emitted={} guarded={} o_bytes={}",
+        elapsed_ms,
+        timing.codegen_ms,
+        timing.emit_ms,
+        timing.max_method_us,
+        emitted,
+        guarded,
+        bytes.len()
+    );
+    assert_eq!(emitted, 1);
+    assert_eq!(guarded, 0);
+    assert!(is_valid_object_magic(&bytes));
+    assert!(
+        elapsed_ms < 50,
+        "200-block/1200-inst SSA stress compile took {elapsed_ms} ms (want < 50 ms)"
+    );
+}
+
+#[test]
+fn synthetic_5000_function_single_jar_throughput_test() {
+    let funcs: Vec<(String, IrFunc)> = (0..5_000i32)
+        .map(|i| {
+            let name = format!("synthetic/Mod_{}.fn_{i}", i / 32);
+            let func = make_normal_ir_func(&name, i);
+            (name, func)
+        })
+        .collect();
+    let batch: Vec<(&str, &IrFunc, usize)> = funcs
+        .iter()
+        .map(|(n, f)| (n.as_str(), f, 0usize))
+        .collect();
+    let compiler = AotObjectCompiler::new();
+    let started = Instant::now();
+    let (bytes, emitted, guarded, timing) = compiler
+        .compile_batch_with_policy_timed("throughput_5k", &batch, &ColdCompilePolicy::default())
+        .expect("compile 5,000 functions into one object");
+    let total_ms = started.elapsed().as_millis();
+    println!(
+        "throughput_5k: codegen_ms={} emit_ms={} total_ms={} max_method_us={} o_bytes={}",
+        timing.codegen_ms,
+        timing.emit_ms,
+        total_ms,
+        timing.max_method_us,
+        bytes.len()
+    );
+    assert_eq!(emitted, 5_000);
+    assert_eq!(guarded, 0);
+    assert!(is_valid_object_magic(&bytes));
+    let budget_ms: u128 = if cfg!(debug_assertions) { 5_000 } else { 1_000 };
+    assert!(
+        total_ms < budget_ms,
+        "5,000-fn single-jar compile took {total_ms} ms (budget < {budget_ms} ms)"
+    );
 }
