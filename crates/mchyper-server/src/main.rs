@@ -7,9 +7,12 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use mchyper_server::chaos_bench::{ChaosConfig, format_showcase, run_chaos_comparison};
+use mchyper_server::chaos_bench::{
+    ChaosConfig, format_showcase, run_chaos_comparison, run_scaling_sweep,
+};
 use mchyper_server::mod_runtime::ModRuntime;
 use mchyper_server::server::{HyperServer, ServerConfig, serve};
+use mchyper_server::vanilla_session::VanillaSessionServer;
 use mchyper_server::world_store::WorldStore;
 
 const USAGE: &str = "Usage: mchyper-server [--version] [--help]";
@@ -20,7 +23,9 @@ const SERVE_USAGE: &str = concat!(
     "       --trace-ticks <n> --trace-out <path.json> [--world <dir>]\n",
     "       --bench-mod <file.java> --method <name> [--n <n>]\n",
     "       --generate-world <dir> [--seed <u64>] [--radius <r>]\n",
-    "       --bench-4base [--bases 4] [--ticks 100]"
+    "       --bench-4base [--bases 4] [--ticks 100]\n",
+    "       --serve --vanilla --bind <addr> [--world <dir>] [--max-ticks <n>]\n",
+    "       --bench-scale [--ticks 100]"
 );
 
 /// Exercises each sibling crate once and reports whether every result
@@ -67,6 +72,7 @@ fn usage_error(message: &str) -> ExitCode {
 
 fn run_serve(args: &[String]) -> ExitCode {
     let mut config = ServerConfig::default();
+    let mut vanilla = false;
     let mut max_ticks: Option<u64> = None;
     let mut index = 0usize;
     while index < args.len() {
@@ -106,6 +112,7 @@ fn run_serve(args: &[String]) -> ExitCode {
                     _ => return usage_error(&format!("unknown flag: {flag}")),
                 }
             }
+            "--vanilla" => vanilla = true,
             _ => return usage_error(&format!("unknown flag: {flag}")),
         }
     }
@@ -130,8 +137,41 @@ fn run_serve(args: &[String]) -> ExitCode {
             }
         }
     }
+    if vanilla {
+        return run_serve_vanilla(&config, max_ticks);
+    }
     match serve(config, max_ticks) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("mchyper-server failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--serve --vanilla`: exact Vanilla 1.21.1 session server (status
+/// ping + login/config/play) on the requested bind/world.
+fn run_serve_vanilla(config: &ServerConfig, max_ticks: Option<u64>) -> ExitCode {
+    match VanillaSessionServer::start_on(&config.bind_addr, config.world_dir.as_deref()) {
+        Ok(server) => {
+            println!(
+                "mchyper-server listening on {} (pure Rust, zero JVM, vanilla 1.21.1) chunks={}",
+                server.addr(),
+                server.chunk_packets().len()
+            );
+            let mut ticks: u64 = 0;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                ticks += 1;
+                if let Some(limit) = max_ticks
+                    && ticks >= limit
+                {
+                    break;
+                }
+            }
+            server.shutdown();
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             eprintln!("mchyper-server failed: {error}");
             ExitCode::FAILURE
@@ -397,6 +437,61 @@ fn run_bench_4base(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_bench_scale(args: &[String]) -> ExitCode {
+    let mut ticks: u64 = 100;
+    let mut index = 0usize;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        index += 1;
+        match flag {
+            "--bench-scale" => {}
+            "--ticks" => {
+                let Some(value) = args.get(index) else {
+                    return usage_error(&format!("missing value for {flag}"));
+                };
+                index += 1;
+                match value.parse::<u64>() {
+                    Ok(parsed) => ticks = parsed,
+                    Err(error) => {
+                        return usage_error(&format!("invalid --ticks value: {error}"));
+                    }
+                }
+            }
+            _ => return usage_error(&format!("unknown flag: {flag}")),
+        }
+    }
+    let sweep = run_scaling_sweep(&[1, 4, 8, 16], ticks);
+    println!(
+        "bases | pipes | slots | machines | entities | unopt_p50_us | mchyper_p50_us | speedup_x | parity"
+    );
+    let mut exact = true;
+    for comparison in &sweep {
+        exact &= comparison.parity_exact && comparison.dupes == 0 && comparison.losses == 0;
+        println!(
+            "{} | {} | {} | {} | {} | {} | {} | {:.2} | {}",
+            comparison.bases,
+            comparison.unopt.total_pipes,
+            comparison.unopt.total_drawer_slots,
+            comparison.unopt.total_machines,
+            comparison.unopt.total_entities,
+            comparison.unopt_p50_us,
+            comparison.mchyper_p50_us,
+            comparison.p50_speedup_x,
+            if comparison.parity_exact {
+                "EXACT"
+            } else {
+                "MISMATCH"
+            }
+        );
+    }
+    if exact {
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("bench-scale parity MISMATCH");
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -429,6 +524,7 @@ fn main() -> ExitCode {
         [first, ..] if first == "--bench-mod" => run_bench_mod(&args),
         [first, ..] if first == "--generate-world" => run_generate_world(&args[1..]),
         [first, ..] if first == "--bench-4base" => run_bench_4base(&args),
+        [first, ..] if first == "--bench-scale" => run_bench_scale(&args),
         _ => {
             eprintln!("Unknown arguments: {}\n{USAGE}", args.join(" "));
             ExitCode::from(2)

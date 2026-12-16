@@ -1058,6 +1058,24 @@ pub fn run_chaos_comparison(cfg: &ChaosConfig) -> ChaosComparison {
     }
 }
 
+/// Runs the chaos comparison at each base count in `base_counts`
+/// (default workload shape scaled by `bases`), for `ticks` ticks each.
+/// A single base links to itself, so `bases == 1` conserves exactly
+/// like every larger sweep step.
+pub fn run_scaling_sweep(base_counts: &[usize], ticks: u64) -> Vec<ChaosComparison> {
+    base_counts
+        .iter()
+        .map(|&bases| {
+            let config = ChaosConfig {
+                bases: bases.max(1),
+                ticks,
+                ..ChaosConfig::default()
+            };
+            run_chaos_comparison(&config)
+        })
+        .collect()
+}
+
 /// Renders the crisp head-to-head showcase table.
 pub fn format_showcase(comparison: &ChaosComparison) -> String {
     let u = &comparison.unopt;

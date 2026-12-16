@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::io::{self, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,14 +29,14 @@ use mchyper_proto::codec::{
     encode_frame, read_compressed_frame_from, read_frame_from,
 };
 use mchyper_proto::packets::{
-    AcknowledgeFinishConfiguration, BlockUpdate, ChunkDataPacket, Handshake,
-    LoginAcknowledged, LoginStart, LoginSuccess, Packet, SetCenterChunk, SetCompression,
-    SynchronizePlayerPosition,
+    AcknowledgeFinishConfiguration, BlockUpdate, ChunkDataPacket, Handshake, LoginAcknowledged,
+    LoginStart, LoginSuccess, Packet, PingRequest, PongResponse, SetCenterChunk, SetCompression,
+    StatusRequest, StatusResponse, SynchronizePlayerPosition,
 };
 use mchyper_proto::vanilla_1_21_1::{
-    AcknowledgeBlockChangeS2C, ChatCommandC2S, KnownPack,minimal_vanilla_1_21_1_registries,
-    PlayerActionC2S, PROTOCOL_1_21_1, RegistryDataS2C, SelectKnownPacksC2S, SelectKnownPacksS2C,
-    SystemChatMessageS2C, TagEntry, UpdateTagsS2C, UseItemOnC2S, VanillaPlayLoginS2C,
+    AcknowledgeBlockChangeS2C, ChatCommandC2S, KnownPack, PROTOCOL_1_21_1, PlayerActionC2S,
+    RegistryDataS2C, SelectKnownPacksC2S, SelectKnownPacksS2C, SystemChatMessageS2C, TagEntry,
+    UpdateTagsS2C, UseItemOnC2S, VanillaPlayLoginS2C, minimal_vanilla_1_21_1_registries,
 };
 
 use crate::world_store::WorldStore;
@@ -54,11 +54,13 @@ struct VanillaState {
     next_entity_id: i32,
     block_changes: u64,
     chat_commands: u64,
+    online_players: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Handshaking,
+    Status,
     Login,
     AwaitKnownPacks,
     AwaitFinishAck,
@@ -71,37 +73,96 @@ pub struct VanillaSessionServer {
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<std::thread::JoinHandle<()>>,
     state: Arc<Mutex<VanillaState>>,
-    chunk_packet: ChunkDataPacket,
+    chunk_packets: Vec<ChunkDataPacket>,
     world_dir: PathBuf,
+    own_world: bool,
+    stopped: bool,
+}
+
+/// Server-list status JSON for protocol 767 (`online` is live).
+fn status_json(online: u64) -> String {
+    format!(
+        "{{\"version\":{{\"name\":\"1.21.1\",\"protocol\":767}},\"players\":{{\"max\":20,\"online\":{online}}},\"description\":{{\"text\":\"MC Hyper pure-Rust zero-JVM 1.21.1\"}}}}"
+    )
+}
+
+fn temp_world_dir() -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    std::env::temp_dir().join(format!(
+        "mchyper-vanilla-session-{}-{nanos}",
+        std::process::id()
+    ))
 }
 
 impl VanillaSessionServer {
     /// Binds `127.0.0.1:0`, generates a one-chunk real `.mca` world for
     /// the join chunk burst, and starts accepting connections.
     pub fn start() -> Result<Self, io::Error> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let world_dir = std::env::temp_dir().join(format!(
-            "mchyper-vanilla-session-{}-{nanos}",
-            std::process::id()
-        ));
+        let world_dir = temp_world_dir();
         let store = WorldStore::generate_and_save(&world_dir, 0x05EE_D767, 0)
             .map_err(|e| io::Error::other(e.to_string()))?;
-        let chunk_packet = store.encode_chunk_packet(ChunkPos::new(0, 0)).ok_or_else(|| {
-            io::Error::other("generated chunk did not encode")
-        })?;
+        let chunk_packet = store
+            .encode_chunk_packet(ChunkPos::new(0, 0))
+            .ok_or_else(|| io::Error::other("generated chunk did not encode"))?;
+        Self::bind_with_chunks("127.0.0.1:0", world_dir, true, vec![chunk_packet])
+    }
+
+    /// Binds `127.0.0.1:0` backed by the real world at `world_dir`:
+    /// opens it with [`WorldStore`], auto-generating spawn chunks via
+    /// `ensure_spawn_chunks` when the directory is empty, and streams
+    /// every loaded (procedural or `.mca`) chunk to joining clients.
+    /// The directory is left in place on shutdown.
+    pub fn start_with_world(world_dir: &Path) -> Result<Self, io::Error> {
+        Self::start_on("127.0.0.1:0", Some(world_dir))
+    }
+
+    /// Binds `bind` (e.g. `127.0.0.1:25565`) for the `--serve --vanilla`
+    /// CLI. With `world_dir`, that directory is opened and spawn chunks
+    /// ensured as in [`VanillaSessionServer::start_with_world`]; without
+    /// one, a fresh procedural temp world is generated.
+    pub fn start_on(bind: &str, world_dir: Option<&Path>) -> Result<Self, io::Error> {
+        let (dir, own_world) = match world_dir {
+            Some(dir) => (dir.to_path_buf(), false),
+            None => (temp_world_dir(), true),
+        };
+        let mut store = WorldStore::open(&dir).map_err(|e| io::Error::other(e.to_string()))?;
+        store
+            .ensure_spawn_chunks(0x05EE_D767, 2)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let mut packets = Vec::new();
+        for pos in store.loaded_chunk_positions() {
+            if let Some(packet) = store.encode_chunk_packet(pos) {
+                packets.push(packet);
+            }
+        }
+        if packets.is_empty() {
+            return Err(io::Error::other("world produced no streamable chunks"));
+        }
+        // Center chunk first so SetCenterChunk matches the first burst.
+        packets.sort_by_key(|p| (p.chunk_x.abs() + p.chunk_z.abs(), p.chunk_x, p.chunk_z));
+        Self::bind_with_chunks(bind, dir, own_world, packets)
+    }
+
+    fn bind_with_chunks(
+        bind: &str,
+        world_dir: PathBuf,
+        own_world: bool,
+        chunk_packets: Vec<ChunkDataPacket>,
+    ) -> Result<Self, io::Error> {
+        let listener = TcpListener::bind(bind)?;
+        let addr = listener.local_addr()?;
         let state = Arc::new(Mutex::new(VanillaState {
             blocks: HashMap::new(),
             next_entity_id: 42,
             block_changes: 0,
             chat_commands: 0,
+            online_players: 0,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_state = Arc::clone(&state);
-        let thread_chunk = chunk_packet.clone();
+        let thread_chunks = Arc::new(chunk_packets.clone());
         let thread_shutdown = Arc::clone(&shutdown);
         let accept_thread = std::thread::spawn(move || {
             while !thread_shutdown.load(Ordering::SeqCst) {
@@ -112,8 +173,8 @@ impl VanillaSessionServer {
                     break;
                 }
                 let conn_state = Arc::clone(&thread_state);
-                let conn_chunk = thread_chunk.clone();
-                std::thread::spawn(move || handle_connection(stream, conn_state, conn_chunk));
+                let conn_chunks = Arc::clone(&thread_chunks);
+                std::thread::spawn(move || handle_connection(stream, conn_state, conn_chunks));
             }
         });
         Ok(Self {
@@ -121,8 +182,10 @@ impl VanillaSessionServer {
             shutdown,
             accept_thread: Some(accept_thread),
             state,
-            chunk_packet,
+            chunk_packets,
             world_dir,
+            own_world,
+            stopped: false,
         })
     }
 
@@ -133,7 +196,22 @@ impl VanillaSessionServer {
 
     /// The chunk packet sent to every joining client.
     pub fn chunk_packet(&self) -> &ChunkDataPacket {
-        &self.chunk_packet
+        &self.chunk_packets[0]
+    }
+
+    /// Every chunk packet streamed to joining clients, center first.
+    pub fn chunk_packets(&self) -> &[ChunkDataPacket] {
+        &self.chunk_packets
+    }
+
+    /// The world directory backing this server.
+    pub fn world_dir(&self) -> &Path {
+        &self.world_dir
+    }
+
+    /// Players currently in Play (reported by status ping `online`).
+    pub fn online_players(&self) -> u64 {
+        self.state.lock().map_or(0, |state| state.online_players)
     }
 
     /// Block state recorded at `pos` by break/place gameplay, if any.
@@ -157,6 +235,10 @@ impl VanillaSessionServer {
     }
 
     fn stop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
         self.shutdown.store(true, Ordering::SeqCst);
         if let Ok(wake) = TcpStream::connect(self.addr) {
             drop(wake);
@@ -166,8 +248,11 @@ impl VanillaSessionServer {
         {
             eprintln!("vanilla session accept thread panicked during shutdown");
         }
-        if std::fs::remove_dir_all(&self.world_dir).is_err() {
-            eprintln!("vanilla session temp world cleanup failed: {}", self.world_dir.display());
+        if self.own_world && std::fs::remove_dir_all(&self.world_dir).is_err() {
+            eprintln!(
+                "vanilla session temp world cleanup failed: {}",
+                self.world_dir.display()
+            );
         }
     }
 }
@@ -178,11 +263,7 @@ impl Drop for VanillaSessionServer {
     }
 }
 
-fn send_packet<P: Packet>(
-    stream: &mut TcpStream,
-    packet: &P,
-    threshold: Option<i32>,
-) -> bool {
+fn send_packet<P: Packet>(stream: &mut TcpStream, packet: &P, threshold: Option<i32>) -> bool {
     let frame = match threshold {
         Some(thr) => match encode_compressed_frame(P::ID, &packet.encode(), thr) {
             Ok(frame) => frame,
@@ -225,10 +306,14 @@ fn update_tags() -> UpdateTagsS2C {
 fn handle_connection(
     mut stream: TcpStream,
     state: Arc<Mutex<VanillaState>>,
-    chunk: ChunkDataPacket,
+    chunks: Arc<Vec<ChunkDataPacket>>,
 ) {
-    if stream.set_read_timeout(Some(Duration::from_secs(30))).is_err()
-        || stream.set_write_timeout(Some(Duration::from_secs(5))).is_err()
+    if stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .is_err()
+        || stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .is_err()
         || stream.set_nodelay(true).is_err()
     {
         return;
@@ -241,9 +326,21 @@ fn handle_connection(
             None => read_frame_from(&mut stream, DEFAULT_MAX_PACKET_BYTES),
         };
         let Ok(frame) = frame else { break };
-        if !handle_frame(&mut stream, &state, &chunk, &frame, &mut phase, &mut threshold) {
+        if !handle_frame(
+            &mut stream,
+            &state,
+            &chunks,
+            &frame,
+            &mut phase,
+            &mut threshold,
+        ) {
             break;
         }
+    }
+    if phase == Phase::Play
+        && let Ok(mut guard) = state.lock()
+    {
+        guard.online_players = guard.online_players.saturating_sub(1);
     }
     if stream.shutdown(Shutdown::Both).is_err() {
         // Socket fully closes on drop.
@@ -253,7 +350,7 @@ fn handle_connection(
 fn handle_frame(
     stream: &mut TcpStream,
     state: &Arc<Mutex<VanillaState>>,
-    chunk: &ChunkDataPacket,
+    chunks: &[ChunkDataPacket],
     frame: &RawFrame,
     phase: &mut Phase,
     threshold: &mut Option<i32>,
@@ -266,12 +363,44 @@ fn handle_frame(
             let Ok(handshake) = Handshake::decode(&frame.payload) else {
                 return false;
             };
-            if handshake.protocol_version != PROTOCOL_1_21_1 || handshake.next_state != 2 {
+            if handshake.protocol_version != PROTOCOL_1_21_1 {
                 return false;
             }
-            *phase = Phase::Login;
+            match handshake.next_state {
+                1 => *phase = Phase::Status,
+                2 => *phase = Phase::Login,
+                _ => return false,
+            }
             true
         }
+        Phase::Status => match frame.packet_id {
+            x if x == StatusRequest::ID => {
+                if StatusRequest::decode(&frame.payload).is_err() {
+                    return false;
+                }
+                let online = state.lock().map_or(0, |guard| guard.online_players);
+                send_packet(
+                    stream,
+                    &StatusResponse {
+                        json: status_json(online),
+                    },
+                    None,
+                )
+            }
+            x if x == PingRequest::ID => {
+                let Ok(ping) = PingRequest::decode(&frame.payload) else {
+                    return false;
+                };
+                send_packet(
+                    stream,
+                    &PongResponse {
+                        payload: ping.payload,
+                    },
+                    None,
+                )
+            }
+            _ => false,
+        },
         Phase::Login => handle_login_frame(stream, frame, phase, threshold),
         Phase::AwaitKnownPacks => {
             if frame.packet_id != SelectKnownPacksC2S::ID {
@@ -311,6 +440,7 @@ fn handle_frame(
                 };
                 let id = guard.next_entity_id;
                 guard.next_entity_id += 1;
+                guard.online_players += 1;
                 id
             };
             let login = VanillaPlayLoginS2C {
@@ -334,16 +464,19 @@ fn handle_frame(
                 portal_cooldown: 0,
                 enforces_secure_chat: false,
             };
+            let center = chunks.first();
             send_packet(stream, &login, *threshold)
                 && send_packet(
                     stream,
                     &SetCenterChunk {
-                        chunk_x: chunk.chunk_x,
-                        chunk_z: chunk.chunk_z,
+                        chunk_x: center.map_or(0, |c| c.chunk_x),
+                        chunk_z: center.map_or(0, |c| c.chunk_z),
                     },
                     *threshold,
                 )
-                && send_packet(stream, chunk, *threshold)
+                && chunks
+                    .iter()
+                    .all(|chunk| send_packet(stream, chunk, *threshold))
                 && send_packet(
                     stream,
                     &SynchronizePlayerPosition {
