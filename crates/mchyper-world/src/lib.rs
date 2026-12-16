@@ -14,6 +14,7 @@ pub mod mca;
 pub mod nbt;
 pub mod palette;
 pub mod playerdata;
+pub mod save_coordinator;
 pub mod sim;
 pub mod terrain;
 
