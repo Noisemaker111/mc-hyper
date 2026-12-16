@@ -6,16 +6,34 @@ import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { ROOT } from "./machine.ts";
 import {
+  FML_HANDSHAKE_MARKER,
   FrameCodec,
+  PROTOCOL_1_12_2,
+  PROTOCOL_1_21_1,
+  decode112Chat,
+  decode112Handshake,
+  decode112JoinGame,
+  decode112KeepAlive,
+  decode112LoginSuccess,
+  decode112PlayerPosLook,
+  decode112SpawnPosition,
+  decode1211Respawn,
   decodeVarInt,
+  encode112Chat,
+  encode112Handshake,
+  encode112KeepAlive,
+  encode112LoginStart,
+  encode1211Respawn,
   encodeString,
   encodeVarInt,
   formatVerdict,
+  matchesDimensionTarget,
+  packBlockPos112,
   parseArgs,
   readString,
   runProbe,
   type Packet,
-} from "../client-probe.ts";
+} from "./client-probe.ts";
 
 test("varint round-trips and truncation/overlong rejection", () => {
   for (const v of [0, 1, 127, 128, 255, 767, 300, 2_097_152, -1, -12345]) {
@@ -80,6 +98,8 @@ type MockOpts = {
   suppressCustomPayloadReply?: boolean;
   suppressChestReply?: boolean;
   disconnectOnMove?: boolean;
+  dimRespawnName?: string;
+  suppressDimRespawn?: boolean;
 };
 
 async function startMock(malformedOrOpts: boolean | MockOpts = false): Promise<{ server: Server; port: number; seen: string[] }> {
@@ -90,6 +110,8 @@ async function startMock(malformedOrOpts: boolean | MockOpts = false): Promise<{
     suppressCustomPayloadReply = false,
     suppressChestReply = false,
     disconnectOnMove = false,
+    dimRespawnName = "minecraft:the_nether",
+    suppressDimRespawn = false,
   } = typeof malformedOrOpts === "boolean" ? { malformed: malformedOrOpts } : malformedOrOpts;
   const seen: string[] = [];
   const server = createServer((socket: Socket) => {
@@ -215,6 +237,40 @@ async function startMock(malformedOrOpts: boolean | MockOpts = false): Promise<{
                   socket.write(codec.encodePacket(0x33, Buffer.concat([encodeVarInt(2), encodeVarInt(2), Buffer.from([0x0a, 0x00])])));
                   socket.write(codec.encodePacket(0x15, Buffer.concat([Buffer.from([2]), encodeVarInt(0), Buffer.from([0, 0]), encodeVarInt(1), encodeVarInt(1)])));
                 }
+              } else if (cmd.startsWith("dim ")) {
+                if (!suppressDimRespawn) {
+                  socket.write(
+                    codec.encodePacket(
+                      0x47,
+                      encode1211Respawn({
+                        dimensionType: 1,
+                        dimensionName: dimRespawnName,
+                        hashedSeed: 123456n,
+                        gamemode: 0,
+                        previousGamemode: -1,
+                        isDebug: false,
+                        isFlat: false,
+                        deathLocation: null,
+                        portalCooldown: 0,
+                        dataKept: 0x03,
+                      }),
+                    ),
+                  );
+                }
+                const center = Buffer.alloc(8);
+                center.writeInt32BE(0, 0);
+                center.writeInt32BE(0, 4);
+                socket.write(codec.encodePacket(0x54, center));
+                const pos = Buffer.alloc(33);
+                const view = new DataView(pos.buffer, pos.byteOffset, 33);
+                view.setFloat64(0, 10);
+                view.setFloat64(8, 70);
+                view.setFloat64(16, -10);
+                view.setFloat32(24, 0);
+                view.setFloat32(28, 0);
+                pos[32] = 0;
+                socket.write(codec.encodePacket(0x40, Buffer.concat([pos, encodeVarInt(11)])));
+                socket.write(codec.encodePacket(0x6c, systemChatPayload(`dimension switched: ${dimRespawnName}`)));
               } else {
                 socket.write(codec.encodePacket(0x6c, systemChatPayload(`command received: ${cmd}`)));
               }
@@ -465,6 +521,12 @@ test("parseArgs: defaults, explicit values, invalid flags throw", () => {
   expect(parseArgs(["--host", "example.invalid", "--port", "1", "--mode", "play", "--timeout-ms", "250"])).toMatchObject({ port: 1, mode: "play", timeoutMs: 250 });
   expect(parseArgs(["--port", "1", "--mode", "play", "--loader", "neoforge", "--clients", "4", "--expect-registries", "11", "--expect-chunks", "1", "--cmd", "/tps", "--cmd", "plugins", "--test-move", "--test-chest"])).toMatchObject({ loader: "neoforge", clients: 4, expectRegistries: 11, expectChunks: 1, cmd: "tps", cmds: ["tps", "plugins"], testMove: true, testChest: true });
   expect(parseArgs(["--port", "1", "--mode", "play", "--loader", "fabric"])).toMatchObject({ loader: "fabric" });
+  expect(parseArgs(["--port", "25565", "--protocol", "340", "--fml", "--mode", "play"])).toMatchObject({ protocol: 340, fml: true, mode: "play" });
+  expect(parseArgs(["--port", "25565", "--mode", "play", "--test-dim", "nether"])).toMatchObject({ protocol: 767, mode: "play", testDim: "nether" });
+  expect(() => parseArgs(["--port", "25565", "--protocol", "999"])).toThrow("--protocol must be");
+  expect(() => parseArgs(["--port", "25565", "--protocol", "340.5"])).toThrow("--protocol must be");
+  expect(() => parseArgs(["--port", "25565", "--test-dim", "  "])).toThrow("--test-dim must be");
+  expect(() => parseArgs(["--port", "25565", "--protocol", "340", "--test-dim", "nether"])).toThrow("--test-dim is only supported");
   expect(() => parseArgs(["--bogus"])).toThrow("unknown flag");
   expect(() => parseArgs([])).toThrow("--port is required");
   expect(() => parseArgs(["--port", "0"])).toThrow("--port must be");
@@ -479,17 +541,20 @@ test("parseArgs: defaults, explicit values, invalid flags throw", () => {
   expect(() => parseArgs(["--port", "25565", "--cmd", "/"])).toThrow("--cmd must be");
 });
 
-test("CLI: --help exits 0, --bogus exits 2, --clients 0 exits 2", () => {
+test("CLI: --help exits 0, --bogus exits 2, --clients 0 exits 2, --protocol 999 exits 2", () => {
   const tool = join(ROOT, "tools", "client-probe.ts");
   const help = Bun.spawnSync([process.execPath, tool, "--help"], { stdout: "pipe", stderr: "pipe" });
   expect(help.exitCode).toBe(0);
   const helpText = new TextDecoder().decode(help.stdout);
   expect(helpText).toContain("client-probe.ts");
+  expect(helpText).toContain("--protocol");
+  expect(helpText).toContain("--fml");
   expect(helpText).toContain("--clients");
   expect(helpText).toContain("--expect-registries");
   expect(helpText).toContain("--cmd");
   expect(helpText).toContain("--test-move");
   expect(helpText).toContain("--test-chest");
+  expect(helpText).toContain("--test-dim");
   const bogus = Bun.spawnSync([process.execPath, tool, "--bogus"], { stdout: "pipe", stderr: "pipe" });
   expect(bogus.exitCode).toBe(2);
   const zeroClients = Bun.spawnSync([process.execPath, tool, "--port", "25565", "--mode", "play", "--clients", "0"], { stdout: "pipe", stderr: "pipe" });
@@ -498,4 +563,351 @@ test("CLI: --help exits 0, --bogus exits 2, --clients 0 exits 2", () => {
   const badLoader = Bun.spawnSync([process.execPath, tool, "--port", "25565", "--mode", "play", "--loader", "bogus"], { stdout: "pipe", stderr: "pipe" });
   expect(badLoader.exitCode).toBe(2);
   expect(new TextDecoder().decode(badLoader.stderr)).toContain("--loader must be");
+  const badProto = Bun.spawnSync([process.execPath, tool, "--port", "25565", "--protocol", "999"], { stdout: "pipe", stderr: "pipe" });
+  expect(badProto.exitCode).toBe(2);
+  expect(new TextDecoder().decode(badProto.stderr)).toContain("--protocol must be");
+});
+
+test("1.12.2 (protocol 340) packet encode/decode round-trips and negative controls", () => {
+  const hsFml = encode112Handshake("play.example.invalid", 25565, 2, true);
+  const decHsFml = decode112Handshake(hsFml);
+  expect(decHsFml.protocolVersion).toBe(PROTOCOL_1_12_2);
+  expect(decHsFml.serverAddress).toBe(`play.example.invalid${FML_HANDSHAKE_MARKER}`);
+  expect(decHsFml.cleanHost).toBe("play.example.invalid");
+  expect(decHsFml.fml).toBe(true);
+  expect(decHsFml.port).toBe(25565);
+  expect(decHsFml.nextState).toBe(2);
+
+  const decHsVanilla = decode112Handshake(encode112Handshake("vanilla.example.invalid", 25577, 1, false));
+  expect(decHsVanilla.fml).toBe(false);
+  expect(decHsVanilla.nextState).toBe(1);
+
+  expect(readString(encode112LoginStart("ProbeBot112"), 0).value).toBe("ProbeBot112");
+
+  const loginOk = Buffer.concat([encodeString("00000000-0000-4000-8000-000000000001"), encodeString("ProbeBot112")]);
+  expect(decode112LoginSuccess(loginOk)).toEqual({
+    uuid: "00000000-0000-4000-8000-000000000001",
+    username: "ProbeBot112",
+  });
+  expect(() => decode112LoginSuccess(Buffer.concat([loginOk, Buffer.from([0x00])]))).toThrow("trailing bytes");
+  expect(() => decode112LoginSuccess(encodeString("00000000-0000-4000-8000-000000000001"))).toThrow("truncated");
+
+  const joinBuf = Buffer.alloc(11);
+  joinBuf.writeInt32BE(42, 0);
+  joinBuf.writeUInt8(0, 4);
+  joinBuf.writeInt32BE(-1, 5);
+  joinBuf.writeUInt8(2, 9);
+  joinBuf.writeUInt8(100, 10);
+  const joinPayload = Buffer.concat([joinBuf, encodeString("default"), Buffer.from([0x01])]);
+  expect(decode112JoinGame(joinPayload)).toEqual({
+    entityId: 42,
+    gamemode: 0,
+    dimension: -1,
+    difficulty: 2,
+    maxPlayers: 100,
+    levelType: "default",
+    reducedDebugInfo: true,
+  });
+  const badBoolJoin = Buffer.from(joinPayload);
+  badBoolJoin[badBoolJoin.length - 1] = 2;
+  expect(() => decode112JoinGame(badBoolJoin)).toThrow("invalid boolean");
+
+  const spawnBuf = Buffer.alloc(8);
+  spawnBuf.writeBigInt64BE(packBlockPos112({ x: -123, y: 72, z: -456 }), 0);
+  expect(decode112SpawnPosition(spawnBuf)).toEqual({ x: -123, y: 72, z: -456 });
+
+  const posBuf = Buffer.alloc(33);
+  posBuf.writeDoubleBE(-12.5, 0);
+  posBuf.writeDoubleBE(64.0, 8);
+  posBuf.writeDoubleBE(99.25, 16);
+  posBuf.writeFloatBE(180.0, 24);
+  posBuf.writeFloatBE(-15.5, 28);
+  posBuf.writeUInt8(0x05, 32);
+  const posPayload = Buffer.concat([posBuf, encodeVarInt(19)]);
+  expect(decode112PlayerPosLook(posPayload)).toEqual({
+    x: -12.5,
+    y: 64.0,
+    z: 99.25,
+    yaw: 180.0,
+    pitch: -15.5,
+    flags: 0x05,
+    teleportId: 19,
+  });
+  const nanPos = Buffer.from(posPayload);
+  nanPos.writeDoubleBE(Number.NaN, 0);
+  expect(() => decode112PlayerPosLook(nanPos)).toThrow("non-finite");
+
+  const kaBuf = encode112KeepAlive(0x0102030405060708n);
+  expect(decode112KeepAlive(kaBuf)).toBe(0x0102030405060708n);
+  expect(() => decode112KeepAlive(kaBuf.subarray(0, 7))).toThrow("truncated");
+
+  const chatC2S = encode112Chat("/tps");
+  expect(readString(chatC2S, 0).value).toBe("/tps");
+  const chatS2C = Buffer.concat([encodeString(JSON.stringify({ text: "TPS: 20.0", extra: [{ text: " ok" }] })), Buffer.from([1])]);
+  expect(decode112Chat(chatS2C)).toEqual({
+    jsonData: JSON.stringify({ text: "TPS: 20.0", extra: [{ text: " ok" }] }),
+    position: 1,
+    text: "TPS: 20.0 ok",
+  });
+});
+
+test("1.21.1 RespawnS2C (0x47) decoder handles Overworld/Nether/End, optional deathLocation, and rejects truncated/malformed buffers", () => {
+  for (const [dimType, dimName, isDebug, isFlat, prevGm, dataKept] of [
+    [0, "minecraft:overworld", false, false, -1, 0x03],
+    [1, "minecraft:the_nether", false, false, 0, 0x01],
+    [2, "minecraft:the_end", false, true, 1, 0x02],
+  ] as const) {
+    const encoded = encode1211Respawn({
+      dimensionType: dimType,
+      dimensionName: dimName,
+      hashedSeed: 0x1122334455667788n,
+      gamemode: 0,
+      previousGamemode: prevGm,
+      isDebug,
+      isFlat,
+      deathLocation: null,
+      portalCooldown: 20,
+      dataKept,
+    });
+    const decoded = decode1211Respawn(encoded);
+    expect(decoded).toEqual({
+      dimensionType: dimType,
+      dimensionName: dimName,
+      hashedSeed: 0x1122334455667788n,
+      gamemode: 0,
+      previousGamemode: prevGm,
+      isDebug,
+      isFlat,
+      deathLocation: null,
+      portalCooldown: 20,
+      dataKept,
+    });
+  }
+
+  const withDeath = encode1211Respawn({
+    dimensionType: 1,
+    dimensionName: "minecraft:the_nether",
+    hashedSeed: -99n,
+    gamemode: 1,
+    previousGamemode: 0,
+    isDebug: true,
+    isFlat: false,
+    deathLocation: { dimension: "minecraft:overworld", pos: { x: -42, y: -12, z: 317 } },
+    portalCooldown: 0,
+    dataKept: 0x01,
+  });
+  expect(decode1211Respawn(withDeath)).toEqual({
+    dimensionType: 1,
+    dimensionName: "minecraft:the_nether",
+    hashedSeed: -99n,
+    gamemode: 1,
+    previousGamemode: 0,
+    isDebug: true,
+    isFlat: false,
+    deathLocation: { dimension: "minecraft:overworld", pos: { x: -42, y: -12, z: 317 } },
+    portalCooldown: 0,
+    dataKept: 0x01,
+  });
+
+  // Truncated at every prefix fails closed.
+  for (let i = 0; i < withDeath.length; i++) {
+    expect(() => decode1211Respawn(withDeath.subarray(0, i))).toThrow();
+  }
+  // Trailing byte fails closed.
+  expect(() => decode1211Respawn(Buffer.concat([withDeath, Buffer.from([0x00])]))).toThrow("trailing bytes");
+
+  expect(matchesDimensionTarget("nether", "minecraft:the_nether")).toBe(true);
+  expect(matchesDimensionTarget("end", "minecraft:the_end")).toBe(true);
+  expect(matchesDimensionTarget("overworld", "minecraft:overworld")).toBe(true);
+  expect(matchesDimensionTarget("nether", "minecraft:overworld")).toBe(false);
+});
+
+async function startMock112(opts: { statusProtocol?: number; modList?: Array<{ modid: string; version: string }> } = {}) {
+  const seen: string[] = [];
+  const server = createServer((socket: Socket) => {
+    const codec = new FrameCodec();
+    let state: "handshake" | "status" | "login" | "play" = "handshake";
+    socket.on("data", (chunk: Buffer) => {
+      let packets: Packet[];
+      try {
+        packets = codec.feed(chunk);
+      } catch {
+        return;
+      }
+      for (const p of packets) {
+        if (state === "handshake") {
+          const hs = decode112Handshake(p.payload);
+          seen.push(`hs:${hs.protocolVersion}:${hs.fml}:${hs.cleanHost}:${hs.nextState}`);
+          state = hs.nextState === 1 ? "status" : "login";
+          continue;
+        }
+        if (state === "status") {
+          if (p.id === 0x00) {
+            const modList = opts.modList ?? [
+              { modid: "fml", version: "8.0.99" },
+              { modid: "sample_mod", version: "1.2.3" },
+            ];
+            const json = JSON.stringify({
+              version: { name: "1.12.2", protocol: opts.statusProtocol ?? PROTOCOL_1_12_2 },
+              players: { max: 50, online: 2, sample: [] },
+              description: { text: "1.12.2 FML Mock" },
+              modinfo: { type: "FML", modList },
+            });
+            socket.write(codec.encodePacket(0x00, encodeString(json)));
+          } else if (p.id === 0x01) {
+            socket.write(codec.encodePacket(0x01, p.payload));
+          }
+          continue;
+        }
+        if (state === "login") {
+          if (p.id === 0x00) {
+            const username = readString(p.payload, 0).value;
+            seen.push(`login112:${username}`);
+            socket.write(codec.encodePacket(0x03, encodeVarInt(16)));
+            codec.threshold = 16;
+            socket.write(
+              codec.encodePacket(
+                0x02,
+                Buffer.concat([encodeString("00000000-0000-4000-8000-000000000042"), encodeString(username)]),
+              ),
+            );
+            state = "play";
+            // Emit 1.12.2 Play burst immediately (no Configuration state).
+            const joinFixed = Buffer.alloc(11);
+            joinFixed.writeInt32BE(7, 0);
+            joinFixed.writeUInt8(0, 4);
+            joinFixed.writeInt32BE(0, 5);
+            joinFixed.writeUInt8(2, 9);
+            joinFixed.writeUInt8(20, 10);
+            socket.write(codec.encodePacket(0x23, Buffer.concat([joinFixed, encodeString("default"), Buffer.from([0])])));
+            const spawnPos = Buffer.alloc(8);
+            spawnPos.writeBigInt64BE(packBlockPos112({ x: 8, y: 64, z: -8 }), 0);
+            socket.write(codec.encodePacket(0x46, spawnPos));
+            const posBuf = Buffer.alloc(33);
+            posBuf.writeDoubleBE(8.5, 0);
+            posBuf.writeDoubleBE(64.0, 8);
+            posBuf.writeDoubleBE(-7.5, 16);
+            posBuf.writeFloatBE(0, 24);
+            posBuf.writeFloatBE(0, 28);
+            posBuf.writeUInt8(0, 32);
+            socket.write(codec.encodePacket(0x2f, Buffer.concat([posBuf, encodeVarInt(3)])));
+            socket.write(codec.encodePacket(0x1f, encode112KeepAlive(0x340cafe0001n)));
+          }
+          continue;
+        }
+        if (state === "play") {
+          if (p.id === 0x00) seen.push(`tp112:${decodeVarInt(p.payload, 0).value}`);
+          else if (p.id === 0x0b) seen.push(`ka112:${decode112KeepAlive(p.payload).toString(16)}`);
+          else if (p.id === 0x02) {
+            const msg = readString(p.payload, 0).value;
+            seen.push(`chat112:${msg}`);
+            const replyJson = JSON.stringify({ text: `1.12.2 reply: ${msg}` });
+            socket.write(codec.encodePacket(0x0f, Buffer.concat([encodeString(replyJson), Buffer.from([1])])));
+          }
+        }
+      }
+    });
+    socket.on("error", () => {});
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as { port: number }).port;
+  return { server, port, seen };
+}
+
+test("live loopback: 1.12.2 --protocol 340 --fml --mode status validates protocol=340 and modinfo.modList", async () => {
+  const { server, port, seen } = await startMock112({
+    modList: [
+      { modid: "fml", version: "8.0" },
+      { modid: "mod_alpha", version: "1.0" },
+      { modid: "mod_beta", version: "2.0" },
+    ],
+  });
+  try {
+    const r = await runProbe({ host: "127.0.0.1", port, mode: "status", protocol: 340, fml: true, timeoutMs: 5000 });
+    expect(r.status).toBe("OK");
+    expect(r.protocol).toBe(340);
+    expect(r.fml).toBe(true);
+    expect(r.fmlMods).toBe(3);
+    expect(r.motd).toBe("1.12.2 FML Mock");
+    expect(seen).toContain("hs:340:true:127.0.0.1:1");
+    expect(formatVerdict(r)).toContain("protocol=340 fml=true fml_mods=3");
+  } finally {
+    server.close();
+  }
+
+  const badProto = await startMock112({ statusProtocol: PROTOCOL_1_21_1 });
+  try {
+    await expect(runProbe({ host: "127.0.0.1", port: badProto.port, mode: "status", protocol: 340, fml: true, timeoutMs: 2000 })).rejects.toThrow("version.protocol=340");
+  } finally {
+    badProto.server.close();
+  }
+});
+
+test("live loopback: 1.12.2 --protocol 340 --fml --mode play --cmd /tps completes login->play->keepalive->chat", async () => {
+  const { server, port, seen } = await startMock112();
+  try {
+    const r = await runProbe({
+      host: "127.0.0.1",
+      port,
+      mode: "play",
+      protocol: 340,
+      fml: true,
+      cmd: "/tps",
+      timeoutMs: 5000,
+    });
+    expect(r.status).toBe("OK");
+    expect(r.protocol).toBe(340);
+    expect(r.fml).toBe(true);
+    expect(r.keepaliveAcked).toBe(true);
+    expect(r.cmdReply).toBe("OK");
+    expect(r.chat).toBe("1.12.2 reply: /tps");
+    expect(seen).toContain("hs:340:true:127.0.0.1:2");
+    expect(seen).toContain("login112:ProbeBot");
+    expect(seen).toContain("tp112:3");
+    expect(seen).toContain("ka112:340cafe0001");
+    expect(seen).toContain("chat112:/tps");
+    expect(formatVerdict(r)).toContain("protocol=340 fml=true fml_mods=0");
+  } finally {
+    server.close();
+  }
+});
+
+test("live loopback: 1.21.1 --test-dim verifies RespawnS2C(0x47), SetCenterChunk, PositionSync, and SystemChat; fails closed on missing or mismatched RespawnS2C", async () => {
+  const okMock = await startMock({ dimRespawnName: "minecraft:the_nether" });
+  try {
+    const r = await runProbe({
+      host: "127.0.0.1",
+      port: okMock.port,
+      mode: "play",
+      testDim: "nether",
+      timeoutMs: 5000,
+    });
+    expect(r.status).toBe("OK");
+    expect(r.dimOk).toBe(true);
+    expect(r.dimName).toBe("minecraft:the_nether");
+    expect(okMock.seen).toContain("chat:dim nether");
+    expect(okMock.seen).toContain("confirm:11");
+    expect(okMock.seen).toContain("chat:tps");
+    expect(formatVerdict(r)).toContain("dim_ok=true");
+  } finally {
+    okMock.server.close();
+  }
+
+  const mismatchMock = await startMock({ dimRespawnName: "minecraft:overworld" });
+  try {
+    await expect(
+      runProbe({ host: "127.0.0.1", port: mismatchMock.port, mode: "play", testDim: "end", timeoutMs: 2000 }),
+    ).rejects.toThrow("respawn dimension mismatch");
+  } finally {
+    mismatchMock.server.close();
+  }
+
+  const missingRespawnMock = await startMock({ suppressDimRespawn: true });
+  try {
+    await expect(
+      runProbe({ host: "127.0.0.1", port: missingRespawnMock.port, mode: "play", testDim: "nether", timeoutMs: 400 }),
+    ).rejects.toThrow("timeout");
+  } finally {
+    missingRespawnMock.server.close();
+  }
 });
