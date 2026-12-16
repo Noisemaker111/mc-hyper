@@ -20,12 +20,19 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
+use mchyper_aot::cranelift_jit::register_mc_and_extended_hooks;
+use mchyper_aot::mod_executor::{NativeModExecutor, TickStepReport};
 use mchyper_aot::object_aot::{
     AotDiskCache, PackAotRequest, compile_pack_jars_parallel,
 };
+use mchyper_jvmrt::capability_thunks::register_all_extended_hooks;
+use mchyper_jvmrt::mc_thunks::{McRuntime, mc_thunk_hooks};
+use mchyper_jvmrt::opt_hooks::opt_host_hooks;
 use mchyper_mmt::coexist::{ALL_FAMILIES, CoexistenceAction, CoexistencePlan, analyze_coexistence};
+use mchyper_mmt::content_registry::{PackContentRegistry, extract_pack_content_registry};
 use mchyper_mmt::loader::{ModLoader, detect_mod_descriptor};
 use mchyper_mmt::pack_import::{ServerPackProfile, inspect_existing_server};
 use mchyper_mmt::plugin_bridge::{PluginRegistry, parse_plugin_jar};
@@ -1100,8 +1107,9 @@ fn load_pack_plugin_commands(pack_dir: &Path) -> (usize, BTreeMap<String, String
 
 /// A live exact-Vanilla 1.21.1 session booted drop-in on an existing
 /// pack folder: read-only against the pack, configured from its
-/// `server.properties`, with the structural coexistence plan and an
-/// external AOT-cache readiness record attached.
+/// `server.properties`, with the structural coexistence plan, extracted
+/// [`PackContentRegistry`], [`NativeModExecutor`] + [`McRuntime`], and
+/// an external AOT-cache readiness record attached.
 pub struct DropInVanillaSession {
     report: DropInReport,
     server: VanillaSessionServer,
@@ -1112,6 +1120,9 @@ pub struct DropInVanillaSession {
     world_override: Option<PathBuf>,
     loaded_plugins: usize,
     plugin_commands: BTreeMap<String, String>,
+    content_registry: Arc<PackContentRegistry>,
+    native_executor: NativeModExecutor,
+    mc_runtime: McRuntime,
 }
 
 impl DropInVanillaSession {
@@ -1199,6 +1210,42 @@ impl DropInVanillaSession {
         self.server.negotiated_channels()
     }
 
+    /// Extracted pack content registry (blocks, items, recipes, tags).
+    pub fn content_registry(&self) -> &PackContentRegistry {
+        &self.content_registry
+    }
+
+    /// Live Cranelift-backed native mod executor bound to this pack's
+    /// MC Hyper Trumps suppression list and full host hook table.
+    pub fn native_executor(&self) -> &NativeModExecutor {
+        &self.native_executor
+    }
+
+    /// Mutable access to [`Self::native_executor`].
+    pub fn native_executor_mut(&mut self) -> &mut NativeModExecutor {
+        &mut self.native_executor
+    }
+
+    /// Live pure-Rust [`McRuntime`] backing native mod execution.
+    pub fn mc_runtime(&self) -> &McRuntime {
+        &self.mc_runtime
+    }
+
+    /// Mutable access to [`Self::mc_runtime`].
+    pub fn mc_runtime_mut(&mut self) -> &mut McRuntime {
+        &mut self.mc_runtime
+    }
+
+    /// Steps every loaded native mod handler for `ticks` server ticks
+    /// against [`Self::mc_runtime`] with zero JVM.
+    pub fn step_native_mod_ticks(&mut self, ticks: u64) -> Vec<TickStepReport> {
+        let mut reports = Vec::with_capacity(usize::try_from(ticks).unwrap_or(0).min(1024));
+        for _ in 0..ticks {
+            reports.push(self.native_executor.step_tick(&mut self.mc_runtime));
+        }
+        reports
+    }
+
     /// Startup banner: coexistence plan plus listen readiness.
     #[must_use]
     pub fn banner(&self) -> String {
@@ -1280,6 +1327,31 @@ pub fn start_dropin_vanilla_server_with_options(
     // cache (suppressed perf-mixin classes skipped). A warm cache
     // makes a reboot of the same pack ~0 ms hits.
     let aot_stats = compile_pack_aot(dir, &report, &cache_dir, aot_compile_limit);
+    // Live native mod executor + pure-Rust McRuntime: loads up to
+    // `aot_compile_limit` mod jars safely, enforcing MC Hyper Trumps
+    // suppression before Cranelift compilation.
+    let hooks = register_mc_and_extended_hooks(
+        mc_thunk_hooks(),
+        opt_host_hooks(),
+        register_all_extended_hooks(),
+    );
+    let mut native_executor =
+        NativeModExecutor::with_host_hooks(report.coexistence.suppressed_mixin_entries.clone(), hooks);
+    if aot_compile_limit > 0 {
+        let mut jar_paths = Vec::new();
+        collect_files_with_suffix(&dir.join("mods"), ".jar", &mut jar_paths);
+        jar_paths.truncate(aot_compile_limit);
+        for jar_path in &jar_paths {
+            if let Err(error) = native_executor.load_jar_safe(jar_path, 32) {
+                eprintln!(
+                    "native mod executor skipped jar {} (continuing boot): {error}",
+                    jar_path.display()
+                );
+            }
+        }
+    }
+    let mc_runtime = McRuntime::new();
+    let content_registry = Arc::new(extract_pack_content_registry(dir).unwrap_or_default());
     // Live plugin bridge: parse plugins/*.jar read-only, resolve
     // load order, register commands into the vanilla session.
     let (loaded_plugins, plugin_commands) = load_pack_plugin_commands(dir);
@@ -1298,6 +1370,7 @@ pub fn start_dropin_vanilla_server_with_options(
         plugin_commands: plugin_commands.clone(),
         desktop_join: true,
         spawn_pos: (0, 80, 0),
+        content_registry: Some(Arc::clone(&content_registry)),
     };
     let server =
         VanillaSessionServer::start_with_config(config).map_err(|error| error.to_string())?;
@@ -1311,5 +1384,8 @@ pub fn start_dropin_vanilla_server_with_options(
         world_override: world_override.map(Path::to_path_buf),
         loaded_plugins,
         plugin_commands,
+        content_registry,
+        native_executor,
+        mc_runtime,
     })
 }

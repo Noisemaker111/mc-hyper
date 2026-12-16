@@ -35,9 +35,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mchyper_mmt::content_registry::{PackContentRegistry, RecipeIndex};
 use mchyper_proto::codec::{
     BlockPos as WireBlockPos, DEFAULT_MAX_PACKET_BYTES, RawFrame, encode_compressed_frame,
     encode_frame, read_compressed_frame_from, read_frame_from,
+};
+use mchyper_proto::modded_sync::{
+    ClickContainerC2S, CloseContainerC2S, ModdedRegistrySnapshot, ModdedRegistrySyncPayload,
+    RegistryIdEntry, SyncLoader, UpdateRecipesS2C, WireRecipe,
 };
 use mchyper_proto::packets::{
     AcknowledgeFinishConfiguration, BlockUpdate, ChunkDataPacket, Handshake, LoginAcknowledged,
@@ -60,6 +65,7 @@ use mchyper_world::chunk::ChunkColumn;
 use mchyper_world::level_dat::{LevelDat, load_spawn_chunk_window};
 use mchyper_world::nbt::{NbtCompound, NbtRoot, encode_nbt};
 
+use crate::container_gui::ContainerWindow;
 use crate::layouts_1_21_1;
 use crate::world_store::WorldStore;
 
@@ -69,6 +75,12 @@ pub const COMPRESSION_THRESHOLD: i32 = 256;
 pub const BREAK_BLOCK_STATE: i32 = 0;
 /// Block state written by a `UseItemOn` place (stone state id 1).
 pub const PLACE_BLOCK_STATE: i32 = 1;
+/// Default 1.21.1 block state id for `minecraft:chest` (opens GUI on interact).
+pub const CHEST_BLOCK_STATE: i32 = 2955;
+/// Maximum entries per registry in Configuration `ModdedRegistrySyncPayload`.
+pub const MAX_SYNC_REGISTRY_ENTRIES: usize = 256;
+/// Maximum recipes sent in Play join `UpdateRecipesS2C`.
+pub const MAX_SYNC_RECIPES: usize = 64;
 /// Keep-alive id issued in the desktop Play join burst.
 pub const PLAY_KEEP_ALIVE_ID: i64 = 0x1211_CAFE_0001;
 /// Y coordinate of the desktop join `SynchronizePlayerPosition`.
@@ -101,6 +113,12 @@ struct VanillaState {
     /// Channels advertised by modded clients during Configuration,
     /// deduplicated in first-advertised order.
     negotiated_channels: Vec<String>,
+    modded_registry_syncs_sent: u64,
+    recipes_sent: u64,
+    containers_opened: u64,
+    container_clicks: u64,
+    containers_closed: u64,
+    last_container_total_items: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +174,10 @@ pub struct VanillaSessionConfig {
     /// configured world holds a valid `level.dat`, this is replaced
     /// by its real `SpawnX/Y/Z` (default `(0, 80, 0)`).
     pub spawn_pos: (i32, i32, i32),
+    /// Optional extracted modpack content registry for Configuration
+    /// modded registry sync, Play `UpdateRecipesS2C`, and O(1)
+    /// `/recipes <item_id>` lookups. `None` preserves pure Vanilla flow.
+    pub content_registry: Option<Arc<PackContentRegistry>>,
 }
 
 impl Default for VanillaSessionConfig {
@@ -170,6 +192,7 @@ impl Default for VanillaSessionConfig {
             plugin_commands: BTreeMap::new(),
             desktop_join: true,
             spawn_pos: (0, 80, 0),
+            content_registry: None,
         }
     }
 }
@@ -184,6 +207,8 @@ struct SessionSettings {
     spawn_pos: (i32, i32, i32),
     /// Normalized (lowercased, leading `/` stripped) plugin commands.
     plugin_commands: BTreeMap<String, String>,
+    content_registry: Option<Arc<PackContentRegistry>>,
+    recipe_index: Option<Arc<RecipeIndex>>,
 }
 
 /// Live Vanilla 1.21.1 session server on an ephemeral loopback port.
@@ -460,10 +485,20 @@ impl VanillaSessionServer {
             chunk_batches_acked: 0,
             keep_alives_acked: 0,
             negotiated_channels: Vec::new(),
+            modded_registry_syncs_sent: 0,
+            recipes_sent: 0,
+            containers_opened: 0,
+            container_clicks: 0,
+            containers_closed: 0,
+            last_container_total_items: None,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_state = Arc::clone(&state);
         let thread_chunks = Arc::new(chunk_packets.clone());
+        let recipe_index = config
+            .content_registry
+            .as_deref()
+            .map(|reg| Arc::new(RecipeIndex::from_registry(reg)));
         let thread_settings = Arc::new(SessionSettings {
             motd: config.motd.clone(),
             max_players: config.max_players,
@@ -480,6 +515,8 @@ impl VanillaSessionServer {
                     )
                 })
                 .collect(),
+            content_registry: config.content_registry.clone(),
+            recipe_index,
         });
         let thread_shutdown = Arc::clone(&shutdown);
         let accept_thread = std::thread::spawn(move || {
@@ -550,6 +587,60 @@ impl VanillaSessionServer {
     /// Block state recorded at `pos` by break/place gameplay, if any.
     pub fn block_state(&self, pos: WireBlockPos) -> Option<i32> {
         self.state.lock().ok()?.blocks.get(&pos).copied()
+    }
+
+    /// Sets the block state recorded at `pos` (e.g. seeding a chest block
+    /// before client interaction).
+    pub fn set_block_state(&self, pos: WireBlockPos, block_state_id: i32) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.blocks.insert(pos, block_state_id);
+        }
+    }
+
+    /// Optional extracted modpack content registry attached to this session.
+    pub fn content_registry(&self) -> Option<&PackContentRegistry> {
+        self.config.content_registry.as_deref()
+    }
+
+    /// Number of Configuration `ModdedRegistrySyncPayload` packets sent.
+    pub fn modded_registry_syncs_sent(&self) -> u64 {
+        self.state
+            .lock()
+            .map_or(0, |state| state.modded_registry_syncs_sent)
+    }
+
+    /// Number of Play join `UpdateRecipesS2C` packets sent.
+    pub fn recipes_sent(&self) -> u64 {
+        self.state.lock().map_or(0, |state| state.recipes_sent)
+    }
+
+    /// Number of interactive container windows opened so far.
+    pub fn containers_opened(&self) -> u64 {
+        self.state
+            .lock()
+            .map_or(0, |state| state.containers_opened)
+    }
+
+    /// Number of validated container clicks processed so far.
+    pub fn container_clicks(&self) -> u64 {
+        self.state
+            .lock()
+            .map_or(0, |state| state.container_clicks)
+    }
+
+    /// Number of container windows closed via `CloseContainerC2S`.
+    pub fn containers_closed(&self) -> u64 {
+        self.state
+            .lock()
+            .map_or(0, |state| state.containers_closed)
+    }
+
+    /// Total items in the most recently opened/clicked container window.
+    pub fn last_container_total_items(&self) -> Option<i64> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.last_container_total_items)
     }
 
     /// Number of block mutations applied so far.
@@ -664,6 +755,38 @@ fn send_raw_packet(
     stream.write_all(&frame).is_ok() && stream.flush().is_ok()
 }
 
+struct ConnState {
+    phase: Phase,
+    threshold: Option<i32>,
+    negotiated_channels: Vec<String>,
+    registry_sync_sent: bool,
+    active_container: Option<ContainerWindow>,
+    next_window_id: u8,
+}
+
+impl ConnState {
+    fn new() -> Self {
+        Self {
+            phase: Phase::Handshaking,
+            threshold: None,
+            negotiated_channels: Vec::new(),
+            registry_sync_sent: false,
+            active_container: None,
+            next_window_id: 1,
+        }
+    }
+
+    fn alloc_window_id(&mut self) -> u8 {
+        let id = self.next_window_id;
+        self.next_window_id = if self.next_window_id >= 127 {
+            1
+        } else {
+            self.next_window_id + 1
+        };
+        id
+    }
+}
+
 /// Whether `channel` carries a NUL-delimited registration list.
 fn is_register_channel(channel: &str) -> bool {
     channel.eq_ignore_ascii_case(CHANNEL_MINECRAFT_REGISTER)
@@ -671,18 +794,113 @@ fn is_register_channel(channel: &str) -> bool {
         || channel == "REGISTER"
 }
 
+fn is_valid_namespaced(value: &str) -> bool {
+    let Some((namespace, path)) = value.split_once(':') else {
+        return false;
+    };
+    if namespace.is_empty() || path.is_empty() || path.contains(':') {
+        return false;
+    }
+    let namespace_ok = namespace
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    let path_ok = path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'));
+    namespace_ok && path_ok
+}
+
+fn negotiated_sync_loader(channels: &[String]) -> Option<SyncLoader> {
+    if channels
+        .iter()
+        .any(|ch| ch == CHANNEL_NEOFORGE_REGISTER || ch.starts_with("neoforge:"))
+    {
+        Some(SyncLoader::NeoForge)
+    } else if channels
+        .iter()
+        .any(|ch| ch == CHANNEL_FABRIC_REGISTRY_SYNC || ch.starts_with("fabric:"))
+    {
+        Some(SyncLoader::Fabric)
+    } else {
+        None
+    }
+}
+
+fn build_registry_entries(ids: &[String]) -> Vec<RegistryIdEntry> {
+    ids.iter()
+        .filter(|name| is_valid_namespaced(name))
+        .take(MAX_SYNC_REGISTRY_ENTRIES)
+        .enumerate()
+        .map(|(idx, name)| RegistryIdEntry {
+            id: i32::try_from(idx).unwrap_or(i32::MAX),
+            name: name.clone(),
+        })
+        .collect()
+}
+
+fn build_modded_registry_sync(
+    loader: SyncLoader,
+    registry: &PackContentRegistry,
+) -> ModdedRegistrySyncPayload {
+    ModdedRegistrySyncPayload {
+        loader,
+        snapshots: vec![
+            ModdedRegistrySnapshot {
+                registry_name: "minecraft:block".to_owned(),
+                entries: build_registry_entries(&registry.blocks),
+            },
+            ModdedRegistrySnapshot {
+                registry_name: "minecraft:item".to_owned(),
+                entries: build_registry_entries(&registry.items),
+            },
+        ],
+    }
+}
+
+fn build_update_recipes(registry: &PackContentRegistry) -> UpdateRecipesS2C {
+    let recipes = registry
+        .recipes
+        .iter()
+        .filter(|entry| is_valid_namespaced(&entry.id) && is_valid_namespaced(&entry.result_item))
+        .take(MAX_SYNC_RECIPES)
+        .map(|entry| {
+            let recipe_type = if is_valid_namespaced(&entry.recipe_type) {
+                entry.recipe_type.clone()
+            } else {
+                "minecraft:crafting_special".to_owned()
+            };
+            let result_count = i32::try_from(entry.result_count.max(1)).unwrap_or(1);
+            let ingredients = entry
+                .ingredient_keys
+                .iter()
+                .map(|key| key.trim_start_matches('#').to_owned())
+                .filter(|key| is_valid_namespaced(key))
+                .collect();
+            WireRecipe {
+                id: entry.id.clone(),
+                recipe_type,
+                result_item: entry.result_item.clone(),
+                result_count,
+                ingredients,
+            }
+        })
+        .collect();
+    UpdateRecipesS2C { recipes }
+}
+
 /// Handles one Configuration `CustomPayloadC2S` (`0x02`) from a
 /// modded client: parses the advertised channels with
 /// `mchyper_proto::plugin_channel`, records them in
-/// [`VanillaState::negotiated_channels`], and replies with a valid
+/// [`VanillaState::negotiated_channels`], replies with a valid
 /// clientbound `CustomPayloadS2C` (`0x01`) `minecraft:register`
-/// packet — never disconnecting, and leaving the vanilla
-/// Configuration flow untouched. Malformed payloads are ignored.
+/// packet, and when `content_registry` is present + NeoForge/Fabric
+/// sync was negotiated, immediately sends `ModdedRegistrySyncPayload`.
 fn handle_configuration_custom_payload(
     stream: &mut TcpStream,
     state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+    conn: &mut ConnState,
     payload: &[u8],
-    threshold: Option<i32>,
 ) -> bool {
     let Ok(packet) = CustomPayloadPacket::decode(payload) else {
         return true;
@@ -692,6 +910,11 @@ fn handle_configuration_custom_payload(
     } else {
         vec![packet.channel.clone()]
     };
+    for channel in &advertised {
+        if !channel.is_empty() && !conn.negotiated_channels.contains(channel) {
+            conn.negotiated_channels.push(channel.clone());
+        }
+    }
     if let Ok(mut guard) = state.lock() {
         for channel in &advertised {
             if !channel.is_empty() && !guard.negotiated_channels.contains(channel) {
@@ -702,12 +925,33 @@ fn handle_configuration_custom_payload(
     let refs: Vec<&str> = advertised.iter().map(String::as_str).collect();
     let reply =
         CustomPayloadPacket::new(CHANNEL_MINECRAFT_REGISTER, encode_register_channels(&refs));
-    send_raw_packet(
+    if !send_raw_packet(
         stream,
         CONFIG_CUSTOM_PAYLOAD_S2C_ID,
         &reply.encode(),
-        threshold,
-    )
+        conn.threshold,
+    ) {
+        return false;
+    }
+    if !conn.registry_sync_sent
+        && let Some(registry) = settings.content_registry.as_deref()
+        && let Some(loader) = negotiated_sync_loader(&conn.negotiated_channels)
+    {
+        let sync_payload = build_modded_registry_sync(loader, registry);
+        if !send_raw_packet(
+            stream,
+            CONFIG_CUSTOM_PAYLOAD_S2C_ID,
+            &sync_payload.to_custom_payload_bytes(),
+            conn.threshold,
+        ) {
+            return false;
+        }
+        conn.registry_sync_sent = true;
+        if let Ok(mut guard) = state.lock() {
+            guard.modded_registry_syncs_sent += 1;
+        }
+    }
+    true
 }
 
 fn known_packs() -> Vec<KnownPack> {
@@ -755,10 +999,9 @@ fn handle_connection(
     {
         return;
     }
-    let mut phase = Phase::Handshaking;
-    let mut threshold: Option<i32> = None;
+    let mut conn = ConnState::new();
     loop {
-        let frame = match threshold {
+        let frame = match conn.threshold {
             Some(thr) => read_compressed_frame_from(&mut stream, thr, DEFAULT_MAX_PACKET_BYTES),
             None => read_frame_from(&mut stream, DEFAULT_MAX_PACKET_BYTES),
         };
@@ -769,13 +1012,12 @@ fn handle_connection(
             &chunks,
             &settings,
             &frame,
-            &mut phase,
-            &mut threshold,
+            &mut conn,
         ) {
             break;
         }
     }
-    if phase == Phase::Play
+    if conn.phase == Phase::Play
         && let Ok(mut guard) = state.lock()
     {
         guard.online_players = guard.online_players.saturating_sub(1);
@@ -791,10 +1033,9 @@ fn handle_frame(
     chunks: &[ChunkDataPacket],
     settings: &SessionSettings,
     frame: &RawFrame,
-    phase: &mut Phase,
-    threshold: &mut Option<i32>,
+    conn: &mut ConnState,
 ) -> bool {
-    match *phase {
+    match conn.phase {
         Phase::Handshaking => {
             if frame.packet_id != Handshake::ID {
                 return false;
@@ -806,8 +1047,8 @@ fn handle_frame(
                 return false;
             }
             match handshake.next_state {
-                1 => *phase = Phase::Status,
-                2 => *phase = Phase::Login,
+                1 => conn.phase = Phase::Status,
+                2 => conn.phase = Phase::Login,
                 _ => return false,
             }
             true
@@ -840,7 +1081,13 @@ fn handle_frame(
             }
             _ => false,
         },
-        Phase::Login => handle_login_frame(stream, settings, frame, phase, threshold),
+        Phase::Login => handle_login_frame(
+            stream,
+            settings,
+            frame,
+            &mut conn.phase,
+            &mut conn.threshold,
+        ),
         Phase::AwaitKnownPacks => {
             // Modded clients may advertise plugin channels during
             // Configuration before selecting known packs; negotiate
@@ -849,8 +1096,9 @@ fn handle_frame(
                 return handle_configuration_custom_payload(
                     stream,
                     state,
+                    settings,
+                    conn,
                     &frame.payload,
-                    *threshold,
                 );
             }
             if frame.packet_id != SelectKnownPacksC2S::ID {
@@ -869,18 +1117,18 @@ fn handle_frame(
             };
             for registry in &registries {
                 let packet: &RegistryDataS2C = registry;
-                if !send_packet(stream, packet, *threshold) {
+                if !send_packet(stream, packet, conn.threshold) {
                     return false;
                 }
             }
-            if !send_packet(stream, &update_tags(), *threshold) {
+            if !send_packet(stream, &update_tags(), conn.threshold) {
                 return false;
             }
-            *phase = Phase::AwaitFinishAck;
+            conn.phase = Phase::AwaitFinishAck;
             send_packet(
                 stream,
                 &mchyper_proto::packets::FinishConfiguration,
-                *threshold,
+                conn.threshold,
             )
         }
         Phase::AwaitFinishAck => {
@@ -891,8 +1139,9 @@ fn handle_frame(
                 return handle_configuration_custom_payload(
                     stream,
                     state,
+                    settings,
+                    conn,
                     &frame.payload,
-                    *threshold,
                 );
             }
             if frame.packet_id != AcknowledgeFinishConfiguration::ID {
@@ -901,7 +1150,7 @@ fn handle_frame(
             if AcknowledgeFinishConfiguration::decode(&frame.payload).is_err() {
                 return false;
             }
-            *phase = Phase::Play;
+            conn.phase = Phase::Play;
             let entity_id = {
                 let Ok(mut guard) = state.lock() else {
                     return false;
@@ -932,13 +1181,13 @@ fn handle_frame(
                 portal_cooldown: 0,
                 enforces_secure_chat: false,
             };
-            if settings.desktop_join {
+            let join_ok = if settings.desktop_join {
                 // Exact unmodified 1.21.1 desktop-client join burst:
                 // login, spawn position, held item, waiting-for-chunk
                 // game event, center chunk, batched chunks, sync
                 // position (y=82, teleport 1), keep-alive.
                 let batch_size = i32::try_from(chunks.len()).unwrap_or(i32::MAX);
-                send_packet(stream, &login, *threshold)
+                send_packet(stream, &login, conn.threshold)
                     && send_packet(
                         stream,
                         &SetDefaultSpawnPositionS2C {
@@ -949,16 +1198,16 @@ fn handle_frame(
                             ),
                             angle: 0.0,
                         },
-                        *threshold,
+                        conn.threshold,
                     )
-                    && send_packet(stream, &SetHeldItemS2C { slot: 0 }, *threshold)
+                    && send_packet(stream, &SetHeldItemS2C { slot: 0 }, conn.threshold)
                     && send_packet(
                         stream,
                         &GameEventS2C {
                             event: GAME_EVENT_START_WAITING_FOR_LEVEL_CHUNKS,
                             value: 0.0,
                         },
-                        *threshold,
+                        conn.threshold,
                     )
                     && send_packet(
                         stream,
@@ -966,13 +1215,13 @@ fn handle_frame(
                             chunk_x: settings.spawn_pos.0.div_euclid(16),
                             chunk_z: settings.spawn_pos.2.div_euclid(16),
                         },
-                        *threshold,
+                        conn.threshold,
                     )
-                    && send_packet(stream, &ChunkBatchStartS2C, *threshold)
+                    && send_packet(stream, &ChunkBatchStartS2C, conn.threshold)
                     && chunks
                         .iter()
-                        .all(|chunk| send_packet(stream, chunk, *threshold))
-                    && send_packet(stream, &ChunkBatchFinishedS2C { batch_size }, *threshold)
+                        .all(|chunk| send_packet(stream, chunk, conn.threshold))
+                    && send_packet(stream, &ChunkBatchFinishedS2C { batch_size }, conn.threshold)
                     && send_packet(
                         stream,
                         &SynchronizePlayerPosition {
@@ -984,28 +1233,28 @@ fn handle_frame(
                             flags: 0,
                             teleport_id: 1,
                         },
-                        *threshold,
+                        conn.threshold,
                     )
                     && send_packet(
                         stream,
                         &PlayKeepAliveS2C {
                             keep_alive_id: PLAY_KEEP_ALIVE_ID,
                         },
-                        *threshold,
+                        conn.threshold,
                     )
             } else {
-                send_packet(stream, &login, *threshold)
+                send_packet(stream, &login, conn.threshold)
                     && send_packet(
                         stream,
                         &SetCenterChunk {
                             chunk_x: settings.spawn_pos.0.div_euclid(16),
                             chunk_z: settings.spawn_pos.2.div_euclid(16),
                         },
-                        *threshold,
+                        conn.threshold,
                     )
                     && chunks
                         .iter()
-                        .all(|chunk| send_packet(stream, chunk, *threshold))
+                        .all(|chunk| send_packet(stream, chunk, conn.threshold))
                     && send_packet(
                         stream,
                         &SynchronizePlayerPosition {
@@ -1017,11 +1266,26 @@ fn handle_frame(
                             flags: 0,
                             teleport_id: 1,
                         },
-                        *threshold,
+                        conn.threshold,
                     )
+            };
+            if !join_ok {
+                return false;
             }
+            if let Some(registry) = settings.content_registry.as_deref()
+                && negotiated_sync_loader(&conn.negotiated_channels).is_some()
+            {
+                let recipes = build_update_recipes(registry);
+                if !send_packet(stream, &recipes, conn.threshold) {
+                    return false;
+                }
+                if let Ok(mut guard) = state.lock() {
+                    guard.recipes_sent += 1;
+                }
+            }
+            true
         }
-        Phase::Play => handle_play_frame(stream, state, settings, frame, *threshold),
+        Phase::Play => handle_play_frame(stream, state, settings, frame, conn),
     }
 }
 
@@ -1076,11 +1340,11 @@ fn handle_login_frame(
 }
 
 /// Builds the `SystemChatMessageS2C` reply text for one chat
-/// command: built-ins `/tps`, `/mc-hyper`, `/plugins` first, then
-/// any loaded-plugin handler, then the historical echo fallback.
+/// command: built-ins `/tps`, `/mc-hyper`, `/plugins`, `/recipes` first,
+/// then any loaded-plugin handler, then the historical echo fallback.
 fn command_reply(command: &str, settings: &SessionSettings) -> String {
-    let token = command
-        .split_whitespace()
+    let mut parts = command.split_whitespace();
+    let token = parts
         .next()
         .unwrap_or("")
         .trim_start_matches('/')
@@ -1103,6 +1367,42 @@ fn command_reply(command: &str, settings: &SessionSettings) -> String {
                 )
             }
         }
+        "recipes" => {
+            let query = parts.next().unwrap_or("").trim();
+            if query.is_empty() {
+                "[MC Hyper] /recipes <item_id>: provide an item id".to_string()
+            } else if let (Some(registry), Some(index)) =
+                (settings.content_registry.as_deref(), settings.recipe_index.as_deref())
+            {
+                let result_hits = index.lookup_by_result(query);
+                if !result_hits.is_empty() {
+                    let first = &registry.recipes[result_hits[0]];
+                    format!(
+                        "[MC Hyper] /recipes {query}: {} recipe(s), first={} (type={}, result={}x{})",
+                        result_hits.len(),
+                        first.id,
+                        first.recipe_type,
+                        first.result_item,
+                        first.result_count,
+                    )
+                } else {
+                    let ing_hits = index.lookup_by_ingredient(query);
+                    if !ing_hits.is_empty() {
+                        let first = &registry.recipes[ing_hits[0]];
+                        format!(
+                            "[MC Hyper] /recipes {query}: {} ingredient recipe(s), first={} (result={})",
+                            ing_hits.len(),
+                            first.id,
+                            first.result_item,
+                        )
+                    } else {
+                        format!("[MC Hyper] /recipes {query}: 0 recipe(s)")
+                    }
+                }
+            } else {
+                format!("[MC Hyper] /recipes {query}: 0 recipe(s) (no pack content registry)")
+            }
+        }
         _ => match settings.plugin_commands.get(&token) {
             Some(response) => format!("{response} (/{token} via MC Hyper plugin bridge)"),
             None => format!("command received: {command}"),
@@ -1110,13 +1410,39 @@ fn command_reply(command: &str, settings: &SessionSettings) -> String {
     }
 }
 
+fn open_chest_window(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<VanillaState>>,
+    conn: &mut ConnState,
+) -> bool {
+    let window_id = conn.alloc_window_id();
+    let mut window = ContainerWindow::new(window_id, "MC Hyper Chest");
+    if window.seed_slot(0, 1, 16).is_err() || window.seed_slot(1, 2, 8).is_err() {
+        return false;
+    }
+    let (open_pkt, slot_pkts) = window.to_open_packets();
+    let total = window.total_items();
+    conn.active_container = Some(window);
+    if let Ok(mut guard) = state.lock() {
+        guard.containers_opened += 1;
+        guard.last_container_total_items = Some(total);
+    }
+    if !send_packet(stream, &open_pkt, conn.threshold) {
+        return false;
+    }
+    slot_pkts
+        .iter()
+        .all(|pkt| send_packet(stream, pkt, conn.threshold))
+}
+
 fn handle_play_frame(
     stream: &mut TcpStream,
     state: &Arc<Mutex<VanillaState>>,
     settings: &SessionSettings,
     frame: &RawFrame,
-    threshold: Option<i32>,
+    conn: &mut ConnState,
 ) -> bool {
+    let threshold = conn.threshold;
     match frame.packet_id {
         x if x == ConfirmTeleportationC2S::ID => {
             if ConfirmTeleportationC2S::decode(&frame.payload).is_err() {
@@ -1184,6 +1510,19 @@ fn handle_play_frame(
             let Ok(place) = UseItemOnC2S::decode(&frame.payload) else {
                 return false;
             };
+            let existing = state
+                .lock()
+                .ok()
+                .and_then(|guard| guard.blocks.get(&place.location).copied());
+            if existing == Some(CHEST_BLOCK_STATE) {
+                return send_packet(
+                    stream,
+                    &AcknowledgeBlockChangeS2C {
+                        sequence: place.sequence,
+                    },
+                    threshold,
+                ) && open_chest_window(stream, state, conn);
+            }
             // Block place at the clicked location (stone, state 1).
             apply_block_change(state, place.location, PLACE_BLOCK_STATE);
             send_packet(
@@ -1208,11 +1547,56 @@ fn handle_play_frame(
             if let Ok(mut guard) = state.lock() {
                 guard.chat_commands += 1;
             }
+            let token = command
+                .command
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('/')
+                .to_ascii_lowercase();
+            if token == "chest" {
+                return open_chest_window(stream, state, conn);
+            }
             let reply = SystemChatMessageS2C::from_plain_text(
                 &command_reply(&command.command, settings),
                 false,
             );
             send_packet(stream, &reply, threshold)
+        }
+        x if x == ClickContainerC2S::ID => {
+            let Ok(click) = ClickContainerC2S::decode(&frame.payload) else {
+                return false;
+            };
+            let Some(window) = conn.active_container.as_mut() else {
+                return true;
+            };
+            let Ok(updates) = window.handle_click(&click) else {
+                return true;
+            };
+            let total = window.total_items();
+            if let Ok(mut guard) = state.lock() {
+                guard.container_clicks += 1;
+                guard.last_container_total_items = Some(total);
+            }
+            updates
+                .iter()
+                .all(|pkt| send_packet(stream, pkt, threshold))
+        }
+        x if x == CloseContainerC2S::ID => {
+            let Ok(close) = CloseContainerC2S::decode(&frame.payload) else {
+                return false;
+            };
+            if conn
+                .active_container
+                .as_ref()
+                .is_some_and(|w| w.window_id == close.window_id)
+            {
+                conn.active_container = None;
+                if let Ok(mut guard) = state.lock() {
+                    guard.containers_closed += 1;
+                }
+            }
+            true
         }
         _ => true,
     }
