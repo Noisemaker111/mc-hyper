@@ -4,7 +4,9 @@
 //! stays allocation-light and lookups by value return every position —
 //! duplicates included — in insertion order.
 
+pub mod heap;
 pub mod host_abi;
+pub mod mc_thunks;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
