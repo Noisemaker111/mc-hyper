@@ -7,6 +7,7 @@ pub mod block_entities;
 pub mod chunk;
 pub mod chunk_save;
 pub mod dimension;
+pub mod entity_sim;
 pub mod islands;
 pub mod level_dat;
 pub mod lighting;
