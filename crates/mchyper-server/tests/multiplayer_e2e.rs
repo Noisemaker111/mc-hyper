@@ -213,6 +213,9 @@ fn two_players_live_block_broadcast_uncompressed() {
     );
 
     // 2 placements x 2 recipients each = 4 broadcast deliveries.
+    // Invariant (race fix): the counter is incremented BEFORE any
+    // BlockUpdate bytes flush, so a client that already received its
+    // packet can never observe a stale lower count here.
     assert_eq!(server.broadcast_count(), 4);
     assert_eq!(server.state_snapshot().total_broadcasts_sent, 4);
 

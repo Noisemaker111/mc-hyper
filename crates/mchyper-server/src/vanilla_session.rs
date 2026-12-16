@@ -6,16 +6,24 @@
 //! `mchyper_proto::codec`:
 //!
 //! Handshaking -> LoginStart -> `SetCompression(256)` -> LoginSuccess
-//! -> LoginAcknowledged -> Configuration (`SelectKnownPacks`,
-//! all 5 `minimal_vanilla_1_21_1_registries()`, `UpdateTags`,
+//! -> LoginAcknowledged -> Configuration (`SelectKnownPacks`, all 11
+//! `full_vanilla_1_21_1_registries()`, `UpdateTags`,
 //! `FinishConfiguration`) -> Play (`VanillaPlayLoginS2C`,
-//! `SetCenterChunk`, a real `.mca`-decoded compressed `ChunkDataPacket`,
-//! `SynchronizePlayerPosition`), then gameplay: `PlayerActionC2S`
-//! block break (state 0), `UseItemOnC2S` block place (state 1), each
-//! answered with `AcknowledgeBlockChangeS2C` + `BlockUpdate`, and
-//! `ChatCommandC2S` answered with a `SystemChatMessageS2C`.
+//! `SetDefaultSpawnPositionS2C`, `SetHeldItemS2C`, `GameEventS2C(13)`,
+//! `SetCenterChunk`, `ChunkBatchStartS2C`, real `.mca`-decoded
+//! compressed `ChunkDataPacket`s, `ChunkBatchFinishedS2C`,
+//! `SynchronizePlayerPosition`, `PlayKeepAliveS2C`), then gameplay:
+//! `PlayerActionC2S` block break (state 0), `UseItemOnC2S` block
+//! place (state 1), each answered with `AcknowledgeBlockChangeS2C`
+//! and `BlockUpdate`, and `ChatCommandC2S` answered with a
+//! `SystemChatMessageS2C` (built-in `/tps`, `/mc-hyper`, `/plugins`
+//! plus any `plugin_commands` from loaded plugins). The historical
+//! `start()` / `start_with_world()` entry points keep the legacy
+//! 5-registry burst (`desktop_join = false`) for embedded clients;
+//! the configurable and drop-in paths use the complete sequence an
+//! unmodified desktop client requires to leave "Loading terrain...".
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -33,9 +41,12 @@ use mchyper_proto::packets::{
     StatusRequest, StatusResponse, SynchronizePlayerPosition,
 };
 use mchyper_proto::vanilla_1_21_1::{
-    AcknowledgeBlockChangeS2C, ChatCommandC2S, KnownPack, PROTOCOL_1_21_1, PlayerActionC2S,
-    RegistryDataS2C, SelectKnownPacksC2S, SelectKnownPacksS2C, SystemChatMessageS2C, TagEntry,
-    UpdateTagsS2C, UseItemOnC2S, VanillaPlayLoginS2C, minimal_vanilla_1_21_1_registries,
+    AcknowledgeBlockChangeS2C, ChatCommandC2S, ChunkBatchFinishedS2C, ChunkBatchReceivedC2S,
+    ChunkBatchStartS2C, ConfirmTeleportationC2S, GAME_EVENT_START_WAITING_FOR_LEVEL_CHUNKS,
+    GameEventS2C, KnownPack, PROTOCOL_1_21_1, PlayKeepAliveC2S, PlayKeepAliveS2C, PlayerActionC2S,
+    RegistryDataS2C, SelectKnownPacksC2S, SelectKnownPacksS2C, SetDefaultSpawnPositionS2C,
+    SetHeldItemS2C, SystemChatMessageS2C, TagEntry, UpdateTagsS2C, UseItemOnC2S,
+    VanillaPlayLoginS2C, full_vanilla_1_21_1_registries, minimal_vanilla_1_21_1_registries,
 };
 
 use crate::world_store::WorldStore;
@@ -46,6 +57,10 @@ pub const COMPRESSION_THRESHOLD: i32 = 256;
 pub const BREAK_BLOCK_STATE: i32 = 0;
 /// Block state written by a `UseItemOn` place (stone state id 1).
 pub const PLACE_BLOCK_STATE: i32 = 1;
+/// Keep-alive id issued in the desktop Play join burst.
+pub const PLAY_KEEP_ALIVE_ID: i64 = 0x1211_CAFE_0001;
+/// Y coordinate of the desktop join `SynchronizePlayerPosition`.
+pub const DESKTOP_JOIN_Y: f64 = 82.0;
 
 #[derive(Debug, Default)]
 struct VanillaState {
@@ -54,6 +69,9 @@ struct VanillaState {
     block_changes: u64,
     chat_commands: u64,
     online_players: u64,
+    teleports_confirmed: u64,
+    chunk_batches_acked: u64,
+    keep_alives_acked: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +107,22 @@ pub struct VanillaSessionConfig {
     /// zero `.mca` files, and an existing `.mca` world is opened
     /// read-only without ensuring/generating chunks into it.
     pub read_only_pack: bool,
+    /// Plugin command handlers keyed by command name or alias
+    /// (matching is case-insensitive, a leading `/` is optional);
+    /// the value is the response text sent back in a
+    /// `SystemChatMessageS2C` (drop-in loading stores a
+    /// `"<plugin>: <description>"` response routed from the owning
+    /// plugin). Built-in `/tps`, `/mc-hyper`, and `/plugins` are
+    /// always answered and take precedence over this map.
+    pub plugin_commands: BTreeMap<String, String>,
+    /// When `true` (the default for [`VanillaSessionServer::start_with_config`]
+    /// and the drop-in path), Configuration sends all 11
+    /// `full_vanilla_1_21_1_registries()` and the Play burst uses
+    /// the exact unmodified-desktop-client order ending in
+    /// `PlayKeepAliveS2C`. When `false`, the historical legacy
+    /// 5-registry burst is sent (used by `start()` /
+    /// `start_with_world()` for existing embedded clients).
+    pub desktop_join: bool,
 }
 
 impl Default for VanillaSessionConfig {
@@ -100,6 +134,8 @@ impl Default for VanillaSessionConfig {
             compression_threshold: COMPRESSION_THRESHOLD,
             world_dir: None,
             read_only_pack: false,
+            plugin_commands: BTreeMap::new(),
+            desktop_join: true,
         }
     }
 }
@@ -110,6 +146,9 @@ struct SessionSettings {
     motd: String,
     max_players: i32,
     compression_threshold: i32,
+    desktop_join: bool,
+    /// Normalized (lowercased, leading `/` stripped) plugin commands.
+    plugin_commands: BTreeMap<String, String>,
 }
 
 /// Live Vanilla 1.21.1 session server on an ephemeral loopback port.
@@ -207,7 +246,15 @@ impl VanillaSessionServer {
     /// Binds `127.0.0.1:0`, generates a one-chunk real `.mca` world for
     /// the join chunk burst, and starts accepting connections.
     pub fn start() -> Result<Self, io::Error> {
-        Self::start_with_config_inner(VanillaSessionConfig::default(), 0)
+        // Legacy embedded-client shape (5 registries); desktop
+        // clients use `start_with_config` (desktop_join default).
+        Self::start_with_config_inner(
+            VanillaSessionConfig {
+                desktop_join: false,
+                ..VanillaSessionConfig::default()
+            },
+            0,
+        )
     }
 
     /// Binds `config.bind_addr` with the full configurable session:
@@ -268,7 +315,13 @@ impl VanillaSessionServer {
     /// every loaded (procedural or `.mca`) chunk to joining clients.
     /// The directory is left in place on shutdown.
     pub fn start_with_world(world_dir: &Path) -> Result<Self, io::Error> {
-        Self::start_on("127.0.0.1:0", Some(world_dir))
+        // Legacy embedded-client shape, as in `start()`.
+        Self::start_with_config(VanillaSessionConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            world_dir: Some(world_dir.to_path_buf()),
+            desktop_join: false,
+            ..VanillaSessionConfig::default()
+        })
     }
 
     /// Binds `bind` (e.g. `127.0.0.1:25565`) for the `--serve --vanilla`
@@ -298,6 +351,9 @@ impl VanillaSessionServer {
             block_changes: 0,
             chat_commands: 0,
             online_players: 0,
+            teleports_confirmed: 0,
+            chunk_batches_acked: 0,
+            keep_alives_acked: 0,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_state = Arc::clone(&state);
@@ -306,6 +362,19 @@ impl VanillaSessionServer {
             motd: config.motd.clone(),
             max_players: config.max_players,
             compression_threshold: config.compression_threshold,
+            desktop_join: config.desktop_join,
+            plugin_commands: config
+                .plugin_commands
+                .iter()
+                .map(|(name, response)| {
+                    (
+                        name.trim_start_matches('/')
+                            .trim()
+                            .to_ascii_lowercase(),
+                        response.clone(),
+                    )
+                })
+                .collect(),
         });
         let thread_shutdown = Arc::clone(&shutdown);
         let accept_thread = std::thread::spawn(move || {
@@ -380,6 +449,35 @@ impl VanillaSessionServer {
     /// Number of chat commands answered so far.
     pub fn chat_commands(&self) -> u64 {
         self.state.lock().map_or(0, |state| state.chat_commands)
+    }
+
+    /// `ConfirmTeleportationC2S` packets acknowledged by clients.
+    pub fn teleports_confirmed(&self) -> u64 {
+        self.state
+            .lock()
+            .map_or(0, |state| state.teleports_confirmed)
+    }
+
+    /// `ChunkBatchReceivedC2S` packets acknowledged by clients.
+    pub fn chunk_batches_acked(&self) -> u64 {
+        self.state
+            .lock()
+            .map_or(0, |state| state.chunk_batches_acked)
+    }
+
+    /// `PlayKeepAliveC2S` replies acknowledged by clients.
+    pub fn keep_alives_acked(&self) -> u64 {
+        self.state.lock().map_or(0, |state| state.keep_alives_acked)
+    }
+
+    /// Number of `RegistryDataS2C` packets sent in Configuration
+    /// (11 on the desktop path, 5 on the legacy path).
+    pub fn registry_count(&self) -> usize {
+        if self.config.desktop_join {
+            full_vanilla_1_21_1_registries().len()
+        } else {
+            minimal_vanilla_1_21_1_registries().len()
+        }
     }
 
     /// Stops accepting connections and joins the accept thread.
@@ -565,9 +663,16 @@ fn handle_frame(
             if SelectKnownPacksC2S::decode(&frame.payload).is_err() {
                 return false;
             }
-            // All 5 minimal vanilla registries, then tags, then finish.
-            for registry in minimal_vanilla_1_21_1_registries() {
-                let packet: &RegistryDataS2C = &registry;
+            // Desktop path: all 11 full vanilla registries an
+            // unmodified 1.21.1 client requires; legacy path: the
+            // historical 5 minimal registries. Then tags, then finish.
+            let registries = if settings.desktop_join {
+                full_vanilla_1_21_1_registries()
+            } else {
+                minimal_vanilla_1_21_1_registries()
+            };
+            for registry in &registries {
+                let packet: &RegistryDataS2C = registry;
                 if !send_packet(stream, packet, *threshold) {
                     return false;
                 }
@@ -621,33 +726,96 @@ fn handle_frame(
                 enforces_secure_chat: false,
             };
             let center = chunks.first();
-            send_packet(stream, &login, *threshold)
-                && send_packet(
-                    stream,
-                    &SetCenterChunk {
-                        chunk_x: center.map_or(0, |c| c.chunk_x),
-                        chunk_z: center.map_or(0, |c| c.chunk_z),
-                    },
-                    *threshold,
-                )
-                && chunks
-                    .iter()
-                    .all(|chunk| send_packet(stream, chunk, *threshold))
-                && send_packet(
-                    stream,
-                    &SynchronizePlayerPosition {
-                        x: 0.0,
-                        y: 64.0,
-                        z: 0.0,
-                        yaw: 0.0,
-                        pitch: 0.0,
-                        flags: 0,
-                        teleport_id: 1,
-                    },
-                    *threshold,
-                )
+            if settings.desktop_join {
+                // Exact unmodified 1.21.1 desktop-client join burst:
+                // login, spawn position, held item, waiting-for-chunk
+                // game event, center chunk, batched chunks, sync
+                // position (y=82, teleport 1), keep-alive.
+                let batch_size = i32::try_from(chunks.len()).unwrap_or(i32::MAX);
+                send_packet(stream, &login, *threshold)
+                    && send_packet(
+                        stream,
+                        &SetDefaultSpawnPositionS2C {
+                            location: WireBlockPos::new(0, 80, 0),
+                            angle: 0.0,
+                        },
+                        *threshold,
+                    )
+                    && send_packet(stream, &SetHeldItemS2C { slot: 0 }, *threshold)
+                    && send_packet(
+                        stream,
+                        &GameEventS2C {
+                            event: GAME_EVENT_START_WAITING_FOR_LEVEL_CHUNKS,
+                            value: 0.0,
+                        },
+                        *threshold,
+                    )
+                    && send_packet(
+                        stream,
+                        &SetCenterChunk {
+                            chunk_x: center.map_or(0, |c| c.chunk_x),
+                            chunk_z: center.map_or(0, |c| c.chunk_z),
+                        },
+                        *threshold,
+                    )
+                    && send_packet(stream, &ChunkBatchStartS2C, *threshold)
+                    && chunks
+                        .iter()
+                        .all(|chunk| send_packet(stream, chunk, *threshold))
+                    && send_packet(
+                        stream,
+                        &ChunkBatchFinishedS2C { batch_size },
+                        *threshold,
+                    )
+                    && send_packet(
+                        stream,
+                        &SynchronizePlayerPosition {
+                            x: 0.0,
+                            y: DESKTOP_JOIN_Y,
+                            z: 0.0,
+                            yaw: 0.0,
+                            pitch: 0.0,
+                            flags: 0,
+                            teleport_id: 1,
+                        },
+                        *threshold,
+                    )
+                    && send_packet(
+                        stream,
+                        &PlayKeepAliveS2C {
+                            keep_alive_id: PLAY_KEEP_ALIVE_ID,
+                        },
+                        *threshold,
+                    )
+            } else {
+                send_packet(stream, &login, *threshold)
+                    && send_packet(
+                        stream,
+                        &SetCenterChunk {
+                            chunk_x: center.map_or(0, |c| c.chunk_x),
+                            chunk_z: center.map_or(0, |c| c.chunk_z),
+                        },
+                        *threshold,
+                    )
+                    && chunks
+                        .iter()
+                        .all(|chunk| send_packet(stream, chunk, *threshold))
+                    && send_packet(
+                        stream,
+                        &SynchronizePlayerPosition {
+                            x: 0.0,
+                            y: 64.0,
+                            z: 0.0,
+                            yaw: 0.0,
+                            pitch: 0.0,
+                            flags: 0,
+                            teleport_id: 1,
+                        },
+                        *threshold,
+                    )
+            }
         }
-        Phase::Play => handle_play_frame(stream, state, frame, *threshold),
+        Phase::Play => handle_play_frame(stream, state, settings, frame, *threshold),
     }
 }
 
@@ -701,13 +869,76 @@ fn handle_login_frame(
     }
 }
 
+/// Builds the `SystemChatMessageS2C` reply text for one chat
+/// command: built-ins `/tps`, `/mc-hyper`, `/plugins` first, then
+/// any loaded-plugin handler, then the historical echo fallback.
+fn command_reply(command: &str, settings: &SessionSettings) -> String {
+    let token = command
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    match token.as_str() {
+        "tps" => "[MC Hyper] /tps: TPS 20.0 (pure-Rust zero-JVM)".to_string(),
+        "mc-hyper" => "[MC Hyper] /mc-hyper: pure-Rust zero-JVM Minecraft 1.21.1".to_string(),
+        "plugins" => {
+            if settings.plugin_commands.is_empty() {
+                "[MC Hyper] /plugins: none loaded (built-in: tps, mc-hyper, plugins)".to_string()
+            } else {
+                let mut responses: Vec<String> =
+                    settings.plugin_commands.values().cloned().collect();
+                responses.sort();
+                responses.dedup();
+                format!(
+                    "[MC Hyper] /plugins: {} plugin command(s): {}",
+                    responses.len(),
+                    responses.join(", ")
+                )
+            }
+        }
+        _ => match settings.plugin_commands.get(&token) {
+            Some(response) => format!("{response} (/{token} via MC Hyper plugin bridge)"),
+            None => format!("command received: {command}"),
+        },
+    }
+}
+
 fn handle_play_frame(
     stream: &mut TcpStream,
     state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
     frame: &RawFrame,
     threshold: Option<i32>,
 ) -> bool {
     match frame.packet_id {
+        x if x == ConfirmTeleportationC2S::ID => {
+            if ConfirmTeleportationC2S::decode(&frame.payload).is_err() {
+                return false;
+            }
+            if let Ok(mut guard) = state.lock() {
+                guard.teleports_confirmed += 1;
+            }
+            true
+        }
+        x if x == ChunkBatchReceivedC2S::ID => {
+            if ChunkBatchReceivedC2S::decode(&frame.payload).is_err() {
+                return false;
+            }
+            if let Ok(mut guard) = state.lock() {
+                guard.chunk_batches_acked += 1;
+            }
+            true
+        }
+        x if x == PlayKeepAliveC2S::ID => {
+            if PlayKeepAliveC2S::decode(&frame.payload).is_err() {
+                return false;
+            }
+            if let Ok(mut guard) = state.lock() {
+                guard.keep_alives_acked += 1;
+            }
+            true
+        }
         x if x == PlayerActionC2S::ID => {
             let Ok(action) = PlayerActionC2S::decode(&frame.payload) else {
                 return false;
@@ -771,10 +1002,8 @@ fn handle_play_frame(
             if let Ok(mut guard) = state.lock() {
                 guard.chat_commands += 1;
             }
-            let reply = SystemChatMessageS2C::from_plain_text(
-                &format!("command received: {}", command.command),
-                false,
-            );
+            let reply =
+                SystemChatMessageS2C::from_plain_text(&command_reply(&command.command, settings), false);
             send_packet(stream, &reply, threshold)
         }
         _ => true,

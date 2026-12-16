@@ -26,8 +26,10 @@ use mchyper_proto::packets::{
     StatusRequest, StatusResponse, SynchronizePlayerPosition,
 };
 use mchyper_proto::vanilla_1_21_1::{
-    AcknowledgeBlockChangeS2C, ChatCommandC2S, PlayerActionC2S, RegistryDataS2C,
-    SelectKnownPacksC2S, SelectKnownPacksS2C, SystemChatMessageS2C, UpdateTagsS2C, UseItemOnC2S,
+    AcknowledgeBlockChangeS2C, ChatCommandC2S, ChunkBatchFinishedS2C, ChunkBatchReceivedC2S,
+    ChunkBatchStartS2C, ConfirmTeleportationC2S, GameEventS2C, PlayKeepAliveC2S, PlayKeepAliveS2C,
+    PlayerActionC2S, RegistryDataS2C, SelectKnownPacksC2S, SelectKnownPacksS2C,
+    SetDefaultSpawnPositionS2C, SetHeldItemS2C, SystemChatMessageS2C, UpdateTagsS2C, UseItemOnC2S,
     VanillaPlayLoginS2C,
 };
 use mchyper_server::layouts_1_21_1;
@@ -719,7 +721,7 @@ fn pack_file_snapshot(pack: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8
 fn dropin_vanilla_pack_with_coexistence_yield() {
     let root = temp_pack_root("vanilla-yield");
     let pack = root.join("server");
-    for sub in ["config", "kubejs/server_scripts", "mods"] {
+    for sub in ["config", "kubejs/server_scripts", "mods", "plugins"] {
         std::fs::create_dir_all(pack.join(sub)).expect("create pack dirs");
     }
     std::fs::write(
@@ -752,6 +754,14 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
         ),
     ]);
     std::fs::write(pack.join("mods/synthetic-opt.jar"), &synthetic_jar).expect("write mod jar");
+    // Synthetic Bukkit plugin declaring /hello (alias /hi); the
+    // live drop-in boot must route /hi back from this plugin while
+    // the pack folder stays byte-identical.
+    let hello_jar = stored_zip(&[(
+        "plugin.yml",
+        b"name: HelloPlugin\nversion: 1.0\nmain: example.HelloPlugin\ncommands:\n  hello:\n    description: Hello from the HelloPlugin plugin\n    aliases:\n      - hi\n",
+    )]);
+    std::fs::write(pack.join("plugins/hello-plugin.jar"), &hello_jar).expect("write hello plugin jar");
 
     let before = pack_file_snapshot(&pack);
     assert!(!before.is_empty(), "fixture pack must contain files");
@@ -820,6 +830,19 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
         "startup banner must print coexistence verdict: {}",
         session.banner()
     );
+    assert_eq!(session.loaded_plugins(), 1, "hello-plugin.jar must load via the plugin bridge");
+    assert_eq!(session.plugin_commands().len(), 2, "hello + alias hi must register");
+    assert!(
+        session.plugin_commands().keys().all(|key| key == "hello" || key == "hi"),
+        "plugin command keys: {:?}",
+        session.plugin_commands()
+    );
+    assert!(
+        session.banner().contains("loaded_plugins=1 plugin_commands=2"),
+        "startup banner must report loaded plugins/commands: {}",
+        session.banner()
+    );
+    assert_eq!(session.server().registry_count(), 11, "desktop path sends all 11 registries");
     let addr = session.addr();
     let chunk_count = session.server().chunk_packets().len();
     assert!(chunk_count > 0, "vanilla session must stream chunks");
@@ -866,9 +889,9 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
     let packs = SelectKnownPacksS2C::decode(&payload).expect("decode SelectKnownPacks");
     assert!(!packs.packs.is_empty());
     client.send_compressed(&SelectKnownPacksC2S { packs: packs.packs });
-    for _ in 0..5 {
+    for _ in 0..11 {
         let (id, payload) = client.read_compressed();
-        assert_eq!(id, RegistryDataS2C::ID, "5 RegistryData packets expected");
+        assert_eq!(id, RegistryDataS2C::ID, "all 11 RegistryData packets expected");
         let registry = RegistryDataS2C::decode(&payload).expect("decode RegistryData");
         assert!(!registry.entries.is_empty());
     }
@@ -887,9 +910,26 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
         play_login.max_players, 42,
         "PlayLogin must inherit max-players"
     );
+    // Exact desktop burst: spawn -> held item -> GameEvent(13) ->
+    // center -> chunk batch -> sync(y=82) -> keep-alive.
+    let (id, payload) = client.read_compressed();
+    assert_eq!(id, SetDefaultSpawnPositionS2C::ID);
+    let spawn = SetDefaultSpawnPositionS2C::decode(&payload).expect("decode spawn position");
+    assert_eq!(spawn.location, WireBlockPos::new(0, 80, 0));
+    assert_eq!(spawn.angle, 0.0);
+    let (id, payload) = client.read_compressed();
+    assert_eq!(id, SetHeldItemS2C::ID);
+    assert_eq!(SetHeldItemS2C::decode(&payload).expect("decode held item").slot, 0);
+    let (id, payload) = client.read_compressed();
+    assert_eq!(id, GameEventS2C::ID);
+    let game_event = GameEventS2C::decode(&payload).expect("decode game event");
+    assert_eq!(game_event.event, 13, "waiting-for-level-chunks");
     let (id, payload) = client.read_compressed();
     assert_eq!(id, SetCenterChunk::ID);
     let _center = SetCenterChunk::decode(&payload).expect("decode SetCenterChunk");
+    let (id, payload) = client.read_compressed();
+    assert_eq!(id, ChunkBatchStartS2C::ID);
+    let _batch_start = ChunkBatchStartS2C::decode(&payload).expect("decode chunk batch start");
     for _ in 0..chunk_count {
         let (id, payload) = client.read_compressed();
         assert_eq!(id, ChunkDataPacket::ID, "compressed chunk burst expected");
@@ -900,8 +940,26 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
         );
     }
     let (id, payload) = client.read_compressed();
+    assert_eq!(id, ChunkBatchFinishedS2C::ID);
+    let finished = ChunkBatchFinishedS2C::decode(&payload).expect("decode chunk batch finished");
+    assert_eq!(finished.batch_size, i32::try_from(chunk_count).expect("chunk count fits i32"));
+    let (id, payload) = client.read_compressed();
     assert_eq!(id, SynchronizePlayerPosition::ID);
-    let _sync = SynchronizePlayerPosition::decode(&payload).expect("decode sync position");
+    let sync = SynchronizePlayerPosition::decode(&payload).expect("decode sync position");
+    assert_eq!((sync.x, sync.y, sync.z), (0.0, 82.0, 0.0));
+    assert_eq!(sync.teleport_id, 1);
+    let (id, payload) = client.read_compressed();
+    assert_eq!(id, PlayKeepAliveS2C::ID);
+    let keep_alive = PlayKeepAliveS2C::decode(&payload).expect("decode play keep-alive");
+    assert_eq!(keep_alive.keep_alive_id, 0x1211_CAFE_0001);
+    client.send_compressed(&ConfirmTeleportationC2S { teleport_id: sync.teleport_id });
+    client.send_compressed(&ChunkBatchReceivedC2S { chunks_per_tick: 5.0 });
+    client.send_compressed(&PlayKeepAliveC2S { keep_alive_id: keep_alive.keep_alive_id });
+    wait_until("drop-in desktop confirmations counted", || {
+        session.server().teleports_confirmed() >= 1
+            && session.server().chunk_batches_acked() >= 1
+            && session.server().keep_alives_acked() >= 1
+    });
 
     // Break a block -> ack + BlockUpdate(air), live state mutation.
     let break_pos = WireBlockPos::new(1, 64, 2);
@@ -957,6 +1015,21 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
         "chat reply must echo the command"
     );
     assert_eq!(session.server().chat_commands(), 1);
+
+    // Live plugin command: /hi (alias of /hello) routed from the
+    // loaded HelloPlugin jar over the same TCP connection.
+    client.send_compressed(&ChatCommandC2S {
+        command: "hi".to_owned(),
+    });
+    let (id, payload) = client.read_compressed();
+    assert_eq!(id, SystemChatMessageS2C::ID);
+    let reply = SystemChatMessageS2C::decode(&payload).expect("decode plugin SystemChat");
+    let reply_text = String::from_utf8_lossy(&reply.content_nbt);
+    assert!(
+        reply_text.contains("HelloPlugin") && reply_text.contains("Hello from the HelloPlugin plugin"),
+        "plugin reply must route from HelloPlugin: {reply_text}"
+    );
+    assert_eq!(session.server().chat_commands(), 2);
 
     client.close();
     session.shutdown();
