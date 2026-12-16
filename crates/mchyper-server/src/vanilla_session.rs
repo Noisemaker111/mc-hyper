@@ -157,7 +157,7 @@ struct PeerEntry {
 }
 
 struct VanillaState {
-    blocks: HashMap<WireBlockPos, i32>,
+    blocks_by_dim: BTreeMap<DimensionId, HashMap<WireBlockPos, i32>>,
     next_entity_id: i32,
     block_changes: u64,
     chat_commands: u64,
@@ -174,12 +174,12 @@ struct VanillaState {
     container_clicks: u64,
     containers_closed: u64,
     last_container_total_items: Option<i64>,
-    pending_mutations: Vec<BlockMutation>,
+    pending_mutations_by_dim: BTreeMap<DimensionId, Vec<BlockMutation>>,
     last_flush_receipt: Option<FlushReceipt>,
     total_flushed_chunks: usize,
     total_flushed_blocks: usize,
-    block_entities: BlockEntityStore,
-    dirty_block_entities: BTreeSet<PosKey>,
+    block_entities_by_dim: BTreeMap<DimensionId, BlockEntityStore>,
+    dirty_be_by_dim: BTreeMap<DimensionId, BTreeSet<PosKey>>,
     total_flushed_block_entities: usize,
     item_id_to_wire: HashMap<String, i32>,
     wire_to_item_id: HashMap<i32, String>,
@@ -194,6 +194,10 @@ struct VanillaState {
     legacy_1_12_2_joins: u64,
     fml_handshakes: u64,
     dimension_switches: u64,
+    dim_chunks_streamed: u64,
+    multi_dim_world_dir: Option<PathBuf>,
+    multi_dim_attempted: bool,
+    multi_dim: Option<MultiDimWorld>,
 }
 
 impl VanillaState {
@@ -224,14 +228,18 @@ impl VanillaState {
         });
     }
 
-    fn record_chunk_activity(&mut self, chunk: ChunkPos, cost_us: u64) {
+    fn record_chunk_activity(&mut self, dim: &DimensionId, chunk: ChunkPos, cost_us: u64) {
         let entities = u32::try_from(self.peers.len()).unwrap_or(u32::MAX);
         let block_entities = u32::try_from(
-            self.block_entities
-                .records
-                .keys()
-                .filter(|key| BlockPos::new(key.0, key.1, key.2).chunk() == chunk)
-                .count(),
+            self.block_entities_by_dim
+                .get(dim)
+                .map_or(0, |store| {
+                    store
+                        .records
+                        .keys()
+                        .filter(|key| BlockPos::new(key.0, key.1, key.2).chunk() == chunk)
+                        .count()
+                }),
         )
         .unwrap_or(u32::MAX);
         self.telemetry
@@ -683,9 +691,16 @@ impl VanillaSessionServer {
             lighting_us: 0,
             save_flush_us: 0,
         });
+        let multi_dim_world_dir = config
+            .world_dir
+            .as_deref()
+            .filter(|dir| dir.is_dir())
+            .map(Path::to_path_buf);
+        let mut block_entities_by_dim = BTreeMap::new();
+        block_entities_by_dim.insert(DimensionId::overworld(), block_entities);
         let flush_lock = Arc::new(Mutex::new(()));
         let state = Arc::new(Mutex::new(VanillaState {
-            blocks: HashMap::new(),
+            blocks_by_dim: BTreeMap::new(),
             next_entity_id: 42,
             block_changes: 0,
             chat_commands: 0,
@@ -700,12 +715,12 @@ impl VanillaSessionServer {
             container_clicks: 0,
             containers_closed: 0,
             last_container_total_items: None,
-            pending_mutations: Vec::new(),
+            pending_mutations_by_dim: BTreeMap::new(),
             last_flush_receipt: None,
             total_flushed_chunks: 0,
             total_flushed_blocks: 0,
-            block_entities,
-            dirty_block_entities: BTreeSet::new(),
+            block_entities_by_dim,
+            dirty_be_by_dim: BTreeMap::new(),
             total_flushed_block_entities: 0,
             item_id_to_wire: HashMap::new(),
             wire_to_item_id: HashMap::new(),
@@ -720,6 +735,10 @@ impl VanillaSessionServer {
             legacy_1_12_2_joins: 0,
             fml_handshakes: 0,
             dimension_switches: 0,
+            dim_chunks_streamed: 0,
+            multi_dim_world_dir,
+            multi_dim_attempted: false,
+            multi_dim: None,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
         let ticker_wake = Arc::new((Mutex::new(false), Condvar::new()));
@@ -766,6 +785,7 @@ impl VanillaSessionServer {
                     if let Ok(mut guard) = ticker_state.lock() {
                         guard.record_internal_tick(world_islands_us, native_mods_us, 0, 0, 0);
                         guard.record_chunk_activity(
+                            &DimensionId::overworld(),
                             spawn_chunk,
                             world_islands_us.saturating_add(native_mods_us),
                         );
@@ -877,9 +897,9 @@ impl VanillaSessionServer {
 
     /// Number of block mutations currently buffered for CoW flush.
     pub fn pending_mutations_len(&self) -> usize {
-        self.state
-            .lock()
-            .map_or(0, |state| state.pending_mutations.len())
+        self.state.lock().map_or(0, |state| {
+            state.pending_mutations_by_dim.values().map(Vec::len).sum()
+        })
     }
 
     /// Cumulative chunks patched by CoW flushes in this session.
@@ -954,6 +974,13 @@ impl VanillaSessionServer {
             .map_or(0, |state| state.dimension_switches)
     }
 
+    /// Number of real `.mca` chunks streamed across live `/dim` switches.
+    pub fn dim_chunks_streamed(&self) -> u64 {
+        self.state
+            .lock()
+            .map_or(0, |state| state.dim_chunks_streamed)
+    }
+
     /// The configuration this server was started with.
     pub fn config(&self) -> &VanillaSessionConfig {
         &self.config
@@ -972,14 +999,29 @@ impl VanillaSessionServer {
 
     /// Block state recorded at `pos` by break/place gameplay, if any.
     pub fn block_state(&self, pos: WireBlockPos) -> Option<i32> {
-        self.state.lock().ok()?.blocks.get(&pos).copied()
+        self.block_state_in(&DimensionId::overworld(), pos)
+    }
+
+    /// Block state recorded at `pos` in `dim` by break/place gameplay, if any.
+    pub fn block_state_in(&self, dim: &DimensionId, pos: WireBlockPos) -> Option<i32> {
+        self.state
+            .lock()
+            .ok()?
+            .blocks_by_dim
+            .get(dim)?
+            .get(&pos)
+            .copied()
     }
 
     /// Sets the block state recorded at `pos` (e.g. seeding a chest block
     /// before client interaction).
     pub fn set_block_state(&self, pos: WireBlockPos, block_state_id: i32) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.blocks.insert(pos, block_state_id);
+            guard
+                .blocks_by_dim
+                .entry(DimensionId::overworld())
+                .or_default()
+                .insert(pos, block_state_id);
         }
     }
 
@@ -1058,11 +1100,15 @@ impl VanillaSessionServer {
         self.state.lock().map_or(0, |state| state.keep_alives_acked)
     }
 
-    /// Number of real `.mca` block entities hydrated at startup.
+    /// Number of real `.mca` block entities hydrated across dimensions.
     pub fn hydrated_block_entities(&self) -> usize {
-        self.state
-            .lock()
-            .map_or(0, |state| state.block_entities.len())
+        self.state.lock().map_or(0, |state| {
+            state
+                .block_entities_by_dim
+                .values()
+                .map(BlockEntityStore::len)
+                .sum()
+        })
     }
 
     /// Cumulative block entities persisted via CoW in this session.
@@ -1298,6 +1344,7 @@ impl PeerWriter {
 }
 
 struct ActiveBlockEntityContext {
+    dim: DimensionId,
     pos: BlockPos,
     item_extra_tags: HashMap<String, Vec<(String, NbtTag)>>,
     preserved_out_of_range: Vec<BlockEntityItem>,
@@ -2453,6 +2500,67 @@ fn dimension_type_id_for(dim: &DimensionId) -> i32 {
     }
 }
 
+fn ensure_multi_dim(state: &mut VanillaState) -> Option<&mut MultiDimWorld> {
+    if !state.multi_dim_attempted {
+        state.multi_dim_attempted = true;
+        if let Some(dir) = state.multi_dim_world_dir.as_deref()
+            && dir.is_dir()
+        {
+            state.multi_dim = MultiDimWorld::open(dir).ok();
+        }
+    }
+    state.multi_dim.as_mut()
+}
+
+fn collect_dim_window_columns(
+    state: &mut VanillaState,
+    target_dim: &DimensionId,
+    dest_chunk: ChunkPos,
+) -> Vec<ChunkColumn> {
+    let mut columns = Vec::new();
+    let mut hydrated_records = Vec::new();
+    let window_loaded = {
+        let Some(md) = ensure_multi_dim(state) else {
+            return columns;
+        };
+        if md.dimension(target_dim).is_none() {
+            return columns;
+        }
+        if let Err(err) = md.ensure_chunk_window(target_dim, dest_chunk, 1) {
+            eprintln!("vanilla session /dim chunk window hydration for {target_dim} failed: {err}");
+            return columns;
+        }
+        if let Some(dim_state) = md.dimension(target_dim) {
+            for cz in (dest_chunk.z - 1)..=(dest_chunk.z + 1) {
+                for cx in (dest_chunk.x - 1)..=(dest_chunk.x + 1) {
+                    if let Some(col) = dim_state.chunks.get(&ChunkPos::new(cx, cz)) {
+                        columns.push(col.clone());
+                    }
+                }
+            }
+            hydrated_records.extend(dim_state.block_entities.records.values().cloned());
+        }
+        true
+    };
+    if window_loaded && !hydrated_records.is_empty() {
+        let dirty_keys = state
+            .dirty_be_by_dim
+            .entry(target_dim.clone())
+            .or_default();
+        let store = state
+            .block_entities_by_dim
+            .entry(target_dim.clone())
+            .or_default();
+        for record in hydrated_records {
+            let key = pos_key(record.pos);
+            if !dirty_keys.contains(&key) && !store.records.contains_key(&key) {
+                store.insert(record);
+            }
+        }
+    }
+    columns
+}
+
 fn handle_dim_command(
     state: &Arc<Mutex<VanillaState>>,
     settings: &SessionSettings,
@@ -2504,10 +2612,13 @@ fn handle_dim_command(
     ];
 
     conn.current_dimension = target_dim.clone();
+    conn.active_container = None;
+    conn.active_be = None;
     conn.next_teleport_id = conn.next_teleport_id.saturating_add(1);
     let teleport_id = conn.next_teleport_id;
     let target_name = target_dim.as_canonical();
 
+    let mut window_columns = Vec::new();
     if let Ok(mut guard) = state.lock() {
         guard.dimension_switches += 1;
         if let Some(entity_id) = conn.entity_id
@@ -2518,7 +2629,18 @@ fn handle_dim_command(
                 save.dimension = target_name.clone();
             }
         }
+        window_columns = collect_dim_window_columns(&mut guard, &target_dim, dest_chunk);
+        if !window_columns.is_empty() {
+            guard.dim_chunks_streamed = guard
+                .dim_chunks_streamed
+                .saturating_add(u64::try_from(window_columns.len()).unwrap_or(u64::MAX));
+        }
     }
+    let dim_chunk_packets = if window_columns.is_empty() {
+        Vec::new()
+    } else {
+        packets_from_columns(&window_columns, dest_chunk)
+    };
 
     let respawn = RespawnS2C {
         dimension_type: dimension_type_id_for(&target_dim),
@@ -2553,10 +2675,25 @@ fn handle_dim_command(
         false,
     );
 
-    conn.writer.send(&respawn)
-        && conn.writer.send(&center)
-        && conn.writer.send(&sync_pos)
-        && conn.writer.send(&confirm)
+    if !(conn.writer.send(&respawn) && conn.writer.send(&center)) {
+        return false;
+    }
+    if !dim_chunk_packets.is_empty() {
+        if !conn.writer.send(&ChunkBatchStartS2C) {
+            return false;
+        }
+        for pkt in &dim_chunk_packets {
+            if !conn.writer.send(pkt) {
+                return false;
+            }
+        }
+        if !conn.writer.send(&ChunkBatchFinishedS2C {
+            batch_size: i32::try_from(dim_chunk_packets.len()).unwrap_or(i32::MAX),
+        }) {
+            return false;
+        }
+    }
+    conn.writer.send(&sync_pos) && conn.writer.send(&confirm)
 }
 
 /// Builds the `SystemChatMessageS2C` reply text for one chat
@@ -2814,9 +2951,15 @@ fn sync_window_to_block_entity(
         });
     }
     updated_items.extend(ctx.preserved_out_of_range.iter().cloned());
-    if let Some(record) = state.block_entities.get_mut(ctx.pos) {
+    if let Some(store) = state.block_entities_by_dim.get_mut(&ctx.dim)
+        && let Some(record) = store.get_mut(ctx.pos)
+    {
         record.items = updated_items;
-        state.dirty_block_entities.insert(pos_key(ctx.pos));
+        state
+            .dirty_be_by_dim
+            .entry(ctx.dim.clone())
+            .or_default()
+            .insert(pos_key(ctx.pos));
     }
 }
 
@@ -2881,6 +3024,7 @@ fn open_hydrated_block_entity_window(
     let total = window.total_items();
     conn.active_container = Some(window);
     conn.active_be = Some(ActiveBlockEntityContext {
+        dim: conn.current_dimension.clone(),
         pos: record.pos,
         item_extra_tags,
         preserved_out_of_range,
@@ -3091,10 +3235,16 @@ fn handle_play_frame(
             // Status 2 = finish destroy (block break -> air, state 0).
             // Other statuses are acknowledged without a block change.
             let ok = if action.status == 2 {
-                apply_block_change(state, action.location, BREAK_BLOCK_STATE);
+                apply_block_change(
+                    state,
+                    &conn.current_dimension,
+                    action.location,
+                    BREAK_BLOCK_STATE,
+                );
                 if settings.save_world {
                     record_block_mutation(
                         state,
+                        &conn.current_dimension,
                         BlockMutation::plain(
                             BlockPos::new(action.location.x, action.location.y, action.location.z),
                             "minecraft:air",
@@ -3120,7 +3270,7 @@ fn handle_play_frame(
                 .max(1);
             let chunk = BlockPos::new(action.location.x, action.location.y, action.location.z).chunk();
             if let Ok(mut guard) = state.lock() {
-                guard.record_chunk_activity(chunk, cost_us);
+                guard.record_chunk_activity(&conn.current_dimension, chunk, cost_us);
                 guard.record_internal_tick(cost_us, 0, 0, 0, 0);
             }
             ok
@@ -3137,8 +3287,14 @@ fn handle_play_frame(
                 .ok()
                 .map(|guard| {
                     (
-                        guard.blocks.get(&place.location).copied(),
-                        guard.block_entities.get(be_pos).cloned(),
+                        guard
+                            .blocks_by_dim
+                            .get(&conn.current_dimension)
+                            .and_then(|blocks| blocks.get(&place.location).copied()),
+                        guard
+                            .block_entities_by_dim
+                            .get(&conn.current_dimension)
+                            .and_then(|store| store.get(be_pos).cloned()),
                     )
                 })
                 .unwrap_or((None, None));
@@ -3150,10 +3306,16 @@ fn handle_play_frame(
                 }) && open_chest_window(state, conn)
             } else {
                 // Block place at the clicked location (stone, state 1).
-                apply_block_change(state, place.location, PLACE_BLOCK_STATE);
+                apply_block_change(
+                    state,
+                    &conn.current_dimension,
+                    place.location,
+                    PLACE_BLOCK_STATE,
+                );
                 if settings.save_world {
                     record_block_mutation(
                         state,
+                        &conn.current_dimension,
                         BlockMutation::plain(be_pos, "minecraft:stone"),
                     );
                 }
@@ -3171,7 +3333,7 @@ fn handle_play_frame(
                 .unwrap_or(u64::MAX)
                 .max(1);
             if let Ok(mut guard) = state.lock() {
-                guard.record_chunk_activity(chunk, cost_us);
+                guard.record_chunk_activity(&conn.current_dimension, chunk, cost_us);
                 guard.record_internal_tick(cost_us, 0, 0, 0, 0);
             }
             ok
@@ -3251,7 +3413,7 @@ fn handle_play_frame(
                 guard.last_container_total_items = Some(total);
                 if let Some(ctx) = conn.active_be.as_ref() {
                     sync_window_to_block_entity(&mut guard, window, ctx);
-                    guard.record_chunk_activity(ctx.pos.chunk(), cost_us);
+                    guard.record_chunk_activity(&ctx.dim, ctx.pos.chunk(), cost_us);
                 }
                 guard.record_internal_tick(cost_us, 0, 0, 0, 0);
             }
@@ -3287,7 +3449,7 @@ fn handle_play_frame(
                 if let Ok(mut guard) = state.lock() {
                     guard.containers_closed += 1;
                     if let Some(chunk) = closed_be_chunk {
-                        guard.record_chunk_activity(chunk, cost_us);
+                        guard.record_chunk_activity(&conn.current_dimension, chunk, cost_us);
                     }
                     guard.record_internal_tick(cost_us, 0, 0, 0, 0);
                 }
@@ -3351,16 +3513,41 @@ fn handle_play_frame(
     }
 }
 
-fn apply_block_change(state: &Arc<Mutex<VanillaState>>, pos: WireBlockPos, block_state: i32) {
+fn apply_block_change(
+    state: &Arc<Mutex<VanillaState>>,
+    dim: &DimensionId,
+    pos: WireBlockPos,
+    block_state: i32,
+) {
     if let Ok(mut guard) = state.lock() {
-        guard.blocks.insert(pos, block_state);
+        guard
+            .blocks_by_dim
+            .entry(dim.clone())
+            .or_default()
+            .insert(pos, block_state);
         guard.block_changes += 1;
     }
 }
 
-fn record_block_mutation(state: &Arc<Mutex<VanillaState>>, mutation: BlockMutation) {
+fn record_block_mutation(
+    state: &Arc<Mutex<VanillaState>>,
+    dim: &DimensionId,
+    mutation: BlockMutation,
+) {
     if let Ok(mut guard) = state.lock() {
-        guard.pending_mutations.push(mutation);
+        if let Some(md) = guard.multi_dim.as_mut()
+            && let Some(dim_state) = md.dimension_mut(dim)
+            && let Some(col) = dim_state.chunks.get_mut(&mutation.pos.chunk())
+        {
+            let local_x = u8::try_from(mutation.pos.x.rem_euclid(16)).unwrap_or_default();
+            let local_z = u8::try_from(mutation.pos.z.rem_euclid(16)).unwrap_or_default();
+            col.set_block_at(local_x, mutation.pos.y, local_z, &mutation.new_block_name);
+        }
+        guard
+            .pending_mutations_by_dim
+            .entry(dim.clone())
+            .or_default()
+            .push(mutation);
     }
 }
 
@@ -3376,16 +3563,30 @@ fn has_coordinator_region_layout(world_dir: &Path) -> bool {
 
 fn restore_pending_saves(
     state: &Arc<Mutex<VanillaState>>,
-    pending_mutations: Vec<BlockMutation>,
-    dirty_keys: BTreeSet<PosKey>,
+    restored_batches: Vec<DimensionSaveBatch>,
+    dirty_keys_by_dim: BTreeMap<DimensionId, BTreeSet<PosKey>>,
 ) {
     if let Ok(mut guard) = state.lock() {
-        if !pending_mutations.is_empty() {
-            let newer = std::mem::take(&mut guard.pending_mutations);
-            guard.pending_mutations = pending_mutations;
-            guard.pending_mutations.extend(newer);
+        for batch in restored_batches {
+            if !batch.block_mutations.is_empty() {
+                let entry = guard
+                    .pending_mutations_by_dim
+                    .entry(batch.dimension)
+                    .or_default();
+                let newer = std::mem::take(entry);
+                *entry = batch.block_mutations;
+                entry.extend(newer);
+            }
         }
-        guard.dirty_block_entities.extend(dirty_keys);
+        for (dim, keys) in dirty_keys_by_dim {
+            if !keys.is_empty() {
+                guard
+                    .dirty_be_by_dim
+                    .entry(dim)
+                    .or_default()
+                    .extend(keys);
+            }
+        }
     }
 }
 
@@ -3423,16 +3624,36 @@ fn flush_pending_world_saves(
         .lock()
         .map_err(|_| "world flush lock poisoned".to_owned())?;
 
-    let (pending_mutations, dirty_keys, be_updates, players) = {
+    let (dimensions, dirty_keys_by_dim, players) = {
         let mut guard = state
             .lock()
             .map_err(|_| "session state lock poisoned".to_owned())?;
-        let pending_mutations = std::mem::take(&mut guard.pending_mutations);
-        let dirty_keys = std::mem::take(&mut guard.dirty_block_entities);
-        let mut be_updates = Vec::with_capacity(dirty_keys.len());
-        for key in &dirty_keys {
-            if let Some(record) = guard.block_entities.records.get(key) {
-                be_updates.push(record.clone());
+        let mut pending_by_dim = std::mem::take(&mut guard.pending_mutations_by_dim);
+        let dirty_keys_by_dim = std::mem::take(&mut guard.dirty_be_by_dim);
+        let all_dims: BTreeSet<DimensionId> = pending_by_dim
+            .keys()
+            .chain(dirty_keys_by_dim.keys())
+            .cloned()
+            .collect();
+        let mut dimensions = Vec::new();
+        for dim in all_dims {
+            let block_mutations = pending_by_dim.remove(&dim).unwrap_or_default();
+            let mut be_updates = Vec::new();
+            if let Some(keys) = dirty_keys_by_dim.get(&dim)
+                && let Some(store) = guard.block_entities_by_dim.get(&dim)
+            {
+                for key in keys {
+                    if let Some(record) = store.records.get(key) {
+                        be_updates.push(record.clone());
+                    }
+                }
+            }
+            if !block_mutations.is_empty() || !be_updates.is_empty() {
+                dimensions.push(DimensionSaveBatch {
+                    dimension: dim,
+                    block_mutations,
+                    block_entity_updates: be_updates,
+                });
             }
         }
         let players = if own_world {
@@ -3460,24 +3681,17 @@ fn flush_pending_world_saves(
                 })
                 .collect()
         };
-        (pending_mutations, dirty_keys, be_updates, players)
+        (dimensions, dirty_keys_by_dim, players)
     };
 
-    if pending_mutations.is_empty() && be_updates.is_empty() && players.is_empty() {
+    if dimensions.is_empty() && players.is_empty() {
         return Ok(WorldSaveReport::default());
     }
 
-    if has_coordinator_region_layout(world_dir)
-        || (pending_mutations.is_empty() && be_updates.is_empty())
-    {
-        let mut dimensions = Vec::new();
-        if !pending_mutations.is_empty() || !be_updates.is_empty() {
-            dimensions.push(DimensionSaveBatch {
-                dimension: DimensionId::overworld(),
-                block_mutations: pending_mutations,
-                block_entity_updates: be_updates,
-            });
-        }
+    let has_non_overworld = dimensions
+        .iter()
+        .any(|batch| batch.dimension != DimensionId::overworld());
+    if has_coordinator_region_layout(world_dir) || dimensions.is_empty() || has_non_overworld {
         let req = WorldSaveRequest {
             world_dir: world_dir.to_path_buf(),
             dimensions,
@@ -3492,18 +3706,20 @@ fn flush_pending_world_saves(
                 Ok(report)
             }
             Err(err) => {
-                let restored_mutations = req
-                    .dimensions
-                    .into_iter()
-                    .next()
-                    .map_or_else(Vec::new, |batch| batch.block_mutations);
-                restore_pending_saves(state, restored_mutations, dirty_keys);
+                restore_pending_saves(state, req.dimensions, dirty_keys_by_dim);
                 Err(err.to_string())
             }
         };
     }
 
     let mut report = WorldSaveReport::default();
+    let overworld_batch = dimensions.into_iter().next();
+    let pending_mutations = overworld_batch
+        .as_ref()
+        .map_or_else(Vec::new, |batch| batch.block_mutations.clone());
+    let be_updates = overworld_batch
+        .as_ref()
+        .map_or_else(Vec::new, |batch| batch.block_entity_updates.clone());
     if !pending_mutations.is_empty() {
         match flush_mutations_cow(region_dir, &pending_mutations) {
             Ok(receipt) => {
@@ -3513,7 +3729,11 @@ fn flush_pending_world_saves(
                 report.blocks_mutated += receipt.blocks_mutated;
             }
             Err(err) => {
-                restore_pending_saves(state, pending_mutations, dirty_keys);
+                restore_pending_saves(
+                    state,
+                    overworld_batch.into_iter().collect(),
+                    dirty_keys_by_dim,
+                );
                 return Err(err.to_string());
             }
         }
@@ -3527,7 +3747,7 @@ fn flush_pending_world_saves(
                 report.block_entities_updated += receipt.block_entities_updated;
             }
             Err(err) => {
-                restore_pending_saves(state, Vec::new(), dirty_keys);
+                restore_pending_saves(state, Vec::new(), dirty_keys_by_dim);
                 return Err(err.to_string());
             }
         }
