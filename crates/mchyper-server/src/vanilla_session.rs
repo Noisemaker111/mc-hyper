@@ -58,6 +58,12 @@ use mchyper_proto::interaction_1_21_1::{
     BlockEntityDataS2C, ContainerSetContentS2C, InteractEntityC2S, PlayerCommandC2S,
     SetCreativeModeSlotC2S, SwingArmC2S, WireSlot,
 };
+use mchyper_proto::legacy_1_12_2::{
+    ChatMessage112C2S, ChatMessage112S2C, FML_HANDSHAKE_MARKER, ForgeModInfoEntry, Handshake112,
+    JoinGame112S2C, KeepAlive112C2S, KeepAlive112S2C, LoginStart112C2S, LoginSuccess112S2C,
+    PROTOCOL_1_12_2, PlayerPosLook112S2C, RespawnS2C, SetCompression112S2C, SpawnPosition112S2C,
+    build_1_12_2_status_json,
+};
 use mchyper_proto::modded_sync::{
     ClickContainerC2S, CloseContainerC2S, ModdedRegistrySnapshot, ModdedRegistrySyncPayload,
     RegistryIdEntry, SyncLoader, UpdateRecipesS2C, WireRecipe,
@@ -89,6 +95,7 @@ use mchyper_world::chunk_save::{
 use mchyper_world::dimension::DimensionId;
 use mchyper_world::islands::{IslandId, IslandRegion, ParallelIslandWorld};
 use mchyper_world::level_dat::{LevelDat, load_spawn_chunk_window};
+use mchyper_world::multi_dim_loader::MultiDimWorld;
 use mchyper_world::nbt::{NbtCompound, NbtRoot, NbtTag, encode_nbt};
 use mchyper_world::playerdata::PlayerSave;
 use mchyper_world::save_coordinator::{
@@ -184,6 +191,9 @@ struct VanillaState {
     telemetry: TickTelemetry,
     next_telemetry_tick: u64,
     live_ticks_executed: u64,
+    legacy_1_12_2_joins: u64,
+    fml_handshakes: u64,
+    dimension_switches: u64,
 }
 
 impl VanillaState {
@@ -233,10 +243,13 @@ impl VanillaState {
 enum Phase {
     Handshaking,
     Status,
+    Status112,
     Login,
+    Login112,
     AwaitKnownPacks,
     AwaitFinishAck,
     Play,
+    Play112,
 }
 
 /// Configuration for [`VanillaSessionServer::start_with_config`].
@@ -704,6 +717,9 @@ impl VanillaSessionServer {
             telemetry,
             next_telemetry_tick: 1,
             live_ticks_executed: 0,
+            legacy_1_12_2_joins: 0,
+            fml_handshakes: 0,
+            dimension_switches: 0,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
         let ticker_wake = Arc::new((Mutex::new(false), Condvar::new()));
@@ -917,6 +933,25 @@ impl VanillaSessionServer {
     /// `VanillaSessionConfig::live_tick_interval_ms` is enabled (`0` otherwise).
     pub fn live_ticks_executed(&self) -> u64 {
         self.live_ticks_executed.load(Ordering::SeqCst)
+    }
+
+    /// Number of legacy Minecraft 1.12.2 (protocol 340) clients that completed login into Play.
+    pub fn legacy_1_12_2_joins(&self) -> u64 {
+        self.state
+            .lock()
+            .map_or(0, |state| state.legacy_1_12_2_joins)
+    }
+
+    /// Number of 1.12.2 Forge FML handshakes (`\0FML\0`) observed.
+    pub fn fml_handshakes(&self) -> u64 {
+        self.state.lock().map_or(0, |state| state.fml_handshakes)
+    }
+
+    /// Number of live `/dim` portal dimension switches completed.
+    pub fn dimension_switches(&self) -> u64 {
+        self.state
+            .lock()
+            .map_or(0, |state| state.dimension_switches)
     }
 
     /// The configuration this server was started with.
@@ -1275,6 +1310,8 @@ struct ConnState {
     player_uuid: [u8; 16],
     username: String,
     entity_id: Option<i32>,
+    current_dimension: DimensionId,
+    next_teleport_id: i32,
     negotiated_channels: Vec<String>,
     registry_sync_sent: bool,
     active_container: Option<ContainerWindow>,
@@ -1291,6 +1328,8 @@ impl ConnState {
             player_uuid: [0u8; 16],
             username: "Player".to_owned(),
             entity_id: None,
+            current_dimension: DimensionId::overworld(),
+            next_teleport_id: 1,
             negotiated_channels: Vec::new(),
             registry_sync_sent: false,
             active_container: None,
@@ -1687,7 +1726,7 @@ fn handle_disconnect(
     settings: &SessionSettings,
     conn: &ConnState,
 ) {
-    if conn.phase != Phase::Play {
+    if !matches!(conn.phase, Phase::Play | Phase::Play112) {
         return;
     }
     let (mut removed_peer, remaining_writers) = {
@@ -1735,9 +1774,22 @@ fn handle_frame(
             if frame.packet_id != Handshake::ID {
                 return false;
             }
-            let Ok(handshake) = Handshake::decode(&frame.payload) else {
+            let Ok(handshake) = Handshake112::decode(&frame.payload) else {
                 return false;
             };
+            if handshake.protocol_version == PROTOCOL_1_12_2 {
+                if handshake.server_address.contains(FML_HANDSHAKE_MARKER)
+                    && let Ok(mut guard) = state.lock()
+                {
+                    guard.fml_handshakes += 1;
+                }
+                match handshake.next_state {
+                    1 => conn.phase = Phase::Status112,
+                    2 => conn.phase = Phase::Login112,
+                    _ => return false,
+                }
+                return true;
+            }
             if handshake.protocol_version != PROTOCOL_1_21_1 {
                 return false;
             }
@@ -1748,6 +1800,9 @@ fn handle_frame(
             }
             true
         }
+        Phase::Status112 => handle_legacy_1_12_2_status(state, settings, frame, conn),
+        Phase::Login112 => handle_legacy_1_12_2_login(state, settings, frame, conn),
+        Phase::Play112 => handle_legacy_1_12_2_play(state, settings, frame, conn),
         Phase::Status => match frame.packet_id {
             x if x == StatusRequest::ID => {
                 if StatusRequest::decode(&frame.payload).is_err() {
@@ -2153,6 +2208,355 @@ fn handle_login_frame(
     } else {
         false
     }
+}
+
+fn offline_player_uuid(username: &str) -> [u8; 16] {
+    let mut uuid = [0u8; 16];
+    let (chunks, _) = uuid.as_chunks_mut::<4>();
+    for (idx, chunk) in chunks.iter_mut().enumerate() {
+        let word = fnv1a_32(&format!("OfflinePlayer:{idx}:{username}")).to_be_bytes();
+        chunk.copy_from_slice(&word);
+    }
+    uuid[6] = (uuid[6] & 0x0F) | 0x30;
+    uuid[8] = (uuid[8] & 0x3F) | 0x80;
+    uuid
+}
+
+fn collect_non_minecraft_namespace(id: &str, out: &mut BTreeSet<String>) {
+    if let Some((ns, _)) = id.split_once(':') {
+        let ns = ns.trim();
+        if !ns.is_empty() && ns != "minecraft" {
+            out.insert(ns.to_owned());
+        }
+    }
+}
+
+fn forge_modinfo_entries(content_registry: Option<&PackContentRegistry>) -> Vec<ForgeModInfoEntry> {
+    let mut namespaces = BTreeSet::new();
+    if let Some(reg) = content_registry {
+        for id in &reg.blocks {
+            collect_non_minecraft_namespace(id, &mut namespaces);
+        }
+        for id in &reg.items {
+            collect_non_minecraft_namespace(id, &mut namespaces);
+        }
+        for id in &reg.dimensions {
+            collect_non_minecraft_namespace(id, &mut namespaces);
+        }
+        for recipe in &reg.recipes {
+            collect_non_minecraft_namespace(&recipe.id, &mut namespaces);
+            collect_non_minecraft_namespace(&recipe.result_item, &mut namespaces);
+        }
+        for key in reg.tags.keys() {
+            let id = key.split_once('/').map_or(key.as_str(), |(_, id)| id);
+            collect_non_minecraft_namespace(id, &mut namespaces);
+        }
+    }
+    if namespaces.is_empty() {
+        vec![ForgeModInfoEntry {
+            modid: "mchyper".to_owned(),
+            version: "0.1.0".to_owned(),
+        }]
+    } else {
+        namespaces
+            .into_iter()
+            .map(|modid| ForgeModInfoEntry {
+                modid,
+                version: "1.0.0".to_owned(),
+            })
+            .collect()
+    }
+}
+
+fn handle_legacy_1_12_2_status(
+    state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+    frame: &RawFrame,
+    conn: &ConnState,
+) -> bool {
+    match frame.packet_id {
+        x if x == StatusRequest::ID => {
+            if StatusRequest::decode(&frame.payload).is_err() {
+                return false;
+            }
+            let online = i32::try_from(state.lock().map_or(0, |guard| guard.online_players))
+                .unwrap_or(i32::MAX);
+            let mods = forge_modinfo_entries(settings.content_registry.as_deref());
+            let json = build_1_12_2_status_json(&settings.motd, settings.max_players, online, &mods);
+            conn.writer.send(&StatusResponse { json })
+        }
+        x if x == PingRequest::ID => {
+            let Ok(ping) = PingRequest::decode(&frame.payload) else {
+                return false;
+            };
+            conn.writer.send(&PongResponse {
+                payload: ping.payload,
+            })
+        }
+        _ => false,
+    }
+}
+
+fn handle_legacy_1_12_2_login(
+    state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+    frame: &RawFrame,
+    conn: &mut ConnState,
+) -> bool {
+    if frame.packet_id != LoginStart112C2S::ID {
+        return false;
+    }
+    let Ok(start) = LoginStart112C2S::decode(&frame.payload) else {
+        return false;
+    };
+    conn.username = start.username;
+    conn.player_uuid = offline_player_uuid(&conn.username);
+
+    if settings.compression_threshold >= 0 {
+        if !conn.writer.send(&SetCompression112S2C {
+            threshold: settings.compression_threshold,
+        }) {
+            return false;
+        }
+        conn.threshold = Some(settings.compression_threshold);
+        conn.writer.threshold = conn.threshold;
+    }
+
+    if !conn.writer.send(&LoginSuccess112S2C {
+        uuid_dashed: format_uuid_dashed(&conn.player_uuid),
+        username: conn.username.clone(),
+    }) {
+        return false;
+    }
+
+    let entity_id = {
+        let Ok(mut guard) = state.lock() else {
+            return false;
+        };
+        let id = guard.next_entity_id;
+        guard.next_entity_id += 1;
+        guard.online_players += 1;
+        guard.legacy_1_12_2_joins += 1;
+        id
+    };
+    conn.phase = Phase::Play112;
+    conn.entity_id = Some(entity_id);
+
+    let join = JoinGame112S2C {
+        entity_id,
+        gamemode: 0,
+        dimension: 0,
+        difficulty: 1,
+        max_players: u8::try_from(settings.max_players.clamp(0, 255)).unwrap_or(20),
+        level_type: "default".to_owned(),
+        reduced_debug_info: false,
+    };
+    let spawn = SpawnPosition112S2C {
+        location: WireBlockPos::new(
+            settings.spawn_pos.0,
+            settings.spawn_pos.1,
+            settings.spawn_pos.2,
+        ),
+    };
+    let pos_look = PlayerPosLook112S2C {
+        x: f64::from(settings.spawn_pos.0) + 0.5,
+        y: f64::from(settings.spawn_pos.1.saturating_add(2)),
+        z: f64::from(settings.spawn_pos.2) + 0.5,
+        yaw: 0.0,
+        pitch: 0.0,
+        flags: 0,
+        teleport_id: 1,
+    };
+    let keep_alive = KeepAlive112S2C {
+        id: PLAY_KEEP_ALIVE_ID,
+    };
+
+    conn.writer.send(&join)
+        && conn.writer.send(&spawn)
+        && conn.writer.send(&pos_look)
+        && conn.writer.send(&keep_alive)
+}
+
+fn handle_legacy_1_12_2_play(
+    state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+    frame: &RawFrame,
+    conn: &ConnState,
+) -> bool {
+    match frame.packet_id {
+        x if x == KeepAlive112C2S::ID => {
+            if KeepAlive112C2S::decode(&frame.payload).is_err() {
+                return false;
+            }
+            if let Ok(mut guard) = state.lock() {
+                guard.keep_alives_acked += 1;
+            }
+            true
+        }
+        x if x == ChatMessage112C2S::ID => {
+            let Ok(chat) = ChatMessage112C2S::decode(&frame.payload) else {
+                return false;
+            };
+            let trimmed = chat.message.trim();
+            if trimmed.starts_with('/') {
+                if let Ok(mut guard) = state.lock() {
+                    guard.chat_commands += 1;
+                }
+                let reply_text = command_reply(trimmed, state, settings);
+                let json_data = format!("{{\"text\":\"{}\"}}", json_escape(&reply_text));
+                conn.writer.send(&ChatMessage112S2C {
+                    json_data,
+                    position: 1,
+                })
+            } else {
+                let text = format!("<{}> {}", conn.username, chat.message);
+                let json_data = format!("{{\"text\":\"{}\"}}", json_escape(&text));
+                conn.writer.send(&ChatMessage112S2C {
+                    json_data,
+                    position: 0,
+                })
+            }
+        }
+        _ => true,
+    }
+}
+
+fn parse_target_dimension(raw: &str) -> Option<DimensionId> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "overworld" | "minecraft:overworld" => Some(DimensionId::overworld()),
+        "nether" | "the_nether" | "minecraft:the_nether" => Some(DimensionId::the_nether()),
+        "end" | "the_end" | "minecraft:the_end" => Some(DimensionId::the_end()),
+        _ => {
+            if is_valid_namespaced(trimmed) {
+                DimensionId::parse(trimmed)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn dimension_type_id_for(dim: &DimensionId) -> i32 {
+    if dim.namespace == "minecraft" {
+        match dim.path.as_str() {
+            "overworld" => 0,
+            "the_nether" => 1,
+            "the_end" => 2,
+            _ => 0,
+        }
+    } else {
+        0
+    }
+}
+
+fn handle_dim_command(
+    state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+    conn: &mut ConnState,
+    command: &str,
+) -> bool {
+    let target_arg = command.split_whitespace().nth(1).unwrap_or("");
+    let Some(target_dim) = parse_target_dimension(target_arg) else {
+        let usage = SystemChatMessageS2C::from_plain_text(
+            "MC Hyper /dim: usage /dim <overworld|nether|end|namespace:path>",
+            false,
+        );
+        return conn.writer.send(&usage);
+    };
+
+    let current_dim = conn.current_dimension.clone();
+    let default_pos = [
+        f64::from(settings.spawn_pos.0),
+        f64::from(settings.spawn_pos.1),
+        f64::from(settings.spawn_pos.2),
+    ];
+    let (current_pos_f64, rot) = state.lock().ok().map_or((default_pos, [0.0_f32, 0.0_f32]), |guard| {
+        conn.entity_id
+            .and_then(|id| guard.peers.get(&id))
+            .map_or((default_pos, [0.0, 0.0]), |peer| (peer.pos, peer.rotation))
+    });
+
+    let floor_coord = |v: f64| -> i32 {
+        if v.is_finite() {
+            #[allow(clippy::cast_possible_truncation)]
+            let coord = v.floor() as i32;
+            coord
+        } else {
+            0
+        }
+    };
+    let current_block_pos = BlockPos::new(
+        floor_coord(current_pos_f64[0]),
+        floor_coord(current_pos_f64[1]),
+        floor_coord(current_pos_f64[2]),
+    );
+    let dest_pos =
+        MultiDimWorld::portal_coord_transform(&current_dim, &target_dim, current_block_pos);
+    let dest_chunk = dest_pos.chunk();
+    let dest_f64 = [
+        f64::from(dest_pos.x),
+        f64::from(dest_pos.y),
+        f64::from(dest_pos.z),
+    ];
+
+    conn.current_dimension = target_dim.clone();
+    conn.next_teleport_id = conn.next_teleport_id.saturating_add(1);
+    let teleport_id = conn.next_teleport_id;
+    let target_name = target_dim.as_canonical();
+
+    if let Ok(mut guard) = state.lock() {
+        guard.dimension_switches += 1;
+        if let Some(entity_id) = conn.entity_id
+            && let Some(peer) = guard.peers.get_mut(&entity_id)
+        {
+            peer.pos = dest_f64;
+            if let Some(save) = peer.player_save.as_mut() {
+                save.dimension = target_name.clone();
+            }
+        }
+    }
+
+    let respawn = RespawnS2C {
+        dimension_type: dimension_type_id_for(&target_dim),
+        dimension_name: target_name.clone(),
+        hashed_seed: 0x05EE_D767,
+        gamemode: 0,
+        previous_gamemode: -1,
+        is_debug: false,
+        is_flat: false,
+        death_location: None,
+        portal_cooldown: 0,
+        data_kept: RespawnS2C::KEEP_ATTRIBUTES | RespawnS2C::KEEP_METADATA,
+    };
+    let center = SetCenterChunk {
+        chunk_x: dest_chunk.x,
+        chunk_z: dest_chunk.z,
+    };
+    let sync_pos = SynchronizePlayerPosition {
+        x: dest_f64[0],
+        y: dest_f64[1],
+        z: dest_f64[2],
+        yaw: rot[0],
+        pitch: rot[1],
+        flags: 0,
+        teleport_id,
+    };
+    let confirm = SystemChatMessageS2C::from_plain_text(
+        &format!(
+            "MC Hyper /dim: switched to {} at ({}, {}, {})",
+            target_name, dest_pos.x, dest_pos.y, dest_pos.z
+        ),
+        false,
+    );
+
+    conn.writer.send(&respawn)
+        && conn.writer.send(&center)
+        && conn.writer.send(&sync_pos)
+        && conn.writer.send(&confirm)
 }
 
 /// Builds the `SystemChatMessageS2C` reply text for one chat
@@ -2788,6 +3192,9 @@ fn handle_play_frame(
                 .to_ascii_lowercase();
             if token == "chest" {
                 return open_chest_window(state, conn);
+            }
+            if token == "dim" {
+                return handle_dim_command(state, settings, conn, &command.command);
             }
             if token == "save-all" {
                 let text = if settings.save_world {
