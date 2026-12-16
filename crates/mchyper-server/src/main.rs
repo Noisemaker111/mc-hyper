@@ -11,6 +11,7 @@ use mchyper_server::chaos_bench::{
     ChaosConfig, format_showcase, run_chaos_comparison, run_scaling_sweep,
 };
 use mchyper_server::mod_runtime::ModRuntime;
+use mchyper_server::pack_runner::{format_dropin_report, inspect_pack_dir, start_dropin_server};
 use mchyper_server::server::{HyperServer, ServerConfig, serve};
 use mchyper_server::vanilla_session::VanillaSessionServer;
 use mchyper_server::world_store::WorldStore;
@@ -25,6 +26,8 @@ const SERVE_USAGE: &str = concat!(
     "       --generate-world <dir> [--seed <u64>] [--radius <r>]\n",
     "       --bench-4base [--bases 4] [--ticks 100]\n",
     "       --serve --vanilla --bind <addr> [--world <dir>] [--max-ticks <n>]\n",
+    "       --doctor <pack-dir> [--map <map.jsonl>]\n",
+    "       --serve --pack <pack-dir> [--bind <addr>] [--vanilla] [--max-ticks <n>]\n",
     "       --bench-scale [--ticks 100]"
 );
 
@@ -74,19 +77,25 @@ fn run_serve(args: &[String]) -> ExitCode {
     let mut config = ServerConfig::default();
     let mut vanilla = false;
     let mut max_ticks: Option<u64> = None;
+    let mut pack_dir: Option<PathBuf> = None;
+    let mut bind_override: Option<String> = None;
     let mut index = 0usize;
     while index < args.len() {
         let flag = args[index].as_str();
         index += 1;
         match flag {
             "--bind" | "--world" | "--motd" | "--max-ticks" | "--max-players"
-            | "--view-distance" | "--mods" | "--map" => {
+            | "--view-distance" | "--mods" | "--map" | "--pack" => {
                 let Some(value) = args.get(index) else {
                     return usage_error(&format!("missing value for {flag}"));
                 };
                 index += 1;
                 match flag {
-                    "--bind" => config.bind_addr.clone_from(value),
+                    "--bind" => {
+                        config.bind_addr.clone_from(value);
+                        bind_override = Some(value.clone());
+                    }
+                    "--pack" => pack_dir = Some(PathBuf::from(value)),
                     "--world" => config.world_dir = Some(PathBuf::from(value)),
                     "--motd" => config.motd.clone_from(value),
                     "--max-ticks" => match value.parse::<u64>() {
@@ -115,6 +124,11 @@ fn run_serve(args: &[String]) -> ExitCode {
             "--vanilla" => vanilla = true,
             _ => return usage_error(&format!("unknown flag: {flag}")),
         }
+    }
+    // Drop-in mode: boot directly on an existing server folder,
+    // inheriting its server.properties; pack files are never saved over.
+    if let Some(pack_dir) = pack_dir {
+        return run_serve_pack(&pack_dir, bind_override.as_deref(), vanilla, max_ticks);
     }
     // A fresh empty `--world` dir gets playable procedural terrain
     // before the server opens it, so first boot streams real chunks.
@@ -158,6 +172,85 @@ fn run_serve_vanilla(config: &ServerConfig, max_ticks: Option<u64>) -> ExitCode 
                 "mchyper-server listening on {} (pure Rust, zero JVM, vanilla 1.21.1) chunks={}",
                 server.addr(),
                 server.chunk_packets().len()
+            );
+            let mut ticks: u64 = 0;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                ticks += 1;
+                if let Some(limit) = max_ticks
+                    && ticks >= limit
+                {
+                    break;
+                }
+            }
+            server.shutdown();
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("mchyper-server failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--doctor <pack-dir> [--map <map.jsonl>]`: read-only drop-in
+/// readiness inspection of an existing server folder.
+fn run_doctor(args: &[String]) -> ExitCode {
+    let mut dir: Option<PathBuf> = None;
+    let mut map_path: Option<PathBuf> = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        index += 1;
+        match flag {
+            "--doctor" => {}
+            "--map" => {
+                let Some(value) = args.get(index) else {
+                    return usage_error(&format!("missing value for {flag}"));
+                };
+                index += 1;
+                map_path = Some(PathBuf::from(value));
+            }
+            value if !value.starts_with('-') => {
+                if dir.is_some() {
+                    return usage_error(&format!("unexpected argument: {value}"));
+                }
+                dir = Some(PathBuf::from(value));
+            }
+            _ => return usage_error(&format!("unknown flag: {flag}")),
+        }
+    }
+    let Some(dir) = dir else {
+        return usage_error("--doctor <pack-dir> is required");
+    };
+    match inspect_pack_dir(&dir, map_path.as_deref()) {
+        Ok(report) => {
+            println!("{}", format_dropin_report(&report));
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("mchyper-server failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--serve --pack <pack-dir> [--bind <addr>] [--vanilla]`: live
+/// drop-in server on an existing folder. Unlike plain `--serve`, pack
+/// mode never saves the world back into the existing folder.
+fn run_serve_pack(
+    pack_dir: &std::path::Path,
+    bind_override: Option<&str>,
+    vanilla: bool,
+    max_ticks: Option<u64>,
+) -> ExitCode {
+    match start_dropin_server(pack_dir, bind_override, vanilla) {
+        Ok((report, server)) => {
+            println!("{}", format_dropin_report(&report));
+            println!(
+                "mchyper-server listening on {} (pure Rust, zero JVM, drop-in pack{mano})",
+                server.addr(),
+                mano = if vanilla { ", vanilla session" } else { "" },
             );
             let mut ticks: u64 = 0;
             loop {
@@ -519,6 +612,7 @@ fn main() -> ExitCode {
             println!("{USAGE}\n{SERVE_USAGE}");
             ExitCode::SUCCESS
         }
+        [first, ..] if first == "--doctor" => run_doctor(&args[1..]),
         [first, ..] if first == "--serve" => run_serve(&args[1..]),
         [first, ..] if first == "--trace-ticks" => run_trace(&args),
         [first, ..] if first == "--bench-mod" => run_bench_mod(&args),

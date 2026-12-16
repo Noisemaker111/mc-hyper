@@ -11,6 +11,7 @@
 pub mod chaos_bench;
 pub mod layouts_1_21_1;
 pub mod mod_runtime;
+pub mod pack_runner;
 pub mod server;
 pub mod tick_engine;
 pub mod vanilla_session;
@@ -22,6 +23,9 @@ pub use chaos_bench::{
 pub use mod_runtime::{
     CompiledModMethod, ModBenchResult, ModLoadSummary, ModMethodTickStat, ModRuntime,
     ModRuntimeError, WorldStoreBridge,
+};
+pub use pack_runner::{
+    DropInProperties, DropInReport, format_dropin_report, inspect_pack_dir, start_dropin_server,
 };
 pub use server::{HyperServer, PlayerSnapshot, ServerConfig, ServerError, ServerSnapshot};
 pub use tick_engine::{
