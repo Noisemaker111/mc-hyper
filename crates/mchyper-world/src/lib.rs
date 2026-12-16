@@ -4,6 +4,7 @@
 
 pub mod audit;
 pub mod chunk;
+pub mod chunk_save;
 pub mod dimension;
 pub mod islands;
 pub mod level_dat;
