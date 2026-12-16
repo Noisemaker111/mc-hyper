@@ -23,7 +23,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mchyper_core::ChunkPos;
 use mchyper_proto::codec::{
     BlockPos as WireBlockPos, DEFAULT_MAX_PACKET_BYTES, RawFrame, encode_compressed_frame,
     encode_frame, read_compressed_frame_from, read_frame_from,
@@ -67,6 +66,52 @@ enum Phase {
     Play,
 }
 
+/// Configuration for [`VanillaSessionServer::start_with_config`].
+/// Defaults reproduce the historical hardcoded session exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VanillaSessionConfig {
+    /// Listen address, e.g. `127.0.0.1:0` or `0.0.0.0:25565`.
+    pub bind_addr: String,
+    /// Server-list MOTD text (JSON-escaped into the status reply).
+    pub motd: String,
+    /// Player cap reported by status ping and PlayLogin.
+    pub max_players: i32,
+    /// Login compression threshold (256 default; negative disables —
+    /// no `SetCompression` is sent and framing stays plain).
+    pub compression_threshold: i32,
+    /// World folder to stream from; `None` generates a fresh
+    /// procedural temp world.
+    pub world_dir: Option<PathBuf>,
+    /// When `true`, never write anything inside `world_dir` (or its
+    /// pack): `server.properties`, `config/`, `kubejs/`,
+    /// `playerdata/`, and `level.dat` are never touched, spawn chunks
+    /// are generated only in a temp world when the pack world holds
+    /// zero `.mca` files, and an existing `.mca` world is opened
+    /// read-only without ensuring/generating chunks into it.
+    pub read_only_pack: bool,
+}
+
+impl Default for VanillaSessionConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: "127.0.0.1:0".to_string(),
+            motd: "MC Hyper pure-Rust zero-JVM 1.21.1".to_string(),
+            max_players: 20,
+            compression_threshold: COMPRESSION_THRESHOLD,
+            world_dir: None,
+            read_only_pack: false,
+        }
+    }
+}
+
+/// Settings threaded into every connection handler.
+#[derive(Debug, Clone)]
+struct SessionSettings {
+    motd: String,
+    max_players: i32,
+    compression_threshold: i32,
+}
+
 /// Live Vanilla 1.21.1 session server on an ephemeral loopback port.
 pub struct VanillaSessionServer {
     addr: SocketAddr,
@@ -77,13 +122,75 @@ pub struct VanillaSessionServer {
     world_dir: PathBuf,
     own_world: bool,
     stopped: bool,
+    config: VanillaSessionConfig,
+}
+
+/// JSON-escapes a string for embedding in status JSON.
+fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Server-list status JSON for protocol 767 (`online` is live).
-fn status_json(online: u64) -> String {
+fn status_json(online: u64, motd: &str, max_players: i32) -> String {
     format!(
-        "{{\"version\":{{\"name\":\"1.21.1\",\"protocol\":767}},\"players\":{{\"max\":20,\"online\":{online}}},\"description\":{{\"text\":\"MC Hyper pure-Rust zero-JVM 1.21.1\"}}}}"
+        "{{\"version\":{{\"name\":\"1.21.1\",\"protocol\":767}},\"players\":{{\"max\":{max_players},\"online\":{online}}},\"description\":{{\"text\":\"{}\"}}}}",
+        json_escape(motd)
     )
+}
+
+/// Whether `dir` (or its `region/` subfolder) holds any `.mca` file.
+fn dir_has_mca(dir: &Path) -> bool {
+    [dir.to_path_buf(), dir.join("region")]
+        .iter()
+        .any(|candidate| {
+            std::fs::read_dir(candidate).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    entry
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("mca"))
+                })
+            })
+        })
+}
+
+fn packets_from_store(store: &WorldStore) -> Vec<ChunkDataPacket> {
+    let mut packets = Vec::new();
+    for pos in store.loaded_chunk_positions() {
+        if let Some(packet) = store.encode_chunk_packet(pos) {
+            packets.push(packet);
+        }
+    }
+    // Center chunk first so SetCenterChunk matches the first burst.
+    packets.sort_by_key(|p| (p.chunk_x.abs() + p.chunk_z.abs(), p.chunk_x, p.chunk_z));
+    packets
+}
+
+/// Generates a procedural spawn neighborhood into a fresh temp world
+/// and returns its directory plus streamable chunk packets.
+fn temp_world_packets(spawn_radius: i32) -> Result<(PathBuf, Vec<ChunkDataPacket>), io::Error> {
+    let dir = temp_world_dir();
+    let mut store = WorldStore::open(&dir).map_err(|e| io::Error::other(e.to_string()))?;
+    store
+        .ensure_spawn_chunks(0x05EE_D767, spawn_radius)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let packets = packets_from_store(&store);
+    if packets.is_empty() {
+        return Err(io::Error::other("world produced no streamable chunks"));
+    }
+    Ok((dir, packets))
 }
 
 fn temp_world_dir() -> PathBuf {
@@ -100,13 +207,59 @@ impl VanillaSessionServer {
     /// Binds `127.0.0.1:0`, generates a one-chunk real `.mca` world for
     /// the join chunk burst, and starts accepting connections.
     pub fn start() -> Result<Self, io::Error> {
-        let world_dir = temp_world_dir();
-        let store = WorldStore::generate_and_save(&world_dir, 0x05EE_D767, 0)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        let chunk_packet = store
-            .encode_chunk_packet(ChunkPos::new(0, 0))
-            .ok_or_else(|| io::Error::other("generated chunk did not encode"))?;
-        Self::bind_with_chunks("127.0.0.1:0", world_dir, true, vec![chunk_packet])
+        Self::start_with_config_inner(VanillaSessionConfig::default(), 0)
+    }
+
+    /// Binds `config.bind_addr` with the full configurable session:
+    /// status MOTD/player cap, login compression threshold (negative
+    /// disables compression), and the configured world. With
+    /// `read_only_pack`, a chunk-less pack world is streamed from a
+    /// procedural temp world instead of being written into.
+    pub fn start_with_config(config: VanillaSessionConfig) -> Result<Self, io::Error> {
+        Self::start_with_config_inner(config, 2)
+    }
+
+    fn start_with_config_inner(
+        config: VanillaSessionConfig,
+        spawn_radius: i32,
+    ) -> Result<Self, io::Error> {
+        let (dir, own_world, packets) = if config.read_only_pack {
+            match config.world_dir.as_deref().filter(|dir| dir_has_mca(dir)) {
+                Some(pack_world) => {
+                    // Read-only open: existing .mca chunks only, no
+                    // ensure/generate writes into the pack folder.
+                    let store = WorldStore::open(pack_world)
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    let packets = packets_from_store(&store);
+                    if packets.is_empty() {
+                        let (dir, packets) = temp_world_packets(spawn_radius)?;
+                        (dir, true, packets)
+                    } else {
+                        (pack_world.to_path_buf(), false, packets)
+                    }
+                }
+                None => {
+                    let (dir, packets) = temp_world_packets(spawn_radius)?;
+                    (dir, true, packets)
+                }
+            }
+        } else if let Some(world_dir) = config.world_dir.as_deref() {
+            let mut store =
+                WorldStore::open(world_dir).map_err(|e| io::Error::other(e.to_string()))?;
+            store
+                .ensure_spawn_chunks(0x05EE_D767, spawn_radius)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let packets = packets_from_store(&store);
+            if packets.is_empty() {
+                return Err(io::Error::other("world produced no streamable chunks"));
+            }
+            (world_dir.to_path_buf(), false, packets)
+        } else {
+            let (dir, packets) = temp_world_packets(spawn_radius)?;
+            (dir, true, packets)
+        };
+        let bind = config.bind_addr.clone();
+        Self::bind_with_chunks(&bind, config, dir, own_world, packets)
     }
 
     /// Binds `127.0.0.1:0` backed by the real world at `world_dir`:
@@ -123,30 +276,16 @@ impl VanillaSessionServer {
     /// ensured as in [`VanillaSessionServer::start_with_world`]; without
     /// one, a fresh procedural temp world is generated.
     pub fn start_on(bind: &str, world_dir: Option<&Path>) -> Result<Self, io::Error> {
-        let (dir, own_world) = match world_dir {
-            Some(dir) => (dir.to_path_buf(), false),
-            None => (temp_world_dir(), true),
-        };
-        let mut store = WorldStore::open(&dir).map_err(|e| io::Error::other(e.to_string()))?;
-        store
-            .ensure_spawn_chunks(0x05EE_D767, 2)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        let mut packets = Vec::new();
-        for pos in store.loaded_chunk_positions() {
-            if let Some(packet) = store.encode_chunk_packet(pos) {
-                packets.push(packet);
-            }
-        }
-        if packets.is_empty() {
-            return Err(io::Error::other("world produced no streamable chunks"));
-        }
-        // Center chunk first so SetCenterChunk matches the first burst.
-        packets.sort_by_key(|p| (p.chunk_x.abs() + p.chunk_z.abs(), p.chunk_x, p.chunk_z));
-        Self::bind_with_chunks(bind, dir, own_world, packets)
+        Self::start_with_config(VanillaSessionConfig {
+            bind_addr: bind.to_string(),
+            world_dir: world_dir.map(Path::to_path_buf),
+            ..VanillaSessionConfig::default()
+        })
     }
 
     fn bind_with_chunks(
         bind: &str,
+        config: VanillaSessionConfig,
         world_dir: PathBuf,
         own_world: bool,
         chunk_packets: Vec<ChunkDataPacket>,
@@ -163,6 +302,11 @@ impl VanillaSessionServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_state = Arc::clone(&state);
         let thread_chunks = Arc::new(chunk_packets.clone());
+        let thread_settings = Arc::new(SessionSettings {
+            motd: config.motd.clone(),
+            max_players: config.max_players,
+            compression_threshold: config.compression_threshold,
+        });
         let thread_shutdown = Arc::clone(&shutdown);
         let accept_thread = std::thread::spawn(move || {
             while !thread_shutdown.load(Ordering::SeqCst) {
@@ -174,7 +318,10 @@ impl VanillaSessionServer {
                 }
                 let conn_state = Arc::clone(&thread_state);
                 let conn_chunks = Arc::clone(&thread_chunks);
-                std::thread::spawn(move || handle_connection(stream, conn_state, conn_chunks));
+                let conn_settings = Arc::clone(&thread_settings);
+                std::thread::spawn(move || {
+                    handle_connection(stream, conn_state, conn_chunks, conn_settings)
+                });
             }
         });
         Ok(Self {
@@ -186,6 +333,7 @@ impl VanillaSessionServer {
             world_dir,
             own_world,
             stopped: false,
+            config,
         })
     }
 
@@ -207,6 +355,11 @@ impl VanillaSessionServer {
     /// The world directory backing this server.
     pub fn world_dir(&self) -> &Path {
         &self.world_dir
+    }
+
+    /// The configuration this server was started with.
+    pub fn config(&self) -> &VanillaSessionConfig {
+        &self.config
     }
 
     /// Players currently in Play (reported by status ping `online`).
@@ -307,12 +460,13 @@ fn handle_connection(
     mut stream: TcpStream,
     state: Arc<Mutex<VanillaState>>,
     chunks: Arc<Vec<ChunkDataPacket>>,
+    settings: Arc<SessionSettings>,
 ) {
     if stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .is_err()
         || stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
+            .set_write_timeout(Some(Duration::from_secs(15)))
             .is_err()
         || stream.set_nodelay(true).is_err()
     {
@@ -330,6 +484,7 @@ fn handle_connection(
             &mut stream,
             &state,
             &chunks,
+            &settings,
             &frame,
             &mut phase,
             &mut threshold,
@@ -351,6 +506,7 @@ fn handle_frame(
     stream: &mut TcpStream,
     state: &Arc<Mutex<VanillaState>>,
     chunks: &[ChunkDataPacket],
+    settings: &SessionSettings,
     frame: &RawFrame,
     phase: &mut Phase,
     threshold: &mut Option<i32>,
@@ -382,7 +538,7 @@ fn handle_frame(
                 send_packet(
                     stream,
                     &StatusResponse {
-                        json: status_json(online),
+                        json: status_json(online, &settings.motd, settings.max_players),
                     },
                     None,
                 )
@@ -401,7 +557,7 @@ fn handle_frame(
             }
             _ => false,
         },
-        Phase::Login => handle_login_frame(stream, frame, phase, threshold),
+        Phase::Login => handle_login_frame(stream, settings, frame, phase, threshold),
         Phase::AwaitKnownPacks => {
             if frame.packet_id != SelectKnownPacksC2S::ID {
                 return false;
@@ -447,7 +603,7 @@ fn handle_frame(
                 entity_id,
                 is_hardcore: false,
                 dimension_names: vec!["minecraft:overworld".to_owned()],
-                max_players: 20,
+                max_players: settings.max_players,
                 view_distance: 10,
                 simulation_distance: 10,
                 reduced_debug_info: false,
@@ -497,6 +653,7 @@ fn handle_frame(
 
 fn handle_login_frame(
     stream: &mut TcpStream,
+    settings: &SessionSettings,
     frame: &RawFrame,
     phase: &mut Phase,
     threshold: &mut Option<i32>,
@@ -505,16 +662,20 @@ fn handle_login_frame(
         let Ok(start) = LoginStart::decode(&frame.payload) else {
             return false;
         };
-        if !send_packet(
-            stream,
-            &SetCompression {
-                threshold: COMPRESSION_THRESHOLD,
-            },
-            None,
-        ) {
-            return false;
+        // Negative configured threshold disables compression: no
+        // SetCompression packet and plain framing throughout.
+        if settings.compression_threshold >= 0 {
+            if !send_packet(
+                stream,
+                &SetCompression {
+                    threshold: settings.compression_threshold,
+                },
+                None,
+            ) {
+                return false;
+            }
+            *threshold = Some(settings.compression_threshold);
         }
-        *threshold = Some(COMPRESSION_THRESHOLD);
         send_packet(
             stream,
             &LoginSuccess {
