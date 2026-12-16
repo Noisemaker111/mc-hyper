@@ -6,6 +6,7 @@
 
 pub mod bundle;
 pub mod coexist;
+pub mod content_registry;
 pub mod events;
 pub mod f2345;
 pub mod f6_to_f12;
