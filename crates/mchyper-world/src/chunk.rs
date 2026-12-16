@@ -1,13 +1,15 @@
 //! Flat SoA chunk sections/columns decoded from Anvil NBT, and their
 //! 1.21.1 wire serialization.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use mchyper_core::ChunkPos;
 
 use crate::nbt::{NbtCompound, NbtRoot, NbtTag};
 use crate::palette::{
-    PaletteError, encode_paletted_blocks_wire, unpack_section_indices, write_var_int,
+    PaletteError, encode_paletted_blocks_wire, unpack_section_indices,
+    unpack_section_indices_stretched, write_var_int,
 };
 use crate::{SECTION_VOLUME, WorldError, pack_local};
 
@@ -45,6 +47,115 @@ impl From<PaletteError> for ChunkDecodeError {
     fn from(err: PaletteError) -> Self {
         Self::Palette(err)
     }
+}
+
+/// Which Anvil storage era a chunk root belongs to (1.7.10-26.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChunkStorageEra {
+    /// 1.7.10-1.12.2: `Level.Sections[]` with `Blocks`/`Data`/`Add`.
+    PreFlattening1_7_12,
+    /// 1.13-1.15.2: `Level.Sections[]` with `Palette` + `BlockStates`,
+    /// stretched (spanning) bit packing, `DataVersion < 2529`.
+    FlattenedStretched1_13_15,
+    /// 1.16-1.17.1: `Level.Sections[]` with `Palette` + `BlockStates`,
+    /// padded (non-spanning) bit packing, `DataVersion >= 2529`.
+    FlattenedPadded1_16_17,
+    /// 1.18-26.3: root `sections[].block_states.{palette,data}`.
+    Modern1_18Plus,
+}
+
+impl ChunkStorageEra {
+    /// Stable short name for reports/logs.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::PreFlattening1_7_12 => "pre_flattening_1_7_12",
+            Self::FlattenedStretched1_13_15 => "flattened_stretched_1_13_15",
+            Self::FlattenedPadded1_16_17 => "flattened_padded_1_16_17",
+            Self::Modern1_18Plus => "modern_1_18_plus",
+        }
+    }
+}
+
+impl fmt::Display for ChunkStorageEra {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The `DataVersion` threshold where 1.16 switched paletted containers
+/// from stretched to padded (non-spanning) packing.
+pub const PADDED_DATA_VERSION: i32 = 2529;
+
+/// Detects which Anvil storage era `root` belongs to, by inspecting the
+/// section list structure first and the `DataVersion` second.
+pub fn detect_chunk_era(root: &NbtRoot) -> Result<ChunkStorageEra, ChunkDecodeError> {
+    let level = level_compound(root);
+    let data_version = root_data_version(root, level).unwrap_or(0);
+    if let Some(sections) = sections_list(root, level) {
+        for item in &sections.items {
+            let NbtTag::Compound(section) = item else {
+                continue;
+            };
+            if section.get("Blocks").is_some() {
+                return Ok(ChunkStorageEra::PreFlattening1_7_12);
+            }
+            if section.get("Palette").is_some() || section.get("BlockStates").is_some() {
+                return Ok(flattened_era(data_version));
+            }
+            if section.get("block_states").is_some() {
+                return Ok(ChunkStorageEra::Modern1_18Plus);
+            }
+        }
+    }
+    // No recognizable section payload: fall back to structure/version.
+    if root.get("sections").is_some() {
+        return Ok(ChunkStorageEra::Modern1_18Plus);
+    }
+    if level.is_some() {
+        return Ok(match data_version {
+            version if version >= PADDED_DATA_VERSION => {
+                ChunkStorageEra::FlattenedPadded1_16_17
+            }
+            version if version >= 1451 => ChunkStorageEra::FlattenedStretched1_13_15,
+            _ => ChunkStorageEra::PreFlattening1_7_12,
+        });
+    }
+    Ok(ChunkStorageEra::Modern1_18Plus)
+}
+
+fn flattened_era(data_version: i32) -> ChunkStorageEra {
+    if data_version > 0 && data_version < PADDED_DATA_VERSION {
+        ChunkStorageEra::FlattenedStretched1_13_15
+    } else {
+        ChunkStorageEra::FlattenedPadded1_16_17
+    }
+}
+
+fn level_compound(root: &NbtRoot) -> Option<&NbtCompound> {
+    match root.get("Level") {
+        Some(NbtTag::Compound(level)) => Some(level),
+        _ => None,
+    }
+}
+
+fn root_data_version(root: &NbtRoot, level: Option<&NbtCompound>) -> Option<i32> {
+    optional_int(&root.value, "DataVersion")
+        .or_else(|| level.and_then(|level| optional_int(level, "DataVersion")))
+}
+
+fn sections_list<'a>(
+    root: &'a NbtRoot,
+    level: Option<&'a NbtCompound>,
+) -> Option<&'a crate::nbt::NbtList> {
+    for holder in [Some(&root.value), level] {
+        let Some(holder) = holder else { continue };
+        for field in ["sections", "Sections"] {
+            if let Some(NbtTag::List(list)) = holder.get(field) {
+                return Some(list);
+            }
+        }
+    }
+    None
 }
 
 /// One block-state palette entry: a canonical block name plus sorted
@@ -169,6 +280,146 @@ impl ChunkSection {
         write_var_int(&mut out, 0);
         out
     }
+
+    /// Encodes this section in pre-flattening (1.7.10-1.12.2) form:
+    /// a compound with `Y`, `Blocks` (4096 low bytes), `Data` (2048
+    /// metadata nibbles) and `Add` (2048 high block-ID nibbles), in the
+    /// same `pack_local` order the legacy decoder reads. Canonical
+    /// vanilla IDs come from the reverse legacy name table; anything
+    /// else must use the `legacy:id_<id>_meta_<meta>` form the decoder
+    /// assigns to unknown/modded IDs (such entries round-trip exactly;
+    /// unknown plain names are written as air `0`).
+    pub fn to_legacy_pre_flattening_nbt(&self) -> NbtTag {
+        let mut blocks = vec![0i8; SECTION_VOLUME];
+        let mut data = vec![0i8; SECTION_VOLUME / 2];
+        let mut add = vec![0i8; SECTION_VOLUME / 2];
+        for (position, &palette_index) in self.blocks.iter().enumerate() {
+            let entry = self.palette.get(usize::from(palette_index));
+            let (id, meta) = entry.map_or((0, 0), legacy_id_meta_of);
+            blocks[position] = (id & 0xFF) as i8;
+            set_nibble(&mut data, position, u16::from(meta));
+            set_nibble(&mut add, position, (id >> 8) & 0x0F);
+        }
+        let mut section = NbtCompound::new();
+        section.insert("Y", NbtTag::Byte(self.section_y));
+        section.insert("Blocks", NbtTag::ByteArray(blocks));
+        section.insert("Data", NbtTag::ByteArray(data));
+        section.insert("Add", NbtTag::ByteArray(add));
+        NbtTag::Compound(section)
+    }
+}
+
+fn set_nibble(bytes: &mut [i8], position: usize, nibble: u16) {
+    let value = (nibble & 0x0F) as i8;
+    if position.is_multiple_of(2) {
+        bytes[position / 2] |= value;
+    } else {
+        bytes[position / 2] |= value << 4;
+    }
+}
+
+fn get_nibble(bytes: &[i8], position: usize) -> u16 {
+    let byte = bytes[position / 2] as u8;
+    if position.is_multiple_of(2) {
+        u16::from(byte & 0x0F)
+    } else {
+        u16::from((byte >> 4) & 0x0F)
+    }
+}
+
+/// Canonical vanilla name for a pre-flattening numeric block ID, or
+/// `None` for IDs outside the common vanilla table.
+pub fn legacy_block_name(id: u16) -> Option<&'static str> {
+    Some(match id {
+        0 => "minecraft:air",
+        1 => "minecraft:stone",
+        2 => "minecraft:grass_block",
+        3 => "minecraft:dirt",
+        4 => "minecraft:cobblestone",
+        5 => "minecraft:oak_planks",
+        7 => "minecraft:bedrock",
+        8 | 9 => "minecraft:water",
+        10 | 11 => "minecraft:lava",
+        12 => "minecraft:sand",
+        13 => "minecraft:gravel",
+        14 => "minecraft:gold_ore",
+        15 => "minecraft:iron_ore",
+        16 => "minecraft:coal_ore",
+        17 => "minecraft:oak_log",
+        18 => "minecraft:oak_leaves",
+        20 => "minecraft:glass",
+        49 => "minecraft:obsidian",
+        54 => "minecraft:chest",
+        56 => "minecraft:diamond_ore",
+        58 => "minecraft:crafting_table",
+        61 | 62 => "minecraft:furnace",
+        73 | 74 => "minecraft:redstone_ore",
+        79 => "minecraft:ice",
+        87 => "minecraft:netherrack",
+        89 => "minecraft:glowstone",
+        121 => "minecraft:end_stone",
+        _ => return None,
+    })
+}
+
+fn legacy_palette_entry(id: u16, meta: u8) -> PaletteEntry {
+    match legacy_block_name(id) {
+        Some(name) if meta == 0 => PaletteEntry::plain(name),
+        Some(name) => PaletteEntry {
+            name: name.to_string(),
+            properties: vec![("meta".to_string(), meta.to_string())],
+        },
+        None => PaletteEntry::plain(&format!("legacy:id_{id}_meta_{meta}")),
+    }
+}
+
+/// Reverse of [`legacy_palette_entry`]: the numeric `(id, meta)` a
+/// palette entry encodes to in pre-flattening form. Alias IDs share a
+/// name, so the first-listed ID is the canonical encoding.
+fn legacy_id_meta_of(entry: &PaletteEntry) -> (u16, u8) {
+    let meta_prop = entry
+        .properties
+        .iter()
+        .find(|(key, _)| key == "meta")
+        .and_then(|(_, value)| value.parse::<u8>().ok());
+    if let Some(rest) = entry.name.strip_prefix("legacy:id_")
+        && let Some((id, meta)) = rest.split_once("_meta_")
+    {
+        let parsed_id = id.parse::<u16>().unwrap_or_default();
+        let parsed_meta = meta.parse::<u8>().ok().or(meta_prop).unwrap_or_default();
+        return (parsed_id, parsed_meta);
+    }
+    let id = match entry.name.as_str() {
+        "minecraft:air" => 0,
+        "minecraft:stone" => 1,
+        "minecraft:grass_block" => 2,
+        "minecraft:dirt" => 3,
+        "minecraft:cobblestone" => 4,
+        "minecraft:oak_planks" => 5,
+        "minecraft:bedrock" => 7,
+        "minecraft:water" => 8,
+        "minecraft:lava" => 10,
+        "minecraft:sand" => 12,
+        "minecraft:gravel" => 13,
+        "minecraft:gold_ore" => 14,
+        "minecraft:iron_ore" => 15,
+        "minecraft:coal_ore" => 16,
+        "minecraft:oak_log" => 17,
+        "minecraft:oak_leaves" => 18,
+        "minecraft:glass" => 20,
+        "minecraft:obsidian" => 49,
+        "minecraft:chest" => 54,
+        "minecraft:diamond_ore" => 56,
+        "minecraft:crafting_table" => 58,
+        "minecraft:furnace" => 61,
+        "minecraft:redstone_ore" => 73,
+        "minecraft:ice" => 79,
+        "minecraft:netherrack" => 87,
+        "minecraft:glowstone" => 89,
+        "minecraft:end_stone" => 121,
+        _ => 0,
+    };
+    (id, meta_prop.unwrap_or_default())
 }
 
 fn count_non_air(palette: &[PaletteEntry], blocks: &[u16; SECTION_VOLUME]) -> u16 {
@@ -193,22 +444,30 @@ pub struct ChunkColumn {
 }
 
 impl ChunkColumn {
-    /// Decodes a real 1.18-1.21.1 Anvil chunk root (modern root fields,
-    /// with a legacy `Level` compound fallback). Sections without
-    /// `block_states` are skipped.
+    /// Decodes an Anvil chunk root from any era (1.7.10-26.3): modern
+    /// root `sections`, `Level.Sections` (legacy `Blocks`/`Data`/`Add`
+    /// or flattened `Palette`+`BlockStates`), with section contents
+    /// dispatching the exact payload decoder. Modern sections without
+    /// `block_states` are skipped; `Level` sections without block data
+    /// become single-entry air sections.
     pub fn from_nbt(root: &NbtRoot) -> Result<Self, ChunkDecodeError> {
+        Ok(Self::from_nbt_with_era(root)?.0)
+    }
+
+    /// Like [`ChunkColumn::from_nbt`], also returning the detected
+    /// storage era. `from_nbt` keeps its original signature for
+    /// existing callers.
+    pub fn from_nbt_with_era(
+        root: &NbtRoot,
+    ) -> Result<(Self, ChunkStorageEra), ChunkDecodeError> {
+        let era = detect_chunk_era(root)?;
+        let level = level_compound(root);
         let compound = root_compound(root);
-        let x = required_int(compound, "xPos")?;
-        let z = required_int(compound, "zPos")?;
-        let data_version = optional_int(compound, "DataVersion").unwrap_or(0);
+        let x = required_int_any(&root.value, compound, "xPos")?;
+        let z = required_int_any(&root.value, compound, "zPos")?;
+        let data_version = root_data_version(root, level).unwrap_or(0);
         let mut sections = Vec::new();
-        if let Some(list_tag) = compound.get("sections") {
-            let NbtTag::List(list) = list_tag else {
-                return Err(ChunkDecodeError::InvalidType {
-                    field: "sections".to_string(),
-                    expected: "a list",
-                });
-            };
+        if let Some(list) = sections_list(root, level) {
             for (position, item) in list.items.iter().enumerate() {
                 let NbtTag::Compound(section) = item else {
                     return Err(ChunkDecodeError::InvalidType {
@@ -216,18 +475,20 @@ impl ChunkColumn {
                         expected: "a compound",
                     });
                 };
-                if section.get("block_states").is_none() {
-                    continue;
+                if let Some(decoded) = decode_section_any(section, era)? {
+                    sections.push(decoded);
                 }
-                sections.push(decode_section(section)?);
             }
         }
         sections.sort_by_key(|section| section.section_y);
-        Ok(Self {
-            pos: ChunkPos::new(x, z),
-            data_version,
-            sections,
-        })
+        Ok((
+            Self {
+                pos: ChunkPos::new(x, z),
+                data_version,
+                sections,
+            },
+            era,
+        ))
     }
 
     /// The palette entry at local `(x, z)` and world `y`, if the section
@@ -314,6 +575,153 @@ fn required_int(compound: &NbtCompound, field: &str) -> Result<i32, ChunkDecodeE
     }
 }
 
+fn required_int_any(
+    root: &NbtCompound,
+    holder: &NbtCompound,
+    field: &str,
+) -> Result<i32, ChunkDecodeError> {
+    if let Some(value) = optional_int(holder, field) {
+        return Ok(value);
+    }
+    if holder.get(field).is_some() {
+        return Err(ChunkDecodeError::InvalidType {
+            field: field.to_string(),
+            expected: "an integer tag",
+        });
+    }
+    required_int(root, field)
+}
+
+fn air_section(section_y: i8) -> ChunkSection {
+    ChunkSection::new(
+        section_y,
+        vec![PaletteEntry::plain("minecraft:air")],
+        Box::new([0u16; SECTION_VOLUME]),
+    )
+}
+
+fn section_y_of_tag(section: &NbtCompound) -> Result<i8, ChunkDecodeError> {
+    let y_value = required_int(section, "Y")?;
+    i8::try_from(y_value).map_err(|_| ChunkDecodeError::InvalidType {
+        field: "Y".to_string(),
+        expected: "a byte in -128..=127",
+    })
+}
+
+/// Dispatches one section by payload shape and era. Returns `None`
+/// only for modern sections carrying no block data (e.g. light-only),
+/// preserving the pre-existing skip behavior.
+fn decode_section_any(
+    section: &NbtCompound,
+    era: ChunkStorageEra,
+) -> Result<Option<ChunkSection>, ChunkDecodeError> {
+    if section.get("Blocks").is_some() {
+        return decode_legacy_section(section).map(Some);
+    }
+    if section.get("block_states").is_some() {
+        return decode_section(section).map(Some);
+    }
+    if section.get("Palette").is_some() || section.get("BlockStates").is_some() {
+        let stretched = era == ChunkStorageEra::FlattenedStretched1_13_15;
+        return decode_level_paletted_section(section, stretched).map(Some);
+    }
+    match era {
+        ChunkStorageEra::Modern1_18Plus => Ok(None),
+        _ => Ok(Some(air_section(section_y_of_tag(section)?))),
+    }
+}
+
+fn byte_array_field<'a>(
+    section: &'a NbtCompound,
+    field: &str,
+) -> Result<Option<&'a [i8]>, ChunkDecodeError> {
+    match section.get(field) {
+        None => Ok(None),
+        Some(NbtTag::ByteArray(values)) => Ok(Some(values.as_slice())),
+        Some(_) => Err(ChunkDecodeError::InvalidType {
+            field: field.to_string(),
+            expected: "a byte array",
+        }),
+    }
+}
+
+fn decode_legacy_section(section: &NbtCompound) -> Result<ChunkSection, ChunkDecodeError> {
+    let section_y = section_y_of_tag(section)?;
+    let blocks = byte_array_field(section, "Blocks")?.ok_or_else(|| {
+        ChunkDecodeError::MissingField("Blocks".to_string())
+    })?;
+    if blocks.len() != SECTION_VOLUME {
+        return Err(ChunkDecodeError::InvalidType {
+            field: "Blocks".to_string(),
+            expected: "a 4096-byte byte array",
+        });
+    }
+    let data = byte_array_field(section, "Data")?;
+    if let Some(data) = data
+        && data.len() != SECTION_VOLUME / 2
+    {
+        return Err(ChunkDecodeError::InvalidType {
+            field: "Data".to_string(),
+            expected: "a 2048-byte byte array",
+        });
+    }
+    let add = byte_array_field(section, "Add")?;
+    if let Some(add) = add
+        && add.len() != SECTION_VOLUME / 2
+    {
+        return Err(ChunkDecodeError::InvalidType {
+            field: "Add".to_string(),
+            expected: "a 2048-byte byte array",
+        });
+    }
+    let mut palette: Vec<PaletteEntry> = Vec::new();
+    let mut palette_index: HashMap<(u16, u8), u16> = HashMap::new();
+    let mut indices = Box::new([0u16; SECTION_VOLUME]);
+    for (position, slot) in indices.iter_mut().enumerate() {
+        let low = u16::from(blocks[position] as u8);
+        let high = add.map_or(0, |add| get_nibble(add, position));
+        let id = low | (high << 8);
+        let meta = data.map_or(0, |data| get_nibble(data, position) as u8);
+        let next = u16::try_from(palette.len()).unwrap_or(u16::MAX);
+        let index = *palette_index.entry((id, meta)).or_insert_with(|| {
+            palette.push(legacy_palette_entry(id, meta));
+            next
+        });
+        *slot = index;
+    }
+    Ok(ChunkSection::new(section_y, palette, indices))
+}
+
+fn decode_level_paletted_section(
+    section: &NbtCompound,
+    stretched: bool,
+) -> Result<ChunkSection, ChunkDecodeError> {
+    let section_y = section_y_of_tag(section)?;
+    let Some(palette_tag) = section.get("Palette") else {
+        if section.get("BlockStates").is_some() {
+            return Err(ChunkDecodeError::MissingField("Palette".to_string()));
+        }
+        return Ok(air_section(section_y));
+    };
+    let palette = decode_palette_list(palette_tag, "Palette")?;
+    let data = match section.get("BlockStates") {
+        None => None,
+        Some(NbtTag::LongArray(values)) => Some(values.as_slice()),
+        Some(_) => {
+            return Err(ChunkDecodeError::InvalidType {
+                field: "BlockStates".to_string(),
+                expected: "a long array",
+            });
+        }
+    };
+    let blocks = if stretched {
+        unpack_section_indices_stretched(palette.len(), data)?
+    } else {
+        unpack_section_indices(palette.len(), data)?
+    };
+    Ok(ChunkSection::new(section_y, palette, blocks))
+}
+
 fn decode_section(section: &NbtCompound) -> Result<ChunkSection, ChunkDecodeError> {
     let y_value = required_int(section, "Y")?;
     let section_y = i8::try_from(y_value).map_err(|_| ChunkDecodeError::InvalidType {
@@ -347,23 +755,36 @@ fn decode_palette(block_states: &NbtCompound) -> Result<Vec<PaletteEntry>, Chunk
             "block_states.palette".to_string(),
         ));
     };
+    decode_palette_list(palette_tag, "block_states.palette")
+}
+
+fn decode_palette_list(
+    palette_tag: &NbtTag,
+    field: &str,
+) -> Result<Vec<PaletteEntry>, ChunkDecodeError> {
     let NbtTag::List(list) = palette_tag else {
         return Err(ChunkDecodeError::InvalidType {
-            field: "block_states.palette".to_string(),
+            field: field.to_string(),
             expected: "a list",
         });
     };
     let mut palette = Vec::with_capacity(list.items.len());
     for (position, item) in list.items.iter().enumerate() {
+        // 26.3 palette entries are plain strings (optionally
+        // `name[key=value,...]`); earlier eras use {Name, Properties}.
+        if let NbtTag::String(text) = item {
+            palette.push(parse_block_state_string(text, field, position)?);
+            continue;
+        }
         let NbtTag::Compound(entry) = item else {
             return Err(ChunkDecodeError::InvalidType {
-                field: format!("block_states.palette[{position}]"),
-                expected: "a compound",
+                field: format!("{field}[{position}]"),
+                expected: "a compound or block-state string",
             });
         };
         let Some(NbtTag::String(name)) = entry.get("Name") else {
             return Err(ChunkDecodeError::MissingField(format!(
-                "block_states.palette[{position}].Name"
+                "{field}[{position}].Name"
             )));
         };
         let mut properties = Vec::new();
@@ -379,6 +800,40 @@ fn decode_palette(block_states: &NbtCompound) -> Result<Vec<PaletteEntry>, Chunk
         });
     }
     Ok(palette)
+}
+
+/// Parses a 26.3 string palette entry: `name` or `name[k=v,k2=v2]`.
+fn parse_block_state_string(
+    text: &str,
+    field: &str,
+    position: usize,
+) -> Result<PaletteEntry, ChunkDecodeError> {
+    let invalid = || ChunkDecodeError::InvalidType {
+        field: format!("{field}[{position}]"),
+        expected: "a block-state string",
+    };
+    if let Some(open) = text.find('[') {
+        if !text.ends_with(']') {
+            return Err(invalid());
+        }
+        let name = &text[..open];
+        let inner = &text[open + 1..text.len() - 1];
+        let mut properties = Vec::new();
+        if !inner.is_empty() {
+            for pair in inner.split(',') {
+                let Some((key, value)) = pair.split_once('=') else {
+                    return Err(invalid());
+                };
+                properties.push((key.to_string(), value.to_string()));
+            }
+        }
+        properties.sort_by(|a, b| a.0.cmp(&b.0));
+        return Ok(PaletteEntry {
+            name: name.to_string(),
+            properties,
+        });
+    }
+    Ok(PaletteEntry::plain(text))
 }
 
 fn stringify_tag(tag: &NbtTag) -> String {
