@@ -5,6 +5,7 @@
 //! row only matches a byte-identical candidate shape.
 
 pub mod access_widener;
+pub mod auto_map;
 pub mod bundle;
 pub mod coexist;
 pub mod content_registry;
