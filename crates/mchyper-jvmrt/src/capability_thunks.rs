@@ -125,12 +125,19 @@ pub struct CapabilityTable {
     pub handlers: Vec<ItemHandler>,
     /// Handler handle attached at each position.
     pub pos_handlers: HashMap<BlockPos, i32, FastBuildHasher>,
+    /// Monotonic block-mutation version incremented on every `set_block`.
+    pub world_version: u64,
 }
 
 impl CapabilityTable {
     /// Creates an empty table.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Monotonic world block-mutation version.
+    pub const fn world_version(&self) -> u64 {
+        self.world_version
     }
 
     /// Block state at `pos` (0 = air when unset in the table).
@@ -140,6 +147,7 @@ impl CapabilityTable {
 
     /// Writes `state_id` at `pos`; returns the previous state id.
     pub fn set_block(&mut self, pos: BlockPos, state_id: i32) -> i32 {
+        self.world_version = self.world_version.wrapping_add(1);
         self.blocks.insert(pos, state_id).unwrap_or(0)
     }
 

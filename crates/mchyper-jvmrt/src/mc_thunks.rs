@@ -24,6 +24,7 @@
 
 use crate::capability_thunks::CapabilityTable;
 use crate::energy_fluid_thunks::EnergyFluidTable;
+use crate::gameplay_thunks::GameplayTable;
 use crate::heap::{
     ClassId, HeapError, JValue, ObjHandle, ObjectHeap, VTable, CLASS_BLOCK_POS, CLASS_ITEM_STACK,
 };
@@ -110,6 +111,8 @@ pub struct McRuntime {
     pub capability_table: CapabilityTable,
     /// FE/RF energy, fluid tanks, redstone, and dirty-wake state.
     pub energy_fluid_table: EnergyFluidTable,
+    /// Entity AI (`F9`/`F10`), Crafting Stations (`F11`), and Multiblocks.
+    pub gameplay_table: GameplayTable,
 }
 
 impl Default for McRuntime {
@@ -133,6 +136,7 @@ impl McRuntime {
             hash_set_table: HashSetTable::new(),
             capability_table: CapabilityTable::new(),
             energy_fluid_table: EnergyFluidTable::new(),
+            gameplay_table: GameplayTable::new(),
         }
     }
 
