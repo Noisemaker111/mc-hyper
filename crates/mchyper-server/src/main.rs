@@ -4,17 +4,20 @@
 //! between crates fails loudly at startup instead of mid-tick. With
 //! `--serve` it runs the live pure-Rust Minecraft 1.21.1 server.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use mchyper_mmt::auto_map::{
+    AutoMapRequest, generate_pack_auto_map, load_or_generate_pack_auto_map,
+};
 use mchyper_server::chaos_bench::{
     ChaosConfig, format_showcase, run_chaos_comparison, run_scaling_sweep,
 };
 use mchyper_server::mod_runtime::ModRuntime;
 use mchyper_server::pack_runner::{
-    DEFAULT_AOT_COMPILE_LIMIT, DropInVanillaOptions, format_dropin_report, inspect_pack_dir,
-    start_dropin_server_with_world_override, start_dropin_vanilla_multiplayer,
-    start_dropin_vanilla_with_options,
+    DEFAULT_AOT_COMPILE_LIMIT, DropInOptions, DropInVanillaOptions, DropInVanillaSession,
+    format_dropin_report, inspect_pack_dir, start_dropin_server_with_world_override,
+    start_dropin_vanilla_multiplayer, start_dropin_vanilla_with_options, start_dropin_with_options,
 };
 use mchyper_server::server::{HyperServer, ServerConfig, serve};
 use mchyper_server::vanilla_session::{VanillaSessionConfig, VanillaSessionServer};
@@ -30,9 +33,12 @@ const SERVE_USAGE: &str = concat!(
     "       --generate-world <dir> [--seed <u64>] [--radius <r>]\n",
     "       --bench-4base [--bases 4] [--ticks 100]\n",
     "       --serve --vanilla --bind <addr> [--world <dir>] [--max-ticks <n>] [--save-world] [--multiplayer]\n",
+    "       [--live-tick] [--live-tick-ms <ms>]\n",
     "       --doctor <pack-dir> [--map <map.jsonl>]\n",
+    "       --auto-map <pack-dir> (--out <jsonl-path> | --cache-dir <dir>) [--max-jars <n>]\n",
     "       --serve --pack <pack-dir> [--bind <addr>] [--vanilla] [--multiplayer] [--max-ticks <n>]\n",
-    "       [--world <world-dir>] [--aot-limit <n>] [--sync-content] [--save-world]\n",
+    "       [--world <world-dir>] [--aot-limit <n>] [--aot-cache <dir>] [--auto-map-limit <n>]\n",
+    "       [--live-tick] [--live-tick-ms <ms>] [--sync-content] [--save-world]\n",
     "       --bench-scale [--ticks 100]"
 );
 
@@ -93,13 +99,17 @@ fn run_serve(args: &[String]) -> ExitCode {
     let mut pack_dir: Option<PathBuf> = None;
     let mut bind_override: Option<String> = None;
     let mut aot_limit: usize = DEFAULT_AOT_COMPILE_LIMIT;
+    let mut aot_cache_dir: Option<PathBuf> = None;
+    let mut auto_map_limit: Option<usize> = None;
+    let mut live_tick_interval_ms: Option<u64> = None;
     let mut index = 0usize;
     while index < args.len() {
         let flag = args[index].as_str();
         index += 1;
         match flag {
             "--bind" | "--world" | "--motd" | "--max-ticks" | "--max-players"
-            | "--view-distance" | "--mods" | "--map" | "--pack" | "--aot-limit" => {
+            | "--view-distance" | "--mods" | "--map" | "--pack" | "--aot-limit"
+            | "--aot-cache" | "--auto-map-limit" | "--live-tick-ms" => {
                 let Some(value) = args.get(index) else {
                     return usage_error(&format!("missing value for {flag}"));
                 };
@@ -138,6 +148,21 @@ fn run_serve(args: &[String]) -> ExitCode {
                             return usage_error(&format!("invalid --aot-limit value: {error}"));
                         }
                     },
+                    "--aot-cache" => aot_cache_dir = Some(clean_cli_path(value)),
+                    "--auto-map-limit" => match value.parse::<usize>() {
+                        Ok(parsed) => auto_map_limit = Some(parsed),
+                        Err(error) => {
+                            return usage_error(&format!(
+                                "invalid --auto-map-limit value: {error}"
+                            ));
+                        }
+                    },
+                    "--live-tick-ms" => match value.parse::<u64>() {
+                        Ok(parsed) => live_tick_interval_ms = Some(parsed.max(1)),
+                        Err(error) => {
+                            return usage_error(&format!("invalid --live-tick-ms value: {error}"));
+                        }
+                    },
                     _ => return usage_error(&format!("unknown flag: {flag}")),
                 }
             }
@@ -146,6 +171,7 @@ fn run_serve(args: &[String]) -> ExitCode {
             "--multiplayer" => multiplayer = true,
             "--sync-content" => sync_content = true,
             "--no-sync-content" => sync_content = false,
+            "--live-tick" => live_tick_interval_ms = Some(50),
             _ => return usage_error(&format!("unknown flag: {flag}")),
         }
     }
@@ -159,6 +185,9 @@ fn run_serve(args: &[String]) -> ExitCode {
             max_ticks,
             config.world_dir.as_deref(),
             aot_limit,
+            aot_cache_dir.as_deref(),
+            auto_map_limit,
+            live_tick_interval_ms,
             sync_content,
             save_world,
             multiplayer,
@@ -186,13 +215,32 @@ fn run_serve(args: &[String]) -> ExitCode {
         }
     }
     if vanilla {
-        return run_serve_vanilla(&config, max_ticks, save_world, multiplayer);
+        return run_serve_vanilla(
+            &config,
+            max_ticks,
+            save_world,
+            multiplayer,
+            live_tick_interval_ms,
+        );
     }
     match serve(config, max_ticks) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("mchyper-server failed: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn wait_for_max_ticks(max_ticks: Option<u64>) {
+    let mut ticks: u64 = 0;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        ticks += 1;
+        if let Some(limit) = max_ticks
+            && ticks >= limit
+        {
+            break;
         }
     }
 }
@@ -204,6 +252,7 @@ fn run_serve_vanilla(
     max_ticks: Option<u64>,
     save_world: bool,
     multiplayer: bool,
+    live_tick_interval_ms: Option<u64>,
 ) -> ExitCode {
     let session_config = VanillaSessionConfig {
         bind_addr: config.bind_addr.clone(),
@@ -212,25 +261,20 @@ fn run_serve_vanilla(
         world_dir: config.world_dir.clone(),
         save_world,
         multiplayer_visibility: multiplayer,
+        live_tick_interval_ms,
         ..VanillaSessionConfig::default()
     };
     match VanillaSessionServer::start_with_config(session_config) {
         Ok(server) => {
+            let live_tick_suffix = live_tick_interval_ms
+                .map(|ms| format!(" live_tick_ms={ms}"))
+                .unwrap_or_default();
             println!(
-                "mchyper-server listening on {} (pure Rust, zero JVM, vanilla 1.21.1) chunks={} save_world={save_world} multiplayer={multiplayer}",
+                "mchyper-server listening on {} (pure Rust, zero JVM, vanilla 1.21.1) chunks={} save_world={save_world} multiplayer={multiplayer}{live_tick_suffix}",
                 server.addr(),
                 server.chunk_packets().len()
             );
-            let mut ticks: u64 = 0;
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                ticks += 1;
-                if let Some(limit) = max_ticks
-                    && ticks >= limit
-                {
-                    break;
-                }
-            }
+            wait_for_max_ticks(max_ticks);
             server.shutdown();
             ExitCode::SUCCESS
         }
@@ -283,6 +327,210 @@ fn run_doctor(args: &[String]) -> ExitCode {
     }
 }
 
+/// `--auto-map <pack-dir> (--out <jsonl-path> | --cache-dir <dir>) [--max-jars <n>]`:
+/// scans a modpack's `mods/*.jar` in parallel (zero JVM), classifies F1–F12
+/// structural optimization patterns, and writes an external JSONL corpus or
+/// fingerprinted disk cache (strictly refusing writes inside `pack-dir`).
+fn run_auto_map(args: &[String]) -> ExitCode {
+    let mut pack_dir: Option<PathBuf> = None;
+    let mut out_jsonl: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut max_jars: usize = 0;
+    let mut index = 0usize;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        index += 1;
+        match flag {
+            "--auto-map" => {}
+            "--out" | "--cache-dir" | "--max-jars" => {
+                let Some(value) = args.get(index) else {
+                    return usage_error(&format!("missing value for {flag}"));
+                };
+                index += 1;
+                match flag {
+                    "--out" => out_jsonl = Some(clean_cli_path(value)),
+                    "--cache-dir" => cache_dir = Some(clean_cli_path(value)),
+                    "--max-jars" => match value.parse::<usize>() {
+                        Ok(parsed) => max_jars = parsed,
+                        Err(error) => {
+                            return usage_error(&format!("invalid --max-jars value: {error}"));
+                        }
+                    },
+                    _ => return usage_error(&format!("unknown flag: {flag}")),
+                }
+            }
+            value if !value.starts_with('-') => {
+                if pack_dir.is_some() {
+                    return usage_error(&format!("unexpected argument: {value}"));
+                }
+                pack_dir = Some(clean_cli_path(value));
+            }
+            _ => return usage_error(&format!("unknown flag: {flag}")),
+        }
+    }
+    let Some(pack_dir) = pack_dir else {
+        return usage_error("--auto-map <pack-dir> is required");
+    };
+    if out_jsonl.is_none() && cache_dir.is_none() {
+        return usage_error("--out <jsonl-path> or --cache-dir <dir> is required");
+    }
+
+    if let Some(cache_dir) = cache_dir {
+        if let Some(ref out_path) = out_jsonl
+            && is_path_inside_lex_or_canon(out_path, &pack_dir)
+        {
+            eprintln!(
+                "mchyper-server failed: refusing to write auto-map JSONL inside pack_dir: {}",
+                out_path.display()
+            );
+            return ExitCode::from(2);
+        }
+        return match load_or_generate_pack_auto_map(&pack_dir, &cache_dir, max_jars, true) {
+            Ok(cached) => {
+                if let Some(ref out_path) = out_jsonl {
+                    if let Some(parent) = out_path.parent()
+                        && !parent.as_os_str().is_empty()
+                        && let Err(error) = std::fs::create_dir_all(parent)
+                    {
+                        eprintln!(
+                            "mchyper-server failed: cannot create {}: {error}",
+                            parent.display()
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    if let Err(error) = std::fs::copy(&cached.jsonl_path, out_path) {
+                        eprintln!(
+                            "mchyper-server failed: cannot write {}: {error}",
+                            out_path.display()
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+                let (jars, methods, suppressed) = match &cached.summary {
+                    Some(summary) => (
+                        summary.jars_scanned.to_string(),
+                        summary.methods_scanned.to_string(),
+                        summary.classes_suppressed.to_string(),
+                    ),
+                    None => (
+                        "cached".to_string(),
+                        "cached".to_string(),
+                        "cached".to_string(),
+                    ),
+                };
+                println!(
+                    "auto_map: pack={} jars={jars} methods={methods} rows={} suppressed={suppressed} families=12 cache_hit={} jsonl={} elapsed_ms={}",
+                    pack_dir.display(),
+                    cached.corpus.len(),
+                    cached.cache_hit,
+                    cached.jsonl_path.display(),
+                    cached.elapsed_ms,
+                );
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("mchyper-server failed: {error}");
+                if error.kind() == std::io::ErrorKind::InvalidInput {
+                    ExitCode::from(2)
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+        };
+    }
+
+    let out_path = out_jsonl.expect("checked above");
+    let req = AutoMapRequest {
+        pack_dir: pack_dir.clone(),
+        out_jsonl: Some(out_path.clone()),
+        max_jars,
+        respect_trumps_suppressions: true,
+    };
+    match generate_pack_auto_map(&req) {
+        Ok((_rows, summary)) => {
+            println!(
+                "auto_map: pack={} jars={} methods={} rows={} suppressed={} families=12 out={} elapsed_ms={}",
+                pack_dir.display(),
+                summary.jars_scanned,
+                summary.methods_scanned,
+                summary.rows_generated,
+                summary.classes_suppressed,
+                out_path.display(),
+                summary.elapsed_ms,
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("mchyper-server failed: {error}");
+            if error.kind() == std::io::ErrorKind::InvalidInput {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+fn is_path_inside_lex_or_canon(target: &Path, dir: &Path) -> bool {
+    let abs = |p: &Path| -> PathBuf {
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir().map_or_else(|_| p.to_path_buf(), |cwd| cwd.join(p))
+        };
+        let mut norm = PathBuf::new();
+        for comp in joined.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    norm.pop();
+                }
+                other => norm.push(other),
+            }
+        }
+        norm
+    };
+    let lex_target = abs(target);
+    let lex_dir = abs(dir);
+    if lex_target.starts_with(&lex_dir) {
+        return true;
+    }
+    if let (Ok(ct), Ok(cd)) = (std::fs::canonicalize(target), std::fs::canonicalize(dir)) {
+        return ct.starts_with(&cd);
+    }
+    false
+}
+
+fn finish_dropin_session(
+    session: DropInVanillaSession,
+    pack_dir: &Path,
+    max_ticks: Option<u64>,
+    live_tick_interval_ms: Option<u64>,
+) -> ExitCode {
+    println!("{}", format_dropin_report(session.report()));
+    println!("{}", session.banner());
+    if let Some(ms) = live_tick_interval_ms {
+        println!("live_tick: interval_ms={ms}");
+    }
+    if let Some(summary) = session.auto_map_summary() {
+        let jsonl = session
+            .auto_map_jsonl_path()
+            .map_or_else(|| "none".to_string(), |p| p.display().to_string());
+        println!(
+            "auto_map: pack={} jars={} methods={} rows={} suppressed={} families=12 out={jsonl} elapsed_ms={}",
+            pack_dir.display(),
+            summary.jars_scanned,
+            summary.methods_scanned,
+            summary.rows_generated,
+            summary.classes_suppressed,
+            summary.elapsed_ms,
+        );
+    }
+    wait_for_max_ticks(max_ticks);
+    session.shutdown();
+    ExitCode::SUCCESS
+}
+
 /// `--serve --pack <pack-dir> --vanilla [--world <dir>] [--aot-limit <n>]`:
 /// unified drop-in runtime — exact Vanilla 1.21.1 session inherited
 /// from `server.properties`, coexistence banner at startup, real
@@ -292,10 +540,10 @@ fn run_doctor(args: &[String]) -> ExitCode {
 /// pack's own level folder, and the pack folder never written.
 #[allow(clippy::too_many_arguments)]
 fn run_serve_pack_vanilla(
-    pack_dir: &std::path::Path,
+    pack_dir: &Path,
     bind_override: Option<&str>,
     max_ticks: Option<u64>,
-    world_override: Option<&std::path::Path>,
+    world_override: Option<&Path>,
     aot_limit: usize,
     sync_content: bool,
     save_world: bool,
@@ -315,22 +563,7 @@ fn run_serve_pack_vanilla(
         start_dropin_vanilla_with_options(pack_dir, options)
     };
     match session_result {
-        Ok(session) => {
-            println!("{}", format_dropin_report(session.report()));
-            println!("{}", session.banner());
-            let mut ticks: u64 = 0;
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                ticks += 1;
-                if let Some(limit) = max_ticks
-                    && ticks >= limit
-                {
-                    break;
-                }
-            }
-            session.shutdown();
-            ExitCode::SUCCESS
-        }
+        Ok(session) => finish_dropin_session(session, pack_dir, max_ticks, None),
         Err(error) => {
             eprintln!("mchyper-server failed: {error}");
             ExitCode::FAILURE
@@ -343,16 +576,41 @@ fn run_serve_pack_vanilla(
 /// mode never saves the world back into the existing folder.
 #[allow(clippy::too_many_arguments)]
 fn run_serve_pack(
-    pack_dir: &std::path::Path,
+    pack_dir: &Path,
     bind_override: Option<&str>,
     vanilla: bool,
     max_ticks: Option<u64>,
-    world_override: Option<&std::path::Path>,
+    world_override: Option<&Path>,
     aot_limit: usize,
+    aot_cache_dir: Option<&Path>,
+    auto_map_limit: Option<usize>,
+    live_tick_interval_ms: Option<u64>,
     sync_content: bool,
     save_world: bool,
     multiplayer: bool,
 ) -> ExitCode {
+    if aot_cache_dir.is_some() || auto_map_limit.is_some() || live_tick_interval_ms.is_some() {
+        let options = DropInOptions {
+            bind_override: bind_override.map(str::to_string),
+            aot_cache_dir: aot_cache_dir.map(PathBuf::from),
+            world_override: world_override.map(PathBuf::from),
+            aot_compile_limit: aot_limit,
+            sync_content,
+            save_world,
+            multiplayer_visibility: multiplayer,
+            auto_map_limit: auto_map_limit.unwrap_or(0),
+            live_tick_interval_ms,
+        };
+        return match start_dropin_with_options(pack_dir, options) {
+            Ok(session) => {
+                finish_dropin_session(session, pack_dir, max_ticks, live_tick_interval_ms)
+            }
+            Err(error) => {
+                eprintln!("mchyper-server failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // Unified drop-in vanilla runtime: exact VanillaSessionServer
     // configured from the pack's server.properties, coexistence
     // banner at startup, pack folder strictly read-only.
@@ -377,16 +635,7 @@ fn run_serve_pack(
                 server.addr(),
                 mano = if vanilla { ", vanilla session" } else { "" },
             );
-            let mut ticks: u64 = 0;
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                ticks += 1;
-                if let Some(limit) = max_ticks
-                    && ticks >= limit
-                {
-                    break;
-                }
-            }
+            wait_for_max_ticks(max_ticks);
             server.shutdown();
             ExitCode::SUCCESS
         }
@@ -739,6 +988,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         [first, ..] if first == "--doctor" => run_doctor(&args[1..]),
+        [first, ..] if first == "--auto-map" => run_auto_map(&args[1..]),
         [first, ..] if first == "--serve" => run_serve(&args[1..]),
         [first, ..] if first == "--trace-ticks" => run_trace(&args),
         [first, ..] if first == "--bench-mod" => run_bench_mod(&args),
