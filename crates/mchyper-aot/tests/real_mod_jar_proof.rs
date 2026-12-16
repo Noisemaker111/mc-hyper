@@ -1,0 +1,547 @@
+//! Proof for the real unmodified `.jar` loader probe: builds stored
+//! ZIP jars holding hand-assembled `.class` files, runs them through
+//! [`probe_jar_bytes`] with zero JVM, and asserts class loading,
+//! shim coverage, `<clinit>` + static execution receipts, an exact
+//! computed integer, and a fail-closed negative control. A third
+//! test probes a real on-disk jar when one is present.
+
+use std::path::Path;
+
+use mchyper_aot::real_mod_runner::{
+    RealModProbeConfig, format_real_mod_report, probe_jar_bytes, probe_jar_path,
+};
+use mchyper_jvmrt::mc_thunks::McRuntime;
+
+// ---------- minimal .class assembler ----------
+
+#[derive(Clone, PartialEq)]
+enum Cp {
+    Utf8(String),
+    Class(u16),
+    Str(u16),
+    Fieldref(u16, u16),
+    Methodref(u16, u16),
+    NameAndType(u16, u16),
+}
+
+#[derive(Default)]
+struct CpBuilder {
+    entries: Vec<Option<Cp>>,
+}
+
+impl CpBuilder {
+    fn new() -> Self {
+        Self {
+            entries: vec![None],
+        }
+    }
+
+    fn push(&mut self, entry: Cp) -> u16 {
+        if let Some(pos) = self.entries.iter().position(|e| e.as_ref() == Some(&entry)) {
+            return pos as u16;
+        }
+        self.entries.push(Some(entry));
+        (self.entries.len() - 1) as u16
+    }
+
+    fn utf8(&mut self, text: &str) -> u16 {
+        self.push(Cp::Utf8(text.to_owned()))
+    }
+
+    fn class(&mut self, name: &str) -> u16 {
+        let name_index = self.utf8(name);
+        self.push(Cp::Class(name_index))
+    }
+
+    fn string_cp(&mut self, text: &str) -> u16 {
+        let index = self.utf8(text);
+        self.push(Cp::Str(index))
+    }
+
+    fn nat(&mut self, name: &str, descriptor: &str) -> u16 {
+        let name_index = self.utf8(name);
+        let descriptor_index = self.utf8(descriptor);
+        self.push(Cp::NameAndType(name_index, descriptor_index))
+    }
+
+    fn fieldref(&mut self, owner: &str, name: &str, descriptor: &str) -> u16 {
+        let class_index = self.class(owner);
+        let nat_index = self.nat(name, descriptor);
+        self.push(Cp::Fieldref(class_index, nat_index))
+    }
+
+    fn methodref(&mut self, owner: &str, name: &str, descriptor: &str) -> u16 {
+        let class_index = self.class(owner);
+        let nat_index = self.nat(name, descriptor);
+        self.push(Cp::Methodref(class_index, nat_index))
+    }
+
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        push_u2(out, self.entries.len() as u16);
+        for entry in self.entries.iter().skip(1).flatten() {
+            match entry {
+                Cp::Utf8(text) => {
+                    out.push(1);
+                    push_u2(out, text.len() as u16);
+                    out.extend_from_slice(text.as_bytes());
+                }
+                Cp::Class(index) => {
+                    out.push(7);
+                    push_u2(out, *index);
+                }
+                Cp::Str(index) => {
+                    out.push(8);
+                    push_u2(out, *index);
+                }
+                Cp::Fieldref(class_index, nat_index) => {
+                    out.push(9);
+                    push_u2(out, *class_index);
+                    push_u2(out, *nat_index);
+                }
+                Cp::Methodref(class_index, nat_index) => {
+                    out.push(10);
+                    push_u2(out, *class_index);
+                    push_u2(out, *nat_index);
+                }
+                Cp::NameAndType(name_index, descriptor_index) => {
+                    out.push(12);
+                    push_u2(out, *name_index);
+                    push_u2(out, *descriptor_index);
+                }
+            }
+        }
+    }
+}
+
+struct FieldSpec {
+    access: u16,
+    name: &'static str,
+    descriptor: &'static str,
+}
+
+struct MethodSpec {
+    access: u16,
+    name: &'static str,
+    descriptor: &'static str,
+    max_stack: u16,
+    max_locals: u16,
+    code: Vec<u8>,
+}
+
+fn push_u2(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn push_u4(out: &mut Vec<u8>, value: [u8; 4]) {
+    out.extend_from_slice(&value);
+}
+
+fn ref_code(op: u8, index: u16) -> Vec<u8> {
+    vec![op, (index >> 8) as u8, (index & 0xFF) as u8]
+}
+
+fn ldc_code(index: u16) -> Vec<u8> {
+    if index < 256 {
+        vec![0x12, index as u8]
+    } else {
+        vec![0x13, (index >> 8) as u8, (index & 0xFF) as u8]
+    }
+}
+
+fn cat(parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in parts {
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+fn build_class(
+    cp: &mut CpBuilder,
+    name: &str,
+    fields: Vec<FieldSpec>,
+    methods: Vec<MethodSpec>,
+) -> Vec<u8> {
+    let this_index = cp.class(name);
+    let super_index = cp.class("java/lang/Object");
+    let code_index = cp.utf8("Code");
+    let field_refs: Vec<(u16, u16, u16)> = fields
+        .iter()
+        .map(|field| (field.access, cp.utf8(field.name), cp.utf8(field.descriptor)))
+        .collect();
+    let method_refs: Vec<(u16, u16, u16)> = methods
+        .iter()
+        .map(|method| {
+            (
+                method.access,
+                cp.utf8(method.name),
+                cp.utf8(method.descriptor),
+            )
+        })
+        .collect();
+    let mut out: Vec<u8> = Vec::new();
+    push_u4(&mut out, [0xCA, 0xFE, 0xBA, 0xBE]);
+    push_u2(&mut out, 0);
+    push_u2(&mut out, 52);
+    cp.encode_into(&mut out);
+    push_u2(&mut out, 0x0021);
+    push_u2(&mut out, this_index);
+    push_u2(&mut out, super_index);
+    push_u2(&mut out, 0);
+    push_u2(&mut out, field_refs.len() as u16);
+    for (access, name_index, descriptor_index) in &field_refs {
+        push_u2(&mut out, *access);
+        push_u2(&mut out, *name_index);
+        push_u2(&mut out, *descriptor_index);
+        push_u2(&mut out, 0);
+    }
+    push_u2(&mut out, method_refs.len() as u16);
+    for (method, (access, name_index, descriptor_index)) in methods.iter().zip(&method_refs) {
+        push_u2(&mut out, *access);
+        push_u2(&mut out, *name_index);
+        push_u2(&mut out, *descriptor_index);
+        push_u2(&mut out, 1);
+        push_u2(&mut out, code_index);
+        push_u4(&mut out, (12 + method.code.len() as u32).to_be_bytes());
+        push_u2(&mut out, method.max_stack);
+        push_u2(&mut out, method.max_locals);
+        push_u4(&mut out, (method.code.len() as u32).to_be_bytes());
+        out.extend_from_slice(&method.code);
+        push_u2(&mut out, 0);
+        push_u2(&mut out, 0);
+    }
+    push_u2(&mut out, 0);
+    out
+}
+
+// demo/Config: static COUNTER; <clinit> sets it to 40; base() returns it.
+fn config_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let counter = cp.fieldref("demo/Config", "COUNTER", "I");
+    let clinit = cat(&[vec![0x10, 40], ref_code(0xB3, counter), vec![0xB1]]);
+    let base = cat(&[ref_code(0xB2, counter), vec![0xAC]]);
+    build_class(
+        &mut cp,
+        "demo/Config",
+        vec![FieldSpec {
+            access: 0x0009,
+            name: "COUNTER",
+            descriptor: "I",
+        }],
+        vec![
+            MethodSpec {
+                access: 0x0009,
+                name: "<clinit>",
+                descriptor: "()V",
+                max_stack: 1,
+                max_locals: 0,
+                code: clinit,
+            },
+            MethodSpec {
+                access: 0x0009,
+                name: "base",
+                descriptor: "()I",
+                max_stack: 1,
+                max_locals: 0,
+                code: base,
+            },
+        ],
+    )
+}
+
+// demo/Worker.compute()I = Config.base()(40) + StringBuilder("x").length()(1)
+//   + BlockPos(10,64,-5).above().east().getX()(11) + ArrayList[a,b].size()(2) = 54.
+fn worker_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let config_base = cp.methodref("demo/Config", "base", "()I");
+    let sb_class = cp.class("java/lang/StringBuilder");
+    let sb_init = cp.methodref("java/lang/StringBuilder", "<init>", "()V");
+    let sb_append = cp.methodref(
+        "java/lang/StringBuilder",
+        "append",
+        "(Ljava/lang/String;)Ljava/lang/StringBuilder;",
+    );
+    let sb_to_string = cp.methodref(
+        "java/lang/StringBuilder",
+        "toString",
+        "()Ljava/lang/String;",
+    );
+    let str_len = cp.methodref("java/lang/String", "length", "()I");
+    let str_x = cp.string_cp("x");
+    let bp_class = cp.class("net/minecraft/core/BlockPos");
+    let bp_init = cp.methodref("net/minecraft/core/BlockPos", "<init>", "(III)V");
+    let bp_above = cp.methodref(
+        "net/minecraft/core/BlockPos",
+        "above",
+        "()Lnet/minecraft/core/BlockPos;",
+    );
+    let bp_east = cp.methodref(
+        "net/minecraft/core/BlockPos",
+        "east",
+        "()Lnet/minecraft/core/BlockPos;",
+    );
+    let bp_get_x = cp.methodref("net/minecraft/core/BlockPos", "getX", "()I");
+    let list_class = cp.class("java/util/ArrayList");
+    let list_init = cp.methodref("java/util/ArrayList", "<init>", "()V");
+    let list_add = cp.methodref("java/util/ArrayList", "add", "(Ljava/lang/Object;)Z");
+    let list_size = cp.methodref("java/util/ArrayList", "size", "()I");
+    let str_a = cp.string_cp("a");
+    let str_b = cp.string_cp("b");
+
+    let compute = cat(&[
+        ref_code(0xB8, config_base), // invokestatic Config.base
+        vec![0x3B],                  // istore_0 (total = 40)
+        ref_code(0xBB, sb_class),    // new StringBuilder
+        vec![0x59],
+        ref_code(0xB7, sb_init),
+        vec![0x4C], // astore_1
+        vec![0x2B], // aload_1
+        ldc_code(str_x),
+        ref_code(0xB6, sb_append),
+        vec![0x57], // pop
+        vec![0x2B],
+        ref_code(0xB6, sb_to_string),
+        ref_code(0xB6, str_len),  // "x".length() = 1
+        vec![0x1A, 0x60, 0x3B],   // total += 1 -> 41
+        ref_code(0xBB, bp_class), // new BlockPos(10, 64, -5)
+        vec![0x59, 0x10, 10, 0x10, 64, 0x10, 0xFB],
+        ref_code(0xB7, bp_init),
+        vec![0x4D], // astore_2
+        vec![0x2C],
+        ref_code(0xB6, bp_above),
+        ref_code(0xB6, bp_east),
+        vec![0x4D],
+        vec![0x2C],
+        ref_code(0xB6, bp_get_x),   // 11
+        vec![0x1A, 0x60, 0x3B],     // total += 11 -> 52
+        ref_code(0xBB, list_class), // new ArrayList
+        vec![0x59],
+        ref_code(0xB7, list_init),
+        vec![0x4E], // astore_3
+        vec![0x2D],
+        ldc_code(str_a),
+        ref_code(0xB6, list_add),
+        vec![0x57],
+        vec![0x2D],
+        ldc_code(str_b),
+        ref_code(0xB6, list_add),
+        vec![0x57],
+        vec![0x2D],
+        ref_code(0xB6, list_size), // 2
+        vec![0x1A, 0x60, 0x3B],    // total += 2 -> 54
+        vec![0x1A, 0xAC],          // iload_0, ireturn
+    ]);
+    build_class(
+        &mut cp,
+        "demo/Worker",
+        Vec::new(),
+        vec![MethodSpec {
+            access: 0x0009,
+            name: "compute",
+            descriptor: "()I",
+            max_stack: 4,
+            max_locals: 4,
+            code: compute,
+        }],
+    )
+}
+
+// demo/Caller.probe()I calls the unimplemented external Ghost.zap()I.
+fn ghost_caller_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let zap = cp.methodref("com/unknown/Ghost", "zap", "()I");
+    let probe = cat(&[ref_code(0xB8, zap), vec![0xAC]]);
+    build_class(
+        &mut cp,
+        "demo/Caller",
+        Vec::new(),
+        vec![MethodSpec {
+            access: 0x0009,
+            name: "probe",
+            descriptor: "()I",
+            max_stack: 1,
+            max_locals: 0,
+            code: probe,
+        }],
+    )
+}
+
+// ---------- stored-ZIP .jar builder ----------
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (0u32.wrapping_sub(crc & 1)));
+        }
+    }
+    !crc
+}
+
+fn push_u16le(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u32le(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn build_jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut central: Vec<Vec<u8>> = Vec::new();
+    for (name, data) in entries {
+        let crc = crc32(data);
+        let size = data.len() as u32;
+        let local_offset = out.len() as u32;
+        push_u32le(&mut out, 0x0403_4B50);
+        push_u16le(&mut out, 20);
+        push_u16le(&mut out, 0);
+        push_u16le(&mut out, 0);
+        push_u16le(&mut out, 0);
+        push_u16le(&mut out, 0);
+        push_u32le(&mut out, crc);
+        push_u32le(&mut out, size);
+        push_u32le(&mut out, size);
+        push_u16le(&mut out, name.len() as u16);
+        push_u16le(&mut out, 0);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+
+        let mut cd: Vec<u8> = Vec::new();
+        push_u32le(&mut cd, 0x0201_4B50);
+        push_u16le(&mut cd, 20);
+        push_u16le(&mut cd, 20);
+        push_u16le(&mut cd, 0);
+        push_u16le(&mut cd, 0);
+        push_u16le(&mut cd, 0);
+        push_u16le(&mut cd, 0);
+        push_u32le(&mut cd, crc);
+        push_u32le(&mut cd, size);
+        push_u32le(&mut cd, size);
+        push_u16le(&mut cd, name.len() as u16);
+        push_u16le(&mut cd, 0);
+        push_u16le(&mut cd, 0);
+        push_u16le(&mut cd, 0);
+        push_u16le(&mut cd, 0);
+        push_u32le(&mut cd, 0);
+        push_u32le(&mut cd, local_offset);
+        cd.extend_from_slice(name.as_bytes());
+        central.push(cd);
+    }
+    let cd_offset = out.len() as u32;
+    for cd in &central {
+        out.extend_from_slice(cd);
+    }
+    let cd_size = (out.len() as u32).saturating_sub(cd_offset);
+    push_u32le(&mut out, 0x0605_4B50);
+    push_u16le(&mut out, 0);
+    push_u16le(&mut out, 0);
+    push_u16le(&mut out, entries.len() as u16);
+    push_u16le(&mut out, entries.len() as u16);
+    push_u32le(&mut out, cd_size);
+    push_u32le(&mut out, cd_offset);
+    push_u16le(&mut out, 0);
+    out
+}
+
+// ---------- proofs ----------
+
+#[test]
+fn real_jar_probe_loads_executes_clinit_and_static_methods() {
+    let config = config_bytes();
+    let worker = worker_bytes();
+    let jar = build_jar(&[
+        ("demo/Config.class", &config),
+        ("demo/Worker.class", &worker),
+    ]);
+    let mut rt = McRuntime::new();
+    let report = probe_jar_bytes(&jar, &RealModProbeConfig::default(), &mut rt)
+        .expect("probe real jar bytes");
+    println!("{}", format_real_mod_report(&report));
+    assert_eq!(report.jar_classes_total, 2);
+    assert_eq!(report.classes_loaded, 2, "report: {report:?}");
+    assert!(
+        report.registered_shims >= 100,
+        "shims: {}",
+        report.registered_shims
+    );
+    assert!(report.clinits_attempted >= 1);
+    assert!(report.clinits_succeeded >= 1, "report: {report:?}");
+    assert!(report.methods_succeeded >= 1, "report: {report:?}");
+    assert!(
+        report.coverage_pct > 0.0,
+        "coverage: {}",
+        report.coverage_pct
+    );
+    assert!(
+        report
+            .executed_receipts
+            .iter()
+            .any(|r| r.class_name == "demo/Config" && r.method_name == "base" && r.result == "40"),
+        "receipts: {:?}",
+        report.executed_receipts
+    );
+    assert!(
+        report
+            .executed_receipts
+            .iter()
+            .any(|r| r.class_name == "demo/Worker"
+                && r.method_name == "compute"
+                && r.result == "54"),
+        "receipts: {:?}",
+        report.executed_receipts
+    );
+}
+
+#[test]
+fn unshimmed_external_call_is_reported_missing_and_fails_closed() {
+    let caller = ghost_caller_bytes();
+    let jar = build_jar(&[("demo/Caller.class", &caller)]);
+    let mut rt = McRuntime::new();
+    let report = probe_jar_bytes(&jar, &RealModProbeConfig::default(), &mut rt)
+        .expect("probe ghost jar bytes");
+    println!("{}", format_real_mod_report(&report));
+    assert_eq!(report.classes_loaded, 1, "report: {report:?}");
+    assert!(report.methods_attempted >= 1, "report: {report:?}");
+    assert_eq!(report.methods_succeeded, 0, "report: {report:?}");
+    assert!(
+        report.executed_receipts.is_empty(),
+        "receipts: {:?}",
+        report.executed_receipts
+    );
+    assert!(
+        report
+            .top_missing
+            .iter()
+            .any(|m| m.owner == "com/unknown/Ghost" && m.name == "zap" && m.descriptor == "()I"),
+        "top_missing: {:?}",
+        report.top_missing
+    );
+}
+
+#[test]
+fn real_atm10_jar_live_probe_when_present() {
+    let candidates = [
+        "/srv/t3/.mmt/packs/atm10-8.7/server/mods/pipez-neoforge-1.21.1-1.2.31.jar",
+        "/srv/t3/.mmt/packs/atm10-8.7/server/mods/functionalstorage-1.21.1-1.5.8.jar",
+    ];
+    let mut probed = 0_usize;
+    for raw in candidates {
+        let path = Path::new(raw);
+        if !path.exists() {
+            println!("skip absent real jar: {raw}");
+            continue;
+        }
+        let mut rt = McRuntime::new();
+        let report = probe_jar_path(path, &RealModProbeConfig::default(), &mut rt)
+            .expect("probe real on-disk jar");
+        println!("real jar {raw}:\n{}", format_real_mod_report(&report));
+        assert!(report.classes_loaded > 50, "report: {report:?}");
+        assert!(report.external_methods_covered > 0, "report: {report:?}");
+        probed += 1;
+    }
+    if probed == 0 {
+        println!("skip: no real ATM10 jar present on this host");
+    }
+}

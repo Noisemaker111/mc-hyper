@@ -11,6 +11,7 @@ pub mod interp;
 pub mod mod_executor;
 pub mod object_aot;
 pub mod object_loader;
+pub mod real_mod_runner;
 
 pub use mchyper_ir::IrFunc;
 
