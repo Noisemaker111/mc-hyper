@@ -11,6 +11,7 @@ pub mod gameplay_thunks;
 pub mod heap;
 pub mod host_abi;
 pub mod mc_thunks;
+pub mod mod_shims;
 pub mod opt_hooks;
 pub mod stdlib_thunks;
 

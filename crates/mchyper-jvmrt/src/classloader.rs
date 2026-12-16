@@ -7,7 +7,10 @@
 //! shims registered per `(owner, name, descriptor)`; a shim runs in
 //! Rust against the live [`McRuntime`] and may mutate it.
 
-use crate::heap::{ClassId, JValue, ObjHandle};
+use crate::heap::{
+    ClassId, JValue, ObjHandle, CLASS_ARRAY_LIST, CLASS_BLOCK_POS, CLASS_HASH_MAP, CLASS_ITEM_STACK,
+    CLASS_LEVEL, CLASS_OBJECT, CLASS_STRING,
+};
 use crate::mc_thunks::McRuntime;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -176,6 +179,16 @@ pub struct MethodCode {
     pub code: Vec<u8>,
 }
 
+/// One `BootstrapMethods` attribute entry: a method-handle pool
+/// index plus the bootstrap argument pool indices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapMethod {
+    /// Index of the `MethodHandle` constant-pool entry.
+    pub method_handle_index: u16,
+    /// Constant-pool indices of the bootstrap arguments.
+    pub arguments: Vec<u16>,
+}
+
 /// One parsed `.class` file plus its computed layout/dispatch data.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedClass {
@@ -196,12 +209,33 @@ pub struct LoadedClass {
     pub instance_field_slots: BTreeMap<String, usize>,
     /// Virtual dispatch: `(name, descriptor)` -> defining class.
     pub vtable: BTreeMap<(String, String), String>,
+    /// Parsed `BootstrapMethods` class attribute (empty when absent).
+    pub bootstrap_methods: Vec<BootstrapMethod>,
 }
 
 /// Per-frame bytecode step budget; exceeding it fails closed.
 const STEP_LIMIT: u64 = 1_000_000;
 /// First class id handed to loader-defined classes.
 const FIRST_CUSTOM_CLASS_ID: u32 = 100;
+
+/// Heap class id for shim-allocated `java/util/Optional` objects.
+pub const SHIM_CLASS_OPTIONAL: ClassId = ClassId(910);
+/// Heap class id for shim-allocated `java/util/Iterator` objects.
+pub const SHIM_CLASS_ITERATOR: ClassId = ClassId(911);
+/// Heap class id for shim-allocated `ResourceLocation` objects.
+pub const SHIM_CLASS_RESOURCE_LOCATION: ClassId = ClassId(912);
+/// Heap class id for shim-allocated `BlockPos` objects.
+pub const SHIM_CLASS_BLOCK_POS: ClassId = ClassId(913);
+/// Heap class id for shim-allocated `ItemStack` objects.
+pub const SHIM_CLASS_ITEM_STACK: ClassId = ClassId(914);
+/// Heap class id for shim-allocated `CompoundTag` objects.
+pub const SHIM_CLASS_COMPOUND_TAG: ClassId = ClassId(915);
+/// Heap class id for shim-allocated boxed `java/lang/Integer` objects.
+pub const SHIM_CLASS_INTEGER: ClassId = ClassId(919);
+/// Heap class id for shim-allocated boxed `java/lang/Long` objects.
+pub const SHIM_CLASS_LONG: ClassId = ClassId(920);
+/// Heap class id for shim-allocated boxed `java/lang/Boolean` objects.
+pub const SHIM_CLASS_BOOLEAN: ClassId = ClassId(921);
 
 fn invalid(msg: impl Into<String>) -> ClassLoadError {
     ClassLoadError::InvalidBytecode(msg.into())
@@ -514,7 +548,29 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
             code,
         });
     }
-    cur.skip_attributes()?;
+    let mut bootstrap_methods: Vec<BootstrapMethod> = Vec::new();
+    let class_attr_count = cur.u16()?;
+    for _ in 0..class_attr_count {
+        let attr_name = cp_utf8(&cp, cur.u16()?)?;
+        let len = cur.u32()? as usize;
+        let payload = cur.take(len)?;
+        if attr_name == "BootstrapMethods" {
+            let mut boot_cur = Cursor::new(payload);
+            let boot_count = boot_cur.u16()?;
+            for _ in 0..boot_count {
+                let method_handle_index = boot_cur.u16()?;
+                let arg_count = usize::from(boot_cur.u16()?);
+                let mut arguments = Vec::with_capacity(arg_count);
+                for _ in 0..arg_count {
+                    arguments.push(boot_cur.u16()?);
+                }
+                bootstrap_methods.push(BootstrapMethod {
+                    method_handle_index,
+                    arguments,
+                });
+            }
+        }
+    }
     let mut instance_field_slots = BTreeMap::new();
     let mut slot = 0_usize;
     for field in &fields {
@@ -541,6 +597,7 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
         methods,
         instance_field_slots,
         vtable,
+        bootstrap_methods,
     })
 }
 
@@ -569,6 +626,7 @@ pub struct ModClassLoader {
     next_class_id: u32,
     initialized: BTreeSet<String>,
     init_stack: Vec<String>,
+    arrays: BTreeMap<ObjHandle, Vec<JValue>>,
 }
 
 impl ModClassLoader {
@@ -614,6 +672,156 @@ impl ModClassLoader {
             (owner.to_owned(), name.to_owned(), descriptor.to_owned()),
             shim,
         );
+    }
+
+    /// Bulk-loads raw `.class` bytes (e.g. extracted from a mod
+    /// `.jar`); returns `(loaded_ok, skipped_err)` and never fails
+    /// the whole batch because of one malformed entry.
+    pub fn load_classes_batch(&mut self, entries: &[Vec<u8>]) -> (usize, usize) {
+        let mut ok = 0_usize;
+        let mut skipped = 0_usize;
+        for entry in entries {
+            match self.define_class_bytes(entry) {
+                Ok(_) => ok += 1,
+                Err(_) => skipped += 1,
+            }
+        }
+        (ok, skipped)
+    }
+
+    /// Every registered shim key `(owner, name, descriptor)`, sorted,
+    /// so coverage tools can measure shim coverage against any jar.
+    pub fn registered_shim_keys(&self) -> Vec<(String, String, String)> {
+        self.shims.keys().cloned().collect()
+    }
+
+    /// Whether any shim is registered for `(class_name, "<init>", _)`.
+    fn has_shim_init(&self, class_name: &str) -> bool {
+        self.shims
+            .keys()
+            .any(|(owner, name, _)| owner == class_name && name == "<init>")
+    }
+
+    /// Allocates a side-table array on the heap with `len` copies of
+    /// `default`; the handle has no heap fields (elements live in
+    /// [`Self::arrays`]).
+    fn alloc_array(
+        &mut self,
+        rt: &mut McRuntime,
+        len: usize,
+        default: JValue,
+    ) -> ObjHandle {
+        let handle = rt.heap.alloc_instance(ClassId(8), 0);
+        self.arrays.insert(handle, vec![default; len]);
+        handle
+    }
+
+    fn array_len(&self, rt: &McRuntime, handle: ObjHandle) -> Result<usize, ClassLoadError> {
+        if let Some(elements) = self.arrays.get(&handle) {
+            return Ok(elements.len());
+        }
+        rt.heap
+            .int_array_len(handle)
+            .map_err(|err| invalid(format!("arraylength on non-array: {err:?}")))
+    }
+
+    fn array_get(
+        &self,
+        rt: &McRuntime,
+        handle: ObjHandle,
+        index: usize,
+    ) -> Result<JValue, ClassLoadError> {
+        if let Some(elements) = self.arrays.get(&handle) {
+            return elements
+                .get(index)
+                .copied()
+                .ok_or_else(|| invalid(format!("array index {index} out of bounds")));
+        }
+        rt.heap
+            .int_array_get(handle, index)
+            .map(JValue::I32)
+            .map_err(|err| invalid(format!("array load on non-array: {err:?}")))
+    }
+
+    fn array_set(
+        &mut self,
+        rt: &mut McRuntime,
+        handle: ObjHandle,
+        index: usize,
+        value: JValue,
+    ) -> Result<(), ClassLoadError> {
+        if let Some(elements) = self.arrays.get_mut(&handle) {
+            return elements
+                .get_mut(index)
+                .map(|slot| *slot = value)
+                .ok_or_else(|| invalid(format!("array index {index} out of bounds")));
+        }
+        match value.as_i32() {
+            Some(int_value) => rt
+                .heap
+                .int_array_set(handle, index, int_value)
+                .map_err(|err| invalid(format!("array store on non-array: {err:?}"))),
+            None => Err(invalid("array store on non-array")),
+        }
+    }
+
+    /// `instanceof` name check: loaded-class hierarchy (superclass
+    /// chain + interfaces) or the well-known/shim heap class mapping.
+    fn is_instance_of_name(
+        &self,
+        handle: ObjHandle,
+        target: &str,
+        rt: &McRuntime,
+    ) -> bool {
+        if !rt.heap.is_live(handle) {
+            return false;
+        }
+        if target == "java/lang/Object" {
+            return true;
+        }
+        let mut candidates: Vec<String> = Vec::new();
+        if let Ok(concrete) = self.concrete_class_of(handle, rt) {
+            candidates.extend(self.chain_top_down(&concrete));
+        } else if let Some(class_id) = rt.heap.class_id_of(handle) {
+            let names: &[&str] = match class_id {
+                CLASS_OBJECT => &["java/lang/Object"],
+                CLASS_STRING => &["java/lang/String"],
+                CLASS_ARRAY_LIST => &["java/util/ArrayList", "java/util/List"],
+                CLASS_HASH_MAP => &["java/util/HashMap", "java/util/Map"],
+                CLASS_BLOCK_POS => &["net/minecraft/core/BlockPos"],
+                CLASS_ITEM_STACK => &["net/minecraft/world/item/ItemStack"],
+                CLASS_LEVEL => &["net/minecraft/world/level/Level"],
+                SHIM_CLASS_OPTIONAL => &["java/util/Optional"],
+                SHIM_CLASS_ITERATOR => &["java/util/Iterator"],
+                SHIM_CLASS_RESOURCE_LOCATION => {
+                    &["net/minecraft/resources/ResourceLocation"]
+                }
+                SHIM_CLASS_BLOCK_POS => &["net/minecraft/core/BlockPos"],
+                SHIM_CLASS_ITEM_STACK => &["net/minecraft/world/item/ItemStack"],
+                SHIM_CLASS_COMPOUND_TAG => &["net/minecraft/nbt/CompoundTag"],
+                SHIM_CLASS_INTEGER => &["java/lang/Integer", "java/lang/Number"],
+                SHIM_CLASS_LONG => &["java/lang/Long", "java/lang/Number"],
+                SHIM_CLASS_BOOLEAN => &["java/lang/Boolean"],
+                _ => &[],
+            };
+            candidates.extend(names.iter().map(|name| (*name).to_owned()));
+        }
+        let mut idx = 0_usize;
+        while idx < candidates.len() {
+            let name = candidates[idx].clone();
+            if name == target {
+                return true;
+            }
+            if let Some(class) = self.classes.get(&name) {
+                for interface in &class.interfaces {
+                    if !candidates.contains(interface) {
+                        candidates.push(interface.clone());
+                    }
+                }
+            }
+            idx += 1;
+        }
+        false
     }
 
     /// The loaded class with this internal name, if any.
@@ -1196,7 +1404,15 @@ impl ModClassLoader {
                     .or_else(|| self.call_shim(concrete, name, descriptor, &shim_args, rt))
                 {
                     Some(result) => result,
-                    None => Err(err),
+                    None => {
+                        if matches!(err, ClassLoadError::ClassNotFound(_)) {
+                            Err(ClassLoadError::MethodNotFound(format!(
+                                "{owner}.{name}{descriptor}"
+                            )))
+                        } else {
+                            Err(err)
+                        }
+                    }
                 }
             }
         }
@@ -1210,10 +1426,10 @@ impl ModClassLoader {
         args_in: &[JValue],
         rt: &mut McRuntime,
     ) -> Result<Option<JValue>, ClassLoadError> {
-        let cp: Vec<CpEntry> = self
+        let (cp, bootstrap_methods): (Vec<CpEntry>, Vec<BootstrapMethod>) = self
             .classes
             .get(defining_class)
-            .map(|class| class.const_pool.clone())
+            .map(|class| (class.const_pool.clone(), class.bootstrap_methods.clone()))
             .ok_or_else(|| ClassLoadError::ClassNotFound(defining_class.to_owned()))?;
         let code = method.code.clone();
         let frame_desc = method.descriptor.clone();
@@ -1236,6 +1452,10 @@ impl ModClassLoader {
                 0x01 => stack.push(JValue::Null),
                 0x02 => stack.push(JValue::I32(-1)),
                 0x03..=0x08 => stack.push(JValue::I32(i32::from(op - 0x03))),
+                0x09 => stack.push(JValue::I64(0)),
+                0x0A => stack.push(JValue::I64(1)),
+                0x0B..=0x0D => stack.push(JValue::F64(f64::from(op - 0x0B))),
+                0x0E..=0x0F => stack.push(JValue::F64(f64::from(op - 0x0E))),
                 0x10 => {
                     let value = read_u8(&code, &mut pc)? as i8;
                     stack.push(JValue::I32(i32::from(value)));
@@ -1269,12 +1489,31 @@ impl ModClassLoader {
                     stack.push(local_get(&locals, index));
                 }
                 0x18 => {
-                    let index = usize::from(read_u16(&code, &mut pc)?);
+                    let index = usize::from(read_u8(&code, &mut pc)?);
                     stack.push(local_get(&locals, index));
                 }
                 0x1A..=0x2D => {
                     let index = usize::from((op - 0x1A) % 4);
                     stack.push(local_get(&locals, index));
+                }
+                0x2E..=0x35 => {
+                    let index = pop_i32(&mut stack)?;
+                    let array = pop(&mut stack)?;
+                    let handle = match array {
+                        JValue::Ref(handle) => handle,
+                        _ => return Err(invalid("array load on non-reference")),
+                    };
+                    if index < 0 {
+                        return Err(invalid(format!("array index {index} out of bounds")));
+                    }
+                    let value = self.array_get(rt, handle, index as usize)?;
+                    stack.push(match op {
+                        0x2F | 0x33 => match value {
+                            JValue::I64(long_value) => JValue::F64(long_value as f64),
+                            other => other,
+                        },
+                        _ => value,
+                    });
                 }
                 0x36 | 0x37 | 0x38 | 0x3A => {
                     let index = usize::from(read_u8(&code, &mut pc)?);
@@ -1282,7 +1521,7 @@ impl ModClassLoader {
                     local_set(&mut locals, index, value);
                 }
                 0x39 => {
-                    let index = usize::from(read_u16(&code, &mut pc)?);
+                    let index = usize::from(read_u8(&code, &mut pc)?);
                     let value = pop(&mut stack)?;
                     local_set(&mut locals, index, value);
                 }
@@ -1291,12 +1530,57 @@ impl ModClassLoader {
                     let value = pop(&mut stack)?;
                     local_set(&mut locals, index, value);
                 }
+                0x4F..=0x56 => {
+                    let value = pop(&mut stack)?;
+                    let index = pop_i32(&mut stack)?;
+                    let array = pop(&mut stack)?;
+                    let handle = match array {
+                        JValue::Ref(handle) => handle,
+                        _ => return Err(invalid("array store on non-reference")),
+                    };
+                    if index < 0 {
+                        return Err(invalid(format!("array index {index} out of bounds")));
+                    }
+                    self.array_set(rt, handle, index as usize, value)?;
+                }
                 0x57 => {
                     pop(&mut stack)?;
+                }
+                0x58 => {
+                    let top = pop(&mut stack)?;
+                    if !matches!(top, JValue::I64(_) | JValue::F64(_)) {
+                        pop(&mut stack)?;
+                    }
                 }
                 0x59 => {
                     let value = *stack.last().ok_or(ClassLoadError::StackUnderflow)?;
                     stack.push(value);
+                }
+                0x5A => {
+                    let top = *stack.last().ok_or(ClassLoadError::StackUnderflow)?;
+                    let second = *stack
+                        .get(stack.len().wrapping_sub(2))
+                        .ok_or(ClassLoadError::StackUnderflow)?;
+                    stack.pop();
+                    stack.pop();
+                    stack.push(top);
+                    stack.push(second);
+                    stack.push(top);
+                }
+                0x5C => {
+                    if stack.is_empty() {
+                        return Err(ClassLoadError::StackUnderflow);
+                    }
+                    let top = *stack.last().ok_or(ClassLoadError::StackUnderflow)?;
+                    if matches!(top, JValue::I64(_) | JValue::F64(_)) {
+                        stack.push(top);
+                    } else {
+                        let second = *stack
+                            .get(stack.len().wrapping_sub(2))
+                            .ok_or(ClassLoadError::StackUnderflow)?;
+                        stack.push(second);
+                        stack.push(top);
+                    }
                 }
                 0x5F => {
                     if stack.len() < 2 {
@@ -1315,6 +1599,18 @@ impl ModClassLoader {
                 0x75 => {
                     let value = pop_i64(&mut stack)?;
                     stack.push(JValue::I64(value.wrapping_neg()));
+                }
+                0x76 | 0x77 => {
+                    self.exec_arith(op, &mut stack)?;
+                }
+                0x78..=0x83 => {
+                    self.exec_bitwise(op, &mut stack)?;
+                }
+                0x85..=0x93 => {
+                    exec_conversion(op, &mut stack)?;
+                }
+                0x94..=0x98 => {
+                    exec_compare(op, &mut stack)?;
                 }
                 0x84 => {
                     let index = usize::from(read_u8(&code, &mut pc)?);
@@ -1367,9 +1663,61 @@ impl ModClassLoader {
                     let offset = read_branch(&code, &mut pc, opcode_pc)?;
                     pc = branch_target(&code, opcode_pc, offset)?;
                 }
+                0xAA => {
+                    let padding = (4 - ((opcode_pc + 1) % 4)) % 4;
+                    for _ in 0..padding {
+                        read_u8(&code, &mut pc)?;
+                    }
+                    let default = read_i32_code(&code, &mut pc)?;
+                    let low = read_i32_code(&code, &mut pc)?;
+                    let high = read_i32_code(&code, &mut pc)?;
+                    let key = pop_i32(&mut stack)?;
+                    let count = if high >= low {
+                        (high as i64 - low as i64 + 1) as usize
+                    } else {
+                        0
+                    };
+                    let mut chosen = default;
+                    for i in 0..count {
+                        let offset = read_i32_code(&code, &mut pc)?;
+                        if key >= low && key as i64 - low as i64 == i as i64 {
+                            chosen = offset;
+                        }
+                    }
+                    let target = opcode_pc as i32 + chosen;
+                    pc = branch_target(&code, opcode_pc, target as usize)?;
+                }
+                0xAB => {
+                    let padding = (4 - ((opcode_pc + 1) % 4)) % 4;
+                    for _ in 0..padding {
+                        read_u8(&code, &mut pc)?;
+                    }
+                    let default = read_i32_code(&code, &mut pc)?;
+                    let npairs = read_i32_code(&code, &mut pc)?;
+                    let key = pop_i32(&mut stack)?;
+                    let mut chosen = default;
+                    for _ in 0..npairs.max(0) {
+                        let match_key = read_i32_code(&code, &mut pc)?;
+                        let offset = read_i32_code(&code, &mut pc)?;
+                        if match_key == key {
+                            chosen = offset;
+                        }
+                    }
+                    let target = opcode_pc as i32 + chosen;
+                    pc = branch_target(&code, opcode_pc, target as usize)?;
+                }
+                0xC6 | 0xC7 => {
+                    let offset = read_branch(&code, &mut pc, opcode_pc)?;
+                    let value = pop(&mut stack)?;
+                    let is_null = matches!(value, JValue::Null)
+                        || matches!(value, JValue::Ref(handle) if handle.is_null());
+                    if is_null == (op == 0xC6) {
+                        pc = branch_target(&code, opcode_pc, offset)?;
+                    }
+                }
                 0xAC => return Ok(Some(JValue::I32(pop_i32(&mut stack)?))),
                 0xAD => return Ok(Some(JValue::I64(pop_i64(&mut stack)?))),
-                0xAE => return Ok(Some(JValue::F64(pop_f64(&mut stack)?))),
+                0xAE | 0xAF => return Ok(Some(JValue::F64(pop_f64(&mut stack)?))),
                 0xB0 => {
                     let value = pop(&mut stack)?;
                     return Ok(Some(value));
@@ -1476,15 +1824,167 @@ impl ModClassLoader {
                         }
                     }
                 }
+                0xBA => {
+                    let index = read_u16(&code, &mut pc)?;
+                    read_u8(&code, &mut pc)?;
+                    read_u8(&code, &mut pc)?;
+                    let (bootstrap_idx, idy_name, idy_descriptor) = match cp
+                        .get(usize::from(index))
+                    {
+                        Some(CpEntry::InvokeDynamic {
+                            bootstrap,
+                            index: nat_index,
+                        }) => {
+                            let (name, descriptor) = cp_name_and_type(&cp, *nat_index)?;
+                            (*bootstrap, name, descriptor)
+                        }
+                        slot => {
+                            return Err(invalid(format!(
+                                "invokedynamic index {index} is not InvokeDynamic: {slot:?}"
+                            )));
+                        }
+                    };
+                    let params = method_param_count(&idy_descriptor)?;
+                    let mut idy_args: Vec<JValue> = Vec::with_capacity(params);
+                    for _ in 0..params {
+                        idy_args.push(pop(&mut stack)?);
+                    }
+                    idy_args.reverse();
+                    let bootstrap = bootstrap_methods.get(usize::from(bootstrap_idx));
+                    let is_concat = bootstrap
+                        .and_then(|entry| {
+                            match cp.get(usize::from(entry.method_handle_index)) {
+                                Some(CpEntry::MethodHandle { index, .. }) => {
+                                    cp_member_ref(&cp, *index).ok()
+                                }
+                                _ => None,
+                            }
+                        })
+                        .map(|(owner, name, _)| {
+                            owner == "java/lang/invoke/StringConcatFactory"
+                                && name == "makeConcatWithConstants"
+                        })
+                        .unwrap_or(false);
+                    if is_concat {
+                        let recipe = bootstrap
+                            .and_then(|entry| entry.arguments.first().copied())
+                            .and_then(|arg_index| match cp.get(usize::from(arg_index)) {
+                                Some(CpEntry::String { string_index }) => {
+                                    cp_utf8(&cp, *string_index).ok()
+                                }
+                                _ => None,
+                            })
+                            .ok_or_else(|| {
+                                invalid("StringConcatFactory missing recipe string")
+                            })?;
+                        let mut out = String::new();
+                        let mut arg_iter = idy_args.iter();
+                        for ch in recipe.chars() {
+                            if ch == '\u{1}' {
+                                if let Some(value) = arg_iter.next() {
+                                    out.push_str(&indy_arg_string(*value, rt));
+                                }
+                            } else {
+                                out.push(ch);
+                            }
+                        }
+                        let handle = rt.heap.alloc_string(out);
+                        stack.push(JValue::Ref(handle));
+                    } else if let Some(result) = self.call_shim(
+                        "<invokedynamic>",
+                        &idy_name,
+                        &idy_descriptor,
+                        &idy_args,
+                        rt,
+                    ) {
+                        if method_return_type(&idy_descriptor)? != 'V' {
+                            match result? {
+                                Some(value) => stack.push(value),
+                                None => {
+                                    return Err(invalid(format!(
+                                        "invokedynamic {idy_name}{idy_descriptor} returned no value"
+                                    )));
+                                }
+                            }
+                        }
+                    } else {
+                        return Err(invalid(format!(
+                            "unsupported invokedynamic {idy_name}{idy_descriptor} at {opcode_pc} in {defining_class}.{frame_name}{frame_desc}"
+                        )));
+                    }
+                }
+                0xC0 => {
+                    read_u16(&code, &mut pc)?;
+                    let value = pop(&mut stack)?;
+                    stack.push(value);
+                }
+                0xC1 => {
+                    let index = read_u16(&code, &mut pc)?;
+                    let target = cp_class_name(&cp, index)?;
+                    let value = pop(&mut stack)?;
+                    let result = match value {
+                        JValue::Null => 0,
+                        JValue::Ref(handle) if handle.is_null() => 0,
+                        JValue::Ref(handle) => {
+                            i32::from(self.is_instance_of_name(handle, &target, rt))
+                        }
+                        _ => 0,
+                    };
+                    stack.push(JValue::I32(result));
+                }
+                0xC2 | 0xC3 => {
+                    pop(&mut stack)?;
+                }
+                0xBC => {
+                    let atype = read_u8(&code, &mut pc)?;
+                    let count = pop_i32(&mut stack)?;
+                    if count < 0 {
+                        return Err(invalid(format!("newarray negative count {count}")));
+                    }
+                    let default = match atype {
+                        4 | 5 | 8 | 9 | 10 => JValue::I32(0),
+                        6 | 7 => JValue::F64(0.0),
+                        11 => JValue::I64(0),
+                        other => {
+                            return Err(invalid(format!("newarray bad atype {other}")));
+                        }
+                    };
+                    let handle =
+                        self.alloc_array(rt, count as usize, default);
+                    stack.push(JValue::Ref(handle));
+                }
+                0xBD => {
+                    read_u16(&code, &mut pc)?;
+                    let count = pop_i32(&mut stack)?;
+                    if count < 0 {
+                        return Err(invalid(format!("anewarray negative count {count}")));
+                    }
+                    let handle = self.alloc_array(rt, count as usize, JValue::Null);
+                    stack.push(JValue::Ref(handle));
+                }
+                0xBE => {
+                    let array = pop(&mut stack)?;
+                    let handle = match array {
+                        JValue::Ref(handle) => handle,
+                        _ => return Err(invalid("arraylength on non-reference")),
+                    };
+                    let len = self.array_len(rt, handle)?;
+                    stack.push(JValue::I32(len as i32));
+                }
                 0xBB => {
                     let index = read_u16(&code, &mut pc)?;
                     let class_name = cp_class_name(&cp, index)?;
-                    if !self.classes.contains_key(&class_name) {
+                    if self.classes.contains_key(&class_name) {
+                        self.ensure_for_access(&class_name, Some(defining_class), rt)?;
+                        let handle = self.allocate_loaded(&class_name, rt)?;
+                        stack.push(JValue::Ref(handle));
+                    } else if self.has_shim_init(&class_name) {
+                        let class_id = self.ensure_class_id(&class_name);
+                        let handle = rt.heap.alloc_instance(class_id, 8);
+                        stack.push(JValue::Ref(handle));
+                    } else {
                         return Err(ClassLoadError::ClassNotFound(class_name));
                     }
-                    self.ensure_for_access(&class_name, Some(defining_class), rt)?;
-                    let handle = self.allocate_loaded(&class_name, rt)?;
-                    stack.push(JValue::Ref(handle));
                 }
                 other => {
                     return Err(invalid(format!(
@@ -1513,7 +2013,80 @@ impl ModClassLoader {
         }
     }
 
+    fn exec_bitwise(&self, op: u8, stack: &mut Vec<JValue>) -> Result<(), ClassLoadError> {
+        // Long forms: 0x79 lshl, 0x7B lshr, 0x7D lushr, 0x7F land,
+        // 0x81 lor, 0x83 lxor. Shifts take an i32 shift distance.
+        if matches!(op, 0x79 | 0x7B | 0x7D) {
+            let shift = pop_i32(stack)? as u32 & 63;
+            let lhs = pop_i64(stack)?;
+            let value = match op {
+                0x79 => lhs.wrapping_shl(shift),
+                0x7B => lhs.wrapping_shr(shift),
+                _ => (lhs as u64).wrapping_shr(shift) as i64,
+            };
+            stack.push(JValue::I64(value));
+            return Ok(());
+        }
+        if matches!(op, 0x7F | 0x81 | 0x83) {
+            let rhs = pop_i64(stack)?;
+            let lhs = pop_i64(stack)?;
+            let value = match op {
+                0x7F => lhs & rhs,
+                0x81 => lhs | rhs,
+                _ => lhs ^ rhs,
+            };
+            stack.push(JValue::I64(value));
+            return Ok(());
+        }
+        if matches!(op, 0x78 | 0x7A | 0x7C) {
+            let shift = pop_i32(stack)? as u32 & 31;
+            let lhs = pop_i32(stack)?;
+            let value = match op {
+                0x78 => lhs.wrapping_shl(shift),
+                0x7A => lhs.wrapping_shr(shift),
+                _ => (lhs as u32).wrapping_shr(shift) as i32,
+            };
+            stack.push(JValue::I32(value));
+            return Ok(());
+        }
+        let rhs = pop_i32(stack)?;
+        let lhs = pop_i32(stack)?;
+        let value = match op {
+            0x7E => lhs & rhs,
+            0x80 => lhs | rhs,
+            0x82 => lhs ^ rhs,
+            _ => {
+                return Err(invalid(format!(
+                    "unsupported bitwise opcode 0x{op:02x}"
+                )));
+            }
+        };
+        stack.push(JValue::I32(value));
+        Ok(())
+    }
+
     fn exec_arith(&self, op: u8, stack: &mut Vec<JValue>) -> Result<(), ClassLoadError> {
+        if matches!(op, 0x76 | 0x77) {
+            let value = pop_f64(stack)?;
+            stack.push(JValue::F64(-value));
+            return Ok(());
+        }
+        if matches!(
+            op,
+            0x62 | 0x63 | 0x66 | 0x67 | 0x6A | 0x6B | 0x6E | 0x6F | 0x72 | 0x73
+        ) {
+            let rhs = pop_f64(stack)?;
+            let lhs = pop_f64(stack)?;
+            let value = match op {
+                0x62 | 0x63 => lhs + rhs,
+                0x66 | 0x67 => lhs - rhs,
+                0x6A | 0x6B => lhs * rhs,
+                0x6E | 0x6F => lhs / rhs,
+                _ => lhs % rhs,
+            };
+            stack.push(JValue::F64(value));
+            return Ok(());
+        }
         // Long forms sit beside the int forms (0x61/65/69/6D/71).
         if matches!(op, 0x61 | 0x65 | 0x69 | 0x6D | 0x71) {
             let rhs = pop_i64(stack)?;
@@ -1650,4 +2223,90 @@ fn local_set(locals: &mut Vec<JValue>, index: usize, value: JValue) {
         locals.resize(index + 1, JValue::Null);
     }
     locals[index] = value;
+}
+
+fn read_i32_code(code: &[u8], pc: &mut usize) -> Result<i32, ClassLoadError> {
+    let mut bytes = [0_u8; 4];
+    for byte in &mut bytes {
+        *byte = read_u8(code, pc)?;
+    }
+    Ok(i32::from_be_bytes(bytes))
+}
+
+/// Conversions `0x85..=0x93` (`i2l` .. `i2s`).
+fn exec_conversion(op: u8, stack: &mut Vec<JValue>) -> Result<(), ClassLoadError> {
+    let value = match op {
+        0x85 => JValue::I64(i64::from(pop_i32(stack)?)),
+        0x86 => JValue::F64(f64::from(pop_i32(stack)? as f32)),
+        0x87 => JValue::F64(f64::from(pop_i32(stack)?)),
+        0x88 => JValue::I32(pop_i64(stack)? as i32),
+        0x89 => JValue::F64(pop_i64(stack)? as f32 as f64),
+        0x8A => JValue::F64(pop_i64(stack)? as f64),
+        0x8B => JValue::I32(pop_f64(stack)? as i32),
+        0x8C => JValue::I64(pop_f64(stack)? as i64),
+        0x8D => JValue::F64(pop_f64(stack)? as f32 as f64),
+        0x8E => JValue::I32(pop_f64(stack)? as i32),
+        0x8F => JValue::I64(pop_f64(stack)? as i64),
+        0x90 => JValue::F64(pop_f64(stack)? as f32 as f64),
+        0x91 => JValue::I32(i32::from(pop_i32(stack)? as i8)),
+        0x92 => JValue::I32(i32::from(pop_i32(stack)? as u16)),
+        0x93 => JValue::I32(i32::from(pop_i32(stack)? as i16)),
+        _ => return Err(invalid(format!("unsupported conversion opcode 0x{op:02x}"))),
+    };
+    stack.push(value);
+    Ok(())
+}
+
+/// Comparisons `0x94..=0x98` (`lcmp`, `fcmpl/g`, `dcmpl/g`); NaN
+/// compares less for the `l` forms and greater for the `g` forms.
+fn exec_compare(op: u8, stack: &mut Vec<JValue>) -> Result<(), ClassLoadError> {
+    let value = if op == 0x94 {
+        let rhs = pop_i64(stack)?;
+        let lhs = pop_i64(stack)?;
+        lhs.cmp(&rhs) as i32
+    } else {
+        let rhs = pop_f64(stack)?;
+        let lhs = pop_f64(stack)?;
+        let greater_on_nan = matches!(op, 0x96 | 0x98);
+        if lhs.is_nan() || rhs.is_nan() {
+            if greater_on_nan { 1 } else { -1 }
+        } else {
+            lhs.partial_cmp(&rhs)
+                .map_or(0, |ord| ord as i32)
+        }
+    };
+    stack.push(JValue::I32(value));
+    Ok(())
+}
+
+fn format_float(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".to_owned();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 {
+            "Infinity".to_owned()
+        } else {
+            "-Infinity".to_owned()
+        };
+    }
+    if value.fract() == 0.0 && value.abs() < 1.0e15 {
+        format!("{value:.1}")
+    } else {
+        format!("{value}")
+    }
+}
+
+/// Stringifies one `invokedynamic` concat argument.
+fn indy_arg_string(value: JValue, rt: &McRuntime) -> String {
+    match value {
+        JValue::Null => "null".to_owned(),
+        JValue::I32(int_value) => int_value.to_string(),
+        JValue::I64(long_value) => long_value.to_string(),
+        JValue::F64(float_value) => format_float(float_value),
+        JValue::Ref(handle) => rt
+            .heap
+            .java_string(handle)
+            .map_or_else(|_| "null".to_owned(), ToOwned::to_owned),
+    }
 }
