@@ -34,13 +34,16 @@ use mchyper_jvmrt::host_abi::default_host_hooks;
 use mchyper_jvmrt::mc_thunks::{McRuntime, mc_thunk_hooks, register_all_extended_hooks};
 use mchyper_jvmrt::opt_hooks::opt_host_hooks;
 use mchyper_mmt::access_widener::{PackAccessPlan, scan_pack_access_rules};
-use mchyper_mmt::auto_map::{AutoMapRequest, AutoMapSummary, generate_pack_auto_map};
+use mchyper_mmt::auto_map::{AutoMapSummary, family_code, load_or_generate_pack_auto_map};
 use mchyper_mmt::coexist::{ALL_FAMILIES, CoexistenceAction, CoexistencePlan, analyze_coexistence};
 use mchyper_mmt::content_registry::{PackContentRegistry, load_or_extract_pack_content_registry};
 use mchyper_mmt::kubejs_recipes::apply_kubejs_scripts;
 use mchyper_mmt::loader::{ModLoader, detect_mod_descriptor};
 use mchyper_mmt::pack_config::{PackConfigInventory, inspect_pack_configs};
 use mchyper_mmt::pack_import::{ServerPackProfile, inspect_existing_server};
+pub use mchyper_mmt::pack_pipeline::{
+    PackPipelineRequest, PackRuntimePlan, prepare_pack_runtime_plan,
+};
 use mchyper_mmt::plugin_bridge::{PluginRegistry, parse_plugin_jar};
 
 use crate::server::{HyperServer, ServerConfig, StreamConfig};
@@ -877,6 +880,31 @@ fn path_is_inside(child: &Path, parent: &Path) -> bool {
     child != parent && child.starts_with(&parent)
 }
 
+/// Prepares a unified 7-stage read-only [`PackRuntimePlan`] for an existing
+/// modpack directory, storing all disk caches strictly inside `cache_dir`
+/// (refusing `cache_dir` inside or equal to `pack_dir`).
+pub fn prepare_dropin_runtime_plan(
+    pack_dir: &Path,
+    cache_dir: &Path,
+    auto_map_max_jars: usize,
+) -> Result<PackRuntimePlan, String> {
+    if absolutize_lexical(cache_dir) == absolutize_lexical(pack_dir)
+        || path_is_inside(cache_dir, pack_dir)
+    {
+        return Err(format!(
+            "pack runtime cache dir must be outside the pack folder: {}",
+            cache_dir.display()
+        ));
+    }
+    prepare_pack_runtime_plan(&PackPipelineRequest {
+        pack_dir: pack_dir.to_path_buf(),
+        cache_dir: cache_dir.to_path_buf(),
+        auto_map_max_jars,
+        apply_kubejs: true,
+    })
+    .map_err(|error| error.to_string())
+}
+
 /// Small stable FNV-1a hash used only for cache marker file names.
 fn fnv1a_hex(text: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1312,6 +1340,7 @@ pub struct DropInVanillaSession {
     mc_runtime: McRuntime,
     auto_map_summary: Option<AutoMapSummary>,
     auto_map_jsonl_path: Option<PathBuf>,
+    auto_map_cache_hit: bool,
 }
 
 impl DropInVanillaSession {
@@ -1506,6 +1535,13 @@ impl DropInVanillaSession {
         self.auto_map_jsonl_path.as_deref()
     }
 
+    /// Whether the fingerprinted F1–F12 Server Map auto-map was served
+    /// from the warm external disk cache on this boot.
+    #[must_use]
+    pub fn auto_map_cache_hit(&self) -> bool {
+        self.auto_map_cache_hit
+    }
+
     /// Mutable access to [`Self::mc_runtime`].
     pub fn mc_runtime_mut(&mut self) -> &mut McRuntime {
         &mut self.mc_runtime
@@ -1525,7 +1561,7 @@ impl DropInVanillaSession {
     #[must_use]
     pub fn banner(&self) -> String {
         format!(
-            "{}\nmchyper-server listening on {} (pure Rust, zero JVM, drop-in pack, vanilla session) loaded_plugins={} plugin_commands={} aot_cache={} aot_jars={} aot_methods={} aot_cache_hits={} aot_o_bytes={} aot_classes_suppressed={} aot_manifest_symbols={} content_cache_hit={} content_blocks={} content_items={} content_recipes={} kubejs_removed={} kubejs_added={} save_world={} multiplayer={}",
+            "{}\nmchyper-server listening on {} (pure Rust, zero JVM, drop-in pack, vanilla session) loaded_plugins={} plugin_commands={} aot_cache={} aot_jars={} aot_methods={} aot_cache_hits={} aot_o_bytes={} aot_classes_suppressed={} aot_manifest_symbols={} content_cache_hit={} content_blocks={} content_items={} content_recipes={} kubejs_removed={} kubejs_added={} save_world={} multiplayer={} auto_map_cache_hit={}",
             format_coexistence_banner(&self.report),
             self.server.addr(),
             self.loaded_plugins,
@@ -1545,6 +1581,7 @@ impl DropInVanillaSession {
             self.kubejs_recipes_added,
             self.save_world,
             self.multiplayer_visibility,
+            self.auto_map_cache_hit,
         )
     }
 
@@ -1659,21 +1696,30 @@ fn start_dropin_core(
     let report = inspect_pack_dir(dir, None)?;
     let properties = report.properties.clone();
     let marker = record_aot_cache_readiness(dir, &report, &cache_dir)?;
-    let (auto_map_summary, auto_map_jsonl_path) = if options.auto_map_limit > 0 {
-        let out_jsonl = cache_dir.join(format!(
-            "auto-map-{}.jsonl",
-            fnv1a_hex(&dir.to_string_lossy())
-        ));
-        let (_rows, summary) = generate_pack_auto_map(&AutoMapRequest {
-            pack_dir: dir.to_path_buf(),
-            out_jsonl: Some(out_jsonl.clone()),
-            max_jars: options.auto_map_limit,
-            respect_trumps_suppressions: true,
-        })
-        .map_err(|error| format!("auto-map generation failed: {error}"))?;
-        (Some(summary), Some(out_jsonl))
+    let (auto_map_summary, auto_map_jsonl_path, auto_map_cache_hit) = if options.auto_map_limit > 0
+    {
+        let cached =
+            load_or_generate_pack_auto_map(dir, &cache_dir, options.auto_map_limit, true)
+                .map_err(|error| format!("auto-map generation failed: {error}"))?;
+        let summary = cached.summary.unwrap_or_else(|| {
+            let mut family_counts = BTreeMap::new();
+            for row in cached.corpus.rows() {
+                *family_counts
+                    .entry(family_code(row.family).to_string())
+                    .or_insert(0) += 1;
+            }
+            AutoMapSummary {
+                jars_scanned: 0,
+                methods_scanned: 0,
+                rows_generated: cached.corpus.len(),
+                classes_suppressed: report.coexistence.suppressed_mixin_entries.len(),
+                family_counts,
+                elapsed_ms: cached.elapsed_ms,
+            }
+        });
+        (Some(summary), Some(cached.jsonl_path), cached.cache_hit)
     } else {
-        (None, None)
+        (None, None, false)
     };
     // Live native AOT: lift + compile up to `aot_compile_limit` real
     // mod jars from mods/ into ELF/COFF .o files + `manifest.mchaot`
@@ -1802,5 +1848,6 @@ fn start_dropin_core(
         mc_runtime,
         auto_map_summary,
         auto_map_jsonl_path,
+        auto_map_cache_hit,
     })
 }
