@@ -7,9 +7,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read as _};
-use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, UNIX_EPOCH};
 
+use mchyper_ir::sha256::sha256;
 use serde_json::Value;
 
 /// One extracted recipe, normalised across eras and loaders.
@@ -598,13 +600,26 @@ fn scan_loose_dir(dir: &Path, out: &mut Partial) {
 
 // ------------------------------------------------------------ public API
 
-/// Extracts the full content registry of a pack folder, a `mods/`
-/// folder, a datapack folder, or a single `.jar`/`.zip` archive.
-/// Read-only, parallel across CPU cores, deterministic output.
-pub fn extract_pack_content_registry(
+/// Result of loading a pack content registry from disk cache or
+/// extracting it fresh on cache miss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedContentResult {
+    /// Extracted or cached pack content registry.
+    pub registry: PackContentRegistry,
+    /// `true` when served from a valid on-disk cache file.
+    pub cache_hit: bool,
+    /// Size in bytes of the on-disk cache file.
+    pub cache_bytes: usize,
+    /// Wall time of the load-or-extract call in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+/// Discovers `.jar` / `.zip` archives and `datapacks` directories under
+/// `pack_or_mods_dir`, matching the exact traversal of
+/// [`extract_pack_content_registry`].
+fn discover_pack_inputs(
     pack_or_mods_dir: &Path,
-) -> Result<PackContentRegistry, io::Error> {
-    let started = Instant::now();
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), io::Error> {
     if !pack_or_mods_dir.exists() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -641,6 +656,608 @@ pub fn extract_pack_content_registry(
     }
     archives.sort();
     archives.dedup();
+    Ok((archives, datapack_dirs))
+}
+
+fn collect_loose_json_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_loose_json_files(&path, out);
+        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+            out.push(path);
+        }
+    }
+}
+
+fn relative_fingerprint_key(root: &Path, path: &Path) -> String {
+    if root.is_file() {
+        return path.file_name().map_or_else(
+            || path.to_string_lossy().replace('\\', "/"),
+            |n| n.to_string_lossy().replace('\\', "/"),
+        );
+    }
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn modified_timestamp(meta: &std::fs::Metadata) -> (u8, u64, u32) {
+    let Ok(mtime) = meta.modified() else {
+        return (0, 0, 0);
+    };
+    match mtime.duration_since(UNIX_EPOCH) {
+        Ok(d) => (0, d.as_secs(), d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            (1, d.as_secs(), d.subsec_nanos())
+        }
+    }
+}
+
+/// Computes a fast, deterministic SHA-256 metadata fingerprint over all
+/// discovered `.jar` / datapack `.zip` / loose datapack `.json` files
+/// under `pack_or_mods_dir` using `(relative_path, size, mtime)`.
+pub fn compute_pack_content_fingerprint(pack_or_mods_dir: &Path) -> Result<[u8; 32], io::Error> {
+    let (archives, datapack_dirs) = discover_pack_inputs(pack_or_mods_dir)?;
+    let mut paths = archives;
+    if pack_or_mods_dir.is_dir() {
+        for dir in &datapack_dirs {
+            collect_loose_json_files(dir, &mut paths);
+        }
+        for sub in ["data", "assets"] {
+            let root_sub = pack_or_mods_dir.join(sub);
+            if root_sub.is_dir() {
+                collect_loose_json_files(&root_sub, &mut paths);
+            }
+        }
+    }
+
+    let mut keyed: Vec<(String, PathBuf)> = paths
+        .into_iter()
+        .map(|p| (relative_fingerprint_key(pack_or_mods_dir, &p), p))
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    keyed.dedup_by(|a, b| a.0 == b.0);
+
+    let mut buf = Vec::with_capacity(keyed.len() * 64);
+    for (rel, full_path) in keyed {
+        let meta = std::fs::metadata(&full_path)?;
+        let (sign, secs, nanos) = modified_timestamp(&meta);
+        let rel_len = u32::try_from(rel.len()).unwrap_or(u32::MAX);
+        buf.extend_from_slice(&rel_len.to_le_bytes());
+        buf.extend_from_slice(rel.as_bytes());
+        buf.extend_from_slice(&meta.len().to_le_bytes());
+        buf.push(sign);
+        buf.extend_from_slice(&secs.to_le_bytes());
+        buf.extend_from_slice(&nanos.to_le_bytes());
+    }
+    Ok(sha256(&buf))
+}
+
+fn hex16(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                out.push(comp);
+            }
+        }
+    }
+    out
+}
+
+fn to_abs_lexical(path: &Path) -> Result<PathBuf, io::Error> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    Ok(lexical_normalize(&joined))
+}
+
+fn resolve_existing_prefix_canonical(path: &Path) -> Result<PathBuf, io::Error> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut existing = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut resolved = if existing.exists() {
+        std::fs::canonicalize(existing)?
+    } else {
+        lexical_normalize(existing)
+    };
+    for comp in tail.into_iter().rev() {
+        if comp == ".." {
+            resolved.pop();
+        } else if comp != "." {
+            resolved.push(comp);
+        }
+    }
+    Ok(resolved)
+}
+
+fn ensure_cache_outside_pack(pack_or_mods_dir: &Path, cache_dir: &Path) -> Result<(), io::Error> {
+    let lex_pack = to_abs_lexical(pack_or_mods_dir)?;
+    let lex_cache = to_abs_lexical(cache_dir)?;
+    if lex_cache.starts_with(&lex_pack) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to place cache_dir ({}) inside pack_or_mods_dir ({})",
+                cache_dir.display(),
+                pack_or_mods_dir.display()
+            ),
+        ));
+    }
+    if pack_or_mods_dir.exists() {
+        let canon_pack = std::fs::canonicalize(pack_or_mods_dir)?;
+        let canon_cache = resolve_existing_prefix_canonical(cache_dir)?;
+        if canon_cache.starts_with(&canon_pack) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to place cache_dir ({}) inside pack_or_mods_dir ({})",
+                    cache_dir.display(),
+                    pack_or_mods_dir.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------ binary codec
+
+const CACHE_MAGIC: &[u8; 8] = b"MCHREG01";
+const CACHE_VERSION: u8 = 1;
+const CACHE_HEADER_LEN: usize = 8 + 1 + 32 + 9 * 8;
+const CACHE_TRAILER_LEN: usize = 8;
+
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x
+}
+
+fn payload_checksum(bytes: &[u8]) -> u64 {
+    let len = bytes.len() as u64;
+    let mut h1 = 0x9e37_79b9_7f4a_7c15u64 ^ len;
+    let mut h2 = 0xc2b2_ae3d_27d4_eb4fu64 ^ len.rotate_left(32);
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for word in chunks {
+        let v = u64::from_le_bytes(*word);
+        h1 = mix64(h1 ^ v).rotate_left(27) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h2 = mix64(h2.wrapping_add(v.rotate_left(31))).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    let mut tail_word = 0u64;
+    for (i, &b) in tail.iter().enumerate() {
+        tail_word |= u64::from(b) << (8 * i);
+    }
+    h1 = mix64(h1 ^ tail_word);
+    h2 = mix64(h2.wrapping_add(tail_word.rotate_left(17)));
+    mix64(h1 ^ h2.rotate_left(32))
+}
+
+fn write_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn write_str(out: &mut Vec<u8>, text: &str) {
+    write_varint(out, text.len() as u64);
+    out.extend_from_slice(text.as_bytes());
+}
+
+fn encode_registry(
+    registry: &PackContentRegistry,
+    fingerprint: &[u8; 32],
+) -> Vec<u8> {
+    let estimated = CACHE_HEADER_LEN
+        + CACHE_TRAILER_LEN
+        + registry.blocks.len() * 28
+        + registry.items.len() * 28
+        + registry.recipes.len() * 128
+        + registry.tags.len() * 64
+        + registry.dimensions.len() * 28;
+    let mut out = Vec::with_capacity(estimated);
+    out.extend_from_slice(CACHE_MAGIC);
+    out.push(CACHE_VERSION);
+    out.extend_from_slice(fingerprint);
+    out.extend_from_slice(&(registry.jars_scanned as u64).to_le_bytes());
+    out.extend_from_slice(&(registry.unparseable_recipes as u64).to_le_bytes());
+    out.extend_from_slice(&(registry.loot_table_count as u64).to_le_bytes());
+    out.extend_from_slice(&registry.elapsed_ms.to_le_bytes());
+    out.extend_from_slice(&(registry.blocks.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(registry.items.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(registry.recipes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(registry.tags.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(registry.dimensions.len() as u64).to_le_bytes());
+
+    for block in &registry.blocks {
+        write_str(&mut out, block);
+    }
+    for item in &registry.items {
+        write_str(&mut out, item);
+    }
+    for recipe in &registry.recipes {
+        write_str(&mut out, &recipe.id);
+        write_str(&mut out, &recipe.recipe_type);
+        write_str(&mut out, &recipe.result_item);
+        out.extend_from_slice(&recipe.result_count.to_le_bytes());
+        write_varint(&mut out, recipe.ingredient_keys.len() as u64);
+        for key in &recipe.ingredient_keys {
+            write_str(&mut out, key);
+        }
+    }
+    for (tag_key, values) in &registry.tags {
+        write_str(&mut out, tag_key);
+        write_varint(&mut out, values.len() as u64);
+        for value in values {
+            write_str(&mut out, value);
+        }
+    }
+    for dim in &registry.dimensions {
+        write_str(&mut out, dim);
+    }
+
+    let checksum = payload_checksum(&out);
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out
+}
+
+struct ByteReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteReader<'a> {
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], io::Error> {
+        let end = self.pos.checked_add(len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "read offset overflow")
+        })?;
+        let slice = self.bytes.get(self.pos..end).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "truncated cache bytes")
+        })?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, io::Error> {
+        let s = self.take(1)?;
+        Ok(s[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, io::Error> {
+        let s = self.take(4)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, io::Error> {
+        let s = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn varint(&mut self) -> Result<usize, io::Error> {
+        let mut acc: u64 = 0;
+        let mut shift: u32 = 0;
+        loop {
+            let b = self.u8()?;
+            if shift >= 63 && b > 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "varint overflow",
+                ));
+            }
+            acc |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return usize::try_from(acc).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "varint exceeds usize")
+                });
+            }
+            shift += 7;
+        }
+    }
+
+    fn string(&mut self) -> Result<String, io::Error> {
+        let len = self.varint()?;
+        let raw = self.take(len)?;
+        let text = std::str::from_utf8(raw).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid utf-8 in cache")
+        })?;
+        Ok(text.to_owned())
+    }
+}
+
+fn checked_count(count: u64, min_entry_bytes: usize) -> Result<(usize, usize), io::Error> {
+    let n = usize::try_from(count).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "section count exceeds usize")
+    })?;
+    let min_bytes = n.checked_mul(min_entry_bytes).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "section size overflow")
+    })?;
+    Ok((n, min_bytes))
+}
+
+fn decode_registry(
+    bytes: &[u8],
+    expected_fingerprint: &[u8; 32],
+) -> Result<PackContentRegistry, io::Error> {
+    if bytes.len() < CACHE_HEADER_LEN + CACHE_TRAILER_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "cache file shorter than header+trailer",
+        ));
+    }
+    let payload_end = bytes.len() - CACHE_TRAILER_LEN;
+    let payload = &bytes[..payload_end];
+    let trailer = &bytes[payload_end..];
+    let stored_checksum = u64::from_le_bytes([
+        trailer[0], trailer[1], trailer[2], trailer[3], trailer[4], trailer[5], trailer[6],
+        trailer[7],
+    ]);
+    if payload_checksum(payload) != stored_checksum {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cache checksum mismatch",
+        ));
+    }
+
+    let mut reader = ByteReader {
+        bytes: payload,
+        pos: 0,
+    };
+    if reader.take(8)? != CACHE_MAGIC.as_slice() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid cache magic",
+        ));
+    }
+    if reader.u8()? != CACHE_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported cache version",
+        ));
+    }
+    if reader.take(32)? != expected_fingerprint.as_slice() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cache fingerprint mismatch",
+        ));
+    }
+
+    let jars_scanned = usize::try_from(reader.u64()?).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "jars_scanned overflows usize")
+    })?;
+    let unparseable_recipes = usize::try_from(reader.u64()?).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unparseable_recipes overflows usize",
+        )
+    })?;
+    let loot_table_count = usize::try_from(reader.u64()?).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "loot_table_count overflows usize",
+        )
+    })?;
+    let elapsed_ms = reader.u64()?;
+
+    let (blocks_len, blocks_min) = checked_count(reader.u64()?, 1)?;
+    let (items_len, items_min) = checked_count(reader.u64()?, 1)?;
+    let (recipes_len, recipes_min) = checked_count(reader.u64()?, 8)?;
+    let (tags_len, tags_min) = checked_count(reader.u64()?, 2)?;
+    let (dims_len, dims_min) = checked_count(reader.u64()?, 1)?;
+
+    let total_min = blocks_min
+        .checked_add(items_min)
+        .and_then(|v| v.checked_add(recipes_min))
+        .and_then(|v| v.checked_add(tags_min))
+        .and_then(|v| v.checked_add(dims_min))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "total size overflow"))?;
+    if total_min > reader.remaining() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "cache counts exceed payload length",
+        ));
+    }
+
+    let mut blocks = Vec::with_capacity(blocks_len);
+    for _ in 0..blocks_len {
+        blocks.push(reader.string()?);
+    }
+
+    let mut items = Vec::with_capacity(items_len);
+    for _ in 0..items_len {
+        items.push(reader.string()?);
+    }
+
+    let mut recipes = Vec::with_capacity(recipes_len);
+    for _ in 0..recipes_len {
+        let id = reader.string()?;
+        let recipe_type = reader.string()?;
+        let result_item = reader.string()?;
+        let result_count = reader.u32()?;
+        let ing_len = reader.varint()?;
+        if ing_len > reader.remaining() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "recipe ingredient count exceeds remaining bytes",
+            ));
+        }
+        let mut ingredient_keys = Vec::with_capacity(ing_len);
+        for _ in 0..ing_len {
+            ingredient_keys.push(reader.string()?);
+        }
+        recipes.push(RecipeEntry {
+            id,
+            recipe_type,
+            result_item,
+            result_count,
+            ingredient_keys,
+        });
+    }
+
+    let mut tags = BTreeMap::new();
+    for _ in 0..tags_len {
+        let key = reader.string()?;
+        let val_len = reader.varint()?;
+        if val_len > reader.remaining() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "tag value count exceeds remaining bytes",
+            ));
+        }
+        let mut values = Vec::with_capacity(val_len);
+        for _ in 0..val_len {
+            values.push(reader.string()?);
+        }
+        tags.insert(key, values);
+    }
+
+    let mut dimensions = Vec::with_capacity(dims_len);
+    for _ in 0..dims_len {
+        dimensions.push(reader.string()?);
+    }
+
+    if reader.remaining() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing bytes in cache payload",
+        ));
+    }
+
+    Ok(PackContentRegistry {
+        blocks,
+        items,
+        recipes,
+        tags,
+        dimensions,
+        loot_table_count,
+        jars_scanned,
+        unparseable_recipes,
+        elapsed_ms,
+    })
+}
+
+fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), io::Error> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("content-reg.mchreg");
+    let tmp_name = format!("{base_name}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = path
+        .parent()
+        .map_or_else(|| PathBuf::from(&tmp_name), |parent| parent.join(&tmp_name));
+
+    if let Err(err) = std::fs::write(&tmp_path, bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        if path.exists() && std::fs::remove_file(path).is_ok() && std::fs::rename(&tmp_path, path).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Loads [`PackContentRegistry`] from a content-addressed binary cache in
+/// `cache_dir`, or extracts and caches it atomically on miss/corruption.
+/// Refuses (`InvalidInput`) if `cache_dir` is inside `pack_or_mods_dir`.
+pub fn load_or_extract_pack_content_registry(
+    pack_or_mods_dir: &Path,
+    cache_dir: &Path,
+) -> Result<CachedContentResult, io::Error> {
+    let started = Instant::now();
+    ensure_cache_outside_pack(pack_or_mods_dir, cache_dir)?;
+
+    let fingerprint = compute_pack_content_fingerprint(pack_or_mods_dir)?;
+    let cache_path = cache_dir.join(format!("content-reg-{}.mchreg", hex16(&fingerprint)));
+
+    if let Ok(bytes) = std::fs::read(&cache_path)
+        && let Ok(registry) = decode_registry(&bytes, &fingerprint)
+    {
+        return Ok(CachedContentResult {
+            registry,
+            cache_hit: true,
+            cache_bytes: bytes.len(),
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
+    }
+
+    let registry = extract_pack_content_registry(pack_or_mods_dir)?;
+    let encoded = encode_registry(&registry, &fingerprint);
+    std::fs::create_dir_all(cache_dir)?;
+    write_atomically(&cache_path, &encoded)?;
+
+    Ok(CachedContentResult {
+        registry,
+        cache_hit: false,
+        cache_bytes: encoded.len(),
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
+/// Extracts the full content registry of a pack folder, a `mods/`
+/// folder, a datapack folder, or a single `.jar`/`.zip` archive.
+/// Read-only, parallel across CPU cores, deterministic output.
+pub fn extract_pack_content_registry(
+    pack_or_mods_dir: &Path,
+) -> Result<PackContentRegistry, io::Error> {
+    let started = Instant::now();
+    let (archives, datapack_dirs) = discover_pack_inputs(pack_or_mods_dir)?;
     let jars_scanned = archives.len();
 
     let workers = std::thread::available_parallelism()
@@ -765,5 +1382,70 @@ mod tests {
             extract_pack_content_registry(Path::new("/definitely/not/here/mchyper-x")),
             Err(e) if e.kind() == io::ErrorKind::NotFound
         ));
+    }
+
+    #[test]
+    fn binary_codec_roundtrip_and_strict_bounds_validation() {
+        let mut tags = BTreeMap::new();
+        tags.insert(
+            "block/ns:stones".to_string(),
+            vec!["minecraft:stone".to_string(), "ns:granite".to_string()],
+        );
+        let reg = PackContentRegistry {
+            blocks: vec!["ns:granite".to_string()],
+            items: vec!["ns:granite".to_string(), "ns:gem".to_string()],
+            recipes: vec![RecipeEntry {
+                id: "ns:gem".to_string(),
+                recipe_type: "minecraft:smelting".to_string(),
+                result_item: "ns:gem".to_string(),
+                result_count: 3,
+                ingredient_keys: vec!["#block/ns:stones".to_string()],
+            }],
+            tags,
+            dimensions: vec!["ns:void".to_string()],
+            loot_table_count: 5,
+            jars_scanned: 2,
+            unparseable_recipes: 1,
+            elapsed_ms: 42,
+        };
+        let fp = [0xabu8; 32];
+        let encoded = encode_registry(&reg, &fp);
+        assert_eq!(&encoded[..8], CACHE_MAGIC);
+        assert_eq!(encoded[8], CACHE_VERSION);
+
+        let decoded = decode_registry(&encoded, &fp).expect("round-trip decode");
+        assert_eq!(decoded, reg);
+
+        // Wrong fingerprint fails closed.
+        let mut other_fp = fp;
+        other_fp[0] ^= 1;
+        assert!(decode_registry(&encoded, &other_fp).is_err());
+
+        // Every truncation prefix fails closed without panic.
+        for len in 0..encoded.len() {
+            assert!(decode_registry(&encoded[..len], &fp).is_err(), "len={len}");
+        }
+
+        // Re-signed forged huge section count fails bounds check without OOM.
+        let mut forged = encoded.clone();
+        let blocks_len_off = 8 + 1 + 32 + 4 * 8;
+        forged[blocks_len_off..blocks_len_off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let payload_len = forged.len() - CACHE_TRAILER_LEN;
+        let csum = payload_checksum(&forged[..payload_len]);
+        forged[payload_len..].copy_from_slice(&csum.to_le_bytes());
+        assert!(decode_registry(&forged, &fp).is_err());
+
+        // Re-signed bad magic and bad version fail closed.
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        let csum = payload_checksum(&bad_magic[..payload_len]);
+        bad_magic[payload_len..].copy_from_slice(&csum.to_le_bytes());
+        assert!(decode_registry(&bad_magic, &fp).is_err());
+
+        let mut bad_ver = encoded;
+        bad_ver[8] = 99;
+        let csum = payload_checksum(&bad_ver[..payload_len]);
+        bad_ver[payload_len..].copy_from_slice(&csum.to_le_bytes());
+        assert!(decode_registry(&bad_ver, &fp).is_err());
     }
 }

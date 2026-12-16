@@ -4,11 +4,13 @@
 //! ATM10 / RLCraft extraction on dev-box (skipped when absent).
 
 use std::hint::black_box;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use mchyper_mmt::content_registry::{
-    extract_pack_content_registry, PackContentRegistry, RecipeIndex,
+    compute_pack_content_fingerprint, extract_pack_content_registry,
+    load_or_extract_pack_content_registry, PackContentRegistry, RecipeIndex,
 };
 
 // ------------------------------------------------------------ zip writer
@@ -337,4 +339,248 @@ fn real_rlcraft_extraction_proof() {
     assert!(registry.recipes[hits[0]]
         .ingredient_keys
         .contains(&probe.ingredient_keys[0]));
+}
+
+// ------------------------------------------------------------ disk cache proofs
+
+fn cache_dir_for(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "mchyper-regcache-{tag}-{}",
+        std::process::id()
+    ));
+    cleanup(&dir);
+    dir
+}
+
+fn hex16_str(digest: &[u8; 32]) -> String {
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+fn write_test_pack(root: &Path) {
+    let mods = root.join("mods");
+    write_stored_zip(
+        &mods.join("alpha.jar"),
+        &[
+            ("assets/alphans/blockstates/ore.json", b"{}"),
+            ("assets/alphans/models/item/ore.json", b"{}"),
+            ("assets/alphans/models/item/ingot.json", b"{}"),
+            (
+                "data/alphans/recipe/ingot.json",
+                br#"{"type":"minecraft:smelting","ingredient":{"item":"alphans:ore"},"result":{"id":"alphans:ingot","count":1}}"#,
+            ),
+            (
+                "data/alphans/tags/item/ingots.json",
+                br#"{"values":["alphans:ingot"]}"#,
+            ),
+            ("data/alphans/dimension/skylands.json", b"{}"),
+            ("data/alphans/loot_table/blocks/ore.json", b"{}"),
+        ],
+    );
+}
+
+fn assert_registry_fields_equal(a: &PackContentRegistry, b: &PackContentRegistry) {
+    assert_eq!(a.blocks, b.blocks);
+    assert_eq!(a.items, b.items);
+    assert_eq!(a.recipes, b.recipes);
+    assert_eq!(a.tags, b.tags);
+    assert_eq!(a.dimensions, b.dimensions);
+    assert_eq!(a.loot_table_count, b.loot_table_count);
+    assert_eq!(a.jars_scanned, b.jars_scanned);
+    assert_eq!(a.unparseable_recipes, b.unparseable_recipes);
+}
+
+#[test]
+fn synthetic_cache_hit_and_field_equality() {
+    let root = temp_dir("cache-eq");
+    let cache_dir = cache_dir_for("eq");
+    write_test_pack(&root);
+
+    let fp = compute_pack_content_fingerprint(&root).expect("fingerprint");
+    let expected_file = cache_dir.join(format!("content-reg-{}.mchreg", hex16_str(&fp)));
+
+    let cold = load_or_extract_pack_content_registry(&root, &cache_dir).expect("cold load");
+    assert!(!cold.cache_hit, "first run must be a cache miss");
+    assert!(cold.cache_bytes > 0);
+    assert!(expected_file.is_file(), "expected cache file at {}", expected_file.display());
+    assert_eq!(
+        std::fs::metadata(&expected_file).expect("cache meta").len() as usize,
+        cold.cache_bytes
+    );
+
+    let warm = load_or_extract_pack_content_registry(&root, &cache_dir).expect("warm load");
+    assert!(warm.cache_hit, "second run must be a cache hit");
+    assert_eq!(warm.cache_bytes, cold.cache_bytes);
+    assert_registry_fields_equal(&cold.registry, &warm.registry);
+
+    cleanup(&cache_dir);
+    cleanup(&root);
+}
+
+#[test]
+fn corrupt_or_truncated_cache_recomputes_cleanly() {
+    let root = temp_dir("cache-corrupt");
+    let cache_dir = cache_dir_for("corrupt");
+    write_test_pack(&root);
+
+    let fp = compute_pack_content_fingerprint(&root).expect("fingerprint");
+    let cache_file = cache_dir.join(format!("content-reg-{}.mchreg", hex16_str(&fp)));
+
+    let cold = load_or_extract_pack_content_registry(&root, &cache_dir).expect("cold load");
+    assert!(!cold.cache_hit);
+    let valid_bytes = std::fs::read(&cache_file).expect("read valid cache");
+
+    // Header magic corruption, mid-payload bit flip, trailer checksum flip, truncation.
+    let mut header_bad = valid_bytes.clone();
+    header_bad[0] ^= 0xff;
+    let mut mid_bad = valid_bytes.clone();
+    mid_bad[valid_bytes.len() / 2] ^= 0x01;
+    let mut trailer_bad = valid_bytes.clone();
+    let last = trailer_bad.len() - 1;
+    trailer_bad[last] ^= 0x01;
+    let truncated = valid_bytes[..valid_bytes.len() / 2].to_vec();
+
+    for (label, corrupt) in [
+        ("header", header_bad),
+        ("mid_payload", mid_bad),
+        ("trailer", trailer_bad),
+        ("truncated", truncated),
+    ] {
+        std::fs::write(&cache_file, corrupt).expect("write corrupt cache");
+        let recovered = load_or_extract_pack_content_registry(&root, &cache_dir)
+            .unwrap_or_else(|e| panic!("{label} recovery failed: {e}"));
+        assert!(!recovered.cache_hit, "{label}: corrupt file must not hit");
+        assert_registry_fields_equal(&cold.registry, &recovered.registry);
+
+        let warm_after = load_or_extract_pack_content_registry(&root, &cache_dir)
+            .expect("warm reload after recovery");
+        assert!(warm_after.cache_hit, "{label}: recovered cache must hit");
+        assert_registry_fields_equal(&cold.registry, &warm_after.registry);
+    }
+
+    cleanup(&cache_dir);
+    cleanup(&root);
+}
+
+#[test]
+fn adding_or_modifying_jar_invalidates_fingerprint() {
+    let root = temp_dir("cache-inv");
+    let cache_dir = cache_dir_for("inv");
+    write_test_pack(&root);
+
+    let fp1 = compute_pack_content_fingerprint(&root).expect("fp1");
+    let c1 = load_or_extract_pack_content_registry(&root, &cache_dir).expect("c1");
+    assert!(!c1.cache_hit);
+    let w1 = load_or_extract_pack_content_registry(&root, &cache_dir).expect("w1");
+    assert!(w1.cache_hit);
+
+    // Add a second jar -> fingerprint must change and trigger fresh extract.
+    let beta_jar = root.join("mods").join("beta.jar");
+    write_stored_zip(
+        &beta_jar,
+        &[
+            ("assets/betans/blockstates/lamp.json", b"{}"),
+            ("assets/betans/models/item/lamp.json", b"{}"),
+        ],
+    );
+    let fp2 = compute_pack_content_fingerprint(&root).expect("fp2");
+    assert_ne!(fp1, fp2, "adding a jar must change fingerprint");
+
+    let c2 = load_or_extract_pack_content_registry(&root, &cache_dir).expect("c2");
+    assert!(!c2.cache_hit, "new jar must invalidate cache");
+    assert_eq!(c2.registry.jars_scanned, 2);
+    assert!(c2.registry.blocks.contains(&"betans:lamp".to_string()));
+    let w2 = load_or_extract_pack_content_registry(&root, &cache_dir).expect("w2");
+    assert!(w2.cache_hit);
+
+    // Modify existing jar -> fingerprint must change again.
+    write_stored_zip(
+        &beta_jar,
+        &[
+            ("assets/betans/blockstates/lamp.json", b"{}"),
+            ("assets/betans/blockstates/beacon.json", b"{}"),
+            ("assets/betans/models/item/lamp.json", b"{}"),
+            ("assets/betans/models/item/beacon.json", b"{}"),
+        ],
+    );
+    let fp3 = compute_pack_content_fingerprint(&root).expect("fp3");
+    assert_ne!(fp2, fp3, "modifying a jar must change fingerprint");
+
+    let c3 = load_or_extract_pack_content_registry(&root, &cache_dir).expect("c3");
+    assert!(!c3.cache_hit, "modified jar must invalidate cache");
+    assert!(c3.registry.blocks.contains(&"betans:beacon".to_string()));
+    assert!(c3.registry.items.contains(&"betans:beacon".to_string()));
+
+    cleanup(&cache_dir);
+    cleanup(&root);
+}
+
+#[test]
+fn cache_dir_inside_pack_fails_closed_with_invalid_input() {
+    let root = temp_dir("cache-safety");
+    write_test_pack(&root);
+
+    let nested_nonexistent = root.join("cache");
+    let existing_mods = root.join("mods");
+    let dotted_escape = root.join("mods").join("sub").join("..").join("cache");
+
+    for bad_cache in [
+        root.as_path(),
+        nested_nonexistent.as_path(),
+        existing_mods.as_path(),
+        dotted_escape.as_path(),
+    ] {
+        let err = load_or_extract_pack_content_registry(&root, bad_cache)
+            .expect_err("cache_dir inside pack must fail closed");
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidInput,
+            "expected InvalidInput for {}",
+            bad_cache.display()
+        );
+    }
+
+    assert!(!nested_nonexistent.exists(), "must never create cache inside pack");
+    cleanup(&root);
+}
+
+#[test]
+fn real_atm10_cold_vs_warm_cache_proof() {
+    let Some(pack) = real_pack("atm10-8.7") else {
+        println!("atm10_registry_cache: skipped (absent on this machine)");
+        return;
+    };
+    let cache_dir = cache_dir_for("atm10");
+
+    let cold = load_or_extract_pack_content_registry(&pack, &cache_dir).expect("cold ATM10");
+    assert!(!cold.cache_hit, "first ATM10 run must be cold miss");
+
+    let warm = load_or_extract_pack_content_registry(&pack, &cache_dir).expect("warm ATM10");
+    assert!(warm.cache_hit, "second ATM10 run must be warm cache hit");
+
+    assert_registry_fields_equal(&cold.registry, &warm.registry);
+    assert!(warm.registry.blocks.len() >= 50_000, "blocks={}", warm.registry.blocks.len());
+    assert!(warm.registry.items.len() >= 70_000, "items={}", warm.registry.items.len());
+    assert!(warm.registry.recipes.len() >= 80_000, "recipes={}", warm.registry.recipes.len());
+    assert!(warm.registry.tags.len() >= 11_000, "tags={}", warm.registry.tags.len());
+    assert!(warm.registry.dimensions.len() >= 25, "dims={}", warm.registry.dimensions.len());
+    assert!(
+        warm.elapsed_ms < 500,
+        "warm reload too slow: {} ms",
+        warm.elapsed_ms
+    );
+
+    let cache_mb = warm.cache_bytes as f64 / (1024.0 * 1024.0);
+    println!(
+        "atm10_registry_cache: cold_ms={} warm_ms={} cache_mb={:.2} blocks={} items={} recipes={} tags={} dims={}",
+        cold.elapsed_ms,
+        warm.elapsed_ms,
+        cache_mb,
+        warm.registry.blocks.len(),
+        warm.registry.items.len(),
+        warm.registry.recipes.len(),
+        warm.registry.tags.len(),
+        warm.registry.dimensions.len(),
+    );
+
+    cleanup(&cache_dir);
 }
