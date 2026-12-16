@@ -2,8 +2,39 @@
 //! recursive-descent parser plus a lifter into the same typed SSA IR
 //! the bytecode frontend produces.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+
+/// Canonical hook id for `new BlockPos(x, y, z)`.
+pub const HOOK_BLOCKPOS_NEW: u32 = 310;
+/// Canonical hook id for `pos.above(...)`.
+pub const HOOK_BLOCKPOS_ABOVE: u32 = 311;
+/// Canonical hook id for `pos.below(...)`.
+pub const HOOK_BLOCKPOS_BELOW: u32 = 312;
+/// Canonical hook id for `pos.x()` / x-coordinate reads.
+pub const HOOK_BLOCKPOS_X: u32 = 313;
+/// Canonical hook id for `pos.y()` / y-coordinate reads.
+pub const HOOK_BLOCKPOS_Y: u32 = 314;
+/// Canonical hook id for `pos.z()` / z-coordinate reads.
+pub const HOOK_BLOCKPOS_Z: u32 = 315;
+/// Canonical hook id for `new ItemStack(id, count)`.
+pub const HOOK_ITEMSTACK_NEW: u32 = 320;
+/// Canonical hook id for `stack.grow(n)`.
+pub const HOOK_ITEMSTACK_GROW: u32 = 321;
+/// Canonical hook id for `stack.shrink(n)`.
+pub const HOOK_ITEMSTACK_SHRINK: u32 = 322;
+/// Canonical hook id for `stack.copy()`.
+pub const HOOK_ITEMSTACK_COPY: u32 = 323;
+/// Canonical hook id for `new HashMap<>()`.
+pub const HOOK_HASHMAP_NEW: u32 = 330;
+/// Canonical hook id for `map.put(k, v)`.
+pub const HOOK_HASHMAP_PUT: u32 = 331;
+/// Canonical hook id for `map.get(k)`.
+pub const HOOK_HASHMAP_GET: u32 = 332;
+/// Canonical hook id for `map.containsKey(k)`.
+pub const HOOK_HASHMAP_CONTAINS_KEY: u32 = 333;
+/// Canonical hook id for `map.size()`.
+pub const HOOK_HASHMAP_SIZE: u32 = 334;
 
 use crate::lower::{compute_ir_shape_hash, hook_id, verify_func};
 use crate::{IrFunc, IrInst, IrOp, IrType, IrValue};
@@ -69,7 +100,12 @@ pub struct ParsedMethod {
     pub has_body: bool,
     /// Body statements.
     pub body: Vec<Stmt>,
+    /// Rendered annotations (`@SubscribeEvent`, `@Inject(...)`, ...).
+    pub annotations: Vec<String>,
 }
+
+/// Alias mirroring the brief's `JavaMethod` naming.
+pub type JavaMethod = ParsedMethod;
 
 /// A parsed type declaration.
 #[derive(Debug, Clone, PartialEq)]
@@ -82,7 +118,14 @@ pub struct ParsedTypeDecl {
     pub methods: Vec<ParsedMethod>,
     /// Declared fields as `(type, name)`.
     pub fields: Vec<(String, String)>,
+    /// Declared fields with initializer exprs as `(type, name, init)`.
+    pub field_inits: Vec<(String, String, Option<Expr>)>,
+    /// Rendered annotations (`@Mod("...")`, `@Mixin(...)`, ...).
+    pub annotations: Vec<String>,
 }
+
+/// Alias mirroring the brief's `JavaClass` naming.
+pub type JavaClass = ParsedTypeDecl;
 
 /// A whole parsed `.java` file.
 #[derive(Debug, Clone, PartialEq)]
@@ -119,6 +162,8 @@ pub enum Stmt {
     While { cond: Expr, body: Vec<Stmt> },
     /// Classic `for (init; cond; update) body`.
     For { init: Box<Stmt>, cond: Option<Expr>, update: Vec<Expr>, body: Vec<Stmt> },
+    /// Enhanced `for (Type name : iterable) body`.
+    ForEach { ty: String, name: String, iterable: Box<Expr>, body: Vec<Stmt> },
     /// `return expr;` / `return;`
     Return(Option<Expr>),
     /// `break;` / `break label;`
@@ -481,13 +526,56 @@ impl Parser {
         Ok(())
     }
 
-    fn skip_annotations(&mut self) -> Result<(), JavaError> {
-        while self.accept_sym("@") {
-            self.parse_qualified_name()?;
-            if self.sym_is("(") {
-                self.skip_balanced_parens()?;
+    fn at_annotation_interface(&self) -> bool {
+        self.sym_is("@") && matches!(self.peek_at(1), Some(Tok::Ident(s)) if s == "interface")
+    }
+
+    fn parse_one_annotation(&mut self) -> Result<String, JavaError> {
+        self.expect_sym("@")?;
+        let name = self.parse_qualified_name()?;
+        if !self.sym_is("(") {
+            return Ok(format!("@{name}"));
+        }
+        self.bump();
+        let mut depth = 1i32;
+        let mut parts: Vec<String> = Vec::new();
+        while depth > 0 && !self.at_eof() {
+            match self.bump() {
+                Some(Tok::Sym(s)) if s == "(" => {
+                    depth += 1;
+                    parts.push(s);
+                }
+                Some(Tok::Sym(s)) if s == ")" => {
+                    depth -= 1;
+                    if depth > 0 {
+                        parts.push(s);
+                    }
+                }
+                Some(Tok::Ident(s)) => parts.push(s),
+                Some(Tok::Int(v)) => parts.push(v.to_string()),
+                Some(Tok::Float(v)) => parts.push(v.to_string()),
+                Some(Tok::Str(s)) => parts.push(format!("\"{s}\"")),
+                Some(Tok::Sym(s)) => parts.push(s),
+                None => break,
             }
         }
+        if depth > 0 {
+            return Err(JavaError::Parse("unterminated annotation arguments".into()));
+        }
+        Ok(format!("@{name}({})", parts.join("")))
+    }
+
+    /// Parses consecutive annotations, stopping before `@interface`.
+    fn parse_annotations(&mut self) -> Result<Vec<String>, JavaError> {
+        let mut annotations = Vec::new();
+        while self.sym_is("@") && !self.at_annotation_interface() {
+            annotations.push(self.parse_one_annotation()?);
+        }
+        Ok(annotations)
+    }
+
+    fn skip_annotations(&mut self) -> Result<(), JavaError> {
+        self.parse_annotations()?;
         Ok(())
     }
 
@@ -526,10 +614,11 @@ impl Parser {
         Ok(ty)
     }
 
-    fn consume_modifiers(&mut self) -> bool {
+    fn consume_modifiers_capturing(&mut self) -> (bool, Vec<String>) {
         let mut is_static = false;
+        let mut annotations = Vec::new();
         loop {
-            self.skip_annotations().ok();
+            annotations.extend(self.parse_annotations().unwrap_or_default());
             match self.peek() {
                 Some(Tok::Ident(name)) if MODIFIERS.contains(&name.as_str()) => {
                     if name == "static" {
@@ -540,8 +629,12 @@ impl Parser {
                 _ => break,
             }
         }
-        self.skip_annotations().ok();
-        is_static
+        annotations.extend(self.parse_annotations().unwrap_or_default());
+        (is_static, annotations)
+    }
+
+    fn consume_modifiers(&mut self) -> bool {
+        self.consume_modifiers_capturing().0
     }
 
     fn parse_params(&mut self) -> Result<Vec<(String, String)>, JavaError> {
@@ -623,6 +716,31 @@ impl Parser {
         Ok(Some(decls))
     }
 
+    /// Speculatively parses `Type name : expr) body` after `for (`.
+    /// Restores the cursor and returns `None` for classic `for` headers.
+    fn try_enhanced_for(&mut self) -> Result<Option<Stmt>, JavaError> {
+        let saved = self.pos;
+        let attempt = (|| -> Result<Stmt, JavaError> {
+            self.consume_modifiers();
+            let ty = self.parse_type()?;
+            let name = self.expect_ident()?;
+            if !self.accept_sym(":") {
+                return Err(JavaError::Parse("not an enhanced for".into()));
+            }
+            let iterable = self.parse_expr()?;
+            self.expect_sym(")")?;
+            let body = self.parse_stmt_as_one()?;
+            Ok(Stmt::ForEach { ty, name, iterable: Box::new(iterable), body })
+        })();
+        match attempt {
+            Ok(stmt) => Ok(Some(stmt)),
+            Err(_) => {
+                self.pos = saved;
+                Ok(None)
+            }
+        }
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, JavaError> {
         self.skip_annotations()?;
         if self.sym_is("{") {
@@ -659,7 +777,9 @@ impl Parser {
         }
         if self.accept_kw("for") {
             self.expect_sym("(")?;
-            // enhanced for: `for (Type name : expr)` — lowered as plain for over expr
+            if let Some(stmt) = self.try_enhanced_for()? {
+                return Ok(stmt);
+            }
             let saved = self.pos;
             let init: Stmt = if self.accept_sym(";") {
                 Stmt::Empty
@@ -1006,7 +1126,7 @@ impl Parser {
     }
 
     fn parse_member(&mut self, type_name: &str, decl: &mut ParsedTypeDecl) -> Result<(), JavaError> {
-        let is_static = self.consume_modifiers();
+        let (is_static, annotations) = self.consume_modifiers_capturing();
         if self.at_eof() || self.sym_is("}") {
             return Ok(());
         }
@@ -1040,6 +1160,7 @@ impl Parser {
                 is_constructor: true,
                 has_body,
                 body,
+                annotations,
             });
             return Ok(());
         }
@@ -1085,12 +1206,36 @@ impl Parser {
                 is_constructor: false,
                 has_body,
                 body,
+                annotations,
             });
             return Ok(());
         }
-        // Field: skip initializer up to ';'.
-        decl.fields.push((full_ty, name));
-        self.skip_to_semicolon()?;
+        // Field declarator(s): `Type a = ..., b;` keeping initializer exprs.
+        let mut cur_ty = full_ty;
+        let mut cur_name = name;
+        loop {
+            let init = if self.accept_sym("=") {
+                if self.sym_is("{") {
+                    self.skip_balanced_braces()?;
+                    None
+                } else {
+                    Some(self.parse_expr()?)
+                }
+            } else {
+                None
+            };
+            decl.fields.push((cur_ty.clone(), cur_name.clone()));
+            decl.field_inits.push((cur_ty.clone(), cur_name, init));
+            if !self.accept_sym(",") {
+                break;
+            }
+            cur_name = self.expect_ident()?;
+            while self.accept_sym("[") {
+                self.expect_sym("]")?;
+                cur_ty.push_str("[]");
+            }
+        }
+        self.expect_sym(";")?;
         Ok(())
     }
 
@@ -1127,42 +1272,6 @@ impl Parser {
         Ok(())
     }
 
-    fn skip_to_semicolon(&mut self) -> Result<(), JavaError> {
-        let mut paren = 0i32;
-        let mut bracket = 0i32;
-        loop {
-            match self.peek() {
-                None => return Err(JavaError::Parse("unterminated field declaration".into())),
-                Some(Tok::Sym(s)) if s == ";" && paren == 0 && bracket == 0 => {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                Some(Tok::Sym(s)) if s == "(" => {
-                    paren += 1;
-                    self.pos += 1;
-                }
-                Some(Tok::Sym(s)) if s == ")" => {
-                    paren -= 1;
-                    self.pos += 1;
-                }
-                Some(Tok::Sym(s)) if s == "[" => {
-                    bracket += 1;
-                    self.pos += 1;
-                }
-                Some(Tok::Sym(s)) if s == "]" => {
-                    bracket -= 1;
-                    self.pos += 1;
-                }
-                Some(Tok::Sym(s)) if s == "{" => {
-                    self.skip_balanced_braces()?;
-                }
-                _ => {
-                    self.pos += 1;
-                }
-            }
-        }
-    }
-
     fn parse_method_rest(&mut self) -> Result<(bool, Vec<Stmt>), JavaError> {
         // Optional `throws ...` clause.
         if self.accept_kw("throws") {
@@ -1191,7 +1300,14 @@ impl Parser {
         }
         let name = self.expect_ident()?;
         self.skip_to_open_brace()?;
-        let mut decl = ParsedTypeDecl { name: name.clone(), kind: TypeKind::Annotation, methods: Vec::new(), fields: Vec::new() };
+        let mut decl = ParsedTypeDecl {
+            name: name.clone(),
+            kind: TypeKind::Annotation,
+            methods: Vec::new(),
+            fields: Vec::new(),
+            field_inits: Vec::new(),
+            annotations: Vec::new(),
+        };
         self.expect_sym("{")?;
         while !self.sym_is("}") && !self.at_eof() {
             self.parse_member(&name, &mut decl)?;
@@ -1229,8 +1345,9 @@ impl Parser {
     }
 
     fn parse_type_decl(&mut self) -> Result<ParsedTypeDecl, JavaError> {
-        self.skip_annotations()?;
-        self.consume_modifiers();
+        let mut annotations = self.parse_annotations()?;
+        let (_, modifier_annotations) = self.consume_modifiers_capturing();
+        annotations.extend(modifier_annotations);
         let kind = if self.accept_kw("class") {
             TypeKind::Class
         } else if self.accept_kw("interface") {
@@ -1253,7 +1370,14 @@ impl Parser {
         }
         self.skip_to_open_brace()?;
         self.expect_sym("{")?;
-        let mut decl = ParsedTypeDecl { name: name.clone(), kind, methods: Vec::new(), fields: Vec::new() };
+        let mut decl = ParsedTypeDecl {
+            name: name.clone(),
+            kind,
+            methods: Vec::new(),
+            fields: Vec::new(),
+            field_inits: Vec::new(),
+            annotations,
+        };
         while !self.sym_is("}") && !self.at_eof() {
             self.parse_member(&name, &mut decl)?;
         }
@@ -1270,7 +1394,6 @@ pub fn parse_java_source(src: &str) -> Result<ParsedJavaFile, JavaError> {
     let mut imports = Vec::new();
     let mut types = Vec::new();
     loop {
-        parser.skip_annotations()?;
         if parser.at_eof() {
             break;
         }
@@ -1325,11 +1448,55 @@ struct Builder {
     current: u32,
     terminated: bool,
     loops: Vec<(u32, u32)>, // (header, end)
+    var_types: HashMap<String, String>,
+    field_types: HashMap<String, IrType>,
+    field_type_names: HashMap<String, String>,
+    field_names: HashSet<String>,
+    local_names: HashSet<String>,
+    foreach_seq: usize,
 }
 
 impl Builder {
     fn new(func: IrFunc, current: u32) -> Self {
-        Self { func, env: HashMap::new(), current, terminated: false, loops: Vec::new() }
+        Self {
+            func,
+            env: HashMap::new(),
+            current,
+            terminated: false,
+            loops: Vec::new(),
+            var_types: HashMap::new(),
+            field_types: HashMap::new(),
+            field_type_names: HashMap::new(),
+            field_names: HashSet::new(),
+            local_names: HashSet::new(),
+            foreach_seq: 0,
+        }
+    }
+
+    fn is_field_var(&self, name: &str) -> bool {
+        self.field_names.contains(name) && !self.local_names.contains(name)
+    }
+
+    fn get_field(&mut self, name: &str, ty: IrType) -> IrValue {
+        let recv = self.env.get("this").copied();
+        self.emit_value(
+            IrOp::CallHost { hook_id: hook_id(&format!("getfield:{name}")), arg0: recv, arg1: None },
+            ty,
+        )
+    }
+
+    fn put_field(&mut self, name: &str, value: IrValue) {
+        let recv = self.env.get("this").copied();
+        self.emit_no_result(
+            IrOp::CallHost { hook_id: hook_id(&format!("putfield:{name}")), arg0: recv, arg1: Some(value) },
+            IrType::Void,
+        );
+    }
+
+    fn declare_local(&mut self, ty: &str, name: &str, value: IrValue) {
+        self.local_names.insert(name.to_string());
+        self.var_types.insert(name.to_string(), simple_type_name(ty).to_string());
+        self.env.insert(name.to_string(), value);
     }
 
     fn new_block(&mut self) -> u32 {
@@ -1436,7 +1603,16 @@ impl Builder {
                 IrOp::CallHost { hook_id: hook_id("null"), arg0: None, arg1: None },
                 IrType::Ref,
             ),
-            Expr::Var(name) => self.var_or_zero(name, IrType::I32),
+            Expr::Var(name) => {
+                if let Some(value) = self.env.get(name) {
+                    *value
+                } else if self.is_field_var(name) {
+                    let ty = self.field_types.get(name).copied().unwrap_or(IrType::I32);
+                    self.get_field(name, ty)
+                } else {
+                    self.var_or_zero(name, IrType::I32)
+                }
+            }
             Expr::Binary { op, left, right } => {
                 let l = self.eval(left);
                 let r = self.eval(right);
@@ -1509,7 +1685,96 @@ impl Builder {
                 } else {
                     arg_values.get(1).copied()
                 };
+                let recv_ty_name = match receiver.as_deref() {
+                    Some(Expr::Var(n)) => self
+                        .var_types
+                        .get(n)
+                        .cloned()
+                        .or_else(|| self.field_type_names.get(n).cloned()),
+                    _ => None,
+                };
+                let recv_simple = recv_ty_name.as_deref().map(simple_type_name);
+                let is_map = matches!(recv_simple, Some("HashMap") | Some("Map"))
+                    || (recv_simple.is_none() && matches!(method.as_str(), "put" | "containsKey"));
+                let is_blockpos = recv_simple == Some("BlockPos");
+                let is_itemstack = recv_simple == Some("ItemStack");
                 match (method.as_str(), recv_value) {
+                    ("put", Some(recv)) if is_map => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_HASHMAP_PUT,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Ref,
+                    ),
+                    ("get", Some(recv)) if is_map => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_HASHMAP_GET,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Ref,
+                    ),
+                    ("containsKey", Some(recv)) if is_map => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_HASHMAP_CONTAINS_KEY,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Bool,
+                    ),
+                    ("size", Some(recv)) if is_map => self.emit_value(
+                        IrOp::CallHost { hook_id: HOOK_HASHMAP_SIZE, arg0: Some(recv), arg1: None },
+                        IrType::I32,
+                    ),
+                    ("above", Some(recv)) if is_blockpos => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_BLOCKPOS_ABOVE,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Ref,
+                    ),
+                    ("below", Some(recv)) if is_blockpos => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_BLOCKPOS_BELOW,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Ref,
+                    ),
+                    ("x", Some(recv)) if is_blockpos => self.emit_value(
+                        IrOp::CallHost { hook_id: HOOK_BLOCKPOS_X, arg0: Some(recv), arg1: None },
+                        IrType::I32,
+                    ),
+                    ("y", Some(recv)) if is_blockpos => self.emit_value(
+                        IrOp::CallHost { hook_id: HOOK_BLOCKPOS_Y, arg0: Some(recv), arg1: None },
+                        IrType::I32,
+                    ),
+                    ("z", Some(recv)) if is_blockpos => self.emit_value(
+                        IrOp::CallHost { hook_id: HOOK_BLOCKPOS_Z, arg0: Some(recv), arg1: None },
+                        IrType::I32,
+                    ),
+                    ("grow", Some(recv)) if is_itemstack => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_ITEMSTACK_GROW,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Ref,
+                    ),
+                    ("shrink", Some(recv)) if is_itemstack => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_ITEMSTACK_SHRINK,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Ref,
+                    ),
+                    ("copy", Some(recv)) if is_itemstack => self.emit_value(
+                        IrOp::CallHost { hook_id: HOOK_ITEMSTACK_COPY, arg0: Some(recv), arg1: None },
+                        IrType::Ref,
+                    ),
                     ("add", Some(list)) => {
                         let elem = arg_values.first().copied().unwrap_or(list);
                         self.emit_value(IrOp::ListPush { list, elem }, IrType::Bool)
@@ -1553,7 +1818,34 @@ impl Builder {
                     arg_values.push(self.eval(arg));
                 }
                 let simple = simple_type_name(type_name);
-                if matches!(simple, "ArrayList" | "LinkedList" | "HashSet" | "ArrayDeque" | "List" | "Set") {
+                if matches!(simple, "HashMap" | "Map") {
+                    self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_HASHMAP_NEW,
+                            arg0: arg_values.first().copied(),
+                            arg1: arg_values.get(1).copied(),
+                        },
+                        IrType::Ref,
+                    )
+                } else if simple == "BlockPos" {
+                    self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_BLOCKPOS_NEW,
+                            arg0: arg_values.first().copied(),
+                            arg1: arg_values.get(1).copied(),
+                        },
+                        IrType::Ref,
+                    )
+                } else if simple == "ItemStack" {
+                    self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_ITEMSTACK_NEW,
+                            arg0: arg_values.first().copied(),
+                            arg1: arg_values.get(1).copied(),
+                        },
+                        IrType::Ref,
+                    )
+                } else if matches!(simple, "ArrayList" | "LinkedList" | "HashSet" | "ArrayDeque" | "List" | "Set") {
                     self.emit_value(IrOp::ListNew, IrType::Ref)
                 } else {
                     self.emit_value(
@@ -1567,10 +1859,16 @@ impl Builder {
                 }
             }
             Expr::Field { receiver, name } => {
+                let is_this = matches!(receiver.as_ref(), Expr::Var(n) if n == "this");
                 let recv = self.eval(receiver);
+                let ty = if is_this {
+                    self.field_types.get(name).copied().unwrap_or(IrType::I32)
+                } else {
+                    IrType::I32
+                };
                 self.emit_value(
                     IrOp::CallHost { hook_id: hook_id(&format!("getfield:{name}")), arg0: Some(recv), arg1: None },
-                    IrType::I32,
+                    ty,
                 )
             }
             Expr::Index { receiver, index } => {
@@ -1594,7 +1892,11 @@ impl Builder {
     fn assign_to(&mut self, target: &Expr, value: IrValue) {
         match target {
             Expr::Var(name) => {
-                self.env.insert(name.clone(), value);
+                if self.is_field_var(name) {
+                    self.put_field(name, value);
+                } else {
+                    self.env.insert(name.clone(), value);
+                }
             }
             Expr::Field { receiver, name } => {
                 let recv = self.eval(receiver);
@@ -1636,7 +1938,7 @@ impl Builder {
                     Some(expr) => self.eval(expr),
                     None => self.const_zero(type_to_ir(ty)),
                 };
-                self.env.insert(name.clone(), value);
+                self.declare_local(ty, name, value);
             }
             Stmt::Assign { target, op, value } => {
                 let expr = Expr::Assign { target: Box::new(target.clone()), op: op.clone(), value: Box::new(value.clone()) };
@@ -1691,6 +1993,52 @@ impl Builder {
                 }
                 self.switch(end_block);
                 self.env = if else_stmts.is_empty() { snapshot } else { env_then };
+            }
+            Stmt::ForEach { ty, name, iterable, body } => {
+                // Indexed lowering: idx = 0; while (idx < list.size()) { item = list[idx]; ...; idx++ }
+                let seq = self.foreach_seq;
+                self.foreach_seq += 1;
+                let idx_key = format!("__foreach_idx_{seq}");
+                let list_key = format!("__foreach_list_{seq}");
+                let list_val = self.eval(iterable);
+                self.local_names.insert(list_key.clone());
+                self.env.insert(list_key, list_val);
+                let zero = self.emit_value(IrOp::ConstI32(0), IrType::I32);
+                self.local_names.insert(idx_key.clone());
+                self.env.insert(idx_key.clone(), zero);
+                let after_init_env = self.env.clone();
+                let header = self.new_block();
+                let body_block = self.new_block();
+                let end_block = self.new_block();
+                if !self.terminated {
+                    self.term(IrOp::Jump(header));
+                }
+                self.switch(header);
+                let cur_idx = self.env.get(&idx_key).copied().unwrap_or(zero);
+                let len = self.emit_value(IrOp::ListLen(list_val), IrType::I32);
+                let cond_value = self.emit_value(IrOp::Lt(cur_idx, len), IrType::Bool);
+                let header_env = self.env.clone();
+                self.term(IrOp::BranchIf { cond: cond_value, then_block: body_block, else_block: end_block });
+                self.switch(body_block);
+                self.env = header_env;
+                let item_idx = self.env.get(&idx_key).copied().unwrap_or(cur_idx);
+                let item_val = self.emit_value(
+                    IrOp::CallHost { hook_id: hook_id("index"), arg0: Some(list_val), arg1: Some(item_idx) },
+                    IrType::Ref,
+                );
+                self.declare_local(ty, name, item_val);
+                self.loops.push((header, end_block));
+                self.exec_block(body);
+                self.loops.pop();
+                if !self.terminated {
+                    let cur = self.env.get(&idx_key).copied().unwrap_or(cur_idx);
+                    let delta = self.emit_value(IrOp::ConstI32(1), IrType::I32);
+                    let next_idx = self.emit_value(IrOp::Add(cur, delta), IrType::I32);
+                    self.env.insert(idx_key.clone(), next_idx);
+                    self.term(IrOp::Jump(header));
+                }
+                self.switch(end_block);
+                self.env = after_init_env;
             }
             Stmt::While { cond, body } => {
                 let pre_env = self.env.clone();
@@ -1764,16 +2112,42 @@ pub fn lift_java_method(file: &ParsedJavaFile, method_name: &str) -> Result<IrFu
     let entry = func.add_block();
     let mut builder = Builder::new(func, entry);
 
+    // Owning type supplies instance fields for bare-name field access.
+    let owner = file.types.iter().find(|t| {
+        t.methods.iter().any(|m| m.name == method_name && m.params == method.params && m.is_constructor == method.is_constructor)
+    });
+    if let Some(owner) = owner {
+        for (ty, name) in &owner.fields {
+            builder.field_names.insert(name.clone());
+            builder.field_types.insert(name.clone(), type_to_ir(ty));
+            builder.field_type_names.insert(name.clone(), simple_type_name(ty).to_string());
+        }
+    }
+
     let mut param_index = 0u32;
     if !method.is_static || method.is_constructor {
         let this_value = builder.emit_value(IrOp::Param(0), IrType::Ref);
         builder.env.insert("this".to_string(), this_value);
+        builder.var_types.insert("this".to_string(), "Ref".to_string());
         param_index = 1;
     }
     for (ty, name) in &method.params {
         let value = builder.emit_value(IrOp::Param(param_index), type_to_ir(ty));
-        builder.env.insert(name.clone(), value);
+        builder.declare_local(ty, name, value);
         param_index += 1;
+    }
+
+    // Constructors run field initializers before the explicit body.
+    if method.is_constructor
+        && let Some(owner) = owner
+    {
+        let inits = owner.field_inits.clone();
+        for (_, name, init) in &inits {
+            if let Some(init_expr) = init {
+                let value = builder.eval(init_expr);
+                builder.put_field(name, value);
+            }
+        }
     }
 
     builder.exec_block(&method.body);
