@@ -10,7 +10,9 @@ Highlights verified in `STATE.md`:
 
 | capability | measured |
 | --- | --- |
-| Full ATM10 8.7 AOT (468 jars, zero JVM) | `934,800–934,979` native ELF `.o` methods (`602–641 MB`), **`1.57 s` warm reload (`468/468` cache hits)** |
+| Full ATM10 8.7 AOT (468 jars, zero JVM) | `934,800` native ELF `.o` methods (`602.5 MB`), **`45.4 s` cold** (`3.5×` faster than Stock Java boot!) / **`1.58 s` warm (`468/468` hits)** |
+| Direct W^X `.o` Execution (ELF & COFF) | Zero-Cranelift warm execution: 500-tick item+FE pipe (`moved=1,000`, `parity=EXACT`), real ATM10 jar (`70` symbols) loaded in **`< 10 ms`** |
+| Universal F1–F12 Auto-Map (any pack) | RLCraft (`180` jars → `242,949` rows in **`4.87 s`**; `25 ms` warm cache), ATM10 (`468` jars → `486,472` rows in **`8.24 s`**) |
 | ATM10 Content Registry Cache (469 jars) | `52,467` blocks, `73,025` items, `80,328` recipes, `11,607` tags, `26` custom dimensions — cold `1.38 s`, **warm `113 ms`** |
 | ATM10 KubeJS Server Scripts (`204` scripts) | `440` ops (`209` removed, `223` custom added) applied in **`119 ms`** (zero JS engine) |
 | ATM10 Access Transformers & Wideners (`468` jars) | `3,045` merged widening rules across `1,073` classes in **`290 ms`** |
@@ -74,6 +76,7 @@ Every command below is a real, checked entry point. Server commands run the `mch
 | Multi-pack compatibility matrix | `bun tools/pack-matrix.ts` | `tools/pack-matrix.ts` |
 | Pure-Rust vs stock benchmark receipts | `bun tools/bench-rust.ts` | `tools/bench-rust.ts` |
 | Headless 1.21.1 TCP wire probe (status/play/move/chest) | `bun tools/client-probe.ts --port <p> [--mode play] [--loader neoforge] [--test-move] [--test-chest]` | `tools/client-probe.ts` |
+| End-to-end read-only multi-pack drop-in smoke | `bun tools/dropin-smoke.ts --pack <pack-dir> --loader neoforge` | `tools/dropin-smoke.ts` |
 | Full workspace verification sweep | `bun tools/native-check.ts` | `tools/native-check.ts` |
 | Fast Cargo error sifting | `bun tools/cargo-sift.ts check` | `tools/cargo-sift.ts` |
 | Workspace DAG / disjoint-scope proof | `bun tools/crate-shovel.ts` | `tools/crate-shovel.ts` |
@@ -84,4 +87,4 @@ Every command below is a real, checked entry point. Server commands run the `mch
 
 ## Status and plan
 
-`STATE.md` is the live board: Phase 21 is complete (`88/88` parallel worktrees — full 468-jar ATM10 AOT + `1.57 s` warm reload, live KubeJS recipe patching, `62 ms` BlockEntity audit, surgical CoW `.mca` persistence, and 1.21.1 interaction wire codecs). Next frontier: crushing 468-jar cold AOT compile time, wiring live BlockEntity CoW chests into `crates/mchyper-server/src/vanilla_session.rs`, and a built-in zero-JVM profiler. Older measured numbers and methods are in `PERF.md`, and benchmark receipts land in `results/`.
+`STATE.md` is the live board: Phase 24 is complete (**`100/100` parallel worktrees, `0` conflicts, `0` stubs** — `45.4 s` cold / `1.58 s` warm full 468-jar ATM10 AOT, direct W^X `.o` zero-Cranelift execution, `4.9–8.2 s` universal F1–F12 auto-map with `25 ms` warm cache, live 20-TPS ticker + `/tps` + `/profiler`, transactional multi-dimension CoW save coordinator, and live read-only `dropin-smoke` passing on both real ATM10 8.7 and real RLCraft 2.9.3). Older measured numbers and methods are in `PERF.md`, and benchmark receipts land in `results/`.
