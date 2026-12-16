@@ -20,16 +20,18 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use mchyper_aot::cranelift_jit::register_mc_and_extended_hooks;
+use mchyper_aot::cached_executor::CachedObjectExecutor;
+use mchyper_aot::cranelift_jit::{merge_host_hooks, register_mc_and_extended_hooks};
 use mchyper_aot::mod_executor::{NativeModExecutor, TickStepReport};
 use mchyper_aot::object_aot::{
     AotDiskCache, AotSymbolManifest, PackAotRequest, compile_pack_with_manifest,
 };
-use mchyper_jvmrt::capability_thunks::register_all_extended_hooks;
-use mchyper_jvmrt::mc_thunks::{McRuntime, mc_thunk_hooks};
+use mchyper_aot::object_loader::HookSymbolTable;
+use mchyper_jvmrt::host_abi::default_host_hooks;
+use mchyper_jvmrt::mc_thunks::{McRuntime, mc_thunk_hooks, register_all_extended_hooks};
 use mchyper_jvmrt::opt_hooks::opt_host_hooks;
 use mchyper_mmt::access_widener::{PackAccessPlan, scan_pack_access_rules};
 use mchyper_mmt::auto_map::{AutoMapRequest, AutoMapSummary, generate_pack_auto_map};
@@ -1039,6 +1041,29 @@ fn sha256_digest(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Merges all canonical MC Hyper C-ABI host hooks (`default_host_hooks`,
+/// `mc_thunk_hooks`, `opt_host_hooks`, and full extended stdlib,
+/// capability, energy, fluid, redstone, and BlockEntity hooks `1..=563`).
+fn all_mc_host_hooks() -> Vec<(u32, *const u8)> {
+    register_mc_and_extended_hooks(
+        merge_host_hooks(&[default_host_hooks(), mc_thunk_hooks()]),
+        opt_host_hooks(),
+        register_all_extended_hooks(),
+    )
+}
+
+/// Builds a [`HookSymbolTable`] registering every C-ABI host hook pointer
+/// (`default_host_hooks`, `mc_thunk_hooks`, `opt_host_hooks`, and extended
+/// stdlib/capability/energy/fluid/redstone hooks `1..=563`) for zero-Cranelift
+/// [`CachedObjectExecutor`] loading.
+#[must_use]
+pub fn build_mc_hook_symbol_table() -> HookSymbolTable {
+    let merged = all_mc_host_hooks();
+    let mut table = HookSymbolTable::new();
+    table.insert_ptr_hooks(&merged);
+    table
+}
+
 /// Lifts up to `aot_compile_limit` real mod jars from
 /// `<pack_dir>/mods/` (read-only) to native `.o` files and the O(1)
 /// `MCHAOT01` [`AotSymbolManifest`] in the *external* `cache_dir` via
@@ -1283,6 +1308,7 @@ pub struct DropInVanillaSession {
     /// Whether live multiplayer visibility (`--multiplayer`) is enabled.
     pub multiplayer_visibility: bool,
     native_executor: NativeModExecutor,
+    cached_executor: Option<Arc<Mutex<CachedObjectExecutor>>>,
     mc_runtime: McRuntime,
     auto_map_summary: Option<AutoMapSummary>,
     auto_map_jsonl_path: Option<PathBuf>,
@@ -1437,6 +1463,30 @@ impl DropInVanillaSession {
     /// Mutable access to [`Self::native_executor`].
     pub fn native_executor_mut(&mut self) -> &mut NativeModExecutor {
         &mut self.native_executor
+    }
+
+    /// Number of native symbols indexed by the lazy zero-Cranelift
+    /// [`CachedObjectExecutor`], or `0` when no manifest was opened.
+    pub fn cached_executor_symbols(&self) -> usize {
+        self.cached_executor
+            .as_ref()
+            .and_then(|exec| exec.lock().ok())
+            .map_or(0, |exec| exec.symbol_count())
+    }
+
+    /// Number of `.o` files lazily loaded into W^X executable memory
+    /// by [`Self::cached_executor`] so far.
+    pub fn cached_executor_loaded_objects(&self) -> usize {
+        self.cached_executor
+            .as_ref()
+            .and_then(|exec| exec.lock().ok())
+            .map_or(0, |exec| exec.loaded_object_count())
+    }
+
+    /// Lazy zero-Cranelift [`CachedObjectExecutor`] opened over the
+    /// pack's `manifest.mchaot` when available.
+    pub fn cached_executor(&self) -> Option<&Arc<Mutex<CachedObjectExecutor>>> {
+        self.cached_executor.as_ref()
     }
 
     /// Live pure-Rust [`McRuntime`] backing native mod execution.
@@ -1631,14 +1681,24 @@ fn start_dropin_core(
     // warm cache makes a reboot of the same pack ~0 ms hits.
     let (aot_stats, aot_manifest) =
         compile_pack_aot(dir, &report, &cache_dir, options.aot_compile_limit);
+    let cached_executor = if options.aot_compile_limit > 0 && aot_stats.manifest_symbols > 0 {
+        match CachedObjectExecutor::open(&cache_dir, build_mc_hook_symbol_table()) {
+            // `CachedObjectExecutor` holds `region::Allocation` handles; keep
+            // the `Arc<Mutex<_>>` API shape required by callers.
+            #[allow(clippy::arc_with_non_send_sync)]
+            Ok(executor) => Some(Arc::new(Mutex::new(executor))),
+            Err(error) => {
+                eprintln!("cached object executor failed soft (continuing boot): {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     // Live native mod executor + pure-Rust McRuntime: loads up to
     // `aot_compile_limit` mod jars safely, enforcing MC Hyper Trumps
     // suppression before Cranelift compilation.
-    let hooks = register_mc_and_extended_hooks(
-        mc_thunk_hooks(),
-        opt_host_hooks(),
-        register_all_extended_hooks(),
-    );
+    let hooks = all_mc_host_hooks();
     let mut native_executor =
         NativeModExecutor::with_host_hooks(report.coexistence.suppressed_mixin_entries.clone(), hooks);
     if options.aot_compile_limit > 0 {
@@ -1738,6 +1798,7 @@ fn start_dropin_core(
         save_world: options.save_world,
         multiplayer_visibility,
         native_executor,
+        cached_executor,
         mc_runtime,
         auto_map_summary,
         auto_map_jsonl_path,
