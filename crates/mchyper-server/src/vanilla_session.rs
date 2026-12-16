@@ -84,6 +84,12 @@ use mchyper_proto::vanilla_1_21_1::{
     SetHeldItemS2C, SystemChatMessageS2C, TagEntry, UpdateTagsS2C, UseItemOnC2S,
     VanillaPlayLoginS2C, full_vanilla_1_21_1_registries, minimal_vanilla_1_21_1_registries,
 };
+use mchyper_proto::wire_1_20_1::{
+    ChatCommand763C2S, FML3_HANDSHAKE_MARKER, Forge763ModEntry, KeepAlive763C2S, KeepAlive763S2C,
+    LoginPlay763S2C, LoginStart763C2S, LoginSuccess763S2C, PROTOCOL_1_20_1, SetCompression763S2C,
+    SetDefaultSpawnPosition763S2C, SynchronizePlayerPosition763S2C, SystemChat763S2C,
+    build_1_20_1_status_json, minimal_1_20_1_registry_codec_nbt,
+};
 
 use mchyper_world::block_entities::{
     BlockEntityItem, BlockEntityRecord, BlockEntityStore, flush_block_entities_cow,
@@ -193,6 +199,8 @@ struct VanillaState {
     live_ticks_executed: u64,
     legacy_1_12_2_joins: u64,
     fml_handshakes: u64,
+    joins_1_20_1: u64,
+    fml3_handshakes: u64,
     dimension_switches: u64,
     dim_chunks_streamed: u64,
     multi_dim_world_dir: Option<PathBuf>,
@@ -252,12 +260,15 @@ enum Phase {
     Handshaking,
     Status,
     Status112,
+    Status763,
     Login,
     Login112,
+    Login763,
     AwaitKnownPacks,
     AwaitFinishAck,
     Play,
     Play112,
+    Play763,
 }
 
 /// Configuration for [`VanillaSessionServer::start_with_config`].
@@ -734,6 +745,8 @@ impl VanillaSessionServer {
             live_ticks_executed: 0,
             legacy_1_12_2_joins: 0,
             fml_handshakes: 0,
+            joins_1_20_1: 0,
+            fml3_handshakes: 0,
             dimension_switches: 0,
             dim_chunks_streamed: 0,
             multi_dim_world_dir,
@@ -965,6 +978,16 @@ impl VanillaSessionServer {
     /// Number of 1.12.2 Forge FML handshakes (`\0FML\0`) observed.
     pub fn fml_handshakes(&self) -> u64 {
         self.state.lock().map_or(0, |state| state.fml_handshakes)
+    }
+
+    /// Number of Minecraft 1.20.1 (protocol 763) clients that completed login into Play.
+    pub fn joins_1_20_1(&self) -> u64 {
+        self.state.lock().map_or(0, |state| state.joins_1_20_1)
+    }
+
+    /// Number of 1.20.1 Forge FML3 handshakes (`\0FML3\0`) observed.
+    pub fn fml3_handshakes(&self) -> u64 {
+        self.state.lock().map_or(0, |state| state.fml3_handshakes)
     }
 
     /// Number of live `/dim` portal dimension switches completed.
@@ -1773,7 +1796,7 @@ fn handle_disconnect(
     settings: &SessionSettings,
     conn: &ConnState,
 ) {
-    if !matches!(conn.phase, Phase::Play | Phase::Play112) {
+    if !matches!(conn.phase, Phase::Play | Phase::Play112 | Phase::Play763) {
         return;
     }
     let (mut removed_peer, remaining_writers) = {
@@ -1837,6 +1860,19 @@ fn handle_frame(
                 }
                 return true;
             }
+            if handshake.protocol_version == PROTOCOL_1_20_1 {
+                if handshake.server_address.contains(FML3_HANDSHAKE_MARKER)
+                    && let Ok(mut guard) = state.lock()
+                {
+                    guard.fml3_handshakes += 1;
+                }
+                match handshake.next_state {
+                    1 => conn.phase = Phase::Status763,
+                    2 => conn.phase = Phase::Login763,
+                    _ => return false,
+                }
+                return true;
+            }
             if handshake.protocol_version != PROTOCOL_1_21_1 {
                 return false;
             }
@@ -1850,6 +1886,9 @@ fn handle_frame(
         Phase::Status112 => handle_legacy_1_12_2_status(state, settings, frame, conn),
         Phase::Login112 => handle_legacy_1_12_2_login(state, settings, frame, conn),
         Phase::Play112 => handle_legacy_1_12_2_play(state, settings, frame, conn),
+        Phase::Status763 => handle_1_20_1_status(state, settings, frame, conn),
+        Phase::Login763 => handle_1_20_1_login(state, settings, frame, conn),
+        Phase::Play763 => handle_1_20_1_play(state, settings, frame, conn),
         Phase::Status => match frame.packet_id {
             x if x == StatusRequest::ID => {
                 if StatusRequest::decode(&frame.payload).is_err() {
@@ -2278,7 +2317,7 @@ fn collect_non_minecraft_namespace(id: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-fn forge_modinfo_entries(content_registry: Option<&PackContentRegistry>) -> Vec<ForgeModInfoEntry> {
+fn collect_mod_namespaces(content_registry: Option<&PackContentRegistry>) -> BTreeSet<String> {
     let mut namespaces = BTreeSet::new();
     if let Some(reg) = content_registry {
         for id in &reg.blocks {
@@ -2299,6 +2338,11 @@ fn forge_modinfo_entries(content_registry: Option<&PackContentRegistry>) -> Vec<
             collect_non_minecraft_namespace(id, &mut namespaces);
         }
     }
+    namespaces
+}
+
+fn forge_modinfo_entries(content_registry: Option<&PackContentRegistry>) -> Vec<ForgeModInfoEntry> {
+    let namespaces = collect_mod_namespaces(content_registry);
     if namespaces.is_empty() {
         vec![ForgeModInfoEntry {
             modid: "mchyper".to_owned(),
@@ -2315,11 +2359,29 @@ fn forge_modinfo_entries(content_registry: Option<&PackContentRegistry>) -> Vec<
     }
 }
 
-fn handle_legacy_1_12_2_status(
+fn forge_763_mod_entries(content_registry: Option<&PackContentRegistry>) -> Vec<Forge763ModEntry> {
+    let namespaces = collect_mod_namespaces(content_registry);
+    if namespaces.is_empty() {
+        vec![Forge763ModEntry {
+            mod_id: "mchyper".to_owned(),
+            mod_marker: "0.1.0".to_owned(),
+        }]
+    } else {
+        namespaces
+            .into_iter()
+            .map(|mod_id| Forge763ModEntry {
+                mod_id,
+                mod_marker: "1.0.0".to_owned(),
+            })
+            .collect()
+    }
+}
+
+fn handle_modded_status(
     state: &Arc<Mutex<VanillaState>>,
-    settings: &SessionSettings,
     frame: &RawFrame,
     conn: &ConnState,
+    build_json: impl FnOnce(i32) -> String,
 ) -> bool {
     match frame.packet_id {
         x if x == StatusRequest::ID => {
@@ -2328,8 +2390,7 @@ fn handle_legacy_1_12_2_status(
             }
             let online = i32::try_from(state.lock().map_or(0, |guard| guard.online_players))
                 .unwrap_or(i32::MAX);
-            let mods = forge_modinfo_entries(settings.content_registry.as_deref());
-            let json = build_1_12_2_status_json(&settings.motd, settings.max_players, online, &mods);
+            let json = build_json(online);
             conn.writer.send(&StatusResponse { json })
         }
         x if x == PingRequest::ID => {
@@ -2341,6 +2402,161 @@ fn handle_legacy_1_12_2_status(
             })
         }
         _ => false,
+    }
+}
+
+fn handle_legacy_1_12_2_status(
+    state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+    frame: &RawFrame,
+    conn: &ConnState,
+) -> bool {
+    handle_modded_status(state, frame, conn, |online| {
+        let mods = forge_modinfo_entries(settings.content_registry.as_deref());
+        build_1_12_2_status_json(&settings.motd, settings.max_players, online, &mods)
+    })
+}
+
+fn handle_1_20_1_status(
+    state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+    frame: &RawFrame,
+    conn: &ConnState,
+) -> bool {
+    handle_modded_status(state, frame, conn, |online| {
+        let mods = forge_763_mod_entries(settings.content_registry.as_deref());
+        build_1_20_1_status_json(&settings.motd, settings.max_players, online, &mods)
+    })
+}
+
+fn handle_1_20_1_login(
+    state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+    frame: &RawFrame,
+    conn: &mut ConnState,
+) -> bool {
+    if frame.packet_id != LoginStart763C2S::ID {
+        return false;
+    }
+    let Ok(start) = LoginStart763C2S::decode(&frame.payload) else {
+        return false;
+    };
+    conn.username = start.username;
+    conn.player_uuid = offline_player_uuid(&conn.username);
+
+    if settings.compression_threshold >= 0 {
+        if !conn.writer.send(&SetCompression763S2C {
+            threshold: settings.compression_threshold,
+        }) {
+            return false;
+        }
+        conn.threshold = Some(settings.compression_threshold);
+        conn.writer.threshold = conn.threshold;
+    }
+
+    if !conn.writer.send(&LoginSuccess763S2C {
+        uuid: conn.player_uuid,
+        username: conn.username.clone(),
+        properties_count: 0,
+    }) {
+        return false;
+    }
+
+    let entity_id = {
+        let Ok(mut guard) = state.lock() else {
+            return false;
+        };
+        let id = guard.next_entity_id;
+        guard.next_entity_id += 1;
+        guard.online_players += 1;
+        guard.joins_1_20_1 += 1;
+        id
+    };
+    conn.phase = Phase::Play763;
+    conn.entity_id = Some(entity_id);
+
+    let join = LoginPlay763S2C {
+        entity_id,
+        is_hardcore: false,
+        gamemode: 0,
+        previous_gamemode: -1,
+        dimension_names: vec![
+            "minecraft:overworld".to_owned(),
+            "minecraft:the_nether".to_owned(),
+            "minecraft:the_end".to_owned(),
+        ],
+        registry_codec_nbt: minimal_1_20_1_registry_codec_nbt(),
+        dimension_type: "minecraft:overworld".to_owned(),
+        dimension_name: "minecraft:overworld".to_owned(),
+        hashed_seed: 0x05EE_D763,
+        max_players: settings.max_players,
+        view_distance: 10,
+        simulation_distance: 10,
+        reduced_debug_info: false,
+        enable_respawn_screen: true,
+        is_debug: false,
+        is_flat: false,
+        has_death_location: false,
+        portal_cooldown: 0,
+    };
+    let spawn = SetDefaultSpawnPosition763S2C {
+        location: WireBlockPos::new(
+            settings.spawn_pos.0,
+            settings.spawn_pos.1,
+            settings.spawn_pos.2,
+        ),
+        angle: 0.0,
+    };
+    let pos_look = SynchronizePlayerPosition763S2C {
+        x: f64::from(settings.spawn_pos.0) + 0.5,
+        y: f64::from(settings.spawn_pos.1.saturating_add(2)),
+        z: f64::from(settings.spawn_pos.2) + 0.5,
+        yaw: 0.0,
+        pitch: 0.0,
+        flags: 0,
+        teleport_id: 1,
+    };
+    let keep_alive = KeepAlive763S2C {
+        id: PLAY_KEEP_ALIVE_ID,
+    };
+
+    conn.writer.send(&join)
+        && conn.writer.send(&spawn)
+        && conn.writer.send(&pos_look)
+        && conn.writer.send(&keep_alive)
+}
+
+fn handle_1_20_1_play(
+    state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+    frame: &RawFrame,
+    conn: &ConnState,
+) -> bool {
+    match frame.packet_id {
+        x if x == KeepAlive763C2S::ID => {
+            if KeepAlive763C2S::decode(&frame.payload).is_err() {
+                return false;
+            }
+            if let Ok(mut guard) = state.lock() {
+                guard.keep_alives_acked += 1;
+            }
+            true
+        }
+        x if x == ChatCommand763C2S::ID => {
+            let Ok(command) = ChatCommand763C2S::decode(&frame.payload) else {
+                return false;
+            };
+            if let Ok(mut guard) = state.lock() {
+                guard.chat_commands += 1;
+            }
+            let reply_text = command_reply(&command.command, state, settings);
+            let json_content = format!("{{\"text\":\"{}\"}}", json_escape(&reply_text));
+            conn.writer.send(&SystemChat763S2C {
+                json_content,
+                overlay: false,
+            })
+        }
+        _ => true,
     }
 }
 
