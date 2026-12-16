@@ -18,6 +18,7 @@ pub mod playerdata;
 pub mod save_coordinator;
 pub mod sim;
 pub mod terrain;
+pub mod world_pipeline;
 
 use mchyper_core::BlockPos;
 
