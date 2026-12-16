@@ -35,6 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mchyper_core::BlockPos;
 use mchyper_mmt::content_registry::{PackContentRegistry, RecipeIndex};
 use mchyper_proto::codec::{
     BlockPos as WireBlockPos, DEFAULT_MAX_PACKET_BYTES, RawFrame, encode_compressed_frame,
@@ -62,6 +63,9 @@ use mchyper_proto::vanilla_1_21_1::{
 };
 
 use mchyper_world::chunk::ChunkColumn;
+use mchyper_world::chunk_save::{
+    BlockMutation, ChunkSaveError, FlushReceipt, flush_mutations_cow,
+};
 use mchyper_world::level_dat::{LevelDat, load_spawn_chunk_window};
 use mchyper_world::nbt::{NbtCompound, NbtRoot, encode_nbt};
 
@@ -119,6 +123,10 @@ struct VanillaState {
     container_clicks: u64,
     containers_closed: u64,
     last_container_total_items: Option<i64>,
+    pending_mutations: Vec<BlockMutation>,
+    last_flush_receipt: Option<FlushReceipt>,
+    total_flushed_chunks: usize,
+    total_flushed_blocks: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +186,12 @@ pub struct VanillaSessionConfig {
     /// modded registry sync, Play `UpdateRecipesS2C`, and O(1)
     /// `/recipes <item_id>` lookups. `None` preserves pure Vanilla flow.
     pub content_registry: Option<Arc<PackContentRegistry>>,
+    /// Opt-in atomic Copy-On-Write `.mca` persistence for player block
+    /// breaks (`PlayerActionC2S` -> `"minecraft:air"`) and places
+    /// (`UseItemOnC2S` -> `"minecraft:stone"`). Flushed on `/save-all`
+    /// and clean `shutdown()` / `stop()`. Default is `false` (strictly
+    /// read-only against existing `.mca` files).
+    pub save_world: bool,
 }
 
 impl Default for VanillaSessionConfig {
@@ -193,6 +207,7 @@ impl Default for VanillaSessionConfig {
             desktop_join: true,
             spawn_pos: (0, 80, 0),
             content_registry: None,
+            save_world: false,
         }
     }
 }
@@ -209,6 +224,9 @@ struct SessionSettings {
     plugin_commands: BTreeMap<String, String>,
     content_registry: Option<Arc<PackContentRegistry>>,
     recipe_index: Option<Arc<RecipeIndex>>,
+    save_world: bool,
+    region_dir: PathBuf,
+    flush_lock: Arc<Mutex<()>>,
 }
 
 /// Live Vanilla 1.21.1 session server on an ephemeral loopback port.
@@ -219,6 +237,8 @@ pub struct VanillaSessionServer {
     state: Arc<Mutex<VanillaState>>,
     chunk_packets: Vec<ChunkDataPacket>,
     world_dir: PathBuf,
+    region_dir: PathBuf,
+    flush_lock: Arc<Mutex<()>>,
     own_world: bool,
     stopped: bool,
     config: VanillaSessionConfig,
@@ -249,20 +269,41 @@ fn status_json(online: u64, motd: &str, max_players: i32) -> String {
     )
 }
 
+/// Whether `dir` directly contains any `.mca` file.
+fn dir_has_mca_direct(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mca"))
+        })
+    })
+}
+
+/// Resolves the Anvil region directory for `world_dir`.
+fn resolve_region_dir(world_dir: &Path) -> PathBuf {
+    let classic = world_dir.join("region");
+    if classic.is_dir() {
+        return classic;
+    }
+    let modern = world_dir
+        .join("dimensions")
+        .join("minecraft")
+        .join("overworld")
+        .join("region");
+    if modern.is_dir() {
+        return modern;
+    }
+    if dir_has_mca_direct(world_dir) {
+        return world_dir.to_path_buf();
+    }
+    classic
+}
+
 /// Whether `dir` (or its `region/` subfolder) holds any `.mca` file.
 fn dir_has_mca(dir: &Path) -> bool {
-    [dir.to_path_buf(), dir.join("region")]
-        .iter()
-        .any(|candidate| {
-            std::fs::read_dir(candidate).is_ok_and(|entries| {
-                entries.flatten().any(|entry| {
-                    entry
-                        .path()
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("mca"))
-                })
-            })
-        })
+    dir_has_mca_direct(dir) || dir_has_mca_direct(&dir.join("region"))
 }
 
 fn packets_from_store(store: &WorldStore) -> Vec<ChunkDataPacket> {
@@ -475,6 +516,8 @@ impl VanillaSessionServer {
     ) -> Result<Self, io::Error> {
         let listener = TcpListener::bind(bind)?;
         let addr = listener.local_addr()?;
+        let region_dir = resolve_region_dir(&world_dir);
+        let flush_lock = Arc::new(Mutex::new(()));
         let state = Arc::new(Mutex::new(VanillaState {
             blocks: HashMap::new(),
             next_entity_id: 42,
@@ -491,6 +534,10 @@ impl VanillaSessionServer {
             container_clicks: 0,
             containers_closed: 0,
             last_container_total_items: None,
+            pending_mutations: Vec::new(),
+            last_flush_receipt: None,
+            total_flushed_chunks: 0,
+            total_flushed_blocks: 0,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_state = Arc::clone(&state);
@@ -517,6 +564,9 @@ impl VanillaSessionServer {
                 .collect(),
             content_registry: config.content_registry.clone(),
             recipe_index,
+            save_world: config.save_world,
+            region_dir: region_dir.clone(),
+            flush_lock: Arc::clone(&flush_lock),
         });
         let thread_shutdown = Arc::clone(&shutdown);
         let accept_thread = std::thread::spawn(move || {
@@ -542,6 +592,8 @@ impl VanillaSessionServer {
             state,
             chunk_packets,
             world_dir,
+            region_dir,
+            flush_lock,
             own_world,
             stopped: false,
             config,
@@ -566,6 +618,50 @@ impl VanillaSessionServer {
     /// The world directory backing this server.
     pub fn world_dir(&self) -> &Path {
         &self.world_dir
+    }
+
+    /// The resolved Anvil `.mca` region directory for this server.
+    pub fn region_dir(&self) -> &Path {
+        &self.region_dir
+    }
+
+    /// Number of block mutations currently buffered for CoW flush.
+    pub fn pending_mutations_len(&self) -> usize {
+        self.state
+            .lock()
+            .map_or(0, |state| state.pending_mutations.len())
+    }
+
+    /// Cumulative chunks patched by CoW flushes in this session.
+    pub fn total_flushed_chunks(&self) -> usize {
+        self.state
+            .lock()
+            .map_or(0, |state| state.total_flushed_chunks)
+    }
+
+    /// Cumulative block mutations flushed via CoW in this session.
+    pub fn total_flushed_blocks(&self) -> usize {
+        self.state
+            .lock()
+            .map_or(0, |state| state.total_flushed_blocks)
+    }
+
+    /// Receipt from the most recent non-empty CoW flush, if any.
+    pub fn last_flush_receipt(&self) -> Option<FlushReceipt> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.last_flush_receipt)
+    }
+
+    /// Flushes any pending block mutations atomically via CoW into
+    /// [`Self::region_dir`]. When `save_world` is `false`, returns an
+    /// empty [`FlushReceipt`] without touching disk.
+    pub fn flush_world(&self) -> Result<FlushReceipt, ChunkSaveError> {
+        if !self.config.save_world {
+            return Ok(FlushReceipt::default());
+        }
+        flush_pending_mutations(&self.state, &self.region_dir, &self.flush_lock)
     }
 
     /// The configuration this server was started with.
@@ -711,6 +807,13 @@ impl VanillaSessionServer {
             && thread.join().is_err()
         {
             eprintln!("vanilla session accept thread panicked during shutdown");
+        }
+        if self.config.save_world
+            && !self.own_world
+            && let Err(err) =
+                flush_pending_mutations(&self.state, &self.region_dir, &self.flush_lock)
+        {
+            eprintln!("vanilla session CoW save on shutdown failed: {err}");
         }
         if self.own_world && std::fs::remove_dir_all(&self.world_dir).is_err() {
             eprintln!(
@@ -1479,6 +1582,15 @@ fn handle_play_frame(
             // Other statuses are acknowledged without a block change.
             if action.status == 2 {
                 apply_block_change(state, action.location, BREAK_BLOCK_STATE);
+                if settings.save_world {
+                    record_block_mutation(
+                        state,
+                        BlockMutation::plain(
+                            BlockPos::new(action.location.x, action.location.y, action.location.z),
+                            "minecraft:air",
+                        ),
+                    );
+                }
                 if !send_packet(
                     stream,
                     &AcknowledgeBlockChangeS2C {
@@ -1525,6 +1637,15 @@ fn handle_play_frame(
             }
             // Block place at the clicked location (stone, state 1).
             apply_block_change(state, place.location, PLACE_BLOCK_STATE);
+            if settings.save_world {
+                record_block_mutation(
+                    state,
+                    BlockMutation::plain(
+                        BlockPos::new(place.location.x, place.location.y, place.location.z),
+                        "minecraft:stone",
+                    ),
+                );
+            }
             send_packet(
                 stream,
                 &AcknowledgeBlockChangeS2C {
@@ -1556,6 +1677,30 @@ fn handle_play_frame(
                 .to_ascii_lowercase();
             if token == "chest" {
                 return open_chest_window(stream, state, conn);
+            }
+            if token == "save-all" {
+                let text = if settings.save_world {
+                    match flush_pending_mutations(
+                        state,
+                        &settings.region_dir,
+                        &settings.flush_lock,
+                    ) {
+                        Ok(receipt) => format!(
+                            "[MC Hyper] /save-all: saved chunks={} blocks={} (regions={}, preserved={}, elapsed_ms={})",
+                            receipt.chunks_modified,
+                            receipt.blocks_mutated,
+                            receipt.region_files_written,
+                            receipt.chunks_preserved_untouched,
+                            receipt.elapsed_ms,
+                        ),
+                        Err(err) => format!("[MC Hyper] /save-all failed: {err}"),
+                    }
+                } else {
+                    "[MC Hyper] /save-all: read-only mode (pass --save-world to persist mutations)"
+                        .to_owned()
+                };
+                let reply = SystemChatMessageS2C::from_plain_text(&text, false);
+                return send_packet(stream, &reply, threshold);
             }
             let reply = SystemChatMessageS2C::from_plain_text(
                 &command_reply(&command.command, settings),
@@ -1606,5 +1751,48 @@ fn apply_block_change(state: &Arc<Mutex<VanillaState>>, pos: WireBlockPos, block
     if let Ok(mut guard) = state.lock() {
         guard.blocks.insert(pos, block_state);
         guard.block_changes += 1;
+    }
+}
+
+fn record_block_mutation(state: &Arc<Mutex<VanillaState>>, mutation: BlockMutation) {
+    if let Ok(mut guard) = state.lock() {
+        guard.pending_mutations.push(mutation);
+    }
+}
+
+fn flush_pending_mutations(
+    state: &Arc<Mutex<VanillaState>>,
+    region_dir: &Path,
+    flush_lock: &Arc<Mutex<()>>,
+) -> Result<FlushReceipt, ChunkSaveError> {
+    let _flush_guard = flush_lock
+        .lock()
+        .map_err(|_| ChunkSaveError::Io("world flush lock poisoned".to_owned()))?;
+    let pending = {
+        let mut guard = state
+            .lock()
+            .map_err(|_| ChunkSaveError::Io("session state lock poisoned".to_owned()))?;
+        if guard.pending_mutations.is_empty() {
+            return Ok(FlushReceipt::default());
+        }
+        std::mem::take(&mut guard.pending_mutations)
+    };
+    match flush_mutations_cow(region_dir, &pending) {
+        Ok(receipt) => {
+            if let Ok(mut guard) = state.lock() {
+                guard.last_flush_receipt = Some(receipt);
+                guard.total_flushed_chunks += receipt.chunks_modified;
+                guard.total_flushed_blocks += receipt.blocks_mutated;
+            }
+            Ok(receipt)
+        }
+        Err(err) => {
+            if let Ok(mut guard) = state.lock() {
+                let newer = std::mem::take(&mut guard.pending_mutations);
+                guard.pending_mutations = pending;
+                guard.pending_mutations.extend(newer);
+            }
+            Err(err)
+        }
     }
 }

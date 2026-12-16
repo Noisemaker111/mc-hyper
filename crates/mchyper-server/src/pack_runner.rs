@@ -32,7 +32,7 @@ use mchyper_jvmrt::capability_thunks::register_all_extended_hooks;
 use mchyper_jvmrt::mc_thunks::{McRuntime, mc_thunk_hooks};
 use mchyper_jvmrt::opt_hooks::opt_host_hooks;
 use mchyper_mmt::coexist::{ALL_FAMILIES, CoexistenceAction, CoexistencePlan, analyze_coexistence};
-use mchyper_mmt::content_registry::{PackContentRegistry, extract_pack_content_registry};
+use mchyper_mmt::content_registry::{PackContentRegistry, load_or_extract_pack_content_registry};
 use mchyper_mmt::loader::{ModLoader, detect_mod_descriptor};
 use mchyper_mmt::pack_import::{ServerPackProfile, inspect_existing_server};
 use mchyper_mmt::plugin_bridge::{PluginRegistry, parse_plugin_jar};
@@ -1105,6 +1105,44 @@ fn load_pack_plugin_commands(pack_dir: &Path) -> (usize, BTreeMap<String, String
     (loaded_plugins, commands)
 }
 
+/// Options for booting a drop-in Vanilla 1.21.1 session via
+/// [`start_dropin_vanilla_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropInVanillaOptions {
+    /// Optional bind address override (defaults to `0.0.0.0:<server-port>`).
+    pub bind_override: Option<String>,
+    /// External cache directory for AOT `.o` files and `MCHREG01` content
+    /// registry caches (must lie outside the pack folder; defaults to
+    /// `.runs/aot-cache`).
+    pub aot_cache_dir: Option<PathBuf>,
+    /// Optional external `--world` `.mca` directory to stream instead of
+    /// the pack's own `<level-name>` directory.
+    pub world_override: Option<PathBuf>,
+    /// Maximum number of mod jars to AOT-compile (`0` = marker-only).
+    pub aot_compile_limit: usize,
+    /// Enable `MCHREG01` cached content-registry extraction and live
+    /// NeoForge/Fabric sync + `/recipes` lookups (`--sync-content`).
+    /// Enabled by default.
+    pub sync_content: bool,
+    /// Opt-in atomic Copy-On-Write `.mca` persistence for player block
+    /// breaks and places (`--save-world`). Default `false` (strictly
+    /// read-only).
+    pub save_world: bool,
+}
+
+impl Default for DropInVanillaOptions {
+    fn default() -> Self {
+        Self {
+            bind_override: None,
+            aot_cache_dir: None,
+            world_override: None,
+            aot_compile_limit: DEFAULT_AOT_COMPILE_LIMIT,
+            sync_content: true,
+            save_world: false,
+        }
+    }
+}
+
 /// A live exact-Vanilla 1.21.1 session booted drop-in on an existing
 /// pack folder: read-only against the pack, configured from its
 /// `server.properties`, with the structural coexistence plan, extracted
@@ -1121,6 +1159,16 @@ pub struct DropInVanillaSession {
     loaded_plugins: usize,
     plugin_commands: BTreeMap<String, String>,
     content_registry: Arc<PackContentRegistry>,
+    /// Whether the `MCHREG01` content registry was served from warm cache.
+    pub content_cache_hit: bool,
+    /// Total blocks registered in the loaded pack content registry.
+    pub content_blocks: usize,
+    /// Total items registered in the loaded pack content registry.
+    pub content_items: usize,
+    /// Total recipes indexed in the loaded pack content registry.
+    pub content_recipes: usize,
+    /// Whether `--save-world` atomic CoW `.mca` persistence is enabled.
+    pub save_world: bool,
     native_executor: NativeModExecutor,
     mc_runtime: McRuntime,
 }
@@ -1215,6 +1263,31 @@ impl DropInVanillaSession {
         &self.content_registry
     }
 
+    /// Whether the `MCHREG01` content registry loaded from warm cache.
+    pub fn content_cache_hit(&self) -> bool {
+        self.content_cache_hit
+    }
+
+    /// Number of blocks in the loaded content registry.
+    pub fn content_blocks(&self) -> usize {
+        self.content_blocks
+    }
+
+    /// Number of items in the loaded content registry.
+    pub fn content_items(&self) -> usize {
+        self.content_items
+    }
+
+    /// Number of recipes in the loaded content registry.
+    pub fn content_recipes(&self) -> usize {
+        self.content_recipes
+    }
+
+    /// Whether `--save-world` atomic CoW `.mca` persistence is enabled.
+    pub fn save_world(&self) -> bool {
+        self.save_world
+    }
+
     /// Live Cranelift-backed native mod executor bound to this pack's
     /// MC Hyper Trumps suppression list and full host hook table.
     pub fn native_executor(&self) -> &NativeModExecutor {
@@ -1250,7 +1323,7 @@ impl DropInVanillaSession {
     #[must_use]
     pub fn banner(&self) -> String {
         format!(
-            "{}\nmchyper-server listening on {} (pure Rust, zero JVM, drop-in pack, vanilla session) loaded_plugins={} plugin_commands={} aot_cache={} aot_jars={} aot_methods={} aot_cache_hits={} aot_o_bytes={} aot_classes_suppressed={}",
+            "{}\nmchyper-server listening on {} (pure Rust, zero JVM, drop-in pack, vanilla session) loaded_plugins={} plugin_commands={} aot_cache={} aot_jars={} aot_methods={} aot_cache_hits={} aot_o_bytes={} aot_classes_suppressed={} content_cache_hit={} content_blocks={} content_items={} content_recipes={} save_world={}",
             format_coexistence_banner(&self.report),
             self.server.addr(),
             self.loaded_plugins,
@@ -1261,6 +1334,11 @@ impl DropInVanillaSession {
             self.aot_stats.cache_hits,
             self.aot_stats.total_o_bytes,
             self.aot_stats.classes_suppressed,
+            self.content_cache_hit,
+            self.content_blocks,
+            self.content_items,
+            self.content_recipes,
+            self.save_world,
         )
     }
 
@@ -1317,8 +1395,30 @@ pub fn start_dropin_vanilla_server_with_options(
     world_override: Option<&Path>,
     aot_compile_limit: usize,
 ) -> Result<DropInVanillaSession, String> {
-    let cache_dir =
-        aot_cache_dir.map_or_else(|| PathBuf::from(".runs/aot-cache"), Path::to_path_buf);
+    start_dropin_vanilla_with_options(
+        dir,
+        DropInVanillaOptions {
+            bind_override: bind_override.map(str::to_string),
+            aot_cache_dir: aot_cache_dir.map(Path::to_path_buf),
+            world_override: world_override.map(Path::to_path_buf),
+            aot_compile_limit,
+            sync_content: true,
+            save_world: false,
+        },
+    )
+}
+
+/// Full drop-in vanilla boot configured by [`DropInVanillaOptions`]:
+/// warm `MCHREG01` content-registry cache (stored externally under
+/// `cache_dir`), parallel AOT compilation, optional external `--world`,
+/// and opt-in `--save-world` atomic CoW `.mca` flushing.
+pub fn start_dropin_vanilla_with_options(
+    dir: &Path,
+    options: DropInVanillaOptions,
+) -> Result<DropInVanillaSession, String> {
+    let cache_dir = options
+        .aot_cache_dir
+        .unwrap_or_else(|| PathBuf::from(".runs/aot-cache"));
     let report = inspect_pack_dir(dir, None)?;
     let properties = report.properties.clone();
     let marker = record_aot_cache_readiness(dir, &report, &cache_dir)?;
@@ -1326,7 +1426,7 @@ pub fn start_dropin_vanilla_server_with_options(
     // mod jars from mods/ into ELF/COFF .o files in the external
     // cache (suppressed perf-mixin classes skipped). A warm cache
     // makes a reboot of the same pack ~0 ms hits.
-    let aot_stats = compile_pack_aot(dir, &report, &cache_dir, aot_compile_limit);
+    let aot_stats = compile_pack_aot(dir, &report, &cache_dir, options.aot_compile_limit);
     // Live native mod executor + pure-Rust McRuntime: loads up to
     // `aot_compile_limit` mod jars safely, enforcing MC Hyper Trumps
     // suppression before Cranelift compilation.
@@ -1337,10 +1437,10 @@ pub fn start_dropin_vanilla_server_with_options(
     );
     let mut native_executor =
         NativeModExecutor::with_host_hooks(report.coexistence.suppressed_mixin_entries.clone(), hooks);
-    if aot_compile_limit > 0 {
+    if options.aot_compile_limit > 0 {
         let mut jar_paths = Vec::new();
         collect_files_with_suffix(&dir.join("mods"), ".jar", &mut jar_paths);
-        jar_paths.truncate(aot_compile_limit);
+        jar_paths.truncate(options.aot_compile_limit);
         for jar_path in &jar_paths {
             if let Err(error) = native_executor.load_jar_safe(jar_path, 32) {
                 eprintln!(
@@ -1351,17 +1451,34 @@ pub fn start_dropin_vanilla_server_with_options(
         }
     }
     let mc_runtime = McRuntime::new();
-    let content_registry = Arc::new(extract_pack_content_registry(dir).unwrap_or_default());
+    let registry_cache_dir = cache_dir.join("content-registry");
+    let (content_registry, content_cache_hit, sync_registry) = if options.sync_content {
+        let (registry, hit) = match load_or_extract_pack_content_registry(dir, &registry_cache_dir) {
+            Ok(cached) => (Arc::new(cached.registry), cached.cache_hit),
+            Err(error) => {
+                eprintln!("pack content registry cache failed soft (continuing boot): {error}");
+                (Arc::new(PackContentRegistry::default()), false)
+            }
+        };
+        let sync = Some(Arc::clone(&registry));
+        (registry, hit, sync)
+    } else {
+        (Arc::new(PackContentRegistry::default()), false, None)
+    };
+    let content_blocks = content_registry.blocks.len();
+    let content_items = content_registry.items.len();
+    let content_recipes = content_registry.recipes.len();
     // Live plugin bridge: parse plugins/*.jar read-only, resolve
     // load order, register commands into the vanilla session.
     let (loaded_plugins, plugin_commands) = load_pack_plugin_commands(dir);
-    let effective_world_dir =
-        world_override.map_or_else(|| report.world_dir.clone(), Path::to_path_buf);
+    let effective_world_dir = options
+        .world_override
+        .as_deref()
+        .map_or_else(|| report.world_dir.clone(), Path::to_path_buf);
     let config = VanillaSessionConfig {
-        bind_addr: bind_override.map_or_else(
-            || format!("0.0.0.0:{}", properties.server_port),
-            str::to_string,
-        ),
+        bind_addr: options.bind_override.unwrap_or_else(|| {
+            format!("0.0.0.0:{}", properties.server_port)
+        }),
         motd: properties.motd.clone(),
         max_players: properties.max_players,
         compression_threshold: properties.network_compression_threshold,
@@ -1370,7 +1487,8 @@ pub fn start_dropin_vanilla_server_with_options(
         plugin_commands: plugin_commands.clone(),
         desktop_join: true,
         spawn_pos: (0, 80, 0),
-        content_registry: Some(Arc::clone(&content_registry)),
+        content_registry: sync_registry,
+        save_world: options.save_world,
     };
     let server =
         VanillaSessionServer::start_with_config(config).map_err(|error| error.to_string())?;
@@ -1380,11 +1498,16 @@ pub fn start_dropin_vanilla_server_with_options(
         aot_cache_dir: cache_dir,
         aot_cache_marker: marker,
         aot_stats,
-        aot_compile_limit,
-        world_override: world_override.map(Path::to_path_buf),
+        aot_compile_limit: options.aot_compile_limit,
+        world_override: options.world_override,
         loaded_plugins,
         plugin_commands,
         content_registry,
+        content_cache_hit,
+        content_blocks,
+        content_items,
+        content_recipes,
+        save_world: options.save_world,
         native_executor,
         mc_runtime,
     })

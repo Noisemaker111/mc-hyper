@@ -709,8 +709,7 @@ fn attempt_pipe_route(
     } else {
         let start = base_state.drawer_start();
         let mut found = None;
-        for idx in start..base_state.slots.len() {
-            let slot = &base_state.slots[idx];
+        for (idx, slot) in base_state.slots.iter().enumerate().skip(start) {
             if !slot.locked
                 && slot.count > 0
                 && slot.count < STACK_LIMIT
@@ -722,8 +721,7 @@ fn attempt_pipe_route(
             }
         }
         if found.is_none() {
-            for idx in start..base_state.slots.len() {
-                let slot = &base_state.slots[idx];
+            for (idx, slot) in base_state.slots.iter().enumerate().skip(start) {
                 if !slot.locked && slot.count == 0 {
                     found = Some(idx);
                     break;

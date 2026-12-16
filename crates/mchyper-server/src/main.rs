@@ -12,8 +12,8 @@ use mchyper_server::chaos_bench::{
 };
 use mchyper_server::mod_runtime::ModRuntime;
 use mchyper_server::pack_runner::{
-    DEFAULT_AOT_COMPILE_LIMIT, format_dropin_report, inspect_pack_dir,
-    start_dropin_server_with_world_override, start_dropin_vanilla_server_with_options,
+    DEFAULT_AOT_COMPILE_LIMIT, DropInVanillaOptions, format_dropin_report, inspect_pack_dir,
+    start_dropin_server_with_world_override, start_dropin_vanilla_with_options,
 };
 use mchyper_server::server::{HyperServer, ServerConfig, serve};
 use mchyper_server::vanilla_session::{VanillaSessionConfig, VanillaSessionServer};
@@ -28,10 +28,10 @@ const SERVE_USAGE: &str = concat!(
     "       --bench-mod <file.java> --method <name> [--n <n>]\n",
     "       --generate-world <dir> [--seed <u64>] [--radius <r>]\n",
     "       --bench-4base [--bases 4] [--ticks 100]\n",
-    "       --serve --vanilla --bind <addr> [--world <dir>] [--max-ticks <n>]\n",
+    "       --serve --vanilla --bind <addr> [--world <dir>] [--max-ticks <n>] [--save-world]\n",
     "       --doctor <pack-dir> [--map <map.jsonl>]\n",
     "       --serve --pack <pack-dir> [--bind <addr>] [--vanilla] [--max-ticks <n>]\n",
-    "       [--world <world-dir>] [--aot-limit <n>]\n",
+    "       [--world <world-dir>] [--aot-limit <n>] [--sync-content] [--save-world]\n",
     "       --bench-scale [--ticks 100]"
 );
 
@@ -80,6 +80,8 @@ fn usage_error(message: &str) -> ExitCode {
 fn run_serve(args: &[String]) -> ExitCode {
     let mut config = ServerConfig::default();
     let mut vanilla = false;
+    let mut save_world = false;
+    let mut sync_content = true;
     let mut max_ticks: Option<u64> = None;
     let mut pack_dir: Option<PathBuf> = None;
     let mut bind_override: Option<String> = None;
@@ -133,6 +135,9 @@ fn run_serve(args: &[String]) -> ExitCode {
                 }
             }
             "--vanilla" => vanilla = true,
+            "--save-world" => save_world = true,
+            "--sync-content" => sync_content = true,
+            "--no-sync-content" => sync_content = false,
             _ => return usage_error(&format!("unknown flag: {flag}")),
         }
     }
@@ -146,6 +151,8 @@ fn run_serve(args: &[String]) -> ExitCode {
             max_ticks,
             config.world_dir.as_deref(),
             aot_limit,
+            sync_content,
+            save_world,
         );
     }
     // A fresh empty `--world` dir gets playable procedural terrain
@@ -170,7 +177,7 @@ fn run_serve(args: &[String]) -> ExitCode {
         }
     }
     if vanilla {
-        return run_serve_vanilla(&config, max_ticks);
+        return run_serve_vanilla(&config, max_ticks, save_world);
     }
     match serve(config, max_ticks) {
         Ok(()) => ExitCode::SUCCESS,
@@ -183,18 +190,19 @@ fn run_serve(args: &[String]) -> ExitCode {
 
 /// `--serve --vanilla`: exact Vanilla 1.21.1 session server (status
 /// ping + login/config/play) on the requested bind/world.
-fn run_serve_vanilla(config: &ServerConfig, max_ticks: Option<u64>) -> ExitCode {
+fn run_serve_vanilla(config: &ServerConfig, max_ticks: Option<u64>, save_world: bool) -> ExitCode {
     let session_config = VanillaSessionConfig {
         bind_addr: config.bind_addr.clone(),
         motd: config.motd.clone(),
         max_players: config.max_players,
         world_dir: config.world_dir.clone(),
+        save_world,
         ..VanillaSessionConfig::default()
     };
     match VanillaSessionServer::start_with_config(session_config) {
         Ok(server) => {
             println!(
-                "mchyper-server listening on {} (pure Rust, zero JVM, vanilla 1.21.1) chunks={}",
+                "mchyper-server listening on {} (pure Rust, zero JVM, vanilla 1.21.1) chunks={} save_world={save_world}",
                 server.addr(),
                 server.chunk_packets().len()
             );
@@ -273,13 +281,19 @@ fn run_serve_pack_vanilla(
     max_ticks: Option<u64>,
     world_override: Option<&std::path::Path>,
     aot_limit: usize,
+    sync_content: bool,
+    save_world: bool,
 ) -> ExitCode {
-    match start_dropin_vanilla_server_with_options(
+    match start_dropin_vanilla_with_options(
         pack_dir,
-        bind_override,
-        None,
-        world_override,
-        aot_limit,
+        DropInVanillaOptions {
+            bind_override: bind_override.map(str::to_string),
+            aot_cache_dir: None,
+            world_override: world_override.map(PathBuf::from),
+            aot_compile_limit: aot_limit,
+            sync_content,
+            save_world,
+        },
     ) {
         Ok(session) => {
             println!("{}", format_dropin_report(session.report()));
@@ -307,6 +321,7 @@ fn run_serve_pack_vanilla(
 /// `--serve --pack <pack-dir> [--bind <addr>] [--vanilla]`: live
 /// drop-in server on an existing folder. Unlike plain `--serve`, pack
 /// mode never saves the world back into the existing folder.
+#[allow(clippy::too_many_arguments)]
 fn run_serve_pack(
     pack_dir: &std::path::Path,
     bind_override: Option<&str>,
@@ -314,6 +329,8 @@ fn run_serve_pack(
     max_ticks: Option<u64>,
     world_override: Option<&std::path::Path>,
     aot_limit: usize,
+    sync_content: bool,
+    save_world: bool,
 ) -> ExitCode {
     // Unified drop-in vanilla runtime: exact VanillaSessionServer
     // configured from the pack's server.properties, coexistence
@@ -325,6 +342,8 @@ fn run_serve_pack(
             max_ticks,
             world_override,
             aot_limit,
+            sync_content,
+            save_world,
         );
     }
     match start_dropin_server_with_world_override(pack_dir, bind_override, vanilla, world_override)
