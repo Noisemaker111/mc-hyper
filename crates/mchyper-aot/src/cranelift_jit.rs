@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, UserFuncName, Value, types};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -60,6 +60,11 @@ thread_local! {
     /// existing callers construct it as a unit value, so hook state
     /// cannot live in a field. Compilation snapshots this list.
     static HOST_HOOKS: RefCell<Vec<(u32, *const u8)>> = const { RefCell::new(Vec::new()) };
+    /// Optional fallback dispatcher for unmapped hook ids, set only
+    /// by [`CraneliftCompiler::with_host_hooks_and_fallback`]; the
+    /// default [`CraneliftCompiler::with_host_hooks`] mode stays
+    /// fail-closed (no fallback).
+    static HOST_FALLBACK: RefCell<Option<*const u8>> = const { RefCell::new(None) };
 }
 
 fn set_host_hooks(hooks: Vec<(u32, *const u8)>) {
@@ -68,6 +73,14 @@ fn set_host_hooks(hooks: Vec<(u32, *const u8)>) {
 
 fn snapshot_host_hooks() -> Vec<(u32, *const u8)> {
     HOST_HOOKS.with(|cell| cell.borrow().clone())
+}
+
+fn set_host_fallback(fallback: Option<*const u8>) {
+    HOST_FALLBACK.with(|cell| *cell.borrow_mut() = fallback.filter(|p| !p.is_null()));
+}
+
+fn snapshot_host_fallback() -> Option<*const u8> {
+    HOST_FALLBACK.with(|cell| *cell.borrow())
 }
 
 /// Why native compilation (or a native call) refused. Fail-closed.
@@ -123,6 +136,7 @@ fn cranelift_type(ty: IrType) -> Result<types::Type, JitError> {
     match ty {
         IrType::I32 => Ok(types::I32),
         IrType::I64 => Ok(types::I64),
+        IrType::F64 => Ok(types::F64),
         // Booleans cross the ABI as i8 (0/1); Cranelift's b1 is not an ABI type.
         IrType::Bool => Ok(types::I8),
         // Reference handles cross the host ABI as opaque i32 ids.
@@ -131,11 +145,33 @@ fn cranelift_type(ty: IrType) -> Result<types::Type, JitError> {
     }
 }
 
+/// Width rank for integer-like IR types (`Bool` < `I32`/`Ref` < `I64`);
+/// `F64`/`Void` are not integer-like.
+fn int_rank(ty: IrType) -> Option<u8> {
+    match ty {
+        IrType::Bool => Some(0),
+        IrType::I32 | IrType::Ref => Some(1),
+        IrType::I64 => Some(2),
+        IrType::F64 | IrType::Void => None,
+    }
+}
+
+/// The wider of two integer-like types, as a concrete compute type
+/// (both-`Bool` computes in `I32`).
+fn wider_int_type(a: IrType, b: IrType) -> Option<IrType> {
+    let (ra, rb) = (int_rank(a)?, int_rank(b)?);
+    Some(match ra.max(rb) {
+        2 => IrType::I64,
+        _ => IrType::I32,
+    })
+}
+
 fn ret_type(ty: IrType) -> Result<Option<types::Type>, JitError> {
     match ty {
         IrType::Void => Ok(None),
-        IrType::I32 | IrType::I64 | IrType::Bool => Ok(Some(cranelift_type(ty)?)),
-        other => Err(JitError::UnsupportedOp(format!("return type {other:?}"))),
+        IrType::Bool | IrType::I32 | IrType::I64 | IrType::F64 | IrType::Ref => {
+            Ok(Some(cranelift_type(ty)?))
+        }
     }
 }
 
@@ -156,6 +192,10 @@ pub struct CompiledNativeFn {
     pub has_ctx: bool,
     /// Number of `i32` parameters after `ctx` (0 for legacy signatures).
     pub param_count: usize,
+    /// True when a `Void` function was compiled via `compile_with_ctx`:
+    /// its native signature returns `i32` and `RetVoid` yields `0`, so
+    /// `call_ctx_*` deterministically returns `Ok(0)`.
+    ret_void_zero: bool,
 }
 
 impl fmt::Debug for CompiledNativeFn {
@@ -166,6 +206,7 @@ impl fmt::Debug for CompiledNativeFn {
             .field("machine_code_bytes", &self.machine_code_bytes)
             .field("has_ctx", &self.has_ctx)
             .field("param_count", &self.param_count)
+            .field("ret_void_zero", &self.ret_void_zero)
             .finish_non_exhaustive()
     }
 }
@@ -222,7 +263,9 @@ impl CompiledNativeFn {
                 self.param_count, self.has_ctx
             )));
         }
-        if self.ret != IrType::I32 {
+        // `Void` functions compiled with ctx return a synthetic i32 `0`
+        // on RetVoid (see `ret_void_zero`), so call_ctx_* yields Ok(0).
+        if self.ret != IrType::I32 && !(self.ret == IrType::Void && self.ret_void_zero) {
             return Err(JitError::WrongReturnType {
                 expected: IrType::I32,
                 actual: self.ret,
@@ -254,6 +297,31 @@ impl CompiledNativeFn {
         let f: extern "C" fn(*mut (), i32, i32) -> i32 =
             unsafe { std::mem::transmute(self.code_ptr) };
         Ok(f(ctx, p0, p1))
+    }
+
+    /// Calls a `ctx`-signature native function with three `i32` parameters.
+    pub fn call_ctx_3(&self, ctx: *mut (), p0: i32, p1: i32, p2: i32) -> Result<i32, JitError> {
+        self.require_ctx(3)?;
+        // SAFETY: module alive; signature is fn(*mut (), i32, i32, i32) -> i32.
+        let f: extern "C" fn(*mut (), i32, i32, i32) -> i32 =
+            unsafe { std::mem::transmute(self.code_ptr) };
+        Ok(f(ctx, p0, p1, p2))
+    }
+
+    /// Calls a `ctx`-signature native function with four `i32` parameters.
+    pub fn call_ctx_4(
+        &self,
+        ctx: *mut (),
+        p0: i32,
+        p1: i32,
+        p2: i32,
+        p3: i32,
+    ) -> Result<i32, JitError> {
+        self.require_ctx(4)?;
+        // SAFETY: module alive; signature is fn(*mut (), i32, i32, i32, i32) -> i32.
+        let f: extern "C" fn(*mut (), i32, i32, i32, i32) -> i32 =
+            unsafe { std::mem::transmute(self.code_ptr) };
+        Ok(f(ctx, p0, p1, p2, p3))
     }
 }
 
@@ -395,7 +463,7 @@ fn analyze(func: &IrFunc) -> Result<Analysis, JitError> {
                 }
             }
             if let Some(result) = inst.result {
-                if matches!(inst.ty, IrType::Void | IrType::F64) {
+                if matches!(inst.ty, IrType::Void) {
                     return Err(JitError::UnsupportedOp(format!(
                         "value type {:?} in `{}`",
                         inst.ty, func.name
@@ -454,6 +522,7 @@ impl CraneliftCompiler {
     /// A compiler with no registered host hooks.
     pub fn new() -> Self {
         set_host_hooks(Vec::new());
+        set_host_fallback(None);
         Self
     }
 
@@ -461,8 +530,28 @@ impl CraneliftCompiler {
     /// Each hook is `extern "C" fn(ctx: *mut (), arg0: i32, arg1: i32) -> i32`
     /// addressed by its canonical hook id (see the `HOOK_*` constants).
     /// Replaces any hooks previously registered on this thread.
+    /// Fail-closed: a required hook that is not registered rejects the
+    /// compilation (no fallback dispatcher is installed).
     pub fn with_host_hooks(hooks: Vec<(u32, *const u8)>) -> Self {
         set_host_hooks(hooks);
+        set_host_fallback(None);
+        Self
+    }
+
+    /// Like [`Self::with_host_hooks`], but any required hook id without
+    /// an explicit registration is routed to `fallback`, a pure-Rust
+    /// dispatcher thunk with the same
+    /// `extern "C" fn(*mut (), i32, i32) -> i32` signature. This lets
+    /// arbitrary real mod methods containing unmapped `CallHost` ids
+    /// compile natively instead of failing compilation, while the
+    /// default `with_host_hooks` mode stays fail-closed. A null
+    /// fallback is treated as no fallback.
+    pub fn with_host_hooks_and_fallback(
+        hooks: Vec<(u32, *const u8)>,
+        fallback: *const u8,
+    ) -> Self {
+        set_host_hooks(hooks);
+        set_host_fallback(Some(fallback));
         Self
     }
 
@@ -512,14 +601,23 @@ impl CraneliftCompiler {
             )));
         }
         let hooks = snapshot_host_hooks();
+        let fallback = snapshot_host_fallback();
         for hook in &analysis.needed_hooks {
-            if !hooks.iter().any(|(id, _)| id == hook) {
+            if !hooks.iter().any(|(id, _)| id == hook) && fallback.is_none() {
                 return Err(JitError::UnsupportedOp(format!(
                     "host hook {hook} required by `{}` is not registered",
                     func.name
                 )));
             }
         }
+        // Void functions under an explicit ctx signature return a
+        // synthetic i32 0 on RetVoid so call_ctx_* yields Ok(0).
+        let ret_void_zero = matches!(mode, SigMode::WithCtx(_)) && func.ret == IrType::Void;
+        let effective_ret = if ret_void_zero {
+            IrType::I32
+        } else {
+            func.ret
+        };
 
         let mut flag_builder = settings::builder();
         flag_builder
@@ -543,7 +641,8 @@ impl CraneliftCompiler {
                 .iter()
                 .find(|(id, _)| id == hook)
                 .map(|(_, p)| *p)
-                .expect("needed hook registered above");
+                .or(fallback)
+                .expect("needed hook registered or fallback installed above");
             builder.symbol(format!("mchyper_host_{hook}"), ptr);
         }
         let mut module = JITModule::new(builder);
@@ -558,7 +657,7 @@ impl CraneliftCompiler {
                 sig.params.push(AbiParam::new(types::I32));
             }
         }
-        if let Some(ret_ty) = ret_type(func.ret)? {
+        if let Some(ret_ty) = ret_type(effective_ret)? {
             sig.returns.push(AbiParam::new(ret_ty));
         }
         let func_id = module
@@ -627,6 +726,7 @@ impl CraneliftCompiler {
                     ctx_val,
                     param_vals: &param_vals,
                     func_ret: func.ret,
+                    ret_void_zero,
                 };
                 for (block, cblock) in func.blocks.iter().zip(&ordered_blocks) {
                     lowerer.bcx.switch_to_block(*cblock);
@@ -659,6 +759,7 @@ impl CraneliftCompiler {
             machine_code_bytes,
             has_ctx,
             param_count,
+            ret_void_zero,
         })
     }
 }
@@ -685,6 +786,7 @@ struct Lowerer<'a, 'b> {
     ctx_val: Option<Value>,
     param_vals: &'b [Value],
     func_ret: IrType,
+    ret_void_zero: bool,
 }
 
 impl Lowerer<'_, '_> {
@@ -708,6 +810,7 @@ impl Lowerer<'_, '_> {
             IrType::I32 | IrType::Ref => value,
             IrType::Bool => self.bcx.ins().uextend(types::I32, value),
             IrType::I64 => self.bcx.ins().ireduce(types::I32, value),
+            IrType::F64 => self.bcx.ins().fcvt_to_sint(types::I32, value),
             other => {
                 return Err(JitError::TypeMismatch(format!(
                     "expected integer operand for host arg, found {other:?}"
@@ -734,6 +837,54 @@ impl Lowerer<'_, '_> {
             )));
         }
         Ok(())
+    }
+
+    /// Converts an `i32` host-hook result to the declared result type
+    /// (Bool as i8 0/1, I64 sign-extended, F64 as 0.0 — the i32 host
+    /// ABI carries no f64 bits; I32/Ref pass through).
+    fn convert_host_result(&mut self, ty: IrType, raw: Value) -> Value {
+        match ty {
+            IrType::Bool => self.bool_from_i32(raw),
+            IrType::I64 => self.bcx.ins().sextend(types::I64, raw),
+            IrType::F64 => self.bcx.ins().f64const(0.0),
+            _ => raw,
+        }
+    }
+
+    /// Widens an integer-like operand (`Bool`/`I32`/`I64`/`Ref`, JVM
+    /// locals are untyped words) to `target` width. Same-width values
+    /// pass through unchanged.
+    fn widen_int(&mut self, ty: IrType, value: Value, target: IrType) -> Value {
+        if ty == target || cranelift_type(ty) == cranelift_type(target) {
+            return value;
+        }
+        match (ty, target) {
+            (_, IrType::I64) if ty == IrType::Bool => {
+                self.bcx.ins().uextend(types::I64, value)
+            }
+            (_, IrType::I64) => self.bcx.ins().sextend(types::I64, value),
+            (_, IrType::I32) => self.bcx.ins().uextend(types::I32, value),
+            _ => value,
+        }
+    }
+
+    /// Converts a computed integer value to the declared result type,
+    /// widening or narrowing as needed.
+    fn convert_int_result(&mut self, ty: IrType, value: Value, target: IrType) -> Value {
+        let (Ok(from_c), Ok(to_c)) = (cranelift_type(ty), cranelift_type(target)) else {
+            return value;
+        };
+        if from_c == to_c {
+            return value;
+        }
+        if to_c == types::I64 {
+            return self.widen_int(ty, value, target);
+        }
+        if to_c == types::I32 {
+            return self.widen_int(ty, value, target);
+        }
+        // Narrowing (e.g. computed i32 -> Bool i8).
+        self.bcx.ins().ireduce(to_c, value)
     }
 
     fn bool_from_i32(&mut self, value: Value) -> Value {
@@ -812,7 +963,14 @@ impl Lowerer<'_, '_> {
                 self.define(inst.result, v)?;
             }
             IrOp::ConstI32(x) => {
-                self.require_ty(inst.ty, IrType::I32, "ConstI32")?;
+                // `Ref` accepts ConstI32 too: lifted `aconst_null` is
+                // the i32 handle 0.
+                if !matches!(inst.ty, IrType::I32 | IrType::Ref) {
+                    return Err(JitError::TypeMismatch(format!(
+                        "ConstI32 declared {:?}, expected I32 or Ref",
+                        inst.ty
+                    )));
+                }
                 let v = self.bcx.ins().iconst(types::I32, i64::from(x));
                 self.define(inst.result, v)?;
             }
@@ -826,41 +984,96 @@ impl Lowerer<'_, '_> {
                 let value = self.param_vals.get(idx).copied().ok_or_else(|| {
                     JitError::UnsupportedOp(format!("Param({idx}) has no signature parameter"))
                 })?;
-                if inst.ty == IrType::Ref {
-                    self.define(inst.result, value)?;
-                } else {
-                    self.require_ty(inst.ty, IrType::I32, "Param")?;
-                    self.define(inst.result, value)?;
-                }
+                // Signature params are i32 words; Bool narrows to i8,
+                // I64 sign-extends from the i32 word, Ref/I32 pass
+                // through. F64 params cannot cross this ABI: reject.
+                let v = match inst.ty {
+                    IrType::I32 | IrType::Ref => value,
+                    IrType::Bool => self.bcx.ins().ireduce(types::I8, value),
+                    IrType::I64 => self.bcx.ins().sextend(types::I64, value),
+                    other => {
+                        return Err(JitError::TypeMismatch(format!(
+                            "Param declared {other:?}, expected I32-compatible"
+                        )));
+                    }
+                };
+                self.define(inst.result, v)?;
             }
             IrOp::Add(a, b) | IrOp::Sub(a, b) | IrOp::Mul(a, b) => {
                 let (ta, av) = self.operand(a)?;
                 let (tb, bv) = self.operand(b)?;
-                if ta != tb || !matches!(ta, IrType::I32 | IrType::I64) {
-                    return Err(JitError::TypeMismatch(format!(
-                        "arithmetic operands {ta:?} and {tb:?}"
-                    )));
+                if ta == IrType::F64 || tb == IrType::F64 {
+                    if ta != IrType::F64 || tb != IrType::F64 {
+                        return Err(JitError::TypeMismatch(format!(
+                            "arithmetic operands {ta:?} and {tb:?}"
+                        )));
+                    }
+                    self.require_ty(inst.ty, IrType::F64, "arithmetic result")?;
+                    let v = match inst.op {
+                        IrOp::Add(..) => self.bcx.ins().fadd(av, bv),
+                        IrOp::Sub(..) => self.bcx.ins().fsub(av, bv),
+                        _ => self.bcx.ins().fmul(av, bv),
+                    };
+                    self.define(inst.result, v)?;
+                } else {
+                    let Some(compute_ty) = wider_int_type(ta, tb) else {
+                        return Err(JitError::TypeMismatch(format!(
+                            "arithmetic operands {ta:?} and {tb:?}"
+                        )));
+                    };
+                    if int_rank(inst.ty).is_none() {
+                        return Err(JitError::TypeMismatch(format!(
+                            "arithmetic result type {:?}",
+                            inst.ty
+                        )));
+                    }
+                    let av = self.widen_int(ta, av, compute_ty);
+                    let bv = self.widen_int(tb, bv, compute_ty);
+                    let raw = match inst.op {
+                        IrOp::Add(..) => self.bcx.ins().iadd(av, bv),
+                        IrOp::Sub(..) => self.bcx.ins().isub(av, bv),
+                        _ => self.bcx.ins().imul(av, bv),
+                    };
+                    let v = self.convert_int_result(compute_ty, raw, inst.ty);
+                    self.define(inst.result, v)?;
                 }
-                self.require_ty(inst.ty, ta, "arithmetic result")?;
-                let v = match inst.op {
-                    IrOp::Add(..) => self.bcx.ins().iadd(av, bv),
-                    IrOp::Sub(..) => self.bcx.ins().isub(av, bv),
-                    _ => self.bcx.ins().imul(av, bv),
-                };
-                self.define(inst.result, v)?;
             }
             IrOp::Div(a, b) | IrOp::Rem(a, b) => {
                 let is_div = matches!(inst.op, IrOp::Div(..));
                 let (ta, av) = self.operand(a)?;
                 let (tb, bv) = self.operand(b)?;
-                if ta != tb || !matches!(ta, IrType::I32 | IrType::I64) {
-                    return Err(JitError::TypeMismatch(format!(
-                        "div/rem operands {ta:?} and {tb:?}"
-                    )));
+                if ta == IrType::F64 || tb == IrType::F64 {
+                    if ta != IrType::F64 || tb != IrType::F64 {
+                        return Err(JitError::TypeMismatch(format!(
+                            "div/rem operands {ta:?} and {tb:?}"
+                        )));
+                    }
+                    self.require_ty(inst.ty, IrType::F64, "div/rem result")?;
+                    if !is_div {
+                        // Cranelift has no frem opcode; f64 remainder
+                        // from lifted bytecode arrives via CallHost.
+                        return Err(JitError::UnsupportedOp("Rem on F64 operands".into()));
+                    }
+                    let v = self.bcx.ins().fdiv(av, bv);
+                    self.define(inst.result, v)?;
+                } else {
+                    let Some(compute_ty) = wider_int_type(ta, tb) else {
+                        return Err(JitError::TypeMismatch(format!(
+                            "div/rem operands {ta:?} and {tb:?}"
+                        )));
+                    };
+                    if int_rank(inst.ty).is_none() {
+                        return Err(JitError::TypeMismatch(format!(
+                            "div/rem result type {:?}",
+                            inst.ty
+                        )));
+                    }
+                    let av = self.widen_int(ta, av, compute_ty);
+                    let bv = self.widen_int(tb, bv, compute_ty);
+                    let raw = self.div_rem(is_div, compute_ty, av, bv);
+                    let v = self.convert_int_result(compute_ty, raw, inst.ty);
+                    self.define(inst.result, v)?;
                 }
-                self.require_ty(inst.ty, ta, "div/rem result")?;
-                let v = self.div_rem(is_div, ta, av, bv);
-                self.define(inst.result, v)?;
             }
             IrOp::Eq(a, b)
             | IrOp::Ne(a, b)
@@ -869,23 +1082,49 @@ impl Lowerer<'_, '_> {
             | IrOp::Gt(a, b)
             | IrOp::Ge(a, b) => {
                 self.require_ty(inst.ty, IrType::Bool, "comparison result")?;
-                let (ta, av) = self.operand(a)?;
-                let (tb, bv) = self.operand(b)?;
-                if ta != tb || !matches!(ta, IrType::I32 | IrType::I64 | IrType::Bool | IrType::Ref)
-                {
+                let (ta, mut av) = self.operand(a)?;
+                let (tb, mut bv) = self.operand(b)?;
+                if ta == IrType::F64 || tb == IrType::F64 {
+                    if ta != IrType::F64 || tb != IrType::F64 {
+                        return Err(JitError::TypeMismatch(format!(
+                            "comparison operands {ta:?} and {tb:?}"
+                        )));
+                    }
+                } else if let Some(compute_ty) = wider_int_type(ta, tb) {
+                    // Mixed integer widths (e.g. Ref null-check against
+                    // ConstI32(0), Bool against I32): widen both to the
+                    // widest width, matching JVM word semantics.
+                    av = self.widen_int(ta, av, compute_ty);
+                    bv = self.widen_int(tb, bv, compute_ty);
+                } else {
                     return Err(JitError::TypeMismatch(format!(
                         "comparison operands {ta:?} and {tb:?}"
                     )));
                 }
-                let cc = match inst.op {
-                    IrOp::Eq(..) => IntCC::Equal,
-                    IrOp::Ne(..) => IntCC::NotEqual,
-                    IrOp::Lt(..) => IntCC::SignedLessThan,
-                    IrOp::Le(..) => IntCC::SignedLessThanOrEqual,
-                    IrOp::Gt(..) => IntCC::SignedGreaterThan,
-                    _ => IntCC::SignedGreaterThanOrEqual,
+                let v = if ta == IrType::F64 {
+                    let fcc = match inst.op {
+                        IrOp::Eq(..) => FloatCC::Equal,
+                        IrOp::Ne(..) => FloatCC::NotEqual,
+                        IrOp::Lt(..) => FloatCC::LessThan,
+                        IrOp::Le(..) => FloatCC::LessThanOrEqual,
+                        IrOp::Gt(..) => FloatCC::GreaterThan,
+                        _ => FloatCC::GreaterThanOrEqual,
+                    };
+                    let cond = self.bcx.ins().fcmp(fcc, av, bv);
+                    let one = self.bcx.ins().iconst(types::I8, 1);
+                    let zero = self.bcx.ins().iconst(types::I8, 0);
+                    self.bcx.ins().select(cond, one, zero)
+                } else {
+                    let cc = match inst.op {
+                        IrOp::Eq(..) => IntCC::Equal,
+                        IrOp::Ne(..) => IntCC::NotEqual,
+                        IrOp::Lt(..) => IntCC::SignedLessThan,
+                        IrOp::Le(..) => IntCC::SignedLessThanOrEqual,
+                        IrOp::Gt(..) => IntCC::SignedGreaterThan,
+                        _ => IntCC::SignedGreaterThanOrEqual,
+                    };
+                    self.cmp_to_bool(cc, av, bv)
                 };
-                let v = self.cmp_to_bool(cc, av, bv);
                 self.define(inst.result, v)?;
             }
             IrOp::Jump(target) => {
@@ -911,13 +1150,29 @@ impl Lowerer<'_, '_> {
             }
             IrOp::Ret(v) => {
                 let (ty, value) = self.operand(v)?;
-                if ty != self.func_ret {
+                let out = if ty == self.func_ret {
+                    value
+                } else if int_rank(ty).is_some() && int_rank(self.func_ret).is_some() {
+                    // Lifted JVM booleans travel as ints: an I32/I64/Ref
+                    // operand returned as Bool normalizes (!= 0), and
+                    // other integer widths convert safely.
+                    if self.func_ret == IrType::Bool {
+                        let zero_ty = cranelift_type(ty)?;
+                        let zero = self.bcx.ins().iconst(zero_ty, 0);
+                        let cond = self.bcx.ins().icmp(IntCC::NotEqual, value, zero);
+                        let one = self.bcx.ins().iconst(types::I8, 1);
+                        let zero8 = self.bcx.ins().iconst(types::I8, 0);
+                        self.bcx.ins().select(cond, one, zero8)
+                    } else {
+                        self.convert_int_result(ty, value, self.func_ret)
+                    }
+                } else {
                     return Err(JitError::TypeMismatch(format!(
                         "Ret operand {ty:?} != declared return {:?}",
                         self.func_ret
                     )));
-                }
-                self.bcx.ins().return_(&[value]);
+                };
+                self.bcx.ins().return_(&[out]);
             }
             IrOp::RetVoid => {
                 if self.func_ret != IrType::Void {
@@ -926,7 +1181,15 @@ impl Lowerer<'_, '_> {
                         self.func_ret
                     )));
                 }
-                self.bcx.ins().return_(&[]);
+                if self.ret_void_zero {
+                    // Void under compile_with_ctx: native signature
+                    // returns i32, and RetVoid yields 0 so call_ctx_*
+                    // returns Ok(0) cleanly.
+                    let zero = self.bcx.ins().iconst(types::I32, 0);
+                    self.bcx.ins().return_(&[zero]);
+                } else {
+                    self.bcx.ins().return_(&[]);
+                }
             }
             IrOp::ListNew => {
                 self.require_ty(inst.ty, IrType::Ref, "ListNew")?;
@@ -937,8 +1200,13 @@ impl Lowerer<'_, '_> {
             IrOp::ListPush { list, elem } => {
                 let list_v = self.operand_i32(list)?;
                 let elem_v = self.operand_i32(elem)?;
-                let v = self.host_call(HOOK_LIST_PUSH, list_v, elem_v)?;
+                let raw = self.host_call(HOOK_LIST_PUSH, list_v, elem_v)?;
                 if let Some(result) = inst.result {
+                    // Lifted pushes may carry a Bool/I64/F64 result
+                    // type; convert the i32 host result to match the
+                    // declared variable type instead of defining a
+                    // mistyped value.
+                    let v = self.convert_host_result(inst.ty, raw);
                     self.define(Some(result), v)?;
                 }
             }
@@ -980,22 +1248,10 @@ impl Lowerer<'_, '_> {
                 };
                 let raw = self.host_call(hook_id, a0, a1)?;
                 match inst.ty {
-                    IrType::Bool => {
-                        let v = self.bool_from_i32(raw);
-                        self.define(inst.result, v)?;
-                    }
-                    IrType::I32 | IrType::Ref => {
-                        self.define(inst.result, raw)?;
-                    }
-                    IrType::I64 => {
-                        let v = self.bcx.ins().sextend(types::I64, raw);
-                        self.define(inst.result, v)?;
-                    }
                     IrType::Void => {}
-                    other => {
-                        return Err(JitError::UnsupportedOp(format!(
-                            "CallHost result type {other:?}"
-                        )));
+                    _ => {
+                        let v = self.convert_host_result(inst.ty, raw);
+                        self.define(inst.result, v)?;
                     }
                 }
             }
