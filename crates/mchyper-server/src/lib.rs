@@ -13,6 +13,7 @@ pub mod container_gui;
 pub mod layouts_1_21_1;
 pub mod mod_runtime;
 pub mod pack_runner;
+pub mod rcon;
 pub mod server;
 pub mod tick_engine;
 pub mod vanilla_session;
@@ -28,6 +29,7 @@ pub use mod_runtime::{
 pub use pack_runner::{
     DropInProperties, DropInReport, format_dropin_report, inspect_pack_dir, start_dropin_server,
 };
+pub use rcon::{RconClient, RconConfig, RconPacket, RconServer};
 pub use server::{HyperServer, PlayerSnapshot, ServerConfig, ServerError, ServerSnapshot};
 pub use tick_engine::{
     ModTickHook, TickContext, TickEngine, TickMetrics, TickTraceEntry, TracedEntity,
