@@ -8,10 +8,13 @@ use mchyper_proto::ProtoError;
 use mchyper_proto::codec::BlockPos;
 use mchyper_proto::packets::Packet;
 use mchyper_proto::vanilla_1_21_1::{
-    AcknowledgeBlockChangeS2C, ChatCommandC2S, KnownPack, PlayerActionC2S, RegistryDataS2C,
-    RegistryEntry, SelectKnownPacksC2S, SelectKnownPacksS2C, SetPlayerPositionAndRotationC2S,
-    SystemChatMessageS2C, TagEntry, UpdateTagsS2C, UseItemOnC2S, VanillaPlayLoginS2C,
-    minimal_vanilla_1_21_1_registries,
+    AcknowledgeBlockChangeS2C, ChatCommandC2S, ChunkBatchFinishedS2C, ChunkBatchReceivedC2S,
+    ChunkBatchStartS2C, ConfirmTeleportationC2S, GAME_EVENT_START_WAITING_FOR_LEVEL_CHUNKS,
+    GameEventS2C, KnownPack, PlayKeepAliveC2S, PlayKeepAliveS2C, PlayerActionC2S, RegistryDataS2C,
+    RegistryEntry, SelectKnownPacksC2S, SelectKnownPacksS2C, SetDefaultSpawnPositionS2C,
+    SetHeldItemS2C, SetPlayerPositionAndRotationC2S, SystemChatMessageS2C, TagEntry, UpdateTagsS2C,
+    UseItemOnC2S, VanillaPlayLoginS2C, full_vanilla_1_21_1_registries,
+    minimal_vanilla_1_21_1_registries, validate_anonymous_nbt,
 };
 
 fn assert_packet<P: Packet + PartialEq + std::fmt::Debug>(packet: P) {
@@ -79,6 +82,16 @@ fn packet_ids_are_exact_1_21_1() {
     assert_eq!(SystemChatMessageS2C::ID, 0x6C);
     assert_eq!(ChatCommandC2S::ID, 0x04);
     assert_eq!(SetPlayerPositionAndRotationC2S::ID, 0x1B);
+    assert_eq!(GameEventS2C::ID, 0x22);
+    assert_eq!(ChunkBatchStartS2C::ID, 0x0D);
+    assert_eq!(ChunkBatchFinishedS2C::ID, 0x0C);
+    assert_eq!(ChunkBatchReceivedC2S::ID, 0x08);
+    assert_eq!(ConfirmTeleportationC2S::ID, 0x00);
+    assert_eq!(SetDefaultSpawnPositionS2C::ID, 0x56);
+    assert_eq!(SetHeldItemS2C::ID, 0x53);
+    assert_eq!(PlayKeepAliveS2C::ID, 0x26);
+    assert_eq!(PlayKeepAliveC2S::ID, 0x18);
+    assert_eq!(GAME_EVENT_START_WAITING_FOR_LEVEL_CHUNKS, 13);
 }
 
 #[test]
@@ -382,4 +395,221 @@ fn system_chat_plain_text_is_valid_anonymous_nbt() {
     let mut corrupt = SystemChatMessageS2C::from_plain_text("hello", false).encode();
     corrupt[0] = 0x08;
     assert!(SystemChatMessageS2C::decode(&corrupt).is_err());
+}
+
+#[test]
+fn new_play_packets_roundtrip_with_boundary_inputs() {
+    let game = GameEventS2C {
+        event: GAME_EVENT_START_WAITING_FOR_LEVEL_CHUNKS,
+        value: 0.0,
+    };
+    assert_packet(game);
+    let decoded = GameEventS2C::decode(&game.encode()).expect("decode game event");
+    assert_eq!(decoded.event, 13);
+    assert_eq!(decoded.value, 0.0);
+    assert_packet(GameEventS2C {
+        event: 255,
+        value: -12.5,
+    });
+
+    // Zero-byte payload: empty is valid, any byte is trailing.
+    assert!(ChunkBatchStartS2C.encode().is_empty());
+    assert_eq!(
+        ChunkBatchStartS2C::decode(&[]).expect("decode batch start"),
+        ChunkBatchStartS2C
+    );
+    assert_eq!(
+        ChunkBatchStartS2C::decode(&[0x00]),
+        Err(ProtoError::TrailingBytes)
+    );
+
+    for size in [0, 1, 10, i32::MAX] {
+        assert_packet(ChunkBatchFinishedS2C { batch_size: size });
+    }
+    for rate in [0.0, 0.5, 12.25] {
+        assert_packet(ChunkBatchReceivedC2S {
+            chunks_per_tick: rate,
+        });
+    }
+    for teleport_id in [0, -1, 987_654, i32::MIN] {
+        assert_packet(ConfirmTeleportationC2S { teleport_id });
+    }
+
+    let spawn = SetDefaultSpawnPositionS2C {
+        location: BlockPos::new(-33_554_431, -64, 33_554_431),
+        angle: -179.5,
+    };
+    assert_packet(spawn);
+    let decoded = SetDefaultSpawnPositionS2C::decode(&spawn.encode()).expect("decode spawn");
+    assert_eq!(
+        decoded.location,
+        BlockPos::new(-33_554_431, -64, 33_554_431)
+    );
+    assert_eq!(decoded.location.x, -33_554_431);
+    assert_eq!(decoded.location.y, -64);
+    assert_eq!(decoded.location.z, 33_554_431);
+    assert_eq!(decoded.angle, -179.5);
+
+    for slot in [0_u8, 4, 8] {
+        assert_packet(SetHeldItemS2C { slot });
+    }
+    let decoded =
+        SetHeldItemS2C::decode(&SetHeldItemS2C { slot: 8 }.encode()).expect("decode held");
+    assert_eq!(decoded.slot, 8);
+
+    for keep_alive_id in [0_i64, -1, i64::MIN, i64::MAX, -0x0123_4567_89AB_CDEF] {
+        assert_packet(PlayKeepAliveS2C { keep_alive_id });
+        assert_packet(PlayKeepAliveC2S { keep_alive_id });
+    }
+    let decoded = PlayKeepAliveS2C::decode(&PlayKeepAliveS2C { keep_alive_id: -42 }.encode())
+        .expect("decode keepalive");
+    assert_eq!(decoded.keep_alive_id, -42);
+}
+
+#[test]
+fn new_play_packets_reject_invalid_data() {
+    // Slot 9 is outside the hotbar.
+    assert_eq!(SetHeldItemS2C::decode(&[9]), Err(ProtoError::InvalidData));
+    assert_eq!(SetHeldItemS2C::decode(&[255]), Err(ProtoError::InvalidData));
+
+    // NaN, negative, and infinite chunk rates.
+    for bad in [f32::NAN, -1.0, f32::INFINITY, f32::NEG_INFINITY] {
+        let raw = bad.to_be_bytes();
+        assert_eq!(
+            ChunkBatchReceivedC2S::decode(&raw),
+            Err(ProtoError::InvalidData),
+            "{bad}"
+        );
+        assert!(
+            ChunkBatchReceivedC2S::decode(
+                &ChunkBatchReceivedC2S {
+                    chunks_per_tick: bad
+                }
+                .encode()
+            )
+            .is_err()
+        );
+    }
+
+    // Negative batch size (VarInt -1 == 0xFF 0xFF 0xFF 0xFF 0x0F).
+    assert_eq!(
+        ChunkBatchFinishedS2C::decode(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]),
+        Err(ProtoError::InvalidData)
+    );
+    assert!(
+        ChunkBatchFinishedS2C::decode(&ChunkBatchFinishedS2C { batch_size: -1 }.encode()).is_err()
+    );
+
+    // Truncated / trailing on every new packet (assert_packet covers
+    // all but the zero-byte ChunkBatchStart, handled above).
+    assert_packet(GameEventS2C {
+        event: 13,
+        value: 1.5,
+    });
+    assert_packet(ChunkBatchFinishedS2C { batch_size: 3 });
+    assert_packet(ChunkBatchReceivedC2S {
+        chunks_per_tick: 1.0,
+    });
+    assert_packet(ConfirmTeleportationC2S { teleport_id: 7 });
+    assert_packet(SetDefaultSpawnPositionS2C {
+        location: BlockPos::new(1, 64, -2),
+        angle: 90.0,
+    });
+    assert_packet(SetHeldItemS2C { slot: 0 });
+    assert_packet(PlayKeepAliveS2C { keep_alive_id: 9 });
+    assert_packet(PlayKeepAliveC2S { keep_alive_id: -9 });
+}
+
+#[test]
+fn full_registries_cover_all_eleven_with_valid_anonymous_nbt() {
+    let registries = full_vanilla_1_21_1_registries();
+    assert_eq!(registries.len(), 11);
+    let ids: Vec<&str> = registries.iter().map(|r| r.registry_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "minecraft:dimension_type",
+            "minecraft:worldgen/biome",
+            "minecraft:damage_type",
+            "minecraft:wolf_variant",
+            "minecraft:painting_variant",
+            "minecraft:chat_type",
+            "minecraft:trim_pattern",
+            "minecraft:trim_material",
+            "minecraft:banner_pattern",
+            "minecraft:enchantment",
+            "minecraft:jukebox_song",
+        ]
+    );
+
+    let total_entries: usize = registries.iter().map(|r| r.entries.len()).sum();
+    assert_eq!(total_entries, 27);
+    let damage = registries
+        .iter()
+        .find(|r| r.registry_id == "minecraft:damage_type")
+        .expect("damage_type registry");
+    assert_eq!(damage.entries.len(), 17);
+    let damage_ids: Vec<&str> = damage.entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(
+        damage_ids,
+        vec![
+            "minecraft:generic",
+            "minecraft:in_fire",
+            "minecraft:on_fire",
+            "minecraft:lava",
+            "minecraft:fall",
+            "minecraft:drown",
+            "minecraft:starve",
+            "minecraft:cactus",
+            "minecraft:out_of_world",
+            "minecraft:player_attack",
+            "minecraft:mob_attack",
+            "minecraft:arrow",
+            "minecraft:explosion",
+            "minecraft:magic",
+            "minecraft:wither",
+            "minecraft:dragon_breath",
+            "minecraft:generic_kill",
+        ]
+    );
+
+    for registry in &registries {
+        assert!(!registry.entries.is_empty(), "{}", registry.registry_id);
+        for entry in &registry.entries {
+            let nbt = entry.nbt_data.as_ref().expect("full entries carry data");
+            assert_eq!(
+                nbt.first(),
+                Some(&0x0A),
+                "{}: {}",
+                registry.registry_id,
+                entry.id
+            );
+            validate_anonymous_nbt(nbt).unwrap_or_else(|e| {
+                panic!(
+                    "{}: {} invalid anonymous NBT: {e:?}",
+                    registry.registry_id, entry.id
+                )
+            });
+        }
+        // Exact wire round-trip: decode(encode) == value, re-encode equal.
+        let encoded = registry.encode();
+        let decoded = RegistryDataS2C::decode(&encoded).expect("decode full registry");
+        assert_eq!(&decoded, registry);
+        assert_eq!(decoded.encode(), encoded);
+        assert_packet(registry.clone());
+    }
+
+    // validate_anonymous_nbt rejects trailing, truncated, non-compound.
+    let sample = registries[0].entries[0].nbt_data.as_ref().expect("nbt");
+    let mut trailing = sample.clone();
+    trailing.push(0x00);
+    assert_eq!(
+        validate_anonymous_nbt(&trailing),
+        Err(ProtoError::TrailingBytes)
+    );
+    let mut truncated = sample.clone();
+    truncated.pop();
+    assert!(validate_anonymous_nbt(&truncated).is_err());
+    assert!(validate_anonymous_nbt(&[0x08, 0x00]).is_err());
+    assert!(validate_anonymous_nbt(&[]).is_err());
 }

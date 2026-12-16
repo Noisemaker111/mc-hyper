@@ -244,52 +244,92 @@ fn modified_utf8_bytes(text: &str) -> Vec<u8> {
 }
 
 enum NbtField<'a> {
+    Byte(&'a str, u8),
     Bool(&'a str, bool),
     Str(&'a str, &'a str),
     I32(&'a str, i32),
     F32(&'a str, f32),
     F64(&'a str, f64),
     EmptyCompound(&'a str),
+    Compound(&'a str, &'a [NbtField<'a>]),
+    StringList(&'a str, &'a [&'a str]),
 }
 
-/// Builds a valid anonymous root compound (`0x0A ... 0x00`).
-fn anon_compound(fields: &[NbtField<'_>]) -> Vec<u8> {
+/// Validates that `bytes` is exactly one anonymous root compound
+/// (`0x0A ... 0x00`) with no trailing bytes.
+pub fn validate_anonymous_nbt(bytes: &[u8]) -> Result<(), ProtoError> {
+    if anonymous_nbt_len(bytes)? != bytes.len() {
+        return Err(ProtoError::TrailingBytes);
+    }
+    Ok(())
+}
+
+fn write_nbt_fields(out: &mut Vec<u8>, fields: &[NbtField<'_>]) {
     fn name(out: &mut Vec<u8>, tag: u8, key: &str) {
         out.push(tag);
         out.extend_from_slice(&(key.len() as u16).to_be_bytes());
         out.extend_from_slice(key.as_bytes());
     }
-    let mut out = vec![10u8];
+    fn write_str(out: &mut Vec<u8>, value: &str) {
+        let bytes = modified_utf8_bytes(value);
+        out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        out.extend_from_slice(&bytes);
+    }
     for field in fields {
         match field {
+            NbtField::Byte(key, value) => {
+                name(out, 1, key);
+                out.push(*value);
+            }
             NbtField::Bool(key, value) => {
-                name(&mut out, 1, key);
+                name(out, 1, key);
                 out.push(u8::from(*value));
             }
             NbtField::Str(key, value) => {
-                name(&mut out, 8, key);
-                let bytes = modified_utf8_bytes(value);
-                out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-                out.extend_from_slice(&bytes);
+                name(out, 8, key);
+                write_str(out, value);
             }
             NbtField::I32(key, value) => {
-                name(&mut out, 3, key);
+                name(out, 3, key);
                 out.extend_from_slice(&value.to_be_bytes());
             }
             NbtField::F32(key, value) => {
-                name(&mut out, 5, key);
+                name(out, 5, key);
                 out.extend_from_slice(&value.to_be_bytes());
             }
             NbtField::F64(key, value) => {
-                name(&mut out, 6, key);
+                name(out, 6, key);
                 out.extend_from_slice(&value.to_be_bytes());
             }
             NbtField::EmptyCompound(key) => {
-                name(&mut out, 10, key);
+                name(out, 10, key);
                 out.push(0);
+            }
+            NbtField::Compound(key, inner) => {
+                name(out, 10, key);
+                write_nbt_fields(out, inner);
+                out.push(0);
+            }
+            NbtField::StringList(key, values) => {
+                name(out, 9, key);
+                out.push(8);
+                out.extend_from_slice(
+                    &i32::try_from((*values).len())
+                        .unwrap_or(i32::MAX)
+                        .to_be_bytes(),
+                );
+                for value in *values {
+                    write_str(out, value);
+                }
             }
         }
     }
+}
+
+/// Builds a valid anonymous root compound (`0x0A ... 0x00`).
+fn anon_compound(fields: &[NbtField<'_>]) -> Vec<u8> {
+    let mut out = vec![10u8];
+    write_nbt_fields(&mut out, fields);
     out.push(0);
     out
 }
@@ -567,6 +607,214 @@ pub fn minimal_vanilla_1_21_1_registries() -> Vec<RegistryDataS2C> {
             )],
         },
     ]
+}
+
+/// All 11 registries an unmodified Vanilla 1.21.1 client requires
+/// during Configuration, each entry carrying valid anonymous network
+/// NBT. `minimal_vanilla_1_21_1_registries` is kept unchanged.
+pub fn full_vanilla_1_21_1_registries() -> Vec<RegistryDataS2C> {
+    fn damage(id: &'static str) -> RegistryEntry {
+        entry(
+            id,
+            anon_compound(&[
+                NbtField::Str(
+                    "message_id",
+                    id.strip_prefix("minecraft:").expect("vanilla damage id"),
+                ),
+                NbtField::Str("scaling", "when_caused_by_living_non_player"),
+                NbtField::F32("exhaustion", 0.1),
+            ]),
+        )
+    }
+    let registries = vec![
+        RegistryDataS2C {
+            registry_id: "minecraft:dimension_type".to_owned(),
+            entries: vec![entry(
+                "minecraft:overworld",
+                anon_compound(&[
+                    NbtField::Bool("has_skylight", true),
+                    NbtField::Bool("has_ceiling", false),
+                    NbtField::Bool("ultrawarm", false),
+                    NbtField::Bool("natural", true),
+                    NbtField::F64("coordinate_scale", 1.0),
+                    NbtField::Bool("bed_works", true),
+                    NbtField::Bool("respawn_anchor_works", false),
+                    NbtField::I32("min_y", -64),
+                    NbtField::I32("height", 384),
+                    NbtField::I32("logical_height", 384),
+                    NbtField::Str("infiniburn", "#minecraft:infiniburn_overworld"),
+                    NbtField::Str("effects", "minecraft:overworld"),
+                    NbtField::F32("ambient_light", 0.0),
+                    NbtField::Bool("piglin_safe", false),
+                    NbtField::Bool("has_raids", true),
+                    NbtField::I32("monster_spawn_light_level", 7),
+                    NbtField::I32("monster_spawn_block_light_limit", 0),
+                ]),
+            )],
+        },
+        RegistryDataS2C {
+            registry_id: "minecraft:worldgen/biome".to_owned(),
+            entries: vec![entry(
+                "minecraft:plains",
+                anon_compound(&[
+                    NbtField::Byte("has_precipitation", 1),
+                    NbtField::F32("temperature", 0.8),
+                    NbtField::F32("downfall", 0.4),
+                    NbtField::Compound(
+                        "effects",
+                        &[
+                            NbtField::I32("sky_color", 7_907_327),
+                            NbtField::I32("water_fog_color", 329_011),
+                            NbtField::I32("fog_color", 12_638_463),
+                            NbtField::I32("water_color", 4_159_204),
+                        ],
+                    ),
+                ]),
+            )],
+        },
+        RegistryDataS2C {
+            registry_id: "minecraft:damage_type".to_owned(),
+            entries: [
+                "minecraft:generic",
+                "minecraft:in_fire",
+                "minecraft:on_fire",
+                "minecraft:lava",
+                "minecraft:fall",
+                "minecraft:drown",
+                "minecraft:starve",
+                "minecraft:cactus",
+                "minecraft:out_of_world",
+                "minecraft:player_attack",
+                "minecraft:mob_attack",
+                "minecraft:arrow",
+                "minecraft:explosion",
+                "minecraft:magic",
+                "minecraft:wither",
+                "minecraft:dragon_breath",
+                "minecraft:generic_kill",
+            ]
+            .iter()
+            .map(|&id| damage(id))
+            .collect(),
+        },
+        RegistryDataS2C {
+            registry_id: "minecraft:wolf_variant".to_owned(),
+            entries: vec![entry(
+                "minecraft:pale",
+                anon_compound(&[
+                    NbtField::Str("wild_texture", "minecraft:entity/wolf/wolf_wild"),
+                    NbtField::Str("tame_texture", "minecraft:entity/wolf/wolf"),
+                    NbtField::Str("angry_texture", "minecraft:entity/wolf/wolf_angry"),
+                    NbtField::StringList(
+                        "biomes",
+                        &[
+                            "minecraft:plains",
+                            "minecraft:taiga",
+                            "minecraft:old_growth_pine_taiga",
+                        ],
+                    ),
+                ]),
+            )],
+        },
+        RegistryDataS2C {
+            registry_id: "minecraft:painting_variant".to_owned(),
+            entries: vec![entry(
+                "minecraft:kebab",
+                anon_compound(&[
+                    NbtField::Str("asset_id", "minecraft:kebab"),
+                    NbtField::I32("width", 1),
+                    NbtField::I32("height", 1),
+                ]),
+            )],
+        },
+        RegistryDataS2C {
+            registry_id: "minecraft:chat_type".to_owned(),
+            entries: vec![entry(
+                "minecraft:chat",
+                anon_compound(&[
+                    NbtField::Compound(
+                        "chat",
+                        &[NbtField::Str("translation_key", "chat.type.text")],
+                    ),
+                    NbtField::Compound(
+                        "narration",
+                        &[NbtField::Str("translation_key", "chat.type.narration")],
+                    ),
+                ]),
+            )],
+        },
+        RegistryDataS2C {
+            registry_id: "minecraft:trim_pattern".to_owned(),
+            entries: vec![entry(
+                "minecraft:coast",
+                anon_compound(&[
+                    NbtField::Str("asset_id", "minecraft:coast"),
+                    NbtField::Str("template_item", "minecraft:iron_axe"),
+                    NbtField::Compound("description", &[NbtField::Str("text", "")]),
+                    NbtField::Bool("decal", false),
+                ]),
+            )],
+        },
+        RegistryDataS2C {
+            registry_id: "minecraft:trim_material".to_owned(),
+            entries: vec![entry(
+                "minecraft:iron",
+                anon_compound(&[
+                    NbtField::Str("asset_name", "minecraft:iron"),
+                    NbtField::Str("ingredient", "minecraft:iron_ingot"),
+                    NbtField::F32("item_model_index", 1.0),
+                    NbtField::Compound("description", &[NbtField::Str("text", "")]),
+                ]),
+            )],
+        },
+        RegistryDataS2C {
+            registry_id: "minecraft:banner_pattern".to_owned(),
+            entries: vec![entry(
+                "minecraft:base",
+                anon_compound(&[
+                    NbtField::Str("asset_id", "minecraft:base"),
+                    NbtField::Str("translation_key", "block.minecraft.banner.base"),
+                ]),
+            )],
+        },
+        RegistryDataS2C {
+            registry_id: "minecraft:enchantment".to_owned(),
+            entries: vec![entry(
+                "minecraft:unbreaking",
+                anon_compound(&[NbtField::Compound(
+                    "description",
+                    &[NbtField::Str(
+                        "translate",
+                        "enchantment.minecraft.unbreaking",
+                    )],
+                )]),
+            )],
+        },
+        RegistryDataS2C {
+            registry_id: "minecraft:jukebox_song".to_owned(),
+            entries: vec![entry(
+                "minecraft:13",
+                anon_compound(&[
+                    NbtField::Str("sound_event", "minecraft:jukebox.click"),
+                    NbtField::Compound(
+                        "description",
+                        &[NbtField::Str("translate", "jukebox_song.minecraft.13")],
+                    ),
+                    NbtField::F32("length_in_seconds", 178.0),
+                    NbtField::I32("comparator_output", 6),
+                ]),
+            )],
+        },
+    ];
+    // Fail closed if any hand-built entry above is malformed.
+    debug_assert!(registries.iter().all(|registry| {
+        registry.entries.iter().all(|e| {
+            e.nbt_data
+                .as_ref()
+                .is_some_and(|nbt| validate_anonymous_nbt(nbt).is_ok())
+        })
+    }));
+    registries
 }
 
 /// One tag: a name and its numeric registry entry ids.
@@ -1012,6 +1260,248 @@ impl Packet for SetPlayerPositionAndRotationC2S {
             yaw: r.read_f32()?,
             pitch: r.read_f32()?,
             on_ground: r.read_bool()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// GameEvent value that exits the "Loading terrain..." screen.
+pub const GAME_EVENT_START_WAITING_FOR_LEVEL_CHUNKS: u8 = 13;
+
+/// Clientbound Game Event (Play S2C `0x22`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GameEventS2C {
+    /// Game event id.
+    pub event: u8,
+    /// Event value.
+    pub value: f32,
+}
+
+impl Packet for GameEventS2C {
+    const ID: i32 = 0x22;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_u8(self.event);
+        w.write_f32(self.value);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            event: r.read_u8()?,
+            value: r.read_f32()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Clientbound Chunk Batch Start (Play S2C `0x0D`): zero-byte payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChunkBatchStartS2C;
+
+impl Packet for ChunkBatchStartS2C {
+    const ID: i32 = 0x0D;
+
+    fn encode(&self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        if bytes.is_empty() {
+            Ok(Self)
+        } else {
+            Err(ProtoError::TrailingBytes)
+        }
+    }
+}
+
+/// Clientbound Chunk Batch Finished (Play S2C `0x0C`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkBatchFinishedS2C {
+    /// Number of chunks in the finished batch; must be `>= 0`.
+    pub batch_size: i32,
+}
+
+impl Packet for ChunkBatchFinishedS2C {
+    const ID: i32 = 0x0C;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_varint(self.batch_size);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let batch_size = r.read_varint()?;
+        if batch_size < 0 {
+            return Err(ProtoError::InvalidData);
+        }
+        finish(&r)?;
+        Ok(Self { batch_size })
+    }
+}
+
+/// Serverbound Chunk Batch Received (Play C2S `0x08`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChunkBatchReceivedC2S {
+    /// Desired chunks per tick; finite and `>= 0`.
+    pub chunks_per_tick: f32,
+}
+
+impl Packet for ChunkBatchReceivedC2S {
+    const ID: i32 = 0x08;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_f32(self.chunks_per_tick);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let chunks_per_tick = r.read_f32()?;
+        if !chunks_per_tick.is_finite() || chunks_per_tick < 0.0 {
+            return Err(ProtoError::InvalidData);
+        }
+        finish(&r)?;
+        Ok(Self { chunks_per_tick })
+    }
+}
+
+/// Serverbound Confirm Teleportation (Play C2S `0x00`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfirmTeleportationC2S {
+    /// Teleport id being confirmed.
+    pub teleport_id: i32,
+}
+
+impl Packet for ConfirmTeleportationC2S {
+    const ID: i32 = 0x00;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_varint(self.teleport_id);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            teleport_id: r.read_varint()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Clientbound Set Default Spawn Position (Play S2C `0x56`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SetDefaultSpawnPositionS2C {
+    /// Default spawn block position.
+    pub location: BlockPos,
+    /// Spawn yaw angle.
+    pub angle: f32,
+}
+
+impl Packet for SetDefaultSpawnPositionS2C {
+    const ID: i32 = 0x56;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_block_pos(self.location);
+        w.write_f32(self.angle);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            location: r.read_block_pos()?,
+            angle: r.read_f32()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Clientbound Set Held Item (Play S2C `0x53`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetHeldItemS2C {
+    /// Hotbar slot, `0..=8`.
+    pub slot: u8,
+}
+
+impl Packet for SetHeldItemS2C {
+    const ID: i32 = 0x53;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_u8(self.slot);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let slot = r.read_u8()?;
+        if slot > 8 {
+            return Err(ProtoError::InvalidData);
+        }
+        finish(&r)?;
+        Ok(Self { slot })
+    }
+}
+
+/// Clientbound Keep Alive (Play S2C `0x26`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayKeepAliveS2C {
+    /// Keep-alive id the client must echo back.
+    pub keep_alive_id: i64,
+}
+
+impl Packet for PlayKeepAliveS2C {
+    const ID: i32 = 0x26;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_i64(self.keep_alive_id);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            keep_alive_id: r.read_i64()?,
+        };
+        finish(&r)?;
+        Ok(packet)
+    }
+}
+
+/// Serverbound Keep Alive (Play C2S `0x18`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayKeepAliveC2S {
+    /// Keep-alive id echoed from the server.
+    pub keep_alive_id: i64,
+}
+
+impl Packet for PlayKeepAliveC2S {
+    const ID: i32 = 0x18;
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = WireWriter::new();
+        w.write_i64(self.keep_alive_id);
+        w.into_bytes()
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let packet = Self {
+            keep_alive_id: r.read_i64()?,
         };
         finish(&r)?;
         Ok(packet)
