@@ -35,6 +35,42 @@ pub const HOOK_HASHMAP_GET: u32 = 332;
 pub const HOOK_HASHMAP_CONTAINS_KEY: u32 = 333;
 /// Canonical hook id for `map.size()`.
 pub const HOOK_HASHMAP_SIZE: u32 = 334;
+/// Canonical hook id for `String.length()` (matches `mchyper-jvmrt` stdlib thunks).
+pub const HOOK_STRING_LENGTH: u32 = 501;
+/// Canonical hook id for `String.equals(...)`.
+pub const HOOK_STRING_EQUALS: u32 = 502;
+/// Canonical hook id for `String.hashCode()`.
+pub const HOOK_STRING_HASH_CODE: u32 = 503;
+/// Canonical hook id for `String.concat(...)`.
+pub const HOOK_STRING_CONCAT: u32 = 504;
+/// Canonical hook id for `String.contains(...)`.
+pub const HOOK_STRING_CONTAINS: u32 = 505;
+/// Canonical hook id for `new HashSet<>()`.
+pub const HOOK_HASHSET_NEW: u32 = 510;
+/// Canonical hook id for `HashSet.add(k)`.
+pub const HOOK_HASHSET_ADD: u32 = 511;
+/// Canonical hook id for `HashSet.contains(k)`.
+pub const HOOK_HASHSET_CONTAINS: u32 = 512;
+/// Canonical hook id for `HashSet.remove(k)`.
+pub const HOOK_HASHSET_REMOVE: u32 = 513;
+/// Canonical hook id for `HashSet.size()`.
+pub const HOOK_HASHSET_SIZE: u32 = 514;
+/// Canonical hook id for `HashSet.clear()`.
+pub const HOOK_HASHSET_CLEAR: u32 = 515;
+/// Canonical hook id for `Level.getBlockState(pos)` (matches `mchyper-jvmrt` capability thunks).
+pub const HOOK_LEVEL_GET_BLOCK_STATE: u32 = 520;
+/// Canonical hook id for `Level.setBlock(pos, state)` / `setBlockState`.
+pub const HOOK_LEVEL_SET_BLOCK: u32 = 521;
+/// Canonical hook id for `Level.getCapability(pos)` / `getItemHandler(pos)`.
+pub const HOOK_CAPABILITY_GET_HANDLER: u32 = 526;
+/// Canonical hook id for `IItemHandler.getSlots()`.
+pub const HOOK_ITEM_HANDLER_GET_SLOTS: u32 = 527;
+/// Canonical hook id for `IItemHandler.getStackInSlot(slot)`.
+pub const HOOK_ITEM_HANDLER_GET_STACK_IN_SLOT: u32 = 528;
+/// Canonical hook id for `IItemHandler.insertItem(slot, ...)`.
+pub const HOOK_ITEM_HANDLER_INSERT_ITEM: u32 = 530;
+/// Canonical hook id for `IItemHandler.extractItem(slot, ...)`.
+pub const HOOK_ITEM_HANDLER_EXTRACT_ITEM: u32 = 531;
 
 use crate::lower::{compute_ir_shape_hash, hook_id, verify_func};
 use crate::{IrFunc, IrInst, IrOp, IrType, IrValue};
@@ -1698,6 +1734,22 @@ impl Builder {
                     || (recv_simple.is_none() && matches!(method.as_str(), "put" | "containsKey"));
                 let is_blockpos = recv_simple == Some("BlockPos");
                 let is_itemstack = recv_simple == Some("ItemStack");
+                // Structural stdlib/capability recognition (type + method
+                // name only, never a mod name). `HashSet` must be the
+                // tracked type itself: `Set`-typed locals keep the
+                // historical list lowering. Capability/world method
+                // names are distinctive, so they map by name.
+                let is_string = recv_simple == Some("String")
+                    || matches!(receiver.as_deref(), Some(Expr::Str(_)));
+                let is_hashset = recv_simple == Some("HashSet");
+                let is_level = matches!(
+                    method.as_str(),
+                    "getBlockState" | "setBlock" | "setBlockState"
+                );
+                let is_handler = matches!(
+                    method.as_str(),
+                    "getCapability" | "getItemHandler" | "getSlots" | "getStackInSlot" | "insertItem" | "extractItem"
+                );
                 match (method.as_str(), recv_value) {
                     ("put", Some(recv)) if is_map => self.emit_value(
                         IrOp::CallHost {
@@ -1775,6 +1827,138 @@ impl Builder {
                         IrOp::CallHost { hook_id: HOOK_ITEMSTACK_COPY, arg0: Some(recv), arg1: None },
                         IrType::Ref,
                     ),
+                    ("length", Some(recv)) if is_string => self.emit_value(
+                        IrOp::CallHost { hook_id: HOOK_STRING_LENGTH, arg0: Some(recv), arg1: None },
+                        IrType::I32,
+                    ),
+                    ("equals", Some(recv)) if is_string => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_STRING_EQUALS,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Bool,
+                    ),
+                    ("hashCode", Some(recv)) if is_string => self.emit_value(
+                        IrOp::CallHost { hook_id: HOOK_STRING_HASH_CODE, arg0: Some(recv), arg1: None },
+                        IrType::I32,
+                    ),
+                    ("concat", Some(recv)) if is_string => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_STRING_CONCAT,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Ref,
+                    ),
+                    ("contains", Some(recv)) if is_string => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_STRING_CONTAINS,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Bool,
+                    ),
+                    ("add", Some(recv)) if is_hashset => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_HASHSET_ADD,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Bool,
+                    ),
+                    ("contains", Some(recv)) if is_hashset => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_HASHSET_CONTAINS,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Bool,
+                    ),
+                    ("remove", Some(recv)) if is_hashset => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_HASHSET_REMOVE,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Bool,
+                    ),
+                    ("size", Some(recv)) if is_hashset => self.emit_value(
+                        IrOp::CallHost { hook_id: HOOK_HASHSET_SIZE, arg0: Some(recv), arg1: None },
+                        IrType::I32,
+                    ),
+                    ("clear", Some(recv)) if is_hashset => self.emit_value(
+                        IrOp::CallHost { hook_id: HOOK_HASHSET_CLEAR, arg0: Some(recv), arg1: None },
+                        IrType::Ref,
+                    ),
+                    ("getBlockState", Some(recv)) if is_level => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_LEVEL_GET_BLOCK_STATE,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Ref,
+                    ),
+                    ("setBlock", Some(recv)) if is_level => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_LEVEL_SET_BLOCK,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Ref,
+                    ),
+                    ("setBlockState", Some(recv)) if is_level => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_LEVEL_SET_BLOCK,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Ref,
+                    ),
+                    ("getCapability", Some(recv)) if is_handler => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_CAPABILITY_GET_HANDLER,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Ref,
+                    ),
+                    ("getItemHandler", Some(recv)) if is_handler => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_CAPABILITY_GET_HANDLER,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Ref,
+                    ),
+                    ("getSlots", Some(recv)) if is_handler => self.emit_value(
+                        IrOp::CallHost { hook_id: HOOK_ITEM_HANDLER_GET_SLOTS, arg0: Some(recv), arg1: None },
+                        IrType::I32,
+                    ),
+                    ("getStackInSlot", Some(recv)) if is_handler => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_ITEM_HANDLER_GET_STACK_IN_SLOT,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Ref,
+                    ),
+                    ("insertItem", Some(recv)) if is_handler => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_ITEM_HANDLER_INSERT_ITEM,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Ref,
+                    ),
+                    ("extractItem", Some(recv)) if is_handler => self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_ITEM_HANDLER_EXTRACT_ITEM,
+                            arg0: Some(recv),
+                            arg1: arg_values.first().copied(),
+                        },
+                        IrType::Ref,
+                    ),
                     ("add", Some(list)) => {
                         let elem = arg_values.first().copied().unwrap_or(list);
                         self.emit_value(IrOp::ListPush { list, elem }, IrType::Bool)
@@ -1845,7 +2029,16 @@ impl Builder {
                         },
                         IrType::Ref,
                     )
-                } else if matches!(simple, "ArrayList" | "LinkedList" | "HashSet" | "ArrayDeque" | "List" | "Set") {
+                } else if simple == "HashSet" {
+                    self.emit_value(
+                        IrOp::CallHost {
+                            hook_id: HOOK_HASHSET_NEW,
+                            arg0: arg_values.first().copied(),
+                            arg1: arg_values.get(1).copied(),
+                        },
+                        IrType::Ref,
+                    )
+                } else if matches!(simple, "ArrayList" | "LinkedList" | "ArrayDeque" | "List" | "Set") {
                     self.emit_value(IrOp::ListNew, IrType::Ref)
                 } else {
                     self.emit_value(

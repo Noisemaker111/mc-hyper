@@ -766,6 +766,51 @@ struct Lifter<'a> {
     ret_ty: IrType,
 }
 
+/// Canonical `String`/`HashSet` hook ids (501..=515, matching
+/// `mchyper-jvmrt` stdlib thunks) and world/capability hook ids
+/// (520..=531), returned for structurally recognized calls so both
+/// frontends emit the exact same `CallHost` ids. `Set`-interface
+/// `add`/`contains`/`size` intentionally keep the historical list
+/// lowering (existing fixtures/`dual_frontend` depend on it); only
+/// `remove`/`clear` on `Set` map here, plus the exact `HashSet` owner.
+fn canonical_hook_id(owner: &str, name: &str) -> Option<u32> {
+    match owner {
+        "java/lang/String" => return Some(match name {
+            "length" => 501,
+            "equals" => 502,
+            "hashCode" => 503,
+            "concat" => 504,
+            "contains" => 505,
+            _ => return None,
+        }),
+        "java/util/HashSet" => return Some(match name {
+            "add" => 511,
+            "contains" => 512,
+            "remove" => 513,
+            "size" => 514,
+            "clear" => 515,
+            _ => return None,
+        }),
+        "java/util/Set" => return Some(match name {
+            "remove" => 513,
+            "clear" => 515,
+            _ => return None,
+        }),
+        _ => {}
+    }
+    // World/capability methods: distinctive names across eras/loaders.
+    Some(match name {
+        "getBlockState" => 520,
+        "setBlock" | "setBlockState" => 521,
+        "getCapability" | "getItemHandler" => 526,
+        "getSlots" => 527,
+        "getStackInSlot" => 528,
+        "insertItem" => 530,
+        "extractItem" => 531,
+        _ => return None,
+    })
+}
+
 fn is_collection_owner(owner: &str) -> bool {
     matches!(
         owner,
@@ -1429,7 +1474,12 @@ impl<'a> Lifter<'a> {
             0xbb => {
                 let idx = be_u16(code, pc + 1);
                 let class_name = self.class.class_name(idx).unwrap_or_default();
-                let value = if matches!(class_name.as_str(), "java/util/ArrayList" | "java/util/LinkedList" | "java/util/HashSet") {
+                let value = if class_name == "java/util/HashSet" {
+                    self.emit_value(
+                        IrOp::CallHost { hook_id: 510, arg0: None, arg1: None },
+                        IrType::Ref,
+                    )
+                } else if matches!(class_name.as_str(), "java/util/ArrayList" | "java/util/LinkedList") {
                     self.emit_value(IrOp::ListNew, IrType::Ref)
                 } else {
                     self.hook(&format!("new:{class_name}"), IrType::Ref, None, None)
@@ -1639,6 +1689,28 @@ impl<'a> Lifter<'a> {
                 let zero = self.push_const_i32(0);
                 let empty = self.emit_value(IrOp::Eq(len, zero), IrType::Bool);
                 self.push_stack(empty, false);
+                return Ok(());
+            }
+            if let Some(hook_id) = canonical_hook_id(&owner, &name) {
+                let arg0 = Some(recv);
+                let arg1 = args.first().copied();
+                if info.ret == IrType::Void {
+                    self.emit_no_result(
+                        IrOp::CallHost { hook_id, arg0, arg1 },
+                        IrType::Void,
+                    );
+                } else {
+                    let ret_cat2 = descriptor
+                        .split(')')
+                        .nth(1)
+                        .map(|ret| matches!(ret.as_bytes().first(), Some(b'J') | Some(b'D')))
+                        .unwrap_or(false);
+                    let value = self.emit_value(
+                        IrOp::CallHost { hook_id, arg0, arg1 },
+                        info.ret,
+                    );
+                    self.push_stack(value, ret_cat2);
+                }
                 return Ok(());
             }
             if let Some(value) = self.list_op_for(&owner, &name, recv, args.first().copied(), info.ret) {
