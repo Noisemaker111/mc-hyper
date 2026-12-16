@@ -7,6 +7,7 @@
 
 pub mod cranelift_jit;
 pub mod interp;
+pub mod object_aot;
 
 pub use mchyper_ir::IrFunc;
 
