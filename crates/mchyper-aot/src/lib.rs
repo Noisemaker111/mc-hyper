@@ -5,6 +5,7 @@
 //! counting compiler that exercises the contract end to end; real
 //! lowering lands in later waves behind the same trait.
 
+pub mod cached_executor;
 pub mod cranelift_jit;
 pub mod interp;
 pub mod mod_executor;
