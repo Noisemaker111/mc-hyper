@@ -350,17 +350,28 @@ fn despawn_session(shared: &Arc<Mutex<ServerState>>, session: &Session) {
 
 /// Pushes `update` to every currently registered Play peer (originator
 /// included) using each peer's own framing, skipping dead peers
-/// without failing. Returns the number of successful deliveries,
-/// which is also added to `total_broadcasts_sent`.
+/// without failing. Returns the number of successful deliveries.
+///
+/// Race fix: `total_broadcasts_sent` is incremented by the peer
+/// count under the state lock *before* any bytes are flushed to a
+/// socket (same lock acquisition that snapshots the peers). A client
+/// that has already received its `BlockUpdate` over TCP can therefore
+/// never observe a stale lower `broadcast_count()`. Failed writes
+/// (dead peers nobody received from) are subtracted back afterwards.
 fn broadcast_block_update(shared: &Arc<Mutex<ServerState>>, update: &BlockUpdate) -> u64 {
     let peers: Vec<(Arc<Mutex<TcpStream>>, Option<i32>)> = match shared.lock() {
-        Ok(state) => state
-            .broadcast_peers
-            .values()
-            .map(|peer| (Arc::clone(&peer.writer), peer.compression_threshold))
-            .collect(),
+        Ok(mut state) => {
+            let peers: Vec<(Arc<Mutex<TcpStream>>, Option<i32>)> = state
+                .broadcast_peers
+                .values()
+                .map(|peer| (Arc::clone(&peer.writer), peer.compression_threshold))
+                .collect();
+            state.total_broadcasts_sent += peers.len() as u64;
+            peers
+        }
         Err(_) => return 0,
     };
+    let attempted = peers.len() as u64;
     let mut delivered: u64 = 0;
     for (writer, threshold) in peers {
         let sent = writer
@@ -370,8 +381,8 @@ fn broadcast_block_update(shared: &Arc<Mutex<ServerState>>, update: &BlockUpdate
             delivered += 1;
         }
     }
-    if delivered > 0 && let Ok(mut state) = shared.lock() {
-        state.total_broadcasts_sent += delivered;
+    if delivered < attempted && let Ok(mut state) = shared.lock() {
+        state.total_broadcasts_sent -= attempted - delivered;
     }
     delivered
 }

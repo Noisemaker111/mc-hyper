@@ -16,6 +16,7 @@
 //! live in the in-memory world overlay for the session; pack mode does
 //! not save back into the existing folder.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -25,6 +26,7 @@ use mchyper_aot::object_aot::AotDiskCache;
 use mchyper_mmt::coexist::{ALL_FAMILIES, CoexistenceAction, CoexistencePlan, analyze_coexistence};
 use mchyper_mmt::loader::{ModLoader, detect_mod_descriptor};
 use mchyper_mmt::pack_import::{ServerPackProfile, inspect_existing_server};
+use mchyper_mmt::plugin_bridge::{PluginRegistry, parse_plugin_jar};
 
 use crate::server::{HyperServer, ServerConfig, StreamConfig};
 use crate::vanilla_session::{VanillaSessionConfig, VanillaSessionServer};
@@ -873,6 +875,55 @@ fn record_aot_cache_readiness(
     Ok(marker)
 }
 
+/// Loads every parseable `plugins/*.jar` descriptor under `pack_dir`
+/// (bytes read strictly read-only — nothing inside the pack is ever
+/// written), resolves topological load order via
+/// [`PluginRegistry::register_all`], and builds the live
+/// `plugin_commands` map (command name and every alias -> response
+/// text naming the owning plugin). Jars without a parseable
+/// descriptor are skipped; a batch that fails load-order resolution
+/// (missing hard dependency / cycle / duplicate) loads nothing
+/// (fail-closed, matching the bridge contract). Returns
+/// `(loaded_plugins, plugin_commands)`.
+fn load_pack_plugin_commands(pack_dir: &Path) -> (usize, BTreeMap<String, String>) {
+    let mut jar_paths = Vec::new();
+    collect_files_with_suffix(&pack_dir.join("plugins"), ".jar", &mut jar_paths);
+    let mut descriptors = Vec::new();
+    for jar_path in &jar_paths {
+        let Ok(bytes) = std::fs::read(jar_path) else {
+            continue;
+        };
+        if let Ok(descriptor) = parse_plugin_jar(&bytes) {
+            descriptors.push(descriptor);
+        }
+    }
+    if descriptors.is_empty() {
+        return (0, BTreeMap::new());
+    }
+    let mut registry = PluginRegistry::new();
+    if registry.register_all(descriptors).is_err() {
+        return (0, BTreeMap::new());
+    }
+    let loaded_plugins = registry.descriptors().len();
+    let mut commands: BTreeMap<String, String> = BTreeMap::new();
+    for descriptor in registry.descriptors() {
+        for command in &descriptor.commands {
+            let response = if command.description.is_empty() {
+                format!("plugin {} handled /{}", descriptor.name, command.name)
+            } else {
+                format!("{}: {}", descriptor.name, command.description)
+            };
+            for name in std::iter::once(&command.name).chain(command.aliases.iter()) {
+                let key = name.trim_start_matches('/').to_ascii_lowercase();
+                if !key.is_empty() {
+                    commands.entry(key).or_insert_with(|| response.clone());
+                }
+            }
+        }
+    }
+    (loaded_plugins, commands)
+}
+
 /// A live exact-Vanilla 1.21.1 session booted drop-in on an existing
 /// pack folder: read-only against the pack, configured from its
 /// `server.properties`, with the structural coexistence plan and an
@@ -882,6 +933,8 @@ pub struct DropInVanillaSession {
     server: VanillaSessionServer,
     aot_cache_dir: PathBuf,
     aot_cache_marker: PathBuf,
+    loaded_plugins: usize,
+    plugin_commands: BTreeMap<String, String>,
 }
 
 impl DropInVanillaSession {
@@ -910,13 +963,27 @@ impl DropInVanillaSession {
         &self.aot_cache_marker
     }
 
+    /// Number of `plugins/*.jar` descriptors loaded via the plugin
+    /// bridge at boot (topological load order).
+    pub fn loaded_plugins(&self) -> usize {
+        self.loaded_plugins
+    }
+
+    /// Plugin command/alias handlers registered into the live
+    /// session (command name -> response text naming its plugin).
+    pub fn plugin_commands(&self) -> &BTreeMap<String, String> {
+        &self.plugin_commands
+    }
+
     /// Startup banner: coexistence plan plus listen readiness.
     #[must_use]
     pub fn banner(&self) -> String {
         format!(
-            "{}\nmchyper-server listening on {} (pure Rust, zero JVM, drop-in pack, vanilla session) aot_cache={}",
+            "{}\nmchyper-server listening on {} (pure Rust, zero JVM, drop-in pack, vanilla session) loaded_plugins={} plugin_commands={} aot_cache={}",
             format_coexistence_banner(&self.report),
             self.server.addr(),
+            self.loaded_plugins,
+            self.plugin_commands.len(),
             self.aot_cache_dir.display(),
         )
     }
@@ -954,6 +1021,9 @@ pub fn start_dropin_vanilla_server_with_cache(
     let report = inspect_pack_dir(dir, None)?;
     let properties = report.properties.clone();
     let marker = record_aot_cache_readiness(dir, &report, &cache_dir)?;
+    // Live plugin bridge: parse plugins/*.jar read-only, resolve
+    // load order, register commands into the vanilla session.
+    let (loaded_plugins, plugin_commands) = load_pack_plugin_commands(dir);
     let config = VanillaSessionConfig {
         bind_addr: bind_override.map_or_else(
             || format!("0.0.0.0:{}", properties.server_port),
@@ -964,6 +1034,8 @@ pub fn start_dropin_vanilla_server_with_cache(
         compression_threshold: properties.network_compression_threshold,
         world_dir: Some(report.world_dir.clone()),
         read_only_pack: true,
+        plugin_commands: plugin_commands.clone(),
+        desktop_join: true,
     };
     let server =
         VanillaSessionServer::start_with_config(config).map_err(|error| error.to_string())?;
@@ -972,5 +1044,7 @@ pub fn start_dropin_vanilla_server_with_cache(
         server,
         aot_cache_dir: cache_dir,
         aot_cache_marker: marker,
+        loaded_plugins,
+        plugin_commands,
     })
 }
