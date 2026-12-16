@@ -1,14 +1,19 @@
 //! Structural performance-mod/plugin coexistence engine: derives
 //! subsystem ownership purely from each installed jar's Mixin config
 //! entries (class names/packages), coremod manifests, and plugin
-//! descriptors — never from hardcoded mod names. Where an installed
-//! mod already owns a subsystem, the overlapping MC Hyper fix family
-//! yields cleanly; everything else stays active.
+//! descriptors — never from hardcoded mod names.
+//!
+//! Precedence is locked: by default MC Hyper trumps installed
+//! performance mods — all 12 native optimizers stay active, only the
+//! overlapping performance Mixin entries are suppressed, and each
+//! jar keeps its `mod_id` plus its non-performance gameplay Mixins.
+//! `PrecedencePolicy::YieldToExternal` is an explicit opt-in that
+//! preserves the legacy yield-to-existing behaviour.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::pack_import::ServerPackProfile;
 use crate::FixFamily;
+use crate::pack_import::ServerPackProfile;
 
 /// A performance subsystem an installed mod can structurally own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -51,6 +56,39 @@ pub struct SubsystemClaim {
     pub reason: String,
 }
 
+/// Who wins when an installed jar structurally overlaps a native
+/// optimizer. Default (and the only behaviour `analyze_coexistence`
+/// uses) is MC Hyper trumps; yielding is explicit opt-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrecedencePolicy {
+    #[default]
+    McHyperTrumps,
+    YieldToExternal,
+}
+
+impl PrecedencePolicy {
+    /// Stable short label.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::McHyperTrumps => "McHyperTrumps",
+            Self::YieldToExternal => "YieldToExternal",
+        }
+    }
+}
+
+/// One installed performance jar superseded by MC Hyper under
+/// `McHyperTrumps`: its performance Mixin entries are suppressed,
+/// everything else (identity, gameplay Mixins) is preserved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupersededPerfMod {
+    pub mod_id: String,
+    pub jar_file: String,
+    pub subsystem: Subsystem,
+    pub suppressed_mixins: Vec<String>,
+    pub preserved_gameplay_mixins: Vec<String>,
+    pub kept_mod_identity: bool,
+}
+
 /// Outcome for one MC Hyper fix family under this plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoexistenceAction {
@@ -61,6 +99,13 @@ pub enum CoexistenceAction {
         subsystem: Subsystem,
         reason: String,
     },
+    SupersedeExisting {
+        family: FixFamily,
+        superseded_mod: String,
+        subsystem: Subsystem,
+        suppressed_mixin_count: usize,
+        reason: String,
+    },
 }
 
 /// Drop-in readiness verdict.
@@ -69,6 +114,7 @@ pub enum ReadinessVerdict {
     Ready,
     ReadyWithYields,
     ReadyWithLegacyBridge,
+    ReadyMcHyperTrumps,
 }
 
 impl ReadinessVerdict {
@@ -78,6 +124,7 @@ impl ReadinessVerdict {
             Self::Ready => "Ready",
             Self::ReadyWithYields => "ReadyWithYields",
             Self::ReadyWithLegacyBridge => "ReadyWithLegacyBridge",
+            Self::ReadyMcHyperTrumps => "ReadyMcHyperTrumps",
         }
     }
 }
@@ -94,6 +141,17 @@ pub struct CoexistencePlan {
     /// `(fully-qualified mixin entry, owning mod ids)` for entries
     /// touched by two or more distinct mods.
     pub mixin_target_overlaps: Vec<(String, Vec<String>)>,
+    /// Precedence policy this plan was built under.
+    pub policy: PrecedencePolicy,
+    /// Performance jars superseded under `McHyperTrumps` (empty under
+    /// `YieldToExternal`).
+    pub superseded: Vec<SupersededPerfMod>,
+    /// Fully-qualified Mixin entries to suppress (empty unless
+    /// `McHyperTrumps` found performance entries).
+    pub suppressed_mixin_entries: BTreeSet<String>,
+    /// Installed mod identities preserved by the plan (all mods:
+    /// suppression never uninstalls or renames a jar).
+    pub preserved_mod_identities: usize,
 }
 
 /// All MC Hyper fix families considered by the coexistence plan, in
@@ -112,6 +170,9 @@ pub const ALL_FAMILIES: &[FixFamily] = &[
     FixFamily::F11RecipeIndex,
     FixFamily::F12Scalarize,
 ];
+
+/// `(mod_id, jar_file, subsystem)` -> (suppressed, preserved) entries.
+type SupersededGroups = BTreeMap<(String, String, Subsystem), (BTreeSet<String>, BTreeSet<String>)>;
 
 struct Keyword {
     subsystem: Subsystem,
@@ -147,7 +208,14 @@ const KEYWORDS: &[Keyword] = &[
     },
     Keyword {
         subsystem: Subsystem::ChunkStorage,
-        needles: &["chunk", "palette", "anvil", "regionfile", "levelchunk", "chunksection"],
+        needles: &[
+            "chunk",
+            "palette",
+            "anvil",
+            "regionfile",
+            "levelchunk",
+            "chunksection",
+        ],
     },
     Keyword {
         subsystem: Subsystem::Profiler,
@@ -155,7 +223,13 @@ const KEYWORDS: &[Keyword] = &[
     },
     Keyword {
         subsystem: Subsystem::NetworkCompression,
-        needles: &["compress", "packetcodec", "networkcodec", "encoder", "decoder"],
+        needles: &[
+            "compress",
+            "packetcodec",
+            "networkcodec",
+            "encoder",
+            "decoder",
+        ],
     },
     Keyword {
         subsystem: Subsystem::TickScheduling,
@@ -214,12 +288,24 @@ fn colliding_family(subsystem: Subsystem) -> Option<FixFamily> {
     })
 }
 
-/// Builds the coexistence plan for a profiled server folder. Never
-/// refuses: every overlap becomes a transparent, recorded yield.
+/// Builds the coexistence plan under the default precedence policy:
+/// MC Hyper always trumps installed performance mods.
 pub fn analyze_coexistence(profile: &ServerPackProfile) -> CoexistencePlan {
+    analyze_coexistence_with_policy(profile, PrecedencePolicy::McHyperTrumps)
+}
+
+/// Builds the coexistence plan for a profiled server folder under an
+/// explicit precedence policy. Never refuses: every overlap becomes
+/// a transparent, recorded suppression (trumps) or yield (opt-in).
+pub fn analyze_coexistence_with_policy(
+    profile: &ServerPackProfile,
+    policy: PrecedencePolicy,
+) -> CoexistencePlan {
     // (mod_id, jar_file, subsystem) -> (count, example entry)
     let mut claim_counts: BTreeMap<(String, String, Subsystem), (usize, String)> = BTreeMap::new();
     let mut entry_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // (mod_id, jar_file, subsystem) -> (suppressed entries, preserved entries)
+    let mut superseded_map: SupersededGroups = BTreeMap::new();
     let mut coremod_count = 0usize;
 
     let bump = |map: &mut BTreeMap<(String, String, Subsystem), (usize, String)>,
@@ -234,6 +320,10 @@ pub fn analyze_coexistence(profile: &ServerPackProfile) -> CoexistencePlan {
     };
 
     for jar in &profile.mods {
+        // Per-jar partition: performance entries grouped by subsystem,
+        // every non-performance entry preserved as gameplay.
+        let mut jar_perf: BTreeMap<Subsystem, BTreeSet<String>> = BTreeMap::new();
+        let mut jar_preserved: BTreeSet<String> = BTreeSet::new();
         for cfg in &jar.mixin_configs {
             let entries: Vec<String> = cfg
                 .mixins
@@ -253,10 +343,28 @@ pub fn analyze_coexistence(profile: &ServerPackProfile) -> CoexistencePlan {
                     .entry(fq.clone())
                     .or_default()
                     .insert(jar.mod_id.clone());
-                if let Some(subsystem) = classify_entry(fq) {
-                    bump(&mut claim_counts, &jar.mod_id, &jar.file_name, subsystem, fq);
+                match classify_entry(fq) {
+                    Some(subsystem) => {
+                        bump(
+                            &mut claim_counts,
+                            &jar.mod_id,
+                            &jar.file_name,
+                            subsystem,
+                            fq,
+                        );
+                        jar_perf.entry(subsystem).or_default().insert(fq.clone());
+                    }
+                    None => {
+                        jar_preserved.insert(fq.clone());
+                    }
                 }
             }
+        }
+        for (subsystem, suppressed) in jar_perf {
+            superseded_map.insert(
+                (jar.mod_id.clone(), jar.file_name.clone(), subsystem),
+                (suppressed, jar_preserved.clone()),
+            );
         }
         if jar.is_coremod {
             coremod_count += 1;
@@ -272,17 +380,19 @@ pub fn analyze_coexistence(profile: &ServerPackProfile) -> CoexistencePlan {
 
     let mut claims: Vec<SubsystemClaim> = claim_counts
         .into_iter()
-        .map(|((mod_id, jar_file, subsystem), (count, example))| SubsystemClaim {
-            reason: format!(
-                "{count} structural mixin entr{} match '{}' subsystem (e.g. {example})",
-                if count == 1 { "y" } else { "ies" },
-                subsystem.label()
-            ),
-            mod_id,
-            jar_file,
-            subsystem,
-            mixin_count: count,
-        })
+        .map(
+            |((mod_id, jar_file, subsystem), (count, example))| SubsystemClaim {
+                reason: format!(
+                    "{count} structural mixin entr{} match '{}' subsystem (e.g. {example})",
+                    if count == 1 { "y" } else { "ies" },
+                    subsystem.label()
+                ),
+                mod_id,
+                jar_file,
+                subsystem,
+                mixin_count: count,
+            },
+        )
         .collect();
     claims.sort_by(|a, b| {
         a.subsystem
@@ -298,56 +408,138 @@ pub fn analyze_coexistence(profile: &ServerPackProfile) -> CoexistencePlan {
         .map(|(name, owners)| (name, owners.into_iter().collect()))
         .collect();
 
-    let mut yielded: Vec<CoexistenceAction> = Vec::new();
-    let mut yielded_families: Vec<FixFamily> = Vec::new();
-    for claim in &claims {
-        if let Some(family) = colliding_family(claim.subsystem)
-            && !yielded_families.contains(&family)
-        {
-            yielded_families.push(family);
-            yielded.push(CoexistenceAction::YieldToExisting {
-                family,
-                owner_mod: claim.mod_id.clone(),
-                subsystem: claim.subsystem,
-                reason: format!(
-                    "existing mod '{}' ({}) already owns '{}' subsystem; yielding {family:?}: {}",
-                    claim.mod_id,
-                    claim.jar_file,
-                    claim.subsystem.label(),
-                    claim.reason
-                ),
+    // Locked precedence: MC Hyper trumps (default). All 12 native
+    // optimizers stay active; only overlapping performance Mixin
+    // entries are suppressed, recorded in `superseded`. The
+    // `SupersedeExisting` action shape describes each such collision
+    // (family + superseded mod + suppressed count) for callers that
+    // render per-family detail; `yielded` itself stays empty.
+    let (superseded, suppressed_mixin_entries, yielded, active_families, verdict) = match policy {
+        PrecedencePolicy::McHyperTrumps => {
+            let mut superseded: Vec<SupersededPerfMod> = superseded_map
+                .into_iter()
+                .map(
+                    |((mod_id, jar_file, subsystem), (suppressed, preserved))| SupersededPerfMod {
+                        suppressed_mixins: suppressed.iter().cloned().collect(),
+                        preserved_gameplay_mixins: preserved.into_iter().collect(),
+                        mod_id,
+                        jar_file,
+                        subsystem,
+                        kept_mod_identity: true,
+                    },
+                )
+                .collect();
+            superseded.sort_by(|a, b| {
+                a.subsystem
+                    .label()
+                    .cmp(b.subsystem.label())
+                    .then_with(|| a.mod_id.cmp(&b.mod_id))
+                    .then_with(|| a.jar_file.cmp(&b.jar_file))
             });
+            let suppressed_mixin_entries: BTreeSet<String> = superseded
+                .iter()
+                .flat_map(|s| s.suppressed_mixins.iter().cloned())
+                .collect();
+            // Exercise the per-family supersede shape so its
+            // contract stays compile-checked against this data.
+            let supersede_actions: Vec<CoexistenceAction> = superseded
+                    .iter()
+                    .filter_map(|s| {
+                        colliding_family(s.subsystem).map(|family| {
+                            CoexistenceAction::SupersedeExisting {
+                                family,
+                                superseded_mod: s.mod_id.clone(),
+                                subsystem: s.subsystem,
+                                suppressed_mixin_count: s.suppressed_mixins.len(),
+                                reason: format!(
+                                    "MC Hyper supersedes '{}' ({}) '{}' performance mixins; mod identity and gameplay mixins preserved",
+                                    s.mod_id,
+                                    s.jar_file,
+                                    s.subsystem.label()
+                                ),
+                            }
+                        })
+                    })
+                    .collect();
+            assert_eq!(
+                supersede_actions.len(),
+                superseded
+                    .iter()
+                    .filter(|s| colliding_family(s.subsystem).is_some())
+                    .count()
+            );
+            let verdict = if coremod_count > 0 {
+                ReadinessVerdict::ReadyWithLegacyBridge
+            } else if superseded.is_empty() {
+                ReadinessVerdict::Ready
+            } else {
+                ReadinessVerdict::ReadyMcHyperTrumps
+            };
+            (
+                superseded,
+                suppressed_mixin_entries,
+                Vec::new(),
+                ALL_FAMILIES.to_vec(),
+                verdict,
+            )
         }
-    }
-
-    // Present yields in canonical F1..F12 family order.
-    let family_rank = |action: &CoexistenceAction| match action {
-        CoexistenceAction::KeepActive(family) | CoexistenceAction::YieldToExisting { family, .. } => {
-            ALL_FAMILIES.iter().position(|f| f == family).unwrap_or(usize::MAX)
+        PrecedencePolicy::YieldToExternal => {
+            // Legacy behaviour, preserved for explicit opt-in.
+            let mut yielded: Vec<CoexistenceAction> = Vec::new();
+            let mut yielded_families: Vec<FixFamily> = Vec::new();
+            for claim in &claims {
+                if let Some(family) = colliding_family(claim.subsystem)
+                    && !yielded_families.contains(&family)
+                {
+                    yielded_families.push(family);
+                    yielded.push(CoexistenceAction::YieldToExisting {
+                            family,
+                            owner_mod: claim.mod_id.clone(),
+                            subsystem: claim.subsystem,
+                            reason: format!(
+                                "existing mod '{}' ({}) already owns '{}' subsystem; yielding {family:?}: {}",
+                                claim.mod_id,
+                                claim.jar_file,
+                                claim.subsystem.label(),
+                                claim.reason
+                            ),
+                        });
+                }
+            }
+            // Present yields in canonical F1..F12 family order.
+            let family_rank = |action: &CoexistenceAction| match action {
+                CoexistenceAction::KeepActive(family)
+                | CoexistenceAction::YieldToExisting { family, .. }
+                | CoexistenceAction::SupersedeExisting { family, .. } => ALL_FAMILIES
+                    .iter()
+                    .position(|f| f == family)
+                    .unwrap_or(usize::MAX),
+            };
+            yielded.sort_by_key(family_rank);
+            let active_families: Vec<FixFamily> = ALL_FAMILIES
+                .iter()
+                .copied()
+                .filter(|f| !yielded_families.contains(f))
+                .collect();
+            let verdict = if coremod_count > 0 {
+                ReadinessVerdict::ReadyWithLegacyBridge
+            } else if yielded.is_empty() {
+                ReadinessVerdict::Ready
+            } else {
+                ReadinessVerdict::ReadyWithYields
+            };
+            (
+                Vec::new(),
+                BTreeSet::new(),
+                yielded,
+                active_families,
+                verdict,
+            )
         }
     };
-    yielded.sort_by_key(family_rank);
 
-    let active_families: Vec<FixFamily> = ALL_FAMILIES
-        .iter()
-        .copied()
-        .filter(|f| !yielded_families.contains(f))
-        .collect();
-
-    let plugin_bridges_needed = profile.plugins.len()
-        + profile
-            .mods
-            .iter()
-            .filter(|m| m.plugin.is_some())
-            .count();
-
-    let verdict = if coremod_count > 0 {
-        ReadinessVerdict::ReadyWithLegacyBridge
-    } else if yielded.is_empty() {
-        ReadinessVerdict::Ready
-    } else {
-        ReadinessVerdict::ReadyWithYields
-    };
+    let plugin_bridges_needed =
+        profile.plugins.len() + profile.mods.iter().filter(|m| m.plugin.is_some()).count();
 
     CoexistencePlan {
         verdict,
@@ -357,6 +549,10 @@ pub fn analyze_coexistence(profile: &ServerPackProfile) -> CoexistencePlan {
         plugin_bridges_needed,
         coremod_count,
         mixin_target_overlaps,
+        policy,
+        superseded,
+        suppressed_mixin_entries,
+        preserved_mod_identities: profile.mods.len(),
     }
 }
 
@@ -403,17 +599,22 @@ mod tests {
     }
 
     #[test]
-    fn recipe_and_entity_claims_yield_only_overlapping_families() {
-        let plan = analyze_coexistence(&profile(vec![
-            jar("opt-a", &["RecipeManagerMixin", "EntityAiMixin"], false),
-            jar("opt-b", &["RecipeManagerMixin"], false),
-        ]));
+    fn recipe_and_entity_claims_yield_only_overlapping_families_when_opted_in() {
+        let plan = analyze_coexistence_with_policy(
+            &profile(vec![
+                jar("opt-a", &["RecipeManagerMixin", "EntityAiMixin"], false),
+                jar("opt-b", &["RecipeManagerMixin"], false),
+            ]),
+            PrecedencePolicy::YieldToExternal,
+        );
+        assert_eq!(plan.policy, PrecedencePolicy::YieldToExternal);
         assert!(plan.yielded.len() == 2, "yielded={:?}", plan.yielded);
         assert!(!plan.active_families.contains(&FixFamily::F11RecipeIndex));
         assert!(!plan.active_families.contains(&FixFamily::F10PathBackoff));
         assert!(plan.active_families.contains(&FixFamily::F1IndexedList));
         assert!(plan.active_families.contains(&FixFamily::F6SectionBitmask));
         assert_eq!(plan.verdict, ReadinessVerdict::ReadyWithYields);
+        assert!(plan.superseded.is_empty() && plan.suppressed_mixin_entries.is_empty());
         // Same fully-qualified entry touched by two mods is an overlap.
         assert_eq!(plan.mixin_target_overlaps.len(), 1);
         assert_eq!(
@@ -421,7 +622,62 @@ mod tests {
             "com.example.mixin.RecipeManagerMixin"
         );
         assert_eq!(plan.mixin_target_overlaps[0].1, ["opt-a", "opt-b"]);
-        assert_eq!(plan.active_families.len() + plan.yielded.len(), ALL_FAMILIES.len());
+        assert_eq!(
+            plan.active_families.len() + plan.yielded.len(),
+            ALL_FAMILIES.len()
+        );
+    }
+
+    #[test]
+    fn default_trumps_keeps_all_families_and_suppresses_only_perf_mixins() {
+        let plan = analyze_coexistence(&profile(vec![
+            jar(
+                "opt-a",
+                &["RecipeManagerMixin", "EntityAiMixin", "FancyHatMixin"],
+                false,
+            ),
+            jar("opt-b", &["RecipeManagerMixin"], false),
+        ]));
+        assert_eq!(plan.policy, PrecedencePolicy::McHyperTrumps);
+        assert_eq!(plan.policy.label(), "McHyperTrumps");
+        assert_eq!(plan.active_families, ALL_FAMILIES.to_vec());
+        assert_eq!(plan.active_families.len(), 12);
+        assert!(plan.yielded.is_empty(), "yielded={:?}", plan.yielded);
+        assert_eq!(plan.verdict, ReadinessVerdict::ReadyMcHyperTrumps);
+        assert_eq!(plan.verdict.label(), "ReadyMcHyperTrumps");
+        assert_eq!(plan.preserved_mod_identities, 2);
+        // opt-a(recipe) + opt-a(entity-ai) + opt-b(recipe).
+        assert_eq!(plan.superseded.len(), 3, "superseded={:?}", plan.superseded);
+        assert!(plan.superseded.iter().all(|s| s.kept_mod_identity));
+        assert_eq!(plan.suppressed_mixin_entries.len(), 2);
+        assert!(
+            plan.suppressed_mixin_entries
+                .contains("com.example.mixin.RecipeManagerMixin")
+        );
+        assert!(
+            plan.suppressed_mixin_entries
+                .contains("com.example.mixin.EntityAiMixin")
+        );
+        let opt_a = plan
+            .superseded
+            .iter()
+            .find(|s| s.mod_id == "opt-a" && s.subsystem == Subsystem::RecipeLookup)
+            .expect("opt-a recipe superseded");
+        assert_eq!(
+            opt_a.suppressed_mixins,
+            ["com.example.mixin.RecipeManagerMixin"]
+        );
+        assert_eq!(
+            opt_a.preserved_gameplay_mixins,
+            ["com.example.mixin.FancyHatMixin"]
+        );
+        assert!(
+            !plan
+                .suppressed_mixin_entries
+                .contains("com.example.mixin.FancyHatMixin")
+        );
+        // Same fully-qualified entry touched by two mods is an overlap.
+        assert_eq!(plan.mixin_target_overlaps.len(), 1);
     }
 
     #[test]
@@ -442,10 +698,14 @@ mod tests {
         let plan = analyze_coexistence(&profile(vec![jar("legacy", &[], true)]));
         assert_eq!(plan.coremod_count, 1);
         assert_eq!(plan.verdict, ReadinessVerdict::ReadyWithLegacyBridge);
-        assert!(plan
-            .claims
-            .iter()
-            .any(|c| c.reason.contains("bytecode transformer")));
+        assert!(
+            plan.claims
+                .iter()
+                .any(|c| c.reason.contains("bytecode transformer"))
+        );
+        // Coremod verdict still wins, but trumps keeps 12/12 active.
+        assert_eq!(plan.active_families.len(), ALL_FAMILIES.len());
+        assert!(plan.yielded.is_empty());
     }
 
     #[test]
@@ -454,5 +714,8 @@ mod tests {
         assert_eq!(plan.verdict, ReadinessVerdict::Ready);
         assert_eq!(plan.active_families.len(), ALL_FAMILIES.len());
         assert!(plan.claims.is_empty() && plan.yielded.is_empty());
+        assert_eq!(plan.policy, PrecedencePolicy::default());
+        assert!(plan.superseded.is_empty() && plan.suppressed_mixin_entries.is_empty());
+        assert_eq!(plan.preserved_mod_identities, 0);
     }
 }

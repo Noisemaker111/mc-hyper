@@ -3,7 +3,7 @@
 //! purely structural over annotation/target names: no mod or game
 //! names are inspected.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::Deserialize;
@@ -110,7 +110,11 @@ impl fmt::Display for MixinConflict {
         write!(
             f,
             "mixin conflict on {}.{}: {} vs {} ({})",
-            self.target_class, self.target_method, self.first_mod_id, self.second_mod_id, self.reason
+            self.target_class,
+            self.target_method,
+            self.first_mod_id,
+            self.second_mod_id,
+            self.reason
         )
     }
 }
@@ -132,6 +136,19 @@ pub struct MixinWeavePlan {
     pub groups: Vec<MixinGroup>,
     /// All hooks flattened in the same deterministic group order.
     pub ordered: Vec<MixinHook>,
+}
+
+/// Short alias matching the weaver's fluent `weave` naming.
+pub type WeavePlan = MixinWeavePlan;
+
+/// Result of weaving with performance-Mixin suppression applied:
+/// the surviving weave plan, the suppressed Mixin class names
+/// (deduplicated, sorted), and how many hooks actually wove.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeavedWithSuppressions {
+    pub plan: WeavePlan,
+    pub suppressed_hooks: Vec<String>,
+    pub woven_hooks: usize,
 }
 
 impl MixinWeavePlan {
@@ -158,6 +175,22 @@ fn kind_rank(kind: &MixinKind) -> u8 {
         MixinKind::Redirect { .. } => 1,
         MixinKind::Overwrite => 2,
     }
+}
+
+/// Exact or dot-boundary suffix match between a hook's Mixin class
+/// and one suppressed entry, in either direction (fully-qualified
+/// vs simple class name).
+fn class_matches_suppression(mixin_class: &str, suppressed: &str) -> bool {
+    if mixin_class == suppressed {
+        return true;
+    }
+    let suffix_of = |longer: &str, shorter: &str| {
+        !shorter.is_empty()
+            && longer.len() > shorter.len()
+            && longer.ends_with(shorter)
+            && longer.as_bytes()[longer.len() - shorter.len() - 1] == b'.'
+    };
+    suffix_of(mixin_class, suppressed) || suffix_of(suppressed, mixin_class)
 }
 
 fn kind_sort_key(kind: &MixinKind) -> (&str, &str) {
@@ -193,6 +226,47 @@ impl MixinWeaver {
         self.hooks.is_empty()
     }
 
+    /// Alias for [`MixinWeaver::build_plan`]: weave every registered
+    /// hook with fail-closed conflict detection.
+    #[allow(clippy::result_large_err)] // conflict carries both mod ids by design
+    pub fn weave(&self) -> Result<MixinWeavePlan, MixinConflict> {
+        self.build_plan()
+    }
+
+    /// Weave after removing every hook whose Mixin class/entry
+    /// matches `suppressed_entries` (exact match, or a dot-boundary
+    /// suffix match in either direction, so a fully-qualified entry
+    /// suppresses a simple class name and vice versa). Filtering
+    /// happens BEFORE `@Redirect`/`@Overwrite` conflict detection,
+    /// so suppressing a conflicting performance `@Overwrite` lets
+    /// the surviving hooks weave cleanly. The registered hooks are
+    /// not mutated.
+    #[allow(clippy::result_large_err)] // conflict carries both mod ids by design
+    pub fn weave_with_suppressions(
+        &self,
+        suppressed_entries: &BTreeSet<String>,
+    ) -> Result<WeavedWithSuppressions, MixinConflict> {
+        let mut suppressed_hooks: BTreeSet<String> = BTreeSet::new();
+        let mut filtered = MixinWeaver::new();
+        for hook in &self.hooks {
+            if suppressed_entries
+                .iter()
+                .any(|entry| class_matches_suppression(&hook.mixin_class, entry))
+            {
+                suppressed_hooks.insert(hook.mixin_class.clone());
+            } else {
+                filtered.register(hook.clone());
+            }
+        }
+        let plan = filtered.build_plan()?;
+        let woven_hooks = plan.len();
+        Ok(WeavedWithSuppressions {
+            plan,
+            suppressed_hooks: suppressed_hooks.into_iter().collect(),
+            woven_hooks,
+        })
+    }
+
     #[allow(clippy::result_large_err)] // conflict carries both mod ids by design
     pub fn build_plan(&self) -> Result<MixinWeavePlan, MixinConflict> {
         let mut sorted: Vec<MixinHook> = self.hooks.clone();
@@ -213,7 +287,11 @@ impl MixinWeaver {
         for hook in &sorted {
             match &hook.kind {
                 MixinKind::Redirect { target_invoke } => {
-                    let key = (hook.target_class.as_str(), hook.target_method.as_str(), target_invoke.as_str());
+                    let key = (
+                        hook.target_class.as_str(),
+                        hook.target_method.as_str(),
+                        target_invoke.as_str(),
+                    );
                     if let Some(prev) = redirects.get(&key)
                         && prev.mod_id != hook.mod_id
                     {
@@ -252,7 +330,8 @@ impl MixinWeaver {
         for hook in &sorted {
             match groups.last_mut() {
                 Some(group)
-                    if group.target_class == hook.target_class && group.target_method == hook.target_method =>
+                    if group.target_class == hook.target_class
+                        && group.target_method == hook.target_method =>
                 {
                     group.hooks.push(hook.clone());
                 }
@@ -408,7 +487,10 @@ fn mixin_target(annotation: &str) -> String {
     if let Some(quoted) = first_quoted(expr) {
         return quoted;
     }
-    expr.strip_suffix(".class").unwrap_or(expr).trim().to_string()
+    expr.strip_suffix(".class")
+        .unwrap_or(expr)
+        .trim()
+        .to_string()
 }
 
 /// Declared type name (`class`/`interface`/`enum`/`record` follower,
@@ -457,8 +539,10 @@ fn next_method_name(src: &str, from: usize) -> String {
             && let Some((start, end)) = last_ident
         {
             let ident = &src[start..end];
-            if !matches!(ident, "if" | "for" | "while" | "switch" | "catch" | "return" | "new" | "synchronized")
-                && bytes[start.saturating_sub(1)] != b'@'
+            if !matches!(
+                ident,
+                "if" | "for" | "while" | "switch" | "catch" | "return" | "new" | "synchronized"
+            ) && bytes[start.saturating_sub(1)] != b'@'
             {
                 return ident.to_string();
             }
@@ -540,7 +624,8 @@ pub fn parse_java_mixins(mod_id: &str, src: &str) -> Vec<MixinHook> {
                 target_method: method_name_of(text, src, end),
                 kind: MixinKind::Inject(inject_point(text)),
                 priority,
-                cancellable: compact.contains("cancellable=true") || compact.contains("cancellable=\"true\""),
+                cancellable: compact.contains("cancellable=true")
+                    || compact.contains("cancellable=\"true\""),
             },
         ));
     }

@@ -6,10 +6,10 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use mchyper_mmt::coexist::{analyze_coexistence, CoexistenceAction};
+use mchyper_mmt::FixFamily;
+use mchyper_mmt::coexist::{ALL_FAMILIES, CoexistenceAction, analyze_coexistence};
 use mchyper_mmt::loader::{McVersion, ModLoader};
 use mchyper_mmt::pack_import::inspect_existing_server;
-use mchyper_mmt::FixFamily;
 
 fn loader_name(loader: ModLoader) -> &'static str {
     match loader {
@@ -85,15 +85,14 @@ fn main() {
                 .yielded
                 .iter()
                 .filter_map(|a| match a {
-                    CoexistenceAction::YieldToExisting { family, .. } => {
-                        Some(family_name(*family))
-                    }
-                    CoexistenceAction::KeepActive(_) => None,
+                    CoexistenceAction::YieldToExisting { family, .. } => Some(family_name(*family)),
+                    CoexistenceAction::KeepActive(_)
+                    | CoexistenceAction::SupersedeExisting { .. } => None,
                 })
                 .collect::<Vec<_>>()
                 .join(",");
             println!(
-                "pack_doctor loader={} mc={} mods={} plugins={} coremods={} mixin_configs={} mixin_entries={} claims={} active_families={} yielded={} verdict={} worlds={} config={} kubejs={} datapacks={} elapsed_ms={}",
+                "pack_doctor loader={} mc={} mods={} plugins={} coremods={} mixin_configs={} mixin_entries={} claims={} policy={} active_families={}/{} superseded={} suppressed_mixins={} yielded={} mod_identities_preserved={} active_family_list={} yielded_family_list={} verdict={} worlds={} config={} kubejs={} datapacks={} elapsed_ms={}",
                 loader_name(profile.detected_loader),
                 mc_name(&profile.detected_mc_version),
                 profile.mods.len(),
@@ -102,7 +101,14 @@ fn main() {
                 mixin_configs,
                 mixin_entries,
                 plan.claims.len(),
-                active,
+                plan.policy.label(),
+                plan.active_families.len(),
+                ALL_FAMILIES.len(),
+                plan.superseded.len(),
+                plan.suppressed_mixin_entries.len(),
+                plan.yielded.len(),
+                plan.preserved_mod_identities,
+                if active.is_empty() { "-" } else { &active },
                 if yielded.is_empty() { "-" } else { &yielded },
                 plan.verdict.label(),
                 profile.world_dirs.len(),
