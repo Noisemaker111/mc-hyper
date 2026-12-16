@@ -6,6 +6,7 @@
 pub mod codec;
 pub mod loopback;
 pub mod packets;
+pub mod vanilla_1_21_1;
 pub mod version_adapter;
 
 use mchyper_core::TickId;
