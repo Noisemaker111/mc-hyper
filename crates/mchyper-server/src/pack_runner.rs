@@ -592,11 +592,34 @@ pub fn inspect_pack_dir(dir: &Path, map_path: Option<&Path>) -> Result<DropInRep
 }
 
 /// Compact coexistence summary shared by the doctor report and the
-/// startup banner: verdict, active/yielded family counts, each
-/// yielded family with its owning subsystem/mod, mixin overlaps,
-/// plugin bridges, and coremod count.
+/// startup banner: verdict, active/superseded/yielded counts,
+/// suppressed perf mixins, mixin overlaps, plugin bridges, and coremods.
 fn coexistence_summary(plan: &CoexistencePlan) -> String {
-    let mut yielded_detail = String::new();
+    let mut detail = String::new();
+    if !plan.superseded.is_empty() {
+        let parts: Vec<String> = plan
+            .superseded
+            .iter()
+            .take(8)
+            .map(|sup| {
+                format!(
+                    "{}({}, suppressed={})",
+                    sup.mod_id,
+                    sup.subsystem.label(),
+                    sup.suppressed_mixins.len()
+                )
+            })
+            .collect();
+        let suffix = if plan.superseded.len() > 8 {
+            format!(" (+{} more)", plan.superseded.len() - 8)
+        } else {
+            String::new()
+        };
+        detail.push_str(&format!(
+            "\n          superseded_detail: {}{suffix}",
+            parts.join("; ")
+        ));
+    }
     if !plan.yielded.is_empty() {
         let parts: Vec<String> = plan
             .yielded
@@ -608,16 +631,28 @@ fn coexistence_summary(plan: &CoexistencePlan) -> String {
                     subsystem,
                     ..
                 } => format!("{family:?}<-{owner_mod}({})", subsystem.label()),
+                CoexistenceAction::SupersedeExisting {
+                    family,
+                    superseded_mod,
+                    subsystem,
+                    suppressed_mixin_count,
+                    ..
+                } => format!(
+                    "{family:?}>>{superseded_mod}({}, suppressed={suppressed_mixin_count})",
+                    subsystem.label()
+                ),
                 CoexistenceAction::KeepActive(family) => format!("{family:?} active"),
             })
             .collect();
-        yielded_detail = format!("\n          yielded_detail: {}", parts.join("; "));
+        detail.push_str(&format!("\n          yielded_detail: {}", parts.join("; ")));
     }
     format!(
-        "coexistence: verdict={} active_families={}/{} yielded={} mixin_overlaps={} plugin_bridges={} coremods={}{yielded_detail}",
+        "coexistence: verdict={} active_families={}/{} superseded={} suppressed_mixins={} yielded={} mixin_overlaps={} plugin_bridges={} coremods={}{detail}",
         plan.verdict.label(),
         plan.active_families.len(),
         ALL_FAMILIES.len(),
+        plan.superseded.len(),
+        plan.suppressed_mixin_entries.len(),
         plan.yielded.len(),
         plan.mixin_target_overlaps.len(),
         plan.plugin_bridges_needed,
@@ -630,11 +665,13 @@ fn coexistence_summary(plan: &CoexistencePlan) -> String {
 #[must_use]
 pub fn format_coexistence_banner(report: &DropInReport) -> String {
     format!(
-        "drop-in coexistence: verdict={} active_families={}/{} yielded={} mixin_overlaps={} plugin_bridges={} coremods={}\n\
-         readiness: ready (read-only pack; yielded families stay with their owning mods)",
+        "drop-in coexistence: verdict={} active_families={}/{} superseded={} suppressed_mixins={} yielded={} mixin_overlaps={} plugin_bridges={} coremods={}\n\
+         readiness: ready (read-only pack; MC Hyper trumps overlapping perf mixins while keeping mod identities intact)",
         report.coexistence.verdict.label(),
         report.coexistence.active_families.len(),
         ALL_FAMILIES.len(),
+        report.coexistence.superseded.len(),
+        report.coexistence.suppressed_mixin_entries.len(),
         report.coexistence.yielded.len(),
         report.coexistence.mixin_target_overlaps.len(),
         report.coexistence.plugin_bridges_needed,

@@ -756,8 +756,9 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
     let before = pack_file_snapshot(&pack);
     assert!(!before.is_empty(), "fixture pack must contain files");
 
-    // Structural coexistence: lighting + entity-AI mixins yield their
-    // overlapping families while the rest stay active.
+    // Structural precedence: MC Hyper trumps overlapping perf mixins
+    // while keeping all 12/12 MC Hyper families active and preserving
+    // the jar's mod identity.
     let started = Instant::now();
     let report = inspect_pack_dir(&pack, None).expect("inspect synthetic pack");
     eprintln!(
@@ -767,28 +768,37 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
     );
     assert_eq!(
         report.coexistence.verdict.label(),
-        "ReadyWithYields",
+        "ReadyMcHyperTrumps",
         "claims={:?}",
         report.coexistence.claims
     );
-    let yielded_count = report.coexistence.yielded.len();
+    assert_eq!(
+        report.coexistence.active_families.len(),
+        12,
+        "all 12 MC Hyper families must stay active under McHyperTrumps"
+    );
     assert!(
-        yielded_count >= 1,
-        "at least one family must yield: {:?}",
+        report.coexistence.yielded.is_empty(),
+        "zero MC Hyper families should yield under default McHyperTrumps: {:?}",
         report.coexistence.yielded
     );
     assert!(
-        !report.coexistence.active_families.is_empty(),
-        "remaining families must stay active"
+        !report.coexistence.superseded.is_empty(),
+        "overlapping perf mod must be superseded: {:?}",
+        report.coexistence.superseded
+    );
+    assert!(
+        !report.coexistence.suppressed_mixin_entries.is_empty(),
+        "overlapping perf mixins must be listed for suppression"
     );
     let formatted = format_dropin_report(&report);
     assert!(
-        formatted.contains("verdict=ReadyWithYields"),
+        formatted.contains("verdict=ReadyMcHyperTrumps"),
         "doctor report must print verdict: {formatted}"
     );
     assert!(
-        formatted.contains("yielded_detail:"),
-        "doctor report must list yielded families: {formatted}"
+        formatted.contains("superseded_detail:"),
+        "doctor report must list superseded perf mods: {formatted}"
     );
     assert_eq!(
         pack_file_snapshot(&pack),
@@ -806,7 +816,7 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
         "aot readiness marker must be recorded externally"
     );
     assert!(
-        session.banner().contains("verdict=ReadyWithYields"),
+        session.banner().contains("verdict=ReadyMcHyperTrumps"),
         "startup banner must print coexistence verdict: {}",
         session.banner()
     );
