@@ -22,10 +22,12 @@
 //! `ItemStack` is `[item_id, count]` (slots 0, 1; count clamped to
 //! `0..=64` on every write).
 
+use crate::capability_thunks::CapabilityTable;
 use crate::heap::{
     ClassId, HeapError, JValue, ObjHandle, ObjectHeap, VTable, CLASS_BLOCK_POS, CLASS_ITEM_STACK,
 };
 use crate::host_abi::{HostHookFn, MemoryHostWorld};
+use crate::stdlib_thunks::{HashSetTable, StringPool};
 
 /// Generic instance allocation hook id (`arg0 = class_id`).
 pub const HOOK_OBJ_ALLOC: u32 = 301;
@@ -99,6 +101,12 @@ pub struct McRuntime {
     /// Value consumed by [`HOOK_OBJ_SET_FIELD_I32`] and
     /// [`HOOK_HASHMAP_PUT_I32`].
     pub pending_value: i32,
+    /// Interned strings for the stdlib thunks (handles `>= 1`).
+    pub string_pool: StringPool,
+    /// `HashSet` instances for the stdlib thunks (handles `>= 1`).
+    pub hash_set_table: HashSetTable,
+    /// World blocks + `IItemHandler` capability state.
+    pub capability_table: CapabilityTable,
 }
 
 impl Default for McRuntime {
@@ -118,6 +126,9 @@ impl McRuntime {
             pending_slot: 0,
             pending_key: 0,
             pending_value: 0,
+            string_pool: StringPool::new(),
+            hash_set_table: HashSetTable::new(),
+            capability_table: CapabilityTable::new(),
         }
     }
 
@@ -163,13 +174,20 @@ impl McRuntime {
     pub fn thunk_hooks(&self) -> Vec<(u32, *const u8)> {
         mc_thunk_hooks()
     }
+
+    /// All 21 extended stdlib + capability `(hook_id,
+    /// function-pointer)` pairs; identical to
+    /// [`register_all_extended_hooks`](crate::capability_thunks::register_all_extended_hooks).
+    pub fn extended_hooks(&self) -> Vec<(u32, HostHookFn)> {
+        crate::capability_thunks::register_all_extended_hooks()
+    }
 }
 
 /// Resolves the mutable runtime behind `ctx`, or `None` when null.
 /// `ctx` must point at a live [`McRuntime`] (as `*mut ()`) or be
 /// null; callers pass the pointer they received in the hook
 /// unchanged.
-fn rt_mut(ctx: *mut ()) -> Option<&'static mut McRuntime> {
+pub(crate) fn rt_mut(ctx: *mut ()) -> Option<&'static mut McRuntime> {
     if ctx.is_null() {
         None
     } else {
