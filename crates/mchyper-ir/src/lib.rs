@@ -6,6 +6,7 @@
 pub mod classfile;
 pub mod java_src;
 pub mod lower;
+pub mod sha256;
 
 pub use lower::{compute_ir_shape_hash, verify_func, IrError};
 pub use mchyper_core::ShapeHash;

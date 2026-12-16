@@ -1320,6 +1320,313 @@ impl<'a> Lifter<'a> {
     }
 }
 
+// ------------------------------------------- canonical bytecode ShapeHash
+// Bit-identical port of `tools/map/bytecode.ts:shapeHash` (and
+// `agent/.../ShapeHash.java`): every constant-pool reference is spelled
+// out symbolically, branch targets are relative deltas, and all other
+// operand bytes are emitted as unsigned decimals, `;`-joined per
+// instruction under the opcode's decimal string.
+
+fn cp_tag(entry: &CpEntry) -> u16 {
+    match entry {
+        CpEntry::Unusable => 0,
+        CpEntry::Utf8(_) => 1,
+        CpEntry::Integer(_) => 3,
+        CpEntry::Float(_) => 4,
+        CpEntry::Long(_) => 5,
+        CpEntry::Double(_) => 6,
+        CpEntry::Class(_) => 7,
+        CpEntry::String(_) => 8,
+        CpEntry::Fieldref { .. } => 9,
+        CpEntry::Methodref { .. } => 10,
+        CpEntry::InterfaceMethodref { .. } => 11,
+        CpEntry::NameAndType { .. } => 12,
+        CpEntry::MethodHandle { .. } => 15,
+        CpEntry::MethodType(_) => 16,
+        CpEntry::Dynamic { .. } => 17,
+        CpEntry::InvokeDynamic { .. } => 18,
+        CpEntry::Module(_) => 19,
+        CpEntry::Package(_) => 20,
+    }
+}
+
+/// Port of `ConstPool.constant(idx)` in `tools/lib/jar.ts`.
+fn cp_constant(class: &ParsedClass, idx: u16) -> String {
+    match class.cp.get(usize::from(idx)) {
+        Some(CpEntry::Utf8(text)) => text.clone(),
+        Some(CpEntry::Integer(v)) => format!("i{v}"),
+        Some(CpEntry::Float(bits)) => {
+            format!("f{}", js_number_to_string(f64::from(f32::from_bits(*bits))))
+        }
+        Some(CpEntry::Long(v)) => format!("l{v}"),
+        Some(CpEntry::Double(bits)) => {
+            format!("d{}", js_number_to_string(f64::from_bits(*bits)))
+        }
+        Some(CpEntry::Class(name_idx)) => format!("c{}", class.utf8(*name_idx).unwrap_or("")),
+        Some(CpEntry::String(str_idx)) => format!("s{}", class.utf8(*str_idx).unwrap_or("")),
+        Some(CpEntry::MethodHandle { kind, reference }) => {
+            match class.member_ref(*reference) {
+                Some((owner, name, desc)) => format!("h{kind}:{owner}.{name}{desc}"),
+                None => format!("h{kind}:"),
+            }
+        }
+        Some(CpEntry::MethodType(desc_idx)) => {
+            format!("t{}", class.utf8(*desc_idx).unwrap_or(""))
+        }
+        Some(CpEntry::Dynamic { name_and_type, .. }) => match class.name_and_type(*name_and_type) {
+            Some((name, desc)) => format!("y{name}{desc}"),
+            None => "y".to_string(),
+        },
+        Some(entry) => format!("?{}", cp_tag(entry)),
+        None => "?0".to_string(),
+    }
+}
+
+/// Port of `ConstPool.ref(idx)` formatted as `owner.name` + desc.
+fn cp_ref_string(class: &ParsedClass, idx: u16) -> String {
+    match class.member_ref(idx) {
+        Some((owner, name, desc)) => format!("{owner}.{name}{desc}"),
+        None => cp_constant(class, idx),
+    }
+}
+
+fn decrement_digits(digits: &str) -> String {
+    let mut bytes: Vec<u8> = digits.bytes().collect();
+    let mut i = bytes.len();
+    loop {
+        if i == 0 {
+            return String::new();
+        }
+        i -= 1;
+        if bytes[i] > b'0' {
+            bytes[i] -= 1;
+            break;
+        }
+        bytes[i] = b'9';
+    }
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+fn increment_digits(digits: &str) -> String {
+    let mut bytes: Vec<u8> = digits.bytes().collect();
+    let mut i = bytes.len();
+    loop {
+        if i == 0 {
+            return String::new();
+        }
+        i -= 1;
+        if bytes[i] < b'9' {
+            bytes[i] += 1;
+            break;
+        }
+        bytes[i] = b'0';
+    }
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+/// Whether the decimal `digits * 10^(n - digits.len())` parses back to
+/// exactly `x`.
+fn decimal_round_trips(digits: &str, n: i32, x: f64) -> bool {
+    let sci = format!("{digits}e{}", n - digits.len() as i32);
+    sci.parse::<f64>() == Ok(x)
+}
+
+/// ECMAScript `Number.prototype.toString()` (radix 10), as used by the
+/// TS `readFloatBE`/`readDoubleBE` template interpolation in
+/// `ConstPool.constant`. Shortest round-tripping decimal digits are
+/// taken from Rust's `{e}` formatting, then re-laid out with the JS
+/// plain-vs-exponential thresholds (`k <= n <= 21`, `-6 < n <= 0`).
+fn js_number_to_string(x: f64) -> String {
+    if x.is_nan() {
+        return "NaN".to_string();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "Infinity".to_string() } else { "-Infinity".to_string() };
+    }
+    if x == 0.0 {
+        return "0".to_string();
+    }
+    if x < 0.0 {
+        return format!("-{}", js_number_to_string(-x));
+    }
+    let exp_str = format!("{x:e}");
+    let Some((mantissa, exp_part)) = exp_str.split_once('e') else {
+        return exp_str;
+    };
+    let exp: i32 = exp_part.parse().unwrap_or(0);
+    let mut digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+    }
+    if digits.is_empty() {
+        digits.push('0');
+    }
+    // ECMAScript chooses the closest shortest candidate that
+    // round-trips, ties to the even last digit; Rust's shortest
+    // formatting rounds ties up. A precision format is correctly
+    // rounded (half-even), so when it yields a neighbouring candidate
+    // at the same exponent that also round-trips to `x`, that
+    // candidate is the JS choice. The round-trip guard matters for
+    // powers of two, where the closer-looking neighbour lies outside
+    // the binary rounding interval (e.g. 2^-24) and JS keeps Rust's
+    // candidate.
+    let rounded = format!("{:.*e}", digits.len() - 1, x);
+    if let Some((rmantissa, rexp_part)) = rounded.split_once('e')
+        && rexp_part.parse::<i32>().ok() == Some(exp)
+    {
+        let rdigits: String = rmantissa.chars().filter(|c| *c != '.').collect();
+        if rdigits.len() == digits.len()
+            && rdigits != digits
+            && (decrement_digits(&digits) == rdigits
+                || increment_digits(&digits) == rdigits)
+            && decimal_round_trips(&rdigits, exp + 1, x)
+        {
+            digits = rdigits;
+        }
+    }
+    let k = digits.len() as i32;
+    let n = exp + 1;
+    if k <= n && n <= 21 {
+        let mut out = digits.clone();
+        for _ in 0..(n - k) {
+            out.push('0');
+        }
+        out
+    } else if 0 < n && n <= 21 {
+        let n = n as usize;
+        format!("{}.{}", &digits[..n], &digits[n..])
+    } else if -6 < n && n <= 0 {
+        format!("0.{}{}", "0".repeat((-n) as usize), digits)
+    } else if k == 1 {
+        format!("{digits}e{:+}", n - 1)
+    } else {
+        format!("{}.{}e{:+}", &digits[..1], &digits[1..], n - 1)
+    }
+}
+
+fn ts_insn_len(code: &[u8], pc: usize) -> usize {
+    let op = code.get(pc).copied().unwrap_or(0);
+    let len = match op {
+        16 | 18 | 21..=25 | 54..=58 | 169 | 188 => 2,
+        17 | 19 | 20 | 132 | 167 | 168 | 178..=184 | 187 | 189 | 192 | 193 | 198 | 199
+        | 153..=166 => 3,
+        197 => 4,
+        185 | 186 | 200 | 201 => 5,
+        170 => {
+            let p = (pc + 4) & !3;
+            let lo = be_i32(code, p + 4).unwrap_or(0);
+            let hi = be_i32(code, p + 8).unwrap_or(0);
+            let count = i64::from(hi) - i64::from(lo) + 1;
+            if count <= 0 {
+                p - pc + 12
+            } else {
+                (p - pc + 12).saturating_add((count as usize).saturating_mul(4))
+            }
+        }
+        171 => {
+            let p = (pc + 4) & !3;
+            let n = be_i32(code, p + 4).unwrap_or(0);
+            if n <= 0 {
+                p - pc + 8
+            } else {
+                (p - pc + 8).saturating_add((n as usize).saturating_mul(8))
+            }
+        }
+        196 => {
+            if code.get(pc + 1).copied() == Some(132) {
+                6
+            } else {
+                4
+            }
+        }
+        _ => 1,
+    };
+    len.max(1)
+}
+
+fn ts_target_deltas(code: &[u8], pc: usize, op: u8) -> Vec<i32> {
+    match op {
+        153..=168 | 198 | 199 => vec![i32::from(be_i16(code, pc + 1))],
+        200 | 201 => vec![be_i32(code, pc + 1).unwrap_or(0)],
+        170 => {
+            let p = (pc + 4) & !3;
+            let mut out = vec![be_i32(code, p).unwrap_or(0)];
+            let lo = be_i32(code, p + 4).unwrap_or(0);
+            let hi = be_i32(code, p + 8).unwrap_or(0);
+            let i_lo = i64::from(lo);
+            let mut i = 0i64;
+            while i <= i64::from(hi) - i_lo {
+                let off = p + 12 + (i as usize).saturating_mul(4);
+                out.push(be_i32(code, off).unwrap_or(0));
+                i += 1;
+            }
+            out
+        }
+        171 => {
+            let p = (pc + 4) & !3;
+            let mut out = vec![be_i32(code, p).unwrap_or(0)];
+            let n = be_i32(code, p + 4).unwrap_or(0);
+            for i in 0..n.max(0) {
+                let off = p + 12 + (i as usize).saturating_mul(8);
+                out.push(be_i32(code, off).unwrap_or(0));
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Canonical JVM bytecode `ShapeHash` of `code` in `class`: the exact
+/// `;`-joined token stream of `tools/map/bytecode.ts:shapeHash`,
+/// SHA-256'd, first 8 digest bytes kept. Survives constant-pool
+/// reshuffling because every reference is spelled out symbolically.
+pub fn bytecode_shape_hash(class: &ParsedClass, code: &[u8]) -> crate::ShapeHash {
+    let mut parts: Vec<String> = Vec::with_capacity(code.len());
+    let mut pc = 0usize;
+    while pc < code.len() {
+        let op = code[pc];
+        let ilen = ts_insn_len(code, pc);
+        let mut s = op.to_string();
+        if op == 18 {
+            let idx = u16::from(code.get(pc + 1).copied().unwrap_or(0));
+            s.push_str(&cp_constant(class, idx));
+        } else if matches!(op, 19 | 20 | 178..=184 | 187 | 189 | 192 | 193) {
+            let idx = be_u16(code, pc + 1);
+            let tag = class
+                .cp
+                .get(usize::from(idx))
+                .map_or(0, cp_tag);
+            if matches!(tag, 9..=11) {
+                s.push_str(&cp_ref_string(class, idx));
+            } else {
+                s.push_str(&cp_constant(class, idx));
+            }
+        } else if op == 185 {
+            s.push_str(&cp_ref_string(class, be_u16(code, pc + 1)));
+        } else if op == 186 {
+            s.push_str(&cp_constant(class, be_u16(code, pc + 1)));
+        } else if op == 197 {
+            s.push_str(&cp_constant(class, be_u16(code, pc + 1)));
+            s.push_str(&code.get(pc + 3).copied().unwrap_or(0).to_string());
+        } else if matches!(op, 153..=168 | 198 | 199 | 200 | 201 | 170 | 171) {
+            s.push(':');
+            let deltas = ts_target_deltas(code, pc, op);
+            let joined = deltas.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
+            s.push_str(&joined);
+        } else {
+            for k in 1..ilen {
+                s.push(',');
+                s.push_str(&code.get(pc + k).copied().unwrap_or(0).to_string());
+            }
+        }
+        parts.push(s);
+        pc += ilen;
+    }
+    let joined = parts.join(";");
+    let digest = crate::sha256::sha256(joined.as_bytes());
+    crate::ShapeHash::new(digest[0..8].try_into().unwrap())
+}
+
 /// Lifts one concrete method of a parsed class into verified SSA IR.
 pub fn lift_class_method(class: &ParsedClass, method_name: &str) -> Result<IrFunc, ClassError> {
     let method = class
@@ -1401,10 +1708,64 @@ pub fn lift_class_method(class: &ParsedClass, method_name: &str) -> Result<IrFun
     }
     lifter.run()?;
     let mut func = lifter.func;
-    func.shape = compute_ir_shape_hash(&func);
+    let canonical = if code.is_empty() {
+        crate::ShapeHash::ZERO
+    } else {
+        bytecode_shape_hash(class, code)
+    };
+    func.shape = if canonical.is_zero() {
+        compute_ir_shape_hash(&func)
+    } else {
+        canonical
+    };
     if func.shape.is_zero() {
         return Err(ClassError::Malformed("zero shape hash for non-empty function".into()));
     }
     verify_func(&func).map_err(|e| ClassError::Verify(e.to_string()))?;
     Ok(func)
+}
+
+#[cfg(test)]
+mod shape_hash_tests {
+    use super::js_number_to_string;
+
+    #[test]
+    fn js_number_formatting_matches_ecmascript() {
+        assert_eq!(js_number_to_string(0.0), "0");
+        assert_eq!(js_number_to_string(-0.0), "0");
+        assert_eq!(js_number_to_string(0.1), "0.1");
+        assert_eq!(js_number_to_string(f64::from(0.1f32)), "0.10000000149011612");
+        // Exact halfway ties (f32 widened): JS picks the even last digit.
+        assert_eq!(
+            js_number_to_string(f64::from(f32::from_bits(1_118_481_940))),
+            "85.33999633789062"
+        );
+        assert_eq!(
+            js_number_to_string(f64::from(f32::from_bits(1_098_963_432))),
+            "16.106399536132812"
+        );
+        // 2^-24: the even neighbour does not round-trip (power-of-two
+        // interval), so JS keeps the odd upper candidate.
+        assert_eq!(
+            js_number_to_string(f64::from_bits(4_499_096_027_743_125_504)),
+            "5.960464477539063e-8"
+        );
+        assert_eq!(js_number_to_string(123.456), "123.456");
+        assert_eq!(js_number_to_string(100.0), "100");
+        assert_eq!(js_number_to_string(-2.5), "-2.5");
+        assert_eq!(js_number_to_string(1e20), "100000000000000000000");
+        assert_eq!(js_number_to_string(1e21), "1e+21");
+        assert_eq!(js_number_to_string(1e-6), "0.000001");
+        assert_eq!(js_number_to_string(1e-7), "1e-7");
+        assert_eq!(js_number_to_string(0.000001234), "0.000001234");
+        assert_eq!(js_number_to_string(1e15), "1000000000000000");
+        assert_eq!(js_number_to_string(f64::from_bits(1)), "5e-324");
+        assert_eq!(
+            js_number_to_string(1.7976931348623157e308),
+            "1.7976931348623157e+308"
+        );
+        assert_eq!(js_number_to_string(f64::NAN), "NaN");
+        assert_eq!(js_number_to_string(f64::INFINITY), "Infinity");
+        assert_eq!(js_number_to_string(f64::NEG_INFINITY), "-Infinity");
+    }
 }
