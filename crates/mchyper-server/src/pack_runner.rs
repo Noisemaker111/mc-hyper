@@ -1416,6 +1416,23 @@ pub fn start_dropin_vanilla_with_options(
     dir: &Path,
     options: DropInVanillaOptions,
 ) -> Result<DropInVanillaSession, String> {
+    start_dropin_vanilla_inner(dir, options, false)
+}
+
+/// [`start_dropin_vanilla_with_options`] with live multiplayer visibility,
+/// survival status packets, and broadcast chat enabled (`multiplayer_visibility: true`).
+pub fn start_dropin_vanilla_multiplayer(
+    dir: &Path,
+    options: DropInVanillaOptions,
+) -> Result<DropInVanillaSession, String> {
+    start_dropin_vanilla_inner(dir, options, true)
+}
+
+fn start_dropin_vanilla_inner(
+    dir: &Path,
+    options: DropInVanillaOptions,
+    multiplayer_visibility: bool,
+) -> Result<DropInVanillaSession, String> {
     let cache_dir = options
         .aot_cache_dir
         .unwrap_or_else(|| PathBuf::from(".runs/aot-cache"));
@@ -1489,6 +1506,7 @@ pub fn start_dropin_vanilla_with_options(
         spawn_pos: (0, 80, 0),
         content_registry: sync_registry,
         save_world: options.save_world,
+        multiplayer_visibility,
     };
     let server =
         VanillaSessionServer::start_with_config(config).map_err(|error| error.to_string())?;

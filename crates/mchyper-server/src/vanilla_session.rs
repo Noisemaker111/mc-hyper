@@ -41,6 +41,12 @@ use mchyper_proto::codec::{
     BlockPos as WireBlockPos, DEFAULT_MAX_PACKET_BYTES, RawFrame, encode_compressed_frame,
     encode_frame, read_compressed_frame_from, read_frame_from,
 };
+use mchyper_proto::gameplay_1_21_1::{
+    ChatMessageC2S, ENTITY_TYPE_PLAYER, PlayerInfoEntry, PlayerInfoRemoveS2C, PlayerInfoUpdateS2C,
+    RemoveEntitiesS2C, SetExperienceS2C, SetHealthS2C, SetHeldItemC2S,
+    SetPlayerPositionAndRotationC2S, SetPlayerPositionC2S, SetPlayerRotationC2S, SpawnEntityS2C,
+    TeleportEntityS2C, UpdateTimeS2C,
+};
 use mchyper_proto::modded_sync::{
     ClickContainerC2S, CloseContainerC2S, ModdedRegistrySnapshot, ModdedRegistrySyncPayload,
     RegistryIdEntry, SyncLoader, UpdateRecipesS2C, WireRecipe,
@@ -68,6 +74,7 @@ use mchyper_world::chunk_save::{
 };
 use mchyper_world::level_dat::{LevelDat, load_spawn_chunk_window};
 use mchyper_world::nbt::{NbtCompound, NbtRoot, encode_nbt};
+use mchyper_world::playerdata::{PlayerDataError, PlayerSave};
 
 use crate::container_gui::ContainerWindow;
 use crate::layouts_1_21_1;
@@ -104,7 +111,22 @@ pub const CHANNEL_NEOFORGE_REGISTER: &str = "neoforge:register";
 /// Fabric registry-sync channel name.
 pub const CHANNEL_FABRIC_REGISTRY_SYNC: &str = "fabric:registry/sync";
 
-#[derive(Debug, Default)]
+#[derive(Clone)]
+struct PeerEntry {
+    entity_id: i32,
+    uuid: [u8; 16],
+    username: String,
+    pos: [f64; 3],
+    rotation: [f32; 2],
+    on_ground: bool,
+    selected_item_slot: i32,
+    health: f32,
+    xp_level: i32,
+    writer: PeerWriter,
+    player_save: Option<PlayerSave>,
+}
+
+#[derive(Default)]
 struct VanillaState {
     blocks: HashMap<WireBlockPos, i32>,
     next_entity_id: i32,
@@ -127,6 +149,7 @@ struct VanillaState {
     last_flush_receipt: Option<FlushReceipt>,
     total_flushed_chunks: usize,
     total_flushed_blocks: usize,
+    peers: HashMap<i32, PeerEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,10 +211,17 @@ pub struct VanillaSessionConfig {
     pub content_registry: Option<Arc<PackContentRegistry>>,
     /// Opt-in atomic Copy-On-Write `.mca` persistence for player block
     /// breaks (`PlayerActionC2S` -> `"minecraft:air"`) and places
-    /// (`UseItemOnC2S` -> `"minecraft:stone"`). Flushed on `/save-all`
-    /// and clean `shutdown()` / `stop()`. Default is `false` (strictly
-    /// read-only against existing `.mca` files).
+    /// (`UseItemOnC2S` -> `"minecraft:stone"`), plus `playerdata/<uuid>.dat`
+    /// saving. Flushed on `/save-all`, player disconnect, and clean
+    /// `shutdown()` / `stop()`. Default is `false` (strictly read-only).
     pub save_world: bool,
+    /// Enables live multiplayer visibility (`PlayerInfoUpdateS2C`,
+    /// `SpawnEntityS2C`, `TeleportEntityS2C`, `RemoveEntitiesS2C`,
+    /// `PlayerInfoRemoveS2C`), survival status packets (`SetHealthS2C`,
+    /// `SetExperienceS2C`, `UpdateTimeS2C`), and broadcast `ChatMessageC2S`.
+    /// Default is `false` so single-client exact packet-sequence tests
+    /// remain unchanged.
+    pub multiplayer_visibility: bool,
 }
 
 impl Default for VanillaSessionConfig {
@@ -208,6 +238,7 @@ impl Default for VanillaSessionConfig {
             spawn_pos: (0, 80, 0),
             content_registry: None,
             save_world: false,
+            multiplayer_visibility: false,
         }
     }
 }
@@ -225,6 +256,9 @@ struct SessionSettings {
     content_registry: Option<Arc<PackContentRegistry>>,
     recipe_index: Option<Arc<RecipeIndex>>,
     save_world: bool,
+    multiplayer_visibility: bool,
+    world_dir: PathBuf,
+    own_world: bool,
     region_dir: PathBuf,
     flush_lock: Arc<Mutex<()>>,
 }
@@ -538,6 +572,7 @@ impl VanillaSessionServer {
             last_flush_receipt: None,
             total_flushed_chunks: 0,
             total_flushed_blocks: 0,
+            peers: HashMap::new(),
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_state = Arc::clone(&state);
@@ -565,6 +600,9 @@ impl VanillaSessionServer {
             content_registry: config.content_registry.clone(),
             recipe_index,
             save_world: config.save_world,
+            multiplayer_visibility: config.multiplayer_visibility,
+            world_dir: world_dir.clone(),
+            own_world,
             region_dir: region_dir.clone(),
             flush_lock: Arc::clone(&flush_lock),
         });
@@ -655,13 +693,20 @@ impl VanillaSessionServer {
     }
 
     /// Flushes any pending block mutations atomically via CoW into
-    /// [`Self::region_dir`]. When `save_world` is `false`, returns an
-    /// empty [`FlushReceipt`] without touching disk.
+    /// [`Self::region_dir`] and flushes connected `playerdata/<uuid>.dat`
+    /// saves when `save_world` is `true`. When `save_world` is `false`,
+    /// returns an empty [`FlushReceipt`] without touching disk.
     pub fn flush_world(&self) -> Result<FlushReceipt, ChunkSaveError> {
         if !self.config.save_world {
             return Ok(FlushReceipt::default());
         }
-        flush_pending_mutations(&self.state, &self.region_dir, &self.flush_lock)
+        let receipt = flush_pending_mutations(&self.state, &self.region_dir, &self.flush_lock)?;
+        if !self.own_world
+            && let Err(err) = flush_all_playerdata(&self.state, &self.world_dir, &self.flush_lock)
+        {
+            return Err(ChunkSaveError::Io(err.to_string()));
+        }
+        Ok(receipt)
     }
 
     /// The configuration this server was started with.
@@ -808,12 +853,15 @@ impl VanillaSessionServer {
         {
             eprintln!("vanilla session accept thread panicked during shutdown");
         }
-        if self.config.save_world
-            && !self.own_world
-            && let Err(err) =
+        if self.config.save_world && !self.own_world {
+            if let Err(err) =
                 flush_pending_mutations(&self.state, &self.region_dir, &self.flush_lock)
-        {
-            eprintln!("vanilla session CoW save on shutdown failed: {err}");
+            {
+                eprintln!("vanilla session CoW save on shutdown failed: {err}");
+            }
+            if let Err(err) = flush_all_playerdata(&self.state, &self.world_dir, &self.flush_lock) {
+                eprintln!("vanilla session playerdata save on shutdown failed: {err}");
+            }
         }
         if self.own_world && std::fs::remove_dir_all(&self.world_dir).is_err() {
             eprintln!(
@@ -858,9 +906,50 @@ fn send_raw_packet(
     stream.write_all(&frame).is_ok() && stream.flush().is_ok()
 }
 
+#[derive(Clone)]
+struct PeerWriter {
+    stream: Arc<Mutex<TcpStream>>,
+    threshold: Option<i32>,
+}
+
+impl PeerWriter {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream: Arc::new(Mutex::new(stream)),
+            threshold: None,
+        }
+    }
+
+    fn send<P: Packet>(&self, packet: &P) -> bool {
+        let Ok(mut guard) = self.stream.lock() else {
+            return false;
+        };
+        send_packet(&mut guard, packet, self.threshold)
+    }
+
+    fn send_raw(&self, packet_id: i32, payload: &[u8]) -> bool {
+        let Ok(mut guard) = self.stream.lock() else {
+            return false;
+        };
+        send_raw_packet(&mut guard, packet_id, payload, self.threshold)
+    }
+
+    fn send_pair<P1: Packet, P2: Packet>(&self, first: &P1, second: &P2) -> bool {
+        let Ok(mut guard) = self.stream.lock() else {
+            return false;
+        };
+        send_packet(&mut guard, first, self.threshold)
+            && send_packet(&mut guard, second, self.threshold)
+    }
+}
+
 struct ConnState {
     phase: Phase,
     threshold: Option<i32>,
+    writer: PeerWriter,
+    player_uuid: [u8; 16],
+    username: String,
+    entity_id: Option<i32>,
     negotiated_channels: Vec<String>,
     registry_sync_sent: bool,
     active_container: Option<ContainerWindow>,
@@ -868,10 +957,14 @@ struct ConnState {
 }
 
 impl ConnState {
-    fn new() -> Self {
+    fn new(writer: PeerWriter) -> Self {
         Self {
             phase: Phase::Handshaking,
             threshold: None,
+            writer,
+            player_uuid: [0u8; 16],
+            username: "Player".to_owned(),
+            entity_id: None,
             negotiated_channels: Vec::new(),
             registry_sync_sent: false,
             active_container: None,
@@ -888,6 +981,187 @@ impl ConnState {
         };
         id
     }
+}
+
+fn format_uuid_dashed(uuid: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        uuid[0],
+        uuid[1],
+        uuid[2],
+        uuid[3],
+        uuid[4],
+        uuid[5],
+        uuid[6],
+        uuid[7],
+        uuid[8],
+        uuid[9],
+        uuid[10],
+        uuid[11],
+        uuid[12],
+        uuid[13],
+        uuid[14],
+        uuid[15],
+    )
+}
+
+fn playerdata_file_path(world_dir: &Path, uuid: &[u8; 16]) -> PathBuf {
+    world_dir
+        .join("playerdata")
+        .join(format!("{}.dat", format_uuid_dashed(uuid)))
+}
+
+fn quantize_angle(degrees: f32) -> i8 {
+    if !degrees.is_finite() {
+        return 0;
+    }
+    let scaled = (degrees * (256.0 / 360.0)).rem_euclid(256.0).round();
+    #[allow(clippy::cast_possible_truncation)]
+    let quantized = (scaled as i32).rem_euclid(256);
+    u8::try_from(quantized).unwrap_or(0).cast_signed()
+}
+
+fn build_player_info_entry(uuid: [u8; 16], username: &str) -> PlayerInfoEntry {
+    PlayerInfoEntry {
+        uuid,
+        name: username.to_owned(),
+        game_mode: 0,
+        listed: true,
+        ping_ms: 1,
+    }
+}
+
+fn build_spawn_entity(
+    entity_id: i32,
+    entity_uuid: [u8; 16],
+    pos: [f64; 3],
+    rotation: [f32; 2],
+) -> SpawnEntityS2C {
+    let yaw = quantize_angle(rotation[0]);
+    let pitch = quantize_angle(rotation[1]);
+    SpawnEntityS2C {
+        entity_id,
+        entity_uuid,
+        entity_type: ENTITY_TYPE_PLAYER,
+        x: pos[0],
+        y: pos[1],
+        z: pos[2],
+        pitch,
+        yaw,
+        head_yaw: yaw,
+        data: 0,
+        vel_x: 0,
+        vel_y: 0,
+        vel_z: 0,
+    }
+}
+
+fn default_player_save(
+    pos: [f64; 3],
+    rotation: [f32; 2],
+    selected_item_slot: i32,
+    health: f32,
+    food_level: i32,
+    xp_level: i32,
+    xp_progress: f32,
+) -> PlayerSave {
+    PlayerSave {
+        pos,
+        rotation,
+        dimension: "minecraft:overworld".to_owned(),
+        game_type: 0,
+        health,
+        food_level,
+        xp_level,
+        xp_progress,
+        selected_item_slot,
+        inventory: Vec::new(),
+        ender_items: Vec::new(),
+        raw_root: NbtRoot {
+            name: String::new(),
+            value: NbtCompound::new(),
+        },
+    }
+}
+
+fn update_player_save_fields(
+    save: &mut PlayerSave,
+    pos: [f64; 3],
+    rotation: [f32; 2],
+    selected_item_slot: i32,
+    health: f32,
+    xp_level: i32,
+) {
+    save.pos = pos;
+    save.rotation = rotation;
+    save.selected_item_slot = selected_item_slot;
+    save.health = health;
+    save.xp_level = xp_level;
+}
+
+fn save_peer_playerdata_atomic(
+    world_dir: &Path,
+    flush_lock: &Arc<Mutex<()>>,
+    peer: &mut PeerEntry,
+) -> Result<(), PlayerDataError> {
+    let pos = peer.pos;
+    let rotation = peer.rotation;
+    let selected_item_slot = peer.selected_item_slot;
+    let health = peer.health;
+    let xp_level = peer.xp_level;
+    let uuid = peer.uuid;
+    let Some(save) = peer.player_save.as_mut() else {
+        return Ok(());
+    };
+    update_player_save_fields(save, pos, rotation, selected_item_slot, health, xp_level);
+    let path = playerdata_file_path(world_dir, &uuid);
+    let _guard = flush_lock
+        .lock()
+        .map_err(|_| PlayerDataError::Io("playerdata flush lock poisoned".to_owned()))?;
+    save.save_atomic(&path)
+}
+
+fn flush_all_playerdata(
+    state: &Arc<Mutex<VanillaState>>,
+    world_dir: &Path,
+    flush_lock: &Arc<Mutex<()>>,
+) -> Result<usize, PlayerDataError> {
+    let mut snapshots: Vec<([u8; 16], PlayerSave)> = {
+        let guard = state
+            .lock()
+            .map_err(|_| PlayerDataError::Io("session state lock poisoned".to_owned()))?;
+        guard
+            .peers
+            .values()
+            .filter_map(|peer| {
+                peer.player_save.as_ref().map(|save| {
+                    let mut updated = save.clone();
+                    update_player_save_fields(
+                        &mut updated,
+                        peer.pos,
+                        peer.rotation,
+                        peer.selected_item_slot,
+                        peer.health,
+                        peer.xp_level,
+                    );
+                    (peer.uuid, updated)
+                })
+            })
+            .collect()
+    };
+    if snapshots.is_empty() {
+        return Ok(0);
+    }
+    let _guard = flush_lock
+        .lock()
+        .map_err(|_| PlayerDataError::Io("playerdata flush lock poisoned".to_owned()))?;
+    let mut saved = 0usize;
+    for (uuid, save) in snapshots.drain(..) {
+        let path = playerdata_file_path(world_dir, &uuid);
+        save.save_atomic(&path)?;
+        saved += 1;
+    }
+    Ok(saved)
 }
 
 /// Whether `channel` carries a NUL-delimited registration list.
@@ -999,7 +1273,6 @@ fn build_update_recipes(registry: &PackContentRegistry) -> UpdateRecipesS2C {
 /// packet, and when `content_registry` is present + NeoForge/Fabric
 /// sync was negotiated, immediately sends `ModdedRegistrySyncPayload`.
 fn handle_configuration_custom_payload(
-    stream: &mut TcpStream,
     state: &Arc<Mutex<VanillaState>>,
     settings: &SessionSettings,
     conn: &mut ConnState,
@@ -1028,12 +1301,10 @@ fn handle_configuration_custom_payload(
     let refs: Vec<&str> = advertised.iter().map(String::as_str).collect();
     let reply =
         CustomPayloadPacket::new(CHANNEL_MINECRAFT_REGISTER, encode_register_channels(&refs));
-    if !send_raw_packet(
-        stream,
-        CONFIG_CUSTOM_PAYLOAD_S2C_ID,
-        &reply.encode(),
-        conn.threshold,
-    ) {
+    if !conn
+        .writer
+        .send_raw(CONFIG_CUSTOM_PAYLOAD_S2C_ID, &reply.encode())
+    {
         return false;
     }
     if !conn.registry_sync_sent
@@ -1041,11 +1312,9 @@ fn handle_configuration_custom_payload(
         && let Some(loader) = negotiated_sync_loader(&conn.negotiated_channels)
     {
         let sync_payload = build_modded_registry_sync(loader, registry);
-        if !send_raw_packet(
-            stream,
+        if !conn.writer.send_raw(
             CONFIG_CUSTOM_PAYLOAD_S2C_ID,
             &sync_payload.to_custom_payload_bytes(),
-            conn.threshold,
         ) {
             return false;
         }
@@ -1102,36 +1371,68 @@ fn handle_connection(
     {
         return;
     }
-    let mut conn = ConnState::new();
+    let Ok(writer_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut conn = ConnState::new(PeerWriter::new(writer_stream));
     loop {
         let frame = match conn.threshold {
             Some(thr) => read_compressed_frame_from(&mut stream, thr, DEFAULT_MAX_PACKET_BYTES),
             None => read_frame_from(&mut stream, DEFAULT_MAX_PACKET_BYTES),
         };
         let Ok(frame) = frame else { break };
-        if !handle_frame(
-            &mut stream,
-            &state,
-            &chunks,
-            &settings,
-            &frame,
-            &mut conn,
-        ) {
+        if !handle_frame(&state, &chunks, &settings, &frame, &mut conn) {
             break;
         }
     }
-    if conn.phase == Phase::Play
-        && let Ok(mut guard) = state.lock()
-    {
-        guard.online_players = guard.online_players.saturating_sub(1);
-    }
+    handle_disconnect(&state, &settings, &conn);
     if stream.shutdown(Shutdown::Both).is_err() {
         // Socket fully closes on drop.
     }
 }
 
+fn handle_disconnect(
+    state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+    conn: &ConnState,
+) {
+    if conn.phase != Phase::Play {
+        return;
+    }
+    let (mut removed_peer, remaining_writers) = {
+        let Ok(mut guard) = state.lock() else {
+            return;
+        };
+        guard.online_players = guard.online_players.saturating_sub(1);
+        let removed = conn.entity_id.and_then(|id| guard.peers.remove(&id));
+        let remaining: Vec<PeerWriter> = guard.peers.values().map(|p| p.writer.clone()).collect();
+        (removed, remaining)
+    };
+    if let Some(peer) = removed_peer.as_mut() {
+        if settings.save_world
+            && !settings.own_world
+            && let Err(err) =
+                save_peer_playerdata_atomic(&settings.world_dir, &settings.flush_lock, peer)
+        {
+            eprintln!("playerdata save on disconnect failed: {err}");
+        }
+        if settings.multiplayer_visibility {
+            let remove_entities = RemoveEntitiesS2C {
+                entity_ids: vec![peer.entity_id],
+            };
+            let remove_info = PlayerInfoRemoveS2C {
+                uuids: vec![peer.uuid],
+            };
+            for writer in &remaining_writers {
+                if !writer.send_pair(&remove_entities, &remove_info) {
+                    eprintln!("multiplayer disconnect broadcast to peer failed");
+                }
+            }
+        }
+    }
+}
+
 fn handle_frame(
-    stream: &mut TcpStream,
     state: &Arc<Mutex<VanillaState>>,
     chunks: &[ChunkDataPacket],
     settings: &SessionSettings,
@@ -1162,47 +1463,27 @@ fn handle_frame(
                     return false;
                 }
                 let online = state.lock().map_or(0, |guard| guard.online_players);
-                send_packet(
-                    stream,
-                    &StatusResponse {
-                        json: status_json(online, &settings.motd, settings.max_players),
-                    },
-                    None,
-                )
+                conn.writer.send(&StatusResponse {
+                    json: status_json(online, &settings.motd, settings.max_players),
+                })
             }
             x if x == PingRequest::ID => {
                 let Ok(ping) = PingRequest::decode(&frame.payload) else {
                     return false;
                 };
-                send_packet(
-                    stream,
-                    &PongResponse {
-                        payload: ping.payload,
-                    },
-                    None,
-                )
+                conn.writer.send(&PongResponse {
+                    payload: ping.payload,
+                })
             }
             _ => false,
         },
-        Phase::Login => handle_login_frame(
-            stream,
-            settings,
-            frame,
-            &mut conn.phase,
-            &mut conn.threshold,
-        ),
+        Phase::Login => handle_login_frame(settings, frame, conn),
         Phase::AwaitKnownPacks => {
             // Modded clients may advertise plugin channels during
             // Configuration before selecting known packs; negotiate
             // and stay in this phase (vanilla clients never send it).
             if frame.packet_id == CONFIG_CUSTOM_PAYLOAD_C2S_ID {
-                return handle_configuration_custom_payload(
-                    stream,
-                    state,
-                    settings,
-                    conn,
-                    &frame.payload,
-                );
+                return handle_configuration_custom_payload(state, settings, conn, &frame.payload);
             }
             if frame.packet_id != SelectKnownPacksC2S::ID {
                 return false;
@@ -1220,32 +1501,23 @@ fn handle_frame(
             };
             for registry in &registries {
                 let packet: &RegistryDataS2C = registry;
-                if !send_packet(stream, packet, conn.threshold) {
+                if !conn.writer.send(packet) {
                     return false;
                 }
             }
-            if !send_packet(stream, &update_tags(), conn.threshold) {
+            if !conn.writer.send(&update_tags()) {
                 return false;
             }
             conn.phase = Phase::AwaitFinishAck;
-            send_packet(
-                stream,
-                &mchyper_proto::packets::FinishConfiguration,
-                conn.threshold,
-            )
+            conn.writer
+                .send(&mchyper_proto::packets::FinishConfiguration)
         }
         Phase::AwaitFinishAck => {
             // Late modded channel advertisements (after the registry
             // burst) negotiate the same way, without disturbing the
             // finish-acknowledge transition into Play.
             if frame.packet_id == CONFIG_CUSTOM_PAYLOAD_C2S_ID {
-                return handle_configuration_custom_payload(
-                    stream,
-                    state,
-                    settings,
-                    conn,
-                    &frame.payload,
-                );
+                return handle_configuration_custom_payload(state, settings, conn, &frame.payload);
             }
             if frame.packet_id != AcknowledgeFinishConfiguration::ID {
                 return false;
@@ -1253,190 +1525,337 @@ fn handle_frame(
             if AcknowledgeFinishConfiguration::decode(&frame.payload).is_err() {
                 return false;
             }
-            conn.phase = Phase::Play;
-            let entity_id = {
-                let Ok(mut guard) = state.lock() else {
-                    return false;
-                };
-                let id = guard.next_entity_id;
-                guard.next_entity_id += 1;
-                guard.online_players += 1;
-                id
-            };
-            let login = VanillaPlayLoginS2C {
-                entity_id,
-                is_hardcore: false,
-                dimension_names: vec!["minecraft:overworld".to_owned()],
-                max_players: settings.max_players,
-                view_distance: 10,
-                simulation_distance: 10,
-                reduced_debug_info: false,
-                enable_respawn_screen: true,
-                do_limited_crafting: false,
-                dimension_type_id: 0,
-                dimension_name: "minecraft:overworld".to_owned(),
-                hashed_seed: 0x05EE_D767,
-                game_mode: 0,
-                previous_game_mode: -1,
-                is_debug: false,
-                is_flat: false,
-                has_death_location: false,
-                portal_cooldown: 0,
-                enforces_secure_chat: false,
-            };
-            let join_ok = if settings.desktop_join {
-                // Exact unmodified 1.21.1 desktop-client join burst:
-                // login, spawn position, held item, waiting-for-chunk
-                // game event, center chunk, batched chunks, sync
-                // position (y=82, teleport 1), keep-alive.
-                let batch_size = i32::try_from(chunks.len()).unwrap_or(i32::MAX);
-                send_packet(stream, &login, conn.threshold)
-                    && send_packet(
-                        stream,
-                        &SetDefaultSpawnPositionS2C {
-                            location: WireBlockPos::new(
-                                settings.spawn_pos.0,
-                                settings.spawn_pos.1,
-                                settings.spawn_pos.2,
-                            ),
-                            angle: 0.0,
-                        },
-                        conn.threshold,
-                    )
-                    && send_packet(stream, &SetHeldItemS2C { slot: 0 }, conn.threshold)
-                    && send_packet(
-                        stream,
-                        &GameEventS2C {
-                            event: GAME_EVENT_START_WAITING_FOR_LEVEL_CHUNKS,
-                            value: 0.0,
-                        },
-                        conn.threshold,
-                    )
-                    && send_packet(
-                        stream,
-                        &SetCenterChunk {
-                            chunk_x: settings.spawn_pos.0.div_euclid(16),
-                            chunk_z: settings.spawn_pos.2.div_euclid(16),
-                        },
-                        conn.threshold,
-                    )
-                    && send_packet(stream, &ChunkBatchStartS2C, conn.threshold)
-                    && chunks
-                        .iter()
-                        .all(|chunk| send_packet(stream, chunk, conn.threshold))
-                    && send_packet(stream, &ChunkBatchFinishedS2C { batch_size }, conn.threshold)
-                    && send_packet(
-                        stream,
-                        &SynchronizePlayerPosition {
-                            x: f64::from(settings.spawn_pos.0) + 0.5,
-                            y: f64::from(settings.spawn_pos.1.saturating_add(2)),
-                            z: f64::from(settings.spawn_pos.2) + 0.5,
-                            yaw: 0.0,
-                            pitch: 0.0,
-                            flags: 0,
-                            teleport_id: 1,
-                        },
-                        conn.threshold,
-                    )
-                    && send_packet(
-                        stream,
-                        &PlayKeepAliveS2C {
-                            keep_alive_id: PLAY_KEEP_ALIVE_ID,
-                        },
-                        conn.threshold,
-                    )
-            } else {
-                send_packet(stream, &login, conn.threshold)
-                    && send_packet(
-                        stream,
-                        &SetCenterChunk {
-                            chunk_x: settings.spawn_pos.0.div_euclid(16),
-                            chunk_z: settings.spawn_pos.2.div_euclid(16),
-                        },
-                        conn.threshold,
-                    )
-                    && chunks
-                        .iter()
-                        .all(|chunk| send_packet(stream, chunk, conn.threshold))
-                    && send_packet(
-                        stream,
-                        &SynchronizePlayerPosition {
-                            x: 0.0,
-                            y: 64.0,
-                            z: 0.0,
-                            yaw: 0.0,
-                            pitch: 0.0,
-                            flags: 0,
-                            teleport_id: 1,
-                        },
-                        conn.threshold,
-                    )
-            };
-            if !join_ok {
-                return false;
-            }
-            if let Some(registry) = settings.content_registry.as_deref()
-                && negotiated_sync_loader(&conn.negotiated_channels).is_some()
-            {
-                let recipes = build_update_recipes(registry);
-                if !send_packet(stream, &recipes, conn.threshold) {
-                    return false;
-                }
-                if let Ok(mut guard) = state.lock() {
-                    guard.recipes_sent += 1;
-                }
-            }
-            true
+            handle_play_join(state, chunks, settings, conn)
         }
-        Phase::Play => handle_play_frame(stream, state, settings, frame, conn),
+        Phase::Play => handle_play_frame(state, settings, frame, conn),
     }
 }
 
+struct LoadedPlayerSpawn {
+    pos: [f64; 3],
+    rotation: [f32; 2],
+    held_slot: i32,
+    health: f32,
+    food_level: i32,
+    xp_level: i32,
+    xp_progress: f32,
+    player_save: Option<PlayerSave>,
+}
+
+fn load_or_init_player_save(
+    settings: &SessionSettings,
+    uuid: &[u8; 16],
+    default_pos: [f64; 3],
+) -> LoadedPlayerSpawn {
+    let default_rot = [0.0_f32, 0.0_f32];
+    let default_slot = 0_i32;
+    let default_health = 20.0_f32;
+    let default_food = 20_i32;
+    let default_xp_level = 0_i32;
+    let default_xp_progress = 0.0_f32;
+    let path = playerdata_file_path(&settings.world_dir, uuid);
+    if path.is_file() {
+        match PlayerSave::read_from_file(&path) {
+            Ok(save) => {
+                return LoadedPlayerSpawn {
+                    pos: save.pos,
+                    rotation: save.rotation,
+                    held_slot: save.selected_item_slot.clamp(0, 8),
+                    health: save.health,
+                    food_level: save.food_level.max(0),
+                    xp_level: save.xp_level.max(0),
+                    xp_progress: save.xp_progress.clamp(0.0, 1.0),
+                    player_save: Some(save),
+                };
+            }
+            Err(err) => {
+                eprintln!(
+                    "failed to read playerdata {}: {err} (falling back to defaults)",
+                    path.display()
+                );
+                return LoadedPlayerSpawn {
+                    pos: default_pos,
+                    rotation: default_rot,
+                    held_slot: default_slot,
+                    health: default_health,
+                    food_level: default_food,
+                    xp_level: default_xp_level,
+                    xp_progress: default_xp_progress,
+                    player_save: None,
+                };
+            }
+        }
+    }
+    let save = if settings.save_world && !settings.own_world {
+        Some(default_player_save(
+            default_pos,
+            default_rot,
+            default_slot,
+            default_health,
+            default_food,
+            default_xp_level,
+            default_xp_progress,
+        ))
+    } else {
+        None
+    };
+    LoadedPlayerSpawn {
+        pos: default_pos,
+        rotation: default_rot,
+        held_slot: default_slot,
+        health: default_health,
+        food_level: default_food,
+        xp_level: default_xp_level,
+        xp_progress: default_xp_progress,
+        player_save: save,
+    }
+}
+
+fn handle_play_join(
+    state: &Arc<Mutex<VanillaState>>,
+    chunks: &[ChunkDataPacket],
+    settings: &SessionSettings,
+    conn: &mut ConnState,
+) -> bool {
+    let default_pos = if settings.desktop_join {
+        [
+            f64::from(settings.spawn_pos.0) + 0.5,
+            f64::from(settings.spawn_pos.1.saturating_add(2)),
+            f64::from(settings.spawn_pos.2) + 0.5,
+        ]
+    } else {
+        [0.0, 64.0, 0.0]
+    };
+    let LoadedPlayerSpawn {
+        pos,
+        rotation,
+        held_slot,
+        health,
+        food_level,
+        xp_level,
+        xp_progress,
+        player_save,
+    } = load_or_init_player_save(settings, &conn.player_uuid, default_pos);
+
+    let entity_id = {
+        let Ok(mut guard) = state.lock() else {
+            return false;
+        };
+        let id = guard.next_entity_id;
+        guard.next_entity_id += 1;
+        guard.online_players += 1;
+        id
+    };
+    conn.phase = Phase::Play;
+    conn.entity_id = Some(entity_id);
+
+    let login = VanillaPlayLoginS2C {
+        entity_id,
+        is_hardcore: false,
+        dimension_names: vec!["minecraft:overworld".to_owned()],
+        max_players: settings.max_players,
+        view_distance: 10,
+        simulation_distance: 10,
+        reduced_debug_info: false,
+        enable_respawn_screen: true,
+        do_limited_crafting: false,
+        dimension_type_id: 0,
+        dimension_name: "minecraft:overworld".to_owned(),
+        hashed_seed: 0x05EE_D767,
+        game_mode: 0,
+        previous_game_mode: -1,
+        is_debug: false,
+        is_flat: false,
+        has_death_location: false,
+        portal_cooldown: 0,
+        enforces_secure_chat: false,
+    };
+    let held_slot_u8 = u8::try_from(held_slot.clamp(0, 8)).unwrap_or(0);
+    let join_ok = if settings.desktop_join {
+        let batch_size = i32::try_from(chunks.len()).unwrap_or(i32::MAX);
+        conn.writer.send(&login)
+            && conn.writer.send(&SetDefaultSpawnPositionS2C {
+                location: WireBlockPos::new(
+                    settings.spawn_pos.0,
+                    settings.spawn_pos.1,
+                    settings.spawn_pos.2,
+                ),
+                angle: 0.0,
+            })
+            && conn.writer.send(&SetHeldItemS2C { slot: held_slot_u8 })
+            && conn.writer.send(&GameEventS2C {
+                event: GAME_EVENT_START_WAITING_FOR_LEVEL_CHUNKS,
+                value: 0.0,
+            })
+            && conn.writer.send(&SetCenterChunk {
+                chunk_x: settings.spawn_pos.0.div_euclid(16),
+                chunk_z: settings.spawn_pos.2.div_euclid(16),
+            })
+            && conn.writer.send(&ChunkBatchStartS2C)
+            && chunks.iter().all(|chunk| conn.writer.send(chunk))
+            && conn.writer.send(&ChunkBatchFinishedS2C { batch_size })
+            && conn.writer.send(&SynchronizePlayerPosition {
+                x: pos[0],
+                y: pos[1],
+                z: pos[2],
+                yaw: rotation[0],
+                pitch: rotation[1],
+                flags: 0,
+                teleport_id: 1,
+            })
+            && conn.writer.send(&PlayKeepAliveS2C {
+                keep_alive_id: PLAY_KEEP_ALIVE_ID,
+            })
+    } else {
+        conn.writer.send(&login)
+            && conn.writer.send(&SetCenterChunk {
+                chunk_x: settings.spawn_pos.0.div_euclid(16),
+                chunk_z: settings.spawn_pos.2.div_euclid(16),
+            })
+            && chunks.iter().all(|chunk| conn.writer.send(chunk))
+            && conn.writer.send(&SynchronizePlayerPosition {
+                x: pos[0],
+                y: pos[1],
+                z: pos[2],
+                yaw: rotation[0],
+                pitch: rotation[1],
+                flags: 0,
+                teleport_id: 1,
+            })
+    };
+    if !join_ok {
+        return false;
+    }
+    if let Some(registry) = settings.content_registry.as_deref()
+        && negotiated_sync_loader(&conn.negotiated_channels).is_some()
+    {
+        let recipes = build_update_recipes(registry);
+        if !conn.writer.send(&recipes) {
+            return false;
+        }
+        if let Ok(mut guard) = state.lock() {
+            guard.recipes_sent += 1;
+        }
+    }
+
+    if settings.multiplayer_visibility {
+        let saturation = 5.0_f32.min(food_level as f32);
+        if !conn.writer.send(&SetHealthS2C {
+            health,
+            food: food_level,
+            saturation,
+        }) || !conn.writer.send(&SetExperienceS2C {
+            experience_bar: xp_progress,
+            level: xp_level,
+            total_experience: 0,
+        }) || !conn.writer.send(&UpdateTimeS2C {
+            world_age: 1000,
+            time_of_day: 6000,
+        }) {
+            return false;
+        }
+    }
+
+    let newcomer = PeerEntry {
+        entity_id,
+        uuid: conn.player_uuid,
+        username: conn.username.clone(),
+        pos,
+        rotation,
+        on_ground: true,
+        selected_item_slot: held_slot,
+        health,
+        xp_level,
+        writer: conn.writer.clone(),
+        player_save,
+    };
+
+    let existing_peers: Vec<PeerEntry> = {
+        let Ok(mut guard) = state.lock() else {
+            return false;
+        };
+        let mut peers: Vec<PeerEntry> = guard.peers.values().cloned().collect();
+        peers.sort_by_key(|p| p.entity_id);
+        guard.peers.insert(entity_id, newcomer);
+        peers
+    };
+
+    if settings.multiplayer_visibility {
+        let actions = PlayerInfoUpdateS2C::ADD_PLAYER
+            | PlayerInfoUpdateS2C::UPDATE_GAME_MODE
+            | PlayerInfoUpdateS2C::UPDATE_LISTED
+            | PlayerInfoUpdateS2C::UPDATE_LATENCY;
+
+        let mut all_entries = Vec::with_capacity(existing_peers.len() + 1);
+        for peer in &existing_peers {
+            all_entries.push(build_player_info_entry(peer.uuid, &peer.username));
+        }
+        all_entries.push(build_player_info_entry(conn.player_uuid, &conn.username));
+        if !conn.writer.send(&PlayerInfoUpdateS2C {
+            actions,
+            entries: all_entries,
+        }) {
+            return false;
+        }
+        for peer in &existing_peers {
+            if !conn.writer.send(&build_spawn_entity(
+                peer.entity_id,
+                peer.uuid,
+                peer.pos,
+                peer.rotation,
+            )) {
+                return false;
+            }
+        }
+
+        let newcomer_info = PlayerInfoUpdateS2C {
+            actions,
+            entries: vec![build_player_info_entry(conn.player_uuid, &conn.username)],
+        };
+        let newcomer_spawn = build_spawn_entity(entity_id, conn.player_uuid, pos, rotation);
+        for peer in &existing_peers {
+            if !peer.writer.send_pair(&newcomer_info, &newcomer_spawn) {
+                eprintln!("multiplayer join broadcast to peer {} failed", peer.entity_id);
+            }
+        }
+    }
+    true
+}
+
 fn handle_login_frame(
-    stream: &mut TcpStream,
     settings: &SessionSettings,
     frame: &RawFrame,
-    phase: &mut Phase,
-    threshold: &mut Option<i32>,
+    conn: &mut ConnState,
 ) -> bool {
     if frame.packet_id == LoginStart::ID {
         let Ok(start) = LoginStart::decode(&frame.payload) else {
             return false;
         };
+        conn.player_uuid = start.uuid;
+        conn.username = start.name.clone();
         // Negative configured threshold disables compression: no
         // SetCompression packet and plain framing throughout.
         if settings.compression_threshold >= 0 {
-            if !send_packet(
-                stream,
-                &SetCompression {
-                    threshold: settings.compression_threshold,
-                },
-                None,
-            ) {
+            if !conn.writer.send(&SetCompression {
+                threshold: settings.compression_threshold,
+            }) {
                 return false;
             }
-            *threshold = Some(settings.compression_threshold);
+            conn.threshold = Some(settings.compression_threshold);
+            conn.writer.threshold = conn.threshold;
         }
-        send_packet(
-            stream,
-            &LoginSuccess {
-                uuid: start.uuid,
-                username: start.name,
-            },
-            *threshold,
-        )
+        conn.writer.send(&LoginSuccess {
+            uuid: start.uuid,
+            username: start.name,
+        })
     } else if frame.packet_id == LoginAcknowledged::ID {
         if LoginAcknowledged::decode(&frame.payload).is_err() {
             return false;
         }
-        *phase = Phase::AwaitKnownPacks;
-        send_packet(
-            stream,
-            &SelectKnownPacksS2C {
-                packs: known_packs(),
-            },
-            *threshold,
-        )
+        conn.phase = Phase::AwaitKnownPacks;
+        conn.writer.send(&SelectKnownPacksS2C {
+            packs: known_packs(),
+        })
     } else {
         false
     }
@@ -1513,11 +1932,7 @@ fn command_reply(command: &str, settings: &SessionSettings) -> String {
     }
 }
 
-fn open_chest_window(
-    stream: &mut TcpStream,
-    state: &Arc<Mutex<VanillaState>>,
-    conn: &mut ConnState,
-) -> bool {
+fn open_chest_window(state: &Arc<Mutex<VanillaState>>, conn: &mut ConnState) -> bool {
     let window_id = conn.alloc_window_id();
     let mut window = ContainerWindow::new(window_id, "MC Hyper Chest");
     if window.seed_slot(0, 1, 16).is_err() || window.seed_slot(1, 2, 8).is_err() {
@@ -1530,22 +1945,76 @@ fn open_chest_window(
         guard.containers_opened += 1;
         guard.last_container_total_items = Some(total);
     }
-    if !send_packet(stream, &open_pkt, conn.threshold) {
+    if !conn.writer.send(&open_pkt) {
         return false;
     }
-    slot_pkts
-        .iter()
-        .all(|pkt| send_packet(stream, pkt, conn.threshold))
+    slot_pkts.iter().all(|pkt| conn.writer.send(pkt))
+}
+
+fn update_pose_and_broadcast(
+    state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+    conn: &ConnState,
+    new_pos: Option<[f64; 3]>,
+    new_rot: Option<[f32; 2]>,
+    on_ground: bool,
+) -> bool {
+    let Some(entity_id) = conn.entity_id else {
+        return true;
+    };
+    let (pos, rot, others) = {
+        let Ok(mut guard) = state.lock() else {
+            return false;
+        };
+        let Some(peer) = guard.peers.get_mut(&entity_id) else {
+            return true;
+        };
+        if let Some(p) = new_pos {
+            peer.pos = p;
+        }
+        if let Some(r) = new_rot {
+            peer.rotation = r;
+        }
+        peer.on_ground = on_ground;
+        let pos = peer.pos;
+        let rot = peer.rotation;
+        let others: Vec<PeerWriter> = if settings.multiplayer_visibility {
+            guard
+                .peers
+                .values()
+                .filter(|other| other.entity_id != entity_id)
+                .map(|other| other.writer.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (pos, rot, others)
+    };
+    if settings.multiplayer_visibility && !others.is_empty() {
+        let teleport = TeleportEntityS2C {
+            entity_id,
+            x: pos[0],
+            y: pos[1],
+            z: pos[2],
+            yaw: quantize_angle(rot[0]),
+            pitch: quantize_angle(rot[1]),
+            on_ground,
+        };
+        for writer in &others {
+            if !writer.send(&teleport) {
+                eprintln!("multiplayer teleport broadcast to peer failed");
+            }
+        }
+    }
+    true
 }
 
 fn handle_play_frame(
-    stream: &mut TcpStream,
     state: &Arc<Mutex<VanillaState>>,
     settings: &SessionSettings,
     frame: &RawFrame,
     conn: &mut ConnState,
 ) -> bool {
-    let threshold = conn.threshold;
     match frame.packet_id {
         x if x == ConfirmTeleportationC2S::ID => {
             if ConfirmTeleportationC2S::decode(&frame.payload).is_err() {
@@ -1574,6 +2043,82 @@ fn handle_play_frame(
             }
             true
         }
+        x if x == SetPlayerPositionC2S::ID => {
+            let Ok(pkt) = SetPlayerPositionC2S::decode(&frame.payload) else {
+                return false;
+            };
+            update_pose_and_broadcast(
+                state,
+                settings,
+                conn,
+                Some([pkt.x, pkt.y, pkt.z]),
+                None,
+                pkt.on_ground,
+            )
+        }
+        x if x == SetPlayerPositionAndRotationC2S::ID => {
+            let Ok(pkt) = SetPlayerPositionAndRotationC2S::decode(&frame.payload) else {
+                return false;
+            };
+            update_pose_and_broadcast(
+                state,
+                settings,
+                conn,
+                Some([pkt.x, pkt.y, pkt.z]),
+                Some([pkt.yaw, pkt.pitch]),
+                pkt.on_ground,
+            )
+        }
+        x if x == SetPlayerRotationC2S::ID => {
+            let Ok(pkt) = SetPlayerRotationC2S::decode(&frame.payload) else {
+                return false;
+            };
+            update_pose_and_broadcast(
+                state,
+                settings,
+                conn,
+                None,
+                Some([pkt.yaw, pkt.pitch]),
+                pkt.on_ground,
+            )
+        }
+        x if x == SetHeldItemC2S::ID => {
+            let Ok(pkt) = SetHeldItemC2S::decode(&frame.payload) else {
+                return false;
+            };
+            if let Some(entity_id) = conn.entity_id
+                && let Ok(mut guard) = state.lock()
+                && let Some(peer) = guard.peers.get_mut(&entity_id)
+            {
+                peer.selected_item_slot = i32::from(pkt.slot);
+            }
+            true
+        }
+        x if x == ChatMessageC2S::ID => {
+            let Ok(chat) = ChatMessageC2S::decode(&frame.payload) else {
+                return false;
+            };
+            let msg = SystemChatMessageS2C::from_plain_text(
+                &format!("<{}> {}", conn.username, chat.message),
+                false,
+            );
+            if settings.multiplayer_visibility {
+                let writers: Vec<PeerWriter> = {
+                    let Ok(guard) = state.lock() else {
+                        return false;
+                    };
+                    guard.peers.values().map(|p| p.writer.clone()).collect()
+                };
+                for writer in &writers {
+                    if !writer.send(&msg) {
+                        eprintln!("multiplayer chat broadcast to peer failed");
+                    }
+                }
+                true
+            } else {
+                conn.writer.send(&msg)
+            }
+        }
         x if x == PlayerActionC2S::ID => {
             let Ok(action) = PlayerActionC2S::decode(&frame.payload) else {
                 return false;
@@ -1591,31 +2136,19 @@ fn handle_play_frame(
                         ),
                     );
                 }
-                if !send_packet(
-                    stream,
+                conn.writer.send_pair(
                     &AcknowledgeBlockChangeS2C {
                         sequence: action.sequence,
                     },
-                    threshold,
-                ) {
-                    return false;
-                }
-                send_packet(
-                    stream,
                     &BlockUpdate {
                         pos: action.location,
                         block_state_id: BREAK_BLOCK_STATE,
                     },
-                    threshold,
                 )
             } else {
-                send_packet(
-                    stream,
-                    &AcknowledgeBlockChangeS2C {
-                        sequence: action.sequence,
-                    },
-                    threshold,
-                )
+                conn.writer.send(&AcknowledgeBlockChangeS2C {
+                    sequence: action.sequence,
+                })
             }
         }
         x if x == UseItemOnC2S::ID => {
@@ -1627,13 +2160,9 @@ fn handle_play_frame(
                 .ok()
                 .and_then(|guard| guard.blocks.get(&place.location).copied());
             if existing == Some(CHEST_BLOCK_STATE) {
-                return send_packet(
-                    stream,
-                    &AcknowledgeBlockChangeS2C {
-                        sequence: place.sequence,
-                    },
-                    threshold,
-                ) && open_chest_window(stream, state, conn);
+                return conn.writer.send(&AcknowledgeBlockChangeS2C {
+                    sequence: place.sequence,
+                }) && open_chest_window(state, conn);
             }
             // Block place at the clicked location (stone, state 1).
             apply_block_change(state, place.location, PLACE_BLOCK_STATE);
@@ -1646,19 +2175,14 @@ fn handle_play_frame(
                     ),
                 );
             }
-            send_packet(
-                stream,
+            conn.writer.send_pair(
                 &AcknowledgeBlockChangeS2C {
                     sequence: place.sequence,
                 },
-                threshold,
-            ) && send_packet(
-                stream,
                 &BlockUpdate {
                     pos: place.location,
                     block_state_id: PLACE_BLOCK_STATE,
                 },
-                threshold,
             )
         }
         x if x == ChatCommandC2S::ID => {
@@ -1676,7 +2200,7 @@ fn handle_play_frame(
                 .trim_start_matches('/')
                 .to_ascii_lowercase();
             if token == "chest" {
-                return open_chest_window(stream, state, conn);
+                return open_chest_window(state, conn);
             }
             if token == "save-all" {
                 let text = if settings.save_world {
@@ -1685,14 +2209,29 @@ fn handle_play_frame(
                         &settings.region_dir,
                         &settings.flush_lock,
                     ) {
-                        Ok(receipt) => format!(
-                            "[MC Hyper] /save-all: saved chunks={} blocks={} (regions={}, preserved={}, elapsed_ms={})",
-                            receipt.chunks_modified,
-                            receipt.blocks_mutated,
-                            receipt.region_files_written,
-                            receipt.chunks_preserved_untouched,
-                            receipt.elapsed_ms,
-                        ),
+                        Ok(receipt) => {
+                            let player_result = if settings.own_world {
+                                Ok(0)
+                            } else {
+                                flush_all_playerdata(
+                                    state,
+                                    &settings.world_dir,
+                                    &settings.flush_lock,
+                                )
+                            };
+                            match player_result {
+                                Ok(players_saved) => format!(
+                                    "[MC Hyper] /save-all: saved chunks={} blocks={} (regions={}, preserved={}, players={}, elapsed_ms={})",
+                                    receipt.chunks_modified,
+                                    receipt.blocks_mutated,
+                                    receipt.region_files_written,
+                                    receipt.chunks_preserved_untouched,
+                                    players_saved,
+                                    receipt.elapsed_ms,
+                                ),
+                                Err(err) => format!("[MC Hyper] /save-all playerdata failed: {err}"),
+                            }
+                        }
                         Err(err) => format!("[MC Hyper] /save-all failed: {err}"),
                     }
                 } else {
@@ -1700,13 +2239,13 @@ fn handle_play_frame(
                         .to_owned()
                 };
                 let reply = SystemChatMessageS2C::from_plain_text(&text, false);
-                return send_packet(stream, &reply, threshold);
+                return conn.writer.send(&reply);
             }
             let reply = SystemChatMessageS2C::from_plain_text(
                 &command_reply(&command.command, settings),
                 false,
             );
-            send_packet(stream, &reply, threshold)
+            conn.writer.send(&reply)
         }
         x if x == ClickContainerC2S::ID => {
             let Ok(click) = ClickContainerC2S::decode(&frame.payload) else {
@@ -1723,9 +2262,7 @@ fn handle_play_frame(
                 guard.container_clicks += 1;
                 guard.last_container_total_items = Some(total);
             }
-            updates
-                .iter()
-                .all(|pkt| send_packet(stream, pkt, threshold))
+            updates.iter().all(|pkt| conn.writer.send(pkt))
         }
         x if x == CloseContainerC2S::ID => {
             let Ok(close) = CloseContainerC2S::decode(&frame.payload) else {
