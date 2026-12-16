@@ -14,6 +14,7 @@ pub mod map_jsonl;
 pub mod mixin;
 pub mod optimize;
 pub mod pack_import;
+pub mod plugin_bridge;
 
 use mchyper_core::ShapeHash;
 pub use mchyper_ir::IrType;
