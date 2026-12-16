@@ -507,6 +507,10 @@ fn cached_dot_o_executes_500_tick_pipe_without_cranelift() {
         "strict W^X: loaded code is READ_EXECUTE"
     );
     assert!(loaded.code_bytes() > 0);
+    // Linux ELF emits 32-bit PC/PLT-relative external calls routed through adjacent
+    // x86-64 trampolines; Windows COFF emits direct 64-bit ADDR64 immediates when
+    // non-PIC, so trampolines are required on ELF and optional on COFF.
+    #[cfg(not(target_os = "windows"))]
     assert!(loaded.trampolines_built() >= 8);
 
     // Step 3: execute 500 native ticks directly from loaded `.o`.
