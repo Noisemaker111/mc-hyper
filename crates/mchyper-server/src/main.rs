@@ -11,9 +11,11 @@ use mchyper_server::chaos_bench::{
     ChaosConfig, format_showcase, run_chaos_comparison, run_scaling_sweep,
 };
 use mchyper_server::mod_runtime::ModRuntime;
-use mchyper_server::pack_runner::{format_dropin_report, inspect_pack_dir, start_dropin_server};
+use mchyper_server::pack_runner::{
+    format_dropin_report, inspect_pack_dir, start_dropin_server, start_dropin_vanilla_server,
+};
 use mchyper_server::server::{HyperServer, ServerConfig, serve};
-use mchyper_server::vanilla_session::VanillaSessionServer;
+use mchyper_server::vanilla_session::{VanillaSessionConfig, VanillaSessionServer};
 use mchyper_server::world_store::WorldStore;
 
 const USAGE: &str = "Usage: mchyper-server [--version] [--help]";
@@ -166,7 +168,14 @@ fn run_serve(args: &[String]) -> ExitCode {
 /// `--serve --vanilla`: exact Vanilla 1.21.1 session server (status
 /// ping + login/config/play) on the requested bind/world.
 fn run_serve_vanilla(config: &ServerConfig, max_ticks: Option<u64>) -> ExitCode {
-    match VanillaSessionServer::start_on(&config.bind_addr, config.world_dir.as_deref()) {
+    let session_config = VanillaSessionConfig {
+        bind_addr: config.bind_addr.clone(),
+        motd: config.motd.clone(),
+        max_players: config.max_players,
+        world_dir: config.world_dir.clone(),
+        ..VanillaSessionConfig::default()
+    };
+    match VanillaSessionServer::start_with_config(session_config) {
         Ok(server) => {
             println!(
                 "mchyper-server listening on {} (pure Rust, zero JVM, vanilla 1.21.1) chunks={}",
@@ -235,6 +244,39 @@ fn run_doctor(args: &[String]) -> ExitCode {
     }
 }
 
+/// `--serve --pack <pack-dir> --vanilla`: unified drop-in runtime —
+/// exact Vanilla 1.21.1 session inherited from `server.properties`,
+/// coexistence banner at startup, AOT-cache readiness recorded in
+/// `.runs/aot-cache`, and the pack folder never written.
+fn run_serve_pack_vanilla(
+    pack_dir: &std::path::Path,
+    bind_override: Option<&str>,
+    max_ticks: Option<u64>,
+) -> ExitCode {
+    match start_dropin_vanilla_server(pack_dir, bind_override) {
+        Ok(session) => {
+            println!("{}", format_dropin_report(session.report()));
+            println!("{}", session.banner());
+            let mut ticks: u64 = 0;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                ticks += 1;
+                if let Some(limit) = max_ticks
+                    && ticks >= limit
+                {
+                    break;
+                }
+            }
+            session.shutdown();
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("mchyper-server failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// `--serve --pack <pack-dir> [--bind <addr>] [--vanilla]`: live
 /// drop-in server on an existing folder. Unlike plain `--serve`, pack
 /// mode never saves the world back into the existing folder.
@@ -244,6 +286,12 @@ fn run_serve_pack(
     vanilla: bool,
     max_ticks: Option<u64>,
 ) -> ExitCode {
+    // Unified drop-in vanilla runtime: exact VanillaSessionServer
+    // configured from the pack's server.properties, coexistence
+    // banner at startup, pack folder strictly read-only.
+    if vanilla {
+        return run_serve_pack_vanilla(pack_dir, bind_override, max_ticks);
+    }
     match start_dropin_server(pack_dir, bind_override, vanilla) {
         Ok((report, server)) => {
             println!("{}", format_dropin_report(&report));
@@ -390,7 +438,10 @@ fn run_bench_mod(args: &[String]) -> ExitCode {
     let java_src = match std::fs::read_to_string(&file) {
         Ok(src) => src,
         Err(error) => {
-            eprintln!("mchyper-server failed: cannot read {}: {error}", file.display());
+            eprintln!(
+                "mchyper-server failed: cannot read {}: {error}",
+                file.display()
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -522,9 +573,7 @@ fn run_bench_4base(args: &[String]) -> ExitCode {
     } else {
         eprintln!(
             "4-base chaos parity MISMATCH: initial={} unopt_final={} mchyper_final={}",
-            comparison.initial_items,
-            comparison.unopt_final_items,
-            comparison.mchyper_final_items
+            comparison.initial_items, comparison.unopt_final_items, comparison.mchyper_final_items
         );
         ExitCode::FAILURE
     }

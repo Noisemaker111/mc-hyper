@@ -17,12 +17,17 @@
 //! not save back into the existing folder.
 
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
+use mchyper_aot::object_aot::AotDiskCache;
+use mchyper_mmt::coexist::{ALL_FAMILIES, CoexistenceAction, CoexistencePlan, analyze_coexistence};
 use mchyper_mmt::loader::{ModLoader, detect_mod_descriptor};
+use mchyper_mmt::pack_import::{ServerPackProfile, inspect_existing_server};
 
 use crate::server::{HyperServer, ServerConfig, StreamConfig};
+use crate::vanilla_session::{VanillaSessionConfig, VanillaSessionServer};
 use crate::world_store::WorldStore;
 
 /// Seed used when a fresh drop-in world needs its spawn neighborhood.
@@ -207,6 +212,14 @@ pub struct DropInReport {
     pub mixin_configs_found: usize,
     /// Non-empty lines counted in the optional Server Map `.jsonl`.
     pub server_map_rows: usize,
+    /// Structural profile from `mchyper_mmt::pack_import` (jar/mod
+    /// descriptors, mixin configs, plugin entries) — same read-only
+    /// scan, richer per-jar detail.
+    pub profile: ServerPackProfile,
+    /// Structural coexistence plan from `mchyper_mmt::coexist`:
+    /// verdict, active/yielded fix families, mixin overlaps, plugin
+    /// bridges, and coremod count derived from the profile.
+    pub coexistence: CoexistencePlan,
     /// Wall-clock milliseconds the inspection took.
     pub elapsed_ms: u64,
 }
@@ -223,7 +236,9 @@ fn collect_files_with_suffix(dir: &Path, suffix: &str, out: &mut Vec<PathBuf>) {
         if path.is_dir() {
             collect_files_with_suffix(&path, suffix, out);
         } else if path.file_name().is_some_and(|name| {
-            name.to_string_lossy().to_ascii_lowercase().ends_with(suffix)
+            name.to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(suffix)
         }) {
             out.push(path);
         }
@@ -364,7 +379,10 @@ struct JarScan {
 
 fn scan_mod_jar(path: &Path) -> JarScan {
     let names = zip_entry_names(path);
-    let mixins = names.iter().filter(|name| is_mixin_config_entry(name)).count();
+    let mixins = names
+        .iter()
+        .filter(|name| is_mixin_config_entry(name))
+        .count();
     let descriptors: Vec<(&str, &str)> = names
         .iter()
         .filter(|name| is_descriptor_entry(name))
@@ -385,7 +403,10 @@ fn scan_plugin_jar(path: &Path) -> JarScan {
     let names = zip_entry_names(path);
     JarScan {
         loader: None,
-        mixins: names.iter().filter(|name| is_mixin_config_entry(name)).count(),
+        mixins: names
+            .iter()
+            .filter(|name| is_mixin_config_entry(name))
+            .count(),
         plugin_descriptor: names.iter().any(|name| {
             matches!(
                 name.rsplit('/').next(),
@@ -402,7 +423,10 @@ fn scan_jars_parallel(paths: &[PathBuf], scan: fn(&Path) -> JarScan) -> Vec<JarS
     let mut out = Vec::with_capacity(paths.len());
     for batch in paths.chunks(batch_size) {
         let results: Vec<JarScan> = std::thread::scope(|scope| {
-            let handles: Vec<_> = batch.iter().map(|path| scope.spawn(|| scan(path))).collect();
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|path| scope.spawn(|| scan(path)))
+                .collect();
             handles
                 .into_iter()
                 .map(|handle| handle.join().unwrap_or_default())
@@ -466,9 +490,8 @@ fn count_map_rows(map_path: &Path) -> Result<usize, String> {
         .map_err(|error| format!("cannot open server map {}: {error}", map_path.display()))?;
     let mut rows = 0usize;
     for line in BufReader::new(file).lines() {
-        let line = line.map_err(|error| {
-            format!("cannot read server map {}: {error}", map_path.display())
-        })?;
+        let line = line
+            .map_err(|error| format!("cannot read server map {}: {error}", map_path.display()))?;
         if !line.trim().is_empty() {
             rows += 1;
         }
@@ -541,6 +564,12 @@ pub fn inspect_pack_dir(dir: &Path, map_path: Option<&Path>) -> Result<DropInRep
         None => 0,
     };
 
+    // Real structural profile + coexistence plan (strictly read-only;
+    // per-jar bodies beyond wanted descriptor/mixin entries are never
+    // retained). Zero mod/game names are inspected.
+    let profile = inspect_existing_server(dir).map_err(|error| error.to_string())?;
+    let coexistence = analyze_coexistence(&profile);
+
     Ok(DropInReport {
         pack_dir: dir.to_path_buf(),
         properties,
@@ -556,8 +585,61 @@ pub fn inspect_pack_dir(dir: &Path, map_path: Option<&Path>) -> Result<DropInRep
         loader_summary: counts.summary(),
         mixin_configs_found: counts.mixin_configs,
         server_map_rows,
+        profile,
+        coexistence,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+/// Compact coexistence summary shared by the doctor report and the
+/// startup banner: verdict, active/yielded family counts, each
+/// yielded family with its owning subsystem/mod, mixin overlaps,
+/// plugin bridges, and coremod count.
+fn coexistence_summary(plan: &CoexistencePlan) -> String {
+    let mut yielded_detail = String::new();
+    if !plan.yielded.is_empty() {
+        let parts: Vec<String> = plan
+            .yielded
+            .iter()
+            .map(|action| match action {
+                CoexistenceAction::YieldToExisting {
+                    family,
+                    owner_mod,
+                    subsystem,
+                    ..
+                } => format!("{family:?}<-{owner_mod}({})", subsystem.label()),
+                CoexistenceAction::KeepActive(family) => format!("{family:?} active"),
+            })
+            .collect();
+        yielded_detail = format!("\n          yielded_detail: {}", parts.join("; "));
+    }
+    format!(
+        "coexistence: verdict={} active_families={}/{} yielded={} mixin_overlaps={} plugin_bridges={} coremods={}{yielded_detail}",
+        plan.verdict.label(),
+        plan.active_families.len(),
+        ALL_FAMILIES.len(),
+        plan.yielded.len(),
+        plan.mixin_target_overlaps.len(),
+        plan.plugin_bridges_needed,
+        plan.coremod_count,
+    )
+}
+
+/// Startup banner for the unified drop-in runtime: the structural
+/// coexistence plan plus readiness for the in-memory world overlay.
+#[must_use]
+pub fn format_coexistence_banner(report: &DropInReport) -> String {
+    format!(
+        "drop-in coexistence: verdict={} active_families={}/{} yielded={} mixin_overlaps={} plugin_bridges={} coremods={}\n\
+         readiness: ready (read-only pack; yielded families stay with their owning mods)",
+        report.coexistence.verdict.label(),
+        report.coexistence.active_families.len(),
+        ALL_FAMILIES.len(),
+        report.coexistence.yielded.len(),
+        report.coexistence.mixin_target_overlaps.len(),
+        report.coexistence.plugin_bridges_needed,
+        report.coexistence.coremod_count,
+    )
 }
 
 /// Formats a report as a compact `<=1.5 KB` doctor summary.
@@ -565,9 +647,11 @@ pub fn inspect_pack_dir(dir: &Path, map_path: Option<&Path>) -> Result<DropInRep
 pub fn format_dropin_report(report: &DropInReport) -> String {
     let props = &report.properties;
     let motd_display: String = props.motd.chars().take(64).collect();
+    let coexistence_line = coexistence_summary(&report.coexistence);
     let mut out = format!(
         "drop-in pack: {}\n\
          properties: port={} motd=\"{}\" max_players={} view_distance={} compression={} level=\"{}\" online_mode={}\n\
+         {coexistence_line}\n\
          world: {} exists={} dims=[{}]\n\
          mods: jars={} java={} plugins={} mixins={} loader=\"{}\"\n\
          config={} kubejs={} datapacks={}\n\
@@ -664,4 +748,192 @@ pub fn start_dropin_server(
         HyperServer::start(config).map_err(|error| error.to_string())?
     };
     Ok((report, server))
+}
+
+/// Lexically absolutizes `path` (against the cwd when relative) and
+/// resolves `.`/`..` components without touching the filesystem.
+fn absolutize_lexical(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Whether `child` lies inside `parent` (lexical, absolute paths).
+fn path_is_inside(child: &Path, parent: &Path) -> bool {
+    let child = absolutize_lexical(child);
+    let parent = absolutize_lexical(parent);
+    child != parent && child.starts_with(&parent)
+}
+
+/// Small stable FNV-1a hash used only for cache marker file names.
+fn fnv1a_hex(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Records AOT disk-cache readiness for this pack in an *external*
+/// cache directory (never inside the pack folder): creates the
+/// directory, resolves the [`AotDiskCache`] path layout, and writes a
+/// small readiness marker naming the coexistence verdict. Native
+/// objects are content-addressed by artifact/Map SHA-256 at compile
+/// time; the marker only records that the cache is usable.
+fn record_aot_cache_readiness(
+    pack_dir: &Path,
+    report: &DropInReport,
+    cache_dir: &Path,
+) -> Result<PathBuf, String> {
+    if path_is_inside(cache_dir, pack_dir) {
+        return Err(format!(
+            "aot cache dir must be outside the pack folder: {}",
+            cache_dir.display()
+        ));
+    }
+    std::fs::create_dir_all(cache_dir).map_err(|error| {
+        format!(
+            "cannot create aot cache dir {}: {error}",
+            cache_dir.display()
+        )
+    })?;
+    let zero = [0u8; 32];
+    let _cache_layout = AotDiskCache::cache_path(cache_dir, &zero, &zero);
+    let marker = cache_dir.join(format!(
+        "pack-{}.ready",
+        fnv1a_hex(&pack_dir.to_string_lossy())
+    ));
+    let body = format!(
+        "aot_cache=ready\npack={}\nverdict={}\nactive_families={}/{}\nyielded={}\n",
+        pack_dir.display(),
+        report.coexistence.verdict.label(),
+        report.coexistence.active_families.len(),
+        ALL_FAMILIES.len(),
+        report.coexistence.yielded.len(),
+    );
+    std::fs::write(&marker, body).map_err(|error| {
+        format!(
+            "cannot write aot cache marker {}: {error}",
+            marker.display()
+        )
+    })?;
+    Ok(marker)
+}
+
+/// A live exact-Vanilla 1.21.1 session booted drop-in on an existing
+/// pack folder: read-only against the pack, configured from its
+/// `server.properties`, with the structural coexistence plan and an
+/// external AOT-cache readiness record attached.
+pub struct DropInVanillaSession {
+    report: DropInReport,
+    server: VanillaSessionServer,
+    aot_cache_dir: PathBuf,
+    aot_cache_marker: PathBuf,
+}
+
+impl DropInVanillaSession {
+    /// The read-only inspection report (properties + coexistence).
+    pub fn report(&self) -> &DropInReport {
+        &self.report
+    }
+
+    /// The underlying exact-Vanilla session server.
+    pub fn server(&self) -> &VanillaSessionServer {
+        &self.server
+    }
+
+    /// The bound listen address.
+    pub fn addr(&self) -> SocketAddr {
+        self.server.addr()
+    }
+
+    /// External directory holding the AOT disk-cache readiness record.
+    pub fn aot_cache_dir(&self) -> &Path {
+        &self.aot_cache_dir
+    }
+
+    /// Readiness marker written into [`Self::aot_cache_dir`].
+    pub fn aot_cache_marker(&self) -> &Path {
+        &self.aot_cache_marker
+    }
+
+    /// Startup banner: coexistence plan plus listen readiness.
+    #[must_use]
+    pub fn banner(&self) -> String {
+        format!(
+            "{}\nmchyper-server listening on {} (pure Rust, zero JVM, drop-in pack, vanilla session) aot_cache={}",
+            format_coexistence_banner(&self.report),
+            self.server.addr(),
+            self.aot_cache_dir.display(),
+        )
+    }
+
+    /// Stops the session server and joins its accept thread.
+    pub fn shutdown(self) {
+        self.server.shutdown();
+    }
+}
+
+/// Boots the unified drop-in vanilla runtime on an existing pack
+/// folder (`--serve --pack <dir> --vanilla`): MOTD, max-players,
+/// compression threshold, and level name are inherited from
+/// `server.properties`, the coexistence plan is computed during
+/// inspection, and AOT-cache readiness is recorded in `.runs/aot-cache`
+/// relative to the current directory — never inside the pack. The
+/// pack folder is never written: a chunk-less pack world streams from
+/// a procedural temp world.
+pub fn start_dropin_vanilla_server(
+    dir: &Path,
+    bind_override: Option<&str>,
+) -> Result<DropInVanillaSession, String> {
+    start_dropin_vanilla_server_with_cache(dir, bind_override, None)
+}
+
+/// [`start_dropin_vanilla_server`] with an explicit external AOT
+/// cache directory (must lie outside the pack folder).
+pub fn start_dropin_vanilla_server_with_cache(
+    dir: &Path,
+    bind_override: Option<&str>,
+    aot_cache_dir: Option<&Path>,
+) -> Result<DropInVanillaSession, String> {
+    let cache_dir =
+        aot_cache_dir.map_or_else(|| PathBuf::from(".runs/aot-cache"), Path::to_path_buf);
+    let report = inspect_pack_dir(dir, None)?;
+    let properties = report.properties.clone();
+    let marker = record_aot_cache_readiness(dir, &report, &cache_dir)?;
+    let config = VanillaSessionConfig {
+        bind_addr: bind_override.map_or_else(
+            || format!("0.0.0.0:{}", properties.server_port),
+            str::to_string,
+        ),
+        motd: properties.motd.clone(),
+        max_players: properties.max_players,
+        compression_threshold: properties.network_compression_threshold,
+        world_dir: Some(report.world_dir.clone()),
+        read_only_pack: true,
+    };
+    let server =
+        VanillaSessionServer::start_with_config(config).map_err(|error| error.to_string())?;
+    Ok(DropInVanillaSession {
+        report,
+        server,
+        aot_cache_dir: cache_dir,
+        aot_cache_marker: marker,
+    })
 }

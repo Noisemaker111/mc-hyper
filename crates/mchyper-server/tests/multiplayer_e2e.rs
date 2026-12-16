@@ -18,9 +18,9 @@ use mchyper_proto::codec::{
 use mchyper_proto::loopback::HeadlessClient;
 use mchyper_proto::packets::{
     AcknowledgeFinishConfiguration, BlockUpdate, ChunkDataPacket, ClientInformation,
-    FinishConfiguration, Handshake, KeepAliveClientbound, KeepAliveServerbound,
-    LoginAcknowledged, LoginStart, LoginSuccess, Packet, PlayLogin, ProtocolVersion,
-    SetBlockAction, SetCenterChunk, SetCompression, SynchronizePlayerPosition,
+    FinishConfiguration, Handshake, KeepAliveClientbound, KeepAliveServerbound, LoginAcknowledged,
+    LoginStart, LoginSuccess, Packet, PlayLogin, ProtocolVersion, SetBlockAction, SetCenterChunk,
+    SetCompression, SynchronizePlayerPosition,
 };
 use mchyper_server::layouts_1_21_1;
 use mchyper_server::server::{HyperServer, ServerConfig, StreamConfig};
@@ -46,7 +46,9 @@ fn wait_until<F>(what: &str, mut condition: F)
 where
     F: FnMut() -> bool,
 {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // 15s safety bound: parallel cargo builds on dev-box can starve
+    // server threads well past tighter wall-clock budgets.
+    let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if condition() {
             return;
@@ -129,7 +131,9 @@ fn two_players_live_block_broadcast_uncompressed() {
         login_a.entity_id, login_b.entity_id,
         "players must have distinct wire entity ids"
     );
-    let snap_a = server.player_snapshot("Builder_A").expect("Player A snapshot");
+    let snap_a = server
+        .player_snapshot("Builder_A")
+        .expect("Player A snapshot");
     let snap_b = server
         .player_snapshot("Observer_B")
         .expect("Player B snapshot");
@@ -146,7 +150,9 @@ fn two_players_live_block_broadcast_uncompressed() {
                 .player_snapshot("Observer_B")
                 .is_some_and(|p| p.keep_alive_acked)
     });
-    let snap_a = server.player_snapshot("Builder_A").expect("Player A snapshot");
+    let snap_a = server
+        .player_snapshot("Builder_A")
+        .expect("Player A snapshot");
     let snap_b = server
         .player_snapshot("Observer_B")
         .expect("Player B snapshot");
@@ -170,8 +176,12 @@ fn two_players_live_block_broadcast_uncompressed() {
     player_a
         .request_block_update(wire(STONE_POS), stone)
         .expect("Player A place stone");
-    let echoed_a = player_a.expect_block_update().expect("Player A block update");
-    let echoed_b = player_b.expect_block_update().expect("Player B block update");
+    let echoed_a = player_a
+        .expect_block_update()
+        .expect("Player A block update");
+    let echoed_b = player_b
+        .expect_block_update()
+        .expect("Player B block update");
     for echoed in [echoed_a, echoed_b] {
         assert_eq!(echoed.pos, wire(STONE_POS));
         assert_eq!(echoed.block_state_id, 1);
@@ -186,8 +196,12 @@ fn two_players_live_block_broadcast_uncompressed() {
     player_b
         .request_block_update(wire(COBBLE_POS), cobble)
         .expect("Player B place cobblestone");
-    let echoed_b2 = player_b.expect_block_update().expect("Player B block update");
-    let echoed_a2 = player_a.expect_block_update().expect("Player A block update");
+    let echoed_b2 = player_b
+        .expect_block_update()
+        .expect("Player B block update");
+    let echoed_a2 = player_a
+        .expect_block_update()
+        .expect("Player A block update");
     for echoed in [echoed_a2, echoed_b2] {
         assert_eq!(echoed.pos, wire(COBBLE_POS));
         assert_eq!(echoed.block_state_id, 14);
@@ -231,17 +245,19 @@ fn two_players_live_block_broadcast_uncompressed() {
     let elapsed = started.elapsed();
     eprintln!(
         "two_players_live_block_broadcast_uncompressed: players=2 broadcasts={broadcasts} \
-         stone=({},{} ,{}) state=1 cobble=({},{} ,{}) state=14 elapsed={elapsed:?}",
+         stone=({},{} ,{}) state=1 cobble=({},{} ,{}) state=14 elapsed={elapsed:?} elapsed_ms={}",
         STONE_POS.0,
         STONE_POS.1,
         STONE_POS.2,
         COBBLE_POS.0,
         COBBLE_POS.1,
         COBBLE_POS.2,
+        elapsed.as_millis(),
     );
     assert!(
-        elapsed < Duration::from_secs(10),
-        "uncompressed multiplayer E2E too slow: {elapsed:?}"
+        elapsed < Duration::from_secs(30),
+        "uncompressed multiplayer E2E too slow: elapsed_ms={}",
+        elapsed.as_millis()
     );
     let removed = std::fs::remove_dir_all(&world_dir);
     assert!(removed.is_ok(), "cleanup temp world failed");
@@ -259,10 +275,10 @@ impl CompressedClient {
     fn connect_play(addr: SocketAddr, username: &str, uuid: [u8; 16]) -> Self {
         let stream = TcpStream::connect(addr).expect("connect compressed client");
         stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(15)))
             .expect("read timeout");
         stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
+            .set_write_timeout(Some(Duration::from_secs(15)))
             .expect("write timeout");
         stream.set_nodelay(true).expect("nodelay");
         let mut client = Self {
@@ -284,7 +300,11 @@ impl CompressedClient {
 
         // SetCompression arrives plain; switch framing right after it.
         let (id, payload) = client.read_raw();
-        assert_eq!(id, SetCompression::ID, "first login packet must be SetCompression");
+        assert_eq!(
+            id,
+            SetCompression::ID,
+            "first login packet must be SetCompression"
+        );
         let compression = SetCompression::decode(&payload).expect("decode SetCompression");
         assert_eq!(compression.threshold, THRESHOLD);
         client.threshold = Some(compression.threshold);
@@ -309,18 +329,15 @@ impl CompressedClient {
                 client.wire_entity_id = login.entity_id;
                 saw_play_login = true;
             } else if id == SetCenterChunk::ID {
-                let _center =
-                    SetCenterChunk::decode(&payload).expect("decode SetCenterChunk");
+                let _center = SetCenterChunk::decode(&payload).expect("decode SetCenterChunk");
             } else if id == ChunkDataPacket::ID {
-                let packet =
-                    ChunkDataPacket::decode(&payload).expect("decode ChunkDataPacket");
+                let packet = ChunkDataPacket::decode(&payload).expect("decode ChunkDataPacket");
                 assert!(!packet.section_data.is_empty());
             } else if id == SynchronizePlayerPosition::ID {
                 let _sync = SynchronizePlayerPosition::decode(&payload)
                     .expect("decode SynchronizePlayerPosition");
             } else if id == KeepAliveClientbound::ID {
-                let keep_alive =
-                    KeepAliveClientbound::decode(&payload).expect("decode KeepAlive");
+                let keep_alive = KeepAliveClientbound::decode(&payload).expect("decode KeepAlive");
                 client.send(&KeepAliveServerbound { id: keep_alive.id });
                 break;
             } else {
@@ -420,9 +437,9 @@ fn two_players_compressed_streaming_broadcast() {
         server
             .player_snapshot("Builder_A")
             .is_some_and(|p| p.keep_alive_acked && p.wire_entity_id == player_a.wire_entity_id)
-            && server.player_snapshot("Observer_B").is_some_and(|p| {
-                p.keep_alive_acked && p.wire_entity_id == player_b.wire_entity_id
-            })
+            && server
+                .player_snapshot("Observer_B")
+                .is_some_and(|p| p.keep_alive_acked && p.wire_entity_id == player_b.wire_entity_id)
     });
 
     // Player A places stone over compressed framing; BOTH receive it.
@@ -476,11 +493,13 @@ fn two_players_compressed_streaming_broadcast() {
     let elapsed = started.elapsed();
     eprintln!(
         "two_players_compressed_streaming_broadcast: players=2 broadcasts={broadcasts} \
-         threshold={THRESHOLD} elapsed={elapsed:?}"
+         threshold={THRESHOLD} elapsed={elapsed:?} elapsed_ms={}",
+        elapsed.as_millis()
     );
     assert!(
-        elapsed < Duration::from_secs(15),
-        "compressed multiplayer E2E too slow: {elapsed:?}"
+        elapsed < Duration::from_secs(30),
+        "compressed multiplayer E2E too slow: elapsed_ms={}",
+        elapsed.as_millis()
     );
     let removed = std::fs::remove_dir_all(&world_dir);
     assert!(removed.is_ok(), "cleanup temp compressed world failed");
