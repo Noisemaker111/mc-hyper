@@ -7,6 +7,7 @@
 pub mod heap;
 pub mod host_abi;
 pub mod mc_thunks;
+pub mod opt_hooks;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
