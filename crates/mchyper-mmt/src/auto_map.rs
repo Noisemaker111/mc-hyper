@@ -20,10 +20,12 @@ use mchyper_ir::pack_cache::{
     FLAG_F5_POLL_LOOP, FLAG_F6_SECTION_SCAN, FLAG_F7_GRID_REINDEX, FLAG_F8_BELT_LOOP,
     FLAG_F9_AABB_SCAN,
 };
+use mchyper_ir::sha256::sha256;
 use mchyper_ir::{compute_ir_shape_hash, IrFunc, IrType};
 use serde::Serialize;
 
 use crate::coexist::analyze_coexistence;
+use crate::map_jsonl::ServerMapCorpus;
 use crate::optimize::structural_f1_candidate;
 use crate::pack_import::inspect_existing_server;
 use crate::{FixFamily, ServerMapRow};
@@ -112,15 +114,19 @@ const fn family_rank(family: FixFamily) -> u8 {
     }
 }
 
-/// Formats a [`ShapeHash`] as 16 lowercase hexadecimal digits.
-pub fn format_shape_hash_hex(shape: &ShapeHash) -> String {
+fn format_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(16);
-    for &b in shape.as_bytes() {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+/// Formats a [`ShapeHash`] as 16 lowercase hexadecimal digits.
+pub fn format_shape_hash_hex(shape: &ShapeHash) -> String {
+    format_hex(shape.as_bytes())
 }
 
 /// Classifies one lifted [`IrFunc`] across all 12 structural optimization
@@ -503,6 +509,169 @@ fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn validate_pack_dir(pack_dir: &Path) -> io::Result<()> {
+    if !pack_dir.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("pack_dir does not exist: {}", pack_dir.display()),
+        ));
+    }
+    if !pack_dir.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("pack_dir is not a directory: {}", pack_dir.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn discover_pack_jars(pack_dir: &Path, max_jars: usize) -> io::Result<Vec<PathBuf>> {
+    validate_pack_dir(pack_dir)?;
+    let mods_dir = if pack_dir.join("mods").is_dir() {
+        pack_dir.join("mods")
+    } else {
+        pack_dir.to_path_buf()
+    };
+    let mut jar_paths: Vec<PathBuf> = Vec::new();
+    collect_jar_paths(&mods_dir, &mut jar_paths);
+    jar_paths.sort_by(|a, b| {
+        let an = a.file_name().unwrap_or_default();
+        let bn = b.file_name().unwrap_or_default();
+        an.cmp(bn).then_with(|| a.cmp(b))
+    });
+    if max_jars > 0 && jar_paths.len() > max_jars {
+        jar_paths.truncate(max_jars);
+    }
+    Ok(jar_paths)
+}
+
+/// Computes a deterministic SHA-256 fingerprint for a pack's auto-map
+/// inputs: schema version `"v1"`, `max_jars`,
+/// `respect_trumps_suppressions`, and sorted
+/// `(jar_filename, file_len, modified_epoch_secs)` metadata. Never
+/// writes inside `pack_dir`.
+pub fn compute_pack_auto_map_fingerprint(
+    pack_dir: &Path,
+    max_jars: usize,
+    respect_trumps_suppressions: bool,
+) -> io::Result<String> {
+    let jar_paths = discover_pack_jars(pack_dir, max_jars)?;
+    let mut entries: Vec<(String, u64, u64)> = Vec::with_capacity(jar_paths.len());
+    for path in &jar_paths {
+        let jar_filename = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let meta = std::fs::metadata(path)?;
+        let file_len = meta.len();
+        let modified_epoch_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        entries.push((jar_filename, file_len, modified_epoch_secs));
+    }
+    entries.sort();
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"v1\0");
+    payload.extend_from_slice(&(max_jars as u64).to_be_bytes());
+    payload.push(u8::from(respect_trumps_suppressions));
+    payload.extend_from_slice(&(entries.len() as u64).to_be_bytes());
+    for (jar_filename, file_len, modified_epoch_secs) in entries {
+        let name_bytes = jar_filename.as_bytes();
+        payload.extend_from_slice(&(name_bytes.len() as u64).to_be_bytes());
+        payload.extend_from_slice(name_bytes);
+        payload.extend_from_slice(&file_len.to_be_bytes());
+        payload.extend_from_slice(&modified_epoch_secs.to_be_bytes());
+    }
+    Ok(format_hex(&sha256(&payload)))
+}
+
+/// Result returned by [`load_or_generate_pack_auto_map`].
+#[derive(Debug, Clone)]
+pub struct CachedAutoMapResult {
+    pub corpus: ServerMapCorpus,
+    pub jsonl_path: PathBuf,
+    pub fingerprint: String,
+    pub cache_hit: bool,
+    pub summary: Option<AutoMapSummary>,
+    pub elapsed_ms: u64,
+}
+
+/// Loads a pack's fingerprinted `auto-map-<fingerprint>.jsonl` from
+/// `cache_dir`, or generates and persists it atomically on cache miss or
+/// corrupt cache file. Rejects `cache_dir` inside `pack_dir` with
+/// [`io::ErrorKind::InvalidInput`].
+pub fn load_or_generate_pack_auto_map(
+    pack_dir: &Path,
+    cache_dir: &Path,
+    max_jars: usize,
+    respect_trumps_suppressions: bool,
+) -> io::Result<CachedAutoMapResult> {
+    let started = Instant::now();
+    if is_path_inside_dir(cache_dir, pack_dir)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to place auto-map cache inside pack_dir: {}",
+                cache_dir.display()
+            ),
+        ));
+    }
+
+    let fingerprint =
+        compute_pack_auto_map_fingerprint(pack_dir, max_jars, respect_trumps_suppressions)?;
+    let jsonl_path = cache_dir.join(format!("auto-map-{fingerprint}.jsonl"));
+    if is_path_inside_dir(&jsonl_path, pack_dir)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to write auto-map cache inside pack_dir: {}",
+                jsonl_path.display()
+            ),
+        ));
+    }
+
+    if jsonl_path.is_file()
+        && let Ok(text) = std::fs::read_to_string(&jsonl_path)
+        && let Ok(corpus) = ServerMapCorpus::from_jsonl(&text)
+    {
+        return Ok(CachedAutoMapResult {
+            corpus,
+            jsonl_path,
+            fingerprint,
+            cache_hit: true,
+            summary: None,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
+    }
+
+    let (_rows, summary) = generate_pack_auto_map(&AutoMapRequest {
+        pack_dir: pack_dir.to_path_buf(),
+        out_jsonl: Some(jsonl_path.clone()),
+        max_jars,
+        respect_trumps_suppressions,
+    })?;
+    let text = std::fs::read_to_string(&jsonl_path)?;
+    let corpus = ServerMapCorpus::from_jsonl(&text).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("parse generated auto-map jsonl {}: {e}", jsonl_path.display()),
+        )
+    })?;
+
+    Ok(CachedAutoMapResult {
+        corpus,
+        jsonl_path,
+        fingerprint,
+        cache_hit: false,
+        summary: Some(summary),
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
 /// Scans a modpack's `mods/*.jar` in parallel, filters suppressed
 /// performance-mixin classes under MC Hyper Trumps when enabled,
 /// classifies all 12 structural optimization families (`F1`–`F12`),
@@ -525,18 +694,7 @@ pub fn generate_pack_auto_map(
         ));
     }
 
-    if !req.pack_dir.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("pack_dir does not exist: {}", req.pack_dir.display()),
-        ));
-    }
-    if !req.pack_dir.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("pack_dir is not a directory: {}", req.pack_dir.display()),
-        ));
-    }
+    let jar_paths = discover_pack_jars(&req.pack_dir, req.max_jars)?;
 
     let suppressed: BTreeSet<String> = if req.respect_trumps_suppressions {
         let profile = inspect_existing_server(&req.pack_dir)
@@ -545,22 +703,6 @@ pub fn generate_pack_auto_map(
     } else {
         BTreeSet::new()
     };
-
-    let mods_dir = if req.pack_dir.join("mods").is_dir() {
-        req.pack_dir.join("mods")
-    } else {
-        req.pack_dir.clone()
-    };
-    let mut jar_paths: Vec<PathBuf> = Vec::new();
-    collect_jar_paths(&mods_dir, &mut jar_paths);
-    jar_paths.sort_by(|a, b| {
-        let an = a.file_name().unwrap_or_default();
-        let bn = b.file_name().unwrap_or_default();
-        an.cmp(bn).then_with(|| a.cmp(b))
-    });
-    if req.max_jars > 0 && jar_paths.len() > req.max_jars {
-        jar_paths.truncate(req.max_jars);
-    }
 
     let jars_scanned = jar_paths.len();
     let outcomes: Vec<JarScanOutcome> = if jar_paths.is_empty() {

@@ -1,5 +1,5 @@
 //! Real Server Map JSONL corpus loader (`map/atm10-8.7.jsonl` schema):
-//! `{"status": "...", "finder": "F1".."F4", "where": {"shapeHash": "<hex16>", ...}, ...}`.
+//! `{"status": "...", "finder": "F1".."F12", "where": {"shapeHash": "<hex16>", ...}, ...}`.
 //!
 //! Fail-closed by construction: only `"fixed"`/`"proven"` rows are
 //! enabled, and lookup additionally enforces
@@ -71,9 +71,10 @@ impl ServerMapCorpus {
         Self { rows, index }
     }
 
-    /// Parses the real `atm10-8.7.jsonl` schema. Blank lines are skipped;
-    /// `fix`/`family`/`finder` values `"F1"`..`"F4"` map to
-    /// `F1IndexedList`..`F4SlotScan`, and `enabled` is set only for
+    /// Parses the real `atm10-8.7.jsonl` / `auto_map` JSONL schema. Blank lines
+    /// are skipped; `finder`/`fix`/`family` values `"F1"`..`"F12"` (or full
+    /// enum names `"F1IndexedList"`..`"F12Scalarize"`) map to the 12
+    /// structural [`FixFamily`] variants, and `enabled` is set only for
     /// `status == "fixed" || status == "proven"`.
     pub fn from_jsonl(text: &str) -> Result<ServerMapCorpus, MapLoadError> {
         let mut rows: Vec<ServerMapRow> = Vec::new();
@@ -178,6 +179,14 @@ pub fn family_from_str(s: &str) -> FixFamily {
         "F2" | "F2Worklist" => FixFamily::F2Worklist,
         "F3" | "F3NotifyCoalesce" => FixFamily::F3NotifyCoalesce,
         "F4" | "F4SlotScan" => FixFamily::F4SlotScan,
+        "F5" | "F5SleepOnUnchanged" => FixFamily::F5SleepOnUnchanged,
+        "F6" | "F6SectionBitmask" => FixFamily::F6SectionBitmask,
+        "F7" | "F7StorageDelta" => FixFamily::F7StorageDelta,
+        "F8" | "F8SoaKinetic" => FixFamily::F8SoaKinetic,
+        "F9" | "F9SpatialGrid" => FixFamily::F9SpatialGrid,
+        "F10" | "F10PathBackoff" => FixFamily::F10PathBackoff,
+        "F11" | "F11RecipeIndex" => FixFamily::F11RecipeIndex,
+        "F12" | "F12Scalarize" => FixFamily::F12Scalarize,
         "Stock" => FixFamily::Stock,
         "Vectorized" => FixFamily::Vectorized,
         "BatchedJni" => FixFamily::BatchedJni,
@@ -220,5 +229,75 @@ mod tests {
             ServerMapCorpus::from_jsonl("{\"status\":\"fixed\",\"finder\":\"F1\"}"),
             Err(MapLoadError::InvalidShapeHash { .. })
         ));
+    }
+
+    #[test]
+    fn parses_all_twelve_families_by_code_and_enum_name() {
+        let cases = [
+            ("F1", "F1IndexedList", FixFamily::F1IndexedList),
+            ("F2", "F2Worklist", FixFamily::F2Worklist),
+            ("F3", "F3NotifyCoalesce", FixFamily::F3NotifyCoalesce),
+            ("F4", "F4SlotScan", FixFamily::F4SlotScan),
+            ("F5", "F5SleepOnUnchanged", FixFamily::F5SleepOnUnchanged),
+            ("F6", "F6SectionBitmask", FixFamily::F6SectionBitmask),
+            ("F7", "F7StorageDelta", FixFamily::F7StorageDelta),
+            ("F8", "F8SoaKinetic", FixFamily::F8SoaKinetic),
+            ("F9", "F9SpatialGrid", FixFamily::F9SpatialGrid),
+            ("F10", "F10PathBackoff", FixFamily::F10PathBackoff),
+            ("F11", "F11RecipeIndex", FixFamily::F11RecipeIndex),
+            ("F12", "F12Scalarize", FixFamily::F12Scalarize),
+        ];
+        for (code, enum_name, expected) in cases {
+            assert_eq!(family_from_str(code), expected);
+            assert_eq!(family_from_str(enum_name), expected);
+        }
+        assert_eq!(family_from_str("Stock"), FixFamily::Stock);
+        assert_eq!(family_from_str("Vectorized"), FixFamily::Vectorized);
+        assert_eq!(family_from_str("BatchedJni"), FixFamily::BatchedJni);
+        assert_eq!(family_from_str("f5"), FixFamily::Unknown);
+        assert_eq!(family_from_str("F13"), FixFamily::Unknown);
+        assert_eq!(family_from_str(""), FixFamily::Unknown);
+    }
+
+    #[test]
+    fn lookup_matches_enabled_f5_to_f12_and_rejects_found_or_zero() {
+        let f5_to_f12 = [
+            ("F5", FixFamily::F5SleepOnUnchanged, "5500000000000001", "5500000000000002"),
+            ("F6", FixFamily::F6SectionBitmask, "6600000000000001", "6600000000000002"),
+            ("F7", FixFamily::F7StorageDelta, "7700000000000001", "7700000000000002"),
+            ("F8", FixFamily::F8SoaKinetic, "8800000000000001", "8800000000000002"),
+            ("F9", FixFamily::F9SpatialGrid, "9900000000000001", "9900000000000002"),
+            ("F10", FixFamily::F10PathBackoff, "aa00000000000001", "aa00000000000002"),
+            ("F11", FixFamily::F11RecipeIndex, "bb00000000000001", "bb00000000000002"),
+            ("F12", FixFamily::F12Scalarize, "cc00000000000001", "cc00000000000002"),
+        ];
+        let mut jsonl = String::new();
+        for (i, (code, _, enabled_hex, found_hex)) in f5_to_f12.iter().enumerate() {
+            let status = if i % 2 == 0 { "proven" } else { "fixed" };
+            jsonl.push_str(&format!(
+                "{{\"status\":\"{status}\",\"finder\":\"{code}\",\"where\":{{\"shapeHash\":\"{enabled_hex}\"}}}}\n"
+            ));
+            jsonl.push_str(&format!(
+                "{{\"status\":\"found\",\"finder\":\"{code}\",\"where\":{{\"shapeHash\":\"{found_hex}\"}}}}\n"
+            ));
+        }
+        jsonl.push_str(
+            "{\"status\":\"proven\",\"finder\":\"F5\",\"where\":{\"shapeHash\":\"0000000000000000\"}}\n",
+        );
+
+        let corpus = ServerMapCorpus::from_jsonl(&jsonl).expect("valid F5..F12 jsonl");
+        let stats = corpus.stats();
+        assert_eq!(stats.count(FixFamily::Unknown), 0);
+        for &(_, family, enabled_hex, found_hex) in &f5_to_f12 {
+            let expected_enabled = if family == FixFamily::F5SleepOnUnchanged { 2 } else { 1 };
+            assert_eq!(stats.count(family), expected_enabled);
+            let enabled_shape = parse_shape_hash_hex(enabled_hex).expect("hex");
+            let row = corpus.lookup(&enabled_shape).expect("enabled row matches");
+            assert_eq!(row.family, family);
+            assert!(row.enabled);
+            let found_shape = parse_shape_hash_hex(found_hex).expect("hex");
+            assert!(corpus.lookup(&found_shape).is_none());
+        }
+        assert!(corpus.lookup(&ShapeHash::ZERO).is_none());
     }
 }
