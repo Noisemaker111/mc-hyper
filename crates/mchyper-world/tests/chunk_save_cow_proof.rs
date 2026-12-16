@@ -663,7 +663,45 @@ fn cow_flusher_negative_controls_and_single_valued_palette_behavior() {
     assert_eq!(std::fs::read(&r_path).expect("read back"), orig);
 }
 
-const ATM10_REGION_DIR: &str = "/srv/t3/.mmt/mc-hyper/worlds/pack-atm10-8.7-3c9667083d/region";
+const ATM10_WORLDS_ROOT: &str = "/srv/t3/.mmt/mc-hyper/worlds";
+const ATM10_REGION_CANDIDATES: &[&str] = &[
+    "/srv/t3/.mmt/mc-hyper/worlds/pack-atm10-8.7-3c9667083d/world/region",
+    "/srv/t3/.mmt/mc-hyper/worlds/pack-atm10-8.7-3c9667083d/region",
+];
+
+fn find_atm10_region_dir() -> Option<PathBuf> {
+    for candidate in ATM10_REGION_CANDIDATES {
+        let path = Path::new(candidate);
+        if path.is_dir() {
+            return Some(path.to_path_buf());
+        }
+    }
+    let worlds_root = Path::new(ATM10_WORLDS_ROOT);
+    let entries = std::fs::read_dir(worlds_root).ok()?;
+    let mut pack_dirs: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.starts_with("pack-atm10-8.7-"))
+        })
+        .collect();
+    pack_dirs.sort();
+    for pack_dir in pack_dirs {
+        let world_region = pack_dir.join("world").join("region");
+        if world_region.is_dir() {
+            return Some(world_region);
+        }
+        let flat_region = pack_dir.join("region");
+        if flat_region.is_dir() {
+            return Some(flat_region);
+        }
+    }
+    None
+}
 
 fn parse_region_coords(file_name: &str) -> Option<(i32, i32)> {
     let rest = file_name.strip_prefix("r.")?.strip_suffix(".mca")?;
@@ -673,13 +711,12 @@ fn parse_region_coords(file_name: &str) -> Option<(i32, i32)> {
 
 #[test]
 fn real_atm10_8_7_mca_surgical_cow_proof() {
-    let src_region_dir = Path::new(ATM10_REGION_DIR);
-    if !src_region_dir.is_dir() {
-        println!("real_atm10_cow_flush skipped=absent path={ATM10_REGION_DIR}");
+    let Some(src_region_dir) = find_atm10_region_dir() else {
+        println!("real_atm10_cow_flush skipped=absent root={ATM10_WORLDS_ROOT}");
         return;
-    }
+    };
 
-    let mut mca_files: Vec<PathBuf> = std::fs::read_dir(src_region_dir)
+    let mut mca_files: Vec<PathBuf> = std::fs::read_dir(&src_region_dir)
         .expect("read ATM10 region dir")
         .filter_map(Result::ok)
         .map(|entry| entry.path())

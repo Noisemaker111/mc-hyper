@@ -12,6 +12,7 @@ pub mod lighting;
 pub mod mca;
 pub mod nbt;
 pub mod palette;
+pub mod playerdata;
 pub mod sim;
 pub mod terrain;
 
