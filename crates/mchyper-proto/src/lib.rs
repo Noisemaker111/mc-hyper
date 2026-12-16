@@ -5,6 +5,7 @@
 
 pub mod codec;
 pub mod loopback;
+pub mod modded_sync;
 pub mod packets;
 pub mod plugin_channel;
 pub mod vanilla_1_21_1;
