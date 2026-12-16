@@ -13,6 +13,7 @@ pub mod packets;
 pub mod plugin_channel;
 pub mod vanilla_1_21_1;
 pub mod version_adapter;
+pub mod wire_1_20_1;
 
 use mchyper_core::TickId;
 
