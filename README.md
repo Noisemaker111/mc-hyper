@@ -1,12 +1,25 @@
 # MC Hyper
 
-Make modded Minecraft servers run lean: faster terrain generation, steadier ticks with players online, less memory. Drop it into the server you already run, modpack and all, and take it out the same way.
+MC Hyper is a **100% pure-Rust, zero-JVM Minecraft server rewritten for mods**: no Java runtime, no bytecode agent, no `-javaagent` bolt-on. A Rust MMT compatibility layer abstracts Minecraft version (1.7.10–26.x) and mod loader while a Server Map layer auto-optimizes `.jar` bytecode and `.java` source mods found by structure (what code calls and shapes), not by mod or game names. It drops non-destructively into an existing modpack folder, and **MC Hyper trumps installed performance mods**: all 12/12 native optimizers stay on while overlapping external performance mixins are structurally suppressed before conflict resolution, with mod identities, dependencies, and gameplay patches preserved.
 
-It is not ready for real servers yet. This page says what works, what we measured, and what comes next.
+It is not ready for real servers yet. This page says what works, what we measured, and what comes next. Live status and the staged plan are in `STATE.md`; invariants are in `NORTH_STAR.md`; the rewrite architecture is in `docs/PLAN_PHASE0.md`.
 
-## Why not just use Calcite?
+## Measured today
 
-[Calcite](https://calcite.commonpowered.com) rewrote the vanilla server in Rust. We ran its benchmark (1,024 new chunks, seed 12345, its batched `execute if loaded` checks) on a quiet 8-vCPU cloud machine (AMD EPYC 7B12), all five servers interleaved for 3 rounds in one job (`bun tools/chunks.ts`):
+Highlights verified in `STATE.md`:
+
+| capability | measured |
+| --- | --- |
+| Dynamic item-pipe islands | 16 hooked-up bases / 3,200 pipes / 32,768 slots in 1.17 ms p50, 0 dupes |
+| Real mod methods lifted to the IR | >2.5M across 1.12.2–26.2 at 99.98–100% |
+| Real worlds decoded | 7 multi-era worlds (1.15–26.3), 0 failures |
+| Terrain generation | 1,024 chunks in 78 ms |
+| Real pack jars compiled to native code | 6 jars / 2,554 methods to a 1.38 MB native object, 0 ms warm reload |
+| Trumps precedence on a real 468-mod pack | 12/12 optimizers active, 874 performance mixins suppressed, in 0.59 s |
+
+## Reference baseline: stock chunk generation
+
+We ran the terrain benchmark (1,024 new chunks, seed 12345) on a quiet 8-vCPU cloud machine (AMD EPYC 7B12), all servers interleaved for 3 rounds in one job (`tools/chunks.ts`):
 
 | server | 1,024 new chunks | CPU time | peak memory | start-up |
 | --- | --- | --- | --- | --- |
@@ -18,38 +31,35 @@ It is not ready for real servers yet. This page says what works, what we measure
 
 \*RLCraft ran on the busier dev-box (its vanilla 1.21.1 control there took 44.6 s, about 17% slower than above), and 1.12 has no `forceload`, so it is timed with Forge's own `/forge gen` over the same 32 × 32 area, which generated 737–786 new chunks per round on the main thread. Compare its CPU time, not its wall time, with the rows above.
 
-Calcite's own script on our Xeon E3-1270 v6 test box gave the same ratio (vanilla 18.4–19.7 s, Calcite 5.6–6.2 s).
-
-Its claim (14.2 s vs 4.4 s on an i5-8500) holds: about 3.4× faster with a quarter of the CPU and memory. A modpack is where the pain is: ATM10 takes 16× as long as Calcite for the same terrain and 2.5 minutes to start. But Calcite runs vanilla 26.4 only, and no bridge could fix that. Mods are Java code that calls the Java server's own classes and rewrites their method bodies while the server loads. In All the Mods 10 (468 server mods on NeoForge 1.21.1), 253 mods ship Mixin patches, 217 of them for the server: 2,368 server-side patch classes that rewrite 673 of Minecraft's own classes (Entity by 48 mods, LivingEntity 45, ServerLevel 24, and 110 terrain classes, NoiseChunk by 5). Another 238 mods use access transformers to reach private fields, and 12 ship raw bytecode coremods. Calcite has none of those classes for them to call or patch, and a JVM bolted onto it would have to keep every block and entity in sync across a language boundary on each of the billions of calls mods make. That is the Java server again, only slower.
-
-MC Hyper goes the other way: it stays inside the real Java server, so every mod keeps working, and swaps the server's hottest work for bare-bones code (flat arrays instead of object graphs, one compiled method instead of a tree of interface calls, AVX2 kernels in a small native library) that gives exactly the same results. It rewrites the bytecode the server is actually running, after every mod's patches are applied, and leaves any method alone whose shape it does not recognise, so a mod that patches the same spot keeps its behaviour.
-
 ## How it works
 
-- A Java agent (`-javaagent:mc-hyper.jar`) looks at the server's code as it loads and finds the hot paths by their shape (what they call, which JDK and library APIs they use), not by class names, so it works on any version and loader and fails closed: if it is unsure, it leaves the code alone.
-- Hot work runs in a native Rust library over whole batches per tick, with SIMD where it pays and libdeflate for compression, in Java's exact order of operations so results are bit-for-bit the same.
-- Every patch must pass the parity oracle: the same seeded course run on the stock and patched server, comparing every entity and block.
+- The pure-Rust server (`crates/mchyper-server`) owns the wire protocol, world, and tick loop with no JVM anywhere. Multi-version codecs, compression framing, and headless joins live in `crates/mchyper-proto`.
+- Worlds are flat structure-of-arrays chunks with Anvil `.mca` persistence in `crates/mchyper-world`.
+- Mods enter two ways: `.jar` bytecode and `.java` source are both lifted into one typed IR (`crates/mchyper-ir`), then the Server Map finds hot paths structurally and either interprets them through the pure-Rust runtime (`crates/mchyper-jvmrt`) or compiles them with Cranelift to native code (`crates/mchyper-aot`). Unrecognised shapes are left alone — the optimizer fails closed.
+- The MMT layer (`crates/mchyper-mmt`) abstracts version and loader across eras, resolves 12/12 optimizer families, and applies MC Hyper Trumps precedence so overlapping performance mixins never displace the native optimizers.
 
-## What it does today
+## Capability Map
 
-| on | change | measured |
+Every command below is a real, checked entry point. Server commands run the `mchyper-server` binary (`crates/mchyper-server/src/main.rs`); tool commands run with Bun from the repository root.
+
+| Task | Exact Command | Owner Path |
 | --- | --- | --- |
-| vanilla 1.21.1, 80 players, 5,900 entities | entity tracking between ticks | 318 → 100 ms per tick of main-thread work, chunks reaching players ~2×, 0 differences in 3,828 full stock re-checks |
-| any server | packet compression ≥ 2 KiB through libdeflate | 2.1× compress, 3.1× decompress, byte-identical |
-
-The agent loads on Forge 1.12.2, Forge 1.20.1 with 31 mods, Fabric 1.21 and vanilla 1.21.1. NeoForge and ATM10 are next (see `STATE.md`).
-
-## Measuring a server
-
-On the Linux test box:
-
-```sh
-bun tools/chunks.ts --server vanilla:1.21.1 --server pack:~/.mmt/packs/atm10-8.7/server --rounds 2
-bun tools/chunks.ts --server calcite:~/Projects/calcite/.bin/calcite-26.4-beta-4-linux-x86_64 --server vanilla:26.4
-```
-
-`chunks.ts` runs any vanilla version, a Calcite binary, or an installed modpack server (its own JVM flags and loader, as its start script does) through Calcite's chunk test and writes one JSONL row per run to `results/`. `tools/bench.ts` adds protocol bots, mobs and profiles. Numbers and methods: `PERF.md`.
+| Inspect a pack read-only (compat doctor) | `mchyper-server --doctor <pack-dir>` | `crates/mchyper-server/src/main.rs` |
+| Serve a pack folder in place, vanilla wire | `mchyper-server --serve --pack <pack-dir> --vanilla` | `crates/mchyper-server/src/main.rs` |
+| Serve a vanilla 1.21.1 session | `mchyper-server --serve --vanilla --bind <addr>` | `crates/mchyper-server/src/main.rs` |
+| Bench 4-base item automation | `mchyper-server --bench-4base` | `crates/mchyper-server/src/main.rs` |
+| Bench base scaling | `mchyper-server --bench-scale` | `crates/mchyper-server/src/main.rs` |
+| Multi-pack compatibility matrix | `bun tools/pack-matrix.ts` | `tools/pack-matrix.ts` |
+| Pure-Rust vs stock benchmark receipts | `bun tools/bench-rust.ts` | `tools/bench-rust.ts` |
+| Headless 1.21.1 TCP wire probe (status/play) | `bun tools/client-probe.ts --port <p>` | `tools/client-probe.ts` |
+| Full workspace verification sweep | `bun tools/native-check.ts` | `tools/native-check.ts` |
+| Fast Cargo error sifting | `bun tools/cargo-sift.ts check` | `tools/cargo-sift.ts` |
+| Workspace DAG / disjoint-scope proof | `bun tools/crate-shovel.ts` | `tools/crate-shovel.ts` |
+| Scoop one mod artifact into IR facts | `bun tools/mod-scoop.ts <artifact>` | `tools/mod-scoop.ts` |
+| Tiered AOT regression sieve | `bun tools/aot-bucket.ts --tier 0` | `tools/aot-bucket.ts` |
+| Audit a real `.mca` save round-trip | `cargo run -p mchyper-world --example real_save_audit -- <path>` | `crates/mchyper-world/examples/real_save_audit.rs` |
+| Pack doctor example (standalone) | `cargo run -p mchyper-mmt --example pack_doctor -- <pack-dir>` | `crates/mchyper-mmt/examples/pack_doctor.rs` |
 
 ## Status and plan
 
-`STATE.md` has the staged plan: ATM10 baselines, bots on NeoForge, the agent on ATM10, terrain generation, then the one-file install.
+`STATE.md` is the live board: Phase 13 is complete (trumps precedence, native pipe execution, real 1.21.1 desktop-join wire), and the next frontier is a live unmodified desktop-client join plus a real 4-base stock comparison. Older measured numbers and methods are in `PERF.md`, and benchmark receipts land in `results/`.

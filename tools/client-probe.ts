@@ -1,0 +1,333 @@
+#!/usr/bin/env bun
+// Headless protocol-767 wire probe: verify a live server over real TCP in
+// status mode (handshake -> status -> ping/pong) or play mode (login ->
+// compression -> configuration -> play teleport/chat round-trip).
+//   bun tools/client-probe.ts --host 127.0.0.1 --port <p> [--mode status|play] [--timeout-ms 5000] [--help]
+// Exits 0 on success, 1 on wire/connection failure, 2 on invalid flags.
+import { connect, type Socket } from "node:net";
+import { deflateSync, inflateSync } from "node:zlib";
+
+export const PROTOCOL = 767;
+const MAX_FRAME = 2_097_152;
+
+export class ArgError extends Error {}
+export class ProbeError extends Error {}
+
+export function encodeVarInt(value: number): Buffer {
+  const out: number[] = [];
+  let v = value >>> 0;
+  do {
+    let b = v & 0x7f;
+    v >>>= 7;
+    if (v !== 0) b |= 0x80;
+    out.push(b);
+  } while (v !== 0);
+  return Buffer.from(out);
+}
+
+export function decodeVarInt(buf: Buffer | Uint8Array, offset = 0): { value: number; next: number } {
+  let result = 0;
+  for (let i = 0; i < 5; i++) {
+    if (offset + i >= buf.length) throw new ProbeError("truncated varint");
+    const b = buf[offset + i];
+    result |= (b & 0x7f) << (7 * i);
+    if ((b & 0x80) === 0) return { value: result | 0, next: offset + i + 1 };
+  }
+  throw new ProbeError("varint too long");
+}
+
+export function encodeString(s: string): Buffer {
+  const data = Buffer.from(s, "utf8");
+  return Buffer.concat([encodeVarInt(data.length), data]);
+}
+
+export function readString(buf: Buffer, offset: number): { value: string; next: number } {
+  const len = decodeVarInt(buf, offset);
+  if (len.value < 0 || len.next + len.value > buf.length) throw new ProbeError("truncated string");
+  return { value: buf.toString("utf8", len.next, len.next + len.value), next: len.next + len.value };
+}
+
+export type Packet = { id: number; payload: Buffer };
+
+/** Length-prefixed framing with optional threshold compression. */
+export class FrameCodec {
+  threshold: number | null = null;
+  private buf: Buffer = Buffer.alloc(0);
+
+  encodePacket(id: number, payload: Buffer = Buffer.alloc(0)): Buffer {
+    const body = Buffer.concat([encodeVarInt(id), payload]);
+    if (this.threshold === null) return Buffer.concat([encodeVarInt(body.length), body]);
+    if (body.length < this.threshold) {
+      const inner = Buffer.concat([encodeVarInt(0), body]);
+      return Buffer.concat([encodeVarInt(inner.length), inner]);
+    }
+    const inner = Buffer.concat([encodeVarInt(body.length), deflateSync(body)]);
+    return Buffer.concat([encodeVarInt(inner.length), inner]);
+  }
+
+  /** Parse exactly one frame from `buf` under the current threshold; null if incomplete. */
+  decodeOne(buf: Buffer): { packet: Packet; rest: Buffer } | null {
+    let lenInfo: { value: number; next: number };
+    try {
+      lenInfo = decodeVarInt(buf, 0);
+    } catch (e) {
+      if (e instanceof ProbeError && e.message === "truncated varint") return null;
+      throw e;
+    }
+    if (lenInfo.value < 0 || lenInfo.value > MAX_FRAME) throw new ProbeError(`bad frame length ${lenInfo.value}`);
+    if (buf.length < lenInfo.next + lenInfo.value) return null;
+    const frame = buf.subarray(lenInfo.next, lenInfo.next + lenInfo.value);
+    const rest = buf.subarray(lenInfo.next + lenInfo.value);
+    let body: Buffer = frame;
+    if (this.threshold !== null) {
+      const dataLen = decodeVarInt(frame, 0);
+      if (dataLen.value < 0) throw new ProbeError("bad data length");
+      if (dataLen.value === 0) body = frame.subarray(dataLen.next);
+      else {
+        try {
+          body = inflateSync(frame.subarray(dataLen.next));
+        } catch {
+          throw new ProbeError("inflate failed");
+        }
+        if (body.length !== dataLen.value) throw new ProbeError("decompressed length mismatch");
+      }
+    }
+    if (body.length === 0) throw new ProbeError("empty frame");
+    const id = decodeVarInt(body, 0);
+    return { packet: { id: id.value, payload: Buffer.from(body.subarray(id.next)) }, rest };
+  }
+
+  feed(chunk: Buffer): Packet[] {
+    this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
+    const packets: Packet[] = [];
+    for (;;) {
+      const decoded = this.decodeOne(this.buf);
+      if (!decoded) return packets;
+      this.buf = decoded.rest;
+      packets.push(decoded.packet);
+    }
+  }
+}
+
+export function extractSystemChatText(payload: Buffer): string {
+  // JSON-string form starts with a length varint whose bytes are text;
+  // the network-NBT form starts with a 0x0A compound tag, scanned below.
+  if (payload[0] !== 0x0a) {
+    try {
+      const s = readString(payload, 0);
+      if (s.value) return s.value;
+    } catch { /* fall through to scan */ }
+  }
+  const text = payload.toString("utf8");
+  const runs = text.match(/[\x20-\x7e]{4,}/g) ?? [];
+  runs.sort((a, b) => b.length - a.length);
+  return runs[0] ?? "";
+}
+
+export type ProbeOpts = { host: string; port: number; mode: "status" | "play"; timeoutMs: number };
+export type ProbeResult = { status: "OK"; protocol: number; motd: string; max: number; registries: number; chunks: number; elapsedMs: number; chat?: string };
+
+export function parseArgs(argv: string[]): ProbeOpts & { help: boolean } {
+  const opts: ProbeOpts & { help: boolean } = { host: "127.0.0.1", port: 0, mode: "status", timeoutMs: 5000, help: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const need = (flag: string): string => {
+      const v = argv[++i];
+      if (v === undefined) throw new ArgError(`${flag} requires a value`);
+      return v;
+    };
+    if (a === "--help" || a === "-h") opts.help = true;
+    else if (a === "--host") opts.host = need(a);
+    else if (a === "--port") {
+      opts.port = Number(need(a));
+      if (!Number.isInteger(opts.port) || opts.port < 1 || opts.port > 65535) throw new ArgError("--port must be 1..65535");
+    } else if (a === "--mode") {
+      const v = need(a);
+      if (v !== "status" && v !== "play") throw new ArgError("--mode must be status|play");
+      opts.mode = v;
+    } else if (a === "--timeout-ms") {
+      opts.timeoutMs = Number(need(a));
+      if (!Number.isInteger(opts.timeoutMs) || opts.timeoutMs < 1) throw new ArgError("--timeout-ms must be a positive integer");
+    } else throw new ArgError(`unknown flag ${a}`);
+  }
+  if (!opts.help && opts.port === 0) throw new ArgError("--port is required");
+  return opts;
+}
+
+const USAGE = "Usage: bun tools/client-probe.ts --host 127.0.0.1 --port <p> [--mode status|play] [--timeout-ms 5000] [--help]";
+
+class Conn {
+  private codec = new FrameCodec();
+  private buf: Buffer = Buffer.alloc(0);
+  private wake: (() => void) | null = null;
+  private dead: Error | null = null;
+  constructor(private socket: Socket, private deadline: number) {
+    socket.on("data", (chunk: Buffer) => {
+      this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
+      this.wake?.();
+    });
+    socket.on("error", (e) => this.fail(e));
+    socket.on("close", () => this.fail(new ProbeError("connection closed")));
+  }
+  private fail(e: Error) {
+    if (this.dead) return;
+    this.dead = e;
+    this.wake?.();
+  }
+  setThreshold(t: number) { this.codec.threshold = t; }
+  sendRaw(data: Buffer) { this.socket.write(data); }
+  send(id: number, payload: Buffer = Buffer.alloc(0)) { this.socket.write(this.codec.encodePacket(id, payload)); }
+  async next(): Promise<Packet> {
+    // Parse one frame per call so a SetCompression packet coalesced in the
+    // same TCP chunk takes effect before the following frame is decoded.
+    for (;;) {
+      if (this.dead) throw this.dead;
+      let decoded: { packet: Packet; rest: Buffer } | null;
+      try {
+        decoded = this.codec.decodeOne(this.buf);
+      } catch (e) {
+        this.fail(e instanceof Error ? e : new ProbeError(String(e)));
+        throw this.dead;
+      }
+      if (decoded) {
+        this.buf = decoded.rest;
+        return decoded.packet;
+      }
+      const ms = this.deadline - Date.now();
+      if (ms <= 0) throw new ProbeError("timeout");
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => { this.wake = null; resolve(); }, ms);
+        this.wake = () => { clearTimeout(timer); this.wake = null; resolve(); };
+      });
+    }
+  }
+}
+
+function connectTcp(host: string, port: number, timeoutMs: number): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    const socket = connect({ host, port });
+    const timer = setTimeout(() => { socket.destroy(); reject(new ProbeError("connect timeout")); }, timeoutMs);
+    socket.once("connect", () => { clearTimeout(timer); resolve(socket); });
+    socket.once("error", (e) => { clearTimeout(timer); reject(e); });
+  });
+}
+
+function flattenText(node: unknown): string {
+  if (typeof node === "string") return node;
+  if (Array.isArray(node)) return node.map(flattenText).join("");
+  if (node && typeof node === "object") {
+    const o = node as Record<string, unknown>;
+    return flattenText(o.text ?? "") + flattenText(o.extra ?? []);
+  }
+  return "";
+}
+
+function i64(v: bigint): Buffer { const b = Buffer.alloc(8); b.writeBigInt64BE(v, 0); return b; }
+
+export async function runProbe(opts: ProbeOpts): Promise<ProbeResult> {
+  const started = Date.now();
+  const deadline = started + opts.timeoutMs;
+  const socket = await connectTcp(opts.host, opts.port, opts.timeoutMs);
+  const conn = new Conn(socket, deadline);
+  try {
+    // Handshake packet (id 0) + state-specific first packet, plain framing.
+    const hsBody = Buffer.concat([encodeVarInt(PROTOCOL), encodeString(opts.host), (() => { const p = Buffer.alloc(2); p.writeUInt16BE(opts.port, 0); return p; })(), encodeVarInt(opts.mode === "status" ? 1 : 2)]);
+    const hsPacket = Buffer.concat([encodeVarInt(0), hsBody]);
+    if (opts.mode === "status") {
+      conn.sendRaw(Buffer.concat([encodeVarInt(hsPacket.length), hsPacket]));
+      conn.send(0);
+      const resp = await conn.next();
+      if (resp.id !== 0) throw new ProbeError(`expected status response 0x00, got 0x${resp.id.toString(16)}`);
+      const jsonStr = readString(resp.payload, 0).value;
+      let parsed: { description?: unknown; players?: { max?: number } };
+      try { parsed = JSON.parse(jsonStr); } catch { throw new ProbeError("status JSON parse failed"); }
+      const motd = flattenText(parsed.description ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+      const max = typeof parsed.players?.max === "number" ? parsed.players.max : 0;
+      const pingVal = 0x0102030405060708n;
+      conn.send(1, i64(pingVal));
+      const pong = await conn.next();
+      if (pong.id !== 1 || pong.payload.length !== 8 || pong.payload.readBigInt64BE(0) !== pingVal) throw new ProbeError("ping/pong mismatch");
+      return { status: "OK", protocol: PROTOCOL, motd, max, registries: 0, chunks: 0, elapsedMs: Date.now() - started };
+    }
+    // Play mode.
+    conn.sendRaw(Buffer.concat([encodeVarInt(hsPacket.length), hsPacket]));
+    const uuid = Buffer.alloc(16, 0);
+    uuid[6] = 0x40; uuid[8] = 0x80;
+    conn.send(0, Buffer.concat([encodeString("ProbeBot"), uuid]));
+    let loginDone = false;
+    while (!loginDone) {
+      const p = await conn.next();
+      if (p.id === 3) conn.setThreshold(decodeVarInt(p.payload, 0).value);
+      else if (p.id === 2) loginDone = true;
+      else if (p.id === 0) throw new ProbeError(`login disconnect: ${extractSystemChatText(p.payload)}`);
+      else throw new ProbeError(`unexpected login packet 0x${p.id.toString(16)}`);
+    }
+    conn.send(3);
+    let registries = 0;
+    let chunks = 0;
+    let playLogin = false;
+    let teleportId: number | null = null;
+    let sentPlay = false;
+    let chat = "";
+    for (;;) {
+      const p = await conn.next();
+      if (!sentPlay) {
+        if (p.id === 0x0e) { conn.send(0x07, encodeVarInt(0)); continue; } // SelectKnownPacks reply
+        if (p.id === 0x07) { registries++; continue; }
+        if (p.id === 0x0d) continue;
+        if (p.id === 0x04) { conn.send(0x04, p.payload.subarray(0, 8)); continue; }
+        if (p.id === 0x05) { conn.send(0x05, p.payload.subarray(0, 8)); continue; }
+        if (p.id !== 0x03) throw new ProbeError(`unexpected configuration packet 0x${p.id.toString(16)}`);
+        conn.send(3);
+        sentPlay = true;
+        continue;
+      }
+      // Play phase.
+      if (p.id === 0x2b) { playLogin = true; continue; }
+      if (p.id === 0x27) { chunks++; continue; }
+      if (p.id === 0x26) { conn.send(0x18, p.payload.subarray(0, 8)); continue; }
+      if (p.id === 0x40) {
+        if (p.payload.length < 33) throw new ProbeError("truncated player position packet");
+        teleportId = decodeVarInt(p.payload, 33).value;
+        conn.send(0x00, encodeVarInt(teleportId));
+        conn.send(0x04, encodeString("tps"));
+        continue;
+      }
+      if (p.id === 0x6c) {
+        if (!playLogin || teleportId === null) throw new ProbeError("chat before play login/teleport sync");
+        chat = extractSystemChatText(p.payload);
+        return { status: "OK", protocol: PROTOCOL, motd: "", max: 0, registries, chunks, elapsedMs: Date.now() - started, chat };
+      }
+      // Ignore other play packets (batch delimiters, spawn, held item, ...).
+    }
+  } finally {
+    socket.destroy();
+  }
+}
+
+export function formatVerdict(r: ProbeResult): string {
+  return `client-probe: status=${r.status} protocol=${r.protocol} motd=${JSON.stringify(r.motd)} max=${r.max} registries=${r.registries} chunks=${r.chunks} elapsed_ms=${r.elapsedMs}`;
+}
+
+if (import.meta.main) {
+  let opts: ProbeOpts & { help: boolean };
+  try {
+    opts = parseArgs(process.argv.slice(2));
+  } catch (e) {
+    console.error(e instanceof ArgError ? e.message : String(e));
+    console.error(USAGE);
+    process.exit(2);
+  }
+  if (opts.help) {
+    console.log(USAGE);
+    process.exit(0);
+  }
+  try {
+    const r = await runProbe(opts);
+    console.log(formatVerdict(r));
+    process.exit(0);
+  } catch (e) {
+    console.error(`client-probe: FAIL ${e instanceof Error ? e.message : String(e)}`);
+    process.exit(1);
+  }
+}
