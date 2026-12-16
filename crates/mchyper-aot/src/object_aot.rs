@@ -529,10 +529,22 @@ impl Prepared<'_> {
     }
 }
 
-fn prepare<'a>(funcs: &'a [(&str, &IrFunc, usize)]) -> (Vec<Prepared<'a>>, Option<AotObjectError>) {
+fn is_oversize(func: &IrFunc, policy: &ColdCompilePolicy) -> bool {
+    func.inst_count() > policy.max_insts_per_method || func.blocks.len() > policy.max_blocks_per_method
+}
+
+fn prepare_with_policy<'a>(
+    funcs: &'a [(&str, &IrFunc, usize)],
+    policy: &ColdCompilePolicy,
+) -> (Vec<Prepared<'a>>, Option<AotObjectError>, usize) {
     let mut prepared = Vec::new();
     let mut first_err: Option<AotObjectError> = None;
+    let mut guarded_oversize = 0usize;
     for (idx, (name, func, hint)) in funcs.iter().enumerate() {
+        if is_oversize(func, policy) {
+            guarded_oversize += 1;
+            continue;
+        }
         match analyze(func) {
             Ok(analysis) => match precheck_lowering(func, &analysis) {
                 Ok(()) => prepared.push(Prepared {
@@ -555,7 +567,7 @@ fn prepare<'a>(funcs: &'a [(&str, &IrFunc, usize)]) -> (Vec<Prepared<'a>>, Optio
             }
         }
     }
-    (prepared, first_err)
+    (prepared, first_err, guarded_oversize)
 }
 
 fn sanitize_symbol(idx: usize, raw: &str) -> String {
@@ -628,6 +640,19 @@ impl AotObjectCompiler {
         Ok((batch.bytes, batch.symbols.len()))
     }
 
+    /// Like [`Self::compile_batch_counted`], applying `policy` to guard
+    /// oversize methods and select Cranelift `opt_level` (`"none"` vs `"speed"`).
+    /// Returns `(object_bytes, functions_emitted, methods_guarded_oversize)`.
+    pub fn compile_batch_with_policy(
+        &self,
+        module_name: &str,
+        funcs: &[(&str, &IrFunc, usize)],
+        policy: &ColdCompilePolicy,
+    ) -> Result<(Vec<u8>, usize, usize), AotObjectError> {
+        let batch = self.compile_batch_with_emitted_policy(module_name, funcs, policy)?;
+        Ok((batch.bytes, batch.symbols.len(), batch.guarded_oversize))
+    }
+
     /// Like [`Self::compile_batch_counted`], also returning `(batch_idx, symbol_name)`
     /// for every function emitted into the object file.
     fn compile_batch_with_emitted(
@@ -635,7 +660,23 @@ impl AotObjectCompiler {
         module_name: &str,
         funcs: &[(&str, &IrFunc, usize)],
     ) -> Result<EmittedBatch, AotObjectError> {
-        let (prepared, first_err) = prepare(funcs);
+        let unguarded = ColdCompilePolicy {
+            max_insts_per_method: usize::MAX,
+            max_blocks_per_method: usize::MAX,
+            fast_opt_level: true,
+        };
+        self.compile_batch_with_emitted_policy(module_name, funcs, &unguarded)
+    }
+
+    /// Policy-aware batch compilation: guards oversize methods out before
+    /// Cranelift lowering/`regalloc2` and applies `policy.fast_opt_level`.
+    fn compile_batch_with_emitted_policy(
+        &self,
+        module_name: &str,
+        funcs: &[(&str, &IrFunc, usize)],
+        policy: &ColdCompilePolicy,
+    ) -> Result<EmittedBatch, AotObjectError> {
+        let (prepared, first_err, guarded_oversize) = prepare_with_policy(funcs, policy);
         if prepared.is_empty() {
             return Err(first_err.unwrap_or_else(|| {
                 AotObjectError::NoFunctionsEmitted(format!("module `{module_name}` batch is empty"))
@@ -643,8 +684,11 @@ impl AotObjectCompiler {
         }
         let mut excluded: HashSet<usize> = HashSet::new();
         loop {
-            match compile_prepared(module_name, &prepared, &excluded) {
-                Ok(pair) => return Ok(pair),
+            match compile_prepared(module_name, &prepared, &excluded, policy.fast_opt_level) {
+                Ok(mut batch) => {
+                    batch.guarded_oversize = guarded_oversize;
+                    return Ok(batch);
+                }
                 Err((idx, err)) => {
                     if idx == usize::MAX || !excluded.insert(idx) {
                         return Err(err);
@@ -674,6 +718,34 @@ impl AotObjectCompiler {
 struct EmittedBatch {
     bytes: Vec<u8>,
     symbols: Vec<(usize, String)>,
+    guarded_oversize: usize,
+}
+
+fn build_object_module(
+    module_name: &str,
+    fast_opt_level: bool,
+) -> Result<(ObjectModule, types::Type), AotObjectError> {
+    let mut flag_builder = settings::builder();
+    flag_builder
+        .set("use_colocated_libcalls", "false")
+        .map_err(module_err)?;
+    flag_builder
+        .set("opt_level", if fast_opt_level { "none" } else { "speed" })
+        .map_err(module_err)?;
+    let is_pic = if cfg!(target_arch = "x86_64") {
+        "true"
+    } else {
+        "false"
+    };
+    flag_builder.set("is_pic", is_pic).map_err(module_err)?;
+    let isa_builder = cranelift_native::builder().map_err(module_err)?;
+    let isa = isa_builder
+        .finish(settings::Flags::new(flag_builder))
+        .map_err(module_err)?;
+    let pointer_ty = isa.pointer_type();
+    let builder = ObjectBuilder::new(isa, module_name.to_string(), default_libcall_names())
+        .map_err(module_err)?;
+    Ok((ObjectModule::new(builder), pointer_ty))
 }
 
 /// Compiles `funcs` in one module, skipping `excluded` batch indices.
@@ -683,6 +755,7 @@ fn compile_prepared(
     module_name: &str,
     prepared: &[Prepared<'_>],
     excluded: &HashSet<usize>,
+    fast_opt_level: bool,
 ) -> Result<EmittedBatch, (usize, AotObjectError)> {
     let included: Vec<&Prepared<'_>> = prepared
         .iter()
@@ -695,27 +768,8 @@ fn compile_prepared(
         ));
     }
 
-    let mut flag_builder = settings::builder();
-    flag_builder
-        .set("use_colocated_libcalls", "false")
-        .map_err(|e| (usize::MAX, module_err(e)))?;
-    let is_pic = if cfg!(target_arch = "x86_64") {
-        "true"
-    } else {
-        "false"
-    };
-    flag_builder
-        .set("is_pic", is_pic)
-        .map_err(|e| (usize::MAX, module_err(e)))?;
-    let isa_builder = cranelift_native::builder().map_err(|e| (usize::MAX, module_err(e)))?;
-    let isa = isa_builder
-        .finish(settings::Flags::new(flag_builder))
-        .map_err(|e| (usize::MAX, module_err(e)))?;
-    let pointer_ty = isa.pointer_type();
-
-    let builder = ObjectBuilder::new(isa, module_name.to_string(), default_libcall_names())
-        .map_err(|e| (usize::MAX, module_err(e)))?;
-    let mut module = ObjectModule::new(builder);
+    let (mut module, pointer_ty) =
+        build_object_module(module_name, fast_opt_level).map_err(|e| (usize::MAX, e))?;
 
     // Declare every needed host hook once, as an imported C-ABI symbol.
     let mut needed_hooks: Vec<u32> = Vec::new();
@@ -760,6 +814,7 @@ fn compile_prepared(
     Ok(EmittedBatch {
         bytes,
         symbols: emitted_syms,
+        guarded_oversize: 0,
     })
 }
 
@@ -1453,6 +1508,30 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), AotObjectError> {
 
 // ------------------------------------------------- parallel pack AOT
 
+/// Policy governing cold pack AOT compilation: giant-method budget
+/// guards and Cranelift optimization tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColdCompilePolicy {
+    /// Maximum IR instructions allowed per method before guarding out
+    /// of Cranelift `regalloc2` lowering.
+    pub max_insts_per_method: usize,
+    /// Maximum basic blocks allowed per method before guarding out.
+    pub max_blocks_per_method: usize,
+    /// Use Cranelift `opt_level = "none"` for fast bulk cold compiles;
+    /// when `false`, uses `opt_level = "speed"`.
+    pub fast_opt_level: bool,
+}
+
+impl Default for ColdCompilePolicy {
+    fn default() -> Self {
+        Self {
+            max_insts_per_method: 2_500,
+            max_blocks_per_method: 256,
+            fast_opt_level: true,
+        }
+    }
+}
+
 /// Request for [`compile_pack_jars_parallel`]: compile a whole pack of
 /// mod jars to native `.o` files, in parallel, through the disk cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1503,6 +1582,8 @@ pub struct JarAotReceipt {
     /// Methods actually emitted into the `.o` (from the cache sidecar
     /// on a hit, so warm runs report the true count uncompiled).
     pub methods_compiled: usize,
+    /// Methods skipped by the oversize budget guard for this jar.
+    pub methods_guarded_oversize: usize,
     /// Classes skipped by the suppression filter for this jar.
     pub classes_suppressed: usize,
     /// Emitted `.o` size in bytes.
@@ -1524,6 +1605,8 @@ pub struct PackAotSummary {
     pub jars_cache_hit: usize,
     /// Sum of emitted methods across all jars.
     pub methods_compiled: usize,
+    /// Sum of oversize methods guarded out across all jars.
+    pub methods_guarded_oversize: usize,
     /// Sum of classes skipped by the suppression filter.
     pub classes_suppressed: usize,
     /// Sum of `.o` sizes across all jars, in bytes.
@@ -1595,10 +1678,25 @@ fn content_hash(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-fn combined_map_hash(map_hash: &[u8; 32], suppressed: &BTreeSet<String>) -> [u8; 32] {
-    let mut buf = [0u8; 64];
-    buf[..32].copy_from_slice(map_hash);
-    buf[32..].copy_from_slice(&suppressed_hash(suppressed));
+fn combined_map_hash_with_policy(
+    map_hash: &[u8; 32],
+    suppressed: &BTreeSet<String>,
+    policy: &ColdCompilePolicy,
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(64 + 17);
+    buf.extend_from_slice(map_hash);
+    buf.extend_from_slice(&suppressed_hash(suppressed));
+    buf.extend_from_slice(
+        &u64::try_from(policy.max_insts_per_method)
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    buf.extend_from_slice(
+        &u64::try_from(policy.max_blocks_per_method)
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    buf.push(u8::from(policy.fast_opt_level));
     sha256(&buf)
 }
 
@@ -1645,9 +1743,9 @@ fn read_object_header(path: &Path) -> Option<[u8; 4]> {
     Some(header)
 }
 
-/// `(methods, classes_suppressed)` sidecar written beside each pack
-/// `.o`; falls back to the single-count `.meta` of [`AotDiskCache`].
-fn read_pack_meta(object_path: &Path) -> (usize, usize) {
+/// `(methods, classes_suppressed, methods_guarded_oversize)` sidecar written
+/// beside each pack `.o`; falls back to the single-count `.meta` of [`AotDiskCache`].
+fn read_pack_meta(object_path: &Path) -> (usize, usize, usize) {
     let packmeta_path = object_path.with_extension("packmeta");
     if let Ok(text) = std::fs::read_to_string(&packmeta_path) {
         let mut parts = text.split_whitespace();
@@ -1655,7 +1753,11 @@ fn read_pack_meta(object_path: &Path) -> (usize, usize) {
             && let (Ok(methods), Ok(suppressed)) =
                 (methods.parse::<usize>(), suppressed.parse::<usize>())
         {
-            return (methods, suppressed);
+            let guarded = parts
+                .next()
+                .and_then(|g| g.parse::<usize>().ok())
+                .unwrap_or(0);
+            return (methods, suppressed, guarded);
         }
     }
     let meta_path = object_path.with_extension("meta");
@@ -1663,30 +1765,17 @@ fn read_pack_meta(object_path: &Path) -> (usize, usize) {
         .ok()
         .and_then(|text| text.trim().parse::<usize>().ok())
         .unwrap_or(0);
-    (methods, 0)
+    (methods, 0, 0)
 }
 
 /// A genuine empty native object (valid host magic, zero functions)
 /// for jars with no eligible unsuppressed methods, so warm runs hit
 /// the cache instead of recompiling an empty batch forever.
-fn empty_object_bytes(module_name: &str) -> Result<Vec<u8>, AotObjectError> {
-    let mut flag_builder = settings::builder();
-    flag_builder
-        .set("use_colocated_libcalls", "false")
-        .map_err(module_err)?;
-    let is_pic = if cfg!(target_arch = "x86_64") {
-        "true"
-    } else {
-        "false"
-    };
-    flag_builder.set("is_pic", is_pic).map_err(module_err)?;
-    let isa_builder = cranelift_native::builder().map_err(module_err)?;
-    let isa = isa_builder
-        .finish(settings::Flags::new(flag_builder))
-        .map_err(module_err)?;
-    let builder = ObjectBuilder::new(isa, module_name.to_string(), default_libcall_names())
-        .map_err(module_err)?;
-    let module = ObjectModule::new(builder);
+fn empty_object_bytes(
+    module_name: &str,
+    fast_opt_level: bool,
+) -> Result<Vec<u8>, AotObjectError> {
+    let (module, _) = build_object_module(module_name, fast_opt_level)?;
     let bytes = module.finish().emit().map_err(module_err)?;
     if !is_valid_object_magic(&bytes) {
         return Err(AotObjectError::InvalidObject(format!(
@@ -1715,8 +1804,9 @@ fn compile_one_jar(
     cache_dir: &Path,
     combined_map: &[u8; 32],
     suppressed: &BTreeSet<String>,
+    policy: &ColdCompilePolicy,
 ) -> Result<JarAotReceipt, AotObjectError> {
-    compile_one_jar_inner(path, cache_dir, combined_map, suppressed, false)
+    compile_one_jar_inner(path, cache_dir, combined_map, suppressed, policy, false)
 }
 
 fn compile_one_jar_inner(
@@ -1724,6 +1814,7 @@ fn compile_one_jar_inner(
     cache_dir: &Path,
     combined_map: &[u8; 32],
     suppressed: &BTreeSet<String>,
+    policy: &ColdCompilePolicy,
     force_cold: bool,
 ) -> Result<JarAotReceipt, AotObjectError> {
     let started = Instant::now();
@@ -1743,12 +1834,13 @@ fn compile_one_jar_inner(
         && let Some(header) = read_object_header(&object_path)
         && is_valid_object_magic(&header)
     {
-        let (methods, classes_suppressed) = read_pack_meta(&object_path);
+        let (methods, classes_suppressed, methods_guarded_oversize) = read_pack_meta(&object_path);
         return Ok(JarAotReceipt {
             jar_name,
             jar_path: path.to_path_buf(),
             cache_hit: true,
             methods_compiled: methods,
+            methods_guarded_oversize,
             classes_suppressed,
             object_bytes: usize::try_from(metadata.len()).unwrap_or(usize::MAX),
             object_path,
@@ -1757,11 +1849,12 @@ fn compile_one_jar_inner(
     }
 
     // Cold path: lift every coded method, skipping suppressed classes
-    // before any lifting or codegen touches them.
+    // and oversize methods before any Cranelift regalloc2 touches them.
     let mut names: Vec<String> = Vec::new();
     let mut lifted: Vec<IrFunc> = Vec::new();
     let mut candidates: Vec<CandidateSymbol> = Vec::new();
     let mut classes_suppressed = 0usize;
+    let mut methods_guarded_oversize = 0usize;
     let classes = extract_jar_classes(&jar_bytes).unwrap_or_default();
     for (entry_name, class_bytes) in &classes {
         let entry_class = entry_name.strip_suffix(".class").unwrap_or(entry_name.as_str());
@@ -1782,6 +1875,10 @@ fn compile_one_jar_inner(
                 continue;
             }
             if let Ok(func) = lift_class_method(&parsed, &method.name) {
+                if is_oversize(&func, policy) {
+                    methods_guarded_oversize += 1;
+                    continue;
+                }
                 let shape_hash = func.shape.0;
                 candidates.push(CandidateSymbol {
                     class_name: parsed.name.clone(),
@@ -1800,15 +1897,22 @@ fn compile_one_jar_inner(
         .map(|(name, func)| (name.as_str(), func, 0usize))
         .collect();
     let compiler = AotObjectCompiler::new();
-    let (bytes, emitted_syms) = match compiler.compile_batch_with_emitted(&module_name, &funcs) {
-        Ok(batch) => (batch.bytes, batch.symbols),
-        Err(_compile_err) => {
-            // No eligible unsuppressed method (or every candidate was
-            // skipped by the batch compiler): still cache a valid
-            // empty object so the pack run stays deterministic.
-            (empty_object_bytes(&module_name)?, Vec::new())
-        }
-    };
+    let (bytes, emitted_syms) =
+        match compiler.compile_batch_with_emitted_policy(&module_name, &funcs, policy) {
+            Ok(batch) => {
+                methods_guarded_oversize += batch.guarded_oversize;
+                (batch.bytes, batch.symbols)
+            }
+            Err(_compile_err) => {
+                // No eligible unsuppressed method (or every candidate was
+                // skipped/guarded): still cache a valid empty object so
+                // the pack run stays deterministic.
+                (
+                    empty_object_bytes(&module_name, policy.fast_opt_level)?,
+                    Vec::new(),
+                )
+            }
+        };
     let emitted = emitted_syms.len();
     if !is_valid_object_magic(&bytes) {
         return Err(AotObjectError::InvalidObject(format!(
@@ -1834,7 +1938,7 @@ fn compile_one_jar_inner(
     let packmeta_path = object_path.with_extension("packmeta");
     write_atomically(
         &packmeta_path,
-        format!("{emitted} {classes_suppressed}\n").as_bytes(),
+        format!("{emitted} {classes_suppressed} {methods_guarded_oversize}\n").as_bytes(),
     )?;
     let syms_path = object_path.with_extension("syms");
     save_jar_sidecar(&syms_path, &sidecar_syms)?;
@@ -1843,6 +1947,7 @@ fn compile_one_jar_inner(
         jar_path: path.to_path_buf(),
         cache_hit: false,
         methods_compiled: emitted,
+        methods_guarded_oversize,
         classes_suppressed,
         object_bytes: bytes.len(),
         object_path,
@@ -1850,15 +1955,38 @@ fn compile_one_jar_inner(
     })
 }
 
+/// Orders `sorted_paths` indices by jar file size descending (tie-broken
+/// by the already filename-sorted index) so huge jars start on tick 0.
+fn largest_jar_first_order(sorted_paths: &[&PathBuf]) -> Vec<usize> {
+    let mut sized: Vec<(usize, u64)> = sorted_paths
+        .iter()
+        .enumerate()
+        .map(|(idx, path)| {
+            let len = std::fs::metadata(path.as_path()).map_or(0, |m| m.len());
+            (idx, len)
+        })
+        .collect();
+    sized.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    sized.into_iter().map(|(idx, _)| idx).collect()
+}
+
 /// Compiles a whole pack of jars to cached native `.o` files in
-/// parallel (`std::thread::scope`, no external crates). Each jar is
-/// content-hashed over its bytes plus `map_hash` plus the suppression
-/// set, so flipping the Server Map or the MC Hyper Trumps rules
-/// invalidates cleanly; warm jars are served from disk with no
-/// re-lifting. Writes are atomic (unique temp name + rename), so
-/// parallel workers never clobber each other.
+/// parallel (`std::thread::scope`, no external crates), using
+/// [`ColdCompilePolicy::default`]. See [`compile_pack_jars_parallel_with_policy`].
 pub fn compile_pack_jars_parallel(
     req: &PackAotRequest,
+) -> Result<PackAotSummary, AotObjectError> {
+    compile_pack_jars_parallel_with_policy(req, &ColdCompilePolicy::default())
+}
+
+/// Compiles a whole pack of jars to cached native `.o` files in
+/// parallel (`std::thread::scope`, no external crates) under `policy`.
+/// Workers steal jars in largest-jar-first order (tie-broken by filename)
+/// while `PackAotSummary.per_jar` is always returned deterministically
+/// sorted by jar filename.
+pub fn compile_pack_jars_parallel_with_policy(
+    req: &PackAotRequest,
+    policy: &ColdCompilePolicy,
 ) -> Result<PackAotSummary, AotObjectError> {
     let started = Instant::now();
     let mut sorted_paths: Vec<&PathBuf> = req.jar_paths.iter().collect();
@@ -1867,6 +1995,7 @@ pub fn compile_pack_jars_parallel(
         let bn = b.file_name().unwrap_or_default();
         an.cmp(bn).then_with(|| a.cmp(b))
     });
+    let schedule_order = largest_jar_first_order(&sorted_paths);
     const MAX_WORKERS: usize = 32;
     let requested = if req.threads == 0 {
         std::thread::available_parallelism()
@@ -1877,28 +2006,32 @@ pub fn compile_pack_jars_parallel(
     };
     let threads = requested.clamp(1, MAX_WORKERS).min(sorted_paths.len().max(1));
     std::fs::create_dir_all(&req.cache_dir)?;
-    let combined_map = combined_map_hash(&req.map_hash, &req.suppressed_classes);
+    let combined_map =
+        combined_map_hash_with_policy(&req.map_hash, &req.suppressed_classes, policy);
 
-    let receipts: Vec<JarAotReceipt> = if threads <= 1 {
-        sorted_paths
-            .iter()
-            .map(|path| {
-                compile_one_jar(
-                    path.as_path(),
-                    &req.cache_dir,
-                    &combined_map,
-                    &req.suppressed_classes,
-                )
-            })
-            .collect::<Result<Vec<_>, AotObjectError>>()?
+    let mut slots: Vec<Option<Result<JarAotReceipt, AotObjectError>>> = Vec::new();
+    slots.resize_with(sorted_paths.len(), || None);
+
+    if threads <= 1 {
+        for orig_idx in schedule_order {
+            let result = compile_one_jar(
+                sorted_paths[orig_idx].as_path(),
+                &req.cache_dir,
+                &combined_map,
+                &req.suppressed_classes,
+                policy,
+            );
+            slots[orig_idx] = Some(result);
+        }
     } else {
-        // Atomic work-stealing over the deterministic sorted slice:
-        // jar sizes vary wildly, so workers claim the next jar.
+        // Atomic work-stealing in largest-jar-first order: giant jars
+        // start on tick 0 across cores instead of straggling at the tail.
         let next = AtomicUsize::new(0);
         let worker_results = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for _ in 0..threads {
                 let items_ref = &sorted_paths;
+                let schedule_ref = &schedule_order;
                 let next_ref = &next;
                 let cache_ref = &req.cache_dir;
                 let combined_ref = &combined_map;
@@ -1907,17 +2040,19 @@ pub fn compile_pack_jars_parallel(
                     let mut mine: Vec<(usize, Result<JarAotReceipt, AotObjectError>)> =
                         Vec::new();
                     loop {
-                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                        let Some(item) = items_ref.get(idx) else {
+                        let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(&orig_idx) = schedule_ref.get(pos) else {
                             break;
                         };
+                        let item = items_ref[orig_idx];
                         mine.push((
-                            idx,
+                            orig_idx,
                             compile_one_jar(
                                 item.as_path(),
                                 cache_ref,
                                 combined_ref,
                                 suppressed_ref,
+                                policy,
                             ),
                         ));
                     }
@@ -1933,8 +2068,6 @@ pub fn compile_pack_jars_parallel(
                 })
                 .collect::<Vec<_>>()
         });
-        let mut slots: Vec<Option<Result<JarAotReceipt, AotObjectError>>> = Vec::new();
-        slots.resize_with(sorted_paths.len(), || None);
         for worker in worker_results {
             for (idx, result) in worker? {
                 match slots.get_mut(idx) {
@@ -1947,25 +2080,26 @@ pub fn compile_pack_jars_parallel(
                 }
             }
         }
-        let mut out: Vec<JarAotReceipt> = Vec::with_capacity(sorted_paths.len());
-        for slot in slots {
-            match slot {
-                Some(result) => out.push(result?),
-                None => {
-                    return Err(AotObjectError::Cranelift(
-                        "pack AOT worker result missing".into(),
-                    ));
-                }
+    }
+
+    let mut receipts: Vec<JarAotReceipt> = Vec::with_capacity(sorted_paths.len());
+    for slot in slots {
+        match slot {
+            Some(result) => receipts.push(result?),
+            None => {
+                return Err(AotObjectError::Cranelift(
+                    "pack AOT worker result missing".into(),
+                ));
             }
         }
-        out
-    };
+    }
 
     let mut summary = PackAotSummary {
         jars_processed: receipts.len(),
         jars_compiled_cold: 0,
         jars_cache_hit: 0,
         methods_compiled: 0,
+        methods_guarded_oversize: 0,
         classes_suppressed: 0,
         total_object_bytes: 0,
         elapsed_ms: 0,
@@ -1978,6 +2112,7 @@ pub fn compile_pack_jars_parallel(
             summary.jars_compiled_cold += 1;
         }
         summary.methods_compiled += receipt.methods_compiled;
+        summary.methods_guarded_oversize += receipt.methods_guarded_oversize;
         summary.classes_suppressed += receipt.classes_suppressed;
         summary.total_object_bytes += receipt.object_bytes;
     }
@@ -2360,20 +2495,31 @@ fn compute_pack_hash(combined_map: &[u8; 32], per_jar: &[JarAotReceipt]) -> [u8;
     sha256(&buf)
 }
 
-/// Runs [`compile_pack_jars_parallel`] and builds or loads the O(1)
-/// [`AotSymbolManifest`] (`manifest.mchaot`) inside `req.cache_dir`.
-///
-/// Warm boots load `manifest.mchaot` directly when valid and matching
-/// the pack hash; corrupt or invalidated manifests fail closed and
-/// rebuild cleanly from the per-jar `.syms` sidecars without re-lifting
-/// warm `.o` jars. Suppressed classes (`req.suppressed_classes`) never
-/// appear in the manifest.
+/// Runs [`compile_pack_jars_parallel`] with [`ColdCompilePolicy::default`]
+/// and builds or loads the O(1) [`AotSymbolManifest`] (`manifest.mchaot`).
 pub fn compile_pack_with_manifest(
     req: &PackAotRequest,
 ) -> Result<(PackAotSummary, AotSymbolManifest), AotObjectError> {
+    compile_pack_with_manifest_policy(req, &ColdCompilePolicy::default())
+}
+
+/// Runs [`compile_pack_jars_parallel_with_policy`] and builds or loads the
+/// O(1) [`AotSymbolManifest`] (`manifest.mchaot`) inside `req.cache_dir`.
+///
+/// Policy fields (`max_insts_per_method`, `max_blocks_per_method`,
+/// `fast_opt_level`) are folded into the cache key so switching policy
+/// invalidates cleanly. Warm boots load `manifest.mchaot` directly when
+/// valid and matching the pack hash; corrupt or invalidated manifests
+/// fail closed and rebuild cleanly from the per-jar `.syms` sidecars
+/// without re-lifting warm `.o` jars.
+pub fn compile_pack_with_manifest_policy(
+    req: &PackAotRequest,
+    policy: &ColdCompilePolicy,
+) -> Result<(PackAotSummary, AotSymbolManifest), AotObjectError> {
     let started = Instant::now();
-    let mut summary = compile_pack_jars_parallel(req)?;
-    let combined_map = combined_map_hash(&req.map_hash, &req.suppressed_classes);
+    let mut summary = compile_pack_jars_parallel_with_policy(req, policy)?;
+    let combined_map =
+        combined_map_hash_with_policy(&req.map_hash, &req.suppressed_classes, policy);
     let pack_hash = compute_pack_hash(&combined_map, &summary.per_jar);
     let manifest_path = req.cache_dir.join("manifest.mchaot");
 
@@ -2399,6 +2545,7 @@ pub fn compile_pack_with_manifest(
                     &req.cache_dir,
                     &combined_map,
                     &req.suppressed_classes,
+                    policy,
                     true,
                 )?;
                 let rebuilt_syms_path = rebuilt.object_path.with_extension("syms");
@@ -2497,5 +2644,48 @@ mod manifest_tests {
         assert!(AotSymbolManifest::load_from_file(&path).is_err());
 
         let _cleanup = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod fast_cold_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn largest_jar_first_orders_by_size_desc_then_filename_asc() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "mchyper-ljf-unit-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let specs = [
+            ("a_small.jar", 16usize),
+            ("b_tie.jar", 1024usize),
+            ("c_tie.jar", 1024usize),
+            ("d_giant.jar", 8192usize),
+        ];
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for (name, len) in specs {
+            let p = dir.join(name);
+            std::fs::write(&p, vec![0x50u8; len]).expect("write stub file");
+            paths.push(p);
+        }
+        let refs: Vec<&PathBuf> = paths.iter().collect();
+        let order = largest_jar_first_order(&refs);
+        let ordered_names: Vec<&str> = order
+            .iter()
+            .map(|&idx| refs[idx].file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            ordered_names,
+            ["d_giant.jar", "b_tie.jar", "c_tie.jar", "a_small.jar"]
+        );
+
+        let _cleanup = std::fs::remove_dir_all(&dir);
     }
 }
