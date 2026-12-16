@@ -11,6 +11,7 @@ pub mod islands;
 pub mod level_dat;
 pub mod lighting;
 pub mod mca;
+pub mod multi_dim_loader;
 pub mod nbt;
 pub mod palette;
 pub mod playerdata;
