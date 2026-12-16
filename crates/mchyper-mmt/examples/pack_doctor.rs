@@ -7,8 +7,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use mchyper_mmt::FixFamily;
+use mchyper_mmt::access_widener::scan_pack_access_rules;
 use mchyper_mmt::coexist::{ALL_FAMILIES, CoexistenceAction, analyze_coexistence};
 use mchyper_mmt::loader::{McVersion, ModLoader};
+use mchyper_mmt::pack_config::inspect_pack_configs;
 use mchyper_mmt::pack_import::inspect_existing_server;
 
 fn loader_name(loader: ModLoader) -> &'static str {
@@ -64,7 +66,27 @@ fn main() {
         std::process::exit(2);
     };
 
-    match inspect_existing_server(&dir) {
+    let (profile_res, access_res, config_res) = std::thread::scope(|scope| {
+        let dir_ref = &dir;
+        let server_task = scope.spawn(move || inspect_existing_server(dir_ref));
+        let access_task = scope.spawn(move || scan_pack_access_rules(dir_ref));
+        let config_task = scope.spawn(move || inspect_pack_configs(dir_ref));
+        (
+            server_task.join().unwrap_or_else(|_| {
+                Err(mchyper_mmt::pack_import::ImportError::Io(
+                    "pack inspection worker panicked".to_string(),
+                ))
+            }),
+            access_task.join().unwrap_or_else(|_| {
+                Err(std::io::Error::other("access widener worker panicked"))
+            }),
+            config_task.join().unwrap_or_else(|_| {
+                Err(std::io::Error::other("pack config worker panicked"))
+            }),
+        )
+    });
+
+    match profile_res {
         Ok(profile) => {
             let plan = analyze_coexistence(&profile);
             let mixin_configs: usize = profile.mods.iter().map(|m| m.mixin_configs.len()).sum();
@@ -116,6 +138,23 @@ fn main() {
                 profile.has_kubejs,
                 profile.has_datapacks,
                 start.elapsed().as_millis()
+            );
+            let (at_rules, aw_files) = match &access_res {
+                Ok(access_plan) => (access_plan.merged_rules.len(), access_plan.aw_files_found),
+                Err(_) => (0, 0),
+            };
+            let (config_files, kubejs_scripts, kubejs_recipe_hooks, datapacks) = match &config_res {
+                Ok(inv) => (
+                    inv.config_files,
+                    inv.total_kubejs_scripts(),
+                    inv.kubejs_recipe_hooks,
+                    inv.datapacks,
+                ),
+                Err(_) => (0, 0, 0, 0),
+            };
+            println!(
+                "pack_details: at_rules={} aw_files={} config_files={} kubejs_scripts={} kubejs_recipe_hooks={} datapacks={}",
+                at_rules, aw_files, config_files, kubejs_scripts, kubejs_recipe_hooks, datapacks
             );
         }
         Err(e) => {
