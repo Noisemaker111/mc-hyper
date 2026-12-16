@@ -11,10 +11,11 @@
 //! are skipped cleanly; emitted symbols are uniquely named
 //! `mchyper_mod_<idx>_<sanitized>` so two methods never collide.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -23,6 +24,8 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
+use mchyper_ir::classfile::{extract_jar_classes, lift_class_method, parse_class};
+use mchyper_ir::sha256::sha256;
 use mchyper_ir::{IrFunc, IrOp, IrType, IrValue};
 
 use crate::cranelift_jit::{
@@ -1422,4 +1425,492 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), AotObjectError> {
             }
         }
     }
+}
+
+// ------------------------------------------------- parallel pack AOT
+
+/// Request for [`compile_pack_jars_parallel`]: compile a whole pack of
+/// mod jars to native `.o` files, in parallel, through the disk cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackAotRequest {
+    /// Jar paths to compile (processed in deterministic filename order).
+    pub jar_paths: Vec<PathBuf>,
+    /// Directory holding the content-addressed `.o` cache.
+    pub cache_dir: PathBuf,
+    /// Server Map hash gating the cache, like [`AotDiskCache`].
+    pub map_hash: [u8; 32],
+    /// Class names/suffixes suppressed by MC Hyper Trumps. Matching
+    /// classes are skipped before lifting/codegen, so suppressed
+    /// external performance patches never reach native code, and the
+    /// set is folded into the cache key so changing it invalidates.
+    pub suppressed_classes: BTreeSet<String>,
+    /// Worker threads; `0` means auto (`available_parallelism`).
+    pub threads: usize,
+}
+
+impl PackAotRequest {
+    /// Creates a request from its parts.
+    pub fn new(
+        jar_paths: Vec<PathBuf>,
+        cache_dir: PathBuf,
+        map_hash: [u8; 32],
+        suppressed_classes: BTreeSet<String>,
+        threads: usize,
+    ) -> Self {
+        Self {
+            jar_paths,
+            cache_dir,
+            map_hash,
+            suppressed_classes,
+            threads,
+        }
+    }
+}
+
+/// Per-jar receipt inside a [`PackAotSummary`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JarAotReceipt {
+    /// Jar file name (the sort key for `per_jar`).
+    pub jar_name: String,
+    /// Full jar path as requested.
+    pub jar_path: PathBuf,
+    /// True when the `.o` was loaded straight from the disk cache.
+    pub cache_hit: bool,
+    /// Methods actually emitted into the `.o` (from the cache sidecar
+    /// on a hit, so warm runs report the true count uncompiled).
+    pub methods_compiled: usize,
+    /// Classes skipped by the suppression filter for this jar.
+    pub classes_suppressed: usize,
+    /// Emitted `.o` size in bytes.
+    pub object_bytes: usize,
+    /// Cache path of the `.o` file.
+    pub object_path: PathBuf,
+    /// Wall-clock milliseconds spent on this jar.
+    pub elapsed_ms: u64,
+}
+
+/// Summary of one [`compile_pack_jars_parallel`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackAotSummary {
+    /// Jars in the request (all of them are processed).
+    pub jars_processed: usize,
+    /// Jars compiled cold (cache miss) in this run.
+    pub jars_compiled_cold: usize,
+    /// Jars served from the warm disk cache in this run.
+    pub jars_cache_hit: usize,
+    /// Sum of emitted methods across all jars.
+    pub methods_compiled: usize,
+    /// Sum of classes skipped by the suppression filter.
+    pub classes_suppressed: usize,
+    /// Sum of `.o` sizes across all jars, in bytes.
+    pub total_object_bytes: usize,
+    /// Wall-clock milliseconds for the whole pack run.
+    pub elapsed_ms: u64,
+    /// One receipt per jar, sorted deterministically by jar filename.
+    pub per_jar: Vec<JarAotReceipt>,
+}
+
+fn millis_since(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Hash of the suppression set (length-prefixed, BTreeSet order), so
+/// any change to the rules produces a different cache key.
+fn suppressed_hash(suppressed: &BTreeSet<String>) -> [u8; 32] {
+    let mut buf = Vec::new();
+    for name in suppressed {
+        let len = u64::try_from(name.len()).unwrap_or(u64::MAX);
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(0);
+    }
+    sha256(&buf)
+}
+
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x
+}
+
+/// Fast content hash over every jar byte, expanded to the 32-byte
+/// cache-key shape [`AotDiskCache::cache_path`] expects. Non-
+/// cryptographic by design: warm runs must stay in milliseconds even
+/// in debug builds, where SHA-256 over a whole pack costs ~50x more
+/// than reading the jars. Both lanes fold every 8-byte word (in
+/// order, with avalanching) plus the tail and total length, so any
+/// changed byte produces a different key with overwhelming
+/// probability; the Server Map and suppression hashes are still
+/// SHA-256 below.
+fn content_hash(bytes: &[u8]) -> [u8; 32] {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let mut lane_a = 0x9e37_79b9_7f4a_7c15u64 ^ len;
+    let mut lane_b = 0xc2b2_ae3d_27d4_eb4fu64 ^ len.rotate_left(32);
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for word in chunks {
+        let v = u64::from_le_bytes(*word);
+        lane_a = mix64(lane_a ^ v).rotate_left(27) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        lane_b = mix64(lane_b.wrapping_add(v.rotate_left(31)))
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    let mut tail_word = 0u64;
+    for (i, byte) in tail.iter().enumerate() {
+        tail_word |= u64::from(*byte) << (8 * i);
+    }
+    lane_a = mix64(lane_a ^ tail_word);
+    lane_b = mix64(lane_b.wrapping_add(tail_word.rotate_left(17)));
+    let mut out = [0u8; 32];
+    let mut state = lane_a ^ lane_b.rotate_left(32);
+    for i in 0..4 {
+        state = mix64(state ^ 0x9e37_79b9_7f4a_7c15);
+        out[i * 8..i * 8 + 8].copy_from_slice(&state.to_le_bytes());
+    }
+    out
+}
+
+fn combined_map_hash(map_hash: &[u8; 32], suppressed: &BTreeSet<String>) -> [u8; 32] {
+    let mut buf = [0u8; 64];
+    buf[..32].copy_from_slice(map_hash);
+    buf[32..].copy_from_slice(&suppressed_hash(suppressed));
+    sha256(&buf)
+}
+
+/// Whether `class` (internal `a/b/C` or dotted `a.b.C`) matches a
+/// suppressed entry exactly, by simple name, or by `/`-suffixed path.
+fn is_suppressed_class(class: &str, suppressed: &BTreeSet<String>) -> bool {
+    if suppressed.is_empty() {
+        return false;
+    }
+    let class_norm = class.trim().trim_start_matches('/').replace('.', "/");
+    let simple = class_norm.rsplit('/').next().unwrap_or(&class_norm);
+    suppressed.iter().any(|raw| {
+        let pat = raw.trim().trim_start_matches(['/', '.']).replace('.', "/");
+        pat == class_norm || pat == simple || class_norm.ends_with(&format!("/{pat}"))
+    })
+}
+
+fn pack_module_name(path: &Path) -> String {
+    let stem = path.file_stem().map_or_else(
+        || "jar".to_string(),
+        |s| s.to_string_lossy().into_owned(),
+    );
+    let sanitized: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "jar".to_string()
+    } else {
+        sanitized
+    }
+}
+
+fn read_object_header(path: &Path) -> Option<[u8; 4]> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 4];
+    file.read_exact(&mut header).ok()?;
+    Some(header)
+}
+
+/// `(methods, classes_suppressed)` sidecar written beside each pack
+/// `.o`; falls back to the single-count `.meta` of [`AotDiskCache`].
+fn read_pack_meta(object_path: &Path) -> (usize, usize) {
+    let packmeta_path = object_path.with_extension("packmeta");
+    if let Ok(text) = std::fs::read_to_string(&packmeta_path) {
+        let mut parts = text.split_whitespace();
+        if let (Some(methods), Some(suppressed)) = (parts.next(), parts.next())
+            && let (Ok(methods), Ok(suppressed)) =
+                (methods.parse::<usize>(), suppressed.parse::<usize>())
+        {
+            return (methods, suppressed);
+        }
+    }
+    let meta_path = object_path.with_extension("meta");
+    let methods = std::fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    (methods, 0)
+}
+
+/// A genuine empty native object (valid host magic, zero functions)
+/// for jars with no eligible unsuppressed methods, so warm runs hit
+/// the cache instead of recompiling an empty batch forever.
+fn empty_object_bytes(module_name: &str) -> Result<Vec<u8>, AotObjectError> {
+    let mut flag_builder = settings::builder();
+    flag_builder
+        .set("use_colocated_libcalls", "false")
+        .map_err(module_err)?;
+    let is_pic = if cfg!(target_arch = "x86_64") {
+        "true"
+    } else {
+        "false"
+    };
+    flag_builder.set("is_pic", is_pic).map_err(module_err)?;
+    let isa_builder = cranelift_native::builder().map_err(module_err)?;
+    let isa = isa_builder
+        .finish(settings::Flags::new(flag_builder))
+        .map_err(module_err)?;
+    let builder = ObjectBuilder::new(isa, module_name.to_string(), default_libcall_names())
+        .map_err(module_err)?;
+    let module = ObjectModule::new(builder);
+    let bytes = module.finish().emit().map_err(module_err)?;
+    if !is_valid_object_magic(&bytes) {
+        return Err(AotObjectError::InvalidObject(format!(
+            "empty object for module `{module_name}` lacks host magic"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn compile_one_jar(
+    path: &Path,
+    cache_dir: &Path,
+    combined_map: &[u8; 32],
+    suppressed: &BTreeSet<String>,
+) -> Result<JarAotReceipt, AotObjectError> {
+    let started = Instant::now();
+    let jar_name = path.file_name().map_or_else(
+        || path.to_string_lossy().into_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let module_name = pack_module_name(path);
+    let jar_bytes = std::fs::read(path)?;
+    let artifact_hash = content_hash(&jar_bytes);
+    let object_path = AotDiskCache::cache_path(cache_dir, &artifact_hash, combined_map);
+
+    // Warm path: validate magic from the header only, never re-lift.
+    if let Ok(metadata) = std::fs::metadata(&object_path)
+        && metadata.is_file()
+        && let Some(header) = read_object_header(&object_path)
+        && is_valid_object_magic(&header)
+    {
+        let (methods, classes_suppressed) = read_pack_meta(&object_path);
+        return Ok(JarAotReceipt {
+            jar_name,
+            jar_path: path.to_path_buf(),
+            cache_hit: true,
+            methods_compiled: methods,
+            classes_suppressed,
+            object_bytes: usize::try_from(metadata.len()).unwrap_or(usize::MAX),
+            object_path,
+            elapsed_ms: millis_since(started),
+        });
+    }
+
+    // Cold path: lift every coded method, skipping suppressed classes
+    // before any lifting or codegen touches them.
+    let mut names: Vec<String> = Vec::new();
+    let mut lifted: Vec<IrFunc> = Vec::new();
+    let mut classes_suppressed = 0usize;
+    let classes = extract_jar_classes(&jar_bytes).unwrap_or_default();
+    for (entry_name, class_bytes) in &classes {
+        let entry_class = entry_name.strip_suffix(".class").unwrap_or(entry_name.as_str());
+        if is_suppressed_class(entry_class, suppressed) {
+            classes_suppressed += 1;
+            continue;
+        }
+        let Ok(parsed) = parse_class(class_bytes) else {
+            continue;
+        };
+        if is_suppressed_class(&parsed.name, suppressed) {
+            classes_suppressed += 1;
+            continue;
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        for method in &parsed.methods {
+            if method.code.is_none() || !seen.insert(method.name.as_str()) {
+                continue;
+            }
+            if let Ok(func) = lift_class_method(&parsed, &method.name) {
+                names.push(format!("{}.{}", parsed.name, method.name));
+                lifted.push(func);
+            }
+        }
+    }
+
+    let funcs: Vec<(&str, &IrFunc, usize)> = names
+        .iter()
+        .zip(&lifted)
+        .map(|(name, func)| (name.as_str(), func, 0usize))
+        .collect();
+    let compiler = AotObjectCompiler::new();
+    let (bytes, emitted) = match compiler.compile_batch_counted(&module_name, &funcs) {
+        Ok(pair) => pair,
+        Err(_compile_err) => {
+            // No eligible unsuppressed method (or every candidate was
+            // skipped by the batch compiler): still cache a valid
+            // empty object so the pack run stays deterministic.
+            (empty_object_bytes(&module_name)?, 0)
+        }
+    };
+    if !is_valid_object_magic(&bytes) {
+        return Err(AotObjectError::InvalidObject(format!(
+            "compiled object for jar `{}` lacks host magic",
+            path.display()
+        )));
+    }
+    std::fs::create_dir_all(cache_dir)?;
+    write_atomically(&object_path, &bytes)?;
+    let meta_path = object_path.with_extension("meta");
+    write_atomically(&meta_path, format!("{emitted}\n").as_bytes())?;
+    let packmeta_path = object_path.with_extension("packmeta");
+    write_atomically(
+        &packmeta_path,
+        format!("{emitted} {classes_suppressed}\n").as_bytes(),
+    )?;
+    Ok(JarAotReceipt {
+        jar_name,
+        jar_path: path.to_path_buf(),
+        cache_hit: false,
+        methods_compiled: emitted,
+        classes_suppressed,
+        object_bytes: bytes.len(),
+        object_path,
+        elapsed_ms: millis_since(started),
+    })
+}
+
+/// Compiles a whole pack of jars to cached native `.o` files in
+/// parallel (`std::thread::scope`, no external crates). Each jar is
+/// content-hashed over its bytes plus `map_hash` plus the suppression
+/// set, so flipping the Server Map or the MC Hyper Trumps rules
+/// invalidates cleanly; warm jars are served from disk with no
+/// re-lifting. Writes are atomic (unique temp name + rename), so
+/// parallel workers never clobber each other.
+pub fn compile_pack_jars_parallel(
+    req: &PackAotRequest,
+) -> Result<PackAotSummary, AotObjectError> {
+    let started = Instant::now();
+    let mut sorted_paths: Vec<&PathBuf> = req.jar_paths.iter().collect();
+    sorted_paths.sort_by(|a, b| {
+        let an = a.file_name().unwrap_or_default();
+        let bn = b.file_name().unwrap_or_default();
+        an.cmp(bn).then_with(|| a.cmp(b))
+    });
+    const MAX_WORKERS: usize = 32;
+    let requested = if req.threads == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        req.threads
+    };
+    let threads = requested.clamp(1, MAX_WORKERS).min(sorted_paths.len().max(1));
+    std::fs::create_dir_all(&req.cache_dir)?;
+    let combined_map = combined_map_hash(&req.map_hash, &req.suppressed_classes);
+
+    let receipts: Vec<JarAotReceipt> = if threads <= 1 {
+        sorted_paths
+            .iter()
+            .map(|path| {
+                compile_one_jar(
+                    path.as_path(),
+                    &req.cache_dir,
+                    &combined_map,
+                    &req.suppressed_classes,
+                )
+            })
+            .collect::<Result<Vec<_>, AotObjectError>>()?
+    } else {
+        // Atomic work-stealing over the deterministic sorted slice:
+        // jar sizes vary wildly, so workers claim the next jar.
+        let next = AtomicUsize::new(0);
+        let worker_results = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..threads {
+                let items_ref = &sorted_paths;
+                let next_ref = &next;
+                let cache_ref = &req.cache_dir;
+                let combined_ref = &combined_map;
+                let suppressed_ref = &req.suppressed_classes;
+                handles.push(scope.spawn(move || {
+                    let mut mine: Vec<(usize, Result<JarAotReceipt, AotObjectError>)> =
+                        Vec::new();
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items_ref.get(idx) else {
+                            break;
+                        };
+                        mine.push((
+                            idx,
+                            compile_one_jar(
+                                item.as_path(),
+                                cache_ref,
+                                combined_ref,
+                                suppressed_ref,
+                            ),
+                        ));
+                    }
+                    mine
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| AotObjectError::Cranelift("pack AOT worker panicked".into()))
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut slots: Vec<Option<Result<JarAotReceipt, AotObjectError>>> = Vec::new();
+        slots.resize_with(sorted_paths.len(), || None);
+        for worker in worker_results {
+            for (idx, result) in worker? {
+                match slots.get_mut(idx) {
+                    Some(slot) => *slot = Some(result),
+                    None => {
+                        return Err(AotObjectError::Cranelift(
+                            "pack AOT worker index out of range".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        let mut out: Vec<JarAotReceipt> = Vec::with_capacity(sorted_paths.len());
+        for slot in slots {
+            match slot {
+                Some(result) => out.push(result?),
+                None => {
+                    return Err(AotObjectError::Cranelift(
+                        "pack AOT worker result missing".into(),
+                    ));
+                }
+            }
+        }
+        out
+    };
+
+    let mut summary = PackAotSummary {
+        jars_processed: receipts.len(),
+        jars_compiled_cold: 0,
+        jars_cache_hit: 0,
+        methods_compiled: 0,
+        classes_suppressed: 0,
+        total_object_bytes: 0,
+        elapsed_ms: 0,
+        per_jar: receipts,
+    };
+    for receipt in &summary.per_jar {
+        if receipt.cache_hit {
+            summary.jars_cache_hit += 1;
+        } else {
+            summary.jars_compiled_cold += 1;
+        }
+        summary.methods_compiled += receipt.methods_compiled;
+        summary.classes_suppressed += receipt.classes_suppressed;
+        summary.total_object_bytes += receipt.object_bytes;
+    }
+    summary.elapsed_ms = millis_since(started);
+    Ok(summary)
 }
