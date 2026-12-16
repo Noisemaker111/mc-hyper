@@ -316,9 +316,10 @@ fn synthetic_giant_method_guard_and_policy_cache_invalidation_proof() {
         direct_guarded, 2,
         "3,500-inst and 300-block methods both guarded"
     );
+    let direct_budget_ms: u128 = if cfg!(debug_assertions) { 500 } else { 50 };
     assert!(
-        direct_ms < 50,
-        "direct giant-method guard took {direct_ms} ms (want < 50 ms)"
+        direct_ms < direct_budget_ms,
+        "direct giant-method guard took {direct_ms} ms (want < {direct_budget_ms} ms)"
     );
     assert!(contains_subslice(&direct_bytes, b"Table_alpha"));
     assert!(contains_subslice(&direct_bytes, b"Table_beta"));
