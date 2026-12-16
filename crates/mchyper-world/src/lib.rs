@@ -16,6 +16,7 @@ pub mod multi_dim_loader;
 pub mod nbt;
 pub mod palette;
 pub mod playerdata;
+pub mod redstone;
 pub mod save_coordinator;
 pub mod sim;
 pub mod terrain;
