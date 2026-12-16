@@ -8,11 +8,16 @@ use std::collections::{HashMap, HashSet};
 use mchyper_ir::{IrFunc, IrOp, IrValue};
 
 use crate::f2345;
+use crate::f6_to_f12;
 use crate::map_jsonl::ServerMapCorpus;
 use crate::FixFamily;
 
 pub use f2345::{
     HOOK_F2_DIRTY_WALK, HOOK_F3_COALESCE_NOTIFY, HOOK_F4_ROUTE_SLOT, HOOK_F5_SHOULD_POLL,
+};
+pub use f6_to_f12::{
+    scalarize_ir_func, HOOK_F6_SCAN_SECTION, HOOK_F7_GRID_DELTA, HOOK_F8_TICK_BELTS,
+    HOOK_F9_QUERY_AABB, HOOK_F10_PATH_STEP, HOOK_F11_MATCH_RECIPE, HOOK_F12_SCALARIZE,
 };
 
 /// Canonical F1 host hook: allocate an indexed list.
@@ -36,6 +41,10 @@ pub struct OptStats {
     pub f1_ops_rewritten: usize,
     /// `CallHost` hooks rewritten to canonical `HOOK_F2`..`HOOK_F5` ids.
     pub f2345_ops_rewritten: usize,
+    /// `CallHost` hooks rewritten to canonical `HOOK_F6`..`HOOK_F12` ids.
+    pub f6_to_f12_ops_rewritten: usize,
+    /// Instructions removed by the F12 scalarization pass.
+    pub f12_insts_removed: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -456,16 +465,64 @@ pub fn rewrite_f2345_server_map_hooks(func: &mut IrFunc, corpus: &ServerMapCorpu
     rewritten
 }
 
-/// Runs constant folding, the F1 indexed-list rewrite, the F2–F5
-/// Server Map hook rewrite, dead-code elimination, then fail-closed
-/// Server Map binding on a clone of `func`. A structural F1 rewrite
-/// binds `F1IndexedList` even with no corpus row.
+/// Rewrites structural `CallHost` hooks to the canonical F6–F12 hook
+/// ids (406–412) when the Server Map proves `func`'s shape under an
+/// enabled `F6SectionBitmask`..`F12Scalarize` row. Already-canonical
+/// F1 (101–105) and F2–F5 (402–405) hooks are left untouched.
+/// Returns the number of hooks rewritten.
+pub fn rewrite_f6_to_f12_server_map_hooks(func: &mut IrFunc, corpus: &ServerMapCorpus) -> usize {
+    let Some(row) = corpus.lookup(&func.shape) else {
+        return 0;
+    };
+    let hook = match row.family {
+        FixFamily::F6SectionBitmask => f6_to_f12::HOOK_F6_SCAN_SECTION,
+        FixFamily::F7StorageDelta => f6_to_f12::HOOK_F7_GRID_DELTA,
+        FixFamily::F8SoaKinetic => f6_to_f12::HOOK_F8_TICK_BELTS,
+        FixFamily::F9SpatialGrid => f6_to_f12::HOOK_F9_QUERY_AABB,
+        FixFamily::F10PathBackoff => f6_to_f12::HOOK_F10_PATH_STEP,
+        FixFamily::F11RecipeIndex => f6_to_f12::HOOK_F11_MATCH_RECIPE,
+        FixFamily::F12Scalarize => f6_to_f12::HOOK_F12_SCALARIZE,
+        _ => return 0,
+    };
+    let mut rewritten = 0usize;
+    for block in &mut func.blocks {
+        for inst in &mut block.insts {
+            if let IrOp::CallHost {
+                hook_id,
+                arg0,
+                arg1,
+            } = inst.op
+                && hook_id != hook
+                && !(HOOK_INDEXED_LIST_NEW..=HOOK_INDEXED_LIST_LEN).contains(&hook_id)
+                && !(f2345::HOOK_F2_DIRTY_WALK..=f2345::HOOK_F5_SHOULD_POLL).contains(&hook_id)
+                && !(HOOK_F6_SCAN_SECTION..=HOOK_F12_SCALARIZE).contains(&hook_id)
+            {
+                inst.op = IrOp::CallHost {
+                    hook_id: hook,
+                    arg0,
+                    arg1,
+                };
+                rewritten += 1;
+            }
+        }
+    }
+    rewritten
+}
+
+/// Runs constant folding, the F1 indexed-list rewrite, the F2–F5 and
+/// F6–F12 Server Map hook rewrites, dead-code elimination, and the
+/// F12 scalarization pass, then fail-closed Server Map binding on a
+/// clone of `func`. A structural F1 rewrite binds `F1IndexedList`
+/// even with no corpus row; F12 scalarization is structural and runs
+/// regardless of corpus binding.
 pub fn optimize_func(func: &IrFunc, corpus: &ServerMapCorpus) -> (IrFunc, OptStats) {
     let mut out = func.clone();
     let constants_folded = fold_constants(&mut out);
     let f1_ops_rewritten = rewrite_f1_indexed_lists(&mut out, corpus);
     let f2345_ops_rewritten = rewrite_f2345_server_map_hooks(&mut out, corpus);
+    let f6_to_f12_ops_rewritten = rewrite_f6_to_f12_server_map_hooks(&mut out, corpus);
     let dead_insts_removed = eliminate_dead(&mut out);
+    let f12_insts_removed = scalarize_ir_func(&mut out);
     let server_map_applied = corpus
         .lookup(&func.shape)
         .map(|row| row.family)
@@ -478,6 +535,8 @@ pub fn optimize_func(func: &IrFunc, corpus: &ServerMapCorpus) -> (IrFunc, OptSta
             server_map_applied,
             f1_ops_rewritten,
             f2345_ops_rewritten,
+            f6_to_f12_ops_rewritten,
+            f12_insts_removed,
         },
     )
 }

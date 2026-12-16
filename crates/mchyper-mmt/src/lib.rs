@@ -7,6 +7,7 @@
 pub mod bundle;
 pub mod events;
 pub mod f2345;
+pub mod f6_to_f12;
 pub mod loader;
 pub mod map_jsonl;
 pub mod mixin;
@@ -37,6 +38,20 @@ pub enum FixFamily {
     F4SlotScan,
     /// F5: unchanged inventories/redstone sleep until a version bump.
     F5SleepOnUnchanged,
+    /// F6: section-palette bitmask skip for volume scanners.
+    F6SectionBitmask,
+    /// F7: incremental storage-grid delta index.
+    F7StorageDelta,
+    /// F8: flat SoA kinetic/belt contraption ticker.
+    F8SoaKinetic,
+    /// F9: spatial hash grid entity query.
+    F9SpatialGrid,
+    /// F10: trapped-mob pathfinding backoff.
+    F10PathBackoff,
+    /// F11: hash-indexed recipe lookup.
+    F11RecipeIndex,
+    /// F12: value-type scalarization (IR identity/CSE) pass.
+    F12Scalarize,
 }
 
 impl FixFamily {
