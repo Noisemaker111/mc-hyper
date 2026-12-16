@@ -118,8 +118,10 @@ use mchyper_world::save_coordinator::{
     DimensionSaveBatch, PlayerSaveEntry, WorldSaveReport, WorldSaveRequest, flush_world_atomic,
 };
 use mchyper_world::sim::{PosKey, WorldSim, pos_key};
+use mchyper_world::terrain::TerrainGenerator;
 
 use crate::container_gui::{CHEST_SLOT_COUNT, ContainerWindow};
+use crate::pack_runner::DROPIN_SPAWN_SEED;
 use crate::layouts_1_21_1;
 use crate::world_store::WorldStore;
 
@@ -221,6 +223,7 @@ struct VanillaState {
     chunk_lights: HashMap<ChunkPos, ChunkLightData>,
     dimension_switches: u64,
     dim_chunks_streamed: u64,
+    dynamic_chunks_streamed: u64,
     multi_dim_world_dir: Option<PathBuf>,
     multi_dim_attempted: bool,
     multi_dim: Option<MultiDimWorld>,
@@ -489,24 +492,69 @@ fn dir_has_mca(dir: &Path) -> bool {
     dir_has_mca_direct(dir) || dir_has_mca_direct(&dir.join("region"))
 }
 
+/// Chunk-column radius streamed around a walking player (`5x5` window).
+const WALK_STREAM_RADIUS: i32 = 2;
+/// Chunks farther than this (Chebyshev) from the player are evicted.
+const WALK_EVICT_RADIUS: i32 = WALK_STREAM_RADIUS + 2;
+/// Clientbound `ForgetLevelChunk` packet id (1.21.1 Play `0x21`).
+const FORGET_LEVEL_CHUNK_PACKET_ID: i32 = 0x21;
+/// Lowest wire section Y in the 1.21.1 `-4..=19` section order.
+const MIN_WIRE_SECTION_Y: i32 = -4;
+/// Number of wire light-mask sections (`-4..=19`).
+const WIRE_SECTION_COUNT: i32 = 24;
+
+/// Builds a wire chunk packet whose sky/block light masks are derived
+/// directly from the baked [`compute_chunk_light`] nibble arrays: bit
+/// `section_y - (-4)` is set exactly when that section's 2,048-byte
+/// light array is non-zero (e.g. sky level `15` above the surface).
+fn chunk_packet_from_column(column: &ChunkColumn, has_skylight: bool) -> ChunkDataPacket {
+    let light = compute_chunk_light(column, has_skylight);
+    let mut sky_word: i64 = 0;
+    for (idx, section) in &light.sky {
+        let bit = idx.get() - MIN_WIRE_SECTION_Y;
+        if (0..WIRE_SECTION_COUNT).contains(&bit)
+            && section.as_bytes().iter().any(|byte| *byte != 0)
+        {
+            sky_word |= 1 << bit;
+        }
+    }
+    let mut block_word: i64 = 0;
+    for (idx, section) in &light.block {
+        let bit = idx.get() - MIN_WIRE_SECTION_Y;
+        if (0..WIRE_SECTION_COUNT).contains(&bit)
+            && section.as_bytes().iter().any(|byte| *byte != 0)
+        {
+            block_word |= 1 << bit;
+        }
+    }
+    ChunkDataPacket {
+        chunk_x: column.pos.x,
+        chunk_z: column.pos.z,
+        heightmaps_nbt: encode_nbt(&NbtRoot {
+            name: String::new(),
+            value: NbtCompound::new(),
+        }),
+        section_data: column.encode_all_sections_wire_1_21_1(lookup_default_state_id),
+        block_entity_count: 0,
+        sky_light_mask: if sky_word == 0 {
+            Vec::new()
+        } else {
+            vec![sky_word]
+        },
+        block_light_mask: if block_word == 0 {
+            Vec::new()
+        } else {
+            vec![block_word]
+        },
+    }
+}
+
 fn packets_and_columns_from_store(store: &WorldStore) -> (Vec<ChunkDataPacket>, Vec<ChunkColumn>) {
-    let heightmaps_nbt = encode_nbt(&NbtRoot {
-        name: String::new(),
-        value: NbtCompound::new(),
-    });
     let mut packets = Vec::new();
     let mut columns = Vec::new();
     for pos in store.loaded_chunk_positions() {
         if let Some(column) = store.decode_chunk(pos) {
-            packets.push(ChunkDataPacket {
-                chunk_x: column.pos.x,
-                chunk_z: column.pos.z,
-                heightmaps_nbt: heightmaps_nbt.clone(),
-                section_data: column.encode_all_sections_wire_1_21_1(lookup_default_state_id),
-                block_entity_count: 0,
-                sky_light_mask: Vec::new(),
-                block_light_mask: Vec::new(),
-            });
+            packets.push(chunk_packet_from_column(&column, true));
             columns.push(column);
         }
     }
@@ -527,22 +575,14 @@ fn lookup_default_state_id(block_name: &str) -> i32 {
 
 /// Encodes decoded spawn-window columns as wire chunk packets,
 /// sorted by Manhattan distance from `center` (center chunk first).
-fn packets_from_columns(columns: &[ChunkColumn], center: mchyper_core::ChunkPos) -> Vec<ChunkDataPacket> {
-    let heightmaps_nbt = encode_nbt(&NbtRoot {
-        name: String::new(),
-        value: NbtCompound::new(),
-    });
+fn packets_from_columns(
+    columns: &[ChunkColumn],
+    center: mchyper_core::ChunkPos,
+    has_skylight: bool,
+) -> Vec<ChunkDataPacket> {
     let mut packets: Vec<ChunkDataPacket> = columns
         .iter()
-        .map(|column| ChunkDataPacket {
-            chunk_x: column.pos.x,
-            chunk_z: column.pos.z,
-            heightmaps_nbt: heightmaps_nbt.clone(),
-            section_data: column.encode_all_sections_wire_1_21_1(lookup_default_state_id),
-            block_entity_count: 0,
-            sky_light_mask: Vec::new(),
-            block_light_mask: Vec::new(),
-        })
+        .map(|column| chunk_packet_from_column(column, has_skylight))
         .collect();
     packets.sort_by_key(|p| {
         (
@@ -569,7 +609,7 @@ fn level_dat_spawn_packets(
     if columns.is_empty() {
         return None;
     }
-    let packets = packets_from_columns(&columns, center);
+    let packets = packets_from_columns(&columns, center, true);
     if packets.is_empty() {
         None
     } else {
@@ -809,6 +849,7 @@ impl VanillaSessionServer {
             chunk_lights: HashMap::new(),
             dimension_switches: 0,
             dim_chunks_streamed: 0,
+            dynamic_chunks_streamed: 0,
             multi_dim_world_dir,
             multi_dim_attempted: false,
             multi_dim: None,
@@ -1132,6 +1173,13 @@ impl VanillaSessionServer {
         self.state
             .lock()
             .map_or(0, |state| state.dim_chunks_streamed)
+    }
+
+    /// Number of chunks streamed by walk-driven movement since boot.
+    pub fn dynamic_chunks_streamed(&self) -> u64 {
+        self.state
+            .lock()
+            .map_or(0, |state| state.dynamic_chunks_streamed)
     }
 
     /// The configuration this server was started with.
@@ -1519,6 +1567,8 @@ struct ConnState {
     next_window_id: u8,
     client_protocol: i32,
     status_ping_counted: bool,
+    current_chunk: Option<ChunkPos>,
+    sent_chunks: BTreeSet<ChunkPos>,
 }
 
 impl ConnState {
@@ -1539,6 +1589,8 @@ impl ConnState {
             next_window_id: 1,
             client_protocol: PROTOCOL_1_21_1,
             status_ping_counted: false,
+            current_chunk: None,
+            sent_chunks: BTreeSet::new(),
         }
     }
 
@@ -2330,6 +2382,11 @@ fn handle_play_join(
     if !join_ok {
         return false;
     }
+    conn.current_chunk = Some(chunk_pos_for_world(pos[0], pos[2]));
+    conn.sent_chunks = chunks
+        .iter()
+        .map(|chunk| ChunkPos::new(chunk.chunk_x, chunk.chunk_z))
+        .collect();
     if let Some(registry) = settings.content_registry.as_deref()
         && negotiated_sync_loader(&conn.negotiated_channels).is_some()
     {
@@ -3197,9 +3254,18 @@ fn handle_dim_command(
     let dim_chunk_packets = if window_columns.is_empty() {
         Vec::new()
     } else {
-        packets_from_columns(&window_columns, dest_chunk)
+        packets_from_columns(
+            &window_columns,
+            dest_chunk,
+            target_dim.path != "the_nether",
+        )
     };
 
+    conn.current_chunk = Some(dest_chunk);
+    conn.sent_chunks = dim_chunk_packets
+        .iter()
+        .map(|pkt| ChunkPos::new(pkt.chunk_x, pkt.chunk_z))
+        .collect();
     let respawn = RespawnS2C {
         dimension_type: dimension_type_id_for(&target_dim),
         dimension_name: target_name.clone(),
@@ -3655,6 +3721,144 @@ fn open_chest_window(state: &Arc<Mutex<VanillaState>>, conn: &mut ConnState) -> 
     slot_pkts.iter().all(|pkt| conn.writer.send(pkt))
 }
 
+#[allow(clippy::cast_possible_truncation)]
+fn chunk_pos_for_world(x: f64, z: f64) -> ChunkPos {
+    let fx = if x.is_finite() { x.floor() } else { 0.0 };
+    let fz = if z.is_finite() { z.floor() } else { 0.0 };
+    ChunkPos::new((fx as i32).div_euclid(16), (fz as i32).div_euclid(16))
+}
+
+/// Walk-driven chunk streaming: crossing into a new chunk sends the
+/// newly entered slice of the radius-2 window around the player
+/// (center chunk, batch start/finish, baked-light chunk packets),
+/// then evicts chunks beyond `radius + 2` with `ForgetLevelChunk`.
+/// Moves inside the current chunk emit nothing. A disjoint jump
+/// (windows no longer overlap) is a teleport, not a walk: tracking
+/// resets so the next walk streams around the new center, while the
+/// join/respawn/dim paths keep streaming their own windows.
+fn stream_walk_chunks(
+    state: &Arc<Mutex<VanillaState>>,
+    conn: &mut ConnState,
+    new_chunk: ChunkPos,
+) -> bool {
+    let Some(prev_chunk) = conn.current_chunk else {
+        conn.current_chunk = Some(new_chunk);
+        conn.sent_chunks.clear();
+        return true;
+    };
+    if prev_chunk == new_chunk {
+        return true;
+    }
+    conn.current_chunk = Some(new_chunk);
+    let chebyshev = (new_chunk.x - prev_chunk.x)
+        .abs()
+        .max((new_chunk.z - prev_chunk.z).abs());
+    if chebyshev > WALK_STREAM_RADIUS * 2 {
+        conn.sent_chunks.clear();
+        return true;
+    }
+    let mut target: Vec<ChunkPos> = Vec::new();
+    for cz in (new_chunk.z - WALK_STREAM_RADIUS)..=(new_chunk.z + WALK_STREAM_RADIUS) {
+        for cx in (new_chunk.x - WALK_STREAM_RADIUS)..=(new_chunk.x + WALK_STREAM_RADIUS) {
+            target.push(ChunkPos::new(cx, cz));
+        }
+    }
+    target.sort();
+    let newly_entered: Vec<ChunkPos> = target
+        .into_iter()
+        .filter(|pos| !conn.sent_chunks.contains(pos))
+        .collect();
+    let evicted: Vec<ChunkPos> = conn
+        .sent_chunks
+        .iter()
+        .copied()
+        .filter(|pos| {
+            (pos.x - new_chunk.x).abs() > WALK_EVICT_RADIUS
+                || (pos.z - new_chunk.z).abs() > WALK_EVICT_RADIUS
+        })
+        .collect();
+    if !newly_entered.is_empty() {
+        let dim = conn.current_dimension.clone();
+        let has_skylight = dim.path != "the_nether";
+        let mut columns: Vec<Option<ChunkColumn>> = vec![None; newly_entered.len()];
+        {
+            let Ok(mut guard) = state.lock() else {
+                return false;
+            };
+            if let Some(md) = ensure_multi_dim(&mut guard)
+                && md.dimension(&dim).is_some()
+                && let Err(err) = md.ensure_chunk_window(&dim, new_chunk, WALK_STREAM_RADIUS)
+            {
+                eprintln!("vanilla session walk chunk window hydration for {dim} failed: {err}");
+            }
+            for (slot, pos) in newly_entered.iter().enumerate() {
+                if dim == DimensionId::overworld()
+                    && let Some(column) = guard.loaded_chunks.get(pos)
+                {
+                    columns[slot] = Some(column.clone());
+                    continue;
+                }
+                if let Some(column) = guard
+                    .multi_dim
+                    .as_ref()
+                    .and_then(|md| md.dimension(&dim))
+                    .and_then(|dim_state| dim_state.chunks.get(pos))
+                {
+                    columns[slot] = Some(column.clone());
+                }
+            }
+        }
+        let generator = TerrainGenerator::new(DROPIN_SPAWN_SEED);
+        let packets: Vec<ChunkDataPacket> = newly_entered
+            .iter()
+            .zip(columns)
+            .map(|(pos, column)| {
+                let column = column.unwrap_or_else(|| generator.generate_chunk(*pos));
+                chunk_packet_from_column(&column, has_skylight)
+            })
+            .collect();
+        if !conn.writer.send(&SetCenterChunk {
+            chunk_x: new_chunk.x,
+            chunk_z: new_chunk.z,
+        }) {
+            return false;
+        }
+        if !conn.writer.send(&ChunkBatchStartS2C) {
+            return false;
+        }
+        for packet in &packets {
+            if !conn.writer.send(packet) {
+                return false;
+            }
+        }
+        if !conn.writer.send(&ChunkBatchFinishedS2C {
+            batch_size: i32::try_from(packets.len()).unwrap_or(i32::MAX),
+        }) {
+            return false;
+        }
+        for pos in &newly_entered {
+            conn.sent_chunks.insert(*pos);
+        }
+        if let Ok(mut guard) = state.lock() {
+            guard.dynamic_chunks_streamed = guard
+                .dynamic_chunks_streamed
+                .saturating_add(u64::try_from(newly_entered.len()).unwrap_or(u64::MAX));
+        }
+    }
+    for pos in evicted {
+        conn.sent_chunks.remove(&pos);
+        #[allow(clippy::cast_sign_loss)]
+        let packed: i64 = (i64::from(pos.z) << 32) | i64::from(pos.x as u32);
+        if !conn
+            .writer
+            .send_raw(FORGET_LEVEL_CHUNK_PACKET_ID, &packed.to_be_bytes())
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn update_pose_and_broadcast(
     state: &Arc<Mutex<VanillaState>>,
     settings: &SessionSettings,
@@ -3751,27 +3955,33 @@ fn handle_play_frame(
             let Ok(pkt) = SetPlayerPositionC2S::decode(&frame.payload) else {
                 return false;
             };
-            update_pose_and_broadcast(
+            if !update_pose_and_broadcast(
                 state,
                 settings,
                 conn,
                 Some([pkt.x, pkt.y, pkt.z]),
                 None,
                 pkt.on_ground,
-            )
+            ) {
+                return false;
+            }
+            stream_walk_chunks(state, conn, chunk_pos_for_world(pkt.x, pkt.z))
         }
         x if x == SetPlayerPositionAndRotationC2S::ID => {
             let Ok(pkt) = SetPlayerPositionAndRotationC2S::decode(&frame.payload) else {
                 return false;
             };
-            update_pose_and_broadcast(
+            if !update_pose_and_broadcast(
                 state,
                 settings,
                 conn,
                 Some([pkt.x, pkt.y, pkt.z]),
                 Some([pkt.yaw, pkt.pitch]),
                 pkt.on_ground,
-            )
+            ) {
+                return false;
+            }
+            stream_walk_chunks(state, conn, chunk_pos_for_world(pkt.x, pkt.z))
         }
         x if x == SetPlayerRotationC2S::ID => {
             let Ok(pkt) = SetPlayerRotationC2S::decode(&frame.payload) else {
