@@ -12,7 +12,8 @@ use mchyper_server::chaos_bench::{
 };
 use mchyper_server::mod_runtime::ModRuntime;
 use mchyper_server::pack_runner::{
-    format_dropin_report, inspect_pack_dir, start_dropin_server, start_dropin_vanilla_server,
+    DEFAULT_AOT_COMPILE_LIMIT, format_dropin_report, inspect_pack_dir,
+    start_dropin_server_with_world_override, start_dropin_vanilla_server_with_options,
 };
 use mchyper_server::server::{HyperServer, ServerConfig, serve};
 use mchyper_server::vanilla_session::{VanillaSessionConfig, VanillaSessionServer};
@@ -30,6 +31,7 @@ const SERVE_USAGE: &str = concat!(
     "       --serve --vanilla --bind <addr> [--world <dir>] [--max-ticks <n>]\n",
     "       --doctor <pack-dir> [--map <map.jsonl>]\n",
     "       --serve --pack <pack-dir> [--bind <addr>] [--vanilla] [--max-ticks <n>]\n",
+    "       [--world <world-dir>] [--aot-limit <n>]\n",
     "       --bench-scale [--ticks 100]"
 );
 
@@ -81,13 +83,14 @@ fn run_serve(args: &[String]) -> ExitCode {
     let mut max_ticks: Option<u64> = None;
     let mut pack_dir: Option<PathBuf> = None;
     let mut bind_override: Option<String> = None;
+    let mut aot_limit: usize = DEFAULT_AOT_COMPILE_LIMIT;
     let mut index = 0usize;
     while index < args.len() {
         let flag = args[index].as_str();
         index += 1;
         match flag {
             "--bind" | "--world" | "--motd" | "--max-ticks" | "--max-players"
-            | "--view-distance" | "--mods" | "--map" | "--pack" => {
+            | "--view-distance" | "--mods" | "--map" | "--pack" | "--aot-limit" => {
                 let Some(value) = args.get(index) else {
                     return usage_error(&format!("missing value for {flag}"));
                 };
@@ -120,6 +123,12 @@ fn run_serve(args: &[String]) -> ExitCode {
                     },
                     "--mods" => config.mods_dir = Some(PathBuf::from(value)),
                     "--map" => config.server_map = Some(PathBuf::from(value)),
+                    "--aot-limit" => match value.parse::<usize>() {
+                        Ok(parsed) => aot_limit = parsed,
+                        Err(error) => {
+                            return usage_error(&format!("invalid --aot-limit value: {error}"));
+                        }
+                    },
                     _ => return usage_error(&format!("unknown flag: {flag}")),
                 }
             }
@@ -130,7 +139,14 @@ fn run_serve(args: &[String]) -> ExitCode {
     // Drop-in mode: boot directly on an existing server folder,
     // inheriting its server.properties; pack files are never saved over.
     if let Some(pack_dir) = pack_dir {
-        return run_serve_pack(&pack_dir, bind_override.as_deref(), vanilla, max_ticks);
+        return run_serve_pack(
+            &pack_dir,
+            bind_override.as_deref(),
+            vanilla,
+            max_ticks,
+            config.world_dir.as_deref(),
+            aot_limit,
+        );
     }
     // A fresh empty `--world` dir gets playable procedural terrain
     // before the server opens it, so first boot streams real chunks.
@@ -244,16 +260,27 @@ fn run_doctor(args: &[String]) -> ExitCode {
     }
 }
 
-/// `--serve --pack <pack-dir> --vanilla`: unified drop-in runtime —
-/// exact Vanilla 1.21.1 session inherited from `server.properties`,
-/// coexistence banner at startup, AOT-cache readiness recorded in
-/// `.runs/aot-cache`, and the pack folder never written.
+/// `--serve --pack <pack-dir> --vanilla [--world <dir>] [--aot-limit <n>]`:
+/// unified drop-in runtime — exact Vanilla 1.21.1 session inherited
+/// from `server.properties`, coexistence banner at startup, real
+/// mod jars compiled to native `.o` files in `.runs/aot-cache`
+/// (external, up to `aot_limit` jars), an optional external
+/// `--world` `.mca` directory streamed read-safely instead of the
+/// pack's own level folder, and the pack folder never written.
 fn run_serve_pack_vanilla(
     pack_dir: &std::path::Path,
     bind_override: Option<&str>,
     max_ticks: Option<u64>,
+    world_override: Option<&std::path::Path>,
+    aot_limit: usize,
 ) -> ExitCode {
-    match start_dropin_vanilla_server(pack_dir, bind_override) {
+    match start_dropin_vanilla_server_with_options(
+        pack_dir,
+        bind_override,
+        None,
+        world_override,
+        aot_limit,
+    ) {
         Ok(session) => {
             println!("{}", format_dropin_report(session.report()));
             println!("{}", session.banner());
@@ -285,14 +312,23 @@ fn run_serve_pack(
     bind_override: Option<&str>,
     vanilla: bool,
     max_ticks: Option<u64>,
+    world_override: Option<&std::path::Path>,
+    aot_limit: usize,
 ) -> ExitCode {
     // Unified drop-in vanilla runtime: exact VanillaSessionServer
     // configured from the pack's server.properties, coexistence
     // banner at startup, pack folder strictly read-only.
     if vanilla {
-        return run_serve_pack_vanilla(pack_dir, bind_override, max_ticks);
+        return run_serve_pack_vanilla(
+            pack_dir,
+            bind_override,
+            max_ticks,
+            world_override,
+            aot_limit,
+        );
     }
-    match start_dropin_server(pack_dir, bind_override, vanilla) {
+    match start_dropin_server_with_world_override(pack_dir, bind_override, vanilla, world_override)
+    {
         Ok((report, server)) => {
             println!("{}", format_dropin_report(&report));
             println!(

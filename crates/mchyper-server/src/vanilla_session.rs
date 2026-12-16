@@ -8,7 +8,11 @@
 //! Handshaking -> LoginStart -> `SetCompression(256)` -> LoginSuccess
 //! -> LoginAcknowledged -> Configuration (`SelectKnownPacks`, all 11
 //! `full_vanilla_1_21_1_registries()`, `UpdateTags`,
-//! `FinishConfiguration`) -> Play (`VanillaPlayLoginS2C`,
+//! `FinishConfiguration`; a modded client may additionally send a
+//! Configuration `CustomPayloadC2S` (`0x02`) advertising plugin
+//! channels at any point in this phase — advertised channels are
+//! recorded in `negotiated_channels()` and answered with a
+//! clientbound `CustomPayloadS2C` (`0x01`)) -> Play (`VanillaPlayLoginS2C`,
 //! `SetDefaultSpawnPositionS2C`, `SetHeldItemS2C`, `GameEventS2C(13)`,
 //! `SetCenterChunk`, `ChunkBatchStartS2C`, real `.mca`-decoded
 //! compressed `ChunkDataPacket`s, `ChunkBatchFinishedS2C`,
@@ -40,6 +44,9 @@ use mchyper_proto::packets::{
     LoginStart, LoginSuccess, Packet, PingRequest, PongResponse, SetCenterChunk, SetCompression,
     StatusRequest, StatusResponse, SynchronizePlayerPosition,
 };
+use mchyper_proto::plugin_channel::{
+    CustomPayloadPacket, decode_register_channels, encode_register_channels,
+};
 use mchyper_proto::vanilla_1_21_1::{
     AcknowledgeBlockChangeS2C, ChatCommandC2S, ChunkBatchFinishedS2C, ChunkBatchReceivedC2S,
     ChunkBatchStartS2C, ConfirmTeleportationC2S, GAME_EVENT_START_WAITING_FOR_LEVEL_CHUNKS,
@@ -61,6 +68,20 @@ pub const PLACE_BLOCK_STATE: i32 = 1;
 pub const PLAY_KEEP_ALIVE_ID: i64 = 0x1211_CAFE_0001;
 /// Y coordinate of the desktop join `SynchronizePlayerPosition`.
 pub const DESKTOP_JOIN_Y: f64 = 82.0;
+/// Serverbound Configuration custom-payload packet id (`0x02`):
+/// modded clients advertise plugin channels here during
+/// Configuration without disturbing the vanilla registry flow.
+pub const CONFIG_CUSTOM_PAYLOAD_C2S_ID: i32 = 0x02;
+/// Clientbound Configuration custom-payload packet id (`0x01`):
+/// server replies to a channel registration with its own
+/// `minecraft:register` payload on this id.
+pub const CONFIG_CUSTOM_PAYLOAD_S2C_ID: i32 = 0x01;
+/// Vanilla/Bukkit channel-registration channel name.
+pub const CHANNEL_MINECRAFT_REGISTER: &str = "minecraft:register";
+/// NeoForge channel-registration channel name.
+pub const CHANNEL_NEOFORGE_REGISTER: &str = "neoforge:register";
+/// Fabric registry-sync channel name.
+pub const CHANNEL_FABRIC_REGISTRY_SYNC: &str = "fabric:registry/sync";
 
 #[derive(Debug, Default)]
 struct VanillaState {
@@ -72,6 +93,9 @@ struct VanillaState {
     teleports_confirmed: u64,
     chunk_batches_acked: u64,
     keep_alives_acked: u64,
+    /// Channels advertised by modded clients during Configuration,
+    /// deduplicated in first-advertised order.
+    negotiated_channels: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,6 +378,7 @@ impl VanillaSessionServer {
             teleports_confirmed: 0,
             chunk_batches_acked: 0,
             keep_alives_acked: 0,
+            negotiated_channels: Vec::new(),
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_state = Arc::clone(&state);
@@ -368,9 +393,7 @@ impl VanillaSessionServer {
                 .iter()
                 .map(|(name, response)| {
                     (
-                        name.trim_start_matches('/')
-                            .trim()
-                            .to_ascii_lowercase(),
+                        name.trim_start_matches('/').trim().to_ascii_lowercase(),
                         response.clone(),
                     )
                 })
@@ -470,6 +493,17 @@ impl VanillaSessionServer {
         self.state.lock().map_or(0, |state| state.keep_alives_acked)
     }
 
+    /// Custom channels advertised by connecting clients during
+    /// Configuration (`minecraft:register` / `neoforge:register`
+    /// registration lists and direct channel payloads such as
+    /// `fabric:registry/sync`), deduplicated in first-advertised
+    /// order. Empty for vanilla clients that send no custom payloads.
+    pub fn negotiated_channels(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .map_or_else(|_| Vec::new(), |state| state.negotiated_channels.clone())
+    }
+
     /// Number of `RegistryDataS2C` packets sent in Configuration
     /// (11 on the desktop path, 5 on the legacy path).
     pub fn registry_count(&self) -> usize {
@@ -523,6 +557,69 @@ fn send_packet<P: Packet>(stream: &mut TcpStream, packet: &P, threshold: Option<
         None => encode_frame(P::ID, &packet.encode()),
     };
     stream.write_all(&frame).is_ok() && stream.flush().is_ok()
+}
+
+/// Sends one raw packet (id + payload bytes) with threshold framing.
+fn send_raw_packet(
+    stream: &mut TcpStream,
+    packet_id: i32,
+    payload: &[u8],
+    threshold: Option<i32>,
+) -> bool {
+    let frame = match threshold {
+        Some(thr) => match encode_compressed_frame(packet_id, payload, thr) {
+            Ok(frame) => frame,
+            Err(_) => return false,
+        },
+        None => encode_frame(packet_id, payload),
+    };
+    stream.write_all(&frame).is_ok() && stream.flush().is_ok()
+}
+
+/// Whether `channel` carries a NUL-delimited registration list.
+fn is_register_channel(channel: &str) -> bool {
+    channel.eq_ignore_ascii_case(CHANNEL_MINECRAFT_REGISTER)
+        || channel.eq_ignore_ascii_case(CHANNEL_NEOFORGE_REGISTER)
+        || channel == "REGISTER"
+}
+
+/// Handles one Configuration `CustomPayloadC2S` (`0x02`) from a
+/// modded client: parses the advertised channels with
+/// `mchyper_proto::plugin_channel`, records them in
+/// [`VanillaState::negotiated_channels`], and replies with a valid
+/// clientbound `CustomPayloadS2C` (`0x01`) `minecraft:register`
+/// packet — never disconnecting, and leaving the vanilla
+/// Configuration flow untouched. Malformed payloads are ignored.
+fn handle_configuration_custom_payload(
+    stream: &mut TcpStream,
+    state: &Arc<Mutex<VanillaState>>,
+    payload: &[u8],
+    threshold: Option<i32>,
+) -> bool {
+    let Ok(packet) = CustomPayloadPacket::decode(payload) else {
+        return true;
+    };
+    let advertised: Vec<String> = if is_register_channel(&packet.channel) {
+        decode_register_channels(&packet.data).unwrap_or_else(|_| vec![packet.channel.clone()])
+    } else {
+        vec![packet.channel.clone()]
+    };
+    if let Ok(mut guard) = state.lock() {
+        for channel in &advertised {
+            if !channel.is_empty() && !guard.negotiated_channels.contains(channel) {
+                guard.negotiated_channels.push(channel.clone());
+            }
+        }
+    }
+    let refs: Vec<&str> = advertised.iter().map(String::as_str).collect();
+    let reply =
+        CustomPayloadPacket::new(CHANNEL_MINECRAFT_REGISTER, encode_register_channels(&refs));
+    send_raw_packet(
+        stream,
+        CONFIG_CUSTOM_PAYLOAD_S2C_ID,
+        &reply.encode(),
+        threshold,
+    )
 }
 
 fn known_packs() -> Vec<KnownPack> {
@@ -657,6 +754,17 @@ fn handle_frame(
         },
         Phase::Login => handle_login_frame(stream, settings, frame, phase, threshold),
         Phase::AwaitKnownPacks => {
+            // Modded clients may advertise plugin channels during
+            // Configuration before selecting known packs; negotiate
+            // and stay in this phase (vanilla clients never send it).
+            if frame.packet_id == CONFIG_CUSTOM_PAYLOAD_C2S_ID {
+                return handle_configuration_custom_payload(
+                    stream,
+                    state,
+                    &frame.payload,
+                    *threshold,
+                );
+            }
             if frame.packet_id != SelectKnownPacksC2S::ID {
                 return false;
             }
@@ -688,6 +796,17 @@ fn handle_frame(
             )
         }
         Phase::AwaitFinishAck => {
+            // Late modded channel advertisements (after the registry
+            // burst) negotiate the same way, without disturbing the
+            // finish-acknowledge transition into Play.
+            if frame.packet_id == CONFIG_CUSTOM_PAYLOAD_C2S_ID {
+                return handle_configuration_custom_payload(
+                    stream,
+                    state,
+                    &frame.payload,
+                    *threshold,
+                );
+            }
             if frame.packet_id != AcknowledgeFinishConfiguration::ID {
                 return false;
             }
@@ -762,11 +881,7 @@ fn handle_frame(
                     && chunks
                         .iter()
                         .all(|chunk| send_packet(stream, chunk, *threshold))
-                    && send_packet(
-                        stream,
-                        &ChunkBatchFinishedS2C { batch_size },
-                        *threshold,
-                    )
+                    && send_packet(stream, &ChunkBatchFinishedS2C { batch_size }, *threshold)
                     && send_packet(
                         stream,
                         &SynchronizePlayerPosition {
@@ -1002,8 +1117,10 @@ fn handle_play_frame(
             if let Ok(mut guard) = state.lock() {
                 guard.chat_commands += 1;
             }
-            let reply =
-                SystemChatMessageS2C::from_plain_text(&command_reply(&command.command, settings), false);
+            let reply = SystemChatMessageS2C::from_plain_text(
+                &command_reply(&command.command, settings),
+                false,
+            );
             send_packet(stream, &reply, threshold)
         }
         _ => true,

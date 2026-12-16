@@ -35,8 +35,9 @@ use mchyper_proto::vanilla_1_21_1::{
 use mchyper_server::layouts_1_21_1;
 use mchyper_server::pack_runner::{
     format_dropin_report, inspect_pack_dir, start_dropin_server,
-    start_dropin_vanilla_server_with_cache,
+    start_dropin_vanilla_server_with_cache, start_dropin_vanilla_server_with_options,
 };
+use mchyper_server::world_store::WorldStore;
 
 const ATM10_PACK: &str = "/srv/t3/.mmt/packs/atm10-8.7/server";
 const RLCRAFT_PACK: &str = "/srv/t3/.mmt/packs/rlcraft-2.9.3/server";
@@ -761,7 +762,8 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
         "plugin.yml",
         b"name: HelloPlugin\nversion: 1.0\nmain: example.HelloPlugin\ncommands:\n  hello:\n    description: Hello from the HelloPlugin plugin\n    aliases:\n      - hi\n",
     )]);
-    std::fs::write(pack.join("plugins/hello-plugin.jar"), &hello_jar).expect("write hello plugin jar");
+    std::fs::write(pack.join("plugins/hello-plugin.jar"), &hello_jar)
+        .expect("write hello plugin jar");
 
     let before = pack_file_snapshot(&pack);
     assert!(!before.is_empty(), "fixture pack must contain files");
@@ -830,19 +832,36 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
         "startup banner must print coexistence verdict: {}",
         session.banner()
     );
-    assert_eq!(session.loaded_plugins(), 1, "hello-plugin.jar must load via the plugin bridge");
-    assert_eq!(session.plugin_commands().len(), 2, "hello + alias hi must register");
+    assert_eq!(
+        session.loaded_plugins(),
+        1,
+        "hello-plugin.jar must load via the plugin bridge"
+    );
+    assert_eq!(
+        session.plugin_commands().len(),
+        2,
+        "hello + alias hi must register"
+    );
     assert!(
-        session.plugin_commands().keys().all(|key| key == "hello" || key == "hi"),
+        session
+            .plugin_commands()
+            .keys()
+            .all(|key| key == "hello" || key == "hi"),
         "plugin command keys: {:?}",
         session.plugin_commands()
     );
     assert!(
-        session.banner().contains("loaded_plugins=1 plugin_commands=2"),
+        session
+            .banner()
+            .contains("loaded_plugins=1 plugin_commands=2"),
         "startup banner must report loaded plugins/commands: {}",
         session.banner()
     );
-    assert_eq!(session.server().registry_count(), 11, "desktop path sends all 11 registries");
+    assert_eq!(
+        session.server().registry_count(),
+        11,
+        "desktop path sends all 11 registries"
+    );
     let addr = session.addr();
     let chunk_count = session.server().chunk_packets().len();
     assert!(chunk_count > 0, "vanilla session must stream chunks");
@@ -891,7 +910,11 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
     client.send_compressed(&SelectKnownPacksC2S { packs: packs.packs });
     for _ in 0..11 {
         let (id, payload) = client.read_compressed();
-        assert_eq!(id, RegistryDataS2C::ID, "all 11 RegistryData packets expected");
+        assert_eq!(
+            id,
+            RegistryDataS2C::ID,
+            "all 11 RegistryData packets expected"
+        );
         let registry = RegistryDataS2C::decode(&payload).expect("decode RegistryData");
         assert!(!registry.entries.is_empty());
     }
@@ -919,7 +942,12 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
     assert_eq!(spawn.angle, 0.0);
     let (id, payload) = client.read_compressed();
     assert_eq!(id, SetHeldItemS2C::ID);
-    assert_eq!(SetHeldItemS2C::decode(&payload).expect("decode held item").slot, 0);
+    assert_eq!(
+        SetHeldItemS2C::decode(&payload)
+            .expect("decode held item")
+            .slot,
+        0
+    );
     let (id, payload) = client.read_compressed();
     assert_eq!(id, GameEventS2C::ID);
     let game_event = GameEventS2C::decode(&payload).expect("decode game event");
@@ -942,7 +970,10 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
     let (id, payload) = client.read_compressed();
     assert_eq!(id, ChunkBatchFinishedS2C::ID);
     let finished = ChunkBatchFinishedS2C::decode(&payload).expect("decode chunk batch finished");
-    assert_eq!(finished.batch_size, i32::try_from(chunk_count).expect("chunk count fits i32"));
+    assert_eq!(
+        finished.batch_size,
+        i32::try_from(chunk_count).expect("chunk count fits i32")
+    );
     let (id, payload) = client.read_compressed();
     assert_eq!(id, SynchronizePlayerPosition::ID);
     let sync = SynchronizePlayerPosition::decode(&payload).expect("decode sync position");
@@ -952,9 +983,15 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
     assert_eq!(id, PlayKeepAliveS2C::ID);
     let keep_alive = PlayKeepAliveS2C::decode(&payload).expect("decode play keep-alive");
     assert_eq!(keep_alive.keep_alive_id, 0x1211_CAFE_0001);
-    client.send_compressed(&ConfirmTeleportationC2S { teleport_id: sync.teleport_id });
-    client.send_compressed(&ChunkBatchReceivedC2S { chunks_per_tick: 5.0 });
-    client.send_compressed(&PlayKeepAliveC2S { keep_alive_id: keep_alive.keep_alive_id });
+    client.send_compressed(&ConfirmTeleportationC2S {
+        teleport_id: sync.teleport_id,
+    });
+    client.send_compressed(&ChunkBatchReceivedC2S {
+        chunks_per_tick: 5.0,
+    });
+    client.send_compressed(&PlayKeepAliveC2S {
+        keep_alive_id: keep_alive.keep_alive_id,
+    });
     wait_until("drop-in desktop confirmations counted", || {
         session.server().teleports_confirmed() >= 1
             && session.server().chunk_batches_acked() >= 1
@@ -1026,7 +1063,8 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
     let reply = SystemChatMessageS2C::decode(&payload).expect("decode plugin SystemChat");
     let reply_text = String::from_utf8_lossy(&reply.content_nbt);
     assert!(
-        reply_text.contains("HelloPlugin") && reply_text.contains("Hello from the HelloPlugin plugin"),
+        reply_text.contains("HelloPlugin")
+            && reply_text.contains("Hello from the HelloPlugin plugin"),
         "plugin reply must route from HelloPlugin: {reply_text}"
     );
     assert_eq!(session.server().chat_commands(), 2);
@@ -1050,4 +1088,454 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
     );
     let removed = std::fs::remove_dir_all(&root);
     assert!(removed.is_ok(), "cleanup temp pack failed: {removed:?}");
+}
+
+// ------------------------------------------------------------- AOT + world
+
+/// Minimal constant-pool builder for the synthetic class fixture.
+struct CpBuilder {
+    entries: Vec<Vec<u8>>,
+}
+
+impl CpBuilder {
+    fn new() -> Self {
+        Self {
+            entries: vec![Vec::new()],
+        }
+    }
+
+    fn add(&mut self, entry: Vec<u8>) -> u16 {
+        if let Some(pos) = self.entries.iter().position(|e| *e == entry) {
+            return u16::try_from(pos).expect("cp index fits u16");
+        }
+        self.entries.push(entry);
+        u16::try_from(self.entries.len() - 1).expect("cp index fits u16")
+    }
+
+    fn utf8(&mut self, text: &str) -> u16 {
+        let mut entry = vec![1u8];
+        entry.extend_from_slice(
+            &u16::try_from(text.len())
+                .expect("utf8 len fits u16")
+                .to_be_bytes(),
+        );
+        entry.extend_from_slice(text.as_bytes());
+        self.add(entry)
+    }
+
+    fn class(&mut self, name: &str) -> u16 {
+        let name_idx = self.utf8(name);
+        let mut entry = vec![7u8];
+        entry.extend_from_slice(&name_idx.to_be_bytes());
+        self.add(entry)
+    }
+}
+
+fn code_attribute(code: &[u8], max_stack: u16, max_locals: u16) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&max_stack.to_be_bytes());
+    body.extend_from_slice(&max_locals.to_be_bytes());
+    body.extend_from_slice(
+        &u32::try_from(code.len())
+            .expect("code fits u32")
+            .to_be_bytes(),
+    );
+    body.extend_from_slice(code);
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body
+}
+
+/// A real compilable class: `val()I` (2+3) and `add(II)I` (iloads).
+fn aot_fixture_class(class_name: &str) -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let this_idx = cp.class(class_name);
+    let super_idx = cp.class("java/lang/Object");
+    let code_idx = cp.utf8("Code");
+    let val_name = cp.utf8("val");
+    let val_desc = cp.utf8("()I");
+    let add_name = cp.utf8("add");
+    let add_desc = cp.utf8("(II)I");
+    // iconst_2; iconst_3; iadd; ireturn
+    let val_attr = code_attribute(&[0x05, 0x06, 0x60, 0xac], 2, 1);
+    // iload_0; iload_1; iadd; ireturn
+    let add_attr = code_attribute(&[0x15, 0, 0x15, 1, 0x60, 0xac], 2, 2);
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&0xcafe_babe_u32.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&52u16.to_be_bytes());
+    out.extend_from_slice(
+        &u16::try_from(cp.entries.len())
+            .expect("cp count fits u16")
+            .to_be_bytes(),
+    );
+    for entry in cp.entries.iter().skip(1) {
+        out.extend_from_slice(entry);
+    }
+    out.extend_from_slice(&0x0021u16.to_be_bytes());
+    out.extend_from_slice(&this_idx.to_be_bytes());
+    out.extend_from_slice(&super_idx.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&2u16.to_be_bytes());
+    for (name_idx, desc_idx, body) in [
+        (val_name, val_desc, &val_attr),
+        (add_name, add_desc, &add_attr),
+    ] {
+        out.extend_from_slice(&0x0009u16.to_be_bytes()); // public static
+        out.extend_from_slice(&name_idx.to_be_bytes());
+        out.extend_from_slice(&desc_idx.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&code_idx.to_be_bytes());
+        out.extend_from_slice(
+            &u32::try_from(body.len())
+                .expect("body fits u32")
+                .to_be_bytes(),
+        );
+        out.extend_from_slice(body);
+    }
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out
+}
+
+fn is_object_magic(bytes: &[u8]) -> bool {
+    (bytes.len() >= 4 && bytes[..4] == [0x7f, b'E', b'L', b'F'])
+        || (bytes.len() >= 2 && bytes[0] == 0x64 && matches!(bytes[1], 0x86 | 0xaa))
+}
+
+/// Live AOT proof: a real `.class` inside a synthetic mod jar under
+/// `<pack>/mods/` compiles to a native `.o` in the *external* cache
+/// on boot #1 (`aot_cache_hits == 0`), boot #2 over the same pack +
+/// cache hits warm (`aot_cache_hits == aot_jars_compiled`), limit
+/// `0` is marker-only, and the pack stays 100% byte-identical.
+#[test]
+fn dropin_live_aot_compiles_real_class_and_warm_cache_hits_on_reboot() {
+    let root = temp_pack_root("live-aot");
+    let pack = root.join("server");
+    for sub in ["config", "kubejs", "mods", "plugins"] {
+        std::fs::create_dir_all(pack.join(sub)).expect("create pack dirs");
+    }
+    std::fs::write(
+        pack.join("server.properties"),
+        "motd=Live AOT Drop-In\nmax-players=20\nnetwork-compression-threshold=256\nlevel-name=world\nserver-port=25568\nonline-mode=false\n",
+    )
+    .expect("write properties");
+    std::fs::write(pack.join("config/aot.toml"), b"aot=true\n").expect("write config");
+    let class_bytes = aot_fixture_class("com/example/aotfixture/Adder");
+    assert_eq!(
+        &class_bytes[..4],
+        &[0xca, 0xfe, 0xba, 0xbe],
+        "fixture is a real classfile"
+    );
+    let jar = stored_zip(&[
+        ("com/example/aotfixture/Adder.class", class_bytes.as_slice()),
+        (
+            "fabric.mod.json",
+            br#"{"id":"aot-fixture","version":"1.0.0","name":"AOT Fixture"}"#,
+        ),
+    ]);
+    std::fs::write(pack.join("mods/aot-fixture.jar"), &jar).expect("write mod jar");
+
+    let before = pack_file_snapshot(&pack);
+    assert!(!before.is_empty(), "fixture pack must contain files");
+    let cache_dir = root.join("external-aot-cache");
+
+    // Boot #1: cold cache compiles real native .o output.
+    let started1 = Instant::now();
+    let session1 = start_dropin_vanilla_server_with_options(
+        &pack,
+        Some("127.0.0.1:0"),
+        Some(&cache_dir),
+        None,
+        4,
+    )
+    .expect("boot #1 with live AOT");
+    let boot1_ms = started1.elapsed().as_millis();
+    assert_eq!(
+        session1.aot_jars_compiled(),
+        1,
+        "one mod jar must compile: stats={:?}",
+        session1.aot_stats()
+    );
+    assert!(
+        session1.aot_methods_compiled() >= 1,
+        "boot #1 must emit >= 1 native method: stats={:?}",
+        session1.aot_stats()
+    );
+    assert_eq!(
+        session1.aot_cache_hits(),
+        0,
+        "cold cache must miss: stats={:?}",
+        session1.aot_stats()
+    );
+    assert!(
+        session1.aot_total_o_bytes() > 0,
+        "boot #1 must produce native .o bytes: stats={:?}",
+        session1.aot_stats()
+    );
+    let marker1 = format!(
+        "aot_jars={} aot_methods={} aot_cache_hits={} aot_o_bytes={}",
+        session1.aot_jars_compiled(),
+        session1.aot_methods_compiled(),
+        session1.aot_cache_hits(),
+        session1.aot_total_o_bytes()
+    );
+    assert!(
+        session1.banner().contains(&marker1),
+        "startup banner must print exact AOT stats: {}",
+        session1.banner()
+    );
+    let objects1: Vec<PathBuf> = {
+        let mut files = Vec::new();
+        walk_files(&cache_dir, &mut files);
+        files
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "o"))
+            .collect()
+    };
+    assert_eq!(
+        objects1.len(),
+        1,
+        "exactly one native .o in the external cache: {objects1:?}"
+    );
+    let object_bytes = std::fs::read(&objects1[0]).expect("read cached .o");
+    assert!(
+        is_object_magic(&object_bytes),
+        ".o must carry ELF/COFF magic"
+    );
+    assert_eq!(object_bytes.len(), session1.aot_total_o_bytes());
+    eprintln!(
+        "live AOT boot#1: jars={} methods={} hits={} o_bytes={} boot_ms={boot1_ms} object={}",
+        session1.aot_jars_compiled(),
+        session1.aot_methods_compiled(),
+        session1.aot_cache_hits(),
+        session1.aot_total_o_bytes(),
+        objects1[0].display()
+    );
+    let methods1 = session1.aot_methods_compiled();
+    let bytes1 = session1.aot_total_o_bytes();
+    session1.shutdown();
+    assert_eq!(
+        pack_file_snapshot(&pack),
+        before,
+        "pack must be byte-identical after boot #1"
+    );
+
+    // Boot #2: same pack + external cache -> warm hits, no recompile.
+    let started2 = Instant::now();
+    let session2 = start_dropin_vanilla_server_with_options(
+        &pack,
+        Some("127.0.0.1:0"),
+        Some(&cache_dir),
+        None,
+        4,
+    )
+    .expect("boot #2 warm AOT cache");
+    let boot2_ms = started2.elapsed().as_millis();
+    assert_eq!(
+        session2.aot_jars_compiled(),
+        1,
+        "warm boot stats: {:?}",
+        session2.aot_stats()
+    );
+    assert!(
+        session2.aot_cache_hits() >= 1 && session2.aot_cache_hits() == session2.aot_jars_compiled(),
+        "warm reboot must hit for every jar: stats={:?}",
+        session2.aot_stats()
+    );
+    assert_eq!(
+        session2.aot_methods_compiled(),
+        methods1,
+        "warm methods must match boot #1"
+    );
+    assert_eq!(
+        session2.aot_total_o_bytes(),
+        bytes1,
+        "warm .o bytes must match boot #1"
+    );
+    eprintln!(
+        "live AOT boot#2 (warm): jars={} methods={} hits={} o_bytes={} boot_ms={boot2_ms}",
+        session2.aot_jars_compiled(),
+        session2.aot_methods_compiled(),
+        session2.aot_cache_hits(),
+        session2.aot_total_o_bytes()
+    );
+    session2.shutdown();
+    assert_eq!(
+        pack_file_snapshot(&pack),
+        before,
+        "pack must be byte-identical after boot #2"
+    );
+
+    // Limit 0: marker-only (readiness recorded, nothing compiled).
+    let session0 = start_dropin_vanilla_server_with_options(
+        &pack,
+        Some("127.0.0.1:0"),
+        Some(&cache_dir),
+        None,
+        0,
+    )
+    .expect("boot with aot-limit 0");
+    assert_eq!(session0.aot_compile_limit(), 0);
+    assert_eq!(
+        session0.aot_stats(),
+        mchyper_server::pack_runner::AotCompileStats::default()
+    );
+    assert!(
+        session0.aot_cache_marker().is_file(),
+        "limit 0 still records the readiness marker"
+    );
+    session0.shutdown();
+    assert_eq!(
+        pack_file_snapshot(&pack),
+        before,
+        "pack must be byte-identical after marker-only boot"
+    );
+
+    let removed = std::fs::remove_dir_all(&root);
+    assert!(removed.is_ok(), "cleanup temp pack failed: {removed:?}");
+}
+
+/// `--world` override proof: `--serve --pack` paired with an
+/// existing external `.mca` world streams its real chunks to a
+/// joining client, opening the world strictly read-only (pack and
+/// external world both byte-identical afterwards).
+#[test]
+fn dropin_pack_with_external_world_override_streams_real_mca_chunks() {
+    let root = temp_pack_root("world-override");
+    let pack = root.join("server");
+    for sub in ["config", "mods"] {
+        std::fs::create_dir_all(pack.join(sub)).expect("create pack dirs");
+    }
+    std::fs::write(
+        pack.join("server.properties"),
+        "motd=World Override Drop-In\nmax-players=7\nnetwork-compression-threshold=256\nlevel-name=world\nserver-port=25569\nonline-mode=false\n",
+    )
+    .expect("write properties");
+    let pack_before = pack_file_snapshot(&pack);
+    assert!(!pack.join("world").exists(), "pack ships no world folder");
+
+    // Existing external .mca world (9 chunks incl. (0,0), one region).
+    let external_world = root.join("external-world");
+    let store = WorldStore::generate_and_save(&external_world, 0xA110_1D00, 1)
+        .expect("generate external world");
+    assert_eq!(
+        store.loaded_chunk_positions().len(),
+        9,
+        "radius-1 world holds 9 chunks"
+    );
+    drop(store);
+    let mut region_files = Vec::new();
+    walk_files(&external_world, &mut region_files);
+    let mca_files: Vec<&PathBuf> = region_files
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "mca"))
+        .collect();
+    assert!(
+        !mca_files.is_empty(),
+        "external world must hold .mca regions: {mca_files:?}"
+    );
+    let world_before = pack_file_snapshot(&external_world);
+
+    let cache_dir = root.join("aot-cache");
+    let session = start_dropin_vanilla_server_with_options(
+        &pack,
+        Some("127.0.0.1:0"),
+        Some(&cache_dir),
+        Some(&external_world),
+        0,
+    )
+    .expect("boot pack with external world override");
+    assert_eq!(session.world_override(), Some(external_world.as_path()));
+    assert_eq!(
+        session.server().world_dir(),
+        external_world.as_path(),
+        "session must be backed by the external world, not the pack level"
+    );
+    let chunk_count = session.server().chunk_packets().len();
+    assert!(
+        chunk_count > 0,
+        "external world must yield streamable chunks"
+    );
+    let addr = session.addr();
+
+    // Compressed vanilla login -> configuration -> play streams the
+    // external world's real .mca chunks.
+    let mut client = DropInClient::connect(addr);
+    client.handshake(addr, 2);
+    client.send_plain(&LoginStart {
+        name: "WorldSteve".to_owned(),
+        uuid: [31u8; 16],
+    });
+    let (id, payload) = client.read_plain();
+    assert_eq!(id, SetCompression::ID);
+    let compression = SetCompression::decode(&payload).expect("decode SetCompression");
+    assert_eq!(compression.threshold, 256);
+    client.threshold = compression.threshold;
+    let (id, _payload) = client.read_compressed();
+    assert_eq!(id, LoginSuccess::ID);
+    client.send_compressed(&LoginAcknowledged);
+    let (id, payload) = client.read_compressed();
+    assert_eq!(id, SelectKnownPacksS2C::ID);
+    let packs = SelectKnownPacksS2C::decode(&payload).expect("decode SelectKnownPacks");
+    client.send_compressed(&SelectKnownPacksC2S { packs: packs.packs });
+    for _ in 0..11 {
+        let (id, payload) = client.read_compressed();
+        assert_eq!(id, RegistryDataS2C::ID, "all 11 registries expected");
+        let registry = RegistryDataS2C::decode(&payload).expect("decode RegistryData");
+        assert!(!registry.entries.is_empty());
+    }
+    let (id, payload) = client.read_compressed();
+    assert_eq!(id, UpdateTagsS2C::ID);
+    let _tags = UpdateTagsS2C::decode(&payload).expect("decode UpdateTags");
+    let (id, _payload) = client.read_compressed();
+    assert_eq!(id, FinishConfiguration::ID);
+    client.send_compressed(&AcknowledgeFinishConfiguration);
+
+    let mut chunks_received = 0usize;
+    loop {
+        let (id, payload) = client.read_compressed();
+        if id == ChunkDataPacket::ID {
+            let chunk = ChunkDataPacket::decode(&payload).expect("decode ChunkData");
+            assert!(
+                !chunk.section_data.is_empty(),
+                "external .mca chunk must carry section data"
+            );
+            chunks_received += 1;
+        } else if id == PlayKeepAliveS2C::ID {
+            break;
+        }
+    }
+    assert_eq!(
+        chunks_received, chunk_count,
+        "every external-world chunk must stream to the joining client"
+    );
+    assert!(
+        chunks_received > 0,
+        "external .mca chunks streamed: {chunks_received}"
+    );
+    eprintln!(
+        "world override: dir={} chunks={chunks_received} region={}",
+        external_world.display(),
+        mca_files[0].display()
+    );
+    client.close();
+    session.shutdown();
+
+    assert_eq!(
+        pack_file_snapshot(&pack),
+        pack_before,
+        "pack must be byte-identical"
+    );
+    assert!(
+        !pack.join("world").exists(),
+        "override must not create a pack world"
+    );
+    assert_eq!(
+        pack_file_snapshot(&external_world),
+        world_before,
+        "external world must be opened strictly read-only (byte-identical)"
+    );
+    let removed = std::fs::remove_dir_all(&root);
+    assert!(removed.is_ok(), "cleanup temp root failed: {removed:?}");
 }
