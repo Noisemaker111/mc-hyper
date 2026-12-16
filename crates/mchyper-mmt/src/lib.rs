@@ -19,6 +19,7 @@ pub mod mixin;
 pub mod optimize;
 pub mod pack_config;
 pub mod pack_import;
+pub mod pack_pipeline;
 pub mod plugin_bridge;
 
 use mchyper_core::ShapeHash;
