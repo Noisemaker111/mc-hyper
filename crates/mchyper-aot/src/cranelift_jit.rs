@@ -98,6 +98,55 @@ pub const HOOK_CAP_INSERT_ITEM: u32 = 530;
 pub const HOOK_CAP_EXTRACT_ITEM: u32 = 531;
 /// Extended capability hook id: handler total items (`arg0`).
 pub const HOOK_CAP_TOTAL_ITEMS: u32 = 532;
+/// Extended FE/RF energy hook id: attach an `IEnergyStorage`
+/// (`arg0` pos handle, `arg1` capacity; optional `max_transfer`
+/// from `pending_value`).
+pub const HOOK_ENERGY_ATTACH: u32 = 540;
+/// Extended FE/RF energy hook id: handler lookup at a `BlockPos`
+/// handle (`arg0` -> `energy_handle >= 1`, `0` if none).
+pub const HOOK_ENERGY_GET_HANDLER: u32 = 541;
+/// Extended FE/RF energy hook id: stored FE (`arg0` energy handle).
+pub const HOOK_ENERGY_GET_STORED: u32 = 542;
+/// Extended FE/RF energy hook id: capacity FE (`arg0` energy handle).
+pub const HOOK_ENERGY_GET_CAPACITY: u32 = 543;
+/// Extended FE/RF energy hook id: `IEnergyStorage.receiveEnergy`
+/// (`arg0` energy handle, `arg1` amount; `simulate` from
+/// `pending_slot != 0`).
+pub const HOOK_ENERGY_RECEIVE: u32 = 544;
+/// Extended FE/RF energy hook id: `IEnergyStorage.extractEnergy`
+/// (`arg0` energy handle, `arg1` amount; `simulate` from
+/// `pending_slot != 0`).
+pub const HOOK_ENERGY_EXTRACT: u32 = 545;
+/// Extended fluid tank hook id: attach a `FluidTank` (`arg0` pos
+/// handle, `arg1` capacity mB -> `fluid_handle >= 1`).
+pub const HOOK_FLUID_ATTACH: u32 = 550;
+/// Extended fluid tank hook id: tank lookup at a `BlockPos` handle
+/// (`arg0` -> `fluid_handle >= 1`, `0` if none).
+pub const HOOK_FLUID_GET_HANDLER: u32 = 551;
+/// Extended fluid tank hook id: current fluid id (`arg0` fluid handle).
+pub const HOOK_FLUID_GET_ID: u32 = 552;
+/// Extended fluid tank hook id: current mB (`arg0` fluid handle).
+pub const HOOK_FLUID_GET_AMOUNT: u32 = 553;
+/// Extended fluid tank hook id: `IFluidHandler.fill` (`arg0` fluid
+/// handle, `arg1` amount mB; `fluid_id` from `pending_key`,
+/// `simulate` from `pending_slot != 0`).
+pub const HOOK_FLUID_FILL: u32 = 554;
+/// Extended fluid tank hook id: `IFluidHandler.drain` (`arg0` fluid
+/// handle, `arg1` amount mB; `simulate` from `pending_slot != 0`,
+/// writes drained `fluid_id` to `pending_key`).
+pub const HOOK_FLUID_DRAIN: u32 = 555;
+/// Extended redstone hook id: signal level `0..=15` at `BlockPos`
+/// handle `arg0`.
+pub const HOOK_REDSTONE_GET: u32 = 560;
+/// Extended redstone hook id: write clamped level `arg1` at `BlockPos`
+/// handle `arg0` -> previous level (wakes orthogonal neighbors on change).
+pub const HOOK_REDSTONE_SET: u32 = 561;
+/// Extended BlockEntity hook id: bump monotonic dirty version at
+/// `BlockPos` handle `arg0` -> new version.
+pub const HOOK_BE_MARK_DIRTY: u32 = 562;
+/// Extended BlockEntity hook id: read current dirty version at
+/// `BlockPos` handle `arg0` (default `0`).
+pub const HOOK_BE_GET_VERSION: u32 = 563;
 
 /// Uniform cross-OS C-ABI every registered host hook uses.
 pub type HostHookFn = extern "C" fn(ctx: *mut (), arg0: i32, arg1: i32) -> i32;
@@ -145,13 +194,14 @@ pub fn merge_host_hooks(groups: &[Vec<(u32, *const u8)>]) -> Vec<(u32, *const u8
     merged
 }
 
-/// Registers the Minecraft runtime thunks (`301..=334`), the Server
-/// Map opt hooks (`402..=411`), and the extended stdlib +
-/// capability thunks (`501..=515`, `520..=532`) into one clean hook
-/// table. Registration is table completeness only: each hook still
-/// resolves its own `ctx` type (the MC/extended hooks take a live
-/// `*mut McRuntime`; the opt hooks take their own host context), so
-/// compiled code must only invoke hooks whose context it was handed.
+/// Registers host/MC runtime thunks (`1..=203`, `301..=334`), the
+/// Server Map opt hooks (`402..=411`), and the extended stdlib +
+/// capability + energy/fluid/redstone thunks (`501..=515`,
+/// `520..=532`, `540..=563`) into one clean hook table covering
+/// `1..=563`. Registration is table completeness only: each hook
+/// still resolves its own `ctx` type (the MC/extended hooks take a
+/// live `*mut McRuntime`; the host/opt hooks take their own context),
+/// so compiled code must only invoke hooks whose context it was handed.
 pub fn register_mc_and_extended_hooks(
     mc_hooks: Vec<(u32, *const u8)>,
     opt_hooks: Vec<(u32, *const u8)>,
@@ -668,10 +718,10 @@ impl CraneliftCompiler {
     }
 
     /// A compiler with the full MC runtime + Server Map opt +
-    /// extended stdlib/capability hook ranges (`301..=334`,
-    /// `402..=411`, `501..=532`) registered; see
-    /// [`register_mc_and_extended_hooks`]. Fail-closed as
-    /// [`Self::with_host_hooks`]: a required hook absent from the
+    /// extended stdlib/capability/energy/fluid/redstone hook ranges
+    /// (`1..=563`, including `301..=334`, `402..=411`, `501..=563`)
+    /// registered; see [`register_mc_and_extended_hooks`]. Fail-closed
+    /// as [`Self::with_host_hooks`]: a required hook absent from the
     /// merged table rejects compilation.
     pub fn with_mc_and_extended_hooks(
         mc_hooks: Vec<(u32, *const u8)>,
