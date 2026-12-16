@@ -27,7 +27,7 @@
 //! the configurable and drop-in paths use the complete sequence an
 //! unmodified desktop client requires to leave "Loading terrain...".
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -46,6 +46,10 @@ use mchyper_proto::gameplay_1_21_1::{
     RemoveEntitiesS2C, SetExperienceS2C, SetHealthS2C, SetHeldItemC2S,
     SetPlayerPositionAndRotationC2S, SetPlayerPositionC2S, SetPlayerRotationC2S, SpawnEntityS2C,
     TeleportEntityS2C, UpdateTimeS2C,
+};
+use mchyper_proto::interaction_1_21_1::{
+    BlockEntityDataS2C, ContainerSetContentS2C, InteractEntityC2S, PlayerCommandC2S,
+    SetCreativeModeSlotC2S, SwingArmC2S, WireSlot,
 };
 use mchyper_proto::modded_sync::{
     ClickContainerC2S, CloseContainerC2S, ModdedRegistrySnapshot, ModdedRegistrySyncPayload,
@@ -68,15 +72,20 @@ use mchyper_proto::vanilla_1_21_1::{
     VanillaPlayLoginS2C, full_vanilla_1_21_1_registries, minimal_vanilla_1_21_1_registries,
 };
 
+use mchyper_world::block_entities::{
+    BeFlushReceipt, BlockEntityError, BlockEntityItem, BlockEntityRecord, BlockEntityStore,
+    flush_block_entities_cow,
+};
 use mchyper_world::chunk::ChunkColumn;
 use mchyper_world::chunk_save::{
     BlockMutation, ChunkSaveError, FlushReceipt, flush_mutations_cow,
 };
 use mchyper_world::level_dat::{LevelDat, load_spawn_chunk_window};
-use mchyper_world::nbt::{NbtCompound, NbtRoot, encode_nbt};
+use mchyper_world::nbt::{NbtCompound, NbtRoot, NbtTag, encode_nbt};
 use mchyper_world::playerdata::{PlayerDataError, PlayerSave};
+use mchyper_world::sim::{PosKey, pos_key};
 
-use crate::container_gui::ContainerWindow;
+use crate::container_gui::{CHEST_SLOT_COUNT, ContainerWindow};
 use crate::layouts_1_21_1;
 use crate::world_store::WorldStore;
 
@@ -119,7 +128,10 @@ struct PeerEntry {
     pos: [f64; 3],
     rotation: [f32; 2],
     on_ground: bool,
+    sneaking: bool,
+    sprinting: bool,
     selected_item_slot: i32,
+    creative_slots: BTreeMap<i16, WireSlot>,
     health: f32,
     xp_level: i32,
     writer: PeerWriter,
@@ -149,6 +161,15 @@ struct VanillaState {
     last_flush_receipt: Option<FlushReceipt>,
     total_flushed_chunks: usize,
     total_flushed_blocks: usize,
+    block_entities: BlockEntityStore,
+    dirty_block_entities: BTreeSet<PosKey>,
+    total_flushed_block_entities: usize,
+    item_id_to_wire: HashMap<String, i32>,
+    wire_to_item_id: HashMap<i32, String>,
+    arm_swings: u64,
+    player_commands: u64,
+    entity_interactions: u64,
+    creative_slot_updates: u64,
     peers: HashMap<i32, PeerEntry>,
 }
 
@@ -320,6 +341,10 @@ fn resolve_region_dir(world_dir: &Path) -> PathBuf {
     let classic = world_dir.join("region");
     if classic.is_dir() {
         return classic;
+    }
+    let nested_world = world_dir.join("world").join("region");
+    if nested_world.is_dir() {
+        return nested_world;
     }
     let modern = world_dir
         .join("dimensions")
@@ -551,6 +576,20 @@ impl VanillaSessionServer {
         let listener = TcpListener::bind(bind)?;
         let addr = listener.local_addr()?;
         let region_dir = resolve_region_dir(&world_dir);
+        let block_entities = if region_dir.is_dir() {
+            match BlockEntityStore::load_from_region_dir(&region_dir, 256) {
+                Ok(store) => store,
+                Err(err) => {
+                    eprintln!(
+                        "vanilla session block entity hydration from {} failed: {err}",
+                        region_dir.display()
+                    );
+                    BlockEntityStore::new()
+                }
+            }
+        } else {
+            BlockEntityStore::new()
+        };
         let flush_lock = Arc::new(Mutex::new(()));
         let state = Arc::new(Mutex::new(VanillaState {
             blocks: HashMap::new(),
@@ -572,6 +611,15 @@ impl VanillaSessionServer {
             last_flush_receipt: None,
             total_flushed_chunks: 0,
             total_flushed_blocks: 0,
+            block_entities,
+            dirty_block_entities: BTreeSet::new(),
+            total_flushed_block_entities: 0,
+            item_id_to_wire: HashMap::new(),
+            wire_to_item_id: HashMap::new(),
+            arm_swings: 0,
+            player_commands: 0,
+            entity_interactions: 0,
+            creative_slot_updates: 0,
             peers: HashMap::new(),
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -701,6 +749,11 @@ impl VanillaSessionServer {
             return Ok(FlushReceipt::default());
         }
         let receipt = flush_pending_mutations(&self.state, &self.region_dir, &self.flush_lock)?;
+        if let Err(err) =
+            flush_dirty_block_entities(&self.state, &self.region_dir, &self.flush_lock)
+        {
+            return Err(ChunkSaveError::Io(err.to_string()));
+        }
         if !self.own_world
             && let Err(err) = flush_all_playerdata(&self.state, &self.world_dir, &self.flush_lock)
         {
@@ -813,6 +866,68 @@ impl VanillaSessionServer {
         self.state.lock().map_or(0, |state| state.keep_alives_acked)
     }
 
+    /// Number of real `.mca` block entities hydrated at startup.
+    pub fn hydrated_block_entities(&self) -> usize {
+        self.state
+            .lock()
+            .map_or(0, |state| state.block_entities.len())
+    }
+
+    /// Cumulative block entities persisted via CoW in this session.
+    pub fn total_flushed_block_entities(&self) -> usize {
+        self.state
+            .lock()
+            .map_or(0, |state| state.total_flushed_block_entities)
+    }
+
+    /// `SwingArmC2S` packets handled in Play.
+    pub fn arm_swings(&self) -> u64 {
+        self.state.lock().map_or(0, |state| state.arm_swings)
+    }
+
+    /// `PlayerCommandC2S` packets handled in Play.
+    pub fn player_commands(&self) -> u64 {
+        self.state.lock().map_or(0, |state| state.player_commands)
+    }
+
+    /// `InteractEntityC2S` packets handled in Play.
+    pub fn entity_interactions(&self) -> u64 {
+        self.state
+            .lock()
+            .map_or(0, |state| state.entity_interactions)
+    }
+
+    /// `SetCreativeModeSlotC2S` packets handled in Play.
+    pub fn creative_slot_updates(&self) -> u64 {
+        self.state
+            .lock()
+            .map_or(0, |state| state.creative_slot_updates)
+    }
+
+    /// Whether any connected player currently has `sneaking` active.
+    pub fn any_player_sneaking(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| state.peers.values().any(|peer| peer.sneaking))
+    }
+
+    /// Whether any connected player currently has `sprinting` active.
+    pub fn any_player_sprinting(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| state.peers.values().any(|peer| peer.sprinting))
+    }
+
+    /// Most recent creative slot stack recorded for any connected player at `slot`.
+    pub fn creative_slot(&self, slot: i16) -> Option<WireSlot> {
+        self.state.lock().ok().and_then(|state| {
+            state
+                .peers
+                .values()
+                .find_map(|peer| peer.creative_slots.get(&slot).copied())
+        })
+    }
+
     /// Custom channels advertised by connecting clients during
     /// Configuration (`minecraft:register` / `neoforge:register`
     /// registration lists and direct channel payloads such as
@@ -858,6 +973,11 @@ impl VanillaSessionServer {
                 flush_pending_mutations(&self.state, &self.region_dir, &self.flush_lock)
             {
                 eprintln!("vanilla session CoW save on shutdown failed: {err}");
+            }
+            if let Err(err) =
+                flush_dirty_block_entities(&self.state, &self.region_dir, &self.flush_lock)
+            {
+                eprintln!("vanilla session block entity CoW save on shutdown failed: {err}");
             }
             if let Err(err) = flush_all_playerdata(&self.state, &self.world_dir, &self.flush_lock) {
                 eprintln!("vanilla session playerdata save on shutdown failed: {err}");
@@ -943,6 +1063,12 @@ impl PeerWriter {
     }
 }
 
+struct ActiveBlockEntityContext {
+    pos: BlockPos,
+    item_extra_tags: HashMap<String, Vec<(String, NbtTag)>>,
+    preserved_out_of_range: Vec<BlockEntityItem>,
+}
+
 struct ConnState {
     phase: Phase,
     threshold: Option<i32>,
@@ -953,6 +1079,7 @@ struct ConnState {
     negotiated_channels: Vec<String>,
     registry_sync_sent: bool,
     active_container: Option<ContainerWindow>,
+    active_be: Option<ActiveBlockEntityContext>,
     next_window_id: u8,
 }
 
@@ -968,6 +1095,7 @@ impl ConnState {
             negotiated_channels: Vec::new(),
             registry_sync_sent: false,
             active_container: None,
+            active_be: None,
             next_window_id: 1,
         }
     }
@@ -1763,7 +1891,10 @@ fn handle_play_join(
         pos,
         rotation,
         on_ground: true,
+        sneaking: false,
+        sprinting: false,
         selected_item_slot: held_slot,
+        creative_slots: BTreeMap::new(),
         health,
         xp_level,
         writer: conn.writer.clone(),
@@ -1932,6 +2063,218 @@ fn command_reply(command: &str, settings: &SessionSettings) -> String {
     }
 }
 
+fn fnv1a_32(input: &str) -> u32 {
+    let mut hash = 0x811C_9DC5u32;
+    for byte in input.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+fn encode_anonymous_nbt_compound(compound: &NbtCompound) -> Vec<u8> {
+    let named = encode_nbt(&NbtRoot {
+        name: String::new(),
+        value: compound.clone(),
+    });
+    let mut anon = Vec::with_capacity(named.len().saturating_sub(2));
+    anon.push(named[0]);
+    anon.extend_from_slice(&named[3..]);
+    anon
+}
+
+fn block_entity_type_id(id: &str) -> i32 {
+    match id {
+        "minecraft:furnace" => 0,
+        "minecraft:chest" => 1,
+        "minecraft:trapped_chest" => 2,
+        "minecraft:ender_chest" => 3,
+        "minecraft:jukebox" => 4,
+        "minecraft:dispenser" => 5,
+        "minecraft:dropper" => 6,
+        "minecraft:sign" => 7,
+        "minecraft:hanging_sign" => 8,
+        "minecraft:mob_spawner" => 9,
+        "minecraft:piston" => 10,
+        "minecraft:brewing_stand" => 11,
+        "minecraft:enchanting_table" => 12,
+        "minecraft:end_portal" => 13,
+        "minecraft:beacon" => 14,
+        "minecraft:skull" => 15,
+        "minecraft:daylight_detector" => 16,
+        "minecraft:hopper" => 17,
+        "minecraft:comparator" => 18,
+        "minecraft:banner" => 19,
+        "minecraft:structure_block" => 20,
+        "minecraft:end_gateway" => 21,
+        "minecraft:command_block" => 22,
+        "minecraft:shulker_box" => 23,
+        "minecraft:bed" => 24,
+        "minecraft:conduit" => 25,
+        "minecraft:barrel" => 26,
+        "minecraft:smoker" => 27,
+        "minecraft:blast_furnace" => 28,
+        "minecraft:lectern" => 29,
+        "minecraft:bell" => 30,
+        "minecraft:jigsaw" => 31,
+        "minecraft:campfire" => 32,
+        "minecraft:beehive" => 33,
+        "minecraft:sculk_sensor" => 34,
+        "minecraft:calibrated_sculk_sensor" => 35,
+        "minecraft:sculk_catalyst" => 36,
+        "minecraft:sculk_shrieker" => 37,
+        "minecraft:chiseled_bookshelf" => 38,
+        "minecraft:brushable_block" => 39,
+        "minecraft:decorated_pot" => 40,
+        "minecraft:crafter" => 41,
+        "minecraft:trial_spawner" => 42,
+        "minecraft:vault" => 43,
+        other => 1000 + i32::try_from(fnv1a_32(other) & 0x3FFF_FFFF).unwrap_or(0),
+    }
+}
+
+fn resolve_or_register_wire_item_id(state: &mut VanillaState, item_id: &str) -> i32 {
+    if let Some(&wire_id) = state.item_id_to_wire.get(item_id) {
+        return wire_id;
+    }
+    if let Some(&(wire_id, _)) = layouts_1_21_1::ITEM_REGISTRY
+        .iter()
+        .find(|&&(_, name)| name == item_id)
+    {
+        state.item_id_to_wire.insert(item_id.to_owned(), wire_id);
+        state.wire_to_item_id.insert(wire_id, item_id.to_owned());
+        return wire_id;
+    }
+    let mut candidate = 100_000 + i32::try_from(fnv1a_32(item_id) & 0x0FFF_FFFF).unwrap_or(0);
+    while state.wire_to_item_id.contains_key(&candidate) {
+        candidate = candidate.saturating_add(1);
+    }
+    state.item_id_to_wire.insert(item_id.to_owned(), candidate);
+    state.wire_to_item_id.insert(candidate, item_id.to_owned());
+    candidate
+}
+
+fn wire_item_id_to_name(state: &VanillaState, wire_id: i32) -> String {
+    if let Some(name) = state.wire_to_item_id.get(&wire_id) {
+        return name.clone();
+    }
+    if let Some(&(_, name)) = layouts_1_21_1::ITEM_REGISTRY
+        .iter()
+        .find(|&&(id, _)| id == wire_id)
+    {
+        return name.to_owned();
+    }
+    format!("minecraft:item_{wire_id}")
+}
+
+fn sync_window_to_block_entity(
+    state: &mut VanillaState,
+    window: &ContainerWindow,
+    ctx: &ActiveBlockEntityContext,
+) {
+    let mut updated_items = Vec::new();
+    for (idx, slot_opt) in window.slots.iter().enumerate() {
+        let Some((wire_id, count)) = *slot_opt else {
+            continue;
+        };
+        if count <= 0 {
+            continue;
+        }
+        let item_name = wire_item_id_to_name(state, wire_id);
+        let extra_tags = ctx
+            .item_extra_tags
+            .get(&item_name)
+            .cloned()
+            .unwrap_or_default();
+        updated_items.push(BlockEntityItem {
+            slot: i8::try_from(idx).unwrap_or(0),
+            id: item_name,
+            count,
+            extra_tags,
+        });
+    }
+    updated_items.extend(ctx.preserved_out_of_range.iter().cloned());
+    if let Some(record) = state.block_entities.get_mut(ctx.pos) {
+        record.items = updated_items;
+        state.dirty_block_entities.insert(pos_key(ctx.pos));
+    }
+}
+
+fn open_hydrated_block_entity_window(
+    state: &Arc<Mutex<VanillaState>>,
+    conn: &mut ConnState,
+    sequence: i32,
+    record: &BlockEntityRecord,
+) -> bool {
+    let window_id = conn.alloc_window_id();
+    let title = if record.id == "minecraft:chest" {
+        "MC Hyper Chest".to_owned()
+    } else {
+        format!("MC Hyper {}", record.id)
+    };
+    let mut window = ContainerWindow::new(window_id, title);
+    let mut item_extra_tags: HashMap<String, Vec<(String, NbtTag)>> = HashMap::new();
+    let mut preserved_out_of_range = Vec::new();
+    {
+        let Ok(mut guard) = state.lock() else {
+            return false;
+        };
+        for item in &record.items {
+            if !item.extra_tags.is_empty() && !item_extra_tags.contains_key(&item.id) {
+                item_extra_tags.insert(item.id.clone(), item.extra_tags.clone());
+            }
+            if item.count <= 0 {
+                continue;
+            }
+            if let Ok(slot_idx) = usize::try_from(item.slot)
+                && slot_idx < CHEST_SLOT_COUNT
+            {
+                let wire_id = resolve_or_register_wire_item_id(&mut guard, &item.id);
+                if window.seed_slot(slot_idx, wire_id, item.count).is_err() {
+                    return false;
+                }
+            } else {
+                preserved_out_of_range.push(item.clone());
+            }
+        }
+    }
+    let (open_pkt, _) = window.to_open_packets();
+    let slots = window
+        .slots
+        .iter()
+        .map(|slot| match *slot {
+            Some((item_id, count)) => WireSlot::new(count, item_id),
+            None => WireSlot::EMPTY,
+        })
+        .collect();
+    let content_pkt = ContainerSetContentS2C {
+        window_id: window.window_id,
+        state_id: window.state_id,
+        slots,
+        carried: WireSlot::EMPTY,
+    };
+    let be_data_pkt = BlockEntityDataS2C {
+        location: WireBlockPos::new(record.pos.x, record.pos.y, record.pos.z),
+        block_entity_type: block_entity_type_id(&record.id),
+        nbt_data: encode_anonymous_nbt_compound(&record.raw_compound),
+    };
+    let total = window.total_items();
+    conn.active_container = Some(window);
+    conn.active_be = Some(ActiveBlockEntityContext {
+        pos: record.pos,
+        item_extra_tags,
+        preserved_out_of_range,
+    });
+    if let Ok(mut guard) = state.lock() {
+        guard.containers_opened += 1;
+        guard.last_container_total_items = Some(total);
+    }
+    conn.writer.send(&AcknowledgeBlockChangeS2C { sequence })
+        && conn.writer.send(&open_pkt)
+        && conn.writer.send(&content_pkt)
+        && conn.writer.send(&be_data_pkt)
+}
+
 fn open_chest_window(state: &Arc<Mutex<VanillaState>>, conn: &mut ConnState) -> bool {
     let window_id = conn.alloc_window_id();
     let mut window = ContainerWindow::new(window_id, "MC Hyper Chest");
@@ -1941,6 +2284,7 @@ fn open_chest_window(state: &Arc<Mutex<VanillaState>>, conn: &mut ConnState) -> 
     let (open_pkt, slot_pkts) = window.to_open_packets();
     let total = window.total_items();
     conn.active_container = Some(window);
+    conn.active_be = None;
     if let Ok(mut guard) = state.lock() {
         guard.containers_opened += 1;
         guard.last_container_total_items = Some(total);
@@ -2155,10 +2499,20 @@ fn handle_play_frame(
             let Ok(place) = UseItemOnC2S::decode(&frame.payload) else {
                 return false;
             };
-            let existing = state
+            let be_pos = BlockPos::new(place.location.x, place.location.y, place.location.z);
+            let (existing, hydrated_be) = state
                 .lock()
                 .ok()
-                .and_then(|guard| guard.blocks.get(&place.location).copied());
+                .map(|guard| {
+                    (
+                        guard.blocks.get(&place.location).copied(),
+                        guard.block_entities.get(be_pos).cloned(),
+                    )
+                })
+                .unwrap_or((None, None));
+            if let Some(record) = hydrated_be {
+                return open_hydrated_block_entity_window(state, conn, place.sequence, &record);
+            }
             if existing == Some(CHEST_BLOCK_STATE) {
                 return conn.writer.send(&AcknowledgeBlockChangeS2C {
                     sequence: place.sequence,
@@ -2210,6 +2564,11 @@ fn handle_play_frame(
                         &settings.flush_lock,
                     ) {
                         Ok(receipt) => {
+                            let be_result = flush_dirty_block_entities(
+                                state,
+                                &settings.region_dir,
+                                &settings.flush_lock,
+                            );
                             let player_result = if settings.own_world {
                                 Ok(0)
                             } else {
@@ -2219,17 +2578,24 @@ fn handle_play_frame(
                                     &settings.flush_lock,
                                 )
                             };
-                            match player_result {
-                                Ok(players_saved) => format!(
-                                    "[MC Hyper] /save-all: saved chunks={} blocks={} (regions={}, preserved={}, players={}, elapsed_ms={})",
-                                    receipt.chunks_modified,
+                            match (be_result, player_result) {
+                                (Ok(be_receipt), Ok(players_saved)) => format!(
+                                    "[MC Hyper] /save-all: saved chunks={} blocks={} (regions={}, preserved={}, block_entities={}, players={}, elapsed_ms={})",
+                                    receipt.chunks_modified + be_receipt.chunks_modified,
                                     receipt.blocks_mutated,
-                                    receipt.region_files_written,
-                                    receipt.chunks_preserved_untouched,
+                                    receipt.region_files_written + be_receipt.region_files_written,
+                                    receipt.chunks_preserved_untouched
+                                        + be_receipt.chunks_preserved_untouched,
+                                    be_receipt.block_entities_updated,
                                     players_saved,
-                                    receipt.elapsed_ms,
+                                    receipt.elapsed_ms + be_receipt.elapsed_ms,
                                 ),
-                                Err(err) => format!("[MC Hyper] /save-all playerdata failed: {err}"),
+                                (Err(err), _) => {
+                                    format!("[MC Hyper] /save-all block_entities failed: {err}")
+                                }
+                                (_, Err(err)) => {
+                                    format!("[MC Hyper] /save-all playerdata failed: {err}")
+                                }
                             }
                         }
                         Err(err) => format!("[MC Hyper] /save-all failed: {err}"),
@@ -2261,6 +2627,9 @@ fn handle_play_frame(
             if let Ok(mut guard) = state.lock() {
                 guard.container_clicks += 1;
                 guard.last_container_total_items = Some(total);
+                if let Some(ctx) = conn.active_be.as_ref() {
+                    sync_window_to_block_entity(&mut guard, window, ctx);
+                }
             }
             updates.iter().all(|pkt| conn.writer.send(pkt))
         }
@@ -2273,9 +2642,71 @@ fn handle_play_frame(
                 .as_ref()
                 .is_some_and(|w| w.window_id == close.window_id)
             {
-                conn.active_container = None;
+                if let (Some(mut window), Some(ctx)) =
+                    (conn.active_container.take(), conn.active_be.take())
+                    && let Some(carried) = window.carried.take()
+                    && let Some(empty_slot) = window.slots.iter_mut().find(|slot| slot.is_none())
+                {
+                    *empty_slot = Some(carried);
+                    if let Ok(mut guard) = state.lock() {
+                        sync_window_to_block_entity(&mut guard, &window, &ctx);
+                    }
+                }
                 if let Ok(mut guard) = state.lock() {
                     guard.containers_closed += 1;
+                }
+            }
+            true
+        }
+        x if x == SwingArmC2S::ID => {
+            if SwingArmC2S::decode(&frame.payload).is_ok()
+                && let Ok(mut guard) = state.lock()
+            {
+                guard.arm_swings += 1;
+            }
+            true
+        }
+        x if x == PlayerCommandC2S::ID => {
+            if let Ok(cmd) = PlayerCommandC2S::decode(&frame.payload)
+                && let Ok(mut guard) = state.lock()
+            {
+                guard.player_commands += 1;
+                if let Some(entity_id) = conn.entity_id
+                    && let Some(peer) = guard.peers.get_mut(&entity_id)
+                {
+                    match cmd.action_id {
+                        0 => peer.sneaking = true,
+                        1 => peer.sneaking = false,
+                        3 => peer.sprinting = true,
+                        4 => peer.sprinting = false,
+                        _ => {}
+                    }
+                }
+            }
+            true
+        }
+        x if x == InteractEntityC2S::ID => {
+            if InteractEntityC2S::decode(&frame.payload).is_ok()
+                && let Ok(mut guard) = state.lock()
+            {
+                guard.entity_interactions += 1;
+            }
+            true
+        }
+        x if x == SetCreativeModeSlotC2S::ID => {
+            if let Ok(pkt) = SetCreativeModeSlotC2S::decode(&frame.payload)
+                && let Ok(mut guard) = state.lock()
+            {
+                guard.creative_slot_updates += 1;
+                if let Some(entity_id) = conn.entity_id
+                    && let Some(peer) = guard.peers.get_mut(&entity_id)
+                    && pkt.slot >= 0
+                {
+                    if pkt.item.count > 0 {
+                        peer.creative_slots.insert(pkt.slot, pkt.item);
+                    } else {
+                        peer.creative_slots.remove(&pkt.slot);
+                    }
                 }
             }
             true
@@ -2328,6 +2759,50 @@ fn flush_pending_mutations(
                 let newer = std::mem::take(&mut guard.pending_mutations);
                 guard.pending_mutations = pending;
                 guard.pending_mutations.extend(newer);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn flush_dirty_block_entities(
+    state: &Arc<Mutex<VanillaState>>,
+    region_dir: &Path,
+    flush_lock: &Arc<Mutex<()>>,
+) -> Result<BeFlushReceipt, BlockEntityError> {
+    let _flush_guard = flush_lock
+        .lock()
+        .map_err(|_| BlockEntityError::Io("world flush lock poisoned".to_owned()))?;
+    let (dirty_keys, updates) = {
+        let mut guard = state
+            .lock()
+            .map_err(|_| BlockEntityError::Io("session state lock poisoned".to_owned()))?;
+        if guard.dirty_block_entities.is_empty() {
+            return Ok(BeFlushReceipt::default());
+        }
+        let keys = std::mem::take(&mut guard.dirty_block_entities);
+        let mut updates = Vec::with_capacity(keys.len());
+        for key in &keys {
+            if let Some(record) = guard.block_entities.records.get(key) {
+                updates.push(record.clone());
+            }
+        }
+        (keys, updates)
+    };
+    if updates.is_empty() {
+        return Ok(BeFlushReceipt::default());
+    }
+    match flush_block_entities_cow(region_dir, &updates) {
+        Ok(receipt) => {
+            if let Ok(mut guard) = state.lock() {
+                guard.total_flushed_chunks += receipt.chunks_modified;
+                guard.total_flushed_block_entities += receipt.block_entities_updated;
+            }
+            Ok(receipt)
+        }
+        Err(err) => {
+            if let Ok(mut guard) = state.lock() {
+                guard.dirty_block_entities.extend(dirty_keys);
             }
             Err(err)
         }
