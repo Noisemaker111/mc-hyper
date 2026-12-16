@@ -264,40 +264,61 @@ fn f1_indexed_visited_loop_beats_linear() {
     );
     assert_eq!(warm_len, 512);
 
-    let mut linear_ctx = RuntimeContext::new();
-    let (linear_len, linear_us) = visited_loop(
-        mchyper_list_new,
-        mchyper_list_push,
-        mchyper_list_contains,
-        mchyper_list_len,
-        &mut linear_ctx,
-        N,
-        true,
-    );
-    let mut indexed_ctx = RuntimeContext::new();
-    let (indexed_len, indexed_us) = visited_loop(
-        mchyper_indexed_list_new,
-        mchyper_indexed_list_push,
-        mchyper_indexed_list_contains,
-        mchyper_indexed_list_len,
-        &mut indexed_ctx,
-        N,
-        true,
-    );
+    // Timed at N=4,000 and N=10,000 so release runs show the true
+    // asymptotic gap (linear contains is O(N^2) overall; the indexed
+    // visited loop is O(N) with zero per-key allocations).
+    for n in [N, 10_000] {
+        // Best of 3 attempts: at release scale both loops finish in
+        // hundreds of µs, so a single shot is dominated by scheduler
+        // noise. Every attempt still asserts full correctness.
+        let mut linear_us = u128::MAX;
+        let mut indexed_us = u128::MAX;
+        for _attempt in 0..3 {
+            let mut linear_ctx = RuntimeContext::new();
+            let (linear_len, attempt_linear_us) = visited_loop(
+                mchyper_list_new,
+                mchyper_list_push,
+                mchyper_list_contains,
+                mchyper_list_len,
+                &mut linear_ctx,
+                n,
+                true,
+            );
+            let mut indexed_ctx = RuntimeContext::new();
+            let (indexed_len, attempt_indexed_us) = visited_loop(
+                mchyper_indexed_list_new,
+                mchyper_indexed_list_push,
+                mchyper_indexed_list_contains,
+                mchyper_indexed_list_len,
+                &mut indexed_ctx,
+                n,
+                true,
+            );
 
-    assert_eq!(linear_len, N);
-    assert_eq!(indexed_len, N);
-    assert_eq!(linear_ctx.linear_contains_calls, u64::try_from(N).unwrap());
-    assert_eq!(indexed_ctx.indexed_contains_calls, u64::try_from(N).unwrap());
-    assert_eq!(linear_ctx.linear_lists[0], indexed_ctx.indexed_lists[0].items());
+            assert_eq!(linear_len, n);
+            assert_eq!(indexed_len, n);
+            assert_eq!(
+                linear_ctx.linear_contains_calls,
+                u64::try_from(n).unwrap()
+            );
+            assert_eq!(
+                indexed_ctx.indexed_contains_calls,
+                u64::try_from(n).unwrap()
+            );
+            assert_eq!(linear_ctx.linear_lists[0], indexed_ctx.indexed_lists[0].items());
 
-    let speedup_x = linear_us as f64 / indexed_us.max(1) as f64;
-    println!(
-        "linear_us={linear_us} indexed_us={indexed_us} speedup_x={speedup_x:.2} n={N}"
-    );
-    assert!(
-        indexed_us < linear_us,
-        "F1 indexed loop must beat linear: linear_us={linear_us} indexed_us={indexed_us}"
-    );
-    assert!(speedup_x > 1.0);
+            linear_us = linear_us.min(attempt_linear_us);
+            indexed_us = indexed_us.min(attempt_indexed_us);
+        }
+
+        let speedup_x = linear_us as f64 / indexed_us.max(1) as f64;
+        println!(
+            "linear_us={linear_us} indexed_us={indexed_us} speedup_x={speedup_x:.2} n={n}"
+        );
+        assert!(
+            indexed_us < linear_us,
+            "F1 indexed loop must beat linear at n={n}: linear_us={linear_us} indexed_us={indexed_us}"
+        );
+        assert!(speedup_x > 1.0);
+    }
 }

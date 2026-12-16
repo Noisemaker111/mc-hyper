@@ -7,6 +7,7 @@
 pub mod host_abi;
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::hash::{BuildHasher, Hash, Hasher};
 
 /// Zero-dependency Fx-style multiply-xor hasher for [`IndexedVec`]'s
@@ -78,20 +79,134 @@ impl Hasher for FastHasher {
     }
 }
 
+/// Positions of one key in [`IndexedVec`]'s index: a single position
+/// stored inline (the overwhelmingly common case for unique keys, so
+/// indexing a unique key costs zero heap allocations), or a sorted
+/// `Vec` once a key repeats. An emptied `Many` is only ever a
+/// transient state inside a removal helper — callers drop the map
+/// entry as soon as `len() == 0`, so no empty `Positions` persists.
+#[derive(Debug, Clone)]
+enum Positions {
+    Single(usize),
+    Many(Vec<usize>),
+}
+
+impl Positions {
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Single(p) => std::slice::from_ref(p),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Many(v) => v.len(),
+        }
+    }
+
+    fn first(&self) -> Option<usize> {
+        match self {
+            Self::Single(p) => Some(*p),
+            Self::Many(v) => v.first().copied(),
+        }
+    }
+
+    fn last(&self) -> Option<usize> {
+        match self {
+            Self::Single(p) => Some(*p),
+            Self::Many(v) => v.last().copied(),
+        }
+    }
+
+    /// Appends `pos`. Callers only append positions past every
+    /// existing one (rebuild in order, warm push at the tail), so the
+    /// ascending-order invariant is preserved.
+    fn push(&mut self, pos: usize) {
+        match self {
+            Self::Single(first) => *self = Self::Many(vec![*first, pos]),
+            Self::Many(v) => v.push(pos),
+        }
+    }
+
+    /// Pops the last (largest) position, demoting `Many` back to
+    /// `Single` when one element remains.
+    fn pop(&mut self) -> Option<usize> {
+        match self {
+            Self::Single(p) => {
+                let p = *p;
+                *self = Self::Many(Vec::new());
+                Some(p)
+            }
+            Self::Many(v) => {
+                let popped = v.pop();
+                let demote = (v.len() == 1).then(|| v[0]);
+                if let Some(only) = demote {
+                    *self = Self::Single(only);
+                }
+                popped
+            }
+        }
+    }
+
+    /// Inserts `pos` keeping strictly ascending order (used by
+    /// `swap_remove`, which can move a larger position onto a
+    /// smaller slot). No-op when `pos` is already present.
+    fn insert_position(&mut self, pos: usize) {
+        match self {
+            Self::Single(first) => {
+                if pos < *first {
+                    *self = Self::Many(vec![pos, *first]);
+                } else if pos > *first {
+                    *self = Self::Many(vec![*first, pos]);
+                }
+            }
+            Self::Many(v) => match v.binary_search(&pos) {
+                Ok(_) => {}
+                Err(slot) => v.insert(slot, pos),
+            },
+        }
+    }
+
+    /// Removes `pos`, demoting `Many` to `Single` at one element.
+    /// Returns whether no positions remain (caller drops the entry).
+    fn remove_position(&mut self, pos: usize) -> bool {
+        match self {
+            Self::Single(p) => {
+                if *p == pos {
+                    *self = Self::Many(Vec::new());
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Many(v) => match v.binary_search(&pos) {
+                Ok(slot) => {
+                    v.remove(slot);
+                    if v.len() == 1 {
+                        let only = v[0];
+                        *self = Self::Single(only);
+                        false
+                    } else {
+                        v.is_empty()
+                    }
+                }
+                Err(_) => false,
+            },
+        }
+    }
+}
+
 /// Removes `position` from `index[value]`, dropping the key when its
 /// last position goes. No-op when the key or position is absent.
 fn index_remove_position<T: Clone + Eq + Hash>(
-    index: &mut HashMap<T, Vec<usize>, FastBuildHasher>,
+    index: &mut HashMap<T, Positions, FastBuildHasher>,
     value: &T,
     position: usize,
 ) {
     let became_empty = match index.get_mut(value) {
-        Some(positions) => {
-            if let Ok(slot) = positions.binary_search(&position) {
-                positions.remove(slot);
-            }
-            positions.is_empty()
-        }
+        Some(positions) => positions.remove_position(position),
         None => false,
     };
     if became_empty {
@@ -102,14 +217,15 @@ fn index_remove_position<T: Clone + Eq + Hash>(
 /// Inserts `position` into `index[value]`, keeping positions in
 /// strictly ascending order.
 fn index_insert_position<T: Clone + Eq + Hash>(
-    index: &mut HashMap<T, Vec<usize>, FastBuildHasher>,
+    index: &mut HashMap<T, Positions, FastBuildHasher>,
     value: T,
     position: usize,
 ) {
-    let positions = index.entry(value).or_default();
-    match positions.binary_search(&position) {
-        Ok(_) => {}
-        Err(slot) => positions.insert(slot, position),
+    match index.entry(value) {
+        Entry::Vacant(entry) => {
+            entry.insert(Positions::Single(position));
+        }
+        Entry::Occupied(mut entry) => entry.get_mut().insert_position(position),
     }
 }
 
@@ -123,7 +239,7 @@ fn index_insert_position<T: Clone + Eq + Hash>(
 #[derive(Debug, Clone, Default)]
 pub struct IndexedVec<T> {
     items: Vec<T>,
-    index: HashMap<T, Vec<usize>, FastBuildHasher>,
+    index: HashMap<T, Positions, FastBuildHasher>,
     /// Whether the index has ever been built. Until the first lookup,
     /// pushes pay zero hash/clone cost and never touch the index.
     index_built: bool,
@@ -182,10 +298,13 @@ impl<T: Clone + Eq + Hash> IndexedVec<T> {
         let position = self.items.len();
         if warm {
             // Clone only on the warm path, where the index needs a key.
-            self.index
-                .entry(value.clone())
-                .or_default()
-                .push(position);
+            // A fresh unique key lands inline as `Single` — zero malloc.
+            match self.index.entry(value.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(Positions::Single(position));
+                }
+                Entry::Occupied(mut entry) => entry.get_mut().push(position),
+            }
         }
         self.items.push(value);
     }
@@ -196,8 +315,17 @@ impl<T: Clone + Eq + Hash> IndexedVec<T> {
             return;
         }
         self.index.clear();
+        // One table allocation for the whole rebuild (keyed by item
+        // count, an upper bound on unique keys); unique keys stay
+        // inline `Single`, so the rebuild itself never mallocs per key.
+        self.index.reserve(self.items.len());
         for (position, item) in self.items.iter().enumerate() {
-            self.index.entry(item.clone()).or_default().push(position);
+            match self.index.entry(item.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(Positions::Single(position));
+                }
+                Entry::Occupied(mut entry) => entry.get_mut().push(position),
+            }
         }
         self.index_built = true;
         self.dirty = false;
@@ -211,8 +339,20 @@ impl<T: Clone + Eq + Hash> IndexedVec<T> {
         if warm {
             let position = self.items.len().saturating_sub(1);
             let popped = self.items.pop()?;
-            // The warm invariant guarantees `position` is present.
-            index_remove_position(&mut self.index, &popped, position);
+            // The warm invariant guarantees `position` is the last
+            // entry of its key's list, so a plain `pop` maintains it
+            // (demoting `Many` to `Single`, or emptying the key).
+            let became_empty = match self.index.get_mut(&popped) {
+                Some(positions) if positions.last() == Some(position) => {
+                    positions.pop();
+                    positions.len() == 0
+                }
+                Some(positions) => positions.remove_position(position),
+                None => false,
+            };
+            if became_empty {
+                self.index.remove(&popped);
+            }
             return Some(popped);
         }
         let popped = self.items.pop();
@@ -281,13 +421,13 @@ impl<T: Clone + Eq + Hash> IndexedVec<T> {
     /// First position holding `value`, in insertion order.
     pub fn index_of(&mut self, value: &T) -> Option<usize> {
         self.ensure_index();
-        self.index.get(value).and_then(|positions| positions.first().copied())
+        self.index.get(value).and_then(Positions::first)
     }
 
     /// Last position holding `value`, in insertion order.
     pub fn last_index_of(&mut self, value: &T) -> Option<usize> {
         self.ensure_index();
-        self.index.get(value).and_then(|positions| positions.last().copied())
+        self.index.get(value).and_then(Positions::last)
     }
 
     /// Removes every item. Resets to the never-queried state:
@@ -304,17 +444,19 @@ impl<T: Clone + Eq + Hash> IndexedVec<T> {
     /// included). Empty when the value was never pushed.
     pub fn positions_of(&mut self, value: &T) -> &[usize] {
         self.ensure_index();
-        self.index.get(value).map_or(&[], Vec::as_slice)
+        self.index.get(value).map_or(&[], Positions::as_slice)
     }
 
     /// How many times `value` was pushed.
     pub fn count_of(&mut self, value: &T) -> usize {
-        self.positions_of(value).len()
+        self.ensure_index();
+        self.index.get(value).map_or(0, Positions::len)
     }
 
     /// Whether `value` was pushed at least once.
     pub fn contains(&mut self, value: &T) -> bool {
-        !self.positions_of(value).is_empty()
+        self.ensure_index();
+        self.index.contains_key(value)
     }
 
     /// Consumes the list, returning the items in insertion order.
