@@ -16,7 +16,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { ROOT } from "./machine.ts";
 
 export type SmokeLoader = "vanilla" | "neoforge" | "fabric";
-export type SmokeProtocol = 767 | 340;
+export type SmokeProtocol = 767 | 763 | 340;
 
 export type DropInSmokeConfig = {
   packs: string[];
@@ -24,6 +24,7 @@ export type DropInSmokeConfig = {
   loader: SmokeLoader;
   protocol?: SmokeProtocol;
   fml?: boolean;
+  fml3?: boolean;
   testDim?: string;
   liveTick?: boolean;
   clients: number;
@@ -67,6 +68,8 @@ export type SmokeRow = {
   protocol?: SmokeProtocol;
   fml?: boolean;
   fmlMods?: number | null;
+  fml3?: boolean;
+  fml3Mods?: number | null;
   testDim?: string;
   dimOk?: boolean;
   dimName?: string;
@@ -97,7 +100,7 @@ export class ArgError extends Error {
 }
 
 export const USAGE =
-  "Usage: bun tools/dropin-smoke.ts --pack <dir> [--pack <dir>...] [--world <dir>] [--protocol <767|340>] [--fml] [--loader vanilla|neoforge|fabric] [--clients <n>] [--aot-limit <n>] [--test-dim <name>] [--live-tick] [--command <cmd>] [--binary <path>] [--cache-dir <dir>] [--json <path>] [--help]";
+  "Usage: bun tools/dropin-smoke.ts --pack <dir> [--pack <dir>...] [--world <dir>] [--protocol <767|763|340>] [--fml] [--fml3] [--loader vanilla|neoforge|fabric] [--clients <n>] [--aot-limit <n>] [--test-dim <name>] [--live-tick] [--command <cmd>] [--binary <path>] [--cache-dir <dir>] [--json <path>] [--help]";
 
 const VALID_LOADERS = new Set<SmokeLoader>(["vanilla", "neoforge", "fabric"]);
 const TABLE_HEADER = "pack | proto | doctor | probe_ms | dim | read_only | status";
@@ -117,6 +120,7 @@ export function parseDropInSmokeArgs(argv: string[]): DropInSmokeConfig {
     loader: "neoforge",
     protocol: 767,
     fml: false,
+    fml3: false,
     liveTick: false,
     clients: 2,
     aotLimit: 2,
@@ -147,12 +151,14 @@ export function parseDropInSmokeArgs(argv: string[]): DropInSmokeConfig {
     } else if (a === "--protocol") {
       const [v, ni] = needValue(a, i);
       i = ni;
-      if (!/^\d+$/.test(v) || (Number(v) !== 767 && Number(v) !== 340)) {
-        throw new ArgError(`--protocol must be 767|340, got: ${v}`);
+      if (!/^\d+$/.test(v) || (Number(v) !== 767 && Number(v) !== 763 && Number(v) !== 340)) {
+        throw new ArgError(`--protocol must be 767|763|340, got: ${v}`);
       }
       config.protocol = Number(v) as SmokeProtocol;
     } else if (a === "--fml") {
       config.fml = true;
+    } else if (a === "--fml3") {
+      config.fml3 = true;
     } else if (a === "--test-dim") {
       const [v, ni] = needValue(a, i);
       i = ni;
@@ -333,12 +339,19 @@ function formatDimCell(r: SmokeRow): string {
   return r.testDim ?? "-";
 }
 
+function formatProtoCell(r: SmokeRow): string {
+  const proto = r.protocol ?? 767;
+  if (proto === 763) return `${proto}/${r.fml3 ? "fml3" : "vanilla"}`;
+  if (proto === 340) return `${proto}/${r.fml ? "fml" : r.loader}`;
+  return `${proto}/${r.loader}`;
+}
+
 /** Formats a compact <=2 KB aligned summary table. */
 export function formatSmokeTable(rows: SmokeRow[]): string {
   const headers = ["pack", "proto", "doctor", "probe_ms", "dim", "read_only", "status"];
   const body = rows.map((r) => [
     truncateLabel(r.packLabel || derivePackLabel(r.pack)),
-    `${r.protocol ?? 767}/${r.fml ? "fml" : r.loader}`,
+    formatProtoCell(r),
     r.doctorOk
       ? r.doctor.activeFamilies
         ? `OK(${r.doctor.activeFamilies})`
@@ -582,6 +595,7 @@ function parseProbeSummary(stdout: string): {
   dimOk: boolean;
   cmdOk: boolean;
   fmlMods: number | null;
+  fml3Mods: number | null;
   elapsedMs: number;
 } {
   const line = stdout
@@ -595,6 +609,7 @@ function parseProbeSummary(stdout: string): {
       dimOk: false,
       cmdOk: false,
       fmlMods: null,
+      fml3Mods: null,
       elapsedMs: 0,
     };
   }
@@ -605,9 +620,11 @@ function parseProbeSummary(stdout: string): {
   const cmdOk = /\bcmd_reply=OK\b/.test(line);
   const fmlModsMatch = line.match(/\bfml_mods=(\d+)/);
   const fmlMods = fmlModsMatch ? Number(fmlModsMatch[1]) : null;
+  const fml3ModsMatch = line.match(/\bfml3_mods=(\d+)/);
+  const fml3Mods = fml3ModsMatch ? Number(fml3ModsMatch[1]) : null;
   const elapsedMatch = line.match(/\belapsed_ms=(\d+)/);
   const elapsedMs = elapsedMatch ? Number(elapsedMatch[1]) : 0;
-  return { ok: statusOk, moveOk, chestOk, dimOk, cmdOk, fmlMods, elapsedMs };
+  return { ok: statusOk, moveOk, chestOk, dimOk, cmdOk, fmlMods, fml3Mods, elapsedMs };
 }
 
 async function smokeOnePack(
@@ -622,6 +639,7 @@ async function smokeOnePack(
   const timeoutMs = config.timeoutMs ?? 10_000;
   const protocol: SmokeProtocol = config.protocol ?? 767;
   const fml = config.fml ?? false;
+  const fml3 = config.fml3 ?? false;
   const liveTick = config.liveTick ?? false;
   const testDim = protocol === 767 ? config.testDim : undefined;
 
@@ -654,6 +672,7 @@ async function smokeOnePack(
   let cmdOk = false;
   let dimOk: boolean | undefined = testDim ? false : undefined;
   let fmlMods: number | null = null;
+  let fml3Mods: number | null = null;
   let port: number | undefined;
   const errors: string[] = [];
 
@@ -724,18 +743,22 @@ async function smokeOnePack(
           probeTimeoutStr,
         ];
         if (fml) args.push("--fml");
+        if (fml3) args.push("--fml3");
         return args;
       };
 
-      if (protocol === 340) {
+      if (protocol === 340 || protocol === 763) {
         const statusProbe = await runSimpleProcess(makeProbeArgs("status"), { cwd: ROOT, timeoutMs });
         const statusParsed = parseProbeSummary(statusProbe.stdout);
-        fmlMods = statusParsed.fmlMods;
+        const modCount = protocol === 763 ? statusParsed.fml3Mods : statusParsed.fmlMods;
+        const requireMods = protocol === 763 ? fml3 : fml;
+        if (protocol === 763) fml3Mods = statusParsed.fml3Mods;
+        else fmlMods = statusParsed.fmlMods;
         const statusOk =
           statusProbe.exitCode === 0 &&
           statusParsed.ok &&
-          statusParsed.fmlMods !== null &&
-          (!fml || statusParsed.fmlMods > 0);
+          modCount !== null &&
+          (!requireMods || modCount > 0);
         if (!statusOk) {
           errors.push(
             `status probe exit=${statusProbe.exitCode}: ${statusProbe.stderr.trim() || statusProbe.stdout.trim()}`,
@@ -811,6 +834,8 @@ async function smokeOnePack(
     protocol,
     fml,
     ...(fmlMods !== null ? { fmlMods } : {}),
+    fml3,
+    ...(fml3Mods !== null ? { fml3Mods } : {}),
     ...(testDim ? { testDim, dimOk } : {}),
     liveTick,
     doctor,

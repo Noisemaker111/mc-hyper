@@ -46,6 +46,7 @@ test("parseDropInSmokeArgs: repeatable --pack, options, and validation errors", 
   expect(single.loader).toBe("neoforge");
   expect(single.protocol).toBe(767);
   expect(single.fml).toBe(false);
+  expect(single.fml3).toBe(false);
   expect(single.testDim).toBeUndefined();
   expect(single.liveTick).toBe(false);
   expect(single.clients).toBe(2);
@@ -63,6 +64,15 @@ test("parseDropInSmokeArgs: repeatable --pack, options, and validation errors", 
   expect(multiEra.fml).toBe(true);
   expect(multiEra.testDim).toBe("nether");
   expect(multiEra.liveTick).toBe(true);
+
+  const era763 = parseDropInSmokeArgs([
+    "--pack", "/tmp/one",
+    "--protocol", "763",
+    "--fml3",
+  ]);
+  expect(era763.protocol).toBe(763);
+  expect(era763.fml3).toBe(true);
+  expect(era763.fml).toBe(false);
 
   expect(parseDropInSmokeArgs(["--help"]).help).toBe(true);
 
@@ -187,7 +197,7 @@ test("parseDoctorOutput: parses realistic doctor output and handles absent field
   });
 });
 
-test("formatSmokeTable: aligned 340/fml and 767/neoforge rows stay <= 2 KB", () => {
+test("formatSmokeTable: aligned 340/fml, 763/fml3, 763/vanilla, and 767/neoforge rows stay <= 2 KB", () => {
   const mkRow = (
     label: string,
     status: "PASS" | "FAIL",
@@ -198,6 +208,7 @@ test("formatSmokeTable: aligned 340/fml and 767/neoforge rows stay <= 2 KB", () 
     loader: "neoforge",
     protocol: 767,
     fml: false,
+    fml3: false,
     doctor: {
       mods: 10,
       plugins: 1,
@@ -221,6 +232,8 @@ test("formatSmokeTable: aligned 340/fml and 767/neoforge rows stay <= 2 KB", () 
 
   const table = formatSmokeTable([
     mkRow("pack-alpha", "PASS", { protocol: 767, loader: "neoforge", testDim: "nether", dimOk: true }),
+    mkRow("pack-120", "PASS", { protocol: 763, fml3: true, fml3Mods: 4 }),
+    mkRow("pack-120-v", "PASS", { protocol: 763, fml3: false }),
     mkRow("pack-legacy", "PASS", { protocol: 340, fml: true, fmlMods: 3 }),
     mkRow("pack-beta", "FAIL", { protocol: 767, loader: "neoforge", testDim: "end", dimOk: false }),
   ]);
@@ -229,6 +242,8 @@ test("formatSmokeTable: aligned 340/fml and 767/neoforge rows stay <= 2 KB", () 
   expect(table).toContain("dim");
   expect(table).toContain("read_only");
   expect(table).toContain("767/neoforge");
+  expect(table).toContain("763/fml3");
+  expect(table).toContain("763/vanilla");
   expect(table).toContain("340/fml");
   expect(table).toContain("nether");
   expect(table).toContain("end:FAIL");
@@ -368,7 +383,9 @@ test("CLI --help lists new flags and exits 0; invalid protocol exits 2", () => {
   const helpText = help.stdout.toString();
   expect(helpText).toContain("Usage:");
   expect(helpText).toContain("--protocol");
+  expect(helpText).toContain("763");
   expect(helpText).toContain("--fml");
+  expect(helpText).toContain("--fml3");
   expect(helpText).toContain("--test-dim");
   expect(helpText).toContain("--live-tick");
 

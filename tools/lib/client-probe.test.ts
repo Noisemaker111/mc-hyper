@@ -6,9 +6,11 @@ import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { ROOT } from "./machine.ts";
 import {
+  FML3_HANDSHAKE_MARKER,
   FML_HANDSHAKE_MARKER,
   FrameCodec,
   PROTOCOL_1_12_2,
+  PROTOCOL_1_20_1,
   PROTOCOL_1_21_1,
   decode112Chat,
   decode112Handshake,
@@ -18,17 +20,32 @@ import {
   decode112PlayerPosLook,
   decode112SpawnPosition,
   decode1211Respawn,
+  decode763ChatCommand,
+  decode763Handshake,
+  decode763KeepAlive,
+  decode763LoginPlay,
+  decode763LoginStart,
+  decode763LoginSuccess,
+  decode763PlayerPosition,
+  decode763SpawnPosition,
+  decode763SystemChat,
   decodeVarInt,
   encode112Chat,
   encode112Handshake,
   encode112KeepAlive,
   encode112LoginStart,
   encode1211Respawn,
+  encode763ChatCommand,
+  encode763Handshake,
+  encode763KeepAlive,
+  encode763LoginPlay,
+  encode763LoginStart,
   encodeString,
   encodeVarInt,
   formatVerdict,
   matchesDimensionTarget,
   packBlockPos112,
+  packBlockPos1211,
   parseArgs,
   readString,
   runProbe,
@@ -522,11 +539,13 @@ test("parseArgs: defaults, explicit values, invalid flags throw", () => {
   expect(parseArgs(["--port", "1", "--mode", "play", "--loader", "neoforge", "--clients", "4", "--expect-registries", "11", "--expect-chunks", "1", "--cmd", "/tps", "--cmd", "plugins", "--test-move", "--test-chest"])).toMatchObject({ loader: "neoforge", clients: 4, expectRegistries: 11, expectChunks: 1, cmd: "tps", cmds: ["tps", "plugins"], testMove: true, testChest: true });
   expect(parseArgs(["--port", "1", "--mode", "play", "--loader", "fabric"])).toMatchObject({ loader: "fabric" });
   expect(parseArgs(["--port", "25565", "--protocol", "340", "--fml", "--mode", "play"])).toMatchObject({ protocol: 340, fml: true, mode: "play" });
+  expect(parseArgs(["--port", "25565", "--protocol", "763", "--fml3", "--mode", "play"])).toMatchObject({ protocol: 763, fml3: true, mode: "play" });
   expect(parseArgs(["--port", "25565", "--mode", "play", "--test-dim", "nether"])).toMatchObject({ protocol: 767, mode: "play", testDim: "nether" });
   expect(() => parseArgs(["--port", "25565", "--protocol", "999"])).toThrow("--protocol must be");
   expect(() => parseArgs(["--port", "25565", "--protocol", "340.5"])).toThrow("--protocol must be");
   expect(() => parseArgs(["--port", "25565", "--test-dim", "  "])).toThrow("--test-dim must be");
   expect(() => parseArgs(["--port", "25565", "--protocol", "340", "--test-dim", "nether"])).toThrow("--test-dim is only supported");
+  expect(() => parseArgs(["--port", "25565", "--protocol", "763", "--test-dim", "nether"])).toThrow("--test-dim is only supported");
   expect(() => parseArgs(["--bogus"])).toThrow("unknown flag");
   expect(() => parseArgs([])).toThrow("--port is required");
   expect(() => parseArgs(["--port", "0"])).toThrow("--port must be");
@@ -548,7 +567,9 @@ test("CLI: --help exits 0, --bogus exits 2, --clients 0 exits 2, --protocol 999 
   const helpText = new TextDecoder().decode(help.stdout);
   expect(helpText).toContain("client-probe.ts");
   expect(helpText).toContain("--protocol");
+  expect(helpText).toContain("763");
   expect(helpText).toContain("--fml");
+  expect(helpText).toContain("--fml3");
   expect(helpText).toContain("--clients");
   expect(helpText).toContain("--expect-registries");
   expect(helpText).toContain("--cmd");
@@ -909,5 +930,310 @@ test("live loopback: 1.21.1 --test-dim verifies RespawnS2C(0x47), SetCenterChunk
     ).rejects.toThrow("timeout");
   } finally {
     missingRespawnMock.server.close();
+  }
+});
+
+function buildMinimalRegistryCodecNbt(): Buffer {
+  // Named root compound "": { "test:key": "val", "test:list": [1, 2] }
+  const key1 = Buffer.from("test:key", "utf8");
+  const val1 = Buffer.from("val", "utf8");
+  const key2 = Buffer.from("test:list", "utf8");
+  const u16 = (n: number) => {
+    const b = Buffer.alloc(2);
+    b.writeUInt16BE(n, 0);
+    return b;
+  };
+  const i32 = (n: number) => {
+    const b = Buffer.alloc(4);
+    b.writeInt32BE(n, 0);
+    return b;
+  };
+  return Buffer.concat([
+    Buffer.from([0x0a, 0x00, 0x00]),
+    Buffer.from([0x08]), u16(key1.length), key1, u16(val1.length), val1,
+    Buffer.from([0x09]), u16(key2.length), key2, Buffer.from([0x03]), i32(2), i32(1), i32(2),
+    Buffer.from([0x00]),
+  ]);
+}
+
+test("1.20.1 (protocol 763) packet encode/decode round-trips and negative controls", () => {
+  const hsFml3 = encode763Handshake("play.example.invalid", 25565, 2, true);
+  const decHsFml3 = decode763Handshake(hsFml3);
+  expect(decHsFml3.protocolVersion).toBe(PROTOCOL_1_20_1);
+  expect(decHsFml3.serverAddress).toBe(`play.example.invalid${FML3_HANDSHAKE_MARKER}`);
+  expect(decHsFml3.cleanHost).toBe("play.example.invalid");
+  expect(decHsFml3.fml3).toBe(true);
+  expect(decHsFml3.port).toBe(25565);
+  expect(decHsFml3.nextState).toBe(2);
+
+  const decHsVanilla = decode763Handshake(encode763Handshake("vanilla.example.invalid", 25577, 1, false));
+  expect(decHsVanilla.fml3).toBe(false);
+  expect(decHsVanilla.nextState).toBe(1);
+
+  const lsNoUuid = encode763LoginStart("ProbeBot763");
+  const decLsNoUuid = decode763LoginStart(lsNoUuid);
+  expect(decLsNoUuid.username).toBe("ProbeBot763");
+  expect(decLsNoUuid.playerUuid).toBeNull();
+
+  const sampleUuid = Buffer.alloc(16, 0x3a);
+  const lsWithUuid = encode763LoginStart("ProbeBot763", sampleUuid);
+  const decLsWithUuid = decode763LoginStart(lsWithUuid);
+  expect(decLsWithUuid.username).toBe("ProbeBot763");
+  expect(decLsWithUuid.playerUuid?.equals(sampleUuid)).toBe(true);
+  expect(() => decode763LoginStart(lsWithUuid.subarray(0, lsWithUuid.length - 1))).toThrow("truncated");
+
+  const loginOk = Buffer.concat([sampleUuid, encodeString("ProbeBot763"), encodeVarInt(0)]);
+  const decLoginOk = decode763LoginSuccess(loginOk);
+  expect(decLoginOk.uuid.equals(sampleUuid)).toBe(true);
+  expect(decLoginOk.username).toBe("ProbeBot763");
+  expect(decLoginOk.propertiesCount).toBe(0);
+  expect(() => decode763LoginSuccess(Buffer.concat([loginOk, Buffer.from([0x00])]))).toThrow("trailing bytes");
+  expect(() => decode763LoginSuccess(sampleUuid.subarray(0, 15))).toThrow("truncated");
+
+  const nbt = buildMinimalRegistryCodecNbt();
+  const lpPayload = encode763LoginPlay({
+    entityId: 17,
+    isHardcore: false,
+    gamemode: 0,
+    previousGamemode: -1,
+    dimensionNames: ["minecraft:overworld", "minecraft:the_nether"],
+    registryCodecNbt: nbt,
+    dimensionType: "minecraft:overworld",
+    dimensionName: "minecraft:overworld",
+    hashedSeed: 0x0102030405060708n,
+    maxPlayers: 20,
+    viewDistance: 10,
+    simulationDistance: 10,
+    reducedDebugInfo: false,
+    enableRespawnScreen: true,
+    isDebug: false,
+    isFlat: false,
+    deathLocation: { dimension: "minecraft:overworld", pos: { x: -12, y: 70, z: 34 } },
+    portalCooldown: 0,
+  });
+  const decLp = decode763LoginPlay(lpPayload);
+  expect(decLp.entityId).toBe(17);
+  expect(decLp.previousGamemode).toBe(-1);
+  expect(decLp.dimensionNames).toEqual(["minecraft:overworld", "minecraft:the_nether"]);
+  expect(decLp.registryCodecNbt.equals(nbt)).toBe(true);
+  expect(decLp.deathLocation).toEqual({ dimension: "minecraft:overworld", pos: { x: -12, y: 70, z: 34 } });
+  expect(() => decode763LoginPlay(Buffer.concat([lpPayload, Buffer.from([0x00])]))).toThrow("trailing bytes");
+  expect(() => decode763LoginPlay(lpPayload.subarray(0, 20))).toThrow("truncated");
+
+  const spawnBuf = Buffer.alloc(12);
+  spawnBuf.writeBigInt64BE(packBlockPos1211({ x: -100, y: 65, z: 250 }), 0);
+  spawnBuf.writeFloatBE(90.5, 8);
+  expect(decode763SpawnPosition(spawnBuf)).toEqual({ pos: { x: -100, y: 65, z: 250 }, angle: 90.5 });
+
+  const posBuf = Buffer.alloc(33);
+  posBuf.writeDoubleBE(12.5, 0);
+  posBuf.writeDoubleBE(64.0, 8);
+  posBuf.writeDoubleBE(-8.25, 16);
+  posBuf.writeFloatBE(45.0, 24);
+  posBuf.writeFloatBE(-10.0, 28);
+  posBuf.writeUInt8(0x00, 32);
+  expect(decode763PlayerPosition(Buffer.concat([posBuf, encodeVarInt(11)]))).toEqual({
+    x: 12.5,
+    y: 64.0,
+    z: -8.25,
+    yaw: 45.0,
+    pitch: -10.0,
+    flags: 0,
+    teleportId: 11,
+  });
+
+  const kaBuf = encode763KeepAlive(0x763cafe0001n);
+  expect(decode763KeepAlive(kaBuf)).toBe(0x763cafe0001n);
+
+  const cmdBuf = encode763ChatCommand("/tps", 1700000000000n, 42n);
+  const decCmd = decode763ChatCommand(cmdBuf);
+  expect(decCmd).toEqual({ command: "tps", timestamp: 1700000000000n, salt: 42n });
+  // Trailing 5 bytes must be: 0 sigs (0x00), 0 ack (0x00), 3 zero bitset bytes (0x00,0x00,0x00).
+  expect(cmdBuf.subarray(cmdBuf.length - 5).equals(Buffer.from([0, 0, 0, 0, 0]))).toBe(true);
+
+  const sysChatBuf = Buffer.concat([
+    encodeString(JSON.stringify({ text: "TPS: 20.0", extra: [{ text: " (763)" }] })),
+    Buffer.from([0]),
+  ]);
+  expect(decode763SystemChat(sysChatBuf)).toEqual({
+    jsonContent: JSON.stringify({ text: "TPS: 20.0", extra: [{ text: " (763)" }] }),
+    overlay: false,
+    text: "TPS: 20.0 (763)",
+  });
+});
+
+async function startMock763(opts: { statusProtocol?: number; mods?: Array<{ modId: string; modmarker: string }> } = {}) {
+  const seen: string[] = [];
+  const server = createServer((socket: Socket) => {
+    const codec = new FrameCodec();
+    let state: "handshake" | "status" | "login" | "play" = "handshake";
+    socket.on("data", (chunk: Buffer) => {
+      let packets: Packet[];
+      try {
+        packets = codec.feed(chunk);
+      } catch {
+        return;
+      }
+      for (const p of packets) {
+        if (state === "handshake") {
+          const hs = decode763Handshake(p.payload);
+          seen.push(`hs:${hs.protocolVersion}:${hs.fml3}:${hs.cleanHost}:${hs.nextState}`);
+          state = hs.nextState === 1 ? "status" : "login";
+          continue;
+        }
+        if (state === "status") {
+          if (p.id === 0x00) {
+            const mods = opts.mods ?? [
+              { modId: "fml3", modmarker: "47.2.0" },
+              { modId: "sample_mod", modmarker: "1.0.0" },
+            ];
+            const json = JSON.stringify({
+              version: { name: "1.20.1", protocol: opts.statusProtocol ?? PROTOCOL_1_20_1 },
+              players: { max: 40, online: 1, sample: [] },
+              description: { text: "1.20.1 FML3 Mock" },
+              forgeData: { fmlNetworkVersion: 3, mods, channels: [] },
+            });
+            socket.write(codec.encodePacket(0x00, encodeString(json)));
+          } else if (p.id === 0x01) {
+            socket.write(codec.encodePacket(0x01, p.payload));
+          }
+          continue;
+        }
+        if (state === "login") {
+          if (p.id === 0x00) {
+            const ls = decode763LoginStart(p.payload);
+            seen.push(`login763:${ls.username}:${ls.playerUuid !== null}`);
+            socket.write(codec.encodePacket(0x03, encodeVarInt(16)));
+            codec.threshold = 16;
+            const uuid = Buffer.alloc(16, 0x42);
+            socket.write(codec.encodePacket(0x02, Buffer.concat([uuid, encodeString(ls.username), encodeVarInt(0)])));
+            state = "play";
+            // Straight into Play (no Configuration phase in 1.20.1).
+            socket.write(
+              codec.encodePacket(
+                0x28,
+                encode763LoginPlay({
+                  entityId: 9,
+                  isHardcore: false,
+                  gamemode: 0,
+                  previousGamemode: -1,
+                  dimensionNames: ["minecraft:overworld"],
+                  registryCodecNbt: buildMinimalRegistryCodecNbt(),
+                  dimensionType: "minecraft:overworld",
+                  dimensionName: "minecraft:overworld",
+                  hashedSeed: 123456789n,
+                  maxPlayers: 40,
+                  viewDistance: 10,
+                  simulationDistance: 10,
+                  reducedDebugInfo: false,
+                  enableRespawnScreen: true,
+                  isDebug: false,
+                  isFlat: false,
+                  deathLocation: null,
+                  portalCooldown: 0,
+                }),
+              ),
+            );
+            const spawnPos = Buffer.alloc(12);
+            spawnPos.writeBigInt64BE(packBlockPos1211({ x: 0, y: 64, z: 0 }), 0);
+            spawnPos.writeFloatBE(0, 8);
+            socket.write(codec.encodePacket(0x50, spawnPos));
+            const posBuf = Buffer.alloc(33);
+            posBuf.writeDoubleBE(0.5, 0);
+            posBuf.writeDoubleBE(64.0, 8);
+            posBuf.writeDoubleBE(0.5, 16);
+            posBuf.writeFloatBE(0, 24);
+            posBuf.writeFloatBE(0, 28);
+            posBuf.writeUInt8(0, 32);
+            socket.write(codec.encodePacket(0x3c, Buffer.concat([posBuf, encodeVarInt(5)])));
+            socket.write(codec.encodePacket(0x23, encode763KeepAlive(0x763beef0001n)));
+          }
+          continue;
+        }
+        if (state === "play") {
+          if (p.id === 0x00) seen.push(`tp763:${decodeVarInt(p.payload, 0).value}`);
+          else if (p.id === 0x12) seen.push(`ka763:${decode763KeepAlive(p.payload).toString(16)}`);
+          else if (p.id === 0x04) {
+            const cmd = decode763ChatCommand(p.payload);
+            seen.push(`cmd763:${cmd.command}`);
+            const replyJson = JSON.stringify({ text: `1.20.1 reply: ${cmd.command}` });
+            socket.write(codec.encodePacket(0x64, Buffer.concat([encodeString(replyJson), Buffer.from([0])])));
+          }
+        }
+      }
+    });
+    socket.on("error", () => {});
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as { port: number }).port;
+  return { server, port, seen };
+}
+
+test("live loopback: 1.20.1 --protocol 763 --fml3 --mode status validates protocol=763 and forgeData.mods", async () => {
+  const { server, port, seen } = await startMock763({
+    mods: [
+      { modId: "fml3", modmarker: "47.2.0" },
+      { modId: "mod_alpha", modmarker: "1.0" },
+      { modId: "mod_beta", modmarker: "2.0" },
+    ],
+  });
+  try {
+    const r = await runProbe({ host: "127.0.0.1", port, mode: "status", protocol: 763, fml3: true, timeoutMs: 5000 });
+    expect(r.status).toBe("OK");
+    expect(r.protocol).toBe(763);
+    expect(r.fml3).toBe(true);
+    expect(r.fml3Mods).toBe(3);
+    expect(r.motd).toBe("1.20.1 FML3 Mock");
+    expect(seen).toContain("hs:763:true:127.0.0.1:1");
+    expect(formatVerdict(r)).toContain("protocol=763 fml3=true fml3_mods=3");
+  } finally {
+    server.close();
+  }
+
+  const badProto = await startMock763({ statusProtocol: PROTOCOL_1_21_1 });
+  try {
+    await expect(runProbe({ host: "127.0.0.1", port: badProto.port, mode: "status", protocol: 763, fml3: true, timeoutMs: 2000 })).rejects.toThrow("version.protocol=763");
+  } finally {
+    badProto.server.close();
+  }
+});
+
+test("live loopback: 1.20.1 --protocol 763 --fml3 --mode play --cmd /tps completes login->play->keepalive->ChatCommand->SystemChat", async () => {
+  const { server, port, seen } = await startMock763();
+  try {
+    const r = await runProbe({
+      host: "127.0.0.1",
+      port,
+      mode: "play",
+      protocol: 763,
+      fml3: true,
+      cmd: "/tps",
+      timeoutMs: 5000,
+    });
+    expect(r.status).toBe("OK");
+    expect(r.protocol).toBe(763);
+    expect(r.fml3).toBe(true);
+    expect(r.keepaliveAcked).toBe(true);
+    expect(r.cmdReply).toBe("OK");
+    expect(r.chat).toBe("1.20.1 reply: tps");
+    expect(seen).toContain("hs:763:true:127.0.0.1:2");
+    expect(seen).toContain("login763:ProbeBot:false");
+    expect(seen).toContain("tp763:5");
+    expect(seen).toContain("ka763:763beef0001");
+    expect(seen).toContain("cmd763:tps");
+    expect(formatVerdict(r)).toContain("protocol=763 fml3=true fml3_mods=0");
+
+    // Also exercise the CLI entrypoint end-to-end against the 763 loopback mock.
+    const tool = join(ROOT, "tools", "client-probe.ts");
+    const proc = Bun.spawn(
+      [process.execPath, tool, "--host", "127.0.0.1", "--port", String(port), "--protocol", "763", "--fml3", "--mode", "play", "--cmd", "/tps", "--timeout-ms", "5000"],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const [exitCode, stdoutText] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
+    expect(exitCode).toBe(0);
+    expect(stdoutText).toContain("protocol=763 fml3=true fml3_mods=0");
+    expect(stdoutText).toContain("cmd_reply=OK");
+  } finally {
+    server.close();
   }
 });

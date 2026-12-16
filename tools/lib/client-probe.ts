@@ -1,15 +1,17 @@
-// Headless multi-protocol (767 = 1.21.1, 340 = 1.12.2 + FML) TCP wire probe.
+// Headless multi-protocol (767 = 1.21.1, 763 = 1.20.1 + FML3, 340 = 1.12.2 + FML) TCP wire probe.
 import { connect, type Socket } from "node:net";
 import { deflateSync, inflateSync } from "node:zlib";
 
 export const PROTOCOL_1_21_1 = 767;
+export const PROTOCOL_1_20_1 = 763;
 export const PROTOCOL_1_12_2 = 340;
 export const PROTOCOL = PROTOCOL_1_21_1;
 export const FML_HANDSHAKE_MARKER = "\0FML\0";
+export const FML3_HANDSHAKE_MARKER = "\0FML3\0";
 const MAX_FRAME = 2_097_152;
 const MAX_STRING_BYTES = 32_767;
 
-export type SupportedProtocol = 767 | 340;
+export type SupportedProtocol = 767 | 763 | 340;
 
 export class ArgError extends Error {}
 export class ProbeError extends Error {}
@@ -64,6 +66,11 @@ function readBool(buf: Buffer, offset: number, label: string): { value: boolean;
   const b = readU8(buf, offset, label);
   if (b.value !== 0 && b.value !== 1) throw new ProbeError(`invalid boolean in ${label}: ${b.value}`);
   return { value: b.value === 1, next: b.next };
+}
+
+function readU16(buf: Buffer, offset: number, label: string): { value: number; next: number } {
+  if (offset + 2 > buf.length) throw new ProbeError(`truncated ${label}`);
+  return { value: buf.readUInt16BE(offset), next: offset + 2 };
 }
 
 function readI32(buf: Buffer, offset: number, label: string): { value: number; next: number } {
@@ -227,13 +234,69 @@ function i64(v: bigint): Buffer {
   return b;
 }
 
+// --- Handshake & PlayerPosLook Shared Helpers ---
+
+function encodeMarkedHandshake(
+  protocol: number,
+  marker: string,
+  host: string,
+  port: number,
+  nextState: number,
+  marked: boolean,
+): Buffer {
+  const addr = marked && !host.includes(marker) ? `${host}${marker}` : host;
+  const portBuf = Buffer.alloc(2);
+  portBuf.writeUInt16BE(port, 0);
+  return Buffer.concat([encodeVarInt(protocol), encodeString(addr), portBuf, encodeVarInt(nextState)]);
+}
+
+function decodeMarkedHandshake(
+  marker: string,
+  label: string,
+  payload: Buffer,
+): {
+  protocolVersion: number;
+  serverAddress: string;
+  cleanHost: string;
+  marked: boolean;
+  port: number;
+  nextState: number;
+} {
+  const proto = decodeVarInt(payload, 0);
+  const addr = readString(payload, proto.next);
+  if (addr.next + 2 > payload.length) throw new ProbeError(`truncated ${label} port`);
+  const port = payload.readUInt16BE(addr.next);
+  const next = decodeVarInt(payload, addr.next + 2);
+  ensureConsumed(payload, next.next, label);
+  const marked = addr.value.includes(marker);
+  const cleanHost = marked ? addr.value.split(marker)[0] : addr.value;
+  return { protocolVersion: proto.value, serverAddress: addr.value, cleanHost, marked, port, nextState: next.value };
+}
+
+function decodePlayerPosLookFields(payload: Buffer, label: string): PlayerPosLook112 {
+  const x = readFiniteF64(payload, 0, `${label} x`);
+  const y = readFiniteF64(payload, x.next, `${label} y`);
+  const z = readFiniteF64(payload, y.next, `${label} z`);
+  const yaw = readFiniteF32(payload, z.next, `${label} yaw`);
+  const pitch = readFiniteF32(payload, yaw.next, `${label} pitch`);
+  const flags = readU8(payload, pitch.next, `${label} flags`);
+  const teleportId = decodeVarInt(payload, flags.next);
+  ensureConsumed(payload, teleportId.next, label);
+  return {
+    x: x.value,
+    y: y.value,
+    z: z.value,
+    yaw: yaw.value,
+    pitch: pitch.value,
+    flags: flags.value,
+    teleportId: teleportId.value,
+  };
+}
+
 // --- 1.12.2 (Protocol 340) Wire Codecs ---
 
 export function encode112Handshake(host: string, port: number, nextState: number, fml = false): Buffer {
-  const addr = fml && !host.includes(FML_HANDSHAKE_MARKER) ? `${host}${FML_HANDSHAKE_MARKER}` : host;
-  const portBuf = Buffer.alloc(2);
-  portBuf.writeUInt16BE(port, 0);
-  return Buffer.concat([encodeVarInt(PROTOCOL_1_12_2), encodeString(addr), portBuf, encodeVarInt(nextState)]);
+  return encodeMarkedHandshake(PROTOCOL_1_12_2, FML_HANDSHAKE_MARKER, host, port, nextState, fml);
 }
 
 export function decode112Handshake(payload: Buffer): {
@@ -244,15 +307,8 @@ export function decode112Handshake(payload: Buffer): {
   port: number;
   nextState: number;
 } {
-  const proto = decodeVarInt(payload, 0);
-  const addr = readString(payload, proto.next);
-  if (addr.next + 2 > payload.length) throw new ProbeError("truncated 1.12.2 Handshake port");
-  const port = payload.readUInt16BE(addr.next);
-  const next = decodeVarInt(payload, addr.next + 2);
-  ensureConsumed(payload, next.next, "1.12.2 Handshake");
-  const fml = addr.value.includes(FML_HANDSHAKE_MARKER);
-  const cleanHost = fml ? addr.value.split(FML_HANDSHAKE_MARKER)[0] : addr.value;
-  return { protocolVersion: proto.value, serverAddress: addr.value, cleanHost, fml, port, nextState: next.value };
+  const { marked, ...rest } = decodeMarkedHandshake(FML_HANDSHAKE_MARKER, "1.12.2 Handshake", payload);
+  return { ...rest, fml: marked };
 }
 
 export function encode112LoginStart(username: string): Buffer {
@@ -314,23 +370,7 @@ export type PlayerPosLook112 = {
 };
 
 export function decode112PlayerPosLook(payload: Buffer): PlayerPosLook112 {
-  const x = readFiniteF64(payload, 0, "1.12.2 PlayerPosLook x");
-  const y = readFiniteF64(payload, x.next, "1.12.2 PlayerPosLook y");
-  const z = readFiniteF64(payload, y.next, "1.12.2 PlayerPosLook z");
-  const yaw = readFiniteF32(payload, z.next, "1.12.2 PlayerPosLook yaw");
-  const pitch = readFiniteF32(payload, yaw.next, "1.12.2 PlayerPosLook pitch");
-  const flags = readU8(payload, pitch.next, "1.12.2 PlayerPosLook flags");
-  const teleportId = decodeVarInt(payload, flags.next);
-  ensureConsumed(payload, teleportId.next, "1.12.2 PlayerPosLook");
-  return {
-    x: x.value,
-    y: y.value,
-    z: z.value,
-    yaw: yaw.value,
-    pitch: pitch.value,
-    flags: flags.value,
-    teleportId: teleportId.value,
-  };
+  return decodePlayerPosLookFields(payload, "1.12.2 PlayerPosLook");
 }
 
 export function decode112KeepAlive(payload: Buffer): bigint {
@@ -358,6 +398,302 @@ export function decode112Chat(payload: Buffer): { jsonData: string; position: nu
     if (flat) text = flat;
   } catch { /* keep raw jsonData if non-JSON text */ }
   return { jsonData: jsonData.value, position: position.value, text };
+}
+
+// --- 1.20.1 (Protocol 763) Wire Codecs ---
+
+function skipNamedNbt(buf: Buffer, offset: number, label: string): number {
+  const MAX_DEPTH = 512;
+  let pos = offset;
+  const take = (n: number): void => {
+    if (n < 0 || pos + n > buf.length) throw new ProbeError(`truncated ${label} NBT`);
+    pos += n;
+  };
+  const nextU8 = (): number => {
+    const r = readU8(buf, pos, `${label} NBT tag`);
+    pos = r.next;
+    return r.value;
+  };
+  const nextU16 = (): number => {
+    const r = readU16(buf, pos, `${label} NBT len`);
+    pos = r.next;
+    return r.value;
+  };
+  const nextI32 = (): number => {
+    const r = readI32(buf, pos, `${label} NBT len`);
+    pos = r.next;
+    return r.value;
+  };
+  const skipPayload = (tag: number, depth: number): void => {
+    if (depth > MAX_DEPTH) throw new ProbeError(`${label} NBT depth exceeded`);
+    switch (tag) {
+      case 1: take(1); return;
+      case 2: take(2); return;
+      case 3:
+      case 5: take(4); return;
+      case 4:
+      case 6: take(8); return;
+      case 7: take(nextI32()); return;
+      case 8: take(nextU16()); return;
+      case 9: {
+        const elem = nextU8();
+        const len = nextI32();
+        if (len < 0 || (len > 0 && elem === 0)) throw new ProbeError(`invalid ${label} NBT list`);
+        for (let i = 0; i < len; i++) skipPayload(elem, depth + 1);
+        return;
+      }
+      case 10: skipCompound(depth); return;
+      case 11: take(nextI32() * 4); return;
+      case 12: take(nextI32() * 8); return;
+      default: throw new ProbeError(`invalid ${label} NBT tag ${tag}`);
+    }
+  };
+  const skipCompound = (depth: number): void => {
+    for (;;) {
+      const tag = nextU8();
+      if (tag === 0) return;
+      take(nextU16());
+      skipPayload(tag, depth + 1);
+    }
+  };
+  if (nextU8() !== 10) throw new ProbeError(`invalid ${label} NBT root tag`);
+  take(nextU16());
+  skipCompound(0);
+  return pos;
+}
+
+export function encode763Handshake(host: string, port: number, nextState: number, fml3 = false): Buffer {
+  return encodeMarkedHandshake(PROTOCOL_1_20_1, FML3_HANDSHAKE_MARKER, host, port, nextState, fml3);
+}
+
+export function decode763Handshake(payload: Buffer): {
+  protocolVersion: number;
+  serverAddress: string;
+  cleanHost: string;
+  fml3: boolean;
+  port: number;
+  nextState: number;
+} {
+  const { marked, ...rest } = decodeMarkedHandshake(FML3_HANDSHAKE_MARKER, "1.20.1 Handshake", payload);
+  return { ...rest, fml3: marked };
+}
+
+export function encode763LoginStart(username: string, playerUuid?: Buffer): Buffer {
+  if (!playerUuid) return Buffer.concat([encodeString(username), Buffer.from([0])]);
+  if (playerUuid.length !== 16) throw new ProbeError("1.20.1 LoginStart uuid must be 16 bytes");
+  return Buffer.concat([encodeString(username), Buffer.from([1]), playerUuid]);
+}
+
+export function decode763LoginStart(payload: Buffer): { username: string; playerUuid: Buffer | null } {
+  const username = readString(payload, 0);
+  const hasUuid = readBool(payload, username.next, "1.20.1 LoginStart hasUuid");
+  let offset = hasUuid.next;
+  let playerUuid: Buffer | null = null;
+  if (hasUuid.value) {
+    if (offset + 16 > payload.length) throw new ProbeError("truncated 1.20.1 LoginStart uuid");
+    playerUuid = Buffer.from(payload.subarray(offset, offset + 16));
+    offset += 16;
+  }
+  ensureConsumed(payload, offset, "1.20.1 LoginStart");
+  return { username: username.value, playerUuid };
+}
+
+export function decode763LoginSuccess(payload: Buffer): { uuid: Buffer; username: string; propertiesCount: number } {
+  if (payload.length < 16) throw new ProbeError("truncated 1.20.1 LoginSuccess uuid");
+  const uuid = Buffer.from(payload.subarray(0, 16));
+  const username = readString(payload, 16);
+  if (!username.value) throw new ProbeError("empty username in 1.20.1 LoginSuccess");
+  const props = decodeVarInt(payload, username.next);
+  if (props.value < 0) throw new ProbeError(`negative properties count in 1.20.1 LoginSuccess: ${props.value}`);
+  let offset = props.next;
+  for (let i = 0; i < props.value; i++) {
+    const pName = readString(payload, offset);
+    const pVal = readString(payload, pName.next);
+    const isSigned = readBool(payload, pVal.next, "1.20.1 LoginSuccess property isSigned");
+    offset = isSigned.next;
+    if (isSigned.value) {
+      offset = readString(payload, offset).next;
+    }
+  }
+  ensureConsumed(payload, offset, "1.20.1 LoginSuccess");
+  return { uuid, username: username.value, propertiesCount: props.value };
+}
+
+export type LoginPlay763 = {
+  entityId: number;
+  isHardcore: boolean;
+  gamemode: number;
+  previousGamemode: number;
+  dimensionNames: string[];
+  registryCodecNbt: Buffer;
+  dimensionType: string;
+  dimensionName: string;
+  hashedSeed: bigint;
+  maxPlayers: number;
+  viewDistance: number;
+  simulationDistance: number;
+  reducedDebugInfo: boolean;
+  enableRespawnScreen: boolean;
+  isDebug: boolean;
+  isFlat: boolean;
+  deathLocation: { dimension: string; pos: BlockPos } | null;
+  portalCooldown: number;
+};
+
+export function encode763LoginPlay(p: LoginPlay763): Buffer {
+  const head = Buffer.alloc(7);
+  head.writeInt32BE(p.entityId, 0);
+  head.writeUInt8(p.isHardcore ? 1 : 0, 4);
+  head.writeUInt8(p.gamemode & 0xff, 5);
+  head.writeInt8(p.previousGamemode, 6);
+  const parts: Buffer[] = [head, encodeVarInt(p.dimensionNames.length)];
+  for (const dim of p.dimensionNames) parts.push(encodeString(dim));
+  parts.push(p.registryCodecNbt);
+  parts.push(encodeString(p.dimensionType));
+  parts.push(encodeString(p.dimensionName));
+  parts.push(i64(p.hashedSeed));
+  parts.push(encodeVarInt(p.maxPlayers));
+  parts.push(encodeVarInt(p.viewDistance));
+  parts.push(encodeVarInt(p.simulationDistance));
+  parts.push(Buffer.from([
+    p.reducedDebugInfo ? 1 : 0,
+    p.enableRespawnScreen ? 1 : 0,
+    p.isDebug ? 1 : 0,
+    p.isFlat ? 1 : 0,
+  ]));
+  if (p.deathLocation) {
+    parts.push(Buffer.from([1]));
+    parts.push(encodeString(p.deathLocation.dimension));
+    parts.push(i64(packBlockPos1211(p.deathLocation.pos)));
+  } else {
+    parts.push(Buffer.from([0]));
+  }
+  parts.push(encodeVarInt(p.portalCooldown));
+  return Buffer.concat(parts);
+}
+
+export function decode763LoginPlay(payload: Buffer): LoginPlay763 {
+  const entityId = readI32(payload, 0, "1.20.1 LoginPlay entityId");
+  const isHardcore = readBool(payload, entityId.next, "1.20.1 LoginPlay isHardcore");
+  const gamemode = readU8(payload, isHardcore.next, "1.20.1 LoginPlay gamemode");
+  const previousGamemode = readI8(payload, gamemode.next, "1.20.1 LoginPlay previousGamemode");
+  const dimCount = decodeVarInt(payload, previousGamemode.next);
+  if (dimCount.value < 0) throw new ProbeError("negative dimensionNames count in 1.20.1 LoginPlay");
+  let offset = dimCount.next;
+  const dimensionNames: string[] = [];
+  for (let i = 0; i < dimCount.value; i++) {
+    const dim = readString(payload, offset);
+    dimensionNames.push(dim.value);
+    offset = dim.next;
+  }
+  const nbtEnd = skipNamedNbt(payload, offset, "1.20.1 LoginPlay");
+  const registryCodecNbt = Buffer.from(payload.subarray(offset, nbtEnd));
+  const dimensionType = readString(payload, nbtEnd);
+  const dimensionName = readString(payload, dimensionType.next);
+  const hashedSeed = readI64(payload, dimensionName.next, "1.20.1 LoginPlay hashedSeed");
+  const maxPlayers = decodeVarInt(payload, hashedSeed.next);
+  const viewDistance = decodeVarInt(payload, maxPlayers.next);
+  const simulationDistance = decodeVarInt(payload, viewDistance.next);
+  const reducedDebugInfo = readBool(payload, simulationDistance.next, "1.20.1 LoginPlay reducedDebugInfo");
+  const enableRespawnScreen = readBool(payload, reducedDebugInfo.next, "1.20.1 LoginPlay enableRespawnScreen");
+  const isDebug = readBool(payload, enableRespawnScreen.next, "1.20.1 LoginPlay isDebug");
+  const isFlat = readBool(payload, isDebug.next, "1.20.1 LoginPlay isFlat");
+  const hasDeath = readBool(payload, isFlat.next, "1.20.1 LoginPlay hasDeathLocation");
+  offset = hasDeath.next;
+  let deathLocation: { dimension: string; pos: BlockPos } | null = null;
+  if (hasDeath.value) {
+    const deathDim = readString(payload, offset);
+    const deathPos = readI64(payload, deathDim.next, "1.20.1 LoginPlay deathPos");
+    deathLocation = { dimension: deathDim.value, pos: unpackBlockPos1211(deathPos.value) };
+    offset = deathPos.next;
+  }
+  const portalCooldown = decodeVarInt(payload, offset);
+  ensureConsumed(payload, portalCooldown.next, "1.20.1 LoginPlay");
+  return {
+    entityId: entityId.value,
+    isHardcore: isHardcore.value,
+    gamemode: gamemode.value,
+    previousGamemode: previousGamemode.value,
+    dimensionNames,
+    registryCodecNbt,
+    dimensionType: dimensionType.value,
+    dimensionName: dimensionName.value,
+    hashedSeed: hashedSeed.value,
+    maxPlayers: maxPlayers.value,
+    viewDistance: viewDistance.value,
+    simulationDistance: simulationDistance.value,
+    reducedDebugInfo: reducedDebugInfo.value,
+    enableRespawnScreen: enableRespawnScreen.value,
+    isDebug: isDebug.value,
+    isFlat: isFlat.value,
+    deathLocation,
+    portalCooldown: portalCooldown.value,
+  };
+}
+
+export function decode763SpawnPosition(payload: Buffer): { pos: BlockPos; angle: number } {
+  const packed = readI64(payload, 0, "1.20.1 SetDefaultSpawnPosition");
+  const angle = readFiniteF32(payload, packed.next, "1.20.1 SetDefaultSpawnPosition angle");
+  ensureConsumed(payload, angle.next, "1.20.1 SetDefaultSpawnPosition");
+  return { pos: unpackBlockPos1211(packed.value), angle: angle.value };
+}
+
+export function decode763PlayerPosition(payload: Buffer): PlayerPosLook112 {
+  return decodePlayerPosLookFields(payload, "1.20.1 SynchronizePlayerPosition");
+}
+
+export function decode763KeepAlive(payload: Buffer): bigint {
+  const id = readI64(payload, 0, "1.20.1 KeepAlive");
+  ensureConsumed(payload, id.next, "1.20.1 KeepAlive");
+  return id.value;
+}
+
+export function encode763KeepAlive(id: bigint): Buffer {
+  return i64(id);
+}
+
+export function encode763ChatCommand(command: string, timestamp = BigInt(Date.now()), salt = 0n): Buffer {
+  const clean = command.startsWith("/") ? command.slice(1) : command;
+  return Buffer.concat([
+    encodeString(clean),
+    i64(timestamp),
+    i64(salt),
+    encodeVarInt(0), // argument_signatures count
+    encodeVarInt(0), // message_count (ack offset)
+    Buffer.from([0, 0, 0]), // acknowledged FixedBitSet(20)
+  ]);
+}
+
+export function decode763ChatCommand(payload: Buffer): { command: string; timestamp: bigint; salt: bigint } {
+  const cmd = readString(payload, 0);
+  const timestamp = readI64(payload, cmd.next, "1.20.1 ChatCommand timestamp");
+  const salt = readI64(payload, timestamp.next, "1.20.1 ChatCommand salt");
+  const sigCount = decodeVarInt(payload, salt.next);
+  if (sigCount.value < 0) throw new ProbeError("negative signature count in 1.20.1 ChatCommand");
+  let offset = sigCount.next;
+  for (let i = 0; i < sigCount.value; i++) {
+    const arg = readString(payload, offset);
+    if (arg.next + 256 > payload.length) throw new ProbeError("truncated signature in 1.20.1 ChatCommand");
+    offset = arg.next + 256;
+  }
+  const ackOffset = decodeVarInt(payload, offset);
+  if (ackOffset.value < 0) throw new ProbeError("negative ack offset in 1.20.1 ChatCommand");
+  if (ackOffset.next + 3 > payload.length) throw new ProbeError("truncated ack bitset in 1.20.1 ChatCommand");
+  ensureConsumed(payload, ackOffset.next + 3, "1.20.1 ChatCommand");
+  return { command: cmd.value, timestamp: timestamp.value, salt: salt.value };
+}
+
+export function decode763SystemChat(payload: Buffer): { jsonContent: string; overlay: boolean; text: string } {
+  const jsonContent = readString(payload, 0);
+  const overlay = readBool(payload, jsonContent.next, "1.20.1 SystemChat overlay");
+  ensureConsumed(payload, overlay.next, "1.20.1 SystemChat");
+  let text = jsonContent.value;
+  try {
+    const parsed = JSON.parse(jsonContent.value);
+    const flat = flattenText(parsed);
+    if (flat) text = flat;
+  } catch { /* keep raw jsonContent if non-JSON text */ }
+  return { jsonContent: jsonContent.value, overlay: overlay.value, text };
 }
 
 // --- 1.21.1 (Protocol 767) RespawnS2C (0x47) ---
@@ -453,6 +789,7 @@ export type ProbeOpts = {
   mode: "status" | "play";
   protocol?: SupportedProtocol;
   fml?: boolean;
+  fml3?: boolean;
   loader?: ProbeLoader;
   timeoutMs: number;
   clients?: number;
@@ -471,6 +808,8 @@ export type ProbeResult = {
   mode?: "status" | "play";
   fml?: boolean;
   fmlMods?: number;
+  fml3?: boolean;
+  fml3Mods?: number;
   loader?: ProbeLoader;
   clients?: number;
   motd: string;
@@ -511,12 +850,13 @@ function validateOpts(opts: ProbeOpts): {
   loader: ProbeLoader;
   protocol: SupportedProtocol;
   fml: boolean;
+  fml3: boolean;
 } {
   const clients = opts.clients ?? 1;
   if (!Number.isSafeInteger(clients) || clients < 1) throw new ArgError("--clients must be a positive integer");
   const protocol = opts.protocol ?? PROTOCOL_1_21_1;
-  if (protocol !== PROTOCOL_1_21_1 && protocol !== PROTOCOL_1_12_2) {
-    throw new ArgError("--protocol must be 767|340");
+  if (protocol !== PROTOCOL_1_21_1 && protocol !== PROTOCOL_1_20_1 && protocol !== PROTOCOL_1_12_2) {
+    throw new ArgError("--protocol must be 767|763|340");
   }
   const loader: ProbeLoader = opts.loader ?? "vanilla";
   if (loader !== "vanilla" && loader !== "neoforge" && loader !== "fabric") {
@@ -529,13 +869,14 @@ function validateOpts(opts: ProbeOpts): {
   for (const [flag, v] of [["--expect-registries", opts.expectRegistries], ["--expect-chunks", opts.expectChunks]] as const) {
     if (v !== undefined && (!Number.isSafeInteger(v) || v < 0)) throw new ArgError(`${flag} must be a non-negative integer`);
   }
-  return { clients, cmds: resolveCmds(opts), loader, protocol, fml: Boolean(opts.fml) };
+  return { clients, cmds: resolveCmds(opts), loader, protocol, fml: Boolean(opts.fml), fml3: Boolean(opts.fml3) };
 }
 
 export type ParsedProbeOpts = ProbeOpts & {
   help: boolean;
   protocol: SupportedProtocol;
   fml: boolean;
+  fml3: boolean;
   clients: number;
   loader: ProbeLoader;
   testMove: boolean;
@@ -550,6 +891,7 @@ export function parseArgs(argv: string[]): ParsedProbeOpts {
     mode: "status",
     protocol: PROTOCOL_1_21_1,
     fml: false,
+    fml3: false,
     loader: "vanilla",
     timeoutMs: 5000,
     clients: 1,
@@ -576,12 +918,14 @@ export function parseArgs(argv: string[]): ParsedProbeOpts {
     } else if (a === "--protocol") {
       const raw = need(a);
       const p = Number(raw);
-      if (!/^\d+$/.test(raw) || (p !== PROTOCOL_1_21_1 && p !== PROTOCOL_1_12_2)) {
-        throw new ArgError("--protocol must be 767|340");
+      if (!/^\d+$/.test(raw) || (p !== PROTOCOL_1_21_1 && p !== PROTOCOL_1_20_1 && p !== PROTOCOL_1_12_2)) {
+        throw new ArgError("--protocol must be 767|763|340");
       }
       opts.protocol = p;
     } else if (a === "--fml") {
       opts.fml = true;
+    } else if (a === "--fml3") {
+      opts.fml3 = true;
     } else if (a === "--loader") {
       const v = need(a);
       if (v !== "vanilla" && v !== "neoforge" && v !== "fabric") throw new ArgError("--loader must be vanilla|neoforge|fabric");
@@ -628,7 +972,7 @@ export function parseArgs(argv: string[]): ParsedProbeOpts {
 }
 
 export const USAGE =
-  "Usage: bun tools/client-probe.ts --host 127.0.0.1 --port <p> [--mode status|play] [--protocol 767|340] [--fml] [--loader vanilla|neoforge|fabric] [--timeout-ms 5000] [--clients <n>] [--expect-registries <n>] [--expect-chunks <n>] [--cmd <command>] [--test-move] [--test-chest] [--test-dim <name>] [--help]";
+  "Usage: bun tools/client-probe.ts --host 127.0.0.1 --port <p> [--mode status|play] [--protocol 767|763|340] [--fml] [--fml3] [--loader vanilla|neoforge|fabric] [--timeout-ms 5000] [--clients <n>] [--expect-registries <n>] [--expect-chunks <n>] [--cmd <command>] [--test-move] [--test-chest] [--test-dim <name>] [--help]";
 
 class Conn {
   private codec = new FrameCodec();
@@ -691,6 +1035,7 @@ async function runStatusProbe(
   opts: ProbeOpts,
   protocol: SupportedProtocol,
   fml: boolean,
+  fml3: boolean,
   loader: ProbeLoader,
   clientsTotal: number,
   started: number,
@@ -698,11 +1043,13 @@ async function runStatusProbe(
   const hsPayload =
     protocol === PROTOCOL_1_12_2
       ? encode112Handshake(opts.host, opts.port, 1, fml)
-      : (() => {
-          const portBuf = Buffer.alloc(2);
-          portBuf.writeUInt16BE(opts.port, 0);
-          return Buffer.concat([encodeVarInt(PROTOCOL_1_21_1), encodeString(opts.host), portBuf, encodeVarInt(1)]);
-        })();
+      : protocol === PROTOCOL_1_20_1
+        ? encode763Handshake(opts.host, opts.port, 1, fml3)
+        : (() => {
+            const portBuf = Buffer.alloc(2);
+            portBuf.writeUInt16BE(opts.port, 0);
+            return Buffer.concat([encodeVarInt(PROTOCOL_1_21_1), encodeString(opts.host), portBuf, encodeVarInt(1)]);
+          })();
   conn.send(0x00, hsPayload);
   conn.send(0x00);
   const resp = await conn.next();
@@ -713,14 +1060,19 @@ async function runStatusProbe(
     players?: { max?: number };
     version?: { protocol?: unknown };
     modinfo?: { type?: unknown; modList?: unknown };
+    forgeData?: { mods?: unknown };
   };
   try { parsed = JSON.parse(jsonStr); } catch { throw new ProbeError("status JSON parse failed"); }
   if (protocol === PROTOCOL_1_12_2 && parsed.version?.protocol !== PROTOCOL_1_12_2) {
     throw new ProbeError(`expected status version.protocol=340, got ${String(parsed.version?.protocol)}`);
   }
+  if (protocol === PROTOCOL_1_20_1 && parsed.version?.protocol !== PROTOCOL_1_20_1) {
+    throw new ProbeError(`expected status version.protocol=763, got ${String(parsed.version?.protocol)}`);
+  }
   const motd = flattenText(parsed.description ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
   const max = typeof parsed.players?.max === "number" ? parsed.players.max : 0;
   const fmlMods = Array.isArray(parsed.modinfo?.modList) ? parsed.modinfo.modList.length : 0;
+  const fml3Mods = Array.isArray(parsed.forgeData?.mods) ? parsed.forgeData.mods.length : 0;
   const pingVal = 0x0102030405060708n;
   conn.send(1, i64(pingVal));
   const pong = await conn.next();
@@ -732,6 +1084,7 @@ async function runStatusProbe(
     protocol,
     mode: "status",
     ...(protocol === PROTOCOL_1_12_2 ? { fml, fmlMods } : {}),
+    ...(protocol === PROTOCOL_1_20_1 ? { fml3, fml3Mods } : {}),
     loader,
     clients: clientsTotal,
     motd,
@@ -857,6 +1210,113 @@ async function runPlay112(
   }
 }
 
+async function runPlay763(
+  conn: Conn,
+  opts: ProbeOpts,
+  clientIndex: number,
+  clientsTotal: number,
+  cmds: string[],
+  loader: ProbeLoader,
+  fml3: boolean,
+  started: number,
+): Promise<ProbeResult> {
+  conn.send(0x00, encode763Handshake(opts.host, opts.port, 2, fml3));
+  const name = clientIndex === 0 ? "ProbeBot" : `ProbeBot${clientIndex + 1}`;
+  conn.send(0x00, encode763LoginStart(name));
+  let loginDone = false;
+  while (!loginDone) {
+    const p = await conn.next();
+    if (p.id === 0x03) {
+      const thresh = decodeVarInt(p.payload, 0);
+      ensureConsumed(p.payload, thresh.next, "1.20.1 SetCompression");
+      conn.setThreshold(thresh.value < 0 ? null : thresh.value);
+    } else if (p.id === 0x02) {
+      decode763LoginSuccess(p.payload);
+      loginDone = true;
+    } else if (p.id === 0x00) {
+      throw new ProbeError(`login disconnect: ${extractSystemChatText(p.payload)}`);
+    } else {
+      throw new ProbeError(`unexpected login packet 0x${p.id.toString(16)}`);
+    }
+  }
+
+  let loginPlaySeen = false;
+  let spawnPosSeen = false;
+  let posSyncSeen = false;
+  let keepaliveAcked = false;
+  let chunks = 0;
+  let customPayloads = 0;
+  let chat = "";
+  const cmdReplies: string[] = [];
+  let awaitingCmd = false;
+
+  const advance = () => {
+    if (loginPlaySeen && spawnPosSeen && posSyncSeen && keepaliveAcked && !awaitingCmd && cmdReplies.length < cmds.length) {
+      conn.send(0x04, encode763ChatCommand(cmds[cmdReplies.length]));
+      awaitingCmd = true;
+    }
+  };
+
+  for (;;) {
+    const p = await conn.next();
+    if (p.id === 0x28) {
+      decode763LoginPlay(p.payload);
+      loginPlaySeen = true;
+    } else if (p.id === 0x50) {
+      decode763SpawnPosition(p.payload);
+      spawnPosSeen = true;
+    } else if (p.id === 0x3c) {
+      const pos = decode763PlayerPosition(p.payload);
+      conn.send(0x00, encodeVarInt(pos.teleportId));
+      posSyncSeen = true;
+    } else if (p.id === 0x23) {
+      const kaId = decode763KeepAlive(p.payload);
+      conn.send(0x12, encode763KeepAlive(kaId));
+      keepaliveAcked = true;
+    } else if (p.id === 0x24) {
+      chunks++;
+    } else if (p.id === 0x17) {
+      customPayloads++;
+    } else if (p.id === 0x64) {
+      const msg = decode763SystemChat(p.payload);
+      if (awaitingCmd) {
+        if (!msg.text.trim()) throw new ProbeError(`empty chat reply for command ${cmds[cmdReplies.length]}`);
+        chat = msg.text;
+        cmdReplies.push(msg.text);
+        awaitingCmd = false;
+      }
+    } else if (p.id === 0x1a) {
+      throw new ProbeError(`play disconnect: ${extractSystemChatText(p.payload)}`);
+    }
+    advance();
+    if (loginPlaySeen && spawnPosSeen && posSyncSeen && keepaliveAcked && cmdReplies.length >= cmds.length) {
+      if (opts.expectChunks !== undefined && chunks < opts.expectChunks) {
+        throw new ProbeError(`chunks ${chunks} < expected ${opts.expectChunks}`);
+      }
+      return {
+        status: "OK",
+        protocol: PROTOCOL_1_20_1,
+        mode: "play",
+        fml3,
+        fml3Mods: 0,
+        loader,
+        clients: clientsTotal,
+        motd: "",
+        max: 0,
+        registries: 0,
+        chunks,
+        customPayloads,
+        channelsAcked: 0,
+        elapsedMs: Date.now() - started,
+        chat,
+        terrainReady: true,
+        keepaliveAcked,
+        cmdReply: "OK",
+      };
+    }
+  }
+}
+
 async function runOneProbe(
   opts: ProbeOpts,
   clientIndex: number,
@@ -865,6 +1325,7 @@ async function runOneProbe(
   loader: ProbeLoader,
   protocol: SupportedProtocol,
   fml: boolean,
+  fml3: boolean,
 ): Promise<ProbeResult> {
   const started = Date.now();
   const deadline = started + opts.timeoutMs;
@@ -872,10 +1333,13 @@ async function runOneProbe(
   const conn = new Conn(socket, deadline);
   try {
     if (opts.mode === "status") {
-      return await runStatusProbe(conn, opts, protocol, fml, loader, clientsTotal, started);
+      return await runStatusProbe(conn, opts, protocol, fml, fml3, loader, clientsTotal, started);
     }
     if (protocol === PROTOCOL_1_12_2) {
       return await runPlay112(conn, opts, clientIndex, clientsTotal, cmds, loader, fml, started);
+    }
+    if (protocol === PROTOCOL_1_20_1) {
+      return await runPlay763(conn, opts, clientIndex, clientsTotal, cmds, loader, fml3, started);
     }
 
     const base = { status: "OK" as const, protocol: PROTOCOL_1_21_1, mode: opts.mode, loader, clients: clientsTotal };
@@ -1134,12 +1598,12 @@ async function runOneProbe(
 }
 
 export async function runProbe(opts: ProbeOpts): Promise<ProbeResult> {
-  const { clients, cmds, loader, protocol, fml } = validateOpts(opts);
+  const { clients, cmds, loader, protocol, fml, fml3 } = validateOpts(opts);
   const started = Date.now();
   // Concurrent clients: settle every socket before failing so cleanup is
   // deterministic, then fail if ANY client failed.
   const settled = await Promise.allSettled(
-    Array.from({ length: clients }, (_, i) => runOneProbe(opts, i, clients, cmds, loader, protocol, fml)),
+    Array.from({ length: clients }, (_, i) => runOneProbe(opts, i, clients, cmds, loader, protocol, fml, fml3)),
   );
   const results: ProbeResult[] = [];
   for (const s of settled) {
@@ -1152,6 +1616,7 @@ export async function runProbe(opts: ProbeOpts): Promise<ProbeResult> {
     protocol,
     mode: opts.mode,
     ...(protocol === PROTOCOL_1_12_2 ? { fml, fmlMods: Math.min(...results.map((r) => r.fmlMods ?? 0)) } : {}),
+    ...(protocol === PROTOCOL_1_20_1 ? { fml3, fml3Mods: Math.min(...results.map((r) => r.fml3Mods ?? 0)) } : {}),
     loader,
     clients,
     motd: results[0].motd,
@@ -1181,8 +1646,11 @@ export function formatVerdict(r: ProbeResult): string {
   const fmlPart = r.protocol === PROTOCOL_1_12_2 || r.fml !== undefined || r.fmlMods !== undefined
     ? ` fml=${r.fml ?? false} fml_mods=${r.fmlMods ?? 0}`
     : "";
+  const fml3Part = r.protocol === PROTOCOL_1_20_1 || r.fml3 !== undefined || r.fml3Mods !== undefined
+    ? ` fml3=${r.fml3 ?? false} fml3_mods=${r.fml3Mods ?? 0}`
+    : "";
   if (r.mode === "status") {
-    return `client-probe: status=${r.status} clients=${r.clients ?? 1} protocol=${r.protocol}${fmlPart} loader=${loader} custom_payloads=${customPayloads} motd=${JSON.stringify(r.motd)} max=${r.max} registries=${r.registries} chunks=${r.chunks} elapsed_ms=${r.elapsedMs}`;
+    return `client-probe: status=${r.status} clients=${r.clients ?? 1} protocol=${r.protocol}${fmlPart}${fml3Part} loader=${loader} custom_payloads=${customPayloads} motd=${JSON.stringify(r.motd)} max=${r.max} registries=${r.registries} chunks=${r.chunks} elapsed_ms=${r.elapsedMs}`;
   }
   const extras = [
     r.moveOk !== undefined ? `move_ok=${r.moveOk}` : "",
@@ -1190,5 +1658,5 @@ export function formatVerdict(r: ProbeResult): string {
     r.dimOk !== undefined ? `dim_ok=${r.dimOk}` : "",
   ].filter(Boolean).join(" ");
   const extraPart = extras ? ` ${extras}` : "";
-  return `client-probe: status=${r.status} clients=${r.clients ?? 1} protocol=${r.protocol}${fmlPart} loader=${loader} custom_payloads=${customPayloads} registries=${r.registries} chunks=${r.chunks} terrain_ready=${r.terrainReady ?? false} keepalive_acked=${r.keepaliveAcked ?? false} cmd_reply=${r.cmdReply ?? (r.chat ? "OK" : "SKIP")}${extraPart} elapsed_ms=${r.elapsedMs}`;
+  return `client-probe: status=${r.status} clients=${r.clients ?? 1} protocol=${r.protocol}${fmlPart}${fml3Part} loader=${loader} custom_payloads=${customPayloads} registries=${r.registries} chunks=${r.chunks} terrain_ready=${r.terrainReady ?? false} keepalive_acked=${r.keepaliveAcked ?? false} cmd_reply=${r.cmdReply ?? (r.chat ? "OK" : "SKIP")}${extraPart} elapsed_ms=${r.elapsedMs}`;
 }
