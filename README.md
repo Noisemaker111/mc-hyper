@@ -18,7 +18,9 @@ Highlights verified in `STATE.md`:
 | ATM10 Access Transformers & Wideners (`468` jars) | `3,045` merged widening rules across `1,073` classes in **`290 ms`** |
 | Real ATM10 Surgical CoW `.mca` Save Flush (`r.0.0.mca`, `1,024` chunks) | **`37 ms`**, `1,021` untouched chunks + all modded NBT tags preserved (`unexpected_diffs = 0`) |
 | Real ATM10 BlockEntity Audit (`512` chunks) | `105` block entities (`20` types) hydrated in **`62 ms`** |
-| 16 Hooked-Up Bases (`3,200` pipes, `32,768` slots, `256` machines, `640` entities) | **`1.12 ms` p50** (`2.2%` of a 20-TPS budget, `0` dupes, `parity = EXACT`) |
+| 1,024 New Overworld Chunks (Terrain + Full Sky/Block Light) | **`0.19–0.22 s`** (`190–213 µs/chunk`, 5 cores) — **`176×` vs Vanilla**, **`401×` vs ATM10**, **`28×` vs Calcite** |
+| 16 Hooked-Up Bases (`3,200` pipes, `32,768` slots, `256` machines, `640` entities) | **`0.78 ms` p50** (`1.56%` of a 20-TPS budget, `0` dupes, `parity = EXACT`); 4 bases **`0.153 ms` p50** |
+| Live Multi-Era Wire Protocol (Same TCP Port) | **5 eras (`1.7.10`, `1.12.2` FML, `1.20.1` FML3, `1.21.1` NeoForge, `26.x`)** + live Source RCON & `/dim` portal streaming |
 | Real mod methods lifted to the IR | `>2.5M` across 6 eras (`1.12.2–26.2`) at `99.98%–100%` |
 | Real worlds decoded | `22` multi-era worlds (`1.15–26.3`), `0` failures |
 | Trumps precedence across real modpacks | `16` multi-era packs: `12/12` optimizers active, `874` ATM10 & `120` RLCraft perf Mixins suppressed |
@@ -87,4 +89,4 @@ Every command below is a real, checked entry point. Server commands run the `mch
 
 ## Status and plan
 
-`STATE.md` is the live board: Phase 28 is complete (**`115/115` parallel worktrees, `0` conflicts, `0` stubs** — live tri-era server serving `1.12.2` FML, `1.20.1` FML3, and `1.21.1` NeoForge simultaneously on the same TCP port, `45.4 s` cold / `1.58 s` warm full 468-jar ATM10 AOT, direct W^X `.o` zero-Cranelift execution + IR helper inliner, `4.9–8.8 s` universal F1–F12 auto-map with `303 ms` warm 7-stage `PackRuntimePlan`, live 20-TPS ticker + `/tps` + `/profiler`, live multi-dim `.mca` `/dim` portal streaming & atomic CoW saves, and live read-only `dropin-smoke` passing across all three modded eras). Older measured numbers and methods are in `PERF.md`, and benchmark receipts land in `results/`.
+`STATE.md` is the live board: Phase 30 is complete (**`123/123` parallel worktrees, `0` conflicts, `0` stubs** — `0.19 s` parallel 1,024-chunk terrain + full lighting [`401×` vs ATM10], `0.78 ms` p50 across 16 hooked-up bases, live 5-era server spanning `1.7.10`–`26.x` on the same TCP port, live Source RCON admin CLI, `45.4 s` cold / `1.58 s` warm full 468-jar ATM10 AOT, direct W^X `.o` zero-Cranelift execution + IR helper inliner, `4.9–8.8 s` universal F1–F12 auto-map with `303 ms` warm 7-stage `PackRuntimePlan`, live 20-TPS ticker + `/tps` + `/profiler`, live multi-dim `.mca` `/dim` portal streaming & atomic CoW saves, and live read-only `dropin-smoke` passing across real modpacks). Older measured numbers and methods are in `PERF.md`, and benchmark receipts land in `results/`.
