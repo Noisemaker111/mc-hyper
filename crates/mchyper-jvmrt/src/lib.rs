@@ -4,10 +4,12 @@
 //! stays allocation-light and lookups by value return every position —
 //! duplicates included — in insertion order.
 
+pub mod capability_thunks;
 pub mod heap;
 pub mod host_abi;
 pub mod mc_thunks;
 pub mod opt_hooks;
+pub mod stdlib_thunks;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
