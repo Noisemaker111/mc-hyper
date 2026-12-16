@@ -1,14 +1,19 @@
 //! Structural IR optimizer over [`mchyper_ir::IrFunc`]: constant
-//! folding, dead-code elimination, the F1 indexed-list rewrite, and
-//! fail-closed Server Map binding. Purely structural — no mod or
-//! class names are inspected.
+//! folding, dead-code elimination, the F1 indexed-list rewrite, the
+//! F2–F5 Server Map hook rewrite, and fail-closed Server Map binding.
+//! Purely structural — no mod or class names are inspected.
 
 use std::collections::{HashMap, HashSet};
 
 use mchyper_ir::{IrFunc, IrOp, IrValue};
 
+use crate::f2345;
 use crate::map_jsonl::ServerMapCorpus;
 use crate::FixFamily;
+
+pub use f2345::{
+    HOOK_F2_DIRTY_WALK, HOOK_F3_COALESCE_NOTIFY, HOOK_F4_ROUTE_SLOT, HOOK_F5_SHOULD_POLL,
+};
 
 /// Canonical F1 host hook: allocate an indexed list.
 pub const HOOK_INDEXED_LIST_NEW: u32 = 101;
@@ -29,6 +34,8 @@ pub struct OptStats {
     pub server_map_applied: Option<FixFamily>,
     /// List IR ops rewritten to `HOOK_INDEXED_LIST_*` host calls.
     pub f1_ops_rewritten: usize,
+    /// `CallHost` hooks rewritten to canonical `HOOK_F2`..`HOOK_F5` ids.
+    pub f2345_ops_rewritten: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -410,14 +417,54 @@ pub fn rewrite_f1_indexed_lists(func: &mut IrFunc, corpus: &ServerMapCorpus) -> 
     rewritten
 }
 
-/// Runs constant folding, the F1 indexed-list rewrite, dead-code
-/// elimination, then fail-closed Server Map binding on a clone of
-/// `func`. A structural F1 rewrite binds `F1IndexedList` even with
-/// no corpus row.
+/// Rewrites structural `CallHost` hooks to the canonical F2–F5 hook
+/// ids when the Server Map proves `func`'s shape under an enabled
+/// `F2Worklist`/`F3NotifyCoalesce`/`F4SlotScan`/`F5SleepOnUnchanged`
+/// row. Already-canonical F1 hooks (101–105) are left untouched.
+/// Returns the number of hooks rewritten.
+pub fn rewrite_f2345_server_map_hooks(func: &mut IrFunc, corpus: &ServerMapCorpus) -> usize {
+    let Some(row) = corpus.lookup(&func.shape) else {
+        return 0;
+    };
+    let hook = match row.family {
+        FixFamily::F2Worklist => f2345::HOOK_F2_DIRTY_WALK,
+        FixFamily::F3NotifyCoalesce => f2345::HOOK_F3_COALESCE_NOTIFY,
+        FixFamily::F4SlotScan => f2345::HOOK_F4_ROUTE_SLOT,
+        FixFamily::F5SleepOnUnchanged => f2345::HOOK_F5_SHOULD_POLL,
+        _ => return 0,
+    };
+    let mut rewritten = 0usize;
+    for block in &mut func.blocks {
+        for inst in &mut block.insts {
+            if let IrOp::CallHost {
+                hook_id,
+                arg0,
+                arg1,
+            } = inst.op
+                && hook_id != hook
+                && !(HOOK_INDEXED_LIST_NEW..=HOOK_INDEXED_LIST_LEN).contains(&hook_id)
+            {
+                inst.op = IrOp::CallHost {
+                    hook_id: hook,
+                    arg0,
+                    arg1,
+                };
+                rewritten += 1;
+            }
+        }
+    }
+    rewritten
+}
+
+/// Runs constant folding, the F1 indexed-list rewrite, the F2–F5
+/// Server Map hook rewrite, dead-code elimination, then fail-closed
+/// Server Map binding on a clone of `func`. A structural F1 rewrite
+/// binds `F1IndexedList` even with no corpus row.
 pub fn optimize_func(func: &IrFunc, corpus: &ServerMapCorpus) -> (IrFunc, OptStats) {
     let mut out = func.clone();
     let constants_folded = fold_constants(&mut out);
     let f1_ops_rewritten = rewrite_f1_indexed_lists(&mut out, corpus);
+    let f2345_ops_rewritten = rewrite_f2345_server_map_hooks(&mut out, corpus);
     let dead_insts_removed = eliminate_dead(&mut out);
     let server_map_applied = corpus
         .lookup(&func.shape)
@@ -430,6 +477,7 @@ pub fn optimize_func(func: &IrFunc, corpus: &ServerMapCorpus) -> (IrFunc, OptSta
             dead_insts_removed,
             server_map_applied,
             f1_ops_rewritten,
+            f2345_ops_rewritten,
         },
     )
 }

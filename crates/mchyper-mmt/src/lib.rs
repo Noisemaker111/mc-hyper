@@ -6,6 +6,7 @@
 
 pub mod bundle;
 pub mod events;
+pub mod f2345;
 pub mod loader;
 pub mod map_jsonl;
 pub mod mixin;
@@ -34,6 +35,8 @@ pub enum FixFamily {
     F3NotifyCoalesce,
     /// F4: repeated slot scans replaced with a direct scan.
     F4SlotScan,
+    /// F5: unchanged inventories/redstone sleep until a version bump.
+    F5SleepOnUnchanged,
 }
 
 impl FixFamily {
