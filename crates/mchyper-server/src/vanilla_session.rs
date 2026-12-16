@@ -48,6 +48,12 @@ use mchyper_proto::codec::{
     BlockPos as WireBlockPos, DEFAULT_MAX_PACKET_BYTES, RawFrame, encode_compressed_frame,
     encode_frame, read_compressed_frame_from, read_frame_from,
 };
+use mchyper_proto::era_anchors::{
+    ChatMessage1710C2S, ChatMessage1710S2C, ClientInfo26xC2S, JoinGame1710S2C, KeepAlive1710,
+    LoginStart26xC2S, LoginStart1710C2S, LoginSuccess26xS2C, LoginSuccess1710S2C,
+    PROTOCOL_1_7_10, PROTOCOL_26_X_MIN, SpawnPosition1710S2C, build_1_7_10_status_json,
+    build_26_x_status_json,
+};
 use mchyper_proto::gameplay_1_21_1::{
     ChatMessageC2S, ENTITY_TYPE_PLAYER, PlayerInfoEntry, PlayerInfoRemoveS2C, PlayerInfoUpdateS2C,
     RemoveEntitiesS2C, SetExperienceS2C, SetHealthS2C, SetHeldItemC2S,
@@ -101,6 +107,9 @@ use mchyper_world::chunk_save::{
 use mchyper_world::dimension::DimensionId;
 use mchyper_world::islands::{IslandId, IslandRegion, ParallelIslandWorld};
 use mchyper_world::level_dat::{LevelDat, load_spawn_chunk_window};
+use mchyper_world::lighting::{
+    ChunkLightData, block_light_props_for_name, compute_chunk_light, update_light_on_block_change,
+};
 use mchyper_world::multi_dim_loader::MultiDimWorld;
 use mchyper_world::nbt::{NbtCompound, NbtRoot, NbtTag, encode_nbt};
 use mchyper_world::playerdata::PlayerSave;
@@ -127,6 +136,8 @@ pub const MAX_SYNC_REGISTRY_ENTRIES: usize = 256;
 pub const MAX_SYNC_RECIPES: usize = 64;
 /// Keep-alive id issued in the desktop Play join burst.
 pub const PLAY_KEEP_ALIVE_ID: i64 = 0x1211_CAFE_0001;
+/// Keep-alive id issued in the 1.7.10 Play join burst (32-bit `i32`).
+const PLAY_KEEP_ALIVE_1710_ID: i32 = 0x1710_CAFE;
 /// Y coordinate of the desktop join `SynchronizePlayerPosition`.
 pub const DESKTOP_JOIN_Y: f64 = 82.0;
 /// Serverbound Configuration custom-payload packet id (`0x02`):
@@ -197,10 +208,16 @@ struct VanillaState {
     telemetry: TickTelemetry,
     next_telemetry_tick: u64,
     live_ticks_executed: u64,
+    joins_1_7_10: u64,
     legacy_1_12_2_joins: u64,
     fml_handshakes: u64,
     joins_1_20_1: u64,
     fml3_handshakes: u64,
+    joins_26_x: u64,
+    pings_26_x: u64,
+    lighting_updates: u64,
+    loaded_chunks: HashMap<ChunkPos, ChunkColumn>,
+    chunk_lights: HashMap<ChunkPos, ChunkLightData>,
     dimension_switches: u64,
     dim_chunks_streamed: u64,
     multi_dim_world_dir: Option<PathBuf>,
@@ -259,14 +276,18 @@ impl VanillaState {
 enum Phase {
     Handshaking,
     Status,
+    Status1710,
     Status112,
     Status763,
+    Status26x,
     Login,
+    Login1710,
     Login112,
     Login763,
     AwaitKnownPacks,
     AwaitFinishAck,
     Play,
+    Play1710,
     Play112,
     Play763,
 }
@@ -463,16 +484,30 @@ fn dir_has_mca(dir: &Path) -> bool {
     dir_has_mca_direct(dir) || dir_has_mca_direct(&dir.join("region"))
 }
 
-fn packets_from_store(store: &WorldStore) -> Vec<ChunkDataPacket> {
+fn packets_and_columns_from_store(store: &WorldStore) -> (Vec<ChunkDataPacket>, Vec<ChunkColumn>) {
+    let heightmaps_nbt = encode_nbt(&NbtRoot {
+        name: String::new(),
+        value: NbtCompound::new(),
+    });
     let mut packets = Vec::new();
+    let mut columns = Vec::new();
     for pos in store.loaded_chunk_positions() {
-        if let Some(packet) = store.encode_chunk_packet(pos) {
-            packets.push(packet);
+        if let Some(column) = store.decode_chunk(pos) {
+            packets.push(ChunkDataPacket {
+                chunk_x: column.pos.x,
+                chunk_z: column.pos.z,
+                heightmaps_nbt: heightmaps_nbt.clone(),
+                section_data: column.encode_all_sections_wire_1_21_1(lookup_default_state_id),
+                block_entity_count: 0,
+                sky_light_mask: Vec::new(),
+                block_light_mask: Vec::new(),
+            });
+            columns.push(column);
         }
     }
     // Center chunk first so SetCenterChunk matches the first burst.
     packets.sort_by_key(|p| (p.chunk_x.abs() + p.chunk_z.abs(), p.chunk_x, p.chunk_z));
-    packets
+    (packets, columns)
 }
 
 /// Real 1.21.1 default block-state id for `block_name` (0 = air).
@@ -521,7 +556,7 @@ fn packets_from_columns(columns: &[ChunkColumn], center: mchyper_core::ChunkPos)
 fn level_dat_spawn_packets(
     world_dir: &Path,
     config: &mut VanillaSessionConfig,
-) -> Option<Vec<ChunkDataPacket>> {
+) -> Option<(Vec<ChunkDataPacket>, Vec<ChunkColumn>)> {
     let level = LevelDat::read_from_file(&world_dir.join("level.dat")).ok()?;
     config.spawn_pos = (level.spawn_x, level.spawn_y, level.spawn_z);
     let center = level.spawn_chunk();
@@ -530,22 +565,28 @@ fn level_dat_spawn_packets(
         return None;
     }
     let packets = packets_from_columns(&columns, center);
-    if packets.is_empty() { None } else { Some(packets) }
+    if packets.is_empty() {
+        None
+    } else {
+        Some((packets, columns))
+    }
 }
 
 /// Generates a procedural spawn neighborhood into a fresh temp world
-/// and returns its directory plus streamable chunk packets.
-fn temp_world_packets(spawn_radius: i32) -> Result<(PathBuf, Vec<ChunkDataPacket>), io::Error> {
+/// and returns its directory, streamable chunk packets, and columns.
+fn temp_world_packets(
+    spawn_radius: i32,
+) -> Result<(PathBuf, Vec<ChunkDataPacket>, Vec<ChunkColumn>), io::Error> {
     let dir = temp_world_dir();
     let mut store = WorldStore::open(&dir).map_err(|e| io::Error::other(e.to_string()))?;
     store
         .ensure_spawn_chunks(0x05EE_D767, spawn_radius)
         .map_err(|e| io::Error::other(e.to_string()))?;
-    let packets = packets_from_store(&store);
+    let (packets, columns) = packets_and_columns_from_store(&store);
     if packets.is_empty() {
         return Err(io::Error::other("world produced no streamable chunks"));
     }
-    Ok((dir, packets))
+    Ok((dir, packets, columns))
 }
 
 fn temp_world_dir() -> PathBuf {
@@ -592,11 +633,12 @@ impl VanillaSessionServer {
             Some(world_dir) => level_dat_spawn_packets(&world_dir, &mut config),
             None => None,
         };
-        let (dir, own_world, packets) = if let Some(packets) = level_packets {
+        let (dir, own_world, packets, columns) = if let Some((packets, columns)) = level_packets {
             (
                 config.world_dir.clone().unwrap_or_default(),
                 false,
                 packets,
+                columns,
             )
         } else if config.read_only_pack {
             match config.world_dir.as_deref().filter(|dir| dir_has_mca(dir)) {
@@ -605,17 +647,17 @@ impl VanillaSessionServer {
                     // ensure/generate writes into the pack folder.
                     let store = WorldStore::open(pack_world)
                         .map_err(|e| io::Error::other(e.to_string()))?;
-                    let packets = packets_from_store(&store);
+                    let (packets, columns) = packets_and_columns_from_store(&store);
                     if packets.is_empty() {
-                        let (dir, packets) = temp_world_packets(spawn_radius)?;
-                        (dir, true, packets)
+                        let (dir, packets, columns) = temp_world_packets(spawn_radius)?;
+                        (dir, true, packets, columns)
                     } else {
-                        (pack_world.to_path_buf(), false, packets)
+                        (pack_world.to_path_buf(), false, packets, columns)
                     }
                 }
                 None => {
-                    let (dir, packets) = temp_world_packets(spawn_radius)?;
-                    (dir, true, packets)
+                    let (dir, packets, columns) = temp_world_packets(spawn_radius)?;
+                    (dir, true, packets, columns)
                 }
             }
         } else if let Some(world_dir) = config.world_dir.as_deref() {
@@ -624,17 +666,17 @@ impl VanillaSessionServer {
             store
                 .ensure_spawn_chunks(0x05EE_D767, spawn_radius)
                 .map_err(|e| io::Error::other(e.to_string()))?;
-            let packets = packets_from_store(&store);
+            let (packets, columns) = packets_and_columns_from_store(&store);
             if packets.is_empty() {
                 return Err(io::Error::other("world produced no streamable chunks"));
             }
-            (world_dir.to_path_buf(), false, packets)
+            (world_dir.to_path_buf(), false, packets, columns)
         } else {
-            let (dir, packets) = temp_world_packets(spawn_radius)?;
-            (dir, true, packets)
+            let (dir, packets, columns) = temp_world_packets(spawn_radius)?;
+            (dir, true, packets, columns)
         };
         let bind = config.bind_addr.clone();
-        Self::bind_with_chunks(&bind, config, dir, own_world, packets)
+        Self::bind_with_chunks(&bind, config, dir, own_world, packets, columns)
     }
 
     /// Binds `127.0.0.1:0` backed by the real world at `world_dir`:
@@ -670,6 +712,7 @@ impl VanillaSessionServer {
         world_dir: PathBuf,
         own_world: bool,
         chunk_packets: Vec<ChunkDataPacket>,
+        initial_columns: Vec<ChunkColumn>,
     ) -> Result<Self, io::Error> {
         let boot_start = Instant::now();
         let listener = TcpListener::bind(bind)?;
@@ -709,6 +752,10 @@ impl VanillaSessionServer {
             .map(Path::to_path_buf);
         let mut block_entities_by_dim = BTreeMap::new();
         block_entities_by_dim.insert(DimensionId::overworld(), block_entities);
+        let loaded_chunks: HashMap<ChunkPos, ChunkColumn> = initial_columns
+            .into_iter()
+            .map(|col| (col.pos, col))
+            .collect();
         let flush_lock = Arc::new(Mutex::new(()));
         let state = Arc::new(Mutex::new(VanillaState {
             blocks_by_dim: BTreeMap::new(),
@@ -743,10 +790,16 @@ impl VanillaSessionServer {
             telemetry,
             next_telemetry_tick: 1,
             live_ticks_executed: 0,
+            joins_1_7_10: 0,
             legacy_1_12_2_joins: 0,
             fml_handshakes: 0,
             joins_1_20_1: 0,
             fml3_handshakes: 0,
+            joins_26_x: 0,
+            pings_26_x: 0,
+            lighting_updates: 0,
+            loaded_chunks,
+            chunk_lights: HashMap::new(),
             dimension_switches: 0,
             dim_chunks_streamed: 0,
             multi_dim_world_dir,
@@ -968,6 +1021,11 @@ impl VanillaSessionServer {
         self.live_ticks_executed.load(Ordering::SeqCst)
     }
 
+    /// Number of legacy Minecraft 1.7.10 (protocol 5) clients that completed login into Play.
+    pub fn joins_1_7_10(&self) -> u64 {
+        self.state.lock().map_or(0, |state| state.joins_1_7_10)
+    }
+
     /// Number of legacy Minecraft 1.12.2 (protocol 340) clients that completed login into Play.
     pub fn legacy_1_12_2_joins(&self) -> u64 {
         self.state
@@ -975,7 +1033,7 @@ impl VanillaSessionServer {
             .map_or(0, |state| state.legacy_1_12_2_joins)
     }
 
-    /// Number of 1.12.2 Forge FML handshakes (`\0FML\0`) observed.
+    /// Number of 1.7.10 / 1.12.2 Forge FML handshakes (`\0FML\0`) observed.
     pub fn fml_handshakes(&self) -> u64 {
         self.state.lock().map_or(0, |state| state.fml_handshakes)
     }
@@ -988,6 +1046,21 @@ impl VanillaSessionServer {
     /// Number of 1.20.1 Forge FML3 handshakes (`\0FML3\0`) observed.
     pub fn fml3_handshakes(&self) -> u64 {
         self.state.lock().map_or(0, |state| state.fml3_handshakes)
+    }
+
+    /// Number of Minecraft 26.x modern (`protocol >= 770`) clients that completed login into Play.
+    pub fn joins_26_x(&self) -> u64 {
+        self.state.lock().map_or(0, |state| state.joins_26_x)
+    }
+
+    /// Number of Minecraft 26.x modern (`protocol >= 770`) status/ping requests handled.
+    pub fn pings_26_x(&self) -> u64 {
+        self.state.lock().map_or(0, |state| state.pings_26_x)
+    }
+
+    /// Number of incremental chunk lighting updates performed on live block edits.
+    pub fn lighting_updates(&self) -> u64 {
+        self.state.lock().map_or(0, |state| state.lighting_updates)
     }
 
     /// Number of live `/dim` portal dimension switches completed.
@@ -1387,6 +1460,8 @@ struct ConnState {
     active_container: Option<ContainerWindow>,
     active_be: Option<ActiveBlockEntityContext>,
     next_window_id: u8,
+    client_protocol: i32,
+    status_ping_counted: bool,
 }
 
 impl ConnState {
@@ -1405,6 +1480,8 @@ impl ConnState {
             active_container: None,
             active_be: None,
             next_window_id: 1,
+            client_protocol: PROTOCOL_1_21_1,
+            status_ping_counted: false,
         }
     }
 
@@ -1796,7 +1873,10 @@ fn handle_disconnect(
     settings: &SessionSettings,
     conn: &ConnState,
 ) {
-    if !matches!(conn.phase, Phase::Play | Phase::Play112 | Phase::Play763) {
+    if !matches!(
+        conn.phase,
+        Phase::Play | Phase::Play1710 | Phase::Play112 | Phase::Play763
+    ) {
         return;
     }
     let (mut removed_peer, remaining_writers) = {
@@ -1847,6 +1927,20 @@ fn handle_frame(
             let Ok(handshake) = Handshake112::decode(&frame.payload) else {
                 return false;
             };
+            conn.client_protocol = handshake.protocol_version;
+            if handshake.protocol_version == PROTOCOL_1_7_10 {
+                if handshake.server_address.contains(FML_HANDSHAKE_MARKER)
+                    && let Ok(mut guard) = state.lock()
+                {
+                    guard.fml_handshakes += 1;
+                }
+                match handshake.next_state {
+                    1 => conn.phase = Phase::Status1710,
+                    2 => conn.phase = Phase::Login1710,
+                    _ => return false,
+                }
+                return true;
+            }
             if handshake.protocol_version == PROTOCOL_1_12_2 {
                 if handshake.server_address.contains(FML_HANDSHAKE_MARKER)
                     && let Ok(mut guard) = state.lock()
@@ -1873,6 +1967,14 @@ fn handle_frame(
                 }
                 return true;
             }
+            if handshake.protocol_version >= PROTOCOL_26_X_MIN {
+                match handshake.next_state {
+                    1 => conn.phase = Phase::Status26x,
+                    2 => conn.phase = Phase::Login,
+                    _ => return false,
+                }
+                return true;
+            }
             if handshake.protocol_version != PROTOCOL_1_21_1 {
                 return false;
             }
@@ -1883,12 +1985,16 @@ fn handle_frame(
             }
             true
         }
+        Phase::Status1710 => handle_1_7_10_status(state, settings, frame, conn),
+        Phase::Login1710 => handle_1_7_10_login(state, settings, frame, conn),
+        Phase::Play1710 => handle_1_7_10_play(state, settings, frame, conn),
         Phase::Status112 => handle_legacy_1_12_2_status(state, settings, frame, conn),
         Phase::Login112 => handle_legacy_1_12_2_login(state, settings, frame, conn),
         Phase::Play112 => handle_legacy_1_12_2_play(state, settings, frame, conn),
         Phase::Status763 => handle_1_20_1_status(state, settings, frame, conn),
         Phase::Login763 => handle_1_20_1_login(state, settings, frame, conn),
         Phase::Play763 => handle_1_20_1_play(state, settings, frame, conn),
+        Phase::Status26x => handle_26_x_status(state, settings, frame, conn),
         Phase::Status => match frame.packet_id {
             x if x == StatusRequest::ID => {
                 if StatusRequest::decode(&frame.payload).is_err() {
@@ -1911,6 +2017,12 @@ fn handle_frame(
         },
         Phase::Login => handle_login_frame(settings, frame, conn),
         Phase::AwaitKnownPacks => {
+            if frame.packet_id == ClientInfo26xC2S::ID {
+                if conn.client_protocol >= PROTOCOL_26_X_MIN {
+                    return ClientInfo26xC2S::decode(&frame.payload).is_ok();
+                }
+                return true;
+            }
             // Modded clients may advertise plugin channels during
             // Configuration before selecting known packs; negotiate
             // and stay in this phase (vanilla clients never send it).
@@ -2076,6 +2188,9 @@ fn handle_play_join(
         let id = guard.next_entity_id;
         guard.next_entity_id += 1;
         guard.online_players += 1;
+        if conn.client_protocol >= PROTOCOL_26_X_MIN {
+            guard.joins_26_x += 1;
+        }
         id
     };
     conn.phase = Phase::Play;
@@ -2263,11 +2378,19 @@ fn handle_login_frame(
     conn: &mut ConnState,
 ) -> bool {
     if frame.packet_id == LoginStart::ID {
-        let Ok(start) = LoginStart::decode(&frame.payload) else {
-            return false;
+        let (name, uuid) = if conn.client_protocol >= PROTOCOL_26_X_MIN {
+            let Ok(start) = LoginStart26xC2S::decode(&frame.payload) else {
+                return false;
+            };
+            (start.username, start.uuid)
+        } else {
+            let Ok(start) = LoginStart::decode(&frame.payload) else {
+                return false;
+            };
+            (start.name, start.uuid)
         };
-        conn.player_uuid = start.uuid;
-        conn.username = start.name.clone();
+        conn.player_uuid = uuid;
+        conn.username = name.clone();
         // Negative configured threshold disables compression: no
         // SetCompression packet and plain framing throughout.
         if settings.compression_threshold >= 0 {
@@ -2279,10 +2402,18 @@ fn handle_login_frame(
             conn.threshold = Some(settings.compression_threshold);
             conn.writer.threshold = conn.threshold;
         }
-        conn.writer.send(&LoginSuccess {
-            uuid: start.uuid,
-            username: start.name,
-        })
+        if conn.client_protocol >= PROTOCOL_26_X_MIN {
+            conn.writer.send(&LoginSuccess26xS2C {
+                uuid,
+                username: name,
+                properties_count: 0,
+            })
+        } else {
+            conn.writer.send(&LoginSuccess {
+                uuid,
+                username: name,
+            })
+        }
     } else if frame.packet_id == LoginAcknowledged::ID {
         if LoginAcknowledged::decode(&frame.payload).is_err() {
             return false;
@@ -2397,6 +2528,160 @@ fn handle_modded_status(
             let Ok(ping) = PingRequest::decode(&frame.payload) else {
                 return false;
             };
+            conn.writer.send(&PongResponse {
+                payload: ping.payload,
+            })
+        }
+        _ => false,
+    }
+}
+
+fn handle_1_7_10_status(
+    state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+    frame: &RawFrame,
+    conn: &ConnState,
+) -> bool {
+    handle_modded_status(state, frame, conn, |online| {
+        let mods = forge_modinfo_entries(settings.content_registry.as_deref());
+        build_1_7_10_status_json(&settings.motd, settings.max_players, online, &mods)
+    })
+}
+
+fn handle_1_7_10_login(
+    state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+    frame: &RawFrame,
+    conn: &mut ConnState,
+) -> bool {
+    if frame.packet_id != LoginStart1710C2S::ID {
+        return false;
+    }
+    let Ok(start) = LoginStart1710C2S::decode(&frame.payload) else {
+        return false;
+    };
+    conn.username = start.username;
+    conn.player_uuid = offline_player_uuid(&conn.username);
+
+    // Protocol 5 (1.7.10) has no Set Compression packet — framing stays plain.
+    if !conn.writer.send(&LoginSuccess1710S2C {
+        uuid_dashed: format_uuid_dashed(&conn.player_uuid),
+        username: conn.username.clone(),
+    }) {
+        return false;
+    }
+
+    let entity_id = {
+        let Ok(mut guard) = state.lock() else {
+            return false;
+        };
+        let id = guard.next_entity_id;
+        guard.next_entity_id += 1;
+        guard.online_players += 1;
+        guard.joins_1_7_10 += 1;
+        id
+    };
+    conn.phase = Phase::Play1710;
+    conn.entity_id = Some(entity_id);
+
+    let join = JoinGame1710S2C {
+        entity_id,
+        gamemode: 0,
+        dimension: 0,
+        difficulty: 1,
+        max_players: u8::try_from(settings.max_players.clamp(0, 255)).unwrap_or(20),
+        level_type: "default".to_owned(),
+    };
+    let spawn = SpawnPosition1710S2C {
+        x: settings.spawn_pos.0,
+        y: settings.spawn_pos.1,
+        z: settings.spawn_pos.2,
+    };
+    let keep_alive = KeepAlive1710 {
+        id: PLAY_KEEP_ALIVE_1710_ID,
+    };
+
+    conn.writer.send(&join) && conn.writer.send(&spawn) && conn.writer.send(&keep_alive)
+}
+
+fn handle_1_7_10_play(
+    state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+    frame: &RawFrame,
+    conn: &ConnState,
+) -> bool {
+    match frame.packet_id {
+        x if x == KeepAlive1710::ID => {
+            if KeepAlive1710::decode(&frame.payload).is_err() {
+                return false;
+            }
+            if let Ok(mut guard) = state.lock() {
+                guard.keep_alives_acked += 1;
+            }
+            true
+        }
+        x if x == ChatMessage1710C2S::ID => {
+            let Ok(chat) = ChatMessage1710C2S::decode(&frame.payload) else {
+                return false;
+            };
+            let trimmed = chat.message.trim();
+            let json_data = if trimmed.starts_with('/') {
+                if let Ok(mut guard) = state.lock() {
+                    guard.chat_commands += 1;
+                }
+                let reply_text = command_reply(trimmed, state, settings);
+                format!("{{\"text\":\"{}\"}}", json_escape(&reply_text))
+            } else {
+                let text = format!("<{}> {}", conn.username, chat.message);
+                format!("{{\"text\":\"{}\"}}", json_escape(&text))
+            };
+            conn.writer.send(&ChatMessage1710S2C { json_data })
+        }
+        _ => true,
+    }
+}
+
+fn handle_26_x_status(
+    state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+    frame: &RawFrame,
+    conn: &mut ConnState,
+) -> bool {
+    match frame.packet_id {
+        x if x == StatusRequest::ID => {
+            if StatusRequest::decode(&frame.payload).is_err() {
+                return false;
+            }
+            let online = if let Ok(mut guard) = state.lock() {
+                if !conn.status_ping_counted {
+                    guard.pings_26_x += 1;
+                    conn.status_ping_counted = true;
+                }
+                i32::try_from(guard.online_players).unwrap_or(i32::MAX)
+            } else {
+                0
+            };
+            let Ok(json) = build_26_x_status_json(
+                "26.x",
+                conn.client_protocol,
+                &settings.motd,
+                settings.max_players,
+                online,
+            ) else {
+                return false;
+            };
+            conn.writer.send(&StatusResponse { json })
+        }
+        x if x == PingRequest::ID => {
+            let Ok(ping) = PingRequest::decode(&frame.payload) else {
+                return false;
+            };
+            if !conn.status_ping_counted
+                && let Ok(mut guard) = state.lock()
+            {
+                guard.pings_26_x += 1;
+                conn.status_ping_counted = true;
+            }
             conn.writer.send(&PongResponse {
                 payload: ping.payload,
             })
@@ -3022,7 +3307,7 @@ fn format_profiler_reply(telemetry: &TickTelemetry, live_ticks: u64) -> String {
             .join(", ")
     };
     format!(
-        "MC Hyper profiler: tps={:.2} p50={:.2}ms p95={:.2}ms subsystems(islands={}us mods={}us net={}us save={}us) top_chunks=[{}] ticks={} live_ticks={}",
+        "MC Hyper profiler: tps={:.2} p50={:.2}ms p95={:.2}ms subsystems(islands={}us mods={}us net={}us save={}us) lighting_us={} top_chunks=[{}] ticks={} live_ticks={}",
         snap.tps,
         snap.p50_mspt,
         snap.p95_mspt,
@@ -3030,6 +3315,7 @@ fn format_profiler_reply(telemetry: &TickTelemetry, live_ticks: u64) -> String {
         snap.subsystem_avg_us.native_mods_us,
         snap.subsystem_avg_us.network_us,
         snap.subsystem_avg_us.save_flush_us,
+        snap.subsystem_avg_us.lighting_us,
         top_chunks,
         snap.window_ticks,
         live_ticks,
@@ -3448,9 +3734,9 @@ fn handle_play_frame(
             let Ok(action) = PlayerActionC2S::decode(&frame.payload) else {
                 return false;
             };
-            // Status 2 = finish destroy (block break -> air, state 0).
-            // Other statuses are acknowledged without a block change.
-            let ok = if action.status == 2 {
+            let block_pos = BlockPos::new(action.location.x, action.location.y, action.location.z);
+            let chunk = block_pos.chunk();
+            if action.status == 2 {
                 apply_block_change(
                     state,
                     &conn.current_dimension,
@@ -3461,12 +3747,31 @@ fn handle_play_frame(
                     record_block_mutation(
                         state,
                         &conn.current_dimension,
-                        BlockMutation::plain(
-                            BlockPos::new(action.location.x, action.location.y, action.location.z),
-                            "minecraft:air",
-                        ),
+                        BlockMutation::plain(block_pos, "minecraft:air"),
                     );
                 }
+            }
+            if let Ok(mut guard) = state.lock() {
+                let lighting_us = if action.status == 2 {
+                    apply_incremental_lighting_edit(
+                        &mut guard,
+                        &conn.current_dimension,
+                        block_pos,
+                        "minecraft:air",
+                    )
+                } else {
+                    0
+                };
+                let cost_us = u64::try_from(op_start.elapsed().as_micros())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                let world_islands_us = cost_us.saturating_sub(lighting_us);
+                guard.record_chunk_activity(&conn.current_dimension, chunk, cost_us);
+                guard.record_internal_tick(world_islands_us, 0, 0, lighting_us, 0);
+            }
+            // Status 2 = finish destroy (block break -> air, state 0).
+            // Other statuses are acknowledged without a block change.
+            if action.status == 2 {
                 conn.writer.send_pair(
                     &AcknowledgeBlockChangeS2C {
                         sequence: action.sequence,
@@ -3480,16 +3785,7 @@ fn handle_play_frame(
                 conn.writer.send(&AcknowledgeBlockChangeS2C {
                     sequence: action.sequence,
                 })
-            };
-            let cost_us = u64::try_from(op_start.elapsed().as_micros())
-                .unwrap_or(u64::MAX)
-                .max(1);
-            let chunk = BlockPos::new(action.location.x, action.location.y, action.location.z).chunk();
-            if let Ok(mut guard) = state.lock() {
-                guard.record_chunk_activity(&conn.current_dimension, chunk, cost_us);
-                guard.record_internal_tick(cost_us, 0, 0, 0, 0);
             }
-            ok
         }
         x if x == UseItemOnC2S::ID => {
             let op_start = Instant::now();
@@ -3514,12 +3810,28 @@ fn handle_play_frame(
                     )
                 })
                 .unwrap_or((None, None));
-            let ok = if let Some(record) = hydrated_be {
-                open_hydrated_block_entity_window(state, conn, place.sequence, &record)
+            if let Some(record) = hydrated_be {
+                let ok = open_hydrated_block_entity_window(state, conn, place.sequence, &record);
+                let cost_us = u64::try_from(op_start.elapsed().as_micros())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                if let Ok(mut guard) = state.lock() {
+                    guard.record_chunk_activity(&conn.current_dimension, chunk, cost_us);
+                    guard.record_internal_tick(cost_us, 0, 0, 0, 0);
+                }
+                ok
             } else if existing == Some(CHEST_BLOCK_STATE) {
-                conn.writer.send(&AcknowledgeBlockChangeS2C {
+                let ok = conn.writer.send(&AcknowledgeBlockChangeS2C {
                     sequence: place.sequence,
-                }) && open_chest_window(state, conn)
+                }) && open_chest_window(state, conn);
+                let cost_us = u64::try_from(op_start.elapsed().as_micros())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                if let Ok(mut guard) = state.lock() {
+                    guard.record_chunk_activity(&conn.current_dimension, chunk, cost_us);
+                    guard.record_internal_tick(cost_us, 0, 0, 0, 0);
+                }
+                ok
             } else {
                 // Block place at the clicked location (stone, state 1).
                 apply_block_change(
@@ -3535,6 +3847,20 @@ fn handle_play_frame(
                         BlockMutation::plain(be_pos, "minecraft:stone"),
                     );
                 }
+                if let Ok(mut guard) = state.lock() {
+                    let lighting_us = apply_incremental_lighting_edit(
+                        &mut guard,
+                        &conn.current_dimension,
+                        be_pos,
+                        "minecraft:stone",
+                    );
+                    let cost_us = u64::try_from(op_start.elapsed().as_micros())
+                        .unwrap_or(u64::MAX)
+                        .max(1);
+                    let world_islands_us = cost_us.saturating_sub(lighting_us);
+                    guard.record_chunk_activity(&conn.current_dimension, chunk, cost_us);
+                    guard.record_internal_tick(world_islands_us, 0, 0, lighting_us, 0);
+                }
                 conn.writer.send_pair(
                     &AcknowledgeBlockChangeS2C {
                         sequence: place.sequence,
@@ -3544,15 +3870,7 @@ fn handle_play_frame(
                         block_state_id: PLACE_BLOCK_STATE,
                     },
                 )
-            };
-            let cost_us = u64::try_from(op_start.elapsed().as_micros())
-                .unwrap_or(u64::MAX)
-                .max(1);
-            if let Ok(mut guard) = state.lock() {
-                guard.record_chunk_activity(&conn.current_dimension, chunk, cost_us);
-                guard.record_internal_tick(cost_us, 0, 0, 0, 0);
             }
-            ok
         }
         x if x == ChatCommandC2S::ID => {
             let Ok(command) = ChatCommandC2S::decode(&frame.payload) else {
@@ -3727,6 +4045,51 @@ fn handle_play_frame(
         }
         _ => true,
     }
+}
+
+fn apply_incremental_lighting_edit(
+    state: &mut VanillaState,
+    dim: &DimensionId,
+    pos: BlockPos,
+    new_block_name: &str,
+) -> u64 {
+    if *dim != DimensionId::overworld() {
+        return 0;
+    }
+    let chunk_pos = pos.chunk();
+    let Some(col) = state.loaded_chunks.get_mut(&chunk_pos) else {
+        return 0;
+    };
+    let local_x = usize::try_from(pos.x.rem_euclid(16)).unwrap_or(0);
+    let local_z = usize::try_from(pos.z.rem_euclid(16)).unwrap_or(0);
+    let local_x_u8 = u8::try_from(local_x).unwrap_or(0);
+    let local_z_u8 = u8::try_from(local_z).unwrap_or(0);
+    let Some(old_entry) = col.get_block_at(local_x_u8, pos.y, local_z_u8) else {
+        return 0;
+    };
+    let old_props = block_light_props_for_name(&old_entry.name);
+    let new_props = block_light_props_for_name(new_block_name);
+
+    let light_start = Instant::now();
+    let light = state
+        .chunk_lights
+        .entry(chunk_pos)
+        .or_insert_with(|| compute_chunk_light(col, true));
+    col.set_block_at(local_x_u8, pos.y, local_z_u8, new_block_name);
+    update_light_on_block_change(
+        col,
+        light,
+        local_x,
+        pos.y,
+        local_z,
+        old_props,
+        new_props,
+        true,
+    );
+    state.lighting_updates = state.lighting_updates.saturating_add(1);
+    u64::try_from(light_start.elapsed().as_micros())
+        .unwrap_or(u64::MAX)
+        .max(1)
 }
 
 fn apply_block_change(
