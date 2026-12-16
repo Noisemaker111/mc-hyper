@@ -4,6 +4,7 @@
 //! inverses for every `i32`, including the extremes.
 
 pub mod codec;
+pub mod gameplay_1_21_1;
 pub mod loopback;
 pub mod modded_sync;
 pub mod packets;
