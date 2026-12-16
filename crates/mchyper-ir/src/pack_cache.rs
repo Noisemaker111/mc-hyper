@@ -31,13 +31,48 @@ pub const FLAG_F5_POLL_LOOP: u32 = 1 << 6;
 pub const FLAG_USES_HOST_CALLS: u32 = 1 << 7;
 /// The method makes no host calls (pure arithmetic/control flow).
 pub const FLAG_PURE_LOCAL: u32 = 1 << 8;
+/// Nested back-edge / at least two back-edges plus host calls
+/// (f6 section-scan shape).
+pub const FLAG_F6_SECTION_SCAN: u32 = 1 << 9;
+/// Loop plus `ListNew`/`ListPush` plus at least two host calls
+/// (f7 grid-reindex shape).
+pub const FLAG_F7_GRID_REINDEX: u32 = 1 << 10;
+/// Loop with arithmetic (`Add`/`Sub`) plus a host call per iteration
+/// (f8 belt-loop shape).
+pub const FLAG_F8_BELT_LOOP: u32 = 1 << 11;
+/// Loop with at least two range comparisons (`Lt`/`Le`/`Gt`/`Ge`)
+/// (f9 AABB-scan shape).
+pub const FLAG_F9_AABB_SCAN: u32 = 1 << 12;
+/// Loop with at least three conditional branches plus host calls
+/// (f10 path-loop shape).
+pub const FLAG_F10_PATH_LOOP: u32 = 1 << 13;
+/// Loop with an `Eq`/`Ne` match check plus an early return inside the
+/// loop (f11 recipe-scan shape).
+pub const FLAG_F11_RECIPE_SCAN: u32 = 1 << 14;
+/// Loop containing `ListNew` or at least three host calls inside the
+/// back-edge span (f12 loop-alloc shape).
+pub const FLAG_F12_LOOP_ALLOC: u32 = 1 << 15;
+
+/// Mask of every optimization-family bit (f1..f12).
+pub const FLAG_ANY_OPT_CANDIDATE: u32 = FLAG_F1_CANDIDATE
+    | FLAG_F2_GRAPH_WALK
+    | FLAG_F3_LOOP_NOTIFY
+    | FLAG_F4_SLOT_SCAN
+    | FLAG_F5_POLL_LOOP
+    | FLAG_F6_SECTION_SCAN
+    | FLAG_F7_GRID_REINDEX
+    | FLAG_F8_BELT_LOOP
+    | FLAG_F9_AABB_SCAN
+    | FLAG_F10_PATH_LOOP
+    | FLAG_F11_RECIPE_SCAN
+    | FLAG_F12_LOOP_ALLOC;
 
 const MAGIC: &[u8; 4] = b"MCIR";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 /// Fixed width of one method record in the binary cache:
-/// jar u16, class u32, method u32, shape 8, flags u16, blocks u16,
+/// jar u16, class u32, method u32, shape 8, flags u32, blocks u16,
 /// insts u16, params u8.
-const METHOD_RECORD_LEN: usize = 25;
+const METHOD_RECORD_LEN: usize = 27;
 /// Fixed width of one jar record in the binary cache.
 const JAR_RECORD_LEN: usize = 48;
 
@@ -170,6 +205,67 @@ pub struct QueryResult {
     pub elapsed_us: u64,
 }
 
+/// Per-jar method counts in a [`PackCensus`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JarCensus {
+    /// Base file name of the jar (as stored in the cache).
+    pub file_name: String,
+    /// Total cached methods owned by this jar.
+    pub total_methods: usize,
+    /// Methods owned by this jar matching at least one of f1..f12.
+    pub candidate_methods: usize,
+}
+
+/// Whole-pack census over all twelve structural families, computed
+/// purely from per-method flag bits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackCensus {
+    /// Total jars in the cache.
+    pub total_jars: usize,
+    /// Total cached methods.
+    pub total_methods: usize,
+    /// Methods with no host calls.
+    pub pure_local_methods: usize,
+    /// Pure-local methods as a percentage of `total_methods`.
+    pub pure_local_pct: f64,
+    /// Methods containing a back edge.
+    pub looped_methods: usize,
+    /// Looped methods as a percentage of `total_methods`.
+    pub looped_pct: f64,
+    /// Methods matching the f1 family.
+    pub f1: usize,
+    /// Methods matching the f2 family.
+    pub f2: usize,
+    /// Methods matching the f3 family.
+    pub f3: usize,
+    /// Methods matching the f4 family.
+    pub f4: usize,
+    /// Methods matching the f5 family.
+    pub f5: usize,
+    /// Methods matching the f6 family.
+    pub f6: usize,
+    /// Methods matching the f7 family.
+    pub f7: usize,
+    /// Methods matching the f8 family.
+    pub f8: usize,
+    /// Methods matching the f9 family.
+    pub f9: usize,
+    /// Methods matching the f10 family.
+    pub f10: usize,
+    /// Methods matching the f11 family.
+    pub f11: usize,
+    /// Methods matching the f12 family.
+    pub f12: usize,
+    /// Unique methods matching at least one of f1..f12.
+    pub any_opt_candidate: usize,
+    /// Top jars by candidate-method count (descending; file name
+    /// ascending on ties), truncated to the requested `top_n`. Jars
+    /// with zero candidates are omitted.
+    pub top_jars: Vec<JarCensus>,
+    /// Exact census wall time in microseconds.
+    pub elapsed_us: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RawMethod {
     jar_idx: u32,
@@ -264,15 +360,31 @@ pub fn compute_flags(func: &IrFunc) -> u32 {
     let mut has_list_ops = false;
     let mut has_list_search = false;
     let mut has_list_push = false;
+    let mut has_list_new = false;
+    let mut list_new_in_loop = false;
     let mut has_call_host = false;
+    let mut call_hosts_total = 0u32;
     let mut call_hosts_in_loop = 0u32;
     let mut compare_in_loop = false;
+    let mut arith_in_loop = false;
+    let mut range_cmps_in_loop = 0u32;
+    let mut eq_ne_in_loop = false;
+    let mut branches_in_loop = 0u32;
+    let mut ret_in_loop = false;
+    let mut branch_in_loop_to_ret = false;
     let mut early_return_branch = false;
     for (idx, block) in func.blocks.iter().enumerate() {
         let loop_block = in_loop.get(idx).copied().unwrap_or(false);
         for inst in &block.insts {
             match inst.op {
-                IrOp::ListNew | IrOp::ListLen(_) => has_list_ops = true,
+                IrOp::ListNew => {
+                    has_list_ops = true;
+                    has_list_new = true;
+                    if loop_block {
+                        list_new_in_loop = true;
+                    }
+                }
+                IrOp::ListLen(_) => has_list_ops = true,
                 IrOp::ListPush { .. } => {
                     has_list_ops = true;
                     has_list_push = true;
@@ -283,21 +395,53 @@ pub fn compute_flags(func: &IrFunc) -> u32 {
                 }
                 IrOp::CallHost { .. } => {
                     has_call_host = true;
+                    call_hosts_total += 1;
                     if loop_block {
                         call_hosts_in_loop += 1;
                     }
                 }
-                IrOp::Lt(..) | IrOp::Le(..) | IrOp::Eq(..) => {
+                IrOp::Lt(..) | IrOp::Le(..) | IrOp::Gt(..) | IrOp::Ge(..) => {
                     if loop_block {
                         compare_in_loop = true;
+                        range_cmps_in_loop += 1;
+                    }
+                }
+                IrOp::Eq(..) => {
+                    if loop_block {
+                        compare_in_loop = true;
+                        eq_ne_in_loop = true;
+                    }
+                }
+                IrOp::Ne(..) => {
+                    if loop_block {
+                        eq_ne_in_loop = true;
+                    }
+                }
+                IrOp::Add(..) | IrOp::Sub(..) => {
+                    if loop_block {
+                        arith_in_loop = true;
+                    }
+                }
+                IrOp::Ret(_) | IrOp::RetVoid => {
+                    if loop_block {
+                        ret_in_loop = true;
                     }
                 }
                 IrOp::BranchIf {
                     then_block,
                     else_block,
                     ..
-                } if ends_in_return(then_block) || ends_in_return(else_block) => {
-                    early_return_branch = true;
+                } => {
+                    let to_ret = ends_in_return(then_block) || ends_in_return(else_block);
+                    if to_ret {
+                        early_return_branch = true;
+                    }
+                    if loop_block {
+                        branches_in_loop += 1;
+                        if to_ret {
+                            branch_in_loop_to_ret = true;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -321,6 +465,27 @@ pub fn compute_flags(func: &IrFunc) -> u32 {
     }
     if early_return_branch && has_call_host {
         flags |= FLAG_F5_POLL_LOOP;
+    }
+    if back_edges.len() >= 2 && has_call_host {
+        flags |= FLAG_F6_SECTION_SCAN;
+    }
+    if has_back_edge && (has_list_new || has_list_push) && call_hosts_total >= 2 {
+        flags |= FLAG_F7_GRID_REINDEX;
+    }
+    if has_back_edge && arith_in_loop && call_hosts_in_loop >= 1 {
+        flags |= FLAG_F8_BELT_LOOP;
+    }
+    if has_back_edge && range_cmps_in_loop >= 2 {
+        flags |= FLAG_F9_AABB_SCAN;
+    }
+    if has_back_edge && branches_in_loop >= 3 && call_hosts_in_loop >= 1 {
+        flags |= FLAG_F10_PATH_LOOP;
+    }
+    if has_back_edge && eq_ne_in_loop && (ret_in_loop || branch_in_loop_to_ret) {
+        flags |= FLAG_F11_RECIPE_SCAN;
+    }
+    if has_back_edge && (list_new_in_loop || call_hosts_in_loop >= 3) {
+        flags |= FLAG_F12_LOOP_ALLOC;
     }
     if has_call_host {
         flags |= FLAG_USES_HOST_CALLS;
@@ -672,8 +837,14 @@ impl PackCache {
         existing_cache: Option<&Path>,
     ) -> Result<(Self, BuildStats), CacheError> {
         let started = Instant::now();
+        // A stale cache from an older format version triggers a full
+        // rebuild rather than an error; other corruption still fails.
         let existing = match existing_cache {
-            Some(path) if path.exists() => Some(Self::load_binary(path)?),
+            Some(path) if path.exists() => match Self::load_binary(path) {
+                Ok(cache) => Some(cache),
+                Err(CacheError::UnsupportedVersion(_)) => None,
+                Err(e) => return Err(e),
+            },
             _ => None,
         };
         let jar_paths = list_jars(mods_dir)?;
@@ -833,7 +1004,7 @@ impl PackCache {
         Ok((cache, stats))
     }
 
-    /// Serializes the cache in the compact `MCIR` v1 binary format
+    /// Serializes the cache in the compact `MCIR` v2 binary format
     /// and writes it to `path` (creating parent directories).
     /// Returns the number of bytes written.
     pub fn save_binary(&self, path: &Path) -> Result<usize, CacheError> {
@@ -903,13 +1074,11 @@ impl PackCache {
                 .get(raw.method_idx as usize)
                 .copied()
                 .ok_or_else(|| CacheError::Invalid("method string index out of range".into()))?;
-            let flags = u16::try_from(raw.flags)
-                .map_err(|_| CacheError::Invalid("flags overflow u16 record".into()))?;
             out.extend_from_slice(&jar_idx.to_le_bytes());
             out.extend_from_slice(&class_idx.to_le_bytes());
             out.extend_from_slice(&method_idx.to_le_bytes());
             out.extend_from_slice(raw.shape_hash.as_bytes());
-            out.extend_from_slice(&flags.to_le_bytes());
+            out.extend_from_slice(&raw.flags.to_le_bytes());
             out.extend_from_slice(&raw.block_count.to_le_bytes());
             out.extend_from_slice(&raw.inst_count.to_le_bytes());
             out.push(raw.param_count);
@@ -1018,7 +1187,7 @@ impl PackCache {
             let shape_slice = reader.take(8)?;
             let mut shape = [0u8; 8];
             shape.copy_from_slice(shape_slice);
-            let flags = u32::from(reader.u16()?);
+            let flags = reader.u32()?;
             let block_count = reader.u16()?;
             let inst_count = reader.u16()?;
             let param_count = reader.u8()?;
@@ -1088,6 +1257,124 @@ impl PackCache {
             total_matches,
             samples,
             methods_scanned: self.records.len(),
+            elapsed_us: u128_to_u64(started.elapsed().as_micros()),
+        }
+    }
+
+    /// Counts every method by structural family flag and ranks jars
+    /// by candidate-method total. One linear pass over the raw
+    /// records — no string de-interning — so a ~1M-method pack
+    /// censuses in a few milliseconds.
+    pub fn census(&self, top_n: usize) -> PackCensus {
+        let started = Instant::now();
+        let mut per_jar: Vec<JarCensus> = self
+            .jars
+            .iter()
+            .map(|jar| JarCensus {
+                file_name: jar.file_name.clone(),
+                total_methods: 0,
+                candidate_methods: 0,
+            })
+            .collect();
+        let mut pure_local_methods = 0usize;
+        let mut looped_methods = 0usize;
+        let (mut f1, mut f2, mut f3, mut f4, mut f5, mut f6) = (0, 0, 0, 0, 0, 0);
+        let (mut f7, mut f8, mut f9, mut f10, mut f11, mut f12) = (0, 0, 0, 0, 0, 0);
+        let mut any_opt_candidate = 0usize;
+        for raw in &self.records {
+            let flags = raw.flags;
+            if flags & FLAG_PURE_LOCAL != 0 {
+                pure_local_methods += 1;
+            }
+            if flags & FLAG_HAS_BACK_EDGE != 0 {
+                looped_methods += 1;
+            }
+            if flags & FLAG_F1_CANDIDATE != 0 {
+                f1 += 1;
+            }
+            if flags & FLAG_F2_GRAPH_WALK != 0 {
+                f2 += 1;
+            }
+            if flags & FLAG_F3_LOOP_NOTIFY != 0 {
+                f3 += 1;
+            }
+            if flags & FLAG_F4_SLOT_SCAN != 0 {
+                f4 += 1;
+            }
+            if flags & FLAG_F5_POLL_LOOP != 0 {
+                f5 += 1;
+            }
+            if flags & FLAG_F6_SECTION_SCAN != 0 {
+                f6 += 1;
+            }
+            if flags & FLAG_F7_GRID_REINDEX != 0 {
+                f7 += 1;
+            }
+            if flags & FLAG_F8_BELT_LOOP != 0 {
+                f8 += 1;
+            }
+            if flags & FLAG_F9_AABB_SCAN != 0 {
+                f9 += 1;
+            }
+            if flags & FLAG_F10_PATH_LOOP != 0 {
+                f10 += 1;
+            }
+            if flags & FLAG_F11_RECIPE_SCAN != 0 {
+                f11 += 1;
+            }
+            if flags & FLAG_F12_LOOP_ALLOC != 0 {
+                f12 += 1;
+            }
+            let is_candidate = flags & FLAG_ANY_OPT_CANDIDATE != 0;
+            if is_candidate {
+                any_opt_candidate += 1;
+            }
+            if let Some(jar) = per_jar.get_mut(raw.jar_idx as usize) {
+                jar.total_methods += 1;
+                if is_candidate {
+                    jar.candidate_methods += 1;
+                }
+            }
+        }
+        let total_methods = self.records.len();
+        let pct = |n: usize| -> f64 {
+            if total_methods == 0 {
+                0.0
+            } else {
+                n as f64 * 100.0 / total_methods as f64
+            }
+        };
+        let mut top_jars: Vec<JarCensus> = per_jar
+            .into_iter()
+            .filter(|jar| jar.candidate_methods > 0)
+            .collect();
+        top_jars.sort_by(|a, b| {
+            b.candidate_methods
+                .cmp(&a.candidate_methods)
+                .then_with(|| a.file_name.cmp(&b.file_name))
+        });
+        top_jars.truncate(top_n);
+        PackCensus {
+            total_jars: self.jars.len(),
+            total_methods,
+            pure_local_methods,
+            pure_local_pct: pct(pure_local_methods),
+            looped_methods,
+            looped_pct: pct(looped_methods),
+            f1,
+            f2,
+            f3,
+            f4,
+            f5,
+            f6,
+            f7,
+            f8,
+            f9,
+            f10,
+            f11,
+            f12,
+            any_opt_candidate,
+            top_jars,
             elapsed_us: u128_to_u64(started.elapsed().as_micros()),
         }
     }
@@ -1235,5 +1522,105 @@ mod tests {
         trailing.push(0);
         assert!(PackCache::from_bytes(&trailing).is_err());
         std::fs::remove_file(&path).expect("remove temp cache file");
+    }
+
+    fn raw(jar_idx: u32, flags: u32) -> RawMethod {
+        RawMethod {
+            jar_idx,
+            class_idx: 0,
+            method_idx: 1,
+            shape_hash: ShapeHash::new([3; 8]),
+            block_count: 2,
+            inst_count: 9,
+            param_count: 1,
+            flags,
+        }
+    }
+
+    #[test]
+    fn census_counts_all_families_and_ranks_top_jars() {
+        let jar = |file_name: &str| CachedJar {
+            file_name: file_name.to_owned(),
+            sha256: [0; 32],
+            class_count: 1,
+            lifted_count: 0,
+            skipped_count: 0,
+        };
+        let cache = PackCache {
+            jars: vec![jar("a.jar"), jar("b.jar"), jar("c.jar")],
+            strings: vec!["A".to_owned(), "a".to_owned()],
+            records: vec![
+                raw(
+                    0,
+                    FLAG_HAS_BACK_EDGE | FLAG_F1_CANDIDATE | FLAG_F9_AABB_SCAN,
+                ),
+                raw(0, FLAG_HAS_BACK_EDGE | FLAG_F12_LOOP_ALLOC),
+                raw(0, FLAG_PURE_LOCAL),
+                raw(
+                    1,
+                    FLAG_HAS_BACK_EDGE | FLAG_F1_CANDIDATE | FLAG_F2_GRAPH_WALK,
+                ),
+                raw(
+                    1,
+                    FLAG_HAS_BACK_EDGE
+                        | FLAG_F6_SECTION_SCAN
+                        | FLAG_F10_PATH_LOOP
+                        | FLAG_F11_RECIPE_SCAN,
+                ),
+                raw(1, FLAG_HAS_BACK_EDGE),
+                raw(
+                    2,
+                    FLAG_HAS_BACK_EDGE
+                        | FLAG_F3_LOOP_NOTIFY
+                        | FLAG_F4_SLOT_SCAN
+                        | FLAG_F5_POLL_LOOP
+                        | FLAG_F7_GRID_REINDEX
+                        | FLAG_F8_BELT_LOOP,
+                ),
+            ],
+        };
+        let census = cache.census(10);
+        assert_eq!(census.total_jars, 3);
+        assert_eq!(census.total_methods, 7);
+        assert_eq!(census.pure_local_methods, 1);
+        assert!((census.pure_local_pct - 100.0 / 7.0).abs() < 1e-9);
+        assert_eq!(census.looped_methods, 6);
+        assert!((census.looped_pct - 600.0 / 7.0).abs() < 1e-9);
+        assert_eq!(census.f1, 2);
+        assert_eq!(census.f2, 1);
+        assert_eq!(census.f3, 1);
+        assert_eq!(census.f4, 1);
+        assert_eq!(census.f5, 1);
+        assert_eq!(census.f6, 1);
+        assert_eq!(census.f7, 1);
+        assert_eq!(census.f8, 1);
+        assert_eq!(census.f9, 1);
+        assert_eq!(census.f10, 1);
+        assert_eq!(census.f11, 1);
+        assert_eq!(census.f12, 1);
+        // Overlapping families count once per method.
+        assert_eq!(census.any_opt_candidate, 5);
+        // Tie at 2 candidates: file-name order breaks it; truncation works.
+        assert_eq!(census.top_jars.len(), 3);
+        assert_eq!(census.top_jars[0].file_name, "a.jar");
+        assert_eq!(census.top_jars[0].candidate_methods, 2);
+        assert_eq!(census.top_jars[0].total_methods, 3);
+        assert_eq!(census.top_jars[1].file_name, "b.jar");
+        assert_eq!(census.top_jars[1].candidate_methods, 2);
+        assert_eq!(census.top_jars[2].file_name, "c.jar");
+        assert_eq!(census.top_jars[2].candidate_methods, 1);
+        assert_eq!(cache.census(2).top_jars.len(), 2);
+        assert!(cache.census(0).top_jars.is_empty());
+        assert!(PackCache::empty().census(10).pure_local_pct == 0.0);
+    }
+
+    #[test]
+    fn stale_v1_cache_is_rejected_by_version() {
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            PackCache::from_bytes(&bytes),
+            Err(CacheError::UnsupportedVersion(1))
+        ));
     }
 }

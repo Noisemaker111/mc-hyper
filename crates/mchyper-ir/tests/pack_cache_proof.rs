@@ -4,7 +4,14 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use mchyper_ir::pack_cache::{CachedMethod, FLAG_PURE_LOCAL, PackCache, QueryFilter};
+use mchyper_ir::pack_cache::{
+    CachedMethod, FLAG_ANY_OPT_CANDIDATE, FLAG_F1_CANDIDATE, FLAG_F2_GRAPH_WALK,
+    FLAG_F3_LOOP_NOTIFY, FLAG_F4_SLOT_SCAN, FLAG_F5_POLL_LOOP, FLAG_F6_SECTION_SCAN,
+    FLAG_F7_GRID_REINDEX, FLAG_F8_BELT_LOOP, FLAG_F9_AABB_SCAN, FLAG_F10_PATH_LOOP,
+    FLAG_F11_RECIPE_SCAN, FLAG_F12_LOOP_ALLOC, FLAG_HAS_BACK_EDGE, FLAG_PURE_LOCAL, PackCache,
+    QueryFilter, compute_flags,
+};
+use mchyper_ir::{IrFunc, IrInst, IrOp, IrType, ShapeHash};
 
 // ------------------------------------------------------- synthetic class
 
@@ -346,4 +353,383 @@ fn corrupt_and_truncated_cache_files_fail_closed() {
     assert!(PackCache::load_binary(&good_path).is_ok());
 
     std::fs::remove_dir_all(&base).expect("clean corrupt temp dir");
+}
+
+// ------------------------------------------------- twelve-family shapes
+
+#[derive(Default, Clone, Copy)]
+struct ShapeSpec {
+    list_new_entry: bool,
+    list_new_in_loop: bool,
+    list_search_entry: bool,
+    list_push_in_loop: bool,
+    calls_entry: u32,
+    calls_in_loop: u32,
+    add_in_loop: bool,
+    range_cmps_in_loop: u32,
+    eq_in_loop: bool,
+    ret_in_loop: bool,
+    extra_branches_in_loop: u32,
+    second_back_edge: bool,
+    early_ret_branch: bool,
+}
+
+/// Builds a two-block loop (`entry -> body -/-> exit`) with the
+/// requested structural features sprinkled into entry/body.
+fn synthetic_func(name: &str, spec: ShapeSpec) -> IrFunc {
+    let mut func = IrFunc::new(name, IrType::Void, ShapeHash::new([5; 8]));
+    let entry = func.add_block();
+    let body = func.add_block();
+    let exit = func.add_block();
+    let ret_block = func.add_block();
+    let list = func.alloc_value();
+    let elem = func.alloc_value();
+    let a = func.alloc_value();
+    let b = func.alloc_value();
+    func.push_inst(entry, IrInst::new(Some(a), IrType::I32, IrOp::ConstI32(0)));
+    func.push_inst(entry, IrInst::new(Some(b), IrType::I32, IrOp::ConstI32(3)));
+    func.push_inst(
+        entry,
+        IrInst::new(Some(elem), IrType::I32, IrOp::ConstI32(1)),
+    );
+    if spec.list_new_entry {
+        func.push_inst(entry, IrInst::new(Some(list), IrType::Ref, IrOp::ListNew));
+    }
+    if spec.list_search_entry {
+        let found = func.alloc_value();
+        func.push_inst(
+            entry,
+            IrInst::new(Some(found), IrType::Bool, IrOp::ListContains { list, elem }),
+        );
+    }
+    for _ in 0..spec.calls_entry {
+        let r = func.alloc_value();
+        func.push_inst(
+            entry,
+            IrInst::new(
+                Some(r),
+                IrType::I32,
+                IrOp::CallHost {
+                    hook_id: 1,
+                    arg0: Some(elem),
+                    arg1: None,
+                },
+            ),
+        );
+    }
+    let cond = func.alloc_value();
+    func.push_inst(
+        entry,
+        IrInst::new(Some(cond), IrType::Bool, IrOp::ConstBool(true)),
+    );
+    if spec.list_new_in_loop {
+        let inner = func.alloc_value();
+        func.push_inst(body, IrInst::new(Some(inner), IrType::Ref, IrOp::ListNew));
+    }
+    if spec.list_push_in_loop {
+        func.push_inst(
+            body,
+            IrInst::new(None, IrType::Void, IrOp::ListPush { list, elem }),
+        );
+    }
+    if spec.add_in_loop {
+        let sum = func.alloc_value();
+        func.push_inst(body, IrInst::new(Some(sum), IrType::I32, IrOp::Add(a, b)));
+    }
+    for _ in 0..spec.range_cmps_in_loop {
+        let r = func.alloc_value();
+        func.push_inst(body, IrInst::new(Some(r), IrType::Bool, IrOp::Lt(a, b)));
+    }
+    if spec.eq_in_loop {
+        let r = func.alloc_value();
+        func.push_inst(body, IrInst::new(Some(r), IrType::Bool, IrOp::Eq(a, b)));
+    }
+    for _ in 0..spec.calls_in_loop {
+        let r = func.alloc_value();
+        func.push_inst(
+            body,
+            IrInst::new(
+                Some(r),
+                IrType::I32,
+                IrOp::CallHost {
+                    hook_id: 2,
+                    arg0: Some(elem),
+                    arg1: None,
+                },
+            ),
+        );
+    }
+    if spec.ret_in_loop {
+        func.push_inst(body, IrInst::new(None, IrType::Void, IrOp::Ret(a)));
+    }
+    for _ in 0..spec.extra_branches_in_loop {
+        let c = func.alloc_value();
+        func.push_inst(
+            body,
+            IrInst::new(Some(c), IrType::Bool, IrOp::ConstBool(true)),
+        );
+        func.push_inst(
+            body,
+            IrInst::new(
+                None,
+                IrType::Void,
+                IrOp::BranchIf {
+                    cond: c,
+                    then_block: exit,
+                    else_block: body,
+                },
+            ),
+        );
+    }
+    if spec.second_back_edge {
+        func.push_inst(body, IrInst::new(None, IrType::Void, IrOp::Jump(body)));
+    }
+    func.push_inst(
+        body,
+        IrInst::new(
+            None,
+            IrType::Void,
+            IrOp::BranchIf {
+                cond,
+                then_block: body,
+                else_block: exit,
+            },
+        ),
+    );
+    if spec.early_ret_branch {
+        func.push_inst(
+            entry,
+            IrInst::new(
+                None,
+                IrType::Void,
+                IrOp::BranchIf {
+                    cond,
+                    then_block: ret_block,
+                    else_block: body,
+                },
+            ),
+        );
+    } else {
+        func.push_inst(entry, IrInst::new(None, IrType::Void, IrOp::Jump(body)));
+    }
+    func.push_inst(exit, IrInst::new(None, IrType::Void, IrOp::RetVoid));
+    func.push_inst(ret_block, IrInst::new(None, IrType::Void, IrOp::Ret(a)));
+    func
+}
+
+#[test]
+fn all_twelve_families_classify_synthetic_shapes() {
+    let cases: [(&str, ShapeSpec, u32); 12] = [
+        (
+            "f1",
+            ShapeSpec {
+                list_new_entry: true,
+                list_search_entry: true,
+                list_push_in_loop: true,
+                ..Default::default()
+            },
+            FLAG_F1_CANDIDATE,
+        ),
+        (
+            "f2",
+            ShapeSpec {
+                list_push_in_loop: true,
+                calls_in_loop: 1,
+                ..Default::default()
+            },
+            FLAG_F2_GRAPH_WALK,
+        ),
+        (
+            "f3",
+            ShapeSpec {
+                calls_in_loop: 2,
+                ..Default::default()
+            },
+            FLAG_F3_LOOP_NOTIFY,
+        ),
+        (
+            "f4",
+            ShapeSpec {
+                range_cmps_in_loop: 1,
+                calls_in_loop: 1,
+                ..Default::default()
+            },
+            FLAG_F4_SLOT_SCAN,
+        ),
+        (
+            "f5",
+            ShapeSpec {
+                early_ret_branch: true,
+                calls_entry: 1,
+                ..Default::default()
+            },
+            FLAG_F5_POLL_LOOP,
+        ),
+        (
+            "f6",
+            ShapeSpec {
+                second_back_edge: true,
+                calls_in_loop: 1,
+                ..Default::default()
+            },
+            FLAG_F6_SECTION_SCAN,
+        ),
+        (
+            "f7",
+            ShapeSpec {
+                list_new_entry: true,
+                list_push_in_loop: true,
+                calls_in_loop: 2,
+                ..Default::default()
+            },
+            FLAG_F7_GRID_REINDEX,
+        ),
+        (
+            "f8",
+            ShapeSpec {
+                add_in_loop: true,
+                calls_in_loop: 1,
+                ..Default::default()
+            },
+            FLAG_F8_BELT_LOOP,
+        ),
+        (
+            "f9",
+            ShapeSpec {
+                range_cmps_in_loop: 2,
+                ..Default::default()
+            },
+            FLAG_F9_AABB_SCAN,
+        ),
+        (
+            "f10",
+            ShapeSpec {
+                extra_branches_in_loop: 2,
+                calls_in_loop: 1,
+                ..Default::default()
+            },
+            FLAG_F10_PATH_LOOP,
+        ),
+        (
+            "f11",
+            ShapeSpec {
+                eq_in_loop: true,
+                ret_in_loop: true,
+                ..Default::default()
+            },
+            FLAG_F11_RECIPE_SCAN,
+        ),
+        (
+            "f12",
+            ShapeSpec {
+                list_new_in_loop: true,
+                ..Default::default()
+            },
+            FLAG_F12_LOOP_ALLOC,
+        ),
+    ];
+    for (label, spec, expected) in cases {
+        let flags = compute_flags(&synthetic_func(label, spec));
+        assert_ne!(
+            flags & expected,
+            0,
+            "{label} shape sets its family bit: {flags:#x}"
+        );
+        assert_ne!(flags & FLAG_HAS_BACK_EDGE, 0, "{label} shape loops");
+    }
+
+    // Threshold negatives: one range comparison is not f9, and two
+    // in-loop branches are not f10.
+    let one_range = compute_flags(&synthetic_func(
+        "one-range",
+        ShapeSpec {
+            range_cmps_in_loop: 1,
+            ..Default::default()
+        },
+    ));
+    assert_eq!(one_range & FLAG_F9_AABB_SCAN, 0);
+    let two_branches = compute_flags(&synthetic_func(
+        "two-branches",
+        ShapeSpec {
+            extra_branches_in_loop: 1,
+            calls_in_loop: 1,
+            ..Default::default()
+        },
+    ));
+    assert_eq!(two_branches & FLAG_F10_PATH_LOOP, 0);
+
+    // A straight-line pure function sets only the pure bit.
+    let mut pure = IrFunc::new("pure", IrType::I32, ShapeHash::new([9; 8]));
+    let entry = pure.add_block();
+    let x = pure.alloc_value();
+    let y = pure.alloc_value();
+    let sum = pure.alloc_value();
+    pure.push_inst(entry, IrInst::new(Some(x), IrType::I32, IrOp::ConstI32(2)));
+    pure.push_inst(entry, IrInst::new(Some(y), IrType::I32, IrOp::ConstI32(3)));
+    pure.push_inst(entry, IrInst::new(Some(sum), IrType::I32, IrOp::Add(x, y)));
+    pure.push_inst(entry, IrInst::new(None, IrType::Void, IrOp::Ret(sum)));
+    assert_eq!(compute_flags(&pure), FLAG_PURE_LOCAL);
+}
+
+#[test]
+fn v2_roundtrip_and_census_match_manual_recount() {
+    let base = temp_case("v2-census");
+    let mods = base.join("mods");
+    std::fs::create_dir_all(&mods).expect("create mods dir");
+    write_file(
+        &mods.join("a.jar"),
+        &build_jar("Alpha.class", &build_class("Alpha", 7)),
+    );
+    write_file(
+        &mods.join("b.jar"),
+        &build_jar("Beta.class", &build_class("Beta", 42)),
+    );
+    let cache_path = base.join("pack.bin");
+
+    let (cache, _stats) = PackCache::build_or_update(&mods, None).expect("fresh build");
+    cache.save_binary(&cache_path).expect("save v2 cache");
+
+    // On-disk version is 2 (bytes 4..8, little-endian).
+    let bytes = std::fs::read(&cache_path).expect("read v2 cache");
+    assert_eq!(&bytes[0..4], b"MCIR");
+    assert_eq!(
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        2
+    );
+
+    let loaded = PackCache::load_binary(&cache_path).expect("load v2 cache");
+    let methods = loaded.cached_methods();
+    let census = loaded.census(10);
+    assert_eq!(census.total_jars, 2);
+    assert_eq!(census.total_methods, methods.len());
+    let count = |flag: u32| methods.iter().filter(|m| m.flags & flag != 0).count();
+    assert_eq!(census.pure_local_methods, count(FLAG_PURE_LOCAL));
+    assert_eq!(census.looped_methods, count(FLAG_HAS_BACK_EDGE));
+    assert_eq!(census.f1, count(FLAG_F1_CANDIDATE));
+    assert_eq!(census.f2, count(FLAG_F2_GRAPH_WALK));
+    assert_eq!(census.f3, count(FLAG_F3_LOOP_NOTIFY));
+    assert_eq!(census.f4, count(FLAG_F4_SLOT_SCAN));
+    assert_eq!(census.f5, count(FLAG_F5_POLL_LOOP));
+    assert_eq!(census.f6, count(FLAG_F6_SECTION_SCAN));
+    assert_eq!(census.f7, count(FLAG_F7_GRID_REINDEX));
+    assert_eq!(census.f8, count(FLAG_F8_BELT_LOOP));
+    assert_eq!(census.f9, count(FLAG_F9_AABB_SCAN));
+    assert_eq!(census.f10, count(FLAG_F10_PATH_LOOP));
+    assert_eq!(census.f11, count(FLAG_F11_RECIPE_SCAN));
+    assert_eq!(census.f12, count(FLAG_F12_LOOP_ALLOC));
+    assert_eq!(
+        census.any_opt_candidate,
+        methods
+            .iter()
+            .filter(|m| m.flags & FLAG_ANY_OPT_CANDIDATE != 0)
+            .count()
+    );
+    // Pure synthetic jars have no candidates, so the top list is empty
+    // and every family count above is an exact zero — still a real
+    // recount over round-tripped v2 records, not a stub.
+    assert_eq!(census.any_opt_candidate, 0);
+    assert!(census.top_jars.is_empty());
+    assert_eq!(census.pure_local_methods, methods.len());
+
+    std::fs::remove_dir_all(&base).expect("clean v2 census temp dir");
 }
