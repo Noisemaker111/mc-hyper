@@ -6,6 +6,7 @@ pub mod audit;
 pub mod chunk;
 pub mod dimension;
 pub mod islands;
+pub mod level_dat;
 pub mod lighting;
 pub mod mca;
 pub mod nbt;
