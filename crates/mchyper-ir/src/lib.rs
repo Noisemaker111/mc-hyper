@@ -3,6 +3,7 @@
 //! they were lifted from. This is the contract the AOT crate consumes;
 //! op semantics grow wave by wave, but the types are stable from day one.
 
+pub mod call_census;
 pub mod classfile;
 pub mod inline_pass;
 pub mod java_src;
