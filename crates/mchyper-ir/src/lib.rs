@@ -4,6 +4,7 @@
 //! op semantics grow wave by wave, but the types are stable from day one.
 
 pub mod classfile;
+pub mod inline_pass;
 pub mod java_src;
 pub mod lower;
 pub mod pack_cache;
@@ -229,6 +230,11 @@ impl IrFunc {
     /// Total instruction count across all blocks.
     pub fn inst_count(&self) -> usize {
         self.blocks.iter().map(|b| b.insts.len()).sum()
+    }
+
+    /// Verifies strict SSA/CFG invariants for this function.
+    pub fn verify(&self) -> Result<(), IrError> {
+        crate::lower::verify_func(self)
     }
 }
 
