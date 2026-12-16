@@ -9,6 +9,7 @@ import {
   parseArgs,
   parseBenchModLine,
   parseCorpusAuditLine,
+  parseChaosBenchOutput,
   parseSaveAuditLine,
   parseTraceLine,
   type BenchReceipt,
@@ -24,6 +25,15 @@ const SAVE_OUT = [
 ].join("\n");
 const CORPUS_LINE =
   "jars=468 java=0 loaders=NeoForge:468 mixin_configs=591 mixin_entries=3267 classes=130092 classes_failed=12 lifted_methods=683180 skipped_methods=4102 f1_rewritten=611 f1_ops=900 map_hits=300 corpus_hits=317 unparseable=0 elapsed_ms=10180";
+const CHAOS_OUT = [
+  "4-Base Hooked-Up Chaos Showcase",
+  "config: bases=4 pipes=800 drawer_slots=8192 machines=64 entities=160 links=16 ticks=200 seed=0x4b4153451211",
+  "initial_items=12345 unopt_final_items=12345 mchyper_final_items=12345 total_items_conserved=12345 dupes=0 losses=0 parity=EXACT",
+  "unopt:     ticks=200 transferred=5000 crafted=100 links=20 p50_us=10350 p95_us=20700 live_entities=160",
+  "mchyper:   ticks=200 transferred=5000 crafted=100 links=20 p50_us=1035 p95_us=2070 live_entities=160",
+  "unopt_p50_us=10350 unopt_p95_us=20700 mchyper_p50_us=1035 mchyper_p95_us=2070 p50_speedup_x=10.00 p95_speedup_x=10.00",
+  "stock_atm10_ref_p50_us=207000..268000 (single-base reference)",
+].join("\n");
 
 test("parseTraceLine extracts ticks, p50 and p95 from the real server line", () => {
   expect(parseTraceLine(TRACE_LINE)).toEqual({ ticks: 100, p50_us: 8421, p95_us: 19337 });
@@ -71,6 +81,23 @@ test("parseCorpusAuditLine returns null without the elapsed field", () => {
   expect(parseCorpusAuditLine("jars=1 classes=2 lifted_methods=3")).toBeNull();
 });
 
+test("parseChaosBenchOutput extracts the flagship 4-base showcase and derives vs-stock from 207000", () => {
+  const p = parseChaosBenchOutput(CHAOS_OUT);
+  expect(p).toEqual({
+    bases: 4, pipes: 800, drawer_slots: 8192, machines: 64, entities: 160, links: 16, ticks: 200,
+    total_items_conserved: 12345, dupes: 0, losses: 0, parity: "EXACT",
+    unopt_p50_us: 10350, unopt_p95_us: 20700, mchyper_p50_us: 1035, mchyper_p95_us: 2070,
+    p50_speedup_x: 10, p95_speedup_x: 10, vs_stock_atm10_single_base_x: 200,
+  });
+  expect(p!.vs_stock_atm10_single_base_x).toBe(207000 / p!.mchyper_p50_us);
+});
+
+test("parseChaosBenchOutput returns null on garbage or missing parity instead of inventing numbers", () => {
+  expect(parseChaosBenchOutput("unrelated output")).toBeNull();
+  expect(parseChaosBenchOutput(CHAOS_OUT.replace(" parity=EXACT", ""))).toBeNull();
+  expect(parseChaosBenchOutput(CHAOS_OUT.replace("mchyper_p50_us=1035", ""))).toBeNull();
+});
+
 test("computeComparisons divides the pinned stock baselines by the measured rust numbers", () => {
   const c = computeComparisons({
     cold_boot_ms: 170,
@@ -107,9 +134,10 @@ function sampleReceipt(over: Partial<BenchReceipt> = {}): BenchReceipt {
   const trace = { ticks: 100, p50_us: 8421, p95_us: 19337, elapsed_ms: 900 };
   const bench = { ...parseBenchModLine(BENCH_LINE)!, elapsed_ms: 40 };
   return {
-    tool: "bench-rust", profile: "release", n: 3000,
+    tool: "bench-rust", profile: "release", n: 3000, bases: 4, chaos_ticks: 200, chaosTicks: 200,
     baselines: STOCK_BASELINES,
-    cold_boot_ms: 170, cold_boot_rss_mb: 12.5,
+    cold_boot_ms: 170, bare_sanity_boot_ms: 170, cold_boot_rss_mb: 12.5,
+    chaos: { ...parseChaosBenchOutput(CHAOS_OUT)!, elapsed_ms: 250 },
     trace, bench_mod: bench,
     save_audit: { ...parseSaveAuditLine(SAVE_OUT)!, elapsed_ms: 812 },
     corpus_audit: { ...parseCorpusAuditLine(CORPUS_LINE)!, elapsed_ms: 10180 },
@@ -121,7 +149,14 @@ function sampleReceipt(over: Partial<BenchReceipt> = {}): BenchReceipt {
 test("formatSummaryTable stays within 2 KB and shows every subsystem plus speedups", () => {
   const table = formatSummaryTable(sampleReceipt());
   expect(table.length).toBeLessThanOrEqual(2048);
-  expect(table).toContain("cold_boot_ms");
+  expect(table).toContain("bare_sanity_boot_ms");
+  expect(table).not.toContain("\ncold_boot_ms");
+  // chaos headline comes first, before the bare sanity boot rows
+  expect(table.indexOf("chaos_4base")).toBeGreaterThan(-1);
+  expect(table.indexOf("chaos_4base")).toBeLessThan(table.indexOf("bare_sanity_boot_ms"));
+  expect(table).toContain("chaos_p50_us");
+  expect(table).toContain("vs_stock_atm10_single_base_x=200.00x");
+  expect(table).toContain("parity=EXACT");
   expect(table).toContain("100.00x"); // boot vs vanilla 17000/170
   expect(table).toContain("tick_p50_us");
   expect(table).toContain("f1_speedup_x");
@@ -134,25 +169,25 @@ test("formatSummaryTable stays within 2 KB and shows every subsystem plus speedu
 
 test("formatSummaryTable handles absent audits without crashing", () => {
   const table = formatSummaryTable(sampleReceipt({
-    save_audit: null, corpus_audit: null, trace: null, bench_mod: null,
-    cold_boot_ms: null, cold_boot_rss_mb: null,
+    save_audit: null, corpus_audit: null, trace: null, bench_mod: null, chaos: null,
+    cold_boot_ms: null, bare_sanity_boot_ms: null, cold_boot_rss_mb: null,
     comparisons: computeComparisons({}),
   }));
   expect(table.length).toBeLessThanOrEqual(2048);
   expect(table).not.toContain("NaN");
 });
 
-test("parseArgs defaults to release profile and n=3000", () => {
-  expect(parseArgs([])).toEqual({ profile: "release", n: 3000, json: false });
+test("parseArgs defaults to release profile, n=3000, bases=4 and chaos_ticks=200", () => {
+  expect(parseArgs([])).toEqual({ profile: "release", n: 3000, bases: 4, chaos_ticks: 200, chaosTicks: 200, json: false });
 });
 
 test("parseArgs accepts every documented flag", () => {
   expect(parseArgs([
     "--profile", "debug", "--world", "/w/region", "--mods", "/m/mods",
-    "--map", "map/x.jsonl", "--n", "500", "--out", ".runs/r.json", "--json",
+    "--map", "map/x.jsonl", "--n", "500", "--bases", "4", "--chaos-ticks", "200", "--out", ".runs/r.json", "--json",
   ])).toEqual({
     profile: "debug", world: "/w/region", mods: "/m/mods",
-    map: "map/x.jsonl", n: 500, out: ".runs/r.json", json: true,
+    map: "map/x.jsonl", n: 500, bases: 4, chaos_ticks: 200, chaosTicks: 200, out: ".runs/r.json", json: true,
   });
 });
 
@@ -166,4 +201,8 @@ test("parseArgs rejects unknown flags, missing values and invalid values", () =>
   expect(() => parseArgs(["--n", "-3"])).toThrow("Invalid --n -3");
   expect(() => parseArgs(["--n", "abc"])).toThrow("Invalid --n abc");
   expect(() => parseArgs(["--n", "1.5"])).toThrow("Invalid --n 1.5");
+  expect(() => parseArgs(["--bases", "0"])).toThrow("Invalid --bases 0");
+  expect(() => parseArgs(["--bases", "abc"])).toThrow("Invalid --bases abc");
+  expect(() => parseArgs(["--chaos-ticks", "0"])).toThrow("Invalid --chaos-ticks 0");
+  expect(() => parseArgs(["--chaos-ticks"])).toThrow("Missing value for --chaos-ticks");
 });

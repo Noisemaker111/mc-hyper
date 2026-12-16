@@ -9,7 +9,10 @@ import { dirname, join, resolve } from "node:path";
 import { ROOT, which } from "./lib/machine.ts";
 
 export const USAGE =
-  "Usage: bun tools/bench-rust.ts [--profile release|debug] [--world <dir>] [--mods <dir>] [--map <map.jsonl>] [--n <3000>] [--out <receipt.json>] [--json]";
+  "Usage: bun tools/bench-rust.ts [--profile release|debug] [--world <dir>] [--mods <dir>] [--map <map.jsonl>] [--n <3000>] [--bases <4>] [--chaos-ticks <200>] [--out <receipt.json>] [--json]";
+
+/** Stock ATM10 single-base p50 floor (us) the chaos headline is divided by. */
+export const STOCK_ATM10_SINGLE_BASE_P50_US = 207_000;
 
 export const STOCK_BASELINES = {
   vanilla_boot_ms: 17000,
@@ -26,9 +29,34 @@ export interface BenchOpts {
   mods?: string;
   map?: string;
   n: number;
+  bases: number;
+  chaos_ticks: number;
+  chaosTicks: number;
   out?: string;
   json: boolean;
 }
+
+export interface ChaosBenchParsed {
+  bases: number;
+  pipes: number;
+  drawer_slots: number;
+  machines: number;
+  entities: number;
+  links: number;
+  ticks: number;
+  total_items_conserved: number;
+  dupes: number;
+  losses: number;
+  parity: string;
+  unopt_p50_us: number;
+  unopt_p95_us: number;
+  mchyper_p50_us: number;
+  mchyper_p95_us: number;
+  p50_speedup_x: number;
+  p95_speedup_x: number;
+  vs_stock_atm10_single_base_x: number;
+}
+export type ChaosParsed = ChaosBenchParsed;
 
 export interface TraceParsed { ticks: number; p50_us: number; p95_us: number }
 export interface BenchModParsed {
@@ -49,9 +77,14 @@ export interface BenchReceipt {
   tool: string;
   profile: string;
   n: number;
+  bases: number;
+  chaos_ticks: number;
+  chaosTicks: number;
   baselines: typeof STOCK_BASELINES;
   cold_boot_ms: number | null;
+  bare_sanity_boot_ms: number | null;
   cold_boot_rss_mb: number | null;
+  chaos: (ChaosBenchParsed & { elapsed_ms: number }) | null;
   trace: (TraceParsed & { elapsed_ms: number }) | null;
   bench_mod: (BenchModParsed & { elapsed_ms: number }) | null;
   save_audit: (SaveAuditParsed & { elapsed_ms: number }) | null;
@@ -127,6 +160,43 @@ export function parseCorpusAuditLine(text: string): CorpusAuditParsed | null {
   return null;
 }
 
+/** Parse the `--bench-4base` showcase printed by mchyper-server (format_showcase in chaos_bench.rs). */
+export function parseChaosBenchOutput(text: string): ChaosBenchParsed | null {
+  const bases = intField(text, "bases");
+  const pipes = intField(text, "pipes");
+  const drawerSlots = intField(text, "drawer_slots");
+  const machines = intField(text, "machines");
+  const entities = intField(text, "entities");
+  const links = intField(text, "links");
+  const ticks = intField(text, "ticks");
+  const conserved = intField(text, "total_items_conserved");
+  const dupes = intField(text, "dupes");
+  const losses = intField(text, "losses");
+  const parityMatch = text.match(/\bparity=(\S+)/);
+  const unoptP50 = intField(text, "unopt_p50_us");
+  const unoptP95 = intField(text, "unopt_p95_us");
+  const mchyperP50 = intField(text, "mchyper_p50_us");
+  const mchyperP95 = intField(text, "mchyper_p95_us");
+  const p50Speedup = floatField(text, "p50_speedup_x");
+  const p95Speedup = floatField(text, "p95_speedup_x");
+  if (
+    bases === null || pipes === null || drawerSlots === null || machines === null ||
+    entities === null || links === null || ticks === null || conserved === null ||
+    dupes === null || losses === null || !parityMatch ||
+    unoptP50 === null || unoptP95 === null || mchyperP50 === null || mchyperP95 === null ||
+    p50Speedup === null || p95Speedup === null
+  ) return null;
+  const vsStock = floatField(text, "vs_stock_atm10_single_base_x");
+  return {
+    bases, pipes, drawer_slots: drawerSlots, machines, entities, links, ticks,
+    total_items_conserved: conserved, dupes, losses, parity: parityMatch[1],
+    unopt_p50_us: unoptP50, unopt_p95_us: unoptP95,
+    mchyper_p50_us: mchyperP50, mchyper_p95_us: mchyperP95,
+    p50_speedup_x: p50Speedup, p95_speedup_x: p95Speedup,
+    vs_stock_atm10_single_base_x: vsStock !== null ? round2(vsStock) : (mchyperP50 > 0 ? round2(STOCK_ATM10_SINGLE_BASE_P50_US / mchyperP50) : 0),
+  };
+}
+
 export function computeComparisons(input: {
   cold_boot_ms?: number | null;
   trace?: TraceParsed | null;
@@ -149,10 +219,20 @@ const fmtX = (v: number | null): string => (v === null ? "-" : v.toFixed(2) + "x
 
 export function formatSummaryTable(r: BenchReceipt): string {
   const lines: string[] = [];
-  lines.push("bench-rust profile=" + r.profile + " n=" + r.n + " (pure Rust, zero JVM)");
+  lines.push("bench-rust profile=" + r.profile + " n=" + r.n + " bases=" + (r.bases ?? "-") + " chaos_ticks=" + (r.chaos_ticks ?? "-") + " (pure Rust, zero JVM)");
+  // Headline first: the loaded 4-base chaos showcase, never the bare self-check boot.
+  if (r.chaos) {
+    const c = r.chaos;
+    lines.push("chaos_4base           bases=" + c.bases + " pipes=" + c.pipes + " drawer_slots=" + c.drawer_slots + " machines=" + c.machines + " entities=" + c.entities + " links=" + c.links + " ticks=" + c.ticks);
+    lines.push("chaos_parity          parity=" + c.parity + " conserved=" + c.total_items_conserved + " dupes=" + c.dupes + " losses=" + c.losses);
+    lines.push("chaos_p50_us          unopt=" + c.unopt_p50_us + " mchyper=" + c.mchyper_p50_us + " speedup_x=" + fmtX(round2(c.p50_speedup_x)) + " vs_stock_atm10_single_base_x=" + fmtX(round2(c.vs_stock_atm10_single_base_x)));
+    lines.push("chaos_p95_us          unopt=" + c.unopt_p95_us + " mchyper=" + c.mchyper_p95_us + " speedup_x=" + fmtX(round2(c.p95_speedup_x)));
+  } else {
+    lines.push("chaos_4base           -             -             -");
+  }
   lines.push("metric                rust        stock         speedup");
-  lines.push("cold_boot_ms          " + (r.cold_boot_ms ?? "-") + "        17000 vanilla   " + fmtX(r.comparisons.boot_speedup_vs_vanilla_x));
-  lines.push("cold_boot_ms          " + (r.cold_boot_ms ?? "-") + "        158000 atm10   " + fmtX(r.comparisons.boot_speedup_vs_atm10_x));
+  lines.push("bare_sanity_boot_ms   " + (r.bare_sanity_boot_ms ?? r.cold_boot_ms ?? "-") + "        17000 vanilla   " + fmtX(r.comparisons.boot_speedup_vs_vanilla_x));
+  lines.push("bare_sanity_boot_ms   " + (r.bare_sanity_boot_ms ?? r.cold_boot_ms ?? "-") + "        158000 atm10   " + fmtX(r.comparisons.boot_speedup_vs_atm10_x));
   lines.push("cold_boot_rss_mb      " + (r.cold_boot_rss_mb ?? "-") + "        1100 vanilla   -");
   lines.push("tick_p50_us           " + (r.trace ? r.trace.p50_us : "-") + "        76000 atm10-low " + fmtX(r.comparisons.tick_speedup_vs_atm10_x));
   lines.push("tick_p95_us           " + (r.trace ? r.trace.p95_us : "-") + "        -             -");
@@ -177,7 +257,7 @@ export function formatSummaryTable(r: BenchReceipt): string {
 
 /** Pure CLI parser. Throws on unknown flags, missing values, or invalid values. */
 export function parseArgs(argv: string[]): BenchOpts {
-  const opts: BenchOpts = { profile: "release", n: 3000, json: false };
+  const opts: BenchOpts = { profile: "release", n: 3000, bases: 4, chaos_ticks: 200, chaosTicks: 200, json: false };
   const needVal = (flag: string, v: string | undefined): string => {
     if (v === undefined || v.startsWith("--")) throw new Error("Missing value for " + flag);
     return v;
@@ -198,6 +278,17 @@ export function parseArgs(argv: string[]): BenchOpts {
       const parsed = Number(v);
       if (!Number.isInteger(parsed) || parsed <= 0) throw new Error("Invalid --n " + v + " (expected a positive integer)");
       opts.n = parsed;
+    } else if (a === "--bases") {
+      const v = needVal(a, argv[++i]);
+      const parsed = Number(v);
+      if (!Number.isInteger(parsed) || parsed <= 0) throw new Error("Invalid --bases " + v + " (expected a positive integer)");
+      opts.bases = parsed;
+    } else if (a === "--chaos-ticks") {
+      const v = needVal(a, argv[++i]);
+      const parsed = Number(v);
+      if (!Number.isInteger(parsed) || parsed <= 0) throw new Error("Invalid --chaos-ticks " + v + " (expected a positive integer)");
+      opts.chaos_ticks = parsed;
+      opts.chaosTicks = parsed;
     } else if (a === "-h" || a === "--help") {
       throw new Error("__HELP__");
     } else throw new Error("Unknown flag: " + a);
@@ -312,6 +403,17 @@ if (import.meta.main) {
     fail("bench-mod result mismatch: " + benchRun.stdout.trim().slice(0, 300));
   }
 
+  // 3b. Flagship N-base hooked-up chaos showcase (headline metric).
+  const chaosTicks = opts.chaos_ticks ?? opts.chaosTicks ?? 200;
+  const chaosRun = runTimed([serverBin, "--bench-4base", "--bases", String(opts.bases), "--ticks", String(chaosTicks)]);
+  const chaosParsed = parseChaosBenchOutput(chaosRun.stdout);
+  if (chaosRun.exitCode !== 0 || !chaosParsed) {
+    fail("chaos bench failed (exit " + chaosRun.exitCode + "): " + tail(chaosRun.stderr + chaosRun.stdout));
+  }
+  if (chaosParsed.bases !== opts.bases || chaosParsed.ticks !== chaosTicks || chaosParsed.parity !== "EXACT" || chaosParsed.dupes !== 0 || chaosParsed.losses !== 0) {
+    fail("chaos bench mismatch: " + chaosRun.stdout.trim().slice(0, 400));
+  }
+
   // 4. Real world save audit.
   let saveAudit: BenchReceipt["save_audit"] = null;
   if (worldDir) {
@@ -340,9 +442,14 @@ if (import.meta.main) {
     tool: "bench-rust",
     profile: opts.profile,
     n: opts.n,
+    bases: opts.bases,
+    chaos_ticks: chaosTicks,
+    chaosTicks: chaosTicks,
     baselines: STOCK_BASELINES,
     cold_boot_ms: coldBootMs,
+    bare_sanity_boot_ms: coldBootMs,
     cold_boot_rss_mb: coldRssMb,
+    chaos: { ...chaosParsed, elapsed_ms: chaosRun.elapsed_ms },
     trace: { ...traceParsed, elapsed_ms: traceRun.elapsed_ms },
     bench_mod: { ...benchParsed, elapsed_ms: benchRun.elapsed_ms },
     save_audit: saveAudit,
