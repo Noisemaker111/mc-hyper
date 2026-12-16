@@ -7,6 +7,7 @@ pub mod chunk;
 pub mod mca;
 pub mod nbt;
 pub mod palette;
+pub mod terrain;
 
 use mchyper_core::BlockPos;
 
