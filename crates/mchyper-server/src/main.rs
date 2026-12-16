@@ -78,6 +78,11 @@ fn usage_error(message: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
+/// Trims stray `\r` / whitespace from CLI path arguments (e.g. CRLF shell lines).
+fn clean_cli_path(raw: &str) -> PathBuf {
+    PathBuf::from(raw.trim())
+}
+
 fn run_serve(args: &[String]) -> ExitCode {
     let mut config = ServerConfig::default();
     let mut vanilla = false;
@@ -104,8 +109,8 @@ fn run_serve(args: &[String]) -> ExitCode {
                         config.bind_addr.clone_from(value);
                         bind_override = Some(value.clone());
                     }
-                    "--pack" => pack_dir = Some(PathBuf::from(value)),
-                    "--world" => config.world_dir = Some(PathBuf::from(value)),
+                    "--pack" => pack_dir = Some(clean_cli_path(value)),
+                    "--world" => config.world_dir = Some(clean_cli_path(value)),
                     "--motd" => config.motd.clone_from(value),
                     "--max-ticks" => match value.parse::<u64>() {
                         Ok(parsed) => max_ticks = Some(parsed),
@@ -125,8 +130,8 @@ fn run_serve(args: &[String]) -> ExitCode {
                             return usage_error(&format!("invalid --view-distance value: {error}"));
                         }
                     },
-                    "--mods" => config.mods_dir = Some(PathBuf::from(value)),
-                    "--map" => config.server_map = Some(PathBuf::from(value)),
+                    "--mods" => config.mods_dir = Some(clean_cli_path(value)),
+                    "--map" => config.server_map = Some(clean_cli_path(value)),
                     "--aot-limit" => match value.parse::<usize>() {
                         Ok(parsed) => aot_limit = parsed,
                         Err(error) => {
@@ -252,13 +257,13 @@ fn run_doctor(args: &[String]) -> ExitCode {
                     return usage_error(&format!("missing value for {flag}"));
                 };
                 index += 1;
-                map_path = Some(PathBuf::from(value));
+                map_path = Some(clean_cli_path(value));
             }
             value if !value.starts_with('-') => {
                 if dir.is_some() {
                     return usage_error(&format!("unexpected argument: {value}"));
                 }
-                dir = Some(PathBuf::from(value));
+                dir = Some(clean_cli_path(value));
             }
             _ => return usage_error(&format!("unknown flag: {flag}")),
         }
@@ -413,8 +418,8 @@ fn run_trace(args: &[String]) -> ExitCode {
                             return usage_error(&format!("invalid --trace-ticks value: {error}"));
                         }
                     },
-                    "--trace-out" => out = Some(PathBuf::from(value)),
-                    "--world" => world_dir = Some(PathBuf::from(value)),
+                    "--trace-out" => out = Some(clean_cli_path(value)),
+                    "--world" => world_dir = Some(clean_cli_path(value)),
                     _ => return usage_error(&format!("unknown flag: {flag}")),
                 }
             }
@@ -744,5 +749,43 @@ fn main() -> ExitCode {
             eprintln!("Unknown arguments: {}\n{USAGE}", args.join(" "));
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_cli_path_trims_crlf_and_whitespace() {
+        assert_eq!(
+            clean_cli_path("  /tmp/my-pack\r\n "),
+            PathBuf::from("/tmp/my-pack")
+        );
+        assert_eq!(
+            clean_cli_path("C:\\packs\\atm10\r"),
+            PathBuf::from("C:\\packs\\atm10")
+        );
+    }
+
+    #[test]
+    fn doctor_accepts_pack_and_map_paths_with_trailing_cr() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "mchyper-cli-trim-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("mods")).expect("create pack mods");
+        let map_file = root.join("map.jsonl");
+        std::fs::write(&map_file, "").expect("write empty map");
+
+        let dirty_pack = format!("{}\r\n ", root.display());
+        let dirty_map = format!(" {}\r", map_file.display());
+        let code = run_doctor(&[dirty_pack, "--map".to_string(), dirty_map]);
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        std::fs::remove_dir_all(&root).expect("remove temp doctor test dir");
     }
 }

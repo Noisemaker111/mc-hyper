@@ -34,6 +34,7 @@ use mchyper_jvmrt::opt_hooks::opt_host_hooks;
 use mchyper_mmt::access_widener::{PackAccessPlan, scan_pack_access_rules};
 use mchyper_mmt::coexist::{ALL_FAMILIES, CoexistenceAction, CoexistencePlan, analyze_coexistence};
 use mchyper_mmt::content_registry::{PackContentRegistry, load_or_extract_pack_content_registry};
+use mchyper_mmt::kubejs_recipes::apply_kubejs_scripts;
 use mchyper_mmt::loader::{ModLoader, detect_mod_descriptor};
 use mchyper_mmt::pack_config::{PackConfigInventory, inspect_pack_configs};
 use mchyper_mmt::pack_import::{ServerPackProfile, inspect_existing_server};
@@ -1208,6 +1209,10 @@ pub struct DropInVanillaSession {
     pub content_items: usize,
     /// Total recipes indexed in the loaded pack content registry.
     pub content_recipes: usize,
+    /// Number of recipes removed by KubeJS server scripts at boot.
+    pub kubejs_recipes_removed: usize,
+    /// Number of recipes added by KubeJS server scripts at boot.
+    pub kubejs_recipes_added: usize,
     /// Whether `--save-world` atomic CoW `.mca` persistence is enabled.
     pub save_world: bool,
     /// Whether live multiplayer visibility (`--multiplayer`) is enabled.
@@ -1336,6 +1341,16 @@ impl DropInVanillaSession {
         self.content_recipes
     }
 
+    /// Number of recipes removed by KubeJS server scripts at boot.
+    pub fn kubejs_recipes_removed(&self) -> usize {
+        self.kubejs_recipes_removed
+    }
+
+    /// Number of recipes added by KubeJS server scripts at boot.
+    pub fn kubejs_recipes_added(&self) -> usize {
+        self.kubejs_recipes_added
+    }
+
     /// Whether `--save-world` atomic CoW `.mca` persistence is enabled.
     pub fn save_world(&self) -> bool {
         self.save_world
@@ -1381,7 +1396,7 @@ impl DropInVanillaSession {
     #[must_use]
     pub fn banner(&self) -> String {
         format!(
-            "{}\nmchyper-server listening on {} (pure Rust, zero JVM, drop-in pack, vanilla session) loaded_plugins={} plugin_commands={} aot_cache={} aot_jars={} aot_methods={} aot_cache_hits={} aot_o_bytes={} aot_classes_suppressed={} aot_manifest_symbols={} content_cache_hit={} content_blocks={} content_items={} content_recipes={} save_world={} multiplayer={}",
+            "{}\nmchyper-server listening on {} (pure Rust, zero JVM, drop-in pack, vanilla session) loaded_plugins={} plugin_commands={} aot_cache={} aot_jars={} aot_methods={} aot_cache_hits={} aot_o_bytes={} aot_classes_suppressed={} aot_manifest_symbols={} content_cache_hit={} content_blocks={} content_items={} content_recipes={} kubejs_removed={} kubejs_added={} save_world={} multiplayer={}",
             format_coexistence_banner(&self.report),
             self.server.addr(),
             self.loaded_plugins,
@@ -1397,6 +1412,8 @@ impl DropInVanillaSession {
             self.content_blocks,
             self.content_items,
             self.content_recipes,
+            self.kubejs_recipes_removed,
+            self.kubejs_recipes_added,
             self.save_world,
             self.multiplayer_visibility,
         )
@@ -1530,18 +1547,37 @@ fn start_dropin_vanilla_inner(
     }
     let mc_runtime = McRuntime::new();
     let registry_cache_dir = cache_dir.join("content-registry");
-    let (content_registry, content_cache_hit, sync_registry) = if options.sync_content {
-        let (registry, hit) = match load_or_extract_pack_content_registry(dir, &registry_cache_dir) {
-            Ok(cached) => (Arc::new(cached.registry), cached.cache_hit),
-            Err(error) => {
-                eprintln!("pack content registry cache failed soft (continuing boot): {error}");
-                (Arc::new(PackContentRegistry::default()), false)
+    let (
+        content_registry,
+        content_cache_hit,
+        kubejs_recipes_removed,
+        kubejs_recipes_added,
+        sync_registry,
+    ) = if options.sync_content {
+        let (mut registry, hit) =
+            match load_or_extract_pack_content_registry(dir, &registry_cache_dir) {
+                Ok(cached) => (cached.registry, cached.cache_hit),
+                Err(error) => {
+                    eprintln!("pack content registry cache failed soft (continuing boot): {error}");
+                    (PackContentRegistry::default(), false)
+                }
+            };
+        let (removed, added) = if dir.join("kubejs").join("server_scripts").is_dir() {
+            match apply_kubejs_scripts(dir, &mut registry) {
+                Ok(kubejs_report) => (kubejs_report.recipes_removed, kubejs_report.recipes_added),
+                Err(error) => {
+                    eprintln!("kubejs recipe patcher failed soft (continuing boot): {error}");
+                    (0, 0)
+                }
             }
+        } else {
+            (0, 0)
         };
+        let registry = Arc::new(registry);
         let sync = Some(Arc::clone(&registry));
-        (registry, hit, sync)
+        (registry, hit, removed, added, sync)
     } else {
-        (Arc::new(PackContentRegistry::default()), false, None)
+        (Arc::new(PackContentRegistry::default()), false, 0, 0, None)
     };
     let content_blocks = content_registry.blocks.len();
     let content_items = content_registry.items.len();
@@ -1587,6 +1623,8 @@ fn start_dropin_vanilla_inner(
         content_blocks,
         content_items,
         content_recipes,
+        kubejs_recipes_removed,
+        kubejs_recipes_added,
         save_world: options.save_world,
         multiplayer_visibility,
         native_executor,
