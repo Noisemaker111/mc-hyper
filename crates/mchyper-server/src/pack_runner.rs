@@ -22,12 +22,11 @@ use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-use mchyper_aot::IrFunc;
-use mchyper_aot::object_aot::{AotDiskCache, AotObjectCompiler};
-use mchyper_mmt::bundle::{LoadedMethod, load_mod_from_bytes};
+use mchyper_aot::object_aot::{
+    AotDiskCache, PackAotRequest, compile_pack_jars_parallel,
+};
 use mchyper_mmt::coexist::{ALL_FAMILIES, CoexistenceAction, CoexistencePlan, analyze_coexistence};
 use mchyper_mmt::loader::{ModLoader, detect_mod_descriptor};
-use mchyper_mmt::map_jsonl::ServerMapCorpus;
 use mchyper_mmt::pack_import::{ServerPackProfile, inspect_existing_server};
 use mchyper_mmt::plugin_bridge::{PluginRegistry, parse_plugin_jar};
 
@@ -895,11 +894,6 @@ fn record_aot_cache_readiness(
 /// `--aot-limit <n>` (`0` = marker-only, no compilation).
 pub const DEFAULT_AOT_COMPILE_LIMIT: usize = 4;
 
-/// Per-jar cap on lifted methods compiled at boot, keeping the first
-/// boot fast on large packs; the on-disk cache makes reboots instant
-/// regardless.
-const MAX_AOT_METHODS_PER_JAR: usize = 512;
-
 /// Exact live AOT compilation outcome of one drop-in boot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AotCompileStats {
@@ -914,6 +908,8 @@ pub struct AotCompileStats {
     pub cache_hits: usize,
     /// Total emitted `.o` bytes across compiled jars.
     pub total_o_bytes: usize,
+    /// Classes skipped by the MC Hyper Trumps suppression filter.
+    pub classes_suppressed: usize,
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 (content addressing for the AOT disk
@@ -999,48 +995,30 @@ fn sha256_digest(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Whether a lifted method belongs to a class the coexistence plan
-/// suppressed (a superseded perf mixin): matches the fully-qualified
-/// class name (slash or dot form) or the qualified `class.method`.
-fn is_suppressed_method(
-    method: &LoadedMethod,
-    suppressed: &std::collections::BTreeSet<String>,
-) -> bool {
-    if suppressed.is_empty() {
-        return false;
-    }
-    let class_dotted = method.class_name.replace('/', ".");
-    if suppressed.contains(&class_dotted) || suppressed.contains(&method.class_name) {
-        return true;
-    }
-    let qualified = format!("{class_dotted}.{}", method.method_name);
-    suppressed.contains(&qualified)
-}
-
 /// Lifts up to `aot_compile_limit` real mod jars from
-/// `<pack_dir>/mods/` (read-only) to unified IR via the `mchyper-mmt`
-/// bundle loader and compiles each into a native `.o` in the
-/// *external* `cache_dir` through
-/// [`AotObjectCompiler::compile_or_load`] (content-addressed by
-/// artifact SHA-256 + suppression-set hash). Classes listed in
-/// `CoexistencePlan.suppressed_mixin_entries` are skipped. A warm
-/// disk cache makes a reboot of the same pack instant hits. Jars
-/// that yield no compilable methods fail soft (skipped, uncounted)
-/// so boot never dies on one bad jar; `limit == 0` is marker-only.
+/// `<pack_dir>/mods/` (read-only) to native `.o` files in the
+/// *external* `cache_dir` via
+/// [`mchyper_aot::object_aot::compile_pack_jars_parallel`], which
+/// compiles jars in parallel across CPU cores, content-addressed by
+/// artifact hash + Server Map hash + the MC Hyper Trumps suppression
+/// set (`CoexistencePlan.suppressed_mixin_entries`). Warm jars are
+/// served from disk with no recompilation, so a reboot is instant
+/// hits. `limit == 0` is marker-only; a pack-level AOT failure fails
+/// soft to zero stats so boot never dies on one bad jar.
 fn compile_pack_aot(
     pack_dir: &Path,
     report: &DropInReport,
     cache_dir: &Path,
     aot_compile_limit: usize,
 ) -> AotCompileStats {
-    let mut stats = AotCompileStats::default();
     if aot_compile_limit == 0 {
-        return stats;
+        return AotCompileStats::default();
     }
     let mut jar_paths = Vec::new();
     collect_files_with_suffix(&pack_dir.join("mods"), ".jar", &mut jar_paths);
+    jar_paths.truncate(aot_compile_limit);
     if jar_paths.is_empty() {
-        return stats;
+        return AotCompileStats::default();
     }
     let suppressed = &report.coexistence.suppressed_mixin_entries;
     let mut map_seed = String::from("mchyper-dropin-aot-v1\n");
@@ -1048,59 +1026,27 @@ fn compile_pack_aot(
         map_seed.push_str(entry);
         map_seed.push('\n');
     }
-    let map_sha256 = sha256_digest(map_seed.as_bytes());
-    let corpus = ServerMapCorpus::default();
-    let compiler = AotObjectCompiler::new();
-    for jar_path in jar_paths.iter().take(aot_compile_limit) {
-        let Ok(bytes) = std::fs::read(jar_path) else {
-            continue;
-        };
-        let file_name = jar_path
-            .file_name()
-            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-        let Ok(loaded) = load_mod_from_bytes(&file_name, &bytes, &corpus) else {
-            continue;
-        };
-        let kept: Vec<&LoadedMethod> = loaded
-            .methods
-            .iter()
-            .filter(|method| !is_suppressed_method(method, suppressed))
-            .take(MAX_AOT_METHODS_PER_JAR)
-            .collect();
-        if kept.is_empty() {
-            continue;
-        }
-        let names: Vec<String> = kept
-            .iter()
-            .map(|method| format!("{}.{}", method.class_name, method.method_name))
-            .collect();
-        let funcs: Vec<(&str, &IrFunc, usize)> = names
-            .iter()
-            .zip(kept.iter())
-            .map(|(name, method)| (name.as_str(), &method.ir, 0usize))
-            .collect();
-        let artifact_sha256 = sha256_digest(&bytes);
-        let module_name = jar_path.file_stem().map_or_else(
-            || "mod".to_string(),
-            |stem| stem.to_string_lossy().into_owned(),
-        );
-        let Ok((_object, summary)) = compiler.compile_or_load(
-            cache_dir,
-            &artifact_sha256,
-            &map_sha256,
-            &module_name,
-            &funcs,
-        ) else {
-            continue;
-        };
-        stats.jars_compiled += 1;
-        stats.methods_compiled += summary.functions_emitted;
-        stats.total_o_bytes += summary.object_bytes;
-        if summary.cache_hit {
-            stats.cache_hits += 1;
+    let map_hash = sha256_digest(map_seed.as_bytes());
+    let request = PackAotRequest {
+        jar_paths,
+        cache_dir: cache_dir.to_path_buf(),
+        map_hash,
+        suppressed_classes: suppressed.clone(),
+        threads: 0,
+    };
+    match compile_pack_jars_parallel(&request) {
+        Ok(summary) => AotCompileStats {
+            jars_compiled: summary.jars_compiled_cold + summary.jars_cache_hit,
+            methods_compiled: summary.methods_compiled,
+            cache_hits: summary.jars_cache_hit,
+            total_o_bytes: summary.total_object_bytes,
+            classes_suppressed: summary.classes_suppressed,
+        },
+        Err(error) => {
+            eprintln!("pack AOT failed soft (continuing boot): {error}");
+            AotCompileStats::default()
         }
     }
-    stats
 }
 
 /// Loads every parseable `plugins/*.jar` descriptor under `pack_dir`
@@ -1232,6 +1178,11 @@ impl DropInVanillaSession {
         self.aot_stats.total_o_bytes
     }
 
+    /// Classes skipped by the MC Hyper Trumps suppression filter.
+    pub fn aot_classes_suppressed(&self) -> usize {
+        self.aot_stats.classes_suppressed
+    }
+
     /// Jar compile limit in effect (`0` = marker-only).
     pub fn aot_compile_limit(&self) -> usize {
         self.aot_compile_limit
@@ -1252,7 +1203,7 @@ impl DropInVanillaSession {
     #[must_use]
     pub fn banner(&self) -> String {
         format!(
-            "{}\nmchyper-server listening on {} (pure Rust, zero JVM, drop-in pack, vanilla session) loaded_plugins={} plugin_commands={} aot_cache={} aot_jars={} aot_methods={} aot_cache_hits={} aot_o_bytes={}",
+            "{}\nmchyper-server listening on {} (pure Rust, zero JVM, drop-in pack, vanilla session) loaded_plugins={} plugin_commands={} aot_cache={} aot_jars={} aot_methods={} aot_cache_hits={} aot_o_bytes={} aot_classes_suppressed={}",
             format_coexistence_banner(&self.report),
             self.server.addr(),
             self.loaded_plugins,
@@ -1262,6 +1213,7 @@ impl DropInVanillaSession {
             self.aot_stats.methods_compiled,
             self.aot_stats.cache_hits,
             self.aot_stats.total_o_bytes,
+            self.aot_stats.classes_suppressed,
         )
     }
 
@@ -1345,6 +1297,7 @@ pub fn start_dropin_vanilla_server_with_options(
         read_only_pack: true,
         plugin_commands: plugin_commands.clone(),
         desktop_join: true,
+        spawn_pos: (0, 80, 0),
     };
     let server =
         VanillaSessionServer::start_with_config(config).map_err(|error| error.to_string())?;

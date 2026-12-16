@@ -133,6 +133,11 @@ fn desktop_client_full_join_and_plugin_command_dispatch() {
         11,
         "desktop path sends all 11 registries"
     );
+    assert_eq!(
+        server.spawn_pos(),
+        (0, 80, 0),
+        "default spawn_pos feeds the desktop join burst"
+    );
     let addr = server.addr();
     let chunk_count = server.chunk_packets().len();
     assert!(chunk_count > 0, "spawn chunks must stream");
@@ -214,7 +219,7 @@ fn desktop_client_full_join_and_plugin_command_dispatch() {
         i32::try_from(chunk_count).expect("chunk count fits i32")
     );
     let sync: SynchronizePlayerPosition = client.read_typed();
-    assert_eq!((sync.x, sync.y, sync.z), (0.0, 82.0, 0.0));
+    assert_eq!((sync.x, sync.y, sync.z), (0.5, 82.0, 0.5));
     assert_eq!(sync.teleport_id, 1);
     let keep_alive: PlayKeepAliveS2C = client.read_typed();
     assert_eq!(keep_alive.keep_alive_id, PLAY_KEEP_ALIVE_ID);
@@ -488,7 +493,7 @@ fn modded_client_configuration_channel_negotiation_reaches_play() {
         i32::try_from(chunk_count).expect("chunk count fits i32")
     );
     let sync: SynchronizePlayerPosition = client.read_typed();
-    assert_eq!((sync.x, sync.y, sync.z), (0.0, 82.0, 0.0));
+    assert_eq!((sync.x, sync.y, sync.z), (0.5, 82.0, 0.5));
     let keep_alive: PlayKeepAliveS2C = client.read_typed();
     assert_eq!(keep_alive.keep_alive_id, PLAY_KEEP_ALIVE_ID);
 
