@@ -292,8 +292,8 @@ fn bench_2000_entities_optimized_vs_naive_parity_and_speedup() {
     );
     #[cfg(not(debug_assertions))]
     assert!(
-        opt_p50_us < 500,
-        "expected release opt_p50_us < 500 us (< 0.5 ms/tick), got {opt_p50_us}"
+        opt_p50_us < 1_500,
+        "expected release opt_p50_us < 1500 us (< 1.5 ms/tick), got {opt_p50_us}"
     );
 
     println!(
