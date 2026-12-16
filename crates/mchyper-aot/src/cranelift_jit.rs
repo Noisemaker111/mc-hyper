@@ -48,9 +48,121 @@ pub const HOOK_WORLD_GET_BLOCK: u32 = 201;
 pub const HOOK_WORLD_SET_BLOCK: u32 = 202;
 /// Canonical hook id: current tick count.
 pub const HOOK_TICK_COUNT: u32 = 203;
+/// Extended stdlib hook id: `String.length()` (`arg0` -> byte len).
+pub const HOOK_STR_LEN: u32 = 501;
+/// Extended stdlib hook id: `String.equals()` (`arg0`, `arg1` -> 1/0).
+pub const HOOK_STR_EQUALS: u32 = 502;
+/// Extended stdlib hook id: `String.hashCode()` (`arg0` -> Java hash).
+pub const HOOK_STR_HASH: u32 = 503;
+/// Extended stdlib hook id: `String.concat()` (`arg0`, `arg1` -> handle).
+pub const HOOK_STR_CONCAT: u32 = 504;
+/// Extended stdlib hook id: `String.contains()` (`arg0`, `arg1` -> 1/0).
+pub const HOOK_STR_CONTAINS: u32 = 505;
+/// Extended stdlib hook id: `HashSet` creation (`-> handle`).
+pub const HOOK_HASHSET_NEW: u32 = 510;
+/// Extended stdlib hook id: `HashSet.add` (`arg0` set, `arg1` key).
+pub const HOOK_HASHSET_ADD: u32 = 511;
+/// Extended stdlib hook id: `HashSet.contains` (`arg0` set, `arg1` key).
+pub const HOOK_HASHSET_CONTAINS: u32 = 512;
+/// Extended stdlib hook id: `HashSet.remove` (`arg0` set, `arg1` key).
+pub const HOOK_HASHSET_REMOVE: u32 = 513;
+/// Extended stdlib hook id: `HashSet.size` (`arg0` set -> count).
+pub const HOOK_HASHSET_LEN: u32 = 514;
+/// Extended stdlib hook id: `HashSet.clear` (`arg0` set -> 0).
+pub const HOOK_HASHSET_CLEAR: u32 = 515;
+/// Extended capability hook id: world block read at a `BlockPos`
+/// handle (`arg0` -> state id; distinct from legacy `201`).
+pub const HOOK_CAP_WORLD_GET_BLOCK: u32 = 520;
+/// Extended capability hook id: world block write (`arg0` pos
+/// handle, `arg1` state id -> previous state id).
+pub const HOOK_CAP_WORLD_SET_BLOCK: u32 = 521;
+/// Extended capability hook id: attach an `IItemHandler`
+/// (`arg0` pos handle, `arg1` slot count -> handler handle).
+pub const HOOK_CAP_ATTACH_HANDLER: u32 = 525;
+/// Extended capability hook id: handler lookup at a `BlockPos`
+/// handle (`arg0` -> handler handle or 0).
+pub const HOOK_CAP_GET_HANDLER: u32 = 526;
+/// Extended capability hook id: handler slot count (`arg0`).
+pub const HOOK_CAP_GET_SLOTS: u32 = 527;
+/// Extended capability hook id: slot item id (`arg0` handler,
+/// `arg1` slot).
+pub const HOOK_CAP_GET_SLOT_ITEM: u32 = 528;
+/// Extended capability hook id: slot count (`arg0` handler,
+/// `arg1` slot).
+pub const HOOK_CAP_GET_SLOT_COUNT: u32 = 529;
+/// Extended capability hook id: `IItemHandler.insertItem` (pending
+/// words carry item/count/simulate; `arg0` handler, `arg1` slot).
+pub const HOOK_CAP_INSERT_ITEM: u32 = 530;
+/// Extended capability hook id: `IItemHandler.extractItem` (pending
+/// words carry amount/simulate; `arg0` handler, `arg1` slot).
+pub const HOOK_CAP_EXTRACT_ITEM: u32 = 531;
+/// Extended capability hook id: handler total items (`arg0`).
+pub const HOOK_CAP_TOTAL_ITEMS: u32 = 532;
 
 /// Uniform cross-OS C-ABI every registered host hook uses.
 pub type HostHookFn = extern "C" fn(ctx: *mut (), arg0: i32, arg1: i32) -> i32;
+
+/// Converts typed `(id, HostHookFn)` pairs to the raw pointer table
+/// [`CraneliftCompiler::with_host_hooks`] consumes.
+pub fn fn_hooks_to_ptr_hooks(hooks: &[(u32, HostHookFn)]) -> Vec<(u32, *const u8)> {
+    hooks
+        .iter()
+        .map(|(id, func)| (*id, *func as usize as *const u8))
+        .collect()
+}
+
+/// Converts a raw pointer hook table back to typed
+/// `(id, HostHookFn)` pairs for [`crate::interp::eval_ir_with_ctx`].
+/// Every registered hook shares the uniform C-ABI above, so the
+/// cast is sound for any table built by [`fn_hooks_to_ptr_hooks`]
+/// or a runtime registry using the same signature.
+pub fn ptr_hooks_to_fn_hooks(hooks: &[(u32, *const u8)]) -> Vec<(u32, HostHookFn)> {
+    hooks
+        .iter()
+        .map(|(id, ptr)| {
+            (
+                *id,
+                // SAFETY: same uniform C-ABI as above; the pointer
+                // came from a `HostHookFn` value in a hook table.
+                unsafe { std::mem::transmute::<*const u8, HostHookFn>(*ptr) },
+            )
+        })
+        .collect()
+}
+
+/// Merges hook tables in order, keeping the first registration of
+/// each hook id and dropping later duplicates (fail-closed callers
+/// still reject ids absent from the merged table).
+pub fn merge_host_hooks(groups: &[Vec<(u32, *const u8)>]) -> Vec<(u32, *const u8)> {
+    let mut merged: Vec<(u32, *const u8)> = Vec::new();
+    for group in groups {
+        for &(id, ptr) in group {
+            if !merged.iter().any(|(existing, _)| *existing == id) {
+                merged.push((id, ptr));
+            }
+        }
+    }
+    merged
+}
+
+/// Registers the Minecraft runtime thunks (`301..=334`), the Server
+/// Map opt hooks (`402..=411`), and the extended stdlib +
+/// capability thunks (`501..=515`, `520..=532`) into one clean hook
+/// table. Registration is table completeness only: each hook still
+/// resolves its own `ctx` type (the MC/extended hooks take a live
+/// `*mut McRuntime`; the opt hooks take their own host context), so
+/// compiled code must only invoke hooks whose context it was handed.
+pub fn register_mc_and_extended_hooks(
+    mc_hooks: Vec<(u32, *const u8)>,
+    opt_hooks: Vec<(u32, *const u8)>,
+    extended_hooks: Vec<(u32, HostHookFn)>,
+) -> Vec<(u32, *const u8)> {
+    merge_host_hooks(&[
+        mc_hooks,
+        opt_hooks,
+        fn_hooks_to_ptr_hooks(&extended_hooks),
+    ])
+}
 
 thread_local! {
     /// Hooks registered on this thread by the most recent
@@ -553,6 +665,24 @@ impl CraneliftCompiler {
         set_host_hooks(hooks);
         set_host_fallback(Some(fallback));
         Self
+    }
+
+    /// A compiler with the full MC runtime + Server Map opt +
+    /// extended stdlib/capability hook ranges (`301..=334`,
+    /// `402..=411`, `501..=532`) registered; see
+    /// [`register_mc_and_extended_hooks`]. Fail-closed as
+    /// [`Self::with_host_hooks`]: a required hook absent from the
+    /// merged table rejects compilation.
+    pub fn with_mc_and_extended_hooks(
+        mc_hooks: Vec<(u32, *const u8)>,
+        opt_hooks: Vec<(u32, *const u8)>,
+        extended_hooks: Vec<(u32, HostHookFn)>,
+    ) -> Self {
+        Self::with_host_hooks(register_mc_and_extended_hooks(
+            mc_hooks,
+            opt_hooks,
+            extended_hooks,
+        ))
     }
 
     /// Lowers `func` to Cranelift IR, compiles it to native host code,

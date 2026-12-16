@@ -149,6 +149,24 @@ fn as_bool(env: &HashMap<IrValue, IrRuntimeVal>, v: IrValue) -> Result<bool, Int
     }
 }
 
+/// Merges reference-interpreter hook tables in order, keeping the
+/// first registration of each hook id. Mirrors
+/// [`crate::cranelift_jit::merge_host_hooks`] for the native side,
+/// so the same runtime registries (`301..=334`, `402..=411`,
+/// `501..=532`) drive both engines bit-identically; an id absent
+/// from the merged table still fails closed at the `CallHost`.
+pub fn merge_interp_hooks(groups: &[Vec<(u32, HostHookFn)>]) -> Vec<(u32, HostHookFn)> {
+    let mut merged: Vec<(u32, HostHookFn)> = Vec::new();
+    for group in groups {
+        for &(id, func) in group {
+            if !merged.iter().any(|(existing, _)| *existing == id) {
+                merged.push((id, func));
+            }
+        }
+    }
+    merged
+}
+
 fn find_hook(hooks: &[(u32, HostHookFn)], hook_id: u32) -> Result<HostHookFn, InterpError> {
     hooks
         .iter()
