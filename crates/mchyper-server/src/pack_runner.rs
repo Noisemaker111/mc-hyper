@@ -26,14 +26,16 @@ use std::time::Instant;
 use mchyper_aot::cranelift_jit::register_mc_and_extended_hooks;
 use mchyper_aot::mod_executor::{NativeModExecutor, TickStepReport};
 use mchyper_aot::object_aot::{
-    AotDiskCache, PackAotRequest, compile_pack_jars_parallel,
+    AotDiskCache, AotSymbolManifest, PackAotRequest, compile_pack_with_manifest,
 };
 use mchyper_jvmrt::capability_thunks::register_all_extended_hooks;
 use mchyper_jvmrt::mc_thunks::{McRuntime, mc_thunk_hooks};
 use mchyper_jvmrt::opt_hooks::opt_host_hooks;
+use mchyper_mmt::access_widener::{PackAccessPlan, scan_pack_access_rules};
 use mchyper_mmt::coexist::{ALL_FAMILIES, CoexistenceAction, CoexistencePlan, analyze_coexistence};
 use mchyper_mmt::content_registry::{PackContentRegistry, load_or_extract_pack_content_registry};
 use mchyper_mmt::loader::{ModLoader, detect_mod_descriptor};
+use mchyper_mmt::pack_config::{PackConfigInventory, inspect_pack_configs};
 use mchyper_mmt::pack_import::{ServerPackProfile, inspect_existing_server};
 use mchyper_mmt::plugin_bridge::{PluginRegistry, parse_plugin_jar};
 
@@ -231,6 +233,10 @@ pub struct DropInReport {
     /// verdict, active/yielded fix families, mixin overlaps, plugin
     /// bridges, and coremod count derived from the profile.
     pub coexistence: CoexistencePlan,
+    /// Pack-wide merged AT/AW widening plan from `mchyper_mmt::access_widener`.
+    pub access_plan: PackAccessPlan,
+    /// Read-only config, KubeJS script, and datapack inventory from `mchyper_mmt::pack_config`.
+    pub config_inventory: PackConfigInventory,
     /// Wall-clock milliseconds the inspection took.
     pub elapsed_ms: u64,
 }
@@ -575,10 +581,29 @@ pub fn inspect_pack_dir(dir: &Path, map_path: Option<&Path>) -> Result<DropInRep
         None => 0,
     };
 
-    // Real structural profile + coexistence plan (strictly read-only;
-    // per-jar bodies beyond wanted descriptor/mixin entries are never
-    // retained). Zero mod/game names are inspected.
-    let profile = inspect_existing_server(dir).map_err(|error| error.to_string())?;
+    // Real structural profile + coexistence plan + AT/AW + config/KubeJS
+    // scans (strictly read-only; per-jar bodies beyond wanted
+    // descriptor/mixin/AT/AW entries are never retained). Zero mod/game
+    // names are inspected.
+    let (profile_res, access_res, config_res) = std::thread::scope(|scope| {
+        let server_task = scope.spawn(|| inspect_existing_server(dir));
+        let access_task = scope.spawn(|| scan_pack_access_rules(dir));
+        let config_task = scope.spawn(|| inspect_pack_configs(dir));
+        (
+            server_task
+                .join()
+                .map_err(|_| "pack inspection worker panicked".to_string()),
+            access_task
+                .join()
+                .map_err(|_| "access widener worker panicked".to_string()),
+            config_task
+                .join()
+                .map_err(|_| "pack config worker panicked".to_string()),
+        )
+    });
+    let profile = profile_res?.map_err(|error| error.to_string())?;
+    let access_plan = access_res?.map_err(|error| error.to_string())?;
+    let config_inventory = config_res?.map_err(|error| error.to_string())?;
     let coexistence = analyze_coexistence(&profile);
 
     Ok(DropInReport {
@@ -598,6 +623,8 @@ pub fn inspect_pack_dir(dir: &Path, map_path: Option<&Path>) -> Result<DropInRep
         server_map_rows,
         profile,
         coexistence,
+        access_plan,
+        config_inventory,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
 }
@@ -703,6 +730,7 @@ pub fn format_dropin_report(report: &DropInReport) -> String {
          world: {} exists={} dims=[{}]\n\
          mods: jars={} java={} plugins={} mixins={} loader=\"{}\"\n\
          config={} kubejs={} datapacks={}\n\
+         details: at_rules={} aw_files={} configs={} kubejs_scripts={} recipe_hooks={}\n\
          server_map_rows={} elapsed_ms={}\n\
          readiness: ready (read-only inspection; no files modified)",
         report.pack_dir.display(),
@@ -724,6 +752,11 @@ pub fn format_dropin_report(report: &DropInReport) -> String {
         report.has_config,
         report.has_kubejs,
         report.has_datapacks,
+        report.access_plan.merged_rules.len(),
+        report.access_plan.aw_files_found,
+        report.config_inventory.config_files,
+        report.config_inventory.total_kubejs_scripts(),
+        report.config_inventory.kubejs_recipe_hooks,
         report.server_map_rows,
         report.elapsed_ms,
     );
@@ -917,6 +950,8 @@ pub struct AotCompileStats {
     pub total_o_bytes: usize,
     /// Classes skipped by the MC Hyper Trumps suppression filter.
     pub classes_suppressed: usize,
+    /// Native symbols indexed in the O(1) `MCHAOT01` `AotSymbolManifest`.
+    pub manifest_symbols: usize,
 }
 
 /// Pure-Rust FIPS 180-4 SHA-256 (content addressing for the AOT disk
@@ -1003,29 +1038,30 @@ fn sha256_digest(data: &[u8]) -> [u8; 32] {
 }
 
 /// Lifts up to `aot_compile_limit` real mod jars from
-/// `<pack_dir>/mods/` (read-only) to native `.o` files in the
-/// *external* `cache_dir` via
-/// [`mchyper_aot::object_aot::compile_pack_jars_parallel`], which
+/// `<pack_dir>/mods/` (read-only) to native `.o` files and the O(1)
+/// `MCHAOT01` [`AotSymbolManifest`] in the *external* `cache_dir` via
+/// [`mchyper_aot::object_aot::compile_pack_with_manifest`], which
 /// compiles jars in parallel across CPU cores, content-addressed by
 /// artifact hash + Server Map hash + the MC Hyper Trumps suppression
-/// set (`CoexistencePlan.suppressed_mixin_entries`). Warm jars are
-/// served from disk with no recompilation, so a reboot is instant
-/// hits. `limit == 0` is marker-only; a pack-level AOT failure fails
-/// soft to zero stats so boot never dies on one bad jar.
+/// set (`CoexistencePlan.suppressed_mixin_entries`). Warm jars and the
+/// `manifest.mchaot` index are served from disk with no
+/// recompilation, so a reboot is instant hits. `limit == 0` is
+/// marker-only; a pack-level AOT failure fails soft to zero stats so
+/// boot never dies on one bad jar.
 fn compile_pack_aot(
     pack_dir: &Path,
     report: &DropInReport,
     cache_dir: &Path,
     aot_compile_limit: usize,
-) -> AotCompileStats {
+) -> (AotCompileStats, AotSymbolManifest) {
     if aot_compile_limit == 0 {
-        return AotCompileStats::default();
+        return (AotCompileStats::default(), AotSymbolManifest::new());
     }
     let mut jar_paths = Vec::new();
     collect_files_with_suffix(&pack_dir.join("mods"), ".jar", &mut jar_paths);
     jar_paths.truncate(aot_compile_limit);
     if jar_paths.is_empty() {
-        return AotCompileStats::default();
+        return (AotCompileStats::default(), AotSymbolManifest::new());
     }
     let suppressed = &report.coexistence.suppressed_mixin_entries;
     let mut map_seed = String::from("mchyper-dropin-aot-v1\n");
@@ -1041,17 +1077,21 @@ fn compile_pack_aot(
         suppressed_classes: suppressed.clone(),
         threads: 0,
     };
-    match compile_pack_jars_parallel(&request) {
-        Ok(summary) => AotCompileStats {
-            jars_compiled: summary.jars_compiled_cold + summary.jars_cache_hit,
-            methods_compiled: summary.methods_compiled,
-            cache_hits: summary.jars_cache_hit,
-            total_o_bytes: summary.total_object_bytes,
-            classes_suppressed: summary.classes_suppressed,
-        },
+    match compile_pack_with_manifest(&request) {
+        Ok((summary, manifest)) => {
+            let stats = AotCompileStats {
+                jars_compiled: summary.jars_compiled_cold + summary.jars_cache_hit,
+                methods_compiled: summary.methods_compiled,
+                cache_hits: summary.jars_cache_hit,
+                total_o_bytes: summary.total_object_bytes,
+                classes_suppressed: summary.classes_suppressed,
+                manifest_symbols: manifest.len(),
+            };
+            (stats, manifest)
+        }
         Err(error) => {
             eprintln!("pack AOT failed soft (continuing boot): {error}");
-            AotCompileStats::default()
+            (AotCompileStats::default(), AotSymbolManifest::new())
         }
     }
 }
@@ -1154,6 +1194,7 @@ pub struct DropInVanillaSession {
     aot_cache_dir: PathBuf,
     aot_cache_marker: PathBuf,
     aot_stats: AotCompileStats,
+    aot_manifest: AotSymbolManifest,
     aot_compile_limit: usize,
     world_override: Option<PathBuf>,
     loaded_plugins: usize,
@@ -1169,6 +1210,8 @@ pub struct DropInVanillaSession {
     pub content_recipes: usize,
     /// Whether `--save-world` atomic CoW `.mca` persistence is enabled.
     pub save_world: bool,
+    /// Whether live multiplayer visibility (`--multiplayer`) is enabled.
+    pub multiplayer_visibility: bool,
     native_executor: NativeModExecutor,
     mc_runtime: McRuntime,
 }
@@ -1242,6 +1285,16 @@ impl DropInVanillaSession {
         self.aot_stats.classes_suppressed
     }
 
+    /// Number of native symbols indexed in the O(1) `MCHAOT01` manifest.
+    pub fn aot_manifest_symbols(&self) -> usize {
+        self.aot_manifest.len()
+    }
+
+    /// O(1) `MCHAOT01` [`AotSymbolManifest`] produced or reused at boot.
+    pub fn aot_manifest(&self) -> &AotSymbolManifest {
+        &self.aot_manifest
+    }
+
     /// Jar compile limit in effect (`0` = marker-only).
     pub fn aot_compile_limit(&self) -> usize {
         self.aot_compile_limit
@@ -1288,6 +1341,11 @@ impl DropInVanillaSession {
         self.save_world
     }
 
+    /// Whether live multiplayer visibility (`--multiplayer`) is enabled.
+    pub fn multiplayer_visibility(&self) -> bool {
+        self.multiplayer_visibility
+    }
+
     /// Live Cranelift-backed native mod executor bound to this pack's
     /// MC Hyper Trumps suppression list and full host hook table.
     pub fn native_executor(&self) -> &NativeModExecutor {
@@ -1323,7 +1381,7 @@ impl DropInVanillaSession {
     #[must_use]
     pub fn banner(&self) -> String {
         format!(
-            "{}\nmchyper-server listening on {} (pure Rust, zero JVM, drop-in pack, vanilla session) loaded_plugins={} plugin_commands={} aot_cache={} aot_jars={} aot_methods={} aot_cache_hits={} aot_o_bytes={} aot_classes_suppressed={} content_cache_hit={} content_blocks={} content_items={} content_recipes={} save_world={}",
+            "{}\nmchyper-server listening on {} (pure Rust, zero JVM, drop-in pack, vanilla session) loaded_plugins={} plugin_commands={} aot_cache={} aot_jars={} aot_methods={} aot_cache_hits={} aot_o_bytes={} aot_classes_suppressed={} aot_manifest_symbols={} content_cache_hit={} content_blocks={} content_items={} content_recipes={} save_world={} multiplayer={}",
             format_coexistence_banner(&self.report),
             self.server.addr(),
             self.loaded_plugins,
@@ -1334,11 +1392,13 @@ impl DropInVanillaSession {
             self.aot_stats.cache_hits,
             self.aot_stats.total_o_bytes,
             self.aot_stats.classes_suppressed,
+            self.aot_manifest.len(),
             self.content_cache_hit,
             self.content_blocks,
             self.content_items,
             self.content_recipes,
             self.save_world,
+            self.multiplayer_visibility,
         )
     }
 
@@ -1440,10 +1500,11 @@ fn start_dropin_vanilla_inner(
     let properties = report.properties.clone();
     let marker = record_aot_cache_readiness(dir, &report, &cache_dir)?;
     // Live native AOT: lift + compile up to `aot_compile_limit` real
-    // mod jars from mods/ into ELF/COFF .o files in the external
-    // cache (suppressed perf-mixin classes skipped). A warm cache
-    // makes a reboot of the same pack ~0 ms hits.
-    let aot_stats = compile_pack_aot(dir, &report, &cache_dir, options.aot_compile_limit);
+    // mod jars from mods/ into ELF/COFF .o files + `manifest.mchaot`
+    // in the external cache (suppressed perf-mixin classes skipped). A
+    // warm cache makes a reboot of the same pack ~0 ms hits.
+    let (aot_stats, aot_manifest) =
+        compile_pack_aot(dir, &report, &cache_dir, options.aot_compile_limit);
     // Live native mod executor + pure-Rust McRuntime: loads up to
     // `aot_compile_limit` mod jars safely, enforcing MC Hyper Trumps
     // suppression before Cranelift compilation.
@@ -1516,6 +1577,7 @@ fn start_dropin_vanilla_inner(
         aot_cache_dir: cache_dir,
         aot_cache_marker: marker,
         aot_stats,
+        aot_manifest,
         aot_compile_limit: options.aot_compile_limit,
         world_override: options.world_override,
         loaded_plugins,
@@ -1526,6 +1588,7 @@ fn start_dropin_vanilla_inner(
         content_items,
         content_recipes,
         save_world: options.save_world,
+        multiplayer_visibility,
         native_executor,
         mc_runtime,
     })
