@@ -71,6 +71,34 @@ pub const HOOK_ITEM_HANDLER_GET_STACK_IN_SLOT: u32 = 528;
 pub const HOOK_ITEM_HANDLER_INSERT_ITEM: u32 = 530;
 /// Canonical hook id for `IItemHandler.extractItem(slot, ...)`.
 pub const HOOK_ITEM_HANDLER_EXTRACT_ITEM: u32 = 531;
+/// Canonical hook id for `getEnergyHandler` / `getEnergyCapability`.
+pub const HOOK_ENERGY_GET_HANDLER: u32 = 541;
+/// Canonical hook id for `IEnergyStorage.getEnergyStored()`.
+pub const HOOK_ENERGY_GET_STORED: u32 = 542;
+/// Canonical hook id for `IEnergyStorage.getMaxEnergyStored()`.
+pub const HOOK_ENERGY_GET_CAPACITY: u32 = 543;
+/// Canonical hook id for `IEnergyStorage.receiveEnergy(amount, simulate)`.
+pub const HOOK_ENERGY_RECEIVE: u32 = 544;
+/// Canonical hook id for `IEnergyStorage.extractEnergy(amount, simulate)`.
+pub const HOOK_ENERGY_EXTRACT: u32 = 545;
+/// Canonical hook id for `getFluidHandler` / `getFluidCapability`.
+pub const HOOK_FLUID_GET_HANDLER: u32 = 551;
+/// Canonical hook id for `IFluidHandler.getFluidId()`.
+pub const HOOK_FLUID_GET_ID: u32 = 552;
+/// Canonical hook id for `IFluidHandler.getFluidAmount()`.
+pub const HOOK_FLUID_GET_AMOUNT: u32 = 553;
+/// Canonical hook id for `IFluidHandler.fill(...)` / `fillFluid(...)`.
+pub const HOOK_FLUID_FILL: u32 = 554;
+/// Canonical hook id for `IFluidHandler.drain(...)` / `drainFluid(...)`.
+pub const HOOK_FLUID_DRAIN: u32 = 555;
+/// Canonical hook id for `getBestNeighborSignal` / `getSignal` / `getRedstoneSignal`.
+pub const HOOK_REDSTONE_GET: u32 = 560;
+/// Canonical hook id for `setRedstoneSignal`.
+pub const HOOK_REDSTONE_SET: u32 = 561;
+/// Canonical hook id for `setChanged` / `markDirty`.
+pub const HOOK_BE_MARK_DIRTY: u32 = 562;
+/// Canonical hook id for `getDirtyVersion` / `getStateVersion`.
+pub const HOOK_BE_GET_VERSION: u32 = 563;
 
 use crate::lower::{compute_ir_shape_hash, hook_id, verify_func};
 use crate::{IrFunc, IrInst, IrOp, IrType, IrValue};
@@ -1467,6 +1495,28 @@ fn simple_type_name(ty: &str) -> &str {
     base.trim_end_matches("[]").trim_end_matches("...")
 }
 
+fn canonical_energy_fluid_redstone_hook(method: &str) -> Option<(u32, IrType)> {
+    Some(match method {
+        "getEnergyHandler" | "getEnergyCapability" => (HOOK_ENERGY_GET_HANDLER, IrType::Ref),
+        "getEnergyStored" => (HOOK_ENERGY_GET_STORED, IrType::I32),
+        "getMaxEnergyStored" => (HOOK_ENERGY_GET_CAPACITY, IrType::I32),
+        "receiveEnergy" => (HOOK_ENERGY_RECEIVE, IrType::I32),
+        "extractEnergy" => (HOOK_ENERGY_EXTRACT, IrType::I32),
+        "getFluidHandler" | "getFluidCapability" => (HOOK_FLUID_GET_HANDLER, IrType::Ref),
+        "getFluidId" => (HOOK_FLUID_GET_ID, IrType::I32),
+        "getFluidAmount" => (HOOK_FLUID_GET_AMOUNT, IrType::I32),
+        "fill" | "fillFluid" => (HOOK_FLUID_FILL, IrType::I32),
+        "drain" | "drainFluid" => (HOOK_FLUID_DRAIN, IrType::Ref),
+        "getBestNeighborSignal" | "getSignal" | "getRedstoneSignal" => {
+            (HOOK_REDSTONE_GET, IrType::I32)
+        }
+        "setRedstoneSignal" => (HOOK_REDSTONE_SET, IrType::I32),
+        "setChanged" | "markDirty" => (HOOK_BE_MARK_DIRTY, IrType::I32),
+        "getDirtyVersion" | "getStateVersion" => (HOOK_BE_GET_VERSION, IrType::I32),
+        _ => return None,
+    })
+}
+
 fn type_to_ir(ty: &str) -> IrType {
     match simple_type_name(ty) {
         "void" => IrType::Void,
@@ -1750,6 +1800,42 @@ impl Builder {
                     method.as_str(),
                     "getCapability" | "getItemHandler" | "getSlots" | "getStackInSlot" | "insertItem" | "extractItem"
                 );
+                let is_non_capability_stdlib = matches!(
+                    recv_simple,
+                    Some(
+                        "String"
+                            | "List"
+                            | "ArrayList"
+                            | "LinkedList"
+                            | "ArrayDeque"
+                            | "Set"
+                            | "HashSet"
+                            | "Map"
+                            | "HashMap"
+                            | "Arrays"
+                            | "Collections"
+                    )
+                );
+                if !receiver_is_type
+                    && !is_non_capability_stdlib
+                    && let Some((hook_id, ret_ty)) = canonical_energy_fluid_redstone_hook(method.as_str())
+                {
+                    let call_recv = recv_value.or_else(|| self.env.get("this").copied());
+                    let call_arg0 = call_recv.or_else(|| arg_values.first().copied());
+                    let call_arg1 = if call_recv.is_some() {
+                        arg_values.first().copied()
+                    } else {
+                        arg_values.get(1).copied()
+                    };
+                    return self.emit_value(
+                        IrOp::CallHost {
+                            hook_id,
+                            arg0: call_arg0,
+                            arg1: call_arg1,
+                        },
+                        ret_ty,
+                    );
+                }
                 match (method.as_str(), recv_value) {
                     ("put", Some(recv)) if is_map => self.emit_value(
                         IrOp::CallHost {

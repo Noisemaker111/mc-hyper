@@ -767,9 +767,10 @@ struct Lifter<'a> {
 }
 
 /// Canonical `String`/`HashSet` hook ids (501..=515, matching
-/// `mchyper-jvmrt` stdlib thunks) and world/capability hook ids
-/// (520..=531), returned for structurally recognized calls so both
-/// frontends emit the exact same `CallHost` ids. `Set`-interface
+/// `mchyper-jvmrt` stdlib thunks), world/capability hook ids
+/// (520..=531), and FE/RF energy, fluid, redstone, and dirty-wake
+/// hook ids (541..=563), returned for structurally recognized calls
+/// so both frontends emit the exact same `CallHost` ids. `Set`-interface
 /// `add`/`contains`/`size` intentionally keep the historical list
 /// lowering (existing fixtures/`dual_frontend` depend on it); only
 /// `remove`/`clear` on `Set` map here, plus the exact `HashSet` owner.
@@ -798,7 +799,10 @@ fn canonical_hook_id(owner: &str, name: &str) -> Option<u32> {
         }),
         _ => {}
     }
-    // World/capability methods: distinctive names across eras/loaders.
+    if owner.starts_with("java/lang/") || owner.starts_with("java/util/") || is_collection_owner(owner) {
+        return None;
+    }
+    // World/capability/energy/fluid/redstone methods: distinctive names across eras/loaders.
     Some(match name {
         "getBlockState" => 520,
         "setBlock" | "setBlockState" => 521,
@@ -807,6 +811,20 @@ fn canonical_hook_id(owner: &str, name: &str) -> Option<u32> {
         "getStackInSlot" => 528,
         "insertItem" => 530,
         "extractItem" => 531,
+        "getEnergyHandler" | "getEnergyCapability" => 541,
+        "getEnergyStored" => 542,
+        "getMaxEnergyStored" => 543,
+        "receiveEnergy" => 544,
+        "extractEnergy" => 545,
+        "getFluidHandler" | "getFluidCapability" => 551,
+        "getFluidId" => 552,
+        "getFluidAmount" => 553,
+        "fill" | "fillFluid" => 554,
+        "drain" | "drainFluid" => 555,
+        "getBestNeighborSignal" | "getSignal" | "getRedstoneSignal" => 560,
+        "setRedstoneSignal" => 561,
+        "setChanged" | "markDirty" => 562,
+        "getDirtyVersion" | "getStateVersion" => 563,
         _ => return None,
     })
 }
