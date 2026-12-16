@@ -20,8 +20,9 @@
 //! `PlayerActionC2S` block break (state 0), `UseItemOnC2S` block
 //! place (state 1), each answered with `AcknowledgeBlockChangeS2C`
 //! and `BlockUpdate`, and `ChatCommandC2S` answered with a
-//! `SystemChatMessageS2C` (built-in `/tps`, `/mc-hyper`, `/plugins`
-//! plus any `plugin_commands` from loaded plugins). The historical
+//! `SystemChatMessageS2C` (built-in `/tps`, `/profiler`, `/spark`,
+//! `/mc-hyper`, `/plugins` plus any `plugin_commands` from loaded
+//! plugins). The historical
 //! `start()` / `start_with_world()` entry points keep the legacy
 //! 5-registry burst (`desktop_join = false`) for embedded clients;
 //! the configurable and drop-in paths use the complete sequence an
@@ -33,9 +34,10 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use mchyper_core::BlockPos;
+use mchyper_core::telemetry::{TelemetrySnapshot, TickSample, TickTelemetry};
+use mchyper_core::{BlockPos, ChunkPos};
 use mchyper_mmt::content_registry::{PackContentRegistry, RecipeIndex};
 use mchyper_proto::codec::{
     BlockPos as WireBlockPos, DEFAULT_MAX_PACKET_BYTES, RawFrame, encode_compressed_frame,
@@ -138,7 +140,6 @@ struct PeerEntry {
     player_save: Option<PlayerSave>,
 }
 
-#[derive(Default)]
 struct VanillaState {
     blocks: HashMap<WireBlockPos, i32>,
     next_entity_id: i32,
@@ -171,6 +172,51 @@ struct VanillaState {
     entity_interactions: u64,
     creative_slot_updates: u64,
     peers: HashMap<i32, PeerEntry>,
+    telemetry: TickTelemetry,
+    next_telemetry_tick: u64,
+}
+
+impl VanillaState {
+    fn record_internal_tick(
+        &mut self,
+        world_islands_us: u64,
+        native_mods_us: u64,
+        network_us: u64,
+        lighting_us: u64,
+        save_flush_us: u64,
+    ) {
+        let tick = self.next_telemetry_tick;
+        self.next_telemetry_tick = self.next_telemetry_tick.saturating_add(1);
+        let total_us = world_islands_us
+            .saturating_add(native_mods_us)
+            .saturating_add(network_us)
+            .saturating_add(lighting_us)
+            .saturating_add(save_flush_us)
+            .max(1);
+        self.telemetry.record_tick(TickSample {
+            tick,
+            total_us,
+            world_islands_us,
+            native_mods_us,
+            network_us,
+            lighting_us,
+            save_flush_us,
+        });
+    }
+
+    fn record_chunk_activity(&mut self, chunk: ChunkPos, cost_us: u64) {
+        let entities = u32::try_from(self.peers.len()).unwrap_or(u32::MAX);
+        let block_entities = u32::try_from(
+            self.block_entities
+                .records
+                .keys()
+                .filter(|key| BlockPos::new(key.0, key.1, key.2).chunk() == chunk)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        self.telemetry
+            .record_chunk_cost(chunk, cost_us.max(1), entities, block_entities);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,8 +257,8 @@ pub struct VanillaSessionConfig {
     /// the value is the response text sent back in a
     /// `SystemChatMessageS2C` (drop-in loading stores a
     /// `"<plugin>: <description>"` response routed from the owning
-    /// plugin). Built-in `/tps`, `/mc-hyper`, and `/plugins` are
-    /// always answered and take precedence over this map.
+    /// plugin). Built-in `/tps`, `/profiler`, `/spark`, `/mc-hyper`, and
+    /// `/plugins` are always answered and take precedence over this map.
     pub plugin_commands: BTreeMap<String, String>,
     /// When `true` (the default for [`VanillaSessionServer::start_with_config`]
     /// and the drop-in path), Configuration sends all 11
@@ -573,6 +619,7 @@ impl VanillaSessionServer {
         own_world: bool,
         chunk_packets: Vec<ChunkDataPacket>,
     ) -> Result<Self, io::Error> {
+        let boot_start = Instant::now();
         let listener = TcpListener::bind(bind)?;
         let addr = listener.local_addr()?;
         let region_dir = resolve_region_dir(&world_dir);
@@ -590,6 +637,19 @@ impl VanillaSessionServer {
         } else {
             BlockEntityStore::new()
         };
+        let boot_us = u64::try_from(boot_start.elapsed().as_micros())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let mut telemetry = TickTelemetry::new(100);
+        telemetry.record_tick(TickSample {
+            tick: 0,
+            total_us: boot_us,
+            world_islands_us: boot_us,
+            native_mods_us: 0,
+            network_us: 0,
+            lighting_us: 0,
+            save_flush_us: 0,
+        });
         let flush_lock = Arc::new(Mutex::new(()));
         let state = Arc::new(Mutex::new(VanillaState {
             blocks: HashMap::new(),
@@ -621,6 +681,8 @@ impl VanillaSessionServer {
             entity_interactions: 0,
             creative_slot_updates: 0,
             peers: HashMap::new(),
+            telemetry,
+            next_telemetry_tick: 1,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_state = Arc::clone(&state);
@@ -947,6 +1009,39 @@ impl VanillaSessionServer {
         } else {
             minimal_vanilla_1_21_1_registries().len()
         }
+    }
+
+    /// Records one server tick sample into the live [`TickTelemetry`] ring buffer.
+    pub fn record_tick_sample(&self, sample: TickSample) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.next_telemetry_tick = guard
+                .next_telemetry_tick
+                .max(sample.tick.saturating_add(1));
+            guard.telemetry.record_tick(sample);
+        }
+    }
+
+    /// Records execution cost and object counts for a chunk column in [`TickTelemetry`].
+    pub fn record_chunk_hotspot(
+        &self,
+        chunk: ChunkPos,
+        cost_us: u64,
+        entities: u32,
+        block_entities: u32,
+    ) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard
+                .telemetry
+                .record_chunk_cost(chunk, cost_us, entities, block_entities);
+        }
+    }
+
+    /// Returns a point-in-time [`TelemetrySnapshot`] with up to `top_n` hottest chunks.
+    pub fn telemetry_snapshot(&self, top_n: usize) -> TelemetrySnapshot {
+        self.state.lock().map_or_else(
+            |_| TickTelemetry::new(1).snapshot(top_n),
+            |guard| guard.telemetry.snapshot(top_n),
+        )
     }
 
     /// Stops accepting connections and joins the accept thread.
@@ -1993,9 +2088,14 @@ fn handle_login_frame(
 }
 
 /// Builds the `SystemChatMessageS2C` reply text for one chat
-/// command: built-ins `/tps`, `/mc-hyper`, `/plugins`, `/recipes` first,
-/// then any loaded-plugin handler, then the historical echo fallback.
-fn command_reply(command: &str, settings: &SessionSettings) -> String {
+/// command: built-ins `/tps`, `/profiler`, `/spark`, `/mc-hyper`,
+/// `/plugins`, `/recipes` first, then any loaded-plugin handler, then
+/// the historical echo fallback.
+fn command_reply(
+    command: &str,
+    state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+) -> String {
     let mut parts = command.split_whitespace();
     let token = parts
         .next()
@@ -2003,7 +2103,17 @@ fn command_reply(command: &str, settings: &SessionSettings) -> String {
         .trim_start_matches('/')
         .to_ascii_lowercase();
     match token.as_str() {
-        "tps" => "[MC Hyper] /tps: TPS 20.0 (pure-Rust zero-JVM)".to_string(),
+        "tps" => {
+            let line = state.lock().map_or_else(
+                |_| TickTelemetry::new(1).format_tps_line(),
+                |guard| guard.telemetry.format_tps_line(),
+            );
+            format!("MC Hyper /tps: {line}")
+        }
+        "profiler" | "spark" => state.lock().map_or_else(
+            |_| format_profiler_reply(&TickTelemetry::new(1)),
+            |guard| format_profiler_reply(&guard.telemetry),
+        ),
         "mc-hyper" => "[MC Hyper] /mc-hyper: pure-Rust zero-JVM Minecraft 1.21.1".to_string(),
         "plugins" => {
             if settings.plugin_commands.is_empty() {
@@ -2061,6 +2171,35 @@ fn command_reply(command: &str, settings: &SessionSettings) -> String {
             None => format!("command received: {command}"),
         },
     }
+}
+
+fn format_profiler_reply(telemetry: &TickTelemetry) -> String {
+    let snap = telemetry.snapshot(3);
+    let top_chunks = if snap.top_hotspots.is_empty() {
+        "none".to_owned()
+    } else {
+        snap.top_hotspots
+            .iter()
+            .map(|c| {
+                format!(
+                    "({},{}) {}us (e={},be={})",
+                    c.chunk.x, c.chunk.z, c.total_us, c.entity_count, c.block_entity_count
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "MC Hyper profiler: tps={:.2} p50={:.2}ms p95={:.2}ms subsystems(islands={}us mods={}us net={}us save={}us) top_chunks=[{}]",
+        snap.tps,
+        snap.p50_mspt,
+        snap.p95_mspt,
+        snap.subsystem_avg_us.world_islands_us,
+        snap.subsystem_avg_us.native_mods_us,
+        snap.subsystem_avg_us.network_us,
+        snap.subsystem_avg_us.save_flush_us,
+        top_chunks,
+    )
 }
 
 fn fnv1a_32(input: &str) -> u32 {
@@ -2464,12 +2603,13 @@ fn handle_play_frame(
             }
         }
         x if x == PlayerActionC2S::ID => {
+            let op_start = Instant::now();
             let Ok(action) = PlayerActionC2S::decode(&frame.payload) else {
                 return false;
             };
             // Status 2 = finish destroy (block break -> air, state 0).
             // Other statuses are acknowledged without a block change.
-            if action.status == 2 {
+            let ok = if action.status == 2 {
                 apply_block_change(state, action.location, BREAK_BLOCK_STATE);
                 if settings.save_world {
                     record_block_mutation(
@@ -2493,13 +2633,24 @@ fn handle_play_frame(
                 conn.writer.send(&AcknowledgeBlockChangeS2C {
                     sequence: action.sequence,
                 })
+            };
+            let cost_us = u64::try_from(op_start.elapsed().as_micros())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            let chunk = BlockPos::new(action.location.x, action.location.y, action.location.z).chunk();
+            if let Ok(mut guard) = state.lock() {
+                guard.record_chunk_activity(chunk, cost_us);
+                guard.record_internal_tick(cost_us, 0, 0, 0, 0);
             }
+            ok
         }
         x if x == UseItemOnC2S::ID => {
+            let op_start = Instant::now();
             let Ok(place) = UseItemOnC2S::decode(&frame.payload) else {
                 return false;
             };
             let be_pos = BlockPos::new(place.location.x, place.location.y, place.location.z);
+            let chunk = be_pos.chunk();
             let (existing, hydrated_be) = state
                 .lock()
                 .ok()
@@ -2510,34 +2661,39 @@ fn handle_play_frame(
                     )
                 })
                 .unwrap_or((None, None));
-            if let Some(record) = hydrated_be {
-                return open_hydrated_block_entity_window(state, conn, place.sequence, &record);
-            }
-            if existing == Some(CHEST_BLOCK_STATE) {
-                return conn.writer.send(&AcknowledgeBlockChangeS2C {
+            let ok = if let Some(record) = hydrated_be {
+                open_hydrated_block_entity_window(state, conn, place.sequence, &record)
+            } else if existing == Some(CHEST_BLOCK_STATE) {
+                conn.writer.send(&AcknowledgeBlockChangeS2C {
                     sequence: place.sequence,
-                }) && open_chest_window(state, conn);
+                }) && open_chest_window(state, conn)
+            } else {
+                // Block place at the clicked location (stone, state 1).
+                apply_block_change(state, place.location, PLACE_BLOCK_STATE);
+                if settings.save_world {
+                    record_block_mutation(
+                        state,
+                        BlockMutation::plain(be_pos, "minecraft:stone"),
+                    );
+                }
+                conn.writer.send_pair(
+                    &AcknowledgeBlockChangeS2C {
+                        sequence: place.sequence,
+                    },
+                    &BlockUpdate {
+                        pos: place.location,
+                        block_state_id: PLACE_BLOCK_STATE,
+                    },
+                )
+            };
+            let cost_us = u64::try_from(op_start.elapsed().as_micros())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            if let Ok(mut guard) = state.lock() {
+                guard.record_chunk_activity(chunk, cost_us);
+                guard.record_internal_tick(cost_us, 0, 0, 0, 0);
             }
-            // Block place at the clicked location (stone, state 1).
-            apply_block_change(state, place.location, PLACE_BLOCK_STATE);
-            if settings.save_world {
-                record_block_mutation(
-                    state,
-                    BlockMutation::plain(
-                        BlockPos::new(place.location.x, place.location.y, place.location.z),
-                        "minecraft:stone",
-                    ),
-                );
-            }
-            conn.writer.send_pair(
-                &AcknowledgeBlockChangeS2C {
-                    sequence: place.sequence,
-                },
-                &BlockUpdate {
-                    pos: place.location,
-                    block_state_id: PLACE_BLOCK_STATE,
-                },
-            )
+            ok
         }
         x if x == ChatCommandC2S::ID => {
             let Ok(command) = ChatCommandC2S::decode(&frame.payload) else {
@@ -2608,12 +2764,13 @@ fn handle_play_frame(
                 return conn.writer.send(&reply);
             }
             let reply = SystemChatMessageS2C::from_plain_text(
-                &command_reply(&command.command, settings),
+                &command_reply(&command.command, state, settings),
                 false,
             );
             conn.writer.send(&reply)
         }
         x if x == ClickContainerC2S::ID => {
+            let op_start = Instant::now();
             let Ok(click) = ClickContainerC2S::decode(&frame.payload) else {
                 return false;
             };
@@ -2624,16 +2781,23 @@ fn handle_play_frame(
                 return true;
             };
             let total = window.total_items();
+            let ok = updates.iter().all(|pkt| conn.writer.send(pkt));
+            let cost_us = u64::try_from(op_start.elapsed().as_micros())
+                .unwrap_or(u64::MAX)
+                .max(1);
             if let Ok(mut guard) = state.lock() {
                 guard.container_clicks += 1;
                 guard.last_container_total_items = Some(total);
                 if let Some(ctx) = conn.active_be.as_ref() {
                     sync_window_to_block_entity(&mut guard, window, ctx);
+                    guard.record_chunk_activity(ctx.pos.chunk(), cost_us);
                 }
+                guard.record_internal_tick(cost_us, 0, 0, 0, 0);
             }
-            updates.iter().all(|pkt| conn.writer.send(pkt))
+            ok
         }
         x if x == CloseContainerC2S::ID => {
+            let op_start = Instant::now();
             let Ok(close) = CloseContainerC2S::decode(&frame.payload) else {
                 return false;
             };
@@ -2642,18 +2806,29 @@ fn handle_play_frame(
                 .as_ref()
                 .is_some_and(|w| w.window_id == close.window_id)
             {
+                let mut closed_be_chunk = None;
                 if let (Some(mut window), Some(ctx)) =
                     (conn.active_container.take(), conn.active_be.take())
-                    && let Some(carried) = window.carried.take()
-                    && let Some(empty_slot) = window.slots.iter_mut().find(|slot| slot.is_none())
                 {
-                    *empty_slot = Some(carried);
-                    if let Ok(mut guard) = state.lock() {
-                        sync_window_to_block_entity(&mut guard, &window, &ctx);
+                    closed_be_chunk = Some(ctx.pos.chunk());
+                    if let Some(carried) = window.carried.take()
+                        && let Some(empty_slot) = window.slots.iter_mut().find(|slot| slot.is_none())
+                    {
+                        *empty_slot = Some(carried);
+                        if let Ok(mut guard) = state.lock() {
+                            sync_window_to_block_entity(&mut guard, &window, &ctx);
+                        }
                     }
                 }
+                let cost_us = u64::try_from(op_start.elapsed().as_micros())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
                 if let Ok(mut guard) = state.lock() {
                     guard.containers_closed += 1;
+                    if let Some(chunk) = closed_be_chunk {
+                        guard.record_chunk_activity(chunk, cost_us);
+                    }
+                    guard.record_internal_tick(cost_us, 0, 0, 0, 0);
                 }
             }
             true
@@ -2733,6 +2908,7 @@ fn flush_pending_mutations(
     region_dir: &Path,
     flush_lock: &Arc<Mutex<()>>,
 ) -> Result<FlushReceipt, ChunkSaveError> {
+    let flush_start = Instant::now();
     let _flush_guard = flush_lock
         .lock()
         .map_err(|_| ChunkSaveError::Io("world flush lock poisoned".to_owned()))?;
@@ -2747,10 +2923,14 @@ fn flush_pending_mutations(
     };
     match flush_mutations_cow(region_dir, &pending) {
         Ok(receipt) => {
+            let flush_us = u64::try_from(flush_start.elapsed().as_micros())
+                .unwrap_or(u64::MAX)
+                .max(1);
             if let Ok(mut guard) = state.lock() {
                 guard.last_flush_receipt = Some(receipt);
                 guard.total_flushed_chunks += receipt.chunks_modified;
                 guard.total_flushed_blocks += receipt.blocks_mutated;
+                guard.record_internal_tick(0, 0, 0, 0, flush_us);
             }
             Ok(receipt)
         }
@@ -2770,6 +2950,7 @@ fn flush_dirty_block_entities(
     region_dir: &Path,
     flush_lock: &Arc<Mutex<()>>,
 ) -> Result<BeFlushReceipt, BlockEntityError> {
+    let flush_start = Instant::now();
     let _flush_guard = flush_lock
         .lock()
         .map_err(|_| BlockEntityError::Io("world flush lock poisoned".to_owned()))?;
@@ -2794,9 +2975,13 @@ fn flush_dirty_block_entities(
     }
     match flush_block_entities_cow(region_dir, &updates) {
         Ok(receipt) => {
+            let flush_us = u64::try_from(flush_start.elapsed().as_micros())
+                .unwrap_or(u64::MAX)
+                .max(1);
             if let Ok(mut guard) = state.lock() {
                 guard.total_flushed_chunks += receipt.chunks_modified;
                 guard.total_flushed_block_entities += receipt.block_entities_updated;
+                guard.record_internal_tick(0, 0, 0, 0, flush_us);
             }
             Ok(receipt)
         }
