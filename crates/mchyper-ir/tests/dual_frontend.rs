@@ -452,3 +452,198 @@ fn negative_controls_return_errors() {
     func.push_inst(entry, IrInst::new(Some(value), IrType::I32, IrOp::ConstI32(1)));
     assert!(verify_func(&func).is_err(), "unterminated block rejected");
 }
+
+// ------------------------------------------- broad real-world opcodes
+
+/// Builds a class exercising the broad opcode families: field
+/// read/write + cast around List.contains/add, ifnull/ifnonnull on
+/// `aconst_null`, tableswitch, invokedynamic (no receiver), and
+/// arraylength/iaload composed with long arithmetic.
+fn build_broad_class() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let this_idx = cp.class("Broad");
+    let super_idx = cp.class("java/lang/Object");
+    let list_idx = cp.class("java/util/List");
+    let field_ref = cp.member_ref(9, "holder/Env", "items", "Ljava/util/List;");
+    let add_ref = cp.member_ref(11, "java/util/List", "add", "(Ljava/lang/Object;)Z");
+    let contains_ref = cp.member_ref(11, "java/util/List", "contains", "(Ljava/lang/Object;)Z");
+    let indy_nat = cp.name_and_type("apply", "(I)I");
+    let mut indy_entry = vec![18u8]; // InvokeDynamic, bootstrap 0
+    indy_entry.extend_from_slice(&0u16.to_be_bytes());
+    indy_entry.extend_from_slice(&indy_nat.to_be_bytes());
+    let indy_ref = cp.add(indy_entry);
+    let code_idx = cp.utf8("Code");
+
+    // fieldAndList(Lholder/Env;Ljava/util/List;)Z (instance):
+    // env.items = list; if (env == null) return false;
+    // items = (List) env.items; found = items.contains(list);
+    // items.add(list); return found;
+    let mut code: Vec<u8> = Vec::new();
+    code.push(0x2b); // aload_1 (env)
+    code.push(0x2c); // aload_2 (list)
+    code.push(0xb5); // putfield Env.items
+    code.extend_from_slice(&u2bytes(field_ref));
+    code.push(0x2b); // aload_1
+    let ifnull_pc = code.len();
+    code.extend_from_slice(&[0xc6, 0, 0]); // ifnull -> null_ret
+    code.push(0x2b); // aload_1
+    code.push(0xb4); // getfield Env.items
+    code.extend_from_slice(&u2bytes(field_ref));
+    code.extend_from_slice(&[0x4e]); // astore_3 (items)
+    code.push(0x2b); // aload_3
+    code.push(0xc0); // checkcast List
+    code.extend_from_slice(&u2bytes(list_idx));
+    code.push(0x2c); // aload_2
+    code.push(0xb9); // invokeinterface List.contains
+    code.extend_from_slice(&u2bytes(contains_ref));
+    code.extend_from_slice(&[2, 0]);
+    code.extend_from_slice(&[0x36, 4]); // istore 4 (found)
+    code.push(0x2b); // aload_3
+    code.push(0x2c); // aload_2
+    code.push(0xb9); // invokeinterface List.add
+    code.extend_from_slice(&u2bytes(add_ref));
+    code.extend_from_slice(&[2, 0]);
+    code.push(0x57); // pop
+    code.extend_from_slice(&[0x15, 4]); // iload 4
+    code.push(0xac); // ireturn
+    let null_ret_pc = code.len();
+    patch_branch(&mut code, ifnull_pc, null_ret_pc);
+    code.push(0x03); // iconst_0
+    code.push(0xac); // ireturn
+    let field_code = code_attribute(&code, 5);
+
+    // switchy(I)I static: tableswitch 0..2 -> 10/20/30, default 40.
+    let mut code: Vec<u8> = vec![0x15, 0]; // iload_0
+    let ts_pc = code.len();
+    let pad = (4 - ((ts_pc + 1) % 4)) % 4;
+    code.push(0xaa);
+    code.extend(std::iter::repeat_n(0u8, pad));
+    let case0_pc = ts_pc + 1 + pad + 24;
+    let default_pc = case0_pc + 9;
+    for off in [
+        (default_pc - ts_pc) as i32,
+        0,
+        2,
+        case0_pc as i32 - ts_pc as i32,
+        (case0_pc + 3) as i32 - ts_pc as i32,
+        (case0_pc + 6) as i32 - ts_pc as i32,
+    ] {
+        code.extend_from_slice(&off.to_be_bytes());
+    }
+    for value in [10i8, 20, 30, 40] {
+        code.extend_from_slice(&[0x10, value as u8, 0xac]); // bipush v; ireturn
+    }
+    let switch_code = code_attribute(&code, 1);
+
+    // nullRef()I static: aconst_null; ifnull -> 2 else 1.
+    let mut code: Vec<u8> = vec![0x01]; // aconst_null
+    let ifnull_pc = code.len();
+    code.extend_from_slice(&[0xc6, 0, 0]); // ifnull
+    code.extend_from_slice(&[0x04, 0xac]); // iconst_1; ireturn
+    let target_pc = code.len();
+    patch_branch(&mut code, ifnull_pc, target_pc);
+    code.extend_from_slice(&[0x05, 0xac]); // iconst_2; ireturn
+    let null_code = code_attribute(&code, 1);
+
+    // nonNull(Ljava/lang/Object;)I static: ifnonnull -> 2 else 1.
+    let mut code: Vec<u8> = vec![0x2a]; // aload_0
+    let ifnonnull_pc = code.len();
+    code.extend_from_slice(&[0xc7, 0, 0]); // ifnonnull
+    code.extend_from_slice(&[0x04, 0xac]); // iconst_1; ireturn
+    let target_pc = code.len();
+    patch_branch(&mut code, ifnonnull_pc, target_pc);
+    code.extend_from_slice(&[0x05, 0xac]); // iconst_2; ireturn
+    let nonnull_code = code_attribute(&code, 1);
+
+    // indy(I)I static: invokedynamic apply:(I)I on the argument only
+    // (no receiver may be popped).
+    let mut code: Vec<u8> = vec![0x15, 0]; // iload_0
+    code.push(0xba); // invokedynamic
+    code.extend_from_slice(&u2bytes(indy_ref));
+    code.extend_from_slice(&[0, 0]);
+    code.push(0xac); // ireturn
+    let indy_code = code_attribute(&code, 1);
+
+    // arr([II)J static: (long) a.length + (long) a[i] + 1L.
+    let code: Vec<u8> = vec![
+        0x2a, // aload_0
+        0xbe, // arraylength
+        0x85, // i2l
+        0x2a, // aload_0
+        0x1b, // iload_1
+        0x2e, // iaload
+        0x85, // i2l
+        0x61, // ladd
+        0x0a, // lconst_1
+        0x61, // ladd
+        0xad, // lreturn
+    ];
+    let arr_code = code_attribute(&code, 2);
+
+    let method_specs: Vec<(&str, &str, &[u8], u16)> = vec![
+        ("fieldAndList", "(Lholder/Env;Ljava/util/List;)Z", &field_code, 0x0001),
+        ("switchy", "(I)I", &switch_code, 0x0009),
+        ("nullRef", "()I", &null_code, 0x0009),
+        ("nonNull", "(Ljava/lang/Object;)I", &nonnull_code, 0x0009),
+        ("indy", "(I)I", &indy_code, 0x0009),
+        ("arr", "([II)J", &arr_code, 0x0009),
+    ];
+    let mut name_desc: Vec<(u16, u16)> = Vec::new();
+    for (name, desc, _, _) in &method_specs {
+        name_desc.push((cp.utf8(name), cp.utf8(desc)));
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&0xcafe_babe_u32.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&52u16.to_be_bytes());
+    out.extend_from_slice(&(cp.entries.len() as u16).to_be_bytes());
+    for entry in cp.entries.iter().skip(1) {
+        out.extend_from_slice(entry);
+    }
+    out.extend_from_slice(&0x0021u16.to_be_bytes());
+    out.extend_from_slice(&u2bytes(this_idx));
+    out.extend_from_slice(&u2bytes(super_idx));
+    out.extend_from_slice(&0u16.to_be_bytes()); // interfaces
+    out.extend_from_slice(&0u16.to_be_bytes()); // fields
+    out.extend_from_slice(&(method_specs.len() as u16).to_be_bytes());
+    for ((_, _, body, access), (name_idx, desc_idx)) in method_specs.iter().zip(name_desc.iter()) {
+        out.extend_from_slice(&access.to_be_bytes());
+        out.extend_from_slice(&u2bytes(*name_idx));
+        out.extend_from_slice(&u2bytes(*desc_idx));
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&u2bytes(code_idx));
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(body);
+    }
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out
+}
+
+#[test]
+fn broad_opcodes_lift_verify_and_keep_list_recognizers() {
+    let parsed = parse_class(&build_broad_class()).expect("parse broad class");
+    for method_name in ["fieldAndList", "switchy", "nullRef", "nonNull", "indy", "arr"] {
+        let func = lift_class_method(&parsed, method_name)
+            .unwrap_or_else(|e| panic!("lift {method_name}: {e}"));
+        assert_eq!(verify_func(&func), Ok(()), "{method_name} verifies");
+        assert!(!func.shape.is_zero(), "{method_name} has non-zero shape");
+    }
+
+    let kinds = op_kinds(&lift_class_method(&parsed, "fieldAndList").unwrap());
+    for expected in ["ListContains", "ListPush", "CallHost"] {
+        assert!(kinds.contains(&expected), "fieldAndList has {expected} (getfield/putfield/checkcast kept List recognizers): {kinds:?}");
+    }
+
+    let switch_kinds = op_kinds(&lift_class_method(&parsed, "switchy").unwrap());
+    assert!(switch_kinds.contains(&"BranchIf"), "tableswitch lowers to a BranchIf chain: {switch_kinds:?}");
+    assert!(switch_kinds.contains(&"Jump"), "tableswitch chain ends in Jump(default): {switch_kinds:?}");
+
+    let indy_kinds = op_kinds(&lift_class_method(&parsed, "indy").unwrap());
+    assert!(indy_kinds.contains(&"CallHost"), "invokedynamic lowers via CallHost with no receiver pop: {indy_kinds:?}");
+
+    let arr_kinds = op_kinds(&lift_class_method(&parsed, "arr").unwrap());
+    assert!(arr_kinds.contains(&"CallHost"), "arraylength/iaload lower via CallHost: {arr_kinds:?}");
+    assert!(arr_kinds.contains(&"Add"), "ladd lowers to Add: {arr_kinds:?}");
+    assert!(arr_kinds.contains(&"ConstI64"), "lconst_1 lowers to ConstI64(1): {arr_kinds:?}");
+}

@@ -206,6 +206,9 @@ pub struct ParsedCode {
     pub max_locals: u16,
     /// Raw bytecode.
     pub code: Vec<u8>,
+    /// Exception handler entry pcs (`handler_pc` of each exception-table
+    /// entry), in table order.
+    pub exception_handler_pcs: Vec<usize>,
 }
 
 /// A parsed class field.
@@ -394,9 +397,16 @@ fn parse_code_attribute(body: &[u8]) -> Result<ParsedCode, ClassError> {
     let code_len = reader.u32("Code.code_length")? as usize;
     let code = reader.take(code_len, "Code.code")?.to_vec();
     let exceptions = reader.u16("exception table length")?;
-    reader.take(exceptions as usize * 8, "exception table")?;
+    let mut exception_handler_pcs = Vec::with_capacity(exceptions as usize);
+    for _ in 0..exceptions {
+        reader.u16("exception start_pc")?;
+        reader.u16("exception end_pc")?;
+        let handler_pc = reader.u16("exception handler_pc")?;
+        reader.u16("exception catch_type")?;
+        exception_handler_pcs.push(usize::from(handler_pc));
+    }
     skip_attributes(&mut reader)?;
-    Ok(ParsedCode { max_stack, max_locals, code })
+    Ok(ParsedCode { max_stack, max_locals, code, exception_handler_pcs })
 }
 
 /// Parses a complete `.class` file with strict bounds checks.
@@ -620,9 +630,9 @@ fn instr_len(code: &[u8], pc: usize) -> Result<usize, ClassError> {
         }
     };
     match op {
-        0x10 | 0x12 | 0x15..=0x19 | 0x36..=0x3a => need(2),
-        0x11 | 0x13 | 0x14 | 0xa9 | 0xb2..=0xb8 | 0xbb | 0xbd
-        | 0xc0 | 0xc1 | 0x99..=0xa8 => need(3),
+        0x10 | 0x12 | 0x15..=0x19 | 0x36..=0x3a | 0xa9 | 0xbc => need(2),
+        0x11 | 0x13 | 0x14 | 0xb2..=0xb8 | 0xbb | 0xbd
+        | 0xc0 | 0xc1 | 0xc6 | 0xc7 | 0x99..=0xa8 => need(3),
         0x84 => need(3),
         0xb9 | 0xba | 0xc8 | 0xc9 => need(5),
         0xc5 => need(4),
@@ -676,7 +686,7 @@ fn branch_targets(code: &[u8], pc: usize) -> Vec<usize> {
     let op = code.get(pc).copied().unwrap_or(0);
     let target_of = |off: i32| pc.wrapping_add(off as usize);
     match op {
-        0x99..=0xa7 => vec![target_of(i32::from(be_i16(code, pc + 1)))],
+        0x99..=0xa7 | 0xc6 | 0xc7 => vec![target_of(i32::from(be_i16(code, pc + 1)))],
         0xaa => {
             let pad = (4 - ((pc + 1) % 4)) % 4;
             let base = pc + 1 + pad;
@@ -718,7 +728,7 @@ fn branch_targets(code: &[u8], pc: usize) -> Vec<usize> {
 }
 
 fn is_branch_like(op: u8) -> bool {
-    matches!(op, 0x99..=0xc9) || op == 0xaa || op == 0xab
+    matches!(op, 0x99..=0xa8 | 0xaa | 0xab | 0xc6..=0xc9)
 }
 
 fn is_terminating_opcode(op: u8) -> bool {
@@ -732,10 +742,19 @@ struct Lifter<'a> {
     func: IrFunc,
     current: u32,
     terminated: bool,
+    /// Abstract operand stack, one entry per JVM value (a category-2
+    /// long/double is a single entry here; see `cats`).
     stack: Vec<IrValue>,
+    /// Parallel to `stack`: whether each entry is a category-2
+    /// (long/double) JVM value. Drives correct `dup*`/`pop2`/`swap`
+    /// unit semantics.
+    cats: Vec<bool>,
     locals: Vec<Option<IrValue>>,
     pc_to_block: HashMap<usize, u32>,
     leaders: HashSet<usize>,
+    /// Exception-handler entry pcs; entering one resets the abstract
+    /// stack to just the thrown exception reference.
+    handler_pcs: HashSet<usize>,
     ret_ty: IrType,
 }
 
@@ -773,8 +792,69 @@ impl<'a> Lifter<'a> {
         self.emit_value(IrOp::ConstI32(value), IrType::I32)
     }
 
+    fn push_stack(&mut self, value: IrValue, cat2: bool) {
+        self.stack.push(value);
+        self.cats.push(cat2);
+    }
+
+    fn pop_full(&mut self, pc: usize) -> Result<(IrValue, bool), ClassError> {
+        let value = self.stack.pop().ok_or(ClassError::StackUnderflow(pc))?;
+        let cat2 = self.cats.pop().unwrap_or(false);
+        Ok((value, cat2))
+    }
+
     fn pop(&mut self, pc: usize) -> Result<IrValue, ClassError> {
-        self.stack.pop().ok_or(ClassError::StackUnderflow(pc))
+        Ok(self.pop_full(pc)?.0)
+    }
+
+    /// Implements the JVM `dup*` family on abstract value units: the top
+    /// unit(s) (one category-2 value, or two category-1 values for the
+    /// `dup2*` forms) are duplicated and inserted below the group.
+    /// `below` is 0 for `dup`/`dup2` in place, 1 for the `_x1` forms,
+    /// and 2 for the `_x2` forms (reduced to 1 when a single
+    /// category-2 unit follows the group).
+    fn dup_insert(&mut self, pc: usize, dup2_family: bool, below: u8) -> Result<(), ClassError> {
+        let top_cat2 = *self.cats.last().ok_or(ClassError::StackUnderflow(pc))?;
+        let dup_n = if dup2_family {
+            if top_cat2 { 1 } else { 2 }
+        } else {
+            // `dup` on a category-2 top is not emitted by javac, but a
+            // single-unit copy still yields valid SSA, so stay lenient
+            // rather than rejecting the whole method.
+            1
+        };
+        if self.stack.len() < dup_n {
+            return Err(ClassError::StackUnderflow(pc));
+        }
+        let start = self.stack.len() - dup_n;
+        let segment: Vec<(IrValue, bool)> =
+            self.stack[start..].iter().copied().zip(self.cats[start..].iter().copied()).collect();
+        self.stack.truncate(start);
+        self.cats.truncate(start);
+        // Depth below the duplicated group: 0 for dup/dup2, 1 for
+        // dup_x1/dup2_x1, and 2 for dup_x2/dup2_x2 — or 1 there when a
+        // single category-2 unit follows the duplicated group.
+        let depth = match below {
+            0 => 0,
+            1 => 1,
+            _ => match self.cats.last() {
+                Some(false) => 2,
+                Some(true) => 1,
+                None => return Err(ClassError::StackUnderflow(pc)),
+            },
+        };
+        if self.stack.len() < depth {
+            return Err(ClassError::StackUnderflow(pc));
+        }
+        let insert_at = self.stack.len() - depth;
+        for (i, (value, cat2)) in segment.iter().enumerate() {
+            self.stack.insert(insert_at + i, *value);
+            self.cats.insert(insert_at + i, *cat2);
+        }
+        for (value, cat2) in segment {
+            self.push_stack(value, cat2);
+        }
+        Ok(())
     }
 
     fn pop_binary(&mut self, pc: usize) -> Result<(IrValue, IrValue), ClassError> {
@@ -859,12 +939,89 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
+    /// Lowers `tableswitch`/`lookupswitch` at `pc` to a chain of
+    /// `Eq(key, case)` + `BranchIf` tests (first in the current block,
+    /// the rest in fresh intermediate blocks appended after the leader
+    /// blocks) ending in a `Jump` to the default block.
+    fn switch_chain(&mut self, pc: usize, _next_pc: usize) -> Result<(), ClassError> {
+        let code = self.code;
+        let key = self.pop(pc)?;
+        let pad = (4 - ((pc + 1) % 4)) % 4;
+        let base = pc + 1 + pad;
+        let default_off = be_i32(code, base)?;
+        let default_block = self.block_for(pc.wrapping_add(default_off as usize))?;
+        let cases: Vec<(i32, u32)> = if code[pc] == 0xaa {
+            let low = be_i32(code, base + 4)?;
+            let high = be_i32(code, base + 8)?;
+            let mut out = Vec::new();
+            let mut value = i64::from(low);
+            while value <= i64::from(high) {
+                let off = be_i32(code, base + 12 + (value - i64::from(low)) as usize * 4)?;
+                out.push((value as i32, self.block_for(pc.wrapping_add(off as usize))?));
+                value += 1;
+            }
+            out
+        } else {
+            let pairs = be_i32(code, base + 4)?.max(0);
+            let mut out = Vec::new();
+            for i in 0..pairs {
+                let match_off = be_i32(code, base + 8 + i as usize * 8)?;
+                let case_off = be_i32(code, base + 8 + i as usize * 8 + 4)?;
+                out.push((match_off, self.block_for(pc.wrapping_add(case_off as usize))?));
+            }
+            out
+        };
+        if cases.is_empty() {
+            self.emit_term(IrOp::Jump(default_block));
+            return Ok(());
+        }
+        let jump_block = self.func.add_block();
+        self.func.push_inst(
+            jump_block,
+            IrInst::new(None, IrType::Void, IrOp::Jump(default_block)),
+        );
+        let mut inters: Vec<u32> = vec![jump_block; cases.len()];
+        for slot in inters.iter_mut().skip(1) {
+            *slot = self.func.add_block();
+        }
+        for i in 1..cases.len() {
+            let blk = inters[i];
+            let k = self.func.alloc_value();
+            self.func.push_inst(blk, IrInst::new(Some(k), IrType::I32, IrOp::ConstI32(cases[i].0)));
+            let cond = self.func.alloc_value();
+            self.func.push_inst(blk, IrInst::new(Some(cond), IrType::Bool, IrOp::Eq(key, k)));
+            let else_block = if i + 1 < cases.len() { inters[i + 1] } else { jump_block };
+            self.func.push_inst(
+                blk,
+                IrInst::new(
+                    None,
+                    IrType::Void,
+                    IrOp::BranchIf { cond, then_block: cases[i].1, else_block },
+                ),
+            );
+        }
+        let k0 = self.push_const_i32(cases[0].0);
+        let cond0 = self.emit_value(IrOp::Eq(key, k0), IrType::Bool);
+        let else0 = if cases.len() > 1 { inters[1] } else { jump_block };
+        self.emit_term(IrOp::BranchIf { cond: cond0, then_block: cases[0].1, else_block: else0 });
+        Ok(())
+    }
+
     fn run(&mut self) -> Result<(), ClassError> {
         let code = self.code;
         let mut pc = 0usize;
         while pc < code.len() {
             if pc != 0 && self.leaders.contains(&pc) {
                 self.switch_to(pc)?;
+                if self.handler_pcs.contains(&pc) {
+                    // Exception handlers are entered with exactly the
+                    // thrown exception on the operand stack, regardless
+                    // of the linear predecessor's abstract stack.
+                    self.stack.clear();
+                    self.cats.clear();
+                    let exception = self.hook("exception", IrType::Ref, None, None);
+                    self.push_stack(exception, false);
+                }
             }
             let op = code[pc];
             let len = instr_len(code, pc)?;
@@ -886,64 +1043,97 @@ impl<'a> Lifter<'a> {
     fn step(&mut self, op: u8, pc: usize, next_pc: usize) -> Result<(), ClassError> {
         let code = self.code;
         match op {
+            0x01 => {
+                // aconst_null: the null reference.
+                let value = self.hook("const.null", IrType::Ref, None, None);
+                self.push_stack(value, false);
+            }
             0x02..=0x08 => {
                 let value = self.push_const_i32(i32::from(op) - 3);
-                self.stack.push(value);
+                self.push_stack(value, false);
             }
             0x09 | 0x0a => {
                 let value = self.emit_value(IrOp::ConstI64(i64::from(op - 0x09)), IrType::I64);
-                self.stack.push(value);
+                self.push_stack(value, true);
+            }
+            0x0b..=0x0d => {
+                // fconst_0..2
+                let value = self.hook("const.float", IrType::F64, None, None);
+                self.push_stack(value, false);
+            }
+            0x0e | 0x0f => {
+                // dconst_0..1 (category-2)
+                let value = self.hook("const.double", IrType::F64, None, None);
+                self.push_stack(value, true);
             }
             0x10 => {
                 let value = self.push_const_i32(i32::from(code[pc + 1] as i8));
-                self.stack.push(value);
+                self.push_stack(value, false);
             }
             0x11 => {
                 let value = self.push_const_i32(i32::from(be_i16(code, pc + 1)));
-                self.stack.push(value);
+                self.push_stack(value, false);
             }
             0x12..=0x14 => {
                 let idx = if op == 0x12 { u16::from(code[pc + 1]) } else { be_u16(code, pc + 1) };
-                let value = match self.class.cp.get(usize::from(idx)) {
-                    Some(CpEntry::Integer(v)) => self.emit_value(IrOp::ConstI32(*v), IrType::I32),
-                    Some(CpEntry::Long(v)) => self.emit_value(IrOp::ConstI64(*v), IrType::I64),
-                    Some(CpEntry::String(_)) => self.hook("const.string", IrType::Ref, None, None),
-                    Some(CpEntry::Float(_)) => self.hook("const.float", IrType::F64, None, None),
-                    _ => self.hook("const.ref", IrType::Ref, None, None),
+                let (value, cat2) = match self.class.cp.get(usize::from(idx)) {
+                    Some(CpEntry::Integer(v)) => (self.emit_value(IrOp::ConstI32(*v), IrType::I32), false),
+                    Some(CpEntry::Long(v)) => (self.emit_value(IrOp::ConstI64(*v), IrType::I64), true),
+                    Some(CpEntry::String(_)) => (self.hook("const.string", IrType::Ref, None, None), false),
+                    Some(CpEntry::Float(_)) => (self.hook("const.float", IrType::F64, None, None), false),
+                    Some(CpEntry::Double(_)) => (self.hook("const.double", IrType::F64, None, None), true),
+                    _ => (self.hook("const.ref", IrType::Ref, None, None), false),
                 };
-                self.stack.push(value);
+                self.push_stack(value, cat2);
             }
             0x15..=0x19 => {
                 let slot = usize::from(code[pc + 1]);
-                let ty = match op {
-                    0x15 => IrType::I32,
-                    0x16 => IrType::I64,
-                    0x17 => IrType::F64,
-                    0x18 => IrType::F64,
-                    _ => IrType::Ref,
+                let (ty, cat2) = match op {
+                    0x15 => (IrType::I32, false),
+                    0x16 => (IrType::I64, true),
+                    0x17 => (IrType::F64, false),
+                    0x18 => (IrType::F64, true),
+                    _ => (IrType::Ref, false),
                 };
                 let value = self.local_get(slot, ty, pc);
-                self.stack.push(value);
+                self.push_stack(value, cat2);
             }
             0x1a..=0x1d => {
                 let value = self.local_get(usize::from(op - 0x1a), IrType::I32, pc);
-                self.stack.push(value);
+                self.push_stack(value, false);
             }
             0x1e..=0x21 => {
                 let value = self.local_get(usize::from(op - 0x1e), IrType::I64, pc);
-                self.stack.push(value);
+                self.push_stack(value, true);
             }
             0x22..=0x25 => {
                 let value = self.local_get(usize::from(op - 0x22), IrType::F64, pc);
-                self.stack.push(value);
+                self.push_stack(value, false);
             }
             0x26..=0x29 => {
                 let value = self.local_get(usize::from(op - 0x26), IrType::F64, pc);
-                self.stack.push(value);
+                self.push_stack(value, true);
             }
             0x2a..=0x2d => {
                 let value = self.local_get(usize::from(op - 0x2a), IrType::Ref, pc);
-                self.stack.push(value);
+                self.push_stack(value, false);
+            }
+            0x2e..=0x35 => {
+                // iaload..saload: pops index + arrayref, pushes element.
+                let index = self.pop(pc)?;
+                let array = self.pop(pc)?;
+                let (name, ty, cat2) = match op {
+                    0x2e => ("iaload", IrType::I32, false),
+                    0x2f => ("laload", IrType::I64, true),
+                    0x30 => ("faload", IrType::F64, false),
+                    0x31 => ("daload", IrType::F64, true),
+                    0x32 => ("aaload", IrType::Ref, false),
+                    0x33 => ("baload", IrType::I32, false),
+                    0x34 => ("caload", IrType::I32, false),
+                    _ => ("saload", IrType::I32, false),
+                };
+                let value = self.hook(name, ty, Some(array), Some(index));
+                self.push_stack(value, cat2);
             }
             0x36..=0x3a => {
                 let slot = usize::from(code[pc + 1]);
@@ -970,6 +1160,26 @@ impl<'a> Lifter<'a> {
                 let value = self.pop(pc)?;
                 self.local_set(usize::from(op - 0x4b), value);
             }
+            0x4f..=0x56 => {
+                // iastore..sastore: pops value, index, arrayref.
+                let _value = self.pop(pc)?;
+                let index = self.pop(pc)?;
+                let array = self.pop(pc)?;
+                let name = match op {
+                    0x4f => "iastore",
+                    0x50 => "lastore",
+                    0x51 => "fastore",
+                    0x52 => "dastore",
+                    0x53 => "aastore",
+                    0x54 => "bastore",
+                    0x55 => "castore",
+                    _ => "sastore",
+                };
+                self.emit_no_result(
+                    IrOp::CallHost { hook_id: hook_id(name), arg0: Some(array), arg1: Some(index) },
+                    IrType::Void,
+                );
+            }
             0x84 => {
                 let slot = usize::from(code[pc + 1]);
                 let delta = i32::from(code[pc + 2] as i8);
@@ -979,74 +1189,102 @@ impl<'a> Lifter<'a> {
                 self.pop(pc)?;
             }
             0x58 => {
-                // pop2: our values are all single-slot, so pop two entries
-                self.pop(pc)?;
-                if self.stack.len() > 1 {
-                    self.stack.pop();
+                // pop2: one category-2 unit, or two category-1 units.
+                let (_, top_cat2) = self.pop_full(pc)?;
+                if !top_cat2 {
+                    self.pop(pc)?;
                 }
             }
-            0x59 => {
-                let top = *self.stack.last().ok_or(ClassError::StackUnderflow(pc))?;
-                self.stack.push(top);
-            }
-            0x5a => {
-                if self.stack.len() < 2 {
-                    return Err(ClassError::StackUnderflow(pc));
-                }
-                let n = self.stack.len();
-                self.stack.swap(n - 2, n - 1);
-                let top = self.stack[n - 1];
-                self.stack.push(top);
-            }
-            0x5b => {
-                if self.stack.len() < 3 {
-                    return Err(ClassError::StackUnderflow(pc));
-                }
-                let n = self.stack.len();
-                let c = self.stack[n - 1];
-                self.stack.swap(n - 1, n - 3);
-                self.stack.push(c);
-            }
-            0x5c => {
-                if self.stack.len() < 2 {
-                    return Err(ClassError::StackUnderflow(pc));
-                }
-                let n = self.stack.len();
-                let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
-                self.stack.push(a);
-                self.stack.push(b);
-            }
-            0x5d | 0x5e => {
-                // dup2_x1 / dup2_x2 on single-slot values: approximate as dup of top pair.
-                if self.stack.len() < 2 {
-                    return Err(ClassError::StackUnderflow(pc));
-                }
-                let n = self.stack.len();
-                let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
-                self.stack.push(a);
-                self.stack.push(b);
-            }
+            0x59 => self.dup_insert(pc, false, 0)?,
+            0x5a => self.dup_insert(pc, false, 1)?,
+            0x5b => self.dup_insert(pc, false, 2)?,
+            0x5c => self.dup_insert(pc, true, 0)?,
+            0x5d => self.dup_insert(pc, true, 1)?,
+            0x5e => self.dup_insert(pc, true, 2)?,
             0x5f => {
-                if self.stack.len() < 2 {
+                // swap: top two category-1 units exchange places.
+                if self.stack.len() < 2 || self.cats[self.cats.len() - 1] || self.cats[self.cats.len() - 2] {
                     return Err(ClassError::StackUnderflow(pc));
                 }
                 let n = self.stack.len();
                 self.stack.swap(n - 2, n - 1);
+                self.cats.swap(n - 2, n - 1);
             }
-            0x60..=0x63 => self.arith(pc, IrOp::Add, IrType::I32)?,
-            0x64 => self.arith(pc, IrOp::Sub, IrType::I32)?,
-            0x68 => self.arith(pc, IrOp::Mul, IrType::I32)?,
-            0x6c => self.arith(pc, IrOp::Div, IrType::I32)?,
-            0x70 => self.arith(pc, IrOp::Rem, IrType::I32)?,
-            0x65 => self.arith(pc, IrOp::Sub, IrType::I64)?,
-            0x69 => self.arith(pc, IrOp::Mul, IrType::I64)?,
-            0x6d => self.arith(pc, IrOp::Div, IrType::I64)?,
-            0x71 => self.arith(pc, IrOp::Rem, IrType::I64)?,
+            0x60 => self.arith(pc, IrOp::Add, IrType::I32, false)?,
+            0x61 => self.arith(pc, IrOp::Add, IrType::I64, true)?,
+            0x62 => self.hook_arith(pc, "fadd", IrType::F64, false)?,
+            0x63 => self.hook_arith(pc, "dadd", IrType::F64, true)?,
+            0x64 => self.arith(pc, IrOp::Sub, IrType::I32, false)?,
+            0x65 => self.arith(pc, IrOp::Sub, IrType::I64, true)?,
+            0x66 => self.hook_arith(pc, "fsub", IrType::F64, false)?,
+            0x67 => self.hook_arith(pc, "dsub", IrType::F64, true)?,
+            0x68 => self.arith(pc, IrOp::Mul, IrType::I32, false)?,
+            0x69 => self.arith(pc, IrOp::Mul, IrType::I64, true)?,
+            0x6a => self.hook_arith(pc, "fmul", IrType::F64, false)?,
+            0x6b => self.hook_arith(pc, "dmul", IrType::F64, true)?,
+            0x6c => self.arith(pc, IrOp::Div, IrType::I32, false)?,
+            0x6d => self.arith(pc, IrOp::Div, IrType::I64, true)?,
+            0x6e => self.hook_arith(pc, "fdiv", IrType::F64, false)?,
+            0x6f => self.hook_arith(pc, "ddiv", IrType::F64, true)?,
+            0x70 => self.arith(pc, IrOp::Rem, IrType::I32, false)?,
+            0x71 => self.arith(pc, IrOp::Rem, IrType::I64, true)?,
+            0x72 => self.hook_arith(pc, "frem", IrType::F64, false)?,
+            0x73 => self.hook_arith(pc, "drem", IrType::F64, true)?,
             0x74 => {
                 let x = self.pop(pc)?;
                 let zero = self.push_const_i32(0);
                 let value = self.emit_value(IrOp::Sub(zero, x), IrType::I32);
-                self.stack.push(value);
+                self.push_stack(value, false);
+            }
+            0x75 => {
+                let x = self.pop(pc)?;
+                let value = self.hook("lneg", IrType::I64, Some(x), None);
+                self.push_stack(value, true);
+            }
+            0x76 => {
+                let x = self.pop(pc)?;
+                let value = self.hook("fneg", IrType::F64, Some(x), None);
+                self.push_stack(value, false);
+            }
+            0x77 => {
+                let x = self.pop(pc)?;
+                let value = self.hook("dneg", IrType::F64, Some(x), None);
+                self.push_stack(value, true);
+            }
+            0x78..=0x83 => {
+                // Shifts and bitwise ops (ishl..lxor): result type and
+                // category follow the value operand (long forms are
+                // category-2).
+                let (a, b) = self.pop_binary(pc)?;
+                let (name, ty, cat2) = match op {
+                    0x78 => ("ishl", IrType::I32, false),
+                    0x79 => ("lshl", IrType::I64, true),
+                    0x7a => ("ishr", IrType::I32, false),
+                    0x7b => ("lshr", IrType::I64, true),
+                    0x7c => ("iushr", IrType::I32, false),
+                    0x7d => ("lushr", IrType::I64, true),
+                    0x7e => ("iand", IrType::I32, false),
+                    0x7f => ("land", IrType::I64, true),
+                    0x80 => ("ior", IrType::I32, false),
+                    0x81 => ("lor", IrType::I64, true),
+                    0x82 => ("ixor", IrType::I32, false),
+                    _ => ("lxor", IrType::I64, true),
+                };
+                let value = self.hook(name, ty, Some(a), Some(b));
+                self.push_stack(value, cat2);
+            }
+            0x94..=0x98 => {
+                // lcmp/fcmpl/fcmpg/dcmpl/dcmpg -> I32 host compare.
+                let (a, b) = self.pop_binary(pc)?;
+                let name = match op {
+                    0x94 => "lcmp",
+                    0x95 => "fcmpl",
+                    0x96 => "fcmpg",
+                    0x97 => "dcmpl",
+                    _ => "dcmpg",
+                };
+                let value = self.hook(name, IrType::I32, Some(a), Some(b));
+                self.push_stack(value, false);
             }
             0x00 => {}
             0x99..=0x9e => {
@@ -1091,27 +1329,22 @@ impl<'a> Lifter<'a> {
                 self.execute_branch(pc, next_pc, cmp)?;
             }
             0xaa | 0xab => {
-                let _popped = self.pop(pc).unwrap_or_else(|_| IrValue::new(0));
-                let zero = self.push_const_i32(0);
-                let target_pc = branch_targets(code, pc).into_iter().next().unwrap_or(usize::MAX);
-                let target = self.block_for(target_pc)?;
-                let fallthrough = self.block_for(next_pc)?;
-                let cond = self.emit_value(IrOp::Eq(zero, zero), IrType::Bool);
-                self.emit_term(IrOp::BranchIf { cond, then_block: target, else_block: fallthrough });
+                self.switch_chain(pc, next_pc)?;
             }
             0xc4 => {
                 let sub = code[pc + 1];
                 match sub {
                     0x15..=0x19 => {
                         let slot = usize::from(be_u16(code, pc + 2));
-                        let ty = match sub {
-                            0x15 => IrType::I32,
-                            0x16 => IrType::I64,
-                            0x19 => IrType::Ref,
-                            _ => IrType::F64,
+                        let (ty, cat2) = match sub {
+                            0x15 => (IrType::I32, false),
+                            0x16 => (IrType::I64, true),
+                            0x18 => (IrType::F64, true),
+                            0x19 => (IrType::Ref, false),
+                            _ => (IrType::F64, false),
                         };
                         let value = self.local_get(slot, ty, pc);
-                        self.stack.push(value);
+                        self.push_stack(value, cat2);
                     }
                     0x36..=0x3a => {
                         let slot = usize::from(be_u16(code, pc + 2));
@@ -1136,7 +1369,12 @@ impl<'a> Lifter<'a> {
             0xbf => {
                 let value = self.pop(pc)?;
                 self.hook("athrow", IrType::Ref, Some(value), None);
-                self.emit_term(IrOp::RetVoid);
+                if self.ret_ty == IrType::Void {
+                    self.emit_term(IrOp::RetVoid);
+                } else {
+                    let zero = self.const_for(self.ret_ty);
+                    self.emit_term(IrOp::Ret(zero));
+                }
             }
             0xbb => {
                 let idx = be_u16(code, pc + 1);
@@ -1146,14 +1384,15 @@ impl<'a> Lifter<'a> {
                 } else {
                     self.hook(&format!("new:{class_name}"), IrType::Ref, None, None)
                 };
-                self.stack.push(value);
+                self.push_stack(value, false);
             }
             0xb2 => {
                 let idx = be_u16(code, pc + 1);
                 let (owner, name, desc) = self.class.member_ref(idx).ok_or(ClassError::BadIndex(idx))?;
                 let ty = type_from_descriptor(&desc);
+                let cat2 = matches!(desc.as_bytes().first(), Some(b'J') | Some(b'D'));
                 let value = self.hook(&format!("getstatic:{owner}.{name}"), ty, None, None);
-                self.stack.push(value);
+                self.push_stack(value, cat2);
             }
             0xb3 => {
                 let idx = be_u16(code, pc + 1);
@@ -1169,8 +1408,9 @@ impl<'a> Lifter<'a> {
                 let (owner, name, desc) = self.class.member_ref(idx).ok_or(ClassError::BadIndex(idx))?;
                 let receiver = self.pop(pc)?;
                 let ty = type_from_descriptor(&desc);
+                let cat2 = matches!(desc.as_bytes().first(), Some(b'J') | Some(b'D'));
                 let value = self.hook(&format!("getfield:{owner}.{name}"), ty, Some(receiver), None);
-                self.stack.push(value);
+                self.push_stack(value, cat2);
             }
             0xb5 => {
                 let idx = be_u16(code, pc + 1);
@@ -1188,13 +1428,30 @@ impl<'a> Lifter<'a> {
             0xbd => {
                 let _idx = be_u16(code, pc + 1);
                 let count = self.pop(pc)?;
-                let value = self.hook("newarray", IrType::Ref, Some(count), None);
-                self.stack.push(value);
+                let value = self.hook("anewarray", IrType::Ref, Some(count), None);
+                self.push_stack(value, false);
             }
             0xbc => {
+                let _atype = code[pc + 1];
                 let count = self.pop(pc)?;
                 let value = self.hook("newarray", IrType::Ref, Some(count), None);
-                self.stack.push(value);
+                self.push_stack(value, false);
+            }
+            0xc5 => {
+                // multianewarray: pops `dimensions` counts, pushes array.
+                let _idx = be_u16(code, pc + 1);
+                let dims = usize::from(code[pc + 3]);
+                let mut first = None;
+                let mut last = None;
+                for _ in 0..dims {
+                    let v = self.pop(pc)?;
+                    if first.is_none() {
+                        first = Some(v);
+                    }
+                    last = Some(v);
+                }
+                let value = self.hook("multianewarray", IrType::Ref, first, last);
+                self.push_stack(value, false);
             }
             0xc2 | 0xc3 => {
                 let value = self.pop(pc)?;
@@ -1209,24 +1466,36 @@ impl<'a> Lifter<'a> {
             0xc1 => {
                 let value = self.pop(pc)?;
                 let result = self.hook("instanceof", IrType::Bool, Some(value), None);
-                self.stack.push(result);
+                self.push_stack(result, false);
             }
             0xbe => {
                 let value = self.pop(pc)?;
                 let result = self.hook("arraylength", IrType::I32, Some(value), None);
-                self.stack.push(result);
+                self.push_stack(result, false);
             }
-            // Conversions pass the value through (skeleton IR).
+            // Conversions i2l..i2s lowered via deterministic host hooks
+            // with the exact result type/category of each conversion.
             0x85..=0x93 => {
                 let value = self.pop(pc)?;
-                let result = self.emit_value(IrOp::CallHost { hook_id: hook_id("convert"), arg0: Some(value), arg1: None }, IrType::I32);
-                self.stack.push(result);
-            }
-            // Bitwise/shift ops on ints/longs -> host hook.
-            0x78..=0x83 => {
-                let (a, b) = self.pop_binary(pc)?;
-                let result = self.hook("bitwise", IrType::I32, Some(a), Some(b));
-                self.stack.push(result);
+                let (name, ty, cat2) = match op {
+                    0x85 => ("i2l", IrType::I64, true),
+                    0x86 => ("i2f", IrType::F64, false),
+                    0x87 => ("i2d", IrType::F64, true),
+                    0x88 => ("l2i", IrType::I32, false),
+                    0x89 => ("l2f", IrType::F64, false),
+                    0x8a => ("l2d", IrType::F64, true),
+                    0x8b => ("f2i", IrType::I32, false),
+                    0x8c => ("f2l", IrType::I64, true),
+                    0x8d => ("f2d", IrType::F64, true),
+                    0x8e => ("d2i", IrType::I32, false),
+                    0x8f => ("d2l", IrType::I64, true),
+                    0x90 => ("d2f", IrType::F64, false),
+                    0x91 => ("i2b", IrType::I32, false),
+                    0x92 => ("i2c", IrType::I32, false),
+                    _ => ("i2s", IrType::I32, false),
+                };
+                let result = self.hook(name, ty, Some(value), None);
+                self.push_stack(result, cat2);
             }
             0xa8 | 0xc9 => {
                 return Err(ClassError::UnsupportedOpcode(op, pc));
@@ -1241,13 +1510,22 @@ impl<'a> Lifter<'a> {
         Ok(())
     }
 
-    fn arith<F>(&mut self, pc: usize, make: F, ty: IrType) -> Result<(), ClassError>
+    fn arith<F>(&mut self, pc: usize, make: F, ty: IrType, cat2: bool) -> Result<(), ClassError>
     where
         F: FnOnce(IrValue, IrValue) -> IrOp,
     {
         let (a, b) = self.pop_binary(pc)?;
         let value = self.emit_value(make(a, b), ty);
-        self.stack.push(value);
+        self.push_stack(value, cat2);
+        Ok(())
+    }
+
+    /// Binary float/double arithmetic lowered to a host hook (the IR has
+    /// no float arithmetic operator), preserving exact stack counts.
+    fn hook_arith(&mut self, pc: usize, name: &str, ty: IrType, cat2: bool) -> Result<(), ClassError> {
+        let (a, b) = self.pop_binary(pc)?;
+        let value = self.hook(name, ty, Some(a), Some(b));
+        self.push_stack(value, cat2);
         Ok(())
     }
 
@@ -1273,7 +1551,10 @@ impl<'a> Lifter<'a> {
             self.class.member_ref(idx).ok_or(ClassError::BadIndex(idx))?
         };
         let info = parse_method_descriptor(&descriptor)?;
-        let static_call = op == 0xb8;
+        // invokedynamic has no receiver: only its descriptor arguments
+        // are on the stack (treating it as a virtual call wrongly pops
+        // an extra value and underflows/corrupts the abstract stack).
+        let static_call = op == 0xb8 || op == 0xba;
         // Pop arguments (reverse order), then the receiver.
         let mut args: Vec<IrValue> = Vec::new();
         for _ in 0..info.params.len() {
@@ -1291,12 +1572,12 @@ impl<'a> Lifter<'a> {
                 let len = self.emit_value(IrOp::ListLen(recv), IrType::I32);
                 let zero = self.push_const_i32(0);
                 let empty = self.emit_value(IrOp::Eq(len, zero), IrType::Bool);
-                self.stack.push(empty);
+                self.push_stack(empty, false);
                 return Ok(());
             }
             if let Some(value) = self.list_op_for(&owner, &name, recv, args.first().copied(), info.ret) {
                 if info.ret != IrType::Void {
-                    self.stack.push(value);
+                    self.push_stack(value, false);
                 }
                 return Ok(());
             }
@@ -1308,8 +1589,13 @@ impl<'a> Lifter<'a> {
             args.get(1).copied()
         };
         if info.ret != IrType::Void {
+            let ret_cat2 = descriptor
+                .split(')')
+                .nth(1)
+                .map(|ret| matches!(ret.as_bytes().first(), Some(b'J') | Some(b'D')))
+                .unwrap_or(false);
             let value = self.hook(&format!("call:{owner}.{name}"), info.ret, arg0, arg1);
-            self.stack.push(value);
+            self.push_stack(value, ret_cat2);
         } else {
             self.emit_no_result(
                 IrOp::CallHost { hook_id: hook_id(&format!("call:{owner}.{name}")), arg0, arg1 },
@@ -1629,8 +1915,14 @@ pub fn bytecode_shape_hash(class: &ParsedClass, code: &[u8]) -> crate::ShapeHash
 
 /// Lifts one concrete method of a parsed class into verified SSA IR.
 pub fn lift_class_method(class: &ParsedClass, method_name: &str) -> Result<IrFunc, ClassError> {
+    // Prefer the first overload that actually has a `Code` attribute:
+    // name-only lookup in the presence of a codeless (abstract/native)
+    // overload of the same name would otherwise always fail.
     let method = class
-        .method(method_name)
+        .methods
+        .iter()
+        .find(|m| m.name == method_name && m.code.is_some())
+        .or_else(|| class.method(method_name))
         .ok_or_else(|| ClassError::MethodNotFound(method_name.to_string()))?;
     let code_attr = method.code.as_ref().ok_or_else(|| ClassError::NoCode(method_name.to_string()))?;
     if code_attr.code.is_empty() {
@@ -1655,6 +1947,9 @@ pub fn lift_class_method(class: &ParsedClass, method_name: &str) -> Result<IrFun
             leaders.insert(pc + len);
         }
         pc += len;
+    }
+    for &handler_pc in &code_attr.exception_handler_pcs {
+        leaders.insert(handler_pc);
     }
     for &target in &leaders {
         if target != 0 && !starts.contains(&target) {
@@ -1681,9 +1976,11 @@ pub fn lift_class_method(class: &ParsedClass, method_name: &str) -> Result<IrFun
         current: 0,
         terminated: false,
         stack: Vec::new(),
+        cats: Vec::new(),
         locals: vec![None; max_locals],
         pc_to_block,
         leaders: sorted_leaders.iter().copied().collect(),
+        handler_pcs: code_attr.exception_handler_pcs.iter().copied().collect(),
         ret_ty: info.ret,
     };
 
