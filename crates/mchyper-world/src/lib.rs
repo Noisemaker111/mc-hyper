@@ -3,6 +3,7 @@
 //! into a single palette index (`y` major, then `z`, then `x`).
 
 pub mod audit;
+pub mod block_entities;
 pub mod chunk;
 pub mod chunk_save;
 pub mod dimension;
