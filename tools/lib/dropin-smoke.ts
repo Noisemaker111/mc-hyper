@@ -12,15 +12,20 @@ import {
 } from "node:fs";
 import { createServer, connect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { ROOT } from "./machine.ts";
 
 export type SmokeLoader = "vanilla" | "neoforge" | "fabric";
+export type SmokeProtocol = 767 | 340;
 
 export type DropInSmokeConfig = {
   packs: string[];
   world?: string;
   loader: SmokeLoader;
+  protocol?: SmokeProtocol;
+  fml?: boolean;
+  testDim?: string;
+  liveTick?: boolean;
   clients: number;
   aotLimit: number;
   command: string;
@@ -59,6 +64,13 @@ export type SmokeRow = {
   pack: string;
   packLabel: string;
   loader: SmokeLoader;
+  protocol?: SmokeProtocol;
+  fml?: boolean;
+  fmlMods?: number | null;
+  testDim?: string;
+  dimOk?: boolean;
+  dimName?: string;
+  liveTick?: boolean;
   doctor: DoctorMetrics;
   doctorOk: boolean;
   probeOk: boolean;
@@ -85,10 +97,10 @@ export class ArgError extends Error {
 }
 
 export const USAGE =
-  "Usage: bun tools/dropin-smoke.ts --pack <dir> [--pack <dir>...] [--world <dir>] [--loader vanilla|neoforge|fabric] [--clients <n>] [--aot-limit <n>] [--command <cmd>] [--binary <path>] [--cache-dir <dir>] [--json <path>] [--help]";
+  "Usage: bun tools/dropin-smoke.ts --pack <dir> [--pack <dir>...] [--world <dir>] [--protocol <767|340>] [--fml] [--loader vanilla|neoforge|fabric] [--clients <n>] [--aot-limit <n>] [--test-dim <name>] [--live-tick] [--command <cmd>] [--binary <path>] [--cache-dir <dir>] [--json <path>] [--help]";
 
 const VALID_LOADERS = new Set<SmokeLoader>(["vanilla", "neoforge", "fabric"]);
-const TABLE_HEADER = "pack | loader | doctor | probe_ms | move | chest | read_only | status";
+const TABLE_HEADER = "pack | proto | doctor | probe_ms | dim | read_only | status";
 
 function parseNonNegInt(raw: string, flag: string, min: number): number {
   if (!/^\d+$/.test(raw)) throw new ArgError(`${flag} expects an integer >= ${min}, got: ${raw}`);
@@ -103,6 +115,9 @@ export function parseDropInSmokeArgs(argv: string[]): DropInSmokeConfig {
   const config: DropInSmokeConfig = {
     packs: [],
     loader: "neoforge",
+    protocol: 767,
+    fml: false,
+    liveTick: false,
     clients: 2,
     aotLimit: 2,
     command: "/tps",
@@ -129,6 +144,22 @@ export function parseDropInSmokeArgs(argv: string[]): DropInSmokeConfig {
       i = ni;
       if (!v.trim()) throw new ArgError("--world requires a non-empty directory");
       config.world = v;
+    } else if (a === "--protocol") {
+      const [v, ni] = needValue(a, i);
+      i = ni;
+      if (!/^\d+$/.test(v) || (Number(v) !== 767 && Number(v) !== 340)) {
+        throw new ArgError(`--protocol must be 767|340, got: ${v}`);
+      }
+      config.protocol = Number(v) as SmokeProtocol;
+    } else if (a === "--fml") {
+      config.fml = true;
+    } else if (a === "--test-dim") {
+      const [v, ni] = needValue(a, i);
+      i = ni;
+      if (!v.trim()) throw new ArgError("--test-dim requires a non-empty dimension name");
+      config.testDim = v.trim();
+    } else if (a === "--live-tick") {
+      config.liveTick = true;
     } else if (a === "--loader") {
       const [v, ni] = needValue(a, i);
       i = ni;
@@ -277,26 +308,44 @@ export function parseDoctorOutput(stdout: string): DoctorMetrics {
   };
 }
 
-function packDisplayLabel(packPath: string): string {
-  const resolved = resolve(packPath);
+/** Derives a pack display label; if basename is "server", uses its parent folder name. */
+export function derivePackLabel(packDir: string): string {
+  const cleaned = packDir.replace(/[\\/]+$/, "") || packDir;
+  const resolved = resolve(cleaned);
   const base = basename(resolved) || resolved;
-  return base.length > 24 ? `${base.slice(0, 21)}...` : base;
+  if (base.toLowerCase() === "server") {
+    const parent = dirname(resolved);
+    const parentBase = basename(parent);
+    if (parent && parent !== resolved && parentBase) {
+      return parentBase;
+    }
+  }
+  return base;
+}
+
+function truncateLabel(label: string): string {
+  return label.length > 24 ? `${label.slice(0, 21)}...` : label;
+}
+
+function formatDimCell(r: SmokeRow): string {
+  if (r.dimOk === true) return r.dimName || r.testDim || "OK";
+  if (r.dimOk === false) return r.testDim ? `${r.testDim}:FAIL` : "FAIL";
+  return r.testDim ?? "-";
 }
 
 /** Formats a compact <=2 KB aligned summary table. */
 export function formatSmokeTable(rows: SmokeRow[]): string {
-  const headers = ["pack", "loader", "doctor", "probe_ms", "move", "chest", "read_only", "status"];
+  const headers = ["pack", "proto", "doctor", "probe_ms", "dim", "read_only", "status"];
   const body = rows.map((r) => [
-    r.packLabel || packDisplayLabel(r.pack),
-    r.loader,
+    truncateLabel(r.packLabel || derivePackLabel(r.pack)),
+    `${r.protocol ?? 767}/${r.fml ? "fml" : r.loader}`,
     r.doctorOk
       ? r.doctor.activeFamilies
         ? `OK(${r.doctor.activeFamilies})`
         : "OK"
       : "FAIL",
     r.probeMs > 0 ? `${r.probeMs}ms` : r.probeOk ? "0ms" : "-",
-    r.moveOk ? "OK" : "FAIL",
-    r.chestOk ? "OK" : "FAIL",
+    formatDimCell(r),
     r.readOnlyClean ? "CLEAN" : "DIRTY",
     r.status,
   ]);
@@ -530,22 +579,35 @@ function parseProbeSummary(stdout: string): {
   ok: boolean;
   moveOk: boolean;
   chestOk: boolean;
+  dimOk: boolean;
   cmdOk: boolean;
+  fmlMods: number | null;
   elapsedMs: number;
 } {
   const line = stdout
     .split(/\r?\n/)
     .find((l) => l.startsWith("client-probe:"));
   if (!line) {
-    return { ok: false, moveOk: false, chestOk: false, cmdOk: false, elapsedMs: 0 };
+    return {
+      ok: false,
+      moveOk: false,
+      chestOk: false,
+      dimOk: false,
+      cmdOk: false,
+      fmlMods: null,
+      elapsedMs: 0,
+    };
   }
   const statusOk = /\bstatus=OK\b/.test(line);
   const moveOk = /\bmove_ok=true\b/.test(line);
   const chestOk = /\bchest_ok=true\b/.test(line);
+  const dimOk = /\bdim_ok=true\b/.test(line);
   const cmdOk = /\bcmd_reply=OK\b/.test(line);
+  const fmlModsMatch = line.match(/\bfml_mods=(\d+)/);
+  const fmlMods = fmlModsMatch ? Number(fmlModsMatch[1]) : null;
   const elapsedMatch = line.match(/\belapsed_ms=(\d+)/);
   const elapsedMs = elapsedMatch ? Number(elapsedMatch[1]) : 0;
-  return { ok: statusOk, moveOk, chestOk, cmdOk, elapsedMs };
+  return { ok: statusOk, moveOk, chestOk, dimOk, cmdOk, fmlMods, elapsedMs };
 }
 
 async function smokeOnePack(
@@ -556,8 +618,12 @@ async function smokeOnePack(
   config: DropInSmokeConfig,
 ): Promise<SmokeRow> {
   const packDir = resolve(packInput);
-  const packLabel = packDisplayLabel(packDir);
+  const packLabel = derivePackLabel(packDir);
   const timeoutMs = config.timeoutMs ?? 10_000;
+  const protocol: SmokeProtocol = config.protocol ?? 767;
+  const fml = config.fml ?? false;
+  const liveTick = config.liveTick ?? false;
+  const testDim = protocol === 767 ? config.testDim : undefined;
 
   if (isInsideDir(cacheRoot, packDir)) {
     throw new Error(`--cache-dir (${cacheRoot}) must lie outside pack directory (${packDir})`);
@@ -568,7 +634,8 @@ async function smokeOnePack(
 
   const before = snapshotDirTree(packDir);
   const packCacheDir = join(cacheRoot, `pack-${packIndex}`);
-  mkdirSync(packCacheDir, { recursive: true });
+  const aotCacheDir = join(packCacheDir, "aot-cache");
+  mkdirSync(aotCacheDir, { recursive: true });
 
   let doctor: DoctorMetrics = {
     mods: null,
@@ -585,6 +652,8 @@ async function smokeOnePack(
   let moveOk = false;
   let chestOk = false;
   let cmdOk = false;
+  let dimOk: boolean | undefined = testDim ? false : undefined;
+  let fmlMods: number | null = null;
   let port: number | undefined;
   const errors: string[] = [];
 
@@ -617,7 +686,12 @@ async function smokeOnePack(
         `127.0.0.1:${port}`,
         "--aot-limit",
         String(config.aotLimit),
+        "--aot-cache",
+        aotCacheDir,
       ];
+      if (liveTick) {
+        serveArgs.push("--live-tick");
+      }
       if (config.world) {
         serveArgs.push("--world", resolve(config.world));
       }
@@ -629,37 +703,87 @@ async function smokeOnePack(
       });
       await waitForServerReady(serverProc, port, timeoutMs);
 
-      const probeArgs = [
-        process.execPath,
-        join(ROOT, "tools", "client-probe.ts"),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        String(port),
-        "--mode",
-        "play",
-        "--loader",
-        config.loader,
-        "--clients",
-        String(config.clients),
-        "--test-move",
-        "--test-chest",
-        "--cmd",
-        config.command,
-        "--timeout-ms",
-        String(Math.min(timeoutMs, 8000)),
-      ];
-      const probe = await runSimpleProcess(probeArgs, { cwd: ROOT, timeoutMs });
-      const parsed = parseProbeSummary(probe.stdout);
-      probeMs = parsed.elapsedMs;
-      moveOk = parsed.moveOk;
-      chestOk = parsed.chestOk;
-      cmdOk = parsed.cmdOk;
-      probeOk = probe.exitCode === 0 && parsed.ok && moveOk && chestOk && cmdOk;
-      if (!probeOk) {
-        errors.push(
-          `probe exit=${probe.exitCode}: ${probe.stderr.trim() || probe.stdout.trim()}`,
-        );
+      const probeTimeoutStr = String(Math.min(timeoutMs, 8000));
+      const makeProbeArgs = (mode: "status" | "play") => {
+        const args = [
+          process.execPath,
+          join(ROOT, "tools", "client-probe.ts"),
+          "--host",
+          "127.0.0.1",
+          "--port",
+          String(port),
+          "--mode",
+          mode,
+          "--protocol",
+          String(protocol),
+          "--loader",
+          config.loader,
+          "--clients",
+          String(config.clients),
+          "--timeout-ms",
+          probeTimeoutStr,
+        ];
+        if (fml) args.push("--fml");
+        return args;
+      };
+
+      if (protocol === 340) {
+        const statusProbe = await runSimpleProcess(makeProbeArgs("status"), { cwd: ROOT, timeoutMs });
+        const statusParsed = parseProbeSummary(statusProbe.stdout);
+        fmlMods = statusParsed.fmlMods;
+        const statusOk =
+          statusProbe.exitCode === 0 &&
+          statusParsed.ok &&
+          statusParsed.fmlMods !== null &&
+          (!fml || statusParsed.fmlMods > 0);
+        if (!statusOk) {
+          errors.push(
+            `status probe exit=${statusProbe.exitCode}: ${statusProbe.stderr.trim() || statusProbe.stdout.trim()}`,
+          );
+        }
+
+        const playArgs = makeProbeArgs("play");
+        playArgs.push("--cmd", config.command);
+        const playProbe = await runSimpleProcess(playArgs, { cwd: ROOT, timeoutMs });
+        const playParsed = parseProbeSummary(playProbe.stdout);
+        cmdOk = playParsed.cmdOk;
+        const playOk = playProbe.exitCode === 0 && playParsed.ok && cmdOk;
+        if (!playOk) {
+          errors.push(
+            `play probe exit=${playProbe.exitCode}: ${playProbe.stderr.trim() || playProbe.stdout.trim()}`,
+          );
+        }
+
+        probeMs = statusParsed.elapsedMs + playParsed.elapsedMs;
+        probeOk = statusOk && playOk;
+      } else {
+        const probeArgs = makeProbeArgs("play");
+        probeArgs.push("--test-move", "--test-chest");
+        if (testDim) {
+          probeArgs.push("--test-dim", testDim);
+        }
+        probeArgs.push("--cmd", config.command);
+        const probe = await runSimpleProcess(probeArgs, { cwd: ROOT, timeoutMs });
+        const parsed = parseProbeSummary(probe.stdout);
+        probeMs = parsed.elapsedMs;
+        moveOk = parsed.moveOk;
+        chestOk = parsed.chestOk;
+        cmdOk = parsed.cmdOk;
+        if (testDim) {
+          dimOk = parsed.dimOk;
+        }
+        probeOk =
+          probe.exitCode === 0 &&
+          parsed.ok &&
+          moveOk &&
+          chestOk &&
+          cmdOk &&
+          (!testDim || parsed.dimOk);
+        if (!probeOk) {
+          errors.push(
+            `probe exit=${probe.exitCode}: ${probe.stderr.trim() || probe.stdout.trim()}`,
+          );
+        }
       }
     }
   } catch (e) {
@@ -684,6 +808,11 @@ async function smokeOnePack(
     pack: packDir,
     packLabel,
     loader: config.loader,
+    protocol,
+    fml,
+    ...(fmlMods !== null ? { fmlMods } : {}),
+    ...(testDim ? { testDim, dimOk } : {}),
+    liveTick,
     doctor,
     doctorOk,
     probeOk,

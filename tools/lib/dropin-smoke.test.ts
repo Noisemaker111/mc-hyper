@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { ROOT } from "./machine.ts";
 import {
   ArgError,
+  derivePackLabel,
   diffDirSnapshots,
   formatSmokeTable,
   parseDoctorOutput,
@@ -43,9 +44,25 @@ test("parseDropInSmokeArgs: repeatable --pack, options, and validation errors", 
   const single = parseDropInSmokeArgs(["--pack", "/tmp/one", "--world", "/tmp/w"]);
   expect(single.world).toBe("/tmp/w");
   expect(single.loader).toBe("neoforge");
+  expect(single.protocol).toBe(767);
+  expect(single.fml).toBe(false);
+  expect(single.testDim).toBeUndefined();
+  expect(single.liveTick).toBe(false);
   expect(single.clients).toBe(2);
   expect(single.aotLimit).toBe(2);
   expect(single.command).toBe("/tps");
+
+  const multiEra = parseDropInSmokeArgs([
+    "--pack", "/tmp/one",
+    "--protocol", "340",
+    "--fml",
+    "--test-dim", "nether",
+    "--live-tick",
+  ]);
+  expect(multiEra.protocol).toBe(340);
+  expect(multiEra.fml).toBe(true);
+  expect(multiEra.testDim).toBe("nether");
+  expect(multiEra.liveTick).toBe(true);
 
   expect(parseDropInSmokeArgs(["--help"]).help).toBe(true);
 
@@ -55,6 +72,10 @@ test("parseDropInSmokeArgs: repeatable --pack, options, and validation errors", 
     ["positional"],
     ["--pack", "/tmp/a", "--pack", "/tmp/b", "--world", "/tmp/w"],
     ["--pack", "/tmp/a", "--loader", "unknown"],
+    ["--pack", "/tmp/a", "--protocol", "999"],
+    ["--pack", "/tmp/a", "--protocol", "abc"],
+    ["--pack", "/tmp/a", "--protocol"],
+    ["--pack", "/tmp/a", "--test-dim", "   "],
     ["--pack", "/tmp/a", "--clients", "0"],
     ["--pack", "/tmp/a", "--clients", "abc"],
     ["--pack", "/tmp/a", "--aot-limit", "-1"],
@@ -64,6 +85,12 @@ test("parseDropInSmokeArgs: repeatable --pack, options, and validation errors", 
   for (const argv of badArgvs) {
     expect(() => parseDropInSmokeArgs(argv)).toThrow(ArgError);
   }
+});
+
+test("derivePackLabel: uses parent folder when basename is server", () => {
+  expect(derivePackLabel("/a/b/pack-one/server")).toBe("pack-one");
+  expect(derivePackLabel("/a/b/pack-one/Server/")).toBe("pack-one");
+  expect(derivePackLabel("/a/b/pack-two")).toBe("pack-two");
 });
 
 test("snapshotDirTree + diffDirSnapshots: catches added, modified, and removed files", () => {
@@ -160,11 +187,17 @@ test("parseDoctorOutput: parses realistic doctor output and handles absent field
   });
 });
 
-test("formatSmokeTable: aligned PASS/FAIL rows stay <= 2 KB", () => {
-  const mkRow = (label: string, status: "PASS" | "FAIL"): SmokeRow => ({
+test("formatSmokeTable: aligned 340/fml and 767/neoforge rows stay <= 2 KB", () => {
+  const mkRow = (
+    label: string,
+    status: "PASS" | "FAIL",
+    extra?: Partial<SmokeRow>,
+  ): SmokeRow => ({
     pack: `/tmp/${label}`,
     packLabel: label,
     loader: "neoforge",
+    protocol: 767,
+    fml: false,
     doctor: {
       mods: 10,
       plugins: 1,
@@ -183,11 +216,22 @@ test("formatSmokeTable: aligned PASS/FAIL rows stay <= 2 KB", () => {
     readOnlyClean: status === "PASS",
     diff: { added: [], removed: [], modified: [], clean: status === "PASS" },
     status,
+    ...extra,
   });
 
-  const table = formatSmokeTable([mkRow("pack-alpha", "PASS"), mkRow("pack-beta", "FAIL")]);
+  const table = formatSmokeTable([
+    mkRow("pack-alpha", "PASS", { protocol: 767, loader: "neoforge", testDim: "nether", dimOk: true }),
+    mkRow("pack-legacy", "PASS", { protocol: 340, fml: true, fmlMods: 3 }),
+    mkRow("pack-beta", "FAIL", { protocol: 767, loader: "neoforge", testDim: "end", dimOk: false }),
+  ]);
   expect(table).toContain("pack");
+  expect(table).toContain("proto");
+  expect(table).toContain("dim");
   expect(table).toContain("read_only");
+  expect(table).toContain("767/neoforge");
+  expect(table).toContain("340/fml");
+  expect(table).toContain("nether");
+  expect(table).toContain("end:FAIL");
   expect(table).toContain("PASS");
   expect(table).toContain("FAIL");
   expect(table).toContain("CLEAN");
@@ -267,14 +311,66 @@ test("runs end-to-end dropin-smoke against a synthetic server pack", async () =>
   }
 });
 
-test("CLI --help exits 0 and unknown flags exit 2", () => {
+test("runs live --protocol 340 --fml dropin-smoke against synthetic server when binary is present", async () => {
+  if (!prebuiltServer) {
+    // Binary not built in this checkout; skip live binary check when absent.
+    return;
+  }
+  const packParent = mkdtempSync(join(tmpdir(), "dropin-smoke-112-"));
+  const packDir = join(packParent, "server");
+  const cacheDir = mkdtempSync(join(tmpdir(), "dropin-smoke-112-cache-"));
+  try {
+    mkdirSync(join(packDir, "mods"), { recursive: true });
+    writeFileSync(
+      join(packDir, "server.properties"),
+      "motd=Legacy Smoke Pack\nmax-players=8\nnetwork-compression-threshold=256\nlevel-name=world\nonline-mode=false\n",
+    );
+
+    const result = await runDropInSmoke({
+      packs: [packDir],
+      loader: "vanilla",
+      protocol: 340,
+      fml: true,
+      liveTick: true,
+      clients: 1,
+      aotLimit: 0,
+      command: "/tps",
+      binary: prebuiltServer,
+      cacheDir,
+      help: false,
+      timeoutMs: 10_000,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.rows.length).toBe(1);
+    const row = result.rows[0];
+    expect(row.protocol).toBe(340);
+    expect(row.fml).toBe(true);
+    expect(row.fmlMods).toBeGreaterThan(0);
+    expect(row.doctorOk).toBe(true);
+    expect(row.probeOk).toBe(true);
+    expect(row.cmdOk).toBe(true);
+    expect(row.readOnlyClean).toBe(true);
+    expect(row.status).toBe("PASS");
+  } finally {
+    rmSync(packParent, { recursive: true, force: true });
+    rmSync(cacheDir, { recursive: true, force: true });
+  }
+});
+
+test("CLI --help lists new flags and exits 0; invalid protocol exits 2", () => {
   const help = Bun.spawnSync([process.execPath, join(ROOT, "tools", "dropin-smoke.ts"), "--help"], {
     cwd: ROOT,
     stdout: "pipe",
     stderr: "pipe",
   });
   expect(help.exitCode).toBe(0);
-  expect(help.stdout.toString()).toContain("Usage:");
+  const helpText = help.stdout.toString();
+  expect(helpText).toContain("Usage:");
+  expect(helpText).toContain("--protocol");
+  expect(helpText).toContain("--fml");
+  expect(helpText).toContain("--test-dim");
+  expect(helpText).toContain("--live-tick");
 
   const bad = Bun.spawnSync([process.execPath, join(ROOT, "tools", "dropin-smoke.ts"), "--bogus"], {
     cwd: ROOT,
@@ -282,4 +378,10 @@ test("CLI --help exits 0 and unknown flags exit 2", () => {
     stderr: "pipe",
   });
   expect(bad.exitCode).toBe(2);
+
+  const badProto = Bun.spawnSync(
+    [process.execPath, join(ROOT, "tools", "dropin-smoke.ts"), "--pack", "/tmp/p", "--protocol", "999"],
+    { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
+  );
+  expect(badProto.exitCode).toBe(2);
 });

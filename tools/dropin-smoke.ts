@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Universal multi-pack drop-in smoke CLI:
-//   bun tools/dropin-smoke.ts --pack <dir> [--pack <dir>...] [--world <dir>] [--loader vanilla|neoforge|fabric] [--clients <n>] [--aot-limit <n>] [--command <cmd>] [--binary <path>] [--cache-dir <dir>] [--json <path>] [--help]
+//   bun tools/dropin-smoke.ts --pack <dir> [--pack <dir>...] [--world <dir>] [--protocol <767|340>] [--fml] [--loader vanilla|neoforge|fabric] [--clients <n>] [--aot-limit <n>] [--test-dim <name>] [--live-tick] [--command <cmd>] [--binary <path>] [--cache-dir <dir>] [--json <path>] [--help]
 // Exits 0 only if every pack passes doctor + live client probe + read-only check,
 // 1 on smoke failure, and 2 on invalid CLI arguments.
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -24,7 +24,27 @@ if (import.meta.main) {
   }
 
   if (config.help) {
-    console.log(USAGE);
+    console.log(
+      [
+        USAGE,
+        "",
+        "Options:",
+        "  --pack <dir>            Pack directory to inspect & smoke (repeatable)",
+        "  --world <dir>           External world directory (single --pack only)",
+        "  --protocol <767|340>    Wire protocol version (default: 767)",
+        "  --fml                   Enable legacy FML handshake marker (protocol 340)",
+        "  --loader <name>         Loader channel profile: vanilla|neoforge|fabric (default: neoforge)",
+        "  --clients <n>           Concurrent probe clients (default: 2)",
+        "  --aot-limit <n>         Max classes to AOT compile (default: 2)",
+        "  --test-dim <name>       Test portal respawn into dimension (protocol 767 only, e.g. nether)",
+        "  --live-tick             Enable live 20-TPS background server ticker",
+        "  --command <cmd>         Play-phase command to verify (default: /tps)",
+        "  --binary <path>         Path to mchyper-server binary",
+        "  --cache-dir <dir>       External cache/AOT directory outside pack",
+        "  --json <path>           Write JSON receipt to file",
+        "  --help, -h              Show this help",
+      ].join("\n"),
+    );
     process.exit(0);
   }
 
