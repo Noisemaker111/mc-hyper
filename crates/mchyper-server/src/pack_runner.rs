@@ -22,9 +22,12 @@ use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-use mchyper_aot::object_aot::AotDiskCache;
+use mchyper_aot::IrFunc;
+use mchyper_aot::object_aot::{AotDiskCache, AotObjectCompiler};
+use mchyper_mmt::bundle::{LoadedMethod, load_mod_from_bytes};
 use mchyper_mmt::coexist::{ALL_FAMILIES, CoexistenceAction, CoexistencePlan, analyze_coexistence};
 use mchyper_mmt::loader::{ModLoader, detect_mod_descriptor};
+use mchyper_mmt::map_jsonl::ServerMapCorpus;
 use mchyper_mmt::pack_import::{ServerPackProfile, inspect_existing_server};
 use mchyper_mmt::plugin_bridge::{PluginRegistry, parse_plugin_jar};
 
@@ -761,9 +764,21 @@ pub fn start_dropin_server(
     bind_override: Option<&str>,
     vanilla_mode: bool,
 ) -> Result<(DropInReport, HyperServer), String> {
+    start_dropin_server_with_world_override(dir, bind_override, vanilla_mode, None)
+}
+
+/// [`start_dropin_server`] with an optional external `--world`
+/// override: the given `.mca` directory is hydrated read-safely and
+/// streamed instead of the pack's own level folder.
+pub fn start_dropin_server_with_world_override(
+    dir: &Path,
+    bind_override: Option<&str>,
+    vanilla_mode: bool,
+    world_override: Option<&Path>,
+) -> Result<(DropInReport, HyperServer), String> {
     let report = inspect_pack_dir(dir, None)?;
     let properties = report.properties.clone();
-    let world_dir = report.world_dir.clone();
+    let world_dir = world_override.map_or_else(|| report.world_dir.clone(), Path::to_path_buf);
 
     // Hydrate the real .mca world read-safely; spawn chunks are
     // generated only when the world folder holds no chunks yet.
@@ -875,6 +890,219 @@ fn record_aot_cache_readiness(
     Ok(marker)
 }
 
+/// Default number of mod jars lifted to native `.o` files at drop-in
+/// boot: small enough for a fast `<2s` smoke, configurable via
+/// `--aot-limit <n>` (`0` = marker-only, no compilation).
+pub const DEFAULT_AOT_COMPILE_LIMIT: usize = 4;
+
+/// Per-jar cap on lifted methods compiled at boot, keeping the first
+/// boot fast on large packs; the on-disk cache makes reboots instant
+/// regardless.
+const MAX_AOT_METHODS_PER_JAR: usize = 512;
+
+/// Exact live AOT compilation outcome of one drop-in boot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AotCompileStats {
+    /// Jars whose methods were compiled into a native `.o` on this
+    /// boot (a warm-cache hit counts too: the jar was served from
+    /// disk without recompilation).
+    pub jars_compiled: usize,
+    /// Methods emitted across those `.o` files.
+    pub methods_compiled: usize,
+    /// Jars served from the warm disk cache (`== jars_compiled` on a
+    /// pure warm reboot).
+    pub cache_hits: usize,
+    /// Total emitted `.o` bytes across compiled jars.
+    pub total_o_bytes: usize,
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 (content addressing for the AOT disk
+/// cache; `mchyper-ir` is not a direct dependency of this crate).
+fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    let mut w = [0u32; 64];
+    for chunk in msg.as_chunks::<64>().0 {
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Whether a lifted method belongs to a class the coexistence plan
+/// suppressed (a superseded perf mixin): matches the fully-qualified
+/// class name (slash or dot form) or the qualified `class.method`.
+fn is_suppressed_method(
+    method: &LoadedMethod,
+    suppressed: &std::collections::BTreeSet<String>,
+) -> bool {
+    if suppressed.is_empty() {
+        return false;
+    }
+    let class_dotted = method.class_name.replace('/', ".");
+    if suppressed.contains(&class_dotted) || suppressed.contains(&method.class_name) {
+        return true;
+    }
+    let qualified = format!("{class_dotted}.{}", method.method_name);
+    suppressed.contains(&qualified)
+}
+
+/// Lifts up to `aot_compile_limit` real mod jars from
+/// `<pack_dir>/mods/` (read-only) to unified IR via the `mchyper-mmt`
+/// bundle loader and compiles each into a native `.o` in the
+/// *external* `cache_dir` through
+/// [`AotObjectCompiler::compile_or_load`] (content-addressed by
+/// artifact SHA-256 + suppression-set hash). Classes listed in
+/// `CoexistencePlan.suppressed_mixin_entries` are skipped. A warm
+/// disk cache makes a reboot of the same pack instant hits. Jars
+/// that yield no compilable methods fail soft (skipped, uncounted)
+/// so boot never dies on one bad jar; `limit == 0` is marker-only.
+fn compile_pack_aot(
+    pack_dir: &Path,
+    report: &DropInReport,
+    cache_dir: &Path,
+    aot_compile_limit: usize,
+) -> AotCompileStats {
+    let mut stats = AotCompileStats::default();
+    if aot_compile_limit == 0 {
+        return stats;
+    }
+    let mut jar_paths = Vec::new();
+    collect_files_with_suffix(&pack_dir.join("mods"), ".jar", &mut jar_paths);
+    if jar_paths.is_empty() {
+        return stats;
+    }
+    let suppressed = &report.coexistence.suppressed_mixin_entries;
+    let mut map_seed = String::from("mchyper-dropin-aot-v1\n");
+    for entry in suppressed {
+        map_seed.push_str(entry);
+        map_seed.push('\n');
+    }
+    let map_sha256 = sha256_digest(map_seed.as_bytes());
+    let corpus = ServerMapCorpus::default();
+    let compiler = AotObjectCompiler::new();
+    for jar_path in jar_paths.iter().take(aot_compile_limit) {
+        let Ok(bytes) = std::fs::read(jar_path) else {
+            continue;
+        };
+        let file_name = jar_path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let Ok(loaded) = load_mod_from_bytes(&file_name, &bytes, &corpus) else {
+            continue;
+        };
+        let kept: Vec<&LoadedMethod> = loaded
+            .methods
+            .iter()
+            .filter(|method| !is_suppressed_method(method, suppressed))
+            .take(MAX_AOT_METHODS_PER_JAR)
+            .collect();
+        if kept.is_empty() {
+            continue;
+        }
+        let names: Vec<String> = kept
+            .iter()
+            .map(|method| format!("{}.{}", method.class_name, method.method_name))
+            .collect();
+        let funcs: Vec<(&str, &IrFunc, usize)> = names
+            .iter()
+            .zip(kept.iter())
+            .map(|(name, method)| (name.as_str(), &method.ir, 0usize))
+            .collect();
+        let artifact_sha256 = sha256_digest(&bytes);
+        let module_name = jar_path.file_stem().map_or_else(
+            || "mod".to_string(),
+            |stem| stem.to_string_lossy().into_owned(),
+        );
+        let Ok((_object, summary)) = compiler.compile_or_load(
+            cache_dir,
+            &artifact_sha256,
+            &map_sha256,
+            &module_name,
+            &funcs,
+        ) else {
+            continue;
+        };
+        stats.jars_compiled += 1;
+        stats.methods_compiled += summary.functions_emitted;
+        stats.total_o_bytes += summary.object_bytes;
+        if summary.cache_hit {
+            stats.cache_hits += 1;
+        }
+    }
+    stats
+}
+
 /// Loads every parseable `plugins/*.jar` descriptor under `pack_dir`
 /// (bytes read strictly read-only — nothing inside the pack is ever
 /// written), resolves topological load order via
@@ -933,6 +1161,9 @@ pub struct DropInVanillaSession {
     server: VanillaSessionServer,
     aot_cache_dir: PathBuf,
     aot_cache_marker: PathBuf,
+    aot_stats: AotCompileStats,
+    aot_compile_limit: usize,
+    world_override: Option<PathBuf>,
     loaded_plugins: usize,
     plugin_commands: BTreeMap<String, String>,
 }
@@ -975,16 +1206,62 @@ impl DropInVanillaSession {
         &self.plugin_commands
     }
 
+    /// Live AOT compilation outcome for this boot.
+    pub fn aot_stats(&self) -> AotCompileStats {
+        self.aot_stats
+    }
+
+    /// Jars compiled (or served warm from disk) into native `.o`
+    /// files at this boot.
+    pub fn aot_jars_compiled(&self) -> usize {
+        self.aot_stats.jars_compiled
+    }
+
+    /// Methods emitted into native `.o` files at this boot.
+    pub fn aot_methods_compiled(&self) -> usize {
+        self.aot_stats.methods_compiled
+    }
+
+    /// Jars loaded straight from the warm AOT disk cache.
+    pub fn aot_cache_hits(&self) -> usize {
+        self.aot_stats.cache_hits
+    }
+
+    /// Total native `.o` bytes produced/served at this boot.
+    pub fn aot_total_o_bytes(&self) -> usize {
+        self.aot_stats.total_o_bytes
+    }
+
+    /// Jar compile limit in effect (`0` = marker-only).
+    pub fn aot_compile_limit(&self) -> usize {
+        self.aot_compile_limit
+    }
+
+    /// External `--world` override paired with this pack, if any.
+    pub fn world_override(&self) -> Option<&Path> {
+        self.world_override.as_deref()
+    }
+
+    /// Custom channels negotiated with connecting clients during
+    /// Configuration (see [`VanillaSessionServer::negotiated_channels`]).
+    pub fn negotiated_channels(&self) -> Vec<String> {
+        self.server.negotiated_channels()
+    }
+
     /// Startup banner: coexistence plan plus listen readiness.
     #[must_use]
     pub fn banner(&self) -> String {
         format!(
-            "{}\nmchyper-server listening on {} (pure Rust, zero JVM, drop-in pack, vanilla session) loaded_plugins={} plugin_commands={} aot_cache={}",
+            "{}\nmchyper-server listening on {} (pure Rust, zero JVM, drop-in pack, vanilla session) loaded_plugins={} plugin_commands={} aot_cache={} aot_jars={} aot_methods={} aot_cache_hits={} aot_o_bytes={}",
             format_coexistence_banner(&self.report),
             self.server.addr(),
             self.loaded_plugins,
             self.plugin_commands.len(),
             self.aot_cache_dir.display(),
+            self.aot_stats.jars_compiled,
+            self.aot_stats.methods_compiled,
+            self.aot_stats.cache_hits,
+            self.aot_stats.total_o_bytes,
         )
     }
 
@@ -1010,20 +1287,52 @@ pub fn start_dropin_vanilla_server(
 }
 
 /// [`start_dropin_vanilla_server`] with an explicit external AOT
-/// cache directory (must lie outside the pack folder).
+/// cache directory (must lie outside the pack folder). Live AOT
+/// compilation runs with the default limit
+/// ([`DEFAULT_AOT_COMPILE_LIMIT`]).
 pub fn start_dropin_vanilla_server_with_cache(
     dir: &Path,
     bind_override: Option<&str>,
     aot_cache_dir: Option<&Path>,
+) -> Result<DropInVanillaSession, String> {
+    start_dropin_vanilla_server_with_options(
+        dir,
+        bind_override,
+        aot_cache_dir,
+        None,
+        DEFAULT_AOT_COMPILE_LIMIT,
+    )
+}
+
+/// Full drop-in vanilla boot: [`start_dropin_vanilla_server_with_cache`]
+/// plus an optional external `--world` override (an existing `.mca`
+/// directory opened strictly read-safely and streamed to joining
+/// clients, instead of the pack's own level folder) and an explicit
+/// `aot_compile_limit` (jars lifted to native `.o` files, `0` =
+/// marker-only). Real mod jars compile into the external cache dir —
+/// never inside the pack — with exact stats on the session.
+pub fn start_dropin_vanilla_server_with_options(
+    dir: &Path,
+    bind_override: Option<&str>,
+    aot_cache_dir: Option<&Path>,
+    world_override: Option<&Path>,
+    aot_compile_limit: usize,
 ) -> Result<DropInVanillaSession, String> {
     let cache_dir =
         aot_cache_dir.map_or_else(|| PathBuf::from(".runs/aot-cache"), Path::to_path_buf);
     let report = inspect_pack_dir(dir, None)?;
     let properties = report.properties.clone();
     let marker = record_aot_cache_readiness(dir, &report, &cache_dir)?;
+    // Live native AOT: lift + compile up to `aot_compile_limit` real
+    // mod jars from mods/ into ELF/COFF .o files in the external
+    // cache (suppressed perf-mixin classes skipped). A warm cache
+    // makes a reboot of the same pack ~0 ms hits.
+    let aot_stats = compile_pack_aot(dir, &report, &cache_dir, aot_compile_limit);
     // Live plugin bridge: parse plugins/*.jar read-only, resolve
     // load order, register commands into the vanilla session.
     let (loaded_plugins, plugin_commands) = load_pack_plugin_commands(dir);
+    let effective_world_dir =
+        world_override.map_or_else(|| report.world_dir.clone(), Path::to_path_buf);
     let config = VanillaSessionConfig {
         bind_addr: bind_override.map_or_else(
             || format!("0.0.0.0:{}", properties.server_port),
@@ -1032,7 +1341,7 @@ pub fn start_dropin_vanilla_server_with_cache(
         motd: properties.motd.clone(),
         max_players: properties.max_players,
         compression_threshold: properties.network_compression_threshold,
-        world_dir: Some(report.world_dir.clone()),
+        world_dir: Some(effective_world_dir),
         read_only_pack: true,
         plugin_commands: plugin_commands.clone(),
         desktop_join: true,
@@ -1044,6 +1353,9 @@ pub fn start_dropin_vanilla_server_with_cache(
         server,
         aot_cache_dir: cache_dir,
         aot_cache_marker: marker,
+        aot_stats,
+        aot_compile_limit,
+        world_override: world_override.map(Path::to_path_buf),
         loaded_plugins,
         plugin_commands,
     })
