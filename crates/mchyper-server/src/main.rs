@@ -6,6 +6,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use mchyper_mmt::auto_map::{
     AutoMapRequest, generate_pack_auto_map, load_or_generate_pack_auto_map,
@@ -19,6 +21,7 @@ use mchyper_server::pack_runner::{
     format_dropin_report, inspect_pack_dir, start_dropin_server_with_world_override,
     start_dropin_vanilla_multiplayer, start_dropin_vanilla_with_options, start_dropin_with_options,
 };
+use mchyper_server::rcon::{RconConfig, RconServer};
 use mchyper_server::server::{HyperServer, ServerConfig, serve};
 use mchyper_server::vanilla_session::{VanillaSessionConfig, VanillaSessionServer};
 use mchyper_server::world_store::WorldStore;
@@ -33,12 +36,13 @@ const SERVE_USAGE: &str = concat!(
     "       --generate-world <dir> [--seed <u64>] [--radius <r>]\n",
     "       --bench-4base [--bases 4] [--ticks 100]\n",
     "       --serve --vanilla --bind <addr> [--world <dir>] [--max-ticks <n>] [--save-world] [--multiplayer]\n",
-    "       [--live-tick] [--live-tick-ms <ms>]\n",
+    "       [--live-tick] [--live-tick-ms <ms>] [--rcon-bind <addr>] [--rcon-password <secret>]\n",
     "       --doctor <pack-dir> [--map <map.jsonl>]\n",
     "       --auto-map <pack-dir> (--out <jsonl-path> | --cache-dir <dir>) [--max-jars <n>]\n",
     "       --serve --pack <pack-dir> [--bind <addr>] [--vanilla] [--multiplayer] [--max-ticks <n>]\n",
     "       [--world <world-dir>] [--aot-limit <n>] [--aot-cache <dir>] [--auto-map-limit <n>]\n",
     "       [--live-tick] [--live-tick-ms <ms>] [--sync-content] [--save-world]\n",
+    "       [--rcon-bind <addr>] [--rcon-password <secret>]\n",
     "       --bench-scale [--ticks 100]"
 );
 
@@ -89,6 +93,24 @@ fn clean_cli_path(raw: &str) -> PathBuf {
     PathBuf::from(raw.trim())
 }
 
+fn resolve_rcon_config(
+    rcon_bind: Option<String>,
+    rcon_password: Option<String>,
+) -> Result<Option<RconConfig>, &'static str> {
+    match (rcon_bind, rcon_password) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err("--rcon-bind requires --rcon-password"),
+        (Some(bind), Some(_)) if bind.trim().is_empty() => Err("--rcon-bind must not be empty"),
+        (_, Some(password)) if password.trim().is_empty() => {
+            Err("--rcon-password must not be empty")
+        }
+        (bind, Some(password)) => Ok(Some(RconConfig {
+            bind_addr: bind.unwrap_or_else(|| "127.0.0.1:0".to_string()),
+            password,
+        })),
+    }
+}
+
 fn run_serve(args: &[String]) -> ExitCode {
     let mut config = ServerConfig::default();
     let mut vanilla = false;
@@ -102,6 +124,8 @@ fn run_serve(args: &[String]) -> ExitCode {
     let mut aot_cache_dir: Option<PathBuf> = None;
     let mut auto_map_limit: Option<usize> = None;
     let mut live_tick_interval_ms: Option<u64> = None;
+    let mut rcon_bind: Option<String> = None;
+    let mut rcon_password: Option<String> = None;
     let mut index = 0usize;
     while index < args.len() {
         let flag = args[index].as_str();
@@ -109,7 +133,8 @@ fn run_serve(args: &[String]) -> ExitCode {
         match flag {
             "--bind" | "--world" | "--motd" | "--max-ticks" | "--max-players"
             | "--view-distance" | "--mods" | "--map" | "--pack" | "--aot-limit"
-            | "--aot-cache" | "--auto-map-limit" | "--live-tick-ms" => {
+            | "--aot-cache" | "--auto-map-limit" | "--live-tick-ms" | "--rcon-bind"
+            | "--rcon-password" => {
                 let Some(value) = args.get(index) else {
                     return usage_error(&format!("missing value for {flag}"));
                 };
@@ -163,6 +188,8 @@ fn run_serve(args: &[String]) -> ExitCode {
                             return usage_error(&format!("invalid --live-tick-ms value: {error}"));
                         }
                     },
+                    "--rcon-bind" => rcon_bind = Some(value.clone()),
+                    "--rcon-password" => rcon_password = Some(value.clone()),
                     _ => return usage_error(&format!("unknown flag: {flag}")),
                 }
             }
@@ -175,6 +202,10 @@ fn run_serve(args: &[String]) -> ExitCode {
             _ => return usage_error(&format!("unknown flag: {flag}")),
         }
     }
+    let rcon_config = match resolve_rcon_config(rcon_bind, rcon_password) {
+        Ok(cfg) => cfg,
+        Err(message) => return usage_error(message),
+    };
     // Drop-in mode: boot directly on an existing server folder,
     // inheriting its server.properties; pack files are never saved over.
     if let Some(pack_dir) = pack_dir {
@@ -191,7 +222,11 @@ fn run_serve(args: &[String]) -> ExitCode {
             sync_content,
             save_world,
             multiplayer,
+            rcon_config,
         );
+    }
+    if !vanilla && rcon_config.is_some() {
+        return usage_error("--rcon-password requires --vanilla or --pack --vanilla");
     }
     // A fresh empty `--world` dir gets playable procedural terrain
     // before the server opens it, so first boot streams real chunks.
@@ -221,6 +256,7 @@ fn run_serve(args: &[String]) -> ExitCode {
             save_world,
             multiplayer,
             live_tick_interval_ms,
+            rcon_config,
         );
     }
     match serve(config, max_ticks) {
@@ -253,6 +289,7 @@ fn run_serve_vanilla(
     save_world: bool,
     multiplayer: bool,
     live_tick_interval_ms: Option<u64>,
+    rcon_config: Option<RconConfig>,
 ) -> ExitCode {
     let session_config = VanillaSessionConfig {
         bind_addr: config.bind_addr.clone(),
@@ -266,6 +303,24 @@ fn run_serve_vanilla(
     };
     match VanillaSessionServer::start_with_config(session_config) {
         Ok(server) => {
+            let server = Arc::new(server);
+            let rcon_server = match rcon_config {
+                Some(rcon_cfg) => match RconServer::start_attached_to_vanilla(
+                    rcon_cfg.bind_addr,
+                    rcon_cfg.password,
+                    Arc::clone(&server),
+                ) {
+                    Ok(rcon) => Some(rcon),
+                    Err(error) => {
+                        eprintln!("mchyper-server rcon failed: {error}");
+                        if let Ok(owned) = Arc::try_unwrap(server) {
+                            owned.shutdown();
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
             let live_tick_suffix = live_tick_interval_ms
                 .map(|ms| format!(" live_tick_ms={ms}"))
                 .unwrap_or_default();
@@ -274,8 +329,16 @@ fn run_serve_vanilla(
                 server.addr(),
                 server.chunk_packets().len()
             );
+            if let Some(ref rcon) = rcon_server {
+                println!("rcon listening: {}", rcon.addr());
+            }
             wait_for_max_ticks(max_ticks);
-            server.shutdown();
+            if let Some(mut rcon) = rcon_server {
+                rcon.stop();
+            }
+            if let Ok(owned) = Arc::try_unwrap(server) {
+                owned.shutdown();
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -501,11 +564,123 @@ fn is_path_inside_lex_or_canon(target: &Path, dir: &Path) -> bool {
     false
 }
 
+fn route_vanilla_rcon_command(cmd: &str, server: &VanillaSessionServer) -> String {
+    let token = cmd
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+
+    match token.as_str() {
+        "tps" => {
+            let snap = server.telemetry_snapshot(1);
+            let live_ticks = server.live_ticks_executed();
+            format!(
+                "MC Hyper /tps: TPS={:.2} MSPT mean={:.2}ms p50={:.2}ms p95={:.2}ms max={:.2}ms | ticks={} live_ticks={}",
+                snap.tps,
+                snap.mean_mspt,
+                snap.p50_mspt,
+                snap.p95_mspt,
+                snap.max_mspt,
+                snap.window_ticks,
+                live_ticks,
+            )
+        }
+        "profiler" | "spark" => {
+            let snap = server.telemetry_snapshot(3);
+            let live_ticks = server.live_ticks_executed();
+            let top_chunks = if snap.top_hotspots.is_empty() {
+                "none".to_string()
+            } else {
+                snap.top_hotspots
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "({},{}) {}us (e={},be={})",
+                            c.chunk.x, c.chunk.z, c.total_us, c.entity_count, c.block_entity_count
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            format!(
+                "MC Hyper profiler: tps={:.2} p50={:.2}ms p95={:.2}ms subsystems(islands={}us mods={}us net={}us save={}us) top_chunks=[{}] ticks={} live_ticks={}",
+                snap.tps,
+                snap.p50_mspt,
+                snap.p95_mspt,
+                snap.subsystem_avg_us.world_islands_us,
+                snap.subsystem_avg_us.native_mods_us,
+                snap.subsystem_avg_us.network_us,
+                snap.subsystem_avg_us.save_flush_us,
+                top_chunks,
+                snap.window_ticks,
+                live_ticks,
+            )
+        }
+        "mc-hyper" => "[MC Hyper] /mc-hyper: pure-Rust zero-JVM Minecraft 1.21.1".to_string(),
+        "status" => {
+            let snap = server.telemetry_snapshot(1);
+            format!(
+                "MC Hyper status: addr={} players={}/{} tps={:.2} ticks={} live_ticks={} block_changes={}",
+                server.addr(),
+                server.online_players(),
+                server.config().max_players,
+                snap.tps,
+                snap.window_ticks,
+                server.live_ticks_executed(),
+                server.block_changes(),
+            )
+        }
+        "players" | "list" => format!(
+            "There are {} of a max of {} players online",
+            server.online_players(),
+            server.config().max_players,
+        ),
+        _ => format!("command received: {cmd}"),
+    }
+}
+
+fn wait_for_max_ticks_with_rcon(
+    max_ticks: Option<u64>,
+    cmd_rx: &mpsc::Receiver<(String, mpsc::Sender<String>)>,
+    server: &VanillaSessionServer,
+) {
+    let mut ticks: u64 = 0;
+    let tick_period = Duration::from_millis(50);
+    loop {
+        let deadline = Instant::now() + tick_period;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match cmd_rx.recv_timeout(remaining) {
+                Ok((cmd, reply_tx)) => {
+                    let reply = route_vanilla_rcon_command(&cmd, server);
+                    if reply_tx.send(reply).is_err() {
+                        eprintln!("rcon client disconnected before reply delivery");
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        ticks += 1;
+        if let Some(limit) = max_ticks
+            && ticks >= limit
+        {
+            break;
+        }
+    }
+}
+
 fn finish_dropin_session(
     session: DropInVanillaSession,
     pack_dir: &Path,
     max_ticks: Option<u64>,
     live_tick_interval_ms: Option<u64>,
+    rcon_config: Option<RconConfig>,
 ) -> ExitCode {
     println!("{}", format_dropin_report(session.report()));
     println!("{}", session.banner());
@@ -526,7 +701,37 @@ fn finish_dropin_session(
             summary.elapsed_ms,
         );
     }
-    wait_for_max_ticks(max_ticks);
+    if let Some(rcon_cfg) = rcon_config {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<(String, mpsc::Sender<String>)>();
+        let shared_tx = Arc::new(Mutex::new(cmd_tx));
+        let handler: Arc<dyn Fn(&str) -> String + Send + Sync> = Arc::new(move |cmd| {
+            let (reply_tx, reply_rx) = mpsc::channel::<String>();
+            let send_res = shared_tx
+                .lock()
+                .map_err(|_| ())
+                .and_then(|guard| guard.send((cmd.to_string(), reply_tx)).map_err(|_| ()));
+            if send_res.is_err() {
+                return "server shutting down".to_string();
+            }
+            reply_rx
+                .recv()
+                .unwrap_or_else(|_| "server shutting down".to_string())
+        });
+        let mut rcon = match RconServer::start(rcon_cfg, handler) {
+            Ok(rcon) => rcon,
+            Err(error) => {
+                eprintln!("mchyper-server rcon failed: {error}");
+                session.shutdown();
+                return ExitCode::FAILURE;
+            }
+        };
+        println!("rcon listening: {}", rcon.addr());
+        wait_for_max_ticks_with_rcon(max_ticks, &cmd_rx, session.server());
+        drop(cmd_rx);
+        rcon.stop();
+    } else {
+        wait_for_max_ticks(max_ticks);
+    }
     session.shutdown();
     ExitCode::SUCCESS
 }
@@ -548,6 +753,7 @@ fn run_serve_pack_vanilla(
     sync_content: bool,
     save_world: bool,
     multiplayer: bool,
+    rcon_config: Option<RconConfig>,
 ) -> ExitCode {
     let options = DropInVanillaOptions {
         bind_override: bind_override.map(str::to_string),
@@ -563,7 +769,7 @@ fn run_serve_pack_vanilla(
         start_dropin_vanilla_with_options(pack_dir, options)
     };
     match session_result {
-        Ok(session) => finish_dropin_session(session, pack_dir, max_ticks, None),
+        Ok(session) => finish_dropin_session(session, pack_dir, max_ticks, None, rcon_config),
         Err(error) => {
             eprintln!("mchyper-server failed: {error}");
             ExitCode::FAILURE
@@ -588,6 +794,7 @@ fn run_serve_pack(
     sync_content: bool,
     save_world: bool,
     multiplayer: bool,
+    rcon_config: Option<RconConfig>,
 ) -> ExitCode {
     if aot_cache_dir.is_some() || auto_map_limit.is_some() || live_tick_interval_ms.is_some() {
         let options = DropInOptions {
@@ -602,9 +809,13 @@ fn run_serve_pack(
             live_tick_interval_ms,
         };
         return match start_dropin_with_options(pack_dir, options) {
-            Ok(session) => {
-                finish_dropin_session(session, pack_dir, max_ticks, live_tick_interval_ms)
-            }
+            Ok(session) => finish_dropin_session(
+                session,
+                pack_dir,
+                max_ticks,
+                live_tick_interval_ms,
+                rcon_config,
+            ),
             Err(error) => {
                 eprintln!("mchyper-server failed: {error}");
                 ExitCode::FAILURE
@@ -624,7 +835,11 @@ fn run_serve_pack(
             sync_content,
             save_world,
             multiplayer,
+            rcon_config,
         );
+    }
+    if rcon_config.is_some() {
+        return usage_error("--rcon-password requires --vanilla");
     }
     match start_dropin_server_with_world_override(pack_dir, bind_override, vanilla, world_override)
     {
