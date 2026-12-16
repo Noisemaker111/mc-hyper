@@ -11,6 +11,7 @@ pub mod content_registry;
 pub mod events;
 pub mod f2345;
 pub mod f6_to_f12;
+pub mod kubejs_recipes;
 pub mod loader;
 pub mod map_jsonl;
 pub mod mixin;
