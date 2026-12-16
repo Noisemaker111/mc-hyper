@@ -10,6 +10,7 @@ pub mod interaction_1_21_1;
 pub mod legacy_1_12_2;
 pub mod loopback;
 pub mod modded_sync;
+pub mod neoforge_1_21_1;
 pub mod packets;
 pub mod plugin_channel;
 pub mod vanilla_1_21_1;
