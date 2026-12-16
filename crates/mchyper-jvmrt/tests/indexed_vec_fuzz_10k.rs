@@ -168,6 +168,116 @@ fn run_fuzz(seed: u64) {
     }
 }
 
+/// Alternating contains/push/pop/swap_remove/index_of/last_index_of/
+/// positions_of pattern against a reference `Vec<u16>` for 10,000
+/// steps. The very first `contains` warms the incremental index, so
+/// every later step exercises the O(1) warm paths (no rebuilds):
+/// any stale or unsorted position shows up as a divergence here.
+#[test]
+fn alternating_warm_index_10k_bit_identical() {
+    let mut rng = SplitMix64::new(0x5A5A_5A5A_10AA_0003);
+    let mut indexed: IndexedVec<u16> = IndexedVec::new();
+    let mut reference: Vec<u16> = Vec::new();
+    let mut pops = 0_u64;
+    let mut swap_removes = 0_u64;
+
+    for step in 0..STEPS {
+        let value = rng.next_below(DOMAIN) as u16;
+
+        // contains -> (warm) push -> queries, every single step.
+        assert_eq!(
+            indexed.contains(&value),
+            reference.contains(&value),
+            "contains pre-push diverged at step {step}"
+        );
+        indexed.push(value);
+        reference.push(value);
+        assert_eq!(
+            indexed.contains(&value),
+            reference.contains(&value),
+            "contains post-push diverged at step {step}"
+        );
+        assert_eq!(
+            indexed.index_of(&value),
+            reference.iter().position(|&v| v == value),
+            "index_of diverged at step {step}"
+        );
+        assert_eq!(
+            indexed.last_index_of(&value),
+            reference.iter().rposition(|&v| v == value),
+            "last_index_of diverged at step {step}"
+        );
+        assert_eq!(
+            indexed.positions_of(&value),
+            ref_positions(&reference, value).as_slice(),
+            "positions_of diverged at step {step}"
+        );
+
+        // Periodically shrink through the warm pop / swap_remove paths.
+        match step % 7 {
+            0 => {
+                assert_eq!(
+                    indexed.pop(),
+                    reference.pop(),
+                    "warm pop diverged at step {step}"
+                );
+                pops += 1;
+            }
+            1 if !reference.is_empty() => {
+                let index = rng.next_below(reference.len() as u64) as usize;
+                assert_eq!(
+                    indexed.swap_remove(index),
+                    reference.swap_remove(index),
+                    "warm swap_remove diverged at step {step}"
+                );
+                swap_removes += 1;
+            }
+            _ => {}
+        }
+
+        // Full-domain positions must stay bit-identical and strictly
+        // ascending after every mutation, warm path included.
+        for probe in 0..DOMAIN as u16 {
+            let expected = ref_positions(&reference, probe);
+            assert!(
+                expected.windows(2).all(|pair| pair[0] < pair[1]),
+                "reference positions unsorted at step {step}"
+            );
+            assert_eq!(
+                indexed.positions_of(&probe),
+                expected.as_slice(),
+                "positions_of({probe}) diverged at step {step}"
+            );
+            assert_eq!(
+                indexed.count_of(&probe),
+                expected.len(),
+                "count_of({probe}) diverged at step {step}"
+            );
+            assert_eq!(
+                indexed.index_of(&probe),
+                expected.first().copied(),
+                "index_of({probe}) diverged at step {step}"
+            );
+            assert_eq!(
+                indexed.last_index_of(&probe),
+                expected.last().copied(),
+                "last_index_of({probe}) diverged at step {step}"
+            );
+        }
+        assert_eq!(
+            indexed.items(),
+            reference.as_slice(),
+            "items diverged at step {step}"
+        );
+        assert_eq!(indexed.len(), reference.len(), "len diverged at step {step}");
+    }
+
+    // Non-zero proof the warm shrink paths actually ran.
+    assert!(pops > 0, "warm pop never ran");
+    assert!(swap_removes > 0, "warm swap_remove never ran");
+    assert!(!reference.is_empty(), "list must end populated");
+}
+
 #[test]
 fn indexed_vec_fuzz_10k_seed_8849_0001() {
     run_fuzz(0x8849_0001);

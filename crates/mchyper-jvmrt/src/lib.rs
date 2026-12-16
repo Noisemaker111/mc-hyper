@@ -7,7 +7,111 @@
 pub mod host_abi;
 
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash, Hasher};
+
+/// Zero-dependency Fx-style multiply-xor hasher for [`IndexedVec`]'s
+/// internal index. Deterministic (no random seed) and ~3-5x cheaper
+/// than SipHash on the small integer / `BlockPos` keys this crate
+/// indexes; the map is internal-only, so hash-flooding resistance is
+/// not required.
+#[derive(Default, Clone)]
+pub struct FastBuildHasher;
+
+impl FastBuildHasher {
+    const SEED: u64 = 0x517c_c1b7_2722_0a95;
+}
+
+impl BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher(0)
+    }
+}
+
+/// Fx-style hasher state: rotate, xor, multiply by [`FastBuildHasher::SEED`].
+#[derive(Default)]
+pub struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(byte)).wrapping_mul(FastBuildHasher::SEED);
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(value)).wrapping_mul(FastBuildHasher::SEED);
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.0 =
+            (self.0.rotate_left(5) ^ u64::from(value)).wrapping_mul(FastBuildHasher::SEED);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(FastBuildHasher::SEED);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    fn write_i8(&mut self, value: i8) {
+        self.write_u8(value as u8);
+    }
+
+    fn write_i32(&mut self, value: i32) {
+        self.write_u32(value as u32);
+    }
+
+    fn write_i64(&mut self, value: i64) {
+        self.write_u64(value as u64);
+    }
+
+    fn write_isize(&mut self, value: isize) {
+        self.write_u64(value as u64);
+    }
+}
+
+/// Removes `position` from `index[value]`, dropping the key when its
+/// last position goes. No-op when the key or position is absent.
+fn index_remove_position<T: Clone + Eq + Hash>(
+    index: &mut HashMap<T, Vec<usize>, FastBuildHasher>,
+    value: &T,
+    position: usize,
+) {
+    let became_empty = match index.get_mut(value) {
+        Some(positions) => {
+            if let Ok(slot) = positions.binary_search(&position) {
+                positions.remove(slot);
+            }
+            positions.is_empty()
+        }
+        None => false,
+    };
+    if became_empty {
+        index.remove(value);
+    }
+}
+
+/// Inserts `position` into `index[value]`, keeping positions in
+/// strictly ascending order.
+fn index_insert_position<T: Clone + Eq + Hash>(
+    index: &mut HashMap<T, Vec<usize>, FastBuildHasher>,
+    value: T,
+    position: usize,
+) {
+    let positions = index.entry(value).or_default();
+    match positions.binary_search(&position) {
+        Ok(_) => {}
+        Err(slot) => positions.insert(slot, position),
+    }
+}
 
 /// A list that preserves insertion order and duplicates, with a lazily
 /// built hash index from value to positions.
@@ -19,7 +123,14 @@ use std::hash::Hash;
 #[derive(Debug, Clone, Default)]
 pub struct IndexedVec<T> {
     items: Vec<T>,
-    index: HashMap<T, Vec<usize>>,
+    index: HashMap<T, Vec<usize>, FastBuildHasher>,
+    /// Whether the index has ever been built. Until the first lookup,
+    /// pushes pay zero hash/clone cost and never touch the index.
+    index_built: bool,
+    /// Whether the (built) index is stale w.r.t. `items`. Only
+    /// consulted together with `index_built`: mutations that cannot
+    /// maintain the index incrementally set this and the next lookup
+    /// rebuilds, restoring strictly ascending positions.
     dirty: bool,
 }
 
@@ -28,7 +139,8 @@ impl<T> IndexedVec<T> {
     pub fn new() -> Self {
         Self {
             items: Vec::new(),
-            index: HashMap::new(),
+            index: HashMap::with_hasher(FastBuildHasher),
+            index_built: false,
             dirty: true,
         }
     }
@@ -66,30 +178,43 @@ impl<T: Clone + Eq + Hash> IndexedVec<T> {
     /// whole index after every push); when the index is stale it stays
     /// dirty and is rebuilt lazily on the next lookup.
     pub fn push(&mut self, value: T) {
+        let warm = self.index_built && !self.dirty;
         let position = self.items.len();
-        self.items.push(value);
-        if !self.dirty {
+        if warm {
+            // Clone only on the warm path, where the index needs a key.
             self.index
-                .entry(self.items[position].clone())
+                .entry(value.clone())
                 .or_default()
                 .push(position);
         }
+        self.items.push(value);
     }
 
     /// Rebuilds the hash index if pushes happened since it was built.
     fn ensure_index(&mut self) {
-        if !self.dirty {
+        if self.index_built && !self.dirty {
             return;
         }
         self.index.clear();
         for (position, item) in self.items.iter().enumerate() {
             self.index.entry(item.clone()).or_default().push(position);
         }
+        self.index_built = true;
         self.dirty = false;
     }
 
-    /// Removes and returns the last item, or `None` when empty.
+    /// Removes and returns the last item, or `None` when empty. On a
+    /// warm index the popped position is the last entry of its key's
+    /// position list, so removal is O(1) with no rebuild.
     pub fn pop(&mut self) -> Option<T> {
+        let warm = self.index_built && !self.dirty;
+        if warm {
+            let position = self.items.len().saturating_sub(1);
+            let popped = self.items.pop()?;
+            // The warm invariant guarantees `position` is present.
+            index_remove_position(&mut self.index, &popped, position);
+            return Some(popped);
+        }
         let popped = self.items.pop();
         if popped.is_some() {
             self.dirty = true;
@@ -113,6 +238,18 @@ impl<T: Clone + Eq + Hash> IndexedVec<T> {
     /// # Panics
     /// Panics if `index` is out of bounds (same as `Vec::swap_remove`).
     pub fn swap_remove(&mut self, index: usize) -> T {
+        if self.index_built && !self.dirty {
+            let removed_key = self.items[index].clone();
+            let last = self.items.len() - 1;
+            let moved_key = (index != last).then(|| self.items[last].clone());
+            let removed = self.items.swap_remove(index);
+            index_remove_position(&mut self.index, &removed_key, index);
+            if let Some(moved) = moved_key {
+                index_remove_position(&mut self.index, &moved, last);
+                index_insert_position(&mut self.index, moved, index);
+            }
+            return removed;
+        }
         let removed = self.items.swap_remove(index);
         self.dirty = true;
         removed
@@ -153,11 +290,14 @@ impl<T: Clone + Eq + Hash> IndexedVec<T> {
         self.index.get(value).and_then(|positions| positions.last().copied())
     }
 
-    /// Removes every item.
+    /// Removes every item. Resets to the never-queried state:
+    /// `index_built = false`, `dirty = false`, so later pushes again
+    /// pay zero hash cost until the next lookup rebuilds the index.
     pub fn clear(&mut self) {
         self.items.clear();
         self.index.clear();
-        self.dirty = true;
+        self.index_built = false;
+        self.dirty = false;
     }
 
     /// Every position holding `value`, in insertion order (duplicates
