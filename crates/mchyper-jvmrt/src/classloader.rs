@@ -1,0 +1,1653 @@
+//! Pure-Rust JVM mod class loader: loads raw `.class` bytecode
+//! directly, builds inherited instance-field layouts and virtual
+//! dispatch tables, maintains a `(class, field)` static store, runs
+//! each class's `<clinit>` exactly once (superclass first), and
+//! executes JVM bytecode with a stack interpreter. Calls to classes
+//! that are not loaded (Minecraft / JDK APIs) fail over to native
+//! shims registered per `(owner, name, descriptor)`; a shim runs in
+//! Rust against the live [`McRuntime`] and may mutate it.
+
+use crate::heap::{ClassId, JValue, ObjHandle};
+use crate::mc_thunks::McRuntime;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// A native bridge into [`McRuntime`]: receives the argument values
+/// (with the receiver prepended for instance methods) and returns the
+/// method result (`None` for `void`).
+pub type NativeShimFn =
+    Arc<dyn Fn(&mut McRuntime, &[JValue]) -> Result<Option<JValue>, String> + Send + Sync>;
+
+/// Why loading, linking, or executing a class failed. Every variant
+/// fails closed: no partial state is committed on the failing path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClassLoadError {
+    /// The named class is not loaded.
+    ClassNotFound(String),
+    /// The named method does not exist (and no shim is registered).
+    MethodNotFound(String),
+    /// The named field does not exist on the class.
+    FieldNotFound(String),
+    /// Malformed classfile or unsupported/illegal bytecode.
+    InvalidBytecode(String),
+    /// Re-entrant `<clinit>` or a cyclic class hierarchy.
+    ClinitCycle(String),
+    /// A registered native shim returned an error.
+    NativeBridgeError(String),
+    /// The operand stack was empty when a value was required.
+    StackUnderflow,
+    /// Execution exceeded the per-frame step budget.
+    StepLimitExceeded,
+}
+
+impl std::fmt::Display for ClassLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ClassNotFound(name) => write!(f, "class not found: {name}"),
+            Self::MethodNotFound(name) => write!(f, "method not found: {name}"),
+            Self::FieldNotFound(name) => write!(f, "field not found: {name}"),
+            Self::InvalidBytecode(msg) => write!(f, "invalid bytecode: {msg}"),
+            Self::ClinitCycle(name) => write!(f, "class initialization cycle: {name}"),
+            Self::NativeBridgeError(msg) => write!(f, "native bridge error: {msg}"),
+            Self::StackUnderflow => write!(f, "operand stack underflow"),
+            Self::StepLimitExceeded => write!(f, "step limit exceeded"),
+        }
+    }
+}
+
+impl std::error::Error for ClassLoadError {}
+
+/// One constant-pool entry. Index 0 of [`LoadedClass::const_pool`] is
+/// a dummy `Unused` slot, and wide entries (`Long`/`Double`) are
+/// followed by an `Unused` slot, so pool indices match the file.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CpEntry {
+    /// Padding slot (index 0 and the tail of wide entries).
+    Unused,
+    /// `CONSTANT_Utf8`.
+    Utf8(String),
+    /// `CONSTANT_Integer`.
+    Integer(i32),
+    /// `CONSTANT_Float`.
+    Float(f32),
+    /// `CONSTANT_Long` (occupies two indices).
+    Long(i64),
+    /// `CONSTANT_Double` (occupies two indices).
+    Double(f64),
+    /// `CONSTANT_Class`.
+    Class {
+        /// Index of the `Utf8` internal class name.
+        name_index: u16,
+    },
+    /// `CONSTANT_String`.
+    String {
+        /// Index of the `Utf8` string payload.
+        string_index: u16,
+    },
+    /// `CONSTANT_Fieldref`.
+    Fieldref {
+        /// Index of the `Class` entry.
+        class_index: u16,
+        /// Index of the `NameAndType` entry.
+        name_and_type_index: u16,
+    },
+    /// `CONSTANT_Methodref`.
+    Methodref {
+        /// Index of the `Class` entry.
+        class_index: u16,
+        /// Index of the `NameAndType` entry.
+        name_and_type_index: u16,
+    },
+    /// `CONSTANT_InterfaceMethodref`.
+    InterfaceMethodref {
+        /// Index of the `Class` entry.
+        class_index: u16,
+        /// Index of the `NameAndType` entry.
+        name_and_type_index: u16,
+    },
+    /// `CONSTANT_NameAndType`.
+    NameAndType {
+        /// Index of the `Utf8` member name.
+        name_index: u16,
+        /// Index of the `Utf8` descriptor.
+        descriptor_index: u16,
+    },
+    /// `CONSTANT_MethodHandle`.
+    MethodHandle {
+        /// Reference kind byte.
+        kind: u8,
+        /// Index of the referenced pool entry.
+        index: u16,
+    },
+    /// `CONSTANT_MethodType`.
+    MethodType {
+        /// Index of the `Utf8` descriptor.
+        descriptor_index: u16,
+    },
+    /// `CONSTANT_Dynamic`.
+    Dynamic {
+        /// Bootstrap method attribute index.
+        bootstrap: u16,
+        /// Index of the `NameAndType` entry.
+        index: u16,
+    },
+    /// `CONSTANT_InvokeDynamic`.
+    InvokeDynamic {
+        /// Bootstrap method attribute index.
+        bootstrap: u16,
+        /// Index of the `NameAndType` entry.
+        index: u16,
+    },
+    /// `CONSTANT_Module`.
+    Module {
+        /// Index of the `Utf8` module name.
+        index: u16,
+    },
+    /// `CONSTANT_Package`.
+    Package {
+        /// Index of the `Utf8` package name.
+        index: u16,
+    },
+}
+
+/// One declared field of a loaded class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldMeta {
+    /// Field name.
+    pub name: String,
+    /// Field descriptor (e.g. `I`, `Ljava/lang/String;`).
+    pub descriptor: String,
+    /// Whether the field is `static`.
+    pub is_static: bool,
+}
+
+/// One declared method's bytecode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodCode {
+    /// Method name (`<init>` / `<clinit>` for constructors).
+    pub name: String,
+    /// Method descriptor (e.g. `(II)I`).
+    pub descriptor: String,
+    /// Whether the method is `static`.
+    pub is_static: bool,
+    /// `max_locals` from the `Code` attribute (0 when abstract).
+    pub max_locals: u16,
+    /// Raw bytecode bytes (empty when the method has no `Code`).
+    pub code: Vec<u8>,
+}
+
+/// One parsed `.class` file plus its computed layout/dispatch data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedClass {
+    /// Internal name (e.g. `mod/FastMachine`).
+    pub name: String,
+    /// Superclass internal name, if any.
+    pub super_name: Option<String>,
+    /// Direct interface internal names.
+    pub interfaces: Vec<String>,
+    /// Constant pool; entry `i` is at index `i` (index 0 is padding).
+    pub const_pool: Vec<CpEntry>,
+    /// Declared fields in file order.
+    pub fields: Vec<FieldMeta>,
+    /// Declared methods in file order.
+    pub methods: Vec<MethodCode>,
+    /// Inherited instance layout: field name -> slot, superclass
+    /// fields occupy the lowest slots, subclass fields follow.
+    pub instance_field_slots: BTreeMap<String, usize>,
+    /// Virtual dispatch: `(name, descriptor)` -> defining class.
+    pub vtable: BTreeMap<(String, String), String>,
+}
+
+/// Per-frame bytecode step budget; exceeding it fails closed.
+const STEP_LIMIT: u64 = 1_000_000;
+/// First class id handed to loader-defined classes.
+const FIRST_CUSTOM_CLASS_ID: u32 = 100;
+
+fn invalid(msg: impl Into<String>) -> ClassLoadError {
+    ClassLoadError::InvalidBytecode(msg.into())
+}
+
+fn default_value(descriptor: &str) -> JValue {
+    match descriptor.chars().next() {
+        Some('Z') | Some('B') | Some('C') | Some('S') | Some('I') => JValue::I32(0),
+        Some('J') => JValue::I64(0),
+        Some('F') | Some('D') => JValue::F64(0.0),
+        _ => JValue::Null,
+    }
+}
+
+/// Number of argument values in a method descriptor (wide types are
+/// one [`JValue`] word in this runtime).
+fn method_param_count(descriptor: &str) -> Result<usize, ClassLoadError> {
+    let bytes = descriptor.as_bytes();
+    if bytes.first() != Some(&b'(') {
+        return Err(invalid(format!("bad method descriptor: {descriptor}")));
+    }
+    let mut count = 0_usize;
+    let mut i = 1_usize;
+    while i < bytes.len() && bytes[i] != b')' {
+        match bytes[i] {
+            b'[' => {
+                while i < bytes.len() && bytes[i] == b'[' {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'L' {
+                    while i < bytes.len() && bytes[i] != b';' {
+                        i += 1;
+                    }
+                }
+                i += 1;
+            }
+            b'L' => {
+                while i < bytes.len() && bytes[i] != b';' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'Z' | b'B' | b'C' | b'S' | b'I' | b'J' | b'F' | b'D' => i += 1,
+            other => {
+                return Err(invalid(format!(
+                    "bad descriptor byte {} in {descriptor}",
+                    other as char
+                )));
+            }
+        }
+        count += 1;
+    }
+    if i >= bytes.len() {
+        return Err(invalid(format!("unterminated descriptor: {descriptor}")));
+    }
+    Ok(count)
+}
+
+fn method_return_type(descriptor: &str) -> Result<char, ClassLoadError> {
+    let ret = descriptor
+        .rsplit(')')
+        .next()
+        .and_then(|tail| tail.chars().next())
+        .ok_or_else(|| invalid(format!("bad method descriptor: {descriptor}")))?;
+    Ok(ret)
+}
+
+fn cp_utf8(cp: &[CpEntry], index: u16) -> Result<String, ClassLoadError> {
+    match cp.get(usize::from(index)) {
+        Some(CpEntry::Utf8(text)) => Ok(text.clone()),
+        slot => Err(invalid(format!(
+            "constant pool index {index} is not Utf8: {slot:?}"
+        ))),
+    }
+}
+
+fn cp_class_name(cp: &[CpEntry], index: u16) -> Result<String, ClassLoadError> {
+    match cp.get(usize::from(index)) {
+        Some(CpEntry::Class { name_index }) => cp_utf8(cp, *name_index),
+        slot => Err(invalid(format!(
+            "constant pool index {index} is not a Class: {slot:?}"
+        ))),
+    }
+}
+
+fn cp_name_and_type(cp: &[CpEntry], index: u16) -> Result<(String, String), ClassLoadError> {
+    match cp.get(usize::from(index)) {
+        Some(CpEntry::NameAndType {
+            name_index,
+            descriptor_index,
+        }) => Ok((cp_utf8(cp, *name_index)?, cp_utf8(cp, *descriptor_index)?)),
+        slot => Err(invalid(format!(
+            "constant pool index {index} is not a NameAndType: {slot:?}"
+        ))),
+    }
+}
+
+/// Resolves a field/method/interface-method reference pool entry to
+/// `(class name, member name, descriptor)`.
+fn cp_member_ref(cp: &[CpEntry], index: u16) -> Result<(String, String, String), ClassLoadError> {
+    let (class_index, nat_index) = match cp.get(usize::from(index)) {
+        Some(CpEntry::Fieldref {
+            class_index,
+            name_and_type_index,
+        })
+        | Some(CpEntry::Methodref {
+            class_index,
+            name_and_type_index,
+        })
+        | Some(CpEntry::InterfaceMethodref {
+            class_index,
+            name_and_type_index,
+        }) => (*class_index, *name_and_type_index),
+        slot => {
+            return Err(invalid(format!(
+                "constant pool index {index} is not a member reference: {slot:?}"
+            )));
+        }
+    };
+    let owner = cp_class_name(cp, class_index)?;
+    let (name, descriptor) = cp_name_and_type(cp, nat_index)?;
+    Ok((owner, name, descriptor))
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], ClassLoadError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| invalid("classfile length overflow"))?;
+        let slice = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| invalid("truncated classfile"))?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, ClassLoadError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, ClassLoadError> {
+        let b = self.take(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn u32(&mut self) -> Result<u32, ClassLoadError> {
+        let b = self.take(4)?;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn i32(&mut self) -> Result<i32, ClassLoadError> {
+        Ok(self.u32()? as i32)
+    }
+
+    fn i64(&mut self) -> Result<i64, ClassLoadError> {
+        let b = self.take(8)?;
+        Ok(i64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn skip_attributes(&mut self) -> Result<(), ClassLoadError> {
+        let count = self.u16()?;
+        for _ in 0..count {
+            self.u16()?;
+            let len = self.u32()? as usize;
+            self.take(len)?;
+        }
+        Ok(())
+    }
+}
+
+/// Parses a JVM `.class` file into a [`LoadedClass`]. The pool,
+/// fields, interfaces, and every method's `Code` attribute are
+/// extracted; malformed input fails closed with
+/// [`ClassLoadError::InvalidBytecode`].
+pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
+    let mut cur = Cursor::new(bytes);
+    if cur.u32()? != 0xCAFE_BABE {
+        return Err(invalid("bad classfile magic"));
+    }
+    cur.u16()?; // minor
+    cur.u16()?; // major
+    let cp_count = usize::from(cur.u16()?);
+    let mut cp: Vec<CpEntry> = vec![CpEntry::Unused];
+    while cp.len() < cp_count {
+        let entry_pos = cp.len();
+        let tag = cur.u8()?;
+        let entry = match tag {
+            1 => {
+                let len = usize::from(cur.u16()?);
+                let raw = cur.take(len)?;
+                CpEntry::Utf8(String::from_utf8_lossy(raw).into_owned())
+            }
+            3 => CpEntry::Integer(cur.i32()?),
+            4 => CpEntry::Float(f32::from_bits(cur.u32()?)),
+            5 => CpEntry::Long(cur.i64()?),
+            6 => CpEntry::Double(f64::from_bits(cur.i64()? as u64)),
+            7 => CpEntry::Class {
+                name_index: cur.u16()?,
+            },
+            8 => CpEntry::String {
+                string_index: cur.u16()?,
+            },
+            9 => CpEntry::Fieldref {
+                class_index: cur.u16()?,
+                name_and_type_index: cur.u16()?,
+            },
+            10 => CpEntry::Methodref {
+                class_index: cur.u16()?,
+                name_and_type_index: cur.u16()?,
+            },
+            11 => CpEntry::InterfaceMethodref {
+                class_index: cur.u16()?,
+                name_and_type_index: cur.u16()?,
+            },
+            12 => CpEntry::NameAndType {
+                name_index: cur.u16()?,
+                descriptor_index: cur.u16()?,
+            },
+            15 => CpEntry::MethodHandle {
+                kind: cur.u8()?,
+                index: cur.u16()?,
+            },
+            16 => CpEntry::MethodType {
+                descriptor_index: cur.u16()?,
+            },
+            17 | 18 => {
+                let bootstrap = cur.u16()?;
+                let index = cur.u16()?;
+                if tag == 17 {
+                    CpEntry::Dynamic { bootstrap, index }
+                } else {
+                    CpEntry::InvokeDynamic { bootstrap, index }
+                }
+            }
+            19 => CpEntry::Module { index: cur.u16()? },
+            20 => CpEntry::Package { index: cur.u16()? },
+            other => return Err(invalid(format!("unknown constant pool tag {other}"))),
+        };
+        cp.push(entry);
+        if matches!(cp[entry_pos], CpEntry::Long(_) | CpEntry::Double(_)) {
+            cp.push(CpEntry::Unused);
+        }
+    }
+    cur.u16()?; // access flags
+    let this_index = cur.u16()?;
+    let super_index = cur.u16()?;
+    let name = cp_class_name(&cp, this_index)?;
+    let super_name = if super_index == 0 {
+        None
+    } else {
+        Some(cp_class_name(&cp, super_index)?)
+    };
+    let interface_count = usize::from(cur.u16()?);
+    let mut interfaces = Vec::with_capacity(interface_count);
+    for _ in 0..interface_count {
+        interfaces.push(cp_class_name(&cp, cur.u16()?)?);
+    }
+    let mut fields = Vec::new();
+    let field_count = usize::from(cur.u16()?);
+    for _ in 0..field_count {
+        let access = cur.u16()?;
+        let field_name = cp_utf8(&cp, cur.u16()?)?;
+        let descriptor = cp_utf8(&cp, cur.u16()?)?;
+        cur.skip_attributes()?;
+        fields.push(FieldMeta {
+            name: field_name,
+            descriptor,
+            is_static: access & 0x0008 != 0,
+        });
+    }
+    let mut methods = Vec::new();
+    let method_count = usize::from(cur.u16()?);
+    for _ in 0..method_count {
+        let access = cur.u16()?;
+        let method_name = cp_utf8(&cp, cur.u16()?)?;
+        let descriptor = cp_utf8(&cp, cur.u16()?)?;
+        let attr_count = usize::from(cur.u16()?);
+        let mut max_locals = 0_u16;
+        let mut code: Vec<u8> = Vec::new();
+        for _ in 0..attr_count {
+            let attr_name = cp_utf8(&cp, cur.u16()?)?;
+            let len = cur.u32()? as usize;
+            let payload = cur.take(len)?;
+            if attr_name == "Code" {
+                let mut code_cur = Cursor::new(payload);
+                code_cur.u16()?; // max_stack
+                max_locals = code_cur.u16()?;
+                let code_len = code_cur.u32()? as usize;
+                code = code_cur.take(code_len)?.to_vec();
+            }
+        }
+        methods.push(MethodCode {
+            name: method_name,
+            descriptor,
+            is_static: access & 0x0008 != 0,
+            max_locals,
+            code,
+        });
+    }
+    cur.skip_attributes()?;
+    let mut instance_field_slots = BTreeMap::new();
+    let mut slot = 0_usize;
+    for field in &fields {
+        if !field.is_static {
+            instance_field_slots.insert(field.name.clone(), slot);
+            slot += 1;
+        }
+    }
+    let mut vtable = BTreeMap::new();
+    for method in &methods {
+        if !method.is_static && method.name != "<init>" && method.name != "<clinit>" {
+            vtable.insert(
+                (method.name.clone(), method.descriptor.clone()),
+                name.clone(),
+            );
+        }
+    }
+    Ok(LoadedClass {
+        name,
+        super_name,
+        interfaces,
+        const_pool: cp,
+        fields,
+        methods,
+        instance_field_slots,
+        vtable,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InvokeKind {
+    Virtual,
+    Special,
+    Static,
+    Interface,
+}
+
+struct LayoutEntry {
+    name: String,
+    descriptor: String,
+    slot: usize,
+}
+
+/// The class loader: loaded classes, their static store, native
+/// shims, and initialization state.
+#[derive(Default)]
+pub struct ModClassLoader {
+    classes: BTreeMap<String, LoadedClass>,
+    statics: BTreeMap<(String, String), JValue>,
+    shims: BTreeMap<(String, String, String), NativeShimFn>,
+    class_ids: BTreeMap<String, ClassId>,
+    next_class_id: u32,
+    initialized: BTreeSet<String>,
+    init_stack: Vec<String>,
+}
+
+impl ModClassLoader {
+    /// Creates an empty loader.
+    pub fn new() -> Self {
+        Self {
+            next_class_id: FIRST_CUSTOM_CLASS_ID,
+            ..Self::default()
+        }
+    }
+
+    /// Parses and installs a `.class` file, assigning it a heap
+    /// class id, seeding its static defaults, and rebuilding every
+    /// loaded class's inherited field layout / vtable.
+    pub fn define_class_bytes(&mut self, bytes: &[u8]) -> Result<String, ClassLoadError> {
+        let parsed = parse_jvm_class(bytes)?;
+        let name = parsed.name.clone();
+        self.ensure_class_id(&name);
+        for field in &parsed.fields {
+            if field.is_static {
+                self.statics
+                    .entry((name.clone(), field.name.clone()))
+                    .or_insert_with(|| default_value(&field.descriptor));
+            }
+        }
+        self.initialized.remove(&name);
+        self.classes.insert(name.clone(), parsed);
+        self.refresh_all();
+        Ok(name)
+    }
+
+    /// Registers a native bridge for `(owner, name, descriptor)`,
+    /// used when the owner class is not loaded (or does not define
+    /// the method in bytecode).
+    pub fn register_native_shim(
+        &mut self,
+        owner: &str,
+        name: &str,
+        descriptor: &str,
+        shim: NativeShimFn,
+    ) {
+        self.shims.insert(
+            (owner.to_owned(), name.to_owned(), descriptor.to_owned()),
+            shim,
+        );
+    }
+
+    /// The loaded class with this internal name, if any.
+    pub fn loaded_class(&self, name: &str) -> Option<&LoadedClass> {
+        self.classes.get(name)
+    }
+
+    /// The heap class id assigned to a loaded class, if any.
+    pub fn class_id_of(&self, name: &str) -> Option<ClassId> {
+        self.class_ids.get(name).copied()
+    }
+
+    /// Runs `<clinit>` for `class_name` exactly once, after its
+    /// superclass; re-entrant or cyclic initialization fails closed
+    /// with [`ClassLoadError::ClinitCycle`].
+    pub fn ensure_initialized(
+        &mut self,
+        class_name: &str,
+        rt: &mut McRuntime,
+    ) -> Result<(), ClassLoadError> {
+        if !self.classes.contains_key(class_name) {
+            return Err(ClassLoadError::ClassNotFound(class_name.to_owned()));
+        }
+        if self.initialized.contains(class_name) {
+            return Ok(());
+        }
+        if self.init_stack.iter().any(|name| name == class_name) {
+            return Err(ClassLoadError::ClinitCycle(class_name.to_owned()));
+        }
+        self.init_stack.push(class_name.to_owned());
+        let mut result: Result<(), ClassLoadError> = Ok(());
+        let super_name = self
+            .classes
+            .get(class_name)
+            .and_then(|class| class.super_name.clone());
+        if let Some(super_name) = super_name
+            && self.classes.contains_key(&super_name)
+        {
+            result = self.ensure_initialized(&super_name, rt);
+        }
+        if result.is_ok() {
+            let clinit = self.find_own_method(class_name, "<clinit>", "()V");
+            if let Some((defining, method)) = clinit {
+                result = self.execute_method(&defining, &method, &[], rt).map(|_| ());
+            }
+        }
+        if let Some(pos) = self.init_stack.iter().rposition(|name| name == class_name) {
+            self.init_stack.remove(pos);
+        }
+        if result.is_ok() {
+            self.initialized.insert(class_name.to_owned());
+        }
+        result
+    }
+
+    /// Reads a static field, resolving inherited fields to their
+    /// defining class; `None` when no such static exists.
+    pub fn get_static(&self, class_name: &str, field_name: &str) -> Option<JValue> {
+        let owner = self
+            .static_owner_by_name(class_name, field_name)
+            .unwrap_or_else(|| class_name.to_owned());
+        self.statics.get(&(owner, field_name.to_owned())).copied()
+    }
+
+    /// Writes a static field, resolving inherited fields to their
+    /// defining class (creating the entry under `class_name` when
+    /// the field is not declared on any loaded class).
+    pub fn set_static(&mut self, class_name: &str, field_name: &str, value: JValue) {
+        let owner = self
+            .static_owner_by_name(class_name, field_name)
+            .unwrap_or_else(|| class_name.to_owned());
+        self.statics.insert((owner, field_name.to_owned()), value);
+    }
+
+    /// Resolves a virtual call on `concrete_class` to the class
+    /// defining the implementation (subclass overrides win).
+    pub fn resolve_virtual(
+        &self,
+        concrete_class: &str,
+        method_name: &str,
+        descriptor: &str,
+    ) -> Result<String, ClassLoadError> {
+        if !self.classes.contains_key(concrete_class) {
+            return Err(ClassLoadError::ClassNotFound(concrete_class.to_owned()));
+        }
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut current = Some(concrete_class.to_owned());
+        while let Some(class_name) = current {
+            if !visited.insert(class_name.clone()) {
+                return Err(ClassLoadError::ClinitCycle(class_name));
+            }
+            let Some(class) = self.classes.get(&class_name) else {
+                break;
+            };
+            if class
+                .methods
+                .iter()
+                .any(|m| !m.is_static && m.name == method_name && m.descriptor == descriptor)
+            {
+                return Ok(class_name);
+            }
+            current = class.super_name.clone();
+        }
+        for class_name in self.chain_top_down(concrete_class) {
+            if let Some(class) = self.classes.get(&class_name) {
+                for interface in class.interfaces.clone() {
+                    if let Some((defining, _method)) =
+                        self.find_method(&interface, method_name, descriptor)
+                    {
+                        return Ok(defining);
+                    }
+                }
+            }
+        }
+        Err(ClassLoadError::MethodNotFound(format!(
+            "{concrete_class}.{method_name}{descriptor}"
+        )))
+    }
+
+    /// Allocates an instance of a loaded class on the runtime heap
+    /// with descriptor defaults in every inherited field slot.
+    pub fn new_instance(
+        &mut self,
+        class_name: &str,
+        rt: &mut McRuntime,
+    ) -> Result<ObjHandle, ClassLoadError> {
+        if !self.classes.contains_key(class_name) {
+            return Err(ClassLoadError::ClassNotFound(class_name.to_owned()));
+        }
+        self.ensure_initialized(class_name, rt)?;
+        self.allocate_loaded(class_name, rt)
+    }
+
+    /// Invokes a static method (initializing the class first), or a
+    /// registered native shim when the class/method is not bytecode.
+    pub fn invoke_static(
+        &mut self,
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
+        args: &[JValue],
+        rt: &mut McRuntime,
+    ) -> Result<Option<JValue>, ClassLoadError> {
+        if !self.classes.contains_key(class_name) {
+            if let Some(result) = self.call_shim(class_name, method_name, descriptor, args, rt) {
+                return result;
+            }
+            return Err(ClassLoadError::ClassNotFound(class_name.to_owned()));
+        }
+        self.ensure_initialized(class_name, rt)?;
+        match self.find_method(class_name, method_name, descriptor) {
+            Some((defining, method)) => {
+                if !method.is_static {
+                    return Err(invalid(format!(
+                        "{defining}.{method_name}{descriptor} is not static"
+                    )));
+                }
+                self.execute_method(&defining, &method, args, rt)
+            }
+            None => match self.call_shim(class_name, method_name, descriptor, args, rt) {
+                Some(result) => result,
+                None => Err(ClassLoadError::MethodNotFound(format!(
+                    "{class_name}.{method_name}{descriptor}"
+                ))),
+            },
+        }
+    }
+
+    /// Invokes a virtual method on a heap object, dispatching to
+    /// the concrete class's override.
+    pub fn invoke_virtual(
+        &mut self,
+        obj_handle: ObjHandle,
+        method_name: &str,
+        descriptor: &str,
+        args: &[JValue],
+        rt: &mut McRuntime,
+    ) -> Result<Option<JValue>, ClassLoadError> {
+        let concrete = self.concrete_class_of(obj_handle, rt)?;
+        let defining = match self.resolve_virtual(&concrete, method_name, descriptor) {
+            Ok(defining) => defining,
+            Err(err) => {
+                let mut shim_args = Vec::with_capacity(args.len() + 1);
+                shim_args.push(JValue::Ref(obj_handle));
+                shim_args.extend_from_slice(args);
+                if let Some(result) =
+                    self.call_shim(&concrete, method_name, descriptor, &shim_args, rt)
+                {
+                    return result;
+                }
+                return Err(err);
+            }
+        };
+        self.ensure_initialized(&concrete, rt)?;
+        let Some(method) = self.find_own_method(&defining, method_name, descriptor) else {
+            return Err(ClassLoadError::MethodNotFound(format!(
+                "{defining}.{method_name}{descriptor}"
+            )));
+        };
+        let mut locals = Vec::with_capacity(args.len() + 1);
+        locals.push(JValue::Ref(obj_handle));
+        locals.extend_from_slice(args);
+        self.execute_method(&defining, &method.1, &locals, rt)
+    }
+
+    // ---- internal helpers ----
+
+    fn ensure_class_id(&mut self, name: &str) -> ClassId {
+        if let Some(id) = self.class_ids.get(name) {
+            return *id;
+        }
+        let id = ClassId(self.next_class_id);
+        self.next_class_id = self
+            .next_class_id
+            .wrapping_add(1)
+            .max(FIRST_CUSTOM_CLASS_ID);
+        self.class_ids.insert(name.to_owned(), id);
+        id
+    }
+
+    /// Loaded ancestor chain, root first, stopping at missing or
+    /// cyclic superclasses (cycles are reported by the strict
+    /// initialization path, never by layout computation).
+    fn chain_top_down(&self, class_name: &str) -> Vec<String> {
+        let mut chain: Vec<String> = Vec::new();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut current = Some(class_name.to_owned());
+        while let Some(name) = current {
+            if !visited.insert(name.clone()) {
+                break;
+            }
+            let Some(class) = self.classes.get(&name) else {
+                break;
+            };
+            chain.push(name);
+            current = class.super_name.clone();
+        }
+        chain.reverse();
+        chain
+    }
+
+    fn layout_entries(&self, class_name: &str) -> Vec<LayoutEntry> {
+        let mut entries: Vec<LayoutEntry> = Vec::new();
+        for owner in self.chain_top_down(class_name) {
+            if let Some(class) = self.classes.get(&owner) {
+                for field in &class.fields {
+                    if !field.is_static {
+                        let slot = entries.len();
+                        entries.push(LayoutEntry {
+                            name: field.name.clone(),
+                            descriptor: field.descriptor.clone(),
+                            slot,
+                        });
+                    }
+                }
+            }
+        }
+        entries
+    }
+
+    fn refresh_all(&mut self) {
+        let names: Vec<String> = self.classes.keys().cloned().collect();
+        for name in names {
+            self.refresh_class(&name);
+        }
+    }
+
+    fn refresh_class(&mut self, class_name: &str) {
+        let entries = self.layout_entries(class_name);
+        let mut slots: BTreeMap<String, usize> = BTreeMap::new();
+        for entry in &entries {
+            slots.insert(entry.name.clone(), entry.slot);
+        }
+        let mut vtable: BTreeMap<(String, String), String> = BTreeMap::new();
+        for owner in self.chain_top_down(class_name) {
+            if let Some(class) = self.classes.get(&owner) {
+                for method in &class.methods {
+                    if !method.is_static && method.name != "<init>" && method.name != "<clinit>" {
+                        vtable.insert(
+                            (method.name.clone(), method.descriptor.clone()),
+                            owner.clone(),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(class) = self.classes.get_mut(class_name) {
+            class.instance_field_slots = slots;
+            class.vtable = vtable;
+        }
+    }
+
+    fn find_own_method(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
+    ) -> Option<(String, MethodCode)> {
+        let class = self.classes.get(class_name)?;
+        class
+            .methods
+            .iter()
+            .find(|m| m.name == method_name && m.descriptor == descriptor)
+            .map(|method| (class_name.to_owned(), method.clone()))
+    }
+
+    /// Finds a method starting at `start_class`, walking superclasses.
+    fn find_method(
+        &self,
+        start_class: &str,
+        method_name: &str,
+        descriptor: &str,
+    ) -> Option<(String, MethodCode)> {
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut current = Some(start_class.to_owned());
+        while let Some(class_name) = current {
+            if !visited.insert(class_name.clone()) {
+                return None;
+            }
+            let class = self.classes.get(&class_name)?;
+            if let Some(method) = class
+                .methods
+                .iter()
+                .find(|m| m.name == method_name && m.descriptor == descriptor)
+            {
+                return Some((class_name, method.clone()));
+            }
+            current = class.super_name.clone();
+        }
+        None
+    }
+
+    fn static_owner_by_name(&self, class_name: &str, field_name: &str) -> Option<String> {
+        for owner in self.chain_top_down(class_name).into_iter().rev() {
+            if let Some(class) = self.classes.get(&owner)
+                && class
+                    .fields
+                    .iter()
+                    .any(|f| f.is_static && f.name == field_name)
+            {
+                return Some(owner);
+            }
+        }
+        None
+    }
+
+    fn static_owner(&self, class_name: &str, field_name: &str, descriptor: &str) -> Option<String> {
+        for owner in self.chain_top_down(class_name).into_iter().rev() {
+            if let Some(class) = self.classes.get(&owner)
+                && class
+                    .fields
+                    .iter()
+                    .any(|f| f.is_static && f.name == field_name && f.descriptor == descriptor)
+            {
+                return Some(owner);
+            }
+        }
+        None
+    }
+
+    fn field_slot(&self, class_name: &str, field_name: &str, descriptor: &str) -> Option<usize> {
+        // The declaring class's own segment wins (hidden fields):
+        // searching its full layout from the end picks its own field.
+        self.layout_entries(class_name)
+            .into_iter()
+            .rev()
+            .find(|entry| entry.name == field_name && entry.descriptor == descriptor)
+            .map(|entry| entry.slot)
+    }
+
+    fn concrete_class_of(
+        &self,
+        handle: ObjHandle,
+        rt: &McRuntime,
+    ) -> Result<String, ClassLoadError> {
+        let class_id = rt
+            .heap
+            .class_id_of(handle)
+            .ok_or_else(|| invalid(format!("invalid object handle {}", handle.0)))?;
+        self.class_ids
+            .iter()
+            .find(|(_name, id)| **id == class_id)
+            .map(|(name, _id)| name.clone())
+            .ok_or_else(|| invalid(format!("unknown heap class id {}", class_id.0)))
+    }
+
+    fn call_shim(
+        &self,
+        owner: &str,
+        name: &str,
+        descriptor: &str,
+        args: &[JValue],
+        rt: &mut McRuntime,
+    ) -> Option<Result<Option<JValue>, ClassLoadError>> {
+        let shim = self
+            .shims
+            .get(&(owner.to_owned(), name.to_owned(), descriptor.to_owned()))?
+            .clone();
+        Some(shim(rt, args).map_err(ClassLoadError::NativeBridgeError))
+    }
+
+    /// Initializes `target` unless it is already initialized, or it
+    /// is the class whose frame is currently running (its own
+    /// `<clinit>` may touch its own statics / instantiate itself).
+    /// Any other in-progress target is a genuine cycle and is
+    /// reported by the strict path.
+    fn ensure_for_access(
+        &mut self,
+        target: &str,
+        frame_class: Option<&str>,
+        rt: &mut McRuntime,
+    ) -> Result<(), ClassLoadError> {
+        if self.initialized.contains(target) {
+            return Ok(());
+        }
+        if frame_class == Some(target) && self.init_stack.iter().any(|name| name == target) {
+            return Ok(());
+        }
+        self.ensure_initialized(target, rt)
+    }
+
+    fn allocate_loaded(
+        &mut self,
+        class_name: &str,
+        rt: &mut McRuntime,
+    ) -> Result<ObjHandle, ClassLoadError> {
+        let entries = self.layout_entries(class_name);
+        let class_id = self.ensure_class_id(class_name);
+        let handle = rt.heap.alloc_instance(class_id, entries.len());
+        for entry in &entries {
+            let value = default_value(&entry.descriptor);
+            if value != JValue::Null {
+                rt.heap
+                    .set_field(handle, entry.slot, value)
+                    .map_err(|err| invalid(format!("allocating {class_name}: {err:?}")))?;
+            }
+        }
+        Ok(handle)
+    }
+
+    /// Dispatches one bytecode-level invocation.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_invoke(
+        &mut self,
+        kind: InvokeKind,
+        owner: &str,
+        name: &str,
+        descriptor: &str,
+        receiver: Option<JValue>,
+        args: Vec<JValue>,
+        frame_class: Option<&str>,
+        rt: &mut McRuntime,
+    ) -> Result<Option<JValue>, ClassLoadError> {
+        if name == "<init>" && owner == "java/lang/Object" {
+            return Ok(None);
+        }
+        let owner_loaded = self.classes.contains_key(owner);
+        if !owner_loaded {
+            if kind != InvokeKind::Static
+                && let Some(JValue::Ref(handle)) = receiver
+            {
+                let concrete = self.concrete_class_of(handle, rt).ok();
+                if let (Some(concrete), InvokeKind::Virtual | InvokeKind::Interface) =
+                    (concrete, kind)
+                {
+                    return self.dispatch_virtual(
+                        &concrete,
+                        owner,
+                        name,
+                        descriptor,
+                        handle,
+                        args,
+                        frame_class,
+                        rt,
+                    );
+                }
+            }
+            let mut shim_args = Vec::with_capacity(args.len() + 1);
+            if kind != InvokeKind::Static
+                && let Some(recv) = receiver
+            {
+                shim_args.push(recv);
+            }
+            shim_args.extend(args.iter().copied());
+            if let Some(result) = self.call_shim(owner, name, descriptor, &shim_args, rt) {
+                return result;
+            }
+            return Err(ClassLoadError::MethodNotFound(format!(
+                "{owner}.{name}{descriptor}"
+            )));
+        }
+        match kind {
+            InvokeKind::Static => {
+                if let Some((defining, method)) = self.find_method(owner, name, descriptor) {
+                    self.ensure_for_access(&defining, frame_class, rt)?;
+                    return self.execute_method(&defining, &method, &args, rt);
+                }
+                match self.call_shim(owner, name, descriptor, &args, rt) {
+                    Some(result) => result,
+                    None => Err(ClassLoadError::MethodNotFound(format!(
+                        "{owner}.{name}{descriptor}"
+                    ))),
+                }
+            }
+            InvokeKind::Special => {
+                let Some(handle) = receiver else {
+                    return Err(invalid(format!(
+                        "invokespecial without receiver: {owner}.{name}{descriptor}"
+                    )));
+                };
+                if let Some((defining, method)) = self.find_method(owner, name, descriptor) {
+                    self.ensure_for_access(&defining, frame_class, rt)?;
+                    let mut locals = Vec::with_capacity(args.len() + 1);
+                    locals.push(handle);
+                    locals.extend(args);
+                    return self.execute_method(&defining, &method, &locals, rt);
+                }
+                let mut shim_args = Vec::with_capacity(args.len() + 1);
+                shim_args.push(handle);
+                shim_args.extend(args);
+                match self.call_shim(owner, name, descriptor, &shim_args, rt) {
+                    Some(result) => result,
+                    None => Err(ClassLoadError::MethodNotFound(format!(
+                        "{owner}.{name}{descriptor}"
+                    ))),
+                }
+            }
+            InvokeKind::Virtual | InvokeKind::Interface => {
+                let Some(JValue::Ref(handle)) = receiver else {
+                    return Err(invalid(format!(
+                        "invokevirtual without receiver: {owner}.{name}{descriptor}"
+                    )));
+                };
+                let concrete = self.concrete_class_of(handle, rt)?;
+                self.dispatch_virtual(
+                    &concrete,
+                    owner,
+                    name,
+                    descriptor,
+                    handle,
+                    args,
+                    frame_class,
+                    rt,
+                )
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_virtual(
+        &mut self,
+        concrete: &str,
+        owner: &str,
+        name: &str,
+        descriptor: &str,
+        handle: ObjHandle,
+        args: Vec<JValue>,
+        frame_class: Option<&str>,
+        rt: &mut McRuntime,
+    ) -> Result<Option<JValue>, ClassLoadError> {
+        match self.resolve_virtual(concrete, name, descriptor) {
+            Ok(defining) => {
+                self.ensure_for_access(&defining, frame_class, rt)?;
+                let Some(method) = self.find_own_method(&defining, name, descriptor) else {
+                    return Err(ClassLoadError::MethodNotFound(format!(
+                        "{defining}.{name}{descriptor}"
+                    )));
+                };
+                let mut locals = Vec::with_capacity(args.len() + 1);
+                locals.push(JValue::Ref(handle));
+                locals.extend(args);
+                self.execute_method(&defining, &method.1, &locals, rt)
+            }
+            Err(err) => {
+                let mut shim_args = Vec::with_capacity(args.len() + 1);
+                shim_args.push(JValue::Ref(handle));
+                shim_args.extend(args);
+                match self
+                    .call_shim(owner, name, descriptor, &shim_args, rt)
+                    .or_else(|| self.call_shim(concrete, name, descriptor, &shim_args, rt))
+                {
+                    Some(result) => result,
+                    None => Err(err),
+                }
+            }
+        }
+    }
+
+    /// Executes one method frame on the operand-stack interpreter.
+    fn execute_method(
+        &mut self,
+        defining_class: &str,
+        method: &MethodCode,
+        args_in: &[JValue],
+        rt: &mut McRuntime,
+    ) -> Result<Option<JValue>, ClassLoadError> {
+        let cp: Vec<CpEntry> = self
+            .classes
+            .get(defining_class)
+            .map(|class| class.const_pool.clone())
+            .ok_or_else(|| ClassLoadError::ClassNotFound(defining_class.to_owned()))?;
+        let code = method.code.clone();
+        let frame_desc = method.descriptor.clone();
+        let frame_name = method.name.clone();
+        let mut locals: Vec<JValue> =
+            vec![JValue::Null; usize::from(method.max_locals).max(args_in.len())];
+        locals[..args_in.len()].copy_from_slice(args_in);
+        let mut stack: Vec<JValue> = Vec::new();
+        let mut pc = 0_usize;
+        let mut steps: u64 = 0;
+        loop {
+            if steps >= STEP_LIMIT {
+                return Err(ClassLoadError::StepLimitExceeded);
+            }
+            steps += 1;
+            let opcode_pc = pc;
+            let op = read_u8(&code, &mut pc)?;
+            match op {
+                0x00 => {}
+                0x01 => stack.push(JValue::Null),
+                0x02 => stack.push(JValue::I32(-1)),
+                0x03..=0x08 => stack.push(JValue::I32(i32::from(op - 0x03))),
+                0x10 => {
+                    let value = read_u8(&code, &mut pc)? as i8;
+                    stack.push(JValue::I32(i32::from(value)));
+                }
+                0x11 => {
+                    let value = read_i16(&code, &mut pc)?;
+                    stack.push(JValue::I32(i32::from(value)));
+                }
+                0x12 => {
+                    let index = read_u8(&code, &mut pc)?;
+                    stack.push(self.ldc_value(&cp, usize::from(index), rt)?);
+                }
+                0x13 => {
+                    let index = read_u16(&code, &mut pc)?;
+                    stack.push(self.ldc_value(&cp, usize::from(index), rt)?);
+                }
+                0x14 => {
+                    let index = read_u16(&code, &mut pc)?;
+                    match cp.get(usize::from(index)) {
+                        Some(CpEntry::Long(value)) => stack.push(JValue::I64(*value)),
+                        Some(CpEntry::Double(value)) => stack.push(JValue::F64(*value)),
+                        slot => {
+                            return Err(invalid(format!(
+                                "ldc2_w index {index} is not wide: {slot:?}"
+                            )));
+                        }
+                    }
+                }
+                0x15 | 0x16 | 0x17 | 0x19 => {
+                    let index = usize::from(read_u8(&code, &mut pc)?);
+                    stack.push(local_get(&locals, index));
+                }
+                0x18 => {
+                    let index = usize::from(read_u16(&code, &mut pc)?);
+                    stack.push(local_get(&locals, index));
+                }
+                0x1A..=0x2D => {
+                    let index = usize::from((op - 0x1A) % 4);
+                    stack.push(local_get(&locals, index));
+                }
+                0x36 | 0x37 | 0x38 | 0x3A => {
+                    let index = usize::from(read_u8(&code, &mut pc)?);
+                    let value = pop(&mut stack)?;
+                    local_set(&mut locals, index, value);
+                }
+                0x39 => {
+                    let index = usize::from(read_u16(&code, &mut pc)?);
+                    let value = pop(&mut stack)?;
+                    local_set(&mut locals, index, value);
+                }
+                0x3B..=0x4E => {
+                    let index = usize::from((op - 0x3B) % 4);
+                    let value = pop(&mut stack)?;
+                    local_set(&mut locals, index, value);
+                }
+                0x57 => {
+                    pop(&mut stack)?;
+                }
+                0x59 => {
+                    let value = *stack.last().ok_or(ClassLoadError::StackUnderflow)?;
+                    stack.push(value);
+                }
+                0x5F => {
+                    if stack.len() < 2 {
+                        return Err(ClassLoadError::StackUnderflow);
+                    }
+                    let top = stack.len() - 1;
+                    stack.swap(top, top - 1);
+                }
+                0x60..=0x73 => {
+                    self.exec_arith(op, &mut stack)?;
+                }
+                0x74 => {
+                    let value = pop_i32(&mut stack)?;
+                    stack.push(JValue::I32(value.wrapping_neg()));
+                }
+                0x75 => {
+                    let value = pop_i64(&mut stack)?;
+                    stack.push(JValue::I64(value.wrapping_neg()));
+                }
+                0x84 => {
+                    let index = usize::from(read_u8(&code, &mut pc)?);
+                    let delta = read_u8(&code, &mut pc)? as i8;
+                    let current = local_get(&locals, index).as_i32().unwrap_or(0);
+                    local_set(
+                        &mut locals,
+                        index,
+                        JValue::I32(current.wrapping_add(i32::from(delta))),
+                    );
+                }
+                0x99..=0xA4 => {
+                    let offset = read_branch(&code, &mut pc, opcode_pc)?;
+                    let taken = match op {
+                        0x99 => pop_i32(&mut stack)? == 0,
+                        0x9A => pop_i32(&mut stack)? != 0,
+                        0x9B => pop_i32(&mut stack)? < 0,
+                        0x9C => pop_i32(&mut stack)? >= 0,
+                        0x9D => pop_i32(&mut stack)? > 0,
+                        0x9E => pop_i32(&mut stack)? <= 0,
+                        _ => {
+                            let rhs = pop_i32(&mut stack)?;
+                            let lhs = pop_i32(&mut stack)?;
+                            match op {
+                                0x9F => lhs == rhs,
+                                0xA0 => lhs != rhs,
+                                0xA1 => lhs < rhs,
+                                0xA2 => lhs >= rhs,
+                                0xA3 => lhs > rhs,
+                                _ => lhs <= rhs,
+                            }
+                        }
+                    };
+                    if taken {
+                        pc = branch_target(&code, opcode_pc, offset)?;
+                    }
+                }
+                0xA5 | 0xA6 => {
+                    let offset = read_branch(&code, &mut pc, opcode_pc)?;
+                    let rhs = pop(&mut stack)?;
+                    let lhs = pop(&mut stack)?;
+                    let equal = values_equal(lhs, rhs);
+                    pc = if (op == 0xA5) == equal {
+                        branch_target(&code, opcode_pc, offset)?
+                    } else {
+                        pc
+                    };
+                }
+                0xA7 => {
+                    let offset = read_branch(&code, &mut pc, opcode_pc)?;
+                    pc = branch_target(&code, opcode_pc, offset)?;
+                }
+                0xAC => return Ok(Some(JValue::I32(pop_i32(&mut stack)?))),
+                0xAD => return Ok(Some(JValue::I64(pop_i64(&mut stack)?))),
+                0xAE => return Ok(Some(JValue::F64(pop_f64(&mut stack)?))),
+                0xB0 => {
+                    let value = pop(&mut stack)?;
+                    return Ok(Some(value));
+                }
+                0xB1 => return Ok(None),
+                0xB2 | 0xB3 => {
+                    let index = read_u16(&code, &mut pc)?;
+                    let (ref_class, field_name, descriptor) = cp_member_ref(&cp, index)?;
+                    let owner = self
+                        .static_owner(&ref_class, &field_name, &descriptor)
+                        .ok_or_else(|| {
+                            ClassLoadError::FieldNotFound(format!(
+                                "{ref_class}.{field_name}:{descriptor}"
+                            ))
+                        })?;
+                    self.ensure_for_access(&ref_class, Some(defining_class), rt)
+                        .or_else(|_| self.ensure_for_access(&owner, Some(defining_class), rt))?;
+                    if op == 0xB2 {
+                        let value = self
+                            .statics
+                            .get(&(owner.clone(), field_name.clone()))
+                            .copied()
+                            .unwrap_or_else(|| default_value(&descriptor));
+                        stack.push(value);
+                    } else {
+                        let value = pop(&mut stack)?;
+                        self.statics.insert((owner, field_name), value);
+                    }
+                }
+                0xB4 | 0xB5 => {
+                    let index = read_u16(&code, &mut pc)?;
+                    let (ref_class, field_name, descriptor) = cp_member_ref(&cp, index)?;
+                    let slot = self
+                        .field_slot(&ref_class, &field_name, &descriptor)
+                        .ok_or_else(|| {
+                            ClassLoadError::FieldNotFound(format!(
+                                "{ref_class}.{field_name}:{descriptor}"
+                            ))
+                        })?;
+                    if op == 0xB4 {
+                        let handle = pop_ref(&mut stack)?;
+                        let value = rt
+                            .heap
+                            .get_field(handle, slot)
+                            .map_err(|err| invalid(format!("getfield {err:?}")))?;
+                        stack.push(if value == JValue::Null {
+                            default_value(&descriptor)
+                        } else {
+                            value
+                        });
+                    } else {
+                        let value = pop(&mut stack)?;
+                        let handle = pop_ref(&mut stack)?;
+                        rt.heap
+                            .set_field(handle, slot, value)
+                            .map_err(|err| invalid(format!("putfield {err:?}")))?;
+                    }
+                }
+                0xB6..=0xB9 => {
+                    let index = read_u16(&code, &mut pc)?;
+                    if op == 0xB9 {
+                        read_u8(&code, &mut pc)?;
+                        read_u8(&code, &mut pc)?;
+                    }
+                    let (owner, name, descriptor) = cp_member_ref(&cp, index)?;
+                    let params = method_param_count(&descriptor)?;
+                    let is_static = op == 0xB8;
+                    let total = params + usize::from(!is_static);
+                    let mut popped: Vec<JValue> = Vec::with_capacity(total);
+                    for _ in 0..total {
+                        popped.push(pop(&mut stack)?);
+                    }
+                    popped.reverse();
+                    let (receiver, call_args) = if is_static {
+                        (None, popped)
+                    } else {
+                        let recv = popped.first().copied();
+                        (recv, popped[1..].to_vec())
+                    };
+                    let kind = match op {
+                        0xB6 => InvokeKind::Virtual,
+                        0xB7 => InvokeKind::Special,
+                        0xB8 => InvokeKind::Static,
+                        _ => InvokeKind::Interface,
+                    };
+                    let result = self.dispatch_invoke(
+                        kind,
+                        &owner,
+                        &name,
+                        &descriptor,
+                        receiver,
+                        call_args,
+                        Some(defining_class),
+                        rt,
+                    )?;
+                    if method_return_type(&descriptor)? != 'V' {
+                        match result {
+                            Some(value) => stack.push(value),
+                            None => {
+                                return Err(invalid(format!(
+                                    "{owner}.{name}{descriptor} returned no value"
+                                )));
+                            }
+                        }
+                    }
+                }
+                0xBB => {
+                    let index = read_u16(&code, &mut pc)?;
+                    let class_name = cp_class_name(&cp, index)?;
+                    if !self.classes.contains_key(&class_name) {
+                        return Err(ClassLoadError::ClassNotFound(class_name));
+                    }
+                    self.ensure_for_access(&class_name, Some(defining_class), rt)?;
+                    let handle = self.allocate_loaded(&class_name, rt)?;
+                    stack.push(JValue::Ref(handle));
+                }
+                other => {
+                    return Err(invalid(format!(
+                        "opcode 0x{other:02x} at {opcode_pc} in {defining_class}.{frame_name}{frame_desc}"
+                    )));
+                }
+            }
+        }
+    }
+
+    fn ldc_value(
+        &self,
+        cp: &[CpEntry],
+        index: usize,
+        rt: &mut McRuntime,
+    ) -> Result<JValue, ClassLoadError> {
+        match cp.get(index) {
+            Some(CpEntry::Integer(value)) => Ok(JValue::I32(*value)),
+            Some(CpEntry::Float(value)) => Ok(JValue::F64(f64::from(*value))),
+            Some(CpEntry::String { string_index }) => {
+                let text = cp_utf8(cp, *string_index)?;
+                Ok(JValue::Ref(rt.heap.alloc_string(text)))
+            }
+            Some(CpEntry::Class { .. }) => Ok(JValue::Null),
+            slot => Err(invalid(format!("ldc index {index} unsupported: {slot:?}"))),
+        }
+    }
+
+    fn exec_arith(&self, op: u8, stack: &mut Vec<JValue>) -> Result<(), ClassLoadError> {
+        // Long forms sit beside the int forms (0x61/65/69/6D/71).
+        if matches!(op, 0x61 | 0x65 | 0x69 | 0x6D | 0x71) {
+            let rhs = pop_i64(stack)?;
+            let lhs = pop_i64(stack)?;
+            let value = match op {
+                0x61 => lhs.wrapping_add(rhs),
+                0x65 => lhs.wrapping_sub(rhs),
+                0x69 => lhs.wrapping_mul(rhs),
+                0x6D => lhs
+                    .checked_div(rhs)
+                    .ok_or_else(|| invalid("long division by zero"))?,
+                _ => lhs
+                    .checked_rem(rhs)
+                    .ok_or_else(|| invalid("long remainder by zero"))?,
+            };
+            stack.push(JValue::I64(value));
+            return Ok(());
+        }
+        let rhs = pop_i32(stack)?;
+        let lhs = pop_i32(stack)?;
+        let value = match op {
+            0x60 => lhs.wrapping_add(rhs),
+            0x64 => lhs.wrapping_sub(rhs),
+            0x68 => lhs.wrapping_mul(rhs),
+            0x6C => lhs
+                .checked_div(rhs)
+                .ok_or_else(|| invalid("integer division by zero"))?,
+            0x70 => lhs
+                .checked_rem(rhs)
+                .ok_or_else(|| invalid("integer remainder by zero"))?,
+            _ => {
+                return Err(invalid(format!("unsupported arithmetic opcode 0x{op:02x}")));
+            }
+        };
+        stack.push(JValue::I32(value));
+        Ok(())
+    }
+}
+
+fn read_u8(code: &[u8], pc: &mut usize) -> Result<u8, ClassLoadError> {
+    let byte = code
+        .get(*pc)
+        .copied()
+        .ok_or_else(|| invalid("truncated bytecode"))?;
+    *pc += 1;
+    Ok(byte)
+}
+
+fn read_u16(code: &[u8], pc: &mut usize) -> Result<u16, ClassLoadError> {
+    let hi = read_u8(code, pc)?;
+    let lo = read_u8(code, pc)?;
+    Ok(u16::from_be_bytes([hi, lo]))
+}
+
+fn read_i16(code: &[u8], pc: &mut usize) -> Result<i16, ClassLoadError> {
+    Ok(read_u16(code, pc)? as i16)
+}
+
+fn read_branch(code: &[u8], pc: &mut usize, opcode_pc: usize) -> Result<usize, ClassLoadError> {
+    let offset = i32::from(read_i16(code, pc)?);
+    let target = opcode_pc as i32 + offset;
+    if target < 0 || target as usize > code.len() {
+        return Err(invalid(format!("branch to {target} out of range")));
+    }
+    Ok(target as usize)
+}
+
+fn branch_target(code: &[u8], _opcode_pc: usize, target: usize) -> Result<usize, ClassLoadError> {
+    if target > code.len() {
+        return Err(invalid(format!("branch to {target} out of range")));
+    }
+    Ok(target)
+}
+
+fn pop(stack: &mut Vec<JValue>) -> Result<JValue, ClassLoadError> {
+    stack.pop().ok_or(ClassLoadError::StackUnderflow)
+}
+
+fn pop_i32(stack: &mut Vec<JValue>) -> Result<i32, ClassLoadError> {
+    match pop(stack)? {
+        JValue::I32(value) => Ok(value),
+        JValue::I64(value) => Ok(value as i32),
+        JValue::Null => Ok(0),
+        value => Err(invalid(format!("expected i32 operand, got {value:?}"))),
+    }
+}
+
+fn pop_i64(stack: &mut Vec<JValue>) -> Result<i64, ClassLoadError> {
+    match pop(stack)? {
+        JValue::I64(value) => Ok(value),
+        JValue::I32(value) => Ok(i64::from(value)),
+        JValue::Null => Ok(0),
+        value => Err(invalid(format!("expected i64 operand, got {value:?}"))),
+    }
+}
+
+fn pop_f64(stack: &mut Vec<JValue>) -> Result<f64, ClassLoadError> {
+    match pop(stack)? {
+        JValue::F64(value) => Ok(value),
+        JValue::I32(value) => Ok(f64::from(value)),
+        JValue::I64(value) => Ok(value as f64),
+        JValue::Null => Ok(0.0),
+        value => Err(invalid(format!("expected f64 operand, got {value:?}"))),
+    }
+}
+
+fn pop_ref(stack: &mut Vec<JValue>) -> Result<ObjHandle, ClassLoadError> {
+    match pop(stack)? {
+        JValue::Ref(handle) => Ok(handle),
+        JValue::Null => Err(invalid("null receiver")),
+        value => Err(invalid(format!(
+            "expected reference operand, got {value:?}"
+        ))),
+    }
+}
+
+fn values_equal(lhs: JValue, rhs: JValue) -> bool {
+    match (lhs, rhs) {
+        (JValue::Null, JValue::Null) => true,
+        (JValue::Ref(a), JValue::Ref(b)) => a == b,
+        (JValue::I32(a), JValue::I32(b)) => a == b,
+        (JValue::I64(a), JValue::I64(b)) => a == b,
+        (JValue::F64(a), JValue::F64(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn local_get(locals: &[JValue], index: usize) -> JValue {
+    locals.get(index).copied().unwrap_or(JValue::Null)
+}
+
+fn local_set(locals: &mut Vec<JValue>, index: usize, value: JValue) {
+    if index >= locals.len() {
+        locals.resize(index + 1, JValue::Null);
+    }
+    locals[index] = value;
+}
