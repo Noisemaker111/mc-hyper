@@ -4,6 +4,7 @@
 import { expect, test } from "bun:test";
 import {
   STOCK_BASELINES,
+  USAGE,
   computeComparisons,
   formatSummaryTable,
   parseArgs,
@@ -13,9 +14,11 @@ import {
   parseSaveAuditLine,
   parseScaleTable,
   parseTraceLine,
+  parseWorldPipelineOutput,
   type BenchReceipt,
   type ScaleRow,
-} from "../bench-rust.ts";
+  type WorldPipelineMetrics,
+} from "./bench-rust.ts";
 
 const TRACE_LINE =
   "trace written: .runs/bench-trace.json ticks=100 p50_us=8421 p95_us=19337";
@@ -43,6 +46,16 @@ const SCALE_OUT = [
   "8 | 1600 | 16384 | 128 | 320 | 21200 | 2120 | 10.00 | EXACT",
   "16 | 3200 | 32768 | 256 | 640 | 44800 | 4480 | 10.00 | EXACT",
 ].join("\n");
+const WORLD_PIPELINE_LINE =
+  "world_pipeline_1024: chunks=1024 non_air=983040 lit_sections=6144 workers=8 elapsed_ms=381 us_per_chunk=372.1";
+const WORLD_PIPELINE_NOISY_OUT = [
+  "   Compiling mchyper-world v0.1.0",
+  "running 1 test",
+  WORLD_PIPELINE_LINE,
+  "test world_pipeline_1024 ... ok",
+  "",
+  "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+].join("\r\n");
 
 test("parseTraceLine extracts ticks, p50 and p95 from the real server line", () => {
   expect(parseTraceLine(TRACE_LINE)).toEqual({ ticks: 100, p50_us: 8421, p95_us: 19337 });
@@ -119,6 +132,35 @@ test("parseScaleTable extracts 1->4->8->16 base rows and skips header/garbage", 
   expect(parseScaleTable("")).toEqual([]);
 });
 
+test("parseWorldPipelineOutput extracts 1024-chunk terrain + lighting metrics from noisy cargo test stdout", () => {
+  expect(parseWorldPipelineOutput(WORLD_PIPELINE_LINE)).toEqual({
+    chunks: 1024,
+    non_air: 983040,
+    lit_sections: 6144,
+    workers: 8,
+    elapsed_ms: 381,
+    us_per_chunk: 372.1,
+  });
+  expect(parseWorldPipelineOutput(WORLD_PIPELINE_NOISY_OUT)).toEqual({
+    chunks: 1024,
+    non_air: 983040,
+    lit_sections: 6144,
+    workers: 8,
+    elapsed_ms: 381,
+    us_per_chunk: 372.1,
+  });
+});
+
+test("parseWorldPipelineOutput returns null on missing or malformed lines", () => {
+  expect(parseWorldPipelineOutput("")).toBeNull();
+  expect(parseWorldPipelineOutput("unrelated cargo output\ntest result: ok.")).toBeNull();
+  expect(parseWorldPipelineOutput("chunks=1024 non_air=1 lit_sections=1 workers=1 elapsed_ms=10 us_per_chunk=10")).toBeNull();
+  expect(parseWorldPipelineOutput(WORLD_PIPELINE_LINE.replace(" us_per_chunk=372.1", ""))).toBeNull();
+  expect(parseWorldPipelineOutput(WORLD_PIPELINE_LINE.replace("elapsed_ms=381", "elapsed_ms=abc"))).toBeNull();
+  expect(parseWorldPipelineOutput(WORLD_PIPELINE_LINE.replace("chunks=1024", "chunks=10.5"))).toBeNull();
+  expect(parseWorldPipelineOutput(WORLD_PIPELINE_LINE.replace("us_per_chunk=372.1", "us_per_chunk=12us"))).toBeNull();
+});
+
 test("computeComparisons divides the pinned stock baselines by the measured rust numbers", () => {
   const c = computeComparisons({
     cold_boot_ms: 170,
@@ -140,6 +182,18 @@ test("computeComparisons yields null ratios for missing measurements, never NaN 
   });
   expect(computeComparisons({ cold_boot_ms: 0, p50_us: 0 }).boot_speedup_vs_vanilla_x).toBeNull();
   expect(computeComparisons({ cold_boot_ms: 0 }).tick_speedup_vs_atm10_x).toBeNull();
+});
+
+test("computeComparisons calculates world_gen_light_1024 speedups vs vanilla, heavy-pack and rust ref", () => {
+  const wp: WorldPipelineMetrics = parseWorldPipelineOutput(WORLD_PIPELINE_LINE)!;
+  const c = computeComparisons({ worldPipeline: wp });
+  expect(c.world_speedup_vs_vanilla_x).toBe(100); // 38100 / 381
+  expect(c.world_speedup_vs_modpack_x).toBe(228.35); // 87000 / 381
+  expect(c.world_speedup_vs_rust_ref_x).toBe(15.75); // 6000 / 381
+  const zero = computeComparisons({ worldPipeline: { ...wp, elapsed_ms: 0 } });
+  expect(zero.world_speedup_vs_vanilla_x).toBeNull();
+  expect(zero.world_speedup_vs_modpack_x).toBeNull();
+  expect(zero.world_speedup_vs_rust_ref_x).toBeNull();
 });
 
 test("pinned baselines match the STATE.md stock receipts the brief names", () => {
@@ -211,6 +265,25 @@ test("formatSummaryTable renders 1->4->8->16 scaling rows within 2 KB", () => {
   expect(table).not.toEndWith("...");
 });
 
+test("formatSummaryTable renders world_gen_light_1024 with speedups and stays within 2 KB", () => {
+  const wp = parseWorldPipelineOutput(WORLD_PIPELINE_LINE)!;
+  const trace = { ticks: 100, p50_us: 8421, p95_us: 19337, elapsed_ms: 900 };
+  const bench = { ...parseBenchModLine(BENCH_LINE)!, elapsed_ms: 40 };
+  const table = formatSummaryTable(sampleReceipt({
+    scaling: parseScaleTable(SCALE_OUT),
+    worldPipeline: wp,
+    comparisons: computeComparisons({ cold_boot_ms: 170, trace, benchMod: bench, worldPipeline: wp }),
+  }));
+  expect(table.length).toBeLessThanOrEqual(2048);
+  expect(table).not.toEndWith("...");
+  expect(table).toContain("world_gen_light_1024");
+  expect(table).toContain("elapsed_ms=381");
+  expect(table).toContain("us_per_chunk=372.1");
+  expect(table).toContain("vs_vanilla_38100ms=100.00x");
+  expect(table).toContain("vs_modpack_87000ms=228.35x");
+  expect(table).toContain("vs_rust_ref_6000ms=15.75x");
+});
+
 test("parseArgs defaults to release profile, n=3000, bases=4 and chaos_ticks=200", () => {
   expect(parseArgs([])).toEqual({ profile: "release", n: 3000, bases: 4, chaos_ticks: 200, chaosTicks: 200, json: false });
 });
@@ -218,12 +291,14 @@ test("parseArgs defaults to release profile, n=3000, bases=4 and chaos_ticks=200
 test("parseArgs accepts every documented flag", () => {
   expect(parseArgs([
     "--profile", "debug", "--world", "/w/region", "--mods", "/m/mods",
-    "--map", "map/x.jsonl", "--n", "500", "--bases", "4", "--chaos-ticks", "200", "--with-scale", "--out", ".runs/r.json", "--json",
+    "--map", "map/x.jsonl", "--n", "500", "--bases", "4", "--chaos-ticks", "200", "--with-scale", "--with-lighting", "--out", ".runs/r.json", "--json",
   ])).toEqual({
     profile: "debug", world: "/w/region", mods: "/m/mods",
-    map: "map/x.jsonl", n: 500, bases: 4, chaos_ticks: 200, chaosTicks: 200, withScale: true, out: ".runs/r.json", json: true,
+    map: "map/x.jsonl", n: 500, bases: 4, chaos_ticks: 200, chaosTicks: 200, withScale: true, withLighting: true, out: ".runs/r.json", json: true,
   });
   expect(parseArgs(["--scale"])).toMatchObject({ withScale: true });
+  expect(parseArgs(["--with-lighting"])).toMatchObject({ withLighting: true });
+  expect(USAGE).toContain("--with-lighting");
 });
 
 test("parseArgs rejects unknown flags, missing values and invalid values", () => {
