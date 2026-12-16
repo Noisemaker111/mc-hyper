@@ -629,7 +629,7 @@ fn real_atm10_fast_cold_aot_benchmark_hook() {
         let receipt = &cold_summary.per_jar[idx];
         let timing = &cold_timings[idx].timing;
         println!(
-            "atm10_slowest[{rank}]: jar={} methods={} guarded={} elapsed_ms={} lift_ms={} codegen_ms={} emit_ms={} max_method_us={} o_bytes={}",
+            "atm10_slowest[{rank}]: jar={} methods={} guarded={} elapsed_ms={} lift_ms={} codegen_ms={} emit_ms={} max_method_us={} restarts={} o_bytes={}",
             receipt.jar_name,
             receipt.methods_compiled,
             receipt.methods_guarded_oversize,
@@ -638,7 +638,15 @@ fn real_atm10_fast_cold_aot_benchmark_hook() {
             timing.codegen_ms,
             timing.emit_ms,
             timing.max_method_us,
+            timing.restarts,
             receipt.object_bytes,
+        );
+    }
+    for entry in &cold_timings {
+        assert_eq!(
+            entry.timing.restarts, 0,
+            "jar {} restarted {} times",
+            entry.jar_name, entry.timing.restarts
         );
     }
 
@@ -753,6 +761,7 @@ fn synthetic_pathological_200_block_1200_inst_ssa_stress_test() {
     );
     assert_eq!(emitted, 1);
     assert_eq!(guarded, 0);
+    assert_eq!(timing.restarts, 0);
     assert!(is_valid_object_magic(&bytes));
     let stress_budget_ms: u128 = if cfg!(debug_assertions) { 500 } else { 50 };
     assert!(
@@ -790,10 +799,139 @@ fn synthetic_5000_function_single_jar_throughput_test() {
     );
     assert_eq!(emitted, 5_000);
     assert_eq!(guarded, 0);
+    assert_eq!(timing.restarts, 0);
     assert!(is_valid_object_magic(&bytes));
     let budget_ms: u128 = if cfg!(debug_assertions) { 5_000 } else { 1_000 };
     assert!(
         total_ms < budget_ms,
         "5,000-fn single-jar compile took {total_ms} ms (budget < {budget_ms} ms)"
+    );
+}
+
+fn make_entry_backedge_verifier_fail_ir_func(name: &str) -> IrFunc {
+    let mut func = IrFunc::new(name, IrType::I32, ShapeHash::new([0x5a; 8]));
+    let b0 = func.add_block();
+    let b1 = func.add_block();
+    let cond = func.alloc_value();
+    let ret_val = func.alloc_value();
+    assert!(func.push_inst(
+        b0,
+        IrInst::new(Some(cond), IrType::Bool, IrOp::ConstBool(false))
+    ));
+    assert!(func.push_inst(
+        b0,
+        IrInst::new(
+            None,
+            IrType::Void,
+            IrOp::BranchIf {
+                cond,
+                then_block: b0, // Cranelift verifier forbids branching to entry block
+                else_block: b1,
+            },
+        )
+    ));
+    assert!(func.push_inst(
+        b1,
+        IrInst::new(Some(ret_val), IrType::I32, IrOp::ConstI32(1))
+    ));
+    assert!(func.push_inst(b1, IrInst::new(None, IrType::Void, IrOp::Ret(ret_val))));
+    func
+}
+
+fn make_hook_call_ir_func(name: &str, seed: i32) -> IrFunc {
+    let mut func = IrFunc::new(name, IrType::I32, ShapeHash::new([0x4c; 8]));
+    let entry = func.add_block();
+    let arg = func.alloc_value();
+    let res = func.alloc_value();
+    assert!(func.push_inst(
+        entry,
+        IrInst::new(Some(arg), IrType::I32, IrOp::ConstI32(seed))
+    ));
+    assert!(func.push_inst(
+        entry,
+        IrInst::new(
+            Some(res),
+            IrType::I32,
+            IrOp::CallHost {
+                hook_id: 42,
+                arg0: Some(arg),
+                arg1: None,
+            },
+        )
+    ));
+    assert!(func.push_inst(entry, IrInst::new(None, IrType::Void, IrOp::Ret(res))));
+    func
+}
+
+#[test]
+fn synthetic_100_failing_functions_zero_restart_proof() {
+    let compiler = AotObjectCompiler::new();
+    let policy = ColdCompilePolicy::default();
+
+    // Confirm the malformed template passes analyze_and_precheck and triggers
+    // an actual Cranelift verifier failure inside Context::compile.
+    let probe_bad = make_entry_backedge_verifier_fail_ir_func("synthetic/Bad.probe");
+    let probe_err = compiler
+        .compile_batch_with_policy_timed("bad_probe", &[("synthetic/Bad.probe", &probe_bad, 0)], &policy)
+        .expect_err("entry-block backedge must fail Cranelift verification");
+    let probe_msg = probe_err.to_string();
+    assert!(
+        probe_msg.contains("cranelift: Verifier errors"),
+        "expected Cranelift verifier error, got: {probe_msg}"
+    );
+
+    // Interleave 1,000 valid functions (every 20th with CallHost relocation)
+    // and 100 Cranelift-failing functions -> 1,100 functions in ONE batch.
+    let mut funcs: Vec<(String, IrFunc)> = Vec::with_capacity(1_100);
+    for group in 0..100i32 {
+        for slot in 0..10i32 {
+            let id = group * 10 + slot;
+            let name = format!("synthetic/Mod_{}.good_{id}", id / 25);
+            let func = if id % 20 == 0 {
+                make_hook_call_ir_func(&name, id)
+            } else {
+                make_normal_ir_func(&name, id)
+            };
+            funcs.push((name, func));
+        }
+        let bad_name = format!("synthetic/Mod_bad.fail_{group}");
+        let bad_func = make_entry_backedge_verifier_fail_ir_func(&bad_name);
+        funcs.push((bad_name, bad_func));
+    }
+    assert_eq!(funcs.len(), 1_100);
+
+    let batch: Vec<(&str, &IrFunc, usize)> = funcs
+        .iter()
+        .map(|(n, f)| (n.as_str(), f, 0usize))
+        .collect();
+    let started = Instant::now();
+    let (bytes, emitted, guarded, timing) = compiler
+        .compile_batch_with_policy_timed("zero_restart_1100", &batch, &policy)
+        .expect("1,000-good + 100-failing batch compiles without restarting");
+    let total_ms = started.elapsed().as_millis();
+
+    println!(
+        "zero_restart_1100: emitted={} guarded={} restarts={} codegen_ms={} emit_ms={} total_ms={} o_bytes={}",
+        emitted,
+        guarded,
+        timing.restarts,
+        timing.codegen_ms,
+        timing.emit_ms,
+        total_ms,
+        bytes.len()
+    );
+
+    assert_eq!(emitted, 1_000, "all 1,000 valid functions must emit");
+    assert_eq!(guarded, 0);
+    assert_eq!(timing.restarts, 0, "must complete with zero module restarts");
+    assert!(is_valid_object_magic(&bytes));
+    assert!(
+        contains_subslice(&bytes, b"mchyper_hook_42"),
+        "CallHost relocation import must survive define_function_bytes"
+    );
+    let budget_ms: u128 = if cfg!(debug_assertions) { 1_500 } else { 300 };
+    assert!(
+        total_ms < budget_ms,
+        "1,100-fn zero-restart stress test took {total_ms} ms (budget < {budget_ms} ms)"
     );
 }

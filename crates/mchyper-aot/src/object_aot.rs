@@ -21,6 +21,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use cranelift_codegen::Context;
+use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     AbiParam, Block, FuncRef, InstBuilder, Signature, UserFuncName, Value, types,
@@ -28,7 +29,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
+use cranelift_module::{FuncId, Linkage, Module, ModuleReloc, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use mchyper_ir::classfile::{extract_jar_classes, lift_class_method, parse_class};
 use mchyper_ir::sha256::sha256;
@@ -169,6 +170,8 @@ pub struct JarTimingBreakdown {
     pub emit_ms: u64,
     /// Slowest single-method codegen time in microseconds.
     pub max_method_us: u64,
+    /// Number of whole-module batch restarts due to post-declare failures (must be 0).
+    pub restarts: usize,
 }
 
 /// Per-jar timing entry paired with its jar filename.
@@ -775,9 +778,13 @@ impl AotObjectCompiler {
             )));
         }
         let mut excluded: HashSet<usize> = HashSet::new();
+        let mut restarts = 0usize;
         loop {
             match compile_prepared(module_name, funcs, &excluded, policy) {
-                Ok(batch) => return Ok(batch),
+                Ok(mut batch) => {
+                    batch.timing.restarts = restarts;
+                    return Ok(batch);
+                }
                 Err((idx, err)) => {
                     if idx == usize::MAX || !excluded.insert(idx) {
                         return Err(err);
@@ -785,6 +792,7 @@ impl AotObjectCompiler {
                     if excluded.len() >= funcs.len() {
                         return Err(err);
                     }
+                    restarts += 1;
                 }
             }
         }
@@ -870,6 +878,7 @@ struct CompileScratch {
     sparse_vars: HashMap<IrValue, Variable>,
     hook_refs: Vec<(u32, FuncRef)>,
     param_vals: Vec<Value>,
+    relocs: Vec<ModuleReloc>,
 }
 
 impl CompileScratch {
@@ -887,6 +896,7 @@ impl CompileScratch {
             sparse_vars: HashMap::new(),
             hook_refs: Vec::new(),
             param_vals: Vec::new(),
+            relocs: Vec::new(),
         }
     }
 
@@ -927,6 +937,7 @@ impl CompileScratch {
         self.sparse_vars.clear();
         self.hook_refs.clear();
         self.param_vals.clear();
+        self.relocs.clear();
     }
 }
 
@@ -952,10 +963,12 @@ fn ensure_hook_declared(
 }
 
 /// Compiles `funcs` in one module, skipping `excluded` batch indices.
-/// Analysis, precheck, and Cranelift lowering run with reused per-batch
-/// scratch buffers before touching `ObjectModule::declare_function` /
-/// `define_function`. On a `define_function` failure returns that
-/// function's batch index so the caller can exclude it and retry.
+/// Analysis, precheck, Cranelift lowering, and `Context::compile` all run
+/// with reused per-batch scratch buffers BEFORE touching
+/// `ObjectModule::declare_function` / `define_function_bytes`, so any
+/// verifier/regalloc/encoding failure leaves `module` 100% untainted with
+/// zero restarts. On a post-declare `define_function_bytes` failure
+/// returns that function's batch index so the caller can exclude it.
 fn compile_prepared(
     module_name: &str,
     funcs: &[(&str, &IrFunc, usize)],
@@ -1007,7 +1020,8 @@ fn compile_prepared(
             }
             Ok(None) => {}
             Err(CompileOneErr::PreDeclare(err)) => {
-                // Lowering failed cleanly before `declare_function`; module is untainted.
+                // Lowering or pre-declare ctx.compile failed cleanly before
+                // `declare_function`; module is untainted and restarts stay 0.
                 scratch.func_ctx = FunctionBuilderContext::new();
                 module.clear_context(&mut scratch.ctx);
                 if first_err.is_none() {
@@ -1055,6 +1069,7 @@ fn compile_prepared(
             codegen_ms,
             emit_ms,
             max_method_us,
+            restarts: 0,
         },
     })
 }
@@ -1179,12 +1194,36 @@ fn compile_one_reused(
         bcx.finalize(module.target_config());
     }
 
+    // Compile BEFORE declaring the exported symbol in `module`: any
+    // Cranelift verifier, regalloc2, or encoding error returns
+    // `PreDeclare` and leaves `module` 100% untainted (zero restarts).
+    let mut ctrl_plane = ControlPlane::default();
+    scratch
+        .ctx
+        .compile(module.isa(), &mut ctrl_plane)
+        .map(|_| ())
+        .map_err(|e| CompileOneErr::PreDeclare(AotObjectError::Cranelift(e.inner.to_string())))?;
+
     let func_id = module
         .declare_function(&symbol, Linkage::Export, &scratch.sig)
-        .map_err(|e| CompileOneErr::DefineFailed(module_err(e)))?;
+        .map_err(|e| CompileOneErr::PreDeclare(module_err(e)))?;
     scratch.ctx.func.name = UserFuncName::user(0, func_id.as_u32());
+    let compiled = scratch.ctx.compiled_code().ok_or_else(|| {
+        CompileOneErr::DefineFailed(AotObjectError::Cranelift(
+            "missing compiled code after Context::compile".into(),
+        ))
+    })?;
+    let alignment = u64::from(compiled.buffer.min_alignment);
+    scratch.relocs.clear();
+    for reloc in compiled.buffer.relocs() {
+        scratch.relocs.push(ModuleReloc::from_mach_reloc(
+            reloc,
+            &scratch.ctx.func,
+            func_id,
+        ));
+    }
     module
-        .define_function(func_id, &mut scratch.ctx)
+        .define_function_bytes(func_id, alignment, compiled.buffer.data(), &scratch.relocs)
         .map_err(|e| CompileOneErr::DefineFailed(module_err(e)))?;
     module.clear_context(&mut scratch.ctx);
     Ok(Some(symbol))
@@ -2259,6 +2298,7 @@ fn compile_one_jar_inner(
                         codegen_ms: 0,
                         emit_ms,
                         max_method_us: 0,
+                        restarts: 0,
                     },
                 )
             }
