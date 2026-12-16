@@ -6,6 +6,7 @@
 pub mod codec;
 pub mod gameplay_1_21_1;
 pub mod interaction_1_21_1;
+pub mod legacy_1_12_2;
 pub mod loopback;
 pub mod modded_sync;
 pub mod packets;
