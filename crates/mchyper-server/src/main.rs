@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 use mchyper_server::mod_runtime::ModRuntime;
 use mchyper_server::server::{HyperServer, ServerConfig, serve};
+use mchyper_server::world_store::WorldStore;
 
 const USAGE: &str = "Usage: mchyper-server [--version] [--help]";
 const SERVE_USAGE: &str = concat!(
@@ -16,7 +17,8 @@ const SERVE_USAGE: &str = concat!(
     "       [--motd <text>] [--max-players <n>] [--view-distance <n>]\n",
     "       [--mods <path>] [--map <map.jsonl>]\n",
     "       --trace-ticks <n> --trace-out <path.json> [--world <dir>]\n",
-    "       --bench-mod <file.java> --method <name> [--n <n>]"
+    "       --bench-mod <file.java> --method <name> [--n <n>]\n",
+    "       --generate-world <dir> [--seed <u64>] [--radius <r>]"
 );
 
 /// Exercises each sibling crate once and reports whether every result
@@ -103,6 +105,27 @@ fn run_serve(args: &[String]) -> ExitCode {
                 }
             }
             _ => return usage_error(&format!("unknown flag: {flag}")),
+        }
+    }
+    // A fresh empty `--world` dir gets playable procedural terrain
+    // before the server opens it, so first boot streams real chunks.
+    if let Some(world_dir) = config.world_dir.clone() {
+        match WorldStore::open(&world_dir) {
+            Ok(mut store) => match store.ensure_spawn_chunks(0x5EED_1211, 2) {
+                Ok(0) => {}
+                Ok(chunks) => println!(
+                    "generated fresh world spawn chunks: dir={} chunks={chunks}",
+                    world_dir.display()
+                ),
+                Err(error) => {
+                    eprintln!("mchyper-server failed: {error}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            Err(error) => {
+                eprintln!("mchyper-server failed: {error}");
+                return ExitCode::FAILURE;
+            }
         }
     }
     match serve(config, max_ticks) {
@@ -263,6 +286,68 @@ fn run_bench_mod(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_generate_world(args: &[String]) -> ExitCode {
+    let mut dir: Option<PathBuf> = None;
+    let mut seed: u64 = 0x5EED_1211;
+    let mut radius: i32 = 2;
+    let mut index = 0usize;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        index += 1;
+        match flag {
+            "--seed" | "--radius" => {
+                let Some(value) = args.get(index) else {
+                    return usage_error(&format!("missing value for {flag}"));
+                };
+                index += 1;
+                if flag == "--seed" {
+                    match value.parse::<u64>() {
+                        Ok(parsed) => seed = parsed,
+                        Err(error) => {
+                            return usage_error(&format!("invalid --seed value: {error}"));
+                        }
+                    }
+                } else {
+                    match value.parse::<i32>() {
+                        Ok(parsed) => radius = parsed,
+                        Err(error) => {
+                            return usage_error(&format!("invalid --radius value: {error}"));
+                        }
+                    }
+                }
+            }
+            value if !value.starts_with('-') => {
+                if dir.is_some() {
+                    return usage_error(&format!("unexpected argument: {value}"));
+                }
+                dir = Some(PathBuf::from(value));
+            }
+            _ => return usage_error(&format!("unknown flag: {flag}")),
+        }
+    }
+    let Some(dir) = dir else {
+        return usage_error("--generate-world <dir> is required");
+    };
+    let started = std::time::Instant::now();
+    match WorldStore::generate_and_save(&dir, seed, radius) {
+        Ok(store) => {
+            let stats = store.stats();
+            println!(
+                "generated world: dir={} seed={seed} regions={} chunks={} elapsed_ms={}",
+                dir.display(),
+                stats.regions,
+                stats.chunks,
+                started.elapsed().as_millis()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("mchyper-server failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -293,6 +378,7 @@ fn main() -> ExitCode {
         [first, ..] if first == "--serve" => run_serve(&args[1..]),
         [first, ..] if first == "--trace-ticks" => run_trace(&args),
         [first, ..] if first == "--bench-mod" => run_bench_mod(&args),
+        [first, ..] if first == "--generate-world" => run_generate_world(&args[1..]),
         _ => {
             eprintln!("Unknown arguments: {}\n{USAGE}", args.join(" "));
             ExitCode::from(2)

@@ -17,8 +17,9 @@ use std::path::{Path, PathBuf};
 
 use mchyper_core::{BlockPos, ChunkPos};
 use mchyper_world::chunk::ChunkColumn;
-use mchyper_world::mca::{McaError, RegionFile};
+use mchyper_world::mca::{COMPRESSION_ZLIB, McaError, RegionChunk, RegionFile};
 use mchyper_world::nbt::{NbtCompound, NbtRoot, encode_nbt};
+use mchyper_world::terrain::{TerrainGenerator, chunk_to_nbt};
 
 use crate::layouts_1_21_1;
 
@@ -306,6 +307,92 @@ impl WorldStore {
             regions,
             overrides,
         })
+    }
+
+    /// Generates every Overworld chunk in `[-radius..=radius]²` around
+    /// `(0, 0)` with pure-Rust parallel terrain generation for `seed`,
+    /// writes them as Zlib-compressed Anvil regions under
+    /// `dir/region/` (atomically, one `r.<rx>.<rz>.mca` per region), and
+    /// returns the live hydrated store reopened from disk, ready for
+    /// `HyperServer` streaming and save/reload.
+    pub fn generate_and_save(dir: &Path, seed: u64, radius: i32) -> Result<Self, WorldStoreError> {
+        if radius < 0 {
+            return Err(WorldStoreError::Io(format!(
+                "generation radius must be non-negative, got {radius}"
+            )));
+        }
+        let mut positions = Vec::new();
+        for cz in -radius..=radius {
+            for cx in -radius..=radius {
+                positions.push(ChunkPos::new(cx, cz));
+            }
+        }
+        let generated = TerrainGenerator::new(seed).generate_region_parallel(&positions);
+
+        let timestamp = u32::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |elapsed| elapsed.as_secs().max(1)),
+        )
+        .unwrap_or(u32::MAX);
+        let mut by_region: BTreeMap<(i32, i32), RegionFile> = BTreeMap::new();
+        for column in &generated {
+            let rx = column.pos.x.div_euclid(32);
+            let rz = column.pos.z.div_euclid(32);
+            let local_x = column.pos.x.rem_euclid(32);
+            let local_z = column.pos.z.rem_euclid(32);
+            let index = usize::try_from(local_z * 32 + local_x)
+                .map_err(|_| WorldStoreError::Io("chunk slot index overflow".to_string()))?;
+            let region = by_region.entry((rx, rz)).or_default();
+            region.chunks[index] = Some(RegionChunk {
+                index,
+                timestamp,
+                compression: COMPRESSION_ZLIB,
+                root: chunk_to_nbt(column),
+            });
+            region.timestamps[index] = timestamp;
+        }
+
+        let region_dir = dir.join("region");
+        std::fs::create_dir_all(&region_dir)?;
+        for ((rx, rz), region) in &by_region {
+            let path = region_dir.join(format!("r.{rx}.{rz}.mca"));
+            atomic_write(&path, &region.to_bytes()?)?;
+        }
+
+        Self::open(dir)
+    }
+
+    /// Generates and persists the spawn neighborhood when this store
+    /// currently holds zero loaded chunks (a fresh empty directory), so
+    /// a brand-new world is immediately streamable. Returns the number
+    /// of chunks generated, or `0` when chunks were already present.
+    pub fn ensure_spawn_chunks(
+        &mut self,
+        seed: u64,
+        radius: i32,
+    ) -> Result<usize, WorldStoreError> {
+        if radius < 0 {
+            return Err(WorldStoreError::Io(format!(
+                "generation radius must be non-negative, got {radius}"
+            )));
+        }
+        if self.stats().chunks > 0 {
+            return Ok(0);
+        }
+        let width = usize::try_from(radius)
+            .map_err(|_| WorldStoreError::Io("generation radius overflow".to_string()))?
+            .checked_mul(2)
+            .and_then(|width| width.checked_add(1))
+            .ok_or_else(|| WorldStoreError::Io("generation radius overflow".to_string()))?;
+        // Overflow guard only: the generated count is read back from disk.
+        let _expected = width
+            .checked_mul(width)
+            .ok_or_else(|| WorldStoreError::Io("generation radius overflow".to_string()))?;
+        let generated = Self::generate_and_save(&self.dir.clone(), seed, radius)?;
+        let chunks = generated.stats().chunks;
+        self.regions = generated.regions;
+        Ok(chunks)
     }
 
     /// The directory this store was opened from.
