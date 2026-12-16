@@ -119,6 +119,99 @@ pub fn unpack_section_indices(
     Ok(blocks)
 }
 
+/// Number of packed longs needed for a full section in the pre-1.16
+/// stretched format, where entries may span long boundaries.
+pub fn packed_long_count_stretched(bits_per_entry: u8) -> usize {
+    if bits_per_entry == 0 {
+        return 0;
+    }
+    (SECTION_VOLUME * usize::from(bits_per_entry)).div_ceil(64)
+}
+
+/// Unpacks a 1.13-1.15 stretched paletted container into flat SoA
+/// palette indices (`pack_local` order). Entries CAN span across 64-bit
+/// word boundaries: `bit_index = position * bits_per_entry` indexes a
+/// continuous bit stream over the longs. Fails closed on an empty
+/// palette, truncated `data`, or an out-of-range palette index.
+pub fn unpack_section_indices_stretched(
+    palette_len: usize,
+    data: Option<&[i64]>,
+) -> Result<Box<[u16; SECTION_VOLUME]>, PaletteError> {
+    if palette_len == 0 {
+        return Err(PaletteError::EmptyPalette);
+    }
+    let mut blocks = Box::new([0u16; SECTION_VOLUME]);
+    if palette_len == 1 {
+        return Ok(blocks);
+    }
+    let bits_per_entry = bits_per_entry_for_palette(palette_len);
+    let bits = usize::from(bits_per_entry);
+    let expected_longs = packed_long_count_stretched(bits_per_entry);
+    let actual_longs = data.map_or(0, <[i64]>::len);
+    if actual_longs < expected_longs {
+        return Err(PaletteError::Truncated {
+            expected_longs,
+            actual_longs,
+        });
+    }
+    let data = data.unwrap_or_default();
+    let mask = (1u64 << bits_per_entry) - 1;
+    for (position, slot) in blocks.iter_mut().enumerate() {
+        let bit_index = position * bits;
+        let long_idx = bit_index / 64;
+        let bit_offset = bit_index % 64;
+        let low_word = data[long_idx] as u64;
+        let mut value = (low_word >> bit_offset) & mask;
+        if bit_offset + bits > 64 {
+            let high_word = match data.get(long_idx + 1) {
+                Some(word) => *word as u64,
+                None => {
+                    return Err(PaletteError::Truncated {
+                        expected_longs,
+                        actual_longs,
+                    });
+                }
+            };
+            value |= (high_word << (64 - bit_offset)) & mask;
+        }
+        let value = value as u16;
+        if usize::from(value) >= palette_len {
+            return Err(PaletteError::IndexOutOfRange {
+                position,
+                value,
+                palette_len,
+            });
+        }
+        *slot = value;
+    }
+    Ok(blocks)
+}
+
+/// Exact inverse of [`unpack_section_indices_stretched`]: spanning
+/// packing of 4096 palette indices at `bits_per_entry` (0 yields no
+/// longs).
+pub fn pack_section_indices_stretched(
+    indices: &[u16; SECTION_VOLUME],
+    bits_per_entry: u8,
+) -> Vec<i64> {
+    if bits_per_entry == 0 {
+        return Vec::new();
+    }
+    let bits = usize::from(bits_per_entry);
+    let mut longs = vec![0i64; packed_long_count_stretched(bits_per_entry)];
+    for (position, &value) in indices.iter().enumerate() {
+        let bit_index = position * bits;
+        let long_idx = bit_index / 64;
+        let bit_offset = bit_index % 64;
+        let shifted = u64::from(value) << bit_offset;
+        longs[long_idx] |= shifted as i64;
+        if bit_offset + bits > 64 {
+            longs[long_idx + 1] |= (u64::from(value) >> (64 - bit_offset)) as i64;
+        }
+    }
+    longs
+}
+
 /// Alias for [`unpack_section_indices`].
 pub fn unpack_paletted_container(
     palette_len: usize,
