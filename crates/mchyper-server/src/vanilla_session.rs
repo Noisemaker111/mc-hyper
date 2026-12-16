@@ -21,7 +21,7 @@
 //! place (state 1), each answered with `AcknowledgeBlockChangeS2C`
 //! and `BlockUpdate`, and `ChatCommandC2S` answered with a
 //! `SystemChatMessageS2C` (built-in `/tps`, `/profiler`, `/spark`,
-//! `/mc-hyper`, `/plugins` plus any `plugin_commands` from loaded
+//! `/entities`, `/mc-hyper`, `/plugins` plus any `plugin_commands` from loaded
 //! plugins). The historical
 //! `start()` / `start_with_world()` entry points keep the legacy
 //! 5-registry burst (`desktop_join = false`) for embedded clients;
@@ -105,6 +105,7 @@ use mchyper_world::chunk_save::{
     BlockMutation, ChunkSaveError, FlushReceipt, flush_mutations_cow,
 };
 use mchyper_world::dimension::DimensionId;
+use mchyper_world::entity_sim::{EntityKind, EntityTickReport, EntityWorldSim};
 use mchyper_world::islands::{IslandId, IslandRegion, ParallelIslandWorld};
 use mchyper_world::level_dat::{LevelDat, load_spawn_chunk_window};
 use mchyper_world::lighting::{
@@ -223,6 +224,10 @@ struct VanillaState {
     multi_dim_world_dir: Option<PathBuf>,
     multi_dim_attempted: bool,
     multi_dim: Option<MultiDimWorld>,
+    entity_sim: EntityWorldSim,
+    last_entity_report: Option<EntityTickReport>,
+    total_entity_f10_skips: u64,
+    total_entity_moves: u64,
 }
 
 impl VanillaState {
@@ -320,7 +325,7 @@ pub struct VanillaSessionConfig {
     /// the value is the response text sent back in a
     /// `SystemChatMessageS2C` (drop-in loading stores a
     /// `"<plugin>: <description>"` response routed from the owning
-    /// plugin). Built-in `/tps`, `/profiler`, `/spark`, `/mc-hyper`, and
+    /// plugin). Built-in `/tps`, `/profiler`, `/spark`, `/entities`, `/mc-hyper`, and
     /// `/plugins` are always answered and take precedence over this map.
     pub plugin_commands: BTreeMap<String, String>,
     /// When `true` (the default for [`VanillaSessionServer::start_with_config`]
@@ -807,6 +812,10 @@ impl VanillaSessionServer {
             multi_dim_world_dir,
             multi_dim_attempted: false,
             multi_dim: None,
+            entity_sim: EntityWorldSim::new(),
+            last_entity_report: None,
+            total_entity_f10_skips: 0,
+            total_entity_moves: 0,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
         let ticker_wake = Arc::new((Mutex::new(false), Condvar::new()));
@@ -851,11 +860,27 @@ impl VanillaSessionServer {
                         .max(1);
 
                     if let Ok(mut guard) = ticker_state.lock() {
-                        guard.record_internal_tick(world_islands_us, native_mods_us, 0, 0, 0);
+                        let mut total_islands_us = world_islands_us;
+                        if !guard.entity_sim.is_empty() {
+                            let entity_start = Instant::now();
+                            let report = guard.entity_sim.tick_optimized();
+                            let entity_us = u64::try_from(entity_start.elapsed().as_micros())
+                                .unwrap_or(u64::MAX)
+                                .max(report.elapsed_us);
+                            guard.total_entity_f10_skips = guard.total_entity_f10_skips.saturating_add(
+                                u64::try_from(report.path_skips_f10).unwrap_or(u64::MAX),
+                            );
+                            guard.total_entity_moves = guard
+                                .total_entity_moves
+                                .saturating_add(u64::try_from(report.moved).unwrap_or(u64::MAX));
+                            guard.last_entity_report = Some(report);
+                            total_islands_us = total_islands_us.saturating_add(entity_us);
+                        }
+                        guard.record_internal_tick(total_islands_us, native_mods_us, 0, 0, 0);
                         guard.record_chunk_activity(
                             &DimensionId::overworld(),
                             spawn_chunk,
-                            world_islands_us.saturating_add(native_mods_us),
+                            total_islands_us.saturating_add(native_mods_us),
                         );
                         guard.live_ticks_executed = guard.live_ticks_executed.saturating_add(1);
                     }
@@ -1021,6 +1046,36 @@ impl VanillaSessionServer {
     /// `VanillaSessionConfig::live_tick_interval_ms` is enabled (`0` otherwise).
     pub fn live_ticks_executed(&self) -> u64 {
         self.live_ticks_executed.load(Ordering::SeqCst)
+    }
+
+    /// Spawns a simulated entity into the live `EntityWorldSim` and returns its slot index.
+    pub fn spawn_sim_entity(
+        &self,
+        kind: EntityKind,
+        x: i32,
+        y: i32,
+        z: i32,
+        goal_x: i32,
+        goal_z: i32,
+    ) -> usize {
+        self.state
+            .lock()
+            .map_or(0, |mut state| state.entity_sim.spawn(kind, x, y, z, goal_x, goal_z))
+    }
+
+    /// Places or clears a solid obstacle block in the live `EntityWorldSim`.
+    pub fn set_sim_obstacle(&self, x: i32, y: i32, z: i32, solid: bool) {
+        if let Ok(mut state) = self.state.lock() {
+            state.entity_sim.set_obstacle(x, y, z, solid);
+        }
+    }
+
+    /// Returns `(alive, total_moves, total_f10_skips)` for the live `EntityWorldSim`.
+    pub fn entity_sim_stats(&self) -> (usize, u64, u64) {
+        self.state.lock().map_or((0, 0, 0), |state| {
+            let alive = state.entity_sim.alive.iter().filter(|&&a| a).count();
+            (alive, state.total_entity_moves, state.total_entity_f10_skips)
+        })
     }
 
     /// Number of legacy Minecraft 1.7.10 (protocol 5) clients that completed login into Play.
@@ -3200,9 +3255,9 @@ fn handle_dim_command(
 }
 
 /// Builds the `SystemChatMessageS2C` reply text for one chat
-/// command: built-ins `/tps`, `/profiler`, `/spark`, `/mc-hyper`,
-/// `/plugins`, `/recipes` first, then any loaded-plugin handler, then
-/// the historical echo fallback.
+/// command: built-ins `/tps`, `/profiler`, `/spark`, `/entities`,
+/// `/mc-hyper`, `/plugins`, `/recipes` first, then any loaded-plugin
+/// handler, then the historical echo fallback.
 fn command_reply(
     command: &str,
     state: &Arc<Mutex<VanillaState>>,
@@ -3230,8 +3285,20 @@ fn command_reply(
             format!("MC Hyper /tps: {line} | ticks={window_ticks} live_ticks={live_ticks}")
         }
         "profiler" | "spark" => state.lock().map_or_else(
-            |_| format_profiler_reply(&TickTelemetry::new(1), 0),
-            |guard| format_profiler_reply(&guard.telemetry, guard.live_ticks_executed),
+            |_| format_profiler_reply(&TickTelemetry::new(1), 0, None),
+            |guard| {
+                let entity_stats = if guard.entity_sim.is_empty() {
+                    None
+                } else {
+                    let alive = guard.entity_sim.alive.iter().filter(|&&a| a).count();
+                    Some((alive, guard.total_entity_moves, guard.total_entity_f10_skips))
+                };
+                format_profiler_reply(&guard.telemetry, guard.live_ticks_executed, entity_stats)
+            },
+        ),
+        "entities" => state.lock().map_or_else(
+            |_| "MC Hyper /entities: alive=0 moved=0 f10_skips=0 skip_pct=0.0%".to_owned(),
+            |guard| format_entities_reply(&guard),
         ),
         "mc-hyper" => "[MC Hyper] /mc-hyper: pure-Rust zero-JVM Minecraft 1.21.1".to_string(),
         "plugins" => {
@@ -3292,7 +3359,28 @@ fn command_reply(
     }
 }
 
-fn format_profiler_reply(telemetry: &TickTelemetry, live_ticks: u64) -> String {
+fn format_entities_reply(state: &VanillaState) -> String {
+    let alive = state.entity_sim.alive.iter().filter(|&&a| a).count();
+    let moved = state.total_entity_moves;
+    let skips = state.total_entity_f10_skips;
+    let skip_pct = state.last_entity_report.map_or(0.0, |report| {
+        let total_checks = report.path_skips_f10.saturating_add(report.path_evals);
+        if total_checks == 0 {
+            0.0
+        } else {
+            (report.path_skips_f10 as f64 / total_checks as f64) * 100.0
+        }
+    });
+    format!(
+        "MC Hyper /entities: alive={alive} moved={moved} f10_skips={skips} skip_pct={skip_pct:.1}%"
+    )
+}
+
+fn format_profiler_reply(
+    telemetry: &TickTelemetry,
+    live_ticks: u64,
+    entity_stats: Option<(usize, u64, u64)>,
+) -> String {
     let snap = telemetry.snapshot(3);
     let top_chunks = if snap.top_hotspots.is_empty() {
         "none".to_owned()
@@ -3308,8 +3396,11 @@ fn format_profiler_reply(telemetry: &TickTelemetry, live_ticks: u64) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let entity_suffix = entity_stats.map_or_else(String::new, |(alive, moved, f10_skips)| {
+        format!(" entities(alive={alive} moved={moved} f10_skips={f10_skips})")
+    });
     format!(
-        "MC Hyper profiler: tps={:.2} p50={:.2}ms p95={:.2}ms subsystems(islands={}us mods={}us net={}us save={}us) lighting_us={} top_chunks=[{}] ticks={} live_ticks={}",
+        "MC Hyper profiler: tps={:.2} p50={:.2}ms p95={:.2}ms subsystems(islands={}us mods={}us net={}us save={}us) lighting_us={} top_chunks=[{}] ticks={} live_ticks={}{}",
         snap.tps,
         snap.p50_mspt,
         snap.p95_mspt,
@@ -3321,6 +3412,7 @@ fn format_profiler_reply(telemetry: &TickTelemetry, live_ticks: u64) -> String {
         top_chunks,
         snap.window_ticks,
         live_ticks,
+        entity_suffix,
     )
 }
 
@@ -3754,6 +3846,14 @@ fn handle_play_frame(
                 }
             }
             if let Ok(mut guard) = state.lock() {
+                if action.status == 2 && conn.current_dimension == DimensionId::overworld() {
+                    guard.entity_sim.set_obstacle(
+                        action.location.x,
+                        action.location.y,
+                        action.location.z,
+                        false,
+                    );
+                }
                 let lighting_us = if action.status == 2 {
                     apply_incremental_lighting_edit(
                         &mut guard,
@@ -3850,6 +3950,14 @@ fn handle_play_frame(
                     );
                 }
                 if let Ok(mut guard) = state.lock() {
+                    if conn.current_dimension == DimensionId::overworld() {
+                        guard.entity_sim.set_obstacle(
+                            place.location.x,
+                            place.location.y,
+                            place.location.z,
+                            true,
+                        );
+                    }
                     let lighting_us = apply_incremental_lighting_edit(
                         &mut guard,
                         &conn.current_dimension,
