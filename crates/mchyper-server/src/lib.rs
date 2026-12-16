@@ -8,12 +8,17 @@
 //! through `mchyper-mmt` to Cranelift machine code from `mchyper-aot`
 //! executed on the `mchyper-jvmrt` host ABI inside the tick engine.
 
+pub mod chaos_bench;
 pub mod layouts_1_21_1;
 pub mod mod_runtime;
 pub mod server;
 pub mod tick_engine;
+pub mod vanilla_session;
 pub mod world_store;
 
+pub use chaos_bench::{
+    ChaosComparison, ChaosConfig, ChaosRunResult, format_showcase, run_chaos_comparison,
+};
 pub use mod_runtime::{
     CompiledModMethod, ModBenchResult, ModLoadSummary, ModMethodTickStat, ModRuntime,
     ModRuntimeError, WorldStoreBridge,
@@ -22,4 +27,5 @@ pub use server::{HyperServer, PlayerSnapshot, ServerConfig, ServerError, ServerS
 pub use tick_engine::{
     ModTickHook, TickContext, TickEngine, TickMetrics, TickTraceEntry, TracedEntity,
 };
+pub use vanilla_session::VanillaSessionServer;
 pub use world_store::{ChunkSummary, SaveReceipt, WorldStats, WorldStore, WorldStoreError};

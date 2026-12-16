@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use mchyper_server::chaos_bench::{ChaosConfig, format_showcase, run_chaos_comparison};
 use mchyper_server::mod_runtime::ModRuntime;
 use mchyper_server::server::{HyperServer, ServerConfig, serve};
 use mchyper_server::world_store::WorldStore;
@@ -18,7 +19,8 @@ const SERVE_USAGE: &str = concat!(
     "       [--mods <path>] [--map <map.jsonl>]\n",
     "       --trace-ticks <n> --trace-out <path.json> [--world <dir>]\n",
     "       --bench-mod <file.java> --method <name> [--n <n>]\n",
-    "       --generate-world <dir> [--seed <u64>] [--radius <r>]"
+    "       --generate-world <dir> [--seed <u64>] [--radius <r>]\n",
+    "       --bench-4base [--bases 4] [--ticks 100]"
 );
 
 /// Exercises each sibling crate once and reports whether every result
@@ -348,6 +350,53 @@ fn run_generate_world(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_bench_4base(args: &[String]) -> ExitCode {
+    let mut config = ChaosConfig::default();
+    let mut index = 0usize;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        index += 1;
+        match flag {
+            "--bench-4base" => {}
+            "--bases" | "--ticks" => {
+                let Some(value) = args.get(index) else {
+                    return usage_error(&format!("missing value for {flag}"));
+                };
+                index += 1;
+                match flag {
+                    "--bases" => match value.parse::<usize>() {
+                        Ok(parsed) => config.bases = parsed,
+                        Err(error) => {
+                            return usage_error(&format!("invalid --bases value: {error}"));
+                        }
+                    },
+                    "--ticks" => match value.parse::<u64>() {
+                        Ok(parsed) => config.ticks = parsed,
+                        Err(error) => {
+                            return usage_error(&format!("invalid --ticks value: {error}"));
+                        }
+                    },
+                    _ => return usage_error(&format!("unknown flag: {flag}")),
+                }
+            }
+            _ => return usage_error(&format!("unknown flag: {flag}")),
+        }
+    }
+    let comparison = run_chaos_comparison(&config);
+    println!("{}", format_showcase(&comparison));
+    if comparison.parity_exact {
+        ExitCode::SUCCESS
+    } else {
+        eprintln!(
+            "4-base chaos parity MISMATCH: initial={} unopt_final={} mchyper_final={}",
+            comparison.initial_items,
+            comparison.unopt_final_items,
+            comparison.mchyper_final_items
+        );
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -379,6 +428,7 @@ fn main() -> ExitCode {
         [first, ..] if first == "--trace-ticks" => run_trace(&args),
         [first, ..] if first == "--bench-mod" => run_bench_mod(&args),
         [first, ..] if first == "--generate-world" => run_generate_world(&args[1..]),
+        [first, ..] if first == "--bench-4base" => run_bench_4base(&args),
         _ => {
             eprintln!("Unknown arguments: {}\n{USAGE}", args.join(" "));
             ExitCode::from(2)
