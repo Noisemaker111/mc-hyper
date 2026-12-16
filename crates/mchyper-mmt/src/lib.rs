@@ -4,6 +4,7 @@
 //! family, or a zero shape hash never matches anything, and a non-zero
 //! row only matches a byte-identical candidate shape.
 
+pub mod access_widener;
 pub mod bundle;
 pub mod coexist;
 pub mod content_registry;
