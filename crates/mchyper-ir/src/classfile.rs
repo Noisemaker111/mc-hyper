@@ -686,7 +686,7 @@ fn branch_targets(code: &[u8], pc: usize) -> Vec<usize> {
     let op = code.get(pc).copied().unwrap_or(0);
     let target_of = |off: i32| pc.wrapping_add(off as usize);
     match op {
-        0x99..=0xa7 | 0xc6 | 0xc7 => vec![target_of(i32::from(be_i16(code, pc + 1)))],
+        0x99..=0xa8 | 0xc6 | 0xc7 => vec![target_of(i32::from(be_i16(code, pc + 1)))],
         0xaa => {
             let pad = (4 - ((pc + 1) % 4)) % 4;
             let base = pc + 1 + pad;
@@ -733,7 +733,8 @@ fn is_branch_like(op: u8) -> bool {
 
 fn is_terminating_opcode(op: u8) -> bool {
     is_branch_like(op)
-        || matches!(op, 0xac..=0xb1 | 0xbf) // returns + athrow
+        // `ret` (0xa9) ends a legacy subroutine like a return.
+        || matches!(op, 0xa9 | 0xac..=0xb1 | 0xbf) // ret + returns + athrow
 }
 
 struct Lifter<'a> {
@@ -755,6 +756,13 @@ struct Lifter<'a> {
     /// Exception-handler entry pcs; entering one resets the abstract
     /// stack to just the thrown exception reference.
     handler_pcs: HashSet<usize>,
+    /// Abstract-stack snapshots recorded at each branch/goto/switch/jsr
+    /// emission, keyed by target block. A merge block reached linearly
+    /// from a predecessor whose stack is shallower than the branching
+    /// predecessor's (classic `dup; ifnonnull` null-check pattern)
+    /// would otherwise underflow; the first recorded snapshot restores
+    /// the deeper branch-edge stack on linear arrival.
+    branch_snapshots: HashMap<u32, (Vec<IrValue>, Vec<bool>)>,
     ret_ty: IrType,
 }
 
@@ -931,9 +939,31 @@ impl<'a> Lifter<'a> {
         }
     }
 
+    /// Records the current abstract stack as the branch-edge stack for
+    /// `target` (first recording wins), for merge-block restoration.
+    fn snapshot_to(&mut self, target: u32) {
+        self.branch_snapshots
+            .entry(target)
+            .or_insert_with(|| (self.stack.clone(), self.cats.clone()));
+    }
+
+    /// Default return terminator: `RetVoid` for void methods, otherwise
+    /// `Ret` of a zero constant of the return type. Used for legacy
+    /// `ret`, whose return address selects a continuation this lifter
+    /// represents as the function fallthrough instead.
+    fn emit_default_ret(&mut self) {
+        if self.ret_ty == IrType::Void {
+            self.emit_term(IrOp::RetVoid);
+        } else {
+            let zero = self.const_for(self.ret_ty);
+            self.emit_term(IrOp::Ret(zero));
+        }
+    }
+
     fn execute_branch(&mut self, pc: usize, next_pc: usize, cmp: IrOp) -> Result<(), ClassError> {
         let target = self.block_for(branch_targets(self.code, pc).into_iter().next().unwrap_or(usize::MAX))?;
         let fallthrough = self.block_for(next_pc)?;
+        self.snapshot_to(target);
         let cond = self.emit_value(cmp, IrType::Bool);
         self.emit_term(IrOp::BranchIf { cond, then_block: target, else_block: fallthrough });
         Ok(())
@@ -971,6 +1001,10 @@ impl<'a> Lifter<'a> {
             }
             out
         };
+        self.snapshot_to(default_block);
+        for &(_, case_block) in &cases {
+            self.snapshot_to(case_block);
+        }
         if cases.is_empty() {
             self.emit_term(IrOp::Jump(default_block));
             return Ok(());
@@ -1013,6 +1047,16 @@ impl<'a> Lifter<'a> {
         while pc < code.len() {
             if pc != 0 && self.leaders.contains(&pc) {
                 self.switch_to(pc)?;
+                if !self.handler_pcs.contains(&pc)
+                    && let Some((values, cats)) = self.branch_snapshots.get(&self.current)
+                    && values.len() > self.stack.len()
+                {
+                    // Merge block: restore the deeper branch-edge stack
+                    // (see `branch_snapshots`); agreeing stacks are
+                    // left untouched so previously lifted IR is stable.
+                    self.stack = values.clone();
+                    self.cats = cats.clone();
+                }
                 if self.handler_pcs.contains(&pc) {
                     // Exception handlers are entered with exactly the
                     // thrown exception on the operand stack, regardless
@@ -1320,6 +1364,7 @@ impl<'a> Lifter<'a> {
             0xa7 | 0xc8 => {
                 let target_pc = branch_targets(code, pc).into_iter().next().unwrap_or(usize::MAX);
                 let target = self.block_for(target_pc)?;
+                self.snapshot_to(target);
                 self.emit_term(IrOp::Jump(target));
             }
             0xc6 | 0xc7 => {
@@ -1355,6 +1400,11 @@ impl<'a> Lifter<'a> {
                         let slot = usize::from(be_u16(code, pc + 2));
                         let delta = i32::from(be_i16(code, pc + 4));
                         self.iinc(slot, delta, pc);
+                    }
+                    0xa9 => {
+                        // `wide ret` (4 bytes): same subroutine exit as
+                        // plain `ret`, with a 16-bit local index.
+                        self.emit_default_ret();
                     }
                     _ => return Err(ClassError::UnsupportedOpcode(sub, pc)),
                 }
@@ -1498,10 +1548,26 @@ impl<'a> Lifter<'a> {
                 self.push_stack(result, cat2);
             }
             0xa8 | 0xc9 => {
-                return Err(ClassError::UnsupportedOpcode(op, pc));
+                // Legacy subroutine call (`jsr`/`jsr_w`, pre-Java-6
+                // `finally` blocks): push a dummy return-address value
+                // (the continuation pc as I32, which the subroutine's
+                // leading `astore` consumes) and jump to the subroutine
+                // block. The fallthrough block is entered linearly
+                // after the subroutine's `ret` terminator, mirroring
+                // the classic subroutine layout.
+                let target_pc = branch_targets(code, pc).into_iter().next().unwrap_or(usize::MAX);
+                let target = self.block_for(target_pc)?;
+                let ret_addr = self.push_const_i32(next_pc as i32);
+                self.push_stack(ret_addr, false);
+                self.snapshot_to(target);
+                self.emit_term(IrOp::Jump(target));
             }
             0xa9 => {
-                return Err(ClassError::UnsupportedOpcode(op, pc));
+                // Legacy `ret`: subroutine exit. The addressed local
+                // holds the dummy return address `jsr` pushed; this
+                // lifter ends the subroutine block with the function's
+                // default return instead of chasing the continuation.
+                self.emit_default_ret();
             }
             _ => {
                 return Err(ClassError::UnsupportedOpcode(op, pc));
@@ -1943,7 +2009,8 @@ pub fn lift_class_method(class: &ParsedClass, method_name: &str) -> Result<IrFun
         for target in branch_targets(code, pc) {
             leaders.insert(target);
         }
-        if is_terminating_opcode(op) && pc + len < code.len() {
+        let wide_ret = op == 0xc4 && code.get(pc + 1) == Some(&0xa9);
+        if (is_terminating_opcode(op) || wide_ret) && pc + len < code.len() {
             leaders.insert(pc + len);
         }
         pc += len;
@@ -1981,6 +2048,7 @@ pub fn lift_class_method(class: &ParsedClass, method_name: &str) -> Result<IrFun
         pc_to_block,
         leaders: sorted_leaders.iter().copied().collect(),
         handler_pcs: code_attr.exception_handler_pcs.iter().copied().collect(),
+        branch_snapshots: HashMap::new(),
         ret_ty: info.ret,
     };
 
