@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { ROOT } from "./lib/machine.ts";
 import {
   ArgError, USAGE, parseRealClientArgs, resolveManifestClasspath, ensureMissingLibraries,
-  parseRealClientLog, buildClientJvmArgs, clientEnv, resolveJavaBinary, manifestPathFor, clientJarFor,
+  parseRealClientLog, parseServerTraceLog, evaluateCombinedVerdict, buildClientJvmArgs, clientEnv, resolveJavaBinary, manifestPathFor, clientJarFor,
   type RealClientConfig, type VersionManifest,
 } from "./lib/real-client.ts";
 
@@ -120,15 +120,28 @@ async function main(): Promise<number> {
   let serverProc: ReturnType<typeof Bun.spawn> | undefined;
   let clientProc: ReturnType<typeof Bun.spawn> | undefined;
   const lines: string[] = [];
+  const serverLines: string[] = [];
+  let serverReaders: Promise<void>[] = [];
+  const serverLogPath = join(runsDir, `real-client-server-${stamp}.log`);
+  const writeServerLog = () => {
+    if (!cfg.spawnServer) return;
+    try { writeFileSync(serverLogPath, serverLines.join("\n") + "\n"); } catch { /* nothing captured yet */ }
+  };
+  const formatServerTrace = () => {
+    const s = parseServerTraceLog(serverLines);
+    return `real-client-test: server trace: handshakes=${s.handshakes} loginSuccess=${s.loginSuccess} knownPacks=${s.knownPacks} finishConfig=${s.finishConfig} playJoins=${s.playJoins} teleports=${s.teleportsConfirmed} chunkBatches=${s.chunkBatchesAcked} keepAlives=${s.keepAlivesAcked} disconnects=${s.disconnects} last=${s.lastLine || "(none)"} log=${serverLogPath}`;
+  };
+  const printServerTrace = () => { if (cfg.spawnServer) console.log(formatServerTrace()); };
   try {
     await ensureMissingLibraries(resolved.missingJars, cfg.librariesDir, cfg.nativesDir);
 
     if (cfg.spawnServer) {
       if (cfg.port === undefined) cfg.port = await freePort(cfg.host);
-      serverProc = Bun.spawn([cfg.spawnServer, "--serve", "--vanilla", "--live-tick", "--bind", `${cfg.host}:${cfg.port}`], { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
-      const serverLines: string[] = [];
-      void drain(serverProc.stdout as ReadableStream<Uint8Array>, serverLines, () => {});
-      void drain(serverProc.stderr as ReadableStream<Uint8Array>, serverLines, () => {});
+      serverProc = Bun.spawn([cfg.spawnServer, "--serve", "--vanilla", "--live-tick", "--bind", `${cfg.host}:${cfg.port}`], { env: { ...process.env, MCHYPER_TRACE_WIRE: "1" }, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+      serverReaders = [
+        drain(serverProc.stdout as ReadableStream<Uint8Array>, serverLines, () => {}),
+        drain(serverProc.stderr as ReadableStream<Uint8Array>, serverLines, () => {}),
+      ];
       const deadline = Date.now() + 20000;
       let up = false;
       while (Date.now() < deadline) {
@@ -136,7 +149,7 @@ async function main(): Promise<number> {
         if (serverProc.exitCode !== null) break;
         await sleep(250); // watch-run: ok no readiness event for a spawned server socket; TCP probe cadence
       }
-      if (!up) { console.error(`real-client-test: FAIL spawned server did not listen on ${cfg.host}:${cfg.port}`); return 1; }
+      if (!up) { console.error(`real-client-test: FAIL spawned server did not listen on ${cfg.host}:${cfg.port}`); writeServerLog(); printServerTrace(); return 1; }
     }
 
     const gameDir = join(runsDir, `real-client-gamedir-${stamp}`);
@@ -160,7 +173,8 @@ async function main(): Promise<number> {
     ];
     while (Date.now() < deadline) {
       verdict = parseRealClientLog(lines);
-      if (verdict.joinedPlay && joinedAt === null) joinedAt = Date.now();
+      const serverSummary = cfg.spawnServer ? parseServerTraceLog(serverLines) : null;
+      if ((verdict.joinedPlay || Boolean(serverSummary?.sawPlayAck)) && joinedAt === null) joinedAt = Date.now();
       if (verdict.disconnected) break;
       if (joinedAt !== null && Date.now() - joinedAt >= cfg.holdS * 1000) break;
       if (clientProc.exitCode !== null) break;
@@ -168,22 +182,30 @@ async function main(): Promise<number> {
     }
     // give the pipe readers a brief moment to flush the tail
     await Promise.race([Promise.all(readers), sleep(1000)]);
+    if (serverReaders.length) await Promise.race([Promise.all(serverReaders), sleep(1000)]);
     verdict = parseRealClientLog(lines);
-    const heldOk = verdict.joinedPlay && joinedAt !== null && Date.now() - joinedAt >= cfg.holdS * 1000;
-    const ok = verdict.ok && heldOk && !verdict.disconnected;
+    const serverSummary = cfg.spawnServer ? parseServerTraceLog(serverLines) : null;
+    const heldMs = joinedAt !== null ? Date.now() - joinedAt : 0;
+    const combined = evaluateCombinedVerdict(verdict, serverSummary, heldMs, cfg.holdS);
+    const ok = combined.ok && verdict.connecting;
     writeFileSync(logPath, lines.join("\n") + "\n");
+    writeServerLog();
     if (ok) {
-      console.log(`real-client-test: PASS connected joinedPlay=true disconnected=false exceptions=0 held=${cfg.holdS}s log=${logPath}`);
+      console.log(`real-client-test: PASS connected joinedPlay=${combined.joinedPlay} disconnected=false exceptions=0 held=${cfg.holdS}s log=${logPath}`);
+      printServerTrace();
       return 0;
     }
-    const firstBad = verdict.disconnectReason ?? verdict.exceptions[0] ?? lines.find((l) => /Exception|ERROR|disconnect/i.test(l)) ?? "(no client output)";
-    console.log(`real-client-test: FAIL connecting=${verdict.connecting} joinedPlay=${verdict.joinedPlay} disconnected=${verdict.disconnected} held=${joinedAt !== null ? Math.round((Date.now() - joinedAt) / 1000) : 0}s log=${logPath}`);
+    const firstBad = combined.reason !== "ok" ? combined.reason : (verdict.disconnectReason ?? verdict.exceptions[0] ?? lines.find((l) => /Exception|ERROR|disconnect/i.test(l)) ?? "(no client output)");
+    console.log(`real-client-test: FAIL connecting=${verdict.connecting} joinedPlay=${combined.joinedPlay} disconnected=${verdict.disconnected} held=${Math.round(heldMs / 1000)}s log=${logPath}`);
     console.log(`real-client-test: first failure: ${firstBad.slice(0, 300)}`);
     for (const e of verdict.exceptions.slice(0, 3)) console.log(`real-client-test: exception: ${e.slice(0, 300)}`);
+    printServerTrace();
     return 1;
   } catch (e) {
     try { writeFileSync(logPath, lines.join("\n") + "\n"); } catch { /* nothing captured yet */ }
+    writeServerLog();
     console.error(`real-client-test: FAIL ${e instanceof Error ? e.message : String(e)}`);
+    printServerTrace();
     return 1;
   } finally {
     await stopChild(clientProc);

@@ -3,8 +3,8 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  ArgError, parseRealClientArgs, resolveManifestClasspath, parseRealClientLog, buildClientJvmArgs,
-  mavenCoordPath, type VersionManifest,
+  ArgError, parseRealClientArgs, resolveManifestClasspath, parseRealClientLog, parseServerTraceLog,
+  evaluateCombinedVerdict, buildClientJvmArgs, mavenCoordPath, type VersionManifest,
 } from "./real-client.ts";
 
 const manifest: VersionManifest = {
@@ -157,4 +157,107 @@ test("buildClientJvmArgs: quick-play target, classpath, and xvfb-run wrapping on
   expect(win[0]).toBe("java.exe");
   expect(win.join(" ")).not.toContain("xvfb-run");
   expect(win[win.indexOf("--quickPlayMultiplayer") + 1]).toBe("127.0.0.1:25610");
+});
+
+const FULL_TRACE = [
+  "[wire] handshake from 127.0.0.1",
+  "[wire] login_success accepted",
+  "[wire] known_packs acknowledged",
+  "[wire] finish_config complete",
+  "[wire] play_join entered",
+  "[wire] confirm_teleport id=1",
+  "[wire] chunk_batch_ack received",
+  "[wire] keep_alive_ack id=42",
+];
+
+test("parseServerTraceLog: full trace counts every phase and proves play acks", () => {
+  const s = parseServerTraceLog(FULL_TRACE);
+  expect(s.handshakes).toBe(1);
+  expect(s.loginSuccess).toBe(1);
+  expect(s.knownPacks).toBe(1);
+  expect(s.finishConfig).toBe(1);
+  expect(s.playJoins).toBe(1);
+  expect(s.teleportsConfirmed).toBe(1);
+  expect(s.chunkBatchesAcked).toBe(1);
+  expect(s.keepAlivesAcked).toBe(1);
+  expect(s.disconnects).toBe(0);
+  expect(s.sawPlayAck).toBe(true);
+  expect(s.lastLine).toBe("[wire] keep_alive_ack id=42");
+});
+
+test("parseServerTraceLog: stalled-at-login and empty traces fail closed", () => {
+  const stalled = parseServerTraceLog([...FULL_TRACE.slice(0, 2), "unrelated noise"]);
+  expect(stalled.handshakes).toBe(1);
+  expect(stalled.loginSuccess).toBe(1);
+  expect(stalled.playJoins).toBe(0);
+  expect(stalled.sawPlayAck).toBe(false);
+  expect(stalled.lastLine).toBe("[wire] login_success accepted");
+
+  const empty = parseServerTraceLog([]);
+  expect(empty).toEqual({
+    handshakes: 0, loginSuccess: 0, knownPacks: 0, finishConfig: 0, playJoins: 0,
+    teleportsConfirmed: 0, chunkBatchesAcked: 0, keepAlivesAcked: 0, disconnects: 0,
+    lastLine: "", sawPlayAck: false,
+  });
+  expect(parseServerTraceLog(["", "   "]).lastLine).toBe("");
+});
+
+test("parseRealClientLog: [System] [CHAT] joined line counts as play join", () => {
+  const line = "[00:00:05] [System] [CHAT] RealClientTest joined the game";
+  const v = parseRealClientLog(["[00:00:02] [IO-Worker/INFO]: Connecting to 127.0.0.1:25610", line]);
+  expect(v.connecting).toBe(true);
+  expect(v.joinedPlay).toBe(true);
+  expect(v.disconnected).toBe(false);
+  expect(v.ok).toBe(true);
+});
+
+test("evaluateCombinedVerdict: PASS via client chat and PASS via server play acks alone", () => {
+  const byChat = evaluateCombinedVerdict(
+    parseRealClientLog(["Connecting to 127.0.0.1:25610", "[System] [CHAT] RealClientTest joined the game"]),
+    null, 8000, 8,
+  );
+  expect(byChat.ok).toBe(true);
+  expect(byChat.joinedPlay).toBe(true);
+
+  const byServer = evaluateCombinedVerdict(
+    parseRealClientLog(["Connecting to 127.0.0.1:25610"]),
+    parseServerTraceLog(FULL_TRACE), 9000, 8,
+  );
+  expect(byServer.ok).toBe(true);
+  expect(byServer.joinedPlay).toBe(true);
+});
+
+test("evaluateCombinedVerdict: disconnect or exception fails even with server play acks", () => {
+  const server = parseServerTraceLog(FULL_TRACE);
+  const discLine = "Connection lost: packet mismatch";
+  const disc = evaluateCombinedVerdict(
+    parseRealClientLog(["Connecting to 127.0.0.1:25610", discLine]), server, 9000, 8,
+  );
+  expect(disc.ok).toBe(false);
+  expect(disc.reason).toContain(discLine);
+
+  const exc = evaluateCombinedVerdict(
+    parseRealClientLog(["Connecting to 127.0.0.1:25610", "io.netty.handler.codec.DecoderException: Bad packet id 99"]),
+    server, 9000, 8,
+  );
+  expect(exc.ok).toBe(false);
+  expect(exc.reason).toContain("DecoderException: Bad packet id 99");
+});
+
+test("evaluateCombinedVerdict: short hold and never-entered-play fail with a clear reason", () => {
+  const short = evaluateCombinedVerdict(
+    parseRealClientLog(["Connecting to 127.0.0.1:25610", "RealClientTest joined the game"]),
+    null, 1000, 8,
+  );
+  expect(short.ok).toBe(false);
+  expect(short.reason).toContain("8000");
+
+  const never = evaluateCombinedVerdict(
+    parseRealClientLog(["Connecting to 127.0.0.1:25610"]),
+    parseServerTraceLog(FULL_TRACE.slice(0, 2)), 9000, 8,
+  );
+  expect(never.ok).toBe(false);
+  expect(never.joinedPlay).toBe(false);
+  expect(never.reason).toContain("never entered play");
+  expect(never.reason).toContain("[wire] login_success accepted");
 });

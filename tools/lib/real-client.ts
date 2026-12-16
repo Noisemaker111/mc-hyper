@@ -279,7 +279,7 @@ export interface RealClientLogVerdict {
 const DISCONNECT_RE = /Disconnected|Connection lost|DecoderException|EncoderException|Failed to handle packet|disconnect/i;
 const EXCEPTION_RE = /Exception|Caused by:|Failed to handle packet/;
 const BENIGN_STARTUP_RE = /OpenAL|SoundSystem|audio_open_alsa|ALSA lib|icons\/icon_/i;
-const JOINED_RE = /joined the game|Logged in|Preparing level|Loading terrain|Saving chunks|Entered the (world|game)|Joined multiplayer|Respawning|Changing dimension|Loaded .*chunk/i;
+const JOINED_RE = /\[CHAT\].*joined the game|joined the game|Logged in|Preparing level|Loading terrain|Saving chunks|Entered the (world|game)|Joined (the )?(world|multiplayer)|Respawning|Changing dimension|Loaded .*chunk|Loaded .* advancements/i;
 
 export function parseRealClientLog(lines: string[]): RealClientLogVerdict {
   let connecting = false, joinedPlay = false, disconnected = false;
@@ -297,8 +297,70 @@ export function parseRealClientLog(lines: string[]): RealClientLogVerdict {
     }
   }
   // an exception line is also a failure even when it carries no disconnect wording
-  if (exceptions.length && /DecoderException|EncoderException|Failed to handle packet/.test(exceptions.join("\n"))) disconnected = true;
+  if (exceptions.length && /DecoderException|EncoderException|Failed to handle packet|OutOfMemoryError/.test(exceptions.join("\n"))) disconnected = true;
   return { connecting, joinedPlay, disconnected, disconnectReason, exceptions, ok: connecting && joinedPlay && !disconnected && exceptions.length === 0 };
+}
+
+// ---- server wire trace -----------------------------------------------------------------------
+export type RealClientVerdict = RealClientLogVerdict;
+
+export interface ServerTraceSummary {
+  handshakes: number;
+  loginSuccess: number;
+  knownPacks: number;
+  finishConfig: number;
+  playJoins: number;
+  teleportsConfirmed: number;
+  chunkBatchesAcked: number;
+  keepAlivesAcked: number;
+  disconnects: number;
+  lastLine: string;
+  sawPlayAck: boolean;
+}
+
+export function parseServerTraceLog(lines: string[]): ServerTraceSummary {
+  const summary: ServerTraceSummary = {
+    handshakes: 0, loginSuccess: 0, knownPacks: 0, finishConfig: 0, playJoins: 0,
+    teleportsConfirmed: 0, chunkBatchesAcked: 0, keepAlivesAcked: 0, disconnects: 0,
+    lastLine: "", sawPlayAck: false,
+  };
+  let lastNonEmpty = "";
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    lastNonEmpty = line;
+    if (/\[wire\]/i.test(line)) summary.lastLine = line;
+    if (/\[wire\].*handshake/i.test(line)) summary.handshakes++;
+    if (/\[wire\].*login_success|LoginSuccess/i.test(line)) summary.loginSuccess++;
+    if (/\[wire\].*known_packs|SelectKnownPacks/i.test(line)) summary.knownPacks++;
+    if (/\[wire\].*finish_config|FinishConfiguration/i.test(line)) summary.finishConfig++;
+    if (/\[wire\].*play_join|enter_play/i.test(line)) summary.playJoins++;
+    if (/\[wire\].*confirm_teleport|ConfirmTeleportation/i.test(line)) summary.teleportsConfirmed++;
+    if (/\[wire\].*chunk_batch_ack|ChunkBatchReceived/i.test(line)) summary.chunkBatchesAcked++;
+    if (/\[wire\].*keep_alive_ack|PlayKeepAlive/i.test(line)) summary.keepAlivesAcked++;
+    if (/\[wire\].*disconnect/i.test(line)) summary.disconnects++;
+  }
+  if (!summary.lastLine) summary.lastLine = lastNonEmpty;
+  summary.sawPlayAck = summary.playJoins > 0 && summary.teleportsConfirmed > 0 && summary.chunkBatchesAcked > 0;
+  return summary;
+}
+
+export function evaluateCombinedVerdict(
+  client: RealClientVerdict,
+  server: ServerTraceSummary | null,
+  heldMs: number,
+  holdS: number,
+): { ok: boolean; joinedPlay: boolean; reason: string } {
+  const joinedPlay = client.joinedPlay || Boolean(server?.sawPlayAck);
+  if (client.disconnected)
+    return { ok: false, joinedPlay, reason: `disconnected: ${client.disconnectReason ?? "disconnected"}` };
+  if ((client.exceptions?.length ?? 0) > 0)
+    return { ok: false, joinedPlay, reason: `exception: ${client.exceptions?.[0] ?? ""}` };
+  if (!joinedPlay)
+    return { ok: false, joinedPlay, reason: `never entered play (server last: ${server?.lastLine || "(no server trace)"})` };
+  if (heldMs < holdS * 1000)
+    return { ok: false, joinedPlay, reason: `insufficient hold: held ${Math.round(heldMs)}ms < required ${holdS * 1000}ms` };
+  return { ok: true, joinedPlay, reason: "ok" };
 }
 
 // ---- JVM argv ---------------------------------------------------------------------------------
