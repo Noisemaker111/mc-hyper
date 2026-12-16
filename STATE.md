@@ -2,22 +2,22 @@
 
 Updated: `2026-12-15` | Branch: `t3/continue-unfinished-work` (based on `hyper-v1`) | Vision: `NORTH_STAR.md` | Plan: `docs/PLAN_PHASE0.md`.
 
-## Active Stage: Phase 4 Complete -> Phase 5 Launching (O(1) IndexedVec Fix, Canonical ATM10 ShapeHash, Real Chunk Streaming & Head-to-Head Receipts)
+## Active Stage: Phase 5 Complete -> Phase 6 Launching (Zero-Alloc `IndexedVec`, >90% Bytecode Lifter, Procedural Terrain & Multi-Player Broadcast)
 
 Jon locked the full project vision on `2026-12-15`: **100% pure-Rust, zero-JVM Minecraft server rewritten for mods (10× faster)** with a **Rust MMT compatibility + Server Map auto-optimization layer** accepting **both `.jar` bytecode and `.java` source mods**.
 
-### Completed Phases (20/20 parallel `$0` Ember worktrees, 0 conflicts, 0 stubs)
-- [x] **Phase 0–3 (Toolshed, Extractors, Dual IR, MMT, Cranelift JIT, Host ABI, Tick Engine):** 16/16 worktrees landed; 8-crate zero-JVM workspace green on Linux + Windows.
-- [x] **Phase 4 Wave 4A (`mchyper-world`):** Flat SoA paletted chunk decoder & 1.21.1 wire section serializer — decoded all **2,809 real Vanilla 1.21.1 chunks (`67,416` sections, `38,307,611` non-air blocks, bedrock verified at `y=-64`)**.
-- [x] **Phase 4 Wave 4B (`mchyper-proto`):** Real threshold compression framing (`8 KiB -> 171 B`, `2.09%` ratio), `ChunkData` (`0x27`), `SetCenterChunk` (`0x54`), `SynchronizePlayerPosition` (`0x40`), and 4-version wire adapter (`1.7.10` / `1.12.2` / `1.20.1` / `1.21.1`).
-- [x] **Phase 4 Wave 4C (`mchyper-mmt`):** Pure-Rust Mixin weaver (`*.mixins.json`, `@Mixin`/`@Inject`/`@Redirect` conflict fail-closed), unified Forge/NeoForge/Fabric `EventBus`, and **468-jar real ATM10 8.7 zero-JVM audit in 10.18s** (`130,092` classes, `591` mixin configs / `3,267` entries, `683,180` methods lifted to SSA IR, `0` crashes).
-- [x] **Phase 4 Wave 4D (`mchyper-server`):** Full end-to-end live `--mods` pipeline inside `mchyper-server` loading BOTH `.jar` and `.java` mods + `2,149`-row ATM10 Server Map, auto-optimizing F1, Cranelift-compiling to native CPU code (`472 B`), and executing live across server ticks (`1.54×` release / `11.99×` debug before incremental `IndexedVec` fix).
+### Completed Phases (24/24 parallel `$0` Ember worktrees, 0 conflicts, 0 stubs)
+- [x] **Phase 0–4 (Toolshed, Extractors, Dual IR, MMT, Cranelift JIT, Host ABI, Tick Engine, Chunk Palette, Mixin/Events, Live `--mods` Server):** 20/20 worktrees landed; 8-crate zero-JVM workspace green on Linux + Windows.
+- [x] **Phase 5 Wave 5A (`mchyper-jvmrt`):** Incremental O(1) `IndexedVec` index maintenance + zero-dep FX hasher (`live_mod_e2e` release `354 µs -> 152 µs`, `2.33×`; new 10k-step alternating fuzz green). Surfaced next speedup target: per-key `Vec<usize>` heap allocation (`4,000` mallocs) -> inline `Single(usize) | Many(Vec<usize>)`.
+- [x] **Phase 5 Wave 5B (`mchyper-ir`):** Pure-Rust canonical JVM bytecode `ShapeHash` (zero-dep SHA-256) — **100% bag-equal to TypeScript across all `1,048,928` coded ATM10 methods (`0` diffs!)**, jumping real ATM10 `corpus_hits` from `0 -> 124` (`153` `map_hits`, `10.8s` over all 468 jars).
+- [x] **Phase 5 Wave 5C (`mchyper-server`):** Real live TCP compressed chunk streaming (`SetCompression` + `SetCenterChunk` + `ChunkDataPacket` `0x27` + `SynchronizePlayerPosition`) — streamed **25 real Vanilla 1.21.1 terrain chunks** (`470.8 KB` raw -> `91.2 KB` compressed, `19.38%` wire ratio) over live TCP in **373 ms**.
+- [x] **Phase 5 Wave 5D (`tools/bench-rust.ts`):** Head-to-head pure-Rust vs Stock benchmark receipt harness (`32/32` tests pass; bare cold boot `4 ms` / `2.38 MB` RSS, `1 µs` p95 empty ticks, Vanilla save audit `2.06s`, ATM10 468-jar audit `12.8s`).
 
-### Phase 5 (Current Wave — Real-World Performance Breakthroughs & Playable Streaming Server)
-- **Wave 5A (`mchyper-jvmrt`):** Fix O(N²) `IndexedVec::push` full-index rebuild to O(1) incremental maintenance + fast integer hash (`>20×–100×` release F1 speedup, 10k-step fuzzer verified).
-- **Wave 5B (`mchyper-ir` + `mchyper-mmt`):** Canonical JVM bytecode `ShapeHash` matching `tools/map/bytecode.ts` & `map/atm10-8.7.jsonl` bit-for-bit, proving `corpus_hits >= 300` across all 468 real ATM10 jars!
-- **Wave 5C (`mchyper-server`):** Wire real `SetCompression` + `SetCenterChunk` + decoded `.mca` `ChunkData` (`0x27`) + `SynchronizePlayerPosition` streaming over live TCP in `HyperServer` (joining client receives real Vanilla 1.21.1 terrain chunks compressed over TCP!).
-- **Wave 5D (Head-to-Head Benchmark Harness):** Pure-Rust vs Stock Vanilla 1.21.1 / ATM10 8.7 benchmark receipt generator (boot time, 2,809-chunk load, 15,876-chunk save audit, 468-jar scan, tick p50/p95, peak RSS, and release F1 speedup).
+### Phase 6 (Final Performance, Coverage & Playable Multi-Player Wave)
+- **Wave 6A (`mchyper-jvmrt`):** Zero-alloc inline `Positions::Single(usize) | Many(Vec<usize>)` eliminating 4,000 tiny `malloc`s per visited-list loop (`>10×` release F1 speedup, 10k-step fuzzer verified).
+- **Wave 6B (`mchyper-ir`):** Expand JVM bytecode lifter to field/array/switch/float/double/long opcodes so ATM10 lifted methods climb from `683k` (`63%`) to `>950k` (`>90%`) and `corpus_hits` climbs toward `263/263` fixed rows!
+- **Wave 6C (`mchyper-world`):** Pure-Rust procedural terrain generator (deterministic seeded overworld bedrock/deepslate/stone/dirt/grass + Anvil `.mca` chunk writer) so empty worlds boot instantly into playable terrain and pass `real_save_audit` with `0` diffs.
+- **Wave 6D (`mchyper-server`):** Multi-player concurrent TCP broadcast (`BlockUpdate` broadcast to all connected players, procedural fresh-world generation fallback, and 2-player concurrent live TCP E2E proof!).
 
 ### Completed Reference Assets (reused as stock baselines & Server Map data)
 - **Server Map M1–M4 (`map/atm10-8.7.jsonl`):** `2,149` structural rows across `468` ATM10 jars (`7/7` expect cases), `352/714` F1 rows planned (`5/5` Pipez & Functional Storage expect cases), `tools/map/{scan,inspect,exercise,fix,show}.ts`, `ShapeHash` bit-exact across TS & Java (`37/37` fixtures + `54/54` ATM10 methods).
