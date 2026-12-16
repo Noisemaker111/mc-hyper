@@ -56,6 +56,11 @@ use mchyper_proto::vanilla_1_21_1::{
     VanillaPlayLoginS2C, full_vanilla_1_21_1_registries, minimal_vanilla_1_21_1_registries,
 };
 
+use mchyper_world::chunk::ChunkColumn;
+use mchyper_world::level_dat::{LevelDat, load_spawn_chunk_window};
+use mchyper_world::nbt::{NbtCompound, NbtRoot, encode_nbt};
+
+use crate::layouts_1_21_1;
 use crate::world_store::WorldStore;
 
 /// Compression threshold negotiated during Login, as in vanilla.
@@ -147,6 +152,10 @@ pub struct VanillaSessionConfig {
     /// 5-registry burst is sent (used by `start()` /
     /// `start_with_world()` for existing embedded clients).
     pub desktop_join: bool,
+    /// Spawn block position sent in the Play join burst. When the
+    /// configured world holds a valid `level.dat`, this is replaced
+    /// by its real `SpawnX/Y/Z` (default `(0, 80, 0)`).
+    pub spawn_pos: (i32, i32, i32),
 }
 
 impl Default for VanillaSessionConfig {
@@ -160,6 +169,7 @@ impl Default for VanillaSessionConfig {
             read_only_pack: false,
             plugin_commands: BTreeMap::new(),
             desktop_join: true,
+            spawn_pos: (0, 80, 0),
         }
     }
 }
@@ -171,6 +181,7 @@ struct SessionSettings {
     max_players: i32,
     compression_threshold: i32,
     desktop_join: bool,
+    spawn_pos: (i32, i32, i32),
     /// Normalized (lowercased, leading `/` stripped) plugin commands.
     plugin_commands: BTreeMap<String, String>,
 }
@@ -241,6 +252,64 @@ fn packets_from_store(store: &WorldStore) -> Vec<ChunkDataPacket> {
     packets
 }
 
+/// Real 1.21.1 default block-state id for `block_name` (0 = air).
+fn lookup_default_state_id(block_name: &str) -> i32 {
+    match layouts_1_21_1::DEFAULT_BLOCK_STATES
+        .binary_search_by(|(name, _)| (*name).cmp(block_name))
+    {
+        Ok(index) => i32::try_from(layouts_1_21_1::DEFAULT_BLOCK_STATES[index].1).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+/// Encodes decoded spawn-window columns as wire chunk packets,
+/// sorted by Manhattan distance from `center` (center chunk first).
+fn packets_from_columns(columns: &[ChunkColumn], center: mchyper_core::ChunkPos) -> Vec<ChunkDataPacket> {
+    let heightmaps_nbt = encode_nbt(&NbtRoot {
+        name: String::new(),
+        value: NbtCompound::new(),
+    });
+    let mut packets: Vec<ChunkDataPacket> = columns
+        .iter()
+        .map(|column| ChunkDataPacket {
+            chunk_x: column.pos.x,
+            chunk_z: column.pos.z,
+            heightmaps_nbt: heightmaps_nbt.clone(),
+            section_data: column.encode_all_sections_wire_1_21_1(lookup_default_state_id),
+            block_entity_count: 0,
+            sky_light_mask: Vec::new(),
+            block_light_mask: Vec::new(),
+        })
+        .collect();
+    packets.sort_by_key(|p| {
+        (
+            (p.chunk_x - center.x).abs() + (p.chunk_z - center.z).abs(),
+            p.chunk_x,
+            p.chunk_z,
+        )
+    });
+    packets
+}
+
+/// When `world_dir` holds a valid `level.dat`, sets `config.spawn_pos`
+/// to its real spawn and returns wire packets for the spawn-centered
+/// chunk window (radius 2). Read-only; `None` when absent/unreadable
+/// or the window is empty so callers fall back to `WorldStore`.
+fn level_dat_spawn_packets(
+    world_dir: &Path,
+    config: &mut VanillaSessionConfig,
+) -> Option<Vec<ChunkDataPacket>> {
+    let level = LevelDat::read_from_file(&world_dir.join("level.dat")).ok()?;
+    config.spawn_pos = (level.spawn_x, level.spawn_y, level.spawn_z);
+    let center = level.spawn_chunk();
+    let columns = load_spawn_chunk_window(world_dir, center, 2).ok()?;
+    if columns.is_empty() {
+        return None;
+    }
+    let packets = packets_from_columns(&columns, center);
+    if packets.is_empty() { None } else { Some(packets) }
+}
+
 /// Generates a procedural spawn neighborhood into a fresh temp world
 /// and returns its directory plus streamable chunk packets.
 fn temp_world_packets(spawn_radius: i32) -> Result<(PathBuf, Vec<ChunkDataPacket>), io::Error> {
@@ -291,10 +360,22 @@ impl VanillaSessionServer {
     }
 
     fn start_with_config_inner(
-        config: VanillaSessionConfig,
+        mut config: VanillaSessionConfig,
         spawn_radius: i32,
     ) -> Result<Self, io::Error> {
-        let (dir, own_world, packets) = if config.read_only_pack {
+        // Real level.dat spawn + spawn-centered window when present
+        // (read-only); sets config.spawn_pos for the join burst.
+        let level_packets = match config.world_dir.clone() {
+            Some(world_dir) => level_dat_spawn_packets(&world_dir, &mut config),
+            None => None,
+        };
+        let (dir, own_world, packets) = if let Some(packets) = level_packets {
+            (
+                config.world_dir.clone().unwrap_or_default(),
+                false,
+                packets,
+            )
+        } else if config.read_only_pack {
             match config.world_dir.as_deref().filter(|dir| dir_has_mca(dir)) {
                 Some(pack_world) => {
                     // Read-only open: existing .mca chunks only, no
@@ -388,6 +469,7 @@ impl VanillaSessionServer {
             max_players: config.max_players,
             compression_threshold: config.compression_threshold,
             desktop_join: config.desktop_join,
+            spawn_pos: config.spawn_pos,
             plugin_commands: config
                 .plugin_commands
                 .iter()
@@ -452,6 +534,12 @@ impl VanillaSessionServer {
     /// The configuration this server was started with.
     pub fn config(&self) -> &VanillaSessionConfig {
         &self.config
+    }
+
+    /// Spawn block position used in the Play join burst (real
+    /// `level.dat` spawn when the world provided one).
+    pub fn spawn_pos(&self) -> (i32, i32, i32) {
+        self.config.spawn_pos
     }
 
     /// Players currently in Play (reported by status ping `online`).
@@ -844,7 +932,6 @@ fn handle_frame(
                 portal_cooldown: 0,
                 enforces_secure_chat: false,
             };
-            let center = chunks.first();
             if settings.desktop_join {
                 // Exact unmodified 1.21.1 desktop-client join burst:
                 // login, spawn position, held item, waiting-for-chunk
@@ -855,7 +942,11 @@ fn handle_frame(
                     && send_packet(
                         stream,
                         &SetDefaultSpawnPositionS2C {
-                            location: WireBlockPos::new(0, 80, 0),
+                            location: WireBlockPos::new(
+                                settings.spawn_pos.0,
+                                settings.spawn_pos.1,
+                                settings.spawn_pos.2,
+                            ),
                             angle: 0.0,
                         },
                         *threshold,
@@ -872,8 +963,8 @@ fn handle_frame(
                     && send_packet(
                         stream,
                         &SetCenterChunk {
-                            chunk_x: center.map_or(0, |c| c.chunk_x),
-                            chunk_z: center.map_or(0, |c| c.chunk_z),
+                            chunk_x: settings.spawn_pos.0.div_euclid(16),
+                            chunk_z: settings.spawn_pos.2.div_euclid(16),
                         },
                         *threshold,
                     )
@@ -885,9 +976,9 @@ fn handle_frame(
                     && send_packet(
                         stream,
                         &SynchronizePlayerPosition {
-                            x: 0.0,
-                            y: DESKTOP_JOIN_Y,
-                            z: 0.0,
+                            x: f64::from(settings.spawn_pos.0) + 0.5,
+                            y: f64::from(settings.spawn_pos.1.saturating_add(2)),
+                            z: f64::from(settings.spawn_pos.2) + 0.5,
                             yaw: 0.0,
                             pitch: 0.0,
                             flags: 0,
@@ -907,8 +998,8 @@ fn handle_frame(
                     && send_packet(
                         stream,
                         &SetCenterChunk {
-                            chunk_x: center.map_or(0, |c| c.chunk_x),
-                            chunk_z: center.map_or(0, |c| c.chunk_z),
+                            chunk_x: settings.spawn_pos.0.div_euclid(16),
+                            chunk_z: settings.spawn_pos.2.div_euclid(16),
                         },
                         *threshold,
                     )

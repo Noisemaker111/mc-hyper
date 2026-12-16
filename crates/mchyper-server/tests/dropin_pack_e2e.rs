@@ -38,6 +38,7 @@ use mchyper_server::pack_runner::{
     start_dropin_vanilla_server_with_cache, start_dropin_vanilla_server_with_options,
 };
 use mchyper_server::world_store::WorldStore;
+use mchyper_world::nbt::{NbtCompound, NbtRoot, NbtTag, encode_nbt};
 
 const ATM10_PACK: &str = "/srv/t3/.mmt/packs/atm10-8.7/server";
 const RLCRAFT_PACK: &str = "/srv/t3/.mmt/packs/rlcraft-2.9.3/server";
@@ -977,7 +978,7 @@ fn dropin_vanilla_pack_with_coexistence_yield() {
     let (id, payload) = client.read_compressed();
     assert_eq!(id, SynchronizePlayerPosition::ID);
     let sync = SynchronizePlayerPosition::decode(&payload).expect("decode sync position");
-    assert_eq!((sync.x, sync.y, sync.z), (0.0, 82.0, 0.0));
+    assert_eq!((sync.x, sync.y, sync.z), (0.5, 82.0, 0.5));
     assert_eq!(sync.teleport_id, 1);
     let (id, payload) = client.read_compressed();
     assert_eq!(id, PlayKeepAliveS2C::ID);
@@ -1538,4 +1539,257 @@ fn dropin_pack_with_external_world_override_streams_real_mca_chunks() {
     );
     let removed = std::fs::remove_dir_all(&root);
     assert!(removed.is_ok(), "cleanup temp root failed: {removed:?}");
+}
+
+/// Minimal real GZip wrapper (stored DEFLATE blocks) so the fixture
+/// `level.dat` is genuine gzip bytes, decodable by any gzip reader.
+fn gzip_stored(data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+    let mut chunks: Vec<&[u8]> = data.chunks(65_535).collect();
+    if chunks.is_empty() {
+        chunks.push(&[]);
+    }
+    let last = chunks.len() - 1;
+    for (i, chunk) in chunks.iter().enumerate() {
+        out.push(u8::from(i == last));
+        let len = u16::try_from(chunk.len()).expect("stored block fits u16");
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    out.extend_from_slice(&crc32(data).to_le_bytes());
+    out.extend_from_slice(
+        &u32::try_from(data.len())
+            .expect("level.dat fits u32")
+            .to_le_bytes(),
+    );
+    out
+}
+
+fn write_gzip_level_dat(world_dir: &Path, spawn: (i32, i32, i32)) {
+    let root = NbtRoot {
+        name: String::new(),
+        value: NbtCompound::from_entries(vec![(
+            "Data".to_string(),
+            NbtTag::Compound(NbtCompound::from_entries(vec![
+                ("LevelName".to_string(), NbtTag::String("fixture".to_string())),
+                ("SpawnX".to_string(), NbtTag::Int(spawn.0)),
+                ("SpawnY".to_string(), NbtTag::Int(spawn.1)),
+                ("SpawnZ".to_string(), NbtTag::Int(spawn.2)),
+                ("DataVersion".to_string(), NbtTag::Int(3953)),
+            ])),
+        )]),
+    };
+    let gz = gzip_stored(&encode_nbt(&root));
+    assert_eq!(&gz[..3], &[0x1f, 0x8b, 8], "fixture level.dat must be real gzip");
+    std::fs::write(world_dir.join("level.dat"), gz).expect("write gzip level.dat");
+}
+
+/// Phase 16D proof: a world with a real GZip `level.dat`
+/// (Spawn 48,73,-32 -> chunk (3,-2)) boots via `--world` override,
+/// spawns the TCP client at the real coordinates with the real
+/// chunk, compiles pack jars through parallel AOT cold -> warm,
+/// and leaves pack + world byte-identical.
+#[test]
+fn dropin_reads_real_level_dat_spawn_and_parallel_aot() {
+    let root = temp_pack_root("leveldat-aot");
+    let pack = root.join("server");
+    for sub in ["config", "mods"] {
+        std::fs::create_dir_all(pack.join(sub)).expect("create pack dirs");
+    }
+    std::fs::write(
+        pack.join("server.properties"),
+        "motd=LevelDat Drop-In\nmax-players=20\nnetwork-compression-threshold=256\nlevel-name=world\nserver-port=25570\nonline-mode=false\n",
+    )
+    .expect("write properties");
+    let jar = stored_zip(&[
+        (
+            "com/example/aotfixture/Adder.class",
+            aot_fixture_class("com/example/aotfixture/Adder").as_slice(),
+        ),
+        (
+            "fabric.mod.json",
+            br#"{"id":"aot-fixture","version":"1.0.0","name":"AOT Fixture"}"#,
+        ),
+    ]);
+    std::fs::write(pack.join("mods/aot-fixture.jar"), &jar).expect("write mod jar");
+
+    // External world: generated .mca chunks incl. (3,-2), plus a real
+    // GZip level.dat pointing spawn at chunk (3,-2).
+    let external_world = root.join("external-world");
+    let store = WorldStore::generate_and_save(&external_world, 0x1E9E_1DA7, 3)
+        .expect("generate external world");
+    assert!(
+        store.loaded_chunk_positions().contains(&mchyper_core::ChunkPos::new(3, -2)),
+        "generated world must hold chunk (3,-2)"
+    );
+    drop(store);
+    write_gzip_level_dat(&external_world, (48, 73, -32));
+
+    let pack_before = pack_file_snapshot(&pack);
+    let world_before = pack_file_snapshot(&external_world);
+    let cache_dir = root.join("aot-cache");
+
+    // Boot #1: cold parallel AOT + real level.dat spawn window.
+    let session = start_dropin_vanilla_server_with_options(
+        &pack,
+        Some("127.0.0.1:0"),
+        Some(&cache_dir),
+        Some(&external_world),
+        4,
+    )
+    .expect("boot drop-in with level.dat world");
+    assert_eq!(session.server().spawn_pos(), (48, 73, -32));
+    assert_eq!(session.aot_jars_compiled(), 1, "cold parallel AOT jars: {:?}", session.aot_stats());
+    assert_eq!(session.aot_cache_hits(), 0, "cold cache must miss: {:?}", session.aot_stats());
+    assert!(session.aot_methods_compiled() >= 1, "methods: {:?}", session.aot_stats());
+    assert!(session.aot_total_o_bytes() > 0, "o bytes: {:?}", session.aot_stats());
+    assert_eq!(session.aot_classes_suppressed(), session.aot_stats().classes_suppressed);
+    assert!(
+        session.banner().contains("aot_classes_suppressed="),
+        "banner must print suppressed count: {}",
+        session.banner()
+    );
+    let packets = session.server().chunk_packets();
+    assert!(!packets.is_empty(), "spawn window must stream chunks");
+    assert_eq!(
+        (packets[0].chunk_x, packets[0].chunk_z),
+        (3, -2),
+        "spawn-center chunk must stream first"
+    );
+    assert!(
+        packets.iter().any(|p| (p.chunk_x, p.chunk_z) == (3, -2) && !p.section_data.is_empty()),
+        "real chunk (3,-2) with section data must be in the window"
+    );
+    let chunk_count = packets.len();
+    let addr = session.addr();
+
+    // Live TCP: real spawn burst at (48,73,-32).
+    let mut client = DropInClient::connect(addr);
+    client.handshake(addr, 2);
+    client.send_plain(&LoginStart { name: "LevelSteve".to_owned(), uuid: [41u8; 16] });
+    let (id, payload) = client.read_plain();
+    assert_eq!(id, SetCompression::ID);
+    client.threshold = SetCompression::decode(&payload).expect("decode compression").threshold;
+    let (id, _payload) = client.read_compressed();
+    assert_eq!(id, LoginSuccess::ID);
+    client.send_compressed(&LoginAcknowledged);
+    let (id, payload) = client.read_compressed();
+    assert_eq!(id, SelectKnownPacksS2C::ID);
+    let packs = SelectKnownPacksS2C::decode(&payload).expect("decode known packs");
+    client.send_compressed(&SelectKnownPacksC2S { packs: packs.packs });
+    for _ in 0..11 {
+        let (id, _payload) = client.read_compressed();
+        assert_eq!(id, RegistryDataS2C::ID);
+    }
+    let (id, _payload) = client.read_compressed();
+    assert_eq!(id, UpdateTagsS2C::ID);
+    let (id, _payload) = client.read_compressed();
+    assert_eq!(id, FinishConfiguration::ID);
+    client.send_compressed(&AcknowledgeFinishConfiguration);
+
+    let (id, _payload) = client.read_compressed();
+    assert_eq!(id, VanillaPlayLoginS2C::ID);
+    let (id, payload) = client.read_compressed();
+    assert_eq!(id, SetDefaultSpawnPositionS2C::ID);
+    let spawn = SetDefaultSpawnPositionS2C::decode(&payload).expect("decode default spawn");
+    assert_eq!(spawn.location, WireBlockPos::new(48, 73, -32));
+    let (id, _payload) = client.read_compressed();
+    assert_eq!(id, SetHeldItemS2C::ID);
+    let (id, payload) = client.read_compressed();
+    assert_eq!(id, GameEventS2C::ID);
+    assert_eq!(GameEventS2C::decode(&payload).expect("decode game event").event, 13);
+    let (id, payload) = client.read_compressed();
+    assert_eq!(id, SetCenterChunk::ID);
+    let center = SetCenterChunk::decode(&payload).expect("decode center chunk");
+    assert_eq!((center.chunk_x, center.chunk_z), (3, -2));
+    let (id, _payload) = client.read_compressed();
+    assert_eq!(id, ChunkBatchStartS2C::ID);
+    let mut received: Vec<(i32, i32)> = Vec::new();
+    for _ in 0..chunk_count {
+        let (id, payload) = client.read_compressed();
+        assert_eq!(id, ChunkDataPacket::ID);
+        let chunk = ChunkDataPacket::decode(&payload).expect("decode chunk");
+        assert!(!chunk.section_data.is_empty(), "real chunk section data");
+        received.push((chunk.chunk_x, chunk.chunk_z));
+    }
+    assert!(received.contains(&(3, -2)), "client must receive real chunk (3,-2): {received:?}");
+    let (id, _payload) = client.read_compressed();
+    assert_eq!(id, ChunkBatchFinishedS2C::ID);
+    let (id, payload) = client.read_compressed();
+    assert_eq!(id, SynchronizePlayerPosition::ID);
+    let sync = SynchronizePlayerPosition::decode(&payload).expect("decode sync position");
+    assert_eq!((sync.x, sync.y, sync.z), (48.5, 75.0, -31.5));
+    let (id, _payload) = client.read_compressed();
+    assert_eq!(id, PlayKeepAliveS2C::ID);
+    client.close();
+    let (methods1, bytes1) = (session.aot_methods_compiled(), session.aot_total_o_bytes());
+    session.shutdown();
+
+    // Boot #2: warm parallel AOT hits, same spawn.
+    let session2 = start_dropin_vanilla_server_with_options(
+        &pack,
+        Some("127.0.0.1:0"),
+        Some(&cache_dir),
+        Some(&external_world),
+        4,
+    )
+    .expect("warm boot");
+    assert_eq!(session2.server().spawn_pos(), (48, 73, -32));
+    assert_eq!(session2.aot_jars_compiled(), 1, "warm jars: {:?}", session2.aot_stats());
+    assert_eq!(session2.aot_cache_hits(), 1, "warm parallel AOT must hit: {:?}", session2.aot_stats());
+    assert_eq!(session2.aot_methods_compiled(), methods1);
+    assert_eq!(session2.aot_total_o_bytes(), bytes1);
+    session2.shutdown();
+
+    assert_eq!(pack_file_snapshot(&pack), pack_before, "pack must be byte-identical");
+    assert_eq!(
+        pack_file_snapshot(&external_world),
+        world_before,
+        "world must be byte-identical (level.dat read-only)"
+    );
+    eprintln!(
+        "level.dat+AOT: spawn=(48,73,-32) chunks={chunk_count} methods={methods1} o_bytes={bytes1}"
+    );
+    let removed = std::fs::remove_dir_all(&root);
+    assert!(removed.is_ok(), "cleanup temp root failed: {removed:?}");
+}
+
+/// Real dev-box smoke: the captured ATM10 world boots read-only at
+/// its real `level.dat` spawn (-32,67,0) streaming the full
+/// radius-2 window of 25 spawn-centered chunks.
+#[test]
+fn real_atm10_world_level_dat_spawn_smoke() {
+    let pack_root = Path::new("/srv/t3/.mmt/mc-hyper/worlds/pack-atm10-8.7-3c9667083d");
+    let world = pack_root.join("world");
+    if !world.join("level.dat").is_file() || !world.join("region").is_dir() {
+        eprintln!("skipping ATM10 level.dat smoke: {pack_root:?} not present");
+        return;
+    }
+    let cache_dir = temp_pack_root("atm10-smoke-cache");
+    let session = start_dropin_vanilla_server_with_options(
+        pack_root,
+        Some("127.0.0.1:0"),
+        Some(&cache_dir),
+        Some(&world),
+        0,
+    )
+    .expect("boot real ATM10 world");
+    assert_eq!(session.server().spawn_pos(), (-32, 67, 0));
+    let packets = session.server().chunk_packets();
+    assert_eq!(packets.len(), 25, "radius-2 spawn window must hold 25 chunks");
+    assert_eq!((packets[0].chunk_x, packets[0].chunk_z), (-2, 0), "spawn chunk streams first");
+    assert!(
+        packets.iter().all(|p| (-4..=0).contains(&p.chunk_x) && (-2..=2).contains(&p.chunk_z)),
+        "every packet must sit in the radius-2 window around (-2,0)"
+    );
+    eprintln!(
+        "ATM10 level.dat smoke: spawn={:?} chunks={} first=({},{})",
+        session.server().spawn_pos(),
+        packets.len(),
+        packets[0].chunk_x,
+        packets[0].chunk_z
+    );
+    session.shutdown();
+    let _removed = std::fs::remove_dir_all(&cache_dir);
 }
