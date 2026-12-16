@@ -1,8 +1,9 @@
 #!/usr/bin/env bun
 // Headless protocol-767 wire probe: verify a live server over real TCP in
 // status mode (handshake -> status -> ping/pong) or play mode (login ->
-// compression -> configuration -> play teleport/chat round-trip).
-//   bun tools/client-probe.ts --host 127.0.0.1 --port <p> [--mode status|play] [--timeout-ms 5000] [--help]
+// compression -> configuration -> strict desktop join burst -> chat
+// command round-trip), optionally with concurrent multi-client sessions.
+//   bun tools/client-probe.ts --host 127.0.0.1 --port <p> [--mode status|play] [--timeout-ms 5000] [--clients <n>] [--expect-registries <n>] [--expect-chunks <n>] [--cmd <command>] [--help]
 // Exits 0 on success, 1 on wire/connection failure, 2 on invalid flags.
 import { connect, type Socket } from "node:net";
 import { deflateSync, inflateSync } from "node:zlib";
@@ -124,11 +125,57 @@ export function extractSystemChatText(payload: Buffer): string {
   return runs[0] ?? "";
 }
 
-export type ProbeOpts = { host: string; port: number; mode: "status" | "play"; timeoutMs: number };
-export type ProbeResult = { status: "OK"; protocol: number; motd: string; max: number; registries: number; chunks: number; elapsedMs: number; chat?: string };
+export type ProbeOpts = {
+  host: string;
+  port: number;
+  mode: "status" | "play";
+  timeoutMs: number;
+  clients?: number;
+  expectRegistries?: number;
+  expectChunks?: number;
+  cmd?: string;
+  cmds?: string[];
+};
+export type ProbeResult = {
+  status: "OK";
+  protocol: number;
+  mode?: "status" | "play";
+  clients?: number;
+  motd: string;
+  max: number;
+  registries: number;
+  chunks: number;
+  elapsedMs: number;
+  chat?: string;
+  terrainReady?: boolean;
+  keepaliveAcked?: boolean;
+  cmdReply?: string;
+};
 
-export function parseArgs(argv: string[]): ProbeOpts & { help: boolean } {
-  const opts: ProbeOpts & { help: boolean } = { host: "127.0.0.1", port: 0, mode: "status", timeoutMs: 5000, help: false };
+function normalizeCmd(raw: string): string {
+  const cmd = raw.startsWith("/") ? raw.slice(1) : raw;
+  if (!cmd.trim()) throw new ArgError("--cmd must be a non-empty command");
+  return cmd;
+}
+
+function resolveCmds(opts: ProbeOpts): string[] {
+  if (opts.cmds && opts.cmds.length) return opts.cmds.map(normalizeCmd);
+  if (opts.cmd !== undefined) return [normalizeCmd(opts.cmd)];
+  return ["tps"];
+}
+
+function validateOpts(opts: ProbeOpts): { clients: number; cmds: string[] } {
+  const clients = opts.clients ?? 1;
+  if (!Number.isSafeInteger(clients) || clients < 1) throw new ArgError("--clients must be a positive integer");
+  for (const [flag, v] of [["--expect-registries", opts.expectRegistries], ["--expect-chunks", opts.expectChunks]] as const) {
+    if (v !== undefined && (!Number.isSafeInteger(v) || v < 0)) throw new ArgError(`${flag} must be a non-negative integer`);
+  }
+  return { clients, cmds: resolveCmds(opts) };
+}
+
+export function parseArgs(argv: string[]): ProbeOpts & { help: boolean; clients: number } {
+  const cmdInput: string[] = [];
+  const opts: ProbeOpts & { help: boolean; clients: number } = { host: "127.0.0.1", port: 0, mode: "status", timeoutMs: 5000, clients: 1, help: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const need = (flag: string): string => {
@@ -148,13 +195,34 @@ export function parseArgs(argv: string[]): ProbeOpts & { help: boolean } {
     } else if (a === "--timeout-ms") {
       opts.timeoutMs = Number(need(a));
       if (!Number.isInteger(opts.timeoutMs) || opts.timeoutMs < 1) throw new ArgError("--timeout-ms must be a positive integer");
+    } else if (a === "--clients") {
+      const raw = need(a);
+      opts.clients = Number(raw);
+      if (!/^\d+$/.test(raw) || !Number.isSafeInteger(opts.clients) || opts.clients < 1) throw new ArgError("--clients must be a positive integer");
+    } else if (a === "--expect-registries") {
+      const raw = need(a);
+      opts.expectRegistries = Number(raw);
+      if (!/^\d+$/.test(raw) || !Number.isSafeInteger(opts.expectRegistries) || opts.expectRegistries < 0) throw new ArgError("--expect-registries must be a non-negative integer");
+    } else if (a === "--expect-chunks") {
+      const raw = need(a);
+      opts.expectChunks = Number(raw);
+      if (!/^\d+$/.test(raw) || !Number.isSafeInteger(opts.expectChunks) || opts.expectChunks < 0) throw new ArgError("--expect-chunks must be a non-negative integer");
+    } else if (a === "--cmd") {
+      cmdInput.push(normalizeCmd(need(a)));
     } else throw new ArgError(`unknown flag ${a}`);
+  }
+  if (cmdInput.length) {
+    opts.cmds = cmdInput;
+    opts.cmd = cmdInput[0];
+  } else {
+    opts.cmds = ["tps"];
+    opts.cmd = "tps";
   }
   if (!opts.help && opts.port === 0) throw new ArgError("--port is required");
   return opts;
 }
 
-const USAGE = "Usage: bun tools/client-probe.ts --host 127.0.0.1 --port <p> [--mode status|play] [--timeout-ms 5000] [--help]";
+const USAGE = "Usage: bun tools/client-probe.ts --host 127.0.0.1 --port <p> [--mode status|play] [--timeout-ms 5000] [--clients <n>] [--expect-registries <n>] [--expect-chunks <n>] [--cmd <command>] [--help]";
 
 class Conn {
   private codec = new FrameCodec();
@@ -224,11 +292,12 @@ function flattenText(node: unknown): string {
 
 function i64(v: bigint): Buffer { const b = Buffer.alloc(8); b.writeBigInt64BE(v, 0); return b; }
 
-export async function runProbe(opts: ProbeOpts): Promise<ProbeResult> {
+async function runOneProbe(opts: ProbeOpts, clientIndex: number, clientsTotal: number, cmds: string[]): Promise<ProbeResult> {
   const started = Date.now();
   const deadline = started + opts.timeoutMs;
   const socket = await connectTcp(opts.host, opts.port, opts.timeoutMs);
   const conn = new Conn(socket, deadline);
+  const base = { status: "OK" as const, protocol: PROTOCOL, mode: opts.mode, clients: clientsTotal };
   try {
     // Handshake packet (id 0) + state-specific first packet, plain framing.
     const hsBody = Buffer.concat([encodeVarInt(PROTOCOL), encodeString(opts.host), (() => { const p = Buffer.alloc(2); p.writeUInt16BE(opts.port, 0); return p; })(), encodeVarInt(opts.mode === "status" ? 1 : 2)]);
@@ -247,13 +316,14 @@ export async function runProbe(opts: ProbeOpts): Promise<ProbeResult> {
       conn.send(1, i64(pingVal));
       const pong = await conn.next();
       if (pong.id !== 1 || pong.payload.length !== 8 || pong.payload.readBigInt64BE(0) !== pingVal) throw new ProbeError("ping/pong mismatch");
-      return { status: "OK", protocol: PROTOCOL, motd, max, registries: 0, chunks: 0, elapsedMs: Date.now() - started };
+      return { ...base, motd, max, registries: 0, chunks: 0, elapsedMs: Date.now() - started, terrainReady: false, keepaliveAcked: false, cmdReply: "SKIP" };
     }
     // Play mode.
     conn.sendRaw(Buffer.concat([encodeVarInt(hsPacket.length), hsPacket]));
+    const name = clientIndex === 0 ? "ProbeBot" : `ProbeBot${clientIndex + 1}`;
     const uuid = Buffer.alloc(16, 0);
-    uuid[6] = 0x40; uuid[8] = 0x80;
-    conn.send(0, Buffer.concat([encodeString("ProbeBot"), uuid]));
+    uuid[6] = 0x40; uuid[8] = 0x80; uuid[15] = clientIndex;
+    conn.send(0, Buffer.concat([encodeString(name), uuid]));
     let loginDone = false;
     while (!loginDone) {
       const p = await conn.next();
@@ -267,8 +337,24 @@ export async function runProbe(opts: ProbeOpts): Promise<ProbeResult> {
     let chunks = 0;
     let playLogin = false;
     let teleportId: number | null = null;
+    let teleportConfirmed = false;
+    let terrainReady = false;
+    let chunkBatchFinished = false;
+    let keepaliveAcked = false;
     let sentPlay = false;
     let chat = "";
+    const cmdReplies: string[] = [];
+    let awaitingCmd = false;
+    const sendNextCmd = () => {
+      if (teleportConfirmed && !awaitingCmd && cmdReplies.length < cmds.length) {
+        conn.send(0x04, encodeString(cmds[cmdReplies.length]));
+        awaitingCmd = true;
+      }
+    };
+    const checkExpectations = () => {
+      if (opts.expectRegistries !== undefined && registries < opts.expectRegistries) throw new ProbeError(`registries ${registries} < expected ${opts.expectRegistries}`);
+      if (opts.expectChunks !== undefined && chunks < opts.expectChunks) throw new ProbeError(`chunks ${chunks} < expected ${opts.expectChunks}`);
+    };
     for (;;) {
       const p = await conn.next();
       if (!sentPlay) {
@@ -282,31 +368,93 @@ export async function runProbe(opts: ProbeOpts): Promise<ProbeResult> {
         sentPlay = true;
         continue;
       }
-      // Play phase.
-      if (p.id === 0x2b) { playLogin = true; continue; }
-      if (p.id === 0x27) { chunks++; continue; }
-      if (p.id === 0x26) { conn.send(0x18, p.payload.subarray(0, 8)); continue; }
-      if (p.id === 0x40) {
+      // Play phase: strict 1.21.1 desktop join sequence.
+      if (p.id === 0x2b) playLogin = true;
+      else if (p.id === 0x22) {
+        if (p.payload.length < 1) throw new ProbeError("truncated game event packet");
+        if (p.payload[0] === 13) {
+          if (p.payload.length < 5) throw new ProbeError("truncated game event packet");
+          terrainReady = true;
+        }
+      } else if (p.id === 0x0d) {
+        // ChunkBatchStartS2C: batch delimiters only; reply on Finished.
+      } else if (p.id === 0x0c) {
+        const batchSize = decodeVarInt(p.payload, 0).value;
+        if (batchSize < 0) throw new ProbeError(`bad chunk batch size ${batchSize}`);
+        chunkBatchFinished = true;
+        const perTick = Buffer.alloc(4);
+        perTick.writeFloatBE(20.0, 0);
+        conn.send(0x08, perTick);
+      } else if (p.id === 0x27) chunks++;
+      else if (p.id === 0x26) {
+        if (p.payload.length < 8) throw new ProbeError("truncated play keep-alive packet");
+        conn.send(0x18, p.payload.subarray(0, 8));
+        keepaliveAcked = true;
+      } else if (p.id === 0x40) {
         if (p.payload.length < 33) throw new ProbeError("truncated player position packet");
         teleportId = decodeVarInt(p.payload, 33).value;
         conn.send(0x00, encodeVarInt(teleportId));
-        conn.send(0x04, encodeString("tps"));
-        continue;
+        teleportConfirmed = true;
+        sendNextCmd();
+      } else if (p.id === 0x6c) {
+        if (awaitingCmd) {
+          const text = extractSystemChatText(p.payload);
+          if (!text.trim()) throw new ProbeError(`empty system chat reply for command ${cmds[cmdReplies.length]}`);
+          chat = text;
+          cmdReplies.push(text);
+          awaitingCmd = false;
+          sendNextCmd();
+        }
+        // Unsolicited system chat is not a command reply; ignore it.
+      } else if (p.id === 0x1d) {
+        throw new ProbeError(`play disconnect: ${extractSystemChatText(p.payload)}`);
       }
-      if (p.id === 0x6c) {
-        if (!playLogin || teleportId === null) throw new ProbeError("chat before play login/teleport sync");
-        chat = extractSystemChatText(p.payload);
-        return { status: "OK", protocol: PROTOCOL, motd: "", max: 0, registries, chunks, elapsedMs: Date.now() - started, chat };
+      // Ignore other play packets (spawn position, held item, center chunk, ...).
+      if (playLogin && terrainReady && chunkBatchFinished && keepaliveAcked && teleportConfirmed && cmdReplies.length >= cmds.length) {
+        checkExpectations();
+        return { ...base, motd: "", max: 0, registries, chunks, elapsedMs: Date.now() - started, chat, terrainReady, keepaliveAcked, cmdReply: "OK" };
       }
-      // Ignore other play packets (batch delimiters, spawn, held item, ...).
     }
   } finally {
     socket.destroy();
   }
 }
 
+export async function runProbe(opts: ProbeOpts): Promise<ProbeResult> {
+  const { clients, cmds } = validateOpts(opts);
+  const started = Date.now();
+  // Concurrent clients: settle every socket before failing so cleanup is
+  // deterministic, then fail if ANY client failed.
+  const settled = await Promise.allSettled(Array.from({ length: clients }, (_, i) => runOneProbe(opts, i, clients, cmds)));
+  const results: ProbeResult[] = [];
+  for (const s of settled) {
+    if (s.status === "rejected") throw s.reason instanceof Error ? s.reason : new ProbeError(String(s.reason));
+    results.push(s.value);
+  }
+  const elapsedMs = Date.now() - started;
+  return {
+    status: "OK",
+    protocol: PROTOCOL,
+    mode: opts.mode,
+    clients,
+    motd: results[0].motd,
+    max: results[0].max,
+    // Worst-client minima: every concurrent client must meet the bar.
+    registries: Math.min(...results.map((r) => r.registries)),
+    chunks: Math.min(...results.map((r) => r.chunks)),
+    elapsedMs,
+    chat: results[0].chat,
+    terrainReady: results.every((r) => r.terrainReady),
+    keepaliveAcked: results.every((r) => r.keepaliveAcked),
+    cmdReply: opts.mode === "play" ? "OK" : "SKIP",
+  };
+}
+
 export function formatVerdict(r: ProbeResult): string {
-  return `client-probe: status=${r.status} protocol=${r.protocol} motd=${JSON.stringify(r.motd)} max=${r.max} registries=${r.registries} chunks=${r.chunks} elapsed_ms=${r.elapsedMs}`;
+  if (r.mode === "status") {
+    return `client-probe: status=${r.status} clients=${r.clients ?? 1} protocol=${r.protocol} motd=${JSON.stringify(r.motd)} max=${r.max} registries=${r.registries} chunks=${r.chunks} elapsed_ms=${r.elapsedMs}`;
+  }
+  return `client-probe: status=${r.status} clients=${r.clients ?? 1} protocol=${r.protocol} registries=${r.registries} chunks=${r.chunks} terrain_ready=${r.terrainReady ?? false} keepalive_acked=${r.keepaliveAcked ?? false} cmd_reply=${r.cmdReply ?? (r.chat ? "OK" : "SKIP")} elapsed_ms=${r.elapsedMs}`;
 }
 
 if (import.meta.main) {
@@ -327,6 +475,11 @@ if (import.meta.main) {
     console.log(formatVerdict(r));
     process.exit(0);
   } catch (e) {
+    if (e instanceof ArgError) {
+      console.error(e.message);
+      console.error(USAGE);
+      process.exit(2);
+    }
     console.error(`client-probe: FAIL ${e instanceof Error ? e.message : String(e)}`);
     process.exit(1);
   }

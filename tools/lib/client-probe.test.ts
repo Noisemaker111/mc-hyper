@@ -10,6 +10,7 @@ import {
   decodeVarInt,
   encodeString,
   encodeVarInt,
+  formatVerdict,
   parseArgs,
   readString,
   runProbe,
@@ -72,7 +73,10 @@ function systemChatPayload(text: string): Buffer {
   return Buffer.concat([Buffer.from([0x0a, 0x08]), nameLen, Buffer.from("text"), len, body, Buffer.from([0x00, 0x00])]);
 }
 
-async function startMock(malformed = false): Promise<{ server: Server; port: number; seen: string[] }> {
+type MockOpts = { malformed?: boolean; registryCount?: number };
+
+async function startMock(malformedOrOpts: boolean | MockOpts = false): Promise<{ server: Server; port: number; seen: string[] }> {
+  const { malformed = false, registryCount = 3 } = typeof malformedOrOpts === "boolean" ? { malformed: malformedOrOpts } : malformedOrOpts;
   const seen: string[] = [];
   const server = createServer((socket: Socket) => {
     const codec = new FrameCodec();
@@ -119,7 +123,7 @@ async function startMock(malformed = false): Promise<{ server: Server; port: num
             continue;
           }
           if (state === "knownpacks" && p.id === 0x07) {
-            for (let i = 0; i < 3; i++) socket.write(codec.encodePacket(0x07, Buffer.concat([encodeString(`registry:${i}`), encodeVarInt(0)])));
+            for (let i = 0; i < registryCount; i++) socket.write(codec.encodePacket(0x07, Buffer.concat([encodeString(`registry:${i}`), encodeVarInt(0)])));
             socket.write(codec.encodePacket(0x0d, encodeVarInt(0)));
             socket.write(codec.encodePacket(3));
             state = "finish";
@@ -127,17 +131,27 @@ async function startMock(malformed = false): Promise<{ server: Server; port: num
           }
           if (state === "finish" && p.id === 3) {
             socket.write(codec.encodePacket(0x2b, Buffer.from([0, 0, 0, 1])));
+            const gameEventValue = Buffer.alloc(4);
+            gameEventValue.writeFloatBE(0, 0);
+            socket.write(codec.encodePacket(0x22, Buffer.concat([Buffer.from([13]), gameEventValue])));
+            socket.write(codec.encodePacket(0x0d));
             for (let i = 0; i < 2; i++) socket.write(codec.encodePacket(0x27, Buffer.alloc(300, 0x62)));
+            socket.write(codec.encodePacket(0x0c, encodeVarInt(2)));
             const pos = Buffer.alloc(33);
             const view = new DataView(pos.buffer, pos.byteOffset, 33);
             view.setFloat64(0, 0); view.setFloat64(8, 64); view.setFloat64(16, 0);
             view.setFloat32(24, 0); view.setFloat32(28, 0); pos[32] = 0;
             socket.write(codec.encodePacket(0x40, Buffer.concat([pos, encodeVarInt(7)])));
+            const keepAlive = Buffer.alloc(8);
+            keepAlive.writeBigInt64BE(0x1211cafe0001n, 0);
+            socket.write(codec.encodePacket(0x26, keepAlive));
             state = "play";
             continue;
           }
           if (state === "play") {
             if (p.id === 0x00) seen.push(`confirm:${decodeVarInt(p.payload, 0).value}`);
+            else if (p.id === 0x08) seen.push(`batchreceived:${p.payload.readFloatBE(0)}`);
+            else if (p.id === 0x18) seen.push(`keepalive:${p.payload.readBigInt64BE(0).toString(16)}`);
             else if (p.id === 0x04) {
               const cmd = readString(p.payload, 0).value;
               seen.push(`chat:${cmd}`);
@@ -175,12 +189,75 @@ test("live loopback: play mode login->config->chunks->teleport-confirm->tps chat
   try {
     const r = await runProbe({ host: "127.0.0.1", port, mode: "play", timeoutMs: 5000 });
     expect(r.status).toBe("OK");
+    expect(r.clients).toBe(1);
     expect(r.registries).toBe(3);
     expect(r.chunks).toBe(2);
+    expect(r.terrainReady).toBe(true);
+    expect(r.keepaliveAcked).toBe(true);
+    expect(r.cmdReply).toBe("OK");
     expect(r.chat).toContain("command received: tps");
     expect(seen).toContain("loginstart:ProbeBot");
     expect(seen).toContain("confirm:7");
+    expect(seen).toContain("batchreceived:20");
+    expect(seen).toContain("keepalive:1211cafe0001");
     expect(seen).toContain("chat:tps");
+    expect(formatVerdict(r)).toMatch(/^client-probe: status=OK clients=1 protocol=767 registries=3 chunks=2 terrain_ready=true keepalive_acked=true cmd_reply=OK elapsed_ms=\d+$/);
+  } finally {
+    server.close();
+  }
+});
+
+test("live loopback: 4 concurrent play clients all pass the strict desktop join", async () => {
+  const { server, port, seen } = await startMock({ registryCount: 11 });
+  try {
+    const r = await runProbe({ host: "127.0.0.1", port, mode: "play", timeoutMs: 8000, clients: 4, expectRegistries: 11, expectChunks: 1, cmd: "tps" });
+    expect(r.status).toBe("OK");
+    expect(r.clients).toBe(4);
+    expect(r.registries).toBe(11);
+    expect(r.chunks).toBe(2);
+    expect(r.terrainReady).toBe(true);
+    expect(r.keepaliveAcked).toBe(true);
+    expect(r.cmdReply).toBe("OK");
+    expect(r.chat).toContain("command received: tps");
+    const count = (prefix: string) => seen.filter((s) => s.startsWith(prefix)).length;
+    expect(count("loginstart:")).toBe(4);
+    expect(seen).toContain("loginstart:ProbeBot");
+    expect(seen).toContain("loginstart:ProbeBot2");
+    expect(seen).toContain("loginstart:ProbeBot4");
+    expect(count("confirm:7")).toBe(4);
+    expect(count("batchreceived:20")).toBe(4);
+    expect(count("keepalive:1211cafe0001")).toBe(4);
+    expect(count("chat:tps")).toBe(4);
+    expect(formatVerdict(r)).toMatch(/^client-probe: status=OK clients=4 protocol=767 registries=11 chunks=2 terrain_ready=true keepalive_acked=true cmd_reply=OK elapsed_ms=\d+$/);
+  } finally {
+    server.close();
+  }
+});
+
+test("live loopback: repeatable --cmd sends each command and awaits every reply", async () => {
+  const { server, port, seen } = await startMock({ registryCount: 11 });
+  try {
+    const r = await runProbe({ host: "127.0.0.1", port, mode: "play", timeoutMs: 8000, cmds: ["tps", "mc-hyper"] });
+    expect(r.cmdReply).toBe("OK");
+    expect(r.chat).toContain("command received: mc-hyper");
+    expect(seen).toContain("chat:tps");
+    expect(seen).toContain("chat:mc-hyper");
+  } finally {
+    server.close();
+  }
+});
+
+test("live loopback: --expect-registries 11 against 5 registries fails (runProbe rejects, CLI exits 1)", async () => {
+  const { server, port } = await startMock({ registryCount: 5 });
+  try {
+    await expect(runProbe({ host: "127.0.0.1", port, mode: "play", timeoutMs: 8000, expectRegistries: 11 })).rejects.toThrow("registries 5 < expected 11");
+    const tool = join(ROOT, "tools", "client-probe.ts");
+    // Async spawn (not spawnSync): the mock server lives in this process,
+    // so the event loop must stay free to answer the child probe.
+    const proc = Bun.spawn([process.execPath, tool, "--host", "127.0.0.1", "--port", String(port), "--mode", "play", "--expect-registries", "11", "--timeout-ms", "8000"], { stdout: "pipe", stderr: "pipe" });
+    const [exitCode, stderrText] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+    expect(exitCode).toBe(1);
+    expect(stderrText).toContain("registries 5 < expected 11");
   } finally {
     server.close();
   }
@@ -196,19 +273,34 @@ test("live loopback: malformed frame fails the probe", async () => {
 });
 
 test("parseArgs: defaults, explicit values, invalid flags throw", () => {
-  expect(parseArgs(["--port", "25565"])).toMatchObject({ host: "127.0.0.1", port: 25565, mode: "status", timeoutMs: 5000 });
+  expect(parseArgs(["--port", "25565"])).toMatchObject({ host: "127.0.0.1", port: 25565, mode: "status", timeoutMs: 5000, clients: 1, cmd: "tps", cmds: ["tps"] });
   expect(parseArgs(["--host", "example.invalid", "--port", "1", "--mode", "play", "--timeout-ms", "250"])).toMatchObject({ port: 1, mode: "play", timeoutMs: 250 });
+  expect(parseArgs(["--port", "1", "--mode", "play", "--clients", "4", "--expect-registries", "11", "--expect-chunks", "1", "--cmd", "/tps", "--cmd", "plugins"])).toMatchObject({ clients: 4, expectRegistries: 11, expectChunks: 1, cmd: "tps", cmds: ["tps", "plugins"] });
   expect(() => parseArgs(["--bogus"])).toThrow("unknown flag");
   expect(() => parseArgs([])).toThrow("--port is required");
   expect(() => parseArgs(["--port", "0"])).toThrow("--port must be");
   expect(() => parseArgs(["--port", "25565", "--mode", "bogus"])).toThrow("--mode must be");
+  expect(() => parseArgs(["--port", "25565", "--clients", "0"])).toThrow("--clients must be");
+  expect(() => parseArgs(["--port", "25565", "--clients", "1.5"])).toThrow("--clients must be");
+  expect(() => parseArgs(["--port", "25565", "--clients", "-1"])).toThrow("--clients must be");
+  expect(() => parseArgs(["--port", "25565", "--expect-registries", "-1"])).toThrow("--expect-registries must be");
+  expect(() => parseArgs(["--port", "25565", "--expect-chunks", "x"])).toThrow("--expect-chunks must be");
+  expect(() => parseArgs(["--port", "25565", "--cmd", ""])).toThrow("--cmd must be");
+  expect(() => parseArgs(["--port", "25565", "--cmd", "/"])).toThrow("--cmd must be");
 });
 
-test("CLI: --help exits 0, --bogus exits 2", () => {
+test("CLI: --help exits 0, --bogus exits 2, --clients 0 exits 2", () => {
   const tool = join(ROOT, "tools", "client-probe.ts");
   const help = Bun.spawnSync([process.execPath, tool, "--help"], { stdout: "pipe", stderr: "pipe" });
   expect(help.exitCode).toBe(0);
-  expect(new TextDecoder().decode(help.stdout)).toContain("client-probe.ts");
+  const helpText = new TextDecoder().decode(help.stdout);
+  expect(helpText).toContain("client-probe.ts");
+  expect(helpText).toContain("--clients");
+  expect(helpText).toContain("--expect-registries");
+  expect(helpText).toContain("--cmd");
   const bogus = Bun.spawnSync([process.execPath, tool, "--bogus"], { stdout: "pipe", stderr: "pipe" });
   expect(bogus.exitCode).toBe(2);
+  const zeroClients = Bun.spawnSync([process.execPath, tool, "--port", "25565", "--mode", "play", "--clients", "0"], { stdout: "pipe", stderr: "pipe" });
+  expect(zeroClients.exitCode).toBe(2);
+  expect(new TextDecoder().decode(zeroClients.stderr)).toContain("--clients must be");
 });
