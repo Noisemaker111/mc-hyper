@@ -5,6 +5,7 @@
 
 pub mod entity;
 pub mod inventory;
+pub mod telemetry;
 
 /// A block position in world coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
