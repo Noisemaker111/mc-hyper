@@ -5,6 +5,7 @@
 //! row only matches a byte-identical candidate shape.
 
 pub mod bundle;
+pub mod coexist;
 pub mod events;
 pub mod f2345;
 pub mod f6_to_f12;
@@ -12,6 +13,7 @@ pub mod loader;
 pub mod map_jsonl;
 pub mod mixin;
 pub mod optimize;
+pub mod pack_import;
 
 use mchyper_core::ShapeHash;
 pub use mchyper_ir::IrType;
