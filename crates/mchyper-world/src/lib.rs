@@ -19,6 +19,7 @@ pub mod playerdata;
 pub mod redstone;
 pub mod save_coordinator;
 pub mod sim;
+pub mod survival;
 pub mod terrain;
 pub mod world_pipeline;
 
