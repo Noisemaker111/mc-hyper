@@ -1,15 +1,15 @@
 #!/usr/bin/env bun
 // Head-to-head pure-Rust vs stock benchmark receipt harness.
-//   bun tools/bench-rust.ts [--profile release|debug] [--world <region-dir>] [--mods <mods-dir>] [--map <map.jsonl>] [--n <3000>] [--out <receipt.json>] [--json]
+//   bun tools/bench-rust.ts [--profile release|debug] [--world <region-dir>] [--mods <mods-dir>] [--map <map.jsonl>] [--n <3000>] [--with-scale] [--out <receipt.json>] [--json]
 // Builds only the binaries the requested flags need, times each real subsystem cold,
 // parses its real output line, and compares against pinned stock baselines from STATE.md.
 // Stdout stays at or under 2 KB. Unknown flags exit 2. World and mods paths are explicit CLI flags only.
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { ROOT, which } from "./lib/machine.ts";
 
 export const USAGE =
-  "Usage: bun tools/bench-rust.ts [--profile release|debug] [--world <dir>] [--mods <dir>] [--map <map.jsonl>] [--n <3000>] [--bases <4>] [--chaos-ticks <200>] [--out <receipt.json>] [--json]";
+  "Usage: bun tools/bench-rust.ts [--profile release|debug] [--world <dir>] [--mods <dir>] [--map <map.jsonl>] [--n <3000>] [--bases <4>] [--chaos-ticks <200>] [--with-scale] [--out <receipt.json>] [--json]";
 
 /** Stock ATM10 single-base p50 floor (us) the chaos headline is divided by. */
 export const STOCK_ATM10_SINGLE_BASE_P50_US = 207_000;
@@ -32,8 +32,21 @@ export interface BenchOpts {
   bases: number;
   chaos_ticks: number;
   chaosTicks: number;
+  withScale?: boolean;
   out?: string;
   json: boolean;
+}
+
+export interface ScaleRow {
+  bases: number;
+  pipes: number;
+  slots: number;
+  machines: number;
+  entities: number;
+  unopt_p50_us: number;
+  mchyper_p50_us: number;
+  speedup_x: number;
+  parity: string;
 }
 
 export interface ChaosBenchParsed {
@@ -89,6 +102,7 @@ export interface BenchReceipt {
   bench_mod: (BenchModParsed & { elapsed_ms: number }) | null;
   save_audit: (SaveAuditParsed & { elapsed_ms: number }) | null;
   corpus_audit: (CorpusAuditParsed & { elapsed_ms: number }) | null;
+  scaling?: ScaleRow[] | null;
   comparisons: Comparisons;
 }
 
@@ -197,6 +211,39 @@ export function parseChaosBenchOutput(text: string): ChaosBenchParsed | null {
   };
 }
 
+/** Parse the 1->4->8->16 pipe-delimited scaling table from `mchyper-server --bench-scale`. */
+export function parseScaleTable(text: string): ScaleRow[] {
+  const rows: ScaleRow[] = [];
+  const parseUint = (raw: string): number | null => (/^\d+$/.test(raw) ? Number(raw) : null);
+  const parseFloatStrict = (raw: string): number | null => (/^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : null);
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const cols = trimmed.split("|").map((c) => c.trim());
+    if (cols.length !== 9 || cols[0] === "bases") continue;
+    const bases = parseUint(cols[0]);
+    const pipes = parseUint(cols[1]);
+    const slots = parseUint(cols[2]);
+    const machines = parseUint(cols[3]);
+    const entities = parseUint(cols[4]);
+    const unoptP50 = parseUint(cols[5]);
+    const mchyperP50 = parseUint(cols[6]);
+    const speedupX = parseFloatStrict(cols[7]);
+    const parity = cols[8];
+    if (
+      bases === null || pipes === null || slots === null || machines === null ||
+      entities === null || unoptP50 === null || mchyperP50 === null ||
+      speedupX === null || !parity
+    ) continue;
+    rows.push({
+      bases, pipes, slots, machines, entities,
+      unopt_p50_us: unoptP50, mchyper_p50_us: mchyperP50,
+      speedup_x: speedupX, parity,
+    });
+  }
+  return rows;
+}
+
 export function computeComparisons(input: {
   cold_boot_ms?: number | null;
   trace?: TraceParsed | null;
@@ -251,6 +298,23 @@ export function formatSummaryTable(r: BenchReceipt): string {
     const c = r.corpus_audit;
     lines.push("corpus_audit          jars=" + c.jars + " classes=" + c.classes + " lifted=" + c.lifted_methods + " f1_rewritten=" + c.f1_rewritten + " corpus_hits=" + c.corpus_hits + " elapsed_ms=" + c.elapsed_ms);
   }
+  if (r.scaling && r.scaling.length > 0) {
+    lines.push("scaling               bases pipes slots  mach ent  unopt_us mchyper_us speedup parity");
+    for (const s of r.scaling) {
+      lines.push(
+        ("scale_" + s.bases).padEnd(22) +
+        String(s.bases).padEnd(6) +
+        String(s.pipes).padEnd(6) +
+        String(s.slots).padEnd(7) +
+        String(s.machines).padEnd(5) +
+        String(s.entities).padEnd(5) +
+        String(s.unopt_p50_us).padEnd(9) +
+        String(s.mchyper_p50_us).padEnd(11) +
+        fmtX(round2(s.speedup_x)).padEnd(8) +
+        s.parity
+      );
+    }
+  }
   const joined = lines.join("\n");
   return joined.length <= 2048 ? joined : joined.slice(0, 2045) + "...";
 }
@@ -265,6 +329,7 @@ export function parseArgs(argv: string[]): BenchOpts {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--json") opts.json = true;
+    else if (a === "--with-scale" || a === "--scale") opts.withScale = true;
     else if (a === "--profile") {
       const v = needVal(a, argv[++i]);
       if (v !== "release" && v !== "debug") throw new Error("Invalid --profile " + v + " (expected release or debug)");
@@ -345,7 +410,8 @@ if (import.meta.main) {
     process.exit(2);
   }
 
-  const abs = (p: string) => (p.startsWith("/") ? p : resolve(process.cwd(), p));
+  const abs = (p: string) => (isAbsolute(p) ? p : resolve(process.cwd(), p));
+  const binPath = (dir: string, name: string) => join(dir, process.platform === "win32" ? `${name}.exe` : name);
   const worldDir = opts.world ? abs(opts.world) : undefined;
   const modsDir = opts.mods ? abs(opts.mods) : undefined;
   const mapPath = opts.map ? abs(opts.map) : undefined;
@@ -369,7 +435,7 @@ if (import.meta.main) {
   }
 
   const binDir = join(ROOT, "target", opts.profile);
-  const serverBin = join(binDir, "mchyper-server");
+  const serverBin = binPath(binDir, "mchyper-server");
   if (!existsSync(serverBin)) fail("server binary not built: " + serverBin);
   const runsDir = join(ROOT, ".runs");
   mkdirSync(runsDir, { recursive: true });
@@ -414,10 +480,24 @@ if (import.meta.main) {
     fail("chaos bench mismatch: " + chaosRun.stdout.trim().slice(0, 400));
   }
 
+  // 3c. Optional 1->4->8->16 base scaling sweep.
+  let scalingRows: ScaleRow[] | undefined;
+  if (opts.withScale) {
+    const scaleRun = runTimed([serverBin, "--bench-scale", "--ticks", String(chaosTicks)]);
+    const parsedScale = parseScaleTable(scaleRun.stdout);
+    if (scaleRun.exitCode !== 0 || parsedScale.length === 0) {
+      fail("scale bench failed (exit " + scaleRun.exitCode + "): " + tail(scaleRun.stderr + scaleRun.stdout));
+    }
+    if (parsedScale.some((row) => row.parity !== "EXACT")) {
+      fail("scale bench parity mismatch: " + scaleRun.stdout.trim().slice(0, 400));
+    }
+    scalingRows = parsedScale;
+  }
+
   // 4. Real world save audit.
   let saveAudit: BenchReceipt["save_audit"] = null;
   if (worldDir) {
-    const auditBin = join(binDir, "examples", "real_save_audit");
+    const auditBin = binPath(join(binDir, "examples"), "real_save_audit");
     if (!existsSync(auditBin)) fail("save audit binary not built: " + auditBin);
     const run = runTimed([auditBin, worldDir]);
     const parsed = parseSaveAuditLine(run.stdout);
@@ -428,7 +508,7 @@ if (import.meta.main) {
   // 5. Real modpack corpus audit.
   let corpusAudit: BenchReceipt["corpus_audit"] = null;
   if (modsDir) {
-    const auditBin = join(binDir, "examples", "atm10_corpus_audit");
+    const auditBin = binPath(join(binDir, "examples"), "atm10_corpus_audit");
     if (!existsSync(auditBin)) fail("corpus audit binary not built: " + auditBin);
     const args = [auditBin, modsDir];
     if (mapPath) args.push("--map", mapPath);
@@ -454,6 +534,7 @@ if (import.meta.main) {
     bench_mod: { ...benchParsed, elapsed_ms: benchRun.elapsed_ms },
     save_audit: saveAudit,
     corpus_audit: corpusAudit,
+    ...(scalingRows ? { scaling: scalingRows } : {}),
     comparisons: computeComparisons({ cold_boot_ms: coldBootMs, trace: traceParsed, benchMod: benchParsed }),
   };
 

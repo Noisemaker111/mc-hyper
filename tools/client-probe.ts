@@ -2,8 +2,9 @@
 // Headless protocol-767 wire probe: verify a live server over real TCP in
 // status mode (handshake -> status -> ping/pong) or play mode (login ->
 // compression -> configuration -> strict desktop join burst -> chat
-// command round-trip), optionally with concurrent multi-client sessions.
-//   bun tools/client-probe.ts --host 127.0.0.1 --port <p> [--mode status|play] [--timeout-ms 5000] [--clients <n>] [--expect-registries <n>] [--expect-chunks <n>] [--cmd <command>] [--help]
+// command round-trip), optionally with modded channel negotiation (--loader)
+// and concurrent multi-client sessions.
+//   bun tools/client-probe.ts --host 127.0.0.1 --port <p> [--mode status|play] [--loader vanilla|neoforge|fabric] [--timeout-ms 5000] [--clients <n>] [--expect-registries <n>] [--expect-chunks <n>] [--cmd <command>] [--help]
 // Exits 0 on success, 1 on wire/connection failure, 2 on invalid flags.
 import { connect, type Socket } from "node:net";
 import { deflateSync, inflateSync } from "node:zlib";
@@ -125,10 +126,18 @@ export function extractSystemChatText(payload: Buffer): string {
   return runs[0] ?? "";
 }
 
+export type ProbeLoader = "vanilla" | "neoforge" | "fabric";
+
+export const LOADER_REGISTER_CHANNELS: Record<Exclude<ProbeLoader, "vanilla">, readonly string[]> = {
+  neoforge: ["neoforge:register", "neoforge:frozen_registry_sync"],
+  fabric: ["fabric:registry/sync", "fabric:registry/sync/direct"],
+};
+
 export type ProbeOpts = {
   host: string;
   port: number;
   mode: "status" | "play";
+  loader?: ProbeLoader;
   timeoutMs: number;
   clients?: number;
   expectRegistries?: number;
@@ -140,11 +149,17 @@ export type ProbeResult = {
   status: "OK";
   protocol: number;
   mode?: "status" | "play";
+  loader?: ProbeLoader;
   clients?: number;
   motd: string;
   max: number;
   registries: number;
   chunks: number;
+  customPayloads?: number;
+  channelsAcked?: number;
+  recipesPackets?: number;
+  screenPackets?: number;
+  slotPackets?: number;
   elapsedMs: number;
   chat?: string;
   terrainReady?: boolean;
@@ -164,18 +179,24 @@ function resolveCmds(opts: ProbeOpts): string[] {
   return ["tps"];
 }
 
-function validateOpts(opts: ProbeOpts): { clients: number; cmds: string[] } {
+function validateOpts(opts: ProbeOpts): { clients: number; cmds: string[]; loader: ProbeLoader } {
   const clients = opts.clients ?? 1;
   if (!Number.isSafeInteger(clients) || clients < 1) throw new ArgError("--clients must be a positive integer");
+  const loader: ProbeLoader = opts.loader ?? "vanilla";
+  if (loader !== "vanilla" && loader !== "neoforge" && loader !== "fabric") {
+    throw new ArgError("--loader must be vanilla|neoforge|fabric");
+  }
   for (const [flag, v] of [["--expect-registries", opts.expectRegistries], ["--expect-chunks", opts.expectChunks]] as const) {
     if (v !== undefined && (!Number.isSafeInteger(v) || v < 0)) throw new ArgError(`${flag} must be a non-negative integer`);
   }
-  return { clients, cmds: resolveCmds(opts) };
+  return { clients, cmds: resolveCmds(opts), loader };
 }
 
-export function parseArgs(argv: string[]): ProbeOpts & { help: boolean; clients: number } {
+export function parseArgs(argv: string[]): ProbeOpts & { help: boolean; clients: number; loader: ProbeLoader } {
   const cmdInput: string[] = [];
-  const opts: ProbeOpts & { help: boolean; clients: number } = { host: "127.0.0.1", port: 0, mode: "status", timeoutMs: 5000, clients: 1, help: false };
+  const opts: ProbeOpts & { help: boolean; clients: number; loader: ProbeLoader } = {
+    host: "127.0.0.1", port: 0, mode: "status", loader: "vanilla", timeoutMs: 5000, clients: 1, help: false,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const need = (flag: string): string => {
@@ -192,6 +213,10 @@ export function parseArgs(argv: string[]): ProbeOpts & { help: boolean; clients:
       const v = need(a);
       if (v !== "status" && v !== "play") throw new ArgError("--mode must be status|play");
       opts.mode = v;
+    } else if (a === "--loader") {
+      const v = need(a);
+      if (v !== "vanilla" && v !== "neoforge" && v !== "fabric") throw new ArgError("--loader must be vanilla|neoforge|fabric");
+      opts.loader = v;
     } else if (a === "--timeout-ms") {
       opts.timeoutMs = Number(need(a));
       if (!Number.isInteger(opts.timeoutMs) || opts.timeoutMs < 1) throw new ArgError("--timeout-ms must be a positive integer");
@@ -222,7 +247,7 @@ export function parseArgs(argv: string[]): ProbeOpts & { help: boolean; clients:
   return opts;
 }
 
-const USAGE = "Usage: bun tools/client-probe.ts --host 127.0.0.1 --port <p> [--mode status|play] [--timeout-ms 5000] [--clients <n>] [--expect-registries <n>] [--expect-chunks <n>] [--cmd <command>] [--help]";
+const USAGE = "Usage: bun tools/client-probe.ts --host 127.0.0.1 --port <p> [--mode status|play] [--loader vanilla|neoforge|fabric] [--timeout-ms 5000] [--clients <n>] [--expect-registries <n>] [--expect-chunks <n>] [--cmd <command>] [--help]";
 
 class Conn {
   private codec = new FrameCodec();
@@ -292,12 +317,12 @@ function flattenText(node: unknown): string {
 
 function i64(v: bigint): Buffer { const b = Buffer.alloc(8); b.writeBigInt64BE(v, 0); return b; }
 
-async function runOneProbe(opts: ProbeOpts, clientIndex: number, clientsTotal: number, cmds: string[]): Promise<ProbeResult> {
+async function runOneProbe(opts: ProbeOpts, clientIndex: number, clientsTotal: number, cmds: string[], loader: ProbeLoader): Promise<ProbeResult> {
   const started = Date.now();
   const deadline = started + opts.timeoutMs;
   const socket = await connectTcp(opts.host, opts.port, opts.timeoutMs);
   const conn = new Conn(socket, deadline);
-  const base = { status: "OK" as const, protocol: PROTOCOL, mode: opts.mode, clients: clientsTotal };
+  const base = { status: "OK" as const, protocol: PROTOCOL, mode: opts.mode, loader, clients: clientsTotal };
   try {
     // Handshake packet (id 0) + state-specific first packet, plain framing.
     const hsBody = Buffer.concat([encodeVarInt(PROTOCOL), encodeString(opts.host), (() => { const p = Buffer.alloc(2); p.writeUInt16BE(opts.port, 0); return p; })(), encodeVarInt(opts.mode === "status" ? 1 : 2)]);
@@ -316,7 +341,7 @@ async function runOneProbe(opts: ProbeOpts, clientIndex: number, clientsTotal: n
       conn.send(1, i64(pingVal));
       const pong = await conn.next();
       if (pong.id !== 1 || pong.payload.length !== 8 || pong.payload.readBigInt64BE(0) !== pingVal) throw new ProbeError("ping/pong mismatch");
-      return { ...base, motd, max, registries: 0, chunks: 0, elapsedMs: Date.now() - started, terrainReady: false, keepaliveAcked: false, cmdReply: "SKIP" };
+      return { ...base, motd, max, registries: 0, chunks: 0, customPayloads: 0, channelsAcked: 0, elapsedMs: Date.now() - started, terrainReady: false, keepaliveAcked: false, cmdReply: "SKIP" };
     }
     // Play mode.
     conn.sendRaw(Buffer.concat([encodeVarInt(hsPacket.length), hsPacket]));
@@ -335,6 +360,12 @@ async function runOneProbe(opts: ProbeOpts, clientIndex: number, clientsTotal: n
     conn.send(3);
     let registries = 0;
     let chunks = 0;
+    let customPayloads = 0;
+    let channelsAcked = 0;
+    let finishConfigSeen = false;
+    let recipesPackets = 0;
+    let screenPackets = 0;
+    let slotPackets = 0;
     let playLogin = false;
     let teleportId: number | null = null;
     let teleportConfirmed = false;
@@ -351,21 +382,50 @@ async function runOneProbe(opts: ProbeOpts, clientIndex: number, clientsTotal: n
         awaitingCmd = true;
       }
     };
+    const maybeFinishConfig = () => {
+      if (!finishConfigSeen) return;
+      if (loader !== "vanilla" && channelsAcked < 1) return;
+      conn.send(3);
+      sentPlay = true;
+    };
     const checkExpectations = () => {
       if (opts.expectRegistries !== undefined && registries < opts.expectRegistries) throw new ProbeError(`registries ${registries} < expected ${opts.expectRegistries}`);
       if (opts.expectChunks !== undefined && chunks < opts.expectChunks) throw new ProbeError(`chunks ${chunks} < expected ${opts.expectChunks}`);
+      if (loader !== "vanilla" && channelsAcked < 1) throw new ProbeError(`channelsAcked ${channelsAcked} < expected 1`);
     };
     for (;;) {
       const p = await conn.next();
       if (!sentPlay) {
-        if (p.id === 0x0e) { conn.send(0x07, encodeVarInt(0)); continue; } // SelectKnownPacks reply
+        if (p.id === 0x0e) {
+          conn.send(0x07, encodeVarInt(0)); // SelectKnownPacksC2S
+          if (loader !== "vanilla") {
+            const channels = LOADER_REGISTER_CHANNELS[loader].join("\0");
+            conn.send(0x02, Buffer.concat([encodeString("minecraft:register"), Buffer.from(channels, "utf8")]));
+          }
+          continue;
+        }
+        if (p.id === 0x01) {
+          const ch = readString(p.payload, 0);
+          if (!ch.value) throw new ProbeError("empty custom payload channel");
+          const body = p.payload.subarray(ch.next);
+          customPayloads++;
+          if (ch.value === "minecraft:register" || ch.value === "neoforge:register" || ch.value === "REGISTER") {
+            const raw = body.toString("utf8").replace(/\0$/, "");
+            const list = raw ? raw.split("\0").filter((s) => s.length > 0) : [];
+            channelsAcked += Math.max(1, list.length);
+          } else {
+            channelsAcked += 1;
+          }
+          maybeFinishConfig();
+          continue;
+        }
         if (p.id === 0x07) { registries++; continue; }
         if (p.id === 0x0d) continue;
         if (p.id === 0x04) { conn.send(0x04, p.payload.subarray(0, 8)); continue; }
         if (p.id === 0x05) { conn.send(0x05, p.payload.subarray(0, 8)); continue; }
         if (p.id !== 0x03) throw new ProbeError(`unexpected configuration packet 0x${p.id.toString(16)}`);
-        conn.send(3);
-        sentPlay = true;
+        finishConfigSeen = true;
+        maybeFinishConfig();
         continue;
       }
       // Play phase: strict 1.21.1 desktop join sequence.
@@ -386,6 +446,9 @@ async function runOneProbe(opts: ProbeOpts, clientIndex: number, clientsTotal: n
         perTick.writeFloatBE(20.0, 0);
         conn.send(0x08, perTick);
       } else if (p.id === 0x27) chunks++;
+      else if (p.id === 0x77) recipesPackets++;
+      else if (p.id === 0x33) screenPackets++;
+      else if (p.id === 0x15) slotPackets++;
       else if (p.id === 0x26) {
         if (p.payload.length < 8) throw new ProbeError("truncated play keep-alive packet");
         conn.send(0x18, p.payload.subarray(0, 8));
@@ -412,7 +475,11 @@ async function runOneProbe(opts: ProbeOpts, clientIndex: number, clientsTotal: n
       // Ignore other play packets (spawn position, held item, center chunk, ...).
       if (playLogin && terrainReady && chunkBatchFinished && keepaliveAcked && teleportConfirmed && cmdReplies.length >= cmds.length) {
         checkExpectations();
-        return { ...base, motd: "", max: 0, registries, chunks, elapsedMs: Date.now() - started, chat, terrainReady, keepaliveAcked, cmdReply: "OK" };
+        return {
+          ...base, motd: "", max: 0, registries, chunks, customPayloads, channelsAcked,
+          recipesPackets, screenPackets, slotPackets, elapsedMs: Date.now() - started,
+          chat, terrainReady, keepaliveAcked, cmdReply: "OK",
+        };
       }
     }
   } finally {
@@ -421,11 +488,11 @@ async function runOneProbe(opts: ProbeOpts, clientIndex: number, clientsTotal: n
 }
 
 export async function runProbe(opts: ProbeOpts): Promise<ProbeResult> {
-  const { clients, cmds } = validateOpts(opts);
+  const { clients, cmds, loader } = validateOpts(opts);
   const started = Date.now();
   // Concurrent clients: settle every socket before failing so cleanup is
   // deterministic, then fail if ANY client failed.
-  const settled = await Promise.allSettled(Array.from({ length: clients }, (_, i) => runOneProbe(opts, i, clients, cmds)));
+  const settled = await Promise.allSettled(Array.from({ length: clients }, (_, i) => runOneProbe(opts, i, clients, cmds, loader)));
   const results: ProbeResult[] = [];
   for (const s of settled) {
     if (s.status === "rejected") throw s.reason instanceof Error ? s.reason : new ProbeError(String(s.reason));
@@ -436,12 +503,18 @@ export async function runProbe(opts: ProbeOpts): Promise<ProbeResult> {
     status: "OK",
     protocol: PROTOCOL,
     mode: opts.mode,
+    loader,
     clients,
     motd: results[0].motd,
     max: results[0].max,
     // Worst-client minima: every concurrent client must meet the bar.
     registries: Math.min(...results.map((r) => r.registries)),
     chunks: Math.min(...results.map((r) => r.chunks)),
+    customPayloads: Math.min(...results.map((r) => r.customPayloads ?? 0)),
+    channelsAcked: Math.min(...results.map((r) => r.channelsAcked ?? 0)),
+    recipesPackets: Math.min(...results.map((r) => r.recipesPackets ?? 0)),
+    screenPackets: Math.min(...results.map((r) => r.screenPackets ?? 0)),
+    slotPackets: Math.min(...results.map((r) => r.slotPackets ?? 0)),
     elapsedMs,
     chat: results[0].chat,
     terrainReady: results.every((r) => r.terrainReady),
@@ -451,10 +524,12 @@ export async function runProbe(opts: ProbeOpts): Promise<ProbeResult> {
 }
 
 export function formatVerdict(r: ProbeResult): string {
+  const loader = r.loader ?? "vanilla";
+  const customPayloads = r.customPayloads ?? 0;
   if (r.mode === "status") {
-    return `client-probe: status=${r.status} clients=${r.clients ?? 1} protocol=${r.protocol} motd=${JSON.stringify(r.motd)} max=${r.max} registries=${r.registries} chunks=${r.chunks} elapsed_ms=${r.elapsedMs}`;
+    return `client-probe: status=${r.status} clients=${r.clients ?? 1} protocol=${r.protocol} loader=${loader} custom_payloads=${customPayloads} motd=${JSON.stringify(r.motd)} max=${r.max} registries=${r.registries} chunks=${r.chunks} elapsed_ms=${r.elapsedMs}`;
   }
-  return `client-probe: status=${r.status} clients=${r.clients ?? 1} protocol=${r.protocol} registries=${r.registries} chunks=${r.chunks} terrain_ready=${r.terrainReady ?? false} keepalive_acked=${r.keepaliveAcked ?? false} cmd_reply=${r.cmdReply ?? (r.chat ? "OK" : "SKIP")} elapsed_ms=${r.elapsedMs}`;
+  return `client-probe: status=${r.status} clients=${r.clients ?? 1} protocol=${r.protocol} loader=${loader} custom_payloads=${customPayloads} registries=${r.registries} chunks=${r.chunks} terrain_ready=${r.terrainReady ?? false} keepalive_acked=${r.keepaliveAcked ?? false} cmd_reply=${r.cmdReply ?? (r.chat ? "OK" : "SKIP")} elapsed_ms=${r.elapsedMs}`;
 }
 
 if (import.meta.main) {

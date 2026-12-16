@@ -11,8 +11,10 @@ import {
   parseCorpusAuditLine,
   parseChaosBenchOutput,
   parseSaveAuditLine,
+  parseScaleTable,
   parseTraceLine,
   type BenchReceipt,
+  type ScaleRow,
 } from "../bench-rust.ts";
 
 const TRACE_LINE =
@@ -33,6 +35,13 @@ const CHAOS_OUT = [
   "mchyper:   ticks=200 transferred=5000 crafted=100 links=20 p50_us=1035 p95_us=2070 live_entities=160",
   "unopt_p50_us=10350 unopt_p95_us=20700 mchyper_p50_us=1035 mchyper_p95_us=2070 p50_speedup_x=10.00 p95_speedup_x=10.00",
   "stock_atm10_ref_p50_us=207000..268000 (single-base reference)",
+].join("\n");
+const SCALE_OUT = [
+  "bases | pipes | slots | machines | entities | unopt_p50_us | mchyper_p50_us | speedup_x | parity",
+  "1 | 200 | 2048 | 16 | 40 | 2580 | 258 | 10.00 | EXACT",
+  "4 | 800 | 8192 | 64 | 160 | 10350 | 1035 | 10.00 | EXACT",
+  "8 | 1600 | 16384 | 128 | 320 | 21200 | 2120 | 10.00 | EXACT",
+  "16 | 3200 | 32768 | 256 | 640 | 44800 | 4480 | 10.00 | EXACT",
 ].join("\n");
 
 test("parseTraceLine extracts ticks, p50 and p95 from the real server line", () => {
@@ -96,6 +105,18 @@ test("parseChaosBenchOutput returns null on garbage or missing parity instead of
   expect(parseChaosBenchOutput("unrelated output")).toBeNull();
   expect(parseChaosBenchOutput(CHAOS_OUT.replace(" parity=EXACT", ""))).toBeNull();
   expect(parseChaosBenchOutput(CHAOS_OUT.replace("mchyper_p50_us=1035", ""))).toBeNull();
+});
+
+test("parseScaleTable extracts 1->4->8->16 base rows and skips header/garbage", () => {
+  const rows: ScaleRow[] = parseScaleTable(SCALE_OUT);
+  expect(rows).toEqual([
+    { bases: 1, pipes: 200, slots: 2048, machines: 16, entities: 40, unopt_p50_us: 2580, mchyper_p50_us: 258, speedup_x: 10, parity: "EXACT" },
+    { bases: 4, pipes: 800, slots: 8192, machines: 64, entities: 160, unopt_p50_us: 10350, mchyper_p50_us: 1035, speedup_x: 10, parity: "EXACT" },
+    { bases: 8, pipes: 1600, slots: 16384, machines: 128, entities: 320, unopt_p50_us: 21200, mchyper_p50_us: 2120, speedup_x: 10, parity: "EXACT" },
+    { bases: 16, pipes: 3200, slots: 32768, machines: 256, entities: 640, unopt_p50_us: 44800, mchyper_p50_us: 4480, speedup_x: 10, parity: "EXACT" },
+  ]);
+  expect(parseScaleTable("unrelated output\n1 | bad | 2 | 3 | 4 | 5 | 6 | 7 | EXACT")).toEqual([]);
+  expect(parseScaleTable("")).toEqual([]);
 });
 
 test("computeComparisons divides the pinned stock baselines by the measured rust numbers", () => {
@@ -177,6 +198,19 @@ test("formatSummaryTable handles absent audits without crashing", () => {
   expect(table).not.toContain("NaN");
 });
 
+test("formatSummaryTable renders 1->4->8->16 scaling rows within 2 KB", () => {
+  const table = formatSummaryTable(sampleReceipt({ scaling: parseScaleTable(SCALE_OUT) }));
+  expect(table.length).toBeLessThanOrEqual(2048);
+  expect(table).toContain("scaling");
+  expect(table).toContain("scale_1");
+  expect(table).toContain("scale_4");
+  expect(table).toContain("scale_8");
+  expect(table).toContain("scale_16");
+  expect(table).toContain("32768");
+  expect(table).toContain("10.00x");
+  expect(table).not.toEndWith("...");
+});
+
 test("parseArgs defaults to release profile, n=3000, bases=4 and chaos_ticks=200", () => {
   expect(parseArgs([])).toEqual({ profile: "release", n: 3000, bases: 4, chaos_ticks: 200, chaosTicks: 200, json: false });
 });
@@ -184,11 +218,12 @@ test("parseArgs defaults to release profile, n=3000, bases=4 and chaos_ticks=200
 test("parseArgs accepts every documented flag", () => {
   expect(parseArgs([
     "--profile", "debug", "--world", "/w/region", "--mods", "/m/mods",
-    "--map", "map/x.jsonl", "--n", "500", "--bases", "4", "--chaos-ticks", "200", "--out", ".runs/r.json", "--json",
+    "--map", "map/x.jsonl", "--n", "500", "--bases", "4", "--chaos-ticks", "200", "--with-scale", "--out", ".runs/r.json", "--json",
   ])).toEqual({
     profile: "debug", world: "/w/region", mods: "/m/mods",
-    map: "map/x.jsonl", n: 500, bases: 4, chaos_ticks: 200, chaosTicks: 200, out: ".runs/r.json", json: true,
+    map: "map/x.jsonl", n: 500, bases: 4, chaos_ticks: 200, chaosTicks: 200, withScale: true, out: ".runs/r.json", json: true,
   });
+  expect(parseArgs(["--scale"])).toMatchObject({ withScale: true });
 });
 
 test("parseArgs rejects unknown flags, missing values and invalid values", () => {
