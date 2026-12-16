@@ -590,11 +590,13 @@ fn temp_world_packets(
 }
 
 fn temp_world_dir() -> PathBuf {
+    static NEXT_TEMP_WORLD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT_TEMP_WORLD_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     std::env::temp_dir().join(format!(
-        "mchyper-vanilla-session-{}-{nanos}",
+        "mchyper-vanilla-session-{}-{nanos}-{seq}",
         std::process::id()
     ))
 }
