@@ -9,6 +9,7 @@ pub mod auto_map;
 pub mod bundle;
 pub mod coexist;
 pub mod content_registry;
+pub mod dep_graph;
 pub mod events;
 pub mod f2345;
 pub mod f6_to_f12;
