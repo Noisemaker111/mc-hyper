@@ -166,6 +166,9 @@ pub struct ServerSnapshot {
     pub players: Vec<PlayerSnapshot>,
     /// Live entities in the entity table.
     pub live_entities: usize,
+    /// `BlockUpdate` deliveries successfully broadcast to connected
+    /// Play peers (one per recipient client per block change).
+    pub total_broadcasts_sent: u64,
     /// World region/chunk/overlay counts.
     pub world: WorldStats,
 }
@@ -179,6 +182,16 @@ pub(crate) struct PlayerRecord {
     on_ground: bool,
     keep_alive_acked: bool,
     last_keep_alive_id: i64,
+}
+
+/// Broadcast writer for one connected Play client: a cloned socket
+/// behind a per-connection mutex, so any connection thread can push a
+/// framed `BlockUpdate` to this client (with this client's own
+/// compression threshold) without interleaving bytes on the wire.
+#[derive(Debug)]
+pub(crate) struct BroadcastPeer {
+    writer: Arc<Mutex<TcpStream>>,
+    compression_threshold: Option<i32>,
 }
 
 /// Shared mutable server state behind `Arc<Mutex<..>>`.
@@ -200,6 +213,11 @@ pub struct ServerState {
     pub(crate) tick_engine: TickEngine,
     /// Counters recorded by the attached native mod tick hook.
     pub(crate) mod_tick_stats: Option<Arc<Mutex<Vec<ModMethodTickStat>>>>,
+    /// Live Play broadcast peers keyed by wire entity id; registered
+    /// right after the PlayLogin burst and removed on disconnect.
+    pub(crate) broadcast_peers: HashMap<i32, BroadcastPeer>,
+    /// Successful per-recipient `BlockUpdate` broadcast deliveries.
+    pub(crate) total_broadcasts_sent: u64,
 }
 
 impl ServerState {
@@ -230,6 +248,7 @@ impl ServerState {
             tick: self.tick,
             players,
             live_entities: self.entities.live_count(),
+            total_broadcasts_sent: self.total_broadcasts_sent,
             world: self.world.stats(),
         }
     }
@@ -307,6 +326,8 @@ struct Session {
     username: String,
     uuid: [u8; 16],
     entity_id: Option<EntityId>,
+    /// Wire entity id once PlayLogin has been assigned.
+    wire_entity_id: Option<i32>,
     /// Active compression threshold once SetCompression has been sent.
     compression_threshold: Option<i32>,
 }
@@ -319,9 +340,40 @@ fn despawn_session(shared: &Arc<Mutex<ServerState>>, session: &Session) {
         if let Some(entity_id) = session.entity_id {
             state.entities.despawn(entity_id);
         }
+        if let Some(wire_entity_id) = session.wire_entity_id {
+            state.broadcast_peers.remove(&wire_entity_id);
+        }
         state.players.remove(&session.username);
         state.inventories.remove(&session.username);
     }
+}
+
+/// Pushes `update` to every currently registered Play peer (originator
+/// included) using each peer's own framing, skipping dead peers
+/// without failing. Returns the number of successful deliveries,
+/// which is also added to `total_broadcasts_sent`.
+fn broadcast_block_update(shared: &Arc<Mutex<ServerState>>, update: &BlockUpdate) -> u64 {
+    let peers: Vec<(Arc<Mutex<TcpStream>>, Option<i32>)> = match shared.lock() {
+        Ok(state) => state
+            .broadcast_peers
+            .values()
+            .map(|peer| (Arc::clone(&peer.writer), peer.compression_threshold))
+            .collect(),
+        Err(_) => return 0,
+    };
+    let mut delivered: u64 = 0;
+    for (writer, threshold) in peers {
+        let sent = writer
+            .lock()
+            .is_ok_and(|mut stream| send_packet_with(&mut stream, update, threshold));
+        if sent {
+            delivered += 1;
+        }
+    }
+    if delivered > 0 && let Ok(mut state) = shared.lock() {
+        state.total_broadcasts_sent += delivered;
+    }
+    delivered
 }
 
 fn handle_connection(
@@ -345,6 +397,7 @@ fn handle_connection(
         username: String::new(),
         uuid: [0; 16],
         entity_id: None,
+        wire_entity_id: None,
         compression_threshold: None,
     };
     // Clean EOF and read timeouts close the connection; any spawned
@@ -490,6 +543,13 @@ fn handle_frame(
                 if AcknowledgeFinishConfiguration::decode(&frame.payload).is_err() {
                     return false;
                 }
+                // Dedicated broadcast writer clone for this client;
+                // registered as a peer only after the welcome burst
+                // below has been sent on this connection's own thread.
+                let Ok(writer_stream) = stream.try_clone() else {
+                    return false;
+                };
+                let broadcast_writer = Arc::new(Mutex::new(writer_stream));
                 let (entity_id, wire_id) = {
                     let Ok(mut shared_state) = shared.lock() else {
                         return false;
@@ -518,6 +578,7 @@ fn handle_frame(
                     (entity_id, wire_id)
                 };
                 session.entity_id = Some(entity_id);
+                session.wire_entity_id = Some(wire_id);
                 *state = ConnectionState::Play;
                 // Streaming burst: real decoded `.mca` chunks within
                 // the configured radius of the spawn (or first loaded)
@@ -588,7 +649,22 @@ fn handle_frame(
                         );
                     }
                 }
-                ok && send_packet_with(stream, &KeepAliveClientbound { id: KEEP_ALIVE_ID }, thr)
+                let welcome_sent = ok
+                    && send_packet_with(
+                        stream,
+                        &KeepAliveClientbound { id: KEEP_ALIVE_ID },
+                        thr,
+                    );
+                if welcome_sent && let Ok(mut shared_state) = shared.lock() {
+                    shared_state.broadcast_peers.insert(
+                        wire_id,
+                        BroadcastPeer {
+                            writer: Arc::clone(&broadcast_writer),
+                            compression_threshold: session.compression_threshold,
+                        },
+                    );
+                }
+                welcome_sent
             }
             _ => false,
         },
@@ -667,14 +743,18 @@ fn handle_play_frame(
                     .world
                     .set_block(core_pos, action.block_state_id);
             }
-            send_packet_with(
-                stream,
-                &BlockUpdate {
-                    pos: action.pos,
-                    block_state_id: action.block_state_id,
-                },
-                session.compression_threshold,
-            )
+            let update = BlockUpdate {
+                pos: action.pos,
+                block_state_id: action.block_state_id,
+            };
+            // Live broadcast to EVERY connected Play client (originator
+            // included), each with its own compression framing.
+            if broadcast_block_update(shared, &update) == 0 {
+                // No registered peer took delivery (e.g. registry not
+                // yet populated): fall back to the direct echo.
+                send_packet_with(stream, &update, session.compression_threshold);
+            }
+            true
         }
         _ => false,
     }
@@ -729,6 +809,8 @@ impl HyperServer {
             world,
             tick_engine: TickEngine::default(),
             mod_tick_stats: None,
+            broadcast_peers: HashMap::new(),
+            total_broadcasts_sent: 0,
         }));
         let config = Arc::new(config);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -820,6 +902,7 @@ impl HyperServer {
                 tick: TickId::ZERO,
                 players: Vec::new(),
                 live_entities: 0,
+                total_broadcasts_sent: 0,
                 world: WorldStats::default(),
             },
             |state| state.snapshot(),
@@ -857,6 +940,14 @@ impl HyperServer {
     /// Current tick.
     pub fn tick(&self) -> TickId {
         self.state_snapshot().tick
+    }
+
+    /// Successful per-recipient `BlockUpdate` broadcast deliveries to
+    /// connected Play peers since startup.
+    pub fn broadcast_count(&self) -> u64 {
+        self.state
+            .lock()
+            .map_or(0, |state| state.total_broadcasts_sent)
     }
 
     /// Registers a pure-Rust / AOT mod tick hook, run in registration
