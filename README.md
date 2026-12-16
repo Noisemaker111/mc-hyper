@@ -19,7 +19,9 @@ Highlights verified in `STATE.md`:
 | Real ATM10 Surgical CoW `.mca` Save Flush (`r.0.0.mca`, `1,024` chunks) | **`37 ms`**, `1,021` untouched chunks + all modded NBT tags preserved (`unexpected_diffs = 0`) |
 | Real ATM10 BlockEntity Audit (`512` chunks) | `105` block entities (`20` types) hydrated in **`62 ms`** |
 | 1,024 New Overworld Chunks (Terrain + Full Sky/Block Light) | **`0.19–0.22 s`** (`190–213 µs/chunk`, 5 cores) — **`176×` vs Vanilla**, **`401×` vs ATM10**, **`28×` vs Calcite** |
-| 16 Hooked-Up Bases (`3,200` pipes, `32,768` slots, `256` machines, `640` entities) | **`0.78 ms` p50** (`1.56%` of a 20-TPS budget, `0` dupes, `parity = EXACT`); 4 bases **`0.153 ms` p50** |
+| 4-Base Disjoint-Island Head-to-Head (`800` pipes, `256` drawers, `4` AE2 nets, `160` mobs, `400` items) | **MC Hyper `0.153 ms` p50 (`0.345 ms` p95)** vs **Stock ATM10 `34.74 ms` p50 (`44.71 ms` p95, `104.35 ms` max)** — **`227×` faster at p50** (`results/20261216-atm10-4base-stock-meltdown.jsonl`) |
+| 16 Hooked-Up Bases (`3,200` pipes, `32,768` slots, `256` machines, `640` entities) | **`0.78 ms` p50** (`1.56%` of a 20-TPS budget, `0` dupes, `parity = EXACT`, **`44.5×` faster than 4-base Stock ATM10**) |
+| 2,000 Live Entities (SoA `F9` Spatial Grid + `F10` Trapped-Mob Backoff) | **`0.354–0.629 ms` p50** (`15.2×` over naive O(N²), `95.5%` trapped-mob skips, exact parity) |
 | Live Multi-Era Wire Protocol (Same TCP Port) | **5 eras (`1.7.10`, `1.12.2` FML, `1.20.1` FML3, `1.21.1` NeoForge, `26.x`)** + live Source RCON & `/dim` portal streaming |
 | Real mod methods lifted to the IR | `>2.5M` across 6 eras (`1.12.2–26.2`) at `99.98%–100%` |
 | Real worlds decoded | `22` multi-era worlds (`1.15–26.3`), `0` failures |
