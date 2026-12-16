@@ -78,6 +78,8 @@ type MockOpts = {
   registryCount?: number;
   emitModdedPlayPackets?: boolean;
   suppressCustomPayloadReply?: boolean;
+  suppressChestReply?: boolean;
+  disconnectOnMove?: boolean;
 };
 
 async function startMock(malformedOrOpts: boolean | MockOpts = false): Promise<{ server: Server; port: number; seen: string[] }> {
@@ -86,6 +88,8 @@ async function startMock(malformedOrOpts: boolean | MockOpts = false): Promise<{
     registryCount = 3,
     emitModdedPlayPackets = false,
     suppressCustomPayloadReply = false,
+    suppressChestReply = false,
+    disconnectOnMove = false,
   } = typeof malformedOrOpts === "boolean" ? { malformed: malformedOrOpts } : malformedOrOpts;
   const seen: string[] = [];
   const server = createServer((socket: Socket) => {
@@ -185,10 +189,35 @@ async function startMock(malformedOrOpts: boolean | MockOpts = false): Promise<{
             if (p.id === 0x00) seen.push(`confirm:${decodeVarInt(p.payload, 0).value}`);
             else if (p.id === 0x08) seen.push(`batchreceived:${p.payload.readFloatBE(0)}`);
             else if (p.id === 0x18) seen.push(`keepalive:${p.payload.readBigInt64BE(0).toString(16)}`);
-            else if (p.id === 0x04) {
+            else if (p.id === 0x1b) {
+              expect(p.payload.length).toBe(33);
+              const view = new DataView(p.payload.buffer, p.payload.byteOffset, 33);
+              const x = view.getFloat64(0, false);
+              const y = view.getFloat64(8, false);
+              const z = view.getFloat64(16, false);
+              const yaw = view.getFloat32(24, false);
+              const pitch = view.getFloat32(28, false);
+              seen.push(`move:${x},${y},${z},${yaw},${pitch},${p.payload[32]}`);
+              if (disconnectOnMove) {
+                socket.write(codec.encodePacket(0x1d, systemChatPayload("bad move")));
+                socket.end();
+              }
+            } else if (p.id === 0x36) {
+              seen.push(`swing:${decodeVarInt(p.payload, 0).value}`);
+            } else if (p.id === 0x0f) {
+              expect(p.payload.length).toBe(1);
+              seen.push(`close_container:${p.payload.readUInt8(0)}`);
+            } else if (p.id === 0x04) {
               const cmd = readString(p.payload, 0).value;
               seen.push(`chat:${cmd}`);
-              socket.write(codec.encodePacket(0x6c, systemChatPayload(`command received: ${cmd}`)));
+              if (cmd === "chest") {
+                if (!suppressChestReply) {
+                  socket.write(codec.encodePacket(0x33, Buffer.concat([encodeVarInt(2), encodeVarInt(2), Buffer.from([0x0a, 0x00])])));
+                  socket.write(codec.encodePacket(0x15, Buffer.concat([Buffer.from([2]), encodeVarInt(0), Buffer.from([0, 0]), encodeVarInt(1), encodeVarInt(1)])));
+                }
+              } else {
+                socket.write(codec.encodePacket(0x6c, systemChatPayload(`command received: ${cmd}`)));
+              }
             }
             continue;
           }
@@ -343,6 +372,85 @@ test("live loopback: --loader neoforge fails when server never sends CustomPaylo
   }
 });
 
+test("live loopback: --test-move sends SetPlayerPositionAndRotationC2S(0x1B) + SwingArmC2S(0x36) and records move_ok=true", async () => {
+  const { server, port, seen } = await startMock();
+  try {
+    const r = await runProbe({ host: "127.0.0.1", port, mode: "play", timeoutMs: 5000, testMove: true });
+    expect(r.status).toBe("OK");
+    expect(r.moveOk).toBe(true);
+    expect(r.chestOk).toBeUndefined();
+    expect(seen).toContain("move:1,64,0,15,0,1");
+    expect(seen).toContain("swing:0");
+    const verdict = formatVerdict(r);
+    expect(verdict.length).toBeLessThanOrEqual(1024);
+    expect(verdict).toContain("move_ok=true");
+    expect(verdict).not.toContain("chest_ok=");
+  } finally {
+    server.close();
+  }
+});
+
+test("live loopback: --test-chest sends /chest, awaits 0x33 + 0x15, sends CloseContainerC2S(0x0F), records chest_ok=true", async () => {
+  const { server, port, seen } = await startMock();
+  try {
+    const r = await runProbe({ host: "127.0.0.1", port, mode: "play", timeoutMs: 5000, testChest: true });
+    expect(r.status).toBe("OK");
+    expect(r.chestOk).toBe(true);
+    expect(r.moveOk).toBeUndefined();
+    expect(seen).toContain("chat:chest");
+    expect(seen).toContain("close_container:2");
+    expect(seen).toContain("chat:tps");
+    const verdict = formatVerdict(r);
+    expect(verdict.length).toBeLessThanOrEqual(1024);
+    expect(verdict).toContain("chest_ok=true");
+    expect(verdict).not.toContain("move_ok=");
+  } finally {
+    server.close();
+  }
+});
+
+test("live loopback: --test-move + --test-chest + --loader neoforge ignores join burst 0x33/0x15 and closes /chest window", async () => {
+  const { server, port, seen } = await startMock({ registryCount: 11, emitModdedPlayPackets: true });
+  try {
+    const r = await runProbe({
+      host: "127.0.0.1",
+      port,
+      mode: "play",
+      loader: "neoforge",
+      timeoutMs: 5000,
+      testMove: true,
+      testChest: true,
+    });
+    expect(r.status).toBe("OK");
+    expect(r.moveOk).toBe(true);
+    expect(r.chestOk).toBe(true);
+    expect(seen).toContain("move:1,64,0,15,0,1");
+    expect(seen).toContain("swing:0");
+    expect(seen).toContain("chat:chest");
+    expect(seen).toContain("close_container:2");
+    const verdict = formatVerdict(r);
+    expect(verdict.length).toBeLessThanOrEqual(1024);
+    expect(verdict).toContain("move_ok=true chest_ok=true");
+  } finally {
+    server.close();
+  }
+});
+
+test("live loopback: --test-chest fails on timeout if server ignores /chest and --test-move fails on disconnect", async () => {
+  const chestMock = await startMock({ suppressChestReply: true });
+  try {
+    await expect(runProbe({ host: "127.0.0.1", port: chestMock.port, mode: "play", timeoutMs: 400, testChest: true })).rejects.toThrow("timeout");
+  } finally {
+    chestMock.server.close();
+  }
+  const moveMock = await startMock({ disconnectOnMove: true });
+  try {
+    await expect(runProbe({ host: "127.0.0.1", port: moveMock.port, mode: "play", timeoutMs: 2000, testMove: true })).rejects.toThrow("play disconnect: bad move");
+  } finally {
+    moveMock.server.close();
+  }
+});
+
 test("live loopback: malformed frame fails the probe", async () => {
   const { server, port } = await startMock(true);
   try {
@@ -353,9 +461,9 @@ test("live loopback: malformed frame fails the probe", async () => {
 });
 
 test("parseArgs: defaults, explicit values, invalid flags throw", () => {
-  expect(parseArgs(["--port", "25565"])).toMatchObject({ host: "127.0.0.1", port: 25565, mode: "status", timeoutMs: 5000, clients: 1, cmd: "tps", cmds: ["tps"] });
+  expect(parseArgs(["--port", "25565"])).toMatchObject({ host: "127.0.0.1", port: 25565, mode: "status", timeoutMs: 5000, clients: 1, cmd: "tps", cmds: ["tps"], testMove: false, testChest: false });
   expect(parseArgs(["--host", "example.invalid", "--port", "1", "--mode", "play", "--timeout-ms", "250"])).toMatchObject({ port: 1, mode: "play", timeoutMs: 250 });
-  expect(parseArgs(["--port", "1", "--mode", "play", "--loader", "neoforge", "--clients", "4", "--expect-registries", "11", "--expect-chunks", "1", "--cmd", "/tps", "--cmd", "plugins"])).toMatchObject({ loader: "neoforge", clients: 4, expectRegistries: 11, expectChunks: 1, cmd: "tps", cmds: ["tps", "plugins"] });
+  expect(parseArgs(["--port", "1", "--mode", "play", "--loader", "neoforge", "--clients", "4", "--expect-registries", "11", "--expect-chunks", "1", "--cmd", "/tps", "--cmd", "plugins", "--test-move", "--test-chest"])).toMatchObject({ loader: "neoforge", clients: 4, expectRegistries: 11, expectChunks: 1, cmd: "tps", cmds: ["tps", "plugins"], testMove: true, testChest: true });
   expect(parseArgs(["--port", "1", "--mode", "play", "--loader", "fabric"])).toMatchObject({ loader: "fabric" });
   expect(() => parseArgs(["--bogus"])).toThrow("unknown flag");
   expect(() => parseArgs([])).toThrow("--port is required");
@@ -380,6 +488,8 @@ test("CLI: --help exits 0, --bogus exits 2, --clients 0 exits 2", () => {
   expect(helpText).toContain("--clients");
   expect(helpText).toContain("--expect-registries");
   expect(helpText).toContain("--cmd");
+  expect(helpText).toContain("--test-move");
+  expect(helpText).toContain("--test-chest");
   const bogus = Bun.spawnSync([process.execPath, tool, "--bogus"], { stdout: "pipe", stderr: "pipe" });
   expect(bogus.exitCode).toBe(2);
   const zeroClients = Bun.spawnSync([process.execPath, tool, "--port", "25565", "--mode", "play", "--clients", "0"], { stdout: "pipe", stderr: "pipe" });

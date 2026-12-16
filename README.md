@@ -10,12 +10,34 @@ Highlights verified in `STATE.md`:
 
 | capability | measured |
 | --- | --- |
-| Dynamic item-pipe islands | 16 hooked-up bases / 3,200 pipes / 32,768 slots in 1.17 ms p50, 0 dupes |
-| Real mod methods lifted to the IR | >2.5M across 1.12.2–26.2 at 99.98–100% |
-| Real worlds decoded | 7 multi-era worlds (1.15–26.3), 0 failures |
-| Terrain generation | 1,024 chunks in 78 ms |
-| Real pack jars compiled to native code | 6 jars / 2,554 methods to a 1.38 MB native object, 0 ms warm reload |
-| Trumps precedence on a real 468-mod pack | 12/12 optimizers active, 874 performance mixins suppressed, in 0.59 s |
+| Full ATM10 8.7 AOT (468 jars, zero JVM) | `934,800–934,979` native ELF `.o` methods (`602–641 MB`), **`1.57 s` warm reload (`468/468` cache hits)** |
+| ATM10 Content Registry Cache (469 jars) | `52,467` blocks, `73,025` items, `80,328` recipes, `11,607` tags, `26` custom dimensions — cold `1.38 s`, **warm `113 ms`** |
+| ATM10 KubeJS Server Scripts (`204` scripts) | `440` ops (`209` removed, `223` custom added) applied in **`119 ms`** (zero JS engine) |
+| ATM10 Access Transformers & Wideners (`468` jars) | `3,045` merged widening rules across `1,073` classes in **`290 ms`** |
+| Real ATM10 Surgical CoW `.mca` Save Flush (`r.0.0.mca`, `1,024` chunks) | **`37 ms`**, `1,021` untouched chunks + all modded NBT tags preserved (`unexpected_diffs = 0`) |
+| Real ATM10 BlockEntity Audit (`512` chunks) | `105` block entities (`20` types) hydrated in **`62 ms`** |
+| 16 Hooked-Up Bases (`3,200` pipes, `32,768` slots, `256` machines, `640` entities) | **`1.12 ms` p50** (`2.2%` of a 20-TPS budget, `0` dupes, `parity = EXACT`) |
+| Real mod methods lifted to the IR | `>2.5M` across 6 eras (`1.12.2–26.2`) at `99.98%–100%` |
+| Real worlds decoded | `22` multi-era worlds (`1.15–26.3`), `0` failures |
+| Trumps precedence across real modpacks | `16` multi-era packs: `12/12` optimizers active, `874` ATM10 & `120` RLCraft perf Mixins suppressed |
+
+## Drop Into Any Existing Modpack
+
+Point `mchyper-server` directly at any existing modpack folder with zero JVM and non-destructive defaults:
+
+```bash
+# 1. Read-only compatibility audit (scan mods, Trumps Mixin suppression, content & scripts)
+mchyper-server --doctor <pack-dir>
+
+# 2. Boot a live 1.21.1 multiplayer session over the pack (read-only world by default)
+mchyper-server --serve --pack <pack-dir> --vanilla --multiplayer --bind 127.0.0.1:25565
+
+# 3. Enable opt-in surgical CoW .mca + playerdata save persistence
+mchyper-server --serve --pack <pack-dir> --vanilla --multiplayer --save-world --bind 127.0.0.1:25565
+
+# 4. Probe the live TCP session (NeoForge channel sync, movement/swing, /chest open+close, /tps)
+bun tools/client-probe.ts --host 127.0.0.1 --port 25565 --mode play --loader neoforge --test-move --test-chest
+```
 
 ## Reference baseline: stock chunk generation
 
@@ -51,7 +73,7 @@ Every command below is a real, checked entry point. Server commands run the `mch
 | Bench base scaling | `mchyper-server --bench-scale` | `crates/mchyper-server/src/main.rs` |
 | Multi-pack compatibility matrix | `bun tools/pack-matrix.ts` | `tools/pack-matrix.ts` |
 | Pure-Rust vs stock benchmark receipts | `bun tools/bench-rust.ts` | `tools/bench-rust.ts` |
-| Headless 1.21.1 TCP wire probe (status/play) | `bun tools/client-probe.ts --port <p>` | `tools/client-probe.ts` |
+| Headless 1.21.1 TCP wire probe (status/play/move/chest) | `bun tools/client-probe.ts --port <p> [--mode play] [--loader neoforge] [--test-move] [--test-chest]` | `tools/client-probe.ts` |
 | Full workspace verification sweep | `bun tools/native-check.ts` | `tools/native-check.ts` |
 | Fast Cargo error sifting | `bun tools/cargo-sift.ts check` | `tools/cargo-sift.ts` |
 | Workspace DAG / disjoint-scope proof | `bun tools/crate-shovel.ts` | `tools/crate-shovel.ts` |
@@ -62,4 +84,4 @@ Every command below is a real, checked entry point. Server commands run the `mch
 
 ## Status and plan
 
-`STATE.md` is the live board: Phase 13 is complete (trumps precedence, native pipe execution, real 1.21.1 desktop-join wire), and the next frontier is a live unmodified desktop-client join plus a real 4-base stock comparison. Older measured numbers and methods are in `PERF.md`, and benchmark receipts land in `results/`.
+`STATE.md` is the live board: Phase 21 is complete (`88/88` parallel worktrees — full 468-jar ATM10 AOT + `1.57 s` warm reload, live KubeJS recipe patching, `62 ms` BlockEntity audit, surgical CoW `.mca` persistence, and 1.21.1 interaction wire codecs). Next frontier: crushing 468-jar cold AOT compile time, wiring live BlockEntity CoW chests into `crates/mchyper-server/src/vanilla_session.rs`, and a built-in zero-JVM profiler. Older measured numbers and methods are in `PERF.md`, and benchmark receipts land in `results/`.

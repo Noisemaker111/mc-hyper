@@ -4,7 +4,7 @@
 // compression -> configuration -> strict desktop join burst -> chat
 // command round-trip), optionally with modded channel negotiation (--loader)
 // and concurrent multi-client sessions.
-//   bun tools/client-probe.ts --host 127.0.0.1 --port <p> [--mode status|play] [--loader vanilla|neoforge|fabric] [--timeout-ms 5000] [--clients <n>] [--expect-registries <n>] [--expect-chunks <n>] [--cmd <command>] [--help]
+//   bun tools/client-probe.ts --host 127.0.0.1 --port <p> [--mode status|play] [--loader vanilla|neoforge|fabric] [--timeout-ms 5000] [--clients <n>] [--expect-registries <n>] [--expect-chunks <n>] [--cmd <command>] [--test-move] [--test-chest] [--help]
 // Exits 0 on success, 1 on wire/connection failure, 2 on invalid flags.
 import { connect, type Socket } from "node:net";
 import { deflateSync, inflateSync } from "node:zlib";
@@ -144,6 +144,8 @@ export type ProbeOpts = {
   expectChunks?: number;
   cmd?: string;
   cmds?: string[];
+  testMove?: boolean;
+  testChest?: boolean;
 };
 export type ProbeResult = {
   status: "OK";
@@ -165,6 +167,8 @@ export type ProbeResult = {
   terrainReady?: boolean;
   keepaliveAcked?: boolean;
   cmdReply?: string;
+  moveOk?: boolean;
+  chestOk?: boolean;
 };
 
 function normalizeCmd(raw: string): string {
@@ -192,10 +196,10 @@ function validateOpts(opts: ProbeOpts): { clients: number; cmds: string[]; loade
   return { clients, cmds: resolveCmds(opts), loader };
 }
 
-export function parseArgs(argv: string[]): ProbeOpts & { help: boolean; clients: number; loader: ProbeLoader } {
+export function parseArgs(argv: string[]): ProbeOpts & { help: boolean; clients: number; loader: ProbeLoader; testMove: boolean; testChest: boolean } {
   const cmdInput: string[] = [];
-  const opts: ProbeOpts & { help: boolean; clients: number; loader: ProbeLoader } = {
-    host: "127.0.0.1", port: 0, mode: "status", loader: "vanilla", timeoutMs: 5000, clients: 1, help: false,
+  const opts: ProbeOpts & { help: boolean; clients: number; loader: ProbeLoader; testMove: boolean; testChest: boolean } = {
+    host: "127.0.0.1", port: 0, mode: "status", loader: "vanilla", timeoutMs: 5000, clients: 1, help: false, testMove: false, testChest: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -234,6 +238,10 @@ export function parseArgs(argv: string[]): ProbeOpts & { help: boolean; clients:
       if (!/^\d+$/.test(raw) || !Number.isSafeInteger(opts.expectChunks) || opts.expectChunks < 0) throw new ArgError("--expect-chunks must be a non-negative integer");
     } else if (a === "--cmd") {
       cmdInput.push(normalizeCmd(need(a)));
+    } else if (a === "--test-move") {
+      opts.testMove = true;
+    } else if (a === "--test-chest") {
+      opts.testChest = true;
     } else throw new ArgError(`unknown flag ${a}`);
   }
   if (cmdInput.length) {
@@ -247,7 +255,7 @@ export function parseArgs(argv: string[]): ProbeOpts & { help: boolean; clients:
   return opts;
 }
 
-const USAGE = "Usage: bun tools/client-probe.ts --host 127.0.0.1 --port <p> [--mode status|play] [--loader vanilla|neoforge|fabric] [--timeout-ms 5000] [--clients <n>] [--expect-registries <n>] [--expect-chunks <n>] [--cmd <command>] [--help]";
+const USAGE = "Usage: bun tools/client-probe.ts --host 127.0.0.1 --port <p> [--mode status|play] [--loader vanilla|neoforge|fabric] [--timeout-ms 5000] [--clients <n>] [--expect-registries <n>] [--expect-chunks <n>] [--cmd <command>] [--test-move] [--test-chest] [--help]";
 
 class Conn {
   private codec = new FrameCodec();
@@ -341,7 +349,12 @@ async function runOneProbe(opts: ProbeOpts, clientIndex: number, clientsTotal: n
       conn.send(1, i64(pingVal));
       const pong = await conn.next();
       if (pong.id !== 1 || pong.payload.length !== 8 || pong.payload.readBigInt64BE(0) !== pingVal) throw new ProbeError("ping/pong mismatch");
-      return { ...base, motd, max, registries: 0, chunks: 0, customPayloads: 0, channelsAcked: 0, elapsedMs: Date.now() - started, terrainReady: false, keepaliveAcked: false, cmdReply: "SKIP" };
+      return {
+        ...base, motd, max, registries: 0, chunks: 0, customPayloads: 0, channelsAcked: 0,
+        elapsedMs: Date.now() - started, terrainReady: false, keepaliveAcked: false, cmdReply: "SKIP",
+        ...(opts.testMove ? { moveOk: false } : {}),
+        ...(opts.testChest ? { chestOk: false } : {}),
+      };
     }
     // Play mode.
     conn.sendRaw(Buffer.concat([encodeVarInt(hsPacket.length), hsPacket]));
@@ -376,8 +389,42 @@ async function runOneProbe(opts: ProbeOpts, clientIndex: number, clientsTotal: n
     let chat = "";
     const cmdReplies: string[] = [];
     let awaitingCmd = false;
-    const sendNextCmd = () => {
-      if (teleportConfirmed && !awaitingCmd && cmdReplies.length < cmds.length) {
+    let spawnX = 0;
+    let spawnY = 64;
+    let spawnZ = 0;
+    let spawnYaw = 0;
+    let spawnPitch = 0;
+    let moveSent = !opts.testMove;
+    let moveOk = !opts.testMove;
+    let chestSent = !opts.testChest;
+    let chestWindowId: number | null = null;
+    let chestOk = !opts.testChest;
+    const sendMoveAndSwing = () => {
+      const posRot = Buffer.alloc(33);
+      const view = new DataView(posRot.buffer, posRot.byteOffset, 33);
+      view.setFloat64(0, spawnX + 1.0, false);
+      view.setFloat64(8, spawnY, false);
+      view.setFloat64(16, spawnZ, false);
+      view.setFloat32(24, spawnYaw + 15.0, false);
+      view.setFloat32(28, spawnPitch, false);
+      posRot[32] = 1;
+      conn.send(0x1b, posRot);
+      conn.send(0x36, encodeVarInt(0));
+      moveSent = true;
+      moveOk = true;
+    };
+    const advancePlay = () => {
+      const joinReady = playLogin && terrainReady && chunkBatchFinished && keepaliveAcked && teleportConfirmed;
+      if (opts.testMove && !moveSent) {
+        if (!joinReady) return;
+        sendMoveAndSwing();
+      }
+      if (opts.testChest && !chestSent) {
+        if (!joinReady || !moveSent) return;
+        conn.send(0x04, encodeString("chest"));
+        chestSent = true;
+      }
+      if (teleportConfirmed && moveSent && chestOk && !awaitingCmd && cmdReplies.length < cmds.length) {
         conn.send(0x04, encodeString(cmds[cmdReplies.length]));
         awaitingCmd = true;
       }
@@ -447,18 +494,38 @@ async function runOneProbe(opts: ProbeOpts, clientIndex: number, clientsTotal: n
         conn.send(0x08, perTick);
       } else if (p.id === 0x27) chunks++;
       else if (p.id === 0x77) recipesPackets++;
-      else if (p.id === 0x33) screenPackets++;
-      else if (p.id === 0x15) slotPackets++;
-      else if (p.id === 0x26) {
+      else if (p.id === 0x33) {
+        screenPackets++;
+        if (chestSent && !chestOk && chestWindowId === null) {
+          const wid = decodeVarInt(p.payload, 0);
+          const wtype = decodeVarInt(p.payload, wid.next);
+          if (wid.value < 0 || wtype.value < 0) throw new ProbeError("invalid open screen packet");
+          chestWindowId = wid.value;
+        }
+      } else if (p.id === 0x15) {
+        slotPackets++;
+        if (chestSent && !chestOk && chestWindowId !== null) {
+          if (p.payload.length < 1) throw new ProbeError("truncated container set slot packet");
+          if (p.payload.readInt8(0) === chestWindowId) {
+            conn.send(0x0f, Buffer.from([chestWindowId & 0xff]));
+            chestOk = true;
+          }
+        }
+      } else if (p.id === 0x26) {
         if (p.payload.length < 8) throw new ProbeError("truncated play keep-alive packet");
         conn.send(0x18, p.payload.subarray(0, 8));
         keepaliveAcked = true;
       } else if (p.id === 0x40) {
         if (p.payload.length < 33) throw new ProbeError("truncated player position packet");
+        const view = new DataView(p.payload.buffer, p.payload.byteOffset, 33);
+        spawnX = view.getFloat64(0, false);
+        spawnY = view.getFloat64(8, false);
+        spawnZ = view.getFloat64(16, false);
+        spawnYaw = view.getFloat32(24, false);
+        spawnPitch = view.getFloat32(28, false);
         teleportId = decodeVarInt(p.payload, 33).value;
         conn.send(0x00, encodeVarInt(teleportId));
         teleportConfirmed = true;
-        sendNextCmd();
       } else if (p.id === 0x6c) {
         if (awaitingCmd) {
           const text = extractSystemChatText(p.payload);
@@ -466,19 +533,21 @@ async function runOneProbe(opts: ProbeOpts, clientIndex: number, clientsTotal: n
           chat = text;
           cmdReplies.push(text);
           awaitingCmd = false;
-          sendNextCmd();
         }
         // Unsolicited system chat is not a command reply; ignore it.
       } else if (p.id === 0x1d) {
         throw new ProbeError(`play disconnect: ${extractSystemChatText(p.payload)}`);
       }
+      advancePlay();
       // Ignore other play packets (spawn position, held item, center chunk, ...).
-      if (playLogin && terrainReady && chunkBatchFinished && keepaliveAcked && teleportConfirmed && cmdReplies.length >= cmds.length) {
+      if (playLogin && terrainReady && chunkBatchFinished && keepaliveAcked && teleportConfirmed && moveOk && chestOk && cmdReplies.length >= cmds.length) {
         checkExpectations();
         return {
           ...base, motd: "", max: 0, registries, chunks, customPayloads, channelsAcked,
           recipesPackets, screenPackets, slotPackets, elapsedMs: Date.now() - started,
           chat, terrainReady, keepaliveAcked, cmdReply: "OK",
+          ...(opts.testMove ? { moveOk } : {}),
+          ...(opts.testChest ? { chestOk } : {}),
         };
       }
     }
@@ -520,6 +589,8 @@ export async function runProbe(opts: ProbeOpts): Promise<ProbeResult> {
     terrainReady: results.every((r) => r.terrainReady),
     keepaliveAcked: results.every((r) => r.keepaliveAcked),
     cmdReply: opts.mode === "play" ? "OK" : "SKIP",
+    ...(opts.testMove ? { moveOk: results.every((r) => r.moveOk === true) } : {}),
+    ...(opts.testChest ? { chestOk: results.every((r) => r.chestOk === true) } : {}),
   };
 }
 
@@ -529,7 +600,12 @@ export function formatVerdict(r: ProbeResult): string {
   if (r.mode === "status") {
     return `client-probe: status=${r.status} clients=${r.clients ?? 1} protocol=${r.protocol} loader=${loader} custom_payloads=${customPayloads} motd=${JSON.stringify(r.motd)} max=${r.max} registries=${r.registries} chunks=${r.chunks} elapsed_ms=${r.elapsedMs}`;
   }
-  return `client-probe: status=${r.status} clients=${r.clients ?? 1} protocol=${r.protocol} loader=${loader} custom_payloads=${customPayloads} registries=${r.registries} chunks=${r.chunks} terrain_ready=${r.terrainReady ?? false} keepalive_acked=${r.keepaliveAcked ?? false} cmd_reply=${r.cmdReply ?? (r.chat ? "OK" : "SKIP")} elapsed_ms=${r.elapsedMs}`;
+  const extras = [
+    r.moveOk !== undefined ? `move_ok=${r.moveOk}` : "",
+    r.chestOk !== undefined ? `chest_ok=${r.chestOk}` : "",
+  ].filter(Boolean).join(" ");
+  const extraPart = extras ? ` ${extras}` : "";
+  return `client-probe: status=${r.status} clients=${r.clients ?? 1} protocol=${r.protocol} loader=${loader} custom_payloads=${customPayloads} registries=${r.registries} chunks=${r.chunks} terrain_ready=${r.terrainReady ?? false} keepalive_acked=${r.keepaliveAcked ?? false} cmd_reply=${r.cmdReply ?? (r.chat ? "OK" : "SKIP")}${extraPart} elapsed_ms=${r.elapsedMs}`;
 }
 
 if (import.meta.main) {
