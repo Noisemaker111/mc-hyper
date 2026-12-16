@@ -278,7 +278,7 @@ export interface RealClientLogVerdict {
 
 const DISCONNECT_RE = /Disconnected|Connection lost|DecoderException|EncoderException|Failed to handle packet|disconnect/i;
 const EXCEPTION_RE = /Exception|Caused by:|Failed to handle packet/;
-const BENIGN_AUDIO_RE = /OpenAL|SoundSystem|audio_open_alsa|ALSA lib/i;
+const BENIGN_STARTUP_RE = /OpenAL|SoundSystem|audio_open_alsa|ALSA lib|icons\/icon_/i;
 const JOINED_RE = /joined the game|Logged in|Preparing level|Loading terrain|Saving chunks|Entered the (world|game)|Joined multiplayer|Respawning|Changing dimension|Loaded .*chunk/i;
 
 export function parseRealClientLog(lines: string[]): RealClientLogVerdict {
@@ -290,8 +290,8 @@ export function parseRealClientLog(lines: string[]): RealClientLogVerdict {
     if (!line) continue;
     if (/Connecting to /.test(line)) connecting = true;
     if (JOINED_RE.test(line)) joinedPlay = true;
-    if (EXCEPTION_RE.test(line) && !BENIGN_AUDIO_RE.test(line) && !exceptions.includes(line) && exceptions.length < 5) exceptions.push(line);
-    if (DISCONNECT_RE.test(line) && !BENIGN_AUDIO_RE.test(line)) {
+    if (EXCEPTION_RE.test(line) && !BENIGN_STARTUP_RE.test(line) && !exceptions.includes(line) && exceptions.length < 5) exceptions.push(line);
+    if (DISCONNECT_RE.test(line) && !BENIGN_STARTUP_RE.test(line)) {
       disconnected = true;
       if (disconnectReason === null) disconnectReason = line;
     }
@@ -316,11 +316,11 @@ export function clientEnv(cfg: Pick<RealClientConfig, "platform" | "headless">):
   return cfg.platform === "linux" && cfg.headless ? { LIBGL_ALWAYS_SOFTWARE: "1", ALSOFT_DRIVERS: "null" } : {};
 }
 
-export function buildClientJvmArgs(cfg: RealClientConfig, resolved: ResolvedClasspath): string[] {
+export function buildClientJvmArgs(cfg: RealClientConfig, resolved: ResolvedClasspath, gameDirOverride?: string): string[] {
   const sep = cfg.platform === "windows" ? ";" : ":";
   const nativesDir = cfg.nativesDir || join(cfg.clientDir, "natives");
   const assetsDir = cfg.assetsDir || join(cfg.clientDir, "assets");
-  const gameDir = cfg.clientDir;
+  const gameDir = gameDirOverride || cfg.clientDir;
   const java = cfg.java ?? "java";
   const args = [
     `-Djava.library.path=${nativesDir}`,

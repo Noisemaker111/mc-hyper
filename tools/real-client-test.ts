@@ -139,10 +139,16 @@ async function main(): Promise<number> {
       if (!up) { console.error(`real-client-test: FAIL spawned server did not listen on ${cfg.host}:${cfg.port}`); return 1; }
     }
 
-    const argv = buildClientJvmArgs(cfg, resolved);
+    const gameDir = join(runsDir, `real-client-gamedir-${stamp}`);
+    mkdirSync(gameDir, { recursive: true });
+    writeFileSync(
+      join(gameDir, "options.txt"),
+      "onboardAccessibility:false\nskipMultiplayerWarning:true\ntutorialStep:none\nrenderDistance:4\nsoundCategory_master:0.0\npauseOnLostFocus:false\n",
+    );
+    const argv = buildClientJvmArgs(cfg, resolved, gameDir);
     console.log(`real-client-test: launching ${cfg.host}:${cfg.port} version=${cfg.version} user=${cfg.username}`);
     clientProc = Bun.spawn(argv, {
-      cwd: cfg.clientDir, env: { ...process.env, ...clientEnv(cfg) }, stdout: "pipe", stderr: "pipe", stdin: "ignore",
+      cwd: gameDir, env: { ...process.env, ...clientEnv(cfg) }, stdout: "pipe", stderr: "pipe", stdin: "ignore",
     });
     const started = Date.now();
     const deadline = started + cfg.timeoutS * 1000;
