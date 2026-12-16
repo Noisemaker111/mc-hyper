@@ -33,7 +33,7 @@ use std::io::{self, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use mchyper_aot::cranelift_jit::register_mc_and_extended_hooks;
@@ -88,7 +88,8 @@ use mchyper_proto::vanilla_1_21_1::{
     GameEventS2C, KnownPack, PROTOCOL_1_21_1, PlayKeepAliveC2S, PlayKeepAliveS2C, PlayerActionC2S,
     RegistryDataS2C, SelectKnownPacksC2S, SelectKnownPacksS2C, SetDefaultSpawnPositionS2C,
     SetHeldItemS2C, SystemChatMessageS2C, TagEntry, UpdateTagsS2C, UseItemOnC2S,
-    VanillaPlayLoginS2C, full_vanilla_1_21_1_registries, minimal_vanilla_1_21_1_registries,
+    VanillaPlayLoginS2C, full_vanilla_1_21_1_registries, full_vanilla_1_21_1_registries_known_pack,
+    minimal_vanilla_1_21_1_registries,
 };
 use mchyper_proto::wire_1_20_1::{
     ChatCommand763C2S, FML3_HANDSHAKE_MARKER, Forge763ModEntry, KeepAlive763C2S, KeepAlive763S2C,
@@ -500,52 +501,88 @@ const WALK_EVICT_RADIUS: i32 = WALK_STREAM_RADIUS + 2;
 const FORGET_LEVEL_CHUNK_PACKET_ID: i32 = 0x21;
 /// Lowest wire section Y in the 1.21.1 `-4..=19` section order.
 const MIN_WIRE_SECTION_Y: i32 = -4;
-/// Number of wire light-mask sections (`-4..=19`).
-const WIRE_SECTION_COUNT: i32 = 24;
+/// Number of wire light-mask sections (`-5..=20`).
+const WIRE_SECTION_COUNT: i32 = 26;
 
 /// Builds a wire chunk packet whose sky/block light masks are derived
-/// directly from the baked [`compute_chunk_light`] nibble arrays: bit
-/// `section_y - (-4)` is set exactly when that section's 2,048-byte
-/// light array is non-zero (e.g. sky level `15` above the surface).
+/// directly from the baked [`compute_chunk_light`] nibble arrays, in
+/// exact Minecraft 1.21.1 light-section order (`light_sec -5..=20`,
+/// bit `light_sec - (MIN_WIRE_SECTION_Y - 1)` = `0..26`): a present
+/// section carries its 2,048-byte nibble array, an all-zero or absent
+/// section is marked empty, section `20` above the world is full
+/// skylight (`0xFF` x 2048) when skylight exists, and section `-5`
+/// below bedrock is empty.
 fn chunk_packet_from_column(column: &ChunkColumn, has_skylight: bool) -> ChunkDataPacket {
     let light = compute_chunk_light(column, has_skylight);
     let mut sky_word: i64 = 0;
-    for (idx, section) in &light.sky {
-        let bit = idx.get() - MIN_WIRE_SECTION_Y;
-        if (0..WIRE_SECTION_COUNT).contains(&bit)
-            && section.as_bytes().iter().any(|byte| *byte != 0)
+    let mut empty_sky_word: i64 = 0;
+    let mut block_word: i64 = 0;
+    let mut empty_block_word: i64 = 0;
+    let mut sky_light_arrays: Vec<Vec<u8>> = Vec::new();
+    let mut block_light_arrays: Vec<Vec<u8>> = Vec::new();
+    for light_sec in MIN_WIRE_SECTION_Y - 1..=20 {
+        let bit = light_sec - (MIN_WIRE_SECTION_Y - 1);
+        debug_assert!((0..WIRE_SECTION_COUNT).contains(&bit));
+        let mask = 1i64 << bit;
+        // Sky light.
+        if light_sec == 20 && has_skylight {
+            sky_word |= mask;
+            sky_light_arrays.push(vec![0xFFu8; 2048]);
+        } else if light_sec == -5 {
+            empty_sky_word |= mask;
+        } else if let Some(section) = light
+            .sky
+            .iter()
+            .find(|(idx, _)| idx.get() == light_sec)
+            .map(|(_, section)| section)
         {
-            sky_word |= 1 << bit;
+            if section.as_bytes().iter().any(|byte| *byte != 0) {
+                sky_word |= mask;
+                sky_light_arrays.push(section.as_bytes().to_vec());
+            } else {
+                empty_sky_word |= mask;
+            }
+        } else {
+            empty_sky_word |= mask;
+        }
+        // Block light.
+        if light_sec == -5 || light_sec == 20 {
+            empty_block_word |= mask;
+        } else if let Some(section) = light
+            .block
+            .iter()
+            .find(|(idx, _)| idx.get() == light_sec)
+            .map(|(_, section)| section)
+        {
+            if section.as_bytes().iter().any(|byte| *byte != 0) {
+                block_word |= mask;
+                block_light_arrays.push(section.as_bytes().to_vec());
+            } else {
+                empty_block_word |= mask;
+            }
+        } else {
+            empty_block_word |= mask;
         }
     }
-    let mut block_word: i64 = 0;
-    for (idx, section) in &light.block {
-        let bit = idx.get() - MIN_WIRE_SECTION_Y;
-        if (0..WIRE_SECTION_COUNT).contains(&bit)
-            && section.as_bytes().iter().any(|byte| *byte != 0)
-        {
-            block_word |= 1 << bit;
-        }
+    debug_assert_eq!(sky_light_arrays.len(), sky_word.count_ones() as usize);
+    debug_assert_eq!(block_light_arrays.len(), block_word.count_ones() as usize);
+    debug_assert_eq!(sky_word & empty_sky_word, 0);
+    debug_assert_eq!(block_word & empty_block_word, 0);
+    fn word_vec(word: i64) -> Vec<i64> {
+        if word == 0 { Vec::new() } else { vec![word] }
     }
     ChunkDataPacket {
         chunk_x: column.pos.x,
         chunk_z: column.pos.z,
-        heightmaps_nbt: encode_nbt(&NbtRoot {
-            name: String::new(),
-            value: NbtCompound::new(),
-        }),
+        heightmaps_nbt: vec![0x0A, 0x00],
         section_data: column.encode_all_sections_wire_1_21_1(lookup_default_state_id),
         block_entity_count: 0,
-        sky_light_mask: if sky_word == 0 {
-            Vec::new()
-        } else {
-            vec![sky_word]
-        },
-        block_light_mask: if block_word == 0 {
-            Vec::new()
-        } else {
-            vec![block_word]
-        },
+        sky_light_mask: word_vec(sky_word),
+        block_light_mask: word_vec(block_word),
+        empty_sky_light_mask: word_vec(empty_sky_word),
+        empty_block_light_mask: word_vec(empty_block_word),
+        sky_light_arrays,
+        block_light_arrays,
     }
 }
 
@@ -1569,6 +1606,7 @@ struct ConnState {
     status_ping_counted: bool,
     current_chunk: Option<ChunkPos>,
     sent_chunks: BTreeSet<ChunkPos>,
+    known_pack_vanilla: bool,
 }
 
 impl ConnState {
@@ -1591,6 +1629,7 @@ impl ConnState {
             status_ping_counted: false,
             current_chunk: None,
             sent_chunks: BTreeSet::new(),
+            known_pack_vanilla: false,
         }
     }
 
@@ -1867,6 +1906,9 @@ fn handle_configuration_custom_payload(
     let Ok(packet) = CustomPayloadPacket::decode(payload) else {
         return true;
     };
+    if !is_register_channel(&packet.channel) && packet.channel == "minecraft:brand" {
+        return true;
+    }
     let advertised: Vec<String> = if is_register_channel(&packet.channel) {
         decode_register_channels(&packet.data).unwrap_or_else(|_| vec![packet.channel.clone()])
     } else {
@@ -1933,11 +1975,22 @@ fn update_tags() -> UpdateTagsS2C {
             (
                 "minecraft:worldgen/biome".to_owned(),
                 vec![TagEntry {
-                    name: "plains".to_owned(),
+                    name: "minecraft:plains".to_owned(),
                     ids: vec![0],
                 }],
             ),
         ],
+    }
+}
+
+fn trace_wire_enabled() -> bool {
+    static TRACE_WIRE: OnceLock<bool> = OnceLock::new();
+    *TRACE_WIRE.get_or_init(|| std::env::var_os("MCHYPER_TRACE_WIRE").is_some())
+}
+
+fn trace_wire(message: String) {
+    if trace_wire_enabled() {
+        eprintln!("[wire] {message}");
     }
 }
 
@@ -1960,6 +2013,11 @@ fn handle_connection(
     let Ok(writer_stream) = stream.try_clone() else {
         return;
     };
+    let peer = stream.peer_addr().map_or_else(
+        |_| "unknown".to_string(),
+        |addr| addr.to_string(),
+    );
+    trace_wire(format!("connect peer={peer}"));
     let mut conn = ConnState::new(PeerWriter::new(writer_stream));
     loop {
         let frame = match conn.threshold {
@@ -1967,10 +2025,29 @@ fn handle_connection(
             None => read_frame_from(&mut stream, DEFAULT_MAX_PACKET_BYTES),
         };
         let Ok(frame) = frame else { break };
-        if !handle_frame(&state, &chunks, &settings, &frame, &mut conn) {
+        trace_wire(format!(
+            "recv phase={:?} id=0x{:02X} len={} user={}",
+            conn.phase,
+            frame.packet_id,
+            frame.payload.len(),
+            conn.username
+        ));
+        let phase_before = conn.phase;
+        let keep_open = handle_frame(&state, &chunks, &settings, &frame, &mut conn);
+        if conn.phase != phase_before {
+            trace_wire(format!(
+                "phase {:?} -> {:?} user={}",
+                phase_before, conn.phase, conn.username
+            ));
+        }
+        if !keep_open {
             break;
         }
     }
+    trace_wire(format!(
+        "disconnect phase={:?} user={}",
+        conn.phase, conn.username
+    ));
     handle_disconnect(&state, &settings, &conn);
     if stream.shutdown(Shutdown::Both).is_err() {
         // Socket fully closes on drop.
@@ -2141,8 +2218,27 @@ fn handle_frame(
             if frame.packet_id != SelectKnownPacksC2S::ID {
                 return false;
             }
-            if SelectKnownPacksC2S::decode(&frame.payload).is_err() {
+            let Ok(selected) = SelectKnownPacksC2S::decode(&frame.payload) else {
                 return false;
+            };
+            conn.known_pack_vanilla = selected.packs.iter().any(|pack| {
+                pack.namespace == "minecraft" && pack.id == "core" && pack.version == "1.21.1"
+            });
+            if settings.desktop_join && conn.known_pack_vanilla {
+                for registry in &full_vanilla_1_21_1_registries_known_pack() {
+                    if !conn.writer.send(registry) {
+                        return false;
+                    }
+                }
+                if !conn.writer.send(&UpdateTagsS2C {
+                    registries: Vec::new(),
+                }) {
+                    return false;
+                }
+                conn.phase = Phase::AwaitFinishAck;
+                return conn
+                    .writer
+                    .send(&mchyper_proto::packets::FinishConfiguration);
             }
             // Desktop path: all 11 full vanilla registries an
             // unmodified 1.21.1 client requires; legacy path: the
@@ -2166,6 +2262,12 @@ fn handle_frame(
                 .send(&mchyper_proto::packets::FinishConfiguration)
         }
         Phase::AwaitFinishAck => {
+            if frame.packet_id == ClientInfo26xC2S::ID {
+                return true;
+            }
+            if frame.packet_id == 0x04 || frame.packet_id == 0x05 {
+                return true;
+            }
             // Late modded channel advertisements (after the registry
             // burst) negotiate the same way, without disturbing the
             // finish-acknowledge transition into Play.
@@ -2362,6 +2464,11 @@ fn handle_play_join(
             && conn.writer.send(&PlayKeepAliveS2C {
                 keep_alive_id: PLAY_KEEP_ALIVE_ID,
             })
+            && (!conn.known_pack_vanilla
+                || conn.writer.send(&SystemChatMessageS2C::from_plain_text(
+                    &format!("{} joined the game", conn.username),
+                    false,
+                )))
     } else {
         conn.writer.send(&login)
             && conn.writer.send(&SetCenterChunk {
@@ -3925,6 +4032,11 @@ fn handle_play_frame(
 ) -> bool {
     match frame.packet_id {
         x if x == ConfirmTeleportationC2S::ID => {
+            trace_wire(format!(
+                "ConfirmTeleportation user={} len={}",
+                conn.username,
+                frame.payload.len()
+            ));
             if ConfirmTeleportationC2S::decode(&frame.payload).is_err() {
                 return false;
             }
@@ -3934,6 +4046,11 @@ fn handle_play_frame(
             true
         }
         x if x == ChunkBatchReceivedC2S::ID => {
+            trace_wire(format!(
+                "ChunkBatchReceived user={} len={}",
+                conn.username,
+                frame.payload.len()
+            ));
             if ChunkBatchReceivedC2S::decode(&frame.payload).is_err() {
                 return false;
             }
@@ -3943,6 +4060,11 @@ fn handle_play_frame(
             true
         }
         x if x == PlayKeepAliveC2S::ID => {
+            trace_wire(format!(
+                "KeepAlive user={} len={}",
+                conn.username,
+                frame.payload.len()
+            ));
             if PlayKeepAliveC2S::decode(&frame.payload).is_err() {
                 return false;
             }
@@ -4363,6 +4485,14 @@ fn handle_play_frame(
             }
             true
         }
+        // Benign real-client Play packets on join/idle: ClientTickEnd
+        // (0x09), ClientInformation (0x0A), CustomPayload (0x12),
+        // PlayerMove-with-vehicle (0x1D), PlayerAbilities (0x22).
+        // ConfirmTeleportation (0x00), ChunkBatchReceived (0x08),
+        // KeepAlive (0x18), PlayerMove 0x1A/0x1B/0x1C, PlayerCommand
+        // (0x25), SetCarriedItem (0x2F) and SwingArm (0x36) are
+        // handled by their typed arms above.
+        0x09 | 0x0A | 0x12 | 0x1D | 0x22 => true,
         _ => true,
     }
 }

@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 use mchyper_core::{BlockPos, ChunkPos};
 use mchyper_world::chunk::ChunkColumn;
 use mchyper_world::mca::{COMPRESSION_ZLIB, McaError, RegionChunk, RegionFile};
-use mchyper_world::nbt::{NbtCompound, NbtRoot, encode_nbt};
 use mchyper_world::terrain::{TerrainGenerator, chunk_to_nbt};
 
 use crate::layouts_1_21_1;
@@ -146,12 +145,10 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), WorldStoreError> {
     Ok(())
 }
 
-/// Minimal empty root-compound NBT used as ChunkData heightmaps.
+/// Minimal empty root-compound NBT used as ChunkData heightmaps:
+/// the exact 2-byte anonymous empty root compound (`0x0A 0x00`).
 fn minimal_root_compound_nbt() -> Vec<u8> {
-    encode_nbt(&NbtRoot {
-        name: String::new(),
-        value: NbtCompound::new(),
-    })
+    vec![0x0A, 0x00]
 }
 
 /// Real 1.21.1 default block-state id for `block_name` via binary search
@@ -499,6 +496,10 @@ impl WorldStore {
             block_entity_count: 0,
             sky_light_mask: Vec::new(),
             block_light_mask: Vec::new(),
+            empty_sky_light_mask: Vec::new(),
+            empty_block_light_mask: Vec::new(),
+            sky_light_arrays: Vec::new(),
+            block_light_arrays: Vec::new(),
         })
     }
 

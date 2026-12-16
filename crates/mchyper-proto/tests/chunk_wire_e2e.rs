@@ -47,28 +47,78 @@ fn new_packets_roundtrip_with_nonzero_inputs() {
 
     // ChunkDataPacket (Play 0x27): negative chunk coords, non-empty
     // heightmap/section bytes, block entities, non-zero light masks.
+    // Heightmaps are RAW anonymous network NBT (0x0A ... 0x00, no
+    // VarInt length prefix): here a compound holding one int tag.
     assert_eq!(ChunkDataPacket::ID, 0x27);
     let chunk = ChunkDataPacket {
         chunk_x: -17,
         chunk_z: 42,
-        heightmaps_nbt: vec![10, 0, 5, 3, 9, 9, 1, 0, 0x7F],
+        heightmaps_nbt: vec![0x0A, 0x03, 0x00, 0x01, b'x', 0x00, 0x00, 0x00, 0x05, 0x00],
         section_data: (0..512u32).map(|i| ((i * 31 + 7) % 251) as u8).collect(),
         block_entity_count: 3,
         sky_light_mask: vec![-1, 0x1234_5678_9ABC_DEF0u64.cast_signed()],
         block_light_mask: vec![0x0F0F_0F0F_0F0F_0F0Fu64.cast_signed(), 42],
+        empty_sky_light_mask: vec![0x5A5A_5A5A_5A5A_5A5Au64.cast_signed()],
+        empty_block_light_mask: vec![7],
+        sky_light_arrays: vec![vec![0x11u8; 2048], vec![0x22u8; 2048]],
+        block_light_arrays: vec![vec![0x33u8; 2048]],
     };
     assert_packet_roundtrip(chunk.clone());
     let decoded = ChunkDataPacket::decode(&chunk.encode()).expect("decode chunk");
     assert_eq!(decoded.chunk_x, -17);
     assert_eq!(decoded.chunk_z, 42);
-    assert_eq!(decoded.heightmaps_nbt.len(), 9);
+    assert_eq!(decoded.heightmaps_nbt, chunk.heightmaps_nbt);
     assert_eq!(decoded.section_data.len(), 512);
     assert_eq!(decoded.block_entity_count, 3);
     assert_eq!(decoded.sky_light_mask, chunk.sky_light_mask);
     assert_eq!(decoded.block_light_mask, chunk.block_light_mask);
+    assert_eq!(decoded.empty_sky_light_mask, chunk.empty_sky_light_mask);
+    assert_eq!(decoded.empty_block_light_mask, chunk.empty_block_light_mask);
+    assert_eq!(decoded.sky_light_arrays, chunk.sky_light_arrays);
+    assert_eq!(decoded.block_light_arrays, chunk.block_light_arrays);
+    // Raw anonymous NBT: after the 8 coordinate bytes the payload
+    // starts directly with 0x0A (no VarInt length prefix byte).
+    let encoded = chunk.encode();
+    assert_eq!(&encoded[8..8 + chunk.heightmaps_nbt.len()], chunk.heightmaps_nbt.as_slice());
+    assert_eq!(encoded[8], 0x0A);
+    // Empty heightmaps encode as exactly [0x0A, 0x00].
+    let mut empty_nbt_chunk = chunk.clone();
+    empty_nbt_chunk.heightmaps_nbt = Vec::new();
+    let encoded_empty = empty_nbt_chunk.encode();
+    assert_eq!(encoded_empty[8..10], [0x0A, 0x00]);
+    let decoded_empty = ChunkDataPacket::decode(&encoded_empty).expect("decode empty nbt");
+    assert_eq!(decoded_empty.heightmaps_nbt, vec![0x0A, 0x00]);
+    // Negative controls: truncated light array and bad NBT tag.
+    let mut truncated_light = encoded.clone();
+    truncated_light.truncate(encoded.len() - 100);
+    assert!(ChunkDataPacket::decode(&truncated_light).is_err());
+    let mut bad_nbt = encoded.clone();
+    bad_nbt[8] = 0xFF;
+    assert!(ChunkDataPacket::decode(&bad_nbt).is_err());
 
-    // SetCenterChunk (Play 0x54).
+    // LoginSuccess (Login 0x02): trailing properties=0 VarInt and
+    // strict_error_handling=false byte.
+    let login_success = LoginSuccess {
+        uuid: [7u8; 16],
+        username: "Steve".to_owned(),
+    };
+    let login_encoded = login_success.encode();
+    assert_eq!(login_encoded[login_encoded.len() - 2..], [0x00, 0x00]);
+    assert_eq!(
+        LoginSuccess::decode(&login_encoded).expect("decode login success"),
+        login_success
+    );
+    // Missing strict_error_handling byte is rejected.
+    assert!(LoginSuccess::decode(&login_encoded[..login_encoded.len() - 1]).is_err());
+
+    // SetCenterChunk (Play 0x54): VarInt coords, so (0, 0) is the
+    // 2-byte encoding [0x00, 0x00], NOT 8 bytes of i32s.
     assert_eq!(SetCenterChunk::ID, 0x54);
+    let zero_center = SetCenterChunk {
+        chunk_x: 0,
+        chunk_z: 0,
+    };
+    assert_eq!(zero_center.encode(), vec![0x00, 0x00]);
     let center = SetCenterChunk {
         chunk_x: -5,
         chunk_z: 9,

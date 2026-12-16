@@ -248,17 +248,30 @@ impl Packet for LoginSuccess {
         let mut w = WireWriter::new();
         w.write_uuid(&self.uuid);
         w.write_string(&self.username);
+        w.write_varint(0);
+        w.write_bool(false);
         w.into_bytes()
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
         let mut r = WireReader::new(bytes);
-        let packet = Self {
-            uuid: r.read_uuid()?,
-            username: r.read_string()?,
-        };
+        let uuid = r.read_uuid()?;
+        let username = r.read_string()?;
+        let properties_count = r.read_varint()?;
+        if properties_count < 0 {
+            return Err(ProtoError::InvalidData);
+        }
+        for _ in 0..properties_count {
+            let _name = r.read_string()?;
+            let _value = r.read_string()?;
+            let is_signed = r.read_bool()?;
+            if is_signed {
+                let _signature = r.read_string()?;
+            }
+        }
+        let _strict_error_handling = r.read_bool()?;
         finish(&r)?;
-        Ok(packet)
+        Ok(Self { uuid, username })
     }
 }
 
@@ -623,7 +636,8 @@ pub struct ChunkDataPacket {
     pub chunk_x: i32,
     /// Chunk column z coordinate.
     pub chunk_z: i32,
-    /// Serialized heightmaps NBT bytes (VarInt length-prefixed).
+    /// Serialized heightmaps NBT bytes (raw anonymous network NBT,
+    /// no length prefix).
     pub heightmaps_nbt: Vec<u8>,
     /// Serialized chunk-section data bytes (VarInt length-prefixed).
     pub section_data: Vec<u8>,
@@ -633,6 +647,14 @@ pub struct ChunkDataPacket {
     pub sky_light_mask: Vec<i64>,
     /// Block-light section bitmask words (VarInt count + big-endian i64s).
     pub block_light_mask: Vec<i64>,
+    /// Empty sky-light section bitmask words.
+    pub empty_sky_light_mask: Vec<i64>,
+    /// Empty block-light section bitmask words.
+    pub empty_block_light_mask: Vec<i64>,
+    /// Sky-light nibble arrays for sections set in `sky_light_mask`.
+    pub sky_light_arrays: Vec<Vec<u8>>,
+    /// Block-light nibble arrays for sections set in `block_light_mask`.
+    pub block_light_arrays: Vec<Vec<u8>>,
 }
 
 fn write_i64_vec(w: &mut WireWriter, values: &[i64]) {
@@ -654,6 +676,18 @@ fn read_i64_vec(r: &mut WireReader<'_>) -> Result<Vec<i64>, ProtoError> {
     Ok(out)
 }
 
+fn read_byte_arrays(r: &mut WireReader<'_>) -> Result<Vec<Vec<u8>>, ProtoError> {
+    let count = r.read_varint()?;
+    if count < 0 {
+        return Err(ProtoError::InvalidData);
+    }
+    let mut out = Vec::new();
+    for _ in 0..count {
+        out.push(r.read_byte_slice()?);
+    }
+    Ok(out)
+}
+
 impl Packet for ChunkDataPacket {
     const ID: i32 = 0x27;
 
@@ -661,24 +695,47 @@ impl Packet for ChunkDataPacket {
         let mut w = WireWriter::new();
         w.write_i32(self.chunk_x);
         w.write_i32(self.chunk_z);
-        w.write_byte_slice(&self.heightmaps_nbt);
+        if self.heightmaps_nbt.is_empty() {
+            w.write_raw(&[0x0A, 0x00]);
+        } else {
+            w.write_raw(&self.heightmaps_nbt);
+        }
         w.write_byte_slice(&self.section_data);
         w.write_varint(self.block_entity_count);
         write_i64_vec(&mut w, &self.sky_light_mask);
         write_i64_vec(&mut w, &self.block_light_mask);
+        write_i64_vec(&mut w, &self.empty_sky_light_mask);
+        write_i64_vec(&mut w, &self.empty_block_light_mask);
+        w.write_varint(i32::try_from(self.sky_light_arrays.len()).unwrap_or(i32::MAX));
+        for array in &self.sky_light_arrays {
+            w.write_byte_slice(array);
+        }
+        w.write_varint(i32::try_from(self.block_light_arrays.len()).unwrap_or(i32::MAX));
+        for array in &self.block_light_arrays {
+            w.write_byte_slice(array);
+        }
         w.into_bytes()
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
-        let mut r = WireReader::new(bytes);
+        let mut head = WireReader::new(bytes);
+        let chunk_x = head.read_i32()?;
+        let chunk_z = head.read_i32()?;
+        let nbt_len = crate::vanilla_1_21_1::anonymous_nbt_len(&bytes[8..])?;
+        let heightmaps_nbt = bytes[8..8 + nbt_len].to_vec();
+        let mut r = WireReader::new(&bytes[8 + nbt_len..]);
         let packet = Self {
-            chunk_x: r.read_i32()?,
-            chunk_z: r.read_i32()?,
-            heightmaps_nbt: r.read_byte_slice()?,
+            chunk_x,
+            chunk_z,
+            heightmaps_nbt,
             section_data: r.read_byte_slice()?,
             block_entity_count: r.read_varint()?,
             sky_light_mask: read_i64_vec(&mut r)?,
             block_light_mask: read_i64_vec(&mut r)?,
+            empty_sky_light_mask: read_i64_vec(&mut r)?,
+            empty_block_light_mask: read_i64_vec(&mut r)?,
+            sky_light_arrays: read_byte_arrays(&mut r)?,
+            block_light_arrays: read_byte_arrays(&mut r)?,
         };
         finish(&r)?;
         Ok(packet)
@@ -700,16 +757,16 @@ impl Packet for SetCenterChunk {
 
     fn encode(&self) -> Vec<u8> {
         let mut w = WireWriter::new();
-        w.write_i32(self.chunk_x);
-        w.write_i32(self.chunk_z);
+        w.write_varint(self.chunk_x);
+        w.write_varint(self.chunk_z);
         w.into_bytes()
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
         let mut r = WireReader::new(bytes);
         let packet = Self {
-            chunk_x: r.read_i32()?,
-            chunk_z: r.read_i32()?,
+            chunk_x: r.read_varint()?,
+            chunk_z: r.read_varint()?,
         };
         finish(&r)?;
         Ok(packet)
