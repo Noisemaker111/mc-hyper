@@ -89,6 +89,9 @@ impl From<std::io::Error> for AotObjectError {
     }
 }
 
+/// Alias for [`AotObjectError`].
+pub type ObjectAotError = AotObjectError;
+
 fn module_err<E: fmt::Display>(e: E) -> AotObjectError {
     AotObjectError::Cranelift(e.to_string())
 }
@@ -621,6 +624,17 @@ impl AotObjectCompiler {
         module_name: &str,
         funcs: &[(&str, &IrFunc, usize)],
     ) -> Result<(Vec<u8>, usize), AotObjectError> {
+        let batch = self.compile_batch_with_emitted(module_name, funcs)?;
+        Ok((batch.bytes, batch.symbols.len()))
+    }
+
+    /// Like [`Self::compile_batch_counted`], also returning `(batch_idx, symbol_name)`
+    /// for every function emitted into the object file.
+    fn compile_batch_with_emitted(
+        &self,
+        module_name: &str,
+        funcs: &[(&str, &IrFunc, usize)],
+    ) -> Result<EmittedBatch, AotObjectError> {
         let (prepared, first_err) = prepare(funcs);
         if prepared.is_empty() {
             return Err(first_err.unwrap_or_else(|| {
@@ -657,6 +671,11 @@ impl AotObjectCompiler {
     }
 }
 
+struct EmittedBatch {
+    bytes: Vec<u8>,
+    symbols: Vec<(usize, String)>,
+}
+
 /// Compiles `funcs` in one module, skipping `excluded` batch indices.
 /// On a per-function failure returns that function's batch index so the
 /// caller can exclude it and retry with a fresh module.
@@ -664,7 +683,7 @@ fn compile_prepared(
     module_name: &str,
     prepared: &[Prepared<'_>],
     excluded: &HashSet<usize>,
-) -> Result<(Vec<u8>, usize), (usize, AotObjectError)> {
+) -> Result<EmittedBatch, (usize, AotObjectError)> {
     let included: Vec<&Prepared<'_>> = prepared
         .iter()
         .filter(|p| !excluded.contains(&p.idx))
@@ -720,8 +739,10 @@ fn compile_prepared(
         hook_func_ids.insert(*hook, hook_id);
     }
 
+    let mut emitted_syms: Vec<(usize, String)> = Vec::with_capacity(included.len());
     for p in &included {
-        compile_one(&mut module, p, &hook_func_ids, pointer_ty).map_err(|e| (p.idx, e))?;
+        let sym = compile_one(&mut module, p, &hook_func_ids, pointer_ty).map_err(|e| (p.idx, e))?;
+        emitted_syms.push((p.idx, sym));
     }
 
     let bytes = module
@@ -736,7 +757,10 @@ fn compile_prepared(
             )),
         ));
     }
-    Ok((bytes, included.len()))
+    Ok(EmittedBatch {
+        bytes,
+        symbols: emitted_syms,
+    })
 }
 
 fn compile_one(
@@ -744,7 +768,7 @@ fn compile_one(
     p: &Prepared<'_>,
     hook_func_ids: &HashMap<u32, cranelift_module::FuncId>,
     pointer_ty: types::Type,
-) -> Result<(), AotObjectError> {
+) -> Result<String, AotObjectError> {
     let func = p.func;
     let param_count = p.param_count();
     let has_ctx = p.has_ctx();
@@ -834,7 +858,7 @@ fn compile_one(
         .define_function(func_id, &mut ctx)
         .map_err(module_err)?;
     module.clear_context(&mut ctx);
-    Ok(())
+    Ok(symbol)
 }
 
 struct Lowerer<'a, 'b> {
@@ -1398,7 +1422,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), AotObjectError> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.tmp{}-{}",
+        ".{}.tmp.{}-{}",
         path.file_name().map_or_else(
             || "object".to_string(),
             |s| s.to_string_lossy().into_owned()
@@ -1672,11 +1696,35 @@ fn empty_object_bytes(module_name: &str) -> Result<Vec<u8>, AotObjectError> {
     Ok(bytes)
 }
 
+struct CandidateSymbol {
+    class_name: String,
+    method_name: String,
+    shape_hash: [u8; 8],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SidecarSymbol {
+    class_name: String,
+    method_name: String,
+    symbol_name: String,
+    shape_hash: [u8; 8],
+}
+
 fn compile_one_jar(
     path: &Path,
     cache_dir: &Path,
     combined_map: &[u8; 32],
     suppressed: &BTreeSet<String>,
+) -> Result<JarAotReceipt, AotObjectError> {
+    compile_one_jar_inner(path, cache_dir, combined_map, suppressed, false)
+}
+
+fn compile_one_jar_inner(
+    path: &Path,
+    cache_dir: &Path,
+    combined_map: &[u8; 32],
+    suppressed: &BTreeSet<String>,
+    force_cold: bool,
 ) -> Result<JarAotReceipt, AotObjectError> {
     let started = Instant::now();
     let jar_name = path.file_name().map_or_else(
@@ -1689,7 +1737,8 @@ fn compile_one_jar(
     let object_path = AotDiskCache::cache_path(cache_dir, &artifact_hash, combined_map);
 
     // Warm path: validate magic from the header only, never re-lift.
-    if let Ok(metadata) = std::fs::metadata(&object_path)
+    if !force_cold
+        && let Ok(metadata) = std::fs::metadata(&object_path)
         && metadata.is_file()
         && let Some(header) = read_object_header(&object_path)
         && is_valid_object_magic(&header)
@@ -1711,6 +1760,7 @@ fn compile_one_jar(
     // before any lifting or codegen touches them.
     let mut names: Vec<String> = Vec::new();
     let mut lifted: Vec<IrFunc> = Vec::new();
+    let mut candidates: Vec<CandidateSymbol> = Vec::new();
     let mut classes_suppressed = 0usize;
     let classes = extract_jar_classes(&jar_bytes).unwrap_or_default();
     for (entry_name, class_bytes) in &classes {
@@ -1732,6 +1782,12 @@ fn compile_one_jar(
                 continue;
             }
             if let Ok(func) = lift_class_method(&parsed, &method.name) {
+                let shape_hash = func.shape.0;
+                candidates.push(CandidateSymbol {
+                    class_name: parsed.name.clone(),
+                    method_name: method.name.clone(),
+                    shape_hash,
+                });
                 names.push(format!("{}.{}", parsed.name, method.name));
                 lifted.push(func);
             }
@@ -1744,20 +1800,32 @@ fn compile_one_jar(
         .map(|(name, func)| (name.as_str(), func, 0usize))
         .collect();
     let compiler = AotObjectCompiler::new();
-    let (bytes, emitted) = match compiler.compile_batch_counted(&module_name, &funcs) {
-        Ok(pair) => pair,
+    let (bytes, emitted_syms) = match compiler.compile_batch_with_emitted(&module_name, &funcs) {
+        Ok(batch) => (batch.bytes, batch.symbols),
         Err(_compile_err) => {
             // No eligible unsuppressed method (or every candidate was
             // skipped by the batch compiler): still cache a valid
             // empty object so the pack run stays deterministic.
-            (empty_object_bytes(&module_name)?, 0)
+            (empty_object_bytes(&module_name)?, Vec::new())
         }
     };
+    let emitted = emitted_syms.len();
     if !is_valid_object_magic(&bytes) {
         return Err(AotObjectError::InvalidObject(format!(
             "compiled object for jar `{}` lacks host magic",
             path.display()
         )));
+    }
+    let mut sidecar_syms: Vec<SidecarSymbol> = Vec::with_capacity(emitted_syms.len());
+    for (idx, symbol_name) in emitted_syms {
+        if let Some(cand) = candidates.get(idx) {
+            sidecar_syms.push(SidecarSymbol {
+                class_name: cand.class_name.clone(),
+                method_name: cand.method_name.clone(),
+                symbol_name,
+                shape_hash: cand.shape_hash,
+            });
+        }
     }
     std::fs::create_dir_all(cache_dir)?;
     write_atomically(&object_path, &bytes)?;
@@ -1768,6 +1836,8 @@ fn compile_one_jar(
         &packmeta_path,
         format!("{emitted} {classes_suppressed}\n").as_bytes(),
     )?;
+    let syms_path = object_path.with_extension("syms");
+    save_jar_sidecar(&syms_path, &sidecar_syms)?;
     Ok(JarAotReceipt {
         jar_name,
         jar_path: path.to_path_buf(),
@@ -1913,4 +1983,519 @@ pub fn compile_pack_jars_parallel(
     }
     summary.elapsed_ms = millis_since(started);
     Ok(summary)
+}
+
+// ------------------------------------------------- O(1) AOT symbol manifest
+
+const MANIFEST_MAGIC: [u8; 8] = *b"MCHAOT01";
+const MANIFEST_VERSION: u32 = 1;
+const MANIFEST_HEADER_LEN: usize = 8 + 4 + 32 + 4 + 4;
+const MANIFEST_MIN_ENTRY_BYTES: usize = 5 * 4 + 8;
+
+const SIDECAR_MAGIC: [u8; 8] = *b"MCHSYM01";
+const SIDECAR_VERSION: u32 = 1;
+const SIDECAR_HEADER_LEN: usize = 8 + 4 + 4;
+const SIDECAR_MIN_ENTRY_BYTES: usize = 3 * 4 + 8;
+
+const INTEGRITY_TRAILER_LEN: usize = 32;
+
+/// One compiled native symbol indexed in [`AotSymbolManifest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AotSymbolEntry {
+    /// Jar file name that defined this method.
+    pub jar_name: String,
+    /// JVM internal class name (e.g. `synthetic/GameplayA`).
+    pub class_name: String,
+    /// JVM method name (e.g. `val`).
+    pub method_name: String,
+    /// Emitted native ELF/COFF symbol name in `object_file`.
+    pub symbol_name: String,
+    /// Structural shape hash of the lifted IR function.
+    pub shape_hash: [u8; 8],
+    /// Path to the cached native `.o` file defining `symbol_name`.
+    pub object_file: String,
+}
+
+/// O(1) `(class_name, method_name)` -> [`AotSymbolEntry`] manifest
+/// persisted inside `cache_dir` so warm reboots resolve thousands of
+/// native mod symbols without scanning `.o` symbol tables or re-lifting
+/// jars.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AotSymbolManifest {
+    entries: Vec<AotSymbolEntry>,
+    index: HashMap<(String, String), usize>,
+    jars_indexed: usize,
+    pack_hash: [u8; 32],
+}
+
+impl AotSymbolManifest {
+    /// Creates an empty manifest.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builds a manifest and its O(1) lookup index from `entries`.
+    pub fn from_entries(entries: Vec<AotSymbolEntry>) -> Self {
+        let mut distinct_jars: HashSet<&str> = HashSet::new();
+        for entry in &entries {
+            distinct_jars.insert(entry.jar_name.as_str());
+        }
+        let jars_indexed = distinct_jars.len();
+        Self::from_entries_with_meta(entries, jars_indexed, [0u8; 32])
+    }
+
+    fn from_entries_with_meta(
+        entries: Vec<AotSymbolEntry>,
+        jars_indexed: usize,
+        pack_hash: [u8; 32],
+    ) -> Self {
+        let mut index = HashMap::with_capacity(entries.len());
+        for (idx, entry) in entries.iter().enumerate() {
+            index
+                .entry((entry.class_name.clone(), entry.method_name.clone()))
+                .or_insert(idx);
+        }
+        Self {
+            entries,
+            index,
+            jars_indexed,
+            pack_hash,
+        }
+    }
+
+    /// O(1) lookup by `(class_name, method_name)`. Accepts both JVM
+    /// internal (`pkg/Class`) and dotted (`pkg.Class`) class names.
+    pub fn lookup(&self, class_name: &str, method_name: &str) -> Option<&AotSymbolEntry> {
+        let key = (class_name.to_owned(), method_name.to_owned());
+        if let Some(&idx) = self.index.get(&key) {
+            return self.entries.get(idx);
+        }
+        if class_name.contains('.') {
+            let normalized = class_name.replace('.', "/");
+            if let Some(&idx) = self.index.get(&(normalized, method_name.to_owned())) {
+                return self.entries.get(idx);
+            }
+        }
+        None
+    }
+
+    /// Number of native symbols in this manifest.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the manifest contains zero symbols.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// All indexed symbol entries in deterministic pack order.
+    pub fn entries(&self) -> &[AotSymbolEntry] {
+        &self.entries
+    }
+
+    /// Number of jars covered by this manifest.
+    pub fn jars_indexed(&self) -> usize {
+        self.jars_indexed
+    }
+
+    /// Serializes the manifest deterministically with `MCHAOT01` magic,
+    /// version, integrity trailer, and atomic temp-file rename.
+    pub fn save_to_file(&self, path: &Path) -> Result<(), AotObjectError> {
+        let bytes = self.encode_binary()?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_atomically(path, &bytes)
+    }
+
+    /// Loads and validates a manifest from disk, failing closed on any
+    /// magic, version, checksum, UTF-8, or bounds violation.
+    pub fn load_from_file(path: &Path) -> Result<Self, AotObjectError> {
+        let bytes = std::fs::read(path)?;
+        Self::decode_binary(&bytes)
+    }
+
+    fn encode_binary(&self) -> Result<Vec<u8>, AotObjectError> {
+        let entry_count = u32::try_from(self.entries.len()).map_err(|_| {
+            AotObjectError::InvalidObject("manifest entry count exceeds u32".into())
+        })?;
+        let jars_indexed = u32::try_from(self.jars_indexed).map_err(|_| {
+            AotObjectError::InvalidObject("manifest jars_indexed exceeds u32".into())
+        })?;
+        let mut buf = Vec::with_capacity(
+            MANIFEST_HEADER_LEN + self.entries.len() * 96 + INTEGRITY_TRAILER_LEN,
+        );
+        buf.extend_from_slice(&MANIFEST_MAGIC);
+        buf.extend_from_slice(&MANIFEST_VERSION.to_le_bytes());
+        buf.extend_from_slice(&self.pack_hash);
+        buf.extend_from_slice(&jars_indexed.to_le_bytes());
+        buf.extend_from_slice(&entry_count.to_le_bytes());
+        for entry in &self.entries {
+            write_str(&mut buf, &entry.jar_name)?;
+            write_str(&mut buf, &entry.class_name)?;
+            write_str(&mut buf, &entry.method_name)?;
+            write_str(&mut buf, &entry.symbol_name)?;
+            buf.extend_from_slice(&entry.shape_hash);
+            write_str(&mut buf, &entry.object_file)?;
+        }
+        append_integrity_trailer(&mut buf);
+        Ok(buf)
+    }
+
+    fn decode_binary(bytes: &[u8]) -> Result<Self, AotObjectError> {
+        let payload = verify_and_strip_trailer(
+            bytes,
+            &MANIFEST_MAGIC,
+            MANIFEST_VERSION,
+            MANIFEST_HEADER_LEN,
+            "manifest",
+        )?;
+        let mut cursor = 12usize;
+        let pack_hash: [u8; 32] = read_fixed(payload, &mut cursor, "manifest pack_hash")?;
+        let jars_indexed = read_u32(payload, &mut cursor, "manifest jars_indexed")? as usize;
+        let entry_count = read_u32(payload, &mut cursor, "manifest entry_count")? as usize;
+
+        let remaining = payload.len().saturating_sub(cursor);
+        let min_needed = entry_count.checked_mul(MANIFEST_MIN_ENTRY_BYTES);
+        if min_needed.is_none_or(|n| n > remaining) {
+            return Err(AotObjectError::InvalidObject(format!(
+                "manifest entry_count {entry_count} exceeds remaining {remaining} bytes"
+            )));
+        }
+
+        let mut entries = Vec::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            let jar_name = read_str(payload, &mut cursor, "manifest jar_name")?;
+            let class_name = read_str(payload, &mut cursor, "manifest class_name")?;
+            let method_name = read_str(payload, &mut cursor, "manifest method_name")?;
+            let symbol_name = read_str(payload, &mut cursor, "manifest symbol_name")?;
+            let shape_hash: [u8; 8] = read_fixed(payload, &mut cursor, "manifest shape_hash")?;
+            let object_file = read_str(payload, &mut cursor, "manifest object_file")?;
+            entries.push(AotSymbolEntry {
+                jar_name,
+                class_name,
+                method_name,
+                symbol_name,
+                shape_hash,
+                object_file,
+            });
+        }
+        if cursor != payload.len() {
+            return Err(AotObjectError::InvalidObject(format!(
+                "manifest has {} trailing bytes",
+                payload.len() - cursor
+            )));
+        }
+        Ok(Self::from_entries_with_meta(entries, jars_indexed, pack_hash))
+    }
+}
+
+fn write_str(buf: &mut Vec<u8>, s: &str) -> Result<(), AotObjectError> {
+    let len = u32::try_from(s.len())
+        .map_err(|_| AotObjectError::InvalidObject("string length exceeds u32".into()))?;
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+fn read_u32(bytes: &[u8], cursor: &mut usize, what: &str) -> Result<u32, AotObjectError> {
+    let raw: [u8; 4] = read_fixed(bytes, cursor, what)?;
+    Ok(u32::from_le_bytes(raw))
+}
+
+fn read_fixed<const N: usize>(
+    bytes: &[u8],
+    cursor: &mut usize,
+    what: &str,
+) -> Result<[u8; N], AotObjectError> {
+    let end = cursor
+        .checked_add(N)
+        .ok_or_else(|| AotObjectError::InvalidObject(format!("offset overflow reading {what}")))?;
+    let slice = bytes
+        .get(*cursor..end)
+        .ok_or_else(|| AotObjectError::InvalidObject(format!("truncated reading {what}")))?;
+    let mut out = [0u8; N];
+    out.copy_from_slice(slice);
+    *cursor = end;
+    Ok(out)
+}
+
+fn read_str(bytes: &[u8], cursor: &mut usize, what: &str) -> Result<String, AotObjectError> {
+    let len = read_u32(bytes, cursor, what)? as usize;
+    let end = cursor
+        .checked_add(len)
+        .ok_or_else(|| AotObjectError::InvalidObject(format!("length overflow reading {what}")))?;
+    let slice = bytes
+        .get(*cursor..end)
+        .ok_or_else(|| AotObjectError::InvalidObject(format!("truncated reading {what}")))?;
+    let text = std::str::from_utf8(slice)
+        .map_err(|_| AotObjectError::InvalidObject(format!("invalid utf-8 in {what}")))?;
+    *cursor = end;
+    Ok(text.to_owned())
+}
+
+fn append_integrity_trailer(buf: &mut Vec<u8>) {
+    let digest = content_hash(buf);
+    buf.extend_from_slice(&digest);
+}
+
+fn verify_and_strip_trailer<'a>(
+    bytes: &'a [u8],
+    magic: &[u8; 8],
+    version: u32,
+    min_header_len: usize,
+    what: &str,
+) -> Result<&'a [u8], AotObjectError> {
+    if bytes.len() < min_header_len + INTEGRITY_TRAILER_LEN {
+        return Err(AotObjectError::InvalidObject(format!(
+            "{what} truncated ({} bytes)",
+            bytes.len()
+        )));
+    }
+    let payload_end = bytes.len() - INTEGRITY_TRAILER_LEN;
+    let (payload, trailer) = bytes.split_at(payload_end);
+    if payload[..8] != *magic {
+        return Err(AotObjectError::InvalidObject(format!(
+            "{what} bad magic"
+        )));
+    }
+    let got_version = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+    if got_version != version {
+        return Err(AotObjectError::InvalidObject(format!(
+            "{what} unsupported version {got_version}"
+        )));
+    }
+    let expected = content_hash(payload);
+    if trailer != expected {
+        return Err(AotObjectError::InvalidObject(format!(
+            "{what} integrity checksum mismatch"
+        )));
+    }
+    Ok(payload)
+}
+
+fn save_jar_sidecar(path: &Path, symbols: &[SidecarSymbol]) -> Result<(), AotObjectError> {
+    let count = u32::try_from(symbols.len())
+        .map_err(|_| AotObjectError::InvalidObject("jar sidecar count exceeds u32".into()))?;
+    let mut buf =
+        Vec::with_capacity(SIDECAR_HEADER_LEN + symbols.len() * 64 + INTEGRITY_TRAILER_LEN);
+    buf.extend_from_slice(&SIDECAR_MAGIC);
+    buf.extend_from_slice(&SIDECAR_VERSION.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    for sym in symbols {
+        write_str(&mut buf, &sym.class_name)?;
+        write_str(&mut buf, &sym.method_name)?;
+        write_str(&mut buf, &sym.symbol_name)?;
+        buf.extend_from_slice(&sym.shape_hash);
+    }
+    append_integrity_trailer(&mut buf);
+    write_atomically(path, &buf)
+}
+
+fn load_jar_sidecar(path: &Path) -> Result<Vec<SidecarSymbol>, AotObjectError> {
+    let bytes = std::fs::read(path)?;
+    let payload = verify_and_strip_trailer(
+        &bytes,
+        &SIDECAR_MAGIC,
+        SIDECAR_VERSION,
+        SIDECAR_HEADER_LEN,
+        "jar symbol sidecar",
+    )?;
+    let mut cursor = 12usize;
+    let count = read_u32(payload, &mut cursor, "sidecar count")? as usize;
+    let remaining = payload.len().saturating_sub(cursor);
+    let min_needed = count.checked_mul(SIDECAR_MIN_ENTRY_BYTES);
+    if min_needed.is_none_or(|n| n > remaining) {
+        return Err(AotObjectError::InvalidObject(format!(
+            "sidecar count {count} exceeds remaining {remaining} bytes"
+        )));
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let class_name = read_str(payload, &mut cursor, "sidecar class_name")?;
+        let method_name = read_str(payload, &mut cursor, "sidecar method_name")?;
+        let symbol_name = read_str(payload, &mut cursor, "sidecar symbol_name")?;
+        let shape_hash: [u8; 8] = read_fixed(payload, &mut cursor, "sidecar shape_hash")?;
+        out.push(SidecarSymbol {
+            class_name,
+            method_name,
+            symbol_name,
+            shape_hash,
+        });
+    }
+    if cursor != payload.len() {
+        return Err(AotObjectError::InvalidObject(format!(
+            "sidecar has {} trailing bytes",
+            payload.len() - cursor
+        )));
+    }
+    Ok(out)
+}
+
+fn compute_pack_hash(combined_map: &[u8; 32], per_jar: &[JarAotReceipt]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(32 + per_jar.len() * 64);
+    buf.extend_from_slice(combined_map);
+    let count = u64::try_from(per_jar.len()).unwrap_or(u64::MAX);
+    buf.extend_from_slice(&count.to_le_bytes());
+    for receipt in per_jar {
+        let name_bytes = receipt.jar_name.as_bytes();
+        let path_str = receipt.object_path.to_string_lossy();
+        let path_bytes = path_str.as_bytes();
+        buf.extend_from_slice(
+            &u64::try_from(name_bytes.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        buf.extend_from_slice(name_bytes);
+        buf.extend_from_slice(
+            &u64::try_from(path_bytes.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        buf.extend_from_slice(path_bytes);
+    }
+    sha256(&buf)
+}
+
+/// Runs [`compile_pack_jars_parallel`] and builds or loads the O(1)
+/// [`AotSymbolManifest`] (`manifest.mchaot`) inside `req.cache_dir`.
+///
+/// Warm boots load `manifest.mchaot` directly when valid and matching
+/// the pack hash; corrupt or invalidated manifests fail closed and
+/// rebuild cleanly from the per-jar `.syms` sidecars without re-lifting
+/// warm `.o` jars. Suppressed classes (`req.suppressed_classes`) never
+/// appear in the manifest.
+pub fn compile_pack_with_manifest(
+    req: &PackAotRequest,
+) -> Result<(PackAotSummary, AotSymbolManifest), AotObjectError> {
+    let started = Instant::now();
+    let mut summary = compile_pack_jars_parallel(req)?;
+    let combined_map = combined_map_hash(&req.map_hash, &req.suppressed_classes);
+    let pack_hash = compute_pack_hash(&combined_map, &summary.per_jar);
+    let manifest_path = req.cache_dir.join("manifest.mchaot");
+
+    if summary.jars_compiled_cold == 0
+        && let Ok(loaded) = AotSymbolManifest::load_from_file(&manifest_path)
+        && loaded.pack_hash == pack_hash
+        && loaded.jars_indexed == summary.jars_processed
+    {
+        summary.elapsed_ms = millis_since(started);
+        return Ok((summary, loaded));
+    }
+
+    let mut entries = Vec::with_capacity(summary.methods_compiled);
+    for receipt in &summary.per_jar {
+        let syms_path = receipt.object_path.with_extension("syms");
+        let sidecar = match load_jar_sidecar(&syms_path) {
+            Ok(syms) if syms.len() == receipt.methods_compiled => syms,
+            _ => {
+                // Pre-sidecar or corrupt `.syms`: rebuild this single jar
+                // cleanly so the manifest stays complete and fail-closed.
+                let rebuilt = compile_one_jar_inner(
+                    &receipt.jar_path,
+                    &req.cache_dir,
+                    &combined_map,
+                    &req.suppressed_classes,
+                    true,
+                )?;
+                let rebuilt_syms_path = rebuilt.object_path.with_extension("syms");
+                load_jar_sidecar(&rebuilt_syms_path)?
+            }
+        };
+        let object_file = receipt.object_path.to_string_lossy().into_owned();
+        for sym in sidecar {
+            entries.push(AotSymbolEntry {
+                jar_name: receipt.jar_name.clone(),
+                class_name: sym.class_name,
+                method_name: sym.method_name,
+                symbol_name: sym.symbol_name,
+                shape_hash: sym.shape_hash,
+                object_file: object_file.clone(),
+            });
+        }
+    }
+
+    let manifest =
+        AotSymbolManifest::from_entries_with_meta(entries, summary.jars_processed, pack_hash);
+    manifest.save_to_file(&manifest_path)?;
+    summary.elapsed_ms = millis_since(started);
+    Ok((summary, manifest))
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_manifest_path(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!(
+            "mchyper-aot-manifest-unit-{tag}-{}-{nanos}.mchaot",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn manifest_binary_roundtrip_and_fail_closed_corruption() {
+        let path = temp_manifest_path("roundtrip");
+        let entries = vec![
+            AotSymbolEntry {
+                jar_name: "a.jar".into(),
+                class_name: "pkg/Alpha".into(),
+                method_name: "tick".into(),
+                symbol_name: "mchyper_mod_0_pkg_Alpha_tick".into(),
+                shape_hash: [1, 2, 3, 4, 5, 6, 7, 8],
+                object_file: "abcd-1234.o".into(),
+            },
+            AotSymbolEntry {
+                jar_name: "b.jar".into(),
+                class_name: "pkg/Beta".into(),
+                method_name: "calc".into(),
+                symbol_name: "mchyper_mod_0_pkg_Beta_calc".into(),
+                shape_hash: [9, 8, 7, 6, 5, 4, 3, 2],
+                object_file: "ef01-1234.o".into(),
+            },
+        ];
+        let manifest = AotSymbolManifest::from_entries(entries);
+        assert_eq!(manifest.len(), 2);
+        assert!(!manifest.is_empty());
+        assert_eq!(manifest.jars_indexed(), 2);
+        assert_eq!(
+            manifest.lookup("pkg/Alpha", "tick").map(|e| e.symbol_name.as_str()),
+            Some("mchyper_mod_0_pkg_Alpha_tick")
+        );
+        assert_eq!(
+            manifest.lookup("pkg.Beta", "calc").map(|e| e.jar_name.as_str()),
+            Some("b.jar")
+        );
+        assert!(manifest.lookup("pkg/Missing", "tick").is_none());
+
+        manifest.save_to_file(&path).expect("save manifest");
+        let loaded = AotSymbolManifest::load_from_file(&path).expect("load manifest");
+        assert_eq!(loaded, manifest);
+
+        // Truncated bytes fail closed.
+        let raw = std::fs::read(&path).expect("read raw manifest");
+        std::fs::write(&path, &raw[..16]).expect("write truncated");
+        assert!(AotSymbolManifest::load_from_file(&path).is_err());
+
+        // Flipped payload byte fails checksum cleanly.
+        let mut flipped = raw.clone();
+        flipped[MANIFEST_HEADER_LEN + 2] ^= 0xff;
+        std::fs::write(&path, &flipped).expect("write flipped");
+        assert!(AotSymbolManifest::load_from_file(&path).is_err());
+
+        // Forged huge entry_count fails bounds validation cleanly.
+        let mut forged = raw;
+        forged[48..52].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&path, &forged).expect("write forged");
+        assert!(AotSymbolManifest::load_from_file(&path).is_err());
+
+        let _cleanup = std::fs::remove_file(&path);
+    }
 }
