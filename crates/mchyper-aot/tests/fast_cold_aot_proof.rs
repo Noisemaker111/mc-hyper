@@ -754,9 +754,10 @@ fn synthetic_pathological_200_block_1200_inst_ssa_stress_test() {
     assert_eq!(emitted, 1);
     assert_eq!(guarded, 0);
     assert!(is_valid_object_magic(&bytes));
+    let stress_budget_ms: u128 = if cfg!(debug_assertions) { 500 } else { 50 };
     assert!(
-        elapsed_ms < 50,
-        "200-block/1200-inst SSA stress compile took {elapsed_ms} ms (want < 50 ms)"
+        elapsed_ms < stress_budget_ms,
+        "200-block/1200-inst SSA stress compile took {elapsed_ms} ms (want < {stress_budget_ms} ms)"
     );
 }
 
