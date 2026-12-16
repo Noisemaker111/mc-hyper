@@ -32,12 +32,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use mchyper_aot::cranelift_jit::register_mc_and_extended_hooks;
+use mchyper_aot::mod_executor::NativeModExecutor;
 use mchyper_core::telemetry::{TelemetrySnapshot, TickSample, TickTelemetry};
 use mchyper_core::{BlockPos, ChunkPos};
+use mchyper_jvmrt::capability_thunks::register_all_extended_hooks;
+use mchyper_jvmrt::mc_thunks::{McRuntime, mc_thunk_hooks};
+use mchyper_jvmrt::opt_hooks::opt_host_hooks;
 use mchyper_mmt::content_registry::{PackContentRegistry, RecipeIndex};
 use mchyper_proto::codec::{
     BlockPos as WireBlockPos, DEFAULT_MAX_PACKET_BYTES, RawFrame, encode_compressed_frame,
@@ -75,17 +80,21 @@ use mchyper_proto::vanilla_1_21_1::{
 };
 
 use mchyper_world::block_entities::{
-    BeFlushReceipt, BlockEntityError, BlockEntityItem, BlockEntityRecord, BlockEntityStore,
-    flush_block_entities_cow,
+    BlockEntityItem, BlockEntityRecord, BlockEntityStore, flush_block_entities_cow,
 };
 use mchyper_world::chunk::ChunkColumn;
 use mchyper_world::chunk_save::{
     BlockMutation, ChunkSaveError, FlushReceipt, flush_mutations_cow,
 };
+use mchyper_world::dimension::DimensionId;
+use mchyper_world::islands::{IslandId, IslandRegion, ParallelIslandWorld};
 use mchyper_world::level_dat::{LevelDat, load_spawn_chunk_window};
 use mchyper_world::nbt::{NbtCompound, NbtRoot, NbtTag, encode_nbt};
-use mchyper_world::playerdata::{PlayerDataError, PlayerSave};
-use mchyper_world::sim::{PosKey, pos_key};
+use mchyper_world::playerdata::PlayerSave;
+use mchyper_world::save_coordinator::{
+    DimensionSaveBatch, PlayerSaveEntry, WorldSaveReport, WorldSaveRequest, flush_world_atomic,
+};
+use mchyper_world::sim::{PosKey, WorldSim, pos_key};
 
 use crate::container_gui::{CHEST_SLOT_COUNT, ContainerWindow};
 use crate::layouts_1_21_1;
@@ -174,6 +183,7 @@ struct VanillaState {
     peers: HashMap<i32, PeerEntry>,
     telemetry: TickTelemetry,
     next_telemetry_tick: u64,
+    live_ticks_executed: u64,
 }
 
 impl VanillaState {
@@ -289,6 +299,12 @@ pub struct VanillaSessionConfig {
     /// Default is `false` so single-client exact packet-sequence tests
     /// remain unchanged.
     pub multiplayer_visibility: bool,
+    /// Opt-in background tick loop interval in milliseconds (e.g.
+    /// `Some(50)` for real 20 TPS, or `Some(5)` in tests). When `Some(ms)`
+    /// (clamped to `>= 1`), spawns a background ticker thread that steps a
+    /// lightweight `ParallelIslandWorld` + `NativeModExecutor` and records
+    /// live `TickSample`s into [`TickTelemetry`]. Default is `None`.
+    pub live_tick_interval_ms: Option<u64>,
 }
 
 impl Default for VanillaSessionConfig {
@@ -306,6 +322,7 @@ impl Default for VanillaSessionConfig {
             content_registry: None,
             save_world: false,
             multiplayer_visibility: false,
+            live_tick_interval_ms: None,
         }
     }
 }
@@ -335,6 +352,9 @@ pub struct VanillaSessionServer {
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<std::thread::JoinHandle<()>>,
+    ticker_thread: Option<std::thread::JoinHandle<()>>,
+    ticker_wake: Arc<(Mutex<bool>, Condvar)>,
+    live_ticks_executed: Arc<AtomicU64>,
     state: Arc<Mutex<VanillaState>>,
     chunk_packets: Vec<ChunkDataPacket>,
     world_dir: PathBuf,
@@ -683,8 +703,71 @@ impl VanillaSessionServer {
             peers: HashMap::new(),
             telemetry,
             next_telemetry_tick: 1,
+            live_ticks_executed: 0,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let ticker_wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let live_ticks_executed = Arc::new(AtomicU64::new(0));
+        let ticker_thread = config.live_tick_interval_ms.map(|raw_ms| {
+            let interval = Duration::from_millis(raw_ms.max(1));
+            let ticker_shutdown = Arc::clone(&shutdown);
+            let ticker_state = Arc::clone(&state);
+            let ticker_wake_handle = Arc::clone(&ticker_wake);
+            let ticker_counter = Arc::clone(&live_ticks_executed);
+            let spawn_chunk = ChunkPos::new(
+                config.spawn_pos.0.div_euclid(16),
+                config.spawn_pos.2.div_euclid(16),
+            );
+            std::thread::spawn(move || {
+                let mut island_world = ParallelIslandWorld::new(vec![IslandRegion::new(
+                    IslandId(0),
+                    vec![spawn_chunk],
+                    WorldSim::new(),
+                    Vec::new(),
+                )]);
+                let hooks = register_mc_and_extended_hooks(
+                    mc_thunk_hooks(),
+                    opt_host_hooks(),
+                    register_all_extended_hooks(),
+                );
+                let mut native_executor =
+                    NativeModExecutor::with_host_hooks(BTreeSet::new(), hooks);
+                let mut mc_runtime = McRuntime::new();
+
+                while !ticker_shutdown.load(Ordering::SeqCst) {
+                    let island_start = Instant::now();
+                    let _island_report = island_world.step_sequential();
+                    let world_islands_us = u64::try_from(island_start.elapsed().as_micros())
+                        .unwrap_or(u64::MAX)
+                        .max(1);
+
+                    let mod_start = Instant::now();
+                    let _mod_report = native_executor.step_tick(&mut mc_runtime);
+                    let native_mods_us = u64::try_from(mod_start.elapsed().as_micros())
+                        .unwrap_or(u64::MAX)
+                        .max(1);
+
+                    if let Ok(mut guard) = ticker_state.lock() {
+                        guard.record_internal_tick(world_islands_us, native_mods_us, 0, 0, 0);
+                        guard.record_chunk_activity(
+                            spawn_chunk,
+                            world_islands_us.saturating_add(native_mods_us),
+                        );
+                        guard.live_ticks_executed = guard.live_ticks_executed.saturating_add(1);
+                    }
+                    ticker_counter.fetch_add(1, Ordering::SeqCst);
+
+                    let (lock, cvar) = &*ticker_wake_handle;
+                    if let Ok(stopped) = lock.lock()
+                        && !*stopped
+                        && !ticker_shutdown.load(Ordering::SeqCst)
+                        && cvar.wait_timeout(stopped, interval).is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
         let thread_state = Arc::clone(&state);
         let thread_chunks = Arc::new(chunk_packets.clone());
         let recipe_index = config
@@ -737,6 +820,9 @@ impl VanillaSessionServer {
             addr,
             shutdown,
             accept_thread: Some(accept_thread),
+            ticker_thread,
+            ticker_wake,
+            live_ticks_executed,
             state,
             chunk_packets,
             world_dir,
@@ -810,18 +896,27 @@ impl VanillaSessionServer {
         if !self.config.save_world {
             return Ok(FlushReceipt::default());
         }
-        let receipt = flush_pending_mutations(&self.state, &self.region_dir, &self.flush_lock)?;
-        if let Err(err) =
-            flush_dirty_block_entities(&self.state, &self.region_dir, &self.flush_lock)
-        {
-            return Err(ChunkSaveError::Io(err.to_string()));
-        }
-        if !self.own_world
-            && let Err(err) = flush_all_playerdata(&self.state, &self.world_dir, &self.flush_lock)
-        {
-            return Err(ChunkSaveError::Io(err.to_string()));
-        }
-        Ok(receipt)
+        let report = flush_pending_world_saves(
+            &self.state,
+            &self.world_dir,
+            &self.region_dir,
+            self.own_world,
+            &self.flush_lock,
+        )
+        .map_err(ChunkSaveError::Io)?;
+        Ok(FlushReceipt {
+            region_files_written: report.region_files_written,
+            chunks_modified: report.chunks_modified,
+            chunks_preserved_untouched: 0,
+            blocks_mutated: report.blocks_mutated,
+            elapsed_ms: report.elapsed_ms,
+        })
+    }
+
+    /// Number of background live ticks executed when
+    /// `VanillaSessionConfig::live_tick_interval_ms` is enabled (`0` otherwise).
+    pub fn live_ticks_executed(&self) -> u64 {
+        self.live_ticks_executed.load(Ordering::SeqCst)
     }
 
     /// The configuration this server was started with.
@@ -1055,6 +1150,18 @@ impl VanillaSessionServer {
         }
         self.stopped = true;
         self.shutdown.store(true, Ordering::SeqCst);
+        {
+            let (lock, cvar) = &*self.ticker_wake;
+            if let Ok(mut stopped) = lock.lock() {
+                *stopped = true;
+            }
+            cvar.notify_all();
+        }
+        if let Some(thread) = self.ticker_thread.take()
+            && thread.join().is_err()
+        {
+            eprintln!("vanilla session ticker thread panicked during shutdown");
+        }
         if let Ok(wake) = TcpStream::connect(self.addr) {
             drop(wake);
         }
@@ -1063,20 +1170,17 @@ impl VanillaSessionServer {
         {
             eprintln!("vanilla session accept thread panicked during shutdown");
         }
-        if self.config.save_world && !self.own_world {
-            if let Err(err) =
-                flush_pending_mutations(&self.state, &self.region_dir, &self.flush_lock)
-            {
-                eprintln!("vanilla session CoW save on shutdown failed: {err}");
-            }
-            if let Err(err) =
-                flush_dirty_block_entities(&self.state, &self.region_dir, &self.flush_lock)
-            {
-                eprintln!("vanilla session block entity CoW save on shutdown failed: {err}");
-            }
-            if let Err(err) = flush_all_playerdata(&self.state, &self.world_dir, &self.flush_lock) {
-                eprintln!("vanilla session playerdata save on shutdown failed: {err}");
-            }
+        if self.config.save_world
+            && !self.own_world
+            && let Err(err) = flush_pending_world_saves(
+                &self.state,
+                &self.world_dir,
+                &self.region_dir,
+                self.own_world,
+                &self.flush_lock,
+            )
+        {
+            eprintln!("vanilla session coordinated save on shutdown failed: {err}");
         }
         if self.own_world && std::fs::remove_dir_all(&self.world_dir).is_err() {
             eprintln!(
@@ -1326,7 +1430,7 @@ fn save_peer_playerdata_atomic(
     world_dir: &Path,
     flush_lock: &Arc<Mutex<()>>,
     peer: &mut PeerEntry,
-) -> Result<(), PlayerDataError> {
+) -> Result<(), String> {
     let pos = peer.pos;
     let rotation = peer.rotation;
     let selected_item_slot = peer.selected_item_slot;
@@ -1337,54 +1441,18 @@ fn save_peer_playerdata_atomic(
         return Ok(());
     };
     update_player_save_fields(save, pos, rotation, selected_item_slot, health, xp_level);
-    let path = playerdata_file_path(world_dir, &uuid);
     let _guard = flush_lock
         .lock()
-        .map_err(|_| PlayerDataError::Io("playerdata flush lock poisoned".to_owned()))?;
-    save.save_atomic(&path)
-}
-
-fn flush_all_playerdata(
-    state: &Arc<Mutex<VanillaState>>,
-    world_dir: &Path,
-    flush_lock: &Arc<Mutex<()>>,
-) -> Result<usize, PlayerDataError> {
-    let mut snapshots: Vec<([u8; 16], PlayerSave)> = {
-        let guard = state
-            .lock()
-            .map_err(|_| PlayerDataError::Io("session state lock poisoned".to_owned()))?;
-        guard
-            .peers
-            .values()
-            .filter_map(|peer| {
-                peer.player_save.as_ref().map(|save| {
-                    let mut updated = save.clone();
-                    update_player_save_fields(
-                        &mut updated,
-                        peer.pos,
-                        peer.rotation,
-                        peer.selected_item_slot,
-                        peer.health,
-                        peer.xp_level,
-                    );
-                    (peer.uuid, updated)
-                })
-            })
-            .collect()
+        .map_err(|_| "playerdata flush lock poisoned".to_owned())?;
+    let req = WorldSaveRequest {
+        world_dir: world_dir.to_path_buf(),
+        dimensions: Vec::new(),
+        players: vec![PlayerSaveEntry {
+            uuid_dashed: format_uuid_dashed(&uuid),
+            save: save.clone(),
+        }],
     };
-    if snapshots.is_empty() {
-        return Ok(0);
-    }
-    let _guard = flush_lock
-        .lock()
-        .map_err(|_| PlayerDataError::Io("playerdata flush lock poisoned".to_owned()))?;
-    let mut saved = 0usize;
-    for (uuid, save) in snapshots.drain(..) {
-        let path = playerdata_file_path(world_dir, &uuid);
-        save.save_atomic(&path)?;
-        saved += 1;
-    }
-    Ok(saved)
+    flush_world_atomic(&req).map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Whether `channel` carries a NUL-delimited registration list.
@@ -2104,15 +2172,22 @@ fn command_reply(
         .to_ascii_lowercase();
     match token.as_str() {
         "tps" => {
-            let line = state.lock().map_or_else(
-                |_| TickTelemetry::new(1).format_tps_line(),
-                |guard| guard.telemetry.format_tps_line(),
+            let (line, window_ticks, live_ticks) = state.lock().map_or_else(
+                |_| (TickTelemetry::new(1).format_tps_line(), 0, 0),
+                |guard| {
+                    let snap = guard.telemetry.snapshot(1);
+                    (
+                        guard.telemetry.format_tps_line(),
+                        snap.window_ticks,
+                        guard.live_ticks_executed,
+                    )
+                },
             );
-            format!("MC Hyper /tps: {line}")
+            format!("MC Hyper /tps: {line} | ticks={window_ticks} live_ticks={live_ticks}")
         }
         "profiler" | "spark" => state.lock().map_or_else(
-            |_| format_profiler_reply(&TickTelemetry::new(1)),
-            |guard| format_profiler_reply(&guard.telemetry),
+            |_| format_profiler_reply(&TickTelemetry::new(1), 0),
+            |guard| format_profiler_reply(&guard.telemetry, guard.live_ticks_executed),
         ),
         "mc-hyper" => "[MC Hyper] /mc-hyper: pure-Rust zero-JVM Minecraft 1.21.1".to_string(),
         "plugins" => {
@@ -2173,7 +2248,7 @@ fn command_reply(
     }
 }
 
-fn format_profiler_reply(telemetry: &TickTelemetry) -> String {
+fn format_profiler_reply(telemetry: &TickTelemetry, live_ticks: u64) -> String {
     let snap = telemetry.snapshot(3);
     let top_chunks = if snap.top_hotspots.is_empty() {
         "none".to_owned()
@@ -2190,7 +2265,7 @@ fn format_profiler_reply(telemetry: &TickTelemetry) -> String {
             .join(", ")
     };
     format!(
-        "MC Hyper profiler: tps={:.2} p50={:.2}ms p95={:.2}ms subsystems(islands={}us mods={}us net={}us save={}us) top_chunks=[{}]",
+        "MC Hyper profiler: tps={:.2} p50={:.2}ms p95={:.2}ms subsystems(islands={}us mods={}us net={}us save={}us) top_chunks=[{}] ticks={} live_ticks={}",
         snap.tps,
         snap.p50_mspt,
         snap.p95_mspt,
@@ -2199,6 +2274,8 @@ fn format_profiler_reply(telemetry: &TickTelemetry) -> String {
         snap.subsystem_avg_us.network_us,
         snap.subsystem_avg_us.save_flush_us,
         top_chunks,
+        snap.window_ticks,
+        live_ticks,
     )
 }
 
@@ -2714,46 +2791,23 @@ fn handle_play_frame(
             }
             if token == "save-all" {
                 let text = if settings.save_world {
-                    match flush_pending_mutations(
+                    match flush_pending_world_saves(
                         state,
+                        &settings.world_dir,
                         &settings.region_dir,
+                        settings.own_world,
                         &settings.flush_lock,
                     ) {
-                        Ok(receipt) => {
-                            let be_result = flush_dirty_block_entities(
-                                state,
-                                &settings.region_dir,
-                                &settings.flush_lock,
-                            );
-                            let player_result = if settings.own_world {
-                                Ok(0)
-                            } else {
-                                flush_all_playerdata(
-                                    state,
-                                    &settings.world_dir,
-                                    &settings.flush_lock,
-                                )
-                            };
-                            match (be_result, player_result) {
-                                (Ok(be_receipt), Ok(players_saved)) => format!(
-                                    "[MC Hyper] /save-all: saved chunks={} blocks={} (regions={}, preserved={}, block_entities={}, players={}, elapsed_ms={})",
-                                    receipt.chunks_modified + be_receipt.chunks_modified,
-                                    receipt.blocks_mutated,
-                                    receipt.region_files_written + be_receipt.region_files_written,
-                                    receipt.chunks_preserved_untouched
-                                        + be_receipt.chunks_preserved_untouched,
-                                    be_receipt.block_entities_updated,
-                                    players_saved,
-                                    receipt.elapsed_ms + be_receipt.elapsed_ms,
-                                ),
-                                (Err(err), _) => {
-                                    format!("[MC Hyper] /save-all block_entities failed: {err}")
-                                }
-                                (_, Err(err)) => {
-                                    format!("[MC Hyper] /save-all playerdata failed: {err}")
-                                }
-                            }
-                        }
+                        Ok(report) => format!(
+                            "[MC Hyper] /save-all: saved chunks={} blocks={} (regions={}, preserved={}, block_entities={}, players={}, elapsed_ms={})",
+                            report.chunks_modified,
+                            report.blocks_mutated,
+                            report.region_files_written,
+                            0,
+                            report.block_entities_updated,
+                            report.players_saved,
+                            report.elapsed_ms,
+                        ),
                         Err(err) => format!("[MC Hyper] /save-all failed: {err}"),
                     }
                 } else {
@@ -2903,93 +2957,187 @@ fn record_block_mutation(state: &Arc<Mutex<VanillaState>>, mutation: BlockMutati
     }
 }
 
-fn flush_pending_mutations(
+fn has_coordinator_region_layout(world_dir: &Path) -> bool {
+    world_dir.join("region").is_dir()
+        || world_dir
+            .join("dimensions")
+            .join("minecraft")
+            .join("overworld")
+            .join("region")
+            .is_dir()
+}
+
+fn restore_pending_saves(
     state: &Arc<Mutex<VanillaState>>,
-    region_dir: &Path,
-    flush_lock: &Arc<Mutex<()>>,
-) -> Result<FlushReceipt, ChunkSaveError> {
-    let flush_start = Instant::now();
-    let _flush_guard = flush_lock
-        .lock()
-        .map_err(|_| ChunkSaveError::Io("world flush lock poisoned".to_owned()))?;
-    let pending = {
-        let mut guard = state
-            .lock()
-            .map_err(|_| ChunkSaveError::Io("session state lock poisoned".to_owned()))?;
-        if guard.pending_mutations.is_empty() {
-            return Ok(FlushReceipt::default());
+    pending_mutations: Vec<BlockMutation>,
+    dirty_keys: BTreeSet<PosKey>,
+) {
+    if let Ok(mut guard) = state.lock() {
+        if !pending_mutations.is_empty() {
+            let newer = std::mem::take(&mut guard.pending_mutations);
+            guard.pending_mutations = pending_mutations;
+            guard.pending_mutations.extend(newer);
         }
-        std::mem::take(&mut guard.pending_mutations)
-    };
-    match flush_mutations_cow(region_dir, &pending) {
-        Ok(receipt) => {
-            let flush_us = u64::try_from(flush_start.elapsed().as_micros())
-                .unwrap_or(u64::MAX)
-                .max(1);
-            if let Ok(mut guard) = state.lock() {
-                guard.last_flush_receipt = Some(receipt);
-                guard.total_flushed_chunks += receipt.chunks_modified;
-                guard.total_flushed_blocks += receipt.blocks_mutated;
-                guard.record_internal_tick(0, 0, 0, 0, flush_us);
-            }
-            Ok(receipt)
-        }
-        Err(err) => {
-            if let Ok(mut guard) = state.lock() {
-                let newer = std::mem::take(&mut guard.pending_mutations);
-                guard.pending_mutations = pending;
-                guard.pending_mutations.extend(newer);
-            }
-            Err(err)
-        }
+        guard.dirty_block_entities.extend(dirty_keys);
     }
 }
 
-fn flush_dirty_block_entities(
+fn record_flush_telemetry(
     state: &Arc<Mutex<VanillaState>>,
+    report: WorldSaveReport,
+    flush_us: u64,
+) {
+    if let Ok(mut guard) = state.lock() {
+        if report.blocks_mutated > 0 || report.chunks_modified > 0 {
+            guard.last_flush_receipt = Some(FlushReceipt {
+                region_files_written: report.region_files_written,
+                chunks_modified: report.chunks_modified,
+                chunks_preserved_untouched: 0,
+                blocks_mutated: report.blocks_mutated,
+                elapsed_ms: report.elapsed_ms,
+            });
+        }
+        guard.total_flushed_chunks += report.chunks_modified;
+        guard.total_flushed_blocks += report.blocks_mutated;
+        guard.total_flushed_block_entities += report.block_entities_updated;
+        guard.record_internal_tick(0, 0, 0, 0, flush_us);
+    }
+}
+
+fn flush_pending_world_saves(
+    state: &Arc<Mutex<VanillaState>>,
+    world_dir: &Path,
     region_dir: &Path,
+    own_world: bool,
     flush_lock: &Arc<Mutex<()>>,
-) -> Result<BeFlushReceipt, BlockEntityError> {
+) -> Result<WorldSaveReport, String> {
     let flush_start = Instant::now();
     let _flush_guard = flush_lock
         .lock()
-        .map_err(|_| BlockEntityError::Io("world flush lock poisoned".to_owned()))?;
-    let (dirty_keys, updates) = {
+        .map_err(|_| "world flush lock poisoned".to_owned())?;
+
+    let (pending_mutations, dirty_keys, be_updates, players) = {
         let mut guard = state
             .lock()
-            .map_err(|_| BlockEntityError::Io("session state lock poisoned".to_owned()))?;
-        if guard.dirty_block_entities.is_empty() {
-            return Ok(BeFlushReceipt::default());
-        }
-        let keys = std::mem::take(&mut guard.dirty_block_entities);
-        let mut updates = Vec::with_capacity(keys.len());
-        for key in &keys {
+            .map_err(|_| "session state lock poisoned".to_owned())?;
+        let pending_mutations = std::mem::take(&mut guard.pending_mutations);
+        let dirty_keys = std::mem::take(&mut guard.dirty_block_entities);
+        let mut be_updates = Vec::with_capacity(dirty_keys.len());
+        for key in &dirty_keys {
             if let Some(record) = guard.block_entities.records.get(key) {
-                updates.push(record.clone());
+                be_updates.push(record.clone());
             }
         }
-        (keys, updates)
+        let players = if own_world {
+            Vec::new()
+        } else {
+            guard
+                .peers
+                .values()
+                .filter_map(|peer| {
+                    peer.player_save.as_ref().map(|save| {
+                        let mut updated = save.clone();
+                        update_player_save_fields(
+                            &mut updated,
+                            peer.pos,
+                            peer.rotation,
+                            peer.selected_item_slot,
+                            peer.health,
+                            peer.xp_level,
+                        );
+                        PlayerSaveEntry {
+                            uuid_dashed: format_uuid_dashed(&peer.uuid),
+                            save: updated,
+                        }
+                    })
+                })
+                .collect()
+        };
+        (pending_mutations, dirty_keys, be_updates, players)
     };
-    if updates.is_empty() {
-        return Ok(BeFlushReceipt::default());
+
+    if pending_mutations.is_empty() && be_updates.is_empty() && players.is_empty() {
+        return Ok(WorldSaveReport::default());
     }
-    match flush_block_entities_cow(region_dir, &updates) {
-        Ok(receipt) => {
-            let flush_us = u64::try_from(flush_start.elapsed().as_micros())
-                .unwrap_or(u64::MAX)
-                .max(1);
-            if let Ok(mut guard) = state.lock() {
-                guard.total_flushed_chunks += receipt.chunks_modified;
-                guard.total_flushed_block_entities += receipt.block_entities_updated;
-                guard.record_internal_tick(0, 0, 0, 0, flush_us);
-            }
-            Ok(receipt)
+
+    if has_coordinator_region_layout(world_dir)
+        || (pending_mutations.is_empty() && be_updates.is_empty())
+    {
+        let mut dimensions = Vec::new();
+        if !pending_mutations.is_empty() || !be_updates.is_empty() {
+            dimensions.push(DimensionSaveBatch {
+                dimension: DimensionId::overworld(),
+                block_mutations: pending_mutations,
+                block_entity_updates: be_updates,
+            });
         }
-        Err(err) => {
-            if let Ok(mut guard) = state.lock() {
-                guard.dirty_block_entities.extend(dirty_keys);
+        let req = WorldSaveRequest {
+            world_dir: world_dir.to_path_buf(),
+            dimensions,
+            players,
+        };
+        return match flush_world_atomic(&req) {
+            Ok(report) => {
+                let flush_us = u64::try_from(flush_start.elapsed().as_micros())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                record_flush_telemetry(state, report, flush_us);
+                Ok(report)
             }
-            Err(err)
+            Err(err) => {
+                let restored_mutations = req
+                    .dimensions
+                    .into_iter()
+                    .next()
+                    .map_or_else(Vec::new, |batch| batch.block_mutations);
+                restore_pending_saves(state, restored_mutations, dirty_keys);
+                Err(err.to_string())
+            }
+        };
+    }
+
+    let mut report = WorldSaveReport::default();
+    if !pending_mutations.is_empty() {
+        match flush_mutations_cow(region_dir, &pending_mutations) {
+            Ok(receipt) => {
+                report.dimensions_flushed = 1;
+                report.region_files_written += receipt.region_files_written;
+                report.chunks_modified += receipt.chunks_modified;
+                report.blocks_mutated += receipt.blocks_mutated;
+            }
+            Err(err) => {
+                restore_pending_saves(state, pending_mutations, dirty_keys);
+                return Err(err.to_string());
+            }
         }
     }
+    if !be_updates.is_empty() {
+        match flush_block_entities_cow(region_dir, &be_updates) {
+            Ok(receipt) => {
+                report.dimensions_flushed = 1;
+                report.region_files_written += receipt.region_files_written;
+                report.chunks_modified += receipt.chunks_modified;
+                report.block_entities_updated += receipt.block_entities_updated;
+            }
+            Err(err) => {
+                restore_pending_saves(state, Vec::new(), dirty_keys);
+                return Err(err.to_string());
+            }
+        }
+    }
+    if !players.is_empty() {
+        let req = WorldSaveRequest {
+            world_dir: world_dir.to_path_buf(),
+            dimensions: Vec::new(),
+            players,
+        };
+        let player_report = flush_world_atomic(&req).map_err(|e| e.to_string())?;
+        report.players_saved = player_report.players_saved;
+    }
+    report.elapsed_ms = u64::try_from(flush_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let flush_us = u64::try_from(flush_start.elapsed().as_micros())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    record_flush_telemetry(state, report, flush_us);
+    Ok(report)
 }

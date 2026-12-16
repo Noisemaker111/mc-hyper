@@ -32,6 +32,7 @@ use mchyper_jvmrt::capability_thunks::register_all_extended_hooks;
 use mchyper_jvmrt::mc_thunks::{McRuntime, mc_thunk_hooks};
 use mchyper_jvmrt::opt_hooks::opt_host_hooks;
 use mchyper_mmt::access_widener::{PackAccessPlan, scan_pack_access_rules};
+use mchyper_mmt::auto_map::{AutoMapRequest, AutoMapSummary, generate_pack_auto_map};
 use mchyper_mmt::coexist::{ALL_FAMILIES, CoexistenceAction, CoexistencePlan, analyze_coexistence};
 use mchyper_mmt::content_registry::{PackContentRegistry, load_or_extract_pack_content_registry};
 use mchyper_mmt::kubejs_recipes::apply_kubejs_scripts;
@@ -1184,6 +1185,70 @@ impl Default for DropInVanillaOptions {
     }
 }
 
+/// Extended options for booting a drop-in server via [`start_dropin_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropInOptions {
+    /// Optional bind address override (defaults to `0.0.0.0:<server-port>`).
+    pub bind_override: Option<String>,
+    /// External cache directory for AOT `.o` files, `MCHREG01` content
+    /// registry caches, and external auto-map JSONL output (must lie outside
+    /// the pack folder; defaults to `.runs/aot-cache`).
+    pub aot_cache_dir: Option<PathBuf>,
+    /// Optional external `--world` `.mca` directory to stream instead of
+    /// the pack's own `<level-name>` directory.
+    pub world_override: Option<PathBuf>,
+    /// Maximum number of mod jars to AOT-compile (`0` = marker-only).
+    pub aot_compile_limit: usize,
+    /// Enable `MCHREG01` cached content-registry extraction and live
+    /// NeoForge/Fabric sync + `/recipes` lookups (`--sync-content`).
+    /// Enabled by default.
+    pub sync_content: bool,
+    /// Opt-in atomic Copy-On-Write `.mca` persistence for player block
+    /// breaks and places (`--save-world`). Default `false` (strictly
+    /// read-only).
+    pub save_world: bool,
+    /// Enable live multiplayer visibility, survival status, and chat broadcast.
+    pub multiplayer_visibility: bool,
+    /// Maximum number of pack jars to scan for external F1–F12 Server Map
+    /// auto-generation (`0` = disabled, default).
+    pub auto_map_limit: usize,
+    /// Opt-in background live tick interval in milliseconds (`None` = disabled).
+    pub live_tick_interval_ms: Option<u64>,
+}
+
+impl Default for DropInOptions {
+    fn default() -> Self {
+        Self {
+            bind_override: None,
+            aot_cache_dir: None,
+            world_override: None,
+            aot_compile_limit: DEFAULT_AOT_COMPILE_LIMIT,
+            sync_content: true,
+            save_world: false,
+            multiplayer_visibility: false,
+            auto_map_limit: 0,
+            live_tick_interval_ms: None,
+        }
+    }
+}
+
+impl From<DropInVanillaOptions> for DropInOptions {
+    fn from(opts: DropInVanillaOptions) -> Self {
+        Self {
+            bind_override: opts.bind_override,
+            aot_cache_dir: opts.aot_cache_dir,
+            world_override: opts.world_override,
+            aot_compile_limit: opts.aot_compile_limit,
+            sync_content: opts.sync_content,
+            save_world: opts.save_world,
+            ..Self::default()
+        }
+    }
+}
+
+/// Alias for [`DropInVanillaSession`] on the unified drop-in path.
+pub type DropInServer = DropInVanillaSession;
+
 /// A live exact-Vanilla 1.21.1 session booted drop-in on an existing
 /// pack folder: read-only against the pack, configured from its
 /// `server.properties`, with the structural coexistence plan, extracted
@@ -1219,6 +1284,8 @@ pub struct DropInVanillaSession {
     pub multiplayer_visibility: bool,
     native_executor: NativeModExecutor,
     mc_runtime: McRuntime,
+    auto_map_summary: Option<AutoMapSummary>,
+    auto_map_jsonl_path: Option<PathBuf>,
 }
 
 impl DropInVanillaSession {
@@ -1377,6 +1444,18 @@ impl DropInVanillaSession {
         &self.mc_runtime
     }
 
+    /// Summary of external F1–F12 Server Map auto-generation when
+    /// `DropInOptions::auto_map_limit > 0`, or `None` when disabled.
+    pub fn auto_map_summary(&self) -> Option<&AutoMapSummary> {
+        self.auto_map_summary.as_ref()
+    }
+
+    /// External JSONL file path produced by F1–F12 auto-map generation
+    /// inside `aot_cache_dir`, or `None` when disabled.
+    pub fn auto_map_jsonl_path(&self) -> Option<&Path> {
+        self.auto_map_jsonl_path.as_deref()
+    }
+
     /// Mutable access to [`Self::mc_runtime`].
     pub fn mc_runtime_mut(&mut self) -> &mut McRuntime {
         &mut self.mc_runtime
@@ -1493,7 +1572,9 @@ pub fn start_dropin_vanilla_with_options(
     dir: &Path,
     options: DropInVanillaOptions,
 ) -> Result<DropInVanillaSession, String> {
-    start_dropin_vanilla_inner(dir, options, false)
+    let mut opts = DropInOptions::from(options);
+    opts.multiplayer_visibility = false;
+    start_dropin_core(dir, opts)
 }
 
 /// [`start_dropin_vanilla_with_options`] with live multiplayer visibility,
@@ -1502,20 +1583,48 @@ pub fn start_dropin_vanilla_multiplayer(
     dir: &Path,
     options: DropInVanillaOptions,
 ) -> Result<DropInVanillaSession, String> {
-    start_dropin_vanilla_inner(dir, options, true)
+    let mut opts = DropInOptions::from(options);
+    opts.multiplayer_visibility = true;
+    start_dropin_core(dir, opts)
 }
 
-fn start_dropin_vanilla_inner(
+/// Full drop-in boot configured by [`DropInOptions`], supporting external
+/// Server Map auto-generation (`auto_map_limit`) and background ticking
+/// (`live_tick_interval_ms`).
+pub fn start_dropin_with_options(
     dir: &Path,
-    options: DropInVanillaOptions,
-    multiplayer_visibility: bool,
+    options: DropInOptions,
+) -> Result<DropInServer, String> {
+    start_dropin_core(dir, options)
+}
+
+fn start_dropin_core(
+    dir: &Path,
+    options: DropInOptions,
 ) -> Result<DropInVanillaSession, String> {
+    let multiplayer_visibility = options.multiplayer_visibility;
     let cache_dir = options
         .aot_cache_dir
         .unwrap_or_else(|| PathBuf::from(".runs/aot-cache"));
     let report = inspect_pack_dir(dir, None)?;
     let properties = report.properties.clone();
     let marker = record_aot_cache_readiness(dir, &report, &cache_dir)?;
+    let (auto_map_summary, auto_map_jsonl_path) = if options.auto_map_limit > 0 {
+        let out_jsonl = cache_dir.join(format!(
+            "auto-map-{}.jsonl",
+            fnv1a_hex(&dir.to_string_lossy())
+        ));
+        let (_rows, summary) = generate_pack_auto_map(&AutoMapRequest {
+            pack_dir: dir.to_path_buf(),
+            out_jsonl: Some(out_jsonl.clone()),
+            max_jars: options.auto_map_limit,
+            respect_trumps_suppressions: true,
+        })
+        .map_err(|error| format!("auto-map generation failed: {error}"))?;
+        (Some(summary), Some(out_jsonl))
+    } else {
+        (None, None)
+    };
     // Live native AOT: lift + compile up to `aot_compile_limit` real
     // mod jars from mods/ into ELF/COFF .o files + `manifest.mchaot`
     // in the external cache (suppressed perf-mixin classes skipped). A
@@ -1604,6 +1713,7 @@ fn start_dropin_vanilla_inner(
         content_registry: sync_registry,
         save_world: options.save_world,
         multiplayer_visibility,
+        live_tick_interval_ms: options.live_tick_interval_ms,
     };
     let server =
         VanillaSessionServer::start_with_config(config).map_err(|error| error.to_string())?;
@@ -1629,5 +1739,7 @@ fn start_dropin_vanilla_inner(
         multiplayer_visibility,
         native_executor,
         mc_runtime,
+        auto_map_summary,
+        auto_map_jsonl_path,
     })
 }
