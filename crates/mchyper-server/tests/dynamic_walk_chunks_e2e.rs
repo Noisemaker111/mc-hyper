@@ -259,15 +259,26 @@ fn walking_across_chunk_boundaries_streams_new_lit_chunks_over_tcp() {
     let top_5_0 = &light_5_0.sky[&SectionIdx::new(19)];
     assert_eq!(top_5_0.as_bytes().len(), 2048);
     assert_eq!(light_5_0.get_sky(8, 319, 8), 15);
-    let mut expected_word: i64 = 0;
+    // 1.21.1 light mask covers 26 sections (-5..=20): bit = section_y + 5,
+    // with bit 25 (section 20, above world) lit to full sky light 15.
+    let mut expected_word: i64 = 1 << 25;
     for (idx, section) in &light_5_0.sky {
-        let bit = idx.get() + 4;
-        if (0..24).contains(&bit) && section.as_bytes().iter().any(|byte| *byte != 0) {
+        let bit = idx.get() + 5;
+        if (1..=24).contains(&bit) && section.as_bytes().iter().any(|byte| *byte != 0) {
             expected_word |= 1 << bit;
         }
     }
     assert_ne!(expected_word, 0);
     assert_eq!(sky_mask_word(packet_5_0), expected_word, "wire mask = baked light");
+    assert_eq!(
+        packet_5_0.sky_light_arrays.len(),
+        expected_word.count_ones() as usize,
+        "one 2,048-byte sky array per set light-mask bit"
+    );
+    assert!(
+        packet_5_0.sky_light_arrays.iter().all(|arr| arr.len() == 2048),
+        "every sky-light array must be exactly 2,048 nibble bytes"
+    );
 
     // Walk 48 blocks south into chunk (3, 3); the x=-2 column was
     // evicted after the east walk, so forget packets precede this batch.

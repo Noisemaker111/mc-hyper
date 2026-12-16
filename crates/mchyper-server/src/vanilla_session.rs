@@ -1607,6 +1607,7 @@ struct ConnState {
     current_chunk: Option<ChunkPos>,
     sent_chunks: BTreeSet<ChunkPos>,
     known_pack_vanilla: bool,
+    saw_real_client_config: bool,
 }
 
 impl ConnState {
@@ -1630,6 +1631,7 @@ impl ConnState {
             current_chunk: None,
             sent_chunks: BTreeSet::new(),
             known_pack_vanilla: false,
+            saw_real_client_config: false,
         }
     }
 
@@ -1907,6 +1909,7 @@ fn handle_configuration_custom_payload(
         return true;
     };
     if !is_register_channel(&packet.channel) && packet.channel == "minecraft:brand" {
+        conn.saw_real_client_config = true;
         return true;
     }
     let advertised: Vec<String> = if is_register_channel(&packet.channel) {
@@ -2204,6 +2207,7 @@ fn handle_frame(
         Phase::Login => handle_login_frame(settings, frame, conn),
         Phase::AwaitKnownPacks => {
             if frame.packet_id == ClientInfo26xC2S::ID {
+                conn.saw_real_client_config = true;
                 if conn.client_protocol >= PROTOCOL_26_X_MIN {
                     return ClientInfo26xC2S::decode(&frame.payload).is_ok();
                 }
@@ -2224,7 +2228,7 @@ fn handle_frame(
             conn.known_pack_vanilla = selected.packs.iter().any(|pack| {
                 pack.namespace == "minecraft" && pack.id == "core" && pack.version == "1.21.1"
             });
-            if settings.desktop_join && conn.known_pack_vanilla {
+            if settings.desktop_join && conn.known_pack_vanilla && conn.saw_real_client_config {
                 for registry in &full_vanilla_1_21_1_registries_known_pack() {
                     if !conn.writer.send(registry) {
                         return false;
@@ -2464,7 +2468,7 @@ fn handle_play_join(
             && conn.writer.send(&PlayKeepAliveS2C {
                 keep_alive_id: PLAY_KEEP_ALIVE_ID,
             })
-            && (!conn.known_pack_vanilla
+            && (!(conn.known_pack_vanilla && conn.saw_real_client_config)
                 || conn.writer.send(&SystemChatMessageS2C::from_plain_text(
                     &format!("{} joined the game", conn.username),
                     false,
