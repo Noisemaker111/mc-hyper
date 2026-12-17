@@ -45,7 +45,7 @@ use mchyper_jvmrt::mc_thunks::{McRuntime, mc_thunk_hooks};
 use mchyper_jvmrt::opt_hooks::opt_host_hooks;
 use mchyper_mmt::content_registry::{PackContentRegistry, RecipeIndex};
 use mchyper_proto::codec::{
-    BlockPos as WireBlockPos, DEFAULT_MAX_PACKET_BYTES, RawFrame, encode_compressed_frame,
+    BlockPos as WireBlockPos, DEFAULT_MAX_PACKET_BYTES, RawFrame, WireReader, encode_compressed_frame,
     encode_frame, read_compressed_frame_from, read_frame_from,
 };
 use mchyper_proto::era_anchors::{
@@ -78,6 +78,12 @@ use mchyper_proto::packets::{
     AcknowledgeFinishConfiguration, BlockUpdate, ChunkDataPacket, Handshake, LoginAcknowledged,
     LoginStart, LoginSuccess, Packet, PingRequest, PongResponse, SetCenterChunk, SetCompression,
     StatusRequest, StatusResponse, SynchronizePlayerPosition,
+};
+use mchyper_proto::neoforge_1_21_1::{
+    CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED, CHANNEL_NEOFORGE_KNOWN_DATA_MAPS,
+    CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY, CHANNEL_NEOFORGE_NETWORK, CommonRegisterPayload,
+    CommonVersionPayload, FrozenRegistrySyncCompletedPayload, KnownRegistryDataMapsPayload,
+    KnownRegistryDataMapsReplyPayload, ModdedNetworkQueryPayload, neoforge_1_21_1_negotiated_burst,
 };
 use mchyper_proto::plugin_channel::{
     CustomPayloadPacket, decode_register_channels, encode_register_channels,
@@ -157,6 +163,14 @@ pub const CONFIG_CUSTOM_PAYLOAD_S2C_ID: i32 = 0x01;
 pub const CHANNEL_MINECRAFT_REGISTER: &str = "minecraft:register";
 /// NeoForge channel-registration channel name.
 pub const CHANNEL_NEOFORGE_REGISTER: &str = "neoforge:register";
+/// NeoForge modded-network setup channel name (`neoforge:network`).
+pub const CHANNEL_NEOFORGE_NETWORK_NAME: &str = "neoforge:network";
+/// Common-networking version channel name.
+pub const CHANNEL_COMMON_VERSION_NAME: &str = "c:version";
+/// Common-networking register channel name.
+pub const CHANNEL_COMMON_REGISTER_NAME: &str = "c:register";
+/// Client brand channel name.
+pub const CHANNEL_MINECRAFT_BRAND: &str = "minecraft:brand";
 /// Fabric registry-sync channel name.
 pub const CHANNEL_FABRIC_REGISTRY_SYNC: &str = "fabric:registry/sync";
 
@@ -1819,6 +1833,12 @@ struct ConnState {
     known_pack_vanilla: bool,
     saw_real_client_config: bool,
     move_trace_count: u64,
+    is_neoforge_client: bool,
+    neoforge_query_sent: bool,
+    neoforge_query_recv: bool,
+    neoforge_setup_sent: bool,
+    select_known_packs_received: bool,
+    neoforge_query: Option<ModdedNetworkQueryPayload>,
 }
 
 impl ConnState {
@@ -1844,6 +1864,12 @@ impl ConnState {
             known_pack_vanilla: false,
             saw_real_client_config: false,
             move_trace_count: 0,
+            is_neoforge_client: false,
+            neoforge_query_sent: false,
+            neoforge_query_recv: false,
+            neoforge_setup_sent: false,
+            select_known_packs_received: false,
+            neoforge_query: None,
         }
     }
 
@@ -2104,43 +2130,57 @@ fn build_update_recipes(registry: &PackContentRegistry) -> UpdateRecipesS2C {
     UpdateRecipesS2C { recipes }
 }
 
-/// Handles one Configuration `CustomPayloadC2S` (`0x02`) from a
-/// modded client: parses the advertised channels with
-/// `mchyper_proto::plugin_channel`, records them in
-/// [`VanillaState::negotiated_channels`], replies with a valid
-/// clientbound `CustomPayloadS2C` (`0x01`) `minecraft:register`
-/// packet, and when `content_registry` is present + NeoForge/Fabric
-/// sync was negotiated, immediately sends `ModdedRegistrySyncPayload`.
-fn handle_configuration_custom_payload(
+/// Records advertised channels on both the connection and the shared
+/// state, deduplicated in first-advertised order.
+fn record_negotiated_channels(
     state: &Arc<Mutex<VanillaState>>,
-    settings: &SessionSettings,
     conn: &mut ConnState,
-    payload: &[u8],
-) -> bool {
-    let Ok(packet) = CustomPayloadPacket::decode(payload) else {
-        return true;
-    };
-    if !is_register_channel(&packet.channel) && packet.channel == "minecraft:brand" {
-        conn.saw_real_client_config = true;
-        return true;
-    }
-    let advertised: Vec<String> = if is_register_channel(&packet.channel) {
-        decode_register_channels(&packet.data).unwrap_or_else(|_| vec![packet.channel.clone()])
-    } else {
-        vec![packet.channel.clone()]
-    };
-    for channel in &advertised {
+    advertised: &[String],
+) {
+    for channel in advertised {
         if !channel.is_empty() && !conn.negotiated_channels.contains(channel) {
             conn.negotiated_channels.push(channel.clone());
         }
     }
     if let Ok(mut guard) = state.lock() {
-        for channel in &advertised {
+        for channel in advertised {
             if !channel.is_empty() && !guard.negotiated_channels.contains(channel) {
                 guard.negotiated_channels.push(channel.clone());
             }
         }
     }
+}
+
+/// Decodes a `minecraft:brand` payload body as a UTF-8 string, falling
+/// back to a lossy raw interpretation when the strict string decode fails.
+fn decode_brand(data: &[u8]) -> String {
+    let mut reader = WireReader::new(data);
+    if let Ok(value) = reader.read_string()
+        && reader.is_empty()
+    {
+        return value;
+    }
+    String::from_utf8_lossy(data).into_owned()
+}
+
+/// Legacy Configuration channel handling: records the advertised
+/// channels, replies with a `minecraft:register` registration echo,
+/// and sends the modded registry sync when a content registry is
+/// configured. Used for `minecraft:register` / `fabric:*` payloads and
+/// as the fallback for legacy NUL-delimited `neoforge:register` bodies
+/// that are not structured `ModdedNetworkQueryPayload`s.
+fn handle_legacy_configuration_custom_payload(
+    state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+    conn: &mut ConnState,
+    packet: &CustomPayloadPacket,
+) -> bool {
+    let advertised: Vec<String> = if is_register_channel(&packet.channel) {
+        decode_register_channels(&packet.data).unwrap_or_else(|_| vec![packet.channel.clone()])
+    } else {
+        vec![packet.channel.clone()]
+    };
+    record_negotiated_channels(state, conn, &advertised);
     let refs: Vec<&str> = advertised.iter().map(String::as_str).collect();
     let reply =
         CustomPayloadPacket::new(CHANNEL_MINECRAFT_REGISTER, encode_register_channels(&refs));
@@ -2167,6 +2207,288 @@ fn handle_configuration_custom_payload(
         }
     }
     true
+}
+
+/// Sends the NeoForge negotiation burst answering a client's
+/// `neoforge:register` query: `neoforge:network` first, then
+/// `c:version` + `c:register`, plus an empty frozen-registry sync
+/// pair and/or empty known-data-maps payload when the client offered
+/// those channels. Marks `neoforge_setup_sent` on success.
+fn send_neoforge_negotiation(conn: &mut ConnState, query: &ModdedNetworkQueryPayload) -> bool {
+    for packet in neoforge_1_21_1_negotiated_burst(query) {
+        let label = match packet.channel.as_str() {
+            x if x == CHANNEL_NEOFORGE_NETWORK => "neoforge_network_sent",
+            x if x == CHANNEL_COMMON_VERSION_NAME => "c_version_sent",
+            x if x == CHANNEL_COMMON_REGISTER_NAME => "c_register_sent",
+            x if x == CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED => {
+                "neoforge_frozen_registry_sync_completed_sent"
+            }
+            x if x == CHANNEL_NEOFORGE_KNOWN_DATA_MAPS => "neoforge_known_registry_data_maps_sent",
+            _ => "neoforge_setup_sent",
+        };
+        trace_wire(format!(
+            "{label} channel={} len={} user={}",
+            packet.channel,
+            packet.data.len(),
+            conn.username
+        ));
+        if packet.channel == CHANNEL_COMMON_VERSION_NAME {
+            trace_wire(format!("c_version channel={} user={}", packet.channel, conn.username));
+        }
+        if packet.channel == CHANNEL_COMMON_REGISTER_NAME {
+            trace_wire(format!(
+                "c_register channel={} user={}",
+                packet.channel, conn.username
+            ));
+        }
+        if packet.channel == CHANNEL_NEOFORGE_NETWORK {
+            trace_wire(format!(
+                "neoforge_network channel={} user={}",
+                packet.channel, conn.username
+            ));
+        }
+        if !conn
+            .writer
+            .send_raw(CONFIG_CUSTOM_PAYLOAD_S2C_ID, &packet.encode())
+        {
+            return false;
+        }
+    }
+    conn.neoforge_setup_sent = true;
+    true
+}
+
+/// Sends the Configuration registry burst (full or legacy shape, then
+/// tags, then `FinishConfiguration`) and moves to `AwaitFinishAck`.
+/// Used both for the vanilla `SelectKnownPacks` flow and for the
+/// deferred NeoForge flow once negotiation completes.
+fn send_configuration_registries_and_finish(
+    settings: &SessionSettings,
+    conn: &mut ConnState,
+) -> bool {
+    if settings.desktop_join && conn.known_pack_vanilla && conn.saw_real_client_config {
+        for registry in &full_vanilla_1_21_1_registries_known_pack() {
+            if !conn.writer.send(registry) {
+                return false;
+            }
+        }
+        if !conn.writer.send(&UpdateTagsS2C {
+            registries: Vec::new(),
+        }) {
+            return false;
+        }
+        conn.phase = Phase::AwaitFinishAck;
+        return conn
+            .writer
+            .send(&mchyper_proto::packets::FinishConfiguration);
+    }
+    let registries = if settings.desktop_join {
+        full_vanilla_1_21_1_registries()
+    } else {
+        minimal_vanilla_1_21_1_registries()
+    };
+    for registry in &registries {
+        let packet: &RegistryDataS2C = registry;
+        if !conn.writer.send(packet) {
+            return false;
+        }
+    }
+    if !conn.writer.send(&update_tags()) {
+        return false;
+    }
+    conn.phase = Phase::AwaitFinishAck;
+    conn.writer
+        .send(&mchyper_proto::packets::FinishConfiguration)
+}
+
+/// Handles one Configuration `CustomPayloadC2S` (`0x02`).
+///
+/// Vanilla clients are left 100% untouched: no `neoforge:*` or `c:*`
+/// packet is ever sent unless the client identified as NeoForge
+/// (brand containing `"neoforge"`, or a direct `neoforge:register` /
+/// `c:version` / `c:register` payload). Structured NeoForge handshake
+/// channels are negotiated without any bogus `minecraft:register`
+/// echo; legacy `minecraft:register` / `fabric:*` payloads (and legacy
+/// NUL-delimited `neoforge:register` bodies the structured decoder
+/// rejects) keep the historical registration-echo behaviour.
+fn handle_configuration_custom_payload(
+    state: &Arc<Mutex<VanillaState>>,
+    settings: &SessionSettings,
+    conn: &mut ConnState,
+    payload: &[u8],
+) -> bool {
+    let Ok(packet) = CustomPayloadPacket::decode(payload) else {
+        return true;
+    };
+    trace_wire(format!(
+        "config_custom_payload channel={} len={} user={}",
+        packet.channel,
+        packet.data.len(),
+        conn.username
+    ));
+
+    // minecraft:brand — vanilla clients stop here; a NeoForge brand
+    // triggers the empty-query handshake immediately (before
+    // FinishConfiguration, deferring it until negotiation completes).
+    if packet.channel == CHANNEL_MINECRAFT_BRAND {
+        conn.saw_real_client_config = true;
+        let brand = decode_brand(&packet.data);
+        trace_wire(format!(
+            "minecraft_brand brand={brand} user={}",
+            conn.username
+        ));
+        if brand.to_ascii_lowercase().contains("neoforge") {
+            conn.is_neoforge_client = true;
+            trace_wire(format!("neoforge_brand user={}", conn.username));
+            if conn.phase == Phase::AwaitKnownPacks
+                && !conn.neoforge_query_sent
+                && !conn.neoforge_setup_sent
+            {
+                let query = ModdedNetworkQueryPayload::empty_query_packet();
+                trace_wire(format!(
+                    "neoforge_query_sent channel={} len={} user={}",
+                    query.channel,
+                    query.data.len(),
+                    conn.username
+                ));
+                if !conn
+                    .writer
+                    .send_raw(CONFIG_CUSTOM_PAYLOAD_S2C_ID, &query.encode())
+                {
+                    return false;
+                }
+                conn.neoforge_query_sent = true;
+            }
+        }
+        return true;
+    }
+
+    // Structured NeoForge negotiation channel.
+    if packet.channel == CHANNEL_NEOFORGE_REGISTER {
+        match ModdedNetworkQueryPayload::decode(&packet.data) {
+            Ok(query) => {
+                conn.is_neoforge_client = true;
+                conn.neoforge_query_recv = true;
+                trace_wire(format!(
+                    "neoforge_query_recv protocols={} components={} user={}",
+                    query.by_protocol.len(),
+                    query.offered_ids().len(),
+                    conn.username
+                ));
+                let mut advertised = vec![packet.channel.clone()];
+                advertised.extend(query.offered_ids());
+                record_negotiated_channels(state, conn, &advertised);
+                conn.neoforge_query = Some(query.clone());
+                if !conn.neoforge_setup_sent && !send_neoforge_negotiation(conn, &query) {
+                    return false;
+                }
+                if conn.phase == Phase::AwaitKnownPacks && conn.select_known_packs_received {
+                    return send_configuration_registries_and_finish(settings, conn);
+                }
+                return true;
+            }
+            Err(_) => {
+                // Legacy fallback: a NUL-delimited registration list on
+                // this channel (pre-structured-handshake tests) keeps
+                // the historical echo behaviour. Anything else is a
+                // malformed binary payload: log it and stay connected.
+                if decode_register_channels(&packet.data).is_ok() {
+                    trace_wire(format!(
+                        "neoforge_register_legacy_fallback user={}",
+                        conn.username
+                    ));
+                    return handle_legacy_configuration_custom_payload(state, settings, conn, &packet);
+                }
+                trace_wire(format!(
+                    "neoforge_register_malformed len={} user={}",
+                    packet.data.len(),
+                    conn.username
+                ));
+                return true;
+            }
+        }
+    }
+
+    // Common-networking channels from the client: record and decode
+    // for the trace log, never echo a minecraft:register reply.
+    if packet.channel == CHANNEL_COMMON_VERSION_NAME {
+        conn.is_neoforge_client = true;
+        trace_wire(format!("c_version_recv user={}", conn.username));
+        if let Ok(version) = CommonVersionPayload::decode(&packet.data) {
+            trace_wire(format!(
+                "c_version versions={:?} user={}",
+                version.versions, conn.username
+            ));
+        }
+        record_negotiated_channels(state, conn, std::slice::from_ref(&packet.channel));
+        return true;
+    }
+    if packet.channel == CHANNEL_COMMON_REGISTER_NAME {
+        conn.is_neoforge_client = true;
+        trace_wire(format!("c_register_recv user={}", conn.username));
+        let mut advertised = vec![packet.channel.clone()];
+        if let Ok(register) = CommonRegisterPayload::decode(&packet.data) {
+            trace_wire(format!(
+                "c_register protocol={} channels={} user={}",
+                register.protocol,
+                register.channels.len(),
+                conn.username
+            ));
+            advertised.extend(register.channels);
+        }
+        record_negotiated_channels(state, conn, &advertised);
+        return true;
+    }
+
+    // Other structured NeoForge handshake replies: accept cleanly in
+    // both Configuration sub-phases, with no registration echo.
+    if packet.channel == CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED {
+        conn.is_neoforge_client = true;
+        let _ = FrozenRegistrySyncCompletedPayload::decode(&packet.data);
+        trace_wire(format!(
+            "neoforge_frozen_registry_sync_completed_recv len={} user={}",
+            packet.data.len(),
+            conn.username
+        ));
+        record_negotiated_channels(state, conn, std::slice::from_ref(&packet.channel));
+        return true;
+    }
+    if packet.channel == CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY {
+        conn.is_neoforge_client = true;
+        if let Ok(reply) = KnownRegistryDataMapsReplyPayload::decode(&packet.data) {
+            trace_wire(format!(
+                "neoforge_known_registry_data_maps_reply entries={} user={}",
+                reply.data_maps.len(),
+                conn.username
+            ));
+        } else if let Ok(known) = KnownRegistryDataMapsPayload::decode(&packet.data) {
+            trace_wire(format!(
+                "neoforge_known_registry_data_maps_reply entries={} user={}",
+                known.data_maps.len(),
+                conn.username
+            ));
+        }
+        record_negotiated_channels(state, conn, std::slice::from_ref(&packet.channel));
+        return true;
+    }
+    if packet.channel == CHANNEL_NEOFORGE_KNOWN_DATA_MAPS
+        || packet.channel == CHANNEL_NEOFORGE_NETWORK
+        || packet.channel.starts_with("neoforge:")
+        || packet.channel.starts_with("c:")
+    {
+        conn.is_neoforge_client = true;
+        trace_wire(format!(
+            "neoforge_config_payload channel={} len={} user={}",
+            packet.channel,
+            packet.data.len(),
+            conn.username
+        ));
+        record_negotiated_channels(state, conn, std::slice::from_ref(&packet.channel));
+        return true;
+    }
+
+    // Legacy minecraft:register / fabric:* / any other channel.
+    handle_legacy_configuration_custom_payload(state, settings, conn, &packet)
 }
 
 fn known_packs() -> Vec<KnownPack> {
@@ -2457,42 +2779,24 @@ fn handle_frame(
             conn.known_pack_vanilla = selected.packs.iter().any(|pack| {
                 pack.namespace == "minecraft" && pack.id == "core" && pack.version == "1.21.1"
             });
-            if settings.desktop_join && conn.known_pack_vanilla && conn.saw_real_client_config {
-                for registry in &full_vanilla_1_21_1_registries_known_pack() {
-                    if !conn.writer.send(registry) {
-                        return false;
-                    }
-                }
-                if !conn.writer.send(&UpdateTagsS2C {
-                    registries: Vec::new(),
-                }) {
-                    return false;
-                }
-                conn.phase = Phase::AwaitFinishAck;
-                return conn
-                    .writer
-                    .send(&mchyper_proto::packets::FinishConfiguration);
+            conn.select_known_packs_received = true;
+            // NeoForge negotiation in flight (empty query sent on
+            // brand, client's neoforge:register not yet answered):
+            // defer registries + FinishConfiguration until
+            // neoforge:network has been sent. The neoforge:register
+            // handler resumes this flow via
+            // select_known_packs_received.
+            if conn.is_neoforge_client && conn.neoforge_query_sent && !conn.neoforge_setup_sent {
+                trace_wire(format!(
+                    "neoforge_finish_deferred user={}",
+                    conn.username
+                ));
+                return true;
             }
             // Desktop path: all 11 full vanilla registries an
             // unmodified 1.21.1 client requires; legacy path: the
             // historical 5 minimal registries. Then tags, then finish.
-            let registries = if settings.desktop_join {
-                full_vanilla_1_21_1_registries()
-            } else {
-                minimal_vanilla_1_21_1_registries()
-            };
-            for registry in &registries {
-                let packet: &RegistryDataS2C = registry;
-                if !conn.writer.send(packet) {
-                    return false;
-                }
-            }
-            if !conn.writer.send(&update_tags()) {
-                return false;
-            }
-            conn.phase = Phase::AwaitFinishAck;
-            conn.writer
-                .send(&mchyper_proto::packets::FinishConfiguration)
+            send_configuration_registries_and_finish(settings, conn)
         }
         Phase::AwaitFinishAck => {
             if frame.packet_id == ClientInfo26xC2S::ID {

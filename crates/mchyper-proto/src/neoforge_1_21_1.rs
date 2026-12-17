@@ -1,6 +1,7 @@
 //! Real NeoForge 1.21.1 Configuration-phase custom-payload handshake
-//! codecs: the `c:version` / `c:register` common-networking payloads and
-//! the `neoforge:*` modded-network negotiation, known-data-map, config
+//! codecs, verified against NeoForge 21.1.267 bytecode: the
+//! `c:version` / `c:register` common-networking payloads and the
+//! `neoforge:*` modded-network negotiation, known-data-map, config
 //! file, and frozen-registry-sync payloads.
 //!
 //! Each payload is the raw body carried inside a
@@ -8,25 +9,33 @@
 //! [`Self::decode`] (inherent methods on each payload type) produce and
 //! strictly parse that body, and `to_custom_payload` wraps it with its
 //! channel string. All decoding fails closed: truncation, negative
-//! counts, invalid identifiers, invalid booleans, and trailing bytes
+//! counts, invalid ordinals/identifiers/booleans, and trailing bytes
 //! are errors.
 //!
-//! Wire layouts (counts and versions are VarInts, strings are
+//! Wire layouts (counts and ordinals are VarInts, strings are
 //! VarInt-length-prefixed UTF-8, booleans are single 0/1 bytes):
 //! - `c:version`: VarInt count + VarInt versions.
-//! - `c:register`: VarInt version + VarInt count + channel strings.
-//! - `neoforge:modded_network_query`: VarInt count + components
-//!   (configuration), VarInt count + components (play); a component is
-//!   id string + version string + optional bool.
-//! - `neoforge:modded_network_setup`: VarInt protocol version, VarInt
-//!   count + `(channel, version)` string pairs (configuration), VarInt
-//!   count + pairs (play).
-//! - `neoforge:known_registry_data_maps` (and its reply): VarInt count
-//!   + `(registry, id)` string pairs.
+//! - `c:register`: VarInt version + UTF-8 protocol string
+//!   (`"configuration"` or `"play"`) + VarInt count + channel strings.
+//! - `neoforge:register`: VarInt map count; each entry is a VarInt
+//!   protocol ordinal (`0=handshaking, 1=play, 2=status, 3=login,
+//!   4=configuration`), a VarInt component count, then each component:
+//!   resource-location string (id), UTF-8 version string,
+//!   `Optional<PacketFlow>` (bool present + VarInt ordinal
+//!   `0=serverbound, 1=clientbound` when present), bool (optional).
+//!   The empty server query is `[0x00]`.
+//! - `neoforge:network`: VarInt outer map count; each entry is a
+//!   VarInt protocol ordinal, a VarInt inner map count, then each
+//!   entry: resource-location map key string plus a network channel
+//!   (resource-location id string + UTF-8 chosen-version string).
+//! - `neoforge:known_registry_data_maps` (and its reply): VarInt
+//!   registry map count; each entry is a resource-location registry
+//!   string, a VarInt list count, then each item (resource-location
+//!   id string + UTF-8 synced-version string). Empty is `[0x00]`.
 //! - `neoforge:config_file`: file-name string + VarInt-length byte array.
 //! - `neoforge:frozen_registry_sync_start`: VarInt count + registry
-//!   identifier strings.
-//! - `neoforge:frozen_registry_sync_completed`: empty (0-byte) marker.
+//!   identifier strings; empty is `[0x00]`.
+//! - `neoforge:frozen_registry_sync_completed`: empty (0 bytes).
 
 use crate::ProtoError;
 use crate::codec::{WireReader, WireWriter};
@@ -37,24 +46,31 @@ pub const CHANNEL_COMMON_REGISTER: &str = "c:register";
 /// Common-networking version channel.
 pub const CHANNEL_COMMON_VERSION: &str = "c:version";
 /// NeoForge modded-network query channel (C2S/S2C).
-pub const CHANNEL_NEOFORGE_MODDED_NETWORK_QUERY: &str = "neoforge:modded_network_query";
+pub const CHANNEL_NEOFORGE_REGISTER: &str = "neoforge:register";
+/// NeoForge modded-network query channel (legacy constant name).
+pub const CHANNEL_NEOFORGE_MODDED_NETWORK_QUERY: &str = CHANNEL_NEOFORGE_REGISTER;
 /// NeoForge modded-network setup channel (S2C).
-pub const CHANNEL_NEOFORGE_MODDED_NETWORK_SETUP: &str = "neoforge:modded_network_setup";
+pub const CHANNEL_NEOFORGE_NETWORK: &str = "neoforge:network";
+/// NeoForge modded-network setup channel (legacy constant name).
+pub const CHANNEL_NEOFORGE_MODDED_NETWORK_SETUP: &str = CHANNEL_NEOFORGE_NETWORK;
 /// NeoForge known registry data maps channel (S2C).
 pub const CHANNEL_NEOFORGE_KNOWN_DATA_MAPS: &str = "neoforge:known_registry_data_maps";
 /// NeoForge known registry data maps reply channel (C2S).
-pub const CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY: &str =
-    "neoforge:known_registry_data_maps_reply";
+pub const CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY: &str = "neoforge:known_registry_data_maps_reply";
 /// NeoForge config file channel (S2C).
 pub const CHANNEL_NEOFORGE_CONFIG_FILE: &str = "neoforge:config_file";
 /// NeoForge frozen registry sync start channel (S2C).
-pub const CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START: &str =
-    "neoforge:frozen_registry_sync_start";
+pub const CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START: &str = "neoforge:frozen_registry_sync_start";
 /// NeoForge frozen registry sync completed channel (S2C/C2S).
 pub const CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED: &str =
     "neoforge:frozen_registry_sync_completed";
 /// NeoForge sync tiers channel (S2C).
 pub const CHANNEL_NEOFORGE_SYNC_TIERS: &str = "neoforge:sync_tiers";
+
+/// Protocol string carried by `c:register` for the configuration phase.
+pub const COMMON_PROTOCOL_CONFIGURATION: &str = "configuration";
+/// Protocol string carried by `c:register` for the play phase.
+pub const COMMON_PROTOCOL_PLAY: &str = "play";
 
 fn finish(reader: &WireReader<'_>) -> Result<(), ProtoError> {
     reader.ensure_done()
@@ -96,6 +112,91 @@ fn read_namespaced(r: &mut WireReader<'_>) -> Result<String, ProtoError> {
         return Err(ProtoError::InvalidData);
     }
     Ok(value)
+}
+
+/// Connection protocol carried as a VarInt ordinal in the modded
+/// network query / setup maps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ConnectionProtocol {
+    /// Ordinal 0.
+    Handshaking = 0,
+    /// Ordinal 1.
+    Play = 1,
+    /// Ordinal 2.
+    Status = 2,
+    /// Ordinal 3.
+    Login = 3,
+    /// Ordinal 4.
+    Configuration = 4,
+}
+
+impl ConnectionProtocol {
+    /// All protocols in ordinal order.
+    pub const ALL: [Self; 5] = [
+        Self::Handshaking,
+        Self::Play,
+        Self::Status,
+        Self::Login,
+        Self::Configuration,
+    ];
+
+    /// Wire ordinal of this protocol.
+    pub const fn ordinal(self) -> i32 {
+        self as i32
+    }
+
+    /// Protocol for a wire ordinal; rejects anything outside `0..=4`.
+    pub fn from_ordinal(ordinal: i32) -> Result<Self, ProtoError> {
+        match ordinal {
+            0 => Ok(Self::Handshaking),
+            1 => Ok(Self::Play),
+            2 => Ok(Self::Status),
+            3 => Ok(Self::Login),
+            4 => Ok(Self::Configuration),
+            _ => Err(ProtoError::InvalidData),
+        }
+    }
+
+    /// `ConnectionProtocol.id()` string (`"configuration"`, `"play"`, ...).
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Handshaking => "handshaking",
+            Self::Play => "play",
+            Self::Status => "status",
+            Self::Login => "login",
+            Self::Configuration => "configuration",
+        }
+    }
+}
+
+fn read_protocol(r: &mut WireReader<'_>) -> Result<ConnectionProtocol, ProtoError> {
+    ConnectionProtocol::from_ordinal(r.read_varint()?)
+}
+
+/// Packet direction carried as an optional VarInt ordinal in a
+/// modded-network component.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PacketFlow {
+    /// Ordinal 0.
+    Serverbound = 0,
+    /// Ordinal 1.
+    Clientbound = 1,
+}
+
+impl PacketFlow {
+    /// Wire ordinal of this flow.
+    pub const fn ordinal(self) -> i32 {
+        self as i32
+    }
+
+    /// Flow for a wire ordinal; rejects anything outside `0..=1`.
+    pub fn from_ordinal(ordinal: i32) -> Result<Self, ProtoError> {
+        match ordinal {
+            0 => Ok(Self::Serverbound),
+            1 => Ok(Self::Clientbound),
+            _ => Err(ProtoError::InvalidData),
+        }
+    }
 }
 
 /// `c:version` payload: the supported common-networking versions.
@@ -149,12 +250,15 @@ impl CommonVersionPayload {
     }
 }
 
-/// `c:register` payload: a common-networking version plus the channel
-/// identifiers being registered.
+/// `c:register` payload: a common-networking version, the protocol id
+/// (`"configuration"` or `"play"`), plus the channel identifiers being
+/// registered for that protocol.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CommonRegisterPayload {
     /// Common-networking version being registered.
     pub version: i32,
+    /// Protocol id string: `"configuration"` or `"play"`.
+    pub protocol: String,
     /// Channel identifiers (`ns:path` strings).
     pub channels: Vec<String>,
 }
@@ -163,10 +267,29 @@ impl CommonRegisterPayload {
     /// Channel this payload travels on.
     pub const CHANNEL: &'static str = CHANNEL_COMMON_REGISTER;
 
+    /// A registration for the configuration protocol.
+    pub fn configuration(channels: Vec<String>) -> Self {
+        Self {
+            version: 1,
+            protocol: COMMON_PROTOCOL_CONFIGURATION.to_owned(),
+            channels,
+        }
+    }
+
+    /// A registration for the play protocol.
+    pub fn play(channels: Vec<String>) -> Self {
+        Self {
+            version: 1,
+            protocol: COMMON_PROTOCOL_PLAY.to_owned(),
+            channels,
+        }
+    }
+
     /// Encodes the raw payload body (no channel string, no frame).
     pub fn encode(&self) -> Vec<u8> {
         let mut w = WireWriter::new();
         w.write_varint(self.version);
+        w.write_string(&self.protocol);
         write_count(&mut w, self.channels.len());
         for channel in &self.channels {
             w.write_string(channel);
@@ -175,18 +298,26 @@ impl CommonRegisterPayload {
     }
 
     /// Decodes a raw payload body produced by [`Self::encode`],
-    /// rejecting truncation, negative counts, empty or invalid channel
-    /// identifiers, and trailing bytes.
+    /// rejecting truncation, negative counts, unknown protocol ids,
+    /// empty or invalid channel identifiers, and trailing bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
         let mut r = WireReader::new(bytes);
         let version = r.read_varint()?;
+        let protocol = r.read_string()?;
+        if protocol != COMMON_PROTOCOL_CONFIGURATION && protocol != COMMON_PROTOCOL_PLAY {
+            return Err(ProtoError::InvalidData);
+        }
         let count = read_count(&mut r)?;
         let mut channels = Vec::new();
         for _ in 0..count {
             channels.push(read_namespaced(&mut r)?);
         }
         finish(&r)?;
-        Ok(Self { version, channels })
+        Ok(Self {
+            version,
+            protocol,
+            channels,
+        })
     }
 
     /// Wraps the payload as a custom payload on [`Self::CHANNEL`].
@@ -201,30 +332,47 @@ impl CommonRegisterPayload {
 }
 
 /// One component of a modded-network query: a channel identifier, the
-/// version it was registered with, and whether it is optional.
+/// version it was registered with, its optional packet flow, and
+/// whether it is optional.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ModdedNetworkComponent {
     /// Channel identifier (`ns:path`).
     pub id: String,
     /// Registered version string.
     pub version: String,
+    /// Packet flow, when the sender bound this component to one direction.
+    pub flow: Option<PacketFlow>,
     /// Whether this component is optional.
     pub optional: bool,
 }
 
 impl ModdedNetworkComponent {
-    /// Encodes the raw component (id string + version string + bool).
+    /// Creates a component.
+    pub fn new(
+        id: impl Into<String>,
+        version: impl Into<String>,
+        flow: Option<PacketFlow>,
+        optional: bool,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            version: version.into(),
+            flow,
+            optional,
+        }
+    }
+
+    /// Encodes the raw component (id string + version string +
+    /// optional-flow bool/ordinal + optional bool).
     pub fn encode(&self) -> Vec<u8> {
         let mut w = WireWriter::new();
-        w.write_string(&self.id);
-        w.write_string(&self.version);
-        w.write_bool(self.optional);
+        self.write_to(&mut w);
         w.into_bytes()
     }
 
     /// Decodes a raw component produced by [`Self::encode`], rejecting
-    /// truncation, invalid identifiers, invalid booleans, and trailing
-    /// bytes.
+    /// truncation, invalid identifiers, invalid booleans/ordinals, and
+    /// trailing bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
         let mut r = WireReader::new(bytes);
         let component = Self::read_from(&mut r)?;
@@ -235,10 +383,16 @@ impl ModdedNetworkComponent {
     fn read_from(r: &mut WireReader<'_>) -> Result<Self, ProtoError> {
         let id = read_namespaced(r)?;
         let version = r.read_string()?;
+        let flow = if r.read_bool()? {
+            Some(PacketFlow::from_ordinal(r.read_varint()?)?)
+        } else {
+            None
+        };
         let optional = r.read_bool()?;
         Ok(Self {
             id,
             version,
+            flow,
             optional,
         })
     }
@@ -246,58 +400,131 @@ impl ModdedNetworkComponent {
     fn write_to(&self, w: &mut WireWriter) {
         w.write_string(&self.id);
         w.write_string(&self.version);
+        match self.flow {
+            Some(flow) => {
+                w.write_bool(true);
+                w.write_varint(flow.ordinal());
+            }
+            None => w.write_bool(false),
+        }
         w.write_bool(self.optional);
     }
 }
 
-/// `neoforge:modded_network_query` payload: the sender's configuration
-/// and play network components.
+/// `neoforge:register` payload: `Map<ConnectionProtocol,
+/// Set<ModdedNetworkComponent>>` offered by one side. The empty map
+/// (`[0x00]`) is the server query that triggers a NeoForge client to
+/// reply with its own registrations.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct ModdedNetworkQueryPayload {
-    /// Components offered for the configuration protocol.
-    pub configuration_components: Vec<ModdedNetworkComponent>,
-    /// Components offered for the play protocol.
-    pub play_components: Vec<ModdedNetworkComponent>,
+    /// Protocol -> offered components, in wire order.
+    pub by_protocol: Vec<(ConnectionProtocol, Vec<ModdedNetworkComponent>)>,
 }
 
 impl ModdedNetworkQueryPayload {
     /// Channel this payload travels on.
-    pub const CHANNEL: &'static str = CHANNEL_NEOFORGE_MODDED_NETWORK_QUERY;
+    pub const CHANNEL: &'static str = CHANNEL_NEOFORGE_REGISTER;
+
+    /// The empty query map.
+    pub fn empty() -> Self {
+        Self {
+            by_protocol: Vec::new(),
+        }
+    }
+
+    /// Builds a query from configuration and play component lists.
+    pub fn from_configuration_and_play(
+        configuration_components: Vec<ModdedNetworkComponent>,
+        play_components: Vec<ModdedNetworkComponent>,
+    ) -> Self {
+        Self {
+            by_protocol: vec![
+                (ConnectionProtocol::Configuration, configuration_components),
+                (ConnectionProtocol::Play, play_components),
+            ],
+        }
+    }
+
+    /// The empty S2C query packet (`neoforge:register`, body `[0x00]`)
+    /// that makes a real NeoForge client answer with its registrations.
+    pub fn empty_query_packet() -> CustomPayloadPacket {
+        Self::empty().to_custom_payload()
+    }
+
+    /// Alias for [`Self::empty_query_packet`].
+    pub fn empty_s2c_packet() -> CustomPayloadPacket {
+        Self::empty_query_packet()
+    }
+
+    /// Components offered for `protocol` (empty when absent).
+    pub fn components_for(&self, protocol: ConnectionProtocol) -> &[ModdedNetworkComponent] {
+        self.by_protocol
+            .iter()
+            .find(|(proto, _)| *proto == protocol)
+            .map_or(&[], |(_, components)| components.as_slice())
+    }
+
+    /// Components offered for the configuration protocol.
+    pub fn configuration_components(&self) -> &[ModdedNetworkComponent] {
+        self.components_for(ConnectionProtocol::Configuration)
+    }
+
+    /// Components offered for the play protocol.
+    pub fn play_components(&self) -> &[ModdedNetworkComponent] {
+        self.components_for(ConnectionProtocol::Play)
+    }
+
+    /// Whether `id` is offered under `protocol`.
+    pub fn offers(&self, protocol: ConnectionProtocol, id: &str) -> bool {
+        self.components_for(protocol)
+            .iter()
+            .any(|component| component.id == id)
+    }
+
+    /// Every offered channel id, in wire order.
+    pub fn offered_ids(&self) -> Vec<String> {
+        self.by_protocol
+            .iter()
+            .flat_map(|(_, components)| components.iter().map(|c| c.id.clone()))
+            .collect()
+    }
 
     /// Encodes the raw payload body (no channel string, no frame).
     pub fn encode(&self) -> Vec<u8> {
         let mut w = WireWriter::new();
-        write_count(&mut w, self.configuration_components.len());
-        for component in &self.configuration_components {
-            component.write_to(&mut w);
-        }
-        write_count(&mut w, self.play_components.len());
-        for component in &self.play_components {
-            component.write_to(&mut w);
+        write_count(&mut w, self.by_protocol.len());
+        for (protocol, components) in &self.by_protocol {
+            w.write_varint(protocol.ordinal());
+            write_count(&mut w, components.len());
+            for component in components {
+                component.write_to(&mut w);
+            }
         }
         w.into_bytes()
     }
 
     /// Decodes a raw payload body produced by [`Self::encode`],
-    /// rejecting truncation, negative counts, invalid identifiers,
-    /// invalid booleans, and trailing bytes.
+    /// rejecting truncation, negative counts, unknown protocol
+    /// ordinals, invalid identifiers, invalid booleans/flow ordinals,
+    /// duplicate protocols, and trailing bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
         let mut r = WireReader::new(bytes);
-        let configuration_count = read_count(&mut r)?;
-        let mut configuration_components = Vec::new();
-        for _ in 0..configuration_count {
-            configuration_components.push(ModdedNetworkComponent::read_from(&mut r)?);
-        }
-        let play_count = read_count(&mut r)?;
-        let mut play_components = Vec::new();
-        for _ in 0..play_count {
-            play_components.push(ModdedNetworkComponent::read_from(&mut r)?);
+        let map_count = read_count(&mut r)?;
+        let mut by_protocol: Vec<(ConnectionProtocol, Vec<ModdedNetworkComponent>)> = Vec::new();
+        for _ in 0..map_count {
+            let protocol = read_protocol(&mut r)?;
+            if by_protocol.iter().any(|(seen, _)| *seen == protocol) {
+                return Err(ProtoError::InvalidData);
+            }
+            let count = read_count(&mut r)?;
+            let mut components = Vec::new();
+            for _ in 0..count {
+                components.push(ModdedNetworkComponent::read_from(&mut r)?);
+            }
+            by_protocol.push((protocol, components));
         }
         finish(&r)?;
-        Ok(Self {
-            configuration_components,
-            play_components,
-        })
+        Ok(Self { by_protocol })
     }
 
     /// Wraps the payload as a custom payload on [`Self::CHANNEL`].
@@ -311,65 +538,189 @@ impl ModdedNetworkQueryPayload {
     }
 }
 
-/// `neoforge:modded_network_setup` payload: the negotiated protocol
-/// version and the `(channel, version)` pairs negotiated for the
-/// configuration and play protocols.
+/// One negotiated network channel: the map key plus the channel's own
+/// id and the chosen version (the id appears twice on the wire, as in
+/// NeoForge's `NetworkChannel` codec).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetworkChannel {
+    /// Channel identifier (`ns:path`), repeated as the map value id.
+    pub id: String,
+    /// Negotiated (chosen) version string.
+    pub chosen_version: String,
+}
+
+impl NetworkChannel {
+    /// Creates a channel with `id` negotiated at `chosen_version`.
+    pub fn new(id: impl Into<String>, chosen_version: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            chosen_version: chosen_version.into(),
+        }
+    }
+}
+
+/// One entry of a [`ModdedNetworkPayload`] inner map.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NetworkChannelEntry {
+    /// Map key (`ns:path`).
+    pub channel: String,
+    /// Negotiated channel value.
+    pub network_channel: NetworkChannel,
+}
+
+impl NetworkChannelEntry {
+    /// Creates an entry whose key and channel id are `channel`.
+    pub fn new(channel: impl Into<String>, chosen_version: impl Into<String>) -> Self {
+        let channel = channel.into();
+        Self {
+            network_channel: NetworkChannel::new(channel.clone(), chosen_version),
+            channel,
+        }
+    }
+}
+
+/// `neoforge:network` payload: `Map<ConnectionProtocol,
+/// Map<ResourceLocation, NetworkChannel>>` negotiated setup. A client
+/// must receive this before any modded `neoforge:*` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
-pub struct ModdedNetworkSetupPayload {
-    /// Negotiated protocol version.
-    pub protocol_version: i32,
-    /// `(channel, version)` pairs negotiated for configuration.
-    pub configuration_channels: Vec<(String, String)>,
-    /// `(channel, version)` pairs negotiated for play.
-    pub play_channels: Vec<(String, String)>,
+pub struct ModdedNetworkPayload {
+    /// Protocol -> negotiated channel entries, in wire order.
+    pub by_protocol: Vec<(ConnectionProtocol, Vec<NetworkChannelEntry>)>,
 }
 
-impl ModdedNetworkSetupPayload {
+/// Legacy name for [`ModdedNetworkPayload`] (its channel is
+/// `neoforge:network`, not `neoforge:modded_network_setup`).
+pub type ModdedNetworkSetupPayload = ModdedNetworkPayload;
+
+impl ModdedNetworkPayload {
     /// Channel this payload travels on.
-    pub const CHANNEL: &'static str = CHANNEL_NEOFORGE_MODDED_NETWORK_SETUP;
+    pub const CHANNEL: &'static str = CHANNEL_NEOFORGE_NETWORK;
+
+    /// Builds a setup from configuration and play `(channel, version)`
+    /// pairs.
+    pub fn from_configuration_and_play(
+        configuration_channels: &[(String, String)],
+        play_channels: &[(String, String)],
+    ) -> Self {
+        let entries = |pairs: &[(String, String)]| {
+            pairs
+                .iter()
+                .map(|(channel, version)| {
+                    NetworkChannelEntry::new(channel.clone(), version.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        Self {
+            by_protocol: vec![
+                (
+                    ConnectionProtocol::Configuration,
+                    entries(configuration_channels),
+                ),
+                (ConnectionProtocol::Play, entries(play_channels)),
+            ],
+        }
+    }
+
+    /// Negotiates a setup from a client's
+    /// [`ModdedNetworkQueryPayload`]: every offered component is
+    /// accepted at its offered version (all optional and common
+    /// NeoForge channels included), echoed per protocol. Channels the
+    /// client did not offer are never added.
+    pub fn from_query(query: &ModdedNetworkQueryPayload) -> Self {
+        Self {
+            by_protocol: query
+                .by_protocol
+                .iter()
+                .map(|(protocol, components)| {
+                    (
+                        *protocol,
+                        components
+                            .iter()
+                            .map(|component| {
+                                NetworkChannelEntry::new(
+                                    component.id.clone(),
+                                    component.version.clone(),
+                                )
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Alias for [`Self::from_query`].
+    pub fn negotiate(query: &ModdedNetworkQueryPayload) -> Self {
+        Self::from_query(query)
+    }
+
+    /// Channel entries negotiated for `protocol` (empty when absent).
+    pub fn entries_for(&self, protocol: ConnectionProtocol) -> &[NetworkChannelEntry] {
+        self.by_protocol
+            .iter()
+            .find(|(proto, _)| *proto == protocol)
+            .map_or(&[], |(_, entries)| entries.as_slice())
+    }
+
+    /// Negotiated channel ids for `protocol`, in wire order.
+    pub fn channel_ids(&self, protocol: ConnectionProtocol) -> Vec<String> {
+        self.entries_for(protocol)
+            .iter()
+            .map(|entry| entry.channel.clone())
+            .collect()
+    }
+
+    /// Whether `id` was negotiated under `protocol`.
+    pub fn offers(&self, protocol: ConnectionProtocol, id: &str) -> bool {
+        self.entries_for(protocol)
+            .iter()
+            .any(|entry| entry.channel == id)
+    }
 
     /// Encodes the raw payload body (no channel string, no frame).
     pub fn encode(&self) -> Vec<u8> {
         let mut w = WireWriter::new();
-        w.write_varint(self.protocol_version);
-        write_count(&mut w, self.configuration_channels.len());
-        for (channel, version) in &self.configuration_channels {
-            w.write_string(channel);
-            w.write_string(version);
-        }
-        write_count(&mut w, self.play_channels.len());
-        for (channel, version) in &self.play_channels {
-            w.write_string(channel);
-            w.write_string(version);
+        write_count(&mut w, self.by_protocol.len());
+        for (protocol, entries) in &self.by_protocol {
+            w.write_varint(protocol.ordinal());
+            write_count(&mut w, entries.len());
+            for entry in entries {
+                w.write_string(&entry.channel);
+                w.write_string(&entry.network_channel.id);
+                w.write_string(&entry.network_channel.chosen_version);
+            }
         }
         w.into_bytes()
     }
 
     /// Decodes a raw payload body produced by [`Self::encode`],
-    /// rejecting truncation, negative counts, invalid channel
-    /// identifiers, and trailing bytes.
+    /// rejecting truncation, negative counts, unknown protocol
+    /// ordinals, invalid identifiers, duplicate protocols, and
+    /// trailing bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
         let mut r = WireReader::new(bytes);
-        let protocol_version = r.read_varint()?;
-        let configuration_channels = Self::read_pairs(&mut r)?;
-        let play_channels = Self::read_pairs(&mut r)?;
-        finish(&r)?;
-        Ok(Self {
-            protocol_version,
-            configuration_channels,
-            play_channels,
-        })
-    }
-
-    fn read_pairs(r: &mut WireReader<'_>) -> Result<Vec<(String, String)>, ProtoError> {
-        let count = read_count(r)?;
-        let mut pairs = Vec::new();
-        for _ in 0..count {
-            let channel = read_namespaced(r)?;
-            let version = r.read_string()?;
-            pairs.push((channel, version));
+        let outer_count = read_count(&mut r)?;
+        let mut by_protocol: Vec<(ConnectionProtocol, Vec<NetworkChannelEntry>)> = Vec::new();
+        for _ in 0..outer_count {
+            let protocol = read_protocol(&mut r)?;
+            if by_protocol.iter().any(|(seen, _)| *seen == protocol) {
+                return Err(ProtoError::InvalidData);
+            }
+            let inner_count = read_count(&mut r)?;
+            let mut entries = Vec::new();
+            for _ in 0..inner_count {
+                let channel = read_namespaced(&mut r)?;
+                let id = read_namespaced(&mut r)?;
+                let chosen_version = r.read_string()?;
+                entries.push(NetworkChannelEntry {
+                    channel,
+                    network_channel: NetworkChannel { id, chosen_version },
+                });
+            }
+            by_protocol.push((protocol, entries));
         }
-        Ok(pairs)
+        finish(&r)?;
+        Ok(Self { by_protocol })
     }
 
     /// Wraps the payload as a custom payload on [`Self::CHANNEL`].
@@ -383,51 +734,51 @@ impl ModdedNetworkSetupPayload {
     }
 }
 
-/// One known-data-map key: a registry identifier and a data-map
-/// identifier within it.
+/// One known-data-map key: a registry identifier, a data-map
+/// identifier within it, and the synced version string.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct KnownDataMapKey {
     /// Registry identifier (`ns:path`).
     pub registry: String,
     /// Data-map identifier (`ns:path`).
     pub id: String,
+    /// Synced version string for this data map.
+    pub synced_version: String,
 }
 
 impl KnownDataMapKey {
-    /// Encodes the raw key (registry string + id string).
+    /// Encodes the raw item (id string + synced-version string); the
+    /// registry is carried by the enclosing map entry.
     pub fn encode(&self) -> Vec<u8> {
         let mut w = WireWriter::new();
-        self.write_to(&mut w);
+        w.write_string(&self.id);
+        w.write_string(&self.synced_version);
         w.into_bytes()
     }
 
-    /// Decodes a raw key produced by [`Self::encode`], rejecting
-    /// truncation, invalid identifiers, and trailing bytes.
+    /// Decodes a raw item produced by [`Self::encode`] with an empty
+    /// registry (the registry only exists on the enclosing map entry).
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
         let mut r = WireReader::new(bytes);
-        let key = Self::read_from(&mut r)?;
+        let id = read_namespaced(&mut r)?;
+        let synced_version = r.read_string()?;
         finish(&r)?;
-        Ok(key)
-    }
-
-    fn write_to(&self, w: &mut WireWriter) {
-        w.write_string(&self.registry);
-        w.write_string(&self.id);
-    }
-
-    fn read_from(r: &mut WireReader<'_>) -> Result<Self, ProtoError> {
-        let registry = read_namespaced(r)?;
-        let id = read_namespaced(r)?;
-        Ok(Self { registry, id })
+        Ok(Self {
+            registry: String::new(),
+            id,
+            synced_version,
+        })
     }
 }
 
 /// `neoforge:known_registry_data_maps` payload (and the body of its
-/// `neoforge:known_registry_data_maps_reply` reply): the data-map keys
-/// the sender already knows.
+/// `neoforge:known_registry_data_maps_reply` reply):
+/// `Map<ResourceKey<Registry>, List<KnownDataMap>>` of the data maps
+/// the sender already knows. The empty map (`[0x00]`) means no custom
+/// data maps.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct KnownRegistryDataMapsPayload {
-    /// Known data-map keys.
+    /// Known data-map keys, grouped by registry on the wire.
     pub data_maps: Vec<KnownDataMapKey>,
 }
 
@@ -437,25 +788,64 @@ impl KnownRegistryDataMapsPayload {
     /// Reply channel (C2S) carrying the same body shape.
     pub const REPLY_CHANNEL: &'static str = CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY;
 
-    /// Encodes the raw payload body (no channel string, no frame).
+    /// Whether no data maps are known (empty map, `[0x00]`).
+    pub fn is_empty(&self) -> bool {
+        self.data_maps.is_empty()
+    }
+
+    /// Encodes the raw payload body (no channel string, no frame),
+    /// grouping consecutive keys by registry in first-seen order.
     pub fn encode(&self) -> Vec<u8> {
-        let mut w = WireWriter::new();
-        write_count(&mut w, self.data_maps.len());
+        // Group by registry, preserving first-seen registry order and
+        // item order within each registry.
+        let mut registries: Vec<String> = Vec::new();
+        let mut grouped: Vec<Vec<&KnownDataMapKey>> = Vec::new();
         for key in &self.data_maps {
-            key.write_to(&mut w);
+            match registries.iter().position(|seen| seen == &key.registry) {
+                Some(index) => grouped[index].push(key),
+                None => {
+                    registries.push(key.registry.clone());
+                    grouped.push(vec![key]);
+                }
+            }
+        }
+        let mut w = WireWriter::new();
+        write_count(&mut w, registries.len());
+        for (registry, items) in registries.iter().zip(grouped.iter()) {
+            w.write_string(registry);
+            write_count(&mut w, items.len());
+            for item in items {
+                w.write_string(&item.id);
+                w.write_string(&item.synced_version);
+            }
         }
         w.into_bytes()
     }
 
     /// Decodes a raw payload body produced by [`Self::encode`],
-    /// rejecting truncation, negative counts, invalid identifiers, and
-    /// trailing bytes.
+    /// rejecting truncation, negative counts, invalid identifiers,
+    /// duplicate registries, and trailing bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
         let mut r = WireReader::new(bytes);
-        let count = read_count(&mut r)?;
+        let registry_count = read_count(&mut r)?;
         let mut data_maps = Vec::new();
-        for _ in 0..count {
-            data_maps.push(KnownDataMapKey::read_from(&mut r)?);
+        let mut seen_registries: Vec<String> = Vec::new();
+        for _ in 0..registry_count {
+            let registry = read_namespaced(&mut r)?;
+            if seen_registries.contains(&registry) {
+                return Err(ProtoError::InvalidData);
+            }
+            seen_registries.push(registry.clone());
+            let count = read_count(&mut r)?;
+            for _ in 0..count {
+                let id = read_namespaced(&mut r)?;
+                let synced_version = r.read_string()?;
+                data_maps.push(KnownDataMapKey {
+                    registry: registry.clone(),
+                    id,
+                    synced_version,
+                });
+            }
         }
         finish(&r)?;
         Ok(Self { data_maps })
@@ -474,6 +864,66 @@ impl KnownRegistryDataMapsPayload {
     /// Channel this payload travels on.
     pub fn channel(&self) -> &'static str {
         Self::CHANNEL
+    }
+}
+
+/// `neoforge:known_registry_data_maps_reply` payload: same body shape
+/// as [`KnownRegistryDataMapsPayload`], carried on the reply channel.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct KnownRegistryDataMapsReplyPayload {
+    /// Known data-map keys echoed back in the reply.
+    pub data_maps: Vec<KnownDataMapKey>,
+}
+
+impl KnownRegistryDataMapsReplyPayload {
+    /// Channel this payload travels on (C2S).
+    pub const CHANNEL: &'static str = CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY;
+
+    /// Encodes the raw payload body (no channel string, no frame).
+    pub fn encode(&self) -> Vec<u8> {
+        KnownRegistryDataMapsPayload {
+            data_maps: self.data_maps.clone(),
+        }
+        .encode()
+    }
+
+    /// Decodes a raw payload body produced by [`Self::encode`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let payload = KnownRegistryDataMapsPayload::decode(bytes)?;
+        Ok(Self {
+            data_maps: payload.data_maps,
+        })
+    }
+
+    /// Wraps the payload as a custom payload on [`Self::CHANNEL`].
+    pub fn to_custom_payload(&self) -> CustomPayloadPacket {
+        CustomPayloadPacket::new(Self::CHANNEL, self.encode())
+    }
+
+    /// Builds a reply mirroring a received known-data-maps payload.
+    pub fn mirror(payload: &KnownRegistryDataMapsPayload) -> Self {
+        Self {
+            data_maps: payload.data_maps.clone(),
+        }
+    }
+
+    /// Channel this payload travels on.
+    pub fn channel(&self) -> &'static str {
+        Self::CHANNEL
+    }
+}
+
+impl From<&KnownRegistryDataMapsPayload> for KnownRegistryDataMapsReplyPayload {
+    fn from(payload: &KnownRegistryDataMapsPayload) -> Self {
+        Self::mirror(payload)
+    }
+}
+
+impl From<KnownRegistryDataMapsPayload> for KnownRegistryDataMapsReplyPayload {
+    fn from(payload: KnownRegistryDataMapsPayload) -> Self {
+        Self {
+            data_maps: payload.data_maps,
+        }
     }
 }
 
@@ -605,27 +1055,58 @@ impl FrozenRegistrySyncCompletedPayload {
     }
 }
 
+/// Builds the ordered S2C Configuration custom-payload burst that
+/// answers a client's [`ModdedNetworkQueryPayload`]:
+/// `neoforge:network` first (a client disconnects if any modded
+/// payload arrives before negotiation), then `c:version` and
+/// `c:register` for the configuration protocol. When the client
+/// offered `neoforge:frozen_registry_sync_start` in its configuration
+/// components, an empty frozen-registry sync start + completed pair
+/// follows; when it offered `neoforge:known_registry_data_maps`, an
+/// empty known-data-maps payload follows.
+pub fn neoforge_1_21_1_negotiated_burst(
+    query: &ModdedNetworkQueryPayload,
+) -> Vec<CustomPayloadPacket> {
+    let setup = ModdedNetworkPayload::from_query(query);
+    let mut burst = vec![
+        setup.to_custom_payload(),
+        CommonVersionPayload::default().to_custom_payload(),
+        CommonRegisterPayload::configuration(setup.channel_ids(ConnectionProtocol::Configuration))
+            .to_custom_payload(),
+    ];
+    if query.offers(
+        ConnectionProtocol::Configuration,
+        CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
+    ) {
+        burst.push(FrozenRegistrySyncStartPayload::default().to_custom_payload());
+        burst.push(FrozenRegistrySyncCompletedPayload.to_custom_payload());
+    }
+    if query.offers(
+        ConnectionProtocol::Configuration,
+        CHANNEL_NEOFORGE_KNOWN_DATA_MAPS,
+    ) {
+        burst.push(KnownRegistryDataMapsPayload::default().to_custom_payload());
+    }
+    burst
+}
+
 /// Builds the clean ordered S2C Configuration custom-payload sequence
-/// for the NeoForge 1.21.1 handshake: `c:version`,
-/// `neoforge:modded_network_setup`, `neoforge:known_registry_data_maps`,
+/// for the NeoForge 1.21.1 handshake from explicit configuration/play
+/// channel pairs: `neoforge:network`, `c:version`, `c:register`
+/// (configuration), `neoforge:known_registry_data_maps`,
 /// `neoforge:frozen_registry_sync_start`, then
-/// `neoforge:frozen_registry_sync_completed`.
-///
-/// The setup payload carries `config_channels` / `play_channels` at
-/// protocol version 1; the known-data-maps and frozen-registry-sync
-/// start payloads are empty in this burst.
+/// `neoforge:frozen_registry_sync_completed`. The known-data-maps and
+/// frozen-registry-sync start payloads are empty in this burst.
 pub fn neoforge_1_21_1_config_handshake_burst(
     config_channels: &[(String, String)],
     play_channels: &[(String, String)],
 ) -> Vec<CustomPayloadPacket> {
+    let setup = ModdedNetworkPayload::from_configuration_and_play(config_channels, play_channels);
     vec![
+        setup.to_custom_payload(),
         CommonVersionPayload::default().to_custom_payload(),
-        ModdedNetworkSetupPayload {
-            protocol_version: 1,
-            configuration_channels: config_channels.to_vec(),
-            play_channels: play_channels.to_vec(),
-        }
-        .to_custom_payload(),
+        CommonRegisterPayload::configuration(setup.channel_ids(ConnectionProtocol::Configuration))
+            .to_custom_payload(),
         KnownRegistryDataMapsPayload::default().to_custom_payload(),
         FrozenRegistrySyncStartPayload::default().to_custom_payload(),
         FrozenRegistrySyncCompletedPayload.to_custom_payload(),

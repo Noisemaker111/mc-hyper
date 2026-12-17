@@ -1,0 +1,501 @@
+//! Real NeoForge 1.21.1 Configuration handshake E2E over loopback TCP:
+//! brand-triggered empty `neoforge:register` query, structured client
+//! reply, `neoforge:network` negotiation burst, deferred registries +
+//! `FinishConfiguration`, then Play login, chunk decode, and live play.
+//! Negative controls prove a vanilla client receives zero `neoforge:*`
+//! / `c:*` packets and that a malformed `neoforge:register` payload
+//! does not crash the server.
+
+use std::io::Write as _;
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+use mchyper_proto::codec::{
+    BlockPos as WireBlockPos, DEFAULT_MAX_PACKET_BYTES, RawFrame, WireWriter,
+    encode_compressed_frame, encode_frame, read_compressed_frame_from, read_frame_from,
+};
+use mchyper_proto::neoforge_1_21_1::{
+    CHANNEL_COMMON_REGISTER, CHANNEL_COMMON_VERSION,
+    CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED, CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
+    CHANNEL_NEOFORGE_KNOWN_DATA_MAPS, CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY,
+    CHANNEL_NEOFORGE_NETWORK, CHANNEL_NEOFORGE_REGISTER, CommonRegisterPayload,
+    CommonVersionPayload, ConnectionProtocol, FrozenRegistrySyncCompletedPayload,
+    KnownRegistryDataMapsPayload, ModdedNetworkComponent, ModdedNetworkPayload,
+    ModdedNetworkQueryPayload, PacketFlow,
+};
+use mchyper_proto::packets::{
+    AcknowledgeFinishConfiguration, BlockUpdate, ChunkDataPacket, FinishConfiguration, Handshake,
+    LoginAcknowledged, LoginStart, LoginSuccess, Packet, ProtocolVersion, SetCompression,
+    SynchronizePlayerPosition,
+};
+use mchyper_proto::plugin_channel::CustomPayloadPacket;
+use mchyper_proto::vanilla_1_21_1::{
+    AcknowledgeBlockChangeS2C, ChunkBatchFinishedS2C, ChunkBatchReceivedC2S, ChunkBatchStartS2C,
+    ConfirmTeleportationC2S, PlayKeepAliveC2S, PlayKeepAliveS2C, PlayerActionC2S, RegistryDataS2C,
+    SelectKnownPacksC2S, SelectKnownPacksS2C, SystemChatMessageS2C, UpdateTagsS2C,
+    VanillaPlayLoginS2C,
+};
+use mchyper_server::vanilla_session::{
+    CHANNEL_COMMON_REGISTER_NAME, CHANNEL_COMMON_VERSION_NAME, CHANNEL_NEOFORGE_NETWORK_NAME,
+    CONFIG_CUSTOM_PAYLOAD_C2S_ID, CONFIG_CUSTOM_PAYLOAD_S2C_ID, PLAY_KEEP_ALIVE_ID,
+    VanillaSessionConfig, VanillaSessionServer,
+};
+
+struct Client {
+    stream: TcpStream,
+    threshold: Option<i32>,
+}
+
+impl Client {
+    fn connect(addr: SocketAddr) -> Self {
+        let stream = TcpStream::connect(addr).expect("connect client");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .expect("read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(15)))
+            .expect("write timeout");
+        stream.set_nodelay(true).expect("set nodelay");
+        Self {
+            stream,
+            threshold: None,
+        }
+    }
+
+    fn send<P: Packet>(&mut self, packet: &P) {
+        let frame = match self.threshold {
+            Some(thr) => {
+                encode_compressed_frame(P::ID, &packet.encode(), thr).expect("encode compressed")
+            }
+            None => encode_frame(P::ID, &packet.encode()),
+        };
+        self.stream.write_all(&frame).expect("send packet");
+        self.stream.flush().expect("flush packet");
+    }
+
+    fn send_raw(&mut self, packet_id: i32, payload: &[u8]) {
+        let frame = match self.threshold {
+            Some(thr) => {
+                encode_compressed_frame(packet_id, payload, thr).expect("encode compressed raw")
+            }
+            None => encode_frame(packet_id, payload),
+        };
+        self.stream.write_all(&frame).expect("send raw packet");
+        self.stream.flush().expect("flush raw packet");
+    }
+
+    fn send_custom(&mut self, packet: &CustomPayloadPacket) {
+        self.send_raw(CONFIG_CUSTOM_PAYLOAD_C2S_ID, &packet.encode());
+    }
+
+    fn read_raw(&mut self) -> RawFrame {
+        match self.threshold {
+            Some(thr) => {
+                read_compressed_frame_from(&mut self.stream, thr, DEFAULT_MAX_PACKET_BYTES)
+                    .expect("read compressed frame")
+            }
+            None => {
+                read_frame_from(&mut self.stream, DEFAULT_MAX_PACKET_BYTES).expect("read frame")
+            }
+        }
+    }
+
+    fn read_typed<P: Packet>(&mut self) -> P {
+        let frame = self.read_raw();
+        assert_eq!(frame.packet_id, P::ID, "packet id mismatch");
+        P::decode(&frame.payload).expect("decode packet")
+    }
+
+    fn read_custom(&mut self) -> CustomPayloadPacket {
+        let frame = self.read_raw();
+        assert_eq!(
+            frame.packet_id, CONFIG_CUSTOM_PAYLOAD_S2C_ID,
+            "expected a Configuration CustomPayloadS2C"
+        );
+        CustomPayloadPacket::decode(&frame.payload).expect("decode server custom payload")
+    }
+}
+
+fn brand_payload(brand: &str) -> CustomPayloadPacket {
+    let mut w = WireWriter::new();
+    w.write_string(brand);
+    CustomPayloadPacket::new("minecraft:brand", w.into_bytes())
+}
+
+fn login_to_configuration(
+    client: &mut Client,
+    addr: SocketAddr,
+    name: &str,
+    uuid_byte: u8,
+) -> Vec<mchyper_proto::vanilla_1_21_1::KnownPack> {
+    client.send(&Handshake {
+        protocol_version: ProtocolVersion::V1_21_1.get(),
+        server_addr: "127.0.0.1".to_owned(),
+        server_port: addr.port(),
+        next_state: 2,
+    });
+    let uuid = [uuid_byte; 16];
+    client.send(&LoginStart {
+        name: name.to_owned(),
+        uuid,
+    });
+    let compression: SetCompression = client.read_typed();
+    assert_eq!(compression.threshold, 256);
+    client.threshold = Some(compression.threshold);
+    let success: LoginSuccess = client.read_typed();
+    assert_eq!((success.uuid, success.username.as_str()), (uuid, name));
+    client.send(&LoginAcknowledged);
+    let packs: SelectKnownPacksS2C = client.read_typed();
+    assert!(!packs.packs.is_empty(), "known packs must be offered");
+    packs.packs
+}
+
+fn read_registries_tags_finish(client: &mut Client) {
+    for _ in 0..11 {
+        let registry: RegistryDataS2C = client.read_typed();
+        assert!(
+            !registry.entries.is_empty(),
+            "registry {} entries",
+            registry.registry_id
+        );
+    }
+    let _tags: UpdateTagsS2C = client.read_typed();
+    let _finish: FinishConfiguration = client.read_typed();
+}
+
+/// Reads the exact desktop Play join burst and returns the sync packet.
+fn read_play_burst(client: &mut Client, chunk_count: usize) -> SynchronizePlayerPosition {
+    let login: VanillaPlayLoginS2C = client.read_typed();
+    assert_ne!(login.entity_id, 0);
+    let _spawn: mchyper_proto::vanilla_1_21_1::SetDefaultSpawnPositionS2C = client.read_typed();
+    let _held: mchyper_proto::vanilla_1_21_1::SetHeldItemS2C = client.read_typed();
+    let _event: mchyper_proto::vanilla_1_21_1::GameEventS2C = client.read_typed();
+    let _center: mchyper_proto::packets::SetCenterChunk = client.read_typed();
+    let _batch_start: ChunkBatchStartS2C = client.read_typed();
+    for _ in 0..chunk_count {
+        let chunk: ChunkDataPacket = client.read_typed();
+        assert!(
+            !chunk.section_data.is_empty(),
+            "chunk section data must decode non-empty"
+        );
+    }
+    let batch_finished: ChunkBatchFinishedS2C = client.read_typed();
+    assert_eq!(
+        batch_finished.batch_size,
+        i32::try_from(chunk_count).expect("chunk count fits i32")
+    );
+    let sync: SynchronizePlayerPosition = client.read_typed();
+    let keep_alive: PlayKeepAliveS2C = client.read_typed();
+    assert_eq!(keep_alive.keep_alive_id, PLAY_KEEP_ALIVE_ID);
+    sync
+}
+
+fn wait_until<F>(what: &str, mut condition: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if condition() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn component(
+    id: &str,
+    version: &str,
+    flow: Option<PacketFlow>,
+    optional: bool,
+) -> ModdedNetworkComponent {
+    ModdedNetworkComponent::new(id, version, flow, optional)
+}
+
+#[test]
+fn neoforge_1_21_1_configuration_handshake_reaches_live_play() {
+    assert_eq!(CHANNEL_NEOFORGE_NETWORK_NAME, "neoforge:network");
+    assert_eq!(CHANNEL_COMMON_VERSION_NAME, "c:version");
+    assert_eq!(CHANNEL_COMMON_REGISTER_NAME, "c:register");
+
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig::default())
+        .expect("start server");
+    let addr = server.addr();
+    let chunk_count = server.chunk_packets().len();
+    assert!(chunk_count > 0, "spawn chunks must stream");
+    let mut client = Client::connect(addr);
+
+    let packs = login_to_configuration(&mut client, addr, "NeoForgeSteve", 31);
+
+    // Brand identifies a NeoForge client -> server immediately sends
+    // the empty neoforge:register query and defers FinishConfiguration.
+    client.send_custom(&brand_payload("neoforge"));
+    let query = client.read_custom();
+    assert_eq!(query.channel, CHANNEL_NEOFORGE_REGISTER);
+    assert_eq!(
+        query.data,
+        vec![0x00],
+        "empty ModdedNetworkQueryPayload trigger"
+    );
+
+    // Client answers with its structured registrations, including the
+    // frozen-registry-sync and known-data-maps channels.
+    let client_query = ModdedNetworkQueryPayload::from_configuration_and_play(
+        vec![
+            component(
+                "neoforge:config_file",
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+            component(
+                CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+            component(
+                CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED,
+                "1",
+                None,
+                true,
+            ),
+            component(
+                CHANNEL_NEOFORGE_KNOWN_DATA_MAPS,
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+            component(
+                CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY,
+                "1",
+                Some(PacketFlow::Serverbound),
+                true,
+            ),
+        ],
+        vec![
+            component("neoforge:split", "1", None, true),
+            component("mymod:play_sync", "1", Some(PacketFlow::Clientbound), true),
+        ],
+    );
+    client.send_custom(&client_query.to_custom_payload());
+
+    // Server must send neoforge:network BEFORE any modded payload,
+    // then c:version + c:register, then the offered sync channels.
+    let network_packet = client.read_custom();
+    assert_eq!(network_packet.channel, CHANNEL_NEOFORGE_NETWORK);
+    let setup =
+        ModdedNetworkPayload::decode(&network_packet.data).expect("decode neoforge:network");
+    assert!(setup.offers(
+        ConnectionProtocol::Configuration,
+        CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START
+    ));
+    assert!(setup.offers(
+        ConnectionProtocol::Configuration,
+        CHANNEL_NEOFORGE_KNOWN_DATA_MAPS
+    ));
+    assert!(setup.offers(ConnectionProtocol::Play, "mymod:play_sync"));
+    assert_eq!(
+        setup.entries_for(ConnectionProtocol::Configuration)[0]
+            .network_channel
+            .chosen_version,
+        "1"
+    );
+
+    let version_packet = client.read_custom();
+    assert_eq!(version_packet.channel, CHANNEL_COMMON_VERSION);
+    assert_eq!(
+        CommonVersionPayload::decode(&version_packet.data),
+        Ok(CommonVersionPayload::default())
+    );
+
+    let register_packet = client.read_custom();
+    assert_eq!(register_packet.channel, CHANNEL_COMMON_REGISTER);
+    let register = CommonRegisterPayload::decode(&register_packet.data).expect("decode c:register");
+    assert_eq!(register.version, 1);
+    assert_eq!(register.protocol, "configuration");
+    assert!(
+        register
+            .channels
+            .contains(&CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START.to_owned())
+    );
+
+    let frozen_start = client.read_custom();
+    assert_eq!(
+        frozen_start.channel,
+        CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START
+    );
+    assert_eq!(frozen_start.data, vec![0x00]);
+
+    let frozen_completed = client.read_custom();
+    assert_eq!(
+        frozen_completed.channel,
+        CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED
+    );
+    assert!(frozen_completed.data.is_empty());
+    assert_eq!(
+        FrozenRegistrySyncCompletedPayload::decode(&frozen_completed.data),
+        Ok(FrozenRegistrySyncCompletedPayload)
+    );
+
+    let known = client.read_custom();
+    assert_eq!(known.channel, CHANNEL_NEOFORGE_KNOWN_DATA_MAPS);
+    assert_eq!(
+        KnownRegistryDataMapsPayload::decode(&known.data),
+        Ok(KnownRegistryDataMapsPayload::default())
+    );
+
+    // Client-side handshake replies are accepted silently (no bogus
+    // minecraft:register echo): the next server packets must be the
+    // registries after SelectKnownPacks, proving nothing extra queued.
+    client.send_custom(&CommonVersionPayload::default().to_custom_payload());
+    client.send_custom(
+        &CommonRegisterPayload::configuration(vec![CHANNEL_NEOFORGE_NETWORK.to_owned()])
+            .to_custom_payload(),
+    );
+    client.send_custom(&FrozenRegistrySyncCompletedPayload.to_custom_payload());
+    client.send_custom(&KnownRegistryDataMapsPayload::default().to_custom_payload_reply());
+
+    client.send(&SelectKnownPacksC2S { packs });
+    read_registries_tags_finish(&mut client);
+    client.send(&AcknowledgeFinishConfiguration);
+
+    // Play login + chunk decode + live play over the negotiated socket.
+    let sync = read_play_burst(&mut client, chunk_count);
+    assert_eq!((sync.x, sync.y, sync.z), (0.5, 82.0, 0.5));
+    // A real-config client (brand seen + vanilla known pack) also
+    // receives the "joined the game" system chat after keep-alive.
+    let joined: SystemChatMessageS2C = client.read_typed();
+    assert!(
+        String::from_utf8_lossy(&joined.content_nbt).contains("joined the game"),
+        "join chat must follow the burst for real-config clients"
+    );
+
+    client.send(&ConfirmTeleportationC2S {
+        teleport_id: sync.teleport_id,
+    });
+    client.send(&ChunkBatchReceivedC2S {
+        chunks_per_tick: 5.0,
+    });
+    client.send(&PlayKeepAliveC2S {
+        keep_alive_id: PLAY_KEEP_ALIVE_ID,
+    });
+    wait_until("play confirmations counted", || {
+        server.teleports_confirmed() >= 1
+            && server.chunk_batches_acked() >= 1
+            && server.keep_alives_acked() >= 1
+    });
+
+    // Non-zero gameplay mutation round-trips through the live world.
+    let break_pos = WireBlockPos::new(6, 64, 6);
+    client.send(&PlayerActionC2S {
+        status: 2,
+        location: break_pos,
+        face: 1,
+        sequence: 11,
+    });
+    let ack: AcknowledgeBlockChangeS2C = client.read_typed();
+    assert_eq!(ack.sequence, 11);
+    let update: BlockUpdate = client.read_typed();
+    assert_eq!((update.pos, update.block_state_id), (break_pos, 0));
+    assert_eq!(server.block_state(break_pos), Some(0));
+
+    // Negotiated channels recorded the structured handshake.
+    let negotiated = server.negotiated_channels();
+    assert!(
+        negotiated.contains(&CHANNEL_NEOFORGE_REGISTER.to_owned()),
+        "neoforge:register recorded: {negotiated:?}"
+    );
+    assert!(
+        negotiated.contains(&CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START.to_string()),
+        "offered sync channel recorded: {negotiated:?}"
+    );
+    server.shutdown();
+}
+
+#[test]
+fn vanilla_client_receives_zero_neoforge_or_common_packets() {
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig::default())
+        .expect("start server");
+    let addr = server.addr();
+    let chunk_count = server.chunk_packets().len();
+    assert!(chunk_count > 0);
+    let mut client = Client::connect(addr);
+
+    let packs = login_to_configuration(&mut client, addr, "VanillaSteve", 32);
+
+    // Vanilla brand: server must send nothing back for it.
+    client.send_custom(&brand_payload("vanilla"));
+    client.send(&SelectKnownPacksC2S { packs });
+
+    // Configuration packets are exactly 11 registries + tags + finish;
+    // any neoforge:*/c:* custom payload would break these typed reads
+    // (and the raw id check below catches it explicitly).
+    let mut config_ids = Vec::new();
+    for _ in 0..11 {
+        let frame = client.read_raw();
+        assert_eq!(
+            frame.packet_id,
+            RegistryDataS2C::ID,
+            "vanilla client must receive registries, never neoforge/c payloads"
+        );
+        config_ids.push(frame.packet_id);
+        let registry = RegistryDataS2C::decode(&frame.payload).expect("decode registry");
+        assert!(!registry.entries.is_empty());
+    }
+    let tags_frame = client.read_raw();
+    assert_eq!(tags_frame.packet_id, UpdateTagsS2C::ID);
+    config_ids.push(tags_frame.packet_id);
+    let finish_frame = client.read_raw();
+    assert_eq!(finish_frame.packet_id, FinishConfiguration::ID);
+    config_ids.push(finish_frame.packet_id);
+    assert!(
+        !config_ids.contains(&CONFIG_CUSTOM_PAYLOAD_S2C_ID),
+        "vanilla client received a custom payload in Configuration: {config_ids:?}"
+    );
+
+    client.send(&AcknowledgeFinishConfiguration);
+    let sync = read_play_burst(&mut client, chunk_count);
+    assert_eq!((sync.x, sync.y, sync.z), (0.5, 82.0, 0.5));
+    assert!(
+        server.negotiated_channels().is_empty(),
+        "vanilla brand must negotiate no channels: {:?}",
+        server.negotiated_channels()
+    );
+    server.shutdown();
+}
+
+#[test]
+fn malformed_neoforge_register_payload_does_not_crash_server() {
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig::default())
+        .expect("start server");
+    let addr = server.addr();
+    let chunk_count = server.chunk_packets().len();
+    assert!(chunk_count > 0);
+    let mut client = Client::connect(addr);
+
+    let packs = login_to_configuration(&mut client, addr, "BrokenSteve", 33);
+
+    // Truncated structured query: map count 2, configuration ordinal,
+    // component count 5, then dangling invalid bytes. This is neither
+    // a valid ModdedNetworkQueryPayload nor a legacy NUL list.
+    let malformed = CustomPayloadPacket::new(
+        CHANNEL_NEOFORGE_REGISTER,
+        vec![0x02, 0x04, 0x05, 0xFF, 0xFE],
+    );
+    client.send_custom(&malformed);
+
+    // The connection must survive: SelectKnownPacks still flows to
+    // registries + FinishConfiguration and into Play login.
+    client.send(&SelectKnownPacksC2S { packs });
+    read_registries_tags_finish(&mut client);
+    client.send(&AcknowledgeFinishConfiguration);
+    let login: VanillaPlayLoginS2C = client.read_typed();
+    assert_ne!(
+        login.entity_id, 0,
+        "server must reach Play after malformed payload"
+    );
+    let _ = chunk_count;
+    server.shutdown();
+}

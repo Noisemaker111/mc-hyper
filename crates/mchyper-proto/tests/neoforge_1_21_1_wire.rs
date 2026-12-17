@@ -1,9 +1,9 @@
-//! Wire compliance for the NeoForge 1.21.1 Configuration handshake
-//! codecs in `neoforge_1_21_1`. Every payload round-trips non-zero
-//! input through encode -> decode -> equality and through
+//! Wire compliance for the real NeoForge 21.1.267 Configuration
+//! handshake codecs in `neoforge_1_21_1`. Every payload round-trips
+//! non-zero input through encode -> decode -> equality and through
 //! `CustomPayloadPacket::encode`/`decode` wrapping; truncated,
-//! trailing-garbage, negative-count, and invalid-identifier input is
-//! rejected.
+//! trailing-garbage, negative-count, invalid-identifier, invalid-ordinal,
+//! and invalid-boolean input is rejected.
 
 use std::fmt::Debug;
 
@@ -14,10 +14,14 @@ use mchyper_proto::neoforge_1_21_1::{
     CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED, CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
     CHANNEL_NEOFORGE_KNOWN_DATA_MAPS, CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY,
     CHANNEL_NEOFORGE_MODDED_NETWORK_QUERY, CHANNEL_NEOFORGE_MODDED_NETWORK_SETUP,
-    CHANNEL_NEOFORGE_SYNC_TIERS, CommonRegisterPayload, CommonVersionPayload, ConfigFilePayload,
+    CHANNEL_NEOFORGE_NETWORK, CHANNEL_NEOFORGE_REGISTER, CHANNEL_NEOFORGE_SYNC_TIERS,
+    COMMON_PROTOCOL_CONFIGURATION, COMMON_PROTOCOL_PLAY, CommonRegisterPayload,
+    CommonVersionPayload, ConfigFilePayload, ConnectionProtocol,
     FrozenRegistrySyncCompletedPayload, FrozenRegistrySyncStartPayload, KnownDataMapKey,
-    KnownRegistryDataMapsPayload, ModdedNetworkComponent, ModdedNetworkQueryPayload,
-    ModdedNetworkSetupPayload, neoforge_1_21_1_config_handshake_burst,
+    KnownRegistryDataMapsPayload, KnownRegistryDataMapsReplyPayload, ModdedNetworkComponent,
+    ModdedNetworkPayload, ModdedNetworkQueryPayload, ModdedNetworkSetupPayload, NetworkChannel,
+    NetworkChannelEntry, PacketFlow, neoforge_1_21_1_config_handshake_burst,
+    neoforge_1_21_1_negotiated_burst,
 };
 use mchyper_proto::plugin_channel::CustomPayloadPacket;
 
@@ -47,30 +51,35 @@ fn check<T: Debug + PartialEq>(
     assert_eq!(decode(&trailing), Err(ProtoError::TrailingBytes));
     let mut truncated = encoded;
     truncated.pop();
-    assert!(decode(&truncated).is_err(), "truncated body must be rejected");
+    assert!(
+        decode(&truncated).is_err(),
+        "truncated body must be rejected"
+    );
+    // Empty-body rejection is payload-specific (the completed marker):
+    // every payload here except FrozenRegistrySyncCompleted requires at
+    // least a count/version byte, so empty must be rejected.
     assert!(decode(&[]).is_err(), "empty body must be rejected");
 }
 
-fn component(id: &str, version: &str, optional: bool) -> ModdedNetworkComponent {
-    ModdedNetworkComponent {
-        id: id.to_owned(),
-        version: version.to_owned(),
-        optional,
-    }
+fn component(
+    id: &str,
+    version: &str,
+    flow: Option<PacketFlow>,
+    optional: bool,
+) -> ModdedNetworkComponent {
+    ModdedNetworkComponent::new(id, version, flow, optional)
 }
 
 #[test]
-fn channel_constants_are_exact() {
+fn channel_constants_are_exact_neoforge_21_1_267() {
     assert_eq!(CHANNEL_COMMON_REGISTER, "c:register");
     assert_eq!(CHANNEL_COMMON_VERSION, "c:version");
-    assert_eq!(
-        CHANNEL_NEOFORGE_MODDED_NETWORK_QUERY,
-        "neoforge:modded_network_query"
-    );
-    assert_eq!(
-        CHANNEL_NEOFORGE_MODDED_NETWORK_SETUP,
-        "neoforge:modded_network_setup"
-    );
+    // NOTE: `neoforge:register`, NOT `neoforge:modded_network_query`.
+    assert_eq!(CHANNEL_NEOFORGE_REGISTER, "neoforge:register");
+    assert_eq!(CHANNEL_NEOFORGE_MODDED_NETWORK_QUERY, "neoforge:register");
+    // NOTE: `neoforge:network`, NOT `neoforge:modded_network_setup`.
+    assert_eq!(CHANNEL_NEOFORGE_NETWORK, "neoforge:network");
+    assert_eq!(CHANNEL_NEOFORGE_MODDED_NETWORK_SETUP, "neoforge:network");
     assert_eq!(
         CHANNEL_NEOFORGE_KNOWN_DATA_MAPS,
         "neoforge:known_registry_data_maps"
@@ -92,6 +101,36 @@ fn channel_constants_are_exact() {
 }
 
 #[test]
+fn protocol_and_flow_ordinals_are_exact() {
+    assert_eq!(ConnectionProtocol::Handshaking.ordinal(), 0);
+    assert_eq!(ConnectionProtocol::Play.ordinal(), 1);
+    assert_eq!(ConnectionProtocol::Status.ordinal(), 2);
+    assert_eq!(ConnectionProtocol::Login.ordinal(), 3);
+    assert_eq!(ConnectionProtocol::Configuration.ordinal(), 4);
+    for protocol in ConnectionProtocol::ALL {
+        assert_eq!(
+            ConnectionProtocol::from_ordinal(protocol.ordinal()),
+            Ok(protocol)
+        );
+    }
+    assert_eq!(
+        ConnectionProtocol::from_ordinal(-1),
+        Err(ProtoError::InvalidData)
+    );
+    assert_eq!(
+        ConnectionProtocol::from_ordinal(5),
+        Err(ProtoError::InvalidData)
+    );
+    assert_eq!(ConnectionProtocol::Configuration.id(), "configuration");
+    assert_eq!(ConnectionProtocol::Play.id(), "play");
+
+    assert_eq!(PacketFlow::Serverbound.ordinal(), 0);
+    assert_eq!(PacketFlow::Clientbound.ordinal(), 1);
+    assert_eq!(PacketFlow::from_ordinal(2), Err(ProtoError::InvalidData));
+    assert_eq!(PacketFlow::from_ordinal(-1), Err(ProtoError::InvalidData));
+}
+
+#[test]
 fn common_version_roundtrips_and_defaults_to_1() {
     assert_eq!(CommonVersionPayload::default().versions, vec![1]);
     let value = CommonVersionPayload {
@@ -108,19 +147,21 @@ fn common_version_roundtrips_and_defaults_to_1() {
         CommonVersionPayload::decode(&CommonVersionPayload::default().encode()),
         Ok(CommonVersionPayload::default())
     );
-    let empty = CommonVersionPayload { versions: Vec::new() };
-    assert_eq!(
-        CommonVersionPayload::decode(&empty.encode()),
-        Ok(empty)
-    );
+    let empty = CommonVersionPayload {
+        versions: Vec::new(),
+    };
+    assert_eq!(CommonVersionPayload::decode(&empty.encode()), Ok(empty));
+    // Exact bytes: count 1 + version 1.
+    assert_eq!(CommonVersionPayload::default().encode(), vec![0x01, 0x01]);
 }
 
 #[test]
-fn common_register_roundtrips_channels() {
+fn common_register_carries_protocol_string_between_version_and_channels() {
     let value = CommonRegisterPayload {
         version: 1,
+        protocol: COMMON_PROTOCOL_CONFIGURATION.to_owned(),
         channels: vec![
-            "neoforge:modded_network_query".to_owned(),
+            "neoforge:register".to_owned(),
             "mymod:channel".to_owned(),
             "minecraft:brand".to_owned(),
         ],
@@ -134,15 +175,49 @@ fn common_register_roundtrips_channels() {
     );
     let decoded = CommonRegisterPayload::decode(&value.encode()).expect("decode");
     assert_eq!(decoded.version, 1);
+    assert_eq!(decoded.protocol, "configuration");
     assert_eq!(decoded.channels.len(), 3);
+
+    // Exact bytes: version, protocol string, count, channels.
+    let mut w = WireWriter::new();
+    w.write_varint(1);
+    w.write_string("play");
+    w.write_varint(1);
+    w.write_string("mymod:channel");
+    let play_value = CommonRegisterPayload::play(vec!["mymod:channel".to_owned()]);
+    assert_eq!(play_value.encode(), w.into_bytes());
+    assert_eq!(
+        CommonRegisterPayload::configuration(vec![]).protocol,
+        COMMON_PROTOCOL_CONFIGURATION
+    );
+    assert_eq!(
+        CommonRegisterPayload::play(vec![]).protocol,
+        COMMON_PROTOCOL_PLAY
+    );
+
+    // Unknown protocol ids are rejected.
+    let bad = CommonRegisterPayload {
+        version: 1,
+        protocol: "login".to_owned(),
+        channels: vec!["mymod:channel".to_owned()],
+    };
+    assert_eq!(
+        CommonRegisterPayload::decode(&bad.encode()),
+        Err(ProtoError::InvalidData)
+    );
 }
 
 #[test]
-fn modded_network_component_and_query_roundtrip() {
-    let single = component("mymod:channel", "1", true);
+fn modded_network_component_and_query_roundtrip_exact_map_shape() {
+    let single = component("mymod:channel", "1", Some(PacketFlow::Clientbound), true);
     assert_eq!(
         ModdedNetworkComponent::decode(&single.encode()),
         Ok(single.clone())
+    );
+    let no_flow = component("mymod:other", "2", None, false);
+    assert_eq!(
+        ModdedNetworkComponent::decode(&no_flow.encode()),
+        Ok(no_flow)
     );
     let mut trailing = single.encode();
     trailing.push(0x00);
@@ -151,65 +226,210 @@ fn modded_network_component_and_query_roundtrip() {
         Err(ProtoError::TrailingBytes)
     );
 
-    let value = ModdedNetworkQueryPayload {
-        configuration_components: vec![
-            component("neoforge:config_file", "1", true),
-            component("mymod:config_sync", "2", false),
+    let value = ModdedNetworkQueryPayload::from_configuration_and_play(
+        vec![
+            component(
+                "neoforge:config_file",
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+            component(
+                "neoforge:frozen_registry_sync_start",
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+            component("mymod:config_sync", "2", None, false),
         ],
-        play_components: vec![component("mymod:play_sync", "1", true)],
-    };
+        vec![component(
+            "mymod:play_sync",
+            "1",
+            Some(PacketFlow::Serverbound),
+            true,
+        )],
+    );
     check(
         &value,
         ModdedNetworkQueryPayload::encode,
         ModdedNetworkQueryPayload::decode,
         ModdedNetworkQueryPayload::to_custom_payload,
-        CHANNEL_NEOFORGE_MODDED_NETWORK_QUERY,
+        CHANNEL_NEOFORGE_REGISTER,
     );
     let decoded = ModdedNetworkQueryPayload::decode(&value.encode()).expect("decode");
-    assert!(!decoded.configuration_components[1].optional);
-    assert_eq!(decoded.play_components[0].id, "mymod:play_sync");
+    assert!(!decoded.configuration_components()[2].optional);
+    assert_eq!(decoded.play_components()[0].id, "mymod:play_sync");
+    assert_eq!(
+        decoded.play_components()[0].flow,
+        Some(PacketFlow::Serverbound)
+    );
+    assert!(decoded.offers(
+        ConnectionProtocol::Configuration,
+        "neoforge:frozen_registry_sync_start"
+    ));
+    assert!(!decoded.offers(ConnectionProtocol::Play, "neoforge:config_file"));
+
+    // Exact empty-query bytes (the S2C trigger): a single zero byte.
+    assert_eq!(ModdedNetworkQueryPayload::empty().encode(), vec![0x00]);
+    let packet = ModdedNetworkQueryPayload::empty_query_packet();
+    assert_eq!(packet.channel, "neoforge:register");
+    assert_eq!(packet.data, vec![0x00]);
+    assert_eq!(
+        ModdedNetworkQueryPayload::decode(&[0x00]),
+        Ok(ModdedNetworkQueryPayload::empty())
+    );
+
+    // Exact bytes for one play component: map count, protocol ordinal
+    // (play=1), component count, id, version, flow-present, flow, optional.
+    let mut w = WireWriter::new();
+    w.write_varint(1); // map count
+    w.write_varint(1); // play ordinal
+    w.write_varint(1); // component count
+    w.write_string("mymod:play_sync");
+    w.write_string("1");
+    w.write_bool(true);
+    w.write_varint(0); // serverbound
+    w.write_bool(true);
+    let one = ModdedNetworkQueryPayload {
+        by_protocol: vec![(
+            ConnectionProtocol::Play,
+            vec![component(
+                "mymod:play_sync",
+                "1",
+                Some(PacketFlow::Serverbound),
+                true,
+            )],
+        )],
+    };
+    assert_eq!(one.encode(), w.into_bytes());
 }
 
 #[test]
-fn modded_network_setup_roundtrips_pairs() {
-    let value = ModdedNetworkSetupPayload {
-        protocol_version: 1,
-        configuration_channels: vec![
-            ("neoforge:config_file".to_owned(), "1".to_owned()),
-            ("mymod:config_sync".to_owned(), "2".to_owned()),
+fn modded_network_payload_roundtrips_nested_maps() {
+    let value = ModdedNetworkPayload {
+        by_protocol: vec![
+            (
+                ConnectionProtocol::Configuration,
+                vec![
+                    NetworkChannelEntry::new("neoforge:config_file", "1"),
+                    NetworkChannelEntry {
+                        channel: "mymod:config_sync".to_owned(),
+                        network_channel: NetworkChannel::new("mymod:config_sync", "2"),
+                    },
+                ],
+            ),
+            (
+                ConnectionProtocol::Play,
+                vec![NetworkChannelEntry::new("mymod:play_sync", "1")],
+            ),
         ],
-        play_channels: vec![("mymod:play_sync".to_owned(), "1".to_owned())],
     };
     check(
         &value,
-        ModdedNetworkSetupPayload::encode,
-        ModdedNetworkSetupPayload::decode,
-        ModdedNetworkSetupPayload::to_custom_payload,
-        CHANNEL_NEOFORGE_MODDED_NETWORK_SETUP,
+        ModdedNetworkPayload::encode,
+        ModdedNetworkPayload::decode,
+        ModdedNetworkPayload::to_custom_payload,
+        CHANNEL_NEOFORGE_NETWORK,
     );
-    let decoded = ModdedNetworkSetupPayload::decode(&value.encode()).expect("decode");
-    assert_eq!(decoded.protocol_version, 1);
-    assert_eq!(decoded.configuration_channels[1].1, "2");
-    assert_eq!(decoded.play_channels.len(), 1);
+    let decoded = ModdedNetworkPayload::decode(&value.encode()).expect("decode");
+    assert_eq!(
+        decoded.channel_ids(ConnectionProtocol::Configuration),
+        vec!["neoforge:config_file", "mymod:config_sync"]
+    );
+    assert_eq!(
+        decoded.entries_for(ConnectionProtocol::Configuration)[1]
+            .network_channel
+            .chosen_version,
+        "2"
+    );
+    assert_eq!(
+        decoded.channel_ids(ConnectionProtocol::Play),
+        vec!["mymod:play_sync"]
+    );
+
+    // The legacy alias name still resolves to the same type/channel.
+    let _: ModdedNetworkSetupPayload = value.clone();
+    assert_eq!(ModdedNetworkSetupPayload::CHANNEL, "neoforge:network");
+
+    // from_configuration_and_play pairs (channel, version).
+    let built = ModdedNetworkPayload::from_configuration_and_play(
+        &[("neoforge:config_file".to_owned(), "1".to_owned())],
+        &[],
+    );
+    assert_eq!(ModdedNetworkPayload::decode(&built.encode()), Ok(built));
+
+    // Exact bytes: outer count, protocol (configuration=4), inner
+    // count, map key string, channel id string, chosen version string.
+    let mut w = WireWriter::new();
+    w.write_varint(1);
+    w.write_varint(4);
+    w.write_varint(1);
+    w.write_string("neoforge:config_file");
+    w.write_string("neoforge:config_file");
+    w.write_string("1");
+    let one = ModdedNetworkPayload {
+        by_protocol: vec![(
+            ConnectionProtocol::Configuration,
+            vec![NetworkChannelEntry::new("neoforge:config_file", "1")],
+        )],
+    };
+    assert_eq!(one.encode(), w.into_bytes());
 }
 
 #[test]
-fn known_registry_data_maps_roundtrip_and_reply_channel() {
-    let key = KnownDataMapKey {
-        registry: "minecraft:item".to_owned(),
-        id: "mymod:extra_loot".to_owned(),
-    };
-    assert_eq!(KnownDataMapKey::decode(&key.encode()), Ok(key));
+fn negotiated_setup_echoes_every_offered_component() {
+    let query = ModdedNetworkQueryPayload::from_configuration_and_play(
+        vec![
+            component(
+                "neoforge:frozen_registry_sync_start",
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+            component("mymod:mandatory", "3", None, false),
+        ],
+        vec![component("neoforge:split", "1", None, true)],
+    );
+    let setup = ModdedNetworkPayload::from_query(&query);
+    assert_eq!(
+        setup.channel_ids(ConnectionProtocol::Configuration),
+        vec!["neoforge:frozen_registry_sync_start", "mymod:mandatory"]
+    );
+    assert_eq!(
+        setup.entries_for(ConnectionProtocol::Configuration)[1]
+            .network_channel
+            .chosen_version,
+        "3"
+    );
+    assert_eq!(
+        setup.channel_ids(ConnectionProtocol::Play),
+        vec!["neoforge:split"]
+    );
+    assert_eq!(ModdedNetworkPayload::negotiate(&query), setup);
+    // Round-trips on the real channel.
+    let packet = setup.to_custom_payload();
+    assert_eq!(packet.channel, "neoforge:network");
+    assert_eq!(ModdedNetworkPayload::decode(&packet.data), Ok(setup));
+}
 
+#[test]
+fn known_registry_data_maps_roundtrip_grouped_by_registry_and_reply() {
     let value = KnownRegistryDataMapsPayload {
         data_maps: vec![
             KnownDataMapKey {
                 registry: "minecraft:block".to_owned(),
                 id: "mymod:flammable".to_owned(),
+                synced_version: "1".to_owned(),
+            },
+            KnownDataMapKey {
+                registry: "minecraft:block".to_owned(),
+                id: "mymod:mineable".to_owned(),
+                synced_version: "2".to_owned(),
             },
             KnownDataMapKey {
                 registry: "minecraft:item".to_owned(),
                 id: "mymod:extra_loot".to_owned(),
+                synced_version: "1".to_owned(),
             },
         ],
     };
@@ -221,13 +441,47 @@ fn known_registry_data_maps_roundtrip_and_reply_channel() {
         CHANNEL_NEOFORGE_KNOWN_DATA_MAPS,
     );
 
-    // The same body travels on the reply channel unchanged.
+    // Empty map is a single zero byte.
+    assert_eq!(KnownRegistryDataMapsPayload::default().encode(), vec![0x00]);
+    assert_eq!(
+        KnownRegistryDataMapsPayload::decode(&[0x00]),
+        Ok(KnownRegistryDataMapsPayload::default())
+    );
+
+    // Exact bytes: registry count, registry, item count, id, synced version.
+    let mut w = WireWriter::new();
+    w.write_varint(1);
+    w.write_string("minecraft:item");
+    w.write_varint(1);
+    w.write_string("mymod:extra_loot");
+    w.write_string("1");
+    let one = KnownRegistryDataMapsPayload {
+        data_maps: vec![KnownDataMapKey {
+            registry: "minecraft:item".to_owned(),
+            id: "mymod:extra_loot".to_owned(),
+            synced_version: "1".to_owned(),
+        }],
+    };
+    assert_eq!(one.encode(), w.into_bytes());
+
+    // The same body travels on the reply channel unchanged, and the
+    // dedicated reply payload mirrors it.
     let reply = value.to_custom_payload_reply();
     assert_eq!(reply.channel, CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY);
     let frame = CustomPayloadPacket::decode(&reply.encode()).expect("reply frame");
     assert_eq!(
         KnownRegistryDataMapsPayload::decode(&frame.data),
         Ok(value.clone())
+    );
+    let reply_payload = KnownRegistryDataMapsReplyPayload::mirror(&value);
+    assert_eq!(reply_payload.encode(), value.encode());
+    assert_eq!(
+        KnownRegistryDataMapsReplyPayload::decode(&value.encode()),
+        Ok(reply_payload.clone())
+    );
+    assert_eq!(
+        reply_payload.to_custom_payload().channel,
+        CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY
     );
 }
 
@@ -266,6 +520,15 @@ fn frozen_registry_sync_start_roundtrips_registries() {
         FrozenRegistrySyncStartPayload::to_custom_payload,
         CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
     );
+    // Empty is a single zero byte.
+    assert_eq!(
+        FrozenRegistrySyncStartPayload::default().encode(),
+        vec![0x00]
+    );
+    assert_eq!(
+        FrozenRegistrySyncStartPayload::decode(&[0x00]),
+        Ok(FrozenRegistrySyncStartPayload::default())
+    );
 }
 
 #[test]
@@ -281,13 +544,98 @@ fn frozen_registry_sync_completed_is_empty_marker() {
         Err(ProtoError::TrailingBytes)
     );
     let packet = value.to_custom_payload();
-    assert_eq!(packet.channel, CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED);
+    assert_eq!(
+        packet.channel,
+        CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED
+    );
     assert!(packet.data.is_empty());
     let frame = CustomPayloadPacket::decode(&packet.encode()).expect("custom frame");
     assert_eq!(frame, packet);
     assert_eq!(
         FrozenRegistrySyncCompletedPayload::decode(&frame.data),
         Ok(value)
+    );
+}
+
+#[test]
+fn negotiated_burst_puts_network_first_and_echoes_offered_sync_channels() {
+    let query = ModdedNetworkQueryPayload::from_configuration_and_play(
+        vec![
+            component(
+                "neoforge:frozen_registry_sync_start",
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+            component(
+                "neoforge:known_registry_data_maps",
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+            component(
+                "neoforge:config_file",
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+        ],
+        vec![component("mymod:play_sync", "1", None, true)],
+    );
+    let burst = neoforge_1_21_1_negotiated_burst(&query);
+    let channels: Vec<&str> = burst.iter().map(|p| p.channel.as_str()).collect();
+    assert_eq!(
+        channels,
+        vec![
+            CHANNEL_NEOFORGE_NETWORK,
+            CHANNEL_COMMON_VERSION,
+            CHANNEL_COMMON_REGISTER,
+            CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
+            CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED,
+            CHANNEL_NEOFORGE_KNOWN_DATA_MAPS,
+        ],
+        "neoforge:network must precede every modded payload"
+    );
+    for packet in &burst {
+        let frame = CustomPayloadPacket::decode(&packet.encode()).expect("custom frame");
+        assert_eq!(&frame, packet);
+    }
+    let setup = ModdedNetworkPayload::decode(&burst[0].data).expect("network body");
+    assert!(setup.offers(ConnectionProtocol::Configuration, "neoforge:config_file"));
+    assert_eq!(
+        CommonVersionPayload::decode(&burst[1].data),
+        Ok(CommonVersionPayload::default())
+    );
+    let register = CommonRegisterPayload::decode(&burst[2].data).expect("c:register body");
+    assert_eq!(register.protocol, COMMON_PROTOCOL_CONFIGURATION);
+    assert_eq!(
+        register.channels,
+        setup.channel_ids(ConnectionProtocol::Configuration)
+    );
+    assert_eq!(
+        FrozenRegistrySyncStartPayload::decode(&burst[3].data),
+        Ok(FrozenRegistrySyncStartPayload::default())
+    );
+    assert_eq!(
+        FrozenRegistrySyncCompletedPayload::decode(&burst[4].data),
+        Ok(FrozenRegistrySyncCompletedPayload)
+    );
+    assert_eq!(
+        KnownRegistryDataMapsPayload::decode(&burst[5].data),
+        Ok(KnownRegistryDataMapsPayload::default())
+    );
+
+    // Without frozen/known offers, only network + c:version + c:register.
+    let bare = ModdedNetworkQueryPayload::from_configuration_and_play(vec![], vec![]);
+    let burst = neoforge_1_21_1_negotiated_burst(&bare);
+    let channels: Vec<&str> = burst.iter().map(|p| p.channel.as_str()).collect();
+    assert_eq!(
+        channels,
+        vec![
+            CHANNEL_NEOFORGE_NETWORK,
+            CHANNEL_COMMON_VERSION,
+            CHANNEL_COMMON_REGISTER
+        ]
     );
 }
 
@@ -299,52 +647,68 @@ fn handshake_burst_is_clean_ordered_s2c_sequence() {
     ];
     let play_channels = vec![("mymod:play_sync".to_owned(), "1".to_owned())];
     let burst = neoforge_1_21_1_config_handshake_burst(&config_channels, &play_channels);
-    assert_eq!(burst.len(), 5);
+    assert_eq!(burst.len(), 6);
     let channels: Vec<&str> = burst.iter().map(|p| p.channel.as_str()).collect();
     assert_eq!(
         channels,
         vec![
+            CHANNEL_NEOFORGE_NETWORK,
             CHANNEL_COMMON_VERSION,
-            CHANNEL_NEOFORGE_MODDED_NETWORK_SETUP,
+            CHANNEL_COMMON_REGISTER,
             CHANNEL_NEOFORGE_KNOWN_DATA_MAPS,
             CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
             CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED,
         ]
     );
-    // Every packet survives CustomPayloadPacket encode/decode unchanged
-    // and its body strictly decodes as its payload type.
     for packet in &burst {
         let frame = CustomPayloadPacket::decode(&packet.encode()).expect("custom frame");
         assert_eq!(&frame, packet);
     }
+    let setup = ModdedNetworkPayload::decode(&burst[0].data).expect("setup body");
     assert_eq!(
-        CommonVersionPayload::decode(&burst[0].data),
+        setup.channel_ids(ConnectionProtocol::Configuration),
+        vec!["neoforge:config_file", "mymod:config_sync"]
+    );
+    assert_eq!(
+        setup.entries_for(ConnectionProtocol::Configuration)[1]
+            .network_channel
+            .chosen_version,
+        "2"
+    );
+    assert_eq!(
+        setup.channel_ids(ConnectionProtocol::Play),
+        vec!["mymod:play_sync"]
+    );
+    assert_eq!(
+        CommonVersionPayload::decode(&burst[1].data),
         Ok(CommonVersionPayload::default())
     );
-    let setup = ModdedNetworkSetupPayload::decode(&burst[1].data).expect("setup body");
-    assert_eq!(setup.protocol_version, 1);
-    assert_eq!(setup.configuration_channels, config_channels);
-    assert_eq!(setup.play_channels, play_channels);
+    let register = CommonRegisterPayload::decode(&burst[2].data).expect("c:register body");
+    assert_eq!(register.protocol, COMMON_PROTOCOL_CONFIGURATION);
     assert_eq!(
-        KnownRegistryDataMapsPayload::decode(&burst[2].data),
+        KnownRegistryDataMapsPayload::decode(&burst[3].data),
         Ok(KnownRegistryDataMapsPayload::default())
     );
     assert_eq!(
-        FrozenRegistrySyncStartPayload::decode(&burst[3].data),
+        FrozenRegistrySyncStartPayload::decode(&burst[4].data),
         Ok(FrozenRegistrySyncStartPayload::default())
     );
     assert_eq!(
-        FrozenRegistrySyncCompletedPayload::decode(&burst[4].data),
+        FrozenRegistrySyncCompletedPayload::decode(&burst[5].data),
         Ok(FrozenRegistrySyncCompletedPayload)
     );
-    assert!(burst[4].data.is_empty());
+    assert!(burst[5].data.is_empty());
 
     // Empty channel lists still produce the full ordered sequence.
     let empty_burst = neoforge_1_21_1_config_handshake_burst(&[], &[]);
-    assert_eq!(empty_burst.len(), 5);
-    let setup = ModdedNetworkSetupPayload::decode(&empty_burst[1].data).expect("setup body");
-    assert!(setup.configuration_channels.is_empty());
-    assert!(setup.play_channels.is_empty());
+    assert_eq!(empty_burst.len(), 6);
+    let setup = ModdedNetworkPayload::decode(&empty_burst[0].data).expect("setup body");
+    assert!(
+        setup
+            .entries_for(ConnectionProtocol::Configuration)
+            .is_empty()
+    );
+    assert!(setup.entries_for(ConnectionProtocol::Play).is_empty());
 }
 
 #[test]
@@ -356,48 +720,58 @@ fn negative_varint_counts_are_rejected() {
         CommonVersionPayload::decode(&w.into_bytes()),
         Err(ProtoError::InvalidData)
     );
-    // c:register channel count (after the version).
+    // c:register channel count (after version + protocol).
     let mut w = WireWriter::new();
     w.write_varint(1);
+    w.write_string("configuration");
     w.write_varint(-3);
     assert_eq!(
         CommonRegisterPayload::decode(&w.into_bytes()),
         Err(ProtoError::InvalidData)
     );
-    // modded_network_query first count.
+    // neoforge:register map count.
     let mut w = WireWriter::new();
     w.write_varint(-1);
     assert_eq!(
         ModdedNetworkQueryPayload::decode(&w.into_bytes()),
         Err(ProtoError::InvalidData)
     );
-    // modded_network_query play count (after an empty config list).
+    // neoforge:register component count (after a valid protocol ordinal).
     let mut w = WireWriter::new();
-    w.write_varint(0);
+    w.write_varint(1);
+    w.write_varint(4);
     w.write_varint(-2);
     assert_eq!(
         ModdedNetworkQueryPayload::decode(&w.into_bytes()),
         Err(ProtoError::InvalidData)
     );
-    // modded_network_setup configuration count (after protocol version).
+    // neoforge:network outer count.
     let mut w = WireWriter::new();
-    w.write_varint(1);
     w.write_varint(-1);
     assert_eq!(
-        ModdedNetworkSetupPayload::decode(&w.into_bytes()),
+        ModdedNetworkPayload::decode(&w.into_bytes()),
         Err(ProtoError::InvalidData)
     );
-    // modded_network_setup play count.
+    // neoforge:network inner count.
     let mut w = WireWriter::new();
     w.write_varint(1);
-    w.write_varint(0);
+    w.write_varint(4);
     w.write_varint(-4);
     assert_eq!(
-        ModdedNetworkSetupPayload::decode(&w.into_bytes()),
+        ModdedNetworkPayload::decode(&w.into_bytes()),
         Err(ProtoError::InvalidData)
     );
-    // known_registry_data_maps count.
+    // known_registry_data_maps registry count.
     let mut w = WireWriter::new();
+    w.write_varint(-1);
+    assert_eq!(
+        KnownRegistryDataMapsPayload::decode(&w.into_bytes()),
+        Err(ProtoError::InvalidData)
+    );
+    // known_registry_data_maps item count.
+    let mut w = WireWriter::new();
+    w.write_varint(1);
+    w.write_string("minecraft:item");
     w.write_varint(-1);
     assert_eq!(
         KnownRegistryDataMapsPayload::decode(&w.into_bytes()),
@@ -423,9 +797,17 @@ fn negative_varint_counts_are_rejected() {
 #[test]
 fn invalid_identifiers_without_colon_are_rejected() {
     // c:register channel with no colon, and an empty channel.
-    for bad in ["register", "", ":path", "ns:", "ns:path:extra", "my mod:path"] {
+    for bad in [
+        "register",
+        "",
+        ":path",
+        "ns:",
+        "ns:path:extra",
+        "my mod:path",
+    ] {
         let value = CommonRegisterPayload {
             version: 1,
+            protocol: COMMON_PROTOCOL_CONFIGURATION.to_owned(),
             channels: vec![bad.to_owned()],
         };
         assert_eq!(
@@ -435,38 +817,53 @@ fn invalid_identifiers_without_colon_are_rejected() {
         );
     }
     // Component id with no colon.
-    let bad_component = component("channel", "1", true);
+    let bad_component = component("channel", "1", None, true);
     assert_eq!(
         ModdedNetworkComponent::decode(&bad_component.encode()),
         Err(ProtoError::InvalidData)
     );
-    let bad_query = ModdedNetworkQueryPayload {
-        configuration_components: vec![component("channel", "1", true)],
-        play_components: Vec::new(),
-    };
+    let bad_query = ModdedNetworkQueryPayload::from_configuration_and_play(
+        vec![component("channel", "1", None, true)],
+        Vec::new(),
+    );
     assert_eq!(
         ModdedNetworkQueryPayload::decode(&bad_query.encode()),
         Err(ProtoError::InvalidData)
     );
-    // Setup channel with no colon.
-    let bad_setup = ModdedNetworkSetupPayload {
-        protocol_version: 1,
-        configuration_channels: vec![("channel".to_owned(), "1".to_owned())],
-        play_channels: Vec::new(),
-    };
-    assert_eq!(
-        ModdedNetworkSetupPayload::decode(&bad_setup.encode()),
-        Err(ProtoError::InvalidData)
-    );
+    // Network map key and channel id with no colon.
+    for bad_setup in [
+        ModdedNetworkPayload {
+            by_protocol: vec![(
+                ConnectionProtocol::Configuration,
+                vec![NetworkChannelEntry::new("channel", "1")],
+            )],
+        },
+        ModdedNetworkPayload {
+            by_protocol: vec![(
+                ConnectionProtocol::Configuration,
+                vec![NetworkChannelEntry {
+                    channel: "mymod:channel".to_owned(),
+                    network_channel: NetworkChannel::new("channel", "1"),
+                }],
+            )],
+        },
+    ] {
+        assert_eq!(
+            ModdedNetworkPayload::decode(&bad_setup.encode()),
+            Err(ProtoError::InvalidData)
+        );
+    }
     // Known-data-map registry and id with no colon.
     for bad_key in [
         KnownDataMapKey {
             registry: "item".to_owned(),
             id: "mymod:extra".to_owned(),
+            synced_version: "1".to_owned(),
         },
         KnownDataMapKey {
             registry: "minecraft:item".to_owned(),
             id: "extra".to_owned(),
+            synced_version: "1".to_owned(),
         },
     ] {
         let value = KnownRegistryDataMapsPayload {
@@ -488,13 +885,15 @@ fn invalid_identifiers_without_colon_are_rejected() {
 }
 
 #[test]
-fn truncated_and_invalid_bool_bodies_are_rejected() {
-    // Count promises components that are not present.
+fn truncated_invalid_bool_and_invalid_ordinals_are_rejected() {
+    // Map count promises a protocol entry that is not present.
     let mut w = WireWriter::new();
-    w.write_varint(2);
+    w.write_varint(1);
+    w.write_varint(4);
+    w.write_varint(1);
     w.write_string("mymod:channel");
     assert!(ModdedNetworkQueryPayload::decode(&w.into_bytes()).is_err());
-    // Boolean byte other than 0/1.
+    // Boolean byte other than 0/1 (flow-present flag).
     let mut w = WireWriter::new();
     w.write_string("mymod:channel");
     w.write_string("1");
@@ -503,11 +902,62 @@ fn truncated_and_invalid_bool_bodies_are_rejected() {
         ModdedNetworkComponent::decode(&w.into_bytes()),
         Err(ProtoError::InvalidData)
     );
+    // Boolean byte other than 0/1 (optional flag after absent flow).
+    let mut w = WireWriter::new();
+    w.write_string("mymod:channel");
+    w.write_string("1");
+    w.write_bool(false);
+    w.write_u8(7);
+    assert_eq!(
+        ModdedNetworkComponent::decode(&w.into_bytes()),
+        Err(ProtoError::InvalidData)
+    );
+    // Flow ordinal outside 0..=1.
+    let mut w = WireWriter::new();
+    w.write_varint(1);
+    w.write_varint(4);
+    w.write_varint(1);
+    w.write_string("mymod:channel");
+    w.write_string("1");
+    w.write_bool(true);
+    w.write_varint(2);
+    w.write_bool(true);
+    assert_eq!(
+        ModdedNetworkQueryPayload::decode(&w.into_bytes()),
+        Err(ProtoError::InvalidData)
+    );
+    // Protocol ordinal outside 0..=4, in both maps.
+    for bad_ordinal in [5, -1, 99] {
+        let mut w = WireWriter::new();
+        w.write_varint(1);
+        w.write_varint(bad_ordinal);
+        w.write_varint(0);
+        let bytes = w.into_bytes();
+        assert_eq!(
+            ModdedNetworkQueryPayload::decode(&bytes),
+            Err(ProtoError::InvalidData)
+        );
+        assert_eq!(
+            ModdedNetworkPayload::decode(&bytes),
+            Err(ProtoError::InvalidData)
+        );
+    }
+    // Duplicate protocol entries in a map are rejected.
+    let mut w = WireWriter::new();
+    w.write_varint(2);
+    w.write_varint(4);
+    w.write_varint(0);
+    w.write_varint(4);
+    w.write_varint(0);
+    assert_eq!(
+        ModdedNetworkQueryPayload::decode(&w.into_bytes()),
+        Err(ProtoError::InvalidData)
+    );
     // Every payload rejects a lone continuation byte (truncated VarInt).
     assert!(CommonVersionPayload::decode(&[0x80]).is_err());
     assert!(CommonRegisterPayload::decode(&[0x80]).is_err());
     assert!(ModdedNetworkQueryPayload::decode(&[0x80]).is_err());
-    assert!(ModdedNetworkSetupPayload::decode(&[0x80]).is_err());
+    assert!(ModdedNetworkPayload::decode(&[0x80]).is_err());
     assert!(KnownRegistryDataMapsPayload::decode(&[0x80]).is_err());
     assert!(ConfigFilePayload::decode(&[0x80]).is_err());
     assert!(FrozenRegistrySyncStartPayload::decode(&[0x80]).is_err());
