@@ -594,11 +594,10 @@ fn negotiated_burst_puts_network_first_and_echoes_offered_sync_channels() {
             CHANNEL_COMMON_REGISTER,
             CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
             CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED,
-            CHANNEL_NEOFORGE_KNOWN_DATA_MAPS,
             CHANNEL_NEOFORGE_CONFIG_FILE,
             CHANNEL_NEOFORGE_CONFIG_FILE,
         ],
-        "neoforge:network must precede every modded payload"
+        "neoforge:network must precede every modded payload (and empty known_registry_data_maps is omitted)"
     );
     for packet in &burst {
         let frame = CustomPayloadPacket::decode(&packet.encode()).expect("custom frame");
@@ -624,16 +623,12 @@ fn negotiated_burst_puts_network_first_and_echoes_offered_sync_channels() {
         FrozenRegistrySyncCompletedPayload::decode(&burst[4].data),
         Ok(FrozenRegistrySyncCompletedPayload)
     );
-    assert_eq!(
-        KnownRegistryDataMapsPayload::decode(&burst[5].data),
-        Ok(KnownRegistryDataMapsPayload::default())
-    );
     let neoforge_config =
-        ConfigFilePayload::decode(&burst[6].data).expect("decode neoforge-server.toml");
+        ConfigFilePayload::decode(&burst[5].data).expect("decode neoforge-server.toml");
     assert_eq!(neoforge_config.file_name, "neoforge-server.toml");
     assert_eq!(neoforge_config.contents, b"\n");
     let play_mod_config =
-        ConfigFilePayload::decode(&burst[7].data).expect("decode mymod-server.toml");
+        ConfigFilePayload::decode(&burst[6].data).expect("decode mymod-server.toml");
     assert_eq!(play_mod_config.file_name, "mymod-server.toml");
     assert_eq!(play_mod_config.contents, b"\n");
 

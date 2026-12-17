@@ -339,13 +339,6 @@ fn neoforge_1_21_1_configuration_handshake_reaches_live_play() {
         Ok(FrozenRegistrySyncCompletedPayload)
     );
 
-    let known = client.read_custom();
-    assert_eq!(known.channel, CHANNEL_NEOFORGE_KNOWN_DATA_MAPS);
-    assert_eq!(
-        KnownRegistryDataMapsPayload::decode(&known.data),
-        Ok(KnownRegistryDataMapsPayload::default())
-    );
-
     let config_file = client.read_custom();
     assert_eq!(config_file.channel, CHANNEL_NEOFORGE_CONFIG_FILE);
     let parsed_config =
@@ -552,8 +545,10 @@ fn disk_server_configs_are_synced_with_real_bytes() {
     let pack_world = pack_root.join("world");
     let serverconfig = pack_world.join("serverconfig");
     let defaultconfigs = pack_root.join("defaultconfigs");
+    let config_subdir = pack_root.join("config").join("SubMod");
     std::fs::create_dir_all(&serverconfig).expect("create serverconfig");
     std::fs::create_dir_all(&defaultconfigs).expect("create defaultconfigs");
+    std::fs::create_dir_all(&config_subdir).expect("create config subdir");
     // Serverconfig overrides defaultconfigs for the same file name.
     std::fs::write(
         serverconfig.join("mymod-server.toml"),
@@ -570,6 +565,22 @@ fn disk_server_configs_are_synced_with_real_bytes() {
         b"source = \"default-only\"\n",
     )
     .expect("write default-only file");
+    // Nested mod server config under config/<SubMod>/ must sync with forward slashes,
+    // while client/common/startup files must be skipped.
+    std::fs::write(
+        config_subdir.join("general.toml"),
+        b"source = \"nested-config\"\n",
+    )
+    .expect("write nested general.toml");
+    std::fs::write(config_subdir.join("client.toml"), b"skip = true\n").expect("write client.toml");
+    std::fs::write(config_subdir.join("common.toml"), b"skip = true\n").expect("write common.toml");
+    std::fs::write(config_subdir.join("startup.toml"), b"skip = true\n")
+        .expect("write startup.toml");
+    std::fs::write(
+        pack_root.join("config").join("top-common.toml"),
+        b"skip = true\n",
+    )
+    .expect("write top-common.toml");
 
     let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
         world_dir: Some(pack_world.clone()),
@@ -606,9 +617,9 @@ fn disk_server_configs_are_synced_with_real_bytes() {
     let _register = client.read_custom();
 
     // Query-derived `mymod-server.toml` + disk `other-server.toml` +
-    // `neoforge-server.toml`: three config files total.
+    // nested `SubMod/general.toml` + `neoforge-server.toml`: four config files total.
     let mut synced_configs = std::collections::BTreeMap::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         let config_file = client.read_custom();
         assert_eq!(config_file.channel, CHANNEL_NEOFORGE_CONFIG_FILE);
         let parsed = ConfigFilePayload::decode(&config_file.data).expect("decode config_file");
@@ -627,6 +638,15 @@ fn disk_server_configs_are_synced_with_real_bytes() {
         synced_configs.get("other-server.toml").map(Vec::as_slice),
         Some(b"source = \"default-only\"\n".as_slice())
     );
+    assert_eq!(
+        synced_configs.get("SubMod/general.toml").map(Vec::as_slice),
+        Some(b"source = \"nested-config\"\n".as_slice()),
+        "nested server config must sync with forward slashes: {synced_configs:?}"
+    );
+    assert!(!synced_configs.contains_key("SubMod/client.toml"));
+    assert!(!synced_configs.contains_key("SubMod/common.toml"));
+    assert!(!synced_configs.contains_key("SubMod/startup.toml"));
+    assert!(!synced_configs.contains_key("top-common.toml"));
 
     client.send(&SelectKnownPacksC2S { packs });
     read_registries_tags_finish(&mut client);

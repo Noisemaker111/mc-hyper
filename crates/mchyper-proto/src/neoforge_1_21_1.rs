@@ -1469,13 +1469,15 @@ fn offered_non_core_namespaces(query: &ModdedNetworkQueryPayload) -> BTreeSet<St
 /// `c:register` for the configuration protocol. When the client
 /// offered `neoforge:frozen_registry_sync_start` in its configuration
 /// components, a frozen-registry sync start + completed pair follows
-/// (empty by default, retaining the client's local registry ids); when
-/// it offered `neoforge:known_registry_data_maps`, an empty
-/// known-data-maps payload follows. When it offered
-/// `neoforge:config_file`, `neoforge-server.toml` plus one
-/// `<ns>-server.toml` for every unique non-core namespace offered in
-/// any protocol follows, each with minimal newline contents so
-/// NeoForge loads the mod's `ModConfigSpec` defaults cleanly.
+/// (empty by default, retaining the client's local registry ids).
+/// `neoforge:known_registry_data_maps` is omitted unless the server
+/// actually advertises populated data maps (sending an empty payload
+/// causes clients with mandatory mod data maps to disconnect). When
+/// the client offered `neoforge:config_file`, `neoforge-server.toml`
+/// plus one `<ns>-server.toml` for every unique non-core namespace
+/// offered in any protocol follows, each with minimal newline
+/// contents so NeoForge loads the mod's `ModConfigSpec` defaults
+/// cleanly.
 pub fn neoforge_1_21_1_negotiated_burst(
     query: &ModdedNetworkQueryPayload,
 ) -> Vec<CustomPayloadPacket> {
@@ -1494,6 +1496,18 @@ pub fn neoforge_1_21_1_negotiated_burst_with_configs(
     query: &ModdedNetworkQueryPayload,
     extra_configs: &[ConfigFilePayload],
     frozen_registries: &[FrozenRegistryPayload],
+) -> Vec<CustomPayloadPacket> {
+    neoforge_1_21_1_negotiated_burst_full(query, extra_configs, frozen_registries, None)
+}
+
+/// Full NeoForge 1.21.1 negotiated Configuration burst supporting
+/// explicit config files, populated frozen registries, and optional
+/// non-empty [`KnownRegistryDataMapsPayload`] advertisement.
+pub fn neoforge_1_21_1_negotiated_burst_full(
+    query: &ModdedNetworkQueryPayload,
+    extra_configs: &[ConfigFilePayload],
+    frozen_registries: &[FrozenRegistryPayload],
+    known_data_maps: Option<&KnownRegistryDataMapsPayload>,
 ) -> Vec<CustomPayloadPacket> {
     let setup = ModdedNetworkPayload::from_query(query);
     let mut burst = vec![
@@ -1530,11 +1544,14 @@ pub fn neoforge_1_21_1_negotiated_burst_with_configs(
             burst.push(FrozenRegistrySyncCompletedPayload.to_custom_payload());
         }
     }
-    if query.offers(
-        ConnectionProtocol::Configuration,
-        CHANNEL_NEOFORGE_KNOWN_DATA_MAPS,
-    ) {
-        burst.push(KnownRegistryDataMapsPayload::default().to_custom_payload());
+    if let Some(data_maps) = known_data_maps
+        && !data_maps.data_maps.is_empty()
+        && query.offers(
+            ConnectionProtocol::Configuration,
+            CHANNEL_NEOFORGE_KNOWN_DATA_MAPS,
+        )
+    {
+        burst.push(data_maps.to_custom_payload());
     }
     if query.offers(
         ConnectionProtocol::Configuration,

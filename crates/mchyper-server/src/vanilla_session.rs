@@ -2310,25 +2310,79 @@ fn collect_query_config_namespaces(
     }
 }
 
-/// Reads `*-server.toml` files directly inside `dir`, sorted by name.
-fn read_server_toml_dir(dir: &Path) -> Vec<(String, Vec<u8>)> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+/// Whether a relative `.toml` config filename looks like a client,
+/// common, or startup config that must never be overwritten by server
+/// config sync.
+fn is_non_server_config_name(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    let Some(stem) = lower.strip_suffix(".toml") else {
+        return true;
     };
-    let mut files: Vec<(String, PathBuf)> = entries
-        .flatten()
-        .filter_map(|entry| {
+    matches!(stem, "client" | "common" | "startup")
+        || stem.ends_with("-client")
+        || stem.ends_with("_client")
+        || stem.ends_with("-common")
+        || stem.ends_with("_common")
+        || stem.ends_with("-startup")
+        || stem.ends_with("_startup")
+}
+
+/// Recursively collects `.toml` files under `root`, keyed by their
+/// forward-slash relative path (e.g. `"mymod-server.toml"` or
+/// `"Subdir/general.toml"`), sorted deterministically. When
+/// `include_all_top_level` is `false`, top-level files must end with
+/// `"-server.toml"` while nested `<subdir>/*.toml` files are included
+/// whenever they are not client/common/startup configs.
+fn read_server_toml_tree(root: &Path, include_all_top_level: bool) -> Vec<(String, Vec<u8>)> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        depth: usize,
+        include_all_top_level: bool,
+        out: &mut Vec<(String, PathBuf)>,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
             let path = entry.path();
+            if path.is_dir() {
+                if depth < 4 {
+                    walk(base, &path, depth + 1, include_all_top_level, out);
+                }
+                continue;
+            }
             if !path.is_file() {
-                return None;
+                continue;
             }
-            let name = path.file_name()?.to_string_lossy().into_owned();
-            if !name.ends_with("-server.toml") {
-                return None;
+            let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if !file_name.to_ascii_lowercase().ends_with(".toml") {
+                continue;
             }
-            Some((name, path))
-        })
-        .collect();
+            if is_non_server_config_name(&file_name) {
+                continue;
+            }
+            if depth == 0 && !include_all_top_level && !file_name.ends_with("-server.toml") {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(base) else {
+                continue;
+            };
+            let rel_key = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !rel_key.is_empty() {
+                out.push((rel_key, path));
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    walk(root, root, 0, include_all_top_level, &mut files);
     files.sort_by(|left, right| left.0.cmp(&right.0));
     files
         .into_iter()
@@ -2339,9 +2393,10 @@ fn read_server_toml_dir(dir: &Path) -> Vec<(String, Vec<u8>)> {
 /// Structurally discovers every server config file to sync to a
 /// NeoForge client: `neoforge-server.toml`, `<ns>-server.toml` for every
 /// non-core namespace offered in `query` or present in the pack content
-/// registry, then real on-disk `*-server.toml` files from
-/// `<world_dir>/serverconfig/` (highest precedence) and
-/// `<world_dir>/../defaultconfigs/`.
+/// registry, then real on-disk server `.toml` files from
+/// `<world_dir>/../config/` (top-level `*-server.toml` + nested
+/// non-client/common/startup `.toml`), `<world_dir>/../defaultconfigs/`,
+/// and `<world_dir>/serverconfig/` (highest precedence).
 fn discover_neoforge_config_payloads(
     settings: &SessionSettings,
     query: &ModdedNetworkQueryPayload,
@@ -2362,11 +2417,15 @@ fn discover_neoforge_config_payloads(
     }
     if let Some(configured_world_dir) = settings.configured_world_dir.as_deref() {
         if let Some(parent) = configured_world_dir.parent() {
-            for (name, bytes) in read_server_toml_dir(&parent.join("defaultconfigs")) {
+            for (name, bytes) in read_server_toml_tree(&parent.join("config"), false) {
+                configs.insert(name, bytes);
+            }
+            for (name, bytes) in read_server_toml_tree(&parent.join("defaultconfigs"), false) {
                 configs.insert(name, bytes);
             }
         }
-        for (name, bytes) in read_server_toml_dir(&configured_world_dir.join("serverconfig")) {
+        for (name, bytes) in read_server_toml_tree(&configured_world_dir.join("serverconfig"), true)
+        {
             configs.insert(name, bytes);
         }
     }
