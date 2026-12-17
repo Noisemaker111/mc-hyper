@@ -93,8 +93,8 @@ use mchyper_proto::plugin_channel::{
 };
 use mchyper_proto::recipe_1_21_1::{
     COOKING_CATEGORY_MISC, CRAFTING_CATEGORY_MISC, Ingredient1211, ItemStack1211, Recipe1211,
-    RecipeHolder1211, ShapelessRecipe1211, SimpleCookingRecipe1211, StonecuttingRecipe1211,
-    UpdateRecipes1211S2C, starter_vanilla_1_21_1_recipes_with,
+    RecipeHolder1211, ShapedRecipe1211, ShapelessRecipe1211, SimpleCookingRecipe1211,
+    StonecuttingRecipe1211, UpdateRecipes1211S2C, starter_vanilla_1_21_1_recipes_with,
 };
 use mchyper_proto::vanilla_1_21_1::{
     AcknowledgeBlockChangeS2C, ChatCommandC2S, ChunkBatchFinishedS2C, ChunkBatchReceivedC2S,
@@ -2212,18 +2212,49 @@ fn vanilla_item_protocol_id(name: &str) -> Option<i32> {
         .map(|(id, _)| *id)
 }
 
+/// Maximum recipes sent in real 1.21.1 desktop `UpdateRecipes1211S2C`.
+const MAX_REAL_SYNC_RECIPES: usize = 512;
+
+fn resolve_wire_ingredient(
+    registry: &PackContentRegistry,
+    keys: &[String],
+) -> Option<Ingredient1211> {
+    let mut items = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    for key in keys {
+        for resolved in registry.resolve_ingredient_items(key) {
+            if let Some(id) = vanilla_item_protocol_id(&resolved)
+                && seen_ids.insert(id)
+            {
+                items.push(ItemStack1211::new(id, 1));
+                if items.len() >= 16 {
+                    break;
+                }
+            }
+        }
+        if items.len() >= 16 {
+            break;
+        }
+    }
+    if items.is_empty() {
+        None
+    } else {
+        Some(Ingredient1211 { items })
+    }
+}
+
 /// Builds an exact Minecraft 1.21.1 `UpdateRecipes1211S2C` packet for real
 /// desktop clients (Vanilla 1.21.1 and NeoForge 21.1.267 + JEI), starting
 /// with core survival crafting/smelting recipes and appending real pack
-/// shapeless/cooking/stonecutting recipes whose items resolve in the
-/// 1.21.1 `minecraft:item` protocol registry.
+/// shaped/shapeless/cooking/stonecutting recipes whose items (or tags)
+/// resolve in the 1.21.1 `minecraft:item` protocol registry.
 fn build_real_1_21_1_recipes(registry: &PackContentRegistry) -> UpdateRecipes1211S2C {
     let mut packet =
         starter_vanilla_1_21_1_recipes_with(vanilla_item_protocol_id).unwrap_or_default();
     let mut seen_ids: BTreeSet<String> = packet.recipes.iter().map(|r| r.id.clone()).collect();
     let mut appended = 0_usize;
     for entry in &registry.recipes {
-        if appended >= MAX_SYNC_RECIPES {
+        if appended >= MAX_REAL_SYNC_RECIPES {
             break;
         }
         if !is_valid_namespaced(&entry.id) || seen_ids.contains(&entry.id) {
@@ -2234,71 +2265,126 @@ fn build_real_1_21_1_recipes(registry: &PackContentRegistry) -> UpdateRecipes121
         };
         let result_count = i32::try_from(entry.result_count.clamp(1, 64)).unwrap_or(1);
         let result = ItemStack1211::new(result_id, result_count);
-        let ingredient_ids: Vec<i32> = entry
-            .ingredient_keys
-            .iter()
-            .filter(|k| !k.starts_with('#'))
-            .filter_map(|k| vanilla_item_protocol_id(k))
-            .collect();
-        if ingredient_ids.is_empty() || ingredient_ids.len() != entry.ingredient_keys.len() {
-            continue;
-        }
         let recipe = match entry.recipe_type.as_str() {
-            "minecraft:crafting_shapeless" if ingredient_ids.len() <= 9 => {
+            "minecraft:crafting_shaped" => {
+                let Some(pattern) = registry.shaped_patterns.get(&entry.id) else {
+                    continue;
+                };
+                if !(1..=3).contains(&pattern.width)
+                    || !(1..=3).contains(&pattern.height)
+                    || pattern.cells.len() != usize::from(pattern.width) * usize::from(pattern.height)
+                {
+                    continue;
+                }
+                let mut ingredients = Vec::with_capacity(pattern.cells.len());
+                let mut valid = true;
+                let mut non_empty = 0_usize;
+                for cell in &pattern.cells {
+                    if cell.is_empty() {
+                        ingredients.push(Ingredient1211::empty());
+                    } else if let Some(ing) = resolve_wire_ingredient(registry, cell) {
+                        non_empty += 1;
+                        ingredients.push(ing);
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid || non_empty == 0 {
+                    continue;
+                }
+                Recipe1211::CraftingShaped(ShapedRecipe1211 {
+                    group: String::new(),
+                    category: CRAFTING_CATEGORY_MISC,
+                    width: i32::from(pattern.width),
+                    height: i32::from(pattern.height),
+                    ingredients,
+                    result,
+                    show_notification: true,
+                })
+            }
+            "minecraft:crafting_shapeless"
+                if !entry.ingredient_keys.is_empty() && entry.ingredient_keys.len() <= 9 =>
+            {
+                let mut ingredients = Vec::with_capacity(entry.ingredient_keys.len());
+                let mut valid = true;
+                for key in &entry.ingredient_keys {
+                    if let Some(ing) = resolve_wire_ingredient(registry, std::slice::from_ref(key)) {
+                        ingredients.push(ing);
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid {
+                    continue;
+                }
                 Recipe1211::CraftingShapeless(ShapelessRecipe1211 {
                     group: String::new(),
                     category: CRAFTING_CATEGORY_MISC,
-                    ingredients: ingredient_ids
-                        .into_iter()
-                        .map(Ingredient1211::single)
-                        .collect(),
+                    ingredients,
                     result,
                 })
             }
-            "minecraft:smelting" if ingredient_ids.len() == 1 => {
+            "minecraft:smelting" if !entry.ingredient_keys.is_empty() => {
+                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys) else {
+                    continue;
+                };
                 Recipe1211::Smelting(SimpleCookingRecipe1211 {
                     group: String::new(),
                     category: COOKING_CATEGORY_MISC,
-                    ingredient: Ingredient1211::single(ingredient_ids[0]),
+                    ingredient,
                     result,
                     experience: 0.1,
                     cooking_time: 200,
                 })
             }
-            "minecraft:blasting" if ingredient_ids.len() == 1 => {
+            "minecraft:blasting" if !entry.ingredient_keys.is_empty() => {
+                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys) else {
+                    continue;
+                };
                 Recipe1211::Blasting(SimpleCookingRecipe1211 {
                     group: String::new(),
                     category: COOKING_CATEGORY_MISC,
-                    ingredient: Ingredient1211::single(ingredient_ids[0]),
+                    ingredient,
                     result,
                     experience: 0.1,
                     cooking_time: 100,
                 })
             }
-            "minecraft:smoking" if ingredient_ids.len() == 1 => {
+            "minecraft:smoking" if !entry.ingredient_keys.is_empty() => {
+                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys) else {
+                    continue;
+                };
                 Recipe1211::Smoking(SimpleCookingRecipe1211 {
                     group: String::new(),
                     category: COOKING_CATEGORY_MISC,
-                    ingredient: Ingredient1211::single(ingredient_ids[0]),
+                    ingredient,
                     result,
                     experience: 0.1,
                     cooking_time: 100,
                 })
             }
-            "minecraft:campfire_cooking" if ingredient_ids.len() == 1 => {
+            "minecraft:campfire_cooking" if !entry.ingredient_keys.is_empty() => {
+                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys) else {
+                    continue;
+                };
                 Recipe1211::CampfireCooking(SimpleCookingRecipe1211 {
                     group: String::new(),
                     category: COOKING_CATEGORY_MISC,
-                    ingredient: Ingredient1211::single(ingredient_ids[0]),
+                    ingredient,
                     result,
                     experience: 0.1,
                     cooking_time: 600,
                 })
             }
-            "minecraft:stonecutting" if ingredient_ids.len() == 1 => {
+            "minecraft:stonecutting" if !entry.ingredient_keys.is_empty() => {
+                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys) else {
+                    continue;
+                };
                 Recipe1211::Stonecutting(StonecuttingRecipe1211 {
                     group: String::new(),
-                    ingredient: Ingredient1211::single(ingredient_ids[0]),
+                    ingredient,
                     result,
                 })
             }
@@ -5524,51 +5610,136 @@ fn handle_play_frame(
                 }
                 ok
             } else {
-                // Block place at the clicked location (stone, state 1).
+                // Place the player's held placeable block item (when present),
+                // otherwise fall back to stone (state 1) for headless probes.
+                let target_wire_pos = if conn.saw_real_client_config {
+                    let (dx, dy, dz) = match place.face {
+                        0 => (0, -1, 0),
+                        1 => (0, 1, 0),
+                        2 => (0, 0, -1),
+                        3 => (0, 0, 1),
+                        4 => (-1, 0, 0),
+                        5 => (1, 0, 0),
+                        _ => (0, 0, 0),
+                    };
+                    WireBlockPos {
+                        x: place.location.x + dx,
+                        y: place.location.y + dy,
+                        z: place.location.z + dz,
+                    }
+                } else {
+                    place.location
+                };
+                let target_be_pos = BlockPos::new(
+                    target_wire_pos.x,
+                    target_wire_pos.y,
+                    target_wire_pos.z,
+                );
+                let target_chunk = target_be_pos.chunk();
+                let mut placed_block_name = "minecraft:stone".to_owned();
+                let mut placed_state_id = PLACE_BLOCK_STATE;
+                let mut hotbar_slot_sync: Option<ContainerSetSlotS2C> = None;
+                let mut peer_writers: Vec<PeerWriter> = Vec::new();
+                if let Ok(mut guard) = state.lock() {
+                    if let Some(eid) = conn.entity_id
+                        && let Some(player) = guard.survival.players.get_mut(&eid)
+                    {
+                        let held_idx = player.held_slot.min(8);
+                        let candidate = player.inventory[held_idx].as_ref().and_then(|stack| {
+                            let state_id = lookup_default_state_id(&stack.item_id);
+                            (state_id > 0).then(|| (stack.item_id.clone(), state_id, stack.count))
+                        });
+                        if let Some((item_name, state_id, count)) = candidate {
+                            placed_block_name = item_name;
+                            placed_state_id = state_id;
+                            let remaining = count.saturating_sub(1);
+                            let wire_slot = i16::try_from(36 + held_idx).unwrap_or(36);
+                            if remaining == 0 {
+                                player.inventory[held_idx] = None;
+                                hotbar_slot_sync = Some(ContainerSetSlotS2C {
+                                    window_id: 0,
+                                    state_id: 0,
+                                    slot: wire_slot,
+                                    item_count: 0,
+                                    item_id: None,
+                                });
+                            } else {
+                                if let Some(stack) = player.inventory[held_idx].as_mut() {
+                                    stack.count = remaining;
+                                }
+                                let item_id =
+                                    vanilla_item_protocol_id(&placed_block_name).or(Some(1));
+                                hotbar_slot_sync = Some(ContainerSetSlotS2C {
+                                    window_id: 0,
+                                    state_id: 0,
+                                    slot: wire_slot,
+                                    item_count: i32::try_from(remaining).unwrap_or(1),
+                                    item_id,
+                                });
+                            }
+                        }
+                    }
+                    if settings.multiplayer_visibility || conn.saw_real_client_config {
+                        peer_writers = guard
+                            .peers
+                            .values()
+                            .filter(|p| Some(p.entity_id) != conn.entity_id)
+                            .map(|p| p.writer.clone())
+                            .collect();
+                    }
+                }
                 apply_block_change(
                     state,
                     &conn.current_dimension,
-                    place.location,
-                    PLACE_BLOCK_STATE,
+                    target_wire_pos,
+                    placed_state_id,
                 );
                 if settings.save_world {
                     record_block_mutation(
                         state,
                         &conn.current_dimension,
-                        BlockMutation::plain(be_pos, "minecraft:stone"),
+                        BlockMutation::plain(target_be_pos, &placed_block_name),
                     );
                 }
                 if let Ok(mut guard) = state.lock() {
                     if conn.current_dimension == DimensionId::overworld() {
                         guard.entity_sim.set_obstacle(
-                            place.location.x,
-                            place.location.y,
-                            place.location.z,
+                            target_wire_pos.x,
+                            target_wire_pos.y,
+                            target_wire_pos.z,
                             true,
                         );
                     }
                     let lighting_us = apply_incremental_lighting_edit(
                         &mut guard,
                         &conn.current_dimension,
-                        be_pos,
-                        "minecraft:stone",
+                        target_be_pos,
+                        &placed_block_name,
                     );
                     let cost_us = u64::try_from(op_start.elapsed().as_micros())
                         .unwrap_or(u64::MAX)
                         .max(1);
                     let world_islands_us = cost_us.saturating_sub(lighting_us);
-                    guard.record_chunk_activity(&conn.current_dimension, chunk, cost_us);
+                    guard.record_chunk_activity(&conn.current_dimension, target_chunk, cost_us);
                     guard.record_internal_tick(world_islands_us, 0, 0, lighting_us, 0);
                 }
-                conn.writer.send_pair(
+                let block_update = BlockUpdate {
+                    pos: target_wire_pos,
+                    block_state_id: placed_state_id,
+                };
+                for peer in &peer_writers {
+                    let _ = peer.send(&block_update);
+                }
+                let mut ok = conn.writer.send_pair(
                     &AcknowledgeBlockChangeS2C {
                         sequence: place.sequence,
                     },
-                    &BlockUpdate {
-                        pos: place.location,
-                        block_state_id: PLACE_BLOCK_STATE,
-                    },
-                )
+                    &block_update,
+                );
+                if ok && let Some(slot_pkt) = hotbar_slot_sync {
+                    ok = conn.writer.send(&slot_pkt);
+                }
+                ok
             }
         }
         x if x == ChatCommandC2S::ID => {
