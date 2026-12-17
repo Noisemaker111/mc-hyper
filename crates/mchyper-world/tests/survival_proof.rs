@@ -4,8 +4,9 @@
 
 use mchyper_core::BlockPos;
 use mchyper_world::survival::{
-    block_break_drop, craft_shaped_or_shapeless, fuel_burn_ticks, smelt_result, FurnaceState,
-    ItemStack, SurvivalPlayer, SurvivalWorld, WorldClock,
+    block_break_drop, can_harvest, craft_shaped_or_shapeless, fuel_burn_ticks,
+    max_item_durability, smelt_result, FurnaceState, ItemStack, SurvivalPlayer, SurvivalWorld,
+    WorldClock,
 };
 
 fn solid_below_64(_x: i32, y: i32, _z: i32) -> bool {
@@ -371,4 +372,321 @@ fn furnace_burn_values_and_despawn() {
     assert_eq!(events.despawned_drops, 1);
     assert!(world.drops.is_empty());
     assert_eq!(world.total_conserved_items(), 0);
+}
+
+#[test]
+fn furnace_live_smelt_coal_stacking_and_pause() {
+    // One coal (1,600 ticks) smelts exactly 8 items (8 * 200 ticks).
+    let mut world = SurvivalWorld::new();
+    let pos = BlockPos::new(3, 64, 3);
+    {
+        let furnace = world.furnace_or_insert(pos);
+        assert_eq!(furnace.cook_ticks_total, 200);
+        furnace.input = Some(ItemStack::new("minecraft:cobblestone", 10));
+        furnace.fuel = Some(ItemStack::new("minecraft:coal", 1));
+    }
+    let mut smelted = 0_u32;
+    for tick in 0..1_600 {
+        let produced = world.tick_furnaces();
+        smelted += produced;
+        let furnace = world.furnaces.get(&pos).expect("furnace");
+        if tick < 199 {
+            assert_eq!(produced, 0, "no output before 200 ticks");
+            assert_eq!(furnace.burn_ticks_total, 1_600);
+            assert_eq!(furnace.cook_ticks, tick + 1);
+        }
+    }
+    assert_eq!(smelted, 8);
+    {
+        let furnace = world.furnaces.get(&pos).expect("furnace");
+        assert_eq!(furnace.burn_ticks_remaining, 0);
+        assert_eq!(furnace.burn_ticks_total, 1_600);
+        assert_eq!(furnace.fuel, None);
+        assert_eq!(furnace.input.as_ref().expect("input").count, 2);
+        assert_eq!(furnace.output.as_ref().expect("output").item_id, "minecraft:stone");
+        assert_eq!(furnace.output.as_ref().expect("output").count, 8);
+    }
+
+    // Output mismatch pauses smelting without consuming fuel or input.
+    let mismatch = BlockPos::new(4, 64, 3);
+    {
+        let furnace = world.furnace_or_insert(mismatch);
+        furnace.input = Some(ItemStack::new("minecraft:sand", 1));
+        furnace.fuel = Some(ItemStack::new("minecraft:coal", 1));
+        furnace.output = Some(ItemStack::new("minecraft:raw_iron", 1));
+    }
+    for _ in 0..300 {
+        assert_eq!(world.tick_furnaces(), 0);
+    }
+    {
+        let furnace = world.furnaces.get(&mismatch).expect("furnace");
+        assert_eq!(furnace.cook_ticks, 0);
+        assert_eq!(furnace.fuel.as_ref().expect("fuel").count, 1);
+        assert_eq!(furnace.input.as_ref().expect("input").count, 1);
+        assert_eq!(furnace.output.as_ref().expect("out").item_id, "minecraft:raw_iron");
+    }
+
+    // Full matching output stack (64) also pauses.
+    let full = BlockPos::new(5, 64, 3);
+    {
+        let furnace = world.furnace_or_insert(full);
+        furnace.input = Some(ItemStack::new("minecraft:cobblestone", 1));
+        furnace.fuel = Some(ItemStack::new("minecraft:oak_planks", 1));
+        furnace.output = Some(ItemStack::new("minecraft:stone", 64));
+    }
+    for _ in 0..300 {
+        assert_eq!(world.tick_furnaces(), 0);
+    }
+    assert_eq!(
+        world.furnaces.get(&full).expect("furnace").output.as_ref().expect("out").count,
+        64
+    );
+
+    // World::tick drives furnaces too; smelting a sand -> glass.
+    let glass_pos = BlockPos::new(6, 64, 3);
+    {
+        let furnace = world.furnace_or_insert(glass_pos);
+        furnace.input = Some(ItemStack::new("minecraft:sand", 1));
+        furnace.fuel = Some(ItemStack::new("minecraft:oak_planks", 1));
+    }
+    let mut produced = 0;
+    for _ in 0..200 {
+        produced += world.tick(solid_below_64).smelted_items;
+    }
+    assert_eq!(produced, 1);
+    let glass = world.furnaces.get(&glass_pos).expect("furnace");
+    assert_eq!(glass.output.as_ref().expect("glass").item_id, "minecraft:glass");
+    assert!(glass.input.is_none());
+    assert!(glass.fuel.is_none());
+}
+
+#[test]
+fn eat_food_and_natural_regen_and_starvation() {
+    let mut world = SurvivalWorld::new();
+    let mut player = SurvivalPlayer::new(21, [0.0, 64.0, 0.0]);
+    player.food = 10;
+    player.saturation = 2.0;
+    assert!(player.add_item(ItemStack::new("minecraft:apple", 2)).is_none());
+    assert!(player.add_item(ItemStack::new("minecraft:bread", 1)).is_none());
+    assert!(player.add_item(ItemStack::new("minecraft:golden_apple", 1)).is_none());
+    assert!(player.add_item(ItemStack::new("minecraft:dirt", 1)).is_none());
+    world.add_player(player);
+
+    // Eat apple (held slot 0): +4 food, saturation updated, stack decremented.
+    let eaten = world.eat_food(21).expect("eat apple");
+    assert_eq!(eaten.item_id, "minecraft:apple");
+    assert_eq!(eaten.hunger_restored, 4);
+    assert_eq!(eaten.food, 14);
+    assert!(approx(eaten.saturation_restored, 2.4));
+    {
+        let player = world.players.get(&21).expect("player");
+        assert_eq!(player.food, 14);
+        assert!(approx(player.saturation, 4.4));
+        assert_eq!(player.inventory[0].as_ref().expect("apple").count, 1);
+    }
+    // Second apple brings food to 18; saturates at 6.8.
+    let eaten = world.eat_food(21).expect("eat second apple");
+    assert_eq!(eaten.food, 18);
+    assert!(world.players.get(&21).expect("player").inventory[0].is_none());
+
+    // Non-food refused.
+    {
+        let player = world.players.get_mut(&21).expect("player");
+        player.held_slot = player
+            .inventory
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|s| s.item_id == "minecraft:dirt"))
+            .expect("dirt slot");
+    }
+    assert!(world.eat_food(21).is_err());
+    // Refused at full hunger for normal food (bread)...
+    {
+        let player = world.players.get_mut(&21).expect("player");
+        player.food = 20;
+        player.held_slot = player
+            .inventory
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|s| s.item_id == "minecraft:bread"))
+            .expect("bread slot");
+    }
+    assert!(world.eat_food(21).is_err());
+    assert_eq!(
+        world.players.get(&21).expect("player").count_of("minecraft:bread"),
+        1
+    );
+    // ...but golden_apple is allowed at food == 20 and consumes one.
+    {
+        let player = world.players.get_mut(&21).expect("player");
+        player.held_slot = player
+            .inventory
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|s| s.item_id == "minecraft:golden_apple"))
+            .expect("golden apple slot");
+    }
+    let golden = world.eat_food(21).expect("golden apple at full");
+    assert_eq!(golden.item_id, "minecraft:golden_apple");
+    assert_eq!(golden.hunger_restored, 0);
+    assert_eq!(
+        world.players.get(&21).expect("player").count_of("minecraft:golden_apple"),
+        0
+    );
+    // Unknown player errors.
+    assert!(world.eat_food(999).is_err());
+
+    // Natural regen: +1.0 every 80 ticks at food >= 18, increasing exhaustion.
+    {
+        let player = world.players.get_mut(&21).expect("player");
+        player.health = 10.0;
+        player.food = 20;
+        player.saturation = 5.0;
+        player.exhaustion = 0.0;
+        player.regen_ticks = 0;
+        player.hurt_ticks = 0;
+    }
+    for _ in 0..79 {
+        world.tick_hunger_and_regen();
+    }
+    assert!(approx(world.players.get(&21).expect("player").health, 10.0));
+    world.tick_hunger_and_regen();
+    {
+        let player = world.players.get(&21).expect("player");
+        assert!(approx(player.health, 11.0));
+        assert!(player.exhaustion > 0.0);
+    }
+    for _ in 0..80 {
+        world.tick_hunger_and_regen();
+    }
+    assert!(approx(world.players.get(&21).expect("player").health, 12.0));
+
+    // Starvation: 1.0 damage every 80 ticks at food == 0, floored at 1.0.
+    {
+        let player = world.players.get_mut(&21).expect("player");
+        player.food = 0;
+        player.saturation = 0.0;
+        player.health = 3.0;
+        player.starvation_ticks = 0;
+    }
+    for _ in 0..79 {
+        world.tick_hunger_and_regen();
+    }
+    assert!(approx(world.players.get(&21).expect("player").health, 3.0));
+    world.tick_hunger_and_regen();
+    assert!(approx(world.players.get(&21).expect("player").health, 2.0));
+    for _ in 0..80 {
+        world.tick_hunger_and_regen();
+    }
+    assert!(approx(world.players.get(&21).expect("player").health, 1.0));
+    for _ in 0..400 {
+        world.tick_hunger_and_regen();
+    }
+    {
+        let player = world.players.get(&21).expect("player");
+        assert!(approx(player.health, 1.0), "starvation never kills");
+        assert!(!player.dead);
+    }
+    // World::tick also advances starvation and reports damaged players.
+    let events = world.tick(solid_below_64);
+    assert_eq!(events.damaged_players, 0);
+    for _ in 0..80 {
+        world.tick(solid_below_64);
+    }
+    // Still at 1.0 floor: no damage reported.
+    let mut starving = SurvivalWorld::new();
+    let mut p = SurvivalPlayer::new(22, [0.0, 64.0, 0.0]);
+    p.food = 0;
+    p.health = 10.0;
+    starving.add_player(p);
+    let mut damaged_ticks = 0;
+    for _ in 0..80 {
+        damaged_ticks += starving.tick(solid_below_64).damaged_players;
+    }
+    assert_eq!(damaged_ticks, 1);
+    assert!(approx(starving.players.get(&22).expect("player").health, 9.0));
+}
+
+#[test]
+fn tool_harvest_tiers_and_durability() {
+    // Negative controls: bare hands and under-tiered pickaxes fail.
+    assert!(!can_harvest(None, "minecraft:iron_ore"));
+    assert!(!can_harvest(Some("minecraft:wooden_pickaxe"), "minecraft:iron_ore"));
+    assert!(!can_harvest(Some("minecraft:stone_pickaxe"), "minecraft:gold_ore"));
+    assert!(!can_harvest(Some("minecraft:stone_pickaxe"), "minecraft:diamond_ore"));
+    assert!(!can_harvest(None, "minecraft:stone"));
+    assert!(!can_harvest(Some("minecraft:wooden_sword"), "minecraft:stone"));
+
+    // Positive tiers.
+    assert!(can_harvest(Some("minecraft:wooden_pickaxe"), "minecraft:stone"));
+    assert!(can_harvest(Some("minecraft:wooden_pickaxe"), "minecraft:cobblestone"));
+    assert!(can_harvest(Some("minecraft:wooden_pickaxe"), "minecraft:coal_ore"));
+    assert!(can_harvest(Some("minecraft:wooden_pickaxe"), "minecraft:furnace"));
+    assert!(can_harvest(Some("minecraft:stone_pickaxe"), "minecraft:iron_ore"));
+    assert!(can_harvest(Some("minecraft:stone_pickaxe"), "minecraft:raw_iron_block"));
+    assert!(can_harvest(Some("minecraft:iron_pickaxe"), "minecraft:gold_ore"));
+    assert!(can_harvest(Some("minecraft:iron_pickaxe"), "minecraft:diamond_ore"));
+    assert!(can_harvest(Some("minecraft:iron_pickaxe"), "minecraft:redstone_ore"));
+    assert!(can_harvest(Some("minecraft:diamond_pickaxe"), "minecraft:diamond_ore"));
+    assert!(can_harvest(Some("minecraft:netherite_pickaxe"), "minecraft:diamond_ore"));
+
+    // Hand-harvestable blocks accept any tool or bare hands.
+    for block in [
+        "minecraft:dirt",
+        "minecraft:grass_block",
+        "minecraft:oak_log",
+        "minecraft:oak_planks",
+        "minecraft:sand",
+        "minecraft:gravel",
+        "minecraft:crafting_table",
+    ] {
+        assert!(can_harvest(None, block), "{block} should be hand-harvestable");
+    }
+
+    assert_eq!(max_item_durability("minecraft:wooden_pickaxe"), Some(59));
+    assert_eq!(max_item_durability("minecraft:stone_pickaxe"), Some(131));
+    assert_eq!(max_item_durability("minecraft:iron_pickaxe"), Some(250));
+    assert_eq!(max_item_durability("minecraft:diamond_pickaxe"), Some(1561));
+    assert_eq!(max_item_durability("minecraft:dirt"), None);
+
+    let mut world = SurvivalWorld::new();
+    let mut player = SurvivalPlayer::new(31, [0.0, 64.0, 0.0]);
+    assert!(player
+        .add_item(ItemStack::new("minecraft:wooden_pickaxe", 1))
+        .is_none());
+    assert!(player.add_item(ItemStack::new("minecraft:dirt", 4)).is_none());
+    player.held_slot = 0;
+    world.add_player(player);
+
+    for i in 1..=58_u32 {
+        assert_eq!(world.damage_held_tool(31), None);
+        assert_eq!(
+            world
+                .players
+                .get(&31)
+                .expect("player")
+                .held_stack()
+                .expect("pickaxe")
+                .damage,
+            i
+        );
+    }
+    // 59th use breaks the pickaxe and clears the slot; dirt in slot 1 survives.
+    assert_eq!(
+        world.damage_held_tool(31),
+        Some("minecraft:wooden_pickaxe".to_string())
+    );
+    {
+        let player = world.players.get(&31).expect("player");
+        assert!(player.held_stack().is_none());
+        assert_eq!(player.count_of("minecraft:dirt"), 4);
+    }
+    assert_eq!(world.damage_held_tool(31), None, "empty hand is a no-op");
+
+    // Non-damageable held item is untouched and never breaks.
+    {
+        let player = world.players.get_mut(&31).expect("player");
+        player.held_slot = 1;
+    }
+    for _ in 0..100 {
+        assert_eq!(world.damage_held_tool(31), None);
+    }
+    assert_eq!(world.players.get(&31).expect("player").count_of("minecraft:dirt"), 4);
 }

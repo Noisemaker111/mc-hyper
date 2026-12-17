@@ -16,6 +16,8 @@ pub struct ItemStack {
     pub count: u32,
     /// Maximum stack size for this item.
     pub max_stack: u32,
+    /// Accumulated durability damage for tools/armor (`0` = undamaged).
+    pub damage: u32,
 }
 
 impl ItemStack {
@@ -25,6 +27,7 @@ impl ItemStack {
             item_id: item_id.into(),
             count,
             max_stack: 64,
+            damage: 0,
         }
     }
 
@@ -34,7 +37,22 @@ impl ItemStack {
             item_id: item_id.into(),
             count,
             max_stack: if max_stack == 0 { 64 } else { max_stack },
+            damage: 0,
         }
+    }
+
+    /// Maximum durability for this item, or `None` if it is not damageable.
+    pub fn max_durability(&self) -> Option<u32> {
+        max_item_durability(&self.item_id)
+    }
+
+    /// Applies durability damage. Returns `true` when the item breaks.
+    pub fn damage_item(&mut self, amount: u32) -> bool {
+        let Some(max) = self.max_durability() else {
+            return false;
+        };
+        self.damage = self.damage.saturating_add(amount);
+        self.damage >= max
     }
 
     /// Whether this stack holds no items.
@@ -70,6 +88,92 @@ fn food_value(item_id: &str) -> Option<(i32, f32)> {
         "enchanted_golden_apple" => (4, 9.6),
         _ => return None,
     })
+}
+
+/// Maximum durability for a damageable item id (`None` for normal items).
+pub fn max_item_durability(item_id: &str) -> Option<u32> {
+    let id = item_id.strip_prefix("minecraft:").unwrap_or(item_id);
+    match id {
+        "wooden_pickaxe" | "wooden_axe" | "wooden_shovel" | "wooden_hoe" | "wooden_sword" => {
+            Some(59)
+        }
+        "stone_pickaxe" | "stone_axe" | "stone_shovel" | "stone_hoe" | "stone_sword" => {
+            Some(131)
+        }
+        "iron_pickaxe" | "iron_axe" | "iron_shovel" | "iron_hoe" | "iron_sword" => Some(250),
+        "golden_pickaxe" | "golden_axe" | "golden_shovel" | "golden_hoe" | "golden_sword" => {
+            Some(32)
+        }
+        "diamond_pickaxe" | "diamond_axe" | "diamond_shovel" | "diamond_hoe" | "diamond_sword" => {
+            Some(1561)
+        }
+        "netherite_pickaxe"
+        | "netherite_axe"
+        | "netherite_shovel"
+        | "netherite_hoe"
+        | "netherite_sword" => Some(2031),
+        "shears" => Some(238),
+        "flint_and_steel" | "fishing_rod" | "carrot_on_a_stick" | "warped_fungus_on_a_stick" => {
+            Some(64)
+        }
+        "bow" => Some(384),
+        "crossbow" | "trident" => Some(465),
+        "elytra" => Some(432),
+        _ => None,
+    }
+}
+
+/// Pickaxe harvest tier (`0` = not a pickaxe).
+fn pickaxe_tier(tool_item: Option<&str>) -> u32 {
+    let Some(tool) = tool_item else {
+        return 0;
+    };
+    let id = tool.strip_prefix("minecraft:").unwrap_or(tool);
+    match id {
+        "wooden_pickaxe" | "golden_pickaxe" => 1,
+        "stone_pickaxe" => 2,
+        "iron_pickaxe" => 3,
+        "diamond_pickaxe" => 4,
+        "netherite_pickaxe" => 5,
+        _ => 0,
+    }
+}
+
+/// Minimum pickaxe tier required to harvest `block_id` (`0` = hand-harvestable).
+fn required_harvest_tier(block_id: &str) -> u32 {
+    let id = block_id.strip_prefix("minecraft:").unwrap_or(block_id);
+    match id {
+        "stone" | "cobblestone" | "coal_ore" | "deepslate_coal_ore" | "furnace"
+        | "stone_bricks" | "deepslate" | "cobbled_deepslate" => 1,
+        "iron_ore" | "deepslate_iron_ore" | "raw_iron_block" => 2,
+        "gold_ore" | "deepslate_gold_ore" | "diamond_ore" | "deepslate_diamond_ore"
+        | "redstone_ore" | "deepslate_redstone_ore" | "emerald_ore" | "deepslate_emerald_ore"
+        | "lapis_ore" | "deepslate_lapis_ore" | "gold_block" | "diamond_block"
+        | "redstone_block" | "emerald_block" | "lapis_block" => 3,
+        _ => 0,
+    }
+}
+
+/// Whether `tool_item` (the held item, `None` for bare hands) can harvest
+/// `block_id` under vanilla tool-tier rules.
+pub fn can_harvest(tool_item: Option<&str>, block_id: &str) -> bool {
+    let required = required_harvest_tier(block_id);
+    required == 0 || pickaxe_tier(tool_item) >= required
+}
+
+/// Result of [`SurvivalWorld::eat_food`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EatResult {
+    /// Item id that was consumed.
+    pub item_id: String,
+    /// Food points actually restored.
+    pub hunger_restored: i32,
+    /// Saturation actually restored.
+    pub saturation_restored: f32,
+    /// Food level after eating.
+    pub food: i32,
+    /// Saturation after eating.
+    pub saturation: f32,
 }
 
 /// Result of [`SurvivalPlayer::apply_damage`].
@@ -110,6 +214,10 @@ pub struct SurvivalPlayer {
     pub offhand: Option<ItemStack>,
     /// Armor slots (feet, legs, chest, head).
     pub armor: [Option<ItemStack>; 4],
+    /// Ticks accumulated toward the next 80-tick natural regeneration heal.
+    pub regen_ticks: u32,
+    /// Ticks accumulated toward the next 80-tick starvation hit.
+    pub starvation_ticks: u32,
 }
 
 impl SurvivalPlayer {
@@ -129,6 +237,8 @@ impl SurvivalPlayer {
             inventory: std::array::from_fn(|_| None),
             offhand: None,
             armor: [None, None, None, None],
+            regen_ticks: 0,
+            starvation_ticks: 0,
         }
     }
 
@@ -171,6 +281,7 @@ impl SurvivalPlayer {
                     item_id: stack.item_id.clone(),
                     count: moved,
                     max_stack: stack.max_stack,
+                    damage: stack.damage,
                 });
                 remaining -= moved;
             }
@@ -182,6 +293,7 @@ impl SurvivalPlayer {
                 item_id: stack.item_id,
                 count: remaining,
                 max_stack: stack.max_stack,
+                damage: stack.damage,
             })
         }
     }
@@ -285,17 +397,69 @@ impl SurvivalPlayer {
         self.saturation = self.saturation.clamp(0.0, self.food as f32);
     }
 
-    /// Eats one food item from the held slot. Returns whether food was eaten.
-    pub fn eat_held_food(&mut self) -> bool {
-        if self.dead || self.food >= 20 {
+    /// One hunger/regen tick: 80-tick natural regeneration while
+    /// `food >= 18` and 80-tick starvation damage (floored at 1.0 health)
+    /// while `food == 0`. Returns `true` if starvation damaged the player.
+    pub fn tick_hunger_and_regen(&mut self) -> bool {
+        if self.hurt_ticks > 0 {
+            self.hurt_ticks -= 1;
+        }
+        if self.dead {
             return false;
         }
-        let Some(stack) = self.held_stack().cloned() else {
-            return false;
-        };
-        let Some((hunger, saturation)) = food_value(&stack.item_id) else {
-            return false;
-        };
+        let mut damaged = false;
+        if self.food <= 0 {
+            self.regen_ticks = 0;
+            self.starvation_ticks += 1;
+            if self.starvation_ticks >= 80 {
+                self.starvation_ticks = 0;
+                if self.health > 1.0 {
+                    let before = self.health;
+                    self.health = (self.health - 1.0).max(1.0);
+                    damaged = self.health < before;
+                }
+            }
+        } else {
+            self.starvation_ticks = 0;
+            if self.food >= 18 && self.health < self.max_health {
+                self.regen_ticks += 1;
+                if self.regen_ticks >= 80 {
+                    self.regen_ticks = 0;
+                    self.health = (self.health + 1.0).min(self.max_health);
+                    self.exhaustion += 6.0;
+                    while self.exhaustion >= 4.0 {
+                        self.exhaustion -= 4.0;
+                        if self.saturation > 0.0 {
+                            self.saturation = (self.saturation - 1.0).max(0.0);
+                        } else if self.food > 0 {
+                            self.food -= 1;
+                        }
+                    }
+                }
+            } else {
+                self.regen_ticks = 0;
+            }
+        }
+        self.food = self.food.clamp(0, 20);
+        self.saturation = self.saturation.clamp(0.0, self.food as f32);
+        damaged
+    }
+
+    /// Eats one food item from the held slot. Returns whether food was eaten.
+    pub fn eat_held_food(&mut self) -> bool {
+        self.consume_held_food(false).is_some()
+    }
+
+    /// Consumes one held food item. When `allow_at_full` is set (golden
+    /// apple), eating is permitted at `food == 20`.
+    pub fn consume_held_food(&mut self, allow_at_full: bool) -> Option<EatResult> {
+        if self.dead || (self.food >= 20 && !allow_at_full) {
+            return None;
+        }
+        let stack = self.held_stack().cloned()?;
+        let (hunger, saturation) = food_value(&stack.item_id)?;
+        let food_before = self.food;
+        let saturation_before = self.saturation;
         self.food = (self.food + hunger).min(20);
         self.saturation = (self.saturation + saturation).min(self.food as f32);
         if let Some(slot) = self.inventory.get_mut(self.held_slot) {
@@ -304,7 +468,13 @@ impl SurvivalPlayer {
                 _ => *slot = None,
             }
         }
-        true
+        Some(EatResult {
+            item_id: stack.item_id,
+            hunger_restored: self.food - food_before,
+            saturation_restored: self.saturation - saturation_before,
+            food: self.food,
+            saturation: self.saturation,
+        })
     }
 
     /// Respawns at `spawn_pos` at full health/hunger, clearing the
@@ -337,6 +507,8 @@ impl SurvivalPlayer {
         self.exhaustion = 0.0;
         self.hurt_ticks = 0;
         self.dead = false;
+        self.regen_ticks = 0;
+        self.starvation_ticks = 0;
         dropped
     }
 
@@ -371,6 +543,7 @@ impl SurvivalPlayer {
                     item_id: stack.item_id.clone(),
                     count: moved,
                     max_stack: stack.max_stack,
+                    damage: stack.damage,
                 });
                 stack.count -= moved;
                 remaining -= moved;
@@ -515,8 +688,11 @@ pub fn smelt_result(item_id: &str) -> Option<&'static str> {
     })
 }
 
+/// Furnaces indexed by block position.
+pub type FurnaceMap = HashMap<BlockPos, FurnaceState>;
+
 /// A smelting furnace with input/fuel/output slots and burn/cook progress.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FurnaceState {
     /// Item being cooked.
     pub input: Option<ItemStack>,
@@ -526,8 +702,26 @@ pub struct FurnaceState {
     pub output: Option<ItemStack>,
     /// Ticks of burn time remaining.
     pub burn_ticks_remaining: u32,
+    /// Total burn time granted by the current fuel unit.
+    pub burn_ticks_total: u32,
     /// Progress toward the 200-tick cook time for the current item.
     pub cook_ticks: u32,
+    /// Total cook time required per item (vanilla 200 ticks / 10s).
+    pub cook_ticks_total: u32,
+}
+
+impl Default for FurnaceState {
+    fn default() -> Self {
+        Self {
+            input: None,
+            fuel: None,
+            output: None,
+            burn_ticks_remaining: 0,
+            burn_ticks_total: 0,
+            cook_ticks: 0,
+            cook_ticks_total: 200,
+        }
+    }
 }
 
 impl FurnaceState {
@@ -585,10 +779,11 @@ impl FurnaceState {
                 self.fuel = None;
             }
             self.burn_ticks_remaining = burn;
+            self.burn_ticks_total = burn;
         }
         self.burn_ticks_remaining -= 1;
         self.cook_ticks += 1;
-        if self.cook_ticks < 200 {
+        if self.cook_ticks < self.cook_ticks_total.max(1) {
             return 0;
         }
         self.cook_ticks = 0;
@@ -794,7 +989,7 @@ pub struct SurvivalWorld {
     /// Live dropped-item entities.
     pub drops: Vec<DroppedItem>,
     /// Furnaces by block position. (`BlockPos` has no `Ord`, so a hash map.)
-    pub furnaces: HashMap<BlockPos, FurnaceState>,
+    pub furnaces: FurnaceMap,
     /// Next dropped-item entity id to assign.
     pub next_drop_entity_id: i32,
 }
@@ -839,6 +1034,76 @@ impl SurvivalWorld {
         self.furnaces.entry(pos).or_default()
     }
 
+    /// Advances every furnace by one tick. Returns the number of items
+    /// smelted this tick.
+    pub fn tick_furnaces(&mut self) -> u32 {
+        let mut smelted = 0;
+        for furnace in self.furnaces.values_mut() {
+            smelted += furnace.tick();
+        }
+        smelted
+    }
+
+    /// Eats one edible item from `entity_id`'s held slot. Refuses when the
+    /// player is dead, holds no food, or is already at `food == 20` (except
+    /// for golden apples).
+    pub fn eat_food(&mut self, entity_id: i32) -> Result<EatResult, String> {
+        let player = self
+            .players
+            .get_mut(&entity_id)
+            .ok_or_else(|| format!("unknown player {entity_id}"))?;
+        if player.dead {
+            return Err("player is dead".to_string());
+        }
+        let stack = player
+            .held_stack()
+            .cloned()
+            .ok_or_else(|| "no held item".to_string())?;
+        if food_value(&stack.item_id).is_none() {
+            return Err(format!("{} is not edible", stack.item_id));
+        }
+        let bare = stack.item_id.strip_prefix("minecraft:").unwrap_or(&stack.item_id);
+        let allow_full = bare == "golden_apple";
+        if player.food >= 20 && !allow_full {
+            return Err("food is already full".to_string());
+        }
+        player
+            .consume_held_food(allow_full)
+            .ok_or_else(|| "cannot eat".to_string())
+    }
+
+    /// Damages the held tool of `entity_id` by one point. Returns the broken
+    /// item id when the tool reaches its maximum durability and is removed.
+    pub fn damage_held_tool(&mut self, entity_id: i32) -> Option<String> {
+        let player = self.players.get_mut(&entity_id)?;
+        if player.dead {
+            return None;
+        }
+        let slot = player.held_slot;
+        let broken = {
+            let stack = player.inventory.get_mut(slot)?.as_mut()?;
+            let max = stack.max_durability()?;
+            stack.damage = stack.damage.saturating_add(1);
+            if stack.damage >= max {
+                Some(stack.item_id.clone())
+            } else {
+                None
+            }
+        };
+        if broken.is_some() {
+            player.inventory[slot] = None;
+        }
+        broken
+    }
+
+    /// Advances hunger, natural regeneration, and starvation for every
+    /// player by one tick.
+    pub fn tick_hunger_and_regen(&mut self) {
+        for player in self.players.values_mut() {
+            player.tick_hunger_and_regen();
+        }
+    }
+
     /// Respawns a player: its inventory becomes dropped entities at the
     /// death position, then vitals reset at `spawn_pos`. Returns the new
     /// drop entity ids.
@@ -868,15 +1133,13 @@ impl SurvivalWorld {
         for player in self.players.values_mut() {
             let health_before = player.health;
             let dead_before = player.dead;
-            player.tick_vitals();
-            if player.health < health_before || (player.dead && !dead_before) {
+            let damaged = player.tick_hunger_and_regen();
+            if damaged || player.health < health_before || (player.dead && !dead_before) {
                 events.damaged_players += 1;
             }
         }
 
-        for furnace in self.furnaces.values_mut() {
-            events.smelted_items += furnace.tick();
-        }
+        events.smelted_items += self.tick_furnaces();
 
         let mut index = 0;
         while index < self.drops.len() {
