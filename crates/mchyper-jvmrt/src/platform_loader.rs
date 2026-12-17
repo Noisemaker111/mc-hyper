@@ -1,8 +1,11 @@
 //! Lazy multi-jar class lookup over ZIP central directories.
 //!
-//! [`PlatformClassIndex::from_dirs`] walks every `.jar` under the given
-//! directories and scans only each jar's end-of-central-directory record
-//! and central directory (in parallel, never decompressing entries).
+//! [`PlatformClassIndex::from_dirs`] walks every `.jar` and `.jmod`
+//! under the given directories and scans only each archive's
+//! end-of-central-directory record and central directory (in parallel,
+//! never decompressing entries). Nested Jar-in-Jar archives
+//! (`META-INF/jarjar/*.jar`) are opened transiently during indexing to
+//! index their `.class` entries, then only offsets are retained.
 //! [`PlatformClassIndex::load_class_bytes`] later fetches a single
 //! `.class` entry on demand by seeking straight to its ZIP local file
 //! header and decoding just that entry (stored or raw DEFLATE).
@@ -12,35 +15,56 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// Location of one class entry inside a jar: the jar index into
-/// [`PlatformClassIndex`]'s jar list plus the ZIP central-directory
-/// fields needed to seek straight to the local entry data.
+/// Location of one ZIP entry payload inside an archive: the central-
+/// directory fields needed to seek straight to the local entry data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JarClassLoc {
-    /// Index into [`PlatformClassIndex`]'s `jar_paths`.
-    pub jar_path_idx: usize,
+pub struct JarEntryLoc {
     /// Byte offset of the entry's ZIP local file header.
     pub local_header_offset: u64,
     /// Compressed payload size in bytes.
     pub compressed_size: u32,
-    /// Uncompressed `.class` size in bytes.
+    /// Uncompressed size in bytes.
     pub uncompressed_size: u32,
     /// ZIP compression method (`0` = stored, `8` = deflate).
     pub compression_method: u16,
 }
 
-/// Index over every `.class` entry in a tree of jar files.
+/// Where to read one indexed class entry's bytes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassByteSource {
+    /// A `.class` entry directly inside an outer `.jar`/`.jmod`.
+    JarEntry {
+        /// Index into [`PlatformClassIndex`]'s `jar_paths`.
+        jar_path_idx: usize,
+        /// Location of the class entry in that archive.
+        entry_loc: JarEntryLoc,
+    },
+    /// A `.class` entry inside a nested `META-INF/jarjar/*.jar`
+    /// entry of an outer `.jar`.
+    NestedJarEntry {
+        /// Index into [`PlatformClassIndex`]'s `jar_paths`.
+        outer_jar_idx: usize,
+        /// Location of the inner `.jar` entry in the outer archive.
+        inner_entry_loc: JarEntryLoc,
+        /// Location of the class entry inside the inner `.jar`.
+        class_entry_loc: JarEntryLoc,
+    },
+}
+
+/// Index over every `.class` entry in a tree of jar/jmod files.
 #[derive(Debug, Default, Clone)]
 pub struct PlatformClassIndex {
-    entries: HashMap<String, JarClassLoc>,
+    entries: HashMap<String, ClassByteSource>,
     jar_paths: Vec<PathBuf>,
 }
 
 impl PlatformClassIndex {
-    /// Recursively finds `.jar` files under `dirs` (earlier directories
-    /// take precedence when the same internal class name appears more
-    /// than once) and indexes every class from ZIP central directories
-    /// in parallel without reading any entry payloads.
+    /// Recursively finds `.jar` and `.jmod` files under `dirs` (earlier
+    /// directories take precedence when the same internal class name
+    /// appears more than once) and indexes every class from ZIP central
+    /// directories in parallel. Nested `META-INF/jarjar/*.jar` archives
+    /// are opened transiently to index their class entries; only their
+    /// ZIP offsets are retained.
     pub fn from_dirs(dirs: &[&Path]) -> Self {
         let mut jar_paths: Vec<PathBuf> = Vec::new();
         let mut seen_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
@@ -67,7 +91,8 @@ impl PlatformClassIndex {
             .clamp(1, 16)
             .min(index.jar_paths.len());
         let chunk_size = index.jar_paths.len().div_ceil(workers);
-        let mut scanned: Vec<Vec<(String, JarClassLoc)>> = Vec::new();
+        let mut scanned_by_jar: Vec<Option<ScannedJar>> =
+            (0..index.jar_paths.len()).map(|_| None).collect();
         {
             let jar_paths = &index.jar_paths;
             std::thread::scope(|scope| {
@@ -77,59 +102,150 @@ impl PlatformClassIndex {
                     handles.push(scope.spawn(move || {
                         let mut chunk_entries = Vec::with_capacity(chunk.len());
                         for (offset, path) in chunk.iter().enumerate() {
-                            chunk_entries.push(scan_jar(path, start + offset));
+                            let jar_idx = start + offset;
+                            chunk_entries.push((jar_idx, scan_jar(path, jar_idx)));
                         }
                         chunk_entries
                     }));
                 }
                 for handle in handles {
                     if let Ok(chunk_entries) = handle.join() {
-                        scanned.extend(chunk_entries);
+                        for (jar_idx, scanned) in chunk_entries {
+                            if let Some(slot) = scanned_by_jar.get_mut(jar_idx) {
+                                *slot = Some(scanned);
+                            }
+                        }
                     }
                 }
             });
         }
-        let total: usize = scanned.iter().map(Vec::len).sum();
-        index.entries.reserve(total);
-        for jar_entries in scanned {
-            for (class_name, loc) in jar_entries {
-                index.entries.entry(class_name).or_insert(loc);
+        let mut nested_jobs: Vec<NestedJarJob> = Vec::new();
+        for (jar_idx, scanned) in scanned_by_jar.iter().enumerate() {
+            let Some(scanned) = scanned else {
+                continue;
+            };
+            for &inner_entry_loc in &scanned.nested_locs {
+                nested_jobs.push(NestedJarJob {
+                    outer_jar_idx: jar_idx,
+                    inner_entry_loc,
+                });
+            }
+        }
+        let direct_total: usize = scanned_by_jar
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(|scanned| scanned.entries.len())
+            .sum();
+        index
+            .entries
+            .reserve(direct_total + nested_jobs.len().saturating_mul(256));
+        let mut collected: Vec<(usize, Vec<(String, ClassByteSource)>)> = Vec::new();
+        if nested_jobs.is_empty() {
+            for scanned in scanned_by_jar.into_iter().flatten() {
+                for (class_name, source) in scanned.entries {
+                    index.entries.entry(class_name).or_insert(source);
+                }
+            }
+        } else {
+            let nested_workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .clamp(1, 16)
+                .min(nested_jobs.len());
+            let next_job = std::sync::atomic::AtomicUsize::new(0);
+            let PlatformClassIndex { entries, jar_paths } = &mut index;
+            let jar_paths_ref: &[PathBuf] = jar_paths;
+            let jobs = &nested_jobs;
+            let next = &next_job;
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for _ in 0..nested_workers {
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let job_idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(job) = jobs.get(job_idx) else {
+                                break;
+                            };
+                            let mut nested_entries = Vec::new();
+                            if let Some(path) = jar_paths_ref.get(job.outer_jar_idx)
+                                && let Ok(mut file) = File::open(path)
+                                && let Some(inner_bytes) =
+                                    read_entry_from_file(&mut file, job.inner_entry_loc)
+                            {
+                                scan_nested_jar_bytes(
+                                    &inner_bytes,
+                                    job.outer_jar_idx,
+                                    job.inner_entry_loc,
+                                    &mut nested_entries,
+                                );
+                            }
+                            local.push((job_idx, nested_entries));
+                        }
+                        local
+                    }));
+                }
+                // Merge direct archive entries while nested jars inflate
+                // on the worker threads.
+                for scanned in scanned_by_jar.into_iter().flatten() {
+                    for (class_name, source) in scanned.entries {
+                        entries.entry(class_name).or_insert(source);
+                    }
+                }
+                for handle in handles {
+                    if let Ok(local) = handle.join() {
+                        collected.extend(local);
+                    }
+                }
+            });
+        }
+        collected.sort_by_key(|(job_idx, _)| *job_idx);
+        for (job_idx, nested_entries) in collected {
+            let Some(job) = nested_jobs.get(job_idx) else {
+                continue;
+            };
+            let nested_rank = (job.outer_jar_idx, 1_u8);
+            for (class_name, source) in nested_entries {
+                match index.entries.get_mut(&class_name) {
+                    Some(existing) => {
+                        if nested_rank < source_precedence(existing) {
+                            *existing = source;
+                        }
+                    }
+                    None => {
+                        index.entries.insert(class_name, source);
+                    }
+                }
             }
         }
         index
     }
 
     /// Lazily reads and decodes one `.class` entry by seeking directly
-    /// to its local file header in the owning jar.
+    /// to its local file header in the owning archive (or inner nested
+    /// jar entry).
     pub fn load_class_bytes(&self, class_name: &str) -> Option<Vec<u8>> {
-        let loc = self.entries.get(class_name)?;
-        let path = self.jar_paths.get(loc.jar_path_idx)?;
-        let mut file = File::open(path).ok()?;
-        file.seek(SeekFrom::Start(loc.local_header_offset)).ok()?;
-        let mut header = [0_u8; 30];
-        file.read_exact(&mut header).ok()?;
-        if u32le(&header, 0)? != 0x0403_4b50 {
-            return None;
+        let source = *self.entries.get(class_name)?;
+        match source {
+            ClassByteSource::JarEntry {
+                jar_path_idx,
+                entry_loc,
+            } => {
+                let path = self.jar_paths.get(jar_path_idx)?;
+                let mut file = File::open(path).ok()?;
+                read_entry_from_file(&mut file, entry_loc)
+            }
+            ClassByteSource::NestedJarEntry {
+                outer_jar_idx,
+                inner_entry_loc,
+                class_entry_loc,
+            } => {
+                let path = self.jar_paths.get(outer_jar_idx)?;
+                let mut file = File::open(path).ok()?;
+                let inner_bytes = read_entry_from_file(&mut file, inner_entry_loc)?;
+                read_entry_from_slice(&inner_bytes, class_entry_loc)
+            }
         }
-        let name_len = u64::from(u16le(&header, 26)?);
-        let extra_len = u64::from(u16le(&header, 28)?);
-        if name_len + extra_len != 0 {
-            file.seek(SeekFrom::Current(i64::try_from(name_len + extra_len).ok()?))
-                .ok()?;
-        }
-        let compressed_len = usize::try_from(loc.compressed_size).ok()?;
-        let expected_len = usize::try_from(loc.uncompressed_size).ok()?;
-        let mut compressed = vec![0_u8; compressed_len];
-        file.read_exact(&mut compressed).ok()?;
-        let bytes = match loc.compression_method {
-            0 => compressed,
-            8 => inflate_raw(&compressed, expected_len)?,
-            _ => return None,
-        };
-        if bytes.len() != expected_len {
-            return None;
-        }
-        Some(bytes)
     }
 
     /// Number of indexed class entries.
@@ -147,9 +263,16 @@ impl PlatformClassIndex {
         self.entries.contains_key(class_name)
     }
 
-    /// Number of indexed jars.
+    /// Number of indexed jars/jmods.
     pub fn jar_count(&self) -> usize {
         self.jar_paths.len()
+    }
+}
+
+fn source_precedence(source: &ClassByteSource) -> (usize, u8) {
+    match *source {
+        ClassByteSource::JarEntry { jar_path_idx, .. } => (jar_path_idx, 0),
+        ClassByteSource::NestedJarEntry { outer_jar_idx, .. } => (outer_jar_idx, 1),
     }
 }
 
@@ -168,91 +291,114 @@ fn collect_jars(dir: &Path, out: &mut Vec<PathBuf>) {
             && path
                 .extension()
                 .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("jar") || ext.eq_ignore_ascii_case("jmod")
+                })
         {
             out.push(path);
         }
     }
 }
 
-fn scan_jar(path: &Path, jar_idx: usize) -> Vec<(String, JarClassLoc)> {
-    let Ok(mut file) = File::open(path) else {
-        return Vec::new();
+fn is_nested_jar_entry(name_bytes: &[u8]) -> bool {
+    const PREFIX: &[u8] = b"META-INF/jarjar/";
+    const SUFFIX: &[u8] = b".jar";
+    name_bytes.len() > PREFIX.len() + SUFFIX.len()
+        && name_bytes.starts_with(PREFIX)
+        && name_bytes[name_bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+}
+
+fn decode_entry_payload(
+    compressed: &[u8],
+    expected_len: usize,
+    compression_method: u16,
+) -> Option<Vec<u8>> {
+    let bytes = match compression_method {
+        0 => compressed.to_vec(),
+        8 => inflate_raw(compressed, expected_len)?,
+        _ => return None,
     };
-    let Ok(file_len) = file.metadata().map(|meta| meta.len()) else {
-        return Vec::new();
-    };
-    if file_len < 22 {
-        return Vec::new();
+    if bytes.len() != expected_len {
+        return None;
     }
-    let tail_len = file_len.min(22 + 65_535) as usize;
-    let tail_start = file_len - tail_len as u64;
-    let mut tail = vec![0_u8; tail_len];
-    if file.seek(SeekFrom::Start(tail_start)).is_err() || file.read_exact(&mut tail).is_err() {
-        return Vec::new();
+    Some(bytes)
+}
+
+fn read_entry_from_file(file: &mut File, loc: JarEntryLoc) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(loc.local_header_offset)).ok()?;
+    let mut header = [0_u8; 30];
+    file.read_exact(&mut header).ok()?;
+    if u32le(&header, 0)? != 0x0403_4b50 {
+        return None;
     }
-    let Some(eocd_pos) = find_eocd(&tail) else {
-        return Vec::new();
-    };
-    let eocd_file_pos = tail_start + eocd_pos as u64;
-    let Some(count_u16) = u16le(&tail, eocd_pos + 10) else {
-        return Vec::new();
-    };
-    let Some(size_u32) = u32le(&tail, eocd_pos + 12) else {
-        return Vec::new();
-    };
-    let Some(offset_u32) = u32le(&tail, eocd_pos + 16) else {
-        return Vec::new();
-    };
-    let mut count = u64::from(count_u16);
-    let mut cd_size = u64::from(size_u32);
-    let mut cd_offset = u64::from(offset_u32);
-    if (count_u16 == 0xFFFF || size_u32 == 0xFFFF_FFFF || offset_u32 == 0xFFFF_FFFF)
-        && let Some((zip64_count, zip64_size, zip64_offset)) =
-            read_zip64_eocd(&mut file, eocd_file_pos)
-    {
-        count = zip64_count;
-        cd_size = zip64_size;
-        cd_offset = zip64_offset;
+    let name_len = u64::from(u16le(&header, 26)?);
+    let extra_len = u64::from(u16le(&header, 28)?);
+    let data_skip = name_len.checked_add(extra_len)?;
+    if data_skip != 0 {
+        file.seek(SeekFrom::Current(i64::try_from(data_skip).ok()?))
+            .ok()?;
     }
-    let Ok(cd_size_usize) = usize::try_from(cd_size) else {
-        return Vec::new();
-    };
-    if cd_size_usize == 0 || cd_size_usize > 256 * 1024 * 1024 {
-        return Vec::new();
+    let compressed_len = usize::try_from(loc.compressed_size).ok()?;
+    let expected_len = usize::try_from(loc.uncompressed_size).ok()?;
+    let mut compressed = vec![0_u8; compressed_len];
+    file.read_exact(&mut compressed).ok()?;
+    decode_entry_payload(&compressed, expected_len, loc.compression_method)
+}
+
+fn read_entry_from_slice(bytes: &[u8], loc: JarEntryLoc) -> Option<Vec<u8>> {
+    let header_pos = usize::try_from(loc.local_header_offset).ok()?;
+    let header_end = header_pos.checked_add(30)?;
+    let header = bytes.get(header_pos..header_end)?;
+    if u32le(header, 0)? != 0x0403_4b50 {
+        return None;
     }
-    let mut cd = vec![0_u8; cd_size_usize];
-    if file.seek(SeekFrom::Start(cd_offset)).is_err() || file.read_exact(&mut cd).is_err() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
+    let name_len = usize::from(u16le(header, 26)?);
+    let extra_len = usize::from(u16le(header, 28)?);
+    let data_start = header_end.checked_add(name_len)?.checked_add(extra_len)?;
+    let compressed_len = usize::try_from(loc.compressed_size).ok()?;
+    let compressed_end = data_start.checked_add(compressed_len)?;
+    let compressed = bytes.get(data_start..compressed_end)?;
+    decode_entry_payload(
+        compressed,
+        usize::try_from(loc.uncompressed_size).ok()?,
+        loc.compression_method,
+    )
+}
+
+fn parse_central_directory(
+    cd: &[u8],
+    count: u64,
+    is_jmod: bool,
+    mut emit_class: impl FnMut(String, JarEntryLoc),
+    mut emit_nested_jar: impl FnMut(JarEntryLoc),
+) {
     let mut cursor = 0_usize;
     for _ in 0..count {
-        let Some(signature) = u32le(&cd, cursor) else {
+        let Some(signature) = u32le(cd, cursor) else {
             break;
         };
         if signature != 0x0201_4b50 {
             break;
         }
-        let Some(method) = u16le(&cd, cursor + 10) else {
+        let Some(method) = u16le(cd, cursor + 10) else {
             break;
         };
-        let Some(compressed_size) = u32le(&cd, cursor + 20) else {
+        let Some(compressed_size) = u32le(cd, cursor + 20) else {
             break;
         };
-        let Some(uncompressed_size) = u32le(&cd, cursor + 24) else {
+        let Some(uncompressed_size) = u32le(cd, cursor + 24) else {
             break;
         };
-        let Some(name_len) = u16le(&cd, cursor + 28).map(usize::from) else {
+        let Some(name_len) = u16le(cd, cursor + 28).map(usize::from) else {
             break;
         };
-        let Some(extra_len) = u16le(&cd, cursor + 30).map(usize::from) else {
+        let Some(extra_len) = u16le(cd, cursor + 30).map(usize::from) else {
             break;
         };
-        let Some(comment_len) = u16le(&cd, cursor + 32).map(usize::from) else {
+        let Some(comment_len) = u16le(cd, cursor + 32).map(usize::from) else {
             break;
         };
-        let Some(local_header_offset) = u32le(&cd, cursor + 42) else {
+        let Some(local_header_offset) = u32le(cd, cursor + 42) else {
             break;
         };
         let Some(name_start) = cursor.checked_add(46) else {
@@ -271,36 +417,191 @@ fn scan_jar(path: &Path, jar_idx: usize) -> Vec<(String, JarClassLoc)> {
             break;
         };
         cursor = next_cursor;
-        if !name_bytes.ends_with(b".class") || name_bytes.starts_with(b"META-INF/versions/") {
+        let loc = JarEntryLoc {
+            local_header_offset: u64::from(local_header_offset),
+            compressed_size,
+            uncompressed_size,
+            compression_method: method,
+        };
+        if is_nested_jar_entry(name_bytes) {
+            emit_nested_jar(loc);
             continue;
         }
-        let base_name = name_bytes
+        let class_path = if is_jmod {
+            let Some(rest) = name_bytes.strip_prefix(b"classes/") else {
+                continue;
+            };
+            rest
+        } else {
+            if name_bytes.starts_with(b"META-INF/versions/") {
+                continue;
+            }
+            name_bytes
+        };
+        if !class_path.ends_with(b".class") {
+            continue;
+        }
+        let base_name = class_path
             .rsplit(|byte| *byte == b'/')
             .next()
-            .unwrap_or(name_bytes);
+            .unwrap_or(class_path);
         if base_name == b"module-info.class" {
             continue;
         }
-        let Ok(name_text) = std::str::from_utf8(name_bytes) else {
+        let Ok(class_text) = std::str::from_utf8(class_path) else {
             continue;
         };
-        let class_len = name_text.len().saturating_sub(".class".len());
-        let class_name = &name_text[..class_len];
+        let class_len = class_text.len().saturating_sub(".class".len());
+        let class_name = &class_text[..class_len];
         if class_name.is_empty() {
             continue;
         }
-        out.push((
-            class_name.to_owned(),
-            JarClassLoc {
-                jar_path_idx: jar_idx,
-                local_header_offset: u64::from(local_header_offset),
-                compressed_size,
-                uncompressed_size,
-                compression_method: method,
-            },
-        ));
+        emit_class(class_name.to_owned(), loc);
     }
-    out
+}
+
+fn scan_nested_jar_bytes(
+    bytes: &[u8],
+    jar_idx: usize,
+    inner_entry_loc: JarEntryLoc,
+    out: &mut Vec<(String, ClassByteSource)>,
+) {
+    if bytes.len() < 22 {
+        return;
+    }
+    let tail_len = bytes.len().min(22 + 65_535);
+    let tail_start = bytes.len() - tail_len;
+    let Some(eocd_rel) = find_eocd(&bytes[tail_start..]) else {
+        return;
+    };
+    let eocd = tail_start + eocd_rel;
+    let Some(count_u16) = u16le(bytes, eocd + 10) else {
+        return;
+    };
+    let Some(size_u32) = u32le(bytes, eocd + 12) else {
+        return;
+    };
+    let Some(offset_u32) = u32le(bytes, eocd + 16) else {
+        return;
+    };
+    if count_u16 == 0xFFFF || size_u32 == 0xFFFF_FFFF || offset_u32 == 0xFFFF_FFFF {
+        return;
+    }
+    let Ok(cd_size) = usize::try_from(size_u32) else {
+        return;
+    };
+    let Ok(cd_offset) = usize::try_from(offset_u32) else {
+        return;
+    };
+    if cd_size == 0 || cd_size > 256 * 1024 * 1024 {
+        return;
+    }
+    let Some(cd_end) = cd_offset.checked_add(cd_size) else {
+        return;
+    };
+    let Some(cd) = bytes.get(cd_offset..cd_end) else {
+        return;
+    };
+    parse_central_directory(
+        cd,
+        u64::from(count_u16),
+        false,
+        |class_name, class_entry_loc| {
+            out.push((
+                class_name,
+                ClassByteSource::NestedJarEntry {
+                    outer_jar_idx: jar_idx,
+                    inner_entry_loc,
+                    class_entry_loc,
+                },
+            ));
+        },
+        |_nested| {},
+    );
+}
+
+#[derive(Default)]
+struct ScannedJar {
+    entries: Vec<(String, ClassByteSource)>,
+    nested_locs: Vec<JarEntryLoc>,
+}
+
+struct NestedJarJob {
+    outer_jar_idx: usize,
+    inner_entry_loc: JarEntryLoc,
+}
+
+fn scan_jar(path: &Path, jar_idx: usize) -> ScannedJar {
+    let Ok(mut file) = File::open(path) else {
+        return ScannedJar::default();
+    };
+    let Ok(file_len) = file.metadata().map(|meta| meta.len()) else {
+        return ScannedJar::default();
+    };
+    if file_len < 22 {
+        return ScannedJar::default();
+    }
+    let is_jmod = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jmod"));
+    let tail_len = file_len.min(22 + 65_535) as usize;
+    let tail_start = file_len - tail_len as u64;
+    let mut tail = vec![0_u8; tail_len];
+    if file.seek(SeekFrom::Start(tail_start)).is_err() || file.read_exact(&mut tail).is_err() {
+        return ScannedJar::default();
+    }
+    let Some(eocd_pos) = find_eocd(&tail) else {
+        return ScannedJar::default();
+    };
+    let eocd_file_pos = tail_start + eocd_pos as u64;
+    let Some(count_u16) = u16le(&tail, eocd_pos + 10) else {
+        return ScannedJar::default();
+    };
+    let Some(size_u32) = u32le(&tail, eocd_pos + 12) else {
+        return ScannedJar::default();
+    };
+    let Some(offset_u32) = u32le(&tail, eocd_pos + 16) else {
+        return ScannedJar::default();
+    };
+    let mut count = u64::from(count_u16);
+    let mut cd_size = u64::from(size_u32);
+    let mut cd_offset = u64::from(offset_u32);
+    if (count_u16 == 0xFFFF || size_u32 == 0xFFFF_FFFF || offset_u32 == 0xFFFF_FFFF)
+        && let Some((zip64_count, zip64_size, zip64_offset)) =
+            read_zip64_eocd(&mut file, eocd_file_pos)
+    {
+        count = zip64_count;
+        cd_size = zip64_size;
+        cd_offset = zip64_offset;
+    }
+    let Ok(cd_size_usize) = usize::try_from(cd_size) else {
+        return ScannedJar::default();
+    };
+    if cd_size_usize == 0 || cd_size_usize > 256 * 1024 * 1024 {
+        return ScannedJar::default();
+    }
+    let mut cd = vec![0_u8; cd_size_usize];
+    if file.seek(SeekFrom::Start(cd_offset)).is_err() || file.read_exact(&mut cd).is_err() {
+        return ScannedJar::default();
+    }
+    let mut scanned = ScannedJar::default();
+    parse_central_directory(
+        &cd,
+        count,
+        is_jmod,
+        |class_name, entry_loc| {
+            scanned.entries.push((
+                class_name,
+                ClassByteSource::JarEntry {
+                    jar_path_idx: jar_idx,
+                    entry_loc,
+                },
+            ));
+        },
+        |inner_entry_loc| scanned.nested_locs.push(inner_entry_loc),
+    );
+    scanned
 }
 
 fn find_eocd(tail: &[u8]) -> Option<usize> {
@@ -378,21 +679,44 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline(always)]
     fn read_bits(&mut self, count: u8) -> Option<u32> {
         if count == 0 {
             return Some(0);
         }
-        while self.bit_count < count {
-            let byte = *self.data.get(self.pos)?;
-            self.pos += 1;
-            self.bits |= u32::from(byte) << self.bit_count;
-            self.bit_count += 8;
+        self.peek_bits_padded(count);
+        if self.bit_count < count {
+            return None;
         }
         let mask = (1_u32 << count) - 1;
         let value = self.bits & mask;
         self.bits >>= count;
         self.bit_count -= count;
         Some(value)
+    }
+
+    #[inline(always)]
+    fn peek_bits_padded(&mut self, count: u8) -> u32 {
+        while self.bit_count < count {
+            let Some(&byte) = self.data.get(self.pos) else {
+                break;
+            };
+            self.pos += 1;
+            self.bits |= u32::from(byte) << self.bit_count;
+            self.bit_count += 8;
+        }
+        let mask = (1_u32 << count) - 1;
+        self.bits & mask
+    }
+
+    #[inline(always)]
+    fn drop_bits(&mut self, count: u8) -> Option<()> {
+        if self.bit_count < count {
+            return None;
+        }
+        self.bits >>= count;
+        self.bit_count -= count;
+        Some(())
     }
 
     fn align_to_byte(&mut self) {
@@ -405,19 +729,22 @@ impl<'a> BitReader<'a> {
 }
 
 struct HuffmanTable {
-    counts: [u16; MAX_INFLATE_BITS + 1],
-    symbols: Vec<u16>,
+    /// Lookup entries packed as `symbol | (code_length << 16)`.
+    table: Vec<u32>,
+    max_bits: u8,
 }
 
 impl HuffmanTable {
     fn build(lengths: &[u8]) -> Option<Self> {
         let mut counts = [0_u16; MAX_INFLATE_BITS + 1];
+        let mut max_bits = 0_usize;
         for &length in lengths {
             let idx = usize::from(length);
             if idx > MAX_INFLATE_BITS {
                 return None;
             }
             counts[idx] = counts[idx].checked_add(1)?;
+            max_bits = max_bits.max(idx);
         }
         let mut left: i32 = 1;
         for &count in counts.iter().skip(1) {
@@ -427,6 +754,14 @@ impl HuffmanTable {
                 return None;
             }
         }
+        if max_bits == 0 {
+            return Some(Self {
+                table: Vec::new(),
+                max_bits: 0,
+            });
+        }
+        let table_size = 1_usize << max_bits;
+        let mut table = vec![0_u32; table_size];
         let mut offsets = [0_u16; MAX_INFLATE_BITS + 1];
         for bits in 1..MAX_INFLATE_BITS {
             offsets[bits + 1] = offsets[bits] + counts[bits];
@@ -440,27 +775,56 @@ impl HuffmanTable {
                 offsets[idx] += 1;
             }
         }
-        Some(Self { counts, symbols })
+        let mut next_code = 0_u32;
+        let mut symbol_idx = 0_usize;
+        for (len, &count) in counts.iter().enumerate().skip(1) {
+            for _ in 0..u32::from(count) {
+                let symbol = *symbols.get(symbol_idx)?;
+                symbol_idx += 1;
+                let reversed = reverse_bits(next_code, len)? as usize;
+                let entry = u32::from(symbol) | ((len as u32) << 16);
+                let step = 1_usize << len;
+                let mut slot = reversed;
+                while slot < table_size {
+                    table[slot] = entry;
+                    slot += step;
+                }
+                next_code += 1;
+            }
+            next_code <<= 1;
+        }
+        Some(Self {
+            table,
+            max_bits: max_bits as u8,
+        })
     }
 
+    #[inline(always)]
     fn decode(&self, reader: &mut BitReader<'_>) -> Option<u16> {
-        let mut code: i32 = 0;
-        let mut first: i32 = 0;
-        let mut index: usize = 0;
-        for len in 1..=MAX_INFLATE_BITS {
-            code |= reader.read_bits(1)? as i32;
-            let count = i32::from(self.counts[len]);
-            if code - count < first {
-                let slot = usize::try_from(index as i32 + (code - first)).ok()?;
-                return self.symbols.get(slot).copied();
-            }
-            index = index.checked_add(usize::try_from(count).ok()?)?;
-            first += count;
-            first <<= 1;
-            code <<= 1;
+        if self.max_bits == 0 {
+            return None;
         }
-        None
+        let index = reader.peek_bits_padded(self.max_bits) as usize;
+        let entry = *self.table.get(index)?;
+        let length = (entry >> 16) as u8;
+        if length == 0 {
+            return None;
+        }
+        reader.drop_bits(length)?;
+        Some((entry & 0xFFFF) as u16)
     }
+}
+
+fn reverse_bits(mut value: u32, bits: usize) -> Option<u32> {
+    if bits > 16 {
+        return None;
+    }
+    let mut reversed = 0_u32;
+    for _ in 0..bits {
+        reversed = (reversed << 1) | (value & 1);
+        value >>= 1;
+    }
+    Some(reversed)
 }
 
 const LENGTH_BASE: [u16; 29] = [

@@ -1557,6 +1557,14 @@ impl ModClassLoader {
             let clinit = self.find_own_method(class_name, "<clinit>", "()V");
             if let Some((defining, method)) = clinit {
                 result = self.execute_method(&defining, &method, &[], rt).map(|_| ());
+                // Best-effort `<clinit>` for lazily-lifted platform classes:
+                // a partially unshimmed static initializer must not abort the
+                // requested target method or field access on the class, so
+                // mark initialization done and continue. Explicitly defined
+                // mod classes keep strict `<clinit>` error propagation.
+                if result.is_err() && self.platform_loaded.contains(class_name) {
+                    result = Ok(());
+                }
             }
         }
         if let Some(pos) = self.init_stack.iter().rposition(|name| name == class_name) {

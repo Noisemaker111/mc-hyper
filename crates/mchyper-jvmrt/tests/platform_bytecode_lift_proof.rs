@@ -310,10 +310,7 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-fn write_jar(path: &Path, entries: &[(&str, Vec<u8>, u16)]) {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("create jar parent");
-    }
+fn build_jar(entries: &[(&str, Vec<u8>, u16)]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut central: Vec<u8> = Vec::new();
     for (name, raw, method) in entries {
@@ -370,7 +367,14 @@ fn write_jar(path: &Path, entries: &[(&str, Vec<u8>, u16)]) {
     push_le_u4(&mut out, cd_size);
     push_le_u4(&mut out, cd_offset);
     push_le_u2(&mut out, 0);
-    std::fs::write(path, out).expect("write jar");
+    out
+}
+
+fn write_jar(path: &Path, entries: &[(&str, Vec<u8>, u16)]) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create jar parent");
+    }
+    std::fs::write(path, build_jar(entries)).expect("write jar");
 }
 
 // ---------- temp tree helper ----------
@@ -629,6 +633,222 @@ fn earlier_directory_wins_on_duplicate_classes() {
         .invoke_static("org/example/Pick", "pick", "()I", &[], &mut rt)
         .expect("Pick.pick()");
     assert_eq!(picked, Some(JValue::I32(11)));
+}
+
+fn jmod_helper_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let add = vec![
+        0x1A, // iload_0
+        0x1B, // iload_1
+        0x60, // iadd
+        0xAC, // ireturn
+    ];
+    build_class(
+        &mut cp,
+        "org/jmod/Helper",
+        "java/lang/Object",
+        vec![MethodSpec {
+            access: 0x0009,
+            name: "add",
+            descriptor: "(II)I",
+            max_stack: 2,
+            max_locals: 2,
+            code: add,
+        }],
+    )
+}
+
+fn jmod_consumer_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let add = cp.methodref("org/jmod/Helper", "add", "(II)I");
+    let run = cat(&[
+        vec![0x1A],                 // iload_0
+        vec![0x1B],                 // iload_1
+        method_ref_code(0xB8, add), // invokestatic Helper.add
+        vec![0xAC],                 // ireturn
+    ]);
+    build_class(
+        &mut cp,
+        "org/mod/JmodConsumer",
+        "java/lang/Object",
+        vec![MethodSpec {
+            access: 0x0009,
+            name: "run",
+            descriptor: "(II)I",
+            max_stack: 2,
+            max_locals: 2,
+            code: run,
+        }],
+    )
+}
+
+fn fragile_platform_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let missing = cp.methodref("org/example/External", "boom", "()V");
+    let clinit = cat(&[
+        method_ref_code(0xB8, missing), // invokestatic unshimmed External.boom
+        vec![0xB1],                     // return
+    ]);
+    let add = vec![
+        0x1A, // iload_0
+        0x1B, // iload_1
+        0x60, // iadd
+        0xAC, // ireturn
+    ];
+    build_class(
+        &mut cp,
+        "org/example/Fragile",
+        "java/lang/Object",
+        vec![
+            MethodSpec {
+                access: 0x0008,
+                name: "<clinit>",
+                descriptor: "()V",
+                max_stack: 1,
+                max_locals: 0,
+                code: clinit,
+            },
+            MethodSpec {
+                access: 0x0009,
+                name: "add",
+                descriptor: "(II)I",
+                max_stack: 2,
+                max_locals: 2,
+                code: add,
+            },
+        ],
+    )
+}
+
+#[test]
+fn nested_jarjar_dependency_lazy_lifts_and_executes_without_shims() {
+    let tree = TempTree::new("nested-jarjar");
+    let mods_dir = tree.path().join("mods");
+    std::fs::create_dir_all(&mods_dir).expect("mods dir");
+
+    let inner_jar = build_jar(&[
+        ("org/example/MathUtil.class", math_util_bytes(), 8),
+        ("org/mod/Api.class", api_bytes(), 8),
+    ]);
+    write_jar(
+        &mods_dir.join("bundled-mod.jar"),
+        &[("META-INF/jarjar/bundled-dep.jar", inner_jar, 8)],
+    );
+
+    let index = PlatformClassIndex::from_dirs(&[mods_dir.as_path()]);
+    assert_eq!(index.jar_count(), 1);
+    assert!(index.contains("org/mod/Api"));
+    assert!(index.contains("org/example/MathUtil"));
+
+    let mut loader = ModClassLoader::new();
+    loader
+        .define_class_bytes(&consumer_bytes())
+        .expect("define Consumer");
+    loader.set_platform_index(Arc::new(index));
+    let mut rt = McRuntime::new();
+
+    let result = loader
+        .invoke_static(
+            "org/mod/Consumer",
+            "run",
+            "(I)I",
+            &[JValue::I32(7)],
+            &mut rt,
+        )
+        .expect("Consumer.run(7) via nested jar");
+    assert_eq!(result, Some(JValue::I32(49)));
+    assert!(loader.loaded_class("org/mod/Api").is_some());
+    assert!(loader.loaded_class("org/example/MathUtil").is_some());
+    assert!(loader.lazy_loaded_class_count() >= 2);
+}
+
+#[test]
+fn jmod_classes_prefix_lazy_lifts_and_executes_without_shims() {
+    let tree = TempTree::new("jmod");
+    let libs_dir = tree.path().join("libs");
+    std::fs::create_dir_all(&libs_dir).expect("libs dir");
+    write_jar(
+        &tree.path().join("test.jmod"),
+        &[
+            ("classes/module-info.class", b"not-a-class".to_vec(), 8),
+            ("module-info.class", b"not-a-class".to_vec(), 8),
+            ("classes/org/jmod/Helper.class", jmod_helper_bytes(), 8),
+            ("lib/ignored.txt", b"ignored".to_vec(), 8),
+        ],
+    );
+
+    let index = PlatformClassIndex::from_dirs(&[libs_dir.parent().expect("tree root")]);
+    assert_eq!(index.jar_count(), 1);
+    assert!(index.contains("org/jmod/Helper"));
+    assert!(!index.contains("module-info"));
+    assert!(!index.contains("classes/org/jmod/Helper"));
+
+    let mut loader = ModClassLoader::new();
+    loader
+        .define_class_bytes(&jmod_consumer_bytes())
+        .expect("define JmodConsumer");
+    loader.set_platform_index(Arc::new(index));
+    let mut rt = McRuntime::new();
+
+    let result = loader
+        .invoke_static(
+            "org/mod/JmodConsumer",
+            "run",
+            "(II)I",
+            &[JValue::I32(20), JValue::I32(22)],
+            &mut rt,
+        )
+        .expect("JmodConsumer.run(20, 22) via jmod");
+    assert_eq!(result, Some(JValue::I32(42)));
+    assert!(loader.loaded_class("org/jmod/Helper").is_some());
+    assert!(loader.lazy_loaded_class_count() >= 1);
+}
+
+#[test]
+fn resilient_platform_clinit_continues_to_pure_static_helper() {
+    let tree = TempTree::new("resilient-clinit");
+    let libs_dir = tree.path().join("libs");
+    std::fs::create_dir_all(&libs_dir).expect("libs dir");
+    write_jar(
+        &libs_dir.join("fragile.jar"),
+        &[("org/example/Fragile.class", fragile_platform_bytes(), 8)],
+    );
+
+    let index = PlatformClassIndex::from_dirs(&[libs_dir.as_path()]);
+    assert!(index.contains("org/example/Fragile"));
+    let mut loader = ModClassLoader::new();
+    loader.set_platform_index(Arc::new(index));
+    let mut rt = McRuntime::new();
+
+    let sum = loader
+        .invoke_static(
+            "org/example/Fragile",
+            "add",
+            "(II)I",
+            &[JValue::I32(17), JValue::I32(25)],
+            &mut rt,
+        )
+        .expect("Fragile.add(17, 25) despite failing <clinit>");
+    assert_eq!(sum, Some(JValue::I32(42)));
+    assert!(loader.loaded_class("org/example/Fragile").is_some());
+    assert!(loader.lazy_loaded_class_count() >= 1);
+
+    // Explicitly defined non-platform classes keep strict <clinit> errors.
+    let mut strict_loader = ModClassLoader::new();
+    strict_loader
+        .define_class_bytes(&fragile_platform_bytes())
+        .expect("define explicit Fragile");
+    let strict = strict_loader.invoke_static(
+        "org/example/Fragile",
+        "add",
+        "(II)I",
+        &[JValue::I32(17), JValue::I32(25)],
+        &mut rt,
+    );
+    assert!(
+        strict.is_err(),
+        "explicit mod class <clinit> failure must propagate"
+    );
 }
 
 fn real_libraries_dir() -> Option<PathBuf> {
