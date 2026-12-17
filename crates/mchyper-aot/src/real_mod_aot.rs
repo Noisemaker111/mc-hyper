@@ -274,8 +274,8 @@ fn has_loop_carried_hazard(func: &IrFunc) -> bool {
                         }
                     }
                 }
-                for idx in header_idx..=src_idx {
-                    for region_inst in &func.blocks[idx].insts {
+                for region_block in &func.blocks[header_idx..=src_idx] {
+                    for region_inst in &region_block.insts {
                         let Some(w) = region_inst.result else {
                             continue;
                         };
