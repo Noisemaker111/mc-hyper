@@ -567,6 +567,8 @@ fn neoforge_client_negotiating_custommod_receives_modded_nbt_vanilla_client_does
     std::fs::create_dir_all(&base_dir).expect("create base dir");
     let plasma_json: &[u8] =
         br#"{"message_id":"plasma","scaling":"when_caused_by_living_non_player","exhaustion":0.25}"#;
+    let biome_json: &[u8] = br#"{"has_precipitation":true,"temperature":0.8,"downfall":0.6,"effects":{"sky_color":7907327,"fog_color":12638463,"water_color":4159204,"water_fog_color":329011},"spawns":{},"carvers":{},"features":[[]]}"#;
+    let soul_edge_json: &[u8] = br#"{"description":{"translate":"enchantment.custommod.soul_edge"},"max_level":3,"supported_items":"custommod:soul_edgeable","weight":5,"anvil_cost":4}"#;
     write_stored_zip(
         &base_dir.join("server-mojang.jar"),
         &[(
@@ -576,7 +578,17 @@ fn neoforge_client_negotiating_custommod_receives_modded_nbt_vanilla_client_does
     );
     write_stored_zip(
         &root.join("mods").join("custommod.jar"),
-        &[("data/custommod/damage_type/plasma.json", plasma_json)],
+        &[
+            ("data/custommod/damage_type/plasma.json", plasma_json),
+            (
+                "data/custommod/worldgen/biome/spatial_biome.json",
+                biome_json,
+            ),
+            (
+                "data/custommod/enchantment/soul_edge.json",
+                soul_edge_json,
+            ),
+        ],
     );
 
     let registry = extract_pack_content_registry_with_base_jars(
@@ -593,7 +605,29 @@ fn neoforge_client_negotiating_custommod_receives_modded_nbt_vanilla_client_does
         Some(plasma_json),
         "raw modded JSON must be extracted exactly"
     );
+    assert_eq!(
+        registry
+            .modded_registry_json
+            .get("minecraft:worldgen/biome")
+            .and_then(|entries| entries.get("custommod:spatial_biome"))
+            .map(Vec::as_slice),
+        Some(biome_json),
+        "raw modded biome JSON must be extracted exactly (R9)"
+    );
+    assert_eq!(
+        registry
+            .modded_registry_json
+            .get("minecraft:enchantment")
+            .and_then(|entries| entries.get("custommod:soul_edge"))
+            .map(Vec::as_slice),
+        Some(soul_edge_json),
+        "raw modded enchantment JSON must be extracted exactly (R9)"
+    );
     let expected_nbt = encode_json_bytes_to_network_nbt(plasma_json).expect("encode plasma json");
+    let expected_biome_nbt =
+        encode_json_bytes_to_network_nbt(biome_json).expect("encode biome json");
+    let expected_soul_edge_nbt =
+        encode_json_bytes_to_network_nbt(soul_edge_json).expect("encode soul_edge json");
 
     let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
         content_registry: Some(Arc::new(registry)),
@@ -660,6 +694,39 @@ fn neoforge_client_negotiating_custommod_receives_modded_nbt_vanilla_client_does
         assert_eq!(nbt.last(), Some(&0x00), "Network NBT root terminator");
         assert_eq!(nbt.as_slice(), expected_nbt.as_slice(), "exact JSON->NBT bytes");
         validate_anonymous_nbt(nbt).expect("valid anonymous network NBT");
+
+        // R9: negotiated modded biome + enchantment also arrive as Some(NBT).
+        for (registry_id, entry_id, expected) in [
+            (
+                "minecraft:worldgen/biome",
+                "custommod:spatial_biome",
+                &expected_biome_nbt,
+            ),
+            (
+                "minecraft:enchantment",
+                "custommod:soul_edge",
+                &expected_soul_edge_nbt,
+            ),
+        ] {
+            let packet = packets
+                .iter()
+                .find(|packet| packet.registry_id == registry_id)
+                .unwrap_or_else(|| panic!("missing registry packet {registry_id}"));
+            let entries: Vec<_> = packet
+                .entries
+                .iter()
+                .filter(|entry| entry.id == entry_id)
+                .collect();
+            assert_eq!(entries.len(), 1, "exactly one {entry_id} entry in {registry_id}");
+            let nbt = entries[0]
+                .nbt_data
+                .as_ref()
+                .unwrap_or_else(|| panic!("{entry_id} must carry real NBT, never None"));
+            assert_eq!(nbt.first(), Some(&0x0A), "{entry_id} Network NBT root tag");
+            assert_eq!(nbt.last(), Some(&0x00), "{entry_id} Network NBT terminator");
+            assert_eq!(nbt.as_slice(), expected.as_slice(), "exact {entry_id} JSON->NBT");
+            validate_anonymous_nbt(nbt).expect("valid anonymous network NBT");
+        }
     }
 
     // --- Vanilla client (no `custommod` channel): zero modded entries.
@@ -681,6 +748,19 @@ fn neoforge_client_negotiating_custommod_receives_modded_nbt_vanilla_client_does
             "vanilla client must NOT receive custommod:plasma: {:?}",
             damage.entries.iter().map(|e| &e.id).collect::<Vec<_>>()
         );
+        for (registry_id, entry_id) in [
+            ("minecraft:worldgen/biome", "custommod:spatial_biome"),
+            ("minecraft:enchantment", "custommod:soul_edge"),
+        ] {
+            let packet = packets
+                .iter()
+                .find(|packet| packet.registry_id == registry_id)
+                .unwrap_or_else(|| panic!("missing registry packet {registry_id}"));
+            assert!(
+                !packet.entries.iter().any(|entry| entry.id == entry_id),
+                "vanilla client must NOT receive {entry_id} in {registry_id}"
+            );
+        }
         for packet in &packets {
             for entry in &packet.entries {
                 assert_ne!(entry.id, "custommod:plasma");

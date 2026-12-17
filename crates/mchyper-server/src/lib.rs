@@ -13,6 +13,7 @@ pub mod container_gui;
 pub mod layouts_1_21_1;
 pub mod mod_be_ticker;
 pub mod mod_runtime;
+pub mod pack_data_sync;
 pub mod pack_gap_census;
 pub mod pack_runner;
 pub mod rcon;

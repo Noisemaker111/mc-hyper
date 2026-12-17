@@ -90,13 +90,11 @@ pub struct PackContentRegistry {
     /// entry ids (`<ns>:<path>`) discovered purely from paths under
     /// `data/<ns>/{damage_type,worldgen/biome,...}/*.json`.
     pub synced_registries: BTreeMap<String, Vec<String>>,
-    /// Non-vanilla entries of the self-contained synced registries
-    /// (`minecraft:damage_type`, `minecraft:painting_variant`,
-    /// `minecraft:banner_pattern`, `minecraft:jukebox_song`,
-    /// `minecraft:chat_type`, `minecraft:dimension_type`):
-    /// registry id -> entry id (`<ns>:<path>`) -> raw JSON bytes,
-    /// last-writer-wins. Vanilla `minecraft:*` entries are never
-    /// stored here (zero decompression, as before).
+    /// Non-vanilla entries of all eleven synced 1.21.1 registries
+    /// ([`ALL_SYNCED_REGISTRIES`]): registry id -> entry id
+    /// (`<ns>:<path>`) -> raw JSON bytes, last-writer-wins. Vanilla
+    /// `minecraft:*` entries are never stored here (zero
+    /// decompression, as before).
     pub modded_registry_json: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
     /// Unique canonical loot-table ids seen.
     pub loot_table_count: usize,
@@ -414,23 +412,32 @@ const fn needs_content(kind: EntryKind) -> bool {
     matches!(kind, EntryKind::Recipe | EntryKind::Tag)
 }
 
-/// The six self-contained synced registries whose non-vanilla entries
-/// carry their full datapack JSON payload on the wire.
-pub const SELF_CONTAINED_SYNCED_REGISTRIES: [&str; 6] = [
+/// All eleven synced 1.21.1 datapack registries whose non-vanilla
+/// entries carry their full datapack JSON payload on the wire.
+pub const ALL_SYNCED_REGISTRIES: [&str; 11] = [
     "minecraft:damage_type",
     "minecraft:painting_variant",
     "minecraft:banner_pattern",
     "minecraft:jukebox_song",
     "minecraft:chat_type",
     "minecraft:dimension_type",
+    "minecraft:worldgen/biome",
+    "minecraft:enchantment",
+    "minecraft:wolf_variant",
+    "minecraft:trim_material",
+    "minecraft:trim_pattern",
 ];
 
+/// Backward-compatible alias for [`ALL_SYNCED_REGISTRIES`] (now
+/// covering all eleven synced registries, not only the original six).
+pub const SELF_CONTAINED_SYNCED_REGISTRIES: [&str; 11] = ALL_SYNCED_REGISTRIES;
+
 /// Whether `(registry_id, entry_id)` is a non-vanilla entry of one of
-/// the self-contained synced registries, so its raw JSON bytes must be
-/// kept for later Network NBT conversion. Vanilla `minecraft:*`
-/// entries are excluded so base-JAR extraction stays zero-decompression.
+/// the eleven synced registries, so its raw JSON bytes must be kept
+/// for later Network NBT conversion. Vanilla `minecraft:*` entries
+/// are excluded so base-JAR extraction stays zero-decompression.
 fn is_modded_json_entry(registry_id: &str, entry_id: &str) -> bool {
-    SELF_CONTAINED_SYNCED_REGISTRIES.contains(&registry_id)
+    ALL_SYNCED_REGISTRIES.contains(&registry_id)
         && entry_id
             .split_once(':')
             .is_some_and(|(ns, path)| ns != "minecraft" && !path.is_empty())
@@ -1189,6 +1196,10 @@ fn compute_pack_content_fingerprint_with_base_jars(
     keyed.dedup_by(|a, b| a.0 == b.0);
 
     let mut buf = Vec::with_capacity(keyed.len() * 64 + base_jars.len() * 96);
+    // Salt: v5 caches written before all-eleven-registry JSON capture
+    // lack `worldgen/biome`/`enchantment`/etc. payloads, so orphan them
+    // (cache file names derive from this fingerprint; format stays v5).
+    buf.extend_from_slice(b"all11-v1\0");
     for (rel, full_path) in keyed {
         let meta = std::fs::metadata(&full_path)?;
         let (sign, secs, nanos) = modified_timestamp(&meta);

@@ -1173,6 +1173,15 @@ fn synthetic_modded_registry_json_extracts_exact_bytes_and_survives_v5_cache() {
     let banner_json: &[u8] = br#"{"asset_id":"custommod:banner","width":2,"height":3}"#;
     let anthem_json: &[u8] =
         br#"{"sound_event":"custommod:jukebox.plasma","length_in_seconds":12.5,"comparator_output":4}"#;
+    let pennant_json: &[u8] = br#"{"asset_id":"custommod:pennant"}"#;
+    let whisper_json: &[u8] = br#"{"narration_message":"chat.type.text.custommod.whisper"}"#;
+    let dimension_json: &[u8] = br#"{"ambient_light":0.5,"has_skylight":true,"height":384}"#;
+    let biome_json: &[u8] = br#"{"has_precipitation":true,"temperature":0.8,"downfall":0.6,"effects":{"sky_color":7907327,"fog_color":12638463,"water_color":4159204,"water_fog_color":329011},"spawns":{},"carvers":{},"features":[[]]}"#;
+    let soul_edge_json: &[u8] = br#"{"description":{"translate":"enchantment.custommod.soul_edge"},"max_level":3,"supported_items":"custommod:soul_edgeable","weight":5,"anvil_cost":4}"#;
+    let wolf_json: &[u8] = br#"{"asset_id":"custommod:wolf/ember"}"#;
+    let trim_material_json: &[u8] =
+        br#"{"asset_id":"custommod:trim_material/ruby","ingredient":"custommod:ruby","item_model":"custommod:ruby"}"#;
+    let trim_pattern_json: &[u8] = br#"{"asset_id":"custommod:trim_pattern/spiral","pattern_item":"custommod:spiral_armor_trim_smithing_template","pattern":"custommod:spiral"}"#;
     write_stored_zip(
         &root.join("mods").join("custommod.jar"),
         &[
@@ -1182,13 +1191,39 @@ fn synthetic_modded_registry_json_extracts_exact_bytes_and_survives_v5_cache() {
                 banner_json,
             ),
             ("data/custommod/jukebox_song/anthem.json", anthem_json),
+            ("data/custommod/banner_pattern/pennant.json", pennant_json),
+            ("data/custommod/chat_type/whisper.json", whisper_json),
+            (
+                "data/custommod/dimension_type/void_realm.json",
+                dimension_json,
+            ),
+            (
+                "data/custommod/worldgen/biome/spatial_biome.json",
+                biome_json,
+            ),
+            (
+                "data/custommod/enchantment/soul_edge.json",
+                soul_edge_json,
+            ),
+            ("data/custommod/wolf_variant/ember.json", wolf_json),
+            (
+                "data/custommod/trim_material/ruby.json",
+                trim_material_json,
+            ),
+            (
+                "data/custommod/trim_pattern/spiral.json",
+                trim_pattern_json,
+            ),
             // Vanilla entries must stay zero-decompression: never stored.
             (
                 "data/minecraft/damage_type/generic.json",
                 br#"{"message_id":"generic"}"#,
             ),
-            // Non-self-contained synced registries are not stored either.
-            ("data/custommod/worldgen/biome/not_stored.json", b"{}"),
+            ("data/minecraft/worldgen/biome/plains.json", b"{}"),
+            ("data/minecraft/enchantment/sharpness.json", b"{}"),
+            ("data/minecraft/wolf_variant/rusty.json", b"{}"),
+            ("data/minecraft/trim_material/quartz.json", b"{}"),
+            ("data/minecraft/trim_pattern/sentry.json", b"{}"),
         ],
     );
 
@@ -1242,12 +1277,91 @@ fn synthetic_modded_registry_json_extracts_exact_bytes_and_survives_v5_cache() {
         jukebox.get("custommod:anthem").map(Vec::as_slice),
         Some(anthem_json)
     );
-    assert!(
-        !registry
+    // All eleven synced registries (incl. the R9 additions) store the
+    // exact non-vanilla JSON bytes; vanilla entries are never stored.
+    let stored = |registry_id: &str, entry_id: &str| {
+        registry
             .modded_registry_json
-            .contains_key("minecraft:worldgen/biome"),
-        "biome JSON must not be stored (not a self-contained registry)"
+            .get(registry_id)
+            .and_then(|entries| entries.get(entry_id))
+            .map(Vec::as_slice)
+    };
+    assert_eq!(
+        stored("minecraft:banner_pattern", "custommod:pennant"),
+        Some(pennant_json)
     );
+    assert_eq!(
+        stored("minecraft:chat_type", "custommod:whisper"),
+        Some(whisper_json)
+    );
+    assert_eq!(
+        stored("minecraft:dimension_type", "custommod:void_realm"),
+        Some(dimension_json)
+    );
+    assert_eq!(
+        stored("minecraft:worldgen/biome", "custommod:spatial_biome"),
+        Some(biome_json),
+        "worldgen/biome JSON must be stored (R9)"
+    );
+    assert_eq!(
+        stored("minecraft:enchantment", "custommod:soul_edge"),
+        Some(soul_edge_json),
+        "enchantment JSON must be stored (R9)"
+    );
+    assert_eq!(
+        stored("minecraft:wolf_variant", "custommod:ember"),
+        Some(wolf_json)
+    );
+    assert_eq!(
+        stored("minecraft:trim_material", "custommod:ruby"),
+        Some(trim_material_json)
+    );
+    assert_eq!(
+        stored("minecraft:trim_pattern", "custommod:spiral"),
+        Some(trim_pattern_json)
+    );
+    assert_eq!(
+        registry
+            .synced_registries
+            .get("minecraft:worldgen/biome")
+            .map(Vec::as_slice),
+        Some(
+            [
+                "custommod:spatial_biome".to_owned(),
+                "minecraft:plains".to_owned()
+            ]
+            .as_slice()
+        )
+    );
+    assert_eq!(
+        registry
+            .synced_registries
+            .get("minecraft:enchantment")
+            .map(Vec::as_slice),
+        Some(
+            [
+                "custommod:soul_edge".to_owned(),
+                "minecraft:sharpness".to_owned()
+            ]
+            .as_slice()
+        )
+    );
+    for (registry_id, vanilla_id) in [
+        ("minecraft:worldgen/biome", "minecraft:plains"),
+        ("minecraft:enchantment", "minecraft:sharpness"),
+        ("minecraft:wolf_variant", "minecraft:rusty"),
+        ("minecraft:trim_material", "minecraft:quartz"),
+        ("minecraft:trim_pattern", "minecraft:sentry"),
+    ] {
+        assert!(
+            stored(registry_id, vanilla_id).is_none()
+                && !registry
+                    .modded_registry_json
+                    .get(registry_id)
+                    .is_some_and(|entries| entries.contains_key(vanilla_id)),
+            "vanilla entry {vanilla_id} must never be stored in {registry_id}"
+        );
+    }
     for entries in registry.modded_registry_json.values() {
         for entry_id in entries.keys() {
             assert!(

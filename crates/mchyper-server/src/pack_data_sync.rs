@@ -1,0 +1,680 @@
+//! Generic pack data-sync subsystem extracted from `vanilla_session`:
+//! builds the 1.21.1 Configuration registry/tag/recipe bursts and the
+//! legacy modded registry-sync payloads purely structurally from an
+//! extracted [`PackContentRegistry`]. No mod or game names are
+//! hardcoded: every id is classified only by its standard Minecraft
+//! resource path / namespace.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::OnceLock;
+
+use mchyper_mmt::content_registry::{ALL_SYNCED_REGISTRIES, PackContentRegistry};
+use mchyper_proto::json_nbt::encode_json_bytes_to_network_nbt;
+use mchyper_proto::modded_sync::{
+    ModdedRegistrySnapshot, ModdedRegistrySyncPayload, RegistryIdEntry, SyncLoader,
+    UpdateRecipesS2C, WireRecipe,
+};
+use mchyper_proto::recipe_1_21_1::{
+    COOKING_CATEGORY_MISC, CRAFTING_CATEGORY_MISC, Ingredient1211, ItemStack1211, Recipe1211,
+    RecipeHolder1211, ShapedRecipe1211, ShapelessRecipe1211, SimpleCookingRecipe1211,
+    StonecuttingRecipe1211, UpdateRecipes1211S2C, starter_vanilla_1_21_1_recipes_with,
+};
+use mchyper_proto::vanilla_1_21_1::{
+    RegistryDataS2C, RegistryEntry, TagEntry, UpdateTagsS2C,
+    full_vanilla_1_21_1_registries, full_vanilla_1_21_1_registries_known_pack,
+    vanilla_1_21_1_core_gameplay_tags,
+};
+
+use crate::layouts_1_21_1;
+
+/// Maximum entries per registry in Configuration `ModdedRegistrySyncPayload`.
+pub const MAX_SYNC_REGISTRY_ENTRIES: usize = 256;
+/// Maximum recipes sent in Play join `UpdateRecipesS2C`.
+pub const MAX_SYNC_RECIPES: usize = 64;
+
+pub(crate) fn is_valid_namespaced(value: &str) -> bool {
+    let Some((namespace, path)) = value.split_once(':') else {
+        return false;
+    };
+    if namespace.is_empty() || path.is_empty() || path.contains(':') {
+        return false;
+    }
+    let namespace_ok = namespace
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    let path_ok = path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'));
+    namespace_ok && path_ok
+}
+
+pub(crate) fn build_registry_entries(ids: &[String]) -> Vec<RegistryIdEntry> {
+    ids.iter()
+        .filter(|name| is_valid_namespaced(name))
+        .take(MAX_SYNC_REGISTRY_ENTRIES)
+        .enumerate()
+        .map(|(idx, name)| RegistryIdEntry {
+            id: i32::try_from(idx).unwrap_or(i32::MAX),
+            name: name.clone(),
+        })
+        .collect()
+}
+
+pub fn build_modded_registry_sync(
+    loader: SyncLoader,
+    registry: &PackContentRegistry,
+) -> ModdedRegistrySyncPayload {
+    ModdedRegistrySyncPayload {
+        loader,
+        snapshots: vec![
+            ModdedRegistrySnapshot {
+                registry_name: "minecraft:block".to_owned(),
+                entries: build_registry_entries(&registry.blocks),
+            },
+            ModdedRegistrySnapshot {
+                registry_name: "minecraft:item".to_owned(),
+                entries: build_registry_entries(&registry.items),
+            },
+        ],
+    }
+}
+
+pub fn build_update_recipes(registry: &PackContentRegistry) -> UpdateRecipesS2C {
+    let recipes = registry
+        .recipes
+        .iter()
+        .filter(|entry| is_valid_namespaced(&entry.id) && is_valid_namespaced(&entry.result_item))
+        .take(MAX_SYNC_RECIPES)
+        .map(|entry| {
+            let recipe_type = if is_valid_namespaced(&entry.recipe_type) {
+                entry.recipe_type.clone()
+            } else {
+                "minecraft:crafting_special".to_owned()
+            };
+            let result_count = i32::try_from(entry.result_count.max(1)).unwrap_or(1);
+            let ingredients = entry
+                .ingredient_keys
+                .iter()
+                .map(|key| key.trim_start_matches('#').to_owned())
+                .filter(|key| is_valid_namespaced(key))
+                .collect();
+            WireRecipe {
+                id: entry.id.clone(),
+                recipe_type,
+                result_item: entry.result_item.clone(),
+                result_count,
+                ingredients,
+            }
+        })
+        .collect();
+    UpdateRecipesS2C { recipes }
+}
+
+pub fn vanilla_item_protocol_id(name: &str) -> Option<i32> {
+    static ITEM_IDS: OnceLock<HashMap<&'static str, i32>> = OnceLock::new();
+    ITEM_IDS
+        .get_or_init(|| {
+            layouts_1_21_1::ITEM_REGISTRY
+                .iter()
+                .map(|(id, item_name)| (*item_name, *id))
+                .collect()
+        })
+        .get(name)
+        .copied()
+}
+
+pub fn vanilla_block_protocol_id(name: &str) -> Option<i32> {
+    static BLOCK_IDS: OnceLock<HashMap<&'static str, i32>> = OnceLock::new();
+    BLOCK_IDS
+        .get_or_init(|| {
+            layouts_1_21_1::BLOCK_REGISTRY
+                .iter()
+                .map(|(id, block_name)| (*block_name, *id))
+                .collect()
+        })
+        .get(name)
+        .copied()
+}
+
+pub fn vanilla_fluid_protocol_id(name: &str) -> Option<i32> {
+    match name {
+        "minecraft:water" => Some(1),
+        "minecraft:flowing_water" => Some(2),
+        "minecraft:lava" => Some(3),
+        "minecraft:flowing_lava" => Some(4),
+        _ => None,
+    }
+}
+
+pub(crate) fn map_protocol_tag_ids(
+    resolved: Vec<String>,
+    lookup: impl Fn(&str) -> Option<i32>,
+) -> Vec<i32> {
+    let mut ids: BTreeSet<i32> = BTreeSet::new();
+    for name in resolved {
+        if let Some(id) = lookup(&name) {
+            ids.insert(id);
+        }
+    }
+    ids.into_iter().collect()
+}
+
+/// Counts datapack synced-registry entries discovered in `registry` as
+/// `(vanilla_minecraft_entries, modded_entries)`. Purely structural:
+/// entries are classified by their `minecraft:` namespace prefix.
+pub fn registry_entry_counts(registry: Option<&PackContentRegistry>) -> (usize, usize) {
+    let Some(registry) = registry else {
+        return (0, 0);
+    };
+    let mut vanilla = 0usize;
+    let mut modded = 0usize;
+    for entries in registry.synced_registries.values() {
+        for id in entries {
+            if id.starts_with("minecraft:") {
+                vanilla += 1;
+            } else {
+                modded += 1;
+            }
+        }
+    }
+    (vanilla, modded)
+}
+
+/// Builds the 1.21.1 Configuration `RegistryDataS2C` burst for a real
+/// desktop client, merging vanilla (`minecraft:*`) datapack registry
+/// entries discovered in `registry.synced_registries` into the matching
+/// packets. When `known_pack_vanilla` is true the client loads entry data
+/// from its bundled `minecraft:core` known pack, so appended vanilla
+/// entries carry `nbt_data: None`.
+///
+/// Non-vanilla entries of all eleven synced registries
+/// ([`ALL_SYNCED_REGISTRIES`]) are appended with real
+/// Network NBT converted from their datapack JSON, but only when the
+/// entry's namespace appears in `negotiated_namespaces` (derived
+/// structurally from the client's negotiated Configuration + Play
+/// channels). Vanilla clients negotiate no namespaces and therefore
+/// receive zero modded entries. Entries whose JSON fails NBT encoding
+/// are skipped, never fabricated, and never panic.
+pub fn build_real_1_21_1_registries(
+    registry: Option<&PackContentRegistry>,
+    known_pack_vanilla: bool,
+    negotiated_namespaces: &BTreeSet<String>,
+) -> Vec<RegistryDataS2C> {
+    let mut registries = if known_pack_vanilla {
+        full_vanilla_1_21_1_registries_known_pack()
+    } else {
+        full_vanilla_1_21_1_registries()
+    };
+    // Count vanilla synced entries discovered from JARs for telemetry,
+    // without ever emitting `nbt_data: None` for non-core `minecraft:*`
+    // entries (e.g. modpack-added `data/minecraft/trim_material/*.json`),
+    // which would cause real 1.21.1 clients to disconnect with
+    // `FileNotFoundException` when resolving the `minecraft:core` known pack.
+    let mut synced_from_jar = 0usize;
+    if known_pack_vanilla
+        && let Some(registry) = registry
+    {
+        for packet in &registries {
+            let Some(jar_entries) = registry.synced_registries.get(&packet.registry_id) else {
+                continue;
+            };
+            let known_core: BTreeSet<&str> = packet
+                .entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect();
+            for id in jar_entries {
+                if known_core.contains(id.as_str()) {
+                    synced_from_jar += 1;
+                }
+            }
+        }
+    }
+    // Negotiated-namespace modded entries with real NBT payloads.
+    let mut modded_nbt_entries = 0usize;
+    if !negotiated_namespaces.is_empty()
+        && let Some(registry) = registry
+    {
+        for packet in &mut registries {
+            if !ALL_SYNCED_REGISTRIES.contains(&packet.registry_id.as_str()) {
+                continue;
+            }
+            let Some(json_entries) = registry
+                .modded_registry_json
+                .get(&packet.registry_id)
+            else {
+                continue;
+            };
+            let mut present: BTreeSet<String> = packet
+                .entries
+                .iter()
+                .map(|entry| entry.id.clone())
+                .collect();
+            for (entry_id, json_bytes) in json_entries {
+                if present.contains(entry_id) {
+                    continue;
+                }
+                let Some((namespace, _path)) = entry_id.split_once(':') else {
+                    continue;
+                };
+                if !negotiated_namespaces.contains(namespace) {
+                    continue;
+                }
+                let Ok(nbt_bytes) = encode_json_bytes_to_network_nbt(json_bytes) else {
+                    continue;
+                };
+                packet.entries.push(RegistryEntry {
+                    id: entry_id.clone(),
+                    nbt_data: Some(nbt_bytes),
+                });
+                present.insert(entry_id.clone());
+                modded_nbt_entries += 1;
+            }
+        }
+    }
+    let total_entries: usize = registries.iter().map(|packet| packet.entries.len()).sum();
+    trace_wire(format!(
+        "registries_1_21_1 count={} total_entries={} synced_from_jar={} modded_nbt_entries={}",
+        registries.len(),
+        total_entries,
+        synced_from_jar,
+        modded_nbt_entries
+    ));
+    registries
+}
+
+/// Builds the 1.21.1 Configuration `UpdateTagsS2C` from the extracted
+/// content registry when it carries `minecraft:` block/item tags; falls
+/// back to the hand-typed core gameplay tag table only when no registry
+/// (or no `minecraft:` block/item tags) exists.
+pub fn build_real_1_21_1_tags(registry: Option<&PackContentRegistry>) -> UpdateTagsS2C {
+    let Some(registry) = registry else {
+        return vanilla_1_21_1_core_gameplay_tags();
+    };
+    let has_minecraft_block_or_item = registry
+        .tags
+        .keys()
+        .any(|key| key.starts_with("block/minecraft:") || key.starts_with("item/minecraft:"));
+    if !has_minecraft_block_or_item {
+        return vanilla_1_21_1_core_gameplay_tags();
+    }
+    let mut block_tags: Vec<TagEntry> = Vec::new();
+    let mut item_tags: Vec<TagEntry> = Vec::new();
+    let mut fluid_tags: Vec<TagEntry> = Vec::new();
+    for key in registry.tags.keys() {
+        let Some((kind, tag_name)) = key.split_once('/') else {
+            continue;
+        };
+        match kind {
+            "block" => {
+                let ids = map_protocol_tag_ids(
+                    registry.resolve_block_tag(tag_name),
+                    vanilla_block_protocol_id,
+                );
+                if !ids.is_empty() || tag_name.starts_with("minecraft:") {
+                    block_tags.push(TagEntry {
+                        name: tag_name.to_owned(),
+                        ids,
+                    });
+                }
+            }
+            "item" => {
+                let ids =
+                    map_protocol_tag_ids(registry.resolve_item_tag(tag_name), vanilla_item_protocol_id);
+                if !ids.is_empty() || tag_name.starts_with("minecraft:") {
+                    item_tags.push(TagEntry {
+                        name: tag_name.to_owned(),
+                        ids,
+                    });
+                }
+            }
+            "fluid" => {
+                let ids = map_protocol_tag_ids(
+                    registry.resolve_fluid_tag(tag_name),
+                    vanilla_fluid_protocol_id,
+                );
+                if !ids.is_empty() || tag_name.starts_with("minecraft:") {
+                    fluid_tags.push(TagEntry {
+                        name: tag_name.to_owned(),
+                        ids,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    for (name, ids) in [
+        ("minecraft:water", vec![1, 2]),
+        ("minecraft:lava", vec![3, 4]),
+    ] {
+        if !fluid_tags.iter().any(|tag| tag.name == name) {
+            fluid_tags.push(TagEntry {
+                name: name.to_owned(),
+                ids,
+            });
+        }
+    }
+    UpdateTagsS2C {
+        registries: vec![
+            ("minecraft:block".to_owned(), block_tags),
+            ("minecraft:item".to_owned(), item_tags),
+            ("minecraft:fluid".to_owned(), fluid_tags),
+        ],
+    }
+}
+
+/// Maximum recipes sent in real 1.21.1 desktop `UpdateRecipes1211S2C`.
+const MAX_REAL_SYNC_RECIPES: usize = 4096;
+
+fn resolve_wire_ingredient(
+    registry: &PackContentRegistry,
+    keys: &[String],
+) -> Option<Ingredient1211> {
+    let mut items = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    for key in keys {
+        for resolved in registry.resolve_ingredient_items(key) {
+            if let Some(id) = vanilla_item_protocol_id(&resolved)
+                && seen_ids.insert(id)
+            {
+                items.push(ItemStack1211::new(id, 1));
+                if items.len() >= 16 {
+                    break;
+                }
+            }
+        }
+        if items.len() >= 16 {
+            break;
+        }
+    }
+    if items.is_empty() {
+        None
+    } else {
+        Some(Ingredient1211 { items })
+    }
+}
+
+/// Builds an exact Minecraft 1.21.1 `UpdateRecipes1211S2C` packet for real
+/// desktop clients (Vanilla 1.21.1 and NeoForge 21.1.267 + JEI). When the
+/// registry carries any `minecraft:` recipe (real JAR data), the packet is
+/// built 100% generically from `registry.recipes`; starter tables are only
+/// used as a fallback when no `minecraft:` recipes exist (JAR-less tests).
+pub fn build_real_1_21_1_recipes(registry: &PackContentRegistry) -> UpdateRecipes1211S2C {
+    let has_minecraft_recipes = registry
+        .recipes
+        .iter()
+        .any(|entry| entry.id.starts_with("minecraft:"));
+    let mut packet = if has_minecraft_recipes {
+        UpdateRecipes1211S2C::default()
+    } else {
+        starter_vanilla_1_21_1_recipes_with(vanilla_item_protocol_id).unwrap_or_default()
+    };
+    let mut seen_ids: BTreeSet<String> = packet.recipes.iter().map(|r| r.id.clone()).collect();
+    let mut appended = 0_usize;
+    for entry in &registry.recipes {
+        if appended >= MAX_REAL_SYNC_RECIPES {
+            break;
+        }
+        if !is_valid_namespaced(&entry.id) || seen_ids.contains(&entry.id) {
+            continue;
+        }
+        let Some(result_id) = vanilla_item_protocol_id(&entry.result_item) else {
+            continue;
+        };
+        let result_count = i32::try_from(entry.result_count.clamp(1, 64)).unwrap_or(1);
+        let result = ItemStack1211::new(result_id, result_count);
+        let recipe = match entry.recipe_type.as_str() {
+            "minecraft:crafting_shaped" => {
+                let Some(pattern) = registry.shaped_patterns.get(&entry.id) else {
+                    continue;
+                };
+                if !(1..=3).contains(&pattern.width)
+                    || !(1..=3).contains(&pattern.height)
+                    || pattern.cells.len() != usize::from(pattern.width) * usize::from(pattern.height)
+                {
+                    continue;
+                }
+                let mut ingredients = Vec::with_capacity(pattern.cells.len());
+                let mut valid = true;
+                let mut non_empty = 0_usize;
+                for cell in &pattern.cells {
+                    if cell.is_empty() {
+                        ingredients.push(Ingredient1211::empty());
+                    } else if let Some(ing) = resolve_wire_ingredient(registry, cell) {
+                        non_empty += 1;
+                        ingredients.push(ing);
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid || non_empty == 0 {
+                    continue;
+                }
+                Recipe1211::CraftingShaped(ShapedRecipe1211 {
+                    group: String::new(),
+                    category: CRAFTING_CATEGORY_MISC,
+                    width: i32::from(pattern.width),
+                    height: i32::from(pattern.height),
+                    ingredients,
+                    result,
+                    show_notification: true,
+                })
+            }
+            "minecraft:crafting_shapeless"
+                if !entry.ingredient_keys.is_empty() && entry.ingredient_keys.len() <= 9 =>
+            {
+                let mut ingredients = Vec::with_capacity(entry.ingredient_keys.len());
+                let mut valid = true;
+                for key in &entry.ingredient_keys {
+                    if let Some(ing) = resolve_wire_ingredient(registry, std::slice::from_ref(key)) {
+                        ingredients.push(ing);
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if !valid {
+                    continue;
+                }
+                Recipe1211::CraftingShapeless(ShapelessRecipe1211 {
+                    group: String::new(),
+                    category: CRAFTING_CATEGORY_MISC,
+                    ingredients,
+                    result,
+                })
+            }
+            "minecraft:smelting" if !entry.ingredient_keys.is_empty() => {
+                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys) else {
+                    continue;
+                };
+                Recipe1211::Smelting(SimpleCookingRecipe1211 {
+                    group: String::new(),
+                    category: COOKING_CATEGORY_MISC,
+                    ingredient,
+                    result,
+                    experience: 0.1,
+                    cooking_time: 200,
+                })
+            }
+            "minecraft:blasting" if !entry.ingredient_keys.is_empty() => {
+                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys) else {
+                    continue;
+                };
+                Recipe1211::Blasting(SimpleCookingRecipe1211 {
+                    group: String::new(),
+                    category: COOKING_CATEGORY_MISC,
+                    ingredient,
+                    result,
+                    experience: 0.1,
+                    cooking_time: 100,
+                })
+            }
+            "minecraft:smoking" if !entry.ingredient_keys.is_empty() => {
+                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys) else {
+                    continue;
+                };
+                Recipe1211::Smoking(SimpleCookingRecipe1211 {
+                    group: String::new(),
+                    category: COOKING_CATEGORY_MISC,
+                    ingredient,
+                    result,
+                    experience: 0.1,
+                    cooking_time: 100,
+                })
+            }
+            "minecraft:campfire_cooking" if !entry.ingredient_keys.is_empty() => {
+                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys) else {
+                    continue;
+                };
+                Recipe1211::CampfireCooking(SimpleCookingRecipe1211 {
+                    group: String::new(),
+                    category: COOKING_CATEGORY_MISC,
+                    ingredient,
+                    result,
+                    experience: 0.1,
+                    cooking_time: 600,
+                })
+            }
+            "minecraft:stonecutting" if !entry.ingredient_keys.is_empty() => {
+                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys) else {
+                    continue;
+                };
+                Recipe1211::Stonecutting(StonecuttingRecipe1211 {
+                    group: String::new(),
+                    ingredient,
+                    result,
+                })
+            }
+            _ => continue,
+        };
+        seen_ids.insert(entry.id.clone());
+        packet.recipes.push(RecipeHolder1211 {
+            id: entry.id.clone(),
+            recipe,
+        });
+        appended += 1;
+    }
+    packet
+}
+
+pub(crate) fn trace_wire_enabled() -> bool {
+    static TRACE_WIRE: OnceLock<bool> = OnceLock::new();
+    *TRACE_WIRE.get_or_init(|| std::env::var_os("MCHYPER_TRACE_WIRE").is_some())
+}
+
+pub(crate) fn trace_wire(message: String) {
+    if trace_wire_enabled() {
+        eprintln!("[wire] {message}");
+    }
+}
+
+/// Structurally discovers per-item server config names without rescanning
+/// mod jars: collects `<prefix>_` patterns observed in nested
+/// `<pack>/config/<dir>/<prefix>_*.toml` files (skipping client, common,
+/// and startup configs), then maps every registry item, block, and recipe
+/// id/result `<ns>:<path>` whose path starts with an observed prefix to
+/// `<ns>/<path>.toml`.
+pub fn discover_dynamic_item_server_configs(
+    pack_dir: &Path,
+    registry: &PackContentRegistry,
+) -> Vec<String> {
+    let mut prefixes = BTreeSet::new();
+    collect_nested_config_prefixes(&pack_dir.join("config"), &mut prefixes);
+    if prefixes.is_empty() {
+        return Vec::new();
+    }
+    let mut configs = BTreeSet::new();
+    for id in &registry.items {
+        register_dynamic_server_config(id, &prefixes, &mut configs);
+    }
+    for id in &registry.blocks {
+        register_dynamic_server_config(id, &prefixes, &mut configs);
+    }
+    for recipe in &registry.recipes {
+        register_dynamic_server_config(&recipe.id, &prefixes, &mut configs);
+        register_dynamic_server_config(&recipe.result_item, &prefixes, &mut configs);
+    }
+    configs.into_iter().collect()
+}
+
+fn register_dynamic_server_config(
+    id: &str,
+    prefixes: &BTreeSet<String>,
+    configs: &mut BTreeSet<String>,
+) {
+    let Some((namespace, path)) = id.split_once(':') else {
+        return;
+    };
+    if namespace.is_empty()
+        || namespace.starts_with('#')
+        || path.is_empty()
+        || !prefixes
+            .iter()
+            .any(|prefix| path.starts_with(prefix.as_str()))
+    {
+        return;
+    }
+    configs.insert(format!("{namespace}/{path}.toml"));
+}
+
+fn collect_nested_config_prefixes(config_dir: &Path, out: &mut BTreeSet<String>) {
+    let Ok(entries) = std::fs::read_dir(config_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk_nested_config_prefixes(&path, 1, out);
+        }
+    }
+}
+
+fn walk_nested_config_prefixes(dir: &Path, depth: usize, out: &mut BTreeSet<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if depth < 4 {
+                walk_nested_config_prefixes(&path, depth + 1, out);
+            }
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let Some(file_name) = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let lower = file_name.to_ascii_lowercase();
+        let Some(stem) = lower.strip_suffix(".toml") else {
+            continue;
+        };
+        if is_non_server_config_stem(stem) {
+            continue;
+        }
+        let Some(prefix_end) = stem.find('_') else {
+            continue;
+        };
+        if prefix_end == 0 || prefix_end + 1 >= stem.len() {
+            continue;
+        }
+        out.insert(stem[..=prefix_end].to_owned());
+    }
+}
+
+fn is_non_server_config_stem(stem: &str) -> bool {
+    matches!(stem, "client" | "common" | "startup")
+        || stem.ends_with("-client")
+        || stem.ends_with("_client")
+        || stem.ends_with("-common")
+        || stem.ends_with("_common")
+        || stem.ends_with("-startup")
+        || stem.ends_with("_startup")
+}
