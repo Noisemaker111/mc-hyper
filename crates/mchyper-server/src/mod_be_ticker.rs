@@ -19,7 +19,7 @@ use mchyper_aot::real_mod_aot::CraneliftClassloaderExecutor;
 use mchyper_core::BlockPos;
 use mchyper_ir::classfile::extract_jar_classes;
 use mchyper_jvmrt::classloader::ModClassLoader;
-use mchyper_jvmrt::heap::{ClassId, JValue, ObjHandle};
+use mchyper_jvmrt::heap::{CLASS_LEVEL, CLASS_OBJECT, ClassId, JValue, ObjHandle};
 use mchyper_jvmrt::mc_thunks::McRuntime;
 use mchyper_jvmrt::mod_shims::register_default_mod_shims;
 use mchyper_jvmrt::platform_loader::PlatformClassIndex;
@@ -347,7 +347,25 @@ impl ModBeTicker {
             ));
         };
         let handle = if is_static {
-            None
+            // For static 1.21.1 block-entity tickers such as
+            // `tick(Level, BlockPos, BlockState, SomeBlockEntity)`,
+            // pre-allocate a persistent instance of the loaded BE class
+            // so ticks mutate real per-position state instead of null.
+            static_block_entity_param_class(descriptor)
+                .filter(|ty| self.loader.loaded_class(ty).is_some())
+                .and_then(|ty| {
+                    let h = self.loader.new_instance(ty, &mut self.runtime).ok()?;
+                    if has_default_constructor(&self.loader, ty) {
+                        let _ = self.loader.invoke_virtual(
+                            h,
+                            "<init>",
+                            "()V",
+                            &[],
+                            &mut self.runtime,
+                        );
+                    }
+                    Some(h)
+                })
         } else {
             let handle = self
                 .loader
@@ -375,6 +393,76 @@ impl ModBeTicker {
             },
         );
         Ok(self.active.len())
+    }
+
+    /// Removes any active mod block-entity instance registered at `pos`.
+    pub fn remove_live_instance(&mut self, pos: BlockPos) -> bool {
+        self.active.remove(&pos).is_some()
+    }
+
+    /// Structurally matches a placed modded block id (`ns:path`) to a
+    /// discovered tick target from the loaded jars and attaches a live
+    /// ticking instance at `pos`. Purely structural: compares only the
+    /// resource namespace against JVM package segments and the normalized
+    /// block path against the simple class name, with zero hardcoded mod
+    /// names. Returns the attached JVM class name when matched.
+    pub fn attach_matching_target_for_block(
+        &mut self,
+        pos: BlockPos,
+        block_id: &str,
+    ) -> Option<String> {
+        let (namespace, path) = block_id.split_once(':')?;
+        if namespace.is_empty() || namespace == "minecraft" || path.is_empty() {
+            return None;
+        }
+        let ns_lower = namespace.to_ascii_lowercase();
+        let path_norm: String = path
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect();
+        if path_norm.is_empty() {
+            return None;
+        }
+        let mut best: Option<(u8, LoadedTickTarget)> = None;
+        for target in &self.targets {
+            let lower_class = target.class_name.to_ascii_lowercase();
+            let segments: Vec<&str> = lower_class.split('/').collect();
+            let pkg_matches = segments
+                .iter()
+                .take(segments.len().saturating_sub(1))
+                .any(|seg| *seg == ns_lower);
+            if !pkg_matches {
+                continue;
+            }
+            let simple_norm: String = segments
+                .last()
+                .copied()
+                .unwrap_or("")
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .collect();
+            let score = if simple_norm == path_norm {
+                3
+            } else if simple_norm.contains(&path_norm) || path_norm.contains(&simple_norm) {
+                2
+            } else {
+                1
+            };
+            if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+                best = Some((score, target.clone()));
+            }
+        }
+        let (_, chosen) = best?;
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            self.register_live_instance(
+                pos,
+                &chosen.class_name,
+                &chosen.method_name,
+                &chosen.descriptor,
+            )
+        }));
+        matches!(outcome, Ok(Ok(_))).then_some(chosen.class_name)
     }
 
     /// Registers up to `max_targets` structurally discovered tick targets at
@@ -442,7 +530,12 @@ impl ModBeTicker {
         let mut summary = ModBeTickSummary::default();
         for (pos, target) in targets {
             summary.invocations = summary.invocations.saturating_add(1);
-            let args = match self.build_tick_args(&target.descriptor, pos, world_tick) {
+            let args = match self.build_tick_args(
+                &target.descriptor,
+                pos,
+                world_tick,
+                if target.is_static { target.handle } else { None },
+            ) {
                 Ok(args) => args,
                 Err(err) => {
                     let message = format!(
@@ -507,6 +600,7 @@ impl ModBeTicker {
         descriptor: &str,
         pos: BlockPos,
         world_tick: u64,
+        static_be_handle: Option<ObjHandle>,
     ) -> Result<Vec<JValue>, String> {
         let Some((params, _ret)) = descriptor.split_once(')') else {
             return Err(format!("bad method descriptor {descriptor}"));
@@ -516,6 +610,8 @@ impl ModBeTicker {
         };
         let bytes = params.as_bytes();
         let mut args = Vec::new();
+        let mut level_handle: Option<ObjHandle> = None;
+        let mut pos_handle: Option<ObjHandle> = None;
         let mut index = 0_usize;
         while index < bytes.len() {
             match bytes[index] {
@@ -559,7 +655,35 @@ impl ModBeTicker {
                                     format!("allocate BlockPos argument: {err:?}")
                                 })?;
                         }
+                        pos_handle = Some(handle);
                         args.push(JValue::Ref(handle));
+                    } else if ty == "net/minecraft/world/level/Level"
+                        || ty == "net/minecraft/server/level/ServerLevel"
+                    {
+                        let handle = self.runtime.heap.alloc_instance(CLASS_LEVEL, 0);
+                        level_handle = Some(handle);
+                        args.push(JValue::Ref(handle));
+                    } else if ty == "net/minecraft/world/level/block/state/BlockState" {
+                        let state_val = match (level_handle, pos_handle) {
+                            (Some(lvl), Some(p)) => self
+                                .loader
+                                .invoke_virtual(
+                                    lvl,
+                                    "getBlockState",
+                                    "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;",
+                                    &[JValue::Ref(p)],
+                                    &mut self.runtime,
+                                )
+                                .ok()
+                                .flatten()
+                                .unwrap_or_else(|| {
+                                    JValue::Ref(self.runtime.heap.alloc_instance(CLASS_OBJECT, 0))
+                                }),
+                            _ => JValue::Ref(self.runtime.heap.alloc_instance(CLASS_OBJECT, 0)),
+                        };
+                        args.push(state_val);
+                    } else if let Some(be_handle) = static_be_handle {
+                        args.push(JValue::Ref(be_handle));
                     } else {
                         args.push(JValue::Null);
                     }
@@ -762,4 +886,46 @@ fn has_default_constructor(loader: &ModClassLoader, class_name: &str) -> bool {
         current = class.super_name.clone();
     }
     false
+}
+
+/// Extracts the 4th object parameter class name from a 1.21.1 static
+/// block-entity ticker descriptor `(Level, BlockPos, BlockState, T)V`
+/// (or any trailing non-Level/BlockPos/BlockState object parameter).
+fn static_block_entity_param_class(descriptor: &str) -> Option<&str> {
+    let params = descriptor.strip_prefix('(')?.split_once(')')?.0;
+    let bytes = params.as_bytes();
+    let mut index = 0_usize;
+    let mut last_custom: Option<&str> = None;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'L' => {
+                let rel_end = params[index..].find(';')?;
+                let end = index + rel_end;
+                let ty = &params[index + 1..end];
+                if !matches!(
+                    ty,
+                    "net/minecraft/core/BlockPos"
+                        | "net/minecraft/world/level/Level"
+                        | "net/minecraft/server/level/ServerLevel"
+                        | "net/minecraft/world/level/block/state/BlockState"
+                ) {
+                    last_custom = Some(ty);
+                }
+                index = end + 1;
+            }
+            b'[' => {
+                while index < bytes.len() && bytes[index] == b'[' {
+                    index += 1;
+                }
+                if index < bytes.len() && bytes[index] == b'L' {
+                    let rel_end = params[index..].find(';')?;
+                    index += rel_end + 1;
+                } else {
+                    index += 1;
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    last_custom
 }

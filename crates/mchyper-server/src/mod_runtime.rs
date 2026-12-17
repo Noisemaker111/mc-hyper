@@ -177,6 +177,27 @@ impl HostWorld for WorldStoreBridge {
     }
 }
 
+fn uses_field_runtime_trampolines(ir: &IrFunc) -> bool {
+    ir.blocks.iter().any(|block| {
+        block.insts.iter().any(|inst| {
+            matches!(
+                inst.op,
+                mchyper_ir::IrOp::GetField { .. }
+                    | mchyper_ir::IrOp::PutField { .. }
+                    | mchyper_ir::IrOp::GetStatic { .. }
+                    | mchyper_ir::IrOp::PutStatic { .. }
+                    | mchyper_ir::IrOp::ConstString { .. }
+                    | mchyper_ir::IrOp::NewObj { .. }
+                    | mchyper_ir::IrOp::ArrayLen(_)
+                    | mchyper_ir::IrOp::ArrayGet { .. }
+                    | mchyper_ir::IrOp::ArraySet { .. }
+                    | mchyper_ir::IrOp::NewArray { .. }
+                    | mchyper_ir::IrOp::InvokeMethod { .. }
+            )
+        })
+    })
+}
+
 /// Compiles `ir` with `hooks` registered, discovering the parameter
 /// count (`0..=2` accepted here) by compilation: the Cranelift backend
 /// rejects `Param(idx)` uses beyond the signature arity, so the first
@@ -185,6 +206,12 @@ fn compile_with_hooks(
     ir: &IrFunc,
     hooks: Vec<(u32, *const u8)>,
 ) -> Result<(CompiledNativeFn, usize), ModRuntimeError> {
+    if uses_field_runtime_trampolines(ir) {
+        return Err(ModRuntimeError::Jit(format!(
+            "function `{}` requires FieldRuntimeCtx trampolines (incompatible with RuntimeContext)",
+            ir.name
+        )));
+    }
     let compiler = CraneliftCompiler::with_host_hooks(hooks);
     let mut last_error = String::new();
     for param_count in 0..=2usize {

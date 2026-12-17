@@ -21,24 +21,28 @@ use std::time::{Duration, Instant};
 use mchyper_core::BlockPos;
 use mchyper_jvmrt::host_abi::HostWorld as _;
 use mchyper_proto::codec::{
-    DEFAULT_MAX_PACKET_BYTES, RawFrame, WireWriter, encode_compressed_frame, encode_frame,
-    read_compressed_frame_from, read_frame_from,
+    BlockPos as WireBlockPos, DEFAULT_MAX_PACKET_BYTES, RawFrame, WireWriter,
+    encode_compressed_frame, encode_frame, read_compressed_frame_from, read_frame_from,
 };
+use mchyper_proto::modded_sync::ContainerSetSlotS2C;
 use mchyper_proto::neoforge_1_21_1::{
     CHANNEL_COMMON_REGISTER, CHANNEL_COMMON_VERSION, CHANNEL_NEOFORGE_CONFIG_FILE,
-    CHANNEL_NEOFORGE_NETWORK, CHANNEL_NEOFORGE_REGISTER, ConfigFilePayload, ModdedNetworkComponent,
+    CHANNEL_NEOFORGE_FROZEN_REGISTRY, CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED,
+    CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START, CHANNEL_NEOFORGE_NETWORK,
+    CHANNEL_NEOFORGE_REGISTER, ConfigFilePayload, FrozenRegistryPayload, ModdedNetworkComponent,
     ModdedNetworkQueryPayload, PacketFlow,
 };
 use mchyper_proto::packets::{
-    AcknowledgeFinishConfiguration, ChunkDataPacket, FinishConfiguration, Handshake,
+    AcknowledgeFinishConfiguration, BlockUpdate, ChunkDataPacket, FinishConfiguration, Handshake,
     LoginAcknowledged, LoginStart, LoginSuccess, Packet, ProtocolVersion, SetCenterChunk,
     SetCompression, SynchronizePlayerPosition,
 };
 use mchyper_proto::plugin_channel::CustomPayloadPacket;
 use mchyper_proto::vanilla_1_21_1::{
-    ChatCommandC2S, ChunkBatchFinishedS2C, ChunkBatchStartS2C, GameEventS2C, PlayKeepAliveS2C,
-    RegistryDataS2C, SelectKnownPacksC2S, SelectKnownPacksS2C, SetDefaultSpawnPositionS2C,
-    SetHeldItemS2C, SystemChatMessageS2C, UpdateTagsS2C, VanillaPlayLoginS2C,
+    AcknowledgeBlockChangeS2C, ChatCommandC2S, ChunkBatchFinishedS2C, ChunkBatchStartS2C,
+    GameEventS2C, PlayKeepAliveS2C, PlayerActionC2S, RegistryDataS2C, SelectKnownPacksC2S,
+    SelectKnownPacksS2C, SetDefaultSpawnPositionS2C, SetHeldItemS2C, SystemChatMessageS2C,
+    UpdateTagsS2C, UseItemOnC2S, VanillaPlayLoginS2C,
 };
 use mchyper_server::mod_be_ticker::ModBeTicker;
 use mchyper_server::vanilla_session::{
@@ -1620,6 +1624,313 @@ fn real_unmodified_mod_jar_loads_and_ticks_live_in_server() {
     assert!(final_stats.loaded_classes > 100);
     assert!(final_stats.total_ticks_executed >= 3);
     assert!(final_stats.total_succeeded + final_stats.total_failed >= 3);
+
+    client.disconnect();
+    server.shutdown();
+}
+
+/// `fluxmod/EnergyNode`: registers `fluxmod:energy_node` in both
+/// `minecraft:item` and `minecraft:block` via `DeferredRegister`, and
+/// implements a Cranelift-native `tick()V` (`this.ticks += 1`).
+fn fluxmod_energy_node_jar() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let ns = cp.string("fluxmod");
+    let entry = cp.string("energy_node");
+    let create_items = cp.methodref(
+        "net/neoforged/neoforge/registries/DeferredRegister",
+        "createItems",
+        "(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister$Items;",
+    );
+    let register_item = cp.methodref(
+        "net/neoforged/neoforge/registries/DeferredRegister$Items",
+        "registerSimpleItem",
+        "(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+    );
+    let create_blocks = cp.methodref(
+        "net/neoforged/neoforge/registries/DeferredRegister",
+        "createBlocks",
+        "(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister$Blocks;",
+    );
+    let register_block = cp.methodref(
+        "net/neoforged/neoforge/registries/DeferredRegister$Blocks",
+        "registerSimpleBlock",
+        "(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredBlock;",
+    );
+    let object_init = cp.methodref("java/lang/Object", "<init>", "()V");
+    let ticks_field = cp.fieldref("fluxmod/EnergyNode", "ticks", "I");
+    let ldc = |index: u16| vec![0x12, u8::try_from(index).expect("ldc fits u8")];
+
+    let clinit_code = cat(&[
+        ldc(ns),
+        vec![0xB8],
+        u2(create_items),
+        ldc(entry),
+        vec![0xB6],
+        u2(register_item),
+        vec![0x57], // pop
+        ldc(ns),
+        vec![0xB8],
+        u2(create_blocks),
+        ldc(entry),
+        vec![0xB6],
+        u2(register_block),
+        vec![0x57], // pop
+        vec![0xB1], // return
+    ]);
+    let init_code = cat(&[vec![0x2A, 0xB7], u2(object_init), vec![0xB1]]);
+    let tick_code = cat(&[
+        vec![0x2A, 0x59, 0xB4],
+        u2(ticks_field),
+        vec![0x04, 0x60, 0xB5],
+        u2(ticks_field),
+        vec![0xB1],
+    ]);
+    let class = build_class(
+        &mut cp,
+        "fluxmod/EnergyNode",
+        "java/lang/Object",
+        vec![FieldSpec {
+            access: 0x0002,
+            name: "ticks",
+            descriptor: "I",
+        }],
+        vec![
+            MethodSpec {
+                access: 0x0008,
+                name: "<clinit>",
+                descriptor: "()V",
+                max_stack: 3,
+                max_locals: 0,
+                code: clinit_code,
+            },
+            MethodSpec {
+                access: 0x0001,
+                name: "<init>",
+                descriptor: "()V",
+                max_stack: 1,
+                max_locals: 1,
+                code: init_code,
+            },
+            MethodSpec {
+                access: 0x0001,
+                name: "tick",
+                descriptor: "()V",
+                max_stack: 3,
+                max_locals: 1,
+                code: tick_code,
+            },
+        ],
+    );
+    build_stored_jar(&[("fluxmod/EnergyNode.class", &class)])
+}
+
+#[test]
+fn live_modded_give_place_native_tick_and_break_e2e() {
+    let temp = temp_dir("modded-place-tick-break");
+    let jar_path = jar_file(&temp.0, "fluxmod.jar", &fluxmod_energy_node_jar());
+
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        live_tick_interval_ms: Some(15),
+        mod_jars: vec![jar_path],
+        ..VanillaSessionConfig::default()
+    })
+    .expect("start server with fluxmod jar");
+
+    let addr = server.addr();
+    let chunk_count = server.chunk_packets().len();
+    let mut client = LiveClient::connect_raw(addr);
+    client.send(&Handshake {
+        protocol_version: ProtocolVersion::V1_21_1.get(),
+        server_addr: "127.0.0.1".to_owned(),
+        server_port: addr.port(),
+        next_state: 2,
+    });
+    client.send(&LoginStart {
+        name: "ModdedBuilder".to_owned(),
+        uuid: [0x77u8; 16],
+    });
+    let compression: SetCompression = client.read_typed();
+    client.threshold = Some(compression.threshold);
+    let _login_success: LoginSuccess = client.read_typed();
+    client.send(&LoginAcknowledged);
+    let known_packs: SelectKnownPacksS2C = client.read_typed();
+
+    client.send_custom(&brand_payload("neoforge"));
+    let _query = client.read_custom();
+    let client_query = ModdedNetworkQueryPayload::from_configuration_and_play(
+        vec![
+            ModdedNetworkComponent::new(
+                CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+            ModdedNetworkComponent::new(
+                CHANNEL_NEOFORGE_FROZEN_REGISTRY,
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+            ModdedNetworkComponent::new(
+                CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED,
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+        ],
+        vec![ModdedNetworkComponent::new(
+            "fluxmod:sync",
+            "1",
+            None,
+            true,
+        )],
+    );
+    client.send_custom(&client_query.to_custom_payload());
+
+    let mut frozen_item_id: Option<i32> = None;
+    let mut frozen_block_id: Option<i32> = None;
+    loop {
+        let custom = client.read_custom();
+        if custom.channel == CHANNEL_NEOFORGE_FROZEN_REGISTRY {
+            let payload =
+                FrozenRegistryPayload::decode(&custom.data).expect("decode frozen registry");
+            if payload.registry_name == "minecraft:item" {
+                frozen_item_id = payload
+                    .ids
+                    .iter()
+                    .find(|(_, name)| name == "fluxmod:energy_node")
+                    .map(|(id, _)| *id);
+            } else if payload.registry_name == "minecraft:block" {
+                frozen_block_id = payload
+                    .ids
+                    .iter()
+                    .find(|(_, name)| name == "fluxmod:energy_node")
+                    .map(|(id, _)| *id);
+            }
+        }
+        if custom.channel == CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED {
+            break;
+        }
+    }
+    let expected_item_id =
+        frozen_item_id.expect("fluxmod:energy_node must be in FrozenRegistryPayload(item)");
+    assert!(
+        frozen_block_id.is_some(),
+        "fluxmod:energy_node must be in FrozenRegistryPayload(block)"
+    );
+
+    client.send(&SelectKnownPacksC2S {
+        packs: known_packs.packs,
+    });
+    for _ in 0..11 {
+        let _: RegistryDataS2C = client.read_typed();
+    }
+    let _: UpdateTagsS2C = client.read_typed();
+    let _: FinishConfiguration = client.read_typed();
+    client.send(&AcknowledgeFinishConfiguration);
+    let _: VanillaPlayLoginS2C = client.read_typed();
+    let _: SetDefaultSpawnPositionS2C = client.read_typed();
+    let _: SetHeldItemS2C = client.read_typed();
+    let _: GameEventS2C = client.read_typed();
+    let _: SetCenterChunk = client.read_typed();
+    let _: ChunkBatchStartS2C = client.read_typed();
+    for _ in 0..chunk_count {
+        let _: ChunkDataPacket = client.read_typed();
+    }
+    let _: ChunkBatchFinishedS2C = client.read_typed();
+    let _: SynchronizePlayerPosition = client.read_typed();
+    let _: PlayKeepAliveS2C = client.read_typed();
+    let joined: SystemChatMessageS2C = client.read_typed();
+    assert!(
+        String::from_utf8_lossy(&joined.content_nbt).contains("joined the game"),
+        "expected join chat"
+    );
+
+    // 1. `/give fluxmod:energy_node 2` delivers the exact frozen-registry item id to hotbar slot 36.
+    client.send(&ChatCommandC2S {
+        command: "give fluxmod:energy_node 2".to_owned(),
+    });
+    let slot_pkt: ContainerSetSlotS2C = client.read_typed();
+    assert_eq!(slot_pkt.slot, 36);
+    assert_eq!(slot_pkt.item_count, 2);
+    assert_eq!(
+        slot_pkt.item_id,
+        Some(expected_item_id),
+        "slot sync must carry exact FrozenRegistryPayload item id"
+    );
+    let give_reply: SystemChatMessageS2C = client.read_typed();
+    let give_text = String::from_utf8_lossy(&give_reply.content_nbt);
+    assert!(
+        give_text.contains("gave 2xfluxmod:energy_node"),
+        "unexpected /give reply: {give_text}"
+    );
+
+    // 2. Place the held modded block via UseItemOnC2S (face=1 offsets y+1 -> (5, 65, 5))
+    //    -> broadcasts modded block state id and attaches live Cranelift-compiled `fluxmod/EnergyNode`.
+    let clicked_pos = WireBlockPos { x: 5, y: 64, z: 5 };
+    let placed_pos = WireBlockPos { x: 5, y: 65, z: 5 };
+    client.send(&UseItemOnC2S {
+        hand: 0,
+        location: clicked_pos,
+        face: 1,
+        cursor_x: 0.5,
+        cursor_y: 0.5,
+        cursor_z: 0.5,
+        inside_block: false,
+        sequence: 11,
+    });
+    let ack: AcknowledgeBlockChangeS2C = client.read_typed();
+    assert_eq!(ack.sequence, 11);
+    let update: BlockUpdate = client.read_typed();
+    assert_eq!(update.pos, placed_pos);
+    assert!(
+        update.block_state_id >= 26_684,
+        "placed modded block must emit a modded block_state_id >= 26684, got {}",
+        update.block_state_id
+    );
+    let after_place_slot: ContainerSetSlotS2C = client.read_typed();
+    assert_eq!(after_place_slot.slot, 36);
+    assert_eq!(after_place_slot.item_count, 1);
+    assert_eq!(after_place_slot.item_id, Some(expected_item_id));
+
+    // 3. Wait for live Cranelift-native ticking on the placed modded block entity.
+    let be_pos = BlockPos::new(5, 65, 5);
+    wait_until("placed modded BE ticks >= 4 natively", || {
+        server
+            .with_mod_be_ticker(|ticker| {
+                ticker
+                    .active_instance_field_i32(be_pos, "ticks")
+                    .unwrap_or(0)
+                    >= 4
+            })
+            .unwrap_or(false)
+    });
+    let mods_reply = client.send_command("mods");
+    let active_before_break = parse_u64_field(&mods_reply, "active=").expect("active=");
+    let native_compiled =
+        parse_u64_field(&mods_reply, "native_compiled=").expect("native_compiled=");
+    let native_hits = parse_u64_field(&mods_reply, "native_hits=").expect("native_hits=");
+    assert_eq!(active_before_break, 1, "/mods reply: {mods_reply}");
+    assert!(native_compiled >= 1, "/mods reply: {mods_reply}");
+    assert!(native_hits >= 4, "/mods reply: {mods_reply}");
+
+    // 4. Break the placed modded block -> active BE detaches cleanly.
+    client.send(&PlayerActionC2S {
+        status: 2,
+        location: placed_pos,
+        face: 1,
+        sequence: 12,
+    });
+    let break_ack: AcknowledgeBlockChangeS2C = client.read_typed();
+    assert_eq!(break_ack.sequence, 12);
+    let break_update: BlockUpdate = client.read_typed();
+    assert_eq!(break_update.pos, placed_pos);
+    assert_eq!(break_update.block_state_id, 0);
+    assert_eq!(
+        server.mod_be_stats().active_instances,
+        0,
+        "breaking a placed modded block must detach its live BE ticker"
+    );
 
     client.disconnect();
     server.shutdown();

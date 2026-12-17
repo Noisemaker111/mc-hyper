@@ -1794,7 +1794,17 @@ impl<'a> Lifter<'a> {
         let receiver = if static_call { None } else { Some(self.pop(pc)?) };
 
         // Constructor: the `new` value below the dup stays on the stack.
+        // `ArrayList.<init>()V` and `LinkedList.<init>()V` were already
+        // materialized by `IrOp::ListNew` when lowering `new`, so keep
+        // their no-arg constructor as a pure no-op instead of emitting
+        // a heap `InvokeMethod` trampoline call on a list handle.
         if name == "<init>" {
+            let list_noarg_init =
+                matches!(owner.as_str(), "java/util/ArrayList" | "java/util/LinkedList")
+                    && descriptor == "()V";
+            if list_noarg_init {
+                return Ok(());
+            }
             let total = usize::from(receiver.is_some()) + args.len();
             if op != 0xba && total <= 3 {
                 let kind = match op {
@@ -1809,6 +1819,24 @@ impl<'a> Lifter<'a> {
                 }
                 operands.extend(args.iter().copied());
                 self.emit_invoke_method(kind, idx, &operands, IrType::Void, &descriptor);
+            } else {
+                // Wide constructor (>3 operands including receiver): emit a
+                // CallHost barrier so Cranelift native AOT falls back to the
+                // full bytecode interpreter instead of silently dropping `<init>`.
+                let arg0 = receiver.or_else(|| args.first().copied());
+                let arg1 = if receiver.is_some() {
+                    args.first().copied()
+                } else {
+                    args.get(1).copied()
+                };
+                self.emit_no_result(
+                    IrOp::CallHost {
+                        hook_id: hook_id(&format!("{owner}.<init>")),
+                        arg0,
+                        arg1,
+                    },
+                    IrType::Void,
+                );
             }
             return Ok(());
         }

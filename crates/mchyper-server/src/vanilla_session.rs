@@ -4526,9 +4526,10 @@ struct CommandEffects {
     slots: Vec<ContainerSetSlotS2C>,
 }
 
-/// Normalizes an item id argument to `minecraft:<item>` when it resolves to
-/// a known vanilla 1.21.1 item or placeable block.
-fn normalize_minecraft_item(arg: &str) -> Option<String> {
+/// Normalizes an item id argument to a known vanilla 1.21.1 item/block or
+/// a negotiated modded item present in `item_table` (exact `FrozenRegistryPayload`
+/// protocol table for this connection).
+fn normalize_item_for_table(arg: &str, item_table: &ItemProtocolTable) -> Option<String> {
     let lower = arg.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return None;
@@ -4538,14 +4539,20 @@ fn normalize_minecraft_item(arg: &str) -> Option<String> {
     } else {
         format!("minecraft:{lower}")
     };
-    if !name.starts_with("minecraft:") {
-        return None;
-    }
-    if vanilla_item_protocol_id(&name).is_some() || lookup_default_state_id(&name) > 0 {
+    if item_table.lookup(&name).is_some()
+        || (name.starts_with("minecraft:")
+            && (vanilla_item_protocol_id(&name).is_some() || lookup_default_state_id(&name) > 0))
+    {
         Some(name)
     } else {
         None
     }
+}
+
+/// Normalizes an item id argument to `minecraft:<item>` when it resolves to
+/// a known vanilla 1.21.1 item or placeable block.
+fn normalize_minecraft_item(arg: &str) -> Option<String> {
+    normalize_item_for_table(arg, &ItemProtocolTable::vanilla())
 }
 
 fn slot_sync_for_stack(
@@ -4553,10 +4560,21 @@ fn slot_sync_for_stack(
     inv_idx: usize,
     stack: Option<(String, u32)>,
 ) -> ContainerSetSlotS2C {
+    slot_sync_for_stack_with_table(state, None, inv_idx, stack)
+}
+
+fn slot_sync_for_stack_with_table(
+    state: &mut VanillaState,
+    item_table: Option<&ItemProtocolTable>,
+    inv_idx: usize,
+    stack: Option<(String, u32)>,
+) -> ContainerSetSlotS2C {
     let slot = container_slot_for_inventory(inv_idx);
     match stack.filter(|(item_id, count)| *count > 0 && !item_id.is_empty()) {
         Some((item_id, count)) => {
-            let wire_id = resolve_or_register_wire_item_id(state, &item_id);
+            let wire_id = item_table
+                .and_then(|table| table.lookup(&item_id))
+                .unwrap_or_else(|| resolve_or_register_wire_item_id(state, &item_id));
             ContainerSetSlotS2C {
                 window_id: 0,
                 state_id: 0,
@@ -4603,6 +4621,7 @@ fn survival_command(
     command: &str,
     state: &Arc<Mutex<VanillaState>>,
     entity_id: Option<i32>,
+    item_table: &ItemProtocolTable,
 ) -> (String, CommandEffects) {
     let mut parts = command.split_whitespace();
     let token = parts
@@ -4662,7 +4681,7 @@ fn survival_command(
         "give" => {
             let item_arg = parts.next().unwrap_or("");
             let count_arg = parts.next();
-            let Some(item_name) = normalize_minecraft_item(item_arg) else {
+            let Some(item_name) = normalize_item_for_table(item_arg, item_table) else {
                 return (
                     format!(
                         "[MC Hyper] /give failed: invalid item '{}'",
@@ -4712,9 +4731,12 @@ fn survival_command(
                     };
                     let (changes, before, after) = outcome;
                     for (idx, stack) in changes {
-                        effects
-                            .slots
-                            .push(slot_sync_for_stack(&mut guard, idx, stack));
+                        effects.slots.push(slot_sync_for_stack_with_table(
+                            &mut guard,
+                            Some(item_table),
+                            idx,
+                            stack,
+                        ));
                     }
                     format!(
                         "[MC Hyper] /give: gave {count}x{item_name} (items {before}->{after})"
@@ -4856,6 +4878,7 @@ fn command_reply_with_effects(
     state: &Arc<Mutex<VanillaState>>,
     settings: &SessionSettings,
     entity_id: Option<i32>,
+    item_table: &ItemProtocolTable,
 ) -> (String, CommandEffects) {
     let token = command
         .split_whitespace()
@@ -4864,7 +4887,7 @@ fn command_reply_with_effects(
         .trim_start_matches('/')
         .to_ascii_lowercase();
     if matches!(token.as_str(), "eat" | "give" | "furnace") {
-        survival_command(command, state, entity_id)
+        survival_command(command, state, entity_id, item_table)
     } else {
         (
             command_reply(command, state, settings, entity_id),
@@ -5175,7 +5198,9 @@ fn command_reply(
                 )
             },
         ),
-        "eat" | "give" | "furnace" => survival_command(command, state, entity_id).0,
+        "eat" | "give" | "furnace" => {
+            survival_command(command, state, entity_id, &ItemProtocolTable::vanilla()).0
+        }
         _ => match settings.plugin_commands.get(&token) {
             Some(response) => format!("{response} (/{token} via MC Hyper plugin bridge)"),
             None => format!("command received: {command}"),
@@ -6402,6 +6427,13 @@ fn handle_play_frame(
                         }
                     }
                 }
+                if action.status == 2 {
+                    guard.mod_be_ticker.remove_live_instance(BlockPos::new(
+                        action.location.x,
+                        action.location.y,
+                        action.location.z,
+                    ));
+                }
                 if action.status == 2
                     && let Some(entity_id) = conn.entity_id
                     && let Some(held_slot) = guard.survival.players.get(&entity_id).and_then(
@@ -6564,8 +6596,27 @@ fn handle_play_frame(
                     {
                         let held_idx = player.held_slot.min(8);
                         let candidate = player.inventory[held_idx].as_ref().and_then(|stack| {
-                            let state_id = lookup_default_state_id(&stack.item_id);
-                            (state_id > 0).then(|| (stack.item_id.clone(), state_id, stack.count))
+                            let vanilla_state = lookup_default_state_id(&stack.item_id);
+                            if vanilla_state > 0 {
+                                Some((stack.item_id.clone(), vanilla_state, stack.count))
+                            } else if !stack.item_id.starts_with("minecraft:")
+                                && conn.item_protocol_table.lookup(&stack.item_id).is_some()
+                            {
+                                let modded_offset = settings
+                                    .captured_mod_registries
+                                    .get("minecraft:block")
+                                    .and_then(|blocks| {
+                                        blocks.iter().position(|b| b == &stack.item_id)
+                                    });
+                                let state_id = modded_offset.map(|offset| {
+                                    i32::try_from(layouts_1_21_1::BLOCK_STATE_COUNT)
+                                        .unwrap_or(26_684)
+                                        .saturating_add(i32::try_from(offset).unwrap_or(0))
+                                });
+                                state_id.map(|id| (stack.item_id.clone(), id, stack.count))
+                            } else {
+                                None
+                            }
                         });
                         if let Some((item_name, state_id, count)) = candidate {
                             placed_block_name = item_name;
@@ -6585,8 +6636,11 @@ fn handle_play_frame(
                                 if let Some(stack) = player.inventory[held_idx].as_mut() {
                                     stack.count = remaining;
                                 }
-                                let item_id =
-                                    vanilla_item_protocol_id(&placed_block_name).or(Some(1));
+                                let item_id = conn
+                                    .item_protocol_table
+                                    .lookup(&placed_block_name)
+                                    .or_else(|| vanilla_item_protocol_id(&placed_block_name))
+                                    .or(Some(1));
                                 hotbar_slot_sync = Some(ContainerSetSlotS2C {
                                     window_id: 0,
                                     state_id: 0,
@@ -6620,6 +6674,11 @@ fn handle_play_frame(
                     );
                 }
                 if let Ok(mut guard) = state.lock() {
+                    if !placed_block_name.starts_with("minecraft:") {
+                        let _ = guard
+                            .mod_be_ticker
+                            .attach_matching_target_for_block(target_be_pos, &placed_block_name);
+                    }
                     if conn.current_dimension == DimensionId::overworld() {
                         guard.entity_sim.set_obstacle(
                             target_wire_pos.x,
@@ -6713,6 +6772,7 @@ fn handle_play_frame(
                 state,
                 settings,
                 conn.entity_id,
+                &conn.item_protocol_table,
             );
             if let Some(packet) = effects.health
                 && !conn.writer.send(&packet)
