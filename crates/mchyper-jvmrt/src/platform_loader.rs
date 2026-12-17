@@ -81,6 +81,40 @@ pub fn discover_jmods_dir() -> Option<PathBuf> {
     all_candidates.into_iter().next_back()
 }
 
+/// Discovers local loader `libraries/` directories (e.g. `~/.mmt/packs/loaders/neoforge-*/libraries`)
+/// containing pure-Java platform dependencies (ASM, Guava, FastUtil, NightConfig, NeoForge)
+/// when a server pack folder does not ship a populated `libraries/` tree of its own.
+pub fn discover_loader_libraries_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+        return dirs;
+    };
+    let loaders_root = PathBuf::from(home).join(".mmt").join("packs").join("loaders");
+    let Ok(entries) = std::fs::read_dir(loaders_root) else {
+        return dirs;
+    };
+    let mut candidates: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path().join("libraries"))
+        .filter(|path| path.is_dir())
+        .collect();
+    candidates.sort();
+    candidates.sort_by_key(|p| {
+        let s = p.to_string_lossy();
+        if s.contains("neoforge") && s.contains("1.21.1") {
+            0
+        } else if s.contains("neoforge") {
+            1
+        } else {
+            2
+        }
+    });
+    if let Some(first) = candidates.into_iter().next() {
+        dirs.push(first);
+    }
+    dirs
+}
+
 /// Location of one ZIP entry payload inside an archive: the central-
 /// directory fields needed to seek straight to the local entry data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1854,6 +1854,11 @@ fn start_dropin_core(
             }
         }
     }
+    for lib_dir in mchyper_jvmrt::platform_loader::discover_loader_libraries_dirs() {
+        if !extra_platform_dirs.contains(&lib_dir) {
+            extra_platform_dirs.push(lib_dir);
+        }
+    }
     if let Some(jmods) = mchyper_jvmrt::platform_loader::discover_jmods_dir()
         && !extra_platform_dirs.contains(&jmods)
     {

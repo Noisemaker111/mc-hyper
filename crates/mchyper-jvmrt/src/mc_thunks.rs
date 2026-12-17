@@ -189,6 +189,9 @@ pub struct McRuntime {
     pub state_def_builders: HashMap<i32, BTreeMap<String, Vec<String>>>,
     /// Block handle -> default state's `(property_name -> value_string)`.
     pub block_default_props: HashMap<i32, HashMap<String, String>>,
+    /// Active `@Mod` id during structural mod entrypoint construction
+    /// (`ModContainer.getModId()` / `registerConfig` fallback).
+    pub active_mod_id: Option<String>,
 }
 
 impl Default for McRuntime {
@@ -220,6 +223,7 @@ impl McRuntime {
             property_possible_values: HashMap::new(),
             state_def_builders: HashMap::new(),
             block_default_props: HashMap::new(),
+            active_mod_id: None,
         }
     }
 

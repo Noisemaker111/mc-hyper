@@ -7304,6 +7304,17 @@ fn register_default_mod_shims_with_state(
     reg(loader, &state, &mut count, "java/lang/System", "currentTimeMillis", "()J", |_, rt, _| {
         Ok(Some(JValue::I64(rt.world.current_tick().saturating_mul(50) as i64)))
     });
+    reg(loader, &state, &mut count, "java/lang/System", "nanoTime", "()J", |_, rt, _| {
+        Ok(Some(JValue::I64(rt.world.current_tick().saturating_mul(50_000_000) as i64)))
+    });
+    reg(loader, &state, &mut count, "java/lang/System", "identityHashCode", "(Ljava/lang/Object;)I", |_, _, args| {
+        let code = match args.first().copied() {
+            Some(JValue::Ref(h)) => h.0,
+            _ => 0,
+        };
+        Ok(Some(JValue::I32(code)))
+    });
+    reg(loader, &state, &mut count, "java/lang/System", "registerNatives", "()V", |_, _, _| Ok(None));
     reg(loader, &state, &mut count, "java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V", |_, rt, args| {
         let src = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "System.arraycopy null src".to_owned())?;
         let src_pos = i32_arg(args, 1)?.max(0) as usize;
@@ -7352,6 +7363,125 @@ fn register_default_mod_shims_with_state(
         }
         Ok(Some(loader.class_object_for_name("java/lang/Object", rt)))
     });
+    reg_ctx(loader, &state, &mut count, "java/lang/Class", "isPrimitive", "()Z", |loader, _, _, args| {
+        let class_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Class.isPrimitive receiver missing".to_owned())?;
+        let is_prim = loader
+            .class_name_of_object(class_handle)
+            .is_some_and(|n| matches!(n, "boolean" | "byte" | "char" | "short" | "int" | "long" | "float" | "double" | "void" | "Z" | "B" | "C" | "S" | "I" | "J" | "F" | "D" | "V"));
+        Ok(Some(JValue::I32(i32::from(is_prim))))
+    });
+    reg_ctx(loader, &state, &mut count, "java/lang/Class", "isArray", "()Z", |loader, _, _, args| {
+        let class_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Class.isArray receiver missing".to_owned())?;
+        let is_arr = loader
+            .class_name_of_object(class_handle)
+            .is_some_and(|n| n.starts_with('['));
+        Ok(Some(JValue::I32(i32::from(is_arr))))
+    });
+    reg_ctx(loader, &state, &mut count, "java/lang/Class", "isInterface", "()Z", |_, _, _, _| {
+        Ok(Some(JValue::I32(0)))
+    });
+    reg_ctx(loader, &state, &mut count, "java/lang/Class", "getModifiers", "()I", |_, _, _, _| {
+        Ok(Some(JValue::I32(1)))
+    });
+    reg_ctx(loader, &state, &mut count, "java/lang/Class", "isAssignableFrom", "(Ljava/lang/Class;)Z", |loader, _, _, args| {
+        let target_h = args.first().and_then(|v| v.as_ref());
+        let other_h = args.get(1).and_then(|v| v.as_ref());
+        let (Some(th), Some(oh)) = (target_h, other_h) else {
+            return Ok(Some(JValue::I32(0)));
+        };
+        let target = loader.class_name_of_object(th).map(str::to_owned);
+        let other = loader.class_name_of_object(oh).map(str::to_owned);
+        let ok = match (target, other) {
+            (Some(t), Some(o)) => loader.is_assignable_from(&t, &o),
+            _ => false,
+        };
+        Ok(Some(JValue::I32(i32::from(ok))))
+    });
+    for (method, desc) in [
+        ("getDeclaredFields0", "(Z)[Ljava/lang/reflect/Field;"),
+        ("getDeclaredMethods0", "(Z)[Ljava/lang/reflect/Method;"),
+        ("getDeclaredConstructors0", "(Z)[Ljava/lang/reflect/Constructor;"),
+        ("getDeclaredClasses0", "()[Ljava/lang/Class;"),
+        ("getNestMembers0", "()[Ljava/lang/Class;"),
+        ("getPermittedSubclasses0", "()[Ljava/lang/Class;"),
+        ("getRecordComponents0", "()[Ljava/lang/reflect/RecordComponent;"),
+    ] {
+        reg(loader, &state, &mut count, "java/lang/Class", method, desc, |_, rt, _| {
+            Ok(Some(alloc_object_array(rt, &[])))
+        });
+    }
+    reg_ctx(loader, &state, &mut count, "java/lang/Class", "getInterfaces0", "()[Ljava/lang/Class;", |loader, _, rt, args| {
+        let ifaces = args
+            .first()
+            .and_then(|v| v.as_ref())
+            .and_then(|h| loader.class_name_of_object(h).map(str::to_owned))
+            .map(|cn| loader.interfaces_of(&cn))
+            .unwrap_or_default();
+        let elems: Vec<JValue> = ifaces
+            .into_iter()
+            .map(|name| loader.class_object_for_name(&name, rt))
+            .collect();
+        Ok(Some(alloc_object_array(rt, &elems)))
+    });
+    reg_ctx(loader, &state, &mut count, "java/lang/Class", "initClassName", "()Ljava/lang/String;", |loader, _, rt, args| {
+        let name = args
+            .first()
+            .and_then(|v| v.as_ref())
+            .and_then(|h| loader.class_name_of_object(h).map(str::to_owned))
+            .unwrap_or_else(|| "java/lang/Object".to_owned())
+            .replace('/', ".");
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(name))))
+    });
+    reg_ctx(loader, &state, &mut count, "java/lang/Class", "getPrimitiveClass", "(Ljava/lang/String;)Ljava/lang/Class;", |loader, _, rt, args| {
+        let name = str_arg(rt, args, 0).unwrap_or_else(|_| "int".to_owned());
+        Ok(Some(loader.class_object_for_name(&name, rt)))
+    });
+    reg(loader, &state, &mut count, "java/lang/Class", "getNestHost0", "()Ljava/lang/Class;", |_, _, args| {
+        Ok(Some(args.first().copied().unwrap_or(JValue::Null)))
+    });
+    reg(loader, &state, &mut count, "java/lang/Class", "registerNatives", "()V", |_, _, _| Ok(None));
+    for (method, desc) in [
+        ("getEnclosingMethod0", "()[Ljava/lang/Object;"),
+        ("getDeclaringClass0", "()Ljava/lang/Class;"),
+        ("getSimpleBinaryName0", "()Ljava/lang/String;"),
+        ("getGenericSignature0", "()Ljava/lang/String;"),
+        ("getRawAnnotations", "()[B"),
+        ("getRawTypeAnnotations", "()[B"),
+    ] {
+        reg(loader, &state, &mut count, "java/lang/Class", method, desc, |_, _, _| Ok(Some(JValue::Null)));
+    }
+    for (method, desc) in [
+        ("isRecord0", "()Z"),
+        ("isHidden", "()Z"),
+        ("desiredAssertionStatus0", "(Ljava/lang/Class;)Z"),
+    ] {
+        reg(loader, &state, &mut count, "java/lang/Class", method, desc, |_, _, _| Ok(Some(JValue::I32(0))));
+    }
+    reg(loader, &state, &mut count, "java/lang/Class", "getClassFileVersion0", "()I", |_, _, _| Ok(Some(JValue::I32(65))));
+    reg(loader, &state, &mut count, "java/lang/Class", "getClassAccessFlagsRaw0", "()I", |_, _, _| Ok(Some(JValue::I32(1))));
+    reg_ctx(loader, &state, &mut count, "jdk/internal/reflect/Reflection", "getCallerClass", "()Ljava/lang/Class;", |loader, _, rt, _| {
+        Ok(Some(loader.class_object_for_name("java/lang/Object", rt)))
+    });
+    reg(loader, &state, &mut count, "jdk/internal/reflect/Reflection", "getClassAccessFlags", "(Ljava/lang/Class;)I", |_, _, _| Ok(Some(JValue::I32(1))));
+    reg(loader, &state, &mut count, "jdk/internal/reflect/Reflection", "areNestMates", "(Ljava/lang/Class;Ljava/lang/Class;)Z", |_, _, _| Ok(Some(JValue::I32(1))));
+    reg(loader, &state, &mut count, "java/security/AccessController", "ensureMaterializedForStackWalk", "(Ljava/lang/Object;)V", |_, _, _| Ok(None));
+    reg(loader, &state, &mut count, "java/security/AccessController", "getStackAccessControlContext", "()Ljava/security/AccessControlContext;", |_, _, _| Ok(Some(JValue::Null)));
+    reg(loader, &state, &mut count, "java/security/AccessController", "getInheritedAccessControlContext", "()Ljava/security/AccessControlContext;", |_, _, _| Ok(Some(JValue::Null)));
+    for desc in [
+        "(Ljava/security/PrivilegedAction;)Ljava/lang/Object;",
+        "(Ljava/security/PrivilegedExceptionAction;)Ljava/lang/Object;",
+    ] {
+        reg_ctx(loader, &state, &mut count, "java/security/AccessController", "doPrivileged", desc, |loader, _, rt, args| {
+            let Some(action) = args.first().and_then(|v| v.as_ref()) else {
+                return Ok(Some(JValue::Null));
+            };
+            loader
+                .invoke_virtual(action, "run", "()Ljava/lang/Object;", &[], rt)
+                .map(|opt| Some(opt.unwrap_or(JValue::Null)))
+                .map_err(|err| format!("AccessController.doPrivileged: {err}"))
+        });
+    }
+    reg(loader, &state, &mut count, "net/minecraft/core/MappedRegistry", "setSync", "(Z)V", |_, _, _| Ok(None));
     for method in ["newInstance", "newArray"] {
         reg(loader, &state, &mut count, "java/lang/reflect/Array", method, "(Ljava/lang/Class;I)Ljava/lang/Object;", |_, rt, args| {
             let len = i32_arg(args, 1)?.max(0) as usize;
@@ -7359,6 +7489,110 @@ fn register_default_mod_shims_with_state(
             Ok(Some(alloc_object_array(rt, &elems)))
         });
     }
+    reg_ctx(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "getUnsafe", "()Ljdk/internal/misc/Unsafe;", |loader, state, rt, _| {
+        let existing = lock(state)
+            .object_props
+            .get(&0)
+            .and_then(|p| p.get("jdk_unsafe"))
+            .copied();
+        if let Some(val) = existing {
+            return Ok(Some(val));
+        }
+        let handle = loader
+            .new_instance("jdk/internal/misc/Unsafe", rt)
+            .unwrap_or_else(|_| rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        lock(state)
+            .object_props
+            .entry(0)
+            .or_default()
+            .insert("jdk_unsafe".to_owned(), JValue::Ref(handle));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg_ctx(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "objectFieldOffset", "(Ljava/lang/Class;Ljava/lang/String;)J", |loader, _, rt, args| {
+        let cls = args.get(1).and_then(|v| v.as_ref());
+        let field_name = str_arg(rt, args, 2).unwrap_or_default();
+        let slot = cls
+            .and_then(|h| loader.class_name_of_object(h).map(str::to_owned))
+            .and_then(|cn| loader.field_slot_by_name(&cn, &field_name))
+            .unwrap_or(0);
+        Ok(Some(JValue::I64(slot as i64)))
+    });
+    reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "compareAndSetReference", "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z", |_, rt, args| {
+        let Some(obj) = args.get(1).and_then(|v| v.as_ref()) else {
+            return Ok(Some(JValue::I32(0)));
+        };
+        let slot = i64_arg(args, 2)?.max(0) as usize;
+        let expected = args.get(3).copied().unwrap_or(JValue::Null);
+        let new_val = args.get(4).copied().unwrap_or(JValue::Null);
+        let current = rt.heap.get_field(obj, slot).unwrap_or(JValue::Null);
+        if current == expected {
+            let _ = rt.heap.set_field(obj, slot, new_val);
+            Ok(Some(JValue::I32(1)))
+        } else {
+            Ok(Some(JValue::I32(0)))
+        }
+    });
+    reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "compareAndSetInt", "(Ljava/lang/Object;JII)Z", |_, rt, args| {
+        let Some(obj) = args.get(1).and_then(|v| v.as_ref()) else {
+            return Ok(Some(JValue::I32(0)));
+        };
+        let slot = i64_arg(args, 2)?.max(0) as usize;
+        let expected = i32_arg(args, 3)?;
+        let new_val = i32_arg(args, 4)?;
+        let current = rt.heap.get_field(obj, slot).ok().and_then(|v| v.as_i32()).unwrap_or(0);
+        if current == expected {
+            let _ = rt.heap.set_field(obj, slot, JValue::I32(new_val));
+            Ok(Some(JValue::I32(1)))
+        } else {
+            Ok(Some(JValue::I32(0)))
+        }
+    });
+    reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "compareAndSetLong", "(Ljava/lang/Object;JJJ)Z", |_, rt, args| {
+        let Some(obj) = args.get(1).and_then(|v| v.as_ref()) else {
+            return Ok(Some(JValue::I32(0)));
+        };
+        let slot = i64_arg(args, 2)?.max(0) as usize;
+        let expected = i64_arg(args, 3)?;
+        let new_val = i64_arg(args, 4)?;
+        let current = rt.heap.get_field(obj, slot).ok().and_then(|v| v.as_i64()).unwrap_or(0);
+        if current == expected {
+            let _ = rt.heap.set_field(obj, slot, JValue::I64(new_val));
+            Ok(Some(JValue::I32(1)))
+        } else {
+            Ok(Some(JValue::I32(0)))
+        }
+    });
+    for method in ["getReferenceVolatile", "getReferenceAcquire", "getReference"] {
+        reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", method, "(Ljava/lang/Object;J)Ljava/lang/Object;", |_, rt, args| {
+            let Some(obj) = args.get(1).and_then(|v| v.as_ref()) else {
+                return Ok(Some(JValue::Null));
+            };
+            let slot = i64_arg(args, 2)?.max(0) as usize;
+            Ok(Some(rt.heap.get_field(obj, slot).unwrap_or(JValue::Null)))
+        });
+    }
+    for method in ["putReferenceVolatile", "putReferenceRelease", "putReference"] {
+        reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", method, "(Ljava/lang/Object;JLjava/lang/Object;)V", |_, rt, args| {
+            if let Some(obj) = args.get(1).and_then(|v| v.as_ref()) {
+                let slot = i64_arg(args, 2)?.max(0) as usize;
+                let val = args.get(3).copied().unwrap_or(JValue::Null);
+                let _ = rt.heap.set_field(obj, slot, val);
+            }
+            Ok(None)
+        });
+    }
+    reg_ctx(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "allocateUninitializedArray", "(Ljava/lang/Class;I)Ljava/lang/Object;", |loader, _, rt, args| {
+        let cls = args.get(1).and_then(|v| v.as_ref());
+        let len = i32_arg(args, 2)?.max(0) as usize;
+        let default = match cls.and_then(|h| loader.class_name_of_object(h)) {
+            Some("long" | "J") => JValue::I64(0),
+            Some("float" | "double" | "F" | "D") => JValue::F64(0.0),
+            Some("boolean" | "byte" | "char" | "short" | "int" | "Z" | "B" | "C" | "S" | "I") => JValue::I32(0),
+            _ => JValue::I32(0),
+        };
+        let elems = vec![default; len];
+        Ok(Some(alloc_object_array(rt, &elems)))
+    });
     reg_ctx(loader, &state, &mut count, "java/lang/Class", "getDeclaredConstructor", "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;", |loader, state, rt, args| {
         let class_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "getDeclaredConstructor class missing".to_owned())?;
         let class_name = loader.class_name_of_object(class_handle).ok_or_else(|| "getDeclaredConstructor on non-Class".to_owned())?.to_owned();
@@ -7397,6 +7631,108 @@ fn register_default_mod_shims_with_state(
         let _ = rt;
         Ok(Some(JValue::I32(1)))
     });
+    reg(loader, &state, &mut count, "net/neoforged/fml/ModList", "getModContainerById", "(Ljava/lang/String;)Ljava/util/Optional;", |state, rt, args| {
+        let mod_id = str_arg(rt, args, 1).unwrap_or_else(|_| "mod".to_owned());
+        let container = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let id_str = rt.heap.alloc_string(mod_id);
+        let mut st = lock(state);
+        st.object_props
+            .entry(container.0)
+            .or_default()
+            .insert("mod_id".to_owned(), JValue::Ref(id_str));
+        Ok(Some(alloc_optional(rt, &mut st, Some(JValue::Ref(container)))))
+    });
+    reg(loader, &state, &mut count, "net/neoforged/fml/ModList", "getAllScanData", "()Ljava/util/List;", |state, rt, _| {
+        let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        lock(state).lists.insert(list.0, Vec::new());
+        Ok(Some(JValue::Ref(list)))
+    });
+    reg(loader, &state, &mut count, "net/neoforged/fml/ModList", "getModFileById", "(Ljava/lang/String;)Lnet/neoforged/neoforgespi/language/IModFileInfo;", |_, rt, _| {
+        Ok(Some(JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0))))
+    });
+    reg(loader, &state, &mut count, "net/neoforged/neoforgespi/language/IModFileInfo", "getFile", "()Lnet/neoforged/neoforgespi/locating/IModFile;", |_, rt, _| {
+        Ok(Some(JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0))))
+    });
+    reg(loader, &state, &mut count, "net/neoforged/neoforgespi/locating/IModFile", "getScanResult", "()Lnet/neoforged/neoforgespi/language/ModFileScanData;", |_, rt, _| {
+        Ok(Some(JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0))))
+    });
+    reg(loader, &state, &mut count, "net/neoforged/neoforgespi/language/ModFileScanData", "getAnnotations", "()Ljava/util/Set;", |state, rt, _| {
+        let set = rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
+        lock(state).sets.insert(set.0, Vec::new());
+        Ok(Some(JValue::Ref(set)))
+    });
+    for desc in [
+        "()Lorg/apache/logging/log4j/Logger;",
+        "(Ljava/lang/String;)Lorg/apache/logging/log4j/Logger;",
+        "(Ljava/lang/Class;)Lorg/apache/logging/log4j/Logger;",
+        "(Ljava/lang/Object;)Lorg/apache/logging/log4j/Logger;",
+    ] {
+        reg(loader, &state, &mut count, "org/apache/logging/log4j/LogManager", "getLogger", desc, |_, rt, _| {
+            Ok(Some(JValue::Ref(rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_LOGGER, 0))))
+        });
+    }
+    reg(loader, &state, &mut count, "com/mojang/logging/LogUtils", "getLogger", "()Lorg/slf4j/Logger;", |_, rt, _| {
+        Ok(Some(JValue::Ref(rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_LOGGER, 0))))
+    });
+    for desc in [
+        "(Ljava/lang/String;)Lorg/slf4j/Logger;",
+        "(Ljava/lang/Class;)Lorg/slf4j/Logger;",
+    ] {
+        reg(loader, &state, &mut count, "org/slf4j/LoggerFactory", "getLogger", desc, |_, rt, _| {
+            Ok(Some(JValue::Ref(rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_LOGGER, 0))))
+        });
+    }
+    for field in ["GAMEDIR", "MODSDIR", "CONFIGDIR", "DEFAULTCONFIGSDIR"] {
+        let captured = state.clone();
+        let field_name = field.to_owned();
+        loader.register_static_field_factory(
+            "net/neoforged/fml/loading/FMLPaths",
+            field,
+            "Lnet/neoforged/fml/loading/FMLPaths;",
+            Arc::new(move |rt| {
+                let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+                let path_str = rt.heap.alloc_string(field_name.to_ascii_lowercase());
+                lock(&captured)
+                    .object_props
+                    .entry(handle.0)
+                    .or_default()
+                    .insert("fml_path".to_owned(), JValue::Ref(path_str));
+                JValue::Ref(handle)
+            }),
+        );
+    }
+    reg(loader, &state, &mut count, "net/neoforged/fml/loading/FMLPaths", "get", "()Ljava/nio/file/Path;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let raw = object_prop_get(&lock(state), handle, "fml_path")
+            .as_ref()
+            .and_then(|h| heap_string(rt, JValue::Ref(h)))
+            .unwrap_or_else(|| "config".to_owned());
+        let path_handle = rt.heap.alloc_instance(SHIM_CLASS_PATH, 0);
+        let path_str = rt.heap.alloc_string(raw);
+        lock(state)
+            .object_props
+            .entry(path_handle.0)
+            .or_default()
+            .insert("path".to_owned(), JValue::Ref(path_str));
+        Ok(Some(JValue::Ref(path_handle)))
+    });
+    for owner in ["org/apache/logging/log4j/Logger", "org/slf4j/Logger"] {
+        for method in ["info", "warn", "error", "debug", "trace", "fatal"] {
+            for desc in [
+                "(Ljava/lang/String;)V",
+                "(Ljava/lang/Object;)V",
+                "(Ljava/lang/String;Ljava/lang/Object;)V",
+                "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V",
+                "(Ljava/lang/String;[Ljava/lang/Object;)V",
+                "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+            ] {
+                reg(loader, &state, &mut count, owner, method, desc, |_, _, _| Ok(None));
+            }
+        }
+        for method in ["isDebugEnabled", "isTraceEnabled", "isInfoEnabled", "isWarnEnabled", "isErrorEnabled"] {
+            reg(loader, &state, &mut count, owner, method, "()Z", |_, _, _| Ok(Some(JValue::I32(0))));
+        }
+    }
     reg(loader, &state, &mut count, "net/neoforged/bus/api/IEventBus", "addListener", "(Ljava/util/function/Consumer;)V", |state, _, args| {
         let handle = recv_handle(args)?;
         let listener = args.get(1).copied().unwrap_or(JValue::Null);
@@ -11225,6 +11561,7 @@ fn register_pack4_shims(
                 .and_then(|props| props.get("mod_id"))
                 .copied()
                 .and_then(|value| heap_string(rt, value))
+                .or_else(|| rt.active_mod_id.clone())
                 .unwrap_or_else(|| "mod".to_owned());
             let is_server = config_type
                 .as_ref()
@@ -11285,10 +11622,59 @@ fn register_pack4_shims(
         st.object_props.entry(handle.0).or_default();
         Ok(Some(JValue::Ref(handle)))
     });
+    reg(loader, state, count, "net/neoforged/fml/ModLoadingContext", "getActiveNamespace", "()Ljava/lang/String;", |state, rt, _| {
+        if let Some(id) = rt.active_mod_id.clone() {
+            return Ok(Some(JValue::Ref(rt.heap.alloc_string(id))));
+        }
+        let id = lock(state)
+            .object_props
+            .get(&0)
+            .and_then(|p| p.get("active_container"))
+            .and_then(|v| v.as_ref())
+            .and_then(|h| object_prop_get(&lock(state), h, "mod_id").as_ref())
+            .and_then(|h| heap_string(rt, JValue::Ref(h)))
+            .unwrap_or_else(|| "mod".to_owned());
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(id))))
+    });
     reg(loader, state, count, "net/neoforged/fml/ModContainer", "getModId", "()Ljava/lang/String;", |state, rt, args| {
         let handle = recv_handle(args)?;
-        let id = object_prop_get(&lock(state), handle, "mod_id").as_ref().and_then(|h| heap_string(rt, JValue::Ref(h))).unwrap_or_else(|| "mod".to_owned());
+        let id = object_prop_get(&lock(state), handle, "mod_id")
+            .as_ref()
+            .and_then(|h| heap_string(rt, JValue::Ref(h)))
+            .or_else(|| rt.active_mod_id.clone())
+            .unwrap_or_else(|| "mod".to_owned());
         Ok(Some(JValue::Ref(rt.heap.alloc_string(id))))
+    });
+    for field in ["DEDICATED_SERVER", "CLIENT"] {
+        let captured = state.clone();
+        let field_name = field.to_owned();
+        loader.register_static_field_factory(
+            "net/neoforged/api/distmarker/Dist",
+            field,
+            "Lnet/neoforged/api/distmarker/Dist;",
+            Arc::new(move |rt| {
+                let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+                let ord = i32::from(field_name == "DEDICATED_SERVER");
+                lock(&captured).enums.insert(handle.0, (field_name.clone(), ord));
+                JValue::Ref(handle)
+            }),
+        );
+    }
+    reg(loader, state, count, "net/neoforged/api/distmarker/Dist", "isClient", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let is_client = lock(state)
+            .enums
+            .get(&handle.0)
+            .is_some_and(|(name, _)| name == "CLIENT");
+        Ok(Some(JValue::I32(i32::from(is_client))))
+    });
+    reg(loader, state, count, "net/neoforged/api/distmarker/Dist", "isDedicatedServer", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let is_server = lock(state)
+            .enums
+            .get(&handle.0)
+            .is_none_or(|(name, _)| name != "CLIENT");
+        Ok(Some(JValue::I32(i32::from(is_server))))
     });
     for owner in ["net/neoforged/fml/config/ModConfig", "net/neoforged/fml/event/config/ModConfigEvent"] {
         reg(loader, state, count, owner, "getType", "()Lnet/neoforged/fml/config/ModConfig$Type;", |state, _, args| {

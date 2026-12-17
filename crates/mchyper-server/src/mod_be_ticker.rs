@@ -239,6 +239,7 @@ impl ModBeTicker {
                 eprintln!("clinit failed {class_name}: {outcome:?}");
             }
         }
+        self.run_mod_entrypoint_constructors(trace);
         self.materialize_registered_block_states();
         ModInitReceipt {
             clinits_attempted,
@@ -246,6 +247,62 @@ impl ModBeTicker {
             registered_server_configs: self.runtime.registered_server_configs.clone(),
             registered_mod_entries: self.runtime.registered_mod_entries.len(),
             lazy_loaded_classes: self.loader.lazy_loaded_class_count(),
+        }
+    }
+
+    /// Structurally instantiates every loaded `@Mod("...")` entrypoint class
+    /// whose constructor injects any subset of NeoForge FML's standard
+    /// `(Dist, IEventBus, ModContainer)` parameters, capturing blocks, items,
+    /// block entities, and server configs registered during mod construction.
+    /// Purely structural; fail-closed per entrypoint.
+    fn run_mod_entrypoint_constructors(&mut self, trace: bool) {
+        let entrypoints = self.loader.mod_entrypoints();
+        for (class_name, mod_id, inits) in entrypoints {
+            let Some((descriptor, param_types)) = pick_mod_constructor(&inits) else {
+                continue;
+            };
+            self.runtime.active_mod_id = Some(mod_id.clone());
+            let event_bus = self.runtime.heap.alloc_instance(
+                mchyper_jvmrt::classloader::SHIM_CLASS_EVENT_BUS,
+                0,
+            );
+            let container = self.runtime.heap.alloc_instance(CLASS_OBJECT, 0);
+            let dist = self
+                .loader
+                .resolve_static_field_shim(
+                    "net/neoforged/api/distmarker/Dist",
+                    "DEDICATED_SERVER",
+                    "Lnet/neoforged/api/distmarker/Dist;",
+                    &mut self.runtime,
+                )
+                .unwrap_or_else(|| {
+                    JValue::Ref(self.runtime.heap.alloc_instance(CLASS_OBJECT, 0))
+                });
+            let mut args = Vec::with_capacity(param_types.len());
+            for param in &param_types {
+                match param.as_str() {
+                    "Lnet/neoforged/bus/api/IEventBus;" => args.push(JValue::Ref(event_bus)),
+                    "Lnet/neoforged/fml/ModContainer;" => args.push(JValue::Ref(container)),
+                    "Lnet/neoforged/api/distmarker/Dist;" => args.push(dist),
+                    _ => args.push(JValue::Null),
+                }
+            }
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                let instance = self.loader.new_instance(&class_name, &mut self.runtime)?;
+                self.loader.invoke_constructor(
+                    instance,
+                    &class_name,
+                    &descriptor,
+                    &args,
+                    &mut self.runtime,
+                )
+            }));
+            self.runtime.active_mod_id = None;
+            if trace {
+                eprintln!(
+                    "mod_entrypoint @Mod(\"{mod_id}\") {class_name}.<init>{descriptor} -> {outcome:?}"
+                );
+            }
         }
     }
 
@@ -1019,4 +1076,48 @@ fn static_block_entity_param_class(descriptor: &str) -> Option<&str> {
         }
     }
     last_custom
+}
+
+fn pick_mod_constructor(inits: &[String]) -> Option<(String, Vec<String>)> {
+    let mut best: Option<(String, Vec<String>)> = None;
+    for desc in inits {
+        let Some(params_raw) = desc.strip_prefix('(').and_then(|s| s.strip_suffix(")V")) else {
+            continue;
+        };
+        let bytes = params_raw.as_bytes();
+        let mut idx = 0_usize;
+        let mut params = Vec::new();
+        let mut valid = true;
+        while idx < bytes.len() {
+            if bytes[idx] != b'L' {
+                valid = false;
+                break;
+            }
+            let Some(rel_end) = params_raw[idx..].find(';') else {
+                valid = false;
+                break;
+            };
+            let end = idx + rel_end + 1;
+            let ty = &params_raw[idx..end];
+            if !matches!(
+                ty,
+                "Lnet/neoforged/bus/api/IEventBus;"
+                    | "Lnet/neoforged/fml/ModContainer;"
+                    | "Lnet/neoforged/api/distmarker/Dist;"
+            ) {
+                valid = false;
+                break;
+            }
+            params.push(ty.to_owned());
+            idx = end;
+        }
+        if valid
+            && best
+                .as_ref()
+                .is_none_or(|(_, prev)| params.len() > prev.len())
+        {
+            best = Some((desc.clone(), params));
+        }
+    }
+    best
 }

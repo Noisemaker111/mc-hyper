@@ -763,6 +763,11 @@ struct Lifter<'a> {
     /// would otherwise underflow; the first recorded snapshot restores
     /// the deeper branch-edge stack on linear arrival.
     branch_snapshots: HashMap<u32, (Vec<IrValue>, Vec<bool>)>,
+    /// True when two CFG edges merge into a leader block with different
+    /// non-empty operand stacks (e.g. Java ternary `c ? a : b` or `&&`/`||`),
+    /// which requires SSA block-parameter phis and must not be natively
+    /// compiled by a non-phi single-pass backend.
+    has_stack_merge: bool,
     ret_ty: IrType,
 }
 
@@ -1049,9 +1054,14 @@ impl<'a> Lifter<'a> {
     /// Records the current abstract stack as the branch-edge stack for
     /// `target` (first recording wins), for merge-block restoration.
     fn snapshot_to(&mut self, target: u32) {
+        if let Some((prev_values, _)) = self.branch_snapshots.get(&target) {
+            if (!prev_values.is_empty() || !self.stack.is_empty()) && *prev_values != self.stack {
+                self.has_stack_merge = true;
+            }
+            return;
+        }
         self.branch_snapshots
-            .entry(target)
-            .or_insert_with(|| (self.stack.clone(), self.cats.clone()));
+            .insert(target, (self.stack.clone(), self.cats.clone()));
     }
 
     /// Default return terminator: `RetVoid` for void methods, otherwise
@@ -1153,16 +1163,24 @@ impl<'a> Lifter<'a> {
         let mut pc = 0usize;
         while pc < code.len() {
             if pc != 0 && self.leaders.contains(&pc) {
+                let fell_through = !self.terminated;
                 self.switch_to(pc)?;
                 if !self.handler_pcs.contains(&pc)
                     && let Some((values, cats)) = self.branch_snapshots.get(&self.current)
-                    && values.len() > self.stack.len()
                 {
-                    // Merge block: restore the deeper branch-edge stack
-                    // (see `branch_snapshots`); agreeing stacks are
-                    // left untouched so previously lifted IR is stable.
-                    self.stack = values.clone();
-                    self.cats = cats.clone();
+                    if fell_through
+                        && (!values.is_empty() || !self.stack.is_empty())
+                        && *values != self.stack
+                    {
+                        self.has_stack_merge = true;
+                    }
+                    if values.len() > self.stack.len() {
+                        // Merge block: restore the deeper branch-edge stack
+                        // (see `branch_snapshots`); agreeing stacks are
+                        // left untouched so previously lifted IR is stable.
+                        self.stack = values.clone();
+                        self.cats = cats.clone();
+                    }
                 }
                 if self.handler_pcs.contains(&pc) {
                     // Exception handlers are entered with exactly the
@@ -2355,6 +2373,7 @@ fn lift_selected_class_method(
         leaders: sorted_leaders.iter().copied().collect(),
         handler_pcs: code_attr.exception_handler_pcs.iter().copied().collect(),
         branch_snapshots: HashMap::new(),
+        has_stack_merge: false,
         ret_ty: info.ret,
     };
 
@@ -2378,7 +2397,27 @@ fn lift_selected_class_method(
         param_index += 1;
     }
     lifter.run()?;
+    let has_stack_merge = lifter.has_stack_merge;
     let mut func = lifter.func;
+    if has_stack_merge && let Some(entry) = func.blocks.first_mut() {
+        let insert_at = entry
+            .insts
+            .iter()
+            .take_while(|inst| matches!(inst.op, IrOp::Param(_)))
+            .count();
+        entry.insts.insert(
+            insert_at,
+            IrInst::new(
+                None,
+                IrType::Void,
+                IrOp::CallHost {
+                    hook_id: hook_id("phi_stack_merge_barrier"),
+                    arg0: None,
+                    arg1: None,
+                },
+            ),
+        );
+    }
     let canonical = if code.is_empty() {
         crate::ShapeHash::ZERO
     } else {

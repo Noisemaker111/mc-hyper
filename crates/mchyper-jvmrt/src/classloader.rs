@@ -257,12 +257,45 @@ pub struct LoadedClass {
     /// Raw `.class` bytes this class was loaded from, preserved for
     /// native/AOT executors that re-lift methods on demand.
     pub raw_bytes: Option<Arc<[u8]>>,
+    /// `@Mod("...")` mod id parsed structurally from `RuntimeVisibleAnnotations`
+    /// (`Lnet/neoforged/fml/common/Mod;` or `Lnet/minecraftforge/fml/common/Mod;`).
+    pub mod_annotation_id: Option<String>,
 }
 
 /// Per-frame bytecode step budget; exceeding it fails closed.
 const STEP_LIMIT: u64 = 1_000_000;
 /// First class id handed to loader-defined classes.
-const FIRST_CUSTOM_CLASS_ID: u32 = 100;
+/// Primitive-array `ClassId`s so JVM `instanceof [B` / `[S` / `[I` / `[J`
+/// (e.g. Guava `CompactHashing`, JDK `Arrays`) distinguish array element types.
+const CLASS_ARRAY_BOOL: ClassId = ClassId(801);
+const CLASS_ARRAY_BYTE: ClassId = ClassId(802);
+const CLASS_ARRAY_CHAR: ClassId = ClassId(803);
+const CLASS_ARRAY_SHORT: ClassId = ClassId(804);
+const CLASS_ARRAY_INT: ClassId = ClassId(805);
+const CLASS_ARRAY_LONG: ClassId = ClassId(806);
+const CLASS_ARRAY_FLOAT: ClassId = ClassId(807);
+const CLASS_ARRAY_DOUBLE: ClassId = ClassId(808);
+
+const fn is_heap_array_class(id: ClassId) -> bool {
+    matches!(
+        id,
+        ClassId(8)
+            | SHIM_CLASS_OBJECT_ARRAY
+            | CLASS_ARRAY_BOOL
+            | CLASS_ARRAY_BYTE
+            | CLASS_ARRAY_CHAR
+            | CLASS_ARRAY_SHORT
+            | CLASS_ARRAY_INT
+            | CLASS_ARRAY_LONG
+            | CLASS_ARRAY_FLOAT
+            | CLASS_ARRAY_DOUBLE
+    )
+}
+
+/// First `ClassId` allocated for user/platform bytecode classes. Must sit
+/// well above all `SHIM_CLASS_*` constants (`910..=1015`) so loading 800+
+/// platform classes can never collide with shim object `ClassId`s.
+const FIRST_CUSTOM_CLASS_ID: u32 = 10_000;
 
 /// Heap class id for shim-allocated `java/util/Optional` objects.
 pub const SHIM_CLASS_OPTIONAL: ClassId = ClassId(910);
@@ -931,6 +964,7 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
         });
     }
     let mut bootstrap_methods: Vec<BootstrapMethod> = Vec::new();
+    let mut mod_annotation_id: Option<String> = None;
     let class_attr_count = cur.u16()?;
     for _ in 0..class_attr_count {
         let attr_name = cp_utf8(&cp, cur.u16()?)?;
@@ -951,6 +985,11 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
                     arguments,
                 });
             }
+        } else if attr_name == "RuntimeVisibleAnnotations"
+            && mod_annotation_id.is_none()
+            && let Some(id) = parse_mod_annotation_id(payload, &cp)
+        {
+            mod_annotation_id = Some(id);
         }
     }
     let mut instance_field_slots = BTreeMap::new();
@@ -981,7 +1020,88 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
         vtable,
         bootstrap_methods,
         raw_bytes: Some(Arc::from(bytes)),
+        mod_annotation_id,
     })
+}
+
+fn parse_mod_annotation_id(payload: &[u8], cp: &[CpEntry]) -> Option<String> {
+    let mut cur = Cursor::new(payload);
+    let count = cur.u16().ok()?;
+    for _ in 0..count {
+        if let Some(found) = parse_one_annotation(&mut cur, cp, 0)? {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn parse_one_annotation(
+    cur: &mut Cursor<'_>,
+    cp: &[CpEntry],
+    depth: u8,
+) -> Option<Option<String>> {
+    if depth > 8 {
+        return None;
+    }
+    let type_idx = cur.u16().ok()?;
+    let desc = cp_utf8(cp, type_idx).ok()?;
+    let is_mod_ann = matches!(
+        desc.as_str(),
+        "Lnet/neoforged/fml/common/Mod;" | "Lnet/minecraftforge/fml/common/Mod;"
+    );
+    let pair_count = cur.u16().ok()?;
+    let mut found_id: Option<String> = None;
+    for _ in 0..pair_count {
+        let name_idx = cur.u16().ok()?;
+        let elem_name = cp_utf8(cp, name_idx).ok()?;
+        let val_str = parse_element_value(cur, cp, depth + 1)?;
+        if is_mod_ann
+            && elem_name == "value"
+            && let Some(id) = val_str
+            && !id.is_empty()
+        {
+            found_id = Some(id);
+        }
+    }
+    Some(found_id)
+}
+
+fn parse_element_value(
+    cur: &mut Cursor<'_>,
+    cp: &[CpEntry],
+    depth: u8,
+) -> Option<Option<String>> {
+    if depth > 10 {
+        return None;
+    }
+    let tag = cur.u8().ok()?;
+    match tag {
+        b's' => {
+            let idx = cur.u16().ok()?;
+            Some(cp_utf8(cp, idx).ok())
+        }
+        b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' | b'c' => {
+            let _ = cur.u16().ok()?;
+            Some(None)
+        }
+        b'e' => {
+            let _ = cur.u16().ok()?;
+            let _ = cur.u16().ok()?;
+            Some(None)
+        }
+        b'@' => {
+            let _ = parse_one_annotation(cur, cp, depth + 1)?;
+            Some(None)
+        }
+        b'[' => {
+            let n = cur.u16().ok()?;
+            for _ in 0..n {
+                let _ = parse_element_value(cur, cp, depth + 1)?;
+            }
+            Some(None)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1518,6 +1638,43 @@ impl ModClassLoader {
             .and_then(|cls| cls.super_name.clone())
     }
 
+    /// Direct interface internal names declared on `class_name`.
+    pub fn interfaces_of(&mut self, class_name: &str) -> Vec<String> {
+        let _ = self.ensure_class_loaded(class_name);
+        self.classes
+            .get(class_name)
+            .map(|cls| cls.interfaces.clone())
+            .unwrap_or_default()
+    }
+
+    /// True when `other` is equal to, a subclass of, or implements `target`
+    /// (`Class.isAssignableFrom` native JVM semantics).
+    pub fn is_assignable_from(&mut self, target: &str, other: &str) -> bool {
+        if target == other || target == "java/lang/Object" {
+            return true;
+        }
+        let mut queue = vec![other.to_owned()];
+        let mut visited = BTreeSet::new();
+        while let Some(curr) = queue.pop() {
+            if !visited.insert(curr.clone()) {
+                continue;
+            }
+            if curr == target {
+                return true;
+            }
+            let _ = self.ensure_class_loaded(&curr);
+            if let Some(cls) = self.classes.get(&curr) {
+                if let Some(sup) = &cls.super_name {
+                    queue.push(sup.clone());
+                }
+                for iface in &cls.interfaces {
+                    queue.push(iface.clone());
+                }
+            }
+        }
+        false
+    }
+
     /// Best-effort class name for any heap object (loaded classes first,
     /// then shim class ids). Used by `Object.getClass` / reflection shims.
     pub fn class_name_of_handle(&self, handle: ObjHandle, rt: &McRuntime) -> Option<String> {
@@ -1629,7 +1786,8 @@ impl ModClassLoader {
             .any(|(owner, name, _)| owner == class_name && name == "<init>")
     }
 
-    /// Allocates an array on `rt.heap` (`ClassId(8)`) with `len` copies of
+    /// Allocates an array on `rt.heap` (`ClassId(8)` for reference arrays,
+    /// typed primitive array `ClassId` for `newarray`) with `len` copies of
     /// `default` as the single source of truth across bytecode, Cranelift
     /// trampolines, and native shims (`System.arraycopy`, `Arrays.*`).
     fn alloc_array(
@@ -1638,7 +1796,17 @@ impl ModClassLoader {
         len: usize,
         default: JValue,
     ) -> ObjHandle {
-        let handle = rt.heap.alloc_instance(ClassId(8), len);
+        self.alloc_typed_array(rt, ClassId(8), len, default)
+    }
+
+    fn alloc_typed_array(
+        &mut self,
+        rt: &mut McRuntime,
+        class_id: ClassId,
+        len: usize,
+        default: JValue,
+    ) -> ObjHandle {
+        let handle = rt.heap.alloc_instance(class_id, len);
         for slot in 0..len {
             if default != JValue::Null {
                 let _ = rt.heap.set_field(handle, slot, default);
@@ -1664,7 +1832,7 @@ impl ModClassLoader {
     }
 
     fn array_len(&self, rt: &McRuntime, handle: ObjHandle) -> Result<usize, ClassLoadError> {
-        if matches!(rt.heap.class_id_of(handle), Some(ClassId(8)) | Some(SHIM_CLASS_OBJECT_ARRAY))
+        if rt.heap.class_id_of(handle).is_some_and(is_heap_array_class)
             && let Ok(crate::heap::HeapObject::Instance { fields, .. }) = rt.heap.object(handle)
         {
             return Ok(fields.len());
@@ -1680,7 +1848,7 @@ impl ModClassLoader {
         handle: ObjHandle,
         index: usize,
     ) -> Result<JValue, ClassLoadError> {
-        if matches!(rt.heap.class_id_of(handle), Some(ClassId(8)) | Some(SHIM_CLASS_OBJECT_ARRAY)) {
+        if rt.heap.class_id_of(handle).is_some_and(is_heap_array_class) {
             return rt
                 .heap
                 .get_field(handle, index)
@@ -1699,7 +1867,7 @@ impl ModClassLoader {
         index: usize,
         value: JValue,
     ) -> Result<(), ClassLoadError> {
-        if matches!(rt.heap.class_id_of(handle), Some(ClassId(8)) | Some(SHIM_CLASS_OBJECT_ARRAY)) {
+        if rt.heap.class_id_of(handle).is_some_and(is_heap_array_class) {
             return rt
                 .heap
                 .set_field(handle, index, value)
@@ -1860,6 +2028,42 @@ impl ModClassLoader {
         cp_member_ref(&class.const_pool, u16::try_from(field_cp).ok()?).ok()
     }
 
+    fn string_virtual_field(
+        &mut self,
+        handle: ObjHandle,
+        field_name: &str,
+        descriptor: &str,
+        rt: &mut McRuntime,
+    ) -> Option<JValue> {
+        let text = rt.heap.java_string(handle).ok()?.to_owned();
+        Some(match field_name {
+            "value" => {
+                let bytes = text.as_bytes();
+                let arr = self.alloc_array(rt, bytes.len(), JValue::I32(0));
+                for (i, &b) in bytes.iter().enumerate() {
+                    let _ = self.array_set(rt, arr, i, JValue::I32(i32::from(b as i8)));
+                }
+                JValue::Ref(arr)
+            }
+            "coder" => JValue::I32(0),
+            "hash" => {
+                let mut h: i32 = 0;
+                for ch in text.encode_utf16() {
+                    h = h.wrapping_mul(31).wrapping_add(i32::from(ch));
+                }
+                JValue::I32(h)
+            }
+            "hashIsZero" => {
+                let mut h: i32 = 0;
+                for ch in text.encode_utf16() {
+                    h = h.wrapping_mul(31).wrapping_add(i32::from(ch));
+                }
+                JValue::I32(i32::from(h == 0))
+            }
+            _ => default_value(descriptor),
+        })
+    }
+
     /// Reads a heap instance field for a native getter trampoline,
     /// bit-encoding the stored value exactly as the interpreter's
     /// `getfield` would return it (descriptor default when unset or
@@ -1875,10 +2079,15 @@ impl ModClassLoader {
         else {
             return 0;
         };
+        let handle = ObjHandle(obj);
+        if owner == "java/lang/String"
+            && let Some(val) = self.string_virtual_field(handle, &name, &descriptor, rt)
+        {
+            return encode_jvalue_bits(val);
+        }
         let Some(slot) = self.field_slot(&owner, &name, &descriptor) else {
             return encode_jvalue_bits(default_value(&descriptor));
         };
-        let handle = ObjHandle(obj);
         match rt.heap.get_field(handle, slot) {
             Ok(JValue::Null) => encode_jvalue_bits(default_value(&descriptor)),
             Ok(value) => encode_jvalue_bits(value),
@@ -2297,6 +2506,22 @@ impl ModClassLoader {
 
     /// Writes `value` into the named instance field of `handle` when its
     /// concrete class (or any loaded superclass) defines that slot.
+    /// Returns the heap field slot for `field_name` on `class_name`
+    /// (loading the class and walking its superclass layout if needed).
+    /// Used by `jdk.internal.misc.Unsafe.objectFieldOffset`.
+    pub fn field_slot_by_name(&mut self, class_name: &str, field_name: &str) -> Option<usize> {
+        let _ = self.ensure_class_loaded(class_name);
+        self.classes.get(class_name).and_then(|class| {
+            class.instance_field_slots.get(field_name).copied().or_else(|| {
+                self.layout_entries(class_name)
+                    .into_iter()
+                    .rev()
+                    .find(|entry| entry.name == field_name)
+                    .map(|entry| entry.slot)
+            })
+        })
+    }
+
     /// Reads an instance field by name on a loaded class handle (walking
     /// the superclass layout), or `None` if absent.
     pub fn get_instance_field_by_name(
@@ -2338,6 +2563,49 @@ impl ModClassLoader {
             })
         });
         slot.is_some_and(|s| rt.heap.set_field(handle, s, value).is_ok())
+    }
+
+    /// Returns all explicitly loaded classes carrying `@Mod("...")`
+    /// (`(class_name, mod_id, init_descriptors)`), sorted deterministically.
+    pub fn mod_entrypoints(&self) -> Vec<(String, String, Vec<String>)> {
+        let mut out = Vec::new();
+        for (name, cls) in &self.classes {
+            if self.platform_loaded.contains(name) {
+                continue;
+            }
+            if let Some(mod_id) = &cls.mod_annotation_id {
+                let inits: Vec<String> = cls
+                    .methods
+                    .iter()
+                    .filter(|m| !m.is_static && m.name == "<init>")
+                    .map(|m| m.descriptor.clone())
+                    .collect();
+                out.push((name.clone(), mod_id.clone(), inits));
+            }
+        }
+        out
+    }
+
+    /// Invokes a constructor `<init>` on an already-allocated `handle`.
+    pub fn invoke_constructor(
+        &mut self,
+        handle: ObjHandle,
+        class_name: &str,
+        descriptor: &str,
+        args: &[JValue],
+        rt: &mut McRuntime,
+    ) -> Result<(), ClassLoadError> {
+        let _ = self.dispatch_invoke(
+            InvokeKind::Special,
+            class_name,
+            "<init>",
+            descriptor,
+            Some(JValue::Ref(handle)),
+            args.to_vec(),
+            None,
+            rt,
+        )?;
+        Ok(())
     }
 
     /// Invokes a static method (initializing the class first), or a
@@ -2541,6 +2809,7 @@ impl ModClassLoader {
         owner: &str,
         concrete: &str,
         defining: Option<&str>,
+        class_id: Option<ClassId>,
         name: &str,
         descriptor: &str,
     ) -> Option<String> {
@@ -2548,6 +2817,20 @@ impl ModClassLoader {
             .into_iter()
             .flatten()
         {
+            // Only route `java/util/{Iterator,Map,Set}` interface shims to
+            // shim-backed objects (`ClassId < FIRST_CUSTOM_CLASS_ID` or classes
+            // with shimmed `<init>` like `HashMap`/`HashSet`/`EnumMap`); real
+            // lifted maps/sets/iterators (Guava `CompactHashMap`, `KeySet`,
+            // FastUtil) carry real JVM fields and must run their own bytecode.
+            if candidate == "java/util/Iterator" && class_id != Some(SHIM_CLASS_ITERATOR) {
+                continue;
+            }
+            if matches!(candidate, "java/util/Map" | "java/util/Set")
+                && class_id.is_some_and(|id| id.0 >= FIRST_CUSTOM_CLASS_ID)
+                && !self.has_shim_init(concrete)
+            {
+                continue;
+            }
             if self.platform_loaded.contains(candidate)
                 && self.has_exact_shim(candidate, name, descriptor)
             {
@@ -2769,7 +3052,15 @@ impl ModClassLoader {
     fn shim_class_names(class_id: ClassId) -> &'static [&'static str] {
         match class_id {
             CLASS_OBJECT => &["java/lang/Object"],
-            ClassId(8) => &["java/lang/Object"],
+            ClassId(8) => &["java/lang/Object", "[Ljava/lang/Object;"],
+            CLASS_ARRAY_BOOL => &["[Z", "java/lang/Object"],
+            CLASS_ARRAY_BYTE => &["[B", "java/lang/Object"],
+            CLASS_ARRAY_CHAR => &["[C", "java/lang/Object"],
+            CLASS_ARRAY_SHORT => &["[S", "java/lang/Object"],
+            CLASS_ARRAY_INT => &["[I", "java/lang/Object"],
+            CLASS_ARRAY_LONG => &["[J", "java/lang/Object"],
+            CLASS_ARRAY_FLOAT => &["[F", "java/lang/Object"],
+            CLASS_ARRAY_DOUBLE => &["[D", "java/lang/Object"],
             CLASS_STRING => &["java/lang/String"],
             CLASS_ARRAY_LIST => &["java/util/ArrayList", "java/util/List"],
             CLASS_HASH_MAP => &["java/util/HashMap", "java/util/Map"],
@@ -3336,7 +3627,8 @@ impl ModClassLoader {
             InvokeKind::Virtual | InvokeKind::Interface => {
                 let Some(JValue::Ref(handle)) = receiver else {
                     return Err(invalid(format!(
-                        "invokevirtual without receiver: {owner}.{name}{descriptor}"
+                        "invokevirtual without receiver in {}: {owner}.{name}{descriptor}",
+                        frame_class.unwrap_or("<external>")
                     )));
                 };
                 let concrete = self.concrete_class_of(handle, rt)?;
@@ -3374,6 +3666,7 @@ impl ModClassLoader {
             owner,
             concrete,
             resolved.as_ref().ok().map(String::as_str),
+            rt.heap.class_id_of(handle),
             name,
             descriptor,
         ) {
@@ -3519,7 +3812,7 @@ impl ModClassLoader {
         handle: ObjHandle,
     ) -> Result<ObjHandle, ClassLoadError> {
         if let Some(class_id) = rt.heap.class_id_of(handle)
-            && matches!(class_id, ClassId(8) | SHIM_CLASS_OBJECT_ARRAY)
+            && is_heap_array_class(class_id)
             && let Ok(crate::heap::HeapObject::Instance { fields, .. }) =
                 rt.heap.object(handle)
         {
@@ -3599,10 +3892,7 @@ impl ModClassLoader {
                 && method.descriptor == "()Ljava/lang/Object;"
                 && let Some(JValue::Ref(handle)) = args_in.first().copied()
             {
-                if matches!(
-                    rt.heap.class_id_of(handle),
-                    Some(ClassId(8)) | Some(SHIM_CLASS_OBJECT_ARRAY)
-                ) {
+                if rt.heap.class_id_of(handle).is_some_and(is_heap_array_class) {
                     let cloned = self.clone_array_value(rt, handle)?;
                     return Ok(Some(JValue::Ref(cloned)));
                 }
@@ -4146,10 +4436,17 @@ impl ModClassLoader {
                         let handle = pop_ref(&mut stack).map_err(|err| {
                             invalid(format!("getfield {ref_class}.{field_name}: {err}"))
                         })?;
+                        if ref_class == "java/lang/String"
+                            && let Some(val) =
+                                self.string_virtual_field(handle, &field_name, &descriptor, rt)
+                        {
+                            stack.push(val);
+                            continue;
+                        }
                         let value = rt
                             .heap
                             .get_field(handle, slot)
-                            .map_err(|err| invalid(format!("getfield {err:?}")))?;
+                            .map_err(|err| invalid(format!("getfield {ref_class}.{field_name} {err:?}")))?;
                         stack.push(if value == JValue::Null {
                             default_value(&descriptor)
                         } else {
@@ -4504,16 +4801,21 @@ impl ModClassLoader {
                     if count < 0 {
                         return Err(invalid(format!("newarray negative count {count}")));
                     }
-                    let default = match atype {
-                        4 | 5 | 8 | 9 | 10 => JValue::I32(0),
-                        6 | 7 => JValue::F64(0.0),
-                        11 => JValue::I64(0),
+                    let (array_class, default) = match atype {
+                        4 => (CLASS_ARRAY_BOOL, JValue::I32(0)),
+                        5 => (CLASS_ARRAY_CHAR, JValue::I32(0)),
+                        6 => (CLASS_ARRAY_FLOAT, JValue::F64(0.0)),
+                        7 => (CLASS_ARRAY_DOUBLE, JValue::F64(0.0)),
+                        8 => (CLASS_ARRAY_BYTE, JValue::I32(0)),
+                        9 => (CLASS_ARRAY_SHORT, JValue::I32(0)),
+                        10 => (CLASS_ARRAY_INT, JValue::I32(0)),
+                        11 => (CLASS_ARRAY_LONG, JValue::I64(0)),
                         other => {
                             return Err(invalid(format!("newarray bad atype {other}")));
                         }
                     };
                     let handle =
-                        self.alloc_array(rt, count as usize, default);
+                        self.alloc_typed_array(rt, array_class, count as usize, default);
                     stack.push(JValue::Ref(handle));
                 }
                 0xBD => {

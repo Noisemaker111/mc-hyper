@@ -2021,6 +2021,11 @@ fn real_pipe_mod_materializes_exact_256_block_states_and_default_offsets() {
             }
         }
     }
+    for lib_dir in mchyper_jvmrt::platform_loader::discover_loader_libraries_dirs() {
+        if !extra_dirs.contains(&lib_dir) {
+            extra_dirs.push(lib_dir);
+        }
+    }
     if let Some(jmods) = mchyper_jvmrt::platform_loader::discover_jmods_dir()
         && !extra_dirs.contains(&jmods)
     {
@@ -2038,6 +2043,12 @@ fn real_pipe_mod_materializes_exact_256_block_states_and_default_offsets() {
         ticker
             .load_mod_jar_path(&elevator_jar)
             .expect("load real elevatorid jar");
+    }
+    let fs_jar = mods_dir.join("functionalstorage-1.21.1-1.5.8.jar");
+    if fs_jar.is_file() {
+        ticker
+            .load_mod_jar_path(&fs_jar)
+            .expect("load real functionalstorage jar");
     }
     let receipt = ticker.run_loaded_mod_initializers();
     let states = ticker.registered_block_states();
@@ -2091,5 +2102,22 @@ fn real_pipe_mod_materializes_exact_256_block_states_and_default_offsets() {
                 "{block} defaults (directional=false, facing=north, show_arrow=true) -> offset 8, got {got:?}"
             );
         }
+    }
+    if fs_jar.is_file() {
+        let fs_blocks = captured_blocks
+            .iter()
+            .filter(|b| b.starts_with("functionalstorage:"))
+            .count();
+        assert!(
+            fs_blocks >= 16,
+            "@Mod(\"functionalstorage\") constructor must register >= 16 drawer/controller blocks, got {fs_blocks}"
+        );
+        let armory = states
+            .get("functionalstorage:armory_cabinet")
+            .unwrap_or_else(|| {
+                panic!("missing materialized layout for functionalstorage:armory_cabinet: {states:?}")
+            });
+        assert_eq!(armory.state_count, 4, "armory_cabinet has 4 horizontal facings: {armory:?}");
+        assert_eq!(armory.default_offset, 0, "armory_cabinet defaults facing=north: {armory:?}");
     }
 }
