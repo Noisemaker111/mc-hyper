@@ -41,7 +41,7 @@ const SERVE_USAGE: &str = concat!(
     "       --serve --vanilla --bind <addr> [--world <dir>] [--max-ticks <n>] [--save-world] [--multiplayer]\n",
     "       [--mod-jar <path> ...] [--libs-dir <dir> ...] [--live-tick] [--live-tick-ms <ms>] [--rcon-bind <addr>] [--rcon-password <secret>]\n",
     "       --doctor <pack-dir> [--map <map.jsonl>]\n",
-    "       --gap-census <pack-or-mods-dir> [--libs <libs-dir>] [--top <n>] [--json <out.json>]\n",
+    "       --gap-census <pack-or-mods-dir> [--libs <libs-dir> ...] [--top <n>] [--json <out.json>]\n",
     "       --auto-map <pack-dir> (--out <jsonl-path> | --cache-dir <dir>) [--max-jars <n>]\n",
     "       --serve --pack <pack-dir> [--bind <addr>] [--vanilla] [--multiplayer] [--max-ticks <n>]\n",
     "       [--world <world-dir>] [--aot-limit <n>] [--aot-cache <dir>] [--auto-map-limit <n>]\n",
@@ -1221,7 +1221,7 @@ fn run_bench_scale(args: &[String]) -> ExitCode {
 
 fn run_gap_census(args: &[String]) -> ExitCode {
     let mut target: Option<PathBuf> = None;
-    let mut libs_dir: Option<PathBuf> = None;
+    let mut libs_dirs: Vec<PathBuf> = Vec::new();
     let mut json_out: Option<PathBuf> = None;
     let mut top_n: usize = 15;
     let mut index = 0usize;
@@ -1235,7 +1235,7 @@ fn run_gap_census(args: &[String]) -> ExitCode {
                 };
                 index += 1;
                 match arg {
-                    "--libs" => libs_dir = Some(clean_cli_path(value)),
+                    "--libs" => libs_dirs.push(clean_cli_path(value)),
                     "--json" => json_out = Some(clean_cli_path(value)),
                     "--top" => match value.parse::<usize>() {
                         Ok(n) if n > 0 => top_n = n,
@@ -1256,7 +1256,7 @@ fn run_gap_census(args: &[String]) -> ExitCode {
     let Some(target) = target else {
         return usage_error("--gap-census requires <pack-or-mods-dir>");
     };
-    let options = PackGapOptions { libs_dir, top_n };
+    let options = PackGapOptions { libs_dirs, top_n };
     match scan_pack_gaps(&target, &options) {
         Ok(census) => {
             if let Some(json_path) = json_out {

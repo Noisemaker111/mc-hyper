@@ -99,12 +99,15 @@ pub struct PackGapCensus {
     pub installed_shims: usize,
     /// Platform library classes indexed from `--libs` (0 if `--libs` omitted).
     pub lib_indexed_classes: usize,
+    /// Subset of `lib_indexed_classes` indexed from `.jmod` archives.
+    pub jmod_indexed_classes: usize,
     /// Unique external `(owner, name, desc)` references counted per jar, grouped
     /// by structural category.
     pub refs_pack_sibling: usize,
     pub refs_shimmed: usize,
     pub refs_client_only: usize,
     pub refs_jdk_stdlib: usize,
+    pub refs_jdk_stdlib_in_jmods: usize,
     pub refs_platform_liftable: usize,
     pub refs_platform_liftable_in_libs: usize,
     pub refs_thin_host_boundary: usize,
@@ -128,9 +131,10 @@ pub struct PackGapCensus {
 /// Options controlling [`scan_pack_gaps`].
 #[derive(Debug, Clone, Default)]
 pub struct PackGapOptions {
-    /// Optional loader/Minecraft `libraries/` directory to measure how many
-    /// liftable platform classes are already available as real `.class` bytes.
-    pub libs_dir: Option<PathBuf>,
+    /// Repeatable loader/Minecraft `libraries/` and JDK `jmods/` directories
+    /// to measure how many liftable platform and JDK classes are already
+    /// available as real `.class` entries.
+    pub libs_dirs: Vec<PathBuf>,
     /// Maximum entries kept per Pareto table (default 15).
     pub top_n: usize,
 }
@@ -527,7 +531,10 @@ const MAX_NESTED_JAR_BYTES: usize = 32 * 1024 * 1024;
 
 /// Adds class names defined inside bundled Jar-in-Jar archives
 /// (`META-INF/jarjar/*.jar`, `META-INF/jars/*.jar`) to `defined_classes`
-/// so sibling resolution does not report false unindexed gaps.
+/// so sibling resolution does not report false unindexed gaps. Only the
+/// nested `.jar` payloads are inflated; their own ZIP central directories
+/// are parsed directly for `.class` entry names without decompressing or
+/// parsing any nested class bytecode.
 fn scan_nested_jar_classes(jar_bytes: &[u8], data: &mut JarScanData) {
     let nested = extract_zip_entries_matching(jar_bytes, MAX_NESTED_JAR_BYTES, |name| {
         let lower = name.to_ascii_lowercase();
@@ -535,17 +542,7 @@ fn scan_nested_jar_classes(jar_bytes: &[u8], data: &mut JarScanData) {
             && lower.ends_with(".jar")
     });
     for (_name, nested_bytes) in nested {
-        let Ok(entries) = extract_jar_classes(&nested_bytes) else {
-            continue;
-        };
-        for (_entry_name, class_bytes) in entries {
-            let Ok(parsed) = parse_class(&class_bytes) else {
-                data.classes_skipped += 1;
-                continue;
-            };
-            data.classes_parsed += 1;
-            data.defined_classes.insert(parsed.name);
-        }
+        collect_zip_class_names(&nested_bytes, false, &mut data.defined_classes);
     }
 }
 
@@ -930,48 +927,76 @@ fn collect_jars_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
     collect_archives_recursive(dir, out, false);
 }
 
+/// Indexed library class names split into the full set and the `.jmod`
+/// subset so JDK standard-library coverage can be reported separately.
+#[derive(Default)]
+struct LibraryClassIndex {
+    all: HashSet<String>,
+    jmod: HashSet<String>,
+}
+
 /// Scans only the ZIP central directory of each `.jar` and `.jmod` under
 /// `libs_dir` to collect every available `.class` internal name without
 /// decompressing entry bodies — completes in milliseconds across an entire
 /// NeoForge `libraries/`.
 pub fn index_library_class_names(libs_dir: &Path) -> HashSet<String> {
+    index_library_dirs(&[libs_dir.to_path_buf()]).all
+}
+
+/// Indexes every `.jar` and `.jmod` across all `libs_dirs` in parallel,
+/// tracking which class names came from `.jmod` archives.
+fn index_library_dirs(libs_dirs: &[PathBuf]) -> LibraryClassIndex {
     let mut jar_paths = Vec::new();
-    collect_archives_recursive(libs_dir, &mut jar_paths, true);
+    for dir in libs_dirs {
+        collect_archives_recursive(dir, &mut jar_paths, true);
+    }
     jar_paths.sort();
+    jar_paths.dedup();
+    if jar_paths.is_empty() {
+        return LibraryClassIndex::default();
+    }
 
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .min(jar_paths.len().max(1));
+        .clamp(1, 16)
+        .min(jar_paths.len());
     let chunk_size = jar_paths.len().div_ceil(workers);
-    let mut all = HashSet::new();
+    let mut index = LibraryClassIndex::default();
 
     std::thread::scope(|scope| {
         let handles: Vec<_> = jar_paths
             .chunks(chunk_size)
             .map(|chunk| {
                 scope.spawn(move || {
-                    let mut local = HashSet::new();
+                    let mut all = HashSet::new();
+                    let mut jmod = HashSet::new();
                     for path in chunk {
                         let is_jmod = path
                             .extension()
                             .and_then(|e| e.to_str())
                             .is_some_and(|e| e.eq_ignore_ascii_case("jmod"));
                         if let Ok(bytes) = fs::read(path) {
-                            collect_zip_class_names(&bytes, is_jmod, &mut local);
+                            if is_jmod {
+                                collect_zip_class_names(&bytes, true, &mut jmod);
+                            } else {
+                                collect_zip_class_names(&bytes, false, &mut all);
+                            }
                         }
                     }
-                    local
+                    all.extend(jmod.iter().cloned());
+                    (all, jmod)
                 })
             })
             .collect();
         for handle in handles {
-            if let Ok(part) = handle.join() {
-                all.extend(part);
+            if let Ok((all_part, jmod_part)) = handle.join() {
+                index.all.extend(all_part);
+                index.jmod.extend(jmod_part);
             }
         }
     });
-    all
+    index
 }
 
 /// Fast zero-decompression ZIP central directory class-name reader.
@@ -1038,6 +1063,8 @@ fn collect_zip_class_names(archive_bytes: &[u8], jmod_layout: bool, out: &mut Ha
         if let Ok(raw_name) = std::str::from_utf8(&archive_bytes[name_start..name_end]) {
             let name = if jmod_layout {
                 raw_name.strip_prefix("classes/").unwrap_or("")
+            } else if raw_name.starts_with("META-INF/") {
+                ""
             } else {
                 raw_name
             };
@@ -1108,11 +1135,9 @@ pub fn scan_pack_gaps(target_dir: &Path, options: &PackGapOptions) -> Result<Pac
         loader.registered_shim_keys().into_iter().collect();
     let installed_shims = shim_keys.len();
 
-    let lib_classes: HashSet<String> = options
-        .libs_dir
-        .as_deref()
-        .map(index_library_class_names)
-        .unwrap_or_default();
+    let library_classes = index_library_dirs(&options.libs_dirs);
+    let lib_classes = library_classes.all;
+    let jmod_classes = library_classes.jmod;
 
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -1187,6 +1212,7 @@ pub fn scan_pack_gaps(target_dir: &Path, options: &PackGapOptions) -> Result<Pac
     let mut refs_shimmed = 0usize;
     let mut refs_client_only = 0usize;
     let mut refs_jdk_stdlib = 0usize;
+    let mut refs_jdk_stdlib_in_jmods = 0usize;
     let mut refs_platform_liftable = 0usize;
     let mut refs_platform_liftable_in_libs = 0usize;
     let mut refs_thin_host_boundary = 0usize;
@@ -1235,6 +1261,9 @@ pub fn scan_pack_gaps(target_dir: &Path, options: &PackGapOptions) -> Result<Pac
                 || owner.starts_with("sun/")
             {
                 refs_jdk_stdlib += 1;
+                if jmod_classes.contains(owner) {
+                    refs_jdk_stdlib_in_jmods += 1;
+                }
                 let sig = format!("{owner}.{name}:{desc}");
                 let entry = jdk_method_counts.entry(sig).or_insert((0, 0));
                 entry.0 += 1;
@@ -1278,10 +1307,12 @@ pub fn scan_pack_gaps(target_dir: &Path, options: &PackGapOptions) -> Result<Pac
         pack_defined_classes: all_pack_classes.len(),
         installed_shims,
         lib_indexed_classes: lib_classes.len(),
+        jmod_indexed_classes: jmod_classes.len(),
         refs_pack_sibling,
         refs_shimmed,
         refs_client_only,
         refs_jdk_stdlib,
+        refs_jdk_stdlib_in_jmods,
         refs_platform_liftable,
         refs_platform_liftable_in_libs,
         refs_thin_host_boundary,
@@ -1302,7 +1333,13 @@ pub fn format_gap_census_report(c: &PackGapCensus) -> String {
         + c.refs_jdk_stdlib
         + c.refs_platform_liftable
         + c.refs_thin_host_boundary;
-    let instant_resolved = c.refs_pack_sibling + c.refs_shimmed + c.refs_platform_liftable_in_libs;
+    let jdk_stdlib_missing = c
+        .refs_jdk_stdlib
+        .saturating_sub(c.refs_jdk_stdlib_in_jmods);
+    let instant_resolved = c.refs_pack_sibling
+        + c.refs_shimmed
+        + c.refs_platform_liftable_in_libs
+        + c.refs_jdk_stdlib_in_jmods;
     let pct = |n: usize| -> f64 {
         if server_refs == 0 {
             0.0
@@ -1316,27 +1353,31 @@ pub fn format_gap_census_report(c: &PackGapCensus) -> String {
         c.scanned_dir, c.elapsed_ms
     ));
     out.push_str(&format!(
-        "Pack: jars={} (failed={}) classes={} (pack_defined={}) methods={} shims={} lib_classes={}\n",
+        "Pack: jars={} (failed={}) classes={} (pack_defined={}) methods={} shims={} lib_classes={} (jmod_classes={})\n",
         c.jars_scanned,
         c.jars_failed,
         c.classes_parsed,
         c.pack_defined_classes,
         c.methods_scanned,
         c.installed_shims,
-        c.lib_indexed_classes
+        c.lib_indexed_classes,
+        c.jmod_indexed_classes
     ));
     out.push_str(&format!(
-        "Server Call Surface ({server_refs} per-jar refs; {} client-only excluded):\n  resolved_now={} ({:.1}% = shimmed {:.1}% + sibling {:.1}% + in_libs {:.1}%)\n  remaining_gaps: thin_host_boundary={} ({:.1}%)  jdk_stdlib={} ({:.1}%)  other_unindexed={} ({:.1}%)\n",
+        "Server Call Surface ({server_refs} per-jar refs; {} client-only excluded):\n  resolved_now={} ({:.1}% = shimmed {:.1}% + sibling {:.1}% + in_libs {:.1}% + jdk_in_jmods {:.1}%)\n  remaining_gaps: thin_host_boundary={} ({:.1}%)  jdk_stdlib={} ({:.1}%) [in_jmods={} missing={}]  other_unindexed={} ({:.1}%)\n",
         c.refs_client_only,
         instant_resolved,
         pct(instant_resolved),
         pct(c.refs_shimmed),
         pct(c.refs_pack_sibling),
         pct(c.refs_platform_liftable_in_libs),
+        pct(c.refs_jdk_stdlib_in_jmods),
         c.refs_thin_host_boundary,
         pct(c.refs_thin_host_boundary),
         c.refs_jdk_stdlib,
-        pct(c.refs_jdk_stdlib),
+        pct(jdk_stdlib_missing),
+        c.refs_jdk_stdlib_in_jmods,
+        jdk_stdlib_missing,
         c.refs_platform_liftable.saturating_sub(c.refs_platform_liftable_in_libs),
         pct(c.refs_platform_liftable.saturating_sub(c.refs_platform_liftable_in_libs)),
     ));
@@ -1436,10 +1477,15 @@ pub fn format_gap_census_json(c: &PackGapCensus) -> String {
     fields.insert("pack_defined_classes", c.pack_defined_classes.to_string());
     fields.insert("installed_shims", c.installed_shims.to_string());
     fields.insert("lib_indexed_classes", c.lib_indexed_classes.to_string());
+    fields.insert("jmod_indexed_classes", c.jmod_indexed_classes.to_string());
     fields.insert("refs_pack_sibling", c.refs_pack_sibling.to_string());
     fields.insert("refs_shimmed", c.refs_shimmed.to_string());
     fields.insert("refs_client_only", c.refs_client_only.to_string());
     fields.insert("refs_jdk_stdlib", c.refs_jdk_stdlib.to_string());
+    fields.insert(
+        "refs_jdk_stdlib_in_jmods",
+        c.refs_jdk_stdlib_in_jmods.to_string(),
+    );
     fields.insert("refs_platform_liftable", c.refs_platform_liftable.to_string());
     fields.insert(
         "refs_platform_liftable_in_libs",

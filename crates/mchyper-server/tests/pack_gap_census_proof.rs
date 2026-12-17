@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use mchyper_jvmrt::platform_loader::discover_pack_class_dirs;
 use mchyper_server::pack_gap_census::{
     PackGapOptions, format_gap_census_json, format_gap_census_report, scan_pack_gaps,
 };
@@ -209,7 +210,7 @@ fn whole_pack_census_ranks_platform_liftable_host_boundary_siblings_and_libs() {
     let census = scan_pack_gaps(
         &root,
         &PackGapOptions {
-            libs_dir: Some(libs_dir),
+            libs_dirs: vec![libs_dir],
             top_n: 10,
         },
     )
@@ -269,7 +270,13 @@ fn nested_jarjar_classes_index_as_pack_siblings_and_jmod_libs_are_indexed() {
 
     // Nested Jar-in-Jar library class defined only inside the outer mod jar.
     let inner_cls = build_minimal_class("mod/bundled/InnerApi", &[], &[], &[0xB1]);
-    let inner_jar = build_stored_zip(&[("mod/bundled/InnerApi.class", &inner_cls)]);
+    // The second nested entry has deliberately invalid class bytes: a
+    // central-directory-only scan still indexes its name without ever
+    // decompressing or parsing nested `.class` payloads.
+    let inner_jar = build_stored_zip(&[
+        ("mod/bundled/InnerApi.class", &inner_cls),
+        ("mod/bundled/UnparsedMarker.class", &[0x00, 0x01, 0x02]),
+    ]);
 
     // Outer mod defines its own class and bundles the inner jar. Its own call
     // into the bundled class must resolve locally (not as an unindexed gap).
@@ -319,14 +326,21 @@ fn nested_jarjar_classes_index_as_pack_siblings_and_jmod_libs_are_indexed() {
     let census = scan_pack_gaps(
         &root,
         &PackGapOptions {
-            libs_dir: Some(libs_dir),
+            libs_dirs: vec![libs_dir],
             top_n: 10,
         },
     )
     .expect("scan pack gaps");
 
     assert_eq!(census.jars_scanned, 2);
-    assert_eq!(census.pack_defined_classes, 3, "outer + nested jar + beta classes");
+    assert_eq!(
+        census.pack_defined_classes, 4,
+        "outer + two nested jar class names + beta classes"
+    );
+    assert_eq!(
+        census.classes_skipped, 0,
+        "nested jar class names must be read from ZIP central directories without parsing class bytes"
+    );
     assert_eq!(census.refs_pack_sibling, 1, "Beta -> nested InnerApi must resolve as sibling");
     assert_eq!(
         census.refs_platform_liftable, 1,
@@ -339,6 +353,138 @@ fn nested_jarjar_classes_index_as_pack_siblings_and_jmod_libs_are_indexed() {
     assert_eq!(census.lib_indexed_classes, 1);
     assert_eq!(census.top_liftable_classes[0].key, "com/example/jmod/JmodUtil");
     assert!(census.top_liftable_classes[0].present_in_libs);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn repeatable_libs_dirs_index_jar_and_jmod_classes_and_discover_dirs_in_order() {
+    let unique = format!(
+        "mchyper-pack-gap-census-multi-libs-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let root: PathBuf = std::env::temp_dir().join(unique);
+    let mods_dir = root.join("mods");
+    let pack_libraries = root.join("libraries");
+    let libs_jar_dir = root.join("neoforge-libs");
+    let libs_jmod_dir = root.join("jdk-jmods");
+    let extra_dir = root.join("extra-libs");
+    let missing_dir = root.join("does-not-exist");
+    for dir in [
+        &mods_dir,
+        &pack_libraries,
+        &libs_jar_dir,
+        &libs_jmod_dir,
+        &extra_dir,
+    ] {
+        std::fs::create_dir_all(dir).expect("mkdir");
+    }
+
+    // First `--libs` directory: a plain `.jar` library class.
+    let jar_lib_cls = build_minimal_class("com/example/lib/JarLib", &[], &[], &[0xB1]);
+    std::fs::write(
+        libs_jar_dir.join("platform-lib.jar"),
+        build_stored_zip(&[("com/example/lib/JarLib.class", &jar_lib_cls)]),
+    )
+    .expect("write lib jar");
+
+    // Second `--libs` directory: a `.jmod` archive providing a JDK class.
+    let jmod_cls = build_minimal_class("java/util/JmodOnly", &[], &[], &[0xB1]);
+    let jmod_zip = build_stored_zip(&[
+        ("classes/java/util/JmodOnly.class", &jmod_cls),
+        ("lib/empty", &[0u8; 4]),
+    ]);
+    let mut jmod_bytes = vec![b'J', b'M', 0x01, 0x00];
+    jmod_bytes.extend_from_slice(&jmod_zip);
+    std::fs::write(libs_jmod_dir.join("java.base.jmod"), jmod_bytes).expect("write jmod");
+
+    // Mod references both library classes plus a JDK class absent from jmods.
+    let mod_cls = build_minimal_class(
+        "mod/alpha/Consumer",
+        &[
+            ("com/example/lib/JarLib", "run", "()V"),
+            ("java/util/JmodOnly", "value", "()I"),
+            ("java/util/MissingJdk", "value", "()I"),
+        ],
+        &[],
+        &[0xB1],
+    );
+    std::fs::write(
+        mods_dir.join("consumer.jar"),
+        build_stored_zip(&[("mod/alpha/Consumer.class", &mod_cls)]),
+    )
+    .expect("write consumer.jar");
+
+    let census = scan_pack_gaps(
+        &root,
+        &PackGapOptions {
+            libs_dirs: vec![libs_jar_dir.clone(), libs_jmod_dir.clone()],
+            top_n: 10,
+        },
+    )
+    .expect("scan pack gaps");
+
+    assert_eq!(census.lib_indexed_classes, 2, "classes from both --libs dirs");
+    assert_eq!(census.jmod_indexed_classes, 1, "only the .jmod class");
+    assert_eq!(census.refs_platform_liftable, 1);
+    assert_eq!(census.refs_platform_liftable_in_libs, 1);
+    assert_eq!(census.refs_jdk_stdlib, 2);
+    assert_eq!(census.refs_jdk_stdlib_in_jmods, 1);
+    assert_eq!(census.top_liftable_classes[0].key, "com/example/lib/JarLib");
+    assert!(census.top_liftable_classes[0].present_in_libs);
+    let jmod_row = census
+        .top_jdk_stdlib_methods
+        .iter()
+        .find(|row| row.key.starts_with("java/util/JmodOnly."))
+        .expect("JmodOnly JDK row");
+    assert!(jmod_row.present_in_libs);
+    let missing_row = census
+        .top_jdk_stdlib_methods
+        .iter()
+        .find(|row| row.key.starts_with("java/util/MissingJdk."))
+        .expect("MissingJdk JDK row");
+    assert!(!missing_row.present_in_libs);
+
+    let report = format_gap_census_report(&census);
+    assert!(report.contains("jmod_classes=1"), "report: {report}");
+    assert!(report.contains("jdk_in_jmods"), "report: {report}");
+    assert!(report.contains("in_jmods=1 missing=1"), "report: {report}");
+    let json = format_gap_census_json(&census);
+    assert!(json.contains("\"jmod_indexed_classes\":1"));
+    assert!(json.contains("\"refs_jdk_stdlib_in_jmods\":1"));
+
+    // Auto-discovery order: pack mods/, pack libraries/, then extras in order,
+    // skipping missing paths and deduplicating repeated directories.
+    let discovered = discover_pack_class_dirs(
+        &root,
+        &[
+            extra_dir.clone(),
+            missing_dir.clone(),
+            pack_libraries.clone(),
+            libs_jar_dir.clone(),
+            extra_dir.clone(),
+            libs_jmod_dir.clone(),
+        ],
+    );
+    assert_eq!(
+        discovered,
+        vec![
+            mods_dir.clone(),
+            pack_libraries.clone(),
+            extra_dir.clone(),
+            libs_jar_dir.clone(),
+            libs_jmod_dir.clone(),
+        ]
+    );
+
+    let empty_pack = root.join("empty-pack");
+    std::fs::create_dir_all(&empty_pack).expect("mkdir empty pack");
+    let discovered_without_pack_dirs =
+        discover_pack_class_dirs(&empty_pack, &[missing_dir, extra_dir.clone()]);
+    assert_eq!(discovered_without_pack_dirs, vec![extra_dir]);
 
     let _ = std::fs::remove_dir_all(&root);
 }

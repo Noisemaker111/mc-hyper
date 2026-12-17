@@ -10,10 +10,29 @@
 //! `.class` entry on demand by seeking straight to its ZIP local file
 //! header and decoding just that entry (stored or raw DEFLATE).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+/// Structurally discovers class-search directories for a pack folder in
+/// precedence order: `<pack_dir>/mods`, `<pack_dir>/libraries`, then every
+/// existing directory in `extra_libs` (deduplicated, first occurrence wins).
+pub fn discover_pack_class_dirs(pack_dir: &Path, extra_libs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = HashSet::new();
+    for candidate in [pack_dir.join("mods"), pack_dir.join("libraries")] {
+        if candidate.is_dir() && seen.insert(candidate.clone()) {
+            dirs.push(candidate);
+        }
+    }
+    for extra in extra_libs {
+        if extra.is_dir() && seen.insert(extra.clone()) {
+            dirs.push(extra.clone());
+        }
+    }
+    dirs
+}
 
 /// Location of one ZIP entry payload inside an archive: the central-
 /// directory fields needed to seek straight to the local entry data.
