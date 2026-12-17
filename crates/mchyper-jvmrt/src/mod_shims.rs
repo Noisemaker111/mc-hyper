@@ -8,8 +8,11 @@
 //! runtime heap as usual.
 
 use crate::classloader::{
-    ModClassLoader, SHIM_CLASS_BLOCK_POS, SHIM_CLASS_BOOLEAN, SHIM_CLASS_INTEGER,
-    SHIM_CLASS_ITERATOR, SHIM_CLASS_LONG, SHIM_CLASS_OPTIONAL, SHIM_CLASS_RESOURCE_LOCATION,
+    ModClassLoader, SHIM_CLASS_BLOCK_POS, SHIM_CLASS_BOOLEAN, SHIM_CLASS_COMPONENT,
+    SHIM_CLASS_DIRECTION, SHIM_CLASS_HASH_SET, SHIM_CLASS_ILLEGAL_ARGUMENT,
+    SHIM_CLASS_ILLEGAL_STATE, SHIM_CLASS_INTEGER, SHIM_CLASS_ITERATOR, SHIM_CLASS_LONG,
+    SHIM_CLASS_NULL_POINTER, SHIM_CLASS_OBJECT_ARRAY, SHIM_CLASS_OPTIONAL,
+    SHIM_CLASS_RESOURCE_LOCATION, SHIM_CLASS_RUNTIME,
 };
 use crate::heap::{JValue, ObjHandle};
 use crate::host_abi::HostWorld;
@@ -30,6 +33,12 @@ struct ShimState {
     item_stacks: HashMap<i32, i32>,
     compound_tags: HashMap<i32, HashMap<String, TagValue>>,
     boxed: HashMap<i32, JValue>,
+    sets: HashMap<i32, Vec<JValue>>,
+    enums: HashMap<i32, (String, i32)>,
+    directions: HashMap<i32, (String, i32, i32, i32, i32)>,
+    components: HashMap<i32, String>,
+    exceptions: HashMap<i32, (String, String)>,
+    block_entity_positions: HashMap<i32, JValue>,
 }
 
 #[derive(Clone)]
@@ -145,6 +154,18 @@ fn stringify(rt: &McRuntime, state: &ShimState, value: JValue) -> String {
             if let Some(Some(inner)) = state.optionals.get(&handle.0) {
                 return format!("Optional[{}]", stringify(rt, state, *inner));
             }
+            if let Some((name, _)) = state.enums.get(&handle.0) {
+                return name.clone();
+            }
+            if let Some((name, _, _, _, _)) = state.directions.get(&handle.0) {
+                return name.clone();
+            }
+            if let Some(text) = state.components.get(&handle.0) {
+                return text.clone();
+            }
+            if let Some((_, message)) = state.exceptions.get(&handle.0) {
+                return message.clone();
+            }
             format!("object#{}", handle.0)
         }
     }
@@ -174,6 +195,15 @@ fn values_equal(rt: &McRuntime, state: &ShimState, lhs: JValue, rhs: JValue) -> 
             }
             if let (Some(pos_a), Some(pos_b)) = (pos_of(rt, state, a), pos_of(rt, state, b)) {
                 return pos_a == pos_b;
+            }
+            if let (Some(ea), Some(eb)) = (state.enums.get(&a.0), state.enums.get(&b.0)) {
+                return ea == eb;
+            }
+            if let (Some(da), Some(db)) = (state.directions.get(&a.0), state.directions.get(&b.0)) {
+                return da.0 == db.0;
+            }
+            if let (Some(ca), Some(cb)) = (state.components.get(&a.0), state.components.get(&b.0)) {
+                return ca == cb;
             }
             false
         }
@@ -213,6 +243,15 @@ fn hash_of(rt: &McRuntime, state: &ShimState, value: JValue) -> i32 {
             if let Some((ns, path)) = state.locations.get(&handle.0) {
                 return java_hash(&format!("{ns}:{path}"));
             }
+            if let Some((name, ordinal)) = state.enums.get(&handle.0) {
+                return java_hash(name).wrapping_add(*ordinal);
+            }
+            if let Some((name, _, _, _, _)) = state.directions.get(&handle.0) {
+                return java_hash(name);
+            }
+            if let Some(text) = state.components.get(&handle.0) {
+                return java_hash(text);
+            }
             handle.0
         }
     }
@@ -242,6 +281,15 @@ fn key_of(rt: &McRuntime, state: &ShimState, value: JValue) -> String {
             }
             if let Some((x, y, z)) = pos_of(rt, state, handle) {
                 return format!("bp:{x},{y},{z}");
+            }
+            if let Some((name, ordinal)) = state.enums.get(&handle.0) {
+                return format!("en:{name}:{ordinal}");
+            }
+            if let Some((name, _, _, _, _)) = state.directions.get(&handle.0) {
+                return format!("dir:{name}");
+            }
+            if let Some(text) = state.components.get(&handle.0) {
+                return format!("comp:{text}");
             }
             format!("r:{}", handle.0)
         }
@@ -322,6 +370,70 @@ fn alloc_boxed(
     state.boxed.insert(handle.0, inner);
     mirror_field(rt, handle, 0, inner);
     JValue::Ref(handle)
+}
+
+const DIRECTIONS: [(&str, i32, i32, i32, i32, &str); 6] = [
+    ("down", 0, -1, 0, 0, "up"),
+    ("up", 0, 1, 0, 1, "down"),
+    ("north", 0, 0, -1, 2, "south"),
+    ("south", 0, 0, 1, 3, "north"),
+    ("west", -1, 0, 0, 4, "east"),
+    ("east", 1, 0, 0, 5, "west"),
+];
+
+fn alloc_direction(rt: &mut McRuntime, state: &mut ShimState, name: &str) -> JValue {
+    let entry = DIRECTIONS
+        .iter()
+        .find(|entry| entry.0 == name)
+        .copied()
+        .unwrap_or(DIRECTIONS[2]);
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_DIRECTION, 1);
+    state
+        .directions
+        .insert(handle.0, (entry.0.to_owned(), entry.1, entry.2, entry.3, entry.4));
+    mirror_field(rt, handle, 0, JValue::I32(entry.4));
+    JValue::Ref(handle)
+}
+
+fn direction_of(state: &ShimState, handle: ObjHandle) -> Option<(String, i32, i32, i32, i32)> {
+    state.directions.get(&handle.0).cloned()
+}
+
+fn alloc_component(rt: &mut McRuntime, text: String, state: &mut ShimState) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_COMPONENT, 1);
+    state.components.insert(handle.0, text);
+    JValue::Ref(handle)
+}
+
+fn alloc_object_array(rt: &mut McRuntime, elements: &[JValue]) -> JValue {
+    let handle = rt
+        .heap
+        .alloc_instance(SHIM_CLASS_OBJECT_ARRAY, elements.len());
+    for (slot, value) in elements.iter().enumerate() {
+        mirror_field(rt, handle, slot, *value);
+    }
+    JValue::Ref(handle)
+}
+
+fn array_len_of(rt: &McRuntime, handle: ObjHandle) -> Option<usize> {
+    if let Ok(crate::heap::HeapObject::Instance { fields, .. }) = rt.heap.object(handle) {
+        return Some(fields.len());
+    }
+    rt.heap.int_array_len(handle).ok()
+}
+
+fn array_elem_of(rt: &McRuntime, handle: ObjHandle, index: usize) -> Option<JValue> {
+    if let Ok(value) = rt.heap.get_field(handle, index) {
+        return Some(value);
+    }
+    rt.heap.int_array_get(handle, index).ok().map(JValue::I32)
+}
+
+fn exception_message_arg(rt: &McRuntime, args: &[JValue], index: usize) -> String {
+    if args.len() <= index {
+        return String::new();
+    }
+    heap_string(rt, args[index]).unwrap_or_default()
 }
 
 fn boxed_inner(
@@ -1134,6 +1246,465 @@ pub fn register_default_mod_shims(loader: &mut ModClassLoader) -> usize {
     reg(loader, &state, &mut count, "net/minecraft/world/level/Level", "getGameTime", "()J", |_, rt, _| {
         Ok(Some(JValue::I64(rt.world.current_tick() as i64)))
     });
+
+    // ---- Shim Pack #2: java/lang/Enum ----
+    reg(loader, &state, &mut count, "java/lang/Enum", "<init>", "(Ljava/lang/String;I)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let name = str_arg(rt, args, 1)?;
+        let ordinal = i32_arg(args, 2)?;
+        lock(state).enums.insert(handle.0, (name, ordinal));
+        Ok(None)
+    });
+    reg(loader, &state, &mut count, "java/lang/Enum", "name", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let name = lock(state).enums.get(&handle.0).map(|e| e.0.clone()).unwrap_or_default();
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(name))))
+    });
+    reg(loader, &state, &mut count, "java/lang/Enum", "ordinal", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let ordinal = lock(state).enums.get(&handle.0).map_or(0, |e| e.1);
+        Ok(Some(JValue::I32(ordinal)))
+    });
+    reg(loader, &state, &mut count, "java/lang/Enum", "toString", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let name = lock(state).enums.get(&handle.0).map(|e| e.0.clone()).unwrap_or_default();
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(name))))
+    });
+    reg(loader, &state, &mut count, "java/lang/Enum", "equals", "(Ljava/lang/Object;)Z", |_, _, args| {
+        let handle = recv_handle(args)?;
+        let other = args.get(1).and_then(|v| v.as_ref());
+        Ok(Some(JValue::I32(i32::from(other == Some(handle)))))
+    });
+
+    // ---- Shim Pack #2: java/lang/Class ----
+    reg(loader, &state, &mut count, "java/lang/Class", "getName", "()Ljava/lang/String;", |_, rt, args| {
+        let handle = recv_handle(args)?;
+        let field = rt.heap.get_field(handle, 0).map_err(|e| format!("Class name field: {e:?}"))?;
+        let name_handle = field.as_ref().ok_or_else(|| "Class name not a ref".to_owned())?;
+        let name = rt.heap.java_string(name_handle).map_err(|e| format!("Class name: {e:?}"))?.to_owned();
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(name))))
+    });
+    reg(loader, &state, &mut count, "java/lang/Class", "getSimpleName", "()Ljava/lang/String;", |_, rt, args| {
+        let handle = recv_handle(args)?;
+        let field = rt.heap.get_field(handle, 0).map_err(|e| format!("Class name field: {e:?}"))?;
+        let name_handle = field.as_ref().ok_or_else(|| "Class name not a ref".to_owned())?;
+        let name = rt.heap.java_string(name_handle).map_err(|e| format!("Class name: {e:?}"))?.to_owned();
+        let simple = name.rsplit(['/', '.']).next().unwrap_or(&name).to_owned();
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(simple))))
+    });
+
+    // ---- Shim Pack #2: java/util/Arrays ----
+    reg(loader, &state, &mut count, "java/util/Arrays", "asList", "([Ljava/lang/Object;)Ljava/util/List;", |state, rt, args| {
+        let arr = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "asList arg not array".to_owned())?;
+        let len = array_len_of(rt, arr).ok_or_else(|| "asList on non-array".to_owned())?;
+        let mut elems = Vec::with_capacity(len);
+        for i in 0..len {
+            elems.push(array_elem_of(rt, arr, i).unwrap_or(JValue::Null));
+        }
+        let handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        lock(state).lists.insert(handle.0, elems);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    for desc in ["([Ljava/lang/Object;I)[Ljava/lang/Object;", "([II)[I"] {
+        reg(loader, &state, &mut count, "java/util/Arrays", "copyOf", desc, |_, rt, args| {
+            let arr = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "copyOf arg not array".to_owned())?;
+            let new_len = i32_arg(args, 1)?;
+            if new_len < 0 {
+                return Err("copyOf negative length".to_owned());
+            }
+            let old_len = array_len_of(rt, arr).unwrap_or(0);
+            let mut elems = Vec::with_capacity(new_len as usize);
+            for i in 0..new_len as usize {
+                elems.push(if i < old_len { array_elem_of(rt, arr, i).unwrap_or(JValue::Null) } else { JValue::Null });
+            }
+            Ok(Some(alloc_object_array(rt, &elems)))
+        });
+    }
+
+    // ---- Shim Pack #2: java/util/Collections ----
+    reg(loader, &state, &mut count, "java/util/Collections", "emptyList", "()Ljava/util/List;", |state, rt, _| {
+        let mut st = lock(state);
+        let handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        st.lists.insert(handle.0, Vec::new());
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, &state, &mut count, "java/util/Collections", "emptyMap", "()Ljava/util/Map;", |state, rt, _| {
+        let mut st = lock(state);
+        let handle = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
+        st.maps.insert(handle.0, HashMap::new());
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, &state, &mut count, "java/util/Collections", "emptySet", "()Ljava/util/Set;", |state, rt, _| {
+        let mut st = lock(state);
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
+        st.sets.insert(handle.0, Vec::new());
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, &state, &mut count, "java/util/Collections", "singletonList", "(Ljava/lang/Object;)Ljava/util/List;", |state, rt, args| {
+        let value = args.first().copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        st.lists.insert(handle.0, vec![value]);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, &state, &mut count, "java/util/Collections", "unmodifiableList", "(Ljava/util/List;)Ljava/util/List;", |state, rt, args| {
+        let src = args.first().and_then(|v| v.as_ref());
+        let snapshot = src.and_then(|h| lock(state).lists.get(&h.0).cloned()).unwrap_or_default();
+        let mut st = lock(state);
+        let handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        st.lists.insert(handle.0, snapshot);
+        Ok(Some(JValue::Ref(handle)))
+    });
+
+    // ---- Shim Pack #2: java/util/HashSet & Set ----
+    for owner in ["java/util/HashSet", "java/util/Set"] {
+        reg(loader, &state, &mut count, owner, "<init>", "()V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            lock(state).sets.insert(handle.0, Vec::new());
+            Ok(None)
+        });
+        reg(loader, &state, &mut count, owner, "add", "(Ljava/lang/Object;)Z", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(1).copied().unwrap_or(JValue::Null);
+            let mut st = lock(state);
+            let exists = st
+                .sets
+                .get(&handle.0)
+                .is_some_and(|set| set.iter().any(|v| values_equal(rt, &st, *v, value)));
+            if exists {
+                return Ok(Some(JValue::I32(0)));
+            }
+            st.sets.entry(handle.0).or_default().push(value);
+            Ok(Some(JValue::I32(1)))
+        });
+        reg(loader, &state, &mut count, owner, "contains", "(Ljava/lang/Object;)Z", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let needle = args.get(1).copied().unwrap_or(JValue::Null);
+            let st = lock(state);
+            let found = st.sets.get(&handle.0).is_some_and(|set| set.iter().any(|v| values_equal(rt, &st, *v, needle)));
+            Ok(Some(JValue::I32(i32::from(found))))
+        });
+        reg(loader, &state, &mut count, owner, "remove", "(Ljava/lang/Object;)Z", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let needle = args.get(1).copied().unwrap_or(JValue::Null);
+            let mut st = lock(state);
+            let pos = st
+                .sets
+                .get(&handle.0)
+                .and_then(|set| set.iter().position(|v| values_equal(rt, &st, *v, needle)));
+            match pos {
+                Some(index) => {
+                    if let Some(set) = st.sets.get_mut(&handle.0) {
+                        set.remove(index);
+                    }
+                    Ok(Some(JValue::I32(1)))
+                }
+                None => Ok(Some(JValue::I32(0))),
+            }
+        });
+        reg(loader, &state, &mut count, owner, "size", "()I", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let size = lock(state).sets.get(&handle.0).map_or(0, Vec::len);
+            Ok(Some(JValue::I32(size as i32)))
+        });
+        reg(loader, &state, &mut count, owner, "isEmpty", "()Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let empty = lock(state).sets.get(&handle.0).is_none_or(Vec::is_empty);
+            Ok(Some(JValue::I32(i32::from(empty))))
+        });
+        reg(loader, &state, &mut count, owner, "clear", "()V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            if let Some(set) = st.sets.get_mut(&handle.0) {
+                set.clear();
+            }
+            Ok(None)
+        });
+        reg(loader, &state, &mut count, owner, "iterator", "()Ljava/util/Iterator;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let snapshot = lock(state).sets.get(&handle.0).cloned().unwrap_or_default();
+            let iter_handle = rt.heap.alloc_instance(SHIM_CLASS_ITERATOR, 0);
+            lock(state).iterators.insert(iter_handle.0, (snapshot, 0));
+            Ok(Some(JValue::Ref(iter_handle)))
+        });
+    }
+
+    // ---- Shim Pack #2: LinkedHashMap / EnumMap ----
+    for owner in ["java/util/LinkedHashMap", "java/util/EnumMap"] {
+        reg(loader, &state, &mut count, owner, "<init>", "()V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            lock(state).maps.insert(handle.0, HashMap::new());
+            Ok(None)
+        });
+        reg(loader, &state, &mut count, owner, "<init>", "(Ljava/lang/Class;)V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            lock(state).maps.insert(handle.0, HashMap::new());
+            Ok(None)
+        });
+        reg(loader, &state, &mut count, owner, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(2).copied().unwrap_or(JValue::Null);
+            let mut st = lock(state);
+            let key = key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null));
+            let old = st.maps.entry(handle.0).or_default().insert(key, value);
+            Ok(Some(old.unwrap_or(JValue::Null)))
+        });
+        reg(loader, &state, &mut count, owner, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let st = lock(state);
+            let key = key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null));
+            Ok(Some(st.maps.get(&handle.0).and_then(|m| m.get(&key)).copied().unwrap_or(JValue::Null)))
+        });
+        reg(loader, &state, &mut count, owner, "containsKey", "(Ljava/lang/Object;)Z", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let st = lock(state);
+            let key = key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null));
+            let found = st.maps.get(&handle.0).is_some_and(|m| m.contains_key(&key));
+            Ok(Some(JValue::I32(i32::from(found))))
+        });
+        reg(loader, &state, &mut count, owner, "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            let key = key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null));
+            let old = st.maps.get_mut(&handle.0).and_then(|m| m.remove(&key));
+            Ok(Some(old.unwrap_or(JValue::Null)))
+        });
+        reg(loader, &state, &mut count, owner, "size", "()I", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let size = lock(state).maps.get(&handle.0).map_or(0, HashMap::len);
+            Ok(Some(JValue::I32(size as i32)))
+        });
+        reg(loader, &state, &mut count, owner, "isEmpty", "()Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let empty = lock(state).maps.get(&handle.0).is_none_or(HashMap::is_empty);
+            Ok(Some(JValue::I32(i32::from(empty))))
+        });
+        reg(loader, &state, &mut count, owner, "clear", "()V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            if let Some(map) = st.maps.get_mut(&handle.0) {
+                map.clear();
+            }
+            Ok(None)
+        });
+    }
+
+    // ---- Shim Pack #2: java/util/function/* (lambda fallbacks; loader intercepts lambda handles) ----
+    reg(loader, &state, &mut count, "java/util/function/Supplier", "get", "()Ljava/lang/Object;", |_, _, _| Ok(Some(JValue::Null)));
+    reg(loader, &state, &mut count, "java/util/function/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", |_, _, args| Ok(Some(args.get(1).copied().unwrap_or(JValue::Null))));
+    reg(loader, &state, &mut count, "java/util/function/Consumer", "accept", "(Ljava/lang/Object;)V", |_, _, _| Ok(None));
+    reg(loader, &state, &mut count, "java/util/function/Predicate", "test", "(Ljava/lang/Object;)Z", |_, _, _| Ok(Some(JValue::I32(0))));
+    reg(loader, &state, &mut count, "java/util/function/BiFunction", "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", |_, _, _| Ok(Some(JValue::Null)));
+    reg(loader, &state, &mut count, "java/util/function/Runnable", "run", "()V", |_, _, _| Ok(None));
+
+    // ---- Shim Pack #2: Direction ----
+    reg(loader, &state, &mut count, "net/minecraft/core/Direction", "values", "()[Lnet/minecraft/core/Direction;", |state, rt, _| {
+        let mut st = lock(state);
+        let mut elems = Vec::with_capacity(DIRECTIONS.len());
+        for entry in DIRECTIONS {
+            elems.push(alloc_direction(rt, &mut st, entry.0));
+        }
+        Ok(Some(alloc_object_array(rt, &elems)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/core/Direction", "getOpposite", "()Lnet/minecraft/core/Direction;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let (name, _, _, _, _) = direction_of(&st, handle).ok_or_else(|| "getOpposite on non-Direction".to_owned())?;
+        let opposite = DIRECTIONS.iter().find(|e| e.0 == name).map(|e| e.5).unwrap_or("south");
+        Ok(Some(alloc_direction(rt, &mut st, opposite)))
+    });
+    for (method, slot) in [("getStepX", 1_usize), ("getStepY", 2_usize), ("getStepZ", 3_usize)] {
+        reg(loader, &state, &mut count, "net/minecraft/core/Direction", method, "()I", move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let st = lock(state);
+            let dir = direction_of(&st, handle).ok_or_else(|| format!("{method} on non-Direction"))?;
+            let value = [dir.0.len() as i32, dir.1, dir.2, dir.3, dir.4][slot];
+            Ok(Some(JValue::I32(value)))
+        });
+    }
+    reg(loader, &state, &mut count, "net/minecraft/core/Direction", "get3DDataValue", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        let dir = direction_of(&st, handle).ok_or_else(|| "get3DDataValue on non-Direction".to_owned())?;
+        Ok(Some(JValue::I32(dir.4)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/core/Direction", "getName", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        let dir = direction_of(&st, handle).ok_or_else(|| "getName on non-Direction".to_owned())?;
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(dir.0))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/core/Direction", "name", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        let name = direction_of(&st, handle).map_or_else(|| "DOWN".to_owned(), |d| d.0.to_uppercase());
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(name))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/core/Direction", "ordinal", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        let dir = direction_of(&st, handle).ok_or_else(|| "ordinal on non-Direction".to_owned())?;
+        Ok(Some(JValue::I32(dir.4)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/core/Direction", "byName", "(Ljava/lang/String;)Lnet/minecraft/core/Direction;", |state, rt, args| {
+        let text = str_arg(rt, args, 0)?.to_lowercase();
+        let mut st = lock(state);
+        if DIRECTIONS.iter().any(|e| e.0 == text) {
+            Ok(Some(alloc_direction(rt, &mut st, &text)))
+        } else {
+            Ok(Some(JValue::Null))
+        }
+    });
+
+    // ---- Shim Pack #2: Component / MutableComponent ----
+    reg(loader, &state, &mut count, "net/minecraft/network/chat/Component", "literal", "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;", |state, rt, args| {
+        let text = str_arg(rt, args, 0)?;
+        let mut st = lock(state);
+        Ok(Some(alloc_component(rt, text, &mut st)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/network/chat/Component", "translatable", "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;", |state, rt, args| {
+        let text = str_arg(rt, args, 0)?;
+        let mut st = lock(state);
+        Ok(Some(alloc_component(rt, text, &mut st)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/network/chat/Component", "empty", "()Lnet/minecraft/network/chat/MutableComponent;", |state, rt, _| {
+        let mut st = lock(state);
+        Ok(Some(alloc_component(rt, String::new(), &mut st)))
+    });
+    for owner in ["net/minecraft/network/chat/Component", "net/minecraft/network/chat/MutableComponent"] {
+        reg(loader, &state, &mut count, owner, "getString", "()Ljava/lang/String;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let text = lock(state).components.get(&handle.0).cloned().unwrap_or_default();
+            Ok(Some(JValue::Ref(rt.heap.alloc_string(text))))
+        });
+        reg(loader, &state, &mut count, owner, "append", "(Ljava/lang/Object;)Lnet/minecraft/network/chat/MutableComponent;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let fragment = {
+                let st = lock(state);
+                stringify(rt, &st, args.get(1).copied().unwrap_or(JValue::Null))
+            };
+            let mut st = lock(state);
+            st.components.entry(handle.0).or_default().push_str(&fragment);
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+
+    // ---- Shim Pack #2: BlockEntity ----
+    reg(loader, &state, &mut count, "net/minecraft/world/level/block/entity/BlockEntity", "<init>", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).block_entity_positions.remove(&handle.0);
+        Ok(None)
+    });
+    reg(loader, &state, &mut count, "net/minecraft/world/level/block/entity/BlockEntity", "getBlockPos", "()Lnet/minecraft/core/BlockPos;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        if let Some(pos) = st.block_entity_positions.get(&handle.0).copied() {
+            return Ok(Some(pos));
+        }
+        let pos = JValue::Ref(alloc_block_pos(rt, &mut st, (0, 0, 0)));
+        st.block_entity_positions.insert(handle.0, pos);
+        Ok(Some(pos))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/world/level/block/entity/BlockEntity", "setChanged", "()V", |_, _, _| Ok(None));
+
+    // ---- Shim Pack #2: exceptions ----
+    for (owner, _class_id, class_name) in [
+        ("java/lang/IllegalArgumentException", SHIM_CLASS_ILLEGAL_ARGUMENT, "java/lang/IllegalArgumentException"),
+        ("java/lang/IllegalStateException", SHIM_CLASS_ILLEGAL_STATE, "java/lang/IllegalStateException"),
+        ("java/lang/RuntimeException", SHIM_CLASS_RUNTIME, "java/lang/RuntimeException"),
+        ("java/lang/NullPointerException", SHIM_CLASS_NULL_POINTER, "java/lang/NullPointerException"),
+    ] {
+        reg(loader, &state, &mut count, owner, "<init>", "()V", move |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            st.exceptions.insert(handle.0, (class_name.to_owned(), String::new()));
+            let msg = rt.heap.alloc_string(String::new());
+            mirror_field(rt, handle, 0, JValue::Ref(msg));
+            Ok(None)
+        });
+        reg(loader, &state, &mut count, owner, "<init>", "(Ljava/lang/String;)V", move |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let message = exception_message_arg(rt, args, 1);
+            let mut st = lock(state);
+            st.exceptions.insert(handle.0, (class_name.to_owned(), message.clone()));
+            let msg = rt.heap.alloc_string(message);
+            mirror_field(rt, handle, 0, JValue::Ref(msg));
+            Ok(None)
+        });
+        reg(loader, &state, &mut count, owner, "getMessage", "()Ljava/lang/String;", move |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let message = lock(state).exceptions.get(&handle.0).map_or_else(String::new, |e| e.1.clone());
+            Ok(Some(JValue::Ref(rt.heap.alloc_string(message))))
+        });
+    }
+
+    // ---- Shim Pack #2: external static fields ----
+    {
+        let dir_desc = "Lnet/minecraft/core/Direction;";
+        for (upper, lower) in [("DOWN", "down"), ("UP", "up"), ("NORTH", "north"), ("SOUTH", "south"), ("WEST", "west"), ("EAST", "east")] {
+            let captured = state.clone();
+            let lower_owned = lower.to_owned();
+            loader.register_static_field_factory(
+                "net/minecraft/core/Direction",
+                upper,
+                dir_desc,
+                Arc::new(move |rt| {
+                    let mut st = lock(&captured);
+                    alloc_direction(rt, &mut st, &lower_owned)
+                }),
+            );
+        }
+        let captured = state.clone();
+        loader.register_static_field_factory(
+            "net/minecraft/core/BlockPos",
+            "ZERO",
+            "Lnet/minecraft/core/BlockPos;",
+            Arc::new(move |rt| {
+                let mut st = lock(&captured);
+                JValue::Ref(alloc_block_pos(rt, &mut st, (0, 0, 0)))
+            }),
+        );
+        let captured = state.clone();
+        loader.register_static_field_factory(
+            "net/minecraft/world/item/ItemStack",
+            "EMPTY",
+            "Lnet/minecraft/world/item/ItemStack;",
+            Arc::new(move |rt| {
+                let mut st = lock(&captured);
+                let handle = rt.heap.alloc_instance(crate::heap::CLASS_ITEM_STACK, 2);
+                st.item_stacks.insert(handle.0, 0);
+                JValue::Ref(handle)
+            }),
+        );
+        for (name, truth) in [("TRUE", 1), ("FALSE", 0)] {
+            let captured = state.clone();
+            loader.register_static_field_factory(
+                "java/lang/Boolean",
+                name,
+                "Ljava/lang/Boolean;",
+                Arc::new(move |rt| {
+                    let mut st = lock(&captured);
+                    alloc_boxed(rt, &mut st, SHIM_CLASS_BOOLEAN, JValue::I32(truth))
+                }),
+            );
+        }
+        let captured = state.clone();
+        loader.register_static_field_factory(
+            "java/util/Collections",
+            "EMPTY_LIST",
+            "Ljava/util/List;",
+            Arc::new(move |rt| {
+                let mut st = lock(&captured);
+                let handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+                st.lists.insert(handle.0, Vec::new());
+                JValue::Ref(handle)
+            }),
+        );
+        loader.register_static_field("java/lang/Integer", "MAX_VALUE", "I", JValue::I32(i32::MAX));
+        loader.register_static_field("java/lang/Integer", "MIN_VALUE", "I", JValue::I32(i32::MIN));
+        loader.register_static_field("java/lang/Long", "MAX_VALUE", "J", JValue::I64(i64::MAX));
+        loader.register_static_field("java/lang/Long", "MIN_VALUE", "J", JValue::I64(i64::MIN));
+    }
 
     count
 }
