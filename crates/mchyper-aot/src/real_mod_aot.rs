@@ -336,8 +336,36 @@ fn has_loop_carried_hazard(func: &IrFunc) -> bool {
                 let Some(&header_idx) = layout.get(&target) else {
                     continue;
                 };
-                if header_idx > src_idx {
+                if header_idx > src_idx || !reachable[src_idx] {
                     continue;
+                }
+                // Any reachable back-edge loop containing a runtime trampoline
+                // (`InvokeMethod`, field/array access, allocation, string const)
+                // MUST fall back to the exact bytecode interpreter: live native
+                // trampolines record errors on `LiveFieldCtx` and return `0`
+                // without unwinding out of native code, which turns a failing
+                // or state-driven loop (`while ((x = next()) != null)`) into an
+                // unbounded native CPU spin.
+                for region_block in &func.blocks[header_idx..=src_idx] {
+                    for region_inst in &region_block.insts {
+                        if matches!(
+                            region_inst.op,
+                            IrOp::InvokeMethod { .. }
+                                | IrOp::CallHost { .. }
+                                | IrOp::GetField { .. }
+                                | IrOp::PutField { .. }
+                                | IrOp::GetStatic { .. }
+                                | IrOp::PutStatic { .. }
+                                | IrOp::ArrayGet { .. }
+                                | IrOp::ArraySet { .. }
+                                | IrOp::ArrayLen(_)
+                                | IrOp::NewObj { .. }
+                                | IrOp::NewArray { .. }
+                                | IrOp::ConstString { .. }
+                        ) {
+                            return true;
+                        }
+                    }
                 }
                 let in_region = |idx: usize| (header_idx..=src_idx).contains(&idx);
                 let mut used_in_region: std::collections::HashSet<mchyper_ir::IrValue> =
@@ -1010,9 +1038,12 @@ pub fn compile_and_verify_jar_aot(
     Ok(report)
 }
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 enum CachedMethod {
     Compiled {
-        compiled: Box<CompiledNativeFn>,
+        compiled: Arc<CompiledNativeFn>,
         /// True when the function reads/writes fields and therefore
         /// needs a live field context to run natively.
         needs_field_ctx: bool,
@@ -1061,7 +1092,7 @@ pub struct CraneliftClassloaderExecutor {
     cache: HashMap<(String, String, String), CachedMethod>,
     compiler: CraneliftCompiler,
     compiled_methods: u64,
-    native_hits: u64,
+    native_hits: Arc<AtomicU64>,
     fallback_misses: u64,
 }
 
@@ -1078,7 +1109,7 @@ impl CraneliftClassloaderExecutor {
             cache: HashMap::new(),
             compiler: CraneliftCompiler::new(),
             compiled_methods: 0,
-            native_hits: 0,
+            native_hits: Arc::new(AtomicU64::new(0)),
             fallback_misses: 0,
         }
     }
@@ -1134,7 +1165,7 @@ impl CraneliftClassloaderExecutor {
                 self.cache.insert(
                     key.clone(),
                     CachedMethod::Compiled {
-                        compiled: Box::new(compiled),
+                        compiled: Arc::new(compiled),
                         needs_field_ctx,
                     },
                 );
@@ -1212,7 +1243,7 @@ impl CraneliftClassloaderExecutor {
         };
         match outcome {
             Some(Ok(value)) => {
-                self.native_hits += 1;
+                self.native_hits.fetch_add(1, Ordering::Relaxed);
                 Some(Ok(postprocess_native_result(value, ret_ty)))
             }
             Some(Err(err)) => Some(Err(ClassLoadError::NativeBridgeError(err.to_string()))),
@@ -1225,6 +1256,72 @@ impl CraneliftClassloaderExecutor {
 }
 
 impl NativeMethodExecutor for CraneliftClassloaderExecutor {
+    fn supports_prepared(&self) -> bool {
+        true
+    }
+
+    fn prepare_method(
+        &mut self,
+        class_name: &str,
+        class_bytes: &[u8],
+        method_name: &str,
+        descriptor: &str,
+        has_field_ctx: bool,
+    ) -> Option<mchyper_jvmrt::classloader::PreparedNativeCall> {
+        let key = (
+            class_name.to_owned(),
+            method_name.to_owned(),
+            descriptor.to_owned(),
+        );
+        self.ensure_cached(&key, class_bytes, method_name, descriptor);
+        let compiled = match self.cache.get(&key) {
+            Some(CachedMethod::Compiled {
+                compiled,
+                needs_field_ctx,
+            }) => {
+                if *needs_field_ctx && !has_field_ctx {
+                    self.fallback_misses += 1;
+                    return None;
+                }
+                Arc::clone(compiled)
+            }
+            _ => {
+                self.fallback_misses += 1;
+                return None;
+            }
+        };
+        let hits = Arc::clone(&self.native_hits);
+        Some(Box::new(move |args: &[JValue], field_ctx: Option<*mut ()>| {
+            let mut runtime_ctx: Option<FieldRuntimeCtx> = field_ctx.map(|user| FieldRuntimeCtx {
+                user,
+                get_field: live_get_field,
+                put_field: live_put_field,
+                get_static: live_get_static,
+                put_static: live_put_static,
+                const_string: live_const_string,
+                new_obj: live_new_obj,
+                array_len: live_array_len,
+                array_get: live_array_get,
+                array_set: live_array_set,
+                new_array: live_new_array,
+                invoke_method: live_invoke_method,
+            });
+            let ctx_ptr: *mut () = runtime_ctx
+                .as_mut()
+                .map_or(std::ptr::null_mut(), |c| {
+                    std::ptr::from_mut(c).cast::<()>()
+                });
+            let ret_ty = compiled.ret;
+            match compiled.call_native_jvalues(ctx_ptr, args) {
+                Ok(value) => {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    Ok(postprocess_native_result(value, ret_ty))
+                }
+                Err(err) => Err(ClassLoadError::NativeBridgeError(err.to_string())),
+            }
+        }))
+    }
+
     fn try_execute_static(
         &mut self,
         class_name: &str,
@@ -1263,7 +1360,7 @@ impl NativeMethodExecutor for CraneliftClassloaderExecutor {
     fn stats(&self) -> (u64, u64, u64) {
         (
             self.compiled_methods,
-            self.native_hits,
+            self.native_hits.load(Ordering::Relaxed),
             self.fallback_misses,
         )
     }

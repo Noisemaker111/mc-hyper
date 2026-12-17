@@ -3823,8 +3823,12 @@ fn register_default_mod_shims_with_state(
         }
     });
 
-    // ---- java/util/ArrayList + java/util/List ----
-    for owner in ["java/util/ArrayList", "java/util/List"] {
+    // ---- java/util/ArrayList + java/util/List + ConcurrentLinkedQueue (VarHandle CAS native) ----
+    for owner in [
+        "java/util/ArrayList",
+        "java/util/List",
+        "java/util/concurrent/ConcurrentLinkedQueue",
+    ] {
         reg(loader, &state, &mut count, owner, "<init>", "()V", |state, _, args| {
             let handle = recv_handle(args)?;
             lock(state).lists.insert(handle.0, Vec::new());
@@ -3840,6 +3844,24 @@ fn register_default_mod_shims_with_state(
             let value = args.get(1).copied().unwrap_or(JValue::Null);
             lock(state).lists.entry(handle.0).or_default().push(value);
             Ok(Some(JValue::I32(1)))
+        });
+        reg(loader, &state, &mut count, owner, "addAll", "(Ljava/util/Collection;)Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let source = args.get(1).and_then(|v| v.as_ref());
+            let mut st = lock(state);
+            let additions = source
+                .map(|h| {
+                    st.lists
+                        .get(&h.0)
+                        .cloned()
+                        .or_else(|| st.sets.get(&h.0).cloned())
+                        .or_else(|| st.containers.get(&h.0).cloned())
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            let changed = !additions.is_empty();
+            st.lists.entry(handle.0).or_default().extend(additions);
+            Ok(Some(JValue::I32(i32::from(changed))))
         });
         reg(loader, &state, &mut count, owner, "get", "(I)Ljava/lang/Object;", |state, _, args| {
             let handle = recv_handle(args)?;
@@ -5452,6 +5474,7 @@ fn register_default_mod_shims_with_state(
         "java/util/List",
         "java/util/Collection",
         "java/util/ArrayList",
+        "java/util/concurrent/ConcurrentLinkedQueue",
         "java/lang/Iterable",
     ] {
         reg(loader, &state, &mut count, owner, "stream", "()Ljava/util/stream/Stream;", |state, rt, args| {
@@ -5482,6 +5505,7 @@ fn register_default_mod_shims_with_state(
         "java/util/List",
         "java/util/ArrayList",
         "java/util/LinkedList",
+        "java/util/concurrent/ConcurrentLinkedQueue",
         "java/util/Set",
         "java/util/HashSet",
         "java/util/LinkedHashSet",
@@ -5732,25 +5756,11 @@ fn register_default_mod_shims_with_state(
         let handle = recv_handle(args)?;
         let comparator = args.get(1).copied().unwrap_or(JValue::Null);
         let mut items = lock(state).streams.get(&handle.0).cloned().unwrap_or_default();
-        for i in 1..items.len() {
-            let mut j = i;
-            while j > 0 {
-                let cmp = invoke_object_method(
-                    loader,
-                    rt,
-                    comparator,
-                    "compare",
-                    "(Ljava/lang/Object;Ljava/lang/Object;)I",
-                    &[items[j - 1], items[j]],
-                )?
-                .unwrap_or(JValue::I32(0));
-                if truthy(cmp) && matches!(cmp, JValue::I32(v) if v > 0) {
-                    items.swap(j - 1, j);
-                    j -= 1;
-                } else {
-                    break;
-                }
+        if let Err(err) = sort_values_by_comparator(loader, state, rt, &mut items, comparator) {
+            if std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some() {
+                eprintln!("Stream.sorted failed: cmp={comparator:?} items={items:?} err={err}");
             }
+            return Err(err);
         }
         let mut st = lock(state);
         Ok(Some(alloc_stream(rt, &mut st, items)))
@@ -7581,6 +7591,59 @@ fn register_default_mod_shims_with_state(
             Ok(None)
         });
     }
+    reg(loader, &state, &mut count, "java/util/concurrent/ConcurrentLinkedQueue", "offer", "(Ljava/lang/Object;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = args.get(1).copied().unwrap_or(JValue::Null);
+        lock(state).lists.entry(handle.0).or_default().push(value);
+        Ok(Some(JValue::I32(1)))
+    });
+    reg(loader, &state, &mut count, "java/util/concurrent/ConcurrentLinkedQueue", "poll", "()Ljava/lang/Object;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let list = st.lists.entry(handle.0).or_default();
+        Ok(Some(if list.is_empty() { JValue::Null } else { list.remove(0) }))
+    });
+    reg(loader, &state, &mut count, "java/util/concurrent/ConcurrentLinkedQueue", "peek", "()Ljava/lang/Object;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        Ok(Some(st.lists.get(&handle.0).and_then(|l| l.first().copied()).unwrap_or(JValue::Null)))
+    });
+    reg(loader, &state, &mut count, "java/lang/Float", "floatToRawIntBits", "(F)I", |_, _, args| {
+        Ok(Some(JValue::I32((f32_arg(args, 0)?).to_bits() as i32)))
+    });
+    reg(loader, &state, &mut count, "java/lang/Double", "doubleToRawLongBits", "(D)J", |_, _, args| {
+        Ok(Some(JValue::I64((f64_arg(args, 0)?).to_bits() as i64)))
+    });
+    reg(loader, &state, &mut count, "java/lang/Runtime", "availableProcessors", "()I", |_, _, _| {
+        let cpus = std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(4);
+        Ok(Some(JValue::I32(i32::try_from(cpus).unwrap_or(4))))
+    });
+    reg(loader, &state, &mut count, "java/util/concurrent/atomic/AtomicLong", "VMSupportsCS8", "()Z", |_, _, _| {
+        Ok(Some(JValue::I32(1)))
+    });
+    for method in ["getIntVolatile", "getIntAcquire", "getInt"] {
+        reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", method, "(Ljava/lang/Object;J)I", |_, rt, args| {
+            let Some(obj) = args.get(1).and_then(|v| v.as_ref()) else {
+                return Ok(Some(JValue::I32(0)));
+            };
+            let slot = i64_arg(args, 2)?.max(0) as usize;
+            let val = rt.heap.get_field(obj, slot).ok().and_then(|v| v.as_i32()).unwrap_or(0);
+            Ok(Some(JValue::I32(val)))
+        });
+    }
+    for method in ["putIntVolatile", "putIntRelease", "putInt"] {
+        reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", method, "(Ljava/lang/Object;JI)V", |_, rt, args| {
+            if let Some(obj) = args.get(1).and_then(|v| v.as_ref()) {
+                let slot = i64_arg(args, 2)?.max(0) as usize;
+                let val = i32_arg(args, 3)?;
+                let _ = rt.heap.set_field(obj, slot, JValue::I32(val));
+            }
+            Ok(None)
+        });
+    }
+    reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "arrayBaseOffset0", "(Ljava/lang/Class;)I", |_, _, _| {
+        Ok(Some(JValue::I32(0)))
+    });
     reg_ctx(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "allocateUninitializedArray", "(Ljava/lang/Class;I)Ljava/lang/Object;", |loader, _, rt, args| {
         let cls = args.get(1).and_then(|v| v.as_ref());
         let len = i32_arg(args, 2)?.max(0) as usize;
@@ -8607,31 +8670,36 @@ fn register_wave2_shims(
     }
 
     // ---- Core JDK intrinsics ----
-    reg(
-        loader,
-        state,
-        count,
+    for owner in [
         "java/util/ArrayList",
-        "<init>",
-        "(Ljava/util/Collection;)V",
-        |state, _rt, args| {
-            let handle = recv_handle(args)?;
-            let source = args.get(1).and_then(|value| value.as_ref());
-            let items = source
-                .map(|source| {
-                    let st = lock(state);
-                    st.lists
-                        .get(&source.0)
-                        .cloned()
-                        .or_else(|| st.sets.get(&source.0).cloned())
-                        .or_else(|| st.containers.get(&source.0).cloned())
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default();
-            lock(state).lists.insert(handle.0, items);
-            Ok(None)
-        },
-    );
+        "java/util/concurrent/ConcurrentLinkedQueue",
+    ] {
+        reg(
+            loader,
+            state,
+            count,
+            owner,
+            "<init>",
+            "(Ljava/util/Collection;)V",
+            |state, _rt, args| {
+                let handle = recv_handle(args)?;
+                let source = args.get(1).and_then(|value| value.as_ref());
+                let items = source
+                    .map(|source| {
+                        let st = lock(state);
+                        st.lists
+                            .get(&source.0)
+                            .cloned()
+                            .or_else(|| st.sets.get(&source.0).cloned())
+                            .or_else(|| st.containers.get(&source.0).cloned())
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                lock(state).lists.insert(handle.0, items);
+                Ok(None)
+            },
+        );
+    }
 
     reg(
         loader,
@@ -9682,7 +9750,13 @@ fn register_pack4_shims(
         Ok(Some(JValue::I32(result)))
     });
 
-    for owner in ["java/util/List", "java/util/ArrayList", "java/util/Collection", "java/lang/Iterable"] {
+    for owner in [
+        "java/util/List",
+        "java/util/ArrayList",
+        "java/util/concurrent/ConcurrentLinkedQueue",
+        "java/util/Collection",
+        "java/lang/Iterable",
+    ] {
         reg_ctx(loader, state, count, owner, "forEach", "(Ljava/util/function/Consumer;)V", |loader, state, rt, args| {
             let handle = recv_handle(args)?;
             let consumer = args.get(1).copied().unwrap_or(JValue::Null);

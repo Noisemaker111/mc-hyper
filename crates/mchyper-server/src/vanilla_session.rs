@@ -145,7 +145,7 @@ use crate::world_store::WorldStore;
 
 pub use crate::pack_data_sync::{
     BlockStateProtocolTable, ItemProtocolTable, MAX_SYNC_RECIPES, MAX_SYNC_REGISTRY_ENTRIES,
-    build_frozen_registry_payloads,
+    build_frozen_registry_payloads, build_frozen_registry_payloads_with_layouts,
     build_modded_registry_sync, build_real_1_21_1_recipes, build_real_1_21_1_recipes_with_items,
     build_real_1_21_1_registries, build_real_1_21_1_tags, build_update_recipes,
     discover_dynamic_item_server_configs, registry_entry_counts, vanilla_block_protocol_id,
@@ -2436,7 +2436,7 @@ fn refresh_item_protocol_table(settings: &SessionSettings, conn: &mut ConnState)
         &settings.captured_mod_registries,
         &namespaces,
     );
-    conn.block_state_table = BlockStateProtocolTable::for_captured(
+    conn.block_state_table = BlockStateProtocolTable::for_materialized(
         &settings.captured_mod_registries,
         &namespaces,
         &settings.captured_block_states,
@@ -2709,9 +2709,10 @@ fn send_neoforge_negotiation(
         Vec::new()
     };
     let negotiated_namespaces = negotiated_namespaces(conn);
-    let frozen_registries = build_frozen_registry_payloads(
+    let frozen_registries = build_frozen_registry_payloads_with_layouts(
         &settings.captured_mod_registries,
         &negotiated_namespaces,
+        &settings.captured_block_states,
     );
     refresh_item_protocol_table(settings, conn);
     for packet in

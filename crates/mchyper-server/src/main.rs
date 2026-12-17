@@ -721,6 +721,7 @@ fn finish_dropin_session(
     if let Some(ms) = live_tick_interval_ms {
         println!("live_tick: interval_ms={ms}");
     }
+    let _ = std::io::Write::flush(&mut std::io::stdout());
     if let Some(summary) = session.auto_map_summary() {
         let jsonl = session
             .auto_map_jsonl_path()

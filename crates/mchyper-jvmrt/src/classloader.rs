@@ -1121,8 +1121,15 @@ struct LayoutEntry {
 /// Lazy resolver for an external static field (e.g. `Direction.NORTH`).
 pub type StaticFieldShimFn = Arc<dyn Fn(&mut McRuntime) -> JValue + Send + Sync>;
 
+/// Owned, re-entrancy-safe native callable returned by
+/// [`NativeMethodExecutor::prepare_method`] so `&mut NativeMethodExecutor`
+/// is released BEFORE native machine code executes.
+pub type PreparedNativeCall = Box<
+    dyn FnOnce(&[JValue], Option<*mut ()>) -> Result<Option<JValue>, ClassLoadError>,
+>;
+
 /// Native-first executor attached to [`ModClassLoader`]. Called at the
-/// top of static method frames; returning `Some` bypasses the bytecode
+/// top of method frames; returning `Some` bypasses the bytecode
 /// interpreter entirely (returning `None` falls back to bytecode).
 pub trait NativeMethodExecutor: Send {
     /// Attempts to execute a static method natively from raw class
@@ -1156,6 +1163,28 @@ pub trait NativeMethodExecutor: Send {
         field_ctx: Option<*mut ()>,
     ) -> Option<Result<Option<JValue>, ClassLoadError>> {
         self.try_execute_static(class_name, class_bytes, method_name, descriptor, args)
+    }
+
+    /// Whether this executor supports [`Self::prepare_method`] (preferred,
+    /// releasing `&mut self` before native code runs so re-entrant
+    /// `invoke_method` trampolines never alias `&mut NativeMethodExecutor`).
+    fn supports_prepared(&self) -> bool {
+        false
+    }
+
+    /// Compiles/looks up a method and returns an owned callable that can
+    /// execute after `&mut self` is dropped. Returns `None` to fall back
+    /// cleanly to the bytecode interpreter.
+    #[allow(unused_variables)]
+    fn prepare_method(
+        &mut self,
+        class_name: &str,
+        class_bytes: &[u8],
+        method_name: &str,
+        descriptor: &str,
+        has_field_ctx: bool,
+    ) -> Option<PreparedNativeCall> {
+        None
     }
 
     /// Returns `(compiled_methods, native_hits, fallback_misses)`.
@@ -1426,6 +1455,10 @@ pub extern "C" fn live_invoke_method(
 #[derive(Default)]
 pub struct ModClassLoader {
     classes: BTreeMap<String, LoadedClass>,
+    /// Direct loaded subclasses per superclass name (`super -> [sub...]`)
+    /// so defining a class refreshes only itself and its loaded
+    /// descendants in O(descendants) instead of rebuilding all N classes.
+    subclasses: std::collections::HashMap<String, Vec<String>>,
     statics: BTreeMap<(String, String), JValue>,
     shims: BTreeMap<(String, String, String), NativeShimFn>,
     context_shims: BTreeMap<(String, String, String), ContextShimFn>,
@@ -1450,6 +1483,7 @@ pub struct ModClassLoader {
     native_executor: Option<Box<dyn NativeMethodExecutor>>,
     native_invoke_depth: u32,
     exec_depth: u32,
+    total_exec_steps: u64,
 }
 
 impl ModClassLoader {
@@ -1508,10 +1542,17 @@ impl ModClassLoader {
                     .or_insert_with(|| default_value(&field.descriptor));
             }
         }
+        let super_name = parsed.super_name.clone();
         self.initialized.remove(&name);
         self.platform_loaded.remove(&name);
         self.classes.insert(name.clone(), parsed);
-        self.refresh_all();
+        if let Some(sup) = super_name {
+            let subs = self.subclasses.entry(sup).or_default();
+            if !subs.iter().any(|s| s == &name) {
+                subs.push(name.clone());
+            }
+        }
+        self.refresh_subtree(&name);
         Ok(name)
     }
 
@@ -2128,6 +2169,11 @@ impl ModClassLoader {
             return 0;
         };
         let _ = self.ensure_class_loaded(&owner);
+        if self.platform_loaded.contains(&owner)
+            && let Some(value) = self.resolve_static_field_shim(&owner, &name, &descriptor, rt)
+        {
+            return encode_jvalue_bits(value);
+        }
         if self.classes.contains_key(&owner) && !self.initialized.contains(&owner) {
             let _ = self.ensure_initialized(&owner, rt);
         }
@@ -2154,15 +2200,15 @@ impl ModClassLoader {
         };
         let _ = rt;
         let value = decode_bits_jvalue(&descriptor, val_bits);
-        if self.static_owner(&owner, &name, &descriptor).is_none()
+        if (self.static_owner(&owner, &name, &descriptor).is_none()
+            || self.platform_loaded.contains(&owner))
             && self
                 .static_field_shims
                 .keys()
                 .any(|(o, n, _)| o == &owner && n == &name)
         {
             self.resolved_static_fields
-                .insert((owner, name, descriptor), value);
-            return;
+                .insert((owner.clone(), name.clone(), descriptor), value);
         }
         self.set_static(&owner, &name, value);
     }
@@ -2356,9 +2402,16 @@ impl ModClassLoader {
         rt: &mut McRuntime,
     ) -> Result<i64, ClassLoadError> {
         const MAX_NATIVE_INVOKE_DEPTH: u32 = 64;
-        if self.native_invoke_depth >= MAX_NATIVE_INVOKE_DEPTH {
+        const MAX_TOTAL_EXEC_STEPS: u64 = 5_000_000;
+        self.total_exec_steps = self.total_exec_steps.saturating_add(1);
+        if self.native_invoke_depth >= MAX_NATIVE_INVOKE_DEPTH
+            || self.total_exec_steps >= MAX_TOTAL_EXEC_STEPS
+        {
             if std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some() {
-                eprintln!("native_invoke_depth limit in {defining_class} cp={method_cp}");
+                eprintln!(
+                    "native_invoke_depth/budget limit in {defining_class} cp={method_cp} depth={} total_steps={}",
+                    self.native_invoke_depth, self.total_exec_steps
+                );
             }
             return Err(ClassLoadError::StepLimitExceeded);
         }
@@ -2825,8 +2878,10 @@ impl ModClassLoader {
             if candidate == "java/util/Iterator" && class_id != Some(SHIM_CLASS_ITERATOR) {
                 continue;
             }
-            if matches!(candidate, "java/util/Map" | "java/util/Set")
-                && class_id.is_some_and(|id| id.0 >= FIRST_CUSTOM_CLASS_ID)
+            if matches!(
+                candidate,
+                "java/util/Map" | "java/util/Set" | "java/util/Collection" | "java/util/List"
+            ) && class_id.is_some_and(|id| id.0 >= FIRST_CUSTOM_CLASS_ID)
                 && !self.has_shim_init(concrete)
             {
                 continue;
@@ -2915,10 +2970,20 @@ impl ModClassLoader {
         entries
     }
 
-    fn refresh_all(&mut self) {
-        let names: Vec<String> = self.classes.keys().cloned().collect();
-        for name in names {
+    fn refresh_subtree(&mut self, root: &str) {
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        visited.insert(root.to_owned());
+        queue.push_back(root.to_owned());
+        while let Some(name) = queue.pop_front() {
             self.refresh_class(&name);
+            if let Some(subs) = self.subclasses.get(&name).cloned() {
+                for sub in subs {
+                    if visited.insert(sub.clone()) {
+                        queue.push_back(sub);
+                    }
+                }
+            }
         }
     }
 
@@ -3870,7 +3935,12 @@ impl ModClassLoader {
         rt: &mut McRuntime,
     ) -> Result<Option<JValue>, ClassLoadError> {
         const MAX_EXEC_DEPTH: u32 = 96;
-        if self.exec_depth >= MAX_EXEC_DEPTH {
+        const MAX_TOTAL_EXEC_STEPS: u64 = 5_000_000;
+        if self.exec_depth == 0 {
+            self.total_exec_steps = 0;
+        }
+        self.total_exec_steps = self.total_exec_steps.saturating_add(1);
+        if self.exec_depth >= MAX_EXEC_DEPTH || self.total_exec_steps >= MAX_TOTAL_EXEC_STEPS {
             return Err(ClassLoadError::StepLimitExceeded);
         }
         self.exec_depth += 1;
@@ -3918,52 +3988,81 @@ impl ModClassLoader {
                 method.name, method.descriptor
             )));
         }
-        // Native-first for BOTH static and instance methods: take the
-        // executor out so a live field ctx (raw loader/runtime
-        // pointers) can be handed to native code while it runs, then
-        // restore it before interpreting or returning.
+        // Native-first for BOTH static and instance methods.
+        // Preferred zero-aliasing path: `prepare_method` clones an
+        // `Arc<CompiledNativeFn>` and drops `&mut self.native_executor`
+        // BEFORE native machine code executes, so re-entrant
+        // `invoke_method` trampolines never alias `&mut NativeMethodExecutor`
+        // under LLVM LTO (`noalias`).
         let raw_bytes = self
             .classes
             .get(defining_class)
             .and_then(|class| class.raw_bytes.clone());
-        let mut executor_opt = self.native_executor.take();
-        if let (Some(raw_bytes), Some(_)) = (&raw_bytes, &executor_opt) {
-            let raw_bytes: Arc<[u8]> = raw_bytes.clone();
-            let loader_ptr: *mut ModClassLoader = self;
-            let runtime_ptr: *mut McRuntime = rt;
-            let mut field_ctx = LiveFieldCtx::with_executor_slot(
-                loader_ptr,
-                runtime_ptr,
-                defining_class,
-                std::ptr::from_mut(&mut executor_opt),
-            );
-            let result = executor_opt
-                .as_deref_mut()
-                .expect("checked above")
-                .try_execute_method(
-                    defining_class,
-                    &raw_bytes,
-                    &method.name,
-                    &method.descriptor,
-                    args_in,
-                    Some(std::ptr::from_mut(&mut field_ctx).cast::<()>()),
-                );
-            let recorded_error = field_ctx.error().cloned();
-            drop(field_ctx);
-            if executor_opt.is_some() {
-                self.native_executor = executor_opt;
+        if let Some(raw_bytes) = raw_bytes {
+            let uses_prepared = self
+                .native_executor
+                .as_ref()
+                .is_some_and(|exec| exec.supports_prepared());
+            if uses_prepared {
+                let prepared = self.native_executor.as_deref_mut().and_then(|exec| {
+                    exec.prepare_method(
+                        defining_class,
+                        &raw_bytes,
+                        &method.name,
+                        &method.descriptor,
+                        true,
+                    )
+                });
+                if let Some(call) = prepared {
+                    let loader_ptr: *mut ModClassLoader = self;
+                    let runtime_ptr: *mut McRuntime = rt;
+                    let mut field_ctx = LiveFieldCtx::new(loader_ptr, runtime_ptr, defining_class);
+                    let result = call(
+                        args_in,
+                        Some(std::ptr::from_mut(&mut field_ctx).cast::<()>()),
+                    );
+                    let recorded_error = field_ctx.error().cloned();
+                    drop(field_ctx);
+                    if let Some(err) = recorded_error {
+                        return Err(err);
+                    }
+                    return result;
+                }
+            } else {
+                let mut executor_opt = self.native_executor.take();
+                if executor_opt.is_some() {
+                    let loader_ptr: *mut ModClassLoader = self;
+                    let runtime_ptr: *mut McRuntime = rt;
+                    let mut field_ctx = LiveFieldCtx::with_executor_slot(
+                        loader_ptr,
+                        runtime_ptr,
+                        defining_class,
+                        std::ptr::from_mut(&mut executor_opt),
+                    );
+                    let result = executor_opt
+                        .as_deref_mut()
+                        .expect("checked above")
+                        .try_execute_method(
+                            defining_class,
+                            &raw_bytes,
+                            &method.name,
+                            &method.descriptor,
+                            args_in,
+                            Some(std::ptr::from_mut(&mut field_ctx).cast::<()>()),
+                        );
+                    let recorded_error = field_ctx.error().cloned();
+                    drop(field_ctx);
+                    if executor_opt.is_some() {
+                        self.native_executor = executor_opt;
+                    }
+                    if let Some(err) = recorded_error {
+                        return Err(err);
+                    }
+                    if let Some(result) = result {
+                        return result;
+                    }
+                }
             }
-            // A trampoline failure (NPE / bounds / unshimmed call) is
-            // recorded on the live context: fail closed with that
-            // error instead of trusting the native result bits.
-            if let Some(err) = recorded_error {
-                return Err(err);
-            }
-            if let Some(result) = result {
-                return result;
-            }
-        } else if executor_opt.is_some() {
-            self.native_executor = executor_opt;
         }
         let (cp, bootstrap_methods): (Vec<CpEntry>, Vec<BootstrapMethod>) = self
             .classes
@@ -3984,7 +4083,9 @@ impl ModClassLoader {
         let mut pc = 0_usize;
         let mut steps: u64 = 0;
         loop {
-            if steps >= STEP_LIMIT {
+            const MAX_TOTAL_EXEC_STEPS: u64 = 5_000_000;
+            self.total_exec_steps = self.total_exec_steps.saturating_add(1);
+            if steps >= STEP_LIMIT || self.total_exec_steps >= MAX_TOTAL_EXEC_STEPS {
                 if std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some() {
                     let fields_dbg = locals
                         .first()
@@ -3992,7 +4093,7 @@ impl ModClassLoader {
                         .and_then(|h| rt.heap.object(h).ok())
                         .map(|o| format!("{o:?}"))
                         .unwrap_or_default();
-                    eprintln!("STEP_LIMIT in {defining_class}.{frame_name}{frame_desc} pc={pc} locals={locals:?} this={fields_dbg}");
+                    eprintln!("STEP_LIMIT in {defining_class}.{frame_name}{frame_desc} pc={pc} steps={steps} total_steps={} locals={locals:?} this={fields_dbg}", self.total_exec_steps);
                 }
                 return Err(ClassLoadError::StepLimitExceeded);
             }
@@ -4389,9 +4490,10 @@ impl ModClassLoader {
                         {
                             let value = pop(&mut stack)?;
                             self.resolved_static_fields.insert(
-                                (ref_class, field_name, descriptor),
+                                (ref_class, field_name.clone(), descriptor),
                                 value,
                             );
+                            self.statics.insert((owner, field_name), value);
                             continue;
                         }
                     }

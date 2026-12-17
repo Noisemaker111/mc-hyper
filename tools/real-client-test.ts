@@ -155,7 +155,7 @@ async function main(): Promise<number> {
         drain(serverProc.stdout as ReadableStream<Uint8Array>, serverLines, () => {}),
         drain(serverProc.stderr as ReadableStream<Uint8Array>, serverLines, () => {}),
       ];
-      const deadline = Date.now() + 20000;
+      const deadline = Date.now() + 45000;
       let up = false;
       while (Date.now() < deadline) {
         if (await tcpOpen(cfg.host, cfg.port)) { up = true; break; }

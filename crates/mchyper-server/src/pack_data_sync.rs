@@ -335,6 +335,28 @@ impl BlockStateProtocolTable {
         }
     }
 
+    /// Builds the exact baked table for a live NeoForge connection using ONLY
+    /// blocks whose `StateDefinition` layout was verified by materialization
+    /// (falling back to all captured blocks only when `layouts` is empty, e.g.
+    /// synthetic tests without block suppliers). Matching `build_frozen_registry_payloads_with_layouts`,
+    /// this guarantees NeoForge's `BlockCallbacks.onBake()` and MC Hyper agree
+    /// 100% bit-for-bit on every synced `BLOCKSTATE_TO_ID_MAP` ID.
+    #[must_use]
+    pub fn for_materialized(
+        captured_by_registry: &BTreeMap<String, Vec<String>>,
+        negotiated_namespaces: &BTreeSet<String>,
+        layouts: &BTreeMap<String, ModdedBlockStateLayout>,
+    ) -> Self {
+        if layouts.is_empty() {
+            return Self::for_captured(captured_by_registry, negotiated_namespaces, layouts);
+        }
+        let mut filtered = captured_by_registry.clone();
+        if let Some(blocks) = filtered.get_mut("minecraft:block") {
+            blocks.retain(|name| layouts.contains_key(name));
+        }
+        Self::for_captured(&filtered, negotiated_namespaces, layouts)
+    }
+
     /// Default `BlockState` wire id for a modded block (returns `None`
     /// for vanilla or unknown blocks).
     #[must_use]
@@ -408,6 +430,21 @@ pub fn build_frozen_registry_payloads(
     captured_by_registry: &BTreeMap<String, Vec<String>>,
     negotiated_namespaces: &BTreeSet<String>,
 ) -> Vec<FrozenRegistryPayload> {
+    build_frozen_registry_payloads_with_layouts(
+        captured_by_registry,
+        negotiated_namespaces,
+        &BTreeMap::new(),
+    )
+}
+
+/// Same as [`build_frozen_registry_payloads`], but when `layouts` is non-empty
+/// only emits `minecraft:block` entries whose `StateDefinition` layout was
+/// materialized so client `BLOCKSTATE_TO_ID_MAP` baking matches 1:1.
+pub fn build_frozen_registry_payloads_with_layouts(
+    captured_by_registry: &BTreeMap<String, Vec<String>>,
+    negotiated_namespaces: &BTreeSet<String>,
+    layouts: &BTreeMap<String, ModdedBlockStateLayout>,
+) -> Vec<FrozenRegistryPayload> {
     let mut payloads = Vec::new();
     let item_table = ItemProtocolTable::for_captured(captured_by_registry, negotiated_namespaces);
     if item_table.has_modded_items() {
@@ -419,12 +456,15 @@ pub fn build_frozen_registry_payloads(
     }
     let vanilla_block_names: BTreeSet<&str> =
         layouts_1_21_1::BLOCK_REGISTRY.iter().map(|(_, name)| *name).collect();
-    let modded_blocks = negotiated_modded_entries(
+    let mut modded_blocks = negotiated_modded_entries(
         captured_by_registry,
         "minecraft:block",
         negotiated_namespaces,
         &vanilla_block_names,
     );
+    if !layouts.is_empty() {
+        modded_blocks.retain(|name| layouts.contains_key(name));
+    }
     if !modded_blocks.is_empty() {
         let mut ids: Vec<(i32, String)> = layouts_1_21_1::BLOCK_REGISTRY
             .iter()
