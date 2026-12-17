@@ -96,13 +96,15 @@ fn read_count(r: &mut WireReader<'_>) -> Result<usize, ProtoError> {
     Ok(count.cast_unsigned() as usize)
 }
 
-/// Whether `value` is a non-empty namespaced identifier `ns:path` with
-/// a single colon and ASCII identifier characters on both sides.
+/// Whether `value` is a valid Minecraft 1.21.1 `ResourceLocation` `ns:path`
+/// with a non-empty namespace, a single colon, and valid ASCII identifier
+/// characters. An empty path (`"ns:"`) is valid in Minecraft 1.21.1 because
+/// `ResourceLocation.isValidPath("")` returns `true`.
 fn is_namespaced(value: &str) -> bool {
     let Some((namespace, path)) = value.split_once(':') else {
         return false;
     };
-    if namespace.is_empty() || path.is_empty() || path.contains(':') {
+    if namespace.is_empty() || path.contains(':') {
         return false;
     }
     let namespace_ok = namespace

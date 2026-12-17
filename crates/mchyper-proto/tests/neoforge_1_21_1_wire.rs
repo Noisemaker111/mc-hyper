@@ -813,7 +813,6 @@ fn invalid_identifiers_without_colon_are_rejected() {
         "register",
         "",
         ":path",
-        "ns:",
         "ns:path:extra",
         "my mod:path",
     ] {
@@ -1068,7 +1067,7 @@ fn frozen_registry_roundtrips_and_rejects_invalid_input() {
     // Invalid registry name, id name, and alias endpoints. Encode
     // fails closed, and a hand-built body carrying the same invalid
     // identifier is rejected by decode with InvalidData.
-    for bad_registry in ["item", "", "ns:", ":item", "ns:a:b"] {
+    for bad_registry in ["item", "", ":item", "ns:a:b", "my mod:item"] {
         let bad = FrozenRegistryPayload {
             registry_name: bad_registry.to_owned(),
             ..FrozenRegistryPayload::default()
@@ -1534,5 +1533,38 @@ fn large_two_hundred_component_query_roundtrips_over_5kb() {
     assert_eq!(
         ModdedNetworkQueryPayload::decode(&frame.data).expect("decode wrapped query"),
         query
+    );
+}
+
+#[test]
+fn empty_path_resource_location_roundtrips_in_query_and_setup() {
+    let query = ModdedNetworkQueryPayload::from_configuration_and_play(
+        vec![component(
+            "neoforge:config_file",
+            "1",
+            Some(PacketFlow::Clientbound),
+            false,
+        )],
+        vec![
+            component("modns:", "1", None, false),
+            component("modns:sync", "1", Some(PacketFlow::Serverbound), true),
+        ],
+    );
+    let encoded = query.encode();
+    let decoded = ModdedNetworkQueryPayload::decode(&encoded).expect("empty path query decode");
+    assert_eq!(decoded, query);
+    assert_eq!(
+        ModdedNetworkQueryPayload::decode_with_diagnostic(&encoded)
+            .expect("empty path query diagnostic decode"),
+        query
+    );
+
+    let setup = ModdedNetworkPayload::from_query(&decoded);
+    let setup_bytes = setup.encode();
+    let setup_decoded = ModdedNetworkPayload::decode(&setup_bytes).expect("empty path setup decode");
+    assert_eq!(setup_decoded, setup);
+    assert_eq!(
+        setup_decoded.channel_ids(ConnectionProtocol::Play),
+        vec!["modns:".to_owned(), "modns:sync".to_owned()]
     );
 }
