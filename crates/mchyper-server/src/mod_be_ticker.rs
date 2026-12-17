@@ -227,6 +227,7 @@ impl ModBeTicker {
         let class_names: Vec<String> = self.loaded_class_names.iter().cloned().collect();
         let mut clinits_attempted = 0_usize;
         let mut clinits_succeeded = 0_usize;
+        let trace = std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some();
         for class_name in class_names {
             clinits_attempted = clinits_attempted.saturating_add(1);
             let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -234,6 +235,8 @@ impl ModBeTicker {
             }));
             if matches!(outcome, Ok(Ok(()))) {
                 clinits_succeeded = clinits_succeeded.saturating_add(1);
+            } else if trace {
+                eprintln!("clinit failed {class_name}: {outcome:?}");
             }
         }
         self.materialize_registered_block_states();

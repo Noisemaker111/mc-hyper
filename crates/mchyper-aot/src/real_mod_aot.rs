@@ -222,6 +222,10 @@ fn ir_operands(op: &IrOp) -> Vec<mchyper_ir::IrValue> {
 /// header — and reject the method so live execution falls back to
 /// the bytecode interpreter, which handles loops exactly.
 fn has_loop_carried_hazard(func: &IrFunc) -> bool {
+    let n = func.blocks.len();
+    if n == 0 {
+        return false;
+    }
     let layout: HashMap<u32, usize> = func
         .blocks
         .iter()
@@ -234,6 +238,88 @@ fn has_loop_carried_hazard(func: &IrFunc) -> bool {
         for inst in &block.insts {
             if let Some(result) = inst.result {
                 def_block.entry(result).or_insert(idx);
+            }
+        }
+    }
+    // Build CFG edges and reachability from entry block 0.
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (src_idx, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            let targets: Vec<u32> = match &inst.op {
+                IrOp::Jump(target) => vec![*target],
+                IrOp::BranchIf { then_block, else_block, .. } => vec![*then_block, *else_block],
+                _ => Vec::new(),
+            };
+            for target in targets {
+                if let Some(&dst_idx) = layout.get(&target) {
+                    if !succs[src_idx].contains(&dst_idx) {
+                        succs[src_idx].push(dst_idx);
+                    }
+                    if !preds[dst_idx].contains(&src_idx) {
+                        preds[dst_idx].push(src_idx);
+                    }
+                }
+            }
+        }
+    }
+    let mut reachable = vec![false; n];
+    let mut worklist = vec![0usize];
+    reachable[0] = true;
+    while let Some(curr) = worklist.pop() {
+        for &next in &succs[curr] {
+            if !reachable[next] {
+                reachable[next] = true;
+                worklist.push(next);
+            }
+        }
+    }
+    // Iterative SSA dominator sets over reachable blocks: any use of an
+    // SSA value whose defining block does NOT strictly/weakly dominate the
+    // using block (forward diamonds like `if (c) { x = ...; } use(x)` or
+    // loop-carried locals without block-parameter phis) MUST fall back to
+    // the exact bytecode interpreter instead of compiling unsound IR.
+    let all_reachable: std::collections::BTreeSet<usize> = (0..n).filter(|&i| reachable[i]).collect();
+    let mut dom: Vec<std::collections::BTreeSet<usize>> = vec![std::collections::BTreeSet::new(); n];
+    dom[0].insert(0);
+    for idx in 1..n {
+        if reachable[idx] {
+            dom[idx] = all_reachable.clone();
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for idx in 1..n {
+            if !reachable[idx] {
+                continue;
+            }
+            let mut rpreds = preds[idx].iter().copied().filter(|&p| reachable[p]);
+            let Some(first) = rpreds.next() else {
+                continue;
+            };
+            let mut intersected = dom[first].clone();
+            for p in rpreds {
+                intersected.retain(|b| dom[p].contains(b));
+            }
+            intersected.insert(idx);
+            if intersected != dom[idx] {
+                dom[idx] = intersected;
+                changed = true;
+            }
+        }
+    }
+    for (idx, block) in func.blocks.iter().enumerate() {
+        if !reachable[idx] {
+            continue;
+        }
+        for inst in &block.insts {
+            for operand in ir_operands(&inst.op) {
+                if let Some(&def_idx) = def_block.get(&operand)
+                    && !dom[idx].contains(&def_idx)
+                {
+                    return true;
+                }
             }
         }
     }

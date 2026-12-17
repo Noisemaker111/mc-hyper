@@ -2010,13 +2010,25 @@ fn real_pipe_mod_materializes_exact_256_block_states_and_default_offsets() {
     ));
     ticker.set_platform_index(index);
     ticker.load_mod_jar_path(&jar_path).expect("load real pipez jar");
+    let elevator_jar = mods_dir.join("elevatorid-neoforge-1.21.1-1.11.4.jar");
+    if elevator_jar.is_file() {
+        ticker
+            .load_mod_jar_path(&elevator_jar)
+            .expect("load real elevatorid jar");
+    }
     let receipt = ticker.run_loaded_mod_initializers();
     let states = ticker.registered_block_states();
+    let captured_blocks = ticker
+        .registered_mod_entries_by_registry()
+        .get("minecraft:block")
+        .cloned()
+        .unwrap_or_default();
     eprintln!(
-        "real pipez block-state materialization: clinits={}/{} entries={} materialized_blocks={:?}",
+        "real pipez+elevator block-state materialization: clinits={}/{} entries={} blocks={} materialized_blocks={:?}",
         receipt.clinits_succeeded,
         receipt.clinits_attempted,
         receipt.registered_mod_entries,
+        captured_blocks.len(),
         states
     );
     for block in [
@@ -2037,5 +2049,24 @@ fn real_pipe_mod_materializes_exact_256_block_states_and_default_offsets() {
             got.default_offset, 255,
             "{block} defaults all 8 BooleanProperties to false -> offset 255, got {got:?}"
         );
+    }
+    if elevator_jar.is_file() {
+        for color in [
+            "black", "blue", "brown", "cyan", "gray", "green", "light_blue", "light_gray",
+            "lime", "magenta", "orange", "pink", "purple", "red", "white", "yellow",
+        ] {
+            let block = format!("elevatorid:elevator_{color}");
+            let got = states
+                .get(&block)
+                .unwrap_or_else(|| panic!("missing materialized layout for {block}: {states:?}"));
+            assert_eq!(
+                got.state_count, 16,
+                "{block} has directional(2) * facing(4) * show_arrow(2) -> 16 states, got {got:?}"
+            );
+            assert_eq!(
+                got.default_offset, 8,
+                "{block} defaults (directional=false, facing=north, show_arrow=true) -> offset 8, got {got:?}"
+            );
+        }
     }
 }

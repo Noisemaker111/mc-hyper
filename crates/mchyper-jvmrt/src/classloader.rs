@@ -1319,7 +1319,6 @@ pub struct ModClassLoader {
     /// (e.g. an enum instantiating anonymous subclasses during `<clinit>`)
     /// succeeds immediately instead of reporting a superclass cycle.
     in_clinit_body: BTreeSet<String>,
-    arrays: BTreeMap<ObjHandle, Vec<JValue>>,
     lambdas: BTreeMap<ObjHandle, CapturedLambda>,
     static_field_shims: BTreeMap<(String, String, String), StaticFieldShimFn>,
     resolved_static_fields: BTreeMap<(String, String, String), JValue>,
@@ -1500,6 +1499,24 @@ impl ModClassLoader {
         self.class_objects.get(&handle).map(String::as_str)
     }
 
+    /// Returns the JVM internal superclass name for `class_name` (lazily
+    /// loading from the attached platform index if needed). Returns `None`
+    /// for `java/lang/Object`, primitives, and interfaces without a class
+    /// superclass.
+    pub fn superclass_of(&mut self, class_name: &str) -> Option<String> {
+        if class_name == "java/lang/Object" || class_name.starts_with('[') {
+            return if class_name.starts_with('[') {
+                Some("java/lang/Object".to_owned())
+            } else {
+                None
+            };
+        }
+        let _ = self.ensure_class_loaded(class_name);
+        self.classes
+            .get(class_name)
+            .and_then(|cls| cls.super_name.clone())
+    }
+
     /// Best-effort class name for any heap object (loaded classes first,
     /// then shim class ids). Used by `Object.getClass` / reflection shims.
     pub fn class_name_of_handle(&self, handle: ObjHandle, rt: &McRuntime) -> Option<String> {
@@ -1611,9 +1628,9 @@ impl ModClassLoader {
             .any(|(owner, name, _)| owner == class_name && name == "<init>")
     }
 
-    /// Allocates a side-table array on the heap with `len` copies of
-    /// `default`; the handle has no heap fields (elements live in
-    /// [`Self::arrays`]).
+    /// Allocates an array on `rt.heap` (`ClassId(8)`) with `len` copies of
+    /// `default` as the single source of truth across bytecode, Cranelift
+    /// trampolines, and native shims (`System.arraycopy`, `Arrays.*`).
     fn alloc_array(
         &mut self,
         rt: &mut McRuntime,
@@ -1626,7 +1643,6 @@ impl ModClassLoader {
                 let _ = rt.heap.set_field(handle, slot, default);
             }
         }
-        self.arrays.insert(handle, vec![default; len]);
         handle
     }
 
@@ -1647,10 +1663,7 @@ impl ModClassLoader {
     }
 
     fn array_len(&self, rt: &McRuntime, handle: ObjHandle) -> Result<usize, ClassLoadError> {
-        if let Some(elements) = self.arrays.get(&handle) {
-            return Ok(elements.len());
-        }
-        if rt.heap.class_id_of(handle) == Some(SHIM_CLASS_OBJECT_ARRAY)
+        if matches!(rt.heap.class_id_of(handle), Some(ClassId(8)) | Some(SHIM_CLASS_OBJECT_ARRAY))
             && let Ok(crate::heap::HeapObject::Instance { fields, .. }) = rt.heap.object(handle)
         {
             return Ok(fields.len());
@@ -1666,13 +1679,7 @@ impl ModClassLoader {
         handle: ObjHandle,
         index: usize,
     ) -> Result<JValue, ClassLoadError> {
-        if let Some(elements) = self.arrays.get(&handle) {
-            return elements
-                .get(index)
-                .copied()
-                .ok_or_else(|| invalid(format!("array index {index} out of bounds")));
-        }
-        if rt.heap.class_id_of(handle) == Some(SHIM_CLASS_OBJECT_ARRAY) {
+        if matches!(rt.heap.class_id_of(handle), Some(ClassId(8)) | Some(SHIM_CLASS_OBJECT_ARRAY)) {
             return rt
                 .heap
                 .get_field(handle, index)
@@ -1691,15 +1698,7 @@ impl ModClassLoader {
         index: usize,
         value: JValue,
     ) -> Result<(), ClassLoadError> {
-        if let Some(elements) = self.arrays.get_mut(&handle) {
-            match elements.get_mut(index) {
-                Some(slot) => *slot = value,
-                None => return Err(invalid(format!("array index {index} out of bounds"))),
-            }
-            let _ = rt.heap.set_field(handle, index, value);
-            return Ok(());
-        }
-        if rt.heap.class_id_of(handle) == Some(SHIM_CLASS_OBJECT_ARRAY) {
+        if matches!(rt.heap.class_id_of(handle), Some(ClassId(8)) | Some(SHIM_CLASS_OBJECT_ARRAY)) {
             return rt
                 .heap
                 .set_field(handle, index, value)
@@ -1731,207 +1730,13 @@ impl ModClassLoader {
         let mut candidates: Vec<String> = Vec::new();
         if let Ok(concrete) = self.concrete_class_of(handle, rt) {
             candidates.extend(self.chain_top_down(&concrete));
-        } else if let Some(class_id) = rt.heap.class_id_of(handle) {
-            let names: &[&str] = match class_id {
-                CLASS_OBJECT => &["java/lang/Object"],
-                CLASS_STRING => &["java/lang/String"],
-                CLASS_ARRAY_LIST => &["java/util/ArrayList", "java/util/List"],
-                CLASS_HASH_MAP => &["java/util/HashMap", "java/util/Map"],
-                CLASS_BLOCK_POS => &["net/minecraft/core/BlockPos"],
-                CLASS_ITEM_STACK => &["net/minecraft/world/item/ItemStack"],
-                CLASS_LEVEL => &["net/minecraft/world/level/Level"],
-                SHIM_CLASS_OPTIONAL => &["java/util/Optional"],
-                SHIM_CLASS_ITERATOR => &["java/util/Iterator"],
-                SHIM_CLASS_RESOURCE_LOCATION => {
-                    &["net/minecraft/resources/ResourceLocation"]
-                }
-                SHIM_CLASS_BLOCK_POS => &["net/minecraft/core/BlockPos"],
-                SHIM_CLASS_ITEM_STACK => &["net/minecraft/world/item/ItemStack"],
-                SHIM_CLASS_COMPOUND_TAG => &["net/minecraft/nbt/CompoundTag"],
-                SHIM_CLASS_INTEGER => &["java/lang/Integer", "java/lang/Number"],
-                SHIM_CLASS_LONG => &["java/lang/Long", "java/lang/Number"],
-                SHIM_CLASS_BOOLEAN => &["java/lang/Boolean"],
-                SHIM_CLASS_LAMBDA => &["java/lang/Object"],
-                SHIM_CLASS_CLASS => &["java/lang/Class"],
-                SHIM_CLASS_DIRECTION => &["net/minecraft/core/Direction"],
-                SHIM_CLASS_COMPONENT => {
-                    &["net/minecraft/network/chat/Component", "net/minecraft/network/chat/MutableComponent"]
-                }
-                SHIM_CLASS_OBJECT_ARRAY => &["java/lang/Object"],
-                SHIM_CLASS_ILLEGAL_ARGUMENT => {
-                    &["java/lang/IllegalArgumentException", "java/lang/RuntimeException", "java/lang/Exception"]
-                }
-                SHIM_CLASS_ILLEGAL_STATE => {
-                    &["java/lang/IllegalStateException", "java/lang/RuntimeException", "java/lang/Exception"]
-                }
-                SHIM_CLASS_RUNTIME => &["java/lang/RuntimeException", "java/lang/Exception"],
-                SHIM_CLASS_NULL_POINTER => {
-                    &["java/lang/NullPointerException", "java/lang/RuntimeException", "java/lang/Exception"]
-                }
-                SHIM_CLASS_HASH_SET => &["java/util/HashSet", "java/util/Set", "java/util/EnumSet"],
-                SHIM_CLASS_STREAM => &["java/util/stream/Stream"],
-                SHIM_CLASS_COLLECTOR => &["java/util/stream/Collector"],
-                SHIM_CLASS_NONNULL_LIST => &[
-                    "net/minecraft/core/NonNullList",
-                    "java/util/List",
-                    "java/util/Collection",
-                ],
-                SHIM_CLASS_DEFERRED_REGISTER => &[
-                    "net/neoforged/neoforge/registries/DeferredRegister",
-                ],
-                SHIM_CLASS_DEFERRED_HOLDER => &[
-                    "net/neoforged/neoforge/registries/DeferredHolder",
-                    "java/util/function/Supplier",
-                ],
-                SHIM_CLASS_BYTE_BUF => &[
-                    "net/minecraft/network/FriendlyByteBuf",
-                    "net/minecraft/network/RegistryFriendlyByteBuf",
-                ],
-                SHIM_CLASS_CHARACTER => &["java/lang/Character"],
-                SHIM_CLASS_RESOURCE_KEY => &["net/minecraft/resources/ResourceKey"],
-                SHIM_CLASS_REGISTRY => &[
-                    "net/minecraft/core/Registry",
-                    "net/minecraft/core/DefaultedRegistry",
-                ],
-                SHIM_CLASS_INVENTORY_HANDLER => &[
-                    "net/neoforged/neoforge/items/IItemHandler",
-                    "net/neoforged/neoforge/items/IItemHandlerModifiable",
-                    "net/neoforged/neoforge/items/ItemStackHandler",
-                ],
-                SHIM_CLASS_ITEM => &[
-                    "net/minecraft/world/item/Item",
-                    "net/minecraft/world/level/ItemLike",
-                ],
-                SHIM_CLASS_BLOCK => &[
-                    "net/minecraft/world/level/block/Block",
-                    "net/minecraft/world/level/ItemLike",
-                ],
-                SHIM_CLASS_BLOCK_STATE => &["net/minecraft/world/level/block/state/BlockState"],
-                SHIM_CLASS_BLOCK_ENTITY => {
-                    &["net/minecraft/world/level/block/entity/BlockEntity"]
-                }
-                SHIM_CLASS_CHAT_FORMATTING => &["net/minecraft/ChatFormatting"],
-                SHIM_CLASS_PROPERTY => &[
-                    "net/minecraft/world/level/block/state/properties/Property",
-                    "net/minecraft/world/level/block/state/properties/BooleanProperty",
-                    "net/minecraft/world/level/block/state/properties/DirectionProperty",
-                ],
-                SHIM_CLASS_INT_STREAM => &["java/util/stream/IntStream"],
-                SHIM_CLASS_DATA_COMPONENT => &[
-                    "net/minecraft/core/component/DataComponentType",
-                ],
-                SHIM_CLASS_VOXEL_SHAPE => &[
-                    "net/minecraft/world/phys/shapes/VoxelShape",
-                ],
-                SHIM_CLASS_TAG_KEY => &["net/minecraft/tags/TagKey"],
-                SHIM_CLASS_CONSTRUCTOR => &["java/lang/reflect/Constructor"],
-                SHIM_CLASS_CREATIVE_TAB => &[
-                    "net/minecraft/world/item/CreativeModeTab",
-                    "net/minecraft/world/item/CreativeModeTab$Builder",
-                ],
-                SHIM_CLASS_MODEL_LOCATION => &[
-                    "net/minecraft/client/resources/model/ModelResourceLocation",
-                ],
-                SHIM_CLASS_EVENT_BUS => &["net/neoforged/bus/api/IEventBus"],
-                SHIM_CLASS_MOD_LIST => &["net/neoforged/fml/ModList"],
-                SHIM_CLASS_MENU_TYPE => &["net/minecraft/world/inventory/MenuType"],
-                SHIM_CLASS_BLOCK_ENTITY_TYPE => &[
-                    "net/minecraft/world/level/block/entity/BlockEntityType",
-                ],
-                SHIM_CLASS_LOGGER => &["org/apache/logging/log4j/Logger", "org/slf4j/Logger"],
-                SHIM_CLASS_LIST_TAG => &["net/minecraft/nbt/ListTag", "net/minecraft/nbt/Tag", "java/util/List"],
-                SHIM_CLASS_BYTE_TAG => &["net/minecraft/nbt/ByteTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-                SHIM_CLASS_SHORT_TAG => &["net/minecraft/nbt/ShortTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-                SHIM_CLASS_INT_TAG => &["net/minecraft/nbt/IntTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-                SHIM_CLASS_LONG_TAG => &["net/minecraft/nbt/LongTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-                SHIM_CLASS_FLOAT_TAG => &["net/minecraft/nbt/FloatTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-                SHIM_CLASS_DOUBLE_TAG => &["net/minecraft/nbt/DoubleTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-                SHIM_CLASS_STRING_TAG => &["net/minecraft/nbt/StringTag", "net/minecraft/nbt/Tag"],
-                SHIM_CLASS_BYTE_ARRAY_TAG => &["net/minecraft/nbt/ByteArrayTag", "net/minecraft/nbt/Tag"],
-                SHIM_CLASS_INT_ARRAY_TAG => &["net/minecraft/nbt/IntArrayTag", "net/minecraft/nbt/Tag"],
-                SHIM_CLASS_LONG_ARRAY_TAG => &["net/minecraft/nbt/LongArrayTag", "net/minecraft/nbt/Tag"],
-                SHIM_CLASS_TAG => &["net/minecraft/nbt/Tag"],
-                SHIM_CLASS_FLUID_STACK => &["net/neoforged/neoforge/fluids/FluidStack"],
-                SHIM_CLASS_FLUID_HANDLER => &[
-                    "net/neoforged/neoforge/fluids/capability/IFluidHandler",
-                    "net/neoforged/neoforge/fluids/capability/templates/FluidTank",
-                ],
-                SHIM_CLASS_FLUID_TANK => &[
-                    "net/neoforged/neoforge/fluids/capability/templates/FluidTank",
-                    "net/neoforged/neoforge/fluids/capability/IFluidHandler",
-                ],
-                SHIM_CLASS_ENERGY_STORAGE => &[
-                    "net/neoforged/neoforge/energy/IEnergyStorage",
-                    "net/neoforged/neoforge/energy/EnergyStorage",
-                ],
-                SHIM_CLASS_CONTAINER => &["net/minecraft/world/Container"],
-                SHIM_CLASS_SIMPLE_CONTAINER => &[
-                    "net/minecraft/world/SimpleContainer",
-                    "net/minecraft/world/Container",
-                ],
-                SHIM_CLASS_SLOT => &["net/minecraft/world/inventory/Slot"],
-                SHIM_CLASS_MENU => &["net/minecraft/world/inventory/AbstractContainerMenu"],
-                SHIM_CLASS_MAP_ENTRY => &["java/util/Map$Entry"],
-                SHIM_CLASS_UUID => &["java/util/UUID"],
-                SHIM_CLASS_VEC3 => &["net/minecraft/world/phys/Vec3"],
-                SHIM_CLASS_AABB => &["net/minecraft/world/phys/AABB"],
-                SHIM_CLASS_VEC2 => &["net/minecraft/world/phys/Vec2"],
-                SHIM_CLASS_CODEC => &["com/mojang/serialization/Codec"],
-                SHIM_CLASS_MAP_CODEC => &["com/mojang/serialization/MapCodec"],
-                SHIM_CLASS_STREAM_CODEC => &["net/minecraft/network/codec/StreamCodec"],
-                SHIM_CLASS_DATA_RESULT => &["com/mojang/serialization/DataResult"],
-                SHIM_CLASS_PAIR => &["com/mojang/datafixers/util/Pair"],
-                SHIM_CLASS_VECTOR3F => &["org/joml/Vector3f"],
-                SHIM_CLASS_VECTOR3D => &["org/joml/Vector3d"],
-                SHIM_CLASS_QUATERNIONF => &["org/joml/Quaternionf"],
-                SHIM_CLASS_MATRIX4F => &["org/joml/Matrix4f", "org/joml/Matrix4fStack"],
-                SHIM_CLASS_POSE_STACK => &["com/mojang/blaze3d/vertex/PoseStack"],
-                SHIM_CLASS_VERTEX_CONSUMER => &[
-                    "com/mojang/blaze3d/vertex/VertexConsumer",
-                    "com/mojang/blaze3d/vertex/BufferBuilder",
-                ],
-                SHIM_CLASS_EDIT_BOX => &["net/minecraft/client/gui/components/EditBox"],
-                SHIM_CLASS_GUI_GRAPHICS => &["net/minecraft/client/gui/GuiGraphics"],
-                SHIM_CLASS_FILE => &["java/io/File"],
-                SHIM_CLASS_PATH => &["java/nio/file/Path"],
-                SHIM_CLASS_BLOCK_PROPERTIES => &["net/minecraft/world/level/block/state/BlockBehaviour$Properties"],
-                SHIM_CLASS_ITEM_PROPERTIES => &["net/minecraft/world/item/Item$Properties"],
-                SHIM_CLASS_RECIPE_BUILDER => &[
-                    "net/minecraft/data/recipes/ShapedRecipeBuilder",
-                    "net/minecraft/data/recipes/ShapelessRecipeBuilder",
-                ],
-                SHIM_CLASS_SYNCED_DATA => &["net/minecraft/network/syncher/SynchedEntityData"],
-                SHIM_CLASS_DYNAMIC_OPS => &["com/mojang/serialization/DynamicOps"],
-                SHIM_CLASS_IMMUTABLE_MAP => &[
-                    "com/google/common/collect/ImmutableMap",
-                    "com/google/common/collect/BiMap",
-                    "java/util/Map",
-                ],
-                SHIM_CLASS_IMMUTABLE_LIST => &[
-                    "com/google/common/collect/ImmutableList",
-                    "com/google/common/collect/ImmutableCollection",
-                ],
-                SHIM_CLASS_IMMUTABLE_SET => &[
-                    "com/google/common/collect/ImmutableSet",
-                    "com/google/common/collect/ImmutableCollection",
-                ],
-                SHIM_CLASS_MULTIMAP => &[
-                    "com/google/common/collect/Multimap",
-                    "com/google/common/collect/ListMultimap",
-                ],
-                SHIM_CLASS_MOD_CONFIG_SPEC => &[
-                    "net/neoforged/neoforge/common/ModConfigSpec",
-                    "net/neoforged/neoforge/common/ModConfigSpec$IntValue",
-                ],
-                SHIM_CLASS_EVENT => &["net/neoforged/bus/api/Event"],
-                SHIM_CLASS_FLUID_STATE => &["net/minecraft/world/level/material/FluidState"],
-                SHIM_CLASS_FLUID => &["net/minecraft/world/level/material/Fluid", "net/minecraft/world/level/material/FlowingFluid"],
-                SHIM_CLASS_HOLDER => &["net/minecraft/core/Holder", "net/minecraft/core/Holder$Reference"],
-                SHIM_CLASS_RANDOM_SOURCE => &["net/minecraft/util/RandomSource"],
-                SHIM_CLASS_PLAYER => &["net/minecraft/world/entity/player/Player", "net/minecraft/world/entity/LivingEntity"],
-                _ => &[],
-            };
-            candidates.extend(names.iter().map(|name| (*name).to_owned()));
+        }
+        if let Some(class_id) = rt.heap.class_id_of(handle) {
+            candidates.extend(
+                Self::shim_class_names(class_id)
+                    .iter()
+                    .map(|name| (*name).to_owned()),
+            );
         }
         let mut idx = 0_usize;
         while idx < candidates.len() {
@@ -2342,6 +2147,9 @@ impl ModClassLoader {
     ) -> Result<i64, ClassLoadError> {
         const MAX_NATIVE_INVOKE_DEPTH: u32 = 256;
         if self.native_invoke_depth >= MAX_NATIVE_INVOKE_DEPTH {
+            if std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some() {
+                eprintln!("native_invoke_depth limit in {defining_class} cp={method_cp}");
+            }
             return Err(ClassLoadError::StepLimitExceeded);
         }
         let method_idx = u16::try_from(method_cp)
@@ -2488,6 +2296,27 @@ impl ModClassLoader {
 
     /// Writes `value` into the named instance field of `handle` when its
     /// concrete class (or any loaded superclass) defines that slot.
+    /// Reads an instance field by name on a loaded class handle (walking
+    /// the superclass layout), or `None` if absent.
+    pub fn get_instance_field_by_name(
+        &self,
+        handle: ObjHandle,
+        field_name: &str,
+        rt: &McRuntime,
+    ) -> Option<JValue> {
+        let concrete = self.concrete_class_of_maybe(JValue::Ref(handle), rt)?;
+        let slot = self.classes.get(&concrete).and_then(|class| {
+            class.instance_field_slots.get(field_name).copied().or_else(|| {
+                self.layout_entries(&concrete)
+                    .into_iter()
+                    .rev()
+                    .find(|entry| entry.name == field_name)
+                    .map(|entry| entry.slot)
+            })
+        })?;
+        rt.heap.get_field(handle, slot).ok()
+    }
+
     pub fn set_instance_field_by_name(
         &self,
         handle: ObjHandle,
@@ -2936,6 +2765,196 @@ impl ModClassLoader {
             .map(|entry| entry.slot)
     }
 
+    fn shim_class_names(class_id: ClassId) -> &'static [&'static str] {
+        match class_id {
+            CLASS_OBJECT => &["java/lang/Object"],
+            ClassId(8) => &["java/lang/Object"],
+            CLASS_STRING => &["java/lang/String"],
+            CLASS_ARRAY_LIST => &["java/util/ArrayList", "java/util/List"],
+            CLASS_HASH_MAP => &["java/util/HashMap", "java/util/Map"],
+            CLASS_BLOCK_POS => &["net/minecraft/core/BlockPos"],
+            CLASS_ITEM_STACK => &["net/minecraft/world/item/ItemStack"],
+            CLASS_LEVEL => &["net/minecraft/world/level/Level"],
+            SHIM_CLASS_OPTIONAL => &["java/util/Optional"],
+            SHIM_CLASS_ITERATOR => &["java/util/Iterator"],
+            SHIM_CLASS_RESOURCE_LOCATION => &["net/minecraft/resources/ResourceLocation"],
+            SHIM_CLASS_BLOCK_POS => &["net/minecraft/core/BlockPos"],
+            SHIM_CLASS_ITEM_STACK => &["net/minecraft/world/item/ItemStack"],
+            SHIM_CLASS_COMPOUND_TAG => &["net/minecraft/nbt/CompoundTag"],
+            SHIM_CLASS_INTEGER => &["java/lang/Integer", "java/lang/Number"],
+            SHIM_CLASS_LONG => &["java/lang/Long", "java/lang/Number"],
+            SHIM_CLASS_BOOLEAN => &["java/lang/Boolean"],
+            SHIM_CLASS_LAMBDA => &["java/lang/Object"],
+            SHIM_CLASS_CLASS => &["java/lang/Class"],
+            SHIM_CLASS_DIRECTION => &["net/minecraft/core/Direction"],
+            SHIM_CLASS_COMPONENT => &[
+                "net/minecraft/network/chat/Component",
+                "net/minecraft/network/chat/MutableComponent",
+            ],
+            SHIM_CLASS_OBJECT_ARRAY => &["java/lang/Object"],
+            SHIM_CLASS_ILLEGAL_ARGUMENT => &[
+                "java/lang/IllegalArgumentException",
+                "java/lang/RuntimeException",
+                "java/lang/Exception",
+            ],
+            SHIM_CLASS_ILLEGAL_STATE => &[
+                "java/lang/IllegalStateException",
+                "java/lang/RuntimeException",
+                "java/lang/Exception",
+            ],
+            SHIM_CLASS_RUNTIME => &["java/lang/RuntimeException", "java/lang/Exception"],
+            SHIM_CLASS_NULL_POINTER => &[
+                "java/lang/NullPointerException",
+                "java/lang/RuntimeException",
+                "java/lang/Exception",
+            ],
+            SHIM_CLASS_HASH_SET => &["java/util/HashSet", "java/util/Set", "java/util/EnumSet"],
+            SHIM_CLASS_STREAM => &["java/util/stream/Stream"],
+            SHIM_CLASS_COLLECTOR => &["java/util/stream/Collector"],
+            SHIM_CLASS_NONNULL_LIST => &[
+                "net/minecraft/core/NonNullList",
+                "java/util/List",
+                "java/util/Collection",
+            ],
+            SHIM_CLASS_DEFERRED_REGISTER => &["net/neoforged/neoforge/registries/DeferredRegister"],
+            SHIM_CLASS_DEFERRED_HOLDER => &[
+                "net/neoforged/neoforge/registries/DeferredHolder",
+                "java/util/function/Supplier",
+            ],
+            SHIM_CLASS_BYTE_BUF => &[
+                "net/minecraft/network/FriendlyByteBuf",
+                "net/minecraft/network/RegistryFriendlyByteBuf",
+            ],
+            SHIM_CLASS_CHARACTER => &["java/lang/Character"],
+            SHIM_CLASS_RESOURCE_KEY => &["net/minecraft/resources/ResourceKey"],
+            SHIM_CLASS_REGISTRY => &[
+                "net/minecraft/core/Registry",
+                "net/minecraft/core/DefaultedRegistry",
+            ],
+            SHIM_CLASS_INVENTORY_HANDLER => &[
+                "net/neoforged/neoforge/items/IItemHandler",
+                "net/neoforged/neoforge/items/IItemHandlerModifiable",
+                "net/neoforged/neoforge/items/ItemStackHandler",
+            ],
+            SHIM_CLASS_ITEM => &["net/minecraft/world/item/Item", "net/minecraft/world/level/ItemLike"],
+            SHIM_CLASS_BLOCK => &["net/minecraft/world/level/block/Block", "net/minecraft/world/level/ItemLike"],
+            SHIM_CLASS_BLOCK_STATE => &["net/minecraft/world/level/block/state/BlockState"],
+            SHIM_CLASS_BLOCK_ENTITY => &["net/minecraft/world/level/block/entity/BlockEntity"],
+            SHIM_CLASS_CHAT_FORMATTING => &["net/minecraft/ChatFormatting"],
+            SHIM_CLASS_PROPERTY => &[
+                "net/minecraft/world/level/block/state/properties/Property",
+                "net/minecraft/world/level/block/state/properties/BooleanProperty",
+                "net/minecraft/world/level/block/state/properties/DirectionProperty",
+            ],
+            SHIM_CLASS_INT_STREAM => &["java/util/stream/IntStream"],
+            SHIM_CLASS_DATA_COMPONENT => &["net/minecraft/core/component/DataComponentType"],
+            SHIM_CLASS_VOXEL_SHAPE => &["net/minecraft/world/phys/shapes/VoxelShape"],
+            SHIM_CLASS_TAG_KEY => &["net/minecraft/tags/TagKey"],
+            SHIM_CLASS_CONSTRUCTOR => &["java/lang/reflect/Constructor"],
+            SHIM_CLASS_CREATIVE_TAB => &[
+                "net/minecraft/world/item/CreativeModeTab",
+                "net/minecraft/world/item/CreativeModeTab$Builder",
+            ],
+            SHIM_CLASS_MODEL_LOCATION => &["net/minecraft/client/resources/model/ModelResourceLocation"],
+            SHIM_CLASS_EVENT_BUS => &["net/neoforged/bus/api/IEventBus"],
+            SHIM_CLASS_MOD_LIST => &["net/neoforged/fml/ModList"],
+            SHIM_CLASS_MENU_TYPE => &["net/minecraft/world/inventory/MenuType"],
+            SHIM_CLASS_BLOCK_ENTITY_TYPE => &["net/minecraft/world/level/block/entity/BlockEntityType"],
+            SHIM_CLASS_LOGGER => &["org/apache/logging/log4j/Logger", "org/slf4j/Logger"],
+            SHIM_CLASS_LIST_TAG => &["net/minecraft/nbt/ListTag", "net/minecraft/nbt/Tag", "java/util/List"],
+            SHIM_CLASS_BYTE_TAG => &["net/minecraft/nbt/ByteTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
+            SHIM_CLASS_SHORT_TAG => &["net/minecraft/nbt/ShortTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
+            SHIM_CLASS_INT_TAG => &["net/minecraft/nbt/IntTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
+            SHIM_CLASS_LONG_TAG => &["net/minecraft/nbt/LongTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
+            SHIM_CLASS_FLOAT_TAG => &["net/minecraft/nbt/FloatTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
+            SHIM_CLASS_DOUBLE_TAG => &["net/minecraft/nbt/DoubleTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
+            SHIM_CLASS_STRING_TAG => &["net/minecraft/nbt/StringTag", "net/minecraft/nbt/Tag"],
+            SHIM_CLASS_BYTE_ARRAY_TAG => &["net/minecraft/nbt/ByteArrayTag", "net/minecraft/nbt/Tag"],
+            SHIM_CLASS_INT_ARRAY_TAG => &["net/minecraft/nbt/IntArrayTag", "net/minecraft/nbt/Tag"],
+            SHIM_CLASS_LONG_ARRAY_TAG => &["net/minecraft/nbt/LongArrayTag", "net/minecraft/nbt/Tag"],
+            SHIM_CLASS_TAG => &["net/minecraft/nbt/Tag"],
+            SHIM_CLASS_FLUID_STACK => &["net/neoforged/neoforge/fluids/FluidStack"],
+            SHIM_CLASS_FLUID_HANDLER => &[
+                "net/neoforged/neoforge/fluids/capability/IFluidHandler",
+                "net/neoforged/neoforge/fluids/capability/templates/FluidTank",
+            ],
+            SHIM_CLASS_FLUID_TANK => &[
+                "net/neoforged/neoforge/fluids/capability/templates/FluidTank",
+                "net/neoforged/neoforge/fluids/capability/IFluidHandler",
+            ],
+            SHIM_CLASS_ENERGY_STORAGE => &[
+                "net/neoforged/neoforge/energy/IEnergyStorage",
+                "net/neoforged/neoforge/energy/EnergyStorage",
+            ],
+            SHIM_CLASS_CONTAINER => &["net/minecraft/world/Container"],
+            SHIM_CLASS_SIMPLE_CONTAINER => &[
+                "net/minecraft/world/SimpleContainer",
+                "net/minecraft/world/Container",
+            ],
+            SHIM_CLASS_SLOT => &["net/minecraft/world/inventory/Slot"],
+            SHIM_CLASS_MENU => &["net/minecraft/world/inventory/AbstractContainerMenu"],
+            SHIM_CLASS_MAP_ENTRY => &["java/util/Map$Entry"],
+            SHIM_CLASS_UUID => &["java/util/UUID"],
+            SHIM_CLASS_VEC3 => &["net/minecraft/world/phys/Vec3"],
+            SHIM_CLASS_AABB => &["net/minecraft/world/phys/AABB"],
+            SHIM_CLASS_VEC2 => &["net/minecraft/world/phys/Vec2"],
+            SHIM_CLASS_CODEC => &["com/mojang/serialization/Codec"],
+            SHIM_CLASS_MAP_CODEC => &["com/mojang/serialization/MapCodec"],
+            SHIM_CLASS_STREAM_CODEC => &["net/minecraft/network/codec/StreamCodec"],
+            SHIM_CLASS_DATA_RESULT => &["com/mojang/serialization/DataResult"],
+            SHIM_CLASS_PAIR => &["com/mojang/datafixers/util/Pair"],
+            SHIM_CLASS_VECTOR3F => &["org/joml/Vector3f"],
+            SHIM_CLASS_VECTOR3D => &["org/joml/Vector3d"],
+            SHIM_CLASS_QUATERNIONF => &["org/joml/Quaternionf"],
+            SHIM_CLASS_MATRIX4F => &["org/joml/Matrix4f", "org/joml/Matrix4fStack"],
+            SHIM_CLASS_POSE_STACK => &["com/mojang/blaze3d/vertex/PoseStack"],
+            SHIM_CLASS_VERTEX_CONSUMER => &[
+                "com/mojang/blaze3d/vertex/VertexConsumer",
+                "com/mojang/blaze3d/vertex/BufferBuilder",
+            ],
+            SHIM_CLASS_EDIT_BOX => &["net/minecraft/client/gui/components/EditBox"],
+            SHIM_CLASS_GUI_GRAPHICS => &["net/minecraft/client/gui/GuiGraphics"],
+            SHIM_CLASS_FILE => &["java/io/File"],
+            SHIM_CLASS_PATH => &["java/nio/file/Path"],
+            SHIM_CLASS_BLOCK_PROPERTIES => &["net/minecraft/world/level/block/state/BlockBehaviour$Properties"],
+            SHIM_CLASS_ITEM_PROPERTIES => &["net/minecraft/world/item/Item$Properties"],
+            SHIM_CLASS_RECIPE_BUILDER => &[
+                "net/minecraft/data/recipes/ShapedRecipeBuilder",
+                "net/minecraft/data/recipes/ShapelessRecipeBuilder",
+            ],
+            SHIM_CLASS_SYNCED_DATA => &["net/minecraft/network/syncher/SynchedEntityData"],
+            SHIM_CLASS_DYNAMIC_OPS => &["com/mojang/serialization/DynamicOps"],
+            SHIM_CLASS_IMMUTABLE_MAP => &[
+                "com/google/common/collect/ImmutableMap",
+                "com/google/common/collect/BiMap",
+                "java/util/Map",
+            ],
+            SHIM_CLASS_IMMUTABLE_LIST => &[
+                "com/google/common/collect/ImmutableList",
+                "com/google/common/collect/ImmutableCollection",
+            ],
+            SHIM_CLASS_IMMUTABLE_SET => &[
+                "com/google/common/collect/ImmutableSet",
+                "com/google/common/collect/ImmutableCollection",
+            ],
+            SHIM_CLASS_MULTIMAP => &[
+                "com/google/common/collect/Multimap",
+                "com/google/common/collect/ListMultimap",
+            ],
+            SHIM_CLASS_MOD_CONFIG_SPEC => &[
+                "net/neoforged/neoforge/common/ModConfigSpec",
+                "net/neoforged/neoforge/common/ModConfigSpec$IntValue",
+            ],
+            SHIM_CLASS_EVENT => &["net/neoforged/bus/api/Event"],
+            SHIM_CLASS_FLUID_STATE => &["net/minecraft/world/level/material/FluidState"],
+            SHIM_CLASS_FLUID => &["net/minecraft/world/level/material/Fluid", "net/minecraft/world/level/material/FlowingFluid"],
+            SHIM_CLASS_HOLDER => &["net/minecraft/core/Holder", "net/minecraft/core/Holder$Reference"],
+            SHIM_CLASS_RANDOM_SOURCE => &["net/minecraft/util/RandomSource"],
+            SHIM_CLASS_PLAYER => &["net/minecraft/world/entity/player/Player", "net/minecraft/world/entity/LivingEntity"],
+            _ => &[],
+        }
+    }
+
     fn concrete_class_of(
         &self,
         handle: ObjHandle,
@@ -2945,11 +2964,13 @@ impl ModClassLoader {
             .heap
             .class_id_of(handle)
             .ok_or_else(|| invalid(format!("invalid object handle {}", handle.0)))?;
-        self.class_ids
-            .iter()
-            .find(|(_name, id)| **id == class_id)
-            .map(|(name, _id)| name.clone())
-            .ok_or_else(|| invalid(format!("unknown heap class id {}", class_id.0)))
+        if let Some((name, _id)) = self.class_ids.iter().find(|(_name, id)| **id == class_id) {
+            return Ok(name.clone());
+        }
+        if let Some(name) = Self::shim_class_names(class_id).first() {
+            return Ok((*name).to_owned());
+        }
+        Err(invalid(format!("unknown heap class id {}", class_id.0)))
     }
 
     fn call_shim(
@@ -3496,19 +3517,13 @@ impl ModClassLoader {
         rt: &mut McRuntime,
         handle: ObjHandle,
     ) -> Result<ObjHandle, ClassLoadError> {
-        if let Some(elements) = self.arrays.get(&handle).cloned() {
-            let new_handle = self.alloc_array(rt, elements.len(), JValue::Null);
-            for (index, value) in elements.into_iter().enumerate() {
-                self.array_set(rt, new_handle, index, value)?;
-            }
-            return Ok(new_handle);
-        }
-        if rt.heap.class_id_of(handle) == Some(SHIM_CLASS_OBJECT_ARRAY)
+        if let Some(class_id) = rt.heap.class_id_of(handle)
+            && matches!(class_id, ClassId(8) | SHIM_CLASS_OBJECT_ARRAY)
             && let Ok(crate::heap::HeapObject::Instance { fields, .. }) =
                 rt.heap.object(handle)
         {
             let fields = fields.clone();
-            let new_handle = rt.heap.alloc_instance(SHIM_CLASS_OBJECT_ARRAY, fields.len());
+            let new_handle = rt.heap.alloc_instance(class_id, fields.len());
             for (index, value) in fields.into_iter().enumerate() {
                 let _ = rt.heap.set_field(new_handle, index, value);
             }
@@ -3564,7 +3579,10 @@ impl ModClassLoader {
                 && method.descriptor == "()Ljava/lang/Object;"
                 && let Some(JValue::Ref(handle)) = args_in.first().copied()
             {
-                if self.arrays.contains_key(&handle) {
+                if matches!(
+                    rt.heap.class_id_of(handle),
+                    Some(ClassId(8)) | Some(SHIM_CLASS_OBJECT_ARRAY)
+                ) {
                     let cloned = self.clone_array_value(rt, handle)?;
                     return Ok(Some(JValue::Ref(cloned)));
                 }
@@ -3657,6 +3675,15 @@ impl ModClassLoader {
         let mut steps: u64 = 0;
         loop {
             if steps >= STEP_LIMIT {
+                if std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some() {
+                    let fields_dbg = locals
+                        .first()
+                        .and_then(|v| v.as_ref())
+                        .and_then(|h| rt.heap.object(h).ok())
+                        .map(|o| format!("{o:?}"))
+                        .unwrap_or_default();
+                    eprintln!("STEP_LIMIT in {defining_class}.{frame_name}{frame_desc} pc={pc} locals={locals:?} this={fields_dbg}");
+                }
                 return Err(ClassLoadError::StepLimitExceeded);
             }
             steps += 1;

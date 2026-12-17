@@ -2516,9 +2516,9 @@ fn decode_map_key(rt: &mut McRuntime, state: &mut ShimState, key: &str) -> JValu
     if let Some(text) = key.strip_prefix("s:") {
         JValue::Ref(rt.heap.alloc_string(text.to_owned()))
     } else if let Some(value) = key.strip_prefix("i:").and_then(|v| v.parse::<i32>().ok()) {
-        JValue::I32(value)
+        alloc_boxed(rt, state, SHIM_CLASS_INTEGER, JValue::I32(value))
     } else if let Some(value) = key.strip_prefix("l:").and_then(|v| v.parse::<i64>().ok()) {
-        JValue::I64(value)
+        alloc_boxed(rt, state, SHIM_CLASS_LONG, JValue::I64(value))
     } else if let Some(value) = key.strip_prefix("f:")
         && let Ok(bits) = value.parse::<u64>()
     {
@@ -5476,6 +5476,54 @@ fn register_default_mod_shims_with_state(
             Ok(Some(alloc_stream(rt, &mut st, items)))
         });
     }
+    for owner in [
+        "java/util/Collection",
+        "java/util/AbstractCollection",
+        "java/util/List",
+        "java/util/ArrayList",
+        "java/util/LinkedList",
+        "java/util/Set",
+        "java/util/HashSet",
+        "java/util/LinkedHashSet",
+        "net/minecraft/core/NonNullList",
+    ] {
+        reg(loader, &state, &mut count, owner, "toArray", "()[Ljava/lang/Object;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let st = lock(state);
+            let items = st
+                .lists
+                .get(&handle.0)
+                .or_else(|| st.sets.get(&handle.0))
+                .cloned()
+                .unwrap_or_default();
+            drop(st);
+            Ok(Some(alloc_object_array(rt, &items)))
+        });
+        reg(loader, &state, &mut count, owner, "toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let target = args.get(1).and_then(|v| v.as_ref());
+            let st = lock(state);
+            let items = st
+                .lists
+                .get(&handle.0)
+                .or_else(|| st.sets.get(&handle.0))
+                .cloned()
+                .unwrap_or_default();
+            drop(st);
+            if let Some(arr) = target
+                && array_len_of(rt, arr).unwrap_or(0) >= items.len()
+            {
+                for (i, item) in items.iter().enumerate() {
+                    set_array_elem(rt, arr, i, *item);
+                }
+                if array_len_of(rt, arr).unwrap_or(0) > items.len() {
+                    set_array_elem(rt, arr, items.len(), JValue::Null);
+                }
+                return Ok(Some(JValue::Ref(arr)));
+            }
+            Ok(Some(alloc_object_array(rt, &items)))
+        });
+    }
     reg_ctx(loader, &state, &mut count, "net/minecraft/core/NonNullList", "stream", "()Ljava/util/stream/Stream;", |_loader, state, rt, args| {
         let handle = recv_handle(args)?;
         let items = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
@@ -5747,12 +5795,60 @@ fn register_default_mod_shims_with_state(
         }
         Ok(Some(alloc_object_array(rt, &items)))
     });
-    reg(loader, &state, &mut count, "java/util/stream/Stream", "collect", "(Ljava/util/stream/Collector;)Ljava/lang/Object;", |state, rt, args| {
+    reg_ctx(loader, &state, &mut count, "java/util/stream/Stream", "collect", "(Ljava/util/stream/Collector;)Ljava/lang/Object;", |loader, state, rt, args| {
         let handle = recv_handle(args)?;
         let collector_handle = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "Stream.collect collector not ref".to_owned())?;
         let items = lock(state).streams.get(&handle.0).cloned().unwrap_or_default();
+        let kind_opt = lock(state).collectors.get(&collector_handle.0).cloned();
+        let Some(kind) = kind_opt else {
+            // Generic Java Collector contract for any lifted JDK/Guava/mod Collector:
+            // supplier().get() -> accumulator().accept(acc, elem) -> finisher().apply(acc)
+            let supplier = loader
+                .invoke_virtual(collector_handle, "supplier", "()Ljava/util/function/Supplier;", &[], rt)
+                .map_err(|err| format!("Collector.supplier: {err}"))?
+                .and_then(|v| v.as_ref())
+                .ok_or_else(|| "Stream.collect unknown collector (null supplier)".to_owned())?;
+            let accumulator = loader
+                .invoke_virtual(collector_handle, "accumulator", "()Ljava/util/function/BiConsumer;", &[], rt)
+                .map_err(|err| format!("Collector.accumulator: {err}"))?
+                .and_then(|v| v.as_ref())
+                .ok_or_else(|| "Stream.collect null accumulator".to_owned())?;
+            let finisher = loader
+                .invoke_virtual(collector_handle, "finisher", "()Ljava/util/function/Function;", &[], rt)
+                .map_err(|err| format!("Collector.finisher: {err}"))?
+                .and_then(|v| v.as_ref());
+            let acc = loader
+                .invoke_virtual(supplier, "get", "()Ljava/lang/Object;", &[], rt)
+                .map_err(|err| format!("Collector.supplier.get: {err}"))?
+                .unwrap_or(JValue::Null);
+            for item in items {
+                loader
+                    .invoke_virtual(
+                        accumulator,
+                        "accept",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                        &[acc, item],
+                        rt,
+                    )
+                    .map_err(|err| format!("Collector.accumulator.accept: {err}"))?;
+            }
+            let final_val = if let Some(fin_handle) = finisher {
+                loader
+                    .invoke_virtual(
+                        fin_handle,
+                        "apply",
+                        "(Ljava/lang/Object;)Ljava/lang/Object;",
+                        &[acc],
+                        rt,
+                    )
+                    .map_err(|err| format!("Collector.finisher.apply: {err}"))?
+                    .unwrap_or(acc)
+            } else {
+                acc
+            };
+            return Ok(Some(final_val));
+        };
         let st = lock(state);
-        let kind = st.collectors.get(&collector_handle.0).cloned().ok_or_else(|| "Stream.collect unknown collector".to_owned())?;
         let result = match kind {
             CollectorKind::ToList | CollectorKind::ToSet => {
                 let to_set = matches!(kind, CollectorKind::ToSet);
@@ -6151,6 +6247,31 @@ fn register_default_mod_shims_with_state(
         });
         reg(loader, &state, &mut count, owner, "register", "(Lnet/neoforged/bus/api/IEventBus;)V", |_, _, _| Ok(None));
     }
+    for owner in [
+        "net/neoforged/neoforge/registries/DeferredRegister$Items",
+        "net/neoforged/neoforge/registries/DeferredRegister",
+    ] {
+        for desc in [
+            "(Lnet/minecraft/core/Holder;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+            "(Lnet/minecraft/core/Holder;Lnet/minecraft/world/item/Item$Properties;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+        ] {
+            reg(loader, &state, &mut count, owner, "registerSimpleBlockItem", desc, |state, rt, args| {
+                let register = recv_handle(args)?;
+                let block_holder = args
+                    .get(1)
+                    .and_then(|v| v.as_ref())
+                    .ok_or_else(|| "registerSimpleBlockItem block holder missing".to_owned())?;
+                let mut st = lock(state);
+                let path = st
+                    .deferred_holders
+                    .get(&block_holder.0)
+                    .map(|data| data.path.clone())
+                    .ok_or_else(|| "registerSimpleBlockItem unknown block holder".to_owned())?;
+                let item_val = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_ITEM, 0));
+                Ok(Some(register_deferred_holder(rt, &mut st, register, path, None, Some(item_val))?))
+            });
+        }
+    }
     reg(loader, &state, &mut count, "net/neoforged/neoforge/registries/DeferredRegister", "register", "(Lnet/neoforged/bus/api/IEventBus;)V", |_, _, _| Ok(None));
     reg(loader, &state, &mut count, "net/neoforged/neoforge/registries/DeferredRegister", "getEntries", "()Ljava/util/Collection;", |state, rt, args| {
         let register = recv_handle(args)?;
@@ -6480,32 +6601,6 @@ fn register_default_mod_shims_with_state(
             vec!["true".to_owned(), "false".to_owned()],
         )))
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/properties/DirectionProperty", "create", "(Ljava/lang/String;[Lnet/minecraft/core/Direction;)Lnet/minecraft/world/level/block/state/properties/DirectionProperty;", |state, rt, args| {
-        let name = str_arg(rt, args, 0)?;
-        let mut st = lock(state);
-        let mut values = Vec::new();
-        if let Some(arr_handle) = args.get(1).and_then(|v| v.as_ref()) {
-            let len = array_len_of(rt, arr_handle).unwrap_or(0);
-            for idx in 0..len {
-                if let Some(JValue::Ref(elem)) = array_elem_of(rt, arr_handle, idx)
-                    && let Some((dir_name, _, _, _, _)) = direction_of(&st, elem)
-                {
-                    values.push(dir_name.to_ascii_lowercase());
-                }
-            }
-        }
-        if values.is_empty() {
-            values = vec![
-                "north".to_owned(),
-                "east".to_owned(),
-                "south".to_owned(),
-                "west".to_owned(),
-                "up".to_owned(),
-                "down".to_owned(),
-            ];
-        }
-        Ok(Some(alloc_property_with_values(rt, &mut st, name, values)))
-    });
     reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/properties/IntegerProperty", "create", "(Ljava/lang/String;II)Lnet/minecraft/world/level/block/state/properties/IntegerProperty;", |state, rt, args| {
         let name = str_arg(rt, args, 0)?;
         let min = args.get(1).and_then(|v| v.as_i32()).unwrap_or(0);
@@ -6516,16 +6611,90 @@ fn register_default_mod_shims_with_state(
         let mut st = lock(state);
         Ok(Some(alloc_property_with_values(rt, &mut st, name, values)))
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/StateDefinition$Builder", "add", "([Lnet/minecraft/world/level/block/state/properties/Property;)Lnet/minecraft/world/level/block/state/StateDefinition$Builder;", |_, rt, args| {
+    reg_ctx(loader, &state, &mut count, "net/minecraft/world/level/block/state/StateDefinition$Builder", "add", "([Lnet/minecraft/world/level/block/state/properties/Property;)Lnet/minecraft/world/level/block/state/StateDefinition$Builder;", |loader, state, rt, args| {
         let builder = recv_handle(args)?;
         if let Some(arr_handle) = args.get(1).and_then(|v| v.as_ref()) {
             let len = array_len_of(rt, arr_handle).unwrap_or(0);
             let mut entries = Vec::new();
             for idx in 0..len {
-                if let Some(JValue::Ref(prop_handle)) = array_elem_of(rt, arr_handle, idx)
-                    && let Some((prop_name, values)) =
-                        rt.property_possible_values.get(&prop_handle.0).cloned()
+                let Some(JValue::Ref(prop_handle)) = array_elem_of(rt, arr_handle, idx) else {
+                    if std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some() {
+                        eprintln!("StateDefinition$Builder.add[{idx}]: null property");
+                    }
+                    continue;
+                };
+                if let Some((prop_name, values)) =
+                    rt.property_possible_values.get(&prop_handle.0).cloned()
                 {
+                    entries.push((prop_name, values));
+                    continue;
+                }
+                // Fall back to invoking real lifted Property.getName() + getPossibleValues()
+                // so any vanilla or modded EnumProperty/DirectionProperty/IntegerProperty works
+                // without manual property shims.
+                let name_val = loader
+                    .invoke_virtual(prop_handle, "getName", "()Ljava/lang/String;", &[], rt)
+                    .ok()
+                    .flatten();
+                let Some(prop_name) = name_val.and_then(|v| heap_string(rt, v)) else {
+                    continue;
+                };
+                let mut values = Vec::new();
+                if let Ok(Some(JValue::Ref(coll_handle))) = loader.invoke_virtual(
+                    prop_handle,
+                    "getPossibleValues",
+                    "()Ljava/util/Collection;",
+                    &[],
+                    rt,
+                ) {
+                    let raw_items: Vec<JValue> = {
+                        let st = lock(state);
+                        if let Some(list) = st.lists.get(&coll_handle.0) {
+                            list.clone()
+                        } else if let Some(set) = st.sets.get(&coll_handle.0) {
+                            set.clone()
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    let items = if !raw_items.is_empty() {
+                        raw_items
+                    } else if let Ok(Some(JValue::Ref(arr))) = loader.invoke_virtual(
+                        coll_handle,
+                        "toArray",
+                        "()[Ljava/lang/Object;",
+                        &[],
+                        rt,
+                    ) {
+                        let n = array_len_of(rt, arr).unwrap_or(0);
+                        (0..n)
+                            .filter_map(|i| array_elem_of(rt, arr, i))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    for item in items {
+                        let label = loader
+                            .invoke_virtual(
+                                prop_handle,
+                                "getName",
+                                "(Ljava/lang/Comparable;)Ljava/lang/String;",
+                                &[item],
+                                rt,
+                            )
+                            .ok()
+                            .flatten()
+                            .and_then(|v| heap_string(rt, v))
+                            .unwrap_or_else(|| {
+                                let st = lock(state);
+                                stringify(rt, &st, item).to_ascii_lowercase()
+                            });
+                        values.push(label);
+                    }
+                }
+                if !values.is_empty() {
+                    rt.property_possible_values
+                        .insert(prop_handle.0, (prop_name.clone(), values.clone()));
                     entries.push((prop_name, values));
                 }
             }
@@ -6544,10 +6713,17 @@ fn register_default_mod_shims_with_state(
         let mut st = lock(state);
         Ok(Some(alloc_block_state(rt, &mut st, JValue::Null, false, Vec::new())))
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/properties/Property", "getName", "()Ljava/lang/String;", |state, rt, args| {
+    reg_ctx(loader, &state, &mut count, "net/minecraft/world/level/block/state/properties/Property", "getName", "()Ljava/lang/String;", |loader, state, rt, args| {
         let handle = recv_handle(args)?;
-        let name = lock(state).properties.get(&handle.0).cloned().ok_or_else(|| "Property.getName on non-property".to_owned())?;
-        Ok(Some(JValue::Ref(rt.heap.alloc_string(name))))
+        if let Some(name) = lock(state).properties.get(&handle.0).cloned() {
+            return Ok(Some(JValue::Ref(rt.heap.alloc_string(name))));
+        }
+        if let Some(field_val) = loader.get_instance_field_by_name(handle, "name", rt)
+            && let Some(name) = heap_string(rt, field_val)
+        {
+            return Ok(Some(JValue::Ref(rt.heap.alloc_string(name))));
+        }
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(String::new()))))
     });
     for owner in ["net/minecraft/world/level/block/Block", "net/minecraft/world/level/block/state/BlockBehaviour"] {
         reg_ctx(loader, &state, &mut count, owner, "<init>", "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V", |loader, _state, rt, args| {
@@ -6637,11 +6813,18 @@ fn register_default_mod_shims_with_state(
         let value = st.block_states.get(&handle.0).and_then(|data| data.props.iter().find(|(k, _, _)| *k == key).map(|(_, _, v)| *v)).unwrap_or(JValue::Null);
         Ok(Some(value))
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/BlockState", "setValue", "(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;", |state, rt, args| {
+    reg_ctx(loader, &state, &mut count, "net/minecraft/world/level/block/state/BlockState", "setValue", "(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;", |loader, state, rt, args| {
         let handle = recv_handle(args)?;
         let property = args.get(1).copied().unwrap_or(JValue::Null);
         let value = args.get(2).copied().unwrap_or(JValue::Null);
+        let lifted_prop_name = property
+            .as_ref()
+            .and_then(|h| loader.get_instance_field_by_name(h, "name", rt))
+            .and_then(|v| heap_string(rt, v));
         let mut st = lock(state);
+        if let (Some(h), Some(name)) = (property.as_ref(), lifted_prop_name) {
+            st.properties.entry(h.0).or_insert(name);
+        }
         let data = st.block_states.get(&handle.0).cloned().ok_or_else(|| "BlockState.setValue on non-state".to_owned())?;
         let key = property_key(&st, property);
         let mut props = data.props.clone();
@@ -7083,11 +7266,6 @@ fn register_default_mod_shims_with_state(
         Ok(None)
     });
     reg(loader, &state, &mut count, "net/minecraft/world/item/BlockItem", "<init>", "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V", |_, _, _| Ok(None));
-    reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/properties/Property", "getName", "()Ljava/lang/String;", |state, rt, args| {
-        let handle = recv_handle(args)?;
-        let name = lock(state).properties.get(&handle.0).cloned().unwrap_or_default();
-        Ok(Some(JValue::Ref(rt.heap.alloc_string(name))))
-    });
 
     // ---- Shim Pack #3: DataComponentType builder / TagKey / tags ----
     reg(loader, &state, &mut count, "net/minecraft/tags/TagKey", "create", "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/tags/TagKey;", |state, rt, args| {
@@ -7150,6 +7328,37 @@ fn register_default_mod_shims_with_state(
     });
 
     // ---- Shim Pack #3: reflection / logging / mod list / event bus / minecraft singleton ----
+    reg_ctx(loader, &state, &mut count, "java/lang/Class", "getSuperclass", "()Ljava/lang/Class;", |loader, _, rt, args| {
+        let class_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Class.getSuperclass receiver missing".to_owned())?;
+        let Some(class_name) = loader.class_name_of_object(class_handle).map(str::to_owned) else {
+            return Ok(Some(JValue::Null));
+        };
+        match loader.superclass_of(&class_name) {
+            Some(super_name) => Ok(Some(loader.class_object_for_name(&super_name, rt))),
+            None => Ok(Some(JValue::Null)),
+        }
+    });
+    reg_ctx(loader, &state, &mut count, "java/lang/Class", "getComponentType", "()Ljava/lang/Class;", |loader, _, rt, args| {
+        let class_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Class.getComponentType receiver missing".to_owned())?;
+        let Some(class_name) = loader.class_name_of_object(class_handle).map(str::to_owned) else {
+            return Ok(Some(JValue::Null));
+        };
+        if let Some(rest) = class_name.strip_prefix('[') {
+            let component = rest
+                .strip_prefix('L')
+                .and_then(|s| s.strip_suffix(';'))
+                .unwrap_or(rest);
+            return Ok(Some(loader.class_object_for_name(component, rt)));
+        }
+        Ok(Some(loader.class_object_for_name("java/lang/Object", rt)))
+    });
+    for method in ["newInstance", "newArray"] {
+        reg(loader, &state, &mut count, "java/lang/reflect/Array", method, "(Ljava/lang/Class;I)Ljava/lang/Object;", |_, rt, args| {
+            let len = i32_arg(args, 1)?.max(0) as usize;
+            let elems = vec![JValue::Null; len];
+            Ok(Some(alloc_object_array(rt, &elems)))
+        });
+    }
     reg_ctx(loader, &state, &mut count, "java/lang/Class", "getDeclaredConstructor", "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;", |loader, state, rt, args| {
         let class_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "getDeclaredConstructor class missing".to_owned())?;
         let class_name = loader.class_name_of_object(class_handle).ok_or_else(|| "getDeclaredConstructor on non-Class".to_owned())?.to_owned();
@@ -9295,6 +9504,21 @@ fn register_pack4_shims(
             }
             Ok(None)
         });
+        if owner == "java/util/EnumMap" {
+            reg(loader, state, count, owner, "<init>", "(Ljava/lang/Class;)V", |state, _, args| {
+                let handle = recv_handle(args)?;
+                lock(state).maps.insert(handle.0, HashMap::new());
+                Ok(None)
+            });
+            reg(loader, state, count, owner, "put", "(Ljava/lang/Enum;Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
+                let handle = recv_handle(args)?;
+                let value = args.get(2).copied().unwrap_or(JValue::Null);
+                let mut st = lock(state);
+                let key = key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null));
+                let old = st.maps.entry(handle.0).or_default().insert(key, value);
+                Ok(Some(old.unwrap_or(JValue::Null)))
+            });
+        }
         reg(loader, state, count, owner, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
             let handle = recv_handle(args)?;
             let value = args.get(2).copied().unwrap_or(JValue::Null);
@@ -9349,7 +9573,7 @@ fn register_pack4_shims(
                 Some(existing) if !is_null_value(existing) => existing,
                 _ => {
                     map.insert(key, value);
-                    value
+                    JValue::Null
                 }
             };
             Ok(Some(old))
@@ -11224,7 +11448,10 @@ fn register_pack4_shims(
     });
     reg_ctx(loader, state, count, "java/lang/Class", "getEnumConstants", "()[Ljava/lang/Object;", |loader, state, rt, args| {
         let class_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "getEnumConstants class missing".to_owned())?;
-        let class_name = loader.class_name_of_handle(class_handle, rt).unwrap_or_else(|| "java/lang/Object".to_owned());
+        let class_name = loader
+            .class_name_of_object(class_handle)
+            .map(str::to_owned)
+            .unwrap_or_else(|| "java/lang/Object".to_owned());
         let values_desc = format!("()[L{class_name};");
         let values = loader
             .invoke_static(&class_name, "values", &values_desc, &[], rt)
