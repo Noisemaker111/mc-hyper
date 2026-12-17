@@ -86,6 +86,10 @@ pub struct PackContentRegistry {
     /// Block id (`<ns>:<path>`) -> normal-mining item drops parsed from
     /// `data/<ns>/loot_table/blocks/<path>.json` (last-writer-wins).
     pub block_drops: BTreeMap<String, Vec<BlockDropRule>>,
+    /// Canonical 1.21.1 synced registry id -> sorted, deduped canonical
+    /// entry ids (`<ns>:<path>`) discovered purely from paths under
+    /// `data/<ns>/{damage_type,worldgen/biome,...}/*.json`.
+    pub synced_registries: BTreeMap<String, Vec<String>>,
     /// Unique canonical loot-table ids seen.
     pub loot_table_count: usize,
     /// `.jar` / `.zip` archives scanned.
@@ -238,6 +242,7 @@ struct Partial {
     dimensions: BTreeSet<String>,
     loot_tables: BTreeSet<String>,
     block_drops: BTreeMap<String, Vec<BlockDropRule>>,
+    synced_registries: BTreeMap<String, BTreeSet<String>>,
     unparseable_recipes: usize,
 }
 
@@ -253,6 +258,12 @@ impl Partial {
         self.loot_tables.extend(other.loot_tables);
         for (block_id, drops) in other.block_drops {
             self.block_drops.insert(block_id, drops);
+        }
+        for (registry_id, entries) in other.synced_registries {
+            self.synced_registries
+                .entry(registry_id)
+                .or_default()
+                .extend(entries);
         }
         self.unparseable_recipes += other.unparseable_recipes;
     }
@@ -287,6 +298,7 @@ enum EntryKind {
     Tag,
     Dimension,
     LootTable,
+    SyncedRegistry(&'static str),
 }
 
 fn classify(name: &str) -> Option<(EntryKind, String)> {
@@ -331,6 +343,50 @@ fn classify(name: &str) -> Option<(EntryKind, String)> {
                 "loot_table" | "loot_tables" => {
                     Some((EntryKind::LootTable, prefixed(ns, 3)))
                 }
+                "worldgen" if segs.get(3) == Some(&"biome") && segs.len() >= 5 => Some((
+                    EntryKind::SyncedRegistry("minecraft:worldgen/biome"),
+                    prefixed(ns, 4),
+                )),
+                "damage_type" => Some((
+                    EntryKind::SyncedRegistry("minecraft:damage_type"),
+                    prefixed(ns, 3),
+                )),
+                "dimension_type" => Some((
+                    EntryKind::SyncedRegistry("minecraft:dimension_type"),
+                    prefixed(ns, 3),
+                )),
+                "painting_variant" => Some((
+                    EntryKind::SyncedRegistry("minecraft:painting_variant"),
+                    prefixed(ns, 3),
+                )),
+                "banner_pattern" => Some((
+                    EntryKind::SyncedRegistry("minecraft:banner_pattern"),
+                    prefixed(ns, 3),
+                )),
+                "wolf_variant" => Some((
+                    EntryKind::SyncedRegistry("minecraft:wolf_variant"),
+                    prefixed(ns, 3),
+                )),
+                "trim_material" => Some((
+                    EntryKind::SyncedRegistry("minecraft:trim_material"),
+                    prefixed(ns, 3),
+                )),
+                "trim_pattern" => Some((
+                    EntryKind::SyncedRegistry("minecraft:trim_pattern"),
+                    prefixed(ns, 3),
+                )),
+                "enchantment" => Some((
+                    EntryKind::SyncedRegistry("minecraft:enchantment"),
+                    prefixed(ns, 3),
+                )),
+                "jukebox_song" => Some((
+                    EntryKind::SyncedRegistry("minecraft:jukebox_song"),
+                    prefixed(ns, 3),
+                )),
+                "chat_type" => Some((
+                    EntryKind::SyncedRegistry("minecraft:chat_type"),
+                    prefixed(ns, 3),
+                )),
                 _ => None,
             }
         }
@@ -419,6 +475,12 @@ fn scan_archive_bytes(jar: &[u8], out: &mut Partial) {
                 }
                 EntryKind::Dimension => {
                     out.dimensions.insert(id);
+                }
+                EntryKind::SyncedRegistry(registry_id) => {
+                    out.synced_registries
+                        .entry(registry_id.to_owned())
+                        .or_default()
+                        .insert(id);
                 }
                 EntryKind::LootTable | EntryKind::Recipe | EntryKind::Tag => {}
             }
@@ -879,6 +941,12 @@ fn scan_loose_dir(dir: &Path, out: &mut Partial) {
             EntryKind::Dimension => {
                 out.dimensions.insert(id);
             }
+            EntryKind::SyncedRegistry(registry_id) => {
+                out.synced_registries
+                    .entry(registry_id.to_owned())
+                    .or_default()
+                    .insert(id);
+            }
             EntryKind::LootTable => {
                 out.loot_tables.insert(id.clone());
                 if let Some(block_id) = block_id_from_loot_table_id(&id)
@@ -1182,8 +1250,8 @@ fn ensure_cache_outside_pack(pack_or_mods_dir: &Path, cache_dir: &Path) -> Resul
 // ------------------------------------------------------------ binary codec
 
 const CACHE_MAGIC: &[u8; 8] = b"MCHREG01";
-const CACHE_VERSION: u8 = 3;
-const CACHE_HEADER_LEN: usize = 8 + 1 + 32 + 11 * 8;
+const CACHE_VERSION: u8 = 4;
+const CACHE_HEADER_LEN: usize = 8 + 1 + 32 + 12 * 8;
 const CACHE_TRAILER_LEN: usize = 8;
 
 fn mix64(mut x: u64) -> u64 {
@@ -1242,7 +1310,8 @@ fn encode_registry(
         + registry.recipes.len() * 128
         + registry.shaped_patterns.len() * 160
         + registry.tags.len() * 64
-        + registry.dimensions.len() * 28;
+        + registry.dimensions.len() * 28
+        + registry.synced_registries.len() * 64;
     let mut out = Vec::with_capacity(estimated);
     out.extend_from_slice(CACHE_MAGIC);
     out.push(CACHE_VERSION);
@@ -1258,6 +1327,7 @@ fn encode_registry(
     out.extend_from_slice(&(registry.dimensions.len() as u64).to_le_bytes());
     out.extend_from_slice(&(registry.shaped_patterns.len() as u64).to_le_bytes());
     out.extend_from_slice(&(registry.block_drops.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(registry.synced_registries.len() as u64).to_le_bytes());
 
     for block in &registry.blocks {
         write_str(&mut out, block);
@@ -1304,6 +1374,13 @@ fn encode_registry(
             write_str(&mut out, &drop.item_id);
             out.extend_from_slice(&drop.min_count.to_le_bytes());
             out.extend_from_slice(&drop.max_count.to_le_bytes());
+        }
+    }
+    for (registry_id, entries) in &registry.synced_registries {
+        write_str(&mut out, registry_id);
+        write_varint(&mut out, entries.len() as u64);
+        for entry in entries {
+            write_str(&mut out, entry);
         }
     }
 
@@ -1462,6 +1539,7 @@ fn decode_registry(
     let (dims_len, dims_min) = checked_count(reader.u64()?, 1)?;
     let (patterns_len, patterns_min) = checked_count(reader.u64()?, 4)?;
     let (drops_len, drops_min) = checked_count(reader.u64()?, 2)?;
+    let (synced_len, synced_min) = checked_count(reader.u64()?, 2)?;
 
     let total_min = blocks_min
         .checked_add(items_min)
@@ -1470,6 +1548,7 @@ fn decode_registry(
         .and_then(|v| v.checked_add(dims_min))
         .and_then(|v| v.checked_add(patterns_min))
         .and_then(|v| v.checked_add(drops_min))
+        .and_then(|v| v.checked_add(synced_min))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "total size overflow"))?;
     if total_min > reader.remaining() {
         return Err(io::Error::new(
@@ -1603,6 +1682,23 @@ fn decode_registry(
         block_drops.insert(block_id, rules);
     }
 
+    let mut synced_registries = BTreeMap::new();
+    for _ in 0..synced_len {
+        let registry_id = reader.string()?;
+        let entries_len = reader.varint()?;
+        if entries_len > reader.remaining() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "synced registry entry count exceeds remaining bytes",
+            ));
+        }
+        let mut entries = Vec::with_capacity(entries_len);
+        for _ in 0..entries_len {
+            entries.push(reader.string()?);
+        }
+        synced_registries.insert(registry_id, entries);
+    }
+
     if reader.remaining() != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1618,6 +1714,7 @@ fn decode_registry(
         tags,
         dimensions,
         block_drops,
+        synced_registries,
         loot_table_count,
         jars_scanned,
         unparseable_recipes,
@@ -1796,6 +1893,11 @@ pub fn extract_pack_content_registry_with_base_jars(
         tags,
         dimensions: merged.dimensions.into_iter().collect(),
         block_drops: merged.block_drops,
+        synced_registries: merged
+            .synced_registries
+            .into_iter()
+            .map(|(registry_id, entries)| (registry_id, entries.into_iter().collect()))
+            .collect(),
         loot_table_count: merged.loot_tables.len(),
         jars_scanned,
         unparseable_recipes: merged.unparseable_recipes,
@@ -1919,6 +2021,20 @@ mod tests {
         );
         assert!(check("assets/ns/textures/thing.json").is_none());
         assert!(check("data/ns/advancement/recipe/x.json").is_none());
+        assert_eq!(
+            check("data/ns/worldgen/biome/deep/cave.json"),
+            Some((
+                EntryKind::SyncedRegistry("minecraft:worldgen/biome"),
+                "ns:deep/cave".to_string()
+            ))
+        );
+        assert_eq!(
+            check("data/ns/damage_type/fire.json"),
+            Some((
+                EntryKind::SyncedRegistry("minecraft:damage_type"),
+                "ns:fire".to_string()
+            ))
+        );
     }
 
     #[test]
@@ -2036,6 +2152,10 @@ mod tests {
                     min_count: 2,
                     max_count: 4,
                 }],
+            )]),
+            synced_registries: BTreeMap::from([(
+                "minecraft:damage_type".to_string(),
+                vec!["minecraft:generic".to_string(), "ns:custom".to_string()],
             )]),
             loot_table_count: 5,
             jars_scanned: 2,

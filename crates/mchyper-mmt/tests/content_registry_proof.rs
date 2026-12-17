@@ -473,6 +473,7 @@ fn assert_registry_fields_equal(a: &PackContentRegistry, b: &PackContentRegistry
     assert_eq!(a.shaped_patterns, b.shaped_patterns);
     assert_eq!(a.tags, b.tags);
     assert_eq!(a.dimensions, b.dimensions);
+    assert_eq!(a.synced_registries, b.synced_registries);
     assert_eq!(a.loot_table_count, b.loot_table_count);
     assert_eq!(a.jars_scanned, b.jars_scanned);
     assert_eq!(a.unparseable_recipes, b.unparseable_recipes);
@@ -872,6 +873,139 @@ fn find_real_server_mojang_jar() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
+// ------------------------------------------------------------ synced datapack registries
+
+#[test]
+fn synthetic_synced_registries_extract_sorted_deduped_and_survive_cache() {
+    let root = temp_dir("synced-registries");
+    let cache_dir = cache_dir_for("synced-registries");
+    let base_dir = root.join("base");
+    std::fs::create_dir_all(&base_dir).expect("create base dir");
+    let base_jar = base_dir.join("server-mojang.jar");
+    write_stored_zip(
+        &base_jar,
+        &[
+            ("data/minecraft/worldgen/biome/plains.json", b"{}"),
+            ("data/minecraft/damage_type/generic.json", b"{}"),
+            ("data/minecraft/painting_variant/kebab.json", b"{}"),
+            ("data/minecraft/enchantment/unbreaking.json", b"{}"),
+            ("data/minecraft/banner_pattern/base.json", b"{}"),
+            ("data/minecraft/dimension_type/overworld.json", b"{}"),
+        ],
+    );
+    write_stored_zip(
+        &root.join("mods").join("syncedmod.jar"),
+        &[
+            ("data/minecraft/damage_type/generic.json", b"{}"),
+            ("data/minecraft/damage_type/zeta.json", b"{}"),
+            ("data/minecraft/damage_type/alpha.json", b"{}"),
+            ("data/modns/worldgen/biome/rainforest.json", b"{}"),
+            ("data/modns/worldgen/biome/arctic.json", b"{}"),
+            ("data/modns/worldgen/biome/rainforest.json", b"{}"),
+            ("data/modns/damage_type/frostbite.json", b"{}"),
+            ("data/modns/painting_variant/mod_art.json", b"{}"),
+            ("data/modns/enchantment/soul_steal.json", b"{}"),
+            ("data/modns/banner_pattern/mod_banner.json", b"{}"),
+            ("data/modns/dimension_type/mod_dim.json", b"{}"),
+            // Related registries that must also classify purely from paths.
+            ("data/modns/wolf_variant/ember.json", b"{}"),
+            ("data/modns/trim_material/ruby.json", b"{}"),
+            ("data/modns/trim_pattern/spiral.json", b"{}"),
+            ("data/modns/jukebox_song/anthem.json", b"{}"),
+            ("data/modns/chat_type/whisper.json", b"{}"),
+        ],
+    );
+
+    let single_base = std::slice::from_ref(&base_jar);
+    let cold = load_or_extract_pack_content_registry_with_base_jars(&root, single_base, &cache_dir)
+        .expect("cold synced-registry extract");
+    assert!(!cold.cache_hit, "first run must be a cold miss");
+    let registry = &cold.registry;
+    let synced = &registry.synced_registries;
+
+    let expected_damage = vec![
+        "minecraft:generic".to_owned(),
+        "minecraft:alpha".to_owned(),
+        "minecraft:zeta".to_owned(),
+        "modns:frostbite".to_owned(),
+    ];
+    let mut expected_damage_sorted = expected_damage.clone();
+    expected_damage_sorted.sort();
+    assert_eq!(
+        synced.get("minecraft:damage_type"),
+        Some(&expected_damage_sorted),
+        "damage_type entries sorted and deduped across base+mod jars"
+    );
+    assert_eq!(
+        synced.get("minecraft:worldgen/biome"),
+        Some(&vec![
+            "minecraft:plains".to_owned(),
+            "modns:arctic".to_owned(),
+            "modns:rainforest".to_owned(),
+        ])
+    );
+    assert_eq!(
+        synced.get("minecraft:painting_variant"),
+        Some(&vec![
+            "minecraft:kebab".to_owned(),
+            "modns:mod_art".to_owned(),
+        ])
+    );
+    assert_eq!(
+        synced.get("minecraft:enchantment"),
+        Some(&vec![
+            "minecraft:unbreaking".to_owned(),
+            "modns:soul_steal".to_owned(),
+        ])
+    );
+    assert_eq!(
+        synced.get("minecraft:banner_pattern"),
+        Some(&vec![
+            "minecraft:base".to_owned(),
+            "modns:mod_banner".to_owned(),
+        ])
+    );
+    assert_eq!(
+        synced.get("minecraft:dimension_type"),
+        Some(&vec![
+            "minecraft:overworld".to_owned(),
+            "modns:mod_dim".to_owned(),
+        ])
+    );
+    assert_eq!(
+        synced.get("minecraft:wolf_variant"),
+        Some(&vec!["modns:ember".to_owned()])
+    );
+    assert_eq!(
+        synced.get("minecraft:trim_material"),
+        Some(&vec!["modns:ruby".to_owned()])
+    );
+    assert_eq!(
+        synced.get("minecraft:trim_pattern"),
+        Some(&vec!["modns:spiral".to_owned()])
+    );
+    assert_eq!(
+        synced.get("minecraft:jukebox_song"),
+        Some(&vec!["modns:anthem".to_owned()])
+    );
+    assert_eq!(
+        synced.get("minecraft:chat_type"),
+        Some(&vec!["modns:whisper".to_owned()])
+    );
+
+    let warm = load_or_extract_pack_content_registry_with_base_jars(&root, single_base, &cache_dir)
+        .expect("warm synced-registry cache load");
+    assert!(warm.cache_hit, "second run must hit v4 cache");
+    assert_eq!(
+        warm.registry.synced_registries, cold.registry.synced_registries,
+        "synced_registries must survive v4 cache encode/decode"
+    );
+    assert_registry_fields_equal(&cold.registry, &warm.registry);
+
+    cleanup(&cache_dir);
+    cleanup(&root);
+}
+
 #[test]
 fn real_vanilla_1_21_1_server_jar_extraction_proof() {
     let Some(jar) = find_real_server_mojang_jar() else {
@@ -921,6 +1055,34 @@ fn real_vanilla_1_21_1_server_jar_extraction_proof() {
         "expected >= 800 real vanilla block loot tables, got {}",
         registry.block_drops.len()
     );
+    let synced_count = |registry_id: &str| {
+        registry
+            .synced_registries
+            .get(registry_id)
+            .map_or(0, Vec::len)
+    };
+    let biomes = synced_count("minecraft:worldgen/biome");
+    let damage_types = synced_count("minecraft:damage_type");
+    let painting_variants = synced_count("minecraft:painting_variant");
+    let enchantments = synced_count("minecraft:enchantment");
+    let dimension_types = synced_count("minecraft:dimension_type");
+    assert!(biomes >= 50, "worldgen/biome entries={biomes}");
+    assert!(damage_types >= 40, "damage_type entries={damage_types}");
+    assert!(
+        painting_variants >= 30,
+        "painting_variant entries={painting_variants}"
+    );
+    assert!(enchantments >= 30, "enchantment entries={enchantments}");
+    assert!(
+        dimension_types >= 3,
+        "dimension_type entries={dimension_types}"
+    );
+    for entries in registry.synced_registries.values() {
+        let mut sorted = entries.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(&sorted, entries, "synced registry entries sorted+deduped");
+    }
     assert_eq!(
         registry.block_drops.get("minecraft:stone").map(|v| (v[0].item_id.as_str(), v[0].min_count)),
         Some(("minecraft:cobblestone", 1))
@@ -942,12 +1104,17 @@ fn real_vanilla_1_21_1_server_jar_extraction_proof() {
         Some(("minecraft:oak_log", 1))
     );
     println!(
-        "real_vanilla_1_21_1: recipes={} tags={} block_drops={} blocks={} items={}",
+        "real_vanilla_1_21_1: recipes={} tags={} block_drops={} blocks={} items={} synced_biome={} synced_damage={} synced_painting={} synced_enchantment={} synced_dimension_type={}",
         registry.recipes.len(),
         registry.tags.len(),
         registry.block_drops.len(),
         registry.blocks.len(),
-        registry.items.len()
+        registry.items.len(),
+        biomes,
+        damage_types,
+        painting_variants,
+        enchantments,
+        dimension_types
     );
     cleanup(&root);
 }

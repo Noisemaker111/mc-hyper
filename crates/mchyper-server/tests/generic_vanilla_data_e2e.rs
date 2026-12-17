@@ -238,6 +238,12 @@ fn real_config_client_receives_exact_jar_ingested_tags_and_recipes() {
                 "data/minecraft/tags/fluid/lava.json",
                 br#"{"values":["minecraft:lava","minecraft:flowing_lava"]}"#,
             ),
+            ("data/minecraft/damage_type/custom_damage.json", b"{}"),
+            (
+                "data/minecraft/painting_variant/custom_painting.json",
+                b"{}",
+            ),
+            ("data/modns/worldgen/biome/modded_biome.json", b"{}"),
         ],
     );
 
@@ -247,6 +253,31 @@ fn real_config_client_receives_exact_jar_ingested_tags_and_recipes() {
     assert!(registry.tags.contains_key("block/minecraft:generic_blocks"));
     assert!(registry.tags.contains_key("item/minecraft:generic_items"));
     assert!(registry.tags.contains_key("fluid/minecraft:generic_fluids"));
+    assert_eq!(
+        registry
+            .synced_registries
+            .get("minecraft:damage_type")
+            .map(Vec::as_slice),
+        Some(["minecraft:custom_damage".to_owned()].as_slice())
+    );
+    assert_eq!(
+        registry
+            .synced_registries
+            .get("minecraft:painting_variant")
+            .map(Vec::as_slice),
+        Some(["minecraft:custom_painting".to_owned()].as_slice())
+    );
+    assert_eq!(
+        registry
+            .synced_registries
+            .get("minecraft:worldgen/biome")
+            .map(Vec::as_slice),
+        Some(["modns:modded_biome".to_owned()].as_slice())
+    );
+    assert_eq!(
+        mchyper_server::vanilla_session::registry_entry_counts(Some(&registry)),
+        (2, 1)
+    );
 
     let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
         content_registry: Some(Arc::new(registry)),
@@ -293,12 +324,55 @@ fn real_config_client_receives_exact_jar_ingested_tags_and_recipes() {
     assert_eq!(sync_frame.packet_id, CONFIG_CUSTOM_PAYLOAD_S2C_ID);
 
     client.send(&SelectKnownPacksC2S { packs: packs.packs });
+    let mut registry_packets = Vec::new();
     for _ in 0..11 {
         let registry_packet: RegistryDataS2C = client.read_typed();
         assert!(!registry_packet.entries.is_empty());
+        registry_packets.push(registry_packet);
     }
     let tags: UpdateTagsS2C = client.read_typed();
     let _finish: FinishConfiguration = client.read_typed();
+
+    // Datapack synced registries from the base JAR are merged into the
+    // real Configuration RegistryDataS2C burst over TCP with known-pack
+    // (None) NBT data; modded non-vanilla entries are not fabricated.
+    let registry_packet = |registry_id: &str| {
+        registry_packets
+            .iter()
+            .find(|packet| packet.registry_id == registry_id)
+            .unwrap_or_else(|| panic!("missing registry packet {registry_id}"))
+    };
+    let damage = registry_packet("minecraft:damage_type");
+    let custom_damage = damage
+        .entries
+        .iter()
+        .find(|entry| entry.id == "minecraft:custom_damage")
+        .expect("custom minecraft:damage_type merged into RegistryDataS2C");
+    assert_eq!(custom_damage.nbt_data, None, "known-pack entry carries no wire NBT");
+    assert_eq!(
+        damage
+            .entries
+            .iter()
+            .filter(|entry| entry.id == "minecraft:custom_damage")
+            .count(),
+        1,
+        "merged entry must be deduplicated"
+    );
+    let painting = registry_packet("minecraft:painting_variant");
+    let custom_painting = painting
+        .entries
+        .iter()
+        .find(|entry| entry.id == "minecraft:custom_painting")
+        .expect("custom minecraft:painting_variant merged into RegistryDataS2C");
+    assert_eq!(custom_painting.nbt_data, None);
+    let biomes = registry_packet("minecraft:worldgen/biome");
+    assert!(
+        !biomes
+            .entries
+            .iter()
+            .any(|entry| entry.id == "modns:modded_biome"),
+        "modded non-vanilla biome must not be appended without valid NBT"
+    );
 
     // Exact JAR-ingested tags (not the hand-typed core gameplay fallback).
     let registry_entries = |registry_id: &str| {
