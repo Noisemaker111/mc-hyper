@@ -22,7 +22,9 @@ use mchyper_proto::gameplay_1_21_1::{
     RemoveEntitiesS2C, SetHealthS2C, SetHeldItemC2S, SetPlayerPositionC2S, SpawnEntityS2C,
 };
 use mchyper_proto::interaction_1_21_1::{InteractAction, InteractEntityC2S};
-use mchyper_proto::modded_sync::ContainerSetSlotS2C;
+use mchyper_proto::modded_sync::{
+    ClickContainerC2S, CloseContainerC2S, ContainerSetSlotS2C, OpenScreenS2C,
+};
 use mchyper_proto::packets::{
     AcknowledgeFinishConfiguration, BlockUpdate, FinishConfiguration, Handshake, LoginAcknowledged,
     LoginStart, LoginSuccess, Packet, SetCompression, SynchronizePlayerPosition,
@@ -725,4 +727,509 @@ fn live_furnace_load_ticks_smelt_and_take_delivers_stone() {
 
     alice.disconnect();
     server.shutdown();
+}
+
+#[test]
+fn live_crafting_table_and_furnace_gui_open_click_and_take_output() {
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        bind_addr: "127.0.0.1:0".to_owned(),
+        desktop_join: false,
+        multiplayer_visibility: true,
+        live_tick_interval_ms: Some(20),
+        survival_broadcasts: true,
+        ..VanillaSessionConfig::default()
+    })
+    .expect("start survival session server");
+    let addr = server.addr();
+
+    let mut alice = SurvivalClient::connect(addr);
+    let (_alice_id, _) = alice.join_play("GuiTester");
+
+    const CRAFTING_TABLE_STATE: i32 = 4277;
+    const FURNACE_STATE: i32 = 4295;
+    let table_pos = WireBlockPos::new(4, 64, 4);
+    let furnace_pos = WireBlockPos::new(6, 64, 6);
+
+    // 1) Place a crafting table via UseItemOnC2S and right-click it.
+    alice.send_chat_command("give minecraft:crafting_table 1");
+    let (give_table, _, _) = alice.read_chat_with_effects("/give crafting_table reply");
+    assert!(
+        give_table.contains("/give: gave 1xminecraft:crafting_table"),
+        "expected crafting table in inventory, got: {give_table}"
+    );
+    alice.send(&SetHeldItemC2S { slot: 0 });
+    alice.send(&UseItemOnC2S {
+        hand: 0,
+        location: table_pos,
+        face: 1,
+        cursor_x: 0.5,
+        cursor_y: 1.0,
+        cursor_z: 0.5,
+        inside_block: false,
+        sequence: 20,
+    });
+    let ack: AcknowledgeBlockChangeS2C = alice.read_until("crafting table place ack");
+    assert_eq!(ack.sequence, 20);
+    let mut saw_table_block = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !saw_table_block {
+        let frame = alice.read_raw();
+        if frame.packet_id == BlockUpdate::ID {
+            let update = BlockUpdate::decode(&frame.payload).expect("decode BlockUpdate");
+            if update.pos == table_pos && update.block_state_id == CRAFTING_TABLE_STATE {
+                saw_table_block = true;
+            }
+        } else if frame.packet_id == PlayKeepAliveS2C::ID
+            && let Ok(ka) = PlayKeepAliveS2C::decode(&frame.payload)
+        {
+            alice.send(&PlayKeepAliveC2S {
+                keep_alive_id: ka.keep_alive_id,
+            });
+        }
+    }
+    assert!(saw_table_block, "expected placed crafting_table block update");
+
+    alice.send(&UseItemOnC2S {
+        hand: 0,
+        location: table_pos,
+        face: 1,
+        cursor_x: 0.5,
+        cursor_y: 1.0,
+        cursor_z: 0.5,
+        inside_block: false,
+        sequence: 21,
+    });
+    let ack: AcknowledgeBlockChangeS2C = alice.read_until("crafting table interact ack");
+    assert_eq!(ack.sequence, 21);
+    let crafting_open: OpenScreenS2C = alice.read_until("crafting table OpenScreenS2C");
+    assert_eq!(crafting_open.window_type, 11);
+    assert!(
+        crafting_open
+            .title_nbt
+            .windows(b"Crafting".len())
+            .any(|window| window == b"Crafting"),
+        "expected Crafting title NBT, got {:?}",
+        crafting_open.title_nbt
+    );
+    let crafting_window_id =
+        u8::try_from(crafting_open.window_id).expect("crafting window id fits u8");
+    alice.send(&CloseContainerC2S {
+        window_id: crafting_window_id,
+    });
+
+    // 2) Place a furnace via UseItemOnC2S and load it at its block position.
+    alice.send_chat_command("give minecraft:furnace 1");
+    let (give_furnace, _, _) = alice.read_chat_with_effects("/give furnace reply");
+    assert!(
+        give_furnace.contains("/give: gave 1xminecraft:furnace"),
+        "expected furnace in inventory, got: {give_furnace}"
+    );
+    alice.send(&SetHeldItemC2S { slot: 0 });
+    alice.send(&UseItemOnC2S {
+        hand: 0,
+        location: furnace_pos,
+        face: 1,
+        cursor_x: 0.5,
+        cursor_y: 1.0,
+        cursor_z: 0.5,
+        inside_block: false,
+        sequence: 22,
+    });
+    let ack: AcknowledgeBlockChangeS2C = alice.read_until("furnace place ack");
+    assert_eq!(ack.sequence, 22);
+    let mut saw_furnace_block = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !saw_furnace_block {
+        let frame = alice.read_raw();
+        if frame.packet_id == BlockUpdate::ID {
+            let update = BlockUpdate::decode(&frame.payload).expect("decode BlockUpdate");
+            if update.pos == furnace_pos && update.block_state_id == FURNACE_STATE {
+                saw_furnace_block = true;
+            }
+        } else if frame.packet_id == PlayKeepAliveS2C::ID
+            && let Ok(ka) = PlayKeepAliveS2C::decode(&frame.payload)
+        {
+            alice.send(&PlayKeepAliveC2S {
+                keep_alive_id: ka.keep_alive_id,
+            });
+        }
+    }
+    assert!(saw_furnace_block, "expected placed furnace block update");
+
+    // Stand on the furnace block so /furnace load targets its position.
+    alice.send(&SetPlayerPositionC2S {
+        x: f64::from(furnace_pos.x) + 0.5,
+        y: f64::from(furnace_pos.y),
+        z: f64::from(furnace_pos.z) + 0.5,
+        on_ground: true,
+    });
+    alice.send_chat_command("inv");
+    let _: SystemChatMessageS2C = alice.read_until("position applied barrier");
+    alice.send_chat_command("furnace load minecraft:cobblestone minecraft:coal");
+    let (load_text, _, _) = alice.read_chat_with_effects("/furnace load reply");
+    assert!(
+        load_text.contains("/furnace load:")
+            && load_text.contains("(6,64,6)")
+            && load_text.contains("input=minecraft:cobblestone")
+            && load_text.contains("fuel=minecraft:coal"),
+        "expected furnace loaded at (6,64,6), got: {load_text}"
+    );
+
+    // 3) Right-click the furnace -> OpenScreenS2C(13) + live slot syncs.
+    alice.send(&UseItemOnC2S {
+        hand: 0,
+        location: furnace_pos,
+        face: 1,
+        cursor_x: 0.5,
+        cursor_y: 1.0,
+        cursor_z: 0.5,
+        inside_block: false,
+        sequence: 23,
+    });
+    let ack: AcknowledgeBlockChangeS2C = alice.read_until("furnace open ack");
+    assert_eq!(ack.sequence, 23);
+    let furnace_open: OpenScreenS2C = alice.read_until("furnace OpenScreenS2C");
+    assert_eq!(furnace_open.window_type, 13);
+    assert!(
+        furnace_open
+            .title_nbt
+            .windows(b"Furnace".len())
+            .any(|window| window == b"Furnace"),
+        "expected Furnace title NBT, got {:?}",
+        furnace_open.title_nbt
+    );
+    let furnace_window_id = u8::try_from(furnace_open.window_id).expect("furnace id fits u8");
+    let mut initial_slots: Vec<ContainerSetSlotS2C> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && initial_slots.len() < 3 {
+        let frame = alice.read_raw();
+        match frame.packet_id {
+            x if x == PlayKeepAliveS2C::ID => {
+                if let Ok(ka) = PlayKeepAliveS2C::decode(&frame.payload) {
+                    alice.send(&PlayKeepAliveC2S {
+                        keep_alive_id: ka.keep_alive_id,
+                    });
+                }
+            }
+            x if x == ContainerSetSlotS2C::ID => {
+                let slot = ContainerSetSlotS2C::decode(&frame.payload).expect("decode slot");
+                if slot.window_id == i8::try_from(furnace_window_id).unwrap_or(0) {
+                    initial_slots.push(slot);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(initial_slots.len(), 3, "expected 3 live furnace slot syncs");
+    assert_eq!(
+        (
+            initial_slots[0].slot,
+            initial_slots[0].item_count,
+            initial_slots[0].item_id
+        ),
+        (0, 1, Some(35)),
+        "expected slot 0 = 1x cobblestone (wire 35), got {:?}",
+        initial_slots[0]
+    );
+    assert_eq!(
+        (
+            initial_slots[1].slot,
+            initial_slots[1].item_count,
+            initial_slots[1].item_id
+        ),
+        (1, 1, Some(803)),
+        "expected slot 1 = 1x coal (wire 803), got {:?}",
+        initial_slots[1]
+    );
+    assert_eq!(
+        (initial_slots[2].slot, initial_slots[2].item_count),
+        (2, 0),
+        "expected slot 2 output empty before smelting, got {:?}",
+        initial_slots[2]
+    );
+
+    // 4) Wait for smelting to finish, then click slot 2 through the open window.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut saw_output = false;
+    let mut last_status = String::new();
+    while Instant::now() < deadline && !saw_output {
+        alice.send_chat_command("furnace status");
+        let (status_text, _, _) = alice.read_chat_with_effects("/furnace status reply");
+        last_status = status_text;
+        if status_field(&last_status, "output_count=") == 1
+            && last_status.contains("output=minecraft:stone")
+        {
+            saw_output = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        saw_output,
+        "expected furnace to smelt stone, last status: {last_status}"
+    );
+
+    alice.send(&ClickContainerC2S {
+        window_id: furnace_window_id,
+        state_id: initial_slots[0].state_id,
+        slot: 2,
+        button: 0,
+        mode: 0,
+        changed_slots: Vec::new(),
+        carried_count: 0,
+        carried_item_id: None,
+    });
+    let mut saw_output_cleared = false;
+    let mut saw_hotbar_stone = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !(saw_output_cleared && saw_hotbar_stone) {
+        let frame = alice.read_raw();
+        match frame.packet_id {
+            x if x == PlayKeepAliveS2C::ID => {
+                if let Ok(ka) = PlayKeepAliveS2C::decode(&frame.payload) {
+                    alice.send(&PlayKeepAliveC2S {
+                        keep_alive_id: ka.keep_alive_id,
+                    });
+                }
+            }
+            x if x == ContainerSetSlotS2C::ID => {
+                let slot = ContainerSetSlotS2C::decode(&frame.payload).expect("decode slot");
+                if slot.window_id == i8::try_from(furnace_window_id).unwrap_or(0)
+                    && slot.slot == 2
+                    && slot.item_count == 0
+                    && slot.item_id.is_none()
+                {
+                    saw_output_cleared = true;
+                }
+                if slot.window_id == 0
+                    && slot.slot == 36
+                    && slot.item_count == 1
+                    && slot.item_id == Some(1)
+                {
+                    saw_hotbar_stone = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_output_cleared,
+        "expected ContainerSetSlotS2C clearing furnace output slot 2"
+    );
+    assert!(
+        saw_hotbar_stone,
+        "expected ContainerSetSlotS2C with 1x stone (wire 1) in hotbar slot 36"
+    );
+
+    alice.send(&CloseContainerC2S {
+        window_id: furnace_window_id,
+    });
+    alice.send_chat_command("inv");
+    let inv_msg: SystemChatMessageS2C = alice.read_until("/inv after furnace GUI take");
+    let inv_text = String::from_utf8_lossy(&inv_msg.content_nbt);
+    assert!(
+        inv_text.contains("minecraft:stonex1"),
+        "expected taken stone in inventory, got: {inv_text}"
+    );
+    assert!(
+        server.container_clicks() >= 1,
+        "expected furnace click counter to increment"
+    );
+    assert!(
+        server.containers_closed() >= 2,
+        "expected crafting + furnace windows closed, got {}",
+        server.containers_closed()
+    );
+
+    alice.disconnect();
+    server.shutdown();
+}
+
+fn temp_world_dir(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    std::env::temp_dir().join(format!(
+        "mchyper-live-survival-{tag}-{}-{nanos}",
+        std::process::id()
+    ))
+}
+
+#[test]
+fn live_survival_world_and_block_persistence_across_restart() {
+    const OAK_PLANKS_STATE: i32 = 15;
+    const OAK_PLANKS_ITEM: i32 = 36;
+    let world_dir = temp_world_dir("restart");
+    let target = WireBlockPos::new(2, 81, 2);
+
+    // Boot #1: persistent world, place oak_planks at (2, 81, 2), move player.
+    let server1 = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        bind_addr: "127.0.0.1:0".to_owned(),
+        desktop_join: false,
+        multiplayer_visibility: true,
+        live_tick_interval_ms: Some(15),
+        survival_broadcasts: true,
+        save_world: true,
+        world_dir: Some(world_dir.clone()),
+        ..VanillaSessionConfig::default()
+    })
+    .expect("start persistence server #1");
+    let addr1 = server1.addr();
+    let mut alice = SurvivalClient::connect(addr1);
+    let (_id, _) = alice.join_play("Persister");
+
+    alice.send_chat_command("give minecraft:oak_planks 2");
+    let (give_text, _, _) = alice.read_chat_with_effects("/give oak_planks reply");
+    assert!(
+        give_text.contains("/give: gave 2xminecraft:oak_planks"),
+        "expected oak_planks, got: {give_text}"
+    );
+    alice.send(&SetHeldItemC2S { slot: 0 });
+    alice.send(&UseItemOnC2S {
+        hand: 0,
+        location: target,
+        face: 1,
+        cursor_x: 0.5,
+        cursor_y: 1.0,
+        cursor_z: 0.5,
+        inside_block: false,
+        sequence: 77,
+    });
+    let mut saw_ack = false;
+    let mut saw_block_update = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline && !(saw_ack && saw_block_update) {
+        let frame = alice.read_raw();
+        match frame.packet_id {
+            x if x == PlayKeepAliveS2C::ID => {
+                if let Ok(ka) = PlayKeepAliveS2C::decode(&frame.payload) {
+                    alice.send(&PlayKeepAliveC2S {
+                        keep_alive_id: ka.keep_alive_id,
+                    });
+                }
+            }
+            x if x == AcknowledgeBlockChangeS2C::ID => {
+                let ack = AcknowledgeBlockChangeS2C::decode(&frame.payload).expect("decode Ack");
+                if ack.sequence == 77 {
+                    saw_ack = true;
+                }
+            }
+            x if x == BlockUpdate::ID => {
+                let update = BlockUpdate::decode(&frame.payload).expect("decode BlockUpdate");
+                if update.pos == target && update.block_state_id == OAK_PLANKS_STATE {
+                    saw_block_update = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_ack, "expected placement ack on boot #1");
+    assert!(saw_block_update, "expected oak_planks block update on boot #1");
+    assert_eq!(
+        server1.block_state(target),
+        Some(OAK_PLANKS_STATE),
+        "oak_planks must be recorded in the live overlay"
+    );
+
+    // Move and persist a distinct player position, then disconnect and stop.
+    alice.send(&SetPlayerPositionC2S {
+        x: 5.5,
+        y: 70.0,
+        z: -3.25,
+        on_ground: true,
+    });
+    alice.send_chat_command("inv");
+    let _: SystemChatMessageS2C = alice.read_until("position barrier before disconnect");
+    alice.disconnect();
+
+    // Wait for disconnect handling to save playerdata before shutting down.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && server1.online_players() > 0 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(server1.online_players(), 0, "player must disconnect cleanly");
+    server1.shutdown();
+
+    // Boot #2: fresh server on the exact same world_dir.
+    let server2 = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        bind_addr: "127.0.0.1:0".to_owned(),
+        desktop_join: false,
+        multiplayer_visibility: true,
+        live_tick_interval_ms: Some(15),
+        survival_broadcasts: true,
+        save_world: true,
+        world_dir: Some(world_dir.clone()),
+        ..VanillaSessionConfig::default()
+    })
+    .expect("start persistence server #2");
+    let addr2 = server2.addr();
+    let mut alice2 = SurvivalClient::connect(addr2);
+    let (_id2, sync) = alice2.join_play("Persister");
+    assert!(
+        (sync.x - 5.5).abs() < 1e-6
+            && (sync.y - 70.0).abs() < 1e-6
+            && (sync.z + 3.25).abs() < 1e-6,
+        "expected persisted player position (5.5,70.0,-3.25), got ({},{},{})",
+        sync.x,
+        sync.y,
+        sync.z
+    );
+
+    // Break the persisted oak_planks at (2, 81, 2) over live TCP and pick it up.
+    alice2.send(&SetPlayerPositionC2S {
+        x: f64::from(target.x) + 0.5,
+        y: f64::from(target.y),
+        z: f64::from(target.z) + 0.5,
+        on_ground: true,
+    });
+    alice2.send(&PlayerActionC2S {
+        status: 2,
+        location: target,
+        face: 1,
+        sequence: 78,
+    });
+    let mut saw_drop_spawn = false;
+    let mut saw_pickup = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline && !(saw_drop_spawn && saw_pickup) {
+        let frame = alice2.read_raw();
+        match frame.packet_id {
+            x if x == PlayKeepAliveS2C::ID => {
+                if let Ok(ka) = PlayKeepAliveS2C::decode(&frame.payload) {
+                    alice2.send(&PlayKeepAliveC2S {
+                        keep_alive_id: ka.keep_alive_id,
+                    });
+                }
+            }
+            x if x == SpawnEntityS2C::ID => {
+                let spawn = SpawnEntityS2C::decode(&frame.payload).expect("decode drop spawn");
+                if spawn.entity_type == 49 {
+                    saw_drop_spawn = true;
+                }
+            }
+            x if x == ContainerSetSlotS2C::ID => {
+                let slot = ContainerSetSlotS2C::decode(&frame.payload).expect("decode pickup");
+                if slot.window_id == 0
+                    && (36..=44).contains(&slot.slot)
+                    && slot.item_count == 1
+                    && slot.item_id == Some(OAK_PLANKS_ITEM)
+                {
+                    saw_pickup = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_drop_spawn,
+        "expected persisted oak_planks at (2,81,2) to drop on break after restart"
+    );
+    assert!(
+        saw_pickup,
+        "expected picked-up oak_planks (wire item 36) synced to hotbar after restart"
+    );
+
+    alice2.disconnect();
+    server2.shutdown();
+    let _ = std::fs::remove_dir_all(&world_dir);
 }

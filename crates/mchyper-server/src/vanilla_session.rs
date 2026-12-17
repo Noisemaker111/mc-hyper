@@ -73,7 +73,8 @@ use mchyper_proto::legacy_1_12_2::{
 };
 use mchyper_proto::modded_sync::{
     ClickContainerC2S, CloseContainerC2S, ContainerSetSlotS2C, ModdedRegistrySnapshot,
-    ModdedRegistrySyncPayload, RegistryIdEntry, SyncLoader, UpdateRecipesS2C, WireRecipe,
+    ModdedRegistrySyncPayload, OpenScreenS2C, RegistryIdEntry, SyncLoader, UpdateRecipesS2C,
+    WireRecipe,
 };
 use mchyper_proto::packets::{
     AcknowledgeFinishConfiguration, BlockUpdate, ChunkDataPacket, Handshake, LoginAcknowledged,
@@ -136,6 +137,7 @@ use mchyper_world::save_coordinator::{
 use mchyper_world::sim::{PosKey, WorldSim, pos_key};
 use mchyper_world::survival::{
     FurnaceState, ItemStack as SurvivalItemStack, SurvivalPlayer, SurvivalWorld, can_harvest,
+    fuel_burn_ticks, smelt_result,
 };
 use mchyper_world::terrain::TerrainGenerator;
 
@@ -153,6 +155,10 @@ pub const BREAK_BLOCK_STATE: i32 = 0;
 pub const PLACE_BLOCK_STATE: i32 = 1;
 /// Default 1.21.1 block state id for `minecraft:chest` (opens GUI on interact).
 pub const CHEST_BLOCK_STATE: i32 = 2955;
+/// Protocol 1.21.1 window type id for `minecraft:crafting` crafting table.
+const CRAFTING_WINDOW_TYPE: i32 = 11;
+/// Protocol 1.21.1 window type id for `minecraft:furnace`.
+const FURNACE_WINDOW_TYPE: i32 = 13;
 /// Maximum entries per registry in Configuration `ModdedRegistrySyncPayload`.
 pub const MAX_SYNC_REGISTRY_ENTRIES: usize = 256;
 /// Maximum recipes sent in Play join `UpdateRecipesS2C`.
@@ -1957,6 +1963,15 @@ struct ActiveBlockEntityContext {
     preserved_out_of_range: Vec<BlockEntityItem>,
 }
 
+/// Open furnace GUI tracked on a connection. The authoritative slots live
+/// in `VanillaState::survival.furnaces[pos]`; `carried` mirrors the cursor.
+struct ActiveFurnaceWindow {
+    window_id: u8,
+    pos: BlockPos,
+    state_id: i32,
+    carried: Option<SurvivalItemStack>,
+}
+
 struct ConnState {
     phase: Phase,
     threshold: Option<i32>,
@@ -1970,6 +1985,8 @@ struct ConnState {
     registry_sync_sent: bool,
     active_container: Option<ContainerWindow>,
     active_be: Option<ActiveBlockEntityContext>,
+    active_furnace: Option<ActiveFurnaceWindow>,
+    active_crafting_window: Option<u8>,
     next_window_id: u8,
     client_protocol: i32,
     status_ping_counted: bool,
@@ -2001,6 +2018,8 @@ impl ConnState {
             registry_sync_sent: false,
             active_container: None,
             active_be: None,
+            active_furnace: None,
+            active_crafting_window: None,
             next_window_id: 1,
             client_protocol: PROTOCOL_1_21_1,
             status_ping_counted: false,
@@ -4450,6 +4469,8 @@ fn handle_dim_command(
     conn.current_dimension = target_dim.clone();
     conn.active_container = None;
     conn.active_be = None;
+    conn.active_furnace = None;
+    conn.active_crafting_window = None;
     conn.next_teleport_id = conn.next_teleport_id.saturating_add(1);
     let teleport_id = conn.next_teleport_id;
     let target_name = target_dim.as_canonical();
@@ -5463,6 +5484,8 @@ fn open_hydrated_block_entity_window(
         item_extra_tags,
         preserved_out_of_range,
     });
+    conn.active_furnace = None;
+    conn.active_crafting_window = None;
     if let Ok(mut guard) = state.lock() {
         guard.containers_opened += 1;
         guard.last_container_total_items = Some(total);
@@ -5483,6 +5506,8 @@ fn open_chest_window(state: &Arc<Mutex<VanillaState>>, conn: &mut ConnState) -> 
     let total = window.total_items();
     conn.active_container = Some(window);
     conn.active_be = None;
+    conn.active_furnace = None;
+    conn.active_crafting_window = None;
     if let Ok(mut guard) = state.lock() {
         guard.containers_opened += 1;
         guard.last_container_total_items = Some(total);
@@ -5491,6 +5516,408 @@ fn open_chest_window(state: &Arc<Mutex<VanillaState>>, conn: &mut ConnState) -> 
         return false;
     }
     slot_pkts.iter().all(|pkt| conn.writer.send(pkt))
+}
+
+fn open_crafting_window(state: &Arc<Mutex<VanillaState>>, conn: &mut ConnState, sequence: i32) -> bool {
+    let window_id = conn.alloc_window_id();
+    let title_nbt = SystemChatMessageS2C::from_plain_text("Crafting", false).content_nbt;
+    let open_pkt = OpenScreenS2C {
+        window_id: i32::from(window_id),
+        window_type: CRAFTING_WINDOW_TYPE,
+        title_nbt,
+    };
+    conn.active_container = None;
+    conn.active_be = None;
+    conn.active_furnace = None;
+    conn.active_crafting_window = Some(window_id);
+    if let Ok(mut guard) = state.lock() {
+        guard.containers_opened += 1;
+        guard.last_container_total_items = Some(0);
+    }
+    conn.writer.send(&AcknowledgeBlockChangeS2C { sequence }) && conn.writer.send(&open_pkt)
+}
+
+fn open_furnace_window(
+    state: &Arc<Mutex<VanillaState>>,
+    conn: &mut ConnState,
+    sequence: i32,
+    pos: BlockPos,
+) -> bool {
+    let window_id = conn.alloc_window_id();
+    let title_nbt = SystemChatMessageS2C::from_plain_text("Furnace", false).content_nbt;
+    let open_pkt = OpenScreenS2C {
+        window_id: i32::from(window_id),
+        window_type: FURNACE_WINDOW_TYPE,
+        title_nbt,
+    };
+    let state_id = 1;
+    let (slot_pkts, total) = {
+        let Ok(mut guard) = state.lock() else {
+            return false;
+        };
+        let snapshot = {
+            let furnace = guard.survival.furnace_or_insert(pos);
+            furnace.clone()
+        };
+        let stacks: [Option<&SurvivalItemStack>; 3] = [
+            snapshot.input.as_ref(),
+            snapshot.fuel.as_ref(),
+            snapshot.output.as_ref(),
+        ];
+        let mut packets = Vec::with_capacity(3);
+        for (slot, stack) in stacks.iter().enumerate() {
+            let (item_count, item_id) = match stack.filter(|s| !s.is_empty()) {
+                Some(stack) => (
+                    i32::try_from(stack.count).unwrap_or(i32::MAX),
+                    Some(resolve_or_register_wire_item_id(&mut guard, &stack.item_id)),
+                ),
+                None => (0, None),
+            };
+            packets.push(ContainerSetSlotS2C {
+                window_id: i8::try_from(window_id).unwrap_or(0),
+                state_id,
+                slot: i16::try_from(slot).unwrap_or(0),
+                item_count,
+                item_id,
+            });
+        }
+        let total = i64::try_from(snapshot.total_items()).unwrap_or(i64::MAX);
+        guard.containers_opened += 1;
+        guard.last_container_total_items = Some(total);
+        (packets, total)
+    };
+    let _ = total;
+    conn.active_container = None;
+    conn.active_be = None;
+    conn.active_crafting_window = None;
+    conn.active_furnace = Some(ActiveFurnaceWindow {
+        window_id,
+        pos,
+        state_id,
+        carried: None,
+    });
+    if !(conn.writer.send(&AcknowledgeBlockChangeS2C { sequence }) && conn.writer.send(&open_pkt)) {
+        return false;
+    }
+    slot_pkts.iter().all(|pkt| conn.writer.send(pkt))
+}
+
+fn furnace_slot_sync(
+    state: &mut VanillaState,
+    window_id: u8,
+    state_id: i32,
+    slot: i16,
+    stack: Option<&SurvivalItemStack>,
+) -> ContainerSetSlotS2C {
+    let (item_count, item_id) = match stack.filter(|s| !s.is_empty()) {
+        Some(stack) => (
+            i32::try_from(stack.count).unwrap_or(i32::MAX),
+            Some(resolve_or_register_wire_item_id(state, &stack.item_id)),
+        ),
+        None => (0, None),
+    };
+    ContainerSetSlotS2C {
+        window_id: i8::try_from(window_id).unwrap_or(0),
+        state_id,
+        slot,
+        item_count,
+        item_id,
+    }
+}
+
+fn apply_stack_click(
+    slot: &mut Option<SurvivalItemStack>,
+    carried: &mut Option<SurvivalItemStack>,
+    button: i8,
+) -> bool {
+    if button != 0 && button != 1 {
+        return false;
+    }
+    let before_slot = slot.clone();
+    let before_carried = carried.clone();
+    if button == 0 {
+        match (carried.take(), slot.take()) {
+            (None, Some(stack)) => {
+                *carried = Some(stack);
+            }
+            (Some(carried_stack), None) => {
+                *slot = Some(carried_stack);
+            }
+            (Some(mut carried_stack), Some(mut slot_stack))
+                if carried_stack.item_id == slot_stack.item_id =>
+            {
+                let max = slot_stack.max_stack.max(1);
+                let space = max.saturating_sub(slot_stack.count);
+                let transferred = carried_stack.count.min(space);
+                slot_stack.count += transferred;
+                carried_stack.count -= transferred;
+                *slot = Some(slot_stack);
+                *carried = (carried_stack.count > 0).then_some(carried_stack);
+            }
+            (Some(carried_stack), Some(slot_stack)) => {
+                *slot = Some(carried_stack);
+                *carried = Some(slot_stack);
+            }
+            (None, None) => {}
+        }
+    } else {
+        match (carried.take(), slot.take()) {
+            (None, Some(mut slot_stack)) => {
+                let take = slot_stack.count.div_ceil(2);
+                let keep = slot_stack.count - take;
+                if take > 0 {
+                    *carried = Some(SurvivalItemStack {
+                        item_id: slot_stack.item_id.clone(),
+                        count: take,
+                        max_stack: slot_stack.max_stack,
+                        damage: slot_stack.damage,
+                    });
+                }
+                if keep > 0 {
+                    slot_stack.count = keep;
+                    *slot = Some(slot_stack);
+                }
+            }
+            (Some(mut carried_stack), None) => {
+                if carried_stack.count > 0 {
+                    *slot = Some(SurvivalItemStack {
+                        item_id: carried_stack.item_id.clone(),
+                        count: 1,
+                        max_stack: carried_stack.max_stack,
+                        damage: carried_stack.damage,
+                    });
+                    carried_stack.count -= 1;
+                    *carried = (carried_stack.count > 0).then_some(carried_stack);
+                }
+            }
+            (Some(mut carried_stack), Some(mut slot_stack))
+                if carried_stack.item_id == slot_stack.item_id =>
+            {
+                if slot_stack.count < slot_stack.max_stack.max(1) && carried_stack.count > 0 {
+                    slot_stack.count += 1;
+                    carried_stack.count -= 1;
+                }
+                *slot = Some(slot_stack);
+                *carried = (carried_stack.count > 0).then_some(carried_stack);
+            }
+            (Some(carried_stack), Some(slot_stack)) => {
+                *slot = Some(carried_stack);
+                *carried = Some(slot_stack);
+            }
+            (None, None) => {}
+        }
+    }
+    *slot != before_slot || *carried != before_carried
+}
+
+fn player_inventory_slot_for_furnace(slot: i16) -> Option<usize> {
+    match slot {
+        3..=29 => usize::try_from(slot).ok().map(|s| s + 6),
+        36..=44 => usize::try_from(slot - 36).ok(),
+        _ => None,
+    }
+}
+
+fn handle_furnace_click(
+    state: &Arc<Mutex<VanillaState>>,
+    entity_id: Option<i32>,
+    window: &mut ActiveFurnaceWindow,
+    click: &ClickContainerC2S,
+) -> Vec<ContainerSetSlotS2C> {
+    if click.window_id != window.window_id {
+        return Vec::new();
+    }
+    let Ok(mut guard) = state.lock() else {
+        return Vec::new();
+    };
+    if window.carried.is_none() && click.carried_count > 0
+        && let Some(wire_id) = click.carried_item_id
+        && let Ok(count) = u32::try_from(click.carried_count)
+        && count > 0
+    {
+        let item_id = wire_item_id_to_name(&guard, wire_id);
+        window.carried = Some(SurvivalItemStack::new(item_id, count));
+    }
+    let mut furnace = guard
+        .survival
+        .furnaces
+        .get(&window.pos)
+        .cloned()
+        .unwrap_or_default();
+    let next_state_id = if window.state_id == i32::MAX {
+        1
+    } else {
+        window.state_id + 1
+    };
+    let mut pending: Vec<(i16, Option<SurvivalItemStack>)> = Vec::new();
+    let mut inv_diffs: Vec<(usize, Option<(String, u32)>)> = Vec::new();
+    let mut mutated = false;
+
+    if click.slot == 2 {
+        if let Some(output) = furnace.output.take().filter(|s| !s.is_empty()) {
+            let mut took = false;
+            if let Some(eid) = entity_id
+                && let Some(player) = guard.survival.players.get_mut(&eid)
+            {
+                let before = player.inventory.clone();
+                furnace.output = player
+                    .add_item(output.clone())
+                    .filter(|s| !s.is_empty());
+                let after = player.inventory.clone();
+                inv_diffs = inventory_changes(&before, &after);
+                took = true;
+            }
+            if took {
+                pending.push((2, furnace.output.clone()));
+                mutated = true;
+            } else {
+                furnace.output = Some(output);
+            }
+        }
+    } else if click.slot == 0 || click.slot == 1 {
+        if click.mode == 1 {
+            let stack = if click.slot == 0 {
+                furnace.input.clone()
+            } else {
+                furnace.fuel.clone()
+            };
+            if let Some(stack) = stack.filter(|s| !s.is_empty())
+                && let Some(eid) = entity_id
+                && let Some(player) = guard.survival.players.get_mut(&eid)
+            {
+                let before = player.inventory.clone();
+                let leftover = player.add_item(stack).filter(|s| !s.is_empty());
+                if click.slot == 0 {
+                    furnace.input = leftover.clone();
+                } else {
+                    furnace.fuel = leftover.clone();
+                }
+                let after = player.inventory.clone();
+                inv_diffs = inventory_changes(&before, &after);
+                pending.push((click.slot, leftover));
+                mutated = true;
+            }
+        } else if click.mode == 0 && (click.button == 0 || click.button == 1) {
+            let mut slot_stack = if click.slot == 0 {
+                furnace.input.clone()
+            } else {
+                furnace.fuel.clone()
+            };
+            let before = slot_stack.clone();
+            let mut carried = window.carried.take();
+            let changed = apply_stack_click(&mut slot_stack, &mut carried, click.button);
+            window.carried = carried;
+            if changed && slot_stack != before {
+                if click.slot == 0 {
+                    furnace.input = slot_stack.clone();
+                } else {
+                    furnace.fuel = slot_stack.clone();
+                }
+                pending.push((click.slot, slot_stack));
+                mutated = true;
+            }
+        }
+    } else if let Some(inv_idx) = player_inventory_slot_for_furnace(click.slot)
+        && let Some(eid) = entity_id
+    {
+        if click.mode == 1 {
+            if let Some(player) = guard.survival.players.get_mut(&eid) {
+                let before = player.inventory.clone();
+                if let Some(mut stack) = player
+                    .inventory
+                    .get(inv_idx)
+                    .and_then(Clone::clone)
+                    .filter(|s| !s.is_empty())
+                {
+                    let target_slot: i16 = if smelt_result(&stack.item_id).is_some() {
+                        0
+                    } else if fuel_burn_ticks(&stack.item_id) > 0 {
+                        1
+                    } else {
+                        0
+                    };
+                    let existing = if target_slot == 0 {
+                        furnace.input.clone()
+                    } else {
+                        furnace.fuel.clone()
+                    };
+                    if let Some(mut existing_stack) = existing {
+                        if existing_stack.item_id == stack.item_id {
+                            let space = existing_stack
+                                .max_stack
+                                .max(1)
+                                .saturating_sub(existing_stack.count);
+                            let moved = stack.count.min(space);
+                            if moved > 0 {
+                                existing_stack.count += moved;
+                                stack.count -= moved;
+                                if target_slot == 0 {
+                                    furnace.input = Some(existing_stack.clone());
+                                } else {
+                                    furnace.fuel = Some(existing_stack.clone());
+                                }
+                                player.inventory[inv_idx] =
+                                    (stack.count > 0).then_some(stack);
+                                pending.push((target_slot, Some(existing_stack)));
+                                mutated = true;
+                            }
+                        }
+                    } else {
+                        player.inventory[inv_idx] = None;
+                        if target_slot == 0 {
+                            furnace.input = Some(stack.clone());
+                        } else {
+                            furnace.fuel = Some(stack.clone());
+                        }
+                        pending.push((target_slot, Some(stack)));
+                        mutated = true;
+                    }
+                }
+                let after = player.inventory.clone();
+                inv_diffs = inventory_changes(&before, &after);
+            }
+        } else if click.mode == 0
+            && (click.button == 0 || click.button == 1)
+            && let Some(player) = guard.survival.players.get_mut(&eid)
+        {
+            let before = player.inventory.clone();
+            let mut slot_opt = player.inventory[inv_idx].take();
+            let mut carried = window.carried.take();
+            let changed = apply_stack_click(&mut slot_opt, &mut carried, click.button);
+            window.carried = carried;
+            player.inventory[inv_idx] = slot_opt;
+            if changed {
+                let after = player.inventory.clone();
+                inv_diffs = inventory_changes(&before, &after);
+                mutated = !inv_diffs.is_empty();
+            }
+        }
+    }
+
+    if mutated {
+        window.state_id = next_state_id;
+        let furnace_for_total = furnace.clone();
+        guard.survival.furnaces.insert(window.pos, furnace);
+        let mut updates = Vec::new();
+        for (slot, stack) in &pending {
+            updates.push(furnace_slot_sync(
+                &mut guard,
+                window.window_id,
+                next_state_id,
+                *slot,
+                stack.as_ref(),
+            ));
+        }
+        for (idx, stack) in inv_diffs {
+            updates.push(slot_sync_for_stack(&mut guard, idx, stack));
+        }
+        let total = i64::try_from(furnace_for_total.total_items()).unwrap_or(i64::MAX)
+            + i64::from(window.carried.as_ref().map_or(0, |s| s.count));
+        guard.last_container_total_items = Some(total);
+        return updates;
+    }
+    guard.survival.furnaces.insert(window.pos, furnace);
+    Vec::new()
 }
 
 /// Block name at a world position from the live chunk column (or the
@@ -6069,6 +6496,8 @@ fn handle_play_frame(
                     )
                 })
                 .unwrap_or((None, None));
+            let crafting_table_block_state = lookup_default_state_id("minecraft:crafting_table");
+            let furnace_block_state = lookup_default_state_id("minecraft:furnace");
             if let Some(record) = hydrated_be {
                 let ok = open_hydrated_block_entity_window(state, conn, place.sequence, &record);
                 let cost_us = u64::try_from(op_start.elapsed().as_micros())
@@ -6083,6 +6512,27 @@ fn handle_play_frame(
                 let ok = conn.writer.send(&AcknowledgeBlockChangeS2C {
                     sequence: place.sequence,
                 }) && open_chest_window(state, conn);
+                let cost_us = u64::try_from(op_start.elapsed().as_micros())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                if let Ok(mut guard) = state.lock() {
+                    guard.record_chunk_activity(&conn.current_dimension, chunk, cost_us);
+                    guard.record_internal_tick(cost_us, 0, 0, 0, 0);
+                }
+                ok
+            } else if crafting_table_block_state > 0 && existing == Some(crafting_table_block_state)
+            {
+                let ok = open_crafting_window(state, conn, place.sequence);
+                let cost_us = u64::try_from(op_start.elapsed().as_micros())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                if let Ok(mut guard) = state.lock() {
+                    guard.record_chunk_activity(&conn.current_dimension, chunk, cost_us);
+                    guard.record_internal_tick(cost_us, 0, 0, 0, 0);
+                }
+                ok
+            } else if furnace_block_state > 0 && existing == Some(furnace_block_state) {
+                let ok = open_furnace_window(state, conn, place.sequence, be_pos);
                 let cost_us = u64::try_from(op_start.elapsed().as_micros())
                     .unwrap_or(u64::MAX)
                     .max(1);
@@ -6296,6 +6746,30 @@ fn handle_play_frame(
             let Ok(click) = ClickContainerC2S::decode(&frame.payload) else {
                 return false;
             };
+            if conn
+                .active_furnace
+                .as_ref()
+                .is_some_and(|f| f.window_id == click.window_id)
+            {
+                let updates = {
+                    let Some(furnace) = conn.active_furnace.as_mut() else {
+                        return true;
+                    };
+                    handle_furnace_click(state, conn.entity_id, furnace, &click)
+                };
+                let ok = updates.iter().all(|pkt| conn.writer.send(pkt));
+                let cost_us = u64::try_from(op_start.elapsed().as_micros())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                if let Ok(mut guard) = state.lock() {
+                    guard.container_clicks += 1;
+                    if let Some(pos) = conn.active_furnace.as_ref().map(|f| f.pos) {
+                        guard.record_chunk_activity(&conn.current_dimension, pos.chunk(), cost_us);
+                    }
+                    guard.record_internal_tick(cost_us, 0, 0, 0, 0);
+                }
+                return ok;
+            }
             let Some(window) = conn.active_container.as_mut() else {
                 return true;
             };
@@ -6323,6 +6797,31 @@ fn handle_play_frame(
             let Ok(close) = CloseContainerC2S::decode(&frame.payload) else {
                 return false;
             };
+            if conn
+                .active_furnace
+                .as_ref()
+                .is_some_and(|f| f.window_id == close.window_id)
+            {
+                let closed_pos = conn.active_furnace.take().map(|f| f.pos);
+                let cost_us = u64::try_from(op_start.elapsed().as_micros())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                if let Ok(mut guard) = state.lock() {
+                    guard.containers_closed += 1;
+                    if let Some(pos) = closed_pos {
+                        guard.record_chunk_activity(&conn.current_dimension, pos.chunk(), cost_us);
+                    }
+                    guard.record_internal_tick(cost_us, 0, 0, 0, 0);
+                }
+                return true;
+            }
+            if conn.active_crafting_window == Some(close.window_id) {
+                conn.active_crafting_window = None;
+                if let Ok(mut guard) = state.lock() {
+                    guard.containers_closed += 1;
+                }
+                return true;
+            }
             if conn
                 .active_container
                 .as_ref()
