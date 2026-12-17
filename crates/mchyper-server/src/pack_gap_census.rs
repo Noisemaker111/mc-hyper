@@ -104,9 +104,12 @@ pub struct PackGapCensus {
     pub refs_pack_sibling: usize,
     pub refs_shimmed: usize,
     pub refs_client_only: usize,
+    pub refs_jdk_stdlib: usize,
     pub refs_platform_liftable: usize,
     pub refs_platform_liftable_in_libs: usize,
     pub refs_thin_host_boundary: usize,
+    /// Top missing JDK standard-library methods ranked by distinct mods unlocked.
+    pub top_jdk_stdlib_methods: Vec<ParetoEntry>,
     /// Top missing platform classes ranked by distinct mods unlocked (direct
     /// bytecode lifting candidates to replace manual Rust shims).
     pub top_liftable_classes: Vec<ParetoEntry>,
@@ -770,11 +773,13 @@ pub fn scan_pack_gaps(target_dir: &Path, options: &PackGapOptions) -> Result<Pac
     let mut refs_pack_sibling = 0usize;
     let mut refs_shimmed = 0usize;
     let mut refs_client_only = 0usize;
+    let mut refs_jdk_stdlib = 0usize;
     let mut refs_platform_liftable = 0usize;
     let mut refs_platform_liftable_in_libs = 0usize;
     let mut refs_thin_host_boundary = 0usize;
 
     // key -> (distinct_mods, total_refs)
+    let mut jdk_method_counts: HashMap<String, (usize, usize)> = HashMap::new();
     let mut liftable_class_counts: HashMap<String, (usize, usize)> = HashMap::new();
     let mut host_method_counts: HashMap<String, (usize, usize)> = HashMap::new();
     let mut host_class_counts: HashMap<String, (usize, usize)> = HashMap::new();
@@ -811,6 +816,16 @@ pub fn scan_pack_gaps(target_dir: &Path, options: &PackGapOptions) -> Result<Pac
                 entry.0 += 1;
                 entry.1 += 1;
                 *jar_host_owners.entry(owner.as_str()).or_insert(0) += 1;
+            } else if owner.starts_with("java/")
+                || owner.starts_with("javax/")
+                || owner.starts_with("jdk/")
+                || owner.starts_with("sun/")
+            {
+                refs_jdk_stdlib += 1;
+                let sig = format!("{owner}.{name}:{desc}");
+                let entry = jdk_method_counts.entry(sig).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += 1;
             } else {
                 refs_platform_liftable += 1;
                 if lib_classes.contains(owner) {
@@ -853,9 +868,11 @@ pub fn scan_pack_gaps(target_dir: &Path, options: &PackGapOptions) -> Result<Pac
         refs_pack_sibling,
         refs_shimmed,
         refs_client_only,
+        refs_jdk_stdlib,
         refs_platform_liftable,
         refs_platform_liftable_in_libs,
         refs_thin_host_boundary,
+        top_jdk_stdlib_methods: rank_pareto(jdk_method_counts, &lib_classes, top_n, false),
         top_liftable_classes: rank_pareto(liftable_class_counts, &lib_classes, top_n, true),
         top_host_boundary_methods: rank_pareto(host_method_counts, &lib_classes, top_n, false),
         top_host_boundary_classes: rank_pareto(host_class_counts, &lib_classes, top_n, true),
@@ -869,8 +886,10 @@ pub fn scan_pack_gaps(target_dir: &Path, options: &PackGapOptions) -> Result<Pac
 pub fn format_gap_census_report(c: &PackGapCensus) -> String {
     let server_refs = c.refs_pack_sibling
         + c.refs_shimmed
+        + c.refs_jdk_stdlib
         + c.refs_platform_liftable
         + c.refs_thin_host_boundary;
+    let instant_resolved = c.refs_pack_sibling + c.refs_shimmed + c.refs_platform_liftable_in_libs;
     let pct = |n: usize| -> f64 {
         if server_refs == 0 {
             0.0
@@ -894,17 +913,19 @@ pub fn format_gap_census_report(c: &PackGapCensus) -> String {
         c.lib_indexed_classes
     ));
     out.push_str(&format!(
-        "Server Call Surface ({server_refs} per-jar refs; {} client-only excluded):\n  pack_sibling={} ({:.1}%)  shimmed={} ({:.1}%)  platform_liftable={} ({:.1}%, in_libs={})  thin_host_boundary={} ({:.1}%)\n",
+        "Server Call Surface ({server_refs} per-jar refs; {} client-only excluded):\n  resolved_now={} ({:.1}% = shimmed {:.1}% + sibling {:.1}% + in_libs {:.1}%)\n  remaining_gaps: thin_host_boundary={} ({:.1}%)  jdk_stdlib={} ({:.1}%)  other_unindexed={} ({:.1}%)\n",
         c.refs_client_only,
-        c.refs_pack_sibling,
-        pct(c.refs_pack_sibling),
-        c.refs_shimmed,
+        instant_resolved,
+        pct(instant_resolved),
         pct(c.refs_shimmed),
-        c.refs_platform_liftable,
-        pct(c.refs_platform_liftable),
-        c.refs_platform_liftable_in_libs,
+        pct(c.refs_pack_sibling),
+        pct(c.refs_platform_liftable_in_libs),
         c.refs_thin_host_boundary,
         pct(c.refs_thin_host_boundary),
+        c.refs_jdk_stdlib,
+        pct(c.refs_jdk_stdlib),
+        c.refs_platform_liftable.saturating_sub(c.refs_platform_liftable_in_libs),
+        pct(c.refs_platform_liftable.saturating_sub(c.refs_platform_liftable_in_libs)),
     ));
     out.push_str(&format!(
         "Handshake/Contract Footprint: config_reg={} data_maps={} custom_payloads={} deferred_reg={} mixins={} toml_literals={}\n",
@@ -1005,12 +1026,14 @@ pub fn format_gap_census_json(c: &PackGapCensus) -> String {
     fields.insert("refs_pack_sibling", c.refs_pack_sibling.to_string());
     fields.insert("refs_shimmed", c.refs_shimmed.to_string());
     fields.insert("refs_client_only", c.refs_client_only.to_string());
+    fields.insert("refs_jdk_stdlib", c.refs_jdk_stdlib.to_string());
     fields.insert("refs_platform_liftable", c.refs_platform_liftable.to_string());
     fields.insert(
         "refs_platform_liftable_in_libs",
         c.refs_platform_liftable_in_libs.to_string(),
     );
     fields.insert("refs_thin_host_boundary", c.refs_thin_host_boundary.to_string());
+    fields.insert("top_jdk_stdlib_methods", fmt_rows(&c.top_jdk_stdlib_methods));
     fields.insert("top_liftable_classes", fmt_rows(&c.top_liftable_classes));
     fields.insert(
         "top_host_boundary_classes",
