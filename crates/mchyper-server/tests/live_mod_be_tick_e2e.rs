@@ -767,3 +767,288 @@ fn live_server_ticks_loaded_mod_block_entities_and_reports_mods_command() {
     client.disconnect();
     server.shutdown();
 }
+
+/// `mod/RealStyleTicker` carries the 1.21.1 block-entity-ticker method
+/// shapes (`tickServer`/`serverTick`/`tick` over Level+BlockPos+BlockState
+/// with an optional BlockEntity parameter) using no mod-specific names.
+fn real_style_ticker_class_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let ret_code = vec![0xB1];
+    build_class(
+        &mut cp,
+        "mod/RealStyleTicker",
+        "java/lang/Object",
+        Vec::new(),
+        vec![
+            MethodSpec {
+                access: 0x0009,
+                name: "tickServer",
+                descriptor: "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/entity/BlockEntity;)V",
+                max_stack: 0,
+                max_locals: 5,
+                code: ret_code.clone(),
+            },
+            MethodSpec {
+                access: 0x0009,
+                name: "serverTick",
+                descriptor: "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V",
+                max_stack: 0,
+                max_locals: 4,
+                code: ret_code.clone(),
+            },
+            MethodSpec {
+                access: 0x0001,
+                name: "tick",
+                descriptor: "()V",
+                max_stack: 0,
+                max_locals: 1,
+                code: ret_code,
+            },
+        ],
+    )
+}
+
+#[test]
+fn structural_discovery_matches_real_1211_ticker_shapes_and_registers_at_origin() {
+    let class = real_style_ticker_class_bytes();
+    let jar = build_stored_jar(&[("mod/RealStyleTicker.class", &class)]);
+    let mut ticker = ModBeTicker::new();
+    let receipt = ticker.load_mod_jar_bytes(&jar).expect("load real-style jar");
+    assert_eq!(receipt.loaded_classes, 1);
+    assert_eq!(receipt.discovered_targets.len(), 3);
+    assert!(receipt.discovered_targets.iter().any(|target| {
+        target.class_name == "mod/RealStyleTicker"
+            && target.method_name == "tickServer"
+            && target.is_static
+    }));
+    assert!(receipt.discovered_targets.iter().any(|target| {
+        target.class_name == "mod/RealStyleTicker"
+            && target.method_name == "serverTick"
+            && !target.descriptor.contains("BlockEntity")
+            && target.is_static
+    }));
+    assert!(receipt.discovered_targets.iter().any(|target| {
+        target.class_name == "mod/RealStyleTicker"
+            && target.method_name == "tick"
+            && target.descriptor == "()V"
+            && !target.is_static
+    }));
+
+    let registered = ticker.register_discovered_targets_at_origin(2);
+    assert_eq!(registered, 2);
+    assert_eq!(ticker.stats().active_instances, 2);
+    let summary = ticker.tick_all(1);
+    assert_eq!(summary.invocations, 2);
+    assert_eq!(summary.succeeded, 2);
+    assert_eq!(summary.failed, 0);
+    assert_eq!(ticker.register_discovered_targets_at_origin(8), 1);
+    assert_eq!(ticker.stats().active_instances, 3);
+}
+
+fn collect_mod_jars(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_mod_jars(&path, out);
+        } else if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn real_mod_jar_candidates() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(raw) = std::env::var("MCHYPER_REAL_MOD_JARS")
+        && !raw.trim().is_empty()
+    {
+        for entry in std::env::split_paths(&raw) {
+            if entry.is_dir() {
+                collect_mod_jars(&entry, &mut paths);
+            } else if entry.is_file() {
+                paths.push(entry);
+            }
+        }
+    }
+    if paths.is_empty() {
+        for key in ["USERPROFILE", "HOME"] {
+            let Ok(profile) = std::env::var(key) else {
+                continue;
+            };
+            let mods_dir = Path::new(&profile)
+                .join(".mmt")
+                .join("packs")
+                .join("atm10-8.7")
+                .join("server")
+                .join("mods");
+            if mods_dir.is_dir() {
+                collect_mod_jars(&mods_dir, &mut paths);
+            }
+        }
+    }
+    paths.sort_by(|a, b| {
+        a.file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .cmp(&b.file_name().map(|name| name.to_string_lossy().to_ascii_lowercase()))
+    });
+    paths.dedup();
+    paths
+}
+
+#[test]
+fn real_unmodified_mod_jar_loads_and_ticks_live_in_server() {
+    let candidates = real_mod_jar_candidates();
+    if candidates.is_empty() {
+        println!(
+            "SKIP real_unmodified_mod_jar_loads_and_ticks_live_in_server: \
+             no real mod jar found via MCHYPER_REAL_MOD_JARS or \
+             $USERPROFILE/.mmt/packs/atm10-8.7/server/mods"
+        );
+        return;
+    }
+
+    let mut chosen: Option<(PathBuf, ModBeTicker, usize, usize)> = None;
+    let mut probed = 0_usize;
+    for jar_path in &candidates {
+        probed += 1;
+        let mut probe = ModBeTicker::new();
+        let Ok(receipt) = probe.load_mod_jar_path(jar_path) else {
+            continue;
+        };
+        if receipt.loaded_classes > 100 && !receipt.discovered_targets.is_empty() {
+            chosen = Some((
+                jar_path.clone(),
+                probe,
+                receipt.loaded_classes,
+                receipt.discovered_targets.len(),
+            ));
+            break;
+        }
+    }
+    let Some((jar_path, mut probe, probe_classes, probe_targets)) = chosen else {
+        panic!(
+            "real mod jars exist ({} candidates, {} probed) but none loaded \
+             >100 classes with structural tick targets",
+            candidates.len(),
+            probed
+        );
+    };
+    println!(
+        "real mod jar selected: {} classes={} targets={} probed={}",
+        jar_path.display(),
+        probe_classes,
+        probe_targets,
+        probed
+    );
+
+    let registered = probe.register_discovered_targets_at_origin(4);
+    assert!(
+        registered >= 1,
+        "no discovered real tick target could be registered at origin"
+    );
+    let probe_tick = probe.tick_all(1);
+    assert_eq!(probe_tick.invocations as usize, registered);
+    assert_eq!(
+        (probe_tick.succeeded + probe_tick.failed) as usize,
+        registered
+    );
+    println!(
+        "real mod jar direct tick: registered={} ok={} fail={} last_failure={:?}",
+        registered, probe_tick.succeeded, probe_tick.failed, probe_tick.last_failure
+    );
+
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        live_tick_interval_ms: Some(15),
+        mod_jars: vec![jar_path.clone()],
+        ..VanillaSessionConfig::default()
+    })
+    .expect("start live server with real mod jar");
+
+    let initial_stats = server.mod_be_stats();
+    assert!(
+        initial_stats.loaded_jars >= 1,
+        "expected loaded_jars >= 1, got {initial_stats:?}"
+    );
+    assert!(
+        initial_stats.loaded_classes > 100,
+        "expected loaded_classes > 100, got {initial_stats:?}"
+    );
+    assert!(
+        initial_stats.discovered_tick_targets > 0,
+        "expected real tick targets, got {initial_stats:?}"
+    );
+
+    let mut targets = server
+        .with_mod_be_ticker(|ticker| ticker.discovered_targets().to_vec())
+        .expect("server ticker state lock");
+    assert!(!targets.is_empty());
+    targets.sort_by_key(|target| !target.is_static);
+    let mut active = 0_usize;
+    let mut next_x = 0_i32;
+    for target in &targets {
+        if active >= 4 {
+            break;
+        }
+        let pos = BlockPos::new(next_x, 80, 0);
+        next_x = next_x.saturating_add(1);
+        if let Ok(count) = server.register_mod_be_instance(
+            pos,
+            &target.class_name,
+            &target.method_name,
+            &target.descriptor,
+        ) {
+            active = count;
+        }
+    }
+    assert!(
+        active >= 1,
+        "no real mod tick target registered on server ({} discovered)",
+        targets.len()
+    );
+
+    let chunk_count = server.chunk_packets().len();
+    let mut client = LiveClient::connect_and_join(server.addr(), chunk_count);
+    wait_until("real mod jar live ticks >= 3", || {
+        let stats = server.mod_be_stats();
+        stats.total_ticks_executed >= 3
+            && stats.total_succeeded + stats.total_failed >= 3
+    });
+
+    let mods_reply = client.send_command("mods");
+    println!("real mod /mods reply: {mods_reply}");
+    assert!(
+        mods_reply.contains("[MC Hyper] /mods:"),
+        "unexpected /mods reply: {mods_reply}"
+    );
+    let jars = parse_u64_field(&mods_reply, "jars=").expect("jars= field");
+    let classes = parse_u64_field(&mods_reply, "classes=").expect("classes= field");
+    let targets_count = parse_u64_field(&mods_reply, "targets=").expect("targets= field");
+    let active_count = parse_u64_field(&mods_reply, "active=").expect("active= field");
+    let ticks = parse_u64_field(&mods_reply, "ticks=").expect("ticks= field");
+    let ok = parse_u64_field(&mods_reply, "ok=").expect("ok= field");
+    let fail = parse_u64_field(&mods_reply, "fail=").expect("fail= field");
+    assert!(jars >= 1, "/mods reply: {mods_reply}");
+    assert!(classes > 100, "/mods reply: {mods_reply}");
+    assert!(targets_count >= 1, "/mods reply: {mods_reply}");
+    assert!(active_count >= 1, "/mods reply: {mods_reply}");
+    assert!(ticks >= 3, "/mods reply: {mods_reply}");
+    assert!(
+        ok + fail >= ticks,
+        "live target invocations must be counted: {mods_reply}"
+    );
+
+    let final_stats = server.mod_be_stats();
+    assert!(final_stats.loaded_jars >= 1);
+    assert!(final_stats.loaded_classes > 100);
+    assert!(final_stats.total_ticks_executed >= 3);
+    assert!(final_stats.total_succeeded + final_stats.total_failed >= 3);
+
+    client.disconnect();
+    server.shutdown();
+}

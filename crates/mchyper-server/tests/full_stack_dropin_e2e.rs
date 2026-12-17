@@ -1112,6 +1112,7 @@ fn full_stack_dropin_boot_multiplayer_cow_and_warm_reboot() {
             aot_compile_limit: 4,
             sync_content: true,
             save_world: true,
+            mod_jars: Vec::new(),
         },
     )
     .expect("boot #1 start_dropin_vanilla_multiplayer");
@@ -1363,6 +1364,7 @@ fn full_stack_dropin_boot_multiplayer_cow_and_warm_reboot() {
             aot_compile_limit: 4,
             sync_content: true,
             save_world: false,
+            mod_jars: Vec::new(),
         },
     )
     .expect("boot #2 warm reboot");

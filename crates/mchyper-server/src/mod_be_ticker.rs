@@ -26,7 +26,7 @@ use mchyper_jvmrt::mod_shims::register_default_mod_shims;
 pub struct LoadedTickTarget {
     /// Internal JVM class name (`mod/FastMachine`).
     pub class_name: String,
-    /// Tick method name (`tick` or `serverTick`).
+    /// Tick method name (`tick`, `serverTick`, or `tickServer`).
     pub method_name: String,
     /// JVM method descriptor.
     pub descriptor: String,
@@ -269,6 +269,57 @@ impl ModBeTicker {
         Ok(self.active.len())
     }
 
+    /// Registers up to `max_targets` structurally discovered tick targets at
+    /// distinct `BlockPos` coordinates starting at the origin, failing closed
+    /// per target when its instance cannot be allocated or constructed against
+    /// the current shim surface. Returns the number of targets newly registered.
+    pub fn register_discovered_targets_at_origin(&mut self, max_targets: usize) -> usize {
+        if max_targets == 0 {
+            return 0;
+        }
+        let targets = self.targets.clone();
+        let mut registered = 0_usize;
+        for target in targets {
+            if registered >= max_targets {
+                break;
+            }
+            let already_active = self.active.values().any(|active| {
+                active.class_name == target.class_name
+                    && active.method_name == target.method_name
+                    && active.descriptor == target.descriptor
+            });
+            if already_active {
+                continue;
+            }
+            let Some(pos) = self.next_free_origin_pos() else {
+                break;
+            };
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                self.register_live_instance(
+                    pos,
+                    &target.class_name,
+                    &target.method_name,
+                    &target.descriptor,
+                )
+            }));
+            if matches!(outcome, Ok(Ok(_))) {
+                registered += 1;
+            }
+        }
+        registered
+    }
+
+    fn next_free_origin_pos(&self) -> Option<BlockPos> {
+        let mut x = 0_i32;
+        loop {
+            let pos = BlockPos::new(x, 64, 0);
+            if !self.active.contains_key(&pos) {
+                return Some(pos);
+            }
+            x = x.checked_add(1)?;
+        }
+    }
+
     /// Executes every registered active mod block-entity tick target
     /// against the live runtime. Failures are counted per target and
     /// never abort the rest of the tick or panic the caller.
@@ -475,7 +526,7 @@ impl ModBeTicker {
 }
 
 fn is_tick_method_name(name: &str) -> bool {
-    matches!(name, "tick" | "serverTick")
+    matches!(name, "tick" | "serverTick" | "tickServer")
 }
 
 fn is_tick_descriptor(descriptor: &str) -> bool {

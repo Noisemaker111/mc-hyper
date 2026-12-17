@@ -36,12 +36,12 @@ const SERVE_USAGE: &str = concat!(
     "       --generate-world <dir> [--seed <u64>] [--radius <r>]\n",
     "       --bench-4base [--bases 4] [--ticks 100]\n",
     "       --serve --vanilla --bind <addr> [--world <dir>] [--max-ticks <n>] [--save-world] [--multiplayer]\n",
-    "       [--live-tick] [--live-tick-ms <ms>] [--rcon-bind <addr>] [--rcon-password <secret>]\n",
+    "       [--mod-jar <path> ...] [--live-tick] [--live-tick-ms <ms>] [--rcon-bind <addr>] [--rcon-password <secret>]\n",
     "       --doctor <pack-dir> [--map <map.jsonl>]\n",
     "       --auto-map <pack-dir> (--out <jsonl-path> | --cache-dir <dir>) [--max-jars <n>]\n",
     "       --serve --pack <pack-dir> [--bind <addr>] [--vanilla] [--multiplayer] [--max-ticks <n>]\n",
     "       [--world <world-dir>] [--aot-limit <n>] [--aot-cache <dir>] [--auto-map-limit <n>]\n",
-    "       [--live-tick] [--live-tick-ms <ms>] [--sync-content] [--save-world]\n",
+    "       [--live-tick] [--live-tick-ms <ms>] [--sync-content] [--save-world] [--mod-jar <path> ...]\n",
     "       [--rcon-bind <addr>] [--rcon-password <secret>]\n",
     "       --bench-scale [--ticks 100]"
 );
@@ -126,6 +126,7 @@ fn run_serve(args: &[String]) -> ExitCode {
     let mut live_tick_interval_ms: Option<u64> = None;
     let mut rcon_bind: Option<String> = None;
     let mut rcon_password: Option<String> = None;
+    let mut mod_jars: Vec<PathBuf> = Vec::new();
     let mut index = 0usize;
     while index < args.len() {
         let flag = args[index].as_str();
@@ -134,7 +135,7 @@ fn run_serve(args: &[String]) -> ExitCode {
             "--bind" | "--world" | "--motd" | "--max-ticks" | "--max-players"
             | "--view-distance" | "--mods" | "--map" | "--pack" | "--aot-limit"
             | "--aot-cache" | "--auto-map-limit" | "--live-tick-ms" | "--rcon-bind"
-            | "--rcon-password" => {
+            | "--rcon-password" | "--mod-jar" => {
                 let Some(value) = args.get(index) else {
                     return usage_error(&format!("missing value for {flag}"));
                 };
@@ -190,6 +191,7 @@ fn run_serve(args: &[String]) -> ExitCode {
                     },
                     "--rcon-bind" => rcon_bind = Some(value.clone()),
                     "--rcon-password" => rcon_password = Some(value.clone()),
+                    "--mod-jar" => mod_jars.push(clean_cli_path(value)),
                     _ => return usage_error(&format!("unknown flag: {flag}")),
                 }
             }
@@ -223,10 +225,14 @@ fn run_serve(args: &[String]) -> ExitCode {
             save_world,
             multiplayer,
             rcon_config,
+            mod_jars,
         );
     }
     if !vanilla && rcon_config.is_some() {
         return usage_error("--rcon-password requires --vanilla or --pack --vanilla");
+    }
+    if !vanilla && !mod_jars.is_empty() {
+        return usage_error("--mod-jar requires --vanilla or --pack");
     }
     // A fresh empty `--world` dir gets playable procedural terrain
     // before the server opens it, so first boot streams real chunks.
@@ -257,6 +263,7 @@ fn run_serve(args: &[String]) -> ExitCode {
             multiplayer,
             live_tick_interval_ms,
             rcon_config,
+            mod_jars,
         );
     }
     match serve(config, max_ticks) {
@@ -290,7 +297,9 @@ fn run_serve_vanilla(
     multiplayer: bool,
     live_tick_interval_ms: Option<u64>,
     rcon_config: Option<RconConfig>,
+    mod_jars: Vec<PathBuf>,
 ) -> ExitCode {
+    let has_mod_jars = !mod_jars.is_empty();
     let session_config = VanillaSessionConfig {
         bind_addr: config.bind_addr.clone(),
         motd: config.motd.clone(),
@@ -299,6 +308,7 @@ fn run_serve_vanilla(
         save_world,
         multiplayer_visibility: multiplayer,
         live_tick_interval_ms,
+        mod_jars,
         ..VanillaSessionConfig::default()
     };
     match VanillaSessionServer::start_with_config(session_config) {
@@ -324,8 +334,17 @@ fn run_serve_vanilla(
             let live_tick_suffix = live_tick_interval_ms
                 .map(|ms| format!(" live_tick_ms={ms}"))
                 .unwrap_or_default();
+            let mod_be_suffix = if has_mod_jars {
+                let stats = server.mod_be_stats();
+                format!(
+                    " mod_be_jars={} mod_be_classes={} mod_be_targets={}",
+                    stats.loaded_jars, stats.loaded_classes, stats.discovered_tick_targets
+                )
+            } else {
+                String::new()
+            };
             println!(
-                "mchyper-server listening on {} (pure Rust, zero JVM, vanilla 1.21.1) chunks={} save_world={save_world} multiplayer={multiplayer}{live_tick_suffix}",
+                "mchyper-server listening on {} (pure Rust, zero JVM, vanilla 1.21.1) chunks={} save_world={save_world} multiplayer={multiplayer}{live_tick_suffix}{mod_be_suffix}",
                 server.addr(),
                 server.chunk_packets().len()
             );
@@ -754,6 +773,7 @@ fn run_serve_pack_vanilla(
     save_world: bool,
     multiplayer: bool,
     rcon_config: Option<RconConfig>,
+    mod_jars: Vec<PathBuf>,
 ) -> ExitCode {
     let options = DropInVanillaOptions {
         bind_override: bind_override.map(str::to_string),
@@ -762,6 +782,7 @@ fn run_serve_pack_vanilla(
         aot_compile_limit: aot_limit,
         sync_content,
         save_world,
+        mod_jars,
     };
     let session_result = if multiplayer {
         start_dropin_vanilla_multiplayer(pack_dir, options)
@@ -795,8 +816,13 @@ fn run_serve_pack(
     save_world: bool,
     multiplayer: bool,
     rcon_config: Option<RconConfig>,
+    mod_jars: Vec<PathBuf>,
 ) -> ExitCode {
-    if aot_cache_dir.is_some() || auto_map_limit.is_some() || live_tick_interval_ms.is_some() {
+    if aot_cache_dir.is_some()
+        || auto_map_limit.is_some()
+        || live_tick_interval_ms.is_some()
+        || !mod_jars.is_empty()
+    {
         let options = DropInOptions {
             bind_override: bind_override.map(str::to_string),
             aot_cache_dir: aot_cache_dir.map(PathBuf::from),
@@ -807,6 +833,7 @@ fn run_serve_pack(
             multiplayer_visibility: multiplayer,
             auto_map_limit: auto_map_limit.unwrap_or(0),
             live_tick_interval_ms,
+            mod_jars,
         };
         return match start_dropin_with_options(pack_dir, options) {
             Ok(session) => finish_dropin_session(
@@ -836,6 +863,7 @@ fn run_serve_pack(
             save_world,
             multiplayer,
             rcon_config,
+            mod_jars,
         );
     }
     if rcon_config.is_some() {

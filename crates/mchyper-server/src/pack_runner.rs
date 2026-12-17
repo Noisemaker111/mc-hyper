@@ -1223,6 +1223,9 @@ pub struct DropInVanillaOptions {
     /// breaks and places (`--save-world`). Default `false` (strictly
     /// read-only).
     pub save_world: bool,
+    /// Mod `.jar` paths loaded on startup into the live block-entity
+    /// ticker (`ModBeTicker`). Empty by default.
+    pub mod_jars: Vec<PathBuf>,
 }
 
 impl Default for DropInVanillaOptions {
@@ -1234,6 +1237,7 @@ impl Default for DropInVanillaOptions {
             aot_compile_limit: DEFAULT_AOT_COMPILE_LIMIT,
             sync_content: true,
             save_world: false,
+            mod_jars: Vec::new(),
         }
     }
 }
@@ -1267,6 +1271,9 @@ pub struct DropInOptions {
     pub auto_map_limit: usize,
     /// Opt-in background live tick interval in milliseconds (`None` = disabled).
     pub live_tick_interval_ms: Option<u64>,
+    /// Mod `.jar` paths loaded on startup into the live block-entity
+    /// ticker (`ModBeTicker`). Empty by default.
+    pub mod_jars: Vec<PathBuf>,
 }
 
 impl Default for DropInOptions {
@@ -1281,6 +1288,7 @@ impl Default for DropInOptions {
             multiplayer_visibility: false,
             auto_map_limit: 0,
             live_tick_interval_ms: None,
+            mod_jars: Vec::new(),
         }
     }
 }
@@ -1294,6 +1302,7 @@ impl From<DropInVanillaOptions> for DropInOptions {
             aot_compile_limit: opts.aot_compile_limit,
             sync_content: opts.sync_content,
             save_world: opts.save_world,
+            mod_jars: opts.mod_jars,
             ..Self::default()
         }
     }
@@ -1341,6 +1350,7 @@ pub struct DropInVanillaSession {
     auto_map_summary: Option<AutoMapSummary>,
     auto_map_jsonl_path: Option<PathBuf>,
     auto_map_cache_hit: bool,
+    mod_jars: Vec<PathBuf>,
 }
 
 impl DropInVanillaSession {
@@ -1560,8 +1570,17 @@ impl DropInVanillaSession {
     /// Startup banner: coexistence plan plus listen readiness.
     #[must_use]
     pub fn banner(&self) -> String {
+        let mod_be_suffix = if self.mod_jars.is_empty() {
+            String::new()
+        } else {
+            let stats = self.server.mod_be_stats();
+            format!(
+                " mod_be_jars={} mod_be_classes={} mod_be_targets={}",
+                stats.loaded_jars, stats.loaded_classes, stats.discovered_tick_targets
+            )
+        };
         format!(
-            "{}\nmchyper-server listening on {} (pure Rust, zero JVM, drop-in pack, vanilla session) loaded_plugins={} plugin_commands={} aot_cache={} aot_jars={} aot_methods={} aot_cache_hits={} aot_o_bytes={} aot_classes_suppressed={} aot_manifest_symbols={} content_cache_hit={} content_blocks={} content_items={} content_recipes={} kubejs_removed={} kubejs_added={} save_world={} multiplayer={} auto_map_cache_hit={}",
+            "{}\nmchyper-server listening on {} (pure Rust, zero JVM, drop-in pack, vanilla session) loaded_plugins={} plugin_commands={} aot_cache={} aot_jars={} aot_methods={} aot_cache_hits={} aot_o_bytes={} aot_classes_suppressed={} aot_manifest_symbols={} content_cache_hit={} content_blocks={} content_items={} content_recipes={} kubejs_removed={} kubejs_added={} save_world={} multiplayer={} auto_map_cache_hit={}{mod_be_suffix}",
             format_coexistence_banner(&self.report),
             self.server.addr(),
             self.loaded_plugins,
@@ -1647,6 +1666,7 @@ pub fn start_dropin_vanilla_server_with_options(
             aot_compile_limit,
             sync_content: true,
             save_world: false,
+            mod_jars: Vec::new(),
         },
     )
 }
@@ -1821,7 +1841,7 @@ fn start_dropin_core(
         multiplayer_visibility,
         live_tick_interval_ms: options.live_tick_interval_ms,
         survival_broadcasts: false,
-        mod_jars: Vec::new(),
+        mod_jars: options.mod_jars.clone(),
     };
     let server =
         VanillaSessionServer::start_with_config(config).map_err(|error| error.to_string())?;
@@ -1851,5 +1871,6 @@ fn start_dropin_core(
         auto_map_summary,
         auto_map_jsonl_path,
         auto_map_cache_hit,
+        mod_jars: options.mod_jars,
     })
 }
