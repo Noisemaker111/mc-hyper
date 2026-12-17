@@ -15,13 +15,13 @@ use mchyper_proto::codec::{
     encode_compressed_frame, encode_frame, read_compressed_frame_from, read_frame_from,
 };
 use mchyper_proto::neoforge_1_21_1::{
-    CHANNEL_COMMON_REGISTER, CHANNEL_COMMON_VERSION,
+    CHANNEL_COMMON_REGISTER, CHANNEL_COMMON_VERSION, CHANNEL_NEOFORGE_CONFIG_FILE,
     CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED, CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
     CHANNEL_NEOFORGE_KNOWN_DATA_MAPS, CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY,
     CHANNEL_NEOFORGE_NETWORK, CHANNEL_NEOFORGE_REGISTER, CommonRegisterPayload,
-    CommonVersionPayload, ConnectionProtocol, FrozenRegistrySyncCompletedPayload,
-    KnownRegistryDataMapsPayload, ModdedNetworkComponent, ModdedNetworkPayload,
-    ModdedNetworkQueryPayload, PacketFlow,
+    CommonVersionPayload, ConfigFilePayload, ConnectionProtocol,
+    FrozenRegistrySyncCompletedPayload, KnownRegistryDataMapsPayload, ModdedNetworkComponent,
+    ModdedNetworkPayload, ModdedNetworkQueryPayload, PacketFlow,
 };
 use mchyper_proto::packets::{
     AcknowledgeFinishConfiguration, BlockUpdate, ChunkDataPacket, FinishConfiguration, Handshake,
@@ -345,6 +345,12 @@ fn neoforge_1_21_1_configuration_handshake_reaches_live_play() {
         KnownRegistryDataMapsPayload::decode(&known.data),
         Ok(KnownRegistryDataMapsPayload::default())
     );
+
+    let config_file = client.read_custom();
+    assert_eq!(config_file.channel, CHANNEL_NEOFORGE_CONFIG_FILE);
+    let parsed_config =
+        ConfigFilePayload::decode(&config_file.data).expect("decode neoforge:config_file");
+    assert_eq!(parsed_config.file_name, "neoforge-server.toml");
 
     // Client-side handshake replies are accepted silently (no bogus
     // minecraft:register echo): the next server packets must be the

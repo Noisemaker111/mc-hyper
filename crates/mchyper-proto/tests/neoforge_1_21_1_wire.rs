@@ -593,6 +593,7 @@ fn negotiated_burst_puts_network_first_and_echoes_offered_sync_channels() {
             CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
             CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED,
             CHANNEL_NEOFORGE_KNOWN_DATA_MAPS,
+            CHANNEL_NEOFORGE_CONFIG_FILE,
         ],
         "neoforge:network must precede every modded payload"
     );

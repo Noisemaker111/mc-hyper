@@ -1087,6 +1087,18 @@ pub fn neoforge_1_21_1_negotiated_burst(
     ) {
         burst.push(KnownRegistryDataMapsPayload::default().to_custom_payload());
     }
+    if query.offers(
+        ConnectionProtocol::Configuration,
+        CHANNEL_NEOFORGE_CONFIG_FILE,
+    ) {
+        burst.push(
+            ConfigFilePayload {
+                file_name: "neoforge-server.toml".to_owned(),
+                contents: b"\n".to_vec(),
+            }
+            .to_custom_payload(),
+        );
+    }
     burst
 }
 
