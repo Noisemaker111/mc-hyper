@@ -30,6 +30,20 @@ pub struct RecipeEntry {
     pub ingredient_keys: Vec<String>,
 }
 
+/// Structural shaped crafting grid extracted from a
+/// `minecraft:crafting_shaped` recipe JSON (`pattern` + `key`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ShapedRecipePattern {
+    /// Grid width (max pattern row length, 1..=3).
+    pub width: u8,
+    /// Grid height (number of pattern rows, 1..=3).
+    pub height: u8,
+    /// Row-major cells (`width * height` entries); blank cells are
+    /// empty vectors, keyed cells hold their deduped ingredient keys
+    /// in first-seen order.
+    pub cells: Vec<Vec<String>>,
+}
+
 /// One extracted data tag: `<kind>/<ns>:<path>` values.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TagEntry {
@@ -50,6 +64,9 @@ pub struct PackContentRegistry {
     pub items: Vec<String>,
     /// Recipes sorted by id (then type/result for determinism).
     pub recipes: Vec<RecipeEntry>,
+    /// Recipe id -> shaped crafting grid, for recipes carrying a valid
+    /// 1..=3 x 1..=3 `pattern` + `key`.
+    pub shaped_patterns: BTreeMap<String, ShapedRecipePattern>,
     /// `<kind>/<ns>:<path>` -> sorted values.
     pub tags: BTreeMap<String, Vec<String>>,
     /// Deduped, sorted canonical dimension ids.
@@ -65,6 +82,51 @@ pub struct PackContentRegistry {
 }
 
 impl PackContentRegistry {
+    /// Recursively resolves an item tag reference (`#minecraft:planks`
+    /// or `minecraft:planks`) through `self.tags` under
+    /// `item/<ns>:<path>`, with a cycle guard. Returns sorted, deduped
+    /// concrete item ids (never `#...` references).
+    pub fn resolve_item_tag(&self, tag_ref: &str) -> Vec<String> {
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut out: BTreeSet<String> = BTreeSet::new();
+        self.resolve_item_tag_inner(tag_ref, &mut visited, &mut out);
+        out.into_iter().collect()
+    }
+
+    fn resolve_item_tag_inner(
+        &self,
+        tag_ref: &str,
+        visited: &mut BTreeSet<String>,
+        out: &mut BTreeSet<String>,
+    ) {
+        let bare = tag_ref.strip_prefix('#').unwrap_or(tag_ref);
+        if bare.is_empty() || !visited.insert(bare.to_owned()) {
+            return;
+        }
+        let key = format!("item/{bare}");
+        let Some(values) = self.tags.get(&key) else {
+            return;
+        };
+        for value in values {
+            if let Some(nested) = value.strip_prefix('#') {
+                self.resolve_item_tag_inner(nested, visited, out);
+            } else if !value.is_empty() {
+                out.insert(value.clone());
+            }
+        }
+    }
+
+    /// Resolves one recipe ingredient key: `#tag` expands recursively
+    /// through [`Self::resolve_item_tag`], a plain item id stays a
+    /// single-element vector.
+    pub fn resolve_ingredient_items(&self, key: &str) -> Vec<String> {
+        if key.starts_with('#') {
+            self.resolve_item_tag(key)
+        } else {
+            vec![key.to_owned()]
+        }
+    }
+
     /// Tag entries derived from the `<kind>/<ns>:<path>` map.
     pub fn tag_entries(&self) -> Vec<TagEntry> {
         self.tags
@@ -131,6 +193,7 @@ struct Partial {
     blocks: BTreeSet<String>,
     items: BTreeSet<String>,
     recipes: Vec<RecipeEntry>,
+    shaped_patterns: BTreeMap<String, ShapedRecipePattern>,
     tags: BTreeMap<String, BTreeSet<String>>,
     dimensions: BTreeSet<String>,
     loot_tables: BTreeSet<String>,
@@ -142,6 +205,7 @@ impl Partial {
         self.blocks.extend(other.blocks);
         self.items.extend(other.items);
         self.recipes.extend(other.recipes);
+        self.shaped_patterns.extend(other.shaped_patterns);
         for (key, values) in other.tags {
             self.tags.entry(key).or_default().extend(values);
         }
@@ -352,8 +416,13 @@ fn scan_archive_bytes(jar: &[u8], out: &mut Partial) {
             }
         };
         match kind {
-            EntryKind::Recipe => match parse_recipe(&id, &entry_bytes) {
-                Some(recipe) => out.recipes.push(recipe),
+            EntryKind::Recipe => match parse_recipe_with_pattern(&id, &entry_bytes) {
+                Some((recipe, pattern)) => {
+                    if let Some(pattern) = pattern {
+                        out.shaped_patterns.insert(recipe.id.clone(), pattern);
+                    }
+                    out.recipes.push(recipe);
+                }
                 None => out.unparseable_recipes += 1,
             },
             EntryKind::Tag => {
@@ -438,7 +507,64 @@ fn collect_ingredients(value: &Value, out: &mut Vec<String>) {
     }
 }
 
+/// Parses a shaped crafting grid (`pattern` + `key`) structurally.
+/// Returns `None` when the shape is missing, outside 1..=3 rows of
+/// 1..=3 chars, or `key` is not an object.
+fn parse_shaped_pattern(map: &serde_json::Map<String, Value>) -> Option<ShapedRecipePattern> {
+    let rows = map.get("pattern")?.as_array()?;
+    let key_map = map.get("key")?.as_object()?;
+    if rows.is_empty() || rows.len() > 3 {
+        return None;
+    }
+    let mut row_chars: Vec<Vec<char>> = Vec::with_capacity(rows.len());
+    let mut width = 0usize;
+    for row in rows {
+        let chars: Vec<char> = row.as_str()?.chars().collect();
+        if chars.is_empty() || chars.len() > 3 {
+            return None;
+        }
+        width = width.max(chars.len());
+        row_chars.push(chars);
+    }
+    if width == 0 || width > 3 {
+        return None;
+    }
+    let height = row_chars.len();
+    let mut cells: Vec<Vec<String>> = Vec::with_capacity(width * height);
+    for chars in &row_chars {
+        for col in 0..width {
+            let Some(&ch) = chars.get(col) else {
+                cells.push(Vec::new());
+                continue;
+            };
+            if ch == ' ' {
+                cells.push(Vec::new());
+                continue;
+            }
+            let slot = key_map.get(&ch.to_string())?;
+            let mut keys: Vec<String> = Vec::new();
+            collect_ingredients(slot, &mut keys);
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            keys.retain(|k| seen.insert(k.clone()));
+            cells.push(keys);
+        }
+    }
+    Some(ShapedRecipePattern {
+        width: u8::try_from(width).ok()?,
+        height: u8::try_from(height).ok()?,
+        cells,
+    })
+}
+
+#[cfg(test)]
 fn parse_recipe(id: &str, bytes: &[u8]) -> Option<RecipeEntry> {
+    parse_recipe_with_pattern(id, bytes).map(|(recipe, _)| recipe)
+}
+
+fn parse_recipe_with_pattern(
+    id: &str,
+    bytes: &[u8],
+) -> Option<(RecipeEntry, Option<ShapedRecipePattern>)> {
     let text = std::str::from_utf8(bytes).ok()?;
     let value: Value = serde_json::from_str(text).ok()?;
     let map = value.as_object()?;
@@ -460,13 +586,17 @@ fn parse_recipe(id: &str, bytes: &[u8]) -> Option<RecipeEntry> {
     // Dedup, first-seen order.
     let mut seen: BTreeSet<String> = BTreeSet::new();
     ingredient_keys.retain(|k| seen.insert(k.clone()));
-    Some(RecipeEntry {
-        id: id.to_string(),
-        recipe_type,
-        result_item,
-        result_count,
-        ingredient_keys,
-    })
+    let pattern = parse_shaped_pattern(map);
+    Some((
+        RecipeEntry {
+            id: id.to_string(),
+            recipe_type,
+            result_item,
+            result_count,
+            ingredient_keys,
+        },
+        pattern,
+    ))
 }
 
 fn parse_tag_values(bytes: &[u8]) -> Option<Vec<String>> {
@@ -582,8 +712,13 @@ fn scan_loose_dir(dir: &Path, out: &mut Partial) {
                     continue;
                 };
                 match kind {
-                    EntryKind::Recipe => match parse_recipe(&id, &bytes) {
-                        Some(recipe) => out.recipes.push(recipe),
+                    EntryKind::Recipe => match parse_recipe_with_pattern(&id, &bytes) {
+                        Some((recipe, pattern)) => {
+                            if let Some(pattern) = pattern {
+                                out.shaped_patterns.insert(recipe.id.clone(), pattern);
+                            }
+                            out.recipes.push(recipe);
+                        }
                         None => out.unparseable_recipes += 1,
                     },
                     EntryKind::Tag => {
@@ -841,8 +976,8 @@ fn ensure_cache_outside_pack(pack_or_mods_dir: &Path, cache_dir: &Path) -> Resul
 // ------------------------------------------------------------ binary codec
 
 const CACHE_MAGIC: &[u8; 8] = b"MCHREG01";
-const CACHE_VERSION: u8 = 1;
-const CACHE_HEADER_LEN: usize = 8 + 1 + 32 + 9 * 8;
+const CACHE_VERSION: u8 = 2;
+const CACHE_HEADER_LEN: usize = 8 + 1 + 32 + 10 * 8;
 const CACHE_TRAILER_LEN: usize = 8;
 
 fn mix64(mut x: u64) -> u64 {
@@ -899,6 +1034,7 @@ fn encode_registry(
         + registry.blocks.len() * 28
         + registry.items.len() * 28
         + registry.recipes.len() * 128
+        + registry.shaped_patterns.len() * 160
         + registry.tags.len() * 64
         + registry.dimensions.len() * 28;
     let mut out = Vec::with_capacity(estimated);
@@ -914,6 +1050,7 @@ fn encode_registry(
     out.extend_from_slice(&(registry.recipes.len() as u64).to_le_bytes());
     out.extend_from_slice(&(registry.tags.len() as u64).to_le_bytes());
     out.extend_from_slice(&(registry.dimensions.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(registry.shaped_patterns.len() as u64).to_le_bytes());
 
     for block in &registry.blocks {
         write_str(&mut out, block);
@@ -940,6 +1077,18 @@ fn encode_registry(
     }
     for dim in &registry.dimensions {
         write_str(&mut out, dim);
+    }
+    for (recipe_id, pattern) in &registry.shaped_patterns {
+        write_str(&mut out, recipe_id);
+        out.push(pattern.width);
+        out.push(pattern.height);
+        write_varint(&mut out, pattern.cells.len() as u64);
+        for cell in &pattern.cells {
+            write_varint(&mut out, cell.len() as u64);
+            for key in cell {
+                write_str(&mut out, key);
+            }
+        }
     }
 
     let checksum = payload_checksum(&out);
@@ -1095,12 +1244,14 @@ fn decode_registry(
     let (recipes_len, recipes_min) = checked_count(reader.u64()?, 8)?;
     let (tags_len, tags_min) = checked_count(reader.u64()?, 2)?;
     let (dims_len, dims_min) = checked_count(reader.u64()?, 1)?;
+    let (patterns_len, patterns_min) = checked_count(reader.u64()?, 4)?;
 
     let total_min = blocks_min
         .checked_add(items_min)
         .and_then(|v| v.checked_add(recipes_min))
         .and_then(|v| v.checked_add(tags_min))
         .and_then(|v| v.checked_add(dims_min))
+        .and_then(|v| v.checked_add(patterns_min))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "total size overflow"))?;
     if total_min > reader.remaining() {
         return Err(io::Error::new(
@@ -1167,6 +1318,49 @@ fn decode_registry(
         dimensions.push(reader.string()?);
     }
 
+    let mut shaped_patterns = BTreeMap::new();
+    for _ in 0..patterns_len {
+        let recipe_id = reader.string()?;
+        let width = reader.u8()?;
+        let height = reader.u8()?;
+        let cells_len = reader.varint()?;
+        if cells_len > reader.remaining() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "shaped pattern cell count exceeds remaining bytes",
+            ));
+        }
+        let mut cells = Vec::with_capacity(cells_len);
+        for _ in 0..cells_len {
+            let cell_len = reader.varint()?;
+            if cell_len > reader.remaining() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "shaped cell key count exceeds remaining bytes",
+                ));
+            }
+            let mut cell = Vec::with_capacity(cell_len);
+            for _ in 0..cell_len {
+                cell.push(reader.string()?);
+            }
+            cells.push(cell);
+        }
+        if cells.len() != usize::from(width) * usize::from(height) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "shaped pattern cell count does not match width*height",
+            ));
+        }
+        shaped_patterns.insert(
+            recipe_id,
+            ShapedRecipePattern {
+                width,
+                height,
+                cells,
+            },
+        );
+    }
+
     if reader.remaining() != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1178,6 +1372,7 @@ fn decode_registry(
         blocks,
         items,
         recipes,
+        shaped_patterns,
         tags,
         dimensions,
         loot_table_count,
@@ -1308,6 +1503,7 @@ pub fn extract_pack_content_registry(
         blocks: merged.blocks.into_iter().collect(),
         items: merged.items.into_iter().collect(),
         recipes,
+        shaped_patterns: merged.shaped_patterns,
         tags,
         dimensions: merged.dimensions.into_iter().collect(),
         loot_table_count: merged.loot_tables.len(),
@@ -1377,6 +1573,53 @@ mod tests {
     }
 
     #[test]
+    fn shaped_pattern_is_extracted_structurally() {
+        let shaped = br##"{"type":"minecraft:crafting_shaped","pattern":["ABA"," C "],"key":{"A":{"item":"ns:rod"},"B":["ns:gem","#item/ns:stones"],"C":{"tag":"ns:stones"}},"result":{"id":"ns:widget","count":2}}"##;
+        let (recipe, pattern) =
+            parse_recipe_with_pattern("ns:widget", shaped).expect("valid shaped recipe");
+        assert_eq!(recipe.ingredient_keys, ["ns:rod", "ns:gem", "#item/ns:stones", "#ns:stones"]);
+        let pattern = pattern.expect("shaped pattern");
+        assert_eq!(pattern.width, 3);
+        assert_eq!(pattern.height, 2);
+        assert_eq!(pattern.cells.len(), 6);
+        assert_eq!(pattern.cells[0], ["ns:rod"]);
+        assert_eq!(pattern.cells[1], ["ns:gem", "#item/ns:stones"]);
+        assert_eq!(pattern.cells[2], ["ns:rod"]);
+        assert!(pattern.cells[3].is_empty());
+        assert_eq!(pattern.cells[4], ["#ns:stones"]);
+        assert!(pattern.cells[5].is_empty());
+
+        let bad = br#"{"type":"minecraft:crafting_shaped","pattern":["ABCD"],"key":{},"result":"ns:x"}"#;
+        let (_, pattern) = parse_recipe_with_pattern("ns:x", bad).expect("recipe still parses");
+        assert!(pattern.is_none());
+    }
+
+    #[test]
+    fn tag_resolution_recurses_with_cycle_guard() {
+        let mut tags = BTreeMap::new();
+        tags.insert(
+            "item/ns:planks".to_string(),
+            vec!["#ns:wood".to_string(), "ns:oak".to_string()],
+        );
+        tags.insert(
+            "item/ns:wood".to_string(),
+            vec!["#ns:planks".to_string(), "ns:birch".to_string(), "ns:oak".to_string()],
+        );
+        let reg = PackContentRegistry {
+            tags,
+            ..Default::default()
+        };
+        assert_eq!(
+            reg.resolve_item_tag("#ns:planks"),
+            ["ns:birch", "ns:oak"]
+        );
+        assert_eq!(reg.resolve_item_tag("ns:planks"), ["ns:birch", "ns:oak"]);
+        assert_eq!(reg.resolve_item_tag("#ns:missing"), Vec::<String>::new());
+        assert_eq!(reg.resolve_ingredient_items("#ns:planks"), ["ns:birch", "ns:oak"]);
+        assert_eq!(reg.resolve_ingredient_items("ns:oak"), ["ns:oak"]);
+    }
+
+    #[test]
     fn missing_path_is_an_error_not_a_panic() {
         assert!(matches!(
             extract_pack_content_registry(Path::new("/definitely/not/here/mchyper-x")),
@@ -1391,6 +1634,20 @@ mod tests {
             "block/ns:stones".to_string(),
             vec!["minecraft:stone".to_string(), "ns:granite".to_string()],
         );
+        let mut shaped_patterns = BTreeMap::new();
+        shaped_patterns.insert(
+            "ns:gem".to_string(),
+            ShapedRecipePattern {
+                width: 2,
+                height: 2,
+                cells: vec![
+                    vec!["ns:stone".to_string()],
+                    vec![],
+                    vec![],
+                    vec!["#item/ns:stones".to_string()],
+                ],
+            },
+        );
         let reg = PackContentRegistry {
             blocks: vec!["ns:granite".to_string()],
             items: vec!["ns:granite".to_string(), "ns:gem".to_string()],
@@ -1401,6 +1658,7 @@ mod tests {
                 result_count: 3,
                 ingredient_keys: vec!["#block/ns:stones".to_string()],
             }],
+            shaped_patterns,
             tags,
             dimensions: vec!["ns:void".to_string()],
             loot_table_count: 5,

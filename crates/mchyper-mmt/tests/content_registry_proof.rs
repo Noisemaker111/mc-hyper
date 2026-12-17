@@ -268,6 +268,85 @@ fn loose_datapack_dir_is_scanned() {
     cleanup(&root);
 }
 
+// ------------------------------------------------------------ shaped recipes + tags
+
+#[test]
+fn shaped_recipe_grids_and_nested_item_tags_resolve() {
+    let root = temp_dir("shaped-tags");
+    let mods = root.join("mods");
+    write_stored_zip(
+        &mods.join("shaped.jar"),
+        &[
+            (
+                "data/gridns/recipe/grid.json",
+                br##"{"type":"minecraft:crafting_shaped","pattern":["ABA"," C "],"key":{"A":[{"item":"gridns:stick"},{"item":"gridns:rod"}],"B":{"tag":"gridns:planks"},"C":{"item":"gridns:gem"}},"result":{"id":"gridns:widget","count":2}}"##,
+            ),
+            (
+                "data/gridns/recipe/bad_shape.json",
+                br#"{"type":"minecraft:crafting_shaped","pattern":["AAAA"],"key":{"A":{"item":"gridns:stick"}},"result":{"id":"gridns:bad","count":1}}"#,
+            ),
+            (
+                "data/gridns/tags/item/planks.json",
+                br##"{"values":["#gridns:wood","gridns:oak_planks","gridns:oak_planks"]}"##,
+            ),
+            (
+                "data/gridns/tags/item/wood.json",
+                br##"{"values":["#gridns:planks","gridns:birch_planks","gridns:oak_planks"]}"##,
+            ),
+        ],
+    );
+
+    let registry = extract_pack_content_registry(&root).expect("extract shaped pack");
+    assert_eq!(registry.recipes.len(), 2);
+    let grid = registry
+        .shaped_patterns
+        .get("gridns:grid")
+        .expect("shaped pattern stored");
+    assert_eq!((grid.width, grid.height), (3, 2));
+    assert_eq!(grid.cells.len(), 6);
+    assert_eq!(grid.cells[0], ["gridns:stick", "gridns:rod"]);
+    assert_eq!(grid.cells[1], ["#gridns:planks"]);
+    assert_eq!(grid.cells[2], ["gridns:stick", "gridns:rod"]);
+    assert!(grid.cells[3].is_empty());
+    assert_eq!(grid.cells[4], ["gridns:gem"]);
+    assert!(grid.cells[5].is_empty());
+    assert!(
+        !registry.shaped_patterns.contains_key("gridns:bad"),
+        "out-of-range pattern must not be stored"
+    );
+
+    // Recursive tag resolution with a direct+indirect cycle and dedup.
+    assert_eq!(
+        registry.resolve_item_tag("#gridns:planks"),
+        ["gridns:birch_planks", "gridns:oak_planks"]
+    );
+    assert_eq!(
+        registry.resolve_item_tag("gridns:planks"),
+        ["gridns:birch_planks", "gridns:oak_planks"]
+    );
+    assert!(registry.resolve_item_tag("#gridns:missing").is_empty());
+    assert_eq!(
+        registry.resolve_item_tag("#gridns:wood"),
+        ["gridns:birch_planks", "gridns:oak_planks"]
+    );
+    assert_eq!(
+        registry.resolve_ingredient_items("#gridns:planks"),
+        ["gridns:birch_planks", "gridns:oak_planks"]
+    );
+    assert_eq!(
+        registry.resolve_ingredient_items("gridns:gem"),
+        ["gridns:gem"]
+    );
+    // Expanded recipe keys never leak '#' references.
+    for key in &registry.recipes[0].ingredient_keys {
+        for item in registry.resolve_ingredient_items(key) {
+            assert!(!item.starts_with('#'), "tag reference leaked: {item}");
+        }
+    }
+
+    cleanup(&root);
+}
+
 // ------------------------------------------------------------ real packs
 
 fn real_pack(name: &str) -> Option<PathBuf> {
@@ -369,8 +448,16 @@ fn write_test_pack(root: &Path) {
                 br#"{"type":"minecraft:smelting","ingredient":{"item":"alphans:ore"},"result":{"id":"alphans:ingot","count":1}}"#,
             ),
             (
+                "data/alphans/recipe/gear.json",
+                br#"{"type":"minecraft:crafting_shaped","pattern":["ABA"," B "],"key":{"A":{"item":"alphans:ingot"},"B":{"tag":"alphans:ingots"}},"result":{"id":"alphans:gear","count":1}}"#,
+            ),
+            (
                 "data/alphans/tags/item/ingots.json",
-                br#"{"values":["alphans:ingot"]}"#,
+                br##"{"values":["#alphans:all_ingots","alphans:ingot"]}"##,
+            ),
+            (
+                "data/alphans/tags/item/all_ingots.json",
+                br##"{"values":["#alphans:ingots","alphans:raw_ingot"]}"##,
             ),
             ("data/alphans/dimension/skylands.json", b"{}"),
             ("data/alphans/loot_table/blocks/ore.json", b"{}"),
@@ -382,6 +469,7 @@ fn assert_registry_fields_equal(a: &PackContentRegistry, b: &PackContentRegistry
     assert_eq!(a.blocks, b.blocks);
     assert_eq!(a.items, b.items);
     assert_eq!(a.recipes, b.recipes);
+    assert_eq!(a.shaped_patterns, b.shaped_patterns);
     assert_eq!(a.tags, b.tags);
     assert_eq!(a.dimensions, b.dimensions);
     assert_eq!(a.loot_table_count, b.loot_table_count);
@@ -411,6 +499,18 @@ fn synthetic_cache_hit_and_field_equality() {
     assert!(warm.cache_hit, "second run must be a cache hit");
     assert_eq!(warm.cache_bytes, cold.cache_bytes);
     assert_registry_fields_equal(&cold.registry, &warm.registry);
+    let cached_grid = warm
+        .registry
+        .shaped_patterns
+        .get("alphans:gear")
+        .expect("shaped pattern survives cache reload");
+    assert_eq!((cached_grid.width, cached_grid.height), (3, 2));
+    assert_eq!(cached_grid.cells.len(), 6);
+    assert_eq!(cached_grid.cells[1], ["#alphans:ingots"]);
+    assert_eq!(
+        warm.registry.resolve_item_tag("#alphans:ingots"),
+        ["alphans:ingot", "alphans:raw_ingot"]
+    );
 
     cleanup(&cache_dir);
     cleanup(&root);
