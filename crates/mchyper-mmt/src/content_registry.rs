@@ -1652,7 +1652,7 @@ pub fn discover_vanilla_base_jars(
     for dir in extra_dirs {
         collect_base_data_jars_under(dir, &mut found);
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let packs = PathBuf::from(home).join(".mmt").join("packs");
         let version_dir = packs.join("minecraft").join("1.21.1");
         let server_jar = version_dir.join("server-mojang.jar");
