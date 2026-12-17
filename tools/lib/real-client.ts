@@ -28,6 +28,7 @@ export interface RealClientConfig {
   spawnServer: string | undefined;
   pack: string | undefined;
   world: string | undefined;
+  mods: string[];
   username: string;
   holdS: number;
   timeoutS: number;
@@ -50,6 +51,7 @@ export const USAGE = [
   "  --spawn-server <bin>   launch the server binary on an ephemeral port, stop it on exit",
   "  --pack <dir>           modpack directory passed through to the spawned server",
   "  --world <dir>          world directory passed through to the spawned server",
+  "  --mods <jar[,jar...]>  client mod .jar paths to stage into <gameDir>/mods (repeatable)",
   "  --username <name>      player name (default RealClientTest)",
   "  --hold-s <n>           seconds the client must stay connected in play (default 8)",
   "  --timeout-s <n>        overall timeout in seconds (default 90)",
@@ -60,7 +62,7 @@ export const USAGE = [
 export const hostOsName = (platform: string = process.platform): OsName =>
   platform === "win32" ? "windows" : platform === "darwin" ? "osx" : "linux";
 
-const VALUE_FLAGS = new Set(["--client-dir", "--version", "--libraries-dir", "--natives-dir", "--assets-dir", "--java", "--host", "--port", "--spawn-server", "--pack", "--world", "--username", "--hold-s", "--timeout-s"]);
+const VALUE_FLAGS = new Set(["--client-dir", "--version", "--libraries-dir", "--natives-dir", "--assets-dir", "--java", "--host", "--port", "--spawn-server", "--pack", "--world", "--mods", "--username", "--hold-s", "--timeout-s"]);
 
 function parsePositiveInt(flag: string, raw: string): number {
   const n = Number(raw);
@@ -71,7 +73,7 @@ function parsePositiveInt(flag: string, raw: string): number {
 export function parseRealClientArgs(argv: string[]): RealClientConfig {
   const cfg: RealClientConfig = {
     clientDir: "", version: "1.21.1", librariesDir: "", nativesDir: "", assetsDir: "", java: undefined,
-    host: "127.0.0.1", port: undefined, spawnServer: undefined, pack: undefined, world: undefined, username: "RealClientTest",
+    host: "127.0.0.1", port: undefined, spawnServer: undefined, pack: undefined, world: undefined, mods: [], username: "RealClientTest",
     holdS: 8, timeoutS: 90, dryRun: false, help: false,
     platform: hostOsName(), headless: hostOsName() === "linux" && !process.env.DISPLAY,
   };
@@ -101,6 +103,12 @@ export function parseRealClientArgs(argv: string[]): RealClientConfig {
       case "--spawn-server": cfg.spawnServer = value; break;
       case "--pack": cfg.pack = value; break;
       case "--world": cfg.world = value; break;
+      case "--mods":
+        for (const item of value.split(",")) {
+          const trimmed = item.trim();
+          if (trimmed) cfg.mods.push(trimmed);
+        }
+        break;
       case "--username": cfg.username = value; break;
       case "--hold-s": cfg.holdS = parsePositiveInt(arg, value); break;
       case "--timeout-s": cfg.timeoutS = parsePositiveInt(arg, value); break;

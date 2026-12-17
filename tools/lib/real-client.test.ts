@@ -54,9 +54,10 @@ test("parseRealClientArgs: defaults, explicit flags, dry-run and spawn-server wi
   const pw = parseRealClientArgs(["--spawn-server", "/bin/srv", "--pack", "/packs/atm10", "--world", "/worlds/w"]);
   expect(pw.pack).toBe("/packs/atm10");
   expect(pw.world).toBe("/worlds/w");
-  const pweq = parseRealClientArgs(["--pack=/p", "--world=/w", "--port", "1"]);
+  const pweq = parseRealClientArgs(["--pack=/p", "--world=/w", "--mods", "/a.jar,/b.jar", "--mods=/c.jar", "--port", "1"]);
   expect(pweq.pack).toBe("/p");
   expect(pweq.world).toBe("/w");
+  expect(pweq.mods).toEqual(["/a.jar", "/b.jar", "/c.jar"]);
 });
 
 test("parseRealClientArgs: unknown flag and missing port fail closed (exit 2)", () => {

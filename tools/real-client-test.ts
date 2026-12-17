@@ -2,9 +2,9 @@
 // Real-client verification runner: launch a stock client against a live server, hold it in play,
 // and exit 0 only on a clean join with zero disconnects or exceptions. Full client log goes to
 // .runs/real-client-<timestamp>.log; stdout stays a short diagnostic summary.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { ROOT } from "./lib/machine.ts";
 import {
   ArgError, USAGE, parseRealClientArgs, resolveManifestClasspath, mergeInheritedManifest, ensureMissingLibraries,
@@ -166,6 +166,17 @@ async function main(): Promise<number> {
 
     const gameDir = join(runsDir, `real-client-gamedir-${stamp}`);
     mkdirSync(gameDir, { recursive: true });
+    if (cfg.mods.length > 0) {
+      const modsDir = join(gameDir, "mods");
+      mkdirSync(modsDir, { recursive: true });
+      for (const modPath of cfg.mods) {
+        if (!existsSync(modPath)) {
+          console.error(`real-client-test: FAIL --mods jar not found: ${modPath}`);
+          return 1;
+        }
+        copyFileSync(modPath, join(modsDir, basename(modPath)));
+      }
+    }
     writeFileSync(
       join(gameDir, "options.txt"),
       "onboardAccessibility:false\nskipMultiplayerWarning:true\ntutorialStep:none\nrenderDistance:4\nsoundCategory_master:0.0\npauseOnLostFocus:false\n",
