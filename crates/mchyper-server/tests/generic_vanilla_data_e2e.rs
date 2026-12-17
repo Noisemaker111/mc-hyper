@@ -23,8 +23,10 @@ use mchyper_proto::packets::{
 };
 use mchyper_proto::json_nbt::encode_json_bytes_to_network_nbt;
 use mchyper_proto::neoforge_1_21_1::{
-    CHANNEL_COMMON_REGISTER, CHANNEL_COMMON_VERSION, CHANNEL_NEOFORGE_NETWORK,
-    CHANNEL_NEOFORGE_REGISTER, ModdedNetworkComponent, ModdedNetworkQueryPayload, PacketFlow,
+    CHANNEL_COMMON_REGISTER, CHANNEL_COMMON_VERSION, CHANNEL_NEOFORGE_FROZEN_REGISTRY,
+    CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED, CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
+    CHANNEL_NEOFORGE_NETWORK, CHANNEL_NEOFORGE_REGISTER, FrozenRegistryPayload,
+    FrozenRegistrySyncStartPayload, ModdedNetworkComponent, ModdedNetworkQueryPayload, PacketFlow,
 };
 use mchyper_proto::plugin_channel::CustomPayloadPacket;
 use mchyper_proto::vanilla_1_21_1::validate_anonymous_nbt;
@@ -771,6 +773,423 @@ fn neoforge_client_negotiating_custommod_receives_modded_nbt_vanilla_client_does
                     );
                 }
             }
+        }
+    }
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ------------------------------------------------------------ R11 frozen registry + recipes
+
+#[derive(Clone, PartialEq)]
+enum DeferredCp {
+    Utf8(String),
+    Class(u16),
+    String(u16),
+    Fieldref(u16, u16),
+    Methodref(u16, u16),
+    NameAndType(u16, u16),
+}
+
+#[derive(Default)]
+struct DeferredCpBuilder {
+    entries: Vec<Option<DeferredCp>>,
+}
+
+impl DeferredCpBuilder {
+    fn new() -> Self {
+        Self {
+            entries: vec![None],
+        }
+    }
+
+    fn push(&mut self, entry: DeferredCp) -> u16 {
+        if let Some(pos) = self.entries.iter().position(|e| e.as_ref() == Some(&entry)) {
+            return pos as u16;
+        }
+        self.entries.push(Some(entry));
+        (self.entries.len() - 1) as u16
+    }
+
+    fn utf8(&mut self, text: &str) -> u16 {
+        self.push(DeferredCp::Utf8(text.to_owned()))
+    }
+
+    fn class(&mut self, name: &str) -> u16 {
+        let name_index = self.utf8(name);
+        self.push(DeferredCp::Class(name_index))
+    }
+
+    fn string(&mut self, text: &str) -> u16 {
+        let utf8_index = self.utf8(text);
+        self.push(DeferredCp::String(utf8_index))
+    }
+
+    fn nat(&mut self, name: &str, descriptor: &str) -> u16 {
+        let name_index = self.utf8(name);
+        let descriptor_index = self.utf8(descriptor);
+        self.push(DeferredCp::NameAndType(name_index, descriptor_index))
+    }
+
+    fn fieldref(&mut self, owner: &str, name: &str, descriptor: &str) -> u16 {
+        let class_index = self.class(owner);
+        let nat_index = self.nat(name, descriptor);
+        self.push(DeferredCp::Fieldref(class_index, nat_index))
+    }
+
+    fn methodref(&mut self, owner: &str, name: &str, descriptor: &str) -> u16 {
+        let class_index = self.class(owner);
+        let nat_index = self.nat(name, descriptor);
+        self.push(DeferredCp::Methodref(class_index, nat_index))
+    }
+
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(self.entries.len() as u16).to_be_bytes());
+        for entry in self.entries.iter().skip(1).flatten() {
+            match entry {
+                DeferredCp::Utf8(text) => {
+                    out.push(1);
+                    out.extend_from_slice(&(text.len() as u16).to_be_bytes());
+                    out.extend_from_slice(text.as_bytes());
+                }
+                DeferredCp::Class(name_index) => {
+                    out.push(7);
+                    out.extend_from_slice(&name_index.to_be_bytes());
+                }
+                DeferredCp::String(string_index) => {
+                    out.push(8);
+                    out.extend_from_slice(&string_index.to_be_bytes());
+                }
+                DeferredCp::Fieldref(class_index, nat_index) => {
+                    out.push(9);
+                    out.extend_from_slice(&class_index.to_be_bytes());
+                    out.extend_from_slice(&nat_index.to_be_bytes());
+                }
+                DeferredCp::Methodref(class_index, nat_index) => {
+                    out.push(10);
+                    out.extend_from_slice(&class_index.to_be_bytes());
+                    out.extend_from_slice(&nat_index.to_be_bytes());
+                }
+                DeferredCp::NameAndType(name_index, descriptor_index) => {
+                    out.push(12);
+                    out.extend_from_slice(&name_index.to_be_bytes());
+                    out.extend_from_slice(&descriptor_index.to_be_bytes());
+                }
+            }
+        }
+    }
+}
+
+/// `custommod/InitMod` whose `<clinit>` executes
+/// `DeferredRegister.create(BuiltInRegistries.ITEM, "custommod")
+/// .register("plasma_ingot", null)` against the live shim surface, so
+/// the server captures a real executed `minecraft:item` registration
+/// for `custommod:plasma_ingot` (never a heuristic asset filename).
+fn deferred_register_init_class_bytes() -> Vec<u8> {
+    fn u2(value: u16) -> Vec<u8> {
+        value.to_be_bytes().to_vec()
+    }
+    let mut cp = DeferredCpBuilder::new();
+    let item_field = cp.fieldref(
+        "net/minecraft/core/registries/BuiltInRegistries",
+        "ITEM",
+        "Lnet/minecraft/core/DefaultedRegistry;",
+    );
+    let custommod = cp.string("custommod");
+    let plasma_ingot = cp.string("plasma_ingot");
+    let create = cp.methodref(
+        "net/neoforged/neoforge/registries/DeferredRegister",
+        "create",
+        "(Lnet/minecraft/core/Registry;Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister;",
+    );
+    let register = cp.methodref(
+        "net/neoforged/neoforge/registries/DeferredRegister",
+        "register",
+        "(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredHolder;",
+    );
+    let ldc = |index: u16| vec![0x12, u8::try_from(index).expect("ldc index fits u8")];
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0xB2]); // getstatic BuiltInRegistries.ITEM
+    code.extend_from_slice(&u2(item_field));
+    code.extend_from_slice(&ldc(custommod));
+    code.extend_from_slice(&[0xB8]); // invokestatic DeferredRegister.create
+    code.extend_from_slice(&u2(create));
+    code.extend_from_slice(&ldc(plasma_ingot));
+    code.push(0x01); // aconst_null supplier
+    code.extend_from_slice(&[0xB6]); // invokevirtual DeferredRegister.register
+    code.extend_from_slice(&u2(register));
+    code.extend_from_slice(&[0x57, 0xB1]); // pop holder; return
+
+    let this_class = cp.class("custommod/InitMod");
+    let super_class = cp.class("java/lang/Object");
+    let code_name = cp.utf8("Code");
+    let clinit_name = cp.utf8("<clinit>");
+    let clinit_desc = cp.utf8("()V");
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // minor
+    out.extend_from_slice(&52u16.to_be_bytes()); // major (Java 8)
+    cp.encode_into(&mut out);
+    out.extend_from_slice(&0x0021u16.to_be_bytes()); // public super
+    out.extend_from_slice(&this_class.to_be_bytes());
+    out.extend_from_slice(&super_class.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // interfaces
+    out.extend_from_slice(&0u16.to_be_bytes()); // fields
+    out.extend_from_slice(&1u16.to_be_bytes()); // methods
+    out.extend_from_slice(&0x0009u16.to_be_bytes()); // public static
+    out.extend_from_slice(&clinit_name.to_be_bytes());
+    out.extend_from_slice(&clinit_desc.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // attributes
+    out.extend_from_slice(&code_name.to_be_bytes());
+    let attr_len = (2 + 2 + 4 + code.len() + 2 + 2) as u32;
+    out.extend_from_slice(&attr_len.to_be_bytes());
+    out.extend_from_slice(&4u16.to_be_bytes()); // max_stack
+    out.extend_from_slice(&0u16.to_be_bytes()); // max_locals
+    out.extend_from_slice(&(code.len() as u32).to_be_bytes());
+    out.extend_from_slice(&code);
+    out.extend_from_slice(&0u16.to_be_bytes()); // exception table
+    out.extend_from_slice(&0u16.to_be_bytes()); // code attributes
+    out.extend_from_slice(&0u16.to_be_bytes()); // class attributes
+    out
+}
+
+fn read_desktop_play_burst(client: &mut DesktopClient, chunk_count: usize) {
+    let login: VanillaPlayLoginS2C = client.read_typed();
+    assert_ne!(login.entity_id, 0);
+    let _spawn: SetDefaultSpawnPositionS2C = client.read_typed();
+    let _held: SetHeldItemS2C = client.read_typed();
+    let _event: GameEventS2C = client.read_typed();
+    let _center: SetCenterChunk = client.read_typed();
+    let _batch_start: ChunkBatchStartS2C = client.read_typed();
+    for _ in 0..chunk_count {
+        let _chunk: ChunkDataPacket = client.read_typed();
+    }
+    let _batch_finished: ChunkBatchFinishedS2C = client.read_typed();
+    let _sync: SynchronizePlayerPosition = client.read_typed();
+    let _keep_alive: PlayKeepAliveS2C = client.read_typed();
+    let _joined: SystemChatMessageS2C = client.read_typed();
+}
+
+#[test]
+fn executed_deferred_register_flows_into_frozen_registry_and_modded_recipe_sync() {
+    let root = temp_root("frozen-registry");
+    let base_dir = root.join("base");
+    std::fs::create_dir_all(&base_dir).expect("create base dir");
+    let base_jar = base_dir.join("server-mojang.jar");
+    write_stored_zip(
+        &base_jar,
+        &[(
+            "data/minecraft/recipe/generic_smelt.json",
+            br#"{"type":"minecraft:smelting","ingredient":{"item":"minecraft:raw_iron"},"result":{"id":"minecraft:iron_ingot","count":1}}"#,
+        )],
+    );
+    let init_class = deferred_register_init_class_bytes();
+    let mod_jar = root.join("mods").join("custommod.jar");
+    write_stored_zip(
+        &mod_jar,
+        &[
+            ("custommod/InitMod.class", init_class.as_slice()),
+            (
+                "data/custommod/recipe/plasma_ingot.json",
+                br#"{"type":"minecraft:smelting","ingredient":{"item":"minecraft:iron_ingot"},"result":{"id":"custommod:plasma_ingot","count":1}}"#,
+            ),
+        ],
+    );
+
+    let registry = extract_pack_content_registry_with_base_jars(&root, std::slice::from_ref(&base_jar))
+        .expect("extract base + synthetic mod registry");
+    assert!(
+        registry
+            .recipes
+            .iter()
+            .any(|entry| entry.id == "custommod:plasma_ingot"
+                && entry.result_item == "custommod:plasma_ingot"
+                && entry.recipe_type == "minecraft:smelting"),
+        "synthetic mod smelting recipe must be extracted: {:?}",
+        registry.recipes
+    );
+
+    // Unit-level proof of the ticker capture shape (non-zero input ->
+    // structured state) before the wire proof below.
+    {
+        let mut ticker = mchyper_server::mod_be_ticker::ModBeTicker::new();
+        ticker
+            .load_mod_jar_path(&mod_jar)
+            .expect("load synthetic mod jar into ticker");
+        let receipt = ticker.run_loaded_mod_initializers();
+        assert_eq!(receipt.registered_mod_entries, 1);
+        let captured = ticker.registered_mod_entries_by_registry();
+        assert_eq!(
+            captured.get("minecraft:item").map(Vec::as_slice),
+            Some(["custommod:plasma_ingot".to_owned()].as_slice()),
+            "executed DeferredRegister entry must be captured structurally: {captured:?}"
+        );
+    }
+
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        content_registry: Some(Arc::new(registry)),
+        mod_jars: vec![mod_jar],
+        ..VanillaSessionConfig::default()
+    })
+    .expect("start vanilla session server with executed synthetic mod");
+    let addr = server.addr();
+    let chunk_count = server.chunk_packets().len();
+    assert!(chunk_count > 0);
+    let max_vanilla_item = ITEM_REGISTRY.iter().map(|(id, _)| *id).max().expect("vanilla items");
+
+    // --- NeoForge client offering frozen_registry + custommod:sync.
+    {
+        let mut client = DesktopClient::connect(addr);
+        let packs = login_to_configuration(&mut client, addr, "FrozenPlasmaSteve", 71);
+        client.send_raw(
+            CONFIG_CUSTOM_PAYLOAD_C2S_ID,
+            &brand_payload("neoforge").encode(),
+        );
+        let query = client.read_custom();
+        assert_eq!(query.channel, CHANNEL_NEOFORGE_REGISTER);
+        assert_eq!(query.data, vec![0x00]);
+
+        let client_query = ModdedNetworkQueryPayload::from_configuration_and_play(
+            vec![
+                ModdedNetworkComponent::new(
+                    CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
+                    "1",
+                    Some(PacketFlow::Clientbound),
+                    true,
+                ),
+                ModdedNetworkComponent::new(
+                    CHANNEL_NEOFORGE_FROZEN_REGISTRY,
+                    "1",
+                    Some(PacketFlow::Clientbound),
+                    true,
+                ),
+            ],
+            vec![ModdedNetworkComponent::new(
+                "custommod:sync",
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            )],
+        );
+        client.send_raw(
+            CONFIG_CUSTOM_PAYLOAD_C2S_ID,
+            &client_query.to_custom_payload().encode(),
+        );
+        assert_eq!(client.read_custom().channel, CHANNEL_NEOFORGE_NETWORK);
+        assert_eq!(client.read_custom().channel, CHANNEL_COMMON_VERSION);
+        assert_eq!(client.read_custom().channel, CHANNEL_COMMON_REGISTER);
+
+        let frozen_start = client.read_custom();
+        assert_eq!(
+            frozen_start.channel,
+            CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START
+        );
+        let start_payload =
+            FrozenRegistrySyncStartPayload::decode(&frozen_start.data).expect("decode sync start");
+        assert_eq!(
+            start_payload.to_access,
+            ["minecraft:item".to_owned()],
+            "populated frozen sync must announce only the captured item registry"
+        );
+
+        let frozen = client.read_custom();
+        assert_eq!(frozen.channel, CHANNEL_NEOFORGE_FROZEN_REGISTRY);
+        let payload = FrozenRegistryPayload::decode(&frozen.data).expect("decode frozen registry");
+        assert_eq!(payload.registry_name, "minecraft:item");
+        assert!(payload.aliases.is_empty());
+        assert_eq!(
+            payload.ids.len(),
+            ITEM_REGISTRY.len() + 1,
+            "frozen item registry must carry every vanilla item plus the executed modded item"
+        );
+        for (wire_entry, &(vanilla_id, vanilla_name)) in
+            payload.ids.iter().zip(ITEM_REGISTRY.iter())
+        {
+            assert_eq!(
+                wire_entry,
+                &(vanilla_id, vanilla_name.to_owned()),
+                "vanilla frozen ids must be preserved exactly and first"
+            );
+        }
+        assert_eq!(
+            payload.ids.last(),
+            Some(&(max_vanilla_item + 1, "custommod:plasma_ingot".to_owned())),
+            "executed modded item must land at max_vanilla + 1"
+        );
+
+        let frozen_completed = client.read_custom();
+        assert_eq!(
+            frozen_completed.channel,
+            CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED
+        );
+        assert!(frozen_completed.data.is_empty());
+
+        client.send(&SelectKnownPacksC2S { packs });
+        let _packets = read_all_registries(&mut client);
+        client.send(&AcknowledgeFinishConfiguration);
+        read_desktop_play_burst(&mut client, chunk_count);
+
+        let recipes: UpdateRecipes1211S2C = client.read_typed();
+        let plasma = recipes
+            .recipes
+            .iter()
+            .find(|holder| holder.id == "custommod:plasma_ingot")
+            .unwrap_or_else(|| {
+                panic!(
+                    "modded smelting recipe must sync with exact frozen ids: {:?}",
+                    recipes.recipes.iter().map(|h| &h.id).collect::<Vec<_>>()
+                )
+            });
+        match &plasma.recipe {
+            Recipe1211::Smelting(smelt) => {
+                assert_eq!(smelt.result.item_id, max_vanilla_item + 1);
+                assert_eq!(smelt.result.count, 1);
+                assert_eq!(
+                    smelt.ingredient.items[0].item_id,
+                    item_id("minecraft:iron_ingot")
+                );
+            }
+            other => panic!("expected smelting recipe, got {other:?}"),
+        }
+    }
+
+    // --- Vanilla client on the SAME server: zero frozen packets (the
+    // typed reads below would fail on any interleaved custom payload)
+    // and zero unknown modded item ids in its recipes.
+    {
+        let mut client = DesktopClient::connect(addr);
+        let packs = login_to_configuration(&mut client, addr, "FrozenVanillaSteve", 72);
+        client.send_raw(
+            CONFIG_CUSTOM_PAYLOAD_C2S_ID,
+            &brand_payload("vanilla").encode(),
+        );
+        client.send(&SelectKnownPacksC2S { packs });
+        let _packets = read_all_registries(&mut client);
+        client.send(&AcknowledgeFinishConfiguration);
+        read_desktop_play_burst(&mut client, chunk_count);
+
+        let recipes: UpdateRecipes1211S2C = client.read_typed();
+        let ids: Vec<&str> = recipes.recipes.iter().map(|holder| holder.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["minecraft:generic_smelt"],
+            "vanilla client must receive only the vanilla recipe (no modded result)"
+        );
+        for holder in &recipes.recipes {
+            let result_id = match &holder.recipe {
+                Recipe1211::Smelting(smelt) => smelt.result.item_id,
+                Recipe1211::CraftingShaped(shaped) => shaped.result.item_id,
+                Recipe1211::CraftingShapeless(shapeless) => shapeless.result.item_id,
+                Recipe1211::Blasting(cooking) => cooking.result.item_id,
+                Recipe1211::Smoking(cooking) => cooking.result.item_id,
+                Recipe1211::CampfireCooking(cooking) => cooking.result.item_id,
+                Recipe1211::Stonecutting(stone) => stone.result.item_id,
+            };
+            assert!(
+                result_id <= max_vanilla_item,
+                "vanilla client must receive ZERO unknown modded item ids, got {result_id}"
+            );
         }
     }
 

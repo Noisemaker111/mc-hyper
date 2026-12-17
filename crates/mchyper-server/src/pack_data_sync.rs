@@ -5,7 +5,7 @@
 //! hardcoded: every id is classified only by its standard Minecraft
 //! resource path / namespace.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -15,6 +15,7 @@ use mchyper_proto::modded_sync::{
     ModdedRegistrySnapshot, ModdedRegistrySyncPayload, RegistryIdEntry, SyncLoader,
     UpdateRecipesS2C, WireRecipe,
 };
+use mchyper_proto::neoforge_1_21_1::FrozenRegistryPayload;
 use mchyper_proto::recipe_1_21_1::{
     COOKING_CATEGORY_MISC, CRAFTING_CATEGORY_MISC, Ingredient1211, ItemStack1211, Recipe1211,
     RecipeHolder1211, ShapedRecipe1211, ShapelessRecipe1211, SimpleCookingRecipe1211,
@@ -161,6 +162,191 @@ pub fn vanilla_fluid_protocol_id(name: &str) -> Option<i32> {
         "minecraft:flowing_lava" => Some(4),
         _ => None,
     }
+}
+
+/// Protocol-id table for `minecraft:item`: every vanilla 1.21.1 item at
+/// its exact vanilla numeric id (`0..=max_vanilla`), plus any extra
+/// non-vanilla entries (from executed `DeferredRegister` registrations)
+/// at `max_vanilla + 1`, `max_vanilla + 2`, ... in deterministic sorted
+/// order. Purely structural: no mod names are hardcoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemProtocolTable {
+    entries: Vec<(i32, String)>,
+    by_name: HashMap<String, i32>,
+    max_vanilla_id: i32,
+    modded_items: Vec<String>,
+}
+
+impl ItemProtocolTable {
+    /// Vanilla-only table: all [`layouts_1_21_1::ITEM_REGISTRY`] entries
+    /// at their exact vanilla ids, with no modded items.
+    pub fn vanilla() -> Self {
+        Self::with_modded_items(&[])
+    }
+
+    /// Vanilla table plus the given extra non-vanilla items, assigned
+    /// `max_vanilla + 1..` in deterministic sorted (deduped) order.
+    /// Invalid names and names already present in the vanilla registry
+    /// are filtered out (vanilla ids are never reassigned).
+    pub fn with_modded_items(modded_items: &[String]) -> Self {
+        let mut entries: Vec<(i32, String)> = layouts_1_21_1::ITEM_REGISTRY
+            .iter()
+            .map(|(id, name)| (*id, (*name).to_owned()))
+            .collect();
+        entries.sort_by_key(|(id, _)| *id);
+        let max_vanilla_id = entries.iter().map(|(id, _)| *id).max().unwrap_or(-1);
+        let mut by_name: HashMap<String, i32> = entries
+            .iter()
+            .map(|(id, name)| (name.clone(), *id))
+            .collect();
+        let vanilla_names: BTreeSet<&str> =
+            layouts_1_21_1::ITEM_REGISTRY.iter().map(|(_, name)| *name).collect();
+        let modded: Vec<String> = modded_items
+            .iter()
+            .filter(|name| is_valid_namespaced(name) && !vanilla_names.contains(name.as_str()))
+            .cloned()
+            .collect::<BTreeSet<String>>()
+            .into_iter()
+            .collect();
+        for (offset, name) in modded.iter().enumerate() {
+            let id = max_vanilla_id
+                .saturating_add(1)
+                .saturating_add(i32::try_from(offset).unwrap_or(i32::MAX));
+            entries.push((id, name.clone()));
+            by_name.insert(name.clone(), id);
+        }
+        Self {
+            entries,
+            by_name,
+            max_vanilla_id,
+            modded_items: modded,
+        }
+    }
+
+    /// Table built from executed `DeferredRegister` captures grouped by
+    /// registry: only non-vanilla `minecraft:item` entries whose
+    /// namespace appears in `negotiated_namespaces` are included, at
+    /// `max_vanilla + 1..` in sorted order. With no such entries this is
+    /// exactly [`Self::vanilla`].
+    pub fn for_captured(
+        captured_by_registry: &BTreeMap<String, Vec<String>>,
+        negotiated_namespaces: &BTreeSet<String>,
+    ) -> Self {
+        let vanilla_names: BTreeSet<&str> =
+            layouts_1_21_1::ITEM_REGISTRY.iter().map(|(_, name)| *name).collect();
+        let modded = negotiated_modded_entries(
+            captured_by_registry,
+            "minecraft:item",
+            negotiated_namespaces,
+            &vanilla_names,
+        );
+        Self::with_modded_items(&modded)
+    }
+
+    /// Protocol id for `name`, if present in this table.
+    pub fn lookup(&self, name: &str) -> Option<i32> {
+        self.by_name.get(name).copied()
+    }
+
+    /// All `(protocol_id, name)` entries in wire order: vanilla entries
+    /// first (exact ids), then modded items at `max_vanilla + 1..`.
+    pub fn entries(&self) -> &[(i32, String)] {
+        &self.entries
+    }
+
+    /// Extra non-vanilla item names in this table, sorted.
+    pub fn modded_items(&self) -> &[String] {
+        &self.modded_items
+    }
+
+    /// Highest vanilla item protocol id (`max_vanilla`).
+    pub fn max_vanilla_id(&self) -> i32 {
+        self.max_vanilla_id
+    }
+
+    /// Whether this table carries any modded (non-vanilla) items.
+    pub fn has_modded_items(&self) -> bool {
+        !self.modded_items.is_empty()
+    }
+}
+
+/// Captured entries of `registry_id` that are valid, non-vanilla, and
+/// whose namespace is in `negotiated_namespaces`, sorted and deduped.
+fn negotiated_modded_entries(
+    captured_by_registry: &BTreeMap<String, Vec<String>>,
+    registry_id: &str,
+    negotiated_namespaces: &BTreeSet<String>,
+    vanilla_names: &BTreeSet<&str>,
+) -> Vec<String> {
+    let Some(entries) = captured_by_registry.get(registry_id) else {
+        return Vec::new();
+    };
+    let mut selected = BTreeSet::new();
+    for entry in entries {
+        if !is_valid_namespaced(entry) || vanilla_names.contains(entry.as_str()) {
+            continue;
+        }
+        let Some((namespace, _path)) = entry.split_once(':') else {
+            continue;
+        };
+        if negotiated_namespaces.contains(namespace) {
+            selected.insert(entry.clone());
+        }
+    }
+    selected.into_iter().collect()
+}
+
+/// Builds `FrozenRegistryPayload`s for `minecraft:item` and
+/// `minecraft:block` from executed `DeferredRegister` captures grouped
+/// by registry. A payload is emitted only when at least one captured
+/// non-vanilla entry's namespace is in `negotiated_namespaces`; it then
+/// includes ALL vanilla `(id, name)` pairs first (exact vanilla ids),
+/// followed by the captured negotiated-namespace modded entries at
+/// `max_vanilla + 1..` in sorted order. With no negotiated modded
+/// entries (bare NeoForge, or packs without executed `--mod-jar`
+/// registrations) this returns an empty `Vec`, leaving existing
+/// NeoForge handshakes 100% unchanged.
+pub fn build_frozen_registry_payloads(
+    captured_by_registry: &BTreeMap<String, Vec<String>>,
+    negotiated_namespaces: &BTreeSet<String>,
+) -> Vec<FrozenRegistryPayload> {
+    let mut payloads = Vec::new();
+    let item_table = ItemProtocolTable::for_captured(captured_by_registry, negotiated_namespaces);
+    if item_table.has_modded_items() {
+        payloads.push(FrozenRegistryPayload {
+            registry_name: "minecraft:item".to_owned(),
+            ids: item_table.entries().to_vec(),
+            aliases: Vec::new(),
+        });
+    }
+    let vanilla_block_names: BTreeSet<&str> =
+        layouts_1_21_1::BLOCK_REGISTRY.iter().map(|(_, name)| *name).collect();
+    let modded_blocks = negotiated_modded_entries(
+        captured_by_registry,
+        "minecraft:block",
+        negotiated_namespaces,
+        &vanilla_block_names,
+    );
+    if !modded_blocks.is_empty() {
+        let mut ids: Vec<(i32, String)> = layouts_1_21_1::BLOCK_REGISTRY
+            .iter()
+            .map(|(id, name)| (*id, (*name).to_owned()))
+            .collect();
+        ids.sort_by_key(|(id, _)| *id);
+        let max_vanilla_block = ids.iter().map(|(id, _)| *id).max().unwrap_or(-1);
+        for (offset, name) in modded_blocks.iter().enumerate() {
+            let id = max_vanilla_block
+                .saturating_add(1)
+                .saturating_add(i32::try_from(offset).unwrap_or(i32::MAX));
+            ids.push((id, name.clone()));
+        }
+        payloads.push(FrozenRegistryPayload {
+            registry_name: "minecraft:block".to_owned(),
+            ids,
+            aliases: Vec::new(),
+        });
+    }
+    payloads
 }
 
 pub(crate) fn map_protocol_tag_ids(
@@ -386,12 +572,13 @@ const MAX_REAL_SYNC_RECIPES: usize = 4096;
 fn resolve_wire_ingredient(
     registry: &PackContentRegistry,
     keys: &[String],
+    item_table: &ItemProtocolTable,
 ) -> Option<Ingredient1211> {
     let mut items = Vec::new();
     let mut seen_ids = BTreeSet::new();
     for key in keys {
         for resolved in registry.resolve_ingredient_items(key) {
-            if let Some(id) = vanilla_item_protocol_id(&resolved)
+            if let Some(id) = item_table.lookup(&resolved)
                 && seen_ids.insert(id)
             {
                 items.push(ItemStack1211::new(id, 1));
@@ -417,6 +604,19 @@ fn resolve_wire_ingredient(
 /// built 100% generically from `registry.recipes`; starter tables are only
 /// used as a fallback when no `minecraft:` recipes exist (JAR-less tests).
 pub fn build_real_1_21_1_recipes(registry: &PackContentRegistry) -> UpdateRecipes1211S2C {
+    build_real_1_21_1_recipes_with_items(registry, &ItemProtocolTable::vanilla())
+}
+
+/// Like [`build_real_1_21_1_recipes`], but resolves both recipe results
+/// and recipe ingredients through `item_table`, so crafting, smelting,
+/// blasting, smoking, and stonecutting recipes whose ingredients or
+/// results are registered modded items (executed `DeferredRegister`
+/// entries in this per-connection table) encode cleanly into
+/// `UpdateRecipes1211S2C` at their frozen-registry protocol ids.
+pub fn build_real_1_21_1_recipes_with_items(
+    registry: &PackContentRegistry,
+    item_table: &ItemProtocolTable,
+) -> UpdateRecipes1211S2C {
     let has_minecraft_recipes = registry
         .recipes
         .iter()
@@ -424,7 +624,7 @@ pub fn build_real_1_21_1_recipes(registry: &PackContentRegistry) -> UpdateRecipe
     let mut packet = if has_minecraft_recipes {
         UpdateRecipes1211S2C::default()
     } else {
-        starter_vanilla_1_21_1_recipes_with(vanilla_item_protocol_id).unwrap_or_default()
+        starter_vanilla_1_21_1_recipes_with(|name| item_table.lookup(name)).unwrap_or_default()
     };
     let mut seen_ids: BTreeSet<String> = packet.recipes.iter().map(|r| r.id.clone()).collect();
     let mut appended = 0_usize;
@@ -435,7 +635,7 @@ pub fn build_real_1_21_1_recipes(registry: &PackContentRegistry) -> UpdateRecipe
         if !is_valid_namespaced(&entry.id) || seen_ids.contains(&entry.id) {
             continue;
         }
-        let Some(result_id) = vanilla_item_protocol_id(&entry.result_item) else {
+        let Some(result_id) = item_table.lookup(&entry.result_item) else {
             continue;
         };
         let result_count = i32::try_from(entry.result_count.clamp(1, 64)).unwrap_or(1);
@@ -457,7 +657,7 @@ pub fn build_real_1_21_1_recipes(registry: &PackContentRegistry) -> UpdateRecipe
                 for cell in &pattern.cells {
                     if cell.is_empty() {
                         ingredients.push(Ingredient1211::empty());
-                    } else if let Some(ing) = resolve_wire_ingredient(registry, cell) {
+                    } else if let Some(ing) = resolve_wire_ingredient(registry, cell, item_table) {
                         non_empty += 1;
                         ingredients.push(ing);
                     } else {
@@ -484,7 +684,7 @@ pub fn build_real_1_21_1_recipes(registry: &PackContentRegistry) -> UpdateRecipe
                 let mut ingredients = Vec::with_capacity(entry.ingredient_keys.len());
                 let mut valid = true;
                 for key in &entry.ingredient_keys {
-                    if let Some(ing) = resolve_wire_ingredient(registry, std::slice::from_ref(key)) {
+                    if let Some(ing) = resolve_wire_ingredient(registry, std::slice::from_ref(key), item_table) {
                         ingredients.push(ing);
                     } else {
                         valid = false;
@@ -502,7 +702,7 @@ pub fn build_real_1_21_1_recipes(registry: &PackContentRegistry) -> UpdateRecipe
                 })
             }
             "minecraft:smelting" if !entry.ingredient_keys.is_empty() => {
-                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys) else {
+                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys, item_table) else {
                     continue;
                 };
                 Recipe1211::Smelting(SimpleCookingRecipe1211 {
@@ -515,7 +715,7 @@ pub fn build_real_1_21_1_recipes(registry: &PackContentRegistry) -> UpdateRecipe
                 })
             }
             "minecraft:blasting" if !entry.ingredient_keys.is_empty() => {
-                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys) else {
+                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys, item_table) else {
                     continue;
                 };
                 Recipe1211::Blasting(SimpleCookingRecipe1211 {
@@ -528,7 +728,7 @@ pub fn build_real_1_21_1_recipes(registry: &PackContentRegistry) -> UpdateRecipe
                 })
             }
             "minecraft:smoking" if !entry.ingredient_keys.is_empty() => {
-                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys) else {
+                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys, item_table) else {
                     continue;
                 };
                 Recipe1211::Smoking(SimpleCookingRecipe1211 {
@@ -541,7 +741,7 @@ pub fn build_real_1_21_1_recipes(registry: &PackContentRegistry) -> UpdateRecipe
                 })
             }
             "minecraft:campfire_cooking" if !entry.ingredient_keys.is_empty() => {
-                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys) else {
+                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys, item_table) else {
                     continue;
                 };
                 Recipe1211::CampfireCooking(SimpleCookingRecipe1211 {
@@ -554,7 +754,7 @@ pub fn build_real_1_21_1_recipes(registry: &PackContentRegistry) -> UpdateRecipe
                 })
             }
             "minecraft:stonecutting" if !entry.ingredient_keys.is_empty() => {
-                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys) else {
+                let Some(ingredient) = resolve_wire_ingredient(registry, &entry.ingredient_keys, item_table) else {
                     continue;
                 };
                 Recipe1211::Stonecutting(StonecuttingRecipe1211 {

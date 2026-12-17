@@ -9,7 +9,7 @@
 //! that single target: the remaining targets still tick and the server
 //! tick loop never aborts.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
@@ -173,6 +173,42 @@ impl ModBeTicker {
     /// Number of deferred mod registry entries recorded at runtime.
     pub fn registered_mod_entries_count(&self) -> usize {
         self.runtime.registered_mod_entries.len()
+    }
+
+    /// Executed `DeferredRegister` entries captured at runtime, grouped
+    /// by canonical registry id (`"minecraft:item"`, `"minecraft:block"`,
+    /// `"minecraft:block_entity_type"`, or `"minecraft:<kind>"` /
+    /// `"<kind>"` as-is for other registries) with sorted, deduped
+    /// canonical `<ns>:<path>` entry names. Registry-kind spellings
+    /// `"item"` / `"items"` / `"minecraft:item"` (and the block /
+    /// block-entity equivalents) are normalized structurally; entries
+    /// with invalid namespaces or paths are filtered out. Only entries
+    /// recorded by real executed mod bytecode running
+    /// `DeferredRegister.register(...)` appear here — never heuristic
+    /// asset filenames.
+    pub fn registered_mod_entries_by_registry(&self) -> BTreeMap<String, Vec<String>> {
+        let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (registry_kind, namespace, path) in &self.runtime.registered_mod_entries {
+            let registry_kind = registry_kind.trim().to_ascii_lowercase();
+            if registry_kind.is_empty() {
+                continue;
+            }
+            let canonical_registry = canonical_registry_id(&registry_kind);
+            let entry = format!("{namespace}:{path}");
+            if !crate::pack_data_sync::is_valid_namespaced(&entry) {
+                continue;
+            }
+            grouped
+                .entry(canonical_registry)
+                .or_default()
+                .insert(entry);
+        }
+        grouped
+            .into_iter()
+            .map(|(registry, entries)| {
+                (registry, entries.into_iter().collect::<Vec<String>>())
+            })
+            .collect()
     }
 
     /// Runs `<clinit>` for every loaded class in deterministic sorted
@@ -641,6 +677,20 @@ impl EnsureClinitExt for ModClassLoader {
     ) -> Result<(), String> {
         self.ensure_initialized(class_name, runtime)
             .map_err(|err| err.to_string())
+    }
+}
+
+/// Normalizes a recorded registry-kind string structurally to its
+/// canonical registry id.
+fn canonical_registry_id(kind: &str) -> String {
+    match kind {
+        "item" | "items" | "minecraft:item" => "minecraft:item".to_owned(),
+        "block" | "blocks" | "minecraft:block" => "minecraft:block".to_owned(),
+        "block_entity_type" | "minecraft:block_entity_type" => {
+            "minecraft:block_entity_type".to_owned()
+        }
+        other if other.contains(':') => other.to_owned(),
+        other => format!("minecraft:{other}"),
     }
 }
 

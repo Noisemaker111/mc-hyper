@@ -143,10 +143,11 @@ use crate::mod_be_ticker::{ModBeJarLoadReceipt, ModBeStats, ModBeTicker};
 use crate::world_store::WorldStore;
 
 pub use crate::pack_data_sync::{
-    MAX_SYNC_RECIPES, MAX_SYNC_REGISTRY_ENTRIES, build_modded_registry_sync,
-    build_real_1_21_1_recipes, build_real_1_21_1_registries, build_real_1_21_1_tags,
-    build_update_recipes, discover_dynamic_item_server_configs, registry_entry_counts,
-    vanilla_block_protocol_id, vanilla_fluid_protocol_id, vanilla_item_protocol_id,
+    ItemProtocolTable, MAX_SYNC_RECIPES, MAX_SYNC_REGISTRY_ENTRIES, build_frozen_registry_payloads,
+    build_modded_registry_sync, build_real_1_21_1_recipes, build_real_1_21_1_recipes_with_items,
+    build_real_1_21_1_registries, build_real_1_21_1_tags, build_update_recipes,
+    discover_dynamic_item_server_configs, registry_entry_counts, vanilla_block_protocol_id,
+    vanilla_fluid_protocol_id, vanilla_item_protocol_id,
 };
 use crate::pack_data_sync::{is_valid_namespaced, trace_wire};
 
@@ -473,6 +474,12 @@ struct SessionSettings {
     /// Server config names captured from live mod `<clinit>` calls to
     /// `ModContainer.registerConfig` during startup.
     registered_server_configs: Vec<String>,
+    /// Executed `DeferredRegister` entries captured from live mod
+    /// `<clinit>` calls during startup, grouped by canonical registry
+    /// id. Used to build per-connection frozen registry payloads and
+    /// item protocol tables; empty when no executed mod registrations
+    /// were captured.
+    captured_mod_registries: BTreeMap<String, Vec<String>>,
     own_world: bool,
     region_dir: PathBuf,
     flush_lock: Arc<Mutex<()>>,
@@ -1069,6 +1076,7 @@ impl VanillaSessionServer {
         }
         let _mod_init_receipt = mod_be_ticker.run_loaded_mod_initializers();
         let registered_server_configs = mod_be_ticker.registered_server_configs().to_vec();
+        let captured_mod_registries = mod_be_ticker.registered_mod_entries_by_registry();
         let state = Arc::new(Mutex::new(VanillaState {
             blocks_by_dim: BTreeMap::new(),
             next_entity_id: 42,
@@ -1442,6 +1450,7 @@ impl VanillaSessionServer {
             configured_world_dir: config.world_dir.clone(),
             extra_server_configs: config.extra_server_configs.clone(),
             registered_server_configs: registered_server_configs.clone(),
+            captured_mod_registries: captured_mod_registries.clone(),
             own_world,
             region_dir: region_dir.clone(),
             flush_lock: Arc::clone(&flush_lock),
@@ -2154,6 +2163,10 @@ struct ConnState {
     neoforge_setup_sent: bool,
     select_known_packs_received: bool,
     neoforge_query: Option<ModdedNetworkQueryPayload>,
+    /// Per-connection item protocol table built for this client's
+    /// negotiated namespaces (vanilla ids plus executed modded items
+    /// at `max_vanilla + 1..`). Vanilla by default.
+    item_protocol_table: ItemProtocolTable,
 }
 
 impl ConnState {
@@ -2187,6 +2200,7 @@ impl ConnState {
             neoforge_setup_sent: false,
             select_known_packs_received: false,
             neoforge_query: None,
+            item_protocol_table: ItemProtocolTable::vanilla(),
         }
     }
 
@@ -2399,6 +2413,18 @@ fn negotiated_namespaces(conn: &ConnState) -> BTreeSet<String> {
     namespaces
 }
 
+
+/// Rebuilds this connection's item protocol table from the executed
+/// `DeferredRegister` captures for the client's currently negotiated
+/// namespaces, storing it on the connection for the Play recipe sync.
+/// Vanilla (or namespace-less) clients get the vanilla table.
+fn refresh_item_protocol_table(settings: &SessionSettings, conn: &mut ConnState) {
+    let namespaces = negotiated_namespaces(conn);
+    conn.item_protocol_table = ItemProtocolTable::for_captured(
+        &settings.captured_mod_registries,
+        &namespaces,
+    );
+}
 
 /// Records advertised channels on both the connection and the shared
 /// state, deduplicated in first-advertised order.
@@ -2665,7 +2691,15 @@ fn send_neoforge_negotiation(
     } else {
         Vec::new()
     };
-    for packet in neoforge_1_21_1_negotiated_burst_with_configs(query, &extra_configs, &[]) {
+    let negotiated_namespaces = negotiated_namespaces(conn);
+    let frozen_registries = build_frozen_registry_payloads(
+        &settings.captured_mod_registries,
+        &negotiated_namespaces,
+    );
+    refresh_item_protocol_table(settings, conn);
+    for packet in
+        neoforge_1_21_1_negotiated_burst_with_configs(query, &extra_configs, &frozen_registries)
+    {
         let label = match packet.channel.as_str() {
             x if x == CHANNEL_NEOFORGE_NETWORK => "neoforge_network_sent",
             x if x == CHANNEL_COMMON_VERSION_NAME => "c_version_sent",
@@ -2747,6 +2781,7 @@ fn send_configuration_registries_and_finish(
     settings: &SessionSettings,
     conn: &mut ConnState,
 ) -> bool {
+    refresh_item_protocol_table(settings, conn);
     if settings.desktop_join && conn.known_pack_vanilla && conn.saw_real_client_config {
         let namespaces = negotiated_namespaces(conn);
         let registries = build_real_1_21_1_registries(
@@ -3528,8 +3563,15 @@ fn handle_play_join(
     {
         // Real 1.21.1 desktop clients decode exact RecipeHolder.STREAM_CODEC
         // numeric serializer IDs; headless probes keep the WireRecipe format.
-        let sent = if conn.saw_real_client_config {
-            let real_recipes = build_real_1_21_1_recipes(registry);
+        // The 1.21.1 recipe packet is only valid for 1.21.1-protocol
+        // clients: newer-era clients (which also mark
+        // `saw_real_client_config`, e.g. via ClientInfo) must never
+        // receive it, so their recipe sync is skipped entirely.
+        let sent = if conn.saw_real_client_config && conn.client_protocol != PROTOCOL_1_21_1 {
+            true
+        } else if conn.saw_real_client_config {
+            let real_recipes =
+                build_real_1_21_1_recipes_with_items(registry, &conn.item_protocol_table);
             trace_wire(format!(
                 "update_recipes_1_21_1 count={} user={}",
                 real_recipes.recipes.len(),
