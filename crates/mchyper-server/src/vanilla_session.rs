@@ -2548,28 +2548,28 @@ pub fn build_real_1_21_1_registries(
     } else {
         full_vanilla_1_21_1_registries()
     };
+    // Count vanilla synced entries discovered from JARs for telemetry,
+    // without ever emitting `nbt_data: None` for non-core `minecraft:*`
+    // entries (e.g. modpack-added `data/minecraft/trim_material/*.json`),
+    // which would cause real 1.21.1 clients to disconnect with
+    // `FileNotFoundException` when resolving the `minecraft:core` known pack.
     let mut synced_from_jar = 0usize;
     if known_pack_vanilla
         && let Some(registry) = registry
     {
-        for packet in &mut registries {
+        for packet in &registries {
             let Some(jar_entries) = registry.synced_registries.get(&packet.registry_id) else {
                 continue;
             };
-            let mut present: BTreeSet<String> = packet
+            let known_core: BTreeSet<&str> = packet
                 .entries
                 .iter()
-                .map(|entry| entry.id.clone())
+                .map(|entry| entry.id.as_str())
                 .collect();
             for id in jar_entries {
-                if !id.starts_with("minecraft:") || !present.insert(id.clone()) {
-                    continue;
+                if known_core.contains(id.as_str()) {
+                    synced_from_jar += 1;
                 }
-                packet.entries.push(RegistryEntry {
-                    id: id.clone(),
-                    nbt_data: None,
-                });
-                synced_from_jar += 1;
             }
         }
     }

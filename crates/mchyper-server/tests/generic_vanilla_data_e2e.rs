@@ -348,9 +348,11 @@ fn real_config_client_receives_exact_jar_ingested_tags_and_recipes() {
     let tags: UpdateTagsS2C = client.read_typed();
     let _finish: FinishConfiguration = client.read_typed();
 
-    // Datapack synced registries from the base JAR are merged into the
-    // real Configuration RegistryDataS2C burst over TCP with known-pack
-    // (None) NBT data; modded non-vanilla entries are not fabricated.
+    // Real Configuration RegistryDataS2C must carry core `minecraft:core`
+    // entries with known-pack `None` NBT data, and must NEVER fabricate
+    // `None` NBT for non-core `minecraft:*` entries (e.g. modpack-injected
+    // `data/minecraft/trim_material/*.json`), which would cause real 1.21.1
+    // clients to disconnect with `FileNotFoundException`.
     let registry_packet = |registry_id: &str| {
         registry_packets
             .iter()
@@ -358,28 +360,27 @@ fn real_config_client_receives_exact_jar_ingested_tags_and_recipes() {
             .unwrap_or_else(|| panic!("missing registry packet {registry_id}"))
     };
     let damage = registry_packet("minecraft:damage_type");
-    let custom_damage = damage
+    let core_damage = damage
         .entries
         .iter()
-        .find(|entry| entry.id == "minecraft:custom_damage")
-        .expect("custom minecraft:damage_type merged into RegistryDataS2C");
-    assert_eq!(custom_damage.nbt_data, None, "known-pack entry carries no wire NBT");
-    assert_eq!(
-        damage
+        .find(|entry| entry.id == "minecraft:in_fire")
+        .expect("core minecraft:damage_type entry present");
+    assert_eq!(core_damage.nbt_data, None, "core known-pack entry carries no wire NBT");
+    assert!(
+        !damage
             .entries
             .iter()
-            .filter(|entry| entry.id == "minecraft:custom_damage")
-            .count(),
-        1,
-        "merged entry must be deduplicated"
+            .any(|entry| entry.id == "minecraft:custom_damage"),
+        "non-core minecraft: entry must not be emitted with bogus None known-pack NBT"
     );
     let painting = registry_packet("minecraft:painting_variant");
-    let custom_painting = painting
-        .entries
-        .iter()
-        .find(|entry| entry.id == "minecraft:custom_painting")
-        .expect("custom minecraft:painting_variant merged into RegistryDataS2C");
-    assert_eq!(custom_painting.nbt_data, None);
+    assert!(
+        !painting
+            .entries
+            .iter()
+            .any(|entry| entry.id == "minecraft:custom_painting"),
+        "non-core minecraft: painting must not be emitted with bogus None known-pack NBT"
+    );
     let biomes = registry_packet("minecraft:worldgen/biome");
     assert!(
         !biomes
