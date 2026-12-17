@@ -2528,7 +2528,7 @@ fn build_real_1_21_1_tags(registry: Option<&PackContentRegistry>) -> UpdateTagsS
                     registry.resolve_block_tag(tag_name),
                     vanilla_block_protocol_id,
                 );
-                if !ids.is_empty() {
+                if !ids.is_empty() || tag_name.starts_with("minecraft:") {
                     block_tags.push(TagEntry {
                         name: tag_name.to_owned(),
                         ids,
@@ -2538,7 +2538,7 @@ fn build_real_1_21_1_tags(registry: Option<&PackContentRegistry>) -> UpdateTagsS
             "item" => {
                 let ids =
                     map_protocol_tag_ids(registry.resolve_item_tag(tag_name), vanilla_item_protocol_id);
-                if !ids.is_empty() {
+                if !ids.is_empty() || tag_name.starts_with("minecraft:") {
                     item_tags.push(TagEntry {
                         name: tag_name.to_owned(),
                         ids,
@@ -2550,7 +2550,7 @@ fn build_real_1_21_1_tags(registry: Option<&PackContentRegistry>) -> UpdateTagsS
                     registry.resolve_fluid_tag(tag_name),
                     vanilla_fluid_protocol_id,
                 );
-                if !ids.is_empty() {
+                if !ids.is_empty() || tag_name.starts_with("minecraft:") {
                     fluid_tags.push(TagEntry {
                         name: tag_name.to_owned(),
                         ids,
@@ -3901,7 +3901,8 @@ fn handle_play_join(
         .map(|chunk| ChunkPos::new(chunk.chunk_x, chunk.chunk_z))
         .collect();
     if let Some(registry) = settings.content_registry.as_deref()
-        && negotiated_sync_loader(&conn.negotiated_channels).is_some()
+        && (conn.saw_real_client_config
+            || negotiated_sync_loader(&conn.negotiated_channels).is_some())
     {
         // Real 1.21.1 desktop clients decode exact RecipeHolder.STREAM_CODEC
         // numeric serializer IDs; headless probes keep the WireRecipe format.

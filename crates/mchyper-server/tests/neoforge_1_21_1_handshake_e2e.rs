@@ -404,7 +404,25 @@ fn neoforge_1_21_1_configuration_handshake_reaches_live_play() {
         face: 1,
         sequence: 11,
     });
-    let ack: AcknowledgeBlockChangeS2C = client.read_typed();
+    let ack: AcknowledgeBlockChangeS2C = loop {
+        let frame = client.read_raw();
+        if frame.packet_id == mchyper_proto::recipe_1_21_1::UpdateRecipes1211S2C::ID {
+            let recipes =
+                mchyper_proto::recipe_1_21_1::UpdateRecipes1211S2C::decode(&frame.payload)
+                    .expect("decode JAR-ingested UpdateRecipes1211S2C");
+            assert!(
+                !recipes.recipes.is_empty(),
+                "auto-ingested vanilla recipes must be non-empty"
+            );
+            continue;
+        }
+        assert_eq!(
+            frame.packet_id,
+            AcknowledgeBlockChangeS2C::ID,
+            "packet id mismatch"
+        );
+        break AcknowledgeBlockChangeS2C::decode(&frame.payload).expect("decode ack");
+    };
     assert_eq!(ack.sequence, 11);
     let update: BlockUpdate = client.read_typed();
     assert_eq!((update.pos, update.block_state_id), (break_pos, 0));
