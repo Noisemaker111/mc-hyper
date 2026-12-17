@@ -522,21 +522,55 @@ fn unshimmed_external_call_is_reported_missing_and_fails_closed() {
 
 #[test]
 fn real_atm10_jar_live_probe_when_present() {
-    let candidates = [
-        "/srv/t3/.mmt/packs/atm10-8.7/server/mods/pipez-neoforge-1.21.1-1.2.31.jar",
-        "/srv/t3/.mmt/packs/atm10-8.7/server/mods/functionalstorage-1.21.1-1.5.8.jar",
-    ];
-    let mut probed = 0_usize;
-    for raw in candidates {
-        let path = Path::new(raw);
-        if !path.exists() {
-            println!("skip absent real jar: {raw}");
-            continue;
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(extra) = std::env::var("MCHYPER_REAL_MOD_JARS") {
+        for entry in extra.split([';', ':']) {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).exists() {
+                candidates.push(std::path::PathBuf::from(trimmed));
+            }
         }
+    }
+    if candidates.is_empty() {
+        let jar_names = [
+            "pipez-neoforge-1.21.1-1.2.31.jar",
+            "functionalstorage-1.21.1-1.5.8.jar",
+        ];
+        let mut bases = vec![std::path::PathBuf::from(
+            "/srv/t3/.mmt/packs/atm10-8.7/server/mods",
+        )];
+        for env_key in ["HOME", "USERPROFILE"] {
+            if let Ok(home) = std::env::var(env_key) {
+                bases.push(
+                    Path::new(&home)
+                        .join(".mmt")
+                        .join("packs")
+                        .join("atm10-8.7")
+                        .join("server")
+                        .join("mods"),
+                );
+            }
+        }
+        for name in jar_names {
+            for base in &bases {
+                let candidate = base.join(name);
+                if candidate.exists() {
+                    candidates.push(candidate);
+                    break;
+                }
+            }
+        }
+    }
+    let mut probed = 0_usize;
+    for path in candidates {
         let mut rt = McRuntime::new();
-        let report = probe_jar_path(path, &RealModProbeConfig::default(), &mut rt)
+        let report = probe_jar_path(&path, &RealModProbeConfig::default(), &mut rt)
             .expect("probe real on-disk jar");
-        println!("real jar {raw}:\n{}", format_real_mod_report(&report));
+        println!(
+            "real jar {}:\n{}",
+            path.display(),
+            format_real_mod_report(&report)
+        );
         assert!(report.classes_loaded > 50, "report: {report:?}");
         assert!(report.external_methods_covered > 0, "report: {report:?}");
         probed += 1;
