@@ -193,7 +193,8 @@ if (import.meta.main) {
     chaos_ticks: chaosTicks,
     chaosTicks: chaosTicks,
     baselines: STOCK_BASELINES,
-    cold_boot_ms: coldBootMs,
+    // The self-check boot is bare sanity only: no world/pack cold boot was measured here, so no boot speedup.
+    cold_boot_ms: null,
     bare_sanity_boot_ms: coldBootMs,
     cold_boot_rss_mb: coldRssMb,
     chaos: { ...chaosParsed, elapsed_ms: chaosRun.elapsed_ms },
@@ -204,7 +205,7 @@ if (import.meta.main) {
     ...(scalingRows ? { scaling: scalingRows } : {}),
     ...(worldPipeline ? { worldPipeline } : {}),
     comparisons: computeComparisons({
-      cold_boot_ms: coldBootMs,
+      bare_sanity_boot_ms: coldBootMs,
       trace: traceParsed,
       benchMod: benchParsed,
       worldPipeline,

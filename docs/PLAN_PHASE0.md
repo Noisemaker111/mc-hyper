@@ -1,5 +1,7 @@
 # Phase 0: Tooling-First Pure-Rust Rewrite Plan
 
+> Historical note: this is the original Phase 0 design document, kept for architecture context. It no longer mandates 4-worker Ember worktree waves; current workflow is a hands-on Lead with at most 1-3 chunky disjoint vertical tracks, computed status via `bun tools/status.ts`, and git history as the source of truth.
+
 Synthesized from OpenARK (`33.4 GB -> 4.3 GB` RAM, `24.8 min -> 38.8 s` boot, `28/28` `$0` Ember wins), Tokens & Context (49.7B-token fleet forensics), and 2026 frontier Rust crates (`cranelift-object`/`cranelift-jit`, `ristretto_classfile`/`cafebabe`, `tree-sitter-java`, `tokio`, `simdnbt`, `libdeflate`).
 
 ## Core Principle

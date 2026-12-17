@@ -80,6 +80,9 @@ test("parseBenchModLine extracts linear, f1, speedup and the agreed result", () 
 test("parseBenchModLine returns null when a required field is missing", () => {
   expect(parseBenchModLine("bench-mod n=3000 result=3000 linear_us=10")).toBeNull();
   expect(parseBenchModLine("unrelated output")).toBeNull();
+  // Explicit linear_result / f1_result are required; result is never copied into them.
+  expect(parseBenchModLine(BENCH_LINE.replace(" linear_result=3000", ""))).toBeNull();
+  expect(parseBenchModLine(BENCH_LINE.replace(" f1_result=3000", ""))).toBeNull();
 });
 
 test("parseSaveAuditLine picks the files= summary, not the per-file line", () => {
@@ -171,6 +174,14 @@ test("computeComparisons divides the pinned stock baselines by the measured rust
   expect(c.boot_speedup_vs_atm10_x).toBeCloseTo(929.41, 2); // 158000 / 170
   expect(c.tick_speedup_vs_atm10_x).toBe(10); // 76000 / 7600
   expect(c.f1_speedup_x).toBe(12);
+});
+
+test("computeComparisons never computes boot speedups from bare_sanity_boot_ms", () => {
+  const bare = computeComparisons({ bare_sanity_boot_ms: 170 });
+  expect(bare.boot_speedup_vs_vanilla_x).toBeNull();
+  expect(bare.boot_speedup_vs_atm10_x).toBeNull();
+  const both = computeComparisons({ cold_boot_ms: 170, bare_sanity_boot_ms: 999 });
+  expect(both.boot_speedup_vs_vanilla_x).toBe(100); // only the real cold_boot_ms counts
 });
 
 test("computeComparisons yields null ratios for missing measurements, never NaN or Infinity", () => {

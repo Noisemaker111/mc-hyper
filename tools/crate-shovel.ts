@@ -87,7 +87,32 @@ export function formatWorkspaceDag(entries: CrateDagEntry[]): string {
   return entries.map((e) => `${e.name}  ${e.path}  deps=[${e.deps.join(",")}]`).join("\n");
 }
 
-/** Extract the bullet paths under a brief's `## Owned Files` heading (stops at the next `##` heading). */
+function parseOwnedValue(value: string): string[] {
+  const text = value.trim();
+  if (!text) return [];
+  // Backticked paths win, and one inline line may list several of them.
+  const ticks = [...text.matchAll(/`([^`]+)`/g)].map((m) => m[1].trim()).filter(Boolean);
+  if (ticks.length) return ticks;
+  const paths: string[] = [];
+  for (let chunk of text.split(/[,;]/)) {
+    chunk = chunk.trim();
+    if (!chunk) continue;
+    // Drop a plain-English description after " - " / " — " / "(".
+    const cut = chunk.search(/\s+[-—]\s+|\s+\(/);
+    if (cut >= 0) chunk = chunk.slice(0, cut).trim();
+    const tokens = chunk.replace(/`+/g, "").split(/\s+/).filter(Boolean);
+    const pathLike = (t: string) => /[\/.*?]|\\/.test(t) || /\.(?:ts|tsx|js|rs|json|md|toml|sh)$/i.test(t);
+    const chosen = tokens.length > 1 && tokens.every(pathLike) ? tokens : tokens.slice(0, 1);
+    paths.push(...chosen);
+  }
+  return paths;
+}
+
+/**
+ * Extract owned paths from a brief: bullets under `## Own` / `## Owned Files`
+ * headings (stops at the next `##` heading), plus inline `Own:` / `Owned files:`
+ * lines anywhere in the brief.
+ */
 export function parseOwnedFiles(text: string): string[] {
   const owned: string[] = [];
   let inSection = false;
@@ -95,17 +120,24 @@ export function parseOwnedFiles(text: string): string[] {
     const line = raw.trim();
     if (/^##\s/.test(line)) {
       if (inSection) break;
-      if (/^##\s+Owned Files\b/.test(line)) inSection = true;
+      const headingInline = line.match(/^##\s+(?:Own|Owned\s+Files)\s*:\s*(.+)$/i);
+      const heading = line.match(/^##\s+(?:Own|Owned\s+Files)\b/i);
+      inSection = Boolean(heading);
+      if (headingInline) owned.push(...parseOwnedValue(headingInline[1]));
+      continue;
+    }
+    const inline = line.match(/^(?:[-*]\s+)?(?:\*\*)?(?:Own|Owned\s+Files)\s*(?:\*\*)?\s*:\s*(.*)$/i);
+    if (inline) {
+      owned.push(...parseOwnedValue(inline[1]));
       continue;
     }
     if (!inSection) continue;
     const bullet = line.match(/^[-*]\s+(.*)$/);
     if (!bullet) continue;
-    let rest = bullet[1].trim();
+    const rest = bullet[1].trim();
     const tick = rest.match(/`([^`]+)`/);
-    if (tick) rest = tick[1].trim();
-    else rest = rest.replace(/`+/g, "").trim().split(/\s+/)[0] ?? "";
-    if (rest) owned.push(rest);
+    const path = tick ? tick[1].trim() : rest.replace(/`+/g, "").trim().split(/\s+/)[0] ?? "";
+    if (path) owned.push(path);
   }
   return owned;
 }
@@ -238,6 +270,8 @@ if (import.meta.main) {
   if (checkScopes) {
     if (briefPaths.length === 0) usageExit("--check-scopes needs at least one brief");
     const briefs: BriefScope[] = [];
+    const emptyBriefs: string[] = [];
+    const parseErrors: string[] = [];
     for (const p of briefPaths) {
       let text: string;
       try {
@@ -246,7 +280,18 @@ if (import.meta.main) {
         console.error(`cannot read brief ${p}: ${(e as Error).message}`);
         process.exit(2);
       }
-      briefs.push({ name: p, owned: parseOwnedFiles(text) });
+      const owned = parseOwnedFiles(text);
+      if (owned.length === 0) {
+        emptyBriefs.push(p);
+        parseErrors.push(`brief ${p} has 0 owned paths (add a "## Own" / "## Owned Files" section or an inline "Own:" line)`);
+      }
+      briefs.push({ name: p, owned });
+    }
+    if (emptyBriefs.length > 0) {
+      const errors = parseErrors;
+      if (asJson) console.log(JSON.stringify({ ok: false, overlaps: [], errors }));
+      else for (const e of errors) console.log("SCOPE CHECK FAILED: " + e);
+      process.exit(1);
     }
     const overlaps = checkScopeOverlaps(briefs);
     if (asJson) {

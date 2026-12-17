@@ -10,6 +10,7 @@ import {
   ArgError,
   derivePackLabel,
   diffDirSnapshots,
+  doctorCheckPassed,
   formatSmokeTable,
   parseDoctorOutput,
   parseDropInSmokeArgs,
@@ -195,6 +196,17 @@ test("parseDoctorOutput: parses realistic doctor output and handles absent field
     suppressedMixins: null,
     verdict: null,
   });
+});
+
+test("doctorCheckPassed is fail-closed on active_families and ignores readiness text", () => {
+  const base = {
+    mods: 10, plugins: 1, activeFamilies: "12/12", superseded: 0, yielded: 0, suppressedMixins: 0, verdict: "ready",
+  };
+  expect(doctorCheckPassed(0, base)).toBe(true);
+  expect(doctorCheckPassed(1, base)).toBe(false);
+  expect(doctorCheckPassed(0, { ...base, activeFamilies: null })).toBe(false);
+  expect(doctorCheckPassed(0, { ...base, activeFamilies: "0/12" })).toBe(false);
+  expect(doctorCheckPassed(0, { ...base, activeFamilies: "bogus" })).toBe(false);
 });
 
 test("formatSmokeTable: aligned 340/fml, 763/fml3, 763/vanilla, and 767/neoforge rows stay <= 2 KB", () => {

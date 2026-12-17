@@ -1,5 +1,6 @@
-// Fast (<1s, $0) MC Hyper cockpit: branch sync vs origin/hyper-v1, unmerged feature branches, Server Map row counts,
-// recent results/*.jsonl receipts, pinned packs, and available job recipes.
+// Fast (<1s, $0) MC Hyper cockpit: branch sync vs the current upstream (fallback origin/hyper-v1), worktree count,
+// local unmerged t3/* branches, remote unmerged feature branches, Server Map row counts, recent results/*.jsonl
+// receipts, pinned packs, and available job recipes.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { ROOT } from "./lib/machine.ts";
@@ -27,20 +28,41 @@ export interface UnmergedBranch {
   subject: string;
 }
 
+export interface LocalBranch {
+  branch: string;
+  sha: string;
+  date: string;
+  subject: string;
+}
+
 export interface StatusReport {
   root: string;
   git: {
     branch: string;
     head: string;
     dirty: number;
+    upstream: string | null;
+    ahead: number | null;
+    behind: number | null;
     aheadHyper: number | null;
     behindHyper: number | null;
     unmerged: UnmergedBranch[];
+    worktreeCount: number;
+    worktrees: string[];
+    localUnmergedT3: LocalBranch[];
   };
+  warnings: string[];
   maps: MapCorpusSummary[];
   recentResults: ResultReceipt[];
   packs: string[];
   recipes: { timed: string[]; smoke: string[]; util: string[] };
+}
+
+export const WORKTREE_WARN_THRESHOLD = 4;
+
+/** Counts worktree blocks from `git worktree list --porcelain` output. */
+export function countWorktrees(porcelain: string): number {
+  return porcelain.split("\n").filter((line) => line.trim().startsWith("worktree ")).length;
 }
 
 function gitOut(cwd: string, args: string[]): string | null {
@@ -108,22 +130,58 @@ export function collectStatus(root = ROOT): StatusReport {
   const porcelain = gitOut(root, ["status", "--porcelain"]) ?? "";
   const dirty = porcelain ? porcelain.split("\n").filter(Boolean).length : 0;
 
-  let aheadHyper: number | null = null;
-  let behindHyper: number | null = null;
-  const lr = gitOut(root, ["rev-list", "--left-right", "--count", "HEAD...origin/hyper-v1"]);
-  if (lr) {
-    const [a, b] = lr.split(/\s+/).map(Number);
-    if (Number.isFinite(a) && Number.isFinite(b)) { aheadHyper = a; behindHyper = b; }
+  const upstreamRef = gitOut(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
+  const hasFallback = Boolean(gitOut(root, ["rev-parse", "--verify", "--quiet", "origin/hyper-v1^{commit}"]));
+  const upstream = upstreamRef ?? (hasFallback ? "origin/hyper-v1" : null);
+
+  let ahead: number | null = null;
+  let behind: number | null = null;
+  if (upstream) {
+    const lr = gitOut(root, ["rev-list", "--left-right", "--count", `HEAD...${upstream}`]);
+    if (lr) {
+      const [a, b] = lr.split(/\s+/).map(Number);
+      if (Number.isFinite(a) && Number.isFinite(b)) { ahead = a; behind = b; }
+    }
   }
 
+  const remoteBase = hasFallback ? "origin/hyper-v1" : upstream;
   const unmerged: UnmergedBranch[] = [];
-  const refs = gitOut(root, ["for-each-ref", "--no-merged=origin/hyper-v1", "--sort=-committerdate", "--format=%(refname:short)\t%(committerdate:short)\t%(objectname:short)\t%(subject)", "refs/remotes/origin/"]);
-  if (refs) {
-    for (const line of refs.split("\n")) {
-      const [ref, date, sha, ...subj] = line.split("\t");
-      if (!ref || ref === "origin/HEAD" || ref === "origin/client-v1" || ref === "origin/main") continue;
-      unmerged.push({ ref, date, sha, subject: subj.join("\t").slice(0, 88) });
+  if (remoteBase) {
+    const refs = gitOut(root, ["for-each-ref", `--no-merged=${remoteBase}`, "--sort=-committerdate", "--format=%(refname:short)\t%(committerdate:short)\t%(objectname:short)\t%(subject)", "refs/remotes/origin/"]);
+    if (refs) {
+      for (const line of refs.split("\n")) {
+        const [ref, date, sha, ...subj] = line.split("\t");
+        if (!ref || ref === "origin/HEAD" || ref === "origin/client-v1" || ref === "origin/main") continue;
+        unmerged.push({ ref, date, sha, subject: subj.join("\t").slice(0, 88) });
+      }
     }
+  }
+
+  const worktreePorcelain = gitOut(root, ["worktree", "list", "--porcelain"]) ?? "";
+  const worktrees = worktreePorcelain
+    .split("\n")
+    .filter((line) => line.trim().startsWith("worktree "))
+    .map((line) => line.trim().slice("worktree ".length).trim());
+  const worktreeCount = worktrees.length > 0 ? worktrees.length : countWorktrees(worktreePorcelain);
+
+  const localUnmergedT3: LocalBranch[] = [];
+  const compareRef = upstream ?? remoteBase;
+  if (compareRef) {
+    const refs = gitOut(root, ["for-each-ref", `--no-merged=${compareRef}`, "--sort=-committerdate", "--format=%(refname:short)\t%(committerdate:short)\t%(objectname:short)\t%(subject)", "refs/heads/t3/"]);
+    if (refs) {
+      for (const line of refs.split("\n")) {
+        const [name, date, sha, ...subj] = line.split("\t");
+        if (!name || name === branch) continue;
+        localUnmergedT3.push({ branch: name, date, sha, subject: subj.join("\t").slice(0, 88) });
+      }
+    }
+  }
+
+  const warnings: string[] = [];
+  if (worktreeCount > WORKTREE_WARN_THRESHOLD) {
+    warnings.push(
+      `${worktreeCount} local worktrees (> ${WORKTREE_WARN_THRESHOLD}): run bun tools/land.ts prune-worktrees --dry-run`,
+    );
   }
 
   const recipeNames = Object.keys(RECIPES);
@@ -133,7 +191,17 @@ export function collectStatus(root = ROOT): StatusReport {
 
   return {
     root,
-    git: { branch, head, dirty, aheadHyper, behindHyper, unmerged },
+    git: {
+      branch, head, dirty,
+      upstream,
+      ahead, behind,
+      aheadHyper: ahead, behindHyper: behind,
+      unmerged,
+      worktreeCount,
+      worktrees,
+      localUnmergedT3,
+    },
+    warnings,
     maps: summarizeMapDir(join(root, "map")),
     recentResults: summarizeResultsDir(join(root, "results"), 5),
     packs: Object.keys(manifest.packs),
@@ -143,12 +211,20 @@ export function collectStatus(root = ROOT): StatusReport {
 
 export function formatStatus(s: StatusReport): string {
   const lines: string[] = [];
-  const sync = s.git.aheadHyper === null
-    ? "origin/hyper-v1 unknown"
-    : s.git.aheadHyper === 0 && s.git.behindHyper === 0
-      ? "in sync with origin/hyper-v1"
-      : `+${s.git.aheadHyper}/-${s.git.behindHyper} vs origin/hyper-v1`;
+  const label = s.git.upstream ?? "origin/hyper-v1";
+  const sync = s.git.ahead === null
+    ? `${label} unknown`
+    : s.git.ahead === 0 && s.git.behind === 0
+      ? `in sync with ${label}`
+      : `+${s.git.ahead}/-${s.git.behind} vs ${label}`;
   lines.push(`MC Hyper Status (${s.git.branch} @ ${s.git.head}, ${sync}, dirty=${s.git.dirty})`);
+
+  for (const w of s.warnings) lines.push(`WARNING: ${w}`);
+  lines.push("", `Local worktrees: ${s.git.worktreeCount}`);
+  if (s.git.localUnmergedT3.length > 0) {
+    lines.push(`Local unmerged t3/* branches (${s.git.localUnmergedT3.length}):`);
+    for (const b of s.git.localUnmergedT3) lines.push(`  - ${b.branch} (${b.date}, ${b.sha}): ${b.subject}`);
+  }
 
   if (s.git.unmerged.length > 0) {
     lines.push("", `Unmerged remote branches (${s.git.unmerged.length}):`);

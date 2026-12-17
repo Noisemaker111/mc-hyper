@@ -314,6 +314,13 @@ export function parseDoctorOutput(stdout: string): DoctorMetrics {
   };
 }
 
+/** Fail-closed doctor verdict: exit 0 AND a parsed active_families count greater than zero. */
+export function doctorCheckPassed(exitCode: number, doctor: DoctorMetrics): boolean {
+  if (exitCode !== 0 || doctor.activeFamilies === null) return false;
+  const active = Number.parseInt(doctor.activeFamilies, 10);
+  return Number.isFinite(active) && active > 0;
+}
+
 /** Derives a pack display label; if basename is "server", uses its parent folder name. */
 export function derivePackLabel(packDir: string): string {
   const cleaned = packDir.replace(/[\\/]+$/, "") || packDir;
@@ -682,7 +689,7 @@ async function smokeOnePack(
       timeoutMs,
     });
     doctor = parseDoctorOutput(doc.stdout);
-    doctorOk = doc.exitCode === 0 && (doctor.activeFamilies !== null || doc.stdout.includes("readiness: ready"));
+    doctorOk = doctorCheckPassed(doc.exitCode, doctor);
     if (!doctorOk) {
       errors.push(`doctor exit=${doc.exitCode}: ${doc.stderr.trim() || doc.stdout.trim()}`);
     }

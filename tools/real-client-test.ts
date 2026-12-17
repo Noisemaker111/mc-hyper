@@ -137,7 +137,10 @@ async function main(): Promise<number> {
 
     if (cfg.spawnServer) {
       if (cfg.port === undefined) cfg.port = await freePort(cfg.host);
-      serverProc = Bun.spawn([cfg.spawnServer, "--serve", "--vanilla", "--live-tick", "--bind", `${cfg.host}:${cfg.port}`], { env: { ...process.env, MCHYPER_TRACE_WIRE: "1" }, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+      const serverArgs = [cfg.spawnServer, "--serve", "--vanilla", "--live-tick", "--bind", `${cfg.host}:${cfg.port}`];
+      if (cfg.pack) serverArgs.push("--pack", cfg.pack);
+      if (cfg.world) serverArgs.push("--world", cfg.world);
+      serverProc = Bun.spawn(serverArgs, { env: { ...process.env, MCHYPER_TRACE_WIRE: "1" }, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
       serverReaders = [
         drain(serverProc.stdout as ReadableStream<Uint8Array>, serverLines, () => {}),
         drain(serverProc.stderr as ReadableStream<Uint8Array>, serverLines, () => {}),
@@ -173,8 +176,7 @@ async function main(): Promise<number> {
     ];
     while (Date.now() < deadline) {
       verdict = parseRealClientLog(lines);
-      const serverSummary = cfg.spawnServer ? parseServerTraceLog(serverLines) : null;
-      if ((verdict.joinedPlay || Boolean(serverSummary?.sawPlayAck)) && joinedAt === null) joinedAt = Date.now();
+      if (verdict.joinedPlay && joinedAt === null) joinedAt = Date.now();
       if (verdict.disconnected) break;
       if (joinedAt !== null && Date.now() - joinedAt >= cfg.holdS * 1000) break;
       if (clientProc.exitCode !== null) break;

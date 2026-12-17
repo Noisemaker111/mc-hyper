@@ -31,11 +31,13 @@ Run `<1s` tools before raw logs or greps; keep stdout `<=2 KB` and dump raw logs
 
 ## Orchestration & code hygiene
 
-- Thin Lead + parallel `$0` Ember worktrees: route via `C:/Users/Jk101/Projects/tokens-and-context/tools/model-router.ts`; split work by strictly disjoint crate/file scopes (`crate-shovel.ts`), pass ephemeral briefs on disk (`~/.handoffs/mc-hyper/<slug>/brief.md`) with exact `Own:` / `Don't touch:` / `Prove:` lines, and land batches via `tools/land.ts`.
-- Pre-wave gates: run `invalidate/ground.ts` before multi-worktree stages and `frontier/assets.ts` before locking new crates.
+- Lead stays hands-on. For parallel work, use at most 1-3 chunky disjoint vertical tracks (not 4-worker wave choreography), routed through `muse/muse-ember-1.1` or `openrouter/deepseek/deepseek-v4.1-flash-1214` on `opencode`. Use concise inline prompts naming exact owned files/scopes and proof commands; no disk briefs or pre-wave ceremony. Check disjoint scopes with `tools/crate-shovel.ts` when tracks could overlap, and land batches with `tools/land.ts`.
+- After landing, clean up: run `bun tools/land.ts prune-worktrees --apply` (dry-run first if unsure).
+- Branch map: `t3/continue-unfinished-work` and `hyper-v1` are the pure-Rust server (`crates/mchyper-*`); `client-v1` is the separate client rendering benchmark branch (`PERF.md`), not the server runtime.
+- Real desktop client proof (`tools/real-client-test.ts`, plus `--pack`/`--world` pass-through) is required before claiming gameplay or modpack readiness; headless probes alone do not count.
 - Keep `lib.rs` `pub mod` lists and dispatch tables alphabetical, 1 entry per line so parallel worktrees merge cleanly.
 - Structural matching only: finders, fix families, and IR passes inspect bytecode/IR/JDK contracts only (`tools/lib/map.test.ts` fails on any mod or game name).
-- Anti-Goodharting: `fixtures/golden/` and `tools/parity-diff.ts` are Lead-owned and read-only to workers; every packet/opcode/thunk test must assert non-zero input -> state mutation -> output/save round-trip (zero count-only stub gates).
-- Hard-link server folders (`linkTree`) for stock baseline capture; never touch live ARK servers on `dev-box` (ports `7777–7799`, `7877–7878`, `8080`, `8790`, `27015–27035`, `27115`, `27120`).
+- Anti-Goodharting: `fixtures/golden/` and `tools/parity-diff.ts` are Lead-owned and read-only to workers; `tools/land.ts` enforces the golden guard on `ready` and `queue`. Every packet/opcode/thunk test must assert non-zero input -> state mutation -> output/save round-trip (zero count-only stub gates).
+- Hard-link server folders (`linkTree`) for stock baseline capture; never touch live ARK servers on `dev-box` (ports `7777-7799`, `7877-7878`, `8080`, `8790`, `27015-27035`, `27115`, `27120`).
 - Zero Calcite (AGPL-3.0) source or data in this repo.
 - In replies to Jon, explain ideas and architecture in plain English and call `mc-hyper` MC Hyper (keep "agent" for AI agents).

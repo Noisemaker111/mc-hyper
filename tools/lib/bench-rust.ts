@@ -152,14 +152,19 @@ export function parseTraceLine(text: string): TraceParsed | null {
 export function parseBenchModLine(text: string): BenchModParsed | null {
   const n = intField(text, "n");
   const result = intField(text, "result");
+  const linearResult = intField(text, "linear_result");
+  const f1Result = intField(text, "f1_result");
   const linearUs = intField(text, "linear_us");
   const f1Us = intField(text, "f1_us");
   const speedup = floatField(text, "speedup_x");
-  if (n === null || result === null || linearUs === null || f1Us === null || speedup === null) return null;
+  if (
+    n === null || result === null || linearResult === null || f1Result === null ||
+    linearUs === null || f1Us === null || speedup === null
+  ) return null;
   return {
     n, result,
-    linear_result: intField(text, "linear_result") ?? result,
-    f1_result: intField(text, "f1_result") ?? result,
+    linear_result: linearResult,
+    f1_result: f1Result,
     linear_us: linearUs, f1_us: f1Us, speedup_x: speedup,
   };
 }
@@ -296,7 +301,10 @@ export function parseWorldPipelineOutput(stdout: string): WorldPipelineMetrics |
 }
 
 export function computeComparisons(input: {
+  /** Only a real world/pack cold boot may produce boot speedups; bare self-check boots are not comparable. */
   cold_boot_ms?: number | null;
+  /** Accepted so callers can pass a receipt field, but deliberately ignored for boot ratios. */
+  bare_sanity_boot_ms?: number | null;
   trace?: TraceParsed | null;
   p50_us?: number | null;
   benchMod?: BenchModParsed | null;

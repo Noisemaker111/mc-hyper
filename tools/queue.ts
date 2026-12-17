@@ -13,7 +13,7 @@ const from = process.argv.includes("--from") ? Number(fromArg) : 1;
 const log = planFile.replace(/\.txt$/, ".log");
 const ROOT = resolve(dirname(Bun.main), "..");
 const gitDir = (await $`git -C ${ROOT} rev-parse --absolute-git-dir`.text()).trim();
-const dirty = async () => (await $`git -C ${ROOT} status --porcelain -- tools native`.text()).trim();
+const dirty = async () => (await $`git -C ${ROOT} status --porcelain -- crates tools native`.text()).trim();
 
 async function waitForCleanTree() {
   for (let i = 0; ; i++) {

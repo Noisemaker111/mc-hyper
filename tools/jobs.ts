@@ -93,6 +93,7 @@ export const RECIPES: Record<string, Recipe> = {
   "smoke-netbench": { about: "netbench.ts: 4 players, 20 ticks, every backend", steps: [["tools/netbench.ts", "--label", "smoke", "--no-wait", "--", "--players", "4", "--packets", "10", "--size", "24", "--ticks", "20", "--repeat", "1"]] },
   "smoke-density": { about: "density/run.ts: 2x2 chunks, stock and compiled", steps: [["tools/density/run.ts", "--size", "2", "--repeats", "1", "--warmup", "0", "--no-wait"], ["tools/density/run.ts", "--size", "2", "--repeats", "1", "--warmup", "0", "--compiled", "--no-wait"]] },
   "smoke-join": { about: "bot/join-check.ts: 2 bots join vanilla 1.21.1 and fly 5 s", steps: [["tools/bot/join-check.ts", "--vanilla", "1.21.1", "--bots", "2", "--seconds", "5", "--no-wait"]] },
+  "rust-check": { about: "native-check.ts --clippy: pure-Rust workspace check/test/clippy gate (crates/mchyper-*)", steps: [["tools/native-check.ts", "--clippy"]] },
 };
 RECIPES.unit = { about: "bun test tools/lib: the Stage 0 incidents replayed against real processes, and a lint per bug class", steps: [["test", "tools/lib"]] };
 RECIPES.smoke = { about: "every smoke-* recipe in a row", steps: Object.entries(RECIPES).filter(([k]) => k.startsWith("smoke-")).flatMap(([, r]) => r.steps) };

@@ -4,6 +4,7 @@
 // resolution, log verdicts, JVM argv) are unit-tested; the thin CLI in tools/real-client-test.ts
 // owns process spawning, the hold timer, and exit codes.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join, dirname, resolve as resolvePath } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { which } from "./machine.ts";
@@ -25,6 +26,8 @@ export interface RealClientConfig {
   host: string;
   port: number | undefined;
   spawnServer: string | undefined;
+  pack: string | undefined;
+  world: string | undefined;
   username: string;
   holdS: number;
   timeoutS: number;
@@ -45,6 +48,8 @@ export const USAGE = [
   "  --host <host>          server host (default 127.0.0.1)",
   "  --port <port>          server port (required unless --spawn-server is given)",
   "  --spawn-server <bin>   launch the server binary on an ephemeral port, stop it on exit",
+  "  --pack <dir>           modpack directory passed through to the spawned server",
+  "  --world <dir>          world directory passed through to the spawned server",
   "  --username <name>      player name (default RealClientTest)",
   "  --hold-s <n>           seconds the client must stay connected in play (default 8)",
   "  --timeout-s <n>        overall timeout in seconds (default 90)",
@@ -55,7 +60,7 @@ export const USAGE = [
 export const hostOsName = (platform: string = process.platform): OsName =>
   platform === "win32" ? "windows" : platform === "darwin" ? "osx" : "linux";
 
-const VALUE_FLAGS = new Set(["--client-dir", "--version", "--libraries-dir", "--natives-dir", "--assets-dir", "--java", "--host", "--port", "--spawn-server", "--username", "--hold-s", "--timeout-s"]);
+const VALUE_FLAGS = new Set(["--client-dir", "--version", "--libraries-dir", "--natives-dir", "--assets-dir", "--java", "--host", "--port", "--spawn-server", "--pack", "--world", "--username", "--hold-s", "--timeout-s"]);
 
 function parsePositiveInt(flag: string, raw: string): number {
   const n = Number(raw);
@@ -66,7 +71,7 @@ function parsePositiveInt(flag: string, raw: string): number {
 export function parseRealClientArgs(argv: string[]): RealClientConfig {
   const cfg: RealClientConfig = {
     clientDir: "", version: "1.21.1", librariesDir: "", nativesDir: "", assetsDir: "", java: undefined,
-    host: "127.0.0.1", port: undefined, spawnServer: undefined, username: "RealClientTest",
+    host: "127.0.0.1", port: undefined, spawnServer: undefined, pack: undefined, world: undefined, username: "RealClientTest",
     holdS: 8, timeoutS: 90, dryRun: false, help: false,
     platform: hostOsName(), headless: hostOsName() === "linux" && !process.env.DISPLAY,
   };
@@ -94,6 +99,8 @@ export function parseRealClientArgs(argv: string[]): RealClientConfig {
         cfg.port = p; break;
       }
       case "--spawn-server": cfg.spawnServer = value; break;
+      case "--pack": cfg.pack = value; break;
+      case "--world": cfg.world = value; break;
       case "--username": cfg.username = value; break;
       case "--hold-s": cfg.holdS = parsePositiveInt(arg, value); break;
       case "--timeout-s": cfg.timeoutS = parsePositiveInt(arg, value); break;
@@ -122,9 +129,15 @@ export interface VersionManifest {
   libraries?: ManifestLibrary[];
 }
 
+export interface MissingJar {
+  path: string;
+  url?: string;
+  sha1?: string;
+}
+
 export interface ResolvedClasspath {
   classpath: string[];
-  missingJars: { path: string; url?: string }[];
+  missingJars: MissingJar[];
   mainClass: string;
   assetIndex: string;
 }
@@ -166,25 +179,25 @@ const classifierKeysFor = (osName: OsName): string[] =>
 
 export function resolveManifestClasspath(manifest: VersionManifest, clientJar: string, libsDir: string, osName: OsName): ResolvedClasspath {
   const classpath: string[] = [clientJar];
-  const missingJars: { path: string; url?: string }[] = [];
-  const add = (relPath: string, url?: string) => {
+  const missingJars: MissingJar[] = [];
+  const add = (relPath: string, meta?: { url?: string; sha1?: string }) => {
     const abs = join(libsDir, ...relPath.split("/"));
     classpath.push(abs);
-    if (!existsSync(abs)) missingJars.push({ path: abs, url });
+    if (!existsSync(abs)) missingJars.push({ path: abs, url: meta?.url, sha1: meta?.sha1 });
   };
   for (const lib of manifest.libraries ?? []) {
     if (!libraryAllowed(lib, osName)) continue;
     const artifact = lib.downloads?.artifact;
-    if (artifact?.path) add(artifact.path, artifact.url);
+    if (artifact?.path) add(artifact.path, { url: artifact.url, sha1: artifact.sha1 });
     else if (artifact || lib.name) {
-      try { const c = mavenCoordPath(lib.name); add(c.path, artifact?.url); } catch { /* nameless entry: nothing to resolve */ }
+      try { const c = mavenCoordPath(lib.name); add(c.path, { url: artifact?.url, sha1: artifact?.sha1 }); } catch { /* nameless entry: nothing to resolve */ }
     }
     const classifiers = lib.downloads?.classifiers;
     if (classifiers) {
       for (const key of classifierKeysFor(osName)) {
         const c = classifiers[key];
         if (!c) continue;
-        if (c.path) add(c.path, c.url);
+        if (c.path) add(c.path, { url: c.url, sha1: c.sha1 });
         else { const derived = `${c.url ?? ""}`; void derived; }
         break; // first matching natives classifier only
       }
@@ -230,8 +243,12 @@ function extractZipEntries(buf: Buffer, destDir: string): string[] {
   return written;
 }
 
+export function sha1Hex(buf: Uint8Array): string {
+  return createHash("sha1").update(buf).digest("hex");
+}
+
 export async function ensureMissingLibraries(
-  missingJars: { path: string; url?: string }[],
+  missingJars: MissingJar[],
   libsDir: string,
   nativesDir?: string,
   concurrency = 4,
@@ -250,6 +267,13 @@ export async function ensureMissingLibraries(
       const res = await fetch(m.url!);
       if (!res.ok) throw new Error(`download ${m.url}: HTTP ${res.status}`);
       const buf = Buffer.from(await res.arrayBuffer());
+      if (m.sha1) {
+        const expected = m.sha1.trim().toLowerCase();
+        const actual = sha1Hex(buf);
+        if (actual !== expected) {
+          throw new Error(`sha1 mismatch for ${m.path}: expected ${expected}, got ${actual} (from ${m.url})`);
+        }
+      }
       const part = `${m.path}.part-${process.pid}`;
       writeFileSync(part, buf);
       const { renameSync } = await import("node:fs");
@@ -279,7 +303,7 @@ export interface RealClientLogVerdict {
 const DISCONNECT_RE = /Disconnected|Connection lost|DecoderException|EncoderException|Failed to handle packet|disconnect/i;
 const EXCEPTION_RE = /Exception|Caused by:|Failed to handle packet/;
 const BENIGN_STARTUP_RE = /OpenAL|SoundSystem|audio_open_alsa|ALSA lib|icons\/icon_/i;
-const JOINED_RE = /\[CHAT\].*joined the game|joined the game|Logged in|Preparing level|Loading terrain|Saving chunks|Entered the (world|game)|Joined (the )?(world|multiplayer)|Respawning|Changing dimension|Loaded .*chunk|Loaded .* advancements/i;
+const JOINED_RE = /\[CHAT\].*joined the game|joined the game|Logged in|Loading terrain|Entered the (world|game)|Joined (the )?(world|multiplayer)|Respawning|Changing dimension|Loaded .*chunk|Loaded .* advancements/i;
 
 export function parseRealClientLog(lines: string[]): RealClientLogVerdict {
   let connecting = false, joinedPlay = false, disconnected = false;
@@ -331,13 +355,13 @@ export function parseServerTraceLog(lines: string[]): ServerTraceSummary {
     lastNonEmpty = line;
     if (/\[wire\]/i.test(line)) summary.lastLine = line;
     if (/\[wire\].*handshake/i.test(line)) summary.handshakes++;
-    if (/\[wire\].*login_success|LoginSuccess/i.test(line)) summary.loginSuccess++;
-    if (/\[wire\].*known_packs|SelectKnownPacks/i.test(line)) summary.knownPacks++;
-    if (/\[wire\].*finish_config|FinishConfiguration/i.test(line)) summary.finishConfig++;
-    if (/\[wire\].*play_join|enter_play/i.test(line)) summary.playJoins++;
-    if (/\[wire\].*confirm_teleport|ConfirmTeleportation/i.test(line)) summary.teleportsConfirmed++;
-    if (/\[wire\].*chunk_batch_ack|ChunkBatchReceived/i.test(line)) summary.chunkBatchesAcked++;
-    if (/\[wire\].*keep_alive_ack|PlayKeepAlive/i.test(line)) summary.keepAlivesAcked++;
+    if (/\[wire\].*(?:login_success|LoginSuccess)/i.test(line)) summary.loginSuccess++;
+    if (/\[wire\].*(?:known_packs|SelectKnownPacks)/i.test(line)) summary.knownPacks++;
+    if (/\[wire\].*(?:finish_config|FinishConfiguration)/i.test(line)) summary.finishConfig++;
+    if (/\[wire\].*(?:play_join|enter_play)/i.test(line)) summary.playJoins++;
+    if (/\[wire\].*(?:confirm_teleport|ConfirmTeleportation)/i.test(line)) summary.teleportsConfirmed++;
+    if (/\[wire\].*(?:chunk_batch_ack|ChunkBatchReceived)/i.test(line)) summary.chunkBatchesAcked++;
+    if (/\[wire\].*(?:keep_alive_ack|PlayKeepAlive)/i.test(line)) summary.keepAlivesAcked++;
     if (/\[wire\].*disconnect/i.test(line)) summary.disconnects++;
   }
   if (!summary.lastLine) summary.lastLine = lastNonEmpty;
@@ -351,13 +375,14 @@ export function evaluateCombinedVerdict(
   heldMs: number,
   holdS: number,
 ): { ok: boolean; joinedPlay: boolean; reason: string } {
-  const joinedPlay = client.joinedPlay || Boolean(server?.sawPlayAck);
+  // Fail closed: a client stuck before play never passes, even if the server saw play acks.
+  const joinedPlay = client.joinedPlay;
   if (client.disconnected)
     return { ok: false, joinedPlay, reason: `disconnected: ${client.disconnectReason ?? "disconnected"}` };
   if ((client.exceptions?.length ?? 0) > 0)
     return { ok: false, joinedPlay, reason: `exception: ${client.exceptions?.[0] ?? ""}` };
   if (!joinedPlay)
-    return { ok: false, joinedPlay, reason: `never entered play (server last: ${server?.lastLine || "(no server trace)"})` };
+    return { ok: false, joinedPlay, reason: `client never entered play (server last: ${server?.lastLine || "(no server trace)"})` };
   if (heldMs < holdS * 1000)
     return { ok: false, joinedPlay, reason: `insufficient hold: held ${Math.round(heldMs)}ms < required ${holdS * 1000}ms` };
   return { ok: true, joinedPlay, reason: "ok" };

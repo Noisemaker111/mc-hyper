@@ -2,11 +2,11 @@
 
 MC Hyper is a **100% pure-Rust, zero-JVM Minecraft server rewritten for mods**: no Java runtime, no bytecode agent, no `-javaagent` bolt-on. A Rust MMT compatibility layer abstracts Minecraft version (1.7.10–26.x) and mod loader while a Server Map layer auto-optimizes `.jar` bytecode and `.java` source mods found by structure (what code calls and shapes), not by mod or game names. It drops non-destructively into an existing modpack folder, and **MC Hyper trumps installed performance mods**: all 12/12 native optimizers stay on while overlapping external performance mixins are structurally suppressed before conflict resolution, with mod identities, dependencies, and gameplay patches preserved.
 
-It is not ready for real servers yet. This page says what works, what we measured, and what comes next. Live status and the staged plan are in `STATE.md`; invariants are in `NORTH_STAR.md`; the rewrite architecture is in `docs/PLAN_PHASE0.md`.
+It is not ready for real servers yet. This page says what works, what we measured, and what comes next. Computed status comes from `bun tools/status.ts` (see `STATE.md` for the pointer); invariants are in `NORTH_STAR.md`; the historical rewrite design is in `docs/PLAN_PHASE0.md`.
 
 ## Measured today
 
-Highlights verified in `STATE.md`:
+Highlights measured in this repo (benchmark receipts land in `results/`; branch, worktree, and map state come from `bun tools/status.ts`):
 
 | capability | measured |
 | --- | --- |
@@ -91,4 +91,4 @@ Every command below is a real, checked entry point. Server commands run the `mch
 
 ## Status and plan
 
-`STATE.md` is the live board: Phase 30 is complete (**`123/123` parallel worktrees, `0` conflicts, `0` stubs** — `0.19 s` parallel 1,024-chunk terrain + full lighting [`401×` vs ATM10], `0.78 ms` p50 across 16 hooked-up bases, live 5-era server spanning `1.7.10`–`26.x` on the same TCP port, live Source RCON admin CLI, `45.4 s` cold / `1.58 s` warm full 468-jar ATM10 AOT, direct W^X `.o` zero-Cranelift execution + IR helper inliner, `4.9–8.8 s` universal F1–F12 auto-map with `303 ms` warm 7-stage `PackRuntimePlan`, live 20-TPS ticker + `/tps` + `/profiler`, live multi-dim `.mca` `/dim` portal streaming & atomic CoW saves, and live read-only `dropin-smoke` passing across real modpacks). Older measured numbers and methods are in `PERF.md`, and benchmark receipts land in `results/`.
+Run `bun tools/status.ts` for computed branch sync, worktree count, unmerged branches, Server Map rows, and receipts; `bun tools/native-check.ts` for the pure-Rust workspace gate; `bun tools/real-client-test.ts --help` for real desktop-client join proof; and `git log` for recent landed work. `STATE.md` is a short computed-truth pointer, `NORTH_STAR.md` holds invariants, older measured numbers and methods are in `PERF.md`, and benchmark receipts land in `results/`.

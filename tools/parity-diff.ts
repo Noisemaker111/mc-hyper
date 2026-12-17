@@ -303,6 +303,7 @@ export function negativeControl(expected: Trace, broken: Trace, opts?: DiffOptio
 const USAGE = [
   "usage:",
   "  bun tools/parity-diff.ts <expected.json> <actual.json> [--eps <num>] [--json]",
+  "  bun tools/parity-diff.ts --golden <expected.json> <actual.json> [--eps <num>] [--json]",
   "  bun tools/parity-diff.ts --check-guard [git-ref-range|--staged]",
   "  bun tools/parity-diff.ts --negative-control <expected.json> <broken.json>",
 ].join("\n");
@@ -391,6 +392,7 @@ export function cli(argv: string[]): number {
     }
     const ncIdx = argv.findIndex((a) => a === "--negative-control");
     let eps: number | undefined;
+    let goldenPath: string | undefined;
     const positionals: string[] = [];
     for (let i = 0; i < argv.length; i++) {
       const a = argv[i]!;
@@ -402,6 +404,14 @@ export function cli(argv: string[]): number {
         eps = Number(v);
       } else if (a.startsWith("--eps=")) {
         eps = Number(a.slice("--eps=".length));
+      } else if (a === "--golden") {
+        const v = argv[++i];
+        if (v === undefined || v.startsWith("--")) throw new Error("--golden needs a file path");
+        goldenPath = v;
+      } else if (a.startsWith("--golden=")) {
+        const v = a.slice("--golden=".length);
+        if (!v) throw new Error("--golden needs a file path");
+        goldenPath = v;
       } else if (a.startsWith("--")) {
         throw new Error(`unknown flag ${a}`);
       } else {
@@ -409,11 +419,22 @@ export function cli(argv: string[]): number {
       }
     }
     if (eps !== undefined && (!Number.isFinite(eps) || eps < 0)) throw new Error("--eps must be a finite number >= 0");
-    if (positionals.length !== 2) {
-      console.error(USAGE);
-      return 2;
+    let expectedPath: string;
+    let actualPath: string;
+    if (goldenPath !== undefined) {
+      if (positionals.length !== 1) {
+        console.error(USAGE);
+        return 2;
+      }
+      expectedPath = goldenPath;
+      actualPath = positionals[0]!;
+    } else {
+      if (positionals.length !== 2) {
+        console.error(USAGE);
+        return 2;
+      }
+      [expectedPath, actualPath] = positionals as [string, string];
     }
-    const [expectedPath, actualPath] = positionals as [string, string];
     const expected = loadTrace(expectedPath);
     const actual = loadTrace(actualPath);
     const result = diffTraces(expected, actual, eps !== undefined ? { eps } : undefined);

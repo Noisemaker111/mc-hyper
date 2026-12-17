@@ -1,10 +1,10 @@
 import { test, expect } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ArgError, parseRealClientArgs, resolveManifestClasspath, parseRealClientLog, parseServerTraceLog,
-  evaluateCombinedVerdict, buildClientJvmArgs, mavenCoordPath, type VersionManifest,
+  evaluateCombinedVerdict, buildClientJvmArgs, mavenCoordPath, ensureMissingLibraries, sha1Hex, type VersionManifest,
 } from "./real-client.ts";
 
 const manifest: VersionManifest = {
@@ -50,6 +50,13 @@ test("parseRealClientArgs: defaults, explicit flags, dry-run and spawn-server wi
   expect(eq.username).toBe("Bob");
 
   expect(parseRealClientArgs(["--help"]).help).toBe(true);
+
+  const pw = parseRealClientArgs(["--spawn-server", "/bin/srv", "--pack", "/packs/atm10", "--world", "/worlds/w"]);
+  expect(pw.pack).toBe("/packs/atm10");
+  expect(pw.world).toBe("/worlds/w");
+  const pweq = parseRealClientArgs(["--pack=/p", "--world=/w", "--port", "1"]);
+  expect(pweq.pack).toBe("/p");
+  expect(pweq.world).toBe("/w");
 });
 
 test("parseRealClientArgs: unknown flag and missing port fail closed (exit 2)", () => {
@@ -211,7 +218,41 @@ test("parseRealClientLog: [System] [CHAT] joined line counts as play join", () =
   expect(v.ok).toBe(true);
 });
 
-test("evaluateCombinedVerdict: PASS via client chat and PASS via server play acks alone", () => {
+test("parseRealClientLog: loading-screen lines do not count as entering play", () => {
+  const v = parseRealClientLog([
+    "[00:00:02] [IO-Worker/INFO]: Connecting to 127.0.0.1:25610",
+    '[00:00:03] [Render thread/INFO]: Preparing level "world"',
+    "[00:00:04] [Render thread/INFO]: Saving chunks for level",
+  ]);
+  expect(v.connecting).toBe(true);
+  expect(v.joinedPlay).toBe(false);
+  expect(v.ok).toBe(false);
+  const verdict = evaluateCombinedVerdict(v, null, 9000, 8);
+  expect(verdict.ok).toBe(false);
+  expect(verdict.reason).toContain("never entered play");
+});
+
+test("parseServerTraceLog: protocol names are anchored to [wire] lines", () => {
+  const s = parseServerTraceLog([
+    "[00:00:01] [main/INFO]: something LoginSuccess in a mod log",
+    "SelectKnownPacks outside wire",
+    "FinishConfiguration outside wire",
+    "ConfirmTeleportation outside wire",
+    "ChunkBatchReceived outside wire",
+    "PlayKeepAlive outside wire",
+    "enter_play outside wire",
+    "[wire] login_success accepted",
+  ]);
+  expect(s.loginSuccess).toBe(1);
+  expect(s.knownPacks).toBe(0);
+  expect(s.finishConfig).toBe(0);
+  expect(s.playJoins).toBe(0);
+  expect(s.teleportsConfirmed).toBe(0);
+  expect(s.chunkBatchesAcked).toBe(0);
+  expect(s.keepAlivesAcked).toBe(0);
+});
+
+test("evaluateCombinedVerdict: PASS via client chat, but server play acks alone FAIL a stuck client", () => {
   const byChat = evaluateCombinedVerdict(
     parseRealClientLog(["Connecting to 127.0.0.1:25610", "[System] [CHAT] RealClientTest joined the game"]),
     null, 8000, 8,
@@ -219,12 +260,71 @@ test("evaluateCombinedVerdict: PASS via client chat and PASS via server play ack
   expect(byChat.ok).toBe(true);
   expect(byChat.joinedPlay).toBe(true);
 
-  const byServer = evaluateCombinedVerdict(
+  const stuck = evaluateCombinedVerdict(
     parseRealClientLog(["Connecting to 127.0.0.1:25610"]),
     parseServerTraceLog(FULL_TRACE), 9000, 8,
   );
-  expect(byServer.ok).toBe(true);
-  expect(byServer.joinedPlay).toBe(true);
+  expect(stuck.ok).toBe(false);
+  expect(stuck.joinedPlay).toBe(false);
+  expect(stuck.reason).toContain("client never entered play");
+});
+
+test("ensureMissingLibraries verifies sha1 when present and rejects a mismatch fail-closed", async () => {
+  const payload = Buffer.from("library-bytes");
+  const goodSha = sha1Hex(payload);
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const u = new URL(req.url);
+      if (u.pathname === "/bad") return new Response(Buffer.from("tampered-bytes"));
+      return new Response(payload);
+    },
+  });
+  const dir = mkdtempSync(join(tmpdir(), "rc-dl-"));
+  try {
+    const goodPath = join(dir, "good", "lib.jar");
+    const downloaded = await ensureMissingLibraries(
+      [{ path: goodPath, url: `http://127.0.0.1:${server.port}/good`, sha1: goodSha }],
+      join(dir, "libs"),
+    );
+    expect(downloaded).toEqual([goodPath]);
+    expect(existsSync(goodPath)).toBe(true);
+
+    const badPath = join(dir, "bad", "lib.jar");
+    let err: Error | null = null;
+    try {
+      await ensureMissingLibraries(
+        [{ path: badPath, url: `http://127.0.0.1:${server.port}/bad`, sha1: goodSha }],
+        join(dir, "libs"),
+      );
+    } catch (e) {
+      err = e as Error;
+    }
+    expect(err).not.toBeNull();
+    expect(err!.message).toContain("sha1 mismatch");
+    expect(existsSync(badPath)).toBe(false);
+  } finally {
+    server.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveManifestClasspath carries sha1 metadata into missingJars", () => {
+  const libs = mkdtempSync(join(tmpdir(), "rc-sha-"));
+  try {
+    const m: VersionManifest = {
+      id: "1.21.1",
+      mainClass: "com.example.Main",
+      libraries: [{
+        name: "com.example:lib:1.0",
+        downloads: { artifact: { path: "com/example/lib/1.0/lib-1.0.jar", url: "https://example.invalid/lib.jar", sha1: "abc123" } },
+      }],
+    };
+    const resolved = resolveManifestClasspath(m, "/c/client.jar", libs, "linux");
+    expect(resolved.missingJars[0]?.sha1).toBe("abc123");
+  } finally {
+    rmSync(libs, { recursive: true, force: true });
+  }
 });
 
 test("evaluateCombinedVerdict: disconnect or exception fails even with server play acks", () => {
