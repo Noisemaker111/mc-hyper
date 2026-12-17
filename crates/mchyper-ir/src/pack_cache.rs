@@ -393,7 +393,7 @@ pub fn compute_flags(func: &IrFunc) -> u32 {
                     has_list_ops = true;
                     has_list_search = true;
                 }
-                IrOp::CallHost { .. } => {
+                IrOp::CallHost { .. } | IrOp::InvokeMethod { .. } => {
                     has_call_host = true;
                     call_hosts_total += 1;
                     if loop_block {
