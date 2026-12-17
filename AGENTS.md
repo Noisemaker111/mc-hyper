@@ -31,7 +31,7 @@ Run `<1s` tools before raw logs or greps; keep stdout `<=2 KB` and dump raw logs
 
 ## Orchestration & code hygiene
 
-- Lead stays hands-on. For parallel work, use at most 1-3 chunky disjoint vertical tracks (not 4-worker wave choreography), routed through `muse/muse-ember-1.1` or `openrouter/deepseek/deepseek-v4.1-flash-1214` on `opencode`. Use concise inline prompts naming exact owned files/scopes and proof commands; no disk briefs or pre-wave ceremony. Check disjoint scopes with `tools/crate-shovel.ts` when tracks could overlap, and land batches with `tools/land.ts`.
+- Lead stays hands-on. For parallel work, use as many (or as few) chunky disjoint vertical tracks as the work genuinely calls for (no arbitrary worker-count cap, and no artificial wave/phase choreography), routed through `muse/muse-ember-1.1` or `openrouter/~deepseek/deepseek-flash-latest` on `opencode`. Use concise inline prompts naming exact owned files/scopes and proof commands; no disk briefs or pre-wave ceremony. Check disjoint scopes with `tools/crate-shovel.ts` when tracks could overlap, and land batches with `tools/land.ts`.
 - After landing, clean up: run `bun tools/land.ts prune-worktrees --apply` (dry-run first if unsure).
 - Branch map: `t3/continue-unfinished-work` and `hyper-v1` are the pure-Rust server (`crates/mchyper-*`); `client-v1` is the separate client rendering benchmark branch (`PERF.md`), not the server runtime.
 - Real desktop client proof (`tools/real-client-test.ts`, plus `--pack`/`--world` pass-through) is required before claiming gameplay or modpack readiness; headless probes alone do not count.
