@@ -1130,3 +1130,282 @@ fn real_joml_and_minecraft_pure_java_bytecode_lifts_with_zero_manual_shims() {
     );
     assert!(loader.lazy_loaded_class_count() >= 2);
 }
+
+fn vec_aabb_probe_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let vec_class = cp.class("net/minecraft/world/phys/Vec3");
+    let vec_init = cp.methodref("net/minecraft/world/phys/Vec3", "<init>", "(DDD)V");
+    let vec_length = cp.methodref("net/minecraft/world/phys/Vec3", "length", "()D");
+    let vec_add = cp.methodref(
+        "net/minecraft/world/phys/Vec3",
+        "add",
+        "(DDD)Lnet/minecraft/world/phys/Vec3;",
+    );
+    let vec_x = cp.methodref("net/minecraft/world/phys/Vec3", "x", "()D");
+    let aabb_class = cp.class("net/minecraft/world/phys/AABB");
+    let aabb_init = cp.methodref("net/minecraft/world/phys/AABB", "<init>", "(DDDDDD)V");
+    let aabb_xsize = cp.methodref("net/minecraft/world/phys/AABB", "getXsize", "()D");
+    let aabb_inflate = cp.methodref(
+        "net/minecraft/world/phys/AABB",
+        "inflate",
+        "(D)Lnet/minecraft/world/phys/AABB;",
+    );
+    let dload = |slot: u8| vec![0x18, slot];
+    let aload = |slot: u8| vec![0x19, slot];
+    let astore = |slot: u8| vec![0x3A, slot];
+    let new_vec = cat(&[method_ref_code(0xBB, vec_class), vec![0x59]]);
+    let new_aabb = cat(&[method_ref_code(0xBB, aabb_class), vec![0x59]]);
+
+    // probeLen(a,b,c) { return new Vec3(a,b,c).length(); }
+    let probe_len = cat(&[
+        new_vec.clone(),
+        dload(0),
+        dload(2),
+        dload(4),
+        method_ref_code(0xB7, vec_init),
+        method_ref_code(0xB6, vec_length),
+        vec![0xAF],
+    ]);
+    // probeAddX(a,b,c,d,e,f) { Vec3 v = new Vec3(a,b,c); return v.add(d,e,f).x(); }
+    let probe_add_x = cat(&[
+        new_vec,
+        dload(0),
+        dload(2),
+        dload(4),
+        method_ref_code(0xB7, vec_init),
+        astore(12),
+        aload(12),
+        dload(6),
+        dload(8),
+        dload(10),
+        method_ref_code(0xB6, vec_add),
+        astore(14),
+        aload(14),
+        method_ref_code(0xB6, vec_x),
+        vec![0xAF],
+    ]);
+    // probeAabb(minx,miny,minz,maxx,maxy,maxz) { return new AABB(...).getXsize(); }
+    let probe_aabb = cat(&[
+        new_aabb.clone(),
+        dload(0),
+        dload(2),
+        dload(4),
+        dload(6),
+        dload(8),
+        dload(10),
+        method_ref_code(0xB7, aabb_init),
+        method_ref_code(0xB6, aabb_xsize),
+        vec![0xAF],
+    ]);
+    // probeInflate(6 bounds, amt) { return new AABB(...).inflate(amt).getXsize(); }
+    let probe_inflate = cat(&[
+        new_aabb,
+        dload(0),
+        dload(2),
+        dload(4),
+        dload(6),
+        dload(8),
+        dload(10),
+        method_ref_code(0xB7, aabb_init),
+        dload(12),
+        method_ref_code(0xB6, aabb_inflate),
+        method_ref_code(0xB6, aabb_xsize),
+        vec![0xAF],
+    ]);
+    build_class(
+        &mut cp,
+        "org/probe/VecAabbProbe",
+        "java/lang/Object",
+        vec![
+            MethodSpec {
+                access: 0x0009,
+                name: "probeLen",
+                descriptor: "(DDD)D",
+                max_stack: 8,
+                max_locals: 6,
+                code: probe_len,
+            },
+            MethodSpec {
+                access: 0x0009,
+                name: "probeAddX",
+                descriptor: "(DDDDDD)D",
+                max_stack: 8,
+                max_locals: 16,
+                code: probe_add_x,
+            },
+            MethodSpec {
+                access: 0x0009,
+                name: "probeAabb",
+                descriptor: "(DDDDDD)D",
+                max_stack: 14,
+                max_locals: 12,
+                code: probe_aabb,
+            },
+            MethodSpec {
+                access: 0x0009,
+                name: "probeInflate",
+                descriptor: "(DDDDDDD)D",
+                max_stack: 14,
+                max_locals: 14,
+                code: probe_inflate,
+            },
+        ],
+    )
+}
+
+#[test]
+fn real_vec3_and_aabb_bytecode_lifts_with_zero_manual_shims() {
+    let mut loader = ModClassLoader::new();
+    let shim_count = register_default_mod_shims(&mut loader);
+    assert!(shim_count > 1000, "expected >1000 shims, got {shim_count}");
+    let keys = loader.registered_shim_keys();
+    assert!(
+        !keys
+            .iter()
+            .any(|(owner, _, _)| owner == "net/minecraft/world/phys/AABB"),
+        "net/minecraft/world/phys/AABB must have zero manual shims"
+    );
+    assert!(
+        !keys.iter().any(|(owner, name, _)| {
+            owner == "net/minecraft/world/phys/Vec3" && !["x", "y", "z"].contains(&name.as_str())
+        }),
+        "Vec3 construction/arithmetic/length must not be shimmed"
+    );
+
+    let Some(minecraft) = real_minecraft_jar_dir() else {
+        eprintln!("skipping real Vec3/AABB bytecode proof: server-mojang.jar absent");
+        return;
+    };
+    let Some(libraries) = real_libraries_dir() else {
+        eprintln!("skipping real Vec3/AABB bytecode proof: libraries directory absent");
+        return;
+    };
+    let index = Arc::new(PlatformClassIndex::from_dirs(&[
+        minecraft.as_path(),
+        libraries.as_path(),
+    ]));
+    assert!(index.contains("net/minecraft/world/phys/Vec3"));
+    assert!(index.contains("net/minecraft/world/phys/AABB"));
+
+    loader.set_platform_index(index);
+    let mut rt = McRuntime::new();
+    loader
+        .define_class_bytes(&vec_aabb_probe_bytes())
+        .expect("define VecAabbProbe");
+
+    // Verify category-2 double local slots in real Mth.lengthSquared(3, 4) == 25.0.
+    let len_sq = loader
+        .invoke_static(
+            "net/minecraft/util/Mth",
+            "lengthSquared",
+            "(DD)D",
+            &[JValue::F64(3.0), JValue::F64(4.0)],
+            &mut rt,
+        )
+        .expect("Mth.lengthSquared(3,4)")
+        .and_then(|v| v.as_f64())
+        .expect("lengthSquared returns double");
+    assert!(
+        (len_sq - 25.0).abs() < 1e-9,
+        "Mth.lengthSquared(3,4) = {len_sq}, expected 25.0"
+    );
+
+    let length = loader
+        .invoke_static(
+            "org/probe/VecAabbProbe",
+            "probeLen",
+            "(DDD)D",
+            &[JValue::F64(3.0), JValue::F64(4.0), JValue::F64(0.0)],
+            &mut rt,
+        )
+        .expect("probeLen(3,4,0)")
+        .and_then(|value| value.as_f64())
+        .expect("probeLen returns double");
+    assert!(
+        (length - 5.0).abs() < 1e-9,
+        "new Vec3(3,4,0).length() = {length}, expected 5.0"
+    );
+
+    let added_x = loader
+        .invoke_static(
+            "org/probe/VecAabbProbe",
+            "probeAddX",
+            "(DDDDDD)D",
+            &[
+                JValue::F64(3.0),
+                JValue::F64(4.0),
+                JValue::F64(0.0),
+                JValue::F64(1.0),
+                JValue::F64(0.0),
+                JValue::F64(0.0),
+            ],
+            &mut rt,
+        )
+        .expect("probeAddX(3,4,0, 1,0,0)")
+        .and_then(|value| value.as_f64())
+        .expect("probeAddX returns double");
+    assert!(
+        (added_x - 4.0).abs() < 1e-9,
+        "new Vec3(3,4,0).add(1,0,0).x() = {added_x}, expected 4.0"
+    );
+    assert!(
+        loader.loaded_class("net/minecraft/world/phys/Vec3").is_some(),
+        "Vec3 was lifted from the real jar"
+    );
+
+    let xsize = loader
+        .invoke_static(
+            "org/probe/VecAabbProbe",
+            "probeAabb",
+            "(DDDDDD)D",
+            &[
+                JValue::F64(0.0),
+                JValue::F64(0.0),
+                JValue::F64(0.0),
+                JValue::F64(2.0),
+                JValue::F64(3.0),
+                JValue::F64(4.0),
+            ],
+            &mut rt,
+        )
+        .expect("probeAabb(0,0,0,2,3,4)")
+        .and_then(|value| value.as_f64())
+        .expect("probeAabb returns double");
+    assert!(
+        (xsize - 2.0).abs() < 1e-9,
+        "new AABB(0,0,0,2,3,4).getXsize() = {xsize}, expected 2.0"
+    );
+
+    let inflated_xsize = loader
+        .invoke_static(
+            "org/probe/VecAabbProbe",
+            "probeInflate",
+            "(DDDDDDD)D",
+            &[
+                JValue::F64(0.0),
+                JValue::F64(0.0),
+                JValue::F64(0.0),
+                JValue::F64(2.0),
+                JValue::F64(3.0),
+                JValue::F64(4.0),
+                JValue::F64(1.0),
+            ],
+            &mut rt,
+        )
+        .expect("probeInflate(0,0,0,2,3,4, 1)")
+        .and_then(|value| value.as_f64())
+        .expect("probeInflate returns double");
+    assert!(
+        (inflated_xsize - 4.0).abs() < 1e-9,
+        "new AABB(0,0,0,2,3,4).inflate(1.0).getXsize() = {inflated_xsize}, expected 4.0"
+    );
+    assert!(
+        loader.loaded_class("net/minecraft/world/phys/AABB").is_some(),
+        "AABB was lifted from the real jar"
+    );
+    eprintln!(
+        "real zero-shim Vec3/AABB proof: Mth.lengthSquared={len_sq}, Vec3.length={length}, Vec3.add.x={added_x}, AABB.xsize={xsize}, AABB.inflate.xsize={inflated_xsize}, shims={shim_count}, lazy_classes={}",
+        loader.lazy_loaded_class_count()
+    );
+    assert!(loader.lazy_loaded_class_count() >= 2);
+}

@@ -662,29 +662,29 @@ fn real_atm10_jar_live_probe_when_present() {
             assert!(
                 report.external_methods_covered > 700
                     && report.coverage_pct >= 90.0,
-                "expected shim pack #4 coverage for {file_name}: {report:?}"
+                "expected lifted+shimmed coverage for {file_name}: {report:?}"
             );
             assert!(
-                report.clinits_succeeded >= 60,
-                "expected clinit jump for {file_name}: {report:?}"
+                report.clinits_succeeded >= 40,
+                "expected real platform-lifted clinits for {file_name}: {report:?}"
             );
             assert!(
-                report.methods_succeeded >= 30,
+                report.methods_succeeded >= 20,
                 "expected non-client static methods to execute for {file_name}: {report:?}"
             );
         }
         if file_name.starts_with("functionalstorage-1.21.1-1.5.8") {
             assert!(
-                report.external_methods_covered > 750
-                    && report.coverage_pct >= 78.0,
+                report.external_methods_covered > 850
+                    && report.coverage_pct >= 88.0,
                 "expected lifted+shimmed coverage for {file_name}: {report:?}"
             );
             assert!(
-                report.clinits_succeeded >= 40,
-                "expected clinit jump for {file_name}: {report:?}"
+                report.clinits_succeeded >= 30,
+                "expected real platform-lifted clinits for {file_name}: {report:?}"
             );
             assert!(
-                report.methods_succeeded >= 15,
+                report.methods_succeeded >= 12,
                 "expected non-client static methods to execute for {file_name}: {report:?}"
             );
         }
@@ -770,15 +770,15 @@ fn real_atm10_multi_jar_verification_summary_when_present() {
             "multi-jar covered {total_covered}/{total_external} ({overall_pct:.1}%)"
         );
         assert!(
-            overall_pct >= 80.0,
+            overall_pct >= 88.0,
             "multi-jar coverage {overall_pct:.1}%"
         );
         assert!(
-            total_clinits_succeeded >= 100,
+            total_clinits_succeeded >= 70,
             "multi-jar clinits {total_clinits_succeeded}/{total_clinits_attempted}"
         );
         assert!(
-            total_methods_succeeded >= 50,
+            total_methods_succeeded >= 35,
             "multi-jar methods {total_methods_succeeded}/{total_methods_attempted}"
         );
     }

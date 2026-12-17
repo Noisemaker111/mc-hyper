@@ -3157,12 +3157,7 @@ impl ModClassLoader {
                 }
                 0x1A..=0x2D => {
                     let offset = op - 0x1A;
-                    let group = offset / 4;
-                    let mut index = usize::from(offset % 4);
-                    if group == 1 || group == 3 {
-                        // `lload_*` and `dload_*` index category-2 slots.
-                        index *= 2;
-                    }
+                    let index = usize::from(offset % 4);
                     stack.push(local_get(&locals, index));
                 }
                 0x2E..=0x35 => {
@@ -3196,12 +3191,7 @@ impl ModClassLoader {
                 }
                 0x3B..=0x4E => {
                     let offset = op - 0x3B;
-                    let group = offset / 4;
-                    let mut index = usize::from(offset % 4);
-                    if group == 1 || group == 3 {
-                        // `lstore_*` and `dstore_*` index category-2 slots.
-                        index *= 2;
-                    }
+                    let index = usize::from(offset % 4);
                     let value = pop(&mut stack)?;
                     local_set(&mut locals, index, value);
                 }
