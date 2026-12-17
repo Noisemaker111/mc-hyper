@@ -113,6 +113,13 @@ pub struct McRuntime {
     pub energy_fluid_table: EnergyFluidTable,
     /// Entity AI (`F9`/`F10`), Crafting Stations (`F11`), and Multiblocks.
     pub gameplay_table: GameplayTable,
+    /// Server config file names registered through
+    /// `ModContainer.registerConfig` for the `SERVER` config type
+    /// (deduped).
+    pub registered_server_configs: Vec<String>,
+    /// `(registry_kind, namespace, path)` triples recorded when mods
+    /// register deferred entries (blocks, items, block entities, menus).
+    pub registered_mod_entries: Vec<(String, String, String)>,
 }
 
 impl Default for McRuntime {
@@ -137,7 +144,23 @@ impl McRuntime {
             capability_table: CapabilityTable::new(),
             energy_fluid_table: EnergyFluidTable::new(),
             gameplay_table: GameplayTable::new(),
+            registered_server_configs: Vec::new(),
+            registered_mod_entries: Vec::new(),
         }
+    }
+
+    /// Records a `SERVER` config file name registered by a mod,
+    /// ignoring duplicates.
+    pub fn record_server_config(&mut self, file_name: String) {
+        if !self.registered_server_configs.contains(&file_name) {
+            self.registered_server_configs.push(file_name);
+        }
+    }
+
+    /// Records one deferred registry entry (`registry_kind`,
+    /// `namespace`, `path`).
+    pub fn record_mod_entry(&mut self, registry: String, namespace: String, path: String) {
+        self.registered_mod_entries.push((registry, namespace, path));
     }
 
     /// Creates a runtime over an existing world.

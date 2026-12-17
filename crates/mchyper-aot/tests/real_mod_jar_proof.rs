@@ -997,3 +997,161 @@ fn real_atm10_multi_jar_with_platform_bytecode_lifting_when_present() {
         "expected static method execution across bundle"
     );
 }
+
+#[test]
+fn real_atm10_20_mod_bundle_platform_lift_when_present() {
+    let Some(mods_dir) = atm10_mods_dir() else {
+        println!("skip: ATM10 mods directory absent on this host");
+        return;
+    };
+    let Some(libs_dir) = neoforge_libs_dir() else {
+        println!("skip: NeoForge libraries directory absent on this host");
+        return;
+    };
+
+    let started = Instant::now();
+    let jmods_dir =
+        PathBuf::from(r"C:\Program Files\Microsoft\jdk-21.0.13.21-hotspot\jmods");
+    let mut index_dirs: Vec<&Path> = vec![mods_dir.as_path(), libs_dir.as_path()];
+    if jmods_dir.is_dir() {
+        index_dirs.push(jmods_dir.as_path());
+    }
+    let index = Arc::new(PlatformClassIndex::from_dirs(&index_dirs));
+    let index_ms = started.elapsed().as_millis();
+    println!(
+        "ATM10 20-mod platform index: classes={} jars={} index_ms={}",
+        index.len(),
+        index.jar_count(),
+        index_ms,
+    );
+
+    let bundle_prefixes = [
+        "pipez",
+        "functionalstorage",
+        "elevatorid",
+        "waystones",
+        "trashcans",
+        "ironfurnaces",
+        "titanium",
+        "balm",
+        "fluxnetworks",
+        "sophisticatedcore",
+        "sophisticatedbackpacks",
+        "sophisticatedstorage",
+        "supermartijn642corelib",
+        "supermartijn642configlib",
+        "clumps",
+        "appleskin",
+        "charginggadgets",
+        "mininggadgets",
+        "entangled",
+        "wirelesschargers",
+    ];
+    let mut mod_jars: Vec<PathBuf> = std::fs::read_dir(&mods_dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    mod_jars.sort();
+    let mut bundle: Vec<(&str, PathBuf)> = Vec::new();
+    for prefix in bundle_prefixes {
+        if let Some(path) = mod_jars.iter().find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.to_ascii_lowercase().starts_with(prefix))
+        }) {
+            bundle.push((prefix, path.clone()));
+        }
+    }
+    if bundle.is_empty() {
+        println!("skip: none of the 20 diverse ATM10 bundle jars are present");
+        return;
+    }
+
+    let mut total_classes = 0_usize;
+    let mut total_external = 0_usize;
+    let mut total_covered = 0_usize;
+    let mut total_clinits_attempted = 0_usize;
+    let mut total_clinits_succeeded = 0_usize;
+    let mut total_methods_attempted = 0_usize;
+    let mut total_methods_succeeded = 0_usize;
+    let mut total_lazy_loaded = 0_usize;
+    let mut total_mod_entries = 0_usize;
+    let mut total_server_configs = 0_usize;
+    let mut all_server_configs: Vec<String> = Vec::new();
+    let mut total_probe_ms = 0_u64;
+    for (label, path) in &bundle {
+        let bytes = std::fs::read(path).expect("read bundle mod jar");
+        let report = probe_real_mod_jar_with_platform(&bytes, Some(Arc::clone(&index)))
+            .unwrap_or_else(|error| panic!("probe {label}: {error}"));
+        println!(
+            "bundle-20 {label}: classes={} coverage={}/{} ({:.1}%) clinits={}/{} static_methods={}/{} lazy_loaded_classes={} registered_mod_entries={} registered_server_configs={:?} elapsed_ms={}",
+            report.classes_loaded,
+            report.external_methods_covered,
+            report.external_methods_total,
+            report.coverage_pct,
+            report.clinits_succeeded,
+            report.clinits_attempted,
+            report.methods_succeeded,
+            report.methods_attempted,
+            report.lazy_loaded_classes,
+            report.registered_mod_entries,
+            report.registered_server_configs,
+            report.elapsed_ms,
+        );
+        total_classes += report.classes_loaded;
+        total_external += report.external_methods_total;
+        total_covered += report.external_methods_covered;
+        total_clinits_attempted += report.clinits_attempted;
+        total_clinits_succeeded += report.clinits_succeeded;
+        total_methods_attempted += report.methods_attempted;
+        total_methods_succeeded += report.methods_succeeded;
+        total_lazy_loaded += report.lazy_loaded_classes;
+        total_mod_entries += report.registered_mod_entries;
+        total_server_configs += report.registered_server_configs.len();
+        all_server_configs.extend(report.registered_server_configs.iter().cloned());
+        total_probe_ms += report.elapsed_ms;
+    }
+    let coverage_pct = if total_external == 0 {
+        100.0
+    } else {
+        100.0 * total_covered as f64 / total_external as f64
+    };
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    println!(
+        "ATM10 20-mod bundle summary: jars={} total_classes={} coverage={}/{} ({:.1}%) clinits={}/{} static_methods={}/{} lazy_loaded_classes={} registered_mod_entries={} registered_server_configs={} configs={:?} probe_ms={} elapsed_ms={}",
+        bundle.len(),
+        total_classes,
+        total_covered,
+        total_external,
+        coverage_pct,
+        total_clinits_succeeded,
+        total_clinits_attempted,
+        total_methods_succeeded,
+        total_methods_attempted,
+        total_lazy_loaded,
+        total_mod_entries,
+        total_server_configs,
+        all_server_configs,
+        total_probe_ms,
+        elapsed_ms,
+    );
+    assert!(!bundle.is_empty());
+    assert!(total_classes > 0, "expected classes loaded across the bundle");
+    assert!(
+        coverage_pct >= 85.0,
+        "20-mod bundle coverage {coverage_pct:.1}% below 85% ({total_covered}/{total_external})"
+    );
+    assert!(
+        total_mod_entries > 0,
+        "expected live DeferredRegister entries to be recorded"
+    );
+}

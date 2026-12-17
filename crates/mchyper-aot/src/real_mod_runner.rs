@@ -102,6 +102,11 @@ pub struct RealModJarReport {
     pub methods_succeeded: usize,
     /// Receipts for every successful method execution.
     pub executed_receipts: Vec<ExecutedMethodReceipt>,
+    /// Server config file names registered through
+    /// `ModContainer.registerConfig` for the `SERVER` config type.
+    pub registered_server_configs: Vec<String>,
+    /// Count of deferred mod registry entries recorded at runtime.
+    pub registered_mod_entries: usize,
     /// Wall-clock probe time in milliseconds.
     pub elapsed_ms: u64,
 }
@@ -290,6 +295,8 @@ pub fn probe_jar_bytes_with_platform(
         methods_attempted,
         methods_succeeded,
         executed_receipts,
+        registered_server_configs: rt.registered_server_configs.clone(),
+        registered_mod_entries: rt.registered_mod_entries.len(),
         elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
 }
@@ -340,6 +347,10 @@ pub fn format_real_mod_report(report: &RealModJarReport) -> String {
         report.clinits_attempted,
         report.methods_succeeded,
         report.methods_attempted,
+    ));
+    out.push_str(&format!(
+        "runtime: mod_entries={} registered_server_configs={:?}\n",
+        report.registered_mod_entries, report.registered_server_configs,
     ));
     if !report.executed_receipts.is_empty() {
         out.push_str("executed:\n");

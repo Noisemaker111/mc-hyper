@@ -3352,6 +3352,7 @@ fn register_deferred_holder(
         .get(&register.0)
         .map(|data| (data.namespace.clone(), data.registry.clone()))
         .ok_or_else(|| "DeferredRegister.register on non-register".to_owned())?;
+    rt.record_mod_entry(registry_id.clone(), namespace.clone(), path.clone());
     let holder = rt.heap.alloc_instance(SHIM_CLASS_DEFERRED_HOLDER, 0);
     state.deferred_holders.insert(
         holder.0,
@@ -15711,10 +15712,70 @@ fn register_pack4_shims(
         st.object_props.entry(handle.0).or_default().insert("event_bus".to_owned(), JValue::Ref(bus));
         Ok(Some(JValue::Ref(bus)))
     });
-    reg(loader, state, count, "net/neoforged/fml/ModContainer", "registerConfig", "(Lnet/neoforged/fml/config/ModConfig$Type;Lnet/neoforged/fml/config/IConfigSpec;)V", |state, _, args| {
+    for field in ["COMMON", "CLIENT", "SERVER", "STARTUP"] {
+        let captured = state.clone();
+        let field_owned = field.to_owned();
+        loader.register_static_field_factory(
+            "net/neoforged/fml/config/ModConfig$Type",
+            field,
+            "Lnet/neoforged/fml/config/ModConfig$Type;",
+            Arc::new(move |rt| {
+                let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+                let mut st = lock(&captured);
+                st.enums.insert(handle.0, (field_owned.clone(), 0));
+                st.object_props.entry(handle.0).or_default().insert(
+                    "enum_name".to_owned(),
+                    JValue::Ref(rt.heap.alloc_string(field_owned.clone())),
+                );
+                JValue::Ref(handle)
+            }),
+        );
+    }
+    reg(loader, state, count, "net/neoforged/fml/ModContainer", "registerConfig", "(Lnet/neoforged/fml/config/ModConfig$Type;Lnet/neoforged/fml/config/IConfigSpec;)V", |state, rt, args| {
         let handle = recv_handle(args)?;
         let config_type = args.get(1).copied().unwrap_or(JValue::Null);
         let spec = args.get(2).copied().unwrap_or(JValue::Null);
+        let (mod_id, is_server) = {
+            let st = lock(state);
+            let mod_id = st
+                .object_props
+                .get(&handle.0)
+                .and_then(|props| props.get("mod_id"))
+                .copied()
+                .and_then(|value| heap_string(rt, value))
+                .unwrap_or_else(|| "mod".to_owned());
+            let is_server = config_type
+                .as_ref()
+                .and_then(|config_handle| st.enums.get(&config_handle.0).map(|(name, _)| name.clone()))
+                .as_deref()
+                == Some("SERVER");
+            (mod_id, is_server)
+        };
+        if is_server {
+            rt.record_server_config(format!("{mod_id}-server.toml"));
+        }
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("config_type".to_owned(), config_type);
+        props.insert("config_spec".to_owned(), spec);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/neoforged/fml/ModContainer", "registerConfig", "(Lnet/neoforged/fml/config/ModConfig$Type;Lnet/neoforged/fml/config/IConfigSpec;Ljava/lang/String;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let config_type = args.get(1).copied().unwrap_or(JValue::Null);
+        let spec = args.get(2).copied().unwrap_or(JValue::Null);
+        let file_name = str_arg(rt, args, 3)?;
+        let is_server = {
+            let st = lock(state);
+            config_type
+                .as_ref()
+                .and_then(|config_handle| st.enums.get(&config_handle.0).map(|(name, _)| name.clone()))
+                .as_deref()
+                == Some("SERVER")
+        };
+        if is_server {
+            rt.record_server_config(file_name);
+        }
         let mut st = lock(state);
         let props = st.object_props.entry(handle.0).or_default();
         props.insert("config_type".to_owned(), config_type);
@@ -15757,10 +15818,12 @@ fn register_pack4_shims(
         st.object_props.entry(0).or_default().insert("imc_supplier".to_owned(), supplier);
         Ok(Some(JValue::I32(1)))
     });
-    reg(loader, state, count, "net/neoforged/fml/ModList", "getModContainerById", "(Ljava/lang/String;)Ljava/util/Optional;", |state, rt, _| {
+    reg(loader, state, count, "net/neoforged/fml/ModList", "getModContainerById", "(Ljava/lang/String;)Ljava/util/Optional;", |state, rt, args| {
+        let requested = heap_string(rt, args.first().copied().unwrap_or(JValue::Null))
+            .unwrap_or_else(|| "mod".to_owned());
         let mut st = lock(state);
         let container = rt.heap.alloc_instance(ClassId::OBJECT, 0);
-        st.object_props.entry(container.0).or_default().insert("mod_id".to_owned(), JValue::Ref(rt.heap.alloc_string("mod".to_owned())));
+        st.object_props.entry(container.0).or_default().insert("mod_id".to_owned(), JValue::Ref(rt.heap.alloc_string(requested)));
         Ok(Some(alloc_optional(rt, &mut st, Some(JValue::Ref(container)))))
     });
     for owner in ["net/neoforged/fml/config/ModConfig", "net/neoforged/fml/event/config/ModConfigEvent"] {
@@ -20194,6 +20257,14 @@ mod tests {
             &[register, thing, supplier],
         )
         .expect("register holder");
+        assert_eq!(
+            rt.registered_mod_entries,
+            vec![(
+                "minecraft:item".to_owned(),
+                "demo".to_owned(),
+                "thing".to_owned()
+            )]
+        );
         let bound = call_shim(
             &mut loader,
             &mut rt,
@@ -23827,6 +23898,81 @@ mod tests {
                 &[default_state, property],
             ),
             "true"
+        );
+    }
+
+    #[test]
+    fn register_config_records_server_configs_only_and_dedupes() {
+        let mut loader = ModClassLoader::new();
+        let (_, state) = register_default_mod_shims_with_state(&mut loader);
+        let mut rt = McRuntime::new();
+        let server = loader
+            .resolve_static_field_shim(
+                "net/neoforged/fml/config/ModConfig$Type",
+                "SERVER",
+                "Lnet/neoforged/fml/config/ModConfig$Type;",
+                &mut rt,
+            )
+            .expect("ModConfig$Type.SERVER");
+        let common = loader
+            .resolve_static_field_shim(
+                "net/neoforged/fml/config/ModConfig$Type",
+                "COMMON",
+                "Lnet/neoforged/fml/config/ModConfig$Type;",
+                &mut rt,
+            )
+            .expect("ModConfig$Type.COMMON");
+        let container = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mod_id = JValue::Ref(rt.heap.alloc_string("alpha".to_owned()));
+        lock(&state)
+            .object_props
+            .entry(container.0)
+            .or_default()
+            .insert("mod_id".to_owned(), mod_id);
+        let spec = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_MOD_CONFIG_SPEC, 0));
+        let two_arg = "(Lnet/neoforged/fml/config/ModConfig$Type;Lnet/neoforged/fml/config/IConfigSpec;)V";
+        let three_arg = "(Lnet/neoforged/fml/config/ModConfig$Type;Lnet/neoforged/fml/config/IConfigSpec;Ljava/lang/String;)V";
+        let _ = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/fml/ModContainer",
+            "registerConfig",
+            two_arg,
+            &[JValue::Ref(container), server, spec],
+        );
+        let _ = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/fml/ModContainer",
+            "registerConfig",
+            two_arg,
+            &[JValue::Ref(container), server, spec],
+        );
+        assert_eq!(rt.registered_server_configs, vec!["alpha-server.toml".to_owned()]);
+        let custom = jstr(&mut rt, "alpha-extra.toml");
+        let _ = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/fml/ModContainer",
+            "registerConfig",
+            three_arg,
+            &[JValue::Ref(container), server, spec, custom],
+        );
+        let ignored = jstr(&mut rt, "alpha-common.toml");
+        let _ = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/fml/ModContainer",
+            "registerConfig",
+            three_arg,
+            &[JValue::Ref(container), common, spec, ignored],
+        );
+        assert_eq!(
+            rt.registered_server_configs,
+            vec![
+                "alpha-server.toml".to_owned(),
+                "alpha-extra.toml".to_owned()
+            ]
         );
     }
 }
