@@ -521,6 +521,47 @@ fn unshimmed_external_call_is_reported_missing_and_fails_closed() {
 }
 
 #[test]
+fn builtin_bootstrap_methods_are_counted_as_implemented() {
+    let mut cp = CpBuilder::new();
+    cp.methodref(
+        "java/lang/invoke/LambdaMetafactory",
+        "metafactory",
+        "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+    );
+    cp.methodref(
+        "java/lang/invoke/StringConcatFactory",
+        "makeConcatWithConstants",
+        "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+    );
+    cp.methodref(
+        "java/lang/runtime/ObjectMethods",
+        "bootstrap",
+        "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/TypeDescriptor;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;",
+    );
+    let probe_bytes = build_class(
+        &mut cp,
+        "demo/InvokeProbe",
+        Vec::new(),
+        vec![MethodSpec {
+            access: 0x0009,
+            name: "probe",
+            descriptor: "()I",
+            max_stack: 1,
+            max_locals: 0,
+            code: vec![0x04, 0xAC],
+        }],
+    );
+    let jar = build_jar(&[("demo/InvokeProbe.class", &probe_bytes)]);
+    let mut rt = McRuntime::new();
+    let report = probe_jar_bytes(&jar, &RealModProbeConfig::default(), &mut rt)
+        .expect("probe invoke jar");
+    println!("{}", format_real_mod_report(&report));
+    assert_eq!(report.external_methods_total, 3, "report: {report:?}");
+    assert_eq!(report.external_methods_covered, 3, "report: {report:?}");
+    assert!(report.top_missing.is_empty(), "top_missing: {:?}", report.top_missing);
+}
+
+#[test]
 fn real_atm10_jar_live_probe_when_present() {
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(extra) = std::env::var("MCHYPER_REAL_MOD_JARS") {
@@ -573,6 +614,39 @@ fn real_atm10_jar_live_probe_when_present() {
         );
         assert!(report.classes_loaded > 50, "report: {report:?}");
         assert!(report.external_methods_covered > 0, "report: {report:?}");
+        assert!(!report.executed_receipts.is_empty(), "report: {report:?}");
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        if file_name.starts_with("pipez-neoforge-1.21.1-1.2.31") {
+            assert!(
+                report.external_methods_covered > 250,
+                "expected shim pack #3 coverage jump for {file_name}: {report:?}"
+            );
+            assert!(
+                report.clinits_succeeded >= 35,
+                "expected clinit jump for {file_name}: {report:?}"
+            );
+            assert!(
+                report.methods_succeeded >= 20,
+                "expected static method jump for {file_name}: {report:?}"
+            );
+        }
+        if file_name.starts_with("functionalstorage-1.21.1-1.5.8") {
+            assert!(
+                report.external_methods_covered > 240,
+                "expected shim pack #3 coverage jump for {file_name}: {report:?}"
+            );
+            assert!(
+                report.clinits_succeeded >= 20,
+                "expected clinit jump for {file_name}: {report:?}"
+            );
+            assert!(
+                report.methods_succeeded >= 12,
+                "expected static method jump for {file_name}: {report:?}"
+            );
+        }
         probed += 1;
     }
     if probed == 0 {

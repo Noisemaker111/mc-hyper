@@ -21,6 +21,15 @@ use std::sync::Arc;
 pub type NativeShimFn =
     Arc<dyn Fn(&mut McRuntime, &[JValue]) -> Result<Option<JValue>, String> + Send + Sync>;
 
+/// Context-aware native bridge: like [`NativeShimFn`], but also gets
+/// the live [`ModClassLoader`] so it can re-enter captured lambdas,
+/// run class lookups, or dispatch interface calls (streams, holders).
+pub type ContextShimFn = Arc<
+    dyn Fn(&mut ModClassLoader, &mut McRuntime, &[JValue]) -> Result<Option<JValue>, String>
+        + Send
+        + Sync,
+>;
+
 /// Why loading, linking, or executing a class failed. Every variant
 /// fails closed: no partial state is committed on the failing path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,6 +298,62 @@ pub const SHIM_CLASS_RUNTIME: ClassId = ClassId(929);
 pub const SHIM_CLASS_NULL_POINTER: ClassId = ClassId(930);
 /// Heap class id for shim-allocated `java/util/HashSet` objects.
 pub const SHIM_CLASS_HASH_SET: ClassId = ClassId(931);
+/// Heap class id for shim-allocated `java/util/stream/Stream` objects.
+pub const SHIM_CLASS_STREAM: ClassId = ClassId(932);
+/// Heap class id for shim-allocated `java/util/stream/Collector` objects.
+pub const SHIM_CLASS_COLLECTOR: ClassId = ClassId(933);
+/// Heap class id for shim-allocated `net/minecraft/core/NonNullList` objects.
+pub const SHIM_CLASS_NONNULL_LIST: ClassId = ClassId(934);
+/// Heap class id for shim-allocated `DeferredRegister` objects.
+pub const SHIM_CLASS_DEFERRED_REGISTER: ClassId = ClassId(935);
+/// Heap class id for shim-allocated `DeferredHolder` objects.
+pub const SHIM_CLASS_DEFERRED_HOLDER: ClassId = ClassId(936);
+/// Heap class id for shim-allocated network byte buffers.
+pub const SHIM_CLASS_BYTE_BUF: ClassId = ClassId(937);
+/// Heap class id for shim-allocated boxed `java/lang/Character` objects.
+pub const SHIM_CLASS_CHARACTER: ClassId = ClassId(938);
+/// Heap class id for shim-allocated `ResourceKey` objects.
+pub const SHIM_CLASS_RESOURCE_KEY: ClassId = ClassId(939);
+/// Heap class id for shim-allocated `Registry` objects.
+pub const SHIM_CLASS_REGISTRY: ClassId = ClassId(940);
+/// Heap class id for shim-allocated item-handler inventory objects.
+pub const SHIM_CLASS_INVENTORY_HANDLER: ClassId = ClassId(941);
+/// Heap class id for shim-allocated `Item` objects.
+pub const SHIM_CLASS_ITEM: ClassId = ClassId(942);
+/// Heap class id for shim-allocated `Block` objects.
+pub const SHIM_CLASS_BLOCK: ClassId = ClassId(943);
+/// Heap class id for shim-allocated `BlockState` objects.
+pub const SHIM_CLASS_BLOCK_STATE: ClassId = ClassId(944);
+/// Heap class id for shim-allocated `BlockEntity` objects.
+pub const SHIM_CLASS_BLOCK_ENTITY: ClassId = ClassId(945);
+/// Heap class id for shim-allocated `ChatFormatting` values.
+pub const SHIM_CLASS_CHAT_FORMATTING: ClassId = ClassId(946);
+/// Heap class id for shim-allocated block-state property objects.
+pub const SHIM_CLASS_PROPERTY: ClassId = ClassId(947);
+/// Heap class id for shim-allocated `IntStream` objects.
+pub const SHIM_CLASS_INT_STREAM: ClassId = ClassId(948);
+/// Heap class id for shim-allocated data-component type objects.
+pub const SHIM_CLASS_DATA_COMPONENT: ClassId = ClassId(949);
+/// Heap class id for shim-allocated `VoxelShape` objects.
+pub const SHIM_CLASS_VOXEL_SHAPE: ClassId = ClassId(950);
+/// Heap class id for shim-allocated `TagKey` objects.
+pub const SHIM_CLASS_TAG_KEY: ClassId = ClassId(951);
+/// Heap class id for shim-allocated `java/lang/reflect/Constructor` objects.
+pub const SHIM_CLASS_CONSTRUCTOR: ClassId = ClassId(952);
+/// Heap class id for shim-allocated creative-tab objects/builders.
+pub const SHIM_CLASS_CREATIVE_TAB: ClassId = ClassId(953);
+/// Heap class id for shim-allocated client model-location objects.
+pub const SHIM_CLASS_MODEL_LOCATION: ClassId = ClassId(954);
+/// Heap class id for shim-allocated event-bus objects.
+pub const SHIM_CLASS_EVENT_BUS: ClassId = ClassId(955);
+/// Heap class id for shim-allocated mod-list objects.
+pub const SHIM_CLASS_MOD_LIST: ClassId = ClassId(956);
+/// Heap class id for shim-allocated `MenuType` objects.
+pub const SHIM_CLASS_MENU_TYPE: ClassId = ClassId(957);
+/// Heap class id for shim-allocated `BlockEntityType` objects.
+pub const SHIM_CLASS_BLOCK_ENTITY_TYPE: ClassId = ClassId(958);
+/// Heap class id for shim-allocated logger objects.
+pub const SHIM_CLASS_LOGGER: ClassId = ClassId(959);
 
 fn invalid(msg: impl Into<String>) -> ClassLoadError {
     ClassLoadError::InvalidBytecode(msg.into())
@@ -698,6 +763,7 @@ pub struct ModClassLoader {
     classes: BTreeMap<String, LoadedClass>,
     statics: BTreeMap<(String, String), JValue>,
     shims: BTreeMap<(String, String, String), NativeShimFn>,
+    context_shims: BTreeMap<(String, String, String), ContextShimFn>,
     class_ids: BTreeMap<String, ClassId>,
     next_class_id: u32,
     initialized: BTreeSet<String>,
@@ -750,6 +816,22 @@ impl ModClassLoader {
         shim: NativeShimFn,
     ) {
         self.shims.insert(
+            (owner.to_owned(), name.to_owned(), descriptor.to_owned()),
+            shim,
+        );
+    }
+
+    /// Registers a context-aware native bridge for `(owner, name, descriptor)`;
+    /// the closure receives the loader so it can invoke captured lambdas or
+    /// dispatch through loaded mod classes.
+    pub fn register_context_shim(
+        &mut self,
+        owner: &str,
+        name: &str,
+        descriptor: &str,
+        shim: ContextShimFn,
+    ) {
+        self.context_shims.insert(
             (owner.to_owned(), name.to_owned(), descriptor.to_owned()),
             shim,
         );
@@ -833,13 +915,17 @@ impl ModClassLoader {
     /// Every registered shim key `(owner, name, descriptor)`, sorted,
     /// so coverage tools can measure shim coverage against any jar.
     pub fn registered_shim_keys(&self) -> Vec<(String, String, String)> {
-        self.shims.keys().cloned().collect()
+        let mut keys: BTreeSet<(String, String, String)> = BTreeSet::new();
+        keys.extend(self.shims.keys().cloned());
+        keys.extend(self.context_shims.keys().cloned());
+        keys.into_iter().collect()
     }
 
     /// Whether any shim is registered for `(class_name, "<init>", _)`.
     fn has_shim_init(&self, class_name: &str) -> bool {
         self.shims
             .keys()
+            .chain(self.context_shims.keys())
             .any(|(owner, name, _)| owner == class_name && name == "<init>")
     }
 
@@ -1000,7 +1086,77 @@ impl ModClassLoader {
                 SHIM_CLASS_NULL_POINTER => {
                     &["java/lang/NullPointerException", "java/lang/RuntimeException", "java/lang/Exception"]
                 }
-                SHIM_CLASS_HASH_SET => &["java/util/HashSet", "java/util/Set"],
+                SHIM_CLASS_HASH_SET => &["java/util/HashSet", "java/util/Set", "java/util/EnumSet"],
+                SHIM_CLASS_STREAM => &["java/util/stream/Stream"],
+                SHIM_CLASS_COLLECTOR => &["java/util/stream/Collector"],
+                SHIM_CLASS_NONNULL_LIST => &[
+                    "net/minecraft/core/NonNullList",
+                    "java/util/List",
+                    "java/util/Collection",
+                ],
+                SHIM_CLASS_DEFERRED_REGISTER => &[
+                    "net/neoforged/neoforge/registries/DeferredRegister",
+                ],
+                SHIM_CLASS_DEFERRED_HOLDER => &[
+                    "net/neoforged/neoforge/registries/DeferredHolder",
+                    "java/util/function/Supplier",
+                ],
+                SHIM_CLASS_BYTE_BUF => &[
+                    "net/minecraft/network/FriendlyByteBuf",
+                    "net/minecraft/network/RegistryFriendlyByteBuf",
+                ],
+                SHIM_CLASS_CHARACTER => &["java/lang/Character"],
+                SHIM_CLASS_RESOURCE_KEY => &["net/minecraft/resources/ResourceKey"],
+                SHIM_CLASS_REGISTRY => &[
+                    "net/minecraft/core/Registry",
+                    "net/minecraft/core/DefaultedRegistry",
+                ],
+                SHIM_CLASS_INVENTORY_HANDLER => &[
+                    "net/neoforged/neoforge/items/IItemHandler",
+                    "net/neoforged/neoforge/items/IItemHandlerModifiable",
+                    "net/neoforged/neoforge/items/ItemStackHandler",
+                ],
+                SHIM_CLASS_ITEM => &[
+                    "net/minecraft/world/item/Item",
+                    "net/minecraft/world/level/ItemLike",
+                ],
+                SHIM_CLASS_BLOCK => &[
+                    "net/minecraft/world/level/block/Block",
+                    "net/minecraft/world/level/ItemLike",
+                ],
+                SHIM_CLASS_BLOCK_STATE => &["net/minecraft/world/level/block/state/BlockState"],
+                SHIM_CLASS_BLOCK_ENTITY => {
+                    &["net/minecraft/world/level/block/entity/BlockEntity"]
+                }
+                SHIM_CLASS_CHAT_FORMATTING => &["net/minecraft/ChatFormatting"],
+                SHIM_CLASS_PROPERTY => &[
+                    "net/minecraft/world/level/block/state/properties/Property",
+                    "net/minecraft/world/level/block/state/properties/BooleanProperty",
+                    "net/minecraft/world/level/block/state/properties/DirectionProperty",
+                ],
+                SHIM_CLASS_INT_STREAM => &["java/util/stream/IntStream"],
+                SHIM_CLASS_DATA_COMPONENT => &[
+                    "net/minecraft/core/component/DataComponentType",
+                ],
+                SHIM_CLASS_VOXEL_SHAPE => &[
+                    "net/minecraft/world/phys/shapes/VoxelShape",
+                ],
+                SHIM_CLASS_TAG_KEY => &["net/minecraft/tags/TagKey"],
+                SHIM_CLASS_CONSTRUCTOR => &["java/lang/reflect/Constructor"],
+                SHIM_CLASS_CREATIVE_TAB => &[
+                    "net/minecraft/world/item/CreativeModeTab",
+                    "net/minecraft/world/item/CreativeModeTab$Builder",
+                ],
+                SHIM_CLASS_MODEL_LOCATION => &[
+                    "net/minecraft/client/resources/model/ModelResourceLocation",
+                ],
+                SHIM_CLASS_EVENT_BUS => &["net/neoforged/bus/api/IEventBus"],
+                SHIM_CLASS_MOD_LIST => &["net/neoforged/fml/ModList"],
+                SHIM_CLASS_MENU_TYPE => &["net/minecraft/world/inventory/MenuType"],
+                SHIM_CLASS_BLOCK_ENTITY_TYPE => &[
+                    "net/minecraft/world/level/block/entity/BlockEntityType",
+                ],
+                SHIM_CLASS_LOGGER => &["org/apache/logging/log4j/Logger"],
                 _ => &[],
             };
             candidates.extend(names.iter().map(|name| (*name).to_owned()));
@@ -1411,17 +1567,20 @@ impl ModClassLoader {
     }
 
     fn call_shim(
-        &self,
+        &mut self,
         owner: &str,
         name: &str,
         descriptor: &str,
         args: &[JValue],
         rt: &mut McRuntime,
     ) -> Option<Result<Option<JValue>, ClassLoadError>> {
-        let shim = self
-            .shims
-            .get(&(owner.to_owned(), name.to_owned(), descriptor.to_owned()))?
-            .clone();
+        let key = (owner.to_owned(), name.to_owned(), descriptor.to_owned());
+        if let Some(shim) = self.context_shims.get(&key).cloned() {
+            return Some(
+                shim(self, rt, args).map_err(ClassLoadError::NativeBridgeError),
+            );
+        }
+        let shim = self.shims.get(&key)?.clone();
         Some(shim(rt, args).map_err(ClassLoadError::NativeBridgeError))
     }
 
@@ -1473,6 +1632,40 @@ impl ModClassLoader {
     ) -> Result<Option<JValue>, ClassLoadError> {
         let mut combined = lambda.captured.clone();
         combined.extend(call_args);
+        // Constructor method references allocate a fresh instance and
+        // run its constructor with the captured + call arguments.
+        if lambda.name == "<init>" {
+            if self.classes.contains_key(&lambda.owner) {
+                self.ensure_initialized(&lambda.owner, rt)?;
+                let handle = self.allocate_loaded(&lambda.owner, rt)?;
+                let Some((defining, method)) =
+                    self.find_method(&lambda.owner, "<init>", &lambda.descriptor)
+                else {
+                    return Err(ClassLoadError::MethodNotFound(format!(
+                        "{}.<init>{}",
+                        lambda.owner, lambda.descriptor
+                    )));
+                };
+                let mut locals = Vec::with_capacity(combined.len() + 1);
+                locals.push(JValue::Ref(handle));
+                locals.extend(combined);
+                self.execute_method(&defining, &method, &locals, rt)?;
+                return Ok(Some(JValue::Ref(handle)));
+            }
+            if self.has_shim_init(&lambda.owner) {
+                let class_id = self.ensure_class_id(&lambda.owner);
+                let handle = rt.heap.alloc_instance(class_id, 8);
+                let mut shim_args = Vec::with_capacity(combined.len() + 1);
+                shim_args.push(JValue::Ref(handle));
+                shim_args.extend(combined.iter().copied());
+                if let Some(result) =
+                    self.call_shim(&lambda.owner, "<init>", &lambda.descriptor, &shim_args, rt)
+                {
+                    result?;
+                    return Ok(Some(JValue::Ref(handle)));
+                }
+            }
+        }
         // Loaded bytecode target: static or instance heuristics.
         if self.classes.contains_key(&lambda.owner)
             && let Some((defining, method)) =
@@ -1561,6 +1754,15 @@ impl ModClassLoader {
             && let Some(lambda) = self.lambdas.get(&handle).cloned()
         {
             return self.invoke_captured_lambda(lambda, args, rt);
+        }
+        if owner.starts_with('[')
+            && matches!(kind, InvokeKind::Virtual | InvokeKind::Interface)
+            && name == "clone"
+            && descriptor == "()Ljava/lang/Object;"
+            && let Some(JValue::Ref(handle)) = receiver
+        {
+            let cloned = self.clone_array_value(rt, handle)?;
+            return Ok(Some(JValue::Ref(cloned)));
         }
         let owner_loaded = self.classes.contains_key(owner);
         if !owner_loaded {
@@ -1683,10 +1885,11 @@ impl ModClassLoader {
                 let mut shim_args = Vec::with_capacity(args.len() + 1);
                 shim_args.push(JValue::Ref(handle));
                 shim_args.extend(args);
-                match self
-                    .call_shim(owner, name, descriptor, &shim_args, rt)
-                    .or_else(|| self.call_shim(concrete, name, descriptor, &shim_args, rt))
-                {
+                let shim_result = match self.call_shim(owner, name, descriptor, &shim_args, rt) {
+                    Some(result) => Some(result),
+                    None => self.call_shim(concrete, name, descriptor, &shim_args, rt),
+                };
+                match shim_result {
                     Some(result) => result,
                     None => {
                         if matches!(err, ClassLoadError::ClassNotFound(_)) {
@@ -1763,6 +1966,41 @@ impl ModClassLoader {
             return format!("{name}: {text}");
         }
         name
+    }
+
+    fn clone_array_value(
+        &mut self,
+        rt: &mut McRuntime,
+        handle: ObjHandle,
+    ) -> Result<ObjHandle, ClassLoadError> {
+        if let Some(elements) = self.arrays.get(&handle).cloned() {
+            let new_handle = self.alloc_array(rt, elements.len(), JValue::Null);
+            for (index, value) in elements.into_iter().enumerate() {
+                self.array_set(rt, new_handle, index, value)?;
+            }
+            return Ok(new_handle);
+        }
+        if rt.heap.class_id_of(handle) == Some(SHIM_CLASS_OBJECT_ARRAY)
+            && let Ok(crate::heap::HeapObject::Instance { fields, .. }) =
+                rt.heap.object(handle)
+        {
+            let fields = fields.clone();
+            let new_handle = rt.heap.alloc_instance(SHIM_CLASS_OBJECT_ARRAY, fields.len());
+            for (index, value) in fields.into_iter().enumerate() {
+                let _ = rt.heap.set_field(new_handle, index, value);
+            }
+            return Ok(new_handle);
+        }
+        if let Ok(len) = rt.heap.int_array_len(handle) {
+            let new_handle = rt.heap.alloc_int_array(len);
+            for index in 0..len {
+                if let Ok(value) = rt.heap.int_array_get(handle, index) {
+                    let _ = rt.heap.int_array_set(new_handle, index, value);
+                }
+            }
+            return Ok(new_handle);
+        }
+        Err(invalid(format!("clone on non-array handle {}", handle.0)))
     }
 
     fn alloc_multianewarray(
@@ -2274,6 +2512,33 @@ impl ModClassLoader {
                                 && name == "makeConcatWithConstants"
                         })
                         .unwrap_or(false);
+                    let object_methods = bootstrap.and_then(|entry| {
+                        let (b_owner, b_name, _) = match cp
+                            .get(usize::from(entry.method_handle_index))
+                        {
+                            Some(CpEntry::MethodHandle { index, .. }) => {
+                                cp_member_ref(&cp, *index).ok()?
+                            }
+                            _ => return None,
+                        };
+                        if b_owner != "java/lang/runtime/ObjectMethods" || b_name != "bootstrap" {
+                            return None;
+                        }
+                        let mut record_class = String::new();
+                        let mut field_names = String::new();
+                        for arg in &entry.arguments {
+                            match cp.get(usize::from(*arg)) {
+                                Some(CpEntry::Class { name_index }) => {
+                                    record_class = cp_utf8(&cp, *name_index).ok()?;
+                                }
+                                Some(CpEntry::String { string_index }) => {
+                                    field_names = cp_utf8(&cp, *string_index).ok()?;
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some((record_class, field_names))
+                    });
                     let lambda_target = bootstrap.and_then(|entry| {
                         let arg1 = entry.arguments.get(1).copied()?;
                         let (kind, mh_index) = match cp.get(usize::from(arg1)) {
@@ -2336,6 +2601,77 @@ impl ModClassLoader {
                         }
                         let handle = rt.heap.alloc_string(out);
                         stack.push(JValue::Ref(handle));
+                    } else if let Some((record_class, field_names)) = object_methods {
+                        let fields: Vec<String> = field_names
+                            .split(';')
+                            .filter(|name| !name.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect();
+                        let receiver = idy_args.first().copied().unwrap_or(JValue::Null);
+                        match idy_name.as_str() {
+                            "toString" => {
+                                let simple = record_class
+                                    .rsplit(['/', '$'])
+                                    .next()
+                                    .unwrap_or(&record_class);
+                                let mut parts: Vec<String> = Vec::with_capacity(fields.len());
+                                for field in &fields {
+                                    let value =
+                                        self.record_field_value(receiver, field, rt);
+                                    let text = self.record_value_string(value, rt);
+                                    parts.push(format!("{field}={text}"));
+                                }
+                                let out =
+                                    format!("{simple}[{}]", parts.join(", "));
+                                let handle = rt.heap.alloc_string(out);
+                                stack.push(JValue::Ref(handle));
+                            }
+                            "hashCode" => {
+                                let mut hash: i32 = 0;
+                                for field in &fields {
+                                    let value =
+                                        self.record_field_value(receiver, field, rt);
+                                    let field_hash = Self::record_value_hash(value, rt);
+                                    hash = hash.wrapping_mul(31).wrapping_add(field_hash);
+                                }
+                                stack.push(JValue::I32(hash));
+                            }
+                            "equals" => {
+                                let other = idy_args.get(1).copied().unwrap_or(JValue::Null);
+                                let equal = match (receiver, other) {
+                                    (JValue::Ref(a), JValue::Ref(b)) if a == b => true,
+                                    (JValue::Ref(_), JValue::Ref(_)) => {
+                                        let same_class = match (
+                                            self.concrete_class_of_maybe(receiver, rt),
+                                            self.concrete_class_of_maybe(other, rt),
+                                        ) {
+                                            (Some(ca), Some(cb)) => ca == cb,
+                                            _ => false,
+                                        };
+                                        if !same_class {
+                                            false
+                                        } else {
+                                            fields.iter().all(|field| {
+                                                let lhs = self.record_field_value(
+                                                    receiver, field, rt,
+                                                );
+                                                let rhs = self.record_field_value(
+                                                    other, field, rt,
+                                                );
+                                                self.record_values_equal(lhs, rhs, rt)
+                                            })
+                                        }
+                                    }
+                                    _ => false,
+                                };
+                                stack.push(JValue::I32(i32::from(equal)));
+                            }
+                            other => {
+                                return Err(invalid(format!(
+                                    "ObjectMethods unsupported operation {other}"
+                                )));
+                            }
+                        }
                     } else if let Some(result) = self.call_shim(
                         "<invokedynamic>",
                         &idy_name,
@@ -2548,6 +2884,112 @@ impl ModClassLoader {
                 Ok(JValue::Ref(handle))
             }
             slot => Err(invalid(format!("ldc index {index} unsupported: {slot:?}"))),
+        }
+    }
+
+    fn concrete_class_of_maybe(
+        &self,
+        value: JValue,
+        rt: &McRuntime,
+    ) -> Option<String> {
+        let JValue::Ref(handle) = value else {
+            return None;
+        };
+        let class_id = rt.heap.class_id_of(handle)?;
+        self.class_ids
+            .iter()
+            .find(|(_name, id)| **id == class_id)
+            .map(|(name, _id)| name.clone())
+    }
+
+    fn record_field_value(
+        &self,
+        receiver: JValue,
+        field_name: &str,
+        rt: &McRuntime,
+    ) -> JValue {
+        let JValue::Ref(handle) = receiver else {
+            return JValue::Null;
+        };
+        if let Some(concrete) = self.concrete_class_of_maybe(receiver, rt) {
+            let slot = self.classes.get(&concrete).and_then(|class| {
+                class.instance_field_slots.get(field_name).copied().or_else(|| {
+                    self.layout_entries(&concrete)
+                        .into_iter()
+                        .rev()
+                        .find(|entry| entry.name == field_name)
+                        .map(|entry| entry.slot)
+                })
+            });
+            if let Some(slot) = slot
+                && let Ok(value) = rt.heap.get_field(handle, slot)
+            {
+                return value;
+            }
+        }
+        JValue::Null
+    }
+
+    fn record_value_string(&mut self, value: JValue, rt: &mut McRuntime) -> String {
+        match value {
+            JValue::Null => "null".to_owned(),
+            JValue::I32(v) => v.to_string(),
+            JValue::I64(v) => v.to_string(),
+            JValue::F64(v) => format_float(v),
+            JValue::Ref(handle) => {
+                if let Ok(text) = rt.heap.java_string(handle) {
+                    return text.to_owned();
+                }
+                if let Ok(Some(JValue::Ref(result))) =
+                    self.invoke_virtual(handle, "toString", "()Ljava/lang/String;", &[], rt)
+                    && let Ok(text) = rt.heap.java_string(result)
+                {
+                    return text.to_owned();
+                }
+                format!("object#{}", handle.0)
+            }
+        }
+    }
+
+    fn record_value_hash(value: JValue, rt: &McRuntime) -> i32 {
+        match value {
+            JValue::Null => 0,
+            JValue::I32(v) => v,
+            JValue::I64(v) => (v ^ (v >> 32)) as i32,
+            JValue::F64(v) => {
+                let bits = v.to_bits();
+                (bits ^ (bits >> 32)) as i32
+            }
+            JValue::Ref(handle) => match rt.heap.java_string(handle) {
+                Ok(text) => {
+                    let mut hash: i32 = 0;
+                    for unit in text.encode_utf16() {
+                        hash = hash.wrapping_mul(31).wrapping_add(i32::from(unit));
+                    }
+                    hash
+                }
+                Err(_) => handle.0,
+            },
+        }
+    }
+
+    fn record_values_equal(
+        &self,
+        lhs: JValue,
+        rhs: JValue,
+        rt: &McRuntime,
+    ) -> bool {
+        match (lhs, rhs) {
+            (JValue::Ref(a), JValue::Ref(b)) => {
+                if a == b {
+                    return true;
+                }
+                match (rt.heap.java_string(a), rt.heap.java_string(b)) {
+                    (Ok(sa), Ok(sb)) => sa == sb,
+                    _ => false,
+                }
+            }
+            _ => values_equal(lhs, rhs),
         }
     }
 

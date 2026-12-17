@@ -140,11 +140,24 @@ pub fn probe_jar_bytes(
 
     let mut loader = ModClassLoader::new();
     let registered_shims = register_default_mod_shims(&mut loader);
-    let implemented: HashSet<(String, String)> = loader
+    let mut implemented: HashSet<(String, String)> = loader
         .registered_shim_keys()
         .into_iter()
         .map(|(owner, name, _descriptor)| (owner, name))
         .collect();
+    // Bootstrap methods executed natively inside the class loader's
+    // `invokedynamic` path are real implemented symbols too.
+    for (owner, name) in [
+        ("java/lang/invoke/LambdaMetafactory", "metafactory"),
+        ("java/lang/invoke/LambdaMetafactory", "altMetafactory"),
+        (
+            "java/lang/invoke/StringConcatFactory",
+            "makeConcatWithConstants",
+        ),
+        ("java/lang/runtime/ObjectMethods", "bootstrap"),
+    ] {
+        implemented.insert((owner.to_owned(), name.to_owned()));
+    }
     let coverage = compute_shim_coverage(&census, &implemented);
 
     let (classes_loaded, classes_skipped) = loader.load_classes_batch(&class_bytes);
