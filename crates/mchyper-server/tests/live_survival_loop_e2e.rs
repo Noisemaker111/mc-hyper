@@ -19,7 +19,7 @@ use mchyper_proto::codec::{
     encode_frame, read_compressed_frame_from, read_frame_from,
 };
 use mchyper_proto::gameplay_1_21_1::{
-    RemoveEntitiesS2C, SetHealthS2C, SetPlayerPositionC2S, SpawnEntityS2C,
+    RemoveEntitiesS2C, SetHealthS2C, SetHeldItemC2S, SetPlayerPositionC2S, SpawnEntityS2C,
 };
 use mchyper_proto::interaction_1_21_1::{InteractAction, InteractEntityC2S};
 use mchyper_proto::modded_sync::ContainerSetSlotS2C;
@@ -30,7 +30,7 @@ use mchyper_proto::packets::{
 use mchyper_proto::vanilla_1_21_1::{
     AcknowledgeBlockChangeS2C, ChatCommandC2S, ChunkBatchReceivedC2S, ConfirmTeleportationC2S,
     PROTOCOL_1_21_1, PlayKeepAliveC2S, PlayKeepAliveS2C, PlayerActionC2S, SelectKnownPacksC2S,
-    SelectKnownPacksS2C, SystemChatMessageS2C, VanillaPlayLoginS2C,
+    SelectKnownPacksS2C, SystemChatMessageS2C, UseItemOnC2S, VanillaPlayLoginS2C,
 };
 use mchyper_server::vanilla_session::{VanillaSessionConfig, VanillaSessionServer};
 
@@ -98,6 +98,55 @@ impl SurvivalClient {
             }
         }
         panic!("timed out waiting for {label}");
+    }
+
+    fn send_chat_command(&mut self, command: &str) {
+        self.send(&ChatCommandC2S {
+            command: command.to_owned(),
+        });
+    }
+
+    /// Reads until the next `SystemChatMessageS2C`, collecting any
+    /// `SetHealthS2C` / `ContainerSetSlotS2C` packets that arrived first.
+    fn read_chat_with_effects(
+        &mut self,
+        label: &str,
+    ) -> (String, Vec<SetHealthS2C>, Vec<ContainerSetSlotS2C>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut healths = Vec::new();
+        let mut slots = Vec::new();
+        while Instant::now() < deadline {
+            let frame = self.read_raw();
+            if frame.packet_id == PlayKeepAliveS2C::ID
+                && let Ok(ka) = PlayKeepAliveS2C::decode(&frame.payload)
+            {
+                self.send(&PlayKeepAliveC2S {
+                    keep_alive_id: ka.keep_alive_id,
+                });
+                continue;
+            }
+            if frame.packet_id == SetHealthS2C::ID {
+                healths.push(SetHealthS2C::decode(&frame.payload).expect("decode SetHealthS2C"));
+                continue;
+            }
+            if frame.packet_id == ContainerSetSlotS2C::ID {
+                slots.push(
+                    ContainerSetSlotS2C::decode(&frame.payload)
+                        .expect("decode ContainerSetSlotS2C"),
+                );
+                continue;
+            }
+            if frame.packet_id == SystemChatMessageS2C::ID {
+                let msg =
+                    SystemChatMessageS2C::decode(&frame.payload).expect("decode SystemChatMessage");
+                return (
+                    String::from_utf8_lossy(&msg.content_nbt).into_owned(),
+                    healths,
+                    slots,
+                );
+            }
+        }
+        panic!("timed out waiting for chat reply: {label}");
     }
 
     fn join_play(&mut self, username: &str) -> (i32, SynchronizePlayerPosition) {
@@ -314,5 +363,366 @@ fn live_survival_block_drop_pickup_hotbar_commands_and_pvp_damage() {
 
     alice.disconnect();
     bob.disconnect();
+    server.shutdown();
+}
+
+#[test]
+fn live_held_block_placement_broadcasts_block_and_syncs_hotbar() {
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        bind_addr: "127.0.0.1:0".to_owned(),
+        desktop_join: false,
+        multiplayer_visibility: true,
+        live_tick_interval_ms: Some(15),
+        survival_broadcasts: true,
+        ..VanillaSessionConfig::default()
+    })
+    .expect("start survival session server");
+    let addr = server.addr();
+
+    let mut alice = SurvivalClient::connect(addr);
+    let (alice_id, _) = alice.join_play("Placer");
+    let mut bob = SurvivalClient::connect(addr);
+    let (bob_id, _) = bob.join_play("Watcher");
+    assert_ne!(alice_id, bob_id);
+
+    // /give puts oak planks into the empty hotbar slot 0 and syncs it.
+    alice.send_chat_command("give minecraft:oak_planks 2");
+    let (give_text, _, give_slots) = alice.read_chat_with_effects("/give reply");
+    assert!(
+        give_text.contains("/give: gave 2xminecraft:oak_planks"),
+        "expected /give success reply, got: {give_text}"
+    );
+    assert!(
+        give_slots.iter().any(|slot| {
+            slot.window_id == 0 && slot.slot == 36 && slot.item_count == 2 && slot.item_id.is_some()
+        }),
+        "expected hotbar ContainerSetSlotS2C(slot=36,count=2), got: {give_slots:?}"
+    );
+
+    alice.send(&SetHeldItemC2S { slot: 0 });
+    let place_pos = WireBlockPos::new(4, 64, 4);
+    alice.send(&UseItemOnC2S {
+        hand: 0,
+        location: place_pos,
+        face: 1,
+        cursor_x: 0.5,
+        cursor_y: 1.0,
+        cursor_z: 0.5,
+        inside_block: false,
+        sequence: 41,
+    });
+
+    // oak_planks default block state id = 15, wire item id = 36 in 1.21.1.
+    const OAK_PLANKS_STATE: i32 = 15;
+    const OAK_PLANKS_ITEM: i32 = 36;
+    let mut saw_ack = false;
+    let mut saw_block_update = false;
+    let mut saw_hotbar_decrement = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline
+        && !(saw_ack && saw_block_update && saw_hotbar_decrement)
+    {
+        let frame = alice.read_raw();
+        match frame.packet_id {
+            x if x == PlayKeepAliveS2C::ID => {
+                if let Ok(ka) = PlayKeepAliveS2C::decode(&frame.payload) {
+                    alice.send(&PlayKeepAliveC2S {
+                        keep_alive_id: ka.keep_alive_id,
+                    });
+                }
+            }
+            x if x == AcknowledgeBlockChangeS2C::ID => {
+                let ack = AcknowledgeBlockChangeS2C::decode(&frame.payload).expect("decode Ack");
+                if ack.sequence == 41 {
+                    saw_ack = true;
+                }
+            }
+            x if x == BlockUpdate::ID => {
+                let update = BlockUpdate::decode(&frame.payload).expect("decode BlockUpdate");
+                if update.pos == place_pos && update.block_state_id == OAK_PLANKS_STATE {
+                    saw_block_update = true;
+                }
+            }
+            x if x == ContainerSetSlotS2C::ID => {
+                let slot = ContainerSetSlotS2C::decode(&frame.payload).expect("decode slot");
+                if slot.window_id == 0
+                    && slot.slot == 36
+                    && slot.item_count == 1
+                    && slot.item_id == Some(OAK_PLANKS_ITEM)
+                {
+                    saw_hotbar_decrement = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_ack, "expected AcknowledgeBlockChangeS2C(seq=41)");
+    assert!(
+        saw_block_update,
+        "expected BlockUpdate at {place_pos:?} with oak_planks state {OAK_PLANKS_STATE}"
+    );
+    assert!(
+        saw_hotbar_decrement,
+        "expected ContainerSetSlotS2C decrementing hotbar slot 36 to 1x oak_planks"
+    );
+
+    let mut bob_saw_block = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline && !bob_saw_block {
+        let frame = bob.read_raw();
+        match frame.packet_id {
+            x if x == PlayKeepAliveS2C::ID => {
+                if let Ok(ka) = PlayKeepAliveS2C::decode(&frame.payload) {
+                    bob.send(&PlayKeepAliveC2S {
+                        keep_alive_id: ka.keep_alive_id,
+                    });
+                }
+            }
+            x if x == BlockUpdate::ID => {
+                let update = BlockUpdate::decode(&frame.payload).expect("decode BlockUpdate");
+                if update.pos == place_pos && update.block_state_id == OAK_PLANKS_STATE {
+                    bob_saw_block = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        bob_saw_block,
+        "expected peer Bob to receive BlockUpdate for placed oak_planks"
+    );
+
+    alice.disconnect();
+    bob.disconnect();
+    server.shutdown();
+}
+
+#[test]
+fn live_eat_food_tracks_hunger_and_refuses_at_full_or_non_food() {
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        bind_addr: "127.0.0.1:0".to_owned(),
+        desktop_join: false,
+        multiplayer_visibility: true,
+        live_tick_interval_ms: Some(15),
+        survival_broadcasts: true,
+        ..VanillaSessionConfig::default()
+    })
+    .expect("start survival session server");
+    let addr = server.addr();
+
+    let mut alice = SurvivalClient::connect(addr);
+    let (alice_id, _) = alice.join_play("Eater");
+    let mut bob = SurvivalClient::connect(addr);
+    let (_bob_id, _) = bob.join_play("Puncher");
+
+    alice.send_chat_command("give minecraft:bread 2");
+    let (give_text, _, _) = alice.read_chat_with_effects("/give bread reply");
+    assert!(
+        give_text.contains("/give: gave 2xminecraft:bread"),
+        "expected bread in Alice's inventory, got: {give_text}"
+    );
+
+    // Refuses when already full and leaves inventory untouched.
+    alice.send_chat_command("eat");
+    let (full_text, full_healths, full_slots) = alice.read_chat_with_effects("/eat full reply");
+    assert!(
+        full_text.contains("/eat: food is already full"),
+        "expected full-food refusal, got: {full_text}"
+    );
+    assert!(
+        full_healths.is_empty() && full_slots.is_empty(),
+        "expected no health/slot sync packets on /eat error"
+    );
+
+    // Refuses non-food held item without mutating inventory.
+    bob.send_chat_command("give minecraft:oak_planks 1");
+    let (bob_give, _, _) = bob.read_chat_with_effects("/give planks reply");
+    assert!(
+        bob_give.contains("/give: gave 1xminecraft:oak_planks"),
+        "expected oak_planks in Bob's inventory, got: {bob_give}"
+    );
+    bob.send_chat_command("eat");
+    let (non_food_text, non_food_healths, non_food_slots) =
+        bob.read_chat_with_effects("/eat non-food reply");
+    assert!(
+        non_food_text.contains("is not edible"),
+        "expected non-food refusal, got: {non_food_text}"
+    );
+    assert!(
+        non_food_healths.is_empty() && non_food_slots.is_empty(),
+        "expected no health/slot sync packets on non-food /eat error"
+    );
+    bob.send_chat_command("inv");
+    let inv_msg: SystemChatMessageS2C = bob.read_until("/inv after non-food /eat");
+    let inv_text = String::from_utf8_lossy(&inv_msg.content_nbt);
+    assert!(
+        inv_text.contains("items=1"),
+        "expected Bob inventory unchanged at items=1, got: {inv_text}"
+    );
+
+    // Bob hits Alice; live hunger/regen ticks drain saturation and drop food < 20.
+    bob.send(&InteractEntityC2S {
+        entity_id: alice_id,
+        action: InteractAction::Attack,
+        sneaking: false,
+    });
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut saw_low_food = false;
+    while Instant::now() < deadline {
+        let frame = alice.read_raw();
+        match frame.packet_id {
+            x if x == PlayKeepAliveS2C::ID => {
+                if let Ok(ka) = PlayKeepAliveS2C::decode(&frame.payload) {
+                    alice.send(&PlayKeepAliveC2S {
+                        keep_alive_id: ka.keep_alive_id,
+                    });
+                }
+            }
+            x if x == SetHealthS2C::ID => {
+                let health =
+                    SetHealthS2C::decode(&frame.payload).expect("decode ticker SetHealthS2C");
+                if health.food < 20 {
+                    saw_low_food = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_low_food,
+        "expected live hunger/regen ticker to lower Alice's food below 20"
+    );
+
+    // /eat consumes held bread, restores food, and sends health + hotbar sync.
+    alice.send_chat_command("eat");
+    let (eat_text, eat_healths, eat_slots) = alice.read_chat_with_effects("/eat success reply");
+    assert!(
+        eat_text.contains("/eat: ate minecraft:bread food=20/20")
+            && eat_text.contains("sat=")
+            && eat_text.contains("hp="),
+        "expected /eat success reply, got: {eat_text}"
+    );
+    assert!(
+        eat_healths.iter().any(|health| health.food == 20),
+        "expected SetHealthS2C with food=20 after eating, got: {eat_healths:?}"
+    );
+    assert!(
+        eat_slots.iter().any(|slot| {
+            slot.window_id == 0
+                && slot.slot == 36
+                && slot.item_count == 1
+                && slot.item_id.is_some()
+        }),
+        "expected hotbar ContainerSetSlotS2C(slot=36,count=1) after eating, got: {eat_slots:?}"
+    );
+
+    alice.send_chat_command("inv");
+    let inv_msg: SystemChatMessageS2C = alice.read_until("/inv after eating");
+    let inv_text = String::from_utf8_lossy(&inv_msg.content_nbt);
+    assert!(
+        inv_text.contains("minecraft:breadx1") && inv_text.contains("food=20"),
+        "expected one bread left and food=20, got: {inv_text}"
+    );
+
+    alice.disconnect();
+    bob.disconnect();
+    server.shutdown();
+}
+
+fn status_field(text: &str, key: &str) -> u32 {
+    text.split_whitespace()
+        .find_map(|token| token.strip_prefix(key))
+        .and_then(|value| value.split('/').next())
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+#[test]
+fn live_furnace_load_ticks_smelt_and_take_delivers_stone() {
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        bind_addr: "127.0.0.1:0".to_owned(),
+        desktop_join: false,
+        multiplayer_visibility: true,
+        live_tick_interval_ms: Some(5),
+        survival_broadcasts: true,
+        ..VanillaSessionConfig::default()
+    })
+    .expect("start survival session server");
+    let addr = server.addr();
+
+    let mut alice = SurvivalClient::connect(addr);
+    let (_alice_id, _) = alice.join_play("Smelter");
+
+    alice.send_chat_command("furnace load minecraft:cobblestone minecraft:coal");
+    let (load_text, _, _) = alice.read_chat_with_effects("/furnace load reply");
+    assert!(
+        load_text.contains("/furnace load:")
+            && load_text.contains("input=minecraft:cobblestone")
+            && load_text.contains("fuel=minecraft:coal"),
+        "expected furnace loaded reply, got: {load_text}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_progress = false;
+    let mut saw_output = false;
+    let mut last_status = String::new();
+    while Instant::now() < deadline && !saw_output {
+        alice.send_chat_command("furnace status");
+        let (status_text, _, _) = alice.read_chat_with_effects("/furnace status reply");
+        last_status = status_text.clone();
+        let burn = status_field(&status_text, "burn=");
+        let cook = status_field(&status_text, "cook=");
+        let output_count = status_field(&status_text, "output_count=");
+        if burn > 0 || cook > 0 {
+            saw_progress = true;
+        }
+        if output_count == 1 && status_text.contains("output=minecraft:stone") {
+            saw_output = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        saw_progress,
+        "expected live furnace burn/cook progress, last status: {last_status}"
+    );
+    assert!(
+        saw_output,
+        "expected furnace to smelt minecraft:stone output, last status: {last_status}"
+    );
+
+    alice.send_chat_command("furnace take");
+    let (take_text, _, take_slots) = alice.read_chat_with_effects("/furnace take reply");
+    assert!(
+        take_text.contains("/furnace take: took 1xminecraft:stone"),
+        "expected furnace take reply with stone, got: {take_text}"
+    );
+    assert!(
+        take_slots.iter().any(|slot| {
+            slot.window_id == 0
+                && (36..=44).contains(&slot.slot)
+                && slot.item_count == 1
+                && slot.item_id.is_some()
+        }),
+        "expected hotbar ContainerSetSlotS2C for taken stone, got: {take_slots:?}"
+    );
+
+    alice.send_chat_command("inv");
+    let inv_msg: SystemChatMessageS2C = alice.read_until("/inv after furnace take");
+    let inv_text = String::from_utf8_lossy(&inv_msg.content_nbt);
+    assert!(
+        inv_text.contains("minecraft:stonex1"),
+        "expected minecraft:stonex1 in Alice's inventory, got: {inv_text}"
+    );
+
+    alice.send_chat_command("furnace status");
+    let (after_text, _, _) = alice.read_chat_with_effects("/furnace status after take");
+    assert!(
+        after_text.contains("output_count=0"),
+        "expected furnace output emptied after take, got: {after_text}"
+    );
+
+    alice.disconnect();
     server.shutdown();
 }
