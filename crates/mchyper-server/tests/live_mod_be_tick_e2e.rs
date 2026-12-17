@@ -434,6 +434,78 @@ fn ghost_caller_class_bytes() -> Vec<u8> {
     )
 }
 
+/// `sib/Helper` pure-Java sibling class: `public static int one() { return 1; }`
+fn sibling_helper_class_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    build_class(
+        &mut cp,
+        "sib/Helper",
+        "java/lang/Object",
+        Vec::new(),
+        vec![MethodSpec {
+            access: 0x0009,
+            name: "one",
+            descriptor: "()I",
+            max_stack: 1,
+            max_locals: 0,
+            code: vec![0x04, 0xAC], // iconst_1; ireturn
+        }],
+    )
+}
+
+/// `mod/SiblingTicker` instance block entity whose `tick()` calls the
+/// unshimmed sibling `sib/Helper.one()I` and accumulates it into `count`.
+fn sibling_ticker_class_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let count_field = cp.fieldref("mod/SiblingTicker", "count", "I");
+    let object_init = cp.methodref("java/lang/Object", "<init>", "()V");
+    let helper_one = cp.methodref("sib/Helper", "one", "()I");
+    let init_code = cat(&[
+        vec![0x2A], // aload_0
+        vec![0xB7],
+        u2(object_init), // invokespecial Object.<init>
+        vec![0xB1],      // return
+    ]);
+    let tick_code = cat(&[
+        vec![0x2A, 0x59, 0xB4],
+        u2(count_field), // aload_0; dup; getfield count
+        vec![0xB8],
+        u2(helper_one),  // invokestatic sib/Helper.one()I
+        vec![0x60],      // iadd
+        vec![0xB5],
+        u2(count_field), // putfield count
+        vec![0xB1],      // return
+    ]);
+    build_class(
+        &mut cp,
+        "mod/SiblingTicker",
+        "java/lang/Object",
+        vec![FieldSpec {
+            access: 0x0002,
+            name: "count",
+            descriptor: "I",
+        }],
+        vec![
+            MethodSpec {
+                access: 0x0001,
+                name: "<init>",
+                descriptor: "()V",
+                max_stack: 1,
+                max_locals: 1,
+                code: init_code,
+            },
+            MethodSpec {
+                access: 0x0001,
+                name: "tick",
+                descriptor: "()V",
+                max_stack: 4,
+                max_locals: 1,
+                code: tick_code,
+            },
+        ],
+    )
+}
+
 fn be_ticker_jar() -> Vec<u8> {
     let class = be_ticker_class_bytes();
     build_stored_jar(&[("mod/BeTicker.class", &class)])
@@ -664,6 +736,84 @@ fn mod_be_ticker_discovers_targets_and_ticks_valid_while_ghost_fails_closed() {
         mchyper_jvmrt::heap::JValue::I32(5)
     );
     assert_eq!(ticker.read_runtime_state().world.current_tick(), 5);
+}
+
+#[test]
+fn live_server_resolves_unshimmed_sibling_jar_class_via_platform_index() {
+    let temp = temp_dir("platform-sibling");
+    let mods_dir = temp.0.join("mods");
+    std::fs::create_dir_all(&mods_dir).expect("create mods dir");
+    let sibling_jar = build_stored_jar(&[(
+        "sib/Helper.class",
+        &sibling_helper_class_bytes(),
+    )]);
+    let ticker_jar = build_stored_jar(&[(
+        "mod/SiblingTicker.class",
+        &sibling_ticker_class_bytes(),
+    )]);
+    std::fs::write(mods_dir.join("sibling.jar"), &sibling_jar).expect("write sibling jar");
+    let ticker_path = mods_dir.join("ticker.jar");
+    std::fs::write(&ticker_path, &ticker_jar).expect("write ticker jar");
+
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        live_tick_interval_ms: Some(15),
+        mod_jars: vec![ticker_path],
+        platform_lib_dirs: vec![mods_dir],
+        ..VanillaSessionConfig::default()
+    })
+    .expect("start server with platform class index");
+    assert_eq!(server.mod_be_stats().loaded_jars, 1);
+    assert_eq!(server.mod_be_stats().loaded_classes, 1);
+
+    let pos = BlockPos::new(6, 64, 6);
+    server
+        .register_mod_be_instance(pos, "mod/SiblingTicker", "tick", "()V")
+        .expect("register sibling-backed ticker");
+
+    wait_until("sibling-backed mod ticks >= 3", || {
+        let stats = server.mod_be_stats();
+        stats.total_ticks_executed >= 3
+            && stats.total_succeeded >= 3
+            && stats.total_failed == 0
+    });
+
+    let (stats, lazy_classes, field_count) = server
+        .with_mod_be_ticker(|ticker| {
+            (
+                ticker.stats(),
+                ticker.lazy_loaded_class_count(),
+                ticker.active_instance_field_i32(pos, "count"),
+            )
+        })
+        .expect("server state lock");
+    assert_eq!(
+        stats.total_failed, 0,
+        "unshimmed sibling call must resolve via platform index, not fail closed"
+    );
+    assert!(
+        lazy_classes >= 1,
+        "expected lazy sibling class load, got {lazy_classes}"
+    );
+    assert_eq!(
+        field_count,
+        Some(i32::try_from(stats.total_succeeded).expect("tick count fits i32")),
+        "sibling-backed tick must mutate the live heap field once per tick"
+    );
+
+    let chunk_count = server.chunk_packets().len();
+    let mut client = LiveClient::connect_and_join(server.addr(), chunk_count);
+    let mods_reply = client.send_command("mods");
+    assert!(
+        mods_reply.contains("[MC Hyper] /mods:"),
+        "unexpected /mods reply: {mods_reply}"
+    );
+    let lazy = parse_u64_field(&mods_reply, "lazy_classes=").expect("lazy_classes= field");
+    let fail = parse_u64_field(&mods_reply, "fail=").expect("fail= field");
+    assert!(lazy >= 1, "/mods reply: {mods_reply}");
+    assert_eq!(fail, 0, "/mods reply: {mods_reply}");
+
+    client.disconnect();
+    server.shutdown();
 }
 
 #[test]

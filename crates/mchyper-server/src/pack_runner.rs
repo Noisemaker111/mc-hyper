@@ -1318,6 +1318,10 @@ pub struct DropInVanillaOptions {
     /// Mod `.jar` paths loaded on startup into the live block-entity
     /// ticker (`ModBeTicker`). Empty by default.
     pub mod_jars: Vec<PathBuf>,
+    /// Directories of jars indexed lazily by `PlatformClassIndex` so
+    /// unshimmed sibling mod and platform library classes lift on demand.
+    /// Empty by default; pack boots also add `<pack_dir>/mods`.
+    pub platform_lib_dirs: Vec<PathBuf>,
 }
 
 impl Default for DropInVanillaOptions {
@@ -1330,6 +1334,7 @@ impl Default for DropInVanillaOptions {
             sync_content: true,
             save_world: false,
             mod_jars: Vec::new(),
+            platform_lib_dirs: Vec::new(),
         }
     }
 }
@@ -1366,6 +1371,10 @@ pub struct DropInOptions {
     /// Mod `.jar` paths loaded on startup into the live block-entity
     /// ticker (`ModBeTicker`). Empty by default.
     pub mod_jars: Vec<PathBuf>,
+    /// Directories of jars indexed lazily by `PlatformClassIndex` so
+    /// unshimmed sibling mod and platform library classes lift on demand.
+    /// Empty by default; pack boots also add `<pack_dir>/mods`.
+    pub platform_lib_dirs: Vec<PathBuf>,
 }
 
 impl Default for DropInOptions {
@@ -1381,6 +1390,7 @@ impl Default for DropInOptions {
             auto_map_limit: 0,
             live_tick_interval_ms: None,
             mod_jars: Vec::new(),
+            platform_lib_dirs: Vec::new(),
         }
     }
 }
@@ -1395,6 +1405,7 @@ impl From<DropInVanillaOptions> for DropInOptions {
             sync_content: opts.sync_content,
             save_world: opts.save_world,
             mod_jars: opts.mod_jars,
+            platform_lib_dirs: opts.platform_lib_dirs,
             ..Self::default()
         }
     }
@@ -1759,6 +1770,7 @@ pub fn start_dropin_vanilla_server_with_options(
             sync_content: true,
             save_world: false,
             mod_jars: Vec::new(),
+            platform_lib_dirs: Vec::new(),
         },
     )
 }
@@ -1917,6 +1929,13 @@ fn start_dropin_core(
         .world_override
         .as_deref()
         .map_or_else(|| report.world_dir.clone(), Path::to_path_buf);
+    let mut platform_lib_dirs = options.platform_lib_dirs.clone();
+    if !options.mod_jars.is_empty() {
+        let mods_dir = dir.join("mods");
+        if mods_dir.is_dir() && !platform_lib_dirs.iter().any(|path| path == &mods_dir) {
+            platform_lib_dirs.push(mods_dir);
+        }
+    }
     let config = VanillaSessionConfig {
         bind_addr: options.bind_override.unwrap_or_else(|| {
             format!("0.0.0.0:{}", properties.server_port)
@@ -1935,6 +1954,7 @@ fn start_dropin_core(
         live_tick_interval_ms: options.live_tick_interval_ms,
         survival_broadcasts: false,
         mod_jars: options.mod_jars.clone(),
+        platform_lib_dirs,
         extra_server_configs,
     };
     let server =

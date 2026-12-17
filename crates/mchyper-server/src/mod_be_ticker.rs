@@ -12,6 +12,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use mchyper_core::BlockPos;
@@ -20,6 +21,7 @@ use mchyper_jvmrt::classloader::ModClassLoader;
 use mchyper_jvmrt::heap::{ClassId, JValue, ObjHandle};
 use mchyper_jvmrt::mc_thunks::McRuntime;
 use mchyper_jvmrt::mod_shims::register_default_mod_shims;
+use mchyper_jvmrt::platform_loader::PlatformClassIndex;
 
 /// One structurally discovered block-entity/tickable method target.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +129,17 @@ impl ModBeTicker {
             total_succeeded: 0,
             total_failed: 0,
         }
+    }
+
+    /// Attaches a lazy multi-jar platform class index so unshimmed
+    /// sibling mod and pure-Java library classes lift on demand.
+    pub fn set_platform_index(&mut self, index: Arc<PlatformClassIndex>) {
+        self.loader.set_platform_index(index);
+    }
+
+    /// Number of classes lazily lifted from the attached platform index.
+    pub fn lazy_loaded_class_count(&self) -> usize {
+        self.loader.lazy_loaded_class_count()
     }
 
     /// Loads a mod `.jar` from disk bytes.

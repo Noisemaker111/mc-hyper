@@ -5,12 +5,16 @@
 //! computed integer, and a fail-closed negative control. A third
 //! test probes a real on-disk jar when one is present.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
 
 use mchyper_aot::real_mod_runner::{
     RealModProbeConfig, format_real_mod_report, probe_jar_bytes, probe_jar_path,
+    probe_real_mod_jar_with_platform,
 };
 use mchyper_jvmrt::mc_thunks::McRuntime;
+use mchyper_jvmrt::platform_loader::PlatformClassIndex;
 
 // ---------- minimal .class assembler ----------
 
@@ -748,4 +752,248 @@ fn real_atm10_multi_jar_verification_summary_when_present() {
             "multi-jar methods {total_methods_succeeded}/{total_methods_attempted}"
         );
     }
+}
+
+fn atm10_mods_dir() -> Option<PathBuf> {
+    let mut bases = vec![PathBuf::from(
+        "/srv/t3/.mmt/packs/atm10-8.7/server/mods",
+    )];
+    for env_key in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(env_key) {
+            bases.push(
+                Path::new(&home)
+                    .join(".mmt")
+                    .join("packs")
+                    .join("atm10-8.7")
+                    .join("server")
+                    .join("mods"),
+            );
+        }
+    }
+    bases.into_iter().find(|path| path.is_dir())
+}
+
+fn neoforge_libs_dir() -> Option<PathBuf> {
+    let mut bases = Vec::new();
+    for env_key in ["HOME", "USERPROFILE"] {
+        let Ok(home) = std::env::var(env_key) else {
+            continue;
+        };
+        let packs = Path::new(&home).join(".mmt").join("packs");
+        bases.push(
+            packs
+                .join("atm10-8.7")
+                .join("server")
+                .join("libraries"),
+        );
+        bases.push(
+            packs
+                .join("loaders")
+                .join("neoforge-client-1.21.1-21.1.267")
+                .join("libraries"),
+        );
+        if let Ok(entries) = std::fs::read_dir(packs.join("loaders")) {
+            let mut dirs: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+            dirs.sort();
+            for dir in dirs {
+                let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if name.starts_with("neoforge-client-1.21.1-")
+                    || name.starts_with("neoforge-1.21.1-")
+                {
+                    bases.push(dir.join("libraries"));
+                }
+            }
+        }
+    }
+    bases.into_iter().find(|path| path.is_dir())
+}
+
+#[test]
+fn real_atm10_multi_jar_with_platform_bytecode_lifting_when_present() {
+    let Some(mods_dir) = atm10_mods_dir() else {
+        println!("skip: ATM10 mods directory absent on this host");
+        return;
+    };
+    let Some(libs_dir) = neoforge_libs_dir() else {
+        println!("skip: NeoForge libraries directory absent on this host");
+        return;
+    };
+
+    let started = Instant::now();
+    let index = Arc::new(PlatformClassIndex::from_dirs(&[
+        mods_dir.as_path(),
+        libs_dir.as_path(),
+    ]));
+    let cold_ms = started.elapsed().as_millis();
+    let mut elapsed_ms = cold_ms;
+    if cold_ms >= 500 {
+        let warm_started = Instant::now();
+        let _warm = PlatformClassIndex::from_dirs(&[mods_dir.as_path(), libs_dir.as_path()]);
+        elapsed_ms = warm_started.elapsed().as_millis();
+    }
+    println!(
+        "ATM10 platform index: classes={} jars={} cold_ms={} elapsed_ms={}",
+        index.len(),
+        index.jar_count(),
+        cold_ms,
+        elapsed_ms,
+    );
+    assert!(
+        index.len() > 170_000,
+        "expected >170k classes, got {}",
+        index.len()
+    );
+    assert!(
+        index.jar_count() >= 599,
+        "expected 468 mod jars + 131 library jars, got {}",
+        index.jar_count()
+    );
+    assert!(
+        elapsed_ms < 500,
+        "platform index scan took {elapsed_ms}ms (cold {cold_ms}ms)"
+    );
+
+    let bundle_prefixes = [
+        "pipez",
+        "functionalstorage",
+        "elevatorid",
+        "waystones",
+        "trashcans",
+        "ironfurnaces",
+        "titanium",
+    ];
+    let mut mod_jars: Vec<PathBuf> = std::fs::read_dir(&mods_dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    mod_jars.sort();
+    let mut bundle: Vec<(&str, PathBuf)> = Vec::new();
+    for prefix in bundle_prefixes {
+        if let Some(path) = mod_jars.iter().find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.to_ascii_lowercase().starts_with(prefix))
+        }) {
+            bundle.push((prefix, path.clone()));
+        }
+    }
+    if bundle.is_empty() {
+        println!("skip: none of the diverse ATM10 bundle jars are present");
+        return;
+    }
+
+    let mut before_covered = 0_usize;
+    let mut before_total = 0_usize;
+    let mut before_clinits_attempted = 0_usize;
+    let mut before_clinits_succeeded = 0_usize;
+    let mut before_methods_attempted = 0_usize;
+    let mut before_methods_succeeded = 0_usize;
+    let mut after_covered = 0_usize;
+    let mut after_total = 0_usize;
+    let mut after_clinits_attempted = 0_usize;
+    let mut after_clinits_succeeded = 0_usize;
+    let mut after_methods_attempted = 0_usize;
+    let mut after_methods_succeeded = 0_usize;
+    let mut after_platform_resolved = 0_usize;
+    let mut after_lazy_loaded = 0_usize;
+    for (label, path) in &bundle {
+        let bytes = std::fs::read(path).expect("read bundle mod jar");
+        let before = probe_real_mod_jar_with_platform(&bytes, None).expect("probe before platform");
+        let after = probe_real_mod_jar_with_platform(&bytes, Some(Arc::clone(&index)))
+            .expect("probe after platform");
+        println!(
+            "bundle {label}: before coverage {}/{} ({:.1}%) clinits {}/{} methods {}/{} | after coverage {}/{} ({:.1}%) platform_resolved={} lazy_classes={} clinits {}/{} methods {}/{}",
+            before.external_methods_covered,
+            before.external_methods_total,
+            before.coverage_pct,
+            before.clinits_succeeded,
+            before.clinits_attempted,
+            before.methods_succeeded,
+            before.methods_attempted,
+            after.external_methods_covered,
+            after.external_methods_total,
+            after.coverage_pct,
+            after.platform_resolved_external_methods,
+            after.lazy_loaded_classes,
+            after.clinits_succeeded,
+            after.clinits_attempted,
+            after.methods_succeeded,
+            after.methods_attempted,
+        );
+        assert!(
+            after.external_methods_covered >= before.external_methods_covered,
+            "{label}: platform coverage regressed"
+        );
+        before_covered += before.external_methods_covered;
+        before_total += before.external_methods_total;
+        before_clinits_attempted += before.clinits_attempted;
+        before_clinits_succeeded += before.clinits_succeeded;
+        before_methods_attempted += before.methods_attempted;
+        before_methods_succeeded += before.methods_succeeded;
+        after_covered += after.external_methods_covered;
+        after_total += after.external_methods_total;
+        after_clinits_attempted += after.clinits_attempted;
+        after_clinits_succeeded += after.clinits_succeeded;
+        after_methods_attempted += after.methods_attempted;
+        after_methods_succeeded += after.methods_succeeded;
+        after_platform_resolved += after.platform_resolved_external_methods;
+        after_lazy_loaded += after.lazy_loaded_classes;
+    }
+    let before_pct = if before_total == 0 {
+        100.0
+    } else {
+        100.0 * before_covered as f64 / before_total as f64
+    };
+    let after_pct = if after_total == 0 {
+        100.0
+    } else {
+        100.0 * after_covered as f64 / after_total as f64
+    };
+    println!(
+        "ATM10 multi-jar platform summary: jars={} before_coverage={}/{} ({:.1}%) after_coverage={}/{} ({:.1}%) before_clinits={}/{} after_clinits={}/{} before_methods={}/{} after_methods={}/{} platform_resolved={} lazy_loaded_classes={}",
+        bundle.len(),
+        before_covered,
+        before_total,
+        before_pct,
+        after_covered,
+        after_total,
+        after_pct,
+        before_clinits_succeeded,
+        before_clinits_attempted,
+        after_clinits_succeeded,
+        after_clinits_attempted,
+        before_methods_succeeded,
+        before_methods_attempted,
+        after_methods_succeeded,
+        after_methods_attempted,
+        after_platform_resolved,
+        after_lazy_loaded,
+    );
+    assert!(
+        after_lazy_loaded > 0,
+        "expected lazy sibling/platform classes to lift"
+    );
+    assert!(
+        after_platform_resolved > 0,
+        "expected platform-resolved external methods"
+    );
+    assert!(
+        after_clinits_succeeded > 0,
+        "expected <clinit> execution across bundle"
+    );
+    assert!(
+        after_methods_succeeded > 0,
+        "expected static method execution across bundle"
+    );
 }

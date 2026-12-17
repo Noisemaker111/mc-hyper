@@ -732,6 +732,7 @@ fn cow_save_live_e2e_and_warm_registry_cache_reboot() {
             sync_content: true,
             save_world: true,
             mod_jars: Vec::new(),
+            platform_lib_dirs: Vec::new(),
         },
     )
     .expect("boot #1 with save_world=true");
@@ -892,6 +893,7 @@ fn cow_save_live_e2e_and_warm_registry_cache_reboot() {
             sync_content: true,
             save_world: false,
             mod_jars: Vec::new(),
+            platform_lib_dirs: Vec::new(),
         },
     )
     .expect("boot #2 warm read-only");
@@ -976,6 +978,7 @@ fn cow_save_flushes_automatically_on_clean_shutdown() {
             sync_content: true,
             save_world: true,
             mod_jars: Vec::new(),
+            platform_lib_dirs: Vec::new(),
         },
     )
     .expect("boot with save_world=true");

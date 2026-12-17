@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use mchyper_ir::call_census::compute_shim_coverage;
@@ -15,6 +16,7 @@ use mchyper_jvmrt::classloader::ModClassLoader;
 use mchyper_jvmrt::heap::JValue;
 use mchyper_jvmrt::mc_thunks::McRuntime;
 use mchyper_jvmrt::mod_shims::register_default_mod_shims;
+use mchyper_jvmrt::platform_loader::PlatformClassIndex;
 
 /// Caps for one probe run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,8 +80,14 @@ pub struct RealModJarReport {
     pub registered_shims: usize,
     /// Distinct external methods in the jar census.
     pub external_methods_total: usize,
-    /// Distinct external methods covered by a registered shim.
+    /// Distinct external methods covered by a registered shim or
+    /// resolved by the attached platform class index.
     pub external_methods_covered: usize,
+    /// External methods whose owner was not shimmed but was found in the
+    /// attached platform class index (sibling mod or platform library).
+    pub platform_resolved_external_methods: usize,
+    /// Classes lazily lifted from the attached platform index.
+    pub lazy_loaded_classes: usize,
     /// `100 * covered / total` (`100.0` when total is 0).
     pub coverage_pct: f64,
     /// Top uncovered external methods by reference count.
@@ -97,6 +105,9 @@ pub struct RealModJarReport {
     /// Wall-clock probe time in milliseconds.
     pub elapsed_ms: u64,
 }
+
+/// Alias for [`RealModJarReport`] used by the platform-aware probe API.
+pub type RealModProbeReport = RealModJarReport;
 
 fn format_jvalue(rt: &McRuntime, value: Option<JValue>) -> String {
     match value {
@@ -122,13 +133,27 @@ pub fn probe_jar_path(
     probe_jar_bytes(&jar_bytes, cfg, rt)
 }
 
-/// Probes an unmodified `.jar` held in memory. Individual class,
-/// `<clinit>`, and method failures never abort the probe — they are
-/// counted and execution continues with the next candidate.
+/// Probes an unmodified `.jar` held in memory with no platform index
+/// attached. Individual class, `<clinit>`, and method failures never
+/// abort the probe — they are counted and execution continues with the
+/// next candidate.
 pub fn probe_jar_bytes(
     jar_bytes: &[u8],
     cfg: &RealModProbeConfig,
     rt: &mut McRuntime,
+) -> io::Result<RealModJarReport> {
+    probe_jar_bytes_with_platform(jar_bytes, cfg, rt, None)
+}
+
+/// Probes an unmodified `.jar` held in memory with an optional lazy
+/// multi-jar platform class index attached. Sibling mod and pure-Java
+/// library classes are lifted on demand from the index before `<clinit>`
+/// and static method execution.
+pub fn probe_jar_bytes_with_platform(
+    jar_bytes: &[u8],
+    cfg: &RealModProbeConfig,
+    rt: &mut McRuntime,
+    platform_index: Option<Arc<PlatformClassIndex>>,
 ) -> io::Result<RealModJarReport> {
     let start = Instant::now();
     let entries = extract_jar_classes(jar_bytes)
@@ -140,6 +165,9 @@ pub fn probe_jar_bytes(
 
     let mut loader = ModClassLoader::new();
     let registered_shims = register_default_mod_shims(&mut loader);
+    if let Some(index) = platform_index.clone() {
+        loader.set_platform_index(index);
+    }
     let mut implemented: HashSet<(String, String)> = loader
         .registered_shim_keys()
         .into_iter()
@@ -159,7 +187,27 @@ pub fn probe_jar_bytes(
     ] {
         implemented.insert((owner.to_owned(), name.to_owned()));
     }
-    let coverage = compute_shim_coverage(&census, &implemented);
+    let base_coverage = compute_shim_coverage(&census, &implemented);
+    let external_methods_total = base_coverage.total_external_methods;
+    let mut platform_resolved_external_methods = 0usize;
+    let mut remaining_missing = Vec::new();
+    for symbol in base_coverage.top_missing {
+        let resolved_by_platform = platform_index
+            .as_ref()
+            .is_some_and(|index| index.contains(&symbol.owner));
+        if resolved_by_platform {
+            platform_resolved_external_methods += 1;
+        } else {
+            remaining_missing.push(symbol);
+        }
+    }
+    let external_methods_covered =
+        base_coverage.covered_methods + platform_resolved_external_methods;
+    let coverage_pct = if external_methods_total == 0 {
+        100.0
+    } else {
+        external_methods_covered as f64 * 100.0 / external_methods_total as f64
+    };
 
     let (classes_loaded, classes_skipped) = loader.load_classes_batch(&class_bytes);
 
@@ -213,8 +261,7 @@ pub fn probe_jar_bytes(
         }
     }
 
-    let top_missing = coverage
-        .top_missing
+    let top_missing = remaining_missing
         .iter()
         .take(cfg.top_missing_limit)
         .map(|symbol| MissingShimSummary {
@@ -225,15 +272,18 @@ pub fn probe_jar_bytes(
             ref_count: symbol.ref_count,
         })
         .collect();
+    let lazy_loaded_classes = loader.lazy_loaded_class_count();
 
     Ok(RealModJarReport {
         jar_classes_total,
         classes_loaded,
         classes_skipped,
         registered_shims,
-        external_methods_total: coverage.total_external_methods,
-        external_methods_covered: coverage.covered_methods,
-        coverage_pct: coverage.coverage_pct,
+        external_methods_total,
+        external_methods_covered,
+        platform_resolved_external_methods,
+        lazy_loaded_classes,
+        coverage_pct,
         top_missing,
         clinits_attempted,
         clinits_succeeded,
@@ -242,6 +292,27 @@ pub fn probe_jar_bytes(
         executed_receipts,
         elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+/// Probes an unmodified `.jar` held in memory with an optional shared
+/// lazy multi-jar platform class index.
+pub fn probe_real_mod_jar_with_platform(
+    jar_bytes: &[u8],
+    platform_index: Option<Arc<PlatformClassIndex>>,
+) -> Result<RealModProbeReport, String> {
+    let mut rt = McRuntime::new();
+    probe_jar_bytes_with_platform(
+        jar_bytes,
+        &RealModProbeConfig::default(),
+        &mut rt,
+        platform_index,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Probes an unmodified `.jar` held in memory with no platform index.
+pub fn probe_real_mod_jar(jar_bytes: &[u8]) -> Result<RealModProbeReport, String> {
+    probe_real_mod_jar_with_platform(jar_bytes, None)
 }
 
 /// Concise one-screen diagnostic for a probe report.
@@ -258,6 +329,10 @@ pub fn format_real_mod_report(report: &RealModJarReport) -> String {
     out.push_str(&format!(
         "coverage: {}/{} external methods ({:.1}%)\n",
         report.external_methods_covered, report.external_methods_total, report.coverage_pct,
+    ));
+    out.push_str(&format!(
+        "platform: lazy_loaded_classes={} platform_resolved_external_methods={}\n",
+        report.lazy_loaded_classes, report.platform_resolved_external_methods,
     ));
     out.push_str(&format!(
         "clinits: {}/{} succeeded; methods: {}/{} succeeded\n",

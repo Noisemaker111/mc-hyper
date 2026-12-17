@@ -39,14 +39,14 @@ const SERVE_USAGE: &str = concat!(
     "       --generate-world <dir> [--seed <u64>] [--radius <r>]\n",
     "       --bench-4base [--bases 4] [--ticks 100]\n",
     "       --serve --vanilla --bind <addr> [--world <dir>] [--max-ticks <n>] [--save-world] [--multiplayer]\n",
-    "       [--mod-jar <path> ...] [--live-tick] [--live-tick-ms <ms>] [--rcon-bind <addr>] [--rcon-password <secret>]\n",
+    "       [--mod-jar <path> ...] [--libs-dir <dir> ...] [--live-tick] [--live-tick-ms <ms>] [--rcon-bind <addr>] [--rcon-password <secret>]\n",
     "       --doctor <pack-dir> [--map <map.jsonl>]\n",
     "       --gap-census <pack-or-mods-dir> [--libs <libs-dir>] [--top <n>] [--json <out.json>]\n",
     "       --auto-map <pack-dir> (--out <jsonl-path> | --cache-dir <dir>) [--max-jars <n>]\n",
     "       --serve --pack <pack-dir> [--bind <addr>] [--vanilla] [--multiplayer] [--max-ticks <n>]\n",
     "       [--world <world-dir>] [--aot-limit <n>] [--aot-cache <dir>] [--auto-map-limit <n>]\n",
     "       [--live-tick] [--live-tick-ms <ms>] [--sync-content] [--save-world] [--mod-jar <path> ...]\n",
-    "       [--rcon-bind <addr>] [--rcon-password <secret>]\n",
+    "       [--libs-dir <dir> ...] [--rcon-bind <addr>] [--rcon-password <secret>]\n",
     "       --bench-scale [--ticks 100]"
 );
 
@@ -131,6 +131,7 @@ fn run_serve(args: &[String]) -> ExitCode {
     let mut rcon_bind: Option<String> = None;
     let mut rcon_password: Option<String> = None;
     let mut mod_jars: Vec<PathBuf> = Vec::new();
+    let mut libs_dirs: Vec<PathBuf> = Vec::new();
     let mut index = 0usize;
     while index < args.len() {
         let flag = args[index].as_str();
@@ -139,7 +140,7 @@ fn run_serve(args: &[String]) -> ExitCode {
             "--bind" | "--world" | "--motd" | "--max-ticks" | "--max-players"
             | "--view-distance" | "--mods" | "--map" | "--pack" | "--aot-limit"
             | "--aot-cache" | "--auto-map-limit" | "--live-tick-ms" | "--rcon-bind"
-            | "--rcon-password" | "--mod-jar" => {
+            | "--rcon-password" | "--mod-jar" | "--libs-dir" => {
                 let Some(value) = args.get(index) else {
                     return usage_error(&format!("missing value for {flag}"));
                 };
@@ -196,6 +197,7 @@ fn run_serve(args: &[String]) -> ExitCode {
                     "--rcon-bind" => rcon_bind = Some(value.clone()),
                     "--rcon-password" => rcon_password = Some(value.clone()),
                     "--mod-jar" => mod_jars.push(clean_cli_path(value)),
+                    "--libs-dir" => libs_dirs.push(clean_cli_path(value)),
                     _ => return usage_error(&format!("unknown flag: {flag}")),
                 }
             }
@@ -230,6 +232,7 @@ fn run_serve(args: &[String]) -> ExitCode {
             multiplayer,
             rcon_config,
             mod_jars,
+            libs_dirs,
         );
     }
     if !vanilla && rcon_config.is_some() {
@@ -268,6 +271,7 @@ fn run_serve(args: &[String]) -> ExitCode {
             live_tick_interval_ms,
             rcon_config,
             mod_jars,
+            libs_dirs,
         );
     }
     match serve(config, max_ticks) {
@@ -294,6 +298,7 @@ fn wait_for_max_ticks(max_ticks: Option<u64>) {
 
 /// `--serve --vanilla`: exact Vanilla 1.21.1 session server (status
 /// ping + login/config/play) on the requested bind/world.
+#[allow(clippy::too_many_arguments)]
 fn run_serve_vanilla(
     config: &ServerConfig,
     max_ticks: Option<u64>,
@@ -302,6 +307,7 @@ fn run_serve_vanilla(
     live_tick_interval_ms: Option<u64>,
     rcon_config: Option<RconConfig>,
     mod_jars: Vec<PathBuf>,
+    libs_dirs: Vec<PathBuf>,
 ) -> ExitCode {
     let has_mod_jars = !mod_jars.is_empty();
     let session_config = VanillaSessionConfig {
@@ -313,6 +319,7 @@ fn run_serve_vanilla(
         multiplayer_visibility: multiplayer,
         live_tick_interval_ms,
         mod_jars,
+        platform_lib_dirs: libs_dirs,
         ..VanillaSessionConfig::default()
     };
     match VanillaSessionServer::start_with_config(session_config) {
@@ -778,6 +785,7 @@ fn run_serve_pack_vanilla(
     multiplayer: bool,
     rcon_config: Option<RconConfig>,
     mod_jars: Vec<PathBuf>,
+    libs_dirs: Vec<PathBuf>,
 ) -> ExitCode {
     let options = DropInVanillaOptions {
         bind_override: bind_override.map(str::to_string),
@@ -787,6 +795,7 @@ fn run_serve_pack_vanilla(
         sync_content,
         save_world,
         mod_jars,
+        platform_lib_dirs: libs_dirs,
     };
     let session_result = if multiplayer {
         start_dropin_vanilla_multiplayer(pack_dir, options)
@@ -821,6 +830,7 @@ fn run_serve_pack(
     multiplayer: bool,
     rcon_config: Option<RconConfig>,
     mod_jars: Vec<PathBuf>,
+    libs_dirs: Vec<PathBuf>,
 ) -> ExitCode {
     if aot_cache_dir.is_some()
         || auto_map_limit.is_some()
@@ -838,6 +848,7 @@ fn run_serve_pack(
             auto_map_limit: auto_map_limit.unwrap_or(0),
             live_tick_interval_ms,
             mod_jars,
+            platform_lib_dirs: libs_dirs.clone(),
         };
         return match start_dropin_with_options(pack_dir, options) {
             Ok(session) => finish_dropin_session(
@@ -868,6 +879,7 @@ fn run_serve_pack(
             multiplayer,
             rcon_config,
             mod_jars,
+            libs_dirs,
         );
     }
     if rcon_config.is_some() {

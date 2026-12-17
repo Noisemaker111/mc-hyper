@@ -43,6 +43,7 @@ use mchyper_core::{BlockPos, ChunkPos};
 use mchyper_jvmrt::capability_thunks::register_all_extended_hooks;
 use mchyper_jvmrt::mc_thunks::{McRuntime, mc_thunk_hooks};
 use mchyper_jvmrt::opt_hooks::opt_host_hooks;
+use mchyper_jvmrt::platform_loader::PlatformClassIndex;
 use mchyper_mmt::content_registry::{PackContentRegistry, RecipeIndex};
 use mchyper_proto::codec::{
     BlockPos as WireBlockPos, DEFAULT_MAX_PACKET_BYTES, RawFrame, WireReader, encode_compressed_frame,
@@ -408,6 +409,10 @@ pub struct VanillaSessionConfig {
     /// Mod `.jar` paths loaded on startup into the live block-entity
     /// ticker (`ModBeTicker`). Empty by default.
     pub mod_jars: Vec<PathBuf>,
+    /// Directories of jars indexed lazily by `PlatformClassIndex` so
+    /// unshimmed sibling mod and platform library classes lift on demand.
+    /// Empty by default.
+    pub platform_lib_dirs: Vec<PathBuf>,
     /// Additional structurally discovered server config names (e.g.
     /// `"<ns>/<item>.toml"`) seeded with minimal `b"\n"` defaults during
     /// NeoForge config sync. Real on-disk files always take precedence.
@@ -432,6 +437,7 @@ impl Default for VanillaSessionConfig {
             live_tick_interval_ms: None,
             survival_broadcasts: false,
             mod_jars: Vec::new(),
+            platform_lib_dirs: Vec::new(),
             extra_server_configs: Vec::new(),
         }
     }
@@ -897,6 +903,15 @@ impl VanillaSessionServer {
             .collect();
         let flush_lock = Arc::new(Mutex::new(()));
         let mut mod_be_ticker = ModBeTicker::new();
+        if !config.mod_jars.is_empty() && !config.platform_lib_dirs.is_empty() {
+            let dirs: Vec<&Path> = config
+                .platform_lib_dirs
+                .iter()
+                .map(PathBuf::as_path)
+                .collect();
+            let index = PlatformClassIndex::from_dirs(&dirs);
+            mod_be_ticker.set_platform_index(Arc::new(index));
+        }
         for jar_path in &config.mod_jars {
             if let Err(err) = mod_be_ticker.load_mod_jar_path(jar_path) {
                 eprintln!(
@@ -4929,20 +4944,22 @@ fn command_reply(
         ),
         "mods" => state.lock().map_or_else(
             |_| {
-                "[MC Hyper] /mods: jars=0 classes=0 targets=0 active=0 ticks=0 ok=0 fail=0"
+                "[MC Hyper] /mods: jars=0 classes=0 targets=0 active=0 ticks=0 ok=0 fail=0 lazy_classes=0"
                     .to_owned()
             },
             |guard| {
                 let stats = guard.mod_be_ticker.stats();
+                let lazy_classes = guard.mod_be_ticker.lazy_loaded_class_count();
                 format!(
-                    "[MC Hyper] /mods: jars={} classes={} targets={} active={} ticks={} ok={} fail={}",
+                    "[MC Hyper] /mods: jars={} classes={} targets={} active={} ticks={} ok={} fail={} lazy_classes={}",
                     stats.loaded_jars,
                     stats.loaded_classes,
                     stats.discovered_tick_targets,
                     stats.active_instances,
                     stats.total_ticks_executed,
                     stats.total_succeeded,
-                    stats.total_failed
+                    stats.total_failed,
+                    lazy_classes
                 )
             },
         ),
