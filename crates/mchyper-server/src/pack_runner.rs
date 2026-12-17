@@ -1820,6 +1820,7 @@ fn start_dropin_core(
         save_world: options.save_world,
         multiplayer_visibility,
         live_tick_interval_ms: options.live_tick_interval_ms,
+        survival_broadcasts: false,
     };
     let server =
         VanillaSessionServer::start_with_config(config).map_err(|error| error.to_string())?;

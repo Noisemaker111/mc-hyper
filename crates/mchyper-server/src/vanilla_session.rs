@@ -61,7 +61,7 @@ use mchyper_proto::gameplay_1_21_1::{
     TeleportEntityS2C, UpdateTimeS2C,
 };
 use mchyper_proto::interaction_1_21_1::{
-    BlockEntityDataS2C, ContainerSetContentS2C, InteractEntityC2S, PlayerCommandC2S,
+    BlockEntityDataS2C, ContainerSetContentS2C, InteractAction, InteractEntityC2S, PlayerCommandC2S,
     SetCreativeModeSlotC2S, SwingArmC2S, WireSlot,
 };
 use mchyper_proto::legacy_1_12_2::{
@@ -71,8 +71,8 @@ use mchyper_proto::legacy_1_12_2::{
     build_1_12_2_status_json,
 };
 use mchyper_proto::modded_sync::{
-    ClickContainerC2S, CloseContainerC2S, ModdedRegistrySnapshot, ModdedRegistrySyncPayload,
-    RegistryIdEntry, SyncLoader, UpdateRecipesS2C, WireRecipe,
+    ClickContainerC2S, CloseContainerC2S, ContainerSetSlotS2C, ModdedRegistrySnapshot,
+    ModdedRegistrySyncPayload, RegistryIdEntry, SyncLoader, UpdateRecipesS2C, WireRecipe,
 };
 use mchyper_proto::packets::{
     AcknowledgeFinishConfiguration, BlockUpdate, ChunkDataPacket, Handshake, LoginAcknowledged,
@@ -119,6 +119,7 @@ use mchyper_world::save_coordinator::{
     DimensionSaveBatch, PlayerSaveEntry, WorldSaveReport, WorldSaveRequest, flush_world_atomic,
 };
 use mchyper_world::sim::{PosKey, WorldSim, pos_key};
+use mchyper_world::survival::{FurnaceState, ItemStack as SurvivalItemStack, SurvivalPlayer, SurvivalWorld};
 use mchyper_world::terrain::TerrainGenerator;
 
 use crate::container_gui::{CHEST_SLOT_COUNT, ContainerWindow};
@@ -175,6 +176,7 @@ struct PeerEntry {
     xp_level: i32,
     writer: PeerWriter,
     player_save: Option<PlayerSave>,
+    is_real_client: bool,
 }
 
 struct VanillaState {
@@ -232,6 +234,8 @@ struct VanillaState {
     last_entity_report: Option<EntityTickReport>,
     total_entity_f10_skips: u64,
     total_entity_moves: u64,
+    survival: SurvivalWorld,
+    survival_keep_alive_seq: i64,
 }
 
 impl VanillaState {
@@ -367,6 +371,14 @@ pub struct VanillaSessionConfig {
     /// lightweight `ParallelIslandWorld` + `NativeModExecutor` and records
     /// live `TickSample`s into [`TickTelemetry`]. Default is `None`.
     pub live_tick_interval_ms: Option<u64>,
+    /// Enables live Survival broadcasts (periodic `PlayKeepAliveS2C` /
+    /// `UpdateTimeS2C`, dropped-item `SpawnEntityS2C` / `RemoveEntitiesS2C`,
+    /// and hotbar `ContainerSetSlotS2C` pickup sync) from the background
+    /// ticker and block-break handling. Default is `false` so existing
+    /// exact packet-sequence tests see no unsolicited packets; peers with
+    /// `saw_real_client_config` (real Mojang clients) are always eligible
+    /// when a live ticker is running.
+    pub survival_broadcasts: bool,
 }
 
 impl Default for VanillaSessionConfig {
@@ -385,6 +397,7 @@ impl Default for VanillaSessionConfig {
             save_world: false,
             multiplayer_visibility: false,
             live_tick_interval_ms: None,
+            survival_broadcasts: false,
         }
     }
 }
@@ -403,6 +416,7 @@ struct SessionSettings {
     recipe_index: Option<Arc<RecipeIndex>>,
     save_world: bool,
     multiplayer_visibility: bool,
+    survival_broadcasts: bool,
     world_dir: PathBuf,
     own_world: bool,
     region_dir: PathBuf,
@@ -894,6 +908,8 @@ impl VanillaSessionServer {
             last_entity_report: None,
             total_entity_f10_skips: 0,
             total_entity_moves: 0,
+            survival: SurvivalWorld::new(),
+            survival_keep_alive_seq: 0,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
         let ticker_wake = Arc::new((Mutex::new(false), Condvar::new()));
@@ -904,6 +920,7 @@ impl VanillaSessionServer {
             let ticker_state = Arc::clone(&state);
             let ticker_wake_handle = Arc::clone(&ticker_wake);
             let ticker_counter = Arc::clone(&live_ticks_executed);
+            let ticker_survival_broadcasts = config.survival_broadcasts;
             let spawn_chunk = ChunkPos::new(
                 config.spawn_pos.0.div_euclid(16),
                 config.spawn_pos.2.div_euclid(16),
@@ -937,8 +954,141 @@ impl VanillaSessionServer {
                         .unwrap_or(u64::MAX)
                         .max(1);
 
+                    // Survival outbound packets collected under the state
+                    // lock and sent only after it is released.
+                    let mut survival_removes: Vec<(PeerWriter, Vec<i32>)> = Vec::new();
+                    let mut survival_slots: Vec<(PeerWriter, ContainerSetSlotS2C)> = Vec::new();
+                    let mut survival_times: Vec<PeerWriter> = Vec::new();
+                    let mut survival_time_packet: Option<UpdateTimeS2C> = None;
+                    let mut survival_keep_alives: Vec<(PeerWriter, i64)> = Vec::new();
                     if let Ok(mut guard) = ticker_state.lock() {
                         let mut total_islands_us = world_islands_us;
+                        // Live Survival tick: snapshot drops/inventories,
+                        // tick with chunk-backed solidity, then diff for
+                        // magnet pickups to sync hotbars + despawn drops.
+                        {
+                            let drops_before: Vec<i32> =
+                                guard.survival.drops.iter().map(|d| d.entity_id).collect();
+                            let inv_before: BTreeMap<i32, Vec<Option<(String, u32)>>> = guard
+                                .survival
+                                .players
+                                .iter()
+                                .map(|(id, p)| {
+                                    (
+                                        *id,
+                                        p.inventory
+                                            .iter()
+                                            .map(|s| {
+                                                s.as_ref()
+                                                    .filter(|st| !st.is_empty())
+                                                    .map(|st| (st.item_id.clone(), st.count))
+                                            })
+                                            .collect(),
+                                    )
+                                })
+                                .collect();
+                            let mut survival = std::mem::take(&mut guard.survival);
+                            let events = survival.tick(|x, y, z| block_is_solid(&guard, x, y, z));
+                            guard.survival = survival;
+                            let eligible_writers: Vec<PeerWriter> = guard
+                                .peers
+                                .values()
+                                .filter(|p| ticker_survival_broadcasts || p.is_real_client)
+                                .map(|p| p.writer.clone())
+                                .collect();
+                            if events.picked_up_items > 0 || events.despawned_drops > 0 {
+                                let after_ids: BTreeSet<i32> = guard
+                                    .survival
+                                    .drops
+                                    .iter()
+                                    .map(|d| d.entity_id)
+                                    .collect();
+                                let removed: Vec<i32> = drops_before
+                                    .iter()
+                                    .copied()
+                                    .filter(|id| !after_ids.contains(id))
+                                    .collect();
+                                if !removed.is_empty() {
+                                    for writer in &eligible_writers {
+                                        survival_removes.push((writer.clone(), removed.clone()));
+                                    }
+                                }
+                                for (player_id, before_slots) in &inv_before {
+                                    let Some(player) =
+                                        guard.survival.players.get(player_id).cloned()
+                                    else {
+                                        continue;
+                                    };
+                                    let Some(peer_writer) = guard
+                                        .peers
+                                        .get(player_id)
+                                        .filter(|p| ticker_survival_broadcasts || p.is_real_client)
+                                        .map(|p| p.writer.clone())
+                                    else {
+                                        continue;
+                                    };
+                                    for (idx, (now, was)) in player
+                                        .inventory
+                                        .iter()
+                                        .zip(before_slots.iter())
+                                        .enumerate()
+                                    {
+                                        let now_pair = now
+                                            .as_ref()
+                                            .filter(|s| !s.is_empty())
+                                            .map(|s| (s.item_id.clone(), s.count));
+                                        if now_pair.as_ref() != was.as_ref() {
+                                            let wire_slot = container_slot_for_inventory(idx);
+                                            let (count, item_id) = match now {
+                                                Some(s) if !s.is_empty() => (
+                                                    i32::try_from(s.count).unwrap_or(i32::MAX),
+                                                    Some(resolve_or_register_wire_item_id(
+                                                        &mut guard,
+                                                        &s.item_id,
+                                                    )),
+                                                ),
+                                                _ => (0, None),
+                                            };
+                                            survival_slots.push((
+                                                peer_writer.clone(),
+                                                ContainerSetSlotS2C {
+                                                    window_id: 0,
+                                                    state_id: 0,
+                                                    slot: wire_slot,
+                                                    item_count: count,
+                                                    item_id,
+                                                },
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            // Periodic clock/keep-alive for eligible peers
+                            // only (real clients always, others only when
+                            // survival_broadcasts is on). `tick_no` is the
+                            // tick about to be counted below.
+                            let tick_no = guard.live_ticks_executed.saturating_add(1);
+                            if tick_no.is_multiple_of(20) && !eligible_writers.is_empty() {
+                                survival_time_packet = Some(UpdateTimeS2C {
+                                    world_age: i64::try_from(guard.survival.clock.world_age)
+                                        .unwrap_or(i64::MAX),
+                                    time_of_day: i64::try_from(guard.survival.clock.time_of_day)
+                                        .unwrap_or(i64::MAX),
+                                });
+                                for writer in &eligible_writers {
+                                    survival_times.push(writer.clone());
+                                }
+                            }
+                            if tick_no.is_multiple_of(200) && !eligible_writers.is_empty() {
+                                guard.survival_keep_alive_seq =
+                                    guard.survival_keep_alive_seq.saturating_add(1);
+                                let ka_id = PLAY_KEEP_ALIVE_ID
+                                    .saturating_add(guard.survival_keep_alive_seq);
+                                for writer in &eligible_writers {
+                                    survival_keep_alives.push((writer.clone(), ka_id));
+                                }
+                            }
+                        }
                         if !guard.entity_sim.is_empty() {
                             let entity_start = Instant::now();
                             let report = guard.entity_sim.tick_optimized();
@@ -961,6 +1111,20 @@ impl VanillaSessionServer {
                             total_islands_us.saturating_add(native_mods_us),
                         );
                         guard.live_ticks_executed = guard.live_ticks_executed.saturating_add(1);
+                    }
+                    for (writer, ids) in &survival_removes {
+                        let _ = writer.send(&RemoveEntitiesS2C { entity_ids: ids.clone() });
+                    }
+                    for (writer, pkt) in &survival_slots {
+                        let _ = writer.send(pkt);
+                    }
+                    if let Some(pkt) = &survival_time_packet {
+                        for writer in &survival_times {
+                            let _ = writer.send(pkt);
+                        }
+                    }
+                    for (writer, ka_id) in &survival_keep_alives {
+                        let _ = writer.send(&PlayKeepAliveS2C { keep_alive_id: *ka_id });
                     }
                     ticker_counter.fetch_add(1, Ordering::SeqCst);
 
@@ -1001,6 +1165,7 @@ impl VanillaSessionServer {
             recipe_index,
             save_world: config.save_world,
             multiplayer_visibility: config.multiplayer_visibility,
+            survival_broadcasts: config.survival_broadcasts,
             world_dir: world_dir.clone(),
             own_world,
             region_dir: region_dir.clone(),
@@ -1154,6 +1319,51 @@ impl VanillaSessionServer {
             let alive = state.entity_sim.alive.iter().filter(|&&a| a).count();
             (alive, state.total_entity_moves, state.total_entity_f10_skips)
         })
+    }
+
+    /// Total items conserved across survival inventories, drops, and furnaces.
+    pub fn survival_conserved_items(&self) -> u64 {
+        self.state
+            .lock()
+            .map_or(0, |state| state.survival.total_conserved_items())
+    }
+
+    /// Live survival world age in ticks.
+    pub fn survival_world_age(&self) -> i64 {
+        self.state.lock().map_or(0, |state| {
+            i64::try_from(state.survival.clock.world_age).unwrap_or(i64::MAX)
+        })
+    }
+
+    /// Live survival time of day in ticks (`0..24_000`, 0 = dawn).
+    pub fn survival_time_of_day(&self) -> i64 {
+        self.state.lock().map_or(0, |state| {
+            i64::try_from(state.survival.clock.time_of_day).unwrap_or(i64::MAX)
+        })
+    }
+
+    /// Number of live dropped-item entities.
+    pub fn survival_drop_count(&self) -> usize {
+        self.state
+            .lock()
+            .map_or(0, |state| state.survival.drops.len())
+    }
+
+    /// One-line live survival summary (clock, drops, conserved items).
+    pub fn survival_summary(&self) -> String {
+        self.state.lock().map_or_else(
+            |_| "survival unavailable".to_owned(),
+            |state| {
+                format!(
+                    "world_age={} time_of_day={} drops={} conserved={} players={}",
+                    state.survival.clock.world_age,
+                    state.survival.clock.time_of_day,
+                    state.survival.drops.len(),
+                    state.survival.total_conserved_items(),
+                    state.survival.players.len(),
+                )
+            },
+        )
     }
 
     /// Number of legacy Minecraft 1.7.10 (protocol 5) clients that completed login into Play.
@@ -1608,6 +1818,7 @@ struct ConnState {
     sent_chunks: BTreeSet<ChunkPos>,
     known_pack_vanilla: bool,
     saw_real_client_config: bool,
+    move_trace_count: u64,
 }
 
 impl ConnState {
@@ -1632,6 +1843,7 @@ impl ConnState {
             sent_chunks: BTreeSet::new(),
             known_pack_vanilla: false,
             saw_real_client_config: false,
+            move_trace_count: 0,
         }
     }
 
@@ -1997,6 +2209,20 @@ fn trace_wire(message: String) {
     }
 }
 
+/// Throttled ground-landing trace for `0x1A`/`0x1B` position packets:
+/// first 5 moves and every 20th thereafter, so logs stay tiny while
+/// `real-client-test` can prove the client landed (`on_ground=true`).
+fn trace_player_pos(conn: &mut ConnState, x: f64, y: f64, z: f64, on_ground: bool) {
+    conn.move_trace_count = conn.move_trace_count.saturating_add(1);
+    let n = conn.move_trace_count;
+    if n <= 5 || n.is_multiple_of(20) {
+        trace_wire(format!(
+            "pos x={x:.2} y={y:.2} z={z:.2} on_ground={on_ground} user={}",
+            conn.username
+        ));
+    }
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     state: Arc<Mutex<VanillaState>>,
@@ -2073,6 +2299,9 @@ fn handle_disconnect(
             return;
         };
         guard.online_players = guard.online_players.saturating_sub(1);
+        if let Some(id) = conn.entity_id {
+            guard.survival.players.remove(&id);
+        }
         let removed = conn.entity_id.and_then(|id| guard.peers.remove(&id));
         let remaining: Vec<PeerWriter> = guard.peers.values().map(|p| p.writer.clone()).collect();
         (removed, remaining)
@@ -2543,6 +2772,7 @@ fn handle_play_join(
         xp_level,
         writer: conn.writer.clone(),
         player_save,
+        is_real_client: conn.saw_real_client_config,
     };
 
     let existing_peers: Vec<PeerEntry> = {
@@ -2552,6 +2782,11 @@ fn handle_play_join(
         let mut peers: Vec<PeerEntry> = guard.peers.values().cloned().collect();
         peers.sort_by_key(|p| p.entity_id);
         guard.peers.insert(entity_id, newcomer);
+        let mut survival_player = SurvivalPlayer::new(entity_id, pos);
+        survival_player.health = health;
+        survival_player.food = food_level;
+        survival_player.held_slot = usize::try_from(held_slot.clamp(0, 8)).unwrap_or(0);
+        guard.survival.players.insert(entity_id, survival_player);
         peers
     };
 
@@ -2854,7 +3089,7 @@ fn handle_1_7_10_play(
                 if let Ok(mut guard) = state.lock() {
                     guard.chat_commands += 1;
                 }
-                let reply_text = command_reply(trimmed, state, settings);
+                let reply_text = command_reply(trimmed, state, settings, conn.entity_id);
                 format!("{{\"text\":\"{}\"}}", json_escape(&reply_text))
             } else {
                 let text = format!("<{}> {}", conn.username, chat.message);
@@ -3059,7 +3294,7 @@ fn handle_1_20_1_play(
             if let Ok(mut guard) = state.lock() {
                 guard.chat_commands += 1;
             }
-            let reply_text = command_reply(&command.command, state, settings);
+            let reply_text = command_reply(&command.command, state, settings, conn.entity_id);
             let json_content = format!("{{\"text\":\"{}\"}}", json_escape(&reply_text));
             conn.writer.send(&SystemChat763S2C {
                 json_content,
@@ -3175,7 +3410,7 @@ fn handle_legacy_1_12_2_play(
                 if let Ok(mut guard) = state.lock() {
                     guard.chat_commands += 1;
                 }
-                let reply_text = command_reply(trimmed, state, settings);
+                let reply_text = command_reply(trimmed, state, settings, conn.entity_id);
                 let json_data = format!("{{\"text\":\"{}\"}}", json_escape(&reply_text));
                 conn.writer.send(&ChatMessage112S2C {
                     json_data,
@@ -3439,6 +3674,7 @@ fn command_reply(
     command: &str,
     state: &Arc<Mutex<VanillaState>>,
     settings: &SessionSettings,
+    entity_id: Option<i32>,
 ) -> String {
     let mut parts = command.split_whitespace();
     let token = parts
@@ -3529,6 +3765,180 @@ fn command_reply(
                 format!("[MC Hyper] /recipes {query}: 0 recipe(s) (no pack content registry)")
             }
         }
+        "inv" => {
+            let Some(id) = entity_id else {
+                return "[MC Hyper] /inv failed: no survival player".to_owned();
+            };
+            state.lock().map_or_else(
+                |_| "[MC Hyper] /inv failed: state locked".to_owned(),
+                |guard| match guard.survival.players.get(&id) {
+                    Some(p) => {
+                        let stacks: Vec<String> = p
+                            .inventory
+                            .iter()
+                            .flatten()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| format!("{}x{}", s.item_id, s.count))
+                            .collect();
+                        let non_empty = stacks.len();
+                        let detail = if stacks.is_empty() {
+                            "empty".to_owned()
+                        } else {
+                            stacks.join(", ")
+                        };
+                        format!(
+                            "[MC Hyper] /inv: health={:.1} food={} items={} slots={} [{}]",
+                            p.health,
+                            p.food,
+                            p.total_item_count(),
+                            non_empty,
+                            detail
+                        )
+                    }
+                    None => "[MC Hyper] /inv failed: no survival player".to_owned(),
+                },
+            )
+        }
+        "craft" => {
+            let recipe_arg = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            if recipe_arg.is_empty() {
+                return "[MC Hyper] /craft failed: usage /craft <planks|sticks|table|furnace|chest|torches>".to_owned();
+            }
+            let recipe = if recipe_arg == "table" {
+                "crafting_table"
+            } else {
+                recipe_arg.as_str()
+            };
+            let Some(id) = entity_id else {
+                return format!("[MC Hyper] /craft {recipe} failed: no survival player");
+            };
+            state.lock().map_or_else(
+                |_| format!("[MC Hyper] /craft {recipe} failed: state locked"),
+                |mut guard| {
+                    let Some(player) = guard.survival.players.get_mut(&id) else {
+                        return format!("[MC Hyper] /craft {recipe} failed: no survival player");
+                    };
+                    let before = player.total_item_count();
+                    match player.craft_shaped_or_shapeless(recipe) {
+                        Some(out) => format!(
+                            "[MC Hyper] /craft {recipe}: crafted {}x{} (items {}->{})",
+                            out.item_id,
+                            out.count,
+                            before,
+                            player.total_item_count()
+                        ),
+                        None => format!(
+                            "[MC Hyper] /craft {recipe} failed: missing ingredients (inventory unchanged, items={})",
+                            player.total_item_count()
+                        ),
+                    }
+                },
+            )
+        }
+        "smelt" => {
+            let Some(id) = entity_id else {
+                return "[MC Hyper] /smelt failed: no survival player".to_owned();
+            };
+            state.lock().map_or_else(
+                |_| "[MC Hyper] /smelt failed: state locked".to_owned(),
+                |mut guard| {
+                    let Some(pos) = guard
+                        .survival
+                        .players
+                        .get(&id)
+                        .map(|p| p.pos)
+                    else {
+                        return "[MC Hyper] /smelt failed: no survival player".to_owned();
+                    };
+                    let feet = BlockPos::new(
+                        floor_i32(pos[0]),
+                        floor_i32(pos[1]),
+                        floor_i32(pos[2]),
+                    );
+                    let has_iron = guard
+                        .survival
+                        .players
+                        .get(&id)
+                        .is_some_and(|p| p.count_of("minecraft:raw_iron") > 0);
+                    if !has_iron {
+                        let f: &FurnaceState = guard.survival.furnaces.get(&feet).map_or_else(
+                            || {
+                                static EMPTY_FURNACE: std::sync::OnceLock<FurnaceState> =
+                                    std::sync::OnceLock::new();
+                                EMPTY_FURNACE.get_or_init(FurnaceState::new)
+                            },
+                            |f| f,
+                        );
+                        return format!(
+                            "[MC Hyper] /smelt failed: no raw_iron (furnace at ({},{},{}) input={} fuel={} output={})",
+                            feet.x,
+                            feet.y,
+                            feet.z,
+                            f.input.as_ref().map_or("empty".into(), |s| s.item_id.clone()),
+                            f.fuel.as_ref().map_or("empty".into(), |s| s.item_id.clone()),
+                            f.output.as_ref().map_or("empty".into(), |s| s.item_id.clone()),
+                        );
+                    }
+                    // Load one raw_iron + first available fuel, then
+                    // report the furnace at the player's feet.
+                    if let Some(player) = guard.survival.players.get_mut(&id) {
+                        player.remove_item("minecraft:raw_iron", 1);
+                    }
+                    let mut fuel_name: Option<String> = None;
+                    if let Some(player) = guard.survival.players.get_mut(&id) {
+                        for cand in [
+                            "minecraft:coal",
+                            "minecraft:charcoal",
+                            "minecraft:stick",
+                            "minecraft:oak_planks",
+                        ] {
+                            if player.count_of(cand) > 0 {
+                                player.remove_item(cand, 1);
+                                fuel_name = Some(cand.to_owned());
+                                break;
+                            }
+                        }
+                    }
+                    let furnace = guard.survival.furnace_or_insert(feet);
+                    if let Some(slot) = furnace.input.as_mut() {
+                        slot.count += 1;
+                    } else {
+                        furnace.input =
+                            Some(SurvivalItemStack::new("minecraft:raw_iron", 1));
+                    }
+                    if let Some(fuel) = fuel_name {
+                        if let Some(slot) = furnace.fuel.as_mut() {
+                            slot.count += 1;
+                        } else {
+                            furnace.fuel = Some(SurvivalItemStack::new(fuel, 1));
+                        }
+                    }
+                    format!(
+                        "[MC Hyper] /smelt: furnace at ({},{},{}) input={} fuel={} output={} burn={} cook={}",
+                        feet.x,
+                        feet.y,
+                        feet.z,
+                        furnace.input.as_ref().map_or("empty".into(), |s| s.item_id.clone()),
+                        furnace.fuel.as_ref().map_or("empty".into(), |s| s.item_id.clone()),
+                        furnace.output.as_ref().map_or("empty".into(), |s| s.item_id.clone()),
+                        furnace.burn_ticks_remaining,
+                        furnace.cook_ticks,
+                    )
+                },
+            )
+        }
+        "time" => state.lock().map_or_else(
+            |_| "[MC Hyper] /time failed: state locked".to_owned(),
+            |guard| {
+                let clock = &guard.survival.clock;
+                format!(
+                    "[MC Hyper] /time: world_age={} time_of_day={} {}",
+                    clock.world_age,
+                    clock.time_of_day,
+                    if clock.is_night() { "night" } else { "day" }
+                )
+            },
+        ),
         _ => match settings.plugin_commands.get(&token) {
             Some(response) => format!("{response} (/{token} via MC Hyper plugin bridge)"),
             None => format!("command received: {command}"),
@@ -3832,6 +4242,55 @@ fn open_chest_window(state: &Arc<Mutex<VanillaState>>, conn: &mut ConnState) -> 
     slot_pkts.iter().all(|pkt| conn.writer.send(pkt))
 }
 
+/// Block name at a world position from the live chunk column (or the
+/// break/place override map), if known.
+fn block_name_at(state: &VanillaState, dim: &DimensionId, pos: BlockPos) -> Option<String> {
+    if *dim == DimensionId::overworld()
+        && let Some(entry) = state
+            .loaded_chunks
+            .get(&pos.chunk())
+            .and_then(|col| {
+                col.get_block_at(
+                    u8::try_from(pos.x.rem_euclid(16)).unwrap_or(0),
+                    pos.y,
+                    u8::try_from(pos.z.rem_euclid(16)).unwrap_or(0),
+                )
+            })
+    {
+        return Some(entry.name.clone());
+    }
+    match state.blocks_by_dim.get(dim).and_then(|m| {
+        m.get(&WireBlockPos::new(pos.x, pos.y, pos.z)).copied()
+    }) {
+        Some(0) => Some("minecraft:air".to_owned()),
+        Some(1) => Some("minecraft:stone".to_owned()),
+        Some(CHEST_BLOCK_STATE) => Some("minecraft:chest".to_owned()),
+        _ => None,
+    }
+}
+
+/// Whether the block at `(x, y, z)` is solid for dropped-item gravity.
+fn block_is_solid(state: &VanillaState, x: i32, y: i32, z: i32) -> bool {
+    match block_name_at(state, &DimensionId::overworld(), BlockPos::new(x, y, z)) {
+        Some(name) => {
+            !matches!(name.as_str(), "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air" | "minecraft:water")
+        }
+        None => false,
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn floor_i32(v: f64) -> i32 {
+    if v.is_finite() { v.floor() as i32 } else { 0 }
+}
+
+/// Player-inventory container slot for a survival inventory index:
+/// hotbar `0..9` -> `36..45`, storage `9..36` -> `9..36`.
+fn container_slot_for_inventory(idx: usize) -> i16 {
+    let wire = if idx < 9 { idx + 36 } else { idx };
+    i16::try_from(wire).unwrap_or(i16::MAX)
+}
+
 #[allow(clippy::cast_possible_truncation)]
 fn chunk_pos_for_world(x: f64, z: f64) -> ChunkPos {
     let fx = if x.is_finite() { x.floor() } else { 0.0 };
@@ -3997,6 +4456,11 @@ fn update_pose_and_broadcast(
         peer.on_ground = on_ground;
         let pos = peer.pos;
         let rot = peer.rotation;
+        if let Some(p) = new_pos
+            && let Some(sp) = guard.survival.players.get_mut(&entity_id)
+        {
+            sp.pos = p;
+        }
         let others: Vec<PeerWriter> = if settings.multiplayer_visibility {
             guard
                 .peers
@@ -4081,6 +4545,7 @@ fn handle_play_frame(
             let Ok(pkt) = SetPlayerPositionC2S::decode(&frame.payload) else {
                 return false;
             };
+            trace_player_pos(conn, pkt.x, pkt.y, pkt.z, pkt.on_ground);
             if !update_pose_and_broadcast(
                 state,
                 settings,
@@ -4097,6 +4562,7 @@ fn handle_play_frame(
             let Ok(pkt) = SetPlayerPositionAndRotationC2S::decode(&frame.payload) else {
                 return false;
             };
+            trace_player_pos(conn, pkt.x, pkt.y, pkt.z, pkt.on_ground);
             if !update_pose_and_broadcast(
                 state,
                 settings,
@@ -4128,9 +4594,16 @@ fn handle_play_frame(
             };
             if let Some(entity_id) = conn.entity_id
                 && let Ok(mut guard) = state.lock()
-                && let Some(peer) = guard.peers.get_mut(&entity_id)
             {
-                peer.selected_item_slot = i32::from(pkt.slot);
+                if let Some(peer) = guard.peers.get_mut(&entity_id) {
+                    peer.selected_item_slot = i32::from(pkt.slot);
+                }
+                if let Ok(slot) = usize::try_from(pkt.slot)
+                    && slot < 9
+                    && let Some(sp) = guard.survival.players.get_mut(&entity_id)
+                {
+                    sp.held_slot = slot;
+                }
             }
             true
         }
@@ -4166,6 +4639,18 @@ fn handle_play_frame(
             };
             let block_pos = BlockPos::new(action.location.x, action.location.y, action.location.z);
             let chunk = block_pos.chunk();
+            // Previous block name BEFORE replacing with air, for the
+            // live Survival drop (stone -> cobblestone, etc.).
+            let old_block_name = if action.status == 2 {
+                state
+                    .lock()
+                    .ok()
+                    .and_then(|g| block_name_at(&g, &conn.current_dimension, block_pos))
+            } else {
+                None
+            };
+            let mut survival_spawn: Option<SpawnEntityS2C> = None;
+            let mut survival_spawn_writers: Vec<PeerWriter> = Vec::new();
             if action.status == 2 {
                 apply_block_change(
                     state,
@@ -4206,10 +4691,40 @@ fn handle_play_frame(
                 let world_islands_us = cost_us.saturating_sub(lighting_us);
                 guard.record_chunk_activity(&conn.current_dimension, chunk, cost_us);
                 guard.record_internal_tick(world_islands_us, 0, 0, lighting_us, 0);
+                if action.status == 2
+                    && conn.current_dimension == DimensionId::overworld()
+                    && let Some(old_name) = old_block_name.as_deref()
+                    && let Some(drop_id) = guard.survival.break_block(block_pos, old_name)
+                    && let Some(drop) =
+                        guard.survival.drops.iter().find(|d| d.entity_id == drop_id)
+                {
+                    let mut uuid = [0u8; 16];
+                    uuid[12..].copy_from_slice(&drop_id.to_be_bytes());
+                    survival_spawn = Some(SpawnEntityS2C {
+                        entity_id: drop_id,
+                        entity_uuid: uuid,
+                        // 49 = minecraft:item in 1.21.1.
+                        entity_type: 49,
+                        x: drop.pos[0],
+                        y: drop.pos[1],
+                        z: drop.pos[2],
+                        pitch: 0,
+                        yaw: 0,
+                        head_yaw: 0,
+                        data: 0,
+                        vel_x: 0,
+                        vel_y: 0,
+                        vel_z: 0,
+                    });
+                    if settings.survival_broadcasts || conn.saw_real_client_config {
+                        survival_spawn_writers =
+                            guard.peers.values().map(|p| p.writer.clone()).collect();
+                    }
+                }
             }
             // Status 2 = finish destroy (block break -> air, state 0).
             // Other statuses are acknowledged without a block change.
-            if action.status == 2 {
+            let ack_ok = if action.status == 2 {
                 conn.writer.send_pair(
                     &AcknowledgeBlockChangeS2C {
                         sequence: action.sequence,
@@ -4223,7 +4738,17 @@ fn handle_play_frame(
                 conn.writer.send(&AcknowledgeBlockChangeS2C {
                     sequence: action.sequence,
                 })
+            };
+            if ack_ok
+                && let Some(spawn) = survival_spawn.as_ref()
+            {
+                for writer in &survival_spawn_writers {
+                    if !writer.send(spawn) {
+                        eprintln!("survival drop spawn broadcast to peer failed");
+                    }
+                }
             }
+            ack_ok
         }
         x if x == UseItemOnC2S::ID => {
             let op_start = Instant::now();
@@ -4367,7 +4892,7 @@ fn handle_play_frame(
                 return conn.writer.send(&reply);
             }
             let reply = SystemChatMessageS2C::from_plain_text(
-                &command_reply(&command.command, state, settings),
+                &command_reply(&command.command, state, settings, conn.entity_id),
                 false,
             );
             conn.writer.send(&reply)
@@ -4464,10 +4989,36 @@ fn handle_play_frame(
             true
         }
         x if x == InteractEntityC2S::ID => {
-            if InteractEntityC2S::decode(&frame.payload).is_ok()
-                && let Ok(mut guard) = state.lock()
-            {
-                guard.entity_interactions += 1;
+            if let Ok(pkt) = InteractEntityC2S::decode(&frame.payload) {
+                let mut health_update: Option<(PeerWriter, SetHealthS2C)> = None;
+                if let Ok(mut guard) = state.lock() {
+                    guard.entity_interactions += 1;
+                    // Attack (action kind 1) on a live peer: real
+                    // survival damage + SetHealthS2C for the victim.
+                    if matches!(pkt.action, InteractAction::Attack)
+                        && conn.entity_id.is_some_and(|self_id| self_id != pkt.entity_id)
+                    {
+                        let packet = guard.survival.players.get_mut(&pkt.entity_id).and_then(
+                            |target| {
+                                let outcome = target.apply_damage(4.0);
+                                (outcome.applied > 0.0).then_some(SetHealthS2C {
+                                    health: target.health,
+                                    food: target.food,
+                                    saturation: target.saturation,
+                                })
+                            },
+                        );
+                        if let Some(packet) = packet
+                            && let Some(peer) = guard.peers.get_mut(&pkt.entity_id)
+                        {
+                            peer.health = packet.health;
+                            health_update = Some((peer.writer.clone(), packet));
+                        }
+                    }
+                }
+                if let Some((writer, packet)) = health_update {
+                    let _ = writer.send(&packet);
+                }
             }
             true
         }
@@ -4484,6 +5035,40 @@ fn handle_play_frame(
                         peer.creative_slots.insert(pkt.slot, pkt.item);
                     } else {
                         peer.creative_slots.remove(&pkt.slot);
+                    }
+                }
+                // Mirror creative giving into the live survival
+                // inventory: container slots 36..45 are hotbar 0..9,
+                // slots 0..36 map directly.
+                if let Some(entity_id) = conn.entity_id {
+                    let inv_idx: Option<usize> = if (36..45).contains(&pkt.slot) {
+                        usize::try_from(pkt.slot - 36).ok()
+                    } else if (0..36).contains(&pkt.slot) {
+                        usize::try_from(pkt.slot).ok()
+                    } else {
+                        None
+                    };
+                    let creative_name = if pkt.item.count > 0 {
+                        pkt.item.item_id.map(|id| wire_item_id_to_name(&guard, id))
+                    } else {
+                        None
+                    };
+                    if let (Some(idx), Some(player)) =
+                        (inv_idx, guard.survival.players.get_mut(&entity_id))
+                        && let Some(slot) = player.inventory.get_mut(idx)
+                    {
+                        if pkt.item.count > 0
+                            && let Some(name) = creative_name
+                        {
+                            let count = u32::try_from(pkt.item.count).unwrap_or(0);
+                            *slot = if count == 0 {
+                                None
+                            } else {
+                                Some(SurvivalItemStack::new(name, count))
+                            };
+                        } else if pkt.item.count == 0 {
+                            *slot = None;
+                        }
                     }
                 }
             }
