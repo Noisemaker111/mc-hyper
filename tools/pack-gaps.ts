@@ -3,7 +3,7 @@
 // mods/ directory in parallel via pure-Rust mchyper-server --gap-census and
 // prints a compact ranked Pareto queue of platform bytecode-lift targets,
 // thin host-boundary APIs, unsupported opcodes, and handshake/config gaps.
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { ROOT } from "./lib/machine.ts";
 
@@ -19,7 +19,16 @@ if (args.length === 0 || args.includes("--help") || args.includes("-h")) {
   process.exit(0);
 }
 
-let bin = existsSync(releaseBin) ? releaseBin : existsSync(debugBin) ? debugBin : "";
+let bin = "";
+const hasRel = existsSync(releaseBin);
+const hasDbg = existsSync(debugBin);
+if (hasRel && hasDbg) {
+  bin = statSync(releaseBin).mtimeMs >= statSync(debugBin).mtimeMs ? releaseBin : debugBin;
+} else if (hasRel) {
+  bin = releaseBin;
+} else if (hasDbg) {
+  bin = debugBin;
+}
 if (!bin) {
   const build = Bun.spawnSync(["cargo", "build", "-p", "mchyper-server", "--quiet"], {
     cwd: ROOT,
