@@ -16,6 +16,9 @@ use mchyper_server::chaos_bench::{
     ChaosConfig, format_showcase, run_chaos_comparison, run_scaling_sweep,
 };
 use mchyper_server::mod_runtime::ModRuntime;
+use mchyper_server::pack_gap_census::{
+    PackGapOptions, format_gap_census_json, format_gap_census_report, scan_pack_gaps,
+};
 use mchyper_server::pack_runner::{
     DEFAULT_AOT_COMPILE_LIMIT, DropInOptions, DropInVanillaOptions, DropInVanillaSession,
     format_dropin_report, inspect_pack_dir, start_dropin_server_with_world_override,
@@ -38,6 +41,7 @@ const SERVE_USAGE: &str = concat!(
     "       --serve --vanilla --bind <addr> [--world <dir>] [--max-ticks <n>] [--save-world] [--multiplayer]\n",
     "       [--mod-jar <path> ...] [--live-tick] [--live-tick-ms <ms>] [--rcon-bind <addr>] [--rcon-password <secret>]\n",
     "       --doctor <pack-dir> [--map <map.jsonl>]\n",
+    "       --gap-census <pack-or-mods-dir> [--libs <libs-dir>] [--top <n>] [--json <out.json>]\n",
     "       --auto-map <pack-dir> (--out <jsonl-path> | --cache-dir <dir>) [--max-jars <n>]\n",
     "       --serve --pack <pack-dir> [--bind <addr>] [--vanilla] [--multiplayer] [--max-ticks <n>]\n",
     "       [--world <world-dir>] [--aot-limit <n>] [--aot-cache <dir>] [--auto-map-limit <n>]\n",
@@ -1203,6 +1207,67 @@ fn run_bench_scale(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_gap_census(args: &[String]) -> ExitCode {
+    let mut target: Option<PathBuf> = None;
+    let mut libs_dir: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
+    let mut top_n: usize = 15;
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        index += 1;
+        match arg {
+            "--libs" | "--json" | "--top" => {
+                let Some(value) = args.get(index) else {
+                    return usage_error(&format!("missing value for {arg}"));
+                };
+                index += 1;
+                match arg {
+                    "--libs" => libs_dir = Some(clean_cli_path(value)),
+                    "--json" => json_out = Some(clean_cli_path(value)),
+                    "--top" => match value.parse::<usize>() {
+                        Ok(n) if n > 0 => top_n = n,
+                        _ => return usage_error(&format!("invalid --top value: {value}")),
+                    },
+                    _ => {}
+                }
+            }
+            flag if flag.starts_with("--") => return usage_error(&format!("unknown flag: {flag}")),
+            path => {
+                if target.is_some() {
+                    return usage_error(&format!("unexpected extra path: {path}"));
+                }
+                target = Some(clean_cli_path(path));
+            }
+        }
+    }
+    let Some(target) = target else {
+        return usage_error("--gap-census requires <pack-or-mods-dir>");
+    };
+    let options = PackGapOptions { libs_dir, top_n };
+    match scan_pack_gaps(&target, &options) {
+        Ok(census) => {
+            if let Some(json_path) = json_out {
+                if let Some(parent) = json_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(err) = std::fs::write(&json_path, format_gap_census_json(&census)) {
+                    eprintln!("gap-census failed writing {}: {err}", json_path.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            print!("{}", format_gap_census_report(&census));
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("gap-census failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -1231,6 +1296,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         [first, ..] if first == "--doctor" => run_doctor(&args[1..]),
+        [first, ..] if first == "--gap-census" => run_gap_census(&args[1..]),
         [first, ..] if first == "--auto-map" => run_auto_map(&args[1..]),
         [first, ..] if first == "--serve" => run_serve(&args[1..]),
         [first, ..] if first == "--trace-ticks" => run_trace(&args),

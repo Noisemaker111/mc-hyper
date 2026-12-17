@@ -1,0 +1,253 @@
+//! Proof tests for the whole-pack Pareto gap census (`pack_gap_census`).
+
+use std::path::PathBuf;
+
+use mchyper_server::pack_gap_census::{
+    PackGapOptions, format_gap_census_json, format_gap_census_report, scan_pack_gaps,
+};
+
+fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for &(name, data) in entries {
+        let local_offset = out.len() as u32;
+        let name_bytes = name.as_bytes();
+        let len = data.len() as u32;
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&len.to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let central_offset = out.len() as u32;
+    let central_size = central.len() as u32;
+    let count = entries.len() as u16;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&central_size.to_le_bytes());
+    out.extend_from_slice(&central_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// Builds a minimal valid JVM 17 class with one static `()V` method and
+/// explicit external `Methodref` entries + optional Utf8 constants.
+fn build_minimal_class(
+    this_class: &str,
+    method_refs: &[(&str, &str, &str)],
+    extra_utf8: &[&str],
+    code: &[u8],
+) -> Vec<u8> {
+    let mut cp: Vec<Vec<u8>> = Vec::new();
+    let add_utf8 = |cp: &mut Vec<Vec<u8>>, s: &str| -> u16 {
+        let mut entry = vec![1u8];
+        entry.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        entry.extend_from_slice(s.as_bytes());
+        cp.push(entry);
+        cp.len() as u16
+    };
+    let add_class = |cp: &mut Vec<Vec<u8>>, name: &str| -> u16 {
+        let u = add_utf8(cp, name);
+        let mut entry = vec![7u8];
+        entry.extend_from_slice(&u.to_be_bytes());
+        cp.push(entry);
+        cp.len() as u16
+    };
+
+    let this_cls = add_class(&mut cp, this_class);
+    let super_cls = add_class(&mut cp, "java/lang/Object");
+    let code_attr_name = add_utf8(&mut cp, "Code");
+    let m_name = add_utf8(&mut cp, "run");
+    let m_desc = add_utf8(&mut cp, "()V");
+
+    for &(owner, name, desc) in method_refs {
+        let cls = add_class(&mut cp, owner);
+        let n = add_utf8(&mut cp, name);
+        let d = add_utf8(&mut cp, desc);
+        let mut nat = vec![12u8];
+        nat.extend_from_slice(&n.to_be_bytes());
+        nat.extend_from_slice(&d.to_be_bytes());
+        cp.push(nat);
+        let nat_idx = cp.len() as u16;
+        let mut mr = vec![10u8];
+        mr.extend_from_slice(&cls.to_be_bytes());
+        mr.extend_from_slice(&nat_idx.to_be_bytes());
+        cp.push(mr);
+    }
+    for &s in extra_utf8 {
+        let _ = add_utf8(&mut cp, s);
+    }
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&61u16.to_be_bytes()); // Java 17
+    out.extend_from_slice(&((cp.len() + 1) as u16).to_be_bytes());
+    for entry in cp {
+        out.extend_from_slice(&entry);
+    }
+    out.extend_from_slice(&0x0021u16.to_be_bytes()); // public super
+    out.extend_from_slice(&this_cls.to_be_bytes());
+    out.extend_from_slice(&super_cls.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // interfaces
+    out.extend_from_slice(&0u16.to_be_bytes()); // fields
+    out.extend_from_slice(&1u16.to_be_bytes()); // 1 method
+    out.extend_from_slice(&0x0009u16.to_be_bytes()); // public static
+    out.extend_from_slice(&m_name.to_be_bytes());
+    out.extend_from_slice(&m_desc.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // 1 attr: Code
+    out.extend_from_slice(&code_attr_name.to_be_bytes());
+    let attr_len = (12 + code.len()) as u32;
+    out.extend_from_slice(&attr_len.to_be_bytes());
+    out.extend_from_slice(&2u16.to_be_bytes()); // max_stack
+    out.extend_from_slice(&2u16.to_be_bytes()); // max_locals
+    out.extend_from_slice(&(code.len() as u32).to_be_bytes());
+    out.extend_from_slice(code);
+    out.extend_from_slice(&0u16.to_be_bytes()); // exception table
+    out.extend_from_slice(&0u16.to_be_bytes()); // code attrs
+    out.extend_from_slice(&0u16.to_be_bytes()); // class attrs
+    out
+}
+
+#[test]
+fn whole_pack_census_ranks_platform_liftable_host_boundary_siblings_and_libs() {
+    let unique = format!(
+        "mchyper-pack-gap-census-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let root: PathBuf = std::env::temp_dir().join(unique);
+    let mods_dir = root.join("mods");
+    let libs_dir = root.join("libraries");
+    std::fs::create_dir_all(&mods_dir).expect("mkdir mods");
+    std::fs::create_dir_all(&libs_dir).expect("mkdir libs");
+
+    // Library jar providing a real pure-Java utility class (`com/example/util/FastMath`).
+    let lib_cls = build_minimal_class("com/example/util/FastMath", &[], &[], &[0xB1]);
+    let lib_jar = build_stored_zip(&[("com/example/util/FastMath.class", &lib_cls)]);
+    std::fs::write(libs_dir.join("platform-util.jar"), lib_jar).expect("write lib jar");
+
+    // Mod A defines a sibling API class and calls FastMath (in libs),
+    // Level.getCapability (thin host boundary), client renderer (client-only),
+    // and registers a server config (`SubPack/general.toml`).
+    let mod_a_cls = build_minimal_class(
+        "mod/alpha/AlphaApi",
+        &[
+            ("com/example/util/FastMath", "clamp", "(III)I"),
+            (
+                "net/minecraft/world/level/Level",
+                "getCapability",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+            ),
+            ("net/minecraft/client/Minecraft", "getInstance", "()Ljava/lang/Object;"),
+            (
+                "net/neoforged/fml/ModContainer",
+                "registerConfig",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/String;)V",
+            ),
+        ],
+        &["SubPack/general.toml", "SubPack/client.toml"],
+        &[0xB1], // return
+    );
+    std::fs::write(
+        mods_dir.join("alpha.jar"),
+        build_stored_zip(&[("mod/alpha/AlphaApi.class", &mod_a_cls)]),
+    )
+    .expect("write alpha.jar");
+
+    // Mod B calls sibling `mod/alpha/AlphaApi`, the same FastMath class (so
+    // FastMath unlocks 2 mods!), and an unsupported opcode (`0xA8` jsr).
+    let mod_b_cls = build_minimal_class(
+        "mod/beta/BetaWorker",
+        &[
+            ("mod/alpha/AlphaApi", "run", "()V"),
+            ("com/example/util/FastMath", "lerp", "(FFF)F"),
+            ("com/example/missing/RareHelper", "ping", "()V"),
+        ],
+        &[],
+        &[0xA8, 0x00, 0x03, 0xB1], // jsr +3; return
+    );
+    std::fs::write(
+        mods_dir.join("beta.jar"),
+        build_stored_zip(&[("mod/beta/BetaWorker.class", &mod_b_cls)]),
+    )
+    .expect("write beta.jar");
+
+    let census = scan_pack_gaps(
+        &root,
+        &PackGapOptions {
+            libs_dir: Some(libs_dir),
+            top_n: 10,
+        },
+    )
+    .expect("scan pack gaps");
+
+    assert_eq!(census.jars_scanned, 2);
+    assert_eq!(census.jars_failed, 0);
+    assert_eq!(census.classes_parsed, 2);
+    assert_eq!(census.pack_defined_classes, 2);
+    assert_eq!(census.lib_indexed_classes, 1);
+    assert_eq!(census.refs_pack_sibling, 1, "Beta -> AlphaApi must resolve as sibling");
+    assert_eq!(census.refs_client_only, 1, "Minecraft client call must be excluded from server gaps");
+    assert_eq!(census.refs_thin_host_boundary, 2, "Level.getCapability + ModContainer.registerConfig");
+    assert_eq!(census.refs_platform_liftable, 3, "FastMath x2 + RareHelper x1");
+    assert_eq!(census.refs_platform_liftable_in_libs, 2, "FastMath is present in --libs");
+
+    assert_eq!(census.top_liftable_classes[0].key, "com/example/util/FastMath");
+    assert_eq!(census.top_liftable_classes[0].mods_unlocked, 2);
+    assert!(census.top_liftable_classes[0].present_in_libs);
+
+    assert_eq!(census.top_unsupported_opcodes.len(), 1);
+    assert_eq!(census.top_unsupported_opcodes[0].key, "0xA8 jsr");
+    assert_eq!(census.top_unsupported_opcodes[0].mods_unlocked, 1);
+
+    assert_eq!(census.handshake.config_register_mods, 1);
+    assert_eq!(
+        census.handshake.extracted_toml_literals,
+        vec!["SubPack/general.toml".to_owned()],
+        "client.toml must be filtered out while server toml is kept"
+    );
+
+    let report = format_gap_census_report(&census);
+    assert!(report.contains("[in-libs]"), "report must flag liftable lib classes: {report}");
+    assert!(report.contains("0xA8 jsr"), "report must show unsupported opcode: {report}");
+
+    let json = format_gap_census_json(&census);
+    assert!(json.contains("\"jars_scanned\":2"));
+    assert!(json.contains("\"refs_platform_liftable_in_libs\":2"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
