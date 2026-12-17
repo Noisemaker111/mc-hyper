@@ -16,7 +16,7 @@
 //! live in the in-memory world overlay for the session; pack mode does
 //! not save back into the existing folder.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -49,6 +49,7 @@ pub use mchyper_mmt::pack_pipeline::{
 };
 use mchyper_mmt::plugin_bridge::{PluginRegistry, parse_plugin_jar};
 
+pub use crate::pack_data_sync::discover_dynamic_item_server_configs;
 use crate::server::{HyperServer, ServerConfig, StreamConfig};
 use crate::vanilla_session::{VanillaSessionConfig, VanillaSessionServer};
 use crate::world_store::WorldStore;
@@ -57,115 +58,6 @@ use crate::world_store::WorldStore;
 pub const DROPIN_SPAWN_SEED: u64 = 0x5EED_1211;
 /// Chunk radius generated/streamed around spawn for a fresh world.
 pub const DROPIN_SPAWN_RADIUS: i32 = 2;
-
-/// Structurally discovers per-item server config names without rescanning
-/// mod jars: collects `<prefix>_` patterns observed in nested
-/// `<pack>/config/<dir>/<prefix>_*.toml` files (skipping client, common,
-/// and startup configs), then maps every registry item, block, and recipe
-/// id/result `<ns>:<path>` whose path starts with an observed prefix to
-/// `<ns>/<path>.toml`.
-pub fn discover_dynamic_item_server_configs(
-    pack_dir: &Path,
-    registry: &PackContentRegistry,
-) -> Vec<String> {
-    let mut prefixes = BTreeSet::new();
-    collect_nested_config_prefixes(&pack_dir.join("config"), &mut prefixes);
-    if prefixes.is_empty() {
-        return Vec::new();
-    }
-    let mut configs = BTreeSet::new();
-    for id in &registry.items {
-        register_dynamic_server_config(id, &prefixes, &mut configs);
-    }
-    for id in &registry.blocks {
-        register_dynamic_server_config(id, &prefixes, &mut configs);
-    }
-    for recipe in &registry.recipes {
-        register_dynamic_server_config(&recipe.id, &prefixes, &mut configs);
-        register_dynamic_server_config(&recipe.result_item, &prefixes, &mut configs);
-    }
-    configs.into_iter().collect()
-}
-
-fn register_dynamic_server_config(
-    id: &str,
-    prefixes: &BTreeSet<String>,
-    configs: &mut BTreeSet<String>,
-) {
-    let Some((namespace, path)) = id.split_once(':') else {
-        return;
-    };
-    if namespace.is_empty()
-        || namespace.starts_with('#')
-        || path.is_empty()
-        || !prefixes
-            .iter()
-            .any(|prefix| path.starts_with(prefix.as_str()))
-    {
-        return;
-    }
-    configs.insert(format!("{namespace}/{path}.toml"));
-}
-
-fn collect_nested_config_prefixes(config_dir: &Path, out: &mut BTreeSet<String>) {
-    let Ok(entries) = std::fs::read_dir(config_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            walk_nested_config_prefixes(&path, 1, out);
-        }
-    }
-}
-
-fn walk_nested_config_prefixes(dir: &Path, depth: usize, out: &mut BTreeSet<String>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if depth < 4 {
-                walk_nested_config_prefixes(&path, depth + 1, out);
-            }
-            continue;
-        }
-        if !path.is_file() {
-            continue;
-        }
-        let Some(file_name) = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-        else {
-            continue;
-        };
-        let lower = file_name.to_ascii_lowercase();
-        let Some(stem) = lower.strip_suffix(".toml") else {
-            continue;
-        };
-        if is_non_server_config_stem(stem) {
-            continue;
-        }
-        let Some(prefix_end) = stem.find('_') else {
-            continue;
-        };
-        if prefix_end == 0 || prefix_end + 1 >= stem.len() {
-            continue;
-        }
-        out.insert(stem[..=prefix_end].to_owned());
-    }
-}
-
-fn is_non_server_config_stem(stem: &str) -> bool {
-    matches!(stem, "client" | "common" | "startup")
-        || stem.ends_with("-client")
-        || stem.ends_with("_client")
-        || stem.ends_with("-common")
-        || stem.ends_with("_common")
-        || stem.ends_with("-startup")
-        || stem.ends_with("_startup")
-}
 
 /// Parsed subset of a standard `server.properties` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
