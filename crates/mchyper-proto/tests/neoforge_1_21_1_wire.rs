@@ -11,17 +11,18 @@ use mchyper_proto::ProtoError;
 use mchyper_proto::codec::WireWriter;
 use mchyper_proto::neoforge_1_21_1::{
     CHANNEL_COMMON_REGISTER, CHANNEL_COMMON_VERSION, CHANNEL_NEOFORGE_CONFIG_FILE,
-    CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED, CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
-    CHANNEL_NEOFORGE_KNOWN_DATA_MAPS, CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY,
-    CHANNEL_NEOFORGE_MODDED_NETWORK_QUERY, CHANNEL_NEOFORGE_MODDED_NETWORK_SETUP,
-    CHANNEL_NEOFORGE_NETWORK, CHANNEL_NEOFORGE_REGISTER, CHANNEL_NEOFORGE_SYNC_TIERS,
-    COMMON_PROTOCOL_CONFIGURATION, COMMON_PROTOCOL_PLAY, CommonRegisterPayload,
-    CommonVersionPayload, ConfigFilePayload, ConnectionProtocol,
-    FrozenRegistrySyncCompletedPayload, FrozenRegistrySyncStartPayload, KnownDataMapKey,
-    KnownRegistryDataMapsPayload, KnownRegistryDataMapsReplyPayload, ModdedNetworkComponent,
-    ModdedNetworkPayload, ModdedNetworkQueryPayload, ModdedNetworkSetupPayload, NetworkChannel,
-    NetworkChannelEntry, PacketFlow, neoforge_1_21_1_config_handshake_burst,
-    neoforge_1_21_1_negotiated_burst,
+    CHANNEL_NEOFORGE_FROZEN_REGISTRY, CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED,
+    CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START, CHANNEL_NEOFORGE_KNOWN_DATA_MAPS,
+    CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY, CHANNEL_NEOFORGE_MODDED_NETWORK_QUERY,
+    CHANNEL_NEOFORGE_MODDED_NETWORK_SETUP, CHANNEL_NEOFORGE_NETWORK, CHANNEL_NEOFORGE_REGISTER,
+    CHANNEL_NEOFORGE_SYNC_TIERS, COMMON_PROTOCOL_CONFIGURATION, COMMON_PROTOCOL_PLAY,
+    CommonRegisterPayload, CommonVersionPayload, ConfigFilePayload, ConnectionProtocol,
+    FrozenRegistryPayload, FrozenRegistrySyncCompletedPayload, FrozenRegistrySyncStartPayload,
+    KnownDataMapKey, KnownRegistryDataMapsPayload, KnownRegistryDataMapsReplyPayload,
+    ModdedNetworkComponent, ModdedNetworkPayload, ModdedNetworkQueryPayload,
+    ModdedNetworkSetupPayload, NetworkChannel, NetworkChannelEntry, PacketFlow,
+    neoforge_1_21_1_config_handshake_burst, neoforge_1_21_1_negotiated_burst,
+    neoforge_1_21_1_negotiated_burst_with_configs,
 };
 use mchyper_proto::plugin_channel::CustomPayloadPacket;
 
@@ -89,6 +90,7 @@ fn channel_constants_are_exact_neoforge_21_1_267() {
         "neoforge:known_registry_data_maps_reply"
     );
     assert_eq!(CHANNEL_NEOFORGE_CONFIG_FILE, "neoforge:config_file");
+    assert_eq!(CHANNEL_NEOFORGE_FROZEN_REGISTRY, "neoforge:frozen_registry");
     assert_eq!(
         CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
         "neoforge:frozen_registry_sync_start"
@@ -594,6 +596,7 @@ fn negotiated_burst_puts_network_first_and_echoes_offered_sync_channels() {
             CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED,
             CHANNEL_NEOFORGE_KNOWN_DATA_MAPS,
             CHANNEL_NEOFORGE_CONFIG_FILE,
+            CHANNEL_NEOFORGE_CONFIG_FILE,
         ],
         "neoforge:network must precede every modded payload"
     );
@@ -625,6 +628,14 @@ fn negotiated_burst_puts_network_first_and_echoes_offered_sync_channels() {
         KnownRegistryDataMapsPayload::decode(&burst[5].data),
         Ok(KnownRegistryDataMapsPayload::default())
     );
+    let neoforge_config =
+        ConfigFilePayload::decode(&burst[6].data).expect("decode neoforge-server.toml");
+    assert_eq!(neoforge_config.file_name, "neoforge-server.toml");
+    assert_eq!(neoforge_config.contents, b"\n");
+    let play_mod_config =
+        ConfigFilePayload::decode(&burst[7].data).expect("decode mymod-server.toml");
+    assert_eq!(play_mod_config.file_name, "mymod-server.toml");
+    assert_eq!(play_mod_config.contents, b"\n");
 
     // Without frozen/known offers, only network + c:version + c:register.
     let bare = ModdedNetworkQueryPayload::from_configuration_and_play(vec![], vec![]);
@@ -962,4 +973,398 @@ fn truncated_invalid_bool_and_invalid_ordinals_are_rejected() {
     assert!(KnownRegistryDataMapsPayload::decode(&[0x80]).is_err());
     assert!(ConfigFilePayload::decode(&[0x80]).is_err());
     assert!(FrozenRegistrySyncStartPayload::decode(&[0x80]).is_err());
+    assert!(FrozenRegistryPayload::decode(&[0x80]).is_err());
+}
+
+#[test]
+fn frozen_registry_roundtrips_and_rejects_invalid_input() {
+    let value = FrozenRegistryPayload {
+        registry_name: "minecraft:item".to_owned(),
+        ids: vec![
+            (0, "minecraft:air".to_owned()),
+            (1, "alpha:widget".to_owned()),
+            (42, "beta:gadget".to_owned()),
+        ],
+        aliases: vec![
+            ("alpha:old_widget".to_owned(), "alpha:widget".to_owned()),
+            ("beta:old_gadget".to_owned(), "beta:gadget".to_owned()),
+        ],
+    };
+    check(
+        &value,
+        FrozenRegistryPayload::encode,
+        FrozenRegistryPayload::decode,
+        FrozenRegistryPayload::to_custom_payload,
+        CHANNEL_NEOFORGE_FROZEN_REGISTRY,
+    );
+    assert_eq!(
+        FrozenRegistryPayload::decode(&value.encode()),
+        Ok(value.clone())
+    );
+
+    // Exact bytes: registry string, id count + (VarInt id, string)
+    // pairs, alias count + (from string, to string) pairs.
+    let mut w = WireWriter::new();
+    w.write_string("minecraft:item");
+    w.write_varint(1);
+    w.write_varint(7);
+    w.write_string("alpha:widget");
+    w.write_varint(1);
+    w.write_string("alpha:old_widget");
+    w.write_string("alpha:widget");
+    let one = FrozenRegistryPayload {
+        registry_name: "minecraft:item".to_owned(),
+        ids: vec![(7, "alpha:widget".to_owned())],
+        aliases: vec![(
+            "alpha:old_widget".to_owned(),
+            "alpha:widget".to_owned(),
+        )],
+    };
+    assert_eq!(one.encode(), w.into_bytes());
+
+    // Negative id.
+    let mut w = WireWriter::new();
+    w.write_string("minecraft:item");
+    w.write_varint(1);
+    w.write_varint(-1);
+    w.write_string("alpha:widget");
+    w.write_varint(0);
+    assert_eq!(
+        FrozenRegistryPayload::decode(&w.into_bytes()),
+        Err(ProtoError::InvalidData)
+    );
+
+    // Duplicate numeric id.
+    let mut w = WireWriter::new();
+    w.write_string("minecraft:item");
+    w.write_varint(2);
+    w.write_varint(5);
+    w.write_string("alpha:widget");
+    w.write_varint(5);
+    w.write_string("alpha:other");
+    w.write_varint(0);
+    assert_eq!(
+        FrozenRegistryPayload::decode(&w.into_bytes()),
+        Err(ProtoError::InvalidData)
+    );
+
+    // Negative ids and aliases counts.
+    let mut w = WireWriter::new();
+    w.write_string("minecraft:item");
+    w.write_varint(-1);
+    assert_eq!(
+        FrozenRegistryPayload::decode(&w.into_bytes()),
+        Err(ProtoError::InvalidData)
+    );
+    let mut w = WireWriter::new();
+    w.write_string("minecraft:item");
+    w.write_varint(0);
+    w.write_varint(-2);
+    assert_eq!(
+        FrozenRegistryPayload::decode(&w.into_bytes()),
+        Err(ProtoError::InvalidData)
+    );
+
+    // Invalid registry name, id name, and alias endpoints. Encode
+    // fails closed, and a hand-built body carrying the same invalid
+    // identifier is rejected by decode with InvalidData.
+    for bad_registry in ["item", "", "ns:", ":item", "ns:a:b"] {
+        let bad = FrozenRegistryPayload {
+            registry_name: bad_registry.to_owned(),
+            ..FrozenRegistryPayload::default()
+        };
+        assert!(
+            FrozenRegistryPayload::decode(&bad.encode()).is_err(),
+            "registry {bad_registry:?} must be rejected"
+        );
+        assert!(bad.try_encode().is_err());
+        let mut w = WireWriter::new();
+        w.write_string(bad_registry);
+        w.write_varint(0);
+        w.write_varint(0);
+        assert_eq!(
+            FrozenRegistryPayload::decode(&w.into_bytes()),
+            Err(ProtoError::InvalidData),
+            "hand-built registry {bad_registry:?} must be rejected"
+        );
+    }
+    let bad_id = FrozenRegistryPayload {
+        registry_name: "minecraft:item".to_owned(),
+        ids: vec![(1, "not_namespaced".to_owned())],
+        aliases: Vec::new(),
+    };
+    assert!(FrozenRegistryPayload::decode(&bad_id.encode()).is_err());
+    assert!(bad_id.try_encode().is_err());
+    let mut w = WireWriter::new();
+    w.write_string("minecraft:item");
+    w.write_varint(1);
+    w.write_varint(1);
+    w.write_string("not_namespaced");
+    w.write_varint(0);
+    assert_eq!(
+        FrozenRegistryPayload::decode(&w.into_bytes()),
+        Err(ProtoError::InvalidData)
+    );
+    for (from, to) in [
+        ("bad", "alpha:widget"),
+        ("alpha:old", "bad"),
+        ("alpha:old", "ns:a:b"),
+    ] {
+        let bad_alias = FrozenRegistryPayload {
+            registry_name: "minecraft:item".to_owned(),
+            ids: Vec::new(),
+            aliases: vec![(from.to_owned(), to.to_owned())],
+        };
+        assert!(FrozenRegistryPayload::decode(&bad_alias.encode()).is_err());
+        assert!(bad_alias.try_encode().is_err());
+        let mut w = WireWriter::new();
+        w.write_string("minecraft:item");
+        w.write_varint(0);
+        w.write_varint(1);
+        w.write_string(from);
+        w.write_string(to);
+        assert_eq!(
+            FrozenRegistryPayload::decode(&w.into_bytes()),
+            Err(ProtoError::InvalidData)
+        );
+    }
+
+    // Duplicate alias keys.
+    let mut w = WireWriter::new();
+    w.write_string("minecraft:item");
+    w.write_varint(0);
+    w.write_varint(2);
+    w.write_string("alpha:old");
+    w.write_string("alpha:new");
+    w.write_string("alpha:old");
+    w.write_string("alpha:other");
+    assert_eq!(
+        FrozenRegistryPayload::decode(&w.into_bytes()),
+        Err(ProtoError::InvalidData)
+    );
+    let duplicate_alias = FrozenRegistryPayload {
+        registry_name: "minecraft:item".to_owned(),
+        ids: Vec::new(),
+        aliases: vec![
+            ("alpha:old".to_owned(), "alpha:new".to_owned()),
+            ("alpha:old".to_owned(), "alpha:other".to_owned()),
+        ],
+    };
+    assert!(duplicate_alias.try_encode().is_err());
+
+    // Negative id on encode fails closed to an empty (undecodable) body.
+    let negative_id = FrozenRegistryPayload {
+        registry_name: "minecraft:item".to_owned(),
+        ids: vec![(-3, "alpha:widget".to_owned())],
+        aliases: Vec::new(),
+    };
+    assert!(negative_id.try_encode().is_err());
+    assert!(FrozenRegistryPayload::decode(&negative_id.encode()).is_err());
+    // Duplicate numeric id on encode also fails closed.
+    let duplicate_id = FrozenRegistryPayload {
+        registry_name: "minecraft:item".to_owned(),
+        ids: vec![
+            (1, "alpha:widget".to_owned()),
+            (1, "alpha:other".to_owned()),
+        ],
+        aliases: Vec::new(),
+    };
+    assert!(duplicate_id.try_encode().is_err());
+    assert!(FrozenRegistryPayload::decode(&duplicate_id.encode()).is_err());
+
+    // Truncation and trailing bytes.
+    for prefix_len in [1, 2, 4, 8] {
+        if prefix_len < value.encode().len() {
+            assert!(
+                FrozenRegistryPayload::decode(&value.encode()[..prefix_len]).is_err(),
+                "truncated to {prefix_len} bytes must be rejected"
+            );
+        }
+    }
+    let mut trailing = value.encode();
+    trailing.push(0x00);
+    assert_eq!(
+        FrozenRegistryPayload::decode(&trailing),
+        Err(ProtoError::TrailingBytes)
+    );
+}
+
+#[test]
+fn negotiated_burst_derives_server_configs_structurally_from_offered_channels() {
+    let query = ModdedNetworkQueryPayload::from_configuration_and_play(
+        vec![
+            component(
+                "neoforge:config_file",
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+            component("alpha:sync", "1", None, true),
+            component("c:core", "1", None, true),
+            component("neoforge:extra", "1", None, true),
+            component("minecraft:brand", "1", None, true),
+        ],
+        vec![
+            component(
+                "gamma:play_sync",
+                "1",
+                Some(PacketFlow::Serverbound),
+                true,
+            ),
+            component("alpha:other", "2", None, true),
+        ],
+    );
+    let burst = neoforge_1_21_1_negotiated_burst(&query);
+    let configs: Vec<ConfigFilePayload> = burst
+        .iter()
+        .filter(|packet| packet.channel == CHANNEL_NEOFORGE_CONFIG_FILE)
+        .map(|packet| ConfigFilePayload::decode(&packet.data).expect("decode config file"))
+        .collect();
+    let names: Vec<&str> = configs
+        .iter()
+        .map(|config| config.file_name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "neoforge-server.toml",
+            "alpha-server.toml",
+            "gamma-server.toml"
+        ]
+    );
+    assert!(configs.iter().all(|config| config.contents == b"\n"));
+
+    // Explicit disk configs override generated defaults and add
+    // additional `*-server.toml` files; frozen registries populate the
+    // sync-start access list and are followed by each payload then the
+    // completed marker.
+    let extra_configs = vec![
+        ConfigFilePayload {
+            file_name: "alpha-server.toml".to_owned(),
+            contents: b"enabled = true\n".to_vec(),
+        },
+        ConfigFilePayload {
+            file_name: "delta-server.toml".to_owned(),
+            contents: b"x = 1\n".to_vec(),
+        },
+    ];
+    let frozen = vec![FrozenRegistryPayload {
+        registry_name: "alpha:widget".to_owned(),
+        ids: vec![
+            (0, "alpha:widget".to_owned()),
+            (1, "alpha:gadget".to_owned()),
+        ],
+        aliases: vec![(
+            "alpha:old_widget".to_owned(),
+            "alpha:widget".to_owned(),
+        )],
+    }];
+    let query_with_frozen = ModdedNetworkQueryPayload::from_configuration_and_play(
+        vec![
+            component(
+                "neoforge:config_file",
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+            component(
+                CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+            component(
+                CHANNEL_NEOFORGE_FROZEN_REGISTRY,
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+        ],
+        vec![],
+    );
+    let burst = neoforge_1_21_1_negotiated_burst_with_configs(
+        &query_with_frozen,
+        &extra_configs,
+        &frozen,
+    );
+    let channels: Vec<&str> = burst.iter().map(|p| p.channel.as_str()).collect();
+    assert_eq!(
+        channels,
+        vec![
+            CHANNEL_NEOFORGE_NETWORK,
+            CHANNEL_COMMON_VERSION,
+            CHANNEL_COMMON_REGISTER,
+            CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
+            CHANNEL_NEOFORGE_FROZEN_REGISTRY,
+            CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED,
+            CHANNEL_NEOFORGE_CONFIG_FILE,
+            CHANNEL_NEOFORGE_CONFIG_FILE,
+            CHANNEL_NEOFORGE_CONFIG_FILE,
+        ]
+    );
+    assert_eq!(
+        FrozenRegistrySyncStartPayload::decode(&burst[3].data),
+        Ok(FrozenRegistrySyncStartPayload {
+            to_access: vec!["alpha:widget".to_owned()],
+        })
+    );
+    assert_eq!(
+        FrozenRegistryPayload::decode(&burst[4].data),
+        Ok(frozen[0].clone())
+    );
+    assert_eq!(
+        FrozenRegistrySyncCompletedPayload::decode(&burst[5].data),
+        Ok(FrozenRegistrySyncCompletedPayload)
+    );
+    let emitted: Vec<ConfigFilePayload> = burst[6..]
+        .iter()
+        .map(|packet| ConfigFilePayload::decode(&packet.data).expect("decode config"))
+        .collect();
+    assert_eq!(
+        emitted,
+        vec![
+            ConfigFilePayload {
+                file_name: "neoforge-server.toml".to_owned(),
+                contents: b"\n".to_vec(),
+            },
+            ConfigFilePayload {
+                file_name: "alpha-server.toml".to_owned(),
+                contents: b"enabled = true\n".to_vec(),
+            },
+            ConfigFilePayload {
+                file_name: "delta-server.toml".to_owned(),
+                contents: b"x = 1\n".to_vec(),
+            },
+        ]
+    );
+
+    // Frozen registries are not sent unless the client offered the
+    // frozen-registry channel; the access list stays empty.
+    let query_no_frozen_channel = ModdedNetworkQueryPayload::from_configuration_and_play(
+        vec![component(
+            CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
+            "1",
+            Some(PacketFlow::Clientbound),
+            true,
+        )],
+        vec![],
+    );
+    let burst = neoforge_1_21_1_negotiated_burst_with_configs(
+        &query_no_frozen_channel,
+        &[],
+        &frozen,
+    );
+    assert!(
+        burst
+            .iter()
+            .all(|packet| packet.channel != CHANNEL_NEOFORGE_FROZEN_REGISTRY)
+    );
+    assert_eq!(
+        FrozenRegistrySyncStartPayload::decode(&burst[3].data),
+        Ok(FrozenRegistrySyncStartPayload::default())
+    );
+    assert_eq!(
+        FrozenRegistrySyncCompletedPayload::decode(&burst[4].data),
+        Ok(FrozenRegistrySyncCompletedPayload)
+    );
 }

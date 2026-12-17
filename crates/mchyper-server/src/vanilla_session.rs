@@ -80,10 +80,13 @@ use mchyper_proto::packets::{
     StatusRequest, StatusResponse, SynchronizePlayerPosition,
 };
 use mchyper_proto::neoforge_1_21_1::{
+    CHANNEL_NEOFORGE_CONFIG_FILE, CHANNEL_NEOFORGE_FROZEN_REGISTRY,
     CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED, CHANNEL_NEOFORGE_KNOWN_DATA_MAPS,
     CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY, CHANNEL_NEOFORGE_NETWORK, CommonRegisterPayload,
-    CommonVersionPayload, FrozenRegistrySyncCompletedPayload, KnownRegistryDataMapsPayload,
-    KnownRegistryDataMapsReplyPayload, ModdedNetworkQueryPayload, neoforge_1_21_1_negotiated_burst,
+    CommonVersionPayload, ConfigFilePayload, ConnectionProtocol, FrozenRegistryPayload,
+    FrozenRegistrySyncCompletedPayload, KnownRegistryDataMapsPayload,
+    KnownRegistryDataMapsReplyPayload, ModdedNetworkQueryPayload,
+    neoforge_1_21_1_negotiated_burst_with_configs,
 };
 use mchyper_proto::plugin_channel::{
     CustomPayloadPacket, decode_register_channels, encode_register_channels,
@@ -432,6 +435,9 @@ struct SessionSettings {
     multiplayer_visibility: bool,
     survival_broadcasts: bool,
     world_dir: PathBuf,
+    /// Original configured pack/world directory (`None` for a generated
+    /// temp world); used to discover on-disk server configs.
+    configured_world_dir: Option<PathBuf>,
     own_world: bool,
     region_dir: PathBuf,
     flush_lock: Arc<Mutex<()>>,
@@ -1181,6 +1187,7 @@ impl VanillaSessionServer {
             multiplayer_visibility: config.multiplayer_visibility,
             survival_broadcasts: config.survival_broadcasts,
             world_dir: world_dir.clone(),
+            configured_world_dir: config.world_dir.clone(),
             own_world,
             region_dir: region_dir.clone(),
             flush_lock: Arc::clone(&flush_lock),
@@ -2218,13 +2225,115 @@ fn handle_legacy_configuration_custom_payload(
     true
 }
 
+fn is_core_config_namespace(namespace: &str) -> bool {
+    matches!(namespace, "minecraft" | "neoforge" | "c")
+}
+
+/// Collects unique non-core namespaces offered across every protocol
+/// in `query`.
+fn collect_query_config_namespaces(
+    query: &ModdedNetworkQueryPayload,
+    out: &mut BTreeSet<String>,
+) {
+    for (_, components) in &query.by_protocol {
+        for component in components {
+            if let Some((namespace, _)) = component.id.split_once(':') {
+                let namespace = namespace.trim();
+                if !namespace.is_empty() && !is_core_config_namespace(namespace) {
+                    out.insert(namespace.to_owned());
+                }
+            }
+        }
+    }
+}
+
+/// Reads `*-server.toml` files directly inside `dir`, sorted by name.
+fn read_server_toml_dir(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            if !name.ends_with("-server.toml") {
+                return None;
+            }
+            Some((name, path))
+        })
+        .collect();
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    files
+        .into_iter()
+        .filter_map(|(name, path)| std::fs::read(&path).ok().map(|bytes| (name, bytes)))
+        .collect()
+}
+
+/// Structurally discovers every server config file to sync to a
+/// NeoForge client: `neoforge-server.toml`, `<ns>-server.toml` for every
+/// non-core namespace offered in `query` or present in the pack content
+/// registry, then real on-disk `*-server.toml` files from
+/// `<world_dir>/serverconfig/` (highest precedence) and
+/// `<world_dir>/../defaultconfigs/`.
+fn discover_neoforge_config_payloads(
+    settings: &SessionSettings,
+    query: &ModdedNetworkQueryPayload,
+) -> Vec<ConfigFilePayload> {
+    let mut configs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    configs.insert("neoforge-server.toml".to_owned(), b"\n".to_vec());
+    let mut namespaces = BTreeSet::new();
+    collect_query_config_namespaces(query, &mut namespaces);
+    for namespace in collect_mod_namespaces(settings.content_registry.as_deref()) {
+        if !is_core_config_namespace(&namespace) {
+            namespaces.insert(namespace);
+        }
+    }
+    for namespace in namespaces {
+        configs
+            .entry(format!("{namespace}-server.toml"))
+            .or_insert_with(|| b"\n".to_vec());
+    }
+    if let Some(configured_world_dir) = settings.configured_world_dir.as_deref() {
+        if let Some(parent) = configured_world_dir.parent() {
+            for (name, bytes) in read_server_toml_dir(&parent.join("defaultconfigs")) {
+                configs.insert(name, bytes);
+            }
+        }
+        for (name, bytes) in read_server_toml_dir(&configured_world_dir.join("serverconfig")) {
+            configs.insert(name, bytes);
+        }
+    }
+    configs
+        .into_iter()
+        .map(|(file_name, contents)| ConfigFilePayload { file_name, contents })
+        .collect()
+}
+
 /// Sends the NeoForge negotiation burst answering a client's
 /// `neoforge:register` query: `neoforge:network` first, then
 /// `c:version` + `c:register`, plus an empty frozen-registry sync
 /// pair and/or empty known-data-maps payload when the client offered
-/// those channels. Marks `neoforge_setup_sent` on success.
-fn send_neoforge_negotiation(conn: &mut ConnState, query: &ModdedNetworkQueryPayload) -> bool {
-    for packet in neoforge_1_21_1_negotiated_burst(query) {
+/// those channels, and `neoforge-server.toml` plus structurally
+/// derived/on-disk `<ns>-server.toml` files when it offered
+/// `neoforge:config_file`. Marks `neoforge_setup_sent` on success.
+fn send_neoforge_negotiation(
+    settings: &SessionSettings,
+    conn: &mut ConnState,
+    query: &ModdedNetworkQueryPayload,
+) -> bool {
+    let extra_configs = if query.offers(
+        ConnectionProtocol::Configuration,
+        CHANNEL_NEOFORGE_CONFIG_FILE,
+    ) {
+        discover_neoforge_config_payloads(settings, query)
+    } else {
+        Vec::new()
+    };
+    for packet in neoforge_1_21_1_negotiated_burst_with_configs(query, &extra_configs, &[]) {
         let label = match packet.channel.as_str() {
             x if x == CHANNEL_NEOFORGE_NETWORK => "neoforge_network_sent",
             x if x == CHANNEL_COMMON_VERSION_NAME => "c_version_sent",
@@ -2232,7 +2341,9 @@ fn send_neoforge_negotiation(conn: &mut ConnState, query: &ModdedNetworkQueryPay
             x if x == CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED => {
                 "neoforge_frozen_registry_sync_completed_sent"
             }
+            x if x == CHANNEL_NEOFORGE_FROZEN_REGISTRY => "neoforge_frozen_registry_sent",
             x if x == CHANNEL_NEOFORGE_KNOWN_DATA_MAPS => "neoforge_known_registry_data_maps_sent",
+            x if x == CHANNEL_NEOFORGE_CONFIG_FILE => "neoforge_config_file_sent",
             _ => "neoforge_setup_sent",
         };
         trace_wire(format!(
@@ -2255,6 +2366,35 @@ fn send_neoforge_negotiation(conn: &mut ConnState, query: &ModdedNetworkQueryPay
                 "neoforge_network channel={} user={}",
                 packet.channel, conn.username
             ));
+        }
+        if packet.channel == CHANNEL_NEOFORGE_CONFIG_FILE
+            && let Ok(config) = ConfigFilePayload::decode(&packet.data)
+        {
+            trace_wire(format!(
+                "neoforge_config_file file_name={} bytes={} channel={} user={}",
+                config.file_name,
+                config.contents.len(),
+                packet.channel,
+                conn.username
+            ));
+        }
+        if packet.channel == CHANNEL_NEOFORGE_FROZEN_REGISTRY {
+            match FrozenRegistryPayload::decode(&packet.data) {
+                Ok(registry) => trace_wire(format!(
+                    "neoforge_frozen_registry registry={} ids={} aliases={} channel={} user={}",
+                    registry.registry_name,
+                    registry.ids.len(),
+                    registry.aliases.len(),
+                    packet.channel,
+                    conn.username
+                )),
+                Err(_) => trace_wire(format!(
+                    "neoforge_frozen_registry channel={} len={} user={}",
+                    packet.channel,
+                    packet.data.len(),
+                    conn.username
+                )),
+            }
         }
         if !conn
             .writer
@@ -2388,7 +2528,9 @@ fn handle_configuration_custom_payload(
                 advertised.extend(query.offered_ids());
                 record_negotiated_channels(state, conn, &advertised);
                 conn.neoforge_query = Some(query.clone());
-                if !conn.neoforge_setup_sent && !send_neoforge_negotiation(conn, &query) {
+                if !conn.neoforge_setup_sent
+                    && !send_neoforge_negotiation(settings, conn, &query)
+                {
                     return false;
                 }
                 if conn.phase == Phase::AwaitKnownPacks && conn.select_known_packs_received {

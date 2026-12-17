@@ -35,7 +35,13 @@
 //! - `neoforge:config_file`: file-name string + VarInt-length byte array.
 //! - `neoforge:frozen_registry_sync_start`: VarInt count + registry
 //!   identifier strings; empty is `[0x00]`.
+//! - `neoforge:frozen_registry`: registry identifier string + VarInt id
+//!   count + `(VarInt numeric_id, resource-location name)` pairs +
+//!   VarInt alias count + `(resource-location from, resource-location
+//!   to)` pairs.
 //! - `neoforge:frozen_registry_sync_completed`: empty (0 bytes).
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ProtoError;
 use crate::codec::{WireReader, WireWriter};
@@ -59,6 +65,8 @@ pub const CHANNEL_NEOFORGE_KNOWN_DATA_MAPS: &str = "neoforge:known_registry_data
 pub const CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY: &str = "neoforge:known_registry_data_maps_reply";
 /// NeoForge config file channel (S2C).
 pub const CHANNEL_NEOFORGE_CONFIG_FILE: &str = "neoforge:config_file";
+/// NeoForge frozen registry payload channel (S2C).
+pub const CHANNEL_NEOFORGE_FROZEN_REGISTRY: &str = "neoforge:frozen_registry";
 /// NeoForge frozen registry sync start channel (S2C).
 pub const CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START: &str = "neoforge:frozen_registry_sync_start";
 /// NeoForge frozen registry sync completed channel (S2C/C2S).
@@ -973,6 +981,116 @@ impl ConfigFilePayload {
     }
 }
 
+/// `neoforge:frozen_registry` payload: one registry's frozen contents
+/// (numeric id -> resource-location entries plus alias remappings).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct FrozenRegistryPayload {
+    /// Registry identifier (`ns:path`).
+    pub registry_name: String,
+    /// `(numeric_id, resource_location)` entries, in wire order.
+    pub ids: Vec<(i32, String)>,
+    /// `(from, to)` alias remappings, in wire order.
+    pub aliases: Vec<(String, String)>,
+}
+
+impl FrozenRegistryPayload {
+    /// Channel this payload travels on.
+    pub const CHANNEL: &'static str = CHANNEL_NEOFORGE_FROZEN_REGISTRY;
+
+    fn validate(&self) -> Result<(), ProtoError> {
+        if !is_namespaced(&self.registry_name) {
+            return Err(ProtoError::InvalidData);
+        }
+        let mut seen_ids = BTreeSet::new();
+        for (id, name) in &self.ids {
+            if *id < 0 || !is_namespaced(name) || !seen_ids.insert(*id) {
+                return Err(ProtoError::InvalidData);
+            }
+        }
+        let mut seen_aliases = BTreeSet::new();
+        for (from, to) in &self.aliases {
+            if !is_namespaced(from) || !is_namespaced(to) || !seen_aliases.insert(from.as_str()) {
+                return Err(ProtoError::InvalidData);
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates and encodes the raw payload body (no channel string, no
+    /// frame), rejecting invalid identifiers, negative or duplicate
+    /// numeric ids, and duplicate alias keys.
+    pub fn try_encode(&self) -> Result<Vec<u8>, ProtoError> {
+        self.validate()?;
+        let mut w = WireWriter::new();
+        w.write_string(&self.registry_name);
+        write_count(&mut w, self.ids.len());
+        for (id, name) in &self.ids {
+            w.write_varint(*id);
+            w.write_string(name);
+        }
+        write_count(&mut w, self.aliases.len());
+        for (from, to) in &self.aliases {
+            w.write_string(from);
+            w.write_string(to);
+        }
+        Ok(w.into_bytes())
+    }
+
+    /// Encodes the raw payload body (no channel string, no frame). An
+    /// invalid payload fails closed to an empty body, which [`Self::decode`]
+    /// rejects.
+    pub fn encode(&self) -> Vec<u8> {
+        self.try_encode().unwrap_or_default()
+    }
+
+    /// Decodes a raw payload body produced by [`Self::encode`],
+    /// rejecting truncation, negative counts, negative or duplicate
+    /// numeric ids, invalid identifiers, duplicate alias keys, and
+    /// trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut r = WireReader::new(bytes);
+        let registry_name = read_namespaced(&mut r)?;
+        let id_count = read_count(&mut r)?;
+        let mut ids = Vec::new();
+        let mut seen_ids = BTreeSet::new();
+        for _ in 0..id_count {
+            let id = r.read_varint()?;
+            if id < 0 || !seen_ids.insert(id) {
+                return Err(ProtoError::InvalidData);
+            }
+            let name = read_namespaced(&mut r)?;
+            ids.push((id, name));
+        }
+        let alias_count = read_count(&mut r)?;
+        let mut aliases = Vec::new();
+        let mut seen_aliases = BTreeSet::new();
+        for _ in 0..alias_count {
+            let from = read_namespaced(&mut r)?;
+            if !seen_aliases.insert(from.clone()) {
+                return Err(ProtoError::InvalidData);
+            }
+            let to = read_namespaced(&mut r)?;
+            aliases.push((from, to));
+        }
+        finish(&r)?;
+        Ok(Self {
+            registry_name,
+            ids,
+            aliases,
+        })
+    }
+
+    /// Wraps the payload as a custom payload on [`Self::CHANNEL`].
+    pub fn to_custom_payload(&self) -> CustomPayloadPacket {
+        CustomPayloadPacket::new(Self::CHANNEL, self.encode())
+    }
+
+    /// Channel this payload travels on.
+    pub fn channel(&self) -> &'static str {
+        Self::CHANNEL
+    }
+}
+
 /// `neoforge:frozen_registry_sync_start` payload: the registries whose
 /// frozen contents are about to be synced.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
@@ -1055,17 +1173,61 @@ impl FrozenRegistrySyncCompletedPayload {
     }
 }
 
+/// Whether `namespace` is a core namespace whose server config is never
+/// derived from custom mod channels.
+fn is_core_namespace(namespace: &str) -> bool {
+    matches!(namespace, "minecraft" | "neoforge" | "c")
+}
+
+/// Unique non-core namespaces offered across every protocol in `query`,
+/// sorted deterministically.
+fn offered_non_core_namespaces(query: &ModdedNetworkQueryPayload) -> BTreeSet<String> {
+    let mut namespaces = BTreeSet::new();
+    for (_, components) in &query.by_protocol {
+        for component in components {
+            if let Some((namespace, _)) = component.id.split_once(':') {
+                let namespace = namespace.trim();
+                if !namespace.is_empty() && !is_core_namespace(namespace) {
+                    namespaces.insert(namespace.to_owned());
+                }
+            }
+        }
+    }
+    namespaces
+}
+
 /// Builds the ordered S2C Configuration custom-payload burst that
 /// answers a client's [`ModdedNetworkQueryPayload`]:
 /// `neoforge:network` first (a client disconnects if any modded
 /// payload arrives before negotiation), then `c:version` and
 /// `c:register` for the configuration protocol. When the client
 /// offered `neoforge:frozen_registry_sync_start` in its configuration
-/// components, an empty frozen-registry sync start + completed pair
-/// follows; when it offered `neoforge:known_registry_data_maps`, an
-/// empty known-data-maps payload follows.
+/// components, a frozen-registry sync start + completed pair follows
+/// (empty by default, retaining the client's local registry ids); when
+/// it offered `neoforge:known_registry_data_maps`, an empty
+/// known-data-maps payload follows. When it offered
+/// `neoforge:config_file`, `neoforge-server.toml` plus one
+/// `<ns>-server.toml` for every unique non-core namespace offered in
+/// any protocol follows, each with minimal newline contents so
+/// NeoForge loads the mod's `ModConfigSpec` defaults cleanly.
 pub fn neoforge_1_21_1_negotiated_burst(
     query: &ModdedNetworkQueryPayload,
+) -> Vec<CustomPayloadPacket> {
+    neoforge_1_21_1_negotiated_burst_with_configs(query, &[], &[])
+}
+
+/// Like [`neoforge_1_21_1_negotiated_burst`], but merges explicit
+/// `extra_configs` (for example real `<world>/serverconfig` and
+/// `<pack>/defaultconfigs` files read from disk, keyed by file name,
+/// overriding the minimal defaults) and, when `frozen_registries` is
+/// non-empty and the client offered both
+/// `neoforge:frozen_registry_sync_start` and
+/// `neoforge:frozen_registry`, sends a populated sync start, each
+/// frozen registry payload, then the completed marker.
+pub fn neoforge_1_21_1_negotiated_burst_with_configs(
+    query: &ModdedNetworkQueryPayload,
+    extra_configs: &[ConfigFilePayload],
+    frozen_registries: &[FrozenRegistryPayload],
 ) -> Vec<CustomPayloadPacket> {
     let setup = ModdedNetworkPayload::from_query(query);
     let mut burst = vec![
@@ -1074,12 +1236,33 @@ pub fn neoforge_1_21_1_negotiated_burst(
         CommonRegisterPayload::configuration(setup.channel_ids(ConnectionProtocol::Configuration))
             .to_custom_payload(),
     ];
-    if query.offers(
+    let offers_frozen_start = query.offers(
         ConnectionProtocol::Configuration,
         CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
-    ) {
-        burst.push(FrozenRegistrySyncStartPayload::default().to_custom_payload());
-        burst.push(FrozenRegistrySyncCompletedPayload.to_custom_payload());
+    );
+    let offers_frozen_registry = query.offers(
+        ConnectionProtocol::Configuration,
+        CHANNEL_NEOFORGE_FROZEN_REGISTRY,
+    );
+    if offers_frozen_start {
+        if !frozen_registries.is_empty() && offers_frozen_registry {
+            let mut to_access = Vec::new();
+            for registry in frozen_registries {
+                if !to_access.contains(&registry.registry_name) {
+                    to_access.push(registry.registry_name.clone());
+                }
+            }
+            burst.push(
+                FrozenRegistrySyncStartPayload { to_access }.to_custom_payload(),
+            );
+            for registry in frozen_registries {
+                burst.push(registry.to_custom_payload());
+            }
+            burst.push(FrozenRegistrySyncCompletedPayload.to_custom_payload());
+        } else {
+            burst.push(FrozenRegistrySyncStartPayload::default().to_custom_payload());
+            burst.push(FrozenRegistrySyncCompletedPayload.to_custom_payload());
+        }
     }
     if query.offers(
         ConnectionProtocol::Configuration,
@@ -1091,13 +1274,36 @@ pub fn neoforge_1_21_1_negotiated_burst(
         ConnectionProtocol::Configuration,
         CHANNEL_NEOFORGE_CONFIG_FILE,
     ) {
-        burst.push(
-            ConfigFilePayload {
-                file_name: "neoforge-server.toml".to_owned(),
-                contents: b"\n".to_vec(),
+        let mut configs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        configs.insert("neoforge-server.toml".to_owned(), b"\n".to_vec());
+        for namespace in offered_non_core_namespaces(query) {
+            configs
+                .entry(format!("{namespace}-server.toml"))
+                .or_insert_with(|| b"\n".to_vec());
+        }
+        for extra in extra_configs {
+            if !extra.file_name.is_empty() {
+                configs.insert(extra.file_name.clone(), extra.contents.clone());
             }
-            .to_custom_payload(),
-        );
+        }
+        if let Some(contents) = configs.remove("neoforge-server.toml") {
+            burst.push(
+                ConfigFilePayload {
+                    file_name: "neoforge-server.toml".to_owned(),
+                    contents,
+                }
+                .to_custom_payload(),
+            );
+        }
+        for (file_name, contents) in configs {
+            burst.push(
+                ConfigFilePayload {
+                    file_name,
+                    contents,
+                }
+                .to_custom_payload(),
+            );
+        }
     }
     burst
 }

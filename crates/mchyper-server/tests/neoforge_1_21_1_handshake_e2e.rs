@@ -352,6 +352,15 @@ fn neoforge_1_21_1_configuration_handshake_reaches_live_play() {
         ConfigFilePayload::decode(&config_file.data).expect("decode neoforge:config_file");
     assert_eq!(parsed_config.file_name, "neoforge-server.toml");
 
+    // The Play custom channel `mymod:play_sync` structurally derives
+    // `mymod-server.toml` (no hardcoded mod names anywhere).
+    let mod_config_file = client.read_custom();
+    assert_eq!(mod_config_file.channel, CHANNEL_NEOFORGE_CONFIG_FILE);
+    let parsed_mod_config =
+        ConfigFilePayload::decode(&mod_config_file.data).expect("decode mymod config_file");
+    assert_eq!(parsed_mod_config.file_name, "mymod-server.toml");
+    assert_eq!(parsed_mod_config.contents, b"\n");
+
     // Client-side handshake replies are accepted silently (no bogus
     // minecraft:register echo): the next server packets must be the
     // registries after SelectKnownPacks, proving nothing extra queued.
@@ -418,6 +427,215 @@ fn neoforge_1_21_1_configuration_handshake_reaches_live_play() {
         "offered sync channel recorded: {negotiated:?}"
     );
     server.shutdown();
+}
+
+#[test]
+fn modded_client_offering_custom_play_channel_receives_both_server_configs_and_enters_play() {
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig::default())
+        .expect("start server");
+    let addr = server.addr();
+    let chunk_count = server.chunk_packets().len();
+    assert!(chunk_count > 0);
+    let mut client = Client::connect(addr);
+
+    let packs = login_to_configuration(&mut client, addr, "ModdedConfigSteve", 34);
+
+    client.send_custom(&brand_payload("neoforge"));
+    let query = client.read_custom();
+    assert_eq!(query.channel, CHANNEL_NEOFORGE_REGISTER);
+    assert_eq!(query.data, vec![0x00]);
+
+    let client_query = ModdedNetworkQueryPayload::from_configuration_and_play(
+        vec![
+            component(
+                "neoforge:config_file",
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+            component(
+                CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            ),
+            component(
+                CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED,
+                "1",
+                None,
+                true,
+            ),
+        ],
+        vec![component(
+            "mymod:play_sync",
+            "1",
+            Some(PacketFlow::Clientbound),
+            true,
+        )],
+    );
+    client.send_custom(&client_query.to_custom_payload());
+
+    let network_packet = client.read_custom();
+    assert_eq!(network_packet.channel, CHANNEL_NEOFORGE_NETWORK);
+    let setup =
+        ModdedNetworkPayload::decode(&network_packet.data).expect("decode neoforge:network");
+    assert!(setup.offers(ConnectionProtocol::Configuration, "neoforge:config_file"));
+    assert!(setup.offers(ConnectionProtocol::Play, "mymod:play_sync"));
+
+    let version_packet = client.read_custom();
+    assert_eq!(version_packet.channel, CHANNEL_COMMON_VERSION);
+    let register_packet = client.read_custom();
+    assert_eq!(register_packet.channel, CHANNEL_COMMON_REGISTER);
+
+    let frozen_start = client.read_custom();
+    assert_eq!(
+        frozen_start.channel,
+        CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START
+    );
+    assert_eq!(frozen_start.data, vec![0x00]);
+    let frozen_completed = client.read_custom();
+    assert_eq!(
+        frozen_completed.channel,
+        CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED
+    );
+    assert!(frozen_completed.data.is_empty());
+
+    let mut synced_configs = std::collections::BTreeMap::new();
+    for _ in 0..2 {
+        let config_file = client.read_custom();
+        assert_eq!(config_file.channel, CHANNEL_NEOFORGE_CONFIG_FILE);
+        let parsed = ConfigFilePayload::decode(&config_file.data).expect("decode config_file");
+        synced_configs.insert(parsed.file_name, parsed.contents);
+    }
+    assert_eq!(
+        synced_configs.get("neoforge-server.toml").map(Vec::as_slice),
+        Some(b"\n".as_slice())
+    );
+    assert_eq!(
+        synced_configs.get("mymod-server.toml").map(Vec::as_slice),
+        Some(b"\n".as_slice()),
+        "custom Play channel must derive mymod-server.toml: {synced_configs:?}"
+    );
+
+    client.send_custom(&CommonVersionPayload::default().to_custom_payload());
+    client.send_custom(
+        &CommonRegisterPayload::configuration(vec![CHANNEL_NEOFORGE_NETWORK.to_owned()])
+            .to_custom_payload(),
+    );
+    client.send_custom(&FrozenRegistrySyncCompletedPayload.to_custom_payload());
+
+    client.send(&SelectKnownPacksC2S { packs });
+    read_registries_tags_finish(&mut client);
+    client.send(&AcknowledgeFinishConfiguration);
+
+    let sync = read_play_burst(&mut client, chunk_count);
+    assert_eq!((sync.x, sync.y, sync.z), (0.5, 82.0, 0.5));
+    assert!(
+        server
+            .negotiated_channels()
+            .contains(&"mymod:play_sync".to_owned()),
+        "custom play channel recorded as negotiated"
+    );
+    server.shutdown();
+}
+
+#[test]
+fn disk_server_configs_are_synced_with_real_bytes() {
+    let unique = format!(
+        "mchyper-neoforge-config-sync-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let pack_root = std::env::temp_dir().join(unique);
+    let pack_world = pack_root.join("world");
+    let serverconfig = pack_world.join("serverconfig");
+    let defaultconfigs = pack_root.join("defaultconfigs");
+    std::fs::create_dir_all(&serverconfig).expect("create serverconfig");
+    std::fs::create_dir_all(&defaultconfigs).expect("create defaultconfigs");
+    // Serverconfig overrides defaultconfigs for the same file name.
+    std::fs::write(
+        serverconfig.join("mymod-server.toml"),
+        b"source = \"serverconfig\"\n",
+    )
+    .expect("write serverconfig file");
+    std::fs::write(
+        defaultconfigs.join("mymod-server.toml"),
+        b"source = \"defaultconfigs\"\n",
+    )
+    .expect("write defaultconfigs file");
+    std::fs::write(
+        defaultconfigs.join("other-server.toml"),
+        b"source = \"default-only\"\n",
+    )
+    .expect("write default-only file");
+
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        world_dir: Some(pack_world.clone()),
+        read_only_pack: true,
+        ..VanillaSessionConfig::default()
+    })
+    .expect("start server");
+    let addr = server.addr();
+    let chunk_count = server.chunk_packets().len();
+    let mut client = Client::connect(addr);
+    let packs = login_to_configuration(&mut client, addr, "DiskConfigSteve", 35);
+
+    client.send_custom(&brand_payload("neoforge"));
+    let _query = client.read_custom();
+    let client_query = ModdedNetworkQueryPayload::from_configuration_and_play(
+        vec![component(
+            "neoforge:config_file",
+            "1",
+            Some(PacketFlow::Clientbound),
+            true,
+        )],
+        vec![component(
+            "mymod:play_sync",
+            "1",
+            Some(PacketFlow::Clientbound),
+            true,
+        )],
+    );
+    client.send_custom(&client_query.to_custom_payload());
+
+    let network_packet = client.read_custom();
+    assert_eq!(network_packet.channel, CHANNEL_NEOFORGE_NETWORK);
+    let _version = client.read_custom();
+    let _register = client.read_custom();
+
+    // Query-derived `mymod-server.toml` + disk `other-server.toml` +
+    // `neoforge-server.toml`: three config files total.
+    let mut synced_configs = std::collections::BTreeMap::new();
+    for _ in 0..3 {
+        let config_file = client.read_custom();
+        assert_eq!(config_file.channel, CHANNEL_NEOFORGE_CONFIG_FILE);
+        let parsed = ConfigFilePayload::decode(&config_file.data).expect("decode config_file");
+        synced_configs.insert(parsed.file_name, parsed.contents);
+    }
+    assert_eq!(
+        synced_configs.get("neoforge-server.toml").map(Vec::as_slice),
+        Some(b"\n".as_slice())
+    );
+    assert_eq!(
+        synced_configs.get("mymod-server.toml").map(Vec::as_slice),
+        Some(b"source = \"serverconfig\"\n".as_slice()),
+        "serverconfig bytes must win over defaultconfigs and defaults: {synced_configs:?}"
+    );
+    assert_eq!(
+        synced_configs.get("other-server.toml").map(Vec::as_slice),
+        Some(b"source = \"default-only\"\n".as_slice())
+    );
+
+    client.send(&SelectKnownPacksC2S { packs });
+    read_registries_tags_finish(&mut client);
+    client.send(&AcknowledgeFinishConfiguration);
+    let sync = read_play_burst(&mut client, chunk_count);
+    assert_eq!((sync.x, sync.y, sync.z), (0.5, 82.0, 0.5));
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&pack_root);
 }
 
 #[test]
