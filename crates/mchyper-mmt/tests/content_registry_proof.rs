@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use mchyper_mmt::content_registry::{
-    compute_pack_content_fingerprint, extract_pack_content_registry,
-    load_or_extract_pack_content_registry, PackContentRegistry, RecipeIndex,
+    PackContentRegistry, RecipeIndex, compute_pack_content_fingerprint,
+    extract_pack_content_registry, extract_pack_content_registry_with_base_jars,
+    load_or_extract_pack_content_registry, load_or_extract_pack_content_registry_with_base_jars,
 };
 
 // ------------------------------------------------------------ zip writer
@@ -640,6 +641,288 @@ fn cache_dir_inside_pack_fails_closed_with_invalid_input() {
     }
 
     assert!(!nested_nonexistent.exists(), "must never create cache inside pack");
+    cleanup(&root);
+}
+
+// ------------------------------------------------------------ base JAR ingestion
+
+#[test]
+fn base_jar_ingestion_last_writer_wins_and_cache_invalidation() {
+    let root = temp_dir("base-jars");
+    let cache_dir = cache_dir_for("base-jars");
+    let base_dir = root.join("base");
+    std::fs::create_dir_all(&base_dir).expect("create base dir");
+    let base_jar = base_dir.join("server-mojang.jar");
+    write_stored_zip(
+        &base_jar,
+        &[
+            (
+                "data/minecraft/recipe/override_me.json",
+                br#"{"type":"minecraft:crafting_shaped","pattern":["A"],"key":{"A":{"item":"minecraft:stone"}},"result":{"id":"minecraft:stone","count":1}}"#,
+            ),
+            (
+                "data/minecraft/recipe/base_smelt.json",
+                br#"{"type":"minecraft:smelting","ingredient":{"item":"minecraft:raw_iron"},"result":{"id":"minecraft:iron_ingot","count":1}}"#,
+            ),
+            (
+                "data/minecraft/tags/block/mining.json",
+                br##"{"values":["minecraft:stone","#minecraft:ores"]}"##,
+            ),
+            (
+                "data/minecraft/tags/block/ores.json",
+                br#"{"values":["minecraft:iron_ore","minecraft:coal_ore"]}"#,
+            ),
+            (
+                "data/minecraft/tags/item/planks.json",
+                br#"{"values":["minecraft:oak_planks","minecraft:birch_planks"]}"#,
+            ),
+            (
+                "data/minecraft/tags/item/wood.json",
+                br##"{"values":["#minecraft:planks","minecraft:oak_log"]}"##,
+            ),
+            (
+                "data/minecraft/tags/fluid/water.json",
+                br#"{"values":["minecraft:water","minecraft:flowing_water"]}"#,
+            ),
+            (
+                "data/minecraft/tags/fluid/lava.json",
+                br#"{"values":["minecraft:lava","minecraft:flowing_lava"]}"#,
+            ),
+        ],
+    );
+    write_stored_zip(
+        &root.join("mods").join("override.jar"),
+        &[
+            (
+                "data/minecraft/recipe/override_me.json",
+                br#"{"type":"minecraft:crafting_shaped","pattern":["BB","BB"],"key":{"B":{"item":"minecraft:oak_planks"}},"result":{"id":"minecraft:chest","count":2}}"#,
+            ),
+            (
+                "data/minecraft/tags/item/planks.json",
+                br#"{"values":["minecraft:spruce_planks","minecraft:oak_planks"]}"#,
+            ),
+        ],
+    );
+
+    let missing = base_dir.join("missing.jar");
+    let registry = extract_pack_content_registry_with_base_jars(&root, &[base_jar.clone(), missing])
+        .expect("extract base + pack");
+    assert_eq!(registry.jars_scanned, 2, "missing base JAR silently skipped");
+    assert_eq!(registry.unparseable_recipes, 0);
+    assert_eq!(registry.recipes.len(), 2, "override deduped by id");
+    let ids: Vec<&str> = registry.recipes.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["minecraft:base_smelt", "minecraft:override_me"]);
+
+    let overridden = registry
+        .recipes
+        .iter()
+        .find(|r| r.id == "minecraft:override_me")
+        .expect("override recipe");
+    assert_eq!(overridden.result_item, "minecraft:chest");
+    assert_eq!(overridden.result_count, 2);
+    assert_eq!(overridden.ingredient_keys, ["minecraft:oak_planks"]);
+    let pattern = registry
+        .shaped_patterns
+        .get("minecraft:override_me")
+        .expect("winning shaped pattern");
+    assert_eq!((pattern.width, pattern.height), (2, 2));
+    assert!(
+        pattern
+            .cells
+            .iter()
+            .all(|cell| cell == &["minecraft:oak_planks".to_owned()]),
+        "shaped pattern must belong to the winning override recipe: {pattern:?}"
+    );
+    let smelt = registry
+        .recipes
+        .iter()
+        .find(|r| r.id == "minecraft:base_smelt")
+        .expect("base smelting recipe");
+    assert_eq!(smelt.result_item, "minecraft:iron_ingot");
+    assert_eq!(smelt.ingredient_keys, ["minecraft:raw_iron"]);
+
+    assert_eq!(
+        registry.tags.get("item/minecraft:planks"),
+        Some(&vec![
+            "minecraft:birch_planks".to_owned(),
+            "minecraft:oak_planks".to_owned(),
+            "minecraft:spruce_planks".to_owned(),
+        ]),
+        "tags union base + pack values sorted/deduped"
+    );
+    assert_eq!(
+        registry.resolve_block_tag("#minecraft:mining"),
+        ["minecraft:coal_ore", "minecraft:iron_ore", "minecraft:stone"]
+    );
+    assert_eq!(
+        registry.resolve_tag("block", "minecraft:mining"),
+        ["minecraft:coal_ore", "minecraft:iron_ore", "minecraft:stone"]
+    );
+    assert_eq!(
+        registry.resolve_item_tag("#minecraft:wood"),
+        [
+            "minecraft:birch_planks",
+            "minecraft:oak_log",
+            "minecraft:oak_planks",
+            "minecraft:spruce_planks",
+        ]
+    );
+    assert_eq!(
+        registry.resolve_fluid_tag("#minecraft:water"),
+        ["minecraft:flowing_water", "minecraft:water"]
+    );
+    assert_eq!(
+        registry.resolve_fluid_tag("minecraft:lava"),
+        ["minecraft:flowing_lava", "minecraft:lava"]
+    );
+
+    // Cache: cold miss -> warm hit, then base JAR change invalidates.
+    let single_base = std::slice::from_ref(&base_jar);
+    let cold = load_or_extract_pack_content_registry_with_base_jars(&root, single_base, &cache_dir)
+        .expect("cold base cache load");
+    assert!(!cold.cache_hit, "first run must miss");
+    assert_eq!(cold.registry.recipes.len(), 2);
+    let warm = load_or_extract_pack_content_registry_with_base_jars(&root, single_base, &cache_dir)
+        .expect("warm base cache load");
+    assert!(warm.cache_hit, "second run must hit");
+    assert_registry_fields_equal(&cold.registry, &warm.registry);
+
+    write_stored_zip(
+        &base_jar,
+        &[
+            (
+                "data/minecraft/recipe/override_me.json",
+                br#"{"type":"minecraft:crafting_shaped","pattern":["A"],"key":{"A":{"item":"minecraft:stone"}},"result":{"id":"minecraft:stone","count":1}}"#,
+            ),
+            (
+                "data/minecraft/recipe/base_smelt.json",
+                br#"{"type":"minecraft:smelting","ingredient":{"item":"minecraft:raw_iron"},"result":{"id":"minecraft:gold_ingot","count":1}}"#,
+            ),
+            (
+                "data/minecraft/recipe/base_extra.json",
+                br#"{"type":"minecraft:smelting","ingredient":{"item":"minecraft:raw_copper"},"result":{"id":"minecraft:copper_ingot","count":1}}"#,
+            ),
+            (
+                "data/minecraft/tags/item/planks.json",
+                br#"{"values":["minecraft:oak_planks","minecraft:birch_planks"]}"#,
+            ),
+        ],
+    );
+    let changed = load_or_extract_pack_content_registry_with_base_jars(&root, single_base, &cache_dir)
+        .expect("reload after base change");
+    assert!(!changed.cache_hit, "changed base JAR must invalidate cache");
+    assert!(
+        changed
+            .registry
+            .recipes
+            .iter()
+            .any(|r| r.id == "minecraft:base_extra")
+    );
+    assert!(
+        changed
+            .registry
+            .recipes
+            .iter()
+            .any(|r| r.id == "minecraft:base_smelt" && r.result_item == "minecraft:gold_ingot")
+    );
+
+    // Adding a second base JAR path to the slice also changes the key.
+    let second_jar = base_dir.join("extra-universal.jar");
+    write_stored_zip(
+        &second_jar,
+        &[(
+            "data/minecraft/recipe/extra_smelt.json",
+            br#"{"type":"minecraft:smelting","ingredient":{"item":"minecraft:sand"},"result":{"id":"minecraft:glass","count":1}}"#,
+        )],
+    );
+    let two_base = [base_jar.clone(), second_jar];
+    let expanded = load_or_extract_pack_content_registry_with_base_jars(&root, &two_base, &cache_dir)
+        .expect("reload after adding base");
+    assert!(!expanded.cache_hit, "added base JAR must invalidate cache");
+    assert_eq!(expanded.registry.jars_scanned, 3);
+    assert!(
+        expanded
+            .registry
+            .recipes
+            .iter()
+            .any(|r| r.id == "minecraft:extra_smelt")
+    );
+
+    cleanup(&cache_dir);
+    cleanup(&root);
+}
+
+fn find_real_server_mojang_jar() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(var) {
+            candidates.push(
+                PathBuf::from(home)
+                    .join(".mmt")
+                    .join("packs")
+                    .join("minecraft")
+                    .join("1.21.1")
+                    .join("server-mojang.jar"),
+            );
+        }
+    }
+    candidates.push(PathBuf::from(
+        "/srv/t3/.mmt/packs/minecraft/1.21.1/server-mojang.jar",
+    ));
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+#[test]
+fn real_vanilla_1_21_1_server_jar_extraction_proof() {
+    let Some(jar) = find_real_server_mojang_jar() else {
+        println!(
+            "content_registry: real_vanilla_1_21_1 skipped (server-mojang.jar absent on this host)"
+        );
+        return;
+    };
+    let root = temp_dir("real-vanilla-base");
+    let registry = extract_pack_content_registry_with_base_jars(&root, std::slice::from_ref(&jar))
+        .expect("extract real 1.21.1 server-mojang.jar");
+    print_summary("minecraft-1.21.1-server-mojang", &registry);
+    assert_eq!(registry.jars_scanned, 1);
+    assert!(registry.recipes.len() >= 1_000, "recipes={}", registry.recipes.len());
+    assert!(registry.tags.len() >= 150, "tags={}", registry.tags.len());
+    assert_eq!(
+        registry.unparseable_recipes, 0,
+        "all real 1.21.1 recipe JSONs must parse"
+    );
+    assert!(
+        registry
+            .recipes
+            .iter()
+            .any(|r| r.id == "minecraft:oak_planks" && r.result_item == "minecraft:oak_planks")
+    );
+    assert!(registry.tags.contains_key("block/minecraft:mineable/pickaxe"));
+    assert!(registry.tags.contains_key("item/minecraft:planks"));
+    assert!(registry.tags.contains_key("fluid/minecraft:water"));
+    let planks = registry.resolve_item_tag("#minecraft:planks");
+    assert!(
+        planks.iter().any(|id| id == "minecraft:oak_planks"),
+        "recursive item tag resolution: {} ids",
+        planks.len()
+    );
+    let pickaxe = registry.resolve_block_tag("#minecraft:mineable/pickaxe");
+    assert!(
+        pickaxe.iter().any(|id| id == "minecraft:stone"),
+        "recursive block tag resolution: {} ids",
+        pickaxe.len()
+    );
+    assert_eq!(
+        registry.resolve_fluid_tag("#minecraft:water"),
+        ["minecraft:flowing_water", "minecraft:water"]
+    );
+    println!(
+        "real_vanilla_1_21_1: recipes={} tags={} blocks={} items={}",
+        registry.recipes.len(),
+        registry.tags.len(),
+        registry.blocks.len(),
+        registry.items.len()
+    );
     cleanup(&root);
 }
 

@@ -82,19 +82,21 @@ pub struct PackContentRegistry {
 }
 
 impl PackContentRegistry {
-    /// Recursively resolves an item tag reference (`#minecraft:planks`
-    /// or `minecraft:planks`) through `self.tags` under
-    /// `item/<ns>:<path>`, with a cycle guard. Returns sorted, deduped
-    /// concrete item ids (never `#...` references).
-    pub fn resolve_item_tag(&self, tag_ref: &str) -> Vec<String> {
+    /// Recursively resolves a tag reference (`#minecraft:planks` or
+    /// `minecraft:planks`) of `kind` (`block`, `item`, `fluid`, ...)
+    /// through `self.tags` under `<kind>/<ns>:<path>`, with a cycle
+    /// guard. Returns sorted, deduped concrete ids (never `#...`
+    /// references).
+    pub fn resolve_tag(&self, kind: &str, tag_ref: &str) -> Vec<String> {
         let mut visited: BTreeSet<String> = BTreeSet::new();
         let mut out: BTreeSet<String> = BTreeSet::new();
-        self.resolve_item_tag_inner(tag_ref, &mut visited, &mut out);
+        self.resolve_tag_inner(kind, tag_ref, &mut visited, &mut out);
         out.into_iter().collect()
     }
 
-    fn resolve_item_tag_inner(
+    fn resolve_tag_inner(
         &self,
+        kind: &str,
         tag_ref: &str,
         visited: &mut BTreeSet<String>,
         out: &mut BTreeSet<String>,
@@ -103,17 +105,35 @@ impl PackContentRegistry {
         if bare.is_empty() || !visited.insert(bare.to_owned()) {
             return;
         }
-        let key = format!("item/{bare}");
+        let key = format!("{kind}/{bare}");
         let Some(values) = self.tags.get(&key) else {
             return;
         };
         for value in values {
             if let Some(nested) = value.strip_prefix('#') {
-                self.resolve_item_tag_inner(nested, visited, out);
+                self.resolve_tag_inner(kind, nested, visited, out);
             } else if !value.is_empty() {
                 out.insert(value.clone());
             }
         }
+    }
+
+    /// Recursively resolves an item tag reference through `item/*`
+    /// tags. Returns sorted, deduped concrete item ids.
+    pub fn resolve_item_tag(&self, tag_ref: &str) -> Vec<String> {
+        self.resolve_tag("item", tag_ref)
+    }
+
+    /// Recursively resolves a block tag reference through `block/*`
+    /// tags. Returns sorted, deduped concrete block ids.
+    pub fn resolve_block_tag(&self, tag_ref: &str) -> Vec<String> {
+        self.resolve_tag("block", tag_ref)
+    }
+
+    /// Recursively resolves a fluid tag reference through `fluid/*`
+    /// tags. Returns sorted, deduped concrete fluid ids.
+    pub fn resolve_fluid_tag(&self, tag_ref: &str) -> Vec<String> {
+        self.resolve_tag("fluid", tag_ref)
     }
 
     /// Resolves one recipe ingredient key: `#tag` expands recursively
@@ -188,12 +208,17 @@ impl RecipeIndex {
 
 // ------------------------------------------------------------ partial
 
+#[derive(Debug, Clone)]
+struct ScannedRecipe {
+    recipe: RecipeEntry,
+    pattern: Option<ShapedRecipePattern>,
+}
+
 #[derive(Debug, Default)]
 struct Partial {
     blocks: BTreeSet<String>,
     items: BTreeSet<String>,
-    recipes: Vec<RecipeEntry>,
-    shaped_patterns: BTreeMap<String, ShapedRecipePattern>,
+    recipes: Vec<ScannedRecipe>,
     tags: BTreeMap<String, BTreeSet<String>>,
     dimensions: BTreeSet<String>,
     loot_tables: BTreeSet<String>,
@@ -205,7 +230,6 @@ impl Partial {
         self.blocks.extend(other.blocks);
         self.items.extend(other.items);
         self.recipes.extend(other.recipes);
-        self.shaped_patterns.extend(other.shaped_patterns);
         for (key, values) in other.tags {
             self.tags.entry(key).or_default().extend(values);
         }
@@ -418,10 +442,7 @@ fn scan_archive_bytes(jar: &[u8], out: &mut Partial) {
         match kind {
             EntryKind::Recipe => match parse_recipe_with_pattern(&id, &entry_bytes) {
                 Some((recipe, pattern)) => {
-                    if let Some(pattern) = pattern {
-                        out.shaped_patterns.insert(recipe.id.clone(), pattern);
-                    }
-                    out.recipes.push(recipe);
+                    out.recipes.push(ScannedRecipe { recipe, pattern });
                 }
                 None => out.unparseable_recipes += 1,
             },
@@ -714,10 +735,7 @@ fn scan_loose_dir(dir: &Path, out: &mut Partial) {
                 match kind {
                     EntryKind::Recipe => match parse_recipe_with_pattern(&id, &bytes) {
                         Some((recipe, pattern)) => {
-                            if let Some(pattern) = pattern {
-                                out.shaped_patterns.insert(recipe.id.clone(), pattern);
-                            }
-                            out.recipes.push(recipe);
+                            out.recipes.push(ScannedRecipe { recipe, pattern });
                         }
                         None => out.unparseable_recipes += 1,
                     },
@@ -738,7 +756,7 @@ fn scan_loose_dir(dir: &Path, out: &mut Partial) {
 /// Result of loading a pack content registry from disk cache or
 /// extracting it fresh on cache miss.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CachedContentResult {
+pub struct CachedPackContentRegistry {
     /// Extracted or cached pack content registry.
     pub registry: PackContentRegistry,
     /// `true` when served from a valid on-disk cache file.
@@ -748,6 +766,9 @@ pub struct CachedContentResult {
     /// Wall time of the load-or-extract call in milliseconds.
     pub elapsed_ms: u64,
 }
+
+/// Backward-compatible alias for the cached registry result.
+pub type CachedContentResult = CachedPackContentRegistry;
 
 /// Discovers `.jar` / `.zip` archives and `datapacks` directories under
 /// `pack_or_mods_dir`, matching the exact traversal of
@@ -839,6 +860,17 @@ fn modified_timestamp(meta: &std::fs::Metadata) -> (u8, u64, u32) {
 /// discovered `.jar` / datapack `.zip` / loose datapack `.json` files
 /// under `pack_or_mods_dir` using `(relative_path, size, mtime)`.
 pub fn compute_pack_content_fingerprint(pack_or_mods_dir: &Path) -> Result<[u8; 32], io::Error> {
+    compute_pack_content_fingerprint_with_base_jars(pack_or_mods_dir, &[])
+}
+
+/// Computes the pack fingerprint plus `(path, size, mtime)` for every
+/// existing base data JAR, so adding/changing a base JAR invalidates the
+/// content-registry cache key automatically. Missing base JARs are
+/// silently skipped (they are skipped during extraction too).
+fn compute_pack_content_fingerprint_with_base_jars(
+    pack_or_mods_dir: &Path,
+    base_jars: &[PathBuf],
+) -> Result<[u8; 32], io::Error> {
     let (archives, datapack_dirs) = discover_pack_inputs(pack_or_mods_dir)?;
     let mut paths = archives;
     if pack_or_mods_dir.is_dir() {
@@ -860,13 +892,27 @@ pub fn compute_pack_content_fingerprint(pack_or_mods_dir: &Path) -> Result<[u8; 
     keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     keyed.dedup_by(|a, b| a.0 == b.0);
 
-    let mut buf = Vec::with_capacity(keyed.len() * 64);
+    let mut buf = Vec::with_capacity(keyed.len() * 64 + base_jars.len() * 96);
     for (rel, full_path) in keyed {
         let meta = std::fs::metadata(&full_path)?;
         let (sign, secs, nanos) = modified_timestamp(&meta);
         let rel_len = u32::try_from(rel.len()).unwrap_or(u32::MAX);
         buf.extend_from_slice(&rel_len.to_le_bytes());
         buf.extend_from_slice(rel.as_bytes());
+        buf.extend_from_slice(&meta.len().to_le_bytes());
+        buf.push(sign);
+        buf.extend_from_slice(&secs.to_le_bytes());
+        buf.extend_from_slice(&nanos.to_le_bytes());
+    }
+    for base_jar in base_jars {
+        let Ok(meta) = std::fs::metadata(base_jar) else {
+            continue;
+        };
+        let key = base_jar.to_string_lossy().replace('\\', "/");
+        let (sign, secs, nanos) = modified_timestamp(&meta);
+        let key_len = u32::try_from(key.len()).unwrap_or(u32::MAX);
+        buf.extend_from_slice(&key_len.to_le_bytes());
+        buf.extend_from_slice(key.as_bytes());
         buf.extend_from_slice(&meta.len().to_le_bytes());
         buf.push(sign);
         buf.extend_from_slice(&secs.to_le_bytes());
@@ -1414,17 +1460,30 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), io::Error> {
 pub fn load_or_extract_pack_content_registry(
     pack_or_mods_dir: &Path,
     cache_dir: &Path,
-) -> Result<CachedContentResult, io::Error> {
+) -> Result<CachedPackContentRegistry, io::Error> {
+    load_or_extract_pack_content_registry_with_base_jars(pack_or_mods_dir, &[], cache_dir)
+}
+
+/// [`load_or_extract_pack_content_registry`] with base vanilla/loader data
+/// JARs ingested first into the fingerprint and extracted registry. Base
+/// JAR paths/sizes/mtimes are part of the cache key, so adding or changing
+/// a base JAR invalidates the disk cache automatically.
+pub fn load_or_extract_pack_content_registry_with_base_jars(
+    pack_or_mods_dir: &Path,
+    base_jars: &[PathBuf],
+    cache_dir: &Path,
+) -> Result<CachedPackContentRegistry, io::Error> {
     let started = Instant::now();
     ensure_cache_outside_pack(pack_or_mods_dir, cache_dir)?;
 
-    let fingerprint = compute_pack_content_fingerprint(pack_or_mods_dir)?;
+    let fingerprint =
+        compute_pack_content_fingerprint_with_base_jars(pack_or_mods_dir, base_jars)?;
     let cache_path = cache_dir.join(format!("content-reg-{}.mchreg", hex16(&fingerprint)));
 
     if let Ok(bytes) = std::fs::read(&cache_path)
         && let Ok(registry) = decode_registry(&bytes, &fingerprint)
     {
-        return Ok(CachedContentResult {
+        return Ok(CachedPackContentRegistry {
             registry,
             cache_hit: true,
             cache_bytes: bytes.len(),
@@ -1432,12 +1491,12 @@ pub fn load_or_extract_pack_content_registry(
         });
     }
 
-    let registry = extract_pack_content_registry(pack_or_mods_dir)?;
+    let registry = extract_pack_content_registry_with_base_jars(pack_or_mods_dir, base_jars)?;
     let encoded = encode_registry(&registry, &fingerprint);
     std::fs::create_dir_all(cache_dir)?;
     write_atomically(&cache_path, &encoded)?;
 
-    Ok(CachedContentResult {
+    Ok(CachedPackContentRegistry {
         registry,
         cache_hit: false,
         cache_bytes: encoded.len(),
@@ -1451,9 +1510,32 @@ pub fn load_or_extract_pack_content_registry(
 pub fn extract_pack_content_registry(
     pack_or_mods_dir: &Path,
 ) -> Result<PackContentRegistry, io::Error> {
+    extract_pack_content_registry_with_base_jars(pack_or_mods_dir, &[])
+}
+
+/// [`extract_pack_content_registry`] with base data JARs scanned FIRST
+/// (missing paths silently skipped), then pack `mods/` and `datapacks/`.
+/// Recipes dedupe by `recipe.id` with last-writer-wins, so modpack/datapack
+/// recipes override vanilla base-JAR recipes cleanly (shaped patterns stay
+/// consistent with the winning recipe). Tags stay unioned and sorted-deduped.
+pub fn extract_pack_content_registry_with_base_jars(
+    pack_or_mods_dir: &Path,
+    base_jars: &[PathBuf],
+) -> Result<PackContentRegistry, io::Error> {
     let started = Instant::now();
     let (archives, datapack_dirs) = discover_pack_inputs(pack_or_mods_dir)?;
-    let jars_scanned = archives.len();
+    let existing_base_jars: Vec<PathBuf> = base_jars
+        .iter()
+        .filter(|path| path.is_file())
+        .cloned()
+        .collect();
+    let jars_scanned = existing_base_jars.len() + archives.len();
+
+    let mut merged = Partial::default();
+    // Base data JARs first, in caller order, so later pack archives win.
+    for path in &existing_base_jars {
+        scan_archive(path, &mut merged);
+    }
 
     let workers = std::thread::available_parallelism()
         .map_or(4, std::num::NonZero::get)
@@ -1478,7 +1560,6 @@ pub fn extract_pack_content_registry(
             .collect()
     });
 
-    let mut merged = Partial::default();
     for partial in partials {
         merged.merge(partial);
     }
@@ -1492,8 +1573,19 @@ pub fn extract_pack_content_registry(
         }
     }
 
-    let mut recipes = merged.recipes;
-    recipes.sort();
+    // Last-writer-wins recipe dedup by id; shaped patterns follow the winner.
+    let mut dedup: BTreeMap<String, ScannedRecipe> = BTreeMap::new();
+    for scanned in merged.recipes {
+        dedup.insert(scanned.recipe.id.clone(), scanned);
+    }
+    let mut recipes: Vec<RecipeEntry> = Vec::with_capacity(dedup.len());
+    let mut shaped_patterns: BTreeMap<String, ShapedRecipePattern> = BTreeMap::new();
+    for (_, scanned) in dedup {
+        if let Some(pattern) = scanned.pattern {
+            shaped_patterns.insert(scanned.recipe.id.clone(), pattern);
+        }
+        recipes.push(scanned.recipe);
+    }
     let tags: BTreeMap<String, Vec<String>> = merged
         .tags
         .into_iter()
@@ -1503,7 +1595,7 @@ pub fn extract_pack_content_registry(
         blocks: merged.blocks.into_iter().collect(),
         items: merged.items.into_iter().collect(),
         recipes,
-        shaped_patterns: merged.shaped_patterns,
+        shaped_patterns,
         tags,
         dimensions: merged.dimensions.into_iter().collect(),
         loot_table_count: merged.loot_tables.len(),
@@ -1511,6 +1603,84 @@ pub fn extract_pack_content_registry(
         unparseable_recipes: merged.unparseable_recipes,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+fn is_vanilla_base_data_jar_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "server-mojang.jar"
+        || lower.ends_with("-extra.jar")
+        || (lower.starts_with("neoforge-") && lower.ends_with("-universal.jar"))
+}
+
+fn collect_base_data_jars_under(dir: &Path, out: &mut BTreeSet<PathBuf>) {
+    fn walk(dir: &Path, depth: usize, out: &mut BTreeSet<PathBuf>) {
+        if depth > 8 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        paths.sort();
+        for path in paths {
+            if path.is_dir() {
+                walk(&path, depth + 1, out);
+            } else if path.is_file()
+                && path.file_name().is_some_and(|name| {
+                    is_vanilla_base_data_jar_name(&name.to_string_lossy())
+                })
+            {
+                out.insert(lexical_normalize(&path));
+            }
+        }
+    }
+    walk(dir, 0, out);
+}
+
+/// Structurally discovers existing base data JARs (`server-mojang.jar`,
+/// `*-extra.jar`, `neoforge-*-universal.jar`) under `pack_dir/libraries`,
+/// `extra_dirs`, and standard local MMT cache paths. Purely name/path
+/// based, sorted & deduped, and never fails when anything is absent.
+pub fn discover_vanilla_base_jars(
+    pack_dir: Option<&Path>,
+    extra_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut found: BTreeSet<PathBuf> = BTreeSet::new();
+    if let Some(pack_dir) = pack_dir {
+        collect_base_data_jars_under(&pack_dir.join("libraries"), &mut found);
+    }
+    for dir in extra_dirs {
+        collect_base_data_jars_under(dir, &mut found);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let packs = PathBuf::from(home).join(".mmt").join("packs");
+        let version_dir = packs.join("minecraft").join("1.21.1");
+        let server_jar = version_dir.join("server-mojang.jar");
+        if server_jar.is_file() {
+            found.insert(lexical_normalize(&server_jar));
+        }
+        collect_base_data_jars_under(&version_dir.join("libraries"), &mut found);
+        let loaders_dir = packs.join("loaders");
+        if let Ok(entries) = std::fs::read_dir(&loaders_dir) {
+            let mut loader_dirs: Vec<PathBuf> =
+                entries.flatten().map(|entry| entry.path()).collect();
+            loader_dirs.sort();
+            for dir in loader_dirs {
+                if !dir.is_dir() {
+                    continue;
+                }
+                let name = dir
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !name.contains("1.21.1") {
+                    continue;
+                }
+                collect_base_data_jars_under(&dir, &mut found);
+            }
+        }
+    }
+    found.into_iter().collect()
 }
 
 #[cfg(test)]

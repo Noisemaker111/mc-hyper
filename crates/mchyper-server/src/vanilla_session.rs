@@ -44,7 +44,10 @@ use mchyper_jvmrt::capability_thunks::register_all_extended_hooks;
 use mchyper_jvmrt::mc_thunks::{McRuntime, mc_thunk_hooks};
 use mchyper_jvmrt::opt_hooks::opt_host_hooks;
 use mchyper_jvmrt::platform_loader::PlatformClassIndex;
-use mchyper_mmt::content_registry::{PackContentRegistry, RecipeIndex};
+use mchyper_mmt::content_registry::{
+    PackContentRegistry, RecipeIndex, discover_vanilla_base_jars,
+    extract_pack_content_registry_with_base_jars,
+};
 use mchyper_proto::codec::{
     BlockPos as WireBlockPos, DEFAULT_MAX_PACKET_BYTES, RawFrame, WireReader, encode_compressed_frame,
     encode_frame, read_compressed_frame_from, read_frame_from,
@@ -741,6 +744,133 @@ fn temp_world_packets(
     Ok((dir, packets, columns))
 }
 
+/// Generic smelting output lookup: prefers `minecraft:smelting` recipes
+/// present in the extracted content registry (mod/JAR data), falling back
+/// to the built-in 1.21.1 survival table when absent.
+fn furnace_smelt_output(
+    registry: Option<&PackContentRegistry>,
+    item_id: &str,
+) -> Option<String> {
+    if let Some(registry) = registry {
+        for entry in &registry.recipes {
+            if entry.recipe_type != "minecraft:smelting" || entry.result_item.is_empty() {
+                continue;
+            }
+            let matches = entry.ingredient_keys.iter().any(|key| {
+                registry
+                    .resolve_ingredient_items(key)
+                    .iter()
+                    .any(|resolved| resolved == item_id)
+            });
+            if matches {
+                return Some(entry.result_item.clone());
+            }
+        }
+    }
+    smelt_result(item_id).map(str::to_owned)
+}
+
+/// One furnace tick using the content-registry smelting lookup with the
+/// built-in table as fallback. Mirrors `FurnaceState::tick` state machine.
+fn tick_furnace_generic(
+    furnace: &mut FurnaceState,
+    registry: Option<&PackContentRegistry>,
+) -> u32 {
+    let Some(input) = furnace.input.as_ref() else {
+        furnace.cook_ticks = 0;
+        if furnace.burn_ticks_remaining > 0 {
+            furnace.burn_ticks_remaining -= 1;
+        }
+        return 0;
+    };
+    let Some(result) = furnace_smelt_output(registry, &input.item_id) else {
+        furnace.cook_ticks = 0;
+        if furnace.burn_ticks_remaining > 0 {
+            furnace.burn_ticks_remaining -= 1;
+        }
+        return 0;
+    };
+    let can_accept = match &furnace.output {
+        None => true,
+        Some(out) => out.item_id == result && out.count < out.max_stack,
+    };
+    if !can_accept {
+        return 0;
+    }
+    if furnace.burn_ticks_remaining == 0 {
+        let Some(fuel) = furnace.fuel.as_mut() else {
+            furnace.cook_ticks = 0;
+            return 0;
+        };
+        let burn = fuel_burn_ticks(&fuel.item_id);
+        if burn == 0 {
+            furnace.cook_ticks = 0;
+            return 0;
+        }
+        fuel.count -= 1;
+        if fuel.count == 0 {
+            furnace.fuel = None;
+        }
+        furnace.burn_ticks_remaining = burn;
+        furnace.burn_ticks_total = burn;
+    }
+    furnace.burn_ticks_remaining -= 1;
+    furnace.cook_ticks += 1;
+    if furnace.cook_ticks < furnace.cook_ticks_total.max(1) {
+        return 0;
+    }
+    furnace.cook_ticks = 0;
+    if let Some(input) = furnace.input.as_mut() {
+        input.count -= 1;
+        if input.count == 0 {
+            furnace.input = None;
+        }
+    }
+    match furnace.output.as_mut() {
+        Some(out) => out.count += 1,
+        None => furnace.output = Some(SurvivalItemStack::new(result, 1)),
+    }
+    1
+}
+
+fn tick_furnaces_with_registry(
+    furnaces: &mut HashMap<BlockPos, FurnaceState>,
+    registry: Option<&PackContentRegistry>,
+) -> u32 {
+    let mut smelted = 0_u32;
+    for furnace in furnaces.values_mut() {
+        smelted += tick_furnace_generic(furnace, registry);
+    }
+    smelted
+}
+
+/// Extracts a base-JAR-only content registry (no pack folder scanned) by
+/// pointing the extractor at a fresh empty temporary pack directory.
+fn extract_base_only_content_registry(base_jars: &[PathBuf]) -> Option<PackContentRegistry> {
+    static NEXT_BASE_EXTRACT_SEQ: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT_BASE_EXTRACT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "mchyper-vanilla-base-content-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    let result = extract_pack_content_registry_with_base_jars(&dir, base_jars);
+    let _ = std::fs::remove_dir_all(&dir);
+    match result {
+        Ok(registry) => Some(registry),
+        Err(err) => {
+            eprintln!("vanilla base content extraction failed soft: {err}");
+            None
+        }
+    }
+}
+
 fn temp_world_dir() -> PathBuf {
     static NEXT_TEMP_WORLD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = NEXT_TEMP_WORLD_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -781,6 +911,18 @@ impl VanillaSessionServer {
         mut config: VanillaSessionConfig,
         spawn_radius: i32,
     ) -> Result<Self, io::Error> {
+        // `--serve --vanilla` boots without an explicit registry still ingest
+        // real vanilla/loader base data JARs when present on disk, so vanilla
+        // mode streams real JAR recipes/tags instead of hand-typed starter lists.
+        if config.content_registry.is_none() {
+            let base_jars =
+                discover_vanilla_base_jars(config.world_dir.as_deref(), &config.platform_lib_dirs);
+            if !base_jars.is_empty()
+                && let Some(registry) = extract_base_only_content_registry(&base_jars)
+            {
+                config.content_registry = Some(Arc::new(registry));
+            }
+        }
         // Real level.dat spawn + spawn-centered window when present
         // (read-only); sets config.spawn_pos for the join burst.
         let level_packets = match config.world_dir.clone() {
@@ -998,6 +1140,7 @@ impl VanillaSessionServer {
             let ticker_wake_handle = Arc::clone(&ticker_wake);
             let ticker_counter = Arc::clone(&live_ticks_executed);
             let ticker_survival_broadcasts = config.survival_broadcasts;
+            let ticker_content_registry = config.content_registry.clone();
             let spawn_chunk = ChunkPos::new(
                 config.spawn_pos.0.div_euclid(16),
                 config.spawn_pos.2.div_euclid(16),
@@ -1073,9 +1216,17 @@ impl VanillaSessionServer {
                                 .collect();
                             // `SurvivalWorld::tick` advances the world clock,
                             // calls `tick_hunger_and_regen` for every player,
-                            // calls `tick_furnaces`, and steps drop physics/pickup.
+                            // and steps drop physics/pickup. Furnaces tick
+                            // locally with content-registry smelting lookup.
+                            let furnaces = std::mem::take(&mut guard.survival.furnaces);
                             let mut survival = std::mem::take(&mut guard.survival);
-                            let events = survival.tick(|x, y, z| block_is_solid(&guard, x, y, z));
+                            let mut events =
+                                survival.tick(|x, y, z| block_is_solid(&guard, x, y, z));
+                            survival.furnaces = furnaces;
+                            events.smelted_items += tick_furnaces_with_registry(
+                                &mut survival.furnaces,
+                                ticker_content_registry.as_deref(),
+                            );
                             guard.survival = survival;
                             let eligible_writers: Vec<PeerWriter> = guard
                                 .peers
@@ -2301,14 +2452,136 @@ fn build_update_recipes(registry: &PackContentRegistry) -> UpdateRecipesS2C {
 }
 
 fn vanilla_item_protocol_id(name: &str) -> Option<i32> {
-    crate::layouts_1_21_1::ITEM_REGISTRY
-        .iter()
-        .find(|(_, item_name)| *item_name == name)
-        .map(|(id, _)| *id)
+    static ITEM_IDS: OnceLock<HashMap<&'static str, i32>> = OnceLock::new();
+    ITEM_IDS
+        .get_or_init(|| {
+            layouts_1_21_1::ITEM_REGISTRY
+                .iter()
+                .map(|(id, item_name)| (*item_name, *id))
+                .collect()
+        })
+        .get(name)
+        .copied()
+}
+
+fn vanilla_block_protocol_id(name: &str) -> Option<i32> {
+    static BLOCK_IDS: OnceLock<HashMap<&'static str, i32>> = OnceLock::new();
+    BLOCK_IDS
+        .get_or_init(|| {
+            layouts_1_21_1::BLOCK_REGISTRY
+                .iter()
+                .map(|(id, block_name)| (*block_name, *id))
+                .collect()
+        })
+        .get(name)
+        .copied()
+}
+
+fn vanilla_fluid_protocol_id(name: &str) -> Option<i32> {
+    match name {
+        "minecraft:water" => Some(1),
+        "minecraft:flowing_water" => Some(2),
+        "minecraft:lava" => Some(3),
+        "minecraft:flowing_lava" => Some(4),
+        _ => None,
+    }
+}
+
+fn map_protocol_tag_ids(
+    resolved: Vec<String>,
+    lookup: impl Fn(&str) -> Option<i32>,
+) -> Vec<i32> {
+    let mut ids: BTreeSet<i32> = BTreeSet::new();
+    for name in resolved {
+        if let Some(id) = lookup(&name) {
+            ids.insert(id);
+        }
+    }
+    ids.into_iter().collect()
+}
+
+/// Builds the 1.21.1 Configuration `UpdateTagsS2C` from the extracted
+/// content registry when it carries `minecraft:` block/item tags; falls
+/// back to the hand-typed core gameplay tag table only when no registry
+/// (or no `minecraft:` block/item tags) exists.
+fn build_real_1_21_1_tags(registry: Option<&PackContentRegistry>) -> UpdateTagsS2C {
+    let Some(registry) = registry else {
+        return vanilla_1_21_1_core_gameplay_tags();
+    };
+    let has_minecraft_block_or_item = registry
+        .tags
+        .keys()
+        .any(|key| key.starts_with("block/minecraft:") || key.starts_with("item/minecraft:"));
+    if !has_minecraft_block_or_item {
+        return vanilla_1_21_1_core_gameplay_tags();
+    }
+    let mut block_tags: Vec<TagEntry> = Vec::new();
+    let mut item_tags: Vec<TagEntry> = Vec::new();
+    let mut fluid_tags: Vec<TagEntry> = Vec::new();
+    for key in registry.tags.keys() {
+        let Some((kind, tag_name)) = key.split_once('/') else {
+            continue;
+        };
+        match kind {
+            "block" => {
+                let ids = map_protocol_tag_ids(
+                    registry.resolve_block_tag(tag_name),
+                    vanilla_block_protocol_id,
+                );
+                if !ids.is_empty() {
+                    block_tags.push(TagEntry {
+                        name: tag_name.to_owned(),
+                        ids,
+                    });
+                }
+            }
+            "item" => {
+                let ids =
+                    map_protocol_tag_ids(registry.resolve_item_tag(tag_name), vanilla_item_protocol_id);
+                if !ids.is_empty() {
+                    item_tags.push(TagEntry {
+                        name: tag_name.to_owned(),
+                        ids,
+                    });
+                }
+            }
+            "fluid" => {
+                let ids = map_protocol_tag_ids(
+                    registry.resolve_fluid_tag(tag_name),
+                    vanilla_fluid_protocol_id,
+                );
+                if !ids.is_empty() {
+                    fluid_tags.push(TagEntry {
+                        name: tag_name.to_owned(),
+                        ids,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    for (name, ids) in [
+        ("minecraft:water", vec![1, 2]),
+        ("minecraft:lava", vec![3, 4]),
+    ] {
+        if !fluid_tags.iter().any(|tag| tag.name == name) {
+            fluid_tags.push(TagEntry {
+                name: name.to_owned(),
+                ids,
+            });
+        }
+    }
+    UpdateTagsS2C {
+        registries: vec![
+            ("minecraft:block".to_owned(), block_tags),
+            ("minecraft:item".to_owned(), item_tags),
+            ("minecraft:fluid".to_owned(), fluid_tags),
+        ],
+    }
 }
 
 /// Maximum recipes sent in real 1.21.1 desktop `UpdateRecipes1211S2C`.
-const MAX_REAL_SYNC_RECIPES: usize = 512;
+const MAX_REAL_SYNC_RECIPES: usize = 4096;
 
 fn resolve_wire_ingredient(
     registry: &PackContentRegistry,
@@ -2339,13 +2612,20 @@ fn resolve_wire_ingredient(
 }
 
 /// Builds an exact Minecraft 1.21.1 `UpdateRecipes1211S2C` packet for real
-/// desktop clients (Vanilla 1.21.1 and NeoForge 21.1.267 + JEI), starting
-/// with core survival crafting/smelting recipes and appending real pack
-/// shaped/shapeless/cooking/stonecutting recipes whose items (or tags)
-/// resolve in the 1.21.1 `minecraft:item` protocol registry.
+/// desktop clients (Vanilla 1.21.1 and NeoForge 21.1.267 + JEI). When the
+/// registry carries any `minecraft:` recipe (real JAR data), the packet is
+/// built 100% generically from `registry.recipes`; starter tables are only
+/// used as a fallback when no `minecraft:` recipes exist (JAR-less tests).
 fn build_real_1_21_1_recipes(registry: &PackContentRegistry) -> UpdateRecipes1211S2C {
-    let mut packet =
-        starter_vanilla_1_21_1_recipes_with(vanilla_item_protocol_id).unwrap_or_default();
+    let has_minecraft_recipes = registry
+        .recipes
+        .iter()
+        .any(|entry| entry.id.starts_with("minecraft:"));
+    let mut packet = if has_minecraft_recipes {
+        UpdateRecipes1211S2C::default()
+    } else {
+        starter_vanilla_1_21_1_recipes_with(vanilla_item_protocol_id).unwrap_or_default()
+    };
     let mut seen_ids: BTreeSet<String> = packet.recipes.iter().map(|r| r.id.clone()).collect();
     let mut appended = 0_usize;
     for entry in &registry.recipes {
@@ -2848,7 +3128,10 @@ fn send_configuration_registries_and_finish(
                 return false;
             }
         }
-        if !conn.writer.send(&vanilla_1_21_1_core_gameplay_tags()) {
+        if !conn
+            .writer
+            .send(&build_real_1_21_1_tags(settings.content_registry.as_deref()))
+        {
             return false;
         }
         conn.phase = Phase::AwaitFinishAck;
@@ -2868,7 +3151,7 @@ fn send_configuration_registries_and_finish(
         }
     }
     let tags = if conn.saw_real_client_config {
-        vanilla_1_21_1_core_gameplay_tags()
+        build_real_1_21_1_tags(settings.content_registry.as_deref())
     } else {
         update_tags()
     };
@@ -5734,6 +6017,7 @@ fn player_inventory_slot_for_furnace(slot: i16) -> Option<usize> {
 fn handle_furnace_click(
     state: &Arc<Mutex<VanillaState>>,
     entity_id: Option<i32>,
+    registry: Option<&PackContentRegistry>,
     window: &mut ActiveFurnaceWindow,
     click: &ClickContainerC2S,
 ) -> Vec<ContainerSetSlotS2C> {
@@ -5842,9 +6126,10 @@ fn handle_furnace_click(
                     .and_then(Clone::clone)
                     .filter(|s| !s.is_empty())
                 {
-                    let target_slot: i16 = if smelt_result(&stack.item_id).is_some() {
-                        0
-                    } else if fuel_burn_ticks(&stack.item_id) > 0 {
+                    let target_slot: i16 =
+                        if furnace_smelt_output(registry, &stack.item_id).is_some() {
+                            0
+                        } else if fuel_burn_ticks(&stack.item_id) > 0 {
                         1
                     } else {
                         0
@@ -6768,7 +7053,13 @@ fn handle_play_frame(
                     let Some(furnace) = conn.active_furnace.as_mut() else {
                         return true;
                     };
-                    handle_furnace_click(state, conn.entity_id, furnace, &click)
+                    handle_furnace_click(
+                        state,
+                        conn.entity_id,
+                        settings.content_registry.as_deref(),
+                        furnace,
+                        &click,
+                    )
                 };
                 let ok = updates.iter().all(|pkt| conn.writer.send(pkt));
                 let cost_us = u64::try_from(op_start.elapsed().as_micros())

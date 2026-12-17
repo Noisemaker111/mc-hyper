@@ -36,7 +36,10 @@ use mchyper_jvmrt::opt_hooks::opt_host_hooks;
 use mchyper_mmt::access_widener::{PackAccessPlan, scan_pack_access_rules};
 use mchyper_mmt::auto_map::{AutoMapSummary, family_code, load_or_generate_pack_auto_map};
 use mchyper_mmt::coexist::{ALL_FAMILIES, CoexistenceAction, CoexistencePlan, analyze_coexistence};
-use mchyper_mmt::content_registry::{PackContentRegistry, load_or_extract_pack_content_registry};
+use mchyper_mmt::content_registry::{
+    PackContentRegistry, discover_vanilla_base_jars,
+    load_or_extract_pack_content_registry_with_base_jars,
+};
 use mchyper_mmt::kubejs_recipes::apply_kubejs_scripts;
 use mchyper_mmt::loader::{ModLoader, detect_mod_descriptor};
 use mchyper_mmt::pack_config::{PackConfigInventory, inspect_pack_configs};
@@ -1910,14 +1913,18 @@ fn start_dropin_core(
         kubejs_recipes_added,
         sync_registry,
     ) = if options.sync_content {
-        let (mut registry, hit) =
-            match load_or_extract_pack_content_registry(dir, &registry_cache_dir) {
-                Ok(cached) => (cached.registry, cached.cache_hit),
-                Err(error) => {
-                    eprintln!("pack content registry cache failed soft (continuing boot): {error}");
-                    (PackContentRegistry::default(), false)
-                }
-            };
+        let base_jars = discover_vanilla_base_jars(Some(dir), &options.platform_lib_dirs);
+        let (mut registry, hit) = match load_or_extract_pack_content_registry_with_base_jars(
+            dir,
+            &base_jars,
+            &registry_cache_dir,
+        ) {
+            Ok(cached) => (cached.registry, cached.cache_hit),
+            Err(error) => {
+                eprintln!("pack content registry cache failed soft (continuing boot): {error}");
+                (PackContentRegistry::default(), false)
+            }
+        };
         let (removed, added) = if dir.join("kubejs").join("server_scripts").is_dir() {
             match apply_kubejs_scripts(dir, &mut registry) {
                 Ok(kubejs_report) => (kubejs_report.recipes_removed, kubejs_report.recipes_added),
