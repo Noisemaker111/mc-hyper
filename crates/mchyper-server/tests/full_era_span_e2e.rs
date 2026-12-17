@@ -94,6 +94,21 @@ impl WireClient {
         assert_eq!(frame.packet_id, P::ID, "packet id mismatch");
         P::decode(&frame.payload).expect("decode typed packet")
     }
+
+    fn read_typed_skipping_recipes<P: Packet>(&mut self) -> P {
+        loop {
+            let frame = self.read_raw();
+            if frame.packet_id == mchyper_proto::recipe_1_21_1::UpdateRecipes1211S2C::ID {
+                let recipes =
+                    mchyper_proto::recipe_1_21_1::UpdateRecipes1211S2C::decode(&frame.payload)
+                        .expect("decode JAR-ingested UpdateRecipes1211S2C");
+                assert!(!recipes.recipes.is_empty());
+                continue;
+            }
+            assert_eq!(frame.packet_id, P::ID, "packet id mismatch");
+            break P::decode(&frame.payload).expect("decode typed packet");
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -672,14 +687,14 @@ fn five_eras_1_7_10_through_26_x_simultaneous_same_port() {
         reply_1_20_1.json_content
     );
 
-    let reply_1_21_1: SystemChatMessageS2C = client_1_21_1.read_typed();
+    let reply_1_21_1: SystemChatMessageS2C = client_1_21_1.read_typed_skipping_recipes();
     let reply_1_21_1_text = String::from_utf8_lossy(&reply_1_21_1.content_nbt);
     assert!(
         reply_1_21_1_text.contains("MC Hyper /tps"),
         "1.21.1 /tps failed: {reply_1_21_1_text}"
     );
 
-    let reply_26_x: SystemChatMessageS2C = client_26_x.read_typed();
+    let reply_26_x: SystemChatMessageS2C = client_26_x.read_typed_skipping_recipes();
     let reply_26_x_text = String::from_utf8_lossy(&reply_26_x.content_nbt);
     assert!(
         reply_26_x_text.contains("MC Hyper /tps"),

@@ -50,8 +50,16 @@ pub(crate) fn is_valid_namespaced(value: &str) -> bool {
 }
 
 pub(crate) fn build_registry_entries(ids: &[String]) -> Vec<RegistryIdEntry> {
-    ids.iter()
-        .filter(|name| is_valid_namespaced(name))
+    // Prioritize non-vanilla modded entries so base-JAR `minecraft:*`
+    // assets never crowd out modded blocks/items under the cap.
+    let modded = ids
+        .iter()
+        .filter(|name| is_valid_namespaced(name) && !name.starts_with("minecraft:"));
+    let vanilla = ids
+        .iter()
+        .filter(|name| is_valid_namespaced(name) && name.starts_with("minecraft:"));
+    modded
+        .chain(vanilla)
         .take(MAX_SYNC_REGISTRY_ENTRIES)
         .enumerate()
         .map(|(idx, name)| RegistryIdEntry {
@@ -81,10 +89,18 @@ pub fn build_modded_registry_sync(
 }
 
 pub fn build_update_recipes(registry: &PackContentRegistry) -> UpdateRecipesS2C {
-    let recipes = registry
-        .recipes
-        .iter()
-        .filter(|entry| is_valid_namespaced(&entry.id) && is_valid_namespaced(&entry.result_item))
+    let modded = registry.recipes.iter().filter(|entry| {
+        is_valid_namespaced(&entry.id)
+            && is_valid_namespaced(&entry.result_item)
+            && !entry.id.starts_with("minecraft:")
+    });
+    let vanilla = registry.recipes.iter().filter(|entry| {
+        is_valid_namespaced(&entry.id)
+            && is_valid_namespaced(&entry.result_item)
+            && entry.id.starts_with("minecraft:")
+    });
+    let recipes = modded
+        .chain(vanilla)
         .take(MAX_SYNC_RECIPES)
         .map(|entry| {
             let recipe_type = if is_valid_namespaced(&entry.recipe_type) {

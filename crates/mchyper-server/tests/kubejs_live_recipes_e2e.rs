@@ -298,7 +298,13 @@ fn kubejs_live_recipe_patching_syncs_and_queries_over_neoforge_tcp() {
 
     assert_eq!(session.kubejs_recipes_removed(), 1);
     assert_eq!(session.kubejs_recipes_added(), 1);
-    assert_eq!(session.content_recipes(), 2);
+    let pack_recipes = session
+        .content_registry()
+        .recipes
+        .iter()
+        .filter(|r| r.id.starts_with("base:") || r.id.starts_with("custom:") || r.result_item.starts_with("base:") || r.result_item.starts_with("custom:"))
+        .count();
+    assert_eq!(pack_recipes, 2, "expected 2 surviving synthetic pack recipes");
     assert!(
         session
             .banner()

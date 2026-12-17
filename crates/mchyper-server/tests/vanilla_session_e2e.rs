@@ -249,7 +249,14 @@ fn desktop_client_full_join_and_plugin_command_dispatch() {
         face: 1,
         sequence: 7,
     });
-    let ack: AcknowledgeBlockChangeS2C = client.read_typed();
+    let ack: AcknowledgeBlockChangeS2C = loop {
+        let frame = client.read_raw();
+        if frame.packet_id == 0x77 {
+            continue;
+        }
+        assert_eq!(frame.packet_id, AcknowledgeBlockChangeS2C::ID, "packet id mismatch");
+        break AcknowledgeBlockChangeS2C::decode(&frame.payload).expect("decode ack");
+    };
     assert_eq!(ack.sequence, 7);
     let update: BlockUpdate = client.read_typed();
     assert_eq!((update.pos, update.block_state_id), (break_pos, 0));
@@ -266,7 +273,14 @@ fn desktop_client_full_join_and_plugin_command_dispatch() {
         inside_block: false,
         sequence: 8,
     });
-    let ack: AcknowledgeBlockChangeS2C = client.read_typed();
+    let ack: AcknowledgeBlockChangeS2C = loop {
+        let frame = client.read_raw();
+        if frame.packet_id == 0x77 {
+            continue;
+        }
+        assert_eq!(frame.packet_id, AcknowledgeBlockChangeS2C::ID, "packet id mismatch");
+        break AcknowledgeBlockChangeS2C::decode(&frame.payload).expect("decode ack");
+    };
     assert_eq!(ack.sequence, 8);
     let update: BlockUpdate = client.read_typed();
     assert_eq!((update.pos, update.block_state_id), (place_pos, 1));
@@ -409,9 +423,15 @@ fn modded_client_configuration_channel_negotiation_reaches_play() {
     // (already recorded -> deduplicated, still answered cleanly).
     let direct = CustomPayloadPacket::new(CHANNEL_FABRIC_REGISTRY_SYNC, vec![1, 2, 3]);
     client.send_raw(CONFIG_CUSTOM_PAYLOAD_C2S_ID, &direct.encode());
-    let reply_frame = client.read_raw();
-    assert_eq!(reply_frame.packet_id, CONFIG_CUSTOM_PAYLOAD_S2C_ID);
-    let reply = CustomPayloadPacket::decode(&reply_frame.payload).expect("decode direct reply");
+    let reply = loop {
+        let reply_frame = client.read_raw();
+        assert_eq!(reply_frame.packet_id, CONFIG_CUSTOM_PAYLOAD_S2C_ID);
+        let candidate =
+            CustomPayloadPacket::decode(&reply_frame.payload).expect("decode direct reply");
+        if candidate.channel == CHANNEL_MINECRAFT_REGISTER {
+            break candidate;
+        }
+    };
     assert_eq!(
         decode_register_channels(&reply.data).expect("decode direct channels"),
         vec![CHANNEL_FABRIC_REGISTRY_SYNC.to_owned()]
@@ -453,9 +473,15 @@ fn modded_client_configuration_channel_negotiation_reaches_play() {
         encode_register_channels(&[CHANNEL_MINECRAFT_REGISTER]),
     );
     client.send_raw(CONFIG_CUSTOM_PAYLOAD_C2S_ID, &late.encode());
-    let reply_frame = client.read_raw();
-    assert_eq!(reply_frame.packet_id, CONFIG_CUSTOM_PAYLOAD_S2C_ID);
-    let reply = CustomPayloadPacket::decode(&reply_frame.payload).expect("decode late reply");
+    let reply = loop {
+        let reply_frame = client.read_raw();
+        assert_eq!(reply_frame.packet_id, CONFIG_CUSTOM_PAYLOAD_S2C_ID);
+        let candidate =
+            CustomPayloadPacket::decode(&reply_frame.payload).expect("decode late reply");
+        if candidate.channel == CHANNEL_MINECRAFT_REGISTER {
+            break candidate;
+        }
+    };
     assert_eq!(
         decode_register_channels(&reply.data).expect("decode late channels"),
         vec![CHANNEL_MINECRAFT_REGISTER.to_owned()]
@@ -509,7 +535,14 @@ fn modded_client_configuration_channel_negotiation_reaches_play() {
         inside_block: false,
         sequence: 9,
     });
-    let ack: AcknowledgeBlockChangeS2C = client.read_typed();
+    let ack: AcknowledgeBlockChangeS2C = loop {
+        let frame = client.read_raw();
+        if frame.packet_id == 0x77 {
+            continue;
+        }
+        assert_eq!(frame.packet_id, AcknowledgeBlockChangeS2C::ID, "packet id mismatch");
+        break AcknowledgeBlockChangeS2C::decode(&frame.payload).expect("decode ack");
+    };
     assert_eq!(ack.sequence, 9);
     let update: BlockUpdate = client.read_typed();
     assert_eq!((update.pos, update.block_state_id), (place_pos, 1));
