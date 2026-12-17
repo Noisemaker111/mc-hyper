@@ -4880,7 +4880,7 @@ fn command_reply(
         ),
         "mods" => state.lock().map_or_else(
             |_| {
-                "[MC Hyper] /mods: jars=0 classes=0 targets=0 active=0 ticks=0 ok=0 fail=0 lazy_classes=0 entries=0 configs=0"
+                "[MC Hyper] /mods: jars=0 classes=0 targets=0 active=0 ticks=0 ok=0 fail=0 lazy_classes=0 entries=0 configs=0 native_compiled=0 native_hits=0"
                     .to_owned()
             },
             |guard| {
@@ -4888,8 +4888,10 @@ fn command_reply(
                 let lazy_classes = guard.mod_be_ticker.lazy_loaded_class_count();
                 let entries = guard.mod_be_ticker.registered_mod_entries_count();
                 let configs = guard.mod_be_ticker.registered_server_configs().len();
+                let (native_compiled, native_hits, _native_misses) =
+                    guard.mod_be_ticker.native_exec_stats();
                 format!(
-                    "[MC Hyper] /mods: jars={} classes={} targets={} active={} ticks={} ok={} fail={} lazy_classes={} entries={} configs={}",
+                    "[MC Hyper] /mods: jars={} classes={} targets={} active={} ticks={} ok={} fail={} lazy_classes={} entries={} configs={} native_compiled={} native_hits={}",
                     stats.loaded_jars,
                     stats.loaded_classes,
                     stats.discovered_tick_targets,
@@ -4899,7 +4901,9 @@ fn command_reply(
                     stats.total_failed,
                     lazy_classes,
                     entries,
-                    configs
+                    configs,
+                    native_compiled,
+                    native_hits
                 )
             },
         ),

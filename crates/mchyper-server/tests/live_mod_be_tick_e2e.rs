@@ -427,6 +427,62 @@ fn be_ticker_class_bytes() -> Vec<u8> {
     )
 }
 
+/// `mod/NativeBeTicker` block-entity whose `tick()V` is pure field
+/// arithmetic (`this.count += 1` via getfield/putfield only), so it is
+/// eligible for Cranelift native-first execution inside `ModBeTicker`.
+fn native_be_ticker_class_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let count_field = cp.fieldref("mod/NativeBeTicker", "count", "I");
+    let object_init = cp.methodref("java/lang/Object", "<init>", "()V");
+    let init_code = cat(&[
+        vec![0x2A], // aload_0
+        vec![0xB7],
+        u2(object_init), // invokespecial Object.<init>
+        vec![0xB1],      // return
+    ]);
+    let tick_code = cat(&[
+        vec![0x2A, 0x59, 0xB4],
+        u2(count_field), // aload_0; dup; getfield count
+        vec![0x04, 0x60], // iconst_1; iadd
+        vec![0xB5],
+        u2(count_field), // putfield count
+        vec![0xB1],      // return
+    ]);
+    build_class(
+        &mut cp,
+        "mod/NativeBeTicker",
+        "java/lang/Object",
+        vec![FieldSpec {
+            access: 0x0002,
+            name: "count",
+            descriptor: "I",
+        }],
+        vec![
+            MethodSpec {
+                access: 0x0001,
+                name: "<init>",
+                descriptor: "()V",
+                max_stack: 1,
+                max_locals: 1,
+                code: init_code,
+            },
+            MethodSpec {
+                access: 0x0001,
+                name: "tick",
+                descriptor: "()V",
+                max_stack: 3,
+                max_locals: 1,
+                code: tick_code,
+            },
+        ],
+    )
+}
+
+fn native_be_ticker_jar() -> Vec<u8> {
+    let class = native_be_ticker_class_bytes();
+    build_stored_jar(&[("mod/NativeBeTicker.class", &class)])
+}
+
 /// `mod/GhostCaller` static ticker calling an unshimmed external method:
 /// `public static void tick() { com.unknown.Ghost.tick(); }`
 fn ghost_caller_class_bytes() -> Vec<u8> {
@@ -1012,6 +1068,96 @@ fn mod_be_ticker_discovers_targets_and_ticks_valid_while_ghost_fails_closed() {
         mchyper_jvmrt::heap::JValue::I32(5)
     );
     assert_eq!(ticker.read_runtime_state().world.current_tick(), 5);
+}
+
+#[test]
+fn mod_be_ticker_executes_field_tick_natively_via_cranelift_and_mods_reports_it() {
+    mchyper_jvmrt::classloader::parse_jvm_class(&native_be_ticker_class_bytes())
+        .expect("NativeBeTicker class parses");
+    let jar = native_be_ticker_jar();
+
+    // Direct ticker: the pure getfield/putfield tick must run
+    // natively through Cranelift and mutate the live heap field.
+    let mut ticker = ModBeTicker::new();
+    let receipt = ticker.load_mod_jar_bytes(&jar).expect("load native jar");
+    assert_eq!(receipt.loaded_classes, 1);
+    assert_eq!(receipt.discovered_targets.len(), 1);
+    let pos = BlockPos::new(7, 64, 7);
+    ticker
+        .register_live_instance(pos, "mod/NativeBeTicker", "tick", "()V")
+        .expect("register native ticker");
+    for tick in 1..=3_u64 {
+        let summary = ticker.tick_all(tick);
+        assert_eq!(summary.succeeded, 1, "tick {tick} succeeds: {summary:?}");
+        assert_eq!(summary.failed, 0);
+    }
+    assert_eq!(ticker.active_instance_field_i32(pos, "count"), Some(3));
+    let (compiled, native_hits, _misses) = ticker.native_exec_stats();
+    println!(
+        "mod_be_ticker_native: compiled={compiled} native_hits={native_hits} summary={}",
+        ticker.summary()
+    );
+    assert!(compiled >= 1, "tick compiled native, got {compiled}");
+    assert!(native_hits >= 1, "tick hit native code, got {native_hits}");
+    let summary_text = ticker.summary();
+    assert!(
+        parse_u64_field(&summary_text, "native_compiled=").expect("native_compiled= present") >= 1,
+        "summary reports native_compiled: {summary_text}"
+    );
+    assert!(
+        parse_u64_field(&summary_text, "native_hits=").expect("native_hits= present") >= 1,
+        "summary reports native_hits: {summary_text}"
+    );
+
+    // Live server: same jar through --mod-jar boot wiring, /mods
+    // reply must report the native counters.
+    let temp = temp_dir("native-be");
+    let jar_path = jar_file(&temp.0, "native-be-ticker.jar", &jar);
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        live_tick_interval_ms: Some(15),
+        mod_jars: vec![jar_path],
+        ..VanillaSessionConfig::default()
+    })
+    .expect("start server with native ticker jar");
+    let server_pos = BlockPos::new(8, 64, 8);
+    server
+        .register_mod_be_instance(server_pos, "mod/NativeBeTicker", "tick", "()V")
+        .expect("register live native ticker");
+    wait_until("native mod ticks >= 2", || {
+        let stats = server.mod_be_stats();
+        stats.total_ticks_executed >= 2 && stats.total_succeeded >= 2 && stats.total_failed == 0
+    });
+
+    let chunk_count = server.chunk_packets().len();
+    let mut client = LiveClient::connect_and_join(server.addr(), chunk_count);
+    let mods_reply = client.send_command("mods");
+    assert!(
+        mods_reply.contains("[MC Hyper] /mods:"),
+        "unexpected /mods reply: {mods_reply}"
+    );
+    let native_compiled = parse_u64_field(&mods_reply, "native_compiled=")
+        .expect("native_compiled= field in /mods reply");
+    let native_hits_reply =
+        parse_u64_field(&mods_reply, "native_hits=").expect("native_hits= field in /mods reply");
+    assert!(native_compiled >= 1, "/mods reply: {mods_reply}");
+    assert!(native_hits_reply >= 1, "/mods reply: {mods_reply}");
+
+    let (stats, field_count) = server
+        .with_mod_be_ticker(|ticker| {
+            (
+                ticker.stats(),
+                ticker.active_instance_field_i32(server_pos, "count"),
+            )
+        })
+        .expect("server state lock");
+    assert_eq!(
+        field_count,
+        Some(i32::try_from(stats.total_succeeded).expect("tick count fits i32")),
+        "live native tick must mutate the heap field once per success"
+    );
+
+    client.disconnect();
+    server.shutdown();
 }
 
 #[test]

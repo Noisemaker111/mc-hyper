@@ -989,6 +989,7 @@ impl<'a> Lifter<'a> {
             IrType::Bool => self.emit_value(IrOp::ConstBool(false), ty),
             IrType::I64 => self.emit_value(IrOp::ConstI64(0), ty),
             IrType::F64 => self.emit_value(IrOp::ConstF64(0), ty),
+            IrType::Ref => self.emit_value(IrOp::ConstNull, ty),
             _ => self.emit_value(IrOp::ConstI32(0), ty),
         };
         self.locals[slot] = Some(value);
@@ -1022,6 +1023,7 @@ impl<'a> Lifter<'a> {
             IrType::Bool => self.emit_value(IrOp::ConstBool(false), ty),
             IrType::I64 => self.emit_value(IrOp::ConstI64(0), ty),
             IrType::F64 => self.emit_value(IrOp::ConstF64(0), ty),
+            IrType::Ref => self.emit_value(IrOp::ConstNull, ty),
             _ => self.emit_value(IrOp::ConstI32(0), ty),
         }
     }
@@ -1194,7 +1196,7 @@ impl<'a> Lifter<'a> {
         match op {
             0x01 => {
                 // aconst_null: the null reference.
-                let value = self.hook("const.null", IrType::Ref, None, None);
+                let value = self.emit_value(IrOp::ConstNull, IrType::Ref);
                 self.push_stack(value, false);
             }
             0x02..=0x08 => {
@@ -1483,7 +1485,7 @@ impl<'a> Lifter<'a> {
             }
             0xc6 | 0xc7 => {
                 let v = self.pop(pc)?;
-                let zero = self.push_const_i32(0);
+                let zero = self.emit_value(IrOp::ConstNull, IrType::Ref);
                 let cmp = if op == 0xc6 { IrOp::Eq(v, zero) } else { IrOp::Ne(v, zero) };
                 self.execute_branch(pc, next_pc, cmp)?;
             }
@@ -1557,37 +1559,34 @@ impl<'a> Lifter<'a> {
             }
             0xb2 => {
                 let idx = be_u16(code, pc + 1);
-                let (owner, name, desc) = self.class.member_ref(idx).ok_or(ClassError::BadIndex(idx))?;
+                let (_, _, desc) = self.class.member_ref(idx).ok_or(ClassError::BadIndex(idx))?;
                 let ty = type_from_descriptor(&desc);
                 let cat2 = matches!(desc.as_bytes().first(), Some(b'J') | Some(b'D'));
-                let value = self.hook(&format!("getstatic:{owner}.{name}"), ty, None, None);
+                let value = self.emit_value(IrOp::GetStatic { field_cp: idx }, ty);
                 self.push_stack(value, cat2);
             }
             0xb3 => {
                 let idx = be_u16(code, pc + 1);
-                let (owner, name, _) = self.class.member_ref(idx).ok_or(ClassError::BadIndex(idx))?;
+                let _ = self.class.member_ref(idx).ok_or(ClassError::BadIndex(idx))?;
                 let value = self.pop(pc)?;
-                self.emit_no_result(
-                    IrOp::CallHost { hook_id: hook_id(&format!("putstatic:{owner}.{name}")), arg0: Some(value), arg1: None },
-                    IrType::Void,
-                );
+                self.emit_no_result(IrOp::PutStatic { val: value, field_cp: idx }, IrType::Void);
             }
             0xb4 => {
                 let idx = be_u16(code, pc + 1);
-                let (owner, name, desc) = self.class.member_ref(idx).ok_or(ClassError::BadIndex(idx))?;
+                let (_, _, desc) = self.class.member_ref(idx).ok_or(ClassError::BadIndex(idx))?;
                 let receiver = self.pop(pc)?;
                 let ty = type_from_descriptor(&desc);
                 let cat2 = matches!(desc.as_bytes().first(), Some(b'J') | Some(b'D'));
-                let value = self.hook(&format!("getfield:{owner}.{name}"), ty, Some(receiver), None);
+                let value = self.emit_value(IrOp::GetField { obj: receiver, field_cp: idx }, ty);
                 self.push_stack(value, cat2);
             }
             0xb5 => {
                 let idx = be_u16(code, pc + 1);
-                let (owner, name, _) = self.class.member_ref(idx).ok_or(ClassError::BadIndex(idx))?;
+                let _ = self.class.member_ref(idx).ok_or(ClassError::BadIndex(idx))?;
                 let value = self.pop(pc)?;
                 let receiver = self.pop(pc)?;
                 self.emit_no_result(
-                    IrOp::CallHost { hook_id: hook_id(&format!("putfield:{owner}.{name}")), arg0: Some(receiver), arg1: Some(value) },
+                    IrOp::PutField { obj: receiver, val: value, field_cp: idx },
                     IrType::Void,
                 );
             }

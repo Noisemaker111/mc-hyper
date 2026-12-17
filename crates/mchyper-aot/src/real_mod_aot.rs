@@ -1,18 +1,24 @@
 //! Structural real-mod `.jar` native AOT proof pipeline: concrete
-//! pure-compute / numeric static methods are extracted from unmodified
+//! pure-compute methods — static AND instance (`this` as param 0),
+//! `Void`-returning, `Ref`-typed, and `getfield`/`putfield`/
+//! `getstatic`/`putstatic` methods — are extracted from unmodified
 //! JVM bytecode, lifted to SSA IR, compiled to live host machine code
-//! via Cranelift JIT AND emitted as a real native `.o` object file, then
-//! differentially verified bit-for-bit against the pure-Rust IR
-//! interpreter on multiple inputs — zero JVM.
+//! via Cranelift JIT AND emitted as a real native `.o` object file,
+//! then differentially verified bit-for-bit against the pure-Rust IR
+//! interpreter on multiple inputs — zero JVM. Field methods run
+//! against a deterministic fake heap on both engines, so heap and
+//! static mutations are compared exactly.
 //!
 //! Also provides [`CraneliftClassloaderExecutor`], a native-first
-//! [`NativeMethodExecutor`] that caches at most one compile/analysis per
-//! `(class, method, descriptor)` and executes supported static methods
-//! directly as Cranelift native machine code from `ModClassLoader`.
+//! [`NativeMethodExecutor`] that caches at most one compile/analysis
+//! per `(class, method, descriptor)` and executes supported static
+//! and instance methods directly as Cranelift native machine code
+//! from `ModClassLoader`, with field trampolines mutating the real
+//! live heap/statics through the loader's live field context.
 //!
 //! Fully structural: candidate selection is by classfile access flags
-//! and scalar method descriptor only, never by mod, class, or method
-//! name.
+//! and the general method descriptor shape only, never by mod, class,
+//! or method name.
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
@@ -21,10 +27,13 @@ use mchyper_ir::classfile::{
     ParsedClass, extract_jar_classes, lift_class_method_with_descriptor, parse_class,
 };
 use mchyper_ir::{IrFunc, IrOp, IrType};
-use mchyper_jvmrt::classloader::{ClassLoadError, NativeMethodExecutor};
-use mchyper_jvmrt::heap::JValue;
+use mchyper_jvmrt::classloader::{
+    ClassLoadError, NativeMethodExecutor, live_get_field, live_get_static, live_put_field,
+    live_put_static,
+};
+use mchyper_jvmrt::heap::{JValue, ObjHandle};
 
-use crate::cranelift_jit::{CompiledNativeFn, CraneliftCompiler};
+use crate::cranelift_jit::{CompiledNativeFn, CraneliftCompiler, FieldRuntimeCtx};
 use crate::interp::{IrRuntimeVal, eval_ir_with_values};
 use crate::object_aot::{AotObjectCompiler, is_valid_object_magic};
 
@@ -69,60 +78,61 @@ pub struct RealJarAotReport {
     pub elapsed_ms: u64,
 }
 
-/// Scalar JVM descriptor classes supported by the pure compute pipeline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScalarKind {
-    I32,
-    I64,
-    Bool,
-    F64,
-}
-
-impl ScalarKind {
-    const fn ir_type(self) -> IrType {
-        match self {
-            Self::I32 => IrType::I32,
-            Self::I64 => IrType::I64,
-            Self::Bool => IrType::Bool,
-            Self::F64 => IrType::F64,
+/// Parses one field type at `pos`, advancing past it.
+fn parse_descriptor_type(bytes: &[u8], pos: &mut usize) -> Option<IrType> {
+    let ty = match *bytes.get(*pos)? {
+        b'Z' => IrType::Bool,
+        b'B' | b'C' | b'S' | b'I' => IrType::I32,
+        b'J' => IrType::I64,
+        b'F' | b'D' => IrType::F64,
+        b'V' => IrType::Void,
+        b'L' => {
+            *pos += 1;
+            while *bytes.get(*pos)? != b';' {
+                *pos += 1;
+            }
+            IrType::Ref
         }
-    }
+        b'[' => {
+            while bytes.get(*pos) == Some(&b'[') {
+                *pos += 1;
+            }
+            let _ = parse_descriptor_type(bytes, pos)?;
+            return Some(IrType::Ref);
+        }
+        _ => return None,
+    };
+    *pos += 1;
+    Some(ty)
 }
 
-/// Parses a method descriptor that is structurally pure scalar:
-/// all parameters are `Z`/`B`/`C`/`S`/`I`/`J`/`F`/`D`, the return type
-/// is one of those non-void scalars, and the parameter count fits the
-/// scalar ABI (`<= 4`).
-fn parse_pure_scalar_descriptor(descriptor: &str) -> Option<(Vec<ScalarKind>, ScalarKind)> {
+/// Parses a general method descriptor into scalar-ABI parameter types
+/// (with `Ref` prepended for `this` on instance methods) and the
+/// return type (`Void` allowed). Total params must fit the 5-word
+/// scalar ABI.
+fn parse_abi_descriptor(descriptor: &str, is_static: bool) -> Option<(Vec<IrType>, IrType)> {
     let bytes = descriptor.as_bytes();
     if bytes.first() != Some(&b'(') {
         return None;
     }
     let mut pos = 1usize;
     let mut params = Vec::new();
+    if !is_static {
+        params.push(IrType::Ref);
+    }
     while *bytes.get(pos)? != b')' {
-        let scalar = match *bytes.get(pos)? {
-            b'Z' => ScalarKind::Bool,
-            b'B' | b'C' | b'S' | b'I' => ScalarKind::I32,
-            b'J' => ScalarKind::I64,
-            b'F' | b'D' => ScalarKind::F64,
-            _ => return None,
-        };
-        params.push(scalar);
-        if params.len() > 4 {
+        let ty = parse_descriptor_type(bytes, &mut pos)?;
+        if ty == IrType::Void {
             return None;
         }
-        pos += 1;
+        params.push(ty);
+        if params.len() > 5 {
+            return None;
+        }
     }
     pos += 1;
-    let ret = match *bytes.get(pos)? {
-        b'Z' => ScalarKind::Bool,
-        b'B' | b'C' | b'S' | b'I' => ScalarKind::I32,
-        b'J' => ScalarKind::I64,
-        b'F' | b'D' => ScalarKind::F64,
-        _ => return None,
-    };
-    if pos + 1 != bytes.len() {
+    let ret = parse_descriptor_type(bytes, &mut pos)?;
+    if pos != bytes.len() {
         return None;
     }
     Some((params, ret))
@@ -130,8 +140,8 @@ fn parse_pure_scalar_descriptor(descriptor: &str) -> Option<(Vec<ScalarKind>, Sc
 
 /// Whether a lifted function is pure scalar compute using only native
 /// `IrOp`s (no host hooks, list ops, or void returns).
-fn is_pure_numeric_ir(func: &IrFunc, params: &[ScalarKind], ret: ScalarKind) -> bool {
-    if func.ret != ret.ir_type() || func.blocks.is_empty() {
+fn is_native_supported_ir(func: &IrFunc, params: &[IrType], ret: IrType) -> bool {
+    if func.ret != ret || func.blocks.is_empty() {
         return false;
     }
     for block in &func.blocks {
@@ -146,7 +156,12 @@ fn is_pure_numeric_ir(func: &IrFunc, params: &[ScalarKind], ret: ScalarKind) -> 
                     }
                 }
                 IrOp::ConstI32(_) => {
-                    if inst.ty != IrType::I32 {
+                    if !matches!(inst.ty, IrType::I32 | IrType::Ref) {
+                        return false;
+                    }
+                }
+                IrOp::ConstNull => {
+                    if inst.ty != IrType::Ref {
                         return false;
                     }
                 }
@@ -167,7 +182,7 @@ fn is_pure_numeric_ir(func: &IrFunc, params: &[ScalarKind], ret: ScalarKind) -> 
                     let Some(kind) = params.get(idx).copied() else {
                         return false;
                     };
-                    if inst.ty != kind.ir_type() {
+                    if inst.ty != kind {
                         return false;
                     }
                 }
@@ -246,9 +261,23 @@ fn is_pure_numeric_ir(func: &IrFunc, params: &[ScalarKind], ret: ScalarKind) -> 
                         return false;
                     }
                 }
+                IrOp::GetField { .. } | IrOp::GetStatic { .. } => {
+                    if inst.ty == IrType::Void {
+                        return false;
+                    }
+                }
+                IrOp::PutField { .. } | IrOp::PutStatic { .. } => {
+                    if inst.ty != IrType::Void || inst.result.is_some() {
+                        return false;
+                    }
+                }
                 IrOp::Jump(_) | IrOp::BranchIf { .. } | IrOp::Ret(_) => {}
-                IrOp::RetVoid
-                | IrOp::ListNew
+                IrOp::RetVoid => {
+                    if ret != IrType::Void {
+                        return false;
+                    }
+                }
+                IrOp::ListNew
                 | IrOp::ListPush { .. }
                 | IrOp::ListContains { .. }
                 | IrOp::ListIndexOf { .. }
@@ -266,34 +295,36 @@ fn is_pure_numeric_ir(func: &IrFunc, params: &[ScalarKind], ret: ScalarKind) -> 
 /// invoking native code that would spin forever.
 const PARITY_MAX_STEPS: usize = 100_000;
 
-fn sample_values(kind: ScalarKind) -> Vec<IrRuntimeVal> {
+fn sample_values(kind: IrType) -> Vec<IrRuntimeVal> {
     match kind {
-        ScalarKind::I32 => vec![
+        IrType::I32 => vec![
             IrRuntimeVal::I32(0),
             IrRuntimeVal::I32(1),
             IrRuntimeVal::I32(7),
             IrRuntimeVal::I32(-3),
             IrRuntimeVal::I32(42),
         ],
-        ScalarKind::I64 => vec![
+        IrType::I64 => vec![
             IrRuntimeVal::I64(0),
             IrRuntimeVal::I64(1),
             IrRuntimeVal::I64(5_000_000_000),
             IrRuntimeVal::I64(-5_000_000_000),
             IrRuntimeVal::I64(42),
         ],
-        ScalarKind::Bool => vec![IrRuntimeVal::Bool(false), IrRuntimeVal::Bool(true)],
-        ScalarKind::F64 => vec![
+        IrType::Bool => vec![IrRuntimeVal::Bool(false), IrRuntimeVal::Bool(true)],
+        IrType::F64 => vec![
             IrRuntimeVal::F64(0.0),
             IrRuntimeVal::F64(-1.5),
             IrRuntimeVal::F64(7.25),
             IrRuntimeVal::F64(42.5),
             IrRuntimeVal::F64(1.0),
         ],
+        IrType::Ref => vec![IrRuntimeVal::Ref(77), IrRuntimeVal::Ref(88)],
+        IrType::Void => vec![IrRuntimeVal::Void],
     }
 }
 
-fn parity_cases(params: &[ScalarKind]) -> Vec<Vec<IrRuntimeVal>> {
+fn parity_cases(params: &[IrType]) -> Vec<Vec<IrRuntimeVal>> {
     match params.len() {
         0 => vec![Vec::new()],
         1 => sample_values(params[0])
@@ -345,7 +376,9 @@ fn parity_cases(params: &[ScalarKind]) -> Vec<Vec<IrRuntimeVal>> {
 
 fn runtime_to_jvalue(value: IrRuntimeVal) -> JValue {
     match value {
-        IrRuntimeVal::I32(x) | IrRuntimeVal::Ref(x) => JValue::I32(x),
+        IrRuntimeVal::I32(x) => JValue::I32(x),
+        IrRuntimeVal::Ref(0) => JValue::Null,
+        IrRuntimeVal::Ref(x) => JValue::Ref(ObjHandle(x)),
         IrRuntimeVal::Bool(b) => JValue::I32(i32::from(b)),
         IrRuntimeVal::I64(x) => JValue::I64(x),
         IrRuntimeVal::F64(x) => JValue::F64(x),
@@ -355,16 +388,83 @@ fn runtime_to_jvalue(value: IrRuntimeVal) -> JValue {
 
 fn native_result_to_runtime(
     value: Option<JValue>,
-    ret: ScalarKind,
+    ret: IrType,
 ) -> Result<IrRuntimeVal, String> {
     match (ret, value) {
-        (ScalarKind::Bool, Some(JValue::I32(x))) => Ok(IrRuntimeVal::Bool(x != 0)),
-        (ScalarKind::Bool, Some(JValue::I64(x))) => Ok(IrRuntimeVal::Bool(x != 0)),
-        (ScalarKind::I32, Some(JValue::I32(x))) => Ok(IrRuntimeVal::I32(x)),
-        (ScalarKind::I64, Some(JValue::I64(x))) => Ok(IrRuntimeVal::I64(x)),
-        (ScalarKind::I64, Some(JValue::I32(x))) => Ok(IrRuntimeVal::I64(i64::from(x))),
-        (ScalarKind::F64, Some(JValue::F64(x))) => Ok(IrRuntimeVal::F64(x)),
+        (IrType::Void, None) => Ok(IrRuntimeVal::Void),
+        (IrType::Bool, Some(JValue::I32(x))) => Ok(IrRuntimeVal::Bool(x != 0)),
+        (IrType::Bool, Some(JValue::I64(x))) => Ok(IrRuntimeVal::Bool(x != 0)),
+        (IrType::I32, Some(JValue::I32(x))) => Ok(IrRuntimeVal::I32(x)),
+        (IrType::I32, Some(JValue::I64(x))) => Ok(IrRuntimeVal::I32(x as i32)),
+        (IrType::Ref, Some(JValue::I32(x))) => Ok(IrRuntimeVal::Ref(x)),
+        (IrType::Ref, Some(JValue::Ref(handle))) => Ok(IrRuntimeVal::Ref(handle.0)),
+        (IrType::Ref, Some(JValue::Null)) => Ok(IrRuntimeVal::Ref(0)),
+        (IrType::I64, Some(JValue::I64(x))) => Ok(IrRuntimeVal::I64(x)),
+        (IrType::I64, Some(JValue::I32(x))) => Ok(IrRuntimeVal::I64(i64::from(x))),
+        (IrType::F64, Some(JValue::F64(x))) => Ok(IrRuntimeVal::F64(x)),
         (kind, other) => Err(format!("unexpected native result {other:?} for {kind:?}")),
+    }
+}
+
+/// Deterministic fake heap for parity checks: both engines run
+/// against a fresh, identically-seeded instance per input case, and
+/// final field/static state is compared bit-for-bit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct FakeHeap {
+    fields: HashMap<(i32, u16), i64>,
+    statics: HashMap<u16, i64>,
+}
+
+fn fake_field_seed(obj: i32, field_cp: i32) -> i64 {
+    i64::from(obj)
+        .wrapping_mul(131)
+        .wrapping_add(i64::from(field_cp).wrapping_mul(17) + 7)
+}
+
+fn fake_static_seed(field_cp: i32) -> i64 {
+    i64::from(field_cp).wrapping_mul(31) + 11
+}
+
+fn fake_heap<'a>(user: *mut ()) -> &'a mut FakeHeap {
+    // SAFETY: parity checks pass a live `FakeHeap` pointer as `user`.
+    unsafe { &mut *user.cast::<FakeHeap>() }
+}
+
+extern "C" fn fake_get_field(user: *mut (), obj: i32, field_cp: i32, _val: i64) -> i64 {
+    let heap = fake_heap(user);
+    *heap
+        .fields
+        .entry((obj, field_cp as u16))
+        .or_insert_with(|| fake_field_seed(obj, field_cp))
+}
+
+extern "C" fn fake_put_field(user: *mut (), obj: i32, field_cp: i32, val_bits: i64) -> i64 {
+    fake_heap(user)
+        .fields
+        .insert((obj, field_cp as u16), val_bits);
+    0
+}
+
+extern "C" fn fake_get_static(user: *mut (), _obj: i32, field_cp: i32, _val: i64) -> i64 {
+    let heap = fake_heap(user);
+    *heap
+        .statics
+        .entry(field_cp as u16)
+        .or_insert_with(|| fake_static_seed(field_cp))
+}
+
+extern "C" fn fake_put_static(user: *mut (), _obj: i32, field_cp: i32, val_bits: i64) -> i64 {
+    fake_heap(user).statics.insert(field_cp as u16, val_bits);
+    0
+}
+
+fn fake_ctx(heap: &mut FakeHeap) -> FieldRuntimeCtx {
+    FieldRuntimeCtx {
+        user: std::ptr::from_mut(heap).cast::<()>(),
+        get_field: fake_get_field,
+        put_field: fake_put_field,
+        get_static: fake_get_static,
+        put_static: fake_put_static,
     }
 }
 
@@ -377,31 +477,34 @@ enum ParityOutcome {
 
 fn verify_parity(
     func: &IrFunc,
-    params: &[ScalarKind],
-    ret: ScalarKind,
+    params: &[IrType],
+    ret: IrType,
     compiled: &CompiledNativeFn,
 ) -> ParityOutcome {
     for case in parity_cases(params) {
-        let Ok(interp) = eval_ir_with_values(
-            func,
-            &case,
-            std::ptr::null_mut(),
-            &[],
-            PARITY_MAX_STEPS,
-        ) else {
+        let mut interp_heap = FakeHeap::default();
+        let mut interp_ctx = fake_ctx(&mut interp_heap);
+        let interp_ctx_ptr: *mut () = std::ptr::from_mut(&mut interp_ctx).cast::<()>();
+        let Ok(interp) = eval_ir_with_values(func, &case, interp_ctx_ptr, &[], PARITY_MAX_STEPS)
+        else {
             // Interpreter refused (unsupported construct or step-limit
             // on a non-terminating lifted loop): fail closed, never call
             // native code on a shape we cannot bound.
             return ParityOutcome::Skipped;
         };
+        let _ = interp_ctx_ptr;
         let jargs: Vec<JValue> = case.iter().map(|v| runtime_to_jvalue(*v)).collect();
-        let Ok(raw) = compiled.call_native_jvalues(std::ptr::null_mut(), &jargs) else {
+        let mut native_heap = FakeHeap::default();
+        let mut native_ctx = fake_ctx(&mut native_heap);
+        let native_ctx_ptr: *mut () = std::ptr::from_mut(&mut native_ctx).cast::<()>();
+        let Ok(raw) = compiled.call_native_jvalues(native_ctx_ptr, &jargs) else {
             return ParityOutcome::Mismatch;
         };
+        let _ = native_ctx_ptr;
         let Ok(native) = native_result_to_runtime(raw, ret) else {
             return ParityOutcome::Mismatch;
         };
-        if native != interp {
+        if native != interp || native_heap != interp_heap {
             return ParityOutcome::Mismatch;
         }
     }
@@ -432,10 +535,11 @@ fn concrete_methods(class: &ParsedClass) -> Vec<ConcreteMethod<'_>> {
     out
 }
 
-/// Compiles pure numeric/scalar static methods from an unmodified JVM
-/// `.jar` to live Cranelift native code plus real `.o` object bytes and
-/// verifies bit-for-bit parity against the `mchyper-ir` interpreter with
-/// zero JVM. `max_methods` caps concrete methods inspected.
+/// Compiles pure native-supported methods (static and instance,
+/// `Void`/`Ref`, field ops) from an unmodified JVM `.jar` to live
+/// Cranelift native code plus real `.o` object bytes and verifies
+/// bit-for-bit parity against the `mchyper-ir` interpreter with zero
+/// JVM. `max_methods` caps concrete methods inspected.
 pub fn compile_and_verify_jar_aot(
     jar_bytes: &[u8],
     max_methods: usize,
@@ -471,11 +575,11 @@ pub fn compile_and_verify_jar_aot(
             }
             report.methods_inspected += 1;
             let is_static = concrete.method.access & 0x0008 != 0;
-            if !is_static || concrete.name == "<init>" || concrete.name == "<clinit>" {
+            if concrete.name == "<init>" || concrete.name == "<clinit>" {
                 continue;
             }
-            let Some((param_scalars, ret_scalar)) =
-                parse_pure_scalar_descriptor(&concrete.method.descriptor)
+            let Some((param_types, ret_ty)) =
+                parse_abi_descriptor(&concrete.method.descriptor, is_static)
             else {
                 continue;
             };
@@ -487,13 +591,9 @@ pub fn compile_and_verify_jar_aot(
                 continue;
             };
             report.methods_lifted += 1;
-            if !is_pure_numeric_ir(&func, &param_scalars, ret_scalar) {
+            if !is_native_supported_ir(&func, &param_types, ret_ty) {
                 continue;
             }
-            let param_types: Vec<IrType> = param_scalars
-                .iter()
-                .map(|kind| kind.ir_type())
-                .collect();
             let param_count = param_types.len();
             let Ok(compiled) = compiler.compile_scalar(&func, &param_types) else {
                 continue;
@@ -525,7 +625,7 @@ pub fn compile_and_verify_jar_aot(
                 ir_insts: func.inst_count(),
                 object_bytes: object_bytes.len(),
             });
-            match verify_parity(&func, &param_scalars, ret_scalar, &compiled) {
+            match verify_parity(&func, &param_types, ret_ty, &compiled) {
                 ParityOutcome::Verified => report.parity_verified += 1,
                 ParityOutcome::Skipped => {}
                 ParityOutcome::Mismatch => report.parity_mismatches += 1,
@@ -538,8 +638,40 @@ pub fn compile_and_verify_jar_aot(
 }
 
 enum CachedMethod {
-    Compiled(Box<CompiledNativeFn>),
+    Compiled {
+        compiled: Box<CompiledNativeFn>,
+        /// True when the function reads/writes fields and therefore
+        /// needs a live field context to run natively.
+        needs_field_ctx: bool,
+    },
     Unsupported,
+}
+
+/// Converts a scalar-ABI native result into the `JValue` shape the
+/// bytecode interpreter returns (`Ref` results become heap handles,
+/// handle `0` becomes `Null`, `Void` becomes `None`).
+fn postprocess_native_result(value: Option<JValue>, ret: IrType) -> Option<JValue> {
+    match (ret, value) {
+        (IrType::Void, _) => None,
+        (IrType::Ref, Some(JValue::I32(0) | JValue::Null)) => Some(JValue::Null),
+        (IrType::Ref, Some(JValue::I32(x))) => Some(JValue::Ref(ObjHandle(x))),
+        (other, value) => {
+            let _ = other;
+            value
+        }
+    }
+}
+
+fn func_needs_field_ctx(func: &IrFunc) -> bool {
+    func.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+        matches!(
+            inst.op,
+            IrOp::GetField { .. }
+                | IrOp::PutField { .. }
+                | IrOp::GetStatic { .. }
+                | IrOp::PutStatic { .. }
+        )
+    })
 }
 
 /// Native-first [`NativeMethodExecutor`] backed by the Cranelift JIT.
@@ -581,24 +713,20 @@ impl CraneliftClassloaderExecutor {
         class_bytes: &[u8],
         method_name: &str,
         descriptor: &str,
-    ) -> Option<CompiledNativeFn> {
+    ) -> Option<(CompiledNativeFn, bool)> {
         let class = parse_class(class_bytes).ok()?;
         let method = class
             .methods
             .iter()
             .find(|m| m.name == method_name && m.descriptor == descriptor)?;
-        if method.access & 0x0008 == 0 || method.code.is_none() {
-            return None;
-        }
-        let (param_scalars, ret_scalar) = parse_pure_scalar_descriptor(descriptor)?;
+        method.code.as_ref()?;
+        let is_static = method.access & 0x0008 != 0;
+        let (param_types, ret_ty) = parse_abi_descriptor(descriptor, is_static)?;
         let func = lift_class_method_with_descriptor(&class, method_name, descriptor).ok()?;
-        if !is_pure_numeric_ir(&func, &param_scalars, ret_scalar) {
+        if !is_native_supported_ir(&func, &param_types, ret_ty) {
             return None;
         }
-        let param_types: Vec<IrType> = param_scalars
-            .iter()
-            .map(|kind| kind.ir_type())
-            .collect();
+        let needs_field_ctx = func_needs_field_ctx(&func);
         let compiled = self.compiler.compile_scalar(&func, &param_types).ok()?;
         if compiled.machine_code_bytes == 0
             || compiled.ret != func.ret
@@ -607,7 +735,83 @@ impl CraneliftClassloaderExecutor {
         {
             return None;
         }
-        Some(compiled)
+        Some((compiled, needs_field_ctx))
+    }
+
+    fn ensure_cached(
+        &mut self,
+        key: &(String, String, String),
+        class_bytes: &[u8],
+        method_name: &str,
+        descriptor: &str,
+    ) {
+        if self.cache.contains_key(key) {
+            return;
+        }
+        match self.compile_for(class_bytes, method_name, descriptor) {
+            Some((compiled, needs_field_ctx)) => {
+                self.compiled_methods += 1;
+                self.cache.insert(
+                    key.clone(),
+                    CachedMethod::Compiled {
+                        compiled: Box::new(compiled),
+                        needs_field_ctx,
+                    },
+                );
+            }
+            None => {
+                self.cache.insert(key.clone(), CachedMethod::Unsupported);
+            }
+        }
+    }
+
+    fn execute_cached(
+        &mut self,
+        key: &(String, String, String),
+        args: &[JValue],
+        field_ctx: Option<*mut ()>,
+    ) -> Option<Result<Option<JValue>, ClassLoadError>> {
+        let (outcome, ret_ty) = match self.cache.get(key) {
+            Some(CachedMethod::Compiled {
+                compiled,
+                needs_field_ctx,
+            }) => {
+                if *needs_field_ctx && field_ctx.is_none() {
+                    // Field methods must never run against a null
+                    // heap: fall back to the bytecode interpreter.
+                    self.fallback_misses += 1;
+                    return None;
+                }
+                let mut runtime_ctx: Option<FieldRuntimeCtx> = field_ctx.map(|user| {
+                    FieldRuntimeCtx {
+                        user,
+                        get_field: live_get_field,
+                        put_field: live_put_field,
+                        get_static: live_get_static,
+                        put_static: live_put_static,
+                    }
+                });
+                let ctx_ptr: *mut () = runtime_ctx
+                    .as_mut()
+                    .map_or(std::ptr::null_mut(), |c| {
+                        std::ptr::from_mut(c).cast::<()>()
+                    });
+                let result = compiled.call_native_jvalues(ctx_ptr, args);
+                (Some(result), compiled.ret)
+            }
+            _ => (None, IrType::Void),
+        };
+        match outcome {
+            Some(Ok(value)) => {
+                self.native_hits += 1;
+                Some(Ok(postprocess_native_result(value, ret_ty)))
+            }
+            Some(Err(err)) => Some(Err(ClassLoadError::NativeBridgeError(err.to_string()))),
+            None => {
+                self.fallback_misses += 1;
+                None
+            }
+        }
     }
 }
 
@@ -625,35 +829,26 @@ impl NativeMethodExecutor for CraneliftClassloaderExecutor {
             method_name.to_owned(),
             descriptor.to_owned(),
         );
-        if !self.cache.contains_key(&key) {
-            match self.compile_for(class_bytes, method_name, descriptor) {
-                Some(compiled) => {
-                    self.compiled_methods += 1;
-                    self.cache
-                        .insert(key.clone(), CachedMethod::Compiled(Box::new(compiled)));
-                }
-                None => {
-                    self.cache.insert(key.clone(), CachedMethod::Unsupported);
-                }
-            }
-        }
-        let outcome = match self.cache.get(&key) {
-            Some(CachedMethod::Compiled(compiled)) => {
-                Some(compiled.call_native_jvalues(std::ptr::null_mut(), args))
-            }
-            _ => None,
-        };
-        match outcome {
-            Some(Ok(value)) => {
-                self.native_hits += 1;
-                Some(Ok(value))
-            }
-            Some(Err(err)) => Some(Err(ClassLoadError::NativeBridgeError(err.to_string()))),
-            None => {
-                self.fallback_misses += 1;
-                None
-            }
-        }
+        self.ensure_cached(&key, class_bytes, method_name, descriptor);
+        self.execute_cached(&key, args, None)
+    }
+
+    fn try_execute_method(
+        &mut self,
+        class_name: &str,
+        class_bytes: &[u8],
+        method_name: &str,
+        descriptor: &str,
+        args: &[JValue],
+        field_ctx: Option<*mut ()>,
+    ) -> Option<Result<Option<JValue>, ClassLoadError>> {
+        let key = (
+            class_name.to_owned(),
+            method_name.to_owned(),
+            descriptor.to_owned(),
+        );
+        self.ensure_cached(&key, class_bytes, method_name, descriptor);
+        self.execute_cached(&key, args, field_ctx)
     }
 
     fn stats(&self) -> (u64, u64, u64) {

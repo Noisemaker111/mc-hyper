@@ -154,6 +154,86 @@ pub const HOOK_BE_GET_VERSION: u32 = 563;
 /// Uniform cross-OS C-ABI every registered host hook uses.
 pub type HostHookFn = extern "C" fn(ctx: *mut (), arg0: i32, arg1: i32) -> i32;
 
+/// Symbol name of the `getfield` runtime trampoline import.
+pub const RT_GET_FIELD: &str = "mchyper_rt_get_field";
+/// Symbol name of the `putfield` runtime trampoline import.
+pub const RT_PUT_FIELD: &str = "mchyper_rt_put_field";
+/// Symbol name of the `getstatic` runtime trampoline import.
+pub const RT_GET_STATIC: &str = "mchyper_rt_get_static";
+/// Symbol name of the `putstatic` runtime trampoline import.
+pub const RT_PUT_STATIC: &str = "mchyper_rt_put_static";
+
+/// Uniform C-ABI of one heap-field trampoline callback:
+/// `(user_ctx, obj_handle, field_cp, val_bits) -> result_bits`, where
+/// `val_bits` bit-encodes the written value (`I32`/`Bool`/`Ref` as
+/// sign/zero-extended `i32`, `I64` raw, `F64` via `to_bits`, null `0`)
+/// and the return bit-encodes the read value the same way.
+pub type FieldHookFn = extern "C" fn(user: *mut (), obj: i32, field_cp: i32, val_bits: i64) -> i64;
+
+/// Runtime context native field code dispatches through. The native
+/// `ctx` pointer passed to a compiled function points at one of these;
+/// its callbacks mutate the real live heap/statics.
+#[derive(Debug, Clone, Copy)]
+pub struct FieldRuntimeCtx {
+    /// Opaque user pointer handed verbatim to each callback.
+    pub user: *mut (),
+    /// `getfield` callback.
+    pub get_field: FieldHookFn,
+    /// `putfield` callback.
+    pub put_field: FieldHookFn,
+    /// `getstatic` callback.
+    pub get_static: FieldHookFn,
+    /// `putstatic` callback.
+    pub put_static: FieldHookFn,
+}
+
+/// `getfield` trampoline linked into JIT-compiled native code.
+pub extern "C" fn rt_get_field(ctx: *mut (), obj: i32, field_cp: i32, val_bits: i64) -> i64 {
+    dispatch_field(ctx, obj, field_cp, val_bits, |c| c.get_field)
+}
+
+/// `putfield` trampoline linked into JIT-compiled native code.
+pub extern "C" fn rt_put_field(ctx: *mut (), obj: i32, field_cp: i32, val_bits: i64) -> i64 {
+    dispatch_field(ctx, obj, field_cp, val_bits, |c| c.put_field)
+}
+
+/// `getstatic` trampoline linked into JIT-compiled native code.
+pub extern "C" fn rt_get_static(ctx: *mut (), obj: i32, field_cp: i32, val_bits: i64) -> i64 {
+    dispatch_field(ctx, obj, field_cp, val_bits, |c| c.get_static)
+}
+
+/// `putstatic` trampoline linked into JIT-compiled native code.
+pub extern "C" fn rt_put_static(ctx: *mut (), obj: i32, field_cp: i32, val_bits: i64) -> i64 {
+    dispatch_field(ctx, obj, field_cp, val_bits, |c| c.put_static)
+}
+
+fn field_trampoline_ptr(name: &str) -> *const u8 {
+    let func: FieldHookFn = match name {
+        RT_GET_FIELD => rt_get_field,
+        RT_PUT_FIELD => rt_put_field,
+        RT_GET_STATIC => rt_get_static,
+        _ => rt_put_static,
+    };
+    func as usize as *const u8
+}
+
+fn dispatch_field(
+    ctx: *mut (),
+    obj: i32,
+    field_cp: i32,
+    val_bits: i64,
+    pick: impl FnOnce(&FieldRuntimeCtx) -> FieldHookFn,
+) -> i64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: by contract `ctx` points at a live `FieldRuntimeCtx`
+    // for the duration of the native call (live loader ctx, parity
+    // fake heap, or interpreter ctx).
+    let runtime = unsafe { &*ctx.cast::<FieldRuntimeCtx>() };
+    pick(runtime)(runtime.user, obj, field_cp, val_bits)
+}
+
 /// Converts typed `(id, HostHookFn)` pairs to the raw pointer table
 /// [`CraneliftCompiler::with_host_hooks`] consumes.
 pub fn fn_hooks_to_ptr_hooks(hooks: &[(u32, HostHookFn)]) -> Vec<(u32, *const u8)> {
@@ -497,6 +577,23 @@ impl CompiledNativeFn {
         Ok(f(ctx, p0, p1, p2))
     }
 
+    /// Calls a `ctx`-signature native function with five `i32` parameters.
+    pub fn call_ctx_5(
+        &self,
+        ctx: *mut (),
+        p0: i32,
+        p1: i32,
+        p2: i32,
+        p3: i32,
+        p4: i32,
+    ) -> Result<i32, JitError> {
+        self.require_ctx(5)?;
+        // SAFETY: module alive; signature is fn(*mut (), i32 x5) -> i32.
+        let f: extern "C" fn(*mut (), i32, i32, i32, i32, i32) -> i32 =
+            unsafe { std::mem::transmute(self.code_ptr) };
+        Ok(f(ctx, p0, p1, p2, p3, p4))
+    }
+
     /// Calls a `ctx`-signature native function with four `i32` parameters.
     pub fn call_ctx_4(
         &self,
@@ -514,7 +611,7 @@ impl CompiledNativeFn {
     }
 
     /// Calls a scalar-ABI native function with mixed `JValue` arguments
-    /// (`I32`/`I64`/`F64`/`Bool` up to 4 params) and returns the typed
+    /// (`I32`/`I64`/`F64`/`Bool`/`Ref` up to 5 params) and returns the typed
     /// `JValue` result (`None` for `Void`).
     pub fn call_native_jvalues(
         &self,
@@ -533,7 +630,7 @@ impl CompiledNativeFn {
                 args.len()
             )));
         }
-        let mut words = [0u64; 4];
+        let mut words = [0u64; 5];
         for (i, (ty, arg)) in self.param_types.iter().zip(args).enumerate() {
             words[i] = match (ty, arg) {
                 (IrType::Bool, JValue::I32(x)) => u64::from(*x != 0),
@@ -555,9 +652,9 @@ impl CompiledNativeFn {
         }
         // SAFETY: module is alive (owned by self); scalar-ABI functions
         // have the fixed extern "C" signature below and finalized code.
-        let f: extern "C" fn(*mut (), u64, u64, u64, u64) -> u64 =
+        let f: extern "C" fn(*mut (), u64, u64, u64, u64, u64) -> u64 =
             unsafe { std::mem::transmute(self.code_ptr) };
-        let raw = f(ctx, words[0], words[1], words[2], words[3]);
+        let raw = f(ctx, words[0], words[1], words[2], words[3], words[4]);
         let result = match self.ret {
             IrType::Void => None,
             IrType::Bool => Some(JValue::I32(i32::from(raw != 0))),
@@ -577,7 +674,7 @@ enum SigMode {
     Inferred,
     /// Always `extern "C" fn(ctx, p0, ...) -> ret` with this many params.
     WithCtx(usize),
-    /// Uniform scalar ABI: `extern "C" fn(ctx, u64 x4) -> u64` where
+    /// Uniform scalar ABI: `extern "C" fn(ctx, u64 x5) -> u64` where
     /// each `u64` carries the raw bits of one declared IR parameter.
     Scalar(Vec<IrType>),
 }
@@ -591,6 +688,18 @@ struct Analysis {
     uses_host: bool,
     /// Hook ids required, in first-use order.
     needed_hooks: Vec<u32>,
+    /// Runtime field-trampoline symbols required, in first-use order.
+    needed_field_hooks: Vec<&'static str>,
+}
+
+fn field_hook_for_op(op: &IrOp) -> Option<&'static str> {
+    match op {
+        IrOp::GetField { .. } => Some(RT_GET_FIELD),
+        IrOp::PutField { .. } => Some(RT_PUT_FIELD),
+        IrOp::GetStatic { .. } => Some(RT_GET_STATIC),
+        IrOp::PutStatic { .. } => Some(RT_PUT_STATIC),
+        _ => None,
+    }
 }
 
 fn hook_for_op(op: &IrOp) -> Option<u32> {
@@ -645,6 +754,8 @@ fn operands_of(op: &IrOp) -> [Option<IrValue>; 2] {
         IrOp::ListPush { list, elem }
         | IrOp::ListContains { list, elem }
         | IrOp::ListIndexOf { list, elem } => [Some(*list), Some(*elem)],
+        IrOp::GetField { obj, .. } | IrOp::PutStatic { val: obj, .. } => [Some(*obj), None],
+        IrOp::PutField { obj, val, .. } => [Some(*obj), Some(*val)],
         IrOp::BranchIf { cond, .. } => [Some(*cond), None],
         IrOp::CallHost { arg0, arg1, .. } => [*arg0, *arg1],
         _ => [None, None],
@@ -677,6 +788,7 @@ fn analyze(func: &IrFunc) -> Result<Analysis, JitError> {
         max_param: None,
         uses_host: false,
         needed_hooks: Vec::new(),
+        needed_field_hooks: Vec::new(),
     };
     let mut saw_ret = false;
     for block in &func.blocks {
@@ -730,6 +842,12 @@ fn analyze(func: &IrFunc) -> Result<Analysis, JitError> {
                 analysis.uses_host = true;
                 if !analysis.needed_hooks.contains(&hook) {
                     analysis.needed_hooks.push(hook);
+                }
+            }
+            if let Some(field_hook) = field_hook_for_op(&inst.op) {
+                analysis.uses_host = true;
+                if !analysis.needed_field_hooks.contains(&field_hook) {
+                    analysis.needed_field_hooks.push(field_hook);
                 }
             }
             if let Some(result) = inst.result {
@@ -857,33 +975,34 @@ impl CraneliftCompiler {
 
     /// Compiles `func` with signature
     /// `extern "C" fn(ctx: *mut (), p0: i32, ...) -> ret` supporting
-    /// `0..=4` `i32` parameters. Call via `call_ctx_*`.
+    /// `0..=5` `i32` parameters. Call via `call_ctx_*`.
     pub fn compile_with_ctx(
         &self,
         func: &IrFunc,
         param_count: usize,
     ) -> Result<CompiledNativeFn, JitError> {
-        if param_count > 4 {
+        if param_count > 5 {
             return Err(JitError::UnsupportedOp(format!(
-                "param_count {param_count} exceeds supported maximum 4"
+                "param_count {param_count} exceeds supported maximum 5"
             )));
         }
         self.compile_impl(func, SigMode::WithCtx(param_count))
     }
 
     /// Compiles `func` with the uniform scalar ABI
-    /// `extern "C" fn(ctx: *mut (), u64 x4) -> u64`, where each `u64`
+    /// `extern "C" fn(ctx: *mut (), u64 x5) -> u64`, where each `u64`
     /// carries the raw bits of one declared parameter type
-    /// (`Bool`/`I32`/`I64`/`F64`/`Ref`, up to 4 params). Call via
+    /// (`Bool`/`I32`/`I64`/`F64`/`Ref`, up to 5 params so instance
+    /// methods carry `this` plus four declared params). Call via
     /// [`CompiledNativeFn::call_native_jvalues`].
     pub fn compile_scalar(
         &self,
         func: &IrFunc,
         param_types: &[IrType],
     ) -> Result<CompiledNativeFn, JitError> {
-        if param_types.len() > 4 {
+        if param_types.len() > 5 {
             return Err(JitError::UnsupportedOp(format!(
-                "param count {} exceeds supported maximum 4",
+                "param count {} exceeds supported maximum 5",
                 param_types.len()
             )));
         }
@@ -978,6 +1097,10 @@ impl CraneliftCompiler {
                 .expect("needed hook registered or fallback installed above");
             builder.symbol(format!("mchyper_host_{hook}"), ptr);
         }
+        for field_hook in &analysis.needed_field_hooks {
+            let ptr = field_trampoline_ptr(field_hook);
+            builder.symbol((*field_hook).to_owned(), ptr);
+        }
         let mut module = JITModule::new(builder);
 
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -986,7 +1109,7 @@ impl CraneliftCompiler {
         let mut sig = module.make_signature();
         if scalar_abi {
             sig.params.push(AbiParam::new(pointer_ty));
-            for _ in 0..4 {
+            for _ in 0..5 {
                 sig.params.push(AbiParam::new(types::I64));
             }
             sig.returns.push(AbiParam::new(types::I64));
@@ -1018,6 +1141,21 @@ impl CraneliftCompiler {
                 .map_err(module_err)?;
             hook_func_ids.insert(*hook, hook_id);
         }
+        // Declare every needed field trampoline as an import:
+        // (ctx, obj_handle: i32, field_cp: i32, val_bits: i64) -> i64.
+        let mut field_func_ids: HashMap<&'static str, cranelift_module::FuncId> = HashMap::new();
+        for field_hook in &analysis.needed_field_hooks {
+            let mut hook_sig = module.make_signature();
+            hook_sig.params.push(AbiParam::new(pointer_ty));
+            hook_sig.params.push(AbiParam::new(types::I32));
+            hook_sig.params.push(AbiParam::new(types::I32));
+            hook_sig.params.push(AbiParam::new(types::I64));
+            hook_sig.returns.push(AbiParam::new(types::I64));
+            let hook_id = module
+                .declare_function(field_hook, Linkage::Import, &hook_sig)
+                .map_err(module_err)?;
+            field_func_ids.insert(field_hook, hook_id);
+        }
 
         let mut ctx = module.make_context();
         ctx.func.signature = sig;
@@ -1026,6 +1164,11 @@ impl CraneliftCompiler {
         for (hook, module_id) in &hook_func_ids {
             let fref = module.declare_func_in_func(*module_id, &mut ctx.func);
             hook_refs.insert(*hook, fref);
+        }
+        let mut field_refs: HashMap<&'static str, FuncRef> = HashMap::new();
+        for (name, module_id) in &field_func_ids {
+            let fref = module.declare_func_in_func(*module_id, &mut ctx.func);
+            field_refs.insert(name, fref);
         }
 
         let mut func_ctx = FunctionBuilderContext::new();
@@ -1053,7 +1196,7 @@ impl CraneliftCompiler {
             if has_ctx {
                 ctx_val = Some(bcx.append_block_param(entry_block, pointer_ty));
                 if scalar_abi {
-                    for _ in 0..4 {
+                    for _ in 0..5 {
                         param_vals.push(bcx.append_block_param(entry_block, types::I64));
                     }
                 } else {
@@ -1070,6 +1213,7 @@ impl CraneliftCompiler {
                     vars: &vars,
                     blocks: &blocks,
                     hook_refs: &hook_refs,
+                    field_refs: &field_refs,
                     ctx_val,
                     param_vals: &param_vals,
                     func_ret: func.ret,
@@ -1134,6 +1278,7 @@ struct Lowerer<'a, 'b> {
     vars: &'b HashMap<IrValue, Variable>,
     blocks: &'b HashMap<u32, Block>,
     hook_refs: &'b HashMap<u32, FuncRef>,
+    field_refs: &'b HashMap<&'static str, FuncRef>,
     ctx_val: Option<Value>,
     param_vals: &'b [Value],
     func_ret: IrType,
@@ -1266,6 +1411,58 @@ impl Lowerer<'_, '_> {
         Ok(self.bcx.func.dfg.first_result(call))
     }
 
+    /// Bit-encodes a typed operand for a field trampoline: `I32`/
+    /// `Ref` sign-extended, `Bool` zero-extended, `I64` raw, `F64`
+    /// via bitcast to its `u64` pattern.
+    fn operand_bits_i64(&mut self, v: IrValue) -> Result<Value, JitError> {
+        let (ty, value) = self.operand(v)?;
+        Ok(match ty {
+            IrType::I64 => value,
+            IrType::F64 => self.bcx.ins().bitcast(types::I64, MemFlagsData::new(), value),
+            IrType::Bool => self.bcx.ins().uextend(types::I64, value),
+            IrType::I32 | IrType::Ref => self.bcx.ins().sextend(types::I64, value),
+            other => {
+                return Err(JitError::TypeMismatch(format!(
+                    "field value operand type {other:?}"
+                )));
+            }
+        })
+    }
+
+    /// Decodes trampoline `i64` result bits into the declared type.
+    fn field_result(&mut self, ty: IrType, raw: Value) -> Value {
+        match ty {
+            IrType::I64 => raw,
+            IrType::F64 => self.bcx.ins().bitcast(types::F64, MemFlagsData::new(), raw),
+            IrType::Bool => {
+                let zero = self.bcx.ins().iconst(types::I64, 0);
+                let cond = self.bcx.ins().icmp(IntCC::NotEqual, raw, zero);
+                let one = self.bcx.ins().iconst(types::I8, 1);
+                let zero8 = self.bcx.ins().iconst(types::I8, 0);
+                self.bcx.ins().select(cond, one, zero8)
+            }
+            _ => self.bcx.ins().ireduce(types::I32, raw),
+        }
+    }
+
+    fn field_call(
+        &mut self,
+        name: &'static str,
+        obj: Value,
+        field_cp: u16,
+        val_bits: Value,
+    ) -> Result<Value, JitError> {
+        let fref = self.field_refs.get(name).copied().ok_or_else(|| {
+            JitError::UnsupportedOp(format!("field trampoline {name} not declared"))
+        })?;
+        let ctx = self.ctx_val.ok_or_else(|| {
+            JitError::UnsupportedOp("field access in a function without a ctx signature".into())
+        })?;
+        let cp = self.bcx.ins().iconst(types::I32, i64::from(field_cp));
+        let call = self.bcx.ins().call(fref, &[ctx, obj, cp, val_bits]);
+        Ok(self.bcx.func.dfg.first_result(call))
+    }
+
     fn block_of(&self, id: u32) -> Result<Block, JitError> {
         self.blocks
             .get(&id)
@@ -1360,6 +1557,11 @@ impl Lowerer<'_, '_> {
                     )));
                 }
                 let v = self.bcx.ins().iconst(types::I32, i64::from(x));
+                self.define(inst.result, v)?;
+            }
+            IrOp::ConstNull => {
+                self.require_ty(inst.ty, IrType::Ref, "ConstNull")?;
+                let v = self.bcx.ins().iconst(types::I32, 0);
                 self.define(inst.result, v)?;
             }
             IrOp::ConstI64(x) => {
@@ -1861,6 +2063,38 @@ impl Lowerer<'_, '_> {
                 } else {
                     self.bcx.ins().return_(&[]);
                 }
+            }
+            IrOp::GetField { obj, field_cp } => {
+                if inst.ty == IrType::Void {
+                    return Err(JitError::TypeMismatch("GetField result Void".into()));
+                }
+                let obj_v = self.operand_i32(obj)?;
+                let zero = self.bcx.ins().iconst(types::I64, 0);
+                let raw = self.field_call(RT_GET_FIELD, obj_v, field_cp, zero)?;
+                let v = self.field_result(inst.ty, raw);
+                self.define(inst.result, v)?;
+            }
+            IrOp::PutField { obj, val, field_cp } => {
+                self.require_ty(inst.ty, IrType::Void, "PutField")?;
+                let obj_v = self.operand_i32(obj)?;
+                let bits = self.operand_bits_i64(val)?;
+                let _raw = self.field_call(RT_PUT_FIELD, obj_v, field_cp, bits)?;
+            }
+            IrOp::GetStatic { field_cp } => {
+                if inst.ty == IrType::Void {
+                    return Err(JitError::TypeMismatch("GetStatic result Void".into()));
+                }
+                let zero32 = self.bcx.ins().iconst(types::I32, 0);
+                let zero = self.bcx.ins().iconst(types::I64, 0);
+                let raw = self.field_call(RT_GET_STATIC, zero32, field_cp, zero)?;
+                let v = self.field_result(inst.ty, raw);
+                self.define(inst.result, v)?;
+            }
+            IrOp::PutStatic { val, field_cp } => {
+                self.require_ty(inst.ty, IrType::Void, "PutStatic")?;
+                let zero32 = self.bcx.ins().iconst(types::I32, 0);
+                let bits = self.operand_bits_i64(val)?;
+                let _raw = self.field_call(RT_PUT_STATIC, zero32, field_cp, bits)?;
             }
             IrOp::ListNew => {
                 self.require_ty(inst.ty, IrType::Ref, "ListNew")?;

@@ -66,6 +66,11 @@ fn op_kinds(func: &IrFunc) -> Vec<&'static str> {
             IrOp::CallHost { .. } => "CallHost",
             IrOp::Ret(_) => "Ret",
             IrOp::RetVoid => "RetVoid",
+            IrOp::ConstNull => "ConstNull",
+            IrOp::GetField { .. } => "GetField",
+            IrOp::PutField { .. } => "PutField",
+            IrOp::GetStatic { .. } => "GetStatic",
+            IrOp::PutStatic { .. } => "PutStatic",
         })
         .collect()
 }
@@ -654,8 +659,8 @@ fn broad_opcodes_lift_verify_and_keep_list_recognizers() {
     }
 
     let kinds = op_kinds(&lift_class_method(&parsed, "fieldAndList").unwrap());
-    for expected in ["ListContains", "ListPush", "CallHost"] {
-        assert!(kinds.contains(&expected), "fieldAndList has {expected} (getfield/putfield/checkcast kept List recognizers): {kinds:?}");
+    for expected in ["ListContains", "ListPush", "GetField", "PutField"] {
+        assert!(kinds.contains(&expected), "fieldAndList has {expected} (getfield/putfield now first-class ops, List recognizers kept): {kinds:?}");
     }
 
     let switch_kinds = op_kinds(&lift_class_method(&parsed, "switchy").unwrap());

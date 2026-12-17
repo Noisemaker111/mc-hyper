@@ -57,6 +57,33 @@ impl CpBuilder {
         entry.extend_from_slice(&name_idx.to_be_bytes());
         self.add(entry)
     }
+
+    fn name_and_type(&mut self, name: &str, descriptor: &str) -> u16 {
+        let name_idx = self.utf8(name);
+        let desc_idx = self.utf8(descriptor);
+        let mut entry = vec![12u8];
+        entry.extend_from_slice(&name_idx.to_be_bytes());
+        entry.extend_from_slice(&desc_idx.to_be_bytes());
+        self.add(entry)
+    }
+
+    fn fieldref(&mut self, owner: &str, name: &str, descriptor: &str) -> u16 {
+        let class_idx = self.class(owner);
+        let nat_idx = self.name_and_type(name, descriptor);
+        let mut entry = vec![9u8];
+        entry.extend_from_slice(&class_idx.to_be_bytes());
+        entry.extend_from_slice(&nat_idx.to_be_bytes());
+        self.add(entry)
+    }
+
+    fn methodref(&mut self, owner: &str, name: &str, descriptor: &str) -> u16 {
+        let class_idx = self.class(owner);
+        let nat_idx = self.name_and_type(name, descriptor);
+        let mut entry = vec![10u8];
+        entry.extend_from_slice(&class_idx.to_be_bytes());
+        entry.extend_from_slice(&nat_idx.to_be_bytes());
+        self.add(entry)
+    }
 }
 
 fn code_attribute(code: &[u8], max_stack: u16, max_locals: u16) -> Vec<u8> {
@@ -722,6 +749,243 @@ fn synthetic_native_ops_execute_through_mod_classloader() {
         .expect("interp clampF64")
         .expect("interp clampF64 value");
     assert_eq!(interp_clamp, clamp);
+}
+
+/// `proof/FieldTicker`: fields `int x; int y; long total; static int SCALE;`
+/// - `getSum()I`: `return this.x + this.y;`
+/// - `tick(I)V`: `this.x += delta; this.total += (long)(this.x * SCALE);`
+fn synthetic_instance_class() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let x_field = cp.fieldref("proof/FieldTicker", "x", "I");
+    let y_field = cp.fieldref("proof/FieldTicker", "y", "I");
+    let total_field = cp.fieldref("proof/FieldTicker", "total", "J");
+    let scale_field = cp.fieldref("proof/FieldTicker", "SCALE", "I");
+    let object_init = cp.methodref("java/lang/Object", "<init>", "()V");
+    let u2 = |v: u16| v.to_be_bytes();
+    let init_code = {
+        let mut code = vec![0x2a, 0xb7];
+        code.extend_from_slice(&u2(object_init));
+        code.push(0xb1);
+        code
+    };
+    let get_sum_code = {
+        let mut code = vec![0x2a, 0xb4];
+        code.extend_from_slice(&u2(x_field));
+        code.extend_from_slice(&[0x2a, 0xb4]);
+        code.extend_from_slice(&u2(y_field));
+        code.extend_from_slice(&[0x60, 0xac]);
+        code
+    };
+    let tick_code = {
+        let mut code = Vec::new();
+        // this.x += delta
+        code.extend_from_slice(&[0x2a, 0x59, 0xb4]);
+        code.extend_from_slice(&u2(x_field));
+        code.extend_from_slice(&[0x1b, 0x60, 0xb5]);
+        code.extend_from_slice(&u2(x_field));
+        // this.total += (long)(this.x * SCALE)
+        code.extend_from_slice(&[0x2a, 0x59, 0xb4]);
+        code.extend_from_slice(&u2(total_field));
+        code.extend_from_slice(&[0x2a, 0xb4]);
+        code.extend_from_slice(&u2(x_field));
+        code.extend_from_slice(&[0xb2]);
+        code.extend_from_slice(&u2(scale_field));
+        code.extend_from_slice(&[0x68, 0x85, 0x61, 0xb5]);
+        code.extend_from_slice(&u2(total_field));
+        code.push(0xb1);
+        code
+    };
+
+    let fields: [(u16, &str, &str); 4] = [
+        (0x0002, "x", "I"),
+        (0x0002, "y", "I"),
+        (0x0002, "total", "J"),
+        (0x0009, "SCALE", "I"),
+    ];
+    let this_idx = cp.class("proof/FieldTicker");
+    let super_idx = cp.class("java/lang/Object");
+    let code_idx = cp.utf8("Code");
+    let field_infos: Vec<(u16, u16, u16)> = fields
+        .iter()
+        .map(|(access, name, desc)| (*access, cp.utf8(name), cp.utf8(desc)))
+        .collect();
+    let methods: [MethodSpec; 3] = [
+        MethodSpec {
+            access: 0x0001,
+            name: "<init>",
+            descriptor: "()V",
+            max_stack: 1,
+            max_locals: 1,
+            code: init_code,
+        },
+        MethodSpec {
+            access: 0x0001,
+            name: "getSum",
+            descriptor: "()I",
+            max_stack: 2,
+            max_locals: 1,
+            code: get_sum_code,
+        },
+        MethodSpec {
+            access: 0x0001,
+            name: "tick",
+            descriptor: "(I)V",
+            max_stack: 4,
+            max_locals: 2,
+            code: tick_code,
+        },
+    ];
+    let method_refs: Vec<(u16, u16, u16, Vec<u8>)> = methods
+        .iter()
+        .map(|m| {
+            (
+                m.access,
+                cp.utf8(m.name),
+                cp.utf8(m.descriptor),
+                code_attribute(&m.code, m.max_stack, m.max_locals),
+            )
+        })
+        .collect();
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&0xcafe_babe_u32.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&52u16.to_be_bytes());
+    out.extend_from_slice(&(cp.entries.len() as u16).to_be_bytes());
+    for entry in cp.entries.iter().skip(1) {
+        out.extend_from_slice(entry);
+    }
+    out.extend_from_slice(&0x0021u16.to_be_bytes());
+    out.extend_from_slice(&this_idx.to_be_bytes());
+    out.extend_from_slice(&super_idx.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&(field_infos.len() as u16).to_be_bytes());
+    for (access, name_idx, desc_idx) in &field_infos {
+        out.extend_from_slice(&access.to_be_bytes());
+        out.extend_from_slice(&name_idx.to_be_bytes());
+        out.extend_from_slice(&desc_idx.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+    }
+    out.extend_from_slice(&(method_refs.len() as u16).to_be_bytes());
+    for (access, name_idx, desc_idx, body) in &method_refs {
+        out.extend_from_slice(&access.to_be_bytes());
+        out.extend_from_slice(&name_idx.to_be_bytes());
+        out.extend_from_slice(&desc_idx.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&code_idx.to_be_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(body);
+    }
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out
+}
+
+#[test]
+fn synthetic_instance_field_methods_execute_natively_through_mod_classloader() {
+    let class_bytes = synthetic_instance_class();
+
+    // Jar pipeline: instance + Void + field methods compile native.
+    let jar = build_jar(&[("proof/FieldTicker.class", &class_bytes)]);
+    let report =
+        compile_and_verify_jar_aot(&jar, 64).expect("instance jar compiles and verifies");
+    println!(
+        "synthetic_instance_jar: inspected={} lifted={} compiled_native={} parity_verified={} mismatches={}",
+        report.methods_inspected,
+        report.methods_lifted,
+        report.methods_compiled_native,
+        report.parity_verified,
+        report.parity_mismatches,
+    );
+    assert_eq!(report.parity_mismatches, 0, "zero parity mismatches");
+    assert!(
+        report
+            .compiled_receipts
+            .iter()
+            .any(|r| r.method_name == "tick" && r.descriptor == "(I)V"),
+        "instance Void tick(I)V compiled native: {:?}",
+        report.compiled_receipts
+    );
+    assert!(
+        report
+            .compiled_receipts
+            .iter()
+            .any(|r| r.method_name == "getSum" && r.descriptor == "()I"),
+        "instance getSum()I compiled native: {:?}",
+        report.compiled_receipts
+    );
+    assert!(report.total_object_bytes > 0, "real .o bytes emitted");
+
+    let run_scenario = |native: bool| {
+        let mut loader = ModClassLoader::new();
+        if native {
+            loader.set_native_executor(Box::new(CraneliftClassloaderExecutor::new()));
+        }
+        let name = loader
+            .define_class_bytes(&class_bytes)
+            .expect("define FieldTicker");
+        assert_eq!(name, "proof/FieldTicker");
+        let mut rt = McRuntime::new();
+        loader.set_static("proof/FieldTicker", "SCALE", JValue::I32(2));
+        let handle = loader
+            .new_instance("proof/FieldTicker", &mut rt)
+            .expect("allocate FieldTicker");
+        assert_eq!(
+            loader
+                .invoke_virtual(handle, "tick", "(I)V", &[JValue::I32(5)], &mut rt)
+                .expect("tick(5)"),
+            None,
+            "Void tick returns None"
+        );
+        let sum1 = loader
+            .invoke_virtual(handle, "getSum", "()I", &[], &mut rt)
+            .expect("getSum")
+            .expect("getSum returns I32");
+        assert_eq!(
+            loader
+                .invoke_virtual(handle, "tick", "(I)V", &[JValue::I32(3)], &mut rt)
+                .expect("tick(3)"),
+            None,
+            "Void tick returns None"
+        );
+        let sum2 = loader
+            .invoke_virtual(handle, "getSum", "()I", &[], &mut rt)
+            .expect("getSum again")
+            .expect("getSum returns I32");
+        let class = loader.loaded_class("proof/FieldTicker").expect("loaded class");
+        let slot = |field: &str| class.instance_field_slots[field];
+        let fields = (
+            rt.heap.get_field(handle, slot("x")).expect("x"),
+            rt.heap.get_field(handle, slot("y")).expect("y"),
+            rt.heap.get_field(handle, slot("total")).expect("total"),
+        );
+        let scale = loader
+            .get_static("proof/FieldTicker", "SCALE")
+            .expect("SCALE static");
+        let stats = loader.native_exec_stats();
+        (sum1, sum2, fields, scale, stats)
+    };
+
+    let (sum1, sum2, fields, scale, (compiled, hits, _misses)) = run_scenario(true);
+    // x: 0+5=5 then +3=8; total: += 5*2=10 then += 8*2=16 -> 26.
+    assert_eq!(sum1, JValue::I32(5), "getSum after tick(5)");
+    assert_eq!(sum2, JValue::I32(8), "getSum after tick(3)");
+    assert_eq!(
+        fields,
+        (JValue::I32(8), JValue::I32(0), JValue::I64(26)),
+        "heap fields mutated by native tick"
+    );
+    assert_eq!(scale, JValue::I32(2), "static SCALE untouched by ticks");
+    println!(
+        "synthetic_instance_native: compiled={compiled} native_hits={hits} sum2={sum2:?} fields={fields:?}"
+    );
+    assert!(compiled >= 2, "tick+getSum compiled native, got {compiled}");
+    assert!(hits >= 2, "native executions through Cranelift, got {hits}");
+
+    // Interpreter parity: identical scenario without the executor
+    // must land on identical heap fields and static state.
+    let (isum1, isum2, ifields, iscale, _) = run_scenario(false);
+    assert_eq!((isum1, isum2), (sum1, sum2), "native/interpreter sums match");
+    assert_eq!(ifields, fields, "native/interpreter heap fields match");
+    assert_eq!(iscale, scale, "native/interpreter statics match");
 }
 
 // ---------------------------------------------- real ATM10 jar proof

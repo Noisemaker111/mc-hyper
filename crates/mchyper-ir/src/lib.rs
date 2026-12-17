@@ -181,6 +181,37 @@ pub enum IrOp {
     /// result selector: `false` yields `-1` for NaN (`*cmpl`),
     /// `true` yields `1` (`*cmpg`).
     CmpThreeWay(IrValue, IrValue, bool),
+    /// The null reference handle (`0`), typed `Ref` (`aconst_null`).
+    ConstNull,
+    /// Read a field from a heap object (`getfield`); `field_cp` is the
+    /// exact constant-pool index in the defining class.
+    GetField {
+        /// The receiver object value.
+        obj: IrValue,
+        /// Constant-pool index of the field reference.
+        field_cp: u16,
+    },
+    /// Write a field on a heap object (`putfield`).
+    PutField {
+        /// The receiver object value.
+        obj: IrValue,
+        /// The value to store.
+        val: IrValue,
+        /// Constant-pool index of the field reference.
+        field_cp: u16,
+    },
+    /// Read a static field (`getstatic`).
+    GetStatic {
+        /// Constant-pool index of the field reference.
+        field_cp: u16,
+    },
+    /// Write a static field (`putstatic`).
+    PutStatic {
+        /// The value to store.
+        val: IrValue,
+        /// Constant-pool index of the field reference.
+        field_cp: u16,
+    },
 }
 
 /// One IR instruction: an optional SSA result, its type, and its operation.

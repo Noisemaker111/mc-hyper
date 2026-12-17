@@ -15,6 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use mchyper_aot::real_mod_aot::CraneliftClassloaderExecutor;
 use mchyper_core::BlockPos;
 use mchyper_ir::classfile::extract_jar_classes;
 use mchyper_jvmrt::classloader::ModClassLoader;
@@ -135,6 +136,10 @@ impl ModBeTicker {
     pub fn new() -> Self {
         let mut loader = ModClassLoader::new();
         register_default_mod_shims(&mut loader);
+        // Native-first: every live method frame (static and instance)
+        // attempts real Cranelift x86-64 machine code before the
+        // bytecode interpreter.
+        loader.set_native_executor(Box::new(CraneliftClassloaderExecutor::new()));
         Self {
             loader,
             runtime: McRuntime::new(),
@@ -552,6 +557,34 @@ impl ModBeTicker {
     /// Live runtime state after the latest tick.
     pub fn read_runtime_state(&self) -> &McRuntime {
         &self.runtime
+    }
+
+    /// `(compiled, native_hits, fallback_misses)` from the attached
+    /// Cranelift native-first executor.
+    pub fn native_exec_stats(&self) -> (u64, u64, u64) {
+        self.loader.native_exec_stats()
+    }
+
+    /// One-line `/mods`-style summary including native execution
+    /// counters (`native_compiled=<c> native_hits=<h>`).
+    pub fn summary(&self) -> String {
+        let stats = self.stats();
+        let (compiled, native_hits, _misses) = self.native_exec_stats();
+        format!(
+            "[MC Hyper] /mods: jars={} classes={} targets={} active={} ticks={} ok={} fail={} lazy_classes={} entries={} configs={} native_compiled={} native_hits={}",
+            stats.loaded_jars,
+            stats.loaded_classes,
+            stats.discovered_tick_targets,
+            stats.active_instances,
+            stats.total_ticks_executed,
+            stats.total_succeeded,
+            stats.total_failed,
+            self.lazy_loaded_class_count(),
+            self.registered_mod_entries_count(),
+            self.runtime.registered_server_configs.len(),
+            compiled,
+            native_hits,
+        )
     }
 
     /// Cumulative ticker statistics.

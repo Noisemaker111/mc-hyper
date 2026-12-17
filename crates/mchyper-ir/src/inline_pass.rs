@@ -267,6 +267,8 @@ fn map_op_values(op: IrOp, mut f: impl FnMut(IrValue) -> IrValue) -> IrOp {
         | IrOp::Param(_)
         | IrOp::Jump(_)
         | IrOp::ListNew
+        | IrOp::ConstNull
+        | IrOp::GetStatic { .. }
         | IrOp::RetVoid => op,
         IrOp::Add(a, b) => IrOp::Add(f(a), f(b)),
         IrOp::Sub(a, b) => IrOp::Sub(f(a), f(b)),
@@ -325,6 +327,9 @@ fn map_op_values(op: IrOp, mut f: impl FnMut(IrValue) -> IrValue) -> IrOp {
             list: f(list),
             elem: f(elem),
         },
+        IrOp::GetField { obj, field_cp } => IrOp::GetField { obj: f(obj), field_cp },
+        IrOp::PutField { obj, val, field_cp } => IrOp::PutField { obj: f(obj), val: f(val), field_cp },
+        IrOp::PutStatic { val, field_cp } => IrOp::PutStatic { val: f(val), field_cp },
         IrOp::ListLen(a) => IrOp::ListLen(f(a)),
         IrOp::CallHost {
             hook_id,

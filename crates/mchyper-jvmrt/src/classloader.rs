@@ -970,8 +970,127 @@ pub trait NativeMethodExecutor: Send {
         args: &[JValue],
     ) -> Option<Result<Option<JValue>, ClassLoadError>>;
 
+    /// Attempts to execute any method (static or instance; instance
+    /// args carry the receiver as `args[0]`) natively. `field_ctx`
+    /// points at a live [`LiveFieldCtx`] (as `*mut ()`) while native
+    /// code runs, so `getfield`/`putfield`/`getstatic`/`putstatic`
+    /// trampolines mutate the real heap/statics. The default
+    /// implementation delegates to [`Self::try_execute_static`]
+    /// (legacy static-only executors keep working unchanged).
+    #[allow(unused_variables)]
+    fn try_execute_method(
+        &mut self,
+        class_name: &str,
+        class_bytes: &[u8],
+        method_name: &str,
+        descriptor: &str,
+        args: &[JValue],
+        field_ctx: Option<*mut ()>,
+    ) -> Option<Result<Option<JValue>, ClassLoadError>> {
+        self.try_execute_static(class_name, class_bytes, method_name, descriptor, args)
+    }
+
     /// Returns `(compiled_methods, native_hits, fallback_misses)`.
     fn stats(&self) -> (u64, u64, u64);
+}
+
+/// Live heap context handed to native field trampolines while a
+/// natively-compiled method runs. Holds raw pointers to the loader
+/// and runtime (valid only for the duration of one native call; the
+/// loader stores no reference to it) plus the defining class whose
+/// constant pool the `field_cp` indices belong to.
+pub struct LiveFieldCtx {
+    loader: *mut ModClassLoader,
+    runtime: *mut McRuntime,
+    defining_class: String,
+}
+
+impl LiveFieldCtx {
+    /// Creates a live context for one native call.
+    pub fn new(loader: *mut ModClassLoader, runtime: *mut McRuntime, defining_class: &str) -> Self {
+        Self {
+            loader,
+            runtime,
+            defining_class: defining_class.to_owned(),
+        }
+    }
+}
+
+fn with_live_field_ctx<R>(
+    user: *mut (),
+    f: impl FnOnce(&mut ModClassLoader, &mut McRuntime, &str) -> R,
+) -> Option<R> {
+    if user.is_null() {
+        return None;
+    }
+    // SAFETY: `user` points at a `LiveFieldCtx` kept alive by the
+    // loader for the duration of this native call; the loader itself
+    // is not otherwise borrowed while native code runs.
+    let ctx = unsafe { &mut *user.cast::<LiveFieldCtx>() };
+    let defining = ctx.defining_class.clone();
+    let loader = unsafe { &mut *ctx.loader };
+    let runtime = unsafe { &mut *ctx.runtime };
+    Some(f(loader, runtime, &defining))
+}
+
+fn encode_jvalue_bits(value: JValue) -> i64 {
+    match value {
+        JValue::Null => 0,
+        JValue::I32(x) => i64::from(x),
+        JValue::I64(x) => x,
+        JValue::F64(x) => x.to_bits() as i64,
+        JValue::Ref(handle) => i64::from(handle.0),
+    }
+}
+
+fn decode_bits_jvalue(descriptor: &str, bits: i64) -> JValue {
+    match descriptor.chars().next() {
+        Some('J') => JValue::I64(bits),
+        Some('F') | Some('D') => JValue::F64(f64::from_bits(bits as u64)),
+        Some('L') | Some('[') => {
+            if bits == 0 {
+                JValue::Null
+            } else {
+                JValue::Ref(ObjHandle(bits as i32))
+            }
+        }
+        _ => JValue::I32(bits as i32),
+    }
+}
+
+/// `getfield` trampoline callback for live native execution:
+/// `(user, obj_handle, field_cp, ignored) -> value_bits`.
+pub extern "C" fn live_get_field(user: *mut (), obj: i32, field_cp: i32, _val: i64) -> i64 {
+    with_live_field_ctx(user, |loader, rt, defining| {
+        loader.native_get_field(defining, obj, field_cp, rt)
+    })
+    .unwrap_or(0)
+}
+
+/// `putfield` trampoline callback for live native execution.
+pub extern "C" fn live_put_field(user: *mut (), obj: i32, field_cp: i32, val_bits: i64) -> i64 {
+    with_live_field_ctx(user, |loader, rt, defining| {
+        loader.native_put_field(defining, obj, field_cp, val_bits, rt);
+        0
+    })
+    .unwrap_or(0)
+}
+
+/// `getstatic` trampoline callback for live native execution.
+pub extern "C" fn live_get_static(user: *mut (), _obj: i32, field_cp: i32, _val: i64) -> i64 {
+    with_live_field_ctx(user, |loader, rt, defining| {
+        loader.native_get_static(defining, field_cp, rt)
+    })
+    .unwrap_or(0)
+}
+
+/// `putstatic` trampoline callback for live native execution.
+pub extern "C" fn live_put_static(user: *mut (), _obj: i32, field_cp: i32, val_bits: i64) -> i64 {
+    with_live_field_ctx(user, |loader, rt, defining| {
+        loader.native_put_static(defining, field_cp, val_bits, rt);
+        0
+    })
+    .unwrap_or(0)
 }
 
 /// The class loader: loaded classes, their static store, native
@@ -1700,6 +1819,115 @@ impl ModClassLoader {
             .static_owner_by_name(class_name, field_name)
             .unwrap_or_else(|| class_name.to_owned());
         self.statics.get(&(owner, field_name.to_owned())).copied()
+    }
+
+    /// Resolves a `field_cp` against the defining class constant
+    /// pool to `(owner, name, descriptor)` for native trampolines.
+    fn native_field_ref(
+        &self,
+        defining_class: &str,
+        field_cp: i32,
+    ) -> Option<(String, String, String)> {
+        let class = self.classes.get(defining_class)?;
+        cp_member_ref(&class.const_pool, u16::try_from(field_cp).ok()?).ok()
+    }
+
+    /// Reads a heap instance field for a native getter trampoline,
+    /// bit-encoding the stored value exactly as the interpreter's
+    /// `getfield` would return it (descriptor default when unset or
+    /// on an external/unloaded layout).
+    pub fn native_get_field(
+        &mut self,
+        defining_class: &str,
+        obj: i32,
+        field_cp: i32,
+        rt: &mut McRuntime,
+    ) -> i64 {
+        let Some((owner, name, descriptor)) = self.native_field_ref(defining_class, field_cp)
+        else {
+            return 0;
+        };
+        let Some(slot) = self.field_slot(&owner, &name, &descriptor) else {
+            return encode_jvalue_bits(default_value(&descriptor));
+        };
+        let handle = ObjHandle(obj);
+        match rt.heap.get_field(handle, slot) {
+            Ok(JValue::Null) => encode_jvalue_bits(default_value(&descriptor)),
+            Ok(value) => encode_jvalue_bits(value),
+            Err(_) => encode_jvalue_bits(default_value(&descriptor)),
+        }
+    }
+
+    /// Writes a heap instance field for a native setter trampoline.
+    pub fn native_put_field(
+        &mut self,
+        defining_class: &str,
+        obj: i32,
+        field_cp: i32,
+        val_bits: i64,
+        rt: &mut McRuntime,
+    ) {
+        let Some((owner, name, descriptor)) = self.native_field_ref(defining_class, field_cp)
+        else {
+            return;
+        };
+        let Some(slot) = self.field_slot(&owner, &name, &descriptor) else {
+            return;
+        };
+        let value = decode_bits_jvalue(&descriptor, val_bits);
+        let _result = rt.heap.set_field(ObjHandle(obj), slot, value);
+    }
+
+    /// Reads a static field for a native getter trampoline,
+    /// resolving inherited/shimmed statics like the interpreter.
+    pub fn native_get_static(
+        &mut self,
+        defining_class: &str,
+        field_cp: i32,
+        rt: &mut McRuntime,
+    ) -> i64 {
+        let Some((owner, name, descriptor)) = self.native_field_ref(defining_class, field_cp)
+        else {
+            return 0;
+        };
+        if let Some(value) = self.get_static(&owner, &name) {
+            return encode_jvalue_bits(value);
+        }
+        if let Some(value) = self.resolve_static_field_shim(&owner, &name, &descriptor, rt) {
+            return encode_jvalue_bits(value);
+        }
+        let _ = self.ensure_class_loaded(&owner);
+        if let Some(value) = self.get_static(&owner, &name) {
+            return encode_jvalue_bits(value);
+        }
+        encode_jvalue_bits(default_value(&descriptor))
+    }
+
+    /// Writes a static field for a native setter trampoline.
+    pub fn native_put_static(
+        &mut self,
+        defining_class: &str,
+        field_cp: i32,
+        val_bits: i64,
+        rt: &mut McRuntime,
+    ) {
+        let Some((owner, name, descriptor)) = self.native_field_ref(defining_class, field_cp)
+        else {
+            return;
+        };
+        let _ = rt;
+        let value = decode_bits_jvalue(&descriptor, val_bits);
+        if self.static_owner(&owner, &name, &descriptor).is_none()
+            && self
+                .static_field_shims
+                .keys()
+                .any(|(o, n, _)| o == &owner && n == &name)
+        {
+            self.resolved_static_fields
+                .insert((owner, name, descriptor), value);
+            return;
+        }
+        self.set_static(&owner, &name, value);
     }
 
     /// Writes a static field, resolving inherited fields to their
@@ -2828,21 +3056,34 @@ impl ModClassLoader {
         args_in: &[JValue],
         rt: &mut McRuntime,
     ) -> Result<Option<JValue>, ClassLoadError> {
-        if method.is_static
-            && let Some(raw_bytes) = self
-                .classes
-                .get(defining_class)
-                .and_then(|class| class.raw_bytes.clone())
-            && let Some(executor) = self.native_executor.as_mut()
-            && let Some(result) = executor.try_execute_static(
+        // Native-first for BOTH static and instance methods: take the
+        // executor out so a live field ctx (raw loader/runtime
+        // pointers) can be handed to native code while it runs, then
+        // restore it before interpreting or returning.
+        let raw_bytes = self
+            .classes
+            .get(defining_class)
+            .and_then(|class| class.raw_bytes.clone());
+        if let (Some(raw_bytes), Some(mut executor)) =
+            (raw_bytes, self.native_executor.take())
+        {
+            let loader_ptr: *mut ModClassLoader = self;
+            let runtime_ptr: *mut McRuntime = rt;
+            let mut field_ctx =
+                LiveFieldCtx::new(loader_ptr, runtime_ptr, defining_class);
+            let result = executor.try_execute_method(
                 defining_class,
                 &raw_bytes,
                 &method.name,
                 &method.descriptor,
                 args_in,
-            )
-        {
-            return result;
+                Some(std::ptr::from_mut(&mut field_ctx).cast::<()>()),
+            );
+            drop(field_ctx);
+            self.native_executor = Some(executor);
+            if let Some(result) = result {
+                return result;
+            }
         }
         let (cp, bootstrap_methods): (Vec<CpEntry>, Vec<BootstrapMethod>) = self
             .classes

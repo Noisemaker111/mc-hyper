@@ -71,6 +71,8 @@ pub(crate) fn operands(op: &IrOp) -> Vec<IrValue> {
         | IrOp::Jump(_)
         | IrOp::ListNew
         | IrOp::RetVoid
+        | IrOp::ConstNull
+        | IrOp::GetStatic { .. }
         | IrOp::ConstF64(_) => Vec::new(),
         IrOp::Add(a, b)
         | IrOp::Sub(a, b)
@@ -107,6 +109,8 @@ pub(crate) fn operands(op: &IrOp) -> Vec<IrValue> {
         | IrOp::TruncByte(a)
         | IrOp::TruncChar(a)
         | IrOp::TruncShort(a) => vec![a],
+        IrOp::GetField { obj, .. } | IrOp::PutStatic { val: obj, .. } => vec![obj],
+        IrOp::PutField { obj, val, .. } => vec![obj, val],
         IrOp::BranchIf { cond, .. } => vec![cond],
         IrOp::ListPush { list, elem }
         | IrOp::ListContains { list, elem }
@@ -287,6 +291,11 @@ fn op_tag(op: &IrOp) -> (u64, u64, [u64; 2]) {
         IrOp::TruncChar(..) => (46, 0, [0, 0]),
         IrOp::TruncShort(..) => (47, 0, [0, 0]),
         IrOp::CmpThreeWay(_, _, nan_greater) => (48, u64::from(nan_greater), [0, 0]),
+        IrOp::ConstNull => (49, 0, [0, 0]),
+        IrOp::GetField { field_cp, .. } => (50, u64::from(field_cp), [0, 0]),
+        IrOp::PutField { field_cp, .. } => (51, u64::from(field_cp), [0, 0]),
+        IrOp::GetStatic { field_cp } => (52, u64::from(field_cp), [0, 0]),
+        IrOp::PutStatic { field_cp, .. } => (53, u64::from(field_cp), [0, 0]),
     }
 }
 

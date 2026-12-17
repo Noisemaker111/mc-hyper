@@ -8,8 +8,8 @@ use std::fmt;
 use mchyper_ir::{IrFunc, IrOp, IrType, IrValue};
 
 use crate::cranelift_jit::{
-    HOOK_LIST_CONTAINS, HOOK_LIST_INDEX_OF, HOOK_LIST_LEN, HOOK_LIST_NEW, HOOK_LIST_PUSH,
-    HostHookFn,
+    FieldRuntimeCtx, HOOK_LIST_CONTAINS, HOOK_LIST_INDEX_OF, HOOK_LIST_LEN, HOOK_LIST_NEW,
+    HOOK_LIST_PUSH, HostHookFn,
 };
 
 /// A runtime value produced while interpreting an [`IrFunc`].
@@ -210,6 +210,41 @@ pub fn merge_interp_hooks(groups: &[Vec<(u32, HostHookFn)>]) -> Vec<(u32, HostHo
     merged
 }
 
+/// Bit-encodes a runtime value for a field trampoline.
+fn val_to_bits(value: IrRuntimeVal) -> i64 {
+    match value {
+        IrRuntimeVal::I32(x) | IrRuntimeVal::Ref(x) => i64::from(x),
+        IrRuntimeVal::Bool(b) => i64::from(b),
+        IrRuntimeVal::I64(x) => x,
+        IrRuntimeVal::F64(x) => x.to_bits() as i64,
+        IrRuntimeVal::Void => 0,
+    }
+}
+
+/// Decodes trampoline result bits into the declared result type.
+fn bits_to_val(bits: i64, ty: IrType) -> IrRuntimeVal {
+    match ty {
+        IrType::Bool => IrRuntimeVal::Bool(bits != 0),
+        IrType::I32 => IrRuntimeVal::I32(bits as i32),
+        IrType::I64 => IrRuntimeVal::I64(bits),
+        IrType::F64 => IrRuntimeVal::F64(f64::from_bits(bits as u64)),
+        IrType::Ref => IrRuntimeVal::Ref(bits as i32),
+        IrType::Void => IrRuntimeVal::Void,
+    }
+}
+
+fn field_ctx<'a>(ctx: *mut ()) -> Result<&'a FieldRuntimeCtx, InterpError> {
+    if ctx.is_null() {
+        return Err(InterpError::UnsupportedOp(
+            "field access without a FieldRuntimeCtx".into(),
+        ));
+    }
+    // SAFETY: by contract `ctx` points at a live `FieldRuntimeCtx`
+    // for the duration of the interpretation (live loader ctx or
+    // parity fake heap ctx).
+    Ok(unsafe { &*ctx.cast::<FieldRuntimeCtx>() })
+}
+
 fn find_hook(hooks: &[(u32, HostHookFn)], hook_id: u32) -> Result<HostHookFn, InterpError> {
     hooks
         .iter()
@@ -299,6 +334,9 @@ fn eval_ir_with_values_impl(
                 }
                 IrOp::ConstI32(x) => {
                     define(&mut env, inst.result, inst.ty, IrRuntimeVal::I32(x))?;
+                }
+                IrOp::ConstNull => {
+                    define(&mut env, inst.result, inst.ty, IrRuntimeVal::Ref(0))?;
                 }
                 IrOp::ConstI64(x) => {
                     define(&mut env, inst.result, inst.ty, IrRuntimeVal::I64(x))?;
@@ -717,6 +755,28 @@ fn eval_ir_with_values_impl(
                         )));
                     }
                     return Ok(IrRuntimeVal::Void);
+                }
+                IrOp::GetField { obj, field_cp } => {
+                    let runtime = field_ctx(ctx)?;
+                    let handle = as_i32(&env, obj)?;
+                    let bits = (runtime.get_field)(runtime.user, handle, i32::from(field_cp), 0);
+                    define(&mut env, inst.result, inst.ty, bits_to_val(bits, inst.ty))?;
+                }
+                IrOp::PutField { obj, val, field_cp } => {
+                    let runtime = field_ctx(ctx)?;
+                    let handle = as_i32(&env, obj)?;
+                    let bits = val_to_bits(lookup(&env, val)?);
+                    (runtime.put_field)(runtime.user, handle, i32::from(field_cp), bits);
+                }
+                IrOp::GetStatic { field_cp } => {
+                    let runtime = field_ctx(ctx)?;
+                    let bits = (runtime.get_static)(runtime.user, 0, i32::from(field_cp), 0);
+                    define(&mut env, inst.result, inst.ty, bits_to_val(bits, inst.ty))?;
+                }
+                IrOp::PutStatic { val, field_cp } => {
+                    let runtime = field_ctx(ctx)?;
+                    let bits = val_to_bits(lookup(&env, val)?);
+                    (runtime.put_static)(runtime.user, 0, i32::from(field_cp), bits);
                 }
                 IrOp::ListNew => {
                     let hook = find_hook(hooks, HOOK_LIST_NEW)?;

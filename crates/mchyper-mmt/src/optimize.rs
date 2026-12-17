@@ -65,6 +65,8 @@ fn operands(op: &IrOp) -> Vec<IrValue> {
         | IrOp::Param(_)
         | IrOp::Jump(_)
         | IrOp::ListNew
+        | IrOp::ConstNull
+        | IrOp::GetStatic { .. }
         | IrOp::RetVoid => Vec::new(),
         IrOp::Add(a, b)
         | IrOp::Sub(a, b)
@@ -101,6 +103,8 @@ fn operands(op: &IrOp) -> Vec<IrValue> {
         | IrOp::TruncByte(a)
         | IrOp::TruncChar(a)
         | IrOp::TruncShort(a) => vec![a],
+        IrOp::GetField { obj, .. } | IrOp::PutStatic { val: obj, .. } => vec![obj],
+        IrOp::PutField { obj, val, .. } => vec![obj, val],
         IrOp::BranchIf { cond, .. } => vec![cond],
         IrOp::ListPush { list, elem }
         | IrOp::ListContains { list, elem }

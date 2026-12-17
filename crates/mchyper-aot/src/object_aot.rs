@@ -38,6 +38,7 @@ use mchyper_ir::{IrFunc, IrOp, IrType, IrValue};
 
 use crate::cranelift_jit::{
     HOOK_LIST_CONTAINS, HOOK_LIST_INDEX_OF, HOOK_LIST_LEN, HOOK_LIST_NEW, HOOK_LIST_PUSH,
+    RT_GET_FIELD, RT_GET_STATIC, RT_PUT_FIELD, RT_PUT_STATIC,
 };
 
 /// Why native object compilation (or the disk cache) refused.
@@ -206,6 +207,7 @@ struct AnalysisScratch {
     max_param: Option<usize>,
     uses_host: bool,
     needed_hooks: Vec<u32>,
+    needed_field_hooks: Vec<&'static str>,
 }
 
 impl AnalysisScratch {
@@ -221,6 +223,7 @@ impl AnalysisScratch {
             max_param: None,
             uses_host: false,
             needed_hooks: Vec::new(),
+            needed_field_hooks: Vec::new(),
         }
     }
 
@@ -248,6 +251,7 @@ impl AnalysisScratch {
         self.max_param = None;
         self.uses_host = false;
         self.needed_hooks.clear();
+        self.needed_field_hooks.clear();
     }
 
     #[inline]
@@ -275,6 +279,16 @@ impl AnalysisScratch {
         } else {
             self.sparse_vals.get_mut(&v)
         }
+    }
+}
+
+fn field_hook_for_op(op: &IrOp) -> Option<&'static str> {
+    match op {
+        IrOp::GetField { .. } => Some(RT_GET_FIELD),
+        IrOp::PutField { .. } => Some(RT_PUT_FIELD),
+        IrOp::GetStatic { .. } => Some(RT_GET_STATIC),
+        IrOp::PutStatic { .. } => Some(RT_PUT_STATIC),
+        _ => None,
     }
 }
 
@@ -401,6 +415,12 @@ fn analyze_and_precheck(func: &IrFunc, analysis: &mut AnalysisScratch) -> Result
                 analysis.uses_host = true;
                 if !analysis.needed_hooks.contains(&hook) {
                     analysis.needed_hooks.push(hook);
+                }
+            }
+            if let Some(field_hook) = field_hook_for_op(&inst.op) {
+                analysis.uses_host = true;
+                if !analysis.needed_field_hooks.contains(&field_hook) {
+                    analysis.needed_field_hooks.push(field_hook);
                 }
             }
             if let Some(result) = inst.result {
@@ -586,6 +606,46 @@ fn analyze_and_precheck(func: &IrFunc, analysis: &mut AnalysisScratch) -> Result
                             func.ret
                         )));
                     }
+                }
+                IrOp::ConstNull => {
+                    need_result(inst)?;
+                    if inst.ty != IrType::Ref {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "ConstNull declared {:?}",
+                            inst.ty
+                        )));
+                    }
+                }
+                IrOp::GetField { obj, .. } => {
+                    need_result(inst)?;
+                    if inst.ty == IrType::Void {
+                        return Err(AotObjectError::TypeMismatch("GetField result Void".into()));
+                    }
+                    let _operand = use_op(obj)?;
+                }
+                IrOp::PutField { obj, val, .. } => {
+                    if inst.ty != IrType::Void || inst.result.is_some() {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "PutField declared {:?} result {:?}",
+                            inst.ty, inst.result
+                        )));
+                    }
+                    let _operands = (use_op(obj)?, use_op(val)?);
+                }
+                IrOp::GetStatic { .. } => {
+                    need_result(inst)?;
+                    if inst.ty == IrType::Void {
+                        return Err(AotObjectError::TypeMismatch("GetStatic result Void".into()));
+                    }
+                }
+                IrOp::PutStatic { val, .. } => {
+                    if inst.ty != IrType::Void || inst.result.is_some() {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "PutStatic declared {:?} result {:?}",
+                            inst.ty, inst.result
+                        )));
+                    }
+                    let _operand = use_op(val)?;
                 }
                 IrOp::ListNew => {
                     need_result(inst)?;
@@ -1033,7 +1093,7 @@ impl AotObjectCompiler {
 
     /// Lowers scalar-ABI functions — `(name, func, param_types)` triples —
     /// into ONE real native `.o` object file. Each function uses the
-    /// uniform scalar ABI `fn(ctx: *mut (), u64 x4) -> u64` matching
+    /// uniform scalar ABI `fn(ctx: *mut (), u64 x5) -> u64` matching
     /// [`crate::cranelift_jit::CraneliftCompiler::compile_scalar`].
     pub fn compile_scalar_batch_to_object(
         &self,
@@ -1049,11 +1109,12 @@ impl AotObjectCompiler {
         let mut analysis = AnalysisScratch::new();
         let mut scratch = CompileScratch::new(&module);
         let mut hook_func_ids: HashMap<u32, FuncId> = HashMap::new();
+        let mut field_func_ids: HashMap<&'static str, FuncId> = HashMap::new();
         let mut emitted = Vec::with_capacity(funcs.len());
         for (idx, &(raw_name, func, param_types)) in funcs.iter().enumerate() {
-            if param_types.len() > 4 {
+            if param_types.len() > 5 {
                 return Err(AotObjectError::UnsupportedOp(format!(
-                    "param count {} exceeds supported maximum 4",
+                    "param count {} exceeds supported maximum 5",
                     param_types.len()
                 )));
             }
@@ -1086,6 +1147,7 @@ impl AotObjectCompiler {
                 Some(param_types),
                 &analysis,
                 &mut hook_func_ids,
+                &mut field_func_ids,
                 &mut scratch,
                 pointer_ty,
             ) {
@@ -1297,6 +1359,28 @@ fn ensure_hook_declared(
     Ok(hook_id)
 }
 
+fn ensure_field_declared(
+    module: &mut ObjectModule,
+    field_func_ids: &mut HashMap<&'static str, FuncId>,
+    name: &'static str,
+    pointer_ty: types::Type,
+) -> Result<FuncId, AotObjectError> {
+    if let Some(&id) = field_func_ids.get(name) {
+        return Ok(id);
+    }
+    let mut hook_sig = module.make_signature();
+    hook_sig.params.push(AbiParam::new(pointer_ty));
+    hook_sig.params.push(AbiParam::new(types::I32));
+    hook_sig.params.push(AbiParam::new(types::I32));
+    hook_sig.params.push(AbiParam::new(types::I64));
+    hook_sig.returns.push(AbiParam::new(types::I64));
+    let hook_id = module
+        .declare_function(name, Linkage::Import, &hook_sig)
+        .map_err(module_err)?;
+    field_func_ids.insert(name, hook_id);
+    Ok(hook_id)
+}
+
 /// Compiles `funcs` in one module, skipping `excluded` batch indices.
 /// Analysis, precheck, Cranelift lowering, and `Context::compile` all run
 /// with reused per-batch scratch buffers BEFORE touching
@@ -1317,6 +1401,7 @@ fn compile_prepared(
     let mut analysis = AnalysisScratch::new();
     let mut scratch = CompileScratch::new(&module);
     let mut hook_func_ids: HashMap<u32, FuncId> = HashMap::new();
+    let mut field_func_ids: HashMap<&'static str, FuncId> = HashMap::new();
     let mut emitted_syms: Vec<(usize, String)> = Vec::with_capacity(funcs.len());
     let mut guarded_oversize = 0usize;
     let mut first_err: Option<AotObjectError> = None;
@@ -1346,6 +1431,7 @@ fn compile_prepared(
             None,
             &analysis,
             &mut hook_func_ids,
+            &mut field_func_ids,
             &mut scratch,
             pointer_ty,
         ) {
@@ -1425,6 +1511,7 @@ fn compile_one_reused(
     scalar_params: Option<&[IrType]>,
     analysis: &AnalysisScratch,
     hook_func_ids: &mut HashMap<u32, FuncId>,
+    field_func_ids: &mut HashMap<&'static str, FuncId>,
     scratch: &mut CompileScratch,
     pointer_ty: types::Type,
 ) -> Result<Option<String>, CompileOneErr> {
@@ -1449,7 +1536,7 @@ fn compile_one_reused(
 
     if scalar_abi {
         scratch.sig.params.push(AbiParam::new(pointer_ty));
-        for _ in 0..4 {
+        for _ in 0..5 {
             scratch.sig.params.push(AbiParam::new(types::I64));
         }
         scratch.sig.returns.push(AbiParam::new(types::I64));
@@ -1488,6 +1575,13 @@ fn compile_one_reused(
         let fref = module.declare_func_in_func(module_id, &mut scratch.ctx.func);
         scratch.hook_refs.push((hook, fref));
     }
+    let mut field_refs: Vec<(&'static str, FuncRef)> = Vec::new();
+    for &name in &analysis.needed_field_hooks {
+        let module_id = ensure_field_declared(module, field_func_ids, name, pointer_ty)
+            .map_err(CompileOneErr::PreDeclare)?;
+        let fref = module.declare_func_in_func(module_id, &mut scratch.ctx.func);
+        field_refs.push((name, fref));
+    }
 
     {
         let mut bcx = FunctionBuilder::new(&mut scratch.ctx.func, &mut scratch.func_ctx);
@@ -1519,7 +1613,7 @@ fn compile_one_reused(
         if has_ctx {
             ctx_val = Some(bcx.append_block_param(entry_block, pointer_ty));
             if scalar_abi {
-                for _ in 0..4 {
+                for _ in 0..5 {
                     scratch
                         .param_vals
                         .push(bcx.append_block_param(entry_block, types::I64));
@@ -1544,6 +1638,7 @@ fn compile_one_reused(
                 dense_blocks: &scratch.dense_blocks,
                 sparse_blocks: &scratch.sparse_blocks,
                 hook_refs: &scratch.hook_refs,
+                field_refs: &field_refs,
                 ctx_val,
                 param_vals: &scratch.param_vals,
                 func_ret: func.ret,
@@ -1606,6 +1701,7 @@ struct Lowerer<'a, 'b> {
     dense_blocks: &'b [Option<Block>],
     sparse_blocks: &'b HashMap<u32, Block>,
     hook_refs: &'b [(u32, FuncRef)],
+    field_refs: &'b [(&'static str, FuncRef)],
     ctx_val: Option<Value>,
     param_vals: &'b [Value],
     func_ret: IrType,
@@ -1796,6 +1892,60 @@ impl Lowerer<'_, '_> {
         Ok(self.bcx.func.dfg.first_result(call))
     }
 
+    fn operand_bits_i64(&mut self, v: IrValue) -> Result<Value, AotObjectError> {
+        let (ty, value) = self.operand(v)?;
+        Ok(match ty {
+            IrType::I64 => value,
+            IrType::F64 => self.bcx.ins().bitcast(types::I64, MemFlagsData::new(), value),
+            IrType::Bool => self.bcx.ins().uextend(types::I64, value),
+            IrType::I32 | IrType::Ref => self.bcx.ins().sextend(types::I64, value),
+            other => {
+                return Err(AotObjectError::TypeMismatch(format!(
+                    "field value operand type {other:?}"
+                )));
+            }
+        })
+    }
+
+    fn field_result(&mut self, ty: IrType, raw: Value) -> Value {
+        match ty {
+            IrType::I64 => raw,
+            IrType::F64 => self.bcx.ins().bitcast(types::F64, MemFlagsData::new(), raw),
+            IrType::Bool => {
+                let zero = self.bcx.ins().iconst(types::I64, 0);
+                let cond = self.bcx.ins().icmp(IntCC::NotEqual, raw, zero);
+                let one = self.bcx.ins().iconst(types::I8, 1);
+                let zero8 = self.bcx.ins().iconst(types::I8, 0);
+                self.bcx.ins().select(cond, one, zero8)
+            }
+            _ => self.bcx.ins().ireduce(types::I32, raw),
+        }
+    }
+
+    fn field_call(
+        &mut self,
+        name: &'static str,
+        obj: Value,
+        field_cp: u16,
+        val_bits: Value,
+    ) -> Result<Value, AotObjectError> {
+        let fref = self
+            .field_refs
+            .iter()
+            .find_map(|&(n, fref)| (n == name).then_some(fref))
+            .ok_or_else(|| {
+                AotObjectError::UnsupportedOp(format!("field trampoline {name} not declared"))
+            })?;
+        let ctx = self.ctx_val.ok_or_else(|| {
+            AotObjectError::UnsupportedOp(
+                "field access in a function without a ctx signature".into(),
+            )
+        })?;
+        let cp = self.bcx.ins().iconst(types::I32, i64::from(field_cp));
+        let call = self.bcx.ins().call(fref, &[ctx, obj, cp, val_bits]);
+        Ok(self.bcx.func.dfg.first_result(call))
+    }
+
     fn block_of(&self, id: u32) -> Result<Block, AotObjectError> {
         let found = if self.analysis.use_dense_blocks {
             self.dense_blocks.get(id as usize).and_then(|o| *o)
@@ -1850,6 +2000,11 @@ impl Lowerer<'_, '_> {
                     )));
                 }
                 let v = self.bcx.ins().iconst(types::I32, i64::from(x));
+                self.define(inst.result, v)?;
+            }
+            IrOp::ConstNull => {
+                self.require_ty(inst.ty, IrType::Ref, "ConstNull")?;
+                let v = self.bcx.ins().iconst(types::I32, 0);
                 self.define(inst.result, v)?;
             }
             IrOp::ConstI64(x) => {
@@ -2336,6 +2491,38 @@ impl Lowerer<'_, '_> {
                 } else {
                     self.bcx.ins().return_(&[]);
                 }
+            }
+            IrOp::GetField { obj, field_cp } => {
+                if inst.ty == IrType::Void {
+                    return Err(AotObjectError::TypeMismatch("GetField result Void".into()));
+                }
+                let obj_v = self.operand_i32(obj)?;
+                let zero = self.bcx.ins().iconst(types::I64, 0);
+                let raw = self.field_call(RT_GET_FIELD, obj_v, field_cp, zero)?;
+                let v = self.field_result(inst.ty, raw);
+                self.define(inst.result, v)?;
+            }
+            IrOp::PutField { obj, val, field_cp } => {
+                self.require_ty(inst.ty, IrType::Void, "PutField")?;
+                let obj_v = self.operand_i32(obj)?;
+                let bits = self.operand_bits_i64(val)?;
+                let _raw = self.field_call(RT_PUT_FIELD, obj_v, field_cp, bits)?;
+            }
+            IrOp::GetStatic { field_cp } => {
+                if inst.ty == IrType::Void {
+                    return Err(AotObjectError::TypeMismatch("GetStatic result Void".into()));
+                }
+                let zero32 = self.bcx.ins().iconst(types::I32, 0);
+                let zero = self.bcx.ins().iconst(types::I64, 0);
+                let raw = self.field_call(RT_GET_STATIC, zero32, field_cp, zero)?;
+                let v = self.field_result(inst.ty, raw);
+                self.define(inst.result, v)?;
+            }
+            IrOp::PutStatic { val, field_cp } => {
+                self.require_ty(inst.ty, IrType::Void, "PutStatic")?;
+                let zero32 = self.bcx.ins().iconst(types::I32, 0);
+                let bits = self.operand_bits_i64(val)?;
+                let _raw = self.field_call(RT_PUT_STATIC, zero32, field_cp, bits)?;
             }
             IrOp::ListNew => {
                 self.require_ty(inst.ty, IrType::Ref, "ListNew")?;
