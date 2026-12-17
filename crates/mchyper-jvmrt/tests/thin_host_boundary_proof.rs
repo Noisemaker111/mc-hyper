@@ -1,0 +1,1809 @@
+//! Stateful host-boundary proofs: every bridge mutates observable host
+//! state from non-zero input and exposes that mutation through the
+//! public Minecraft / loader surface with zero JVM.
+
+use mchyper_jvmrt::classloader::ModClassLoader;
+use mchyper_jvmrt::heap::{ClassId, JValue, ObjHandle};
+use mchyper_jvmrt::mc_thunks::McRuntime;
+use mchyper_jvmrt::mod_shims::{
+    register_default_mod_shims_with_probe, HostBoundaryProbe,
+};
+
+// ---------- minimal .class assembler for real lambda bytecode ----------
+
+#[derive(Clone, PartialEq)]
+enum Cp {
+    Utf8(String),
+    Class(u16),
+    Str(u16),
+    Methodref(u16, u16),
+    NameAndType(u16, u16),
+    MethodHandle(u8, u16),
+    MethodType(u16),
+    InvokeDynamic(u16, u16),
+}
+
+#[derive(Default)]
+struct CpBuilder {
+    entries: Vec<Option<Cp>>,
+}
+
+impl CpBuilder {
+    fn new() -> Self {
+        Self {
+            entries: vec![None],
+        }
+    }
+
+    fn push(&mut self, entry: Cp) -> u16 {
+        if let Some(pos) = self.entries.iter().position(|e| e.as_ref() == Some(&entry)) {
+            return pos as u16;
+        }
+        self.entries.push(Some(entry));
+        (self.entries.len() - 1) as u16
+    }
+
+    fn utf8(&mut self, text: &str) -> u16 {
+        self.push(Cp::Utf8(text.to_owned()))
+    }
+
+    fn class(&mut self, name: &str) -> u16 {
+        let name_index = self.utf8(name);
+        self.push(Cp::Class(name_index))
+    }
+
+    fn string(&mut self, text: &str) -> u16 {
+        let utf8_index = self.utf8(text);
+        self.push(Cp::Str(utf8_index))
+    }
+
+    fn nat(&mut self, name: &str, descriptor: &str) -> u16 {
+        let name_index = self.utf8(name);
+        let descriptor_index = self.utf8(descriptor);
+        self.push(Cp::NameAndType(name_index, descriptor_index))
+    }
+
+    fn methodref(&mut self, owner: &str, name: &str, descriptor: &str) -> u16 {
+        let class_index = self.class(owner);
+        let nat_index = self.nat(name, descriptor);
+        self.push(Cp::Methodref(class_index, nat_index))
+    }
+
+    fn method_handle(&mut self, kind: u8, methodref: u16) -> u16 {
+        self.push(Cp::MethodHandle(kind, methodref))
+    }
+
+    fn method_type(&mut self, descriptor: &str) -> u16 {
+        let descriptor_index = self.utf8(descriptor);
+        self.push(Cp::MethodType(descriptor_index))
+    }
+
+    fn encode_table(&self, out: &mut Vec<u8>) {
+        push_u2(out, self.entries.len() as u16);
+        for entry in self.entries.iter().skip(1).flatten() {
+            match entry {
+                Cp::Utf8(text) => {
+                    out.push(1);
+                    push_u2(out, text.len() as u16);
+                    out.extend_from_slice(text.as_bytes());
+                }
+                Cp::Class(index) => {
+                    out.push(7);
+                    push_u2(out, *index);
+                }
+                Cp::Str(index) => {
+                    out.push(8);
+                    push_u2(out, *index);
+                }
+                Cp::Methodref(class_index, nat_index) => {
+                    out.push(10);
+                    push_u2(out, *class_index);
+                    push_u2(out, *nat_index);
+                }
+                Cp::NameAndType(name_index, descriptor_index) => {
+                    out.push(12);
+                    push_u2(out, *name_index);
+                    push_u2(out, *descriptor_index);
+                }
+                Cp::MethodHandle(kind, index) => {
+                    out.push(15);
+                    out.push(*kind);
+                    push_u2(out, *index);
+                }
+                Cp::MethodType(index) => {
+                    out.push(16);
+                    push_u2(out, *index);
+                }
+                Cp::InvokeDynamic(bootstrap, nat_index) => {
+                    out.push(18);
+                    push_u2(out, *bootstrap);
+                    push_u2(out, *nat_index);
+                }
+            }
+        }
+    }
+}
+
+struct MethodSpec {
+    name: String,
+    descriptor: String,
+    max_stack: u16,
+    max_locals: u16,
+    code: Vec<u8>,
+}
+
+fn push_u2(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn push_u4(out: &mut Vec<u8>, value: [u8; 4]) {
+    out.extend_from_slice(&value);
+}
+
+fn ref_code(op: u8, index: u16) -> Vec<u8> {
+    vec![op, (index >> 8) as u8, (index & 0xFF) as u8]
+}
+
+fn ldc_code(index: u16) -> Vec<u8> {
+    if index < 256 {
+        vec![0x12, index as u8]
+    } else {
+        vec![0x13, (index >> 8) as u8, (index & 0xFF) as u8]
+    }
+}
+
+fn invokedy_code(index: u16) -> Vec<u8> {
+    vec![0xBA, (index >> 8) as u8, (index & 0xFF) as u8, 0, 0]
+}
+
+fn bipush(value: i8) -> Vec<u8> {
+    vec![0x10, value as u8]
+}
+
+fn aload_local(index: u8) -> Vec<u8> {
+    if index <= 3 {
+        vec![0x2A + index]
+    } else {
+        vec![0x19, index]
+    }
+}
+
+fn iload_local(index: u8) -> Vec<u8> {
+    if index <= 3 {
+        vec![0x1A + index]
+    } else {
+        vec![0x15, index]
+    }
+}
+
+fn cat(parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in parts {
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+fn build_class(
+    cp: &mut CpBuilder,
+    name: &str,
+    super_name: &str,
+    methods: Vec<MethodSpec>,
+    bootstraps: Vec<(u16, Vec<u16>)>,
+) -> Vec<u8> {
+    let this_index = cp.class(name);
+    let super_index = cp.class(super_name);
+    let code_index = cp.utf8("Code");
+    let method_refs: Vec<(u16, u16, u16)> = methods
+        .iter()
+        .map(|method| (0x0009_u16, cp.utf8(&method.name), cp.utf8(&method.descriptor)))
+        .collect();
+    let bootstrap_name_index = if bootstraps.is_empty() {
+        0
+    } else {
+        cp.utf8("BootstrapMethods")
+    };
+    let mut out = Vec::new();
+    push_u4(&mut out, [0xCA, 0xFE, 0xBA, 0xBE]);
+    push_u2(&mut out, 0);
+    push_u2(&mut out, 65);
+    cp.encode_table(&mut out);
+    push_u2(&mut out, 0x0021);
+    push_u2(&mut out, this_index);
+    push_u2(&mut out, super_index);
+    push_u2(&mut out, 0);
+    push_u2(&mut out, 0);
+    push_u2(&mut out, method_refs.len() as u16);
+    for (method, (access, name_index, descriptor_index)) in methods.iter().zip(&method_refs) {
+        push_u2(&mut out, *access);
+        push_u2(&mut out, *name_index);
+        push_u2(&mut out, *descriptor_index);
+        push_u2(&mut out, 1);
+        push_u2(&mut out, code_index);
+        push_u4(&mut out, (12 + method.code.len() as u32).to_be_bytes());
+        push_u2(&mut out, method.max_stack);
+        push_u2(&mut out, method.max_locals);
+        push_u4(&mut out, (method.code.len() as u32).to_be_bytes());
+        out.extend_from_slice(&method.code);
+        push_u2(&mut out, 0);
+        push_u2(&mut out, 0);
+    }
+    if bootstraps.is_empty() {
+        push_u2(&mut out, 0);
+    } else {
+        push_u2(&mut out, 1);
+        push_u2(&mut out, bootstrap_name_index);
+        let payload_len: u32 = bootstraps
+            .iter()
+            .map(|(_, args)| 4 + 2 * args.len() as u32)
+            .sum::<u32>()
+            + 2;
+        push_u4(&mut out, payload_len.to_be_bytes());
+        push_u2(&mut out, bootstraps.len() as u16);
+        for (handle_index, args) in &bootstraps {
+            push_u2(&mut out, *handle_index);
+            push_u2(&mut out, args.len() as u16);
+            for arg in args {
+                push_u2(&mut out, *arg);
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lambda_idy(
+    cp: &mut CpBuilder,
+    bootstraps: &mut Vec<(u16, Vec<u16>)>,
+    lambda_meta_handle: u16,
+    target_name: &str,
+    target_desc: &str,
+    sam_desc: &str,
+    inst_desc: &str,
+    idy_name: &str,
+    idy_desc: &str,
+) -> u16 {
+    let target_ref = cp.methodref("host/BoundaryProbe", target_name, target_desc);
+    let target_handle = cp.method_handle(6, target_ref);
+    let sam_type = cp.method_type(sam_desc);
+    let inst_type = cp.method_type(inst_desc);
+    let bootstrap = bootstraps.len() as u16;
+    bootstraps.push((lambda_meta_handle, vec![sam_type, target_handle, inst_type]));
+    let nat = cp.nat(idy_name, idy_desc);
+    cp.push(Cp::InvokeDynamic(bootstrap, nat))
+}
+
+fn ctor_interface_desc(arity: usize) -> String {
+    match arity {
+        1 => "()Ljava/util/function/Function;".to_owned(),
+        2 => "()Ljava/util/function/BiFunction;".to_owned(),
+        n => format!("()Lcom/mojang/datafixers/util/Function{n};"),
+    }
+}
+
+fn probe_class_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let level_set_day = cp.methodref("net/minecraft/world/level/Level", "setDayTime", "(J)V");
+    let fml_common = cp.methodref(
+        "net/neoforged/fml/event/lifecycle/FMLCommonSetupEvent",
+        "enqueueWork",
+        "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;",
+    );
+    let fml_client = cp.methodref(
+        "net/neoforged/fml/event/lifecycle/FMLClientSetupEvent",
+        "enqueueWork",
+        "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;",
+    );
+    let bytebuf_write_int = cp.methodref(
+        "net/minecraft/network/FriendlyByteBuf",
+        "writeInt",
+        "(I)Lnet/minecraft/network/FriendlyByteBuf;",
+    );
+    let bytebuf_read_int =
+        cp.methodref("net/minecraft/network/FriendlyByteBuf", "readInt", "()I");
+    let lambdameta = cp.methodref(
+        "java/lang/invoke/LambdaMetafactory",
+        "metafactory",
+        "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+    );
+    let lambda_meta_handle = cp.method_handle(6, lambdameta);
+    let supplied = cp.string("supplied-value");
+
+    let mut bootstraps = Vec::new();
+    let runnable_idy = lambda_idy(
+        &mut cp,
+        &mut bootstraps,
+        lambda_meta_handle,
+        "lambda$setDayTime",
+        "(Lnet/minecraft/world/level/Level;)V",
+        "()V",
+        "(Lnet/minecraft/world/level/Level;)V",
+        "run",
+        "(Lnet/minecraft/world/level/Level;)Ljava/lang/Runnable;",
+    );
+    let supply_idy = lambda_idy(
+        &mut cp,
+        &mut bootstraps,
+        lambda_meta_handle,
+        "lambda$supply",
+        "()Ljava/lang/Object;",
+        "()Ljava/lang/Object;",
+        "()Ljava/lang/Object;",
+        "get",
+        "()Ljava/util/function/Supplier;",
+    );
+    let mut getter_idys = Vec::new();
+    for index in 1..=6 {
+        getter_idys.push(lambda_idy(
+            &mut cp,
+            &mut bootstraps,
+            lambda_meta_handle,
+            &format!("field{index}"),
+            "(I)I",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            "(I)I",
+            "apply",
+            "()Ljava/util/function/Function;",
+        ));
+    }
+    let mut ctor_idys = Vec::new();
+    for arity in 1..=6 {
+        let target_desc = format!("({})I", "I".repeat(arity));
+        let sam_desc = format!(
+            "({})Ljava/lang/Object;",
+            "Ljava/lang/Object;".repeat(arity)
+        );
+        ctor_idys.push(lambda_idy(
+            &mut cp,
+            &mut bootstraps,
+            lambda_meta_handle,
+            &format!("combine{arity}"),
+            &target_desc,
+            &sam_desc,
+            &target_desc,
+            "apply",
+            &ctor_interface_desc(arity),
+        ));
+    }
+    let encoder_idy = lambda_idy(
+        &mut cp,
+        &mut bootstraps,
+        lambda_meta_handle,
+        "lambda$encodeInt",
+        "(Lnet/minecraft/network/FriendlyByteBuf;I)V",
+        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        "(Lnet/minecraft/network/FriendlyByteBuf;I)V",
+        "encode",
+        "()Lnet/minecraft/network/codec/StreamEncoder;",
+    );
+    let decoder_idy = lambda_idy(
+        &mut cp,
+        &mut bootstraps,
+        lambda_meta_handle,
+        "lambda$decodeInt",
+        "(Lnet/minecraft/network/FriendlyByteBuf;)I",
+        "(Ljava/lang/Object;)Ljava/lang/Object;",
+        "(Lnet/minecraft/network/FriendlyByteBuf;)I",
+        "decode",
+        "()Lnet/minecraft/network/codec/StreamDecoder;",
+    );
+
+    let mut methods = Vec::new();
+    methods.push(MethodSpec {
+        name: "lambda$setDayTime".to_owned(),
+        descriptor: "(Lnet/minecraft/world/level/Level;)V".to_owned(),
+        max_stack: 4,
+        max_locals: 1,
+        code: cat(&[
+            aload_local(0),
+            bipush(77),
+            vec![0x85],
+            ref_code(0xB6, level_set_day),
+            vec![0xB1],
+        ]),
+    });
+    methods.push(MethodSpec {
+        name: "lambda$supply".to_owned(),
+        descriptor: "()Ljava/lang/Object;".to_owned(),
+        max_stack: 1,
+        max_locals: 0,
+        code: cat(&[ldc_code(supplied), vec![0xB0]]),
+    });
+    for index in 1..=6_i32 {
+        methods.push(MethodSpec {
+            name: format!("field{index}"),
+            descriptor: "(I)I".to_owned(),
+            max_stack: 2,
+            max_locals: 1,
+            code: cat(&[
+                iload_local(0),
+                bipush(index as i8),
+                vec![0x60, 0xAC],
+            ]),
+        });
+    }
+    for arity in 1..=6_usize {
+        let descriptor = format!("({})I", "I".repeat(arity));
+        let mut code = Vec::new();
+        for offset in 0..arity {
+            code.extend(iload_local(offset as u8));
+            code.extend(bipush((offset + 1) as i8));
+            code.push(0x68);
+            if offset > 0 {
+                code.push(0x60);
+            }
+        }
+        code.push(0xAC);
+        methods.push(MethodSpec {
+            name: format!("combine{arity}"),
+            descriptor,
+            max_stack: 4,
+            max_locals: arity as u16,
+            code,
+        });
+    }
+    methods.push(MethodSpec {
+        name: "lambda$encodeInt".to_owned(),
+        descriptor: "(Lnet/minecraft/network/FriendlyByteBuf;I)V".to_owned(),
+        max_stack: 2,
+        max_locals: 2,
+        code: cat(&[
+            aload_local(0),
+            iload_local(1),
+            ref_code(0xB6, bytebuf_write_int),
+            vec![0x57],
+            vec![0xB1],
+        ]),
+    });
+    methods.push(MethodSpec {
+        name: "lambda$decodeInt".to_owned(),
+        descriptor: "(Lnet/minecraft/network/FriendlyByteBuf;)I".to_owned(),
+        max_stack: 1,
+        max_locals: 1,
+        code: cat(&[
+            aload_local(0),
+            ref_code(0xB6, bytebuf_read_int),
+            vec![0xAC],
+        ]),
+    });
+    let enqueue_desc = "(Ljava/lang/Object;Lnet/minecraft/world/level/Level;)Ljava/util/concurrent/CompletableFuture;";
+    methods.push(MethodSpec {
+        name: "enqueueCommon".to_owned(),
+        descriptor: enqueue_desc.to_owned(),
+        max_stack: 2,
+        max_locals: 2,
+        code: cat(&[
+            aload_local(0),
+            aload_local(1),
+            invokedy_code(runnable_idy),
+            ref_code(0xB6, fml_common),
+            vec![0xB0],
+        ]),
+    });
+    methods.push(MethodSpec {
+        name: "enqueueClient".to_owned(),
+        descriptor: enqueue_desc.to_owned(),
+        max_stack: 2,
+        max_locals: 2,
+        code: cat(&[
+            aload_local(0),
+            aload_local(1),
+            invokedy_code(runnable_idy),
+            ref_code(0xB6, fml_client),
+            vec![0xB0],
+        ]),
+    });
+    methods.push(MethodSpec {
+        name: "supply".to_owned(),
+        descriptor: "()Ljava/util/function/Supplier;".to_owned(),
+        max_stack: 1,
+        max_locals: 0,
+        code: cat(&[invokedy_code(supply_idy), vec![0xB0]]),
+    });
+    for (index, idy) in getter_idys.iter().enumerate() {
+        methods.push(MethodSpec {
+            name: format!("getter{}", index + 1),
+            descriptor: "()Ljava/util/function/Function;".to_owned(),
+            max_stack: 1,
+            max_locals: 0,
+            code: cat(&[invokedy_code(*idy), vec![0xB0]]),
+        });
+    }
+    for (index, idy) in ctor_idys.iter().enumerate() {
+        methods.push(MethodSpec {
+            name: format!("ctor{}", index + 1),
+            descriptor: ctor_interface_desc(index + 1),
+            max_stack: 1,
+            max_locals: 0,
+            code: cat(&[invokedy_code(*idy), vec![0xB0]]),
+        });
+    }
+    methods.push(MethodSpec {
+        name: "encoder".to_owned(),
+        descriptor: "()Lnet/minecraft/network/codec/StreamEncoder;".to_owned(),
+        max_stack: 1,
+        max_locals: 0,
+        code: cat(&[invokedy_code(encoder_idy), vec![0xB0]]),
+    });
+    methods.push(MethodSpec {
+        name: "decoder".to_owned(),
+        descriptor: "()Lnet/minecraft/network/codec/StreamDecoder;".to_owned(),
+        max_stack: 1,
+        max_locals: 0,
+        code: cat(&[invokedy_code(decoder_idy), vec![0xB0]]),
+    });
+
+    build_class(
+        &mut cp,
+        "host/BoundaryProbe",
+        "java/lang/Object",
+        methods,
+        bootstraps,
+    )
+}
+
+// ---------- host fixture ----------
+
+const LEVEL: &str = "net/minecraft/world/level/Level";
+const SERVER_LEVEL: &str = "net/minecraft/server/level/ServerLevel";
+const ITEM_ENTITY: &str = "net/minecraft/world/entity/item/ItemEntity";
+const ITEM_STACK: &str = "net/minecraft/world/item/ItemStack";
+const BLOCK_POS: &str = "net/minecraft/core/BlockPos";
+const BLOCK_STATE: &str = "net/minecraft/world/level/block/state/BlockState";
+const RESOURCE_LOCATION: &str = "net/minecraft/resources/ResourceLocation";
+const RESOURCE_KEY: &str = "net/minecraft/resources/ResourceKey";
+const REGISTRY_ACCESS: &str = "net/minecraft/core/RegistryAccess";
+const REGISTRY: &str = "net/minecraft/core/Registry";
+const DEFERRED_REGISTER: &str = "net/neoforged/neoforge/registries/DeferredRegister";
+const DEFERRED_ITEMS: &str = "net/neoforged/neoforge/registries/DeferredRegister$Items";
+const DEFERRED_BLOCKS: &str = "net/neoforged/neoforge/registries/DeferredRegister$Blocks";
+const DEFERRED_ITEM: &str = "net/neoforged/neoforge/registries/DeferredItem";
+const DEFERRED_BLOCK: &str = "net/neoforged/neoforge/registries/DeferredBlock";
+const LITERAL_BUILDER: &str = "com/mojang/brigadier/builder/LiteralArgumentBuilder";
+const COMMAND_SOURCE: &str = "net/minecraft/commands/CommandSourceStack";
+const SERVER: &str = "net/minecraft/server/MinecraftServer";
+const PLAYER_LIST: &str = "net/minecraft/server/players/PlayerList";
+const COMPLETABLE_FUTURE: &str = "java/util/concurrent/CompletableFuture";
+const STREAM_CODEC: &str = "net/minecraft/network/codec/StreamCodec";
+const FRIENDLY_BYTE_BUF: &str = "net/minecraft/network/FriendlyByteBuf";
+
+const PLAY_SOUND_DDD: &str =
+    "(Lnet/minecraft/world/entity/player/Player;DDDLnet/minecraft/sounds/SoundEvent;Lnet/minecraft/sounds/SoundSource;FF)V";
+const PLAY_SOUND_POS: &str =
+    "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/core/BlockPos;Lnet/minecraft/sounds/SoundEvent;Lnet/minecraft/sounds/SoundSource;FF)V";
+
+struct Host {
+    loader: ModClassLoader,
+    rt: McRuntime,
+    probe: HostBoundaryProbe,
+}
+
+impl Host {
+    fn new() -> Self {
+        let mut loader = ModClassLoader::new();
+        let (_count, probe) = register_default_mod_shims_with_probe(&mut loader);
+        Self {
+            loader,
+            rt: McRuntime::new(),
+            probe,
+        }
+    }
+
+    fn call(&mut self, owner: &str, name: &str, descriptor: &str, args: &[JValue]) -> JValue {
+        match self
+            .loader
+            .invoke_static(owner, name, descriptor, args, &mut self.rt)
+        {
+            Ok(Some(value)) => value,
+            Ok(None) => JValue::Null,
+            Err(err) => panic!("{owner}.{name}{descriptor} failed: {err}"),
+        }
+    }
+
+    fn static_field(&mut self, owner: &str, name: &str, descriptor: &str) -> JValue {
+        self.loader
+            .resolve_static_field_shim(owner, name, descriptor, &mut self.rt)
+            .unwrap_or_else(|| panic!("missing static field {owner}.{name}"))
+    }
+
+    fn define_probe(&mut self) {
+        self.loader
+            .define_class_bytes(&probe_class_bytes())
+            .expect("define host/BoundaryProbe");
+    }
+
+    fn alloc(&mut self) -> ObjHandle {
+        self.rt.heap.alloc_instance(ClassId::OBJECT, 0)
+    }
+
+    fn alloc_ref(&mut self) -> JValue {
+        JValue::Ref(self.alloc())
+    }
+
+    fn string(&mut self, text: &str) -> JValue {
+        JValue::Ref(self.rt.heap.alloc_string(text.to_owned()))
+    }
+
+    fn text(&self, value: JValue) -> String {
+        let handle = value
+            .as_ref()
+            .unwrap_or_else(|| panic!("expected string handle, got {value:?}"));
+        self.rt.heap.java_string(handle).expect("java string").to_owned()
+    }
+
+    fn int(value: JValue) -> i32 {
+        value
+            .as_i32()
+            .unwrap_or_else(|| panic!("expected i32, got {value:?}"))
+    }
+
+    fn long(value: JValue) -> i64 {
+        value
+            .as_i64()
+            .unwrap_or_else(|| panic!("expected i64, got {value:?}"))
+    }
+
+    fn double(value: JValue) -> f64 {
+        value
+            .as_f64()
+            .unwrap_or_else(|| panic!("expected f64, got {value:?}"))
+    }
+}
+
+fn new_block_pos(host: &mut Host, x: i32, y: i32, z: i32) -> JValue {
+    let pos = host.alloc();
+    host.call(
+        BLOCK_POS,
+        "<init>",
+        "(III)V",
+        &[JValue::Ref(pos), JValue::I32(x), JValue::I32(y), JValue::I32(z)],
+    );
+    JValue::Ref(pos)
+}
+
+fn new_block_state(host: &mut Host) -> JValue {
+    let state = host.alloc();
+    host.call(BLOCK_STATE, "<init>", "()V", &[JValue::Ref(state)]);
+    JValue::Ref(state)
+}
+
+fn new_resource_location(host: &mut Host, namespace: &str, path: &str) -> JValue {
+    let namespace = host.string(namespace);
+    let path = host.string(path);
+    host.call(
+        RESOURCE_LOCATION,
+        "fromNamespaceAndPath",
+        "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;",
+        &[namespace, path],
+    )
+}
+
+fn resource_location_text(host: &mut Host, location: JValue) -> String {
+    let value = host.call(
+        RESOURCE_LOCATION,
+        "toString",
+        "()Ljava/lang/String;",
+        &[location],
+    );
+    host.text(value)
+}
+
+fn new_byte_buf(host: &mut Host) -> JValue {
+    let buf = host.alloc();
+    host.call(FRIENDLY_BYTE_BUF, "<init>", "()V", &[JValue::Ref(buf)]);
+    JValue::Ref(buf)
+}
+
+fn composite_desc(arity: usize) -> String {
+    let mut desc = "(".to_owned();
+    for _ in 0..arity {
+        desc.push_str("Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;");
+    }
+    match arity {
+        1 => desc.push_str("Ljava/util/function/Function;"),
+        2 => desc.push_str("Ljava/util/function/BiFunction;"),
+        n => desc.push_str(&format!("Lcom/mojang/datafixers/util/Function{n};")),
+    }
+    desc.push_str(")Lnet/minecraft/network/codec/StreamCodec;");
+    desc
+}
+
+// ---------- proofs ----------
+
+#[test]
+fn level_world_host_boundaries_are_stateful() {
+    let mut host = Host::new();
+    let level = JValue::Ref(host.alloc());
+    let level_handle = level.as_ref().expect("level handle");
+    let player = host.alloc_ref();
+    let sound_a = host.alloc_ref();
+    let sound_b = host.alloc_ref();
+    let source = host.alloc_ref();
+
+    // Level.playSound(Player, x, y, z, SoundEvent, SoundSource, volume, pitch).
+    host.call(
+        LEVEL,
+        "playSound",
+        PLAY_SOUND_DDD,
+        &[
+            level,
+            player,
+            JValue::F64(1.5),
+            JValue::F64(64.25),
+            JValue::F64(-3.75),
+            sound_a,
+            source,
+            JValue::F64(0.8),
+            JValue::F64(1.2),
+        ],
+    );
+    assert_eq!(Host::int(host.probe.object_prop(level_handle, "sound_count")), 1);
+    assert_eq!(host.probe.object_prop(level_handle, "last_sound").as_ref(), sound_a.as_ref());
+    assert_eq!(Host::double(host.probe.object_prop(level_handle, "last_sound_volume")), 0.8);
+    assert_eq!(Host::double(host.probe.object_prop(level_handle, "last_sound_pitch")), 1.2);
+    assert_eq!(Host::double(host.probe.object_prop(level_handle, "last_sound_x")), 1.5);
+    assert_eq!(Host::double(host.probe.object_prop(level_handle, "last_sound_y")), 64.25);
+    assert_eq!(Host::double(host.probe.object_prop(level_handle, "last_sound_z")), -3.75);
+
+    // Level.playSound(Player, BlockPos, SoundEvent, SoundSource, volume, pitch).
+    let pos = new_block_pos(&mut host, 4, 70, -9);
+    host.call(
+        LEVEL,
+        "playSound",
+        PLAY_SOUND_POS,
+        &[
+            level,
+            JValue::Null,
+            pos,
+            sound_b,
+            source,
+            JValue::F64(0.5),
+            JValue::F64(0.75),
+        ],
+    );
+    assert_eq!(Host::int(host.probe.object_prop(level_handle, "sound_count")), 2);
+    assert_eq!(host.probe.object_prop(level_handle, "last_sound").as_ref(), sound_b.as_ref());
+    assert_eq!(host.probe.object_prop(level_handle, "last_sound_pos"), pos);
+    assert_eq!(Host::double(host.probe.object_prop(level_handle, "last_sound_x")), 4.0);
+    assert_eq!(Host::double(host.probe.object_prop(level_handle, "last_sound_y")), 70.0);
+    assert_eq!(Host::double(host.probe.object_prop(level_handle, "last_sound_z")), -9.0);
+    assert_eq!(Host::double(host.probe.object_prop(level_handle, "last_sound_pitch")), 0.75);
+
+    // Level.addFreshEntity(Entity) + getEntitiesOfClass observation.
+    let entity = host.alloc_ref();
+    let added = host.call(
+        LEVEL,
+        "addFreshEntity",
+        "(Lnet/minecraft/world/entity/Entity;)Z",
+        &[level, entity],
+    );
+    assert_eq!(Host::int(added), 1);
+    assert_eq!(Host::int(host.probe.object_prop(level_handle, "entity_count")), 1);
+    assert_eq!(host.probe.object_prop(level_handle, "last_entity").as_ref(), entity.as_ref());
+    let rejected = host.call(
+        LEVEL,
+        "addFreshEntity",
+        "(Lnet/minecraft/world/entity/Entity;)Z",
+        &[level, JValue::Null],
+    );
+    assert_eq!(Host::int(rejected), 0);
+    assert_eq!(Host::int(host.probe.object_prop(level_handle, "entity_count")), 1);
+    let entities = host.call(
+        LEVEL,
+        "getEntitiesOfClass",
+        "(Ljava/lang/Class;Lnet/minecraft/world/phys/AABB;)Ljava/util/List;",
+        &[level, JValue::Null, JValue::Null],
+    );
+    assert_eq!(Host::int(host.call("java/util/ArrayList", "size", "()I", &[entities])), 1);
+    let stored_entity = host.call(
+        "java/util/ArrayList",
+        "get",
+        "(I)Ljava/lang/Object;",
+        &[entities, JValue::I32(0)],
+    );
+    assert_eq!(stored_entity.as_ref(), entity.as_ref());
+
+    // Level.addParticle(ParticleOptions, x, y, z, dx, dy, dz).
+    let particle_a = host.alloc_ref();
+    let particle_b = host.alloc_ref();
+    host.call(
+        LEVEL,
+        "addParticle",
+        "(Lnet/minecraft/core/particles/ParticleOptions;DDDDDD)V",
+        &[
+            level,
+            particle_a,
+            JValue::F64(1.25),
+            JValue::F64(2.5),
+            JValue::F64(3.75),
+            JValue::F64(0.1),
+            JValue::F64(0.2),
+            JValue::F64(0.3),
+        ],
+    );
+    assert_eq!(Host::int(host.probe.object_prop(level_handle, "particle_count")), 1);
+    assert_eq!(host.probe.object_prop(level_handle, "last_particle").as_ref(), particle_a.as_ref());
+    assert_eq!(Host::double(host.probe.object_prop(level_handle, "last_particle_x")), 1.25);
+    assert_eq!(Host::double(host.probe.object_prop(level_handle, "last_particle_y")), 2.5);
+    assert_eq!(Host::double(host.probe.object_prop(level_handle, "last_particle_z")), 3.75);
+    host.call(
+        LEVEL,
+        "addParticle",
+        "(Lnet/minecraft/core/particles/ParticleOptions;DDDDDD)V",
+        &[
+            level,
+            particle_b,
+            JValue::F64(9.5),
+            JValue::F64(8.5),
+            JValue::F64(7.5),
+            JValue::F64(0.4),
+            JValue::F64(0.5),
+            JValue::F64(0.6),
+        ],
+    );
+    assert_eq!(Host::int(host.probe.object_prop(level_handle, "particle_count")), 2);
+    assert_eq!(host.probe.object_prop(level_handle, "last_particle").as_ref(), particle_b.as_ref());
+    assert_eq!(Host::double(host.probe.object_prop(level_handle, "last_particle_x")), 9.5);
+
+    // Level.sendBlockUpdated(BlockPos, old, new, flags) mutates getBlockState.
+    let update_pos = new_block_pos(&mut host, 2, 3, 4);
+    let old_state = new_block_state(&mut host);
+    let new_state = new_block_state(&mut host);
+    host.call(
+        LEVEL,
+        "sendBlockUpdated",
+        "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockState;I)V",
+        &[level, update_pos, old_state, new_state, JValue::I32(3)],
+    );
+    let after_update = host.call(
+        LEVEL,
+        "getBlockState",
+        "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;",
+        &[level, update_pos],
+    );
+    assert_eq!(after_update.as_ref(), new_state.as_ref());
+    assert_eq!(host.probe.object_prop(level_handle, "last_block_update_state").as_ref(), new_state.as_ref());
+    assert_eq!(Host::int(host.probe.object_prop(level_handle, "last_block_update_flags")), 3);
+    host.call(
+        LEVEL,
+        "sendBlockUpdated",
+        "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/state/BlockState;I)V",
+        &[level, update_pos, new_state, old_state, JValue::I32(1)],
+    );
+    let after_second = host.call(
+        LEVEL,
+        "getBlockState",
+        "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;",
+        &[level, update_pos],
+    );
+    assert_eq!(after_second.as_ref(), old_state.as_ref());
+    assert_eq!(Host::int(host.probe.object_prop(level_handle, "last_block_update_flags")), 1);
+
+    // Level.isClientSide reads per-level state; ServerLevel/ClientLevel are fixed.
+    assert_eq!(Host::int(host.call(LEVEL, "isClientSide", "()Z", &[level])), 0);
+    host.probe.set_level_client_side(level_handle, true);
+    assert_eq!(Host::int(host.call(LEVEL, "isClientSide", "()Z", &[level])), 1);
+    host.probe.set_level_client_side(level_handle, false);
+    assert_eq!(Host::int(host.call(LEVEL, "isClientSide", "()Z", &[level])), 0);
+    let client_level = host.alloc_ref();
+    let server_level = host.alloc_ref();
+    assert_eq!(
+        Host::int(host.call("net/minecraft/client/multiplayer/ClientLevel", "isClientSide", "()Z", &[client_level])),
+        1
+    );
+    assert_eq!(
+        Host::int(host.call(SERVER_LEVEL, "isClientSide", "()Z", &[server_level])),
+        0
+    );
+
+    // Level.getGameTime state and Level.getDayTime/setDayTime state.
+    host.probe.set_level_game_time(level_handle, 4242);
+    assert_eq!(Host::long(host.call(LEVEL, "getGameTime", "()J", &[level])), 4242);
+    host.probe.set_level_game_time(level_handle, 8080);
+    assert_eq!(Host::long(host.call(LEVEL, "getGameTime", "()J", &[level])), 8080);
+    assert_eq!(Host::long(host.call(LEVEL, "getDayTime", "()J", &[level])), 0);
+    host.call(LEVEL, "setDayTime", "(J)V", &[level, JValue::I64(6000)]);
+    assert_eq!(Host::long(host.call(LEVEL, "getDayTime", "()J", &[level])), 6000);
+    host.call(LEVEL, "setDayTime", "(J)V", &[level, JValue::I64(12500)]);
+    assert_eq!(Host::long(host.call(LEVEL, "getDayTime", "()J", &[level])), 12500);
+    host.call(SERVER_LEVEL, "setDayTime", "(J)V", &[server_level, JValue::I64(9000)]);
+    assert_eq!(Host::long(host.call(SERVER_LEVEL, "getDayTime", "()J", &[server_level])), 9000);
+
+    // Level.dimension caches one ResourceKey per level.
+    let dimension = host.call(LEVEL, "dimension", "()Lnet/minecraft/resources/ResourceKey;", &[level]);
+    let dimension_handle = dimension.as_ref().expect("dimension key");
+    let dimension_again = host.call(LEVEL, "dimension", "()Lnet/minecraft/resources/ResourceKey;", &[level]);
+    assert_eq!(dimension_again.as_ref(), Some(dimension_handle));
+    assert_eq!(host.probe.object_prop(level_handle, "dimension").as_ref(), Some(dimension_handle));
+    let location = host.call(
+        RESOURCE_KEY,
+        "location",
+        "()Lnet/minecraft/resources/ResourceLocation;",
+        &[dimension],
+    );
+    assert_eq!(resource_location_text(&mut host, location), "minecraft:overworld");
+    let other_level = host.alloc_ref();
+    let other_dimension = host.call(LEVEL, "dimension", "()Lnet/minecraft/resources/ResourceKey;", &[other_level]);
+    assert_ne!(other_dimension.as_ref(), Some(dimension_handle));
+
+    // ServerLevel.sendParticles accumulates particle state and returns 1.
+    let server_particle_a = host.alloc_ref();
+    let server_particle_b = host.alloc_ref();
+    let send_desc = "(Lnet/minecraft/core/particles/ParticleOptions;DDDIDDDD)I";
+    let sent = host.call(
+        SERVER_LEVEL,
+        "sendParticles",
+        send_desc,
+        &[
+            server_level,
+            server_particle_a,
+            JValue::F64(1.0),
+            JValue::F64(2.0),
+            JValue::F64(3.0),
+            JValue::I32(4),
+            JValue::F64(0.1),
+            JValue::F64(0.2),
+            JValue::F64(0.3),
+            JValue::F64(0.4),
+        ],
+    );
+    assert_eq!(Host::int(sent), 1);
+    let server_handle = server_level.as_ref().expect("server level handle");
+    assert_eq!(Host::int(host.probe.object_prop(server_handle, "particle_count")), 1);
+    assert_eq!(
+        host.probe.object_prop(server_handle, "last_particle").as_ref(),
+        server_particle_a.as_ref()
+    );
+    host.call(
+        SERVER_LEVEL,
+        "sendParticles",
+        send_desc,
+        &[
+            server_level,
+            server_particle_b,
+            JValue::F64(5.0),
+            JValue::F64(6.0),
+            JValue::F64(7.0),
+            JValue::I32(8),
+            JValue::F64(0.5),
+            JValue::F64(0.6),
+            JValue::F64(0.7),
+            JValue::F64(0.8),
+        ],
+    );
+    assert_eq!(Host::int(host.probe.object_prop(server_handle, "particle_count")), 2);
+    assert_eq!(
+        host.probe.object_prop(server_handle, "last_particle").as_ref(),
+        server_particle_b.as_ref()
+    );
+}
+
+#[test]
+fn entity_player_and_item_entity_host_boundaries_are_stateful() {
+    let mut host = Host::new();
+    let player = host.alloc_ref();
+    let player_handle = player.as_ref().expect("player handle");
+    let abilities = host.call(
+        "net/minecraft/world/entity/player/Player",
+        "getAbilities",
+        "()Lnet/minecraft/world/entity/player/Abilities;",
+        &[player],
+    );
+    let abilities_handle = abilities.as_ref().expect("abilities handle");
+    assert_eq!(
+        Host::int(host.call("net/minecraft/world/entity/player/Player", "isCreative", "()Z", &[player])),
+        0
+    );
+    assert_eq!(
+        Host::int(host.call("net/minecraft/world/entity/player/Player", "isSpectator", "()Z", &[player])),
+        0
+    );
+    host.probe.set_object_prop(abilities_handle, "instabuild", JValue::I32(1));
+    assert_eq!(
+        Host::int(host.call("net/minecraft/world/entity/player/Player", "isCreative", "()Z", &[player])),
+        1
+    );
+    assert_eq!(
+        Host::int(host.call("net/minecraft/world/entity/player/Player", "isSpectator", "()Z", &[player])),
+        0
+    );
+    host.probe.set_object_prop(abilities_handle, "instabuild", JValue::I32(0));
+    host.probe.set_object_prop(abilities_handle, "spectator", JValue::I32(1));
+    assert_eq!(
+        Host::int(host.call("net/minecraft/world/entity/player/Player", "isCreative", "()Z", &[player])),
+        0
+    );
+    assert_eq!(
+        Host::int(host.call("net/minecraft/world/entity/player/Player", "isSpectator", "()Z", &[player])),
+        1
+    );
+    assert_eq!(host.probe.object_prop(player_handle, "abilities").as_ref(), Some(abilities_handle));
+
+    let server_player = host.alloc_ref();
+    let server_player_handle = server_player.as_ref().expect("server player handle");
+    assert_eq!(
+        Host::int(host.call("net/minecraft/server/level/ServerPlayer", "isCreative", "()Z", &[server_player])),
+        0
+    );
+    host.probe.set_object_prop(server_player_handle, "creative", JValue::I32(1));
+    assert_eq!(
+        Host::int(host.call("net/minecraft/server/level/ServerPlayer", "isCreative", "()Z", &[server_player])),
+        1
+    );
+    host.probe.set_object_prop(server_player_handle, "spectator", JValue::I32(1));
+    assert_eq!(
+        Host::int(host.call("net/minecraft/server/level/ServerPlayer", "isSpectator", "()Z", &[server_player])),
+        1
+    );
+
+    // Entity.level caches per entity and shares the same Level state.
+    let entity = host.alloc_ref();
+    let first_level = host.call(
+        "net/minecraft/world/entity/Entity",
+        "level",
+        "()Lnet/minecraft/world/level/Level;",
+        &[entity],
+    );
+    let first_level_handle = first_level.as_ref().expect("entity level");
+    let second_level = host.call(
+        "net/minecraft/world/entity/Entity",
+        "level",
+        "()Lnet/minecraft/world/level/Level;",
+        &[entity],
+    );
+    assert_eq!(second_level.as_ref(), Some(first_level_handle));
+    host.call(LEVEL, "setDayTime", "(J)V", &[first_level, JValue::I64(5555)]);
+    let third_level = host.call(
+        "net/minecraft/world/entity/Entity",
+        "level",
+        "()Lnet/minecraft/world/level/Level;",
+        &[entity],
+    );
+    assert_eq!(third_level.as_ref(), Some(first_level_handle));
+    assert_eq!(Host::long(host.call(LEVEL, "getDayTime", "()J", &[third_level])), 5555);
+    let other_entity = host.alloc_ref();
+    let other_level = host.call(
+        "net/minecraft/world/entity/Entity",
+        "level",
+        "()Lnet/minecraft/world/level/Level;",
+        &[other_entity],
+    );
+    assert_ne!(other_level.as_ref(), Some(first_level_handle));
+
+    // ServerPlayer.level caches per player independently.
+    let sp_level = host.call(
+        "net/minecraft/server/level/ServerPlayer",
+        "level",
+        "()Lnet/minecraft/world/level/Level;",
+        &[server_player],
+    );
+    let sp_level_handle = sp_level.as_ref().expect("server player level");
+    let sp_level_again = host.call(
+        "net/minecraft/server/level/ServerPlayer",
+        "level",
+        "()Lnet/minecraft/world/level/Level;",
+        &[server_player],
+    );
+    assert_eq!(sp_level_again.as_ref(), Some(sp_level_handle));
+    host.call(LEVEL, "setDayTime", "(J)V", &[sp_level, JValue::I64(7777)]);
+    assert_eq!(Host::long(host.call(LEVEL, "getDayTime", "()J", &[sp_level])), 7777);
+    assert_ne!(Some(sp_level_handle), first_level.as_ref());
+
+    // ItemEntity constructor stores level / coordinates / item stack.
+    let item_entity = host.alloc();
+    let item_entity_ref = JValue::Ref(item_entity);
+    let item_level = host.alloc_ref();
+    let stack = host.alloc();
+    let stack_ref = JValue::Ref(stack);
+    host.call(ITEM_STACK, "<init>", "()V", &[stack_ref]);
+    host.call(ITEM_STACK, "setCount", "(I)V", &[stack_ref, JValue::I32(17)]);
+    host.call(
+        ITEM_ENTITY,
+        "<init>",
+        "(Lnet/minecraft/world/level/Level;DDDLnet/minecraft/world/item/ItemStack;)V",
+        &[
+            item_entity_ref,
+            item_level,
+            JValue::F64(12.5),
+            JValue::F64(64.0),
+            JValue::F64(-7.25),
+            stack_ref,
+        ],
+    );
+    let stored_level = host.call(
+        ITEM_ENTITY,
+        "level",
+        "()Lnet/minecraft/world/level/Level;",
+        &[item_entity_ref],
+    );
+    assert_eq!(stored_level.as_ref(), item_level.as_ref());
+    assert_eq!(Host::double(host.call(ITEM_ENTITY, "getX", "()D", &[item_entity_ref])), 12.5);
+    assert_eq!(Host::double(host.call(ITEM_ENTITY, "getY", "()D", &[item_entity_ref])), 64.0);
+    assert_eq!(Host::double(host.call(ITEM_ENTITY, "getZ", "()D", &[item_entity_ref])), -7.25);
+    let stored_item = host.call(
+        ITEM_ENTITY,
+        "getItem",
+        "()Lnet/minecraft/world/item/ItemStack;",
+        &[item_entity_ref],
+    );
+    assert_eq!(stored_item.as_ref(), Some(stack));
+    assert_eq!(Host::int(host.call(ITEM_STACK, "getCount", "()I", &[stored_item])), 17);
+    assert_eq!(Host::int(host.call(ITEM_ENTITY, "getPickUpDelay", "()I", &[item_entity_ref])), 0);
+    host.call(ITEM_ENTITY, "setDefaultPickUpDelay", "()V", &[item_entity_ref]);
+    assert_eq!(Host::int(host.call(ITEM_ENTITY, "getPickUpDelay", "()I", &[item_entity_ref])), 10);
+    assert_eq!(Host::int(host.probe.object_prop(item_entity, "pickup_delay")), 10);
+    assert_eq!(host.probe.object_prop(item_entity, "level").as_ref(), item_level.as_ref());
+    assert_eq!(Host::double(host.probe.object_prop(item_entity, "x")), 12.5);
+    assert_eq!(Host::double(host.probe.object_prop(item_entity, "y")), 64.0);
+    assert_eq!(Host::double(host.probe.object_prop(item_entity, "z")), -7.25);
+    assert_eq!(host.probe.object_prop(item_entity, "item").as_ref(), Some(stack));
+}
+
+#[test]
+fn commands_registry_and_deferred_register_host_boundaries_are_stateful() {
+    let mut host = Host::new();
+    host.define_probe();
+
+    // Commands.literal builder chaining returns the same builder instance.
+    let literal_text = host.string("spawn");
+    let builder = host.call(
+        "net/minecraft/commands/Commands",
+        "literal",
+        "(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;",
+        &[literal_text],
+    );
+    let builder_handle = builder.as_ref().expect("builder handle");
+    let child_text = host.string("child");
+    let child = host.call(
+        "net/minecraft/commands/Commands",
+        "literal",
+        "(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;",
+        &[child_text],
+    );
+    let child_handle = child.as_ref().expect("child handle");
+    let predicate = host.alloc_ref();
+    let command = host.alloc_ref();
+    let after_requires = host.call(
+        LITERAL_BUILDER,
+        "requires",
+        "(Ljava/util/function/Predicate;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;",
+        &[builder, predicate],
+    );
+    assert_eq!(after_requires.as_ref(), Some(builder_handle));
+    let after_then = host.call(
+        LITERAL_BUILDER,
+        "then",
+        "(Lcom/mojang/brigadier/builder/ArgumentBuilder;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;",
+        &[builder, child],
+    );
+    assert_eq!(after_then.as_ref(), Some(builder_handle));
+    let after_executes = host.call(
+        LITERAL_BUILDER,
+        "executes",
+        "(Lcom/mojang/brigadier/Command;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;",
+        &[builder, command],
+    );
+    assert_eq!(after_executes.as_ref(), Some(builder_handle));
+    // Base ArgumentBuilder descriptors chain through the same builder state.
+    let child_after_requires = host.call(
+        "com/mojang/brigadier/builder/ArgumentBuilder",
+        "requires",
+        "(Ljava/util/function/Predicate;)Lcom/mojang/brigadier/builder/ArgumentBuilder;",
+        &[child, predicate],
+    );
+    assert_eq!(child_after_requires.as_ref(), Some(child_handle));
+    let got_literal = host.call(
+        LITERAL_BUILDER,
+        "getLiteral",
+        "()Ljava/lang/String;",
+        &[builder],
+    );
+    assert_eq!(host.text(got_literal), "spawn");
+    assert_eq!(
+        host.call(
+            LITERAL_BUILDER,
+            "getRequirement",
+            "()Ljava/util/function/Predicate;",
+            &[builder],
+        )
+        .as_ref(),
+        predicate.as_ref()
+    );
+    assert_eq!(
+        host.call(
+            LITERAL_BUILDER,
+            "getCommand",
+            "()Lcom/mojang/brigadier/Command;",
+            &[builder],
+        )
+        .as_ref(),
+        command.as_ref()
+    );
+    let arguments = host.call(
+        LITERAL_BUILDER,
+        "getArguments",
+        "()Ljava/util/Collection;",
+        &[builder],
+    );
+    assert_eq!(Host::int(host.call("java/util/ArrayList", "size", "()I", &[arguments])), 1);
+    let argument_child = host.call(
+        "java/util/ArrayList",
+        "get",
+        "(I)Ljava/lang/Object;",
+        &[arguments, JValue::I32(0)],
+    );
+    assert_eq!(argument_child.as_ref(), Some(child_handle));
+
+    // CommandSourceStack.hasPermission defaults to permission level 4 and
+    // supports both permissionLevel injection and withPermission mutation.
+    let stack = host.alloc_ref();
+    assert_eq!(
+        Host::int(host.call(COMMAND_SOURCE, "hasPermission", "(I)Z", &[stack, JValue::I32(3)])),
+        1
+    );
+    assert_eq!(
+        Host::int(host.call(COMMAND_SOURCE, "hasPermission", "(I)Z", &[stack, JValue::I32(4)])),
+        1
+    );
+    assert_eq!(
+        Host::int(host.call(COMMAND_SOURCE, "hasPermission", "(I)Z", &[stack, JValue::I32(5)])),
+        0
+    );
+    let stack_with_injected = host.alloc_ref();
+    let injected_handle = stack_with_injected.as_ref().expect("injected stack handle");
+    host.probe.set_object_prop(injected_handle, "permissionLevel", JValue::I32(2));
+    assert_eq!(
+        Host::int(host.call(COMMAND_SOURCE, "hasPermission", "(I)Z", &[stack_with_injected, JValue::I32(2)])),
+        1
+    );
+    assert_eq!(
+        Host::int(host.call(COMMAND_SOURCE, "hasPermission", "(I)Z", &[stack_with_injected, JValue::I32(3)])),
+        0
+    );
+    let stack_after_with = host.call(
+        COMMAND_SOURCE,
+        "withPermission",
+        "(I)Lnet/minecraft/commands/CommandSourceStack;",
+        &[stack, JValue::I32(1)],
+    );
+    assert_eq!(stack_after_with.as_ref(), stack.as_ref());
+    assert_eq!(
+        Host::int(host.call(COMMAND_SOURCE, "hasPermission", "(I)Z", &[stack, JValue::I32(1)])),
+        1
+    );
+    assert_eq!(
+        Host::int(host.call(COMMAND_SOURCE, "hasPermission", "(I)Z", &[stack, JValue::I32(2)])),
+        0
+    );
+
+    // DeferredRegister.createItems / createBlocks and typed holders.
+    let items_namespace = host.string("hosttest");
+    let items = host.call(
+        DEFERRED_REGISTER,
+        "createItems",
+        "(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister$Items;",
+        &[items_namespace],
+    );
+    let items_handle = items.as_ref().expect("items register handle");
+    assert_eq!(
+        host.text(host.probe.object_prop(items_handle, "namespace")),
+        "hosttest"
+    );
+    assert_eq!(
+        host.text(host.probe.object_prop(items_handle, "registry")),
+        "minecraft:item"
+    );
+    let alpha_name = host.string("alpha");
+    let alpha = host.call(
+        DEFERRED_ITEMS,
+        "registerSimpleItem",
+        "(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+        &[items, alpha_name],
+    );
+    assert_eq!(Host::int(host.call(DEFERRED_ITEM, "isBound", "()Z", &[alpha])), 1);
+    let alpha_id = host.call(
+        DEFERRED_ITEM,
+        "getId",
+        "()Lnet/minecraft/resources/ResourceLocation;",
+        &[alpha],
+    );
+    assert_eq!(resource_location_text(&mut host, alpha_id), "hosttest:alpha");
+    let alpha_key = host.call(
+        DEFERRED_ITEM,
+        "getKey",
+        "()Lnet/minecraft/resources/ResourceKey;",
+        &[alpha],
+    );
+    let alpha_key_location = host.call(
+        RESOURCE_KEY,
+        "location",
+        "()Lnet/minecraft/resources/ResourceLocation;",
+        &[alpha_key],
+    );
+    assert_eq!(resource_location_text(&mut host, alpha_key_location), "hosttest:alpha");
+    let alpha_value = host.call(DEFERRED_ITEM, "get", "()Ljava/lang/Object;", &[alpha]);
+    assert!(alpha_value.as_ref().is_some());
+    let alpha_value_again = host.call(DEFERRED_ITEM, "value", "()Ljava/lang/Object;", &[alpha]);
+    assert_eq!(alpha_value_again.as_ref(), alpha_value.as_ref());
+
+    let beta_name = host.string("beta");
+    let beta_properties = host.alloc_ref();
+    let beta = host.call(
+        DEFERRED_ITEMS,
+        "registerSimpleItem",
+        "(Ljava/lang/String;Lnet/minecraft/world/item/Item$Properties;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+        &[items, beta_name, beta_properties],
+    );
+    let beta_id = host.call(
+        DEFERRED_ITEM,
+        "getId",
+        "()Lnet/minecraft/resources/ResourceLocation;",
+        &[beta],
+    );
+    assert_eq!(resource_location_text(&mut host, beta_id), "hosttest:beta");
+
+    let supplier = host.call(
+        "host/BoundaryProbe",
+        "supply",
+        "()Ljava/util/function/Supplier;",
+        &[],
+    );
+    let gamma_name = host.string("gamma");
+    let gamma = host.call(
+        DEFERRED_ITEMS,
+        "register",
+        "(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+        &[items, gamma_name, supplier],
+    );
+    let gamma_handle = gamma.as_ref().expect("gamma holder handle");
+    let gamma_value = host.call(DEFERRED_ITEM, "get", "()Ljava/lang/Object;", &[gamma]);
+    assert_eq!(host.text(gamma_value), "supplied-value");
+    let gamma_value_again = host.call(DEFERRED_ITEM, "get", "()Ljava/lang/Object;", &[gamma]);
+    assert_eq!(gamma_value_again.as_ref(), gamma_value.as_ref());
+
+    let block_namespace = host.string("hosttest");
+    let blocks = host.call(
+        DEFERRED_REGISTER,
+        "createBlocks",
+        "(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister$Blocks;",
+        &[block_namespace],
+    );
+    let blocks_handle = blocks.as_ref().expect("blocks register handle");
+    assert_eq!(
+        host.text(host.probe.object_prop(blocks_handle, "registry")),
+        "minecraft:block"
+    );
+    let block_one_name = host.string("block_one");
+    let block_one = host.call(
+        DEFERRED_BLOCKS,
+        "registerSimpleBlock",
+        "(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredBlock;",
+        &[blocks, block_one_name],
+    );
+    let block_one_handle = block_one.as_ref().expect("block one holder");
+    assert_eq!(Host::int(host.call(DEFERRED_BLOCK, "isBound", "()Z", &[block_one])), 1);
+    let block_one_id = host.call(
+        DEFERRED_BLOCK,
+        "getId",
+        "()Lnet/minecraft/resources/ResourceLocation;",
+        &[block_one],
+    );
+    assert_eq!(resource_location_text(&mut host, block_one_id), "hosttest:block_one");
+    let block_one_value = host.call(DEFERRED_BLOCK, "get", "()Ljava/lang/Object;", &[block_one]);
+    assert!(block_one_value.as_ref().is_some());
+    let block_one_key = host.call(
+        DEFERRED_BLOCK,
+        "getKey",
+        "()Lnet/minecraft/resources/ResourceKey;",
+        &[block_one],
+    );
+    let block_one_key_location = host.call(
+        RESOURCE_KEY,
+        "location",
+        "()Lnet/minecraft/resources/ResourceLocation;",
+        &[block_one_key],
+    );
+    assert_eq!(
+        resource_location_text(&mut host, block_one_key_location),
+        "hosttest:block_one"
+    );
+
+    let block_two_name = host.string("block_two");
+    let block_two_properties = host.alloc_ref();
+    let block_two = host.call(
+        DEFERRED_BLOCKS,
+        "registerSimpleBlock",
+        "(Ljava/lang/String;Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)Lnet/neoforged/neoforge/registries/DeferredBlock;",
+        &[blocks, block_two_name, block_two_properties],
+    );
+    let block_two_id = host.call(
+        DEFERRED_BLOCK,
+        "getId",
+        "()Lnet/minecraft/resources/ResourceLocation;",
+        &[block_two],
+    );
+    assert_eq!(resource_location_text(&mut host, block_two_id), "hosttest:block_two");
+    let block_supplier = host.call(
+        "host/BoundaryProbe",
+        "supply",
+        "()Ljava/util/function/Supplier;",
+        &[],
+    );
+    let block_three_name = host.string("block_three");
+    let block_three = host.call(
+        DEFERRED_BLOCKS,
+        "register",
+        "(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredBlock;",
+        &[blocks, block_three_name, block_supplier],
+    );
+    let block_three_value = host.call(DEFERRED_BLOCK, "get", "()Ljava/lang/Object;", &[block_three]);
+    assert_eq!(host.text(block_three_value), "supplied-value");
+
+    let item_entries = host.call(
+        DEFERRED_ITEMS,
+        "getEntries",
+        "()Ljava/util/Collection;",
+        &[items],
+    );
+    assert_eq!(Host::int(host.call("java/util/ArrayList", "size", "()I", &[item_entries])), 3);
+    let third_item_entry = host.call(
+        "java/util/ArrayList",
+        "get",
+        "(I)Ljava/lang/Object;",
+        &[item_entries, JValue::I32(2)],
+    );
+    assert_eq!(third_item_entry.as_ref(), Some(gamma_handle));
+    let block_entries = host.call(
+        DEFERRED_BLOCKS,
+        "getEntries",
+        "()Ljava/util/Collection;",
+        &[blocks],
+    );
+    assert_eq!(Host::int(host.call("java/util/ArrayList", "size", "()I", &[block_entries])), 3);
+    let first_block_entry = host.call(
+        "java/util/ArrayList",
+        "get",
+        "(I)Ljava/lang/Object;",
+        &[block_entries, JValue::I32(0)],
+    );
+    assert_eq!(first_block_entry.as_ref(), Some(block_one_handle));
+
+    // RegistryAccess.registryOrThrow returns cached, stateful registries
+    // holding the deferred holders at their registered locations.
+    let level = host.alloc_ref();
+    let access = host.call(
+        LEVEL,
+        "registryAccess",
+        "()Lnet/minecraft/core/RegistryAccess;",
+        &[level],
+    );
+    let access_handle = access.as_ref().expect("registry access handle");
+    let access_again = host.call(
+        LEVEL,
+        "registryAccess",
+        "()Lnet/minecraft/core/RegistryAccess;",
+        &[level],
+    );
+    assert_eq!(access_again.as_ref(), Some(access_handle));
+
+    let item_registry_location = new_resource_location(&mut host, "minecraft", "item");
+    let item_registry_key = host.call(
+        RESOURCE_KEY,
+        "createRegistryKey",
+        "(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/resources/ResourceKey;",
+        &[item_registry_location],
+    );
+    let gamma_location = new_resource_location(&mut host, "hosttest", "gamma");
+    let gamma_key = host.call(
+        RESOURCE_KEY,
+        "create",
+        "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/resources/ResourceKey;",
+        &[item_registry_key, gamma_location],
+    );
+    let item_registry = host.call(
+        REGISTRY_ACCESS,
+        "registryOrThrow",
+        "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/Registry;",
+        &[access, gamma_key],
+    );
+    let item_registry_handle = item_registry.as_ref().expect("item registry handle");
+    let item_registry_again = host.call(
+        REGISTRY_ACCESS,
+        "registryOrThrow",
+        "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/Registry;",
+        &[access, gamma_key],
+    );
+    assert_eq!(item_registry_again.as_ref(), Some(item_registry_handle));
+    let found_gamma = host.call(
+        REGISTRY,
+        "get",
+        "(Lnet/minecraft/resources/ResourceLocation;)Ljava/lang/Object;",
+        &[item_registry, gamma_location],
+    );
+    assert_eq!(found_gamma.as_ref(), gamma.as_ref());
+
+    let block_registry_location = new_resource_location(&mut host, "minecraft", "block");
+    let block_registry_key = host.call(
+        RESOURCE_KEY,
+        "createRegistryKey",
+        "(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/resources/ResourceKey;",
+        &[block_registry_location],
+    );
+    let block_one_location = new_resource_location(&mut host, "hosttest", "block_one");
+    let block_one_key = host.call(
+        RESOURCE_KEY,
+        "create",
+        "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/resources/ResourceKey;",
+        &[block_registry_key, block_one_location],
+    );
+    let block_registry = host.call(
+        REGISTRY_ACCESS,
+        "registryOrThrow",
+        "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/Registry;",
+        &[access, block_one_key],
+    );
+    let found_block_one = host.call(
+        REGISTRY,
+        "get",
+        "(Lnet/minecraft/resources/ResourceLocation;)Ljava/lang/Object;",
+        &[block_registry, block_one_location],
+    );
+    assert_eq!(found_block_one.as_ref(), block_one.as_ref());
+
+    // A brand-new registry is allocated once and cached on the access.
+    let biome_registry_location = new_resource_location(&mut host, "minecraft", "biome");
+    let biome_registry_key = host.call(
+        RESOURCE_KEY,
+        "createRegistryKey",
+        "(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/resources/ResourceKey;",
+        &[biome_registry_location],
+    );
+    let biome_location = new_resource_location(&mut host, "hosttest", "plains");
+    let biome_key = host.call(
+        RESOURCE_KEY,
+        "create",
+        "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/resources/ResourceKey;",
+        &[biome_registry_key, biome_location],
+    );
+    let biome_registry = host.call(
+        REGISTRY_ACCESS,
+        "registryOrThrow",
+        "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/Registry;",
+        &[access, biome_key],
+    );
+    let biome_registry_handle = biome_registry.as_ref().expect("biome registry handle");
+    let biome_registry_again = host.call(
+        REGISTRY_ACCESS,
+        "registryOrThrow",
+        "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/core/Registry;",
+        &[access, biome_key],
+    );
+    assert_eq!(biome_registry_again.as_ref(), Some(biome_registry_handle));
+    let absent_location = new_resource_location(&mut host, "hosttest", "absent");
+    let absent = host.call(
+        REGISTRY,
+        "get",
+        "(Lnet/minecraft/resources/ResourceLocation;)Ljava/lang/Object;",
+        &[biome_registry, absent_location],
+    );
+    assert_eq!(absent, JValue::Null);
+}
+
+#[test]
+fn server_and_loader_lifecycle_host_boundaries_are_stateful() {
+    let mut host = Host::new();
+    host.define_probe();
+
+    // MinecraftServer.getPlayerList returns one stateful PlayerList.
+    let server = host.alloc_ref();
+    let player_list = host.call(
+        SERVER,
+        "getPlayerList",
+        "()Lnet/minecraft/server/players/PlayerList;",
+        &[server],
+    );
+    let player_list_handle = player_list.as_ref().expect("player list handle");
+    let player_list_again = host.call(
+        SERVER,
+        "getPlayerList",
+        "()Lnet/minecraft/server/players/PlayerList;",
+        &[server],
+    );
+    assert_eq!(player_list_again.as_ref(), Some(player_list_handle));
+    let players = host.call(
+        PLAYER_LIST,
+        "getPlayers",
+        "()Ljava/util/List;",
+        &[player_list],
+    );
+    assert_eq!(Host::int(host.call(PLAYER_LIST, "getPlayerCount", "()I", &[player_list])), 0);
+    let player = host.alloc_ref();
+    assert_eq!(
+        Host::int(host.call("java/util/ArrayList", "add", "(Ljava/lang/Object;)Z", &[players, player])),
+        1
+    );
+    assert_eq!(Host::int(host.call(PLAYER_LIST, "getPlayerCount", "()I", &[player_list])), 1);
+    let players_again = host.call(
+        PLAYER_LIST,
+        "getPlayers",
+        "()Ljava/util/List;",
+        &[player_list],
+    );
+    assert_eq!(players_again.as_ref(), players.as_ref());
+    let stored_player = host.call(
+        "java/util/ArrayList",
+        "get",
+        "(I)Ljava/lang/Object;",
+        &[players_again, JValue::I32(0)],
+    );
+    assert_eq!(stored_player.as_ref(), player.as_ref());
+
+    // FML lifecycle enqueueWork executes real Runnable bytecode lambdas
+    // and returns a completed future.
+    let common_event = host.alloc_ref();
+    let client_event = host.alloc_ref();
+    let level_a = host.alloc_ref();
+    let level_b = host.alloc_ref();
+    let level_c = host.alloc_ref();
+    let common_future = host.call(
+        "host/BoundaryProbe",
+        "enqueueCommon",
+        "(Ljava/lang/Object;Lnet/minecraft/world/level/Level;)Ljava/util/concurrent/CompletableFuture;",
+        &[common_event, level_a],
+    );
+    assert!(common_future.as_ref().is_some());
+    assert_eq!(Host::int(host.call(COMPLETABLE_FUTURE, "isDone", "()Z", &[common_future])), 1);
+    assert_eq!(
+        Host::int(host.call(COMPLETABLE_FUTURE, "isCompletedExceptionally", "()Z", &[common_future])),
+        0
+    );
+    assert_eq!(Host::int(host.call(COMPLETABLE_FUTURE, "isCancelled", "()Z", &[common_future])), 0);
+    assert_eq!(host.call(COMPLETABLE_FUTURE, "join", "()Ljava/lang/Object;", &[common_future]), JValue::Null);
+    assert_eq!(Host::long(host.call(LEVEL, "getDayTime", "()J", &[level_a])), 77);
+    let common_event_handle = common_event.as_ref().expect("common event handle");
+    assert_eq!(Host::int(host.probe.object_prop(common_event_handle, "work_items")), 1);
+
+    let second_future = host.call(
+        "host/BoundaryProbe",
+        "enqueueCommon",
+        "(Ljava/lang/Object;Lnet/minecraft/world/level/Level;)Ljava/util/concurrent/CompletableFuture;",
+        &[common_event, level_b],
+    );
+    assert_eq!(Host::int(host.call(COMPLETABLE_FUTURE, "isDone", "()Z", &[second_future])), 1);
+    assert_eq!(Host::long(host.call(LEVEL, "getDayTime", "()J", &[level_b])), 77);
+    assert_eq!(Host::int(host.probe.object_prop(common_event_handle, "work_items")), 2);
+
+    let client_future = host.call(
+        "host/BoundaryProbe",
+        "enqueueClient",
+        "(Ljava/lang/Object;Lnet/minecraft/world/level/Level;)Ljava/util/concurrent/CompletableFuture;",
+        &[client_event, level_c],
+    );
+    assert_eq!(Host::int(host.call(COMPLETABLE_FUTURE, "isDone", "()Z", &[client_future])), 1);
+    assert_eq!(Host::long(host.call(LEVEL, "getDayTime", "()J", &[level_c])), 77);
+    let client_event_handle = client_event.as_ref().expect("client event handle");
+    assert_eq!(Host::int(host.probe.object_prop(client_event_handle, "work_items")), 1);
+
+    // CompletableFuture completedFuture state and join/get outputs.
+    let marker = host.string("done");
+    let completed = host.call(
+        COMPLETABLE_FUTURE,
+        "completedFuture",
+        "(Ljava/lang/Object;)Ljava/util/concurrent/CompletableFuture;",
+        &[marker],
+    );
+    assert_eq!(Host::int(host.call(COMPLETABLE_FUTURE, "isDone", "()Z", &[completed])), 1);
+    let joined = host.call(COMPLETABLE_FUTURE, "join", "()Ljava/lang/Object;", &[completed]);
+    assert_eq!(joined.as_ref(), marker.as_ref());
+    let got = host.call(COMPLETABLE_FUTURE, "get", "()Ljava/lang/Object;", &[completed]);
+    assert_eq!(got.as_ref(), marker.as_ref());
+    let replacement = host.string("replacement");
+    let completed_again = host.call(
+        COMPLETABLE_FUTURE,
+        "complete",
+        "(Ljava/lang/Object;)Z",
+        &[completed, replacement],
+    );
+    assert_eq!(Host::int(completed_again), 0);
+    let joined_after = host.call(COMPLETABLE_FUTURE, "join", "()Ljava/lang/Object;", &[completed]);
+    assert_eq!(joined_after.as_ref(), marker.as_ref());
+}
+
+#[test]
+fn stream_codec_host_boundaries_round_trip_all_arities() {
+    let mut host = Host::new();
+    host.define_probe();
+    let var_int = host.static_field(
+        "net/minecraft/network/codec/ByteBufCodecs",
+        "VAR_INT",
+        "Lnet/minecraft/network/codec/StreamCodec;",
+    );
+
+    // StreamCodec.composite for every field arity 1..=6.
+    for arity in 1..=6_usize {
+        let mut args = Vec::new();
+        for index in 1..=arity {
+            let getter = host.call(
+                "host/BoundaryProbe",
+                &format!("getter{index}"),
+                "()Ljava/util/function/Function;",
+                &[],
+            );
+            args.push(var_int);
+            args.push(getter);
+        }
+        let ctor = host.call(
+            "host/BoundaryProbe",
+            &format!("ctor{arity}"),
+            &ctor_interface_desc(arity),
+            &[],
+        );
+        args.push(ctor);
+        let composite = host.call(
+            STREAM_CODEC,
+            "composite",
+            &composite_desc(arity),
+            &args,
+        );
+        for base in [1_i64, 5_i64] {
+            let buf = new_byte_buf(&mut host);
+            let value = JValue::I32(base as i32);
+            host.call(
+                STREAM_CODEC,
+                "encode",
+                "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                &[composite, buf, value],
+            );
+            let decoded = host.call(
+                STREAM_CODEC,
+                "decode",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+                &[composite, buf],
+            );
+            let expected: i64 = (1..=arity as i64).map(|i| i * (base + i)).sum();
+            assert_eq!(
+                i64::from(Host::int(decoded)),
+                expected,
+                "arity {arity} base {base}"
+            );
+        }
+    }
+
+    // StreamCodec.of(StreamEncoder, StreamDecoder) exact descriptor with
+    // real encoder/decoder bytecode lambdas.
+    let encoder = host.call(
+        "host/BoundaryProbe",
+        "encoder",
+        "()Lnet/minecraft/network/codec/StreamEncoder;",
+        &[],
+    );
+    let decoder = host.call(
+        "host/BoundaryProbe",
+        "decoder",
+        "()Lnet/minecraft/network/codec/StreamDecoder;",
+        &[],
+    );
+    let stream_codec = host.call(
+        STREAM_CODEC,
+        "of",
+        "(Lnet/minecraft/network/codec/StreamEncoder;Lnet/minecraft/network/codec/StreamDecoder;)Lnet/minecraft/network/codec/StreamCodec;",
+        &[encoder, decoder],
+    );
+    for value in [123_i32, -456_i32] {
+        let buf = new_byte_buf(&mut host);
+        let encoded_value = JValue::I32(value);
+        host.call(
+            STREAM_CODEC,
+            "encode",
+            "(Ljava/lang/Object;Ljava/lang/Object;)V",
+            &[stream_codec, buf, encoded_value],
+        );
+        let decoded = host.call(
+            STREAM_CODEC,
+            "decode",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            &[stream_codec, buf],
+        );
+        assert_eq!(Host::int(decoded), value);
+    }
+}
