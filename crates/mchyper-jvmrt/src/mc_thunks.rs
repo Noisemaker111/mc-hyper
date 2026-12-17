@@ -22,6 +22,8 @@
 //! `ItemStack` is `[item_id, count]` (slots 0, 1; count clamped to
 //! `0..=64` on every write).
 
+use std::collections::{BTreeMap, HashMap};
+
 use crate::capability_thunks::CapabilityTable;
 use crate::energy_fluid_thunks::EnergyFluidTable;
 use crate::gameplay_thunks::GameplayTable;
@@ -84,6 +86,60 @@ pub const fn pack_slot_value(slot: i32, value: i32) -> i32 {
     (slot << 24) | (value & 0x00FF_FFFF)
 }
 
+/// Exact `StateDefinition` state-space layout of one registered modded
+/// block, matching Minecraft's `ImmutableSortedMap` (alphabetical property
+/// order) Cartesian product and `NeoForgeRegistryCallbacks.BlockCallbacks`
+/// sequential `BLOCKSTATE_TO_ID_MAP` baking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModdedBlockStateLayout {
+    /// Total number of `BlockState`s registered for this block (`>= 1`).
+    pub state_count: usize,
+    /// Zero-based index of `defaultBlockState()` within `0..state_count`.
+    pub default_offset: usize,
+}
+
+impl Default for ModdedBlockStateLayout {
+    fn default() -> Self {
+        Self {
+            state_count: 1,
+            default_offset: 0,
+        }
+    }
+}
+
+impl ModdedBlockStateLayout {
+    /// Computes the exact state count and default-state offset from
+    /// alphabetically-ordered `(property_name -> ordered_possible_values)`
+    /// and the default state's `(property_name -> value_name)` assignments.
+    /// Matches Minecraft's `StateDefinition`: first property alphabetically
+    /// is most-significant, last property alphabetically is least-significant.
+    #[must_use]
+    pub fn from_properties(
+        properties: &BTreeMap<String, Vec<String>>,
+        default_values: &HashMap<String, String>,
+    ) -> Self {
+        let mut state_count = 1_usize;
+        let mut default_offset = 0_usize;
+        for (prop_name, values) in properties {
+            let radix = values.len().max(1);
+            let digit = default_values
+                .get(prop_name)
+                .and_then(|val| {
+                    values
+                        .iter()
+                        .position(|candidate| candidate.eq_ignore_ascii_case(val))
+                })
+                .unwrap_or(0);
+            state_count = state_count.saturating_mul(radix);
+            default_offset = default_offset.saturating_mul(radix).saturating_add(digit);
+        }
+        Self {
+            state_count: state_count.max(1),
+            default_offset: default_offset.min(state_count.saturating_sub(1)),
+        }
+    }
+}
+
 /// Per-run Minecraft runtime handed to every thunk as `*mut ()`:
 /// the object heap compiled mod code allocates into, the dispatch
 /// table, the world, and the pending operand words.
@@ -120,6 +176,19 @@ pub struct McRuntime {
     /// `(registry_kind, namespace, path)` triples recorded when mods
     /// register deferred entries (blocks, items, block entities, menus).
     pub registered_mod_entries: Vec<(String, String, String)>,
+    /// `(block_id, supplier)` pairs captured from `DeferredRegister`
+    /// block registrations so block constructors and
+    /// `createBlockStateDefinition` can be materialized after `<clinit>`.
+    pub registered_block_suppliers: Vec<(String, JValue)>,
+    /// Exact materialized `StateDefinition` layouts for registered
+    /// modded blocks (`ns:path -> ModdedBlockStateLayout`).
+    pub registered_block_states: BTreeMap<String, ModdedBlockStateLayout>,
+    /// Property handle -> `(property_name, ordered_possible_values)`.
+    pub property_possible_values: HashMap<i32, (String, Vec<String>)>,
+    /// `StateDefinition$Builder` handle -> alphabetically sorted properties.
+    pub state_def_builders: HashMap<i32, BTreeMap<String, Vec<String>>>,
+    /// Block handle -> default state's `(property_name -> value_string)`.
+    pub block_default_props: HashMap<i32, HashMap<String, String>>,
 }
 
 impl Default for McRuntime {
@@ -146,6 +215,11 @@ impl McRuntime {
             gameplay_table: GameplayTable::new(),
             registered_server_configs: Vec::new(),
             registered_mod_entries: Vec::new(),
+            registered_block_suppliers: Vec::new(),
+            registered_block_states: BTreeMap::new(),
+            property_possible_values: HashMap::new(),
+            state_def_builders: HashMap::new(),
+            block_default_props: HashMap::new(),
         }
     }
 

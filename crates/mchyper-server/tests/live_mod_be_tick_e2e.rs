@@ -1935,3 +1935,107 @@ fn live_modded_give_place_native_tick_and_break_e2e() {
     client.disconnect();
     server.shutdown();
 }
+
+#[test]
+fn real_pipe_mod_materializes_exact_256_block_states_and_default_offsets() {
+    use mchyper_jvmrt::mc_thunks::ModdedBlockStateLayout;
+    use mchyper_server::pack_data_sync::BlockStateProtocolTable;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+    // Synthetic unit proof of Minecraft's alphabetical StateDefinition Cartesian product:
+    // properties { "a": ["true","false"], "b": ["north","east","south","west"] } -> 8 states.
+    // default { "a": "false" (1), "b": "south" (2) } -> 1 * 4 + 2 = 6.
+    let mut props = BTreeMap::new();
+    props.insert("a".to_owned(), vec!["true".to_owned(), "false".to_owned()]);
+    props.insert(
+        "b".to_owned(),
+        vec![
+            "north".to_owned(),
+            "east".to_owned(),
+            "south".to_owned(),
+            "west".to_owned(),
+        ],
+    );
+    let mut defaults = HashMap::new();
+    defaults.insert("a".to_owned(), "false".to_owned());
+    defaults.insert("b".to_owned(), "south".to_owned());
+    let layout = ModdedBlockStateLayout::from_properties(&props, &defaults);
+    assert_eq!(layout.state_count, 8);
+    assert_eq!(layout.default_offset, 6);
+
+    let mut captured = BTreeMap::new();
+    captured.insert(
+        "minecraft:block".to_owned(),
+        vec!["demo:first".to_owned(), "demo:second".to_owned()],
+    );
+    let mut layouts = BTreeMap::new();
+    layouts.insert("demo:first".to_owned(), layout);
+    let namespaces: BTreeSet<String> = ["demo".to_owned()].into_iter().collect();
+    let table = BlockStateProtocolTable::for_captured(&captured, &namespaces, &layouts);
+    assert_eq!(table.lookup_modded_range("demo:first"), Some((26_684, 8)));
+    assert_eq!(table.lookup_modded_default("demo:first"), Some(26_684 + 6));
+    assert_eq!(table.lookup_modded_range("demo:second"), Some((26_692, 1)));
+    assert_eq!(table.lookup_modded_default("demo:second"), Some(26_692));
+
+    // Real unmodified mod jar proof when ATM10 pack is present on host.
+    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
+        return;
+    };
+    let mods_dir = PathBuf::from(home).join(".mmt/packs/atm10-8.7/server/mods");
+    let jar_path = mods_dir.join("pipez-neoforge-1.21.1-1.2.31.jar");
+    if !jar_path.is_file() {
+        eprintln!("skipping real block-state materialization proof: {} absent", jar_path.display());
+        return;
+    }
+    let mut ticker = ModBeTicker::new();
+    let pack_root = mods_dir.parent().expect("pack root");
+    let mut extra_dirs = Vec::new();
+    for base_jar in mchyper_mmt::content_registry::discover_vanilla_base_jars(Some(pack_root), &[]) {
+        if let Some(parent) = base_jar.parent() {
+            let parent_buf = parent.to_path_buf();
+            if !extra_dirs.contains(&parent_buf) {
+                extra_dirs.push(parent_buf);
+            }
+        }
+    }
+    if let Some(jmods) = mchyper_jvmrt::platform_loader::discover_jmods_dir()
+        && !extra_dirs.contains(&jmods)
+    {
+        extra_dirs.push(jmods);
+    }
+    let lib_dirs = mchyper_jvmrt::platform_loader::discover_pack_class_dirs(pack_root, &extra_dirs);
+    let dir_refs: Vec<&Path> = lib_dirs.iter().map(PathBuf::as_path).collect();
+    let index = std::sync::Arc::new(mchyper_jvmrt::platform_loader::PlatformClassIndex::from_dirs(
+        &dir_refs,
+    ));
+    ticker.set_platform_index(index);
+    ticker.load_mod_jar_path(&jar_path).expect("load real pipez jar");
+    let receipt = ticker.run_loaded_mod_initializers();
+    let states = ticker.registered_block_states();
+    eprintln!(
+        "real pipez block-state materialization: clinits={}/{} entries={} materialized_blocks={:?}",
+        receipt.clinits_succeeded,
+        receipt.clinits_attempted,
+        receipt.registered_mod_entries,
+        states
+    );
+    for block in [
+        "pipez:energy_pipe",
+        "pipez:fluid_pipe",
+        "pipez:gas_pipe",
+        "pipez:item_pipe",
+        "pipez:universal_pipe",
+    ] {
+        let got = states
+            .get(block)
+            .unwrap_or_else(|| panic!("missing materialized layout for {block}: {states:?}"));
+        assert_eq!(
+            got.state_count, 256,
+            "{block} has 8 BooleanProperties -> 256 states, got {got:?}"
+        );
+        assert_eq!(
+            got.default_offset, 255,
+            "{block} defaults all 8 BooleanProperties to false -> offset 255, got {got:?}"
+        );
+    }
+}

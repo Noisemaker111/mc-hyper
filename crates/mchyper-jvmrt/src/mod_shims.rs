@@ -2903,6 +2903,13 @@ fn register_deferred_holder(
         .ok_or_else(|| "DeferredRegister.register on non-register".to_owned())?;
     rt.record_mod_entry(registry_id.clone(), namespace.clone(), path.clone());
     let holder = rt.heap.alloc_instance(SHIM_CLASS_DEFERRED_HOLDER, 0);
+    if matches!(registry_id.as_str(), "block" | "blocks" | "minecraft:block")
+        && let Some(sup) = supplier
+        && !is_null_value(sup)
+    {
+        rt.registered_block_suppliers
+            .push((format!("{namespace}:{path}"), sup));
+    }
     state.deferred_holders.insert(
         holder.0,
         DeferredHolderData {
@@ -3139,14 +3146,62 @@ fn alloc_completed_future(
     JValue::Ref(handle)
 }
 
+fn alloc_property_with_values(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    name: String,
+    values: Vec<String>,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_PROPERTY, 0);
+    state.properties.insert(handle.0, name.clone());
+    rt.property_possible_values.insert(handle.0, (name, values));
+    JValue::Ref(handle)
+}
+
 fn alloc_property(
     rt: &mut McRuntime,
     state: &mut ShimState,
     name: String,
 ) -> JValue {
-    let handle = rt.heap.alloc_instance(SHIM_CLASS_PROPERTY, 0);
-    state.properties.insert(handle.0, name);
-    JValue::Ref(handle)
+    alloc_property_with_values(
+        rt,
+        state,
+        name,
+        vec!["true".to_owned(), "false".to_owned()],
+    )
+}
+
+fn property_value_name(rt: &McRuntime, state: &ShimState, val: JValue) -> String {
+    match val {
+        JValue::I32(n) => n.to_string(),
+        JValue::I64(n) => n.to_string(),
+        JValue::F64(f) => f.to_string(),
+        JValue::Null => "null".to_owned(),
+        JValue::Ref(handle) => {
+            if let Some(text) = heap_string(rt, JValue::Ref(handle)) {
+                return text;
+            }
+            if let Some((dir_name, _, _, _, _)) = direction_of(state, handle) {
+                return dir_name.to_ascii_lowercase();
+            }
+            if let Some(inner) = state.boxed.get(&handle.0).copied() {
+                if rt.heap.class_id_of(handle) == Some(SHIM_CLASS_BOOLEAN) {
+                    return if matches!(inner, JValue::I32(n) if n != 0) {
+                        "true".to_owned()
+                    } else {
+                        "false".to_owned()
+                    };
+                }
+                return property_value_name(rt, state, inner);
+            }
+            if let Ok(name_val) = rt.heap.get_field(handle, 0)
+                && let Some(enum_name) = heap_string(rt, name_val)
+            {
+                return enum_name.to_ascii_lowercase();
+            }
+            format!("ref_{}", handle.0)
+        }
+    }
 }
 
 fn alloc_chat_formatting(
@@ -3586,6 +3641,41 @@ fn register_default_mod_shims_with_state(
     math_d(loader, &mut count, "floor", 0);
     math_d(loader, &mut count, "ceil", 1);
     math_d(loader, &mut count, "sqrt", 2);
+    reg(loader, &state, &mut count, "java/lang/Math", "abs", "(D)D", |_, _, args| {
+        Ok(Some(JValue::F64(f64_arg(args, 0)?.abs())))
+    });
+    reg(loader, &state, &mut count, "java/lang/Math", "abs", "(F)F", |_, _, args| {
+        Ok(Some(JValue::F64(f64_arg(args, 0)?.abs())))
+    });
+    reg(loader, &state, &mut count, "java/lang/Math", "pow", "(DD)D", |_, _, args| {
+        Ok(Some(JValue::F64(f64_arg(args, 0)?.powf(f64_arg(args, 1)?))))
+    });
+    reg(loader, &state, &mut count, "java/lang/Math", "round", "(D)J", |_, _, args| {
+        let value = f64_arg(args, 0)?;
+        let out = if value.is_nan() { 0_i64 } else { (value + 0.5).floor() as i64 };
+        Ok(Some(JValue::I64(out)))
+    });
+    reg(loader, &state, &mut count, "java/lang/Math", "round", "(F)I", |_, _, args| {
+        let value = f64_arg(args, 0)?;
+        let out = if value.is_nan() { 0_i32 } else { (value + 0.5).floor() as i32 };
+        Ok(Some(JValue::I32(out)))
+    });
+    reg(loader, &state, &mut count, "java/lang/Math", "floorMod", "(II)I", |_, _, args| {
+        let x = i32_arg(args, 0)?;
+        let y = i32_arg(args, 1)?;
+        if y == 0 {
+            return Err("ArithmeticException: / by zero".to_owned());
+        }
+        Ok(Some(JValue::I32(x.rem_euclid(y))))
+    });
+    reg(loader, &state, &mut count, "java/lang/Math", "floorDiv", "(II)I", |_, _, args| {
+        let x = i32_arg(args, 0)?;
+        let y = i32_arg(args, 1)?;
+        if y == 0 {
+            return Err("ArithmeticException: / by zero".to_owned());
+        }
+        Ok(Some(JValue::I32(x.div_euclid(y))))
+    });
     reg(loader, &state, &mut count, "java/lang/Math", "clamp", "(III)I", |_, _, args| {
         let value = i32_arg(args, 0)?;
         let min = i32_arg(args, 1)?;
@@ -6383,12 +6473,76 @@ fn register_default_mod_shims_with_state(
     reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/properties/BooleanProperty", "create", "(Ljava/lang/String;)Lnet/minecraft/world/level/block/state/properties/BooleanProperty;", |state, rt, args| {
         let name = str_arg(rt, args, 0)?;
         let mut st = lock(state);
-        Ok(Some(alloc_property(rt, &mut st, name)))
+        Ok(Some(alloc_property_with_values(
+            rt,
+            &mut st,
+            name,
+            vec!["true".to_owned(), "false".to_owned()],
+        )))
     });
     reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/properties/DirectionProperty", "create", "(Ljava/lang/String;[Lnet/minecraft/core/Direction;)Lnet/minecraft/world/level/block/state/properties/DirectionProperty;", |state, rt, args| {
         let name = str_arg(rt, args, 0)?;
         let mut st = lock(state);
-        Ok(Some(alloc_property(rt, &mut st, name)))
+        let mut values = Vec::new();
+        if let Some(arr_handle) = args.get(1).and_then(|v| v.as_ref()) {
+            let len = array_len_of(rt, arr_handle).unwrap_or(0);
+            for idx in 0..len {
+                if let Some(JValue::Ref(elem)) = array_elem_of(rt, arr_handle, idx)
+                    && let Some((dir_name, _, _, _, _)) = direction_of(&st, elem)
+                {
+                    values.push(dir_name.to_ascii_lowercase());
+                }
+            }
+        }
+        if values.is_empty() {
+            values = vec![
+                "north".to_owned(),
+                "east".to_owned(),
+                "south".to_owned(),
+                "west".to_owned(),
+                "up".to_owned(),
+                "down".to_owned(),
+            ];
+        }
+        Ok(Some(alloc_property_with_values(rt, &mut st, name, values)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/properties/IntegerProperty", "create", "(Ljava/lang/String;II)Lnet/minecraft/world/level/block/state/properties/IntegerProperty;", |state, rt, args| {
+        let name = str_arg(rt, args, 0)?;
+        let min = args.get(1).and_then(|v| v.as_i32()).unwrap_or(0);
+        let max = args.get(2).and_then(|v| v.as_i32()).unwrap_or(min).max(min);
+        let values: Vec<String> = (min..=max.min(min.saturating_add(1024)))
+            .map(|n| n.to_string())
+            .collect();
+        let mut st = lock(state);
+        Ok(Some(alloc_property_with_values(rt, &mut st, name, values)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/StateDefinition$Builder", "add", "([Lnet/minecraft/world/level/block/state/properties/Property;)Lnet/minecraft/world/level/block/state/StateDefinition$Builder;", |_, rt, args| {
+        let builder = recv_handle(args)?;
+        if let Some(arr_handle) = args.get(1).and_then(|v| v.as_ref()) {
+            let len = array_len_of(rt, arr_handle).unwrap_or(0);
+            let mut entries = Vec::new();
+            for idx in 0..len {
+                if let Some(JValue::Ref(prop_handle)) = array_elem_of(rt, arr_handle, idx)
+                    && let Some((prop_name, values)) =
+                        rt.property_possible_values.get(&prop_handle.0).cloned()
+                {
+                    entries.push((prop_name, values));
+                }
+            }
+            let target = rt.state_def_builders.entry(builder.0).or_default();
+            for (prop_name, values) in entries {
+                target.insert(prop_name, values);
+            }
+        }
+        Ok(Some(JValue::Ref(builder)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/StateDefinition", "any", "()Lnet/minecraft/world/level/block/state/StateHolder;", |state, rt, _| {
+        let mut st = lock(state);
+        Ok(Some(alloc_block_state(rt, &mut st, JValue::Null, false, Vec::new())))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/StateDefinition", "any", "()Lnet/minecraft/world/level/block/state/BlockState;", |state, rt, _| {
+        let mut st = lock(state);
+        Ok(Some(alloc_block_state(rt, &mut st, JValue::Null, false, Vec::new())))
     });
     reg(loader, &state, &mut count, "net/minecraft/world/level/block/state/properties/Property", "getName", "()Ljava/lang/String;", |state, rt, args| {
         let handle = recv_handle(args)?;
@@ -6396,15 +6550,34 @@ fn register_default_mod_shims_with_state(
         Ok(Some(JValue::Ref(rt.heap.alloc_string(name))))
     });
     for owner in ["net/minecraft/world/level/block/Block", "net/minecraft/world/level/block/state/BlockBehaviour"] {
-        reg(loader, &state, &mut count, owner, "<init>", "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V", |_, _, _| Ok(None));
-        reg(loader, &state, &mut count, owner, "registerDefaultState", "(Lnet/minecraft/world/level/block/state/BlockState;)V", |state, _, args| {
+        reg_ctx(loader, &state, &mut count, owner, "<init>", "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V", |loader, _state, rt, args| {
+            if let Ok(handle) = recv_handle(args)
+                && let Ok(sd) = loader.new_instance("net/minecraft/world/level/block/state/StateDefinition", rt)
+            {
+                loader.set_instance_field_by_name(handle, "stateDefinition", JValue::Ref(sd), rt);
+            }
+            Ok(None)
+        });
+        reg(loader, &state, &mut count, owner, "registerDefaultState", "(Lnet/minecraft/world/level/block/state/BlockState;)V", |state, rt, args| {
             let handle = recv_handle(args)?;
             let state_value = args.get(1).copied().unwrap_or(JValue::Null);
             let mut st = lock(state);
+            let mut prop_map = HashMap::new();
             if let Some(state_handle) = state_value.as_ref()
                 && let Some(data) = st.block_states.get_mut(&state_handle.0)
             {
                 data.block = JValue::Ref(handle);
+                let props_snapshot = data.props.clone();
+                for (prop_name, _prop_ref, prop_val) in props_snapshot {
+                    let clean_name = prop_name
+                        .strip_prefix("prop:")
+                        .unwrap_or(&prop_name)
+                        .to_owned();
+                    prop_map.insert(clean_name, property_value_name(rt, &st, prop_val));
+                }
+            }
+            if !prop_map.is_empty() {
+                rt.block_default_props.insert(handle.0, prop_map);
             }
             st.object_props
                 .entry(handle.0)
@@ -6952,6 +7125,21 @@ fn register_default_mod_shims_with_state(
     // ---- Shim Pack #3: math / creative tab / level resource / packets / reflection / loader misc ----
     reg(loader, &state, &mut count, "java/lang/System", "currentTimeMillis", "()J", |_, rt, _| {
         Ok(Some(JValue::I64(rt.world.current_tick().saturating_mul(50) as i64)))
+    });
+    reg(loader, &state, &mut count, "java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V", |_, rt, args| {
+        let src = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "System.arraycopy null src".to_owned())?;
+        let src_pos = i32_arg(args, 1)?.max(0) as usize;
+        let dst = args.get(2).and_then(|v| v.as_ref()).ok_or_else(|| "System.arraycopy null dst".to_owned())?;
+        let dst_pos = i32_arg(args, 3)?.max(0) as usize;
+        let len = i32_arg(args, 4)?.max(0) as usize;
+        let mut copied = Vec::with_capacity(len);
+        for offset in 0..len {
+            copied.push(array_elem_of(rt, src, src_pos + offset).unwrap_or(JValue::Null));
+        }
+        for (offset, val) in copied.into_iter().enumerate() {
+            set_array_elem(rt, dst, dst_pos + offset, val);
+        }
+        Ok(None)
     });
     reg(loader, &state, &mut count, "net/minecraft/world/level/block/entity/BlockEntity", "<init>", "(Lnet/minecraft/world/level/block/entity/BlockEntityType;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V", |state, rt, args| {
         let handle = recv_handle(args)?;

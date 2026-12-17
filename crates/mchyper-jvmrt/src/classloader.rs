@@ -1313,6 +1313,12 @@ pub struct ModClassLoader {
     next_class_id: u32,
     initialized: BTreeSet<String>,
     init_stack: Vec<String>,
+    /// Classes currently executing their `<clinit>` body (after their
+    /// superclass hierarchy has already initialized). Per JVMS §5.5,
+    /// same-thread re-entrant initialization of a class in this set
+    /// (e.g. an enum instantiating anonymous subclasses during `<clinit>`)
+    /// succeeds immediately instead of reporting a superclass cycle.
+    in_clinit_body: BTreeSet<String>,
     arrays: BTreeMap<ObjHandle, Vec<JValue>>,
     lambdas: BTreeMap<ObjHandle, CapturedLambda>,
     static_field_shims: BTreeMap<(String, String, String), StaticFieldShimFn>,
@@ -1979,7 +1985,7 @@ impl ModClassLoader {
             return Ok(());
         }
         if self.init_stack.iter().any(|name| name == class_name) {
-            if from_super {
+            if from_super && !self.in_clinit_body.contains(class_name) {
                 return Err(ClassLoadError::ClinitCycle(class_name.to_owned()));
             }
             return Ok(());
@@ -2001,13 +2007,20 @@ impl ModClassLoader {
         if result.is_ok() {
             let clinit = self.find_own_method(class_name, "<clinit>", "()V");
             if let Some((defining, method)) = clinit {
+                self.in_clinit_body.insert(class_name.to_owned());
                 result = self.execute_method(&defining, &method, &[], rt).map(|_| ());
+                self.in_clinit_body.remove(class_name);
                 // Best-effort `<clinit>` for lazily-lifted platform classes:
                 // a partially unshimmed static initializer must not abort the
                 // requested target method or field access on the class, so
                 // mark initialization done and continue. Explicitly defined
                 // mod classes keep strict `<clinit>` error propagation.
-                if result.is_err() && self.platform_loaded.contains(class_name) {
+                if let Err(err) = &result
+                    && self.platform_loaded.contains(class_name)
+                {
+                    if std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some() {
+                        eprintln!("platform <clinit> {class_name}: {err}");
+                    }
                     result = Ok(());
                 }
             }
@@ -2099,14 +2112,14 @@ impl ModClassLoader {
         else {
             return 0;
         };
+        let _ = self.ensure_class_loaded(&owner);
+        if self.classes.contains_key(&owner) && !self.initialized.contains(&owner) {
+            let _ = self.ensure_initialized(&owner, rt);
+        }
         if let Some(value) = self.get_static(&owner, &name) {
             return encode_jvalue_bits(value);
         }
         if let Some(value) = self.resolve_static_field_shim(&owner, &name, &descriptor, rt) {
-            return encode_jvalue_bits(value);
-        }
-        let _ = self.ensure_class_loaded(&owner);
-        if let Some(value) = self.get_static(&owner, &name) {
             return encode_jvalue_bits(value);
         }
         encode_jvalue_bits(default_value(&descriptor))
@@ -2471,6 +2484,30 @@ impl ModClassLoader {
         let _ = self.ensure_class_loaded(class_name);
         self.ensure_initialized(class_name, rt)?;
         self.allocate_loaded(class_name, rt)
+    }
+
+    /// Writes `value` into the named instance field of `handle` when its
+    /// concrete class (or any loaded superclass) defines that slot.
+    pub fn set_instance_field_by_name(
+        &self,
+        handle: ObjHandle,
+        field_name: &str,
+        value: JValue,
+        rt: &mut McRuntime,
+    ) -> bool {
+        let Some(concrete) = self.concrete_class_of_maybe(JValue::Ref(handle), rt) else {
+            return false;
+        };
+        let slot = self.classes.get(&concrete).and_then(|class| {
+            class.instance_field_slots.get(field_name).copied().or_else(|| {
+                self.layout_entries(&concrete)
+                    .into_iter()
+                    .rev()
+                    .find(|entry| entry.name == field_name)
+                    .map(|entry| entry.slot)
+            })
+        });
+        slot.is_some_and(|s| rt.heap.set_field(handle, s, value).is_ok())
     }
 
     /// Invokes a static method (initializing the class first), or a
@@ -3521,6 +3558,38 @@ impl ModClassLoader {
         args_in: &[JValue],
         rt: &mut McRuntime,
     ) -> Result<Option<JValue>, ClassLoadError> {
+        if method.code.is_empty() {
+            if defining_class == "java/lang/Object"
+                && method.name == "clone"
+                && method.descriptor == "()Ljava/lang/Object;"
+                && let Some(JValue::Ref(handle)) = args_in.first().copied()
+            {
+                if self.arrays.contains_key(&handle) {
+                    let cloned = self.clone_array_value(rt, handle)?;
+                    return Ok(Some(JValue::Ref(cloned)));
+                }
+                if let Ok(crate::heap::HeapObject::Instance { class_id, fields }) =
+                    rt.heap.object(handle)
+                {
+                    let class_id = *class_id;
+                    let fields_copy = fields.clone();
+                    let cloned = rt.heap.alloc_instance(class_id, fields_copy.len());
+                    for (slot, val) in fields_copy.into_iter().enumerate() {
+                        let _ = rt.heap.set_field(cloned, slot, val);
+                    }
+                    return Ok(Some(JValue::Ref(cloned)));
+                }
+            }
+            if let Some(result) =
+                self.call_shim(defining_class, &method.name, &method.descriptor, args_in, rt)
+            {
+                return result;
+            }
+            return Err(ClassLoadError::MethodNotFound(format!(
+                "{defining_class}.{}{}",
+                method.name, method.descriptor
+            )));
+        }
         // Native-first for BOTH static and instance methods: take the
         // executor out so a live field ctx (raw loader/runtime
         // pointers) can be handed to native code while it runs, then
@@ -3655,8 +3724,14 @@ impl ModClassLoader {
                     }
                     let value = self.array_get(rt, handle, index as usize)?;
                     stack.push(match op {
-                        0x2F | 0x33 => match value {
-                            JValue::I64(long_value) => JValue::F64(long_value as f64),
+                        0x2F => match value {
+                            JValue::I32(v) => JValue::I64(i64::from(v)),
+                            JValue::F64(v) => JValue::I64(v as i64),
+                            other => other,
+                        },
+                        0x30 | 0x31 => match value {
+                            JValue::I32(v) => JValue::F64(f64::from(v)),
+                            JValue::I64(v) => JValue::F64(v as f64),
                             other => other,
                         },
                         _ => value,
@@ -4021,7 +4096,9 @@ impl ModClassLoader {
                         )));
                     };
                     if op == 0xB4 {
-                        let handle = pop_ref(&mut stack)?;
+                        let handle = pop_ref(&mut stack).map_err(|err| {
+                            invalid(format!("getfield {ref_class}.{field_name}: {err}"))
+                        })?;
                         let value = rt
                             .heap
                             .get_field(handle, slot)
@@ -4033,7 +4110,9 @@ impl ModClassLoader {
                         });
                     } else {
                         let value = pop(&mut stack)?;
-                        let handle = pop_ref(&mut stack)?;
+                        let handle = pop_ref(&mut stack).map_err(|err| {
+                            invalid(format!("putfield {ref_class}.{field_name}: {err}"))
+                        })?;
                         rt.heap
                             .set_field(handle, slot, value)
                             .map_err(|err| invalid(format!("putfield {err:?}")))?;

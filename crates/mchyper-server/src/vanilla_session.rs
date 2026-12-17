@@ -43,6 +43,7 @@ use mchyper_core::{BlockPos, ChunkPos};
 use mchyper_jvmrt::capability_thunks::register_all_extended_hooks;
 use mchyper_jvmrt::mc_thunks::{McRuntime, mc_thunk_hooks};
 use mchyper_jvmrt::opt_hooks::opt_host_hooks;
+use mchyper_jvmrt::mc_thunks::ModdedBlockStateLayout;
 use mchyper_jvmrt::platform_loader::PlatformClassIndex;
 use mchyper_mmt::content_registry::{
     PackContentRegistry, RecipeIndex, discover_vanilla_base_jars,
@@ -143,7 +144,8 @@ use crate::mod_be_ticker::{ModBeJarLoadReceipt, ModBeStats, ModBeTicker};
 use crate::world_store::WorldStore;
 
 pub use crate::pack_data_sync::{
-    ItemProtocolTable, MAX_SYNC_RECIPES, MAX_SYNC_REGISTRY_ENTRIES, build_frozen_registry_payloads,
+    BlockStateProtocolTable, ItemProtocolTable, MAX_SYNC_RECIPES, MAX_SYNC_REGISTRY_ENTRIES,
+    build_frozen_registry_payloads,
     build_modded_registry_sync, build_real_1_21_1_recipes, build_real_1_21_1_recipes_with_items,
     build_real_1_21_1_registries, build_real_1_21_1_tags, build_update_recipes,
     discover_dynamic_item_server_configs, registry_entry_counts, vanilla_block_protocol_id,
@@ -480,6 +482,10 @@ struct SessionSettings {
     /// item protocol tables; empty when no executed mod registrations
     /// were captured.
     captured_mod_registries: BTreeMap<String, Vec<String>>,
+    /// Materialized `StateDefinition` layouts (`state_count`, `default_offset`)
+    /// captured by running each registered modded block's constructor and
+    /// `createBlockStateDefinition`.
+    captured_block_states: BTreeMap<String, ModdedBlockStateLayout>,
     own_world: bool,
     region_dir: PathBuf,
     flush_lock: Arc<Mutex<()>>,
@@ -1077,6 +1083,7 @@ impl VanillaSessionServer {
         let _mod_init_receipt = mod_be_ticker.run_loaded_mod_initializers();
         let registered_server_configs = mod_be_ticker.registered_server_configs().to_vec();
         let captured_mod_registries = mod_be_ticker.registered_mod_entries_by_registry();
+        let captured_block_states = mod_be_ticker.registered_block_states().clone();
         let state = Arc::new(Mutex::new(VanillaState {
             blocks_by_dim: BTreeMap::new(),
             next_entity_id: 42,
@@ -1451,6 +1458,7 @@ impl VanillaSessionServer {
             extra_server_configs: config.extra_server_configs.clone(),
             registered_server_configs: registered_server_configs.clone(),
             captured_mod_registries: captured_mod_registries.clone(),
+            captured_block_states: captured_block_states.clone(),
             own_world,
             region_dir: region_dir.clone(),
             flush_lock: Arc::clone(&flush_lock),
@@ -2167,6 +2175,9 @@ struct ConnState {
     /// negotiated namespaces (vanilla ids plus executed modded items
     /// at `max_vanilla + 1..`). Vanilla by default.
     item_protocol_table: ItemProtocolTable,
+    /// Per-connection baked `BlockState` wire-id table matching
+    /// `NeoForgeRegistryCallbacks$BlockCallbacks.onBake()`.
+    block_state_table: BlockStateProtocolTable,
 }
 
 impl ConnState {
@@ -2201,6 +2212,7 @@ impl ConnState {
             select_known_packs_received: false,
             neoforge_query: None,
             item_protocol_table: ItemProtocolTable::vanilla(),
+            block_state_table: BlockStateProtocolTable::vanilla(),
         }
     }
 
@@ -2423,6 +2435,11 @@ fn refresh_item_protocol_table(settings: &SessionSettings, conn: &mut ConnState)
     conn.item_protocol_table = ItemProtocolTable::for_captured(
         &settings.captured_mod_registries,
         &namespaces,
+    );
+    conn.block_state_table = BlockStateProtocolTable::for_captured(
+        &settings.captured_mod_registries,
+        &namespaces,
+        &settings.captured_block_states,
     );
 }
 
@@ -6602,18 +6619,9 @@ fn handle_play_frame(
                             } else if !stack.item_id.starts_with("minecraft:")
                                 && conn.item_protocol_table.lookup(&stack.item_id).is_some()
                             {
-                                let modded_offset = settings
-                                    .captured_mod_registries
-                                    .get("minecraft:block")
-                                    .and_then(|blocks| {
-                                        blocks.iter().position(|b| b == &stack.item_id)
-                                    });
-                                let state_id = modded_offset.map(|offset| {
-                                    i32::try_from(layouts_1_21_1::BLOCK_STATE_COUNT)
-                                        .unwrap_or(26_684)
-                                        .saturating_add(i32::try_from(offset).unwrap_or(0))
-                                });
-                                state_id.map(|id| (stack.item_id.clone(), id, stack.count))
+                                conn.block_state_table
+                                    .lookup_modded_default(&stack.item_id)
+                                    .map(|id| (stack.item_id.clone(), id, stack.count))
                             } else {
                                 None
                             }

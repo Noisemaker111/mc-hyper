@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::OnceLock;
 
+use mchyper_jvmrt::mc_thunks::ModdedBlockStateLayout;
 use mchyper_mmt::content_registry::{ALL_SYNCED_REGISTRIES, PackContentRegistry};
 use mchyper_proto::json_nbt::encode_json_bytes_to_network_nbt;
 use mchyper_proto::modded_sync::{
@@ -267,6 +268,90 @@ impl ItemProtocolTable {
     /// Whether this table carries any modded (non-vanilla) items.
     pub fn has_modded_items(&self) -> bool {
         !self.modded_items.is_empty()
+    }
+}
+
+/// Exact `Block.BLOCK_STATE_REGISTRY` wire-id table for a connection,
+/// matching `NeoForgeRegistryCallbacks$BlockCallbacks.onBake()`:
+/// every vanilla 1.21.1 block keeps its exact `0..BLOCK_STATE_COUNT`
+/// default state id, and each negotiated modded block in
+/// `FrozenRegistryPayload("minecraft:block")` order appends its exact
+/// `StateDefinition` state range starting at `BLOCK_STATE_COUNT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockStateProtocolTable {
+    modded_default_states: HashMap<String, i32>,
+    modded_state_ranges: HashMap<String, (i32, usize)>,
+    total_states: usize,
+}
+
+impl BlockStateProtocolTable {
+    /// Vanilla-only table (`0..BLOCK_STATE_COUNT`).
+    #[must_use]
+    pub fn vanilla() -> Self {
+        Self {
+            modded_default_states: HashMap::new(),
+            modded_state_ranges: HashMap::new(),
+            total_states: layouts_1_21_1::BLOCK_STATE_COUNT,
+        }
+    }
+
+    /// Builds the exact baked table for a connection from captured
+    /// `DeferredRegister` blocks, negotiated namespaces, and materialized
+    /// `StateDefinition` layouts (`state_count`, `default_offset`).
+    #[must_use]
+    pub fn for_captured(
+        captured_by_registry: &BTreeMap<String, Vec<String>>,
+        negotiated_namespaces: &BTreeSet<String>,
+        layouts: &BTreeMap<String, ModdedBlockStateLayout>,
+    ) -> Self {
+        let vanilla_block_names: BTreeSet<&str> = layouts_1_21_1::BLOCK_REGISTRY
+            .iter()
+            .map(|(_, name)| *name)
+            .collect();
+        let modded_blocks = negotiated_modded_entries(
+            captured_by_registry,
+            "minecraft:block",
+            negotiated_namespaces,
+            &vanilla_block_names,
+        );
+        let mut next_state = layouts_1_21_1::BLOCK_STATE_COUNT;
+        let mut modded_default_states = HashMap::with_capacity(modded_blocks.len());
+        let mut modded_state_ranges = HashMap::with_capacity(modded_blocks.len());
+        for block_name in modded_blocks {
+            let layout = layouts.get(&block_name).copied().unwrap_or_default();
+            let count = layout.state_count.max(1);
+            let default_offset = layout.default_offset.min(count.saturating_sub(1));
+            let base_id = i32::try_from(next_state).unwrap_or(i32::MAX);
+            let default_id = i32::try_from(next_state.saturating_add(default_offset))
+                .unwrap_or(i32::MAX);
+            modded_state_ranges.insert(block_name.clone(), (base_id, count));
+            modded_default_states.insert(block_name, default_id);
+            next_state = next_state.saturating_add(count);
+        }
+        Self {
+            modded_default_states,
+            modded_state_ranges,
+            total_states: next_state,
+        }
+    }
+
+    /// Default `BlockState` wire id for a modded block (returns `None`
+    /// for vanilla or unknown blocks).
+    #[must_use]
+    pub fn lookup_modded_default(&self, block_name: &str) -> Option<i32> {
+        self.modded_default_states.get(block_name).copied()
+    }
+
+    /// `(base_state_id, state_count)` for a modded block.
+    #[must_use]
+    pub fn lookup_modded_range(&self, block_name: &str) -> Option<(i32, usize)> {
+        self.modded_state_ranges.get(block_name).copied()
+    }
+
+    /// Total baked states (`BLOCK_STATE_COUNT + sum(modded state counts)`).
+    #[must_use]
+    pub fn total_states(&self) -> usize {
+        self.total_states
     }
 }
 

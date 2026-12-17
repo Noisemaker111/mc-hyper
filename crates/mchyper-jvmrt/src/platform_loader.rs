@@ -34,6 +34,53 @@ pub fn discover_pack_class_dirs(pack_dir: &Path, extra_libs: &[PathBuf]) -> Vec<
     dirs
 }
 
+/// Discovers a host JDK `jmods/` directory (from `JAVA_HOME`, `~/.mmt/jdks`,
+/// or standard JDK install roots) so pure-Java JDK classes such as
+/// `java/util/BitSet` can be lazily lifted on demand.
+pub fn discover_jmods_dir() -> Option<PathBuf> {
+    if let Some(java_home) = std::env::var_os("JAVA_HOME") {
+        let jmods = PathBuf::from(java_home).join("jmods");
+        if jmods.is_dir() {
+            return Some(jmods);
+        }
+    }
+    let mut all_candidates = Vec::new();
+    for root in [
+        Path::new(r"C:\Program Files\Microsoft"),
+        Path::new(r"C:\Program Files\Eclipse Adoptium"),
+        Path::new("/usr/lib/jvm"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let jmods = entry.path().join("jmods");
+                if jmods.is_dir() {
+                    all_candidates.push(jmods);
+                }
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let jdks = PathBuf::from(home).join(".mmt").join("jdks");
+        if let Ok(entries) = std::fs::read_dir(&jdks) {
+            for entry in entries.flatten() {
+                let jmods = entry.path().join("jmods");
+                if jmods.is_dir() {
+                    all_candidates.push(jmods);
+                }
+            }
+        }
+    }
+    all_candidates.sort();
+    // Prefer JDK 21+ jmods when present (Minecraft 1.21.1 targets Java 21).
+    if let Some(jdk21) = all_candidates.iter().rev().find(|path| {
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        lower.contains("jdk-21") || lower.contains("temurin-21") || lower.contains("java-21")
+    }) {
+        return Some(jdk21.clone());
+    }
+    all_candidates.into_iter().next_back()
+}
+
 /// Location of one ZIP entry payload inside an archive: the central-
 /// directory fields needed to seek straight to the local entry data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -600,8 +647,14 @@ fn scan_jar(path: &Path, jar_idx: usize) -> ScannedJar {
     if cd_size_usize == 0 || cd_size_usize > 256 * 1024 * 1024 {
         return ScannedJar::default();
     }
+    // Real JDK `.jmod` archives prepend a 4-byte `JM\x01\x00` header before
+    // the ZIP stream, shifting both central-directory and local-header
+    // offsets by `zip_base`. Standard `.jar` files have `zip_base == 0`.
+    let zip_base = eocd_file_pos.saturating_sub(cd_offset.saturating_add(cd_size));
     let mut cd = vec![0_u8; cd_size_usize];
-    if file.seek(SeekFrom::Start(cd_offset)).is_err() || file.read_exact(&mut cd).is_err() {
+    if file.seek(SeekFrom::Start(zip_base.saturating_add(cd_offset))).is_err()
+        || file.read_exact(&mut cd).is_err()
+    {
         return ScannedJar::default();
     }
     let mut scanned = ScannedJar::default();
@@ -609,7 +662,9 @@ fn scan_jar(path: &Path, jar_idx: usize) -> ScannedJar {
         &cd,
         count,
         is_jmod,
-        |class_name, entry_loc| {
+        |class_name, mut entry_loc| {
+            entry_loc.local_header_offset =
+                entry_loc.local_header_offset.saturating_add(zip_base);
             scanned.entries.push((
                 class_name,
                 ClassByteSource::JarEntry {
@@ -618,7 +673,11 @@ fn scan_jar(path: &Path, jar_idx: usize) -> ScannedJar {
                 },
             ));
         },
-        |inner_entry_loc| scanned.nested_locs.push(inner_entry_loc),
+        |mut inner_entry_loc| {
+            inner_entry_loc.local_header_offset =
+                inner_entry_loc.local_header_offset.saturating_add(zip_base);
+            scanned.nested_locs.push(inner_entry_loc);
+        },
     );
     scanned
 }

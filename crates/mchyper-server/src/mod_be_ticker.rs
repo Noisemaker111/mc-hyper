@@ -20,7 +20,7 @@ use mchyper_core::BlockPos;
 use mchyper_ir::classfile::extract_jar_classes;
 use mchyper_jvmrt::classloader::ModClassLoader;
 use mchyper_jvmrt::heap::{CLASS_LEVEL, CLASS_OBJECT, ClassId, JValue, ObjHandle};
-use mchyper_jvmrt::mc_thunks::McRuntime;
+use mchyper_jvmrt::mc_thunks::{McRuntime, ModdedBlockStateLayout};
 use mchyper_jvmrt::mod_shims::register_default_mod_shims;
 use mchyper_jvmrt::platform_loader::PlatformClassIndex;
 
@@ -211,9 +211,17 @@ impl ModBeTicker {
             .collect()
     }
 
+    /// Materialized `StateDefinition` layouts for registered modded blocks
+    /// (`ns:path -> ModdedBlockStateLayout`), computed by executing each
+    /// block supplier and its `createBlockStateDefinition` + `registerDefaultState`.
+    pub fn registered_block_states(&self) -> &BTreeMap<String, ModdedBlockStateLayout> {
+        &self.runtime.registered_block_states
+    }
+
     /// Runs `<clinit>` for every loaded class in deterministic sorted
-    /// order against the live runtime. Failures (missing shims, errors,
-    /// or panics) are counted and skipped so one bad class never aborts
+    /// order against the live runtime, then materializes `StateDefinition`
+    /// layouts for every registered `minecraft:block` supplier. Failures
+    /// are counted and skipped fail-closed so one bad class never aborts
     /// initialization of the rest.
     pub fn run_loaded_mod_initializers(&mut self) -> ModInitReceipt {
         let class_names: Vec<String> = self.loaded_class_names.iter().cloned().collect();
@@ -228,12 +236,92 @@ impl ModBeTicker {
                 clinits_succeeded = clinits_succeeded.saturating_add(1);
             }
         }
+        self.materialize_registered_block_states();
         ModInitReceipt {
             clinits_attempted,
             clinits_succeeded,
             registered_server_configs: self.runtime.registered_server_configs.clone(),
             registered_mod_entries: self.runtime.registered_mod_entries.len(),
             lazy_loaded_classes: self.loader.lazy_loaded_class_count(),
+        }
+    }
+
+    /// Invokes each captured `DeferredRegister` block supplier and its
+    /// `createBlockStateDefinition(StateDefinition$Builder)` method to
+    /// compute exact Minecraft `StateDefinition` state counts and default
+    /// state offsets. Purely structural; fail-closed per block.
+    pub fn materialize_registered_block_states(&mut self) {
+        let trace = std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some();
+        let suppliers = self.runtime.registered_block_suppliers.clone();
+        if trace {
+            eprintln!(
+                "materialize_registered_block_states: suppliers={}",
+                suppliers.len()
+            );
+        }
+        for (block_id, supplier_val) in suppliers {
+            let Some(supplier_handle) = supplier_val.as_ref() else {
+                continue;
+            };
+            let block_handle = {
+                let loader = &mut self.loader;
+                let runtime = &mut self.runtime;
+                let res = catch_unwind(AssertUnwindSafe(|| {
+                    loader.invoke_virtual(
+                        supplier_handle,
+                        "get",
+                        "()Ljava/lang/Object;",
+                        &[],
+                        runtime,
+                    )
+                }));
+                match res {
+                    Ok(Ok(Some(JValue::Ref(h)))) => h,
+                    other => {
+                        if trace {
+                            eprintln!("materialize {block_id}: supplier.get() -> {other:?}");
+                        }
+                        continue;
+                    }
+                }
+            };
+            let builder = self
+                .loader
+                .new_instance(
+                    "net/minecraft/world/level/block/state/StateDefinition$Builder",
+                    &mut self.runtime,
+                )
+                .unwrap_or_else(|_| self.runtime.heap.alloc_instance(CLASS_OBJECT, 0));
+            let cbsd = {
+                let loader = &mut self.loader;
+                let runtime = &mut self.runtime;
+                catch_unwind(AssertUnwindSafe(|| {
+                    loader.invoke_virtual(
+                        block_handle,
+                        "createBlockStateDefinition",
+                        "(Lnet/minecraft/world/level/block/state/StateDefinition$Builder;)V",
+                        &[JValue::Ref(builder)],
+                        runtime,
+                    )
+                }))
+            };
+            if trace {
+                eprintln!("materialize {block_id}: createBlockStateDefinition -> {cbsd:?}");
+            }
+            let props = self
+                .runtime
+                .state_def_builders
+                .get(&builder.0)
+                .cloned()
+                .unwrap_or_default();
+            let defaults = self
+                .runtime
+                .block_default_props
+                .get(&block_handle.0)
+                .cloned()
+                .unwrap_or_default();
+            let layout = ModdedBlockStateLayout::from_properties(&props, &defaults);
+            self.runtime.registered_block_states.insert(block_id, layout);
         }
     }
 

@@ -1845,8 +1845,22 @@ fn start_dropin_core(
         .world_override
         .as_deref()
         .map_or_else(|| report.world_dir.clone(), Path::to_path_buf);
+    let mut extra_platform_dirs = options.platform_lib_dirs.clone();
+    for base_jar in mchyper_mmt::content_registry::discover_vanilla_base_jars(Some(dir), &[]) {
+        if let Some(parent) = base_jar.parent() {
+            let parent_buf = parent.to_path_buf();
+            if !extra_platform_dirs.contains(&parent_buf) {
+                extra_platform_dirs.push(parent_buf);
+            }
+        }
+    }
+    if let Some(jmods) = mchyper_jvmrt::platform_loader::discover_jmods_dir()
+        && !extra_platform_dirs.contains(&jmods)
+    {
+        extra_platform_dirs.push(jmods);
+    }
     let platform_lib_dirs =
-        mchyper_jvmrt::platform_loader::discover_pack_class_dirs(dir, &options.platform_lib_dirs);
+        mchyper_jvmrt::platform_loader::discover_pack_class_dirs(dir, &extra_platform_dirs);
     let config = VanillaSessionConfig {
         bind_addr: options.bind_override.unwrap_or_else(|| {
             format!("0.0.0.0:{}", properties.server_port)
