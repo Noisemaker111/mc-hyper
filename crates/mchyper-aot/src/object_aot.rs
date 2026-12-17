@@ -38,7 +38,9 @@ use mchyper_ir::{IrFunc, IrOp, IrType, IrValue};
 
 use crate::cranelift_jit::{
     HOOK_LIST_CONTAINS, HOOK_LIST_INDEX_OF, HOOK_LIST_LEN, HOOK_LIST_NEW, HOOK_LIST_PUSH,
-    RT_GET_FIELD, RT_GET_STATIC, RT_PUT_FIELD, RT_PUT_STATIC,
+    RT_ARRAY_GET, RT_ARRAY_LEN, RT_ARRAY_SET, RT_CONST_STRING, RT_GET_FIELD, RT_GET_STATIC,
+    RT_INVOKE_METHOD, RT_NEW_ARRAY, RT_NEW_OBJ, RT_PUT_FIELD, RT_PUT_STATIC, ir_type_tag,
+    rt_signature,
 };
 
 /// Why native object compilation (or the disk cache) refused.
@@ -288,6 +290,13 @@ fn field_hook_for_op(op: &IrOp) -> Option<&'static str> {
         IrOp::PutField { .. } => Some(RT_PUT_FIELD),
         IrOp::GetStatic { .. } => Some(RT_GET_STATIC),
         IrOp::PutStatic { .. } => Some(RT_PUT_STATIC),
+        IrOp::ConstString { .. } => Some(RT_CONST_STRING),
+        IrOp::NewObj { .. } => Some(RT_NEW_OBJ),
+        IrOp::ArrayLen(_) => Some(RT_ARRAY_LEN),
+        IrOp::ArrayGet { .. } => Some(RT_ARRAY_GET),
+        IrOp::ArraySet { .. } => Some(RT_ARRAY_SET),
+        IrOp::NewArray { .. } => Some(RT_NEW_ARRAY),
+        IrOp::InvokeMethod { .. } => Some(RT_INVOKE_METHOD),
         _ => None,
     }
 }
@@ -646,6 +655,59 @@ fn analyze_and_precheck(func: &IrFunc, analysis: &mut AnalysisScratch) -> Result
                         )));
                     }
                     let _operand = use_op(val)?;
+                }
+                IrOp::ConstString { .. } | IrOp::NewObj { .. } => {
+                    need_result(inst)?;
+                    if inst.ty != IrType::Ref {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "string/new declared {:?}",
+                            inst.ty
+                        )));
+                    }
+                }
+                IrOp::ArrayLen(arr) => {
+                    need_result(inst)?;
+                    if inst.ty != IrType::I32 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "ArrayLen declared {:?}",
+                            inst.ty
+                        )));
+                    }
+                    let _operand = use_op(arr)?;
+                }
+                IrOp::ArrayGet { arr, idx } => {
+                    need_result(inst)?;
+                    if inst.ty == IrType::Void {
+                        return Err(AotObjectError::TypeMismatch("ArrayGet result Void".into()));
+                    }
+                    let _operands = (use_op(arr)?, use_op(idx)?);
+                }
+                IrOp::ArraySet { arr, idx, val } => {
+                    if inst.ty != IrType::Void || inst.result.is_some() {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "ArraySet declared {:?} result {:?}",
+                            inst.ty, inst.result
+                        )));
+                    }
+                    let _operands = (use_op(arr)?, use_op(idx)?, use_op(val)?);
+                }
+                IrOp::NewArray { len, .. } => {
+                    need_result(inst)?;
+                    if inst.ty != IrType::Ref {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "NewArray declared {:?}",
+                            inst.ty
+                        )));
+                    }
+                    let _operand = use_op(len)?;
+                }
+                IrOp::InvokeMethod { arg0, arg1, arg2, .. } => {
+                    for v in [arg0, arg1, arg2].into_iter().flatten() {
+                        let _operand = use_op(v)?;
+                    }
+                    if inst.ty != IrType::Void {
+                        need_result(inst)?;
+                    }
                 }
                 IrOp::ListNew => {
                     need_result(inst)?;
@@ -1370,10 +1432,13 @@ fn ensure_field_declared(
     }
     let mut hook_sig = module.make_signature();
     hook_sig.params.push(AbiParam::new(pointer_ty));
-    hook_sig.params.push(AbiParam::new(types::I32));
-    hook_sig.params.push(AbiParam::new(types::I32));
-    hook_sig.params.push(AbiParam::new(types::I64));
-    hook_sig.returns.push(AbiParam::new(types::I64));
+    let (params, ret) = rt_signature(name);
+    for param in params {
+        hook_sig.params.push(AbiParam::new(param));
+    }
+    if let Some(ret) = ret {
+        hook_sig.returns.push(AbiParam::new(ret));
+    }
     let hook_id = module
         .declare_function(name, Linkage::Import, &hook_sig)
         .map_err(module_err)?;
@@ -1944,6 +2009,34 @@ impl Lowerer<'_, '_> {
         let cp = self.bcx.ins().iconst(types::I32, i64::from(field_cp));
         let call = self.bcx.ins().call(fref, &[ctx, obj, cp, val_bits]);
         Ok(self.bcx.func.dfg.first_result(call))
+    }
+
+    fn rt_call(&mut self, name: &'static str, args: &[Value]) -> Result<Value, AotObjectError> {
+        let fref = self
+            .field_refs
+            .iter()
+            .find_map(|&(n, fref)| (n == name).then_some(fref))
+            .ok_or_else(|| {
+                AotObjectError::UnsupportedOp(format!("runtime trampoline {name} not declared"))
+            })?;
+        let ctx = self.ctx_val.ok_or_else(|| {
+            AotObjectError::UnsupportedOp(
+                "runtime op in a function without a ctx signature".into(),
+            )
+        })?;
+        let mut full: Vec<Value> = Vec::with_capacity(args.len() + 1);
+        full.push(ctx);
+        full.extend_from_slice(args);
+        let call = self.bcx.ins().call(fref, &full);
+        Ok(self.bcx.func.dfg.first_result(call))
+    }
+
+    fn rt_const_i32(&mut self, value: i32) -> Value {
+        self.bcx.ins().iconst(types::I32, i64::from(value))
+    }
+
+    fn rt_const_i64(&mut self, value: i64) -> Value {
+        self.bcx.ins().iconst(types::I64, value)
     }
 
     fn block_of(&self, id: u32) -> Result<Block, AotObjectError> {
@@ -2523,6 +2616,76 @@ impl Lowerer<'_, '_> {
                 let zero32 = self.bcx.ins().iconst(types::I32, 0);
                 let bits = self.operand_bits_i64(val)?;
                 let _raw = self.field_call(RT_PUT_STATIC, zero32, field_cp, bits)?;
+            }
+            IrOp::ConstString { cp_idx } => {
+                self.require_ty(inst.ty, IrType::Ref, "ConstString")?;
+                let cp = self.rt_const_i32(i32::from(cp_idx));
+                let raw = self.rt_call(RT_CONST_STRING, &[cp])?;
+                let v = self.field_result(inst.ty, raw);
+                self.define(inst.result, v)?;
+            }
+            IrOp::NewObj { class_cp } => {
+                self.require_ty(inst.ty, IrType::Ref, "NewObj")?;
+                let cp = self.rt_const_i32(i32::from(class_cp));
+                let raw = self.rt_call(RT_NEW_OBJ, &[cp])?;
+                let v = self.field_result(inst.ty, raw);
+                self.define(inst.result, v)?;
+            }
+            IrOp::ArrayLen(arr) => {
+                self.require_ty(inst.ty, IrType::I32, "ArrayLen")?;
+                let arr_v = self.operand_i32(arr)?;
+                let v = self.rt_call(RT_ARRAY_LEN, &[arr_v])?;
+                self.define(inst.result, v)?;
+            }
+            IrOp::ArrayGet { arr, idx } => {
+                if inst.ty == IrType::Void {
+                    return Err(AotObjectError::TypeMismatch("ArrayGet result Void".into()));
+                }
+                let arr_v = self.operand_i32(arr)?;
+                let idx_v = self.operand_i32(idx)?;
+                let tag = self.rt_const_i32(ir_type_tag(inst.ty));
+                let raw = self.rt_call(RT_ARRAY_GET, &[arr_v, idx_v, tag])?;
+                let v = self.field_result(inst.ty, raw);
+                self.define(inst.result, v)?;
+            }
+            IrOp::ArraySet { arr, idx, val } => {
+                self.require_ty(inst.ty, IrType::Void, "ArraySet")?;
+                let arr_v = self.operand_i32(arr)?;
+                let idx_v = self.operand_i32(idx)?;
+                let bits = self.operand_bits_i64(val)?;
+                let (vty, _) = self.operand(val)?;
+                let tag = self.rt_const_i32(ir_type_tag(vty));
+                let _raw = self.rt_call(RT_ARRAY_SET, &[arr_v, idx_v, bits, tag])?;
+            }
+            IrOp::NewArray { elem_kind, len } => {
+                self.require_ty(inst.ty, IrType::Ref, "NewArray")?;
+                let kind_v = self.rt_const_i32(i32::from(elem_kind));
+                let len_v = self.operand_i32(len)?;
+                let raw = self.rt_call(RT_NEW_ARRAY, &[kind_v, len_v])?;
+                let v = self.field_result(inst.ty, raw);
+                self.define(inst.result, v)?;
+            }
+            IrOp::InvokeMethod { kind, method_cp, arg0, arg1, arg2 } => {
+                let kind_v = self.rt_const_i32(i32::from(kind));
+                let cp_v = self.rt_const_i32(i32::from(method_cp));
+                let mut argc: i32 = 0;
+                let mut bits: Vec<Value> = Vec::with_capacity(3);
+                for arg in [arg0, arg1, arg2] {
+                    match arg {
+                        Some(v) => {
+                            argc += 1;
+                            bits.push(self.operand_bits_i64(v)?);
+                        }
+                        None => bits.push(self.rt_const_i64(0)),
+                    }
+                }
+                let argc_v = self.rt_const_i32(argc);
+                let raw =
+                    self.rt_call(RT_INVOKE_METHOD, &[kind_v, cp_v, argc_v, bits[0], bits[1], bits[2]])?;
+                if inst.ty != IrType::Void {
+                    let v = self.field_result(inst.ty, raw);
+                    self.define(inst.result, v)?;
+                }
             }
             IrOp::ListNew => {
                 self.require_ty(inst.ty, IrType::Ref, "ListNew")?;

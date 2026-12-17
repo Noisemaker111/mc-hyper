@@ -72,6 +72,8 @@ pub(crate) fn operands(op: &IrOp) -> Vec<IrValue> {
         | IrOp::ListNew
         | IrOp::RetVoid
         | IrOp::ConstNull
+        | IrOp::ConstString { .. }
+        | IrOp::NewObj { .. }
         | IrOp::GetStatic { .. }
         | IrOp::ConstF64(_) => Vec::new(),
         IrOp::Add(a, b)
@@ -96,7 +98,8 @@ pub(crate) fn operands(op: &IrOp) -> Vec<IrValue> {
         | IrOp::FMul(a, b)
         | IrOp::FDiv(a, b)
         | IrOp::CmpThreeWay(a, b, _) => vec![a, b],
-        IrOp::ListLen(a)
+        IrOp::ArrayLen(a)
+        | IrOp::ListLen(a)
         | IrOp::Ret(a)
         | IrOp::Neg(a)
         | IrOp::FNeg(a)
@@ -111,6 +114,22 @@ pub(crate) fn operands(op: &IrOp) -> Vec<IrValue> {
         | IrOp::TruncShort(a) => vec![a],
         IrOp::GetField { obj, .. } | IrOp::PutStatic { val: obj, .. } => vec![obj],
         IrOp::PutField { obj, val, .. } => vec![obj, val],
+        IrOp::ArrayGet { arr, idx } => vec![arr, idx],
+        IrOp::ArraySet { arr, idx, val } => vec![arr, idx, val],
+        IrOp::NewArray { len, .. } => vec![len],
+        IrOp::InvokeMethod { arg0, arg1, arg2, .. } => {
+            let mut out = Vec::new();
+            if let Some(v) = arg0 {
+                out.push(v);
+            }
+            if let Some(v) = arg1 {
+                out.push(v);
+            }
+            if let Some(v) = arg2 {
+                out.push(v);
+            }
+            out
+        }
         IrOp::BranchIf { cond, .. } => vec![cond],
         IrOp::ListPush { list, elem }
         | IrOp::ListContains { list, elem }
@@ -296,6 +315,15 @@ fn op_tag(op: &IrOp) -> (u64, u64, [u64; 2]) {
         IrOp::PutField { field_cp, .. } => (51, u64::from(field_cp), [0, 0]),
         IrOp::GetStatic { field_cp } => (52, u64::from(field_cp), [0, 0]),
         IrOp::PutStatic { field_cp, .. } => (53, u64::from(field_cp), [0, 0]),
+        IrOp::ConstString { cp_idx } => (54, u64::from(cp_idx), [0, 0]),
+        IrOp::NewObj { class_cp } => (55, u64::from(class_cp), [0, 0]),
+        IrOp::ArrayLen(..) => (56, 0, [0, 0]),
+        IrOp::ArrayGet { .. } => (57, 0, [0, 0]),
+        IrOp::ArraySet { .. } => (58, 0, [0, 0]),
+        IrOp::NewArray { elem_kind, .. } => (59, u64::from(elem_kind), [0, 0]),
+        IrOp::InvokeMethod { kind, method_cp, .. } => {
+            (60, (u64::from(kind) << 16) | u64::from(method_cp), [0, 0])
+        }
     }
 }
 

@@ -66,6 +66,8 @@ fn operands(op: &IrOp) -> Vec<IrValue> {
         | IrOp::Jump(_)
         | IrOp::ListNew
         | IrOp::ConstNull
+        | IrOp::ConstString { .. }
+        | IrOp::NewObj { .. }
         | IrOp::GetStatic { .. }
         | IrOp::RetVoid => Vec::new(),
         IrOp::Add(a, b)
@@ -90,7 +92,8 @@ fn operands(op: &IrOp) -> Vec<IrValue> {
         | IrOp::FMul(a, b)
         | IrOp::FDiv(a, b)
         | IrOp::CmpThreeWay(a, b, _) => vec![a, b],
-        IrOp::ListLen(a)
+        IrOp::ArrayLen(a)
+        | IrOp::ListLen(a)
         | IrOp::Ret(a)
         | IrOp::Neg(a)
         | IrOp::FNeg(a)
@@ -105,6 +108,22 @@ fn operands(op: &IrOp) -> Vec<IrValue> {
         | IrOp::TruncShort(a) => vec![a],
         IrOp::GetField { obj, .. } | IrOp::PutStatic { val: obj, .. } => vec![obj],
         IrOp::PutField { obj, val, .. } => vec![obj, val],
+        IrOp::ArrayGet { arr, idx } => vec![arr, idx],
+        IrOp::ArraySet { arr, idx, val } => vec![arr, idx, val],
+        IrOp::NewArray { len, .. } => vec![len],
+        IrOp::InvokeMethod { arg0, arg1, arg2, .. } => {
+            let mut out = Vec::new();
+            if let Some(v) = arg0 {
+                out.push(v);
+            }
+            if let Some(v) = arg1 {
+                out.push(v);
+            }
+            if let Some(v) = arg2 {
+                out.push(v);
+            }
+            out
+        }
         IrOp::BranchIf { cond, .. } => vec![cond],
         IrOp::ListPush { list, elem }
         | IrOp::ListContains { list, elem }

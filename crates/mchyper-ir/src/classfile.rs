@@ -1232,7 +1232,9 @@ impl<'a> Lifter<'a> {
                 let (value, cat2) = match self.class.cp.get(usize::from(idx)) {
                     Some(CpEntry::Integer(v)) => (self.emit_value(IrOp::ConstI32(*v), IrType::I32), false),
                     Some(CpEntry::Long(v)) => (self.emit_value(IrOp::ConstI64(*v), IrType::I64), true),
-                    Some(CpEntry::String(_)) => (self.hook("const.string", IrType::Ref, None, None), false),
+                    Some(CpEntry::String(_)) => {
+                        (self.emit_value(IrOp::ConstString { cp_idx: idx }, IrType::Ref), false)
+                    }
                     Some(CpEntry::Float(bits)) => {
                         let widened = f64::from(f32::from_bits(*bits)).to_bits();
                         (self.emit_value(IrOp::ConstF64(widened), IrType::F64), false)
@@ -1285,17 +1287,14 @@ impl<'a> Lifter<'a> {
                 // iaload..saload: pops index + arrayref, pushes element.
                 let index = self.pop(pc)?;
                 let array = self.pop(pc)?;
-                let (name, ty, cat2) = match op {
-                    0x2e => ("iaload", IrType::I32, false),
-                    0x2f => ("laload", IrType::I64, true),
-                    0x30 => ("faload", IrType::F64, false),
-                    0x31 => ("daload", IrType::F64, true),
-                    0x32 => ("aaload", IrType::Ref, false),
-                    0x33 => ("baload", IrType::I32, false),
-                    0x34 => ("caload", IrType::I32, false),
-                    _ => ("saload", IrType::I32, false),
+                let (ty, cat2) = match op {
+                    0x2f => (IrType::I64, true),
+                    0x30 => (IrType::F64, false),
+                    0x31 => (IrType::F64, true),
+                    0x32 => (IrType::Ref, false),
+                    _ => (IrType::I32, false),
                 };
-                let value = self.hook(name, ty, Some(array), Some(index));
+                let value = self.emit_value(IrOp::ArrayGet { arr: array, idx: index }, ty);
                 self.push_stack(value, cat2);
             }
             0x36..=0x3a => {
@@ -1329,21 +1328,11 @@ impl<'a> Lifter<'a> {
             }
             0x4f..=0x56 => {
                 // iastore..sastore: pops value, index, arrayref.
-                let _value = self.pop(pc)?;
+                let value = self.pop(pc)?;
                 let index = self.pop(pc)?;
                 let array = self.pop(pc)?;
-                let name = match op {
-                    0x4f => "iastore",
-                    0x50 => "lastore",
-                    0x51 => "fastore",
-                    0x52 => "dastore",
-                    0x53 => "aastore",
-                    0x54 => "bastore",
-                    0x55 => "castore",
-                    _ => "sastore",
-                };
                 self.emit_no_result(
-                    IrOp::CallHost { hook_id: hook_id(name), arg0: Some(array), arg1: Some(index) },
+                    IrOp::ArraySet { arr: array, idx: index, val: value },
                     IrType::Void,
                 );
             }
@@ -1553,7 +1542,7 @@ impl<'a> Lifter<'a> {
                 } else if matches!(class_name.as_str(), "java/util/ArrayList" | "java/util/LinkedList") {
                     self.emit_value(IrOp::ListNew, IrType::Ref)
                 } else {
-                    self.hook(&format!("new:{class_name}"), IrType::Ref, None, None)
+                    self.emit_value(IrOp::NewObj { class_cp: idx }, IrType::Ref)
                 };
                 self.push_stack(value, false);
             }
@@ -1596,13 +1585,19 @@ impl<'a> Lifter<'a> {
             0xbd => {
                 let _idx = be_u16(code, pc + 1);
                 let count = self.pop(pc)?;
-                let value = self.hook("anewarray", IrType::Ref, Some(count), None);
+                let value = self.emit_value(
+                    IrOp::NewArray { elem_kind: 0, len: count },
+                    IrType::Ref,
+                );
                 self.push_stack(value, false);
             }
             0xbc => {
-                let _atype = code[pc + 1];
+                let atype = code[pc + 1];
                 let count = self.pop(pc)?;
-                let value = self.hook("newarray", IrType::Ref, Some(count), None);
+                let value = self.emit_value(
+                    IrOp::NewArray { elem_kind: atype, len: count },
+                    IrType::Ref,
+                );
                 self.push_stack(value, false);
             }
             0xc5 => {
@@ -1638,7 +1633,7 @@ impl<'a> Lifter<'a> {
             }
             0xbe => {
                 let value = self.pop(pc)?;
-                let result = self.hook("arraylength", IrType::I32, Some(value), None);
+                let result = self.emit_value(IrOp::ArrayLen(value), IrType::I32);
                 self.push_stack(result, false);
             }
             // Numeric conversions i2l..i2s lowered to first-class IR
@@ -1800,6 +1795,21 @@ impl<'a> Lifter<'a> {
 
         // Constructor: the `new` value below the dup stays on the stack.
         if name == "<init>" {
+            let total = usize::from(receiver.is_some()) + args.len();
+            if op != 0xba && total <= 3 {
+                let kind = match op {
+                    0xb8 => 0u8,
+                    0xb6 => 1,
+                    0xb9 => 3,
+                    _ => 2,
+                };
+                let mut operands: Vec<IrValue> = Vec::with_capacity(total);
+                if let Some(recv) = receiver {
+                    operands.push(recv);
+                }
+                operands.extend(args.iter().copied());
+                self.emit_invoke_method(kind, idx, &operands, IrType::Void, &descriptor);
+            }
             return Ok(());
         }
         if let Some(recv) = receiver {
@@ -1828,6 +1838,27 @@ impl<'a> Lifter<'a> {
             self.emit_call_host_result(hook_id, arg0, arg1, info.ret, &descriptor);
             return Ok(());
         }
+        // Generic calls with at most three stack operands (receiver
+        // included) lower to the first-class `InvokeMethod` trampoline;
+        // wider calls keep the legacy two-operand `CallHost` lowering.
+        if op != 0xba {
+            let total = usize::from(receiver.is_some()) + args.len();
+            if total <= 3 {
+                let kind = match op {
+                    0xb8 => 0u8,
+                    0xb6 => 1,
+                    0xb9 => 3,
+                    _ => 2,
+                };
+                let mut operands: Vec<IrValue> = Vec::with_capacity(total);
+                if let Some(recv) = receiver {
+                    operands.push(recv);
+                }
+                operands.extend(args.iter().copied());
+                self.emit_invoke_method(kind, idx, &operands, info.ret, &descriptor);
+                return Ok(());
+            }
+        }
         let arg0 = receiver.or_else(|| args.first().copied());
         let arg1 = if receiver.is_some() {
             args.first().copied()
@@ -1842,6 +1873,34 @@ impl<'a> Lifter<'a> {
             &descriptor,
         );
         Ok(())
+    }
+
+    fn emit_invoke_method(
+        &mut self,
+        kind: u8,
+        method_cp: u16,
+        operands: &[IrValue],
+        ret: IrType,
+        descriptor: &str,
+    ) {
+        let op = IrOp::InvokeMethod {
+            kind,
+            method_cp,
+            arg0: operands.first().copied(),
+            arg1: operands.get(1).copied(),
+            arg2: operands.get(2).copied(),
+        };
+        if ret == IrType::Void {
+            self.emit_no_result(op, IrType::Void);
+        } else {
+            let ret_cat2 = descriptor
+                .split(')')
+                .nth(1)
+                .map(|r| matches!(r.as_bytes().first(), Some(b'J') | Some(b'D')))
+                .unwrap_or(false);
+            let value = self.emit_value(op, ret);
+            self.push_stack(value, ret_cat2);
+        }
     }
 
     fn emit_call_host_result(

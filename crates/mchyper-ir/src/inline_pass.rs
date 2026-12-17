@@ -268,6 +268,8 @@ fn map_op_values(op: IrOp, mut f: impl FnMut(IrValue) -> IrValue) -> IrOp {
         | IrOp::Jump(_)
         | IrOp::ListNew
         | IrOp::ConstNull
+        | IrOp::ConstString { .. }
+        | IrOp::NewObj { .. }
         | IrOp::GetStatic { .. }
         | IrOp::RetVoid => op,
         IrOp::Add(a, b) => IrOp::Add(f(a), f(b)),
@@ -330,6 +332,19 @@ fn map_op_values(op: IrOp, mut f: impl FnMut(IrValue) -> IrValue) -> IrOp {
         IrOp::GetField { obj, field_cp } => IrOp::GetField { obj: f(obj), field_cp },
         IrOp::PutField { obj, val, field_cp } => IrOp::PutField { obj: f(obj), val: f(val), field_cp },
         IrOp::PutStatic { val, field_cp } => IrOp::PutStatic { val: f(val), field_cp },
+        IrOp::ArrayLen(a) => IrOp::ArrayLen(f(a)),
+        IrOp::ArrayGet { arr, idx } => IrOp::ArrayGet { arr: f(arr), idx: f(idx) },
+        IrOp::ArraySet { arr, idx, val } => {
+            IrOp::ArraySet { arr: f(arr), idx: f(idx), val: f(val) }
+        }
+        IrOp::NewArray { elem_kind, len } => IrOp::NewArray { elem_kind, len: f(len) },
+        IrOp::InvokeMethod { kind, method_cp, arg0, arg1, arg2 } => IrOp::InvokeMethod {
+            kind,
+            method_cp,
+            arg0: arg0.map(&mut f),
+            arg1: arg1.map(&mut f),
+            arg2: arg2.map(&mut f),
+        },
         IrOp::ListLen(a) => IrOp::ListLen(f(a)),
         IrOp::CallHost {
             hook_id,

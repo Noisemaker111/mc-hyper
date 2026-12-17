@@ -84,6 +84,13 @@ impl CpBuilder {
         entry.extend_from_slice(&nat_idx.to_be_bytes());
         self.add(entry)
     }
+
+    fn string(&mut self, text: &str) -> u16 {
+        let text_idx = self.utf8(text);
+        let mut entry = vec![8u8];
+        entry.extend_from_slice(&text_idx.to_be_bytes());
+        self.add(entry)
+    }
 }
 
 fn code_attribute(code: &[u8], max_stack: u16, max_locals: u16) -> Vec<u8> {
@@ -986,6 +993,375 @@ fn synthetic_instance_field_methods_execute_natively_through_mod_classloader() {
     assert_eq!((isum1, isum2), (sum1, sum2), "native/interpreter sums match");
     assert_eq!(ifields, fields, "native/interpreter heap fields match");
     assert_eq!(iscale, scale, "native/interpreter statics match");
+}
+
+// --------------------------- R10 call-chain / array / allocation proof
+
+fn patch_branch16(code: &mut [u8], branch_pc: usize, target: usize) {
+    let offset = target as i32 - branch_pc as i32;
+    let bytes = (offset as i16).to_be_bytes();
+    code[branch_pc + 1] = bytes[0];
+    code[branch_pc + 2] = bytes[1];
+}
+
+fn build_class_with_fields(
+    class_name: &str,
+    cp: &mut CpBuilder,
+    fields: &[(u16, &str, &str)],
+    methods: &[MethodSpec],
+) -> Vec<u8> {
+    let this_idx = cp.class(class_name);
+    let super_idx = cp.class("java/lang/Object");
+    let code_idx = cp.utf8("Code");
+    let field_infos: Vec<(u16, u16, u16)> = fields
+        .iter()
+        .map(|(access, name, desc)| (*access, cp.utf8(name), cp.utf8(desc)))
+        .collect();
+    let method_refs: Vec<(u16, u16, u16, Vec<u8>)> = methods
+        .iter()
+        .map(|m| {
+            (
+                m.access,
+                cp.utf8(m.name),
+                cp.utf8(m.descriptor),
+                code_attribute(&m.code, m.max_stack, m.max_locals),
+            )
+        })
+        .collect();
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&0xcafe_babe_u32.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&52u16.to_be_bytes());
+    out.extend_from_slice(&(cp.entries.len() as u16).to_be_bytes());
+    for entry in cp.entries.iter().skip(1) {
+        out.extend_from_slice(entry);
+    }
+    out.extend_from_slice(&0x0021u16.to_be_bytes());
+    out.extend_from_slice(&this_idx.to_be_bytes());
+    out.extend_from_slice(&super_idx.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&(field_infos.len() as u16).to_be_bytes());
+    for (access, name_idx, desc_idx) in &field_infos {
+        out.extend_from_slice(&access.to_be_bytes());
+        out.extend_from_slice(&name_idx.to_be_bytes());
+        out.extend_from_slice(&desc_idx.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+    }
+    out.extend_from_slice(&(method_refs.len() as u16).to_be_bytes());
+    for (access, name_idx, desc_idx, body) in &method_refs {
+        out.extend_from_slice(&access.to_be_bytes());
+        out.extend_from_slice(&name_idx.to_be_bytes());
+        out.extend_from_slice(&desc_idx.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&code_idx.to_be_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(body);
+    }
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out
+}
+
+/// `proof/Helper`: `int v; int[] arr; int i; int sum;`
+/// `Helper(int v){super(); this.v=v;}` `compute(){return v*2+1;}`
+/// `run(){ if (i>=v) return sum; arr[i]=i*i; sum+=arr[i]; i++; return run(); }`
+/// (field-driven recursion: every call carries one operand, and no
+/// loop-carried local is needed).
+fn synthetic_helper_class_r10() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let v_field = cp.fieldref("proof/Helper", "v", "I");
+    let arr_field = cp.fieldref("proof/Helper", "arr", "[I");
+    let i_field = cp.fieldref("proof/Helper", "i", "I");
+    let sum_field = cp.fieldref("proof/Helper", "sum", "I");
+    let object_init = cp.methodref("java/lang/Object", "<init>", "()V");
+    let run_ref = cp.methodref("proof/Helper", "run", "()I");
+    let u2 = |v: u16| v.to_be_bytes();
+    let init_code = {
+        let mut code = vec![0x2a, 0xb7]; // aload_0; invokespecial Object.<init>
+        code.extend_from_slice(&u2(object_init));
+        code.extend_from_slice(&[0x2a, 0x1b, 0xb5]); // aload_0; iload_1; putfield v
+        code.extend_from_slice(&u2(v_field));
+        code.push(0xb1);
+        code
+    };
+    let compute_code = {
+        let mut code = vec![0x2a, 0xb4]; // aload_0; getfield v
+        code.extend_from_slice(&u2(v_field));
+        code.extend_from_slice(&[0x05, 0x68, 0x04, 0x60, 0xac]); // v*2+1; ireturn
+        code
+    };
+    let run_code = {
+        let mut code: Vec<u8> = Vec::new();
+        // if (i >= v) goto exit
+        code.extend_from_slice(&[0x2a, 0xb4]);
+        code.extend_from_slice(&u2(i_field));
+        code.extend_from_slice(&[0x2a, 0xb4]);
+        code.extend_from_slice(&u2(v_field));
+        let branch_pc = code.len();
+        code.extend_from_slice(&[0xa2, 0, 0]); // if_icmpge -> exit
+        // arr[i] = i * i
+        code.extend_from_slice(&[0x2a, 0xb4]);
+        code.extend_from_slice(&u2(arr_field));
+        code.extend_from_slice(&[0x2a, 0xb4]);
+        code.extend_from_slice(&u2(i_field));
+        code.extend_from_slice(&[0x2a, 0xb4]);
+        code.extend_from_slice(&u2(i_field));
+        code.extend_from_slice(&[0x2a, 0xb4]);
+        code.extend_from_slice(&u2(i_field));
+        code.extend_from_slice(&[0x68, 0x4f]); // imul; iastore
+        // sum += arr[i]
+        code.extend_from_slice(&[0x2a, 0x59, 0xb4]);
+        code.extend_from_slice(&u2(sum_field));
+        code.extend_from_slice(&[0x2a, 0xb4]);
+        code.extend_from_slice(&u2(arr_field));
+        code.extend_from_slice(&[0x2a, 0xb4]);
+        code.extend_from_slice(&u2(i_field));
+        code.extend_from_slice(&[0x2e, 0x60, 0xb5]); // iaload; iadd; putfield sum
+        code.extend_from_slice(&u2(sum_field));
+        // i++
+        code.extend_from_slice(&[0x2a, 0x59, 0xb4]);
+        code.extend_from_slice(&u2(i_field));
+        code.extend_from_slice(&[0x04, 0x60, 0xb5]); // iconst_1; iadd; putfield i
+        code.extend_from_slice(&u2(i_field));
+        // return run();
+        code.extend_from_slice(&[0x2a, 0xb6]);
+        code.extend_from_slice(&u2(run_ref));
+        code.push(0xac);
+        let exit_pc = code.len();
+        patch_branch16(&mut code, branch_pc, exit_pc);
+        code.extend_from_slice(&[0x2a, 0xb4]);
+        code.extend_from_slice(&u2(sum_field));
+        code.push(0xac);
+        code
+    };
+    build_class_with_fields(
+        "proof/Helper",
+        &mut cp,
+        &[
+            (0x0002, "v", "I"),
+            (0x0002, "arr", "[I"),
+            (0x0002, "i", "I"),
+            (0x0002, "sum", "I"),
+        ],
+        &[
+            MethodSpec {
+                access: 0x0001,
+                name: "<init>",
+                descriptor: "(I)V",
+                max_stack: 2,
+                max_locals: 2,
+                code: init_code,
+            },
+            MethodSpec {
+                access: 0x0001,
+                name: "compute",
+                descriptor: "()I",
+                max_stack: 2,
+                max_locals: 1,
+                code: compute_code,
+            },
+            MethodSpec {
+                access: 0x0001,
+                name: "run",
+                descriptor: "()I",
+                max_stack: 4,
+                max_locals: 1,
+                code: run_code,
+            },
+        ],
+    )
+}
+
+/// `proof/Chain`: array sum-of-squares, `new Helper(x).compute()`,
+/// a string constant, and `arraylength`.
+fn synthetic_chain_class_r10() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let helper_class = cp.class("proof/Helper");
+    let helper_init = cp.methodref("proof/Helper", "<init>", "(I)V");
+    let helper_compute = cp.methodref("proof/Helper", "compute", "()I");
+    let helper_run = cp.methodref("proof/Helper", "run", "()I");
+    let helper_arr = cp.fieldref("proof/Helper", "arr", "[I");
+    let greeting_str = cp.string("mc-hyper-r10");
+    let u2 = |v: u16| v.to_be_bytes();
+
+    // static int sumSquares(int n) {
+    //   Helper h = new Helper(n); h.arr = new int[n]; return h.run();
+    // }  // run(): arr[i]=i*i; sum+=arr[i]; i++; recurse on fields.
+    let sum_squares_code = {
+        let mut code: Vec<u8> = Vec::new();
+        code.push(0xbb);
+        code.extend_from_slice(&u2(helper_class));
+        code.extend_from_slice(&[0x59, 0x1a, 0xb7]); // dup; iload_0; invokespecial <init>(I)V
+        code.extend_from_slice(&u2(helper_init));
+        code.extend_from_slice(&[0x59, 0x1a, 0xbc, 10, 0xb5]); // dup; iload_0; newarray; putfield arr
+        code.extend_from_slice(&u2(helper_arr));
+        code.push(0xb6); // invokevirtual run()I
+        code.extend_from_slice(&u2(helper_run));
+        code.push(0xac);
+        code
+    };
+
+    // static int computeHelper(int x) { return new Helper(x).compute(); }
+    let compute_helper_code = {
+        let mut code = vec![0xbb];
+        code.extend_from_slice(&u2(helper_class));
+        code.extend_from_slice(&[0x59, 0x1a, 0xb7]);
+        code.extend_from_slice(&u2(helper_init));
+        code.push(0xb6);
+        code.extend_from_slice(&u2(helper_compute));
+        code.push(0xac);
+        code
+    };
+
+    // static String greeting() { return "mc-hyper-r10"; }
+    let greeting_code = {
+        let mut code = Vec::new();
+        if greeting_str <= u8::MAX as u16 {
+            code.extend_from_slice(&[0x12, greeting_str as u8]);
+        } else {
+            code.push(0x13);
+            code.extend_from_slice(&u2(greeting_str));
+        }
+        code.push(0xb0);
+        code
+    };
+
+    build_class_with_fields(
+        "proof/Chain",
+        &mut cp,
+        &[],
+        &[
+            MethodSpec {
+                access: 0x0009,
+                name: "sumSquares",
+                descriptor: "(I)I",
+                max_stack: 4,
+                max_locals: 4,
+                code: sum_squares_code,
+            },
+            MethodSpec {
+                access: 0x0009,
+                name: "computeHelper",
+                descriptor: "(I)I",
+                max_stack: 3,
+                max_locals: 1,
+                code: compute_helper_code,
+            },
+            MethodSpec {
+                access: 0x0009,
+                name: "greeting",
+                descriptor: "()Ljava/lang/String;",
+                max_stack: 1,
+                max_locals: 0,
+                code: greeting_code,
+            },
+            MethodSpec {
+                access: 0x0009,
+                name: "arrayLen",
+                descriptor: "([I)I",
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![0x2a, 0xbe, 0xac],
+            },
+        ],
+    )
+}
+
+#[test]
+fn synthetic_native_call_chain_array_allocation_proof() {
+    let helper_bytes = synthetic_helper_class_r10();
+    let chain_bytes = synthetic_chain_class_r10();
+    let jar = build_jar(&[
+        ("proof/Helper.class", &helper_bytes),
+        ("proof/Chain.class", &chain_bytes),
+    ]);
+
+    // Jar pipeline: the whole chain compiles to Cranelift native code
+    // + `.o` bytes and parity-verifies against the IR interpreter.
+    let report = compile_and_verify_jar_aot(&jar, 64).expect("r10 synthetic jar compiles");
+    println!(
+        "r10_synthetic_jar: inspected={} lifted={} compiled_native={} parity_verified={} mismatches={}",
+        report.methods_inspected,
+        report.methods_lifted,
+        report.methods_compiled_native,
+        report.parity_verified,
+        report.parity_mismatches,
+    );
+    assert_eq!(report.parity_mismatches, 0, "zero parity mismatches");
+    for required in [
+        ("sumSquares", "(I)I"),
+        ("computeHelper", "(I)I"),
+        ("greeting", "()Ljava/lang/String;"),
+        ("compute", "()I"),
+        ("run", "()I"),
+    ] {
+        assert!(
+            report
+                .compiled_receipts
+                .iter()
+                .any(|r| r.method_name == required.0 && r.descriptor == required.1),
+            "native receipt for {required:?}: {:?}",
+            report.compiled_receipts
+        );
+    }
+    assert!(
+        report.parity_verified >= 4,
+        "call-chain methods parity-verified: {}",
+        report.parity_verified
+    );
+
+    let run_scenario = |native: bool| {
+        let mut loader = ModClassLoader::new();
+        if native {
+            loader.set_native_executor(Box::new(CraneliftClassloaderExecutor::new()));
+        }
+        loader.define_class_bytes(&helper_bytes).expect("define Helper");
+        loader.define_class_bytes(&chain_bytes).expect("define Chain");
+        let mut rt = McRuntime::new();
+        let sum = loader
+            .invoke_static("proof/Chain", "sumSquares", "(I)I", &[JValue::I32(5)], &mut rt)
+            .expect("sumSquares")
+            .expect("sumSquares value");
+        let comp = loader
+            .invoke_static("proof/Chain", "computeHelper", "(I)I", &[JValue::I32(21)], &mut rt)
+            .expect("computeHelper")
+            .expect("computeHelper value");
+        let greet_handle = loader
+            .invoke_static("proof/Chain", "greeting", "()Ljava/lang/String;", &[], &mut rt)
+            .expect("greeting")
+            .expect("greeting value");
+        let greet = match greet_handle.as_ref() {
+            Some(handle) => rt.heap.java_string(handle).expect("greeting string").to_owned(),
+            None => panic!("greeting returned null"),
+        };
+        let array_handle = rt.heap.alloc_int_array(4);
+        let len = loader
+            .invoke_static(
+                "proof/Chain",
+                "arrayLen",
+                "([I)I",
+                &[JValue::Ref(array_handle)],
+                &mut rt,
+            )
+            .expect("arrayLen")
+            .expect("arrayLen value");
+        let stats = loader.native_exec_stats();
+        (sum, comp, greet, len, stats)
+    };
+
+    let (sum, comp, greet, len, (compiled, hits, misses)) = run_scenario(true);
+    println!(
+        "r10_native_chain: compiled={compiled} native_hits={hits} fallback_misses={misses} sum={sum:?} comp={comp:?} len={len:?}"
+    );
+    assert_eq!(sum, JValue::I32(30), "sumSquares(5) = 0+1+4+9+16");
+    assert_eq!(comp, JValue::I32(43), "new Helper(21).compute() = 21*2+1");
+    assert_eq!(greet, "mc-hyper-r10", "string constant round-trips");
+    assert_eq!(len, JValue::I32(4), "arraylength of fresh int[4]");
+    assert!(hits >= 3, "entire chain executed natively, hits={hits}");
+    assert_eq!(misses, 0, "no fallback in the native call chain");
+
+    // Interpreter parity on the identical scenario.
+    let (isum, icomp, igreet, ilen, _) = run_scenario(false);
+    assert_eq!((isum, icomp, igreet.as_str(), ilen), (sum, comp, greet.as_str(), len));
 }
 
 // ---------------------------------------------- real ATM10 jar proof

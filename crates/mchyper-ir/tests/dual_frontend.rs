@@ -71,6 +71,13 @@ fn op_kinds(func: &IrFunc) -> Vec<&'static str> {
             IrOp::PutField { .. } => "PutField",
             IrOp::GetStatic { .. } => "GetStatic",
             IrOp::PutStatic { .. } => "PutStatic",
+            IrOp::ConstString { .. } => "ConstString",
+            IrOp::NewObj { .. } => "NewObj",
+            IrOp::ArrayLen(_) => "ArrayLen",
+            IrOp::ArrayGet { .. } => "ArrayGet",
+            IrOp::ArraySet { .. } => "ArraySet",
+            IrOp::NewArray { .. } => "NewArray",
+            IrOp::InvokeMethod { .. } => "InvokeMethod",
         })
         .collect()
 }
@@ -671,7 +678,8 @@ fn broad_opcodes_lift_verify_and_keep_list_recognizers() {
     assert!(indy_kinds.contains(&"CallHost"), "invokedynamic lowers via CallHost with no receiver pop: {indy_kinds:?}");
 
     let arr_kinds = op_kinds(&lift_class_method(&parsed, "arr").unwrap());
-    assert!(arr_kinds.contains(&"CallHost"), "arraylength/iaload lower via CallHost: {arr_kinds:?}");
+    assert!(arr_kinds.contains(&"ArrayLen"), "arraylength lowers to first-class ArrayLen: {arr_kinds:?}");
+    assert!(arr_kinds.contains(&"ArrayGet"), "iaload lowers to first-class ArrayGet: {arr_kinds:?}");
     assert!(arr_kinds.contains(&"Add"), "ladd lowers to Add: {arr_kinds:?}");
     assert!(arr_kinds.contains(&"ConstI64"), "lconst_1 lowers to ConstI64(1): {arr_kinds:?}");
 }

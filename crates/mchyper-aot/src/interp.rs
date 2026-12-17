@@ -9,7 +9,7 @@ use mchyper_ir::{IrFunc, IrOp, IrType, IrValue};
 
 use crate::cranelift_jit::{
     FieldRuntimeCtx, HOOK_LIST_CONTAINS, HOOK_LIST_INDEX_OF, HOOK_LIST_LEN, HOOK_LIST_NEW,
-    HOOK_LIST_PUSH, HostHookFn,
+    HOOK_LIST_PUSH, HostHookFn, ir_type_tag,
 };
 
 /// A runtime value produced while interpreting an [`IrFunc`].
@@ -777,6 +777,67 @@ fn eval_ir_with_values_impl(
                     let runtime = field_ctx(ctx)?;
                     let bits = val_to_bits(lookup(&env, val)?);
                     (runtime.put_static)(runtime.user, 0, i32::from(field_cp), bits);
+                }
+                IrOp::ConstString { cp_idx } => {
+                    let runtime = field_ctx(ctx)?;
+                    let bits = (runtime.const_string)(runtime.user, i32::from(cp_idx));
+                    define(&mut env, inst.result, inst.ty, bits_to_val(bits, inst.ty))?;
+                }
+                IrOp::NewObj { class_cp } => {
+                    let runtime = field_ctx(ctx)?;
+                    let bits = (runtime.new_obj)(runtime.user, i32::from(class_cp));
+                    define(&mut env, inst.result, inst.ty, bits_to_val(bits, inst.ty))?;
+                }
+                IrOp::ArrayLen(arr) => {
+                    let runtime = field_ctx(ctx)?;
+                    let handle = as_i32(&env, arr)?;
+                    let len = (runtime.array_len)(runtime.user, handle);
+                    define(&mut env, inst.result, inst.ty, IrRuntimeVal::I32(len))?;
+                }
+                IrOp::ArrayGet { arr, idx } => {
+                    let runtime = field_ctx(ctx)?;
+                    let arr_h = as_i32(&env, arr)?;
+                    let index = as_i32(&env, idx)?;
+                    let bits = (runtime.array_get)(runtime.user, arr_h, index, ir_type_tag(inst.ty));
+                    define(&mut env, inst.result, inst.ty, bits_to_val(bits, inst.ty))?;
+                }
+                IrOp::ArraySet { arr, idx, val } => {
+                    let runtime = field_ctx(ctx)?;
+                    let arr_h = as_i32(&env, arr)?;
+                    let index = as_i32(&env, idx)?;
+                    let stored = lookup(&env, val)?;
+                    let tag = ir_type_tag(stored.ty());
+                    let bits = val_to_bits(stored);
+                    let _ret = (runtime.array_set)(runtime.user, arr_h, index, bits, tag);
+                }
+                IrOp::NewArray { elem_kind, len } => {
+                    let runtime = field_ctx(ctx)?;
+                    let count = as_i32(&env, len)?;
+                    let bits = (runtime.new_array)(runtime.user, i32::from(elem_kind), count);
+                    define(&mut env, inst.result, inst.ty, bits_to_val(bits, inst.ty))?;
+                }
+                IrOp::InvokeMethod { kind, method_cp, arg0, arg1, arg2 } => {
+                    let runtime = field_ctx(ctx)?;
+                    let mut argc: i32 = 0;
+                    let mut arg_bits = [0i64; 3];
+                    for (slot, arg) in arg_bits.iter_mut().zip([arg0, arg1, arg2]) {
+                        if let Some(v) = arg {
+                            argc += 1;
+                            *slot = val_to_bits(lookup(&env, v)?);
+                        }
+                    }
+                    let bits = (runtime.invoke_method)(
+                        runtime.user,
+                        i32::from(kind),
+                        i32::from(method_cp),
+                        argc,
+                        arg_bits[0],
+                        arg_bits[1],
+                        arg_bits[2],
+                    );
+                    if inst.ty != IrType::Void {
+                        define(&mut env, inst.result, inst.ty, bits_to_val(bits, inst.ty))?;
+                    }
                 }
                 IrOp::ListNew => {
                     let hook = find_hook(hooks, HOOK_LIST_NEW)?;

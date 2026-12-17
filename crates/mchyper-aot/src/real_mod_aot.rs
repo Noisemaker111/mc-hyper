@@ -28,8 +28,9 @@ use mchyper_ir::classfile::{
 };
 use mchyper_ir::{IrFunc, IrOp, IrType};
 use mchyper_jvmrt::classloader::{
-    ClassLoadError, NativeMethodExecutor, live_get_field, live_get_static, live_put_field,
-    live_put_static,
+    ClassLoadError, NativeMethodExecutor, live_array_get, live_array_len, live_array_set,
+    live_const_string, live_get_field, live_get_static, live_invoke_method, live_new_array,
+    live_new_obj, live_put_field, live_put_static,
 };
 use mchyper_jvmrt::heap::{JValue, ObjHandle};
 
@@ -138,9 +139,175 @@ fn parse_abi_descriptor(descriptor: &str, is_static: bool) -> Option<(Vec<IrType
     Some((params, ret))
 }
 
+/// Operands read by one IR op (mirrors `mchyper_ir::lower::operands`).
+fn ir_operands(op: &IrOp) -> Vec<mchyper_ir::IrValue> {
+    match *op {
+        IrOp::ConstBool(_)
+        | IrOp::ConstI32(_)
+        | IrOp::ConstI64(_)
+        | IrOp::ConstF64(_)
+        | IrOp::Param(_)
+        | IrOp::Jump(_)
+        | IrOp::ListNew
+        | IrOp::RetVoid
+        | IrOp::ConstNull
+        | IrOp::ConstString { .. }
+        | IrOp::NewObj { .. }
+        | IrOp::GetStatic { .. } => Vec::new(),
+        IrOp::Add(a, b)
+        | IrOp::Sub(a, b)
+        | IrOp::Mul(a, b)
+        | IrOp::Div(a, b)
+        | IrOp::Rem(a, b)
+        | IrOp::Eq(a, b)
+        | IrOp::Ne(a, b)
+        | IrOp::Lt(a, b)
+        | IrOp::Le(a, b)
+        | IrOp::Gt(a, b)
+        | IrOp::Ge(a, b)
+        | IrOp::BitAnd(a, b)
+        | IrOp::BitOr(a, b)
+        | IrOp::BitXor(a, b)
+        | IrOp::Shl(a, b)
+        | IrOp::Shr(a, b)
+        | IrOp::Ushr(a, b)
+        | IrOp::FAdd(a, b)
+        | IrOp::FSub(a, b)
+        | IrOp::FMul(a, b)
+        | IrOp::FDiv(a, b)
+        | IrOp::CmpThreeWay(a, b, _) => vec![a, b],
+        IrOp::ArrayLen(a)
+        | IrOp::ListLen(a)
+        | IrOp::Ret(a)
+        | IrOp::Neg(a)
+        | IrOp::FNeg(a)
+        | IrOp::CastI32ToI64(a)
+        | IrOp::CastI64ToI32(a)
+        | IrOp::CastI32ToF64(a)
+        | IrOp::CastI64ToF64(a)
+        | IrOp::CastF64ToI32(a)
+        | IrOp::CastF64ToI64(a)
+        | IrOp::TruncByte(a)
+        | IrOp::TruncChar(a)
+        | IrOp::TruncShort(a) => vec![a],
+        IrOp::GetField { obj, .. } | IrOp::PutStatic { val: obj, .. } => vec![obj],
+        IrOp::PutField { obj, val, .. } => vec![obj, val],
+        IrOp::ArrayGet { arr, idx } => vec![arr, idx],
+        IrOp::ArraySet { arr, idx, val } => vec![arr, idx, val],
+        IrOp::NewArray { len, .. } => vec![len],
+        IrOp::BranchIf { cond, .. } => vec![cond],
+        IrOp::ListPush { list, elem }
+        | IrOp::ListContains { list, elem }
+        | IrOp::ListIndexOf { list, elem } => vec![list, elem],
+        IrOp::CallHost { arg0, arg1, .. } => {
+            [arg0, arg1].into_iter().flatten().collect()
+        }
+        IrOp::InvokeMethod { arg0, arg1, arg2, .. } => {
+            [arg0, arg1, arg2].into_iter().flatten().collect()
+        }
+    }
+}
+
+/// Fail-closed loop-carried-local guard.
+///
+/// The bytecode lifter is single-pass: a local updated inside a loop
+/// (`iinc`, `istore` at a back-edge) gets a *fresh* SSA value, while
+/// the loop header keeps reading the pre-loop SSA value. Executing
+/// such IR natively would spin on the initial value forever (the
+/// interpreter instead hits its step budget and fails closed, which
+/// is why the parity pipeline only ever *skipped* these). Detect the
+/// shape structurally — a back-edge region defines a value `w` from
+/// an outside value `v` used in the region, where `w` flows back to
+/// the header or out of the loop, or `v` itself is read by the
+/// header — and reject the method so live execution falls back to
+/// the bytecode interpreter, which handles loops exactly.
+fn has_loop_carried_hazard(func: &IrFunc) -> bool {
+    let layout: HashMap<u32, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(idx, block)| (block.id, idx))
+        .collect();
+    // Defining block index per value (first definition in layout).
+    let mut def_block: HashMap<mchyper_ir::IrValue, usize> = HashMap::new();
+    for (idx, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            if let Some(result) = inst.result {
+                def_block.entry(result).or_insert(idx);
+            }
+        }
+    }
+    for (src_idx, block) in func.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            let owned_targets: Vec<u32> = match &inst.op {
+                IrOp::Jump(target) => vec![*target],
+                IrOp::BranchIf { then_block, else_block, .. } => {
+                    vec![*then_block, *else_block]
+                }
+                _ => Vec::new(),
+            };
+            for target in owned_targets {
+                let Some(&header_idx) = layout.get(&target) else {
+                    continue;
+                };
+                if header_idx > src_idx {
+                    continue;
+                }
+                let in_region = |idx: usize| (header_idx..=src_idx).contains(&idx);
+                let mut used_in_region: std::collections::HashSet<mchyper_ir::IrValue> =
+                    Default::default();
+                let mut used_in_header: std::collections::HashSet<mchyper_ir::IrValue> =
+                    Default::default();
+                let mut used_outside: std::collections::HashSet<mchyper_ir::IrValue> =
+                    Default::default();
+                for (idx, b) in func.blocks.iter().enumerate() {
+                    for other in &b.insts {
+                        for operand in ir_operands(&other.op) {
+                            if idx == header_idx {
+                                used_in_header.insert(operand);
+                            }
+                            if in_region(idx) {
+                                used_in_region.insert(operand);
+                            } else {
+                                used_outside.insert(operand);
+                            }
+                        }
+                    }
+                }
+                for idx in header_idx..=src_idx {
+                    for region_inst in &func.blocks[idx].insts {
+                        let Some(w) = region_inst.result else {
+                            continue;
+                        };
+                        let reads_external = ir_operands(&region_inst.op)
+                            .iter()
+                            .any(|v| {
+                                def_block.get(v).is_some_and(|d| !in_region(*d))
+                                    && used_in_region.contains(v)
+                            });
+                        if reads_external
+                            && (used_in_header.contains(&w)
+                                || used_outside.contains(&w)
+                                || ir_operands(&region_inst.op)
+                                    .iter()
+                                    .any(|v| used_in_header.contains(v)))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Whether a lifted function is pure scalar compute using only native
 /// `IrOp`s (no host hooks, list ops, or void returns).
 fn is_native_supported_ir(func: &IrFunc, params: &[IrType], ret: IrType) -> bool {
+    if has_loop_carried_hazard(func) {
+        return false;
+    }
     if func.ret != ret || func.blocks.is_empty() {
         return false;
     }
@@ -268,6 +435,31 @@ fn is_native_supported_ir(func: &IrFunc, params: &[IrType], ret: IrType) -> bool
                 }
                 IrOp::PutField { .. } | IrOp::PutStatic { .. } => {
                     if inst.ty != IrType::Void || inst.result.is_some() {
+                        return false;
+                    }
+                }
+                IrOp::ConstString { .. } | IrOp::NewObj { .. } | IrOp::NewArray { .. } => {
+                    if inst.ty != IrType::Ref {
+                        return false;
+                    }
+                }
+                IrOp::ArrayLen(_) => {
+                    if inst.ty != IrType::I32 {
+                        return false;
+                    }
+                }
+                IrOp::ArrayGet { .. } => {
+                    if inst.ty == IrType::Void {
+                        return false;
+                    }
+                }
+                IrOp::ArraySet { .. } => {
+                    if inst.ty != IrType::Void || inst.result.is_some() {
+                        return false;
+                    }
+                }
+                IrOp::InvokeMethod { .. } => {
+                    if inst.ty != IrType::Void && inst.result.is_none() {
                         return false;
                     }
                 }
@@ -409,10 +601,23 @@ fn native_result_to_runtime(
 /// Deterministic fake heap for parity checks: both engines run
 /// against a fresh, identically-seeded instance per input case, and
 /// final field/static state is compared bit-for-bit.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct FakeHeap {
     fields: HashMap<(i32, u16), i64>,
     statics: HashMap<u16, i64>,
+    arrays: HashMap<i32, Vec<i64>>,
+    next_handle: i32,
+}
+
+impl Default for FakeHeap {
+    fn default() -> Self {
+        Self {
+            fields: HashMap::new(),
+            statics: HashMap::new(),
+            arrays: HashMap::new(),
+            next_handle: 10_000,
+        }
+    }
 }
 
 fn fake_field_seed(obj: i32, field_cp: i32) -> i64 {
@@ -458,6 +663,81 @@ extern "C" fn fake_put_static(user: *mut (), _obj: i32, field_cp: i32, val_bits:
     0
 }
 
+fn fake_alloc(heap: &mut FakeHeap) -> i64 {
+    let handle = i64::from(heap.next_handle);
+    heap.next_handle += 1;
+    handle
+}
+
+extern "C" fn fake_const_string(user: *mut (), _cp_idx: i32) -> i64 {
+    fake_alloc(fake_heap(user))
+}
+
+extern "C" fn fake_new_obj(user: *mut (), _class_cp: i32) -> i64 {
+    fake_alloc(fake_heap(user))
+}
+
+extern "C" fn fake_array_len(user: *mut (), arr: i32) -> i32 {
+    fake_heap(user)
+        .arrays
+        .get(&arr)
+        .map_or(0, |elements| elements.len() as i32)
+}
+
+extern "C" fn fake_array_get(user: *mut (), arr: i32, idx: i32, _ty_tag: i32) -> i64 {
+    let heap = fake_heap(user);
+    match heap.arrays.get(&arr) {
+        Some(elements) => usize::try_from(idx)
+            .ok()
+            .and_then(|i| elements.get(i).copied())
+            .unwrap_or(0),
+        None => 0,
+    }
+}
+
+extern "C" fn fake_array_set(user: *mut (), arr: i32, idx: i32, val_bits: i64, _ty_tag: i32) -> i32 {
+    let heap = fake_heap(user);
+    if let Ok(index) = usize::try_from(idx)
+        && let Some(elements) = heap.arrays.get_mut(&arr)
+        && let Some(slot) = elements.get_mut(index)
+    {
+        *slot = val_bits;
+    }
+    0
+}
+
+extern "C" fn fake_new_array(user: *mut (), elem_kind: i32, len: i32) -> i64 {
+    let heap = fake_heap(user);
+    let handle = fake_alloc(heap);
+    let count = usize::try_from(len).unwrap_or(0);
+    let _ = elem_kind;
+    let default = 0i64;
+    heap.arrays.insert(handle as i32, vec![default; count]);
+    handle
+}
+
+extern "C" fn fake_invoke_method(
+    _user: *mut (),
+    kind: i32,
+    method_cp: i32,
+    argc: i32,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+) -> i64 {
+    // Deterministic pure function of the call bits: both engines run
+    // against the identical fake, so parity is exact by construction
+    // while the native call, argument marshaling, and result decoding
+    // are all genuinely exercised.
+    let mut hash: i64 = 0x2545_f491_4f6c_dd1d;
+    for word in [i64::from(kind), i64::from(method_cp), i64::from(argc), a0, a1, a2] {
+        hash ^= word.wrapping_add(0x9e37_79b9_7f4a_7c15u64 as i64);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        hash ^= hash >> 29;
+    }
+    hash
+}
+
 fn fake_ctx(heap: &mut FakeHeap) -> FieldRuntimeCtx {
     FieldRuntimeCtx {
         user: std::ptr::from_mut(heap).cast::<()>(),
@@ -465,6 +745,13 @@ fn fake_ctx(heap: &mut FakeHeap) -> FieldRuntimeCtx {
         put_field: fake_put_field,
         get_static: fake_get_static,
         put_static: fake_put_static,
+        const_string: fake_const_string,
+        new_obj: fake_new_obj,
+        array_len: fake_array_len,
+        array_get: fake_array_get,
+        array_set: fake_array_set,
+        new_array: fake_new_array,
+        invoke_method: fake_invoke_method,
     }
 }
 
@@ -670,6 +957,13 @@ fn func_needs_field_ctx(func: &IrFunc) -> bool {
                 | IrOp::PutField { .. }
                 | IrOp::GetStatic { .. }
                 | IrOp::PutStatic { .. }
+                | IrOp::ConstString { .. }
+                | IrOp::NewObj { .. }
+                | IrOp::ArrayLen(_)
+                | IrOp::ArrayGet { .. }
+                | IrOp::ArraySet { .. }
+                | IrOp::NewArray { .. }
+                | IrOp::InvokeMethod { .. }
         )
     })
 }
@@ -771,14 +1065,25 @@ impl CraneliftClassloaderExecutor {
         args: &[JValue],
         field_ctx: Option<*mut ()>,
     ) -> Option<Result<Option<JValue>, ClassLoadError>> {
-        let (outcome, ret_ty) = match self.cache.get(key) {
+        // Take the entry out of the cache while native code runs:
+        // native `invoke_method` trampolines re-enter this executor
+        // for callees, and holding a cache reference (or the entry
+        // itself) across the call would alias the map. The entry is
+        // restored afterwards (a re-entrant compile of the same key
+        // wins; the outer copy is then dropped).
+        let entry = self.cache.remove(key);
+        let (outcome, ret_ty) = match entry {
             Some(CachedMethod::Compiled {
                 compiled,
                 needs_field_ctx,
             }) => {
-                if *needs_field_ctx && field_ctx.is_none() {
+                if needs_field_ctx && field_ctx.is_none() {
                     // Field methods must never run against a null
                     // heap: fall back to the bytecode interpreter.
+                    self.cache.insert(key.clone(), CachedMethod::Compiled {
+                        compiled,
+                        needs_field_ctx,
+                    });
                     self.fallback_misses += 1;
                     return None;
                 }
@@ -789,6 +1094,13 @@ impl CraneliftClassloaderExecutor {
                         put_field: live_put_field,
                         get_static: live_get_static,
                         put_static: live_put_static,
+                        const_string: live_const_string,
+                        new_obj: live_new_obj,
+                        array_len: live_array_len,
+                        array_get: live_array_get,
+                        array_set: live_array_set,
+                        new_array: live_new_array,
+                        invoke_method: live_invoke_method,
                     }
                 });
                 let ctx_ptr: *mut () = runtime_ctx
@@ -797,9 +1109,20 @@ impl CraneliftClassloaderExecutor {
                         std::ptr::from_mut(c).cast::<()>()
                     });
                 let result = compiled.call_native_jvalues(ctx_ptr, args);
-                (Some(result), compiled.ret)
+                let ret_ty = compiled.ret;
+                self.cache
+                    .entry(key.clone())
+                    .or_insert(CachedMethod::Compiled {
+                        compiled,
+                        needs_field_ctx,
+                    });
+                (Some(result), ret_ty)
             }
-            _ => (None, IrType::Void),
+            Some(CachedMethod::Unsupported) => {
+                self.cache.insert(key.clone(), CachedMethod::Unsupported);
+                (None, IrType::Void)
+            }
+            None => (None, IrType::Void),
         };
         match outcome {
             Some(Ok(value)) => {

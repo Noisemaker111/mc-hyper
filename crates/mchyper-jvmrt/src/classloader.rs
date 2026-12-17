@@ -608,6 +608,54 @@ fn method_param_count(descriptor: &str) -> Result<usize, ClassLoadError> {
     Ok(count)
 }
 
+/// Parameter type substrings of a method descriptor (e.g. `I`, `J`,
+/// `Ljava/lang/String;`), for bit-decoding trampoline arguments.
+fn descriptor_param_types(descriptor: &str) -> Result<Vec<String>, ClassLoadError> {
+    let bytes = descriptor.as_bytes();
+    if bytes.first() != Some(&b'(') {
+        return Err(invalid(format!("bad method descriptor: {descriptor}")));
+    }
+    let mut out = Vec::new();
+    let mut i = 1usize;
+    while i < bytes.len() && bytes[i] != b')' {
+        let start = i;
+        match bytes[i] {
+            b'[' => {
+                while i < bytes.len() && bytes[i] == b'[' {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'L' {
+                    while i < bytes.len() && bytes[i] != b';' {
+                        i += 1;
+                    }
+                }
+                i += 1;
+            }
+            b'L' => {
+                while i < bytes.len() && bytes[i] != b';' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'Z' | b'B' | b'C' | b'S' | b'I' | b'J' | b'F' | b'D' => i += 1,
+            other => {
+                return Err(invalid(format!(
+                    "bad descriptor byte {} in {descriptor}",
+                    other as char
+                )));
+            }
+        }
+        if i > bytes.len() {
+            return Err(invalid(format!("unterminated descriptor: {descriptor}")));
+        }
+        out.push(descriptor[start..i].to_owned());
+    }
+    if i >= bytes.len() {
+        return Err(invalid(format!("unterminated descriptor: {descriptor}")));
+    }
+    Ok(out)
+}
+
 fn method_return_type(descriptor: &str) -> Result<char, ClassLoadError> {
     let ret = descriptor
         .rsplit(')')
@@ -1003,7 +1051,21 @@ pub struct LiveFieldCtx {
     loader: *mut ModClassLoader,
     runtime: *mut McRuntime,
     defining_class: String,
+    /// Slot holding the native executor during one native call
+    /// (`Some` while native code runs). The `invoke_method`
+    /// trampoline temporarily moves the executor back into the
+    /// loader so re-entrant calls can hit native code again, then
+    /// restores it into this slot before returning to native code.
+    executor_slot: *mut Option<Box<dyn NativeMethodExecutor>>,
+    /// First trampoline error recorded during this native call.
+    error: Option<ClassLoadError>,
 }
+
+/// Alias for [`LiveFieldCtx`]: the full live native-runtime context
+/// (fields, strings, allocation, arrays, and method calls).
+pub type LiveNativeCtx = LiveFieldCtx;
+/// Alias for [`LiveFieldCtx`].
+pub type NativeRuntimeHost = LiveFieldCtx;
 
 impl LiveFieldCtx {
     /// Creates a live context for one native call.
@@ -1012,7 +1074,28 @@ impl LiveFieldCtx {
             loader,
             runtime,
             defining_class: defining_class.to_owned(),
+            executor_slot: std::ptr::null_mut(),
+            error: None,
         }
+    }
+
+    /// Creates a live context whose native executor lives in
+    /// `executor_slot` for re-entrant trampolines.
+    pub fn with_executor_slot(
+        loader: *mut ModClassLoader,
+        runtime: *mut McRuntime,
+        defining_class: &str,
+        executor_slot: *mut Option<Box<dyn NativeMethodExecutor>>,
+    ) -> Self {
+        Self {
+            executor_slot,
+            ..Self::new(loader, runtime, defining_class)
+        }
+    }
+
+    /// The first trampoline error recorded for this native call.
+    pub fn error(&self) -> Option<&ClassLoadError> {
+        self.error.as_ref()
     }
 }
 
@@ -1093,6 +1176,131 @@ pub extern "C" fn live_put_static(user: *mut (), _obj: i32, field_cp: i32, val_b
     .unwrap_or(0)
 }
 
+fn with_live_native_ctx<R>(
+    user: *mut (),
+    f: impl FnOnce(&mut ModClassLoader, &mut McRuntime, &str) -> Result<R, ClassLoadError>,
+) -> Option<R> {
+    if user.is_null() {
+        return None;
+    }
+    // SAFETY: as `with_live_field_ctx`; the error slot lives in the
+    // same live context, so recording is race-free on this thread.
+    let ctx = unsafe { &mut *user.cast::<LiveFieldCtx>() };
+    let defining = ctx.defining_class.clone();
+    let loader = unsafe { &mut *ctx.loader };
+    let runtime = unsafe { &mut *ctx.runtime };
+    match f(loader, runtime, &defining) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            if ctx.error.is_none() {
+                ctx.error = Some(err);
+            }
+            None
+        }
+    }
+}
+
+/// `const_string` trampoline callback for live native execution.
+pub extern "C" fn live_const_string(user: *mut (), cp_idx: i32) -> i64 {
+    with_live_native_ctx(user, |loader, rt, defining| {
+        loader.native_const_string(defining, cp_idx, rt)
+    })
+    .unwrap_or(0)
+}
+
+/// `new_obj` trampoline callback for live native execution.
+pub extern "C" fn live_new_obj(user: *mut (), class_cp: i32) -> i64 {
+    with_live_native_ctx(user, |loader, rt, defining| loader.native_new_obj(defining, class_cp, rt))
+        .unwrap_or(0)
+}
+
+/// `array_len` trampoline callback for live native execution.
+pub extern "C" fn live_array_len(user: *mut (), arr: i32) -> i32 {
+    with_live_native_ctx(user, |loader, rt, _defining| loader.native_array_len(arr, rt))
+        .unwrap_or(0) as i32
+}
+
+/// `array_get` trampoline callback for live native execution.
+pub extern "C" fn live_array_get(user: *mut (), arr: i32, idx: i32, ty_tag: i32) -> i64 {
+    with_live_native_ctx(user, |loader, rt, _defining| {
+        loader.native_array_get(arr, idx, ty_tag, rt)
+    })
+    .unwrap_or(0)
+}
+
+/// `array_set` trampoline callback for live native execution.
+pub extern "C" fn live_array_set(
+    user: *mut (),
+    arr: i32,
+    idx: i32,
+    val_bits: i64,
+    ty_tag: i32,
+) -> i32 {
+    with_live_native_ctx(user, |loader, rt, _defining| {
+        loader.native_array_set(arr, idx, val_bits, ty_tag, rt)
+    })
+    .unwrap_or(0) as i32
+}
+
+/// `new_array` trampoline callback for live native execution.
+pub extern "C" fn live_new_array(user: *mut (), elem_kind: i32, len: i32) -> i64 {
+    with_live_native_ctx(user, |loader, rt, _defining| loader.native_new_array(elem_kind, len, rt))
+        .unwrap_or(0)
+}
+
+/// `invoke_method` trampoline callback for live native execution.
+///
+/// Re-entrancy: the native executor currently lives in the live
+/// context's slot (taken out by `execute_method` before native code
+/// ran). Move it back into the loader first so the dispatched call
+/// can itself execute natively, then restore it into the slot
+/// before returning control to native code — the owning
+/// `execute_method` frame therefore always observes its executor
+/// back in the slot. Errors are recorded on the live context and
+/// `0` is returned, never a panic.
+pub extern "C" fn live_invoke_method(
+    user: *mut (),
+    kind: i32,
+    method_cp: i32,
+    argc: i32,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+) -> i64 {
+    if user.is_null() {
+        return 0;
+    }
+    // SAFETY: `user` points at a live `LiveFieldCtx` for this call.
+    let (loader_ptr, slot) = unsafe {
+        let ctx = &mut *user.cast::<LiveFieldCtx>();
+        (ctx.loader, ctx.executor_slot)
+    };
+    if !loader_ptr.is_null() && !slot.is_null() {
+        // SAFETY: slot points at the owning frame's executor Option;
+        // the loader has no executor while native code runs.
+        let taken = unsafe { (*slot).take() };
+        if let Some(executor) = taken {
+            // SAFETY: loader pointer is valid for this native call.
+            unsafe {
+                (*loader_ptr).native_executor = Some(executor);
+            }
+        }
+    }
+    let result = with_live_native_ctx(user, |loader, rt, defining| {
+        loader.native_invoke_method(defining, kind, method_cp, argc, [a0, a1, a2], rt)
+    });
+    if !loader_ptr.is_null() && !slot.is_null() {
+        // SAFETY: as above; restore the executor into the slot.
+        let restored = unsafe { (*loader_ptr).native_executor.take() };
+        if let Some(executor) = restored {
+            unsafe {
+                (*slot) = Some(executor);
+            }
+        }
+    }
+    result.unwrap_or(0)
+}
+
 /// The class loader: loaded classes, their static store, native
 /// shims, and initialization state.
 #[derive(Default)]
@@ -1115,6 +1323,7 @@ pub struct ModClassLoader {
     platform_loaded: BTreeSet<String>,
     lazy_loaded_count: usize,
     native_executor: Option<Box<dyn NativeMethodExecutor>>,
+    native_invoke_depth: u32,
 }
 
 impl ModClassLoader {
@@ -1928,6 +2137,262 @@ impl ModClassLoader {
             return;
         }
         self.set_static(&owner, &name, value);
+    }
+
+    /// Resolves a constant-pool index against the defining class.
+    fn native_cp_entry(&self, defining_class: &str, cp_idx: i32) -> Option<CpEntry> {
+        let idx = usize::try_from(cp_idx).ok()?;
+        self.classes.get(defining_class)?.const_pool.get(idx).cloned()
+    }
+
+    /// `ldc` string constant for a native trampoline: allocates the
+    /// string on the live heap (mirroring the interpreter's `ldc`).
+    pub fn native_const_string(
+        &mut self,
+        defining_class: &str,
+        cp_idx: i32,
+        rt: &mut McRuntime,
+    ) -> Result<i64, ClassLoadError> {
+        match self.native_cp_entry(defining_class, cp_idx) {
+            Some(CpEntry::String { string_index }) => {
+                let class = self
+                    .classes
+                    .get(defining_class)
+                    .ok_or_else(|| ClassLoadError::ClassNotFound(defining_class.to_owned()))?;
+                let text = cp_utf8(&class.const_pool, string_index)?;
+                Ok(i64::from(rt.heap.alloc_string(text).0))
+            }
+            other => Err(invalid(format!(
+                "const_string index {cp_idx} is not a String constant: {other:?}"
+            ))),
+        }
+    }
+
+    /// `new` allocation for a native trampoline: allocates a loaded
+    /// class instance (or a shim-init placeholder), mirroring the
+    /// interpreter's `new` opcode.
+    pub fn native_new_obj(
+        &mut self,
+        defining_class: &str,
+        class_cp: i32,
+        rt: &mut McRuntime,
+    ) -> Result<i64, ClassLoadError> {
+        let class_idx = u16::try_from(class_cp)
+            .map_err(|_| invalid(format!("new_obj bad class index {class_cp}")))?;
+        let class_name = {
+            let class = self
+                .classes
+                .get(defining_class)
+                .ok_or_else(|| ClassLoadError::ClassNotFound(defining_class.to_owned()))?;
+            cp_class_name(&class.const_pool, class_idx)?
+        };
+        if !self.classes.contains_key(&class_name) && !self.has_shim_init(&class_name) {
+            let _ = self.ensure_class_loaded(&class_name);
+        }
+        if self.classes.contains_key(&class_name) {
+            self.ensure_for_access(&class_name, Some(defining_class), rt)?;
+            let handle = self.allocate_loaded(&class_name, rt)?;
+            Ok(i64::from(handle.0))
+        } else if self.has_shim_init(&class_name) {
+            let class_id = self.ensure_class_id(&class_name);
+            let handle = rt.heap.alloc_instance(class_id, 8);
+            Ok(i64::from(handle.0))
+        } else {
+            Err(ClassLoadError::ClassNotFound(class_name))
+        }
+    }
+
+    fn native_handle(arr: i32) -> Result<ObjHandle, ClassLoadError> {
+        if arr == 0 {
+            return Err(invalid("null array reference"));
+        }
+        Ok(ObjHandle(arr))
+    }
+
+    /// `arraylength` for a native trampoline.
+    pub fn native_array_len(
+        &self,
+        arr: i32,
+        rt: &McRuntime,
+    ) -> Result<i64, ClassLoadError> {
+        let handle = Self::native_handle(arr)?;
+        let len = self.array_len(rt, handle)?;
+        Ok(len as i64)
+    }
+
+    /// Element load for a native trampoline; result bits follow
+    /// `ty_tag` (0 Void, 1 Bool, 2 I32, 3 I64, 4 F64, 5 Ref).
+    pub fn native_array_get(
+        &self,
+        arr: i32,
+        idx: i32,
+        ty_tag: i32,
+        rt: &McRuntime,
+    ) -> Result<i64, ClassLoadError> {
+        let handle = Self::native_handle(arr)?;
+        let index = usize::try_from(idx)
+            .map_err(|_| invalid(format!("array index {idx} out of bounds")))?;
+        let value = self.array_get(rt, handle, index)?;
+        Ok(match ty_tag {
+            3 => match value {
+                JValue::I64(v) => v,
+                JValue::I32(v) => i64::from(v),
+                JValue::F64(v) => v.to_bits() as i64,
+                JValue::Ref(h) => i64::from(h.0),
+                JValue::Null => 0,
+            },
+            4 => match value {
+                JValue::F64(v) => v.to_bits() as i64,
+                JValue::I64(v) => v,
+                JValue::I32(v) => i64::from(v),
+                JValue::Ref(h) => i64::from(h.0),
+                JValue::Null => 0,
+            },
+            5 => match value {
+                JValue::Ref(h) => i64::from(h.0),
+                JValue::Null => 0,
+                JValue::I32(v) => i64::from(v),
+                JValue::I64(v) => v,
+                JValue::F64(v) => v.to_bits() as i64,
+            },
+            _ => match value {
+                JValue::I32(v) => i64::from(v),
+                JValue::I64(v) => v,
+                JValue::F64(v) => v.to_bits() as i64,
+                JValue::Ref(h) => i64::from(h.0),
+                JValue::Null => 0,
+            },
+        })
+    }
+
+    /// Element store for a native trampoline.
+    pub fn native_array_set(
+        &mut self,
+        arr: i32,
+        idx: i32,
+        val_bits: i64,
+        ty_tag: i32,
+        rt: &mut McRuntime,
+    ) -> Result<i64, ClassLoadError> {
+        let handle = Self::native_handle(arr)?;
+        let index = usize::try_from(idx)
+            .map_err(|_| invalid(format!("array index {idx} out of bounds")))?;
+        let value = match ty_tag {
+            3 => JValue::I64(val_bits),
+            4 => JValue::F64(f64::from_bits(val_bits as u64)),
+            5 => {
+                if val_bits == 0 {
+                    JValue::Null
+                } else {
+                    JValue::Ref(ObjHandle(val_bits as i32))
+                }
+            }
+            _ => JValue::I32(val_bits as i32),
+        };
+        self.array_set(rt, handle, index, value)?;
+        Ok(0)
+    }
+
+    /// Array allocation for a native trampoline. `elem_kind = 0`
+    /// denotes a reference array; otherwise the JVM `atype` byte.
+    pub fn native_new_array(
+        &mut self,
+        elem_kind: i32,
+        len: i32,
+        rt: &mut McRuntime,
+    ) -> Result<i64, ClassLoadError> {
+        let count = usize::try_from(len)
+            .map_err(|_| invalid(format!("newarray negative count {len}")))?;
+        let default = match elem_kind {
+            0 => JValue::Null,
+            4 | 5 | 8 | 9 | 10 => JValue::I32(0),
+            6 | 7 => JValue::F64(0.0),
+            11 => JValue::I64(0),
+            other => return Err(invalid(format!("newarray bad atype {other}"))),
+        };
+        let handle = self.alloc_array(rt, count, default);
+        Ok(i64::from(handle.0))
+    }
+
+    /// Method call for a native trampoline: resolves `method_cp`
+    /// against the defining class and dispatches through this
+    /// loader, so the callee re-enters `execute_method` (and its
+    /// native executor, restored by the trampoline wrapper) cleanly.
+    pub fn native_invoke_method(
+        &mut self,
+        defining_class: &str,
+        kind: i32,
+        method_cp: i32,
+        argc: i32,
+        args_bits: [i64; 3],
+        rt: &mut McRuntime,
+    ) -> Result<i64, ClassLoadError> {
+        const MAX_NATIVE_INVOKE_DEPTH: u32 = 256;
+        if self.native_invoke_depth >= MAX_NATIVE_INVOKE_DEPTH {
+            return Err(ClassLoadError::StepLimitExceeded);
+        }
+        let method_idx = u16::try_from(method_cp)
+            .map_err(|_| invalid(format!("invoke_method bad method index {method_cp}")))?;
+        let (owner, name, descriptor) = {
+            let class = self
+                .classes
+                .get(defining_class)
+                .ok_or_else(|| ClassLoadError::ClassNotFound(defining_class.to_owned()))?;
+            cp_member_ref(&class.const_pool, method_idx)?
+        };
+        // Split descriptor parameters and decode argument bits.
+        let param_types = descriptor_param_types(&descriptor)?;
+        let argc = usize::try_from(argc)
+            .map_err(|_| invalid("invoke_method negative argc"))?
+            .min(3);
+        let invoke_kind = match kind {
+            0 => InvokeKind::Static,
+            1 => InvokeKind::Virtual,
+            3 => InvokeKind::Interface,
+            _ => InvokeKind::Special,
+        };
+        let is_static = matches!(invoke_kind, InvokeKind::Static);
+        let expected = param_types.len() + usize::from(!is_static);
+        if argc != expected {
+            return Err(invalid(format!(
+                "invoke_method argc {argc} != expected {expected} for {owner}.{name}{descriptor}"
+            )));
+        }
+        let mut cursor = 0usize;
+        let receiver = if is_static {
+            None
+        } else {
+            let recv_bits = args_bits[cursor];
+            cursor += 1;
+            if recv_bits == 0 {
+                return Err(invalid(format!(
+                    "invoke_method null receiver for {owner}.{name}{descriptor}"
+                )));
+            }
+            Some(JValue::Ref(ObjHandle(recv_bits as i32)))
+        };
+        let mut call_args: Vec<JValue> = Vec::with_capacity(param_types.len());
+        for param in &param_types {
+            call_args.push(decode_bits_jvalue(param, args_bits[cursor]));
+            cursor += 1;
+        }
+        self.native_invoke_depth += 1;
+        let result = self.dispatch_invoke(
+            invoke_kind,
+            &owner,
+            &name,
+            &descriptor,
+            receiver,
+            call_args,
+            Some(defining_class),
+            rt,
+        );
+        self.native_invoke_depth -= 1;
+        let value = result?;
+        Ok(match value {
+            None => 0,
+            Some(v) => encode_jvalue_bits(v),
+        })
     }
 
     /// Writes a static field, resolving inherited fields to their
@@ -3064,26 +3529,44 @@ impl ModClassLoader {
             .classes
             .get(defining_class)
             .and_then(|class| class.raw_bytes.clone());
-        if let (Some(raw_bytes), Some(mut executor)) =
-            (raw_bytes, self.native_executor.take())
-        {
+        let mut executor_opt = self.native_executor.take();
+        if let (Some(raw_bytes), Some(_)) = (&raw_bytes, &executor_opt) {
+            let raw_bytes: Arc<[u8]> = raw_bytes.clone();
             let loader_ptr: *mut ModClassLoader = self;
             let runtime_ptr: *mut McRuntime = rt;
-            let mut field_ctx =
-                LiveFieldCtx::new(loader_ptr, runtime_ptr, defining_class);
-            let result = executor.try_execute_method(
+            let mut field_ctx = LiveFieldCtx::with_executor_slot(
+                loader_ptr,
+                runtime_ptr,
                 defining_class,
-                &raw_bytes,
-                &method.name,
-                &method.descriptor,
-                args_in,
-                Some(std::ptr::from_mut(&mut field_ctx).cast::<()>()),
+                std::ptr::from_mut(&mut executor_opt),
             );
+            let result = executor_opt
+                .as_deref_mut()
+                .expect("checked above")
+                .try_execute_method(
+                    defining_class,
+                    &raw_bytes,
+                    &method.name,
+                    &method.descriptor,
+                    args_in,
+                    Some(std::ptr::from_mut(&mut field_ctx).cast::<()>()),
+                );
+            let recorded_error = field_ctx.error().cloned();
             drop(field_ctx);
-            self.native_executor = Some(executor);
+            if executor_opt.is_some() {
+                self.native_executor = executor_opt;
+            }
+            // A trampoline failure (NPE / bounds / unshimmed call) is
+            // recorded on the live context: fail closed with that
+            // error instead of trusting the native result bits.
+            if let Some(err) = recorded_error {
+                return Err(err);
+            }
             if let Some(result) = result {
                 return result;
             }
+        } else if executor_opt.is_some() {
+            self.native_executor = executor_opt;
         }
         let (cp, bootstrap_methods): (Vec<CpEntry>, Vec<BootstrapMethod>) = self
             .classes

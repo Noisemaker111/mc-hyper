@@ -212,6 +212,58 @@ pub enum IrOp {
         /// Constant-pool index of the field reference.
         field_cp: u16,
     },
+    /// A string constant (`ldc`/`ldc_w` on a `String` pool entry);
+    /// typed `Ref`.
+    ConstString {
+        /// Constant-pool index of the `String` entry.
+        cp_idx: u16,
+    },
+    /// Allocate an instance without running `<init>` (`new`); typed `Ref`.
+    NewObj {
+        /// Constant-pool index of the `Class` entry.
+        class_cp: u16,
+    },
+    /// `arraylength`; typed `I32`.
+    ArrayLen(IrValue),
+    /// Element load (`iaload`..`saload`); result type follows `inst.ty`.
+    ArrayGet {
+        /// The array value.
+        arr: IrValue,
+        /// The index value.
+        idx: IrValue,
+    },
+    /// Element store (`iastore`..`sastore`); typed `Void`.
+    ArraySet {
+        /// The array value.
+        arr: IrValue,
+        /// The index value.
+        idx: IrValue,
+        /// The value to store.
+        val: IrValue,
+    },
+    /// Array allocation (`newarray`/`anewarray`); typed `Ref`.
+    /// `elem_kind = 0` denotes a reference array (`anewarray`).
+    NewArray {
+        /// JVM `atype` byte, or `0` for a reference array.
+        elem_kind: u8,
+        /// The length value.
+        len: IrValue,
+    },
+    /// A method call with at most three stack operands (receiver
+    /// included) so `IrOp` stays `Copy`: `kind` is `0=static`,
+    /// `1=virtual`, `2=special`, `3=interface`.
+    InvokeMethod {
+        /// Invocation kind: 0 static, 1 virtual, 2 special, 3 interface.
+        kind: u8,
+        /// Constant-pool index of the method reference.
+        method_cp: u16,
+        /// First operand (receiver for instance calls), if any.
+        arg0: Option<IrValue>,
+        /// Second operand, if any.
+        arg1: Option<IrValue>,
+        /// Third operand, if any.
+        arg2: Option<IrValue>,
+    },
 }
 
 /// One IR instruction: an optional SSA result, its type, and its operation.

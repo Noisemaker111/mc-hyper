@@ -162,6 +162,50 @@ pub const RT_PUT_FIELD: &str = "mchyper_rt_put_field";
 pub const RT_GET_STATIC: &str = "mchyper_rt_get_static";
 /// Symbol name of the `putstatic` runtime trampoline import.
 pub const RT_PUT_STATIC: &str = "mchyper_rt_put_static";
+/// Symbol name of the `const_string` runtime trampoline import.
+pub const RT_CONST_STRING: &str = "mchyper_rt_const_string";
+/// Symbol name of the `new_obj` runtime trampoline import.
+pub const RT_NEW_OBJ: &str = "mchyper_rt_new_obj";
+/// Symbol name of the `array_len` runtime trampoline import.
+pub const RT_ARRAY_LEN: &str = "mchyper_rt_array_len";
+/// Symbol name of the `array_get` runtime trampoline import.
+pub const RT_ARRAY_GET: &str = "mchyper_rt_array_get";
+/// Symbol name of the `array_set` runtime trampoline import.
+pub const RT_ARRAY_SET: &str = "mchyper_rt_array_set";
+/// Symbol name of the `new_array` runtime trampoline import.
+pub const RT_NEW_ARRAY: &str = "mchyper_rt_new_array";
+/// Symbol name of the `invoke_method` runtime trampoline import.
+pub const RT_INVOKE_METHOD: &str = "mchyper_rt_invoke_method";
+
+/// `const_string` callback: `(user, cp_idx) -> handle_bits`.
+pub type ConstStringHookFn = extern "C" fn(user: *mut (), cp_idx: i32) -> i64;
+/// `new_obj` callback: `(user, class_cp) -> handle_bits`.
+pub type NewObjHookFn = extern "C" fn(user: *mut (), class_cp: i32) -> i64;
+/// `array_len` callback: `(user, arr_handle) -> len`.
+pub type ArrayLenHookFn = extern "C" fn(user: *mut (), arr: i32) -> i32;
+/// `array_get` callback: `(user, arr, idx, ty_tag) -> value_bits`.
+pub type ArrayGetHookFn = extern "C" fn(user: *mut (), arr: i32, idx: i32, ty_tag: i32) -> i64;
+/// `array_set` callback: `(user, arr, idx, val_bits, ty_tag) -> 0`.
+pub type ArraySetHookFn =
+    extern "C" fn(user: *mut (), arr: i32, idx: i32, val_bits: i64, ty_tag: i32) -> i32;
+/// `new_array` callback: `(user, elem_kind, len) -> handle_bits`.
+pub type NewArrayHookFn = extern "C" fn(user: *mut (), elem_kind: i32, len: i32) -> i64;
+/// `invoke_method` callback:
+/// `(user, kind, method_cp, argc, a0, a1, a2) -> result_bits`.
+pub type InvokeMethodHookFn =
+    extern "C" fn(user: *mut (), kind: i32, method_cp: i32, argc: i32, a0: i64, a1: i64, a2: i64) -> i64;
+
+/// Numeric `ty_tag` for an IR type, shared by array trampolines.
+pub const fn ir_type_tag(ty: IrType) -> i32 {
+    match ty {
+        IrType::Void => 0,
+        IrType::Bool => 1,
+        IrType::I32 => 2,
+        IrType::I64 => 3,
+        IrType::F64 => 4,
+        IrType::Ref => 5,
+    }
+}
 
 /// Uniform C-ABI of one heap-field trampoline callback:
 /// `(user_ctx, obj_handle, field_cp, val_bits) -> result_bits`, where
@@ -185,7 +229,25 @@ pub struct FieldRuntimeCtx {
     pub get_static: FieldHookFn,
     /// `putstatic` callback.
     pub put_static: FieldHookFn,
+    /// `const_string` callback.
+    pub const_string: ConstStringHookFn,
+    /// `new_obj` callback.
+    pub new_obj: NewObjHookFn,
+    /// `array_len` callback.
+    pub array_len: ArrayLenHookFn,
+    /// `array_get` callback.
+    pub array_get: ArrayGetHookFn,
+    /// `array_set` callback.
+    pub array_set: ArraySetHookFn,
+    /// `new_array` callback.
+    pub new_array: NewArrayHookFn,
+    /// `invoke_method` callback.
+    pub invoke_method: InvokeMethodHookFn,
 }
+
+/// Alias reflecting the full native runtime context (fields + strings,
+/// allocation, arrays, and method-call trampolines).
+pub type NativeRuntimeCtx = FieldRuntimeCtx;
 
 /// `getfield` trampoline linked into JIT-compiled native code.
 pub extern "C" fn rt_get_field(ctx: *mut (), obj: i32, field_cp: i32, val_bits: i64) -> i64 {
@@ -207,14 +269,119 @@ pub extern "C" fn rt_put_static(ctx: *mut (), obj: i32, field_cp: i32, val_bits:
     dispatch_field(ctx, obj, field_cp, val_bits, |c| c.put_static)
 }
 
+/// `const_string` trampoline linked into JIT-compiled native code.
+pub extern "C" fn rt_const_string(ctx: *mut (), cp_idx: i32) -> i64 {
+    dispatch_ctx(ctx, |c| (c.const_string)(c.user, cp_idx))
+}
+
+/// `new_obj` trampoline linked into JIT-compiled native code.
+pub extern "C" fn rt_new_obj(ctx: *mut (), class_cp: i32) -> i64 {
+    dispatch_ctx(ctx, |c| (c.new_obj)(c.user, class_cp))
+}
+
+/// `array_len` trampoline linked into JIT-compiled native code.
+pub extern "C" fn rt_array_len(ctx: *mut (), arr: i32) -> i32 {
+    dispatch_ctx(ctx, |c| (c.array_len)(c.user, arr))
+}
+
+/// `array_get` trampoline linked into JIT-compiled native code.
+pub extern "C" fn rt_array_get(ctx: *mut (), arr: i32, idx: i32, ty_tag: i32) -> i64 {
+    dispatch_ctx(ctx, |c| (c.array_get)(c.user, arr, idx, ty_tag))
+}
+
+/// `array_set` trampoline linked into JIT-compiled native code.
+pub extern "C" fn rt_array_set(ctx: *mut (), arr: i32, idx: i32, val_bits: i64, ty_tag: i32) -> i32 {
+    dispatch_ctx(ctx, |c| (c.array_set)(c.user, arr, idx, val_bits, ty_tag))
+}
+
+/// `new_array` trampoline linked into JIT-compiled native code.
+pub extern "C" fn rt_new_array(ctx: *mut (), elem_kind: i32, len: i32) -> i64 {
+    dispatch_ctx(ctx, |c| (c.new_array)(c.user, elem_kind, len))
+}
+
+/// `invoke_method` trampoline linked into JIT-compiled native code.
+pub extern "C" fn rt_invoke_method(
+    ctx: *mut (),
+    kind: i32,
+    method_cp: i32,
+    argc: i32,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+) -> i64 {
+    dispatch_ctx(ctx, |c| (c.invoke_method)(c.user, kind, method_cp, argc, a0, a1, a2))
+}
+
+fn dispatch_ctx<R: Copy + Default>(ctx: *mut (), f: impl FnOnce(&FieldRuntimeCtx) -> R) -> R {
+    if ctx.is_null() {
+        return R::default();
+    }
+    // SAFETY: by contract `ctx` points at a live `FieldRuntimeCtx`
+    // for the duration of the native call.
+    let runtime = unsafe { &*ctx.cast::<FieldRuntimeCtx>() };
+    f(runtime)
+}
+
 fn field_trampoline_ptr(name: &str) -> *const u8 {
-    let func: FieldHookFn = match name {
-        RT_GET_FIELD => rt_get_field,
-        RT_PUT_FIELD => rt_put_field,
-        RT_GET_STATIC => rt_get_static,
-        _ => rt_put_static,
-    };
-    func as usize as *const u8
+    match name {
+        RT_CONST_STRING => {
+            let f: ConstStringHookFn = rt_const_string;
+            f as usize as *const u8
+        }
+        RT_NEW_OBJ => {
+            let f: NewObjHookFn = rt_new_obj;
+            f as usize as *const u8
+        }
+        RT_ARRAY_LEN => {
+            let f: ArrayLenHookFn = rt_array_len;
+            f as usize as *const u8
+        }
+        RT_ARRAY_GET => {
+            let f: ArrayGetHookFn = rt_array_get;
+            f as usize as *const u8
+        }
+        RT_ARRAY_SET => {
+            let f: ArraySetHookFn = rt_array_set;
+            f as usize as *const u8
+        }
+        RT_NEW_ARRAY => {
+            let f: NewArrayHookFn = rt_new_array;
+            f as usize as *const u8
+        }
+        RT_INVOKE_METHOD => {
+            let f: InvokeMethodHookFn = rt_invoke_method;
+            f as usize as *const u8
+        }
+        _ => {
+            let func: FieldHookFn = match name {
+                RT_GET_FIELD => rt_get_field,
+                RT_PUT_FIELD => rt_put_field,
+                RT_GET_STATIC => rt_get_static,
+                _ => rt_put_static,
+            };
+            func as usize as *const u8
+        }
+    }
+}
+
+/// Cranelift signature parts (params after `ctx`, return) for one
+/// runtime trampoline symbol.
+pub(crate) fn rt_signature(
+    name: &str,
+) -> (Vec<cranelift_codegen::ir::Type>, Option<cranelift_codegen::ir::Type>) {
+    use cranelift_codegen::ir::types as ct;
+    match name {
+        RT_CONST_STRING | RT_NEW_OBJ => (vec![ct::I32], Some(ct::I64)),
+        RT_ARRAY_LEN => (vec![ct::I32], Some(ct::I32)),
+        RT_ARRAY_GET => (vec![ct::I32, ct::I32, ct::I32], Some(ct::I64)),
+        RT_ARRAY_SET => (vec![ct::I32, ct::I32, ct::I64, ct::I32], Some(ct::I32)),
+        RT_NEW_ARRAY => (vec![ct::I32, ct::I32], Some(ct::I64)),
+        RT_INVOKE_METHOD => (
+            vec![ct::I32, ct::I32, ct::I32, ct::I64, ct::I64, ct::I64],
+            Some(ct::I64),
+        ),
+        _ => (vec![ct::I32, ct::I32, ct::I64], Some(ct::I64)),
+    }
 }
 
 fn dispatch_field(
@@ -698,6 +865,13 @@ fn field_hook_for_op(op: &IrOp) -> Option<&'static str> {
         IrOp::PutField { .. } => Some(RT_PUT_FIELD),
         IrOp::GetStatic { .. } => Some(RT_GET_STATIC),
         IrOp::PutStatic { .. } => Some(RT_PUT_STATIC),
+        IrOp::ConstString { .. } => Some(RT_CONST_STRING),
+        IrOp::NewObj { .. } => Some(RT_NEW_OBJ),
+        IrOp::ArrayLen(_) => Some(RT_ARRAY_LEN),
+        IrOp::ArrayGet { .. } => Some(RT_ARRAY_GET),
+        IrOp::ArraySet { .. } => Some(RT_ARRAY_SET),
+        IrOp::NewArray { .. } => Some(RT_NEW_ARRAY),
+        IrOp::InvokeMethod { .. } => Some(RT_INVOKE_METHOD),
         _ => None,
     }
 }
@@ -714,7 +888,7 @@ fn hook_for_op(op: &IrOp) -> Option<u32> {
     }
 }
 
-fn operands_of(op: &IrOp) -> [Option<IrValue>; 2] {
+fn operands_of(op: &IrOp) -> Vec<IrValue> {
     match op {
         IrOp::Add(a, b)
         | IrOp::Sub(a, b)
@@ -737,8 +911,9 @@ fn operands_of(op: &IrOp) -> [Option<IrValue>; 2] {
         | IrOp::FSub(a, b)
         | IrOp::FMul(a, b)
         | IrOp::FDiv(a, b)
-        | IrOp::CmpThreeWay(a, b, _) => [Some(*a), Some(*b)],
-        IrOp::Ret(v)
+        | IrOp::CmpThreeWay(a, b, _) => vec![*a, *b],
+        IrOp::ArrayLen(v)
+        | IrOp::Ret(v)
         | IrOp::ListLen(v)
         | IrOp::Neg(v)
         | IrOp::FNeg(v)
@@ -750,15 +925,21 @@ fn operands_of(op: &IrOp) -> [Option<IrValue>; 2] {
         | IrOp::CastF64ToI64(v)
         | IrOp::TruncByte(v)
         | IrOp::TruncChar(v)
-        | IrOp::TruncShort(v) => [Some(*v), None],
+        | IrOp::TruncShort(v) => vec![*v],
         IrOp::ListPush { list, elem }
         | IrOp::ListContains { list, elem }
-        | IrOp::ListIndexOf { list, elem } => [Some(*list), Some(*elem)],
-        IrOp::GetField { obj, .. } | IrOp::PutStatic { val: obj, .. } => [Some(*obj), None],
-        IrOp::PutField { obj, val, .. } => [Some(*obj), Some(*val)],
-        IrOp::BranchIf { cond, .. } => [Some(*cond), None],
-        IrOp::CallHost { arg0, arg1, .. } => [*arg0, *arg1],
-        _ => [None, None],
+        | IrOp::ListIndexOf { list, elem } => vec![*list, *elem],
+        IrOp::GetField { obj, .. } | IrOp::PutStatic { val: obj, .. } => vec![*obj],
+        IrOp::PutField { obj, val, .. } => vec![*obj, *val],
+        IrOp::ArrayGet { arr, idx } => vec![*arr, *idx],
+        IrOp::ArraySet { arr, idx, val } => vec![*arr, *idx, *val],
+        IrOp::NewArray { len, .. } => vec![*len],
+        IrOp::InvokeMethod { arg0, arg1, arg2, .. } => {
+            [*arg0, *arg1, *arg2].into_iter().flatten().collect()
+        }
+        IrOp::BranchIf { cond, .. } => vec![*cond],
+        IrOp::CallHost { arg0, arg1, .. } => [*arg0, *arg1].into_iter().flatten().collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -888,7 +1069,7 @@ fn analyze(func: &IrFunc) -> Result<Analysis, JitError> {
     // Every operand must be defined somewhere in the function.
     for block in &func.blocks {
         for inst in &block.insts {
-            for operand in operands_of(&inst.op).into_iter().flatten() {
+            for operand in operands_of(&inst.op) {
                 if !analysis.value_types.contains_key(&operand) {
                     return Err(JitError::UndefinedValue(operand));
                 }
@@ -1141,16 +1322,19 @@ impl CraneliftCompiler {
                 .map_err(module_err)?;
             hook_func_ids.insert(*hook, hook_id);
         }
-        // Declare every needed field trampoline as an import:
-        // (ctx, obj_handle: i32, field_cp: i32, val_bits: i64) -> i64.
+        // Declare every needed runtime trampoline as an import with its
+        // uniform C-ABI signature (see `rt_signature`).
         let mut field_func_ids: HashMap<&'static str, cranelift_module::FuncId> = HashMap::new();
         for field_hook in &analysis.needed_field_hooks {
             let mut hook_sig = module.make_signature();
             hook_sig.params.push(AbiParam::new(pointer_ty));
-            hook_sig.params.push(AbiParam::new(types::I32));
-            hook_sig.params.push(AbiParam::new(types::I32));
-            hook_sig.params.push(AbiParam::new(types::I64));
-            hook_sig.returns.push(AbiParam::new(types::I64));
+            let (params, ret) = rt_signature(field_hook);
+            for param in params {
+                hook_sig.params.push(AbiParam::new(param));
+            }
+            if let Some(ret) = ret {
+                hook_sig.returns.push(AbiParam::new(ret));
+            }
             let hook_id = module
                 .declare_function(field_hook, Linkage::Import, &hook_sig)
                 .map_err(module_err)?;
@@ -1461,6 +1645,28 @@ impl Lowerer<'_, '_> {
         let cp = self.bcx.ins().iconst(types::I32, i64::from(field_cp));
         let call = self.bcx.ins().call(fref, &[ctx, obj, cp, val_bits]);
         Ok(self.bcx.func.dfg.first_result(call))
+    }
+
+    fn rt_call(&mut self, name: &'static str, args: &[Value]) -> Result<Value, JitError> {
+        let fref = self.field_refs.get(name).copied().ok_or_else(|| {
+            JitError::UnsupportedOp(format!("runtime trampoline {name} not declared"))
+        })?;
+        let ctx = self.ctx_val.ok_or_else(|| {
+            JitError::UnsupportedOp("runtime op in a function without a ctx signature".into())
+        })?;
+        let mut full: Vec<Value> = Vec::with_capacity(args.len() + 1);
+        full.push(ctx);
+        full.extend_from_slice(args);
+        let call = self.bcx.ins().call(fref, &full);
+        Ok(self.bcx.func.dfg.first_result(call))
+    }
+
+    fn rt_const_i32(&mut self, value: i32) -> Value {
+        self.bcx.ins().iconst(types::I32, i64::from(value))
+    }
+
+    fn rt_const_i64(&mut self, value: i64) -> Value {
+        self.bcx.ins().iconst(types::I64, value)
     }
 
     fn block_of(&self, id: u32) -> Result<Block, JitError> {
@@ -2095,6 +2301,76 @@ impl Lowerer<'_, '_> {
                 let zero32 = self.bcx.ins().iconst(types::I32, 0);
                 let bits = self.operand_bits_i64(val)?;
                 let _raw = self.field_call(RT_PUT_STATIC, zero32, field_cp, bits)?;
+            }
+            IrOp::ConstString { cp_idx } => {
+                self.require_ty(inst.ty, IrType::Ref, "ConstString")?;
+                let cp = self.rt_const_i32(i32::from(cp_idx));
+                let raw = self.rt_call(RT_CONST_STRING, &[cp])?;
+                let v = self.field_result(inst.ty, raw);
+                self.define(inst.result, v)?;
+            }
+            IrOp::NewObj { class_cp } => {
+                self.require_ty(inst.ty, IrType::Ref, "NewObj")?;
+                let cp = self.rt_const_i32(i32::from(class_cp));
+                let raw = self.rt_call(RT_NEW_OBJ, &[cp])?;
+                let v = self.field_result(inst.ty, raw);
+                self.define(inst.result, v)?;
+            }
+            IrOp::ArrayLen(arr) => {
+                self.require_ty(inst.ty, IrType::I32, "ArrayLen")?;
+                let arr_v = self.operand_i32(arr)?;
+                let v = self.rt_call(RT_ARRAY_LEN, &[arr_v])?;
+                self.define(inst.result, v)?;
+            }
+            IrOp::ArrayGet { arr, idx } => {
+                if inst.ty == IrType::Void {
+                    return Err(JitError::TypeMismatch("ArrayGet result Void".into()));
+                }
+                let arr_v = self.operand_i32(arr)?;
+                let idx_v = self.operand_i32(idx)?;
+                let tag = self.rt_const_i32(ir_type_tag(inst.ty));
+                let raw = self.rt_call(RT_ARRAY_GET, &[arr_v, idx_v, tag])?;
+                let v = self.field_result(inst.ty, raw);
+                self.define(inst.result, v)?;
+            }
+            IrOp::ArraySet { arr, idx, val } => {
+                self.require_ty(inst.ty, IrType::Void, "ArraySet")?;
+                let arr_v = self.operand_i32(arr)?;
+                let idx_v = self.operand_i32(idx)?;
+                let bits = self.operand_bits_i64(val)?;
+                let (vty, _) = self.operand(val)?;
+                let tag = self.rt_const_i32(ir_type_tag(vty));
+                let _raw = self.rt_call(RT_ARRAY_SET, &[arr_v, idx_v, bits, tag])?;
+            }
+            IrOp::NewArray { elem_kind, len } => {
+                self.require_ty(inst.ty, IrType::Ref, "NewArray")?;
+                let kind_v = self.rt_const_i32(i32::from(elem_kind));
+                let len_v = self.operand_i32(len)?;
+                let raw = self.rt_call(RT_NEW_ARRAY, &[kind_v, len_v])?;
+                let v = self.field_result(inst.ty, raw);
+                self.define(inst.result, v)?;
+            }
+            IrOp::InvokeMethod { kind, method_cp, arg0, arg1, arg2 } => {
+                let kind_v = self.rt_const_i32(i32::from(kind));
+                let cp_v = self.rt_const_i32(i32::from(method_cp));
+                let mut argc: i32 = 0;
+                let mut bits: Vec<Value> = Vec::with_capacity(3);
+                for arg in [arg0, arg1, arg2] {
+                    match arg {
+                        Some(v) => {
+                            argc += 1;
+                            bits.push(self.operand_bits_i64(v)?);
+                        }
+                        None => bits.push(self.rt_const_i64(0)),
+                    }
+                }
+                let argc_v = self.rt_const_i32(argc);
+                let raw =
+                    self.rt_call(RT_INVOKE_METHOD, &[kind_v, cp_v, argc_v, bits[0], bits[1], bits[2]])?;
+                if inst.ty != IrType::Void {
+                    let v = self.field_result(inst.ty, raw);
+                    self.define(inst.result, v)?;
+                }
             }
             IrOp::ListNew => {
                 self.require_ty(inst.ty, IrType::Ref, "ListNew")?;
