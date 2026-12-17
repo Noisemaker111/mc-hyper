@@ -2181,6 +2181,15 @@ fn handle_legacy_configuration_custom_payload(
         vec![packet.channel.clone()]
     };
     record_negotiated_channels(state, conn, &advertised);
+    // Never transmit Configuration S2C packets after FinishConfiguration
+    // has already been sent to a real desktop/NeoForge client: the client
+    // switches its inbound decoder to Play on FinishConfiguration, where
+    // packet id 0x01 is AddEntity rather than Configuration CustomPayload.
+    if conn.is_neoforge_client
+        || (conn.phase == Phase::AwaitFinishAck && conn.saw_real_client_config)
+    {
+        return true;
+    }
     let refs: Vec<&str> = advertised.iter().map(String::as_str).collect();
     let reply =
         CustomPayloadPacket::new(CHANNEL_MINECRAFT_REGISTER, encode_register_channels(&refs));
