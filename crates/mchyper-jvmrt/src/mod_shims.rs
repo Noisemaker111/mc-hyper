@@ -137,6 +137,8 @@ struct ShimState {
     // ---- wave #2 state ----
     iterator_sources: HashMap<i32, i32>,
     suppressed: HashMap<i32, Vec<JValue>>,
+    // ---- wave #3 state ----
+    entity_id_counter: i32,
 }
 
 #[derive(Clone)]
@@ -197,6 +199,7 @@ struct LevelData {
     entities: Vec<JValue>,
     game_time: i64,
     day_time: i64,
+    loaded_chunks: HashSet<(i32, i32)>,
 }
 
 #[derive(Default)]
@@ -414,6 +417,11 @@ enum StreamCodecData {
         inner: i32,
         forward: JValue,
         backward: JValue,
+    },
+    MapOf {
+        key_codec: i32,
+        value_codec: i32,
+        _factory: JValue,
     },
     Collection {
         inner: i32,
@@ -2459,6 +2467,39 @@ fn stream_encode(
             let inner_value = JValue::Ref(ObjHandle(inner));
             stream_encode(loader, state, rt, inner_value, buf_handle, mapped)
         }
+        StreamCodecData::MapOf {
+            key_codec,
+            value_codec,
+            ..
+        } => {
+            let entries: Vec<(JValue, JValue)> = {
+                let mut st = lock(state);
+                let raw = value
+                    .as_ref()
+                    .and_then(|handle| st.maps.get(&handle.0).cloned())
+                    .unwrap_or_default();
+                let mut pairs: Vec<(String, JValue)> = raw.into_iter().collect();
+                pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut out = Vec::with_capacity(pairs.len());
+                for (key, entry_value) in pairs {
+                    let decoded = decode_map_key(rt, &mut st, &key);
+                    out.push((decoded, entry_value));
+                }
+                out
+            };
+            {
+                let mut st = lock(state);
+                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                buf.write_varint(entries.len() as i32);
+            }
+            for (key, entry_value) in entries {
+                let key_value = JValue::Ref(ObjHandle(key_codec));
+                let value_value = JValue::Ref(ObjHandle(value_codec));
+                stream_encode(loader, state, rt, key_value, buf_handle, key)?;
+                stream_encode(loader, state, rt, value_value, buf_handle, entry_value)?;
+            }
+            Ok(())
+        }
         StreamCodecData::Unit(_unit) => Ok(()),
         StreamCodecData::Collection { inner, .. } => {
             let items = value.as_ref().map(|h| list_values(&lock(state), h)).unwrap_or_default();
@@ -2598,6 +2639,33 @@ fn stream_decode(
             let inner_value = JValue::Ref(ObjHandle(inner));
             let raw = stream_decode(loader, state, rt, inner_value, buf_handle)?;
             invoke_function(loader, rt, backward, raw)
+        }
+        StreamCodecData::MapOf {
+            key_codec,
+            value_codec,
+            ..
+        } => {
+            let count = {
+                let mut st = lock(state);
+                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                buf.read_varint()?
+            };
+            let mut map = HashMap::new();
+            for _ in 0..count.max(0) {
+                let key_value = JValue::Ref(ObjHandle(key_codec));
+                let value_value = JValue::Ref(ObjHandle(value_codec));
+                let key = stream_decode(loader, state, rt, key_value, buf_handle)?;
+                let entry_value = stream_decode(loader, state, rt, value_value, buf_handle)?;
+                let key_text = {
+                    let st = lock(state);
+                    key_of(rt, &st, key)
+                };
+                map.insert(key_text, entry_value);
+            }
+            let map_handle = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
+            let mut st = lock(state);
+            st.maps.insert(map_handle.0, map);
+            Ok(JValue::Ref(map_handle))
         }
         StreamCodecData::Unit(unit) => Ok(unit),
         StreamCodecData::Collection { inner, factory } => {
@@ -3445,6 +3513,112 @@ fn entity_coord(state: &ShimState, handle: ObjHandle, axis: &str) -> f64 {
         }
     }
     0.0
+}
+
+fn entity_id_value(state: &mut ShimState, handle: ObjHandle) -> i32 {
+    if let Some(id) = state
+        .object_props
+        .get(&handle.0)
+        .and_then(|props| props.get("id"))
+        .and_then(|value| value.as_i32())
+    {
+        return id;
+    }
+    state.entity_id_counter = state.entity_id_counter.wrapping_add(1).max(1);
+    let id = state.entity_id_counter;
+    set_object_prop(state, handle, "id", JValue::I32(id));
+    id
+}
+
+fn interaction_hand_key(state: &ShimState, hand: JValue) -> String {
+    hand.as_ref()
+        .and_then(|handle| state.enums.get(&handle.0))
+        .map(|entry| entry.0.clone())
+        .unwrap_or_else(|| "MAIN_HAND".to_owned())
+}
+
+fn entity_hand_stack(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    handle: ObjHandle,
+    hand_key: &str,
+) -> JValue {
+    let stored = object_prop_get(state, handle, &format!("hand:{hand_key}"));
+    if !is_null_value(stored) {
+        stored
+    } else {
+        empty_item_stack(rt, state)
+    }
+}
+
+fn alloc_argument_builder(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    name: JValue,
+    argument_type: JValue,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+    let children = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+    state.lists.insert(children.0, Vec::new());
+    let props = state.object_props.entry(handle.0).or_default();
+    props.insert("literal".to_owned(), name);
+    props.insert("name".to_owned(), name);
+    props.insert("argument_type".to_owned(), argument_type);
+    props.insert("children".to_owned(), JValue::Ref(children));
+    JValue::Ref(handle)
+}
+
+fn level_random_value(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    handle: ObjHandle,
+) -> JValue {
+    let existing = object_prop_get(state, handle, "random");
+    if !is_null_value(existing) {
+        return existing;
+    }
+    let random = rt.heap.alloc_instance(SHIM_CLASS_RANDOM_SOURCE, 0);
+    let seed = 0x9E37_79B9_7F4A_7C15_u64
+        ^ (handle.0 as u32 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    state.random_seed.insert(random.0, seed);
+    let value = JValue::Ref(random);
+    set_object_prop(state, handle, "random", value);
+    set_object_prop(state, random, "level", JValue::Ref(handle));
+    value
+}
+
+fn level_chunk_source_value(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    handle: ObjHandle,
+) -> JValue {
+    let existing = object_prop_get(state, handle, "chunk_source");
+    if !is_null_value(existing) {
+        return existing;
+    }
+    let source = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+    let value = JValue::Ref(source);
+    set_object_prop(state, source, "level", JValue::Ref(handle));
+    set_object_prop(state, handle, "chunk_source", value);
+    value
+}
+
+fn alloc_codec_operation(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    kind: &str,
+    factory: JValue,
+    max: i32,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+    let props = state.object_props.entry(handle.0).or_default();
+    props.insert(
+        "codec_operation".to_owned(),
+        JValue::Ref(rt.heap.alloc_string(kind.to_owned())),
+    );
+    props.insert("factory".to_owned(), factory);
+    props.insert("max".to_owned(), JValue::I32(max));
+    JValue::Ref(handle)
 }
 
 fn player_flag(state: &ShimState, handle: ObjHandle, key: &str) -> bool {
@@ -8413,19 +8587,43 @@ fn register_wave2_shims(
             let receiver = recv_handle(args)?;
             let operation = args.get(1).copied().unwrap_or(JValue::Null);
             let mut st = lock(state);
-            let derived = alloc_stream_codec(
-                rt,
-                &mut st,
-                StreamCodecData::Applied {
+            let mut op_kind: Option<String> = None;
+            let mut op_factory: Option<JValue> = None;
+            let mut op_max: Option<i32> = None;
+            if let Some(op_handle) = operation.as_ref()
+                && let Some(props) = st.object_props.get(&op_handle.0)
+            {
+                if let Some(kind_value) = props.get("codec_operation").copied() {
+                    op_kind = heap_string(rt, kind_value);
+                }
+                op_factory = props
+                    .get("factory")
+                    .copied()
+                    .filter(|value| !is_null_value(*value));
+                op_max = props.get("max").and_then(|value| value.as_i32());
+            }
+            let data = match op_kind.as_deref() {
+                Some("list") | Some("collection") => StreamCodecData::Collection {
+                    inner: receiver.0,
+                    factory: op_factory,
+                },
+                _ => StreamCodecData::Applied {
                     inner: receiver.0,
                     _operation: operation,
                 },
-            );
+            };
+            let derived = alloc_stream_codec(rt, &mut st, data);
             if let Some(handle) = derived.as_ref() {
                 let props = st.object_props.entry(handle.0).or_default();
                 props.insert("base_codec".to_owned(), JValue::Ref(receiver));
                 props.insert("derived_from".to_owned(), JValue::Ref(receiver));
                 props.insert("operation".to_owned(), operation);
+                if let Some(max) = op_max {
+                    props.insert("max".to_owned(), JValue::I32(max));
+                }
+                if let Some(factory) = op_factory {
+                    props.insert("factory".to_owned(), factory);
+                }
             }
             Ok(Some(derived))
         },
@@ -19332,6 +19530,611 @@ fn register_pack4_shims(
             Ok(Some(future))
         });
     }
+
+    // ---- Wave #3: top Pareto thin native host-boundary bridges ----
+    // Commands / Brigadier argument builders.
+    reg(loader, state, count, "net/minecraft/commands/Commands", "argument", "(Ljava/lang/String;Lcom/mojang/brigadier/arguments/ArgumentType;)Lcom/mojang/brigadier/builder/RequiredArgumentBuilder;", |state, rt, args| {
+        let name = args.first().copied().unwrap_or(JValue::Null);
+        let argument_type = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        Ok(Some(alloc_argument_builder(rt, &mut st, name, argument_type)))
+    });
+    {
+        let builder_owner = "com/mojang/brigadier/builder/RequiredArgumentBuilder";
+        for return_owner in [
+            "com/mojang/brigadier/builder/RequiredArgumentBuilder",
+            "com/mojang/brigadier/builder/ArgumentBuilder",
+        ] {
+            let requires_desc = format!("(Ljava/util/function/Predicate;)L{return_owner};");
+            reg(loader, state, count, builder_owner, "requires", &requires_desc, |state, _, args| {
+                let handle = recv_handle(args)?;
+                let requirement = args.get(1).copied().unwrap_or(JValue::Null);
+                lock(state)
+                    .object_props
+                    .entry(handle.0)
+                    .or_default()
+                    .insert("requirement".to_owned(), requirement);
+                Ok(Some(JValue::Ref(handle)))
+            });
+            let then_desc = format!("(Lcom/mojang/brigadier/builder/ArgumentBuilder;)L{return_owner};");
+            reg(loader, state, count, builder_owner, "then", &then_desc, |state, rt, args| {
+                let handle = recv_handle(args)?;
+                let child = args.get(1).copied().unwrap_or(JValue::Null);
+                let mut st = lock(state);
+                let children = st
+                    .object_props
+                    .get(&handle.0)
+                    .and_then(|props| props.get("children"))
+                    .and_then(|value| value.as_ref())
+                    .map(|children| children.0);
+                if let Some(children) = children {
+                    st.lists.entry(children).or_default().push(child);
+                } else {
+                    let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+                    st.lists.insert(list.0, vec![child]);
+                    set_object_prop(&mut st, handle, "children", JValue::Ref(list));
+                }
+                Ok(Some(JValue::Ref(handle)))
+            });
+            let executes_desc = format!("(Lcom/mojang/brigadier/Command;)L{return_owner};");
+            reg(loader, state, count, builder_owner, "executes", &executes_desc, |state, _, args| {
+                let handle = recv_handle(args)?;
+                let command = args.get(1).copied().unwrap_or(JValue::Null);
+                lock(state)
+                    .object_props
+                    .entry(handle.0)
+                    .or_default()
+                    .insert("command".to_owned(), command);
+                Ok(Some(JValue::Ref(handle)))
+            });
+            let suggests_desc = format!("(Lcom/mojang/brigadier/suggestion/SuggestionProvider;)L{return_owner};");
+            reg(loader, state, count, builder_owner, "suggests", &suggests_desc, |state, _, args| {
+                let handle = recv_handle(args)?;
+                let provider = args.get(1).copied().unwrap_or(JValue::Null);
+                lock(state)
+                    .object_props
+                    .entry(handle.0)
+                    .or_default()
+                    .insert("suggestion_provider".to_owned(), provider);
+                Ok(Some(JValue::Ref(handle)))
+            });
+        }
+        reg(loader, state, count, builder_owner, "getName", "()Ljava/lang/String;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(object_prop_get(&lock(state), handle, "name")))
+        });
+        reg(loader, state, count, builder_owner, "getType", "()Lcom/mojang/brigadier/arguments/ArgumentType;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(object_prop_get(&lock(state), handle, "argument_type")))
+        });
+        reg(loader, state, count, builder_owner, "getRequirement", "()Ljava/util/function/Predicate;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(object_prop_get(&lock(state), handle, "requirement")))
+        });
+        reg(loader, state, count, builder_owner, "getCommand", "()Lcom/mojang/brigadier/Command;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(object_prop_get(&lock(state), handle, "command")))
+        });
+        reg(loader, state, count, builder_owner, "getArguments", "()Ljava/util/Collection;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let existing = object_prop_get(&lock(state), handle, "children");
+            if !is_null_value(existing) {
+                return Ok(Some(existing));
+            }
+            let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+            let mut st = lock(state);
+            st.lists.insert(list.0, Vec::new());
+            set_object_prop(&mut st, handle, "children", JValue::Ref(list));
+            Ok(Some(JValue::Ref(list)))
+        });
+        reg(loader, state, count, builder_owner, "getSuggestionsProvider", "()Lcom/mojang/brigadier/suggestion/SuggestionProvider;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(object_prop_get(&lock(state), handle, "suggestion_provider")))
+        });
+    }
+
+    // Player / Entity / LivingEntity / Inventory host boundary.
+    for owner in [
+        "net/minecraft/world/entity/Entity",
+        "net/minecraft/world/entity/player/Player",
+        "net/minecraft/world/entity/LivingEntity",
+        "net/minecraft/server/level/ServerPlayer",
+        "net/minecraft/world/entity/item/ItemEntity",
+    ] {
+        reg(loader, state, count, owner, "blockPosition", "()Lnet/minecraft/core/BlockPos;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let st = lock(state);
+            let coords = (
+                entity_coord(&st, handle, "x").floor() as i32,
+                entity_coord(&st, handle, "y").floor() as i32,
+                entity_coord(&st, handle, "z").floor() as i32,
+            );
+            drop(st);
+            let mut st = lock(state);
+            Ok(Some(JValue::Ref(alloc_block_pos(rt, &mut st, coords))))
+        });
+        reg(loader, state, count, owner, "position", "()Lnet/minecraft/world/phys/Vec3;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let (x, y, z) = {
+                let st = lock(state);
+                (
+                    entity_coord(&st, handle, "x"),
+                    entity_coord(&st, handle, "y"),
+                    entity_coord(&st, handle, "z"),
+                )
+            };
+            let pos = rt.heap.alloc_instance(SHIM_CLASS_VEC3, 0);
+            lock(state).vec3s.insert(pos.0, (x, y, z));
+            Ok(Some(JValue::Ref(pos)))
+        });
+        reg(loader, state, count, owner, "isRemoved", "()Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let removed = object_prop_int(&lock(state), handle, "removed", 0) != 0;
+            Ok(Some(JValue::I32(i32::from(removed))))
+        });
+        reg(loader, state, count, owner, "discard", "()V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            set_object_prop(&mut lock(state), handle, "removed", JValue::I32(1));
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "getUUID", "()Ljava/util/UUID;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let existing = object_prop_get(&lock(state), handle, "uuid");
+            if !is_null_value(existing) {
+                return Ok(Some(existing));
+            }
+            let mut st = lock(state);
+            let (msb, lsb) = next_uuid_bits(&mut st);
+            let uuid = alloc_uuid(rt, &mut st, msb, lsb);
+            set_object_prop(&mut st, handle, "uuid", uuid);
+            Ok(Some(uuid))
+        });
+        reg(loader, state, count, owner, "getId", "()I", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            let id = entity_id_value(&mut st, handle);
+            Ok(Some(JValue::I32(id)))
+        });
+    }
+
+    for owner in [
+        "net/minecraft/world/entity/player/Player",
+        "net/minecraft/world/entity/LivingEntity",
+        "net/minecraft/server/level/ServerPlayer",
+    ] {
+        reg(loader, state, count, owner, "getItemInHand", "(Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let hand = args.get(1).copied().unwrap_or(JValue::Null);
+            let key = {
+                let st = lock(state);
+                interaction_hand_key(&st, hand)
+            };
+            let stored = {
+                let st = lock(state);
+                object_prop_get(&st, handle, &format!("hand:{key}"))
+            };
+            if !is_null_value(stored) {
+                return Ok(Some(stored));
+            }
+            let mut st = lock(state);
+            Ok(Some(empty_item_stack(rt, &mut st)))
+        });
+        reg(loader, state, count, owner, "setItemInHand", "(Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/item/ItemStack;)V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let hand = args.get(1).copied().unwrap_or(JValue::Null);
+            let stack = args.get(2).copied().unwrap_or(JValue::Null);
+            let key = {
+                let st = lock(state);
+                interaction_hand_key(&st, hand)
+            };
+            lock(state)
+                .object_props
+                .entry(handle.0)
+                .or_default()
+                .insert(format!("hand:{key}"), stack);
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "getMainHandItem", "()Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            Ok(Some(entity_hand_stack(rt, &mut st, handle, "MAIN_HAND")))
+        });
+        reg(loader, state, count, owner, "getOffhandItem", "()Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            Ok(Some(entity_hand_stack(rt, &mut st, handle, "OFF_HAND")))
+        });
+    }
+
+    reg(loader, state, count, "net/minecraft/world/entity/player/Inventory", "getItem", "(I)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let index = i32_arg(args, 1)?.max(0) as usize;
+        let existing = lock(state)
+            .containers
+            .get(&handle.0)
+            .and_then(|slots| slots.get(index))
+            .copied();
+        if let Some(stack) = existing
+            && !is_null_value(stack)
+        {
+            return Ok(Some(stack));
+        }
+        let mut st = lock(state);
+        Ok(Some(empty_item_stack(rt, &mut st)))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Inventory", "setItem", "(ILnet/minecraft/world/item/ItemStack;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let index = i32_arg(args, 1)?.max(0) as usize;
+        let value = args.get(2).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let mut slots = st.containers.get(&handle.0).cloned().unwrap_or_default();
+        if slots.len() <= index {
+            let empty = empty_item_stack(rt, &mut st);
+            slots.resize(index + 1, empty);
+        }
+        slots[index] = value;
+        st.containers.insert(handle.0, slots);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Inventory", "getContainerSize", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let size = lock(state).containers.get(&handle.0).map_or(0, |slots| slots.len() as i32);
+        Ok(Some(JValue::I32(size)))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Inventory", "add", "(Lnet/minecraft/world/item/ItemStack;)Z", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let stack = args.get(1).copied().unwrap_or(JValue::Null);
+        let Some(stack_handle) = stack.as_ref().filter(|handle| !handle.is_null()) else {
+            return Ok(Some(JValue::I32(0)));
+        };
+        let mut st = lock(state);
+        if item_count(rt, &st, stack_handle) <= 0 {
+            return Ok(Some(JValue::I32(0)));
+        }
+        let mut slots = st.containers.get(&handle.0).cloned().unwrap_or_default();
+        let mut placed = false;
+        for slot in slots.iter_mut() {
+            let empty = slot.as_ref().is_none_or(|handle| {
+                st.item_stacks.get(&handle.0).copied().unwrap_or(0) <= 0
+            });
+            if empty {
+                *slot = stack;
+                placed = true;
+                break;
+            }
+        }
+        if !placed && slots.len() < 36 {
+            slots.push(stack);
+            placed = true;
+        }
+        st.containers.insert(handle.0, slots);
+        Ok(Some(JValue::I32(i32::from(placed))))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Inventory", "removeItem", "(II)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let index = i32_arg(args, 1)?.max(0) as usize;
+        let amount = i32_arg(args, 2)?.max(0);
+        let mut st = lock(state);
+        let existing = st
+            .containers
+            .get(&handle.0)
+            .and_then(|slots| slots.get(index))
+            .copied();
+        let Some(existing_handle) = existing
+            .and_then(|value| value.as_ref())
+            .filter(|handle| !handle.is_null())
+        else {
+            return Ok(Some(empty_item_stack(rt, &mut st)));
+        };
+        let count = item_count(rt, &st, existing_handle);
+        let removed = count.min(amount);
+        if removed <= 0 {
+            return Ok(Some(empty_item_stack(rt, &mut st)));
+        }
+        let copy = item_stack_copy(rt, &mut st, existing_handle);
+        if let Some(copy_handle) = copy.as_ref() {
+            set_item_count(rt, &mut st, copy_handle, removed);
+        }
+        let remaining = count - removed;
+        if remaining <= 0 {
+            let empty = empty_item_stack(rt, &mut st);
+            if let Some(slots) = st.containers.get_mut(&handle.0)
+                && index < slots.len()
+            {
+                slots[index] = empty;
+            }
+        } else {
+            set_item_count(rt, &mut st, existing_handle, remaining);
+        }
+        Ok(Some(copy))
+    });
+
+    for owner in [
+        "net/minecraft/world/entity/LivingEntity",
+        "net/minecraft/world/entity/player/Player",
+        "net/minecraft/server/level/ServerPlayer",
+    ] {
+        reg(loader, state, count, owner, "getHealth", "()F", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let health = lock(state)
+                .object_props
+                .get(&handle.0)
+                .and_then(|props| props.get("health"))
+                .and_then(|value| value.as_f64())
+                .unwrap_or(20.0);
+            Ok(Some(JValue::F64(health)))
+        });
+        reg(loader, state, count, owner, "setHealth", "(F)V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = f64::from(f32_arg(args, 1)?);
+            let mut st = lock(state);
+            let max_health = st
+                .object_props
+                .get(&handle.0)
+                .and_then(|props| props.get("max_health"))
+                .and_then(|value| value.as_f64())
+                .unwrap_or(20.0);
+            let clamped = value.clamp(0.0, max_health);
+            set_object_prop(&mut st, handle, "health", JValue::F64(clamped));
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "heal", "(F)V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let amount = f64::from(f32_arg(args, 1)?);
+            let mut st = lock(state);
+            let props = st.object_props.get(&handle.0).cloned().unwrap_or_default();
+            let current = props
+                .get("health")
+                .and_then(|value| value.as_f64())
+                .unwrap_or(20.0);
+            let max_health = props
+                .get("max_health")
+                .and_then(|value| value.as_f64())
+                .unwrap_or(20.0);
+            if current > 0.0 {
+                let healed = (current + amount).min(max_health);
+                set_object_prop(&mut st, handle, "health", JValue::F64(healed));
+            }
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "hurt", "(Lnet/minecraft/world/damagesource/DamageSource;F)Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let source = args.get(1).copied().unwrap_or(JValue::Null);
+            let amount = f64::from(f32_arg(args, 2)?);
+            let mut st = lock(state);
+            let current = st
+                .object_props
+                .get(&handle.0)
+                .and_then(|props| props.get("health"))
+                .and_then(|value| value.as_f64())
+                .unwrap_or(20.0);
+            if current <= 0.0 || amount <= 0.0 {
+                return Ok(Some(JValue::I32(0)));
+            }
+            let new_health = (current - amount).max(0.0);
+            let props = st.object_props.entry(handle.0).or_default();
+            props.insert("health".to_owned(), JValue::F64(new_health));
+            props.insert("last_damage_source".to_owned(), source);
+            props.insert("last_damage".to_owned(), JValue::F64(amount));
+            Ok(Some(JValue::I32(1)))
+        });
+    }
+
+    reg(loader, state, count, "net/minecraft/server/level/ServerPlayer", "sendSystemMessage", "(Lnet/minecraft/network/chat/Component;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let message = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("chat_message".to_owned(), message);
+        let count = props
+            .get("chat_message_count")
+            .and_then(|value| value.as_i32())
+            .unwrap_or(0)
+            + 1;
+        props.insert("chat_message_count".to_owned(), JValue::I32(count));
+        Ok(None)
+    });
+    for owner in [
+        "net/minecraft/world/entity/player/Player",
+        "net/minecraft/server/level/ServerPlayer",
+    ] {
+        reg(loader, state, count, owner, "displayClientMessage", "(Lnet/minecraft/network/chat/Component;Z)V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let message = args.get(1).copied().unwrap_or(JValue::Null);
+            let action_bar = bool_arg(args, 2);
+            let mut st = lock(state);
+            let props = st.object_props.entry(handle.0).or_default();
+            if action_bar {
+                props.insert("action_bar_message".to_owned(), message);
+                let count = props
+                    .get("action_bar_count")
+                    .and_then(|value| value.as_i32())
+                    .unwrap_or(0)
+                    + 1;
+                props.insert("action_bar_count".to_owned(), JValue::I32(count));
+            } else {
+                props.insert("chat_message".to_owned(), message);
+                let count = props
+                    .get("chat_message_count")
+                    .and_then(|value| value.as_i32())
+                    .unwrap_or(0)
+                    + 1;
+                props.insert("chat_message_count".to_owned(), JValue::I32(count));
+            }
+            Ok(None)
+        });
+    }
+
+    reg(loader, state, count, "net/minecraft/world/entity/EntityType", "create", "(Lnet/minecraft/world/level/Level;)Lnet/minecraft/world/entity/Entity;", |state, rt, args| {
+        let entity_type = recv_handle(args)?;
+        let level = args.get(1).copied().unwrap_or(JValue::Null);
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let _ = entity_id_value(&mut st, handle);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("level".to_owned(), level);
+        props.insert("entityType".to_owned(), JValue::Ref(entity_type));
+        props.insert("entity_type".to_owned(), JValue::Ref(entity_type));
+        props.insert("removed".to_owned(), JValue::I32(0));
+        props.insert("x".to_owned(), JValue::F64(0.0));
+        props.insert("y".to_owned(), JValue::F64(0.0));
+        props.insert("z".to_owned(), JValue::F64(0.0));
+        Ok(Some(JValue::Ref(handle)))
+    });
+
+    // World / chunk / random host boundary.
+    for owner in [
+        "net/minecraft/world/level/Level",
+        "net/minecraft/server/level/ServerLevel",
+    ] {
+        reg(loader, state, count, owner, "getRandom", "()Lnet/minecraft/util/RandomSource;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            Ok(Some(level_random_value(rt, &mut st, handle)))
+        });
+        reg(loader, state, count, owner, "isLoaded", "(Lnet/minecraft/core/BlockPos;)Z", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let pos_handle = args
+                .get(1)
+                .and_then(|value| value.as_ref())
+                .ok_or_else(|| "Level.isLoaded pos missing".to_owned())?;
+            let st = lock(state);
+            let coords = pos_of(rt, &st, pos_handle)
+                .ok_or_else(|| "Level.isLoaded pos not BlockPos".to_owned())?;
+            let chunk = (coords.0.div_euclid(16), coords.2.div_euclid(16));
+            let loaded = st
+                .levels
+                .get(&handle.0)
+                .is_some_and(|level| level.loaded_chunks.contains(&chunk));
+            Ok(Some(JValue::I32(i32::from(loaded))))
+        });
+        reg(loader, state, count, owner, "hasChunk", "(II)Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let chunk_x = i32_arg(args, 1)?;
+            let chunk_z = i32_arg(args, 2)?;
+            let loaded = lock(state)
+                .levels
+                .get(&handle.0)
+                .is_some_and(|level| level.loaded_chunks.contains(&(chunk_x, chunk_z)));
+            Ok(Some(JValue::I32(i32::from(loaded))))
+        });
+        reg(loader, state, count, owner, "setBlockAndUpdate", "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)Z", |state, rt, args| {
+            let level_handle = recv_handle(args)?;
+            let pos_handle = args
+                .get(1)
+                .and_then(|value| value.as_ref())
+                .ok_or_else(|| "Level.setBlockAndUpdate pos missing".to_owned())?;
+            let block_state = args.get(2).copied().unwrap_or(JValue::Null);
+            let mut st = lock(state);
+            let coords = pos_of(rt, &st, pos_handle)
+                .ok_or_else(|| "Level.setBlockAndUpdate pos not BlockPos".to_owned())?;
+            let level = st.levels.entry(level_handle.0).or_default();
+            level.blocks.insert(coords, block_state);
+            level
+                .loaded_chunks
+                .insert((coords.0.div_euclid(16), coords.2.div_euclid(16)));
+            Ok(Some(JValue::I32(1)))
+        });
+        reg(loader, state, count, owner, "removeBlock", "(Lnet/minecraft/core/BlockPos;Z)Z", |state, rt, args| {
+            let level_handle = recv_handle(args)?;
+            let pos_handle = args
+                .get(1)
+                .and_then(|value| value.as_ref())
+                .ok_or_else(|| "Level.removeBlock pos missing".to_owned())?;
+            let mut st = lock(state);
+            let coords = pos_of(rt, &st, pos_handle)
+                .ok_or_else(|| "Level.removeBlock pos not BlockPos".to_owned())?;
+            let removed = st
+                .levels
+                .get_mut(&level_handle.0)
+                .and_then(|level| level.blocks.remove(&coords))
+                .is_some();
+            Ok(Some(JValue::I32(i32::from(removed))))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/world/level/Level", "getChunkSource", "()Lnet/minecraft/world/level/chunk/ChunkSource;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        Ok(Some(level_chunk_source_value(rt, &mut st, handle)))
+    });
+    for desc in [
+        "()Lnet/minecraft/server/level/ServerChunkCache;",
+        "()Lnet/minecraft/world/level/chunk/ChunkSource;",
+    ] {
+        reg(loader, state, count, "net/minecraft/server/level/ServerLevel", "getChunkSource", desc, |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            Ok(Some(level_chunk_source_value(rt, &mut st, handle)))
+        });
+    }
+
+    // ByteBufCodecs operations / map / registry codecs.
+    reg(loader, state, count, "net/minecraft/network/codec/ByteBufCodecs", "list", "()Lnet/minecraft/network/codec/StreamCodec$CodecOperation;", |state, rt, _| {
+        let mut st = lock(state);
+        Ok(Some(alloc_codec_operation(rt, &mut st, "list", JValue::Null, i32::MAX)))
+    });
+    reg(loader, state, count, "net/minecraft/network/codec/ByteBufCodecs", "list", "(I)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;", |state, rt, args| {
+        let max = i32_arg(args, 0)?.max(0);
+        let mut st = lock(state);
+        Ok(Some(alloc_codec_operation(rt, &mut st, "list", JValue::Null, max)))
+    });
+    reg(loader, state, count, "net/minecraft/network/codec/ByteBufCodecs", "collection", "(Ljava/util/function/IntFunction;)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;", |state, rt, args| {
+        let factory = args.first().copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        Ok(Some(alloc_codec_operation(rt, &mut st, "collection", factory, i32::MAX)))
+    });
+    reg(loader, state, count, "net/minecraft/network/codec/ByteBufCodecs", "map", "(Ljava/util/function/IntFunction;Lnet/minecraft/network/codec/StreamCodec;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;", |state, rt, args| {
+        let factory = args.first().copied().unwrap_or(JValue::Null);
+        let key_codec = args
+            .get(1)
+            .and_then(|value| value.as_ref())
+            .ok_or_else(|| "ByteBufCodecs.map key codec missing".to_owned())?;
+        let value_codec = args
+            .get(2)
+            .and_then(|value| value.as_ref())
+            .ok_or_else(|| "ByteBufCodecs.map value codec missing".to_owned())?;
+        let mut st = lock(state);
+        let codec = alloc_stream_codec(
+            rt,
+            &mut st,
+            StreamCodecData::MapOf {
+                key_codec: key_codec.0,
+                value_codec: value_codec.0,
+                _factory: factory,
+            },
+        );
+        if let Some(handle) = codec.as_ref() {
+            st.object_props
+                .entry(handle.0)
+                .or_default()
+                .insert("factory".to_owned(), factory);
+        }
+        Ok(Some(codec))
+    });
+    reg(loader, state, count, "net/minecraft/network/codec/ByteBufCodecs", "fromCodecWithRegistries", "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;", |state, rt, args| {
+        let codec_handle = args.first().and_then(|value| value.as_ref()).map_or(0, |handle| handle.0);
+        let mut st = lock(state);
+        let codec = alloc_stream_codec(rt, &mut st, StreamCodecData::FromCodec(codec_handle));
+        if let Some(handle) = codec.as_ref() {
+            st.object_props
+                .entry(handle.0)
+                .or_default()
+                .insert("with_registries".to_owned(), JValue::I32(1));
+        }
+        Ok(Some(codec))
+    });
+    reg(loader, state, count, "net/minecraft/network/codec/ByteBufCodecs", "registry", "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;", |state, rt, args| {
+        let key = args.first().copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let codec = alloc_stream_codec(rt, &mut st, StreamCodecData::Unit(JValue::Null));
+        if let Some(handle) = codec.as_ref() {
+            st.object_props
+                .entry(handle.0)
+                .or_default()
+                .insert("registry_key".to_owned(), key);
+        }
+        Ok(Some(codec))
+    });
 
     // Pack #4 continuation: end of pack 4.
 }

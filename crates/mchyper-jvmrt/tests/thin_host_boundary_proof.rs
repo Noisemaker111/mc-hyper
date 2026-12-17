@@ -2939,3 +2939,1336 @@ fn wave2_core_jdk_exceptions_functions_and_random_are_stateful() {
     ));
     assert_eq!(seeded_a, seeded_b);
 }
+
+#[test]
+fn wave3_commands_argument_and_required_builder_chain_are_stateful() {
+    let mut host = Host::new();
+    let required = "com/mojang/brigadier/builder/RequiredArgumentBuilder";
+    let name = host.string("grant");
+    let argument_type = host.alloc_ref();
+    let builder = host.call(
+        "net/minecraft/commands/Commands",
+        "argument",
+        "(Ljava/lang/String;Lcom/mojang/brigadier/arguments/ArgumentType;)Lcom/mojang/brigadier/builder/RequiredArgumentBuilder;",
+        &[name, argument_type],
+    );
+    let builder_handle = builder.as_ref().expect("required argument builder");
+    let builder_name = host.call(required, "getName", "()Ljava/lang/String;", &[builder]);
+    assert_eq!(host.text(builder_name), "grant");
+    assert_eq!(
+        host.call(
+            required,
+            "getType",
+            "()Lcom/mojang/brigadier/arguments/ArgumentType;",
+            &[builder],
+        )
+        .as_ref(),
+        argument_type.as_ref()
+    );
+    assert_eq!(
+        host.probe.object_prop(builder_handle, "name").as_ref(),
+        name.as_ref()
+    );
+    assert_eq!(
+        host.probe.object_prop(builder_handle, "argument_type").as_ref(),
+        argument_type.as_ref()
+    );
+
+    let child_name = host.string("amount");
+    let child_type = host.alloc_ref();
+    let child = host.call(
+        "net/minecraft/commands/Commands",
+        "argument",
+        "(Ljava/lang/String;Lcom/mojang/brigadier/arguments/ArgumentType;)Lcom/mojang/brigadier/builder/RequiredArgumentBuilder;",
+        &[child_name, child_type],
+    );
+    let child_handle = child.as_ref().expect("child argument builder");
+    let predicate = host.alloc_ref();
+    let command = host.alloc_ref();
+    let provider = host.alloc_ref();
+    let after_requires = host.call(
+        required,
+        "requires",
+        "(Ljava/util/function/Predicate;)Lcom/mojang/brigadier/builder/RequiredArgumentBuilder;",
+        &[builder, predicate],
+    );
+    assert_eq!(after_requires.as_ref(), Some(builder_handle));
+    let after_then = host.call(
+        required,
+        "then",
+        "(Lcom/mojang/brigadier/builder/ArgumentBuilder;)Lcom/mojang/brigadier/builder/RequiredArgumentBuilder;",
+        &[builder, child],
+    );
+    assert_eq!(after_then.as_ref(), Some(builder_handle));
+    let after_executes = host.call(
+        required,
+        "executes",
+        "(Lcom/mojang/brigadier/Command;)Lcom/mojang/brigadier/builder/RequiredArgumentBuilder;",
+        &[builder, command],
+    );
+    assert_eq!(after_executes.as_ref(), Some(builder_handle));
+    let after_suggests = host.call(
+        required,
+        "suggests",
+        "(Lcom/mojang/brigadier/suggestion/SuggestionProvider;)Lcom/mojang/brigadier/builder/RequiredArgumentBuilder;",
+        &[builder, provider],
+    );
+    assert_eq!(after_suggests.as_ref(), Some(builder_handle));
+    assert_eq!(
+        host.probe.object_prop(builder_handle, "requirement").as_ref(),
+        predicate.as_ref()
+    );
+    assert_eq!(
+        host.probe.object_prop(builder_handle, "command").as_ref(),
+        command.as_ref()
+    );
+    assert_eq!(
+        host.probe
+            .object_prop(builder_handle, "suggestion_provider")
+            .as_ref(),
+        provider.as_ref()
+    );
+    assert_eq!(
+        host.call(
+            required,
+            "getRequirement",
+            "()Ljava/util/function/Predicate;",
+            &[builder],
+        )
+        .as_ref(),
+        predicate.as_ref()
+    );
+    assert_eq!(
+        host.call(
+            required,
+            "getCommand",
+            "()Lcom/mojang/brigadier/Command;",
+            &[builder],
+        )
+        .as_ref(),
+        command.as_ref()
+    );
+    assert_eq!(
+        host.call(
+            required,
+            "getSuggestionsProvider",
+            "()Lcom/mojang/brigadier/suggestion/SuggestionProvider;",
+            &[builder],
+        )
+        .as_ref(),
+        provider.as_ref()
+    );
+    let arguments = host.call(
+        required,
+        "getArguments",
+        "()Ljava/util/Collection;",
+        &[builder],
+    );
+    assert_eq!(
+        Host::int(host.call("java/util/ArrayList", "size", "()I", &[arguments])),
+        1
+    );
+    let stored_child = host.call(
+        "java/util/ArrayList",
+        "get",
+        "(I)Ljava/lang/Object;",
+        &[arguments, JValue::I32(0)],
+    );
+    assert_eq!(stored_child.as_ref(), Some(child_handle));
+}
+
+#[test]
+fn wave3_entity_player_inventory_health_and_messages_are_stateful() {
+    let mut host = Host::new();
+    let entity_type = host.alloc_ref();
+    let level = host.alloc_ref();
+    let created = host.call(
+        "net/minecraft/world/entity/EntityType",
+        "create",
+        "(Lnet/minecraft/world/level/Level;)Lnet/minecraft/world/entity/Entity;",
+        &[entity_type, level],
+    );
+    let created_handle = created.as_ref().expect("created entity");
+    assert_eq!(
+        host.probe.object_prop(created_handle, "entityType").as_ref(),
+        entity_type.as_ref()
+    );
+    assert_eq!(
+        host.probe.object_prop(created_handle, "level").as_ref(),
+        level.as_ref()
+    );
+    assert_eq!(
+        host.call(
+            "net/minecraft/world/entity/Entity",
+            "getType",
+            "()Lnet/minecraft/world/entity/EntityType;",
+            &[created],
+        )
+        .as_ref(),
+        entity_type.as_ref()
+    );
+    assert_eq!(
+        host.call(
+            "net/minecraft/world/entity/Entity",
+            "level",
+            "()Lnet/minecraft/world/level/Level;",
+            &[created],
+        )
+        .as_ref(),
+        level.as_ref()
+    );
+
+    host.probe
+        .set_object_prop(created_handle, "x", JValue::F64(12.75));
+    host.probe
+        .set_object_prop(created_handle, "y", JValue::F64(64.5));
+    host.probe
+        .set_object_prop(created_handle, "z", JValue::F64(-7.25));
+    let block_pos = host.call(
+        "net/minecraft/world/entity/Entity",
+        "blockPosition",
+        "()Lnet/minecraft/core/BlockPos;",
+        &[created],
+    );
+    assert_eq!(Host::int(host.call(BLOCK_POS, "getX", "()I", &[block_pos])), 12);
+    assert_eq!(Host::int(host.call(BLOCK_POS, "getY", "()I", &[block_pos])), 64);
+    assert_eq!(Host::int(host.call(BLOCK_POS, "getZ", "()I", &[block_pos])), -8);
+    let position = host.call(
+        "net/minecraft/world/entity/Entity",
+        "position",
+        "()Lnet/minecraft/world/phys/Vec3;",
+        &[created],
+    );
+    assert_eq!(
+        Host::double(host.call("net/minecraft/world/phys/Vec3", "x", "()D", &[position])),
+        12.75
+    );
+    assert_eq!(
+        Host::double(host.call("net/minecraft/world/phys/Vec3", "y", "()D", &[position])),
+        64.5
+    );
+    assert_eq!(
+        Host::double(host.call("net/minecraft/world/phys/Vec3", "z", "()D", &[position])),
+        -7.25
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "net/minecraft/world/entity/Entity",
+            "isRemoved",
+            "()Z",
+            &[created],
+        )),
+        0
+    );
+    host.call(
+        "net/minecraft/world/entity/Entity",
+        "discard",
+        "()V",
+        &[created],
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "net/minecraft/world/entity/Entity",
+            "isRemoved",
+            "()Z",
+            &[created],
+        )),
+        1
+    );
+    assert_eq!(
+        Host::int(host.probe.object_prop(created_handle, "removed")),
+        1
+    );
+    let uuid_a = host.call(
+        "net/minecraft/world/entity/Entity",
+        "getUUID",
+        "()Ljava/util/UUID;",
+        &[created],
+    );
+    let uuid_b = host.call(
+        "net/minecraft/world/entity/Entity",
+        "getUUID",
+        "()Ljava/util/UUID;",
+        &[created],
+    );
+    assert!(uuid_a.as_ref().is_some());
+    assert_eq!(uuid_a.as_ref(), uuid_b.as_ref());
+    assert_eq!(
+        host.probe.object_prop(created_handle, "uuid").as_ref(),
+        uuid_a.as_ref()
+    );
+    let id_a = Host::int(host.call(
+        "net/minecraft/world/entity/Entity",
+        "getId",
+        "()I",
+        &[created],
+    ));
+    assert!(id_a > 0);
+    assert_eq!(
+        Host::int(host.call(
+            "net/minecraft/world/entity/Entity",
+            "getId",
+            "()I",
+            &[created],
+        )),
+        id_a
+    );
+    assert_eq!(
+        Host::int(host.probe.object_prop(created_handle, "id")),
+        id_a
+    );
+    let other_entity = host.alloc_ref();
+    let id_b = Host::int(host.call(
+        "net/minecraft/world/entity/Entity",
+        "getId",
+        "()I",
+        &[other_entity],
+    ));
+    assert!(id_b > id_a);
+
+    let player = host.alloc_ref();
+    let player_handle = player.as_ref().expect("player handle");
+    host.probe
+        .set_object_prop(player_handle, "x", JValue::F64(-0.5));
+    host.probe
+        .set_object_prop(player_handle, "y", JValue::F64(70.9));
+    host.probe
+        .set_object_prop(player_handle, "z", JValue::F64(3.0));
+    let player_pos = host.call(
+        "net/minecraft/world/entity/player/Player",
+        "blockPosition",
+        "()Lnet/minecraft/core/BlockPos;",
+        &[player],
+    );
+    assert_eq!(Host::int(host.call(BLOCK_POS, "getX", "()I", &[player_pos])), -1);
+    assert_eq!(Host::int(host.call(BLOCK_POS, "getY", "()I", &[player_pos])), 70);
+    assert_eq!(Host::int(host.call(BLOCK_POS, "getZ", "()I", &[player_pos])), 3);
+
+    let hand_main = host.static_field(
+        "net/minecraft/world/InteractionHand",
+        "MAIN_HAND",
+        "Lnet/minecraft/world/InteractionHand;",
+    );
+    let hand_off = host.static_field(
+        "net/minecraft/world/InteractionHand",
+        "OFF_HAND",
+        "Lnet/minecraft/world/InteractionHand;",
+    );
+    let stack_main = host.alloc_ref();
+    host.call(ITEM_STACK, "<init>", "()V", &[stack_main]);
+    host.call(
+        ITEM_STACK,
+        "setCount",
+        "(I)V",
+        &[stack_main, JValue::I32(23)],
+    );
+    let stack_off = host.alloc_ref();
+    host.call(ITEM_STACK, "<init>", "()V", &[stack_off]);
+    host.call(
+        ITEM_STACK,
+        "setCount",
+        "(I)V",
+        &[stack_off, JValue::I32(3)],
+    );
+    let living = host.alloc_ref();
+    host.call(
+        "net/minecraft/world/entity/LivingEntity",
+        "setItemInHand",
+        "(Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/item/ItemStack;)V",
+        &[living, hand_off, stack_off],
+    );
+    assert_eq!(
+        host.call(
+            "net/minecraft/world/entity/LivingEntity",
+            "getOffhandItem",
+            "()Lnet/minecraft/world/item/ItemStack;",
+            &[living],
+        )
+        .as_ref(),
+        stack_off.as_ref()
+    );
+    assert_eq!(
+        host.call(
+            "net/minecraft/world/entity/LivingEntity",
+            "getItemInHand",
+            "(Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/item/ItemStack;",
+            &[living, hand_off],
+        )
+        .as_ref(),
+        stack_off.as_ref()
+    );
+    host.call(
+        "net/minecraft/world/entity/LivingEntity",
+        "setItemInHand",
+        "(Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/item/ItemStack;)V",
+        &[living, hand_main, stack_main],
+    );
+    assert_eq!(
+        host.call(
+            "net/minecraft/world/entity/LivingEntity",
+            "getMainHandItem",
+            "()Lnet/minecraft/world/item/ItemStack;",
+            &[living],
+        )
+        .as_ref(),
+        stack_main.as_ref()
+    );
+    assert_eq!(
+        host.call(
+            "net/minecraft/world/entity/LivingEntity",
+            "getItemInHand",
+            "(Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/item/ItemStack;",
+            &[living, hand_main],
+        )
+        .as_ref(),
+        stack_main.as_ref()
+    );
+    host.call(
+        "net/minecraft/world/entity/player/Player",
+        "setItemInHand",
+        "(Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/item/ItemStack;)V",
+        &[player, hand_off, stack_off],
+    );
+    assert_eq!(
+        host.call(
+            "net/minecraft/world/entity/player/Player",
+            "getOffhandItem",
+            "()Lnet/minecraft/world/item/ItemStack;",
+            &[player],
+        )
+        .as_ref(),
+        stack_off.as_ref()
+    );
+    assert_eq!(
+        host.call(
+            "net/minecraft/world/entity/player/Player",
+            "getItemInHand",
+            "(Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/item/ItemStack;",
+            &[player, hand_off],
+        )
+        .as_ref(),
+        stack_off.as_ref()
+    );
+
+    let inventory = host.call(
+        "net/minecraft/world/entity/player/Player",
+        "getInventory",
+        "()Lnet/minecraft/world/entity/player/Inventory;",
+        &[player],
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "net/minecraft/world/entity/player/Inventory",
+            "getContainerSize",
+            "()I",
+            &[inventory],
+        )),
+        36
+    );
+    let drop_stack = host.alloc_ref();
+    host.call(ITEM_STACK, "<init>", "()V", &[drop_stack]);
+    host.call(
+        ITEM_STACK,
+        "setCount",
+        "(I)V",
+        &[drop_stack, JValue::I32(12)],
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "net/minecraft/world/entity/player/Inventory",
+            "add",
+            "(Lnet/minecraft/world/item/ItemStack;)Z",
+            &[inventory, drop_stack],
+        )),
+        1
+    );
+    let slot_zero = host.call(
+        "net/minecraft/world/entity/player/Inventory",
+        "getItem",
+        "(I)Lnet/minecraft/world/item/ItemStack;",
+        &[inventory, JValue::I32(0)],
+    );
+    assert_eq!(slot_zero.as_ref(), drop_stack.as_ref());
+    assert_eq!(
+        Host::int(host.call(ITEM_STACK, "getCount", "()I", &[slot_zero])),
+        12
+    );
+    let removed_part = host.call(
+        "net/minecraft/world/entity/player/Inventory",
+        "removeItem",
+        "(II)Lnet/minecraft/world/item/ItemStack;",
+        &[inventory, JValue::I32(0), JValue::I32(5)],
+    );
+    assert_eq!(
+        Host::int(host.call(ITEM_STACK, "getCount", "()I", &[removed_part])),
+        5
+    );
+    let remaining = host.call(
+        "net/minecraft/world/entity/player/Inventory",
+        "getItem",
+        "(I)Lnet/minecraft/world/item/ItemStack;",
+        &[inventory, JValue::I32(0)],
+    );
+    assert_eq!(
+        Host::int(host.call(ITEM_STACK, "getCount", "()I", &[remaining])),
+        7
+    );
+    let removed_rest = host.call(
+        "net/minecraft/world/entity/player/Inventory",
+        "removeItem",
+        "(II)Lnet/minecraft/world/item/ItemStack;",
+        &[inventory, JValue::I32(0), JValue::I32(99)],
+    );
+    assert_eq!(
+        Host::int(host.call(ITEM_STACK, "getCount", "()I", &[removed_rest])),
+        7
+    );
+    let emptied = host.call(
+        "net/minecraft/world/entity/player/Inventory",
+        "getItem",
+        "(I)Lnet/minecraft/world/item/ItemStack;",
+        &[inventory, JValue::I32(0)],
+    );
+    assert_eq!(
+        Host::int(host.call(ITEM_STACK, "getCount", "()I", &[emptied])),
+        0
+    );
+    let set_stack = host.alloc_ref();
+    host.call(ITEM_STACK, "<init>", "()V", &[set_stack]);
+    host.call(
+        ITEM_STACK,
+        "setCount",
+        "(I)V",
+        &[set_stack, JValue::I32(33)],
+    );
+    host.call(
+        "net/minecraft/world/entity/player/Inventory",
+        "setItem",
+        "(ILnet/minecraft/world/item/ItemStack;)V",
+        &[inventory, JValue::I32(7), set_stack],
+    );
+    assert_eq!(
+        host.call(
+            "net/minecraft/world/entity/player/Inventory",
+            "getItem",
+            "(I)Lnet/minecraft/world/item/ItemStack;",
+            &[inventory, JValue::I32(7)],
+        )
+        .as_ref(),
+        set_stack.as_ref()
+    );
+
+    let mob = host.alloc_ref();
+    let mob_handle = mob.as_ref().expect("mob handle");
+    assert_eq!(
+        Host::double(host.call(
+            "net/minecraft/world/entity/LivingEntity",
+            "getHealth",
+            "()F",
+            &[mob],
+        )),
+        20.0
+    );
+    host.call(
+        "net/minecraft/world/entity/LivingEntity",
+        "setHealth",
+        "(F)V",
+        &[mob, JValue::F64(15.5)],
+    );
+    assert_eq!(
+        Host::double(host.call(
+            "net/minecraft/world/entity/LivingEntity",
+            "getHealth",
+            "()F",
+            &[mob],
+        )),
+        15.5
+    );
+    host.call(
+        "net/minecraft/world/entity/LivingEntity",
+        "heal",
+        "(F)V",
+        &[mob, JValue::F64(3.25)],
+    );
+    assert_eq!(
+        Host::double(host.call(
+            "net/minecraft/world/entity/LivingEntity",
+            "getHealth",
+            "()F",
+            &[mob],
+        )),
+        18.75
+    );
+    let damage_source = host.alloc_ref();
+    assert_eq!(
+        Host::int(host.call(
+            "net/minecraft/world/entity/LivingEntity",
+            "hurt",
+            "(Lnet/minecraft/world/damagesource/DamageSource;F)Z",
+            &[mob, damage_source, JValue::F64(5.5)],
+        )),
+        1
+    );
+    assert_eq!(
+        Host::double(host.call(
+            "net/minecraft/world/entity/LivingEntity",
+            "getHealth",
+            "()F",
+            &[mob],
+        )),
+        13.25
+    );
+    assert_eq!(
+        host.probe
+            .object_prop(mob_handle, "last_damage_source")
+            .as_ref(),
+        damage_source.as_ref()
+    );
+    assert_eq!(
+        Host::double(host.probe.object_prop(mob_handle, "last_damage")),
+        5.5
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "net/minecraft/world/entity/LivingEntity",
+            "hurt",
+            "(Lnet/minecraft/world/damagesource/DamageSource;F)Z",
+            &[mob, damage_source, JValue::F64(100.0)],
+        )),
+        1
+    );
+    assert_eq!(
+        Host::double(host.call(
+            "net/minecraft/world/entity/LivingEntity",
+            "getHealth",
+            "()F",
+            &[mob],
+        )),
+        0.0
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "net/minecraft/world/entity/LivingEntity",
+            "hurt",
+            "(Lnet/minecraft/world/damagesource/DamageSource;F)Z",
+            &[mob, damage_source, JValue::F64(1.0)],
+        )),
+        0
+    );
+    host.call(
+        "net/minecraft/world/entity/LivingEntity",
+        "heal",
+        "(F)V",
+        &[mob, JValue::F64(10.0)],
+    );
+    assert_eq!(
+        Host::double(host.call(
+            "net/minecraft/world/entity/LivingEntity",
+            "getHealth",
+            "()F",
+            &[mob],
+        )),
+        0.0
+    );
+
+    let server_player = host.alloc_ref();
+    let server_player_handle = server_player.as_ref().expect("server player handle");
+    let text_one = host.string("system-one");
+    let component_one = host.call(
+        "net/minecraft/network/chat/Component",
+        "literal",
+        "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;",
+        &[text_one],
+    );
+    host.call(
+        "net/minecraft/server/level/ServerPlayer",
+        "sendSystemMessage",
+        "(Lnet/minecraft/network/chat/Component;)V",
+        &[server_player, component_one],
+    );
+    assert_eq!(
+        host.probe
+            .object_prop(server_player_handle, "chat_message")
+            .as_ref(),
+        component_one.as_ref()
+    );
+    assert_eq!(
+        Host::int(host.probe.object_prop(server_player_handle, "chat_message_count")),
+        1
+    );
+    let text_two = host.string("system-two");
+    let component_two = host.call(
+        "net/minecraft/network/chat/Component",
+        "literal",
+        "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;",
+        &[text_two],
+    );
+    host.call(
+        "net/minecraft/server/level/ServerPlayer",
+        "sendSystemMessage",
+        "(Lnet/minecraft/network/chat/Component;)V",
+        &[server_player, component_two],
+    );
+    assert_eq!(
+        host.probe
+            .object_prop(server_player_handle, "chat_message")
+            .as_ref(),
+        component_two.as_ref()
+    );
+    assert_eq!(
+        Host::int(host.probe.object_prop(server_player_handle, "chat_message_count")),
+        2
+    );
+
+    let text_three = host.string("client-chat");
+    let component_three = host.call(
+        "net/minecraft/network/chat/Component",
+        "literal",
+        "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;",
+        &[text_three],
+    );
+    host.call(
+        "net/minecraft/world/entity/player/Player",
+        "displayClientMessage",
+        "(Lnet/minecraft/network/chat/Component;Z)V",
+        &[player, component_three, JValue::I32(0)],
+    );
+    assert_eq!(
+        host.probe
+            .object_prop(player_handle, "chat_message")
+            .as_ref(),
+        component_three.as_ref()
+    );
+    assert_eq!(
+        Host::int(host.probe.object_prop(player_handle, "chat_message_count")),
+        1
+    );
+    let text_four = host.string("client-action-bar");
+    let component_four = host.call(
+        "net/minecraft/network/chat/Component",
+        "literal",
+        "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;",
+        &[text_four],
+    );
+    host.call(
+        "net/minecraft/world/entity/player/Player",
+        "displayClientMessage",
+        "(Lnet/minecraft/network/chat/Component;Z)V",
+        &[player, component_four, JValue::I32(1)],
+    );
+    assert_eq!(
+        host.probe
+            .object_prop(player_handle, "action_bar_message")
+            .as_ref(),
+        component_four.as_ref()
+    );
+    assert_eq!(
+        Host::int(host.probe.object_prop(player_handle, "action_bar_count")),
+        1
+    );
+    assert_eq!(
+        host.probe
+            .object_prop(player_handle, "chat_message")
+            .as_ref(),
+        component_three.as_ref()
+    );
+}
+
+#[test]
+fn wave3_world_chunk_and_random_host_boundaries_are_stateful() {
+    let mut host = Host::new();
+    let level = host.alloc_ref();
+    let level_handle = level.as_ref().expect("level handle");
+    let random_a = host.call(
+        LEVEL,
+        "getRandom",
+        "()Lnet/minecraft/util/RandomSource;",
+        &[level],
+    );
+    let random_b = host.call(
+        LEVEL,
+        "getRandom",
+        "()Lnet/minecraft/util/RandomSource;",
+        &[level],
+    );
+    assert!(random_a.as_ref().is_some());
+    assert_eq!(random_a.as_ref(), random_b.as_ref());
+    assert_eq!(
+        host.probe.object_prop(level_handle, "random").as_ref(),
+        random_a.as_ref()
+    );
+    host.call(
+        "net/minecraft/util/RandomSource",
+        "setSeed",
+        "(J)V",
+        &[random_a, JValue::I64(1234567)],
+    );
+    let draw_a = Host::int(host.call(
+        "net/minecraft/util/RandomSource",
+        "nextInt",
+        "(I)I",
+        &[random_a, JValue::I32(1000)],
+    ));
+    let draw_b = Host::int(host.call(
+        "net/minecraft/util/RandomSource",
+        "nextInt",
+        "(I)I",
+        &[random_a, JValue::I32(1000)],
+    ));
+    assert!((0..1000).contains(&draw_a));
+    host.call(
+        "net/minecraft/util/RandomSource",
+        "setSeed",
+        "(J)V",
+        &[random_b, JValue::I64(1234567)],
+    );
+    let draw_c = Host::int(host.call(
+        "net/minecraft/util/RandomSource",
+        "nextInt",
+        "(I)I",
+        &[random_b, JValue::I32(1000)],
+    ));
+    let draw_d = Host::int(host.call(
+        "net/minecraft/util/RandomSource",
+        "nextInt",
+        "(I)I",
+        &[random_b, JValue::I32(1000)],
+    ));
+    assert_eq!(draw_a, draw_c);
+    assert_eq!(draw_b, draw_d);
+    let _ = Host::int(host.call(
+        "net/minecraft/util/RandomSource",
+        "nextInt",
+        "()I",
+        &[random_a],
+    ));
+    let float_value = Host::double(host.call(
+        "net/minecraft/util/RandomSource",
+        "nextFloat",
+        "()F",
+        &[random_a],
+    ));
+    assert!((0.0..1.0).contains(&float_value));
+    let double_value = Host::double(host.call(
+        "net/minecraft/util/RandomSource",
+        "nextDouble",
+        "()D",
+        &[random_a],
+    ));
+    assert!((0.0..1.0).contains(&double_value));
+    let bool_value = Host::int(host.call(
+        "net/minecraft/util/RandomSource",
+        "nextBoolean",
+        "()Z",
+        &[random_a],
+    ));
+    assert!(bool_value == 0 || bool_value == 1);
+
+    let server_level = host.alloc_ref();
+    let chunk_source = host.call(
+        SERVER_LEVEL,
+        "getChunkSource",
+        "()Lnet/minecraft/server/level/ServerChunkCache;",
+        &[server_level],
+    );
+    let chunk_source_again = host.call(
+        SERVER_LEVEL,
+        "getChunkSource",
+        "()Lnet/minecraft/server/level/ServerChunkCache;",
+        &[server_level],
+    );
+    assert!(chunk_source.as_ref().is_some());
+    assert_eq!(chunk_source.as_ref(), chunk_source_again.as_ref());
+    let chunk_source_handle = chunk_source.as_ref().expect("chunk source handle");
+    assert_eq!(
+        host.probe.object_prop(chunk_source_handle, "level").as_ref(),
+        server_level.as_ref()
+    );
+    let level_chunk_source = host.call(
+        LEVEL,
+        "getChunkSource",
+        "()Lnet/minecraft/world/level/chunk/ChunkSource;",
+        &[server_level],
+    );
+    assert_eq!(level_chunk_source.as_ref(), chunk_source.as_ref());
+
+    let pos = new_block_pos(&mut host, 17, 64, -1);
+    let other_pos = new_block_pos(&mut host, 0, 64, 0);
+    let state = new_block_state(&mut host);
+    assert_eq!(
+        Host::int(host.call(
+            LEVEL,
+            "hasChunk",
+            "(II)Z",
+            &[level, JValue::I32(1), JValue::I32(-1)],
+        )),
+        0
+    );
+    assert_eq!(
+        Host::int(host.call(
+            LEVEL,
+            "isLoaded",
+            "(Lnet/minecraft/core/BlockPos;)Z",
+            &[level, pos],
+        )),
+        0
+    );
+    assert_eq!(
+        Host::int(host.call(
+            LEVEL,
+            "setBlockAndUpdate",
+            "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)Z",
+            &[level, pos, state],
+        )),
+        1
+    );
+    assert_eq!(
+        Host::int(host.call(
+            LEVEL,
+            "hasChunk",
+            "(II)Z",
+            &[level, JValue::I32(1), JValue::I32(-1)],
+        )),
+        1
+    );
+    assert_eq!(
+        Host::int(host.call(
+            LEVEL,
+            "hasChunk",
+            "(II)Z",
+            &[level, JValue::I32(0), JValue::I32(0)],
+        )),
+        0
+    );
+    assert_eq!(
+        Host::int(host.call(
+            LEVEL,
+            "isLoaded",
+            "(Lnet/minecraft/core/BlockPos;)Z",
+            &[level, pos],
+        )),
+        1
+    );
+    assert_eq!(
+        Host::int(host.call(
+            LEVEL,
+            "isLoaded",
+            "(Lnet/minecraft/core/BlockPos;)Z",
+            &[level, other_pos],
+        )),
+        0
+    );
+    let stored = host.call(
+        LEVEL,
+        "getBlockState",
+        "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;",
+        &[level, pos],
+    );
+    assert_eq!(stored.as_ref(), state.as_ref());
+    assert_eq!(
+        Host::int(host.call(
+            LEVEL,
+            "removeBlock",
+            "(Lnet/minecraft/core/BlockPos;Z)Z",
+            &[level, pos, JValue::I32(0)],
+        )),
+        1
+    );
+    assert_eq!(
+        Host::int(host.call(
+            LEVEL,
+            "removeBlock",
+            "(Lnet/minecraft/core/BlockPos;Z)Z",
+            &[level, pos, JValue::I32(0)],
+        )),
+        0
+    );
+    let after_remove = host.call(
+        LEVEL,
+        "getBlockState",
+        "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;",
+        &[level, pos],
+    );
+    assert_ne!(after_remove.as_ref(), state.as_ref());
+}
+
+#[test]
+fn wave3_bytebuf_codecs_operations_and_maps_are_stateful() {
+    let mut host = Host::new();
+    let base = host.static_field(
+        "net/minecraft/network/codec/ByteBufCodecs",
+        "VAR_INT",
+        "Lnet/minecraft/network/codec/StreamCodec;",
+    );
+    let string_codec = host.static_field(
+        "net/minecraft/network/codec/ByteBufCodecs",
+        "STRING_UTF8",
+        "Lnet/minecraft/network/codec/StreamCodec;",
+    );
+
+    let list_op = host.call(
+        "net/minecraft/network/codec/ByteBufCodecs",
+        "list",
+        "()Lnet/minecraft/network/codec/StreamCodec$CodecOperation;",
+        &[],
+    );
+    let list_op_handle = list_op.as_ref().expect("list operation");
+    assert_eq!(
+        host.text(host.probe.object_prop(list_op_handle, "codec_operation")),
+        "list"
+    );
+    let list_codec = host.call(
+        STREAM_CODEC,
+        "apply",
+        "(Lnet/minecraft/network/codec/StreamCodec$CodecOperation;)Lnet/minecraft/network/codec/StreamCodec;",
+        &[base, list_op],
+    );
+    assert!(list_codec.as_ref().is_some());
+    assert_ne!(list_codec.as_ref(), base.as_ref());
+    let values = host.alloc_ref();
+    host.call("java/util/ArrayList", "<init>", "()V", &[values]);
+    for value in [11, 22, 33] {
+        assert_eq!(
+            Host::int(host.call(
+                "java/util/ArrayList",
+                "add",
+                "(Ljava/lang/Object;)Z",
+                &[values, JValue::I32(value)],
+            )),
+            1
+        );
+    }
+    let buf = new_byte_buf(&mut host);
+    host.call(
+        STREAM_CODEC,
+        "encode",
+        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        &[list_codec, buf, values],
+    );
+    let decoded = host.call(
+        STREAM_CODEC,
+        "decode",
+        "(Ljava/lang/Object;)Ljava/lang/Object;",
+        &[list_codec, buf],
+    );
+    assert_eq!(
+        Host::int(host.call("java/util/List", "size", "()I", &[decoded])),
+        3
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "java/util/List",
+            "get",
+            "(I)Ljava/lang/Object;",
+            &[decoded, JValue::I32(0)],
+        )),
+        11
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "java/util/List",
+            "get",
+            "(I)Ljava/lang/Object;",
+            &[decoded, JValue::I32(2)],
+        )),
+        33
+    );
+
+    let list_max_op = host.call(
+        "net/minecraft/network/codec/ByteBufCodecs",
+        "list",
+        "(I)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;",
+        &[JValue::I32(7)],
+    );
+    let list_max_handle = list_max_op.as_ref().expect("bounded list operation");
+    assert_eq!(
+        Host::int(host.probe.object_prop(list_max_handle, "max")),
+        7
+    );
+    let list_max_codec = host.call(
+        STREAM_CODEC,
+        "apply",
+        "(Lnet/minecraft/network/codec/StreamCodec$CodecOperation;)Lnet/minecraft/network/codec/StreamCodec;",
+        &[base, list_max_op],
+    );
+    let list_max_codec_handle = list_max_codec.as_ref().expect("bounded list codec");
+    assert_eq!(
+        Host::int(host.probe.object_prop(list_max_codec_handle, "max")),
+        7
+    );
+    let values_two = host.alloc_ref();
+    host.call("java/util/ArrayList", "<init>", "()V", &[values_two]);
+    for value in [5, 6] {
+        host.call(
+            "java/util/ArrayList",
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[values_two, JValue::I32(value)],
+        );
+    }
+    let buf_two = new_byte_buf(&mut host);
+    host.call(
+        STREAM_CODEC,
+        "encode",
+        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        &[list_max_codec, buf_two, values_two],
+    );
+    let decoded_two = host.call(
+        STREAM_CODEC,
+        "decode",
+        "(Ljava/lang/Object;)Ljava/lang/Object;",
+        &[list_max_codec, buf_two],
+    );
+    assert_eq!(
+        Host::int(host.call("java/util/List", "size", "()I", &[decoded_two])),
+        2
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "java/util/List",
+            "get",
+            "(I)Ljava/lang/Object;",
+            &[decoded_two, JValue::I32(1)],
+        )),
+        6
+    );
+
+    let factory = host.alloc_ref();
+    let collection_op = host.call(
+        "net/minecraft/network/codec/ByteBufCodecs",
+        "collection",
+        "(Ljava/util/function/IntFunction;)Lnet/minecraft/network/codec/StreamCodec$CodecOperation;",
+        &[factory],
+    );
+    let collection_op_handle = collection_op.as_ref().expect("collection operation");
+    assert_eq!(
+        host.probe
+            .object_prop(collection_op_handle, "factory")
+            .as_ref(),
+        factory.as_ref()
+    );
+    let collection_codec = host.call(
+        STREAM_CODEC,
+        "apply",
+        "(Lnet/minecraft/network/codec/StreamCodec$CodecOperation;)Lnet/minecraft/network/codec/StreamCodec;",
+        &[base, collection_op],
+    );
+    let values_three = host.alloc_ref();
+    host.call("java/util/ArrayList", "<init>", "()V", &[values_three]);
+    for value in [9, 10] {
+        host.call(
+            "java/util/ArrayList",
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[values_three, JValue::I32(value)],
+        );
+    }
+    let buf_three = new_byte_buf(&mut host);
+    host.call(
+        STREAM_CODEC,
+        "encode",
+        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        &[collection_codec, buf_three, values_three],
+    );
+    let decoded_three = host.call(
+        STREAM_CODEC,
+        "decode",
+        "(Ljava/lang/Object;)Ljava/lang/Object;",
+        &[collection_codec, buf_three],
+    );
+    assert_eq!(
+        Host::int(host.call("java/util/List", "size", "()I", &[decoded_three])),
+        2
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "java/util/List",
+            "get",
+            "(I)Ljava/lang/Object;",
+            &[decoded_three, JValue::I32(0)],
+        )),
+        9
+    );
+
+    let optional_codec = host.call(
+        "net/minecraft/network/codec/ByteBufCodecs",
+        "optional",
+        "(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;",
+        &[base],
+    );
+    let buf_four = new_byte_buf(&mut host);
+    host.call(
+        STREAM_CODEC,
+        "encode",
+        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        &[optional_codec, buf_four, JValue::I32(55)],
+    );
+    assert_eq!(
+        Host::int(host.call(
+            STREAM_CODEC,
+            "decode",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            &[optional_codec, buf_four],
+        )),
+        55
+    );
+    let buf_five = new_byte_buf(&mut host);
+    host.call(
+        STREAM_CODEC,
+        "encode",
+        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        &[optional_codec, buf_five, JValue::Null],
+    );
+    assert!(host
+        .call(
+            STREAM_CODEC,
+            "decode",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            &[optional_codec, buf_five],
+        )
+        .as_ref()
+        .is_none());
+
+    let map_codec = host.call(
+        "net/minecraft/network/codec/ByteBufCodecs",
+        "map",
+        "(Ljava/util/function/IntFunction;Lnet/minecraft/network/codec/StreamCodec;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;",
+        &[JValue::Null, string_codec, base],
+    );
+    let map = host.alloc_ref();
+    host.call("java/util/HashMap", "<init>", "()V", &[map]);
+    let key_a = host.string("alpha");
+    let key_b = host.string("beta");
+    host.call(
+        "java/util/Map",
+        "put",
+        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        &[map, key_a, JValue::I32(42)],
+    );
+    host.call(
+        "java/util/Map",
+        "put",
+        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        &[map, key_b, JValue::I32(7)],
+    );
+    let buf_six = new_byte_buf(&mut host);
+    host.call(
+        STREAM_CODEC,
+        "encode",
+        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        &[map_codec, buf_six, map],
+    );
+    let decoded_map = host.call(
+        STREAM_CODEC,
+        "decode",
+        "(Ljava/lang/Object;)Ljava/lang/Object;",
+        &[map_codec, buf_six],
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "java/util/Map",
+            "get",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            &[decoded_map, key_a],
+        )),
+        42
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "java/util/Map",
+            "get",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            &[decoded_map, key_b],
+        )),
+        7
+    );
+
+    let codec = host.static_field(
+        "com/mojang/serialization/Codec",
+        "STRING",
+        "Lcom/mojang/serialization/Codec;",
+    );
+    let from_codec = host.call(
+        "net/minecraft/network/codec/ByteBufCodecs",
+        "fromCodec",
+        "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;",
+        &[codec],
+    );
+    let payload_one = host.string("payload-one");
+    let buf_seven = new_byte_buf(&mut host);
+    host.call(
+        STREAM_CODEC,
+        "encode",
+        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        &[from_codec, buf_seven, payload_one],
+    );
+    let decoded_one = host.call(
+        STREAM_CODEC,
+        "decode",
+        "(Ljava/lang/Object;)Ljava/lang/Object;",
+        &[from_codec, buf_seven],
+    );
+    assert_eq!(host.text(decoded_one), "payload-one");
+
+    let from_registries = host.call(
+        "net/minecraft/network/codec/ByteBufCodecs",
+        "fromCodecWithRegistries",
+        "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;",
+        &[codec],
+    );
+    let from_registries_handle = from_registries.as_ref().expect("registries codec");
+    assert_eq!(
+        Host::int(host.probe.object_prop(from_registries_handle, "with_registries")),
+        1
+    );
+    let payload_two = host.string("payload-two");
+    let buf_eight = new_byte_buf(&mut host);
+    host.call(
+        STREAM_CODEC,
+        "encode",
+        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        &[from_registries, buf_eight, payload_two],
+    );
+    let decoded_two = host.call(
+        STREAM_CODEC,
+        "decode",
+        "(Ljava/lang/Object;)Ljava/lang/Object;",
+        &[from_registries, buf_eight],
+    );
+    assert_eq!(host.text(decoded_two), "payload-two");
+
+    let registry_key = host.static_field(
+        "net/minecraft/core/registries/Registries",
+        "ITEM",
+        "Lnet/minecraft/resources/ResourceKey;",
+    );
+    let registry_codec = host.call(
+        "net/minecraft/network/codec/ByteBufCodecs",
+        "registry",
+        "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;",
+        &[registry_key],
+    );
+    let registry_codec_handle = registry_codec.as_ref().expect("registry codec");
+    assert_eq!(
+        host.probe
+            .object_prop(registry_codec_handle, "registry_key")
+            .as_ref(),
+        registry_key.as_ref()
+    );
+    let buf_nine = new_byte_buf(&mut host);
+    host.call(
+        STREAM_CODEC,
+        "encode",
+        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        &[registry_codec, buf_nine, JValue::Null],
+    );
+    assert!(host
+        .call(
+            STREAM_CODEC,
+            "decode",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            &[registry_codec, buf_nine],
+        )
+        .as_ref()
+        .is_none());
+}
