@@ -6,6 +6,7 @@
 use mchyper_jvmrt::classloader::ModClassLoader;
 use mchyper_jvmrt::heap::JValue;
 use mchyper_jvmrt::mc_thunks::McRuntime;
+use mchyper_jvmrt::mod_shims::register_default_mod_shims;
 use mchyper_jvmrt::platform_loader::PlatformClassIndex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1003,4 +1004,129 @@ fn real_library_bytecode_bridges_into_jdk_intrinsics() {
             .loaded_class("com/google/common/math/MathPreconditions")
             .is_some()
     );
+}
+
+fn real_minecraft_jar_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
+    let dir = home
+        .join(".mmt")
+        .join("packs")
+        .join("minecraft")
+        .join("1.21.1");
+    (dir.join("server-mojang.jar").is_file()).then_some(dir)
+}
+
+#[test]
+fn real_joml_and_minecraft_pure_java_bytecode_lifts_with_zero_manual_shims() {
+    let Some(minecraft) = real_minecraft_jar_dir() else {
+        eprintln!("skipping real JOML/Minecraft bytecode proof: server-mojang.jar absent");
+        return;
+    };
+    let Some(libraries) = real_libraries_dir() else {
+        eprintln!(
+            "skipping real JOML/Minecraft bytecode proof: NeoForge 21.1.267 libraries directory absent"
+        );
+        return;
+    };
+    let index = Arc::new(PlatformClassIndex::from_dirs(&[
+        minecraft.as_path(),
+        libraries.as_path(),
+    ]));
+    assert!(
+        index.contains("org/joml/Vector3f"),
+        "JOML Vector3f must be indexed from the real libraries"
+    );
+    assert!(
+        index.contains("net/minecraft/util/Mth"),
+        "Minecraft Mth must be indexed from server-mojang.jar"
+    );
+    assert!(
+        index.contains("net/minecraft/client/gui/GuiGraphics"),
+        "GuiGraphics must be indexed from server-mojang.jar"
+    );
+
+    let mut loader = ModClassLoader::new();
+    let shim_count = register_default_mod_shims(&mut loader);
+    assert!(shim_count >= 100);
+    let keys = loader.registered_shim_keys();
+    assert!(
+        !keys.iter().any(|(owner, _, _)| owner == "org/joml/Vector3f"),
+        "org/joml/Vector3f must have zero manual shims"
+    );
+    assert!(
+        !keys
+            .iter()
+            .any(|(owner, _, _)| owner == "net/minecraft/client/gui/GuiGraphics"),
+        "net/minecraft/client/gui/GuiGraphics must have zero manual shims"
+    );
+    assert!(
+        !keys
+            .iter()
+            .any(|(owner, _, _)| owner.starts_with("org/joml/")),
+        "no JOML shims may be registered; pure-Java JOML lifts from real bytecode"
+    );
+    assert!(
+        !keys
+            .iter()
+            .any(|(owner, _, _)| owner.starts_with("net/minecraft/client/gui/")),
+        "client GUI shims must not exist in the dedicated server runtime"
+    );
+    loader.set_platform_index(Arc::clone(&index));
+    let mut rt = McRuntime::new();
+
+    // Real unmodified JOML Vector3f bytecode: new Vector3f(3, 4, 0).length().
+    let vector = loader
+        .new_instance("org/joml/Vector3f", &mut rt)
+        .expect("allocate real org/joml/Vector3f");
+    loader
+        .invoke_virtual(
+            vector,
+            "<init>",
+            "(FFF)V",
+            &[JValue::F64(3.0), JValue::F64(4.0), JValue::F64(0.0)],
+            &mut rt,
+        )
+        .expect("Vector3f(float,float,float) constructor");
+    let length = loader
+        .invoke_virtual(vector, "length", "()F", &[], &mut rt)
+        .expect("Vector3f.length()")
+        .and_then(|value| value.as_f64())
+        .expect("Vector3f.length() returns float");
+    assert!(
+        (length - 5.0).abs() < 1e-4,
+        "Vector3f(3,4,0).length() = {length}, expected 5.0"
+    );
+    assert!(
+        loader.loaded_class("org/joml/Vector3f").is_some(),
+        "JOML Vector3f was lifted from the real library jar"
+    );
+
+    // Real unmodified Minecraft Mth bytecode lifted from server-mojang.jar.
+    let clamped = loader
+        .invoke_static(
+            "net/minecraft/util/Mth",
+            "clamp",
+            "(III)I",
+            &[JValue::I32(99), JValue::I32(0), JValue::I32(10)],
+            &mut rt,
+        )
+        .expect("Mth.clamp(99, 0, 10)");
+    assert_eq!(clamped, Some(JValue::I32(10)));
+    let floored = loader
+        .invoke_static(
+            "net/minecraft/util/Mth",
+            "floor",
+            "(D)I",
+            &[JValue::F64(-1.25)],
+            &mut rt,
+        )
+        .expect("Mth.floor(-1.25)");
+    assert_eq!(floored, Some(JValue::I32(-2)));
+    eprintln!(
+        "real zero-shim JOML/MC proof: Vector3f(3,4,0).length()={length}, Mth.clamp=10, Mth.floor=-2, shims={shim_count}, lazy_classes={}",
+        loader.lazy_loaded_class_count()
+    );
+    assert!(loader.lazy_loaded_class_count() >= 2);
 }
