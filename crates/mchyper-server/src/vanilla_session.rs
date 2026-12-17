@@ -91,6 +91,11 @@ use mchyper_proto::neoforge_1_21_1::{
 use mchyper_proto::plugin_channel::{
     CustomPayloadPacket, decode_register_channels, encode_register_channels,
 };
+use mchyper_proto::recipe_1_21_1::{
+    COOKING_CATEGORY_MISC, CRAFTING_CATEGORY_MISC, Ingredient1211, ItemStack1211, Recipe1211,
+    RecipeHolder1211, ShapelessRecipe1211, SimpleCookingRecipe1211, StonecuttingRecipe1211,
+    UpdateRecipes1211S2C, starter_vanilla_1_21_1_recipes_with,
+};
 use mchyper_proto::vanilla_1_21_1::{
     AcknowledgeBlockChangeS2C, ChatCommandC2S, ChunkBatchFinishedS2C, ChunkBatchReceivedC2S,
     ChunkBatchStartS2C, ConfirmTeleportationC2S, GAME_EVENT_START_WAITING_FOR_LEVEL_CHUNKS,
@@ -2200,6 +2205,115 @@ fn build_update_recipes(registry: &PackContentRegistry) -> UpdateRecipesS2C {
     UpdateRecipesS2C { recipes }
 }
 
+fn vanilla_item_protocol_id(name: &str) -> Option<i32> {
+    crate::layouts_1_21_1::ITEM_REGISTRY
+        .iter()
+        .find(|(_, item_name)| *item_name == name)
+        .map(|(id, _)| *id)
+}
+
+/// Builds an exact Minecraft 1.21.1 `UpdateRecipes1211S2C` packet for real
+/// desktop clients (Vanilla 1.21.1 and NeoForge 21.1.267 + JEI), starting
+/// with core survival crafting/smelting recipes and appending real pack
+/// shapeless/cooking/stonecutting recipes whose items resolve in the
+/// 1.21.1 `minecraft:item` protocol registry.
+fn build_real_1_21_1_recipes(registry: &PackContentRegistry) -> UpdateRecipes1211S2C {
+    let mut packet =
+        starter_vanilla_1_21_1_recipes_with(vanilla_item_protocol_id).unwrap_or_default();
+    let mut seen_ids: BTreeSet<String> = packet.recipes.iter().map(|r| r.id.clone()).collect();
+    let mut appended = 0_usize;
+    for entry in &registry.recipes {
+        if appended >= MAX_SYNC_RECIPES {
+            break;
+        }
+        if !is_valid_namespaced(&entry.id) || seen_ids.contains(&entry.id) {
+            continue;
+        }
+        let Some(result_id) = vanilla_item_protocol_id(&entry.result_item) else {
+            continue;
+        };
+        let result_count = i32::try_from(entry.result_count.clamp(1, 64)).unwrap_or(1);
+        let result = ItemStack1211::new(result_id, result_count);
+        let ingredient_ids: Vec<i32> = entry
+            .ingredient_keys
+            .iter()
+            .filter(|k| !k.starts_with('#'))
+            .filter_map(|k| vanilla_item_protocol_id(k))
+            .collect();
+        if ingredient_ids.is_empty() || ingredient_ids.len() != entry.ingredient_keys.len() {
+            continue;
+        }
+        let recipe = match entry.recipe_type.as_str() {
+            "minecraft:crafting_shapeless" if ingredient_ids.len() <= 9 => {
+                Recipe1211::CraftingShapeless(ShapelessRecipe1211 {
+                    group: String::new(),
+                    category: CRAFTING_CATEGORY_MISC,
+                    ingredients: ingredient_ids
+                        .into_iter()
+                        .map(Ingredient1211::single)
+                        .collect(),
+                    result,
+                })
+            }
+            "minecraft:smelting" if ingredient_ids.len() == 1 => {
+                Recipe1211::Smelting(SimpleCookingRecipe1211 {
+                    group: String::new(),
+                    category: COOKING_CATEGORY_MISC,
+                    ingredient: Ingredient1211::single(ingredient_ids[0]),
+                    result,
+                    experience: 0.1,
+                    cooking_time: 200,
+                })
+            }
+            "minecraft:blasting" if ingredient_ids.len() == 1 => {
+                Recipe1211::Blasting(SimpleCookingRecipe1211 {
+                    group: String::new(),
+                    category: COOKING_CATEGORY_MISC,
+                    ingredient: Ingredient1211::single(ingredient_ids[0]),
+                    result,
+                    experience: 0.1,
+                    cooking_time: 100,
+                })
+            }
+            "minecraft:smoking" if ingredient_ids.len() == 1 => {
+                Recipe1211::Smoking(SimpleCookingRecipe1211 {
+                    group: String::new(),
+                    category: COOKING_CATEGORY_MISC,
+                    ingredient: Ingredient1211::single(ingredient_ids[0]),
+                    result,
+                    experience: 0.1,
+                    cooking_time: 100,
+                })
+            }
+            "minecraft:campfire_cooking" if ingredient_ids.len() == 1 => {
+                Recipe1211::CampfireCooking(SimpleCookingRecipe1211 {
+                    group: String::new(),
+                    category: COOKING_CATEGORY_MISC,
+                    ingredient: Ingredient1211::single(ingredient_ids[0]),
+                    result,
+                    experience: 0.1,
+                    cooking_time: 600,
+                })
+            }
+            "minecraft:stonecutting" if ingredient_ids.len() == 1 => {
+                Recipe1211::Stonecutting(StonecuttingRecipe1211 {
+                    group: String::new(),
+                    ingredient: Ingredient1211::single(ingredient_ids[0]),
+                    result,
+                })
+            }
+            _ => continue,
+        };
+        seen_ids.insert(entry.id.clone());
+        packet.recipes.push(RecipeHolder1211 {
+            id: entry.id.clone(),
+            recipe,
+        });
+        appended += 1;
+    }
+    packet
+}
+
 /// Records advertised channels on both the connection and the shared
 /// state, deduplicated in first-advertised order.
 fn record_negotiated_channels(
@@ -3312,17 +3426,21 @@ fn handle_play_join(
     if let Some(registry) = settings.content_registry.as_deref()
         && negotiated_sync_loader(&conn.negotiated_channels).is_some()
     {
-        // Real 1.21.1 desktop clients decode RecipeHolder.STREAM_CODEC
-        // numeric serializer IDs; an empty list ([0x00]) is exact 1.21.1
-        // wire format, while headless probes keep the WireRecipe format.
-        let recipes = if conn.saw_real_client_config {
-            UpdateRecipesS2C {
-                recipes: Vec::new(),
-            }
+        // Real 1.21.1 desktop clients decode exact RecipeHolder.STREAM_CODEC
+        // numeric serializer IDs; headless probes keep the WireRecipe format.
+        let sent = if conn.saw_real_client_config {
+            let real_recipes = build_real_1_21_1_recipes(registry);
+            trace_wire(format!(
+                "update_recipes_1_21_1 count={} user={}",
+                real_recipes.recipes.len(),
+                conn.username
+            ));
+            conn.writer.send(&real_recipes)
         } else {
-            build_update_recipes(registry)
+            let recipes = build_update_recipes(registry);
+            conn.writer.send(&recipes)
         };
-        if !conn.writer.send(&recipes) {
+        if !sent {
             return false;
         }
         if let Ok(mut guard) = state.lock() {
