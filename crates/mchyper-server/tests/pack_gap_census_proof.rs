@@ -162,12 +162,15 @@ fn whole_pack_census_ranks_platform_liftable_host_boundary_siblings_and_libs() {
     std::fs::write(libs_dir.join("platform-util.jar"), lib_jar).expect("write lib jar");
 
     // Mod A defines a sibling API class and calls FastMath (in libs),
-    // Level.getCapability (thin host boundary), client renderer (client-only),
-    // and registers a server config (`SubPack/general.toml`).
+    // java/nio/file/Files + java/lang/System (true irreducible native OS/IO boundary),
+    // Level.getCapability + ModContainer.registerConfig (pure-Java platform-liftable!),
+    // client renderer (client-only), and registers a server config (`SubPack/general.toml`).
     let mod_a_cls = build_minimal_class(
         "mod/alpha/AlphaApi",
         &[
             ("com/example/util/FastMath", "clamp", "(III)I"),
+            ("java/nio/file/Files", "exists", "(Ljava/lang/Object;)Z"),
+            ("java/lang/System", "nanoTime", "()J"),
             (
                 "net/minecraft/world/level/Level",
                 "getCapability",
@@ -223,8 +226,14 @@ fn whole_pack_census_ranks_platform_liftable_host_boundary_siblings_and_libs() {
     assert_eq!(census.lib_indexed_classes, 1);
     assert_eq!(census.refs_pack_sibling, 1, "Beta -> AlphaApi must resolve as sibling");
     assert_eq!(census.refs_client_only, 1, "Minecraft client call must be excluded from server gaps");
-    assert_eq!(census.refs_thin_host_boundary, 2, "Level.getCapability + ModContainer.registerConfig");
-    assert_eq!(census.refs_platform_liftable, 3, "FastMath x2 + RareHelper x1");
+    assert_eq!(
+        census.refs_thin_host_boundary, 2,
+        "Files.exists + System.nanoTime are true irreducible native OS/IO/clock boundaries"
+    );
+    assert_eq!(
+        census.refs_platform_liftable, 5,
+        "FastMath x2 + RareHelper x1 + Level.getCapability + ModContainer.registerConfig (pure-Java MC/NeoForge are liftable!)"
+    );
     assert_eq!(census.refs_platform_liftable_in_libs, 2, "FastMath is present in --libs");
 
     assert_eq!(census.top_liftable_classes[0].key, "com/example/util/FastMath");

@@ -16,6 +16,7 @@ pub mod mod_runtime;
 pub mod pack_gap_census;
 pub mod pack_runner;
 pub mod rcon;
+pub mod runtime_inventory;
 pub mod server;
 pub mod tick_engine;
 pub mod vanilla_session;

@@ -179,77 +179,12 @@ fn is_client_only_owner(owner: &str) -> bool {
         || owner.starts_with("javax/swing/")
 }
 
-/// Whether `owner` belongs to the thin stateful native host boundary that
-/// belongs in Rust (world/chunks/blocks/entities/capabilities/networking/
-/// registries/config/events/disk I/O/threading) rather than lifted Java.
+/// Whether `owner` belongs to the **true irreducible native/OS/kernel host
+/// boundary** (OS I/O, sockets, threads, clock, reflection/Unsafe, native
+/// transports) rather than pure-Java Minecraft/NeoForge/library bytecode that
+/// belongs in lifted Cranelift AOT.
 pub fn is_thin_host_boundary_owner(owner: &str) -> bool {
-    // Low-level OS / I/O / threading / reflection / process boundary.
-    if owner.starts_with("java/io/")
-        || owner.starts_with("java/nio/file/")
-        || owner.starts_with("java/nio/channels/")
-        || owner.starts_with("java/net/")
-        || owner.starts_with("java/lang/reflect/")
-        || owner.starts_with("java/lang/invoke/")
-        || owner.starts_with("java/util/concurrent/")
-        || matches!(
-            owner,
-            "java/lang/System"
-                | "java/lang/Runtime"
-                | "java/lang/Thread"
-                | "java/lang/Class"
-                | "java/lang/ClassLoader"
-        )
-    {
-        return true;
-    }
-
-    // Minecraft stateful server/world/entity/network/registry host boundary.
-    if owner.starts_with("net/minecraft/server/")
-        || owner.starts_with("net/minecraft/network/")
-        || owner.starts_with("net/minecraft/world/level/Level")
-        || owner.starts_with("net/minecraft/world/level/ServerLevel")
-        || owner.starts_with("net/minecraft/world/level/WorldGenLevel")
-        || owner.starts_with("net/minecraft/world/level/BlockGetter")
-        || owner.starts_with("net/minecraft/world/level/LevelAccessor")
-        || owner.starts_with("net/minecraft/world/level/LevelReader")
-        || owner.starts_with("net/minecraft/world/level/LevelWriter")
-        || owner.starts_with("net/minecraft/world/level/chunk/")
-        || owner.starts_with("net/minecraft/world/level/block/entity/")
-        || owner.starts_with("net/minecraft/world/level/storage/")
-        || owner.starts_with("net/minecraft/world/entity/")
-        || owner.starts_with("net/minecraft/world/inventory/")
-        || owner.starts_with("net/minecraft/world/Container")
-        || owner.starts_with("net/minecraft/core/Registry")
-        || owner.starts_with("net/minecraft/core/registries/")
-        || owner.starts_with("net/minecraft/commands/")
-    {
-        return true;
-    }
-
-    // Loader lifecycle / event bus / capability / network / config host boundary.
-    if owner.starts_with("net/neoforged/bus/")
-        || owner.starts_with("net/neoforged/fml/")
-        || owner.starts_with("net/neoforged/neoforge/capabilities/")
-        || owner.starts_with("net/neoforged/neoforge/items/")
-        || owner.starts_with("net/neoforged/neoforge/fluids/capability/")
-        || owner.starts_with("net/neoforged/neoforge/energy/")
-        || owner.starts_with("net/neoforged/neoforge/network/")
-        || owner.starts_with("net/neoforged/neoforge/registries/")
-        || owner.starts_with("net/neoforged/neoforge/event/")
-        || owner.starts_with("net/neoforged/neoforge/common/ModConfigSpec")
-        || owner.starts_with("net/minecraftforge/event")
-        || owner.starts_with("net/minecraftforge/fml/")
-        || owner.starts_with("net/minecraftforge/network/")
-        || owner.starts_with("net/minecraftforge/registries/")
-        || owner.starts_with("net/minecraftforge/common/capabilities/")
-        || owner.starts_with("net/fabricmc/fabric/api/networking/")
-        || owner.starts_with("net/fabricmc/fabric/api/event/")
-        || owner.starts_with("net/fabricmc/loader/")
-    {
-        return true;
-    }
-
-    false
+    crate::runtime_inventory::is_irreducible_native_boundary_owner(owner)
 }
 
 /// Whether `opcode` is supported by MC Hyper's pure-Rust bytecode interpreter.

@@ -25,6 +25,9 @@ use mchyper_server::pack_runner::{
     start_dropin_vanilla_multiplayer, start_dropin_vanilla_with_options, start_dropin_with_options,
 };
 use mchyper_server::rcon::{RconConfig, RconServer};
+use mchyper_server::runtime_inventory::{
+    RuntimeInventoryOptions, format_runtime_inventory_report, run_runtime_inventory,
+};
 use mchyper_server::server::{HyperServer, ServerConfig, serve};
 use mchyper_server::vanilla_session::{VanillaSessionConfig, VanillaSessionServer};
 use mchyper_server::world_store::WorldStore;
@@ -42,6 +45,7 @@ const SERVE_USAGE: &str = concat!(
     "       [--mod-jar <path> ...] [--libs-dir <dir> ...] [--live-tick] [--live-tick-ms <ms>] [--rcon-bind <addr>] [--rcon-password <secret>]\n",
     "       --doctor <pack-dir> [--map <map.jsonl>]\n",
     "       --gap-census <pack-or-mods-dir> [--libs <libs-dir> ...] [--top <n>] [--json <out.json>]\n",
+    "       --runtime-inventory [--mc-jar <jar> ...] [--libs <dir> ...] [--jmods <dir> ...] [--pack <dir>] [--top <n>]\n",
     "       --auto-map <pack-dir> (--out <jsonl-path> | --cache-dir <dir>) [--max-jars <n>]\n",
     "       --serve --pack <pack-dir> [--bind <addr>] [--vanilla] [--multiplayer] [--max-ticks <n>]\n",
     "       [--world <world-dir>] [--aot-limit <n>] [--aot-cache <dir>] [--auto-map-limit <n>]\n",
@@ -1280,6 +1284,50 @@ fn run_gap_census(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_runtime_inventory_cli(args: &[String]) -> ExitCode {
+    let mut opts = RuntimeInventoryOptions {
+        top_n: 15,
+        ..RuntimeInventoryOptions::default()
+    };
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        index += 1;
+        match arg {
+            "--mc-jar" | "--libs" | "--jmods" | "--pack" | "--top" => {
+                let Some(value) = args.get(index) else {
+                    return usage_error(&format!("missing value for {arg}"));
+                };
+                index += 1;
+                match arg {
+                    "--mc-jar" => opts.mc_jars.push(clean_cli_path(value)),
+                    "--libs" => opts.libs_dirs.push(clean_cli_path(value)),
+                    "--jmods" => opts.jmod_dirs.push(clean_cli_path(value)),
+                    "--pack" => opts.pack_dir = Some(clean_cli_path(value)),
+                    "--top" => match value.parse::<usize>() {
+                        Ok(n) if n > 0 => opts.top_n = n,
+                        _ => return usage_error(&format!("invalid --top value: {value}")),
+                    },
+                    _ => {}
+                }
+            }
+            flag => return usage_error(&format!("unknown --runtime-inventory flag: {flag}")),
+        }
+    }
+    if opts.mc_jars.is_empty()
+        && opts.libs_dirs.is_empty()
+        && opts.jmod_dirs.is_empty()
+        && opts.pack_dir.is_none()
+    {
+        return usage_error(
+            "--runtime-inventory requires at least one --mc-jar, --libs, --jmods, or --pack",
+        );
+    }
+    let report = run_runtime_inventory(&opts);
+    print!("{}", format_runtime_inventory_report(&report));
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -1309,6 +1357,7 @@ fn main() -> ExitCode {
         }
         [first, ..] if first == "--doctor" => run_doctor(&args[1..]),
         [first, ..] if first == "--gap-census" => run_gap_census(&args[1..]),
+        [first, ..] if first == "--runtime-inventory" => run_runtime_inventory_cli(&args[1..]),
         [first, ..] if first == "--auto-map" => run_auto_map(&args[1..]),
         [first, ..] if first == "--serve" => run_serve(&args[1..]),
         [first, ..] if first == "--trace-ticks" => run_trace(&args),
