@@ -149,6 +149,7 @@ async function main(): Promise<number> {
       const serverArgs = [cfg.spawnServer, "--serve", "--vanilla", "--live-tick", "--bind", `${cfg.host}:${cfg.port}`];
       if (cfg.pack) serverArgs.push("--pack", cfg.pack);
       if (cfg.world) serverArgs.push("--world", cfg.world);
+      for (const jar of cfg.serverModJars) serverArgs.push("--mod-jar", jar);
       serverProc = Bun.spawn(serverArgs, { env: { ...process.env, MCHYPER_TRACE_WIRE: "1" }, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
       serverReaders = [
         drain(serverProc.stdout as ReadableStream<Uint8Array>, serverLines, () => {}),

@@ -51,8 +51,9 @@ test("parseRealClientArgs: defaults, explicit flags, dry-run and spawn-server wi
 
   expect(parseRealClientArgs(["--help"]).help).toBe(true);
 
-  const pw = parseRealClientArgs(["--spawn-server", "/bin/srv", "--pack", "/packs/atm10", "--world", "/worlds/w"]);
+  const pw = parseRealClientArgs(["--spawn-server", "/bin/srv", "--pack", "/packs/atm10", "--world", "/worlds/w", "--server-mod-jar", "/mods/a.jar,/mods/b.jar"]);
   expect(pw.pack).toBe("/packs/atm10");
+  expect(pw.serverModJars).toEqual(["/mods/a.jar", "/mods/b.jar"]);
   expect(pw.world).toBe("/worlds/w");
   const pweq = parseRealClientArgs(["--pack=/p", "--world=/w", "--mods", "/a.jar,/b.jar", "--mods=/c.jar", "--port", "1"]);
   expect(pweq.pack).toBe("/p");
