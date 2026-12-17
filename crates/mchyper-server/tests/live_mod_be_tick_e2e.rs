@@ -21,21 +21,30 @@ use std::time::{Duration, Instant};
 use mchyper_core::BlockPos;
 use mchyper_jvmrt::host_abi::HostWorld as _;
 use mchyper_proto::codec::{
-    DEFAULT_MAX_PACKET_BYTES, RawFrame, encode_compressed_frame, encode_frame,
+    DEFAULT_MAX_PACKET_BYTES, RawFrame, WireWriter, encode_compressed_frame, encode_frame,
     read_compressed_frame_from, read_frame_from,
+};
+use mchyper_proto::neoforge_1_21_1::{
+    CHANNEL_COMMON_REGISTER, CHANNEL_COMMON_VERSION, CHANNEL_NEOFORGE_CONFIG_FILE,
+    CHANNEL_NEOFORGE_NETWORK, CHANNEL_NEOFORGE_REGISTER, ConfigFilePayload, ModdedNetworkComponent,
+    ModdedNetworkQueryPayload, PacketFlow,
 };
 use mchyper_proto::packets::{
     AcknowledgeFinishConfiguration, ChunkDataPacket, FinishConfiguration, Handshake,
     LoginAcknowledged, LoginStart, LoginSuccess, Packet, ProtocolVersion, SetCenterChunk,
     SetCompression, SynchronizePlayerPosition,
 };
+use mchyper_proto::plugin_channel::CustomPayloadPacket;
 use mchyper_proto::vanilla_1_21_1::{
     ChatCommandC2S, ChunkBatchFinishedS2C, ChunkBatchStartS2C, GameEventS2C, PlayKeepAliveS2C,
     RegistryDataS2C, SelectKnownPacksC2S, SelectKnownPacksS2C, SetDefaultSpawnPositionS2C,
     SetHeldItemS2C, SystemChatMessageS2C, UpdateTagsS2C, VanillaPlayLoginS2C,
 };
 use mchyper_server::mod_be_ticker::ModBeTicker;
-use mchyper_server::vanilla_session::{VanillaSessionConfig, VanillaSessionServer};
+use mchyper_server::vanilla_session::{
+    CONFIG_CUSTOM_PAYLOAD_C2S_ID, CONFIG_CUSTOM_PAYLOAD_S2C_ID, VanillaSessionConfig,
+    VanillaSessionServer,
+};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -148,6 +157,7 @@ fn build_stored_jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
 enum Cp {
     Utf8(String),
     Class(u16),
+    String(u16),
     Fieldref(u16, u16),
     Methodref(u16, u16),
     NameAndType(u16, u16),
@@ -182,6 +192,11 @@ impl CpBuilder {
         self.push(Cp::Class(name_index))
     }
 
+    fn string(&mut self, text: &str) -> u16 {
+        let utf8_index = self.utf8(text);
+        self.push(Cp::String(utf8_index))
+    }
+
     fn nat(&mut self, name: &str, descriptor: &str) -> u16 {
         let name_index = self.utf8(name);
         let descriptor_index = self.utf8(descriptor);
@@ -212,6 +227,10 @@ impl CpBuilder {
                 Cp::Class(name_index) => {
                     out.push(7);
                     push_u2(out, *name_index);
+                }
+                Cp::String(string_index) => {
+                    out.push(8);
+                    push_u2(out, *string_index);
                 }
                 Cp::Fieldref(class_index, nat_index) => {
                     out.push(9);
@@ -525,6 +544,104 @@ fn both_jar() -> Vec<u8> {
     ])
 }
 
+/// `dynmod/InitMod` static initializer registering a `SERVER` config and
+/// a deferred item entry through the live shim surface:
+/// `ModContainer.registerConfig(SERVER, spec, "dynamic/runtime_rule.toml")`
+/// and `DeferredRegister.createItems("dynmod").registerSimpleItem("fast_gear")`.
+fn dynamic_init_class_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let dynmod = cp.string("dynmod");
+    let fast_gear = cp.string("fast_gear");
+    let runtime_rule = cp.string("dynamic/runtime_rule.toml");
+    let create_items = cp.methodref(
+        "net/neoforged/neoforge/registries/DeferredRegister",
+        "createItems",
+        "(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister$Items;",
+    );
+    let register_simple_item = cp.methodref(
+        "net/neoforged/neoforge/registries/DeferredRegister$Items",
+        "registerSimpleItem",
+        "(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+    );
+    let context_get = cp.methodref(
+        "net/neoforged/fml/ModLoadingContext",
+        "get",
+        "()Lnet/neoforged/fml/ModLoadingContext;",
+    );
+    let active_container = cp.methodref(
+        "net/neoforged/fml/ModLoadingContext",
+        "getActiveContainer",
+        "()Lnet/neoforged/fml/ModContainer;",
+    );
+    let server_type = cp.fieldref(
+        "net/neoforged/fml/config/ModConfig$Type",
+        "SERVER",
+        "Lnet/neoforged/fml/config/ModConfig$Type;",
+    );
+    let builder_class = cp.class("net/neoforged/neoforge/common/ModConfigSpec$Builder");
+    let builder_init = cp.methodref(
+        "net/neoforged/neoforge/common/ModConfigSpec$Builder",
+        "<init>",
+        "()V",
+    );
+    let builder_build = cp.methodref(
+        "net/neoforged/neoforge/common/ModConfigSpec$Builder",
+        "build",
+        "()Lnet/neoforged/neoforge/common/ModConfigSpec;",
+    );
+    let register_config = cp.methodref(
+        "net/neoforged/fml/ModContainer",
+        "registerConfig",
+        "(Lnet/neoforged/fml/config/ModConfig$Type;Lnet/neoforged/fml/config/IConfigSpec;Ljava/lang/String;)V",
+    );
+    let ldc = |index: u16| vec![0x12, u8::try_from(index).expect("ldc index fits u8")];
+    let code = cat(&[
+        ldc(dynmod),
+        vec![0xB8],
+        u2(create_items),
+        ldc(fast_gear),
+        vec![0xB6],
+        u2(register_simple_item),
+        vec![0x57], // pop holder
+        vec![0xB8],
+        u2(context_get),
+        vec![0xB6],
+        u2(active_container),
+        vec![0xB2],
+        u2(server_type),
+        vec![0xBB],
+        u2(builder_class),
+        vec![0x59], // dup
+        vec![0xB7],
+        u2(builder_init),
+        vec![0xB6],
+        u2(builder_build),
+        ldc(runtime_rule),
+        vec![0xB6],
+        u2(register_config),
+        vec![0xB1], // return
+    ]);
+    build_class(
+        &mut cp,
+        "dynmod/InitMod",
+        "java/lang/Object",
+        Vec::new(),
+        vec![MethodSpec {
+            access: 0x0008,
+            name: "<clinit>",
+            descriptor: "()V",
+            max_stack: 8,
+            max_locals: 0,
+            code,
+        }],
+    )
+}
+
+fn dynamic_init_jar() -> Vec<u8> {
+    let class = dynamic_init_class_bytes();
+    build_stored_jar(&[("dynmod/InitMod.class", &class)])
+}
+
 fn parse_u64_field(text: &str, prefix: &str) -> Option<u64> {
     let idx = text.find(prefix)?;
     let rest = &text[idx + prefix.len()..];
@@ -538,7 +655,7 @@ struct LiveClient {
 }
 
 impl LiveClient {
-    fn connect_and_join(addr: SocketAddr, chunk_count: usize) -> Self {
+    fn connect_raw(addr: SocketAddr) -> Self {
         let stream = TcpStream::connect(addr).expect("connect live client");
         stream
             .set_read_timeout(Some(Duration::from_secs(15)))
@@ -547,10 +664,14 @@ impl LiveClient {
             .set_write_timeout(Some(Duration::from_secs(15)))
             .expect("write timeout");
         stream.set_nodelay(true).expect("set nodelay");
-        let mut client = Self {
+        Self {
             stream,
             threshold: None,
-        };
+        }
+    }
+
+    fn connect_and_join(addr: SocketAddr, chunk_count: usize) -> Self {
+        let mut client = Self::connect_raw(addr);
         client.send(&Handshake {
             protocol_version: ProtocolVersion::V1_21_1.get(),
             server_addr: "127.0.0.1".to_owned(),
@@ -599,6 +720,29 @@ impl LiveClient {
         self.stream.flush().expect("flush packet");
     }
 
+    fn send_raw(&mut self, packet_id: i32, payload: &[u8]) {
+        let frame = match self.threshold {
+            Some(thr) => encode_compressed_frame(packet_id, payload, thr)
+                .expect("encode compressed raw"),
+            None => encode_frame(packet_id, payload),
+        };
+        self.stream.write_all(&frame).expect("send raw packet");
+        self.stream.flush().expect("flush raw packet");
+    }
+
+    fn send_custom(&mut self, packet: &CustomPayloadPacket) {
+        self.send_raw(CONFIG_CUSTOM_PAYLOAD_C2S_ID, &packet.encode());
+    }
+
+    fn read_custom(&mut self) -> CustomPayloadPacket {
+        let frame = self.read_raw();
+        assert_eq!(
+            frame.packet_id, CONFIG_CUSTOM_PAYLOAD_S2C_ID,
+            "expected a Configuration CustomPayloadS2C"
+        );
+        CustomPayloadPacket::decode(&frame.payload).expect("decode server custom payload")
+    }
+
     fn read_raw(&mut self) -> RawFrame {
         match self.threshold {
             Some(thr) => read_compressed_frame_from(&mut self.stream, thr, DEFAULT_MAX_PACKET_BYTES)
@@ -644,6 +788,138 @@ fn jar_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, bytes).expect("write jar");
     path
+}
+
+fn brand_payload(brand: &str) -> CustomPayloadPacket {
+    let mut writer = WireWriter::new();
+    writer.write_string(brand);
+    CustomPayloadPacket::new("minecraft:brand", writer.into_bytes())
+}
+
+#[test]
+fn live_mod_clinit_register_config_syncs_over_neoforge_handshake() {
+    let class = dynamic_init_class_bytes();
+    mchyper_jvmrt::classloader::parse_jvm_class(&class).expect("InitMod class parses");
+    let temp = temp_dir("neoforge-init");
+    let jar_path = jar_file(&temp.0, "dyn-init.jar", &dynamic_init_jar());
+
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        mod_jars: vec![jar_path],
+        ..VanillaSessionConfig::default()
+    })
+    .expect("start server with dynamic init mod jar");
+    let (registered_configs, mod_entries) = server
+        .with_mod_be_ticker(|ticker| {
+            (
+                ticker.registered_server_configs().to_vec(),
+                ticker.registered_mod_entries_count(),
+            )
+        })
+        .expect("server state lock");
+    assert_eq!(
+        registered_configs,
+        vec!["dynamic/runtime_rule.toml".to_owned()]
+    );
+    assert_eq!(mod_entries, 1);
+
+    let addr = server.addr();
+    let chunk_count = server.chunk_packets().len();
+    let mut client = LiveClient::connect_raw(addr);
+    client.send(&Handshake {
+        protocol_version: ProtocolVersion::V1_21_1.get(),
+        server_addr: "127.0.0.1".to_owned(),
+        server_port: addr.port(),
+        next_state: 2,
+    });
+    client.send(&LoginStart {
+        name: "NeoForgeInitObserver".to_owned(),
+        uuid: [0x72u8; 16],
+    });
+    let compression: SetCompression = client.read_typed();
+    client.threshold = Some(compression.threshold);
+    let _login_success: LoginSuccess = client.read_typed();
+    client.send(&LoginAcknowledged);
+    let known_packs: SelectKnownPacksS2C = client.read_typed();
+
+    client.send_custom(&brand_payload("neoforge"));
+    let query = client.read_custom();
+    assert_eq!(query.channel, CHANNEL_NEOFORGE_REGISTER);
+    assert_eq!(query.data, vec![0x00]);
+
+    let client_query = ModdedNetworkQueryPayload::from_configuration_and_play(
+        vec![ModdedNetworkComponent::new(
+            "neoforge:config_file",
+            "1",
+            Some(PacketFlow::Clientbound),
+            true,
+        )],
+        Vec::new(),
+    );
+    client.send_custom(&client_query.to_custom_payload());
+
+    let network_packet = client.read_custom();
+    assert_eq!(network_packet.channel, CHANNEL_NEOFORGE_NETWORK);
+    let version_packet = client.read_custom();
+    assert_eq!(version_packet.channel, CHANNEL_COMMON_VERSION);
+    let register_packet = client.read_custom();
+    assert_eq!(register_packet.channel, CHANNEL_COMMON_REGISTER);
+
+    let mut synced_configs = std::collections::BTreeMap::new();
+    for _ in 0..2 {
+        let config_file = client.read_custom();
+        assert_eq!(config_file.channel, CHANNEL_NEOFORGE_CONFIG_FILE);
+        let parsed =
+            ConfigFilePayload::decode(&config_file.data).expect("decode neoforge:config_file");
+        synced_configs.insert(parsed.file_name, parsed.contents);
+    }
+    assert_eq!(
+        synced_configs
+            .get("dynamic/runtime_rule.toml")
+            .map(Vec::as_slice),
+        Some(b"\n".as_slice()),
+        "live mod registerConfig SERVER file must sync over Configuration: {synced_configs:?}"
+    );
+    assert_eq!(
+        synced_configs.get("neoforge-server.toml").map(Vec::as_slice),
+        Some(b"\n".as_slice())
+    );
+
+    client.send(&SelectKnownPacksC2S {
+        packs: known_packs.packs,
+    });
+    for _ in 0..11 {
+        let _: RegistryDataS2C = client.read_typed();
+    }
+    let _: UpdateTagsS2C = client.read_typed();
+    let _: FinishConfiguration = client.read_typed();
+    client.send(&AcknowledgeFinishConfiguration);
+
+    let _: VanillaPlayLoginS2C = client.read_typed();
+    let _: SetDefaultSpawnPositionS2C = client.read_typed();
+    let _: SetHeldItemS2C = client.read_typed();
+    let _: GameEventS2C = client.read_typed();
+    let _: SetCenterChunk = client.read_typed();
+    let _: ChunkBatchStartS2C = client.read_typed();
+    for _ in 0..chunk_count {
+        let _: ChunkDataPacket = client.read_typed();
+    }
+    let _: ChunkBatchFinishedS2C = client.read_typed();
+    let _: SynchronizePlayerPosition = client.read_typed();
+    let _: PlayKeepAliveS2C = client.read_typed();
+    let joined: SystemChatMessageS2C = client.read_typed();
+    assert!(
+        String::from_utf8_lossy(&joined.content_nbt).contains("joined the game"),
+        "expected real-config join chat before /mods"
+    );
+
+    let mods_reply = client.send_command("mods");
+    let entries = parse_u64_field(&mods_reply, "entries=").expect("entries= field");
+    let configs = parse_u64_field(&mods_reply, "configs=").expect("configs= field");
+    assert_eq!(entries, 1, "/mods reply: {mods_reply}");
+    assert_eq!(configs, 1, "/mods reply: {mods_reply}");
+
+    client.disconnect();
+    server.shutdown();
 }
 
 #[test]

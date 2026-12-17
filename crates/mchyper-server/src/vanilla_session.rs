@@ -471,6 +471,9 @@ struct SessionSettings {
     /// Structurally derived additional server config names seeded with
     /// minimal defaults when no on-disk file exists.
     extra_server_configs: Vec<String>,
+    /// Server config names captured from live mod `<clinit>` calls to
+    /// `ModContainer.registerConfig` during startup.
+    registered_server_configs: Vec<String>,
     own_world: bool,
     region_dir: PathBuf,
     flush_lock: Arc<Mutex<()>>,
@@ -926,6 +929,8 @@ impl VanillaSessionServer {
                 );
             }
         }
+        let _mod_init_receipt = mod_be_ticker.run_loaded_mod_initializers();
+        let registered_server_configs = mod_be_ticker.registered_server_configs().to_vec();
         let state = Arc::new(Mutex::new(VanillaState {
             blocks_by_dim: BTreeMap::new(),
             next_entity_id: 42,
@@ -1289,6 +1294,7 @@ impl VanillaSessionServer {
             world_dir: world_dir.clone(),
             configured_world_dir: config.world_dir.clone(),
             extra_server_configs: config.extra_server_configs.clone(),
+            registered_server_configs: registered_server_configs.clone(),
             own_world,
             region_dir: region_dir.clone(),
             flush_lock: Arc::clone(&flush_lock),
@@ -2706,6 +2712,9 @@ fn discover_neoforge_config_payloads(
             .or_insert_with(|| b"\n".to_vec());
     }
     for name in &settings.extra_server_configs {
+        configs.entry(name.clone()).or_insert_with(|| b"\n".to_vec());
+    }
+    for name in &settings.registered_server_configs {
         configs.entry(name.clone()).or_insert_with(|| b"\n".to_vec());
     }
     if let Some(configured_world_dir) = settings.configured_world_dir.as_deref() {
@@ -4965,14 +4974,16 @@ fn command_reply(
         ),
         "mods" => state.lock().map_or_else(
             |_| {
-                "[MC Hyper] /mods: jars=0 classes=0 targets=0 active=0 ticks=0 ok=0 fail=0 lazy_classes=0"
+                "[MC Hyper] /mods: jars=0 classes=0 targets=0 active=0 ticks=0 ok=0 fail=0 lazy_classes=0 entries=0 configs=0"
                     .to_owned()
             },
             |guard| {
                 let stats = guard.mod_be_ticker.stats();
                 let lazy_classes = guard.mod_be_ticker.lazy_loaded_class_count();
+                let entries = guard.mod_be_ticker.registered_mod_entries_count();
+                let configs = guard.mod_be_ticker.registered_server_configs().len();
                 format!(
-                    "[MC Hyper] /mods: jars={} classes={} targets={} active={} ticks={} ok={} fail={} lazy_classes={}",
+                    "[MC Hyper] /mods: jars={} classes={} targets={} active={} ticks={} ok={} fail={} lazy_classes={} entries={} configs={}",
                     stats.loaded_jars,
                     stats.loaded_classes,
                     stats.discovered_tick_targets,
@@ -4980,7 +4991,9 @@ fn command_reply(
                     stats.total_ticks_executed,
                     stats.total_succeeded,
                     stats.total_failed,
-                    lazy_classes
+                    lazy_classes,
+                    entries,
+                    configs
                 )
             },
         ),

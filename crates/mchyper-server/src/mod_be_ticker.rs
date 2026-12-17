@@ -36,6 +36,23 @@ pub struct LoadedTickTarget {
     pub is_static: bool,
 }
 
+/// Receipt for running `<clinit>` over every class loaded into a
+/// [`ModBeTicker`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModInitReceipt {
+    /// Loaded classes whose `<clinit>` was attempted.
+    pub clinits_attempted: usize,
+    /// Classes whose `<clinit>` completed without error.
+    pub clinits_succeeded: usize,
+    /// `SERVER` config file names registered through
+    /// `ModContainer.registerConfig`.
+    pub registered_server_configs: Vec<String>,
+    /// Deferred mod registry entries recorded at runtime.
+    pub registered_mod_entries: usize,
+    /// Classes lazily lifted from the attached platform index.
+    pub lazy_loaded_classes: usize,
+}
+
 /// Outcome of loading one mod `.jar` into a [`ModBeTicker`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ModBeJarLoadReceipt {
@@ -140,6 +157,43 @@ impl ModBeTicker {
     /// Number of classes lazily lifted from the attached platform index.
     pub fn lazy_loaded_class_count(&self) -> usize {
         self.loader.lazy_loaded_class_count()
+    }
+
+    /// Server config file names captured from live mod
+    /// `ModContainer.registerConfig` calls for the `SERVER` config type.
+    pub fn registered_server_configs(&self) -> &[String] {
+        &self.runtime.registered_server_configs
+    }
+
+    /// Number of deferred mod registry entries recorded at runtime.
+    pub fn registered_mod_entries_count(&self) -> usize {
+        self.runtime.registered_mod_entries.len()
+    }
+
+    /// Runs `<clinit>` for every loaded class in deterministic sorted
+    /// order against the live runtime. Failures (missing shims, errors,
+    /// or panics) are counted and skipped so one bad class never aborts
+    /// initialization of the rest.
+    pub fn run_loaded_mod_initializers(&mut self) -> ModInitReceipt {
+        let class_names: Vec<String> = self.loaded_class_names.iter().cloned().collect();
+        let mut clinits_attempted = 0_usize;
+        let mut clinits_succeeded = 0_usize;
+        for class_name in class_names {
+            clinits_attempted = clinits_attempted.saturating_add(1);
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                self.loader.ensure_clinit(&class_name, &mut self.runtime)
+            }));
+            if matches!(outcome, Ok(Ok(()))) {
+                clinits_succeeded = clinits_succeeded.saturating_add(1);
+            }
+        }
+        ModInitReceipt {
+            clinits_attempted,
+            clinits_succeeded,
+            registered_server_configs: self.runtime.registered_server_configs.clone(),
+            registered_mod_entries: self.runtime.registered_mod_entries.len(),
+            lazy_loaded_classes: self.loader.lazy_loaded_class_count(),
+        }
     }
 
     /// Loads a mod `.jar` from disk bytes.
@@ -535,6 +589,25 @@ impl ModBeTicker {
         field_name: &str,
     ) -> Option<i32> {
         self.active_field_value(pos, field_name).and_then(JValue::as_i32)
+    }
+}
+
+trait EnsureClinitExt {
+    fn ensure_clinit(
+        &mut self,
+        class_name: &str,
+        runtime: &mut McRuntime,
+    ) -> Result<(), String>;
+}
+
+impl EnsureClinitExt for ModClassLoader {
+    fn ensure_clinit(
+        &mut self,
+        class_name: &str,
+        runtime: &mut McRuntime,
+    ) -> Result<(), String> {
+        self.ensure_initialized(class_name, runtime)
+            .map_err(|err| err.to_string())
     }
 }
 

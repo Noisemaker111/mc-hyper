@@ -1946,13 +1946,8 @@ fn start_dropin_core(
         .world_override
         .as_deref()
         .map_or_else(|| report.world_dir.clone(), Path::to_path_buf);
-    let mut platform_lib_dirs = options.platform_lib_dirs.clone();
-    if !options.mod_jars.is_empty() {
-        let mods_dir = dir.join("mods");
-        if mods_dir.is_dir() && !platform_lib_dirs.iter().any(|path| path == &mods_dir) {
-            platform_lib_dirs.push(mods_dir);
-        }
-    }
+    let platform_lib_dirs =
+        mchyper_jvmrt::platform_loader::discover_pack_class_dirs(dir, &options.platform_lib_dirs);
     let config = VanillaSessionConfig {
         bind_addr: options.bind_override.unwrap_or_else(|| {
             format!("0.0.0.0:{}", properties.server_port)
