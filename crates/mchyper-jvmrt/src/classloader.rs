@@ -12,6 +12,7 @@ use crate::heap::{
     CLASS_LEVEL, CLASS_OBJECT, CLASS_STRING,
 };
 use crate::mc_thunks::McRuntime;
+use crate::platform_loader::PlatformClassIndex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -888,6 +889,9 @@ pub struct ModClassLoader {
     resolved_static_fields: BTreeMap<(String, String, String), JValue>,
     class_objects: BTreeMap<ObjHandle, String>,
     class_object_by_name: BTreeMap<String, ObjHandle>,
+    platform_index: Option<Arc<PlatformClassIndex>>,
+    platform_loaded: BTreeSet<String>,
+    lazy_loaded_count: usize,
 }
 
 impl ModClassLoader {
@@ -897,6 +901,26 @@ impl ModClassLoader {
             next_class_id: FIRST_CUSTOM_CLASS_ID,
             ..Self::default()
         }
+    }
+
+    /// Attaches a lazy multi-jar class index used as a fallback for
+    /// external owners that have no registered native shim.
+    pub fn set_platform_index(&mut self, index: Arc<PlatformClassIndex>) {
+        self.platform_index = Some(index);
+    }
+
+    /// Number of classes pulled lazily from the attached platform
+    /// index (never counts classes defined explicitly).
+    pub fn lazy_loaded_class_count(&self) -> usize {
+        self.lazy_loaded_count
+    }
+
+    /// Lazily loads `class_name` from the attached platform index on
+    /// demand, then lazily loads its superclass chain as well.
+    /// Returns whether the class is loaded afterwards.
+    pub fn ensure_class_loaded(&mut self, class_name: &str) -> bool {
+        let mut visiting = BTreeSet::new();
+        self.ensure_class_loaded_inner(class_name, &mut visiting)
     }
 
     /// Parses and installs a `.class` file, assigning it a heap
@@ -914,6 +938,7 @@ impl ModClassLoader {
             }
         }
         self.initialized.remove(&name);
+        self.platform_loaded.remove(&name);
         self.classes.insert(name.clone(), parsed);
         self.refresh_all();
         Ok(name)
@@ -1502,7 +1527,7 @@ impl ModClassLoader {
         rt: &mut McRuntime,
         from_super: bool,
     ) -> Result<(), ClassLoadError> {
-        if !self.classes.contains_key(class_name) {
+        if !self.classes.contains_key(class_name) && !self.ensure_class_loaded(class_name) {
             return Err(ClassLoadError::ClassNotFound(class_name.to_owned()));
         }
         if self.initialized.contains(class_name) {
@@ -1520,10 +1545,13 @@ impl ModClassLoader {
             .classes
             .get(class_name)
             .and_then(|class| class.super_name.clone());
-        if let Some(super_name) = super_name
-            && self.classes.contains_key(&super_name)
-        {
-            result = self.ensure_initialized_inner(&super_name, rt, true);
+        if let Some(super_name) = super_name {
+            if !self.classes.contains_key(&super_name) {
+                let _ = self.ensure_class_loaded(&super_name);
+            }
+            if self.classes.contains_key(&super_name) {
+                result = self.ensure_initialized_inner(&super_name, rt, true);
+            }
         }
         if result.is_ok() {
             let clinit = self.find_own_method(class_name, "<clinit>", "()V");
@@ -1590,11 +1618,19 @@ impl ModClassLoader {
         }
         for class_name in self.chain_top_down(concrete_class) {
             if let Some(class) = self.classes.get(&class_name) {
-                for interface in class.interfaces.clone() {
+                let mut pending = class.interfaces.clone();
+                let mut seen_interfaces: BTreeSet<String> = BTreeSet::new();
+                while let Some(interface) = pending.pop() {
+                    if !seen_interfaces.insert(interface.clone()) {
+                        continue;
+                    }
                     if let Some((defining, _method)) =
                         self.find_method(&interface, method_name, descriptor)
                     {
                         return Ok(defining);
+                    }
+                    if let Some(interface_class) = self.classes.get(&interface) {
+                        pending.extend(interface_class.interfaces.iter().cloned());
                     }
                 }
             }
@@ -1611,9 +1647,10 @@ impl ModClassLoader {
         class_name: &str,
         rt: &mut McRuntime,
     ) -> Result<ObjHandle, ClassLoadError> {
-        if !self.classes.contains_key(class_name) {
+        if !self.classes.contains_key(class_name) && !self.ensure_class_loaded(class_name) {
             return Err(ClassLoadError::ClassNotFound(class_name.to_owned()));
         }
+        let _ = self.ensure_class_loaded(class_name);
         self.ensure_initialized(class_name, rt)?;
         self.allocate_loaded(class_name, rt)
     }
@@ -1632,11 +1669,27 @@ impl ModClassLoader {
             if let Some(result) = self.call_shim(class_name, method_name, descriptor, args, rt) {
                 return result;
             }
-            return Err(ClassLoadError::ClassNotFound(class_name.to_owned()));
+            if !self.ensure_class_loaded(class_name) {
+                return Err(ClassLoadError::ClassNotFound(class_name.to_owned()));
+            }
+        }
+        let _ = self.ensure_class_loaded(class_name);
+        if self.platform_loaded.contains(class_name)
+            && let Some(result) =
+                self.call_exact_shim(class_name, method_name, descriptor, args, rt)
+        {
+            return result;
         }
         self.ensure_initialized(class_name, rt)?;
         match self.find_method(class_name, method_name, descriptor) {
             Some((defining, method)) => {
+                if defining != class_name
+                    && self.platform_loaded.contains(&defining)
+                    && let Some(result) =
+                        self.call_exact_shim(&defining, method_name, descriptor, args, rt)
+                {
+                    return result;
+                }
                 if !method.is_static {
                     return Err(invalid(format!(
                         "{defining}.{method_name}{descriptor} is not static"
@@ -1667,12 +1720,25 @@ impl ModClassLoader {
             return self.invoke_captured_lambda(lambda, args.to_vec(), rt);
         }
         let concrete = self.concrete_class_of(obj_handle, rt)?;
+        let _ = self.ensure_class_loaded(&concrete);
+        self.ensure_hierarchy_loaded(&concrete);
         let defining = match self.resolve_virtual(&concrete, method_name, descriptor) {
             Ok(defining) => defining,
             Err(err) => {
                 let mut shim_args = Vec::with_capacity(args.len() + 1);
                 shim_args.push(JValue::Ref(obj_handle));
                 shim_args.extend_from_slice(args);
+                if self.platform_loaded.contains(&concrete)
+                    && let Some(result) = self.call_exact_shim(
+                        &concrete,
+                        method_name,
+                        descriptor,
+                        &shim_args,
+                        rt,
+                    )
+                {
+                    return result;
+                }
                 if let Some(result) =
                     self.call_shim(&concrete, method_name, descriptor, &shim_args, rt)
                 {
@@ -1681,6 +1747,16 @@ impl ModClassLoader {
                 return Err(err);
             }
         };
+        if self.platform_loaded.contains(&defining) {
+            let mut shim_args = Vec::with_capacity(args.len() + 1);
+            shim_args.push(JValue::Ref(obj_handle));
+            shim_args.extend_from_slice(args);
+            if let Some(result) =
+                self.call_exact_shim(&defining, method_name, descriptor, &shim_args, rt)
+            {
+                return result;
+            }
+        }
         self.ensure_initialized(&concrete, rt)?;
         let Some(method) = self.find_own_method(&defining, method_name, descriptor) else {
             return Err(ClassLoadError::MethodNotFound(format!(
@@ -1694,6 +1770,129 @@ impl ModClassLoader {
     }
 
     // ---- internal helpers ----
+
+    fn ensure_class_loaded_inner(
+        &mut self,
+        class_name: &str,
+        visiting: &mut BTreeSet<String>,
+    ) -> bool {
+        if class_name.is_empty() || class_name.starts_with('[') {
+            return false;
+        }
+        if !visiting.insert(class_name.to_owned()) {
+            return self.classes.contains_key(class_name);
+        }
+        if !self.classes.contains_key(class_name) {
+            let Some(bytes) = self
+                .platform_index
+                .as_ref()
+                .and_then(|index| index.load_class_bytes(class_name))
+            else {
+                visiting.remove(class_name);
+                return false;
+            };
+            if self.define_class_bytes(&bytes).is_err() {
+                visiting.remove(class_name);
+                return false;
+            }
+            self.platform_loaded.insert(class_name.to_owned());
+            self.lazy_loaded_count += 1;
+        }
+        let super_name = self
+            .classes
+            .get(class_name)
+            .and_then(|class| class.super_name.clone());
+        if let Some(super_name) = super_name
+            && super_name != "java/lang/Object"
+        {
+            let _ = self.ensure_class_loaded_inner(&super_name, visiting);
+        }
+        visiting.remove(class_name);
+        true
+    }
+
+    /// Lazily materializes `class_name`, its superclass chain, and its
+    /// declared (super)interfaces when they are available in the
+    /// attached platform index.
+    fn ensure_hierarchy_loaded(&mut self, class_name: &str) {
+        let mut pending = vec![class_name.to_owned()];
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let _ = self.ensure_class_loaded(&name);
+            let Some(class) = self.classes.get(&name) else {
+                continue;
+            };
+            if let Some(super_name) = &class.super_name
+                && super_name != "java/lang/Object"
+            {
+                pending.push(super_name.clone());
+            }
+            for interface in &class.interfaces {
+                pending.push(interface.clone());
+            }
+        }
+    }
+
+    fn has_shim_symbol(&self, owner: &str, name: &str) -> bool {
+        self.shims
+            .keys()
+            .chain(self.context_shims.keys())
+            .any(|(shim_owner, shim_name, _)| shim_owner == owner && shim_name == name)
+    }
+
+    fn has_exact_shim(&self, owner: &str, name: &str, descriptor: &str) -> bool {
+        if self.shims.is_empty() && self.context_shims.is_empty() {
+            return false;
+        }
+        let key = (owner.to_owned(), name.to_owned(), descriptor.to_owned());
+        self.context_shims.contains_key(&key) || self.shims.contains_key(&key)
+    }
+
+    fn platform_shim_owner(
+        &self,
+        owner: &str,
+        concrete: &str,
+        defining: Option<&str>,
+        name: &str,
+        descriptor: &str,
+    ) -> Option<String> {
+        for candidate in [Some(owner), Some(concrete), defining]
+            .into_iter()
+            .flatten()
+        {
+            if self.platform_loaded.contains(candidate)
+                && self.has_exact_shim(candidate, name, descriptor)
+            {
+                return Some(candidate.to_owned());
+            }
+        }
+        None
+    }
+
+    /// Calls a shim registered for the exact `(owner, name, descriptor)`
+    /// key only (no descriptor-tolerant fallback).
+    fn call_exact_shim(
+        &mut self,
+        owner: &str,
+        name: &str,
+        descriptor: &str,
+        args: &[JValue],
+        rt: &mut McRuntime,
+    ) -> Option<Result<Option<JValue>, ClassLoadError>> {
+        let key = (owner.to_owned(), name.to_owned(), descriptor.to_owned());
+        if let Some(shim) = self.context_shims.get(&key).cloned() {
+            return Some(
+                shim(self, rt, args).map_err(ClassLoadError::NativeBridgeError),
+            );
+        }
+        if let Some(shim) = self.shims.get(&key).cloned() {
+            return Some(shim(rt, args).map_err(ClassLoadError::NativeBridgeError));
+        }
+        None
+    }
 
     fn ensure_class_id(&mut self, name: &str) -> ClassId {
         if let Some(id) = self.class_ids.get(name) {
@@ -2005,6 +2204,12 @@ impl ModClassLoader {
     ) -> Result<Option<JValue>, ClassLoadError> {
         let mut combined = lambda.captured.clone();
         combined.extend(call_args);
+        if !self.classes.contains_key(&lambda.owner)
+            && !self.has_shim_init(&lambda.owner)
+            && !self.has_shim_symbol(&lambda.owner, &lambda.name)
+        {
+            let _ = self.ensure_class_loaded(&lambda.owner);
+        }
         // Constructor method references allocate a fresh instance and
         // run its constructor with the captured + call arguments.
         if lambda.name == "<init>" {
@@ -2146,6 +2351,7 @@ impl ModClassLoader {
                 if let (Some(concrete), InvokeKind::Virtual | InvokeKind::Interface) =
                     (concrete, kind)
                 {
+                    let _ = self.ensure_class_loaded(owner);
                     return self.dispatch_virtual(
                         &concrete,
                         owner,
@@ -2168,13 +2374,42 @@ impl ModClassLoader {
             if let Some(result) = self.call_shim(owner, name, descriptor, &shim_args, rt) {
                 return result;
             }
+            // No registered shim matched: lazily pull the owner (and its
+            // superclass chain) from the multi-jar platform index and
+            // dispatch to its real bytecode.
+            if self.ensure_class_loaded(owner) {
+                return self.dispatch_invoke(
+                    kind,
+                    owner,
+                    name,
+                    descriptor,
+                    receiver,
+                    args,
+                    frame_class,
+                    rt,
+                );
+            }
             return Err(ClassLoadError::MethodNotFound(format!(
                 "{owner}.{name}{descriptor}"
             )));
         }
+        let _ = self.ensure_class_loaded(owner);
         match kind {
             InvokeKind::Static => {
+                if self.platform_loaded.contains(owner)
+                    && let Some(result) =
+                        self.call_exact_shim(owner, name, descriptor, &args, rt)
+                {
+                    return result;
+                }
                 if let Some((defining, method)) = self.find_method(owner, name, descriptor) {
+                    if defining != owner
+                        && self.platform_loaded.contains(&defining)
+                        && let Some(result) =
+                            self.call_exact_shim(&defining, name, descriptor, &args, rt)
+                    {
+                        return result;
+                    }
                     self.ensure_for_access(&defining, frame_class, rt)?;
                     return self.execute_method(&defining, &method, &args, rt);
                 }
@@ -2191,16 +2426,29 @@ impl ModClassLoader {
                         "invokespecial without receiver: {owner}.{name}{descriptor}"
                     )));
                 };
+                let mut shim_args = Vec::with_capacity(args.len() + 1);
+                shim_args.push(handle);
+                shim_args.extend(args.iter().copied());
+                if self.platform_loaded.contains(owner)
+                    && let Some(result) =
+                        self.call_exact_shim(owner, name, descriptor, &shim_args, rt)
+                {
+                    return result;
+                }
                 if let Some((defining, method)) = self.find_method(owner, name, descriptor) {
+                    if defining != owner
+                        && self.platform_loaded.contains(&defining)
+                        && let Some(result) =
+                            self.call_exact_shim(&defining, name, descriptor, &shim_args, rt)
+                    {
+                        return result;
+                    }
                     self.ensure_for_access(&defining, frame_class, rt)?;
                     let mut locals = Vec::with_capacity(args.len() + 1);
                     locals.push(handle);
                     locals.extend(args);
                     return self.execute_method(&defining, &method, &locals, rt);
                 }
-                let mut shim_args = Vec::with_capacity(args.len() + 1);
-                shim_args.push(handle);
-                shim_args.extend(args);
                 match self.call_shim(owner, name, descriptor, &shim_args, rt) {
                     Some(result) => result,
                     None => Err(ClassLoadError::MethodNotFound(format!(
@@ -2241,7 +2489,27 @@ impl ModClassLoader {
         frame_class: Option<&str>,
         rt: &mut McRuntime,
     ) -> Result<Option<JValue>, ClassLoadError> {
-        match self.resolve_virtual(concrete, name, descriptor) {
+        let _ = self.ensure_class_loaded(concrete);
+        self.ensure_hierarchy_loaded(concrete);
+        let _ = self.ensure_class_loaded(owner);
+        let resolved = self.resolve_virtual(concrete, name, descriptor);
+        if let Some(shim_owner) = self.platform_shim_owner(
+            owner,
+            concrete,
+            resolved.as_ref().ok().map(String::as_str),
+            name,
+            descriptor,
+        ) {
+            let mut shim_args = Vec::with_capacity(args.len() + 1);
+            shim_args.push(JValue::Ref(handle));
+            shim_args.extend(args.iter().copied());
+            if let Some(result) =
+                self.call_exact_shim(&shim_owner, name, descriptor, &shim_args, rt)
+            {
+                return result;
+            }
+        }
+        match resolved {
             Ok(defining) => {
                 self.ensure_for_access(&defining, frame_class, rt)?;
                 let Some(method) = self.find_own_method(&defining, name, descriptor) else {
@@ -2748,9 +3016,8 @@ impl ModClassLoader {
                 0xB2 | 0xB3 => {
                     let index = read_u16(&code, &mut pc)?;
                     let (ref_class, field_name, descriptor) = cp_member_ref(&cp, index)?;
-                    let Some(owner) =
-                        self.static_owner(&ref_class, &field_name, &descriptor)
-                    else {
+                    let mut owner = self.static_owner(&ref_class, &field_name, &descriptor);
+                    if owner.is_none() {
                         if op == 0xB2
                             && let Some(value) = self.resolve_static_field_shim(
                                 &ref_class,
@@ -2760,6 +3027,19 @@ impl ModClassLoader {
                             )
                         {
                             stack.push(value);
+                            continue;
+                        }
+                        if op == 0xB3
+                            && self
+                                .static_field_shims
+                                .keys()
+                                .any(|(o, n, _)| o == &ref_class && n == &field_name)
+                        {
+                            let value = pop(&mut stack)?;
+                            self.resolved_static_fields.insert(
+                                (ref_class, field_name, descriptor),
+                                value,
+                            );
                             continue;
                         }
                         if op == 0xB2 {
@@ -2797,11 +3077,33 @@ impl ModClassLoader {
                                 continue;
                             }
                         }
+                        // No shim matched: lazily pull the owner and its
+                        // superclass chain, then resolve the real field.
+                        let _ = self.ensure_class_loaded(&ref_class);
+                        owner = self.static_owner(&ref_class, &field_name, &descriptor);
+                    }
+                    let Some(owner) = owner else {
+                        return Err(ClassLoadError::FieldNotFound(format!(
+                            "{ref_class}.{field_name}:{descriptor}"
+                        )));
+                    };
+                    if self.platform_loaded.contains(&owner) {
+                        if op == 0xB2
+                            && let Some(value) = self.resolve_static_field_shim(
+                                &owner,
+                                &field_name,
+                                &descriptor,
+                                rt,
+                            )
+                        {
+                            stack.push(value);
+                            continue;
+                        }
                         if op == 0xB3
                             && self
                                 .static_field_shims
                                 .keys()
-                                .any(|(o, n, _)| o == &ref_class && n == &field_name)
+                                .any(|(o, n, _)| o == &owner && n == &field_name)
                         {
                             let value = pop(&mut stack)?;
                             self.resolved_static_fields.insert(
@@ -2810,10 +3112,7 @@ impl ModClassLoader {
                             );
                             continue;
                         }
-                        return Err(ClassLoadError::FieldNotFound(format!(
-                            "{ref_class}.{field_name}:{descriptor}"
-                        )));
-                    };
+                    }
                     self.ensure_for_access(&ref_class, Some(defining_class), rt)
                         .or_else(|_| self.ensure_for_access(&owner, Some(defining_class), rt))?;
                     if op == 0xB2 {
@@ -3242,6 +3541,11 @@ impl ModClassLoader {
                 0xBB => {
                     let index = read_u16(&code, &mut pc)?;
                     let class_name = cp_class_name(&cp, index)?;
+                    if !self.classes.contains_key(&class_name)
+                        && !self.has_shim_init(&class_name)
+                    {
+                        let _ = self.ensure_class_loaded(&class_name);
+                    }
                     if self.classes.contains_key(&class_name) {
                         self.ensure_for_access(&class_name, Some(defining_class), rt)?;
                         let handle = self.allocate_loaded(&class_name, rt)?;
