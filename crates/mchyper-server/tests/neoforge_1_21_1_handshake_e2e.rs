@@ -973,3 +973,57 @@ fn structural_nested_config_prefix_discovery_maps_registry_items() {
     );
     let _ = std::fs::remove_dir_all(&pack_root);
 }
+
+#[test]
+fn structural_nested_config_prefix_discovery_unions_recipes_and_blocks() {
+    let unique = format!(
+        "mchyper-structural-config-prefix-recipes-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let pack_root = std::env::temp_dir().join(unique);
+    let addon_dir = pack_root.join("config").join("nested");
+    std::fs::create_dir_all(&addon_dir).expect("create nested config dir");
+    // Nested `<prefix>_*.toml` observes `item_`.
+    std::fs::write(addon_dir.join("item_alpha_extra.toml"), b"a = 1\n")
+        .expect("write nested prefix config");
+
+    let recipe = |id: &str, result_item: &str| {
+        mchyper_mmt::content_registry::RecipeEntry {
+            id: id.to_owned(),
+            recipe_type: "minecraft:crafting_shapeless".to_owned(),
+            result_item: result_item.to_owned(),
+            result_count: 1,
+            ingredient_keys: Vec::new(),
+        }
+    };
+    // Deliberately no registry.items: discovery must still see recipe ids,
+    // recipe result items, and block ids sharing the observed prefix.
+    let registry = mchyper_mmt::content_registry::PackContentRegistry {
+        blocks: vec![
+            "myns:item_block_only".to_owned(),
+            "myns:other_block".to_owned(),
+        ],
+        recipes: vec![
+            recipe("myns:item_recipe_only", "myns:other_thing"),
+            recipe("myns:unrelated_recipe", "myns:item_result_only"),
+            recipe("myns:unrelated_second", "minecraft:stick"),
+        ],
+        ..mchyper_mmt::content_registry::PackContentRegistry::default()
+    };
+    let discovered = mchyper_server::pack_runner::discover_dynamic_item_server_configs(
+        &pack_root, &registry,
+    );
+    assert_eq!(
+        discovered,
+        vec![
+            "myns/item_block_only.toml".to_owned(),
+            "myns/item_recipe_only.toml".to_owned(),
+            "myns/item_result_only.toml".to_owned(),
+        ],
+        "recipe ids, recipe results, and block ids sharing an observed prefix become server configs"
+    );
+    let _ = std::fs::remove_dir_all(&pack_root);
+}

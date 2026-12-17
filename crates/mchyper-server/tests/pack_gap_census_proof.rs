@@ -251,3 +251,94 @@ fn whole_pack_census_ranks_platform_liftable_host_boundary_siblings_and_libs() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn nested_jarjar_classes_index_as_pack_siblings_and_jmod_libs_are_indexed() {
+    let unique = format!(
+        "mchyper-pack-gap-census-jarjar-jmod-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let root: PathBuf = std::env::temp_dir().join(unique);
+    let mods_dir = root.join("mods");
+    let libs_dir = root.join("libraries");
+    std::fs::create_dir_all(&mods_dir).expect("mkdir mods");
+    std::fs::create_dir_all(&libs_dir).expect("mkdir libs");
+
+    // Nested Jar-in-Jar library class defined only inside the outer mod jar.
+    let inner_cls = build_minimal_class("mod/bundled/InnerApi", &[], &[], &[0xB1]);
+    let inner_jar = build_stored_zip(&[("mod/bundled/InnerApi.class", &inner_cls)]);
+
+    // Outer mod defines its own class and bundles the inner jar. Its own call
+    // into the bundled class must resolve locally (not as an unindexed gap).
+    let outer_cls = build_minimal_class(
+        "mod/alpha/OuterMod",
+        &[("mod/bundled/InnerApi", "run", "()V")],
+        &[],
+        &[0xB1],
+    );
+    std::fs::write(
+        mods_dir.join("alpha.jar"),
+        build_stored_zip(&[
+            ("mod/alpha/OuterMod.class", &outer_cls),
+            ("META-INF/jarjar/inner.jar", &inner_jar),
+        ]),
+    )
+    .expect("write alpha.jar");
+
+    // A second mod references the class from inside `alpha.jar`'s nested jar,
+    // plus a class present only in a `.jmod` library archive.
+    let beta_cls = build_minimal_class(
+        "mod/beta/BetaConsumer",
+        &[
+            ("mod/bundled/InnerApi", "run", "()V"),
+            ("com/example/jmod/JmodUtil", "ping", "()V"),
+        ],
+        &[],
+        &[0xB1],
+    );
+    std::fs::write(
+        mods_dir.join("beta.jar"),
+        build_stored_zip(&[("mod/beta/BetaConsumer.class", &beta_cls)]),
+    )
+    .expect("write beta.jar");
+
+    // `.jmod` archive with the standard 4-byte `JM` header prefix and
+    // `classes/<name>.class` entry layout.
+    let jmod_cls = build_minimal_class("com/example/jmod/JmodUtil", &[], &[], &[0xB1]);
+    let jmod_zip = build_stored_zip(&[
+        ("classes/com/example/jmod/JmodUtil.class", &jmod_cls),
+        ("lib/empty", &[0u8; 4]),
+    ]);
+    let mut jmod_bytes = vec![b'J', b'M', 0x01, 0x00];
+    jmod_bytes.extend_from_slice(&jmod_zip);
+    std::fs::write(libs_dir.join("platform.jmod"), jmod_bytes).expect("write jmod");
+
+    let census = scan_pack_gaps(
+        &root,
+        &PackGapOptions {
+            libs_dir: Some(libs_dir),
+            top_n: 10,
+        },
+    )
+    .expect("scan pack gaps");
+
+    assert_eq!(census.jars_scanned, 2);
+    assert_eq!(census.pack_defined_classes, 3, "outer + nested jar + beta classes");
+    assert_eq!(census.refs_pack_sibling, 1, "Beta -> nested InnerApi must resolve as sibling");
+    assert_eq!(
+        census.refs_platform_liftable, 1,
+        "only JmodUtil remains a liftable platform ref"
+    );
+    assert_eq!(
+        census.refs_platform_liftable_in_libs, 1,
+        "JMOD classes/* entries must be indexed into --libs"
+    );
+    assert_eq!(census.lib_indexed_classes, 1);
+    assert_eq!(census.top_liftable_classes[0].key, "com/example/jmod/JmodUtil");
+    assert!(census.top_liftable_classes[0].present_in_libs);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

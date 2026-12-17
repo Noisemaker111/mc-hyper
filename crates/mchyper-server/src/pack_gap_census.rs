@@ -519,33 +519,424 @@ fn scan_one_jar(path: &Path) -> JarScanData {
             }
         }
     }
+    scan_nested_jar_classes(&bytes, &mut data);
     data
 }
 
-fn collect_jars_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+const MAX_NESTED_JAR_BYTES: usize = 32 * 1024 * 1024;
+
+/// Adds class names defined inside bundled Jar-in-Jar archives
+/// (`META-INF/jarjar/*.jar`, `META-INF/jars/*.jar`) to `defined_classes`
+/// so sibling resolution does not report false unindexed gaps.
+fn scan_nested_jar_classes(jar_bytes: &[u8], data: &mut JarScanData) {
+    let nested = extract_zip_entries_matching(jar_bytes, MAX_NESTED_JAR_BYTES, |name| {
+        let lower = name.to_ascii_lowercase();
+        (lower.starts_with("meta-inf/jarjar/") || lower.starts_with("meta-inf/jars/"))
+            && lower.ends_with(".jar")
+    });
+    for (_name, nested_bytes) in nested {
+        let Ok(entries) = extract_jar_classes(&nested_bytes) else {
+            continue;
+        };
+        for (_entry_name, class_bytes) in entries {
+            let Ok(parsed) = parse_class(&class_bytes) else {
+                data.classes_skipped += 1;
+                continue;
+            };
+            data.classes_parsed += 1;
+            data.defined_classes.insert(parsed.name);
+        }
+    }
+}
+
+fn zip_u16(bytes: &[u8], off: usize) -> Option<u16> {
+    bytes
+        .get(off..off + 2)
+        .map(|s| u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn zip_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    bytes
+        .get(off..off + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+/// Extracts ZIP entries accepted by `accept` (stored or raw-deflated)
+/// without failing the whole archive on a single malformed entry.
+fn extract_zip_entries_matching(
+    archive: &[u8],
+    max_entry_bytes: usize,
+    accept: impl Fn(&str) -> bool,
+) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    if archive.len() < 22 {
+        return out;
+    }
+    let window_start = archive.len().saturating_sub(22 + 65_535);
+    let mut pos = archive.len() - 22;
+    let mut eocd = None;
+    loop {
+        if zip_u32(archive, pos) == Some(0x0605_4b50) {
+            let comment_len = usize::from(zip_u16(archive, pos + 20).unwrap_or(0));
+            if pos + 22 + comment_len <= archive.len() {
+                eocd = Some(pos);
+                break;
+            }
+        }
+        if pos == window_start {
+            break;
+        }
+        pos -= 1;
+    }
+    let Some(eocd) = eocd else {
+        return out;
+    };
+    let count = usize::from(zip_u16(archive, eocd + 10).unwrap_or(0));
+    let central_size = zip_u32(archive, eocd + 12).unwrap_or(0) as usize;
+    let central_offset = zip_u32(archive, eocd + 16).unwrap_or(0) as usize;
+    // Corrects central/local offsets when the ZIP stream has a prepended
+    // header (such as the 4-byte JMOD magic).
+    let offset_delta = eocd
+        .saturating_sub(central_size)
+        .saturating_sub(central_offset);
+    let mut cursor = central_offset.saturating_add(offset_delta);
+    for _ in 0..count {
+        if zip_u32(archive, cursor) != Some(0x0201_4b50) {
+            break;
+        }
+        let method = zip_u16(archive, cursor + 10).unwrap_or(0);
+        let compressed_size = zip_u32(archive, cursor + 20).unwrap_or(0) as usize;
+        let uncompressed_size = zip_u32(archive, cursor + 24).unwrap_or(0) as usize;
+        let name_len = usize::from(zip_u16(archive, cursor + 28).unwrap_or(0));
+        let extra_len = usize::from(zip_u16(archive, cursor + 30).unwrap_or(0));
+        let comment_len = usize::from(zip_u16(archive, cursor + 32).unwrap_or(0));
+        let local_offset =
+            (zip_u32(archive, cursor + 42).unwrap_or(0) as usize).saturating_add(offset_delta);
+        let name_start = cursor + 46;
+        let Some(name_bytes) = archive.get(name_start..name_start + name_len) else {
+            break;
+        };
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        cursor = name_start + name_len + extra_len + comment_len;
+        if !accept(&name) || uncompressed_size > max_entry_bytes {
+            continue;
+        }
+        let Some(link) = archive.get(local_offset..local_offset + 30) else {
+            continue;
+        };
+        if u32::from_le_bytes([link[0], link[1], link[2], link[3]]) != 0x0403_4b50 {
+            continue;
+        }
+        let local_name_len = usize::from(u16::from_le_bytes([link[26], link[27]]));
+        let local_extra_len = usize::from(u16::from_le_bytes([link[28], link[29]]));
+        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        let Some(data) = archive.get(data_start..data_start + compressed_size) else {
+            continue;
+        };
+        let entry_bytes = match method {
+            0 => data.to_vec(),
+            8 => {
+                let Some(buf) = inflate_raw(data, uncompressed_size) else {
+                    continue;
+                };
+                buf
+            }
+            _ => continue,
+        };
+        if entry_bytes.len() != uncompressed_size {
+            continue;
+        }
+        out.push((name, entry_bytes));
+    }
+    out
+}
+
+struct DeflateBits<'a> {
+    data: &'a [u8],
+    byte: usize,
+    bit: u8,
+}
+
+impl<'a> DeflateBits<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            byte: 0,
+            bit: 0,
+        }
+    }
+
+    fn read_bit(&mut self) -> Option<u32> {
+        let byte = *self.data.get(self.byte)?;
+        let value = (byte >> self.bit) & 1;
+        self.bit += 1;
+        if self.bit == 8 {
+            self.bit = 0;
+            self.byte += 1;
+        }
+        Some(u32::from(value))
+    }
+
+    fn read_bits(&mut self, count: u8) -> Option<u32> {
+        let mut value = 0u32;
+        for shift in 0..count {
+            value |= self.read_bit()? << shift;
+        }
+        Some(value)
+    }
+
+    fn align_to_byte(&mut self) {
+        if self.bit != 0 {
+            self.bit = 0;
+            self.byte += 1;
+        }
+    }
+
+    fn read_u16_le(&mut self) -> Option<u16> {
+        self.align_to_byte();
+        let lo = *self.data.get(self.byte)?;
+        let hi = *self.data.get(self.byte + 1)?;
+        self.byte += 2;
+        Some(u16::from_le_bytes([lo, hi]))
+    }
+}
+
+struct HuffmanTable {
+    codes: HashMap<(u8, u16), u16>,
+}
+
+impl HuffmanTable {
+    fn new(lengths: &[u8]) -> Option<Self> {
+        let mut bl_count = [0u16; 16];
+        for &len in lengths {
+            if len > 15 {
+                return None;
+            }
+            if len > 0 {
+                bl_count[usize::from(len)] += 1;
+            }
+        }
+        let mut next_code = [0u16; 16];
+        let mut code = 0u32;
+        for bits in 1..=15usize {
+            code = (code + u32::from(bl_count[bits - 1])) << 1;
+            next_code[bits] = u16::try_from(code).ok()?;
+        }
+        let mut codes = HashMap::with_capacity(lengths.len());
+        for (symbol, &len) in lengths.iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
+            let slot = next_code[usize::from(len)];
+            next_code[usize::from(len)] = slot.checked_add(1)?;
+            codes.insert((len, slot), u16::try_from(symbol).ok()?);
+        }
+        Some(Self { codes })
+    }
+
+    fn decode(&self, bits: &mut DeflateBits<'_>) -> Option<u16> {
+        let mut code = 0u16;
+        for len in 1..=15u8 {
+            code = (code << 1) | u16::try_from(bits.read_bit()?).ok()?;
+            if let Some(&symbol) = self.codes.get(&(len, code)) {
+                return Some(symbol);
+            }
+        }
+        None
+    }
+}
+
+/// Minimal pure-Rust raw DEFLATE decoder used only for nested archive
+/// entries (no external compression crate in the server crate).
+fn inflate_raw(data: &[u8], expected_size: usize) -> Option<Vec<u8>> {
+    let mut bits = DeflateBits::new(data);
+    let mut out = Vec::with_capacity(expected_size.min(1 << 20));
+    loop {
+        let final_block = bits.read_bit()?;
+        let block_type = bits.read_bits(2)?;
+        match block_type {
+            0 => {
+                let len = bits.read_u16_le()?;
+                let nlen = bits.read_u16_le()?;
+                if len != !nlen {
+                    return None;
+                }
+                let count = usize::from(len);
+                let start = bits.byte;
+                let end = start.checked_add(count)?;
+                let slice = bits.data.get(start..end)?;
+                if out.len().checked_add(count)? > expected_size {
+                    return None;
+                }
+                out.extend_from_slice(slice);
+                bits.byte = end;
+            }
+            1 => {
+                let mut lit_lengths = [0u8; 288];
+                for (symbol, len) in lit_lengths.iter_mut().enumerate() {
+                    *len = match symbol {
+                        0..=143 => 8,
+                        144..=255 => 9,
+                        256..=279 => 7,
+                        _ => 8,
+                    };
+                }
+                let lit = HuffmanTable::new(&lit_lengths)?;
+                let dist = HuffmanTable::new(&[5u8; 32])?;
+                decode_deflate_block(&lit, &dist, &mut bits, &mut out, expected_size)?;
+            }
+            2 => {
+                let hlit = bits.read_bits(5)? as usize + 257;
+                let hdist = bits.read_bits(5)? as usize + 1;
+                let hclen = bits.read_bits(4)? as usize + 4;
+                if hlit > 286 || hdist > 32 {
+                    return None;
+                }
+                const CL_ORDER: [usize; 19] = [
+                    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                ];
+                let mut cl_lengths = [0u8; 19];
+                for &slot in CL_ORDER.iter().take(hclen) {
+                    cl_lengths[slot] = bits.read_bits(3)? as u8;
+                }
+                let cl_tree = HuffmanTable::new(&cl_lengths)?;
+                let total = hlit + hdist;
+                let mut lengths = Vec::with_capacity(total);
+                while lengths.len() < total {
+                    let sym = cl_tree.decode(&mut bits)?;
+                    match sym {
+                        0..=15 => lengths.push(sym as u8),
+                        16 => {
+                            let prev = *lengths.last()?;
+                            let repeat = bits.read_bits(2)? as usize + 3;
+                            if lengths.len() + repeat > total {
+                                return None;
+                            }
+                            let new_len = lengths.len() + repeat;
+                            lengths.resize(new_len, prev);
+                        }
+                        17 => {
+                            let repeat = bits.read_bits(3)? as usize + 3;
+                            if lengths.len() + repeat > total {
+                                return None;
+                            }
+                            let new_len = lengths.len() + repeat;
+                            lengths.resize(new_len, 0);
+                        }
+                        18 => {
+                            let repeat = bits.read_bits(7)? as usize + 11;
+                            if lengths.len() + repeat > total {
+                                return None;
+                            }
+                            let new_len = lengths.len() + repeat;
+                            lengths.resize(new_len, 0);
+                        }
+                        _ => return None,
+                    }
+                }
+                let lit = HuffmanTable::new(&lengths[..hlit])?;
+                let dist = HuffmanTable::new(&lengths[hlit..])?;
+                decode_deflate_block(&lit, &dist, &mut bits, &mut out, expected_size)?;
+            }
+            _ => return None,
+        }
+        if final_block == 1 {
+            break;
+        }
+    }
+    Some(out)
+}
+
+fn decode_deflate_block(
+    lit: &HuffmanTable,
+    dist: &HuffmanTable,
+    bits: &mut DeflateBits<'_>,
+    out: &mut Vec<u8>,
+    expected_size: usize,
+) -> Option<()> {
+    const LENGTH_BASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LENGTH_EXTRA: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+    loop {
+        let sym = lit.decode(bits)?;
+        match sym {
+            0..=255 => {
+                if out.len() >= expected_size {
+                    return None;
+                }
+                out.push(sym as u8);
+            }
+            256 => return Some(()),
+            257..=285 => {
+                let idx = usize::from(sym - 257);
+                let length =
+                    usize::from(LENGTH_BASE[idx]) + bits.read_bits(LENGTH_EXTRA[idx])? as usize;
+                let dist_sym = usize::from(dist.decode(bits)?);
+                if dist_sym >= DIST_BASE.len() {
+                    return None;
+                }
+                let distance = usize::from(DIST_BASE[dist_sym])
+                    + bits.read_bits(DIST_EXTRA[dist_sym])? as usize;
+                if distance == 0 || distance > out.len() {
+                    return None;
+                }
+                if out.len().checked_add(length)? > expected_size {
+                    return None;
+                }
+                for _ in 0..length {
+                    let byte = out[out.len() - distance];
+                    out.push(byte);
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn collect_archives_recursive(dir: &Path, out: &mut Vec<PathBuf>, include_jmod: bool) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_jars_recursive(&path, out);
-        } else if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("jar"))
-        {
+            collect_archives_recursive(&path, out, include_jmod);
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let is_jar = ext.eq_ignore_ascii_case("jar");
+        let is_jmod = include_jmod && ext.eq_ignore_ascii_case("jmod");
+        if is_jar || is_jmod {
             out.push(path);
         }
     }
 }
 
-/// Scans only the ZIP central directory of each `.jar` under `libs_dir` to
-/// collect every available `.class` internal name without decompressing entry
-/// bodies — completes in milliseconds across an entire NeoForge `libraries/`.
+fn collect_jars_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    collect_archives_recursive(dir, out, false);
+}
+
+/// Scans only the ZIP central directory of each `.jar` and `.jmod` under
+/// `libs_dir` to collect every available `.class` internal name without
+/// decompressing entry bodies — completes in milliseconds across an entire
+/// NeoForge `libraries/`.
 pub fn index_library_class_names(libs_dir: &Path) -> HashSet<String> {
     let mut jar_paths = Vec::new();
-    collect_jars_recursive(libs_dir, &mut jar_paths);
+    collect_archives_recursive(libs_dir, &mut jar_paths, true);
     jar_paths.sort();
 
     let workers = std::thread::available_parallelism()
@@ -562,8 +953,12 @@ pub fn index_library_class_names(libs_dir: &Path) -> HashSet<String> {
                 scope.spawn(move || {
                     let mut local = HashSet::new();
                     for path in chunk {
+                        let is_jmod = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("jmod"));
                         if let Ok(bytes) = fs::read(path) {
-                            collect_zip_class_names(&bytes, &mut local);
+                            collect_zip_class_names(&bytes, is_jmod, &mut local);
                         }
                     }
                     local
@@ -580,18 +975,18 @@ pub fn index_library_class_names(libs_dir: &Path) -> HashSet<String> {
 }
 
 /// Fast zero-decompression ZIP central directory class-name reader.
-fn collect_zip_class_names(jar_bytes: &[u8], out: &mut HashSet<String>) {
-    if jar_bytes.len() < 22 {
+fn collect_zip_class_names(archive_bytes: &[u8], jmod_layout: bool, out: &mut HashSet<String>) {
+    if archive_bytes.len() < 22 {
         return;
     }
-    let window_start = jar_bytes.len().saturating_sub(22 + 65_535);
-    let mut pos = jar_bytes.len() - 22;
+    let window_start = archive_bytes.len().saturating_sub(22 + 65_535);
+    let mut pos = archive_bytes.len() - 22;
     let mut eocd = None;
     loop {
-        if jar_bytes[pos..pos + 4] == [0x50, 0x4b, 0x05, 0x06] {
+        if archive_bytes[pos..pos + 4] == [0x50, 0x4b, 0x05, 0x06] {
             let comment_len =
-                u16::from_le_bytes([jar_bytes[pos + 20], jar_bytes[pos + 21]]) as usize;
-            if pos + 22 + comment_len <= jar_bytes.len() {
+                u16::from_le_bytes([archive_bytes[pos + 20], archive_bytes[pos + 21]]) as usize;
+            if pos + 22 + comment_len <= archive_bytes.len() {
                 eocd = Some(pos);
                 break;
             }
@@ -604,35 +999,53 @@ fn collect_zip_class_names(jar_bytes: &[u8], out: &mut HashSet<String>) {
     let Some(eocd) = eocd else {
         return;
     };
-    let count = u16::from_le_bytes([jar_bytes[eocd + 10], jar_bytes[eocd + 11]]) as usize;
-    let mut cursor = u32::from_le_bytes([
-        jar_bytes[eocd + 16],
-        jar_bytes[eocd + 17],
-        jar_bytes[eocd + 18],
-        jar_bytes[eocd + 19],
+    let count = u16::from_le_bytes([archive_bytes[eocd + 10], archive_bytes[eocd + 11]]) as usize;
+    let central_size = u32::from_le_bytes([
+        archive_bytes[eocd + 12],
+        archive_bytes[eocd + 13],
+        archive_bytes[eocd + 14],
+        archive_bytes[eocd + 15],
     ]) as usize;
+    let central_offset = u32::from_le_bytes([
+        archive_bytes[eocd + 16],
+        archive_bytes[eocd + 17],
+        archive_bytes[eocd + 18],
+        archive_bytes[eocd + 19],
+    ]) as usize;
+    // Corrects for prepended archive headers such as JMOD's 4-byte magic.
+    let offset_delta = eocd
+        .saturating_sub(central_size)
+        .saturating_sub(central_offset);
+    let mut cursor = central_offset.saturating_add(offset_delta);
     for _ in 0..count {
-        if cursor + 46 > jar_bytes.len() {
+        if cursor + 46 > archive_bytes.len() {
             break;
         }
-        if jar_bytes[cursor..cursor + 4] != [0x50, 0x4b, 0x01, 0x02] {
+        if archive_bytes[cursor..cursor + 4] != [0x50, 0x4b, 0x01, 0x02] {
             break;
         }
-        let name_len = u16::from_le_bytes([jar_bytes[cursor + 28], jar_bytes[cursor + 29]]) as usize;
+        let name_len =
+            u16::from_le_bytes([archive_bytes[cursor + 28], archive_bytes[cursor + 29]]) as usize;
         let extra_len =
-            u16::from_le_bytes([jar_bytes[cursor + 30], jar_bytes[cursor + 31]]) as usize;
+            u16::from_le_bytes([archive_bytes[cursor + 30], archive_bytes[cursor + 31]]) as usize;
         let comment_len =
-            u16::from_le_bytes([jar_bytes[cursor + 32], jar_bytes[cursor + 33]]) as usize;
+            u16::from_le_bytes([archive_bytes[cursor + 32], archive_bytes[cursor + 33]]) as usize;
         let name_start = cursor + 46;
         let name_end = name_start + name_len;
-        if name_end > jar_bytes.len() {
+        if name_end > archive_bytes.len() {
             break;
         }
-        if let Ok(name) = std::str::from_utf8(&jar_bytes[name_start..name_end])
-            && let Some(stripped) = name.strip_suffix(".class")
-            && !stripped.ends_with("module-info")
-        {
-            out.insert(stripped.to_owned());
+        if let Ok(raw_name) = std::str::from_utf8(&archive_bytes[name_start..name_end]) {
+            let name = if jmod_layout {
+                raw_name.strip_prefix("classes/").unwrap_or("")
+            } else {
+                raw_name
+            };
+            if let Some(stripped) = name.strip_suffix(".class")
+                && !stripped.ends_with("module-info")
+            {
+                out.insert(stripped.to_owned());
+            }
         }
         cursor = name_end + extra_len + comment_len;
     }
@@ -1066,4 +1479,19 @@ pub fn format_gap_census_json(c: &PackGapCensus) -> String {
         .map(|(k, v)| format!("{}:{}", esc(k), v))
         .collect();
     format!("{{{}}}\n", pairs.join(","))
+}
+
+#[cfg(test)]
+mod inflate_check {
+    use super::inflate_raw;
+
+    #[test]
+    fn inflate_matches_zlib_raw_deflate() {
+        let compressed = [
+            203u8, 72, 205, 201, 201, 87, 72, 73, 77, 203, 73, 44, 73, 85, 40, 207, 47, 202, 73,
+            201, 24, 21, 162, 143, 16, 0,
+        ];
+        let expected = b"hello deflate world".repeat(20);
+        assert_eq!(inflate_raw(&compressed, expected.len()), Some(expected));
+    }
 }

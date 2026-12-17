@@ -58,33 +58,50 @@ pub const DROPIN_SPAWN_RADIUS: i32 = 2;
 /// Structurally discovers per-item server config names without rescanning
 /// mod jars: collects `<prefix>_` patterns observed in nested
 /// `<pack>/config/<dir>/<prefix>_*.toml` files (skipping client, common,
-/// and startup configs), then maps every registry item `<ns>:<path>` whose
-/// path starts with an observed prefix to `<ns>/<path>.toml`.
+/// and startup configs), then maps every registry item, block, and recipe
+/// id/result `<ns>:<path>` whose path starts with an observed prefix to
+/// `<ns>/<path>.toml`.
 pub fn discover_dynamic_item_server_configs(
     pack_dir: &Path,
     registry: &PackContentRegistry,
 ) -> Vec<String> {
     let mut prefixes = BTreeSet::new();
     collect_nested_config_prefixes(&pack_dir.join("config"), &mut prefixes);
-    if prefixes.is_empty() || registry.items.is_empty() {
+    if prefixes.is_empty() {
         return Vec::new();
     }
     let mut configs = BTreeSet::new();
-    for item in &registry.items {
-        let Some((namespace, path)) = item.split_once(':') else {
-            continue;
-        };
-        if namespace.is_empty()
-            || path.is_empty()
-            || !prefixes
-                .iter()
-                .any(|prefix| path.starts_with(prefix.as_str()))
-        {
-            continue;
-        }
-        configs.insert(format!("{namespace}/{path}.toml"));
+    for id in &registry.items {
+        register_dynamic_server_config(id, &prefixes, &mut configs);
+    }
+    for id in &registry.blocks {
+        register_dynamic_server_config(id, &prefixes, &mut configs);
+    }
+    for recipe in &registry.recipes {
+        register_dynamic_server_config(&recipe.id, &prefixes, &mut configs);
+        register_dynamic_server_config(&recipe.result_item, &prefixes, &mut configs);
     }
     configs.into_iter().collect()
+}
+
+fn register_dynamic_server_config(
+    id: &str,
+    prefixes: &BTreeSet<String>,
+    configs: &mut BTreeSet<String>,
+) {
+    let Some((namespace, path)) = id.split_once(':') else {
+        return;
+    };
+    if namespace.is_empty()
+        || namespace.starts_with('#')
+        || path.is_empty()
+        || !prefixes
+            .iter()
+            .any(|prefix| path.starts_with(prefix.as_str()))
+    {
+        return;
+    }
+    configs.insert(format!("{namespace}/{path}.toml"));
 }
 
 fn collect_nested_config_prefixes(config_dir: &Path, out: &mut BTreeSet<String>) {
