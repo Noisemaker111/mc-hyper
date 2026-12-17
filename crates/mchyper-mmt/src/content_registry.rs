@@ -55,6 +55,18 @@ pub struct TagEntry {
     pub values: Vec<String>,
 }
 
+/// One normal-mining block drop extracted structurally from a Minecraft
+/// `data/<ns>/loot_table/blocks/<path>.json` file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BlockDropRule {
+    /// Namespaced item id dropped (e.g. `minecraft:cobblestone`).
+    pub item_id: String,
+    /// Minimum count dropped (clamped to `>= 1`).
+    pub min_count: u32,
+    /// Maximum count dropped (`>= min_count`).
+    pub max_count: u32,
+}
+
 /// Deterministic, sorted content registry for a whole pack.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PackContentRegistry {
@@ -71,6 +83,9 @@ pub struct PackContentRegistry {
     pub tags: BTreeMap<String, Vec<String>>,
     /// Deduped, sorted canonical dimension ids.
     pub dimensions: Vec<String>,
+    /// Block id (`<ns>:<path>`) -> normal-mining item drops parsed from
+    /// `data/<ns>/loot_table/blocks/<path>.json` (last-writer-wins).
+    pub block_drops: BTreeMap<String, Vec<BlockDropRule>>,
     /// Unique canonical loot-table ids seen.
     pub loot_table_count: usize,
     /// `.jar` / `.zip` archives scanned.
@@ -222,6 +237,7 @@ struct Partial {
     tags: BTreeMap<String, BTreeSet<String>>,
     dimensions: BTreeSet<String>,
     loot_tables: BTreeSet<String>,
+    block_drops: BTreeMap<String, Vec<BlockDropRule>>,
     unparseable_recipes: usize,
 }
 
@@ -235,6 +251,9 @@ impl Partial {
         }
         self.dimensions.extend(other.dimensions);
         self.loot_tables.extend(other.loot_tables);
+        for (block_id, drops) in other.block_drops {
+            self.block_drops.insert(block_id, drops);
+        }
         self.unparseable_recipes += other.unparseable_recipes;
     }
 }
@@ -384,7 +403,13 @@ fn scan_archive_bytes(jar: &[u8], out: &mut Partial) {
         let Some((kind, id)) = classify(&name) else {
             continue;
         };
-        if !needs_content(kind) {
+        let block_loot_id = if kind == EntryKind::LootTable {
+            out.loot_tables.insert(id.clone());
+            block_id_from_loot_table_id(&id)
+        } else {
+            None
+        };
+        if !needs_content(kind) && block_loot_id.is_none() {
             match kind {
                 EntryKind::Block => {
                     out.blocks.insert(id);
@@ -395,10 +420,7 @@ fn scan_archive_bytes(jar: &[u8], out: &mut Partial) {
                 EntryKind::Dimension => {
                     out.dimensions.insert(id);
                 }
-                EntryKind::LootTable => {
-                    out.loot_tables.insert(id);
-                }
-                EntryKind::Recipe | EntryKind::Tag => {}
+                EntryKind::LootTable | EntryKind::Recipe | EntryKind::Tag => {}
             }
             continue;
         }
@@ -449,6 +471,13 @@ fn scan_archive_bytes(jar: &[u8], out: &mut Partial) {
             EntryKind::Tag => {
                 if let Some(values) = parse_tag_values(&entry_bytes) {
                     out.tags.entry(id).or_default().extend(values);
+                }
+            }
+            EntryKind::LootTable => {
+                if let Some(block_id) = block_loot_id
+                    && let Some(drops) = parse_block_loot_table(&entry_bytes)
+                {
+                    out.block_drops.insert(block_id, drops);
                 }
             }
             _ => {}
@@ -639,6 +668,131 @@ fn parse_tag_values(bytes: &[u8]) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Converts a canonical loot-table id (`<ns>:blocks/<path>`) into its
+/// block id (`<ns>:<path>`). Non-block loot tables return `None`.
+fn block_id_from_loot_table_id(loot_id: &str) -> Option<String> {
+    let (ns, rest) = loot_id.split_once(':')?;
+    let block_path = rest.strip_prefix("blocks/")?;
+    if ns.is_empty() || block_path.is_empty() {
+        return None;
+    }
+    Some(format!("{ns}:{block_path}"))
+}
+
+fn value_mentions_silk_touch(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.contains("silk_touch"),
+        Value::Array(arr) => arr.iter().any(value_mentions_silk_touch),
+        Value::Object(map) => map.values().any(value_mentions_silk_touch),
+        _ => false,
+    }
+}
+
+fn extract_set_count_bounds(functions: Option<&Vec<Value>>) -> (u32, u32) {
+    let mut min_c = 1u32;
+    let mut max_c = 1u32;
+    let Some(funcs) = functions else {
+        return (min_c, max_c);
+    };
+    for func in funcs {
+        let Some(map) = func.as_object() else {
+            continue;
+        };
+        let fn_name = map.get("function").and_then(Value::as_str).unwrap_or("");
+        if fn_name != "minecraft:set_count" && fn_name != "set_count" {
+            continue;
+        }
+        let Some(count) = map.get("count") else {
+            continue;
+        };
+        if let Some(n) = count.as_f64() {
+            let v = (n.round().max(1.0) as u32).min(64);
+            min_c = v;
+            max_c = v;
+        } else if let Some(cmap) = count.as_object() {
+            let lo = cmap
+                .get("min")
+                .and_then(Value::as_f64)
+                .map_or(1, |n| (n.round().max(1.0) as u32).min(64));
+            let hi = cmap
+                .get("max")
+                .and_then(Value::as_f64)
+                .map_or(lo, |n| (n.round().max(1.0) as u32).min(64));
+            min_c = lo.min(hi);
+            max_c = lo.max(hi);
+        }
+    }
+    (min_c, max_c)
+}
+
+fn collect_normal_loot_entry(entry: &Value, out: &mut Vec<BlockDropRule>) {
+    let Some(map) = entry.as_object() else {
+        return;
+    };
+    let kind = map.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "minecraft:item" | "item" => {
+            if let Some(item_id) = map.get("name").and_then(Value::as_str)
+                && !item_id.is_empty()
+            {
+                let (min_count, max_count) =
+                    extract_set_count_bounds(map.get("functions").and_then(Value::as_array));
+                out.push(BlockDropRule {
+                    item_id: item_id.to_owned(),
+                    min_count,
+                    max_count,
+                });
+            }
+        }
+        "minecraft:alternatives" | "alternatives" => {
+            let Some(children) = map.get("children").and_then(Value::as_array) else {
+                return;
+            };
+            // Prefer the first normal-mining (non-Silk-Touch) alternative.
+            if let Some(normal) = children.iter().find(|child| {
+                !child
+                    .get("conditions")
+                    .is_some_and(value_mentions_silk_touch)
+            }) {
+                collect_normal_loot_entry(normal, out);
+            } else if let Some(first) = children.first() {
+                collect_normal_loot_entry(first, out);
+            }
+        }
+        "minecraft:group" | "group" | "minecraft:sequence" | "sequence" => {
+            if let Some(children) = map.get("children").and_then(Value::as_array) {
+                for child in children {
+                    collect_normal_loot_entry(child, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Structurally parses a Minecraft block loot-table JSON into its
+/// normal-mining (non-Silk-Touch) drop rules.
+fn parse_block_loot_table(bytes: &[u8]) -> Option<Vec<BlockDropRule>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let value: Value = serde_json::from_str(text).ok()?;
+    let pools = value.get("pools")?.as_array()?;
+    let mut drops = Vec::new();
+    for pool in pools {
+        if pool
+            .get("conditions")
+            .is_some_and(value_mentions_silk_touch)
+        {
+            continue;
+        }
+        if let Some(entries) = pool.get("entries").and_then(Value::as_array) {
+            for entry in entries {
+                collect_normal_loot_entry(entry, &mut drops);
+            }
+        }
+    }
+    if drops.is_empty() { None } else { Some(drops) }
+}
+
 // ------------------------------------------------------------ file walk
 
 fn is_archive(path: &Path) -> bool {
@@ -726,7 +880,13 @@ fn scan_loose_dir(dir: &Path, out: &mut Partial) {
                 out.dimensions.insert(id);
             }
             EntryKind::LootTable => {
-                out.loot_tables.insert(id);
+                out.loot_tables.insert(id.clone());
+                if let Some(block_id) = block_id_from_loot_table_id(&id)
+                    && let Ok(bytes) = std::fs::read(&path)
+                    && let Some(drops) = parse_block_loot_table(&bytes)
+                {
+                    out.block_drops.insert(block_id, drops);
+                }
             }
             EntryKind::Recipe | EntryKind::Tag => {
                 let Ok(bytes) = std::fs::read(&path) else {
@@ -1022,8 +1182,8 @@ fn ensure_cache_outside_pack(pack_or_mods_dir: &Path, cache_dir: &Path) -> Resul
 // ------------------------------------------------------------ binary codec
 
 const CACHE_MAGIC: &[u8; 8] = b"MCHREG01";
-const CACHE_VERSION: u8 = 2;
-const CACHE_HEADER_LEN: usize = 8 + 1 + 32 + 10 * 8;
+const CACHE_VERSION: u8 = 3;
+const CACHE_HEADER_LEN: usize = 8 + 1 + 32 + 11 * 8;
 const CACHE_TRAILER_LEN: usize = 8;
 
 fn mix64(mut x: u64) -> u64 {
@@ -1097,6 +1257,7 @@ fn encode_registry(
     out.extend_from_slice(&(registry.tags.len() as u64).to_le_bytes());
     out.extend_from_slice(&(registry.dimensions.len() as u64).to_le_bytes());
     out.extend_from_slice(&(registry.shaped_patterns.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(registry.block_drops.len() as u64).to_le_bytes());
 
     for block in &registry.blocks {
         write_str(&mut out, block);
@@ -1134,6 +1295,15 @@ fn encode_registry(
             for key in cell {
                 write_str(&mut out, key);
             }
+        }
+    }
+    for (block_id, drops) in &registry.block_drops {
+        write_str(&mut out, block_id);
+        write_varint(&mut out, drops.len() as u64);
+        for drop in drops {
+            write_str(&mut out, &drop.item_id);
+            out.extend_from_slice(&drop.min_count.to_le_bytes());
+            out.extend_from_slice(&drop.max_count.to_le_bytes());
         }
     }
 
@@ -1291,6 +1461,7 @@ fn decode_registry(
     let (tags_len, tags_min) = checked_count(reader.u64()?, 2)?;
     let (dims_len, dims_min) = checked_count(reader.u64()?, 1)?;
     let (patterns_len, patterns_min) = checked_count(reader.u64()?, 4)?;
+    let (drops_len, drops_min) = checked_count(reader.u64()?, 2)?;
 
     let total_min = blocks_min
         .checked_add(items_min)
@@ -1298,6 +1469,7 @@ fn decode_registry(
         .and_then(|v| v.checked_add(tags_min))
         .and_then(|v| v.checked_add(dims_min))
         .and_then(|v| v.checked_add(patterns_min))
+        .and_then(|v| v.checked_add(drops_min))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "total size overflow"))?;
     if total_min > reader.remaining() {
         return Err(io::Error::new(
@@ -1407,6 +1579,30 @@ fn decode_registry(
         );
     }
 
+    let mut block_drops = BTreeMap::new();
+    for _ in 0..drops_len {
+        let block_id = reader.string()?;
+        let rules_len = reader.varint()?;
+        if rules_len.saturating_mul(9) > reader.remaining() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "block drop rule count exceeds remaining bytes",
+            ));
+        }
+        let mut rules = Vec::with_capacity(rules_len);
+        for _ in 0..rules_len {
+            let item_id = reader.string()?;
+            let min_count = reader.u32()?;
+            let max_count = reader.u32()?;
+            rules.push(BlockDropRule {
+                item_id,
+                min_count,
+                max_count,
+            });
+        }
+        block_drops.insert(block_id, rules);
+    }
+
     if reader.remaining() != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1421,6 +1617,7 @@ fn decode_registry(
         shaped_patterns,
         tags,
         dimensions,
+        block_drops,
         loot_table_count,
         jars_scanned,
         unparseable_recipes,
@@ -1598,6 +1795,7 @@ pub fn extract_pack_content_registry_with_base_jars(
         shaped_patterns,
         tags,
         dimensions: merged.dimensions.into_iter().collect(),
+        block_drops: merged.block_drops,
         loot_table_count: merged.loot_tables.len(),
         jars_scanned,
         unparseable_recipes: merged.unparseable_recipes,
@@ -1831,6 +2029,14 @@ mod tests {
             shaped_patterns,
             tags,
             dimensions: vec!["ns:void".to_string()],
+            block_drops: BTreeMap::from([(
+                "ns:ore".to_string(),
+                vec![BlockDropRule {
+                    item_id: "ns:gem".to_string(),
+                    min_count: 2,
+                    max_count: 4,
+                }],
+            )]),
             loot_table_count: 5,
             jars_scanned: 2,
             unparseable_recipes: 1,

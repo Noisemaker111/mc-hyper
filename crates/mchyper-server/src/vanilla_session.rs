@@ -6686,8 +6686,27 @@ fn handle_play_frame(
                     let harvest_allowed = held_tool
                         .as_deref()
                         .is_none_or(|tool| can_harvest(Some(tool), old_name));
-                    if harvest_allowed
-                        && let Some(drop_id) = guard.survival.break_block(block_pos, old_name)
+                    let jar_drop = settings
+                        .content_registry
+                        .as_deref()
+                        .and_then(|reg| reg.block_drops.get(old_name))
+                        .and_then(|rules| rules.first())
+                        .map(|rule| {
+                            mchyper_world::survival::ItemStack::new(
+                                rule.item_id.clone(),
+                                rule.min_count.max(1),
+                            )
+                        });
+                    let drop_id_opt = if harvest_allowed {
+                        if let Some(stack) = jar_drop {
+                            Some(guard.survival.break_block_with_drop(block_pos, stack))
+                        } else {
+                            guard.survival.break_block(block_pos, old_name)
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(drop_id) = drop_id_opt
                         && let Some(drop) =
                             guard.survival.drops.iter().find(|d| d.entity_id == drop_id)
                     {

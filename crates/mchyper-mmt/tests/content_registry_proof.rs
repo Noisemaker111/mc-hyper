@@ -916,10 +916,36 @@ fn real_vanilla_1_21_1_server_jar_extraction_proof() {
         registry.resolve_fluid_tag("#minecraft:water"),
         ["minecraft:flowing_water", "minecraft:water"]
     );
+    assert!(
+        registry.block_drops.len() >= 800,
+        "expected >= 800 real vanilla block loot tables, got {}",
+        registry.block_drops.len()
+    );
+    assert_eq!(
+        registry.block_drops.get("minecraft:stone").map(|v| (v[0].item_id.as_str(), v[0].min_count)),
+        Some(("minecraft:cobblestone", 1))
+    );
+    assert_eq!(
+        registry.block_drops.get("minecraft:diamond_ore").map(|v| (v[0].item_id.as_str(), v[0].min_count)),
+        Some(("minecraft:diamond", 1))
+    );
+    assert_eq!(
+        registry.block_drops.get("minecraft:redstone_ore").map(|v| (v[0].item_id.as_str(), v[0].min_count, v[0].max_count)),
+        Some(("minecraft:redstone", 4, 5))
+    );
+    assert_eq!(
+        registry.block_drops.get("minecraft:grass_block").map(|v| (v[0].item_id.as_str(), v[0].min_count)),
+        Some(("minecraft:dirt", 1))
+    );
+    assert_eq!(
+        registry.block_drops.get("minecraft:oak_log").map(|v| (v[0].item_id.as_str(), v[0].min_count)),
+        Some(("minecraft:oak_log", 1))
+    );
     println!(
-        "real_vanilla_1_21_1: recipes={} tags={} blocks={} items={}",
+        "real_vanilla_1_21_1: recipes={} tags={} block_drops={} blocks={} items={}",
         registry.recipes.len(),
         registry.tags.len(),
+        registry.block_drops.len(),
         registry.blocks.len(),
         registry.items.len()
     );

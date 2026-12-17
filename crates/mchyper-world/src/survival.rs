@@ -1025,8 +1025,17 @@ impl SurvivalWorld {
     /// the block center. Returns the drop entity id, if any.
     pub fn break_block(&mut self, pos: BlockPos, block_name: &str) -> Option<i32> {
         let stack = block_break_drop(block_name)?;
-        let center = [f64::from(pos.x) + 0.5, f64::from(pos.y) + 0.5, f64::from(pos.z) + 0.5];
-        Some(self.spawn_drop(center, stack))
+        Some(self.break_block_with_drop(pos, stack))
+    }
+
+    /// Spawns an explicit loot-table drop stack at the broken block's center.
+    pub fn break_block_with_drop(&mut self, pos: BlockPos, stack: ItemStack) -> i32 {
+        let center = [
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ];
+        self.spawn_drop(center, stack)
     }
 
     /// Gets (creating if absent) the furnace at `pos`.
