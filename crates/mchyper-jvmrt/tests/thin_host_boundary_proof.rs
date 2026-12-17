@@ -301,6 +301,11 @@ fn probe_class_bytes() -> Vec<u8> {
     );
     let bytebuf_read_int =
         cp.methodref("net/minecraft/network/FriendlyByteBuf", "readInt", "()I");
+    let sb_append_obj = cp.methodref(
+        "java/lang/StringBuilder",
+        "append",
+        "(Ljava/lang/Object;)Ljava/lang/StringBuilder;",
+    );
     let lambdameta = cp.methodref(
         "java/lang/invoke/LambdaMetafactory",
         "metafactory",
@@ -365,6 +370,28 @@ fn probe_class_bytes() -> Vec<u8> {
             &ctor_interface_desc(arity),
         ));
     }
+    let bi_idy = lambda_idy(
+        &mut cp,
+        &mut bootstraps,
+        lambda_meta_handle,
+        "biTarget",
+        "(Ljava/lang/StringBuilder;Ljava/lang/Object;Ljava/lang/Object;)V",
+        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        "(Ljava/lang/StringBuilder;)V",
+        "accept",
+        "(Ljava/lang/StringBuilder;)Ljava/util/function/BiConsumer;",
+    );
+    let negate_idy = lambda_idy(
+        &mut cp,
+        &mut bootstraps,
+        lambda_meta_handle,
+        "negate",
+        "(I)I",
+        "(Ljava/lang/Object;)Ljava/lang/Object;",
+        "(I)I",
+        "apply",
+        "()Ljava/util/function/Function;",
+    );
     let encoder_idy = lambda_idy(
         &mut cp,
         &mut bootstraps,
@@ -443,6 +470,34 @@ fn probe_class_bytes() -> Vec<u8> {
         });
     }
     methods.push(MethodSpec {
+        name: "biTarget".to_owned(),
+        descriptor: "(Ljava/lang/StringBuilder;Ljava/lang/Object;Ljava/lang/Object;)V".to_owned(),
+        max_stack: 3,
+        max_locals: 3,
+        code: cat(&[
+            aload_local(0),
+            aload_local(1),
+            ref_code(0xB6, sb_append_obj),
+            vec![0x57],
+            aload_local(0),
+            aload_local(2),
+            ref_code(0xB6, sb_append_obj),
+            vec![0x57],
+            vec![0xB1],
+        ]),
+    });
+    methods.push(MethodSpec {
+        name: "negate".to_owned(),
+        descriptor: "(I)I".to_owned(),
+        max_stack: 2,
+        max_locals: 1,
+        code: cat(&[
+            vec![0x03],
+            iload_local(0),
+            vec![0x64, 0xAC],
+        ]),
+    });
+    methods.push(MethodSpec {
         name: "lambda$encodeInt".to_owned(),
         descriptor: "(Lnet/minecraft/network/FriendlyByteBuf;I)V".to_owned(),
         max_stack: 2,
@@ -518,6 +573,35 @@ fn probe_class_bytes() -> Vec<u8> {
             code: cat(&[invokedy_code(*idy), vec![0xB0]]),
         });
     }
+    methods.push(MethodSpec {
+        name: "runnable".to_owned(),
+        descriptor: "(Lnet/minecraft/world/level/Level;)Ljava/lang/Runnable;".to_owned(),
+        max_stack: 1,
+        max_locals: 1,
+        code: cat(&[
+            aload_local(0),
+            invokedy_code(runnable_idy),
+            vec![0xB0],
+        ]),
+    });
+    methods.push(MethodSpec {
+        name: "biConsumer".to_owned(),
+        descriptor: "(Ljava/lang/StringBuilder;)Ljava/util/function/BiConsumer;".to_owned(),
+        max_stack: 1,
+        max_locals: 1,
+        code: cat(&[
+            aload_local(0),
+            invokedy_code(bi_idy),
+            vec![0xB0],
+        ]),
+    });
+    methods.push(MethodSpec {
+        name: "negateFunction".to_owned(),
+        descriptor: "()Ljava/util/function/Function;".to_owned(),
+        max_stack: 1,
+        max_locals: 0,
+        code: cat(&[invokedy_code(negate_idy), vec![0xB0]]),
+    });
     methods.push(MethodSpec {
         name: "encoder".to_owned(),
         descriptor: "()Lnet/minecraft/network/codec/StreamEncoder;".to_owned(),
@@ -618,6 +702,15 @@ impl Host {
 
     fn alloc_ref(&mut self) -> JValue {
         JValue::Ref(self.alloc())
+    }
+
+    fn object_array(&mut self, values: &[JValue]) -> JValue {
+        let handle = self.loader.alloc_object_array(&mut self.rt, values);
+        JValue::Ref(handle)
+    }
+
+    fn class_object(&mut self, name: &str) -> JValue {
+        self.loader.class_object_for_name(name, &mut self.rt)
     }
 
     fn string(&mut self, text: &str) -> JValue {
@@ -1806,4 +1899,1043 @@ fn stream_codec_host_boundaries_round_trip_all_arities() {
         );
         assert_eq!(Host::int(decoded), value);
     }
+}
+
+#[test]
+fn wave2_host_boundary_bridges_are_stateful() {
+    let mut host = Host::new();
+    host.define_probe();
+
+    // IPayloadContext.enqueueWork runs real Runnable lambdas and returns a
+    // completed future while mutating host-level work counters.
+    let context = host.alloc_ref();
+    let context_handle = context.as_ref().expect("context handle");
+    let level_a = host.alloc_ref();
+    let level_b = host.alloc_ref();
+    let runnable_a = host.call(
+        "host/BoundaryProbe",
+        "runnable",
+        "(Lnet/minecraft/world/level/Level;)Ljava/lang/Runnable;",
+        &[level_a],
+    );
+    let future_a = host.call(
+        "net/neoforged/neoforge/network/handling/IPayloadContext",
+        "enqueueWork",
+        "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;",
+        &[context, runnable_a],
+    );
+    assert!(future_a.as_ref().is_some());
+    assert_eq!(
+        Host::int(host.call(COMPLETABLE_FUTURE, "isDone", "()Z", &[future_a])),
+        1
+    );
+    assert_eq!(
+        host.call(COMPLETABLE_FUTURE, "join", "()Ljava/lang/Object;", &[future_a]),
+        JValue::Null
+    );
+    assert_eq!(
+        Host::long(host.call(LEVEL, "getDayTime", "()J", &[level_a])),
+        77
+    );
+    assert_eq!(
+        Host::int(host.probe.object_prop(context_handle, "work_items")),
+        1
+    );
+    let runnable_b = host.call(
+        "host/BoundaryProbe",
+        "runnable",
+        "(Lnet/minecraft/world/level/Level;)Ljava/lang/Runnable;",
+        &[level_b],
+    );
+    let future_b = host.call(
+        "net/neoforged/neoforge/network/handling/IPayloadContext",
+        "enqueueWork",
+        "(Ljava/lang/Runnable;)Ljava/util/concurrent/CompletableFuture;",
+        &[context, runnable_b],
+    );
+    assert_eq!(
+        Host::int(host.call(COMPLETABLE_FUTURE, "isDone", "()Z", &[future_b])),
+        1
+    );
+    assert_eq!(
+        Host::long(host.call(LEVEL, "getDayTime", "()J", &[level_b])),
+        77
+    );
+    assert_eq!(
+        Host::int(host.probe.object_prop(context_handle, "work_items")),
+        2
+    );
+
+    // Entity.getType returns a stable stateful EntityType stored on entity.
+    let entity = host.alloc_ref();
+    let entity_handle = entity.as_ref().expect("entity handle");
+    let entity_type = host.call(
+        "net/minecraft/world/entity/Entity",
+        "getType",
+        "()Lnet/minecraft/world/entity/EntityType;",
+        &[entity],
+    );
+    let entity_type_handle = entity_type.as_ref().expect("entity type handle");
+    assert_eq!(
+        host.probe.object_prop(entity_handle, "entityType").as_ref(),
+        Some(entity_type_handle)
+    );
+    let entity_type_again = host.call(
+        "net/minecraft/world/entity/Entity",
+        "getType",
+        "()Lnet/minecraft/world/entity/EntityType;",
+        &[entity],
+    );
+    assert_eq!(entity_type_again.as_ref(), Some(entity_type_handle));
+    let other_entity = host.alloc_ref();
+    let other_type = host.call(
+        "net/minecraft/world/entity/Entity",
+        "getType",
+        "()Lnet/minecraft/world/entity/EntityType;",
+        &[other_entity],
+    );
+    assert_ne!(other_type.as_ref(), entity_type.as_ref());
+    let injected = host.alloc_ref();
+    let injected_entity = host.alloc_ref();
+    host.probe
+        .set_object_prop(injected_entity.as_ref().expect("injected entity"), "entityType", injected);
+    let returned = host.call(
+        "net/minecraft/world/entity/Entity",
+        "getType",
+        "()Lnet/minecraft/world/entity/EntityType;",
+        &[injected_entity],
+    );
+    assert_eq!(returned.as_ref(), injected.as_ref());
+
+    // StreamCodec.apply returns a derived stateful wrapper that round-trips.
+    let base = host.static_field(
+        "net/minecraft/network/codec/ByteBufCodecs",
+        "VAR_INT",
+        "Lnet/minecraft/network/codec/StreamCodec;",
+    );
+    let operation = host.alloc_ref();
+    let derived = host.call(
+        STREAM_CODEC,
+        "apply",
+        "(Lnet/minecraft/network/codec/StreamCodec$CodecOperation;)Lnet/minecraft/network/codec/StreamCodec;",
+        &[base, operation],
+    );
+    let derived_handle = derived.as_ref().expect("derived codec handle");
+    assert_ne!(derived.as_ref(), base.as_ref());
+    assert_eq!(
+        host.probe.object_prop(derived_handle, "base_codec").as_ref(),
+        base.as_ref()
+    );
+    assert_eq!(
+        host.probe.object_prop(derived_handle, "operation").as_ref(),
+        operation.as_ref()
+    );
+    let buf = new_byte_buf(&mut host);
+    host.call(
+        STREAM_CODEC,
+        "encode",
+        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        &[derived, buf, JValue::I32(777)],
+    );
+    let decoded = host.call(
+        STREAM_CODEC,
+        "decode",
+        "(Ljava/lang/Object;)Ljava/lang/Object;",
+        &[derived, buf],
+    );
+    assert_eq!(Host::int(decoded), 777);
+    let derived_again = host.call(
+        STREAM_CODEC,
+        "apply",
+        "(Lnet/minecraft/network/codec/StreamCodec$CodecOperation;)Lnet/minecraft/network/codec/StreamCodec;",
+        &[base, operation],
+    );
+    assert_ne!(derived_again.as_ref(), derived.as_ref());
+
+    // Class.isInstance follows runtime class and interface hierarchy; Class
+    // desiredAssertionStatus is false.
+    let list_class = host.class_object("java/util/List");
+    let string_class = host.class_object("java/lang/String");
+    let object_class = host.class_object("java/lang/Object");
+    let char_sequence_class = host.class_object("java/lang/CharSequence");
+    let array_list = host.alloc_ref();
+    host.call("java/util/ArrayList", "<init>", "()V", &[array_list]);
+    assert_eq!(
+        Host::int(host.call(
+            "java/lang/Class",
+            "isInstance",
+            "(Ljava/lang/Object;)Z",
+            &[list_class, array_list],
+        )),
+        1
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "java/lang/Class",
+            "isInstance",
+            "(Ljava/lang/Object;)Z",
+            &[string_class, array_list],
+        )),
+        0
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "java/lang/Class",
+            "isInstance",
+            "(Ljava/lang/Object;)Z",
+            &[object_class, array_list],
+        )),
+        1
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "java/lang/Class",
+            "isInstance",
+            "(Ljava/lang/Object;)Z",
+            &[list_class, JValue::Null],
+        )),
+        0
+    );
+    let text_value = host.string("hello");
+    assert_eq!(
+        Host::int(host.call(
+            "java/lang/Class",
+            "isInstance",
+            "(Ljava/lang/Object;)Z",
+            &[string_class, text_value],
+        )),
+        1
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "java/lang/Class",
+            "isInstance",
+            "(Ljava/lang/Object;)Z",
+            &[char_sequence_class, text_value],
+        )),
+        1
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "java/lang/Class",
+            "desiredAssertionStatus",
+            "()Z",
+            &[list_class],
+        )),
+        0
+    );
+}
+
+#[test]
+fn wave2_commands_feedback_and_level_reader_are_stateful() {
+    let mut host = Host::new();
+    host.define_probe();
+
+    // RegisterCommandsEvent.getDispatcher caches stateful dispatcher;
+    // CommandDispatcher.register records command names and nodes.
+    let event = host.alloc_ref();
+    let event_handle = event.as_ref().expect("event handle");
+    let dispatcher = host.call(
+        "net/neoforged/neoforge/event/RegisterCommandsEvent",
+        "getDispatcher",
+        "()Lcom/mojang/brigadier/CommandDispatcher;",
+        &[event],
+    );
+    let dispatcher_handle = dispatcher.as_ref().expect("dispatcher handle");
+    let dispatcher_again = host.call(
+        "net/neoforged/neoforge/event/RegisterCommandsEvent",
+        "getDispatcher",
+        "()Lcom/mojang/brigadier/CommandDispatcher;",
+        &[event],
+    );
+    assert_eq!(dispatcher_again.as_ref(), Some(dispatcher_handle));
+    assert_eq!(
+        host.probe.object_prop(event_handle, "dispatcher").as_ref(),
+        Some(dispatcher_handle)
+    );
+    let alpha_text = host.string("alpha");
+    let beta_text = host.string("beta");
+    let alpha_builder = host.call(
+        "net/minecraft/commands/Commands",
+        "literal",
+        "(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;",
+        &[alpha_text],
+    );
+    let beta_builder = host.call(
+        "net/minecraft/commands/Commands",
+        "literal",
+        "(Ljava/lang/String;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;",
+        &[beta_text],
+    );
+    let command = host.alloc_ref();
+    let after_executes = host.call(
+        LITERAL_BUILDER,
+        "executes",
+        "(Lcom/mojang/brigadier/Command;)Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;",
+        &[alpha_builder, command],
+    );
+    assert!(after_executes.as_ref().is_some());
+    let alpha_node = host.call(
+        "com/mojang/brigadier/CommandDispatcher",
+        "register",
+        "(Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;)Lcom/mojang/brigadier/tree/LiteralCommandNode;",
+        &[dispatcher, alpha_builder],
+    );
+    assert!(alpha_node.as_ref().is_some());
+    let node_name = host.call(
+        "com/mojang/brigadier/tree/LiteralCommandNode",
+        "getName",
+        "()Ljava/lang/String;",
+        &[alpha_node],
+    );
+    assert_eq!(host.text(node_name), "alpha");
+    let node_command = host.call(
+        "com/mojang/brigadier/tree/LiteralCommandNode",
+        "getCommand",
+        "()Lcom/mojang/brigadier/Command;",
+        &[alpha_node],
+    );
+    assert_eq!(node_command.as_ref(), command.as_ref());
+    let beta_node = host.call(
+        "com/mojang/brigadier/CommandDispatcher",
+        "register",
+        "(Lcom/mojang/brigadier/builder/LiteralArgumentBuilder;)Lcom/mojang/brigadier/tree/LiteralCommandNode;",
+        &[dispatcher, beta_builder],
+    );
+    assert!(beta_node.as_ref().is_some());
+    assert_eq!(
+        Host::int(host.probe.object_prop(dispatcher_handle, "command_count")),
+        2
+    );
+    let commands = host.probe.object_prop(dispatcher_handle, "commands");
+    assert_eq!(
+        Host::int(host.call("java/util/ArrayList", "size", "()I", &[commands])),
+        2
+    );
+    let first_command = host.call(
+        "java/util/ArrayList",
+        "get",
+        "(I)Ljava/lang/Object;",
+        &[commands, JValue::I32(0)],
+    );
+    let second_command = host.call(
+        "java/util/ArrayList",
+        "get",
+        "(I)Ljava/lang/Object;",
+        &[commands, JValue::I32(1)],
+    );
+    assert_eq!(host.text(first_command), "alpha");
+    assert_eq!(host.text(second_command), "beta");
+    assert_eq!(
+        host.probe
+            .object_prop(dispatcher_handle, "registered_commands")
+            .as_ref(),
+        commands.as_ref()
+    );
+
+    // CommandSourceStack feedback records success supplier output and failure
+    // components with counts.
+    let stack = host.alloc_ref();
+    let stack_handle = stack.as_ref().expect("stack handle");
+    let supplier = host.call(
+        "host/BoundaryProbe",
+        "supply",
+        "()Ljava/util/function/Supplier;",
+        &[],
+    );
+    host.call(
+        COMMAND_SOURCE,
+        "sendSuccess",
+        "(Ljava/util/function/Supplier;Z)V",
+        &[stack, supplier, JValue::I32(1)],
+    );
+    assert_eq!(
+        host.text(host.probe.object_prop(stack_handle, "feedback")),
+        "supplied-value"
+    );
+    assert_eq!(
+        host.text(host.probe.object_prop(stack_handle, "last_feedback")),
+        "supplied-value"
+    );
+    assert_eq!(
+        Host::int(host.probe.object_prop(stack_handle, "last_broadcast")),
+        1
+    );
+    assert_eq!(
+        Host::int(host.probe.object_prop(stack_handle, "success_count")),
+        1
+    );
+    host.call(
+        COMMAND_SOURCE,
+        "sendSuccess",
+        "(Ljava/util/function/Supplier;Z)V",
+        &[stack, supplier, JValue::I32(0)],
+    );
+    assert_eq!(
+        Host::int(host.probe.object_prop(stack_handle, "last_broadcast")),
+        0
+    );
+    assert_eq!(
+        Host::int(host.probe.object_prop(stack_handle, "success_count")),
+        2
+    );
+    let failure_text = host.string("failed here");
+    let component = host.call(
+        "net/minecraft/network/chat/Component",
+        "literal",
+        "(Ljava/lang/String;)Lnet/minecraft/network/chat/MutableComponent;",
+        &[failure_text],
+    );
+    host.call(
+        COMMAND_SOURCE,
+        "sendFailure",
+        "(Lnet/minecraft/network/chat/Component;)V",
+        &[stack, component],
+    );
+    assert_eq!(
+        host.probe.object_prop(stack_handle, "feedback").as_ref(),
+        component.as_ref()
+    );
+    assert_eq!(
+        host.probe.object_prop(stack_handle, "last_failure").as_ref(),
+        component.as_ref()
+    );
+    assert_eq!(
+        Host::int(host.probe.object_prop(stack_handle, "failure_count")),
+        1
+    );
+    assert_eq!(
+        Host::int(host.probe.object_prop(stack_handle, "feedback_count")),
+        3
+    );
+
+    // LevelReader and BlockGetter getBlockState share Level block state.
+    let level = host.alloc_ref();
+    let pos = new_block_pos(&mut host, 7, -2, 11);
+    let state_a = new_block_state(&mut host);
+    let state_b = new_block_state(&mut host);
+    host.call(
+        LEVEL,
+        "setBlockAndUpdate",
+        "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)Z",
+        &[level, pos, state_a],
+    );
+    let reader_state = host.call(
+        "net/minecraft/world/level/LevelReader",
+        "getBlockState",
+        "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;",
+        &[level, pos],
+    );
+    assert_eq!(reader_state.as_ref(), state_a.as_ref());
+    let getter_state = host.call(
+        "net/minecraft/world/level/BlockGetter",
+        "getBlockState",
+        "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;",
+        &[level, pos],
+    );
+    assert_eq!(getter_state.as_ref(), state_a.as_ref());
+    let missing_pos = new_block_pos(&mut host, 0, 0, 0);
+    let air_state = host.call(
+        "net/minecraft/world/level/LevelReader",
+        "getBlockState",
+        "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;",
+        &[level, missing_pos],
+    );
+    assert!(air_state.as_ref().is_some());
+    assert_ne!(air_state.as_ref(), state_a.as_ref());
+    host.call(
+        LEVEL,
+        "setBlockAndUpdate",
+        "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)Z",
+        &[level, pos, state_b],
+    );
+    let updated_state = host.call(
+        "net/minecraft/world/level/LevelReader",
+        "getBlockState",
+        "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;",
+        &[level, pos],
+    );
+    assert_eq!(updated_state.as_ref(), state_b.as_ref());
+}
+
+#[test]
+fn wave2_core_jdk_collections_and_formatting_are_stateful() {
+    let mut host = Host::new();
+
+    // ArrayList(Collection) copies elements without aliasing the source.
+    let source = host.alloc_ref();
+    host.call("java/util/ArrayList", "<init>", "()V", &[source]);
+    let item_x = host.string("x");
+    let item_y = host.string("y");
+    let item_z = host.string("z");
+    assert_eq!(
+        Host::int(host.call(
+            "java/util/ArrayList",
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[source, item_x],
+        )),
+        1
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "java/util/ArrayList",
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[source, item_y],
+        )),
+        1
+    );
+    let copied = host.alloc_ref();
+    host.call(
+        "java/util/ArrayList",
+        "<init>",
+        "(Ljava/util/Collection;)V",
+        &[copied, source],
+    );
+    assert_eq!(
+        Host::int(host.call("java/util/ArrayList", "size", "()I", &[copied])),
+        2
+    );
+    let copied_first = host.call(
+        "java/util/ArrayList",
+        "get",
+        "(I)Ljava/lang/Object;",
+        &[copied, JValue::I32(0)],
+    );
+    let copied_second = host.call(
+        "java/util/ArrayList",
+        "get",
+        "(I)Ljava/lang/Object;",
+        &[copied, JValue::I32(1)],
+    );
+    assert_eq!(host.text(copied_first), "x");
+    assert_eq!(host.text(copied_second), "y");
+    host.call(
+        "java/util/ArrayList",
+        "add",
+        "(Ljava/lang/Object;)Z",
+        &[source, item_z],
+    );
+    assert_eq!(
+        Host::int(host.call("java/util/ArrayList", "size", "()I", &[source])),
+        3
+    );
+    assert_eq!(
+        Host::int(host.call("java/util/ArrayList", "size", "()I", &[copied])),
+        2
+    );
+
+    // String.format handles %s/%d/%f/%05d/%%, both overloads.
+    let label = host.string("answer");
+    let format_text = host.string("%s=%d|%05d|%.2f|%%");
+    let format_args = host.object_array(&[
+        label,
+        JValue::I32(42),
+        JValue::I32(7),
+        JValue::F64(1.23456),
+    ]);
+    let formatted = host.call(
+        "java/lang/String",
+        "format",
+        "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
+        &[format_text, format_args],
+    );
+    assert_eq!(host.text(formatted), "answer=42|00007|1.23|%");
+    let locale = host.alloc_ref();
+    let locale_format = host.string("%s:%d");
+    let locale_arg = host.string("x");
+    let locale_args = host.object_array(&[locale_arg, JValue::I32(9)]);
+    let formatted_locale = host.call(
+        "java/lang/String",
+        "format",
+        "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
+        &[locale, locale_format, locale_args],
+    );
+    assert_eq!(host.text(formatted_locale), "x:9");
+
+    // String case folding with explicit Locale.
+    let mixed = host.string("MiXeD");
+    let lower = host.call(
+        "java/lang/String",
+        "toLowerCase",
+        "(Ljava/util/Locale;)Ljava/lang/String;",
+        &[mixed, locale],
+    );
+    let upper = host.call(
+        "java/lang/String",
+        "toUpperCase",
+        "(Ljava/util/Locale;)Ljava/lang/String;",
+        &[mixed, locale],
+    );
+    assert_eq!(host.text(lower), "mixed");
+    assert_eq!(host.text(upper), "MIXED");
+
+    // Set.of all overloads deduplicate equal elements.
+    let set_a = host.string("a");
+    let set_b = host.string("b");
+    let set_empty = host.call("java/util/Set", "of", "()Ljava/util/Set;", &[]);
+    assert_eq!(
+        Host::int(host.call("java/util/Set", "size", "()I", &[set_empty])),
+        0
+    );
+    let set_one = host.call(
+        "java/util/Set",
+        "of",
+        "(Ljava/lang/Object;)Ljava/util/Set;",
+        &[set_a],
+    );
+    assert_eq!(
+        Host::int(host.call("java/util/Set", "size", "()I", &[set_one])),
+        1
+    );
+    let set_two = host.call(
+        "java/util/Set",
+        "of",
+        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;",
+        &[set_a, set_b],
+    );
+    assert_eq!(
+        Host::int(host.call("java/util/Set", "size", "()I", &[set_two])),
+        2
+    );
+    let set_three = host.call(
+        "java/util/Set",
+        "of",
+        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Set;",
+        &[set_a, set_b, set_a],
+    );
+    assert_eq!(
+        Host::int(host.call("java/util/Set", "size", "()I", &[set_three])),
+        2
+    );
+    let dup_array = host.object_array(&[set_a, set_a, set_b]);
+    let set_varargs = host.call(
+        "java/util/Set",
+        "of",
+        "([Ljava/lang/Object;)Ljava/util/Set;",
+        &[dup_array],
+    );
+    assert_eq!(
+        Host::int(host.call("java/util/Set", "size", "()I", &[set_varargs])),
+        2
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "java/util/Set",
+            "contains",
+            "(Ljava/lang/Object;)Z",
+            &[set_varargs, set_a],
+        )),
+        1
+    );
+    assert_eq!(
+        Host::int(host.call(
+            "java/util/Set",
+            "contains",
+            "(Ljava/lang/Object;)Z",
+            &[set_varargs, set_b],
+        )),
+        1
+    );
+
+    // List.remove(Object) and List.set(int, Object) mutate list state.
+    let list = host.alloc_ref();
+    host.call("java/util/ArrayList", "<init>", "()V", &[list]);
+    let list_a = host.string("a");
+    let list_b = host.string("b");
+    let list_c = host.string("c");
+    for value in [list_a, list_b, list_c] {
+        host.call(
+            "java/util/List",
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[list, value],
+        );
+    }
+    let removed = host.call(
+        "java/util/List",
+        "remove",
+        "(Ljava/lang/Object;)Z",
+        &[list, list_b],
+    );
+    assert_eq!(Host::int(removed), 1);
+    assert_eq!(Host::int(host.call("java/util/List", "size", "()I", &[list])), 2);
+    let after_remove = host.call(
+        "java/util/List",
+        "get",
+        "(I)Ljava/lang/Object;",
+        &[list, JValue::I32(1)],
+    );
+    assert_eq!(host.text(after_remove), "c");
+    let missing = host.string("missing");
+    let missing_removed = host.call(
+        "java/util/List",
+        "remove",
+        "(Ljava/lang/Object;)Z",
+        &[list, missing],
+    );
+    assert_eq!(Host::int(missing_removed), 0);
+    assert_eq!(Host::int(host.call("java/util/List", "size", "()I", &[list])), 2);
+    let old = host.call(
+        "java/util/List",
+        "set",
+        "(ILjava/lang/Object;)Ljava/lang/Object;",
+        &[list, JValue::I32(0), item_z],
+    );
+    assert_eq!(host.text(old), "a");
+    let replaced = host.call(
+        "java/util/List",
+        "get",
+        "(I)Ljava/lang/Object;",
+        &[list, JValue::I32(0)],
+    );
+    assert_eq!(host.text(replaced), "z");
+    assert_eq!(
+        Host::int(host.call("java/util/List", "size", "()I", &[list])),
+        2
+    );
+
+    // Iterator.remove deletes from both iterator snapshot and backing list.
+    let iter_list = host.alloc_ref();
+    host.call("java/util/ArrayList", "<init>", "()V", &[iter_list]);
+    let p = host.string("p");
+    let q = host.string("q");
+    let r = host.string("r");
+    for value in [p, q, r] {
+        host.call(
+            "java/util/List",
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[iter_list, value],
+        );
+    }
+    let iterator = host.call(
+        "java/util/List",
+        "iterator",
+        "()Ljava/util/Iterator;",
+        &[iter_list],
+    );
+    let iterator_handle = iterator.as_ref().expect("iterator handle");
+    let first = host.call("java/util/Iterator", "next", "()Ljava/lang/Object;", &[iterator]);
+    let second = host.call("java/util/Iterator", "next", "()Ljava/lang/Object;", &[iterator]);
+    assert_eq!(first.as_ref(), p.as_ref());
+    assert_eq!(second.as_ref(), q.as_ref());
+    host.call("java/util/Iterator", "remove", "()V", &[iterator]);
+    assert_eq!(
+        Host::int(host.probe.object_prop(iterator_handle, "removed_count")),
+        1
+    );
+    assert_eq!(
+        Host::int(host.call("java/util/List", "size", "()I", &[iter_list])),
+        2
+    );
+    let after_p = host.call(
+        "java/util/List",
+        "get",
+        "(I)Ljava/lang/Object;",
+        &[iter_list, JValue::I32(0)],
+    );
+    let after_q = host.call(
+        "java/util/List",
+        "get",
+        "(I)Ljava/lang/Object;",
+        &[iter_list, JValue::I32(1)],
+    );
+    assert_eq!(host.text(after_p), "p");
+    assert_eq!(host.text(after_q), "r");
+    let third = host.call("java/util/Iterator", "next", "()Ljava/lang/Object;", &[iterator]);
+    assert_eq!(third.as_ref(), r.as_ref());
+    assert_eq!(
+        Host::int(host.call("java/util/Iterator", "hasNext", "()Z", &[iterator])),
+        0
+    );
+}
+
+#[test]
+fn wave2_core_jdk_exceptions_functions_and_random_are_stateful() {
+    let mut host = Host::new();
+    host.define_probe();
+
+    // MatchException(String, Throwable), AssertionError(), AssertionError(Object),
+    // RuntimeException(Throwable) all retain message and cause state.
+    let root = host.alloc_ref();
+    let root_message = host.string("root");
+    host.call(
+        "java/lang/RuntimeException",
+        "<init>",
+        "(Ljava/lang/String;)V",
+        &[root, root_message],
+    );
+    let match_error = host.alloc_ref();
+    let mismatch = host.string("mismatch");
+    host.call(
+        "java/lang/MatchException",
+        "<init>",
+        "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+        &[match_error, mismatch, root],
+    );
+    let match_message = host.call(
+        "java/lang/MatchException",
+        "getMessage",
+        "()Ljava/lang/String;",
+        &[match_error],
+    );
+    assert_eq!(host.text(match_message), "mismatch");
+    let match_cause = host.call(
+        "java/lang/MatchException",
+        "getCause",
+        "()Ljava/lang/Throwable;",
+        &[match_error],
+    );
+    assert_eq!(match_cause.as_ref(), root.as_ref());
+
+    let assertion_empty = host.alloc_ref();
+    host.call(
+        "java/lang/AssertionError",
+        "<init>",
+        "()V",
+        &[assertion_empty],
+    );
+    let empty_message = host.call(
+        "java/lang/AssertionError",
+        "getMessage",
+        "()Ljava/lang/String;",
+        &[assertion_empty],
+    );
+    assert_eq!(host.text(empty_message), "");
+    let assertion_detail = host.alloc_ref();
+    let detail = host.string("bad detail");
+    host.call(
+        "java/lang/AssertionError",
+        "<init>",
+        "(Ljava/lang/Object;)V",
+        &[assertion_detail, detail],
+    );
+    let detail_message = host.call(
+        "java/lang/AssertionError",
+        "getMessage",
+        "()Ljava/lang/String;",
+        &[assertion_detail],
+    );
+    assert_eq!(host.text(detail_message), "bad detail");
+    let wrapped = host.alloc_ref();
+    host.call(
+        "java/lang/RuntimeException",
+        "<init>",
+        "(Ljava/lang/Throwable;)V",
+        &[wrapped, root],
+    );
+    let wrapped_message = host.call(
+        "java/lang/RuntimeException",
+        "getMessage",
+        "()Ljava/lang/String;",
+        &[wrapped],
+    );
+    assert_eq!(host.text(wrapped_message), "java.lang.RuntimeException: root");
+    assert_eq!(
+        host.call(
+            "java/lang/RuntimeException",
+            "getCause",
+            "()Ljava/lang/Throwable;",
+            &[wrapped],
+        )
+        .as_ref(),
+        root.as_ref()
+    );
+
+    // Throwable.addSuppressed/getSuppressed preserve ordered suppressed list.
+    let suppressed_a = host.alloc_ref();
+    let suppressed_b = host.alloc_ref();
+    host.call(
+        "java/lang/Throwable",
+        "addSuppressed",
+        "(Ljava/lang/Throwable;)V",
+        &[wrapped, suppressed_a],
+    );
+    host.call(
+        "java/lang/Throwable",
+        "addSuppressed",
+        "(Ljava/lang/Throwable;)V",
+        &[wrapped, suppressed_b],
+    );
+    let suppressed = host.call(
+        "java/lang/Throwable",
+        "getSuppressed",
+        "()[Ljava/lang/Throwable;",
+        &[wrapped],
+    );
+    let suppressed_handle = suppressed.as_ref().expect("suppressed array");
+    assert_eq!(
+        host.rt
+            .heap
+            .get_field(suppressed_handle, 0)
+            .expect("suppressed[0]")
+            .as_ref(),
+        suppressed_a.as_ref()
+    );
+    assert_eq!(
+        host.rt
+            .heap
+            .get_field(suppressed_handle, 1)
+            .expect("suppressed[1]")
+            .as_ref(),
+        suppressed_b.as_ref()
+    );
+
+    // BiConsumer.accept invokes captured lambda bytecode with both arguments.
+    let builder = host.alloc_ref();
+    host.call("java/lang/StringBuilder", "<init>", "()V", &[builder]);
+    let consumer = host.call(
+        "host/BoundaryProbe",
+        "biConsumer",
+        "(Ljava/lang/StringBuilder;)Ljava/util/function/BiConsumer;",
+        &[builder],
+    );
+    let first_part = host.string("first-");
+    let second_part = host.string("second");
+    host.call(
+        "java/util/function/BiConsumer",
+        "accept",
+        "(Ljava/lang/Object;Ljava/lang/Object;)V",
+        &[consumer, first_part, second_part],
+    );
+    let appended = host.call(
+        "java/lang/StringBuilder",
+        "toString",
+        "()Ljava/lang/String;",
+        &[builder],
+    );
+    assert_eq!(host.text(appended), "first-second");
+
+    // Comparator.comparing extracts keys through Function and sorts list.
+    let function = host.call(
+        "host/BoundaryProbe",
+        "negateFunction",
+        "()Ljava/util/function/Function;",
+        &[],
+    );
+    let comparator = host.call(
+        "java/util/Comparator",
+        "comparing",
+        "(Ljava/util/function/Function;)Ljava/util/Comparator;",
+        &[function],
+    );
+    let sortable = host.alloc_ref();
+    host.call("java/util/ArrayList", "<init>", "()V", &[sortable]);
+    for value in [1_i32, 3_i32, 2_i32] {
+        host.call(
+            "java/util/List",
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[sortable, JValue::I32(value)],
+        );
+    }
+    host.call(
+        "java/util/List",
+        "sort",
+        "(Ljava/util/Comparator;)V",
+        &[sortable, comparator],
+    );
+    let order = [
+        host.call(
+            "java/util/List",
+            "get",
+            "(I)Ljava/lang/Object;",
+            &[sortable, JValue::I32(0)],
+        ),
+        host.call(
+            "java/util/List",
+            "get",
+            "(I)Ljava/lang/Object;",
+            &[sortable, JValue::I32(1)],
+        ),
+        host.call(
+            "java/util/List",
+            "get",
+            "(I)Ljava/lang/Object;",
+            &[sortable, JValue::I32(2)],
+        ),
+    ];
+    assert_eq!(
+        order.map(Host::int),
+        [3, 2, 1]
+    );
+
+    // java.util.Random constructors and draws use deterministic seeded state.
+    let random_a = host.alloc_ref();
+    let random_b = host.alloc_ref();
+    host.call(
+        "java/util/Random",
+        "<init>",
+        "(J)V",
+        &[random_a, JValue::I64(42)],
+    );
+    host.call(
+        "java/util/Random",
+        "<init>",
+        "(J)V",
+        &[random_b, JValue::I64(42)],
+    );
+    for _ in 0..4 {
+        let draw_a = Host::int(host.call(
+            "java/util/Random",
+            "nextInt",
+            "(I)I",
+            &[random_a, JValue::I32(1000)],
+        ));
+        let draw_b = Host::int(host.call(
+            "java/util/Random",
+            "nextInt",
+            "(I)I",
+            &[random_b, JValue::I32(1000)],
+        ));
+        assert_eq!(draw_a, draw_b);
+        assert!((0..1000).contains(&draw_a));
+    }
+    let float_value = Host::double(host.call("java/util/Random", "nextFloat", "()F", &[random_a]));
+    assert!((0.0..1.0).contains(&float_value));
+    let double_value = Host::double(host.call("java/util/Random", "nextDouble", "()D", &[random_a]));
+    assert!((0.0..1.0).contains(&double_value));
+    let bool_value = Host::int(host.call("java/util/Random", "nextBoolean", "()Z", &[random_a]));
+    assert!(bool_value == 0 || bool_value == 1);
+    let default_random = host.alloc_ref();
+    host.call(
+        "java/util/Random",
+        "<init>",
+        "()V",
+        &[default_random],
+    );
+    let default_draw = Host::int(host.call(
+        "java/util/Random",
+        "nextInt",
+        "(I)I",
+        &[default_random, JValue::I32(17)],
+    ));
+    assert!((0..17).contains(&default_draw));
+    host.call(
+        "java/util/Random",
+        "setSeed",
+        "(J)V",
+        &[random_a, JValue::I64(99)],
+    );
+    host.call(
+        "java/util/Random",
+        "setSeed",
+        "(J)V",
+        &[random_b, JValue::I64(99)],
+    );
+    let seeded_a = Host::int(host.call(
+        "java/util/Random",
+        "nextInt",
+        "(I)I",
+        &[random_a, JValue::I32(500)],
+    ));
+    let seeded_b = Host::int(host.call(
+        "java/util/Random",
+        "nextInt",
+        "(I)I",
+        &[random_b, JValue::I32(500)],
+    ));
+    assert_eq!(seeded_a, seeded_b);
 }
