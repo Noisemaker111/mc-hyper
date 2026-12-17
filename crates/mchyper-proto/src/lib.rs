@@ -13,6 +13,7 @@ pub mod modded_sync;
 pub mod neoforge_1_21_1;
 pub mod packets;
 pub mod plugin_channel;
+pub mod recipe_1_21_1;
 pub mod vanilla_1_21_1;
 pub mod version_adapter;
 pub mod wire_1_20_1;
