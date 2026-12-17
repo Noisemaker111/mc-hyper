@@ -1329,6 +1329,20 @@ fn run_runtime_inventory_cli(args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // Windows PE main threads default to a 1 MB stack, which deep lifted
+    // mod `<clinit>` chains in debug builds can exhaust. Run on a 16 MB
+    // stack matching Linux/JVM host conventions.
+    match std::thread::Builder::new()
+        .name("mchyper-main".to_owned())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run_main)
+    {
+        Ok(handle) => handle.join().unwrap_or(ExitCode::FAILURE),
+        Err(_) => run_main(),
+    }
+}
+
+fn run_main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [] => {

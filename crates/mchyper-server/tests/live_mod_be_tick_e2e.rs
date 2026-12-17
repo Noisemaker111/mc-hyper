@@ -1932,6 +1932,29 @@ fn live_modded_give_place_native_tick_and_break_e2e() {
         "breaking a placed modded block must detach its live BE ticker"
     );
 
+    // 5. `/setblock` places a negotiated modded block with exact state id and attaches live BE.
+    client.send(&ChatCommandC2S {
+        command: "setblock 4 65 4 fluxmod:energy_node".to_owned(),
+    });
+    let set_update: BlockUpdate = client.read_typed();
+    assert_eq!(set_update.pos, WireBlockPos::new(4, 65, 4));
+    assert!(
+        set_update.block_state_id >= 26_684,
+        "modded /setblock must emit negotiated modded BlockState id, got {}",
+        set_update.block_state_id
+    );
+    let set_chat: SystemChatMessageS2C = client.read_typed();
+    let set_reply = String::from_utf8_lossy(&set_chat.content_nbt);
+    assert!(
+        set_reply.contains("placed fluxmod:energy_node"),
+        "unexpected /setblock reply: {set_reply}"
+    );
+    assert_eq!(
+        server.mod_be_stats().active_instances,
+        1,
+        "/setblock on modded block must attach live BE ticker"
+    );
+
     client.disconnect();
     server.shutdown();
 }

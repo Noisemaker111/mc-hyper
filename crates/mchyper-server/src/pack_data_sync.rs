@@ -353,6 +353,19 @@ impl BlockStateProtocolTable {
     pub fn total_states(&self) -> usize {
         self.total_states
     }
+
+    /// Deterministically sorted `(block_name, default_state_id)` pairs for
+    /// all negotiated modded blocks in this table.
+    #[must_use]
+    pub fn modded_defaults_sorted(&self) -> Vec<(String, i32)> {
+        let mut out: Vec<(String, i32)> = self
+            .modded_default_states
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
 }
 
 /// Captured entries of `registry_id` that are valid, non-vanilla, and

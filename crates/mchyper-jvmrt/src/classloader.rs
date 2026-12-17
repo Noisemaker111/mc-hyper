@@ -1329,6 +1329,7 @@ pub struct ModClassLoader {
     lazy_loaded_count: usize,
     native_executor: Option<Box<dyn NativeMethodExecutor>>,
     native_invoke_depth: u32,
+    exec_depth: u32,
 }
 
 impl ModClassLoader {
@@ -2145,7 +2146,7 @@ impl ModClassLoader {
         args_bits: [i64; 3],
         rt: &mut McRuntime,
     ) -> Result<i64, ClassLoadError> {
-        const MAX_NATIVE_INVOKE_DEPTH: u32 = 256;
+        const MAX_NATIVE_INVOKE_DEPTH: u32 = 64;
         if self.native_invoke_depth >= MAX_NATIVE_INVOKE_DEPTH {
             if std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some() {
                 eprintln!("native_invoke_depth limit in {defining_class} cp={method_cp}");
@@ -3565,8 +3566,27 @@ impl ModClassLoader {
         Ok(handle)
     }
 
-    /// Executes one method frame on the operand-stack interpreter.
+    /// Executes one method frame on the operand-stack interpreter with a
+    /// strict recursion depth guard so runaway Java recursion fails closed
+    /// with `StepLimitExceeded` instead of overflowing the OS stack.
     fn execute_method(
+        &mut self,
+        defining_class: &str,
+        method: &MethodCode,
+        args_in: &[JValue],
+        rt: &mut McRuntime,
+    ) -> Result<Option<JValue>, ClassLoadError> {
+        const MAX_EXEC_DEPTH: u32 = 96;
+        if self.exec_depth >= MAX_EXEC_DEPTH {
+            return Err(ClassLoadError::StepLimitExceeded);
+        }
+        self.exec_depth += 1;
+        let result = self.execute_method_inner(defining_class, method, args_in, rt);
+        self.exec_depth -= 1;
+        result
+    }
+
+    fn execute_method_inner(
         &mut self,
         defining_class: &str,
         method: &MethodCode,

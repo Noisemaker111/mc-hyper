@@ -3697,6 +3697,50 @@ fn handle_play_join(
             }
         }
     }
+    if std::env::var_os("MCHYPER_JOIN_SHOWCASE_MODDED").is_some() && conn.saw_real_client_config {
+        let mut per_ns: BTreeMap<String, usize> = BTreeMap::new();
+        let mut showcase: Vec<(String, i32)> = Vec::new();
+        for (block_name, state_id) in conn.block_state_table.modded_defaults_sorted() {
+            let ns = block_name
+                .split_once(':')
+                .map_or("", |(n, _)| n)
+                .to_owned();
+            let count = per_ns.entry(ns).or_insert(0);
+            if *count < 2 {
+                *count += 1;
+                showcase.push((block_name, state_id));
+            }
+        }
+        let base_x = floor_i32(pos[0]);
+        let base_y = floor_i32(pos[1]);
+        let base_z = floor_i32(pos[2]).saturating_add(3);
+        let mut placed_summary = Vec::new();
+        for (idx, (block_name, state_id)) in showcase.into_iter().enumerate() {
+            let bx = base_x.saturating_add(i32::try_from(idx).unwrap_or(0)).saturating_sub(1);
+            let wire_pos = WireBlockPos::new(bx, base_y, base_z);
+            let be_pos = BlockPos::new(bx, base_y, base_z);
+            apply_block_change(state, &conn.current_dimension, wire_pos, state_id);
+            if let Ok(mut guard) = state.lock() {
+                let _ = guard
+                    .mod_be_ticker
+                    .attach_matching_target_for_block(be_pos, &block_name);
+            }
+            if !conn.writer.send(&BlockUpdate {
+                pos: wire_pos,
+                block_state_id: state_id,
+            }) {
+                return false;
+            }
+            placed_summary.push(format!("{block_name}@{bx},{base_y},{base_z}=state:{state_id}"));
+        }
+        if !placed_summary.is_empty() {
+            eprintln!(
+                "showcase_modded_placed count={} blocks=[{}]",
+                placed_summary.len(),
+                placed_summary.join(", ")
+            );
+        }
+    }
     true
 }
 
@@ -6773,6 +6817,90 @@ fn handle_play_frame(
                         .to_owned()
                 };
                 let reply = SystemChatMessageS2C::from_plain_text(&text, false);
+                return conn.writer.send(&reply);
+            }
+            if command
+                .command
+                .split_whitespace()
+                .next()
+                .is_some_and(|tok| tok.trim_start_matches('/').eq_ignore_ascii_case("setblock"))
+            {
+                let mut parts = command.command.split_whitespace();
+                let _ = parts.next();
+                let (x_arg, y_arg, z_arg, block_arg) = (
+                    parts.next().unwrap_or(""),
+                    parts.next().unwrap_or(""),
+                    parts.next().unwrap_or(""),
+                    parts.next().unwrap_or(""),
+                );
+                let reply_text = match (
+                    x_arg.parse::<i32>(),
+                    y_arg.parse::<i32>(),
+                    z_arg.parse::<i32>(),
+                ) {
+                    (Ok(bx), Ok(by), Ok(bz)) if !block_arg.is_empty() => {
+                        let normalized = if block_arg.contains(':') {
+                            block_arg.to_ascii_lowercase()
+                        } else {
+                            format!("minecraft:{}", block_arg.to_ascii_lowercase())
+                        };
+                        let resolved = if normalized == "minecraft:air" {
+                            Some(0)
+                        } else {
+                            let vanilla_id = lookup_default_state_id(&normalized);
+                            if vanilla_id > 0 {
+                                Some(vanilla_id)
+                            } else {
+                                conn.block_state_table.lookup_modded_default(&normalized)
+                            }
+                        };
+                        if let Some(state_id) = resolved {
+                            let wire_pos = WireBlockPos::new(bx, by, bz);
+                            let be_pos = BlockPos::new(bx, by, bz);
+                            apply_block_change(state, &conn.current_dimension, wire_pos, state_id);
+                            if settings.save_world {
+                                record_block_mutation(
+                                    state,
+                                    &conn.current_dimension,
+                                    BlockMutation::plain(be_pos, &normalized),
+                                );
+                            }
+                            let mut peer_writers: Vec<PeerWriter> = Vec::new();
+                            if let Ok(mut guard) = state.lock() {
+                                if !normalized.starts_with("minecraft:") {
+                                    let _ = guard
+                                        .mod_be_ticker
+                                        .attach_matching_target_for_block(be_pos, &normalized);
+                                }
+                                if settings.multiplayer_visibility || conn.saw_real_client_config {
+                                    peer_writers = guard
+                                        .peers
+                                        .values()
+                                        .filter(|p| Some(p.entity_id) != conn.entity_id)
+                                        .map(|p| p.writer.clone())
+                                        .collect();
+                                }
+                            }
+                            let update = BlockUpdate {
+                                pos: wire_pos,
+                                block_state_id: state_id,
+                            };
+                            if !conn.writer.send(&update) {
+                                return false;
+                            }
+                            for peer in &peer_writers {
+                                let _ = peer.send(&update);
+                            }
+                            format!(
+                                "[MC Hyper] /setblock: placed {normalized} (state={state_id}) at {bx},{by},{bz}"
+                            )
+                        } else {
+                            format!("[MC Hyper] /setblock failed: unknown block '{normalized}'")
+                        }
+                    }
+                    _ => "[MC Hyper] /setblock usage: /setblock <x> <y> <z> <block_id>".to_owned(),
+                };
+                let reply = SystemChatMessageS2C::from_plain_text(&reply_text, false);
                 return conn.writer.send(&reply);
             }
             let (reply_text, effects) = command_reply_with_effects(
