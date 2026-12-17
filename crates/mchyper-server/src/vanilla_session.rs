@@ -2538,7 +2538,7 @@ fn handle_configuration_custom_payload(
                 }
                 return true;
             }
-            Err(_) => {
+            Err(err) => {
                 // Legacy fallback: a NUL-delimited registration list on
                 // this channel (pre-structured-handshake tests) keeps
                 // the historical echo behaviour. Anything else is a
@@ -2551,8 +2551,9 @@ fn handle_configuration_custom_payload(
                     return handle_legacy_configuration_custom_payload(state, settings, conn, &packet);
                 }
                 trace_wire(format!(
-                    "neoforge_register_malformed len={} user={}",
+                    "neoforge_register_malformed err={err:?} len={} head={:02x?} user={}",
                     packet.data.len(),
+                    &packet.data[..packet.data.len().min(64)],
                     conn.username
                 ));
                 return true;
@@ -3185,7 +3186,16 @@ fn handle_play_join(
     if let Some(registry) = settings.content_registry.as_deref()
         && negotiated_sync_loader(&conn.negotiated_channels).is_some()
     {
-        let recipes = build_update_recipes(registry);
+        // Real 1.21.1 desktop clients decode RecipeHolder.STREAM_CODEC
+        // numeric serializer IDs; an empty list ([0x00]) is exact 1.21.1
+        // wire format, while headless probes keep the WireRecipe format.
+        let recipes = if conn.saw_real_client_config {
+            UpdateRecipesS2C {
+                recipes: Vec::new(),
+            }
+        } else {
+            build_update_recipes(registry)
+        };
         if !conn.writer.send(&recipes) {
             return false;
         }
