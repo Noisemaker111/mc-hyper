@@ -6,10 +6,10 @@
 //! `CompoundTag`, `dload`/`dstore`, and a fail-closed negative
 //! control — all with zero JVM.
 
-use mchyper_jvmrt::classloader::{ClassLoadError, ModClassLoader};
-use mchyper_jvmrt::heap::JValue;
-use mchyper_jvmrt::mc_thunks::McRuntime;
-use mchyper_jvmrt::mod_shims::register_default_mod_shims;
+use mchyper_jvmrt_core::classloader::{ClassLoadError, ModClassLoader};
+use mchyper_jvmrt_core::heap::JValue;
+use mchyper_jvmrt_core::mc_thunks::McRuntime;
+use mchyper_jvmrt_core::mod_shims::register_default_mod_shims;
 
 // ---------- minimal .class assembler ----------
 

@@ -4,23 +4,23 @@
 //! powered fluid-machine simulation exclusively through
 //! `extern "C" fn(*mut (), i32, i32) -> i32` function pointers.
 
-use mchyper_jvmrt::capability_thunks::{
+use mchyper_jvmrt_core::capability_thunks::{
     HOOK_CAP_ATTACH_HANDLER, HOOK_CAP_GET_SLOT_COUNT, HOOK_CAP_GET_SLOT_ITEM,
     HOOK_CAP_INSERT_ITEM, HOOK_CAP_TOTAL_ITEMS,
 };
-use mchyper_jvmrt::energy_fluid_thunks::{
+use mchyper_jvmrt_core::energy_fluid_thunks::{
     HOOK_BE_GET_VERSION, HOOK_BE_MARK_DIRTY, HOOK_ENERGY_ATTACH, HOOK_ENERGY_EXTRACT,
     HOOK_ENERGY_GET_CAPACITY, HOOK_ENERGY_GET_HANDLER, HOOK_ENERGY_GET_STORED,
     HOOK_ENERGY_RECEIVE, HOOK_FLUID_ATTACH, HOOK_FLUID_DRAIN, HOOK_FLUID_FILL,
     HOOK_FLUID_GET_AMOUNT, HOOK_FLUID_GET_HANDLER, HOOK_FLUID_GET_ID, HOOK_REDSTONE_GET,
     HOOK_REDSTONE_SET, extended_hook, register_all_extended_hooks, register_energy_fluid_hooks,
 };
-use mchyper_jvmrt::host_abi::HostHookFn;
-use mchyper_jvmrt::mc_thunks::{
+use mchyper_jvmrt_core::host_abi::HostHookFn;
+use mchyper_jvmrt_core::mc_thunks::{
     HOOK_BLOCKPOS_NEW, HOOK_BLOCKPOS_OFFSET_Y, HOOK_BLOCKPOS_SET_Y, McRuntime, mc_hook,
     register_all_extended_hooks as mc_register_all_extended_hooks,
 };
-use mchyper_jvmrt::stdlib_thunks::{HOOK_HASHSET_ADD, HOOK_HASHSET_LEN, HOOK_HASHSET_NEW};
+use mchyper_jvmrt_core::stdlib_thunks::{HOOK_HASHSET_ADD, HOOK_HASHSET_LEN, HOOK_HASHSET_NEW};
 use std::collections::HashMap;
 use std::ptr;
 

@@ -21,7 +21,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module, default_libcall_names};
 use mchyper_ir::{IrFunc, IrOp, IrType, IrValue};
-use mchyper_jvmrt::heap::JValue;
+use mchyper_jvmrt_core::heap::JValue;
 
 use crate::{CompileResult, CompileUnit, Compiler};
 

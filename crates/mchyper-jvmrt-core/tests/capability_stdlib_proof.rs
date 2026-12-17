@@ -4,15 +4,15 @@
 //! through `extern "C"` hook function pointers, asserting strict
 //! conservation (`src + dst == 1000`) on every step.
 
-use mchyper_jvmrt::capability_thunks::{
+use mchyper_jvmrt_core::capability_thunks::{
     extended_hook, register_all_extended_hooks, register_capability_hooks,
     HOOK_CAP_ATTACH_HANDLER, HOOK_CAP_EXTRACT_ITEM, HOOK_CAP_GET_HANDLER, HOOK_CAP_GET_SLOTS,
     HOOK_CAP_GET_SLOT_COUNT, HOOK_CAP_GET_SLOT_ITEM, HOOK_CAP_INSERT_ITEM, HOOK_CAP_TOTAL_ITEMS,
     HOOK_WORLD_GET_BLOCK, HOOK_WORLD_SET_BLOCK,
 };
-use mchyper_jvmrt::host_abi::HostHookFn;
-use mchyper_jvmrt::mc_thunks::{mc_hook, McRuntime, HOOK_BLOCKPOS_NEW};
-use mchyper_jvmrt::stdlib_thunks::{
+use mchyper_jvmrt_core::host_abi::HostHookFn;
+use mchyper_jvmrt_core::mc_thunks::{mc_hook, McRuntime, HOOK_BLOCKPOS_NEW};
+use mchyper_jvmrt_core::stdlib_thunks::{
     register_stdlib_hooks, HOOK_HASHSET_ADD, HOOK_HASHSET_CLEAR, HOOK_HASHSET_CONTAINS,
     HOOK_HASHSET_LEN, HOOK_HASHSET_NEW, HOOK_HASHSET_REMOVE, HOOK_STR_CONCAT, HOOK_STR_CONTAINS,
     HOOK_STR_EQUALS, HOOK_STR_HASH, HOOK_STR_LEN,

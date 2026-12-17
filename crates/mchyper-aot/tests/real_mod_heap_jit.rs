@@ -13,8 +13,8 @@ use mchyper_aot::cranelift_jit::CraneliftCompiler;
 use mchyper_core::ShapeHash;
 use mchyper_ir::classfile::{ParsedClass, extract_jar_classes, lift_class_method, parse_class};
 use mchyper_ir::{IrInst, IrOp, IrType, IrValue};
-use mchyper_jvmrt::heap::{CLASS_BLOCK_POS, CLASS_HASH_MAP, CLASS_ITEM_STACK, JValue, ObjHandle};
-use mchyper_jvmrt::mc_thunks::{
+use mchyper_jvmrt_core::heap::{CLASS_BLOCK_POS, CLASS_HASH_MAP, CLASS_ITEM_STACK, JValue, ObjHandle};
+use mchyper_jvmrt_core::mc_thunks::{
     HOOK_BLOCKPOS_GET_Y, HOOK_BLOCKPOS_NEW, HOOK_BLOCKPOS_OFFSET_Y, HOOK_BLOCKPOS_SET_Y,
     HOOK_HASHMAP_CONTAINS_I32, HOOK_HASHMAP_NEW, HOOK_HASHMAP_PUT_I32, HOOK_ITEMSTACK_GET_COUNT,
     HOOK_ITEMSTACK_GROW, HOOK_ITEMSTACK_NEW, McRuntime, mc_thunk_hooks,

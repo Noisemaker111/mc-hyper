@@ -5,7 +5,7 @@
 //! skips, grid totals, and hash hits as real state mutations — plus
 //! fail-closed `-1` on null context and negative IDs.
 
-use mchyper_jvmrt::opt_hooks::{
+use mchyper_jvmrt_core::opt_hooks::{
     HOOK_F2_DIRTY_WALK, HOOK_F3_COALESCE_NOTIFY, HOOK_F4_ROUTE_SLOT, HOOK_F5_SHOULD_POLL,
     HOOK_F6_SCAN_SECTION, HOOK_F7_GRID_DELTA, HOOK_F8_TICK_BELTS, HOOK_F9_QUERY_AABB,
     HOOK_F10_PATH_STEP, HOOK_F11_MATCH_RECIPE, OptHookFn, OptHostContext, opt_host_hook,

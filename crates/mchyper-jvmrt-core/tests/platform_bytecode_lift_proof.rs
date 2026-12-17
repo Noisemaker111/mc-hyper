@@ -3,11 +3,11 @@
 //! real JVM bytecode and central-directory-only ZIP indexing; the real
 //! library proof runs unmodified NeoForge/Guava jars when present.
 
-use mchyper_jvmrt::classloader::ModClassLoader;
-use mchyper_jvmrt::heap::JValue;
-use mchyper_jvmrt::mc_thunks::McRuntime;
-use mchyper_jvmrt::mod_shims::register_default_mod_shims;
-use mchyper_jvmrt::platform_loader::PlatformClassIndex;
+use mchyper_jvmrt_core::classloader::ModClassLoader;
+use mchyper_jvmrt_core::heap::JValue;
+use mchyper_jvmrt_core::mc_thunks::McRuntime;
+use mchyper_jvmrt_core::mod_shims::register_default_mod_shims;
+use mchyper_jvmrt_core::platform_loader::PlatformClassIndex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -12,11 +12,11 @@ use std::time::Instant;
 
 use mchyper_ir::call_census::compute_shim_coverage;
 use mchyper_ir::classfile::extract_jar_classes;
-use mchyper_jvmrt::classloader::ModClassLoader;
-use mchyper_jvmrt::heap::JValue;
-use mchyper_jvmrt::mc_thunks::McRuntime;
-use mchyper_jvmrt::mod_shims::register_default_mod_shims;
-use mchyper_jvmrt::platform_loader::PlatformClassIndex;
+use mchyper_jvmrt_core::classloader::ModClassLoader;
+use mchyper_jvmrt_core::heap::JValue;
+use mchyper_jvmrt_core::mc_thunks::McRuntime;
+use mchyper_jvmrt_core::mod_shims::register_default_mod_shims;
+use mchyper_jvmrt_core::platform_loader::PlatformClassIndex;
 
 /// Caps for one probe run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

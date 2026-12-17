@@ -27,12 +27,12 @@ use mchyper_ir::classfile::{
     ParsedClass, extract_jar_classes, lift_class_method_with_descriptor, parse_class,
 };
 use mchyper_ir::{IrFunc, IrOp, IrType};
-use mchyper_jvmrt::classloader::{
+use mchyper_jvmrt_core::classloader::{
     ClassLoadError, NativeMethodExecutor, live_array_get, live_array_len, live_array_set,
     live_const_string, live_get_field, live_get_static, live_invoke_method, live_new_array,
     live_new_obj, live_put_field, live_put_static,
 };
-use mchyper_jvmrt::heap::{JValue, ObjHandle};
+use mchyper_jvmrt_core::heap::{JValue, ObjHandle};
 
 use crate::cranelift_jit::{CompiledNativeFn, CraneliftCompiler, FieldRuntimeCtx};
 use crate::interp::{IrRuntimeVal, eval_ir_with_values};

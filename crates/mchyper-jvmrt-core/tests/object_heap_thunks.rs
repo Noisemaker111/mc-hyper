@@ -4,11 +4,11 @@
 //! pointers, then reads the mutation back — never just call counts.
 
 use mchyper_core::BlockPos;
-use mchyper_jvmrt::heap::{
+use mchyper_jvmrt_core::heap::{
     ClassId, HeapError, JValue, ObjHandle, ObjectHeap, VTable, CLASS_OBJECT, CLASS_STRING,
 };
-use mchyper_jvmrt::host_abi::HostWorld;
-use mchyper_jvmrt::mc_thunks::{
+use mchyper_jvmrt_core::host_abi::HostWorld;
+use mchyper_jvmrt_core::mc_thunks::{
     mc_hook, mc_thunk_hooks, pack_slot_value, McRuntime, HOOK_BLOCKPOS_GET_X, HOOK_BLOCKPOS_GET_Y,
     HOOK_BLOCKPOS_GET_Z, HOOK_BLOCKPOS_NEW, HOOK_BLOCKPOS_OFFSET_Y, HOOK_BLOCKPOS_SET_Y,
     HOOK_HASHMAP_CONTAINS_I32, HOOK_HASHMAP_GET_I32, HOOK_HASHMAP_LEN, HOOK_HASHMAP_NEW,

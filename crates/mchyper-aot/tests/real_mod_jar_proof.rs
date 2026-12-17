@@ -13,8 +13,8 @@ use mchyper_aot::real_mod_runner::{
     RealModProbeConfig, format_real_mod_report, probe_jar_bytes,
     probe_real_mod_jar_with_platform,
 };
-use mchyper_jvmrt::mc_thunks::McRuntime;
-use mchyper_jvmrt::platform_loader::PlatformClassIndex;
+use mchyper_jvmrt_core::mc_thunks::McRuntime;
+use mchyper_jvmrt_core::platform_loader::PlatformClassIndex;
 
 // ---------- minimal .class assembler ----------
 

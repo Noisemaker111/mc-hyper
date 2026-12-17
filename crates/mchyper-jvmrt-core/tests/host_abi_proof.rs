@@ -7,7 +7,7 @@
 //! never just call counts.
 
 use mchyper_core::{BlockPos, SplitMix64};
-use mchyper_jvmrt::host_abi::{
+use mchyper_jvmrt_core::host_abi::{
     default_host_hooks, host_hook, mchyper_indexed_list_contains, mchyper_indexed_list_index_of,
     mchyper_indexed_list_len, mchyper_indexed_list_new, mchyper_indexed_list_push,
     mchyper_list_contains,
@@ -219,10 +219,10 @@ fn f1_indexed_visited_loop_beats_linear() {
     const N: i32 = 4_000;
 
     fn visited_loop(
-        new: mchyper_jvmrt::host_abi::HostHookFn,
-        push: mchyper_jvmrt::host_abi::HostHookFn,
-        contains: mchyper_jvmrt::host_abi::HostHookFn,
-        len: mchyper_jvmrt::host_abi::HostHookFn,
+        new: mchyper_jvmrt_core::host_abi::HostHookFn,
+        push: mchyper_jvmrt_core::host_abi::HostHookFn,
+        contains: mchyper_jvmrt_core::host_abi::HostHookFn,
+        len: mchyper_jvmrt_core::host_abi::HostHookFn,
         ctx: &mut RuntimeContext,
         n: i32,
         timed: bool,

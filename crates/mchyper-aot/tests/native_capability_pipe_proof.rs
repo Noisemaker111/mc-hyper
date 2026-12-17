@@ -23,11 +23,11 @@ use mchyper_aot::object_aot::{AotDiskCache, AotObjectCompiler};
 use mchyper_core::{BlockPos, ShapeHash};
 use mchyper_ir::classfile::{ParsedClass, extract_jar_classes, lift_class_method, parse_class};
 use mchyper_ir::{IrInst, IrOp, IrType, IrValue};
-use mchyper_jvmrt::capability_thunks::{ItemSlot, register_all_extended_hooks};
-use mchyper_jvmrt::heap::{CLASS_BLOCK_POS, JValue};
-use mchyper_jvmrt::mc_thunks::{McRuntime, mc_thunk_hooks};
-use mchyper_jvmrt::opt_hooks::opt_host_hooks;
-use mchyper_jvmrt::stdlib_thunks::java_string_hash_code;
+use mchyper_jvmrt_core::capability_thunks::{ItemSlot, register_all_extended_hooks};
+use mchyper_jvmrt_core::heap::{CLASS_BLOCK_POS, JValue};
+use mchyper_jvmrt_core::mc_thunks::{McRuntime, mc_thunk_hooks};
+use mchyper_jvmrt_core::opt_hooks::opt_host_hooks;
+use mchyper_jvmrt_core::stdlib_thunks::java_string_hash_code;
 
 fn push(func: &mut IrFunc, block: u32, inst: IrInst) {
     assert!(func.push_inst(block, inst), "push to block {block}");

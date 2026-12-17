@@ -5,7 +5,7 @@
 //! are asserted bit-identical after EVERY step.
 
 use mchyper_core::SplitMix64;
-use mchyper_jvmrt::IndexedVec;
+use mchyper_jvmrt_core::IndexedVec;
 
 const STEPS: usize = 10_000;
 const DOMAIN: u64 = 16;

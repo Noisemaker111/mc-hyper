@@ -7,9 +7,9 @@
 //! capability (world block) table. Misses fail closed.
 
 use mchyper_core::BlockPos;
-use mchyper_jvmrt::classloader::{ClassLoadError, ModClassLoader, parse_jvm_class};
-use mchyper_jvmrt::heap::{JValue, ObjHandle};
-use mchyper_jvmrt::mc_thunks::McRuntime;
+use mchyper_jvmrt_core::classloader::{ClassLoadError, ModClassLoader, parse_jvm_class};
+use mchyper_jvmrt_core::heap::{JValue, ObjHandle};
+use mchyper_jvmrt_core::mc_thunks::McRuntime;
 use std::sync::Arc;
 
 // ---------- minimal .class assembler ----------

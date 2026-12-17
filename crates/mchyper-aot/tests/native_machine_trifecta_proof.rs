@@ -27,12 +27,12 @@ use mchyper_aot::object_aot::{PackAotRequest, compile_pack_with_manifest};
 use mchyper_core::{BlockPos, ShapeHash};
 use mchyper_ir::sha256::sha256;
 use mchyper_ir::{IrInst, IrOp, IrType, IrValue};
-use mchyper_jvmrt::capability_thunks::ItemSlot;
-use mchyper_jvmrt::energy_fluid_thunks::{self as ef, energy_fluid_hook, register_all_extended_hooks};
-use mchyper_jvmrt::heap::{CLASS_BLOCK_POS, JValue};
-use mchyper_jvmrt::host_abi::default_host_hooks;
-use mchyper_jvmrt::mc_thunks::{HOOK_HASHMAP_NEW, HOOK_HASHMAP_PUT_I32, McRuntime, mc_thunk_hooks};
-use mchyper_jvmrt::opt_hooks::opt_host_hooks;
+use mchyper_jvmrt_core::capability_thunks::ItemSlot;
+use mchyper_jvmrt_core::energy_fluid_thunks::{self as ef, energy_fluid_hook, register_all_extended_hooks};
+use mchyper_jvmrt_core::heap::{CLASS_BLOCK_POS, JValue};
+use mchyper_jvmrt_core::host_abi::default_host_hooks;
+use mchyper_jvmrt_core::mc_thunks::{HOOK_HASHMAP_NEW, HOOK_HASHMAP_PUT_I32, McRuntime, mc_thunk_hooks};
+use mchyper_jvmrt_core::opt_hooks::opt_host_hooks;
 
 const FLUID_WATER: i32 = 101;
 const FLUID_STEAM: i32 = 103;

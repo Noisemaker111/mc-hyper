@@ -5,15 +5,15 @@
 //! validation + fuel/FE conservation), driven exclusively through
 //! `extern "C" fn(*mut (), i32, i32) -> i32` function pointers.
 
-use mchyper_jvmrt::capability_thunks::{
+use mchyper_jvmrt_core::capability_thunks::{
     HOOK_CAP_ATTACH_HANDLER, HOOK_CAP_INSERT_ITEM, HOOK_CAP_TOTAL_ITEMS, HOOK_WORLD_SET_BLOCK,
     register_all_extended_hooks as cap_register_all_extended_hooks,
 };
-use mchyper_jvmrt::energy_fluid_thunks::{
+use mchyper_jvmrt_core::energy_fluid_thunks::{
     HOOK_ENERGY_ATTACH, HOOK_ENERGY_GET_STORED, HOOK_ENERGY_RECEIVE, HOOK_FLUID_ATTACH,
     HOOK_FLUID_FILL, HOOK_FLUID_GET_AMOUNT, register_all_extended_hooks,
 };
-use mchyper_jvmrt::gameplay_thunks::{
+use mchyper_jvmrt_core::gameplay_thunks::{
     HOOK_CRAFT_MATCH_INPUT, HOOK_CRAFT_REGISTER_RECIPE, HOOK_CRAFT_SET_RECIPE_COST,
     HOOK_CRAFT_STATION_COMPLETED, HOOK_CRAFT_STATION_NEW, HOOK_CRAFT_STATION_PROGRESS,
     HOOK_CRAFT_STATION_TICK, HOOK_ENTITY_GET_BACKOFF_TICKS, HOOK_ENTITY_GET_X, HOOK_ENTITY_GET_Y,
@@ -24,8 +24,8 @@ use mchyper_jvmrt::gameplay_thunks::{
     HOOK_MULTIBLOCK_VALIDATE, HOOK_MULTIBLOCK_VALIDATIONS, gameplay_hook, gameplay_thunk_hooks,
     pack_xz, register_all_gameplay_hooks,
 };
-use mchyper_jvmrt::host_abi::HostHookFn;
-use mchyper_jvmrt::mc_thunks::{
+use mchyper_jvmrt_core::host_abi::HostHookFn;
+use mchyper_jvmrt_core::mc_thunks::{
     HOOK_BLOCKPOS_NEW, HOOK_BLOCKPOS_SET_Y, McRuntime, mc_hook,
     register_all_extended_hooks as mc_register_all_extended_hooks,
 };

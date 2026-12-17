@@ -19,9 +19,9 @@ use mchyper_ir::classfile::{
     extract_jar_classes, lift_class_method, lift_class_method_with_descriptor, parse_class,
 };
 use mchyper_ir::IrType;
-use mchyper_jvmrt::classloader::ModClassLoader;
-use mchyper_jvmrt::heap::JValue;
-use mchyper_jvmrt::mc_thunks::McRuntime;
+use mchyper_jvmrt_core::classloader::ModClassLoader;
+use mchyper_jvmrt_core::heap::JValue;
+use mchyper_jvmrt_core::mc_thunks::McRuntime;
 
 // ------------------------------------------------- synthetic class/jar
 

@@ -2,10 +2,10 @@
 //! state from non-zero input and exposes that mutation through the
 //! public Minecraft / loader surface with zero JVM.
 
-use mchyper_jvmrt::classloader::ModClassLoader;
-use mchyper_jvmrt::heap::{ClassId, JValue, ObjHandle};
-use mchyper_jvmrt::mc_thunks::McRuntime;
-use mchyper_jvmrt::mod_shims::{
+use mchyper_jvmrt_core::classloader::ModClassLoader;
+use mchyper_jvmrt_core::heap::{ClassId, JValue, ObjHandle};
+use mchyper_jvmrt_core::mc_thunks::McRuntime;
+use mchyper_jvmrt_core::mod_shims::{
     register_default_mod_shims_with_probe, HostBoundaryProbe,
 };
 
