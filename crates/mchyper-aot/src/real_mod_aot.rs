@@ -5,19 +5,27 @@
 //! differentially verified bit-for-bit against the pure-Rust IR
 //! interpreter on multiple inputs — zero JVM.
 //!
+//! Also provides [`CraneliftClassloaderExecutor`], a native-first
+//! [`NativeMethodExecutor`] that caches at most one compile/analysis per
+//! `(class, method, descriptor)` and executes supported static methods
+//! directly as Cranelift native machine code from `ModClassLoader`.
+//!
 //! Fully structural: candidate selection is by classfile access flags
-//! and integer method descriptor only, never by mod, class, or method
+//! and scalar method descriptor only, never by mod, class, or method
 //! name.
 
-use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
-use mchyper_ir::classfile::{ParsedClass, extract_jar_classes, lift_class_method, parse_class};
+use mchyper_ir::classfile::{
+    ParsedClass, extract_jar_classes, lift_class_method_with_descriptor, parse_class,
+};
 use mchyper_ir::{IrFunc, IrOp, IrType};
+use mchyper_jvmrt::classloader::{ClassLoadError, NativeMethodExecutor};
+use mchyper_jvmrt::heap::JValue;
 
 use crate::cranelift_jit::{CompiledNativeFn, CraneliftCompiler};
-use crate::interp::{IrRuntimeVal, eval_ir_with_ctx};
+use crate::interp::{IrRuntimeVal, eval_ir_with_values};
 use crate::object_aot::{AotObjectCompiler, is_valid_object_magic};
 
 /// Receipt for one real `.jar` method that was lifted, compiled to
@@ -61,30 +69,31 @@ pub struct RealJarAotReport {
     pub elapsed_ms: u64,
 }
 
-/// Integer-like JVM scalar descriptor classes supported by the pure
-/// compute pipeline.
+/// Scalar JVM descriptor classes supported by the pure compute pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IntScalar {
+enum ScalarKind {
     I32,
     I64,
     Bool,
+    F64,
 }
 
-impl IntScalar {
+impl ScalarKind {
     const fn ir_type(self) -> IrType {
         match self {
             Self::I32 => IrType::I32,
             Self::I64 => IrType::I64,
             Self::Bool => IrType::Bool,
+            Self::F64 => IrType::F64,
         }
     }
 }
 
-/// Parses a method descriptor that is structurally pure integer/numeric:
-/// all parameters are `Z`/`B`/`C`/`S`/`I`/`J`, the return type is one of
-/// those non-void scalars, and the parameter count fits the Cranelift
-/// ctx signature (`<= 4`).
-fn parse_pure_integer_descriptor(descriptor: &str) -> Option<(Vec<IntScalar>, IntScalar)> {
+/// Parses a method descriptor that is structurally pure scalar:
+/// all parameters are `Z`/`B`/`C`/`S`/`I`/`J`/`F`/`D`, the return type
+/// is one of those non-void scalars, and the parameter count fits the
+/// scalar ABI (`<= 4`).
+fn parse_pure_scalar_descriptor(descriptor: &str) -> Option<(Vec<ScalarKind>, ScalarKind)> {
     let bytes = descriptor.as_bytes();
     if bytes.first() != Some(&b'(') {
         return None;
@@ -93,9 +102,10 @@ fn parse_pure_integer_descriptor(descriptor: &str) -> Option<(Vec<IntScalar>, In
     let mut params = Vec::new();
     while *bytes.get(pos)? != b')' {
         let scalar = match *bytes.get(pos)? {
-            b'Z' => IntScalar::Bool,
-            b'B' | b'C' | b'S' | b'I' => IntScalar::I32,
-            b'J' => IntScalar::I64,
+            b'Z' => ScalarKind::Bool,
+            b'B' | b'C' | b'S' | b'I' => ScalarKind::I32,
+            b'J' => ScalarKind::I64,
+            b'F' | b'D' => ScalarKind::F64,
             _ => return None,
         };
         params.push(scalar);
@@ -106,9 +116,10 @@ fn parse_pure_integer_descriptor(descriptor: &str) -> Option<(Vec<IntScalar>, In
     }
     pos += 1;
     let ret = match *bytes.get(pos)? {
-        b'Z' => IntScalar::Bool,
-        b'B' | b'C' | b'S' | b'I' => IntScalar::I32,
-        b'J' => IntScalar::I64,
+        b'Z' => ScalarKind::Bool,
+        b'B' | b'C' | b'S' | b'I' => ScalarKind::I32,
+        b'J' => ScalarKind::I64,
+        b'F' | b'D' => ScalarKind::F64,
         _ => return None,
     };
     if pos + 1 != bytes.len() {
@@ -117,10 +128,10 @@ fn parse_pure_integer_descriptor(descriptor: &str) -> Option<(Vec<IntScalar>, In
     Some((params, ret))
 }
 
-/// Whether a lifted function is pure integer/numeric compute with no
-/// host hooks, list ops, float ops, or void returns.
-fn is_pure_numeric_ir(func: &IrFunc, expected_params: usize, expected_ret: IntScalar) -> bool {
-    if func.ret != expected_ret.ir_type() || func.blocks.is_empty() {
+/// Whether a lifted function is pure scalar compute using only native
+/// `IrOp`s (no host hooks, list ops, or void returns).
+fn is_pure_numeric_ir(func: &IrFunc, params: &[ScalarKind], ret: ScalarKind) -> bool {
+    if func.ret != ret.ir_type() || func.blocks.is_empty() {
         return false;
     }
     for block in &func.blocks {
@@ -144,18 +155,84 @@ fn is_pure_numeric_ir(func: &IrFunc, expected_params: usize, expected_ret: IntSc
                         return false;
                     }
                 }
+                IrOp::ConstF64(_) => {
+                    if inst.ty != IrType::F64 {
+                        return false;
+                    }
+                }
                 IrOp::Param(idx) => {
                     let Ok(idx) = usize::try_from(idx) else {
                         return false;
                     };
-                    if idx >= expected_params
-                        || !matches!(inst.ty, IrType::I32 | IrType::I64 | IrType::Bool)
-                    {
+                    let Some(kind) = params.get(idx).copied() else {
+                        return false;
+                    };
+                    if inst.ty != kind.ir_type() {
                         return false;
                     }
                 }
-                IrOp::Add(..) | IrOp::Sub(..) | IrOp::Mul(..) | IrOp::Div(..) | IrOp::Rem(..) => {
+                IrOp::Add(..) | IrOp::Sub(..) | IrOp::Mul(..) | IrOp::Div(..) => {
+                    if !matches!(inst.ty, IrType::I32 | IrType::I64 | IrType::F64) {
+                        return false;
+                    }
+                }
+                IrOp::Rem(..) => {
                     if !matches!(inst.ty, IrType::I32 | IrType::I64) {
+                        return false;
+                    }
+                }
+                IrOp::BitAnd(..)
+                | IrOp::BitOr(..)
+                | IrOp::BitXor(..)
+                | IrOp::Shl(..)
+                | IrOp::Shr(..)
+                | IrOp::Ushr(..)
+                | IrOp::Neg(..) => {
+                    if !matches!(inst.ty, IrType::I32 | IrType::I64) {
+                        return false;
+                    }
+                }
+                IrOp::FAdd(..)
+                | IrOp::FSub(..)
+                | IrOp::FMul(..)
+                | IrOp::FDiv(..)
+                | IrOp::FNeg(..) => {
+                    if inst.ty != IrType::F64 {
+                        return false;
+                    }
+                }
+                IrOp::CastI32ToI64(_) => {
+                    if inst.ty != IrType::I64 {
+                        return false;
+                    }
+                }
+                IrOp::CastI64ToI32(_) => {
+                    if inst.ty != IrType::I32 {
+                        return false;
+                    }
+                }
+                IrOp::CastI32ToF64(_) | IrOp::CastI64ToF64(_) => {
+                    if inst.ty != IrType::F64 {
+                        return false;
+                    }
+                }
+                IrOp::CastF64ToI32(_) => {
+                    if inst.ty != IrType::I32 {
+                        return false;
+                    }
+                }
+                IrOp::CastF64ToI64(_) => {
+                    if inst.ty != IrType::I64 {
+                        return false;
+                    }
+                }
+                IrOp::TruncByte(_) | IrOp::TruncChar(_) | IrOp::TruncShort(_) => {
+                    if inst.ty != IrType::I32 {
+                        return false;
+                    }
+                }
+                IrOp::CmpThreeWay(..) => {
+                    if inst.ty != IrType::I32 {
                         return false;
                     }
                 }
@@ -183,51 +260,82 @@ fn is_pure_numeric_ir(func: &IrFunc, expected_params: usize, expected_ret: IntSc
     true
 }
 
-/// Test inputs used for deterministic non-zero differential parity.
-const PARITY_INPUTS: [i32; 5] = [0, 1, 7, 42, -3];
-
 /// Step budget for the interpreter-backed parity oracle. Running the
 /// interpreter first (bounded) also guarantees that a malformed or
 /// non-terminating lifted loop is skipped fail-closed instead of
 /// invoking native code that would spin forever.
 const PARITY_MAX_STEPS: usize = 100_000;
 
-fn parity_cases(arity: usize) -> Vec<Vec<i32>> {
-    match arity {
+fn sample_values(kind: ScalarKind) -> Vec<IrRuntimeVal> {
+    match kind {
+        ScalarKind::I32 => vec![
+            IrRuntimeVal::I32(0),
+            IrRuntimeVal::I32(1),
+            IrRuntimeVal::I32(7),
+            IrRuntimeVal::I32(-3),
+            IrRuntimeVal::I32(42),
+        ],
+        ScalarKind::I64 => vec![
+            IrRuntimeVal::I64(0),
+            IrRuntimeVal::I64(1),
+            IrRuntimeVal::I64(5_000_000_000),
+            IrRuntimeVal::I64(-5_000_000_000),
+            IrRuntimeVal::I64(42),
+        ],
+        ScalarKind::Bool => vec![IrRuntimeVal::Bool(false), IrRuntimeVal::Bool(true)],
+        ScalarKind::F64 => vec![
+            IrRuntimeVal::F64(0.0),
+            IrRuntimeVal::F64(-1.5),
+            IrRuntimeVal::F64(7.25),
+            IrRuntimeVal::F64(42.5),
+            IrRuntimeVal::F64(1.0),
+        ],
+    }
+}
+
+fn parity_cases(params: &[ScalarKind]) -> Vec<Vec<IrRuntimeVal>> {
+    match params.len() {
         0 => vec![Vec::new()],
-        1 => PARITY_INPUTS.iter().map(|&x| vec![x]).collect(),
-        2 => {
-            let mut out = Vec::with_capacity(PARITY_INPUTS.len() * PARITY_INPUTS.len());
-            for &a in &PARITY_INPUTS {
-                for &b in &PARITY_INPUTS {
-                    out.push(vec![a, b]);
+        1 => sample_values(params[0])
+            .into_iter()
+            .map(|v| vec![v])
+            .collect(),
+        2 | 3 => {
+            let lists: Vec<Vec<IrRuntimeVal>> =
+                params.iter().copied().map(sample_values).collect();
+            let mut out = Vec::new();
+            let mut current = Vec::with_capacity(params.len());
+            fn build(
+                idx: usize,
+                lists: &[Vec<IrRuntimeVal>],
+                current: &mut Vec<IrRuntimeVal>,
+                out: &mut Vec<Vec<IrRuntimeVal>>,
+            ) {
+                if idx == lists.len() {
+                    out.push(current.clone());
+                    return;
+                }
+                for &value in &lists[idx] {
+                    current.push(value);
+                    build(idx + 1, lists, current, out);
+                    current.pop();
                 }
             }
-            out
-        }
-        3 => {
-            let mut out =
-                Vec::with_capacity(PARITY_INPUTS.len() * PARITY_INPUTS.len() * PARITY_INPUTS.len());
-            for &a in &PARITY_INPUTS {
-                for &b in &PARITY_INPUTS {
-                    for &c in &PARITY_INPUTS {
-                        out.push(vec![a, b, c]);
-                    }
-                }
-            }
+            build(0, &lists, &mut current, &mut out);
             out
         }
         _ => {
-            let n = PARITY_INPUTS.len();
-            let mut out = Vec::with_capacity(n * n);
-            for i in 0..n {
-                for j in 0..n {
-                    out.push(vec![
-                        PARITY_INPUTS[i],
-                        PARITY_INPUTS[j],
-                        PARITY_INPUTS[(i + 2) % n],
-                        PARITY_INPUTS[(j + 3) % n],
-                    ]);
+            let lists: Vec<Vec<IrRuntimeVal>> =
+                params.iter().copied().map(sample_values).collect();
+            let mut out = Vec::with_capacity(25);
+            for i in 0..5usize {
+                for j in 0..5usize {
+                    let mut row = Vec::with_capacity(lists.len());
+                    for (p, list) in lists.iter().enumerate() {
+                        let idx = (i * (p + 1) + j * (p + 2)) % list.len();
+                        row.push(list[idx]);
+                    }
+                    out.push(row);
                 }
             }
             out
@@ -235,165 +343,28 @@ fn parity_cases(arity: usize) -> Vec<Vec<i32>> {
     }
 }
 
-/// Prepares an interpreter-compatible concrete copy of `func` for one
-/// input vector. The lifted IR represents `Z`/`J` parameters as
-/// `Bool`/`I64` `Param` nodes, while the interpreter's `Param` loader
-/// only constructs `I32`/`Ref` runtime values; substituting the
-/// concrete argument constant for those typed parameter loads preserves
-/// exact semantics for this input and lets the same IR run through the
-/// reference interpreter. `I32` parameters remain genuine `Param`
-/// nodes.
-fn interpretable_for_input<'a>(
-    func: &'a IrFunc,
-    params: &[IntScalar],
-    args: &[i32],
-) -> Option<Cow<'a, IrFunc>> {
-    let needs_subst = params
-        .iter()
-        .any(|scalar| !matches!(scalar, IntScalar::I32));
-    if !needs_subst {
-        return Some(Cow::Borrowed(func));
+fn runtime_to_jvalue(value: IrRuntimeVal) -> JValue {
+    match value {
+        IrRuntimeVal::I32(x) | IrRuntimeVal::Ref(x) => JValue::I32(x),
+        IrRuntimeVal::Bool(b) => JValue::I32(i32::from(b)),
+        IrRuntimeVal::I64(x) => JValue::I64(x),
+        IrRuntimeVal::F64(x) => JValue::F64(x),
+        IrRuntimeVal::Void => JValue::Null,
     }
-    let mut copy = func.clone();
-    for block in &mut copy.blocks {
-        for inst in &mut block.insts {
-            if let IrOp::Param(idx) = inst.op {
-                let i = usize::try_from(idx).ok()?;
-                let scalar = *params.get(i)?;
-                let arg = *args.get(i)?;
-                match scalar {
-                    IntScalar::I32 => {}
-                    IntScalar::I64 => inst.op = IrOp::ConstI64(i64::from(arg)),
-                    IntScalar::Bool => inst.op = IrOp::ConstBool(arg != 0),
-                }
-            }
-        }
-    }
-    Some(Cow::Owned(copy))
 }
 
-/// Invokes a finalized Cranelift native function directly through its
-/// C ABI using the compiled signature metadata. Covers `I32`, `Bool`
-/// (`i8` ABI), and `I64` returns with optional ctx pointer and `0..=4`
-/// `i32` word parameters.
-fn invoke_native(compiled: &CompiledNativeFn, args: &[i32]) -> Result<IrRuntimeVal, String> {
-    if args.len() != compiled.param_count {
-        return Err(format!(
-            "native call expects {} args, got {}",
-            compiled.param_count,
-            args.len()
-        ));
-    }
-    if !compiled.has_ctx && compiled.param_count != 0 {
-        return Err("native function has parameters without ctx ABI".into());
-    }
-    macro_rules! call_i32 {
-        ($sig:ty $(, $arg:expr)*) => {{
-            // SAFETY: `compiled` owns the live JIT module; its finalized
-            // code uses the exact extern "C" signature selected here
-            // (ctx pointer when `has_ctx`, then i32 words).
-            let f: $sig = unsafe { std::mem::transmute(compiled.code_ptr) };
-            Ok(IrRuntimeVal::I32(f($($arg),*)))
-        }};
-    }
-    macro_rules! call_bool {
-        ($sig:ty $(, $arg:expr)*) => {{
-            // SAFETY: as above; Bool returns as ABI i8 (0/1).
-            let f: $sig = unsafe { std::mem::transmute(compiled.code_ptr) };
-            Ok(IrRuntimeVal::Bool(f($($arg),*) != 0))
-        }};
-    }
-    macro_rules! call_i64 {
-        ($sig:ty $(, $arg:expr)*) => {{
-            // SAFETY: as above; I64 returns in the ABI 64-bit result reg.
-            let f: $sig = unsafe { std::mem::transmute(compiled.code_ptr) };
-            Ok(IrRuntimeVal::I64(f($($arg),*)))
-        }};
-    }
-    let null_ctx = std::ptr::null_mut::<()>();
-    match compiled.ret {
-        IrType::I32 => match (compiled.has_ctx, compiled.param_count) {
-            (false, 0) => call_i32!(extern "C" fn() -> i32),
-            (true, 0) => call_i32!(extern "C" fn(*mut ()) -> i32, null_ctx),
-            (true, 1) => call_i32!(extern "C" fn(*mut (), i32) -> i32, null_ctx, args[0]),
-            (true, 2) => call_i32!(
-                extern "C" fn(*mut (), i32, i32) -> i32,
-                null_ctx,
-                args[0],
-                args[1]
-            ),
-            (true, 3) => call_i32!(
-                extern "C" fn(*mut (), i32, i32, i32) -> i32,
-                null_ctx,
-                args[0],
-                args[1],
-                args[2]
-            ),
-            (true, 4) => call_i32!(
-                extern "C" fn(*mut (), i32, i32, i32, i32) -> i32,
-                null_ctx,
-                args[0],
-                args[1],
-                args[2],
-                args[3]
-            ),
-            _ => Err("unsupported native I32 call signature".into()),
-        },
-        IrType::Bool => match (compiled.has_ctx, compiled.param_count) {
-            (false, 0) => call_bool!(extern "C" fn() -> i8),
-            (true, 0) => call_bool!(extern "C" fn(*mut ()) -> i8, null_ctx),
-            (true, 1) => call_bool!(extern "C" fn(*mut (), i32) -> i8, null_ctx, args[0]),
-            (true, 2) => call_bool!(
-                extern "C" fn(*mut (), i32, i32) -> i8,
-                null_ctx,
-                args[0],
-                args[1]
-            ),
-            (true, 3) => call_bool!(
-                extern "C" fn(*mut (), i32, i32, i32) -> i8,
-                null_ctx,
-                args[0],
-                args[1],
-                args[2]
-            ),
-            (true, 4) => call_bool!(
-                extern "C" fn(*mut (), i32, i32, i32, i32) -> i8,
-                null_ctx,
-                args[0],
-                args[1],
-                args[2],
-                args[3]
-            ),
-            _ => Err("unsupported native Bool call signature".into()),
-        },
-        IrType::I64 => match (compiled.has_ctx, compiled.param_count) {
-            (false, 0) => call_i64!(extern "C" fn() -> i64),
-            (true, 0) => call_i64!(extern "C" fn(*mut ()) -> i64, null_ctx),
-            (true, 1) => call_i64!(extern "C" fn(*mut (), i32) -> i64, null_ctx, args[0]),
-            (true, 2) => call_i64!(
-                extern "C" fn(*mut (), i32, i32) -> i64,
-                null_ctx,
-                args[0],
-                args[1]
-            ),
-            (true, 3) => call_i64!(
-                extern "C" fn(*mut (), i32, i32, i32) -> i64,
-                null_ctx,
-                args[0],
-                args[1],
-                args[2]
-            ),
-            (true, 4) => call_i64!(
-                extern "C" fn(*mut (), i32, i32, i32, i32) -> i64,
-                null_ctx,
-                args[0],
-                args[1],
-                args[2],
-                args[3]
-            ),
-            _ => Err("unsupported native I64 call signature".into()),
-        },
-        other => Err(format!("unsupported native return type {other:?}")),
+fn native_result_to_runtime(
+    value: Option<JValue>,
+    ret: ScalarKind,
+) -> Result<IrRuntimeVal, String> {
+    match (ret, value) {
+        (ScalarKind::Bool, Some(JValue::I32(x))) => Ok(IrRuntimeVal::Bool(x != 0)),
+        (ScalarKind::Bool, Some(JValue::I64(x))) => Ok(IrRuntimeVal::Bool(x != 0)),
+        (ScalarKind::I32, Some(JValue::I32(x))) => Ok(IrRuntimeVal::I32(x)),
+        (ScalarKind::I64, Some(JValue::I64(x))) => Ok(IrRuntimeVal::I64(x)),
+        (ScalarKind::I64, Some(JValue::I32(x))) => Ok(IrRuntimeVal::I64(i64::from(x))),
+        (ScalarKind::F64, Some(JValue::F64(x))) => Ok(IrRuntimeVal::F64(x)),
+        (kind, other) => Err(format!("unexpected native result {other:?} for {kind:?}")),
     }
 }
 
@@ -406,31 +377,32 @@ enum ParityOutcome {
 
 fn verify_parity(
     func: &IrFunc,
-    params: &[IntScalar],
+    params: &[ScalarKind],
+    ret: ScalarKind,
     compiled: &CompiledNativeFn,
 ) -> ParityOutcome {
-    for case in parity_cases(params.len()) {
-        let Some(eval_func) = interpretable_for_input(func, params, &case) else {
-            // Malformed parameter layout: fail closed.
-            return ParityOutcome::Skipped;
-        };
-        let interp = eval_ir_with_ctx(
-            &eval_func,
+    for case in parity_cases(params) {
+        let Ok(interp) = eval_ir_with_values(
+            func,
             &case,
             std::ptr::null_mut(),
             &[],
             PARITY_MAX_STEPS,
-        );
-        let Ok(interp) = interp else {
+        ) else {
             // Interpreter refused (unsupported construct or step-limit
             // on a non-terminating lifted loop): fail closed, never call
             // native code on a shape we cannot bound.
             return ParityOutcome::Skipped;
         };
-        match invoke_native(compiled, &case) {
-            Ok(native) if native == interp => {}
-            Ok(_) => return ParityOutcome::Mismatch,
-            Err(_) => return ParityOutcome::Mismatch,
+        let jargs: Vec<JValue> = case.iter().map(|v| runtime_to_jvalue(*v)).collect();
+        let Ok(raw) = compiled.call_native_jvalues(std::ptr::null_mut(), &jargs) else {
+            return ParityOutcome::Mismatch;
+        };
+        let Ok(native) = native_result_to_runtime(raw, ret) else {
+            return ParityOutcome::Mismatch;
+        };
+        if native != interp {
+            return ParityOutcome::Mismatch;
         }
     }
     ParityOutcome::Verified
@@ -460,7 +432,7 @@ fn concrete_methods(class: &ParsedClass) -> Vec<ConcreteMethod<'_>> {
     out
 }
 
-/// Compiles pure numeric/integer static methods from an unmodified JVM
+/// Compiles pure numeric/scalar static methods from an unmodified JVM
 /// `.jar` to live Cranelift native code plus real `.o` object bytes and
 /// verifies bit-for-bit parity against the `mchyper-ir` interpreter with
 /// zero JVM. `max_methods` caps concrete methods inspected.
@@ -503,38 +475,41 @@ pub fn compile_and_verify_jar_aot(
                 continue;
             }
             let Some((param_scalars, ret_scalar)) =
-                parse_pure_integer_descriptor(&concrete.method.descriptor)
+                parse_pure_scalar_descriptor(&concrete.method.descriptor)
             else {
                 continue;
             };
-            let Ok(func) = lift_class_method(&class, concrete.name) else {
+            let Ok(func) = lift_class_method_with_descriptor(
+                &class,
+                concrete.name,
+                &concrete.method.descriptor,
+            ) else {
                 continue;
             };
             report.methods_lifted += 1;
-            if !is_pure_numeric_ir(&func, param_scalars.len(), ret_scalar) {
+            if !is_pure_numeric_ir(&func, &param_scalars, ret_scalar) {
                 continue;
             }
-            let param_count = param_scalars.len();
-            let compiled = if param_count == 0 {
-                compiler.compile_executable(&func)
-            } else {
-                compiler.compile_with_ctx(&func, param_count)
-            };
-            let Ok(compiled) = compiled else {
+            let param_types: Vec<IrType> = param_scalars
+                .iter()
+                .map(|kind| kind.ir_type())
+                .collect();
+            let param_count = param_types.len();
+            let Ok(compiled) = compiler.compile_scalar(&func, &param_types) else {
                 continue;
             };
             if compiled.machine_code_bytes == 0
                 || compiled.ret != func.ret
-                || compiled.has_ctx != (param_count > 0)
+                || !compiled.scalar_abi
                 || compiled.param_count != param_count
             {
                 continue;
             }
             let symbol = format!("mchyper_real_mod_{compiled_index}");
             let module_name = format!("mchyper_real_mod_aot_{compiled_index}");
-            let Ok(object_bytes) = object_compiler.compile_batch_to_object(
+            let Ok(object_bytes) = object_compiler.compile_scalar_batch_to_object(
                 &module_name,
-                &[(&symbol, &func, param_count)],
+                &[(&symbol, &func, &param_types)],
             ) else {
                 continue;
             };
@@ -550,7 +525,7 @@ pub fn compile_and_verify_jar_aot(
                 ir_insts: func.inst_count(),
                 object_bytes: object_bytes.len(),
             });
-            match verify_parity(&func, &param_scalars, &compiled) {
+            match verify_parity(&func, &param_scalars, ret_scalar, &compiled) {
                 ParityOutcome::Verified => report.parity_verified += 1,
                 ParityOutcome::Skipped => {}
                 ParityOutcome::Mismatch => report.parity_mismatches += 1,
@@ -560,4 +535,132 @@ pub fn compile_and_verify_jar_aot(
     }
     report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(report)
+}
+
+enum CachedMethod {
+    Compiled(Box<CompiledNativeFn>),
+    Unsupported,
+}
+
+/// Native-first [`NativeMethodExecutor`] backed by the Cranelift JIT.
+/// Every `(class_name, method_name, descriptor)` is analyzed/compiled
+/// at most once and cached as either `Compiled` or `Unsupported`.
+pub struct CraneliftClassloaderExecutor {
+    cache: HashMap<(String, String, String), CachedMethod>,
+    compiler: CraneliftCompiler,
+    compiled_methods: u64,
+    native_hits: u64,
+    fallback_misses: u64,
+}
+
+impl Default for CraneliftClassloaderExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CraneliftClassloaderExecutor {
+    /// Creates an empty native executor.
+    pub fn new() -> Self {
+        Self {
+            cache: HashMap::new(),
+            compiler: CraneliftCompiler::new(),
+            compiled_methods: 0,
+            native_hits: 0,
+            fallback_misses: 0,
+        }
+    }
+
+    /// Number of entries currently cached (compiled or unsupported).
+    pub fn cached_method_count(&self) -> usize {
+        self.cache.len()
+    }
+
+    fn compile_for(
+        &self,
+        class_bytes: &[u8],
+        method_name: &str,
+        descriptor: &str,
+    ) -> Option<CompiledNativeFn> {
+        let class = parse_class(class_bytes).ok()?;
+        let method = class
+            .methods
+            .iter()
+            .find(|m| m.name == method_name && m.descriptor == descriptor)?;
+        if method.access & 0x0008 == 0 || method.code.is_none() {
+            return None;
+        }
+        let (param_scalars, ret_scalar) = parse_pure_scalar_descriptor(descriptor)?;
+        let func = lift_class_method_with_descriptor(&class, method_name, descriptor).ok()?;
+        if !is_pure_numeric_ir(&func, &param_scalars, ret_scalar) {
+            return None;
+        }
+        let param_types: Vec<IrType> = param_scalars
+            .iter()
+            .map(|kind| kind.ir_type())
+            .collect();
+        let compiled = self.compiler.compile_scalar(&func, &param_types).ok()?;
+        if compiled.machine_code_bytes == 0
+            || compiled.ret != func.ret
+            || !compiled.scalar_abi
+            || compiled.param_count != param_types.len()
+        {
+            return None;
+        }
+        Some(compiled)
+    }
+}
+
+impl NativeMethodExecutor for CraneliftClassloaderExecutor {
+    fn try_execute_static(
+        &mut self,
+        class_name: &str,
+        class_bytes: &[u8],
+        method_name: &str,
+        descriptor: &str,
+        args: &[JValue],
+    ) -> Option<Result<Option<JValue>, ClassLoadError>> {
+        let key = (
+            class_name.to_owned(),
+            method_name.to_owned(),
+            descriptor.to_owned(),
+        );
+        if !self.cache.contains_key(&key) {
+            match self.compile_for(class_bytes, method_name, descriptor) {
+                Some(compiled) => {
+                    self.compiled_methods += 1;
+                    self.cache
+                        .insert(key.clone(), CachedMethod::Compiled(Box::new(compiled)));
+                }
+                None => {
+                    self.cache.insert(key.clone(), CachedMethod::Unsupported);
+                }
+            }
+        }
+        let outcome = match self.cache.get(&key) {
+            Some(CachedMethod::Compiled(compiled)) => {
+                Some(compiled.call_native_jvalues(std::ptr::null_mut(), args))
+            }
+            _ => None,
+        };
+        match outcome {
+            Some(Ok(value)) => {
+                self.native_hits += 1;
+                Some(Ok(value))
+            }
+            Some(Err(err)) => Some(Err(ClassLoadError::NativeBridgeError(err.to_string()))),
+            None => {
+                self.fallback_misses += 1;
+                None
+            }
+        }
+    }
+
+    fn stats(&self) -> (u64, u64, u64) {
+        (
+            self.compiled_methods,
+            self.native_hits,
+            self.fallback_misses,
+        )
+    }
 }

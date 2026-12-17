@@ -332,6 +332,7 @@ fn eval_ir_inner(
                         .ok_or_else(|| "missing return value".to_string());
                 }
                 IrOp::RetVoid => return Ok(EvalVal::Void),
+                _ => return Err(format!("unsupported op {:?}", inst.op)),
             }
         }
 

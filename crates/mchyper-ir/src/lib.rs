@@ -131,6 +131,56 @@ pub enum IrOp {
     },
     /// Return with no value.
     RetVoid,
+    /// `a & b` (32- or 64-bit via `inst.ty`).
+    BitAnd(IrValue, IrValue),
+    /// `a | b` (32- or 64-bit via `inst.ty`).
+    BitOr(IrValue, IrValue),
+    /// `a ^ b` (32- or 64-bit via `inst.ty`).
+    BitXor(IrValue, IrValue),
+    /// `a << b` (shift amount masked to 5/6 bits by result width).
+    Shl(IrValue, IrValue),
+    /// `a >> b` arithmetic right shift (sign-extending).
+    Shr(IrValue, IrValue),
+    /// `a >>> b` logical right shift (zero-extending).
+    Ushr(IrValue, IrValue),
+    /// `-a` (wrapping two's complement negation).
+    Neg(IrValue),
+    /// A constant IEEE-754 double, stored as its raw bit pattern so
+    /// `IrOp` stays `Copy + Eq`.
+    ConstF64(u64),
+    /// `a + b` (IEEE-754 `f64`).
+    FAdd(IrValue, IrValue),
+    /// `a - b` (IEEE-754 `f64`).
+    FSub(IrValue, IrValue),
+    /// `a * b` (IEEE-754 `f64`).
+    FMul(IrValue, IrValue),
+    /// `a / b` (IEEE-754 `f64`).
+    FDiv(IrValue, IrValue),
+    /// `-a` (IEEE-754 `f64`).
+    FNeg(IrValue),
+    /// Sign-extend `i32` to `i64` (`i2l`).
+    CastI32ToI64(IrValue),
+    /// Narrow `i64` to low 32 bits (`l2i`).
+    CastI64ToI32(IrValue),
+    /// Convert signed `i32` to `f64` (`i2f` / `i2d`).
+    CastI32ToF64(IrValue),
+    /// Convert signed `i64` to `f64` (`l2f` / `l2d`).
+    CastI64ToF64(IrValue),
+    /// Saturating `f64` to signed `i32` (`f2i` / `d2i`, NaN -> 0).
+    CastF64ToI32(IrValue),
+    /// Saturating `f64` to signed `i64` (`f2l` / `d2l`, NaN -> 0).
+    CastF64ToI64(IrValue),
+    /// Truncate to signed byte and sign-extend (`i2b`).
+    TruncByte(IrValue),
+    /// Truncate to unsigned char and zero-extend (`i2c`).
+    TruncChar(IrValue),
+    /// Truncate to signed short and sign-extend (`i2s`).
+    TruncShort(IrValue),
+    /// Three-way comparison (`lcmp` / `fcmpl` / `fcmpg` / `dcmpl` /
+    /// `dcmpg`): yields `I32` in `{-1, 0, 1}`. The boolean is the NaN
+    /// result selector: `false` yields `-1` for NaN (`*cmpl`),
+    /// `true` yields `1` (`*cmpg`).
+    CmpThreeWay(IrValue, IrValue, bool),
 }
 
 /// One IR instruction: an optional SSA result, its type, and its operation.

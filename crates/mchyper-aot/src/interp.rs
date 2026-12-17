@@ -13,7 +13,7 @@ use crate::cranelift_jit::{
 };
 
 /// A runtime value produced while interpreting an [`IrFunc`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub enum IrRuntimeVal {
     /// A 32-bit integer.
     I32(i32),
@@ -25,7 +25,25 @@ pub enum IrRuntimeVal {
     I64(i64),
     /// An opaque reference/handle (host-assigned i32 id).
     Ref(i32),
+    /// A 64-bit IEEE-754 float.
+    F64(f64),
 }
+
+impl PartialEq for IrRuntimeVal {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::I32(a), Self::I32(b)) => a == b,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Void, Self::Void) => true,
+            (Self::I64(a), Self::I64(b)) => a == b,
+            (Self::Ref(a), Self::Ref(b)) => a == b,
+            (Self::F64(a), Self::F64(b)) => a.to_bits() == b.to_bits(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for IrRuntimeVal {}
 
 impl IrRuntimeVal {
     /// The IR type of this runtime value.
@@ -36,6 +54,7 @@ impl IrRuntimeVal {
             Self::Void => IrType::Void,
             Self::I64(_) => IrType::I64,
             Self::Ref(_) => IrType::Ref,
+            Self::F64(_) => IrType::F64,
         }
     }
 
@@ -44,6 +63,7 @@ impl IrRuntimeVal {
             Self::I32(x) | Self::Ref(x) => Some(x),
             Self::I64(x) => Some(x as i32),
             Self::Bool(b) => Some(i32::from(b)),
+            Self::F64(x) => Some(x as i32),
             Self::Void => None,
         }
     }
@@ -132,6 +152,29 @@ fn numeric(env: &HashMap<IrValue, IrRuntimeVal>, v: IrValue) -> Result<(IrType, 
     }
 }
 
+fn as_i64_int(env: &HashMap<IrValue, IrRuntimeVal>, v: IrValue) -> Result<(IrType, i64), InterpError> {
+    match lookup(env, v)? {
+        IrRuntimeVal::I32(x) => Ok((IrType::I32, i64::from(x))),
+        IrRuntimeVal::I64(x) => Ok((IrType::I64, x)),
+        other => Err(InterpError::TypeMismatch(format!(
+            "expected integer operand for value {}, found {:?}",
+            v.get(),
+            other.ty()
+        ))),
+    }
+}
+
+fn as_f64(env: &HashMap<IrValue, IrRuntimeVal>, v: IrValue) -> Result<f64, InterpError> {
+    match lookup(env, v)? {
+        IrRuntimeVal::F64(x) => Ok(x),
+        other => Err(InterpError::TypeMismatch(format!(
+            "expected F64 operand for value {}, found {:?}",
+            v.get(),
+            other.ty()
+        ))),
+    }
+}
+
 fn as_i32(env: &HashMap<IrValue, IrRuntimeVal>, v: IrValue) -> Result<i32, InterpError> {
     lookup(env, v)?.as_i32_lossy().ok_or_else(|| {
         InterpError::TypeMismatch(format!("expected I32 operand for value {}", v.get()))
@@ -199,14 +242,33 @@ pub fn eval_ir_with_ctx(
     hooks: &[(u32, HostHookFn)],
     max_steps: usize,
 ) -> Result<IrRuntimeVal, InterpError> {
+    let values: Vec<IrRuntimeVal> = params.iter().map(|&x| IrRuntimeVal::I32(x)).collect();
+    eval_ir_with_values_impl(func, &values, true, ctx, hooks, max_steps)
+}
+
+/// Evaluates `func` with typed runtime parameter values (`Param(0..)`),
+/// a host `ctx` pointer, and registered `HostHookFn`s. Supports mixed
+/// `I32`/`I64`/`Bool`/`F64`/`Ref` parameters and return values.
+pub fn eval_ir_with_values(
+    func: &IrFunc,
+    params: &[IrRuntimeVal],
+    ctx: *mut (),
+    hooks: &[(u32, HostHookFn)],
+    max_steps: usize,
+) -> Result<IrRuntimeVal, InterpError> {
+    eval_ir_with_values_impl(func, params, false, ctx, hooks, max_steps)
+}
+
+fn eval_ir_with_values_impl(
+    func: &IrFunc,
+    params: &[IrRuntimeVal],
+    legacy_i32: bool,
+    ctx: *mut (),
+    hooks: &[(u32, HostHookFn)],
+    max_steps: usize,
+) -> Result<IrRuntimeVal, InterpError> {
     if func.blocks.is_empty() {
         return Err(InterpError::EmptyFunction(func.name.clone()));
-    }
-    if matches!(func.ret, IrType::F64) {
-        return Err(InterpError::UnsupportedOp(format!(
-            "return type {:?} for function `{}`",
-            func.ret, func.name
-        )));
     }
     let mut block_index: HashMap<u32, usize> = HashMap::new();
     for (i, block) in func.blocks.iter().enumerate() {
@@ -241,15 +303,32 @@ pub fn eval_ir_with_ctx(
                 IrOp::ConstI64(x) => {
                     define(&mut env, inst.result, inst.ty, IrRuntimeVal::I64(x))?;
                 }
+                IrOp::ConstF64(bits) => {
+                    define(
+                        &mut env,
+                        inst.result,
+                        inst.ty,
+                        IrRuntimeVal::F64(f64::from_bits(bits)),
+                    )?;
+                }
                 IrOp::Param(p) => {
                     let p = usize::try_from(p).unwrap_or(usize::MAX);
                     let x = params.get(p).copied().ok_or_else(|| {
                         InterpError::UndefinedValue(inst.result.unwrap_or_default())
                     })?;
-                    let value = if inst.ty == IrType::Ref {
-                        IrRuntimeVal::Ref(x)
+                    let value = if legacy_i32 {
+                        match x {
+                            IrRuntimeVal::I32(word) => {
+                                if inst.ty == IrType::Ref {
+                                    IrRuntimeVal::Ref(word)
+                                } else {
+                                    IrRuntimeVal::I32(word)
+                                }
+                            }
+                            other => other,
+                        }
                     } else {
-                        IrRuntimeVal::I32(x)
+                        x
                     };
                     define(&mut env, inst.result, inst.ty, value)?;
                 }
@@ -361,6 +440,249 @@ pub fn eval_ir_with_ctx(
                         _ => x >= y,
                     };
                     define(&mut env, inst.result, inst.ty, IrRuntimeVal::Bool(result))?;
+                }
+                IrOp::BitAnd(a, b)
+                | IrOp::BitOr(a, b)
+                | IrOp::BitXor(a, b)
+                | IrOp::Shl(a, b)
+                | IrOp::Shr(a, b)
+                | IrOp::Ushr(a, b) => {
+                    let (ta, av) = as_i64_int(&env, a)?;
+                    let (tb, bv) = as_i64_int(&env, b)?;
+                    if ta != inst.ty || !matches!(inst.ty, IrType::I32 | IrType::I64) {
+                        return Err(InterpError::TypeMismatch(format!(
+                            "bitwise/shift result type {:?} with value operand {ta:?}",
+                            inst.ty
+                        )));
+                    }
+                    let value = match inst.op {
+                        IrOp::BitAnd(..) => {
+                            if ta != tb {
+                                return Err(InterpError::TypeMismatch(format!(
+                                    "bitwise operands {ta:?} and {tb:?}"
+                                )));
+                            }
+                            if ta == IrType::I64 {
+                                IrRuntimeVal::I64(av & bv)
+                            } else {
+                                IrRuntimeVal::I32((av as i32) & (bv as i32))
+                            }
+                        }
+                        IrOp::BitOr(..) => {
+                            if ta != tb {
+                                return Err(InterpError::TypeMismatch(format!(
+                                    "bitwise operands {ta:?} and {tb:?}"
+                                )));
+                            }
+                            if ta == IrType::I64 {
+                                IrRuntimeVal::I64(av | bv)
+                            } else {
+                                IrRuntimeVal::I32((av as i32) | (bv as i32))
+                            }
+                        }
+                        IrOp::BitXor(..) => {
+                            if ta != tb {
+                                return Err(InterpError::TypeMismatch(format!(
+                                    "bitwise operands {ta:?} and {tb:?}"
+                                )));
+                            }
+                            if ta == IrType::I64 {
+                                IrRuntimeVal::I64(av ^ bv)
+                            } else {
+                                IrRuntimeVal::I32((av as i32) ^ (bv as i32))
+                            }
+                        }
+                        IrOp::Shl(..) => {
+                            if ta == IrType::I64 {
+                                let amt = (bv as u32) & 0x3f;
+                                IrRuntimeVal::I64(av.wrapping_shl(amt))
+                            } else {
+                                let amt = (bv as u32) & 0x1f;
+                                IrRuntimeVal::I32((av as i32).wrapping_shl(amt))
+                            }
+                        }
+                        IrOp::Shr(..) => {
+                            if ta == IrType::I64 {
+                                let amt = (bv as u32) & 0x3f;
+                                IrRuntimeVal::I64(av >> amt)
+                            } else {
+                                let amt = (bv as u32) & 0x1f;
+                                IrRuntimeVal::I32((av as i32) >> amt)
+                            }
+                        }
+                        _ => {
+                            if ta == IrType::I64 {
+                                let amt = (bv as u32) & 0x3f;
+                                IrRuntimeVal::I64(((av as u64) >> amt) as i64)
+                            } else {
+                                let amt = (bv as u32) & 0x1f;
+                                IrRuntimeVal::I32(((av as u32) >> amt) as i32)
+                            }
+                        }
+                    };
+                    define(&mut env, inst.result, inst.ty, value)?;
+                }
+                IrOp::Neg(a) => {
+                    let (ta, av) = as_i64_int(&env, a)?;
+                    if ta != inst.ty {
+                        return Err(InterpError::TypeMismatch(format!(
+                            "negate operand {ta:?} result {:?}",
+                            inst.ty
+                        )));
+                    }
+                    let value = match ta {
+                        IrType::I64 => IrRuntimeVal::I64(av.wrapping_neg()),
+                        IrType::I32 => IrRuntimeVal::I32((av as i32).wrapping_neg()),
+                        _ => {
+                            return Err(InterpError::TypeMismatch(format!(
+                                "negate operand type {ta:?}"
+                            )));
+                        }
+                    };
+                    define(&mut env, inst.result, inst.ty, value)?;
+                }
+                IrOp::FAdd(a, b)
+                | IrOp::FSub(a, b)
+                | IrOp::FMul(a, b)
+                | IrOp::FDiv(a, b) => {
+                    let av = as_f64(&env, a)?;
+                    let bv = as_f64(&env, b)?;
+                    let result = match inst.op {
+                        IrOp::FAdd(..) => av + bv,
+                        IrOp::FSub(..) => av - bv,
+                        IrOp::FMul(..) => av * bv,
+                        _ => av / bv,
+                    };
+                    define(&mut env, inst.result, inst.ty, IrRuntimeVal::F64(result))?;
+                }
+                IrOp::FNeg(a) => {
+                    let av = as_f64(&env, a)?;
+                    define(&mut env, inst.result, inst.ty, IrRuntimeVal::F64(-av))?;
+                }
+                IrOp::CastI32ToI64(a) => {
+                    let x = as_i32(&env, a)?;
+                    define(
+                        &mut env,
+                        inst.result,
+                        inst.ty,
+                        IrRuntimeVal::I64(i64::from(x)),
+                    )?;
+                }
+                IrOp::CastI64ToI32(a) => {
+                    let (ta, x) = as_i64_int(&env, a)?;
+                    if ta != IrType::I64 {
+                        return Err(InterpError::TypeMismatch(format!(
+                            "l2i operand {ta:?}"
+                        )));
+                    }
+                    define(
+                        &mut env,
+                        inst.result,
+                        inst.ty,
+                        IrRuntimeVal::I32(x as i32),
+                    )?;
+                }
+                IrOp::CastI32ToF64(a) => {
+                    let x = as_i32(&env, a)?;
+                    define(
+                        &mut env,
+                        inst.result,
+                        inst.ty,
+                        IrRuntimeVal::F64(f64::from(x)),
+                    )?;
+                }
+                IrOp::CastI64ToF64(a) => {
+                    let (ta, x) = as_i64_int(&env, a)?;
+                    if ta != IrType::I64 {
+                        return Err(InterpError::TypeMismatch(format!(
+                            "l2f/l2d operand {ta:?}"
+                        )));
+                    }
+                    define(
+                        &mut env,
+                        inst.result,
+                        inst.ty,
+                        IrRuntimeVal::F64(x as f64),
+                    )?;
+                }
+                IrOp::CastF64ToI32(a) => {
+                    let x = as_f64(&env, a)?;
+                    define(
+                        &mut env,
+                        inst.result,
+                        inst.ty,
+                        IrRuntimeVal::I32(x as i32),
+                    )?;
+                }
+                IrOp::CastF64ToI64(a) => {
+                    let x = as_f64(&env, a)?;
+                    define(
+                        &mut env,
+                        inst.result,
+                        inst.ty,
+                        IrRuntimeVal::I64(x as i64),
+                    )?;
+                }
+                IrOp::TruncByte(a) => {
+                    let x = as_i32(&env, a)?;
+                    define(
+                        &mut env,
+                        inst.result,
+                        inst.ty,
+                        IrRuntimeVal::I32(i32::from(x as i8)),
+                    )?;
+                }
+                IrOp::TruncChar(a) => {
+                    let x = as_i32(&env, a)?;
+                    define(
+                        &mut env,
+                        inst.result,
+                        inst.ty,
+                        IrRuntimeVal::I32(i32::from(x as u16)),
+                    )?;
+                }
+                IrOp::TruncShort(a) => {
+                    let x = as_i32(&env, a)?;
+                    define(
+                        &mut env,
+                        inst.result,
+                        inst.ty,
+                        IrRuntimeVal::I32(i32::from(x as i16)),
+                    )?;
+                }
+                IrOp::CmpThreeWay(a, b, nan_greater) => {
+                    let result = match (lookup(&env, a)?, lookup(&env, b)?) {
+                        (IrRuntimeVal::I32(x), IrRuntimeVal::I32(y)) => {
+                            if x < y { -1 } else if x > y { 1 } else { 0 }
+                        }
+                        (IrRuntimeVal::I64(x), IrRuntimeVal::I64(y)) => {
+                            if x < y { -1 } else if x > y { 1 } else { 0 }
+                        }
+                        (IrRuntimeVal::F64(x), IrRuntimeVal::F64(y)) => {
+                            if x.is_nan() || y.is_nan() {
+                                if nan_greater { 1 } else { -1 }
+                            } else if x < y {
+                                -1
+                            } else if x > y {
+                                1
+                            } else {
+                                0
+                            }
+                        }
+                        (x, y) => {
+                            return Err(InterpError::TypeMismatch(format!(
+                                "CmpThreeWay operands {:?} and {:?}",
+                                x.ty(),
+                                y.ty()
+                            )));
+                        }
+                    };
+                    define(
+                        &mut env,
+                        inst.result,
+                        inst.ty,
+                        IrRuntimeVal::I32(result),
+                    )?;
                 }
                 IrOp::Jump(target) => {
                     next = Some(target);

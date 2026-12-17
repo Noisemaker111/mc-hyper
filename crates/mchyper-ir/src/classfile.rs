@@ -988,6 +988,7 @@ impl<'a> Lifter<'a> {
         let value = match ty {
             IrType::Bool => self.emit_value(IrOp::ConstBool(false), ty),
             IrType::I64 => self.emit_value(IrOp::ConstI64(0), ty),
+            IrType::F64 => self.emit_value(IrOp::ConstF64(0), ty),
             _ => self.emit_value(IrOp::ConstI32(0), ty),
         };
         self.locals[slot] = Some(value);
@@ -1020,6 +1021,7 @@ impl<'a> Lifter<'a> {
         match ty {
             IrType::Bool => self.emit_value(IrOp::ConstBool(false), ty),
             IrType::I64 => self.emit_value(IrOp::ConstI64(0), ty),
+            IrType::F64 => self.emit_value(IrOp::ConstF64(0), ty),
             _ => self.emit_value(IrOp::ConstI32(0), ty),
         }
     }
@@ -1205,12 +1207,14 @@ impl<'a> Lifter<'a> {
             }
             0x0b..=0x0d => {
                 // fconst_0..2
-                let value = self.hook("const.float", IrType::F64, None, None);
+                let value = f64::from(op - 0x0b).to_bits();
+                let value = self.emit_value(IrOp::ConstF64(value), IrType::F64);
                 self.push_stack(value, false);
             }
             0x0e | 0x0f => {
                 // dconst_0..1 (category-2)
-                let value = self.hook("const.double", IrType::F64, None, None);
+                let value = f64::from(op - 0x0e).to_bits();
+                let value = self.emit_value(IrOp::ConstF64(value), IrType::F64);
                 self.push_stack(value, true);
             }
             0x10 => {
@@ -1227,8 +1231,14 @@ impl<'a> Lifter<'a> {
                     Some(CpEntry::Integer(v)) => (self.emit_value(IrOp::ConstI32(*v), IrType::I32), false),
                     Some(CpEntry::Long(v)) => (self.emit_value(IrOp::ConstI64(*v), IrType::I64), true),
                     Some(CpEntry::String(_)) => (self.hook("const.string", IrType::Ref, None, None), false),
-                    Some(CpEntry::Float(_)) => (self.hook("const.float", IrType::F64, None, None), false),
-                    Some(CpEntry::Double(_)) => (self.hook("const.double", IrType::F64, None, None), true),
+                    Some(CpEntry::Float(bits)) => {
+                        let widened = f64::from(f32::from_bits(*bits)).to_bits();
+                        (self.emit_value(IrOp::ConstF64(widened), IrType::F64), false)
+                    }
+                    Some(CpEntry::Double(bits)) => (
+                        self.emit_value(IrOp::ConstF64(*bits), IrType::F64),
+                        true,
+                    ),
                     _ => (self.hook("const.ref", IrType::Ref, None, None), false),
                 };
                 self.push_stack(value, cat2);
@@ -1250,7 +1260,9 @@ impl<'a> Lifter<'a> {
                 self.push_stack(value, false);
             }
             0x1e..=0x21 => {
-                let value = self.local_get(usize::from(op - 0x1e), IrType::I64, pc);
+                // `lload_*` indexes category-2 local slots.
+                let slot = usize::from(op - 0x1e) * 2;
+                let value = self.local_get(slot, IrType::I64, pc);
                 self.push_stack(value, true);
             }
             0x22..=0x25 => {
@@ -1258,7 +1270,9 @@ impl<'a> Lifter<'a> {
                 self.push_stack(value, false);
             }
             0x26..=0x29 => {
-                let value = self.local_get(usize::from(op - 0x26), IrType::F64, pc);
+                // `dload_*` indexes category-2 local slots.
+                let slot = usize::from(op - 0x26) * 2;
+                let value = self.local_get(slot, IrType::F64, pc);
                 self.push_stack(value, true);
             }
             0x2a..=0x2d => {
@@ -1292,12 +1306,16 @@ impl<'a> Lifter<'a> {
                 self.local_set(usize::from(op - 0x3b), value);
             }
             0x3f..=0x42 => {
+                // `lstore_*` indexes category-2 local slots.
+                let slot = usize::from(op - 0x3f) * 2;
                 let value = self.pop(pc)?;
-                self.local_set(usize::from(op - 0x3f), value);
+                self.local_set(slot, value);
             }
             0x43..=0x46 => {
+                // `dstore_*` indexes category-2 local slots.
+                let slot = usize::from(op - 0x43) * 2;
                 let value = self.pop(pc)?;
-                self.local_set(usize::from(op - 0x43), value);
+                self.local_set(slot, value);
             }
             0x47..=0x4a => {
                 let value = self.pop(pc)?;
@@ -1359,43 +1377,42 @@ impl<'a> Lifter<'a> {
             }
             0x60 => self.arith(pc, IrOp::Add, IrType::I32, false)?,
             0x61 => self.arith(pc, IrOp::Add, IrType::I64, true)?,
-            0x62 => self.hook_arith(pc, "fadd", IrType::F64, false)?,
-            0x63 => self.hook_arith(pc, "dadd", IrType::F64, true)?,
+            0x62 => self.arith(pc, IrOp::FAdd, IrType::F64, false)?,
+            0x63 => self.arith(pc, IrOp::FAdd, IrType::F64, true)?,
             0x64 => self.arith(pc, IrOp::Sub, IrType::I32, false)?,
             0x65 => self.arith(pc, IrOp::Sub, IrType::I64, true)?,
-            0x66 => self.hook_arith(pc, "fsub", IrType::F64, false)?,
-            0x67 => self.hook_arith(pc, "dsub", IrType::F64, true)?,
+            0x66 => self.arith(pc, IrOp::FSub, IrType::F64, false)?,
+            0x67 => self.arith(pc, IrOp::FSub, IrType::F64, true)?,
             0x68 => self.arith(pc, IrOp::Mul, IrType::I32, false)?,
             0x69 => self.arith(pc, IrOp::Mul, IrType::I64, true)?,
-            0x6a => self.hook_arith(pc, "fmul", IrType::F64, false)?,
-            0x6b => self.hook_arith(pc, "dmul", IrType::F64, true)?,
+            0x6a => self.arith(pc, IrOp::FMul, IrType::F64, false)?,
+            0x6b => self.arith(pc, IrOp::FMul, IrType::F64, true)?,
             0x6c => self.arith(pc, IrOp::Div, IrType::I32, false)?,
             0x6d => self.arith(pc, IrOp::Div, IrType::I64, true)?,
-            0x6e => self.hook_arith(pc, "fdiv", IrType::F64, false)?,
-            0x6f => self.hook_arith(pc, "ddiv", IrType::F64, true)?,
+            0x6e => self.arith(pc, IrOp::FDiv, IrType::F64, false)?,
+            0x6f => self.arith(pc, IrOp::FDiv, IrType::F64, true)?,
             0x70 => self.arith(pc, IrOp::Rem, IrType::I32, false)?,
             0x71 => self.arith(pc, IrOp::Rem, IrType::I64, true)?,
             0x72 => self.hook_arith(pc, "frem", IrType::F64, false)?,
             0x73 => self.hook_arith(pc, "drem", IrType::F64, true)?,
             0x74 => {
                 let x = self.pop(pc)?;
-                let zero = self.push_const_i32(0);
-                let value = self.emit_value(IrOp::Sub(zero, x), IrType::I32);
+                let value = self.emit_value(IrOp::Neg(x), IrType::I32);
                 self.push_stack(value, false);
             }
             0x75 => {
                 let x = self.pop(pc)?;
-                let value = self.hook("lneg", IrType::I64, Some(x), None);
+                let value = self.emit_value(IrOp::Neg(x), IrType::I64);
                 self.push_stack(value, true);
             }
             0x76 => {
                 let x = self.pop(pc)?;
-                let value = self.hook("fneg", IrType::F64, Some(x), None);
+                let value = self.emit_value(IrOp::FNeg(x), IrType::F64);
                 self.push_stack(value, false);
             }
             0x77 => {
                 let x = self.pop(pc)?;
-                let value = self.hook("dneg", IrType::F64, Some(x), None);
+                let value = self.emit_value(IrOp::FNeg(x), IrType::F64);
                 self.push_stack(value, true);
             }
             0x78..=0x83 => {
@@ -1403,34 +1420,28 @@ impl<'a> Lifter<'a> {
                 // category follow the value operand (long forms are
                 // category-2).
                 let (a, b) = self.pop_binary(pc)?;
-                let (name, ty, cat2) = match op {
-                    0x78 => ("ishl", IrType::I32, false),
-                    0x79 => ("lshl", IrType::I64, true),
-                    0x7a => ("ishr", IrType::I32, false),
-                    0x7b => ("lshr", IrType::I64, true),
-                    0x7c => ("iushr", IrType::I32, false),
-                    0x7d => ("lushr", IrType::I64, true),
-                    0x7e => ("iand", IrType::I32, false),
-                    0x7f => ("land", IrType::I64, true),
-                    0x80 => ("ior", IrType::I32, false),
-                    0x81 => ("lor", IrType::I64, true),
-                    0x82 => ("ixor", IrType::I32, false),
-                    _ => ("lxor", IrType::I64, true),
+                let (make, ty, cat2): (fn(IrValue, IrValue) -> IrOp, IrType, bool) = match op {
+                    0x78 => (IrOp::Shl, IrType::I32, false),
+                    0x79 => (IrOp::Shl, IrType::I64, true),
+                    0x7a => (IrOp::Shr, IrType::I32, false),
+                    0x7b => (IrOp::Shr, IrType::I64, true),
+                    0x7c => (IrOp::Ushr, IrType::I32, false),
+                    0x7d => (IrOp::Ushr, IrType::I64, true),
+                    0x7e => (IrOp::BitAnd, IrType::I32, false),
+                    0x7f => (IrOp::BitAnd, IrType::I64, true),
+                    0x80 => (IrOp::BitOr, IrType::I32, false),
+                    0x81 => (IrOp::BitOr, IrType::I64, true),
+                    0x82 => (IrOp::BitXor, IrType::I32, false),
+                    _ => (IrOp::BitXor, IrType::I64, true),
                 };
-                let value = self.hook(name, ty, Some(a), Some(b));
+                let value = self.emit_value(make(a, b), ty);
                 self.push_stack(value, cat2);
             }
             0x94..=0x98 => {
-                // lcmp/fcmpl/fcmpg/dcmpl/dcmpg -> I32 host compare.
+                // lcmp/fcmpl/fcmpg/dcmpl/dcmpg -> I32 three-way compare.
                 let (a, b) = self.pop_binary(pc)?;
-                let name = match op {
-                    0x94 => "lcmp",
-                    0x95 => "fcmpl",
-                    0x96 => "fcmpg",
-                    0x97 => "dcmpl",
-                    _ => "dcmpg",
-                };
-                let value = self.hook(name, IrType::I32, Some(a), Some(b));
+                let nan_greater = matches!(op, 0x96 | 0x98);
+                let value = self.emit_value(IrOp::CmpThreeWay(a, b, nan_greater), IrType::I32);
                 self.push_stack(value, false);
             }
             0x00 => {}
@@ -1441,9 +1452,9 @@ impl<'a> Lifter<'a> {
                     0x99 => IrOp::Eq(v, zero),
                     0x9a => IrOp::Ne(v, zero),
                     0x9b => IrOp::Lt(v, zero),
-                    0x9c => IrOp::Le(v, zero),
+                    0x9c => IrOp::Ge(v, zero),
                     0x9d => IrOp::Gt(v, zero),
-                    _ => IrOp::Ge(v, zero),
+                    _ => IrOp::Le(v, zero),
                 };
                 self.execute_branch(pc, next_pc, cmp)?;
             }
@@ -1631,28 +1642,79 @@ impl<'a> Lifter<'a> {
                 let result = self.hook("arraylength", IrType::I32, Some(value), None);
                 self.push_stack(result, false);
             }
-            // Conversions i2l..i2s lowered via deterministic host hooks
-            // with the exact result type/category of each conversion.
+            // Numeric conversions i2l..i2s lowered to first-class IR
+            // ops with the exact result type/category of each conversion.
             0x85..=0x93 => {
                 let value = self.pop(pc)?;
-                let (name, ty, cat2) = match op {
-                    0x85 => ("i2l", IrType::I64, true),
-                    0x86 => ("i2f", IrType::F64, false),
-                    0x87 => ("i2d", IrType::F64, true),
-                    0x88 => ("l2i", IrType::I32, false),
-                    0x89 => ("l2f", IrType::F64, false),
-                    0x8a => ("l2d", IrType::F64, true),
-                    0x8b => ("f2i", IrType::I32, false),
-                    0x8c => ("f2l", IrType::I64, true),
-                    0x8d => ("f2d", IrType::F64, true),
-                    0x8e => ("d2i", IrType::I32, false),
-                    0x8f => ("d2l", IrType::I64, true),
-                    0x90 => ("d2f", IrType::F64, false),
-                    0x91 => ("i2b", IrType::I32, false),
-                    0x92 => ("i2c", IrType::I32, false),
-                    _ => ("i2s", IrType::I32, false),
+                let (result, _ty, cat2) = match op {
+                    0x85 => (
+                        self.emit_value(IrOp::CastI32ToI64(value), IrType::I64),
+                        IrType::I64,
+                        true,
+                    ),
+                    0x86 => (
+                        self.emit_value(IrOp::CastI32ToF64(value), IrType::F64),
+                        IrType::F64,
+                        false,
+                    ),
+                    0x87 => (
+                        self.emit_value(IrOp::CastI32ToF64(value), IrType::F64),
+                        IrType::F64,
+                        true,
+                    ),
+                    0x88 => (
+                        self.emit_value(IrOp::CastI64ToI32(value), IrType::I32),
+                        IrType::I32,
+                        false,
+                    ),
+                    0x89 => (
+                        self.emit_value(IrOp::CastI64ToF64(value), IrType::F64),
+                        IrType::F64,
+                        false,
+                    ),
+                    0x8a => (
+                        self.emit_value(IrOp::CastI64ToF64(value), IrType::F64),
+                        IrType::F64,
+                        true,
+                    ),
+                    0x8b => (
+                        self.emit_value(IrOp::CastF64ToI32(value), IrType::I32),
+                        IrType::I32,
+                        false,
+                    ),
+                    0x8c => (
+                        self.emit_value(IrOp::CastF64ToI64(value), IrType::I64),
+                        IrType::I64,
+                        true,
+                    ),
+                    0x8d => (value, IrType::F64, true),
+                    0x8e => (
+                        self.emit_value(IrOp::CastF64ToI32(value), IrType::I32),
+                        IrType::I32,
+                        false,
+                    ),
+                    0x8f => (
+                        self.emit_value(IrOp::CastF64ToI64(value), IrType::I64),
+                        IrType::I64,
+                        true,
+                    ),
+                    0x90 => (value, IrType::F64, false),
+                    0x91 => (
+                        self.emit_value(IrOp::TruncByte(value), IrType::I32),
+                        IrType::I32,
+                        false,
+                    ),
+                    0x92 => (
+                        self.emit_value(IrOp::TruncChar(value), IrType::I32),
+                        IrType::I32,
+                        false,
+                    ),
+                    _ => (
+                        self.emit_value(IrOp::TruncShort(value), IrType::I32),
+                        IrType::I32,
+                        false,
+                    ),
                 };
-                let result = self.hook(name, ty, Some(value), None);
                 self.push_stack(result, cat2);
             }
             0xa8 | 0xc9 => {
@@ -2123,6 +2185,31 @@ pub fn lift_class_method(class: &ParsedClass, method_name: &str) -> Result<IrFun
         .find(|m| m.name == method_name && m.code.is_some())
         .or_else(|| class.method(method_name))
         .ok_or_else(|| ClassError::MethodNotFound(method_name.to_string()))?;
+    lift_selected_class_method(class, method)
+}
+
+/// Lifts the concrete method of `class` matching both `method_name` and
+/// exact JVM `descriptor` into verified SSA IR.
+pub fn lift_class_method_with_descriptor(
+    class: &ParsedClass,
+    method_name: &str,
+    descriptor: &str,
+) -> Result<IrFunc, ClassError> {
+    let method = class
+        .methods
+        .iter()
+        .find(|m| m.name == method_name && m.descriptor == descriptor)
+        .ok_or_else(|| {
+            ClassError::MethodNotFound(format!("{method_name}{descriptor}"))
+        })?;
+    lift_selected_class_method(class, method)
+}
+
+fn lift_selected_class_method(
+    class: &ParsedClass,
+    method: &ParsedMethod,
+) -> Result<IrFunc, ClassError> {
+    let method_name = method.name.as_str();
     let code_attr = method.code.as_ref().ok_or_else(|| ClassError::NoCode(method_name.to_string()))?;
     if code_attr.code.is_empty() {
         return Err(ClassError::Malformed("empty Code attribute".into()));

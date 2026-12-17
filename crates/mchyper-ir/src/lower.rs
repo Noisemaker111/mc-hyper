@@ -70,7 +70,8 @@ pub(crate) fn operands(op: &IrOp) -> Vec<IrValue> {
         | IrOp::Param(_)
         | IrOp::Jump(_)
         | IrOp::ListNew
-        | IrOp::RetVoid => Vec::new(),
+        | IrOp::RetVoid
+        | IrOp::ConstF64(_) => Vec::new(),
         IrOp::Add(a, b)
         | IrOp::Sub(a, b)
         | IrOp::Mul(a, b)
@@ -81,8 +82,31 @@ pub(crate) fn operands(op: &IrOp) -> Vec<IrValue> {
         | IrOp::Lt(a, b)
         | IrOp::Le(a, b)
         | IrOp::Gt(a, b)
-        | IrOp::Ge(a, b) => vec![a, b],
-        IrOp::ListLen(a) | IrOp::Ret(a) => vec![a],
+        | IrOp::Ge(a, b)
+        | IrOp::BitAnd(a, b)
+        | IrOp::BitOr(a, b)
+        | IrOp::BitXor(a, b)
+        | IrOp::Shl(a, b)
+        | IrOp::Shr(a, b)
+        | IrOp::Ushr(a, b)
+        | IrOp::FAdd(a, b)
+        | IrOp::FSub(a, b)
+        | IrOp::FMul(a, b)
+        | IrOp::FDiv(a, b)
+        | IrOp::CmpThreeWay(a, b, _) => vec![a, b],
+        IrOp::ListLen(a)
+        | IrOp::Ret(a)
+        | IrOp::Neg(a)
+        | IrOp::FNeg(a)
+        | IrOp::CastI32ToI64(a)
+        | IrOp::CastI64ToI32(a)
+        | IrOp::CastI32ToF64(a)
+        | IrOp::CastI64ToF64(a)
+        | IrOp::CastF64ToI32(a)
+        | IrOp::CastF64ToI64(a)
+        | IrOp::TruncByte(a)
+        | IrOp::TruncChar(a)
+        | IrOp::TruncShort(a) => vec![a],
         IrOp::BranchIf { cond, .. } => vec![cond],
         IrOp::ListPush { list, elem }
         | IrOp::ListContains { list, elem }
@@ -240,6 +264,29 @@ fn op_tag(op: &IrOp) -> (u64, u64, [u64; 2]) {
         IrOp::ListLen(_) => (23, 0, [0, 0]),
         IrOp::CallHost { hook_id, .. } => (24, u64::from(hook_id), [0, 0]),
         IrOp::RetVoid => (25, 0, [0, 0]),
+        IrOp::BitAnd(..) => (26, 0, [0, 0]),
+        IrOp::BitOr(..) => (27, 0, [0, 0]),
+        IrOp::BitXor(..) => (28, 0, [0, 0]),
+        IrOp::Shl(..) => (29, 0, [0, 0]),
+        IrOp::Shr(..) => (30, 0, [0, 0]),
+        IrOp::Ushr(..) => (31, 0, [0, 0]),
+        IrOp::Neg(..) => (32, 0, [0, 0]),
+        IrOp::ConstF64(_) => (33, 0, [0, 0]),
+        IrOp::FAdd(..) => (34, 0, [0, 0]),
+        IrOp::FSub(..) => (35, 0, [0, 0]),
+        IrOp::FMul(..) => (36, 0, [0, 0]),
+        IrOp::FDiv(..) => (37, 0, [0, 0]),
+        IrOp::FNeg(..) => (38, 0, [0, 0]),
+        IrOp::CastI32ToI64(..) => (39, 0, [0, 0]),
+        IrOp::CastI64ToI32(..) => (40, 0, [0, 0]),
+        IrOp::CastI32ToF64(..) => (41, 0, [0, 0]),
+        IrOp::CastI64ToF64(..) => (42, 0, [0, 0]),
+        IrOp::CastF64ToI32(..) => (43, 0, [0, 0]),
+        IrOp::CastF64ToI64(..) => (44, 0, [0, 0]),
+        IrOp::TruncByte(..) => (45, 0, [0, 0]),
+        IrOp::TruncChar(..) => (46, 0, [0, 0]),
+        IrOp::TruncShort(..) => (47, 0, [0, 0]),
+        IrOp::CmpThreeWay(_, _, nan_greater) => (48, u64::from(nan_greater), [0, 0]),
     }
 }
 

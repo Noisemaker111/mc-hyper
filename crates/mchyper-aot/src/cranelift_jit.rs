@@ -13,12 +13,15 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, UserFuncName, Value, types};
+use cranelift_codegen::ir::{
+    AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, UserFuncName, Value, types,
+};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module, default_libcall_names};
 use mchyper_ir::{IrFunc, IrOp, IrType, IrValue};
+use mchyper_jvmrt::heap::JValue;
 
 use crate::{CompileResult, CompileUnit, Compiler};
 
@@ -358,7 +361,19 @@ pub struct CompiledNativeFn {
     /// its native signature returns `i32` and `RetVoid` yields `0`, so
     /// `call_ctx_*` deterministically returns `Ok(0)`.
     ret_void_zero: bool,
+    /// True for the uniform scalar ABI emitted by
+    /// [`CraneliftCompiler::compile_scalar`]: all parameters and the
+    /// return value are marshaled through `u64` words via
+    /// [`CompiledNativeFn::call_native_jvalues`].
+    pub scalar_abi: bool,
+    /// Declared IR types of the parameters, in `Param(idx)` order.
+    pub param_types: Vec<IrType>,
 }
+
+// SAFETY: a `CompiledNativeFn` owns finalized, immutable JIT code and
+// its `JITModule` (whose executable memory provider is itself `Send`).
+// Moving the value between threads is sound; calls only read the code.
+unsafe impl Send for CompiledNativeFn {}
 
 impl fmt::Debug for CompiledNativeFn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -369,6 +384,8 @@ impl fmt::Debug for CompiledNativeFn {
             .field("has_ctx", &self.has_ctx)
             .field("param_count", &self.param_count)
             .field("ret_void_zero", &self.ret_void_zero)
+            .field("scalar_abi", &self.scalar_abi)
+            .field("param_types", &self.param_types)
             .finish_non_exhaustive()
     }
 }
@@ -381,6 +398,11 @@ impl CompiledNativeFn {
     }
 
     fn require_legacy(&self) -> Result<(), JitError> {
+        if self.scalar_abi {
+            return Err(JitError::UnsupportedOp(
+                "function uses the scalar ABI; use call_native_jvalues".into(),
+            ));
+        }
         if self.has_ctx {
             return Err(JitError::UnsupportedOp(
                 "function takes a ctx/parameter signature; use call_ctx_*".into(),
@@ -419,6 +441,11 @@ impl CompiledNativeFn {
     }
 
     fn require_ctx(&self, params: usize) -> Result<(), JitError> {
+        if self.scalar_abi {
+            return Err(JitError::UnsupportedOp(
+                "function uses the scalar ABI; use call_native_jvalues".into(),
+            ));
+        }
         if !self.has_ctx || self.param_count != params {
             return Err(JitError::UnsupportedOp(format!(
                 "function compiled with {} i32 params (ctx={}); call_ctx_{params} does not match",
@@ -485,16 +512,74 @@ impl CompiledNativeFn {
             unsafe { std::mem::transmute(self.code_ptr) };
         Ok(f(ctx, p0, p1, p2, p3))
     }
+
+    /// Calls a scalar-ABI native function with mixed `JValue` arguments
+    /// (`I32`/`I64`/`F64`/`Bool` up to 4 params) and returns the typed
+    /// `JValue` result (`None` for `Void`).
+    pub fn call_native_jvalues(
+        &self,
+        ctx: *mut (),
+        args: &[JValue],
+    ) -> Result<Option<JValue>, JitError> {
+        if !self.scalar_abi {
+            return Err(JitError::UnsupportedOp(
+                "call_native_jvalues requires a scalar-ABI compiled function".into(),
+            ));
+        }
+        if args.len() != self.param_types.len() {
+            return Err(JitError::TypeMismatch(format!(
+                "native call expects {} args, got {}",
+                self.param_types.len(),
+                args.len()
+            )));
+        }
+        let mut words = [0u64; 4];
+        for (i, (ty, arg)) in self.param_types.iter().zip(args).enumerate() {
+            words[i] = match (ty, arg) {
+                (IrType::Bool, JValue::I32(x)) => u64::from(*x != 0),
+                (IrType::Bool, JValue::I64(x)) => u64::from(*x != 0),
+                (IrType::Bool, JValue::Null) => 0,
+                (IrType::I32, JValue::I32(x)) => u64::from(*x as u32),
+                (IrType::Ref, JValue::I32(x)) => u64::from(*x as u32),
+                (IrType::Ref, JValue::Ref(handle)) => u64::from(handle.0 as u32),
+                (IrType::Ref, JValue::Null) => 0,
+                (IrType::I64, JValue::I64(x)) => *x as u64,
+                (IrType::I64, JValue::I32(x)) => i64::from(*x) as u64,
+                (IrType::F64, JValue::F64(x)) => x.to_bits(),
+                (expected, actual) => {
+                    return Err(JitError::TypeMismatch(format!(
+                        "arg {i}: expected {expected:?}, got {actual:?}"
+                    )));
+                }
+            };
+        }
+        // SAFETY: module is alive (owned by self); scalar-ABI functions
+        // have the fixed extern "C" signature below and finalized code.
+        let f: extern "C" fn(*mut (), u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(self.code_ptr) };
+        let raw = f(ctx, words[0], words[1], words[2], words[3]);
+        let result = match self.ret {
+            IrType::Void => None,
+            IrType::Bool => Some(JValue::I32(i32::from(raw != 0))),
+            IrType::I32 | IrType::Ref => Some(JValue::I32(raw as u32 as i32)),
+            IrType::I64 => Some(JValue::I64(raw as i64)),
+            IrType::F64 => Some(JValue::F64(f64::from_bits(raw))),
+        };
+        Ok(result)
+    }
 }
 
 /// How the native signature is chosen for one compilation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum SigMode {
     /// Infer from the function: legacy `()` signature when it takes no
     /// parameters and calls no host hooks, `ctx` signature otherwise.
     Inferred,
     /// Always `extern "C" fn(ctx, p0, ...) -> ret` with this many params.
     WithCtx(usize),
+    /// Uniform scalar ABI: `extern "C" fn(ctx, u64 x4) -> u64` where
+    /// each `u64` carries the raw bits of one declared IR parameter.
+    Scalar(Vec<IrType>),
 }
 
 struct Analysis {
@@ -532,8 +617,31 @@ fn operands_of(op: &IrOp) -> [Option<IrValue>; 2] {
         | IrOp::Lt(a, b)
         | IrOp::Le(a, b)
         | IrOp::Gt(a, b)
-        | IrOp::Ge(a, b) => [Some(*a), Some(*b)],
-        IrOp::Ret(v) | IrOp::ListLen(v) => [Some(*v), None],
+        | IrOp::Ge(a, b)
+        | IrOp::BitAnd(a, b)
+        | IrOp::BitOr(a, b)
+        | IrOp::BitXor(a, b)
+        | IrOp::Shl(a, b)
+        | IrOp::Shr(a, b)
+        | IrOp::Ushr(a, b)
+        | IrOp::FAdd(a, b)
+        | IrOp::FSub(a, b)
+        | IrOp::FMul(a, b)
+        | IrOp::FDiv(a, b)
+        | IrOp::CmpThreeWay(a, b, _) => [Some(*a), Some(*b)],
+        IrOp::Ret(v)
+        | IrOp::ListLen(v)
+        | IrOp::Neg(v)
+        | IrOp::FNeg(v)
+        | IrOp::CastI32ToI64(v)
+        | IrOp::CastI64ToI32(v)
+        | IrOp::CastI32ToF64(v)
+        | IrOp::CastI64ToF64(v)
+        | IrOp::CastF64ToI32(v)
+        | IrOp::CastF64ToI64(v)
+        | IrOp::TruncByte(v)
+        | IrOp::TruncChar(v)
+        | IrOp::TruncShort(v) => [Some(*v), None],
         IrOp::ListPush { list, elem }
         | IrOp::ListContains { list, elem }
         | IrOp::ListIndexOf { list, elem } => [Some(*list), Some(*elem)],
@@ -763,14 +871,38 @@ impl CraneliftCompiler {
         self.compile_impl(func, SigMode::WithCtx(param_count))
     }
 
+    /// Compiles `func` with the uniform scalar ABI
+    /// `extern "C" fn(ctx: *mut (), u64 x4) -> u64`, where each `u64`
+    /// carries the raw bits of one declared parameter type
+    /// (`Bool`/`I32`/`I64`/`F64`/`Ref`, up to 4 params). Call via
+    /// [`CompiledNativeFn::call_native_jvalues`].
+    pub fn compile_scalar(
+        &self,
+        func: &IrFunc,
+        param_types: &[IrType],
+    ) -> Result<CompiledNativeFn, JitError> {
+        if param_types.len() > 4 {
+            return Err(JitError::UnsupportedOp(format!(
+                "param count {} exceeds supported maximum 4",
+                param_types.len()
+            )));
+        }
+        self.compile_impl(func, SigMode::Scalar(param_types.to_vec()))
+    }
+
     fn compile_impl(&self, func: &IrFunc, mode: SigMode) -> Result<CompiledNativeFn, JitError> {
         let analysis = analyze(func)?;
-        let (has_ctx, param_count) = match mode {
-            SigMode::WithCtx(n) => (true, n),
+        let (has_ctx, param_count, scalar_abi, param_types, synthetic_void_ret) = match mode {
+            SigMode::WithCtx(n) => (true, n, false, vec![IrType::I32; n], true),
             SigMode::Inferred if analysis.max_param.is_some() || analysis.uses_host => {
-                (true, analysis.max_param.map_or(0, |m| m + 1))
+                let n = analysis.max_param.map_or(0, |m| m + 1);
+                (true, n, false, vec![IrType::I32; n], false)
             }
-            SigMode::Inferred => (false, 0),
+            SigMode::Inferred => (false, 0, false, Vec::new(), false),
+            SigMode::Scalar(params) => {
+                let n = params.len();
+                (true, n, true, params, false)
+            }
         };
         if let Some(max) = analysis.max_param
             && max >= param_count
@@ -779,6 +911,27 @@ impl CraneliftCompiler {
                 "Param({max}) used but signature carries {param_count} params in `{}`",
                 func.name
             )));
+        }
+        if scalar_abi {
+            for block in &func.blocks {
+                for inst in &block.insts {
+                    if let IrOp::Param(idx) = inst.op {
+                        let idx = usize::try_from(idx).unwrap_or(usize::MAX);
+                        let Some(expected) = param_types.get(idx).copied() else {
+                            return Err(JitError::UnsupportedOp(format!(
+                                "Param({idx}) has no scalar signature parameter in `{}`",
+                                func.name
+                            )));
+                        };
+                        if inst.ty != expected {
+                            return Err(JitError::TypeMismatch(format!(
+                                "Param({idx}) declared {:?}, scalar signature has {:?}",
+                                inst.ty, expected
+                            )));
+                        }
+                    }
+                }
+            }
         }
         let hooks = snapshot_host_hooks();
         let fallback = snapshot_host_fallback();
@@ -792,7 +945,7 @@ impl CraneliftCompiler {
         }
         // Void functions under an explicit ctx signature return a
         // synthetic i32 0 on RetVoid so call_ctx_* yields Ok(0).
-        let ret_void_zero = matches!(mode, SigMode::WithCtx(_)) && func.ret == IrType::Void;
+        let ret_void_zero = synthetic_void_ret && func.ret == IrType::Void;
         let effective_ret = if ret_void_zero {
             IrType::I32
         } else {
@@ -831,14 +984,22 @@ impl CraneliftCompiler {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let sym = format!("mchyper_{n}");
         let mut sig = module.make_signature();
-        if has_ctx {
+        if scalar_abi {
             sig.params.push(AbiParam::new(pointer_ty));
-            for _ in 0..param_count {
-                sig.params.push(AbiParam::new(types::I32));
+            for _ in 0..4 {
+                sig.params.push(AbiParam::new(types::I64));
             }
-        }
-        if let Some(ret_ty) = ret_type(effective_ret)? {
-            sig.returns.push(AbiParam::new(ret_ty));
+            sig.returns.push(AbiParam::new(types::I64));
+        } else {
+            if has_ctx {
+                sig.params.push(AbiParam::new(pointer_ty));
+                for _ in 0..param_count {
+                    sig.params.push(AbiParam::new(types::I32));
+                }
+            }
+            if let Some(ret_ty) = ret_type(effective_ret)? {
+                sig.returns.push(AbiParam::new(ret_ty));
+            }
         }
         let func_id = module
             .declare_function(&sym, Linkage::Local, &sig)
@@ -891,8 +1052,14 @@ impl CraneliftCompiler {
             let mut param_vals: Vec<Value> = Vec::new();
             if has_ctx {
                 ctx_val = Some(bcx.append_block_param(entry_block, pointer_ty));
-                for _ in 0..param_count {
-                    param_vals.push(bcx.append_block_param(entry_block, types::I32));
+                if scalar_abi {
+                    for _ in 0..4 {
+                        param_vals.push(bcx.append_block_param(entry_block, types::I64));
+                    }
+                } else {
+                    for _ in 0..param_count {
+                        param_vals.push(bcx.append_block_param(entry_block, types::I32));
+                    }
                 }
             }
 
@@ -907,6 +1074,8 @@ impl CraneliftCompiler {
                     param_vals: &param_vals,
                     func_ret: func.ret,
                     ret_void_zero,
+                    scalar_abi,
+                    param_count,
                 };
                 for (block, cblock) in func.blocks.iter().zip(&ordered_blocks) {
                     lowerer.bcx.switch_to_block(*cblock);
@@ -940,6 +1109,8 @@ impl CraneliftCompiler {
             has_ctx,
             param_count,
             ret_void_zero,
+            scalar_abi,
+            param_types,
         })
     }
 }
@@ -967,6 +1138,8 @@ struct Lowerer<'a, 'b> {
     param_vals: &'b [Value],
     func_ret: IrType,
     ret_void_zero: bool,
+    scalar_abi: bool,
+    param_count: usize,
 }
 
 impl Lowerer<'_, '_> {
@@ -1135,6 +1308,41 @@ impl Lowerer<'_, '_> {
         self.bcx.ins().select(b_is_zero, zero, guarded)
     }
 
+    /// Coerces an integer-like operand to `target` width (`Bool`/`I32`/
+    /// `I64`/`Ref`), preserving low bits for narrowing and extending
+    /// signed values when widening.
+    fn coerce_int_width(
+        &mut self,
+        from: IrType,
+        value: Value,
+        target: IrType,
+    ) -> Result<Value, JitError> {
+        if from == target || cranelift_type(from)? == cranelift_type(target)? {
+            return Ok(value);
+        }
+        let out = match (from, target) {
+            (IrType::Bool, IrType::I32) => self.bcx.ins().uextend(types::I32, value),
+            (IrType::Bool, IrType::I64) => self.bcx.ins().uextend(types::I64, value),
+            (IrType::I32, IrType::I64) | (IrType::Ref, IrType::I64) => {
+                self.bcx.ins().sextend(types::I64, value)
+            }
+            (IrType::I64, IrType::I32) | (IrType::I64, IrType::Ref) => {
+                self.bcx.ins().ireduce(types::I32, value)
+            }
+            (IrType::Bool, IrType::Ref) => self.bcx.ins().uextend(types::I32, value),
+            (IrType::I64, IrType::Bool) => self.bcx.ins().ireduce(types::I8, value),
+            (IrType::I32, IrType::Bool) | (IrType::Ref, IrType::Bool) => {
+                self.bcx.ins().ireduce(types::I8, value)
+            }
+            (other_from, other_target) => {
+                return Err(JitError::TypeMismatch(format!(
+                    "cannot coerce {other_from:?} to {other_target:?}"
+                )));
+            }
+        };
+        Ok(out)
+    }
+
     fn lower(&mut self, inst: &mchyper_ir::IrInst) -> Result<(), JitError> {
         match inst.op {
             IrOp::ConstBool(b) => {
@@ -1159,14 +1367,45 @@ impl Lowerer<'_, '_> {
                 let v = self.bcx.ins().iconst(types::I64, x);
                 self.define(inst.result, v)?;
             }
+            IrOp::ConstF64(bits) => {
+                self.require_ty(inst.ty, IrType::F64, "ConstF64")?;
+                let raw = self.bcx.ins().iconst(types::I64, bits as i64);
+                let v = self.bcx.ins().bitcast(types::F64, MemFlagsData::new(), raw);
+                self.define(inst.result, v)?;
+            }
             IrOp::Param(idx) => {
                 let idx = usize::try_from(idx).unwrap_or(usize::MAX);
+                if self.scalar_abi {
+                    if idx >= self.param_count {
+                        return Err(JitError::UnsupportedOp(format!(
+                            "Param({idx}) has no scalar signature parameter"
+                        )));
+                    }
+                    let raw = self.param_vals.get(idx).copied().ok_or_else(|| {
+                        JitError::UnsupportedOp(format!(
+                            "Param({idx}) has no signature parameter"
+                        ))
+                    })?;
+                    let v = match inst.ty {
+                        IrType::I32 | IrType::Ref => self.bcx.ins().ireduce(types::I32, raw),
+                        IrType::Bool => self.bcx.ins().ireduce(types::I8, raw),
+                        IrType::I64 => raw,
+                        IrType::F64 => self.bcx.ins().bitcast(types::F64, MemFlagsData::new(), raw),
+                        other => {
+                            return Err(JitError::TypeMismatch(format!(
+                                "Param declared unsupported scalar type {other:?}"
+                            )));
+                        }
+                    };
+                    self.define(inst.result, v)?;
+                    return Ok(());
+                }
                 let value = self.param_vals.get(idx).copied().ok_or_else(|| {
                     JitError::UnsupportedOp(format!("Param({idx}) has no signature parameter"))
                 })?;
-                // Signature params are i32 words; Bool narrows to i8,
-                // I64 sign-extends from the i32 word, Ref/I32 pass
-                // through. F64 params cannot cross this ABI: reject.
+                // Legacy ctx signature params are i32 words; Bool
+                // narrows to i8, I64 sign-extends from the i32 word,
+                // Ref/I32 pass through. F64 params cannot cross this ABI.
                 let v = match inst.ty {
                     IrType::I32 | IrType::Ref => value,
                     IrType::Bool => self.bcx.ins().ireduce(types::I8, value),
@@ -1307,6 +1546,240 @@ impl Lowerer<'_, '_> {
                 };
                 self.define(inst.result, v)?;
             }
+            IrOp::BitAnd(a, b)
+            | IrOp::BitOr(a, b)
+            | IrOp::BitXor(a, b)
+            | IrOp::Shl(a, b)
+            | IrOp::Shr(a, b)
+            | IrOp::Ushr(a, b) => {
+                if !matches!(inst.ty, IrType::I32 | IrType::I64) {
+                    return Err(JitError::TypeMismatch(format!(
+                        "bitwise/shift result type {:?}",
+                        inst.ty
+                    )));
+                }
+                let (ta, av) = self.operand(a)?;
+                let (tb, bv) = self.operand(b)?;
+                if !matches!(ta, IrType::I32 | IrType::I64 | IrType::Ref | IrType::Bool)
+                    || !matches!(tb, IrType::I32 | IrType::I64 | IrType::Ref | IrType::Bool)
+                {
+                    return Err(JitError::TypeMismatch(format!(
+                        "bitwise/shift operands {ta:?} and {tb:?}"
+                    )));
+                }
+                let av = self.coerce_int_width(ta, av, inst.ty)?;
+                let v = match inst.op {
+                    IrOp::BitAnd(..) | IrOp::BitOr(..) | IrOp::BitXor(..) => {
+                        let b_ty = if inst.ty == IrType::I64 {
+                            IrType::I64
+                        } else {
+                            IrType::I32
+                        };
+                        let bv = self.coerce_int_width(tb, bv, b_ty)?;
+                        match inst.op {
+                            IrOp::BitAnd(..) => self.bcx.ins().band(av, bv),
+                            IrOp::BitOr(..) => self.bcx.ins().bor(av, bv),
+                            _ => self.bcx.ins().bxor(av, bv),
+                        }
+                    }
+                    _ => {
+                        let bv = self.coerce_int_width(tb, bv, inst.ty)?;
+                        let (mask, cl_ty) = if inst.ty == IrType::I64 {
+                            (0x3f_i64, types::I64)
+                        } else {
+                            (0x1f_i64, types::I32)
+                        };
+                        let mask = self.bcx.ins().iconst(cl_ty, mask);
+                        let amt = self.bcx.ins().band(bv, mask);
+                        match inst.op {
+                            IrOp::Shl(..) => self.bcx.ins().ishl(av, amt),
+                            IrOp::Shr(..) => self.bcx.ins().sshr(av, amt),
+                            _ => self.bcx.ins().ushr(av, amt),
+                        }
+                    }
+                };
+                self.define(inst.result, v)?;
+            }
+            IrOp::Neg(a) => {
+                if !matches!(inst.ty, IrType::I32 | IrType::I64) {
+                    return Err(JitError::TypeMismatch(format!(
+                        "Neg result type {:?}",
+                        inst.ty
+                    )));
+                }
+                let (ta, av) = self.operand(a)?;
+                let av = self.coerce_int_width(ta, av, inst.ty)?;
+                let v = self.bcx.ins().ineg(av);
+                self.define(inst.result, v)?;
+            }
+            IrOp::FAdd(a, b) | IrOp::FSub(a, b) | IrOp::FMul(a, b) | IrOp::FDiv(a, b) => {
+                self.require_ty(inst.ty, IrType::F64, "float arithmetic result")?;
+                let (ta, av) = self.operand(a)?;
+                let (tb, bv) = self.operand(b)?;
+                if ta != IrType::F64 || tb != IrType::F64 {
+                    return Err(JitError::TypeMismatch(format!(
+                        "float arithmetic operands {ta:?} and {tb:?}"
+                    )));
+                }
+                let v = match inst.op {
+                    IrOp::FAdd(..) => self.bcx.ins().fadd(av, bv),
+                    IrOp::FSub(..) => self.bcx.ins().fsub(av, bv),
+                    IrOp::FMul(..) => self.bcx.ins().fmul(av, bv),
+                    _ => self.bcx.ins().fdiv(av, bv),
+                };
+                self.define(inst.result, v)?;
+            }
+            IrOp::FNeg(a) => {
+                self.require_ty(inst.ty, IrType::F64, "FNeg result")?;
+                let (ta, av) = self.operand(a)?;
+                if ta != IrType::F64 {
+                    return Err(JitError::TypeMismatch(format!(
+                        "FNeg operand {ta:?}"
+                    )));
+                }
+                let v = self.bcx.ins().fneg(av);
+                self.define(inst.result, v)?;
+            }
+            IrOp::CastI32ToI64(a) => {
+                self.require_ty(inst.ty, IrType::I64, "CastI32ToI64")?;
+                let (ta, av) = self.operand(a)?;
+                if !matches!(ta, IrType::I32 | IrType::Ref | IrType::Bool) {
+                    return Err(JitError::TypeMismatch(format!(
+                        "CastI32ToI64 operand {ta:?}"
+                    )));
+                }
+                let av = if ta == IrType::Bool {
+                    self.bcx.ins().uextend(types::I32, av)
+                } else {
+                    av
+                };
+                let v = self.bcx.ins().sextend(types::I64, av);
+                self.define(inst.result, v)?;
+            }
+            IrOp::CastI64ToI32(a) => {
+                self.require_ty(inst.ty, IrType::I32, "CastI64ToI32")?;
+                let (ta, av) = self.operand(a)?;
+                if ta != IrType::I64 {
+                    return Err(JitError::TypeMismatch(format!(
+                        "CastI64ToI32 operand {ta:?}"
+                    )));
+                }
+                let v = self.bcx.ins().ireduce(types::I32, av);
+                self.define(inst.result, v)?;
+            }
+            IrOp::CastI32ToF64(a) => {
+                self.require_ty(inst.ty, IrType::F64, "CastI32ToF64")?;
+                let (ta, av) = self.operand(a)?;
+                let av = if ta == IrType::I32 || ta == IrType::Ref {
+                    av
+                } else if ta == IrType::Bool {
+                    self.bcx.ins().uextend(types::I32, av)
+                } else {
+                    return Err(JitError::TypeMismatch(format!(
+                        "CastI32ToF64 operand {ta:?}"
+                    )));
+                };
+                let v = self.bcx.ins().fcvt_from_sint(types::F64, av);
+                self.define(inst.result, v)?;
+            }
+            IrOp::CastI64ToF64(a) => {
+                self.require_ty(inst.ty, IrType::F64, "CastI64ToF64")?;
+                let (ta, av) = self.operand(a)?;
+                if ta != IrType::I64 {
+                    return Err(JitError::TypeMismatch(format!(
+                        "CastI64ToF64 operand {ta:?}"
+                    )));
+                }
+                let v = self.bcx.ins().fcvt_from_sint(types::F64, av);
+                self.define(inst.result, v)?;
+            }
+            IrOp::CastF64ToI32(a) => {
+                self.require_ty(inst.ty, IrType::I32, "CastF64ToI32")?;
+                let (ta, av) = self.operand(a)?;
+                if ta != IrType::F64 {
+                    return Err(JitError::TypeMismatch(format!(
+                        "CastF64ToI32 operand {ta:?}"
+                    )));
+                }
+                let v = self.bcx.ins().fcvt_to_sint_sat(types::I32, av);
+                self.define(inst.result, v)?;
+            }
+            IrOp::CastF64ToI64(a) => {
+                self.require_ty(inst.ty, IrType::I64, "CastF64ToI64")?;
+                let (ta, av) = self.operand(a)?;
+                if ta != IrType::F64 {
+                    return Err(JitError::TypeMismatch(format!(
+                        "CastF64ToI64 operand {ta:?}"
+                    )));
+                }
+                let v = self.bcx.ins().fcvt_to_sint_sat(types::I64, av);
+                self.define(inst.result, v)?;
+            }
+            IrOp::TruncByte(a) | IrOp::TruncChar(a) | IrOp::TruncShort(a) => {
+                self.require_ty(inst.ty, IrType::I32, "Trunc*")?;
+                let (ta, av) = self.operand(a)?;
+                let av = if ta == IrType::I32 || ta == IrType::Ref {
+                    av
+                } else if ta == IrType::Bool {
+                    self.bcx.ins().uextend(types::I32, av)
+                } else {
+                    return Err(JitError::TypeMismatch(format!(
+                        "Trunc* operand {ta:?}"
+                    )));
+                };
+                let v = match inst.op {
+                    IrOp::TruncByte(..) => {
+                        let narrow = self.bcx.ins().ireduce(types::I8, av);
+                        self.bcx.ins().sextend(types::I32, narrow)
+                    }
+                    IrOp::TruncChar(..) => {
+                        let narrow = self.bcx.ins().ireduce(types::I16, av);
+                        self.bcx.ins().uextend(types::I32, narrow)
+                    }
+                    _ => {
+                        let narrow = self.bcx.ins().ireduce(types::I16, av);
+                        self.bcx.ins().sextend(types::I32, narrow)
+                    }
+                };
+                self.define(inst.result, v)?;
+            }
+            IrOp::CmpThreeWay(a, b, nan_greater) => {
+                self.require_ty(inst.ty, IrType::I32, "CmpThreeWay result")?;
+                let (ta, mut av) = self.operand(a)?;
+                let (tb, mut bv) = self.operand(b)?;
+                let one = self.bcx.ins().iconst(types::I32, 1);
+                let minus_one = self.bcx.ins().iconst(types::I32, -1);
+                let zero = self.bcx.ins().iconst(types::I32, 0);
+                let v = if ta == IrType::F64 || tb == IrType::F64 {
+                    if ta != IrType::F64 || tb != IrType::F64 {
+                        return Err(JitError::TypeMismatch(format!(
+                            "CmpThreeWay operands {ta:?} and {tb:?}"
+                        )));
+                    }
+                    let unord = self.bcx.ins().fcmp(FloatCC::Unordered, av, bv);
+                    let lt = self.bcx.ins().fcmp(FloatCC::LessThan, av, bv);
+                    let gt = self.bcx.ins().fcmp(FloatCC::GreaterThan, av, bv);
+                    let nan_val =
+                        self.bcx
+                            .ins()
+                            .iconst(types::I32, i64::from(if nan_greater { 1 } else { -1 }));
+                    let inner = self.bcx.ins().select(gt, one, zero);
+                    let ordered = self.bcx.ins().select(lt, minus_one, inner);
+                    self.bcx.ins().select(unord, nan_val, ordered)
+                } else if let Some(compute_ty) = wider_int_type(ta, tb) {
+                    av = self.widen_int(ta, av, compute_ty);
+                    bv = self.widen_int(tb, bv, compute_ty);
+                    let lt = self.bcx.ins().icmp(IntCC::SignedLessThan, av, bv);
+                    let gt = self.bcx.ins().icmp(IntCC::SignedGreaterThan, av, bv);
+                    let inner = self.bcx.ins().select(gt, one, zero);
+                    self.bcx.ins().select(lt, minus_one, inner)
+                } else {
+                    return Err(JitError::TypeMismatch(format!(
+                        "CmpThreeWay operands {ta:?} and {tb:?}"
+                    )));
+                };
+                self.define(inst.result, v)?;
+            }
             IrOp::Jump(target) => {
                 let block = self.block_of(target)?;
                 self.bcx.ins().jump(block, &[]);
@@ -1352,7 +1825,22 @@ impl Lowerer<'_, '_> {
                         self.func_ret
                     )));
                 };
-                self.bcx.ins().return_(&[out]);
+                if self.scalar_abi {
+                    let packed = match self.func_ret {
+                        IrType::Bool => self.bcx.ins().uextend(types::I64, out),
+                        IrType::I32 | IrType::Ref => self.bcx.ins().sextend(types::I64, out),
+                        IrType::I64 => out,
+                        IrType::F64 => self.bcx.ins().bitcast(types::I64, MemFlagsData::new(), out),
+                        IrType::Void => {
+                            return Err(JitError::TypeMismatch(
+                                "Ret value in Void scalar function".into(),
+                            ));
+                        }
+                    };
+                    self.bcx.ins().return_(&[packed]);
+                } else {
+                    self.bcx.ins().return_(&[out]);
+                }
             }
             IrOp::RetVoid => {
                 if self.func_ret != IrType::Void {
@@ -1361,7 +1849,10 @@ impl Lowerer<'_, '_> {
                         self.func_ret
                     )));
                 }
-                if self.ret_void_zero {
+                if self.scalar_abi {
+                    let zero = self.bcx.ins().iconst(types::I64, 0);
+                    self.bcx.ins().return_(&[zero]);
+                } else if self.ret_void_zero {
                     // Void under compile_with_ctx: native signature
                     // returns i32, and RetVoid yields 0 so call_ctx_*
                     // returns Ok(0) cleanly.

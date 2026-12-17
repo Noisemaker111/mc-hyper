@@ -254,6 +254,9 @@ pub struct LoadedClass {
     pub vtable: BTreeMap<(String, String), String>,
     /// Parsed `BootstrapMethods` class attribute (empty when absent).
     pub bootstrap_methods: Vec<BootstrapMethod>,
+    /// Raw `.class` bytes this class was loaded from, preserved for
+    /// native/AOT executors that re-lift methods on demand.
+    pub raw_bytes: Option<Arc<[u8]>>,
 }
 
 /// Per-frame bytecode step budget; exceeding it fails closed.
@@ -481,6 +484,84 @@ fn default_value(descriptor: &str) -> JValue {
         Some('F') | Some('D') => JValue::F64(0.0),
         _ => JValue::Null,
     }
+}
+
+/// Places call arguments into JVM local slots: `long`/`double` values
+/// occupy two consecutive slots, matching the descriptor layout used by
+/// explicit and implicit `lload`/`dload` instructions.
+fn bind_locals(
+    descriptor: &str,
+    args: &[JValue],
+    max_locals: usize,
+    is_static: bool,
+) -> Result<Vec<JValue>, ClassLoadError> {
+    let bytes = descriptor.as_bytes();
+    if bytes.first() != Some(&b'(') {
+        return Err(invalid(format!("bad method descriptor: {descriptor}")));
+    }
+    let mut locals = vec![JValue::Null; max_locals];
+    let mut i = 1_usize;
+    let mut arg_index = 0_usize;
+    let mut slot = 0_usize;
+    if !is_static {
+        if slot >= locals.len() {
+            locals.resize(1, JValue::Null);
+        }
+        if let Some(&receiver) = args.first() {
+            locals[0] = receiver;
+        }
+        arg_index = 1;
+        slot = 1;
+    }
+    while i < bytes.len() && bytes[i] != b')' {
+        let width = match bytes[i] {
+            b'[' => {
+                while i < bytes.len() && bytes[i] == b'[' {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'L' {
+                    while i < bytes.len() && bytes[i] != b';' {
+                        i += 1;
+                    }
+                }
+                i += 1;
+                1
+            }
+            b'L' => {
+                while i < bytes.len() && bytes[i] != b';' {
+                    i += 1;
+                }
+                i += 1;
+                1
+            }
+            b'J' | b'D' => {
+                i += 1;
+                2
+            }
+            b'Z' | b'B' | b'C' | b'S' | b'I' | b'F' => {
+                i += 1;
+                1
+            }
+            other => {
+                return Err(invalid(format!(
+                    "bad descriptor byte {} in {descriptor}",
+                    other as char
+                )));
+            }
+        };
+        if slot >= locals.len() {
+            locals.resize(slot + 1, JValue::Null);
+        }
+        if let Some(&value) = args.get(arg_index) {
+            locals[slot] = value;
+        }
+        arg_index += 1;
+        slot += width;
+    }
+    if i >= bytes.len() {
+        return Err(invalid(format!("unterminated descriptor: {descriptor}")));
+    }
+    Ok(locals)
 }
 
 /// Number of argument values in a method descriptor (wide types are
@@ -851,6 +932,7 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
         instance_field_slots,
         vtable,
         bootstrap_methods,
+        raw_bytes: Some(Arc::from(bytes)),
     })
 }
 
@@ -870,6 +952,27 @@ struct LayoutEntry {
 
 /// Lazy resolver for an external static field (e.g. `Direction.NORTH`).
 pub type StaticFieldShimFn = Arc<dyn Fn(&mut McRuntime) -> JValue + Send + Sync>;
+
+/// Native-first executor attached to [`ModClassLoader`]. Called at the
+/// top of static method frames; returning `Some` bypasses the bytecode
+/// interpreter entirely (returning `None` falls back to bytecode).
+pub trait NativeMethodExecutor: Send {
+    /// Attempts to execute a static method natively from raw class
+    /// bytes. `Some(Ok(result))` is the native result, `Some(Err(_))`
+    /// a hard native error, and `None` a clean fallback to the bytecode
+    /// interpreter.
+    fn try_execute_static(
+        &mut self,
+        class_name: &str,
+        class_bytes: &[u8],
+        method_name: &str,
+        descriptor: &str,
+        args: &[JValue],
+    ) -> Option<Result<Option<JValue>, ClassLoadError>>;
+
+    /// Returns `(compiled_methods, native_hits, fallback_misses)`.
+    fn stats(&self) -> (u64, u64, u64);
+}
 
 /// The class loader: loaded classes, their static store, native
 /// shims, and initialization state.
@@ -892,6 +995,7 @@ pub struct ModClassLoader {
     platform_index: Option<Arc<PlatformClassIndex>>,
     platform_loaded: BTreeSet<String>,
     lazy_loaded_count: usize,
+    native_executor: Option<Box<dyn NativeMethodExecutor>>,
 }
 
 impl ModClassLoader {
@@ -907,6 +1011,19 @@ impl ModClassLoader {
     /// external owners that have no registered native shim.
     pub fn set_platform_index(&mut self, index: Arc<PlatformClassIndex>) {
         self.platform_index = Some(index);
+    }
+
+    /// Attaches the native-first static method executor.
+    pub fn set_native_executor(&mut self, exec: Box<dyn NativeMethodExecutor>) {
+        self.native_executor = Some(exec);
+    }
+
+    /// Returns `(compiled_methods, native_hits, fallback_misses)` for
+    /// the attached native executor, or all zeros when none is attached.
+    pub fn native_exec_stats(&self) -> (u64, u64, u64) {
+        self.native_executor
+            .as_ref()
+            .map_or((0, 0, 0), |exec| exec.stats())
     }
 
     /// Number of classes pulled lazily from the attached platform
@@ -2711,6 +2828,22 @@ impl ModClassLoader {
         args_in: &[JValue],
         rt: &mut McRuntime,
     ) -> Result<Option<JValue>, ClassLoadError> {
+        if method.is_static
+            && let Some(raw_bytes) = self
+                .classes
+                .get(defining_class)
+                .and_then(|class| class.raw_bytes.clone())
+            && let Some(executor) = self.native_executor.as_mut()
+            && let Some(result) = executor.try_execute_static(
+                defining_class,
+                &raw_bytes,
+                &method.name,
+                &method.descriptor,
+                args_in,
+            )
+        {
+            return result;
+        }
         let (cp, bootstrap_methods): (Vec<CpEntry>, Vec<BootstrapMethod>) = self
             .classes
             .get(defining_class)
@@ -2720,9 +2853,12 @@ impl ModClassLoader {
         let exception_table = method.exception_table.clone();
         let frame_desc = method.descriptor.clone();
         let frame_name = method.name.clone();
-        let mut locals: Vec<JValue> =
-            vec![JValue::Null; usize::from(method.max_locals).max(args_in.len())];
-        locals[..args_in.len()].copy_from_slice(args_in);
+        let mut locals = bind_locals(
+            &method.descriptor,
+            args_in,
+            usize::from(method.max_locals),
+            method.is_static,
+        )?;
         let mut stack: Vec<JValue> = Vec::new();
         let mut pc = 0_usize;
         let mut steps: u64 = 0;
@@ -2779,7 +2915,13 @@ impl ModClassLoader {
                     stack.push(local_get(&locals, index));
                 }
                 0x1A..=0x2D => {
-                    let index = usize::from((op - 0x1A) % 4);
+                    let offset = op - 0x1A;
+                    let group = offset / 4;
+                    let mut index = usize::from(offset % 4);
+                    if group == 1 || group == 3 {
+                        // `lload_*` and `dload_*` index category-2 slots.
+                        index *= 2;
+                    }
                     stack.push(local_get(&locals, index));
                 }
                 0x2E..=0x35 => {
@@ -2812,7 +2954,13 @@ impl ModClassLoader {
                     local_set(&mut locals, index, value);
                 }
                 0x3B..=0x4E => {
-                    let index = usize::from((op - 0x3B) % 4);
+                    let offset = op - 0x3B;
+                    let group = offset / 4;
+                    let mut index = usize::from(offset % 4);
+                    if group == 1 || group == 3 {
+                        // `lstore_*` and `dstore_*` index category-2 slots.
+                        index *= 2;
+                    }
                     let value = pop(&mut stack)?;
                     local_set(&mut locals, index, value);
                 }

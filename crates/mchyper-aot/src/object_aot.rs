@@ -24,7 +24,7 @@ use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    AbiParam, Block, FuncRef, InstBuilder, Signature, UserFuncName, Value, types,
+    AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, Signature, UserFuncName, Value, types,
 };
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
@@ -503,7 +503,7 @@ fn analyze_and_precheck(func: &IrFunc, analysis: &mut AnalysisScratch) -> Result
                     need_result(inst)?;
                     if !matches!(
                         inst.ty,
-                        IrType::I32 | IrType::Ref | IrType::Bool | IrType::I64
+                        IrType::I32 | IrType::Ref | IrType::Bool | IrType::I64 | IrType::F64
                     ) {
                         return Err(AotObjectError::TypeMismatch(format!(
                             "Param declared {:?}",
@@ -638,6 +638,207 @@ fn analyze_and_precheck(func: &IrFunc, analysis: &mut AnalysisScratch) -> Result
                     }
                     if inst.ty != IrType::Void {
                         need_result(inst)?;
+                    }
+                }
+                IrOp::ConstF64(_) => {
+                    need_result(inst)?;
+                    if inst.ty != IrType::F64 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "ConstF64 declared {:?}",
+                            inst.ty
+                        )));
+                    }
+                }
+                IrOp::BitAnd(a, b)
+                | IrOp::BitOr(a, b)
+                | IrOp::BitXor(a, b)
+                | IrOp::Shl(a, b)
+                | IrOp::Shr(a, b)
+                | IrOp::Ushr(a, b) => {
+                    need_result(inst)?;
+                    if !matches!(inst.ty, IrType::I32 | IrType::I64) {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "bitwise/shift result {:?}",
+                            inst.ty
+                        )));
+                    }
+                    let (ta, tb) = (use_op(a)?, use_op(b)?);
+                    if !matches!(ta, IrType::I32 | IrType::I64 | IrType::Ref | IrType::Bool)
+                        || !matches!(tb, IrType::I32 | IrType::I64 | IrType::Ref | IrType::Bool)
+                    {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "bitwise/shift operands {ta:?}/{tb:?}"
+                        )));
+                    }
+                }
+                IrOp::Neg(a) => {
+                    need_result(inst)?;
+                    if !matches!(inst.ty, IrType::I32 | IrType::I64) {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "Neg result {:?}",
+                            inst.ty
+                        )));
+                    }
+                    let ta = use_op(a)?;
+                    if !matches!(ta, IrType::I32 | IrType::I64 | IrType::Ref | IrType::Bool) {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "Neg operand {ta:?}"
+                        )));
+                    }
+                }
+                IrOp::FAdd(a, b)
+                | IrOp::FSub(a, b)
+                | IrOp::FMul(a, b)
+                | IrOp::FDiv(a, b) => {
+                    need_result(inst)?;
+                    if inst.ty != IrType::F64 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "float arithmetic result {:?}",
+                            inst.ty
+                        )));
+                    }
+                    let (ta, tb) = (use_op(a)?, use_op(b)?);
+                    if ta != IrType::F64 || tb != IrType::F64 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "float arithmetic operands {ta:?}/{tb:?}"
+                        )));
+                    }
+                }
+                IrOp::FNeg(a) => {
+                    need_result(inst)?;
+                    if inst.ty != IrType::F64 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "FNeg result {:?}",
+                            inst.ty
+                        )));
+                    }
+                    let ta = use_op(a)?;
+                    if ta != IrType::F64 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "FNeg operand {ta:?}"
+                        )));
+                    }
+                }
+                IrOp::CastI32ToI64(a) => {
+                    need_result(inst)?;
+                    if inst.ty != IrType::I64 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "CastI32ToI64 result {:?}",
+                            inst.ty
+                        )));
+                    }
+                    let ta = use_op(a)?;
+                    if !matches!(ta, IrType::I32 | IrType::Ref | IrType::Bool) {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "CastI32ToI64 operand {ta:?}"
+                        )));
+                    }
+                }
+                IrOp::CastI64ToI32(a) => {
+                    need_result(inst)?;
+                    if inst.ty != IrType::I32 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "CastI64ToI32 result {:?}",
+                            inst.ty
+                        )));
+                    }
+                    let ta = use_op(a)?;
+                    if ta != IrType::I64 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "CastI64ToI32 operand {ta:?}"
+                        )));
+                    }
+                }
+                IrOp::CastI32ToF64(a) => {
+                    need_result(inst)?;
+                    if inst.ty != IrType::F64 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "CastI32ToF64 result {:?}",
+                            inst.ty
+                        )));
+                    }
+                    let ta = use_op(a)?;
+                    if !matches!(ta, IrType::I32 | IrType::Ref | IrType::Bool) {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "CastI32ToF64 operand {ta:?}"
+                        )));
+                    }
+                }
+                IrOp::CastI64ToF64(a) => {
+                    need_result(inst)?;
+                    if inst.ty != IrType::F64 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "CastI64ToF64 result {:?}",
+                            inst.ty
+                        )));
+                    }
+                    let ta = use_op(a)?;
+                    if ta != IrType::I64 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "CastI64ToF64 operand {ta:?}"
+                        )));
+                    }
+                }
+                IrOp::CastF64ToI32(a) => {
+                    need_result(inst)?;
+                    if inst.ty != IrType::I32 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "CastF64ToI32 result {:?}",
+                            inst.ty
+                        )));
+                    }
+                    let ta = use_op(a)?;
+                    if ta != IrType::F64 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "CastF64ToI32 operand {ta:?}"
+                        )));
+                    }
+                }
+                IrOp::CastF64ToI64(a) => {
+                    need_result(inst)?;
+                    if inst.ty != IrType::I64 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "CastF64ToI64 result {:?}",
+                            inst.ty
+                        )));
+                    }
+                    let ta = use_op(a)?;
+                    if ta != IrType::F64 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "CastF64ToI64 operand {ta:?}"
+                        )));
+                    }
+                }
+                IrOp::TruncByte(a) | IrOp::TruncChar(a) | IrOp::TruncShort(a) => {
+                    need_result(inst)?;
+                    if inst.ty != IrType::I32 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "Trunc* result {:?}",
+                            inst.ty
+                        )));
+                    }
+                    let ta = use_op(a)?;
+                    if !matches!(ta, IrType::I32 | IrType::Ref | IrType::Bool) {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "Trunc* operand {ta:?}"
+                        )));
+                    }
+                }
+                IrOp::CmpThreeWay(a, b, _) => {
+                    need_result(inst)?;
+                    if inst.ty != IrType::I32 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "CmpThreeWay result {:?}",
+                            inst.ty
+                        )));
+                    }
+                    let (ta, tb) = (use_op(a)?, use_op(b)?);
+                    let ok = (ta == IrType::F64 && tb == IrType::F64)
+                        || wider_int_type(ta, tb).is_some();
+                    if !ok {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "CmpThreeWay operands {ta:?}/{tb:?}"
+                        )));
                     }
                 }
             }
@@ -828,6 +1029,92 @@ impl AotObjectCompiler {
                 }
             }
         }
+    }
+
+    /// Lowers scalar-ABI functions — `(name, func, param_types)` triples —
+    /// into ONE real native `.o` object file. Each function uses the
+    /// uniform scalar ABI `fn(ctx: *mut (), u64 x4) -> u64` matching
+    /// [`crate::cranelift_jit::CraneliftCompiler::compile_scalar`].
+    pub fn compile_scalar_batch_to_object(
+        &self,
+        module_name: &str,
+        funcs: &[(&str, &IrFunc, &[IrType])],
+    ) -> Result<Vec<u8>, AotObjectError> {
+        if funcs.is_empty() {
+            return Err(AotObjectError::NoFunctionsEmitted(format!(
+                "module `{module_name}` batch is empty"
+            )));
+        }
+        let (mut module, pointer_ty) = build_object_module(module_name, true)?;
+        let mut analysis = AnalysisScratch::new();
+        let mut scratch = CompileScratch::new(&module);
+        let mut hook_func_ids: HashMap<u32, FuncId> = HashMap::new();
+        let mut emitted = Vec::with_capacity(funcs.len());
+        for (idx, &(raw_name, func, param_types)) in funcs.iter().enumerate() {
+            if param_types.len() > 4 {
+                return Err(AotObjectError::UnsupportedOp(format!(
+                    "param count {} exceeds supported maximum 4",
+                    param_types.len()
+                )));
+            }
+            analyze_and_precheck(func, &mut analysis)?;
+            for block in &func.blocks {
+                for inst in &block.insts {
+                    if let IrOp::Param(p) = inst.op {
+                        let p = usize::try_from(p).unwrap_or(usize::MAX);
+                        let Some(expected) = param_types.get(p).copied() else {
+                            return Err(AotObjectError::UnsupportedOp(format!(
+                                "Param({p}) has no scalar signature parameter in `{}`",
+                                func.name
+                            )));
+                        };
+                        if inst.ty != expected {
+                            return Err(AotObjectError::TypeMismatch(format!(
+                                "Param({p}) declared {:?}, scalar signature has {:?}",
+                                inst.ty, expected
+                            )));
+                        }
+                    }
+                }
+            }
+            match compile_one_reused(
+                &mut module,
+                idx,
+                raw_name,
+                func,
+                0,
+                Some(param_types),
+                &analysis,
+                &mut hook_func_ids,
+                &mut scratch,
+                pointer_ty,
+            ) {
+                Ok(Some(sym)) => emitted.push(sym),
+                Ok(None) => {}
+                Err(CompileOneErr::PreDeclare(err)) => {
+                    scratch.func_ctx = FunctionBuilderContext::new();
+                    module.clear_context(&mut scratch.ctx);
+                    return Err(err);
+                }
+                Err(CompileOneErr::DefineFailed(err)) => {
+                    scratch.func_ctx = FunctionBuilderContext::new();
+                    module.clear_context(&mut scratch.ctx);
+                    return Err(err);
+                }
+            }
+        }
+        if emitted.is_empty() {
+            return Err(AotObjectError::NoFunctionsEmitted(format!(
+                "module `{module_name}` batch is empty"
+            )));
+        }
+        let bytes = module.finish().emit().map_err(module_err)?;
+        if !is_valid_object_magic(&bytes) {
+            return Err(AotObjectError::InvalidObject(format!(
+                "emitted object for module `{module_name}` lacks host magic"
+            )));
+        }
+        Ok(bytes)
     }
 
     /// Compiles into (or loads from) the content-addressed disk cache;
@@ -1056,6 +1343,7 @@ fn compile_prepared(
             raw_name,
             func,
             param_hint,
+            None,
             &analysis,
             &mut hook_func_ids,
             &mut scratch,
@@ -1134,26 +1422,47 @@ fn compile_one_reused(
     raw_name: &str,
     func: &IrFunc,
     param_hint: usize,
+    scalar_params: Option<&[IrType]>,
     analysis: &AnalysisScratch,
     hook_func_ids: &mut HashMap<u32, FuncId>,
     scratch: &mut CompileScratch,
     pointer_ty: types::Type,
 ) -> Result<Option<String>, CompileOneErr> {
+    let scalar_abi = scalar_params.is_some();
     let inferred = analysis.max_param.map_or(0, |m| m + 1);
-    let param_count = param_hint.max(inferred);
-    let has_ctx = analysis.uses_host || analysis.max_param.is_some() || param_hint > 0;
+    let param_count = if let Some(params) = scalar_params {
+        let n = params.len();
+        if inferred > n {
+            return Err(CompileOneErr::PreDeclare(AotObjectError::UnsupportedOp(format!(
+                "Param used but scalar signature carries {n} params in `{}`",
+                func.name
+            ))));
+        }
+        n
+    } else {
+        param_hint.max(inferred)
+    };
+    let has_ctx = scalar_abi || analysis.uses_host || analysis.max_param.is_some() || param_hint > 0;
 
     let symbol = sanitize_symbol(idx, if raw_name.is_empty() { &func.name } else { raw_name });
     scratch.reset_for_func(analysis, func);
 
-    if has_ctx {
+    if scalar_abi {
         scratch.sig.params.push(AbiParam::new(pointer_ty));
-        for _ in 0..param_count {
-            scratch.sig.params.push(AbiParam::new(types::I32));
+        for _ in 0..4 {
+            scratch.sig.params.push(AbiParam::new(types::I64));
         }
-    }
-    if let Some(ret_ty) = ret_type(func.ret).map_err(CompileOneErr::PreDeclare)? {
-        scratch.sig.returns.push(AbiParam::new(ret_ty));
+        scratch.sig.returns.push(AbiParam::new(types::I64));
+    } else {
+        if has_ctx {
+            scratch.sig.params.push(AbiParam::new(pointer_ty));
+            for _ in 0..param_count {
+                scratch.sig.params.push(AbiParam::new(types::I32));
+            }
+        }
+        if let Some(ret_ty) = ret_type(func.ret).map_err(CompileOneErr::PreDeclare)? {
+            scratch.sig.returns.push(AbiParam::new(ret_ty));
+        }
     }
 
     scratch.ctx.func.signature.call_conv = scratch.sig.call_conv;
@@ -1209,10 +1518,18 @@ fn compile_one_reused(
         let mut ctx_val: Option<Value> = None;
         if has_ctx {
             ctx_val = Some(bcx.append_block_param(entry_block, pointer_ty));
-            for _ in 0..param_count {
-                scratch
-                    .param_vals
-                    .push(bcx.append_block_param(entry_block, types::I32));
+            if scalar_abi {
+                for _ in 0..4 {
+                    scratch
+                        .param_vals
+                        .push(bcx.append_block_param(entry_block, types::I64));
+                }
+            } else {
+                for _ in 0..param_count {
+                    scratch
+                        .param_vals
+                        .push(bcx.append_block_param(entry_block, types::I32));
+                }
             }
         }
 
@@ -1230,6 +1547,8 @@ fn compile_one_reused(
                 ctx_val,
                 param_vals: &scratch.param_vals,
                 func_ret: func.ret,
+                scalar_abi,
+                param_count,
             };
             for (block, &cblock) in func.blocks.iter().zip(&scratch.ordered_blocks) {
                 lowerer.bcx.switch_to_block(cblock);
@@ -1290,6 +1609,8 @@ struct Lowerer<'a, 'b> {
     ctx_val: Option<Value>,
     param_vals: &'b [Value],
     func_ret: IrType,
+    scalar_abi: bool,
+    param_count: usize,
 }
 
 impl Lowerer<'_, '_> {
@@ -1423,6 +1744,38 @@ impl Lowerer<'_, '_> {
         self.bcx.ins().select(cond, one, zero)
     }
 
+    fn coerce_int_width(
+        &mut self,
+        from: IrType,
+        value: Value,
+        target: IrType,
+    ) -> Result<Value, AotObjectError> {
+        if from == target || cranelift_type(from)? == cranelift_type(target)? {
+            return Ok(value);
+        }
+        let out = match (from, target) {
+            (IrType::Bool, IrType::I32) => self.bcx.ins().uextend(types::I32, value),
+            (IrType::Bool, IrType::I64) => self.bcx.ins().uextend(types::I64, value),
+            (IrType::I32, IrType::I64) | (IrType::Ref, IrType::I64) => {
+                self.bcx.ins().sextend(types::I64, value)
+            }
+            (IrType::I64, IrType::I32) | (IrType::I64, IrType::Ref) => {
+                self.bcx.ins().ireduce(types::I32, value)
+            }
+            (IrType::Bool, IrType::Ref) => self.bcx.ins().uextend(types::I32, value),
+            (IrType::I64, IrType::Bool) => self.bcx.ins().ireduce(types::I8, value),
+            (IrType::I32, IrType::Bool) | (IrType::Ref, IrType::Bool) => {
+                self.bcx.ins().ireduce(types::I8, value)
+            }
+            (other_from, other_target) => {
+                return Err(AotObjectError::TypeMismatch(format!(
+                    "cannot coerce {other_from:?} to {other_target:?}"
+                )));
+            }
+        };
+        Ok(out)
+    }
+
     fn host_call(
         &mut self,
         hook_id: u32,
@@ -1504,8 +1857,39 @@ impl Lowerer<'_, '_> {
                 let v = self.bcx.ins().iconst(types::I64, x);
                 self.define(inst.result, v)?;
             }
+            IrOp::ConstF64(bits) => {
+                self.require_ty(inst.ty, IrType::F64, "ConstF64")?;
+                let raw = self.bcx.ins().iconst(types::I64, bits as i64);
+                let v = self.bcx.ins().bitcast(types::F64, MemFlagsData::new(), raw);
+                self.define(inst.result, v)?;
+            }
             IrOp::Param(idx) => {
                 let idx = usize::try_from(idx).unwrap_or(usize::MAX);
+                if self.scalar_abi {
+                    if idx >= self.param_count {
+                        return Err(AotObjectError::UnsupportedOp(format!(
+                            "Param({idx}) has no scalar signature parameter"
+                        )));
+                    }
+                    let raw = self.param_vals.get(idx).copied().ok_or_else(|| {
+                        AotObjectError::UnsupportedOp(format!(
+                            "Param({idx}) has no signature parameter"
+                        ))
+                    })?;
+                    let v = match inst.ty {
+                        IrType::I32 | IrType::Ref => self.bcx.ins().ireduce(types::I32, raw),
+                        IrType::Bool => self.bcx.ins().ireduce(types::I8, raw),
+                        IrType::I64 => raw,
+                        IrType::F64 => self.bcx.ins().bitcast(types::F64, MemFlagsData::new(), raw),
+                        other => {
+                            return Err(AotObjectError::TypeMismatch(format!(
+                                "Param declared unsupported scalar type {other:?}"
+                            )));
+                        }
+                    };
+                    self.define(inst.result, v)?;
+                    return Ok(());
+                }
                 let value = self.param_vals.get(idx).copied().ok_or_else(|| {
                     AotObjectError::UnsupportedOp(format!(
                         "Param({idx}) has no signature parameter"
@@ -1646,6 +2030,240 @@ impl Lowerer<'_, '_> {
                 };
                 self.define(inst.result, v)?;
             }
+            IrOp::BitAnd(a, b)
+            | IrOp::BitOr(a, b)
+            | IrOp::BitXor(a, b)
+            | IrOp::Shl(a, b)
+            | IrOp::Shr(a, b)
+            | IrOp::Ushr(a, b) => {
+                if !matches!(inst.ty, IrType::I32 | IrType::I64) {
+                    return Err(AotObjectError::TypeMismatch(format!(
+                        "bitwise/shift result type {:?}",
+                        inst.ty
+                    )));
+                }
+                let (ta, av) = self.operand(a)?;
+                let (tb, bv) = self.operand(b)?;
+                if !matches!(ta, IrType::I32 | IrType::I64 | IrType::Ref | IrType::Bool)
+                    || !matches!(tb, IrType::I32 | IrType::I64 | IrType::Ref | IrType::Bool)
+                {
+                    return Err(AotObjectError::TypeMismatch(format!(
+                        "bitwise/shift operands {ta:?} and {tb:?}"
+                    )));
+                }
+                let av = self.coerce_int_width(ta, av, inst.ty)?;
+                let v = match inst.op {
+                    IrOp::BitAnd(..) | IrOp::BitOr(..) | IrOp::BitXor(..) => {
+                        let b_ty = if inst.ty == IrType::I64 {
+                            IrType::I64
+                        } else {
+                            IrType::I32
+                        };
+                        let bv = self.coerce_int_width(tb, bv, b_ty)?;
+                        match inst.op {
+                            IrOp::BitAnd(..) => self.bcx.ins().band(av, bv),
+                            IrOp::BitOr(..) => self.bcx.ins().bor(av, bv),
+                            _ => self.bcx.ins().bxor(av, bv),
+                        }
+                    }
+                    _ => {
+                        let bv = self.coerce_int_width(tb, bv, inst.ty)?;
+                        let (mask, cl_ty) = if inst.ty == IrType::I64 {
+                            (0x3f_i64, types::I64)
+                        } else {
+                            (0x1f_i64, types::I32)
+                        };
+                        let mask = self.bcx.ins().iconst(cl_ty, mask);
+                        let amt = self.bcx.ins().band(bv, mask);
+                        match inst.op {
+                            IrOp::Shl(..) => self.bcx.ins().ishl(av, amt),
+                            IrOp::Shr(..) => self.bcx.ins().sshr(av, amt),
+                            _ => self.bcx.ins().ushr(av, amt),
+                        }
+                    }
+                };
+                self.define(inst.result, v)?;
+            }
+            IrOp::Neg(a) => {
+                if !matches!(inst.ty, IrType::I32 | IrType::I64) {
+                    return Err(AotObjectError::TypeMismatch(format!(
+                        "Neg result type {:?}",
+                        inst.ty
+                    )));
+                }
+                let (ta, av) = self.operand(a)?;
+                let av = self.coerce_int_width(ta, av, inst.ty)?;
+                let v = self.bcx.ins().ineg(av);
+                self.define(inst.result, v)?;
+            }
+            IrOp::FAdd(a, b) | IrOp::FSub(a, b) | IrOp::FMul(a, b) | IrOp::FDiv(a, b) => {
+                self.require_ty(inst.ty, IrType::F64, "float arithmetic result")?;
+                let (ta, av) = self.operand(a)?;
+                let (tb, bv) = self.operand(b)?;
+                if ta != IrType::F64 || tb != IrType::F64 {
+                    return Err(AotObjectError::TypeMismatch(format!(
+                        "float arithmetic operands {ta:?} and {tb:?}"
+                    )));
+                }
+                let v = match inst.op {
+                    IrOp::FAdd(..) => self.bcx.ins().fadd(av, bv),
+                    IrOp::FSub(..) => self.bcx.ins().fsub(av, bv),
+                    IrOp::FMul(..) => self.bcx.ins().fmul(av, bv),
+                    _ => self.bcx.ins().fdiv(av, bv),
+                };
+                self.define(inst.result, v)?;
+            }
+            IrOp::FNeg(a) => {
+                self.require_ty(inst.ty, IrType::F64, "FNeg result")?;
+                let (ta, av) = self.operand(a)?;
+                if ta != IrType::F64 {
+                    return Err(AotObjectError::TypeMismatch(format!(
+                        "FNeg operand {ta:?}"
+                    )));
+                }
+                let v = self.bcx.ins().fneg(av);
+                self.define(inst.result, v)?;
+            }
+            IrOp::CastI32ToI64(a) => {
+                self.require_ty(inst.ty, IrType::I64, "CastI32ToI64")?;
+                let (ta, av) = self.operand(a)?;
+                if !matches!(ta, IrType::I32 | IrType::Ref | IrType::Bool) {
+                    return Err(AotObjectError::TypeMismatch(format!(
+                        "CastI32ToI64 operand {ta:?}"
+                    )));
+                }
+                let av = if ta == IrType::Bool {
+                    self.bcx.ins().uextend(types::I32, av)
+                } else {
+                    av
+                };
+                let v = self.bcx.ins().sextend(types::I64, av);
+                self.define(inst.result, v)?;
+            }
+            IrOp::CastI64ToI32(a) => {
+                self.require_ty(inst.ty, IrType::I32, "CastI64ToI32")?;
+                let (ta, av) = self.operand(a)?;
+                if ta != IrType::I64 {
+                    return Err(AotObjectError::TypeMismatch(format!(
+                        "CastI64ToI32 operand {ta:?}"
+                    )));
+                }
+                let v = self.bcx.ins().ireduce(types::I32, av);
+                self.define(inst.result, v)?;
+            }
+            IrOp::CastI32ToF64(a) => {
+                self.require_ty(inst.ty, IrType::F64, "CastI32ToF64")?;
+                let (ta, av) = self.operand(a)?;
+                let av = if ta == IrType::I32 || ta == IrType::Ref {
+                    av
+                } else if ta == IrType::Bool {
+                    self.bcx.ins().uextend(types::I32, av)
+                } else {
+                    return Err(AotObjectError::TypeMismatch(format!(
+                        "CastI32ToF64 operand {ta:?}"
+                    )));
+                };
+                let v = self.bcx.ins().fcvt_from_sint(types::F64, av);
+                self.define(inst.result, v)?;
+            }
+            IrOp::CastI64ToF64(a) => {
+                self.require_ty(inst.ty, IrType::F64, "CastI64ToF64")?;
+                let (ta, av) = self.operand(a)?;
+                if ta != IrType::I64 {
+                    return Err(AotObjectError::TypeMismatch(format!(
+                        "CastI64ToF64 operand {ta:?}"
+                    )));
+                }
+                let v = self.bcx.ins().fcvt_from_sint(types::F64, av);
+                self.define(inst.result, v)?;
+            }
+            IrOp::CastF64ToI32(a) => {
+                self.require_ty(inst.ty, IrType::I32, "CastF64ToI32")?;
+                let (ta, av) = self.operand(a)?;
+                if ta != IrType::F64 {
+                    return Err(AotObjectError::TypeMismatch(format!(
+                        "CastF64ToI32 operand {ta:?}"
+                    )));
+                }
+                let v = self.bcx.ins().fcvt_to_sint_sat(types::I32, av);
+                self.define(inst.result, v)?;
+            }
+            IrOp::CastF64ToI64(a) => {
+                self.require_ty(inst.ty, IrType::I64, "CastF64ToI64")?;
+                let (ta, av) = self.operand(a)?;
+                if ta != IrType::F64 {
+                    return Err(AotObjectError::TypeMismatch(format!(
+                        "CastF64ToI64 operand {ta:?}"
+                    )));
+                }
+                let v = self.bcx.ins().fcvt_to_sint_sat(types::I64, av);
+                self.define(inst.result, v)?;
+            }
+            IrOp::TruncByte(a) | IrOp::TruncChar(a) | IrOp::TruncShort(a) => {
+                self.require_ty(inst.ty, IrType::I32, "Trunc*")?;
+                let (ta, av) = self.operand(a)?;
+                let av = if ta == IrType::I32 || ta == IrType::Ref {
+                    av
+                } else if ta == IrType::Bool {
+                    self.bcx.ins().uextend(types::I32, av)
+                } else {
+                    return Err(AotObjectError::TypeMismatch(format!(
+                        "Trunc* operand {ta:?}"
+                    )));
+                };
+                let v = match inst.op {
+                    IrOp::TruncByte(..) => {
+                        let narrow = self.bcx.ins().ireduce(types::I8, av);
+                        self.bcx.ins().sextend(types::I32, narrow)
+                    }
+                    IrOp::TruncChar(..) => {
+                        let narrow = self.bcx.ins().ireduce(types::I16, av);
+                        self.bcx.ins().uextend(types::I32, narrow)
+                    }
+                    _ => {
+                        let narrow = self.bcx.ins().ireduce(types::I16, av);
+                        self.bcx.ins().sextend(types::I32, narrow)
+                    }
+                };
+                self.define(inst.result, v)?;
+            }
+            IrOp::CmpThreeWay(a, b, nan_greater) => {
+                self.require_ty(inst.ty, IrType::I32, "CmpThreeWay result")?;
+                let (ta, mut av) = self.operand(a)?;
+                let (tb, mut bv) = self.operand(b)?;
+                let one = self.bcx.ins().iconst(types::I32, 1);
+                let minus_one = self.bcx.ins().iconst(types::I32, -1);
+                let zero = self.bcx.ins().iconst(types::I32, 0);
+                let v = if ta == IrType::F64 || tb == IrType::F64 {
+                    if ta != IrType::F64 || tb != IrType::F64 {
+                        return Err(AotObjectError::TypeMismatch(format!(
+                            "CmpThreeWay operands {ta:?} and {tb:?}"
+                        )));
+                    }
+                    let unord = self.bcx.ins().fcmp(FloatCC::Unordered, av, bv);
+                    let lt = self.bcx.ins().fcmp(FloatCC::LessThan, av, bv);
+                    let gt = self.bcx.ins().fcmp(FloatCC::GreaterThan, av, bv);
+                    let nan_val =
+                        self.bcx
+                            .ins()
+                            .iconst(types::I32, i64::from(if nan_greater { 1 } else { -1 }));
+                    let inner = self.bcx.ins().select(gt, one, zero);
+                    let ordered = self.bcx.ins().select(lt, minus_one, inner);
+                    self.bcx.ins().select(unord, nan_val, ordered)
+                } else if let Some(compute_ty) = wider_int_type(ta, tb) {
+                    av = self.widen_int(ta, av, compute_ty);
+                    bv = self.widen_int(tb, bv, compute_ty);
+                    let lt = self.bcx.ins().icmp(IntCC::SignedLessThan, av, bv);
+                    let gt = self.bcx.ins().icmp(IntCC::SignedGreaterThan, av, bv);
+                    let inner = self.bcx.ins().select(gt, one, zero);
+                    self.bcx.ins().select(lt, minus_one, inner)
+                } else {
+                    return Err(AotObjectError::TypeMismatch(format!(
+                        "CmpThreeWay operands {ta:?} and {tb:?}"
+                    )));
+                };
+                self.define(inst.result, v)?;
+            }
             IrOp::Jump(target) => {
                 let block = self.block_of(target)?;
                 self.bcx.ins().jump(block, &[]);
@@ -1688,7 +2306,22 @@ impl Lowerer<'_, '_> {
                         self.func_ret
                     )));
                 };
-                self.bcx.ins().return_(&[out]);
+                if self.scalar_abi {
+                    let packed = match self.func_ret {
+                        IrType::Bool => self.bcx.ins().uextend(types::I64, out),
+                        IrType::I32 | IrType::Ref => self.bcx.ins().sextend(types::I64, out),
+                        IrType::I64 => out,
+                        IrType::F64 => self.bcx.ins().bitcast(types::I64, MemFlagsData::new(), out),
+                        IrType::Void => {
+                            return Err(AotObjectError::TypeMismatch(
+                                "Ret value in Void scalar function".into(),
+                            ));
+                        }
+                    };
+                    self.bcx.ins().return_(&[packed]);
+                } else {
+                    self.bcx.ins().return_(&[out]);
+                }
             }
             IrOp::RetVoid => {
                 if self.func_ret != IrType::Void {
@@ -1697,7 +2330,12 @@ impl Lowerer<'_, '_> {
                         self.func_ret
                     )));
                 }
-                self.bcx.ins().return_(&[]);
+                if self.scalar_abi {
+                    let zero = self.bcx.ins().iconst(types::I64, 0);
+                    self.bcx.ins().return_(&[zero]);
+                } else {
+                    self.bcx.ins().return_(&[]);
+                }
             }
             IrOp::ListNew => {
                 self.require_ty(inst.ty, IrType::Ref, "ListNew")?;

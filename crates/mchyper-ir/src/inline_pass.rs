@@ -263,6 +263,7 @@ fn map_op_values(op: IrOp, mut f: impl FnMut(IrValue) -> IrValue) -> IrOp {
         IrOp::ConstBool(_)
         | IrOp::ConstI32(_)
         | IrOp::ConstI64(_)
+        | IrOp::ConstF64(_)
         | IrOp::Param(_)
         | IrOp::Jump(_)
         | IrOp::ListNew
@@ -278,6 +279,30 @@ fn map_op_values(op: IrOp, mut f: impl FnMut(IrValue) -> IrValue) -> IrOp {
         IrOp::Le(a, b) => IrOp::Le(f(a), f(b)),
         IrOp::Gt(a, b) => IrOp::Gt(f(a), f(b)),
         IrOp::Ge(a, b) => IrOp::Ge(f(a), f(b)),
+        IrOp::BitAnd(a, b) => IrOp::BitAnd(f(a), f(b)),
+        IrOp::BitOr(a, b) => IrOp::BitOr(f(a), f(b)),
+        IrOp::BitXor(a, b) => IrOp::BitXor(f(a), f(b)),
+        IrOp::Shl(a, b) => IrOp::Shl(f(a), f(b)),
+        IrOp::Shr(a, b) => IrOp::Shr(f(a), f(b)),
+        IrOp::Ushr(a, b) => IrOp::Ushr(f(a), f(b)),
+        IrOp::FAdd(a, b) => IrOp::FAdd(f(a), f(b)),
+        IrOp::FSub(a, b) => IrOp::FSub(f(a), f(b)),
+        IrOp::FMul(a, b) => IrOp::FMul(f(a), f(b)),
+        IrOp::FDiv(a, b) => IrOp::FDiv(f(a), f(b)),
+        IrOp::CmpThreeWay(a, b, nan_greater) => {
+            IrOp::CmpThreeWay(f(a), f(b), nan_greater)
+        }
+        IrOp::Neg(a) => IrOp::Neg(f(a)),
+        IrOp::FNeg(a) => IrOp::FNeg(f(a)),
+        IrOp::CastI32ToI64(a) => IrOp::CastI32ToI64(f(a)),
+        IrOp::CastI64ToI32(a) => IrOp::CastI64ToI32(f(a)),
+        IrOp::CastI32ToF64(a) => IrOp::CastI32ToF64(f(a)),
+        IrOp::CastI64ToF64(a) => IrOp::CastI64ToF64(f(a)),
+        IrOp::CastF64ToI32(a) => IrOp::CastF64ToI32(f(a)),
+        IrOp::CastF64ToI64(a) => IrOp::CastF64ToI64(f(a)),
+        IrOp::TruncByte(a) => IrOp::TruncByte(f(a)),
+        IrOp::TruncChar(a) => IrOp::TruncChar(f(a)),
+        IrOp::TruncShort(a) => IrOp::TruncShort(f(a)),
         IrOp::Ret(a) => IrOp::Ret(f(a)),
         IrOp::BranchIf {
             cond,
@@ -880,6 +905,7 @@ fn is_pure_removable(op: &IrOp) -> bool {
         IrOp::ConstBool(_)
             | IrOp::ConstI32(_)
             | IrOp::ConstI64(_)
+            | IrOp::ConstF64(_)
             | IrOp::Add(..)
             | IrOp::Sub(..)
             | IrOp::Mul(..)
@@ -891,6 +917,28 @@ fn is_pure_removable(op: &IrOp) -> bool {
             | IrOp::Le(..)
             | IrOp::Gt(..)
             | IrOp::Ge(..)
+            | IrOp::BitAnd(..)
+            | IrOp::BitOr(..)
+            | IrOp::BitXor(..)
+            | IrOp::Shl(..)
+            | IrOp::Shr(..)
+            | IrOp::Ushr(..)
+            | IrOp::Neg(_)
+            | IrOp::FAdd(..)
+            | IrOp::FSub(..)
+            | IrOp::FMul(..)
+            | IrOp::FDiv(..)
+            | IrOp::FNeg(_)
+            | IrOp::CastI32ToI64(_)
+            | IrOp::CastI64ToI32(_)
+            | IrOp::CastI32ToF64(_)
+            | IrOp::CastI64ToF64(_)
+            | IrOp::CastF64ToI32(_)
+            | IrOp::CastF64ToI64(_)
+            | IrOp::TruncByte(_)
+            | IrOp::TruncChar(_)
+            | IrOp::TruncShort(_)
+            | IrOp::CmpThreeWay(..)
             | IrOp::ListContains { .. }
             | IrOp::ListIndexOf { .. }
             | IrOp::ListLen(_)
