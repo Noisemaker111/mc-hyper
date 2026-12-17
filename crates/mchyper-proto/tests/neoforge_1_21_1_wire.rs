@@ -1368,3 +1368,171 @@ fn negotiated_burst_derives_server_configs_structurally_from_offered_channels() 
         Ok(FrozenRegistrySyncCompletedPayload)
     );
 }
+
+#[test]
+fn decode_with_diagnostic_reports_exact_field_offset_and_offending_value() {
+    // Bad protocol ordinal.
+    let mut w = WireWriter::new();
+    w.write_varint(1);
+    w.write_varint(9);
+    w.write_varint(0);
+    let bytes = w.into_bytes();
+    assert_eq!(
+        ModdedNetworkQueryPayload::decode(&bytes),
+        Err(ProtoError::InvalidData)
+    );
+    let diag = ModdedNetworkQueryPayload::decode_with_diagnostic(&bytes)
+        .expect_err("bad protocol ordinal must be rejected");
+    assert!(diag.contains("field protocol"), "protocol field: {diag}");
+    assert!(diag.contains("byte offset 1"), "protocol offset: {diag}");
+    assert!(diag.contains("ordinal 9"), "offending ordinal: {diag}");
+
+    // Bad identifier (missing namespace separator).
+    let mut w = WireWriter::new();
+    w.write_varint(1);
+    w.write_varint(4); // configuration
+    w.write_varint(1);
+    w.write_string("missingcolon");
+    w.write_string("1");
+    w.write_bool(false);
+    w.write_bool(true);
+    let bytes = w.into_bytes();
+    assert_eq!(
+        ModdedNetworkQueryPayload::decode(&bytes),
+        Err(ProtoError::InvalidData)
+    );
+    let diag = ModdedNetworkQueryPayload::decode_with_diagnostic(&bytes)
+        .expect_err("bad identifier must be rejected");
+    assert!(diag.contains("field id"), "id field: {diag}");
+    assert!(diag.contains("byte offset 3"), "id offset: {diag}");
+    assert!(diag.contains("missingcolon"), "offending id snippet: {diag}");
+
+    // Bad flow ordinal.
+    let mut w = WireWriter::new();
+    w.write_varint(1);
+    w.write_varint(4);
+    w.write_varint(1);
+    w.write_string("mymod:channel");
+    w.write_string("1");
+    w.write_bool(true);
+    w.write_varint(7);
+    w.write_bool(true);
+    let bytes = w.into_bytes();
+    assert_eq!(
+        ModdedNetworkQueryPayload::decode(&bytes),
+        Err(ProtoError::InvalidData)
+    );
+    let diag = ModdedNetworkQueryPayload::decode_with_diagnostic(&bytes)
+        .expect_err("bad flow ordinal must be rejected");
+    assert!(diag.contains("field flow_ordinal"), "flow field: {diag}");
+    assert!(diag.contains("ordinal 7"), "offending flow: {diag}");
+    assert!(diag.contains("byte offset"), "flow offset: {diag}");
+
+    // Bad boolean flags name flow_present / optional, and trailing bytes.
+    let mut w = WireWriter::new();
+    w.write_varint(1);
+    w.write_varint(4);
+    w.write_varint(1);
+    w.write_string("mymod:channel");
+    w.write_string("1");
+    w.write_u8(2);
+    let diag = ModdedNetworkQueryPayload::decode_with_diagnostic(&w.into_bytes())
+        .expect_err("bad flow_present must be rejected");
+    assert!(diag.contains("field flow_present"), "bool field: {diag}");
+    assert!(diag.contains("2"), "offending bool byte: {diag}");
+
+    let mut w = WireWriter::new();
+    w.write_varint(1);
+    w.write_varint(4);
+    w.write_varint(1);
+    w.write_string("mymod:channel");
+    w.write_string("1");
+    w.write_bool(false);
+    w.write_u8(9);
+    let diag = ModdedNetworkQueryPayload::decode_with_diagnostic(&w.into_bytes())
+        .expect_err("bad optional must be rejected");
+    assert!(diag.contains("field optional"), "optional field: {diag}");
+    assert!(diag.contains("9"), "offending optional byte: {diag}");
+
+    let mut trailing = ModdedNetworkQueryPayload::empty().encode();
+    trailing.push(0xAB);
+    assert_eq!(
+        ModdedNetworkQueryPayload::decode(&trailing),
+        Err(ProtoError::TrailingBytes)
+    );
+    let diag = ModdedNetworkQueryPayload::decode_with_diagnostic(&trailing)
+        .expect_err("trailing bytes must be rejected");
+    assert!(diag.contains("field trailing"), "trailing field: {diag}");
+    assert!(diag.contains("ab"), "trailing byte hex: {diag}");
+
+    // Negative counts report map_count / component_count with offsets.
+    let mut w = WireWriter::new();
+    w.write_varint(-1);
+    let diag = ModdedNetworkQueryPayload::decode_with_diagnostic(&w.into_bytes())
+        .expect_err("negative map count must be rejected");
+    assert!(diag.contains("field map_count"), "map count: {diag}");
+    assert!(diag.contains("byte offset 0"), "map count offset: {diag}");
+    assert!(diag.contains("-1"), "map count value: {diag}");
+
+    let mut w = WireWriter::new();
+    w.write_varint(1);
+    w.write_varint(4);
+    w.write_varint(-2);
+    let diag = ModdedNetworkQueryPayload::decode_with_diagnostic(&w.into_bytes())
+        .expect_err("negative component count must be rejected");
+    assert!(diag.contains("field component_count"), "count field: {diag}");
+    assert!(diag.contains("byte offset 2"), "count offset: {diag}");
+    assert!(diag.contains("-2"), "count value: {diag}");
+}
+
+#[test]
+fn large_two_hundred_component_query_roundtrips_over_5kb() {
+    let components: Vec<ModdedNetworkComponent> = (0..200)
+        .map(|i| {
+            component(
+                &format!("largemod{}:network/channel_{}", i % 13, i),
+                &format!("1.0.{}", i),
+                if i % 3 == 0 {
+                    Some(PacketFlow::Serverbound)
+                } else if i % 3 == 1 {
+                    Some(PacketFlow::Clientbound)
+                } else {
+                    None
+                },
+                i % 2 == 0,
+            )
+        })
+        .collect();
+    let query = ModdedNetworkQueryPayload::from_configuration_and_play(
+        components,
+        vec![component(
+            "mymod:play_sync",
+            "1",
+            Some(PacketFlow::Serverbound),
+            true,
+        )],
+    );
+    let encoded = query.encode();
+    assert!(
+        encoded.len() > 5_000,
+        "expected >5KB payload, got {} bytes",
+        encoded.len()
+    );
+    assert_eq!(query.configuration_components().len(), 200);
+    assert_eq!(
+        ModdedNetworkQueryPayload::decode(&encoded).expect("decode 200-component query"),
+        query
+    );
+    assert_eq!(
+        ModdedNetworkQueryPayload::decode_with_diagnostic(&encoded)
+            .expect("diagnostic decode 200-component query"),
+        query
+    );
+    let packet = query.to_custom_payload();
+    let frame = CustomPayloadPacket::decode(&packet.encode()).expect("custom frame");
+    assert_eq!(frame.channel, CHANNEL_NEOFORGE_REGISTER);
+    assert_eq!(
+        ModdedNetworkQueryPayload::decode(&frame.data).expect("decode wrapped query"),
+        query
+    );
+}

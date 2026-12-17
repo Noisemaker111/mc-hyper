@@ -1,0 +1,769 @@
+//! End-to-end proof for the live loaded-mod block-entity ticker:
+//!
+//! 1. A real deflated/stored `.jar` carries hand-assembled `.class`
+//!    bytecode whose `tick()` increments a real block-entity heap field
+//!    and grows a real `ItemStack` through the `McRuntime` item shim.
+//! 2. [`ModBeTicker`] discovers the tick target structurally, allocates
+//!    a live heap instance, and ticks it against a real `McRuntime`.
+//! 3. A second class calls an unshimmed external method
+//!    (`com/unknown/Ghost.tick()V`); the tick fails closed for that
+//!    target while the valid block-entity keeps ticking.
+//! 4. `VanillaSessionServer` wiring exercises both `mod_jars` startup
+//!    loading and `register_mod_be_bytes`, live background ticks, `/mods`
+//!    chat reporting, and exact live heap-state mutation counts.
+
+use std::io::Write as _;
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use mchyper_core::BlockPos;
+use mchyper_jvmrt::host_abi::HostWorld as _;
+use mchyper_proto::codec::{
+    DEFAULT_MAX_PACKET_BYTES, RawFrame, encode_compressed_frame, encode_frame,
+    read_compressed_frame_from, read_frame_from,
+};
+use mchyper_proto::packets::{
+    AcknowledgeFinishConfiguration, ChunkDataPacket, FinishConfiguration, Handshake,
+    LoginAcknowledged, LoginStart, LoginSuccess, Packet, ProtocolVersion, SetCenterChunk,
+    SetCompression, SynchronizePlayerPosition,
+};
+use mchyper_proto::vanilla_1_21_1::{
+    ChatCommandC2S, ChunkBatchFinishedS2C, ChunkBatchStartS2C, GameEventS2C, PlayKeepAliveS2C,
+    RegistryDataS2C, SelectKnownPacksC2S, SelectKnownPacksS2C, SetDefaultSpawnPositionS2C,
+    SetHeldItemS2C, SystemChatMessageS2C, UpdateTagsS2C, VanillaPlayLoginS2C,
+};
+use mchyper_server::mod_be_ticker::ModBeTicker;
+use mchyper_server::vanilla_session::{VanillaSessionConfig, VanillaSessionServer};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("temp cleanup failed for {}: {err}", self.0.display());
+        }
+    }
+}
+
+fn temp_dir(tag: &str) -> TempDir {
+    let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let path = std::env::temp_dir().join(format!(
+        "mchyper-live-mod-be-{tag}-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&path).expect("create temp dir");
+    TempDir(path)
+}
+
+fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// Builds a real ZIP/JAR with stored (method 0) entries, correct
+/// CRC-32s, and a central directory.
+fn build_stored_jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut jar: Vec<u8> = Vec::new();
+    let mut central: Vec<(String, usize, u32, usize)> = Vec::new();
+    for (name, data) in entries {
+        let crc = crc32(data);
+        let offset = jar.len();
+        jar.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        jar.extend_from_slice(&20u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes()); // stored
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&crc.to_le_bytes());
+        jar.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        jar.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        jar.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(name.as_bytes());
+        jar.extend_from_slice(data);
+        central.push(((*name).to_owned(), offset, crc, data.len()));
+    }
+    let cd_offset = jar.len();
+    for (name, offset, crc, len) in &central {
+        jar.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        jar.extend_from_slice(&20u16.to_le_bytes());
+        jar.extend_from_slice(&20u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes()); // stored
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&crc.to_le_bytes());
+        jar.extend_from_slice(&(*len as u32).to_le_bytes());
+        jar.extend_from_slice(&(*len as u32).to_le_bytes());
+        jar.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u16.to_le_bytes());
+        jar.extend_from_slice(&0u32.to_le_bytes());
+        jar.extend_from_slice(&(*offset as u32).to_le_bytes());
+        jar.extend_from_slice(name.as_bytes());
+    }
+    let cd_size = jar.len() - cd_offset;
+    jar.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    jar.extend_from_slice(&0u16.to_le_bytes());
+    jar.extend_from_slice(&0u16.to_le_bytes());
+    jar.extend_from_slice(&(central.len() as u16).to_le_bytes());
+    jar.extend_from_slice(&(central.len() as u16).to_le_bytes());
+    jar.extend_from_slice(&(cd_size as u32).to_le_bytes());
+    jar.extend_from_slice(&(cd_offset as u32).to_le_bytes());
+    jar.extend_from_slice(&0u16.to_le_bytes());
+    jar
+}
+
+#[derive(Clone, PartialEq)]
+enum Cp {
+    Utf8(String),
+    Class(u16),
+    Fieldref(u16, u16),
+    Methodref(u16, u16),
+    NameAndType(u16, u16),
+}
+
+#[derive(Default)]
+struct CpBuilder {
+    entries: Vec<Option<Cp>>,
+}
+
+impl CpBuilder {
+    fn new() -> Self {
+        Self {
+            entries: vec![None],
+        }
+    }
+
+    fn push(&mut self, entry: Cp) -> u16 {
+        if let Some(pos) = self.entries.iter().position(|e| e.as_ref() == Some(&entry)) {
+            return pos as u16;
+        }
+        self.entries.push(Some(entry));
+        (self.entries.len() - 1) as u16
+    }
+
+    fn utf8(&mut self, text: &str) -> u16 {
+        self.push(Cp::Utf8(text.to_owned()))
+    }
+
+    fn class(&mut self, name: &str) -> u16 {
+        let name_index = self.utf8(name);
+        self.push(Cp::Class(name_index))
+    }
+
+    fn nat(&mut self, name: &str, descriptor: &str) -> u16 {
+        let name_index = self.utf8(name);
+        let descriptor_index = self.utf8(descriptor);
+        self.push(Cp::NameAndType(name_index, descriptor_index))
+    }
+
+    fn fieldref(&mut self, owner: &str, name: &str, descriptor: &str) -> u16 {
+        let class_index = self.class(owner);
+        let nat_index = self.nat(name, descriptor);
+        self.push(Cp::Fieldref(class_index, nat_index))
+    }
+
+    fn methodref(&mut self, owner: &str, name: &str, descriptor: &str) -> u16 {
+        let class_index = self.class(owner);
+        let nat_index = self.nat(name, descriptor);
+        self.push(Cp::Methodref(class_index, nat_index))
+    }
+
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        push_u2(out, self.entries.len() as u16);
+        for entry in self.entries.iter().skip(1).flatten() {
+            match entry {
+                Cp::Utf8(text) => {
+                    out.push(1);
+                    push_u2(out, text.len() as u16);
+                    out.extend_from_slice(text.as_bytes());
+                }
+                Cp::Class(name_index) => {
+                    out.push(7);
+                    push_u2(out, *name_index);
+                }
+                Cp::Fieldref(class_index, nat_index) => {
+                    out.push(9);
+                    push_u2(out, *class_index);
+                    push_u2(out, *nat_index);
+                }
+                Cp::Methodref(class_index, nat_index) => {
+                    out.push(10);
+                    push_u2(out, *class_index);
+                    push_u2(out, *nat_index);
+                }
+                Cp::NameAndType(name_index, descriptor_index) => {
+                    out.push(12);
+                    push_u2(out, *name_index);
+                    push_u2(out, *descriptor_index);
+                }
+            }
+        }
+    }
+}
+
+fn push_u2(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+struct FieldSpec {
+    access: u16,
+    name: &'static str,
+    descriptor: &'static str,
+}
+
+struct MethodSpec {
+    access: u16,
+    name: &'static str,
+    descriptor: &'static str,
+    max_stack: u16,
+    max_locals: u16,
+    code: Vec<u8>,
+}
+
+fn cat(parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in parts {
+        out.extend_from_slice(part);
+    }
+    out
+}
+
+fn u2(value: u16) -> Vec<u8> {
+    value.to_be_bytes().to_vec()
+}
+
+fn build_class(
+    cp: &mut CpBuilder,
+    name: &str,
+    super_name: &str,
+    fields: Vec<FieldSpec>,
+    methods: Vec<MethodSpec>,
+) -> Vec<u8> {
+    let this_class = cp.class(name);
+    let super_class = cp.class(super_name);
+    let code_name = cp.utf8("Code");
+    let field_infos: Vec<(u16, u16, u16)> = fields
+        .iter()
+        .map(|field| {
+            (
+                field.access,
+                cp.utf8(field.name),
+                cp.utf8(field.descriptor),
+            )
+        })
+        .collect();
+    let method_infos: Vec<(u16, u16, u16)> = methods
+        .iter()
+        .map(|method| {
+            (
+                method.access,
+                cp.utf8(method.name),
+                cp.utf8(method.descriptor),
+            )
+        })
+        .collect();
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+    push_u2(&mut out, 0); // minor
+    push_u2(&mut out, 52); // major (Java 8)
+    cp.encode_into(&mut out);
+    push_u2(&mut out, 0x0021); // public super
+    push_u2(&mut out, this_class);
+    push_u2(&mut out, super_class);
+    push_u2(&mut out, 0); // interfaces
+    push_u2(&mut out, field_infos.len() as u16);
+    for (access, name, descriptor) in field_infos {
+        push_u2(&mut out, access);
+        push_u2(&mut out, name);
+        push_u2(&mut out, descriptor);
+        push_u2(&mut out, 0); // attributes
+    }
+    push_u2(&mut out, method_infos.len() as u16);
+    for ((access, name, descriptor), method) in method_infos.into_iter().zip(methods) {
+        push_u2(&mut out, access);
+        push_u2(&mut out, name);
+        push_u2(&mut out, descriptor);
+        push_u2(&mut out, 1); // attributes
+        push_u2(&mut out, code_name);
+        let attr_len = (2 + 2 + 4 + method.code.len() + 2 + 2) as u32;
+        out.extend_from_slice(&attr_len.to_be_bytes());
+        push_u2(&mut out, method.max_stack);
+        push_u2(&mut out, method.max_locals);
+        out.extend_from_slice(&(method.code.len() as u32).to_be_bytes());
+        out.extend_from_slice(&method.code);
+        push_u2(&mut out, 0); // exception table
+        push_u2(&mut out, 0); // code attributes
+    }
+    push_u2(&mut out, 0); // class attributes
+    out
+}
+
+/// `mod/BeTicker` block-entity bytecode:
+/// - fields: `int count`, `ItemStack stack`
+/// - `<init>()V`: `this.count = 0; this.stack = new ItemStack();`
+/// - `tick()V`: `this.count += 1; this.stack.grow(1);`
+fn be_ticker_class_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let count_field = cp.fieldref("mod/BeTicker", "count", "I");
+    let stack_field = cp.fieldref("mod/BeTicker", "stack", "Lnet/minecraft/world/item/ItemStack;");
+    let object_init = cp.methodref("java/lang/Object", "<init>", "()V");
+    let item_class = cp.class("net/minecraft/world/item/ItemStack");
+    let item_init = cp.methodref("net/minecraft/world/item/ItemStack", "<init>", "()V");
+    let item_grow = cp.methodref("net/minecraft/world/item/ItemStack", "grow", "(I)V");
+
+    let init_code = cat(&[
+        vec![0x2A], // aload_0
+        vec![0xB7],
+        u2(object_init), // invokespecial Object.<init>
+        vec![0x2A],      // aload_0
+        vec![0xBB],
+        u2(item_class), // new ItemStack
+        vec![0x59],     // dup
+        vec![0xB7],
+        u2(item_init), // invokespecial ItemStack.<init>
+        vec![0xB5],
+        u2(stack_field), // putfield stack
+        vec![0xB1],      // return
+    ]);
+    let tick_code = cat(&[
+        vec![0x2A, 0x59, 0xB4],
+        u2(count_field), // aload_0; dup; getfield count
+        vec![0x04, 0x60], // iconst_1; iadd
+        vec![0xB5],
+        u2(count_field), // putfield count
+        vec![0x2A, 0xB4],
+        u2(stack_field), // aload_0; getfield stack
+        vec![0x04], // iconst_1
+        vec![0xB6],
+        u2(item_grow), // invokevirtual ItemStack.grow(1)
+        vec![0xB1],    // return
+    ]);
+
+    build_class(
+        &mut cp,
+        "mod/BeTicker",
+        "java/lang/Object",
+        vec![
+            FieldSpec {
+                access: 0x0002,
+                name: "count",
+                descriptor: "I",
+            },
+            FieldSpec {
+                access: 0x0002,
+                name: "stack",
+                descriptor: "Lnet/minecraft/world/item/ItemStack;",
+            },
+        ],
+        vec![
+            MethodSpec {
+                access: 0x0001,
+                name: "<init>",
+                descriptor: "()V",
+                max_stack: 3,
+                max_locals: 1,
+                code: init_code,
+            },
+            MethodSpec {
+                access: 0x0001,
+                name: "tick",
+                descriptor: "()V",
+                max_stack: 4,
+                max_locals: 1,
+                code: tick_code,
+            },
+        ],
+    )
+}
+
+/// `mod/GhostCaller` static ticker calling an unshimmed external method:
+/// `public static void tick() { com.unknown.Ghost.tick(); }`
+fn ghost_caller_class_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let ghost_tick = cp.methodref("com/unknown/Ghost", "tick", "()V");
+    let tick_code = cat(&[
+        vec![0xB8],
+        u2(ghost_tick), // invokestatic Ghost.tick()V
+        vec![0xB1],     // return
+    ]);
+    build_class(
+        &mut cp,
+        "mod/GhostCaller",
+        "java/lang/Object",
+        Vec::new(),
+        vec![MethodSpec {
+            access: 0x0009,
+            name: "tick",
+            descriptor: "()V",
+            max_stack: 1,
+            max_locals: 0,
+            code: tick_code,
+        }],
+    )
+}
+
+fn be_ticker_jar() -> Vec<u8> {
+    let class = be_ticker_class_bytes();
+    build_stored_jar(&[("mod/BeTicker.class", &class)])
+}
+
+fn ghost_jar() -> Vec<u8> {
+    let class = ghost_caller_class_bytes();
+    build_stored_jar(&[("mod/GhostCaller.class", &class)])
+}
+
+fn both_jar() -> Vec<u8> {
+    let be = be_ticker_class_bytes();
+    let ghost = ghost_caller_class_bytes();
+    build_stored_jar(&[
+        ("mod/BeTicker.class", &be),
+        ("mod/GhostCaller.class", &ghost),
+    ])
+}
+
+fn parse_u64_field(text: &str, prefix: &str) -> Option<u64> {
+    let idx = text.find(prefix)?;
+    let rest = &text[idx + prefix.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
+struct LiveClient {
+    stream: TcpStream,
+    threshold: Option<i32>,
+}
+
+impl LiveClient {
+    fn connect_and_join(addr: SocketAddr, chunk_count: usize) -> Self {
+        let stream = TcpStream::connect(addr).expect("connect live client");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .expect("read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(15)))
+            .expect("write timeout");
+        stream.set_nodelay(true).expect("set nodelay");
+        let mut client = Self {
+            stream,
+            threshold: None,
+        };
+        client.send(&Handshake {
+            protocol_version: ProtocolVersion::V1_21_1.get(),
+            server_addr: "127.0.0.1".to_owned(),
+            server_port: addr.port(),
+            next_state: 2,
+        });
+        client.send(&LoginStart {
+            name: "ModBeObserver".to_owned(),
+            uuid: [0x71u8; 16],
+        });
+        let compression: SetCompression = client.read_typed();
+        client.threshold = Some(compression.threshold);
+        let _login_success: LoginSuccess = client.read_typed();
+        client.send(&LoginAcknowledged);
+        let packs: SelectKnownPacksS2C = client.read_typed();
+        client.send(&SelectKnownPacksC2S { packs: packs.packs });
+        for _ in 0..11 {
+            let _: RegistryDataS2C = client.read_typed();
+        }
+        let _: UpdateTagsS2C = client.read_typed();
+        let _: FinishConfiguration = client.read_typed();
+        client.send(&AcknowledgeFinishConfiguration);
+        let _: VanillaPlayLoginS2C = client.read_typed();
+        let _: SetDefaultSpawnPositionS2C = client.read_typed();
+        let _: SetHeldItemS2C = client.read_typed();
+        let _: GameEventS2C = client.read_typed();
+        let _: SetCenterChunk = client.read_typed();
+        let _: ChunkBatchStartS2C = client.read_typed();
+        for _ in 0..chunk_count {
+            let _: ChunkDataPacket = client.read_typed();
+        }
+        let _: ChunkBatchFinishedS2C = client.read_typed();
+        let _: SynchronizePlayerPosition = client.read_typed();
+        let _: PlayKeepAliveS2C = client.read_typed();
+        client
+    }
+
+    fn send<P: Packet>(&mut self, packet: &P) {
+        let frame = match self.threshold {
+            Some(thr) => {
+                encode_compressed_frame(P::ID, &packet.encode(), thr).expect("encode compressed")
+            }
+            None => encode_frame(P::ID, &packet.encode()),
+        };
+        self.stream.write_all(&frame).expect("send packet");
+        self.stream.flush().expect("flush packet");
+    }
+
+    fn read_raw(&mut self) -> RawFrame {
+        match self.threshold {
+            Some(thr) => read_compressed_frame_from(&mut self.stream, thr, DEFAULT_MAX_PACKET_BYTES)
+                .expect("read compressed frame"),
+            None => read_frame_from(&mut self.stream, DEFAULT_MAX_PACKET_BYTES)
+                .expect("read frame"),
+        }
+    }
+
+    fn read_typed<P: Packet>(&mut self) -> P {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let frame = self.read_raw();
+            if frame.packet_id == P::ID {
+                return P::decode(&frame.payload).unwrap_or_else(|err| {
+                    panic!(
+                        "decode {} (id=0x{:02x}): {err:?}",
+                        std::any::type_name::<P>(),
+                        P::ID
+                    );
+                });
+            }
+        }
+        panic!("timed out waiting for {}", std::any::type_name::<P>());
+    }
+
+    fn send_command(&mut self, command: &str) -> String {
+        self.send(&ChatCommandC2S {
+            command: command.to_owned(),
+        });
+        let chat: SystemChatMessageS2C = self.read_typed();
+        String::from_utf8_lossy(&chat.content_nbt).into_owned()
+    }
+
+    fn disconnect(self) {
+        if self.stream.shutdown(Shutdown::Both).is_err() {
+            // Socket closes on drop.
+        }
+    }
+}
+
+fn jar_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).expect("write jar");
+    path
+}
+
+#[test]
+fn mod_be_ticker_discovers_targets_and_ticks_valid_while_ghost_fails_closed() {
+    mchyper_jvmrt::classloader::parse_jvm_class(&be_ticker_class_bytes())
+        .expect("BeTicker class parses");
+    mchyper_jvmrt::classloader::parse_jvm_class(&ghost_caller_class_bytes())
+        .expect("GhostCaller class parses");
+    let jar = both_jar();
+    let mut ticker = ModBeTicker::new();
+    assert!(ticker.is_empty());
+    let receipt = ticker.load_mod_jar_bytes(&jar).expect("load jar");
+    assert_eq!(receipt.jar_classes, 2);
+    assert_eq!(receipt.loaded_classes, 2);
+    assert_eq!(receipt.skipped_classes, 0);
+    assert_eq!(receipt.discovered_targets.len(), 2);
+    assert!(receipt.discovered_targets.iter().any(|target| {
+        target.class_name == "mod/BeTicker"
+            && target.method_name == "tick"
+            && target.descriptor == "()V"
+            && !target.is_static
+    }));
+    assert!(receipt.discovered_targets.iter().any(|target| {
+        target.class_name == "mod/GhostCaller"
+            && target.method_name == "tick"
+            && target.descriptor == "()V"
+            && target.is_static
+    }));
+
+    let be_pos = BlockPos::new(4, 64, 4);
+    let ghost_pos = BlockPos::new(5, 64, 5);
+    assert_eq!(
+        ticker
+            .register_live_instance(be_pos, "mod/BeTicker", "tick", "()V")
+            .expect("register valid instance"),
+        1
+    );
+    assert_eq!(
+        ticker
+            .register_live_instance(ghost_pos, "mod/GhostCaller", "tick", "()V")
+            .expect("register ghost static target"),
+        2
+    );
+    assert!(!ticker.is_empty());
+    assert!(ticker.active_handle(be_pos).is_some());
+    assert!(ticker.active_handle(ghost_pos).is_none());
+    assert!(
+        ticker
+            .register_live_instance(be_pos, "mod/NoSuchClass", "tick", "()V")
+            .is_err()
+    );
+
+    for tick in 1..=5_u64 {
+        let summary = ticker.tick_all(tick);
+        assert_eq!(summary.invocations, 2);
+        assert_eq!(summary.succeeded, 1);
+        assert_eq!(summary.failed, 1);
+        let failure = summary
+            .last_failure
+            .as_deref()
+            .expect("ghost failure message");
+        assert!(
+            failure.contains("Ghost") || failure.contains("unknown"),
+            "failure message should name the unshimmed call: {failure}"
+        );
+    }
+    let stats = ticker.stats();
+    assert_eq!(stats.loaded_jars, 1);
+    assert_eq!(stats.loaded_classes, 2);
+    assert_eq!(stats.discovered_tick_targets, 2);
+    assert_eq!(stats.active_instances, 2);
+    assert_eq!(stats.total_ticks_executed, 5);
+    assert_eq!(stats.total_succeeded, 5);
+    assert_eq!(stats.total_failed, 5);
+
+    // Real heap state: the block-entity field incremented exactly five
+    // times and the ItemStack count (heap slot 1) grew through the
+    // ItemStack.grow McRuntime shim.
+    assert_eq!(ticker.active_instance_field_i32(be_pos, "count"), Some(5));
+    let stack = ticker
+        .active_field_value(be_pos, "stack")
+        .and_then(|value| value.as_ref())
+        .expect("stack field holds ItemStack handle");
+    assert_eq!(
+        ticker
+            .read_runtime_state()
+            .heap
+            .get_field(stack, 1)
+            .expect("read ItemStack count slot"),
+        mchyper_jvmrt::heap::JValue::I32(5)
+    );
+    assert_eq!(ticker.read_runtime_state().world.current_tick(), 5);
+}
+
+#[test]
+fn live_server_ticks_loaded_mod_block_entities_and_reports_mods_command() {
+    let temp = temp_dir("e2e");
+    let be_jar_path = jar_file(&temp.0, "be-ticker.jar", &be_ticker_jar());
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        live_tick_interval_ms: Some(15),
+        mod_jars: vec![be_jar_path],
+        ..VanillaSessionConfig::default()
+    })
+    .expect("start server with live mod jar");
+    assert_eq!(server.mod_be_stats().loaded_jars, 1);
+    assert!(server.mod_be_stats().loaded_classes >= 1);
+
+    let ghost_receipt = server
+        .register_mod_be_bytes(&ghost_jar())
+        .expect("load ghost jar bytes");
+    assert_eq!(ghost_receipt.loaded_classes, 1);
+    assert_eq!(ghost_receipt.discovered_targets.len(), 1);
+
+    let be_pos = BlockPos::new(2, 64, 2);
+    let ghost_pos = BlockPos::new(3, 64, 3);
+    server
+        .register_mod_be_instance(be_pos, "mod/BeTicker", "tick", "()V")
+        .expect("register live valid block entity");
+    server
+        .register_mod_be_instance(ghost_pos, "mod/GhostCaller", "tick", "()V")
+        .expect("register live ghost block entity");
+
+    let chunk_count = server.chunk_packets().len();
+    let mut client = LiveClient::connect_and_join(server.addr(), chunk_count);
+
+    wait_until("mod block-entity live ticks >= 3", || {
+        let stats = server.mod_be_stats();
+        stats.total_ticks_executed >= 3
+            && stats.total_succeeded >= 3
+            && stats.total_failed >= 3
+    });
+
+    let mods_reply = client.send_command("mods");
+    assert!(
+        mods_reply.contains("[MC Hyper] /mods:"),
+        "unexpected /mods reply: {mods_reply}"
+    );
+    let jars = parse_u64_field(&mods_reply, "jars=").expect("jars= field");
+    let classes = parse_u64_field(&mods_reply, "classes=").expect("classes= field");
+    let targets = parse_u64_field(&mods_reply, "targets=").expect("targets= field");
+    let active = parse_u64_field(&mods_reply, "active=").expect("active= field");
+    let ticks = parse_u64_field(&mods_reply, "ticks=").expect("ticks= field");
+    let ok = parse_u64_field(&mods_reply, "ok=").expect("ok= field");
+    let fail = parse_u64_field(&mods_reply, "fail=").expect("fail= field");
+    assert_eq!(jars, 2, "/mods reply: {mods_reply}");
+    assert!(classes >= 2, "/mods reply: {mods_reply}");
+    assert!(targets >= 2, "/mods reply: {mods_reply}");
+    assert_eq!(active, 2, "/mods reply: {mods_reply}");
+    assert!(ticks >= 3, "/mods reply: {mods_reply}");
+    assert!(ok >= 3, "/mods reply: {mods_reply}");
+    assert!(fail >= 3, "/mods reply: {mods_reply}");
+
+    // Snapshot stats and live McRuntime state under the same lock so
+    // the exact mutation counts are race-free.
+    let (stats, field_count, stack_count, world_tick) = server
+        .with_mod_be_ticker(|ticker| {
+            let stats = ticker.stats();
+            let field_count = ticker.active_instance_field_i32(be_pos, "count");
+            let stack_count = ticker
+                .active_field_value(be_pos, "stack")
+                .and_then(|value| value.as_ref())
+                .and_then(|handle| {
+                    ticker
+                        .read_runtime_state()
+                        .heap
+                        .get_field(handle, 1)
+                        .ok()
+                })
+                .and_then(|value| value.as_i32());
+            let world_tick = ticker.read_runtime_state().world.current_tick();
+            (stats, field_count, stack_count, world_tick)
+        })
+        .expect("server state lock");
+    assert!(stats.total_ticks_executed >= 3);
+    assert_eq!(stats.total_succeeded, stats.total_ticks_executed);
+    assert_eq!(stats.total_failed, stats.total_ticks_executed);
+    assert_eq!(
+        field_count,
+        Some(i32::try_from(stats.total_succeeded).expect("tick count fits i32")),
+        "live block-entity heap field must equal successful live tick count"
+    );
+    assert_eq!(
+        stack_count,
+        Some(i32::try_from(stats.total_succeeded.min(64)).expect("clamped stack count fits i32")),
+        "live ItemStack heap count must equal successful live ticks (clamped at 64)"
+    );
+    assert!(
+        world_tick >= stats.total_ticks_executed,
+        "live runtime world tick {world_tick} must track live ticks {}",
+        stats.total_ticks_executed
+    );
+
+    client.disconnect();
+    server.shutdown();
+}

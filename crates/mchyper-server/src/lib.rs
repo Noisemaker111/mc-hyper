@@ -11,6 +11,7 @@
 pub mod chaos_bench;
 pub mod container_gui;
 pub mod layouts_1_21_1;
+pub mod mod_be_ticker;
 pub mod mod_runtime;
 pub mod pack_runner;
 pub mod rcon;

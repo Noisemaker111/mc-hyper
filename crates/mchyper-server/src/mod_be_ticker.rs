@@ -1,0 +1,545 @@
+//! Live loaded-mod block-entity ticker.
+//!
+//! [`ModBeTicker`] loads real `.jar` bytecode into a [`ModClassLoader`]
+//! with the default Minecraft/JDK shim surface installed, structurally
+//! discovers block-entity tick methods from the loaded class metadata
+//! (never from mod names), allocates live heap instances for active
+//! block-entity positions, and executes one tick per active target
+//! against the live [`McRuntime`]. A failing mod method fails closed for
+//! that single target: the remaining targets still tick and the server
+//! tick loop never aborts.
+
+use std::collections::{BTreeSet, HashMap};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::time::Instant;
+
+use mchyper_core::BlockPos;
+use mchyper_ir::classfile::extract_jar_classes;
+use mchyper_jvmrt::classloader::ModClassLoader;
+use mchyper_jvmrt::heap::{ClassId, JValue, ObjHandle};
+use mchyper_jvmrt::mc_thunks::McRuntime;
+use mchyper_jvmrt::mod_shims::register_default_mod_shims;
+
+/// One structurally discovered block-entity/tickable method target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedTickTarget {
+    /// Internal JVM class name (`mod/FastMachine`).
+    pub class_name: String,
+    /// Tick method name (`tick` or `serverTick`).
+    pub method_name: String,
+    /// JVM method descriptor.
+    pub descriptor: String,
+    /// Whether the discovered method is `static`.
+    pub is_static: bool,
+}
+
+/// Outcome of loading one mod `.jar` into a [`ModBeTicker`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModBeJarLoadReceipt {
+    /// `.class` entries extracted from the jar.
+    pub jar_classes: usize,
+    /// Classes successfully defined in the class loader.
+    pub loaded_classes: usize,
+    /// Malformed entries skipped without failing the whole jar.
+    pub skipped_classes: usize,
+    /// Newly discovered tick targets from this jar.
+    pub discovered_targets: Vec<LoadedTickTarget>,
+}
+
+/// Aggregate outcome of one [`ModBeTicker::tick_all`] pass.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModBeTickSummary {
+    /// Active tick targets invoked this tick.
+    pub invocations: u64,
+    /// Targets that completed without error.
+    pub succeeded: u64,
+    /// Targets that failed closed.
+    pub failed: u64,
+    /// Wall-clock duration of the tick pass in microseconds.
+    pub elapsed_us: u64,
+    /// Last failure message observed during this tick, if any.
+    pub last_failure: Option<String>,
+}
+
+/// Cumulative live ticker counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModBeStats {
+    /// Mod jars loaded successfully.
+    pub loaded_jars: usize,
+    /// Unique classes defined in the class loader.
+    pub loaded_classes: usize,
+    /// Tick methods discovered in loaded bytecode.
+    pub discovered_tick_targets: usize,
+    /// Active block-entity tick instances registered by position.
+    pub active_instances: usize,
+    /// `tick_all` passes executed.
+    pub total_ticks_executed: u64,
+    /// Successful target invocations across all ticks.
+    pub total_succeeded: u64,
+    /// Failed target invocations across all ticks.
+    pub total_failed: u64,
+}
+
+#[derive(Clone)]
+struct ActiveModBe {
+    class_name: String,
+    method_name: String,
+    descriptor: String,
+    is_static: bool,
+    handle: Option<ObjHandle>,
+}
+
+/// Live loaded-mod block-entity ticker over a [`ModClassLoader`] and
+/// its [`McRuntime`].
+pub struct ModBeTicker {
+    loader: ModClassLoader,
+    runtime: McRuntime,
+    loaded_jars: usize,
+    loaded_class_names: BTreeSet<String>,
+    targets: Vec<LoadedTickTarget>,
+    active: HashMap<BlockPos, ActiveModBe>,
+    total_ticks_executed: u64,
+    total_succeeded: u64,
+    total_failed: u64,
+}
+
+impl Default for ModBeTicker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ModBeTicker {
+    /// Creates an empty ticker with the default JDK + Minecraft shim
+    /// surface installed on its class loader.
+    pub fn new() -> Self {
+        let mut loader = ModClassLoader::new();
+        register_default_mod_shims(&mut loader);
+        Self {
+            loader,
+            runtime: McRuntime::new(),
+            loaded_jars: 0,
+            loaded_class_names: BTreeSet::new(),
+            targets: Vec::new(),
+            active: HashMap::new(),
+            total_ticks_executed: 0,
+            total_succeeded: 0,
+            total_failed: 0,
+        }
+    }
+
+    /// Loads a mod `.jar` from disk bytes.
+    pub fn load_mod_jar_path(&mut self, path: &Path) -> Result<ModBeJarLoadReceipt, String> {
+        let bytes = std::fs::read(path)
+            .map_err(|err| format!("read mod jar {}: {err}", path.display()))?;
+        self.load_mod_jar_bytes(&bytes)
+    }
+
+    /// Extracts `.class` entries from a mod `.jar`, defines them in the
+    /// class loader, and structurally discovers tick method targets.
+    pub fn load_mod_jar_bytes(
+        &mut self,
+        jar_bytes: &[u8],
+    ) -> Result<ModBeJarLoadReceipt, String> {
+        let entries = extract_jar_classes(jar_bytes)
+            .map_err(|err| format!("extract jar classes: {err}"))?;
+        let jar_classes = entries.len();
+        self.loaded_jars = self.loaded_jars.saturating_add(1);
+        let mut loaded_classes = 0_usize;
+        let mut skipped_classes = 0_usize;
+        let mut newly_loaded: Vec<String> = Vec::new();
+        for (_entry_name, bytes) in entries {
+            match self.loader.define_class_bytes(&bytes) {
+                Ok(name) => {
+                    loaded_classes += 1;
+                    if self.loaded_class_names.insert(name.clone()) {
+                        newly_loaded.push(name);
+                    }
+                }
+                Err(_) => skipped_classes += 1,
+            }
+        }
+        let discovered_targets = self.discover_targets(&newly_loaded);
+        Ok(ModBeJarLoadReceipt {
+            jar_classes,
+            loaded_classes,
+            skipped_classes,
+            discovered_targets,
+        })
+    }
+
+    fn discover_targets(&mut self, class_names: &[String]) -> Vec<LoadedTickTarget> {
+        let mut newly_discovered = Vec::new();
+        for class_name in class_names {
+            let Some(class) = self.loader.loaded_class(class_name) else {
+                continue;
+            };
+            let candidates: Vec<LoadedTickTarget> = class
+                .methods
+                .iter()
+                .filter(|method| {
+                    is_tick_method_name(&method.name)
+                        && is_tick_descriptor(&method.descriptor)
+                        && !method.code.is_empty()
+                })
+                .map(|method| LoadedTickTarget {
+                    class_name: class_name.clone(),
+                    method_name: method.name.clone(),
+                    descriptor: method.descriptor.clone(),
+                    is_static: method.is_static,
+                })
+                .collect();
+            for target in candidates {
+                let duplicate = self.targets.iter().any(|seen| {
+                    seen.class_name == target.class_name
+                        && seen.method_name == target.method_name
+                        && seen.descriptor == target.descriptor
+                });
+                if !duplicate {
+                    self.targets.push(target.clone());
+                    newly_discovered.push(target);
+                }
+            }
+        }
+        newly_discovered
+    }
+
+    /// Structurally discovered tick targets across all loaded jars.
+    pub fn discovered_targets(&self) -> &[LoadedTickTarget] {
+        &self.targets
+    }
+
+    /// Whether no active mod block-entity targets are registered.
+    pub fn is_empty(&self) -> bool {
+        self.active.is_empty()
+    }
+
+    /// Registers one live loaded-mod block-entity target at `pos`.
+    ///
+    /// Instance methods allocate a real heap object (and run a `()V`
+    /// constructor when present); static methods bind directly. Returns
+    /// the active-instance count after registration.
+    pub fn register_live_instance(
+        &mut self,
+        pos: BlockPos,
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
+    ) -> Result<usize, String> {
+        let class_name = class_name.replace('.', "/");
+        if self.loader.loaded_class(&class_name).is_none() {
+            return Err(format!("mod class {class_name} is not loaded"));
+        }
+        let Some(is_static) =
+            find_method_staticness(&self.loader, &class_name, method_name, descriptor)
+        else {
+            return Err(format!(
+                "mod method {class_name}.{method_name}{descriptor} was not found"
+            ));
+        };
+        let handle = if is_static {
+            None
+        } else {
+            let handle = self
+                .loader
+                .new_instance(&class_name, &mut self.runtime)
+                .map_err(|err| {
+                    format!("allocate instance {class_name}: {err}")
+                })?;
+            if has_default_constructor(&self.loader, &class_name) {
+                self.loader
+                    .invoke_virtual(handle, "<init>", "()V", &[], &mut self.runtime)
+                    .map_err(|err| {
+                        format!("construct instance {class_name}: {err}")
+                    })?;
+            }
+            Some(handle)
+        };
+        self.active.insert(
+            pos,
+            ActiveModBe {
+                class_name,
+                method_name: method_name.to_owned(),
+                descriptor: descriptor.to_owned(),
+                is_static,
+                handle,
+            },
+        );
+        Ok(self.active.len())
+    }
+
+    /// Executes every registered active mod block-entity tick target
+    /// against the live runtime. Failures are counted per target and
+    /// never abort the rest of the tick or panic the caller.
+    pub fn tick_all(&mut self, world_tick: u64) -> ModBeTickSummary {
+        self.runtime.world.set_tick(world_tick);
+        let started = Instant::now();
+        let targets: Vec<(BlockPos, ActiveModBe)> = self
+            .active
+            .iter()
+            .map(|(pos, target)| (*pos, target.clone()))
+            .collect();
+        let mut summary = ModBeTickSummary::default();
+        for (pos, target) in targets {
+            summary.invocations = summary.invocations.saturating_add(1);
+            let args = match self.build_tick_args(&target.descriptor, pos, world_tick) {
+                Ok(args) => args,
+                Err(err) => {
+                    let message = format!(
+                        "{}.{}{} at {:?}: {err}",
+                        target.class_name, target.method_name, target.descriptor, pos
+                    );
+                    summary.failed = summary.failed.saturating_add(1);
+                    summary.last_failure = Some(message);
+                    continue;
+                }
+            };
+            let outcome: Result<Option<JValue>, String> = {
+                let loader = &mut self.loader;
+                let runtime = &mut self.runtime;
+                catch_unwind(AssertUnwindSafe(|| {
+                    let result = if target.is_static {
+                        loader.invoke_static(
+                            &target.class_name,
+                            &target.method_name,
+                            &target.descriptor,
+                            &args,
+                            runtime,
+                        )
+                    } else {
+                        let Some(handle) = target.handle else {
+                            return Err("instance target has no heap handle".to_owned());
+                        };
+                        loader.invoke_virtual(
+                            handle,
+                            &target.method_name,
+                            &target.descriptor,
+                            &args,
+                            runtime,
+                        )
+                    };
+                    result.map_err(|err| err.to_string())
+                }))
+                .unwrap_or_else(|_| Err("mod tick panicked".to_owned()))
+            };
+            match outcome {
+                Ok(_) => summary.succeeded = summary.succeeded.saturating_add(1),
+                Err(err) => {
+                    let message = format!(
+                        "{}.{}{} at {:?}: {err}",
+                        target.class_name, target.method_name, target.descriptor, pos
+                    );
+                    summary.failed = summary.failed.saturating_add(1);
+                    summary.last_failure = Some(message);
+                }
+            }
+        }
+        summary.elapsed_us =
+            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.total_ticks_executed = self.total_ticks_executed.saturating_add(1);
+        self.total_succeeded = self.total_succeeded.saturating_add(summary.succeeded);
+        self.total_failed = self.total_failed.saturating_add(summary.failed);
+        summary
+    }
+
+    fn build_tick_args(
+        &mut self,
+        descriptor: &str,
+        pos: BlockPos,
+        world_tick: u64,
+    ) -> Result<Vec<JValue>, String> {
+        let Some((params, _ret)) = descriptor.split_once(')') else {
+            return Err(format!("bad method descriptor {descriptor}"));
+        };
+        let Some(params) = params.strip_prefix('(') else {
+            return Err(format!("bad method descriptor {descriptor}"));
+        };
+        let bytes = params.as_bytes();
+        let mut args = Vec::new();
+        let mut index = 0_usize;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'I' | b'Z' | b'B' | b'C' | b'S' => {
+                    args.push(JValue::I32(
+                        i32::try_from(world_tick).unwrap_or(i32::MAX),
+                    ));
+                    index += 1;
+                }
+                b'J' => {
+                    args.push(JValue::I64(
+                        i64::try_from(world_tick).unwrap_or(i64::MAX),
+                    ));
+                    index += 1;
+                }
+                b'F' | b'D' => {
+                    args.push(JValue::F64(world_tick as f64));
+                    index += 1;
+                }
+                b'L' => {
+                    let Some(rel_end) = params[index..].find(';') else {
+                        return Err(format!("bad descriptor {descriptor}"));
+                    };
+                    let end = index + rel_end;
+                    let ty = &params[index + 1..end];
+                    if ty == "net/minecraft/core/BlockPos" {
+                        let handle = self
+                            .runtime
+                            .heap
+                            .alloc_instance(ClassId::BLOCK_POS, 3);
+                        let fields = [
+                            JValue::I32(pos.x),
+                            JValue::I32(pos.y),
+                            JValue::I32(pos.z),
+                        ];
+                        for (slot, value) in fields.iter().enumerate() {
+                            self.runtime
+                                .heap
+                                .set_field(handle, slot, *value)
+                                .map_err(|err| {
+                                    format!("allocate BlockPos argument: {err:?}")
+                                })?;
+                        }
+                        args.push(JValue::Ref(handle));
+                    } else {
+                        args.push(JValue::Null);
+                    }
+                    index = end + 1;
+                }
+                b'[' => {
+                    while index < bytes.len() && bytes[index] == b'[' {
+                        index += 1;
+                    }
+                    if index < bytes.len() && bytes[index] == b'L' {
+                        let Some(rel_end) = params[index..].find(';') else {
+                            return Err(format!("bad descriptor {descriptor}"));
+                        };
+                        index += rel_end + 1;
+                    } else if index < bytes.len() {
+                        index += 1;
+                    }
+                    args.push(JValue::Null);
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported descriptor parameter byte {} in {descriptor}",
+                        other as char
+                    ));
+                }
+            }
+        }
+        Ok(args)
+    }
+
+    /// Live runtime state after the latest tick.
+    pub fn read_runtime_state(&self) -> &McRuntime {
+        &self.runtime
+    }
+
+    /// Cumulative ticker statistics.
+    pub fn stats(&self) -> ModBeStats {
+        ModBeStats {
+            loaded_jars: self.loaded_jars,
+            loaded_classes: self.loaded_class_names.len(),
+            discovered_tick_targets: self.targets.len(),
+            active_instances: self.active.len(),
+            total_ticks_executed: self.total_ticks_executed,
+            total_succeeded: self.total_succeeded,
+            total_failed: self.total_failed,
+        }
+    }
+
+    /// The live heap handle for the active block-entity at `pos`.
+    pub fn active_handle(&self, pos: BlockPos) -> Option<ObjHandle> {
+        self.active.get(&pos).and_then(|entry| entry.handle)
+    }
+
+    /// Reads a named instance field from the active block-entity at
+    /// `pos` (direct heap read).
+    pub fn active_field_value(&self, pos: BlockPos, field_name: &str) -> Option<JValue> {
+        let entry = self.active.get(&pos)?;
+        let handle = entry.handle?;
+        let class = self.loader.loaded_class(&entry.class_name)?;
+        let slot = *class.instance_field_slots.get(field_name)?;
+        self.runtime.heap.get_field(handle, slot).ok()
+    }
+
+    /// Reads an `i32` instance field from the active block-entity at `pos`.
+    pub fn active_instance_field_i32(
+        &self,
+        pos: BlockPos,
+        field_name: &str,
+    ) -> Option<i32> {
+        self.active_field_value(pos, field_name).and_then(JValue::as_i32)
+    }
+}
+
+fn is_tick_method_name(name: &str) -> bool {
+    matches!(name, "tick" | "serverTick")
+}
+
+fn is_tick_descriptor(descriptor: &str) -> bool {
+    let Some((params, ret)) = descriptor.split_once(')') else {
+        return false;
+    };
+    let Some(params) = params.strip_prefix('(') else {
+        return false;
+    };
+    if ret != "V" && ret != "I" {
+        return false;
+    }
+    if params.is_empty() {
+        return true;
+    }
+    if params == "I" {
+        return true;
+    }
+    params.starts_with(
+        "Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;",
+    )
+}
+
+fn find_method_staticness(
+    loader: &ModClassLoader,
+    class_name: &str,
+    method_name: &str,
+    descriptor: &str,
+) -> Option<bool> {
+    let mut visited = BTreeSet::new();
+    let mut current = Some(class_name.to_owned());
+    while let Some(name) = current {
+        if !visited.insert(name.clone()) {
+            return None;
+        }
+        let class = loader.loaded_class(&name)?;
+        if let Some(method) = class
+            .methods
+            .iter()
+            .find(|method| method.name == method_name && method.descriptor == descriptor)
+        {
+            return Some(method.is_static);
+        }
+        current = class.super_name.clone();
+    }
+    None
+}
+
+fn has_default_constructor(loader: &ModClassLoader, class_name: &str) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut current = Some(class_name.to_owned());
+    while let Some(name) = current {
+        if !visited.insert(name.clone()) {
+            return false;
+        }
+        let Some(class) = loader.loaded_class(&name) else {
+            return false;
+        };
+        if class.methods.iter().any(|method| {
+            method.name == "<init>" && method.descriptor == "()V" && !method.is_static
+        }) {
+            return true;
+        }
+        current = class.super_name.clone();
+    }
+    false
+}

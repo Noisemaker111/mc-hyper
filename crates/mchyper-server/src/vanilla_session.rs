@@ -134,6 +134,7 @@ use mchyper_world::terrain::TerrainGenerator;
 use crate::container_gui::{CHEST_SLOT_COUNT, ContainerWindow};
 use crate::pack_runner::DROPIN_SPAWN_SEED;
 use crate::layouts_1_21_1;
+use crate::mod_be_ticker::{ModBeJarLoadReceipt, ModBeStats, ModBeTicker};
 use crate::world_store::WorldStore;
 
 /// Compression threshold negotiated during Login, as in vanilla.
@@ -253,6 +254,7 @@ struct VanillaState {
     total_entity_moves: u64,
     survival: SurvivalWorld,
     survival_keep_alive_seq: i64,
+    mod_be_ticker: ModBeTicker,
 }
 
 impl VanillaState {
@@ -396,6 +398,9 @@ pub struct VanillaSessionConfig {
     /// `saw_real_client_config` (real Mojang clients) are always eligible
     /// when a live ticker is running.
     pub survival_broadcasts: bool,
+    /// Mod `.jar` paths loaded on startup into the live block-entity
+    /// ticker (`ModBeTicker`). Empty by default.
+    pub mod_jars: Vec<PathBuf>,
 }
 
 impl Default for VanillaSessionConfig {
@@ -415,6 +420,7 @@ impl Default for VanillaSessionConfig {
             multiplayer_visibility: false,
             live_tick_interval_ms: None,
             survival_broadcasts: false,
+            mod_jars: Vec::new(),
         }
     }
 }
@@ -875,6 +881,15 @@ impl VanillaSessionServer {
             .map(|col| (col.pos, col))
             .collect();
         let flush_lock = Arc::new(Mutex::new(()));
+        let mut mod_be_ticker = ModBeTicker::new();
+        for jar_path in &config.mod_jars {
+            if let Err(err) = mod_be_ticker.load_mod_jar_path(jar_path) {
+                eprintln!(
+                    "vanilla session mod jar load failed {}: {err}",
+                    jar_path.display()
+                );
+            }
+        }
         let state = Arc::new(Mutex::new(VanillaState {
             blocks_by_dim: BTreeMap::new(),
             next_entity_id: 42,
@@ -930,6 +945,7 @@ impl VanillaSessionServer {
             total_entity_moves: 0,
             survival: SurvivalWorld::new(),
             survival_keep_alive_seq: 0,
+            mod_be_ticker,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
         let ticker_wake = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1124,6 +1140,10 @@ impl VanillaSessionServer {
                             guard.last_entity_report = Some(report);
                             total_islands_us = total_islands_us.saturating_add(entity_us);
                         }
+                        if !guard.mod_be_ticker.is_empty() {
+                            let tick_no = guard.live_ticks_executed.saturating_add(1);
+                            let _mod_be_summary = guard.mod_be_ticker.tick_all(tick_no);
+                        }
                         guard.record_internal_tick(total_islands_us, native_mods_us, 0, 0, 0);
                         guard.record_chunk_activity(
                             &DimensionId::overworld(),
@@ -1310,6 +1330,49 @@ impl VanillaSessionServer {
     /// `VanillaSessionConfig::live_tick_interval_ms` is enabled (`0` otherwise).
     pub fn live_ticks_executed(&self) -> u64 {
         self.live_ticks_executed.load(Ordering::SeqCst)
+    }
+
+    /// Loads one mod `.jar` byte stream into the live block-entity ticker.
+    pub fn register_mod_be_bytes(
+        &self,
+        jar_bytes: &[u8],
+    ) -> Result<ModBeJarLoadReceipt, String> {
+        self.state
+            .lock()
+            .map_err(|_| "vanilla state lock poisoned".to_owned())?
+            .mod_be_ticker
+            .load_mod_jar_bytes(jar_bytes)
+    }
+
+    /// Registers one active mod block-entity tick target at `pos`.
+    pub fn register_mod_be_instance(
+        &self,
+        pos: BlockPos,
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
+    ) -> Result<usize, String> {
+        self.state
+            .lock()
+            .map_err(|_| "vanilla state lock poisoned".to_owned())?
+            .mod_be_ticker
+            .register_live_instance(pos, class_name, method_name, descriptor)
+    }
+
+    /// Cumulative live loaded-mod block-entity ticker statistics.
+    pub fn mod_be_stats(&self) -> ModBeStats {
+        self.state
+            .lock()
+            .map_or_else(|_| ModBeStats::default(), |state| state.mod_be_ticker.stats())
+    }
+
+    /// Runs `f` with a read-only view of the live mod block-entity
+    /// ticker while holding the session state lock.
+    pub fn with_mod_be_ticker<R>(&self, f: impl FnOnce(&ModBeTicker) -> R) -> Option<R> {
+        self.state
+            .lock()
+            .ok()
+            .map(|state| f(&state.mod_be_ticker))
     }
 
     /// Spawns a simulated entity into the live `EntityWorldSim` and returns its slot index.
@@ -2550,8 +2613,12 @@ fn handle_configuration_custom_payload(
                     ));
                     return handle_legacy_configuration_custom_payload(state, settings, conn, &packet);
                 }
+                let diagnostic = ModdedNetworkQueryPayload::decode_with_diagnostic(&packet.data)
+                    .err()
+                    .unwrap_or_else(|| format!("{err:?}"));
                 trace_wire(format!(
-                    "neoforge_register_malformed err={err:?} len={} head={:02x?} user={}",
+                    "neoforge_register_malformed err={} len={} head={:02x?} user={}",
+                    diagnostic,
                     packet.data.len(),
                     &packet.data[..packet.data.len().min(64)],
                     conn.username
@@ -4177,6 +4244,25 @@ fn command_reply(
         "entities" => state.lock().map_or_else(
             |_| "MC Hyper /entities: alive=0 moved=0 f10_skips=0 skip_pct=0.0%".to_owned(),
             |guard| format_entities_reply(&guard),
+        ),
+        "mods" => state.lock().map_or_else(
+            |_| {
+                "[MC Hyper] /mods: jars=0 classes=0 targets=0 active=0 ticks=0 ok=0 fail=0"
+                    .to_owned()
+            },
+            |guard| {
+                let stats = guard.mod_be_ticker.stats();
+                format!(
+                    "[MC Hyper] /mods: jars={} classes={} targets={} active={} ticks={} ok={} fail={}",
+                    stats.loaded_jars,
+                    stats.loaded_classes,
+                    stats.discovered_tick_targets,
+                    stats.active_instances,
+                    stats.total_ticks_executed,
+                    stats.total_succeeded,
+                    stats.total_failed
+                )
+            },
         ),
         "mc-hyper" => "[MC Hyper] /mc-hyper: pure-Rust zero-JVM Minecraft 1.21.1".to_string(),
         "plugins" => {

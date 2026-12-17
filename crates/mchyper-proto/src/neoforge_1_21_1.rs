@@ -181,6 +181,193 @@ fn read_protocol(r: &mut WireReader<'_>) -> Result<ConnectionProtocol, ProtoErro
     ConnectionProtocol::from_ordinal(r.read_varint()?)
 }
 
+fn raw_hex(bytes: &[u8], offset: usize, len: usize) -> String {
+    let end = offset.saturating_add(len).min(bytes.len());
+    let Some(slice) = bytes.get(offset.min(bytes.len())..end) else {
+        return "[]".to_owned();
+    };
+    let hex: Vec<String> = slice.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("[{}]", hex.join(" "))
+}
+
+fn field_error(field: &str, context: &str, offset: usize, detail: String) -> String {
+    if context.is_empty() {
+        format!(
+            "neoforge:register decode failed at field {field} (byte offset {offset}): {detail}"
+        )
+    } else {
+        format!(
+            "neoforge:register decode failed at field {field}[{context}] (byte offset {offset}): {detail}"
+        )
+    }
+}
+
+fn string_snippet(value: &str) -> String {
+    const MAX_CHARS: usize = 96;
+    let total_chars = value.chars().count();
+    let mut snippet: String = value.chars().take(MAX_CHARS).collect();
+    if total_chars > MAX_CHARS {
+        snippet.push_str("...");
+    }
+    format!("{snippet:?} (chars={total_chars}, bytes={})", value.len())
+}
+
+fn read_varint_diag(
+    r: &mut WireReader<'_>,
+    bytes: &[u8],
+    field: &str,
+    context: &str,
+    offset: usize,
+) -> Result<i32, String> {
+    match r.read_varint() {
+        Ok(value) => Ok(value),
+        Err(err) => Err(field_error(
+            field,
+            context,
+            offset,
+            format!(
+                "VarInt decode failed: {err:?}; raw={}",
+                raw_hex(bytes, offset, 8)
+            ),
+        )),
+    }
+}
+
+fn read_count_diag(
+    r: &mut WireReader<'_>,
+    bytes: &[u8],
+    field: &str,
+    context: &str,
+    offset: usize,
+) -> Result<usize, String> {
+    let value = read_varint_diag(r, bytes, field, context, offset)?;
+    if value < 0 {
+        return Err(field_error(
+            field,
+            context,
+            offset,
+            format!(
+                "negative count {value}; raw={}",
+                raw_hex(bytes, offset, 8)
+            ),
+        ));
+    }
+    Ok(value.cast_unsigned() as usize)
+}
+
+fn read_string_diag(
+    r: &mut WireReader<'_>,
+    bytes: &[u8],
+    field: &str,
+    context: &str,
+    offset: usize,
+) -> Result<String, String> {
+    match r.read_string() {
+        Ok(value) => Ok(value),
+        Err(err) => Err(field_error(
+            field,
+            context,
+            offset,
+            format!(
+                "string decode failed: {err:?}; raw={}",
+                raw_hex(bytes, offset, 8)
+            ),
+        )),
+    }
+}
+
+fn read_bool_diag(
+    r: &mut WireReader<'_>,
+    bytes: &[u8],
+    field: &str,
+    context: &str,
+    offset: usize,
+) -> Result<bool, String> {
+    let byte = match r.read_u8() {
+        Ok(byte) => byte,
+        Err(err) => {
+            return Err(field_error(
+                field,
+                context,
+                offset,
+                format!("boolean decode failed: {err:?}"),
+            ));
+        }
+    };
+    match byte {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(field_error(
+            field,
+            context,
+            offset,
+            format!(
+                "invalid boolean byte {other} (expected 0 or 1); raw={}",
+                raw_hex(bytes, offset, 4)
+            ),
+        )),
+    }
+}
+
+fn read_component_diag(
+    r: &mut WireReader<'_>,
+    bytes: &[u8],
+    context: &str,
+) -> Result<ModdedNetworkComponent, String> {
+    let id_offset = r.position();
+    let id = read_string_diag(r, bytes, "id", context, id_offset)?;
+    if !is_namespaced(&id) {
+        return Err(field_error(
+            "id",
+            context,
+            id_offset,
+            format!(
+                "invalid resource location {}; raw={}",
+                string_snippet(&id),
+                raw_hex(bytes, id_offset, 8)
+            ),
+        ));
+    }
+    let version_offset = r.position();
+    let version = read_string_diag(r, bytes, "version", context, version_offset)?;
+    let flow_present_offset = r.position();
+    let flow_present = read_bool_diag(
+        r,
+        bytes,
+        "flow_present",
+        context,
+        flow_present_offset,
+    )?;
+    let flow = if flow_present {
+        let flow_offset = r.position();
+        let raw_flow = read_varint_diag(r, bytes, "flow_ordinal", context, flow_offset)?;
+        match PacketFlow::from_ordinal(raw_flow) {
+            Ok(flow) => Some(flow),
+            Err(_) => {
+                return Err(field_error(
+                    "flow_ordinal",
+                    context,
+                    flow_offset,
+                    format!(
+                        "invalid PacketFlow ordinal {raw_flow} (expected 0=serverbound or 1=clientbound); raw={}",
+                        raw_hex(bytes, flow_offset, 8)
+                    ),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let optional_offset = r.position();
+    let optional = read_bool_diag(r, bytes, "optional", context, optional_offset)?;
+    Ok(ModdedNetworkComponent {
+        id,
+        version,
+        flow,
+        optional,
+    })
+}
+
 /// Packet direction carried as an optional VarInt ordinal in a
 /// modded-network component.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -532,6 +719,83 @@ impl ModdedNetworkQueryPayload {
             by_protocol.push((protocol, components));
         }
         finish(&r)?;
+        Ok(Self { by_protocol })
+    }
+
+    /// Decodes a raw `neoforge:register` body like [`Self::decode`], but
+    /// on failure returns a diagnostic naming the exact failing field
+    /// (`map_count`, `protocol`, `component_count`, `id`, `version`,
+    /// `flow_present`, `flow_ordinal`, `optional`, or `trailing`), the
+    /// byte offset in the payload, and the offending value or a string
+    /// snippet. Never changes accept/reject behaviour.
+    pub fn decode_with_diagnostic(bytes: &[u8]) -> Result<Self, String> {
+        let mut r = WireReader::new(bytes);
+        let map_count_offset = r.position();
+        let map_count =
+            read_count_diag(&mut r, bytes, "map_count", "", map_count_offset)?;
+        let mut by_protocol: Vec<(ConnectionProtocol, Vec<ModdedNetworkComponent>)> = Vec::new();
+        for map_index in 0..map_count {
+            let protocol_offset = r.position();
+            let protocol_context = format!("#{map_index}");
+            let raw_protocol =
+                read_varint_diag(&mut r, bytes, "protocol", &protocol_context, protocol_offset)?;
+            let protocol = match ConnectionProtocol::from_ordinal(raw_protocol) {
+                Ok(protocol) => protocol,
+                Err(_) => {
+                    return Err(field_error(
+                        "protocol",
+                        &protocol_context,
+                        protocol_offset,
+                        format!(
+                            "invalid ConnectionProtocol ordinal {raw_protocol} (expected 0..=4); raw={}",
+                            raw_hex(bytes, protocol_offset, 8)
+                        ),
+                    ));
+                }
+            };
+            if by_protocol.iter().any(|(seen, _)| *seen == protocol) {
+                return Err(field_error(
+                    "protocol",
+                    &protocol_context,
+                    protocol_offset,
+                    format!(
+                        "duplicate protocol {} (ordinal {raw_protocol})",
+                        protocol.id()
+                    ),
+                ));
+            }
+            let count_offset = r.position();
+            let count_context = format!("#{map_index},protocol={}", protocol.id());
+            let count = read_count_diag(
+                &mut r,
+                bytes,
+                "component_count",
+                &count_context,
+                count_offset,
+            )?;
+            let mut components = Vec::new();
+            for component_index in 0..count {
+                let context = format!(
+                    "#{map_index}.#{component_index},protocol={}",
+                    protocol.id()
+                );
+                components.push(read_component_diag(&mut r, bytes, &context)?);
+            }
+            by_protocol.push((protocol, components));
+        }
+        if !r.is_empty() {
+            let offset = r.position();
+            let remaining = r.remaining();
+            return Err(field_error(
+                "trailing",
+                "",
+                offset,
+                format!(
+                    "{remaining} trailing byte(s); first={}",
+                    raw_hex(bytes, offset, remaining.min(16))
+                ),
+            ));
+        }
         Ok(Self { by_protocol })
     }
 
