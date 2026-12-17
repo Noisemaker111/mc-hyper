@@ -7,7 +7,7 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import { ROOT } from "./lib/machine.ts";
 import {
-  ArgError, USAGE, parseRealClientArgs, resolveManifestClasspath, ensureMissingLibraries,
+  ArgError, USAGE, parseRealClientArgs, resolveManifestClasspath, mergeInheritedManifest, ensureMissingLibraries,
   parseRealClientLog, parseServerTraceLog, evaluateCombinedVerdict, buildClientJvmArgs, clientEnv, resolveJavaBinary, manifestPathFor, clientJarFor,
   type RealClientConfig, type VersionManifest,
 } from "./lib/real-client.ts";
@@ -30,7 +30,15 @@ function fillDefaults(cfg: RealClientConfig): RealClientConfig {
 function loadManifest(cfg: RealClientConfig): VersionManifest | null {
   const p = manifestPathFor(cfg);
   if (!existsSync(p)) return null;
-  return JSON.parse(readFileSync(p, "utf8")) as VersionManifest;
+  const manifest = JSON.parse(readFileSync(p, "utf8")) as VersionManifest;
+  if (manifest.inheritsFrom) {
+    const parentPath = manifestPathFor({ clientDir: cfg.clientDir, version: manifest.inheritsFrom });
+    if (existsSync(parentPath)) {
+      const parent = JSON.parse(readFileSync(parentPath, "utf8")) as VersionManifest;
+      return mergeInheritedManifest(manifest, parent);
+    }
+  }
+  return manifest;
 }
 
 async function freePort(host: string): Promise<number> {
@@ -92,7 +100,7 @@ async function main(): Promise<number> {
   if (cfg.dryRun) {
     const manifest = cfg.clientDir ? loadManifest(cfg) : null;
     if (manifest && cfg.clientDir) {
-      const resolved = resolveManifestClasspath(manifest, clientJarFor(cfg), cfg.librariesDir, cfg.platform);
+      const resolved = resolveManifestClasspath(manifest, clientJarFor(cfg, manifest.inheritsFrom), cfg.librariesDir, cfg.platform);
       const argv = buildClientJvmArgs({ ...cfg, port: cfg.port ?? 25610 }, resolved);
       console.log(`dry-run: version=${cfg.version} classpath=${resolved.classpath.length} missing=${resolved.missingJars.length} main=${resolved.mainClass} assetIndex=${resolved.assetIndex}`);
       console.log(`dry-run: ${argv.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(" ")}`);
@@ -107,7 +115,7 @@ async function main(): Promise<number> {
   if (!cfg.clientDir) { console.error("real-client-test: --client-dir is required for a real run"); return 2; }
   const manifest = loadManifest(cfg);
   if (!manifest) { console.error(`real-client-test: FAIL manifest not found at ${manifestPathFor(cfg)}`); return 1; }
-  const clientJar = clientJarFor(cfg);
+  const clientJar = clientJarFor(cfg, manifest.inheritsFrom);
   if (!existsSync(clientJar)) { console.error(`real-client-test: FAIL client jar not found at ${clientJar}`); return 1; }
   const resolved = resolveManifestClasspath(manifest, clientJar, cfg.librariesDir, cfg.platform);
   if (!resolved.mainClass) { console.error("real-client-test: FAIL manifest has no mainClass"); return 1; }
@@ -129,7 +137,8 @@ async function main(): Promise<number> {
   };
   const formatServerTrace = () => {
     const s = parseServerTraceLog(serverLines);
-    return `real-client-test: server trace: handshakes=${s.handshakes} loginSuccess=${s.loginSuccess} knownPacks=${s.knownPacks} finishConfig=${s.finishConfig} playJoins=${s.playJoins} teleports=${s.teleportsConfirmed} chunkBatches=${s.chunkBatchesAcked} keepAlives=${s.keepAlivesAcked} disconnects=${s.disconnects} last=${s.lastLine || "(none)"} log=${serverLogPath}`;
+    const ground = s.posSamples > 0 ? ` pos=${s.posSamples} onGround=${s.onGroundCount} lastPos=(${s.lastPos})` : "";
+    return `real-client-test: server trace: handshakes=${s.handshakes} loginSuccess=${s.loginSuccess} knownPacks=${s.knownPacks} finishConfig=${s.finishConfig} playJoins=${s.playJoins} teleports=${s.teleportsConfirmed} chunkBatches=${s.chunkBatchesAcked} keepAlives=${s.keepAlivesAcked}${ground} disconnects=${s.disconnects} last=${s.lastLine || "(none)"} log=${serverLogPath}`;
   };
   const printServerTrace = () => { if (cfg.spawnServer) console.log(formatServerTrace()); };
   try {

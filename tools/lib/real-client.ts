@@ -123,9 +123,11 @@ export interface ManifestLibrary {
 }
 export interface VersionManifest {
   id?: string;
+  inheritsFrom?: string;
   mainClass?: string;
   assetIndex?: { id: string } | string;
   assets?: string;
+  arguments?: { jvm?: unknown[]; game?: unknown[] };
   libraries?: ManifestLibrary[];
 }
 
@@ -140,6 +142,8 @@ export interface ResolvedClasspath {
   missingJars: MissingJar[];
   mainClass: string;
   assetIndex: string;
+  jvmArgs?: string[];
+  gameArgs?: string[];
 }
 
 const osRuleMatches = (rule: ManifestRule, osName: OsName): boolean => {
@@ -177,11 +181,53 @@ const classifierKeysFor = (osName: OsName): string[] =>
   : osName === "windows" ? ["natives-windows", "natives-windows-x86_64", "natives-windows-arm64"]
   : ["natives-osx", "natives-osx-arm64", "natives-osx-x86_64"];
 
+function stringArgs(raw?: unknown[]): string[] {
+  return (raw ?? []).filter((entry): entry is string => typeof entry === "string");
+}
+
+function libIdentity(lib: ManifestLibrary): string {
+  const parts = (lib.name ?? "").split(":");
+  if (parts.length >= 2) return `${parts[0]}:${parts[1]}:${parts[3] ?? ""}`;
+  return lib.downloads?.artifact?.path ?? lib.name ?? "";
+}
+
+/** Merge a loader manifest (e.g. NeoForge `inheritsFrom: "1.21.1"`) with its parent vanilla manifest. */
+export function mergeInheritedManifest(child: VersionManifest, parent: VersionManifest): VersionManifest {
+  const seen = new Set<string>();
+  const libraries: ManifestLibrary[] = [];
+  for (const lib of [...(child.libraries ?? []), ...(parent.libraries ?? [])]) {
+    const key = libIdentity(lib);
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
+    libraries.push(lib);
+  }
+  return {
+    ...parent,
+    ...child,
+    mainClass: child.mainClass ?? parent.mainClass,
+    assetIndex: child.assetIndex ?? parent.assetIndex,
+    assets: child.assets ?? parent.assets,
+    arguments: {
+      jvm: stringArgs(child.arguments?.jvm),
+      game: stringArgs(child.arguments?.game),
+    },
+    libraries,
+  };
+}
+
 export function resolveManifestClasspath(manifest: VersionManifest, clientJar: string, libsDir: string, osName: OsName): ResolvedClasspath {
-  const classpath: string[] = [clientJar];
+  const classpath: string[] = [];
+  const seen = new Set<string>();
   const missingJars: MissingJar[] = [];
+  const isBootstrapLauncher = (manifest.mainClass ?? "").includes("BootstrapLauncher");
+  if (clientJar && !isBootstrapLauncher) {
+    classpath.push(clientJar);
+    seen.add(clientJar);
+  }
   const add = (relPath: string, meta?: { url?: string; sha1?: string }) => {
     const abs = join(libsDir, ...relPath.split("/"));
+    if (seen.has(abs)) return;
+    seen.add(abs);
     classpath.push(abs);
     if (!existsSync(abs)) missingJars.push({ path: abs, url: meta?.url, sha1: meta?.sha1 });
   };
@@ -204,7 +250,15 @@ export function resolveManifestClasspath(manifest: VersionManifest, clientJar: s
     }
   }
   const assetIndex = typeof manifest.assetIndex === "string" ? manifest.assetIndex : manifest.assetIndex?.id ?? manifest.assets ?? manifest.id ?? "";
-  return { classpath, missingJars, mainClass: manifest.mainClass ?? "", assetIndex };
+  const isLoaderManifest = Boolean(manifest.inheritsFrom);
+  return {
+    classpath,
+    missingJars,
+    mainClass: manifest.mainClass ?? "",
+    assetIndex,
+    jvmArgs: isLoaderManifest ? stringArgs(manifest.arguments?.jvm) : [],
+    gameArgs: isLoaderManifest ? stringArgs(manifest.arguments?.game) : [],
+  };
 }
 
 // ---- downloading missing libraries + native extraction ---------------------------------------
@@ -337,6 +391,9 @@ export interface ServerTraceSummary {
   teleportsConfirmed: number;
   chunkBatchesAcked: number;
   keepAlivesAcked: number;
+  posSamples: number;
+  onGroundCount: number;
+  lastPos: string | null;
   disconnects: number;
   lastLine: string;
   sawPlayAck: boolean;
@@ -345,8 +402,9 @@ export interface ServerTraceSummary {
 export function parseServerTraceLog(lines: string[]): ServerTraceSummary {
   const summary: ServerTraceSummary = {
     handshakes: 0, loginSuccess: 0, knownPacks: 0, finishConfig: 0, playJoins: 0,
-    teleportsConfirmed: 0, chunkBatchesAcked: 0, keepAlivesAcked: 0, disconnects: 0,
-    lastLine: "", sawPlayAck: false,
+    teleportsConfirmed: 0, chunkBatchesAcked: 0, keepAlivesAcked: 0,
+    posSamples: 0, onGroundCount: 0, lastPos: null,
+    disconnects: 0, lastLine: "", sawPlayAck: false,
   };
   let lastNonEmpty = "";
   for (const raw of lines) {
@@ -354,14 +412,20 @@ export function parseServerTraceLog(lines: string[]): ServerTraceSummary {
     if (!line) continue;
     lastNonEmpty = line;
     if (/\[wire\]/i.test(line)) summary.lastLine = line;
-    if (/\[wire\].*handshake/i.test(line)) summary.handshakes++;
-    if (/\[wire\].*(?:login_success|LoginSuccess)/i.test(line)) summary.loginSuccess++;
+    if (/\[wire\].*(?:handshake|phase Handshaking -> Login)/i.test(line)) summary.handshakes++;
+    if (/\[wire\].*(?:login_success|LoginSuccess|phase Login -> AwaitKnownPacks)/i.test(line)) summary.loginSuccess++;
     if (/\[wire\].*(?:known_packs|SelectKnownPacks)/i.test(line)) summary.knownPacks++;
-    if (/\[wire\].*(?:finish_config|FinishConfiguration)/i.test(line)) summary.finishConfig++;
-    if (/\[wire\].*(?:play_join|enter_play)/i.test(line)) summary.playJoins++;
+    if (/\[wire\].*(?:finish_config|FinishConfiguration|phase AwaitKnownPacks -> AwaitFinishAck)/i.test(line)) summary.finishConfig++;
+    if (/\[wire\].*(?:play_join|enter_play|phase AwaitFinishAck -> Play)/i.test(line)) summary.playJoins++;
     if (/\[wire\].*(?:confirm_teleport|ConfirmTeleportation)/i.test(line)) summary.teleportsConfirmed++;
     if (/\[wire\].*(?:chunk_batch_ack|ChunkBatchReceived)/i.test(line)) summary.chunkBatchesAcked++;
-    if (/\[wire\].*(?:keep_alive_ack|PlayKeepAlive)/i.test(line)) summary.keepAlivesAcked++;
+    if (/\[wire\].*(?:keep_alive_ack|PlayKeepAlive|\bKeepAlive\b)/i.test(line)) summary.keepAlivesAcked++;
+    const posMatch = line.match(/\[wire\]\s+pos\s+(x=[^\s]+\s+y=[^\s]+\s+z=[^\s]+)\s+on_ground=(true|false)/i);
+    if (posMatch) {
+      summary.posSamples++;
+      if (posMatch[2].toLowerCase() === "true") summary.onGroundCount++;
+      summary.lastPos = `${posMatch[1]} on_ground=${posMatch[2]}`;
+    }
     if (/\[wire\].*disconnect/i.test(line)) summary.disconnects++;
   }
   if (!summary.lastLine) summary.lastLine = lastNonEmpty;
@@ -405,16 +469,27 @@ export function clientEnv(cfg: Pick<RealClientConfig, "platform" | "headless">):
 
 export function buildClientJvmArgs(cfg: RealClientConfig, resolved: ResolvedClasspath, gameDirOverride?: string): string[] {
   const sep = cfg.platform === "windows" ? ";" : ":";
+  const libsDir = cfg.librariesDir || join(cfg.clientDir, "libraries");
   const nativesDir = cfg.nativesDir || join(cfg.clientDir, "natives");
   const assetsDir = cfg.assetsDir || join(cfg.clientDir, "assets");
   const gameDir = gameDirOverride || cfg.clientDir;
   const java = cfg.java ?? "java";
+  const expand = (arg: string) =>
+    arg
+      .replaceAll("${library_directory}", libsDir)
+      .replaceAll("${classpath_separator}", sep)
+      .replaceAll("${version_name}", cfg.version)
+      .replaceAll("${natives_directory}", nativesDir);
+  const extraJvm = (resolved.jvmArgs ?? []).map(expand);
+  const extraGame = (resolved.gameArgs ?? []).map(expand);
   const args = [
     `-Djava.library.path=${nativesDir}`,
     "-Dorg.lwjgl.util.Debug=false",
     "-Xmx2G",
+    ...extraJvm,
     "-cp", resolved.classpath.join(sep),
     resolved.mainClass,
+    ...extraGame,
     "--version", cfg.version,
     "--gameDir", gameDir,
     "--assetsDir", assetsDir,
@@ -431,6 +506,19 @@ export function buildClientJvmArgs(cfg: RealClientConfig, resolved: ResolvedClas
   return [java, ...args];
 }
 
-export const manifestPathFor = (cfg: Pick<RealClientConfig, "clientDir" | "version">) => join(cfg.clientDir, `${cfg.version}.json`);
-export const clientJarFor = (cfg: Pick<RealClientConfig, "clientDir">) => join(cfg.clientDir, "client.jar");
+export const manifestPathFor = (cfg: Pick<RealClientConfig, "clientDir" | "version">) => {
+  const flat = join(cfg.clientDir, `${cfg.version}.json`);
+  if (existsSync(flat)) return flat;
+  const nested = join(cfg.clientDir, "versions", cfg.version, `${cfg.version}.json`);
+  return existsSync(nested) ? nested : flat;
+};
+export const clientJarFor = (cfg: Pick<RealClientConfig, "clientDir" | "version">, inheritsFrom?: string) => {
+  const flat = join(cfg.clientDir, "client.jar");
+  if (existsSync(flat)) return flat;
+  for (const ver of [cfg.version, inheritsFrom].filter((v): v is string => Boolean(v))) {
+    const nested = join(cfg.clientDir, "versions", ver, `${ver}.jar`);
+    if (existsSync(nested)) return nested;
+  }
+  return flat;
+};
 export const absPath = (p: string) => resolvePath(p);

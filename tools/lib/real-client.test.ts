@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  ArgError, parseRealClientArgs, resolveManifestClasspath, parseRealClientLog, parseServerTraceLog,
+  ArgError, parseRealClientArgs, resolveManifestClasspath, mergeInheritedManifest, parseRealClientLog, parseServerTraceLog,
   evaluateCombinedVerdict, buildClientJvmArgs, mavenCoordPath, ensureMissingLibraries, sha1Hex, type VersionManifest,
 } from "./real-client.ts";
 
@@ -203,10 +203,50 @@ test("parseServerTraceLog: stalled-at-login and empty traces fail closed", () =>
   const empty = parseServerTraceLog([]);
   expect(empty).toEqual({
     handshakes: 0, loginSuccess: 0, knownPacks: 0, finishConfig: 0, playJoins: 0,
-    teleportsConfirmed: 0, chunkBatchesAcked: 0, keepAlivesAcked: 0, disconnects: 0,
-    lastLine: "", sawPlayAck: false,
+    teleportsConfirmed: 0, chunkBatchesAcked: 0, keepAlivesAcked: 0,
+    posSamples: 0, onGroundCount: 0, lastPos: null,
+    disconnects: 0, lastLine: "", sawPlayAck: false,
   });
   expect(parseServerTraceLog(["", "   "]).lastLine).toBe("");
+
+  const ground = parseServerTraceLog([
+    "[wire] pos x=0.50 y=80.00 z=0.50 on_ground=false user=Alice",
+    "[wire] pos x=0.50 y=65.00 z=0.50 on_ground=true user=Alice",
+  ]);
+  expect(ground.posSamples).toBe(2);
+  expect(ground.onGroundCount).toBe(1);
+  expect(ground.lastPos).toBe("x=0.50 y=65.00 z=0.50 on_ground=true");
+});
+
+test("mergeInheritedManifest + buildClientJvmArgs expands NeoForge BootstrapLauncher args", () => {
+  const child: VersionManifest = {
+    id: "neoforge-21.1.267",
+    inheritsFrom: "1.21.1",
+    mainClass: "cpw.mods.bootstraplauncher.BootstrapLauncher",
+    arguments: {
+      jvm: ["-DlibraryDirectory=${library_directory}", "-p", "${library_directory}/boot.jar${classpath_separator}${library_directory}/asm.jar"],
+      game: ["--launchTarget", "forgeclient"],
+    },
+    libraries: [
+      { name: "com.example:always:2.0", downloads: { artifact: { path: "com/example/always/2.0/always-2.0.jar" } } },
+    ],
+  };
+  const merged = mergeInheritedManifest(child, manifest);
+  expect(merged.mainClass).toBe("cpw.mods.bootstraplauncher.BootstrapLauncher");
+  expect(merged.assetIndex).toEqual({ id: "16" });
+  // child library overrides parent same group:artifact
+  const paths = (merged.libraries ?? []).map((l) => l.downloads?.artifact?.path);
+  expect(paths).toContain("com/example/always/2.0/always-2.0.jar");
+  expect(paths).not.toContain("com/example/always/1.0/always-1.0.jar");
+
+  const resolved = resolveManifestClasspath(merged, "/c/1.21.1.jar", "/libs", "linux");
+  const cfg = parseRealClientArgs(["--client-dir", "/c", "--version", "neoforge-21.1.267", "--libraries-dir", "/libs", "--port", "25610"]);
+  const argv = buildClientJvmArgs({ ...cfg, platform: "linux", headless: false, java: "/usr/bin/java" }, resolved);
+  expect(argv).toContain("-DlibraryDirectory=/libs");
+  expect(argv).toContain("/libs/boot.jar:/libs/asm.jar");
+  expect(argv).toContain("cpw.mods.bootstraplauncher.BootstrapLauncher");
+  expect(argv).toContain("--launchTarget");
+  expect(argv).toContain("forgeclient");
 });
 
 test("parseRealClientLog: [System] [CHAT] joined line counts as play join", () => {
