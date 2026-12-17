@@ -354,6 +354,120 @@ pub const SHIM_CLASS_MENU_TYPE: ClassId = ClassId(957);
 pub const SHIM_CLASS_BLOCK_ENTITY_TYPE: ClassId = ClassId(958);
 /// Heap class id for shim-allocated logger objects.
 pub const SHIM_CLASS_LOGGER: ClassId = ClassId(959);
+/// NBT list tag objects (`ListTag`).
+pub const SHIM_CLASS_LIST_TAG: ClassId = ClassId(960);
+/// NBT `ByteTag`.
+pub const SHIM_CLASS_BYTE_TAG: ClassId = ClassId(961);
+/// NBT `ShortTag`.
+pub const SHIM_CLASS_SHORT_TAG: ClassId = ClassId(962);
+/// NBT `IntTag`.
+pub const SHIM_CLASS_INT_TAG: ClassId = ClassId(963);
+/// NBT `LongTag`.
+pub const SHIM_CLASS_LONG_TAG: ClassId = ClassId(964);
+/// NBT `FloatTag`.
+pub const SHIM_CLASS_FLOAT_TAG: ClassId = ClassId(965);
+/// NBT `DoubleTag`.
+pub const SHIM_CLASS_DOUBLE_TAG: ClassId = ClassId(966);
+/// NBT `StringTag`.
+pub const SHIM_CLASS_STRING_TAG: ClassId = ClassId(967);
+/// NBT `ByteArrayTag`.
+pub const SHIM_CLASS_BYTE_ARRAY_TAG: ClassId = ClassId(968);
+/// NBT `IntArrayTag`.
+pub const SHIM_CLASS_INT_ARRAY_TAG: ClassId = ClassId(969);
+/// NBT `LongArrayTag`.
+pub const SHIM_CLASS_LONG_ARRAY_TAG: ClassId = ClassId(970);
+/// Generic NBT `Tag` handle.
+pub const SHIM_CLASS_TAG: ClassId = ClassId(971);
+/// NeoForge `FluidStack` handle.
+pub const SHIM_CLASS_FLUID_STACK: ClassId = ClassId(972);
+/// NeoForge fluid handler (`IFluidHandler` / `FluidTank`).
+pub const SHIM_CLASS_FLUID_HANDLER: ClassId = ClassId(973);
+/// NeoForge `FluidTank`.
+pub const SHIM_CLASS_FLUID_TANK: ClassId = ClassId(974);
+/// NeoForge energy storage (`IEnergyStorage` / `EnergyStorage`).
+pub const SHIM_CLASS_ENERGY_STORAGE: ClassId = ClassId(975);
+/// Minecraft `Container` handle.
+pub const SHIM_CLASS_CONTAINER: ClassId = ClassId(976);
+/// Minecraft `SimpleContainer` handle.
+pub const SHIM_CLASS_SIMPLE_CONTAINER: ClassId = ClassId(977);
+/// Minecraft `Slot` handle.
+pub const SHIM_CLASS_SLOT: ClassId = ClassId(978);
+/// Minecraft `AbstractContainerMenu` handle.
+pub const SHIM_CLASS_MENU: ClassId = ClassId(979);
+/// `java/util/Map$Entry` handle.
+pub const SHIM_CLASS_MAP_ENTRY: ClassId = ClassId(980);
+/// `java/util/UUID` handle.
+pub const SHIM_CLASS_UUID: ClassId = ClassId(981);
+/// Minecraft `Vec3` handle.
+pub const SHIM_CLASS_VEC3: ClassId = ClassId(982);
+/// Minecraft `AABB` handle.
+pub const SHIM_CLASS_AABB: ClassId = ClassId(983);
+/// Minecraft `Vec2` handle.
+pub const SHIM_CLASS_VEC2: ClassId = ClassId(984);
+/// Mojang `Codec` handle.
+pub const SHIM_CLASS_CODEC: ClassId = ClassId(985);
+/// Mojang `MapCodec` handle.
+pub const SHIM_CLASS_MAP_CODEC: ClassId = ClassId(986);
+/// Minecraft `StreamCodec` handle.
+pub const SHIM_CLASS_STREAM_CODEC: ClassId = ClassId(987);
+/// Mojang `DataResult` handle.
+pub const SHIM_CLASS_DATA_RESULT: ClassId = ClassId(988);
+/// Mojang `Pair` handle.
+pub const SHIM_CLASS_PAIR: ClassId = ClassId(989);
+/// JOML `Vector3f` handle.
+pub const SHIM_CLASS_VECTOR3F: ClassId = ClassId(990);
+/// JOML `Vector3d` handle.
+pub const SHIM_CLASS_VECTOR3D: ClassId = ClassId(991);
+/// JOML `Quaternionf` handle.
+pub const SHIM_CLASS_QUATERNIONF: ClassId = ClassId(992);
+/// JOML `Matrix4f` handle.
+pub const SHIM_CLASS_MATRIX4F: ClassId = ClassId(993);
+/// `PoseStack` handle.
+pub const SHIM_CLASS_POSE_STACK: ClassId = ClassId(994);
+/// `VertexConsumer` / `BufferBuilder` handle.
+pub const SHIM_CLASS_VERTEX_CONSUMER: ClassId = ClassId(995);
+/// `EditBox` handle.
+pub const SHIM_CLASS_EDIT_BOX: ClassId = ClassId(996);
+/// `GuiGraphics` handle.
+pub const SHIM_CLASS_GUI_GRAPHICS: ClassId = ClassId(997);
+/// `java/io/File` handle.
+pub const SHIM_CLASS_FILE: ClassId = ClassId(998);
+/// `java/nio/file/Path` handle.
+pub const SHIM_CLASS_PATH: ClassId = ClassId(999);
+/// `BlockBehaviour$Properties` handle.
+pub const SHIM_CLASS_BLOCK_PROPERTIES: ClassId = ClassId(1000);
+/// `Item$Properties` handle.
+pub const SHIM_CLASS_ITEM_PROPERTIES: ClassId = ClassId(1001);
+/// Data-gen recipe builder handle.
+pub const SHIM_CLASS_RECIPE_BUILDER: ClassId = ClassId(1002);
+/// `SynchedEntityData` handle.
+pub const SHIM_CLASS_SYNCED_DATA: ClassId = ClassId(1003);
+/// `DynamicOps` handle.
+pub const SHIM_CLASS_DYNAMIC_OPS: ClassId = ClassId(1004);
+/// Guava `ImmutableMap` handle.
+pub const SHIM_CLASS_IMMUTABLE_MAP: ClassId = ClassId(1005);
+/// Guava `ImmutableList` handle.
+pub const SHIM_CLASS_IMMUTABLE_LIST: ClassId = ClassId(1006);
+/// Guava `ImmutableSet` handle.
+pub const SHIM_CLASS_IMMUTABLE_SET: ClassId = ClassId(1007);
+/// Guava `Multimap` handle.
+pub const SHIM_CLASS_MULTIMAP: ClassId = ClassId(1008);
+/// `ModConfigSpec` handle.
+pub const SHIM_CLASS_MOD_CONFIG_SPEC: ClassId = ClassId(1009);
+/// NeoForge event object handle.
+pub const SHIM_CLASS_EVENT: ClassId = ClassId(1010);
+/// `FluidState` handle.
+pub const SHIM_CLASS_FLUID_STATE: ClassId = ClassId(1011);
+/// `Fluid` handle.
+pub const SHIM_CLASS_FLUID: ClassId = ClassId(1012);
+/// `Holder` / `Holder$Reference` handle.
+pub const SHIM_CLASS_HOLDER: ClassId = ClassId(1013);
+/// `RandomSource` handle.
+pub const SHIM_CLASS_RANDOM_SOURCE: ClassId = ClassId(1014);
+/// `Player` handle.
+pub const SHIM_CLASS_PLAYER: ClassId = ClassId(1015);
+/// `BlockEntity` model / BakedModel handle.
+pub const SHIM_CLASS_OBJECT: ClassId = ClassId::OBJECT;
 
 fn invalid(msg: impl Into<String>) -> ClassLoadError {
     ClassLoadError::InvalidBytecode(msg.into())
@@ -881,7 +995,20 @@ impl ModClassLoader {
         if let Some(value) = self.resolved_static_fields.get(&key).copied() {
             return Some(value);
         }
-        let factory = self.static_field_shims.get(&key)?.clone();
+        if let Some(factory) = self.static_field_shims.get(&key).cloned() {
+            let value = factory(rt);
+            self.resolved_static_fields.insert(key, value);
+            return Some(value);
+        }
+        // Descriptor-tolerant lookup: registered shims may use a base
+        // type (e.g. `Codec` for `PrimitiveCodec`) while callers use a
+        // narrower descriptor for the same static field.
+        let matched_key = self
+            .static_field_shims
+            .keys()
+            .find(|(key_owner, key_name, _)| key_owner == owner && key_name == name)
+            .cloned()?;
+        let factory = self.static_field_shims.get(&matched_key)?.clone();
         let value = factory(rt);
         self.resolved_static_fields.insert(key, value);
         Some(value)
@@ -895,6 +1022,85 @@ impl ModClassLoader {
     /// The internal class name behind a `java/lang/Class` handle.
     pub fn class_name_of_object(&self, handle: ObjHandle) -> Option<&str> {
         self.class_objects.get(&handle).map(String::as_str)
+    }
+
+    /// Best-effort class name for any heap object (loaded classes first,
+    /// then shim class ids). Used by `Object.getClass` / reflection shims.
+    pub fn class_name_of_handle(&self, handle: ObjHandle, rt: &McRuntime) -> Option<String> {
+        if let Some(name) = self.concrete_class_of_maybe(JValue::Ref(handle), rt) {
+            return Some(name);
+        }
+        let class_id = rt.heap.class_id_of(handle)?;
+        let name = match class_id {
+            CLASS_OBJECT => "java/lang/Object",
+            CLASS_STRING => "java/lang/String",
+            CLASS_ARRAY_LIST => "java/util/ArrayList",
+            CLASS_HASH_MAP => "java/util/HashMap",
+            CLASS_BLOCK_POS => "net/minecraft/core/BlockPos",
+            CLASS_ITEM_STACK => "net/minecraft/world/item/ItemStack",
+            CLASS_LEVEL => "net/minecraft/world/level/Level",
+            SHIM_CLASS_OPTIONAL => "java/util/Optional",
+            SHIM_CLASS_ITERATOR => "java/util/Iterator",
+            SHIM_CLASS_RESOURCE_LOCATION => "net/minecraft/resources/ResourceLocation",
+            SHIM_CLASS_BLOCK_POS => "net/minecraft/core/BlockPos",
+            SHIM_CLASS_ITEM_STACK => "net/minecraft/world/item/ItemStack",
+            SHIM_CLASS_COMPOUND_TAG => "net/minecraft/nbt/CompoundTag",
+            SHIM_CLASS_LIST_TAG => "net/minecraft/nbt/ListTag",
+            SHIM_CLASS_BYTE_TAG => "net/minecraft/nbt/ByteTag",
+            SHIM_CLASS_SHORT_TAG => "net/minecraft/nbt/ShortTag",
+            SHIM_CLASS_INT_TAG => "net/minecraft/nbt/IntTag",
+            SHIM_CLASS_LONG_TAG => "net/minecraft/nbt/LongTag",
+            SHIM_CLASS_FLOAT_TAG => "net/minecraft/nbt/FloatTag",
+            SHIM_CLASS_DOUBLE_TAG => "net/minecraft/nbt/DoubleTag",
+            SHIM_CLASS_STRING_TAG => "net/minecraft/nbt/StringTag",
+            SHIM_CLASS_INTEGER => "java/lang/Integer",
+            SHIM_CLASS_LONG => "java/lang/Long",
+            SHIM_CLASS_BOOLEAN => "java/lang/Boolean",
+            SHIM_CLASS_CHARACTER => "java/lang/Character",
+            SHIM_CLASS_DIRECTION => "net/minecraft/core/Direction",
+            SHIM_CLASS_COMPONENT => "net/minecraft/network/chat/Component",
+            SHIM_CLASS_UUID => "java/util/UUID",
+            SHIM_CLASS_MAP_ENTRY => "java/util/Map$Entry",
+            SHIM_CLASS_FLUID_STACK => "net/neoforged/neoforge/fluids/FluidStack",
+            SHIM_CLASS_VEC3 => "net/minecraft/world/phys/Vec3",
+            SHIM_CLASS_AABB => "net/minecraft/world/phys/AABB",
+            SHIM_CLASS_VEC2 => "net/minecraft/world/phys/Vec2",
+            SHIM_CLASS_VECTOR3F => "org/joml/Vector3f",
+            SHIM_CLASS_VECTOR3D => "org/joml/Vector3d",
+            SHIM_CLASS_QUATERNIONF => "org/joml/Quaternionf",
+            SHIM_CLASS_MATRIX4F => "org/joml/Matrix4f",
+            SHIM_CLASS_POSE_STACK => "com/mojang/blaze3d/vertex/PoseStack",
+            SHIM_CLASS_VERTEX_CONSUMER => "com/mojang/blaze3d/vertex/VertexConsumer",
+            SHIM_CLASS_EDIT_BOX => "net/minecraft/client/gui/components/EditBox",
+            SHIM_CLASS_GUI_GRAPHICS => "net/minecraft/client/gui/GuiGraphics",
+            SHIM_CLASS_FILE => "java/io/File",
+            SHIM_CLASS_PATH => "java/nio/file/Path",
+            SHIM_CLASS_BLOCK_PROPERTIES => "net/minecraft/world/level/block/state/BlockBehaviour$Properties",
+            SHIM_CLASS_ITEM_PROPERTIES => "net/minecraft/world/item/Item$Properties",
+            SHIM_CLASS_CODEC => "com/mojang/serialization/Codec",
+            SHIM_CLASS_MAP_CODEC => "com/mojang/serialization/MapCodec",
+            SHIM_CLASS_STREAM_CODEC => "net/minecraft/network/codec/StreamCodec",
+            SHIM_CLASS_DATA_RESULT => "com/mojang/serialization/DataResult",
+            SHIM_CLASS_PAIR => "com/mojang/datafixers/util/Pair",
+            SHIM_CLASS_PLAYER => "net/minecraft/world/entity/player/Player",
+            SHIM_CLASS_LOGGER => "org/apache/logging/log4j/Logger",
+            _ => return None,
+        };
+        Some(name.to_owned())
+    }
+
+    /// Returns a cached `java/lang/Class` handle for an internal class name.
+    pub fn class_object_for_name(&mut self, class_name: &str, rt: &mut McRuntime) -> JValue {
+        if let Some(handle) = self.class_object_by_name.get(class_name).copied() {
+            return JValue::Ref(handle);
+        }
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_CLASS, 1);
+        let name_handle = rt.heap.alloc_string(class_name.to_owned());
+        let _ = rt.heap.set_field(handle, 0, JValue::Ref(name_handle));
+        self.class_objects.insert(handle, class_name.to_owned());
+        self.class_object_by_name
+            .insert(class_name.to_owned(), handle);
+        JValue::Ref(handle)
     }
 
     /// Bulk-loads raw `.class` bytes (e.g. extracted from a mod
@@ -1156,7 +1362,97 @@ impl ModClassLoader {
                 SHIM_CLASS_BLOCK_ENTITY_TYPE => &[
                     "net/minecraft/world/level/block/entity/BlockEntityType",
                 ],
-                SHIM_CLASS_LOGGER => &["org/apache/logging/log4j/Logger"],
+                SHIM_CLASS_LOGGER => &["org/apache/logging/log4j/Logger", "org/slf4j/Logger"],
+                SHIM_CLASS_LIST_TAG => &["net/minecraft/nbt/ListTag", "net/minecraft/nbt/Tag", "java/util/List"],
+                SHIM_CLASS_BYTE_TAG => &["net/minecraft/nbt/ByteTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
+                SHIM_CLASS_SHORT_TAG => &["net/minecraft/nbt/ShortTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
+                SHIM_CLASS_INT_TAG => &["net/minecraft/nbt/IntTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
+                SHIM_CLASS_LONG_TAG => &["net/minecraft/nbt/LongTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
+                SHIM_CLASS_FLOAT_TAG => &["net/minecraft/nbt/FloatTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
+                SHIM_CLASS_DOUBLE_TAG => &["net/minecraft/nbt/DoubleTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
+                SHIM_CLASS_STRING_TAG => &["net/minecraft/nbt/StringTag", "net/minecraft/nbt/Tag"],
+                SHIM_CLASS_BYTE_ARRAY_TAG => &["net/minecraft/nbt/ByteArrayTag", "net/minecraft/nbt/Tag"],
+                SHIM_CLASS_INT_ARRAY_TAG => &["net/minecraft/nbt/IntArrayTag", "net/minecraft/nbt/Tag"],
+                SHIM_CLASS_LONG_ARRAY_TAG => &["net/minecraft/nbt/LongArrayTag", "net/minecraft/nbt/Tag"],
+                SHIM_CLASS_TAG => &["net/minecraft/nbt/Tag"],
+                SHIM_CLASS_FLUID_STACK => &["net/neoforged/neoforge/fluids/FluidStack"],
+                SHIM_CLASS_FLUID_HANDLER => &[
+                    "net/neoforged/neoforge/fluids/capability/IFluidHandler",
+                    "net/neoforged/neoforge/fluids/capability/templates/FluidTank",
+                ],
+                SHIM_CLASS_FLUID_TANK => &[
+                    "net/neoforged/neoforge/fluids/capability/templates/FluidTank",
+                    "net/neoforged/neoforge/fluids/capability/IFluidHandler",
+                ],
+                SHIM_CLASS_ENERGY_STORAGE => &[
+                    "net/neoforged/neoforge/energy/IEnergyStorage",
+                    "net/neoforged/neoforge/energy/EnergyStorage",
+                ],
+                SHIM_CLASS_CONTAINER => &["net/minecraft/world/Container"],
+                SHIM_CLASS_SIMPLE_CONTAINER => &[
+                    "net/minecraft/world/SimpleContainer",
+                    "net/minecraft/world/Container",
+                ],
+                SHIM_CLASS_SLOT => &["net/minecraft/world/inventory/Slot"],
+                SHIM_CLASS_MENU => &["net/minecraft/world/inventory/AbstractContainerMenu"],
+                SHIM_CLASS_MAP_ENTRY => &["java/util/Map$Entry"],
+                SHIM_CLASS_UUID => &["java/util/UUID"],
+                SHIM_CLASS_VEC3 => &["net/minecraft/world/phys/Vec3"],
+                SHIM_CLASS_AABB => &["net/minecraft/world/phys/AABB"],
+                SHIM_CLASS_VEC2 => &["net/minecraft/world/phys/Vec2"],
+                SHIM_CLASS_CODEC => &["com/mojang/serialization/Codec"],
+                SHIM_CLASS_MAP_CODEC => &["com/mojang/serialization/MapCodec"],
+                SHIM_CLASS_STREAM_CODEC => &["net/minecraft/network/codec/StreamCodec"],
+                SHIM_CLASS_DATA_RESULT => &["com/mojang/serialization/DataResult"],
+                SHIM_CLASS_PAIR => &["com/mojang/datafixers/util/Pair"],
+                SHIM_CLASS_VECTOR3F => &["org/joml/Vector3f"],
+                SHIM_CLASS_VECTOR3D => &["org/joml/Vector3d"],
+                SHIM_CLASS_QUATERNIONF => &["org/joml/Quaternionf"],
+                SHIM_CLASS_MATRIX4F => &["org/joml/Matrix4f", "org/joml/Matrix4fStack"],
+                SHIM_CLASS_POSE_STACK => &["com/mojang/blaze3d/vertex/PoseStack"],
+                SHIM_CLASS_VERTEX_CONSUMER => &[
+                    "com/mojang/blaze3d/vertex/VertexConsumer",
+                    "com/mojang/blaze3d/vertex/BufferBuilder",
+                ],
+                SHIM_CLASS_EDIT_BOX => &["net/minecraft/client/gui/components/EditBox"],
+                SHIM_CLASS_GUI_GRAPHICS => &["net/minecraft/client/gui/GuiGraphics"],
+                SHIM_CLASS_FILE => &["java/io/File"],
+                SHIM_CLASS_PATH => &["java/nio/file/Path"],
+                SHIM_CLASS_BLOCK_PROPERTIES => &["net/minecraft/world/level/block/state/BlockBehaviour$Properties"],
+                SHIM_CLASS_ITEM_PROPERTIES => &["net/minecraft/world/item/Item$Properties"],
+                SHIM_CLASS_RECIPE_BUILDER => &[
+                    "net/minecraft/data/recipes/ShapedRecipeBuilder",
+                    "net/minecraft/data/recipes/ShapelessRecipeBuilder",
+                ],
+                SHIM_CLASS_SYNCED_DATA => &["net/minecraft/network/syncher/SynchedEntityData"],
+                SHIM_CLASS_DYNAMIC_OPS => &["com/mojang/serialization/DynamicOps"],
+                SHIM_CLASS_IMMUTABLE_MAP => &[
+                    "com/google/common/collect/ImmutableMap",
+                    "com/google/common/collect/BiMap",
+                    "java/util/Map",
+                ],
+                SHIM_CLASS_IMMUTABLE_LIST => &[
+                    "com/google/common/collect/ImmutableList",
+                    "com/google/common/collect/ImmutableCollection",
+                ],
+                SHIM_CLASS_IMMUTABLE_SET => &[
+                    "com/google/common/collect/ImmutableSet",
+                    "com/google/common/collect/ImmutableCollection",
+                ],
+                SHIM_CLASS_MULTIMAP => &[
+                    "com/google/common/collect/Multimap",
+                    "com/google/common/collect/ListMultimap",
+                ],
+                SHIM_CLASS_MOD_CONFIG_SPEC => &[
+                    "net/neoforged/neoforge/common/ModConfigSpec",
+                    "net/neoforged/neoforge/common/ModConfigSpec$IntValue",
+                ],
+                SHIM_CLASS_EVENT => &["net/neoforged/bus/api/Event"],
+                SHIM_CLASS_FLUID_STATE => &["net/minecraft/world/level/material/FluidState"],
+                SHIM_CLASS_FLUID => &["net/minecraft/world/level/material/Fluid", "net/minecraft/world/level/material/FlowingFluid"],
+                SHIM_CLASS_HOLDER => &["net/minecraft/core/Holder", "net/minecraft/core/Holder$Reference"],
+                SHIM_CLASS_RANDOM_SOURCE => &["net/minecraft/util/RandomSource"],
+                SHIM_CLASS_PLAYER => &["net/minecraft/world/entity/player/Player", "net/minecraft/world/entity/LivingEntity"],
                 _ => &[],
             };
             candidates.extend(names.iter().map(|name| (*name).to_owned()));
@@ -1197,6 +1493,15 @@ impl ModClassLoader {
         class_name: &str,
         rt: &mut McRuntime,
     ) -> Result<(), ClassLoadError> {
+        self.ensure_initialized_inner(class_name, rt, false)
+    }
+
+    fn ensure_initialized_inner(
+        &mut self,
+        class_name: &str,
+        rt: &mut McRuntime,
+        from_super: bool,
+    ) -> Result<(), ClassLoadError> {
         if !self.classes.contains_key(class_name) {
             return Err(ClassLoadError::ClassNotFound(class_name.to_owned()));
         }
@@ -1204,7 +1509,10 @@ impl ModClassLoader {
             return Ok(());
         }
         if self.init_stack.iter().any(|name| name == class_name) {
-            return Err(ClassLoadError::ClinitCycle(class_name.to_owned()));
+            if from_super {
+                return Err(ClassLoadError::ClinitCycle(class_name.to_owned()));
+            }
+            return Ok(());
         }
         self.init_stack.push(class_name.to_owned());
         let mut result: Result<(), ClassLoadError> = Ok(());
@@ -1215,7 +1523,7 @@ impl ModClassLoader {
         if let Some(super_name) = super_name
             && self.classes.contains_key(&super_name)
         {
-            result = self.ensure_initialized(&super_name, rt);
+            result = self.ensure_initialized_inner(&super_name, rt, true);
         }
         if result.is_ok() {
             let clinit = self.find_own_method(class_name, "<clinit>", "()V");
@@ -1540,6 +1848,30 @@ impl ModClassLoader {
         None
     }
 
+    fn has_external_ancestor(&self, class_name: &str) -> bool {
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut current = Some(class_name.to_owned());
+        while let Some(name) = current {
+            if !visited.insert(name.clone()) {
+                return false;
+            }
+            let Some(class) = self.classes.get(&name) else {
+                return true;
+            };
+            let Some(super_name) = class.super_name.clone() else {
+                return false;
+            };
+            if super_name == "java/lang/Object" {
+                return false;
+            }
+            if !self.classes.contains_key(&super_name) {
+                return true;
+            }
+            current = Some(super_name);
+        }
+        false
+    }
+
     fn field_slot(&self, class_name: &str, field_name: &str, descriptor: &str) -> Option<usize> {
         // The declaring class's own segment wins (hidden fields):
         // searching its full layout from the end picks its own field.
@@ -1580,8 +1912,44 @@ impl ModClassLoader {
                 shim(self, rt, args).map_err(ClassLoadError::NativeBridgeError),
             );
         }
-        let shim = self.shims.get(&key)?.clone();
-        Some(shim(rt, args).map_err(ClassLoadError::NativeBridgeError))
+        if let Some(shim) = self.shims.get(&key).cloned() {
+            return Some(shim(rt, args).map_err(ClassLoadError::NativeBridgeError));
+        }
+        // Descriptor-tolerant fallback when exactly one shim exists for
+        // this `(owner, name)`: the API contract is identified by the
+        // symbol; the descriptor differs only in widened parameter/return
+        // types or erased overload forms.
+        let context_key = {
+            let mut matches = self
+                .context_shims
+                .keys()
+                .filter(|(o, n, _)| o == owner && n == name);
+            match (matches.next(), matches.next()) {
+                (Some(first), None) => Some(first.clone()),
+                _ => None,
+            }
+        };
+        if let Some(matched) = context_key
+            && let Some(shim) = self.context_shims.get(&matched).cloned() {
+                return Some(
+                    shim(self, rt, args).map_err(ClassLoadError::NativeBridgeError),
+                );
+            }
+        let shim_key = {
+            let mut matches = self
+                .shims
+                .keys()
+                .filter(|(o, n, _)| o == owner && n == name);
+            match (matches.next(), matches.next()) {
+                (Some(first), None) => Some(first.clone()),
+                _ => None,
+            }
+        };
+        if let Some(matched) = shim_key
+            && let Some(shim) = self.shims.get(&matched).cloned() {
+                return Some(shim(rt, args).map_err(ClassLoadError::NativeBridgeError));
+            }
+        None
     }
 
     /// Initializes `target` unless it is already initialized, or it
@@ -1598,7 +1966,12 @@ impl ModClassLoader {
         if self.initialized.contains(target) {
             return Ok(());
         }
-        if frame_class == Some(target) && self.init_stack.iter().any(|name| name == target) {
+        // JLS 12.4.2: a recursive initialization request made by the
+        // same thread returns immediately instead of re-running
+        // `<clinit>`; genuine superclass hierarchy cycles are still
+        // rejected by `ensure_initialized`'s direct super progression.
+        let _ = frame_class;
+        if self.init_stack.iter().any(|name| name == target) {
             return Ok(());
         }
         self.ensure_initialized(target, rt)
@@ -1885,10 +2258,37 @@ impl ModClassLoader {
                 let mut shim_args = Vec::with_capacity(args.len() + 1);
                 shim_args.push(JValue::Ref(handle));
                 shim_args.extend(args);
-                let shim_result = match self.call_shim(owner, name, descriptor, &shim_args, rt) {
+                let mut shim_result = match self.call_shim(owner, name, descriptor, &shim_args, rt) {
                     Some(result) => Some(result),
                     None => self.call_shim(concrete, name, descriptor, &shim_args, rt),
                 };
+                if shim_result.is_none() {
+                    // The implementation may be inherited from an external
+                    // superclass (e.g. `java/lang/Enum`) that is shimmed but
+                    // not loaded from the probed jar.
+                    let mut current = Some(concrete.to_owned());
+                    let mut visited: BTreeSet<String> = BTreeSet::new();
+                    while let Some(class_name) = current {
+                        if !visited.insert(class_name.clone()) {
+                            break;
+                        }
+                        let Some(class) = self.classes.get(&class_name) else {
+                            break;
+                        };
+                        let next = class.super_name.clone();
+                        if let Some(super_name) = next {
+                            if !self.classes.contains_key(&super_name) {
+                                shim_result = self.call_shim(&super_name, name, descriptor, &shim_args, rt);
+                                if shim_result.is_some() {
+                                    break;
+                                }
+                            }
+                            current = Some(super_name);
+                        } else {
+                            break;
+                        }
+                    }
+                }
                 match shim_result {
                     Some(result) => result,
                     None => {
@@ -2362,12 +2762,46 @@ impl ModClassLoader {
                             stack.push(value);
                             continue;
                         }
+                        if op == 0xB2 {
+                            // Inherited static field on an external superclass.
+                            let mut resolved = None;
+                            let mut current = Some(ref_class.clone());
+                            let mut visited: BTreeSet<String> = BTreeSet::new();
+                            while let Some(class_name) = current {
+                                if !visited.insert(class_name.clone()) {
+                                    break;
+                                }
+                                let Some(class) = self.classes.get(&class_name) else {
+                                    break;
+                                };
+                                let next = class.super_name.clone();
+                                if let Some(super_name) = next {
+                                    if !self.classes.contains_key(&super_name)
+                                        && let Some(value) = self.resolve_static_field_shim(
+                                            &super_name,
+                                            &field_name,
+                                            &descriptor,
+                                            rt,
+                                        )
+                                    {
+                                        resolved = Some(value);
+                                        break;
+                                    }
+                                    current = Some(super_name);
+                                } else {
+                                    break;
+                                }
+                            }
+                            if let Some(value) = resolved {
+                                stack.push(value);
+                                continue;
+                            }
+                        }
                         if op == 0xB3
-                            && self.static_field_shims.contains_key(&(
-                                ref_class.clone(),
-                                field_name.clone(),
-                                descriptor.clone(),
-                            ))
+                            && self
+                                .static_field_shims
+                                .keys()
+                                .any(|(o, n, _)| o == &ref_class && n == &field_name)
                         {
                             let value = pop(&mut stack)?;
                             self.resolved_static_fields.insert(
@@ -2397,13 +2831,26 @@ impl ModClassLoader {
                 0xB4 | 0xB5 => {
                     let index = read_u16(&code, &mut pc)?;
                     let (ref_class, field_name, descriptor) = cp_member_ref(&cp, index)?;
-                    let slot = self
-                        .field_slot(&ref_class, &field_name, &descriptor)
-                        .ok_or_else(|| {
-                            ClassLoadError::FieldNotFound(format!(
-                                "{ref_class}.{field_name}:{descriptor}"
-                            ))
-                        })?;
+                    let Some(slot) = self.field_slot(&ref_class, &field_name, &descriptor) else {
+                        if !self.classes.contains_key(&ref_class)
+                            || self.has_external_ancestor(&ref_class)
+                        {
+                            // Instance field on an external shim class, or
+                            // inherited from an external superclass whose
+                            // layout is unavailable: consume the receiver
+                            // (and store value) with descriptor defaults.
+                            let _receiver = pop(&mut stack)?;
+                            if op == 0xB5 {
+                                let _value = pop(&mut stack)?;
+                            } else {
+                                stack.push(default_value(&descriptor));
+                            }
+                            continue;
+                        }
+                        return Err(ClassLoadError::FieldNotFound(format!(
+                            "{ref_class}.{field_name}:{descriptor}"
+                        )));
+                    };
                     if op == 0xB4 {
                         let handle = pop_ref(&mut stack)?;
                         let value = rt
@@ -2563,7 +3010,46 @@ impl ModClassLoader {
                             None
                         }
                     });
-                    if let Some((t_owner, t_name, t_desc, kind)) = lambda_target {
+                    let type_switch = bootstrap.and_then(|entry| {
+                        let (b_owner, b_name, _) = match cp
+                            .get(usize::from(entry.method_handle_index))
+                        {
+                            Some(CpEntry::MethodHandle { index, .. }) => {
+                                cp_member_ref(&cp, *index).ok()?
+                            }
+                            _ => return None,
+                        };
+                        if b_owner == "java/lang/runtime/SwitchBootstraps" && b_name == "typeSwitch" {
+                            Some(entry.arguments.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(label_args) = type_switch {
+                        let value = idy_args.first().copied().unwrap_or(JValue::Null);
+                        let start = idy_args
+                            .get(1)
+                            .and_then(|v| v.as_i32())
+                            .unwrap_or(0)
+                            .max(0) as usize;
+                        let mut matched: i32 = -1;
+                        for (label_index, arg) in label_args.iter().enumerate().skip(start) {
+                            let Some(CpEntry::Class { name_index }) = cp.get(usize::from(*arg)) else {
+                                continue;
+                            };
+                            let Ok(target) = cp_utf8(&cp, *name_index) else {
+                                continue;
+                            };
+                            let is_match = value
+                                .as_ref()
+                                .is_some_and(|handle| self.is_instance_of_name(handle, &target, rt));
+                            if is_match {
+                                matched = label_index as i32;
+                                break;
+                            }
+                        }
+                        stack.push(JValue::I32(matched));
+                    } else if let Some((t_owner, t_name, t_desc, kind)) = lambda_target {
                         let handle = rt.heap.alloc_instance(SHIM_CLASS_LAMBDA, 0);
                         self.lambdas.insert(
                             handle,

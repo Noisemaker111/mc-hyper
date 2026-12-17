@@ -155,6 +155,7 @@ pub fn probe_jar_bytes(
             "makeConcatWithConstants",
         ),
         ("java/lang/runtime/ObjectMethods", "bootstrap"),
+        ("java/lang/runtime/SwitchBootstraps", "typeSwitch"),
     ] {
         implemented.insert((owner.to_owned(), name.to_owned()));
     }

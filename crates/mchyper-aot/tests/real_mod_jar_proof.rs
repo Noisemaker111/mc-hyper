@@ -561,11 +561,11 @@ fn builtin_bootstrap_methods_are_counted_as_implemented() {
     assert!(report.top_missing.is_empty(), "top_missing: {:?}", report.top_missing);
 }
 
-#[test]
-fn real_atm10_jar_live_probe_when_present() {
+fn atm10_jar_candidates() -> Vec<std::path::PathBuf> {
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(extra) = std::env::var("MCHYPER_REAL_MOD_JARS") {
-        for entry in extra.split([';', ':']) {
+        let separator = if extra.contains(';') { ';' } else { ':' };
+        for entry in extra.split(separator) {
             let trimmed = entry.trim();
             if !trimmed.is_empty() && Path::new(trimmed).exists() {
                 candidates.push(std::path::PathBuf::from(trimmed));
@@ -602,6 +602,12 @@ fn real_atm10_jar_live_probe_when_present() {
             }
         }
     }
+    candidates
+}
+
+#[test]
+fn real_atm10_jar_live_probe_when_present() {
+    let candidates = atm10_jar_candidates();
     let mut probed = 0_usize;
     for path in candidates {
         let mut rt = McRuntime::new();
@@ -621,29 +627,31 @@ fn real_atm10_jar_live_probe_when_present() {
             .unwrap_or_default();
         if file_name.starts_with("pipez-neoforge-1.21.1-1.2.31") {
             assert!(
-                report.external_methods_covered > 250,
-                "expected shim pack #3 coverage jump for {file_name}: {report:?}"
+                report.external_methods_covered > 700
+                    && report.coverage_pct >= 90.0,
+                "expected shim pack #4 coverage for {file_name}: {report:?}"
             );
             assert!(
-                report.clinits_succeeded >= 35,
+                report.clinits_succeeded >= 60,
                 "expected clinit jump for {file_name}: {report:?}"
             );
             assert!(
-                report.methods_succeeded >= 20,
+                report.methods_succeeded >= 45,
                 "expected static method jump for {file_name}: {report:?}"
             );
         }
         if file_name.starts_with("functionalstorage-1.21.1-1.5.8") {
             assert!(
-                report.external_methods_covered > 240,
-                "expected shim pack #3 coverage jump for {file_name}: {report:?}"
+                report.external_methods_covered > 750
+                    && report.coverage_pct >= 78.0,
+                "expected shim pack #4 coverage for {file_name}: {report:?}"
             );
             assert!(
-                report.clinits_succeeded >= 20,
+                report.clinits_succeeded >= 50,
                 "expected clinit jump for {file_name}: {report:?}"
             );
             assert!(
-                report.methods_succeeded >= 12,
+                report.methods_succeeded >= 32,
                 "expected static method jump for {file_name}: {report:?}"
             );
         }
@@ -651,5 +659,93 @@ fn real_atm10_jar_live_probe_when_present() {
     }
     if probed == 0 {
         println!("skip: no real ATM10 jar present on this host");
+    }
+}
+
+#[test]
+fn real_atm10_multi_jar_verification_summary_when_present() {
+    let candidates = atm10_jar_candidates();
+    if candidates.is_empty() {
+        println!("skip: no real ATM10 jar present on this host");
+        return;
+    }
+    let mut probed_files = Vec::new();
+    let mut jars = 0_usize;
+    let mut total_classes = 0_usize;
+    let mut total_external = 0_usize;
+    let mut total_covered = 0_usize;
+    let mut total_clinits_attempted = 0_usize;
+    let mut total_clinits_succeeded = 0_usize;
+    let mut total_methods_attempted = 0_usize;
+    let mut total_methods_succeeded = 0_usize;
+    let mut total_receipts = 0_usize;
+    for path in candidates {
+        let mut rt = McRuntime::new();
+        let report = probe_jar_path(&path, &RealModProbeConfig::default(), &mut rt)
+            .expect("probe real on-disk jar for summary");
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        println!(
+            "multi-jar probe {file_name}: coverage {}/{} ({:.1}%), clinits {}/{}, methods {}/{}, receipts={}",
+            report.external_methods_covered,
+            report.external_methods_total,
+            report.coverage_pct,
+            report.clinits_succeeded,
+            report.clinits_attempted,
+            report.methods_succeeded,
+            report.methods_attempted,
+            report.executed_receipts.len(),
+        );
+        assert!(report.classes_loaded > 50, "report: {report:?}");
+        assert!(report.external_methods_covered > 0, "report: {report:?}");
+        assert!(!report.executed_receipts.is_empty(), "report: {report:?}");
+        jars += 1;
+        total_classes += report.classes_loaded;
+        total_external += report.external_methods_total;
+        total_covered += report.external_methods_covered;
+        total_clinits_attempted += report.clinits_attempted;
+        total_clinits_succeeded += report.clinits_succeeded;
+        total_methods_attempted += report.methods_attempted;
+        total_methods_succeeded += report.methods_succeeded;
+        total_receipts += report.executed_receipts.len();
+        probed_files.push(file_name);
+    }
+    let overall_pct = if total_external == 0 {
+        100.0
+    } else {
+        100.0 * total_covered as f64 / total_external as f64
+    };
+    println!(
+        "ATM10 multi-jar verification summary: jars={jars} classes={total_classes} coverage={total_covered}/{total_external} ({overall_pct:.1}%) clinits={total_clinits_succeeded}/{total_clinits_attempted} methods={total_methods_succeeded}/{total_methods_attempted} receipts={total_receipts}"
+    );
+    assert!(jars >= 1);
+    assert!(total_receipts > 0);
+    let has_pipez = probed_files
+        .iter()
+        .any(|name| name.starts_with("pipez-neoforge-1.21.1-1.2.31"));
+    let has_functional_storage = probed_files
+        .iter()
+        .any(|name| name.starts_with("functionalstorage-1.21.1-1.5.8"));
+    if has_pipez && has_functional_storage {
+        assert!(total_external > 1500, "external: {total_external}");
+        assert!(
+            total_covered >= 1500,
+            "multi-jar covered {total_covered}/{total_external} ({overall_pct:.1}%)"
+        );
+        assert!(
+            overall_pct >= 80.0,
+            "multi-jar coverage {overall_pct:.1}%"
+        );
+        assert!(
+            total_clinits_succeeded >= 110,
+            "multi-jar clinits {total_clinits_succeeded}/{total_clinits_attempted}"
+        );
+        assert!(
+            total_methods_succeeded >= 75,
+            "multi-jar methods {total_methods_succeeded}/{total_methods_attempted}"
+        );
     }
 }

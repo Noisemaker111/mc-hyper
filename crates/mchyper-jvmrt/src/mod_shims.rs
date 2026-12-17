@@ -21,12 +21,30 @@ use crate::classloader::{
     SHIM_CLASS_CONSTRUCTOR, SHIM_CLASS_CREATIVE_TAB, SHIM_CLASS_MODEL_LOCATION,
     SHIM_CLASS_EVENT_BUS, SHIM_CLASS_MOD_LIST, SHIM_CLASS_MENU_TYPE,
     SHIM_CLASS_BLOCK_ENTITY_TYPE, SHIM_CLASS_LOGGER,
+    SHIM_CLASS_LIST_TAG, SHIM_CLASS_BYTE_TAG, SHIM_CLASS_SHORT_TAG, SHIM_CLASS_INT_TAG,
+    SHIM_CLASS_LONG_TAG, SHIM_CLASS_FLOAT_TAG, SHIM_CLASS_DOUBLE_TAG, SHIM_CLASS_STRING_TAG,
+    SHIM_CLASS_BYTE_ARRAY_TAG, SHIM_CLASS_INT_ARRAY_TAG, SHIM_CLASS_LONG_ARRAY_TAG,
+    SHIM_CLASS_TAG, SHIM_CLASS_FLUID_STACK, SHIM_CLASS_CONTAINER,
+    SHIM_CLASS_MOD_CONFIG_SPEC, SHIM_CLASS_MAP_ENTRY, SHIM_CLASS_UUID,
+    SHIM_CLASS_VEC3, SHIM_CLASS_AABB, SHIM_CLASS_VEC2, SHIM_CLASS_CODEC, SHIM_CLASS_MAP_CODEC,
+    SHIM_CLASS_STREAM_CODEC, SHIM_CLASS_DATA_RESULT, SHIM_CLASS_PAIR,
+    SHIM_CLASS_QUATERNIONF, SHIM_CLASS_MATRIX4F,
+    SHIM_CLASS_POSE_STACK, SHIM_CLASS_VERTEX_CONSUMER,
+    SHIM_CLASS_FILE, SHIM_CLASS_PATH, SHIM_CLASS_BLOCK_PROPERTIES,
+    SHIM_CLASS_ITEM_PROPERTIES, SHIM_CLASS_RECIPE_BUILDER, SHIM_CLASS_SYNCED_DATA,
+    SHIM_CLASS_DYNAMIC_OPS, SHIM_CLASS_IMMUTABLE_MAP, SHIM_CLASS_IMMUTABLE_LIST,
+    SHIM_CLASS_IMMUTABLE_SET, SHIM_CLASS_MULTIMAP,
+    SHIM_CLASS_FLUID_STATE, SHIM_CLASS_FLUID, SHIM_CLASS_HOLDER,
+    SHIM_CLASS_RANDOM_SOURCE, SHIM_CLASS_PLAYER,
 };
+use crate::classloader::SHIM_CLASS_COMPOUND_TAG;
 use crate::heap::{ClassId, JValue, ObjHandle};
 use crate::host_abi::HostWorld;
 use crate::mc_thunks::McRuntime;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+
+type AabbBounds = (f64, f64, f64, f64, f64, f64);
 
 /// Mutable state behind every registered shim closure.
 #[derive(Default)]
@@ -41,7 +59,8 @@ struct ShimState {
     item_stacks: HashMap<i32, i32>,
     item_ids: HashMap<i32, JValue>,
     item_components: HashMap<i32, HashMap<String, JValue>>,
-    compound_tags: HashMap<i32, HashMap<String, TagValue>>,
+    nbt_tags: HashMap<i32, NbtTag>,
+    nbt_files: HashMap<String, JValue>,
     boxed: HashMap<i32, JValue>,
     sets: HashMap<i32, Vec<JValue>>,
     enums: HashMap<i32, (String, i32)>,
@@ -74,6 +93,47 @@ struct ShimState {
     mod_list: Option<JValue>,
     loggers: HashMap<i32, String>,
     block_entity_types: HashMap<i32, String>,
+    // ---- shim pack #4 state ----
+    uuids: HashMap<i32, (i64, i64)>,
+    uuid_counter: u64,
+    object_props: HashMap<i32, HashMap<String, JValue>>,
+    map_entries: HashMap<i32, (JValue, JValue)>,
+    vec3s: HashMap<i32, (f64, f64, f64)>,
+    vec3fs: HashMap<i32, (f32, f32, f32)>,
+    vec3ds: HashMap<i32, (f64, f64, f64)>,
+    vec4fs: HashMap<i32, (f32, f32, f32, f32)>,
+    quaternions: HashMap<i32, (f32, f32, f32, f32)>,
+    matrices: HashMap<i32, [f32; 16]>,
+    matrix_stacks: HashMap<i32, Vec<[f32; 16]>>,
+    aabbs: HashMap<i32, AabbBounds>,
+    voxel_shapes: HashMap<i32, Vec<AabbBounds>>,
+    vec2s: HashMap<i32, (f32, f32)>,
+    pose_stacks: HashMap<i32, Vec<[f32; 16]>>,
+    fluid_stacks: HashMap<i32, (JValue, i32)>,
+    fluid_handlers: HashMap<i32, Vec<(JValue, i32, i32)>>,
+    energy: HashMap<i32, EnergyData>,
+    containers: HashMap<i32, Vec<JValue>>,
+    slots: HashMap<i32, SlotData>,
+    menus: HashMap<i32, MenuData>,
+    codecs: HashMap<i32, CodecData>,
+    map_codecs: HashMap<i32, MapCodecData>,
+    stream_codecs: HashMap<i32, StreamCodecData>,
+    data_results: HashMap<i32, Option<JValue>>,
+    pairs: HashMap<i32, (JValue, JValue)>,
+    recipe_builders: HashMap<i32, RecipeBuilderData>,
+    recipe_saves: Vec<String>,
+    blocks_items: HashMap<i32, JValue>,
+    edit_boxes: HashMap<i32, EditBoxData>,
+    gui_draws: HashMap<i32, Vec<String>>,
+    files: HashMap<i32, String>,
+    virtual_fs: HashMap<String, Vec<u8>>,
+    virtual_dirs: HashMap<String, bool>,
+    render_state: HashMap<String, JValue>,
+    component_patches: HashMap<i32, HashMap<String, JValue>>,
+    item_damage: HashMap<i32, i32>,
+    entity_data: HashMap<i32, HashMap<String, JValue>>,
+    random_seed: HashMap<i32, u64>,
+    tessellator: Option<JValue>,
 }
 
 #[derive(Clone)]
@@ -195,13 +255,195 @@ impl ByteBufState {
     fn read_u8(&mut self) -> Result<u8, String> {
         Ok(self.read_exact(1)?[0])
     }
+
+    fn write_varlong(&mut self, value: i64) {
+        let mut remaining = value as u64;
+        loop {
+            if remaining & !0x7F == 0 {
+                self.data.push(remaining as u8);
+                break;
+            }
+            self.data.push(((remaining & 0x7F) | 0x80) as u8);
+            remaining >>= 7;
+        }
+    }
+
+    fn read_varlong(&mut self) -> Result<i64, String> {
+        let mut result: u64 = 0;
+        let mut shift = 0_u32;
+        loop {
+            let byte = self.read_u8()?;
+            result |= u64::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(result as i64);
+            }
+            shift += 7;
+            if shift >= 70 {
+                return Err("VarLong too long".to_owned());
+            }
+        }
+    }
+
+    fn write_utf(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        self.write_varint(bytes.len() as i32);
+        self.data.extend_from_slice(bytes);
+    }
+
+    fn read_utf(&mut self) -> Result<String, String> {
+        let len = self.read_varint()?.max(0) as usize;
+        let bytes = self.read_exact(len)?;
+        String::from_utf8(bytes).map_err(|err| format!("bad utf8: {err}"))
+    }
+}
+
+#[derive(Clone, Debug)]
+enum NbtTag {
+    End,
+    Byte(i8),
+    Short(i16),
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    ByteArray(Vec<i8>),
+    String(String),
+    List(Vec<JValue>),
+    Compound(HashMap<String, JValue>),
+    IntArray(Vec<i32>),
+    LongArray(Vec<i64>),
+}
+
+impl NbtTag {
+    fn type_id(&self) -> i8 {
+        match self {
+            NbtTag::End => 0,
+            NbtTag::Byte(_) => 1,
+            NbtTag::Short(_) => 2,
+            NbtTag::Int(_) => 3,
+            NbtTag::Long(_) => 4,
+            NbtTag::Float(_) => 5,
+            NbtTag::Double(_) => 6,
+            NbtTag::ByteArray(_) => 7,
+            NbtTag::String(_) => 8,
+            NbtTag::List(_) => 9,
+            NbtTag::Compound(_) => 10,
+            NbtTag::IntArray(_) => 11,
+            NbtTag::LongArray(_) => 12,
+        }
+    }
+
+}
+
+#[derive(Clone, Default)]
+struct EnergyData {
+    energy: i32,
+    capacity: i32,
+    max_receive: i32,
+    max_extract: i32,
+    can_receive: bool,
+    can_extract: bool,
 }
 
 #[derive(Clone)]
-enum TagValue {
-    Int(i32),
-    Str(String),
-    Bool(bool),
+struct SlotData {
+    container: JValue,
+    index: i32,
+}
+
+#[derive(Clone, Default)]
+struct MenuData {
+    menu_type: JValue,
+    container_id: i32,
+    slots: Vec<JValue>,
+}
+
+#[derive(Clone)]
+enum CodecData {
+    Primitive(String),
+    XMap {
+        inner: i32,
+        forward: JValue,
+        backward: JValue,
+    },
+    List {
+        inner: i32,
+        min: i32,
+        max: i32,
+    },
+    Unit(JValue),
+    Alternative(i32, i32),
+    Dispatch {
+        kind: JValue,
+        codec: JValue,
+    },
+    Record {
+        fields: Vec<(String, i32, JValue)>,
+        constructor: JValue,
+    },
+}
+
+#[derive(Clone)]
+struct MapCodecData {
+    name: String,
+    codec: i32,
+    getter: Option<JValue>,
+}
+
+#[derive(Clone)]
+enum StreamCodecData {
+    Primitive(String),
+    Of {
+        writer: JValue,
+        reader: JValue,
+    },
+    Composite {
+        parts: Vec<(i32, JValue)>,
+        ctor: JValue,
+    },
+    Map {
+        inner: i32,
+        forward: JValue,
+        backward: JValue,
+    },
+    Collection {
+        inner: i32,
+        factory: Option<JValue>,
+    },
+    Optional {
+        inner: i32,
+    },
+    FromCodec(i32),
+    Unit(JValue),
+}
+
+#[derive(Clone, Default)]
+struct RecipeBuilderData {
+    kind: String,
+    pattern: Vec<String>,
+    defines: HashMap<String, JValue>,
+    ingredients: Vec<JValue>,
+    result: JValue,
+    count: i32,
+    group: String,
+    criteria: HashMap<String, JValue>,
+}
+
+#[derive(Clone, Default)]
+struct EditBoxData {
+    value: String,
+    max_length: i32,
+    bordered: bool,
+    filter: JValue,
+    responder: JValue,
+    text_color: i32,
+    focused: bool,
+    font: JValue,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    message: JValue,
 }
 
 type ShimResult = Result<Option<JValue>, String>;
@@ -609,6 +851,1656 @@ fn boxed_inner(
         }
         other => Err(format!("not a boxed value: {other:?}")),
     }
+}
+
+// ---------- shim pack #4 helpers: NBT, UUID, collections, math ----------
+
+fn nbt_class_id(tag: &NbtTag) -> ClassId {
+    match tag {
+        NbtTag::End => SHIM_CLASS_TAG,
+        NbtTag::Byte(_) => SHIM_CLASS_BYTE_TAG,
+        NbtTag::Short(_) => SHIM_CLASS_SHORT_TAG,
+        NbtTag::Int(_) => SHIM_CLASS_INT_TAG,
+        NbtTag::Long(_) => SHIM_CLASS_LONG_TAG,
+        NbtTag::Float(_) => SHIM_CLASS_FLOAT_TAG,
+        NbtTag::Double(_) => SHIM_CLASS_DOUBLE_TAG,
+        NbtTag::ByteArray(_) => SHIM_CLASS_BYTE_ARRAY_TAG,
+        NbtTag::String(_) => SHIM_CLASS_STRING_TAG,
+        NbtTag::List(_) => SHIM_CLASS_LIST_TAG,
+        NbtTag::Compound(_) => SHIM_CLASS_COMPOUND_TAG,
+        NbtTag::IntArray(_) => SHIM_CLASS_INT_ARRAY_TAG,
+        NbtTag::LongArray(_) => SHIM_CLASS_LONG_ARRAY_TAG,
+    }
+}
+
+fn alloc_nbt_tag(rt: &mut McRuntime, state: &mut ShimState, tag: NbtTag) -> JValue {
+    let handle = rt.heap.alloc_instance(nbt_class_id(&tag), 0);
+    state.nbt_tags.insert(handle.0, tag);
+    JValue::Ref(handle)
+}
+
+fn alloc_nbt_compound(rt: &mut McRuntime, state: &mut ShimState) -> JValue {
+    alloc_nbt_tag(rt, state, NbtTag::Compound(HashMap::new()))
+}
+
+fn alloc_nbt_list(rt: &mut McRuntime, state: &mut ShimState, items: Vec<JValue>) -> JValue {
+    alloc_nbt_tag(rt, state, NbtTag::List(items))
+}
+
+fn nbt_wrap_value(rt: &mut McRuntime, state: &mut ShimState, value: JValue) -> JValue {
+    if let Some(handle) = value.as_ref()
+        && state.nbt_tags.contains_key(&handle.0)
+    {
+        return value;
+    }
+    if let Some(text) = heap_string(rt, value) {
+        return alloc_nbt_tag(rt, state, NbtTag::String(text));
+    }
+    match value {
+        JValue::I32(v) => alloc_nbt_tag(rt, state, NbtTag::Int(v)),
+        JValue::I64(v) => alloc_nbt_tag(rt, state, NbtTag::Long(v)),
+        JValue::F64(v) => alloc_nbt_tag(rt, state, NbtTag::Double(v)),
+        JValue::Null => JValue::Null,
+        _ => value,
+    }
+}
+
+fn nbt_deep_copy(rt: &mut McRuntime, state: &mut ShimState, value: JValue) -> JValue {
+    let Some(handle) = value.as_ref() else {
+        return value;
+    };
+    let Some(tag) = state.nbt_tags.get(&handle.0).cloned() else {
+        return value;
+    };
+    match tag {
+        NbtTag::Compound(map) => {
+            let mut copied = HashMap::with_capacity(map.len());
+            for (key, child) in map {
+                copied.insert(key, nbt_deep_copy(rt, state, child));
+            }
+            alloc_nbt_tag(rt, state, NbtTag::Compound(copied))
+        }
+        NbtTag::List(items) => {
+            let copied: Vec<JValue> = items
+                .into_iter()
+                .map(|item| nbt_deep_copy(rt, state, item))
+                .collect();
+            alloc_nbt_list(rt, state, copied)
+        }
+        other => alloc_nbt_tag(rt, state, other),
+    }
+}
+
+fn nbt_escape_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn nbt_stringify(state: &ShimState, value: JValue) -> String {
+    let Some(handle) = value.as_ref() else {
+        return "null".to_owned();
+    };
+    let Some(tag) = state.nbt_tags.get(&handle.0) else {
+        return format!("object#{}", handle.0);
+    };
+    match tag {
+        NbtTag::End => "END".to_owned(),
+        NbtTag::Byte(v) => format!("{v}b"),
+        NbtTag::Short(v) => format!("{v}s"),
+        NbtTag::Int(v) => v.to_string(),
+        NbtTag::Long(v) => format!("{v}L"),
+        NbtTag::Float(v) => format!("{}f", format_f64(f64::from(*v))),
+        NbtTag::Double(v) => format!("{}d", format_f64(*v)),
+        NbtTag::ByteArray(values) => {
+            let parts: Vec<String> = values.iter().map(|v| format!("{v}b")).collect();
+            format!("[B;{}]", parts.join(","))
+        }
+        NbtTag::String(text) => nbt_escape_string(text),
+        NbtTag::List(items) => {
+            let parts: Vec<String> = items.iter().map(|item| nbt_stringify(state, *item)).collect();
+            format!("[{}]", parts.join(","))
+        }
+        NbtTag::Compound(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .into_iter()
+                .map(|key| format!("{}:{}", key, nbt_stringify(state, map[key])))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        NbtTag::IntArray(values) => {
+            let parts: Vec<String> = values.iter().map(i32::to_string).collect();
+            format!("[I;{}]", parts.join(","))
+        }
+        NbtTag::LongArray(values) => {
+            let parts: Vec<String> = values.iter().map(|v| format!("{v}L")).collect();
+            format!("[L;{}]", parts.join(","))
+        }
+    }
+}
+
+fn nbt_equal(state: &ShimState, lhs: JValue, rhs: JValue) -> bool {
+    let Some(lh) = lhs.as_ref() else { return false; };
+    let Some(rh) = rhs.as_ref() else { return false; };
+    if lh == rh {
+        return true;
+    }
+    let (Some(a), Some(b)) = (state.nbt_tags.get(&lh.0), state.nbt_tags.get(&rh.0)) else {
+        return false;
+    };
+    if a.type_id() != b.type_id() {
+        return false;
+    }
+    match (a, b) {
+        (NbtTag::Byte(x), NbtTag::Byte(y)) => x == y,
+        (NbtTag::Short(x), NbtTag::Short(y)) => x == y,
+        (NbtTag::Int(x), NbtTag::Int(y)) => x == y,
+        (NbtTag::Long(x), NbtTag::Long(y)) => x == y,
+        (NbtTag::Float(x), NbtTag::Float(y)) => x.to_bits() == y.to_bits(),
+        (NbtTag::Double(x), NbtTag::Double(y)) => x.to_bits() == y.to_bits(),
+        (NbtTag::String(x), NbtTag::String(y)) => x == y,
+        (NbtTag::IntArray(x), NbtTag::IntArray(y)) => x == y,
+        (NbtTag::LongArray(x), NbtTag::LongArray(y)) => x == y,
+        (NbtTag::ByteArray(x), NbtTag::ByteArray(y)) => x == y,
+        _ => nbt_stringify(state, lhs) == nbt_stringify(state, rhs),
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ParsedNbt {
+    Byte(i8),
+    Short(i16),
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    String(String),
+    List(Vec<ParsedNbt>),
+    Compound(Vec<(String, ParsedNbt)>),
+    ByteArray(Vec<i8>),
+    IntArray(Vec<i32>),
+    LongArray(Vec<i64>),
+}
+
+struct SnbtParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SnbtParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<ParsedNbt, String> {
+        match self.peek().ok_or_else(|| "unexpected end of SNBT".to_owned())? {
+            b'{' => self.parse_compound(),
+            b'[' => self.parse_bracket(),
+            b'"' | b'\'' => Ok(ParsedNbt::String(self.parse_quoted()?)),
+            _ => self.parse_primitive(),
+        }
+    }
+
+    fn parse_quoted(&mut self) -> Result<String, String> {
+        self.skip_ws();
+        let quote = self.bytes.get(self.pos).copied().unwrap_or(b'"');
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let byte = self.bytes[self.pos];
+            self.pos += 1;
+            if byte == quote {
+                return Ok(out);
+            }
+            if byte == b'\\' && self.pos < self.bytes.len() {
+                let escaped = self.bytes[self.pos];
+                self.pos += 1;
+                match escaped {
+                    b'n' => out.push('\n'),
+                    b't' => out.push('\t'),
+                    b'r' => out.push('\r'),
+                    other => out.push(other as char),
+                }
+            } else {
+                out.push(byte as char);
+            }
+        }
+        Err("unterminated SNBT string".to_owned())
+    }
+
+    fn parse_key(&mut self) -> Result<String, String> {
+        if matches!(self.peek(), Some(b'"') | Some(b'\'')) {
+            return self.parse_quoted();
+        }
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            let byte = self.bytes[self.pos];
+            if byte == b':' || byte.is_ascii_whitespace() || byte == b',' || byte == b'}' {
+                break;
+            }
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err("empty SNBT key".to_owned());
+        }
+        Ok(String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned())
+    }
+
+    fn parse_compound(&mut self) -> Result<ParsedNbt, String> {
+        self.pos += 1;
+        let mut entries = Vec::new();
+        loop {
+            self.skip_ws();
+            match self.bytes.get(self.pos).copied() {
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(ParsedNbt::Compound(entries));
+                }
+                None => return Err("unterminated SNBT compound".to_owned()),
+                _ => {}
+            }
+            let key = self.parse_key()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos).copied() != Some(b':') {
+                return Err(format!("expected ':' after SNBT key {key}"));
+            }
+            self.pos += 1;
+            let value = self.parse_value()?;
+            entries.push((key, value));
+            self.skip_ws();
+            if self.bytes.get(self.pos).copied() == Some(b',') {
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn parse_bracket(&mut self) -> Result<ParsedNbt, String> {
+        self.pos += 1;
+        self.skip_ws();
+        if matches!(self.bytes.get(self.pos).copied(), Some(b'B' | b'I' | b'L'))
+            && self.bytes.get(self.pos + 1).copied() == Some(b';')
+        {
+            let kind = self.bytes[self.pos];
+            self.pos += 2;
+            let mut items = Vec::new();
+            loop {
+                self.skip_ws();
+                if self.bytes.get(self.pos).copied() == Some(b']') {
+                    self.pos += 1;
+                    break;
+                }
+                let parsed = self.parse_primitive()?;
+                items.push(parsed);
+                self.skip_ws();
+                if self.bytes.get(self.pos).copied() == Some(b',') {
+                    self.pos += 1;
+                }
+            }
+            return match kind {
+                b'B' => Ok(ParsedNbt::ByteArray(
+                    items
+                        .into_iter()
+                        .map(|item| match item {
+                            ParsedNbt::Byte(v) => v,
+                            ParsedNbt::Int(v) => v as i8,
+                            _ => 0,
+                        })
+                        .collect(),
+                )),
+                b'I' => Ok(ParsedNbt::IntArray(
+                    items
+                        .into_iter()
+                        .map(|item| match item {
+                            ParsedNbt::Int(v) => v,
+                            _ => 0,
+                        })
+                        .collect(),
+                )),
+                _ => Ok(ParsedNbt::LongArray(
+                    items
+                        .into_iter()
+                        .map(|item| match item {
+                            ParsedNbt::Long(v) => v,
+                            ParsedNbt::Int(v) => i64::from(v),
+                            _ => 0,
+                        })
+                        .collect(),
+                )),
+            };
+        }
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos).copied() == Some(b']') {
+                self.pos += 1;
+                return Ok(ParsedNbt::List(items));
+            }
+            if self.pos >= self.bytes.len() {
+                return Err("unterminated SNBT list".to_owned());
+            }
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            if self.bytes.get(self.pos).copied() == Some(b',') {
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn parse_primitive(&mut self) -> Result<ParsedNbt, String> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            let byte = self.bytes[self.pos];
+            if byte.is_ascii_whitespace() || matches!(byte, b',' | b']' | b'}' | b':') {
+                break;
+            }
+            self.pos += 1;
+        }
+        let token = String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned();
+        if token.is_empty() {
+            return Err("empty SNBT token".to_owned());
+        }
+        if token == "true" {
+            return Ok(ParsedNbt::Byte(1));
+        }
+        if token == "false" {
+            return Ok(ParsedNbt::Byte(0));
+        }
+        if let Some(rest) = token.strip_suffix('b')
+            && let Ok(v) = rest.parse::<i8>() {
+                return Ok(ParsedNbt::Byte(v));
+            }
+        if let Some(rest) = token.strip_suffix('s')
+            && let Ok(v) = rest.parse::<i16>() {
+                return Ok(ParsedNbt::Short(v));
+            }
+        if let Some(rest) = token.strip_suffix('L')
+            && let Ok(v) = rest.parse::<i64>() {
+                return Ok(ParsedNbt::Long(v));
+            }
+        if let Some(rest) = token.strip_suffix('f')
+            && let Ok(v) = rest.parse::<f32>() {
+                return Ok(ParsedNbt::Float(v));
+            }
+        if let Some(rest) = token.strip_suffix('d')
+            && let Ok(v) = rest.parse::<f64>() {
+                return Ok(ParsedNbt::Double(v));
+            }
+        if let Ok(v) = token.parse::<i32>() {
+            return Ok(ParsedNbt::Int(v));
+        }
+        if let Ok(v) = token.parse::<f64>() {
+            return Ok(ParsedNbt::Double(v));
+        }
+        Ok(ParsedNbt::String(token))
+    }
+}
+
+fn parsed_to_nbt(rt: &mut McRuntime, state: &mut ShimState, parsed: &ParsedNbt) -> JValue {
+    match parsed {
+        ParsedNbt::Byte(v) => alloc_nbt_tag(rt, state, NbtTag::Byte(*v)),
+        ParsedNbt::Short(v) => alloc_nbt_tag(rt, state, NbtTag::Short(*v)),
+        ParsedNbt::Int(v) => alloc_nbt_tag(rt, state, NbtTag::Int(*v)),
+        ParsedNbt::Long(v) => alloc_nbt_tag(rt, state, NbtTag::Long(*v)),
+        ParsedNbt::Float(v) => alloc_nbt_tag(rt, state, NbtTag::Float(*v)),
+        ParsedNbt::Double(v) => alloc_nbt_tag(rt, state, NbtTag::Double(*v)),
+        ParsedNbt::String(v) => alloc_nbt_tag(rt, state, NbtTag::String(v.clone())),
+        ParsedNbt::ByteArray(v) => alloc_nbt_tag(rt, state, NbtTag::ByteArray(v.clone())),
+        ParsedNbt::IntArray(v) => alloc_nbt_tag(rt, state, NbtTag::IntArray(v.clone())),
+        ParsedNbt::LongArray(v) => alloc_nbt_tag(rt, state, NbtTag::LongArray(v.clone())),
+        ParsedNbt::List(items) => {
+            let children: Vec<JValue> = items
+                .iter()
+                .map(|item| parsed_to_nbt(rt, state, item))
+                .collect();
+            alloc_nbt_list(rt, state, children)
+        }
+        ParsedNbt::Compound(entries) => {
+            let mut map = HashMap::new();
+            for (key, value) in entries {
+                let child = parsed_to_nbt(rt, state, value);
+                map.insert(key.clone(), child);
+            }
+            alloc_nbt_tag(rt, state, NbtTag::Compound(map))
+        }
+    }
+}
+
+fn alloc_uuid(rt: &mut McRuntime, state: &mut ShimState, msb: i64, lsb: i64) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_UUID, 0);
+    state.uuids.insert(handle.0, (msb, lsb));
+    JValue::Ref(handle)
+}
+
+fn uuid_bits(state: &ShimState, handle: ObjHandle) -> Option<(i64, i64)> {
+    state.uuids.get(&handle.0).copied()
+}
+
+fn parse_uuid_text(text: &str) -> Result<(i64, i64), String> {
+    let hex: String = text.chars().filter(|ch| *ch != '-').collect();
+    if hex.len() != 32 {
+        return Err(format!("invalid UUID string: {text}"));
+    }
+    let high = u64::from_str_radix(&hex[..16], 16)
+        .map_err(|_| format!("invalid UUID string: {text}"))?;
+    let low = u64::from_str_radix(&hex[16..], 16)
+        .map_err(|_| format!("invalid UUID string: {text}"))?;
+    Ok((high as i64, low as i64))
+}
+
+fn uuid_to_string_text(msb: i64, lsb: i64) -> String {
+    let high = msb as u64;
+    let low = lsb as u64;
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        high >> 32,
+        (high >> 16) & 0xFFFF,
+        high & 0xFFFF,
+        low >> 48,
+        low & 0x0000_FFFF_FFFF_FFFF
+    )
+}
+
+fn next_uuid_bits(state: &mut ShimState) -> (i64, i64) {
+    state.uuid_counter = state.uuid_counter.wrapping_add(1);
+    let mut seed = state.uuid_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ 0xA5A5_5A5A_1234_5678;
+    seed ^= seed >> 30;
+    seed = seed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    seed ^= seed >> 27;
+    seed = seed.wrapping_mul(0x94D0_49BB_1331_11EB);
+    seed ^= seed >> 31;
+    let high = (seed as i64 & !0xF000_i64) | 0x4000_i64;
+    let low = (seed.rotate_left(29) as i64 & !(0xC000_0000_0000_0000_u64 as i64))
+        | 0x8000_0000_0000_0000_u64 as i64;
+    (high, low)
+}
+
+fn object_prop_int(state: &ShimState, handle: ObjHandle, key: &str, default: i32) -> i32 {
+    state
+        .object_props
+        .get(&handle.0)
+        .and_then(|props| props.get(key))
+        .and_then(|value| value.as_i32())
+        .unwrap_or(default)
+}
+
+fn object_prop_get(state: &ShimState, handle: ObjHandle, key: &str) -> JValue {
+    state
+        .object_props
+        .get(&handle.0)
+        .and_then(|props| props.get(key))
+        .copied()
+        .unwrap_or(JValue::Null)
+}
+
+fn set_object_prop(state: &mut ShimState, handle: ObjHandle, key: &str, value: JValue) {
+    state
+        .object_props
+        .entry(handle.0)
+        .or_default()
+        .insert(key.to_owned(), value);
+}
+
+fn alloc_object_with_props(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    props: &[(&str, JValue)],
+) -> JValue {
+    let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+    let entry = state.object_props.entry(handle.0).or_default();
+    for (key, value) in props {
+        entry.insert((*key).to_owned(), *value);
+    }
+    JValue::Ref(handle)
+}
+
+fn alloc_typed_object(
+    rt: &mut McRuntime,
+    class_id: ClassId,
+    state: &mut ShimState,
+    props: &[(&str, JValue)],
+) -> JValue {
+    let handle = rt.heap.alloc_instance(class_id, 0);
+    let entry = state.object_props.entry(handle.0).or_default();
+    for (key, value) in props {
+        entry.insert((*key).to_owned(), *value);
+    }
+    JValue::Ref(handle)
+}
+
+fn alloc_map_entry(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    key: JValue,
+    value: JValue,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_MAP_ENTRY, 0);
+    state.map_entries.insert(handle.0, (key, value));
+    JValue::Ref(handle)
+}
+
+fn alloc_immutable_list(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    items: Vec<JValue>,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_LIST, 0);
+    state.lists.insert(handle.0, items);
+    JValue::Ref(handle)
+}
+
+fn alloc_immutable_set(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    items: Vec<JValue>,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_SET, 0);
+    state.sets.insert(handle.0, items);
+    JValue::Ref(handle)
+}
+
+fn alloc_hash_set(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    items: Vec<JValue>,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
+    state.sets.insert(handle.0, items);
+    JValue::Ref(handle)
+}
+
+fn f32_arg(args: &[JValue], index: usize) -> Result<f32, String> {
+    match args.get(index) {
+        Some(JValue::F64(value)) => Ok(*value as f32),
+        Some(JValue::I32(value)) => Ok(*value as f32),
+        Some(JValue::I64(value)) => Ok(*value as f32),
+        slot => Err(format!("arg {index} not float: {slot:?}")),
+    }
+}
+
+fn f64_arg(args: &[JValue], index: usize) -> Result<f64, String> {
+    match args.get(index) {
+        Some(JValue::F64(value)) => Ok(*value),
+        Some(JValue::I32(value)) => Ok(f64::from(*value)),
+        Some(JValue::I64(value)) => Ok(*value as f64),
+        slot => Err(format!("arg {index} not double: {slot:?}")),
+    }
+}
+
+fn bool_arg(args: &[JValue], index: usize) -> bool {
+    match args.get(index) {
+        Some(JValue::I32(v)) => *v != 0,
+        Some(JValue::I64(v)) => *v != 0,
+        Some(JValue::F64(v)) => *v != 0.0,
+        Some(JValue::Ref(handle)) => !handle.is_null(),
+        _ => false,
+    }
+}
+
+fn set_array_elem(rt: &mut McRuntime, handle: ObjHandle, index: usize, value: JValue) {
+    if rt.heap.set_field(handle, index, value).is_ok() {
+        return;
+    }
+    if let Some(int_value) = value.as_i32() {
+        let _ = rt.heap.int_array_set(handle, index, int_value);
+    }
+}
+
+fn default_value_cmp(
+    rt: &McRuntime,
+    state: &ShimState,
+    lhs: JValue,
+    rhs: JValue,
+) -> std::cmp::Ordering {
+    let unbox = |value: JValue| -> JValue {
+        if let Some(handle) = value.as_ref()
+            && let Some(inner) = state.boxed.get(&handle.0)
+        {
+            return *inner;
+        }
+        value
+    };
+    match (unbox(lhs), unbox(rhs)) {
+        (JValue::I32(a), JValue::I32(b)) => a.cmp(&b),
+        (JValue::I64(a), JValue::I64(b)) => a.cmp(&b),
+        (JValue::I32(a), JValue::I64(b)) => i64::from(a).cmp(&b),
+        (JValue::I64(a), JValue::I32(b)) => a.cmp(&i64::from(b)),
+        (JValue::F64(a), JValue::F64(b)) => a.total_cmp(&b),
+        (JValue::F64(a), JValue::I32(b)) => a.total_cmp(&f64::from(b)),
+        (JValue::I32(a), JValue::F64(b)) => f64::from(a).total_cmp(&b),
+        (JValue::F64(a), JValue::I64(b)) => a.total_cmp(&(b as f64)),
+        (JValue::I64(a), JValue::F64(b)) => (a as f64).total_cmp(&b),
+        (a, b) => stringify(rt, state, a).cmp(&stringify(rt, state, b)),
+    }
+}
+
+fn sort_values_by_comparator(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    values: &mut [JValue],
+    comparator: JValue,
+) -> Result<(), String> {
+    if values.len() < 2 {
+        return Ok(());
+    }
+    if is_null_value(comparator) {
+        let st = lock(state);
+        values.sort_by(|a, b| default_value_cmp(rt, &st, *a, *b));
+        return Ok(());
+    }
+    // Stable insertion sort invoking the comparator shim through the loader.
+    for i in 1..values.len() {
+        let mut j = i;
+        while j > 0 {
+            let cmp = invoke_object_method(
+                loader,
+                rt,
+                comparator,
+                "compare",
+                "(Ljava/lang/Object;Ljava/lang/Object;)I",
+                &[values[j - 1], values[j]],
+            )?
+            .unwrap_or(JValue::I32(0));
+            let greater = matches!(cmp, JValue::I32(v) if v > 0);
+            if !greater {
+                break;
+            }
+            values.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    Ok(())
+}
+
+fn alloc_codec(rt: &mut McRuntime, state: &mut ShimState, data: CodecData) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_CODEC, 0);
+    state.codecs.insert(handle.0, data);
+    JValue::Ref(handle)
+}
+
+fn alloc_map_codec(rt: &mut McRuntime, state: &mut ShimState, data: MapCodecData) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_MAP_CODEC, 0);
+    state.map_codecs.insert(handle.0, data);
+    JValue::Ref(handle)
+}
+
+fn alloc_stream_codec(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    data: StreamCodecData,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_STREAM_CODEC, 0);
+    state.stream_codecs.insert(handle.0, data);
+    JValue::Ref(handle)
+}
+
+fn alloc_data_result_ok(rt: &mut McRuntime, state: &mut ShimState, value: JValue) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_DATA_RESULT, 0);
+    state.data_results.insert(handle.0, Some(value));
+    JValue::Ref(handle)
+}
+
+fn alloc_data_result_err(rt: &mut McRuntime, state: &mut ShimState, error: String) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_DATA_RESULT, 0);
+    state.data_results.insert(handle.0, None);
+    state
+        .object_props
+        .entry(handle.0)
+        .or_default()
+        .insert("error".to_owned(), JValue::Ref(rt.heap.alloc_string(error)));
+    JValue::Ref(handle)
+}
+
+fn alloc_pair(rt: &mut McRuntime, state: &mut ShimState, first: JValue, second: JValue) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_PAIR, 0);
+    state.pairs.insert(handle.0, (first, second));
+    JValue::Ref(handle)
+}
+
+fn next_random(state: &mut ShimState, handle: i32) -> u64 {
+    let mut x = state.random_seed.get(&handle).copied().unwrap_or(0x9E37_79B9_7F4A_7C15);
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    state.random_seed.insert(handle, x);
+    x
+}
+
+fn shader_handle(
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    renderer: ObjHandle,
+    name: &str,
+) -> JValue {
+    let key = format!("shader:{name}");
+    let existing = lock(state)
+        .object_props
+        .get(&renderer.0)
+        .and_then(|props| props.get(&key))
+        .copied();
+    if let Some(existing) = existing {
+        return existing;
+    }
+    let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+    let mut st = lock(state);
+    st.object_props
+        .entry(handle.0)
+        .or_default()
+        .insert("shader_name".to_owned(), JValue::Ref(rt.heap.alloc_string(name.to_owned())));
+    st.object_props
+        .entry(renderer.0)
+        .or_default()
+        .insert(key, JValue::Ref(handle));
+    JValue::Ref(handle)
+}
+
+fn action_name(state: &Arc<Mutex<ShimState>>, handle: Option<ObjHandle>) -> String {
+    let Some(handle) = handle else {
+        return String::new();
+    };
+    let st = lock(state);
+    if let Some((name, _)) = st.enums.get(&handle.0) {
+        return name.clone();
+    }
+    st.object_props
+        .get(&handle.0)
+        .and_then(|props| props.get("enum_name"))
+        .and_then(|value| value.as_ref())
+        .map(|h| h.0.to_string())
+        .unwrap_or_default()
+}
+
+fn nbt_tag_from_stack(rt: &mut McRuntime, state: &mut ShimState, stack: JValue) -> JValue {
+    let Some(handle) = stack.as_ref() else {
+        return alloc_nbt_compound(rt, state);
+    };
+    let count = state.item_stacks.get(&handle.0).copied().unwrap_or(0);
+    let damage = state.item_damage.get(&handle.0).copied().unwrap_or(0);
+    let item = state.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
+    let item_name = item
+        .as_ref()
+        .and_then(|item_handle| state.data_components.get(&item_handle.0).cloned())
+        .unwrap_or_else(|| "minecraft:air".to_owned());
+    let id_tag = alloc_nbt_tag(rt, state, NbtTag::String(item_name));
+    let count_tag = alloc_nbt_tag(rt, state, NbtTag::Int(count));
+    let damage_tag = alloc_nbt_tag(rt, state, NbtTag::Int(damage));
+    let mut map = HashMap::new();
+    map.insert("id".to_owned(), id_tag);
+    map.insert("count".to_owned(), count_tag);
+    map.insert("Damage".to_owned(), damage_tag);
+    let components = state.item_components.get(&handle.0).cloned().unwrap_or_default();
+    if !components.is_empty() {
+        let mut comp_map = HashMap::new();
+        for (key, value) in components {
+            let wrapped = nbt_wrap_value(rt, state, value);
+            comp_map.insert(key, wrapped);
+        }
+        let comp_tag = alloc_nbt_tag(rt, state, NbtTag::Compound(comp_map));
+        map.insert("components".to_owned(), comp_tag);
+    }
+    alloc_nbt_tag(rt, state, NbtTag::Compound(map))
+}
+
+fn save_recipe_builder(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    builder: ObjHandle,
+    output: JValue,
+    location: Option<JValue>,
+) -> ShimResult {
+    let data = lock(state).recipe_builders.get(&builder.0).cloned();
+    let Some(data) = data else {
+        return Ok(None);
+    };
+    let output_handle = output.as_ref();
+    let target_location = if let Some(location) = location {
+        location
+    } else {
+        let mut st = lock(state);
+        let namespace = output_handle
+            .and_then(|h| st.object_props.get(&h.0))
+            .and_then(|p| p.get("namespace"))
+            .and_then(|v| heap_string(rt, *v))
+            .unwrap_or_else(|| "generated".to_owned());
+        let result_name = data
+            .result
+            .as_ref()
+            .and_then(|h| st.data_components.get(&h.0).cloned())
+            .unwrap_or_else(|| "recipe".to_owned())
+            .rsplit('/').next()
+            .unwrap_or("recipe")
+            .to_owned();
+        alloc_location(rt, &mut st, namespace, format!("{}/{}", data.kind, result_name))
+    };
+    let location_text = target_location
+        .as_ref()
+        .and_then(|h| lock(state).locations.get(&h.0).cloned())
+        .map(|(ns, path)| format!("{ns}:{path}"))
+        .unwrap_or_else(|| format!("{}:{}", data.kind, data.group));
+    lock(state).recipe_saves.push(location_text);
+    lock(state)
+        .object_props
+        .entry(builder.0)
+        .or_default()
+        .insert("result_count".to_owned(), JValue::I32(data.count));
+    let recipe = JValue::Ref(builder);
+    let _ = loader;
+    let _ = rt;
+    if let Some(output_handle) = output_handle {
+        let _ = invoke_object_method(
+            loader,
+            rt,
+            JValue::Ref(output_handle),
+            "accept",
+            "(Lnet/minecraft/resources/ResourceLocation;Lnet/minecraft/world/item/crafting/Recipe;Lnet/minecraft/advancements/AdvancementHolder;)V",
+            &[target_location, recipe, JValue::Null],
+        );
+    }
+    Ok(None)
+}
+
+fn alloc_bare_object(
+    rt: &mut McRuntime,
+    state: &Arc<Mutex<ShimState>>,
+    class_id: ClassId,
+) -> ObjHandle {
+    let handle = rt.heap.alloc_instance(class_id, 0);
+    lock(state).object_props.entry(handle.0).or_default();
+    handle
+}
+
+fn array_values(rt: &McRuntime, handle: ObjHandle) -> Vec<JValue> {
+    let len = array_len_of(rt, handle).unwrap_or(0);
+    (0..len)
+        .filter_map(|index| array_elem_of(rt, handle, index))
+        .collect()
+}
+
+fn alloc_immutable_map(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    map: HashMap<String, JValue>,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_MAP, 0);
+    state.maps.insert(handle.0, map);
+    JValue::Ref(handle)
+}
+
+fn identity_matrix4() -> [f32; 16] {
+    let mut m = [0.0_f32; 16];
+    m[0] = 1.0;
+    m[5] = 1.0;
+    m[10] = 1.0;
+    m[15] = 1.0;
+    m
+}
+
+fn multiply_matrix4(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0_f32; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            let mut sum = 0.0_f32;
+            for k in 0..4 {
+                sum += a[k * 4 + row] * b[col * 4 + k];
+            }
+            out[col * 4 + row] = sum;
+        }
+    }
+    out
+}
+
+fn color_argb(state: &Arc<Mutex<ShimState>>, handle: ObjHandle) -> i32 {
+    let st = lock(state);
+    st.properties
+        .get(&handle.0)
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(0)
+}
+
+fn format_decimal(pattern: Option<&str>, value: f64) -> String {
+    let pattern = pattern.unwrap_or("#,##0.###");
+    let (int_part, frac_part) = pattern.split_once('.').unwrap_or((pattern, ""));
+    let decimals = frac_part.chars().filter(|c| *c == '0' || *c == '#').count();
+    let grouping = int_part.contains(',');
+    let formatted = format!("{value:.decimals$}");
+    if !grouping {
+        return formatted;
+    }
+    let (sign, body) = formatted
+        .strip_prefix('-')
+        .map_or(("", formatted.as_str()), |rest| ("-", rest));
+    let (integer, fraction) = body.split_once('.').unwrap_or((body, ""));
+    let mut grouped = String::new();
+    for (index, ch) in integer.chars().rev().enumerate() {
+        if index > 0 && index % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    let integer = grouped.chars().rev().collect::<String>();
+    if fraction.is_empty() {
+        format!("{sign}{integer}")
+    } else {
+        format!("{sign}{integer}.{fraction}")
+    }
+}
+
+fn stream_write_primitive(
+    buf: &mut ByteBufState,
+    kind: &str,
+    value: JValue,
+) -> Result<(), String> {
+    match kind {
+        "VAR_INT" => buf.write_varint(value.as_i32().unwrap_or(0)),
+        "INT" => buf
+            .data
+            .extend_from_slice(&value.as_i32().unwrap_or(0).to_be_bytes()),
+        "VAR_LONG" => buf.write_varlong(value.as_i64().unwrap_or(0)),
+        "LONG" => buf
+            .data
+            .extend_from_slice(&value.as_i64().unwrap_or(0).to_be_bytes()),
+        "BOOL" => buf.data.push(if truthy(value) { 1 } else { 0 }),
+        "BYTE" => buf.data.push(value.as_i32().unwrap_or(0) as u8),
+        "SHORT" => buf
+            .data
+            .extend_from_slice(&(value.as_i32().unwrap_or(0) as i16).to_be_bytes()),
+        "FLOAT" => {
+            let f = match value {
+                JValue::F64(v) => v as f32,
+                JValue::I32(v) => v as f32,
+                JValue::I64(v) => v as f32,
+                _ => 0.0,
+            };
+            buf.data.extend_from_slice(&f.to_bits().to_be_bytes());
+        }
+        "DOUBLE" => {
+            let f = match value {
+                JValue::F64(v) => v,
+                JValue::I32(v) => f64::from(v),
+                JValue::I64(v) => v as f64,
+                _ => 0.0,
+            };
+            buf.data.extend_from_slice(&f.to_bits().to_be_bytes());
+        }
+        other => return Err(format!("unsupported stream primitive kind {other}")),
+    }
+    Ok(())
+}
+
+fn stream_read_primitive(
+    buf: &mut ByteBufState,
+    kind: &str,
+    rt: &mut McRuntime,
+) -> Result<JValue, String> {
+    Ok(match kind {
+        "VAR_INT" => JValue::I32(buf.read_varint()?),
+        "INT" => {
+            let bytes = buf.read_exact(4)?;
+            JValue::I32(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+        "VAR_LONG" => JValue::I64(buf.read_varlong()?),
+        "LONG" => {
+            let bytes = buf.read_exact(8)?;
+            JValue::I64(i64::from_be_bytes(bytes.try_into().map_err(|_| "bad long".to_owned())?))
+        }
+        "BOOL" => JValue::I32(i32::from(buf.read_u8()? != 0)),
+        "BYTE" => JValue::I32(i32::from(buf.read_u8()? as i8)),
+        "SHORT" => {
+            let bytes = buf.read_exact(2)?;
+            JValue::I32(i32::from(i16::from_be_bytes([bytes[0], bytes[1]])))
+        }
+        "FLOAT" => {
+            let bytes = buf.read_exact(4)?;
+            let bits = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            JValue::F64(f64::from(f32::from_bits(bits)))
+        }
+        "DOUBLE" => {
+            let bytes = buf.read_exact(8)?;
+            let bits = u64::from_be_bytes(bytes.try_into().map_err(|_| "bad double".to_owned())?);
+            JValue::F64(f64::from_bits(bits))
+        }
+        "STRING_UTF8" | "STRING" | "COMPOUND_TAG" | "NBT" => {
+            let text = buf.read_utf()?;
+            JValue::Ref(rt.heap.alloc_string(text))
+        }
+        other => return Err(format!("unsupported stream primitive kind {other}")),
+    })
+}
+
+fn stream_encode(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    codec: JValue,
+    buf_handle: ObjHandle,
+    value: JValue,
+) -> Result<(), String> {
+    let handle = codec.as_ref().ok_or_else(|| "StreamCodec receiver missing".to_owned())?;
+    let data = lock(state)
+        .stream_codecs
+        .get(&handle.0)
+        .cloned()
+        .ok_or_else(|| "unknown StreamCodec".to_owned())?;
+    match data {
+        StreamCodecData::Primitive(kind) => {
+            if kind == "COMPOUND_TAG" || kind == "NBT" {
+                let text = nbt_stringify(&lock(state), value);
+                let mut st = lock(state);
+                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                buf.write_utf(&text);
+                return Ok(());
+            }
+            if kind == "UUID" {
+                let bits = value.as_ref().and_then(|h| uuid_bits(&lock(state), h));
+                let (msb, lsb) = bits.ok_or_else(|| "StreamCodec UUID value not UUID".to_owned())?;
+                let mut st = lock(state);
+                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                buf.data.extend_from_slice(&msb.to_be_bytes());
+                buf.data.extend_from_slice(&lsb.to_be_bytes());
+                return Ok(());
+            }
+            let mut st = lock(state);
+            let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+            if kind == "STRING_UTF8" || kind == "STRING" {
+                let text = heap_string(rt, value).unwrap_or_default();
+                buf.write_utf(&text);
+                return Ok(());
+            }
+            stream_write_primitive(buf, &kind, value)?;
+            Ok(())
+        }
+        StreamCodecData::Of { writer, .. } => {
+            invoke_object_method(loader, rt, writer, "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", &[value, JValue::Ref(buf_handle)])?;
+            Ok(())
+        }
+        StreamCodecData::Composite { parts, .. } => {
+            for (component_codec, getter) in parts {
+                let component_value = invoke_function(loader, rt, getter, value)?;
+                let component_codec_value = JValue::Ref(ObjHandle(component_codec));
+                stream_encode(loader, state, rt, component_codec_value, buf_handle, component_value)?;
+            }
+            Ok(())
+        }
+        StreamCodecData::Map { inner, forward, .. } => {
+            let mapped = invoke_function(loader, rt, forward, value)?;
+            let inner_value = JValue::Ref(ObjHandle(inner));
+            stream_encode(loader, state, rt, inner_value, buf_handle, mapped)
+        }
+        StreamCodecData::Unit(_unit) => Ok(()),
+        StreamCodecData::Collection { inner, .. } => {
+            let items = value.as_ref().map(|h| list_values(&lock(state), h)).unwrap_or_default();
+            {
+                let mut st = lock(state);
+                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                buf.write_varint(items.len() as i32);
+            }
+            for item in items {
+                let inner_value = JValue::Ref(ObjHandle(inner));
+                stream_encode(loader, state, rt, inner_value, buf_handle, item)?;
+            }
+            Ok(())
+        }
+        StreamCodecData::Optional { inner } => {
+            let present = !is_null_value(value);
+            {
+                let mut st = lock(state);
+                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                buf.data.push(if present { 1 } else { 0 });
+            }
+            if present {
+                let inner_value = JValue::Ref(ObjHandle(inner));
+                stream_encode(loader, state, rt, inner_value, buf_handle, value)?;
+            }
+            Ok(())
+        }
+        StreamCodecData::FromCodec(inner) => {
+            let codec_handle = JValue::Ref(ObjHandle(inner));
+            let result = codec_encode_value(loader, state, rt, codec_handle, value)?;
+            let encoded = result
+                .as_ref()
+                .and_then(|rh| lock(state).data_results.get(&rh.0).copied().flatten())
+                .unwrap_or(value);
+            let text = {
+                let st = lock(state);
+                stringify(rt, &st, encoded)
+            };
+            let mut st = lock(state);
+            let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+            buf.write_utf(&text);
+            Ok(())
+        }
+    }
+}
+
+fn stream_decode(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    codec: JValue,
+    buf_handle: ObjHandle,
+) -> Result<JValue, String> {
+    let handle = codec.as_ref().ok_or_else(|| "StreamCodec receiver missing".to_owned())?;
+    let data = lock(state)
+        .stream_codecs
+        .get(&handle.0)
+        .cloned()
+        .ok_or_else(|| "unknown StreamCodec".to_owned())?;
+    match data {
+        StreamCodecData::Primitive(kind) => {
+            if kind == "COMPOUND_TAG" || kind == "NBT" {
+                let text = {
+                    let mut st = lock(state);
+                    let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                    buf.read_utf()?
+                };
+                let mut parser = SnbtParser { bytes: text.as_bytes(), pos: 0 };
+                let parsed = parser.parse_value().map_err(|err| format!("readNbt: {err}"))?;
+                let mut st = lock(state);
+                let value = parsed_to_nbt(rt, &mut st, &parsed);
+                if value.as_ref().is_some_and(|h| matches!(st.nbt_tags.get(&h.0), Some(NbtTag::Compound(_)))) {
+                    return Ok(value);
+                }
+                return Ok(alloc_nbt_compound(rt, &mut st));
+            }
+            if kind == "UUID" {
+                let (msb, lsb) = {
+                    let mut st = lock(state);
+                    let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                    let bytes = buf.read_exact(16)?;
+                    let msb = i64::from_be_bytes(bytes[0..8].try_into().map_err(|_| "bad uuid".to_owned())?);
+                    let lsb = i64::from_be_bytes(bytes[8..16].try_into().map_err(|_| "bad uuid".to_owned())?);
+                    (msb, lsb)
+                };
+                let mut st = lock(state);
+                return Ok(alloc_uuid(rt, &mut st, msb, lsb));
+            }
+            if kind == "STRING_UTF8" || kind == "STRING" {
+                let text = {
+                    let mut st = lock(state);
+                    let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                    buf.read_utf()?
+                };
+                return Ok(JValue::Ref(rt.heap.alloc_string(text)));
+            }
+            let mut st = lock(state);
+            let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+            stream_read_primitive(buf, &kind, rt)
+        }
+        StreamCodecData::Of { reader, .. } => {
+            let value = invoke_function(loader, rt, reader, JValue::Ref(buf_handle))?;
+            Ok(value)
+        }
+        StreamCodecData::Composite { parts, ctor } => {
+            let mut values = Vec::with_capacity(parts.len());
+            for (component_codec, _) in &parts {
+                let component_codec_value = JValue::Ref(ObjHandle(*component_codec));
+                values.push(stream_decode(loader, state, rt, component_codec_value, buf_handle)?);
+            }
+            invoke_object_method(
+                loader,
+                rt,
+                ctor,
+                "apply",
+                match values.len() {
+                    2 => "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    3 => "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    4 => "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    5 => "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                    _ => "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                },
+                &values,
+            )?
+            .ok_or_else(|| "StreamCodec.composite constructor returned nothing".to_owned())
+        }
+        StreamCodecData::Map { inner, backward, .. } => {
+            let inner_value = JValue::Ref(ObjHandle(inner));
+            let raw = stream_decode(loader, state, rt, inner_value, buf_handle)?;
+            invoke_function(loader, rt, backward, raw)
+        }
+        StreamCodecData::Unit(unit) => Ok(unit),
+        StreamCodecData::Collection { inner, factory } => {
+            let count = {
+                let mut st = lock(state);
+                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                buf.read_varint()?
+            };
+            let mut items = Vec::new();
+            for _ in 0..count.max(0) {
+                let inner_value = JValue::Ref(ObjHandle(inner));
+                items.push(stream_decode(loader, state, rt, inner_value, buf_handle)?);
+            }
+            if let Some(factory) = factory
+                && let Ok(array) = invoke_int_function(loader, rt, factory, items.len() as i32)
+                    && let Some(array_handle) = array.as_ref()
+                {
+                    for (index, value) in items.iter().enumerate() {
+                        set_array_elem(rt, array_handle, index, *value);
+                    }
+                    return Ok(array);
+                }
+            let mut st = lock(state);
+            let list_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+            st.lists.insert(list_handle.0, items);
+            Ok(JValue::Ref(list_handle))
+        }
+        StreamCodecData::Optional { inner } => {
+            let present = {
+                let mut st = lock(state);
+                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                buf.read_u8()? != 0
+            };
+            if present {
+                let inner_value = JValue::Ref(ObjHandle(inner));
+                stream_decode(loader, state, rt, inner_value, buf_handle)
+            } else {
+                Ok(JValue::Null)
+            }
+        }
+        StreamCodecData::FromCodec(inner) => {
+            let text = {
+                let mut st = lock(state);
+                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                buf.read_utf()?
+            };
+            let input = JValue::Ref(rt.heap.alloc_string(text));
+            let codec_handle = JValue::Ref(ObjHandle(inner));
+            let result = codec_decode_value(loader, state, rt, codec_handle, input)?;
+            let decoded = result
+                .as_ref()
+                .and_then(|rh| lock(state).data_results.get(&rh.0).copied().flatten());
+            Ok(decoded.unwrap_or(input))
+        }
+    }
+}
+
+fn codec_encode_value(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    codec: JValue,
+    value: JValue,
+) -> Result<JValue, String> {
+    let handle = codec.as_ref().ok_or_else(|| "Codec receiver missing".to_owned())?;
+    let data = lock(state)
+        .codecs
+        .get(&handle.0)
+        .cloned()
+        .ok_or_else(|| "unknown Codec".to_owned())?;
+    match data {
+        CodecData::XMap { inner, forward, .. } => {
+            let mapped = invoke_function(loader, rt, forward, value)?;
+            let inner_value = JValue::Ref(ObjHandle(inner));
+            codec_encode_value(loader, state, rt, inner_value, mapped)
+        }
+        CodecData::Unit(unit) => {
+            let out = if is_null_value(unit) { value } else { unit };
+            let mut st = lock(state);
+            Ok(alloc_data_result_ok(rt, &mut st, out))
+        }
+        CodecData::Primitive(kind) => {
+            let converted = match kind.as_str() {
+                "INT" => JValue::I32(value.as_i32().or_else(|| value.as_f64().map(|v| v as i32)).unwrap_or(0)),
+                "LONG" => JValue::I64(value.as_i64().or_else(|| value.as_i32().map(i64::from)).unwrap_or(0)),
+                "DOUBLE" | "FLOAT" => JValue::F64(value.as_f64().or_else(|| value.as_i32().map(f64::from)).unwrap_or(0.0)),
+                "BOOL" => JValue::I32(i32::from(truthy(value))),
+                _ => value,
+            };
+            let mut st = lock(state);
+            Ok(alloc_data_result_ok(rt, &mut st, converted))
+        }
+        CodecData::List { inner, min, max } => {
+            if let Some(h) = value.as_ref() {
+                let items = {
+                    let st = lock(state);
+                    if st.lists.contains_key(&h.0) {
+                        Some(st.lists.get(&h.0).cloned().unwrap_or_default())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(items) = items {
+                    if (items.len() as i32) < min || (items.len() as i32) > max {
+                        let mut st = lock(state);
+                        return Ok(alloc_data_result_err(rt, &mut st, format!("list size {} out of range [{min}, {max}]", items.len())));
+                    }
+                    let mut encoded = Vec::with_capacity(items.len());
+                    for item in items {
+                        let inner_codec = JValue::Ref(ObjHandle(inner));
+                        let result = codec_encode_value(loader, state, rt, inner_codec, item)?;
+                        let out = result
+                            .as_ref()
+                            .and_then(|rh| lock(state).data_results.get(&rh.0).copied().flatten())
+                            .unwrap_or(JValue::Null);
+                        encoded.push(out);
+                    }
+                    let mut st = lock(state);
+                    let list_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+                    st.lists.insert(list_handle.0, encoded);
+                    return Ok(alloc_data_result_ok(rt, &mut st, JValue::Ref(list_handle)));
+                }
+            }
+            let mut st = lock(state);
+            Ok(alloc_data_result_ok(rt, &mut st, value))
+        }
+        CodecData::Alternative(first, _second) => {
+            let first_codec = JValue::Ref(ObjHandle(first));
+            codec_encode_value(loader, state, rt, first_codec, value)
+        }
+        CodecData::Dispatch { kind, codec } => {
+            let dispatch_key = invoke_function(loader, rt, kind, value)?;
+            let _ = dispatch_key;
+            if let Some(codec_handle) = codec.as_ref()
+                && lock(state).codecs.contains_key(&codec_handle.0) {
+                    return codec_encode_value(loader, state, rt, JValue::Ref(codec_handle), value);
+                }
+            let mut st = lock(state);
+            Ok(alloc_data_result_ok(rt, &mut st, value))
+        }
+        CodecData::Record { fields, constructor } => {
+            let mut field_values = Vec::with_capacity(fields.len());
+            let mut map = HashMap::new();
+            for (name, _codec, getter) in fields {
+                let field_value = invoke_function(loader, rt, getter, value)?;
+                let encoded_value = nbt_wrap_value(rt, &mut lock(state), field_value);
+                map.insert(name.clone(), encoded_value);
+                field_values.push(field_value);
+            }
+            let _ = constructor;
+            let map_handle = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
+            let mut st = lock(state);
+            st.maps.insert(map_handle.0, map);
+            Ok(alloc_data_result_ok(rt, &mut st, JValue::Ref(map_handle)))
+        }
+    }
+}
+
+fn codec_decode_value(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    codec: JValue,
+    input: JValue,
+) -> Result<JValue, String> {
+    let handle = codec.as_ref().ok_or_else(|| "Codec receiver missing".to_owned())?;
+    let data = lock(state)
+        .codecs
+        .get(&handle.0)
+        .cloned()
+        .ok_or_else(|| "unknown Codec".to_owned())?;
+    match data {
+        CodecData::XMap { inner, backward, .. } => {
+            let inner_codec = JValue::Ref(ObjHandle(inner));
+            let decoded_result = codec_decode_value(loader, state, rt, inner_codec, input)?;
+            let raw = decoded_result
+                .as_ref()
+                .and_then(|rh| lock(state).data_results.get(&rh.0).copied().flatten())
+                .unwrap_or(JValue::Null);
+            let mapped = invoke_function(loader, rt, backward, raw)?;
+            let mut st = lock(state);
+            Ok(alloc_data_result_ok(rt, &mut st, mapped))
+        }
+        CodecData::Unit(unit) => {
+            let out = if is_null_value(unit) { input } else { unit };
+            let mut st = lock(state);
+            Ok(alloc_data_result_ok(rt, &mut st, out))
+        }
+        CodecData::Primitive(kind) => {
+            let converted = match kind.as_str() {
+                "INT" => JValue::I32(input.as_i32().or_else(|| input.as_f64().map(|v| v as i32)).unwrap_or(0)),
+                "LONG" => JValue::I64(input.as_i64().or_else(|| input.as_i32().map(i64::from)).unwrap_or(0)),
+                "DOUBLE" | "FLOAT" => JValue::F64(input.as_f64().or_else(|| input.as_i32().map(f64::from)).unwrap_or(0.0)),
+                "BOOL" => JValue::I32(i32::from(truthy(input))),
+                _ => input,
+            };
+            let mut st = lock(state);
+            Ok(alloc_data_result_ok(rt, &mut st, converted))
+        }
+        CodecData::List { inner, min, max } => {
+            if let Some(h) = input.as_ref() {
+                let items = {
+                    let st = lock(state);
+                    if st.lists.contains_key(&h.0) {
+                        Some(st.lists.get(&h.0).cloned().unwrap_or_default())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(items) = items {
+                    if (items.len() as i32) < min || (items.len() as i32) > max {
+                        let mut st = lock(state);
+                        return Ok(alloc_data_result_err(rt, &mut st, format!("list size {} out of range [{min}, {max}]", items.len())));
+                    }
+                    let mut decoded = Vec::with_capacity(items.len());
+                    for item in items {
+                        let inner_codec = JValue::Ref(ObjHandle(inner));
+                        let result = codec_decode_value(loader, state, rt, inner_codec, item)?;
+                        let out = result
+                            .as_ref()
+                            .and_then(|rh| lock(state).data_results.get(&rh.0).copied().flatten())
+                            .unwrap_or(JValue::Null);
+                        decoded.push(out);
+                    }
+                    let mut st = lock(state);
+                    let list_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+                    st.lists.insert(list_handle.0, decoded);
+                    return Ok(alloc_data_result_ok(rt, &mut st, JValue::Ref(list_handle)));
+                }
+            }
+            let mut st = lock(state);
+            Ok(alloc_data_result_ok(rt, &mut st, input))
+        }
+        CodecData::Alternative(first, second) => {
+            let first_codec = JValue::Ref(ObjHandle(first));
+            let first_result = codec_decode_value(loader, state, rt, first_codec, input)?;
+            let first_value = first_result
+                .as_ref()
+                .and_then(|rh| lock(state).data_results.get(&rh.0).copied().flatten());
+            if first_value.is_some() {
+                return Ok(first_result);
+            }
+            let second_codec = JValue::Ref(ObjHandle(second));
+            codec_decode_value(loader, state, rt, second_codec, input)
+        }
+        CodecData::Dispatch { kind, codec } => {
+            let dispatch_value = invoke_function(loader, rt, kind, input)?;
+            let _ = dispatch_value;
+            if let Some(codec_handle) = codec.as_ref()
+                && lock(state).codecs.contains_key(&codec_handle.0) {
+                    return codec_decode_value(loader, state, rt, JValue::Ref(codec_handle), input);
+                }
+            let mut st = lock(state);
+            Ok(alloc_data_result_ok(rt, &mut st, input))
+        }
+        CodecData::Record { fields, constructor } => {
+            let mut args = Vec::with_capacity(fields.len());
+            let map = input
+                .as_ref()
+                .and_then(|h| lock(state).maps.get(&h.0).cloned())
+                .unwrap_or_default();
+            for (name, codec_id, _getter) in fields {
+                let name_handle = JValue::Ref(rt.heap.alloc_string(name.clone()));
+                let field_input = {
+                    let st = lock(state);
+                    let key = key_of(rt, &st, name_handle);
+                    map.get(&key).copied().unwrap_or(JValue::Null)
+                };
+                let field_codec = JValue::Ref(ObjHandle(codec_id));
+                let result = codec_decode_value(loader, state, rt, field_codec, field_input)?;
+                let field_value = result
+                    .as_ref()
+                    .and_then(|rh| lock(state).data_results.get(&rh.0).copied().flatten())
+                    .unwrap_or(JValue::Null);
+                args.push(field_value);
+            }
+            let descriptor = format!("({})Ljava/lang/Object;", "Ljava/lang/Object;".repeat(args.len()));
+            let constructed = invoke_object_method(loader, rt, constructor, "apply", &descriptor, &args)?
+                .unwrap_or(JValue::Null);
+            let mut st = lock(state);
+            Ok(alloc_data_result_ok(rt, &mut st, constructed))
+        }
+    }
+}
+
+fn list_values(state: &ShimState, handle: ObjHandle) -> Vec<JValue> {
+    state
+        .lists
+        .get(&handle.0)
+        .cloned()
+        .or_else(|| state.containers.get(&handle.0).cloned())
+        .unwrap_or_default()
+}
+
+fn capitalize(ident: &str) -> String {
+    let mut chars = ident.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn extract_json_text(json: &str) -> String {
+    let Some(start) = json.find("\"text\"") else {
+        return json.to_owned();
+    };
+    let rest = &json[start + 6..];
+    let Some(colon) = rest.find(':') else {
+        return String::new();
+    };
+    let rest = rest[colon + 1..].trim_start();
+    let mut chars = rest.chars();
+    if chars.next() != Some('"') {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in chars {
+        if escaped {
+            out.push(match ch {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                other => other,
+            });
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            break;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn alloc_fluid_action_result(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    success: bool,
+    result: JValue,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+    let props = state.object_props.entry(handle.0).or_default();
+    props.insert("success".to_owned(), JValue::I32(i32::from(success)));
+    props.insert("result".to_owned(), result);
+    JValue::Ref(handle)
+}
+
+fn set_values(state: &ShimState, handle: ObjHandle) -> Vec<JValue> {
+    state.sets.get(&handle.0).cloned().unwrap_or_default()
+}
+
+fn map_string_values(state: &ShimState, handle: ObjHandle) -> HashMap<String, JValue> {
+    state.maps.get(&handle.0).cloned().unwrap_or_default()
+}
+
+/// Converts a `key_of` map key back into a runtime value on a best-effort
+/// basis. String/number keys decode to fresh string/boxed values; opaque
+/// reference keys stay null.
+fn decode_map_key(rt: &mut McRuntime, state: &mut ShimState, key: &str) -> JValue {
+    if let Some(text) = key.strip_prefix("s:") {
+        JValue::Ref(rt.heap.alloc_string(text.to_owned()))
+    } else if let Some(value) = key.strip_prefix("i:").and_then(|v| v.parse::<i32>().ok()) {
+        JValue::I32(value)
+    } else if let Some(value) = key.strip_prefix("l:").and_then(|v| v.parse::<i64>().ok()) {
+        JValue::I64(value)
+    } else if let Some(value) = key.strip_prefix("f:")
+        && let Ok(bits) = value.parse::<u64>()
+    {
+        JValue::F64(f64::from_bits(bits))
+    } else if let Some(value) = key.strip_prefix("en:") {
+        let (name, ordinal) = value.split_once(':').unwrap_or((value, "0"));
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        state
+            .enums
+            .insert(handle.0, (name.to_owned(), ordinal.parse().unwrap_or(0)));
+        JValue::Ref(handle)
+    } else if let Some(value) = key.strip_prefix("dir:") {
+        alloc_direction(rt, state, value)
+    } else if let Some(value) = key.strip_prefix("rl:")
+        && let Some((namespace, path)) = value.split_once(':')
+    {
+        alloc_location(rt, state, namespace.to_owned(), path.to_owned())
+    } else if let Some(value) = key.strip_prefix("bp:") {
+        let mut parts = value.split(',');
+        let x = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let y = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let z = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        JValue::Ref(alloc_block_pos(rt, state, (x, y, z)))
+    } else if let Some(value) = key.strip_prefix("comp:") {
+        alloc_component(rt, value.to_owned(), state)
+    } else if let Some(value) = key.strip_prefix("n:") {
+        let _ = value;
+        JValue::Null
+    } else {
+        JValue::Null
+    }
+}
+
+fn map_key_values(rt: &mut McRuntime, state: &mut ShimState, map: &HashMap<String, JValue>) -> Vec<JValue> {
+    let mut keys: Vec<String> = map.keys().cloned().collect();
+    keys.sort();
+    keys.iter()
+        .map(|key| decode_map_key(rt, state, key))
+        .collect()
+}
+
+fn map_entry_values(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    map: &HashMap<String, JValue>,
+) -> Vec<JValue> {
+    let mut pairs: Vec<(String, JValue)> = map.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::with_capacity(pairs.len());
+    for (key, value) in pairs {
+        let decoded = decode_map_key(rt, state, &key);
+        out.push(alloc_map_entry(rt, state, decoded, value));
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1086,6 +2978,12 @@ fn register_component_key(
 /// Registers the full default JDK + Minecraft API shim surface on
 /// `loader`; returns the exact number of shims registered.
 pub fn register_default_mod_shims(loader: &mut ModClassLoader) -> usize {
+    register_default_mod_shims_with_state(loader).0
+}
+
+fn register_default_mod_shims_with_state(
+    loader: &mut ModClassLoader,
+) -> (usize, Arc<Mutex<ShimState>>) {
     let state = Arc::new(Mutex::new(ShimState::default()));
     let mut count = 0_usize;
 
@@ -1849,8 +3747,17 @@ pub fn register_default_mod_shims(loader: &mut ModClassLoader) -> usize {
         set_item_count(rt, &mut st, handle, current.saturating_sub(delta));
         Ok(None)
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", |_, _, _| {
-        Ok(Some(JValue::I32(64)))
+    reg(loader, &state, &mut count, "net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        let item = st.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
+        let max_stack = item
+            .as_ref()
+            .and_then(|h| st.object_props.get(&h.0))
+            .and_then(|props| props.get("max_stack_size"))
+            .and_then(|value| value.as_i32())
+            .unwrap_or(64);
+        Ok(Some(JValue::I32(max_stack)))
     });
     reg(loader, &state, &mut count, "net/minecraft/world/item/ItemStack", "getItem", "()Lnet/minecraft/world/item/Item;", |state, _, args| {
         let handle = recv_handle(args)?;
@@ -1885,7 +3792,18 @@ pub fn register_default_mod_shims(loader: &mut ModClassLoader) -> usize {
         let component = args.get(1).copied().unwrap_or(JValue::Null);
         let st = lock(state);
         let key = register_component_key(rt, &st, component, Some("dc"));
-        let found = st.item_components.get(&handle.0).and_then(|map| map.get(&key)).copied();
+        let found = st
+            .item_components
+            .get(&handle.0)
+            .and_then(|map| map.get(&key))
+            .copied()
+            .or_else(|| {
+                let item = st.item_ids.get(&handle.0).copied()?;
+                let item_handle = item.as_ref()?;
+                let components = st.object_props.get(&item_handle.0)?.get("components").copied()?;
+                let map_handle = components.as_ref()?;
+                st.maps.get(&map_handle.0)?.get(&key).copied()
+            });
         Ok(Some(found.unwrap_or(JValue::Null)))
     });
     reg(loader, &state, &mut count, "net/minecraft/world/item/ItemStack", "set", "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
@@ -1902,7 +3820,15 @@ pub fn register_default_mod_shims(loader: &mut ModClassLoader) -> usize {
         let component = args.get(1).copied().unwrap_or(JValue::Null);
         let st = lock(state);
         let key = register_component_key(rt, &st, component, Some("dc"));
-        let found = st.item_components.get(&handle.0).is_some_and(|map| map.contains_key(&key));
+        let found = st.item_components.get(&handle.0).is_some_and(|map| map.contains_key(&key))
+            || (|| {
+                let item = st.item_ids.get(&handle.0).copied()?;
+                let item_handle = item.as_ref()?;
+                let components = st.object_props.get(&item_handle.0)?.get("components").copied()?;
+                let map_handle = components.as_ref()?;
+                Some(st.maps.get(&map_handle.0)?.contains_key(&key))
+            })()
+            .unwrap_or(false);
         Ok(Some(JValue::I32(i32::from(found))))
     });
     reg(loader, &state, &mut count, "net/minecraft/world/item/ItemStack", "remove", "(Lnet/minecraft/core/component/DataComponentType;)Ljava/lang/Object;", |state, rt, args| {
@@ -1985,25 +3911,34 @@ pub fn register_default_mod_shims(loader: &mut ModClassLoader) -> usize {
         Ok(Some(JValue::I32(i32::from(same))))
     });
 
-    // ---- net/minecraft/nbt/CompoundTag ----
+    // ---- net/minecraft/nbt (Pack #4 full tag model) ----
     reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "<init>", "()V", |state, _, args| {
         let handle = recv_handle(args)?;
-        lock(state).compound_tags.insert(handle.0, HashMap::new());
+        lock(state).nbt_tags.insert(handle.0, NbtTag::Compound(HashMap::new()));
         Ok(None)
     });
     reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "putInt", "(Ljava/lang/String;I)V", |state, rt, args| {
         let handle = recv_handle(args)?;
         let key = str_arg(rt, args, 1)?;
         let value = i32_arg(args, 2)?;
-        lock(state).compound_tags.entry(handle.0).or_default().insert(key, TagValue::Int(value));
+        let mut st = lock(state);
+        let child = alloc_nbt_tag(rt, &mut st, NbtTag::Int(value));
+        if let Some(NbtTag::Compound(map)) = st.nbt_tags.get_mut(&handle.0) {
+            map.insert(key, child);
+        }
         Ok(None)
     });
     reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "getInt", "(Ljava/lang/String;)I", |state, rt, args| {
         let handle = recv_handle(args)?;
         let key = str_arg(rt, args, 1)?;
         let st = lock(state);
-        let value = match st.compound_tags.get(&handle.0).and_then(|tag| tag.get(&key)) {
-            Some(TagValue::Int(int_value)) => *int_value,
+        let value = match st.nbt_tags.get(&handle.0).and_then(|tag| match tag {
+            NbtTag::Compound(map) => map.get(&key),
+            _ => None,
+        }).and_then(|child| child.as_ref()).and_then(|child| st.nbt_tags.get(&child.0)) {
+            Some(NbtTag::Int(int_value)) => *int_value,
+            Some(NbtTag::Short(v)) => i32::from(*v),
+            Some(NbtTag::Byte(v)) => i32::from(*v),
             _ => 0,
         };
         Ok(Some(JValue::I32(value)))
@@ -2012,15 +3947,22 @@ pub fn register_default_mod_shims(loader: &mut ModClassLoader) -> usize {
         let handle = recv_handle(args)?;
         let key = str_arg(rt, args, 1)?;
         let value = str_arg(rt, args, 2)?;
-        lock(state).compound_tags.entry(handle.0).or_default().insert(key, TagValue::Str(value));
+        let mut st = lock(state);
+        let child = alloc_nbt_tag(rt, &mut st, NbtTag::String(value));
+        if let Some(NbtTag::Compound(map)) = st.nbt_tags.get_mut(&handle.0) {
+            map.insert(key, child);
+        }
         Ok(None)
     });
     reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "getString", "(Ljava/lang/String;)Ljava/lang/String;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let key = str_arg(rt, args, 1)?;
         let st = lock(state);
-        let value = match st.compound_tags.get(&handle.0).and_then(|tag| tag.get(&key)) {
-            Some(TagValue::Str(text)) => text.clone(),
+        let value = match st.nbt_tags.get(&handle.0).and_then(|tag| match tag {
+            NbtTag::Compound(map) => map.get(&key),
+            _ => None,
+        }).and_then(|child| child.as_ref()).and_then(|child| st.nbt_tags.get(&child.0)) {
+            Some(NbtTag::String(text)) => text.clone(),
             _ => String::new(),
         };
         Ok(Some(JValue::Ref(rt.heap.alloc_string(value))))
@@ -2029,30 +3971,711 @@ pub fn register_default_mod_shims(loader: &mut ModClassLoader) -> usize {
         let handle = recv_handle(args)?;
         let key = str_arg(rt, args, 1)?;
         let value = i32_arg(args, 2)? != 0;
-        lock(state).compound_tags.entry(handle.0).or_default().insert(key, TagValue::Bool(value));
+        let mut st = lock(state);
+        let child = alloc_nbt_tag(rt, &mut st, NbtTag::Byte(i8::from(value)));
+        if let Some(NbtTag::Compound(map)) = st.nbt_tags.get_mut(&handle.0) {
+            map.insert(key, child);
+        }
         Ok(None)
     });
     reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "getBoolean", "(Ljava/lang/String;)Z", |state, rt, args| {
         let handle = recv_handle(args)?;
         let key = str_arg(rt, args, 1)?;
         let st = lock(state);
-        let value = matches!(st.compound_tags.get(&handle.0).and_then(|tag| tag.get(&key)), Some(TagValue::Bool(true)));
+        let value = matches!(
+            st.nbt_tags.get(&handle.0).and_then(|tag| match tag {
+                NbtTag::Compound(map) => map.get(&key),
+                _ => None,
+            }).and_then(|child| child.as_ref()).and_then(|child| st.nbt_tags.get(&child.0)),
+            Some(NbtTag::Byte(v)) if *v != 0
+        );
         Ok(Some(JValue::I32(i32::from(value))))
     });
     reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "contains", "(Ljava/lang/String;)Z", |state, rt, args| {
         let handle = recv_handle(args)?;
         let key = str_arg(rt, args, 1)?;
         let st = lock(state);
-        let found = st.compound_tags.get(&handle.0).is_some_and(|tag| tag.contains_key(&key));
+        let found = matches!(st.nbt_tags.get(&handle.0), Some(NbtTag::Compound(map)) if map.contains_key(&key));
+        Ok(Some(JValue::I32(i32::from(found))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "contains", "(Ljava/lang/String;I)Z", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let wanted = i32_arg(args, 2)? as i8;
+        let st = lock(state);
+        let found = st.nbt_tags.get(&handle.0).and_then(|tag| match tag {
+            NbtTag::Compound(map) => map.get(&key),
+            _ => None,
+        }).and_then(|child| child.as_ref()).and_then(|child| st.nbt_tags.get(&child.0))
+            .is_some_and(|child| child.type_id() == wanted);
         Ok(Some(JValue::I32(i32::from(found))))
     });
     reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "remove", "(Ljava/lang/String;)V", |state, rt, args| {
         let handle = recv_handle(args)?;
         let key = str_arg(rt, args, 1)?;
         let mut st = lock(state);
-        if let Some(tag) = st.compound_tags.get_mut(&handle.0) {
-            tag.remove(&key);
+        if let Some(NbtTag::Compound(map)) = st.nbt_tags.get_mut(&handle.0) {
+            map.remove(&key);
         }
+        Ok(None)
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "remove", "(Ljava/lang/String;)Lnet/minecraft/nbt/Tag;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let mut st = lock(state);
+        let old = match st.nbt_tags.get_mut(&handle.0) {
+            Some(NbtTag::Compound(map)) => map.remove(&key),
+            _ => None,
+        };
+        Ok(Some(old.unwrap_or(JValue::Null)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "put", "(Ljava/lang/String;Lnet/minecraft/nbt/Tag;)Lnet/minecraft/nbt/Tag;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let value = args.get(2).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let stored = if value.as_ref().is_some_and(|h| st.nbt_tags.contains_key(&h.0)) {
+            value
+        } else if value.as_ref().is_some() {
+            nbt_deep_copy(rt, &mut st, value)
+        } else {
+            JValue::Null
+        };
+        let old = match st.nbt_tags.get_mut(&handle.0) {
+            Some(NbtTag::Compound(map)) => map.insert(key, stored),
+            _ => None,
+        };
+        Ok(Some(old.unwrap_or(JValue::Null)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "get", "(Ljava/lang/String;)Lnet/minecraft/nbt/Tag;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let st = lock(state);
+        let found = match st.nbt_tags.get(&handle.0) {
+            Some(NbtTag::Compound(map)) => map.get(&key).copied().unwrap_or(JValue::Null),
+            _ => JValue::Null,
+        };
+        Ok(Some(found))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "size", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let size = match lock(state).nbt_tags.get(&handle.0) {
+            Some(NbtTag::Compound(map)) => map.len(),
+            _ => 0,
+        };
+        Ok(Some(JValue::I32(size as i32)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "isEmpty", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let empty = match lock(state).nbt_tags.get(&handle.0) {
+            Some(NbtTag::Compound(map)) => map.is_empty(),
+            _ => true,
+        };
+        Ok(Some(JValue::I32(i32::from(empty))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "copy", "()Lnet/minecraft/nbt/CompoundTag;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let copied = nbt_deep_copy(rt, &mut st, JValue::Ref(handle));
+        Ok(Some(copied))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "getAllKeys", "()Ljava/util/Set;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let keys: Vec<String> = match lock(state).nbt_tags.get(&handle.0) {
+            Some(NbtTag::Compound(map)) => map.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        let key_values: Vec<JValue> = keys
+            .into_iter()
+            .map(|key| JValue::Ref(rt.heap.alloc_string(key)))
+            .collect();
+        let mut st = lock(state);
+        Ok(Some(alloc_hash_set(rt, &mut st, key_values)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "putByte", "(Ljava/lang/String;B)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let value = i32_arg(args, 2)? as i8;
+        let mut st = lock(state);
+        let child = alloc_nbt_tag(rt, &mut st, NbtTag::Byte(value));
+        if let Some(NbtTag::Compound(map)) = st.nbt_tags.get_mut(&handle.0) {
+            map.insert(key, child);
+        }
+        Ok(None)
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "getByte", "(Ljava/lang/String;)B", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let st = lock(state);
+        let value = match st.nbt_tags.get(&handle.0).and_then(|tag| match tag {
+            NbtTag::Compound(map) => map.get(&key),
+            _ => None,
+        }).and_then(|child| child.as_ref()).and_then(|child| st.nbt_tags.get(&child.0)) {
+            Some(NbtTag::Byte(v)) => *v,
+            _ => 0,
+        };
+        Ok(Some(JValue::I32(i32::from(value))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "putShort", "(Ljava/lang/String;S)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let value = i32_arg(args, 2)? as i16;
+        let mut st = lock(state);
+        let child = alloc_nbt_tag(rt, &mut st, NbtTag::Short(value));
+        if let Some(NbtTag::Compound(map)) = st.nbt_tags.get_mut(&handle.0) {
+            map.insert(key, child);
+        }
+        Ok(None)
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "getShort", "(Ljava/lang/String;)S", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let st = lock(state);
+        let value = match st.nbt_tags.get(&handle.0).and_then(|tag| match tag {
+            NbtTag::Compound(map) => map.get(&key),
+            _ => None,
+        }).and_then(|child| child.as_ref()).and_then(|child| st.nbt_tags.get(&child.0)) {
+            Some(NbtTag::Short(v)) => i32::from(*v),
+            _ => 0,
+        };
+        Ok(Some(JValue::I32(value)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "putLong", "(Ljava/lang/String;J)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let value = i64_arg(args, 2)?;
+        let mut st = lock(state);
+        let child = alloc_nbt_tag(rt, &mut st, NbtTag::Long(value));
+        if let Some(NbtTag::Compound(map)) = st.nbt_tags.get_mut(&handle.0) {
+            map.insert(key, child);
+        }
+        Ok(None)
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "getLong", "(Ljava/lang/String;)J", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let st = lock(state);
+        let value = match st.nbt_tags.get(&handle.0).and_then(|tag| match tag {
+            NbtTag::Compound(map) => map.get(&key),
+            _ => None,
+        }).and_then(|child| child.as_ref()).and_then(|child| st.nbt_tags.get(&child.0)) {
+            Some(NbtTag::Long(v)) => *v,
+            _ => 0,
+        };
+        Ok(Some(JValue::I64(value)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "putFloat", "(Ljava/lang/String;F)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let value = f32_arg(args, 2)?;
+        let mut st = lock(state);
+        let child = alloc_nbt_tag(rt, &mut st, NbtTag::Float(value));
+        if let Some(NbtTag::Compound(map)) = st.nbt_tags.get_mut(&handle.0) {
+            map.insert(key, child);
+        }
+        Ok(None)
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "getFloat", "(Ljava/lang/String;)F", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let st = lock(state);
+        let value = match st.nbt_tags.get(&handle.0).and_then(|tag| match tag {
+            NbtTag::Compound(map) => map.get(&key),
+            _ => None,
+        }).and_then(|child| child.as_ref()).and_then(|child| st.nbt_tags.get(&child.0)) {
+            Some(NbtTag::Float(v)) => f64::from(*v),
+            _ => 0.0,
+        };
+        Ok(Some(JValue::F64(value)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "putDouble", "(Ljava/lang/String;D)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let value = f64_arg(args, 2)?;
+        let mut st = lock(state);
+        let child = alloc_nbt_tag(rt, &mut st, NbtTag::Double(value));
+        if let Some(NbtTag::Compound(map)) = st.nbt_tags.get_mut(&handle.0) {
+            map.insert(key, child);
+        }
+        Ok(None)
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "getDouble", "(Ljava/lang/String;)D", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let st = lock(state);
+        let value = match st.nbt_tags.get(&handle.0).and_then(|tag| match tag {
+            NbtTag::Compound(map) => map.get(&key),
+            _ => None,
+        }).and_then(|child| child.as_ref()).and_then(|child| st.nbt_tags.get(&child.0)) {
+            Some(NbtTag::Double(v)) => *v,
+            Some(NbtTag::Float(v)) => f64::from(*v),
+            _ => 0.0,
+        };
+        Ok(Some(JValue::F64(value)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "putUUID", "(Ljava/lang/String;Ljava/util/UUID;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let uuid_handle = args.get(2).and_then(|v| v.as_ref()).ok_or_else(|| "putUUID uuid missing".to_owned())?;
+        let mut st = lock(state);
+        let (msb, lsb) = uuid_bits(&st, uuid_handle).ok_or_else(|| "putUUID arg not UUID".to_owned())?;
+        let parts = vec![
+            (msb >> 32) as i32,
+            msb as i32,
+            (lsb >> 32) as i32,
+            lsb as i32,
+        ];
+        let child = alloc_nbt_tag(rt, &mut st, NbtTag::IntArray(parts));
+        if let Some(NbtTag::Compound(map)) = st.nbt_tags.get_mut(&handle.0) {
+            map.insert(key, child);
+        }
+        Ok(None)
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "getUUID", "(Ljava/lang/String;)Ljava/util/UUID;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let mut st = lock(state);
+        let parts = match st.nbt_tags.get(&handle.0).and_then(|tag| match tag {
+            NbtTag::Compound(map) => map.get(&key),
+            _ => None,
+        }).and_then(|child| child.as_ref()).and_then(|child| st.nbt_tags.get(&child.0)) {
+            Some(NbtTag::IntArray(values)) if values.len() == 4 => values.clone(),
+            _ => vec![0, 0, 0, 0],
+        };
+        let msb = ((parts[0] as u32 as u64) << 32 | parts[1] as u32 as u64) as i64;
+        let lsb = ((parts[2] as u32 as u64) << 32 | parts[3] as u32 as u64) as i64;
+        Ok(Some(alloc_uuid(rt, &mut st, msb, lsb)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "putIntArray", "(Ljava/lang/String;[I)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let mut values = Vec::new();
+        if let Some(array) = args.get(2).and_then(|v| v.as_ref()) {
+            let len = array_len_of(rt, array).unwrap_or(0);
+            for index in 0..len {
+                values.push(array_elem_of(rt, array, index).and_then(|v| v.as_i32()).unwrap_or(0));
+            }
+        }
+        let mut st = lock(state);
+        let child = alloc_nbt_tag(rt, &mut st, NbtTag::IntArray(values));
+        if let Some(NbtTag::Compound(map)) = st.nbt_tags.get_mut(&handle.0) {
+            map.insert(key, child);
+        }
+        Ok(None)
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "getIntArray", "(Ljava/lang/String;)[I", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let values = {
+            let st = lock(state);
+            match st.nbt_tags.get(&handle.0).and_then(|tag| match tag {
+                NbtTag::Compound(map) => map.get(&key),
+                _ => None,
+            }).and_then(|child| child.as_ref()).and_then(|child| st.nbt_tags.get(&child.0)) {
+                Some(NbtTag::IntArray(values)) => values.clone(),
+                _ => Vec::new(),
+            }
+        };
+        let array = rt.heap.alloc_int_array(values.len());
+        for (index, value) in values.iter().enumerate() {
+            let _ = rt.heap.int_array_set(array, index, *value);
+        }
+        Ok(Some(JValue::Ref(array)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "putByteArray", "(Ljava/lang/String;[B)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let mut values = Vec::new();
+        if let Some(array) = args.get(2).and_then(|v| v.as_ref()) {
+            let len = array_len_of(rt, array).unwrap_or(0);
+            for index in 0..len {
+                values.push(array_elem_of(rt, array, index).and_then(|v| v.as_i32()).unwrap_or(0) as i8);
+            }
+        }
+        let mut st = lock(state);
+        let child = alloc_nbt_tag(rt, &mut st, NbtTag::ByteArray(values));
+        if let Some(NbtTag::Compound(map)) = st.nbt_tags.get_mut(&handle.0) {
+            map.insert(key, child);
+        }
+        Ok(None)
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "getByteArray", "(Ljava/lang/String;)[B", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let values = {
+            let st = lock(state);
+            match st.nbt_tags.get(&handle.0).and_then(|tag| match tag {
+                NbtTag::Compound(map) => map.get(&key),
+                _ => None,
+            }).and_then(|child| child.as_ref()).and_then(|child| st.nbt_tags.get(&child.0)) {
+                Some(NbtTag::ByteArray(values)) => values.clone(),
+                _ => Vec::new(),
+            }
+        };
+        let array_values: Vec<JValue> = values.iter().map(|v| JValue::I32(i32::from(*v))).collect();
+        Ok(Some(alloc_object_array(rt, &array_values)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "putLongArray", "(Ljava/lang/String;[J)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let mut values = Vec::new();
+        if let Some(array) = args.get(2).and_then(|v| v.as_ref()) {
+            let len = array_len_of(rt, array).unwrap_or(0);
+            for index in 0..len {
+                values.push(array_elem_of(rt, array, index).and_then(|v| v.as_i64()).unwrap_or(0));
+            }
+        }
+        let mut st = lock(state);
+        let child = alloc_nbt_tag(rt, &mut st, NbtTag::LongArray(values));
+        if let Some(NbtTag::Compound(map)) = st.nbt_tags.get_mut(&handle.0) {
+            map.insert(key, child);
+        }
+        Ok(None)
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "getLongArray", "(Ljava/lang/String;)[J", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let values = {
+            let st = lock(state);
+            match st.nbt_tags.get(&handle.0).and_then(|tag| match tag {
+                NbtTag::Compound(map) => map.get(&key),
+                _ => None,
+            }).and_then(|child| child.as_ref()).and_then(|child| st.nbt_tags.get(&child.0)) {
+                Some(NbtTag::LongArray(values)) => values.clone(),
+                _ => Vec::new(),
+            }
+        };
+        let array_values: Vec<JValue> = values.iter().map(|v| JValue::I64(*v)).collect();
+        Ok(Some(alloc_object_array(rt, &array_values)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "getCompound", "(Ljava/lang/String;)Lnet/minecraft/nbt/CompoundTag;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let mut st = lock(state);
+        let existing = match st.nbt_tags.get(&handle.0) {
+            Some(NbtTag::Compound(map)) => map.get(&key).copied(),
+            _ => None,
+        };
+        if let Some(child) = existing
+            && child.as_ref().is_some_and(|h| matches!(st.nbt_tags.get(&h.0), Some(NbtTag::Compound(_))))
+        {
+            return Ok(Some(child));
+        }
+        let child = alloc_nbt_compound(rt, &mut st);
+        if let Some(NbtTag::Compound(map)) = st.nbt_tags.get_mut(&handle.0) {
+            map.insert(key, child);
+        }
+        Ok(Some(child))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "getList", "(Ljava/lang/String;I)Lnet/minecraft/nbt/ListTag;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let mut st = lock(state);
+        let existing = match st.nbt_tags.get(&handle.0) {
+            Some(NbtTag::Compound(map)) => map.get(&key).copied(),
+            _ => None,
+        };
+        if let Some(child) = existing
+            && child.as_ref().is_some_and(|h| matches!(st.nbt_tags.get(&h.0), Some(NbtTag::List(_))))
+        {
+            return Ok(Some(child));
+        }
+        let child = alloc_nbt_list(rt, &mut st, Vec::new());
+        if let Some(NbtTag::Compound(map)) = st.nbt_tags.get_mut(&handle.0) {
+            map.insert(key, child);
+        }
+        Ok(Some(child))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "merge", "(Lnet/minecraft/nbt/CompoundTag;)Lnet/minecraft/nbt/CompoundTag;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let other_handle = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "merge other missing".to_owned())?;
+        let mut st = lock(state);
+        let other = match st.nbt_tags.get(&other_handle.0).cloned() {
+            Some(NbtTag::Compound(map)) => map,
+            _ => HashMap::new(),
+        };
+        for (key, value) in other {
+            let copied = nbt_deep_copy(rt, &mut st, value);
+            if let Some(NbtTag::Compound(map)) = st.nbt_tags.get_mut(&handle.0) {
+                map.insert(key, copied);
+            }
+        }
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "toString", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let text = nbt_stringify(&lock(state), JValue::Ref(handle));
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(text))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/CompoundTag", "hashCode", "()I", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let text = nbt_stringify(&lock(state), JValue::Ref(handle));
+        let _ = rt;
+        Ok(Some(JValue::I32(java_hash(&text))))
+    });
+
+    // ---- ListTag / primitive tags / Tag ----
+    reg(loader, &state, &mut count, "net/minecraft/nbt/ListTag", "<init>", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).nbt_tags.insert(handle.0, NbtTag::List(Vec::new()));
+        Ok(None)
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/ListTag", "add", "(Ljava/lang/Object;)Z", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let value = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let stored = nbt_wrap_value(rt, &mut st, value);
+        if let Some(NbtTag::List(items)) = st.nbt_tags.get_mut(&handle.0) {
+            items.push(stored);
+        }
+        Ok(Some(JValue::I32(1)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/ListTag", "size", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let size = match lock(state).nbt_tags.get(&handle.0) {
+            Some(NbtTag::List(items)) => items.len(),
+            _ => 0,
+        };
+        Ok(Some(JValue::I32(size as i32)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/ListTag", "isEmpty", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let empty = match lock(state).nbt_tags.get(&handle.0) {
+            Some(NbtTag::List(items)) => items.is_empty(),
+            _ => true,
+        };
+        Ok(Some(JValue::I32(i32::from(empty))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/ListTag", "get", "(I)Lnet/minecraft/nbt/Tag;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let index = i32_arg(args, 1)?;
+        let value = match lock(state).nbt_tags.get(&handle.0) {
+            Some(NbtTag::List(items)) => items
+                .get(usize::try_from(index).unwrap_or(usize::MAX))
+                .copied()
+                .unwrap_or(JValue::Null),
+            _ => JValue::Null,
+        };
+        Ok(Some(value))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/ListTag", "getCompound", "(I)Lnet/minecraft/nbt/CompoundTag;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let index = i32_arg(args, 1)? as usize;
+        let mut st = lock(state);
+        let existing = match st.nbt_tags.get(&handle.0) {
+            Some(NbtTag::List(items)) => items.get(index).copied(),
+            _ => None,
+        };
+        if let Some(child) = existing
+            && child.as_ref().is_some_and(|h| matches!(st.nbt_tags.get(&h.0), Some(NbtTag::Compound(_))))
+        {
+            return Ok(Some(child));
+        }
+        Ok(Some(alloc_nbt_compound(rt, &mut st)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/ListTag", "getString", "(I)Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let index = i32_arg(args, 1)?;
+        let resolved = {
+            let st = lock(state);
+            match st.nbt_tags.get(&handle.0) {
+                Some(NbtTag::List(items)) => items
+                    .get(usize::try_from(index).unwrap_or(usize::MAX))
+                    .and_then(|item| item.as_ref())
+                    .and_then(|h| st.nbt_tags.get(&h.0))
+                    .map(|tag| match tag {
+                        NbtTag::String(text) => text.clone(),
+                        NbtTag::Byte(v) => v.to_string(),
+                        NbtTag::Short(v) => v.to_string(),
+                        NbtTag::Int(v) => v.to_string(),
+                        NbtTag::Long(v) => v.to_string(),
+                        NbtTag::Float(v) => v.to_string(),
+                        NbtTag::Double(v) => v.to_string(),
+                        _ => String::new(),
+                    })
+                    .unwrap_or_default(),
+                _ => String::new(),
+            }
+        };
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(resolved))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/ListTag", "stream", "()Ljava/util/stream/Stream;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let items = match lock(state).nbt_tags.get(&handle.0) {
+            Some(NbtTag::List(items)) => items.clone(),
+            _ => Vec::new(),
+        };
+        let mut st = lock(state);
+        Ok(Some(alloc_stream(rt, &mut st, items)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/ListTag", "iterator", "()Ljava/util/Iterator;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let items = match lock(state).nbt_tags.get(&handle.0) {
+            Some(NbtTag::List(items)) => items.clone(),
+            _ => Vec::new(),
+        };
+        let iter_handle = rt.heap.alloc_instance(SHIM_CLASS_ITERATOR, 0);
+        lock(state).iterators.insert(iter_handle.0, (items, 0));
+        Ok(Some(JValue::Ref(iter_handle)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/ListTag", "clear", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        if let Some(NbtTag::List(items)) = lock(state).nbt_tags.get_mut(&handle.0) {
+            items.clear();
+        }
+        Ok(None)
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/ListTag", "copy", "()Lnet/minecraft/nbt/ListTag;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let copied = nbt_deep_copy(rt, &mut st, JValue::Ref(handle));
+        Ok(Some(copied))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/Tag", "getId", "()B", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let id = lock(state).nbt_tags.get(&handle.0).map_or(0, NbtTag::type_id);
+        Ok(Some(JValue::I32(i32::from(id))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/Tag", "equals", "(Ljava/lang/Object;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let other = args.get(1).copied().unwrap_or(JValue::Null);
+        let st = lock(state);
+        Ok(Some(JValue::I32(i32::from(nbt_equal(&st, JValue::Ref(handle), other)))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/Tag", "toString", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let text = nbt_stringify(&lock(state), JValue::Ref(handle));
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(text))))
+    });
+    for (owner, type_name) in [
+        ("net/minecraft/nbt/ByteTag", "Byte"),
+        ("net/minecraft/nbt/ShortTag", "Short"),
+        ("net/minecraft/nbt/IntTag", "Int"),
+        ("net/minecraft/nbt/LongTag", "Long"),
+        ("net/minecraft/nbt/FloatTag", "Float"),
+        ("net/minecraft/nbt/DoubleTag", "Double"),
+        ("net/minecraft/nbt/StringTag", "String"),
+    ] {
+        let _ = type_name;
+        reg(loader, &state, &mut count, owner, "getId", "()B", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let id = lock(state).nbt_tags.get(&handle.0).map_or(0, NbtTag::type_id);
+            Ok(Some(JValue::I32(i32::from(id))))
+        });
+        reg(loader, &state, &mut count, owner, "equals", "(Ljava/lang/Object;)Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let other = args.get(1).copied().unwrap_or(JValue::Null);
+            let st = lock(state);
+            Ok(Some(JValue::I32(i32::from(nbt_equal(&st, JValue::Ref(handle), other)))))
+        });
+    }
+    reg(loader, &state, &mut count, "net/minecraft/nbt/ByteTag", "valueOf", "(Z)Lnet/minecraft/nbt/ByteTag;", |state, rt, args| {
+        let value = i8::from(i32_arg(args, 0)? != 0);
+        let mut st = lock(state);
+        Ok(Some(alloc_nbt_tag(rt, &mut st, NbtTag::Byte(value))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/ByteTag", "valueOf", "(B)Lnet/minecraft/nbt/ByteTag;", |state, rt, args| {
+        let value = i32_arg(args, 0)? as i8;
+        let mut st = lock(state);
+        Ok(Some(alloc_nbt_tag(rt, &mut st, NbtTag::Byte(value))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/ByteTag", "getAsByte", "()B", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = match lock(state).nbt_tags.get(&handle.0) {
+            Some(NbtTag::Byte(v)) => i32::from(*v),
+            _ => 0,
+        };
+        Ok(Some(JValue::I32(value)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/StringTag", "valueOf", "(Ljava/lang/String;)Lnet/minecraft/nbt/StringTag;", |state, rt, args| {
+        let value = str_arg(rt, args, 0)?;
+        let mut st = lock(state);
+        Ok(Some(alloc_nbt_tag(rt, &mut st, NbtTag::String(value))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/StringTag", "getAsString", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let value = match lock(state).nbt_tags.get(&handle.0) {
+            Some(NbtTag::String(text)) => text.clone(),
+            _ => String::new(),
+        };
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(value))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/IntTag", "valueOf", "(I)Lnet/minecraft/nbt/IntTag;", |state, rt, args| {
+        let value = i32_arg(args, 0)?;
+        let mut st = lock(state);
+        Ok(Some(alloc_nbt_tag(rt, &mut st, NbtTag::Int(value))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/IntTag", "getAsInt", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = match lock(state).nbt_tags.get(&handle.0) {
+            Some(NbtTag::Int(v)) => *v,
+            _ => 0,
+        };
+        Ok(Some(JValue::I32(value)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/LongTag", "valueOf", "(J)Lnet/minecraft/nbt/LongTag;", |state, rt, args| {
+        let value = i64_arg(args, 0)?;
+        let mut st = lock(state);
+        Ok(Some(alloc_nbt_tag(rt, &mut st, NbtTag::Long(value))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/LongTag", "getAsLong", "()J", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = match lock(state).nbt_tags.get(&handle.0) {
+            Some(NbtTag::Long(v)) => *v,
+            _ => 0,
+        };
+        Ok(Some(JValue::I64(value)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/FloatTag", "valueOf", "(F)Lnet/minecraft/nbt/FloatTag;", |state, rt, args| {
+        let value = f32_arg(args, 0)?;
+        let mut st = lock(state);
+        Ok(Some(alloc_nbt_tag(rt, &mut st, NbtTag::Float(value))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/DoubleTag", "valueOf", "(D)Lnet/minecraft/nbt/DoubleTag;", |state, rt, args| {
+        let value = f64_arg(args, 0)?;
+        let mut st = lock(state);
+        Ok(Some(alloc_nbt_tag(rt, &mut st, NbtTag::Double(value))))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/TagParser", "parseTag", "(Ljava/lang/String;)Lnet/minecraft/nbt/CompoundTag;", |state, rt, args| {
+        let text = str_arg(rt, args, 0)?;
+        let mut parser = SnbtParser { bytes: text.as_bytes(), pos: 0 };
+        let parsed = parser.parse_value().map_err(|err| format!("TagParser: {err}"))?;
+        let mut st = lock(state);
+        let value = parsed_to_nbt(rt, &mut st, &parsed);
+        if let Some(handle) = value.as_ref()
+            && matches!(st.nbt_tags.get(&handle.0), Some(NbtTag::Compound(_)))
+        {
+            return Ok(Some(value));
+        }
+        let compound = alloc_nbt_compound(rt, &mut st);
+        if let Some(handle) = compound.as_ref() {
+            st.nbt_tags.insert(handle.0, NbtTag::Compound(HashMap::new()));
+        }
+        Ok(Some(compound))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/NbtIo", "read", "(Ljava/nio/file/Path;)Lnet/minecraft/nbt/CompoundTag;", |state, rt, args| {
+        let path_arg = args.first().copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let path_key = path_arg
+            .as_ref()
+            .and_then(|h| st.files.get(&h.0).cloned())
+            .unwrap_or_default();
+        if let Some(existing) = st.nbt_files.get(&path_key).copied() {
+            let copied = nbt_deep_copy(rt, &mut st, existing);
+            return Ok(Some(copied));
+        }
+        Ok(Some(alloc_nbt_compound(rt, &mut st)))
+    });
+    reg(loader, &state, &mut count, "net/minecraft/nbt/NbtIo", "write", "(Lnet/minecraft/nbt/CompoundTag;Ljava/nio/file/Path;)V", |state, rt, args| {
+        let tag = args.first().copied().unwrap_or(JValue::Null);
+        let path_arg = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let path_key = path_arg
+            .as_ref()
+            .and_then(|h| st.files.get(&h.0).cloned())
+            .unwrap_or_default();
+        let copied = nbt_deep_copy(rt, &mut st, tag);
+        st.nbt_files.insert(path_key, copied);
         Ok(None)
     });
 
@@ -2981,7 +5604,21 @@ pub fn register_default_mod_shims(loader: &mut ModClassLoader) -> usize {
                     let (ns, path) = text.split_once(':').map(|(ns, path)| (ns.to_owned(), path.to_owned())).unwrap_or(("minecraft".to_owned(), text));
                     Ok(Some(alloc_location(rt, &mut st, ns, path)))
                 }
-                None => Err("Registry.getKey value not registered".to_owned()),
+                None => {
+                    // Unregistered values still need a stable key; derive it
+                    // from the object's own id/name properties when present.
+                    let derived = needle
+                        .as_ref()
+                        .and_then(|h| st.object_props.get(&h.0))
+                        .and_then(|props| props.get("id").or_else(|| props.get("registry_name")).or_else(|| props.get("name")))
+                        .and_then(|value| heap_string(rt, *value));
+                    let key = derived.unwrap_or_else(|| "minecraft:air".to_owned());
+                    let (ns, path) = key
+                        .split_once(':')
+                        .map(|(ns, path)| (ns.to_owned(), path.to_owned()))
+                        .unwrap_or(("minecraft".to_owned(), key));
+                    Ok(Some(alloc_location(rt, &mut st, ns, path)))
+                }
             }
         });
         reg(loader, &state, &mut count, owner, "stream", "()Ljava/util/stream/Stream;", |state, rt, args| {
@@ -3397,13 +6034,34 @@ pub fn register_default_mod_shims(loader: &mut ModClassLoader) -> usize {
         let name = lock(state).properties.get(&handle.0).cloned().ok_or_else(|| "Property.getName on non-property".to_owned())?;
         Ok(Some(JValue::Ref(rt.heap.alloc_string(name))))
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/level/block/Block", "<init>", "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V", |_, _, _| Ok(None));
-    reg(loader, &state, &mut count, "net/minecraft/world/level/block/Block", "defaultBlockState", "()Lnet/minecraft/world/level/block/state/BlockState;", |state, rt, args| {
-        let handle = recv_handle(args)?;
-        let air = lock(state).blocks_air.get(&handle.0).copied().unwrap_or(false);
-        let mut st = lock(state);
-        Ok(Some(alloc_block_state(rt, &mut st, JValue::Ref(handle), air, Vec::new())))
-    });
+    for owner in ["net/minecraft/world/level/block/Block", "net/minecraft/world/level/block/state/BlockBehaviour"] {
+        reg(loader, &state, &mut count, owner, "<init>", "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V", |_, _, _| Ok(None));
+        reg(loader, &state, &mut count, owner, "registerDefaultState", "(Lnet/minecraft/world/level/block/state/BlockState;)V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let state_value = args.get(1).copied().unwrap_or(JValue::Null);
+            let mut st = lock(state);
+            if let Some(state_handle) = state_value.as_ref()
+                && let Some(data) = st.block_states.get_mut(&state_handle.0)
+            {
+                data.block = JValue::Ref(handle);
+            }
+            st.object_props
+                .entry(handle.0)
+                .or_default()
+                .insert("default_state".to_owned(), state_value);
+            Ok(None)
+        });
+        reg(loader, &state, &mut count, owner, "defaultBlockState", "()Lnet/minecraft/world/level/block/state/BlockState;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let stored = object_prop_get(&lock(state), handle, "default_state");
+            if !is_null_value(stored) {
+                return Ok(Some(stored));
+            }
+            let air = lock(state).blocks_air.get(&handle.0).copied().unwrap_or(false);
+            let mut st = lock(state);
+            Ok(Some(alloc_block_state(rt, &mut st, JValue::Ref(handle), air, Vec::new())))
+        });
+    }
     reg(loader, &state, &mut count, "net/minecraft/world/level/block/Block", "getDescriptionId", "()Ljava/lang/String;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let text = match lock(state).blocks_air.get(&handle.0).copied() {
@@ -3949,53 +6607,116 @@ pub fn register_default_mod_shims(loader: &mut ModClassLoader) -> usize {
         Ok(Some(JValue::Ref(set_handle)))
     });
 
+    fn alloc_voxel_shape(
+        rt: &mut McRuntime,
+        state: &mut ShimState,
+        boxes: Vec<AabbBounds>,
+    ) -> JValue {
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_VOXEL_SHAPE, 0);
+        state.voxel_shapes.insert(handle.0, boxes);
+        JValue::Ref(handle)
+    }
+
     // ---- Shim Pack #3: VoxelShape / Block box / Shapes / properties ----
     reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/VoxelShape", "optimize", "()Lnet/minecraft/world/phys/shapes/VoxelShape;", |state, rt, args| {
         let handle = recv_handle(args)?;
         if rt.heap.class_id_of(handle) == Some(SHIM_CLASS_VOXEL_SHAPE) {
             return Ok(Some(JValue::Ref(handle)));
         }
-        let shape = rt.heap.alloc_instance(SHIM_CLASS_VOXEL_SHAPE, 0);
-        let _ = state;
-        Ok(Some(JValue::Ref(shape)))
+        let boxes = lock(state)
+            .voxel_shapes
+            .get(&handle.0)
+            .cloned()
+            .unwrap_or_default();
+        let mut st = lock(state);
+        Ok(Some(alloc_voxel_shape(rt, &mut st, boxes)))
     });
     reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/VoxelShape", "toAabbs", "()Ljava/util/List;", |state, rt, args| {
-        let _ = recv_handle(args)?;
+        let handle = recv_handle(args)?;
+        let boxes = lock(state).voxel_shapes.get(&handle.0).cloned().unwrap_or_default();
+        let mut aabb_values = Vec::with_capacity(boxes.len());
+        let mut st = lock(state);
+        for bounds in boxes {
+            let aabb = rt.heap.alloc_instance(SHIM_CLASS_AABB, 0);
+            st.aabbs.insert(aabb.0, bounds);
+            aabb_values.push(JValue::Ref(aabb));
+        }
         let list_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-        lock(state).lists.insert(list_handle.0, Vec::new());
+        st.lists.insert(list_handle.0, aabb_values);
         Ok(Some(JValue::Ref(list_handle)))
     });
     reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/VoxelShape", "closestPointTo", "(Lnet/minecraft/world/phys/Vec3;)Ljava/util/Optional;", |state, rt, _| {
         let mut st = lock(state);
         Ok(Some(alloc_optional(rt, &mut st, None)))
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/level/block/Block", "box", "(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;", |_, rt, _| {
-        Ok(Some(JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_VOXEL_SHAPE, 0))))
+    reg(loader, &state, &mut count, "net/minecraft/world/level/block/Block", "box", "(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;", |state, rt, args| {
+        let bounds = (
+            f64_arg(args, 0)?,
+            f64_arg(args, 1)?,
+            f64_arg(args, 2)?,
+            f64_arg(args, 3)?,
+            f64_arg(args, 4)?,
+            f64_arg(args, 5)?,
+        );
+        let mut st = lock(state);
+        Ok(Some(alloc_voxel_shape(rt, &mut st, vec![bounds])))
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/Shapes", "empty", "()Lnet/minecraft/world/phys/shapes/VoxelShape;", |_, rt, _| {
-        Ok(Some(JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_VOXEL_SHAPE, 0))))
+    reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/Shapes", "empty", "()Lnet/minecraft/world/phys/shapes/VoxelShape;", |state, rt, _| {
+        let mut st = lock(state);
+        Ok(Some(alloc_voxel_shape(rt, &mut st, Vec::new())))
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/Shapes", "block", "()Lnet/minecraft/world/phys/shapes/VoxelShape;", |_, rt, _| {
-        Ok(Some(JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_VOXEL_SHAPE, 0))))
+    reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/Shapes", "block", "()Lnet/minecraft/world/phys/shapes/VoxelShape;", |state, rt, _| {
+        let mut st = lock(state);
+        Ok(Some(alloc_voxel_shape(rt, &mut st, vec![(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)])))
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/Shapes", "box", "(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;", |_, rt, _| {
-        Ok(Some(JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_VOXEL_SHAPE, 0))))
+    reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/Shapes", "box", "(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;", |state, rt, args| {
+        let bounds = (
+            f64_arg(args, 0)?,
+            f64_arg(args, 1)?,
+            f64_arg(args, 2)?,
+            f64_arg(args, 3)?,
+            f64_arg(args, 4)?,
+            f64_arg(args, 5)?,
+        );
+        let mut st = lock(state);
+        Ok(Some(alloc_voxel_shape(rt, &mut st, vec![bounds])))
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/Shapes", "create", "(Lnet/minecraft/world/phys/AABB;)Lnet/minecraft/world/phys/shapes/VoxelShape;", |_, rt, _| {
-        Ok(Some(JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_VOXEL_SHAPE, 0))))
+    reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/Shapes", "create", "(Lnet/minecraft/world/phys/AABB;)Lnet/minecraft/world/phys/shapes/VoxelShape;", |state, rt, args| {
+        let aabb = args.first().and_then(|v| v.as_ref());
+        let mut st = lock(state);
+        let boxes = aabb
+            .and_then(|h| st.aabbs.get(&h.0).copied())
+            .map(|bounds| vec![bounds])
+            .unwrap_or_default();
+        Ok(Some(alloc_voxel_shape(rt, &mut st, boxes)))
     });
     for method in ["or", "joinUnoptimized"] {
-        reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/Shapes", method, "(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/VoxelShape;)Lnet/minecraft/world/phys/shapes/VoxelShape;", |_, rt, _| {
-            Ok(Some(JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_VOXEL_SHAPE, 0))))
+        reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/Shapes", method, "(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/VoxelShape;)Lnet/minecraft/world/phys/shapes/VoxelShape;", |state, rt, args| {
+            let first = args.first().and_then(|v| v.as_ref());
+            let second = args.get(1).and_then(|v| v.as_ref());
+            let mut st = lock(state);
+            let mut boxes = first.and_then(|h| st.voxel_shapes.get(&h.0).cloned()).unwrap_or_default();
+            boxes.extend(second.and_then(|h| st.voxel_shapes.get(&h.0).cloned()).unwrap_or_default());
+            Ok(Some(alloc_voxel_shape(rt, &mut st, boxes)))
         });
     }
     for method in ["or", "joinUnoptimized"] {
-        reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/Shapes", method, "(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/BooleanOp;)Lnet/minecraft/world/phys/shapes/VoxelShape;", |_, rt, _| {
-            Ok(Some(JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_VOXEL_SHAPE, 0))))
+        reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/Shapes", method, "(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/BooleanOp;)Lnet/minecraft/world/phys/shapes/VoxelShape;", |state, rt, args| {
+            let first = args.first().and_then(|v| v.as_ref());
+            let second = args.get(1).and_then(|v| v.as_ref());
+            let mut st = lock(state);
+            let mut boxes = first.and_then(|h| st.voxel_shapes.get(&h.0).cloned()).unwrap_or_default();
+            boxes.extend(second.and_then(|h| st.voxel_shapes.get(&h.0).cloned()).unwrap_or_default());
+            Ok(Some(alloc_voxel_shape(rt, &mut st, boxes)))
         });
     }
-    reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/Shapes", "joinIsNotEmpty", "(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/BooleanOp;)Z", |_, _, _| {
-        Ok(Some(JValue::I32(0)))
+    reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/Shapes", "joinIsNotEmpty", "(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/BooleanOp;)Z", |state, _, args| {
+        let first = args.first().and_then(|v| v.as_ref());
+        let second = args.get(1).and_then(|v| v.as_ref());
+        let st = lock(state);
+        let non_empty = first.and_then(|h| st.voxel_shapes.get(&h.0)).is_some_and(|b| !b.is_empty())
+            || second.and_then(|h| st.voxel_shapes.get(&h.0)).is_some_and(|b| !b.is_empty());
+        Ok(Some(JValue::I32(i32::from(non_empty))))
     });
     reg(loader, &state, &mut count, "net/minecraft/world/phys/shapes/VoxelShape", "forAllEdges", "(Lnet/minecraft/world/phys/shapes/Shapes$DoubleLineConsumer;)V", |_, _, _| Ok(None));
 
@@ -4017,7 +6738,16 @@ pub fn register_default_mod_shims(loader: &mut ModClassLoader) -> usize {
             Ok(Some(JValue::Ref(handle)))
         });
     }
-    reg(loader, &state, &mut count, "net/minecraft/world/item/Item", "<init>", "(Lnet/minecraft/world/item/Item$Properties;)V", |_, _, _| Ok(None));
+    reg(loader, &state, &mut count, "net/minecraft/world/item/Item", "<init>", "(Lnet/minecraft/world/item/Item$Properties;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let props = args
+            .get(1)
+            .and_then(|v| v.as_ref())
+            .and_then(|props_handle| lock(state).object_props.get(&props_handle.0).cloned())
+            .unwrap_or_default();
+        lock(state).object_props.insert(handle.0, props);
+        Ok(None)
+    });
     reg(loader, &state, &mut count, "net/minecraft/world/item/BlockItem", "<init>", "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V", |_, _, _| Ok(None));
     for owner in [
         "net/minecraft/world/level/block/state/BlockBehaviour$Properties",
@@ -4746,7 +7476,9483 @@ pub fn register_default_mod_shims(loader: &mut ModClassLoader) -> usize {
         );
     }
 
-    count
+    register_pack4_shims(loader, &state, &mut count);
+
+    (count, state)
+}
+
+/// Shim Pack #4: full NBT model helpers, JDK collections/UUID/IO,
+/// Mojang Codec/StreamCodec/DFU, JOML math, Guava, NeoForge fluids/energy,
+/// capabilities/config, recipe builders, containers/menus, and MC client UI
+/// state. Structural standard APIs only.
+fn register_pack4_shims(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    count: &mut usize,
+) {
+    // ---- Pack #4: java/util/UUID ----
+    reg(loader, state, count, "java/util/UUID", "<init>", "(JJ)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let msb = i64_arg(args, 1)?;
+        let lsb = i64_arg(args, 2)?;
+        lock(state).uuids.insert(handle.0, (msb, lsb));
+        Ok(None)
+    });
+    reg(loader, state, count, "java/util/UUID", "randomUUID", "()Ljava/util/UUID;", |state, rt, _| {
+        let mut st = lock(state);
+        let (msb, lsb) = next_uuid_bits(&mut st);
+        Ok(Some(alloc_uuid(rt, &mut st, msb, lsb)))
+    });
+    reg(loader, state, count, "java/util/UUID", "fromString", "(Ljava/lang/String;)Ljava/util/UUID;", |state, rt, args| {
+        let text = str_arg(rt, args, 0)?;
+        let (msb, lsb) = parse_uuid_text(&text)?;
+        let mut st = lock(state);
+        Ok(Some(alloc_uuid(rt, &mut st, msb, lsb)))
+    });
+    reg(loader, state, count, "java/util/UUID", "nameUUIDFromBytes", "([B)Ljava/util/UUID;", |state, rt, args| {
+        let array = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "nameUUIDFromBytes arg not array".to_owned())?;
+        let len = array_len_of(rt, array).unwrap_or(0);
+        let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+        for index in 0..len {
+            let byte = array_elem_of(rt, array, index).and_then(|v| v.as_i32()).unwrap_or(0) as u8 as u64;
+            h1 = (h1 ^ byte).wrapping_mul(0x0000_0100_0000_01B3);
+            h2 = h2.rotate_left(13) ^ h1 ^ byte.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        let msb = ((h1 & !0xF000) | 0x3000) as i64;
+        let lsb = ((h2 & !(0xC000_0000_0000_0000_u64)) | 0x8000_0000_0000_0000_u64) as i64;
+        let mut st = lock(state);
+        Ok(Some(alloc_uuid(rt, &mut st, msb, lsb)))
+    });
+    reg(loader, state, count, "java/util/UUID", "toString", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (msb, lsb) = uuid_bits(&lock(state), handle).ok_or_else(|| "toString on non-UUID".to_owned())?;
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(uuid_to_string_text(msb, lsb)))))
+    });
+    reg(loader, state, count, "java/util/UUID", "equals", "(Ljava/lang/Object;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let other = args.get(1).copied().unwrap_or(JValue::Null);
+        let st = lock(state);
+        let equal = match (uuid_bits(&st, handle), other.as_ref().and_then(|h| uuid_bits(&st, h))) {
+            (Some(a), Some(b)) => a == b,
+            _ => other.as_ref() == Some(handle),
+        };
+        Ok(Some(JValue::I32(i32::from(equal))))
+    });
+    reg(loader, state, count, "java/util/UUID", "hashCode", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (msb, lsb) = uuid_bits(&lock(state), handle).ok_or_else(|| "hashCode on non-UUID".to_owned())?;
+        let hash = (msb ^ (msb >> 32) ^ lsb ^ (lsb >> 32)) as i32;
+        Ok(Some(JValue::I32(hash)))
+    });
+    reg(loader, state, count, "java/util/UUID", "getMostSignificantBits", "()J", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I64(uuid_bits(&lock(state), handle).map_or(0, |bits| bits.0))))
+    });
+    reg(loader, state, count, "java/util/UUID", "getLeastSignificantBits", "()J", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I64(uuid_bits(&lock(state), handle).map_or(0, |bits| bits.1))))
+    });
+
+    // ---- Pack #4: boxed numbers ----
+    reg(loader, state, count, "java/lang/Byte", "valueOf", "(B)Ljava/lang/Byte;", |state, rt, args| {
+        let mut st = lock(state);
+        Ok(Some(alloc_boxed(rt, &mut st, SHIM_CLASS_INTEGER, JValue::I32(i32_arg(args, 0)?))))
+    });
+    reg(loader, state, count, "java/lang/Byte", "byteValue", "()B", |state, rt, args| {
+        let st = lock(state);
+        let inner = boxed_inner(rt, &st, args.first().copied().unwrap_or(JValue::Null))?;
+        let value = inner.as_i32().unwrap_or(0) as i8;
+        Ok(Some(JValue::I32(i32::from(value))))
+    });
+    reg(loader, state, count, "java/lang/Double", "valueOf", "(D)Ljava/lang/Double;", |state, rt, args| {
+        let mut st = lock(state);
+        Ok(Some(alloc_boxed(rt, &mut st, SHIM_CLASS_LONG, JValue::F64(f64_arg(args, 0)?))))
+    });
+    reg(loader, state, count, "java/lang/Double", "doubleValue", "()D", |state, rt, args| {
+        let st = lock(state);
+        let inner = boxed_inner(rt, &st, args.first().copied().unwrap_or(JValue::Null))?;
+        match inner {
+            JValue::F64(v) => Ok(Some(JValue::F64(v))),
+            JValue::I32(v) => Ok(Some(JValue::F64(f64::from(v)))),
+            JValue::I64(v) => Ok(Some(JValue::F64(v as f64))),
+            other => Err(format!("doubleValue on {other:?}")),
+        }
+    });
+    reg(loader, state, count, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;", |state, rt, args| {
+        let mut st = lock(state);
+        Ok(Some(alloc_boxed(rt, &mut st, SHIM_CLASS_LONG, JValue::F64(f64::from(f32_arg(args, 0)?)))))
+    });
+    reg(loader, state, count, "java/lang/Float", "floatValue", "()F", |state, rt, args| {
+        let st = lock(state);
+        let inner = boxed_inner(rt, &st, args.first().copied().unwrap_or(JValue::Null))?;
+        match inner {
+            JValue::F64(v) => Ok(Some(JValue::F64(f64::from(v as f32)))),
+            JValue::I32(v) => Ok(Some(JValue::F64(f64::from(v as f32)))),
+            other => Err(format!("floatValue on {other:?}")),
+        }
+    });
+    reg(loader, state, count, "java/lang/Float", "intValue", "()I", |state, rt, args| {
+        let st = lock(state);
+        let inner = boxed_inner(rt, &st, args.first().copied().unwrap_or(JValue::Null))?;
+        let value = match inner {
+            JValue::F64(v) => v as i32,
+            JValue::I32(v) => v,
+            JValue::I64(v) => v as i32,
+            other => return Err(format!("float.intValue on {other:?}")),
+        };
+        Ok(Some(JValue::I32(value)))
+    });
+    reg(loader, state, count, "java/lang/Float", "parseFloat", "(Ljava/lang/String;)F", |_, rt, args| {
+        let text = str_arg(rt, args, 0)?;
+        let value = text.parse::<f32>().map_err(|_| format!("parseFloat: {text:?}"))?;
+        Ok(Some(JValue::F64(f64::from(value))))
+    });
+    reg(loader, state, count, "java/lang/Float", "floatToRawIntBits", "(F)I", |_, _, args| {
+        Ok(Some(JValue::I32(f32_arg(args, 0)?.to_bits() as i32)))
+    });
+    reg(loader, state, count, "java/lang/Float", "floatToIntBits", "(F)I", |_, _, args| {
+        let value = f32_arg(args, 0)?;
+        let bits = if value.is_nan() { 0x7FC0_0000 } else { value.to_bits() };
+        Ok(Some(JValue::I32(bits as i32)))
+    });
+    reg(loader, state, count, "java/lang/Float", "intBitsToFloat", "(I)F", |_, _, args| {
+        Ok(Some(JValue::F64(f64::from(f32::from_bits(i32_arg(args, 0)? as u32)))))
+    });
+    reg(loader, state, count, "java/lang/Integer", "sum", "(II)I", |_, _, args| {
+        Ok(Some(JValue::I32(i32_arg(args, 0)?.wrapping_add(i32_arg(args, 1)?))))
+    });
+    reg(loader, state, count, "java/lang/Integer", "floatValue", "()F", |state, rt, args| {
+        let st = lock(state);
+        let inner = boxed_inner(rt, &st, args.first().copied().unwrap_or(JValue::Null))?;
+        Ok(Some(JValue::F64(f64::from(inner.as_i32().unwrap_or(0) as f32))))
+    });
+    reg(loader, state, count, "java/lang/Number", "intValue", "()I", |state, rt, args| {
+        let st = lock(state);
+        let inner = boxed_inner(rt, &st, args.first().copied().unwrap_or(JValue::Null))?;
+        let value = match inner {
+            JValue::I32(v) => v,
+            JValue::I64(v) => v as i32,
+            JValue::F64(v) => v as i32,
+            _ => 0,
+        };
+        Ok(Some(JValue::I32(value)))
+    });
+    reg(loader, state, count, "java/lang/Number", "longValue", "()J", |state, rt, args| {
+        let st = lock(state);
+        let inner = boxed_inner(rt, &st, args.first().copied().unwrap_or(JValue::Null))?;
+        let value = match inner {
+            JValue::I64(v) => v,
+            JValue::I32(v) => i64::from(v),
+            JValue::F64(v) => v as i64,
+            _ => 0,
+        };
+        Ok(Some(JValue::I64(value)))
+    });
+    reg(loader, state, count, "java/lang/Number", "floatValue", "()F", |state, rt, args| {
+        let st = lock(state);
+        let inner = boxed_inner(rt, &st, args.first().copied().unwrap_or(JValue::Null))?;
+        let value = match inner {
+            JValue::F64(v) => v as f32,
+            JValue::I32(v) => v as f32,
+            JValue::I64(v) => v as f32,
+            _ => 0.0,
+        };
+        Ok(Some(JValue::F64(f64::from(value))))
+    });
+
+    // ---- Pack #4: java/lang/Math extras ----
+    reg(loader, state, count, "java/lang/Math", "floorMod", "(II)I", |_, _, args| {
+        let a = i32_arg(args, 0)?;
+        let b = i32_arg(args, 1)?;
+        if b == 0 {
+            return Err("ArithmeticException: / by zero".to_owned());
+        }
+        let r = a % b;
+        let out = if r != 0 && (r < 0) != (b < 0) { r + b } else { r };
+        Ok(Some(JValue::I32(out)))
+    });
+    reg(loader, state, count, "java/lang/Math", "pow", "(DD)D", |_, _, args| {
+        Ok(Some(JValue::F64(f64_arg(args, 0)?.powf(f64_arg(args, 1)?))))
+    });
+    reg(loader, state, count, "java/lang/Math", "round", "(D)J", |_, _, args| {
+        let value = f64_arg(args, 0)?;
+        Ok(Some(JValue::I64((value + 0.5).floor() as i64)))
+    });
+    reg(loader, state, count, "java/lang/Math", "round", "(F)I", |_, _, args| {
+        let value = f32_arg(args, 0)?;
+        Ok(Some(JValue::I32((value + 0.5).floor() as i32)))
+    });
+    reg(loader, state, count, "java/lang/Math", "signum", "(D)D", |_, _, args| {
+        let value = f64_arg(args, 0)?;
+        let out = if value.is_nan() { f64::NAN } else if value > 0.0 { 1.0 } else if value < 0.0 { -1.0 } else { value };
+        Ok(Some(JValue::F64(out)))
+    });
+    reg(loader, state, count, "java/lang/Math", "abs", "(F)F", |_, _, args| {
+        Ok(Some(JValue::F64(f64::from(f32_arg(args, 0)?.abs()))))
+    });
+    reg(loader, state, count, "java/lang/Math", "abs", "(D)D", |_, _, args| {
+        Ok(Some(JValue::F64(f64_arg(args, 0)?.abs())))
+    });
+    reg(loader, state, count, "java/lang/Math", "max", "(FF)F", |_, _, args| {
+        let a = f32_arg(args, 0)?;
+        let b = f32_arg(args, 1)?;
+        Ok(Some(JValue::F64(f64::from(a.max(b)))))
+    });
+    reg(loader, state, count, "java/lang/Math", "min", "(FF)F", |_, _, args| {
+        let a = f32_arg(args, 0)?;
+        let b = f32_arg(args, 1)?;
+        Ok(Some(JValue::F64(f64::from(a.min(b)))))
+    });
+    reg(loader, state, count, "java/lang/Math", "max", "(DD)D", |_, _, args| {
+        Ok(Some(JValue::F64(f64_arg(args, 0)?.max(f64_arg(args, 1)?))))
+    });
+    reg(loader, state, count, "java/lang/Math", "min", "(DD)D", |_, _, args| {
+        Ok(Some(JValue::F64(f64_arg(args, 0)?.min(f64_arg(args, 1)?))))
+    });
+    reg(loader, state, count, "java/lang/Math", "sin", "(D)D", |_, _, args| {
+        Ok(Some(JValue::F64(f64_arg(args, 0)?.sin())))
+    });
+    reg(loader, state, count, "java/lang/Math", "cos", "(D)D", |_, _, args| {
+        Ok(Some(JValue::F64(f64_arg(args, 0)?.cos())))
+    });
+
+    // ---- Pack #4: java/lang/String extras ----
+    reg(loader, state, count, "java/lang/String", "charAt", "(I)C", |_, rt, args| {
+        let text = heap_string(rt, args.first().copied().unwrap_or(JValue::Null)).ok_or_else(|| "charAt on non-string".to_owned())?;
+        let index = i32_arg(args, 1)?;
+        let chars: Vec<char> = text.chars().collect();
+        let ch = usize::try_from(index).ok().and_then(|i| chars.get(i)).copied().ok_or_else(|| format!("charAt {index} out of bounds"))?;
+        Ok(Some(JValue::I32(ch as u32 as i32)))
+    });
+    reg(loader, state, count, "java/lang/String", "trim", "()Ljava/lang/String;", |_, rt, args| {
+        let text = heap_string(rt, args.first().copied().unwrap_or(JValue::Null)).ok_or_else(|| "trim on non-string".to_owned())?;
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(text.trim().to_owned()))))
+    });
+    reg(loader, state, count, "java/lang/String", "split", "(Ljava/lang/String;)[Ljava/lang/String;", |state, rt, args| {
+        let text = heap_string(rt, args.first().copied().unwrap_or(JValue::Null)).ok_or_else(|| "split on non-string".to_owned())?;
+        let pattern = str_arg(rt, args, 1)?;
+        let parts: Vec<String> = if pattern == "\\s+" || pattern == " " {
+            text.split_whitespace().map(ToOwned::to_owned).collect()
+        } else if pattern == "\\." || pattern == "." {
+            text.split('.').map(ToOwned::to_owned).collect()
+        } else {
+            text.split(&pattern).map(ToOwned::to_owned).collect()
+        };
+        let values: Vec<JValue> = parts.into_iter().map(|part| JValue::Ref(rt.heap.alloc_string(part))).collect();
+        let _ = state;
+        Ok(Some(alloc_object_array(rt, &values)))
+    });
+    reg(loader, state, count, "java/lang/String", "matches", "(Ljava/lang/String;)Z", |_, rt, args| {
+        let text = heap_string(rt, args.first().copied().unwrap_or(JValue::Null)).ok_or_else(|| "matches on non-string".to_owned())?;
+        let pattern = str_arg(rt, args, 1)?;
+        let matches = if pattern == ".*" || pattern == ".+" {
+            true
+        } else if let Some(prefix) = pattern.strip_suffix(".*") {
+            text.starts_with(prefix)
+        } else if let Some(suffix) = pattern.strip_prefix(".*") {
+            text.ends_with(suffix)
+        } else {
+            text == pattern
+        };
+        Ok(Some(JValue::I32(i32::from(matches))))
+    });
+    reg(loader, state, count, "java/lang/String", "replace", "(CC)Ljava/lang/String;", |_, rt, args| {
+        let text = heap_string(rt, args.first().copied().unwrap_or(JValue::Null)).ok_or_else(|| "replace on non-string".to_owned())?;
+        let from = char::from_u32(i32_arg(args, 1)? as u32).unwrap_or('\0');
+        let to = char::from_u32(i32_arg(args, 2)? as u32).unwrap_or('\0');
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(text.replace(from, &to.to_string())))))
+    });
+    reg(loader, state, count, "java/lang/String", "replace", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/lang/String;", |state, rt, args| {
+        let text = heap_string(rt, args.first().copied().unwrap_or(JValue::Null)).ok_or_else(|| "replace on non-string".to_owned())?;
+        let read_seq = |value: JValue| -> String {
+            if let Some(text) = heap_string(rt, value) {
+                return text;
+            }
+            let st = lock(state);
+            if let Some(handle) = value.as_ref()
+                && let Some(text) = st.builders.get(&handle.0)
+            {
+                return text.clone();
+            }
+            String::new()
+        };
+        let from = read_seq(args.get(1).copied().unwrap_or(JValue::Null));
+        let to = read_seq(args.get(2).copied().unwrap_or(JValue::Null));
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(text.replace(&from, &to)))))
+    });
+    reg(loader, state, count, "java/lang/String", "formatted", "([Ljava/lang/Object;)Ljava/lang/String;", |_, rt, args| {
+        let template = heap_string(rt, args.first().copied().unwrap_or(JValue::Null)).ok_or_else(|| "formatted on non-string".to_owned())?;
+        let mut values: Vec<String> = Vec::new();
+        if let Some(array) = args.get(1).and_then(|v| v.as_ref()) {
+            let len = array_len_of(rt, array).unwrap_or(0);
+            for index in 0..len {
+                let value = array_elem_of(rt, array, index).unwrap_or(JValue::Null);
+                let text = heap_string(rt, value).unwrap_or_else(|| match value {
+                    JValue::I32(v) => v.to_string(),
+                    JValue::I64(v) => v.to_string(),
+                    JValue::F64(v) => format_f64(v),
+                    JValue::Ref(handle) => format!("object#{}", handle.0),
+                    JValue::Null => "null".to_owned(),
+                });
+                values.push(text);
+            }
+        }
+        let mut out = String::new();
+        let mut arg_index = 0_usize;
+        let mut chars = template.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '%' && chars.peek().is_some() {
+                let spec = chars.next().unwrap_or('%');
+                let replacement = values.get(arg_index).cloned().unwrap_or_else(|| "%".to_owned());
+                arg_index += 1;
+                match spec {
+                    '%' => out.push('%'),
+                    's' => out.push_str(&replacement),
+                    'd' => out.push_str(&replacement),
+                    'f' => out.push_str(&replacement),
+                    _ => out.push_str(&replacement),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(out))))
+    });
+    reg(loader, state, count, "java/lang/String", "chars", "()Ljava/util/stream/IntStream;", |state, rt, args| {
+        let text = heap_string(rt, args.first().copied().unwrap_or(JValue::Null)).ok_or_else(|| "chars on non-string".to_owned())?;
+        let codes: Vec<i32> = text.chars().map(|ch| ch as u32 as i32).collect();
+        let handle = rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_INT_STREAM, 0);
+        lock(state).int_streams.insert(handle.0, codes);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "java/lang/String", "getBytes", "(Ljava/nio/charset/Charset;)[B", |_, rt, args| {
+        let text = heap_string(rt, args.first().copied().unwrap_or(JValue::Null)).ok_or_else(|| "getBytes on non-string".to_owned())?;
+        let bytes: Vec<u8> = text.as_bytes().to_vec();
+        let array = rt.heap.alloc_int_array(bytes.len());
+        for (index, byte) in bytes.iter().enumerate() {
+            let _ = rt.heap.int_array_set(array, index, i32::from(*byte));
+        }
+        Ok(Some(JValue::Ref(array)))
+    });
+    reg(loader, state, count, "java/lang/String", "getBytes", "()[B", |_, rt, args| {
+        let text = heap_string(rt, args.first().copied().unwrap_or(JValue::Null)).ok_or_else(|| "getBytes on non-string".to_owned())?;
+        let bytes = text.as_bytes().to_vec();
+        let array = rt.heap.alloc_int_array(bytes.len());
+        for (index, byte) in bytes.iter().enumerate() {
+            let _ = rt.heap.int_array_set(array, index, i32::from(*byte));
+        }
+        Ok(Some(JValue::Ref(array)))
+    });
+
+    // ---- Pack #4: java/util/Arrays extras ----
+    reg(loader, state, count, "java/util/Arrays", "fill", "([II)V", |_, rt, args| {
+        let array = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Arrays.fill array missing".to_owned())?;
+        let value = i32_arg(args, 1)?;
+        let len = array_len_of(rt, array).unwrap_or(0);
+        for index in 0..len {
+            set_array_elem(rt, array, index, JValue::I32(value));
+        }
+        Ok(None)
+    });
+    reg(loader, state, count, "java/util/Arrays", "fill", "([Ljava/lang/Object;Ljava/lang/Object;)V", |_, rt, args| {
+        let array = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Arrays.fill array missing".to_owned())?;
+        let value = args.get(1).copied().unwrap_or(JValue::Null);
+        let len = array_len_of(rt, array).unwrap_or(0);
+        for index in 0..len {
+            set_array_elem(rt, array, index, value);
+        }
+        Ok(None)
+    });
+    reg(loader, state, count, "java/util/Arrays", "sort", "([I)V", |_, rt, args| {
+        let array = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Arrays.sort array missing".to_owned())?;
+        let len = array_len_of(rt, array).unwrap_or(0);
+        let mut values: Vec<i32> = (0..len).map(|i| array_elem_of(rt, array, i).and_then(|v| v.as_i32()).unwrap_or(0)).collect();
+        values.sort_unstable();
+        for (index, value) in values.into_iter().enumerate() {
+            set_array_elem(rt, array, index, JValue::I32(value));
+        }
+        Ok(None)
+    });
+    reg(loader, state, count, "java/util/Arrays", "sort", "([Ljava/lang/Object;)V", |state, rt, args| {
+        let array = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Arrays.sort array missing".to_owned())?;
+        let len = array_len_of(rt, array).unwrap_or(0);
+        let st = lock(state);
+        let mut values: Vec<JValue> = (0..len).map(|i| array_elem_of(rt, array, i).unwrap_or(JValue::Null)).collect();
+        values.sort_by(|a, b| default_value_cmp(rt, &st, *a, *b));
+        drop(st);
+        for (index, value) in values.into_iter().enumerate() {
+            set_array_elem(rt, array, index, value);
+        }
+        Ok(None)
+    });
+    reg_ctx(loader, state, count, "java/util/Arrays", "sort", "([Ljava/lang/Object;Ljava/util/Comparator;)V", |loader, state, rt, args| {
+        let array = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Arrays.sort array missing".to_owned())?;
+        let comparator = args.get(1).copied().unwrap_or(JValue::Null);
+        let len = array_len_of(rt, array).unwrap_or(0);
+        let mut values: Vec<JValue> = (0..len).map(|i| array_elem_of(rt, array, i).unwrap_or(JValue::Null)).collect();
+        sort_values_by_comparator(loader, state, rt, &mut values, comparator)?;
+        for (index, value) in values.into_iter().enumerate() {
+            set_array_elem(rt, array, index, value);
+        }
+        Ok(None)
+    });
+    reg(loader, state, count, "java/util/Arrays", "toString", "([I)Ljava/lang/String;", |_, rt, args| {
+        let array = args.first().and_then(|v| v.as_ref());
+        let len = array.and_then(|a| array_len_of(rt, a)).unwrap_or(0);
+        let parts: Vec<String> = (0..len).map(|i| array_elem_of(rt, array.unwrap(), i).and_then(|v| v.as_i32()).unwrap_or(0).to_string()).collect();
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(format!("[{}]", parts.join(", "))))))
+    });
+    reg(loader, state, count, "java/util/Arrays", "toString", "([Ljava/lang/Object;)Ljava/lang/String;", |state, rt, args| {
+        let array = args.first().and_then(|v| v.as_ref());
+        let len = array.and_then(|a| array_len_of(rt, a)).unwrap_or(0);
+        let st = lock(state);
+        let parts: Vec<String> = (0..len).map(|i| stringify(rt, &st, array.and_then(|a| array_elem_of(rt, a, i)).unwrap_or(JValue::Null))).collect();
+        drop(st);
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(format!("[{}]", parts.join(", "))))))
+    });
+    reg(loader, state, count, "java/util/Arrays", "equals", "([I[I)Z", |_, rt, args| {
+        let a = args.first().and_then(|v| v.as_ref());
+        let b = args.get(1).and_then(|v| v.as_ref());
+        let same = match (a, b) {
+            (Some(a), Some(b)) => {
+                let len = array_len_of(rt, a).unwrap_or(0);
+                len == array_len_of(rt, b).unwrap_or(usize::MAX)
+                    && (0..len).all(|i| {
+                        array_elem_of(rt, a, i).and_then(|v| v.as_i32())
+                            == array_elem_of(rt, b, i).and_then(|v| v.as_i32())
+                    })
+            }
+            _ => false,
+        };
+        Ok(Some(JValue::I32(i32::from(same))))
+    });
+    reg(loader, state, count, "java/util/Arrays", "stream", "([I)Ljava/util/stream/IntStream;", |state, rt, args| {
+        let array = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Arrays.stream array missing".to_owned())?;
+        let len = array_len_of(rt, array).unwrap_or(0);
+        let values: Vec<i32> = (0..len).map(|i| array_elem_of(rt, array, i).and_then(|v| v.as_i32()).unwrap_or(0)).collect();
+        let handle = rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_INT_STREAM, 0);
+        lock(state).int_streams.insert(handle.0, values);
+        Ok(Some(JValue::Ref(handle)))
+    });
+
+    // ---- Pack #4: java/util/Collections extras ----
+    reg(loader, state, count, "java/util/Collections", "shuffle", "(Ljava/util/List;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        st.uuid_counter = st.uuid_counter.wrapping_add(0x9E37_79B9);
+        let seed = st.uuid_counter;
+        let mut rng = seed | 1;
+        if let Some(list) = st.lists.get_mut(&handle.0) {
+            for i in (1..list.len()).rev() {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let j = (rng % (i as u64 + 1)) as usize;
+                list.swap(i, j);
+            }
+        }
+        Ok(None)
+    });
+    reg(loader, state, count, "java/util/Collections", "unmodifiableSet", "(Ljava/util/Set;)Ljava/util/Set;", |state, rt, args| {
+        let src = args.first().and_then(|v| v.as_ref()).map(|h| set_values(&lock(state), h)).unwrap_or_default();
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_set(rt, &mut st, src)))
+    });
+    reg(loader, state, count, "java/util/Collections", "unmodifiableMap", "(Ljava/util/Map;)Ljava/util/Map;", |state, rt, args| {
+        let src = args.first().and_then(|v| v.as_ref()).map(|h| map_string_values(&lock(state), h)).unwrap_or_default();
+        let mut st = lock(state);
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_MAP, 0);
+        st.maps.insert(handle.0, src);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "java/util/Collections", "max", "(Ljava/util/Collection;)Ljava/lang/Object;", |state, rt, args| {
+        let handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Collections.max collection missing".to_owned())?;
+        let items = list_values(&lock(state), handle);
+        let st = lock(state);
+        let max = items.into_iter().max_by(|a, b| default_value_cmp(rt, &st, *a, *b));
+        match max {
+            Some(value) => Ok(Some(value)),
+            None => Err("NoSuchElementException".to_owned()),
+        }
+    });
+    reg(loader, state, count, "java/util/Collections", "min", "(Ljava/util/Collection;)Ljava/lang/Object;", |state, rt, args| {
+        let handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Collections.min collection missing".to_owned())?;
+        let items = list_values(&lock(state), handle);
+        let st = lock(state);
+        let min = items.into_iter().min_by(|a, b| default_value_cmp(rt, &st, *a, *b));
+        match min {
+            Some(value) => Ok(Some(value)),
+            None => Err("NoSuchElementException".to_owned()),
+        }
+    });
+    reg_ctx(loader, state, count, "java/util/Collections", "sort", "(Ljava/util/List;)V", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut values = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        sort_values_by_comparator(loader, state, rt, &mut values, JValue::Null)?;
+        lock(state).lists.insert(handle.0, values);
+        Ok(None)
+    });
+    reg_ctx(loader, state, count, "java/util/Collections", "sort", "(Ljava/util/List;Ljava/util/Comparator;)V", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let comparator = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut values = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        sort_values_by_comparator(loader, state, rt, &mut values, comparator)?;
+        lock(state).lists.insert(handle.0, values);
+        Ok(None)
+    });
+    reg(loader, state, count, "java/util/Collections", "reverse", "(Ljava/util/List;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        if let Some(list) = lock(state).lists.get_mut(&handle.0) {
+            list.reverse();
+        }
+        Ok(None)
+    });
+    reg(loader, state, count, "java/util/Collections", "swap", "(Ljava/util/List;II)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let i = i32_arg(args, 1)?;
+        let j = i32_arg(args, 2)?;
+        if let Some(list) = lock(state).lists.get_mut(&handle.0) {
+            let (Ok(i), Ok(j)) = (usize::try_from(i), usize::try_from(j)) else { return Err("swap index out of bounds".to_owned()); };
+            if i >= list.len() || j >= list.len() {
+                return Err("swap index out of bounds".to_owned());
+            }
+            list.swap(i, j);
+        }
+        Ok(None)
+    });
+    reg(loader, state, count, "java/util/Collections", "addAll", "(Ljava/util/Collection;[Ljava/lang/Object;)Z", |state, rt, args| {
+        let handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Collections.addAll target missing".to_owned())?;
+        let mut additions = Vec::new();
+        if let Some(array) = args.get(1).and_then(|v| v.as_ref()) {
+            let len = array_len_of(rt, array).unwrap_or(0);
+            for index in 0..len {
+                additions.push(array_elem_of(rt, array, index).unwrap_or(JValue::Null));
+            }
+        }
+        let changed = !additions.is_empty();
+        lock(state).lists.entry(handle.0).or_default().extend(additions);
+        Ok(Some(JValue::I32(i32::from(changed))))
+    });
+
+    // ---- Pack #4: java/util/Objects extras ----
+    reg(loader, state, count, "java/util/Objects", "requireNonNullElse", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", |_, _, args| {
+        let first = args.first().copied().unwrap_or(JValue::Null);
+        let second = args.get(1).copied().unwrap_or(JValue::Null);
+        if is_null_value(first) {
+            if is_null_value(second) {
+                Err("NullPointerException".to_owned())
+            } else {
+                Ok(Some(second))
+            }
+        } else {
+            Ok(Some(first))
+        }
+    });
+    reg_ctx(loader, state, count, "java/util/Objects", "requireNonNullElseGet", "(Ljava/lang/Object;Ljava/util/function/Supplier;)Ljava/lang/Object;", |loader, state, rt, args| {
+        let first = args.first().copied().unwrap_or(JValue::Null);
+        let _ = state;
+        if !is_null_value(first) {
+            return Ok(Some(first));
+        }
+        let value = invoke_supplier(loader, rt, args.get(1).copied().unwrap_or(JValue::Null))?;
+        if is_null_value(value) {
+            return Err("NullPointerException".to_owned());
+        }
+        Ok(Some(value))
+    });
+
+    // ---- Pack #4: java/util/Comparator ----
+    reg(loader, state, count, "java/util/Comparator", "comparingInt", "(Ljava/util/function/ToIntFunction;)Ljava/util/Comparator;", |state, rt, args| {
+        let f = args.first().copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("kind".to_owned(), JValue::Ref(rt.heap.alloc_string("comparingInt".to_owned())));
+        props.insert("fn".to_owned(), f);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "java/util/Comparator", "comparingLong", "(Ljava/util/function/ToLongFunction;)Ljava/util/Comparator;", |state, rt, args| {
+        let f = args.first().copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("kind".to_owned(), JValue::Ref(rt.heap.alloc_string("comparingLong".to_owned())));
+        props.insert("fn".to_owned(), f);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "java/util/Comparator", "comparingDouble", "(Ljava/util/function/ToDoubleFunction;)Ljava/util/Comparator;", |state, rt, args| {
+        let f = args.first().copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("kind".to_owned(), JValue::Ref(rt.heap.alloc_string("comparingDouble".to_owned())));
+        props.insert("fn".to_owned(), f);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "java/util/Comparator", "naturalOrder", "()Ljava/util/Comparator;", |state, rt, _| {
+        let mut st = lock(state);
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        st.object_props.entry(handle.0).or_default().insert("kind".to_owned(), JValue::Ref(rt.heap.alloc_string("natural".to_owned())));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "java/util/Comparator", "reverseOrder", "()Ljava/util/Comparator;", |state, rt, _| {
+        let mut st = lock(state);
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        st.object_props.entry(handle.0).or_default().insert("kind".to_owned(), JValue::Ref(rt.heap.alloc_string("reverse".to_owned())));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "java/util/Comparator", "reversed", "()Ljava/util/Comparator;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let existing = st.object_props.get(&handle.0).cloned().unwrap_or_default();
+        let new_handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let new_props = st.object_props.entry(new_handle.0).or_default();
+        for (key, value) in existing {
+            new_props.insert(key, value);
+        }
+        let reversed = new_props.get("reversed").and_then(|v| v.as_i32()).unwrap_or(0) == 0;
+        new_props.insert("reversed".to_owned(), JValue::I32(i32::from(reversed)));
+        Ok(Some(JValue::Ref(new_handle)))
+    });
+    reg_ctx(loader, state, count, "java/util/Comparator", "thenComparingDouble", "(Ljava/util/function/ToDoubleFunction;)Ljava/util/Comparator;", |_, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let f = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let existing = st.object_props.get(&handle.0).cloned().unwrap_or_default();
+        let new_handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let new_props = st.object_props.entry(new_handle.0).or_default();
+        for (key, value) in existing {
+            new_props.insert(key, value);
+        }
+        new_props.insert("then_double".to_owned(), f);
+        Ok(Some(JValue::Ref(new_handle)))
+    });
+    reg_ctx(loader, state, count, "java/util/Comparator", "compare", "(Ljava/lang/Object;Ljava/lang/Object;)I", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let lhs = args.get(1).copied().unwrap_or(JValue::Null);
+        let rhs = args.get(2).copied().unwrap_or(JValue::Null);
+        let props = lock(state).object_props.get(&handle.0).cloned().unwrap_or_default();
+        let kind = props.get("kind").copied().map(|value| {
+            heap_string(rt, value).unwrap_or_else(|| "natural".to_owned())
+        }).unwrap_or_else(|| "natural".to_owned());
+        let fn_value = props.get("fn").copied().unwrap_or(JValue::Null);
+        let mut ordering = match kind.as_str() {
+            "comparingInt" => {
+                let a = invoke_object_method(loader, rt, fn_value, "applyAsInt", "(Ljava/lang/Object;)I", &[lhs])?.unwrap_or(JValue::I32(0));
+                let b = invoke_object_method(loader, rt, fn_value, "applyAsInt", "(Ljava/lang/Object;)I", &[rhs])?.unwrap_or(JValue::I32(0));
+                a.as_i32().unwrap_or(0).cmp(&b.as_i32().unwrap_or(0))
+            }
+            "comparingLong" => {
+                let a = invoke_object_method(loader, rt, fn_value, "applyAsLong", "(Ljava/lang/Object;)J", &[lhs])?.unwrap_or(JValue::I64(0));
+                let b = invoke_object_method(loader, rt, fn_value, "applyAsLong", "(Ljava/lang/Object;)J", &[rhs])?.unwrap_or(JValue::I64(0));
+                a.as_i64().unwrap_or(0).cmp(&b.as_i64().unwrap_or(0))
+            }
+            "comparingDouble" => {
+                let a = invoke_object_method(loader, rt, fn_value, "applyAsDouble", "(Ljava/lang/Object;)D", &[lhs])?.unwrap_or(JValue::F64(0.0));
+                let b = invoke_object_method(loader, rt, fn_value, "applyAsDouble", "(Ljava/lang/Object;)D", &[rhs])?.unwrap_or(JValue::F64(0.0));
+                match (a, b) {
+                    (JValue::F64(a), JValue::F64(b)) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
+                    _ => std::cmp::Ordering::Equal,
+                }
+            }
+            "reverse" => std::cmp::Ordering::Equal,
+            _ => {
+                let st = lock(state);
+                let a = stringify(rt, &st, lhs);
+                let b = stringify(rt, &st, rhs);
+                if kind == "reverse" { b.cmp(&a) } else { a.cmp(&b) }
+            }
+        };
+        if let Some(then_fn) = props.get("then_double").copied()
+            && ordering == std::cmp::Ordering::Equal
+        {
+            let a = invoke_object_method(loader, rt, then_fn, "applyAsDouble", "(Ljava/lang/Object;)D", &[lhs])?.unwrap_or(JValue::F64(0.0));
+            let b = invoke_object_method(loader, rt, then_fn, "applyAsDouble", "(Ljava/lang/Object;)D", &[rhs])?.unwrap_or(JValue::F64(0.0));
+            if let (JValue::F64(a), JValue::F64(b)) = (a, b) {
+                ordering = a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal);
+            }
+        }
+        if props.get("reversed").and_then(|v| v.as_i32()).unwrap_or(0) != 0 {
+            ordering = ordering.reverse();
+        }
+        let result = match ordering {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        };
+        Ok(Some(JValue::I32(result)))
+    });
+
+    // ---- Pack #4: java/util/List / Collection / Iterable extras ----
+    for owner in ["java/util/List", "java/util/ArrayList", "java/util/Collection", "java/util/AbstractList"] {
+        reg(loader, state, count, owner, "addAll", "(Ljava/util/Collection;)Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let source = args.get(1).and_then(|v| v.as_ref());
+            let additions = source.map(|h| {
+                let st = lock(state);
+                let mut items = st.lists.get(&h.0).cloned().unwrap_or_default();
+                if items.is_empty() {
+                    items = st.sets.get(&h.0).cloned().unwrap_or_default();
+                }
+                items
+            }).unwrap_or_default();
+            let changed = !additions.is_empty();
+            lock(state).lists.entry(handle.0).or_default().extend(additions);
+            Ok(Some(JValue::I32(i32::from(changed))))
+        });
+        reg(loader, state, count, owner, "indexOf", "(Ljava/lang/Object;)I", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let needle = args.get(1).copied().unwrap_or(JValue::Null);
+            let st = lock(state);
+            let items = st.lists.get(&handle.0).cloned().unwrap_or_default();
+            let index = items
+                .iter()
+                .position(|item| values_equal(rt, &st, *item, needle))
+                .map_or(-1, |idx| idx as i32);
+            Ok(Some(JValue::I32(index)))
+        });
+        reg(loader, state, count, owner, "toArray", "([Ljava/lang/Object;)[Ljava/lang/Object;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let items = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+            if let Some(array) = args.get(1).and_then(|v| v.as_ref()) {
+                let len = array_len_of(rt, array).unwrap_or(0);
+                if len >= items.len() {
+                    for (index, value) in items.iter().enumerate() {
+                        set_array_elem(rt, array, index, *value);
+                    }
+                    if len > items.len() {
+                        set_array_elem(rt, array, items.len(), JValue::Null);
+                    }
+                    return Ok(Some(JValue::Ref(array)));
+                }
+            }
+            Ok(Some(alloc_object_array(rt, &items)))
+        });
+        reg(loader, state, count, owner, "toArray", "()[Ljava/lang/Object;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let items = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+            Ok(Some(alloc_object_array(rt, &items)))
+        });
+        reg(loader, state, count, owner, "addFirst", "(Ljava/lang/Object;)V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(1).copied().unwrap_or(JValue::Null);
+            lock(state).lists.entry(handle.0).or_default().insert(0, value);
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "addLast", "(Ljava/lang/Object;)V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(1).copied().unwrap_or(JValue::Null);
+            lock(state).lists.entry(handle.0).or_default().push(value);
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "getFirst", "()Ljava/lang/Object;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = lock(state).lists.get(&handle.0).and_then(|list| list.first().copied()).ok_or_else(|| "list is empty".to_owned())?;
+            Ok(Some(value))
+        });
+        reg(loader, state, count, owner, "getLast", "()Ljava/lang/Object;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = lock(state).lists.get(&handle.0).and_then(|list| list.last().copied()).ok_or_else(|| "list is empty".to_owned())?;
+            Ok(Some(value))
+        });
+        reg(loader, state, count, owner, "removeFirst", "()Ljava/lang/Object;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            let list = st.lists.get_mut(&handle.0).ok_or_else(|| "list is empty".to_owned())?;
+            if list.is_empty() {
+                return Err("NoSuchElementException".to_owned());
+            }
+            Ok(Some(list.remove(0)))
+        });
+        reg(loader, state, count, owner, "removeLast", "()Ljava/lang/Object;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            let list = st.lists.get_mut(&handle.0).ok_or_else(|| "list is empty".to_owned())?;
+            list.pop().ok_or_else(|| "NoSuchElementException: list is empty".to_owned()).map(Some)
+        });
+        reg(loader, state, count, owner, "equals", "(Ljava/lang/Object;)Z", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let other = args.get(1).copied().unwrap_or(JValue::Null);
+            let st = lock(state);
+            let lhs = st.lists.get(&handle.0).cloned().unwrap_or_default();
+            let rhs = other.as_ref().and_then(|h| st.lists.get(&h.0).cloned()).unwrap_or_default();
+            let equal = lhs.len() == rhs.len()
+                && lhs.iter().zip(rhs.iter()).all(|(a, b)| values_equal(rt, &st, *a, *b));
+            Ok(Some(JValue::I32(i32::from(equal))))
+        });
+        reg(loader, state, count, owner, "hashCode", "()I", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let st = lock(state);
+            let items = st.lists.get(&handle.0).cloned().unwrap_or_default();
+            let mut hash = 1_i32;
+            for item in items {
+                hash = hash.wrapping_mul(31).wrapping_add(hash_of(rt, &st, item));
+            }
+            Ok(Some(JValue::I32(hash)))
+        });
+        reg(loader, state, count, owner, "toString", "()Ljava/lang/String;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let st = lock(state);
+            let items = st.lists.get(&handle.0).cloned().unwrap_or_default();
+            let parts: Vec<String> = items.iter().map(|item| stringify(rt, &st, *item)).collect();
+            drop(st);
+            Ok(Some(JValue::Ref(rt.heap.alloc_string(format!("[{}]", parts.join(", "))))))
+        });
+    }
+    for owner in ["java/util/List", "java/util/ArrayList", "java/util/Collection", "java/lang/Iterable"] {
+        reg_ctx(loader, state, count, owner, "forEach", "(Ljava/util/function/Consumer;)V", |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let consumer = args.get(1).copied().unwrap_or(JValue::Null);
+            let items = {
+                let st = lock(state);
+                let mut items = st.lists.get(&handle.0).cloned().unwrap_or_default();
+                if items.is_empty() {
+                    items = st.sets.get(&handle.0).cloned().unwrap_or_default();
+                }
+                items
+            };
+            for item in items {
+                invoke_consumer(loader, rt, consumer, item)?;
+            }
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "iterator", "()Ljava/util/Iterator;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let items = {
+                let st = lock(state);
+                let mut items = st.lists.get(&handle.0).cloned().unwrap_or_default();
+                if items.is_empty() {
+                    items = st.sets.get(&handle.0).cloned().unwrap_or_default();
+                }
+                items
+            };
+            let iter_handle = rt.heap.alloc_instance(SHIM_CLASS_ITERATOR, 0);
+            lock(state).iterators.insert(iter_handle.0, (items, 0));
+            Ok(Some(JValue::Ref(iter_handle)))
+        });
+    }
+    reg_ctx(loader, state, count, "java/util/List", "removeIf", "(Ljava/util/function/Predicate;)Z", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let predicate = args.get(1).copied().unwrap_or(JValue::Null);
+        let items = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        let mut kept = Vec::with_capacity(items.len());
+        let mut removed = false;
+        for item in items {
+            if invoke_predicate(loader, rt, predicate, item)? {
+                removed = true;
+            } else {
+                kept.push(item);
+            }
+        }
+        lock(state).lists.insert(handle.0, kept);
+        Ok(Some(JValue::I32(i32::from(removed))))
+    });
+    reg_ctx(loader, state, count, "java/util/List", "toArray", "(Ljava/util/function/IntFunction;)[Ljava/lang/Object;", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let generator = args.get(1).copied().unwrap_or(JValue::Null);
+        let items = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        if let Ok(result) = invoke_int_function(loader, rt, generator, items.len() as i32)
+            && let Some(array_handle) = result.as_ref()
+        {
+            for (index, value) in items.iter().enumerate() {
+                set_array_elem(rt, array_handle, index, *value);
+            }
+            return Ok(Some(result));
+        }
+        Ok(Some(alloc_object_array(rt, &items)))
+    });
+    // List.sort with comparator access through a context shim.
+    reg_ctx(loader, state, count, "java/util/List", "sort", "(Ljava/util/Comparator;)V", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let comparator = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut values = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        sort_values_by_comparator(loader, state, rt, &mut values, comparator)?;
+        lock(state).lists.insert(handle.0, values);
+        Ok(None)
+    });
+    {
+        let owner = "java/util/ArrayList";
+        reg_ctx(loader, state, count, owner, "sort", "(Ljava/util/Comparator;)V", |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let comparator = args.get(1).copied().unwrap_or(JValue::Null);
+            let mut values = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+            sort_values_by_comparator(loader, state, rt, &mut values, comparator)?;
+            lock(state).lists.insert(handle.0, values);
+            Ok(None)
+        });
+    }
+    reg(loader, state, count, "java/util/List", "reversed", "()Ljava/util/List;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut items = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        items.reverse();
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_list(rt, &mut st, items)))
+    });
+    reg(loader, state, count, "java/util/List", "subList", "(II)Ljava/util/List;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let from = i32_arg(args, 1)?;
+        let to = i32_arg(args, 2)?;
+        let items = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        let slice = usize::try_from(from).ok().zip(usize::try_from(to).ok())
+            .and_then(|(from, to)| items.get(from..to).map(|slice| slice.to_vec()))
+            .ok_or_else(|| format!("subList [{from}, {to}) out of bounds"))?;
+        let mut st = lock(state);
+        let out_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        st.lists.insert(out_handle.0, slice);
+        Ok(Some(JValue::Ref(out_handle)))
+    });
+    reg(loader, state, count, "java/util/List", "of", "()Ljava/util/List;", |state, rt, _| {
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_list(rt, &mut st, Vec::new())))
+    });
+    reg(loader, state, count, "java/util/List", "of", "(Ljava/lang/Object;)Ljava/util/List;", |state, rt, args| {
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_list(rt, &mut st, vec![args.first().copied().unwrap_or(JValue::Null)])))
+    });
+    reg(loader, state, count, "java/util/List", "of", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List;", |state, rt, args| {
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_list(rt, &mut st, vec![args.first().copied().unwrap_or(JValue::Null), args.get(1).copied().unwrap_or(JValue::Null)])))
+    });
+    reg(loader, state, count, "java/util/List", "of", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/List;", |state, rt, args| {
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_list(rt, &mut st, vec![args.first().copied().unwrap_or(JValue::Null), args.get(1).copied().unwrap_or(JValue::Null), args.get(2).copied().unwrap_or(JValue::Null)])))
+    });
+    reg(loader, state, count, "java/util/List", "of", "([Ljava/lang/Object;)Ljava/util/List;", |state, rt, args| {
+        let mut items = Vec::new();
+        if let Some(array) = args.first().and_then(|v| v.as_ref()) {
+            let len = array_len_of(rt, array).unwrap_or(0);
+            for index in 0..len {
+                items.push(array_elem_of(rt, array, index).unwrap_or(JValue::Null));
+            }
+        }
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_list(rt, &mut st, items)))
+    });
+    reg(loader, state, count, "java/util/List", "copyOf", "(Ljava/util/Collection;)Ljava/util/List;", |state, rt, args| {
+        let handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "List.copyOf arg missing".to_owned())?;
+        let items = list_values(&lock(state), handle);
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_list(rt, &mut st, items)))
+    });
+    reg(loader, state, count, "java/util/AbstractList", "add", "(Ljava/lang/Object;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = args.get(1).copied().unwrap_or(JValue::Null);
+        lock(state).lists.entry(handle.0).or_default().push(value);
+        Ok(Some(JValue::I32(1)))
+    });
+    reg(loader, state, count, "java/util/Collection", "clear", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        if let Some(list) = st.lists.get_mut(&handle.0) {
+            list.clear();
+        }
+        if let Some(set) = st.sets.get_mut(&handle.0) {
+            set.clear();
+        }
+        Ok(None)
+    });
+
+    // ---- Pack #4: java/util/Set extras ----
+    for owner in ["java/util/Set", "java/util/HashSet"] {
+        reg(loader, state, count, owner, "addAll", "(Ljava/util/Collection;)Z", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let additions = args.get(1).and_then(|v| v.as_ref()).map(|h| {
+                let st = lock(state);
+                let mut items = st.lists.get(&h.0).cloned().unwrap_or_default();
+                if items.is_empty() {
+                    items = st.sets.get(&h.0).cloned().unwrap_or_default();
+                }
+                items
+            }).unwrap_or_default();
+            let mut st = lock(state);
+            let mut changed = false;
+            for item in additions {
+                let exists = st.sets.get(&handle.0).is_some_and(|set| set.iter().any(|v| values_equal(rt, &st, *v, item)));
+                if !exists {
+                    st.sets.entry(handle.0).or_default().push(item);
+                    changed = true;
+                }
+            }
+            Ok(Some(JValue::I32(i32::from(changed))))
+        });
+        reg(loader, state, count, owner, "removeAll", "(Ljava/util/Collection;)Z", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let removals = args.get(1).and_then(|v| v.as_ref()).map(|h| {
+                let st = lock(state);
+                let mut items = st.lists.get(&h.0).cloned().unwrap_or_default();
+                if items.is_empty() {
+                    items = st.sets.get(&h.0).cloned().unwrap_or_default();
+                }
+                items
+            }).unwrap_or_default();
+            let mut st = lock(state);
+            let before_set = st.sets.get(&handle.0).cloned().unwrap_or_default();
+            let before = before_set.len();
+            let kept: Vec<JValue> = before_set
+                .into_iter()
+                .filter(|item| !removals.iter().any(|r| values_equal(rt, &st, *item, *r)))
+                .collect();
+            let changed = kept.len() != before;
+            st.sets.insert(handle.0, kept);
+            Ok(Some(JValue::I32(i32::from(changed))))
+        });
+        reg_ctx(loader, state, count, owner, "forEach", "(Ljava/util/function/Consumer;)V", |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let consumer = args.get(1).copied().unwrap_or(JValue::Null);
+            let items = set_values(&lock(state), handle);
+            for item in items {
+                invoke_consumer(loader, rt, consumer, item)?;
+            }
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "toArray", "()[Ljava/lang/Object;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let items = set_values(&lock(state), handle);
+            Ok(Some(alloc_object_array(rt, &items)))
+        });
+        reg(loader, state, count, owner, "containsAll", "(Ljava/util/Collection;)Z", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let other = args.get(1).and_then(|v| v.as_ref());
+            let st = lock(state);
+            let set = st.sets.get(&handle.0).cloned().unwrap_or_default();
+            let needle = other.map(|h| {
+                let mut items = st.lists.get(&h.0).cloned().unwrap_or_default();
+                if items.is_empty() {
+                    items = st.sets.get(&h.0).cloned().unwrap_or_default();
+                }
+                items
+            }).unwrap_or_default();
+            let all = needle.iter().all(|item| set.iter().any(|v| values_equal(rt, &st, *v, *item)));
+            Ok(Some(JValue::I32(i32::from(all))))
+        });
+    }
+
+    // ---- Pack #4: java/util/Map / HashMap / LinkedHashMap / EnumMap / TreeMap / IdentityHashMap / ConcurrentHashMap ----
+    let map_owners = [
+        "java/util/Map",
+        "java/util/HashMap",
+        "java/util/LinkedHashMap",
+        "java/util/EnumMap",
+        "java/util/TreeMap",
+        "java/util/IdentityHashMap",
+        "java/util/concurrent/ConcurrentHashMap",
+    ];
+    for owner in map_owners {
+        reg(loader, state, count, owner, "<init>", "()V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            lock(state).maps.insert(handle.0, HashMap::new());
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "<init>", "(I)V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            lock(state).maps.insert(handle.0, HashMap::new());
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "<init>", "(Ljava/util/Comparator;)V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            st.maps.insert(handle.0, HashMap::new());
+            if let Some(cmp) = args.get(1).copied() {
+                st.object_props.entry(handle.0).or_default().insert("comparator".to_owned(), cmp);
+            }
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "put", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(2).copied().unwrap_or(JValue::Null);
+            let mut st = lock(state);
+            let key = key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null));
+            let old = st.maps.entry(handle.0).or_default().insert(key, value);
+            Ok(Some(old.unwrap_or(JValue::Null)))
+        });
+        reg(loader, state, count, owner, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let st = lock(state);
+            let key = key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null));
+            let found = st.maps.get(&handle.0).and_then(|map| map.get(&key)).copied();
+            Ok(Some(found.unwrap_or(JValue::Null)))
+        });
+        reg(loader, state, count, owner, "getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let fallback = args.get(2).copied().unwrap_or(JValue::Null);
+            let st = lock(state);
+            let key = key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null));
+            let found = st.maps.get(&handle.0).and_then(|map| map.get(&key)).copied();
+            Ok(Some(found.unwrap_or(fallback)))
+        });
+        reg(loader, state, count, owner, "containsKey", "(Ljava/lang/Object;)Z", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let st = lock(state);
+            let key = key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null));
+            let found = st.maps.get(&handle.0).is_some_and(|map| map.contains_key(&key));
+            Ok(Some(JValue::I32(i32::from(found))))
+        });
+        reg(loader, state, count, owner, "containsValue", "(Ljava/lang/Object;)Z", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let needle = args.get(1).copied().unwrap_or(JValue::Null);
+            let st = lock(state);
+            let found = st.maps.get(&handle.0).is_some_and(|map| map.values().any(|v| values_equal(rt, &st, *v, needle)));
+            Ok(Some(JValue::I32(i32::from(found))))
+        });
+        reg(loader, state, count, owner, "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            let key = key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null));
+            let old = st.maps.get_mut(&handle.0).and_then(|map| map.remove(&key));
+            Ok(Some(old.unwrap_or(JValue::Null)))
+        });
+        reg(loader, state, count, owner, "putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(2).copied().unwrap_or(JValue::Null);
+            let mut st = lock(state);
+            let key = key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null));
+            let map = st.maps.entry(handle.0).or_default();
+            let old = match map.get(&key).copied() {
+                Some(existing) if !is_null_value(existing) => existing,
+                _ => {
+                    map.insert(key, value);
+                    value
+                }
+            };
+            Ok(Some(old))
+        });
+        reg(loader, state, count, owner, "putAll", "(Ljava/util/Map;)V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let source = args.get(1).and_then(|v| v.as_ref()).map(|h| map_string_values(&lock(state), h)).unwrap_or_default();
+            lock(state).maps.entry(handle.0).or_default().extend(source);
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "size", "()I", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let size = lock(state).maps.get(&handle.0).map_or(0, HashMap::len);
+            Ok(Some(JValue::I32(size as i32)))
+        });
+        reg(loader, state, count, owner, "isEmpty", "()Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let empty = lock(state).maps.get(&handle.0).is_none_or(HashMap::is_empty);
+            Ok(Some(JValue::I32(i32::from(empty))))
+        });
+        reg(loader, state, count, owner, "clear", "()V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            if let Some(map) = lock(state).maps.get_mut(&handle.0) {
+                map.clear();
+            }
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "entrySet", "()Ljava/util/Set;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let map = map_string_values(&lock(state), handle);
+            let mut st = lock(state);
+            let entries = map_entry_values(rt, &mut st, &map);
+            Ok(Some(alloc_hash_set(rt, &mut st, entries)))
+        });
+        reg(loader, state, count, owner, "keySet", "()Ljava/util/Set;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let map = map_string_values(&lock(state), handle);
+            let mut st = lock(state);
+            let keys = map_key_values(rt, &mut st, &map);
+            Ok(Some(alloc_hash_set(rt, &mut st, keys)))
+        });
+        reg(loader, state, count, owner, "values", "()Ljava/util/Collection;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            let values: Vec<JValue> = {
+                let map = st.maps.get(&handle.0).cloned().unwrap_or_default();
+                let mut pairs: Vec<(String, JValue)> = map.into_iter().collect();
+                pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                pairs.into_iter().map(|(_, value)| value).collect()
+            };
+            let list_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+            st.lists.insert(list_handle.0, values);
+            Ok(Some(JValue::Ref(list_handle)))
+        });
+        reg_ctx(loader, state, count, owner, "forEach", "(Ljava/util/function/BiConsumer;)V", |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let consumer = args.get(1).copied().unwrap_or(JValue::Null);
+            let map = map_string_values(&lock(state), handle);
+            let mut pairs: Vec<(String, JValue)> = map.into_iter().collect();
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            for (key, value) in pairs {
+                let key_value = decode_map_key(rt, &mut lock(state), &key);
+                invoke_object_method(loader, rt, consumer, "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", &[key_value, value])?;
+            }
+            Ok(None)
+        });
+        reg_ctx(loader, state, count, owner, "computeIfAbsent", "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;", |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let key_value = args.get(1).copied().unwrap_or(JValue::Null);
+            let function = args.get(2).copied().unwrap_or(JValue::Null);
+            let key = {
+                let st = lock(state);
+                key_of(rt, &st, key_value)
+            };
+            let existing = lock(state).maps.get(&handle.0).and_then(|map| map.get(&key)).copied();
+            if let Some(value) = existing
+                && !is_null_value(value)
+            {
+                return Ok(Some(value));
+            }
+            let computed = invoke_function(loader, rt, function, key_value)?;
+            if !is_null_value(computed) {
+                lock(state).maps.entry(handle.0).or_default().insert(key, computed);
+            }
+            Ok(Some(computed))
+        });
+        reg_ctx(loader, state, count, owner, "merge", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;", |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let key_value = args.get(1).copied().unwrap_or(JValue::Null);
+            let value = args.get(2).copied().unwrap_or(JValue::Null);
+            let function = args.get(3).copied().unwrap_or(JValue::Null);
+            let key = {
+                let st = lock(state);
+                key_of(rt, &st, key_value)
+            };
+            let existing = lock(state).maps.get(&handle.0).and_then(|map| map.get(&key)).copied();
+            let merged = match existing {
+                Some(old) if !is_null_value(old) => invoke_bifunction(loader, rt, function, old, value)?,
+                _ => value,
+            };
+            if is_null_value(merged) {
+                lock(state).maps.get_mut(&handle.0).and_then(|map| map.remove(&key));
+            } else {
+                lock(state).maps.entry(handle.0).or_default().insert(key, merged);
+            }
+            Ok(Some(merged))
+        });
+    }
+    reg(loader, state, count, "java/util/Map", "of", "()Ljava/util/Map;", |state, rt, _| {
+        let mut st = lock(state);
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_MAP, 0);
+        st.maps.insert(handle.0, HashMap::new());
+        Ok(Some(JValue::Ref(handle)))
+    });
+    for (params, desc) in [
+        (1_usize, "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;"),
+        (2_usize, "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;"),
+        (3_usize, "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/util/Map;"),
+    ] {
+        reg(loader, state, count, "java/util/Map", "of", desc, move |state, rt, args| {
+            let mut st = lock(state);
+            let mut map = HashMap::new();
+            for index in 0..params {
+                let key = key_of(rt, &st, args.get(index * 2).copied().unwrap_or(JValue::Null));
+                let value = args.get(index * 2 + 1).copied().unwrap_or(JValue::Null);
+                map.insert(key, value);
+            }
+            let handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_MAP, 0);
+            st.maps.insert(handle.0, map);
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    reg(loader, state, count, "java/util/Map", "of", "([Ljava/lang/Object;)Ljava/util/Map;", |state, rt, args| {
+        let mut st = lock(state);
+        let mut map = HashMap::new();
+        if let Some(array) = args.first().and_then(|v| v.as_ref()) {
+            let len = array_len_of(rt, array).unwrap_or(0);
+            let mut index = 0;
+            while index + 1 < len {
+                let key = key_of(rt, &st, array_elem_of(rt, array, index).unwrap_or(JValue::Null));
+                let value = array_elem_of(rt, array, index + 1).unwrap_or(JValue::Null);
+                map.insert(key, value);
+                index += 2;
+            }
+        }
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_MAP, 0);
+        st.maps.insert(handle.0, map);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "java/util/Map$Entry", "getKey", "()Ljava/lang/Object;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let key = lock(state).map_entries.get(&handle.0).map(|(key, _)| *key).unwrap_or(JValue::Null);
+        Ok(Some(key))
+    });
+    reg(loader, state, count, "java/util/Map$Entry", "getValue", "()Ljava/lang/Object;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = lock(state).map_entries.get(&handle.0).map(|(_, value)| *value).unwrap_or(JValue::Null);
+        Ok(Some(value))
+    });
+    reg(loader, state, count, "java/util/Map$Entry", "setValue", "(Ljava/lang/Object;)Ljava/lang/Object;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let entry = st.map_entries.entry(handle.0).or_insert((JValue::Null, JValue::Null));
+        let old = entry.1;
+        entry.1 = value;
+        Ok(Some(old))
+    });
+    reg(loader, state, count, "java/util/Map$Entry", "equals", "(Ljava/lang/Object;)Z", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let other = args.get(1).copied().unwrap_or(JValue::Null);
+        let st = lock(state);
+        let equal = match (st.map_entries.get(&handle.0), other.as_ref().and_then(|h| st.map_entries.get(&h.0))) {
+            (Some((ka, va)), Some((kb, vb))) => values_equal(rt, &st, *ka, *kb) && values_equal(rt, &st, *va, *vb),
+            _ => false,
+        };
+        Ok(Some(JValue::I32(i32::from(equal))))
+    });
+    reg(loader, state, count, "java/util/Map$Entry", "hashCode", "()I", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        let (key, value) = st.map_entries.get(&handle.0).copied().unwrap_or((JValue::Null, JValue::Null));
+        let hash = hash_of(rt, &st, key) ^ hash_of(rt, &st, value);
+        Ok(Some(JValue::I32(hash)))
+    });
+
+    // ---- Pack #4: LinkedList / ConcurrentLinkedQueue / ArrayDeque ----
+    for owner in ["java/util/LinkedList", "java/util/concurrent/ConcurrentLinkedQueue", "java/util/ArrayDeque"] {
+        reg(loader, state, count, owner, "<init>", "()V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            lock(state).lists.insert(handle.0, Vec::new());
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "add", "(Ljava/lang/Object;)Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(1).copied().unwrap_or(JValue::Null);
+            lock(state).lists.entry(handle.0).or_default().push(value);
+            Ok(Some(JValue::I32(1)))
+        });
+        reg(loader, state, count, owner, "offer", "(Ljava/lang/Object;)Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(1).copied().unwrap_or(JValue::Null);
+            lock(state).lists.entry(handle.0).or_default().push(value);
+            Ok(Some(JValue::I32(1)))
+        });
+        reg(loader, state, count, owner, "addFirst", "(Ljava/lang/Object;)V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(1).copied().unwrap_or(JValue::Null);
+            lock(state).lists.entry(handle.0).or_default().insert(0, value);
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "addLast", "(Ljava/lang/Object;)V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(1).copied().unwrap_or(JValue::Null);
+            lock(state).lists.entry(handle.0).or_default().push(value);
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "addAll", "(Ljava/util/Collection;)Z", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let additions = args.get(1).and_then(|v| v.as_ref()).map(|h| {
+                let st = lock(state);
+                let mut items = st.lists.get(&h.0).cloned().unwrap_or_default();
+                if items.is_empty() {
+                    items = st.sets.get(&h.0).cloned().unwrap_or_default();
+                }
+                items
+            }).unwrap_or_default();
+            let changed = !additions.is_empty();
+            lock(state).lists.entry(handle.0).or_default().extend(additions);
+            let _ = rt;
+            Ok(Some(JValue::I32(i32::from(changed))))
+        });
+        reg(loader, state, count, owner, "contains", "(Ljava/lang/Object;)Z", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let needle = args.get(1).copied().unwrap_or(JValue::Null);
+            let st = lock(state);
+            let found = st.lists.get(&handle.0).is_some_and(|list| list.iter().any(|v| values_equal(rt, &st, *v, needle)));
+            Ok(Some(JValue::I32(i32::from(found))))
+        });
+        reg(loader, state, count, owner, "removeFirst", "()Ljava/lang/Object;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            let list = st.lists.get_mut(&handle.0).ok_or_else(|| "NoSuchElementException".to_owned())?;
+            if list.is_empty() {
+                return Err("NoSuchElementException".to_owned());
+            }
+            Ok(Some(list.remove(0)))
+        });
+        reg(loader, state, count, owner, "removeLast", "()Ljava/lang/Object;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            let list = st.lists.get_mut(&handle.0).ok_or_else(|| "NoSuchElementException".to_owned())?;
+            list.pop().ok_or_else(|| "NoSuchElementException".to_owned()).map(Some)
+        });
+        reg(loader, state, count, owner, "poll", "()Ljava/lang/Object;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = lock(state).lists.get_mut(&handle.0).and_then(|list| if list.is_empty() { None } else { Some(list.remove(0)) });
+            Ok(Some(value.unwrap_or(JValue::Null)))
+        });
+        reg(loader, state, count, owner, "pollFirst", "()Ljava/lang/Object;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = lock(state).lists.get_mut(&handle.0).and_then(|list| if list.is_empty() { None } else { Some(list.remove(0)) });
+            Ok(Some(value.unwrap_or(JValue::Null)))
+        });
+        reg(loader, state, count, owner, "pollLast", "()Ljava/lang/Object;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = lock(state).lists.get_mut(&handle.0).and_then(Vec::pop);
+            Ok(Some(value.unwrap_or(JValue::Null)))
+        });
+        reg(loader, state, count, owner, "peek", "()Ljava/lang/Object;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = lock(state).lists.get(&handle.0).and_then(|list| list.first().copied());
+            Ok(Some(value.unwrap_or(JValue::Null)))
+        });
+        reg(loader, state, count, owner, "peekFirst", "()Ljava/lang/Object;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = lock(state).lists.get(&handle.0).and_then(|list| list.first().copied());
+            Ok(Some(value.unwrap_or(JValue::Null)))
+        });
+        reg(loader, state, count, owner, "peekLast", "()Ljava/lang/Object;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = lock(state).lists.get(&handle.0).and_then(|list| list.last().copied());
+            Ok(Some(value.unwrap_or(JValue::Null)))
+        });
+        reg(loader, state, count, owner, "push", "(Ljava/lang/Object;)V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(1).copied().unwrap_or(JValue::Null);
+            lock(state).lists.entry(handle.0).or_default().insert(0, value);
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "pop", "()Ljava/lang/Object;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            let list = st.lists.get_mut(&handle.0).ok_or_else(|| "NoSuchElementException".to_owned())?;
+            if list.is_empty() {
+                return Err("NoSuchElementException".to_owned());
+            }
+            Ok(Some(list.remove(0)))
+        });
+        reg(loader, state, count, owner, "getFirst", "()Ljava/lang/Object;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = lock(state).lists.get(&handle.0).and_then(|list| list.first().copied()).ok_or_else(|| "NoSuchElementException".to_owned())?;
+            Ok(Some(value))
+        });
+        reg(loader, state, count, owner, "getLast", "()Ljava/lang/Object;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = lock(state).lists.get(&handle.0).and_then(|list| list.last().copied()).ok_or_else(|| "NoSuchElementException".to_owned())?;
+            Ok(Some(value))
+        });
+        reg(loader, state, count, owner, "get", "(I)Ljava/lang/Object;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let index = i32_arg(args, 1)?;
+            let st = lock(state);
+            let list = st.lists.get(&handle.0).ok_or_else(|| "index out of bounds".to_owned())?;
+            list.get(usize::try_from(index).map_err(|_| "index out of bounds".to_owned())?)
+                .copied()
+                .ok_or_else(|| "index out of bounds".to_owned())
+                .map(Some)
+        });
+        reg(loader, state, count, owner, "size", "()I", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let size = lock(state).lists.get(&handle.0).map_or(0, Vec::len);
+            Ok(Some(JValue::I32(size as i32)))
+        });
+        reg(loader, state, count, owner, "isEmpty", "()Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let empty = lock(state).lists.get(&handle.0).is_none_or(Vec::is_empty);
+            Ok(Some(JValue::I32(i32::from(empty))))
+        });
+        reg(loader, state, count, owner, "clear", "()V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            if let Some(list) = lock(state).lists.get_mut(&handle.0) {
+                list.clear();
+            }
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "iterator", "()Ljava/util/Iterator;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let items = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+            let iter_handle = rt.heap.alloc_instance(SHIM_CLASS_ITERATOR, 0);
+            lock(state).iterators.insert(iter_handle.0, (items, 0));
+            Ok(Some(JValue::Ref(iter_handle)))
+        });
+    }
+
+    // ---- Pack #4: Object.getClass / Comparable / Exception / Annotation / UnaryOperator ----
+    reg_ctx(loader, state, count, "java/lang/Object", "getClass", "()Ljava/lang/Class;", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let _ = state;
+        let name = loader.class_name_of_handle(handle, rt).unwrap_or_else(|| "java/lang/Object".to_owned());
+        Ok(Some(loader.class_object_for_name(&name, rt)))
+    });
+    reg(loader, state, count, "java/lang/Comparable", "equals", "(Ljava/lang/Object;)Z", |state, rt, args| {
+        let st = lock(state);
+        let lhs = args.first().copied().unwrap_or(JValue::Null);
+        let rhs = args.get(1).copied().unwrap_or(JValue::Null);
+        Ok(Some(JValue::I32(i32::from(values_equal(rt, &st, lhs, rhs)))))
+    });
+    reg(loader, state, count, "java/lang/Exception", "printStackTrace", "()V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let message = {
+            let st = lock(state);
+            st.exceptions.get(&handle.0).map(|(name, msg)| if msg.is_empty() { name.clone() } else { format!("{name}: {msg}") }).unwrap_or_default()
+        };
+        let _ = rt;
+        lock(state).render_state.insert("last_stack_trace".to_owned(), JValue::Ref(rt.heap.alloc_string(message)));
+        Ok(None)
+    });
+    reg_ctx(loader, state, count, "java/lang/annotation/Annotation", "annotationType", "()Ljava/lang/Class;", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let name = loader.class_name_of_handle(handle, rt).unwrap_or_else(|| "java/lang/annotation/Annotation".to_owned());
+        let _ = state;
+        Ok(Some(loader.class_object_for_name(&name, rt)))
+    });
+    reg(loader, state, count, "java/util/function/UnaryOperator", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", |_, _, args| {
+        Ok(Some(args.get(1).copied().unwrap_or(JValue::Null)))
+    });
+    reg(loader, state, count, "java/util/concurrent/CompletableFuture", "thenAccept", "(Ljava/util/function/Consumer;)Ljava/util/concurrent/CompletableFuture;", |state, _rt, args| {
+        let handle = recv_handle(args)?;
+        let _ = state;
+        Ok(Some(JValue::Ref(handle)))
+    });
+    for owner in ["java/lang/IOException", "java/io/IOException"] {
+        reg(loader, state, count, owner, "<init>", "(Ljava/lang/String;)V", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let message = exception_message_arg(rt, args, 1);
+            lock(state).exceptions.insert(handle.0, ("java/io/IOException".to_owned(), message));
+            Ok(None)
+        });
+    }
+    reg(loader, state, count, "java/lang/Runnable", "run", "()V", |state, _, args| {
+        if let Ok(handle) = recv_handle(args) {
+            let mut st = lock(state);
+            let runs = st.object_props.get(&handle.0).and_then(|p| p.get("runs")).and_then(|v| v.as_i32()).unwrap_or(0);
+            st.object_props.entry(handle.0).or_default().insert("runs".to_owned(), JValue::I32(runs + 1));
+        }
+        Ok(None)
+    });
+
+    // ---- Pack #4: java/io/File, java/nio/file/Path, readers ----
+    reg(loader, state, count, "java/io/File", "<init>", "(Ljava/lang/String;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let path = str_arg(rt, args, 1)?;
+        lock(state).files.insert(handle.0, path);
+        Ok(None)
+    });
+    reg(loader, state, count, "java/io/File", "<init>", "(Ljava/io/File;Ljava/lang/String;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let parent = args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).files.get(&h.0).cloned()).unwrap_or_default();
+        let child = str_arg(rt, args, 2)?;
+        let path = if parent.is_empty() || child.starts_with('/') { child } else { format!("{}/{}", parent.trim_end_matches('/'), child) };
+        lock(state).files.insert(handle.0, path);
+        Ok(None)
+    });
+    reg(loader, state, count, "java/io/File", "getName", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let path = lock(state).files.get(&handle.0).cloned().unwrap_or_default();
+        let name = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("").to_owned();
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(name))))
+    });
+    reg(loader, state, count, "java/io/File", "getParentFile", "()Ljava/io/File;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let path = lock(state).files.get(&handle.0).cloned().unwrap_or_default();
+        let trimmed = path.trim_end_matches(['/', '\\']);
+        let Some(pos) = trimmed.rfind(['/', '\\']) else {
+            return Ok(Some(JValue::Null));
+        };
+        let parent = if pos == 0 { "/".to_owned() } else { trimmed[..pos].to_owned() };
+        let file_handle = rt.heap.alloc_instance(SHIM_CLASS_FILE, 0);
+        let mut st = lock(state);
+        st.files.insert(file_handle.0, parent);
+        Ok(Some(JValue::Ref(file_handle)))
+    });
+    reg(loader, state, count, "java/io/File", "getPath", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let path = lock(state).files.get(&handle.0).cloned().unwrap_or_default();
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(path))))
+    });
+    reg(loader, state, count, "java/io/File", "toString", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let path = lock(state).files.get(&handle.0).cloned().unwrap_or_default();
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(path))))
+    });
+    reg(loader, state, count, "java/io/File", "exists", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        let path = st.files.get(&handle.0).cloned().unwrap_or_default();
+        let exists = st.virtual_fs.contains_key(&path) || st.virtual_dirs.contains_key(&path);
+        Ok(Some(JValue::I32(i32::from(exists))))
+    });
+    reg(loader, state, count, "java/io/File", "isDirectory", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        let path = st.files.get(&handle.0).cloned().unwrap_or_default();
+        Ok(Some(JValue::I32(i32::from(st.virtual_dirs.get(&path).copied().unwrap_or(false)))))
+    });
+    reg(loader, state, count, "java/io/File", "mkdirs", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let path = st.files.get(&handle.0).cloned().unwrap_or_default();
+        if st.virtual_dirs.get(&path).copied().unwrap_or(false) {
+            return Ok(Some(JValue::I32(0)));
+        }
+        let mut current = String::new();
+        for part in path.split('/') {
+            if !current.is_empty() {
+                current.push('/');
+            }
+            current.push_str(part);
+            if !current.is_empty() {
+                st.virtual_dirs.insert(current.clone(), true);
+            }
+        }
+        st.virtual_dirs.insert(path, true);
+        Ok(Some(JValue::I32(1)))
+    });
+    reg(loader, state, count, "java/io/File", "mkdir", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let path = st.files.get(&handle.0).cloned().unwrap_or_default();
+        let existed = st.virtual_dirs.contains_key(&path);
+        st.virtual_dirs.insert(path, true);
+        Ok(Some(JValue::I32(i32::from(!existed))))
+    });
+    reg(loader, state, count, "java/io/File", "delete", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let path = st.files.get(&handle.0).cloned().unwrap_or_default();
+        let removed = st.virtual_fs.remove(&path).is_some() || st.virtual_dirs.remove(&path).is_some();
+        Ok(Some(JValue::I32(i32::from(removed))))
+    });
+    reg(loader, state, count, "java/io/File", "lastModified", "()J", |_, rt, args| {
+        let _ = recv_handle(args)?;
+        Ok(Some(JValue::I64(rt.world.current_tick() as i64 * 50)))
+    });
+    for (idx, filter_desc) in [
+        (0_usize, "(Ljava/io/FileFilter;)[Ljava/io/File;"),
+        (1_usize, "(Ljava/io/FilenameFilter;)[Ljava/io/File;"),
+    ] {
+        let filename_filter = idx == 1;
+        reg_ctx(loader, state, count, "java/io/File", "listFiles", filter_desc, move |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let filter = args.get(1).copied().unwrap_or(JValue::Null);
+            let base = lock(state).files.get(&handle.0).cloned().unwrap_or_default();
+            let base_trimmed = base.trim_end_matches('/');
+            let entries: Vec<String> = {
+                let st = lock(state);
+                let mut paths: Vec<String> = st.virtual_fs.keys().chain(st.virtual_dirs.keys()).cloned().collect();
+                paths.sort();
+                paths.dedup();
+                paths
+                    .into_iter()
+                    .filter(|path| {
+                        let trimmed = path.trim_end_matches('/');
+                        let parent = trimmed.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                        parent == base_trimmed && trimmed != base_trimmed
+                    })
+                    .collect()
+            };
+            let mut files = Vec::new();
+            for path in entries {
+                if !is_null_value(filter) {
+                    let accepted = if filename_filter {
+                        let name = path.rsplit('/').next().unwrap_or(&path);
+                        let name_value = JValue::Ref(rt.heap.alloc_string(name.to_owned()));
+                        invoke_object_method(loader, rt, filter, "accept", "(Ljava/io/File;Ljava/lang/String;)Z", &[JValue::Ref(handle), name_value])?
+                            .unwrap_or(JValue::I32(0))
+                    } else {
+                        let file_handle = rt.heap.alloc_instance(SHIM_CLASS_FILE, 0);
+                        lock(state).files.insert(file_handle.0, path.clone());
+                        invoke_object_method(loader, rt, filter, "accept", "(Ljava/io/File;)Z", &[JValue::Ref(file_handle)])?
+                            .unwrap_or(JValue::I32(0))
+                    };
+                    if !truthy(accepted) {
+                        continue;
+                    }
+                }
+                let file_handle = rt.heap.alloc_instance(SHIM_CLASS_FILE, 0);
+                lock(state).files.insert(file_handle.0, path);
+                files.push(JValue::Ref(file_handle));
+            }
+            Ok(Some(alloc_object_array(rt, &files)))
+        });
+    }
+    reg(loader, state, count, "java/io/File", "toPath", "()Ljava/nio/file/Path;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let path = lock(state).files.get(&handle.0).cloned().unwrap_or_default();
+        let path_handle = rt.heap.alloc_instance(SHIM_CLASS_PATH, 0);
+        lock(state).files.insert(path_handle.0, path);
+        Ok(Some(JValue::Ref(path_handle)))
+    });
+    reg(loader, state, count, "java/nio/file/Path", "toFile", "()Ljava/io/File;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let path = lock(state).files.get(&handle.0).cloned().unwrap_or_default();
+        let file_handle = rt.heap.alloc_instance(SHIM_CLASS_FILE, 0);
+        lock(state).files.insert(file_handle.0, path);
+        Ok(Some(JValue::Ref(file_handle)))
+    });
+    reg(loader, state, count, "java/nio/file/Path", "resolve", "(Ljava/lang/String;)Ljava/nio/file/Path;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let base = lock(state).files.get(&handle.0).cloned().unwrap_or_default();
+        let child = str_arg(rt, args, 1)?;
+        let path = if child.starts_with('/') || base.is_empty() { child } else { format!("{}/{}", base.trim_end_matches('/'), child) };
+        let path_handle = rt.heap.alloc_instance(SHIM_CLASS_PATH, 0);
+        lock(state).files.insert(path_handle.0, path);
+        Ok(Some(JValue::Ref(path_handle)))
+    });
+    reg(loader, state, count, "java/nio/file/Path", "toString", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let path = lock(state).files.get(&handle.0).cloned().unwrap_or_default();
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(path))))
+    });
+    reg(loader, state, count, "java/nio/file/Path", "getFileName", "()Ljava/nio/file/Path;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let path = lock(state).files.get(&handle.0).cloned().unwrap_or_default();
+        let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_owned();
+        let path_handle = rt.heap.alloc_instance(SHIM_CLASS_PATH, 0);
+        lock(state).files.insert(path_handle.0, name);
+        Ok(Some(JValue::Ref(path_handle)))
+    });
+    reg(loader, state, count, "java/nio/file/Path", "getParent", "()Ljava/nio/file/Path;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let path = lock(state).files.get(&handle.0).cloned().unwrap_or_default();
+        let trimmed = path.trim_end_matches('/');
+        let Some(pos) = trimmed.rfind('/') else {
+            return Ok(Some(JValue::Null));
+        };
+        let parent = if pos == 0 { "/".to_owned() } else { trimmed[..pos].to_owned() };
+        let path_handle = rt.heap.alloc_instance(SHIM_CLASS_PATH, 0);
+        lock(state).files.insert(path_handle.0, parent);
+        Ok(Some(JValue::Ref(path_handle)))
+    });
+    reg(loader, state, count, "java/nio/file/Path", "normalize", "()Ljava/nio/file/Path;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let path = lock(state).files.get(&handle.0).cloned().unwrap_or_default();
+        let mut parts: Vec<&str> = Vec::new();
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => { parts.pop(); }
+                other => parts.push(other),
+            }
+        }
+        let normalized = format!("/{}", parts.join("/"));
+        let path_handle = rt.heap.alloc_instance(SHIM_CLASS_PATH, 0);
+        lock(state).files.insert(path_handle.0, normalized);
+        Ok(Some(JValue::Ref(path_handle)))
+    });
+    reg(loader, state, count, "java/nio/file/Path", "toAbsolutePath", "()Ljava/nio/file/Path;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let path = lock(state).files.get(&handle.0).cloned().unwrap_or_default();
+        let absolute = if path.starts_with('/') { path } else { format!("/{path}") };
+        let path_handle = rt.heap.alloc_instance(SHIM_CLASS_PATH, 0);
+        lock(state).files.insert(path_handle.0, absolute);
+        Ok(Some(JValue::Ref(path_handle)))
+    });
+    reg(loader, state, count, "java/nio/file/Path", "exists", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        let path = st.files.get(&handle.0).cloned().unwrap_or_default();
+        let exists = st.virtual_fs.contains_key(&path) || st.virtual_dirs.contains_key(&path);
+        Ok(Some(JValue::I32(i32::from(exists))))
+    });
+    reg(loader, state, count, "java/nio/file/Path", "of", "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;", |state, rt, args| {
+        let mut path = str_arg(rt, args, 0)?;
+        if let Some(array) = args.get(1).and_then(|v| v.as_ref()) {
+            let len = array_len_of(rt, array).unwrap_or(0);
+            for index in 0..len {
+                if let Some(part) = array_elem_of(rt, array, index).and_then(|v| heap_string(rt, v)) {
+                    path.push('/');
+                    path.push_str(&part);
+                }
+            }
+        }
+        let path_handle = rt.heap.alloc_instance(SHIM_CLASS_PATH, 0);
+        lock(state).files.insert(path_handle.0, path);
+        Ok(Some(JValue::Ref(path_handle)))
+    });
+    reg(loader, state, count, "java/io/InputStreamReader", "<init>", "(Ljava/io/InputStream;Ljava/nio/charset/Charset;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let text = args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).object_props.get(&h.0).and_then(|p| p.get("text")).copied());
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        if let Some(text) = text {
+            props.insert("text".to_owned(), text);
+        }
+        props.insert("cursor".to_owned(), JValue::I32(0));
+        Ok(None)
+    });
+    reg(loader, state, count, "java/io/InputStreamReader", "close", "()V", |_, _, _| Ok(None));
+    reg(loader, state, count, "java/io/BufferedReader", "<init>", "(Ljava/io/Reader;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let text = args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).object_props.get(&h.0).and_then(|p| p.get("text")).copied());
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        if let Some(text) = text {
+            props.insert("text".to_owned(), text);
+        }
+        props.insert("cursor".to_owned(), JValue::I32(0));
+        Ok(None)
+    });
+    reg(loader, state, count, "java/io/BufferedReader", "close", "()V", |_, _, _| Ok(None));
+    reg(loader, state, count, "java/io/BufferedReader", "readLine", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let text = {
+            let st = lock(state);
+            st.object_props.get(&handle.0).and_then(|p| p.get("text")).copied().and_then(|v| heap_string(rt, v)).unwrap_or_default()
+        };
+        let mut st = lock(state);
+        let cursor = st.object_props.get(&handle.0).and_then(|p| p.get("cursor")).and_then(|v| v.as_i32()).unwrap_or(0) as usize;
+        if cursor >= text.len() {
+            return Ok(Some(JValue::Null));
+        }
+        let rest = &text[cursor..];
+        let (line, next) = match rest.find('\n') {
+            Some(pos) => (rest[..pos].trim_end_matches('\r').to_owned(), cursor + pos + 1),
+            None => (rest.trim_end_matches('\r').to_owned(), text.len()),
+        };
+        st.object_props.entry(handle.0).or_default().insert("cursor".to_owned(), JValue::I32(next as i32));
+        drop(st);
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(line))))
+    });
+
+    // ---- Pack #4: Mojang Codec / MapCodec / RecordCodecBuilder / DFU ----
+    for owner in ["com/mojang/serialization/Codec", "com/mojang/serialization/codecs/PrimitiveCodec"] {
+        for (field, kind) in [
+            ("STRING", "STRING"),
+            ("INT", "INT"),
+            ("BOOL", "BOOL"),
+            ("BOOLEAN", "BOOL"),
+            ("LONG", "LONG"),
+            ("DOUBLE", "DOUBLE"),
+            ("FLOAT", "FLOAT"),
+            ("BYTE", "BYTE"),
+            ("SHORT", "SHORT"),
+        ] {
+            let captured = state.clone();
+            let kind_owned = kind.to_owned();
+            let factory = Arc::new(move |rt: &mut McRuntime| {
+                let mut st = lock(&captured);
+                alloc_codec(rt, &mut st, CodecData::Primitive(kind_owned.clone()))
+            });
+            let desc = if owner.ends_with("PrimitiveCodec") {
+                "Lcom/mojang/serialization/codecs/PrimitiveCodec;"
+            } else {
+                "Lcom/mojang/serialization/Codec;"
+            };
+            loader.register_static_field_factory(owner, field, desc, factory.clone());
+            loader.register_static_field_factory(owner, field, "Lcom/mojang/serialization/Codec;", factory);
+        }
+    }
+    for owner in ["com/mojang/serialization/Codec", "com/mojang/serialization/codecs/PrimitiveCodec"] {
+        reg(loader, state, count, owner, "fieldOf", "(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;", |state, rt, args| {
+            let receiver = recv_handle(args)?;
+            let name = str_arg(rt, args, 1)?;
+            let mut st = lock(state);
+            if st.codecs.contains_key(&receiver.0) {
+                Ok(Some(alloc_map_codec(rt, &mut st, MapCodecData { name, codec: receiver.0, getter: None })))
+            } else {
+                let codec = alloc_codec(rt, &mut st, CodecData::Primitive("STRING".to_owned()));
+                let codec_id = codec.as_ref().map_or(receiver.0, |h| h.0);
+                Ok(Some(alloc_map_codec(rt, &mut st, MapCodecData { name, codec: codec_id, getter: None })))
+            }
+        });
+        reg(loader, state, count, owner, "xmap", "(Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;", |state, rt, args| {
+            let receiver = recv_handle(args)?;
+            let forward = args.get(1).copied().unwrap_or(JValue::Null);
+            let backward = args.get(2).copied().unwrap_or(JValue::Null);
+            let mut st = lock(state);
+            let inner = receiver.0;
+            Ok(Some(alloc_codec(rt, &mut st, CodecData::XMap { inner, forward, backward })))
+        });
+    }
+    reg(loader, state, count, "com/mojang/serialization/codecs/PrimitiveCodec", "dispatch", "(Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;", |state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let kind = args.get(1).copied().unwrap_or(JValue::Null);
+        let codec = args.get(2).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let use_codec = kind.as_ref().is_some_and(|h| st.codecs.contains_key(&h.0)) || codec.as_ref().is_some();
+        let codec = if use_codec { codec } else { JValue::Ref(receiver) };
+        Ok(Some(alloc_codec(rt, &mut st, CodecData::Dispatch { kind, codec })))
+    });
+    // Codec decode/encodeStart context shims.
+    reg_ctx(loader, state, count, "com/mojang/serialization/Codec", "decode", "(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;", |loader, state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let input = args.get(2).copied().unwrap_or(JValue::Null);
+        let _ops = args.get(1).copied().unwrap_or(JValue::Null);
+        Ok(Some(codec_decode_value(loader, state, rt, JValue::Ref(receiver), input)?))
+    });
+    reg_ctx(loader, state, count, "com/mojang/serialization/Codec", "encodeStart", "(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;", |loader, state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let value = args.get(2).copied().unwrap_or(JValue::Null);
+        let _ops = args.get(1).copied().unwrap_or(JValue::Null);
+        Ok(Some(codec_encode_value(loader, state, rt, JValue::Ref(receiver), value)?))
+    });
+    reg(loader, state, count, "com/mojang/serialization/Codec", "xmap", "(Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;", |state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let forward = args.get(1).copied().unwrap_or(JValue::Null);
+        let backward = args.get(2).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        Ok(Some(alloc_codec(rt, &mut st, CodecData::XMap { inner: receiver.0, forward, backward })))
+    });
+    for name in ["comapFlatMap", "flatXmap"] {
+        reg(loader, state, count, "com/mojang/serialization/Codec", name, "(Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;", |state, rt, args| {
+            let receiver = recv_handle(args)?;
+            let forward = args.get(1).copied().unwrap_or(JValue::Null);
+            let backward = args.get(2).copied().unwrap_or(JValue::Null);
+            let mut st = lock(state);
+            Ok(Some(alloc_codec(rt, &mut st, CodecData::XMap { inner: receiver.0, forward, backward })))
+        });
+    }
+    reg(loader, state, count, "com/mojang/serialization/Codec", "list", "(Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;", |state, rt, args| {
+        let inner = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Codec.list inner codec missing".to_owned())?;
+        let mut st = lock(state);
+        Ok(Some(alloc_codec(rt, &mut st, CodecData::List { inner: inner.0, min: 0, max: i32::MAX })))
+    });
+    reg(loader, state, count, "com/mojang/serialization/Codec", "listOf", "()Lcom/mojang/serialization/Codec;", |state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let mut st = lock(state);
+        Ok(Some(alloc_codec(rt, &mut st, CodecData::List { inner: receiver.0, min: 0, max: i32::MAX })))
+    });
+    reg(loader, state, count, "com/mojang/serialization/Codec", "listOf", "(II)Lcom/mojang/serialization/Codec;", |state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let min = i32_arg(args, 1)?;
+        let max = i32_arg(args, 2)?;
+        let mut st = lock(state);
+        Ok(Some(alloc_codec(rt, &mut st, CodecData::List { inner: receiver.0, min, max })))
+    });
+    reg(loader, state, count, "com/mojang/serialization/Codec", "optionalFieldOf", "(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;", |state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let name = str_arg(rt, args, 1)?;
+        let mut st = lock(state);
+        let codec_id = if st.codecs.contains_key(&receiver.0) { receiver.0 } else {
+            let codec = alloc_codec(rt, &mut st, CodecData::Primitive("STRING".to_owned()));
+            codec.as_ref().map_or(receiver.0, |h| h.0)
+        };
+        Ok(Some(alloc_map_codec(rt, &mut st, MapCodecData { name, codec: codec_id, getter: None })))
+    });
+    reg(loader, state, count, "com/mojang/serialization/Codec", "optionalFieldOf", "(Ljava/lang/String;Ljava/lang/Object;)Lcom/mojang/serialization/MapCodec;", |state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let name = str_arg(rt, args, 1)?;
+        let mut st = lock(state);
+        Ok(Some(alloc_map_codec(rt, &mut st, MapCodecData { name, codec: receiver.0, getter: None })))
+    });
+    reg(loader, state, count, "com/mojang/serialization/Codec", "withAlternative", "(Lcom/mojang/serialization/Codec;Lcom/mojang/serialization/Codec;)Lcom/mojang/serialization/Codec;", |state, rt, args| {
+        let first = recv_handle(args)?;
+        let second = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "Codec.withAlternative second codec missing".to_owned())?;
+        let mut st = lock(state);
+        Ok(Some(alloc_codec(rt, &mut st, CodecData::Alternative(first.0, second.0))))
+    });
+    for name in ["intRange", "floatRange"] {
+        let desc = if name == "intRange" { "(II)Lcom/mojang/serialization/Codec;" } else { "(FF)Lcom/mojang/serialization/Codec;" };
+        reg(loader, state, count, "com/mojang/serialization/Codec", name, desc, move |state, rt, args| {
+            let primitive = if name == "intRange" { "INT" } else { "FLOAT" };
+            let low = if name == "intRange" { JValue::I32(i32_arg(args, 0)?) } else { JValue::F64(f64::from(f32_arg(args, 0)?)) };
+            let high = if name == "intRange" { JValue::I32(i32_arg(args, 1)?) } else { JValue::F64(f64::from(f32_arg(args, 1)?)) };
+            let mut st = lock(state);
+            let codec = alloc_codec(rt, &mut st, CodecData::Primitive(primitive.to_owned()));
+            if let Some(handle) = codec.as_ref() {
+                let props = st.object_props.entry(handle.0).or_default();
+                props.insert("min".to_owned(), low);
+                props.insert("max".to_owned(), high);
+            }
+            Ok(Some(codec))
+        });
+    }
+    reg(loader, state, count, "com/mojang/serialization/Codec", "dispatch", "(Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;", |state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let kind = args.get(1).copied().unwrap_or(JValue::Null);
+        let codec = args.get(2).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let _ = receiver;
+        Ok(Some(alloc_codec(rt, &mut st, CodecData::Dispatch { kind, codec })))
+    });
+    reg(loader, state, count, "com/mojang/serialization/Codec", "unit", "(Ljava/lang/Object;)Lcom/mojang/serialization/Codec;", |state, rt, args| {
+        let value = args.first().copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        Ok(Some(alloc_codec(rt, &mut st, CodecData::Unit(value))))
+    });
+    reg(loader, state, count, "com/mojang/serialization/MapCodec", "<init>", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).map_codecs.insert(handle.0, MapCodecData { name: String::new(), codec: handle.0, getter: None });
+        Ok(None)
+    });
+    reg(loader, state, count, "com/mojang/serialization/MapCodec", "forGetter", "(Ljava/util/function/Function;)Lcom/mojang/serialization/codecs/RecordCodecBuilder;", |state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let getter = args.get(1).copied().unwrap_or(JValue::Null);
+        let app = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(app.0).or_default();
+        props.insert("map_codec".to_owned(), JValue::Ref(receiver));
+        props.insert("getter".to_owned(), getter);
+        Ok(Some(JValue::Ref(app)))
+    });
+    reg(loader, state, count, "com/mojang/serialization/MapCodec", "xmap", "(Ljava/util/function/Function;Ljava/util/function/Function;)Lcom/mojang/serialization/MapCodec;", |state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let forward = args.get(1).copied().unwrap_or(JValue::Null);
+        let backward = args.get(2).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let Some(old) = st.map_codecs.get(&receiver.0).cloned() else {
+            return Ok(Some(JValue::Ref(receiver)));
+        };
+        let inner_codec = alloc_codec(rt, &mut st, CodecData::XMap { inner: old.codec, forward, backward });
+        let codec_id = inner_codec.as_ref().map_or(old.codec, |h| h.0);
+        Ok(Some(alloc_map_codec(rt, &mut st, MapCodecData { name: old.name, codec: codec_id, getter: old.getter })))
+    });
+    for (desc, is_supplier) in [
+        ("(Ljava/lang/Object;)Lcom/mojang/serialization/MapCodec;", false),
+        ("(Ljava/util/function/Supplier;)Lcom/mojang/serialization/MapCodec;", true),
+    ] {
+        reg(loader, state, count, "com/mojang/serialization/MapCodec", "unit", desc, move |state, rt, args| {
+            let mut st = lock(state);
+            let first = args.first().copied().unwrap_or(JValue::Null);
+            let is_instance = first.as_ref().is_some_and(|h| st.map_codecs.contains_key(&h.0));
+            let value = if is_instance { args.get(1).copied().unwrap_or(JValue::Null) } else { first };
+            let codec = alloc_codec(rt, &mut st, CodecData::Unit(if is_supplier { JValue::Null } else { value }));
+            let codec_id = codec.as_ref().map_or(0, |h| h.0);
+            let mut data = MapCodecData { name: String::new(), codec: codec_id, getter: None };
+            if is_supplier && is_instance {
+                data.getter = Some(value);
+            }
+            Ok(Some(alloc_map_codec(rt, &mut st, data)))
+        });
+    }
+    reg(loader, state, count, "com/mojang/serialization/MapCodec", "decode", "(Lcom/mojang/serialization/DynamicOps;Lcom/mojang/serialization/MapLike;)Lcom/mojang/serialization/DataResult;", |state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let map_like = args.get(2).copied().unwrap_or(JValue::Null);
+        let name = lock(state).map_codecs.get(&receiver.0).map(|d| d.name.clone()).unwrap_or_default();
+        let mut st = lock(state);
+        let value = map_like.as_ref().and_then(|h| {
+            st.maps.get(&h.0).and_then(|map| {
+                let key_value = JValue::Ref(rt.heap.alloc_string(name.clone()));
+                let key = key_of(rt, &st, key_value);
+                map.get(&key).copied()
+            })
+        }).unwrap_or(JValue::Null);
+        let result = alloc_data_result_ok(rt, &mut st, value);
+        Ok(Some(result))
+    });
+    reg(loader, state, count, "com/mojang/serialization/MapCodec", "encode", "(Ljava/lang/Object;Lcom/mojang/serialization/DynamicOps;Lcom/mojang/serialization/RecordBuilder;)Lcom/mojang/serialization/RecordBuilder;", |state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let value = args.get(1).copied().unwrap_or(JValue::Null);
+        let builder = args.get(3).copied().unwrap_or(JValue::Null);
+        let name = lock(state).map_codecs.get(&receiver.0).map(|d| d.name.clone()).unwrap_or_default();
+        if let Some(builder_handle) = builder.as_ref() {
+            let mut st = lock(state);
+            let key = {
+                let name_value = JValue::Ref(rt.heap.alloc_string(name));
+                key_of(rt, &st, name_value)
+            };
+            st.maps.entry(builder_handle.0).or_default().insert(key, value);
+        }
+        Ok(Some(builder))
+    });
+    reg(loader, state, count, "com/mojang/serialization/MapCodec", "keys", "(Lcom/mojang/serialization/DynamicOps;)Ljava/util/stream/Stream;", |state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let name = lock(state).map_codecs.get(&receiver.0).map(|d| d.name.clone()).unwrap_or_default();
+        let item = JValue::Ref(rt.heap.alloc_string(name));
+        let mut st = lock(state);
+        Ok(Some(alloc_stream(rt, &mut st, vec![item])))
+    });
+    reg_ctx(loader, state, count, "com/mojang/serialization/codecs/RecordCodecBuilder", "create", "(Ljava/util/function/Function;)Lcom/mojang/serialization/Codec;", |loader, state, rt, args| {
+        let function = args.first().copied().unwrap_or(JValue::Null);
+        let instance = alloc_object_with_props(rt, &mut lock(state), &[]);
+        let result = invoke_function(loader, rt, function, instance)?;
+        let mut st = lock(state);
+        let codec = if result.as_ref().is_some_and(|h| st.codecs.contains_key(&h.0)) {
+            result
+        } else if let Some(map_handle) = result.as_ref().and_then(|h| st.map_codecs.get(&h.0).map(|d| d.codec)) {
+            JValue::Ref(ObjHandle(map_handle))
+        } else {
+            alloc_codec(rt, &mut st, CodecData::Unit(result))
+        };
+        Ok(Some(codec))
+    });
+    reg_ctx(loader, state, count, "com/mojang/serialization/codecs/RecordCodecBuilder", "mapCodec", "(Ljava/util/function/Function;)Lcom/mojang/serialization/MapCodec;", |loader, state, rt, args| {
+        let function = args.first().copied().unwrap_or(JValue::Null);
+        let instance = alloc_object_with_props(rt, &mut lock(state), &[]);
+        let result = invoke_function(loader, rt, function, instance)?;
+        let mut st = lock(state);
+        if let Some(map_handle) = result.as_ref()
+            && st.map_codecs.contains_key(&map_handle.0)
+        {
+            return Ok(Some(result));
+        }
+        let codec_id = if result.as_ref().is_some_and(|h| st.codecs.contains_key(&h.0)) {
+            result.as_ref().map_or(0, |h| h.0)
+        } else {
+            alloc_codec(rt, &mut st, CodecData::Unit(result)).as_ref().map_or(0, |h| h.0)
+        };
+        Ok(Some(alloc_map_codec(rt, &mut st, MapCodecData { name: String::new(), codec: codec_id, getter: None })))
+    });
+    for arity in 1..=8_usize {
+        let params = "Lcom/mojang/datafixers/kinds/App;".repeat(arity);
+        let desc = format!("({params})Lcom/mojang/datafixers/Products$P{arity};");
+        reg(loader, state, count, "com/mojang/serialization/codecs/RecordCodecBuilder$Instance", "group", &desc, |state, rt, args| {
+            let _receiver = recv_handle(args)?;
+            let apps = args[1..].to_vec();
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            lock(state).lists.insert(handle.0, apps);
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    for arity in 1..=8_usize {
+        let function_desc = if arity == 1 {
+            "Ljava/util/function/Function;".to_owned()
+        } else if arity == 2 {
+            "Ljava/util/function/BiFunction;".to_owned()
+        } else {
+            format!("Lcom/mojang/datafixers/util/Function{arity};")
+        };
+        let desc = format!("(Lcom/mojang/datafixers/kinds/Applicative;{function_desc})Lcom/mojang/datafixers/kinds/App;");
+        reg(loader, state, count, &format!("com/mojang/datafixers/Products$P{arity}"), "apply", &desc, |state, rt, args| {
+            let products = recv_handle(args)?;
+            let constructor = args.get(2).copied().unwrap_or(JValue::Null);
+            let apps = lock(state).lists.get(&products.0).cloned().unwrap_or_default();
+            let mut fields = Vec::with_capacity(apps.len());
+            for app in apps {
+                let Some(app_handle) = app.as_ref() else { continue; };
+                let props = lock(state).object_props.get(&app_handle.0).cloned().unwrap_or_default();
+                let map_codec_value = props.get("map_codec").copied().unwrap_or(JValue::Null);
+                let getter = props.get("getter").copied().unwrap_or(JValue::Null);
+                let Some(map_handle) = map_codec_value.as_ref() else { continue; };
+                let data = lock(state).map_codecs.get(&map_handle.0).cloned();
+                if let Some(data) = data {
+                    fields.push((data.name, data.codec, getter));
+                }
+            }
+            let mut st = lock(state);
+            Ok(Some(alloc_codec(rt, &mut st, CodecData::Record { fields, constructor })))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/util/StringRepresentable$EnumCodec", "fieldOf", "(Ljava/lang/String;)Lcom/mojang/serialization/MapCodec;", |state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let name = str_arg(rt, args, 1)?;
+        let mut st = lock(state);
+        let codec_id = if st.codecs.contains_key(&receiver.0) {
+            receiver.0
+        } else {
+            alloc_codec(rt, &mut st, CodecData::Primitive("STRING".to_owned())).as_ref().map_or(receiver.0, |h| h.0)
+        };
+        Ok(Some(alloc_map_codec(rt, &mut st, MapCodecData { name, codec: codec_id, getter: None })))
+    });
+    reg(loader, state, count, "net/minecraft/util/StringRepresentable", "fromValues", "(Ljava/util/function/Supplier;)Lcom/mojang/serialization/Codec;", |state, rt, args| {
+        let supplier = args.first().copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let codec = alloc_codec(rt, &mut st, CodecData::Unit(JValue::Null));
+        if let Some(handle) = codec.as_ref() {
+            st.object_props.entry(handle.0).or_default().insert("supplier".to_owned(), supplier);
+        }
+        Ok(Some(codec))
+    });
+    reg(loader, state, count, "com/mojang/datafixers/util/Pair", "<init>", "(Ljava/lang/Object;Ljava/lang/Object;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let first = args.get(1).copied().unwrap_or(JValue::Null);
+        let second = args.get(2).copied().unwrap_or(JValue::Null);
+        lock(state).pairs.insert(handle.0, (first, second));
+        Ok(None)
+    });
+    reg(loader, state, count, "com/mojang/datafixers/util/Pair", "of", "(Ljava/lang/Object;Ljava/lang/Object;)Lcom/mojang/datafixers/util/Pair;", |state, rt, args| {
+        let mut st = lock(state);
+        let pair = alloc_pair(rt, &mut st, args.first().copied().unwrap_or(JValue::Null), args.get(1).copied().unwrap_or(JValue::Null));
+        Ok(Some(pair))
+    });
+    reg(loader, state, count, "com/mojang/datafixers/util/Pair", "getFirst", "()Ljava/lang/Object;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(lock(state).pairs.get(&handle.0).map(|p| p.0).unwrap_or(JValue::Null)))
+    });
+    reg(loader, state, count, "com/mojang/datafixers/util/Pair", "getSecond", "()Ljava/lang/Object;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(lock(state).pairs.get(&handle.0).map(|p| p.1).unwrap_or(JValue::Null)))
+    });
+    reg(loader, state, count, "com/mojang/serialization/DataResult", "success", "(Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;", |state, rt, args| {
+        let mut st = lock(state);
+        Ok(Some(alloc_data_result_ok(rt, &mut st, args.first().copied().unwrap_or(JValue::Null))))
+    });
+    reg(loader, state, count, "com/mojang/serialization/DataResult", "error", "(Ljava/lang/String;)Lcom/mojang/serialization/DataResult;", |state, rt, args| {
+        let message = str_arg(rt, args, 0)?;
+        let mut st = lock(state);
+        Ok(Some(alloc_data_result_err(rt, &mut st, message)))
+    });
+    reg(loader, state, count, "com/mojang/serialization/DataResult", "result", "()Ljava/util/Optional;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let value = lock(state).data_results.get(&handle.0).copied().flatten();
+        let mut st = lock(state);
+        Ok(Some(alloc_optional(rt, &mut st, value)))
+    });
+    reg(loader, state, count, "com/mojang/serialization/DataResult", "getOrThrow", "()Ljava/lang/Object;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        match st.data_results.get(&handle.0).copied().flatten() {
+            Some(value) => Ok(Some(value)),
+            None => {
+                let error = st.object_props.get(&handle.0).and_then(|p| p.get("error")).copied().and_then(|v| heap_string(rt, v)).unwrap_or_else(|| "DataResult error".to_owned());
+                Err(error)
+            }
+        }
+    });
+    reg_ctx(loader, state, count, "com/mojang/serialization/DataResult", "map", "(Ljava/util/function/Function;)Lcom/mojang/serialization/DataResult;", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let function = args.get(1).copied().unwrap_or(JValue::Null);
+        let value = lock(state).data_results.get(&handle.0).copied().flatten();
+        match value {
+            Some(value) => {
+                let mapped = invoke_function(loader, rt, function, value)?;
+                let mut st = lock(state);
+                Ok(Some(alloc_data_result_ok(rt, &mut st, mapped)))
+            }
+            None => {
+                let error = lock(state).object_props.get(&handle.0).and_then(|p| p.get("error")).copied().and_then(|v| heap_string(rt, v)).unwrap_or_else(|| "DataResult error".to_owned());
+                let mut st = lock(state);
+                Ok(Some(alloc_data_result_err(rt, &mut st, error)))
+            }
+        }
+    });
+    reg_ctx(loader, state, count, "com/mojang/serialization/DataResult", "flatMap", "(Ljava/util/function/Function;)Lcom/mojang/serialization/DataResult;", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let function = args.get(1).copied().unwrap_or(JValue::Null);
+        let value = lock(state).data_results.get(&handle.0).copied().flatten();
+        match value {
+            Some(value) => Ok(Some(invoke_function(loader, rt, function, value)?)),
+            None => {
+                let error = lock(state).object_props.get(&handle.0).and_then(|p| p.get("error")).copied().and_then(|v| heap_string(rt, v)).unwrap_or_else(|| "DataResult error".to_owned());
+                let mut st = lock(state);
+                Ok(Some(alloc_data_result_err(rt, &mut st, error)))
+            }
+        }
+    });
+    reg(loader, state, count, "com/mojang/serialization/DynamicOps", "createInt", "(I)Ljava/lang/Object;", |_, _, args| {
+        Ok(Some(JValue::I32(i32_arg(args, 0)?)))
+    });
+    reg(loader, state, count, "com/mojang/serialization/DynamicOps", "createString", "(Ljava/lang/String;)Ljava/lang/Object;", |_, rt, args| {
+        let text = str_arg(rt, args, 0)?;
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(text))))
+    });
+    reg(loader, state, count, "com/mojang/serialization/DynamicOps", "createList", "(Ljava/util/stream/Stream;)Ljava/lang/Object;", |state, rt, args| {
+        let stream_handle = args.first().and_then(|v| v.as_ref());
+        let items = stream_handle.and_then(|h| lock(state).streams.get(&h.0).cloned()).unwrap_or_default();
+        let mut st = lock(state);
+        let list_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        st.lists.insert(list_handle.0, items);
+        Ok(Some(JValue::Ref(list_handle)))
+    });
+    for method in ["getList", "getNumberValue", "getStringValue"] {
+        reg(loader, state, count, "com/mojang/serialization/DynamicOps", method, "(Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;", |state, rt, args| {
+            let value = args.get(1).copied().unwrap_or(JValue::Null);
+            let mut st = lock(state);
+            Ok(Some(alloc_data_result_ok(rt, &mut st, value)))
+        });
+    }
+    reg(loader, state, count, "com/mojang/serialization/MapLike", "get", "(Ljava/lang/String;)Ljava/lang/Object;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key_text = str_arg(rt, args, 1)?;
+        let st = lock(state);
+        let key = {
+            let key_value = JValue::Ref(rt.heap.alloc_string(key_text));
+            key_of(rt, &st, key_value)
+        };
+        Ok(Some(st.maps.get(&handle.0).and_then(|map| map.get(&key)).copied().unwrap_or(JValue::Null)))
+    });
+    reg(loader, state, count, "com/mojang/serialization/RecordBuilder", "add", "(Ljava/lang/String;Ljava/lang/Object;)Lcom/mojang/serialization/RecordBuilder;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key_text = str_arg(rt, args, 1)?;
+        let value = args.get(2).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let key = {
+            let key_value = JValue::Ref(rt.heap.alloc_string(key_text));
+            key_of(rt, &st, key_value)
+        };
+        st.maps.entry(handle.0).or_default().insert(key, value);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/core/HolderLookup$Provider", "createSerializationContext", "(Lcom/mojang/serialization/DynamicOps;)Lnet/minecraft/resources/RegistryOps;", |state, rt, args| {
+        let ops = args.get(1).copied().unwrap_or(JValue::Null);
+        let provider = args.first().copied().unwrap_or(JValue::Null);
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("ops".to_owned(), ops);
+        props.insert("provider".to_owned(), provider);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/resources/RegistryOps", "create", "(Lcom/mojang/serialization/DynamicOps;Lnet/minecraft/core/HolderLookup$Provider;)Lnet/minecraft/resources/RegistryOps;", |state, rt, args| {
+        let ops = args.first().copied().unwrap_or(JValue::Null);
+        let provider = args.get(1).copied().unwrap_or(JValue::Null);
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("ops".to_owned(), ops);
+        props.insert("provider".to_owned(), provider);
+        Ok(Some(JValue::Ref(handle)))
+    });
+
+    // ---- Pack #4: StreamCodec / ByteBufCodecs / ByteBuf NBT + UUID + enum ----
+    let stream_codec_primitive_fields = [
+        ("VAR_INT", "VAR_INT"),
+        ("INT", "INT"),
+        ("VAR_LONG", "VAR_LONG"),
+        ("LONG", "LONG"),
+        ("BOOL", "BOOL"),
+        ("FLOAT", "FLOAT"),
+        ("DOUBLE", "DOUBLE"),
+        ("BYTE", "BYTE"),
+        ("SHORT", "SHORT"),
+        ("STRING_UTF8", "STRING_UTF8"),
+        ("STRING", "STRING"),
+        ("BYTE_ARRAY", "BYTE_ARRAY"),
+        ("COMPOUND_TAG", "COMPOUND_TAG"),
+        ("NBT", "COMPOUND_TAG"),
+        ("UUID", "UUID"),
+    ];
+    for (field, kind) in stream_codec_primitive_fields {
+        let captured = state.clone();
+        let kind_owned = kind.to_owned();
+        loader.register_static_field_factory(
+            "net/minecraft/network/codec/ByteBufCodecs",
+            field,
+            "Lnet/minecraft/network/codec/StreamCodec;",
+            Arc::new(move |rt| {
+                let mut st = lock(&captured);
+                alloc_stream_codec(rt, &mut st, StreamCodecData::Primitive(kind_owned.clone()))
+            }),
+        );
+    }
+    reg(loader, state, count, "net/minecraft/network/codec/ByteBufCodecs", "collection", "(Ljava/util/function/IntFunction;Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;", |state, rt, args| {
+        let factory = args.first().copied().unwrap_or(JValue::Null);
+        let inner = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "ByteBufCodecs.collection inner missing".to_owned())?;
+        let mut st = lock(state);
+        Ok(Some(alloc_stream_codec(rt, &mut st, StreamCodecData::Collection { inner: inner.0, factory: Some(factory) })))
+    });
+    reg(loader, state, count, "net/minecraft/network/codec/ByteBufCodecs", "optional", "(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;", |state, rt, args| {
+        let inner = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "ByteBufCodecs.optional inner missing".to_owned())?;
+        let mut st = lock(state);
+        Ok(Some(alloc_stream_codec(rt, &mut st, StreamCodecData::Optional { inner: inner.0 })))
+    });
+    reg(loader, state, count, "net/minecraft/network/codec/ByteBufCodecs", "list", "(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;", |state, rt, args| {
+        let inner = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "ByteBufCodecs.list inner missing".to_owned())?;
+        let mut st = lock(state);
+        Ok(Some(alloc_stream_codec(rt, &mut st, StreamCodecData::Collection { inner: inner.0, factory: None })))
+    });
+    reg(loader, state, count, "net/minecraft/network/codec/ByteBufCodecs", "fromCodec", "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;", |state, rt, args| {
+        let codec = args.first().and_then(|v| v.as_ref()).map_or(0, |h| h.0);
+        let mut st = lock(state);
+        Ok(Some(alloc_stream_codec(rt, &mut st, StreamCodecData::FromCodec(codec))))
+    });
+    for name in ["registry", "idMapper"] {
+        let desc = if name == "registry" {
+            "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/network/codec/StreamCodec;"
+        } else {
+            "(Lnet/minecraft/core/IdMap;)Lnet/minecraft/network/codec/StreamCodec;"
+        };
+        reg(loader, state, count, "net/minecraft/network/codec/ByteBufCodecs", name, desc, |state, rt, _| {
+            let mut st = lock(state);
+            Ok(Some(alloc_stream_codec(rt, &mut st, StreamCodecData::Unit(JValue::Null))))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/network/codec/StreamCodec", "unit", "(Ljava/lang/Object;)Lnet/minecraft/network/codec/StreamCodec;", |state, rt, args| {
+        let value = args.first().copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        Ok(Some(alloc_stream_codec(rt, &mut st, StreamCodecData::Unit(value))))
+    });
+    reg(loader, state, count, "net/minecraft/network/codec/StreamCodec", "ofMember", "(Ljava/util/function/BiConsumer;Ljava/util/function/Function;)Lnet/minecraft/network/codec/StreamCodec;", |state, rt, args| {
+        let writer = args.first().copied().unwrap_or(JValue::Null);
+        let reader = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        Ok(Some(alloc_stream_codec(rt, &mut st, StreamCodecData::Of { writer, reader })))
+    });
+    reg(loader, state, count, "net/minecraft/network/codec/StreamCodec", "of", "(Ljava/lang/Object;Ljava/lang/Object;)Lnet/minecraft/network/codec/StreamCodec;", |state, rt, args| {
+        let writer = args.first().copied().unwrap_or(JValue::Null);
+        let reader = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        Ok(Some(alloc_stream_codec(rt, &mut st, StreamCodecData::Of { writer, reader })))
+    });
+    reg(loader, state, count, "net/minecraft/network/codec/StreamCodec", "map", "(Ljava/util/function/Function;Ljava/util/function/Function;)Lnet/minecraft/network/codec/StreamCodec;", |state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let forward = args.get(1).copied().unwrap_or(JValue::Null);
+        let backward = args.get(2).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        Ok(Some(alloc_stream_codec(rt, &mut st, StreamCodecData::Map { inner: receiver.0, forward, backward })))
+    });
+    reg_ctx(loader, state, count, "net/minecraft/network/codec/StreamCodec", "encode", "(Ljava/lang/Object;Ljava/lang/Object;)V", |loader, state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let first = args.get(1).copied().unwrap_or(JValue::Null);
+        let second = args.get(2).copied().unwrap_or(JValue::Null);
+        let first_is_buf = first.as_ref().is_some_and(|h| lock(state).byte_bufs.contains_key(&h.0));
+        let (buf_handle, value) = if first_is_buf {
+            (first.as_ref().unwrap(), second)
+        } else {
+            (second.as_ref().ok_or_else(|| "StreamCodec.encode buffer missing".to_owned())?, first)
+        };
+        stream_encode(loader, state, rt, JValue::Ref(receiver), buf_handle, value)?;
+        Ok(None)
+    });
+    reg_ctx(loader, state, count, "net/minecraft/network/codec/StreamCodec", "decode", "(Ljava/lang/Object;)Ljava/lang/Object;", |loader, state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let buf = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "StreamCodec.decode buffer missing".to_owned())?;
+        Ok(Some(stream_decode(loader, state, rt, JValue::Ref(receiver), buf)?))
+    });
+    for arity in 2..=6_usize {
+        let mut desc = "(".to_owned();
+        for _ in 0..arity {
+            desc.push_str("Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/Function;");
+        }
+        match arity {
+            2 => desc.push_str("Ljava/util/function/BiFunction;"),
+            n => desc.push_str(&format!("Lcom/mojang/datafixers/util/Function{n};")),
+        }
+        desc.push_str(")Lnet/minecraft/network/codec/StreamCodec;");
+        reg(loader, state, count, "net/minecraft/network/codec/StreamCodec", "composite", &desc, |state, rt, args| {
+            let mut parts = Vec::new();
+            let mut index = 0_usize;
+            while index + 1 < args.len() {
+                let Some(codec_handle) = args[index].as_ref() else { break; };
+                let getter = args[index + 1];
+                parts.push((codec_handle.0, getter));
+                index += 2;
+            }
+            let ctor = args.last().copied().unwrap_or(JValue::Null);
+            let mut st = lock(state);
+            Ok(Some(alloc_stream_codec(rt, &mut st, StreamCodecData::Composite { parts, ctor })))
+        });
+    }
+    for owner in ["net/minecraft/network/FriendlyByteBuf", "net/minecraft/network/RegistryFriendlyByteBuf"] {
+        reg(loader, state, count, owner, "writeNbt", "(Lnet/minecraft/nbt/Tag;)Lnet/minecraft/network/FriendlyByteBuf;", |state, _rt, args| {
+            let handle = recv_handle(args)?;
+            let tag = args.get(1).copied().unwrap_or(JValue::Null);
+            let text = nbt_stringify(&lock(state), tag);
+            let mut st = lock(state);
+            let buf = st.byte_bufs.entry(handle.0).or_default();
+            buf.write_utf(&text);
+            Ok(Some(JValue::Ref(handle)))
+        });
+        reg(loader, state, count, owner, "readNbt", "()Lnet/minecraft/nbt/CompoundTag;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let text = {
+                let mut st = lock(state);
+                let buf = st.byte_bufs.entry(handle.0).or_default();
+                buf.read_utf()?
+            };
+            let mut parser = SnbtParser { bytes: text.as_bytes(), pos: 0 };
+            let parsed = parser.parse_value().map_err(|err| format!("readNbt: {err}"))?;
+            let mut st = lock(state);
+            let value = parsed_to_nbt(rt, &mut st, &parsed);
+            if value.as_ref().is_some_and(|h| matches!(st.nbt_tags.get(&h.0), Some(NbtTag::Compound(_)))) {
+                return Ok(Some(value));
+            }
+            Ok(Some(alloc_nbt_compound(rt, &mut st)))
+        });
+        reg(loader, state, count, owner, "writeUUID", "(Ljava/util/UUID;)Lnet/minecraft/network/FriendlyByteBuf;", |state, _rt, args| {
+            let handle = recv_handle(args)?;
+            let uuid = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "writeUUID uuid missing".to_owned())?;
+            let (msb, lsb) = uuid_bits(&lock(state), uuid).ok_or_else(|| "writeUUID arg not UUID".to_owned())?;
+            let mut st = lock(state);
+            let buf = st.byte_bufs.entry(handle.0).or_default();
+            buf.data.extend_from_slice(&msb.to_be_bytes());
+            buf.data.extend_from_slice(&lsb.to_be_bytes());
+            Ok(Some(JValue::Ref(handle)))
+        });
+        reg(loader, state, count, owner, "readUUID", "()Ljava/util/UUID;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let (msb, lsb) = {
+                let mut st = lock(state);
+                let buf = st.byte_bufs.entry(handle.0).or_default();
+                let bytes = buf.read_exact(16)?;
+                let msb = i64::from_be_bytes(bytes[0..8].try_into().map_err(|_| "bad uuid".to_owned())?);
+                let lsb = i64::from_be_bytes(bytes[8..16].try_into().map_err(|_| "bad uuid".to_owned())?);
+                (msb, lsb)
+            };
+            let mut st = lock(state);
+            Ok(Some(alloc_uuid(rt, &mut st, msb, lsb)))
+        });
+        reg_ctx(loader, state, count, owner, "writeEnum", "(Ljava/lang/Enum;)Lnet/minecraft/network/FriendlyByteBuf;", |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let enum_value = args.get(1).copied().unwrap_or(JValue::Null);
+            let ordinal = enum_value.as_ref().and_then(|h| lock(state).enums.get(&h.0).map(|e| e.1)).unwrap_or_else(|| {
+                let _ = loader.class_name_of_handle(handle, rt);
+                0
+            });
+            let mut st = lock(state);
+            st.byte_bufs.entry(handle.0).or_default().write_varint(ordinal);
+            Ok(Some(JValue::Ref(handle)))
+        });
+        reg_ctx(loader, state, count, owner, "readEnum", "(Ljava/lang/Class;)Ljava/lang/Enum;", |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let class_handle = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "readEnum class missing".to_owned())?;
+            let ordinal = {
+                let mut st = lock(state);
+                st.byte_bufs.entry(handle.0).or_default().read_varint()?
+            };
+            let class_name = loader.class_name_of_object(class_handle).unwrap_or("java/lang/Enum").to_owned();
+            let values_desc = format!("()[L{class_name};");
+            if let Ok(Some(JValue::Ref(array))) = loader.invoke_static(&class_name, "values", &values_desc, &[], rt)
+                && let Some(value) = array_elem_of(rt, array, ordinal.max(0) as usize)
+            {
+                return Ok(Some(value));
+            }
+            Ok(Some(JValue::Null))
+        });
+        reg_ctx(loader, state, count, owner, "writeCollection", "(Ljava/util/Collection;Lnet/minecraft/network/codec/StreamEncoder;)V", |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let collection = args.get(1).and_then(|v| v.as_ref()).map(|h| list_values(&lock(state), h)).unwrap_or_default();
+            let encoder = args.get(2).copied().unwrap_or(JValue::Null);
+            {
+                let mut st = lock(state);
+                st.byte_bufs.entry(handle.0).or_default().write_varint(collection.len() as i32);
+            }
+            for item in collection {
+                let _ = invoke_object_method(loader, rt, encoder, "encode", "(Ljava/lang/Object;Ljava/lang/Object;)V", &[item, JValue::Ref(handle)]);
+            }
+            Ok(None)
+        });
+        reg_ctx(loader, state, count, owner, "readList", "(Lnet/minecraft/network/codec/StreamDecoder;)Ljava/util/List;", |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let decoder = args.get(1).copied().unwrap_or(JValue::Null);
+            let count = {
+                let mut st = lock(state);
+                st.byte_bufs.entry(handle.0).or_default().read_varint()?
+            };
+            let mut items = Vec::new();
+            for _ in 0..count.max(0) {
+                let item = invoke_object_method(loader, rt, decoder, "decode", "(Ljava/lang/Object;)Ljava/lang/Object;", &[JValue::Ref(handle)])?.unwrap_or(JValue::Null);
+                items.push(item);
+            }
+            let mut st = lock(state);
+            let list_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+            st.lists.insert(list_handle.0, items);
+            Ok(Some(JValue::Ref(list_handle)))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/network/RegistryFriendlyByteBuf", "registryAccess", "()Lnet/minecraft/core/RegistryAccess;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = lock(state).object_props.get(&handle.0).and_then(|p| p.get("registry_access")).copied();
+        if let Some(value) = existing {
+            return Ok(Some(value));
+        }
+        let value = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        lock(state).object_props.entry(handle.0).or_default().insert("registry_access".to_owned(), value);
+        Ok(Some(value))
+    });
+
+    // ---- Pack #4: Guava, Gson, small JDK value types (Color/DecimalFormat) ----
+    // Guava ImmutableList / ImmutableSet / ImmutableCollection / Lists
+    reg(loader, state, count, "com/google/common/collect/ImmutableList", "builder", "()Lcom/google/common/collect/ImmutableList$Builder;", |state, rt, _| {
+        let handle = alloc_bare_object(rt, state, ClassId::OBJECT);
+        lock(state).lists.entry(handle.0).or_default();
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableList", "copyOf", "(Ljava/util/Collection;)Lcom/google/common/collect/ImmutableList;", |state, rt, args| {
+        let items = args.get(1).and_then(|v| v.as_ref()).map(|h| list_values(&lock(state), h)).unwrap_or_default();
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_list(rt, &mut st, items)))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableList", "copyOf", "([Ljava/lang/Object;)Lcom/google/common/collect/ImmutableList;", |state, rt, args| {
+        let items = args.get(1).and_then(|v| v.as_ref()).map(|h| array_values(rt, h)).unwrap_or_default();
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_list(rt, &mut st, items)))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableList", "of", "()Lcom/google/common/collect/ImmutableList;", |state, rt, _| {
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_list(rt, &mut st, Vec::new())))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableList", "of", "(Ljava/lang/Object;)Lcom/google/common/collect/ImmutableList;", |state, rt, args| {
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_list(rt, &mut st, vec![args.first().copied().unwrap_or(JValue::Null)])))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableList", "of", "(Ljava/lang/Object;Ljava/lang/Object;)Lcom/google/common/collect/ImmutableList;", |state, rt, args| {
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_list(rt, &mut st, vec![args[0], args[1]])))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableList", "of", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Lcom/google/common/collect/ImmutableList;", |state, rt, args| {
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_list(rt, &mut st, vec![args[0], args[1], args[2]])))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableList", "iterator", "()Lcom/google/common/collect/UnmodifiableIterator;", |state, rt, args| {
+        let items = list_values(&lock(state), recv_handle(args)?);
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_ITERATOR, 0);
+        lock(state).iterators.insert(handle.0, (items, 0));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableList$Builder", "<init>", "()V", |state, _rt, args| {
+        let handle = recv_handle(args)?;
+        lock(state).lists.entry(handle.0).or_default();
+        Ok(None)
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableList$Builder", "add", "(Ljava/lang/Object;)Lcom/google/common/collect/ImmutableList$Builder;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = args.get(1).copied().unwrap_or(JValue::Null);
+        lock(state).lists.entry(handle.0).or_default().push(value);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableList$Builder", "add", "([Ljava/lang/Object;)Lcom/google/common/collect/ImmutableList$Builder;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let values = args.get(1).and_then(|v| v.as_ref()).map(|h| array_values(rt, h)).unwrap_or_default();
+        lock(state).lists.entry(handle.0).or_default().extend(values);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableList$Builder", "build", "()Lcom/google/common/collect/ImmutableList;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let items = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_list(rt, &mut st, items)))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableSet", "builder", "()Lcom/google/common/collect/ImmutableSet$Builder;", |state, rt, _| {
+        let handle = alloc_bare_object(rt, state, ClassId::OBJECT);
+        lock(state).sets.entry(handle.0).or_default();
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableSet", "of", "()Lcom/google/common/collect/ImmutableSet;", |state, rt, _| {
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_set(rt, &mut st, Vec::new())))
+    });
+    for (desc, varargs) in [
+        ("(Ljava/lang/Object;)", 1_usize),
+        ("(Ljava/lang/Object;Ljava/lang/Object;)", 2),
+        ("(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)", 3),
+        ("(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)", 4),
+    ] {
+        let _ = (desc, varargs);
+    }
+    for (desc, varargs) in [
+        ("(Ljava/lang/Object;)Lcom/google/common/collect/ImmutableSet;", 1_usize),
+        ("(Ljava/lang/Object;Ljava/lang/Object;)Lcom/google/common/collect/ImmutableSet;", 2),
+        ("(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Lcom/google/common/collect/ImmutableSet;", 3),
+        ("(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Lcom/google/common/collect/ImmutableSet;", 4),
+    ] {
+        reg(loader, state, count, "com/google/common/collect/ImmutableSet", "of", desc, move |state, rt, args| {
+            let items: Vec<JValue> = (0..varargs).filter_map(|i| args.get(i).copied()).collect();
+            let mut st = lock(state);
+            Ok(Some(alloc_immutable_set(rt, &mut st, items)))
+        });
+    }
+    reg(loader, state, count, "com/google/common/collect/ImmutableSet", "copyOf", "(Ljava/util/Collection;)Lcom/google/common/collect/ImmutableSet;", |state, rt, args| {
+        let items = args.get(1).and_then(|v| v.as_ref()).map(|h| list_values(&lock(state), h)).unwrap_or_default();
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_set(rt, &mut st, items)))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableSet", "copyOf", "([Ljava/lang/Object;)Lcom/google/common/collect/ImmutableSet;", |state, rt, args| {
+        let items = args.get(1).and_then(|v| v.as_ref()).map(|h| array_values(rt, h)).unwrap_or_default();
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_set(rt, &mut st, items)))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableSet", "iterator", "()Lcom/google/common/collect/UnmodifiableIterator;", |state, rt, args| {
+        let items = set_values(&lock(state), recv_handle(args)?);
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_ITERATOR, 0);
+        lock(state).iterators.insert(handle.0, (items, 0));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableSet$Builder", "<init>", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).sets.entry(handle.0).or_default();
+        Ok(None)
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableSet$Builder", "add", "(Ljava/lang/Object;)Lcom/google/common/collect/ImmutableSet$Builder;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = args.get(1).copied().unwrap_or(JValue::Null);
+        lock(state).sets.entry(handle.0).or_default().push(value);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableSet$Builder", "add", "([Ljava/lang/Object;)Lcom/google/common/collect/ImmutableSet$Builder;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let values = args.get(1).and_then(|v| v.as_ref()).map(|h| array_values(rt, h)).unwrap_or_default();
+        lock(state).sets.entry(handle.0).or_default().extend(values);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableSet$Builder", "build", "()Lcom/google/common/collect/ImmutableSet;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let items = lock(state).sets.get(&handle.0).cloned().unwrap_or_default();
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_set(rt, &mut st, items)))
+    });
+    reg_ctx(loader, state, count, "com/google/common/collect/ImmutableCollection", "forEach", "(Ljava/util/function/Consumer;)V", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let consumer = args.get(1).copied().unwrap_or(JValue::Null);
+        let items = {
+            let st = lock(state);
+            st.lists.get(&handle.0).cloned().or_else(|| st.sets.get(&handle.0).cloned()).unwrap_or_default()
+        };
+        for item in items {
+            invoke_consumer(loader, rt, consumer, item)?;
+        }
+        Ok(None)
+    });
+    reg(loader, state, count, "com/google/common/collect/Lists", "newArrayList", "()Ljava/util/ArrayList;", |state, rt, _| {
+        let handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        lock(state).lists.insert(handle.0, Vec::new());
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/google/common/collect/Lists", "newArrayList", "(Ljava/lang/Iterable;)Ljava/util/ArrayList;", |state, rt, args| {
+        let items = args.get(1).and_then(|v| v.as_ref()).map(|h| list_values(&lock(state), h)).unwrap_or_default();
+        let handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        lock(state).lists.insert(handle.0, items);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/google/common/collect/Lists", "newArrayList", "([Ljava/lang/Object;)Ljava/util/ArrayList;", |state, rt, args| {
+        let items = args.get(1).and_then(|v| v.as_ref()).map(|h| array_values(rt, h)).unwrap_or_default();
+        let handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        lock(state).lists.insert(handle.0, items);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/google/common/collect/Lists", "newArrayList", "(Ljava/lang/Object;)Ljava/util/ArrayList;", |state, rt, args| {
+        let item = args.first().copied().unwrap_or(JValue::Null);
+        let handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        lock(state).lists.insert(handle.0, vec![item]);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    // Guava ImmutableMap + Builder
+    reg(loader, state, count, "com/google/common/collect/ImmutableMap", "builder", "()Lcom/google/common/collect/ImmutableMap$Builder;", |state, rt, _| {
+        let handle = alloc_bare_object(rt, state, ClassId::OBJECT);
+        lock(state).maps.entry(handle.0).or_default();
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableMap", "of", "()Lcom/google/common/collect/ImmutableMap;", |state, rt, _| {
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_map(rt, &mut st, HashMap::new())))
+    });
+    for (desc, pairs) in [
+        ("(Ljava/lang/Object;Ljava/lang/Object;)Lcom/google/common/collect/ImmutableMap;", 1_usize),
+        ("(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Lcom/google/common/collect/ImmutableMap;", 2),
+        ("(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Lcom/google/common/collect/ImmutableMap;", 3),
+    ] {
+        reg(loader, state, count, "com/google/common/collect/ImmutableMap", "of", desc, move |state, rt, args| {
+            let mut map = HashMap::new();
+            for index in 0..pairs {
+                let Some(key_value) = args.get(index * 2).copied() else { break; };
+                let value = args.get(index * 2 + 1).copied().unwrap_or(JValue::Null);
+                let st = lock(state);
+                let key = key_of(rt, &st, key_value);
+                drop(st);
+                map.insert(key, value);
+            }
+            let mut st = lock(state);
+            Ok(Some(alloc_immutable_map(rt, &mut st, map)))
+        });
+    }
+    for method in ["get", "containsKey", "isEmpty", "size", "keySet", "values", "entrySet", "forEach"] {
+        let (desc, kind) = match method {
+            "get" => ("(Ljava/lang/Object;)Ljava/lang/Object;", "get"),
+            "containsKey" => ("(Ljava/lang/Object;)Z", "contains"),
+            "isEmpty" => ("()Z", "empty"),
+            "size" => ("()I", "size"),
+            "keySet" => ("()Lcom/google/common/collect/ImmutableSet;", "keys"),
+            "values" => ("()Lcom/google/common/collect/ImmutableCollection;", "values"),
+            "entrySet" => ("()Lcom/google/common/collect/ImmutableSet;", "entries"),
+            _ => ("(Ljava/util/function/BiConsumer;)V", "foreach"),
+        };
+        if method == "forEach" {
+            reg_ctx(loader, state, count, "com/google/common/collect/ImmutableMap", method, desc, |loader, state, rt, args| {
+                let handle = recv_handle(args)?;
+                let consumer = args.get(1).copied().unwrap_or(JValue::Null);
+                let entries: Vec<(JValue, JValue)> = {
+                    let map = {
+                        let st = lock(state);
+                        map_string_values(&st, handle)
+                    };
+                    let mut st = lock(state);
+                    let mut out = Vec::new();
+                    for (k, v) in map {
+                        let key = decode_map_key(rt, &mut st, &k);
+                        out.push((key, v));
+                    }
+                    out
+                };
+                for (key, value) in entries {
+                    invoke_object_method(loader, rt, consumer, "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", &[key, value])?;
+                }
+                Ok(None)
+            });
+        } else {
+            reg(loader, state, count, "com/google/common/collect/ImmutableMap", method, desc, move |state, rt, args| {
+                let handle = recv_handle(args)?;
+                let mut st = lock(state);
+                let map = st.maps.get(&handle.0).cloned().unwrap_or_default();
+                match kind {
+                    "get" => {
+                        let key = key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null));
+                        Ok(Some(map.get(&key).copied().unwrap_or(JValue::Null)))
+                    }
+                    "contains" => {
+                        let key = key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null));
+                        Ok(Some(JValue::I32(i32::from(map.contains_key(&key)))))
+                    }
+                    "empty" => Ok(Some(JValue::I32(i32::from(map.is_empty())))),
+                    "size" => Ok(Some(JValue::I32(map.len() as i32))),
+                    "keys" => {
+                        let mut keys = map.keys().cloned().collect::<Vec<_>>();
+                        keys.sort();
+                        let mut values = Vec::with_capacity(keys.len());
+                        for key in keys { values.push(decode_map_key(rt, &mut st, &key)); }
+                        Ok(Some(alloc_immutable_set(rt, &mut st, values)))
+                    }
+                    "values" => Ok(Some(alloc_immutable_list(rt, &mut st, map.values().copied().collect()))),
+                    "entries" => {
+                        let entries = map_entry_values(rt, &mut st, &map);
+                        Ok(Some(alloc_immutable_set(rt, &mut st, entries)))
+                    }
+                    _ => Ok(Some(JValue::Null)),
+                }
+            });
+        }
+    }
+    reg(loader, state, count, "com/google/common/collect/ImmutableMap$Builder", "<init>", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).maps.entry(handle.0).or_default();
+        Ok(None)
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableMap$Builder", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Lcom/google/common/collect/ImmutableMap$Builder;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key_value = args.get(1).copied().unwrap_or(JValue::Null);
+        let value = args.get(2).copied().unwrap_or(JValue::Null);
+        let key = {
+            let st = lock(state);
+            key_of(rt, &st, key_value)
+        };
+        lock(state).maps.entry(handle.0).or_default().insert(key, value);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/google/common/collect/ImmutableMap$Builder", "build", "()Lcom/google/common/collect/ImmutableMap;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let map = lock(state).maps.get(&handle.0).cloned().unwrap_or_default();
+        let mut st = lock(state);
+        Ok(Some(alloc_immutable_map(rt, &mut st, map)))
+    });
+    // Guava Multimap / MultimapBuilder
+    reg(loader, state, count, "com/google/common/collect/MultimapBuilder", "hashKeys", "()Lcom/google/common/collect/MultimapBuilder$MultimapBuilderWithKeys;", |state, rt, _| {
+        let handle = alloc_bare_object(rt, state, SHIM_CLASS_MULTIMAP);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    for owner in ["com/google/common/collect/MultimapBuilder$MultimapBuilderWithKeys", "com/google/common/collect/MultimapBuilder$ListMultimapBuilder"] {
+        reg(loader, state, count, owner, "arrayListValues", "()Lcom/google/common/collect/MultimapBuilder$ListMultimapBuilder;", |state, rt, args| {
+            let receiver = args.first().and_then(|v| v.as_ref()).unwrap_or_else(|| alloc_bare_object(rt, state, SHIM_CLASS_MULTIMAP));
+            Ok(Some(JValue::Ref(receiver)))
+        });
+        reg(loader, state, count, owner, "build", "()Lcom/google/common/collect/ListMultimap;", |state, rt, args| {
+            let receiver = args.first().map_or_else(|| JValue::Ref(alloc_bare_object(rt, state, SHIM_CLASS_MULTIMAP)), |v| *v);
+            if let Some(h) = receiver.as_ref() {
+                lock(state).maps.entry(h.0).or_default();
+            }
+            Ok(Some(receiver))
+        });
+    }
+    reg(loader, state, count, "com/google/common/collect/Multimap", "put", "(Ljava/lang/Object;Ljava/lang/Object;)Z", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = {
+            let st = lock(state);
+            key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null))
+        };
+        let value = args.get(2).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let list_key = format!("mlist:{key}");
+        let list_handle = if let Some(existing) = st.maps.get(&handle.0).and_then(|m| m.get(&list_key)).and_then(|v| v.as_ref()) {
+            existing
+        } else {
+            let h = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+            st.lists.entry(h.0).or_default();
+            st.maps.entry(handle.0).or_default().insert(list_key, JValue::Ref(h));
+            h
+        };
+        st.lists.entry(list_handle.0).or_default().push(value);
+        st.maps.entry(handle.0).or_default().insert(key, JValue::Ref(list_handle));
+        Ok(Some(JValue::I32(1)))
+    });
+    reg(loader, state, count, "com/google/common/collect/Multimap", "get", "(Ljava/lang/Object;)Ljava/util/Collection;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = {
+            let st = lock(state);
+            key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null))
+        };
+        let mut st = lock(state);
+        if let Some(existing) = st.maps.get(&handle.0).and_then(|m| m.get(&key)).copied() {
+            return Ok(Some(existing));
+        }
+        let h = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        st.lists.entry(h.0).or_default();
+        st.maps.entry(handle.0).or_default().insert(key, JValue::Ref(h));
+        Ok(Some(JValue::Ref(h)))
+    });
+    reg(loader, state, count, "com/google/common/collect/Multimap", "keySet", "()Ljava/util/Set;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        let keys: Vec<String> = st.maps.get(&handle.0).map(|m| m.keys().filter(|k| !k.starts_with("mlist:")).cloned().collect()).unwrap_or_default();
+        drop(st);
+        let mut st = lock(state);
+        let mut values = Vec::new();
+        for key in keys { values.push(decode_map_key(rt, &mut st, &key)); }
+        Ok(Some(alloc_hash_set(rt, &mut st, values)))
+    });
+    // Guava BiMap / HashBiMap (backed by generic map state; inverse swaps keys/values)
+    reg(loader, state, count, "com/google/common/collect/HashBiMap", "create", "()Lcom/google/common/collect/HashBiMap;", |state, rt, _| {
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_MAP, 0);
+        lock(state).maps.entry(handle.0).or_default();
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/google/common/collect/HashBiMap", "create", "(Ljava/util/Map;)Lcom/google/common/collect/HashBiMap;", |state, rt, args| {
+        let map = args.get(1).and_then(|v| v.as_ref()).map(|h| map_string_values(&lock(state), h)).unwrap_or_default();
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_MAP, 0);
+        lock(state).maps.insert(handle.0, map);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/google/common/collect/BiMap", "inverse", "()Lcom/google/common/collect/BiMap;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let old = st.maps.get(&handle.0).cloned().unwrap_or_default();
+        let mut inverse = HashMap::new();
+        for (key, value) in old {
+            let decoded_key = decode_map_key(rt, &mut st, &key);
+            let value_key = key_of(rt, &st, value);
+            inverse.insert(value_key, decoded_key);
+        }
+        let new_handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_MAP, 0);
+        st.maps.insert(new_handle.0, inverse);
+        Ok(Some(JValue::Ref(new_handle)))
+    });
+    // Preconditions / Suppliers
+    for (name, desc) in [
+        ("checkNotNull", "(Ljava/lang/Object;)Ljava/lang/Object;"),
+        ("checkNotNull", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
+        ("checkNotNull", "(Ljava/lang/Object;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;"),
+    ] {
+        reg(loader, state, count, "com/google/common/base/Preconditions", name, desc, |_, _, args| {
+            let value = args.first().copied().unwrap_or(JValue::Null);
+            if is_null_value(value) {
+                return Err("Preconditions.checkNotNull failed".to_owned());
+            }
+            Ok(Some(value))
+        });
+    }
+    for (name, desc) in [
+        ("checkArgument", "(Z)V"),
+        ("checkArgument", "(ZLjava/lang/Object;)V"),
+        ("checkArgument", "(ZLjava/lang/String;[Ljava/lang/Object;)V"),
+        ("checkState", "(Z)V"),
+        ("checkState", "(ZLjava/lang/Object;)V"),
+        ("checkState", "(ZLjava/lang/String;[Ljava/lang/Object;)V"),
+    ] {
+        reg(loader, state, count, "com/google/common/base/Preconditions", name, desc, |_, _, args| {
+            if !bool_arg(args, 0) {
+                return Err("Preconditions check failed".to_owned());
+            }
+            Ok(None)
+        });
+    }
+    reg(loader, state, count, "com/google/common/base/Suppliers", "memoize", "(Lcom/google/common/base/Supplier;)Lcom/google/common/base/Supplier;", |state, rt, args| {
+        let inner = args.first().copied().unwrap_or(JValue::Null);
+        let handle = alloc_bare_object(rt, state, ClassId::OBJECT);
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("supplier".to_owned(), inner);
+        props.insert("memoized".to_owned(), JValue::I32(0));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg_ctx(loader, state, count, "com/google/common/base/Supplier", "get", "()Ljava/lang/Object;", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (inner, cached) = {
+            let st = lock(state);
+            let props = st.object_props.get(&handle.0);
+            let inner = props.and_then(|p| p.get("supplier")).copied();
+            let cached = props.and_then(|p| p.get("memoized")).copied();
+            (inner, cached)
+        };
+        if let Some(inner) = inner {
+            if cached.is_some_and(truthy) {
+                let st = lock(state);
+                if let Some(value) = st.object_props.get(&handle.0).and_then(|p| p.get("value")).copied() {
+                    return Ok(Some(value));
+                }
+            }
+            let value = invoke_object_method(loader, rt, inner, "get", "()Ljava/lang/Object;", &[])?.unwrap_or(JValue::Null);
+            let mut st = lock(state);
+            let props = st.object_props.entry(handle.0).or_default();
+            props.insert("value".to_owned(), value);
+            props.insert("memoized".to_owned(), JValue::I32(1));
+            return Ok(Some(value));
+        }
+        let st = lock(state);
+        let inner = st.object_props.get(&handle.0).and_then(|p| p.get("supplier")).copied().unwrap_or(JValue::Null);
+        drop(st);
+        invoke_object_method(loader, rt, inner, "get", "()Ljava/lang/Object;", &[])
+    });
+    // Gson
+    reg(loader, state, count, "com/google/gson/JsonObject", "<init>", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).maps.entry(handle.0).or_default();
+        lock(state).object_props.entry(handle.0).or_default().insert("json_kind".to_owned(), JValue::I32(0));
+        Ok(None)
+    });
+    for (method, desc, is_array) in [
+        ("getAsJsonObject", "(Ljava/lang/String;)Lcom/google/gson/JsonObject;", false),
+        ("getAsJsonArray", "(Ljava/lang/String;)Lcom/google/gson/JsonArray;", true),
+        ("get", "(Ljava/lang/String;)Lcom/google/gson/JsonElement;", false),
+        ("has", "(Ljava/lang/String;)Z", false),
+        ("add", "(Ljava/lang/String;Lcom/google/gson/JsonElement;)V", false),
+        ("addProperty", "(Ljava/lang/String;Ljava/lang/String;)V", false),
+        ("addProperty", "(Ljava/lang/String;Ljava/lang/Number;)V", false),
+    ] {
+        reg(loader, state, count, "com/google/gson/JsonObject", method, desc, move |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let key = str_arg(rt, args, 1)?;
+            let key_value = JValue::Ref(rt.heap.alloc_string(key.clone()));
+            if method == "has" {
+                let st = lock(state);
+                let k = key_of(rt, &st, key_value);
+                return Ok(Some(JValue::I32(i32::from(st.maps.get(&handle.0).is_some_and(|m| m.contains_key(&k))))));
+            }
+            let mut st = lock(state);
+            let k = key_of(rt, &st, key_value);
+            if method == "add" || method == "addProperty" {
+                let value = args.get(2).copied().unwrap_or(JValue::Null);
+                st.maps.entry(handle.0).or_default().insert(k, value);
+                return Ok(None);
+            }
+            let existing = st.maps.get(&handle.0).and_then(|m| m.get(&k)).copied();
+            if let Some(value) = existing {
+                if method == "getAsJsonObject" || method == "getAsJsonArray" {
+                    return Ok(Some(value));
+                }
+                return Ok(Some(value));
+            }
+            let child = if is_array || method == "getAsJsonArray" {
+                let h = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_LIST, 0);
+                st.lists.entry(h.0).or_default();
+                JValue::Ref(h)
+            } else {
+                let h = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_MAP, 0);
+                st.maps.entry(h.0).or_default();
+                JValue::Ref(h)
+            };
+            st.maps.entry(handle.0).or_default().insert(k, child);
+            Ok(Some(child))
+        });
+    }
+    reg_ctx(loader, state, count, "com/google/gson/JsonObject", "entrySet", "()Ljava/util/Set;", |_, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let map = st.maps.get(&handle.0).cloned().unwrap_or_default();
+        let entries = map_entry_values(rt, &mut st, &map);
+        Ok(Some(alloc_hash_set(rt, &mut st, entries)))
+    });
+    reg(loader, state, count, "com/google/gson/JsonObject", "toString", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(stringify(rt, &st, JValue::Ref(handle))))))
+    });
+    reg(loader, state, count, "com/google/gson/JsonArray", "iterator", "()Ljava/util/Iterator;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let items = list_values(&lock(state), handle);
+        let iterator = rt.heap.alloc_instance(SHIM_CLASS_ITERATOR, 0);
+        lock(state).iterators.insert(iterator.0, (items, 0));
+        Ok(Some(JValue::Ref(iterator)))
+    });
+    reg(loader, state, count, "com/google/gson/JsonArray", "getAsString", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(stringify(rt, &st, JValue::Ref(handle))))))
+    });
+    reg(loader, state, count, "com/google/gson/JsonArray", "size", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I32(list_values(&lock(state), handle).len() as i32)))
+    });
+    reg_ctx(loader, state, count, "com/google/gson/JsonElement", "getAsString", "()Ljava/lang/String;", |_, state, rt, args| {
+        let value = args.first().copied().unwrap_or(JValue::Null);
+        let st = lock(state);
+        let text = if let Some(handle) = value.as_ref() {
+            if rt.heap.class_id_of(handle) == Some(crate::heap::CLASS_STRING) {
+                rt.heap.java_string(handle).ok().map(ToOwned::to_owned).unwrap_or_default()
+            } else {
+                stringify(rt, &st, value)
+            }
+        } else {
+            match value { JValue::I32(v) => v.to_string(), JValue::I64(v) => v.to_string(), JValue::F64(v) => v.to_string(), _ => "null".to_owned() }
+        };
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(text))))
+    });
+    for cust in ["com/google/gson/JsonPrimitive", "com/google/gson/JsonNull", "com/google/gson/JsonElement"] {
+        reg(loader, state, count, cust, "getAsInt", "()I", |_state, rt, args| {
+            let value = args.first().copied().unwrap_or(JValue::Null);
+            if let JValue::Ref(handle) = value
+                && rt.heap.class_id_of(handle) == Some(crate::heap::CLASS_STRING)
+                && let Ok(text) = rt.heap.java_string(handle)
+                && let Ok(v) = text.trim().parse::<i32>()
+            {
+                return Ok(Some(JValue::I32(v)));
+            }
+            Ok(Some(JValue::I32(value.as_i32().unwrap_or(0))))
+        });
+    }
+    reg_ctx(loader, state, count, "com/google/gson/JsonDeserializationContext", "deserialize", "(Lcom/google/gson/JsonElement;Ljava/lang/reflect/Type;)Ljava/lang/Object;", |_, _, rt, args| {
+        let value = args.get(1).copied().unwrap_or(JValue::Null);
+        let text = heap_string(rt, value).unwrap_or_default();
+        let converted = if let Ok(v) = text.trim().parse::<i32>() { JValue::I32(v) } else if let Ok(v) = text.trim().parse::<i64>() { JValue::I64(v) } else if let Ok(v) = text.trim().parse::<f64>() { JValue::F64(v) } else { value };
+        Ok(Some(converted))
+    });
+    for owner in ["com/google/gson/JsonParseException", "java/text/ParseException"] {
+        reg(loader, state, count, owner, "<init>", "(Ljava/lang/String;)V", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let message = exception_message_arg(rt, args, 1);
+            lock(state).exceptions.insert(handle.0, (owner.to_owned(), message));
+            Ok(None)
+        });
+    }
+    // Fastutil collections backed by the same real list/set/map state
+    reg(loader, state, count, "it/unimi/dsi/fastutil/ints/Int2ObjectOpenHashMap", "<init>", "()V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        lock(state).maps.entry(handle.0).or_default();
+        let _ = rt;
+        Ok(None)
+    });
+    reg(loader, state, count, "it/unimi/dsi/fastutil/ints/Int2ObjectOpenHashMap", "<init>", "(I)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).maps.entry(handle.0).or_default();
+        Ok(None)
+    });
+    reg(loader, state, count, "it/unimi/dsi/fastutil/ints/Int2ObjectArrayMap", "<init>", "()V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        lock(state).maps.entry(handle.0).or_default();
+        let _ = rt;
+        Ok(None)
+    });
+    for owner in ["it/unimi/dsi/fastutil/ints/Int2ObjectOpenHashMap", "it/unimi/dsi/fastutil/ints/Int2ObjectArrayMap", "it/unimi/dsi/fastutil/ints/Int2ObjectMap"] {
+        for (name, desc) in [
+            ("get", "(I)Ljava/lang/Object;"),
+            ("getOrDefault", "(ILjava/lang/Object;)Ljava/lang/Object;"),
+            ("containsKey", "(I)Z"),
+            ("remove", "(I)Ljava/lang/Object;"),
+            ("size", "()I"),
+            ("isEmpty", "()Z"),
+            ("clear", "()V"),
+            ("keySet", "()Lit/unimi/dsi/fastutil/ints/IntSet;"),
+            ("values", "()Lit/unimi/dsi/fastutil/objects/ObjectCollection;"),
+            ("put", "(ILjava/lang/Object;)Ljava/lang/Object;"),
+            ("computeIfAbsent", "(ILjava/util/function/IntFunction;)Ljava/lang/Object;"),
+            ("compute", "(ILjava/util/function/BiFunction;)Ljava/lang/Object;"),
+            ("merge", "(ILjava/lang/Object;Ljava/util/function/BiFunction;)Ljava/lang/Object;"),
+            ("forEach", "(Ljava/util/function/BiConsumer;)V"),
+            ("int2ObjectEntrySet", "()Ljava/util/Set;"),
+        ] {
+            if matches!(name, "computeIfAbsent" | "compute" | "merge" | "forEach") {
+                let method_name = name.to_owned();
+                reg_ctx(loader, state, count, owner, name, desc, move |loader, state, rt, args| {
+                    let handle = recv_handle(args)?;
+                    let int_key = i32_arg(args, 1)?;
+                    let key = format!("i:{int_key}");
+                    match method_name.as_str() {
+                        "computeIfAbsent" => {
+                            let existing = lock(state).maps.get(&handle.0).and_then(|m| m.get(&key)).copied();
+                            if let Some(value) = existing { return Ok(Some(value)); }
+                            let function = args.get(2).copied().unwrap_or(JValue::Null);
+                            let value = invoke_int_function(loader, rt, function, int_key)?;
+                            lock(state).maps.entry(handle.0).or_default().insert(key, value);
+                            Ok(Some(value))
+                        }
+                        "compute" => {
+                            let old = lock(state).maps.get(&handle.0).and_then(|m| m.get(&key)).copied().unwrap_or(JValue::Null);
+                            let function = args.get(2).copied().unwrap_or(JValue::Null);
+                            let value = invoke_bifunction(loader, rt, function, JValue::I32(int_key), old)?;
+                            if is_null_value(value) { lock(state).maps.entry(handle.0).or_default().remove(&key); } else { lock(state).maps.entry(handle.0).or_default().insert(key, value); }
+                            Ok(Some(value))
+                        }
+                        "merge" => {
+                            let old = lock(state).maps.get(&handle.0).and_then(|m| m.get(&key)).copied().unwrap_or(JValue::Null);
+                            let incoming = args.get(2).copied().unwrap_or(JValue::Null);
+                            let function = args.get(3).copied().unwrap_or(JValue::Null);
+                            let value = if is_null_value(old) { incoming } else { invoke_bifunction(loader, rt, function, old, incoming)? };
+                            lock(state).maps.entry(handle.0).or_default().insert(key, value);
+                            Ok(Some(value))
+                        }
+                        _ => {
+                            let consumer = args.get(2).copied().unwrap_or(JValue::Null);
+                            let entries: Vec<(String, JValue)> = lock(state).maps.get(&handle.0).map(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect()).unwrap_or_default();
+                            for (k, v) in entries {
+                                if let Some(rest) = k.strip_prefix("i:")
+                                    && let Ok(num) = rest.parse::<i32>() {
+                                        invoke_object_method(loader, rt, consumer, "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", &[JValue::I32(num), v])?;
+                                    }
+                            }
+                            Ok(None)
+                        }
+                    }
+                });
+            } else {
+                reg(loader, state, count, owner, name, desc, move |state, rt, args| {
+                    let handle = recv_handle(args)?;
+                    let int_key = match name {
+                        "size" | "isEmpty" | "clear" | "keySet" | "values" | "int2ObjectEntrySet" => -1,
+                        _ => i32_arg(args, 1)?,
+                    };
+                    let key = format!("i:{int_key}");
+                    let mut st = lock(state);
+                    match name {
+                        "get" | "getOrDefault" => {
+                            let existing = st.maps.get(&handle.0).and_then(|m| m.get(&key)).copied();
+                            let value = if existing.is_none() && name == "getOrDefault" { args.get(2).copied().unwrap_or(JValue::Null) } else { existing.unwrap_or(JValue::Null) };
+                            Ok(Some(value))
+                        }
+                        "containsKey" => Ok(Some(JValue::I32(i32::from(st.maps.get(&handle.0).is_some_and(|m| m.contains_key(&key)))))),
+                        "remove" => Ok(Some(st.maps.entry(handle.0).or_default().remove(&key).unwrap_or(JValue::Null))),
+                        "put" => {
+                            let value = args.get(2).copied().unwrap_or(JValue::Null);
+                            let old = st.maps.entry(handle.0).or_default().insert(key, value).unwrap_or(JValue::Null);
+                            Ok(Some(old))
+                        }
+                        "size" => Ok(Some(JValue::I32(st.maps.get(&handle.0).map_or(0, |m| m.len() as i32)))),
+                        "isEmpty" => Ok(Some(JValue::I32(i32::from(st.maps.get(&handle.0).is_none_or(|m| m.is_empty()))))),
+                        "clear" => { st.maps.entry(handle.0).or_default().clear(); Ok(None) }
+                        "keySet" => {
+                            let keys: Vec<i32> = st.maps.get(&handle.0).map(|m| m.keys().filter_map(|k| k.strip_prefix("i:").and_then(|v| v.parse().ok())).collect()).unwrap_or_default();
+                            let values: Vec<JValue> = keys.into_iter().map(JValue::I32).collect();
+                            let h = rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
+                            st.sets.insert(h.0, values);
+                            Ok(Some(JValue::Ref(h)))
+                        }
+                        "values" => {
+                            let values: Vec<JValue> = st.maps.get(&handle.0).map(|m| m.values().copied().collect()).unwrap_or_default();
+                            let h = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+                            st.lists.insert(h.0, values);
+                            Ok(Some(JValue::Ref(h)))
+                        }
+                        "int2ObjectEntrySet" => {
+                            let map = st.maps.get(&handle.0).cloned().unwrap_or_default();
+                            let entries = map_entry_values(rt, &mut st, &map);
+                            let h = rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
+                            st.sets.insert(h.0, entries);
+                            Ok(Some(JValue::Ref(h)))
+                        }
+                        _ => Ok(Some(JValue::Null)),
+                    }
+                });
+            }
+        }
+    }
+    reg(loader, state, count, "it/unimi/dsi/fastutil/objects/Object2IntOpenHashMap", "<init>", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).maps.entry(handle.0).or_default();
+        Ok(None)
+    });
+    reg(loader, state, count, "it/unimi/dsi/fastutil/objects/Object2IntOpenHashMap", "<init>", "(I)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).maps.entry(handle.0).or_default();
+        Ok(None)
+    });
+    for owner in ["it/unimi/dsi/fastutil/objects/Object2IntOpenHashMap", "it/unimi/dsi/fastutil/objects/Object2IntMap"] {
+        reg(loader, state, count, owner, "put", "(Ljava/lang/Object;I)I", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let key = { let st = lock(state); key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null)) };
+            let value = args.get(2).copied().unwrap_or(JValue::I32(0));
+            let old = lock(state).maps.entry(handle.0).or_default().insert(key, value).unwrap_or(JValue::I32(0));
+            Ok(Some(old))
+        });
+        reg(loader, state, count, owner, "getInt", "(Ljava/lang/Object;)I", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let key = { let st = lock(state); key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null)) };
+            Ok(Some(lock(state).maps.get(&handle.0).and_then(|m| m.get(&key)).copied().unwrap_or(JValue::I32(0))))
+        });
+        reg(loader, state, count, owner, "getOrDefault", "(Ljava/lang/Object;I)I", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let key = { let st = lock(state); key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null)) };
+            let default = args.get(2).copied().unwrap_or(JValue::I32(0));
+            Ok(Some(lock(state).maps.get(&handle.0).and_then(|m| m.get(&key)).copied().unwrap_or(default)))
+        });
+        reg(loader, state, count, owner, "containsKey", "(Ljava/lang/Object;)Z", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let key = { let st = lock(state); key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null)) };
+            Ok(Some(JValue::I32(i32::from(lock(state).maps.get(&handle.0).is_some_and(|m| m.contains_key(&key))))))
+        });
+        reg(loader, state, count, owner, "size", "()I", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(JValue::I32(lock(state).maps.get(&handle.0).map_or(0, |m| m.len() as i32))))
+        });
+        reg(loader, state, count, owner, "isEmpty", "()Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(JValue::I32(i32::from(lock(state).maps.get(&handle.0).is_none_or(|m| m.is_empty())))))
+        });
+        reg(loader, state, count, owner, "removeInt", "(Ljava/lang/Object;)I", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let key = { let st = lock(state); key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null)) };
+            Ok(Some(lock(state).maps.entry(handle.0).or_default().remove(&key).unwrap_or(JValue::I32(0))))
+        });
+        reg_ctx(loader, state, count, owner, "addTo", "(Ljava/lang/Object;I)I", |_, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let key = { let st = lock(state); key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null)) };
+            let delta = i32_arg(args, 2)?;
+            let existing = lock(state).maps.get(&handle.0).and_then(|m| m.get(&key)).and_then(|v| v.as_i32()).unwrap_or(0);
+            let updated = existing + delta;
+            lock(state).maps.entry(handle.0).or_default().insert(key, JValue::I32(updated));
+            Ok(Some(JValue::I32(updated)))
+        });
+    }
+    reg(loader, state, count, "it/unimi/dsi/fastutil/objects/ObjectArrayList", "<init>", "()V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        lock(state).lists.entry(handle.0).or_default();
+        let _ = rt;
+        Ok(None)
+    });
+    reg(loader, state, count, "it/unimi/dsi/fastutil/objects/ObjectArrayList", "<init>", "(I)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).lists.entry(handle.0).or_default();
+        Ok(None)
+    });
+    reg(loader, state, count, "it/unimi/dsi/fastutil/objects/ObjectArrayList", "<init>", "(Ljava/util/Collection;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let items = args.get(1).and_then(|v| v.as_ref()).map(|h| list_values(&lock(state), h)).unwrap_or_default();
+        lock(state).lists.insert(handle.0, items);
+        Ok(None)
+    });
+    for owner in ["it/unimi/dsi/fastutil/objects/ObjectArrayList", "it/unimi/dsi/fastutil/objects/ObjectList"] {
+        reg(loader, state, count, owner, "add", "(Ljava/lang/Object;)Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            lock(state).lists.entry(handle.0).or_default().push(args.get(1).copied().unwrap_or(JValue::Null));
+            Ok(Some(JValue::I32(1)))
+        });
+        reg(loader, state, count, owner, "get", "(I)Ljava/lang/Object;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let index = i32_arg(args, 1)?.max(0) as usize;
+            Ok(Some(lock(state).lists.get(&handle.0).and_then(|l| l.get(index)).copied().unwrap_or(JValue::Null)))
+        });
+        reg(loader, state, count, owner, "size", "()I", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(JValue::I32(lock(state).lists.get(&handle.0).map_or(0, |l| l.len() as i32))))
+        });
+        reg(loader, state, count, owner, "isEmpty", "()Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(JValue::I32(i32::from(lock(state).lists.get(&handle.0).is_none_or(|l| l.is_empty())))))
+        });
+    }
+    reg(loader, state, count, "it/unimi/dsi/fastutil/objects/ObjectOpenHashSet", "<init>", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).sets.entry(handle.0).or_default();
+        Ok(None)
+    });
+    reg(loader, state, count, "it/unimi/dsi/fastutil/objects/ObjectOpenHashSet", "<init>", "(I)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).sets.entry(handle.0).or_default();
+        Ok(None)
+    });
+    for owner in ["it/unimi/dsi/fastutil/objects/ObjectOpenHashSet", "it/unimi/dsi/fastutil/objects/ObjectSet"] {
+        reg(loader, state, count, owner, "add", "(Ljava/lang/Object;)Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(1).copied().unwrap_or(JValue::Null);
+            lock(state).sets.entry(handle.0).or_default().push(value);
+            Ok(Some(JValue::I32(1)))
+        });
+        reg(loader, state, count, owner, "contains", "(Ljava/lang/Object;)Z", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(1).copied().unwrap_or(JValue::Null);
+            let st = lock(state);
+            let found = set_values(&st, handle).iter().any(|item| values_equal(rt, &st, *item, value));
+            Ok(Some(JValue::I32(i32::from(found))))
+        });
+        reg(loader, state, count, owner, "size", "()I", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(JValue::I32(lock(state).sets.get(&handle.0).map_or(0, |s| s.len() as i32))))
+        });
+    }
+    // SLF4J logger
+    reg(loader, state, count, "org/slf4j/LoggerFactory", "getLogger", "(Ljava/lang/String;)Lorg/slf4j/Logger;", |state, rt, args| {
+        let name = str_arg(rt, args, 0).unwrap_or_default();
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_LOGGER, 0);
+        lock(state).loggers.insert(handle.0, name);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg_ctx(loader, state, count, "org/slf4j/LoggerFactory", "getLogger", "(Ljava/lang/Class;)Lorg/slf4j/Logger;", |loader, state, rt, args| {
+        let class_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "getLogger class missing".to_owned())?;
+        let name = loader.class_name_of_object(class_handle).map(ToOwned::to_owned).unwrap_or_else(|| loader.class_name_of_handle(class_handle, rt).unwrap_or_else(|| "logger".to_owned()));
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_LOGGER, 0);
+        lock(state).loggers.insert(handle.0, name);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    for method in ["info", "warn", "error", "debug", "trace"] {
+        for desc in [
+            "(Ljava/lang/String;)V",
+            "(Ljava/lang/String;Ljava/lang/Object;)V",
+            "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V",
+            "(Ljava/lang/String;[Ljava/lang/Object;)V",
+            "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+            "(Lorg/slf4j/Marker;Ljava/lang/String;)V",
+        ] {
+            reg(loader, state, count, "org/slf4j/Logger", method, desc, |state, rt, args| {
+                let handle = recv_handle(args)?;
+                let message = args.get(1).and_then(|v| heap_string(rt, *v)).unwrap_or_default();
+                let mut st = lock(state);
+                st.properties.insert(handle.0, message);
+                Ok(None)
+            });
+            reg(loader, state, count, "org/apache/logging/log4j/Logger", method, desc, |_, _, _| Ok(None));
+        }
+        for desc in ["()Z", "(Lorg/slf4j/Marker;)Z"] {
+            reg(loader, state, count, "org/slf4j/Logger", &format!("is{}Enabled", {
+                let mut chars = method.chars();
+                let first = chars.next().unwrap_or_default().to_ascii_uppercase();
+                format!("{first}{}", chars.as_str())
+            }), desc, |_, _, _| Ok(Some(JValue::I32(1))));
+        }
+    }
+    // JOML math
+    // Vector3f
+    reg(loader, state, count, "org/joml/Vector3f", "<init>", "()V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        lock(state).vec3fs.insert(handle.0, (0.0, 0.0, 0.0));
+        let _ = rt;
+        Ok(None)
+    });
+    reg(loader, state, count, "org/joml/Vector3f", "<init>", "(FFF)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).vec3fs.insert(handle.0, (f32_arg(args, 1)?, f32_arg(args, 2)?, f32_arg(args, 3)?));
+        Ok(None)
+    });
+    reg(loader, state, count, "org/joml/Vector3f", "<init>", "(F)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = f32_arg(args, 1)?;
+        lock(state).vec3fs.insert(handle.0, (value, value, value));
+        Ok(None)
+    });
+    reg(loader, state, count, "org/joml/Vector3f", "<init>", "(Lorg/joml/Vector3f;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let source = args.get(1).and_then(|v| v.as_ref());
+        let values = source.and_then(|h| lock(state).vec3fs.get(&h.0).copied()).unwrap_or((0.0, 0.0, 0.0));
+        lock(state).vec3fs.insert(handle.0, values);
+        Ok(None)
+    });
+    for method in ["x", "y", "z"] {
+        reg(loader, state, count, "org/joml/Vector3f", method, "()F", move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let (x, y, z) = lock(state).vec3fs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+            let value = match method { "x" => x, "y" => y, _ => z };
+            Ok(Some(JValue::F64(f64::from(value))))
+        });
+    }
+    reg(loader, state, count, "org/joml/Vector3f", "set", "(FFF)Lorg/joml/Vector3f;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).vec3fs.insert(handle.0, (f32_arg(args, 1)?, f32_arg(args, 2)?, f32_arg(args, 3)?));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "org/joml/Vector3f", "set", "(Lorg/joml/Vector3f;)Lorg/joml/Vector3f;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let source = args.get(1).and_then(|v| v.as_ref());
+        let values = source.and_then(|h| lock(state).vec3fs.get(&h.0).copied()).unwrap_or((0.0, 0.0, 0.0));
+        lock(state).vec3fs.insert(handle.0, values);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    for method in ["add", "sub", "mul", "div", "scale"] {
+        reg(loader, state, count, "org/joml/Vector3f", method, "(FFF)Lorg/joml/Vector3f;", move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let (x, y, z) = lock(state).vec3fs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+            let (a, b, c) = (f32_arg(args, 1)?, f32_arg(args, 2)?, f32_arg(args, 3)?);
+            let result = match method {
+                "add" => (x + a, y + b, z + c),
+                "sub" => (x - a, y - b, z - c),
+                "mul" => (x * a, y * b, z * c),
+                "div" => (x / a, y / b, z / c),
+                _ => (x * a, y * a, z * a),
+            };
+            lock(state).vec3fs.insert(handle.0, result);
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    for method in ["add", "sub", "mul", "div"] {
+        reg(loader, state, count, "org/joml/Vector3f", method, "(F)Lorg/joml/Vector3f;", move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let (x, y, z) = lock(state).vec3fs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+            let s = f32_arg(args, 1)?;
+            let result = match method { "add" => (x + s, y + s, z + s), "sub" => (x - s, y - s, z - s), "mul" => (x * s, y * s, z * s), _ => (x / s, y / s, z / s) };
+            lock(state).vec3fs.insert(handle.0, result);
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    for method in ["add", "sub", "cross"] {
+        reg(loader, state, count, "org/joml/Vector3f", method, "(Lorg/joml/Vector3f;)Lorg/joml/Vector3f;", move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let (x, y, z) = lock(state).vec3fs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+            let source = args.get(1).and_then(|v| v.as_ref());
+            let (ox, oy, oz) = source.and_then(|h| lock(state).vec3fs.get(&h.0).copied()).unwrap_or((0.0, 0.0, 0.0));
+            let result = match method {
+                "add" => (x + ox, y + oy, z + oz),
+                "sub" => (x - ox, y - oy, z - oz),
+                _ => (y * oz - z * oy, z * ox - x * oz, x * oy - y * ox),
+            };
+            lock(state).vec3fs.insert(handle.0, result);
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    reg(loader, state, count, "org/joml/Vector3f", "normalize", "()Lorg/joml/Vector3f;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3fs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let len = (x * x + y * y + z * z).sqrt();
+        let result = if len > 0.0 { (x / len, y / len, z / len) } else { (0.0, 0.0, 0.0) };
+        lock(state).vec3fs.insert(handle.0, result);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "org/joml/Vector3f", "lengthSquared", "()F", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3fs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        Ok(Some(JValue::F64(f64::from(x * x + y * y + z * z))))
+    });
+    reg(loader, state, count, "org/joml/Vector3f", "length", "()F", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3fs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        Ok(Some(JValue::F64(f64::from((x * x + y * y + z * z).sqrt()))))
+    });
+    reg(loader, state, count, "org/joml/Vector3f", "dot", "(Lorg/joml/Vector3f;)F", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3fs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let source = args.get(1).and_then(|v| v.as_ref());
+        let (ox, oy, oz) = source.and_then(|h| lock(state).vec3fs.get(&h.0).copied()).unwrap_or((0.0, 0.0, 0.0));
+        Ok(Some(JValue::F64(f64::from(x * ox + y * oy + z * oz))))
+    });
+    reg(loader, state, count, "org/joml/Vector3f", "negate", "()Lorg/joml/Vector3f;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3fs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        lock(state).vec3fs.insert(handle.0, (-x, -y, -z));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "org/joml/Vector3f", "zero", "()Lorg/joml/Vector3f;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).vec3fs.insert(handle.0, (0.0, 0.0, 0.0));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "org/joml/Vector3f", "get", "(Lorg/joml/Vector3d;)Lorg/joml/Vector3d;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3fs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let target = args.get(1).and_then(|v| v.as_ref());
+        if let Some(h) = target {
+            lock(state).vec3ds.insert(h.0, (f64::from(x), f64::from(y), f64::from(z)));
+            return Ok(Some(JValue::Ref(h)));
+        }
+        Ok(Some(JValue::Null))
+    });
+    reg(loader, state, count, "org/joml/Vector3f", "equals", "(Ljava/lang/Object;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let lhs = lock(state).vec3fs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let rhs = other.and_then(|h| lock(state).vec3fs.get(&h.0).copied());
+        Ok(Some(JValue::I32(i32::from(rhs.is_some_and(|r| r == lhs)))))
+    });
+    // Matrix4f / Matrix4fStack
+    reg(loader, state, count, "org/joml/Matrix4f", "<init>", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).matrices.insert(handle.0, identity_matrix4());
+        Ok(None)
+    });
+    reg(loader, state, count, "org/joml/Matrix4fStack", "<init>", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let identity = identity_matrix4();
+        lock(state).matrices.insert(handle.0, identity);
+        lock(state).matrix_stacks.insert(handle.0, vec![identity]);
+        Ok(None)
+    });
+    // Quaternionf / Axis / Transformation
+    reg(loader, state, count, "org/joml/Quaternionf", "<init>", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).quaternions.insert(handle.0, (0.0, 0.0, 0.0, 1.0));
+        Ok(None)
+    });
+    reg(loader, state, count, "org/joml/Quaternionf", "<init>", "(FFFF)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).quaternions.insert(handle.0, (f32_arg(args, 1)?, f32_arg(args, 2)?, f32_arg(args, 3)?, f32_arg(args, 4)?));
+        Ok(None)
+    });
+    for method in ["x", "y", "z", "w"] {
+        reg(loader, state, count, "org/joml/Quaternionf", method, "()F", move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let (x, y, z, w) = lock(state).quaternions.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0, 1.0));
+            let value = match method { "x" => x, "y" => y, "z" => z, _ => w };
+            Ok(Some(JValue::F64(f64::from(value))))
+        });
+    }
+    reg(loader, state, count, "com/mojang/math/Axis", "rotationDegrees", "(F)Lorg/joml/Quaternionf;", |state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let degrees = f32_arg(args, 1)?;
+        let axis = {
+            let st = lock(state);
+            let name = st.object_props.get(&receiver.0).and_then(|p| p.get("axis")).and_then(|v| heap_string(rt, *v)).unwrap_or_else(|| "x".to_owned());
+            if !name.is_empty() { name } else { st.enums.get(&receiver.0).map(|(n, _)| n.to_lowercase()).unwrap_or_else(|| "x".to_owned()) }
+        };
+        let half = (degrees * std::f32::consts::PI / 180.0) * 0.5;
+        let (s, c) = (half.sin(), half.cos());
+        let quat = match axis.as_str() {
+            "y" | "positive_y" | "negative_y" => (0.0, s, 0.0, c),
+            "z" | "positive_z" | "negative_z" => (0.0, 0.0, s, c),
+            _ => (s, 0.0, 0.0, c),
+        };
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_QUATERNIONF, 0);
+        let mut st = lock(state);
+        st.quaternions.insert(handle.0, quat);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/mojang/math/Transformation", "identity", "()Lcom/mojang/math/Transformation;", |state, rt, _| {
+        let handle = alloc_bare_object(rt, state, ClassId::OBJECT);
+        lock(state).matrices.insert(handle.0, identity_matrix4());
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/mojang/math/Transformation", "compose", "(Lcom/mojang/math/Transformation;)Lcom/mojang/math/Transformation;", |state, rt, args| {
+        let lhs = recv_handle(args)?;
+        let rhs = args.get(1).and_then(|v| v.as_ref());
+        let a = lock(state).matrices.get(&lhs.0).copied().unwrap_or_else(identity_matrix4);
+        let b = rhs.and_then(|h| lock(state).matrices.get(&h.0).copied()).unwrap_or_else(identity_matrix4);
+        let handle = alloc_bare_object(rt, state, ClassId::OBJECT);
+        lock(state).matrices.insert(handle.0, multiply_matrix4(&a, &b));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/mojang/math/Transformation", "isIdentity", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let matrix = lock(state).matrices.get(&handle.0).copied().unwrap_or_else(identity_matrix4);
+        Ok(Some(JValue::I32(i32::from(matrix == identity_matrix4()))))
+    });
+    reg(loader, state, count, "com/mojang/math/Transformation", "getRotation2d", "()Lorg/joml/Quaternionf;", |state, rt, _| {
+        let h = rt.heap.alloc_instance(SHIM_CLASS_QUATERNIONF, 0);
+        lock(state).quaternions.insert(h.0, (0.0, 0.0, 0.0, 1.0));
+        Ok(Some(JValue::Ref(h)))
+    });
+    // java/awt/Color
+    for (desc, kind) in [("(I)V", "rgb"), ("(III)V", "rgb3"), ("(IIII)V", "argb4")] {
+        reg(loader, state, count, "java/awt/Color", "<init>", desc, move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let argb: i32 = match kind {
+                "rgb" => i32_arg(args, 1)? | 0xFF00_0000u32 as i32,
+                "rgb3" => (i32_arg(args, 1)? << 16) | (i32_arg(args, 2)? << 8) | i32_arg(args, 3)? | 0xFF00_0000u32 as i32,
+                _ => (i32_arg(args, 1)? << 24) | (i32_arg(args, 2)? << 16) | (i32_arg(args, 3)? << 8) | i32_arg(args, 4)?,
+            };
+            lock(state).properties.insert(handle.0, format!("{argb}"));
+            Ok(None)
+        });
+    }
+    reg(loader, state, count, "java/awt/Color", "getRGB", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let argb = color_argb(state, handle);
+        Ok(Some(JValue::I32(argb)))
+    });
+    for (method, shift) in [("getAlpha", 24), ("getRed", 16), ("getGreen", 8), ("getBlue", 0)] {
+        reg(loader, state, count, "java/awt/Color", method, "()I", move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let argb = color_argb(state, handle);
+            Ok(Some(JValue::I32((argb >> shift) & 0xFF)))
+        });
+    }
+    reg(loader, state, count, "java/awt/Color", "darker", "()Ljava/awt/Color;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let argb = color_argb(state, handle);
+        let r = ((argb >> 16) & 0xFF) * 7 / 10;
+        let g = ((argb >> 8) & 0xFF) * 7 / 10;
+        let b = (argb & 0xFF) * 7 / 10;
+        let darker = (argb & 0xFF00_0000u32 as i32) | (r << 16) | (g << 8) | b;
+        let new_handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).properties.insert(new_handle.0, format!("{darker}"));
+        Ok(Some(JValue::Ref(new_handle)))
+    });
+    // java/text/DecimalFormat
+    for (desc, has_pattern) in [("()V", false), ("(Ljava/lang/String;)V", true)] {
+        reg(loader, state, count, "java/text/DecimalFormat", "<init>", desc, move |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let pattern = if has_pattern { str_arg(rt, args, 1) } else { Ok("#,##0.###".to_owned()) };
+            lock(state).properties.insert(handle.0, pattern.unwrap_or_else(|_| "#,##0.###".to_owned()));
+            Ok(None)
+        });
+    }
+    reg(loader, state, count, "java/text/DecimalFormat", "format", "(D)Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let value = f64_arg(args, 1)?;
+        let pattern = lock(state).properties.get(&handle.0).cloned();
+        let formatted = format_decimal(pattern.as_deref(), value);
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(formatted))))
+    });
+    reg(loader, state, count, "java/text/DecimalFormat", "format", "(J)Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let value = i64_arg(args, 1)?;
+        let pattern = lock(state).properties.get(&handle.0).cloned();
+        let formatted = format_decimal(pattern.as_deref(), value as f64);
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(formatted))))
+    });
+    // Vector3d minimal parity
+    reg(loader, state, count, "org/joml/Vector3d", "<init>", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).vec3ds.insert(handle.0, (0.0, 0.0, 0.0));
+        Ok(None)
+    });
+    reg(loader, state, count, "org/joml/Vector3d", "<init>", "(DDD)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).vec3ds.insert(handle.0, (f64_arg(args, 1)?, f64_arg(args, 2)?, f64_arg(args, 3)?));
+        Ok(None)
+    });
+    for method in ["x", "y", "z"] {
+        reg(loader, state, count, "org/joml/Vector3d", method, "()D", move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let (x, y, z) = lock(state).vec3ds.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+            let value = match method { "x" => x, "y" => y, _ => z };
+            Ok(Some(JValue::F64(value)))
+        });
+    }
+    // Vector4f minimal
+    reg(loader, state, count, "org/joml/Vector4f", "<init>", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).vec4fs.insert(handle.0, (0.0, 0.0, 0.0, 1.0));
+        Ok(None)
+    });
+    reg(loader, state, count, "org/joml/Vector4f", "<init>", "(FFFF)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).vec4fs.insert(handle.0, (f32_arg(args, 1)?, f32_arg(args, 2)?, f32_arg(args, 3)?, f32_arg(args, 4)?));
+        Ok(None)
+    });
+
+    // ---- Pack #4: Minecraft math/physics/value types ----
+    // Vec3
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "<init>", "(DDD)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).vec3s.insert(handle.0, (f64_arg(args, 1)?, f64_arg(args, 2)?, f64_arg(args, 3)?));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "<init>", "(D)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let v = f64_arg(args, 1)?;
+        lock(state).vec3s.insert(handle.0, (v, v, v));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "<init>", "(Lnet/minecraft/world/phys/Vec3;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let source = args.get(1).and_then(|v| v.as_ref());
+        let values = source.and_then(|h| lock(state).vec3s.get(&h.0).copied()).unwrap_or((0.0, 0.0, 0.0));
+        lock(state).vec3s.insert(handle.0, values);
+        Ok(None)
+    });
+    for (method, axis) in [("x", 0_usize), ("y", 1), ("z", 2)] {
+        reg(loader, state, count, "net/minecraft/world/phys/Vec3", method, "()D", move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let v = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+            Ok(Some(JValue::F64([v.0, v.1, v.2][axis])))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "atCenterOf", "(Lnet/minecraft/core/Vec3i;)Lnet/minecraft/world/phys/Vec3;", |state, rt, args| {
+        let pos = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Vec3.atCenterOf pos missing".to_owned())?;
+        let st = lock(state);
+        let (x, y, z) = pos_of(rt, &st, pos).unwrap_or((0, 0, 0));
+        drop(st);
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_VEC3, 0);
+        lock(state).vec3s.insert(handle.0, (f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "atLowerCornerOf", "(Lnet/minecraft/core/Vec3i;)Lnet/minecraft/world/phys/Vec3;", |state, rt, args| {
+        let pos = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Vec3.atLowerCornerOf pos missing".to_owned())?;
+        let st = lock(state);
+        let (x, y, z) = pos_of(rt, &st, pos).unwrap_or((0, 0, 0));
+        drop(st);
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_VEC3, 0);
+        lock(state).vec3s.insert(handle.0, (f64::from(x), f64::from(y), f64::from(z)));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "add", "(DDD)Lnet/minecraft/world/phys/Vec3;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let result = rt.heap.alloc_instance(SHIM_CLASS_VEC3, 0);
+        lock(state).vec3s.insert(result.0, (x + f64_arg(args, 1)?, y + f64_arg(args, 2)?, z + f64_arg(args, 3)?));
+        Ok(Some(JValue::Ref(result)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "subtract", "(DDD)Lnet/minecraft/world/phys/Vec3;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let result = rt.heap.alloc_instance(SHIM_CLASS_VEC3, 0);
+        lock(state).vec3s.insert(result.0, (x - f64_arg(args, 1)?, y - f64_arg(args, 2)?, z - f64_arg(args, 3)?));
+        Ok(Some(JValue::Ref(result)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "subtract", "(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/Vec3;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let (ox, oy, oz) = other.and_then(|h| lock(state).vec3s.get(&h.0).copied()).unwrap_or((0.0, 0.0, 0.0));
+        let result = rt.heap.alloc_instance(SHIM_CLASS_VEC3, 0);
+        lock(state).vec3s.insert(result.0, (x - ox, y - oy, z - oz));
+        Ok(Some(JValue::Ref(result)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "add", "(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/Vec3;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let (ox, oy, oz) = other.and_then(|h| lock(state).vec3s.get(&h.0).copied()).unwrap_or((0.0, 0.0, 0.0));
+        let result = rt.heap.alloc_instance(SHIM_CLASS_VEC3, 0);
+        lock(state).vec3s.insert(result.0, (x + ox, y + oy, z + oz));
+        Ok(Some(JValue::Ref(result)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "scale", "(D)Lnet/minecraft/world/phys/Vec3;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let s = f64_arg(args, 1)?;
+        let result = rt.heap.alloc_instance(SHIM_CLASS_VEC3, 0);
+        lock(state).vec3s.insert(result.0, (x * s, y * s, z * s));
+        Ok(Some(JValue::Ref(result)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "multiply", "(DDD)Lnet/minecraft/world/phys/Vec3;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let result = rt.heap.alloc_instance(SHIM_CLASS_VEC3, 0);
+        lock(state).vec3s.insert(result.0, (x * f64_arg(args, 1)?, y * f64_arg(args, 2)?, z * f64_arg(args, 3)?));
+        Ok(Some(JValue::Ref(result)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "normalize", "()Lnet/minecraft/world/phys/Vec3;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let len = (x * x + y * y + z * z).sqrt();
+        let (nx, ny, nz) = if len < 1.0e-4 { (0.0, 0.0, 0.0) } else { (x / len, y / len, z / len) };
+        let result = rt.heap.alloc_instance(SHIM_CLASS_VEC3, 0);
+        lock(state).vec3s.insert(result.0, (nx, ny, nz));
+        Ok(Some(JValue::Ref(result)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "length", "()D", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        Ok(Some(JValue::F64((x * x + y * y + z * z).sqrt())))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "lengthSqr", "()D", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        Ok(Some(JValue::F64(x * x + y * y + z * z)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "distanceToSqr", "(Lnet/minecraft/world/phys/Vec3;)D", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let (ox, oy, oz) = other.and_then(|h| lock(state).vec3s.get(&h.0).copied()).unwrap_or((0.0, 0.0, 0.0));
+        Ok(Some(JValue::F64((x - ox).powi(2) + (y - oy).powi(2) + (z - oz).powi(2))))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "distanceToSqr", "(DDD)D", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let (ox, oy, oz) = (f64_arg(args, 1)?, f64_arg(args, 2)?, f64_arg(args, 3)?);
+        Ok(Some(JValue::F64((x - ox).powi(2) + (y - oy).powi(2) + (z - oz).powi(2))))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "distanceTo", "(Lnet/minecraft/world/phys/Vec3;)D", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let (ox, oy, oz) = other.and_then(|h| lock(state).vec3s.get(&h.0).copied()).unwrap_or((0.0, 0.0, 0.0));
+        Ok(Some(JValue::F64(((x - ox).powi(2) + (y - oy).powi(2) + (z - oz).powi(2)).sqrt())))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "dot", "(Lnet/minecraft/world/phys/Vec3;)D", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let (ox, oy, oz) = other.and_then(|h| lock(state).vec3s.get(&h.0).copied()).unwrap_or((0.0, 0.0, 0.0));
+        Ok(Some(JValue::F64(x * ox + y * oy + z * oz)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "cross", "(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/Vec3;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let (ox, oy, oz) = other.and_then(|h| lock(state).vec3s.get(&h.0).copied()).unwrap_or((0.0, 0.0, 0.0));
+        let result = rt.heap.alloc_instance(SHIM_CLASS_VEC3, 0);
+        lock(state).vec3s.insert(result.0, (y * oz - z * oy, z * ox - x * oz, x * oy - y * ox));
+        Ok(Some(JValue::Ref(result)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "lerp", "(Lnet/minecraft/world/phys/Vec3;D)Lnet/minecraft/world/phys/Vec3;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let (ox, oy, oz) = other.and_then(|h| lock(state).vec3s.get(&h.0).copied()).unwrap_or((0.0, 0.0, 0.0));
+        let t = f64_arg(args, 2)?;
+        let result = rt.heap.alloc_instance(SHIM_CLASS_VEC3, 0);
+        lock(state).vec3s.insert(result.0, (x + (ox - x) * t, y + (oy - y) * t, z + (oz - z) * t));
+        Ok(Some(JValue::Ref(result)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "equals", "(Ljava/lang/Object;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let st = lock(state);
+        let lhs = st.vec3s.get(&handle.0).copied();
+        let rhs = other.and_then(|h| st.vec3s.get(&h.0).copied());
+        Ok(Some(JValue::I32(i32::from(lhs.is_some() && lhs == rhs))))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "hashCode", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        let mut h = x.to_bits() as i32 * 31;
+        h = h.wrapping_add(y.to_bits() as i32) * 31;
+        h = h.wrapping_add(z.to_bits() as i32);
+        Ok(Some(JValue::I32(h)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec3", "toString", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (x, y, z) = lock(state).vec3s.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0));
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(format!("({x}, {y}, {z})")))))
+    });
+    // Vec2
+    reg(loader, state, count, "net/minecraft/world/phys/Vec2", "<init>", "(FF)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).vec2s.insert(handle.0, (f32_arg(args, 1)?, f32_arg(args, 2)?));
+        Ok(None)
+    });
+    for (method, axis) in [("x", 0_usize), ("y", 1)] {
+        reg(loader, state, count, "net/minecraft/world/phys/Vec2", method, "()F", move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let (x, y) = lock(state).vec2s.get(&handle.0).copied().unwrap_or((0.0, 0.0));
+            Ok(Some(JValue::F64(f64::from([x, y][axis]))))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/world/phys/Vec2", "scale", "(F)Lnet/minecraft/world/phys/Vec2;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (x, y) = lock(state).vec2s.get(&handle.0).copied().unwrap_or((0.0, 0.0));
+        let s = f32_arg(args, 1)?;
+        let out = rt.heap.alloc_instance(SHIM_CLASS_VEC2, 0);
+        lock(state).vec2s.insert(out.0, (x * s, y * s));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec2", "add", "(FF)Lnet/minecraft/world/phys/Vec2;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (x, y) = lock(state).vec2s.get(&handle.0).copied().unwrap_or((0.0, 0.0));
+        let out = rt.heap.alloc_instance(SHIM_CLASS_VEC2, 0);
+        lock(state).vec2s.insert(out.0, (x + f32_arg(args, 1)?, y + f32_arg(args, 2)?));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec2", "normalize", "()Lnet/minecraft/world/phys/Vec2;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (x, y) = lock(state).vec2s.get(&handle.0).copied().unwrap_or((0.0, 0.0));
+        let len = (x * x + y * y).sqrt();
+        let (nx, ny) = if len > 1.0e-4 { (x / len, y / len) } else { (0.0, 0.0) };
+        let out = rt.heap.alloc_instance(SHIM_CLASS_VEC2, 0);
+        lock(state).vec2s.insert(out.0, (nx, ny));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec2", "length", "()F", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (x, y) = lock(state).vec2s.get(&handle.0).copied().unwrap_or((0.0, 0.0));
+        Ok(Some(JValue::F64(f64::from((x * x + y * y).sqrt()))))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec2", "distanceToSqr", "(FF)F", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (x, y) = lock(state).vec2s.get(&handle.0).copied().unwrap_or((0.0, 0.0));
+        let dx = x - f32_arg(args, 1)?;
+        let dy = y - f32_arg(args, 2)?;
+        Ok(Some(JValue::F64(f64::from(dx * dx + dy * dy))))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/Vec2", "equals", "(Ljava/lang/Object;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let st = lock(state);
+        let lhs = st.vec2s.get(&handle.0).copied();
+        let rhs = other.and_then(|h| st.vec2s.get(&h.0).copied());
+        Ok(Some(JValue::I32(i32::from(lhs.is_some() && lhs == rhs))))
+    });
+    // AABB
+    reg(loader, state, count, "net/minecraft/world/phys/AABB", "<init>", "(DDDDDD)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let minx = f64_arg(args, 1)?;
+        let miny = f64_arg(args, 2)?;
+        let minz = f64_arg(args, 3)?;
+        let maxx = f64_arg(args, 4)?;
+        let maxy = f64_arg(args, 5)?;
+        let maxz = f64_arg(args, 6)?;
+        lock(state).aabbs.insert(handle.0, (minx, miny, minz, maxx, maxy, maxz));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/AABB", "<init>", "(Lnet/minecraft/core/BlockPos;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let pos = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "AABB pos missing".to_owned())?;
+        let st = lock(state);
+        let (x, y, z) = pos_of(rt, &st, pos).unwrap_or((0, 0, 0));
+        drop(st);
+        lock(state).aabbs.insert(handle.0, (f64::from(x), f64::from(y), f64::from(z), f64::from(x) + 1.0, f64::from(y) + 1.0, f64::from(z) + 1.0));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/AABB", "inflate", "(D)Lnet/minecraft/world/phys/AABB;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (minx, miny, minz, maxx, maxy, maxz) = lock(state).aabbs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+        let d = f64_arg(args, 1)?;
+        let out = rt.heap.alloc_instance(SHIM_CLASS_AABB, 0);
+        lock(state).aabbs.insert(out.0, (minx - d, miny - d, minz - d, maxx + d, maxy + d, maxz + d));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/AABB", "deflate", "(D)Lnet/minecraft/world/phys/AABB;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (minx, miny, minz, maxx, maxy, maxz) = lock(state).aabbs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+        let d = f64_arg(args, 1)?;
+        let out = rt.heap.alloc_instance(SHIM_CLASS_AABB, 0);
+        lock(state).aabbs.insert(out.0, (minx + d, miny + d, minz + d, maxx - d, maxy - d, maxz - d));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/AABB", "contains", "(Lnet/minecraft/world/phys/Vec3;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (minx, miny, minz, maxx, maxy, maxz) = lock(state).aabbs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+        let point = args.get(1).and_then(|v| v.as_ref());
+        let (x, y, z) = point.and_then(|h| lock(state).vec3s.get(&h.0).copied()).unwrap_or((f64::MAX, f64::MAX, f64::MAX));
+        let inside = x >= minx && x < maxx && y >= miny && y < maxy && z >= minz && z < maxz;
+        Ok(Some(JValue::I32(i32::from(inside))))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/AABB", "contains", "(DDD)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (minx, miny, minz, maxx, maxy, maxz) = lock(state).aabbs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+        let (x, y, z) = (f64_arg(args, 1)?, f64_arg(args, 2)?, f64_arg(args, 3)?);
+        let inside = x >= minx && x < maxx && y >= miny && y < maxy && z >= minz && z < maxz;
+        Ok(Some(JValue::I32(i32::from(inside))))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/AABB", "intersects", "(Lnet/minecraft/world/phys/AABB;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (minx, miny, minz, maxx, maxy, maxz) = lock(state).aabbs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let (ominx, ominy, ominz, omaxx, omaxy, omaxz) = other.and_then(|h| lock(state).aabbs.get(&h.0).copied()).unwrap_or((f64::MAX, f64::MAX, f64::MAX, f64::MIN, f64::MIN, f64::MIN));
+        let hit = minx < omaxx && maxx > ominx && miny < omaxy && maxy > ominy && minz < omaxz && maxz > ominz;
+        Ok(Some(JValue::I32(i32::from(hit))))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/AABB", "getCenter", "()Lnet/minecraft/world/phys/Vec3;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (minx, miny, minz, maxx, maxy, maxz) = lock(state).aabbs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+        let out = rt.heap.alloc_instance(SHIM_CLASS_VEC3, 0);
+        lock(state).vec3s.insert(out.0, ((minx + maxx) * 0.5, (miny + maxy) * 0.5, (minz + maxz) * 0.5));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/AABB", "move", "(DDD)Lnet/minecraft/world/phys/AABB;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (minx, miny, minz, maxx, maxy, maxz) = lock(state).aabbs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+        let (dx, dy, dz) = (f64_arg(args, 1)?, f64_arg(args, 2)?, f64_arg(args, 3)?);
+        let out = rt.heap.alloc_instance(SHIM_CLASS_AABB, 0);
+        lock(state).aabbs.insert(out.0, (minx + dx, miny + dy, minz + dz, maxx + dx, maxy + dy, maxz + dz));
+        Ok(Some(JValue::Ref(out)))
+    });
+    for (method, idx) in [("minX", 0_usize), ("minY", 1), ("minZ", 2), ("maxX", 3), ("maxY", 4), ("maxZ", 5)] {
+        reg(loader, state, count, "net/minecraft/world/phys/AABB", method, "()D", move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let bounds = lock(state).aabbs.get(&handle.0).copied().unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+            Ok(Some(JValue::F64([bounds.0, bounds.1, bounds.2, bounds.3, bounds.4, bounds.5][idx])))
+        });
+    }
+    // BlockPos / Direction extras
+    reg(loader, state, count, "net/minecraft/core/BlockPos", "containing", "(DDD)Lnet/minecraft/core/BlockPos;", |state, rt, args| {
+        let mut st = lock(state);
+        let pos = alloc_block_pos(rt, &mut st, (
+            f64_arg(args, 0)?.floor() as i32,
+            f64_arg(args, 1)?.floor() as i32,
+            f64_arg(args, 2)?.floor() as i32,
+        ));
+        Ok(Some(JValue::Ref(pos)))
+    });
+    reg(loader, state, count, "net/minecraft/core/BlockPos", "of", "(J)Lnet/minecraft/core/BlockPos;", |state, rt, args| {
+        let packed = i64_arg(args, 0)?;
+        let mut st = lock(state);
+        let pos = alloc_block_pos(rt, &mut st, (packed as i32, (packed >> 32) as i32, 0));
+        Ok(Some(JValue::Ref(pos)))
+    });
+    reg(loader, state, count, "net/minecraft/core/BlockPos", "asLong", "()J", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        let (x, y, z) = pos_of(rt, &st, handle).unwrap_or((0, 0, 0));
+        let packed = (x as i64 & 0xFFFF_FFFF) | ((y as i64 & 0xFFFF_FFFF) << 32) | (z as i64);
+        Ok(Some(JValue::I64(packed)))
+    });
+    reg(loader, state, count, "net/minecraft/core/BlockPos", "immutable", "()Lnet/minecraft/core/BlockPos;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let coords = pos_of(rt, &st, handle).unwrap_or((0, 0, 0));
+        Ok(Some(JValue::Ref(alloc_block_pos(rt, &mut st, coords))))
+    });
+    reg(loader, state, count, "net/minecraft/core/BlockPos", "distManhattan", "(Lnet/minecraft/core/Vec3i;)I", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let other = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "distManhattan other missing".to_owned())?;
+        let st = lock(state);
+        let (x1, y1, z1) = pos_of(rt, &st, handle).unwrap_or((0, 0, 0));
+        let (x2, y2, z2) = pos_of(rt, &st, other).unwrap_or((0, 0, 0));
+        Ok(Some(JValue::I32((x1 - x2).abs() + (y1 - y2).abs() + (z1 - z2).abs())))
+    });
+    reg(loader, state, count, "net/minecraft/core/BlockPos", "asLong", "()J", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        let (x, y, z) = pos_of(rt, &st, handle).unwrap_or((0, 0, 0));
+        Ok(Some(JValue::I64(((x as i64) << 38) | ((z as i64) << 12) | (y as i64))))
+    });
+    reg(loader, state, count, "net/minecraft/core/Direction", "getAxis", "()Lnet/minecraft/core/Direction$Axis;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let name = { let st = lock(state); st.directions.get(&handle.0).map(|d| d.0.clone()).unwrap_or_else(|| "down".to_owned()) };
+        let axis = match name.as_str() { "east" | "west" => "x", "north" | "south" => "z", _ => "y" };
+        let out = rt.heap.alloc_instance(SHIM_CLASS_DIRECTION, 0);
+        let mut st = lock(state);
+        st.object_props.entry(out.0).or_default().insert("axis".to_owned(), JValue::Ref(rt.heap.alloc_string(axis)));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/core/Direction", "get2DDataValue", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let ordinal = lock(state).directions.get(&handle.0).map(|d| d.4).unwrap_or(0);
+        Ok(Some(JValue::I32(if ordinal >= 2 { ordinal - 2 } else { 0 })))
+    });
+    reg(loader, state, count, "net/minecraft/core/Direction", "get3DDataValue", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I32(lock(state).directions.get(&handle.0).map(|d| d.4).unwrap_or(0))))
+    });
+    reg(loader, state, count, "net/minecraft/core/Direction", "getClockWise", "()Lnet/minecraft/core/Direction;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let name = { let st = lock(state); st.directions.get(&handle.0).map(|d| d.0.clone()).unwrap_or_else(|| "north".to_owned()) };
+        let next = match name.as_str() { "north" => "east", "east" => "south", "south" => "west", "west" => "north", other => other };
+        let mut st = lock(state);
+        Ok(Some(alloc_direction(rt, &mut st, next)))
+    });
+    reg(loader, state, count, "net/minecraft/core/Direction", "getCounterClockWise", "()Lnet/minecraft/core/Direction;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let name = { let st = lock(state); st.directions.get(&handle.0).map(|d| d.0.clone()).unwrap_or_else(|| "north".to_owned()) };
+        let next = match name.as_str() { "north" => "west", "west" => "south", "south" => "east", "east" => "north", other => other };
+        let mut st = lock(state);
+        Ok(Some(alloc_direction(rt, &mut st, next)))
+    });
+    reg(loader, state, count, "net/minecraft/core/Direction$Axis", "isHorizontal", "()Z", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let axis = lock(state).object_props.get(&handle.0).and_then(|p| p.get("axis")).and_then(|v| heap_string(rt, *v)).unwrap_or_else(|| "y".to_owned());
+        Ok(Some(JValue::I32(i32::from(axis != "y"))))
+    });
+    reg(loader, state, count, "net/minecraft/core/Direction$Axis", "isVertical", "()Z", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let axis = lock(state).object_props.get(&handle.0).and_then(|p| p.get("axis")).and_then(|v| heap_string(rt, *v)).unwrap_or_else(|| "y".to_owned());
+        Ok(Some(JValue::I32(i32::from(axis == "y"))))
+    });
+    reg(loader, state, count, "net/minecraft/core/Vec3i", "<init>", "(III)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        lock(state).block_positions.insert(handle.0, (i32_arg(args, 1)?, i32_arg(args, 2)?, i32_arg(args, 3)?));
+        let _ = rt;
+        Ok(None)
+    });
+    // BlockHitResult / HitResult
+    reg(loader, state, count, "net/minecraft/world/phys/BlockHitResult", "<init>", "(Lnet/minecraft/world/phys/Vec3;Lnet/minecraft/core/Direction;Lnet/minecraft/core/BlockPos;Z)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("location".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+        props.insert("direction".to_owned(), args.get(2).copied().unwrap_or(JValue::Null));
+        props.insert("block_pos".to_owned(), args.get(3).copied().unwrap_or(JValue::Null));
+        props.insert("inside".to_owned(), JValue::I32(i32::from(bool_arg(args, 4))));
+        let result_type = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        st.object_props.entry(result_type.0).or_default().insert("hit_type".to_owned(), JValue::Ref(rt.heap.alloc_string("BLOCK".to_owned())));
+        st.object_props.entry(handle.0).or_default().insert("hit_result_type".to_owned(), JValue::Ref(result_type));
+        Ok(None)
+    });
+    for owner in ["net/minecraft/world/phys/HitResult", "net/minecraft/world/phys/BlockHitResult"] {
+        reg(loader, state, count, owner, "getLocation", "()Lnet/minecraft/world/phys/Vec3;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let props = lock(state).object_props.get(&handle.0).cloned().unwrap_or_default();
+            Ok(Some(props.get("location").copied().unwrap_or(JValue::Null)))
+        });
+        reg(loader, state, count, owner, "getType", "()Lnet/minecraft/world/phys/HitResult$Type;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let props = lock(state).object_props.get(&handle.0).cloned().unwrap_or_default();
+            Ok(Some(props.get("hit_result_type").copied().unwrap_or(JValue::Null)))
+        });
+        reg(loader, state, count, owner, "getDirection", "()Lnet/minecraft/core/Direction;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let props = lock(state).object_props.get(&handle.0).cloned().unwrap_or_default();
+            Ok(Some(props.get("direction").copied().unwrap_or(JValue::Null)))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/world/phys/BlockHitResult", "getBlockPos", "()Lnet/minecraft/core/BlockPos;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let props = lock(state).object_props.get(&handle.0).cloned().unwrap_or_default();
+        Ok(Some(props.get("block_pos").copied().unwrap_or(JValue::Null)))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/BlockHitResult", "isInside", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let inside = object_prop_int(&lock(state), handle, "inside", 0);
+        Ok(Some(JValue::I32(i32::from(inside != 0))))
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/HitResult", "missed", "(Lnet/minecraft/world/phys/Vec3;Lnet/minecraft/core/Direction;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/phys/BlockHitResult;", |state, rt, args| {
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("location".to_owned(), args.first().copied().unwrap_or(JValue::Null));
+        props.insert("direction".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+        props.insert("block_pos".to_owned(), args.get(2).copied().unwrap_or(JValue::Null));
+        let result_type = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        st.object_props.entry(result_type.0).or_default().insert("hit_type".to_owned(), JValue::Ref(rt.heap.alloc_string("MISS".to_owned())));
+        st.object_props.entry(handle.0).or_default().insert("hit_result_type".to_owned(), JValue::Ref(result_type));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    // RandomSource
+    for owner in ["net/minecraft/util/RandomSource", "net/minecraft/world/level/levelgen/GenerationPiece"] {
+        let _ = owner;
+    }
+    reg(loader, state, count, "net/minecraft/util/RandomSource", "create", "()Lnet/minecraft/util/RandomSource;", |state, rt, _| {
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_RANDOM_SOURCE, 0);
+        lock(state).random_seed.insert(handle.0, 0x9E37_79B9_7F4A_7C15);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/util/RandomSource", "create", "(J)Lnet/minecraft/util/RandomSource;", |state, rt, args| {
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_RANDOM_SOURCE, 0);
+        lock(state).random_seed.insert(handle.0, i64_arg(args, 0)? as u64);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/util/RandomSource", "nextInt", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = next_random(&mut lock(state), handle.0);
+        Ok(Some(JValue::I32(value as i32)))
+    });
+    reg(loader, state, count, "net/minecraft/util/RandomSource", "nextInt", "(I)I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let bound = i32_arg(args, 1)?.max(1) as u32;
+        let value = next_random(&mut lock(state), handle.0) as u32;
+        Ok(Some(JValue::I32((value % bound) as i32)))
+    });
+    reg(loader, state, count, "net/minecraft/util/RandomSource", "nextInt", "(II)I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let min = i32_arg(args, 1)?;
+        let max = i32_arg(args, 2)?;
+        if max <= min { return Ok(Some(JValue::I32(min))); }
+        let value = next_random(&mut lock(state), handle.0) as u32;
+        Ok(Some(JValue::I32(min + (value % ((max - min) as u32)) as i32)))
+    });
+    reg(loader, state, count, "net/minecraft/util/RandomSource", "nextFloat", "()F", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = next_random(&mut lock(state), handle.0);
+        Ok(Some(JValue::F64(f64::from((value >> 40) as f32 / (1u32 << 24) as f32))))
+    });
+    reg(loader, state, count, "net/minecraft/util/RandomSource", "nextDouble", "()D", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = next_random(&mut lock(state), handle.0);
+        Ok(Some(JValue::F64((value >> 11) as f64 / (1u64 << 53) as f64)))
+    });
+    reg(loader, state, count, "net/minecraft/util/RandomSource", "nextBoolean", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = next_random(&mut lock(state), handle.0) as u32;
+        Ok(Some(JValue::I32((value & 1) as i32)))
+    });
+    reg(loader, state, count, "net/minecraft/util/RandomSource", "setSeed", "(J)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).random_seed.insert(handle.0, i64_arg(args, 1)? as u64);
+        Ok(None)
+    });
+    // ResourceLocation extras
+    reg(loader, state, count, "net/minecraft/resources/ResourceLocation", "tryParse", "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", |state, rt, args| {
+        let text = str_arg(rt, args, 0)?;
+        let (namespace, path) = match text.split_once(':') {
+            Some((ns, p)) if !ns.is_empty() && !p.is_empty() => (ns.to_owned(), p.to_owned()),
+            Some(_) => return Ok(Some(JValue::Null)),
+            None => ("minecraft".to_owned(), text),
+        };
+        let mut st = lock(state);
+        Ok(Some(alloc_location(rt, &mut st, namespace, path)))
+    });
+    reg(loader, state, count, "net/minecraft/resources/ResourceLocation", "withSuffix", "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let suffix = str_arg(rt, args, 1)?;
+        let mut st = lock(state);
+        let (namespace, path) = st.locations.get(&handle.0).cloned().unwrap_or_else(|| ("minecraft".to_owned(), String::new()));
+        Ok(Some(alloc_location(rt, &mut st, namespace, format!("{path}{suffix}"))))
+    });
+    reg(loader, state, count, "net/minecraft/resources/ResourceLocation", "withPrefix", "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let prefix = str_arg(rt, args, 1)?;
+        let mut st = lock(state);
+        let (namespace, path) = st.locations.get(&handle.0).cloned().unwrap_or_else(|| ("minecraft".to_owned(), String::new()));
+        Ok(Some(alloc_location(rt, &mut st, namespace, format!("{prefix}{path}"))))
+    });
+    // BlockBehaviour$Properties / Item$Properties
+    reg(loader, state, count, "net/minecraft/world/level/block/state/BlockBehaviour$Properties", "<init>", "()V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        lock(state).object_props.entry(handle.0).or_default();
+        let _ = rt;
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/level/block/state/BlockBehaviour$Properties", "of", "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", |state, rt, _| {
+        let mut st = lock(state);
+        Ok(Some(alloc_typed_object(rt, SHIM_CLASS_BLOCK_PROPERTIES, &mut st, &[])))
+    });
+    for method in ["ofFullCopy", "ofLegacyCopy"] {
+        reg(loader, state, count, "net/minecraft/world/level/block/state/BlockBehaviour$Properties", method, "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", move |state, rt, args| {
+            let source = args.first().and_then(|v| v.as_ref());
+            let props = source.and_then(|h| lock(state).object_props.get(&h.0).cloned()).unwrap_or_default();
+            let handle = rt.heap.alloc_instance(SHIM_CLASS_BLOCK_PROPERTIES, 0);
+            lock(state).object_props.insert(handle.0, props);
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    for method in ["strength", "destroyTime", "explosionResistance", "speedFactor", "jumpFactor", "friction"] {
+        for desc in ["(F)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", "(FF)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;"] {
+            if method != "strength" && desc.contains("FF") { continue; }
+            let two_args = desc.contains("FF");
+            reg(loader, state, count, "net/minecraft/world/level/block/state/BlockBehaviour$Properties", method, desc, move |state, _, args| {
+                let handle = recv_handle(args)?;
+                let first = f32_arg(args, 1).unwrap_or(0.0);
+                let mut st = lock(state);
+                let props = st.object_props.entry(handle.0).or_default();
+                match method {
+                    "strength" => {
+                        props.insert("strength".to_owned(), JValue::F64(f64::from(first)));
+                        props.insert("destroyTime".to_owned(), JValue::F64(f64::from(first)));
+                        if two_args {
+                            let second = f32_arg(args, 2).unwrap_or(0.0);
+                            props.insert("explosionResistance".to_owned(), JValue::F64(f64::from(second)));
+                        }
+                    }
+                    "destroyTime" => {
+                        props.insert("destroyTime".to_owned(), JValue::F64(f64::from(first)));
+                    }
+                    "explosionResistance" => {
+                        props.insert("explosionResistance".to_owned(), JValue::F64(f64::from(first)));
+                    }
+                    "speedFactor" => {
+                        props.insert("speed_factor".to_owned(), JValue::F64(f64::from(first)));
+                    }
+                    "jumpFactor" => {
+                        props.insert("jump_factor".to_owned(), JValue::F64(f64::from(first)));
+                    }
+                    "friction" => {
+                        props.insert("friction".to_owned(), JValue::F64(f64::from(first)));
+                    }
+                    _ => {}
+                }
+                Ok(Some(JValue::Ref(handle)))
+            });
+        }
+    }
+    for (method, key) in [("noOcclusion", "no_occlusion"), ("noCollission", "no_collission"), ("requiresCorrectToolForDrops", "requires_correct_tool"), ("randomTicks", "random_ticks"), ("dynamicShape", "dynamic_shape")] {
+        reg(loader, state, count, "net/minecraft/world/level/block/state/BlockBehaviour$Properties", method, "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", move |state, _, args| {
+            let handle = recv_handle(args)?;
+            lock(state).object_props.entry(handle.0).or_default().insert(key.to_owned(), JValue::I32(1));
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    reg_ctx(loader, state, count, "net/minecraft/world/level/block/state/BlockBehaviour$Properties", "lightLevel", "(Ljava/util/function/ToIntFunction;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let function = args.get(1).copied().unwrap_or(JValue::Null);
+        let _ = loader;
+        let mut st = lock(state);
+        st.object_props.entry(handle.0).or_default().insert("light_level".to_owned(), function);
+        let value = invoke_int_function(loader, rt, function, 0).unwrap_or(JValue::I32(0));
+        st.object_props.entry(handle.0).or_default().insert("light_value".to_owned(), value);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    for method in ["mapColor", "pushReaction", "sound", "instrument", "color", "dropsLike", "offsetType", "replaceable", "isViewBlocking", "isSuffocating", "isRedstoneConductor", "isValidSpawn", "emissiveRendering", "hasPostProcess", "dynamicShape"] {
+        {
+            let desc = "(Lnet/minecraft/client/renderer/block/model/BlockFace;Lnet/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase;".to_string();
+            let _ = desc;
+        }
+        let arg_desc = match method {
+            "mapColor" => "(Lnet/minecraft/world/level/material/MapColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+            "pushReaction" => "(Lnet/minecraft/world/level/material/PushReaction;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+            "sound" => "(Lnet/minecraft/world/level/block/SoundType;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+            "instrument" => "(Lnet/minecraft/world/level/block/state/properties/NoteBlockInstrument;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+            _ => continue,
+        };
+        let key = method.to_owned();
+        reg(loader, state, count, "net/minecraft/world/level/block/state/BlockBehaviour$Properties", method, arg_desc, move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(1).copied().unwrap_or(JValue::Null);
+            lock(state).object_props.entry(handle.0).or_default().insert(key.clone(), value);
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/world/level/block/state/BlockBehaviour$Properties", "getDestroySpeed", "()F", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = lock(state).object_props.get(&handle.0).and_then(|p| p.get("destroyTime")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        Ok(Some(JValue::F64(value)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/Item$Properties", "<init>", "()V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        lock(state).object_props.entry(handle.0).or_default();
+        let _ = rt;
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/item/Item$Properties", "of", "()Lnet/minecraft/world/item/Item$Properties;", |state, rt, _| {
+        let mut st = lock(state);
+        Ok(Some(alloc_typed_object(rt, SHIM_CLASS_ITEM_PROPERTIES, &mut st, &[])))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/Item$Properties", "stacksTo", "(I)Lnet/minecraft/world/item/Item$Properties;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).object_props.entry(handle.0).or_default().insert("max_stack_size".to_owned(), JValue::I32(i32_arg(args, 1)?));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/Item$Properties", "durability", "(I)Lnet/minecraft/world/item/Item$Properties;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).object_props.entry(handle.0).or_default().insert("max_damage".to_owned(), JValue::I32(i32_arg(args, 1)?));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    for (method, key) in [("fireResistant", "fire_resistant"), ("setNoRepair", "no_repair"), ("useItemDescriptionPrefix", "use_desc_prefix")] {
+        reg(loader, state, count, "net/minecraft/world/item/Item$Properties", method, "()Lnet/minecraft/world/item/Item$Properties;", move |state, _, args| {
+            let handle = recv_handle(args)?;
+            lock(state).object_props.entry(handle.0).or_default().insert(key.to_owned(), JValue::I32(1));
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/world/item/Item$Properties", "rarity", "(Lnet/minecraft/world/item/Rarity;)Lnet/minecraft/world/item/Item$Properties;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = args.get(1).copied().unwrap_or(JValue::Null);
+        lock(state).object_props.entry(handle.0).or_default().insert("rarity".to_owned(), value);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/Item$Properties", "craftRemainder", "(Lnet/minecraft/world/item/Item;)Lnet/minecraft/world/item/Item$Properties;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = args.get(1).copied().unwrap_or(JValue::Null);
+        lock(state).object_props.entry(handle.0).or_default().insert("craft_remainder".to_owned(), value);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/Item$Properties", "component", "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/world/item/Item$Properties;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let component = args.get(1).copied().unwrap_or(JValue::Null);
+        let value = args.get(2).copied().unwrap_or(JValue::Null);
+        let key = { let st = lock(state); register_component_key(rt, &st, component, None) };
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        let mut component_map = props.get("components").and_then(|v| v.as_ref()).and_then(|h| st.maps.get(&h.0).cloned()).unwrap_or_default();
+        drop(st);
+        component_map.insert(key, value);
+        let mut st = lock(state);
+        let map_handle = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
+        st.maps.insert(map_handle.0, component_map);
+        st.object_props.entry(handle.0).or_default().insert("components".to_owned(), JValue::Ref(map_handle));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    // Item / BlockItem / Block / BlockEntity extras
+    reg(loader, state, count, "net/minecraft/world/item/Item", "getDefaultInstance", "()Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        Ok(Some(alloc_item_stack_with(rt, &mut st, JValue::Ref(handle), 1)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/Item", "asItem", "()Lnet/minecraft/world/item/Item;", |_state, _, args| Ok(Some(JValue::Ref(recv_handle(args)?))));
+    reg(loader, state, count, "net/minecraft/world/item/Item", "builtInRegistryHolder", "()Lnet/minecraft/core/Holder$Reference;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let holder = rt.heap.alloc_instance(SHIM_CLASS_HOLDER, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(holder.0).or_default();
+        props.insert("value".to_owned(), JValue::Ref(handle));
+        props.insert("holder_is_item".to_owned(), JValue::I32(1));
+        Ok(Some(JValue::Ref(holder)))
+    });
+    reg_ctx(loader, state, count, "net/minecraft/world/item/Item", "appendHoverText", "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/Item$TooltipContext;Ljava/util/List;Lnet/minecraft/world/item/TooltipFlag;)V", |_loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let tooltip = args.get(3).and_then(|v| v.as_ref());
+        if let Some(list_handle) = tooltip {
+            let name = { let st = lock(state); st.data_components.get(&handle.0).cloned().unwrap_or_else(|| "item".to_owned()) };
+            let component = { let mut st = lock(state); alloc_component(rt, name, &mut st) };
+            let mut st = lock(state);
+            st.lists.entry(list_handle.0).or_default().push(component);
+        }
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/item/Item", "initializeClient", "(Ljava/util/function/Consumer;)V", |_, _, _| Ok(None));
+    reg(loader, state, count, "net/minecraft/world/item/BlockItem", "initializeClient", "(Ljava/util/function/Consumer;)V", |_, _, _| Ok(None));
+    reg(loader, state, count, "net/minecraft/world/item/BlockItem", "getBlock", "()Lnet/minecraft/world/level/block/Block;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "block");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let block = rt.heap.alloc_instance(SHIM_CLASS_BLOCK, 0);
+        set_object_prop(&mut lock(state), handle, "block", JValue::Ref(block));
+        Ok(Some(JValue::Ref(block)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/block/Block", "asItem", "()Lnet/minecraft/world/item/Item;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = lock(state).blocks_items.get(&handle.0).copied().unwrap_or_else(|| object_prop_get(&lock(state), handle, "item"));
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let item = rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_ITEM, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("item".to_owned(), JValue::Ref(item));
+        st.object_props.entry(item.0).or_default().insert("block".to_owned(), JValue::Ref(handle));
+        st.blocks_items.insert(handle.0, JValue::Ref(item));
+        Ok(Some(JValue::Ref(item)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/block/Block", "builtInRegistryHolder", "()Lnet/minecraft/core/Holder$Reference;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let holder = rt.heap.alloc_instance(SHIM_CLASS_HOLDER, 0);
+        let mut st = lock(state);
+        st.object_props.entry(holder.0).or_default().insert("value".to_owned(), JValue::Ref(handle));
+        Ok(Some(JValue::Ref(holder)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/block/Block", "getFluidState", "(Lnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/world/level/material/FluidState;", |state, rt, _| {
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STATE, 0);
+        let mut st = lock(state);
+        st.object_props.entry(handle.0).or_default().insert("amount".to_owned(), JValue::I32(0));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/block/Block", "neighborChanged", "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;Lnet/minecraft/core/BlockPos;Z)V", |_, _, _| Ok(None));
+    reg(loader, state, count, "net/minecraft/world/level/block/Block", "onRemove", "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Z)V", |_, _, _| Ok(None));
+    reg(loader, state, count, "net/minecraft/world/level/block/Block", "updateShape", "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/Direction;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;", |_, _, args| Ok(Some(args.first().copied().unwrap_or(JValue::Null))));
+    reg(loader, state, count, "net/minecraft/world/level/block/Block", "useItemOn", "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/ItemInteractionResult;", |state, rt, _| {
+        let result = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.object_props.entry(result.0).or_default().insert("interaction".to_owned(), JValue::Ref(rt.heap.alloc_string("PASS_TO_DEFAULT_BLOCK_INTERACTION".to_owned())));
+        Ok(Some(JValue::Ref(result)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/block/Block", "getCloneItemStack", "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/phys/HitResult;Lnet/minecraft/world/level/LevelReader;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let item = object_prop_get(&lock(state), receiver, "item");
+        let item = if is_null_value(item) { JValue::Null } else { item };
+        let mut st = lock(state);
+        Ok(Some(alloc_item_stack_with(rt, &mut st, item, 1)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/block/entity/BlockEntity", "getUpdateTag", "(Lnet/minecraft/core/HolderLookup$Provider;)Lnet/minecraft/nbt/CompoundTag;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let tag = alloc_nbt_compound(rt, &mut st);
+        if let Some(h) = tag.as_ref() {
+            let name = st.object_props.get(&handle.0).and_then(|p| p.get("id")).cloned();
+            if let Some(nbt) = st.nbt_tags.get_mut(&h.0)
+                && let NbtTag::Compound(map) = nbt {
+                    map.insert("id".to_owned(), JValue::Ref(rt.heap.alloc_string(name.and_then(|v| heap_string(rt, v)).unwrap_or_else(|| "block_entity".to_owned()))));
+                }
+        }
+        Ok(Some(tag))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/block/entity/BlockEntity", "saveAdditional", "(Lnet/minecraft/nbt/CompoundTag;Lnet/minecraft/core/HolderLookup$Provider;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let tag = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "saveAdditional tag missing".to_owned())?;
+        let props = lock(state).object_props.get(&handle.0).cloned().unwrap_or_default();
+        let mut st = lock(state);
+        let mut out = match st.nbt_tags.get(&tag.0).cloned() {
+            Some(NbtTag::Compound(map)) => map,
+            _ => HashMap::new(),
+        };
+        for (key, value) in props {
+            if key == "id" || key == "pos" { continue; }
+            let wrapped = nbt_wrap_value(rt, &mut st, value);
+            out.insert(key, wrapped);
+        }
+        st.nbt_tags.insert(tag.0, NbtTag::Compound(out));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/level/block/entity/BlockEntity", "loadAdditional", "(Lnet/minecraft/nbt/CompoundTag;Lnet/minecraft/core/HolderLookup$Provider;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let tag = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "loadAdditional tag missing".to_owned())?;
+        let map = {
+            let st = lock(state);
+            match st.nbt_tags.get(&tag.0) {
+                Some(NbtTag::Compound(map)) => map.clone(),
+                _ => HashMap::new(),
+            }
+        };
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        for (key, value) in map {
+            props.insert(format!("nbt:{key}"), value);
+        }
+        let _ = rt;
+        Ok(None)
+    });
+    // ItemStack extras
+    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "getComponentsPatch", "()Lnet/minecraft/core/component/DataComponentPatch;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let components = lock(state).item_components.get(&handle.0).cloned().unwrap_or_default();
+        let patch = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.component_patches.insert(patch.0, components.clone());
+        st.maps.insert(patch.0, components);
+        Ok(Some(JValue::Ref(patch)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "getHoverName", "()Lnet/minecraft/network/chat/Component;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let name = {
+            let st = lock(state);
+            st.item_components.get(&handle.0).and_then(|c| c.get("dc:custom_name").copied()).and_then(|v| heap_string(rt, v))
+        };
+        let text = name.unwrap_or_else(|| {
+            let st = lock(state);
+            st.item_ids.get(&handle.0).and_then(|item| item.as_ref()).and_then(|h| st.data_components.get(&h.0).cloned()).unwrap_or_else(|| "item".to_owned())
+        });
+        let mut st = lock(state);
+        Ok(Some(alloc_component(rt, text, &mut st)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "applyComponents", "(Lnet/minecraft/core/component/DataComponentPatch;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let patch = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "applyComponents patch missing".to_owned())?;
+        let incoming = lock(state).maps.get(&patch.0).cloned().unwrap_or_default();
+        let mut st = lock(state);
+        st.component_patches.entry(patch.0).or_insert_with(|| incoming.clone());
+        st.item_components.entry(handle.0).or_default().extend(incoming);
+        let _ = rt;
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "getCapability", "(Lnet/neoforged/neoforge/capabilities/ItemCapability;)Ljava/lang/Object;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let capability = args.get(1).copied().unwrap_or(JValue::Null);
+        let existing = object_prop_get(&lock(state), handle, "capability_item").as_ref().and_then(|h| lock(state).maps.get(&h.0).and_then(|m| m.get("item_capability")).copied());
+        if let Some(value) = existing { return Ok(Some(value)); }
+        let cap_handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.object_props.entry(cap_handle.0).or_default().insert("capability".to_owned(), capability);
+        st.object_props.entry(cap_handle.0).or_default().insert("item_stack".to_owned(), JValue::Ref(handle));
+        let map_handle = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
+        let mut m = HashMap::new();
+        m.insert("item_capability".to_owned(), JValue::Ref(cap_handle));
+        st.maps.insert(map_handle.0, m);
+        st.object_props.entry(handle.0).or_default().insert("capability_item".to_owned(), JValue::Ref(map_handle));
+        Ok(Some(JValue::Ref(cap_handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "getCapability", "(Lnet/neoforged/neoforge/capabilities/ItemCapability;Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let capability = args.get(1).copied().unwrap_or(JValue::Null);
+        let context = args.get(2).copied().unwrap_or(JValue::Null);
+        let cap_handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(cap_handle.0).or_default();
+        props.insert("capability".to_owned(), capability);
+        props.insert("context".to_owned(), context);
+        props.insert("item_stack".to_owned(), JValue::Ref(handle));
+        Ok(Some(JValue::Ref(cap_handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "getDamageValue", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I32(lock(state).item_damage.get(&handle.0).copied().unwrap_or(0))))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "setDamageValue", "(I)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).item_damage.insert(handle.0, i32_arg(args, 1)?);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "save", "(Lnet/minecraft/core/HolderLookup$Provider;)Lnet/minecraft/nbt/Tag;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let tag = nbt_tag_from_stack(rt, &mut st, JValue::Ref(handle));
+        Ok(Some(tag))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "save", "(Lnet/minecraft/core/HolderLookup$Provider;Lnet/minecraft/nbt/Tag;)Lnet/minecraft/nbt/Tag;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = args.get(2).and_then(|v| v.as_ref());
+        let mut st = lock(state);
+        let source = nbt_tag_from_stack(rt, &mut st, JValue::Ref(handle));
+        if let Some(existing) = existing {
+            let mut source_map = match st.nbt_tags.get(&source.as_ref().map_or(0, |h| h.0)).cloned() { Some(NbtTag::Compound(m)) => m, _ => HashMap::new() };
+            if let Some(NbtTag::Compound(target)) = st.nbt_tags.get_mut(&existing.0) {
+                for (key, value) in source_map.drain() {
+                    target.insert(key, value);
+                }
+            }
+            return Ok(Some(JValue::Ref(existing)));
+        }
+        Ok(Some(source))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "saveOptional", "(Lnet/minecraft/core/HolderLookup$Provider;)Lnet/minecraft/nbt/Tag;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let tag = nbt_tag_from_stack(rt, &mut st, JValue::Ref(handle));
+        Ok(Some(tag))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "parseOptional", "(Lnet/minecraft/core/HolderLookup$Provider;Lnet/minecraft/nbt/CompoundTag;)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let tag = args.get(2).and_then(|v| v.as_ref());
+        let (item, count) = tag.and_then(|h| {
+            let st = lock(state);
+            match st.nbt_tags.get(&h.0) {
+                Some(NbtTag::Compound(map)) => {
+                    let count = map.get("count").and_then(|v| v.as_ref()).and_then(|ch| st.nbt_tags.get(&ch.0)).and_then(|t| match t { NbtTag::Int(v) => Some(*v), NbtTag::Byte(v) => Some(i32::from(*v)), _ => None }).unwrap_or(1);
+                    Some((JValue::Null, count))
+                }
+                _ => None,
+            }
+        }).unwrap_or((JValue::Null, 0));
+        let mut st = lock(state);
+        Ok(Some(alloc_item_stack_with(rt, &mut st, item, count)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "split", "(I)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let amount = i32_arg(args, 1)?.max(0);
+        let mut st = lock(state);
+        let current = st.item_stacks.get(&handle.0).copied().unwrap_or(0);
+        let take = amount.min(current);
+        st.item_stacks.insert(handle.0, current - take);
+        if let Some(crate_count) = st.item_stacks.get_mut(&handle.0) { let _ = crate_count; }
+        let item = st.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
+        Ok(Some(alloc_item_stack_with(rt, &mut st, item, take)))
+    });
+    // DataComponentPatch
+    reg(loader, state, count, "net/minecraft/core/component/DataComponentPatch", "empty", "()Lnet/minecraft/core/component/DataComponentPatch;", |state, rt, _| {
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).maps.insert(handle.0, HashMap::new());
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/core/component/DataComponentPatch", "isEmpty", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I32(i32::from(lock(state).maps.get(&handle.0).is_none_or(|m| m.is_empty())))))
+    });
+    reg(loader, state, count, "net/minecraft/core/component/DataComponentPatch", "size", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I32(lock(state).maps.get(&handle.0).map_or(0, |m| m.len() as i32))))
+    });
+    reg(loader, state, count, "net/minecraft/core/component/DataComponentPatch", "entrySet", "()Ljava/util/Set;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let map = st.maps.get(&handle.0).cloned().unwrap_or_default();
+        let entries = map_entry_values(rt, &mut st, &map);
+        Ok(Some(alloc_hash_set(rt, &mut st, entries)))
+    });
+    // Holder / HolderSet
+    reg(loader, state, count, "net/minecraft/core/Holder", "value", "()Ljava/lang/Object;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = object_prop_get(&lock(state), handle, "value");
+        Ok(Some(if is_null_value(value) { JValue::Ref(handle) } else { value }))
+    });
+    reg(loader, state, count, "net/minecraft/core/Holder$Reference", "value", "()Ljava/lang/Object;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = object_prop_get(&lock(state), handle, "value");
+        Ok(Some(if is_null_value(value) { JValue::Ref(handle) } else { value }))
+    });
+    reg(loader, state, count, "net/minecraft/core/Holder$Reference", "is", "(Lnet/minecraft/tags/TagKey;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let tag = args.get(1).and_then(|v| v.as_ref());
+        let held = object_prop_get(&lock(state), handle, "tags");
+        let held_items = held.as_ref().and_then(|h| lock(state).sets.get(&h.0).cloned()).unwrap_or_default();
+        let found = tag.is_some_and(|t| held_items.iter().any(|v| v.as_ref() == Some(t)));
+        Ok(Some(JValue::I32(i32::from(found))))
+    });
+    reg(loader, state, count, "net/minecraft/core/Holder$Reference", "unwrapKey", "()Ljava/util/Optional;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = object_prop_get(&lock(state), handle, "key");
+        let mut st = lock(state);
+        let value = if is_null_value(key) { None } else { Some(key) };
+        Ok(Some(alloc_optional(rt, &mut st, value)))
+    });
+    reg(loader, state, count, "net/minecraft/core/HolderSet$Named", "key", "()Lnet/minecraft/tags/TagKey;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(object_prop_get(&lock(state), handle, "key")))
+    });
+    reg(loader, state, count, "net/minecraft/core/HolderSet$Named", "stream", "()Ljava/util/stream/Stream;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let items = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        let mut st = lock(state);
+        Ok(Some(alloc_stream(rt, &mut st, items)))
+    });
+    // Level / LevelReader / ServerLevel / ClientLevel extras
+    reg(loader, state, count, "net/minecraft/world/level/Level", "getCapability", "(Lnet/neoforged/neoforge/capabilities/BlockCapability;Lnet/minecraft/core/BlockPos;Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let cap = args.get(1).copied().unwrap_or(JValue::Null);
+        let pos = args.get(2).copied().unwrap_or(JValue::Null);
+        let _context = args.get(3).copied().unwrap_or(JValue::Null);
+        let cap_handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(cap_handle.0).or_default();
+        props.insert("capability".to_owned(), cap);
+        props.insert("pos".to_owned(), pos);
+        props.insert("level".to_owned(), JValue::Ref(handle));
+        Ok(Some(JValue::Ref(cap_handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/Level", "dimension", "()Lnet/minecraft/resources/ResourceKey;", |state, rt, args| {
+        let _ = args;
+        let mut st = lock(state);
+        Ok(Some(alloc_resource_key(rt, &mut st, "minecraft:dimension".to_owned(), "minecraft".to_owned(), "overworld".to_owned())))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/Level", "getChunkAt", "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/chunk/LevelChunk;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let pos = args.get(1).copied().unwrap_or(JValue::Null);
+        let existing = object_prop_get(&lock(state), handle, "chunk");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let chunk = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(chunk.0).or_default();
+        props.insert("level".to_owned(), JValue::Ref(handle));
+        props.insert("pos".to_owned(), pos);
+        st.object_props.entry(handle.0).or_default().insert("chunk".to_owned(), JValue::Ref(chunk));
+        Ok(Some(JValue::Ref(chunk)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/Level", "getChunkSource", "()Lnet/minecraft/world/level/chunk/ChunkSource;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "chunk_source");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let source = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        set_object_prop(&mut lock(state), handle, "chunk_source", JValue::Ref(source));
+        Ok(Some(JValue::Ref(source)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/Level", "getFluidState", "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/material/FluidState;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let pos = args.get(1).copied().unwrap_or(JValue::Null);
+        let fluid_state = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STATE, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(fluid_state.0).or_default();
+        props.insert("level".to_owned(), JValue::Ref(handle));
+        props.insert("pos".to_owned(), pos);
+        props.insert("amount".to_owned(), JValue::I32(0));
+        Ok(Some(JValue::Ref(fluid_state)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/Level", "invalidateCapabilities", "(Lnet/minecraft/core/BlockPos;)V", |state, _rt, args| {
+        let handle = recv_handle(args)?;
+        let pos = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let entry = st.object_props.entry(handle.0).or_default();
+        entry.insert("last_invalidated".to_owned(), pos);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/level/Level", "playSound", "(Lnet/minecraft/world/entity/player/Player;DDDLnet/minecraft/sounds/SoundEvent;Lnet/minecraft/sounds/SoundSource;FF)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let sound = args.get(5).copied().unwrap_or(JValue::Null);
+        lock(state).object_props.entry(handle.0).or_default().insert("last_sound".to_owned(), sound);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/level/LevelReader", "getBlockEntity", "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/entity/BlockEntity;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let pos = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "getBlockEntity pos missing".to_owned())?;
+        let st = lock(state);
+        let coords = pos_of(rt, &st, pos).unwrap_or((0, 0, 0));
+        let found = st.levels.get(&handle.0).and_then(|l| l.block_entities.get(&coords)).copied();
+        Ok(Some(found.unwrap_or(JValue::Null)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/LevelReader", "registryAccess", "()Lnet/minecraft/core/RegistryAccess;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let handle_obj = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        st.object_props.entry(handle_obj.0).or_default().insert("level".to_owned(), JValue::Ref(handle));
+        Ok(Some(JValue::Ref(handle_obj)))
+    });
+    reg(loader, state, count, "net/minecraft/client/multiplayer/ClientLevel", "getGameTime", "()J", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I64(lock(state).levels.get(&handle.0).map_or(0, |l| l.game_time))))
+    });
+    reg(loader, state, count, "net/minecraft/client/multiplayer/ClientLevel", "isAreaLoaded", "(Lnet/minecraft/core/BlockPos;I)Z", |_, _, _| Ok(Some(JValue::I32(1))));
+    reg(loader, state, count, "net/minecraft/client/multiplayer/ClientLevel", "registryAccess", "()Lnet/minecraft/core/RegistryAccess;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let obj = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(obj.0).or_default().insert("level".to_owned(), JValue::Ref(handle));
+        Ok(Some(JValue::Ref(obj)))
+    });
+    reg(loader, state, count, "net/minecraft/server/level/ServerLevel", "getGameTime", "()J", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I64(lock(state).levels.get(&handle.0).map_or(0, |l| l.game_time))))
+    });
+    // Player / Inventory / Container / Slot / Menu
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "getInventory", "()Lnet/minecraft/world/entity/player/Inventory;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "inventory");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let inv_handle = rt.heap.alloc_instance(SHIM_CLASS_CONTAINER, 0);
+        let mut st = lock(state);
+        let slots = vec![empty_item_stack(rt, &mut st); 36];
+        st.containers.insert(inv_handle.0, slots);
+        st.object_props.entry(handle.0).or_default().insert("inventory".to_owned(), JValue::Ref(inv_handle));
+        Ok(Some(JValue::Ref(inv_handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "getAbilities", "()Lnet/minecraft/world/entity/player/Abilities;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "abilities");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let abilities = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.object_props.entry(abilities.0).or_default();
+        st.object_props.entry(handle.0).or_default().insert("abilities".to_owned(), JValue::Ref(abilities));
+        Ok(Some(JValue::Ref(abilities)))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "getUUID", "()Ljava/util/UUID;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "uuid");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let mut st = lock(state);
+        let (msb, lsb) = next_uuid_bits(&mut st);
+        let uuid = alloc_uuid(rt, &mut st, msb, lsb);
+        st.object_props.entry(handle.0).or_default().insert("uuid".to_owned(), uuid);
+        Ok(Some(uuid))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "setItemInHand", "(Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/item/ItemStack;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let hand = args.get(1).and_then(|v| v.as_ref()).map(|h| lock(state).enums.get(&h.0).map(|e| e.0.clone()).unwrap_or_else(|| "MAIN_HAND".to_owned())).unwrap_or_else(|| "MAIN_HAND".to_owned());
+        let stack = args.get(2).copied().unwrap_or(JValue::Null);
+        lock(state).object_props.entry(handle.0).or_default().insert(format!("hand:{hand}"), stack);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "displayClientMessage", "(Lnet/minecraft/network/chat/Component;Z)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let message = args.get(1).copied().unwrap_or(JValue::Null);
+        let action_bar = bool_arg(args, 2);
+        lock(state).object_props.entry(handle.0).or_default().insert(if action_bar { "action_bar_message".to_owned() } else { "chat_message".to_owned() }, message);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "getEntityData", "()Lnet/minecraft/network/syncher/SynchedEntityData;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "entity_data");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let data = rt.heap.alloc_instance(SHIM_CLASS_SYNCED_DATA, 0);
+        let mut st = lock(state);
+        st.object_props.entry(data.0).or_default().insert("player".to_owned(), JValue::Ref(handle));
+        st.entity_data.entry(data.0).or_default().insert("player".to_owned(), JValue::Ref(handle));
+        st.object_props.entry(handle.0).or_default().insert("entity_data".to_owned(), JValue::Ref(data));
+        Ok(Some(JValue::Ref(data)))
+    });
+    for (method, desc, value) in [
+        ("getLuck", "()F", JValue::F64(0.0)),
+        ("isShiftKeyDown", "()Z", JValue::I32(0)),
+        ("getX", "()D", JValue::F64(0.0)),
+        ("getY", "()D", JValue::F64(0.0)),
+        ("getZ", "()D", JValue::F64(0.0)),
+    ] {
+        reg(loader, state, count, "net/minecraft/world/entity/player/Player", method, desc, move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let stored = object_prop_get(&lock(state), handle, method);
+            Ok(Some(if is_null_value(stored) { value } else { stored }))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "position", "()Lnet/minecraft/world/phys/Vec3;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        let x = st.object_props.get(&handle.0).and_then(|p| p.get("getX")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let y = st.object_props.get(&handle.0).and_then(|p| p.get("getY")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let z = st.object_props.get(&handle.0).and_then(|p| p.get("getZ")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        drop(st);
+        let pos = rt.heap.alloc_instance(SHIM_CLASS_VEC3, 0);
+        lock(state).vec3s.insert(pos.0, (x, y, z));
+        Ok(Some(JValue::Ref(pos)))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "getName", "()Lnet/minecraft/network/chat/Component;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let name = object_prop_get(&lock(state), handle, "name_component");
+        if !is_null_value(name) { return Ok(Some(name)); }
+        let mut st = lock(state);
+        let component = alloc_component(rt, "Player".to_owned(), &mut st);
+        st.object_props.entry(handle.0).or_default().insert("name_component".to_owned(), component);
+        Ok(Some(component))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "getGameProfile", "()Lcom/mojang/authlib/GameProfile;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "profile");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let profile = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let st_lock = lock(state);
+        let uuid = st_lock.object_props.get(&handle.0).and_then(|p| p.get("uuid")).copied().unwrap_or(JValue::Null);
+        drop(st_lock);
+        let mut st = lock(state);
+        let props = st.object_props.entry(profile.0).or_default();
+        props.insert("uuid".to_owned(), uuid);
+        props.insert("name".to_owned(), JValue::Ref(rt.heap.alloc_string("Player".to_owned())));
+        st.object_props.entry(handle.0).or_default().insert("profile".to_owned(), JValue::Ref(profile));
+        Ok(Some(JValue::Ref(profile)))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "getMainHandItem", "()Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let stack = object_prop_get(&lock(state), handle, "hand:MAIN_HAND");
+        if !is_null_value(stack) { return Ok(Some(stack)); }
+        let mut st = lock(state);
+        Ok(Some(empty_item_stack(rt, &mut st)))
+    });
+    reg(loader, state, count, "net/minecraft/client/player/LocalPlayer", "getItemInHand", "(Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let hand = args.get(1).and_then(|v| v.as_ref()).map(|h| lock(state).enums.get(&h.0).map(|e| e.0.clone()).unwrap_or_else(|| "MAIN_HAND".to_owned())).unwrap_or_else(|| "MAIN_HAND".to_owned());
+        let stack = object_prop_get(&lock(state), handle, &format!("hand:{hand}"));
+        if !is_null_value(stack) { return Ok(Some(stack)); }
+        let mut st = lock(state);
+        Ok(Some(empty_item_stack(rt, &mut st)))
+    });
+    reg(loader, state, count, "net/minecraft/client/player/LocalPlayer", "getMainHandItem", "()Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let stack = object_prop_get(&lock(state), handle, "hand:MAIN_HAND");
+        if !is_null_value(stack) { return Ok(Some(stack)); }
+        let mut st = lock(state);
+        Ok(Some(empty_item_stack(rt, &mut st)))
+    });
+    reg(loader, state, count, "net/minecraft/client/player/LocalPlayer", "closeContainer", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).object_props.entry(handle.0).or_default().insert("container_open".to_owned(), JValue::I32(0));
+        Ok(None)
+    });
+    // Container / SimpleContainer
+    reg(loader, state, count, "net/minecraft/world/Container", "getContainerSize", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I32(lock(state).containers.get(&handle.0).map_or(0, |c| c.len() as i32))))
+    });
+    reg(loader, state, count, "net/minecraft/world/Container", "getItem", "(I)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let index = i32_arg(args, 1)?.max(0) as usize;
+        let existing = lock(state).containers.get(&handle.0).and_then(|c| c.get(index)).copied();
+        if let Some(stack) = existing { return Ok(Some(stack)); }
+        let mut st = lock(state);
+        Ok(Some(empty_item_stack(rt, &mut st)))
+    });
+    reg(loader, state, count, "net/minecraft/world/Container", "setItem", "(ILnet/minecraft/world/item/ItemStack;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let index = i32_arg(args, 1)?.max(0) as usize;
+        let value = args.get(2).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let container = st.containers.entry(handle.0).or_default();
+        if container.len() <= index { container.resize(index + 1, JValue::Null); }
+        container[index] = value;
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/Container", "stillValid", "(Lnet/minecraft/world/entity/player/Player;)Z", |_, _, _| Ok(Some(JValue::I32(1))));
+    reg(loader, state, count, "net/minecraft/world/Container", "stopOpen", "(Lnet/minecraft/world/entity/player/Player;)V", |_, _, _| Ok(None));
+    reg(loader, state, count, "net/minecraft/world/Container", "setChanged", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let counter = object_prop_int(&lock(state), handle, "changed", 0);
+        lock(state).object_props.entry(handle.0).or_default().insert("changed".to_owned(), JValue::I32(counter + 1));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/SimpleContainer", "<init>", "(I)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let size = i32_arg(args, 1)?.max(0) as usize;
+        let mut st = lock(state);
+        let slots = (0..size).map(|_| empty_item_stack(rt, &mut st)).collect();
+        st.containers.insert(handle.0, slots);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/SimpleContainer", "<init>", "([Lnet/minecraft/world/item/ItemStack;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let slots = args.first().and_then(|v| v.as_ref()).map(|h| array_values(rt, h)).unwrap_or_default();
+        lock(state).containers.insert(handle.0, slots);
+        Ok(None)
+    });
+    // Slot
+    reg(loader, state, count, "net/minecraft/world/inventory/Slot", "<init>", "(Lnet/minecraft/world/Container;III)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let data = SlotData {
+            container: args.get(1).copied().unwrap_or(JValue::Null),
+            index: i32_arg(args, 2)?,
+        };
+        let x = i32_arg(args, 3)?;
+        let y = i32_arg(args, 4)?;
+        let mut st = lock(state);
+        st.slots.insert(handle.0, data);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("x".to_owned(), JValue::I32(x));
+        props.insert("y".to_owned(), JValue::I32(y));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/inventory/Slot", "getItem", "()Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let data = lock(state).slots.get(&handle.0).cloned();
+        let Some(data) = data else {
+            let mut st = lock(state);
+            return Ok(Some(empty_item_stack(rt, &mut st)));
+        };
+        let container = data.container.as_ref();
+        let existing = container.and_then(|c| lock(state).containers.get(&c.0).and_then(|items| items.get(data.index.max(0) as usize)).copied());
+        if let Some(stack) = existing { return Ok(Some(stack)); }
+        let mut st = lock(state);
+        Ok(Some(empty_item_stack(rt, &mut st)))
+    });
+    reg(loader, state, count, "net/minecraft/world/inventory/Slot", "set", "(Lnet/minecraft/world/item/ItemStack;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = args.get(1).copied().unwrap_or(JValue::Null);
+        let data = lock(state).slots.get(&handle.0).cloned();
+        if let Some(data) = data
+            && let Some(container) = data.container.as_ref() {
+                let mut st = lock(state);
+                let items = st.containers.entry(container.0).or_default();
+                let idx = data.index.max(0) as usize;
+                if items.len() <= idx { items.resize(idx + 1, JValue::Null); }
+                items[idx] = value;
+            }
+        let count = object_prop_int(&lock(state), handle, "changed", 0);
+        lock(state).object_props.entry(handle.0).or_default().insert("changed".to_owned(), JValue::I32(count + 1));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/inventory/Slot", "hasItem", "()Z", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let data = lock(state).slots.get(&handle.0).cloned();
+        let Some(data) = data else { return Ok(Some(JValue::I32(0))); };
+        let stack = data.container.as_ref().and_then(|c| lock(state).containers.get(&c.0).and_then(|items| items.get(data.index.max(0) as usize)).copied());
+        let has = stack.is_some_and(|s| {
+            let st = lock(state);
+            s.as_ref().and_then(|h| st.item_stacks.get(&h.0)).is_some_and(|count| *count > 0)
+        });
+        let _ = rt;
+        Ok(Some(JValue::I32(i32::from(has))))
+    });
+    reg(loader, state, count, "net/minecraft/world/inventory/Slot", "mayPlace", "(Lnet/minecraft/world/item/ItemStack;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let stack = args.get(1).and_then(|v| v.as_ref());
+        let allowed = !is_null_value(stack.map_or(JValue::Null, JValue::Ref));
+        let _ = handle;
+        lock(state).object_props.entry(handle.0).or_default().insert("may_place".to_owned(), JValue::I32(i32::from(allowed)));
+        Ok(Some(JValue::I32(i32::from(allowed))))
+    });
+    reg(loader, state, count, "net/minecraft/world/inventory/Slot", "mayPickup", "(Lnet/minecraft/world/entity/player/Player;)Z", |_, _, _| Ok(Some(JValue::I32(1))));
+    reg(loader, state, count, "net/minecraft/world/inventory/Slot", "setChanged", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let count = object_prop_int(&lock(state), handle, "changed", 0);
+        lock(state).object_props.entry(handle.0).or_default().insert("changed".to_owned(), JValue::I32(count + 1));
+        Ok(None)
+    });
+    // AbstractContainerMenu
+    reg(loader, state, count, "net/minecraft/world/inventory/AbstractContainerMenu", "<init>", "(Lnet/minecraft/world/inventory/MenuType;I)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).menus.insert(handle.0, MenuData {
+            menu_type: args.get(1).copied().unwrap_or(JValue::Null),
+            container_id: i32_arg(args, 2)?,
+            slots: Vec::new(),
+        });
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/inventory/AbstractContainerMenu", "removed", "(Lnet/minecraft/world/entity/player/Player;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let player = args.get(1).copied().unwrap_or(JValue::Null);
+        lock(state).object_props.entry(handle.0).or_default().insert("removed_for".to_owned(), player);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/inventory/AbstractContainerMenu", "containerId", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I32(lock(state).menus.get(&handle.0).map_or(0, |m| m.container_id))))
+    });
+    reg(loader, state, count, "net/minecraft/world/inventory/AbstractContainerMenu", "getType", "()Lnet/minecraft/world/inventory/MenuType;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(lock(state).menus.get(&handle.0).map_or(JValue::Null, |m| m.menu_type)))
+    });
+    reg_ctx(loader, state, count, "net/minecraft/world/inventory/AbstractContainerMenu", "addSlot", "(Lnet/minecraft/world/inventory/Slot;)Lnet/minecraft/world/inventory/Slot;", |_, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let slot = args.get(1).copied().unwrap_or(JValue::Null);
+        if let Some(slot_handle) = slot.as_ref() {
+            if let Some(data) = lock(state).slots.get(&slot_handle.0).cloned() {
+                lock(state).menus.entry(handle.0).or_default().slots.push(slot);
+                let _ = (rt, data);
+            } else {
+                lock(state).menus.entry(handle.0).or_default().slots.push(slot);
+            }
+        }
+        Ok(Some(slot))
+    });
+    // ContainerHelper / Containers
+    reg(loader, state, count, "net/minecraft/world/ContainerHelper", "removeItem", "(Ljava/util/List;II)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let list_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "ContainerHelper.removeItem list missing".to_owned())?;
+        let index = i32_arg(args, 1)?.max(0) as usize;
+        let amount = i32_arg(args, 2)?.max(0);
+        let items = lock(state).lists.get(&list_handle.0).cloned().unwrap_or_default();
+        let Some(existing) = items.get(index).copied() else {
+            let mut st = lock(state);
+            return Ok(Some(empty_item_stack(rt, &mut st)));
+        };
+        let Some(stack_handle) = existing.as_ref() else {
+            let mut st = lock(state);
+            return Ok(Some(empty_item_stack(rt, &mut st)));
+        };
+        let current = lock(state).item_stacks.get(&stack_handle.0).copied().unwrap_or(0);
+        let taken = amount.min(current);
+        if taken == 0 {
+            let mut st = lock(state);
+            return Ok(Some(empty_item_stack(rt, &mut st)));
+        }
+        let mut st = lock(state);
+        st.item_stacks.insert(stack_handle.0, current - taken);
+        let item = st.item_ids.get(&stack_handle.0).copied().unwrap_or(JValue::Null);
+        Ok(Some(alloc_item_stack_with(rt, &mut st, item, taken)))
+    });
+    reg(loader, state, count, "net/minecraft/world/ContainerHelper", "takeItem", "(Ljava/util/List;I)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let list_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "ContainerHelper.takeItem list missing".to_owned())?;
+        let index = i32_arg(args, 1)?.max(0) as usize;
+        let existing = lock(state).lists.get(&list_handle.0).and_then(|items| items.get(index)).copied().unwrap_or(JValue::Null);
+        if let Some(list) = lock(state).lists.get_mut(&list_handle.0)
+            && index < list.len() {
+                let mut st = lock(state);
+                list[index] = empty_item_stack(rt, &mut st);
+            }
+        Ok(Some(existing))
+    });
+    {
+        let owner = "net/minecraft/world/Containers";
+        reg(loader, state, count, owner, "dropContents", "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/NonNullList;)V", |state, _, args| {
+            let _ = recv_handle(args)?;
+            if let Some(list) = args.get(3).and_then(|v| v.as_ref()) {
+                let mut st = lock(state);
+                if let Some(items) = st.lists.get_mut(&list.0) {
+                    items.clear();
+                }
+            }
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "dropContents", "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/Container;)V", |state, _, args| {
+            let _ = recv_handle(args)?;
+            if let Some(container) = args.get(3).and_then(|v| v.as_ref()) {
+                let mut st = lock(state);
+                if let Some(items) = st.containers.get_mut(&container.0) {
+                    items.clear();
+                }
+            }
+            Ok(None)
+        });
+    }
+    // Crafting / ingredients / recipes / data-gen
+    for owner in ["net/minecraft/world/item/crafting/CraftingInput", "net/minecraft/world/item/crafting/RecipeInput"] {
+        reg(loader, state, count, owner, "getItem", "(I)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let index = i32_arg(args, 1)?.max(0) as usize;
+            let existing = lock(state).lists.get(&handle.0).and_then(|items| items.get(index)).copied();
+            if let Some(stack) = existing { return Ok(Some(stack)); }
+            let mut st = lock(state);
+            Ok(Some(empty_item_stack(rt, &mut st)))
+        });
+        reg(loader, state, count, owner, "size", "()I", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(JValue::I32(lock(state).lists.get(&handle.0).map_or(0, |i| i.len() as i32))))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/world/item/crafting/CraftingInput", "width", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I32(object_prop_int(&lock(state), handle, "width", 0))))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/crafting/CraftingInput", "height", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I32(object_prop_int(&lock(state), handle, "height", 0))))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/crafting/Ingredient", "of", "([Lnet/minecraft/world/level/ItemLike;)Lnet/minecraft/world/item/crafting/Ingredient;", |state, rt, args| {
+        let items = args.first().and_then(|v| v.as_ref()).map(|h| array_values(rt, h)).unwrap_or_default();
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).lists.insert(handle.0, items);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/crafting/Ingredient", "of", "(Ljava/util/stream/Stream;)Lnet/minecraft/world/item/crafting/Ingredient;", |state, rt, args| {
+        let items = args.first().and_then(|v| v.as_ref()).and_then(|h| lock(state).streams.get(&h.0).cloned()).unwrap_or_default();
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).lists.insert(handle.0, items);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/crafting/Ingredient", "test", "(Lnet/minecraft/world/item/ItemStack;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let target = args.get(1).and_then(|v| v.as_ref());
+        let target_item = target.and_then(|h| lock(state).item_ids.get(&h.0).copied()).and_then(|v| v.as_ref());
+        let _ = &target_item;
+        let items = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        let matches = target_item.is_some_and(|item| items.iter().any(|candidate| candidate.as_ref() == Some(item) || candidate.as_ref() == target));
+        Ok(Some(JValue::I32(i32::from(matches))))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/crafting/Ingredient", "isEmpty", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I32(i32::from(lock(state).lists.get(&handle.0).is_none_or(|l| l.is_empty())))))
+    });
+    // Recipe builders
+    reg(loader, state, count, "net/minecraft/data/recipes/ShapedRecipeBuilder", "shaped", "(Lnet/minecraft/world/level/ItemLike;I)Lnet/minecraft/data/recipes/ShapedRecipeBuilder;", |state, rt, args| {
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_RECIPE_BUILDER, 0);
+        let mut st = lock(state);
+        let data = RecipeBuilderData { kind: "shaped".to_owned(), result: args.first().copied().unwrap_or(JValue::Null), count: i32_arg(args, 1)?, ..Default::default() };
+        st.recipe_builders.insert(handle.0, data);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/data/recipes/ShapedRecipeBuilder", "pattern", "(Ljava/lang/String;)Lnet/minecraft/data/recipes/ShapedRecipeBuilder;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let pattern = str_arg(rt, args, 1)?;
+        if let Some(data) = lock(state).recipe_builders.get_mut(&handle.0) { data.pattern.push(pattern); }
+        Ok(Some(JValue::Ref(handle)))
+    });
+    for (name, arg_desc) in [
+        ("define", "(CLnet/minecraft/world/level/ItemLike;)Lnet/minecraft/data/recipes/ShapedRecipeBuilder;"),
+        ("define", "(CLnet/minecraft/world/item/crafting/Ingredient;)Lnet/minecraft/data/recipes/ShapedRecipeBuilder;"),
+        ("define", "(Ljava/lang/String;Lnet/minecraft/world/item/crafting/Ingredient;)Lnet/minecraft/data/recipes/ShapedRecipeBuilder;"),
+    ] {
+        reg(loader, state, count, "net/minecraft/data/recipes/ShapedRecipeBuilder", name, arg_desc, |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let key = if let Some(JValue::I32(code)) = args.get(1) {
+                char::from_u32(*code as u32).map(|c| c.to_string()).unwrap_or_default()
+            } else {
+                str_arg(rt, args, 1)?
+            };
+            let value = args.get(2).copied().unwrap_or(JValue::Null);
+            if let Some(data) = lock(state).recipe_builders.get_mut(&handle.0) { data.defines.insert(key, value); }
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/data/recipes/ShapedRecipeBuilder", "group", "(Ljava/lang/String;)Lnet/minecraft/data/recipes/ShapedRecipeBuilder;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let group = str_arg(rt, args, 1)?;
+        if let Some(data) = lock(state).recipe_builders.get_mut(&handle.0) { data.group = group; }
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/data/recipes/ShapedRecipeBuilder", "unlockedBy", "(Ljava/lang/String;Lnet/minecraft/advancements/critereon/RecipeUnlockedTrigger$TriggerInstance;)Lnet/minecraft/data/recipes/ShapedRecipeBuilder;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let criterion = args.get(2).copied().unwrap_or(JValue::Null);
+        if let Some(data) = lock(state).recipe_builders.get_mut(&handle.0) { data.criteria.insert(key, criterion); }
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg_ctx(loader, state, count, "net/minecraft/data/recipes/ShapedRecipeBuilder", "save", "(Lnet/minecraft/data/recipes/RecipeOutput;)V", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let output = args.get(1).copied().unwrap_or(JValue::Null);
+        save_recipe_builder(loader, state, rt, handle, output, None)
+    });
+    reg_ctx(loader, state, count, "net/minecraft/data/recipes/ShapedRecipeBuilder", "save", "(Lnet/minecraft/data/recipes/RecipeOutput;Lnet/minecraft/resources/ResourceLocation;)V", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let output = args.get(1).copied().unwrap_or(JValue::Null);
+        let location = args.get(2).copied().unwrap_or(JValue::Null);
+        save_recipe_builder(loader, state, rt, handle, output, Some(location))
+    });
+    reg(loader, state, count, "net/minecraft/data/recipes/ShapelessRecipeBuilder", "shapeless", "(Lnet/minecraft/world/level/ItemLike;I)Lnet/minecraft/data/recipes/ShapelessRecipeBuilder;", |state, rt, args| {
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_RECIPE_BUILDER, 0);
+        let mut st = lock(state);
+        let data = RecipeBuilderData { kind: "shapeless".to_owned(), result: args.first().copied().unwrap_or(JValue::Null), count: i32_arg(args, 1)?, ..Default::default() };
+        st.recipe_builders.insert(handle.0, data);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    for (name, desc) in [
+        ("requires", "(Lnet/minecraft/world/level/ItemLike;)Lnet/minecraft/data/recipes/ShapelessRecipeBuilder;"),
+        ("requires", "(Lnet/minecraft/world/item/crafting/Ingredient;)Lnet/minecraft/data/recipes/ShapelessRecipeBuilder;"),
+    ] {
+        reg(loader, state, count, "net/minecraft/data/recipes/ShapelessRecipeBuilder", name, desc, |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(1).copied().unwrap_or(JValue::Null);
+            if let Some(data) = lock(state).recipe_builders.get_mut(&handle.0) { data.ingredients.push(value); }
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/data/recipes/ShapelessRecipeBuilder", "group", "(Ljava/lang/String;)Lnet/minecraft/data/recipes/ShapelessRecipeBuilder;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let group = str_arg(rt, args, 1)?;
+        if let Some(data) = lock(state).recipe_builders.get_mut(&handle.0) { data.group = group; }
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/data/recipes/ShapelessRecipeBuilder", "unlockedBy", "(Ljava/lang/String;Lnet/minecraft/advancements/critereon/RecipeUnlockedTrigger$TriggerInstance;)Lnet/minecraft/data/recipes/ShapelessRecipeBuilder;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let criterion = args.get(2).copied().unwrap_or(JValue::Null);
+        if let Some(data) = lock(state).recipe_builders.get_mut(&handle.0) { data.criteria.insert(key, criterion); }
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg_ctx(loader, state, count, "net/minecraft/data/recipes/ShapelessRecipeBuilder", "save", "(Lnet/minecraft/data/recipes/RecipeOutput;)V", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let output = args.get(1).copied().unwrap_or(JValue::Null);
+        save_recipe_builder(loader, state, rt, handle, output, None)
+    });
+    reg_ctx(loader, state, count, "net/minecraft/data/recipes/ShapelessRecipeBuilder", "save", "(Lnet/minecraft/data/recipes/RecipeOutput;Lnet/minecraft/resources/ResourceLocation;)V", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let output = args.get(1).copied().unwrap_or(JValue::Null);
+        let location = args.get(2).copied().unwrap_or(JValue::Null);
+        save_recipe_builder(loader, state, rt, handle, output, Some(location))
+    });
+    reg_ctx(loader, state, count, "net/minecraft/data/recipes/RecipeOutput", "accept", "(Lnet/minecraft/resources/ResourceLocation;Lnet/minecraft/world/item/crafting/Recipe;Lnet/minecraft/advancements/AdvancementHolder;)V", |_, state, rt, args| {
+        let location = args.get(1).copied().unwrap_or(JValue::Null);
+        let recipe = args.get(2).copied().unwrap_or(JValue::Null);
+        let _ = (rt, recipe);
+        let location_text = location.as_ref().and_then(|h| lock(state).locations.get(&h.0).map(|(ns, p)| format!("{ns}:{p}"))).unwrap_or_default();
+        lock(state).recipe_saves.push(location_text);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/data/DataGenerator", "getPackOutput", "()Lnet/minecraft/data/PackOutput;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "pack_output");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let output = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        set_object_prop(&mut lock(state), handle, "pack_output", JValue::Ref(output));
+        Ok(Some(JValue::Ref(output)))
+    });
+    reg(loader, state, count, "net/minecraft/data/PackOutput", "getOutputFolder", "()Ljava/nio/file/Path;", |state, rt, _| {
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_PATH, 0);
+        lock(state).files.insert(handle.0, "generated".to_owned());
+        Ok(Some(JValue::Ref(handle)))
+    });
+    for owner in ["net/minecraft/data/tags/IntrinsicHolderTagsProvider$IntrinsicTagAppender", "net/minecraft/data/tags/TagsProvider$TagAppender"] {
+        reg(loader, state, count, owner, "add", "(Ljava/lang/Object;)Lnet/minecraft/data/tags/IntrinsicHolderTagsProvider$IntrinsicTagAppender;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(1).copied().unwrap_or(JValue::Null);
+            lock(state).lists.entry(handle.0).or_default().push(value);
+            Ok(Some(JValue::Ref(handle)))
+        });
+        reg(loader, state, count, owner, "add", "(Ljava/lang/Object;[Ljava/lang/Object;)Lnet/minecraft/data/tags/TagsProvider$TagAppender;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            lock(state).lists.entry(handle.0).or_default().push(args.get(1).copied().unwrap_or(JValue::Null));
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    // context classes
+    reg(loader, state, count, "net/minecraft/world/item/context/UseOnContext", "<init>", "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/item/InteractionHand;Lnet/minecraft/world/phys/Vec3;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("item".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+        props.insert("pos".to_owned(), args.get(2).copied().unwrap_or(JValue::Null));
+        props.insert("player".to_owned(), args.get(3).copied().unwrap_or(JValue::Null));
+        props.insert("hand".to_owned(), args.get(4).copied().unwrap_or(JValue::Null));
+        props.insert("clicked_location".to_owned(), args.get(5).copied().unwrap_or(JValue::Null));
+        Ok(None)
+    });
+    for (method, key, desc) in [
+        ("getClickedPos", "pos", "()Lnet/minecraft/core/BlockPos;"),
+        ("getItemInHand", "item", "()Lnet/minecraft/world/item/ItemStack;"),
+        ("getLevel", "level", "()Lnet/minecraft/world/level/Level;"),
+        ("getPlayer", "player", "()Lnet/minecraft/world/entity/player/Player;"),
+        ("getClickedFace", "direction", "()Lnet/minecraft/core/Direction;"),
+        ("getClickLocation", "clicked_location", "()Lnet/minecraft/world/phys/Vec3;"),
+        ("getHand", "hand", "()Lnet/minecraft/world/InteractionHand;"),
+    ] {
+        reg(loader, state, count, "net/minecraft/world/item/context/UseOnContext", method, desc, move |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let value = object_prop_get(&lock(state), handle, key);
+            if !is_null_value(value) { return Ok(Some(value)); }
+            if key == "level" {
+                let mut st = lock(state);
+                let level = st.minecraft_objects.get("player_level").copied().unwrap_or_else(|| { let h = rt.heap.alloc_instance(crate::heap::CLASS_LEVEL, 0); st.minecraft_objects.insert("player_level".to_owned(), JValue::Ref(h)); JValue::Ref(h) });
+                st.object_props.entry(handle.0).or_default().insert("level".to_owned(), level);
+                return Ok(Some(level));
+            }
+            Ok(Some(JValue::Null))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/world/item/context/BlockPlaceContext", "<init>", "(Lnet/minecraft/world/item/context/UseOnContext;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let source = args.get(1).and_then(|v| v.as_ref());
+        let props = source.and_then(|h| lock(state).object_props.get(&h.0).cloned()).unwrap_or_default();
+        let mut st = lock(state);
+        let target = st.object_props.entry(handle.0).or_default();
+        for (key, value) in props { target.insert(key, value); }
+        if let Some(pos) = target.get("pos").copied() { target.insert("clicked_pos".to_owned(), pos); }
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/item/context/BlockPlaceContext", "getClickedPos", "()Lnet/minecraft/core/BlockPos;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = object_prop_get(&lock(state), handle, "clicked_pos");
+        if !is_null_value(value) { return Ok(Some(value)); }
+        Ok(Some(object_prop_get(&lock(state), handle, "pos")))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/context/BlockPlaceContext", "getLevel", "()Lnet/minecraft/world/level/Level;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let value = object_prop_get(&lock(state), handle, "level");
+        if !is_null_value(value) { return Ok(Some(value)); }
+        let mut st = lock(state);
+        let level = st.minecraft_objects.get("player_level").copied().unwrap_or_else(|| { let h = rt.heap.alloc_instance(crate::heap::CLASS_LEVEL, 0); st.minecraft_objects.insert("player_level".to_owned(), JValue::Ref(h)); JValue::Ref(h) });
+        st.object_props.entry(handle.0).or_default().insert("level".to_owned(), level);
+        Ok(Some(level))
+    });
+    {
+        let (class_name, method) = ("net/minecraft/world/item/component/ItemContainerContents", "copyInto");
+        let _ = (class_name, method);
+    }
+    reg(loader, state, count, "net/minecraft/world/item/component/ItemContainerContents", "copyInto", "(Lnet/minecraft/core/NonNullList;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let target = args.get(1).and_then(|v| v.as_ref());
+        let items = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        if let Some(target) = target {
+            lock(state).lists.insert(target.0, items);
+        }
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/item/component/ItemContainerContents", "fromItems", "(Ljava/util/List;)Lnet/minecraft/world/item/component/ItemContainerContents;", |state, rt, args| {
+        let items = args.first().and_then(|v| v.as_ref()).map(|h| list_values(&lock(state), h)).unwrap_or_default();
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).lists.insert(handle.0, items);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/component/SeededContainerLoot", "lootTable", "()Lnet/minecraft/resources/ResourceKey;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "loot_table");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let mut st = lock(state);
+        let key = alloc_resource_key(rt, &mut st, "minecraft:chests/simple_dungeon".to_owned(), "minecraft".to_owned(), "chests/simple_dungeon".to_owned());
+        st.object_props.entry(handle.0).or_default().insert("loot_table".to_owned(), key);
+        Ok(Some(key))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/component/SeededContainerLoot", "seed", "()J", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I64(object_prop_int(&lock(state), handle, "seed", 0) as i64)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/material/FluidState", "getAmount", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I32(object_prop_int(&lock(state), handle, "amount", 0))))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/material/FluidState", "is", "(Lnet/minecraft/tags/TagKey;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let tag = args.get(1).copied().unwrap_or(JValue::Null);
+        let stored = object_prop_get(&lock(state), handle, "tag");
+        Ok(Some(JValue::I32(i32::from(stored.as_ref().is_some_and(|h| Some(h) == tag.as_ref())))))
+    });
+
+    // ---- Pack #4: NeoForge fluids / energy / capabilities / network / config / events ----
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "<init>", "(Lnet/minecraft/world/level/material/Fluid;I)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let fluid = args.get(1).copied().unwrap_or(JValue::Null);
+        let amount = i32_arg(args, 2)?.max(0);
+        lock(state).fluid_stacks.insert(handle.0, (fluid, amount));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "<init>", "(Lnet/minecraft/world/level/material/Fluid;ILnet/minecraft/core/component/DataComponentPatch;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let fluid = args.get(1).copied().unwrap_or(JValue::Null);
+        let amount = i32_arg(args, 2)?.max(0);
+        let patch = args.get(3).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        st.fluid_stacks.insert(handle.0, (fluid, amount));
+        st.object_props.entry(handle.0).or_default().insert("components_patch".to_owned(), patch);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "getFluid", "()Lnet/minecraft/world/level/material/Fluid;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(lock(state).fluid_stacks.get(&handle.0).map_or(JValue::Null, |fs| fs.0)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "getAmount", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I32(lock(state).fluid_stacks.get(&handle.0).map_or(0, |fs| fs.1))))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "setAmount", "(I)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let amount = i32_arg(args, 1)?.max(0);
+        if let Some(fs) = lock(state).fluid_stacks.get_mut(&handle.0) { fs.1 = amount; }
+        Ok(None)
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "isEmpty", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let empty = lock(state).fluid_stacks.get(&handle.0).is_none_or(|fs| fs.1 <= 0 || is_null_value(fs.0));
+        Ok(Some(JValue::I32(i32::from(empty))))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "copy", "()Lnet/neoforged/neoforge/fluids/FluidStack;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (fluid, amount) = lock(state).fluid_stacks.get(&handle.0).copied().unwrap_or((JValue::Null, 0));
+        let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
+        let mut st = lock(state);
+        st.fluid_stacks.insert(out.0, (fluid, amount));
+        let patch = st.object_props.get(&handle.0).and_then(|p| p.get("components_patch")).copied();
+        if let Some(patch) = patch { st.object_props.entry(out.0).or_default().insert("components_patch".to_owned(), patch); }
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "grow", "(I)Lnet/neoforged/neoforge/fluids/FluidStack;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let delta = i32_arg(args, 1)?;
+        if let Some(fs) = lock(state).fluid_stacks.get_mut(&handle.0) { fs.1 = (fs.1 + delta).max(0); }
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "shrink", "(I)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let delta = i32_arg(args, 1)?;
+        if let Some(fs) = lock(state).fluid_stacks.get_mut(&handle.0) { fs.1 = (fs.1 - delta).max(0); }
+        Ok(None)
+    });
+    for (method, desc) in [
+        ("is", "(Lnet/minecraft/world/level/material/Fluid;)Z"),
+        ("is", "(Lnet/minecraft/tags/TagKey;)Z"),
+    ] {
+        reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", method, desc, move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let other = args.get(1).copied().unwrap_or(JValue::Null);
+            let st = lock(state);
+            let fluid = st.fluid_stacks.get(&handle.0).map_or(JValue::Null, |fs| fs.0);
+            let matches = if desc.contains("TagKey") {
+                false
+            } else {
+                other.as_ref().is_some_and(|h| fluid.as_ref() == Some(h))
+            };
+            Ok(Some(JValue::I32(i32::from(matches))))
+        });
+    }
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "isSameFluid", "(Lnet/neoforged/neoforge/fluids/FluidStack;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let st = lock(state);
+        let lhs = st.fluid_stacks.get(&handle.0).map(|fs| fs.0);
+        let rhs = other.and_then(|h| st.fluid_stacks.get(&h.0).map(|fs| fs.0));
+        Ok(Some(JValue::I32(i32::from(lhs.is_some() && lhs == rhs))))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "isSameFluidSameComponents", "(Lnet/neoforged/neoforge/fluids/FluidStack;Lnet/neoforged/neoforge/fluids/FluidStack;)Z", |state, _, args| {
+        let lhs = args.first().and_then(|v| v.as_ref());
+        let rhs = args.get(1).and_then(|v| v.as_ref());
+        let st = lock(state);
+        let same = lhs.and_then(|h| st.fluid_stacks.get(&h.0).map(|fs| fs.0)) == rhs.and_then(|h| st.fluid_stacks.get(&h.0).map(|fs| fs.0));
+        Ok(Some(JValue::I32(i32::from(same && lhs.is_some()))))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "getComponentsPatch", "()Lnet/minecraft/core/component/DataComponentPatch;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "components_patch");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let patch = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.maps.insert(patch.0, HashMap::new());
+        st.object_props.entry(handle.0).or_default().insert("components_patch".to_owned(), JValue::Ref(patch));
+        Ok(Some(JValue::Ref(patch)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "getHoverName", "()Lnet/minecraft/network/chat/Component;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let fluid = lock(state).fluid_stacks.get(&handle.0).map_or(JValue::Null, |fs| fs.0);
+        let mut st = lock(state);
+        Ok(Some(alloc_component(rt, format!("fluid#{}", fluid.as_ref().map_or(0, |h| h.0)), &mut st)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "equals", "(Ljava/lang/Object;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let st = lock(state);
+        let lhs = st.fluid_stacks.get(&handle.0).map(|fs| (fs.0, fs.1));
+        let rhs = other.and_then(|h| st.fluid_stacks.get(&h.0).map(|fs| (fs.0, fs.1)));
+        Ok(Some(JValue::I32(i32::from(lhs.is_some() && lhs == rhs))))
+    });
+    // Fluid / FlowingFluid / FluidState
+    reg(loader, state, count, "net/minecraft/world/level/material/Fluid", "getFluidType", "()Lnet/neoforged/neoforge/fluids/FluidType;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let fluid_type = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(fluid_type.0).or_default().insert("fluid".to_owned(), JValue::Ref(handle));
+        Ok(Some(JValue::Ref(fluid_type)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/material/Fluid", "builtInRegistryHolder", "()Lnet/minecraft/core/Holder$Reference;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let holder = rt.heap.alloc_instance(SHIM_CLASS_HOLDER, 0);
+        lock(state).object_props.entry(holder.0).or_default().insert("value".to_owned(), JValue::Ref(handle));
+        Ok(Some(JValue::Ref(holder)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/material/Fluid", "defaultFluidState", "()Lnet/minecraft/world/level/material/FluidState;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let state_handle = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STATE, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(state_handle.0).or_default();
+        props.insert("fluid".to_owned(), JValue::Ref(handle));
+        props.insert("amount".to_owned(), JValue::I32(0));
+        Ok(Some(JValue::Ref(state_handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/material/Fluid", "isSame", "(Lnet/minecraft/world/level/material/Fluid;)Z", |_state, _, args| {
+        let handle = recv_handle(args)?;
+        let other = args.get(1).and_then(|v| v.as_ref());
+        Ok(Some(JValue::I32(i32::from(other == Some(handle)))))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/material/FlowingFluid", "getSource", "(Lnet/minecraft/world/level/material/FluidState;)Lnet/minecraft/world/level/material/FluidState;", |state, rt, args| {
+        let receiver = recv_handle(args)?;
+        let state_handle = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STATE, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(state_handle.0).or_default();
+        props.insert("fluid".to_owned(), JValue::Ref(receiver));
+        props.insert("amount".to_owned(), JValue::I32(8));
+        props.insert("source".to_owned(), JValue::I32(1));
+        Ok(Some(JValue::Ref(state_handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/material/FlowingFluid", "getTickDelay", "(Lnet/minecraft/world/level/LevelReader;)I", |_, _, _| Ok(Some(JValue::I32(5))));
+    // FluidState
+    reg(loader, state, count, "net/minecraft/world/level/material/FluidState", "isEmpty", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let amount = object_prop_int(&lock(state), handle, "amount", 0);
+        Ok(Some(JValue::I32(i32::from(amount <= 0))))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/material/FluidState", "isSource", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I32(i32::from(object_prop_int(&lock(state), handle, "source", 0) != 0))))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/material/FluidState", "getType", "()Lnet/minecraft/world/level/material/Fluid;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(object_prop_get(&lock(state), handle, "fluid")))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/material/FluidState", "getExplosionResistance", "()F", |_, _, _| Ok(Some(JValue::F64(100.0))));
+    reg(loader, state, count, "net/minecraft/world/level/material/FluidState", "getOwnHeight", "()F", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let amount = object_prop_int(&lock(state), handle, "amount", 0);
+        Ok(Some(JValue::F64(f64::from(amount as f32 / 9.0))))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/material/FluidState", "is", "(Lnet/minecraft/world/level/material/Fluid;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let fluid = object_prop_get(&lock(state), handle, "fluid");
+        Ok(Some(JValue::I32(i32::from(fluid.as_ref() == other))))
+    });
+    // Fluid handler / FluidTank
+    for owner in [
+        "net/neoforged/neoforge/fluids/FluidTank",
+        "net/neoforged/neoforge/fluids/capability/IFluidHandler",
+    ] {
+        reg(loader, state, count, owner, "<init>", "(I)V", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let capacity = i32_arg(args, 1)?.max(0);
+            let fluid = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
+            lock(state).fluid_stacks.insert(fluid.0, (JValue::Null, 0));
+            lock(state).fluid_handlers.insert(handle.0, vec![(JValue::Ref(fluid), 0, capacity)]);
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "getTanks", "()I", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(JValue::I32(lock(state).fluid_handlers.get(&handle.0).map_or(0, |t| t.len() as i32))))
+        });
+        reg(loader, state, count, owner, "getFluidInTank", "(I)Lnet/neoforged/neoforge/fluids/FluidStack;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let index = i32_arg(args, 1)?.max(0) as usize;
+            let tank = lock(state).fluid_handlers.get(&handle.0).and_then(|t| t.get(index)).cloned();
+            let Some((fluid_stack_handle, amount, _capacity)) = tank else {
+                let mut st = lock(state);
+                let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
+                st.fluid_stacks.insert(out.0, (JValue::Null, 0));
+                return Ok(Some(JValue::Ref(out)));
+            };
+            let fluid = fluid_stack_handle.as_ref().and_then(|h| lock(state).fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
+            let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
+            lock(state).fluid_stacks.insert(out.0, (fluid, amount));
+            Ok(Some(JValue::Ref(out)))
+        });
+        reg(loader, state, count, owner, "getTankCapacity", "(I)I", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let index = i32_arg(args, 1)?.max(0) as usize;
+            Ok(Some(JValue::I32(lock(state).fluid_handlers.get(&handle.0).and_then(|t| t.get(index)).map_or(0, |t| t.2))))
+        });
+        reg_ctx(loader, state, count, owner, "fill", "(Lnet/neoforged/neoforge/fluids/FluidStack;Lnet/neoforged/neoforge/fluids/capability/IFluidHandler$FluidAction;)I", |_, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let stack = args.get(1).and_then(|v| v.as_ref());
+            let action = args.get(2).and_then(|v| v.as_ref());
+            let (incoming_fluid, incoming_amount) = stack.and_then(|h| lock(state).fluid_stacks.get(&h.0).copied()).unwrap_or((JValue::Null, 0));
+            let simulate = action_name(state, action).contains("SIMULATE");
+            let (mut tanks, fluids) = {
+                let st = lock(state);
+                let tanks = st.fluid_handlers.get(&handle.0).cloned().unwrap_or_default();
+                (tanks, st.fluid_stacks.clone())
+            };
+            if tanks.is_empty() {
+                let fluid_stack = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
+                let mut st = lock(state);
+                st.fluid_stacks.insert(fluid_stack.0, (JValue::Null, 0));
+                tanks.push((JValue::Ref(fluid_stack), 0, 0));
+            }
+            let mut accepted = 0_i32;
+            for (fluid_handle, amount, capacity) in tanks.iter_mut() {
+                let fluid = fluid_handle.as_ref().and_then(|h| fluids.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
+                let matches = (is_null_value(fluid) || fluid.as_ref() == incoming_fluid.as_ref()) && *amount < *capacity;
+                if matches {
+                    accepted = incoming_amount.max(0).min((*capacity - *amount).max(0));
+                    if !simulate && accepted > 0 {
+                        *amount += accepted;
+                        if let Some(h) = fluid_handle.as_ref()
+                            && let Some(fs) = fluids.get(&h.0) {
+                                let _ = fs;
+                            }
+                    }
+                    break;
+                }
+            }
+            let mut st = lock(state);
+            if !simulate && accepted > 0 {
+                for (index, (fluid_handle, amount, _capacity)) in tanks.iter().enumerate() {
+                    if let Some(h) = fluid_handle.as_ref()
+                        && let Some(fs) = st.fluid_stacks.get_mut(&h.0)
+                            && (fs.1 != *amount || *amount > 0) {
+                                fs.0 = incoming_fluid;
+                                fs.1 = *amount;
+                            }
+                    let _ = index;
+                }
+            }
+            st.fluid_handlers.insert(handle.0, tanks);
+            Ok(Some(JValue::I32(accepted)))
+        });
+        reg_ctx(loader, state, count, owner, "drain", "(Lnet/neoforged/neoforge/fluids/FluidStack;Lnet/neoforged/neoforge/fluids/capability/IFluidHandler$FluidAction;)Lnet/neoforged/neoforge/fluids/FluidStack;", |_, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let requested = args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).fluid_stacks.get(&h.0).map(|fs| fs.1)).unwrap_or(0);
+            let action = args.get(2).and_then(|v| v.as_ref());
+            let simulate = action_name(state, action).contains("SIMULATE");
+            let mut drained = (JValue::Null, 0);
+            {
+                let mut st = lock(state);
+                let mut tanks = st.fluid_handlers.get(&handle.0).cloned().unwrap_or_default();
+                if let Some((fluid_handle, amount, _capacity)) = tanks.first_mut() {
+                    let take = requested.max(0).min(*amount);
+                    let fluid = fluid_handle.as_ref().and_then(|h| st.fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
+                    if !simulate {
+                        *amount -= take;
+                        if let Some(h) = fluid_handle.as_ref()
+                            && let Some(fs) = st.fluid_stacks.get_mut(&h.0) { fs.1 = *amount; }
+                    }
+                    drained = (fluid, take);
+                }
+                st.fluid_handlers.insert(handle.0, tanks);
+            }
+            let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
+            lock(state).fluid_stacks.insert(out.0, drained);
+            Ok(Some(JValue::Ref(out)))
+        });
+        reg_ctx(loader, state, count, owner, "drain", "(ILnet/neoforged/neoforge/fluids/capability/IFluidHandler$FluidAction;)Lnet/neoforged/neoforge/fluids/FluidStack;", |_, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let requested = i32_arg(args, 1)?.max(0);
+            let action = args.get(2).and_then(|v| v.as_ref());
+            let simulate = action_name(state, action).contains("SIMULATE");
+            let mut drained = (JValue::Null, 0);
+            {
+                let mut st = lock(state);
+                let mut tanks = st.fluid_handlers.get(&handle.0).cloned().unwrap_or_default();
+                if let Some((fluid_handle, amount, _capacity)) = tanks.first_mut() {
+                    let take = requested.min(*amount);
+                    let fluid = fluid_handle.as_ref().and_then(|h| st.fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
+                    if !simulate {
+                        *amount -= take;
+                        if let Some(h) = fluid_handle.as_ref()
+                            && let Some(fs) = st.fluid_stacks.get_mut(&h.0) { fs.1 = *amount; }
+                    }
+                    drained = (fluid, take);
+                }
+                st.fluid_handlers.insert(handle.0, tanks);
+            }
+            let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
+            lock(state).fluid_stacks.insert(out.0, drained);
+            Ok(Some(JValue::Ref(out)))
+        });
+        reg(loader, state, count, owner, "isFluidValid", "(ILnet/neoforged/neoforge/fluids/FluidStack;)Z", |_, _, _| Ok(Some(JValue::I32(1))));
+    }
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidUtil", "getFluidContained", "(Lnet/minecraft/world/item/ItemStack;)Ljava/util/Optional;", |state, rt, args| {
+        let stack = args.first().and_then(|v| v.as_ref());
+        let fluid_stack = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
+        let mut st = lock(state);
+        let amount = stack.and_then(|h| st.item_components.get(&h.0)).and_then(|c| c.get("fluid_amount")).and_then(|v| v.as_i32()).unwrap_or(0);
+        st.fluid_stacks.insert(fluid_stack.0, (JValue::Null, amount));
+        let value = if amount > 0 { Some(JValue::Ref(fluid_stack)) } else { None };
+        Ok(Some(alloc_optional(rt, &mut st, value)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidActionResult", "success", "(Lnet/minecraft/world/item/ItemStack;)Lnet/neoforged/neoforge/fluids/FluidActionResult;", |state, rt, args| {
+        let result = args.first().copied().unwrap_or(JValue::Null);
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("success".to_owned(), JValue::I32(1));
+        props.insert("result".to_owned(), result);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidActionResult", "isSuccess", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I32(i32::from(object_prop_int(&lock(state), handle, "success", 0) != 0))))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidActionResult", "getResult", "()Lnet/minecraft/world/item/ItemStack;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(object_prop_get(&lock(state), handle, "result")))
+    });
+    // IClientFluidTypeExtensions
+    reg(loader, state, count, "net/neoforged/neoforge/client/extensions/common/IClientFluidTypeExtensions", "of", "(Lnet/minecraft/world/level/material/Fluid;)Lnet/neoforged/neoforge/client/extensions/common/IClientFluidTypeExtensions;", |state, rt, args| {
+        let fluid = args.first().copied().unwrap_or(JValue::Null);
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(handle.0).or_default().insert("fluid".to_owned(), fluid);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/client/extensions/common/IClientFluidTypeExtensions", "getStillTexture", "(Lnet/neoforged/neoforge/fluids/FluidStack;)Lnet/minecraft/resources/ResourceLocation;", |state, rt, _args| {
+        let mut st = lock(state);
+        Ok(Some(alloc_location(rt, &mut st, "minecraft".to_owned(), "block/water_still".to_owned())))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/client/extensions/common/IClientFluidTypeExtensions", "getFlowingTexture", "(Lnet/neoforged/neoforge/fluids/FluidStack;)Lnet/minecraft/resources/ResourceLocation;", |state, rt, _args| {
+        let mut st = lock(state);
+        Ok(Some(alloc_location(rt, &mut st, "minecraft".to_owned(), "block/water_flow".to_owned())))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/client/extensions/common/IClientFluidTypeExtensions", "getTintColor", "(Lnet/neoforged/neoforge/fluids/FluidStack;)I", |_, _, _| Ok(Some(JValue::I32(-1))));
+    reg(loader, state, count, "net/neoforged/neoforge/client/extensions/common/IClientFluidTypeExtensions", "getTintColor", "()I", |_, _, _| Ok(Some(JValue::I32(-1))));
+    // EnergyStorage / IEnergyStorage
+    for owner in [
+        "net/neoforged/neoforge/energy/EnergyStorage",
+        "net/neoforged/neoforge/energy/IEnergyStorage",
+    ] {
+        for (desc, arity) in [("(I)V", 1_usize), ("(II)V", 2), ("(III)V", 3), ("(IIII)V", 4)] {
+            reg(loader, state, count, owner, "<init>", desc, move |state, _, args| {
+                let handle = recv_handle(args)?;
+                let capacity = i32_arg(args, 1)?.max(0);
+                let max_receive = if arity >= 2 { i32_arg(args, 2)? } else { capacity };
+                let max_extract = if arity >= 3 { i32_arg(args, 3)? } else { capacity };
+                let energy = if arity >= 4 { i32_arg(args, 4)? } else { 0 };
+                let mut st = lock(state);
+                st.energy.insert(handle.0, EnergyData {
+                    energy: energy.min(capacity),
+                    capacity,
+                    max_receive,
+                    max_extract,
+                    can_receive: true,
+                    can_extract: true,
+                });
+                Ok(None)
+            });
+        }
+        reg(loader, state, count, owner, "receiveEnergy", "(IZ)I", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let amount = i32_arg(args, 1)?.max(0);
+            let simulate = bool_arg(args, 2);
+            let mut st = lock(state);
+            let data = st.energy.entry(handle.0).or_default();
+            let accepted = if data.can_receive { amount.min(data.max_receive.min((data.capacity - data.energy).max(0))).max(0) } else { 0 };
+            if !simulate { data.energy += accepted; }
+            Ok(Some(JValue::I32(accepted)))
+        });
+        reg(loader, state, count, owner, "extractEnergy", "(IZ)I", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let amount = i32_arg(args, 1)?.max(0);
+            let simulate = bool_arg(args, 2);
+            let mut st = lock(state);
+            let data = st.energy.entry(handle.0).or_default();
+            let extracted = if data.can_extract { amount.min(data.max_extract).min(data.energy).max(0) } else { 0 };
+            if !simulate { data.energy -= extracted; }
+            Ok(Some(JValue::I32(extracted)))
+        });
+        reg(loader, state, count, owner, "getEnergyStored", "()I", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(JValue::I32(lock(state).energy.get(&handle.0).map_or(0, |e| e.energy))))
+        });
+        reg(loader, state, count, owner, "getMaxEnergyStored", "()I", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(JValue::I32(lock(state).energy.get(&handle.0).map_or(0, |e| e.capacity))))
+        });
+        reg(loader, state, count, owner, "canExtract", "()Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(JValue::I32(i32::from(lock(state).energy.get(&handle.0).is_some_and(|e| e.can_extract)))))
+        });
+        reg(loader, state, count, owner, "canReceive", "()Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(JValue::I32(i32::from(lock(state).energy.get(&handle.0).is_some_and(|e| e.can_receive)))))
+        });
+    }
+    reg(loader, state, count, "net/neoforged/neoforge/energy/EnergyStorage", "setEnergy", "(I)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let value = i32_arg(args, 1)?;
+        if let Some(data) = lock(state).energy.get_mut(&handle.0) {
+            data.energy = value.clamp(0, data.capacity);
+        }
+        Ok(None)
+    });
+    // Capabilities
+    for (owner, capability_kind) in [
+        ("net/neoforged/neoforge/capabilities/BlockCapability", "block"),
+        ("net/neoforged/neoforge/capabilities/ItemCapability", "item"),
+    ] {
+        reg(loader, state, count, owner, "createSided", "(Lnet/minecraft/resources/ResourceLocation;Ljava/lang/Class;)Lnet/neoforged/neoforge/capabilities/BlockCapability;", move |state, rt, args| {
+            let location = args.first().copied().unwrap_or(JValue::Null);
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            let mut st = lock(state);
+            let props = st.object_props.entry(handle.0).or_default();
+            props.insert("location".to_owned(), location);
+            props.insert("kind".to_owned(), JValue::Ref(rt.heap.alloc_string(capability_kind.to_owned())));
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    reg(loader, state, count, "net/neoforged/neoforge/capabilities/ItemCapability", "createVoid", "(Lnet/minecraft/resources/ResourceLocation;Ljava/lang/Class;)Lnet/neoforged/neoforge/capabilities/ItemCapability;", |state, rt, args| {
+        let location = args.first().copied().unwrap_or(JValue::Null);
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("location".to_owned(), location);
+        props.insert("void".to_owned(), JValue::I32(1));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/capabilities/BlockCapabilityCache", "create", "(Lnet/neoforged/neoforge/capabilities/BlockCapability;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Ljava/lang/Object;)Lnet/neoforged/neoforge/capabilities/BlockCapabilityCache;", |state, rt, args| {
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("capability".to_owned(), args.first().copied().unwrap_or(JValue::Null));
+        props.insert("level".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+        props.insert("pos".to_owned(), args.get(2).copied().unwrap_or(JValue::Null));
+        props.insert("context".to_owned(), args.get(3).copied().unwrap_or(JValue::Null));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/capabilities/BlockCapabilityCache", "getCapability", "()Ljava/lang/Object;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "cached_capability");
+        Ok(Some(existing))
+    });
+    for owner in [
+        "net/neoforged/neoforge/capabilities/RegisterCapabilitiesEvent",
+        "net/neoforged/bus/api/Event",
+        "net/neoforged/fml/event/config/ModConfigEvent$Loading",
+        "net/neoforged/fml/event/config/ModConfigEvent$Reloading",
+    ] {
+        if owner.ends_with("Loading") || owner.ends_with("Reloading") {
+            reg(loader, state, count, owner, "getConfig", "()Lnet/neoforged/fml/config/ModConfig;", |state, _, args| {
+                let handle = recv_handle(args)?;
+                let existing = object_prop_get(&lock(state), handle, "config");
+                if !is_null_value(existing) { return Ok(Some(existing)); }
+                Ok(Some(JValue::Null))
+            });
+        }
+    }
+    reg(loader, state, count, "net/neoforged/neoforge/capabilities/RegisterCapabilitiesEvent", "registerBlockEntity", "(Lnet/neoforged/neoforge/capabilities/BlockCapability;Lnet/minecraft/world/level/block/entity/BlockEntityType;Lnet/neoforged/neoforge/capabilities/ICapabilityProvider;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        let count = props.get("registered").and_then(|v| v.as_i32()).unwrap_or(0);
+        props.insert("registered".to_owned(), JValue::I32(count + 1));
+        props.insert(format!("capability_{count}"), args.get(1).copied().unwrap_or(JValue::Null));
+        props.insert(format!("entity_type_{count}"), args.get(2).copied().unwrap_or(JValue::Null));
+        props.insert(format!("provider_{count}"), args.get(3).copied().unwrap_or(JValue::Null));
+        Ok(None)
+    });
+    loader.register_static_field_factory("net/neoforged/neoforge/capabilities/Capabilities$ItemHandler", "BLOCK", "Lnet/neoforged/neoforge/capabilities/ItemCapability;", {
+        let captured = state.clone();
+        Arc::new(move |rt| {
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            lock(&captured).object_props.entry(handle.0).or_default().insert("kind".to_owned(), JValue::Ref(rt.heap.alloc_string("item_handler:block".to_owned())));
+            JValue::Ref(handle)
+        })
+    });
+    loader.register_static_field_factory("net/neoforged/neoforge/capabilities/Capabilities$FluidHandler", "BLOCK", "Lnet/neoforged/neoforge/capabilities/BlockCapability;", {
+        let captured = state.clone();
+        Arc::new(move |rt| {
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            lock(&captured).object_props.entry(handle.0).or_default().insert("kind".to_owned(), JValue::Ref(rt.heap.alloc_string("fluid_handler:block".to_owned())));
+            JValue::Ref(handle)
+        })
+    });
+    loader.register_static_field_factory("net/neoforged/neoforge/capabilities/Capabilities$EnergyStorage", "BLOCK", "Lnet/neoforged/neoforge/capabilities/BlockCapability;", {
+        let captured = state.clone();
+        Arc::new(move |rt| {
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            lock(&captured).object_props.entry(handle.0).or_default().insert("kind".to_owned(), JValue::Ref(rt.heap.alloc_string("energy:block".to_owned())));
+            JValue::Ref(handle)
+        })
+    });
+    for (owner, fields) in [
+        ("net/neoforged/neoforge/capabilities/Capabilities$ItemHandler", &["ITEM", "ENTITY"][..]),
+        ("net/neoforged/neoforge/capabilities/Capabilities$FluidHandler", &["ITEM", "ENTITY"][..]),
+        ("net/neoforged/neoforge/capabilities/Capabilities$EnergyStorage", &["ITEM", "ENTITY"][..]),
+    ] {
+        for field in fields {
+            let captured = state.clone();
+            let field_owned = (*field).to_owned();
+            let owner_kind = owner.rsplit('$').next().unwrap_or("capability").to_owned();
+            loader.register_static_field_factory(owner, field, "Lnet/neoforged/neoforge/capabilities/BlockCapability;", Arc::new(move |rt| {
+                let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+                lock(&captured).object_props.entry(handle.0).or_default().insert("kind".to_owned(), JValue::Ref(rt.heap.alloc_string(format!("{owner_kind}:{field_owned}"))));
+                JValue::Ref(handle)
+            }));
+        }
+    }
+    // Network payloads
+    reg(loader, state, count, "net/neoforged/neoforge/network/handling/IPayloadContext", "player", "()Lnet/minecraft/world/entity/player/Player;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "player");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let player = rt.heap.alloc_instance(SHIM_CLASS_PLAYER, 0);
+        let mut st = lock(state);
+        st.object_props.entry(player.0).or_default();
+        st.object_props.entry(handle.0).or_default().insert("player".to_owned(), JValue::Ref(player));
+        Ok(Some(JValue::Ref(player)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/network/handling/IPayloadContext", "level", "()Lnet/minecraft/world/level/Level;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let level = st.minecraft_objects.get("player_level").copied().unwrap_or_else(|| { let h = rt.heap.alloc_instance(crate::heap::CLASS_LEVEL, 0); st.minecraft_objects.insert("player_level".to_owned(), JValue::Ref(h)); JValue::Ref(h) });
+        st.object_props.entry(handle.0).or_default().insert("level".to_owned(), level);
+        Ok(Some(level))
+    });
+    reg_ctx(loader, state, count, "net/neoforged/neoforge/network/handling/IPayloadContext", "enqueueWork", "(Ljava/lang/Runnable;)V", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let runnable = args.get(1).copied().unwrap_or(JValue::Null);
+        if let Some(runnable_handle) = runnable.as_ref() {
+            if loader.lambda_of(runnable_handle).is_some() {
+                invoke_object_method(loader, rt, runnable, "run", "()V", &[])?;
+            } else {
+                let count = object_prop_int(&lock(state), handle, "work_items", 0) + 1;
+                lock(state).object_props.entry(handle.0).or_default().insert("work_items".to_owned(), JValue::I32(count));
+            }
+        }
+        Ok(None)
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/network/PayloadRegistrar", "playToClient", "(Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/BiConsumer;)Lnet/neoforged/neoforge/network/PayloadRegistrar;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let codec = args.get(1).copied().unwrap_or(JValue::Null);
+        let handler = args.get(2).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("client_codec".to_owned(), codec);
+        props.insert("client_handler".to_owned(), handler);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/network/PayloadRegistrar", "playToServer", "(Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/BiConsumer;)Lnet/neoforged/neoforge/network/PayloadRegistrar;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let codec = args.get(1).copied().unwrap_or(JValue::Null);
+        let handler = args.get(2).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("server_codec".to_owned(), codec);
+        props.insert("server_handler".to_owned(), handler);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/network/PayloadRegistrar", "playBidirectional", "(Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/BiConsumer;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/BiConsumer;)Lnet/neoforged/neoforge/network/PayloadRegistrar;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("client_codec".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+        props.insert("client_handler".to_owned(), args.get(2).copied().unwrap_or(JValue::Null));
+        props.insert("server_codec".to_owned(), args.get(3).copied().unwrap_or(JValue::Null));
+        props.insert("server_handler".to_owned(), args.get(4).copied().unwrap_or(JValue::Null));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/network/PayloadRegistrar", "optional", "()Lnet/neoforged/neoforge/network/PayloadRegistrar;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).object_props.entry(handle.0).or_default().insert("optional".to_owned(), JValue::I32(1));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg_ctx(loader, state, count, "net/neoforged/neoforge/network/RegistrationHelper", "register", "(ZLjava/lang/String;Lnet/neoforged/neoforge/network/RegistrationHelper$PayloadBuilder;)V", |_, _, _, _| Ok(None));
+    reg_ctx(loader, state, count, "net/neoforged/neoforge/network/RegistrationHelper$PayloadBuilder", "consumer", "(Ljava/util/function/BiConsumer;)Lnet/neoforged/neoforge/network/RegistrationHelper$PayloadBuilder;", |_, _, _, args| Ok(args.first().copied()));
+    reg_ctx(loader, state, count, "net/neoforged/neoforge/network/RegistrationHelper$PayloadBuilder", "codec", "(Lnet/minecraft/network/codec/StreamCodec;)Lnet/neoforged/neoforge/network/RegistrationHelper$PayloadBuilder;", |_, _, _, args| Ok(args.first().copied()));
+    reg(loader, state, count, "net/neoforged/neoforge/network/RegisterPayloadHandlersEvent", "registrar", "(Ljava/lang/String;)Lnet/neoforged/neoforge/network/PayloadRegistrar;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let version = str_arg(rt, args, 1)?;
+        let registrar = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.object_props.entry(registrar.0).or_default().insert("version".to_owned(), JValue::Ref(rt.heap.alloc_string(version)));
+        st.object_props.entry(handle.0).or_default().insert("registrar".to_owned(), JValue::Ref(registrar));
+        Ok(Some(JValue::Ref(registrar)))
+    });
+    for (name, desc) in [
+        ("sendToServer", "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;[Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;)V"),
+        ("sendToAllPlayers", "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;[Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;)V"),
+        ("sendToPlayer", "(Lnet/minecraft/server/level/ServerPlayer;Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;[Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;)V"),
+    ] {
+        reg(loader, state, count, "net/neoforged/neoforge/network/PacketDistributor", name, desc, |state, _, args| {
+            let mut st = lock(state);
+            st.object_props.entry(0).or_default().insert("last_payload".to_owned(), args.first().copied().unwrap_or(JValue::Null));
+            let count = st.object_props.get(&0).and_then(|p| p.get("payload_count")).and_then(|v| v.as_i32()).unwrap_or(0);
+            st.object_props.entry(0).or_default().insert("payload_count".to_owned(), JValue::I32(count + 1));
+            Ok(None)
+        });
+    }
+    // Config spec
+    for owner in [
+        "net/neoforged/neoforge/common/ModConfigSpec$Builder",
+        "net/neoforged/fml/config/ModConfigSpec$Builder",
+    ] {
+        reg(loader, state, count, owner, "<init>", "()V", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            lock(state).object_props.entry(handle.0).or_default();
+            let _ = rt;
+            Ok(None)
+        });
+        for desc in ["(Ljava/lang/String;)Lnet/neoforged/neoforge/common/ModConfigSpec$Builder;", "([Ljava/lang/String;)Lnet/neoforged/neoforge/common/ModConfigSpec$Builder;"] {
+            reg(loader, state, count, owner, "comment", desc, |state, _, args| {
+                let handle = recv_handle(args)?;
+                let comment = args.get(1).copied().unwrap_or(JValue::Null);
+                lock(state).object_props.entry(handle.0).or_default().insert("comment".to_owned(), comment);
+                Ok(Some(JValue::Ref(handle)))
+            });
+        }
+        reg(loader, state, count, owner, "build", "()Lnet/neoforged/neoforge/common/ModConfigSpec;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let spec = rt.heap.alloc_instance(SHIM_CLASS_MOD_CONFIG_SPEC, 0);
+            let mut st = lock(state);
+            let props = st.object_props.get(&handle.0).cloned().unwrap_or_default();
+            st.object_props.insert(spec.0, props);
+            Ok(Some(JValue::Ref(spec)))
+        });
+        reg(loader, state, count, owner, "defineInRange", "(Ljava/lang/String;III)Lnet/neoforged/neoforge/common/ModConfigSpec$IntValue;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let name = str_arg(rt, args, 1)?;
+            let default = i32_arg(args, 2)?;
+            let min = i32_arg(args, 3)?;
+            let max = i32_arg(args, 4)?;
+            let value = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            let mut st = lock(state);
+            let props = st.object_props.entry(value.0).or_default();
+            props.insert("name".to_owned(), JValue::Ref(rt.heap.alloc_string(name.clone())));
+            props.insert("value".to_owned(), JValue::I32(default.clamp(min, max)));
+            props.insert("min".to_owned(), JValue::I32(min));
+            props.insert("max".to_owned(), JValue::I32(max));
+            props.insert("spec".to_owned(), JValue::Ref(handle));
+            Ok(Some(JValue::Ref(value)))
+        });
+        for (name, desc, value_kind) in [
+            ("define", "(Ljava/lang/String;Ljava/lang/Object;)Lnet/neoforged/neoforge/common/ModConfigSpec$ConfigValue;", "object"),
+            ("define", "(Ljava/lang/String;Z)Lnet/neoforged/neoforge/common/ModConfigSpec$BooleanValue;", "bool"),
+            ("define", "(Ljava/lang/String;D)Lnet/neoforged/neoforge/common/ModConfigSpec$DoubleValue;", "double"),
+            ("define", "(Ljava/lang/String;I)Lnet/neoforged/neoforge/common/ModConfigSpec$IntValue;", "int"),
+            ("defineInRange", "(Ljava/lang/String;DDD)Lnet/neoforged/neoforge/common/ModConfigSpec$DoubleValue;", "double"),
+            ("defineEnum", "(Ljava/lang/String;Ljava/lang/Enum;)Lnet/neoforged/neoforge/common/ModConfigSpec$EnumValue;", "enum"),
+        ] {
+            let kind = value_kind.to_owned();
+            reg(loader, state, count, owner, name, desc, move |state, rt, args| {
+                let handle = recv_handle(args)?;
+                let key = str_arg(rt, args, 1)?;
+                let value = args.get(2).copied().unwrap_or(JValue::Null);
+                let stored = match kind.as_str() {
+                    "int" => JValue::I32(value.as_i32().unwrap_or(0)),
+                    "double" => JValue::F64(value.as_f64().unwrap_or(0.0)),
+                    _ => value,
+                };
+                let value_handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+                let mut st = lock(state);
+                let props = st.object_props.entry(value_handle.0).or_default();
+                props.insert("name".to_owned(), JValue::Ref(rt.heap.alloc_string(key)));
+                props.insert("value".to_owned(), stored);
+                props.insert("spec".to_owned(), JValue::Ref(handle));
+                props.insert("value_kind".to_owned(), JValue::Ref(rt.heap.alloc_string(kind.clone())));
+                Ok(Some(JValue::Ref(value_handle)))
+            });
+        }
+        reg(loader, state, count, owner, "push", "(Ljava/lang/String;)Lnet/neoforged/neoforge/common/ModConfigSpec$Builder;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let section = str_arg(rt, args, 1)?;
+            lock(state).object_props.entry(handle.0).or_default().insert("section".to_owned(), JValue::Ref(rt.heap.alloc_string(section)));
+            let _ = handle;
+            Ok(Some(JValue::Ref(handle)))
+        });
+        reg(loader, state, count, owner, "pop", "()Lnet/neoforged/neoforge/common/ModConfigSpec$Builder;", |_state, _, args| Ok(args.first().copied()));
+        reg(loader, state, count, owner, "defineList", "(Ljava/lang/String;Ljava/util/List;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/common/ModConfigSpec$ListValue;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let key = str_arg(rt, args, 1)?;
+            let value = args.get(2).copied().unwrap_or(JValue::Null);
+            let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            let mut st = lock(state);
+            let props = st.object_props.entry(out.0).or_default();
+            props.insert("name".to_owned(), JValue::Ref(rt.heap.alloc_string(key)));
+            props.insert("value".to_owned(), value);
+            props.insert("spec".to_owned(), JValue::Ref(handle));
+            Ok(Some(JValue::Ref(out)))
+        });
+    }
+    for (owner, method, desc) in [
+        ("net/neoforged/neoforge/common/ModConfigSpec$IntValue", "get", "()Ljava/lang/Object;"),
+        ("net/neoforged/neoforge/common/ModConfigSpec$ConfigValue", "get", "()Ljava/lang/Object;"),
+        ("net/neoforged/neoforge/common/ModConfigSpec$BooleanValue", "get", "()Ljava/lang/Object;"),
+        ("net/neoforged/neoforge/common/ModConfigSpec$DoubleValue", "get", "()Ljava/lang/Object;"),
+        ("net/neoforged/neoforge/common/ModConfigSpec$EnumValue", "get", "()Ljava/lang/Object;"),
+        ("net/neoforged/neoforge/common/ModConfigSpec$ListValue", "get", "()Ljava/lang/Object;"),
+    ] {
+        reg(loader, state, count, owner, method, desc, |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(object_prop_get(&lock(state), handle, "value")))
+        });
+        if method == "get" {
+            reg(loader, state, count, owner, "set", "(Ljava/lang/Object;)V", |state, _, args| {
+                let handle = recv_handle(args)?;
+                let value = args.get(1).copied().unwrap_or(JValue::Null);
+                lock(state).object_props.entry(handle.0).or_default().insert("value".to_owned(), value);
+                Ok(None)
+            });
+            reg(loader, state, count, owner, "getDefault", "()Ljava/lang/Object;", |state, _, args| {
+                let handle = recv_handle(args)?;
+                Ok(Some(object_prop_get(&lock(state), handle, "value")))
+            });
+        }
+    }
+    reg(loader, state, count, "net/neoforged/neoforge/common/ModConfigSpec", "isLoaded", "()Z", |_, _, _| Ok(Some(JValue::I32(1))));
+    // FML / mod loading / events
+    reg(loader, state, count, "net/neoforged/fml/ModContainer", "getEventBus", "()Lnet/neoforged/bus/api/IEventBus;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "event_bus");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let bus = rt.heap.alloc_instance(SHIM_CLASS_EVENT_BUS, 0);
+        let mut st = lock(state);
+        st.event_bus_listeners.entry(bus.0).or_default();
+        st.object_props.entry(handle.0).or_default().insert("event_bus".to_owned(), JValue::Ref(bus));
+        Ok(Some(JValue::Ref(bus)))
+    });
+    reg(loader, state, count, "net/neoforged/fml/ModContainer", "registerConfig", "(Lnet/neoforged/fml/config/ModConfig$Type;Lnet/neoforged/fml/config/IConfigSpec;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let config_type = args.get(1).copied().unwrap_or(JValue::Null);
+        let spec = args.get(2).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("config_type".to_owned(), config_type);
+        props.insert("config_spec".to_owned(), spec);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/neoforged/fml/ModLoadingContext", "get", "()Lnet/neoforged/fml/ModLoadingContext;", |state, rt, _| {
+        let mut st = lock(state);
+        if let Some(existing) = st.object_props.get(&0).and_then(|p| p.get("mod_loading_context")).copied() {
+            return Ok(Some(existing));
+        }
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        st.object_props.entry(0).or_default().insert("mod_loading_context".to_owned(), JValue::Ref(handle));
+        st.object_props.entry(handle.0).or_default();
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/neoforged/fml/ModLoadingContext", "getActiveContainer", "()Lnet/neoforged/fml/ModContainer;", |state, rt, _| {
+        let mut st = lock(state);
+        if let Some(existing) = st.object_props.get(&0).and_then(|p| p.get("active_container")).copied() {
+            return Ok(Some(existing));
+        }
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        st.event_bus_listeners.entry(handle.0).or_default();
+        st.object_props.entry(0).or_default().insert("active_container".to_owned(), JValue::Ref(handle));
+        st.object_props.entry(handle.0).or_default();
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/neoforged/fml/ModContainer", "getModId", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let id = object_prop_get(&lock(state), handle, "mod_id").as_ref().and_then(|h| heap_string(rt, JValue::Ref(h))).unwrap_or_else(|| "mod".to_owned());
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(id))))
+    });
+    reg(loader, state, count, "net/neoforged/fml/InterModComms", "sendTo", "(Ljava/lang/String;Ljava/lang/String;Ljava/util/function/Supplier;)Z", |state, rt, args| {
+        let target = str_arg(rt, args, 0)?;
+        let method = str_arg(rt, args, 1)?;
+        let supplier = args.get(2).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        st.object_props.entry(0).or_default().insert("imc_target".to_owned(), JValue::Ref(rt.heap.alloc_string(target)));
+        st.object_props.entry(0).or_default().insert("imc_method".to_owned(), JValue::Ref(rt.heap.alloc_string(method)));
+        st.object_props.entry(0).or_default().insert("imc_supplier".to_owned(), supplier);
+        Ok(Some(JValue::I32(1)))
+    });
+    reg(loader, state, count, "net/neoforged/fml/ModList", "getModContainerById", "(Ljava/lang/String;)Ljava/util/Optional;", |state, rt, _| {
+        let mut st = lock(state);
+        let container = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        st.object_props.entry(container.0).or_default().insert("mod_id".to_owned(), JValue::Ref(rt.heap.alloc_string("mod".to_owned())));
+        Ok(Some(alloc_optional(rt, &mut st, Some(JValue::Ref(container)))))
+    });
+    for owner in ["net/neoforged/fml/config/ModConfig", "net/neoforged/fml/event/config/ModConfigEvent"] {
+        reg(loader, state, count, owner, "getType", "()Lnet/neoforged/fml/config/ModConfig$Type;", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(object_prop_get(&lock(state), handle, "config_type")))
+        });
+    }
+    reg(loader, state, count, "net/neoforged/fml/loading/FMLConfig", "defaultConfigPath", "()Ljava/lang/String;", |_, rt, _| {
+        Ok(Some(JValue::Ref(rt.heap.alloc_string("config".to_owned()))))
+    });
+    reg(loader, state, count, "net/neoforged/fml/loading/FMLPaths", "get", "()Ljava/nio/file/Path;", |state, rt, _| {
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_PATH, 0);
+        lock(state).files.insert(handle.0, "config".to_owned());
+        Ok(Some(JValue::Ref(handle)))
+    });
+    // common NeoForge event/mod event objects
+    for owner in [
+        "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$LeftClickBlock",
+        "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock",
+        "net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickItem",
+    ] {
+        for (method, desc) in [
+            ("getPos", "()Lnet/minecraft/core/BlockPos;"),
+            ("getFace", "()Lnet/minecraft/core/Direction;"),
+            ("getLevel", "()Lnet/minecraft/world/level/Level;"),
+            ("getEntity", "()Lnet/minecraft/world/entity/player/Player;"),
+            ("getItemStack", "()Lnet/minecraft/world/item/ItemStack;"),
+            ("getHand", "()Lnet/minecraft/world/InteractionHand;"),
+            ("getUseBlock", "()Lnet/minecraft/world/InteractionResult;"),
+            ("getUseItem", "()Lnet/minecraft/world/InteractionResult;"),
+            ("setCanceled", "(Z)V"),
+        ] {
+            reg(loader, state, count, owner, method, desc, move |state, rt, args| {
+                let handle = recv_handle(args)?;
+                if method == "setCanceled" {
+                    let canceled = bool_arg(args, 1);
+                    lock(state).object_props.entry(handle.0).or_default().insert("canceled".to_owned(), JValue::I32(i32::from(canceled)));
+                    return Ok(None);
+                }
+                let existing = object_prop_get(&lock(state), handle, "event_data");
+                let map = existing.as_ref().and_then(|h| lock(state).maps.get(&h.0).cloned()).unwrap_or_default();
+                if let Some(value) = map.get(method).copied() {
+                    return Ok(Some(value));
+                }
+                match method {
+                    "getLevel" => {
+                        let mut st = lock(state);
+                        let level = st.minecraft_objects.get("player_level").copied().unwrap_or_else(|| { let h = rt.heap.alloc_instance(crate::heap::CLASS_LEVEL, 0); st.minecraft_objects.insert("player_level".to_owned(), JValue::Ref(h)); JValue::Ref(h) });
+                        Ok(Some(level))
+                    }
+                    "getEntity" => {
+                        let player = rt.heap.alloc_instance(SHIM_CLASS_PLAYER, 0);
+                        lock(state).object_props.entry(player.0).or_default();
+                        Ok(Some(JValue::Ref(player)))
+                    }
+                    "getItemStack" => {
+                        let mut st = lock(state);
+                        Ok(Some(empty_item_stack(rt, &mut st)))
+                    }
+                    _ => Ok(Some(JValue::Null)),
+                }
+            });
+        }
+        reg(loader, state, count, owner, "isCanceled", "()Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(JValue::I32(i32::from(object_prop_int(&lock(state), handle, "canceled", 0) != 0))))
+        });
+    }
+    // ModelData / ModelData.Builder
+    reg(loader, state, count, "net/neoforged/neoforge/client/model/data/ModelData", "builder", "()Lnet/neoforged/neoforge/client/model/data/ModelData$Builder;", |state, rt, _| {
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.maps.entry(handle.0).or_default();
+        st.object_props.entry(handle.0).or_default();
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/client/model/data/ModelData", "get", "(Lnet/neoforged/neoforge/client/model/data/ModelProperty;)Ljava/lang/Object;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let property = args.get(1).copied().unwrap_or(JValue::Null);
+        let key = { let st = lock(state); key_of(rt, &st, property) };
+        Ok(Some(lock(state).maps.get(&handle.0).and_then(|m| m.get(&key)).copied().unwrap_or(JValue::Null)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/client/model/data/ModelData", "has", "(Lnet/neoforged/neoforge/client/model/data/ModelProperty;)Z", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = { let st = lock(state); key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null)) };
+        Ok(Some(JValue::I32(i32::from(lock(state).maps.get(&handle.0).is_some_and(|m| m.contains_key(&key))))))
+    });
+    for method in ["with", "withInitial"] {
+        {
+            let desc = "(Lnet/neoforged/neoforge/client/model/data/ModelProperty;Ljava/lang/Object;)Lnet/neoforged/neoforge/client/model/data/ModelData$Builder;";
+            reg_ctx(loader, state, count, "net/neoforged/neoforge/client/model/data/ModelData$Builder", method, desc, |_, state, rt, args| {
+                let handle = recv_handle(args)?;
+                let key = { let st = lock(state); key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null)) };
+                let value = args.get(2).copied().unwrap_or(JValue::Null);
+                lock(state).maps.entry(handle.0).or_default().insert(key, value);
+                Ok(Some(JValue::Ref(handle)))
+            });
+        }
+    }
+    reg(loader, state, count, "net/neoforged/neoforge/client/model/data/ModelData$Builder", "build", "()Lnet/neoforged/neoforge/client/model/data/ModelData;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let map = lock(state).maps.get(&handle.0).cloned().unwrap_or_default();
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).maps.insert(out.0, map);
+        Ok(Some(JValue::Ref(out)))
+    });
+
+    // ---- Pack #4: key static fields for NeoForge/MC enums & fluid stacks ----
+    loader.register_static_field_factory(
+        "net/neoforged/neoforge/fluids/FluidStack",
+        "EMPTY",
+        "Lnet/neoforged/neoforge/fluids/FluidStack;",
+        Arc::new({
+            let captured = state.clone();
+            move |rt| {
+                let handle = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
+                lock(&captured).fluid_stacks.insert(handle.0, (JValue::Null, 0));
+                JValue::Ref(handle)
+            }
+        }),
+    );
+    for (owner, field, name) in [
+        ("net/neoforged/neoforge/fluids/capability/IFluidHandler$FluidAction", "EXECUTE", "EXECUTE"),
+        ("net/neoforged/neoforge/fluids/capability/IFluidHandler$FluidAction", "SIMULATE", "SIMULATE"),
+        ("net/minecraft/world/InteractionHand", "MAIN_HAND", "MAIN_HAND"),
+        ("net/minecraft/world/InteractionHand", "OFF_HAND", "OFF_HAND"),
+        ("net/minecraft/world/InteractionResult", "SUCCESS", "SUCCESS"),
+        ("net/minecraft/world/InteractionResult", "CONSUME", "CONSUME"),
+        ("net/minecraft/world/InteractionResult", "PASS", "PASS"),
+        ("net/minecraft/world/InteractionResult", "FAIL", "FAIL"),
+        ("net/minecraft/world/item/Rarity", "COMMON", "COMMON"),
+        ("net/minecraft/world/item/Rarity", "UNCOMMON", "UNCOMMON"),
+        ("net/minecraft/world/item/Rarity", "RARE", "RARE"),
+        ("net/minecraft/world/item/Rarity", "EPIC", "EPIC"),
+        ("net/minecraft/world/level/material/PushReaction", "NORMAL", "NORMAL"),
+        ("net/minecraft/world/level/material/PushReaction", "DESTROY", "DESTROY"),
+        ("net/minecraft/world/level/material/PushReaction", "BLOCK", "BLOCK"),
+        ("net/minecraft/world/level/material/PushReaction", "IGNORE", "IGNORE"),
+        ("net/minecraft/world/level/material/PushReaction", "PUSH_ONLY", "PUSH_ONLY"),
+        ("net/minecraft/client/gui/Font$DisplayMode", "NORMAL", "NORMAL"),
+        ("net/minecraft/client/gui/Font$DisplayMode", "SEE_THROUGH", "SEE_THROUGH"),
+        ("net/minecraft/client/gui/Font$DisplayMode", "SHADOW", "SHADOW"),
+        ("net/minecraft/client/gui/Font$DisplayMode", "ALL", "ALL"),
+    ] {
+        let captured = state.clone();
+        let name_owned = name.to_owned();
+        loader.register_static_field_factory(owner, field, "Ljava/lang/Object;", Arc::new(move |rt| {
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            let mut st = lock(&captured);
+            st.enums.insert(handle.0, (name_owned.clone(), 0));
+            st.object_props.entry(handle.0).or_default().insert("enum_name".to_owned(), JValue::Ref(rt.heap.alloc_string(name_owned.clone())));
+            JValue::Ref(handle)
+        }));
+    }
+    loader.register_static_field_factory(
+        "net/minecraft/nbt/EndTag",
+        "INSTANCE",
+        "Lnet/minecraft/nbt/EndTag;",
+        Arc::new({
+            let captured = state.clone();
+            move |rt| {
+                let mut st = lock(&captured);
+                alloc_nbt_tag(rt, &mut st, NbtTag::End)
+            }
+        }),
+    );
+    for fluid_name in ["WATER", "LAVA", "EMPTY", "FLOWING_WATER", "FLOWING_LAVA"] {
+        let captured = state.clone();
+        let name_owned = fluid_name.to_owned();
+        loader.register_static_field_factory("net/minecraft/world/level/material/Fluids", fluid_name, "Lnet/minecraft/world/level/material/Fluid;", Arc::new(move |rt| {
+            let handle = rt.heap.alloc_instance(SHIM_CLASS_FLUID, 0);
+            lock(&captured).object_props.entry(handle.0).or_default().insert("fluid_name".to_owned(), JValue::Ref(rt.heap.alloc_string(name_owned.clone())));
+            JValue::Ref(handle)
+        }));
+    }
+
+    // ---- Pack #4: client UI / render state ----
+    // PoseStack
+    reg(loader, state, count, "com/mojang/blaze3d/vertex/PoseStack", "<init>", "()V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        lock(state).pose_stacks.insert(handle.0, vec![identity_matrix4()]);
+        let _ = rt;
+        Ok(None)
+    });
+    reg(loader, state, count, "com/mojang/blaze3d/vertex/PoseStack", "pushPose", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let stack = st.pose_stacks.entry(handle.0).or_insert_with(|| vec![identity_matrix4()]);
+        let top = stack.last().copied().unwrap_or_else(identity_matrix4);
+        stack.push(top);
+        Ok(None)
+    });
+    reg(loader, state, count, "com/mojang/blaze3d/vertex/PoseStack", "popPose", "()V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let stack = st.pose_stacks.entry(handle.0).or_insert_with(|| vec![identity_matrix4()]);
+        if stack.len() > 1 { stack.pop(); }
+        Ok(None)
+    });
+    for (desc, double_args) in [("(DDD)V", true), ("(FFF)V", false)] {
+        reg(loader, state, count, "com/mojang/blaze3d/vertex/PoseStack", "translate", desc, move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let (x, y, z) = if double_args {
+                (f64_arg(args, 1)? as f32, f64_arg(args, 2)? as f32, f64_arg(args, 3)? as f32)
+            } else {
+                (f32_arg(args, 1)?, f32_arg(args, 2)?, f32_arg(args, 3)?)
+            };
+            let mut st = lock(state);
+            let stack = st.pose_stacks.entry(handle.0).or_insert_with(|| vec![identity_matrix4()]);
+            if let Some(top) = stack.last_mut() {
+                top[12] += top[0] * x + top[4] * y + top[8] * z;
+                top[13] += top[1] * x + top[5] * y + top[9] * z;
+                top[14] += top[2] * x + top[6] * y + top[10] * z;
+            }
+            Ok(None)
+        });
+    }
+    reg(loader, state, count, "com/mojang/blaze3d/vertex/PoseStack", "scale", "(FFF)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let (sx, sy, sz) = (f32_arg(args, 1)?, f32_arg(args, 2)?, f32_arg(args, 3)?);
+        let mut st = lock(state);
+        let stack = st.pose_stacks.entry(handle.0).or_insert_with(|| vec![identity_matrix4()]);
+        if let Some(top) = stack.last_mut() {
+            for row in 0..4 {
+                top[row] *= sx;
+                top[4 + row] *= sy;
+                top[8 + row] *= sz;
+            }
+        }
+        Ok(None)
+    });
+    reg(loader, state, count, "com/mojang/blaze3d/vertex/PoseStack", "mulPose", "(Lorg/joml/Matrix4f;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let rhs = other.and_then(|h| lock(state).matrices.get(&h.0).copied()).unwrap_or_else(identity_matrix4);
+        let mut st = lock(state);
+        let stack = st.pose_stacks.entry(handle.0).or_insert_with(|| vec![identity_matrix4()]);
+        if let Some(top) = stack.last_mut() {
+            *top = multiply_matrix4(top, &rhs);
+        }
+        Ok(None)
+    });
+    reg(loader, state, count, "com/mojang/blaze3d/vertex/PoseStack", "mulPose", "(Lorg/joml/Quaternionf;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let quat = args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).quaternions.get(&h.0).copied()).unwrap_or((0.0, 0.0, 0.0, 1.0));
+        let (x, y, z, w) = quat;
+        let rotation = [
+            1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y), 0.0,
+            2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x), 0.0,
+            2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y), 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let mut st = lock(state);
+        let stack = st.pose_stacks.entry(handle.0).or_insert_with(|| vec![identity_matrix4()]);
+        if let Some(top) = stack.last_mut() {
+            *top = multiply_matrix4(top, &rotation);
+        }
+        Ok(None)
+    });
+    reg(loader, state, count, "com/mojang/blaze3d/vertex/PoseStack", "last", "()Lcom/mojang/blaze3d/vertex/PoseStack$Pose;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let matrix = lock(state).pose_stacks.get(&handle.0).and_then(|s| s.last()).copied().unwrap_or_else(identity_matrix4);
+        let pose = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let matrix_handle = rt.heap.alloc_instance(SHIM_CLASS_MATRIX4F, 0);
+        let mut st = lock(state);
+        st.matrices.insert(matrix_handle.0, matrix);
+        st.object_props.entry(pose.0).or_default().insert("matrix".to_owned(), JValue::Ref(matrix_handle));
+        st.object_props.entry(pose.0).or_default().insert("stack".to_owned(), JValue::Ref(handle));
+        Ok(Some(JValue::Ref(pose)))
+    });
+    reg(loader, state, count, "com/mojang/blaze3d/vertex/PoseStack$Pose", "pose", "()Lorg/joml/Matrix4f;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "matrix");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let matrix = rt.heap.alloc_instance(SHIM_CLASS_MATRIX4F, 0);
+        lock(state).matrices.insert(matrix.0, identity_matrix4());
+        set_object_prop(&mut lock(state), handle, "matrix", JValue::Ref(matrix));
+        Ok(Some(JValue::Ref(matrix)))
+    });
+    reg(loader, state, count, "com/mojang/blaze3d/vertex/PoseStack$Pose", "translate", "(DDD)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let matrix = object_prop_get(&lock(state), handle, "matrix").as_ref();
+        if let Some(matrix) = matrix {
+            let (x, y, z) = (f64_arg(args, 1)? as f32, f64_arg(args, 2)? as f32, f64_arg(args, 3)? as f32);
+            let mut st = lock(state);
+            let stack = st.object_props.get(&handle.0).and_then(|p| p.get("stack")).and_then(|v| v.as_ref());
+            let updated = if let Some(top) = st.matrices.get_mut(&matrix.0) {
+                let base = *top;
+                top[12] += base[0] * x + base[4] * y + base[8] * z;
+                top[13] += base[1] * x + base[5] * y + base[9] * z;
+                top[14] += base[2] * x + base[6] * y + base[10] * z;
+                Some(*top)
+            } else {
+                None
+            };
+            if let (Some(stack), Some(updated)) = (stack, updated)
+                && let Some(entry) = st.pose_stacks.get_mut(&stack.0).and_then(|s| s.last_mut()) {
+                    *entry = updated;
+                }
+        }
+        Ok(None)
+    });
+    // Matrix4f / Matrix4fStack methods
+    for method in ["identity", "translate", "scale", "rotateX", "rotateY", "rotateZ", "mul", "multiply", "invert", "perspective", "ortho"] {
+        let descs: &[&str] = match method {
+            "identity" => &["()Lorg/joml/Matrix4f;"],
+            "translate" => &["(FFF)Lorg/joml/Matrix4f;"],
+            "scale" => &["(FFF)Lorg/joml/Matrix4f;"],
+            "rotateX" | "rotateY" | "rotateZ" => &["(F)Lorg/joml/Matrix4f;"],
+            "mul" | "multiply" => &["(Lorg/joml/Matrix4f;)Lorg/joml/Matrix4f;"],
+            "invert" => &["()Lorg/joml/Matrix4f;"],
+            "perspective" => &["(FFFF)Lorg/joml/Matrix4f;"],
+            "ortho" => &["(FFFFFF)Lorg/joml/Matrix4f;"],
+            _ => &[],
+        };
+        for desc in descs {
+            let method_owned = method.to_owned();
+            reg(loader, state, count, "org/joml/Matrix4f", method, desc, move |state, _, args| {
+                let handle = recv_handle(args)?;
+                let mut st = lock(state);
+                let mut matrix = st.matrices.get(&handle.0).copied().unwrap_or_else(identity_matrix4);
+                match method_owned.as_str() {
+                    "identity" => matrix = identity_matrix4(),
+                    "translate" => {
+                        let (x, y, z) = (f32_arg(args, 1)?, f32_arg(args, 2)?, f32_arg(args, 3)?);
+                        let base = matrix;
+                        matrix[12] += base[0] * x + base[4] * y + base[8] * z;
+                        matrix[13] += base[1] * x + base[5] * y + base[9] * z;
+                        matrix[14] += base[2] * x + base[6] * y + base[10] * z;
+                    }
+                    "scale" => {
+                        let (sx, sy, sz) = (f32_arg(args, 1)?, f32_arg(args, 2)?, f32_arg(args, 3)?);
+                        for row in 0..4 { matrix[row] *= sx; matrix[4 + row] *= sy; matrix[8 + row] *= sz; }
+                    }
+                    "mul" | "multiply" => {
+                        let rhs_handle = args.get(1).and_then(|v| v.as_ref());
+                        let rhs = rhs_handle.and_then(|h| st.matrices.get(&h.0).copied()).unwrap_or_else(identity_matrix4);
+                        matrix = multiply_matrix4(&matrix, &rhs);
+                    }
+                    _ => {}
+                }
+                st.matrices.insert(handle.0, matrix);
+                Ok(Some(JValue::Ref(handle)))
+            });
+        }
+    }
+    for method in ["pushMatrix", "popMatrix", "translate", "scale", "rotateX", "rotateY", "rotateZ", "mul", "get"] {
+        reg(loader, state, count, "org/joml/Matrix4fStack", method, "()Lorg/joml/Matrix4fStack;", move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            let stack = st.matrix_stacks.entry(handle.0).or_insert_with(|| vec![identity_matrix4()]);
+            match method {
+                "pushMatrix" => { let top = stack.last().copied().unwrap_or_else(identity_matrix4); stack.push(top); }
+                "popMatrix" if stack.len() > 1 => { stack.pop(); }
+                _ => {}
+            }
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    // VertexConsumer / BufferBuilder / Tesselator
+    for owner in [
+        "com/mojang/blaze3d/vertex/VertexConsumer",
+        "com/mojang/blaze3d/vertex/BufferBuilder",
+    ] {
+        for (method, desc) in [
+            ("setColor", "(FFFF)Lcom/mojang/blaze3d/vertex/VertexConsumer;"),
+            ("setColor", "(IIII)Lcom/mojang/blaze3d/vertex/VertexConsumer;"),
+            ("setUv", "(FF)Lcom/mojang/blaze3d/vertex/VertexConsumer;"),
+            ("setLight", "(I)Lcom/mojang/blaze3d/vertex/VertexConsumer;"),
+            ("setOverlay", "(I)Lcom/mojang/blaze3d/vertex/VertexConsumer;"),
+            ("setNormal", "(FFF)Lcom/mojang/blaze3d/vertex/VertexConsumer;"),
+            ("setNormal", "(Lcom/mojang/blaze3d/vertex/PoseStack$Pose;FFF)Lcom/mojang/blaze3d/vertex/VertexConsumer;"),
+            ("addVertex", "(Lorg/joml/Matrix4f;FFF)Lcom/mojang/blaze3d/vertex/VertexConsumer;"),
+            ("putBulkData", "(Lcom/mojang/blaze3d/vertex/PoseStack$Pose;Lnet/minecraft/client/renderer/block/model/BakedQuad;FFFFII)V"),
+            ("color", "(IIII)Lcom/mojang/blaze3d/vertex/VertexConsumer;"),
+            ("uv", "(FF)Lcom/mojang/blaze3d/vertex/VertexConsumer;"),
+            ("overlayCoords", "(I)Lcom/mojang/blaze3d/vertex/VertexConsumer;"),
+            ("uv1", "(I)Lcom/mojang/blaze3d/vertex/VertexConsumer;"),
+            ("uv2", "(I)Lcom/mojang/blaze3d/vertex/VertexConsumer;"),
+            ("normal", "(FFF)Lcom/mojang/blaze3d/vertex/VertexConsumer;"),
+            ("endVertex", "()V"),
+        ] {
+            reg(loader, state, count, owner, method, desc, move |state, rt, args| {
+                let handle = recv_handle(args)?;
+                let mut st = lock(state);
+                let entry = st.object_props.entry(handle.0).or_default();
+                if method == "addVertex" || method.contains("putBulkData") {
+                    let count = entry.get("vertex_count").and_then(|v| v.as_i32()).unwrap_or(0) + 1;
+                    entry.insert("vertex_count".to_owned(), JValue::I32(count));
+                    entry.insert(format!("vertex_{count}"), JValue::Ref(rt.heap.alloc_string(format!("vertex:{count}"))));
+                } else if method != "endVertex" {
+                    entry.insert(method.to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+                }
+                Ok(Some(JValue::Ref(handle)))
+            });
+        }
+    }
+    reg(loader, state, count, "com/mojang/blaze3d/vertex/BufferBuilder", "buildOrThrow", "()Lcom/mojang/blaze3d/vertex/MeshData;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let count = object_prop_int(&lock(state), handle, "vertex_count", 0);
+        let mesh = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(mesh.0).or_default().insert("vertex_count".to_owned(), JValue::I32(count));
+        Ok(Some(JValue::Ref(mesh)))
+    });
+    reg(loader, state, count, "com/mojang/blaze3d/vertex/Tesselator", "getInstance", "()Lcom/mojang/blaze3d/vertex/Tesselator;", |state, rt, _| {
+        let mut st = lock(state);
+        if let Some(existing) = st.tessellator { return Ok(Some(existing)); }
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        st.tessellator = Some(JValue::Ref(handle));
+        st.object_props.entry(handle.0).or_default();
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "com/mojang/blaze3d/vertex/Tesselator", "begin", "(Lcom/mojang/blaze3d/vertex/VertexFormat$Mode;Lcom/mojang/blaze3d/vertex/VertexFormat;)Lcom/mojang/blaze3d/vertex/BufferBuilder;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let builder = rt.heap.alloc_instance(SHIM_CLASS_VERTEX_CONSUMER, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(builder.0).or_default();
+        props.insert("owner".to_owned(), JValue::Ref(handle));
+        props.insert("mode".to_owned(), args.first().copied().unwrap_or(JValue::Null));
+        props.insert("format".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+        props.insert("vertex_count".to_owned(), JValue::I32(0));
+        Ok(Some(JValue::Ref(builder)))
+    });
+    reg(loader, state, count, "com/mojang/blaze3d/vertex/BufferUploader", "drawWithShader", "(Lcom/mojang/blaze3d/vertex/MeshData;)V", |state, rt, args| {
+        let mesh = args.first().copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        st.render_state.insert("last_mesh".to_owned(), mesh);
+        let count = st.render_state.get("draw_count").and_then(|v| v.as_i32()).unwrap_or(0) + 1;
+        st.render_state.insert("draw_count".to_owned(), JValue::I32(count));
+        let _ = rt;
+        Ok(None)
+    });
+    // RenderSystem
+    for method in ["disableBlend", "enableBlend", "disableDepthTest", "enableDepthTest", "defaultBlendFunc", "applyModelViewMatrix", "enableCull", "disableCull", "enableScissor", "disableScissor", "clear"] {
+        reg(loader, state, count, "com/mojang/blaze3d/systems/RenderSystem", method, "()V", move |state, _, _| {
+            let mut st = lock(state);
+            st.render_state.insert(method.to_owned(), JValue::I32(1));
+            let count = st.render_state.get("render_ops").and_then(|v| v.as_i32()).unwrap_or(0) + 1;
+            st.render_state.insert("render_ops".to_owned(), JValue::I32(count));
+            Ok(None)
+        });
+    }
+    for (method, desc) in [
+        ("setShader", "(Ljava/util/function/Supplier;)V"),
+        ("setShaderColor", "(FFFF)V"),
+        ("setShaderTexture", "(ILnet/minecraft/resources/ResourceLocation;)V"),
+        ("colorMask", "(ZZZZ)V"),
+        ("blendFunc", "(Lcom/mojang/blaze3d/platform/GlStateManager$SourceFactor;Lcom/mojang/blaze3d/platform/GlStateManager$DestFactor;)V"),
+        ("blendFuncSeparate", "(Lcom/mojang/blaze3d/platform/GlStateManager$SourceFactor;Lcom/mojang/blaze3d/platform/GlStateManager$DestFactor;Lcom/mojang/blaze3d/platform/GlStateManager$SourceFactor;Lcom/mojang/blaze3d/platform/GlStateManager$DestFactor;)V"),
+        ("lineWidth", "(F)V"),
+        ("polygonOffset", "(FF)V"),
+        ("setShaderColor", "(FFFF)V"),
+        ("setShaderTexture", "(ILnet/minecraft/resources/ResourceLocation;)V"),
+    ] {
+        reg(loader, state, count, "com/mojang/blaze3d/systems/RenderSystem", method, desc, move |state, rt, args| {
+            let mut st = lock(state);
+            st.render_state.insert(method.to_owned(), args.get(1).copied().unwrap_or(args.get(2).copied().unwrap_or(JValue::Null)));
+            let count = st.render_state.get("render_ops").and_then(|v| v.as_i32()).unwrap_or(0) + 1;
+            st.render_state.insert("render_ops".to_owned(), JValue::I32(count));
+            let _ = rt;
+            Ok(None)
+        });
+    }
+    reg(loader, state, count, "com/mojang/blaze3d/systems/RenderSystem", "getModelViewStack", "()Lorg/joml/Matrix4fStack;", |state, rt, _| {
+        let mut st = lock(state);
+        if let Some(existing) = st.object_props.get(&0).and_then(|p| p.get("model_view_stack")).copied() {
+            return Ok(Some(existing));
+        }
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_MATRIX4F, 0);
+        let identity = identity_matrix4();
+        st.matrices.insert(handle.0, identity);
+        st.matrix_stacks.insert(handle.0, vec![identity]);
+        st.object_props.entry(0).or_default().insert("model_view_stack".to_owned(), JValue::Ref(handle));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    // GuiGraphics
+    reg(loader, state, count, "net/minecraft/client/gui/GuiGraphics", "<init>", "(Lnet/minecraft/client/Minecraft;Lnet/minecraft/client/gui/Font;Ljava/lang/Object;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let pose = rt.heap.alloc_instance(SHIM_CLASS_POSE_STACK, 0);
+        let mut st = lock(state);
+        st.pose_stacks.insert(pose.0, vec![identity_matrix4()]);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("pose".to_owned(), JValue::Ref(pose));
+        props.insert("font".to_owned(), args.get(2).copied().unwrap_or(JValue::Null));
+        props.insert("minecraft".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+        st.gui_draws.entry(handle.0).or_default();
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/client/gui/GuiGraphics", "pose", "()Lcom/mojang/blaze3d/vertex/PoseStack;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "pose");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let pose = rt.heap.alloc_instance(SHIM_CLASS_POSE_STACK, 0);
+        let mut st = lock(state);
+        st.pose_stacks.insert(pose.0, vec![identity_matrix4()]);
+        st.object_props.entry(handle.0).or_default().insert("pose".to_owned(), JValue::Ref(pose));
+        Ok(Some(JValue::Ref(pose)))
+    });
+    reg(loader, state, count, "net/minecraft/client/gui/GuiGraphics", "guiWidth", "()I", |_, _, _| Ok(Some(JValue::I32(1920))));
+    reg(loader, state, count, "net/minecraft/client/gui/GuiGraphics", "guiHeight", "()I", |_, _, _| Ok(Some(JValue::I32(1080))));
+    for (method, desc, ret) in [
+        ("fill", "(IIIII)V", "fill"),
+        ("fillGradient", "(IIIIII)V", "fillGradient"),
+        ("blit", "(Lnet/minecraft/resources/ResourceLocation;IIIIII)V", "blit"),
+        ("blit", "(Lnet/minecraft/resources/ResourceLocation;IIFFIIII)V", "blit"),
+        ("blit", "(IIIIILnet/minecraft/client/renderer/texture/TextureAtlasSprite;)V", "blit"),
+        ("blitSprite", "(Lnet/minecraft/resources/ResourceLocation;IIII)V", "blitSprite"),
+        ("renderItem", "(Lnet/minecraft/world/item/ItemStack;II)V", "renderItem"),
+        ("renderItem", "(Lnet/minecraft/world/item/ItemStack;III)V", "renderItem"),
+        ("renderItemDecorations", "(Lnet/minecraft/client/gui/Font;Lnet/minecraft/world/item/ItemStack;II)V", "renderItemDecorations"),
+        ("renderItemDecorations", "(Lnet/minecraft/client/gui/Font;Lnet/minecraft/world/item/ItemStack;IILjava/lang/String;)V", "renderItemDecorations"),
+        ("renderTooltip", "(Lnet/minecraft/client/gui/Font;Ljava/util/List;II)V", "renderTooltip"),
+        ("renderTooltip", "(Lnet/minecraft/client/gui/Font;Ljava/util/List;Ljava/util/Optional;II)V", "renderTooltip"),
+        ("enableScissor", "(IIII)V", "enableScissor"),
+        ("disableScissor", "()V", "disableScissor"),
+    ] {
+        reg(loader, state, count, "net/minecraft/client/gui/GuiGraphics", method, desc, move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            st.gui_draws.entry(handle.0).or_default().push(format!("{ret}:{}", args.len() - 1));
+            Ok(None)
+        });
+    }
+    for (method, desc) in [
+        ("drawString", "(Lnet/minecraft/client/gui/Font;Ljava/lang/String;III)I"),
+        ("drawString", "(Lnet/minecraft/client/gui/Font;Ljava/lang/String;IIIZ)I"),
+        ("drawString", "(Lnet/minecraft/client/gui/Font;Ljava/lang/String;FFIZ)I"),
+        ("drawString", "(Lnet/minecraft/client/gui/Font;Lnet/minecraft/network/chat/Component;III)I"),
+        ("drawString", "(Lnet/minecraft/client/gui/Font;Lnet/minecraft/network/chat/Component;IIIZ)I"),
+        ("drawString", "(Lnet/minecraft/client/gui/Font;Lnet/minecraft/util/FormattedCharSequence;FFIZ)I"),
+        ("drawCenteredString", "(Lnet/minecraft/client/gui/Font;Lnet/minecraft/network/chat/Component;III)V"),
+        ("drawCenteredString", "(Lnet/minecraft/client/gui/Font;Ljava/lang/String;III)V"),
+    ] {
+        let method_owned = method.to_owned();
+        reg(loader, state, count, "net/minecraft/client/gui/GuiGraphics", method, desc, move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            st.gui_draws.entry(handle.0).or_default().push(format!("{method_owned}:{}", args.len() - 1));
+            Ok(Some(JValue::I32(0)))
+        });
+    }
+    // EditBox
+    reg(loader, state, count, "net/minecraft/client/gui/components/EditBox", "<init>", "(Lnet/minecraft/client/gui/Font;IIIILnet/minecraft/network/chat/Component;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let data = EditBoxData {
+            value: String::new(),
+            max_length: 32,
+            bordered: true,
+            filter: JValue::Null,
+            responder: JValue::Null,
+            text_color: 14737632,
+            focused: false,
+            font: args.get(1).copied().unwrap_or(JValue::Null),
+            x: i32_arg(args, 2)?,
+            y: i32_arg(args, 3)?,
+            width: i32_arg(args, 4)?,
+            height: i32_arg(args, 5)?,
+            message: args.get(6).copied().unwrap_or(JValue::Null),
+        };
+        lock(state).edit_boxes.insert(handle.0, data);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/client/gui/components/EditBox", "getValue", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let value = lock(state).edit_boxes.get(&handle.0).map(|e| e.value.clone()).unwrap_or_default();
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(value))))
+    });
+    reg_ctx(loader, state, count, "net/minecraft/client/gui/components/EditBox", "setValue", "(Ljava/lang/String;)V", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut value = str_arg(rt, args, 1)?;
+        let data = lock(state).edit_boxes.get(&handle.0).cloned();
+        let Some(mut data) = data else { return Ok(None); };
+        if !is_null_value(data.filter) {
+            let value_handle = JValue::Ref(rt.heap.alloc_string(value.clone()));
+            let allowed = invoke_predicate(loader, rt, data.filter, value_handle)?;
+            if !allowed { return Ok(None); }
+        }
+        if data.max_length >= 0 && value.chars().count() > data.max_length as usize {
+            value = value.chars().take(data.max_length.max(0) as usize).collect();
+        }
+        data.value = value.clone();
+        lock(state).edit_boxes.insert(handle.0, data.clone());
+        if !is_null_value(data.responder) {
+            let value_handle = JValue::Ref(rt.heap.alloc_string(value));
+            invoke_consumer(loader, rt, data.responder, value_handle)?;
+        }
+        Ok(None)
+    });
+    for (method, desc) in [
+        ("setMaxLength", "(I)V"),
+        ("setBordered", "(Z)V"),
+        ("setFilter", "(Ljava/util/function/Predicate;)V"),
+        ("setResponder", "(Ljava/util/function/Consumer;)V"),
+        ("setTextColor", "(I)V"),
+        ("setFocused", "(Z)V"),
+        ("setCanLoseFocus", "(Z)V"),
+        ("setVisible", "(Z)V"),
+        ("setEditable", "(Z)V"),
+        ("setHint", "(Lnet/minecraft/network/chat/Component;)V"),
+    ] {
+        reg(loader, state, count, "net/minecraft/client/gui/components/EditBox", method, desc, move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            let data = st.edit_boxes.entry(handle.0).or_default();
+            match method {
+                "setMaxLength" => data.max_length = args.get(1).and_then(|v| v.as_i32()).unwrap_or(32),
+                "setBordered" => data.bordered = bool_arg(args, 1),
+                "setFilter" => data.filter = args.get(1).copied().unwrap_or(JValue::Null),
+                "setResponder" => data.responder = args.get(1).copied().unwrap_or(JValue::Null),
+                "setTextColor" => data.text_color = args.get(1).and_then(|v| v.as_i32()).unwrap_or(0),
+                "setFocused" => data.focused = bool_arg(args, 1),
+                "setHint" => data.message = args.get(1).copied().unwrap_or(JValue::Null),
+                _ => {}
+            }
+            Ok(None)
+        });
+    }
+    reg(loader, state, count, "net/minecraft/client/gui/components/EditBox", "isFocused", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I32(i32::from(lock(state).edit_boxes.get(&handle.0).is_some_and(|e| e.focused)))))
+    });
+    for (method, desc, result) in [
+        ("canConsumeInput", "()Z", true),
+        ("keyPressed", "(III)Z", true),
+        ("charTyped", "(CI)Z", true),
+        ("mouseClicked", "(DDI)Z", true),
+        ("renderWidget", "(Lnet/minecraft/client/gui/GuiGraphics;IIF)V", false),
+        ("setHeight", "(I)V", false),
+        ("getInnerWidth", "()I", true),
+    ] {
+        reg(loader, state, count, "net/minecraft/client/gui/components/EditBox", method, desc, move |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            let data = st.edit_boxes.entry(handle.0).or_default();
+            let _ = (&data.font, data.x, data.y);
+            match method {
+                "keyPressed" => {
+                    let key = args.get(1).and_then(|v| v.as_i32()).unwrap_or(0);
+                    if key == 259 && !data.value.is_empty() {
+                        data.value.pop();
+                    } else if key == 259 {
+                        let _ = rt;
+                    }
+                }
+                "charTyped" => {
+                    if let Some(JValue::I32(code)) = args.get(1)
+                        && let Some(ch) = char::from_u32(*code as u32)
+                            && !ch.is_control() && (data.max_length < 0 || data.value.chars().count() < data.max_length as usize) {
+                                data.value.push(ch);
+                            }
+                }
+                "mouseClicked" => {
+                    data.focused = true;
+                }
+                "getInnerWidth" => return Ok(Some(JValue::I32(data.width.saturating_sub(8)))),
+                "setHeight" => data.height = args.get(1).and_then(|v| v.as_i32()).unwrap_or(data.height),
+                _ => {}
+            }
+            Ok(Some(if result { JValue::I32(1) } else { JValue::Null }))
+        });
+    }
+    // Minecraft extra getters
+    for (method, desc) in [
+        ("getEntityModels", "()Lnet/minecraft/client/model/geom/EntityModelSet;"),
+        ("getResourceManager", "()Lnet/minecraft/server/packs/resources/ResourceManager;"),
+        ("getBlockRenderer", "()Lnet/minecraft/client/renderer/block/BlockRenderDispatcher;"),
+        ("getConnection", "()Lnet/minecraft/client/multiplayer/ClientPacketListener;"),
+        ("getItemRenderer", "()Lnet/minecraft/client/renderer/entity/ItemRenderer;"),
+        ("getSkinManager", "()Lnet/minecraft/client/resources/SkinManager;"),
+        ("getSoundManager", "()Lnet/minecraft/client/sounds/SoundManager;"),
+        ("getBlockColors", "()Lnet/minecraft/client/color/block/BlockColors;"),
+        ("getItemColors", "()Lnet/minecraft/client/color/item/ItemColors;"),
+        ("renderBuffers", "()Lnet/minecraft/client/renderer/RenderBuffers;"),
+    ] {
+        reg(loader, state, count, "net/minecraft/client/Minecraft", method, desc, |state, rt, _| {
+            let mut st = lock(state);
+            if let Some(existing) = st.minecraft_objects.get(method) { return Ok(Some(*existing)); }
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            st.minecraft_objects.insert(method.to_owned(), JValue::Ref(handle));
+            st.object_props.entry(handle.0).or_default();
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/client/Minecraft", "getTextureAtlas", "(Lnet/minecraft/resources/ResourceLocation;)Ljava/util/function/Function;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "texture_atlas");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let atlas = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let _ = args;
+        set_object_prop(&mut lock(state), handle, "texture_atlas", JValue::Ref(atlas));
+        Ok(Some(JValue::Ref(atlas)))
+    });
+    // Rect2i
+    reg(loader, state, count, "net/minecraft/client/renderer/Rect2i", "<init>", "(IIII)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("x".to_owned(), JValue::I32(i32_arg(args, 1)?));
+        props.insert("y".to_owned(), JValue::I32(i32_arg(args, 2)?));
+        props.insert("width".to_owned(), JValue::I32(i32_arg(args, 3)?));
+        props.insert("height".to_owned(), JValue::I32(i32_arg(args, 4)?));
+        Ok(None)
+    });
+    for (method, key) in [("getX", "x"), ("getY", "y"), ("getWidth", "width"), ("getHeight", "height")] {
+        reg(loader, state, count, "net/minecraft/client/renderer/Rect2i", method, "()I", move |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(JValue::I32(object_prop_int(&lock(state), handle, key, 0))))
+        });
+    }
+    // TextureAtlasSprite / TextureAtlas
+    reg(loader, state, count, "net/minecraft/client/renderer/texture/TextureAtlasSprite", "atlasLocation", "()Lnet/minecraft/resources/ResourceLocation;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "atlas_location");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let mut st = lock(state);
+        let location = alloc_location(rt, &mut st, "minecraft".to_owned(), "textures/atlas/blocks.png".to_owned());
+        st.object_props.entry(handle.0).or_default().insert("atlas_location".to_owned(), location);
+        Ok(Some(location))
+    });
+    for (method, default) in [("getU0", 0.0_f64), ("getU1", 1.0), ("getV0", 0.0), ("getV1", 1.0)] {
+        reg(loader, state, count, "net/minecraft/client/renderer/texture/TextureAtlasSprite", method, "()F", move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = lock(state).object_props.get(&handle.0).and_then(|p| p.get(method)).and_then(|v| v.as_f64()).unwrap_or(default);
+            Ok(Some(JValue::F64(value)))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/client/renderer/texture/TextureAtlasSprite", "getU", "(F)F", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let u0 = lock(state).object_props.get(&handle.0).and_then(|p| p.get("getU0")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let u1 = lock(state).object_props.get(&handle.0).and_then(|p| p.get("getU1")).and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let t = f32_arg(args, 1)? as f64;
+        Ok(Some(JValue::F64(u0 + (u1 - u0) * t)))
+    });
+    reg(loader, state, count, "net/minecraft/client/renderer/texture/TextureAtlasSprite", "getV", "(F)F", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let v0 = lock(state).object_props.get(&handle.0).and_then(|p| p.get("getV0")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let v1 = lock(state).object_props.get(&handle.0).and_then(|p| p.get("getV1")).and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let t = f32_arg(args, 1)? as f64;
+        Ok(Some(JValue::F64(v0 + (v1 - v0) * t)))
+    });
+    reg(loader, state, count, "net/minecraft/client/renderer/texture/TextureAtlas", "getSprite", "(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/client/renderer/texture/TextureAtlasSprite;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let location = args.get(1).copied().unwrap_or(JValue::Null);
+        let key = { let st = lock(state); key_of(rt, &st, location) };
+        let existing = lock(state).object_props.get(&handle.0).and_then(|p| p.get(&format!("sprite:{key}"))).copied();
+        if let Some(existing) = existing { return Ok(Some(existing)); }
+        let sprite = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(sprite.0).or_default();
+        props.insert("location".to_owned(), location);
+        props.insert("getU0".to_owned(), JValue::F64(0.0));
+        props.insert("getU1".to_owned(), JValue::F64(1.0));
+        props.insert("getV0".to_owned(), JValue::F64(0.0));
+        props.insert("getV1".to_owned(), JValue::F64(1.0));
+        st.object_props.entry(handle.0).or_default().insert(format!("sprite:{key}"), JValue::Ref(sprite));
+        Ok(Some(JValue::Ref(sprite)))
+    });
+    // Font
+    for (method, desc) in [
+        ("width", "(Ljava/lang/String;)I"),
+        ("width", "(Lnet/minecraft/network/chat/FormattedText;)I"),
+        ("width", "(Lnet/minecraft/network/chat/Component;)I"),
+        ("lineHeight", "()I"),
+        ("drawInBatch", "(Lnet/minecraft/network/chat/Component;FFIZLorg/joml/Matrix4f;Lnet/minecraft/client/renderer/MultiBufferSource;Lnet/minecraft/client/gui/Font$DisplayMode;II)I"),
+    ] {
+        reg(loader, state, count, "net/minecraft/client/gui/Font", method, desc, move |state, rt, args| {
+            if method == "lineHeight" { return Ok(Some(JValue::I32(9))); }
+            let text = if let Some(arg) = args.get(1) {
+                heap_string(rt, *arg).unwrap_or_else(|| {
+                    let handle = arg.as_ref();
+                    handle.and_then(|h| lock(state).components.get(&h.0).cloned()).unwrap_or_default()
+                })
+            } else { String::new() };
+            if method.starts_with("width") {
+                return Ok(Some(JValue::I32((text.chars().count() * 6) as i32)));
+            }
+            Ok(Some(JValue::I32((text.chars().count() * 6) as i32)))
+        });
+    }
+    // AbstractContainerScreen / Screen / Button
+    reg(loader, state, count, "net/minecraft/client/gui/screens/inventory/AbstractContainerScreen", "<init>", "(Lnet/minecraft/world/inventory/AbstractContainerMenu;Lnet/minecraft/world/entity/player/Inventory;Lnet/minecraft/network/chat/Component;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("menu".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+        props.insert("player_inventory".to_owned(), args.get(2).copied().unwrap_or(JValue::Null));
+        props.insert("title".to_owned(), args.get(3).copied().unwrap_or(JValue::Null));
+        props.insert("left_pos".to_owned(), JValue::I32(0));
+        props.insert("top_pos".to_owned(), JValue::I32(0));
+        props.insert("image_width".to_owned(), JValue::I32(176));
+        props.insert("image_height".to_owned(), JValue::I32(166));
+        Ok(None)
+    });
+    for method in ["init", "renderBg", "renderLabels", "containerTick", "removed"] {
+        let desc = match method {
+            "renderLabels" => "(Lnet/minecraft/client/gui/GuiGraphics;II)V",
+            "renderBg" => "(Lnet/minecraft/client/gui/GuiGraphics;FII)V",
+            _ => "()V",
+        };
+        reg(loader, state, count, "net/minecraft/client/gui/screens/inventory/AbstractContainerScreen", method, desc, move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            let rendered = st.object_props.entry(handle.0).or_default().get("render_count").and_then(|v| v.as_i32()).unwrap_or(0) + 1;
+            st.object_props.entry(handle.0).or_default().insert("render_count".to_owned(), JValue::I32(rendered));
+            Ok(None)
+        });
+    }
+    for (method, desc, result) in [
+        ("render", "(Lnet/minecraft/client/gui/GuiGraphics;IIF)V", false),
+        ("mouseClicked", "(DDI)Z", true),
+        ("mouseDragged", "(DDIDD)Z", true),
+        ("mouseReleased", "(DDI)Z", true),
+        ("mouseScrolled", "(DDDD)Z", true),
+        ("keyPressed", "(III)Z", true),
+        ("charTyped", "(CI)Z", true),
+    ] {
+        reg(loader, state, count, "net/minecraft/client/gui/screens/inventory/AbstractContainerScreen", method, desc, move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            if method == "render"
+                && let Some(gg) = args.get(1).and_then(|v| v.as_ref()) {
+                    st.gui_draws.entry(gg.0).or_default().push("container_screen".to_owned());
+                }
+            let count = st.object_props.entry(handle.0).or_default().get("event_count").and_then(|v| v.as_i32()).unwrap_or(0) + 1;
+            st.object_props.entry(handle.0).or_default().insert("event_count".to_owned(), JValue::I32(count));
+            Ok(Some(if result { JValue::I32(1) } else { JValue::Null }))
+        });
+    }
+    for method in ["getMenu", "getTitle"] {
+        let desc = if method == "getMenu" { "()Lnet/minecraft/world/inventory/AbstractContainerMenu;" } else { "()Lnet/minecraft/network/chat/Component;" };
+        reg(loader, state, count, "net/minecraft/client/gui/screens/inventory/AbstractContainerScreen", method, desc, move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let key = if method == "getMenu" { "menu" } else { "title" };
+            Ok(Some(object_prop_get(&lock(state), handle, key)))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/client/gui/screens/Screen", "getMinecraft", "()Lnet/minecraft/client/Minecraft;", |state, rt, _| {
+        let mut st = lock(state);
+        if let Some(value) = st.minecraft_singleton { return Ok(Some(value)); }
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        st.minecraft_singleton = Some(JValue::Ref(handle));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/client/gui/screens/Screen", "hasShiftDown", "()Z", |_, _, _| Ok(Some(JValue::I32(0))));
+    reg(loader, state, count, "net/minecraft/client/gui/screens/Screen", "getTooltipFromItem", "(Lnet/minecraft/client/Minecraft;Lnet/minecraft/world/item/ItemStack;)Ljava/util/List;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let item_list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        let name = args.get(2).and_then(|v| v.as_ref()).map(|h| format!("item#{}", h.0)).unwrap_or_else(|| "item".to_owned());
+        let mut st = lock(state);
+        let component = alloc_component(rt, name, &mut st);
+        st.lists.insert(item_list.0, vec![component]);
+        st.object_props.entry(handle.0).or_default().insert("tooltip_list".to_owned(), JValue::Ref(item_list));
+        Ok(Some(JValue::Ref(item_list)))
+    });
+    reg(loader, state, count, "net/minecraft/client/gui/screens/Screen", "render", "(Lnet/minecraft/client/gui/GuiGraphics;IIF)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let rendered = object_prop_int(&lock(state), handle, "render_count", 0) + 1;
+        lock(state).object_props.entry(handle.0).or_default().insert("render_count".to_owned(), JValue::I32(rendered));
+        Ok(None)
+    });
+    // Button / AbstractButton
+    reg(loader, state, count, "net/minecraft/client/gui/components/AbstractButton", "<init>", "(IIIILnet/minecraft/network/chat/Component;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("x".to_owned(), JValue::I32(i32_arg(args, 1)?));
+        props.insert("y".to_owned(), JValue::I32(i32_arg(args, 2)?));
+        props.insert("width".to_owned(), JValue::I32(i32_arg(args, 3)?));
+        props.insert("height".to_owned(), JValue::I32(i32_arg(args, 4)?));
+        props.insert("message".to_owned(), args.get(5).copied().unwrap_or(JValue::Null));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/client/gui/components/AbstractButton", "renderWidget", "(Lnet/minecraft/client/gui/GuiGraphics;IIF)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        if let Some(gg) = args.get(1).and_then(|v| v.as_ref()) {
+            lock(state).gui_draws.entry(gg.0).or_default().push("button".to_owned());
+        }
+        lock(state).object_props.entry(handle.0).or_default().insert("rendered".to_owned(), JValue::I32(1));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/client/gui/components/Button", "builder", "(Lnet/minecraft/network/chat/Component;Lnet/minecraft/client/gui/components/Button$OnPress;)Lnet/minecraft/client/gui/components/Button$Builder;", |state, rt, args| {
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("message".to_owned(), args.first().copied().unwrap_or(JValue::Null));
+        props.insert("on_press".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    for (method, desc) in [
+        ("bounds", "(IIII)Lnet/minecraft/client/gui/components/Button$Builder;"),
+        ("pos", "(II)Lnet/minecraft/client/gui/components/Button$Builder;"),
+        ("size", "(II)Lnet/minecraft/client/gui/components/Button$Builder;"),
+        ("tooltip", "(Lnet/minecraft/network/chat/Component;)Lnet/minecraft/client/gui/components/Button$Builder;"),
+    ] {
+        reg(loader, state, count, "net/minecraft/client/gui/components/Button$Builder", method, desc, move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            let props = st.object_props.entry(handle.0).or_default();
+            match method {
+                "bounds" => {
+                    props.insert("x".to_owned(), JValue::I32(i32_arg(args, 1)?));
+                    props.insert("y".to_owned(), JValue::I32(i32_arg(args, 2)?));
+                    props.insert("width".to_owned(), JValue::I32(i32_arg(args, 3)?));
+                    props.insert("height".to_owned(), JValue::I32(i32_arg(args, 4)?));
+                }
+                "pos" => {
+                    props.insert("x".to_owned(), JValue::I32(i32_arg(args, 1)?));
+                    props.insert("y".to_owned(), JValue::I32(i32_arg(args, 2)?));
+                }
+                "size" => {
+                    props.insert("width".to_owned(), JValue::I32(i32_arg(args, 1)?));
+                    props.insert("height".to_owned(), JValue::I32(i32_arg(args, 2)?));
+                }
+                _ => { props.insert("tooltip".to_owned(), args.get(1).copied().unwrap_or(JValue::Null)); }
+            }
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/client/gui/components/Button$Builder", "build", "()Lnet/minecraft/client/gui/components/Button;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let props = lock(state).object_props.get(&handle.0).cloned().unwrap_or_default();
+        let button = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.insert(button.0, props);
+        Ok(Some(JValue::Ref(button)))
+    });
+    // RenderType / RenderStateShard / CompositeState
+    for name in ["solid", "translucent", "cutout", "cutoutMipped"] {
+        let captured = state.clone();
+        loader.register_static_field_factory(
+            "net/minecraft/client/renderer/RenderType",
+            &name.to_uppercase(),
+            "Lnet/minecraft/client/renderer/RenderType;",
+            Arc::new(move |rt| {
+                let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+                lock(&captured).object_props.entry(handle.0).or_default().insert("name".to_owned(), JValue::Ref(rt.heap.alloc_string(name.to_owned())));
+                JValue::Ref(handle)
+            }),
+        );
+    }
+    for method in ["solid", "translucent", "cutout", "cutoutMipped", "entityCutoutNoCull", "entityTranslucent"] {
+        reg(loader, state, count, "net/minecraft/client/renderer/RenderType", method, "()Lnet/minecraft/client/renderer/RenderType;", move |state, rt, _| {
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            lock(state).object_props.entry(handle.0).or_default().insert("name".to_owned(), JValue::Ref(rt.heap.alloc_string(method.to_owned())));
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/client/renderer/RenderType", "create", "(Ljava/lang/String;Lcom/mojang/blaze3d/vertex/VertexFormat;Lcom/mojang/blaze3d/vertex/VertexFormat$Mode;IZZLnet/minecraft/client/renderer/RenderType$CompositeState;)Lnet/minecraft/client/renderer/RenderType$CompositeRenderType;", |state, rt, args| {
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let name = args.first().copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("name".to_owned(), name);
+        props.insert("format".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+        props.insert("mode".to_owned(), args.get(2).copied().unwrap_or(JValue::Null));
+        props.insert("buffer_size".to_owned(), args.get(3).copied().unwrap_or(JValue::I32(256)));
+        props.insert("composite_state".to_owned(), args.get(6).copied().unwrap_or(JValue::Null));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/client/renderer/RenderType$CompositeState", "builder", "()Lnet/minecraft/client/renderer/RenderType$CompositeState$CompositeStateBuilder;", |state, rt, _| {
+        let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(handle.0).or_default();
+        Ok(Some(JValue::Ref(handle)))
+    });
+    for method in ["setTextureState", "setTransparencyState", "setShaderState", "setLayeringState", "setLightmapState", "setOverlayState", "setCullState", "setDepthTestState", "setWriteMaskState", "setOutputState"] {
+        let desc = "(Ljava/lang/Object;)Lnet/minecraft/client/renderer/RenderType$CompositeState$CompositeStateBuilder;".to_string();
+        reg(loader, state, count, "net/minecraft/client/renderer/RenderType$CompositeState$CompositeStateBuilder", method, &desc, move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(1).copied().unwrap_or(JValue::Null);
+            lock(state).object_props.entry(handle.0).or_default().insert(method.to_owned(), value);
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/client/renderer/RenderType$CompositeState$CompositeStateBuilder", "createCompositeState", "(Z)Lnet/minecraft/client/renderer/RenderType$CompositeState;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let props = lock(state).object_props.get(&handle.0).cloned().unwrap_or_default();
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let out_props = st.object_props.entry(out.0).or_default();
+        for (key, value) in props { out_props.insert(key, value); }
+        out_props.insert("outline".to_owned(), JValue::I32(i32::from(bool_arg(args, 1))));
+        Ok(Some(JValue::Ref(out)))
+    });
+    for owner in [
+        "net/minecraft/client/renderer/RenderStateShard$LightmapStateShard",
+        "net/minecraft/client/renderer/RenderStateShard$OverlayStateShard",
+        "net/minecraft/client/renderer/RenderStateShard$LayeringStateShard",
+        "net/minecraft/client/renderer/RenderStateShard$ShaderStateShard",
+        "net/minecraft/client/renderer/RenderStateShard$TextureStateShard",
+        "net/minecraft/client/renderer/RenderStateShard$TransparencyStateShard",
+        "net/minecraft/client/renderer/RenderStateShard$CullStateShard",
+        "net/minecraft/client/renderer/RenderStateShard$DepthTestStateShard",
+        "net/minecraft/client/renderer/RenderStateShard$WriteMaskStateShard",
+        "net/minecraft/client/renderer/RenderStateShard$OutputStateShard",
+    ] {
+        reg(loader, state, count, owner, "<init>", "(Ljava/lang/Object;)V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(1).copied().unwrap_or(JValue::Null);
+            lock(state).object_props.entry(handle.0).or_default().insert("arg".to_owned(), value);
+            Ok(None)
+        });
+    }
+    reg(loader, state, count, "net/minecraft/client/renderer/RenderStateShard$LightmapStateShard", "<init>", "(Z)V", |_, _, _| Ok(None));
+    reg(loader, state, count, "net/minecraft/client/renderer/RenderStateShard$OverlayStateShard", "<init>", "(Z)V", |_, _, _| Ok(None));
+    // Model / color / renderer lightweight stateful proxies
+    reg(loader, state, count, "net/minecraft/client/renderer/GameRenderer", "getPositionTexShader", "()Lnet/minecraft/client/renderer/ShaderInstance;", |state, rt, args| Ok(Some(shader_handle(state, rt, recv_handle(args)?, "position_tex"))));
+    reg(loader, state, count, "net/minecraft/client/renderer/GameRenderer", "getPositionColorShader", "()Lnet/minecraft/client/renderer/ShaderInstance;", |state, rt, args| Ok(Some(shader_handle(state, rt, recv_handle(args)?, "position_color"))));
+    reg(loader, state, count, "net/minecraft/client/renderer/GameRenderer", "getRendertypeEntityCutoutShader", "()Lnet/minecraft/client/renderer/ShaderInstance;", |state, rt, args| Ok(Some(shader_handle(state, rt, recv_handle(args)?, "entity_cutout"))));
+    reg(loader, state, count, "net/minecraft/client/renderer/GameRenderer", "getRendertypeLinesShader", "()Lnet/minecraft/client/renderer/ShaderInstance;", |state, rt, args| Ok(Some(shader_handle(state, rt, recv_handle(args)?, "lines"))));
+    reg(loader, state, count, "net/minecraft/client/renderer/MultiBufferSource", "getBuffer", "(Lnet/minecraft/client/renderer/RenderType;)Lcom/mojang/blaze3d/vertex/VertexConsumer;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let render_type = args.get(1).copied().unwrap_or(JValue::Null);
+        let key = { let st = lock(state); key_of(rt, &st, render_type) };
+        let existing = lock(state).object_props.get(&handle.0).and_then(|p| p.get(&format!("buffer:{key}"))).copied();
+        if let Some(existing) = existing { return Ok(Some(existing)); }
+        let consumer = rt.heap.alloc_instance(SHIM_CLASS_VERTEX_CONSUMER, 0);
+        let mut st = lock(state);
+        st.object_props.entry(consumer.0).or_default().insert("vertex_count".to_owned(), JValue::I32(0));
+        st.object_props.entry(handle.0).or_default().insert(format!("buffer:{key}"), JValue::Ref(consumer));
+        Ok(Some(JValue::Ref(consumer)))
+    });
+    reg(loader, state, count, "net/minecraft/client/resources/model/BakedModel", "getQuads", "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/core/Direction;Lnet/minecraft/util/RandomSource;Lnet/neoforged/neoforge/client/model/data/ModelData;Lnet/minecraft/client/renderer/RenderType;)Ljava/util/List;", |state, rt, _| {
+        let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        lock(state).lists.insert(list.0, Vec::new());
+        Ok(Some(JValue::Ref(list)))
+    });
+    reg(loader, state, count, "net/minecraft/client/resources/model/BakedModel", "getRenderTypes", "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/util/RandomSource;Lnet/neoforged/neoforge/client/model/data/ModelData;)Lnet/neoforged/neoforge/client/ChunkRenderTypeSet;", |state, rt, args| {
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.sets.entry(out.0).or_default();
+        let _ = args;
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/client/resources/model/ModelManager", "getAtlas", "(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/client/renderer/texture/TextureAtlas;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let location = args.get(1).copied().unwrap_or(JValue::Null);
+        let key = { let st = lock(state); key_of(rt, &st, location) };
+        let existing = lock(state).object_props.get(&handle.0).and_then(|p| p.get(&format!("atlas:{key}"))).copied();
+        if let Some(existing) = existing { return Ok(Some(existing)); }
+        let atlas = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.object_props.entry(atlas.0).or_default();
+        st.object_props.entry(handle.0).or_default().insert(format!("atlas:{key}"), JValue::Ref(atlas));
+        Ok(Some(JValue::Ref(atlas)))
+    });
+    reg(loader, state, count, "net/minecraft/client/color/item/ItemColors", "getColor", "(Lnet/minecraft/world/item/ItemStack;I)I", |_, _, _| Ok(Some(JValue::I32(-1))));
+    reg(loader, state, count, "net/minecraft/client/color/item/ItemColors", "register", "(Lnet/minecraft/client/color/item/ItemColor;[Lnet/minecraft/world/level/ItemLike;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let items = args.get(2).and_then(|v| v.as_ref()).map(|h| array_values(rt, h)).unwrap_or_default();
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("color_items".to_owned(), JValue::Ref(rt.heap.alloc_string(format!("{}", items.len()))));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/client/color/block/BlockColors", "getColor", "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;I)I", |_, _, _| Ok(Some(JValue::I32(-1))));
+    reg(loader, state, count, "net/minecraft/client/renderer/ItemBlockRenderTypes", "setRenderLayer", "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/client/renderer/RenderType;)V", |state, rt, args| {
+        let block = args.first().copied().unwrap_or(JValue::Null);
+        let layer = args.get(1).copied().unwrap_or(JValue::Null);
+        let key = { let st = lock(state); key_of(rt, &st, block) };
+        lock(state).render_state.insert(format!("layer:{key}"), layer);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/client/renderer/LevelRenderer", "getLightColor", "(Lnet/minecraft/world/level/BlockAndTintGetter;Lnet/minecraft/core/BlockPos;)I", |_, _, _| Ok(Some(JValue::I32(0xF000F0))));
+    reg(loader, state, count, "net/minecraft/client/renderer/LightTexture", "pack", "(II)I", |_, _, args| {
+        let block = i32_arg(args, 0)?.clamp(0, 15);
+        let sky = i32_arg(args, 1)?.clamp(0, 15);
+        Ok(Some(JValue::I32((sky << 20) | (block << 4))))
+    });
+    reg(loader, state, count, "net/minecraft/client/KeyMapping", "getTranslatedKeyMessage", "()Lnet/minecraft/network/chat/Component;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let name = object_prop_get(&lock(state), handle, "name").as_ref().and_then(|h| heap_string(rt, JValue::Ref(h))).unwrap_or_else(|| "key".to_owned());
+        let mut st = lock(state);
+        Ok(Some(alloc_component(rt, name, &mut st)))
+    });
+    for (owner, method, desc) in [
+        ("net/minecraft/client/resources/PlayerSkin", "model", "()Lnet/minecraft/client/resources/PlayerSkin$Model;"),
+        ("net/minecraft/client/resources/PlayerSkin", "texture", "()Lnet/minecraft/resources/ResourceLocation;"),
+    ] {
+        reg(loader, state, count, owner, method, desc, move |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let existing = object_prop_get(&lock(state), handle, method);
+            if !is_null_value(existing) { return Ok(Some(existing)); }
+            if method == "texture" {
+                let mut st = lock(state);
+                let location = alloc_location(rt, &mut st, "minecraft".to_owned(), "textures/entity/steve.png".to_owned());
+                st.object_props.entry(handle.0).or_default().insert("texture".to_owned(), location);
+                return Ok(Some(location));
+            }
+            let skin_model = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            lock(state).object_props.entry(skin_model.0).or_default();
+            set_object_prop(&mut lock(state), handle, "model", JValue::Ref(skin_model));
+            Ok(Some(JValue::Ref(skin_model)))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/client/resources/PlayerSkin$Model", "equals", "(Ljava/lang/Object;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let st = lock(state);
+        let lhs = st.enums.get(&handle.0).map(|e| e.0.clone());
+        let rhs = other.and_then(|h| st.enums.get(&h.0).map(|e| e.0.clone()));
+        Ok(Some(JValue::I32(i32::from(lhs == rhs))))
+    });
+    reg(loader, state, count, "net/minecraft/client/multiplayer/ClientPacketListener", "getPlayerInfo", "(Ljava/util/UUID;)Lnet/minecraft/client/multiplayer/PlayerInfo;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let uuid = args.get(1).copied().unwrap_or(JValue::Null);
+        let info = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.object_props.entry(info.0).or_default().insert("uuid".to_owned(), uuid);
+        st.object_props.entry(handle.0).or_default().insert("player_info".to_owned(), JValue::Ref(info));
+        Ok(Some(JValue::Ref(info)))
+    });
+    reg(loader, state, count, "net/minecraft/client/multiplayer/PlayerInfo", "getSkin", "()Lnet/minecraft/client/resources/PlayerSkin;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "skin");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let skin = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.object_props.entry(skin.0).or_default();
+        st.object_props.entry(handle.0).or_default().insert("skin".to_owned(), JValue::Ref(skin));
+        Ok(Some(JValue::Ref(skin)))
+    });
+    reg(loader, state, count, "net/minecraft/client/resources/SkinManager", "getInsecureSkin", "(Lcom/mojang/authlib/GameProfile;)Lnet/minecraft/client/resources/PlayerSkin;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let profile = args.get(1).copied().unwrap_or(JValue::Null);
+        let skin = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.object_props.entry(skin.0).or_default().insert("profile".to_owned(), profile);
+        st.object_props.entry(handle.0).or_default().insert("last_skin".to_owned(), JValue::Ref(skin));
+        Ok(Some(JValue::Ref(skin)))
+    });
+    reg(loader, state, count, "net/minecraft/client/resources/sounds/SimpleSoundInstance", "forUI", "(Lnet/minecraft/core/Holder;F)Lnet/minecraft/client/resources/sounds/SimpleSoundInstance;", |state, rt, args| {
+        let sound = args.first().copied().unwrap_or(JValue::Null);
+        let pitch = args.get(1).copied().unwrap_or(JValue::F64(1.0));
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(out.0).or_default();
+        props.insert("sound".to_owned(), sound);
+        props.insert("pitch".to_owned(), pitch);
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/client/sounds/SoundManager", "play", "(Lnet/minecraft/client/resources/sounds/SoundInstance;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let sound = args.get(1).copied().unwrap_or(JValue::Null);
+        lock(state).object_props.entry(handle.0).or_default().insert("last_sound".to_owned(), sound);
+        Ok(None)
+    });
+    reg(loader, state, count, "com/mojang/blaze3d/platform/Lighting", "setupFor3DItems", "()V", |state, _, _| {
+        lock(state).render_state.insert("lighting".to_owned(), JValue::I32(3));
+        Ok(None)
+    });
+    reg(loader, state, count, "com/mojang/blaze3d/platform/Lighting", "setupForFlatItems", "()V", |state, _, _| {
+        lock(state).render_state.insert("lighting".to_owned(), JValue::I32(2));
+        Ok(None)
+    });
+    for owner in [
+        "net/minecraft/client/renderer/entity/EntityRendererProvider$Context",
+        "net/minecraft/client/renderer/blockentity/BlockEntityRendererProvider$Context",
+        "net/minecraft/client/renderer/BlockEntityWithoutLevelRenderer",
+    ] {
+        reg(loader, state, count, owner, "<init>", "(Ljava/lang/Object;)V", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            lock(state).object_props.entry(handle.0).or_default();
+            let _ = rt;
+            Ok(None)
+        });
+    }
+    reg(loader, state, count, "net/minecraft/client/renderer/entity/EntityRenderer", "<init>", "(Lnet/minecraft/client/renderer/entity/EntityRendererProvider$Context;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        st.object_props.entry(handle.0).or_default().insert("context".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+        let _ = rt;
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/client/renderer/entity/EntityRenderer", "render", "(Lnet/minecraft/world/entity/Entity;FFLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/MultiBufferSource;I)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let rendered = object_prop_int(&lock(state), handle, "render_count", 0) + 1;
+        lock(state).object_props.entry(handle.0).or_default().insert("render_count".to_owned(), JValue::I32(rendered));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/client/renderer/blockentity/BlockEntityRenderers", "register", "(Lnet/minecraft/world/level/block/entity/BlockEntityType;Lnet/minecraft/client/renderer/blockentity/BlockEntityRendererProvider;)V", |state, _, args| {
+        let entity_type = args.first().copied().unwrap_or(JValue::Null);
+        let provider = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        st.object_props.entry(0).or_default().insert("renderer_type".to_owned(), entity_type);
+        st.object_props.entry(0).or_default().insert("renderer_provider".to_owned(), provider);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/client/multiplayer/MultiPlayerGameMode", "handleInventoryButtonClick", "(II)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let count = object_prop_int(&lock(state), handle, "button_clicks", 0) + 1;
+        lock(state).object_props.entry(handle.0).or_default().insert("button_clicks".to_owned(), JValue::I32(count));
+        Ok(None)
+    });
+    // DynamicOps JsonOps/NbtOps static instances
+    for (owner, field) in [("net/minecraft/nbt/NbtOps", "INSTANCE"), ("com/mojang/serialization/JsonOps", "INSTANCE"), ("com/mojang/serialization/JsonOps", "COMPRESSED")] {
+        let captured = state.clone();
+        loader.register_static_field_factory(owner, field, "Lcom/mojang/serialization/DynamicOps;", Arc::new(move |rt| {
+            let handle = rt.heap.alloc_instance(SHIM_CLASS_DYNAMIC_OPS, 0);
+            lock(&captured).object_props.entry(handle.0).or_default();
+            JValue::Ref(handle)
+        }));
+    }
+
+    // ---- Pack #4 residual coverage: close remaining allowed gaps ----
+    // Reflection
+    reg_ctx(loader, state, count, "java/lang/Class", "cast", "(Ljava/lang/Object;)Ljava/lang/Object;", |_, _, _, args| Ok(args.get(1).copied()));
+    reg_ctx(loader, state, count, "java/lang/Class", "getConstructor", "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;", |loader, state, rt, args| {
+        let class_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "getConstructor class missing".to_owned())?;
+        let class_name = loader.class_name_of_handle(class_handle, rt).unwrap_or_else(|| "java/lang/Object".to_owned());
+        let constructor = rt.heap.alloc_instance(SHIM_CLASS_CONSTRUCTOR, 0);
+        lock(state).constructors.insert(constructor.0, class_name);
+        Ok(Some(JValue::Ref(constructor)))
+    });
+    reg_ctx(loader, state, count, "java/lang/Class", "getDeclaredField", "(Ljava/lang/String;)Ljava/lang/reflect/Field;", |loader, state, rt, args| {
+        let class_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "getDeclaredField class missing".to_owned())?;
+        let field_name = str_arg(rt, args, 1)?;
+        let class_name = loader.class_name_of_handle(class_handle, rt).unwrap_or_else(|| "java/lang/Object".to_owned());
+        let field = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(field.0).or_default();
+        props.insert("declaring_class".to_owned(), JValue::Ref(rt.heap.alloc_string(class_name)));
+        props.insert("field_name".to_owned(), JValue::Ref(rt.heap.alloc_string(field_name)));
+        Ok(Some(JValue::Ref(field)))
+    });
+    reg_ctx(loader, state, count, "java/lang/Class", "getEnumConstants", "()[Ljava/lang/Object;", |loader, state, rt, args| {
+        let class_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "getEnumConstants class missing".to_owned())?;
+        let class_name = loader.class_name_of_handle(class_handle, rt).unwrap_or_else(|| "java/lang/Object".to_owned());
+        let values_desc = format!("()[L{class_name};");
+        let values = loader
+            .invoke_static(&class_name, "values", &values_desc, &[], rt)
+            .ok()
+            .flatten();
+        if let Some(JValue::Ref(array)) = values {
+            return Ok(Some(JValue::Ref(array)));
+        }
+        let _ = state;
+        Ok(Some(alloc_object_array(rt, &[])))
+    });
+    {
+        let owner = "java/lang/reflect/Field";
+        reg_ctx(loader, state, count, owner, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", |loader, state, rt, args| {
+            let field_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Field.get receiver missing".to_owned())?;
+            let target = args.get(1).copied().unwrap_or(JValue::Null);
+            let props = lock(state).object_props.get(&field_handle.0).cloned().unwrap_or_default();
+            let class_name = props.get("declaring_class").and_then(|v| heap_string(rt, *v)).unwrap_or_default();
+            let field_name = props.get("field_name").and_then(|v| heap_string(rt, *v)).unwrap_or_default();
+            if let Some(handle) = target.as_ref() {
+                let class_name_handle = loader.class_object_for_name(&class_name, rt);
+                if let Some(class_handle) = class_name_handle.as_ref()
+                    && let Ok(result) = loader.invoke_static(
+                        &class_name,
+                        "get",
+                        "()Ljava/lang/Object;",
+                        &[JValue::Ref(class_handle)],
+                        rt,
+                    )
+                        && let Some(value) = result {
+                            return Ok(Some(value));
+                        }
+                if let Ok(result) = loader.invoke_virtual(
+                    handle,
+                    &format!("get{}", capitalize(&field_name)),
+                    "()Ljava/lang/Object;",
+                    &[],
+                    rt,
+                )
+                    && let Some(value) = result {
+                        return Ok(Some(value));
+                    }
+            }
+            if let Ok(result) = loader.invoke_static("java/lang/System", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;", &[JValue::Ref(rt.heap.alloc_string(field_name))], rt)
+                && let Some(value) = result {
+                    return Ok(Some(value));
+                }
+            Ok(Some(JValue::Null))
+        });
+        reg(loader, state, count, owner, "setAccessible", "(Z)V", |state, _, args| {
+            let handle = recv_handle(args)?;
+            lock(state).object_props.entry(handle.0).or_default().insert("accessible".to_owned(), JValue::I32(i32::from(bool_arg(args, 1))));
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "getAnnotations", "()[Ljava/lang/annotation/Annotation;", |_, rt, _| Ok(Some(alloc_object_array(rt, &[]))));
+        reg_ctx(loader, state, count, owner, "getType", "()Ljava/lang/Class;", |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let props = lock(state).object_props.get(&handle.0).cloned().unwrap_or_default();
+            let class_name = props.get("declaring_class").and_then(|v| heap_string(rt, *v)).unwrap_or_else(|| "java/lang/Object".to_owned());
+            Ok(Some(loader.class_object_for_name(&class_name, rt)))
+        });
+    }
+    // Core MC value types
+    reg(loader, state, count, "net/minecraft/core/BlockPos", "distSqr", "(Lnet/minecraft/core/Vec3i;)D", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let other = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "distSqr other missing".to_owned())?;
+        let st = lock(state);
+        let (x1, y1, z1) = pos_of(rt, &st, handle).unwrap_or((0, 0, 0));
+        let (x2, y2, z2) = pos_of(rt, &st, other).unwrap_or((0, 0, 0));
+        let dx = f64::from(x1 - x2);
+        let dy = f64::from(y1 - y2);
+        let dz = f64::from(z1 - z2);
+        Ok(Some(JValue::F64(dx * dx + dy * dy + dz * dz)))
+    });
+    reg(loader, state, count, "net/minecraft/core/Vec3i", "getX", "()I", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let coords = pos_of(rt, &lock(state), handle).unwrap_or((0, 0, 0));
+        Ok(Some(JValue::I32(coords.0)))
+    });
+    reg(loader, state, count, "net/minecraft/core/Vec3i", "getY", "()I", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let coords = pos_of(rt, &lock(state), handle).unwrap_or((0, 0, 0));
+        Ok(Some(JValue::I32(coords.1)))
+    });
+    reg(loader, state, count, "net/minecraft/core/Vec3i", "getZ", "()I", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let coords = pos_of(rt, &lock(state), handle).unwrap_or((0, 0, 0));
+        Ok(Some(JValue::I32(coords.2)))
+    });
+    reg(loader, state, count, "net/minecraft/core/Direction", "equals", "(Ljava/lang/Object;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let st = lock(state);
+        let lhs = st.directions.get(&handle.0).map(|d| d.0.clone());
+        let rhs = other.and_then(|h| st.directions.get(&h.0).map(|d| d.0.clone()));
+        Ok(Some(JValue::I32(i32::from(lhs.is_some() && lhs == rhs))))
+    });
+    reg(loader, state, count, "net/minecraft/core/Direction", "hashCode", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let ordinal = lock(state).directions.get(&handle.0).map_or(0, |d| d.4);
+        Ok(Some(JValue::I32(ordinal)))
+    });
+    reg(loader, state, count, "net/minecraft/core/Direction", "getAxisDirection", "()Lnet/minecraft/core/Direction$AxisDirection;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let name = lock(state).directions.get(&handle.0).map(|d| d.0.clone()).unwrap_or_else(|| "down".to_owned());
+        let dir = if matches!(name.as_str(), "up" | "east" | "south") { "POSITIVE" } else { "NEGATIVE" };
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default().insert("axis_direction".to_owned(), JValue::Ref(rt.heap.alloc_string(dir.to_owned())));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/core/Direction", "getNormal", "()Lnet/minecraft/core/Vec3i;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (dx, dy, dz) = lock(state).directions.get(&handle.0).map_or((0, 0, 0), |d| (d.1, d.2, d.3));
+        let out = alloc_block_pos(rt, &mut lock(state), (dx, dy, dz));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/core/Direction", "toYRot", "()F", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let name = lock(state).directions.get(&handle.0).map(|d| d.0.clone()).unwrap_or_else(|| "down".to_owned());
+        let rot = match name.as_str() { "south" => 0.0, "west" => 90.0, "north" => 180.0, "east" => 270.0, _ => 0.0 };
+        Ok(Some(JValue::F64(rot)))
+    });
+    reg(loader, state, count, "net/minecraft/core/SectionPos", "blockToSectionCoord", "(I)I", |_, _, args| Ok(Some(JValue::I32(i32_arg(args, 0)? >> 4))));
+    reg(loader, state, count, "net/minecraft/core/Holder", "getKey", "()Lnet/minecraft/resources/ResourceKey;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(object_prop_get(&lock(state), handle, "key")))
+    });
+    reg(loader, state, count, "net/minecraft/core/HolderSet", "direct", "([Lnet/minecraft/core/Holder;)Lnet/minecraft/core/HolderSet$Direct;", |state, rt, args| {
+        let items = args.first().and_then(|v| v.as_ref()).map(|h| array_values(rt, h)).unwrap_or_default();
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).lists.insert(out.0, items);
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/core/RegistryCodecs", "homogeneousList", "(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;", |state, rt, args| {
+        let codec = alloc_codec(rt, &mut lock(state), CodecData::List { inner: 0, min: 0, max: i32::MAX });
+        let _ = args;
+        Ok(Some(codec))
+    });
+    reg(loader, state, count, "net/minecraft/core/component/DataComponentPatch$Builder", "set", "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/core/component/DataComponentPatch$Builder;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = { let st = lock(state); key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null)) };
+        let value = args.get(2).copied().unwrap_or(JValue::Null);
+        lock(state).maps.entry(handle.0).or_default().insert(key, value);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/network/chat/TextColor", "fromRgb", "(I)Lnet/minecraft/network/chat/TextColor;", |state, rt, args| {
+        let rgb = i32_arg(args, 0)?;
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default().insert("rgb".to_owned(), JValue::I32(rgb));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/network/chat/TextColor", "getValue", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::I32(object_prop_int(&lock(state), handle, "rgb", 0))))
+    });
+    reg(loader, state, count, "net/minecraft/network/chat/Style", "withColor", "(I)Lnet/minecraft/network/chat/Style;", |state, _rt, args| {
+        let handle = recv_handle(args)?;
+        let color = i32_arg(args, 1)?;
+        lock(state).object_props.entry(handle.0).or_default().insert("color".to_owned(), JValue::I32(color));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/network/chat/Style", "withColor", "(Lnet/minecraft/network/chat/TextColor;)Lnet/minecraft/network/chat/Style;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let color = args.get(1).copied().unwrap_or(JValue::Null);
+        lock(state).object_props.entry(handle.0).or_default().insert("color".to_owned(), color);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/network/chat/Component", "getVisualOrderText", "()Lnet/minecraft/util/FormattedCharSequence;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let text = lock(state).components.get(&handle.0).cloned().unwrap_or_default();
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(text))))
+    });
+    reg(loader, state, count, "net/minecraft/network/chat/MutableComponent", "getVisualOrderText", "()Lnet/minecraft/util/FormattedCharSequence;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let text = lock(state).components.get(&handle.0).cloned().unwrap_or_default();
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(text))))
+    });
+    reg(loader, state, count, "net/minecraft/network/chat/Component$Serializer", "fromJson", "(Ljava/lang/String;Lnet/minecraft/core/HolderLookup$Provider;)Lnet/minecraft/network/chat/MutableComponent;", |state, rt, args| {
+        let json = str_arg(rt, args, 0)?;
+        let text = extract_json_text(&json);
+        let component = alloc_component(rt, text, &mut lock(state));
+        Ok(Some(component))
+    });
+    reg(loader, state, count, "net/minecraft/network/chat/Component$Serializer", "toJson", "(Lnet/minecraft/network/chat/Component;Lnet/minecraft/core/HolderLookup$Provider;)Ljava/lang/String;", |state, rt, args| {
+        let component = args.first().copied().unwrap_or(JValue::Null);
+        let text = component.as_ref().and_then(|h| lock(state).components.get(&h.0).cloned()).unwrap_or_default();
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(format!("{{\"text\":\"{}\"}}", text.replace('"', "\\\""))))))
+    });
+    reg(loader, state, count, "net/minecraft/network/chat/ComponentUtils", "wrapInSquareBrackets", "(Lnet/minecraft/network/chat/Component;)Lnet/minecraft/network/chat/MutableComponent;", |state, rt, args| {
+        let component = args.first().copied().unwrap_or(JValue::Null);
+        let text = component.as_ref().and_then(|h| lock(state).components.get(&h.0).cloned()).unwrap_or_default();
+        let wrapped = alloc_component(rt, format!("[{text}]"), &mut lock(state));
+        Ok(Some(wrapped))
+    });
+    reg(loader, state, count, "net/minecraft/resources/ResourceLocation", "toLanguageKey", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let (namespace, path) = lock(state).locations.get(&handle.0).cloned().unwrap_or_else(|| ("minecraft".to_owned(), String::new()));
+        let key = if namespace == "minecraft" { path } else { format!("{namespace}.{path}") };
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(key.replace('/', ".")))))
+    });
+    reg(loader, state, count, "net/minecraft/network/protocol/game/ClientboundBlockEntityDataPacket", "create", "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/network/protocol/game/ClientboundBlockEntityDataPacket;", |state, rt, args| {
+        let entity = args.first().copied().unwrap_or(JValue::Null);
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default().insert("block_entity".to_owned(), entity);
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/network/protocol/game/ClientboundBlockEntityDataPacket", "create", "(Lnet/minecraft/world/level/block/entity/BlockEntity;Ljava/util/function/BiFunction;)Lnet/minecraft/network/protocol/game/ClientboundBlockEntityDataPacket;", |state, rt, args| {
+        let entity = args.first().copied().unwrap_or(JValue::Null);
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(out.0).or_default();
+        props.insert("block_entity".to_owned(), entity);
+        props.insert("factory".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/network/protocol/PacketFlow", "equals", "(Ljava/lang/Object;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let other = args.get(1).and_then(|v| v.as_ref());
+        let st = lock(state);
+        let lhs = st.enums.get(&handle.0).map(|e| e.0.clone());
+        let rhs = other.and_then(|h| st.enums.get(&h.0).map(|e| e.0.clone()));
+        Ok(Some(JValue::I32(i32::from(lhs == rhs && lhs.is_some()))))
+    });
+    reg(loader, state, count, "net/minecraft/network/syncher/SynchedEntityData", "get", "(Lnet/minecraft/network/syncher/EntityDataAccessor;)Ljava/lang/Object;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = { let st = lock(state); key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null)) };
+        let value = lock(state).maps.get(&handle.0).and_then(|m| m.get(&key)).copied().unwrap_or(JValue::Null);
+        Ok(Some(value))
+    });
+    reg(loader, state, count, "net/minecraft/Util", "memoize", "(Ljava/util/function/Function;)Ljava/util/function/Function;", |state, rt, args| {
+        let function = args.first().copied().unwrap_or(JValue::Null);
+        let handle = alloc_bare_object(rt, state, ClassId::OBJECT);
+        set_object_prop(&mut lock(state), handle, "function", function);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg_ctx(loader, state, count, "java/util/function/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let value = args.get(1).copied().unwrap_or(JValue::Null);
+        let props = lock(state).object_props.get(&handle.0).cloned().unwrap_or_default();
+        if let Some(function) = props.get("function").copied() {
+            if let Some(cached) = props.get("cached_value").copied() {
+                return Ok(Some(cached));
+            }
+            let result = invoke_function(loader, rt, function, value)?;
+            lock(state).object_props.entry(handle.0).or_default().insert("cached_value".to_owned(), result);
+            return Ok(Some(result));
+        }
+        let _ = props;
+        Ok(Some(value))
+    });
+    // Interaction enums/results
+    reg(loader, state, count, "net/minecraft/world/InteractionResult", "consumesAction", "()Z", |_, _, _| Ok(Some(JValue::I32(1))));
+    reg(loader, state, count, "net/minecraft/world/InteractionResult", "sidedSuccess", "(Z)Lnet/minecraft/world/InteractionResult;", |state, rt, args| {
+        let client = bool_arg(args, 0);
+        let name = if client { "SUCCESS" } else { "CONSUME" };
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).enums.insert(out.0, (name.to_owned(), 0));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/InteractionResultHolder", "success", "(Ljava/lang/Object;)Lnet/minecraft/world/InteractionResultHolder;", |state, rt, args| {
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default().insert("result".to_owned(), args.first().copied().unwrap_or(JValue::Null));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/InteractionResultHolder", "getObject", "()Ljava/lang/Object;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(object_prop_get(&lock(state), handle, "result")))
+    });
+    // EquipmentSlot / InteractionHand enum values via shared static enums
+    for (owner, names) in [
+        ("net/minecraft/world/entity/EquipmentSlot", &["MAINHAND", "OFFHAND", "FEET", "LEGS", "CHEST", "HEAD", "BODY"][..]),
+        ("net/minecraft/world/InteractionHand", &["MAIN_HAND", "OFF_HAND"][..]),
+    ] {
+        for field in names {
+            let captured = state.clone();
+            let field_owned = (*field).to_owned();
+            loader.register_static_field_factory(owner, field, "Ljava/lang/Object;", Arc::new(move |rt| {
+                let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+                lock(&captured).enums.insert(handle.0, (field_owned.clone(), 0));
+                JValue::Ref(handle)
+            }));
+        }
+        let count_len = names.len() as i32;
+        reg(loader, state, count, owner, "values", &format!("()[L{owner};"), move |state, rt, _| {
+            let handles: Vec<JValue> = (0..count_len).map(|_| JValue::Ref(alloc_bare_object(rt, state, ClassId::OBJECT))).collect();
+            Ok(Some(alloc_object_array(rt, &handles)))
+        });
+    }
+    // EntityType builder
+    reg(loader, state, count, "net/minecraft/world/entity/EntityType$Builder", "of", "(Lnet/minecraft/world/entity/EntityType$EntityFactory;Lnet/minecraft/world/entity/MobCategory;)Lnet/minecraft/world/entity/EntityType$Builder;", |state, rt, args| {
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let props = st.object_props.entry(out.0).or_default();
+        props.insert("factory".to_owned(), args.first().copied().unwrap_or(JValue::Null));
+        props.insert("category".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/EntityType$Builder", "build", "(Ljava/lang/String;)Lnet/minecraft/world/entity/EntityType;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let id = str_arg(rt, args, 1)?;
+        let props = lock(state).object_props.get(&handle.0).cloned().unwrap_or_default();
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        let out_props = st.object_props.entry(out.0).or_default();
+        for (key, value) in props { out_props.insert(key, value); }
+        out_props.insert("id".to_owned(), JValue::Ref(rt.heap.alloc_string(id)));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/Entity", "getXRot", "()F", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(JValue::F64(lock(state).object_props.get(&handle.0).and_then(|p| p.get("x_rot")).and_then(|v| v.as_f64()).unwrap_or(0.0))))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/Item$TooltipContext", "of", "(Lnet/minecraft/world/level/Level;)Lnet/minecraft/world/item/Item$TooltipContext;", |state, rt, args| {
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default().insert("level".to_owned(), args.first().copied().unwrap_or(JValue::Null));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/ItemDisplayContext", "firstPerson", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let name = lock(state).enums.get(&handle.0).map(|e| e.0.clone()).unwrap_or_default();
+        Ok(Some(JValue::I32(i32::from(name.contains("FIRST_PERSON")))))
+    });
+    for field in ["NONE", "THIRD_PERSON_LEFT_HAND", "THIRD_PERSON_RIGHT_HAND", "FIRST_PERSON_LEFT_HAND", "FIRST_PERSON_RIGHT_HAND", "HEAD", "GUI", "GROUND", "FIXED"] {
+        let captured = state.clone();
+        let field_owned = field.to_owned();
+        loader.register_static_field_factory("net/minecraft/world/item/ItemDisplayContext", field, "Lnet/minecraft/world/item/ItemDisplayContext;", Arc::new(move |rt| {
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            lock(&captured).enums.insert(handle.0, (field_owned.clone(), 0));
+            JValue::Ref(handle)
+        }));
+    }
+    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "getDescriptionId", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let item = lock(state).item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
+        let id = item.as_ref().and_then(|h| lock(state).data_components.get(&h.0).cloned()).unwrap_or_else(|| "item".to_owned());
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(format!("item.{id}")))))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "getTooltipLines", "(Lnet/minecraft/world/item/Item$TooltipContext;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/item/TooltipFlag;)Ljava/util/List;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        let name = {
+            let st = lock(state);
+            st.item_ids.get(&handle.0).and_then(|item| item.as_ref()).and_then(|h| st.data_components.get(&h.0).cloned()).unwrap_or_else(|| "item".to_owned())
+        };
+        let mut st = lock(state);
+        let component = alloc_component(rt, name, &mut st);
+        st.lists.insert(list.0, vec![component]);
+        Ok(Some(JValue::Ref(list)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "hasFoil", "()Z", |_, _, _| Ok(Some(JValue::I32(0))));
+    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "isDamageableItem", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let item = lock(state).item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
+        let damage = {
+            let st = lock(state);
+            item.as_ref().and_then(|h| st.object_props.get(&h.0)).and_then(|p| p.get("max_damage")).and_then(|v| v.as_i32()).unwrap_or(0)
+        };
+        Ok(Some(JValue::I32(i32::from(damage > 0))))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "isEnchantable", "()Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let count = lock(state).item_stacks.get(&handle.0).copied().unwrap_or(0);
+        Ok(Some(JValue::I32(i32::from(count == 1))))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/Rarity", "getStyleModifier", "()Ljava/util/function/UnaryOperator;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let name = lock(state).enums.get(&handle.0).map(|e| e.0.clone()).unwrap_or_else(|| "COMMON".to_owned());
+        let out = alloc_bare_object(rt, state, ClassId::OBJECT);
+        set_object_prop(&mut lock(state), out, "style_modifier", JValue::Ref(rt.heap.alloc_string(name)));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/block/entity/BlockEntity", "saveWithoutMetadata", "(Lnet/minecraft/core/HolderLookup$Provider;)Lnet/minecraft/nbt/CompoundTag;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let props = lock(state).object_props.get(&handle.0).cloned().unwrap_or_default();
+        let mut st = lock(state);
+        let mut map = HashMap::new();
+        for (key, value) in props {
+            if key.starts_with("nbt:") || key == "id" {
+                let wrapped = nbt_wrap_value(rt, &mut st, value);
+                map.insert(key, wrapped);
+            }
+        }
+        Ok(Some(alloc_nbt_tag(rt, &mut st, NbtTag::Compound(map))))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/block/state/properties/DirectionProperty", "getPossibleValues", "()Ljava/util/Collection;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let mut values = Vec::new();
+        for name in ["down", "up", "north", "south", "west", "east"] {
+            values.push(alloc_direction(rt, &mut st, name));
+        }
+        st.object_props.entry(handle.0).or_default().insert("possible_values".to_owned(), JValue::Ref(rt.heap.alloc_string(format!("{}", values.len()))));
+        Ok(Some(alloc_immutable_list(rt, &mut st, values)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/block/state/StateDefinition", "any", "()Lnet/minecraft/world/level/block/state/StateHolder;", |state, rt, _| {
+        let mut st = lock(state);
+        Ok(Some(alloc_block_state(rt, &mut st, JValue::Null, false, Vec::new())))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/block/state/StateDefinition$Builder", "add", "([Lnet/minecraft/world/level/block/state/properties/Property;)Lnet/minecraft/world/level/block/state/StateDefinition$Builder;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let properties = args.first().and_then(|v| v.as_ref()).map(|h| array_values(rt, h)).unwrap_or_default();
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        let existing = props.get("property_count").and_then(|v| v.as_i32()).unwrap_or(0);
+        props.insert("property_count".to_owned(), JValue::I32(existing + properties.len() as i32));
+        st.lists.entry(handle.0).or_default();
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/BlockAndTintGetter", "getBlockEntity", "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/entity/BlockEntity;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let pos = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "getBlockEntity pos missing".to_owned())?;
+        let coords = { let st = lock(state); pos_of(rt, &st, pos).unwrap_or((0, 0, 0)) };
+        let found = lock(state).levels.get(&handle.0).and_then(|l| l.block_entities.get(&coords)).copied();
+        Ok(Some(found.unwrap_or(JValue::Null)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/chunk/ChunkSource", "getChunkNow", "(II)Lnet/minecraft/world/level/chunk/LevelChunk;", |state, rt, _| {
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default();
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/chunk/LevelChunk", "getBlockEntity", "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/entity/BlockEntity;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let pos = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "getBlockEntity pos missing".to_owned())?;
+        let coords = { let st = lock(state); pos_of(rt, &st, pos).unwrap_or((0, 0, 0)) };
+        let level = object_prop_get(&lock(state), handle, "level");
+        let found = {
+            let st = lock(state);
+            level.as_ref().and_then(|h| st.levels.get(&h.0)).and_then(|l| l.block_entities.get(&coords)).copied()
+        };
+        let _ = rt;
+        Ok(Some(found.unwrap_or(JValue::Null)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/chunk/LevelChunk", "getPos", "()Lnet/minecraft/world/level/ChunkPos;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "pos");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default();
+        set_object_prop(&mut lock(state), handle, "pos", JValue::Ref(out));
+        Ok(Some(JValue::Ref(out)))
+    });
+    // Level / server / player residuals
+    reg(loader, state, count, "net/minecraft/world/level/Level", "getEntitiesOfClass", "(Ljava/lang/Class;Lnet/minecraft/world/phys/AABB;)Ljava/util/List;", |state, rt, _| {
+        let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        lock(state).lists.insert(list.0, Vec::new());
+        Ok(Some(JValue::Ref(list)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/Level", "getRecipeManager", "()Lnet/minecraft/world/item/crafting/RecipeManager;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "recipe_manager");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default();
+        set_object_prop(&mut lock(state), handle, "recipe_manager", JValue::Ref(out));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/Level", "isOutsideBuildHeight", "(Lnet/minecraft/core/BlockPos;)Z", |state, rt, args| {
+        let pos = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "isOutsideBuildHeight pos missing".to_owned())?;
+        let y = { let st = lock(state); pos_of(rt, &st, pos).map(|c| c.1).unwrap_or(0) };
+        Ok(Some(JValue::I32(i32::from(!(-64..320).contains(&y)))))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/Level", "updateNeighborsAt", "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let count = st.object_props.entry(handle.0).or_default().get("neighbor_updates").and_then(|v| v.as_i32()).unwrap_or(0) + 1;
+        st.object_props.entry(handle.0).or_default().insert("neighbor_updates".to_owned(), JValue::I32(count));
+        let _ = (rt, args);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/level/Level", "updateNeighbourForOutputSignal", "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/Block;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let count = st.object_props.entry(handle.0).or_default().get("output_signal_updates").and_then(|v| v.as_i32()).unwrap_or(0) + 1;
+        st.object_props.entry(handle.0).or_default().insert("output_signal_updates".to_owned(), JValue::I32(count));
+        let _ = (rt, args);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/level/LevelAccessor", "scheduleTick", "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/material/Fluid;I)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let _ = (rt, args);
+        let count = object_prop_int(&lock(state), handle, "scheduled_ticks", 0) + 1;
+        lock(state).object_props.entry(handle.0).or_default().insert("scheduled_ticks".to_owned(), JValue::I32(count));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/level/material/Fluid", "canConvertToSource", "(Lnet/minecraft/world/level/material/FluidState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;)Z", |_, _, _| Ok(Some(JValue::I32(0))));
+    reg(loader, state, count, "net/minecraft/world/level/saveddata/SavedData", "<init>", "()V", |_, _, _| Ok(None));
+    reg(loader, state, count, "net/minecraft/world/level/saveddata/SavedData$Factory", "<init>", "(Ljava/util/function/Supplier;Ljava/util/function/BiFunction;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("constructor".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+        props.insert("load".to_owned(), args.get(2).copied().unwrap_or(JValue::Null));
+        Ok(None)
+    });
+    reg_ctx(loader, state, count, "net/minecraft/world/level/storage/DimensionDataStorage", "computeIfAbsent", "(Lnet/minecraft/world/level/saveddata/SavedData$Factory;Ljava/lang/String;)Lnet/minecraft/world/level/saveddata/SavedData;", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let factory = args.get(1).copied().unwrap_or(JValue::Null);
+        let name = str_arg(rt, args, 2)?;
+        let store_key = format!("saved:{name}");
+        let existing = lock(state).object_props.get(&handle.0).and_then(|p| p.get(&store_key)).copied();
+        if let Some(existing) = existing {
+            return Ok(Some(existing));
+        }
+        let constructor = {
+            let st = lock(state);
+            factory.as_ref().and_then(|h| st.object_props.get(&h.0)).and_then(|p| p.get("constructor")).copied().unwrap_or(JValue::Null)
+        };
+        let mut created = JValue::Null;
+        if !is_null_value(constructor) {
+            created = invoke_supplier(loader, rt, constructor)?;
+        }
+        if is_null_value(created) {
+            let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            created = JValue::Ref(out);
+        }
+        lock(state).object_props.entry(handle.0).or_default().insert(store_key, created);
+        Ok(Some(created))
+    });
+    for (method, desc) in [
+        ("getOptionalParameter", "(Lnet/minecraft/world/level/storage/loot/parameters/LootContextParam;)Ljava/lang/Object;"),
+        ("withLuck", "(F)Lnet/minecraft/world/level/storage/loot/LootParams$Builder;"),
+        ("withParameter", "(Lnet/minecraft/world/level/storage/loot/parameters/LootContextParam;Ljava/lang/Object;)Lnet/minecraft/world/level/storage/loot/LootParams$Builder;"),
+        ("create", "(Lnet/minecraft/world/level/storage/loot/parameters/LootContextParamSet;)Lnet/minecraft/world/level/storage/loot/LootParams;"),
+    ] {
+        // LootParams$Builder implemented below with both constructors
+        let _ = (method, desc);
+    }
+    reg(loader, state, count, "net/minecraft/world/level/storage/loot/LootParams$Builder", "<init>", "(Lnet/minecraft/server/level/ServerLevel;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        st.object_props.entry(handle.0).or_default().insert("level".to_owned(), args.first().copied().unwrap_or(JValue::Null));
+        st.maps.entry(handle.0).or_default();
+        let _ = rt;
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/level/storage/loot/LootParams$Builder", "getOptionalParameter", "(Lnet/minecraft/world/level/storage/loot/parameters/LootContextParam;)Ljava/lang/Object;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = { let st = lock(state); key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null)) };
+        Ok(Some(lock(state).maps.get(&handle.0).and_then(|m| m.get(&key)).copied().unwrap_or(JValue::Null)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/storage/loot/LootParams$Builder", "withLuck", "(F)Lnet/minecraft/world/level/storage/loot/LootParams$Builder;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let luck = f32_arg(args, 1)?;
+        lock(state).object_props.entry(handle.0).or_default().insert("luck".to_owned(), JValue::F64(f64::from(luck)));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/storage/loot/LootParams$Builder", "withParameter", "(Lnet/minecraft/world/level/storage/loot/parameters/LootContextParam;Ljava/lang/Object;)Lnet/minecraft/world/level/storage/loot/LootParams$Builder;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = { let st = lock(state); key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null)) };
+        let value = args.get(2).copied().unwrap_or(JValue::Null);
+        lock(state).maps.entry(handle.0).or_default().insert(key, value);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/storage/loot/LootParams$Builder", "create", "(Lnet/minecraft/world/level/storage/loot/parameters/LootContextParamSet;)Lnet/minecraft/world/level/storage/loot/LootParams;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let map = lock(state).maps.get(&handle.0).cloned().unwrap_or_default();
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.maps.insert(out.0, map);
+        let props = st.object_props.get(&handle.0).cloned().unwrap_or_default();
+        st.object_props.insert(out.0, props);
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/level/storage/loot/LootTable", "fill", "(Lnet/minecraft/world/Container;Lnet/minecraft/world/level/storage/loot/LootParams;J)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let container = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("filled_container".to_owned(), container);
+        props.insert("filled_at".to_owned(), args.get(3).copied().unwrap_or(JValue::I64(0)));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/phys/shapes/EntityCollisionContext", "getEntity", "()Lnet/minecraft/world/entity/Entity;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(object_prop_get(&lock(state), handle, "entity")))
+    });
+    // Player / entities
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "distanceToSqr", "(DDD)D", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        let x = st.object_props.get(&handle.0).and_then(|p| p.get("getX")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let y = st.object_props.get(&handle.0).and_then(|p| p.get("getY")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let z = st.object_props.get(&handle.0).and_then(|p| p.get("getZ")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let (tx, ty, tz) = (f64_arg(args, 1)?, f64_arg(args, 2)?, f64_arg(args, 3)?);
+        Ok(Some(JValue::F64((x - tx).powi(2) + (y - ty).powi(2) + (z - tz).powi(2))))
+    });
+    reg(loader, state, count, "net/minecraft/server/level/ServerPlayer", "distanceToSqr", "(DDD)D", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let st = lock(state);
+        let x = st.object_props.get(&handle.0).and_then(|p| p.get("getX")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let y = st.object_props.get(&handle.0).and_then(|p| p.get("getY")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let z = st.object_props.get(&handle.0).and_then(|p| p.get("getZ")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let (tx, ty, tz) = (f64_arg(args, 1)?, f64_arg(args, 2)?, f64_arg(args, 3)?);
+        Ok(Some(JValue::F64((x - tx).powi(2) + (y - ty).powi(2) + (z - tz).powi(2))))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "drop", "(Lnet/minecraft/world/item/ItemStack;Z)Lnet/minecraft/world/entity/item/ItemEntity;", |state, rt, args| {
+        let stack = args.get(1).copied().unwrap_or(JValue::Null);
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default().insert("item".to_owned(), stack);
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "getCapability", "(Lnet/neoforged/neoforge/capabilities/EntityCapability;)Ljava/lang/Object;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let cap = args.get(1).copied().unwrap_or(JValue::Null);
+        let out = alloc_bare_object(rt, state, ClassId::OBJECT);
+        let mut st = lock(state);
+        let props = st.object_props.entry(out.0).or_default();
+        props.insert("capability".to_owned(), cap);
+        props.insert("player".to_owned(), JValue::Ref(handle));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "getHandSlots", "()Ljava/lang/Iterable;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let main = object_prop_get(&lock(state), handle, "hand:MAIN_HAND");
+        let off = object_prop_get(&lock(state), handle, "hand:OFF_HAND");
+        let mut st = lock(state);
+        let main = if is_null_value(main) { empty_item_stack(rt, &mut st) } else { main };
+        let off = if is_null_value(off) { empty_item_stack(rt, &mut st) } else { off };
+        Ok(Some(alloc_immutable_list(rt, &mut st, vec![main, off])))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "getItemBySlot", "(Lnet/minecraft/world/entity/EquipmentSlot;)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let slot = args.get(1).and_then(|v| v.as_ref()).map(|h| lock(state).enums.get(&h.0).map(|e| e.0.clone()).unwrap_or_default()).unwrap_or_default();
+        let key = format!("equip:{slot}");
+        let stack = object_prop_get(&lock(state), handle, &key);
+        if !is_null_value(stack) { return Ok(Some(stack)); }
+        let mut st = lock(state);
+        Ok(Some(empty_item_stack(rt, &mut st)))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "getServer", "()Lnet/minecraft/server/MinecraftServer;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "server");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default();
+        set_object_prop(&mut lock(state), handle, "server", JValue::Ref(out));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "isCrouching", "()Z", |_, _, _| Ok(Some(JValue::I32(0))));
+    reg(loader, state, count, "net/minecraft/world/entity/player/Player", "playSound", "(Lnet/minecraft/sounds/SoundEvent;FF)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let sound = args.first().copied().unwrap_or(JValue::Null);
+        lock(state).object_props.entry(handle.0).or_default().insert("last_sound".to_owned(), sound);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/LivingEntity", "getOffhandItem", "()Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let stack = object_prop_get(&lock(state), handle, "hand:OFF_HAND");
+        if !is_null_value(stack) { return Ok(Some(stack)); }
+        let mut st = lock(state);
+        Ok(Some(empty_item_stack(rt, &mut st)))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/item/ItemEntity", "getItem", "()Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let stack = object_prop_get(&lock(state), handle, "item");
+        if !is_null_value(stack) { return Ok(Some(stack)); }
+        let mut st = lock(state);
+        Ok(Some(empty_item_stack(rt, &mut st)))
+    });
+    reg(loader, state, count, "net/minecraft/world/entity/player/Inventory", "add", "(Lnet/minecraft/world/item/ItemStack;)Z", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let stack = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let items = st.containers.entry(handle.0).or_default();
+        items.push(stack);
+        Ok(Some(JValue::I32(1)))
+    });
+    // Server infrastructure
+    reg(loader, state, count, "net/minecraft/server/level/ServerLevel", "getDataStorage", "()Lnet/minecraft/world/level/storage/DimensionDataStorage;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "data_storage");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default();
+        set_object_prop(&mut lock(state), handle, "data_storage", JValue::Ref(out));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/server/level/ServerLevel", "getPlayers", "(Ljava/util/function/Predicate;)Ljava/util/List;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let predicate = args.get(1).copied().unwrap_or(JValue::Null);
+        let existing = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        let mut st = lock(state);
+        let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        st.lists.insert(list.0, existing);
+        let _ = predicate;
+        Ok(Some(JValue::Ref(list)))
+    });
+    reg(loader, state, count, "net/minecraft/server/level/ServerLevel", "getServer", "()Lnet/minecraft/server/MinecraftServer;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "server");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default();
+        set_object_prop(&mut lock(state), handle, "server", JValue::Ref(out));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/server/level/ServerLevel", "registryAccess", "()Lnet/minecraft/core/RegistryAccess;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default().insert("level".to_owned(), JValue::Ref(handle));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/server/level/ServerPlayer", "getUUID", "()Ljava/util/UUID;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "uuid");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let mut st = lock(state);
+        let (msb, lsb) = next_uuid_bits(&mut st);
+        let uuid = alloc_uuid(rt, &mut st, msb, lsb);
+        st.object_props.entry(handle.0).or_default().insert("uuid".to_owned(), uuid);
+        Ok(Some(uuid))
+    });
+    reg(loader, state, count, "net/minecraft/server/level/ServerPlayer", "openMenu", "(Lnet/minecraft/world/MenuProvider;Ljava/util/function/Consumer;)Ljava/util/OptionalInt;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let provider = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        st.object_props.entry(handle.0).or_default().insert("open_menu".to_owned(), provider);
+        let id = st.object_props.get(&handle.0).and_then(|p| p.get("menu_id")).and_then(|v| v.as_i32()).unwrap_or(0) + 1;
+        st.object_props.entry(handle.0).or_default().insert("menu_id".to_owned(), JValue::I32(id));
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let props = st.object_props.entry(out.0).or_default();
+        props.insert("present".to_owned(), JValue::I32(1));
+        props.insert("value".to_owned(), JValue::I32(id));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/server/level/ServerPlayer", "registryAccess", "()Lnet/minecraft/core/RegistryAccess;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default().insert("player".to_owned(), JValue::Ref(handle));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/server/level/ServerPlayer", "serverLevel", "()Lnet/minecraft/server/level/ServerLevel;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "server_level");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let out = rt.heap.alloc_instance(crate::heap::CLASS_LEVEL, 0);
+        lock(state).object_props.entry(out.0).or_default();
+        set_object_prop(&mut lock(state), handle, "server_level", JValue::Ref(out));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/server/MinecraftServer", "getLevel", "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/server/level/ServerLevel;", |state, rt, args| {
+        let key = args.get(1).copied().unwrap_or(JValue::Null);
+        let out = rt.heap.alloc_instance(crate::heap::CLASS_LEVEL, 0);
+        lock(state).object_props.entry(out.0).or_default().insert("dimension".to_owned(), key);
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/server/MinecraftServer", "getWorldPath", "(Lnet/minecraft/world/level/storage/LevelResource;)Ljava/nio/file/Path;", |state, rt, args| {
+        let resource = args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).properties.get(&h.0).cloned()).unwrap_or_else(|| "world".to_owned());
+        let path = rt.heap.alloc_instance(SHIM_CLASS_PATH, 0);
+        lock(state).files.insert(path.0, format!("world:{resource}"));
+        Ok(Some(JValue::Ref(path)))
+    });
+    reg(loader, state, count, "net/minecraft/server/MinecraftServer", "registryAccess", "()Lnet/minecraft/core/RegistryAccess$Frozen;", |state, rt, _| {
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default();
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/server/MinecraftServer", "reloadableRegistries", "()Lnet/minecraft/server/ReloadableServerRegistries$Holder;", |state, rt, _| {
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default();
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/server/network/ServerGamePacketListenerImpl", "send", "(Lnet/minecraft/network/protocol/Packet;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let packet = args.get(1).copied().unwrap_or(JValue::Null);
+        lock(state).object_props.entry(handle.0).or_default().insert("last_packet".to_owned(), packet);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/server/packs/resources/Resource", "open", "()Ljava/io/InputStream;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let content = lock(state).object_props.get(&handle.0).and_then(|p| p.get("content")).and_then(|v| heap_string(rt, *v)).unwrap_or_default();
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default().insert("content".to_owned(), JValue::Ref(rt.heap.alloc_string(content)));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/server/packs/resources/ResourceManager", "getResource", "(Lnet/minecraft/resources/ResourceLocation;)Ljava/util/Optional;", |state, rt, args| {
+        let location = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let resource = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        st.object_props.entry(resource.0).or_default().insert("location".to_owned(), location);
+        let value = Some(JValue::Ref(resource));
+        Ok(Some(alloc_optional(rt, &mut st, value)))
+    });
+    reg(loader, state, count, "net/minecraft/server/players/GameProfileCache", "getAsync", "(Ljava/lang/String;)Ljava/util/concurrent/CompletableFuture;", |state, rt, args| {
+        let name = str_arg(rt, args, 1)?;
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default().insert("profile_name".to_owned(), JValue::Ref(rt.heap.alloc_string(name)));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/server/ReloadableServerRegistries$Holder", "getLootTable", "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/level/storage/loot/LootTable;", |state, rt, _| {
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default();
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/server/level/ChunkMap", "getPlayers", "(Lnet/minecraft/world/level/ChunkPos;Z)Ljava/util/List;", |state, rt, _| {
+        let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        lock(state).lists.insert(list.0, Vec::new());
+        Ok(Some(JValue::Ref(list)))
+    });
+    reg(loader, state, count, "net/minecraft/tags/TagKey", "codec", "(Lnet/minecraft/resources/ResourceKey;)Lcom/mojang/serialization/Codec;", |state, rt, _| {
+        Ok(Some(alloc_codec(rt, &mut lock(state), CodecData::Primitive("STRING".to_owned()))))
+    });
+    // Recipes / data-gen residuals
+    reg(loader, state, count, "net/minecraft/world/item/crafting/CraftingInput", "of", "(IILjava/util/List;)Lnet/minecraft/world/item/crafting/CraftingInput;", |state, rt, args| {
+        let width = i32_arg(args, 0)?;
+        let height = i32_arg(args, 1)?;
+        let items = args.get(2).and_then(|v| v.as_ref()).map(|h| list_values(&lock(state), h)).unwrap_or_default();
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.lists.insert(out.0, items);
+        let props = st.object_props.entry(out.0).or_default();
+        props.insert("width".to_owned(), JValue::I32(width));
+        props.insert("height".to_owned(), JValue::I32(height));
+        Ok(Some(JValue::Ref(out)))
+    });
+    for owner in ["net/minecraft/world/item/crafting/CraftingRecipe", "net/minecraft/world/item/crafting/CustomRecipe", "net/minecraft/world/item/crafting/ShapedRecipe"] {
+        reg(loader, state, count, owner, "getResultItem", "(Lnet/minecraft/core/HolderLookup$Provider;)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let stack = object_prop_get(&lock(state), handle, "result");
+            if !is_null_value(stack) { return Ok(Some(stack)); }
+            let mut st = lock(state);
+            Ok(Some(empty_item_stack(rt, &mut st)))
+        });
+        reg(loader, state, count, owner, "assemble", "(Lnet/minecraft/world/item/crafting/RecipeInput;Lnet/minecraft/core/HolderLookup$Provider;)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let stack = object_prop_get(&lock(state), handle, "result");
+            if !is_null_value(stack) { return Ok(Some(stack)); }
+            let mut st = lock(state);
+            Ok(Some(empty_item_stack(rt, &mut st)))
+        });
+        reg(loader, state, count, owner, "getIngredients", "()Lnet/minecraft/core/NonNullList;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let items = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+            let mut st = lock(state);
+            Ok(Some(alloc_nonnull_list(rt, &mut st, items)))
+        });
+        reg(loader, state, count, owner, "matches", "(Lnet/minecraft/world/item/crafting/RecipeInput;Lnet/minecraft/world/level/Level;)Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let input = args.get(1).and_then(|v| v.as_ref());
+            let has_input = input.is_some_and(|h| lock(state).lists.get(&h.0).is_some_and(|l| !l.is_empty()));
+            let _ = handle;
+            Ok(Some(JValue::I32(i32::from(has_input))))
+        });
+    }
+    reg(loader, state, count, "net/minecraft/world/item/crafting/CustomRecipe", "<init>", "(Lnet/minecraft/world/item/crafting/CraftingBookCategory;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let category = args.get(1).copied().unwrap_or(JValue::Null);
+        lock(state).object_props.entry(handle.0).or_default().insert("category".to_owned(), category);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/item/crafting/CustomRecipe", "getRemainingItems", "(Lnet/minecraft/world/item/crafting/RecipeInput;)Lnet/minecraft/core/NonNullList;", |state, rt, args| {
+        let input = args.get(1).and_then(|v| v.as_ref());
+        let items = input.and_then(|h| lock(state).lists.get(&h.0).cloned()).unwrap_or_default();
+        let mut st = lock(state);
+        Ok(Some(alloc_nonnull_list(rt, &mut st, items)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/crafting/Ingredient", "getItems", "()[Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let items = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        let mut stacks = Vec::with_capacity(items.len());
+        for item in items {
+            let stack = { let mut st = lock(state); alloc_item_stack_with(rt, &mut st, item, 1) };
+            stacks.push(stack);
+        }
+        Ok(Some(alloc_object_array(rt, &stacks)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/crafting/RecipeHolder", "value", "()Lnet/minecraft/world/item/crafting/Recipe;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "value");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        Ok(Some(JValue::Ref(handle)))
+    });
+    for owner in ["net/minecraft/world/item/crafting/RecipeManager"] {
+        for method in ["getAllRecipesFor", "getRecipesFor"] {
+            let desc = if method == "getAllRecipesFor" {
+                "(Lnet/minecraft/world/item/crafting/RecipeType;)Ljava/util/List;"
+            } else {
+                "(Lnet/minecraft/world/item/crafting/RecipeType;Lnet/minecraft/world/item/crafting/RecipeInput;Lnet/minecraft/world/level/Level;)Ljava/util/List;"
+            };
+            reg(loader, state, count, owner, method, desc, |state, rt, args| {
+                let handle = recv_handle(args)?;
+                let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+                let recipes = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+                let mut st = lock(state);
+                st.lists.insert(list.0, recipes);
+                Ok(Some(JValue::Ref(list)))
+            });
+        }
+    }
+    reg(loader, state, count, "net/minecraft/world/item/crafting/RecipeType", "simple", "(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/world/item/crafting/RecipeType;", |state, rt, args| {
+        let id = args.first().copied().unwrap_or(JValue::Null);
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.object_props.entry(out.0).or_default().insert("id".to_owned(), id);
+        st.lists.entry(out.0).or_default();
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/crafting/ShapedRecipe", "<init>", "(Ljava/lang/String;Lnet/minecraft/world/item/crafting/CraftingBookCategory;Lnet/minecraft/world/item/crafting/ShapedRecipePattern;Lnet/minecraft/world/item/ItemStack;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let group = str_arg(rt, args, 1)?;
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("group".to_owned(), JValue::Ref(rt.heap.alloc_string(group)));
+        props.insert("category".to_owned(), args.get(2).copied().unwrap_or(JValue::Null));
+        props.insert("pattern".to_owned(), args.get(3).copied().unwrap_or(JValue::Null));
+        props.insert("result".to_owned(), args.get(4).copied().unwrap_or(JValue::Null));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/world/item/crafting/ShapedRecipe", "category", "()Lnet/minecraft/world/item/crafting/CraftingBookCategory;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        Ok(Some(object_prop_get(&lock(state), handle, "category")))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/crafting/ShapedRecipe", "getGroup", "()Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let group = object_prop_get(&lock(state), handle, "group");
+        let text = heap_string(rt, group).unwrap_or_default();
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(text))))
+    });
+    reg(loader, state, count, "net/minecraft/world/item/crafting/SimpleCraftingRecipeSerializer", "<init>", "(Lnet/minecraft/world/item/crafting/SimpleCraftingRecipeSerializer$Factory;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let factory = args.get(1).copied().unwrap_or(JValue::Null);
+        lock(state).object_props.entry(handle.0).or_default().insert("factory".to_owned(), factory);
+        Ok(None)
+    });
+    // Data gen residual constructors / providers
+    for (owner, desc) in [
+        ("net/minecraft/data/DataGenerator", "addProvider"),
+        ("net/minecraft/data/recipes/RecipeProvider", "<init>"),
+        ("net/minecraft/data/tags/FluidTagsProvider", "<init>"),
+        ("net/minecraft/data/tags/ItemTagsProvider", "<init>"),
+        ("net/neoforged/neoforge/common/data/BlockTagsProvider", "<init>"),
+        ("net/neoforged/neoforge/common/data/LanguageProvider", "<init>"),
+        ("net/neoforged/neoforge/client/model/generators/BlockStateProvider", "<init>"),
+        ("net/neoforged/neoforge/client/model/generators/ItemModelProvider", "<init>"),
+        ("net/neoforged/neoforge/client/model/generators/ModelFile$UncheckedModelFile", "<init>"),
+        ("net/neoforged/neoforge/client/model/data/ModelProperty", "<init>"),
+        ("net/neoforged/neoforge/client/model/SimpleModelState", "<init>"),
+        ("net/neoforged/neoforge/common/crafting/IngredientType", "<init>"),
+        ("net/neoforged/neoforge/fluids/capability/wrappers/BucketPickupHandlerWrapper", "<init>"),
+        ("net/neoforged/neoforge/network/event/RegisterPayloadHandlersEvent", "registrar"),
+    ] {
+        let _ = (owner, desc);
+    }
+    reg(loader, state, count, "net/minecraft/data/DataGenerator", "addProvider", "(ZLnet/minecraft/data/DataProvider;)Lnet/minecraft/data/DataProvider;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let provider = args.get(2).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        st.lists.entry(handle.0).or_default().push(provider);
+        st.object_props.entry(handle.0).or_default().insert("add_provider_enabled".to_owned(), JValue::I32(i32::from(bool_arg(args, 1))));
+        Ok(Some(provider))
+    });
+    reg(loader, state, count, "net/minecraft/data/recipes/RecipeOutput", "advancement", "()Lnet/minecraft/advancements/Advancement$Builder;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "advancement");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default();
+        set_object_prop(&mut lock(state), handle, "advancement", JValue::Ref(out));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/minecraft/data/recipes/RecipeProvider", "<init>", "(Lnet/minecraft/data/PackOutput;Ljava/util/concurrent/CompletableFuture;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("output".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+        props.insert("registries".to_owned(), args.get(2).copied().unwrap_or(JValue::Null));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/minecraft/data/recipes/SmithingTransformRecipeBuilder", "smithing", "(Lnet/minecraft/world/item/crafting/Ingredient;Lnet/minecraft/world/item/crafting/Ingredient;Lnet/minecraft/world/item/crafting/Ingredient;Lnet/minecraft/data/recipes/RecipeCategory;Lnet/minecraft/world/item/Item;)Lnet/minecraft/data/recipes/SmithingTransformRecipeBuilder;", |state, rt, args| {
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_RECIPE_BUILDER, 0);
+        let mut st = lock(state);
+        let data = RecipeBuilderData {
+            kind: "smithing".to_owned(),
+            ingredients: vec![args.first().copied().unwrap_or(JValue::Null), args.get(1).copied().unwrap_or(JValue::Null), args.get(2).copied().unwrap_or(JValue::Null)],
+            result: args.get(4).copied().unwrap_or(JValue::Null),
+            count: 1,
+            ..Default::default()
+        };
+        let _ = (st.object_props.entry(handle.0).or_default(), data);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/minecraft/data/recipes/SmithingTransformRecipeBuilder", "unlocks", "(Ljava/lang/String;Lnet/minecraft/advancements/Criterion;)Lnet/minecraft/data/recipes/SmithingTransformRecipeBuilder;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = str_arg(rt, args, 1)?;
+        let criterion = args.get(2).copied().unwrap_or(JValue::Null);
+        lock(state).maps.entry(handle.0).or_default().insert(key, criterion);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg_ctx(loader, state, count, "net/minecraft/data/recipes/SmithingTransformRecipeBuilder", "save", "(Lnet/minecraft/data/recipes/RecipeOutput;Lnet/minecraft/resources/ResourceLocation;)V", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let output = args.get(1).copied().unwrap_or(JValue::Null);
+        let location = args.get(2).copied().unwrap_or(JValue::Null);
+        let _ = save_recipe_builder(loader, state, rt, handle, output, Some(location));
+        Ok(None)
+    });
+    for (owner, new_package) in [
+        ("net/minecraft/data/tags/FluidTagsProvider", false),
+        ("net/minecraft/data/tags/ItemTagsProvider", false),
+        ("net/neoforged/neoforge/common/data/BlockTagsProvider", false),
+        ("net/neoforged/neoforge/common/data/LanguageProvider", false),
+        ("net/neoforged/neoforge/client/model/generators/BlockStateProvider", false),
+        ("net/neoforged/neoforge/client/model/generators/ItemModelProvider", false),
+    ] {
+        let _ = new_package;
+        let descs: &[&str] = if owner.contains("ItemTagsProvider") {
+            &["(Lnet/minecraft/data/PackOutput;Ljava/util/concurrent/CompletableFuture;Ljava/util/concurrent/CompletableFuture;Ljava/lang/String;Lnet/neoforged/neoforge/common/data/ExistingFileHelper;)V"]
+        } else if owner.contains("LanguageProvider") {
+            &["(Lnet/minecraft/data/PackOutput;Ljava/lang/String;Ljava/lang/String;)V"]
+        } else {
+            &["(Lnet/minecraft/data/PackOutput;Ljava/util/concurrent/CompletableFuture;Ljava/lang/String;Lnet/neoforged/neoforge/common/data/ExistingFileHelper;)V",
+              "(Lnet/minecraft/data/PackOutput;Ljava/lang/String;Lnet/neoforged/neoforge/common/data/ExistingFileHelper;)V"]
+        };
+        for desc in descs {
+            reg(loader, state, count, owner, "<init>", desc, |state, _, args| {
+                let handle = recv_handle(args)?;
+                let output = args.get(1).copied().unwrap_or(JValue::Null);
+                let modid = args.get(2).copied().unwrap_or(JValue::Null);
+                let mut st = lock(state);
+                let props = st.object_props.entry(handle.0).or_default();
+                props.insert("output".to_owned(), output);
+                props.insert("modid".to_owned(), modid);
+                Ok(None)
+            });
+        }
+    }
+    reg(loader, state, count, "net/minecraft/data/tags/IntrinsicHolderTagsProvider$IntrinsicTagAppender", "addTag", "(Lnet/minecraft/tags/TagKey;)Lnet/minecraft/data/tags/IntrinsicHolderTagsProvider$IntrinsicTagAppender;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let tag = args.get(1).copied().unwrap_or(JValue::Null);
+        lock(state).lists.entry(handle.0).or_default().push(tag);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    // NeoForge residuals: events, network, registries, config/tanks
+    reg(loader, state, count, "net/neoforged/api/distmarker/Dist", "isClient", "()Z", |_, _, _| Ok(Some(JValue::I32(1))));
+    reg(loader, state, count, "net/neoforged/bus/api/Event", "<init>", "()V", |_, _, _| Ok(None));
+    reg(loader, state, count, "net/neoforged/neoforge/capabilities/RegisterCapabilitiesEvent", "registerItem", "(Lnet/neoforged/neoforge/capabilities/ItemCapability;Lnet/neoforged/neoforge/capabilities/ICapabilityProvider;[Lnet/minecraft/world/level/ItemLike;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let cap = args.get(1).copied().unwrap_or(JValue::Null);
+        let provider = args.get(2).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        let count = props.get("registered_items").and_then(|v| v.as_i32()).unwrap_or(0) + 1;
+        props.insert("registered_items".to_owned(), JValue::I32(count));
+        props.insert("item_capability".to_owned(), cap);
+        props.insert("item_provider".to_owned(), provider);
+        Ok(None)
+    });
+    {
+        let owner = "net/neoforged/neoforge/client/ChunkRenderTypeSet";
+        reg(loader, state, count, owner, "contains", "(Lnet/minecraft/client/renderer/RenderType;)Z", |state, _, args| {
+            let handle = recv_handle(args)?;
+            let render_type = args.get(1).and_then(|v| v.as_ref());
+            let found = render_type.is_some_and(|rt| lock(state).sets.get(&handle.0).is_some_and(|s| s.iter().any(|v| v.as_ref() == Some(rt))));
+            Ok(Some(JValue::I32(i32::from(found))))
+        });
+        reg(loader, state, count, owner, "union", "(Ljava/util/Collection;)Lnet/neoforged/neoforge/client/ChunkRenderTypeSet;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let mut items = lock(state).sets.get(&handle.0).cloned().unwrap_or_default();
+            if let Some(collection) = args.get(1).and_then(|v| v.as_ref()) {
+                items.extend(list_values(&lock(state), collection));
+            }
+            let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            lock(state).sets.insert(out.0, items);
+            Ok(Some(JValue::Ref(out)))
+        });
+    }
+    reg(loader, state, count, "net/neoforged/neoforge/client/event/EntityRenderersEvent$RegisterRenderers", "registerBlockEntityRenderer", "(Lnet/minecraft/world/level/block/entity/BlockEntityType;Lnet/minecraft/client/renderer/blockentity/BlockEntityRendererProvider;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        let count = props.get("renderers").and_then(|v| v.as_i32()).unwrap_or(0) + 1;
+        props.insert("renderers".to_owned(), JValue::I32(count));
+        props.insert("entity_type".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+        props.insert("provider".to_owned(), args.get(2).copied().unwrap_or(JValue::Null));
+        Ok(None)
+    });
+    for owner in [
+        "net/neoforged/neoforge/client/event/ModelEvent$RegisterAdditional",
+        "net/neoforged/neoforge/client/event/ModelEvent$RegisterGeometryLoaders",
+        "net/neoforged/neoforge/client/event/RegisterMenuScreensEvent",
+        "net/neoforged/neoforge/client/event/RegisterColorHandlersEvent$Block",
+        "net/neoforged/neoforge/client/event/RegisterColorHandlersEvent$Item",
+    ] {
+        let desc = match owner {
+            "net/neoforged/neoforge/client/event/RegisterMenuScreensEvent" => "register",
+            _ => "register",
+        };
+        let _ = desc;
+        reg_ctx(loader, state, count, owner, "register", "(Ljava/lang/Object;Ljava/lang/Object;)V", |_, state, _, args| {
+            let handle = recv_handle(args)?;
+            let key = args.get(1).copied().unwrap_or(JValue::Null);
+            let value = args.get(2).copied().unwrap_or(JValue::Null);
+            let mut st = lock(state);
+            let props = st.object_props.entry(handle.0).or_default();
+            let count = props.get("registrations").and_then(|v| v.as_i32()).unwrap_or(0) + 1;
+            props.insert("registrations".to_owned(), JValue::I32(count));
+            props.insert(format!("registration_{count}_key"), key);
+            props.insert(format!("registration_{count}_value"), value);
+            Ok(None)
+        });
+    }
+    reg(loader, state, count, "net/neoforged/neoforge/client/event/RegisterColorHandlersEvent$Item", "getItemColors", "()Lnet/minecraft/client/color/item/ItemColors;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "item_colors");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default();
+        set_object_prop(&mut lock(state), handle, "item_colors", JValue::Ref(out));
+        Ok(Some(JValue::Ref(out)))
+    });
+    for (owner, method, desc) in [
+        ("net/neoforged/neoforge/client/event/RegisterColorHandlersEvent$Block", "register", "(Lnet/minecraft/client/color/block/BlockColor;[Lnet/minecraft/world/level/block/Block;)V"),
+        ("net/neoforged/neoforge/client/event/RegisterColorHandlersEvent$Item", "register", "(Lnet/minecraft/client/color/item/ItemColor;[Lnet/minecraft/world/level/ItemLike;)V"),
+        ("net/neoforged/neoforge/client/event/RegisterMenuScreensEvent", "register", "(Lnet/minecraft/world/inventory/MenuType;Lnet/minecraft/client/gui/screens/MenuScreens$ScreenConstructor;)V"),
+    ] {
+        reg(loader, state, count, owner, method, desc, |state, _, args| {
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            let props = st.object_props.entry(handle.0).or_default();
+            let count = props.get("registrations").and_then(|v| v.as_i32()).unwrap_or(0) + 1;
+            props.insert("registrations".to_owned(), JValue::I32(count));
+            props.insert("last_color".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+            Ok(None)
+        });
+    }
+    for (owner, method, desc) in [
+        ("net/neoforged/neoforge/client/event/RenderGuiEvent$Post", "getGuiGraphics", "()Lnet/minecraft/client/gui/GuiGraphics;"),
+        ("net/neoforged/neoforge/client/event/RenderTooltipEvent$Pre", "getGraphics", "()Lnet/minecraft/client/gui/GuiGraphics;"),
+        ("net/neoforged/neoforge/client/event/RenderTooltipEvent$Pre", "getItemStack", "()Lnet/minecraft/world/item/ItemStack;"),
+    ] {
+        reg(loader, state, count, owner, method, desc, move |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let existing = object_prop_get(&lock(state), handle, "event_data");
+            let map = existing.as_ref().and_then(|h| lock(state).maps.get(&h.0).cloned()).unwrap_or_default();
+            if let Some(value) = map.get(method).copied() { return Ok(Some(value)); }
+            let value = match method {
+                "getGraphics" | "getGuiGraphics" => {
+                    let gg = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+                    let mut st = lock(state);
+                    st.gui_draws.entry(gg.0).or_default();
+                    JValue::Ref(gg)
+                }
+                "getItemStack" => { let mut st = lock(state); empty_item_stack(rt, &mut st) }
+                _ => JValue::Null,
+            };
+            Ok(Some(value))
+        });
+    }
+    for (owner, method, desc) in [
+        ("net/neoforged/neoforge/client/event/RenderTooltipEvent$Pre", "getX", "()I"),
+        ("net/neoforged/neoforge/client/event/RenderTooltipEvent$Pre", "getY", "()I"),
+    ] {
+        reg(loader, state, count, owner, method, desc, move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let key = if method == "getX" { "x" } else { "y" };
+            Ok(Some(JValue::I32(object_prop_int(&lock(state), handle, key, 0))))
+        });
+    }
+    reg(loader, state, count, "net/neoforged/neoforge/client/model/data/ModelProperty", "<init>", "()V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        lock(state).object_props.entry(handle.0).or_default();
+        let _ = rt;
+        Ok(None)
+    });
+    for method in ["modelFile", "rotationX", "rotationY", "uvLock"] {
+        let desc = if method == "modelFile" {
+            "(Lnet/neoforged/neoforge/client/model/generators/ModelFile;)Lnet/neoforged/neoforge/client/model/generators/ConfiguredModel$Builder;"
+        } else if method == "uvLock" {
+            "(Z)Lnet/neoforged/neoforge/client/model/generators/ConfiguredModel$Builder;"
+        } else {
+            "(I)Lnet/neoforged/neoforge/client/model/generators/ConfiguredModel$Builder;"
+        };
+        reg(loader, state, count, "net/neoforged/neoforge/client/model/generators/ConfiguredModel$Builder", method, desc, move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let value = args.get(1).copied().unwrap_or(JValue::Null);
+            lock(state).object_props.entry(handle.0).or_default().insert(method.to_owned(), value);
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    reg(loader, state, count, "net/neoforged/neoforge/client/model/generators/ConfiguredModel$Builder", "addModel", "()Ljava/lang/Object;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let props = lock(state).object_props.get(&handle.0).cloned().unwrap_or_default();
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.object_props.entry(out.0).or_default().extend(props);
+        Ok(Some(JValue::Ref(out)))
+    });
+    for method in ["parent", "texture"] {
+        let desc = if method == "parent" {
+            "(Lnet/neoforged/neoforge/client/model/generators/ModelFile;)Lnet/neoforged/neoforge/client/model/generators/ModelBuilder;"
+        } else {
+            "(Ljava/lang/String;Lnet/minecraft/resources/ResourceLocation;)Lnet/neoforged/neoforge/client/model/generators/ModelBuilder;"
+        };
+        reg(loader, state, count, "net/neoforged/neoforge/client/model/generators/ItemModelBuilder", method, desc, move |state, _, args| {
+            let handle = recv_handle(args)?;
+            lock(state).object_props.entry(handle.0).or_default().insert(method.to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    reg(loader, state, count, "net/neoforged/neoforge/client/model/generators/MultiPartBlockStateBuilder", "part", "()Lnet/neoforged/neoforge/client/model/generators/ConfiguredModel$Builder;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default().insert("owner".to_owned(), JValue::Ref(handle));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/client/model/generators/MultiPartBlockStateBuilder$PartBuilder", "condition", "(Lnet/minecraft/world/level/block/state/properties/Property;[Ljava/lang/Comparable;)Lnet/neoforged/neoforge/client/model/generators/MultiPartBlockStateBuilder$PartBuilder;", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let property = args.get(1).copied().unwrap_or(JValue::Null);
+        lock(state).object_props.entry(handle.0).or_default().insert("condition".to_owned(), property);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/client/model/generators/MultiPartBlockStateBuilder$PartBuilder", "end", "()Lnet/neoforged/neoforge/client/model/generators/MultiPartBlockStateBuilder;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let owner = object_prop_get(&lock(state), handle, "owner");
+        if !is_null_value(owner) { return Ok(Some(owner)); }
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default();
+        Ok(Some(JValue::Ref(out)))
+    });
+    for (owner, methods) in [
+        ("net/neoforged/neoforge/client/model/geometry/IGeometryBakingContext", &[
+            ("getMaterial", "(Ljava/lang/String;)Lnet/minecraft/client/resources/model/Material;"),
+            ("getRootTransform", "()Lcom/mojang/math/Transformation;"),
+            ("getTransforms", "()Lnet/minecraft/client/renderer/block/model/ItemTransforms;"),
+            ("isComponentVisible", "(Ljava/lang/String;Z)Z"),
+            ("isGui3d", "()Z"),
+            ("useAmbientOcclusion", "()Z"),
+            ("useBlockLight", "()Z"),
+        ][..]),
+    ] {
+        for (method, desc) in methods {
+            let method_owned = (*method).to_owned();
+            reg(loader, state, count, owner, method, desc, move |state, rt, _args| {
+                let bool_result = matches!(method_owned.as_str(), "isComponentVisible" | "isGui3d" | "useAmbientOcclusion" | "useBlockLight");
+                if bool_result {
+                    return Ok(Some(JValue::I32(1)));
+                }
+                if method_owned == "getRootTransform" {
+                    let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+                    lock(state).matrices.insert(out.0, identity_matrix4());
+                    return Ok(Some(JValue::Ref(out)));
+                }
+                let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+                lock(state).object_props.entry(out.0).or_default();
+                Ok(Some(JValue::Ref(out)))
+            });
+        }
+    }
+    // Fluid tank templates + fluid stack residuals
+    for owner in [
+        "net/neoforged/neoforge/fluids/capability/templates/FluidTank",
+        "net/neoforged/neoforge/fluids/FluidTank",
+    ] {
+        reg(loader, state, count, owner, "<init>", "(I)V", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let capacity = i32_arg(args, 1)?.max(0);
+            let fluid_handle = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
+            let mut st = lock(state);
+            st.fluid_stacks.insert(fluid_handle.0, (JValue::Null, 0));
+            st.fluid_handlers.insert(handle.0, vec![(JValue::Ref(fluid_handle), 0, capacity)]);
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "<init>", "(ILjava/util/function/Predicate;)V", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let capacity = i32_arg(args, 1)?.max(0);
+            let predicate = args.get(2).copied().unwrap_or(JValue::Null);
+            let fluid_handle = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
+            let mut st = lock(state);
+            st.fluid_stacks.insert(fluid_handle.0, (JValue::Null, 0));
+            st.fluid_handlers.insert(handle.0, vec![(JValue::Ref(fluid_handle), 0, capacity)]);
+            st.object_props.entry(handle.0).or_default().insert("validator".to_owned(), predicate);
+            Ok(None)
+        });
+        reg(loader, state, count, owner, "getCapacity", "()I", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(JValue::I32(lock(state).fluid_handlers.get(&handle.0).and_then(|t| t.first()).map_or(0, |t| t.2))))
+        });
+        reg(loader, state, count, owner, "getFluid", "()Lnet/neoforged/neoforge/fluids/FluidStack;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let tank = lock(state).fluid_handlers.get(&handle.0).and_then(|t| t.first()).cloned();
+            let (fluid_handle, amount) = tank.map_or((None, 0), |(fh, amount, _)| (fh.as_ref(), amount));
+            let fluid = fluid_handle.and_then(|h| lock(state).fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
+            let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
+            lock(state).fluid_stacks.insert(out.0, (fluid, amount));
+            Ok(Some(JValue::Ref(out)))
+        });
+        reg(loader, state, count, owner, "getFluidAmount", "()I", |state, _, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(JValue::I32(lock(state).fluid_handlers.get(&handle.0).and_then(|t| t.first()).map_or(0, |t| t.1))))
+        });
+        reg_ctx(loader, state, count, owner, "fill", "(Lnet/neoforged/neoforge/fluids/FluidStack;Lnet/neoforged/neoforge/fluids/capability/IFluidHandler$FluidAction;)I", |_, state, _rt, args| {
+            let handle = recv_handle(args)?;
+            let incoming_fluid = args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
+            let incoming_amount = args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).fluid_stacks.get(&h.0).map(|fs| fs.1)).unwrap_or(0);
+            let simulate = action_name(state, args.get(2).and_then(|v| v.as_ref())).contains("SIMULATE");
+            let mut st = lock(state);
+            let (capacity, current, tank_fluid) = {
+                let tanks = st.fluid_handlers.entry(handle.0).or_default();
+                let first = tanks.first().cloned();
+                first.map_or((0, 0, None), |(fh, amount, cap)| (cap, amount, fh.as_ref()))
+            };
+            let accepted = incoming_amount.max(0).min((capacity - current).max(0));
+            if !simulate && accepted > 0 {
+                if let Some(tanks) = st.fluid_handlers.get_mut(&handle.0)
+                    && let Some(tank) = tanks.first_mut() {
+                        tank.1 += accepted;
+                    }
+                if let Some(h) = tank_fluid
+                    && let Some(fs) = st.fluid_stacks.get_mut(&h.0) { fs.0 = incoming_fluid; fs.1 = current + accepted; }
+            }
+            Ok(Some(JValue::I32(accepted)))
+        });
+        for drain_desc in [
+            "(ILnet/neoforged/neoforge/fluids/capability/IFluidHandler$FluidAction;)Lnet/neoforged/neoforge/fluids/FluidStack;",
+            "(Lnet/neoforged/neoforge/fluids/FluidStack;Lnet/neoforged/neoforge/fluids/capability/IFluidHandler$FluidAction;)Lnet/neoforged/neoforge/fluids/FluidStack;",
+        ] {
+            reg_ctx(loader, state, count, owner, "drain", drain_desc, |_, state, rt, args| {
+                let handle = recv_handle(args)?;
+                let requested = if drain_desc.starts_with("(I") {
+                    i32_arg(args, 1)?.max(0)
+                } else {
+                    args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).fluid_stacks.get(&h.0).map(|fs| fs.1)).unwrap_or(0)
+                };
+                let simulate = action_name(state, args.get(2).and_then(|v| v.as_ref())).contains("SIMULATE");
+                let mut st = lock(state);
+                let mut drained = (JValue::Null, 0);
+                let tank_info = {
+                    let tanks = st.fluid_handlers.entry(handle.0).or_default();
+                    tanks.first().cloned()
+                };
+                if let Some((fh, amount, _)) = tank_info {
+                    let take = requested.min(amount);
+                    let fluid = fh.as_ref().and_then(|h| st.fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
+                    if !simulate {
+                        if let Some(tanks) = st.fluid_handlers.get_mut(&handle.0)
+                            && let Some(tank) = tanks.first_mut() {
+                                tank.1 -= take;
+                            }
+                        if let Some(h) = fh.as_ref()
+                            && let Some(fs) = st.fluid_stacks.get_mut(&h.0) { fs.1 = amount - take; }
+                    }
+                    drained = (fluid, take);
+                }
+                let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
+                st.fluid_stacks.insert(out.0, drained);
+                Ok(Some(JValue::Ref(out)))
+            });
+        }
+        for (method, desc) in [
+            ("getFluidInTank", "(I)Lnet/neoforged/neoforge/fluids/FluidStack;"),
+            ("getTankCapacity", "(I)I"),
+        ] {
+            reg(loader, state, count, owner, method, desc, move |state, rt, args| {
+                let handle = recv_handle(args)?;
+                let index = i32_arg(args, 1)?.max(0) as usize;
+                let tank = lock(state).fluid_handlers.get(&handle.0).and_then(|t| t.get(index)).cloned();
+                if method == "getTankCapacity" {
+                    return Ok(Some(JValue::I32(tank.map_or(0, |t| t.2))));
+                }
+                let (fluid_handle, amount) = tank.map_or((None, 0), |(fh, amount, _)| (fh.as_ref(), amount));
+                let fluid = fluid_handle.and_then(|h| lock(state).fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
+                let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
+                lock(state).fluid_stacks.insert(out.0, (fluid, amount));
+                Ok(Some(JValue::Ref(out)))
+            });
+        }
+    }
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "applyComponents", "(Lnet/minecraft/core/component/DataComponentPatch;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let patch = args.get(1).copied().unwrap_or(JValue::Null);
+        lock(state).object_props.entry(handle.0).or_default().insert("components_patch".to_owned(), patch);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "copyWithAmount", "(I)Lnet/neoforged/neoforge/fluids/FluidStack;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let fluid = lock(state).fluid_stacks.get(&handle.0).map_or(JValue::Null, |fs| fs.0);
+        let amount = i32_arg(args, 1)?.max(0);
+        let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
+        lock(state).fluid_stacks.insert(out.0, (fluid, amount));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidType", "getRarity", "()Lnet/minecraft/world/item/Rarity;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "rarity");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).enums.insert(out.0, ("COMMON".to_owned(), 0));
+        set_object_prop(&mut lock(state), handle, "rarity", JValue::Ref(out));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidUtil", "getFluidHandler", "(Lnet/minecraft/world/item/ItemStack;)Ljava/util/Optional;", |state, rt, args| {
+        let stack = args.first().and_then(|v| v.as_ref());
+        let handler = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.object_props.entry(handler.0).or_default().insert("item_stack".to_owned(), stack.map_or(JValue::Null, JValue::Ref));
+        st.fluid_handlers.entry(handler.0).or_default();
+        Ok(Some(alloc_optional(rt, &mut st, Some(JValue::Ref(handler)))))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidUtil", "tryEmptyContainerAndStow", "(Lnet/minecraft/world/item/ItemStack;Lnet/neoforged/neoforge/fluids/capability/IFluidHandler;Lnet/neoforged/neoforge/items/IItemHandler;ILnet/minecraft/world/entity/player/Player;Z)Lnet/neoforged/neoforge/fluids/FluidActionResult;", |state, rt, args| {
+        let result = args.first().copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        Ok(Some(alloc_fluid_action_result(rt, &mut st, true, result)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidUtil", "tryFillContainerAndStow", "(Lnet/minecraft/world/item/ItemStack;Lnet/neoforged/neoforge/fluids/capability/IFluidHandler;Lnet/neoforged/neoforge/items/IItemHandler;ILnet/minecraft/world/entity/player/Player;Z)Lnet/neoforged/neoforge/fluids/FluidActionResult;", |state, rt, args| {
+        let result = args.first().copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        Ok(Some(alloc_fluid_action_result(rt, &mut st, true, result)))
+    });
+    for desc in [
+        "(Lnet/neoforged/neoforge/fluids/capability/IFluidHandler;Lnet/neoforged/neoforge/fluids/capability/IFluidHandler;IZ)Lnet/neoforged/neoforge/fluids/FluidStack;",
+        "(Lnet/neoforged/neoforge/fluids/capability/IFluidHandler;Lnet/neoforged/neoforge/fluids/capability/IFluidHandler;Lnet/neoforged/neoforge/fluids/FluidStack;Z)Lnet/neoforged/neoforge/fluids/FluidStack;",
+    ] {
+        reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidUtil", "tryFluidTransfer", desc, |state, rt, args| {
+            let from = args.first().and_then(|v| v.as_ref());
+            let to = args.get(1).and_then(|v| v.as_ref());
+            let amount = if desc.contains("IZ)") { i32_arg(args, 2)?.max(0) } else { args.get(2).and_then(|v| v.as_ref()).and_then(|h| lock(state).fluid_stacks.get(&h.0).map(|fs| fs.1)).unwrap_or(0) };
+            let (fluid, available, capacity, to_amount) = {
+                let st = lock(state);
+                let fluid = from.and_then(|h| st.fluid_handlers.get(&h.0)).and_then(|t| t.first()).and_then(|(fh, _, _)| fh.as_ref()).and_then(|h| st.fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
+                let available = from.and_then(|h| st.fluid_handlers.get(&h.0)).and_then(|t| t.first()).map_or(0, |t| t.1);
+                let capacity = to.and_then(|h| st.fluid_handlers.get(&h.0)).and_then(|t| t.first()).map_or(0, |t| t.2);
+                let to_amount = to.and_then(|h| st.fluid_handlers.get(&h.0)).and_then(|t| t.first()).map_or(0, |t| t.1);
+                (fluid, available, capacity, to_amount)
+            };
+            let moved = amount.min(available).min((capacity - to_amount).max(0));
+            if moved > 0 {
+                let mut st = lock(state);
+                if let Some(tanks) = from.and_then(|h| st.fluid_handlers.get_mut(&h.0))
+                    && let Some(tank) = tanks.first_mut() { tank.1 -= moved; }
+                let mut to_fluid = None;
+                if let Some(tanks) = to.and_then(|h| st.fluid_handlers.get_mut(&h.0))
+                    && let Some(tank) = tanks.first_mut() {
+                        tank.1 += moved;
+                        to_fluid = tank.0.as_ref();
+                    }
+                if let Some(fh) = to_fluid
+                    && let Some(fs) = st.fluid_stacks.get_mut(&fh.0) { fs.0 = fluid; fs.1 = to_amount + moved; }
+            }
+            let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
+            lock(state).fluid_stacks.insert(out.0, (fluid, moved));
+            Ok(Some(JValue::Ref(out)))
+        });
+    }
+    reg(loader, state, count, "net/neoforged/neoforge/items/ItemHandlerHelper", "giveItemToPlayer", "(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/item/ItemStack;)V", |state, _, args| {
+        let player = args.first().copied().unwrap_or(JValue::Null);
+        let stack = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        st.object_props.entry(0).or_default().insert("given_player".to_owned(), player);
+        st.object_props.entry(0).or_default().insert("given_stack".to_owned(), stack);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/items/ItemHandlerHelper", "insertItem", "(Lnet/neoforged/neoforge/items/IItemHandler;Lnet/minecraft/world/item/ItemStack;Z)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
+        let handler = args.first().and_then(|v| v.as_ref());
+        let stack = args.get(1).copied().unwrap_or(JValue::Null);
+        let simulate = bool_arg(args, 2);
+        if let Some(handler) = handler
+            && !simulate {
+                let mut st = lock(state);
+                st.containers.entry(handler.0).or_default().push(stack);
+            }
+        let mut st = lock(state);
+        Ok(Some(empty_item_stack(rt, &mut st)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/items/ItemStackHandler", "deserializeNBT", "(Lnet/minecraft/core/HolderLookup$Provider;Lnet/minecraft/nbt/CompoundTag;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let tag = args.get(2).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        let items = tag.as_ref().map(|h| match st.nbt_tags.get(&h.0) {
+            Some(NbtTag::List(items)) => items.clone(),
+            _ => Vec::new(),
+        }).unwrap_or_default();
+        st.lists.insert(handle.0, items);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/items/wrapper/InvWrapper", "<init>", "(Lnet/minecraft/world/Container;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let inv = args.get(1).copied().unwrap_or(JValue::Null);
+        lock(state).object_props.entry(handle.0).or_default().insert("inventory".to_owned(), inv);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/network/handling/IPayloadContext", "flow", "()Lnet/minecraft/network/protocol/PacketFlow;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "flow");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).enums.insert(out.0, ("CLIENTBOUND".to_owned(), 0));
+        set_object_prop(&mut lock(state), handle, "flow", JValue::Ref(out));
+        Ok(Some(JValue::Ref(out)))
+    });
+    for (owner, method, desc) in [
+        ("net/neoforged/neoforge/network/event/RegisterPayloadHandlersEvent", "registrar", "(Ljava/lang/String;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;"),
+        ("net/neoforged/neoforge/network/registration/PayloadRegistrar", "versioned", "(Ljava/lang/String;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;"),
+        ("net/neoforged/neoforge/network/registration/PayloadRegistrar", "playToClient", "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;Lnet/neoforged/neoforge/network/handling/IPayloadHandler;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;"),
+        ("net/neoforged/neoforge/network/registration/PayloadRegistrar", "playToServer", "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;Lnet/neoforged/neoforge/network/handling/IPayloadHandler;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;"),
+    ] {
+        let method_owned = method.to_owned();
+        reg(loader, state, count, owner, method, desc, move |state, rt, args| {
+            if method_owned == "registrar" {
+                let handle = recv_handle(args)?;
+                let version = str_arg(rt, args, 1)?;
+                let registrar = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+                let mut st = lock(state);
+                st.object_props.entry(registrar.0).or_default().insert("version".to_owned(), JValue::Ref(rt.heap.alloc_string(version)));
+                st.object_props.entry(handle.0).or_default().insert("registrar".to_owned(), JValue::Ref(registrar));
+                return Ok(Some(JValue::Ref(registrar)));
+            }
+            let handle = recv_handle(args)?;
+            let mut st = lock(state);
+            let props = st.object_props.entry(handle.0).or_default();
+            if method_owned == "versioned" {
+                props.insert("version".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+            } else {
+                props.insert("payload_type".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+                props.insert("codec".to_owned(), args.get(2).copied().unwrap_or(JValue::Null));
+                props.insert("handler".to_owned(), args.get(3).copied().unwrap_or(JValue::Null));
+            }
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    reg(loader, state, count, "net/neoforged/neoforge/registries/NewRegistryEvent", "register", "(Lnet/minecraft/core/Registry;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let registry = args.get(1).copied().unwrap_or(JValue::Null);
+        let mut st = lock(state);
+        st.lists.entry(handle.0).or_default().push(registry);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/registries/RegisterEvent", "getRegistryKey", "()Lnet/minecraft/resources/ResourceKey;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "registry_key");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let mut st = lock(state);
+        let key = alloc_resource_key(rt, &mut st, "minecraft:block".to_owned(), "minecraft".to_owned(), "block".to_owned());
+        st.object_props.entry(handle.0).or_default().insert("registry_key".to_owned(), key);
+        Ok(Some(key))
+    });
+    for (name, desc) in [
+        ("<init>", "(Lnet/minecraft/resources/ResourceKey;)V"),
+        ("sync", "(Z)Lnet/neoforged/neoforge/registries/RegistryBuilder;"),
+        ("create", "()Lnet/minecraft/core/Registry;"),
+    ] {
+        reg(loader, state, count, "net/neoforged/neoforge/registries/RegistryBuilder", name, desc, move |state, rt, args| {
+            let handle = recv_handle(args)?;
+            if name == "create" {
+                let registry = rt.heap.alloc_instance(SHIM_CLASS_REGISTRY, 0);
+                let key = object_prop_get(&lock(state), handle, "registry_key");
+                let name_str = key.as_ref().and_then(|h| lock(state).resource_keys.get(&h.0).map(|rk| format!("{}:{}", rk.namespace, rk.path))).unwrap_or_else(|| "minecraft:block".to_owned());
+                let mut st = lock(state);
+                st.registries.insert(registry.0, RegistryData { id: name_str, ..Default::default() });
+                return Ok(Some(JValue::Ref(registry)));
+            }
+            if name == "<init>" {
+                let mut st = lock(state);
+                st.object_props.entry(handle.0).or_default().insert("registry_key".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+            } else {
+                let sync = bool_arg(args, 1);
+                lock(state).object_props.entry(handle.0).or_default().insert("sync".to_owned(), JValue::I32(i32::from(sync)));
+            }
+            Ok(Some(JValue::Ref(handle)))
+        });
+    }
+    reg(loader, state, count, "net/neoforged/neoforge/server/ServerLifecycleHooks", "getCurrentServer", "()Lnet/minecraft/server/MinecraftServer;", |state, rt, _| {
+        let mut st = lock(state);
+        if let Some(existing) = st.object_props.get(&0).and_then(|p| p.get("current_server")).copied() {
+            return Ok(Some(existing));
+        }
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        st.object_props.entry(out.0).or_default();
+        st.object_props.entry(0).or_default().insert("current_server".to_owned(), JValue::Ref(out));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/common/NeoForgeMod", "enableMilkFluid", "()V", |state, _, _| {
+        lock(state).object_props.entry(0).or_default().insert("milk_enabled".to_owned(), JValue::I32(1));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/common/util/ConcatenatedListView", "of", "(Ljava/util/List;)Ljava/util/List;", |state, rt, args| {
+        let items = args.first().and_then(|v| v.as_ref()).map(|h| list_values(&lock(state), h)).unwrap_or_default();
+        let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+        lock(state).lists.insert(list.0, items);
+        Ok(Some(JValue::Ref(list)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/common/util/FakePlayerFactory", "get", "(Lnet/minecraft/server/level/ServerLevel;Lcom/mojang/authlib/GameProfile;)Lnet/neoforged/neoforge/common/util/FakePlayer;", |state, rt, args| {
+        let profile = args.get(1).copied().unwrap_or(JValue::Null);
+        let out = rt.heap.alloc_instance(SHIM_CLASS_PLAYER, 0);
+        lock(state).object_props.entry(out.0).or_default().insert("profile".to_owned(), profile);
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/common/util/Lazy", "of", "(Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/common/util/Lazy;", |state, rt, args| {
+        let supplier = args.first().copied().unwrap_or(JValue::Null);
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default().insert("supplier".to_owned(), supplier);
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg_ctx(loader, state, count, "net/neoforged/neoforge/common/util/Lazy", "get", "()Ljava/lang/Object;", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let props = lock(state).object_props.get(&handle.0).cloned().unwrap_or_default();
+        if let Some(value) = props.get("value").copied() {
+            return Ok(Some(value));
+        }
+        let supplier = props.get("supplier").copied().unwrap_or(JValue::Null);
+        let value = invoke_supplier(loader, rt, supplier)?;
+        lock(state).object_props.entry(handle.0).or_default().insert("value".to_owned(), value);
+        Ok(Some(value))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/common/util/LogicalSidedProvider", "get", "(Lnet/neoforged/fml/LogicalSide;)Ljava/lang/Object;", |state, rt, args| {
+        let side = args.first().and_then(|v| v.as_ref()).and_then(|h| lock(state).enums.get(&h.0).map(|e| e.0.clone())).unwrap_or_else(|| "CLIENT".to_owned());
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default().insert("side".to_owned(), JValue::Ref(rt.heap.alloc_string(side)));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/data/event/GatherDataEvent", "getExistingFileHelper", "()Lnet/neoforged/neoforge/common/data/ExistingFileHelper;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "existing_file_helper");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default();
+        set_object_prop(&mut lock(state), handle, "existing_file_helper", JValue::Ref(out));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/data/event/GatherDataEvent", "getGenerator", "()Lnet/minecraft/data/DataGenerator;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "generator");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default();
+        set_object_prop(&mut lock(state), handle, "generator", JValue::Ref(out));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/data/event/GatherDataEvent", "getLookupProvider", "()Ljava/util/concurrent/CompletableFuture;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let existing = object_prop_get(&lock(state), handle, "lookup_provider");
+        if !is_null_value(existing) { return Ok(Some(existing)); }
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default();
+        set_object_prop(&mut lock(state), handle, "lookup_provider", JValue::Ref(out));
+        Ok(Some(JValue::Ref(out)))
+    });
+    for (owner, method, desc) in [
+        ("net/neoforged/neoforge/event/entity/living/LivingDeathEvent", "getEntity", "()Lnet/minecraft/world/entity/LivingEntity;"),
+        ("net/neoforged/neoforge/event/entity/living/LivingDropsEvent", "getEntity", "()Lnet/minecraft/world/entity/LivingEntity;"),
+        ("net/neoforged/neoforge/event/entity/living/LivingDropsEvent", "getDrops", "()Ljava/util/Collection;"),
+        ("net/neoforged/neoforge/event/entity/living/LivingDropsEvent", "getSource", "()Lnet/minecraft/world/damagesource/DamageSource;"),
+        ("net/neoforged/neoforge/event/entity/player/ItemTooltipEvent", "getItemStack", "()Lnet/minecraft/world/item/ItemStack;"),
+        ("net/neoforged/neoforge/event/entity/player/ItemTooltipEvent", "getToolTip", "()Ljava/util/List;"),
+        ("net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$LeftClickBlock", "getSide", "()Lnet/neoforged/fml/LogicalSide;"),
+        ("net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock", "getHitVec", "()Lnet/minecraft/world/phys/BlockHitResult;"),
+        ("net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock", "setCancellationResult", "(Lnet/minecraft/world/InteractionResult;)V"),
+        ("net/neoforged/neoforge/event/entity/player/PlayerInteractEvent$RightClickBlock", "setUseItem", "(Lnet/neoforged/neoforge/common/util/TriState;)V"),
+        ("net/neoforged/neoforge/event/server/ServerAboutToStartEvent", "getServer", "()Lnet/minecraft/server/MinecraftServer;"),
+    ] {
+        let method_owned = method.to_owned();
+        reg(loader, state, count, owner, method, desc, move |state, rt, args| {
+            let handle = recv_handle(args)?;
+            if method_owned.starts_with("set") {
+                let value = args.get(1).copied().unwrap_or(JValue::Null);
+                lock(state).object_props.entry(handle.0).or_default().insert(method_owned.clone(), value);
+                return Ok(None);
+            }
+            let existing = object_prop_get(&lock(state), handle, "event_data");
+            let map = existing.as_ref().and_then(|h| lock(state).maps.get(&h.0).cloned()).unwrap_or_default();
+            if let Some(value) = map.get(&method_owned).copied() { return Ok(Some(value)); }
+            let value = match method_owned.as_str() {
+                "getDrops" | "getToolTip" => {
+                    let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+                    lock(state).lists.insert(list.0, Vec::new());
+                    JValue::Ref(list)
+                }
+                "getItemStack" => { let mut st = lock(state); empty_item_stack(rt, &mut st) }
+                _ => {
+                    let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+                    lock(state).object_props.entry(out.0).or_default();
+                    JValue::Ref(out)
+                }
+            };
+            Ok(Some(value))
+        });
+    }
+    reg_ctx(loader, state, count, "net/neoforged/neoforge/event/ModifyDefaultComponentsEvent", "modify", "(Lnet/minecraft/world/level/ItemLike;Ljava/util/function/Consumer;)V", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let item = args.get(1).copied().unwrap_or(JValue::Null);
+        let consumer = args.get(2).copied().unwrap_or(JValue::Null);
+        let patch = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let mut st = lock(state);
+        st.maps.entry(patch.0).or_default();
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("modified_item".to_owned(), item);
+        props.insert("modifier_patch".to_owned(), JValue::Ref(patch));
+        drop(st);
+        if !is_null_value(consumer) {
+            let patch_value = JValue::Ref(patch);
+            invoke_consumer(loader, rt, consumer, patch_value)?;
+        }
+        Ok(None)
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidTank", "<init>", "(ILjava/util/function/Predicate;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let capacity = i32_arg(args, 1)?.max(0);
+        let fluid_handle = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
+        let mut st = lock(state);
+        st.fluid_stacks.insert(fluid_handle.0, (JValue::Null, 0));
+        st.fluid_handlers.insert(handle.0, vec![(JValue::Ref(fluid_handle), 0, capacity)]);
+        Ok(None)
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/common/crafting/DifferenceIngredient", "of", "(Lnet/minecraft/world/item/crafting/Ingredient;Lnet/minecraft/world/item/crafting/Ingredient;)Lnet/minecraft/world/item/crafting/Ingredient;", |state, rt, args| {
+        let base = args.first().and_then(|v| v.as_ref());
+        let subtract = args.get(1).and_then(|v| v.as_ref());
+        let base_items = base.and_then(|h| lock(state).lists.get(&h.0).cloned()).unwrap_or_default();
+        let subtract_items = subtract.and_then(|h| lock(state).lists.get(&h.0).cloned()).unwrap_or_default();
+        let filtered: Vec<JValue> = base_items.into_iter().filter(|item| !subtract_items.contains(item)).collect();
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).lists.insert(out.0, filtered);
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/common/crafting/IngredientType", "<init>", "(Lcom/mojang/serialization/MapCodec;)V", |state, _, args| {
+        let handle = recv_handle(args)?;
+        lock(state).object_props.entry(handle.0).or_default().insert("codec".to_owned(), args.get(1).copied().unwrap_or(JValue::Null));
+        Ok(None)
+    });
+    reg(loader, state, count, "net/neoforged/neoforge/capabilities/BlockCapability", "createSided", "(Lnet/minecraft/resources/ResourceLocation;Ljava/lang/Class;)Lnet/neoforged/neoforge/capabilities/BlockCapability;", |state, rt, args| {
+        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        lock(state).object_props.entry(out.0).or_default().insert("location".to_owned(), args.first().copied().unwrap_or(JValue::Null));
+        Ok(Some(JValue::Ref(out)))
+    });
+    reg(loader, state, count, "com/mojang/authlib/GameProfile", "<init>", "(Ljava/util/UUID;Ljava/lang/String;)V", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let uuid = args.get(1).copied().unwrap_or(JValue::Null);
+        let name = str_arg(rt, args, 2)?;
+        let mut st = lock(state);
+        let props = st.object_props.entry(handle.0).or_default();
+        props.insert("uuid".to_owned(), uuid);
+        props.insert("name".to_owned(), JValue::Ref(rt.heap.alloc_string(name)));
+        Ok(None)
+    });
+    // Pack #4 completion: static constants, codecs, map colors, charsets.
+    for (field, argb) in [
+        ("black", 0xFF00_0000_u32 as i32),
+        ("BLACK", 0xFF00_0000_u32 as i32),
+        ("blue", 0xFF00_00FF_u32 as i32),
+        ("BLUE", 0xFF00_00FF_u32 as i32),
+        ("cyan", 0xFF00_FFFF_u32 as i32),
+        ("CYAN", 0xFF00_FFFF_u32 as i32),
+        ("darkGray", 0xFF40_4040_u32 as i32),
+        ("DARK_GRAY", 0xFF40_4040_u32 as i32),
+        ("gray", 0xFF80_8080_u32 as i32),
+        ("GRAY", 0xFF80_8080_u32 as i32),
+        ("green", 0xFF00_FF00_u32 as i32),
+        ("GREEN", 0xFF00_FF00_u32 as i32),
+        ("lightGray", 0xFFC0_C0C0_u32 as i32),
+        ("LIGHT_GRAY", 0xFFC0_C0C0_u32 as i32),
+        ("magenta", 0xFFFF_00FF_u32 as i32),
+        ("MAGENTA", 0xFFFF_00FF_u32 as i32),
+        ("orange", 0xFFFF_C800_u32 as i32),
+        ("ORANGE", 0xFFFF_C800_u32 as i32),
+        ("pink", 0xFFFF_AFAF_u32 as i32),
+        ("PINK", 0xFFFF_AFAF_u32 as i32),
+        ("red", 0xFFFF_0000_u32 as i32),
+        ("RED", 0xFFFF_0000_u32 as i32),
+        ("white", 0xFFFF_FFFF_u32 as i32),
+        ("WHITE", 0xFFFF_FFFF_u32 as i32),
+        ("yellow", 0xFFFF_FF00_u32 as i32),
+        ("YELLOW", 0xFFFF_FF00_u32 as i32),
+    ] {
+        let captured = state.clone();
+        let argb_value = JValue::I32(argb);
+        loader.register_static_field_factory("java/awt/Color", field, "Ljava/awt/Color;", Arc::new(move |rt| {
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            let mut st = lock(&captured);
+            if let JValue::I32(bits) = argb_value {
+                st.properties.insert(handle.0, format!("{bits}"));
+            }
+            JValue::Ref(handle)
+        }));
+    }
+    for field in [
+        "WOOD", "GRAVEL", "GRASS", "STONE", "METAL", "GLASS", "WOOL", "SAND", "SNOW",
+        "POWDER_SNOW", "LADDER", "ANVIL", "SLIME_BLOCK", "HONEY_BLOCK", "CROP",
+        "HARD_CROP", "VINE", "NETHER_WART", "LANTERN", "STEM", "NYLIUM", "FUNGUS",
+        "ROOTS", "SHROOMLIGHT", "WEEPING_VINES", "TWISTING_VINES", "SOUL_SAND",
+        "SOUL_SOIL", "BASALT", "NETHERRACK", "NETHER_BRICKS", "NETHER_SPROUTS",
+        "NETHER_ORE", "BONE_BLOCK", "NETHERITE_BLOCK", "ANCIENT_DEBRIS", "LODESTONE",
+        "CHAIN", "NETHER_GOLD_ORE", "GILDED_BLACKSTONE", "CANDLE", "AMETHYST_BLOCK",
+        "AMETHYST_CLUSTER", "TUFF", "CALCITE", "DRIPSTONE_BLOCK", "POINTED_DRIPSTONE",
+        "COPPER", "COPPER_BULB", "COPPER_GRATE", "COPPER_DOOR", "COPPER_TRAPDOOR",
+        "SPRUCE_WOOD", "INTENTIONALLY_EMPTY", "EMPTY",
+    ] {
+        let captured = state.clone();
+        let field_owned = field.to_owned();
+        loader.register_static_field_factory("net/minecraft/world/level/block/SoundType", field, "Lnet/minecraft/world/level/block/SoundType;", Arc::new(move |rt| {
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            lock(&captured).object_props.entry(handle.0).or_default().insert("name".to_owned(), JValue::Ref(rt.heap.alloc_string(field_owned.clone())));
+            JValue::Ref(handle)
+        }));
+    }
+    for mode in ["POINTS", "LINES", "LINE_STRIP", "TRIANGLES", "TRIANGLE_STRIP", "TRIANGLE_FAN", "QUADS"] {
+        let captured = state.clone();
+        let mode_name = mode.to_owned();
+        loader.register_static_field_factory("com/mojang/blaze3d/vertex/VertexFormat$Mode", mode, "Lcom/mojang/blaze3d/vertex/VertexFormat$Mode;", Arc::new(move |rt| {
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            let mut st = lock(&captured);
+            st.enums.insert(handle.0, (mode_name.clone(), 0));
+            st.object_props.entry(handle.0).or_default().insert("enum_name".to_owned(), JValue::Ref(rt.heap.alloc_string(mode_name.clone())));
+            JValue::Ref(handle)
+        }));
+    }
+    for charset in ["UTF_8", "ISO_8859_1", "US_ASCII", "UTF_16", "UTF_16BE", "UTF_16LE"] {
+        let captured = state.clone();
+        let name = charset.to_owned();
+        loader.register_static_field_factory("java/nio/charset/StandardCharsets", charset, "Ljava/nio/charset/Charset;", Arc::new(move |rt| {
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            lock(&captured).object_props.entry(handle.0).or_default().insert("charset".to_owned(), JValue::Ref(rt.heap.alloc_string(name.clone())));
+            JValue::Ref(handle)
+        }));
+    }
+    for (field, rgb) in [
+        ("COLOR_WHITE", 0xFFFF_FFFF_u32 as i32),
+        ("COLOR_LIGHT_GRAY", 0xFFA0_A0A0_u32 as i32),
+        ("COLOR_GRAY", 0xFF80_8080_u32 as i32),
+        ("COLOR_DARK_GRAY", 0xFF40_4040_u32 as i32),
+        ("COLOR_BLACK", 0xFF00_0000_u32 as i32),
+        ("COLOR_RED", 0xFFA0_2727_u32 as i32),
+        ("COLOR_PINK", 0xFFD8_8C8C_u32 as i32),
+        ("COLOR_ORANGE", 0xFFD8_7D33_u32 as i32),
+        ("COLOR_YELLOW", 0xFFE5_E533_u32 as i32),
+        ("COLOR_GREEN", 0xFF49_4959_u32 as i32),
+        ("COLOR_LIME", 0xFF70_B919_u32 as i32),
+        ("COLOR_CYAN", 0xFF4C_7F99_u32 as i32),
+        ("COLOR_LIGHT_BLUE", 0xFF66_99D8_u32 as i32),
+        ("COLOR_BLUE", 0xFF3C_44AA_u32 as i32),
+        ("COLOR_PURPLE", 0xFF89_32B8_u32 as i32),
+        ("COLOR_MAGENTA", 0xFFB0_4BCD_u32 as i32),
+        ("COLOR_BROWN", 0xFF72_4729_u32 as i32),
+        ("COLOR_LIGHT_GREEN", 0xFF80_B280_u32 as i32),
+        ("COLOR_TERRACOTTA", 0xFF9C_6043_u32 as i32),
+        ("COLOR_NONE", 0xFF00_0000_u32 as i32),
+    ] {
+        let captured = state.clone();
+        loader.register_static_field_factory("net/minecraft/world/level/material/MapColor", field, "Lnet/minecraft/world/level/material/MapColor;", Arc::new(move |rt| {
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            let mut st = lock(&captured);
+            let props = st.object_props.entry(handle.0).or_default();
+            props.insert("rgb".to_owned(), JValue::I32(rgb));
+            props.insert("col".to_owned(), JValue::I32(rgb));
+            JValue::Ref(handle)
+        }));
+    }
+    for (owner, field, kind) in [
+        ("net/minecraft/core/UUIDUtil", "CODEC", "STRING"),
+        ("net/minecraft/resources/ResourceLocation", "CODEC", "STRING"),
+        ("net/minecraft/core/BlockPos", "CODEC", "INT"),
+        ("net/minecraft/core/Direction", "CODEC", "STRING"),
+        ("net/minecraft/nbt/CompoundTag", "CODEC", "STRING"),
+        ("net/minecraft/world/item/ItemStack", "CODEC", "STRING"),
+        ("net/minecraft/world/item/ItemStack", "OPTIONAL_CODEC", "STRING"),
+        ("net/minecraft/world/item/ItemStack", "STRICT_CODEC", "STRING"),
+        ("net/minecraft/world/item/crafting/Ingredient", "CODEC", "STRING"),
+        ("net/minecraft/world/item/crafting/Ingredient", "CODEC_NONEMPTY", "STRING"),
+        ("net/minecraft/world/item/crafting/Ingredient", "CODEC_EMPTY", "STRING"),
+        ("net/neoforged/neoforge/fluids/FluidStack", "CODEC", "STRING"),
+        ("net/neoforged/neoforge/fluids/FluidStack", "OPTIONAL_CODEC", "STRING"),
+    ] {
+        let captured = state.clone();
+        let kind_owned = kind.to_owned();
+        loader.register_static_field_factory(owner, field, "Lcom/mojang/serialization/Codec;", Arc::new(move |rt| {
+            let mut st = lock(&captured);
+            alloc_codec(rt, &mut st, CodecData::Primitive(kind_owned.clone()))
+        }));
+    }
+    for owner in [
+        "net/minecraft/resources/ResourceLocation",
+        "net/minecraft/core/BlockPos",
+        "net/minecraft/core/Direction",
+        "net/minecraft/nbt/CompoundTag",
+        "net/minecraft/world/item/ItemStack",
+        "net/minecraft/world/item/crafting/Ingredient",
+        "net/neoforged/neoforge/fluids/FluidStack",
+    ] {
+        let captured = state.clone();
+        loader.register_static_field_factory(owner, "STREAM_CODEC", "Lnet/minecraft/network/codec/StreamCodec;", Arc::new(move |rt| {
+            let mut st = lock(&captured);
+            alloc_stream_codec(rt, &mut st, StreamCodecData::Unit(JValue::Null))
+        }));
+    }
+    for (owner, field, name) in [
+        ("java/lang/Boolean", "TYPE", "boolean"),
+        ("java/lang/Integer", "TYPE", "int"),
+        ("java/lang/Long", "TYPE", "long"),
+        ("java/lang/Double", "TYPE", "double"),
+        ("java/lang/Float", "TYPE", "float"),
+        ("java/lang/Byte", "TYPE", "byte"),
+        ("java/lang/Short", "TYPE", "short"),
+        ("java/lang/Character", "TYPE", "char"),
+        ("java/lang/Void", "TYPE", "void"),
+    ] {
+        let name_owned = name.to_owned();
+        loader.register_static_field_factory(owner, field, "Ljava/lang/Class;", Arc::new(move |rt| {
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 1);
+            let name_handle = rt.heap.alloc_string(name_owned.clone());
+            mirror_field(rt, handle, 0, JValue::Ref(name_handle));
+            JValue::Ref(handle)
+        }));
+    }
+    {
+        let captured = state.clone();
+        loader.register_static_field_factory("net/minecraft/world/item/crafting/Ingredient", "CONTENTS_STREAM_CODEC", "Lnet/minecraft/network/codec/StreamCodec;", Arc::new(move |rt| {
+            let mut st = lock(&captured);
+            alloc_stream_codec(rt, &mut st, StreamCodecData::Unit(JValue::Null))
+        }));
+    }
+    {
+        let captured = state.clone();
+        loader.register_static_field_factory("net/minecraft/world/level/block/Block", "stateDefinition", "Lnet/minecraft/world/level/block/state/StateDefinition;", Arc::new(move |rt| {
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            let mut st = lock(&captured);
+            st.maps.entry(handle.0).or_default();
+            st.object_props.entry(handle.0).or_default();
+            JValue::Ref(handle)
+        }));
+        let _ = captured;
+    }
+    {
+        let captured = state.clone();
+        loader.register_static_field_factory("net/minecraft/util/Unit", "INSTANCE", "Lnet/minecraft/util/Unit;", Arc::new(move |rt| {
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            lock(&captured).object_props.entry(handle.0).or_default();
+            JValue::Ref(handle)
+        }));
+    }
+    {
+        let captured = state.clone();
+        loader.register_static_field_factory("net/minecraft/core/UUIDUtil", "STREAM_CODEC", "Lnet/minecraft/network/codec/StreamCodec;", Arc::new(move |rt| {
+            let mut st = lock(&captured);
+            alloc_stream_codec(rt, &mut st, StreamCodecData::Primitive("UUID".to_owned()))
+        }));
+    }
+    for (owner, field, descriptor, constants) in [
+        (
+            "com/mojang/blaze3d/platform/GlStateManager$SourceFactor",
+            "SRC_ALPHA",
+            "Lcom/mojang/blaze3d/platform/GlStateManager$SourceFactor;",
+            &[
+                "CONSTANT_ALPHA",
+                "CONSTANT_COLOR",
+                "DST_ALPHA",
+                "DST_COLOR",
+                "ONE",
+                "ONE_MINUS_CONSTANT_ALPHA",
+                "ONE_MINUS_CONSTANT_COLOR",
+                "ONE_MINUS_DST_ALPHA",
+                "ONE_MINUS_DST_COLOR",
+                "ONE_MINUS_SRC_ALPHA",
+                "ONE_MINUS_SRC_COLOR",
+                "SRC_ALPHA",
+                "SRC_ALPHA_SATURATE",
+                "SRC_COLOR",
+                "ZERO",
+            ][..],
+        ),
+        (
+            "com/mojang/blaze3d/platform/GlStateManager$DestFactor",
+            "SRC_ALPHA",
+            "Lcom/mojang/blaze3d/platform/GlStateManager$DestFactor;",
+            &[
+                "CONSTANT_ALPHA",
+                "CONSTANT_COLOR",
+                "DST_ALPHA",
+                "DST_COLOR",
+                "ONE",
+                "ONE_MINUS_CONSTANT_ALPHA",
+                "ONE_MINUS_CONSTANT_COLOR",
+                "ONE_MINUS_DST_ALPHA",
+                "ONE_MINUS_DST_COLOR",
+                "ONE_MINUS_SRC_ALPHA",
+                "ONE_MINUS_SRC_COLOR",
+                "SRC_ALPHA",
+                "SRC_COLOR",
+                "ZERO",
+            ][..],
+        ),
+    ] {
+        let _ = field;
+        for (ordinal, constant) in constants.iter().enumerate() {
+            let captured = state.clone();
+            let constant_owned = (*constant).to_owned();
+            loader.register_static_field_factory(owner, constant, descriptor, Arc::new(move |rt| {
+                let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+                lock(&captured).enums.insert(handle.0, (constant_owned.clone(), ordinal as i32));
+                JValue::Ref(handle)
+            }));
+        }
+    }
+    for field in [
+        "POSITION",
+        "COLOR",
+        "NORMAL",
+        "UV0",
+        "UV1",
+        "UV2",
+        "POSITION_COLOR",
+        "POSITION_NORMAL",
+        "POSITION_TEX",
+        "POSITION_COLOR_NORMAL",
+        "NEW_ENTITY",
+        "POSITION_COLOR_TEX",
+        "POSITION_COLOR_LIGHTMAP",
+        "POSITION_TEX_COLOR",
+        "POSITION_NORMAL_TEX",
+        "POSITION_COLOR_TEX_LIGHTMAP",
+        "POSITION_TEX_LIGHTMAP_COLOR",
+        "POSITION_COLOR_TEX_COLOR",
+    ] {
+        let captured = state.clone();
+        let field_owned = field.to_owned();
+        loader.register_static_field_factory("com/mojang/blaze3d/vertex/DefaultVertexFormat", field, "Lcom/mojang/blaze3d/vertex/VertexFormat;", Arc::new(move |rt| {
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            lock(&captured).object_props.entry(handle.0).or_default().insert("name".to_owned(), JValue::Ref(rt.heap.alloc_string(field_owned.clone())));
+            JValue::Ref(handle)
+        }));
+    }
+    for (field, subdir) in [("GAMEDIR", "game"), ("CONFIG", "config"), ("MODS", "mods"), ("LOGS", "logs")] {
+        let captured = state.clone();
+        let path = subdir.to_owned();
+        loader.register_static_field_factory("net/neoforged/fml/loading/FMLPaths", field, "Lnet/neoforged/fml/loading/FMLPaths;", Arc::new(move |rt| {
+            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+            let mut st = lock(&captured);
+            st.object_props.entry(handle.0).or_default().insert("path".to_owned(), JValue::Ref(rt.heap.alloc_string(path.clone())));
+            st.files.insert(handle.0, path.clone());
+            JValue::Ref(handle)
+        }));
+    }
+
+    // Pack #4 continuation: end of pack 4.
 }
 
 #[cfg(test)]
@@ -5596,6 +17802,18 @@ mod tests {
             Some(JValue::Ref(handle)) => rt.heap.java_string(handle).expect("string").to_owned(),
             other => panic!("not a string: {other:?}"),
         }
+    }
+
+    fn call_str(
+        loader: &mut ModClassLoader,
+        rt: &mut McRuntime,
+        owner: &str,
+        name: &str,
+        descriptor: &str,
+        args: &[JValue],
+    ) -> String {
+        let value = call_shim(loader, rt, owner, name, descriptor, args);
+        str_value(rt, value)
     }
 
     #[test]
@@ -6537,6 +18755,2760 @@ mod tests {
                 &[level],
             ),
             Some(JValue::I32(0))
+        );
+    }
+
+    #[test]
+    fn nbt_compound_and_list_tags_are_stateful_and_round_trip() {
+        let mut loader = ModClassLoader::new();
+        let (registered, _state) = register_default_mod_shims_with_state(&mut loader);
+        assert!(registered > 2000);
+        let mut rt = McRuntime::new();
+
+        let tag = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_COMPOUND_TAG, 0));
+        call_shim(&mut loader, &mut rt, "net/minecraft/nbt/CompoundTag", "<init>", "()V", &[tag]);
+        let count_key = jstr(&mut rt, "count");
+        let name_key = jstr(&mut rt, "name");
+        let open_key = jstr(&mut rt, "open");
+        let nested_key = jstr(&mut rt, "nested");
+        let list_key = jstr(&mut rt, "items");
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "putInt",
+            "(Ljava/lang/String;I)V",
+            &[tag, count_key, JValue::I32(42)],
+        );
+        let drawer_text = jstr(&mut rt, "drawer");
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "putString",
+            "(Ljava/lang/String;Ljava/lang/String;)V",
+            &[tag, name_key, drawer_text],
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "putBoolean",
+            "(Ljava/lang/String;Z)V",
+            &[tag, open_key, JValue::I32(1)],
+        );
+
+        let nested = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "getCompound",
+            "(Ljava/lang/String;)Lnet/minecraft/nbt/CompoundTag;",
+            &[tag, nested_key],
+        )
+        .expect("getCompound");
+        let x_key = jstr(&mut rt, "x");
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "putInt",
+            "(Ljava/lang/String;I)V",
+            &[nested, x_key, JValue::I32(7)],
+        );
+
+        let list = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "getList",
+            "(Ljava/lang/String;I)Lnet/minecraft/nbt/ListTag;",
+            &[tag, list_key, JValue::I32(8)],
+        )
+        .expect("getList");
+        let str_a = jstr(&mut rt, "a");
+        let str_b = jstr(&mut rt, "b");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/ListTag",
+                "add",
+                "(Ljava/lang/Object;)Z",
+                &[list, str_a],
+            ),
+            Some(JValue::I32(1))
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/ListTag",
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[list, str_b],
+        );
+        let item0 = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_COMPOUND_TAG, 0));
+        call_shim(&mut loader, &mut rt, "net/minecraft/nbt/CompoundTag", "<init>", "()V", &[item0]);
+        let slot_key = jstr(&mut rt, "slot");
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "putInt",
+            "(Ljava/lang/String;I)V",
+            &[item0, slot_key, JValue::I32(9)],
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/ListTag",
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[list, item0],
+        );
+
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/CompoundTag",
+                "getInt",
+                "(Ljava/lang/String;)I",
+                &[tag, count_key],
+            ),
+            Some(JValue::I32(42))
+        );
+        assert_eq!(
+            call_str(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/CompoundTag",
+                "getString",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[tag, name_key],
+            ),
+            "drawer"
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/CompoundTag",
+                "getBoolean",
+                "(Ljava/lang/String;)Z",
+                &[tag, open_key],
+            ),
+            Some(JValue::I32(1))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/CompoundTag",
+                "size",
+                "()I",
+                &[tag],
+            ),
+            Some(JValue::I32(5))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/CompoundTag",
+                "contains",
+                "(Ljava/lang/String;I)Z",
+                &[tag, count_key, JValue::I32(3)],
+            ),
+            Some(JValue::I32(1))
+        );
+        let count_tag = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "get",
+            "(Ljava/lang/String;)Lnet/minecraft/nbt/Tag;",
+            &[tag, count_key],
+        )
+        .expect("get count tag");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/IntTag",
+                "getAsInt",
+                "()I",
+                &[count_tag],
+            ),
+            Some(JValue::I32(42))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/Tag",
+                "getId",
+                "()B",
+                &[count_tag],
+            ),
+            Some(JValue::I32(3))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/ListTag",
+                "size",
+                "()I",
+                &[list],
+            ),
+            Some(JValue::I32(3))
+        );
+        assert_eq!(
+            call_str(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/ListTag",
+                "getString",
+                "(I)Ljava/lang/String;",
+                &[list, JValue::I32(0)],
+            ),
+            "a"
+        );
+        let list_item0 = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/ListTag",
+            "getCompound",
+            "(I)Lnet/minecraft/nbt/CompoundTag;",
+            &[list, JValue::I32(2)],
+        )
+        .expect("ListTag.getCompound");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/CompoundTag",
+                "getInt",
+                "(Ljava/lang/String;)I",
+                &[list_item0, slot_key],
+            ),
+            Some(JValue::I32(9))
+        );
+
+        let copied = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "copy",
+            "()Lnet/minecraft/nbt/CompoundTag;",
+            &[tag],
+        )
+        .expect("CompoundTag.copy");
+        assert_ne!(copied, tag);
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/Tag",
+                "equals",
+                "(Ljava/lang/Object;)Z",
+                &[copied, tag],
+            ),
+            Some(JValue::I32(1))
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "putInt",
+            "(Ljava/lang/String;I)V",
+            &[tag, count_key, JValue::I32(99)],
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "putInt",
+            "(Ljava/lang/String;I)V",
+            &[nested, x_key, JValue::I32(8)],
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/CompoundTag",
+                "getInt",
+                "(Ljava/lang/String;)I",
+                &[copied, count_key],
+            ),
+            Some(JValue::I32(42))
+        );
+        let copied_nested = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "getCompound",
+            "(Ljava/lang/String;)Lnet/minecraft/nbt/CompoundTag;",
+            &[copied, nested_key],
+        )
+        .expect("copied nested");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/CompoundTag",
+                "getInt",
+                "(Ljava/lang/String;)I",
+                &[copied_nested, x_key],
+            ),
+            Some(JValue::I32(7))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/Tag",
+                "equals",
+                "(Ljava/lang/Object;)Z",
+                &[copied, tag],
+            ),
+            Some(JValue::I32(0))
+        );
+
+        let overlay = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_COMPOUND_TAG, 0));
+        call_shim(&mut loader, &mut rt, "net/minecraft/nbt/CompoundTag", "<init>", "()V", &[overlay]);
+        let extra_key = jstr(&mut rt, "extra");
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "putInt",
+            "(Ljava/lang/String;I)V",
+            &[overlay, count_key, JValue::I32(5)],
+        );
+        let yes_text = jstr(&mut rt, "yes");
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "putString",
+            "(Ljava/lang/String;Ljava/lang/String;)V",
+            &[overlay, extra_key, yes_text],
+        );
+        let merged = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "merge",
+            "(Lnet/minecraft/nbt/CompoundTag;)Lnet/minecraft/nbt/CompoundTag;",
+            &[tag, overlay],
+        )
+        .expect("merge");
+        assert_eq!(merged, tag);
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/CompoundTag",
+                "getInt",
+                "(Ljava/lang/String;)I",
+                &[tag, count_key],
+            ),
+            Some(JValue::I32(5))
+        );
+        let keys = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "getAllKeys",
+            "()Ljava/util/Set;",
+            &[tag],
+        )
+        .expect("getAllKeys");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/Set",
+                "size",
+                "()I",
+                &[keys],
+            ),
+            Some(JValue::I32(6))
+        );
+        let removed = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "remove",
+            "(Ljava/lang/String;)Lnet/minecraft/nbt/Tag;",
+            &[tag, extra_key],
+        )
+        .expect("remove extra");
+        assert_eq!(
+            call_str(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/Tag",
+                "toString",
+                "()Ljava/lang/String;",
+                &[removed],
+            ),
+            "\"yes\""
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/CompoundTag",
+                "contains",
+                "(Ljava/lang/String;)Z",
+                &[tag, extra_key],
+            ),
+            Some(JValue::I32(0))
+        );
+
+        let snbt = call_str(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "toString",
+            "()Ljava/lang/String;",
+            &[tag],
+        );
+        assert!(snbt.contains("count:5"), "snbt: {snbt}");
+        assert!(snbt.contains("name:\"drawer\""), "snbt: {snbt}");
+        let snbt_text = jstr(&mut rt, &snbt);
+        let parsed = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/TagParser",
+            "parseTag",
+            "(Ljava/lang/String;)Lnet/minecraft/nbt/CompoundTag;",
+            &[snbt_text],
+        )
+        .expect("parseTag");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/CompoundTag",
+                "getInt",
+                "(Ljava/lang/String;)I",
+                &[parsed, count_key],
+            ),
+            Some(JValue::I32(5))
+        );
+        assert_eq!(
+            call_str(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/CompoundTag",
+                "getString",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[parsed, name_key],
+            ),
+            "drawer"
+        );
+        let parsed_nested = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "getCompound",
+            "(Ljava/lang/String;)Lnet/minecraft/nbt/CompoundTag;",
+            &[parsed, nested_key],
+        )
+        .expect("parsed nested");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/CompoundTag",
+                "getInt",
+                "(Ljava/lang/String;)I",
+                &[parsed_nested, x_key],
+            ),
+            Some(JValue::I32(8))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/Tag",
+                "equals",
+                "(Ljava/lang/Object;)Z",
+                &[parsed, tag],
+            ),
+            Some(JValue::I32(1))
+        );
+
+        let list_copy = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/ListTag",
+            "copy",
+            "()Lnet/minecraft/nbt/ListTag;",
+            &[list],
+        )
+        .expect("ListTag.copy");
+        let c_text = jstr(&mut rt, "c");
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/ListTag",
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[list_copy, c_text],
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/ListTag",
+                "size",
+                "()I",
+                &[list_copy],
+            ),
+            Some(JValue::I32(4))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/ListTag",
+                "size",
+                "()I",
+                &[list],
+            ),
+            Some(JValue::I32(3))
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/ListTag",
+            "clear",
+            "()V",
+            &[list_copy],
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/ListTag",
+                "isEmpty",
+                "()Z",
+                &[list_copy],
+            ),
+            Some(JValue::I32(1))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/ListTag",
+                "size",
+                "()I",
+                &[list],
+            ),
+            Some(JValue::I32(3))
+        );
+    }
+
+    #[test]
+    fn fluid_stack_and_energy_storage_are_stateful() {
+        let mut loader = ModClassLoader::new();
+        let (registered, _state) = register_default_mod_shims_with_state(&mut loader);
+        assert!(registered > 2000);
+        let mut rt = McRuntime::new();
+
+        let fluid = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_FLUID, 0));
+        let stack = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0));
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/neoforge/fluids/FluidStack",
+            "<init>",
+            "(Lnet/minecraft/world/level/material/Fluid;I)V",
+            &[stack, fluid, JValue::I32(500)],
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/fluids/FluidStack",
+                "getFluid",
+                "()Lnet/minecraft/world/level/material/Fluid;",
+                &[stack],
+            ),
+            Some(fluid)
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/fluids/FluidStack",
+                "getAmount",
+                "()I",
+                &[stack],
+            ),
+            Some(JValue::I32(500))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/fluids/FluidStack",
+                "isEmpty",
+                "()Z",
+                &[stack],
+            ),
+            Some(JValue::I32(0))
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/neoforge/fluids/FluidStack",
+            "setAmount",
+            "(I)V",
+            &[stack, JValue::I32(250)],
+        );
+        let grown = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/neoforge/fluids/FluidStack",
+            "grow",
+            "(I)Lnet/neoforged/neoforge/fluids/FluidStack;",
+            &[stack, JValue::I32(100)],
+        )
+        .expect("grow");
+        assert_eq!(grown, stack);
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/fluids/FluidStack",
+                "getAmount",
+                "()I",
+                &[stack],
+            ),
+            Some(JValue::I32(350))
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/neoforge/fluids/FluidStack",
+            "shrink",
+            "(I)V",
+            &[stack, JValue::I32(50)],
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/fluids/FluidStack",
+                "getAmount",
+                "()I",
+                &[stack],
+            ),
+            Some(JValue::I32(300))
+        );
+        let copy = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/neoforge/fluids/FluidStack",
+            "copy",
+            "()Lnet/neoforged/neoforge/fluids/FluidStack;",
+            &[stack],
+        )
+        .expect("copy");
+        assert_ne!(copy, stack);
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/fluids/FluidStack",
+                "equals",
+                "(Ljava/lang/Object;)Z",
+                &[stack, copy],
+            ),
+            Some(JValue::I32(1))
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/neoforge/fluids/FluidStack",
+            "setAmount",
+            "(I)V",
+            &[copy, JValue::I32(10)],
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/fluids/FluidStack",
+                "equals",
+                "(Ljava/lang/Object;)Z",
+                &[stack, copy],
+            ),
+            Some(JValue::I32(0))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/fluids/FluidStack",
+                "isSameFluid",
+                "(Lnet/neoforged/neoforge/fluids/FluidStack;)Z",
+                &[stack, copy],
+            ),
+            Some(JValue::I32(1))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/fluids/FluidStack",
+                "is",
+                "(Lnet/minecraft/world/level/material/Fluid;)Z",
+                &[stack, fluid],
+            ),
+            Some(JValue::I32(1))
+        );
+        let other_fluid = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_FLUID, 0));
+        let other_stack = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0));
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/neoforge/fluids/FluidStack",
+            "<init>",
+            "(Lnet/minecraft/world/level/material/Fluid;I)V",
+            &[other_stack, other_fluid, JValue::I32(300)],
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/fluids/FluidStack",
+                "isSameFluid",
+                "(Lnet/neoforged/neoforge/fluids/FluidStack;)Z",
+                &[stack, other_stack],
+            ),
+            Some(JValue::I32(0))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/fluids/FluidStack",
+                "is",
+                "(Lnet/minecraft/world/level/material/Fluid;)Z",
+                &[stack, other_fluid],
+            ),
+            Some(JValue::I32(0))
+        );
+
+        let storage = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/neoforge/energy/EnergyStorage",
+            "<init>",
+            "(IIII)V",
+            &[storage, JValue::I32(1000), JValue::I32(200), JValue::I32(150), JValue::I32(50)],
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/EnergyStorage",
+                "getEnergyStored",
+                "()I",
+                &[storage],
+            ),
+            Some(JValue::I32(50))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/EnergyStorage",
+                "getMaxEnergyStored",
+                "()I",
+                &[storage],
+            ),
+            Some(JValue::I32(1000))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/EnergyStorage",
+                "canReceive",
+                "()Z",
+                &[storage],
+            ),
+            Some(JValue::I32(1))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/EnergyStorage",
+                "receiveEnergy",
+                "(IZ)I",
+                &[storage, JValue::I32(300), JValue::I32(1)],
+            ),
+            Some(JValue::I32(200))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/EnergyStorage",
+                "getEnergyStored",
+                "()I",
+                &[storage],
+            ),
+            Some(JValue::I32(50))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/EnergyStorage",
+                "receiveEnergy",
+                "(IZ)I",
+                &[storage, JValue::I32(300), JValue::I32(0)],
+            ),
+            Some(JValue::I32(200))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/EnergyStorage",
+                "getEnergyStored",
+                "()I",
+                &[storage],
+            ),
+            Some(JValue::I32(250))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/EnergyStorage",
+                "extractEnergy",
+                "(IZ)I",
+                &[storage, JValue::I32(100), JValue::I32(1)],
+            ),
+            Some(JValue::I32(100))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/EnergyStorage",
+                "getEnergyStored",
+                "()I",
+                &[storage],
+            ),
+            Some(JValue::I32(250))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/EnergyStorage",
+                "extractEnergy",
+                "(IZ)I",
+                &[storage, JValue::I32(500), JValue::I32(0)],
+            ),
+            Some(JValue::I32(150))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/EnergyStorage",
+                "getEnergyStored",
+                "()I",
+                &[storage],
+            ),
+            Some(JValue::I32(100))
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/neoforge/energy/EnergyStorage",
+            "setEnergy",
+            "(I)V",
+            &[storage, JValue::I32(950)],
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/EnergyStorage",
+                "receiveEnergy",
+                "(IZ)I",
+                &[storage, JValue::I32(1000), JValue::I32(0)],
+            ),
+            Some(JValue::I32(50))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/EnergyStorage",
+                "getEnergyStored",
+                "()I",
+                &[storage],
+            ),
+            Some(JValue::I32(1000))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/EnergyStorage",
+                "receiveEnergy",
+                "(IZ)I",
+                &[storage, JValue::I32(1), JValue::I32(0)],
+            ),
+            Some(JValue::I32(0))
+        );
+
+        let iface = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/neoforge/energy/IEnergyStorage",
+            "<init>",
+            "(III)V",
+            &[iface, JValue::I32(100), JValue::I32(50), JValue::I32(25)],
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/IEnergyStorage",
+                "getEnergyStored",
+                "()I",
+                &[iface],
+            ),
+            Some(JValue::I32(0))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/IEnergyStorage",
+                "receiveEnergy",
+                "(IZ)I",
+                &[iface, JValue::I32(60), JValue::I32(0)],
+            ),
+            Some(JValue::I32(50))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/IEnergyStorage",
+                "extractEnergy",
+                "(IZ)I",
+                &[iface, JValue::I32(100), JValue::I32(0)],
+            ),
+            Some(JValue::I32(25))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/neoforged/neoforge/energy/IEnergyStorage",
+                "getEnergyStored",
+                "()I",
+                &[iface],
+            ),
+            Some(JValue::I32(25))
+        );
+    }
+
+    #[test]
+    fn codec_and_stream_codec_round_trip_stateful_values() {
+        let mut loader = ModClassLoader::new();
+        let (registered, _state) = register_default_mod_shims_with_state(&mut loader);
+        assert!(registered > 2000);
+        let mut rt = McRuntime::new();
+
+        let int_codec = loader
+            .resolve_static_field_shim(
+                "com/mojang/serialization/Codec",
+                "INT",
+                "Lcom/mojang/serialization/Codec;",
+                &mut rt,
+            )
+            .expect("Codec.INT");
+        let ops = JValue::Null;
+        let encoded = call_shim(
+            &mut loader,
+            &mut rt,
+            "com/mojang/serialization/Codec",
+            "encodeStart",
+            "(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;",
+            &[int_codec, ops, JValue::I32(42)],
+        )
+        .expect("Codec.encodeStart");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "com/mojang/serialization/DataResult",
+                "getOrThrow",
+                "()Ljava/lang/Object;",
+                &[encoded],
+            ),
+            Some(JValue::I32(42))
+        );
+        let decoded = call_shim(
+            &mut loader,
+            &mut rt,
+            "com/mojang/serialization/Codec",
+            "decode",
+            "(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;",
+            &[int_codec, ops, JValue::I32(7)],
+        )
+        .expect("Codec.decode");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "com/mojang/serialization/DataResult",
+                "getOrThrow",
+                "()Ljava/lang/Object;",
+                &[decoded],
+            ),
+            Some(JValue::I32(7))
+        );
+
+        let string_codec = loader
+            .resolve_static_field_shim(
+                "com/mojang/serialization/Codec",
+                "STRING",
+                "Lcom/mojang/serialization/Codec;",
+                &mut rt,
+            )
+            .expect("Codec.STRING");
+        let hello = jstr(&mut rt, "hello");
+        let encoded_string = call_shim(
+            &mut loader,
+            &mut rt,
+            "com/mojang/serialization/Codec",
+            "encodeStart",
+            "(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;",
+            &[string_codec, ops, hello],
+        )
+        .expect("encodeStart string");
+        let string_value = call_shim(
+            &mut loader,
+            &mut rt,
+            "com/mojang/serialization/DataResult",
+            "getOrThrow",
+            "()Ljava/lang/Object;",
+            &[encoded_string],
+        );
+        assert_eq!(str_value(&rt, string_value), "hello");
+
+        let list_codec = call_shim(
+            &mut loader,
+            &mut rt,
+            "com/mojang/serialization/Codec",
+            "listOf",
+            "()Lcom/mojang/serialization/Codec;",
+            &[int_codec],
+        )
+        .expect("Codec.listOf");
+        let list = JValue::Ref(rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0));
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/ArrayList",
+            "<init>",
+            "()V",
+            &[list],
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/ArrayList",
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[list, JValue::I32(3)],
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/ArrayList",
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[list, JValue::I32(4)],
+        );
+        let list_result = call_shim(
+            &mut loader,
+            &mut rt,
+            "com/mojang/serialization/Codec",
+            "encodeStart",
+            "(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;",
+            &[list_codec, ops, list],
+        )
+        .expect("encodeStart list");
+        let encoded_list = call_shim(
+            &mut loader,
+            &mut rt,
+            "com/mojang/serialization/DataResult",
+            "getOrThrow",
+            "()Ljava/lang/Object;",
+            &[list_result],
+        )
+        .expect("encoded list");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/List",
+                "get",
+                "(I)Ljava/lang/Object;",
+                &[encoded_list, JValue::I32(0)],
+            ),
+            Some(JValue::I32(3))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/List",
+                "get",
+                "(I)Ljava/lang/Object;",
+                &[encoded_list, JValue::I32(1)],
+            ),
+            Some(JValue::I32(4))
+        );
+        let list_decoded_result = call_shim(
+            &mut loader,
+            &mut rt,
+            "com/mojang/serialization/Codec",
+            "decode",
+            "(Lcom/mojang/serialization/DynamicOps;Ljava/lang/Object;)Lcom/mojang/serialization/DataResult;",
+            &[list_codec, ops, encoded_list],
+        )
+        .expect("decode list");
+        let decoded_list = call_shim(
+            &mut loader,
+            &mut rt,
+            "com/mojang/serialization/DataResult",
+            "getOrThrow",
+            "()Ljava/lang/Object;",
+            &[list_decoded_result],
+        )
+        .expect("decoded list");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/List",
+                "get",
+                "(I)Ljava/lang/Object;",
+                &[decoded_list, JValue::I32(0)],
+            ),
+            Some(JValue::I32(3))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/List",
+                "get",
+                "(I)Ljava/lang/Object;",
+                &[decoded_list, JValue::I32(1)],
+            ),
+            Some(JValue::I32(4))
+        );
+
+        let var_int = loader
+            .resolve_static_field_shim(
+                "net/minecraft/network/codec/ByteBufCodecs",
+                "VAR_INT",
+                "Lnet/minecraft/network/codec/StreamCodec;",
+                &mut rt,
+            )
+            .expect("ByteBufCodecs.VAR_INT");
+        let buf = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_BYTE_BUF, 0));
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/network/FriendlyByteBuf",
+            "<init>",
+            "()V",
+            &[buf],
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/network/codec/StreamCodec",
+            "encode",
+            "(Ljava/lang/Object;Ljava/lang/Object;)V",
+            &[var_int, buf, JValue::I32(123)],
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/network/codec/StreamCodec",
+                "decode",
+                "(Ljava/lang/Object;)Ljava/lang/Object;",
+                &[var_int, buf],
+            ),
+            Some(JValue::I32(123))
+        );
+
+        let utf8 = loader
+            .resolve_static_field_shim(
+                "net/minecraft/network/codec/ByteBufCodecs",
+                "STRING_UTF8",
+                "Lnet/minecraft/network/codec/StreamCodec;",
+                &mut rt,
+            )
+            .expect("ByteBufCodecs.STRING_UTF8");
+        let string_buf = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_BYTE_BUF, 0));
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/network/FriendlyByteBuf",
+            "<init>",
+            "()V",
+            &[string_buf],
+        );
+        let text_value = jstr(&mut rt, "streamed");
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/network/codec/StreamCodec",
+            "encode",
+            "(Ljava/lang/Object;Ljava/lang/Object;)V",
+            &[utf8, string_buf, text_value],
+        );
+        let decoded_text = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/network/codec/StreamCodec",
+            "decode",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            &[utf8, string_buf],
+        );
+        assert_eq!(str_value(&rt, decoded_text), "streamed");
+
+        let uuid_text = jstr(&mut rt, "123e4567-e89b-12d3-a456-426614174000");
+        let uuid = call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/UUID",
+            "fromString",
+            "(Ljava/lang/String;)Ljava/util/UUID;",
+            &[uuid_text],
+        )
+        .expect("UUID.fromString");
+        let uuid_codec = loader
+            .resolve_static_field_shim(
+                "net/minecraft/network/codec/ByteBufCodecs",
+                "UUID",
+                "Lnet/minecraft/network/codec/StreamCodec;",
+                &mut rt,
+            )
+            .expect("ByteBufCodecs.UUID");
+        let uuid_buf = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_BYTE_BUF, 0));
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/network/FriendlyByteBuf",
+            "<init>",
+            "()V",
+            &[uuid_buf],
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/network/codec/StreamCodec",
+            "encode",
+            "(Ljava/lang/Object;Ljava/lang/Object;)V",
+            &[uuid_codec, uuid_buf, uuid],
+        );
+        let decoded_uuid = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/network/codec/StreamCodec",
+            "decode",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            &[uuid_codec, uuid_buf],
+        )
+        .expect("decode uuid");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/UUID",
+                "equals",
+                "(Ljava/lang/Object;)Z",
+                &[uuid, decoded_uuid],
+            ),
+            Some(JValue::I32(1))
+        );
+
+        let tag_codec = loader
+            .resolve_static_field_shim(
+                "net/minecraft/network/codec/ByteBufCodecs",
+                "COMPOUND_TAG",
+                "Lnet/minecraft/network/codec/StreamCodec;",
+                &mut rt,
+            )
+            .expect("ByteBufCodecs.COMPOUND_TAG");
+        let tag = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_COMPOUND_TAG, 0));
+        call_shim(&mut loader, &mut rt, "net/minecraft/nbt/CompoundTag", "<init>", "()V", &[tag]);
+        let value_key = jstr(&mut rt, "value");
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/nbt/CompoundTag",
+            "putInt",
+            "(Ljava/lang/String;I)V",
+            &[tag, value_key, JValue::I32(77)],
+        );
+        let tag_buf = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_BYTE_BUF, 0));
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/network/FriendlyByteBuf",
+            "<init>",
+            "()V",
+            &[tag_buf],
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/network/codec/StreamCodec",
+            "encode",
+            "(Ljava/lang/Object;Ljava/lang/Object;)V",
+            &[tag_codec, tag_buf, tag],
+        );
+        let decoded_tag = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/network/codec/StreamCodec",
+            "decode",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            &[tag_codec, tag_buf],
+        )
+        .expect("decode nbt");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/nbt/CompoundTag",
+                "getInt",
+                "(Ljava/lang/String;)I",
+                &[decoded_tag, value_key],
+            ),
+            Some(JValue::I32(77))
+        );
+
+        let list_stream_codec = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/network/codec/ByteBufCodecs",
+            "list",
+            "(Lnet/minecraft/network/codec/StreamCodec;)Lnet/minecraft/network/codec/StreamCodec;",
+            &[var_int],
+        )
+        .expect("ByteBufCodecs.list");
+        let stream_list = JValue::Ref(rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0));
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/ArrayList",
+            "<init>",
+            "()V",
+            &[stream_list],
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/ArrayList",
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[stream_list, JValue::I32(5)],
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/ArrayList",
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[stream_list, JValue::I32(6)],
+        );
+        let list_buf = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_BYTE_BUF, 0));
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/network/FriendlyByteBuf",
+            "<init>",
+            "()V",
+            &[list_buf],
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/network/codec/StreamCodec",
+            "encode",
+            "(Ljava/lang/Object;Ljava/lang/Object;)V",
+            &[list_stream_codec, list_buf, stream_list],
+        );
+        let decoded_stream_list = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/network/codec/StreamCodec",
+            "decode",
+            "(Ljava/lang/Object;)Ljava/lang/Object;",
+            &[list_stream_codec, list_buf],
+        )
+        .expect("decode list stream");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/List",
+                "size",
+                "()I",
+                &[decoded_stream_list],
+            ),
+            Some(JValue::I32(2))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/List",
+                "get",
+                "(I)Ljava/lang/Object;",
+                &[decoded_stream_list, JValue::I32(1)],
+            ),
+            Some(JValue::I32(6))
+        );
+    }
+
+    #[test]
+    fn vec3_and_mth_preserve_numeric_values() {
+        let mut loader = ModClassLoader::new();
+        let (registered, _state) = register_default_mod_shims_with_state(&mut loader);
+        assert!(registered > 2000);
+        let mut rt = McRuntime::new();
+
+        let make_vec3 = |loader: &mut ModClassLoader, rt: &mut McRuntime, x: f64, y: f64, z: f64| -> JValue {
+            let handle = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_VEC3, 0));
+            call_shim(
+                loader,
+                rt,
+                "net/minecraft/world/phys/Vec3",
+                "<init>",
+                "(DDD)V",
+                &[handle, JValue::F64(x), JValue::F64(y), JValue::F64(z)],
+            );
+            handle
+        };
+        let a = make_vec3(&mut loader, &mut rt, 1.0, 2.0, 3.0);
+        assert_eq!(
+            call_shim(&mut loader, &mut rt, "net/minecraft/world/phys/Vec3", "x", "()D", &[a]),
+            Some(JValue::F64(1.0))
+        );
+        assert_eq!(
+            call_shim(&mut loader, &mut rt, "net/minecraft/world/phys/Vec3", "y", "()D", &[a]),
+            Some(JValue::F64(2.0))
+        );
+        assert_eq!(
+            call_shim(&mut loader, &mut rt, "net/minecraft/world/phys/Vec3", "z", "()D", &[a]),
+            Some(JValue::F64(3.0))
+        );
+        let added = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/phys/Vec3",
+            "add",
+            "(DDD)Lnet/minecraft/world/phys/Vec3;",
+            &[a, JValue::F64(1.0), JValue::F64(0.0), JValue::F64(-1.0)],
+        )
+        .expect("Vec3.add");
+        assert_eq!(
+            call_shim(&mut loader, &mut rt, "net/minecraft/world/phys/Vec3", "x", "()D", &[added]),
+            Some(JValue::F64(2.0))
+        );
+        assert_eq!(
+            call_shim(&mut loader, &mut rt, "net/minecraft/world/phys/Vec3", "z", "()D", &[added]),
+            Some(JValue::F64(2.0))
+        );
+        let scaled = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/phys/Vec3",
+            "scale",
+            "(D)Lnet/minecraft/world/phys/Vec3;",
+            &[added, JValue::F64(2.0)],
+        )
+        .expect("Vec3.scale");
+        let three_four = make_vec3(&mut loader, &mut rt, 3.0, 4.0, 0.0);
+        assert_eq!(
+            call_shim(&mut loader, &mut rt, "net/minecraft/world/phys/Vec3", "lengthSqr", "()D", &[three_four]),
+            Some(JValue::F64(25.0))
+        );
+        assert_eq!(
+            call_shim(&mut loader, &mut rt, "net/minecraft/world/phys/Vec3", "length", "()D", &[three_four]),
+            Some(JValue::F64(5.0))
+        );
+        let normalized = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/phys/Vec3",
+            "normalize",
+            "()Lnet/minecraft/world/phys/Vec3;",
+            &[three_four],
+        )
+        .expect("Vec3.normalize");
+        let nx = call_shim(&mut loader, &mut rt, "net/minecraft/world/phys/Vec3", "x", "()D", &[normalized])
+            .and_then(|v| v.as_f64())
+            .expect("normalized x");
+        let ny = call_shim(&mut loader, &mut rt, "net/minecraft/world/phys/Vec3", "y", "()D", &[normalized])
+            .and_then(|v| v.as_f64())
+            .expect("normalized y");
+        assert!((nx - 0.6).abs() < 1e-9, "nx: {nx}");
+        assert!((ny - 0.8).abs() < 1e-9, "ny: {ny}");
+        let x_axis = make_vec3(&mut loader, &mut rt, 1.0, 0.0, 0.0);
+        let y_axis = make_vec3(&mut loader, &mut rt, 0.0, 1.0, 0.0);
+        let cross = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/phys/Vec3",
+            "cross",
+            "(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/Vec3;",
+            &[x_axis, y_axis],
+        )
+        .expect("Vec3.cross");
+        assert_eq!(
+            call_shim(&mut loader, &mut rt, "net/minecraft/world/phys/Vec3", "z", "()D", &[cross]),
+            Some(JValue::F64(1.0))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/world/phys/Vec3",
+                "dot",
+                "(Lnet/minecraft/world/phys/Vec3;)D",
+                &[three_four, x_axis],
+            ),
+            Some(JValue::F64(3.0))
+        );
+        let origin = make_vec3(&mut loader, &mut rt, 0.0, 0.0, 0.0);
+        let far = make_vec3(&mut loader, &mut rt, 10.0, 20.0, 30.0);
+        let midpoint = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/phys/Vec3",
+            "lerp",
+            "(Lnet/minecraft/world/phys/Vec3;D)Lnet/minecraft/world/phys/Vec3;",
+            &[origin, far, JValue::F64(0.5)],
+        )
+        .expect("Vec3.lerp");
+        assert_eq!(
+            call_shim(&mut loader, &mut rt, "net/minecraft/world/phys/Vec3", "y", "()D", &[midpoint]),
+            Some(JValue::F64(10.0))
+        );
+        let same_a = make_vec3(&mut loader, &mut rt, 1.0, 2.0, 3.0);
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/world/phys/Vec3",
+                "equals",
+                "(Ljava/lang/Object;)Z",
+                &[a, same_a],
+            ),
+            Some(JValue::I32(1))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/world/phys/Vec3",
+                "equals",
+                "(Ljava/lang/Object;)Z",
+                &[a, far],
+            ),
+            Some(JValue::I32(0))
+        );
+        assert_eq!(
+            call_str(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/world/phys/Vec3",
+                "toString",
+                "()Ljava/lang/String;",
+                &[a],
+            ),
+            "(1, 2, 3)"
+        );
+        assert_eq!(
+            call_shim(&mut loader, &mut rt, "net/minecraft/world/phys/Vec3", "z", "()D", &[scaled]),
+            Some(JValue::F64(4.0))
+        );
+
+        let pos = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_BLOCK_POS, 3));
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/core/BlockPos",
+            "<init>",
+            "(III)V",
+            &[pos, JValue::I32(10), JValue::I32(64), JValue::I32(-5)],
+        );
+        let center = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/phys/Vec3",
+            "atCenterOf",
+            "(Lnet/minecraft/core/Vec3i;)Lnet/minecraft/world/phys/Vec3;",
+            &[pos],
+        )
+        .expect("Vec3.atCenterOf");
+        assert_eq!(
+            call_shim(&mut loader, &mut rt, "net/minecraft/world/phys/Vec3", "x", "()D", &[center]),
+            Some(JValue::F64(10.5))
+        );
+        assert_eq!(
+            call_shim(&mut loader, &mut rt, "net/minecraft/world/phys/Vec3", "y", "()D", &[center]),
+            Some(JValue::F64(64.5))
+        );
+        assert_eq!(
+            call_shim(&mut loader, &mut rt, "net/minecraft/world/phys/Vec3", "z", "()D", &[center]),
+            Some(JValue::F64(-4.5))
+        );
+        let lower = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/phys/Vec3",
+            "atLowerCornerOf",
+            "(Lnet/minecraft/core/Vec3i;)Lnet/minecraft/world/phys/Vec3;",
+            &[pos],
+        )
+        .expect("Vec3.atLowerCornerOf");
+        assert_eq!(
+            call_shim(&mut loader, &mut rt, "net/minecraft/world/phys/Vec3", "x", "()D", &[lower]),
+            Some(JValue::F64(10.0))
+        );
+
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/util/Mth",
+                "color",
+                "(FFF)I",
+                &[JValue::F64(1.0), JValue::F64(0.5), JValue::F64(0.0)],
+            ),
+            Some(JValue::I32((0xFF << 16) | (0x7F << 8)))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/util/Mth",
+                "hsvToRgb",
+                "(FFF)I",
+                &[JValue::F64(0.0), JValue::F64(1.0), JValue::F64(1.0)],
+            ),
+            Some(JValue::I32(0xFF << 16))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/util/Mth",
+                "ceil",
+                "(D)I",
+                &[JValue::F64(1.25)],
+            ),
+            Some(JValue::I32(2))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/util/Mth",
+                "sqrt",
+                "(F)F",
+                &[JValue::F64(9.0)],
+            ),
+            Some(JValue::F64(3.0))
+        );
+    }
+
+    #[test]
+    fn uuid_arrays_and_collections_are_stateful() {
+        let mut loader = ModClassLoader::new();
+        let (registered, _state) = register_default_mod_shims_with_state(&mut loader);
+        assert!(registered > 2000);
+        let mut rt = McRuntime::new();
+
+        let text = "123e4567-e89b-12d3-a456-426614174000";
+        let uuid_text = jstr(&mut rt, text);
+        let uuid = call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/UUID",
+            "fromString",
+            "(Ljava/lang/String;)Ljava/util/UUID;",
+            &[uuid_text],
+        )
+        .expect("UUID.fromString");
+        assert_eq!(
+            call_str(
+                &mut loader,
+                &mut rt,
+                "java/util/UUID",
+                "toString",
+                "()Ljava/lang/String;",
+                &[uuid],
+            ),
+            text
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/UUID",
+                "getMostSignificantBits",
+                "()J",
+                &[uuid],
+            ),
+            Some(JValue::I64(0x123e_4567_e89b_12d3_u64 as i64))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/UUID",
+                "getLeastSignificantBits",
+                "()J",
+                &[uuid],
+            ),
+            Some(JValue::I64(0xa456_4266_1417_4000_u64 as i64))
+        );
+        let same_uuid = call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/UUID",
+            "fromString",
+            "(Ljava/lang/String;)Ljava/util/UUID;",
+            &[uuid_text],
+        )
+        .expect("UUID.fromString same");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/UUID",
+                "equals",
+                "(Ljava/lang/Object;)Z",
+                &[uuid, same_uuid],
+            ),
+            Some(JValue::I32(1))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/UUID",
+                "hashCode",
+                "()I",
+                &[uuid],
+            ),
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/UUID",
+                "hashCode",
+                "()I",
+                &[same_uuid],
+            )
+        );
+        let random_a = call_shim(&mut loader, &mut rt, "java/util/UUID", "randomUUID", "()Ljava/util/UUID;", &[])
+            .expect("randomUUID");
+        let random_b = call_shim(&mut loader, &mut rt, "java/util/UUID", "randomUUID", "()Ljava/util/UUID;", &[])
+            .expect("randomUUID");
+        assert_ne!(random_a, random_b);
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/UUID",
+                "equals",
+                "(Ljava/lang/Object;)Z",
+                &[random_a, random_b],
+            ),
+            Some(JValue::I32(0))
+        );
+        let name_bytes = alloc_object_array(
+            &mut rt,
+            &[JValue::I32(1), JValue::I32(2), JValue::I32(3)],
+        );
+        let named_a = call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/UUID",
+            "nameUUIDFromBytes",
+            "([B)Ljava/util/UUID;",
+            &[name_bytes],
+        )
+        .expect("nameUUIDFromBytes");
+        let named_b = call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/UUID",
+            "nameUUIDFromBytes",
+            "([B)Ljava/util/UUID;",
+            &[name_bytes],
+        )
+        .expect("nameUUIDFromBytes repeat");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/UUID",
+                "equals",
+                "(Ljava/lang/Object;)Z",
+                &[named_a, named_b],
+            ),
+            Some(JValue::I32(1))
+        );
+
+        let array = rt.heap.alloc_int_array(5);
+        for (index, value) in [5, 1, 4, 2, 3].into_iter().enumerate() {
+            rt.heap.int_array_set(array, index, value).expect("set array");
+        }
+        let array_value = JValue::Ref(array);
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/Arrays",
+            "sort",
+            "([I)V",
+            &[array_value],
+        );
+        let sorted: Vec<i32> = (0..5)
+            .map(|index| rt.heap.int_array_get(array, index).expect("get sorted"))
+            .collect();
+        assert_eq!(sorted, vec![1, 2, 3, 4, 5]);
+        assert_eq!(
+            call_str(
+                &mut loader,
+                &mut rt,
+                "java/util/Arrays",
+                "toString",
+                "([I)Ljava/lang/String;",
+                &[array_value],
+            ),
+            "[1, 2, 3, 4, 5]"
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/Arrays",
+            "fill",
+            "([II)V",
+            &[array_value, JValue::I32(7)],
+        );
+        assert_eq!(
+            call_str(
+                &mut loader,
+                &mut rt,
+                "java/util/Arrays",
+                "toString",
+                "([I)Ljava/lang/String;",
+                &[array_value],
+            ),
+            "[7, 7, 7, 7, 7]"
+        );
+        let other_array = rt.heap.alloc_int_array(5);
+        for index in 0..5 {
+            rt.heap.int_array_set(other_array, index, 7).expect("set other array");
+        }
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/Arrays",
+                "equals",
+                "([I[I)Z",
+                &[array_value, JValue::Ref(other_array)],
+            ),
+            Some(JValue::I32(1))
+        );
+        rt.heap.int_array_set(other_array, 2, 8).expect("change other array");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/Arrays",
+                "equals",
+                "([I[I)Z",
+                &[array_value, JValue::Ref(other_array)],
+            ),
+            Some(JValue::I32(0))
+        );
+        let x_text = jstr(&mut rt, "x");
+        let y_text = jstr(&mut rt, "y");
+        let object_array = alloc_object_array(&mut rt, &[x_text, y_text]);
+        let as_list = call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/Arrays",
+            "asList",
+            "([Ljava/lang/Object;)Ljava/util/List;",
+            &[object_array],
+        )
+        .expect("Arrays.asList");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/List",
+                "get",
+                "(I)Ljava/lang/Object;",
+                &[as_list, JValue::I32(1)],
+            )
+            .and_then(|value| heap_string(&rt, value)),
+            Some("y".to_owned())
+        );
+
+        let list = JValue::Ref(rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0));
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/ArrayList",
+            "<init>",
+            "()V",
+            &[list],
+        );
+        for value in [10, 2, 33] {
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/ArrayList",
+                "add",
+                "(Ljava/lang/Object;)Z",
+                &[list, JValue::I32(value)],
+            );
+        }
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/Collections",
+            "sort",
+            "(Ljava/util/List;)V",
+            &[list],
+        );
+        let first = call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/List",
+            "get",
+            "(I)Ljava/lang/Object;",
+            &[list, JValue::I32(0)],
+        );
+        assert_eq!(first, Some(JValue::I32(2)));
+        let last = call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/List",
+            "get",
+            "(I)Ljava/lang/Object;",
+            &[list, JValue::I32(2)],
+        );
+        assert_eq!(last, Some(JValue::I32(33)));
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/Collections",
+                "max",
+                "(Ljava/util/Collection;)Ljava/lang/Object;",
+                &[list],
+            ),
+            Some(JValue::I32(33))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/Collections",
+                "min",
+                "(Ljava/util/Collection;)Ljava/lang/Object;",
+                &[list],
+            ),
+            Some(JValue::I32(2))
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/Collections",
+            "reverse",
+            "(Ljava/util/List;)V",
+            &[list],
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/List",
+                "get",
+                "(I)Ljava/lang/Object;",
+                &[list, JValue::I32(0)],
+            ),
+            Some(JValue::I32(33))
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/Collections",
+            "swap",
+            "(Ljava/util/List;II)V",
+            &[list, JValue::I32(0), JValue::I32(2)],
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/List",
+                "get",
+                "(I)Ljava/lang/Object;",
+                &[list, JValue::I32(0)],
+            ),
+            Some(JValue::I32(2))
+        );
+        let snapshot = call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/Collections",
+            "unmodifiableList",
+            "(Ljava/util/List;)Ljava/util/List;",
+            &[list],
+        )
+        .expect("unmodifiableList");
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/ArrayList",
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[list, JValue::I32(99)],
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/List",
+                "size",
+                "()I",
+                &[snapshot],
+            ),
+            Some(JValue::I32(3))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/List",
+                "size",
+                "()I",
+                &[list],
+            ),
+            Some(JValue::I32(4))
+        );
+        let only_text = jstr(&mut rt, "only");
+        let singleton = call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/Collections",
+            "singletonList",
+            "(Ljava/lang/Object;)Ljava/util/List;",
+            &[only_text],
+        )
+        .expect("singletonList");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/List",
+                "size",
+                "()I",
+                &[singleton],
+            ),
+            Some(JValue::I32(1))
+        );
+        let empty = call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/Collections",
+            "emptyList",
+            "()Ljava/util/List;",
+            &[],
+        )
+        .expect("emptyList");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/List",
+                "isEmpty",
+                "()Z",
+                &[empty],
+            ),
+            Some(JValue::I32(1))
+        );
+        let set = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0));
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/HashSet",
+            "<init>",
+            "()V",
+            &[set],
+        );
+        let set_a = jstr(&mut rt, "a");
+        let set_b = jstr(&mut rt, "b");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/HashSet",
+                "add",
+                "(Ljava/lang/Object;)Z",
+                &[set, set_a],
+            ),
+            Some(JValue::I32(1))
+        );
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/HashSet",
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[set, set_b],
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/HashSet",
+                "add",
+                "(Ljava/lang/Object;)Z",
+                &[set, set_a],
+            ),
+            Some(JValue::I32(0))
+        );
+        let unmodifiable_set = call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/Collections",
+            "unmodifiableSet",
+            "(Ljava/util/Set;)Ljava/util/Set;",
+            &[set],
+        )
+        .expect("unmodifiableSet");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/Set",
+                "size",
+                "()I",
+                &[unmodifiable_set],
+            ),
+            Some(JValue::I32(2))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/Set",
+                "contains",
+                "(Ljava/lang/Object;)Z",
+                &[unmodifiable_set, set_b],
+            ),
+            Some(JValue::I32(1))
+        );
+    }
+
+    #[test]
+    fn properties_payload_registrar_and_voxel_shapes_are_stateful() {
+        let mut loader = ModClassLoader::new();
+        let (registered, state) = register_default_mod_shims_with_state(&mut loader);
+        assert!(registered > 2000);
+        let mut rt = McRuntime::new();
+
+        let block_props = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/level/block/state/BlockBehaviour$Properties",
+            "of",
+            "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+            &[],
+        )
+        .expect("BlockBehaviour$Properties.of");
+        let strengthened = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/level/block/state/BlockBehaviour$Properties",
+            "strength",
+            "(FF)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+            &[block_props, JValue::F64(2.5), JValue::F64(7.0)],
+        )
+        .expect("strength");
+        assert_eq!(strengthened, block_props);
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/world/level/block/state/BlockBehaviour$Properties",
+                "getDestroySpeed",
+                "()F",
+                &[block_props],
+            ),
+            Some(JValue::F64(2.5))
+        );
+        {
+            let st = lock(&state);
+            let stored = st
+                .object_props
+                .get(&block_props.as_ref().expect("block props handle").0)
+                .expect("block props stored");
+            assert_eq!(stored.get("explosionResistance"), Some(&JValue::F64(7.0)));
+            assert_eq!(stored.get("strength"), Some(&JValue::F64(2.5)));
+        }
+        let block_props_copy = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/level/block/state/BlockBehaviour$Properties",
+            "ofFullCopy",
+            "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+            &[block_props],
+        )
+        .expect("ofFullCopy");
+        assert_ne!(block_props_copy, block_props);
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/level/block/state/BlockBehaviour$Properties",
+            "destroyTime",
+            "(F)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+            &[block_props_copy, JValue::F64(4.0)],
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/world/level/block/state/BlockBehaviour$Properties",
+                "getDestroySpeed",
+                "()F",
+                &[block_props_copy],
+            ),
+            Some(JValue::F64(4.0))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/world/level/block/state/BlockBehaviour$Properties",
+                "getDestroySpeed",
+                "()F",
+                &[block_props],
+            ),
+            Some(JValue::F64(2.5))
+        );
+        let occluded = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/level/block/state/BlockBehaviour$Properties",
+            "noOcclusion",
+            "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+            &[block_props],
+        )
+        .expect("noOcclusion");
+        assert_eq!(occluded, block_props);
+        let map_color = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        let colored = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/level/block/state/BlockBehaviour$Properties",
+            "mapColor",
+            "(Lnet/minecraft/world/level/material/MapColor;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;",
+            &[block_props, map_color],
+        )
+        .expect("mapColor");
+        assert_eq!(colored, block_props);
+        {
+            let st = lock(&state);
+            let stored = st
+                .object_props
+                .get(&block_props.as_ref().expect("block props handle").0)
+                .expect("block props stored");
+            assert_eq!(stored.get("no_occlusion"), Some(&JValue::I32(1)));
+            assert_eq!(stored.get("mapColor"), Some(&map_color));
+        }
+
+        let item_props = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/item/Item$Properties",
+            "of",
+            "()Lnet/minecraft/world/item/Item$Properties;",
+            &[],
+        )
+        .expect("Item$Properties.of");
+        let stacked = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/item/Item$Properties",
+            "stacksTo",
+            "(I)Lnet/minecraft/world/item/Item$Properties;",
+            &[item_props, JValue::I32(16)],
+        )
+        .expect("stacksTo");
+        assert_eq!(stacked, item_props);
+        let durable = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/item/Item$Properties",
+            "durability",
+            "(I)Lnet/minecraft/world/item/Item$Properties;",
+            &[item_props, JValue::I32(120)],
+        )
+        .expect("durability");
+        assert_eq!(durable, item_props);
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/item/Item$Properties",
+            "fireResistant",
+            "()Lnet/minecraft/world/item/Item$Properties;",
+            &[item_props],
+        );
+        let component_builder = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/core/component/DataComponentType",
+            "builder",
+            "()Lnet/minecraft/core/component/DataComponentType$Builder;",
+            &[],
+        )
+        .expect("DataComponentType.builder");
+        let component = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/core/component/DataComponentType$Builder",
+            "build",
+            "()Lnet/minecraft/core/component/DataComponentType;",
+            &[component_builder],
+        )
+        .expect("DataComponentType build");
+        let marker = jstr(&mut rt, "marker");
+        let with_component = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/item/Item$Properties",
+            "component",
+            "(Lnet/minecraft/core/component/DataComponentType;Ljava/lang/Object;)Lnet/minecraft/world/item/Item$Properties;",
+            &[item_props, component, marker],
+        )
+        .expect("component");
+        assert_eq!(with_component, item_props);
+        let item = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/item/Item",
+            "<init>",
+            "(Lnet/minecraft/world/item/Item$Properties;)V",
+            &[item, item_props],
+        );
+        {
+            let st = lock(&state);
+            let stored = st
+                .object_props
+                .get(&item.as_ref().expect("item handle").0)
+                .expect("item props copied");
+            assert_eq!(stored.get("max_stack_size"), Some(&JValue::I32(16)));
+            assert_eq!(stored.get("max_damage"), Some(&JValue::I32(120)));
+            assert_eq!(stored.get("fire_resistant"), Some(&JValue::I32(1)));
+            assert!(stored.contains_key("components"));
+        }
+        let stack = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/item/Item",
+            "getDefaultInstance",
+            "()Lnet/minecraft/world/item/ItemStack;",
+            &[item],
+        )
+        .expect("getDefaultInstance");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/world/item/ItemStack",
+                "getMaxStackSize",
+                "()I",
+                &[stack],
+            ),
+            Some(JValue::I32(16))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/world/item/ItemStack",
+                "isDamageableItem",
+                "()Z",
+                &[stack],
+            ),
+            Some(JValue::I32(1))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/world/item/ItemStack",
+                "has",
+                "(Lnet/minecraft/core/component/DataComponentType;)Z",
+                &[stack, component],
+            ),
+            Some(JValue::I32(1))
+        );
+        assert_eq!(
+            call_str(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/world/item/ItemStack",
+                "get",
+                "(Lnet/minecraft/core/component/DataComponentType;)Ljava/lang/Object;",
+                &[stack, component],
+            ),
+            "marker"
+        );
+
+        let event = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        let version_one = jstr(&mut rt, "1");
+        let registrar = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/neoforge/network/event/RegisterPayloadHandlersEvent",
+            "registrar",
+            "(Ljava/lang/String;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;",
+            &[event, version_one],
+        )
+        .expect("registrar");
+        let version_two = jstr(&mut rt, "2");
+        let versioned = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/neoforge/network/registration/PayloadRegistrar",
+            "versioned",
+            "(Ljava/lang/String;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;",
+            &[registrar, version_two],
+        )
+        .expect("versioned");
+        assert_eq!(versioned, registrar);
+        let payload_type = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        let codec = loader
+            .resolve_static_field_shim(
+                "net/minecraft/network/codec/ByteBufCodecs",
+                "VAR_INT",
+                "Lnet/minecraft/network/codec/StreamCodec;",
+                &mut rt,
+            )
+            .expect("VAR_INT");
+        let handler = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        let registered_client = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/neoforge/network/registration/PayloadRegistrar",
+            "playToClient",
+            "(Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;Lnet/minecraft/network/codec/StreamCodec;Lnet/neoforged/neoforge/network/handling/IPayloadHandler;)Lnet/neoforged/neoforge/network/registration/PayloadRegistrar;",
+            &[registrar, payload_type, codec, handler],
+        )
+        .expect("playToClient");
+        assert_eq!(registered_client, registrar);
+        {
+            let st = lock(&state);
+            let props = st
+                .object_props
+                .get(&registrar.as_ref().expect("registrar handle").0)
+                .expect("registrar props");
+            assert_eq!(props.get("payload_type"), Some(&payload_type));
+            assert_eq!(props.get("codec"), Some(&codec));
+            assert_eq!(props.get("handler"), Some(&handler));
+            let version = props.get("version").copied();
+            assert_eq!(version.and_then(|value| heap_string(&rt, value)), Some("2".to_owned()));
+        }
+        let old_registrar = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        let client_handler = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        let server_handler = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        let bidirectional = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/neoforge/network/PayloadRegistrar",
+            "playBidirectional",
+            "(Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/BiConsumer;Lnet/minecraft/network/codec/StreamCodec;Ljava/util/function/BiConsumer;)Lnet/neoforged/neoforge/network/PayloadRegistrar;",
+            &[old_registrar, codec, client_handler, codec, server_handler],
+        )
+        .expect("playBidirectional");
+        assert_eq!(bidirectional, old_registrar);
+        let optional_registrar = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/neoforged/neoforge/network/PayloadRegistrar",
+            "optional",
+            "()Lnet/neoforged/neoforge/network/PayloadRegistrar;",
+            &[old_registrar],
+        )
+        .expect("optional");
+        assert_eq!(optional_registrar, old_registrar);
+        {
+            let st = lock(&state);
+            let props = st
+                .object_props
+                .get(&old_registrar.as_ref().expect("old registrar handle").0)
+                .expect("old registrar props");
+            assert_eq!(props.get("client_codec"), Some(&codec));
+            assert_eq!(props.get("server_codec"), Some(&codec));
+            assert_eq!(props.get("client_handler"), Some(&client_handler));
+            assert_eq!(props.get("server_handler"), Some(&server_handler));
+            assert_eq!(props.get("optional"), Some(&JValue::I32(1)));
+        }
+
+        let box_shape = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/phys/shapes/Shapes",
+            "box",
+            "(DDDDDD)Lnet/minecraft/world/phys/shapes/VoxelShape;",
+            &[
+                JValue::F64(0.0),
+                JValue::F64(0.0),
+                JValue::F64(0.0),
+                JValue::F64(1.0),
+                JValue::F64(0.5),
+                JValue::F64(1.0),
+            ],
+        )
+        .expect("Shapes.box");
+        let full_shape = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/phys/shapes/Shapes",
+            "block",
+            "()Lnet/minecraft/world/phys/shapes/VoxelShape;",
+            &[],
+        )
+        .expect("Shapes.block");
+        let combined = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/phys/shapes/Shapes",
+            "or",
+            "(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/VoxelShape;)Lnet/minecraft/world/phys/shapes/VoxelShape;",
+            &[box_shape, full_shape],
+        )
+        .expect("Shapes.or");
+        {
+            let st = lock(&state);
+            let boxes = st
+                .voxel_shapes
+                .get(&combined.as_ref().expect("combined shape handle").0)
+                .cloned()
+                .expect("combined boxes");
+            assert_eq!(
+                boxes,
+                vec![(0.0, 0.0, 0.0, 1.0, 0.5, 1.0), (0.0, 0.0, 0.0, 1.0, 1.0, 1.0)]
+            );
+        }
+        let aabbs = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/phys/shapes/VoxelShape",
+            "toAabbs",
+            "()Ljava/util/List;",
+            &[combined],
+        )
+        .expect("toAabbs");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/List",
+                "size",
+                "()I",
+                &[aabbs],
+            ),
+            Some(JValue::I32(2))
+        );
+        let first_aabb = call_shim(
+            &mut loader,
+            &mut rt,
+            "java/util/List",
+            "get",
+            "(I)Ljava/lang/Object;",
+            &[aabbs, JValue::I32(0)],
+        )
+        .expect("first aabb");
+        {
+            let st = lock(&state);
+            assert_eq!(
+                st.aabbs
+                    .get(&first_aabb.as_ref().expect("aabb handle").0)
+                    .copied(),
+                Some((0.0, 0.0, 0.0, 1.0, 0.5, 1.0))
+            );
+        }
+        let empty_shape = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/phys/shapes/Shapes",
+            "empty",
+            "()Lnet/minecraft/world/phys/shapes/VoxelShape;",
+            &[],
+        )
+        .expect("Shapes.empty");
+        let empty_aabbs = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/phys/shapes/VoxelShape",
+            "toAabbs",
+            "()Ljava/util/List;",
+            &[empty_shape],
+        )
+        .expect("empty toAabbs");
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "java/util/List",
+                "isEmpty",
+                "()Z",
+                &[empty_aabbs],
+            ),
+            Some(JValue::I32(1))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/world/phys/shapes/Shapes",
+                "joinIsNotEmpty",
+                "(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/BooleanOp;)Z",
+                &[box_shape, empty_shape, JValue::Null],
+            ),
+            Some(JValue::I32(1))
+        );
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/world/phys/shapes/Shapes",
+                "joinIsNotEmpty",
+                "(Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/VoxelShape;Lnet/minecraft/world/phys/shapes/BooleanOp;)Z",
+                &[empty_shape, empty_shape, JValue::Null],
+            ),
+            Some(JValue::I32(0))
+        );
+
+        let block = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_BLOCK, 0));
+        let definition = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        let any_state = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/level/block/state/StateDefinition",
+            "any",
+            "()Lnet/minecraft/world/level/block/state/StateHolder;",
+            &[definition],
+        )
+        .expect("StateDefinition.any");
+        let property_name = jstr(&mut rt, "lit");
+        let property = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/level/block/state/properties/BooleanProperty",
+            "create",
+            "(Ljava/lang/String;)Lnet/minecraft/world/level/block/state/properties/BooleanProperty;",
+            &[property_name],
+        )
+        .expect("BooleanProperty.create");
+        let lit_value = jstr(&mut rt, "true");
+        let updated_state = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/level/block/state/BlockState",
+            "setValue",
+            "(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;",
+            &[any_state, property, lit_value],
+        )
+        .expect("BlockState.setValue");
+        call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/level/block/Block",
+            "registerDefaultState",
+            "(Lnet/minecraft/world/level/block/state/BlockState;)V",
+            &[block, updated_state],
+        );
+        let default_state = call_shim(
+            &mut loader,
+            &mut rt,
+            "net/minecraft/world/level/block/Block",
+            "defaultBlockState",
+            "()Lnet/minecraft/world/level/block/state/BlockState;",
+            &[block],
+        )
+        .expect("defaultBlockState");
+        assert_eq!(default_state, updated_state);
+        assert_eq!(
+            call_shim(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/world/level/block/state/BlockState",
+                "getBlock",
+                "()Lnet/minecraft/world/level/block/Block;",
+                &[default_state],
+            ),
+            Some(block)
+        );
+        assert_eq!(
+            call_str(
+                &mut loader,
+                &mut rt,
+                "net/minecraft/world/level/block/state/BlockState",
+                "getValue",
+                "(Lnet/minecraft/world/level/block/state/properties/Property;)Ljava/lang/Comparable;",
+                &[default_state, property],
+            ),
+            "true"
         );
     }
 }
