@@ -474,6 +474,7 @@ fn assert_registry_fields_equal(a: &PackContentRegistry, b: &PackContentRegistry
     assert_eq!(a.tags, b.tags);
     assert_eq!(a.dimensions, b.dimensions);
     assert_eq!(a.synced_registries, b.synced_registries);
+    assert_eq!(a.modded_registry_json, b.modded_registry_json);
     assert_eq!(a.loot_table_count, b.loot_table_count);
     assert_eq!(a.jars_scanned, b.jars_scanned);
     assert_eq!(a.unparseable_recipes, b.unparseable_recipes);
@@ -1159,4 +1160,115 @@ fn real_atm10_cold_vs_warm_cache_proof() {
     );
 
     cleanup(&cache_dir);
+}
+
+// ------------------------------------------------------------ modded registry JSON (R8)
+
+#[test]
+fn synthetic_modded_registry_json_extracts_exact_bytes_and_survives_v5_cache() {
+    let root = temp_dir("modded-json");
+    let cache_dir = cache_dir_for("modded-json");
+    let plasma_json: &[u8] =
+        br#"{"message_id":"plasma","scaling":"when_caused_by_living_non_player","exhaustion":0.25}"#;
+    let banner_json: &[u8] = br#"{"asset_id":"custommod:banner","width":2,"height":3}"#;
+    let anthem_json: &[u8] =
+        br#"{"sound_event":"custommod:jukebox.plasma","length_in_seconds":12.5,"comparator_output":4}"#;
+    write_stored_zip(
+        &root.join("mods").join("custommod.jar"),
+        &[
+            ("data/custommod/damage_type/plasma.json", plasma_json),
+            (
+                "data/custommod/painting_variant/banner.json",
+                banner_json,
+            ),
+            ("data/custommod/jukebox_song/anthem.json", anthem_json),
+            // Vanilla entries must stay zero-decompression: never stored.
+            (
+                "data/minecraft/damage_type/generic.json",
+                br#"{"message_id":"generic"}"#,
+            ),
+            // Non-self-contained synced registries are not stored either.
+            ("data/custommod/worldgen/biome/not_stored.json", b"{}"),
+        ],
+    );
+
+    let cold = load_or_extract_pack_content_registry(&root, &cache_dir)
+        .expect("cold modded-json extract");
+    assert!(!cold.cache_hit, "first run must be a cold miss");
+    let registry = &cold.registry;
+
+    // Synced ids still recorded for every entry, vanilla included.
+    assert_eq!(
+        registry.synced_registries.get("minecraft:damage_type").map(Vec::as_slice),
+        Some(
+            [
+                "custommod:plasma".to_owned(),
+                "minecraft:generic".to_owned()
+            ]
+            .as_slice()
+        )
+    );
+    assert_eq!(
+        registry
+            .synced_registries
+            .get("minecraft:painting_variant")
+            .map(Vec::as_slice),
+        Some(["custommod:banner".to_owned()].as_slice())
+    );
+
+    // Exact raw JSON bytes for the non-vanilla self-contained entries.
+    let damage = registry
+        .modded_registry_json
+        .get("minecraft:damage_type")
+        .expect("modded damage_type json stored");
+    assert_eq!(damage.get("custommod:plasma").map(Vec::as_slice), Some(plasma_json));
+    assert!(
+        !damage.contains_key("minecraft:generic"),
+        "vanilla minecraft:* entries must never be stored"
+    );
+    let painting = registry
+        .modded_registry_json
+        .get("minecraft:painting_variant")
+        .expect("modded painting_variant json stored");
+    assert_eq!(
+        painting.get("custommod:banner").map(Vec::as_slice),
+        Some(banner_json)
+    );
+    let jukebox = registry
+        .modded_registry_json
+        .get("minecraft:jukebox_song")
+        .expect("modded jukebox_song json stored");
+    assert_eq!(
+        jukebox.get("custommod:anthem").map(Vec::as_slice),
+        Some(anthem_json)
+    );
+    assert!(
+        !registry
+            .modded_registry_json
+            .contains_key("minecraft:worldgen/biome"),
+        "biome JSON must not be stored (not a self-contained registry)"
+    );
+    for entries in registry.modded_registry_json.values() {
+        for entry_id in entries.keys() {
+            assert!(
+                !entry_id.starts_with("minecraft:"),
+                "vanilla entry stored in modded map: {entry_id}"
+            );
+        }
+    }
+
+    // v5 cache file: version byte is 5 and the JSON survives the round-trip.
+    let fp = compute_pack_content_fingerprint(&root).expect("fingerprint");
+    let cache_file = cache_dir.join(format!("content-reg-{}.mchreg", hex16_str(&fp)));
+    let cache_bytes = std::fs::read(&cache_file).expect("read v5 cache file");
+    assert_eq!(cache_bytes[8], 5, "cache version byte must be 5");
+
+    let warm = load_or_extract_pack_content_registry(&root, &cache_dir)
+        .expect("warm modded-json load");
+    assert!(warm.cache_hit, "second run must hit the v5 cache");
+    assert_eq!(warm.registry.modded_registry_json, cold.registry.modded_registry_json);
+    assert_registry_fields_equal(&cold.registry, &warm.registry);
+
+    cleanup(&cache_dir);
+    cleanup(&root);
 }

@@ -90,6 +90,14 @@ pub struct PackContentRegistry {
     /// entry ids (`<ns>:<path>`) discovered purely from paths under
     /// `data/<ns>/{damage_type,worldgen/biome,...}/*.json`.
     pub synced_registries: BTreeMap<String, Vec<String>>,
+    /// Non-vanilla entries of the self-contained synced registries
+    /// (`minecraft:damage_type`, `minecraft:painting_variant`,
+    /// `minecraft:banner_pattern`, `minecraft:jukebox_song`,
+    /// `minecraft:chat_type`, `minecraft:dimension_type`):
+    /// registry id -> entry id (`<ns>:<path>`) -> raw JSON bytes,
+    /// last-writer-wins. Vanilla `minecraft:*` entries are never
+    /// stored here (zero decompression, as before).
+    pub modded_registry_json: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
     /// Unique canonical loot-table ids seen.
     pub loot_table_count: usize,
     /// `.jar` / `.zip` archives scanned.
@@ -243,6 +251,7 @@ struct Partial {
     loot_tables: BTreeSet<String>,
     block_drops: BTreeMap<String, Vec<BlockDropRule>>,
     synced_registries: BTreeMap<String, BTreeSet<String>>,
+    modded_registry_json: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
     unparseable_recipes: usize,
 }
 
@@ -264,6 +273,12 @@ impl Partial {
                 .entry(registry_id)
                 .or_default()
                 .extend(entries);
+        }
+        for (registry_id, entries) in other.modded_registry_json {
+            let slot = self.modded_registry_json.entry(registry_id).or_default();
+            for (entry_id, bytes) in entries {
+                slot.insert(entry_id, bytes);
+            }
         }
         self.unparseable_recipes += other.unparseable_recipes;
     }
@@ -399,6 +414,28 @@ const fn needs_content(kind: EntryKind) -> bool {
     matches!(kind, EntryKind::Recipe | EntryKind::Tag)
 }
 
+/// The six self-contained synced registries whose non-vanilla entries
+/// carry their full datapack JSON payload on the wire.
+pub const SELF_CONTAINED_SYNCED_REGISTRIES: [&str; 6] = [
+    "minecraft:damage_type",
+    "minecraft:painting_variant",
+    "minecraft:banner_pattern",
+    "minecraft:jukebox_song",
+    "minecraft:chat_type",
+    "minecraft:dimension_type",
+];
+
+/// Whether `(registry_id, entry_id)` is a non-vanilla entry of one of
+/// the self-contained synced registries, so its raw JSON bytes must be
+/// kept for later Network NBT conversion. Vanilla `minecraft:*`
+/// entries are excluded so base-JAR extraction stays zero-decompression.
+fn is_modded_json_entry(registry_id: &str, entry_id: &str) -> bool {
+    SELF_CONTAINED_SYNCED_REGISTRIES.contains(&registry_id)
+        && entry_id
+            .split_once(':')
+            .is_some_and(|(ns, path)| ns != "minecraft" && !path.is_empty())
+}
+
 const MAX_CONTENT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Central-directory scan of one archive's bytes. Returns `None`
@@ -465,7 +502,19 @@ fn scan_archive_bytes(jar: &[u8], out: &mut Partial) {
         } else {
             None
         };
-        if !needs_content(kind) && block_loot_id.is_none() {
+        let modded_json_target = match kind {
+            EntryKind::SyncedRegistry(registry_id) if is_modded_json_entry(registry_id, &id) => {
+                // Record the synced entry even if its JSON bytes cannot
+                // be read below; only the JSON payload is best-effort.
+                out.synced_registries
+                    .entry(registry_id.to_owned())
+                    .or_default()
+                    .insert(id.clone());
+                Some((registry_id.to_owned(), id.clone()))
+            }
+            _ => None,
+        };
+        if !needs_content(kind) && block_loot_id.is_none() && modded_json_target.is_none() {
             match kind {
                 EntryKind::Block => {
                     out.blocks.insert(id);
@@ -540,6 +589,14 @@ fn scan_archive_bytes(jar: &[u8], out: &mut Partial) {
                     && let Some(drops) = parse_block_loot_table(&entry_bytes)
                 {
                     out.block_drops.insert(block_id, drops);
+                }
+            }
+            EntryKind::SyncedRegistry(_) => {
+                if let Some((registry_id, entry_id)) = modded_json_target {
+                    out.modded_registry_json
+                        .entry(registry_id)
+                        .or_default()
+                        .insert(entry_id, entry_bytes);
                 }
             }
             _ => {}
@@ -942,10 +999,21 @@ fn scan_loose_dir(dir: &Path, out: &mut Partial) {
                 out.dimensions.insert(id);
             }
             EntryKind::SyncedRegistry(registry_id) => {
+                let keep_json = is_modded_json_entry(registry_id, &id);
                 out.synced_registries
                     .entry(registry_id.to_owned())
                     .or_default()
-                    .insert(id);
+                    .insert(id.clone());
+                if keep_json
+                    && let Ok(meta) = std::fs::metadata(&path)
+                    && meta.len() <= MAX_CONTENT_BYTES as u64
+                    && let Ok(bytes) = std::fs::read(&path)
+                {
+                    out.modded_registry_json
+                        .entry(registry_id.to_owned())
+                        .or_default()
+                        .insert(id, bytes);
+                }
             }
             EntryKind::LootTable => {
                 out.loot_tables.insert(id.clone());
@@ -1250,8 +1318,8 @@ fn ensure_cache_outside_pack(pack_or_mods_dir: &Path, cache_dir: &Path) -> Resul
 // ------------------------------------------------------------ binary codec
 
 const CACHE_MAGIC: &[u8; 8] = b"MCHREG01";
-const CACHE_VERSION: u8 = 4;
-const CACHE_HEADER_LEN: usize = 8 + 1 + 32 + 12 * 8;
+const CACHE_VERSION: u8 = 5;
+const CACHE_HEADER_LEN: usize = 8 + 1 + 32 + 13 * 8;
 const CACHE_TRAILER_LEN: usize = 8;
 
 fn mix64(mut x: u64) -> u64 {
@@ -1328,6 +1396,7 @@ fn encode_registry(
     out.extend_from_slice(&(registry.shaped_patterns.len() as u64).to_le_bytes());
     out.extend_from_slice(&(registry.block_drops.len() as u64).to_le_bytes());
     out.extend_from_slice(&(registry.synced_registries.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(registry.modded_registry_json.len() as u64).to_le_bytes());
 
     for block in &registry.blocks {
         write_str(&mut out, block);
@@ -1381,6 +1450,15 @@ fn encode_registry(
         write_varint(&mut out, entries.len() as u64);
         for entry in entries {
             write_str(&mut out, entry);
+        }
+    }
+    for (registry_id, entries) in &registry.modded_registry_json {
+        write_str(&mut out, registry_id);
+        write_varint(&mut out, entries.len() as u64);
+        for (entry_id, bytes) in entries {
+            write_str(&mut out, entry_id);
+            write_varint(&mut out, bytes.len() as u64);
+            out.extend_from_slice(bytes);
         }
     }
 
@@ -1446,6 +1524,17 @@ impl<'a> ByteReader<'a> {
             }
             shift += 7;
         }
+    }
+
+    fn bytes(&mut self) -> Result<Vec<u8>, io::Error> {
+        let len = self.varint()?;
+        if len > self.remaining() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "byte blob count exceeds remaining bytes",
+            ));
+        }
+        Ok(self.take(len)?.to_vec())
     }
 
     fn string(&mut self) -> Result<String, io::Error> {
@@ -1540,6 +1629,7 @@ fn decode_registry(
     let (patterns_len, patterns_min) = checked_count(reader.u64()?, 4)?;
     let (drops_len, drops_min) = checked_count(reader.u64()?, 2)?;
     let (synced_len, synced_min) = checked_count(reader.u64()?, 2)?;
+    let (modded_json_len, modded_json_min) = checked_count(reader.u64()?, 2)?;
 
     let total_min = blocks_min
         .checked_add(items_min)
@@ -1549,6 +1639,7 @@ fn decode_registry(
         .and_then(|v| v.checked_add(patterns_min))
         .and_then(|v| v.checked_add(drops_min))
         .and_then(|v| v.checked_add(synced_min))
+        .and_then(|v| v.checked_add(modded_json_min))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "total size overflow"))?;
     if total_min > reader.remaining() {
         return Err(io::Error::new(
@@ -1699,6 +1790,25 @@ fn decode_registry(
         synced_registries.insert(registry_id, entries);
     }
 
+    let mut modded_registry_json = BTreeMap::new();
+    for _ in 0..modded_json_len {
+        let registry_id = reader.string()?;
+        let entries_len = reader.varint()?;
+        if entries_len > reader.remaining() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "modded registry json entry count exceeds remaining bytes",
+            ));
+        }
+        let mut entries = BTreeMap::new();
+        for _ in 0..entries_len {
+            let entry_id = reader.string()?;
+            let bytes = reader.bytes()?;
+            entries.insert(entry_id, bytes);
+        }
+        modded_registry_json.insert(registry_id, entries);
+    }
+
     if reader.remaining() != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1715,6 +1825,7 @@ fn decode_registry(
         dimensions,
         block_drops,
         synced_registries,
+        modded_registry_json,
         loot_table_count,
         jars_scanned,
         unparseable_recipes,
@@ -1898,6 +2009,7 @@ pub fn extract_pack_content_registry_with_base_jars(
             .into_iter()
             .map(|(registry_id, entries)| (registry_id, entries.into_iter().collect()))
             .collect(),
+        modded_registry_json: merged.modded_registry_json,
         loot_table_count: merged.loot_tables.len(),
         jars_scanned,
         unparseable_recipes: merged.unparseable_recipes,
@@ -2156,6 +2268,13 @@ mod tests {
             synced_registries: BTreeMap::from([(
                 "minecraft:damage_type".to_string(),
                 vec!["minecraft:generic".to_string(), "ns:custom".to_string()],
+            )]),
+            modded_registry_json: BTreeMap::from([(
+                "minecraft:damage_type".to_string(),
+                BTreeMap::from([(
+                    "ns:custom".to_string(),
+                    br#"{"message_id":"custom"}"#.to_vec(),
+                )]),
             )]),
             loot_table_count: 5,
             jars_scanned: 2,

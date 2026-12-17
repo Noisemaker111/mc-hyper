@@ -45,8 +45,8 @@ use mchyper_jvmrt::mc_thunks::{McRuntime, mc_thunk_hooks};
 use mchyper_jvmrt::opt_hooks::opt_host_hooks;
 use mchyper_jvmrt::platform_loader::PlatformClassIndex;
 use mchyper_mmt::content_registry::{
-    PackContentRegistry, RecipeIndex, discover_vanilla_base_jars,
-    extract_pack_content_registry_with_base_jars,
+    PackContentRegistry, RecipeIndex, SELF_CONTAINED_SYNCED_REGISTRIES,
+    discover_vanilla_base_jars, extract_pack_content_registry_with_base_jars,
 };
 use mchyper_proto::codec::{
     BlockPos as WireBlockPos, DEFAULT_MAX_PACKET_BYTES, RawFrame, WireReader, encode_compressed_frame,
@@ -68,6 +68,7 @@ use mchyper_proto::interaction_1_21_1::{
     BlockEntityDataS2C, ContainerSetContentS2C, InteractAction, InteractEntityC2S, PlayerCommandC2S,
     SetCreativeModeSlotC2S, SwingArmC2S, WireSlot,
 };
+use mchyper_proto::json_nbt::encode_json_bytes_to_network_nbt;
 use mchyper_proto::legacy_1_12_2::{
     ChatMessage112C2S, ChatMessage112S2C, FML_HANDSHAKE_MARKER, ForgeModInfoEntry, Handshake112,
     JoinGame112S2C, KeepAlive112C2S, KeepAlive112S2C, LoginStart112C2S, LoginSuccess112S2C,
@@ -2526,14 +2527,21 @@ pub fn registry_entry_counts(registry: Option<&PackContentRegistry>) -> (usize, 
 /// desktop client, merging vanilla (`minecraft:*`) datapack registry
 /// entries discovered in `registry.synced_registries` into the matching
 /// packets. When `known_pack_vanilla` is true the client loads entry data
-/// from its bundled `minecraft:core` known pack, so appended entries carry
-/// `nbt_data: None`. Entries are never fabricated without valid NBT:
-/// non-vanilla modded entries are tracked via [`registry_entry_counts`]
-/// but not appended here because a real client rejects unknown known-pack
-/// entries with missing data.
+/// from its bundled `minecraft:core` known pack, so appended vanilla
+/// entries carry `nbt_data: None`.
+///
+/// Non-vanilla entries of the six self-contained synced registries
+/// ([`SELF_CONTAINED_SYNCED_REGISTRIES`]) are appended with real
+/// Network NBT converted from their datapack JSON, but only when the
+/// entry's namespace appears in `negotiated_namespaces` (derived
+/// structurally from the client's negotiated Configuration + Play
+/// channels). Vanilla clients negotiate no namespaces and therefore
+/// receive zero modded entries. Entries whose JSON fails NBT encoding
+/// are skipped, never fabricated, and never panic.
 pub fn build_real_1_21_1_registries(
     registry: Option<&PackContentRegistry>,
     known_pack_vanilla: bool,
+    negotiated_namespaces: &BTreeSet<String>,
 ) -> Vec<RegistryDataS2C> {
     let mut registries = if known_pack_vanilla {
         full_vanilla_1_21_1_registries_known_pack()
@@ -2565,14 +2573,84 @@ pub fn build_real_1_21_1_registries(
             }
         }
     }
+    // Negotiated-namespace modded entries with real NBT payloads.
+    let mut modded_nbt_entries = 0usize;
+    if !negotiated_namespaces.is_empty()
+        && let Some(registry) = registry
+    {
+        for packet in &mut registries {
+            if !SELF_CONTAINED_SYNCED_REGISTRIES.contains(&packet.registry_id.as_str()) {
+                continue;
+            }
+            let Some(json_entries) = registry
+                .modded_registry_json
+                .get(&packet.registry_id)
+            else {
+                continue;
+            };
+            let mut present: BTreeSet<String> = packet
+                .entries
+                .iter()
+                .map(|entry| entry.id.clone())
+                .collect();
+            for (entry_id, json_bytes) in json_entries {
+                if present.contains(entry_id) {
+                    continue;
+                }
+                let Some((namespace, _path)) = entry_id.split_once(':') else {
+                    continue;
+                };
+                if !negotiated_namespaces.contains(namespace) {
+                    continue;
+                }
+                let Ok(nbt_bytes) = encode_json_bytes_to_network_nbt(json_bytes) else {
+                    continue;
+                };
+                packet.entries.push(RegistryEntry {
+                    id: entry_id.clone(),
+                    nbt_data: Some(nbt_bytes),
+                });
+                present.insert(entry_id.clone());
+                modded_nbt_entries += 1;
+            }
+        }
+    }
     let total_entries: usize = registries.iter().map(|packet| packet.entries.len()).sum();
     trace_wire(format!(
-        "registries_1_21_1 count={} total_entries={} synced_from_jar={}",
+        "registries_1_21_1 count={} total_entries={} synced_from_jar={} modded_nbt_entries={}",
         registries.len(),
         total_entries,
-        synced_from_jar
+        synced_from_jar,
+        modded_nbt_entries
     ));
     registries
+}
+
+/// Derives negotiated namespaces structurally from a connection's
+/// Configuration + Play channels (e.g. `"<ns>:sync"` ->
+/// `"<ns>"`), including every component of a structured
+/// NeoForge negotiation query. No channel names are hardcoded.
+fn negotiated_namespaces(conn: &ConnState) -> BTreeSet<String> {
+    let mut namespaces = BTreeSet::new();
+    for channel in &conn.negotiated_channels {
+        if let Some((namespace, _rest)) = channel.split_once(':')
+            && !namespace.is_empty()
+        {
+            namespaces.insert(namespace.to_owned());
+        }
+    }
+    if let Some(query) = &conn.neoforge_query {
+        for (_, components) in &query.by_protocol {
+            for component in components {
+                if let Some((namespace, _rest)) = component.id.split_once(':')
+                    && !namespace.is_empty()
+                {
+                    namespaces.insert(namespace.to_owned());
+                }
+            }
+        }
+    }
+    namespaces
 }
 
 /// Builds the 1.21.1 Configuration `UpdateTagsS2C` from the extracted
@@ -3198,8 +3276,12 @@ fn send_configuration_registries_and_finish(
     conn: &mut ConnState,
 ) -> bool {
     if settings.desktop_join && conn.known_pack_vanilla && conn.saw_real_client_config {
-        let registries =
-            build_real_1_21_1_registries(settings.content_registry.as_deref(), true);
+        let namespaces = negotiated_namespaces(conn);
+        let registries = build_real_1_21_1_registries(
+            settings.content_registry.as_deref(),
+            true,
+            &namespaces,
+        );
         for registry in &registries {
             if !conn.writer.send(registry) {
                 return false;
@@ -3216,8 +3298,9 @@ fn send_configuration_registries_and_finish(
             .writer
             .send(&mchyper_proto::packets::FinishConfiguration);
     }
+    let namespaces = negotiated_namespaces(conn);
     let registries = if settings.desktop_join {
-        build_real_1_21_1_registries(settings.content_registry.as_deref(), false)
+        build_real_1_21_1_registries(settings.content_registry.as_deref(), false, &namespaces)
     } else {
         minimal_vanilla_1_21_1_registries()
     };

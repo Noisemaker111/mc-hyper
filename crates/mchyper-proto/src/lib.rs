@@ -7,6 +7,7 @@ pub mod codec;
 pub mod era_anchors;
 pub mod gameplay_1_21_1;
 pub mod interaction_1_21_1;
+pub mod json_nbt;
 pub mod legacy_1_12_2;
 pub mod loopback;
 pub mod modded_sync;

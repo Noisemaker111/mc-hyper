@@ -21,7 +21,13 @@ use mchyper_proto::packets::{
     LoginAcknowledged, LoginStart, LoginSuccess, Packet, ProtocolVersion, SetCenterChunk,
     SetCompression, SynchronizePlayerPosition,
 };
+use mchyper_proto::json_nbt::encode_json_bytes_to_network_nbt;
+use mchyper_proto::neoforge_1_21_1::{
+    CHANNEL_COMMON_REGISTER, CHANNEL_COMMON_VERSION, CHANNEL_NEOFORGE_NETWORK,
+    CHANNEL_NEOFORGE_REGISTER, ModdedNetworkComponent, ModdedNetworkQueryPayload, PacketFlow,
+};
 use mchyper_proto::plugin_channel::CustomPayloadPacket;
+use mchyper_proto::vanilla_1_21_1::validate_anonymous_nbt;
 use mchyper_proto::recipe_1_21_1::{Recipe1211, UpdateRecipes1211S2C};
 use mchyper_proto::vanilla_1_21_1::{
     ChunkBatchFinishedS2C, ChunkBatchStartS2C, GameEventS2C, PlayKeepAliveS2C, RegistryDataS2C,
@@ -188,6 +194,15 @@ impl DesktopClient {
         let frame = self.read_raw();
         assert_eq!(frame.packet_id, P::ID, "packet id mismatch");
         P::decode(&frame.payload).expect("decode packet")
+    }
+
+    fn read_custom(&mut self) -> CustomPayloadPacket {
+        let frame = self.read_raw();
+        assert_eq!(
+            frame.packet_id, CONFIG_CUSTOM_PAYLOAD_S2C_ID,
+            "expected a Configuration CustomPayloadS2C"
+        );
+        CustomPayloadPacket::decode(&frame.payload).expect("decode server custom payload")
     }
 }
 
@@ -498,6 +513,184 @@ fn real_config_client_receives_exact_jar_ingested_tags_and_recipes() {
             assert_eq!(smelt.result.count, 1);
         }
         other => panic!("expected smelting recipe, got {other:?}"),
+    }
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ------------------------------------------------------------ R8 modded NBT sync
+
+fn login_to_configuration(
+    client: &mut DesktopClient,
+    addr: SocketAddr,
+    name: &str,
+    uuid_byte: u8,
+) -> Vec<mchyper_proto::vanilla_1_21_1::KnownPack> {
+    client.send(&Handshake {
+        protocol_version: ProtocolVersion::V1_21_1.get(),
+        server_addr: "127.0.0.1".to_owned(),
+        server_port: addr.port(),
+        next_state: 2,
+    });
+    let uuid = [uuid_byte; 16];
+    client.send(&LoginStart {
+        name: name.to_owned(),
+        uuid,
+    });
+    let compression: SetCompression = client.read_typed();
+    assert_eq!(compression.threshold, 256);
+    client.threshold = Some(compression.threshold);
+    let success: LoginSuccess = client.read_typed();
+    assert_eq!((success.uuid, success.username.as_str()), (uuid, name));
+    client.send(&LoginAcknowledged);
+    let packs: SelectKnownPacksS2C = client.read_typed();
+    assert!(!packs.packs.is_empty(), "known packs must be offered");
+    packs.packs
+}
+
+fn read_all_registries(client: &mut DesktopClient) -> Vec<RegistryDataS2C> {
+    let mut packets = Vec::new();
+    for _ in 0..11 {
+        packets.push(client.read_typed::<RegistryDataS2C>());
+    }
+    let _tags: UpdateTagsS2C = client.read_typed();
+    let _finish: FinishConfiguration = client.read_typed();
+    packets
+}
+
+#[test]
+fn neoforge_client_negotiating_custommod_receives_modded_nbt_vanilla_client_does_not() {
+    let root = temp_root("modded-nbt");
+    let base_dir = root.join("base");
+    std::fs::create_dir_all(&base_dir).expect("create base dir");
+    let plasma_json: &[u8] =
+        br#"{"message_id":"plasma","scaling":"when_caused_by_living_non_player","exhaustion":0.25}"#;
+    write_stored_zip(
+        &base_dir.join("server-mojang.jar"),
+        &[(
+            "data/minecraft/damage_type/generic.json",
+            br#"{"message_id":"generic"}"#,
+        )],
+    );
+    write_stored_zip(
+        &root.join("mods").join("custommod.jar"),
+        &[("data/custommod/damage_type/plasma.json", plasma_json)],
+    );
+
+    let registry = extract_pack_content_registry_with_base_jars(
+        &root,
+        std::slice::from_ref(&base_dir.join("server-mojang.jar")),
+    )
+    .expect("extract base + mod registry");
+    assert_eq!(
+        registry
+            .modded_registry_json
+            .get("minecraft:damage_type")
+            .and_then(|entries| entries.get("custommod:plasma"))
+            .map(Vec::as_slice),
+        Some(plasma_json),
+        "raw modded JSON must be extracted exactly"
+    );
+    let expected_nbt = encode_json_bytes_to_network_nbt(plasma_json).expect("encode plasma json");
+
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        content_registry: Some(Arc::new(registry)),
+        ..VanillaSessionConfig::default()
+    })
+    .expect("start vanilla session server");
+    let addr = server.addr();
+
+    // --- NeoForge client negotiating `custommod:sync` (Play channel).
+    {
+        let mut client = DesktopClient::connect(addr);
+        let packs = login_to_configuration(&mut client, addr, "ModdedNbtSteve", 61);
+        client.send_raw(
+            CONFIG_CUSTOM_PAYLOAD_C2S_ID,
+            &brand_payload("neoforge").encode(),
+        );
+        let query = client.read_custom();
+        assert_eq!(query.channel, CHANNEL_NEOFORGE_REGISTER);
+        assert_eq!(query.data, vec![0x00]);
+
+        let client_query = ModdedNetworkQueryPayload::from_configuration_and_play(
+            vec![],
+            vec![ModdedNetworkComponent::new(
+                "custommod:sync",
+                "1",
+                Some(PacketFlow::Clientbound),
+                true,
+            )],
+        );
+        client.send_raw(
+            CONFIG_CUSTOM_PAYLOAD_C2S_ID,
+            &client_query.to_custom_payload().encode(),
+        );
+        assert_eq!(client.read_custom().channel, CHANNEL_NEOFORGE_NETWORK);
+        assert_eq!(client.read_custom().channel, CHANNEL_COMMON_VERSION);
+        assert_eq!(client.read_custom().channel, CHANNEL_COMMON_REGISTER);
+
+        assert!(
+            server
+                .negotiated_channels()
+                .contains(&"custommod:sync".to_owned()),
+            "custommod:sync must be recorded as negotiated: {:?}",
+            server.negotiated_channels()
+        );
+
+        client.send(&SelectKnownPacksC2S { packs });
+        let packets = read_all_registries(&mut client);
+        let damage = packets
+            .iter()
+            .find(|packet| packet.registry_id == "minecraft:damage_type")
+            .expect("damage_type registry packet");
+        let plasma_entries: Vec<_> = damage
+            .entries
+            .iter()
+            .filter(|entry| entry.id == "custommod:plasma")
+            .collect();
+        assert_eq!(plasma_entries.len(), 1, "exactly one custommod:plasma entry");
+        let nbt = plasma_entries[0]
+            .nbt_data
+            .as_ref()
+            .expect("modded entry must carry real NBT data");
+        assert!(!nbt.is_empty(), "modded NBT must be non-empty");
+        assert_eq!(nbt.first(), Some(&0x0A), "Network NBT root tag");
+        assert_eq!(nbt.last(), Some(&0x00), "Network NBT root terminator");
+        assert_eq!(nbt.as_slice(), expected_nbt.as_slice(), "exact JSON->NBT bytes");
+        validate_anonymous_nbt(nbt).expect("valid anonymous network NBT");
+    }
+
+    // --- Vanilla client (no `custommod` channel): zero modded entries.
+    {
+        let mut client = DesktopClient::connect(addr);
+        let packs = login_to_configuration(&mut client, addr, "VanillaNbtSteve", 62);
+        client.send_raw(
+            CONFIG_CUSTOM_PAYLOAD_C2S_ID,
+            &brand_payload("vanilla").encode(),
+        );
+        client.send(&SelectKnownPacksC2S { packs });
+        let packets = read_all_registries(&mut client);
+        let damage = packets
+            .iter()
+            .find(|packet| packet.registry_id == "minecraft:damage_type")
+            .expect("damage_type registry packet");
+        assert!(
+            !damage.entries.iter().any(|entry| entry.id == "custommod:plasma"),
+            "vanilla client must NOT receive custommod:plasma: {:?}",
+            damage.entries.iter().map(|e| &e.id).collect::<Vec<_>>()
+        );
+        for packet in &packets {
+            for entry in &packet.entries {
+                assert_ne!(entry.id, "custommod:plasma");
+                if let Some(nbt) = &entry.nbt_data {
+                    assert!(
+                        !nbt.windows(6).any(|w| w == b"plasma"),
+                        "vanilla client must not receive plasma NBT anywhere"
+                    );
+                }
+            }
+        }
     }
 
     server.shutdown();
