@@ -16,7 +16,7 @@
 //! live in the in-memory world overlay for the session; pack mode does
 //! not save back into the existing folder.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
@@ -54,6 +54,98 @@ use crate::world_store::WorldStore;
 pub const DROPIN_SPAWN_SEED: u64 = 0x5EED_1211;
 /// Chunk radius generated/streamed around spawn for a fresh world.
 pub const DROPIN_SPAWN_RADIUS: i32 = 2;
+
+/// Structurally discovers per-item server config names without rescanning
+/// mod jars: collects `<prefix>_` patterns observed in nested
+/// `<pack>/config/<dir>/<prefix>_*.toml` files (skipping client, common,
+/// and startup configs), then maps every registry item `<ns>:<path>` whose
+/// path starts with an observed prefix to `<ns>/<path>.toml`.
+pub fn discover_dynamic_item_server_configs(
+    pack_dir: &Path,
+    registry: &PackContentRegistry,
+) -> Vec<String> {
+    let mut prefixes = BTreeSet::new();
+    collect_nested_config_prefixes(&pack_dir.join("config"), &mut prefixes);
+    if prefixes.is_empty() || registry.items.is_empty() {
+        return Vec::new();
+    }
+    let mut configs = BTreeSet::new();
+    for item in &registry.items {
+        let Some((namespace, path)) = item.split_once(':') else {
+            continue;
+        };
+        if namespace.is_empty()
+            || path.is_empty()
+            || !prefixes
+                .iter()
+                .any(|prefix| path.starts_with(prefix.as_str()))
+        {
+            continue;
+        }
+        configs.insert(format!("{namespace}/{path}.toml"));
+    }
+    configs.into_iter().collect()
+}
+
+fn collect_nested_config_prefixes(config_dir: &Path, out: &mut BTreeSet<String>) {
+    let Ok(entries) = std::fs::read_dir(config_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk_nested_config_prefixes(&path, 1, out);
+        }
+    }
+}
+
+fn walk_nested_config_prefixes(dir: &Path, depth: usize, out: &mut BTreeSet<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if depth < 4 {
+                walk_nested_config_prefixes(&path, depth + 1, out);
+            }
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        let Some(file_name) = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let lower = file_name.to_ascii_lowercase();
+        let Some(stem) = lower.strip_suffix(".toml") else {
+            continue;
+        };
+        if is_non_server_config_stem(stem) {
+            continue;
+        }
+        let Some(prefix_end) = stem.find('_') else {
+            continue;
+        };
+        if prefix_end == 0 || prefix_end + 1 >= stem.len() {
+            continue;
+        }
+        out.insert(stem[..=prefix_end].to_owned());
+    }
+}
+
+fn is_non_server_config_stem(stem: &str) -> bool {
+    matches!(stem, "client" | "common" | "startup")
+        || stem.ends_with("-client")
+        || stem.ends_with("_client")
+        || stem.ends_with("-common")
+        || stem.ends_with("_common")
+        || stem.ends_with("-startup")
+        || stem.ends_with("_startup")
+}
 
 /// Parsed subset of a standard `server.properties` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1817,6 +1909,7 @@ fn start_dropin_core(
     let content_blocks = content_registry.blocks.len();
     let content_items = content_registry.items.len();
     let content_recipes = content_registry.recipes.len();
+    let extra_server_configs = discover_dynamic_item_server_configs(dir, &content_registry);
     // Live plugin bridge: parse plugins/*.jar read-only, resolve
     // load order, register commands into the vanilla session.
     let (loaded_plugins, plugin_commands) = load_pack_plugin_commands(dir);
@@ -1842,6 +1935,7 @@ fn start_dropin_core(
         live_tick_interval_ms: options.live_tick_interval_ms,
         survival_broadcasts: false,
         mod_jars: options.mod_jars.clone(),
+        extra_server_configs,
     };
     let server =
         VanillaSessionServer::start_with_config(config).map_err(|error| error.to_string())?;

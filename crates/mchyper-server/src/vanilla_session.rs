@@ -103,7 +103,7 @@ use mchyper_proto::vanilla_1_21_1::{
     RegistryDataS2C, SelectKnownPacksC2S, SelectKnownPacksS2C, SetDefaultSpawnPositionS2C,
     SetHeldItemS2C, SystemChatMessageS2C, TagEntry, UpdateTagsS2C, UseItemOnC2S,
     VanillaPlayLoginS2C, full_vanilla_1_21_1_registries, full_vanilla_1_21_1_registries_known_pack,
-    minimal_vanilla_1_21_1_registries,
+    minimal_vanilla_1_21_1_registries, vanilla_1_21_1_core_gameplay_tags,
 };
 use mchyper_proto::wire_1_20_1::{
     ChatCommand763C2S, FML3_HANDSHAKE_MARKER, Forge763ModEntry, KeepAlive763C2S, KeepAlive763S2C,
@@ -408,6 +408,10 @@ pub struct VanillaSessionConfig {
     /// Mod `.jar` paths loaded on startup into the live block-entity
     /// ticker (`ModBeTicker`). Empty by default.
     pub mod_jars: Vec<PathBuf>,
+    /// Additional structurally discovered server config names (e.g.
+    /// `"<ns>/<item>.toml"`) seeded with minimal `b"\n"` defaults during
+    /// NeoForge config sync. Real on-disk files always take precedence.
+    pub extra_server_configs: Vec<String>,
 }
 
 impl Default for VanillaSessionConfig {
@@ -428,6 +432,7 @@ impl Default for VanillaSessionConfig {
             live_tick_interval_ms: None,
             survival_broadcasts: false,
             mod_jars: Vec::new(),
+            extra_server_configs: Vec::new(),
         }
     }
 }
@@ -451,6 +456,9 @@ struct SessionSettings {
     /// Original configured pack/world directory (`None` for a generated
     /// temp world); used to discover on-disk server configs.
     configured_world_dir: Option<PathBuf>,
+    /// Structurally derived additional server config names seeded with
+    /// minimal defaults when no on-disk file exists.
+    extra_server_configs: Vec<String>,
     own_world: bool,
     region_dir: PathBuf,
     flush_lock: Arc<Mutex<()>>,
@@ -1259,6 +1267,7 @@ impl VanillaSessionServer {
             survival_broadcasts: config.survival_broadcasts,
             world_dir: world_dir.clone(),
             configured_world_dir: config.world_dir.clone(),
+            extra_server_configs: config.extra_server_configs.clone(),
             own_world,
             region_dir: region_dir.clone(),
             flush_lock: Arc::clone(&flush_lock),
@@ -2642,7 +2651,8 @@ fn read_server_toml_tree(root: &Path, include_all_top_level: bool) -> Vec<(Strin
 /// registry, then real on-disk server `.toml` files from
 /// `<world_dir>/../config/` (top-level `*-server.toml` + nested
 /// non-client/common/startup `.toml`), `<world_dir>/../defaultconfigs/`,
-/// and `<world_dir>/serverconfig/` (highest precedence).
+/// `<world_dir>/../serverconfig/`, and `<world_dir>/serverconfig/`
+/// (highest precedence).
 fn discover_neoforge_config_payloads(
     settings: &SessionSettings,
     query: &ModdedNetworkQueryPayload,
@@ -2661,12 +2671,18 @@ fn discover_neoforge_config_payloads(
             .entry(format!("{namespace}-server.toml"))
             .or_insert_with(|| b"\n".to_vec());
     }
+    for name in &settings.extra_server_configs {
+        configs.entry(name.clone()).or_insert_with(|| b"\n".to_vec());
+    }
     if let Some(configured_world_dir) = settings.configured_world_dir.as_deref() {
         if let Some(parent) = configured_world_dir.parent() {
             for (name, bytes) in read_server_toml_tree(&parent.join("config"), false) {
                 configs.insert(name, bytes);
             }
             for (name, bytes) in read_server_toml_tree(&parent.join("defaultconfigs"), false) {
+                configs.insert(name, bytes);
+            }
+            for (name, bytes) in read_server_toml_tree(&parent.join("serverconfig"), true) {
                 configs.insert(name, bytes);
             }
         }
@@ -2789,9 +2805,7 @@ fn send_configuration_registries_and_finish(
                 return false;
             }
         }
-        if !conn.writer.send(&UpdateTagsS2C {
-            registries: Vec::new(),
-        }) {
+        if !conn.writer.send(&vanilla_1_21_1_core_gameplay_tags()) {
             return false;
         }
         conn.phase = Phase::AwaitFinishAck;
@@ -2810,7 +2824,12 @@ fn send_configuration_registries_and_finish(
             return false;
         }
     }
-    if !conn.writer.send(&update_tags()) {
+    let tags = if conn.saw_real_client_config {
+        vanilla_1_21_1_core_gameplay_tags()
+    } else {
+        update_tags()
+    };
+    if !conn.writer.send(&tags) {
         return false;
     }
     conn.phase = Phase::AwaitFinishAck;

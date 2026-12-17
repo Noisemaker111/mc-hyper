@@ -150,7 +150,7 @@ fn login_to_configuration(
     packs.packs
 }
 
-fn read_registries_tags_finish(client: &mut Client) {
+fn read_registries_tags_finish(client: &mut Client) -> UpdateTagsS2C {
     for _ in 0..11 {
         let registry: RegistryDataS2C = client.read_typed();
         assert!(
@@ -159,8 +159,9 @@ fn read_registries_tags_finish(client: &mut Client) {
             registry.registry_id
         );
     }
-    let _tags: UpdateTagsS2C = client.read_typed();
+    let tags: UpdateTagsS2C = client.read_typed();
     let _finish: FinishConfiguration = client.read_typed();
+    tags
 }
 
 /// Reads the exact desktop Play join burst and returns the sync packet.
@@ -544,11 +545,18 @@ fn disk_server_configs_are_synced_with_real_bytes() {
     let pack_root = std::env::temp_dir().join(unique);
     let pack_world = pack_root.join("world");
     let serverconfig = pack_world.join("serverconfig");
+    let pack_serverconfig = pack_root.join("serverconfig");
     let defaultconfigs = pack_root.join("defaultconfigs");
     let config_subdir = pack_root.join("config").join("SubMod");
     std::fs::create_dir_all(&serverconfig).expect("create serverconfig");
+    std::fs::create_dir_all(&pack_serverconfig).expect("create pack serverconfig");
     std::fs::create_dir_all(&defaultconfigs).expect("create defaultconfigs");
     std::fs::create_dir_all(&config_subdir).expect("create config subdir");
+    std::fs::write(
+        pack_serverconfig.join("root-only-server.toml"),
+        b"source = \"pack-root-serverconfig\"\n",
+    )
+    .expect("write pack-root serverconfig file");
     // Serverconfig overrides defaultconfigs for the same file name.
     std::fs::write(
         serverconfig.join("mymod-server.toml"),
@@ -617,9 +625,10 @@ fn disk_server_configs_are_synced_with_real_bytes() {
     let _register = client.read_custom();
 
     // Query-derived `mymod-server.toml` + disk `other-server.toml` +
-    // nested `SubMod/general.toml` + `neoforge-server.toml`: four config files total.
+    // pack-root `root-only-server.toml` + nested `SubMod/general.toml` +
+    // `neoforge-server.toml`: five config files total.
     let mut synced_configs = std::collections::BTreeMap::new();
-    for _ in 0..4 {
+    for _ in 0..5 {
         let config_file = client.read_custom();
         assert_eq!(config_file.channel, CHANNEL_NEOFORGE_CONFIG_FILE);
         let parsed = ConfigFilePayload::decode(&config_file.data).expect("decode config_file");
@@ -642,6 +651,13 @@ fn disk_server_configs_are_synced_with_real_bytes() {
         synced_configs.get("SubMod/general.toml").map(Vec::as_slice),
         Some(b"source = \"nested-config\"\n".as_slice()),
         "nested server config must sync with forward slashes: {synced_configs:?}"
+    );
+    assert_eq!(
+        synced_configs
+            .get("root-only-server.toml")
+            .map(Vec::as_slice),
+        Some(b"source = \"pack-root-serverconfig\"\n".as_slice()),
+        "pack-root serverconfig must sync: {synced_configs:?}"
     );
     assert!(!synced_configs.contains_key("SubMod/client.toml"));
     assert!(!synced_configs.contains_key("SubMod/common.toml"));
@@ -742,4 +758,218 @@ fn malformed_neoforge_register_payload_does_not_crash_server() {
     );
     let _ = chunk_count;
     server.shutdown();
+}
+
+#[test]
+fn extra_server_configs_sync_defaults_and_disk_overrides() {
+    let unique = format!(
+        "mchyper-neoforge-extra-config-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let pack_root = std::env::temp_dir().join(unique);
+    let pack_world = pack_root.join("world");
+    let nested_config = pack_root.join("config").join("myns");
+    std::fs::create_dir_all(&pack_world).expect("create world");
+    std::fs::create_dir_all(&nested_config).expect("create nested config dir");
+    std::fs::write(nested_config.join("item_disk.toml"), b"value = 42\n")
+        .expect("write disk override");
+
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        world_dir: Some(pack_world),
+        read_only_pack: true,
+        extra_server_configs: vec![
+            "myns/item_alpha.toml".to_owned(),
+            "myns/item_disk.toml".to_owned(),
+        ],
+        ..VanillaSessionConfig::default()
+    })
+    .expect("start server");
+    let addr = server.addr();
+    let chunk_count = server.chunk_packets().len();
+    assert!(chunk_count > 0);
+    let mut client = Client::connect(addr);
+    let packs = login_to_configuration(&mut client, addr, "ExtraConfigSteve", 36);
+
+    client.send_custom(&brand_payload("neoforge"));
+    let query = client.read_custom();
+    assert_eq!(query.channel, CHANNEL_NEOFORGE_REGISTER);
+    let client_query = ModdedNetworkQueryPayload::from_configuration_and_play(
+        vec![component(
+            "neoforge:config_file",
+            "1",
+            Some(PacketFlow::Clientbound),
+            true,
+        )],
+        vec![],
+    );
+    client.send_custom(&client_query.to_custom_payload());
+
+    let network = client.read_custom();
+    assert_eq!(network.channel, CHANNEL_NEOFORGE_NETWORK);
+    let version = client.read_custom();
+    assert_eq!(version.channel, CHANNEL_COMMON_VERSION);
+    let register = client.read_custom();
+    assert_eq!(register.channel, CHANNEL_COMMON_REGISTER);
+
+    let mut synced_configs = std::collections::BTreeMap::new();
+    for _ in 0..3 {
+        let config_file = client.read_custom();
+        assert_eq!(config_file.channel, CHANNEL_NEOFORGE_CONFIG_FILE);
+        let parsed = ConfigFilePayload::decode(&config_file.data).expect("decode config_file");
+        synced_configs.insert(parsed.file_name, parsed.contents);
+    }
+    assert_eq!(
+        synced_configs
+            .get("myns/item_alpha.toml")
+            .map(Vec::as_slice),
+        Some(b"\n".as_slice()),
+        "absent extra server config must sync minimal default bytes: {synced_configs:?}"
+    );
+    assert_eq!(
+        synced_configs.get("myns/item_disk.toml").map(Vec::as_slice),
+        Some(b"value = 42\n".as_slice()),
+        "real on-disk bytes must win over the minimal default: {synced_configs:?}"
+    );
+    assert_eq!(
+        synced_configs
+            .get("neoforge-server.toml")
+            .map(Vec::as_slice),
+        Some(b"\n".as_slice())
+    );
+
+    client.send(&SelectKnownPacksC2S { packs });
+    let _tags = read_registries_tags_finish(&mut client);
+    client.send(&AcknowledgeFinishConfiguration);
+    let _sync = read_play_burst(&mut client, chunk_count);
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&pack_root);
+}
+
+#[test]
+fn real_config_client_receives_rich_1_21_1_gameplay_tags() {
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig::default())
+        .expect("start server");
+    let addr = server.addr();
+    let chunk_count = server.chunk_packets().len();
+    assert!(chunk_count > 0);
+    let mut client = Client::connect(addr);
+    let packs = login_to_configuration(&mut client, addr, "RichTagsSteve", 37);
+
+    client.send_custom(&brand_payload("neoforge"));
+    let query = client.read_custom();
+    assert_eq!(query.channel, CHANNEL_NEOFORGE_REGISTER);
+    let client_query = ModdedNetworkQueryPayload::from_configuration_and_play(
+        vec![component(
+            "neoforge:config_file",
+            "1",
+            Some(PacketFlow::Clientbound),
+            true,
+        )],
+        vec![],
+    );
+    client.send_custom(&client_query.to_custom_payload());
+    let network = client.read_custom();
+    assert_eq!(network.channel, CHANNEL_NEOFORGE_NETWORK);
+    let version = client.read_custom();
+    assert_eq!(version.channel, CHANNEL_COMMON_VERSION);
+    let register = client.read_custom();
+    assert_eq!(register.channel, CHANNEL_COMMON_REGISTER);
+    let config_file = client.read_custom();
+    assert_eq!(config_file.channel, CHANNEL_NEOFORGE_CONFIG_FILE);
+
+    client.send(&SelectKnownPacksC2S { packs });
+    let tags = read_registries_tags_finish(&mut client);
+    let registry_entries = |registry: &str| {
+        tags.registries
+            .iter()
+            .find(|(name, _)| name == registry)
+            .map(|(_, entries)| entries.as_slice())
+            .unwrap_or_else(|| panic!("missing tag registry {registry}: {:?}", tags.registries))
+    };
+
+    let block_tags = registry_entries("minecraft:block");
+    let pickaxe = block_tags
+        .iter()
+        .find(|entry| entry.name == "minecraft:mineable/pickaxe")
+        .unwrap_or_else(|| panic!("missing mineable/pickaxe block tag: {block_tags:?}"));
+    assert!(!pickaxe.ids.is_empty(), "pickaxe tag must carry block ids");
+
+    let item_tags = registry_entries("minecraft:item");
+    for tag_name in ["minecraft:planks", "minecraft:coals"] {
+        let entry = item_tags
+            .iter()
+            .find(|entry| entry.name == tag_name)
+            .unwrap_or_else(|| panic!("missing {tag_name} item tag: {item_tags:?}"));
+        assert!(!entry.ids.is_empty(), "{tag_name} must carry item ids");
+    }
+
+    let fluid_tags = registry_entries("minecraft:fluid");
+    let water = fluid_tags
+        .iter()
+        .find(|entry| entry.name == "minecraft:water")
+        .unwrap_or_else(|| panic!("missing water fluid tag: {fluid_tags:?}"));
+    assert_eq!(water.ids, vec![1, 2]);
+    let lava = fluid_tags
+        .iter()
+        .find(|entry| entry.name == "minecraft:lava")
+        .unwrap_or_else(|| panic!("missing lava fluid tag: {fluid_tags:?}"));
+    assert_eq!(lava.ids, vec![3, 4]);
+
+    client.send(&AcknowledgeFinishConfiguration);
+    let _sync = read_play_burst(&mut client, chunk_count);
+    server.shutdown();
+}
+
+#[test]
+fn structural_nested_config_prefix_discovery_maps_registry_items() {
+    let unique = format!(
+        "mchyper-structural-config-prefix-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let pack_root = std::env::temp_dir().join(unique);
+    let addon_dir = pack_root.join("config").join("nested");
+    let skipped_dir = pack_root.join("config").join("skip_only");
+    std::fs::create_dir_all(&addon_dir).expect("create nested config dir");
+    std::fs::create_dir_all(&skipped_dir).expect("create skipped config dir");
+    // Nested `<prefix>_*.toml` observes `item_`; top-level files do not.
+    std::fs::write(addon_dir.join("item_alpha_extra.toml"), b"a = 1\n")
+        .expect("write nested prefix config");
+    std::fs::write(addon_dir.join("item_delta.toml"), b"d = 4\n")
+        .expect("write nested prefix config");
+    std::fs::write(pack_root.join("config").join("top_alpha.toml"), b"t = 1\n")
+        .expect("write top-level config");
+    // Client configs are ignored, so `clientonly_` is never observed.
+    std::fs::write(skipped_dir.join("clientonly_client.toml"), b"c = 1\n")
+        .expect("write skipped client config");
+
+    let registry = mchyper_mmt::content_registry::PackContentRegistry {
+        items: vec![
+            "myns:item_alpha".to_owned(),
+            "myns:item_delta".to_owned(),
+            "myns:item_other".to_owned(),
+            "myns:other_thing".to_owned(),
+            "myns:top_alpha".to_owned(),
+            "myns:clientonly_one".to_owned(),
+        ],
+        ..mchyper_mmt::content_registry::PackContentRegistry::default()
+    };
+    let discovered = mchyper_server::pack_runner::discover_dynamic_item_server_configs(
+        &pack_root, &registry,
+    );
+    assert_eq!(
+        discovered,
+        vec![
+            "myns/item_alpha.toml".to_owned(),
+            "myns/item_delta.toml".to_owned(),
+            "myns/item_other.toml".to_owned(),
+        ],
+        "only registry items sharing an observed nested prefix become server configs"
+    );
+    let _ = std::fs::remove_dir_all(&pack_root);
 }
