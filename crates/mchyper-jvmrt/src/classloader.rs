@@ -199,6 +199,10 @@ pub struct CapturedLambda {
     pub name: String,
     /// Target method descriptor.
     pub descriptor: String,
+    /// Single-abstract-method name declared by the `invokedynamic` call site.
+    pub sam_name: String,
+    /// Functional interface internal name returned by the `invokedynamic` call site.
+    pub interface_name: String,
     /// Method-handle reference kind byte.
     pub ref_kind: u8,
     /// Arguments captured by the `invokedynamic` site.
@@ -263,7 +267,7 @@ pub struct LoadedClass {
 }
 
 /// Per-frame bytecode step budget; exceeding it fails closed.
-const STEP_LIMIT: u64 = 1_000_000;
+const STEP_LIMIT: u64 = 2_000_000;
 /// First class id handed to loader-defined classes.
 /// Primitive-array `ClassId`s so JVM `instanceof [B` / `[S` / `[I` / `[J`
 /// (e.g. Guava `CompactHashing`, JDK `Arrays`) distinguish array element types.
@@ -1941,6 +1945,11 @@ impl ModClassLoader {
         if let Ok(concrete) = self.concrete_class_of(handle, rt) {
             candidates.extend(self.chain_top_down(&concrete));
         }
+        if let Some(lambda) = self.lambdas.get(&handle)
+            && !lambda.interface_name.is_empty()
+        {
+            candidates.push(lambda.interface_name.clone());
+        }
         if let Some(class_id) = rt.heap.class_id_of(handle) {
             candidates.extend(
                 Self::shim_class_names(class_id)
@@ -2878,9 +2887,16 @@ impl ModClassLoader {
             if candidate == "java/util/Iterator" && class_id != Some(SHIM_CLASS_ITERATOR) {
                 continue;
             }
+            if candidate == "java/util/stream/Stream" && class_id != Some(SHIM_CLASS_STREAM) {
+                continue;
+            }
             if matches!(
                 candidate,
-                "java/util/Map" | "java/util/Set" | "java/util/Collection" | "java/util/List"
+                "java/util/Map"
+                    | "java/util/Set"
+                    | "java/util/Collection"
+                    | "java/util/List"
+                    | "java/lang/Iterable"
             ) && class_id.is_some_and(|id| id.0 >= FIRST_CUSTOM_CLASS_ID)
                 && !self.has_shim_init(concrete)
             {
@@ -3048,6 +3064,42 @@ impl ModClassLoader {
                 return Some((class_name, method.clone()));
             }
             current = class.super_name.clone();
+        }
+        None
+    }
+
+    /// Finds a concrete (non-abstract) default method across `start_class`,
+    /// its superclasses, and all transitively implemented interfaces.
+    fn find_interface_default_method(
+        &mut self,
+        start_class: &str,
+        method_name: &str,
+        descriptor: &str,
+    ) -> Option<(String, MethodCode)> {
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        queue.push_back(start_class.to_owned());
+        while let Some(class_name) = queue.pop_front() {
+            if !visited.insert(class_name.clone()) {
+                continue;
+            }
+            let _ = self.ensure_class_loaded(&class_name);
+            let Some(class) = self.classes.get(&class_name) else {
+                continue;
+            };
+            if let Some(method) = class
+                .methods
+                .iter()
+                .find(|m| m.name == method_name && m.descriptor == descriptor && !m.code.is_empty())
+            {
+                return Some((class_name, method.clone()));
+            }
+            if let Some(super_name) = &class.super_name {
+                queue.push_back(super_name.clone());
+            }
+            for interface in &class.interfaces {
+                queue.push_back(interface.clone());
+            }
         }
         None
     }
@@ -3564,7 +3616,27 @@ impl ModClassLoader {
             && let Some(JValue::Ref(handle)) = receiver
             && let Some(lambda) = self.lambdas.get(&handle).cloned()
         {
-            return self.invoke_captured_lambda(lambda, args, rt);
+            if lambda.sam_name.is_empty() || name == lambda.sam_name {
+                return self.invoke_captured_lambda(lambda, args, rt);
+            }
+            // Non-SAM method on a lambda (e.g., interface default methods like
+            // `Pattern$CharPredicate.union`, `Predicate.and`/`negate`,
+            // `Function.andThen`, `Comparator.thenComparing`): execute the real
+            // lifted default method bytecode with `this = handle`.
+            for iface in [lambda.interface_name.as_str(), owner] {
+                if iface.is_empty() || iface == "java/lang/Object" {
+                    continue;
+                }
+                if let Some((defining, method)) =
+                    self.find_interface_default_method(iface, name, descriptor)
+                {
+                    self.ensure_for_access(&defining, frame_class, rt)?;
+                    let mut locals = Vec::with_capacity(args.len() + 1);
+                    locals.push(JValue::Ref(handle));
+                    locals.extend(args);
+                    return self.execute_method(&defining, &method, &locals, rt);
+                }
+            }
         }
         if owner.starts_with('[')
             && matches!(kind, InvokeKind::Virtual | InvokeKind::Interface)
@@ -4744,6 +4816,13 @@ impl ModClassLoader {
                         }
                         stack.push(JValue::I32(matched));
                     } else if let Some((t_owner, t_name, t_desc, kind)) = lambda_target {
+                        let interface_name = idy_descriptor
+                            .rsplit_once(')')
+                            .and_then(|(_, ret)| {
+                                ret.strip_prefix('L').and_then(|s| s.strip_suffix(';'))
+                            })
+                            .unwrap_or("")
+                            .to_owned();
                         let handle = rt.heap.alloc_instance(SHIM_CLASS_LAMBDA, 0);
                         self.lambdas.insert(
                             handle,
@@ -4751,6 +4830,8 @@ impl ModClassLoader {
                                 owner: t_owner,
                                 name: t_name,
                                 descriptor: t_desc,
+                                sam_name: idy_name.clone(),
+                                interface_name,
                                 ref_kind: kind,
                                 captured: idy_args.clone(),
                             },

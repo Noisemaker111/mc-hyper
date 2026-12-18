@@ -23,7 +23,7 @@ use crate::classloader::{
     SHIM_CLASS_LONG_TAG, SHIM_CLASS_FLOAT_TAG, SHIM_CLASS_DOUBLE_TAG, SHIM_CLASS_STRING_TAG,
     SHIM_CLASS_BYTE_ARRAY_TAG, SHIM_CLASS_INT_ARRAY_TAG, SHIM_CLASS_LONG_ARRAY_TAG,
     SHIM_CLASS_TAG, SHIM_CLASS_FLUID_STACK, SHIM_CLASS_CONTAINER,
-    SHIM_CLASS_MOD_CONFIG_SPEC, SHIM_CLASS_MAP_ENTRY, SHIM_CLASS_UUID,
+    SHIM_CLASS_MAP_ENTRY, SHIM_CLASS_UUID,
     SHIM_CLASS_VEC3, SHIM_CLASS_CODEC,
     SHIM_CLASS_STREAM_CODEC, SHIM_CLASS_DATA_RESULT,
     SHIM_CLASS_PATH, SHIM_CLASS_SYNCED_DATA,
@@ -1620,6 +1620,39 @@ fn default_value_cmp(
         (JValue::I64(a), JValue::F64(b)) => (a as f64).total_cmp(&b),
         (a, b) => stringify(rt, state, a).cmp(&stringify(rt, state, b)),
     }
+}
+
+fn extract_collection_items(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    source: JValue,
+) -> Vec<JValue> {
+    let Some(h) = source.as_ref() else {
+        return Vec::new();
+    };
+    {
+        let st = lock(state);
+        if let Some(items) = st
+            .lists
+            .get(&h.0)
+            .or_else(|| st.sets.get(&h.0))
+            .or_else(|| st.containers.get(&h.0))
+        {
+            return items.clone();
+        }
+    }
+    if let Ok(Some(JValue::Ref(arr))) =
+        invoke_object_method(loader, rt, source, "toArray", "()[Ljava/lang/Object;", &[])
+        && let Some(len) = array_len_of(rt, arr)
+    {
+        let mut out = Vec::with_capacity(len);
+        for idx in 0..len {
+            out.push(array_elem_of(rt, arr, idx).unwrap_or(JValue::Null));
+        }
+        return out;
+    }
+    Vec::new()
 }
 
 fn sort_values_by_comparator(
@@ -3460,6 +3493,26 @@ fn register_default_mod_shims_with_state(
             .ok_or_else(|| "isEmpty on non-string".to_owned())?;
         Ok(Some(JValue::I32(i32::from(text.is_empty()))))
     });
+    reg(loader, &state, &mut count, "java/lang/String", "isBlank", "()Z", |_, rt, args| {
+        let text = heap_string(rt, args.first().copied().unwrap_or(JValue::Null))
+            .ok_or_else(|| "isBlank on non-string".to_owned())?;
+        Ok(Some(JValue::I32(i32::from(text.trim().is_empty()))))
+    });
+    reg(loader, &state, &mut count, "java/lang/String", "strip", "()Ljava/lang/String;", |_, rt, args| {
+        let text = heap_string(rt, args.first().copied().unwrap_or(JValue::Null))
+            .ok_or_else(|| "strip on non-string".to_owned())?;
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(text.trim().to_owned()))))
+    });
+    reg(loader, &state, &mut count, "java/lang/String", "lines", "()Ljava/util/stream/Stream;", |state, rt, args| {
+        let text = heap_string(rt, args.first().copied().unwrap_or(JValue::Null))
+            .ok_or_else(|| "lines on non-string".to_owned())?;
+        let items: Vec<JValue> = text
+            .lines()
+            .map(|line| JValue::Ref(rt.heap.alloc_string(line.to_owned())))
+            .collect();
+        let mut st = lock(state);
+        Ok(Some(alloc_stream(rt, &mut st, items)))
+    });
     reg(loader, &state, &mut count, "java/lang/String", "equals", "(Ljava/lang/Object;)Z", |state, rt, args| {
         let st = lock(state);
         let equal = values_equal(rt, &st, args.first().copied().unwrap_or(JValue::Null), args.get(1).copied().unwrap_or(JValue::Null));
@@ -3623,32 +3676,70 @@ fn register_default_mod_shims_with_state(
         Ok(Some(JValue::F64(f64::from(f32_arg(args, 0)?.max(f32_arg(args, 1)?)))))
     });
     let math_d = |loader: &mut ModClassLoader, count: &mut usize, name: &str, kind: u8| {
-        reg(loader, &state, count, "java/lang/Math", name, "(D)D", move |_, _, args| {
-            let value = match args.first() {
-                Some(JValue::F64(float_value)) => *float_value,
-                Some(JValue::I32(int_value)) => f64::from(*int_value),
-                Some(JValue::I64(long_value)) => *long_value as f64,
-                slot => return Err(format!("Math arg not double: {slot:?}")),
-            };
-            let out = match kind {
-                0 => value.floor(),
-                1 => value.ceil(),
-                _ => value.sqrt(),
-            };
-            Ok(Some(JValue::F64(out)))
-        });
+        for owner in ["java/lang/Math", "java/lang/StrictMath"] {
+            reg(loader, &state, count, owner, name, "(D)D", move |_, _, args| {
+                let value = match args.first() {
+                    Some(JValue::F64(float_value)) => *float_value,
+                    Some(JValue::I32(int_value)) => f64::from(*int_value),
+                    Some(JValue::I64(long_value)) => *long_value as f64,
+                    slot => return Err(format!("Math arg not double: {slot:?}")),
+                };
+                let out = match kind {
+                    0 => value.floor(),
+                    1 => value.ceil(),
+                    2 => value.sqrt(),
+                    3 => value.sin(),
+                    4 => value.cos(),
+                    5 => value.tan(),
+                    6 => value.asin(),
+                    7 => value.acos(),
+                    8 => value.atan(),
+                    9 => value.exp(),
+                    10 => value.ln(),
+                    11 => value.log10(),
+                    12 => value.cbrt(),
+                    13 => value.sinh(),
+                    14 => value.cosh(),
+                    15 => value.tanh(),
+                    _ => value.round_ties_even(),
+                };
+                Ok(Some(JValue::F64(out)))
+            });
+        }
     };
     math_d(loader, &mut count, "floor", 0);
     math_d(loader, &mut count, "ceil", 1);
     math_d(loader, &mut count, "sqrt", 2);
+    math_d(loader, &mut count, "sin", 3);
+    math_d(loader, &mut count, "cos", 4);
+    math_d(loader, &mut count, "tan", 5);
+    math_d(loader, &mut count, "asin", 6);
+    math_d(loader, &mut count, "acos", 7);
+    math_d(loader, &mut count, "atan", 8);
+    math_d(loader, &mut count, "exp", 9);
+    math_d(loader, &mut count, "log", 10);
+    math_d(loader, &mut count, "log10", 11);
+    math_d(loader, &mut count, "cbrt", 12);
+    math_d(loader, &mut count, "sinh", 13);
+    math_d(loader, &mut count, "cosh", 14);
+    math_d(loader, &mut count, "tanh", 15);
+    math_d(loader, &mut count, "rint", 16);
+    for owner in ["java/lang/Math", "java/lang/StrictMath"] {
+        reg(loader, &state, &mut count, owner, "atan2", "(DD)D", |_, _, args| {
+            Ok(Some(JValue::F64(f64_arg(args, 0)?.atan2(f64_arg(args, 1)?))))
+        });
+        reg(loader, &state, &mut count, owner, "hypot", "(DD)D", |_, _, args| {
+            Ok(Some(JValue::F64(f64_arg(args, 0)?.hypot(f64_arg(args, 1)?))))
+        });
+        reg(loader, &state, &mut count, owner, "pow", "(DD)D", |_, _, args| {
+            Ok(Some(JValue::F64(f64_arg(args, 0)?.powf(f64_arg(args, 1)?))))
+        });
+    }
     reg(loader, &state, &mut count, "java/lang/Math", "abs", "(D)D", |_, _, args| {
         Ok(Some(JValue::F64(f64_arg(args, 0)?.abs())))
     });
     reg(loader, &state, &mut count, "java/lang/Math", "abs", "(F)F", |_, _, args| {
         Ok(Some(JValue::F64(f64_arg(args, 0)?.abs())))
-    });
-    reg(loader, &state, &mut count, "java/lang/Math", "pow", "(DD)D", |_, _, args| {
-        Ok(Some(JValue::F64(f64_arg(args, 0)?.powf(f64_arg(args, 1)?))))
     });
     reg(loader, &state, &mut count, "java/lang/Math", "round", "(D)J", |_, _, args| {
         let value = f64_arg(args, 0)?;
@@ -3845,22 +3936,12 @@ fn register_default_mod_shims_with_state(
             lock(state).lists.entry(handle.0).or_default().push(value);
             Ok(Some(JValue::I32(1)))
         });
-        reg(loader, &state, &mut count, owner, "addAll", "(Ljava/util/Collection;)Z", |state, _, args| {
+        reg_ctx(loader, &state, &mut count, owner, "addAll", "(Ljava/util/Collection;)Z", |loader, state, rt, args| {
             let handle = recv_handle(args)?;
-            let source = args.get(1).and_then(|v| v.as_ref());
-            let mut st = lock(state);
-            let additions = source
-                .map(|h| {
-                    st.lists
-                        .get(&h.0)
-                        .cloned()
-                        .or_else(|| st.sets.get(&h.0).cloned())
-                        .or_else(|| st.containers.get(&h.0).cloned())
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default();
+            let source = args.get(1).copied().unwrap_or(JValue::Null);
+            let additions = extract_collection_items(loader, state, rt, source);
             let changed = !additions.is_empty();
-            st.lists.entry(handle.0).or_default().extend(additions);
+            lock(state).lists.entry(handle.0).or_default().extend(additions);
             Ok(Some(JValue::I32(i32::from(changed))))
         });
         reg(loader, &state, &mut count, owner, "get", "(I)Ljava/lang/Object;", |state, _, args| {
@@ -3884,6 +3965,22 @@ fn register_default_mod_shims_with_state(
             let old = *slot;
             *slot = value;
             Ok(Some(old))
+        });
+        reg(loader, &state, &mut count, owner, "subList", "(II)Ljava/util/List;", |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let from = i32_arg(args, 1)?;
+            let to = i32_arg(args, 2)?;
+            let items = {
+                let st = lock(state);
+                let list = st.lists.get(&handle.0).cloned().unwrap_or_default();
+                let len = list.len();
+                let lo = usize::try_from(from).unwrap_or(0).min(len);
+                let hi = usize::try_from(to).unwrap_or(lo).clamp(lo, len);
+                list[lo..hi].to_vec()
+            };
+            let out = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+            lock(state).lists.insert(out.0, items);
+            Ok(Some(JValue::Ref(out)))
         });
         reg(loader, &state, &mut count, owner, "size", "()I", |state, _, args| {
             let handle = recv_handle(args)?;
@@ -6114,18 +6211,18 @@ fn register_default_mod_shims_with_state(
         reg(loader, &state, &mut count, owner, "wrapAsHolder", "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;", |_, _, args| {
             Ok(Some(args.get(1).copied().unwrap_or(JValue::Null)))
         });
+        reg(loader, &state, &mut count, owner, "key", "()Lnet/minecraft/resources/ResourceKey;", |state, rt, args| {
+            let registry = recv_handle(args)?;
+            let id = lock(state).registries.get(&registry.0).map(|reg| reg.id.clone()).unwrap_or_else(|| "minecraft:registry".to_owned());
+            let (ns, path) = id.split_once(':').map(|(ns, path)| (ns.to_owned(), path.to_owned())).unwrap_or(("minecraft".to_owned(), id));
+            let mut st = lock(state);
+            Ok(Some(alloc_resource_key(rt, &mut st, format!("{ns}:{path}"), ns, path)))
+        });
     }
     reg(loader, &state, &mut count, "net/minecraft/core/DefaultedRegistry", "getTagOrEmpty", "(Lnet/minecraft/tags/TagKey;)Ljava/lang/Iterable;", |state, rt, _| {
         let list_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
         lock(state).lists.insert(list_handle.0, Vec::new());
         Ok(Some(JValue::Ref(list_handle)))
-    });
-    reg(loader, &state, &mut count, "net/minecraft/core/DefaultedRegistry", "key", "()Lnet/minecraft/resources/ResourceKey;", |state, rt, args| {
-        let registry = recv_handle(args)?;
-        let id = lock(state).registries.get(&registry.0).map(|reg| reg.id.clone()).unwrap_or_else(|| "minecraft:registry".to_owned());
-        let (ns, path) = id.split_once(':').map(|(ns, path)| (ns.to_owned(), path.to_owned())).unwrap_or(("minecraft".to_owned(), id));
-        let mut st = lock(state);
-        Ok(Some(alloc_resource_key(rt, &mut st, format!("{ns}:{path}"), ns, path)))
     });
 
     for owner in [
@@ -7611,8 +7708,78 @@ fn register_default_mod_shims_with_state(
     reg(loader, &state, &mut count, "java/lang/Float", "floatToRawIntBits", "(F)I", |_, _, args| {
         Ok(Some(JValue::I32((f32_arg(args, 0)?).to_bits() as i32)))
     });
+    reg(loader, &state, &mut count, "java/lang/Float", "intBitsToFloat", "(I)F", |_, _, args| {
+        Ok(Some(JValue::F64(f64::from(f32::from_bits(i32_arg(args, 0)? as u32)))))
+    });
     reg(loader, &state, &mut count, "java/lang/Double", "doubleToRawLongBits", "(D)J", |_, _, args| {
         Ok(Some(JValue::I64((f64_arg(args, 0)?).to_bits() as i64)))
+    });
+    reg(loader, &state, &mut count, "java/lang/Double", "longBitsToDouble", "(J)D", |_, _, args| {
+        Ok(Some(JValue::F64(f64::from_bits(i64_arg(args, 0)? as u64))))
+    });
+    reg(loader, &state, &mut count, "java/lang/System", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;", |_, rt, args| {
+        let key = heap_string(rt, args.first().copied().unwrap_or(JValue::Null)).unwrap_or_default();
+        let val = match key.as_str() {
+            "line.separator" => Some("\n"),
+            "file.separator" => Some("/"),
+            "path.separator" => Some(":"),
+            "os.name" => Some("Linux"),
+            "os.arch" => Some("amd64"),
+            "java.version" => Some("21.0.9"),
+            "java.specification.version" => Some("21"),
+            "user.dir" => Some("."),
+            "file.encoding" | "native.encoding" | "sun.jnu.encoding" => Some("UTF-8"),
+            _ => None,
+        };
+        Ok(Some(val.map_or(JValue::Null, |s| JValue::Ref(rt.heap.alloc_string(s)))))
+    });
+    reg(loader, &state, &mut count, "java/lang/System", "getProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", |_, rt, args| {
+        let key = heap_string(rt, args.first().copied().unwrap_or(JValue::Null)).unwrap_or_default();
+        let default = args.get(1).copied().unwrap_or(JValue::Null);
+        let val = match key.as_str() {
+            "line.separator" => Some("\n"),
+            "file.separator" => Some("/"),
+            "path.separator" => Some(":"),
+            "os.name" => Some("Linux"),
+            "os.arch" => Some("amd64"),
+            "java.version" => Some("21.0.9"),
+            "java.specification.version" => Some("21"),
+            "user.dir" => Some("."),
+            "file.encoding" | "native.encoding" | "sun.jnu.encoding" => Some("UTF-8"),
+            _ => None,
+        };
+        Ok(Some(val.map_or(default, |s| JValue::Ref(rt.heap.alloc_string(s)))))
+    });
+    reg(loader, &state, &mut count, "java/lang/System", "getProperties", "()Ljava/util/Properties;", |state, rt, _| {
+        let handle = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
+        let mut map = HashMap::new();
+        for (k, v) in [
+            ("line.separator", "\n"),
+            ("file.separator", "/"),
+            ("path.separator", ":"),
+            ("os.name", "Linux"),
+            ("os.arch", "amd64"),
+            ("java.version", "21.0.9"),
+            ("java.specification.version", "21"),
+            ("file.encoding", "UTF-8"),
+        ] {
+            map.insert(format!("str:{k}"), JValue::Ref(rt.heap.alloc_string(v)));
+        }
+        lock(state).maps.insert(handle.0, map);
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, &state, &mut count, "java/util/Properties", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = heap_string(rt, args.get(1).copied().unwrap_or(JValue::Null)).unwrap_or_default();
+        let val = lock(state).maps.get(&handle.0).and_then(|m| m.get(&format!("str:{key}")).copied());
+        Ok(Some(val.unwrap_or(JValue::Null)))
+    });
+    reg(loader, &state, &mut count, "java/util/Properties", "getProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", |state, rt, args| {
+        let handle = recv_handle(args)?;
+        let key = heap_string(rt, args.get(1).copied().unwrap_or(JValue::Null)).unwrap_or_default();
+        let default = args.get(2).copied().unwrap_or(JValue::Null);
+        let val = lock(state).maps.get(&handle.0).and_then(|m| m.get(&format!("str:{key}")).copied());
+        Ok(Some(val.unwrap_or(default)))
     });
     reg(loader, &state, &mut count, "java/lang/Runtime", "availableProcessors", "()I", |_, _, _| {
         let cpus = std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(4);
@@ -7641,8 +7808,86 @@ fn register_default_mod_shims_with_state(
             Ok(None)
         });
     }
+    for method in ["getLongVolatile", "getLongAcquire", "getLong"] {
+        reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", method, "(Ljava/lang/Object;J)J", |_, rt, args| {
+            let Some(obj) = args.get(1).and_then(|v| v.as_ref()) else {
+                return Ok(Some(JValue::I64(0)));
+            };
+            let slot = i64_arg(args, 2)?.max(0) as usize;
+            let val = rt.heap.get_field(obj, slot).ok().and_then(|v| v.as_i64()).unwrap_or(0);
+            Ok(Some(JValue::I64(val)))
+        });
+    }
+    for method in ["putLongVolatile", "putLongRelease", "putLong"] {
+        reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", method, "(Ljava/lang/Object;JJ)V", |_, rt, args| {
+            if let Some(obj) = args.get(1).and_then(|v| v.as_ref()) {
+                let slot = i64_arg(args, 2)?.max(0) as usize;
+                let val = i64_arg(args, 3)?;
+                let _ = rt.heap.set_field(obj, slot, JValue::I64(val));
+            }
+            Ok(None)
+        });
+    }
+    for fence in ["fullFence", "loadFence", "storeFence"] {
+        reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", fence, "()V", |_, _, _| {
+            Ok(None)
+        });
+    }
+    reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "getAndAddInt", "(Ljava/lang/Object;JI)I", |_, rt, args| {
+        let Some(obj) = args.get(1).and_then(|v| v.as_ref()) else {
+            return Ok(Some(JValue::I32(0)));
+        };
+        let slot = i64_arg(args, 2)?.max(0) as usize;
+        let delta = i32_arg(args, 3)?;
+        let old = rt.heap.get_field(obj, slot).ok().and_then(|v| v.as_i32()).unwrap_or(0);
+        let _ = rt.heap.set_field(obj, slot, JValue::I32(old.wrapping_add(delta)));
+        Ok(Some(JValue::I32(old)))
+    });
+    reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "getAndAddLong", "(Ljava/lang/Object;JJ)J", |_, rt, args| {
+        let Some(obj) = args.get(1).and_then(|v| v.as_ref()) else {
+            return Ok(Some(JValue::I64(0)));
+        };
+        let slot = i64_arg(args, 2)?.max(0) as usize;
+        let delta = i64_arg(args, 3)?;
+        let old = rt.heap.get_field(obj, slot).ok().and_then(|v| v.as_i64()).unwrap_or(0);
+        let _ = rt.heap.set_field(obj, slot, JValue::I64(old.wrapping_add(delta)));
+        Ok(Some(JValue::I64(old)))
+    });
+    reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "getAndSetInt", "(Ljava/lang/Object;JI)I", |_, rt, args| {
+        let Some(obj) = args.get(1).and_then(|v| v.as_ref()) else {
+            return Ok(Some(JValue::I32(0)));
+        };
+        let slot = i64_arg(args, 2)?.max(0) as usize;
+        let new_val = i32_arg(args, 3)?;
+        let old = rt.heap.get_field(obj, slot).ok().and_then(|v| v.as_i32()).unwrap_or(0);
+        let _ = rt.heap.set_field(obj, slot, JValue::I32(new_val));
+        Ok(Some(JValue::I32(old)))
+    });
+    reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "getAndSetLong", "(Ljava/lang/Object;JJ)J", |_, rt, args| {
+        let Some(obj) = args.get(1).and_then(|v| v.as_ref()) else {
+            return Ok(Some(JValue::I64(0)));
+        };
+        let slot = i64_arg(args, 2)?.max(0) as usize;
+        let new_val = i64_arg(args, 3)?;
+        let old = rt.heap.get_field(obj, slot).ok().and_then(|v| v.as_i64()).unwrap_or(0);
+        let _ = rt.heap.set_field(obj, slot, JValue::I64(new_val));
+        Ok(Some(JValue::I64(old)))
+    });
+    reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "getAndSetReference", "(Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;", |_, rt, args| {
+        let Some(obj) = args.get(1).and_then(|v| v.as_ref()) else {
+            return Ok(Some(JValue::Null));
+        };
+        let slot = i64_arg(args, 2)?.max(0) as usize;
+        let new_val = args.get(3).copied().unwrap_or(JValue::Null);
+        let old = rt.heap.get_field(obj, slot).ok().unwrap_or(JValue::Null);
+        let _ = rt.heap.set_field(obj, slot, new_val);
+        Ok(Some(old))
+    });
     reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "arrayBaseOffset0", "(Ljava/lang/Class;)I", |_, _, _| {
         Ok(Some(JValue::I32(0)))
+    });
+    reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "arrayIndexScale0", "(Ljava/lang/Class;)I", |_, _, _| {
+        Ok(Some(JValue::I32(1)))
     });
     reg_ctx(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "allocateUninitializedArray", "(Ljava/lang/Class;I)Ljava/lang/Object;", |loader, _, rt, args| {
         let cls = args.get(1).and_then(|v| v.as_ref());
@@ -7779,6 +8024,30 @@ fn register_default_mod_shims_with_state(
             .insert("path".to_owned(), JValue::Ref(path_str));
         Ok(Some(JValue::Ref(path_handle)))
     });
+    loader.register_static_field(
+        "net/neoforged/fml/loading/FMLEnvironment",
+        "production",
+        "Z",
+        JValue::I32(1),
+    );
+    loader.register_static_field_factory(
+        "net/neoforged/fml/loading/FMLEnvironment",
+        "dist",
+        "Lnet/neoforged/api/distmarker/Dist;",
+        {
+            let captured = state.clone();
+            Arc::new(move |rt| {
+                let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+                let mut st = lock(&captured);
+                st.enums.insert(handle.0, ("DEDICATED_SERVER".to_owned(), 1));
+                st.object_props.entry(handle.0).or_default().insert(
+                    "enum_name".to_owned(),
+                    JValue::Ref(rt.heap.alloc_string("DEDICATED_SERVER".to_owned())),
+                );
+                JValue::Ref(handle)
+            })
+        },
+    );
     for owner in ["org/apache/logging/log4j/Logger", "org/slf4j/Logger"] {
         for method in ["info", "warn", "error", "debug", "trace", "fatal"] {
             for desc in [
@@ -7788,6 +8057,12 @@ fn register_default_mod_shims_with_state(
                 "(Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V",
                 "(Ljava/lang/String;[Ljava/lang/Object;)V",
                 "(Ljava/lang/String;Ljava/lang/Throwable;)V",
+                "(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;)V",
+                "(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Object;)V",
+                "(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;Ljava/lang/Object;Ljava/lang/Object;)V",
+                "(Lorg/apache/logging/log4j/Marker;Ljava/lang/String;[Ljava/lang/Object;)V",
+                "(Lorg/slf4j/Marker;Ljava/lang/String;)V",
+                "(Lorg/slf4j/Marker;Ljava/lang/String;Ljava/lang/Object;)V",
             ] {
                 reg(loader, &state, &mut count, owner, method, desc, |_, _, _| Ok(None));
             }
@@ -7933,10 +8208,27 @@ fn register_default_mod_shims_with_state(
             ("minecraft:item", "Lnet/minecraft/core/DefaultedRegistry;"),
             ("minecraft:block", "Lnet/minecraft/core/DefaultedRegistry;"),
             ("minecraft:fluid", "Lnet/minecraft/core/DefaultedRegistry;"),
+            ("minecraft:entity_type", "Lnet/minecraft/core/DefaultedRegistry;"),
+            ("minecraft:game_event", "Lnet/minecraft/core/DefaultedRegistry;"),
             ("minecraft:data_component_type", "Lnet/minecraft/core/Registry;"),
             ("minecraft:block_entity_type", "Lnet/minecraft/core/Registry;"),
             ("minecraft:menu", "Lnet/minecraft/core/Registry;"),
+            ("minecraft:recipe_type", "Lnet/minecraft/core/Registry;"),
             ("minecraft:recipe_serializer", "Lnet/minecraft/core/Registry;"),
+            ("minecraft:creative_mode_tab", "Lnet/minecraft/core/Registry;"),
+            ("minecraft:sound_event", "Lnet/minecraft/core/Registry;"),
+            ("minecraft:mob_effect", "Lnet/minecraft/core/Registry;"),
+            ("minecraft:particle_type", "Lnet/minecraft/core/Registry;"),
+            ("minecraft:attribute", "Lnet/minecraft/core/Registry;"),
+            ("minecraft:command_argument_type", "Lnet/minecraft/core/Registry;"),
+            ("minecraft:loot_condition_type", "Lnet/minecraft/core/Registry;"),
+            ("minecraft:loot_function_type", "Lnet/minecraft/core/Registry;"),
+            ("minecraft:loot_pool_entry_type", "Lnet/minecraft/core/Registry;"),
+            ("minecraft:trigger_type", "Lnet/minecraft/core/Registry;"),
+            ("minecraft:custom_stat", "Lnet/minecraft/core/Registry;"),
+            ("minecraft:potion", "Lnet/minecraft/core/Registry;"),
+            ("minecraft:villager_profession", "Lnet/minecraft/core/DefaultedRegistry;"),
+            ("minecraft:point_of_interest_type", "Lnet/minecraft/core/Registry;"),
         ] {
             let field_name = registry_id
                 .split_once(':')
@@ -7957,11 +8249,23 @@ fn register_default_mod_shims_with_state(
             "item",
             "block",
             "fluid",
+            "entity_type",
+            "block_entity_type",
             "menu",
             "recipe_type",
             "recipe_serializer",
             "data_component_type",
             "creative_mode_tab",
+            "sound_event",
+            "mob_effect",
+            "particle_type",
+            "attribute",
+            "command_argument_type",
+            "loot_condition_type",
+            "loot_function_type",
+            "trigger_type",
+            "custom_stat",
+            "potion",
         ] {
             let field_name = path.to_uppercase();
             let captured = state.clone();
@@ -8674,27 +8978,17 @@ fn register_wave2_shims(
         "java/util/ArrayList",
         "java/util/concurrent/ConcurrentLinkedQueue",
     ] {
-        reg(
+        reg_ctx(
             loader,
             state,
             count,
             owner,
             "<init>",
             "(Ljava/util/Collection;)V",
-            |state, _rt, args| {
+            |loader, state, rt, args| {
                 let handle = recv_handle(args)?;
-                let source = args.get(1).and_then(|value| value.as_ref());
-                let items = source
-                    .map(|source| {
-                        let st = lock(state);
-                        st.lists
-                            .get(&source.0)
-                            .cloned()
-                            .or_else(|| st.sets.get(&source.0).cloned())
-                            .or_else(|| st.containers.get(&source.0).cloned())
-                            .unwrap_or_default()
-                    })
-                    .unwrap_or_default();
+                let source = args.get(1).copied().unwrap_or(JValue::Null);
+                let items = extract_collection_items(loader, state, rt, source);
                 lock(state).lists.insert(handle.0, items);
                 Ok(None)
             },
@@ -11475,124 +11769,8 @@ fn register_pack4_shims(
         }
         Ok(None)
     });
-    // Config spec
-    for owner in [
-        "net/neoforged/neoforge/common/ModConfigSpec$Builder",
-        "net/neoforged/fml/config/ModConfigSpec$Builder",
-    ] {
-        reg(loader, state, count, owner, "<init>", "()V", |state, rt, args| {
-            let handle = recv_handle(args)?;
-            lock(state).object_props.entry(handle.0).or_default();
-            let _ = rt;
-            Ok(None)
-        });
-        for desc in ["(Ljava/lang/String;)Lnet/neoforged/neoforge/common/ModConfigSpec$Builder;", "([Ljava/lang/String;)Lnet/neoforged/neoforge/common/ModConfigSpec$Builder;"] {
-            reg(loader, state, count, owner, "comment", desc, |state, _, args| {
-                let handle = recv_handle(args)?;
-                let comment = args.get(1).copied().unwrap_or(JValue::Null);
-                lock(state).object_props.entry(handle.0).or_default().insert("comment".to_owned(), comment);
-                Ok(Some(JValue::Ref(handle)))
-            });
-        }
-        reg(loader, state, count, owner, "build", "()Lnet/neoforged/neoforge/common/ModConfigSpec;", |state, rt, args| {
-            let handle = recv_handle(args)?;
-            let spec = rt.heap.alloc_instance(SHIM_CLASS_MOD_CONFIG_SPEC, 0);
-            let mut st = lock(state);
-            let props = st.object_props.get(&handle.0).cloned().unwrap_or_default();
-            st.object_props.insert(spec.0, props);
-            Ok(Some(JValue::Ref(spec)))
-        });
-        reg(loader, state, count, owner, "defineInRange", "(Ljava/lang/String;III)Lnet/neoforged/neoforge/common/ModConfigSpec$IntValue;", |state, rt, args| {
-            let handle = recv_handle(args)?;
-            let name = str_arg(rt, args, 1)?;
-            let default = i32_arg(args, 2)?;
-            let min = i32_arg(args, 3)?;
-            let max = i32_arg(args, 4)?;
-            let value = rt.heap.alloc_instance(ClassId::OBJECT, 0);
-            let mut st = lock(state);
-            let props = st.object_props.entry(value.0).or_default();
-            props.insert("name".to_owned(), JValue::Ref(rt.heap.alloc_string(name.clone())));
-            props.insert("value".to_owned(), JValue::I32(default.clamp(min, max)));
-            props.insert("min".to_owned(), JValue::I32(min));
-            props.insert("max".to_owned(), JValue::I32(max));
-            props.insert("spec".to_owned(), JValue::Ref(handle));
-            Ok(Some(JValue::Ref(value)))
-        });
-        for (name, desc, value_kind) in [
-            ("define", "(Ljava/lang/String;Ljava/lang/Object;)Lnet/neoforged/neoforge/common/ModConfigSpec$ConfigValue;", "object"),
-            ("define", "(Ljava/lang/String;Z)Lnet/neoforged/neoforge/common/ModConfigSpec$BooleanValue;", "bool"),
-            ("define", "(Ljava/lang/String;D)Lnet/neoforged/neoforge/common/ModConfigSpec$DoubleValue;", "double"),
-            ("define", "(Ljava/lang/String;I)Lnet/neoforged/neoforge/common/ModConfigSpec$IntValue;", "int"),
-            ("defineInRange", "(Ljava/lang/String;DDD)Lnet/neoforged/neoforge/common/ModConfigSpec$DoubleValue;", "double"),
-            ("defineEnum", "(Ljava/lang/String;Ljava/lang/Enum;)Lnet/neoforged/neoforge/common/ModConfigSpec$EnumValue;", "enum"),
-        ] {
-            let kind = value_kind.to_owned();
-            reg(loader, state, count, owner, name, desc, move |state, rt, args| {
-                let handle = recv_handle(args)?;
-                let key = str_arg(rt, args, 1)?;
-                let value = args.get(2).copied().unwrap_or(JValue::Null);
-                let stored = match kind.as_str() {
-                    "int" => JValue::I32(value.as_i32().unwrap_or(0)),
-                    "double" => JValue::F64(value.as_f64().unwrap_or(0.0)),
-                    _ => value,
-                };
-                let value_handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
-                let mut st = lock(state);
-                let props = st.object_props.entry(value_handle.0).or_default();
-                props.insert("name".to_owned(), JValue::Ref(rt.heap.alloc_string(key)));
-                props.insert("value".to_owned(), stored);
-                props.insert("spec".to_owned(), JValue::Ref(handle));
-                props.insert("value_kind".to_owned(), JValue::Ref(rt.heap.alloc_string(kind.clone())));
-                Ok(Some(JValue::Ref(value_handle)))
-            });
-        }
-        reg(loader, state, count, owner, "push", "(Ljava/lang/String;)Lnet/neoforged/neoforge/common/ModConfigSpec$Builder;", |state, rt, args| {
-            let handle = recv_handle(args)?;
-            let section = str_arg(rt, args, 1)?;
-            lock(state).object_props.entry(handle.0).or_default().insert("section".to_owned(), JValue::Ref(rt.heap.alloc_string(section)));
-            let _ = handle;
-            Ok(Some(JValue::Ref(handle)))
-        });
-        reg(loader, state, count, owner, "pop", "()Lnet/neoforged/neoforge/common/ModConfigSpec$Builder;", |_state, _, args| Ok(args.first().copied()));
-        reg(loader, state, count, owner, "defineList", "(Ljava/lang/String;Ljava/util/List;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/common/ModConfigSpec$ListValue;", |state, rt, args| {
-            let handle = recv_handle(args)?;
-            let key = str_arg(rt, args, 1)?;
-            let value = args.get(2).copied().unwrap_or(JValue::Null);
-            let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
-            let mut st = lock(state);
-            let props = st.object_props.entry(out.0).or_default();
-            props.insert("name".to_owned(), JValue::Ref(rt.heap.alloc_string(key)));
-            props.insert("value".to_owned(), value);
-            props.insert("spec".to_owned(), JValue::Ref(handle));
-            Ok(Some(JValue::Ref(out)))
-        });
-    }
-    for (owner, method, desc) in [
-        ("net/neoforged/neoforge/common/ModConfigSpec$IntValue", "get", "()Ljava/lang/Object;"),
-        ("net/neoforged/neoforge/common/ModConfigSpec$ConfigValue", "get", "()Ljava/lang/Object;"),
-        ("net/neoforged/neoforge/common/ModConfigSpec$BooleanValue", "get", "()Ljava/lang/Object;"),
-        ("net/neoforged/neoforge/common/ModConfigSpec$DoubleValue", "get", "()Ljava/lang/Object;"),
-        ("net/neoforged/neoforge/common/ModConfigSpec$EnumValue", "get", "()Ljava/lang/Object;"),
-        ("net/neoforged/neoforge/common/ModConfigSpec$ListValue", "get", "()Ljava/lang/Object;"),
-    ] {
-        reg(loader, state, count, owner, method, desc, |state, _, args| {
-            let handle = recv_handle(args)?;
-            Ok(Some(object_prop_get(&lock(state), handle, "value")))
-        });
-        if method == "get" {
-            reg(loader, state, count, owner, "set", "(Ljava/lang/Object;)V", |state, _, args| {
-                let handle = recv_handle(args)?;
-                let value = args.get(1).copied().unwrap_or(JValue::Null);
-                lock(state).object_props.entry(handle.0).or_default().insert("value".to_owned(), value);
-                Ok(None)
-            });
-            reg(loader, state, count, owner, "getDefault", "()Ljava/lang/Object;", |state, _, args| {
-                let handle = recv_handle(args)?;
-                Ok(Some(object_prop_get(&lock(state), handle, "value")))
-            });
-        }
-    }
-    reg(loader, state, count, "net/neoforged/neoforge/common/ModConfigSpec", "isLoaded", "()Z", |_, _, _| Ok(Some(JValue::I32(1))));
+    // ModConfigSpec$Builder and ModConfigSpec$*Value are pure Java in
+    // NeoForge's platform library jar and lift cleanly via PlatformClassIndex.
     // FML / mod loading / events
     reg(loader, state, count, "net/neoforged/fml/ModContainer", "getEventBus", "()Lnet/neoforged/bus/api/IEventBus;", |state, rt, args| {
         let handle = recv_handle(args)?;

@@ -1291,6 +1291,7 @@ impl NativeMethodExecutor for CraneliftClassloaderExecutor {
             }
         };
         let hits = Arc::clone(&self.native_hits);
+        let debug_name = format!("{class_name}.{method_name}{descriptor}");
         Some(Box::new(move |args: &[JValue], field_ctx: Option<*mut ()>| {
             let mut runtime_ctx: Option<FieldRuntimeCtx> = field_ctx.map(|user| FieldRuntimeCtx {
                 user,
@@ -1317,7 +1318,9 @@ impl NativeMethodExecutor for CraneliftClassloaderExecutor {
                     hits.fetch_add(1, Ordering::Relaxed);
                     Ok(postprocess_native_result(value, ret_ty))
                 }
-                Err(err) => Err(ClassLoadError::NativeBridgeError(err.to_string())),
+                Err(err) => Err(ClassLoadError::NativeBridgeError(format!(
+                    "{debug_name}: {err}"
+                ))),
             }
         }))
     }

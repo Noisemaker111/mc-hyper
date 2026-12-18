@@ -697,9 +697,45 @@ fn dynamic_init_class_bytes() -> Vec<u8> {
     )
 }
 
+fn stub_mod_config_spec_builder_class_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let obj_init = cp.methodref("java/lang/Object", "<init>", "()V");
+    build_class(
+        &mut cp,
+        "net/neoforged/neoforge/common/ModConfigSpec$Builder",
+        "java/lang/Object",
+        Vec::new(),
+        vec![
+            MethodSpec {
+                access: 0x0001,
+                name: "<init>",
+                descriptor: "()V",
+                max_stack: 2,
+                max_locals: 1,
+                code: cat(&[vec![0x2A, 0xB7], u2(obj_init), vec![0xB1]]),
+            },
+            MethodSpec {
+                access: 0x0001,
+                name: "build",
+                descriptor: "()Lnet/neoforged/neoforge/common/ModConfigSpec;",
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![0x01, 0xB0], // aconst_null; areturn
+            },
+        ],
+    )
+}
+
 fn dynamic_init_jar() -> Vec<u8> {
     let class = dynamic_init_class_bytes();
-    build_stored_jar(&[("dynmod/InitMod.class", &class)])
+    let builder = stub_mod_config_spec_builder_class_bytes();
+    build_stored_jar(&[
+        ("dynmod/InitMod.class", &class),
+        (
+            "net/neoforged/neoforge/common/ModConfigSpec$Builder.class",
+            &builder,
+        ),
+    ])
 }
 
 fn parse_u64_field(text: &str, prefix: &str) -> Option<u64> {
@@ -2050,6 +2086,12 @@ fn real_pipe_mod_materializes_exact_256_block_states_and_default_offsets() {
             .load_mod_jar_path(&fs_jar)
             .expect("load real functionalstorage jar");
     }
+    let if_jar = mods_dir.join("ironfurnaces-neoforge-1.21.1-4.3.2.jar");
+    if if_jar.is_file() {
+        ticker
+            .load_mod_jar_path(&if_jar)
+            .expect("load real ironfurnaces jar");
+    }
     let receipt = ticker.run_loaded_mod_initializers();
     let states = ticker.registered_block_states();
     let captured_blocks = ticker
@@ -2109,8 +2151,8 @@ fn real_pipe_mod_materializes_exact_256_block_states_and_default_offsets() {
             .filter(|b| b.starts_with("functionalstorage:"))
             .count();
         assert!(
-            fs_blocks >= 16,
-            "@Mod(\"functionalstorage\") constructor must register >= 16 drawer/controller blocks, got {fs_blocks}"
+            fs_blocks >= 48,
+            "@Mod(\"functionalstorage\") constructor must register >= 48 wooden/controller drawer blocks, got {fs_blocks}"
         );
         let armory = states
             .get("functionalstorage:armory_cabinet")
@@ -2119,5 +2161,30 @@ fn real_pipe_mod_materializes_exact_256_block_states_and_default_offsets() {
             });
         assert_eq!(armory.state_count, 4, "armory_cabinet has 4 horizontal facings: {armory:?}");
         assert_eq!(armory.default_offset, 0, "armory_cabinet defaults facing=north: {armory:?}");
+    }
+    if if_jar.is_file() {
+        let if_materialized: Vec<(&String, &ModdedBlockStateLayout)> = states
+            .iter()
+            .filter(|(k, _)| k.starts_with("ironfurnaces:"))
+            .collect();
+        assert!(
+            if_materialized.len() >= 14,
+            "ironfurnaces must materialize >= 14 real furnace blocks, got {}: {if_materialized:?}",
+            if_materialized.len()
+        );
+        for furnace in [
+            "ironfurnaces:iron_furnace",
+            "ironfurnaces:gold_furnace",
+            "ironfurnaces:diamond_furnace",
+            "ironfurnaces:copper_furnace",
+        ] {
+            let got = states
+                .get(furnace)
+                .unwrap_or_else(|| panic!("missing materialized layout for {furnace}: {states:?}"));
+            assert!(
+                got.state_count >= 8 && got.default_offset < got.state_count,
+                "{furnace} must materialize real multi-property state space, got {got:?}"
+            );
+        }
     }
 }
