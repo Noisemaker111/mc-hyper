@@ -2,6 +2,8 @@
 
 Open a familiar pack, join a server and come back to the world you saved. MC Hyper aims to make that work across Minecraft Java Edition versions with a native Rust client and server. The two halves still need a shared gameplay proof.
 
+The drop-in goal is one reversible runtime choice in the existing launcher and one launch command change on the server. Keep the pack, settings and world. [Installation and rollback checks](NORTH_STAR.md#drop-in-acceptance) define what a version must prove. Historical benchmarks are background for a later performance pass.
+
 ## One workspace, three repositories
 
 | Folder | Responsibility | First thing to inspect |
@@ -46,7 +48,7 @@ Highlights measured in this repo (benchmark receipts land in `results/`; branch,
 
 ## Experimental server probes on disposable pack copies
 
-Point `mchyper-server` directly at any existing modpack folder with zero JVM and non-destructive defaults:
+Use a disposable pack and world copy for these experiments. The save example writes data. Verify reopening in stock before trusting any save path.
 
 ```bash
 # 1. Read-only compatibility audit (scan mods, Trumps Mixin suppression, content & scripts)
@@ -85,7 +87,7 @@ We ran the terrain benchmark (1,024 new chunks, seed 12345) on a quiet 8-vCPU cl
 
 ## Capability Map
 
-Every command below is a real, checked entry point. Server commands run the `mchyper-server` binary (`crates/mchyper-server/src/main.rs`); tool commands run with Bun from the repository root.
+These are component probes. Each covers only the inputs exercised. Server commands run the `mchyper-server` binary (`crates/mchyper-server/src/main.rs`); tool commands run with Bun from the repository root.
 
 | Task | Exact Command | Owner Path |
 | --- | --- | --- |
@@ -97,7 +99,7 @@ Every command below is a real, checked entry point. Server commands run the `mch
 | Multi-pack compatibility matrix | `bun tools/pack-matrix.ts` | `tools/pack-matrix.ts` |
 | Pure-Rust vs stock benchmark receipts | `bun tools/bench-rust.ts` | `tools/bench-rust.ts` |
 | Headless 1.21.1 TCP wire probe (status/play/move/chest) | `bun tools/client-probe.ts --port <p> [--mode play] [--loader neoforge] [--test-move] [--test-chest]` | `tools/client-probe.ts` |
-| End-to-end read-only multi-pack drop-in smoke | `bun tools/dropin-smoke.ts --pack <pack-dir> --loader neoforge` | `tools/dropin-smoke.ts` |
+| Server pack integrity and wire probe | `bun tools/dropin-smoke.ts --pack <pack-dir> --loader neoforge` | `tools/dropin-smoke.ts` |
 | Full workspace verification sweep | `bun tools/native-check.ts` | `tools/native-check.ts` |
 | Fast Cargo error sifting | `bun tools/cargo-sift.ts check` | `tools/cargo-sift.ts` |
 | Workspace DAG / disjoint-scope proof | `bun tools/crate-shovel.ts` | `tools/crate-shovel.ts` |

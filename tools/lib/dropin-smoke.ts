@@ -2,6 +2,9 @@
 // read-only directory snapshotting, doctor output parsing, live server
 // readiness & wire-client probing, and compact <=2 KB summary tables.
 import {
+  closeSync,
+  openSync,
+  readSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -40,6 +43,7 @@ export type DropInSmokeConfig = {
 export type SnapshotEntry = {
   size: number;
   mtimeMs: number;
+  sha256: string;
 };
 
 export type DirSnapshot = Map<string, SnapshotEntry>;
@@ -233,6 +237,20 @@ export function snapshotDirTree(dir: string): DirSnapshot {
   }
 
   const out: DirSnapshot = new Map();
+  const buffer = Buffer.allocUnsafe(256 * 1024);
+  function digest(file: string): string {
+    const hash = new Bun.CryptoHasher("sha256");
+    const fd = openSync(file, "r");
+    try {
+      for (;;) {
+        const n = readSync(fd, buffer, 0, buffer.length, null);
+        if (!n) return hash.digest("hex");
+        hash.update(buffer.subarray(0, n));
+      }
+    } finally {
+      closeSync(fd);
+    }
+  }
   const walk = (cur: string): void => {
     const entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) =>
       a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
@@ -240,18 +258,13 @@ export function snapshotDirTree(dir: string): DirSnapshot {
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
       const full = join(cur, entry.name);
-      let st;
-      try {
-        st = lstatSync(full);
-      } catch {
-        continue;
-      }
+      const st = lstatSync(full);
       if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) {
         walk(full);
       } else if (st.isFile()) {
         const rel = relative(root, full).replaceAll("\\", "/");
-        out.set(rel, { size: st.size, mtimeMs: st.mtimeMs });
+        out.set(rel, { size: st.size, mtimeMs: st.mtimeMs, sha256: digest(full) });
       }
     }
   };
@@ -269,7 +282,7 @@ export function diffDirSnapshots(before: DirSnapshot, after: DirSnapshot): DirDi
     const a = after.get(key);
     if (!a) {
       removed.push(key);
-    } else if (a.size !== b.size || a.mtimeMs !== b.mtimeMs) {
+    } else if (a.size !== b.size || a.mtimeMs !== b.mtimeMs || a.sha256 !== b.sha256) {
       modified.push(key);
     }
   }

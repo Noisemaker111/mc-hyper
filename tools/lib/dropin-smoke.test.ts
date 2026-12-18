@@ -2,7 +2,7 @@
 // CLI arg parsing, read-only dir snapshotting/diffing, doctor output parsing,
 // compact <=2 KB summary formatting, and live mchyper-server drop-in smoke.
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "./machine.ts";
@@ -111,7 +111,17 @@ test("snapshotDirTree + diffDirSnapshots: catches added, modified, and removed f
     writeFileSync(join(dir, "server.properties"), "max-players=10\n");
     writeFileSync(join(dir, "mods", "alpha.jar"), "jar-bytes");
 
+    const jar = join(dir, "mods", "alpha.jar");
+    const time = new Date("2025-01-01T00:00:00Z");
+    utimesSync(jar, time, time);
     const before = snapshotDirTree(dir);
+    writeFileSync(jar, "bad-bytes");
+    utimesSync(jar, time, time);
+    const changed = snapshotDirTree(dir);
+    expect(changed.get("mods/alpha.jar")!.mtimeMs).toBe(before.get("mods/alpha.jar")!.mtimeMs);
+    expect(diffDirSnapshots(before, changed).modified).toEqual(["mods/alpha.jar"]);
+    writeFileSync(jar, "jar-bytes");
+    utimesSync(jar, time, time);
     expect(before.size).toBe(2);
     expect(before.has("server.properties")).toBe(true);
     expect(before.has("mods/alpha.jar")).toBe(true);

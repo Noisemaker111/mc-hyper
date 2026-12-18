@@ -8,6 +8,12 @@ Build one Minecraft experience in Rust across every Java Edition version. A play
 - Read `NORTH_STAR.md` for the next player action. Pick the earliest failing boundary and capture a minimal reproduction against stock before changing it.
 - Run `bun tools/product.ts check` for component regressions and `bun tools/product.ts proof` for client gaps. Report the furthest action observed, the first divergence and the evidence that would distinguish the remaining explanations.
 
+## Keep the same destination
+
+- Easy installation and rollback are part of gameplay acceptance. Follow the drop-in checks in `NORTH_STAR.md`. Defer tuning until compatibility and gameplay are substantially complete, except when performance blocks use or testing.
+- At handoff, leave a runnable reproduction with pinned inputs, the last passing player action, first failure and next test. Use the regression test and commit message to preserve why an approach failed.
+- Change course when a stock comparison or a real constraint disproves the current approach. State what changed, which evidence survives and how the new approach reaches the same player action. Bring product tradeoffs to Jon.
+
 ## Ownership
 
 - Server trunk is `hyper-v1`. The old client benchmark branch measures Java rendering. The playable client belongs in the Horizon fork on `main`. Preserve upstream licenses and keep fork changes narrow.
