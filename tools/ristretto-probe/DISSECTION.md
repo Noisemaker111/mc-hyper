@@ -215,3 +215,36 @@ again shown not to be time. (Box load ~1.9 during A/Bs; deltas beyond the
 Remaining levers: (b) synchronous intrinsic fast-path in `dispatch_method`;
 (c) invokedynamic guarded direct extraction (C2); monitorenter lowering only
 if a helper-path profile justifies it.
+
+### Lever (c-interpreter) result: indy extraction cache = no win (reverted)
+
+Interpreter-side validated extraction cache (`call_site_cache.rs` targets map;
+identity re-checked via `ptr_eq` against the call site's current `target`
+field per call, so `MutableCallSite.setTarget` stays correct; skips the
+`getTarget()` dispatch + descriptor re-parse + form/member lookups).
+300s A/B vs guard-only baseline: minecraft-start 245.0s → 278.8s (+13.8%),
+launcher-end 115.5s → 136.0s, total entries 28.31M → 24.14M. **No win —
+reverted** (patch preserved in `fork-full.patch` git history via the saved
+diff). Caveat applying to all three A/Bs above: contabo is shared
+(load 1.35–1.85, 9 users) and each lever got a single run, so ±5–15% deltas
+cannot be fully separated from load noise; what *can* be said is none of the
+three showed the ≥10% win its hypothesis required. Future A/Bs need
+interleaved runs or a quiet host before worth/revert decisions at this scale.
+
+### Scoreboard (all measured on the identical capped NeoForge trace)
+
+| lever | marker delta (minecraft-start) | verdict |
+|---|---|---|
+| allocation-light stack guard (kept: PC-restore correctness fix) | 243.6s → 245.0s (~0%) | falsified as speed lever |
+| synchronized-method root compile | → 254.5s (+3.9%) | no win, reverted |
+| interpreter indy extraction cache | → 278.8s (+13.8% ± noise) | no win, reverted |
+
+The 83.8% silent-stage burn survives all three. The remaining structural
+lever is C2's guarded direct extraction in the *compiler* (resolve once,
+publish `DIRECT_FAST` with `expected_target_ptr` guard for
+`ConstantCallSite`, mutable sites stay slow) — it removes both the crossing
+and the interpreter indy machinery per call, unlike the interpreter cache
+which still paid `call_method_handle_target` (LambdaForm dispatch) per call.
+That is a multi-hour compiler feature with bootstrap-timing and
+signature-layout traps (C2); it should be built as its own scoped track with
+a quiet-host interleaved A/B, not rushed between falsifiers.

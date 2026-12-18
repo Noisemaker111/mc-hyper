@@ -34,6 +34,78 @@ index 28d28d3..4cc8a9c 100644
          vm.module_system().add_export_to_all(&from, &pkg);
      }
  
+diff --git a/ristretto_vm/src/call_site_cache.rs b/ristretto_vm/src/call_site_cache.rs
+index ec748d1..93011fa 100644
+--- a/ristretto_vm/src/call_site_cache.rs
++++ b/ristretto_vm/src/call_site_cache.rs
+@@ -100,9 +100,30 @@ impl LinkageFailure {
+ 
+ type SiteEntry = OnceLock<Result<Value, LinkageFailure>>;
+ 
++/// Per-call-site extraction of the invokedynamic target, validated against the
++/// call site's *current* target handle on every use, so
++/// `MutableCallSite.setTarget` takes effect immediately (identity mismatch
++/// falls back to full re-extraction in the interpreter).
++#[derive(Clone, Debug)]
++pub struct ExtractedIndyTarget {
++    /// The `MethodHandle` returned by `CallSite.getTarget()` at extraction time.
++    pub target: Value,
++    /// The callable actually invoked (`LambdaForm.vmentry` or `MemberName`).
++    pub callable: Value,
++    /// `true` when the handle itself must be prepended (vmentry path).
++    pub prepend_handle: bool,
++    /// Number of arguments drained from the operand stack.
++    pub param_count: usize,
++    /// Whether the descriptor has a non-void return type.
++    pub has_return: bool,
++}
++
++type TargetEntry = OnceLock<ExtractedIndyTarget>;
++
+ #[derive(Debug, Default)]
+ pub struct CallSiteCache {
+     states: DashMap<CallSiteKey, Arc<SiteEntry>>,
++    targets: DashMap<CallSiteKey, Arc<TargetEntry>>,
+ }
+ 
+ impl CallSiteCache {
+@@ -110,6 +131,36 @@ impl CallSiteCache {
+         Self::default()
+     }
+ 
++    /// Return the cached extraction iff the call site's current target is the
++    /// identical handle object captured at extraction time.
++    pub fn cached_target(
++        &self,
++        key: &CallSiteKey,
++        call_site: &Value,
++    ) -> Option<ExtractedIndyTarget> {
++        let entry = self.targets.get(key)?;
++        let extracted = entry.get()?;
++        let site_ref = call_site.as_object_ref().ok()?;
++        let current = site_ref.value("target").ok()?;
++        let cached_ref = extracted.target.as_object_ref().ok()?;
++        let current_ref = current.as_object_ref().ok()?;
++        if current_ref.ptr_eq(&cached_ref) {
++            Some(extracted.clone())
++        } else {
++            None
++        }
++    }
++
++    /// Publish an extraction; first writer wins (losers keep their own slow-path
++    /// result for the current call, later calls use the published entry).
++    pub fn store_target(&self, key: CallSiteKey, extracted: ExtractedIndyTarget) {
++        let entry = self
++            .targets
++            .entry(key)
++            .or_insert_with(|| Arc::new(OnceLock::new()));
++        let _ = entry.set(extracted);
++    }
++
+     /// Publish a single outcome. Bootstrap code can re-enter the same instruction or
+     /// synchronize with a concurrent bootstrap, so execute it outside the cache lock.
+     pub async fn resolve_with_cache<F, Fut>(
 diff --git a/ristretto_vm/src/fast_jit/exceptions.rs b/ristretto_vm/src/fast_jit/exceptions.rs
 index b50d803..b71e682 100644
 --- a/ristretto_vm/src/fast_jit/exceptions.rs
@@ -100,6 +172,114 @@ index b50d803..b71e682 100644
      }
  }
  
+diff --git a/ristretto_vm/src/instruction/invokedynamic.rs b/ristretto_vm/src/instruction/invokedynamic.rs
+index 89463ce..227f1d3 100644
+--- a/ristretto_vm/src/instruction/invokedynamic.rs
++++ b/ristretto_vm/src/instruction/invokedynamic.rs
+@@ -130,7 +130,7 @@
+ //! - [JVMS §4.7.23](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.23)
+ 
+ use crate::JavaError::BootstrapMethodError;
+-use crate::call_site_cache::CallSiteKey;
++use crate::call_site_cache::{CallSiteKey, ExtractedIndyTarget};
+ use crate::frame::{ExecutionResult, Frame};
+ use crate::operand_stack::OperandStack;
+ use crate::thread::Thread;
+@@ -941,6 +941,37 @@ pub(crate) async fn invokedynamic(
+ 
+     // Step 1: Resolve the call site (this may be cached on subsequent calls)
+     let call_site = resolve_call_site(frame, method_index).await?;
++
++    // Fast path: reuse the validated extraction (target identity re-checked
++    // against the call site's current target on every call). Skips the
++    // `getTarget()` Java dispatch, descriptor re-parse, and form/member
++    // field lookups that the slow path repeats per execution.
++    let site_key = CallSiteKey::new(
++        frame.class().clone(),
++        frame.method().clone(),
++        frame.program_counter(),
++    );
++    if let Some(cached) = thread
++        .vm()?
++        .call_site_cache()
++        .cached_target(&site_key, &call_site)
++    {
++        let mut parameters = stack.drain_last(cached.param_count);
++        if cached.prepend_handle {
++            parameters.insert(0, cached.target.clone());
++        }
++        let result = call_method_handle_target(
++            thread.clone(),
++            &cached.callable,
++            parameters,
++        )
++        .await?;
++        if cached.has_return {
++            stack.push(result)?;
++        }
++        return Ok(ExecutionResult::Continue);
++    }
++
+     let target_method_handle = thread
+         .try_invoke(
+             "java/lang/invoke/CallSite",
+@@ -972,7 +1003,7 @@ pub(crate) async fn invokedynamic(
+         (form, member)
+     };
+ 
+-    let result = if let Some(form_val) = &form
++    let (callable, prepend_handle) = if let Some(form_val) = &form
+         && !form_val.is_null()
+     {
+         let vmentry = {
+@@ -983,13 +1014,11 @@ pub(crate) async fn invokedynamic(
+         if let Some(vmentry_val) = &vmentry
+             && !vmentry_val.is_null()
+         {
+-            // Prepend the MethodHandle to parameters for LambdaForm invocation
+-            parameters.insert(0, target_method_handle.clone());
+-            call_method_handle_target(thread.clone(), vmentry_val, parameters).await?
++            (vmentry_val.clone(), true)
+         } else if let Some(member_val) = &member
+             && !member_val.is_null()
+         {
+-            call_method_handle_target(thread.clone(), member_val, parameters).await?
++            (member_val.clone(), false)
+         } else {
+             return Err(BootstrapMethodError(
+                 "MethodHandle has neither vmentry nor member".to_string(),
+@@ -999,7 +1028,7 @@ pub(crate) async fn invokedynamic(
+     } else if let Some(member_val) = &member
+         && !member_val.is_null()
+     {
+-        call_method_handle_target(thread.clone(), member_val, parameters).await?
++        (member_val.clone(), false)
+     } else {
+         return Err(BootstrapMethodError(
+             "MethodHandle has neither vmentry nor member".to_string(),
+@@ -1007,6 +1036,22 @@ pub(crate) async fn invokedynamic(
+         .into());
+     };
+ 
++    thread.vm()?.call_site_cache().store_target(
++        site_key.clone(),
++        ExtractedIndyTarget {
++            target: target_method_handle.clone(),
++            callable: callable.clone(),
++            prepend_handle,
++            param_count: argument_types.len(),
++            has_return: return_type.is_some(),
++        },
++    );
++    if prepend_handle {
++        // Prepend the MethodHandle to parameters for LambdaForm invocation
++        parameters.insert(0, target_method_handle.clone());
++    }
++    let result = call_method_handle_target(thread.clone(), &callable, parameters).await?;
++
+     // Step 6: Handle the return value based on the method descriptor
+     if let Some(_return_type) = return_type {
+         // Method has a return value; push it onto the operand stack
 diff --git a/ristretto_vm/src/module_system.rs b/ristretto_vm/src/module_system.rs
 index 238a9e8..60d068b 100644
 --- a/ristretto_vm/src/module_system.rs
