@@ -14,6 +14,12 @@ Build one Minecraft experience in Rust across every Java Edition version. A play
 - At handoff, leave a runnable reproduction with pinned inputs, the last passing player action, first failure and next test. Use the regression test and commit message to preserve why an approach failed.
 - Change course when a stock comparison or a real constraint disproves the current approach. State what changed, which evidence survives and how the new approach reaches the same player action. Bring product tradeoffs to Jon.
 
+## Parallel work
+
+- Before substantial implementation, identify the player action, first unknown and proof that would resolve it. Use parallel subagents for independent investigations, fixtures and tests while the lead tackles the blocking decision. Keep dependent work inline until its prerequisite is proven. Check active assignments first. Use `delegate_task` with automatic routing and no model picks.
+- For API gaps, reuse the pinned run and generate briefs with `bun tools/api-path.ts RUN SIDE FROM TO --plan "player action"` (see `docs/api-parity.md`). Dispatch only relevant, unclaimed signatures. For other work use the same Goal, Inputs, Ownership, Proof and Stop fields. Assign one discriminating comparison per worker. Give editors disjoint paths in separate worktrees. Never give a worker an entire gameplay system.
+- Accept a result only with a reproducible observation and a control or a precise blocker. Reuse that evidence, resolve conflicts centrally and assign the next unlocked comparison. One owner integrates shared bindings and runs the combined stock comparison. Reserve a single owner per desktop, build directory and writable save. Record which gaps closed, required rework or remain blocked. Only the integrated live run proves the player action.
+
 ## Ownership
 
 - Server trunk is `hyper-v1`. The old client benchmark branch measures Java rendering. The playable client belongs in the Horizon fork on `main`. Preserve upstream licenses and keep fork changes narrow.

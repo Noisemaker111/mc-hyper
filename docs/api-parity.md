@@ -60,3 +60,18 @@ bun tools/api-path.ts $run server ServerGamePacketListenerImpl.handleContainerCl
 
 A null binding means no direct comparison. Ambiguous names require the full
 signature. The query excludes dynamic call sites and field references.
+
+For independent investigations, append `--plan` and the exact player action.
+
+```powershell
+bun tools/api-path.ts $run server ServerGamePacketListenerImpl.handleContainerClick 'net/minecraft/world/inventory/Slot.safeInsert:(Lnet/minecraft/world/item/ItemStack;I)Lnet/minecraft/world/item/ItemStack;' --plan 'Pick up a partial stack with an occupied cursor'
+```
+
+This checks the replay receipt, index and jar before returning one candidate
+research task per unbound signature on the path. Use the same host as the
+evidence directory. Each task includes the obfuscated JVM descriptor and
+`javap` arguments. Keep the evidence local. Dispatch only independent tasks
+that affect the action, skipping any already claimed. The lead resolves
+unknown declarations in `unresolved` and reviews the scope of existing
+bindings. A fixture proposal still needs a stock comparison and failing
+control before it can count as verified.
