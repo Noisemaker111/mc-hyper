@@ -90,7 +90,7 @@ export async function queryPath(dir: string, side: string, from: string, to: str
           " with argv " + JSON.stringify(command) + ". The static path does not prove runtime dispatch.",
         "Ownership: Read-only, " + side + " " + method + " only. No edits, builds or desktop runs.",
         "Proof: Cite the stock bytecode offset and Rust counterpart or missing behavior. Give one fixture with expected state change and a negative control. Distinguish prediction from observed execution.",
-        "Stop: Return that single case or the exact missing evidence. Do not follow callees, change shared bindings or debug unrelated gaps.",
+        "Stop: Return that single case or blocker in at most 150 words with offsets, control and uncertainty. Do not follow callees, change shared bindings or debug unrelated gaps.",
       ].join("\n"),
     });
   }
