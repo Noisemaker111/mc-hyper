@@ -6278,6 +6278,45 @@ fn register_default_mod_shims_with_state(
         let registry_id = st.resource_keys.get(&resource_key.0).map(|key| key.registry.clone()).unwrap_or_else(|| "minecraft:registry".to_owned());
         Ok(Some(alloc_deferred_register_handle(rt, &mut st, namespace, registry_id)))
     });
+    reg(loader, &state, &mut count, "net/neoforged/neoforge/registries/DeferredRegister", "create", "(Lnet/minecraft/resources/ResourceLocation;Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister;", |state, rt, args| {
+        let loc = args.first().and_then(|v| v.as_ref());
+        let namespace = str_arg(rt, args, 1)?;
+        let mut st = lock(state);
+        let registry_id = loc
+            .and_then(|h| st.locations.get(&h.0))
+            .map(|(ns, p)| format!("{ns}:{p}"))
+            .unwrap_or_else(|| "minecraft:registry".to_owned());
+        Ok(Some(alloc_deferred_register_handle(rt, &mut st, namespace, registry_id)))
+    });
+    for desc in [
+        "(Lnet/minecraft/resources/ResourceKey;Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister$DataComponents;",
+        "(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister$DataComponents;",
+    ] {
+        reg(loader, &state, &mut count, "net/neoforged/neoforge/registries/DeferredRegister", "createDataComponents", desc, |state, rt, args| {
+            let namespace = if args.len() >= 2 {
+                str_arg(rt, args, 1)?
+            } else {
+                str_arg(rt, args, 0)?
+            };
+            let mut st = lock(state);
+            Ok(Some(alloc_deferred_register_handle(rt, &mut st, namespace, "minecraft:data_component_type".to_owned())))
+        });
+    }
+    reg(loader, &state, &mut count, "net/neoforged/neoforge/registries/DeferredRegister", "createEntities", "(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister$Entities;", |state, rt, args| {
+        let namespace = str_arg(rt, args, 0)?;
+        let mut st = lock(state);
+        Ok(Some(alloc_deferred_register_handle(rt, &mut st, namespace, "minecraft:entity_type".to_owned())))
+    });
+    reg(loader, &state, &mut count, "net/neoforged/neoforge/registries/DeferredRegister", "makeRegistry", "(Ljava/util/function/Consumer;)Lnet/minecraft/core/Registry;", |state, rt, args| {
+        let register = recv_handle(args)?;
+        let mut st = lock(state);
+        let reg_id = st
+            .deferred_registers
+            .get(&register.0)
+            .map(|d| d.registry.clone())
+            .unwrap_or_else(|| "minecraft:registry".to_owned());
+        Ok(Some(alloc_registry(rt, &mut st, reg_id)))
+    });
     for (method, registry_id) in [("createBlocks", "minecraft:block"), ("createItems", "minecraft:item")] {
         reg(loader, &state, &mut count, "net/neoforged/neoforge/registries/DeferredRegister", method, "(Ljava/lang/String;)Lnet/neoforged/neoforge/registries/DeferredRegister;", move |state, rt, args| {
             let namespace = str_arg(rt, args, 0)?;
@@ -6295,13 +6334,32 @@ fn register_default_mod_shims_with_state(
             Ok(Some(alloc_deferred_register_handle(rt, &mut st, namespace, registry_id.to_owned())))
         });
     }
-    reg(loader, &state, &mut count, "net/neoforged/neoforge/registries/DeferredRegister", "register", "(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredHolder;", |state, rt, args| {
+    for owner in [
+        "net/neoforged/neoforge/registries/DeferredRegister",
+        "net/neoforged/neoforge/registries/DeferredRegister$DataComponents",
+        "net/neoforged/neoforge/registries/DeferredRegister$Entities",
+    ] {
+        for desc in [
+            "(Ljava/lang/String;Ljava/util/function/Supplier;)Lnet/neoforged/neoforge/registries/DeferredHolder;",
+            "(Ljava/lang/String;Ljava/util/function/Function;)Lnet/neoforged/neoforge/registries/DeferredHolder;",
+        ] {
+            reg(loader, &state, &mut count, owner, "register", desc, |state, rt, args| {
+                let register = recv_handle(args)?;
+                let path = str_arg(rt, args, 1)?;
+                let supplier = args.get(2).copied().unwrap_or(JValue::Null);
+                let mut st = lock(state);
+                let holder = register_deferred_holder(rt, &mut st, register, path, Some(supplier), None)?;
+                Ok(Some(holder))
+            });
+        }
+        reg(loader, &state, &mut count, owner, "register", "(Lnet/neoforged/bus/api/IEventBus;)V", |_, _, _| Ok(None));
+    }
+    reg(loader, &state, &mut count, "net/neoforged/neoforge/registries/DeferredRegister$DataComponents", "registerComponentType", "(Ljava/lang/String;Ljava/util/function/UnaryOperator;)Lnet/neoforged/neoforge/registries/DeferredHolder;", |state, rt, args| {
         let register = recv_handle(args)?;
         let path = str_arg(rt, args, 1)?;
-        let supplier = args.get(2).copied().unwrap_or(JValue::Null);
         let mut st = lock(state);
-        let holder = register_deferred_holder(rt, &mut st, register, path, Some(supplier), None)?;
-        Ok(Some(holder))
+        let val = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        Ok(Some(register_deferred_holder(rt, &mut st, register, path, None, Some(val))?))
     });
     for (owner, holder_owner, simple_method, props_type, default_factory) in [
         (
@@ -6369,6 +6427,18 @@ fn register_default_mod_shims_with_state(
         "net/neoforged/neoforge/registries/DeferredRegister$Items",
         "net/neoforged/neoforge/registries/DeferredRegister",
     ] {
+        for desc in [
+            "(Ljava/lang/String;Ljava/util/function/Function;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+            "(Ljava/lang/String;Ljava/util/function/Function;Lnet/minecraft/world/item/Item$Properties;)Lnet/neoforged/neoforge/registries/DeferredItem;",
+        ] {
+            reg(loader, &state, &mut count, owner, "registerItem", desc, |state, rt, args| {
+                let register = recv_handle(args)?;
+                let path = str_arg(rt, args, 1)?;
+                let mut st = lock(state);
+                let item_val = JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_ITEM, 0));
+                Ok(Some(register_deferred_holder(rt, &mut st, register, path, None, Some(item_val))?))
+            });
+        }
         for desc in [
             "(Lnet/minecraft/core/Holder;)Lnet/neoforged/neoforge/registries/DeferredItem;",
             "(Lnet/minecraft/core/Holder;Lnet/minecraft/world/item/Item$Properties;)Lnet/neoforged/neoforge/registries/DeferredItem;",
@@ -7932,6 +8002,22 @@ fn register_default_mod_shims_with_state(
         }
         let path_handle = rt.heap.alloc_instance(SHIM_CLASS_PATH, 0);
         let path_str = rt.heap.alloc_string(full);
+        lock(state)
+            .object_props
+            .entry(path_handle.0)
+            .or_default()
+            .insert("path".to_owned(), JValue::Ref(path_str));
+        Ok(Some(JValue::Ref(path_handle)))
+    });
+    reg(loader, &state, &mut count, "java/nio/file/Path", "getFileName", "()Ljava/nio/file/Path;", |state, rt, args| {
+        let base_h = recv_handle(args)?;
+        let base = object_prop_get(&lock(state), base_h, "path")
+            .as_ref()
+            .and_then(|h| heap_string(rt, JValue::Ref(h)))
+            .unwrap_or_default();
+        let file_name = base.rsplit(['/', '\\']).next().unwrap_or(&base).to_owned();
+        let path_handle = rt.heap.alloc_instance(SHIM_CLASS_PATH, 0);
+        let path_str = rt.heap.alloc_string(file_name);
         lock(state)
             .object_props
             .entry(path_handle.0)
@@ -13030,15 +13116,6 @@ fn register_pack4_shims(
         loader.register_static_field_factory("net/minecraft/world/level/block/SoundType", field, "Lnet/minecraft/world/level/block/SoundType;", Arc::new(move |rt| {
             let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
             lock(&captured).object_props.entry(handle.0).or_default().insert("name".to_owned(), JValue::Ref(rt.heap.alloc_string(field_owned.clone())));
-            JValue::Ref(handle)
-        }));
-    }
-    for charset in ["UTF_8", "ISO_8859_1", "US_ASCII", "UTF_16", "UTF_16BE", "UTF_16LE"] {
-        let captured = state.clone();
-        let name = charset.to_owned();
-        loader.register_static_field_factory("java/nio/charset/StandardCharsets", charset, "Ljava/nio/charset/Charset;", Arc::new(move |rt| {
-            let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
-            lock(&captured).object_props.entry(handle.0).or_default().insert("charset".to_owned(), JValue::Ref(rt.heap.alloc_string(name.clone())));
             JValue::Ref(handle)
         }));
     }

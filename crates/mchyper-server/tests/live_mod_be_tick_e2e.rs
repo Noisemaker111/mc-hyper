@@ -2098,6 +2098,18 @@ fn real_pipe_mod_materializes_exact_256_block_states_and_default_offsets() {
             .load_mod_jar_path(&tm_jar)
             .expect("load real torchmaster jar");
     }
+    let mgu_jar = mods_dir.join("mob_grinding_utils-1.1.10+mc1.21.1.jar");
+    if mgu_jar.is_file() {
+        ticker
+            .load_mod_jar_path(&mgu_jar)
+            .expect("load real mob_grinding_utils jar");
+    }
+    let ds_jar = mods_dir.join("DimStorage-1.21.1-9.1.1.jar");
+    if ds_jar.is_file() {
+        ticker
+            .load_mod_jar_path(&ds_jar)
+            .expect("load real DimStorage jar");
+    }
     let receipt = ticker.run_loaded_mod_initializers();
     let states = ticker.registered_block_states();
     let captured_blocks = ticker
@@ -2234,6 +2246,32 @@ fn real_pipe_mod_materializes_exact_256_block_states_and_default_offsets() {
             assert!(
                 states.contains_key(tm_block),
                 "missing materialized layout for {tm_block}: {tm_materialized:?}"
+            );
+        }
+    }
+    if mgu_jar.is_file() {
+        let mgu_materialized: Vec<(&String, &ModdedBlockStateLayout)> = states
+            .iter()
+            .filter(|(k, _)| k.starts_with("mob_grinding_utils:"))
+            .collect();
+        assert!(
+            mgu_materialized.len() >= 20,
+            "mob_grinding_utils must materialize >= 20 real blocks via @Mod-first init, got {}: {mgu_materialized:?}",
+            mgu_materialized.len()
+        );
+        assert!(
+            states.contains_key("mob_grinding_utils:absorption_hopper"),
+            "missing mob_grinding_utils:absorption_hopper"
+        );
+    }
+    if ds_jar.is_file() {
+        for ds_block in [
+            "dimstorage:dimensional_chest",
+            "dimstorage:dimensional_tank",
+        ] {
+            assert!(
+                states.contains_key(ds_block),
+                "missing materialized layout for {ds_block}"
             );
         }
     }

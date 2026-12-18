@@ -117,6 +117,7 @@ pub struct ModBeTicker {
     runtime: McRuntime,
     loaded_jars: usize,
     loaded_class_names: BTreeSet<String>,
+    jar_class_groups: Vec<Vec<String>>,
     targets: Vec<LoadedTickTarget>,
     active: HashMap<BlockPos, ActiveModBe>,
     total_ticks_executed: u64,
@@ -145,6 +146,7 @@ impl ModBeTicker {
             runtime: McRuntime::new(),
             loaded_jars: 0,
             loaded_class_names: BTreeSet::new(),
+            jar_class_groups: Vec::new(),
             targets: Vec::new(),
             active: HashMap::new(),
             total_ticks_executed: 0,
@@ -218,28 +220,42 @@ impl ModBeTicker {
         &self.runtime.registered_block_states
     }
 
-    /// Runs `<clinit>` for every loaded class in deterministic sorted
-    /// order against the live runtime, then materializes `StateDefinition`
-    /// layouts for every registered `minecraft:block` supplier. Failures
-    /// are counted and skipped fail-closed so one bad class never aborts
-    /// initialization of the rest.
+    /// Instantiates `@Mod` entrypoints first (matching real NeoForge JVM
+    /// lazy `<clinit>` semantics so unreferenced/feature-flagged classes in
+    /// mods whose `@Mod` constructors succeed are never speculatively
+    /// initialized), falls back to deterministic sorted `<clinit>` sweeps
+    /// only for jars without a clean `@Mod` init, and materializes exact
+    /// `StateDefinition` layouts for every registered `minecraft:block`
+    /// supplier. Failures are counted and skipped fail-closed.
     pub fn run_loaded_mod_initializers(&mut self) -> ModInitReceipt {
-        let class_names: Vec<String> = self.loaded_class_names.iter().cloned().collect();
+        let trace = std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some();
+        let (succeeded_entrypoints, failed_entrypoints) =
+            self.run_mod_entrypoint_constructors(trace);
         let mut clinits_attempted = 0_usize;
         let mut clinits_succeeded = 0_usize;
-        let trace = std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some();
-        for class_name in class_names {
-            clinits_attempted = clinits_attempted.saturating_add(1);
-            let outcome = catch_unwind(AssertUnwindSafe(|| {
-                self.loader.ensure_clinit(&class_name, &mut self.runtime)
-            }));
-            if matches!(outcome, Ok(Ok(()))) {
-                clinits_succeeded = clinits_succeeded.saturating_add(1);
-            } else if trace {
-                eprintln!("clinit failed {class_name}: {outcome:?}");
+        let groups: Vec<Vec<String>> = self.jar_class_groups.clone();
+        for group in groups {
+            let has_clean_mod_init = group
+                .iter()
+                .any(|c| succeeded_entrypoints.contains(c))
+                && !group.iter().any(|c| failed_entrypoints.contains(c));
+            if has_clean_mod_init {
+                continue;
+            }
+            let mut sorted = group;
+            sorted.sort();
+            for class_name in sorted {
+                clinits_attempted = clinits_attempted.saturating_add(1);
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    self.loader.ensure_clinit(&class_name, &mut self.runtime)
+                }));
+                if matches!(outcome, Ok(Ok(()))) {
+                    clinits_succeeded = clinits_succeeded.saturating_add(1);
+                } else if trace {
+                    eprintln!("clinit failed {class_name}: {outcome:?}");
+                }
             }
         }
-        self.run_mod_entrypoint_constructors(trace);
         self.materialize_registered_block_states();
         ModInitReceipt {
             clinits_attempted,
@@ -254,8 +270,14 @@ impl ModBeTicker {
     /// whose constructor injects any subset of NeoForge FML's standard
     /// `(Dist, IEventBus, ModContainer)` parameters, capturing blocks, items,
     /// block entities, and server configs registered during mod construction.
-    /// Purely structural; fail-closed per entrypoint.
-    fn run_mod_entrypoint_constructors(&mut self, trace: bool) {
+    /// Returns `(succeeded_classes, failed_classes)`. Purely structural;
+    /// fail-closed per entrypoint.
+    fn run_mod_entrypoint_constructors(
+        &mut self,
+        trace: bool,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut succeeded = BTreeSet::new();
+        let mut failed = BTreeSet::new();
         let entrypoints = self.loader.mod_entrypoints();
         for (class_name, mod_id, inits) in entrypoints {
             let Some((descriptor, param_types)) = pick_mod_constructor(&inits) else {
@@ -266,7 +288,10 @@ impl ModBeTicker {
                 mchyper_jvmrt::classloader::SHIM_CLASS_EVENT_BUS,
                 0,
             );
-            let container = self.runtime.heap.alloc_instance(CLASS_OBJECT, 0);
+            let container = self.runtime.heap.alloc_instance(
+                mchyper_jvmrt::classloader::SHIM_CLASS_MOD_CONTAINER,
+                0,
+            );
             let dist = self
                 .loader
                 .resolve_static_field_shim(
@@ -298,12 +323,18 @@ impl ModBeTicker {
                 )
             }));
             self.runtime.active_mod_id = None;
+            if matches!(outcome, Ok(Ok(()))) {
+                succeeded.insert(class_name.clone());
+            } else {
+                failed.insert(class_name.clone());
+            }
             if trace {
                 eprintln!(
                     "mod_entrypoint @Mod(\"{mod_id}\") {class_name}.<init>{descriptor} -> {outcome:?}"
                 );
             }
         }
+        (succeeded, failed)
     }
 
     /// Invokes each captured `DeferredRegister` block supplier and its
@@ -417,6 +448,7 @@ impl ModBeTicker {
             }
         }
         let discovered_targets = self.discover_targets(&newly_loaded);
+        self.jar_class_groups.push(newly_loaded);
         Ok(ModBeJarLoadReceipt {
             jar_classes,
             loaded_classes,
