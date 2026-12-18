@@ -22,7 +22,8 @@ async function digest(file: string, alg = "sha256") {
   return createHash(alg).update(await Bun.file(file).bytes()).digest("hex");
 }
 function execute(cwd: string, ...cmd: string[]) {
-  const p = Bun.spawnSync(cmd, {cwd, env: {...process.env}, stdout: "pipe", stderr: "pipe"});
+  console.log("Comparing", cmd[0], cmd[0] === "cargo" ? cmd.slice(1, 9).join(" ") : cmd[1]);
+  const p = Bun.spawnSync(cmd, {cwd, env: {...process.env}, stdout: "pipe", stderr: "pipe", timeout: 300_000});
   if (!p.success) throw Error(p.stderr.toString() + p.stdout.toString());
   return p.stdout.toString().trim();
 }
@@ -54,7 +55,11 @@ for (const [name, rust] of [["ClientboundContainerSetSlotPacket","ContainerSetSl
 const stack = "Lnet/minecraft/world/item/ItemStack;";
 const insert = "net/minecraft/world/inventory/Slot.safeInsert:(" + stack + "I)" + stack;
 bindings.set(insert, "mchyper_server::vanilla_session::apply_stack_click (same-item insertion only)");
+bindings.set("net/minecraft/world/inventory/Slot.safeTake:(IILnet/minecraft/world/entity/player/Player;)" + stack,
+  "mchyper_server::vanilla_session::apply_stack_click (plain slot pickup)");
 const crafting = "net/minecraft/world/item/crafting/";
+bindings.set(crafting + "Recipe.getRemainingItems:(L" + crafting + "RecipeInput;)Lnet/minecraft/core/NonNullList;",
+  "mchyper_server::vanilla_session::menu::Menu::take_result (default single ingredient)");
 const input = "L" + crafting + "CraftingInput;";
 const matcher = "mchyper_server::vanilla_session::menu::Menu::result (two synthetic recipes)";
 bindings.set(crafting + "ShapedRecipePattern.matches:(" + input + ")Z", matcher);
@@ -106,8 +111,11 @@ for (const side of ["client", "server"]) {
   const jar = side === "client" ? join(game, "client.jar") : versions[0];
   const cp = [jar, ...libs].join(delimiter);
   execute(run, "java", "-cp", cp, oracle, join(run, side, "declarations.tsv"), side + ".tsv",
-    side + ".transfers", side + ".grids");
+    side + ".transfers", side + ".grids", side + ".remainders");
 }
+const remainders = join(run, "server.remainders");
+const remainderHash = await digest(remainders);
+assert.equal(await digest(join(run, "client.remainders")), remainderHash);
 const grids = join(run, "server.grids");
 const gridHash = await digest(grids);
 assert.equal(await digest(join(run, "client.grids")), gridHash);
@@ -118,6 +126,11 @@ assert.match(gridReplay, /1 passed/);
 console.log("19,764 grids matched stock for both shaped and shapeless recipes");
 const transfers = join(run, "server.transfers");
 execute(run, "java", "-DbundlerMainClass=net.minecraft.data.Main", "-jar", join(game, "server.jar"), "--reports");
+process.env.MCHYPER_REMAINDERS = remainders;
+const residueReplay = execute(root, "cargo", "test", "--locked", "-q", "-p", "mchyper-server",
+  "--lib", "stock_remainders", "--", "--ignored");
+assert.match(residueReplay, /1 passed/);
+console.log("Default crafting remainders matched for 1,332 non-air items");
 const transferHash = await digest(transfers);
 assert.equal(await digest(join(run, "client.transfers")), transferHash);
 const cases = (await Bun.file(transfers).text()).trim().split(/\r?\n/);
@@ -152,4 +165,4 @@ const horizon = execute(resolve(root, "../mc-client-hyper"), "cargo", "run", "--
   "-p", "horizon-mmt-net", "--example", "stock_inventory", "--", stock);
 console.log(horizon);
 await Bun.write(join(run, "verified.json"), JSON.stringify({...report, hash, result, horizon,
-  gridHash, grids: 19764, transferHash, transfers: cases.length, control: "wrong output rejected"}, null, 2));
+  remainderHash, gridHash, grids: 19764, transferHash, transfers: cases.length, control: "wrong output rejected"}, null, 2));

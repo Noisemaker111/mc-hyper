@@ -8,17 +8,46 @@ use mchyper_ir::sha256::sha256;
 
 /// Default limits keyed by registry name. Custom component patches are separate.
 #[derive(Debug, Default)]
-pub struct ItemLimits(BTreeMap<String, u32>);
+pub struct ItemLimits {
+    limits: BTreeMap<String, u32>,
+    remainders: BTreeMap<String, String>,
+}
 
 impl ItemLimits {
     /// Legacy installations without a staged report retain the historical default.
     pub fn get(&self, name: &str) -> u32 {
-        self.0.get(name).copied().unwrap_or(64)
+        self.limits.get(name).copied().unwrap_or(64)
     }
 
     /// Parse a pinned report. Reject partial or altered tables before accepting players.
     pub fn load(path: &Path) -> io::Result<Self> {
-        Self::parse(&std::fs::read(path)?)
+        let mut rules = Self::parse(&std::fs::read(path)?)?;
+        let packaged = path.with_file_name("crafting-remainders-1.21.1.json");
+        let source = if packaged.try_exists()? {
+            packaged
+        } else {
+            mmt_layer::MmtRoot::discover(None)
+                .map_err(|_| io::Error::other("missing MMT crafting remainders"))?
+                .knowledge_dir()
+                .join("crafting-remainders-1.21.1.json")
+        };
+        let data = std::fs::read(source)
+            .map_err(|e| io::Error::other(format!("MMT crafting remainders: {e}")))?;
+        rules.remainders = serde_json::from_slice(&data)?;
+        if crate::sha256_hex(&serde_json::to_vec(&rules.remainders)?)
+            != "db0452ceafc73ef59bed42c733e946c3870488f154e7653e1b382b0becb77c67"
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected crafting remainders",
+            ));
+        }
+        Ok(rules)
+    }
+
+    /// The default Recipe.getRemainingItems contract. Special recipes may override it.
+    pub fn remainder(&self, item: &str) -> Option<&str> {
+        self.remainders.get(item).map(String::as_str)
     }
 
     /// Check an in-memory report using the same digest as a staged report.
@@ -43,6 +72,9 @@ impl ItemLimits {
                 "unexpected 1.21.1 stack limits",
             ));
         }
-        Ok(Self(limits))
+        Ok(Self {
+            limits,
+            remainders: BTreeMap::new(),
+        })
     }
 }

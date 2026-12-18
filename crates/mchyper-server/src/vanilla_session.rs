@@ -7130,6 +7130,10 @@ fn handle_play_frame(
                     let Some(peer) = guard.peers.get_mut(&id) else { return false };
                     let Some(player) = guard.survival.players.get_mut(&id) else { return false };
                     let changes = peer.menu.click(player, settings.content_registry.as_deref(), &settings.limits, &click);
+                    let pos = player.pos;
+                    for stack in std::mem::take(&mut peer.menu.drops) {
+                        guard.survival.spawn_drop(pos, stack);
+                    }
                     guard.container_clicks += 1;
                     changes.into_iter().map(|(slot, stack, state_id)| {
                         let mut packet = slot_sync_for_stack_with_table(

@@ -27,6 +27,7 @@ $server = "$dir/mchyper-server.exe"
 Copy-Item -LiteralPath $binary -Destination $server
 Copy-Item -LiteralPath "$base/inline.bin" -Destination "$dir/1.21.1.registries"
 Copy-Item -LiteralPath "$base/generated/reports/items.json" -Destination "$dir/1.21.1.items.json"
+Copy-Item -LiteralPath "$PSScriptRoot/../../modding-accelerator/knowledge/crafting-remainders-1.21.1.json" -Destination $dir
 Write-Output $dir
 function Get-ServerManifest($root) {
     Get-ChildItem -LiteralPath $root -File -Recurse | ForEach-Object {

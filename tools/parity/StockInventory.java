@@ -112,6 +112,7 @@ public class StockInventory {
         var count = method(STACK, "getCount", "()I");
         var set = method(slot, "set", "(" + stack + ")V");
         var get = method(slot, "getItem", "()" + stack);
+        var take = method(slot, "safeTake", "(IILnet/minecraft/world/entity/player/Player;)" + stack);
         var insert = method(slot, "safeInsert", "(" + stack + "I)" + stack);
         var items = (Iterable<?>) field(BUILTINS, "ITEM", "Lnet/minecraft/core/DefaultedRegistry;");
         var idOf = method("net/minecraft/core/Registry", "getId", "(Ljava/lang/Object;)I");
@@ -119,6 +120,15 @@ public class StockInventory {
             int id = (Integer) idOf.invoke(items, item);
             if (id == 0) continue;
             int max = (Integer) limit.invoke(make.newInstance(item, 1));
+            for (int before = 1; before <= max; before++) {
+                for (int button : new int[]{0, 1}) {
+                    set.invoke(target, make.newInstance(item, before));
+                    int requested = button == 0 ? before : (before + 1) / 2;
+                    Object cursor = take.invoke(target, requested, Integer.MAX_VALUE, null);
+                    out.println(id + " " + max + " " + before + " 0 " + button + " "
+                            + count.invoke(get.invoke(target)) + " " + count.invoke(cursor));
+                }
+            }
             for (int before : new TreeSet<>(List.of(0, 1, max - 1, max))) {
                 for (int held : new TreeSet<>(List.of(1, max))) {
                     for (int button : new int[]{0, 1}) {
@@ -136,7 +146,7 @@ public class StockInventory {
     // Enumerate all ternary grids. A and B are distinct ordinary registered items.
     // Shaped: AB / A_. Shapeless: (A or B), A, A.
     @SuppressWarnings("unchecked")
-    void recipes(PrintWriter out) throws Exception {
+    void recipes(PrintWriter out, PrintWriter remainders) throws Exception {
         String base = "net/minecraft/world/item/crafting/";
         String list = "net/minecraft/core/NonNullList";
         String category = base + "CraftingBookCategory";
@@ -167,6 +177,22 @@ public class StockInventory {
         var recipe = constructor(shapeless, "(Ljava/lang/String;L" + category + ";L" + STACK + ";L" + list + ";)V")
                 .newInstance("", field(category, "MISC", "L" + category + ";"), b, mix);
         var grid = method(input, "of", "(IILjava/util/List;)L" + input + ";");
+        var remaining = method(base + "Recipe", "getRemainingItems",
+                "(L" + base + "RecipeInput;)L" + list + ";");
+        var registry = (Iterable<?>) field(BUILTINS, "ITEM", "Lnet/minecraft/core/DefaultedRegistry;");
+        var key = method("net/minecraft/core/Registry", "getKey", "(Ljava/lang/Object;)Lnet/minecraft/resources/ResourceLocation;");
+        var itemOf = method(STACK, "getItem", "()Lnet/minecraft/world/item/Item;");
+        var count = method(STACK, "getCount", "()I");
+        for (Object item : registry) {
+            Object single = grid.invoke(null, 1, 1, List.of(make.newInstance(item, 1)));
+            var residue = (List<?>) remaining.invoke(recipe, single);
+            if (!residue.isEmpty()) {
+                Object result = residue.get(0);
+                remainders.println(key.invoke(registry, item) + " " + key.invoke(registry, itemOf.invoke(result))
+                        + " " + count.invoke(result));
+            }
+        }
+        if (remainders.checkError()) throw new IOException("cannot write remainders");
         var matches = method(shaped, "matches", "(L" + input + ";)Z");
         var unordered = method(shapeless, "matches", "(L" + input + ";Lnet/minecraft/world/level/Level;)Z");
         for (int size : new int[]{2,3}) {
@@ -199,8 +225,9 @@ public class StockInventory {
         try (var out = new PrintWriter(Files.newBufferedWriter(Path.of(args[2])))) {
             stock.transfers(out);
         }
-        try (var out = new PrintWriter(Files.newBufferedWriter(Path.of(args[3])))) {
-            stock.recipes(out);
+        try (var out = new PrintWriter(Files.newBufferedWriter(Path.of(args[3])));
+             var remaining = new PrintWriter(Files.newBufferedWriter(Path.of(args[4])))) {
+            stock.recipes(out, remaining);
         }
     }
 }
