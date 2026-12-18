@@ -1,0 +1,169 @@
+diff --git a/ristretto_intrinsics/src/java/lang/classloader.rs b/ristretto_intrinsics/src/java/lang/classloader.rs
+index 7aadd4c..ae1595a 100644
+--- a/ristretto_intrinsics/src/java/lang/classloader.rs
++++ b/ristretto_intrinsics/src/java/lang/classloader.rs
+@@ -367,6 +367,14 @@ pub(crate) async fn class_object_from_bytes<T: Thread + 'static>(
+         class.set_interfaces(interfaces)?;
+     }
+
++    // Sealed supertypes already have mirrors. Resolve this definition's
++    // module from the defining loader before comparing module identities.
++    if let Some(loader) = &upgraded_loader
++        && let Some(object) = loader.object().await
++        && let Some(module) = registry.package_module(&class, &object)
++    {
++        class.set_module_name(Some(module.as_object_ref()?.value("name")?.as_string()?))?;
++    }
+     class.validate_hierarchy()?;
+     drop(derivation_guard);
+
+diff --git a/ristretto_intrinsics/src/java/lang/module.rs b/ristretto_intrinsics/src/java/lang/module.rs
+index 28d28d3..4cc8a9c 100644
+--- a/ristretto_intrinsics/src/java/lang/module.rs
++++ b/ristretto_intrinsics/src/java/lang/module.rs
+@@ -85,9 +85,10 @@ pub fn add_exports_to_all_0<T: Thread + 'static>(
+         Some(package_name.as_string()?)
+     };
+
+-    // Update the module system to add an unqualified export
+-    if let (Some(from), Some(pkg)) = (from_name, package) {
++    // Update the module system to add an unqualified export (null pkg = all packages)
++    if let Some(from) = from_name {
+         let vm = thread.vm()?;
++        let pkg = package.unwrap_or_else(|| "*".to_string());
+         vm.module_system().add_export_to_all(&from, &pkg);
+     }
+
+diff --git a/ristretto_vm/src/module_system.rs b/ristretto_vm/src/module_system.rs
+index 238a9e8..60d068b 100644
+--- a/ristretto_vm/src/module_system.rs
++++ b/ristretto_vm/src/module_system.rs
+@@ -125,7 +125,7 @@ impl ModuleSystem {
+         exports
+             .entry(source_module.to_string())
+             .or_default()
+-            .entry(package.to_string())
++            .entry(package.replace('.', "/"))
+             .or_default()
+             .insert(target.to_string());
+     }
+@@ -161,14 +161,23 @@ impl ModuleSystem {
+             return true;
+         }
+
++        // Open/automatic modules defined via defineModule0 export all packages
++        if self.is_module_open(source_module) {
++            return true;
++        }
++
+         // Check dynamic runtime state
+         let exports = self.exports.read();
+-        if let Some(module_exports) = exports.get(source_module)
+-            && let Some(targets) = module_exports.get(package)
+-        {
+-            return targets.contains(target_module)
+-                || targets.contains("ALL")
+-                || (target_module == ALL_UNNAMED && targets.contains(ALL_UNNAMED));
++        if let Some(module_exports) = exports.get(source_module) {
++            if module_exports.get("*").is_some_and(|t| t.contains("ALL") || t.contains(target_module)) {
++                return true;
++            }
++            if let Some(targets) = module_exports.get(&package.replace('.', "/"))
++            {
++                return targets.contains(target_module)
++                    || targets.contains("ALL")
++                    || (target_module == ALL_UNNAMED && targets.contains(ALL_UNNAMED));
++            }
+         }
+         false
+     }
+@@ -186,7 +195,7 @@ impl ModuleSystem {
+         opens
+             .entry(source_module.to_string())
+             .or_default()
+-            .entry(package.to_string())
++            .entry(package.replace('.', "/"))
+             .or_default()
+             .insert(target.to_string());
+     }
+@@ -226,7 +235,7 @@ impl ModuleSystem {
+         // Check dynamic runtime state
+         let opens = self.opens.read();
+         if let Some(module_opens) = opens.get(source_module)
+-            && let Some(targets) = module_opens.get(package)
++            && let Some(targets) = module_opens.get(&package.replace('.', "/"))
+         {
+             return targets.contains(target_module)
+                 || targets.contains("ALL")
+diff --git a/ristretto_vm/src/module_system/access.rs b/ristretto_vm/src/module_system/access.rs
+index 0627183..6586726 100644
+--- a/ristretto_vm/src/module_system/access.rs
++++ b/ristretto_vm/src/module_system/access.rs
+@@ -105,8 +105,8 @@ impl ModuleSystem {
+         to_module: &str,
+         package: &str,
+     ) -> AccessCheckResult {
+-        // Same module always has access
+-        if from_module == to_module {
++        // Same module always has access; unnamed target module exports all packages (JPMS spec)
++        if from_module == to_module || to_module == ALL_UNNAMED {
+             return AccessCheckResult::Allowed;
+         }
+
+@@ -150,8 +150,8 @@ impl ModuleSystem {
+         to_module: &str,
+         package: &str,
+     ) -> AccessCheckResult {
+-        // Same module always has access
+-        if from_module == to_module {
++        // Same module always has access; unnamed target module exports all packages (JPMS spec)
++        if from_module == to_module || to_module == ALL_UNNAMED {
+             return AccessCheckResult::Allowed;
+         }
+
+diff --git a/ristretto_vm/src/vm/bootstrap.rs b/ristretto_vm/src/vm/bootstrap.rs
+index 2bc5494..88f4cce 100644
+--- a/ristretto_vm/src/vm/bootstrap.rs
++++ b/ristretto_vm/src/vm/bootstrap.rs
+@@ -847,6 +847,41 @@ impl VM {
+                             .await?
+                         && !mref.is_null()
+                     {
++                        // Replace synthetic ModuleDescriptor with JDK's real ModuleReference.descriptor()
++                        // (which carries isAutomatic + META-INF/services provides) and register in app ServicesCatalog.
++                        if let Some(real_desc) = self
++                            .invoke(
++                                "java.lang.module.ModuleReference",
++                                "descriptor()Ljava/lang/module/ModuleDescriptor;",
++                                &[mref.clone()],
++                            )
++                            .await?
++                            && !real_desc.is_null()
++                            && let Some(defined) = self.module_system.get_module(name)
++                            && let Some(module_value) = defined.module_object
++                        {
++                            {
++                                let mut module_obj = module_value.as_object_mut()?;
++                                module_obj.set_value_unchecked("descriptor", real_desc)?;
++                            }
++                            if let Some(app_catalog) = self
++                                .invoke(
++                                    "jdk.internal.module.ServicesCatalog",
++                                    "getServicesCatalog(Ljava/lang/ClassLoader;)Ljdk/internal/module/ServicesCatalog;",
++                                    &[app_loader.clone()],
++                                )
++                                .await?
++                                && !app_catalog.is_null()
++                            {
++                                let _ = self
++                                    .invoke(
++                                        "jdk.internal.module.ServicesCatalog",
++                                        "register(Ljava/lang/Module;)V",
++                                        &[app_catalog, module_value],
++                                    )
++                                    .await;
++                            }
++                        }
+                         self.invoke(
+                             "jdk.internal.loader.BuiltinClassLoader",
+                             "loadModule(Ljava/lang/module/ModuleReference;)V",
