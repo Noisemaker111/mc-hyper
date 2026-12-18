@@ -33,3 +33,36 @@ for a speed comparison.
 The sealed test creates a named module on a custom loader, then corrupts the
 permitted subclass list in a second copy. Both runtimes must accept the valid
 hierarchy and reject the invalid one.
+
+## Profile one Linux startup
+
+Install matching Linux perf tools, Python 3 and binutils. The wrapper uses
+noninteractive sudo only for perf attached to its own stopped child. The Java
+workload stays unprivileged. From this directory, after building, run
+
+```sh
+export PROBE_BIN=$(realpath "$bin")
+python3 run.py ./trace.sh --java-home "$JAVA_HOME" --neoforge "$NEOFORGE_DIR" --seconds 1500
+python3 analyze.py /tmp/mch-init-EXAMPLE
+```
+
+Replace the example with the printed run directory. Decode on the same host
+before replacing the binary. Use `--previous DIRECTORY` to compare stage durations.
+A timeout or failure still has diagnostic value. Check exit status, settings
+and the last milestone before comparing two runs. Keep the entire directory.
+
+* timing.json contains elapsed time and wait4 CPU seconds for the child.
+* stages.jsonl partitions elapsed time by observed log markers. Labels name
+  the starting event, not an exclusive attribution to one subsystem.
+* events.jsonl records monotonic observation times with about 5 ms polling
+  granularity. Buffered output can appear later than the work.
+* sched.jsonl records CPU and runnable wait counters about every 100 ms.
+  Stage totals use the ending snapshot and miss final intervals of exited
+  threads. CPU work on multiple threads can overlap.
+* cpu.data holds perf samples. samples.tsv gives nanoseconds from start,
+  thread ID, instruction pointer and index into symbols.json. Categories
+  use symbol names, so generic functions can span several subsystems.
+  Unknown addresses include generated code. Sample counts are statistical,
+  not elapsed milliseconds. Kernel CPU is included only in process accounting.
+* Use `--partial` for provisional inspection. It writes partial.jsonl and
+  refreshes samples.tsv and symbols.json. Decode again after exit.
