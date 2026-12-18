@@ -26,6 +26,6 @@ Build one Minecraft experience in Rust across every Java Edition version. A play
 - Keep original packs and saves read-only. Use isolated profiles, disposable worlds and separate caches. Real desktop play is required for gameplay claims. Measure speed against stock only after matching behavior.
 - Keep `lib.rs` `pub mod` lists and dispatch tables alphabetical, 1 entry per line so parallel worktrees merge cleanly.
 - Structural matching only: finders, fix families, and IR passes inspect bytecode/IR/JDK contracts only (`tools/lib/map.test.ts` fails on any mod or game name).
-- Anti-Goodharting: `fixtures/golden/` and `tools/parity-diff.ts` are Lead-owned and read-only to workers; `tools/land.ts` enforces the golden guard on `ready` and `queue`. Every packet/opcode/thunk test must assert non-zero input -> state mutation -> output/save round-trip (zero count-only stub gates).
+- Anti-Goodharting: `fixtures/golden/` and `tools/parity-diff.ts` are protected reference inputs; `tools/land.ts` enforces the golden guard on `ready` and `queue`. Every packet/opcode/thunk test must assert non-zero input -> state mutation -> output/save round-trip (zero count-only stub gates).
 - Hard-link server folders (`linkTree`) for stock baseline capture; never touch live ARK servers on `dev-box` (ports `7777-7799`, `7877-7878`, `8080`, `8790`, `27015-27035`, `27115`, `27120`).
 - Zero Calcite (AGPL-3.0) source or data in this repo.
