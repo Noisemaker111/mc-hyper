@@ -117,6 +117,7 @@ const gridReplay = execute(root, "cargo", "test", "--locked", "-q", "-p", "mchyp
 assert.match(gridReplay, /1 passed/);
 console.log("19,764 grids matched stock for both shaped and shapeless recipes");
 const transfers = join(run, "server.transfers");
+execute(run, "java", "-DbundlerMainClass=net.minecraft.data.Main", "-jar", join(game, "server.jar"), "--reports");
 const transferHash = await digest(transfers);
 assert.equal(await digest(join(run, "client.transfers")), transferHash);
 const cases = (await Bun.file(transfers).text()).trim().split(/\r?\n/);

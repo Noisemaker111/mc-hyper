@@ -13,6 +13,7 @@ pub mod dep_graph;
 pub mod events;
 pub mod f2345;
 pub mod f6_to_f12;
+pub mod item_limits;
 pub mod kubejs_recipes;
 pub mod loader;
 pub mod map_jsonl;

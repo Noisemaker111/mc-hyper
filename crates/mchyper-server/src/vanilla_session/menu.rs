@@ -142,6 +142,7 @@ impl Menu {
         &mut self,
         player: &mut SurvivalPlayer,
         registry: Option<&PackContentRegistry>,
+        limits: &super::ItemLimits,
         click: &ClickContainerC2S,
     ) -> Vec<(i16, Slot, i32)> {
         let size = if click.window_id == 0 { 2 } else { 3 };
@@ -149,7 +150,10 @@ impl Menu {
         let wire = |i: usize| start + (i + 27) % 36;
         let before = player.inventory.clone();
         let old = self.grid.clone();
-        let result = registry.and_then(|r| self.result(r, size));
+        let mut result = registry.and_then(|r| self.result(r, size));
+        if let Some(stack) = &mut result {
+            stack.max_stack = limits.get(&stack.item_id);
+        }
         let selected = usize::try_from(click.slot).ok();
         let mut accepted = false;
         if click.mode == 0 && matches!(click.button, 0 | 1) {
@@ -165,11 +169,11 @@ impl Menu {
                         click.button,
                     );
                 } else if (start..start + 36).contains(&index) {
-                    accepted = apply_stack_click(
-                        &mut player.inventory[(index - start + 9) % 36],
-                        &mut self.cursor,
-                        click.button,
-                    );
+                    let slot = &mut player.inventory[(index - start + 9) % 36];
+                    if let Some(stack) = slot {
+                        stack.max_stack = limits.get(&stack.item_id);
+                    }
+                    accepted = apply_stack_click(slot, &mut self.cursor, click.button);
                 }
             }
         }
@@ -310,7 +314,7 @@ mod tests {
                 let bytes = click.encode();
 
                 let click = ClickContainerC2S::decode(&bytes).unwrap();
-                let changes = menu.click(&mut player, Some(&reg), &click);
+                let changes = menu.click(&mut player, Some(&reg), &Default::default(), &click);
                 let (saved, extra) = menu.returned(&player);
                 assert!(extra.is_empty());
                 if step < 5 {

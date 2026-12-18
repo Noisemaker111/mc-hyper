@@ -18,8 +18,11 @@ signed windows, state changes and click mode encoding. The control corrupts
 the expected bytes and must produce a decoding or encoding mismatch.
 Horizon checks inbound slot translation and clears only. The transfer cases
 invoke Slot.safeInsert with ordinary same-item stacks at capacity boundaries.
-Rust must reproduce the resulting slot, cursor and mutation flag. The stock
-stack limit is supplied as input, so this does not verify Rust item metadata.
+Rust must reproduce the resulting slot, cursor and mutation flag. The game
+methods supply expected limits. Rust looks up each protocol ID in its item
+table and reads the limit by name from a separately generated report. A
+changed limit must fail validation. The desktop runner stages that report
+beside the executable. Without it the legacy default of 64 remains a gap.
 
 The grid comparison runs the original shaped and shapeless matchers for
 all 19,764 arrangements of empty, A and B on 2×2 and 3×3 grids. It uses

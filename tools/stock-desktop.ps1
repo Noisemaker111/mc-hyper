@@ -26,6 +26,7 @@ New-Item -ItemType Directory "$dir/client/assets/indexes" | Out-Null
 $server = "$dir/mchyper-server.exe"
 Copy-Item -LiteralPath $binary -Destination $server
 Copy-Item -LiteralPath "$base/inline.bin" -Destination "$dir/1.21.1.registries"
+Copy-Item -LiteralPath "$base/generated/reports/items.json" -Destination "$dir/1.21.1.items.json"
 Write-Output $dir
 function Get-ServerManifest($root) {
     Get-ChildItem -LiteralPath $root -File -Recurse | ForEach-Object {
