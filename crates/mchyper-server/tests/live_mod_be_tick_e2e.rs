@@ -2092,6 +2092,12 @@ fn real_pipe_mod_materializes_exact_256_block_states_and_default_offsets() {
             .load_mod_jar_path(&if_jar)
             .expect("load real ironfurnaces jar");
     }
+    let tm_jar = mods_dir.join("torchmaster-neoforge-1.21.1-21.1.13.jar");
+    if tm_jar.is_file() {
+        ticker
+            .load_mod_jar_path(&tm_jar)
+            .expect("load real torchmaster jar");
+    }
     let receipt = ticker.run_loaded_mod_initializers();
     let states = ticker.registered_block_states();
     let captured_blocks = ticker
@@ -2154,6 +2160,29 @@ fn real_pipe_mod_materializes_exact_256_block_states_and_default_offsets() {
             fs_blocks >= 48,
             "@Mod(\"functionalstorage\") constructor must register >= 48 wooden/controller drawer blocks, got {fs_blocks}"
         );
+        let fs_materialized: Vec<(&String, &ModdedBlockStateLayout)> = states
+            .iter()
+            .filter(|(k, _)| k.starts_with("functionalstorage:"))
+            .collect();
+        assert!(
+            fs_materialized.len() >= 48,
+            "functionalstorage must materialize >= 48 real drawer/controller blocks, got {}: {fs_materialized:?}",
+            fs_materialized.len()
+        );
+        for drawer in [
+            "functionalstorage:oak_1",
+            "functionalstorage:acacia_1",
+            "functionalstorage:compacting_drawer",
+            "functionalstorage:storage_controller",
+        ] {
+            let got = states
+                .get(drawer)
+                .unwrap_or_else(|| panic!("missing materialized layout for {drawer}: {states:?}"));
+            assert!(
+                got.state_count >= 4 && got.default_offset < got.state_count,
+                "{drawer} must materialize real multi-property state space, got {got:?}"
+            );
+        }
         let armory = states
             .get("functionalstorage:armory_cabinet")
             .unwrap_or_else(|| {
@@ -2184,6 +2213,27 @@ fn real_pipe_mod_materializes_exact_256_block_states_and_default_offsets() {
             assert!(
                 got.state_count >= 8 && got.default_offset < got.state_count,
                 "{furnace} must materialize real multi-property state space, got {got:?}"
+            );
+        }
+    }
+    if tm_jar.is_file() {
+        let tm_materialized: Vec<(&String, &ModdedBlockStateLayout)> = states
+            .iter()
+            .filter(|(k, _)| k.starts_with("torchmaster:"))
+            .collect();
+        assert!(
+            tm_materialized.len() >= 4,
+            "torchmaster must materialize >= 4 real blocks via ServiceLoader + @Mod init, got {}: {tm_materialized:?}",
+            tm_materialized.len()
+        );
+        for tm_block in [
+            "torchmaster:megatorch",
+            "torchmaster:dreadlamp",
+            "torchmaster:feral_flare_lantern",
+        ] {
+            assert!(
+                states.contains_key(tm_block),
+                "missing materialized layout for {tm_block}: {tm_materialized:?}"
             );
         }
     }

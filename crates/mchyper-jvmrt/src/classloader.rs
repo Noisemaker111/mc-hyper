@@ -507,6 +507,12 @@ pub const SHIM_CLASS_HOLDER: ClassId = ClassId(1013);
 pub const SHIM_CLASS_RANDOM_SOURCE: ClassId = ClassId(1014);
 /// `Player` handle.
 pub const SHIM_CLASS_PLAYER: ClassId = ClassId(1015);
+/// NeoForge `ModContainer` / `FMLModContainer` handle.
+pub const SHIM_CLASS_MOD_CONTAINER: ClassId = ClassId(1016);
+/// `java/lang/Thread` handle.
+pub const SHIM_CLASS_THREAD: ClassId = ClassId(1017);
+/// `java/nio/file/FileSystem` handle.
+pub const SHIM_CLASS_FILE_SYSTEM: ClassId = ClassId(1018);
 /// `BlockEntity` model / BakedModel handle.
 pub const SHIM_CLASS_OBJECT: ClassId = ClassId::OBJECT;
 
@@ -1505,6 +1511,14 @@ impl ModClassLoader {
         self.platform_index = Some(index);
     }
 
+    /// Resolves `META-INF/services/<service_binary_name>` provider internal
+    /// class names from the attached [`PlatformClassIndex`].
+    pub fn service_providers(&self, service_binary_name: &str) -> Vec<String> {
+        self.platform_index
+            .as_ref()
+            .map_or_else(Vec::new, |index| index.service_providers(service_binary_name))
+    }
+
     /// Attaches the native-first static method executor.
     pub fn set_native_executor(&mut self, exec: Box<dyn NativeMethodExecutor>) {
         self.native_executor = Some(exec);
@@ -1779,6 +1793,9 @@ impl ModClassLoader {
             SHIM_CLASS_DATA_RESULT => "com/mojang/serialization/DataResult",
             SHIM_CLASS_PAIR => "com/mojang/datafixers/util/Pair",
             SHIM_CLASS_PLAYER => "net/minecraft/world/entity/player/Player",
+            SHIM_CLASS_MOD_CONTAINER => "net/neoforged/fml/javafmlmod/FMLModContainer",
+            SHIM_CLASS_THREAD => "java/lang/Thread",
+            SHIM_CLASS_FILE_SYSTEM => "java/nio/file/FileSystem",
             SHIM_CLASS_LOGGER => "org/apache/logging/log4j/Logger",
             _ => return None,
         };
@@ -2884,7 +2901,9 @@ impl ModClassLoader {
             // with shimmed `<init>` like `HashMap`/`HashSet`/`EnumMap`); real
             // lifted maps/sets/iterators (Guava `CompactHashMap`, `KeySet`,
             // FastUtil) carry real JVM fields and must run their own bytecode.
-            if candidate == "java/util/Iterator" && class_id != Some(SHIM_CLASS_ITERATOR) {
+            if matches!(candidate, "java/util/Iterator" | "java/util/ListIterator")
+                && class_id != Some(SHIM_CLASS_ITERATOR)
+            {
                 continue;
             }
             if candidate == "java/util/stream/Stream" && class_id != Some(SHIM_CLASS_STREAM) {
@@ -3185,7 +3204,7 @@ impl ModClassLoader {
             CLASS_ITEM_STACK => &["net/minecraft/world/item/ItemStack"],
             CLASS_LEVEL => &["net/minecraft/world/level/Level"],
             SHIM_CLASS_OPTIONAL => &["java/util/Optional"],
-            SHIM_CLASS_ITERATOR => &["java/util/Iterator"],
+            SHIM_CLASS_ITERATOR => &["java/util/ListIterator", "java/util/Iterator"],
             SHIM_CLASS_RESOURCE_LOCATION => &["net/minecraft/resources/ResourceLocation"],
             SHIM_CLASS_BLOCK_POS => &["net/minecraft/core/BlockPos"],
             SHIM_CLASS_ITEM_STACK => &["net/minecraft/world/item/ItemStack"],
@@ -3325,6 +3344,12 @@ impl ModClassLoader {
             SHIM_CLASS_GUI_GRAPHICS => &["net/minecraft/client/gui/GuiGraphics"],
             SHIM_CLASS_FILE => &["java/io/File"],
             SHIM_CLASS_PATH => &["java/nio/file/Path"],
+            SHIM_CLASS_MOD_CONTAINER => &[
+                "net/neoforged/fml/javafmlmod/FMLModContainer",
+                "net/neoforged/fml/ModContainer",
+            ],
+            SHIM_CLASS_THREAD => &["java/lang/Thread"],
+            SHIM_CLASS_FILE_SYSTEM => &["java/nio/file/FileSystem"],
             SHIM_CLASS_BLOCK_PROPERTIES => &["net/minecraft/world/level/block/state/BlockBehaviour$Properties"],
             SHIM_CLASS_ITEM_PROPERTIES => &["net/minecraft/world/item/Item$Properties"],
             SHIM_CLASS_RECIPE_BUILDER => &[
