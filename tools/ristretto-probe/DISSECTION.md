@@ -179,3 +179,22 @@ save/restore) on the identical 300s-capped trace vs this run's baseline
 (marker times + execution-profile entries). <10% progress → guard-first
 order falsified; pivot to intrinsic-dispatch fast-path measurement.
 ≥10% → keep guard win, then C2/C3 in that order.
+
+### Falsifier result (2026-12-18): guard-first FALSIFIED (~0%)
+
+Patched binary (stack-buffer walk in `FastStackSyncGuard::enter`, exact-capacity
+extras Vec, entry-PC save/restore in `thread.rs` — full fork diff saved as
+`fork-full.patch`; sealed-class check SEALED_OK) ran the identical trace at a
+300s cap (`/tmp/mch-init-9rwtfkji` on contabo). Stage-marker offsets vs the
+1506s baseline: launcher-end 115.5s vs 117.4s, mixin-end 146.2s vs 147.3s,
+minecraft-start 245.0s vs 243.6s — all within ±1.6% noise. **Verdict: the
+guard's allocations were never the tax; fix order #1 is demoted.** Keep the
+patch anyway: PC save/restore is a correctness fix (Drop previously left the
+entry frame's PC mutated), and the stack buffer is free.
+
+Next measured levers, in order: (a) lift the `synchronized_method` rejection
+(monitor already acquired pre-dispatch; 416k interp entries @300s) and lower
+`monitorenter/exit` (0xc2: 943k interp entries @300s) to the existing slow
+helper — one A/B each; (b) synchronous intrinsic fast-path in
+`dispatch_method` (69.6M intrinsic entries full-run); (c) invokedynamic
+guarded direct extraction (C2) for `ConstantCallSite`.

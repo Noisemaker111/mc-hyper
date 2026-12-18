@@ -1,0 +1,267 @@
+diff --git a/ristretto_intrinsics/src/java/lang/classloader.rs b/ristretto_intrinsics/src/java/lang/classloader.rs
+index 7aadd4c..ae1595a 100644
+--- a/ristretto_intrinsics/src/java/lang/classloader.rs
++++ b/ristretto_intrinsics/src/java/lang/classloader.rs
+@@ -367,6 +367,14 @@ pub(crate) async fn class_object_from_bytes<T: Thread + 'static>(
+         class.set_interfaces(interfaces)?;
+     }
+ 
++    // Sealed supertypes already have mirrors. Resolve this definition's
++    // module from the defining loader before comparing module identities.
++    if let Some(loader) = &upgraded_loader
++        && let Some(object) = loader.object().await
++        && let Some(module) = registry.package_module(&class, &object)
++    {
++        class.set_module_name(Some(module.as_object_ref()?.value("name")?.as_string()?))?;
++    }
+     class.validate_hierarchy()?;
+     drop(derivation_guard);
+ 
+diff --git a/ristretto_intrinsics/src/java/lang/module.rs b/ristretto_intrinsics/src/java/lang/module.rs
+index 28d28d3..4cc8a9c 100644
+--- a/ristretto_intrinsics/src/java/lang/module.rs
++++ b/ristretto_intrinsics/src/java/lang/module.rs
+@@ -85,9 +85,10 @@ pub fn add_exports_to_all_0<T: Thread + 'static>(
+         Some(package_name.as_string()?)
+     };
+ 
+-    // Update the module system to add an unqualified export
+-    if let (Some(from), Some(pkg)) = (from_name, package) {
++    // Update the module system to add an unqualified export (null pkg = all packages)
++    if let Some(from) = from_name {
+         let vm = thread.vm()?;
++        let pkg = package.unwrap_or_else(|| "*".to_string());
+         vm.module_system().add_export_to_all(&from, &pkg);
+     }
+ 
+diff --git a/ristretto_vm/src/fast_jit/exceptions.rs b/ristretto_vm/src/fast_jit/exceptions.rs
+index b50d803..b71e682 100644
+--- a/ristretto_vm/src/fast_jit/exceptions.rs
++++ b/ristretto_vm/src/fast_jit/exceptions.rs
+@@ -62,26 +62,30 @@ fn expand_inline_frames(sf: &FastShadowFrame) -> (usize, Vec<SyncedFastFrame>) {
+ pub(super) struct FastStackSyncGuard<'a> {
+     thread: &'a Thread,
+     pushed: usize,
++    saved_pc: Option<usize>,
+ }
+ 
+ impl<'a> FastStackSyncGuard<'a> {
+     pub(super) fn enter(jit_ctx: &FastJitContext, vm_ctx: &FastVmContext<'a>) -> Self {
+-        let mut raw_frames: Vec<&FastShadowFrame> = Vec::new();
++        const CAP: usize = (ristretto_jit::fast::MAX_FAST_CALL_DEPTH as usize) + 64;
++        let mut raw_buf: [*const FastShadowFrame; CAP] = [std::ptr::null(); CAP];
++        let mut raw_len = 0usize;
+         let mut cur = jit_ctx.shadow_frame_top;
+-        let cap = (ristretto_jit::fast::MAX_FAST_CALL_DEPTH as usize) + 64;
+-        while !cur.is_null() && cur != vm_ctx.entry_shadow_frame_top && raw_frames.len() < cap {
++        while !cur.is_null() && cur != vm_ctx.entry_shadow_frame_top && raw_len < CAP {
+             // SAFETY: every node between `shadow_frame_top` and `entry_shadow_frame_top` is a
+             // live stack-allocated `FastShadowFrame` on this thread's native call stack.
+-            let sf = unsafe { &*cur.cast::<FastShadowFrame>() };
+-            raw_frames.push(sf);
++            raw_buf[raw_len] = cur.cast::<FastShadowFrame>();
++            raw_len += 1;
++            let sf = unsafe { &*raw_buf[raw_len - 1] };
+             cur = sf.prev;
+         }
+-        raw_frames.reverse();
+ 
+         let mut entry_bci: Option<usize> = None;
+         let mut extra_frames: Vec<(Arc<Class>, Arc<ristretto_classloader::Method>, usize)> =
+-            Vec::new();
+-        for (idx, sf) in raw_frames.into_iter().enumerate() {
++            Vec::with_capacity(raw_len.saturating_mul(2));
++        for (rev_idx, &sf_ptr) in raw_buf[..raw_len].iter().enumerate().rev() {
++            let idx = raw_len - 1 - rev_idx;
++            let sf = unsafe { &*sf_ptr };
+             if sf.class_ptr == 0 || sf.method_ptr == 0 {
+                 continue;
+             }
+@@ -100,19 +104,21 @@ impl<'a> FastStackSyncGuard<'a> {
+             extra_frames.extend(inlined);
+         }
+ 
++        let saved_pc = vm_ctx.thread.fast_shadow_entry_pc();
+         let pushed = vm_ctx
+             .thread
+             .sync_fast_shadow_frames(entry_bci, &extra_frames);
+         Self {
+             thread: vm_ctx.thread,
+             pushed,
++            saved_pc,
+         }
+     }
+ }
+ 
+ impl Drop for FastStackSyncGuard<'_> {
+     fn drop(&mut self) {
+-        self.thread.unsync_fast_shadow_frames(self.pushed);
++        self.thread.unsync_fast_shadow_frames(self.pushed, self.saved_pc);
+     }
+ }
+ 
+diff --git a/ristretto_vm/src/module_system.rs b/ristretto_vm/src/module_system.rs
+index 238a9e8..60d068b 100644
+--- a/ristretto_vm/src/module_system.rs
++++ b/ristretto_vm/src/module_system.rs
+@@ -125,7 +125,7 @@ impl ModuleSystem {
+         exports
+             .entry(source_module.to_string())
+             .or_default()
+-            .entry(package.to_string())
++            .entry(package.replace('.', "/"))
+             .or_default()
+             .insert(target.to_string());
+     }
+@@ -161,14 +161,23 @@ impl ModuleSystem {
+             return true;
+         }
+ 
++        // Open/automatic modules defined via defineModule0 export all packages
++        if self.is_module_open(source_module) {
++            return true;
++        }
++
+         // Check dynamic runtime state
+         let exports = self.exports.read();
+-        if let Some(module_exports) = exports.get(source_module)
+-            && let Some(targets) = module_exports.get(package)
+-        {
+-            return targets.contains(target_module)
+-                || targets.contains("ALL")
+-                || (target_module == ALL_UNNAMED && targets.contains(ALL_UNNAMED));
++        if let Some(module_exports) = exports.get(source_module) {
++            if module_exports.get("*").is_some_and(|t| t.contains("ALL") || t.contains(target_module)) {
++                return true;
++            }
++            if let Some(targets) = module_exports.get(&package.replace('.', "/"))
++            {
++                return targets.contains(target_module)
++                    || targets.contains("ALL")
++                    || (target_module == ALL_UNNAMED && targets.contains(ALL_UNNAMED));
++            }
+         }
+         false
+     }
+@@ -186,7 +195,7 @@ impl ModuleSystem {
+         opens
+             .entry(source_module.to_string())
+             .or_default()
+-            .entry(package.to_string())
++            .entry(package.replace('.', "/"))
+             .or_default()
+             .insert(target.to_string());
+     }
+@@ -226,7 +235,7 @@ impl ModuleSystem {
+         // Check dynamic runtime state
+         let opens = self.opens.read();
+         if let Some(module_opens) = opens.get(source_module)
+-            && let Some(targets) = module_opens.get(package)
++            && let Some(targets) = module_opens.get(&package.replace('.', "/"))
+         {
+             return targets.contains(target_module)
+                 || targets.contains("ALL")
+diff --git a/ristretto_vm/src/module_system/access.rs b/ristretto_vm/src/module_system/access.rs
+index 0627183..6586726 100644
+--- a/ristretto_vm/src/module_system/access.rs
++++ b/ristretto_vm/src/module_system/access.rs
+@@ -105,8 +105,8 @@ impl ModuleSystem {
+         to_module: &str,
+         package: &str,
+     ) -> AccessCheckResult {
+-        // Same module always has access
+-        if from_module == to_module {
++        // Same module always has access; unnamed target module exports all packages (JPMS spec)
++        if from_module == to_module || to_module == ALL_UNNAMED {
+             return AccessCheckResult::Allowed;
+         }
+ 
+@@ -150,8 +150,8 @@ impl ModuleSystem {
+         to_module: &str,
+         package: &str,
+     ) -> AccessCheckResult {
+-        // Same module always has access
+-        if from_module == to_module {
++        // Same module always has access; unnamed target module exports all packages (JPMS spec)
++        if from_module == to_module || to_module == ALL_UNNAMED {
+             return AccessCheckResult::Allowed;
+         }
+ 
+diff --git a/ristretto_vm/src/thread.rs b/ristretto_vm/src/thread.rs
+index 997ade8..e742faf 100644
+--- a/ristretto_vm/src/thread.rs
++++ b/ristretto_vm/src/thread.rs
+@@ -652,8 +652,13 @@ impl Thread {
+             target_os = "solaris"
+         ))
+     ))]
+-    pub(crate) fn unsync_fast_shadow_frames(&self, pushed: usize) {
+-        if pushed == 0 {
++    pub(crate) fn fast_shadow_entry_pc(&self) -> Option<usize> {
++        let stack = self.stack.write();
++        stack.entries.last().map(|top| top.frame.program_counter())
++    }
++
++    pub(crate) fn unsync_fast_shadow_frames(&self, pushed: usize, saved_pc: Option<usize>) {
++        if pushed == 0 && saved_pc.is_none() {
+             return;
+         }
+         let mut stack = self.stack.write();
+@@ -662,6 +667,11 @@ impl Thread {
+                 stack.recycle(entry.frame, entry.state);
+             }
+         }
++        if let Some(pc) = saved_pc
++            && let Some(top) = stack.entries.last()
++        {
++            top.frame.set_program_counter(pc);
++        }
+     }
+ 
+     /// Create a new thread.
+diff --git a/ristretto_vm/src/vm/bootstrap.rs b/ristretto_vm/src/vm/bootstrap.rs
+index 2bc5494..88f4cce 100644
+--- a/ristretto_vm/src/vm/bootstrap.rs
++++ b/ristretto_vm/src/vm/bootstrap.rs
+@@ -847,6 +847,41 @@ impl VM {
+                             .await?
+                         && !mref.is_null()
+                     {
++                        // Replace synthetic ModuleDescriptor with JDK's real ModuleReference.descriptor()
++                        // (which carries isAutomatic + META-INF/services provides) and register in app ServicesCatalog.
++                        if let Some(real_desc) = self
++                            .invoke(
++                                "java.lang.module.ModuleReference",
++                                "descriptor()Ljava/lang/module/ModuleDescriptor;",
++                                &[mref.clone()],
++                            )
++                            .await?
++                            && !real_desc.is_null()
++                            && let Some(defined) = self.module_system.get_module(name)
++                            && let Some(module_value) = defined.module_object
++                        {
++                            {
++                                let mut module_obj = module_value.as_object_mut()?;
++                                module_obj.set_value_unchecked("descriptor", real_desc)?;
++                            }
++                            if let Some(app_catalog) = self
++                                .invoke(
++                                    "jdk.internal.module.ServicesCatalog",
++                                    "getServicesCatalog(Ljava/lang/ClassLoader;)Ljdk/internal/module/ServicesCatalog;",
++                                    &[app_loader.clone()],
++                                )
++                                .await?
++                                && !app_catalog.is_null()
++                            {
++                                let _ = self
++                                    .invoke(
++                                        "jdk.internal.module.ServicesCatalog",
++                                        "register(Ljava/lang/Module;)V",
++                                        &[app_catalog, module_value],
++                                    )
++                                    .await;
++                            }
++                        }
+                         self.invoke(
+                             "jdk.internal.loader.BuiltinClassLoader",
+                             "loadModule(Ljava/lang/module/ModuleReference;)V",
