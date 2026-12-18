@@ -14,7 +14,7 @@
 //! - `OpenScreenS2C`: window id, window type, raw anonymous network
 //!   NBT title (`0x0A ... 0x00`, self-delimiting, no length prefix).
 //! - `ContainerSetSlotS2C`: window id byte, state id, slot, item count,
-//!   and an item id iff the count is positive.
+//!   and an item id and two component patch counts iff the count is positive.
 //! - `ClickContainerC2S`: window id byte, state id, slot, button byte,
 //!   click mode (`0..=6`), changed-slot list (slot, count, item id iff
 //!   count positive), carried count, carried item id iff positive.
@@ -306,7 +306,7 @@ impl Packet for OpenScreenS2C {
 /// one slot of an open container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContainerSetSlotS2C {
-    /// Window (container) id (`>= 0`, one signed byte on the wire).
+    /// Signed container id. -1 updates the carried stack and -2 the player inventory.
     pub window_id: i8,
     /// Container state id echoed by the client.
     pub state_id: i32,
@@ -334,9 +334,6 @@ impl Packet for ContainerSetSlotS2C {
     fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
         let mut r = WireReader::new(bytes);
         let window_id = r.read_u8()?.cast_signed();
-        if window_id < 0 {
-            return Err(ProtoError::InvalidData);
-        }
         let state_id = r.read_varint()?;
         let slot = r.read_i16()?;
         let item_count = read_nonneg_varint(&mut r)?;

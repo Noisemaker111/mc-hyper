@@ -6,8 +6,8 @@ const server = resolve(import.meta.dir, "..");
 const client = resolve(server, "../mc-client-hyper");
 const mmt = resolve(server, "../modding-accelerator");
 const mode = process.argv[2] ?? "overview";
-if (!["overview", "check", "proof"].includes(mode) || process.argv.length > 3) {
-  console.error("Usage: bun tools/product.ts [overview|check|proof]");
+if (!["overview", "check", "proof", "api"].includes(mode) || process.argv.length > 3) {
+  console.error("Usage: bun tools/product.ts [overview|check|proof|api]");
   process.exit(2);
 }
 
@@ -33,7 +33,7 @@ for (const [label, dir] of [["Server", server], ["Client", client]]) {
   ).map((p: {name:string}) => p.name);
   console.log(label, "direct mmt-layer dependencies:", consumers.join(", ") || "NONE (integration gap)");
 }
-console.log("check = component tests only | proof = client parity report, exits nonzero on gaps");
+console.log("api = stock method inventory and differential tests | check = component tests | proof = client gaps");
 if (failed) process.exit(1);
 
 function run(cwd:string, ...cmd:string[]) {
@@ -53,4 +53,5 @@ if (mode === "check") {
   run(client, "bun", "tools/hyper/sift.ts", "test");
 }
 if (mode === "proof") run(client, "bun", "tools/hyper/prove-client.ts");
+if (mode === "api") run(server, "bun", "tools/api-parity.ts");
 if (failed) process.exit(1);

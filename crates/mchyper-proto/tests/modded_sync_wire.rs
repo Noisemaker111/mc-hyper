@@ -395,11 +395,17 @@ fn container_set_slot_rejects_missing_or_negative_item_fields() {
         ContainerSetSlotS2C::decode(&manual_set_slot(2, 1, Some(-5))),
         Err(ProtoError::InvalidData)
     );
-    // Negative window id byte.
-    assert_eq!(
-        ContainerSetSlotS2C::decode(&manual_set_slot(-1, 0, None)),
-        Err(ProtoError::InvalidData)
-    );
+    // Captured from stock's STREAM_CODEC for a stone cursor and an inventory update.
+    for (window, slot) in [(-1_i8, -1_i16), (-2, 36)] {
+        let [hi, lo] = slot.to_be_bytes();
+        let id = window.cast_unsigned();
+        let mut packet = ContainerSetSlotS2C::decode(&[id, 127, hi, lo, 1, 1, 0, 0]).unwrap();
+        assert_eq!((packet.window_id, packet.slot, packet.item_id), (window, slot, Some(1)));
+        packet.state_id += 1;
+        packet.item_count = 0;
+        packet.item_id = None;
+        assert_eq!(packet.encode(), [id, 128, 1, hi, lo, 0]);
+    }
     // Item id bytes trailing after an empty slot.
     assert_eq!(
         ContainerSetSlotS2C::decode(&manual_set_slot(2, 0, Some(42))),
