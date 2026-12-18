@@ -55,6 +55,7 @@ test("briefs require intact verified inputs and exclude bound or unresolved meth
     expect(result.tasks).toHaveLength(2);
     expect(result.tasks[1].task).toContain("g:(I)V");
     for (const [index, task] of result.tasks.entries()) {
+      expect(task.task.startsWith("Needs this PC:")).toBe(process.platform === "win32" && /^[a-z]:[\\/]/i.test(dir));
       expect(task.task).toContain([start, middle][index]);
       for (const label of ["Goal:", "Inputs:", "Ownership:", "Proof:", "Stop:"])
         expect(task.task).toContain(label);

@@ -82,6 +82,9 @@ export async function queryPath(dir: string, side: string, from: string, to: str
       role: "research",
       title: side + " " + method.split(":")[0].split("/").pop(),
       task: [
+        ...(process.platform === "win32" && /^[a-z]:[\\/]/i.test(dir)
+          ? ["Needs this PC: Inspect the pinned stock jar and verified run at the local Windows paths below. They are outside version control."]
+          : []),
         "Goal: For " + action + ", isolate one observable stock rule without a direct comparison.",
         "Inputs: " + join(dir, "verified.json") + ". Inspect " + name + ":" + desc +
           " with argv " + JSON.stringify(command) + ". The static path does not prove runtime dispatch.",
