@@ -285,6 +285,8 @@ try {
   prebuiltServer = undefined;
 }
 
+// Two independent server launches. Bun's default 5 s can kill the CLI
+// before even the first probe's 10 s deadline on a Windows debug build.
 test("runs end-to-end dropin-smoke against a synthetic server pack", async () => {
   if (!prebuiltServer) {
     // Binary not built in this checkout; skip live binary check when absent.
@@ -346,7 +348,7 @@ test("runs end-to-end dropin-smoke against a synthetic server pack", async () =>
     rmSync(packDir, { recursive: true, force: true });
     rmSync(cacheDir, { recursive: true, force: true });
   }
-});
+}, 30_000);
 
 test("runs live --protocol 340 --fml dropin-smoke against synthetic server when binary is present", async () => {
   if (!prebuiltServer) {

@@ -1,0 +1,86 @@
+param([Parameter(Mandatory)][string]$Evidence)
+$ErrorActionPreference = 'Stop'
+$base = (Resolve-Path $Evidence).Path
+$runs = (Resolve-Path "$PSScriptRoot/../.runs").Path
+if ((Split-Path $base) -ne $runs -or (Split-Path $base -Leaf) -notmatch '^registry-[\w-]+$') {
+    throw "Expected a disposable registry-proof run"
+}
+$dir = Join-Path $base ("desktop-" + [guid]::NewGuid().ToString("N"))
+$game = "$HOME/.mmt/game/1.21.1"
+$stock = Join-Path $base "stock"
+if ((Get-FileHash "$game/client.jar" -Algorithm SHA1).Hash -ne '30c73b1c5da787909b2f73340419fdf13b9def88') {
+    throw "Expected stock Minecraft 1.21.1"
+}
+$server = (Resolve-Path "$PSScriptRoot/../target/debug/mchyper-server.exe").Path
+New-Item -ItemType Directory "$dir/client/assets/indexes" | Out-Null
+Write-Output $dir
+function Get-ServerManifest($root) {
+    Get-ChildItem -LiteralPath $root -File -Recurse | ForEach-Object {
+        $_.FullName.Substring($root.Length) + " " + (Get-FileHash -LiteralPath $_.FullName).Hash
+    }
+}
+$before = Get-ServerManifest $stock
+Copy-Item -LiteralPath $stock -Destination "$dir/server" -Recurse
+$metadata = Get-Content "$game/1.21.1.json" -Raw | ConvertFrom-Json
+$index = "$dir/client/assets/indexes/17.json"
+Invoke-WebRequest $metadata.assetIndex.url -OutFile $index
+if ((Get-FileHash $index -Algorithm SHA1).Hash -ne $metadata.assetIndex.sha1) { throw "Bad index" }
+# Muted offline smoke profile. Fetch only UI resources needed for the join.
+$objects = (Get-Content $index -Raw | ConvertFrom-Json -AsHashtable).objects
+foreach ($entry in $objects.GetEnumerator()) {
+    if ($entry.Key -notmatch '^(icons/|minecraft/(font/|resourcepacks/|textures/gui/title/)|realms/lang/en_us.json)') { continue }
+    $hash = $entry.Value.hash
+    $relative = $hash.Substring(0,2) + "/" + $hash
+    $target = "$dir/client/assets/objects/$relative"
+    $cached = "$HOME/.mmt/client/assets/objects/$relative"
+    New-Item -ItemType Directory (Split-Path $target) -Force | Out-Null
+    if (Test-Path $cached) { Copy-Item $cached $target }
+    else { Invoke-WebRequest "https://resources.download.minecraft.net/$relative" -OutFile $target }
+    if ((Get-FileHash $target -Algorithm SHA1).Hash -ne $hash) { throw "Bad asset $hash" }
+}
+function Save-GameFrame($client,$path) {
+    Add-Type -AssemblyName System.Drawing
+    Add-Type 'using System; using System.Runtime.InteropServices; public class WindowProof { [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags); [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out System.Drawing.Rectangle rect); }' -ReferencedAssemblies System.Drawing.Primitives
+    $rect=[Drawing.Rectangle]::Empty
+    $h=$client.MainWindowHandle
+    if (![WindowProof]::GetWindowRect($h,[ref]$rect)) { throw "No window" }
+    $b=[Drawing.Bitmap]::new($rect.Width-$rect.X,$rect.Height-$rect.Y)
+    $g=[Drawing.Graphics]::FromImage($b)
+    $dc=$g.GetHdc()
+    $ok=[WindowProof]::PrintWindow($h,$dc,2)
+    $g.ReleaseHdc($dc)
+    $g.Dispose()
+    $b.Save($path)
+    $b.Dispose()
+    if (!$ok) { throw 'Capture failed' }
+}
+$libs = Get-ChildItem "$game/libraries" -Recurse -Filter *.jar | Where-Object Name -NotMatch 'natives-windows-(arm64|x86)'
+$cp = (@("$game/client.jar") + $libs.FullName) -join ';'
+$endpoint = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+$endpoint.Start()
+$address = "127.0.0.1:" + $endpoint.LocalEndpoint.Port
+$endpoint.Stop()
+$hostProcess = Start-Process $server -WorkingDirectory "$dir/server" -ArgumentList "--serve --pack . --vanilla --multiplayer --bind $address" -WindowStyle Hidden -PassThru -RedirectStandardOutput "$dir/server.out" -RedirectStandardError "$dir/server.err"
+try {
+    if ($hostProcess.WaitForExit(1500)) { throw (Get-Content "$dir/server.err" -Raw) }
+    Set-Content "$dir/client/options.txt" "pauseOnLostFocus:false`nonboardAccessibility:false`nrenderDistance:4`nrealmsNotifications:false`nsoundCategory_master:0.0"
+    $javaArgs = @('-Xmx2G','--enable-native-access=ALL-UNNAMED','-cp',"`"$cp`"",$metadata.mainClass,'--username','HorizonProbe','--uuid','c63dc98f330133bd8ec0c1a8d3c6f512','--accessToken','0','--version','1.21.1','--gameDir','.','--assetsDir','assets','--assetIndex','17','--quickPlayMultiplayer',$address)
+    $client = Start-Process java -WorkingDirectory "$dir/client" -ArgumentList $javaArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput "$dir/client.out" -RedirectStandardError "$dir/client.err"
+    $deadline = [DateTime]::UtcNow.AddSeconds(90)
+    while (!(Select-String -Quiet -SimpleMatch 'HorizonProbe joined the game' "$dir/client.out")) {
+        if ($client.WaitForExit(500) -or [DateTime]::UtcNow -gt $deadline) { throw "Stock client failed to join" }
+    }
+    if ($client.WaitForExit(42000)) { throw "Stock client exited $($client.ExitCode)" }
+    if ((Select-String -Quiet -Pattern 'disconnected|Timed out|Connection lost' "$dir/client.out")) { throw "Stock client disconnected after joining" }
+    Save-GameFrame $client "$dir/frame.png"
+    Write-Output "Stock client logged join. Inspect frame.png for world rendering."
+} finally {
+    if ($client -and !$client.HasExited) {
+        $null = $client.CloseMainWindow()
+        if (!$client.WaitForExit(10000)) { $client.Kill() }
+    }
+    if (!$hostProcess.HasExited) { $hostProcess.Kill(); $hostProcess.WaitForExit() }
+    foreach ($root in @($stock, "$dir/server")) {
+        if (Compare-Object $before (Get-ServerManifest $root)) { throw "Unexpected server write in $root" }
+    }
+}

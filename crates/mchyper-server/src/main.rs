@@ -214,6 +214,11 @@ fn run_serve(args: &[String]) -> ExitCode {
             _ => return usage_error(&format!("unknown flag: {flag}")),
         }
     }
+    // The live loop sends Play keep-alives. Without it an idle vanilla
+    // multiplayer client times out 30 seconds after the join burst.
+    if multiplayer {
+        live_tick_interval_ms.get_or_insert(50);
+    }
     let rcon_config = match resolve_rcon_config(rcon_bind, rcon_password) {
         Ok(cfg) => cfg,
         Err(message) => return usage_error(message),

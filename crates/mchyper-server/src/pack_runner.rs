@@ -930,7 +930,9 @@ fn record_aot_cache_readiness(
     report: &DropInReport,
     cache_dir: &Path,
 ) -> Result<PathBuf, String> {
-    if path_is_inside(cache_dir, pack_dir) {
+    if absolutize_lexical(cache_dir) == absolutize_lexical(pack_dir)
+        || path_is_inside(cache_dir, pack_dir)
+    {
         return Err(format!(
             "aot cache dir must be outside the pack folder: {}",
             cache_dir.display()
@@ -1726,9 +1728,15 @@ fn start_dropin_core(
     options: DropInOptions,
 ) -> Result<DropInVanillaSession, String> {
     let multiplayer_visibility = options.multiplayer_visibility;
-    let cache_dir = options
-        .aot_cache_dir
-        .unwrap_or_else(|| PathBuf::from(".runs/aot-cache"));
+    let cache_dir = options.aot_cache_dir.unwrap_or_else(|| {
+        let default = PathBuf::from(".runs/aot-cache");
+        if path_is_inside(&default, dir) || absolutize_lexical(&default) == absolutize_lexical(dir) {
+            // Operators normally launch from inside the server folder.
+            std::env::home_dir().unwrap_or_default().join(".mmt/mc-hyper/aot-cache")
+        } else {
+            default
+        }
+    });
     let report = inspect_pack_dir(dir, None)?;
     let properties = report.properties.clone();
     let marker = record_aot_cache_readiness(dir, &report, &cache_dir)?;
