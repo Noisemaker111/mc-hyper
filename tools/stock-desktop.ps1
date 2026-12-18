@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Evidence, [switch]$Craft, [switch]$Grid, [switch]$Reference)
+param([Parameter(Mandatory)][string]$Evidence, [switch]$Craft, [switch]$Grid, [switch]$Reference, [string]$RejoinFrom)
 $ErrorActionPreference = 'Stop'
 if ($Reference) { $Grid = $true }
 if ($Grid) { $Craft = $true }
@@ -10,6 +10,13 @@ if ((Split-Path $base) -ne $runs -or (Split-Path $base -Leaf) -notmatch '^regist
 $dir = Join-Path $base ("desktop-" + [guid]::NewGuid().ToString("N"))
 $game = "$HOME/.mmt/game/1.21.1"
 $stock = Join-Path $base "stock"
+if ($RejoinFrom) {
+    if ($Craft -or $RejoinFrom -notmatch '^desktop-[a-f0-9]{32}$') { throw 'Expected a previous desktop run name only' }
+    $stock = Join-Path $base "$RejoinFrom/server"
+    if (!(Select-String -Quiet -SimpleMatch 'saved chunks=1 blocks=1' "$base/$RejoinFrom/client.out")) {
+        throw 'Expected a completed craft and save'
+    }
+}
 if ($Craft -and !(Test-Path "$base/craft-setup.json")) { throw "Use registry-proof --join --craft first" }
 if ((Get-FileHash "$game/client.jar" -Algorithm SHA1).Hash -ne '30c73b1c5da787909b2f73340419fdf13b9def88') {
     throw "Expected stock Minecraft 1.21.1"
@@ -104,8 +111,8 @@ try {
     while (!(Select-String -Quiet -SimpleMatch 'HorizonProbe joined the game' $joinLog)) {
         if ($client.WaitForExit(500) -or [DateTime]::UtcNow -gt $deadline) { throw "Stock client failed to join" }
     }
-    if ($Craft) {
-        & "$PSScriptRoot/stock-craft.ps1" $client $dir -Grid:$Grid -Reference:$Reference
+    if ($Craft -or $RejoinFrom) {
+        & "$PSScriptRoot/stock-craft.ps1" $client $dir -Grid:$Grid -Reference:$Reference -Rejoin:([bool]$RejoinFrom)
     } elseif ($client.WaitForExit(42000)) { throw "Stock client exited $($client.ExitCode)" }
     if ((Select-String -Quiet -Pattern 'disconnected|Timed out|Connection lost' "$dir/client.out")) { throw "Stock client disconnected after joining" }
     Save-GameFrame $client "$dir/frame.png"

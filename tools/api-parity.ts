@@ -54,6 +54,11 @@ for (const [name, rust] of [["ClientboundContainerSetSlotPacket","ContainerSetSl
 const stack = "Lnet/minecraft/world/item/ItemStack;";
 const insert = "net/minecraft/world/inventory/Slot.safeInsert:(" + stack + "I)" + stack;
 bindings.set(insert, "mchyper_server::vanilla_session::apply_stack_click (same-item insertion only)");
+const crafting = "net/minecraft/world/item/crafting/";
+const input = "L" + crafting + "CraftingInput;";
+const matcher = "mchyper_server::vanilla_session::menu::Menu::result (two synthetic recipes)";
+bindings.set(crafting + "ShapedRecipePattern.matches:(" + input + ")Z", matcher);
+bindings.set(crafting + "ShapelessRecipe.matches:(" + input + "Lnet/minecraft/world/level/Level;)Z", matcher);
 const inventory: Record<string,unknown> = {};
 for (const side of ["client", "server"]) {
   const folder = join(run, side);
@@ -100,8 +105,17 @@ const oracle = join(root, "tools/parity/StockInventory.java");
 for (const side of ["client", "server"]) {
   const jar = side === "client" ? join(game, "client.jar") : versions[0];
   const cp = [jar, ...libs].join(delimiter);
-  execute(run, "java", "-cp", cp, oracle, join(run, side, "declarations.tsv"), side + ".tsv", side + ".transfers");
+  execute(run, "java", "-cp", cp, oracle, join(run, side, "declarations.tsv"), side + ".tsv",
+    side + ".transfers", side + ".grids");
 }
+const grids = join(run, "server.grids");
+const gridHash = await digest(grids);
+assert.equal(await digest(join(run, "client.grids")), gridHash);
+process.env.MCHYPER_GRIDS = grids;
+const gridReplay = execute(root, "cargo", "test", "--locked", "-q", "-p", "mchyper-server",
+  "--lib", "stock_recipe_grids", "--", "--ignored");
+assert.match(gridReplay, /1 passed/);
+console.log("19,764 grids matched stock for both shaped and shapeless recipes");
 const transfers = join(run, "server.transfers");
 const transferHash = await digest(transfers);
 assert.equal(await digest(join(run, "client.transfers")), transferHash);
@@ -137,4 +151,4 @@ const horizon = execute(resolve(root, "../mc-client-hyper"), "cargo", "run", "--
   "-p", "horizon-mmt-net", "--example", "stock_inventory", "--", stock);
 console.log(horizon);
 await Bun.write(join(run, "verified.json"), JSON.stringify({...report, hash, result, horizon,
-  transferHash, transfers: cases.length, control: "wrong output rejected"}, null, 2));
+  gridHash, grids: 19764, transferHash, transfers: cases.length, control: "wrong output rejected"}, null, 2));

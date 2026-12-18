@@ -833,13 +833,18 @@ pub fn build_real_1_21_1_recipes_with_items(
                     show_notification: true,
                 })
             }
-            "minecraft:crafting_shapeless"
-                if !entry.ingredient_keys.is_empty() && entry.ingredient_keys.len() <= 9 =>
-            {
-                let mut ingredients = Vec::with_capacity(entry.ingredient_keys.len());
+            "minecraft:crafting_shapeless" => {
+                let cells = registry.shaped_patterns.get(&entry.id).map_or_else(
+                    || entry.ingredient_keys.iter().map(std::slice::from_ref).collect::<Vec<_>>(),
+                    |pattern| pattern.cells.iter().map(Vec::as_slice).collect(),
+                );
+                if !(1..=9).contains(&cells.len()) {
+                    continue;
+                }
+                let mut ingredients = Vec::with_capacity(cells.len());
                 let mut valid = true;
-                for key in &entry.ingredient_keys {
-                    if let Some(ing) = resolve_wire_ingredient(registry, std::slice::from_ref(key), item_table) {
+                for cell in cells {
+                    if let Some(ing) = resolve_wire_ingredient(registry, cell, item_table) {
                         ingredients.push(ing);
                     } else {
                         valid = false;

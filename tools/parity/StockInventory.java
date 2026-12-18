@@ -133,6 +133,56 @@ public class StockInventory {
         if (out.checkError()) throw new IOException("cannot write transfer vectors");
     }
 
+    // Enumerate all ternary grids. A and B are distinct ordinary registered items.
+    // Shaped: AB / A_. Shapeless: (A or B), A, A.
+    @SuppressWarnings("unchecked")
+    void recipes(PrintWriter out) throws Exception {
+        String base = "net/minecraft/world/item/crafting/";
+        String list = "net/minecraft/core/NonNullList";
+        String category = base + "CraftingBookCategory";
+        String ingredient = base + "Ingredient";
+        String input = base + "CraftingInput";
+        String shaped = base + "ShapedRecipePattern";
+        String shapeless = base + "ShapelessRecipe";
+        var create = method(list, "create", "()L" + list + ";");
+        var cells = (List<Object>) create.invoke(null);
+        var mix = (List<Object>) create.invoke(null);
+        var make = constructor(STACK, "(Lnet/minecraft/world/level/ItemLike;I)V");
+        var items = ((Iterable<?>) field(BUILTINS, "ITEM", "Lnet/minecraft/core/DefaultedRegistry;")).iterator();
+        items.next(); // air
+        Object empty = field(STACK, "EMPTY", "L" + STACK + ";");
+        Object a = make.newInstance(items.next(), 1);
+        Object b = make.newInstance(items.next(), 1);
+        var choices = method(ingredient, "of", "(Ljava/util/stream/Stream;)L" + ingredient + ";");
+        Object onlyA = choices.invoke(null, List.of(a).stream());
+        cells.add(onlyA);
+        cells.add(choices.invoke(null, List.of(b).stream()));
+        cells.add(onlyA);
+        cells.add(method(ingredient, "of", "()L" + ingredient + ";").invoke(null));
+        mix.add(choices.invoke(null, List.of(a,b).stream()));
+        mix.add(onlyA);
+        mix.add(onlyA);
+        var pattern = constructor(shaped, "(IIL" + list + ";Ljava/util/Optional;)V")
+                .newInstance(2, 2, cells, Optional.empty());
+        var recipe = constructor(shapeless, "(Ljava/lang/String;L" + category + ";L" + STACK + ";L" + list + ";)V")
+                .newInstance("", field(category, "MISC", "L" + category + ";"), b, mix);
+        var grid = method(input, "of", "(IILjava/util/List;)L" + input + ";");
+        var matches = method(shaped, "matches", "(L" + input + ";)Z");
+        var unordered = method(shapeless, "matches", "(L" + input + ";Lnet/minecraft/world/level/Level;)Z");
+        for (int size : new int[]{2,3}) {
+            for (int code = 0; code < Math.pow(3, size * size); code++) {
+                var slots = new ArrayList<Object>();
+                int value = code;
+                for (int i = 0; i < size * size; i++, value /= 3)
+                    slots.add(switch (value % 3) { case 1 -> a; case 2 -> b; default -> empty; });
+                var actual = grid.invoke(null, size, size, slots);
+                out.println(size + " " + code + " " + matches.invoke(pattern, actual) + " "
+                        + unordered.invoke(recipe, actual, null));
+            }
+        }
+        if (out.checkError()) throw new IOException("cannot write recipe cases");
+    }
+
     public static void main(String[] args) throws Exception {
         try (var lines = Files.lines(Path.of(args[0]))) {
             lines.forEach(line -> {
@@ -148,6 +198,9 @@ public class StockInventory {
         }
         try (var out = new PrintWriter(Files.newBufferedWriter(Path.of(args[2])))) {
             stock.transfers(out);
+        }
+        try (var out = new PrintWriter(Files.newBufferedWriter(Path.of(args[3])))) {
+            stock.recipes(out);
         }
     }
 }

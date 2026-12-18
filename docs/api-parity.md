@@ -21,13 +21,33 @@ invoke Slot.safeInsert with ordinary same-item stacks at capacity boundaries.
 Rust must reproduce the resulting slot, cursor and mutation flag. The stock
 stack limit is supplied as input, so this does not verify Rust item metadata.
 
-The next boundary is handleContainerClick through AbstractContainerMenu.clicked
-and doClick. Capture window zero with one log in hotbar slot 36, pick it up,
-place it in grid slot 1, then take the result. Compare cursor, all changed
-slots, recipe output and saved inventory after each action. The current server
-returns without applying the first click when no separate menu is active.
-A successful command craft bypasses this path. Keep the desktop control
-separate from function coverage.
+The grid comparison runs the original shaped and shapeless matchers for
+all 19,764 arrangements of empty, A and B on 2×2 and 3×3 grids. It uses
+two synthetic recipes with repeated ingredients, alternatives and mirroring.
+This isolates matching from recipe loading and result consumption.
+
+The original window-zero handler discarded every click without a separate
+container. Command crafting bypassed it. Reproduce with the normal GUI on
+isolated copies after building the server and running the registry capture.
+
+```powershell
+cargo build --locked -p mchyper-server
+bun tools/registry-proof.ts --join --craft
+# Set $base to the printed registry run directory.
+./tools/stock-desktop.ps1 -Evidence $base -Reference
+./tools/stock-desktop.ps1 -Evidence $base -Grid
+# Set $session to the desktop-* directory name printed by the Grid run.
+./tools/stock-desktop.ps1 -Evidence $base -RejoinFrom $session
+bun tools/stock-reopen.ts (Join-Path $base $session)
+```
+
+Run the Rust rejoin first. It checks an independent read-only copy before
+stock opens the writable test save. Expect one log to become four planks,
+three left in slot zero, one at (0,91,2), position (0.5,90,0.5). The desktop
+is stock Java. The protocol probe is Horizon. This covers ordinary pickup
+clicks only. Compare the complete stock menu handler next, including quick
+move, crafting remainders, special recipes, component-bearing stacks and
+stale inventory state. These are outside the two matcher comparisons.
 
 Query a recorded path with the evidence directory printed by the runner.
 

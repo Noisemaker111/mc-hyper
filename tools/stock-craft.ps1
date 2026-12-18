@@ -1,5 +1,5 @@
 # Address only the isolated client's GLFW window. Never send global input.
-param([Diagnostics.Process]$Client, [string]$Directory, [switch]$Grid, [switch]$Reference)
+param([Diagnostics.Process]$Client, [string]$Directory, [switch]$Grid, [switch]$Reference, [switch]$Rejoin)
 $ErrorActionPreference = 'Stop'
 Add-Type @"
 using System;
@@ -31,7 +31,8 @@ function Wait-GameFrame([string]$Name,[scriptblock]$Ready) {
 function Send-GameCommand([string]$Command, [string]$Expected) {
     Send-GameMessage 0x100 84 0x140001
     Send-GameMessage 0x101 84 0xC0140001
-    Wait-GameFrame chat { param($image) $image.GetPixel(150,490).GetBrightness() -lt 0.17 }
+    # The chat overlay dims the fixed hotbar rim. Terrain brightness varies with daylight.
+    Wait-GameFrame chat { param($image) $image.GetPixel(430,505).GetBrightness() -lt 0.34 }
     foreach ($ch in "/$Command".ToCharArray()) { Send-GameMessage 0x102 ([int]$ch) 1 }
     # Text and Enter are delivered in order by the same window queue.
     Send-GameMessage 0x100 13 0x1c0001
@@ -46,6 +47,17 @@ function Send-GameCommand([string]$Command, [string]$Expected) {
 }
 Wait-GameFrame world { param($image) $image.GetPixel(281,506).GetBrightness() -gt 0.7 }
 Save-GameFrame $Client "$Directory/before.png"
+if ($Rejoin) {
+    Wait-GameFrame restored { param($image)
+        foreach ($x in 350,430,510) {
+            $color = $image.GetPixel($x,255)
+            if ($color.R -le $color.B + 25) { return $false }
+        }
+        return $true
+    }
+    Send-GameCommand "inv" "items=3 slots=1 \[minecraft:oak_planksx3\]"
+    return
+}
 if (!$Reference) { Send-GameCommand "inv" "minecraft:oak_logx1" }
 if ($Grid) {
     function Select-InventorySlot([int]$X,[int]$Y) {

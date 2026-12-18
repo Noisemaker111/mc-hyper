@@ -194,8 +194,11 @@ pub const CHANNEL_MINECRAFT_BRAND: &str = "minecraft:brand";
 /// Fabric registry-sync channel name.
 pub const CHANNEL_FABRIC_REGISTRY_SYNC: &str = "fabric:registry/sync";
 
+mod menu;
+
 #[derive(Clone)]
 struct PeerEntry {
+    menu: menu::Menu,
     entity_id: i32,
     uuid: [u8; 16],
     username: String,
@@ -3244,9 +3247,14 @@ fn handle_disconnect(
         guard.online_players = guard.online_players.saturating_sub(1);
         let mut removed = conn.entity_id.and_then(|id| guard.peers.remove(&id));
         if let Some(player) = conn.entity_id.and_then(|id| guard.survival.players.remove(&id))
-            && let Some(save) = removed.as_mut().and_then(|peer| peer.player_save.as_mut())
+            && let Some(peer) = removed.as_mut()
+            && let Some(save) = peer.player_save.as_mut()
         {
-            snapshot_inventory(save, &player);
+            let (returned, overflow) = peer.menu.returned(&player);
+            for stack in overflow {
+                guard.survival.spawn_drop(player.pos, stack);
+            }
+            snapshot_inventory(save, &returned);
         }
         let remaining: Vec<PeerWriter> = guard.peers.values().map(|p| p.writer.clone()).collect();
         (removed, remaining)
@@ -3733,6 +3741,7 @@ fn handle_play_join(
     }
 
     let newcomer = PeerEntry {
+        menu: menu::Menu::default(),
         entity_id,
         uuid: conn.player_uuid,
         username: conn.username.clone(),
@@ -7091,6 +7100,29 @@ fn handle_play_frame(
             let Ok(click) = ClickContainerC2S::decode(&frame.payload) else {
                 return false;
             };
+            if conn.active_container.is_none() && conn.active_furnace.is_none()
+                && click.window_id == conn.active_crafting_window.unwrap_or(0)
+            {
+                let Some(id) = conn.entity_id else { return false };
+                let updates = {
+                    let Ok(mut guard) = state.lock() else { return false };
+                    let guard = &mut *guard;
+                    let Some(peer) = guard.peers.get_mut(&id) else { return false };
+                    let Some(player) = guard.survival.players.get_mut(&id) else { return false };
+                    let changes = peer.menu.click(player, settings.content_registry.as_deref(), &click);
+                    guard.container_clicks += 1;
+                    changes.into_iter().map(|(slot, stack, state_id)| {
+                        let mut packet = slot_sync_for_stack_with_table(
+                            guard, Some(&conn.item_protocol_table), 0, stack.map(|s| (s.item_id, s.count)),
+                        );
+                        packet.slot = slot;
+                        packet.window_id = if slot == -1 { -1 } else { click.window_id.cast_signed() };
+                        packet.state_id = state_id;
+                        packet
+                    }).collect::<Vec<_>>()
+                };
+                return updates.iter().all(|packet| conn.writer.send(packet));
+            }
             if conn
                 .active_furnace
                 .as_ref()
@@ -7166,12 +7198,29 @@ fn handle_play_frame(
                 }
                 return true;
             }
-            if conn.active_crafting_window == Some(close.window_id) {
+            if conn.active_container.is_none() && conn.active_furnace.is_none()
+                && close.window_id == conn.active_crafting_window.unwrap_or(0)
+            {
                 conn.active_crafting_window = None;
-                if let Ok(mut guard) = state.lock() {
+                let Some(id) = conn.entity_id else { return false };
+                let packets = {
+                    let Ok(mut guard) = state.lock() else { return false };
+                    let Some(peer) = guard.peers.get_mut(&id) else { return false };
+                    let menu = std::mem::take(&mut peer.menu);
+                    let Some(player) = guard.survival.players.get_mut(&id) else { return false };
+                    let (returned, overflow) = menu.returned(player);
+                    let changes = inventory_changes(&player.inventory, &returned.inventory);
+                    let pos = player.pos;
+                    *player = returned;
+                    for stack in overflow {
+                        guard.survival.spawn_drop(pos, stack);
+                    }
                     guard.containers_closed += 1;
-                }
-                return true;
+                    changes.into_iter().map(|(idx, stack)| slot_sync_for_stack_with_table(
+                        &mut guard, Some(&conn.item_protocol_table), idx, stack,
+                    )).collect::<Vec<_>>()
+                };
+                return packets.iter().all(|packet| conn.writer.send(packet));
             }
             if conn
                 .active_container
@@ -7528,7 +7577,7 @@ fn flush_pending_world_saves(
                     peer.player_save.as_ref().map(|save| {
                         let mut updated = save.clone();
                         if let Some(player) = guard.survival.players.get(&peer.entity_id) {
-                            snapshot_inventory(&mut updated, player);
+                            snapshot_inventory(&mut updated, &peer.menu.returned(player).0);
                         }
                         update_player_save_fields(
                             &mut updated,

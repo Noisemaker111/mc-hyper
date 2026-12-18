@@ -76,8 +76,8 @@ pub struct PackContentRegistry {
     pub items: Vec<String>,
     /// Recipes sorted by id (then type/result for determinism).
     pub recipes: Vec<RecipeEntry>,
-    /// Recipe id -> shaped crafting grid, for recipes carrying a valid
-    /// 1..=3 x 1..=3 `pattern` + `key`.
+    /// Recipe id -> crafting cells. Shapeless recipes use one unordered
+    /// row so repeated inputs and alternatives survive indexing and caching.
     pub shaped_patterns: BTreeMap<String, ShapedRecipePattern>,
     /// `<kind>/<ns>:<path>` -> sorted values.
     pub tags: BTreeMap<String, Vec<String>>,
@@ -762,7 +762,28 @@ fn parse_recipe_with_pattern(
     // Dedup, first-seen order.
     let mut seen: BTreeSet<String> = BTreeSet::new();
     ingredient_keys.retain(|k| seen.insert(k.clone()));
-    let pattern = parse_shaped_pattern(map);
+    let pattern = if recipe_type == "minecraft:crafting_shapeless" {
+        let inputs = map.get("ingredients")?.as_array()?;
+        if !(1..=9).contains(&inputs.len()) {
+            return None;
+        }
+        let mut cells = Vec::new();
+        for input in inputs {
+            let mut choices = Vec::new();
+            collect_ingredients(input, &mut choices);
+            if choices.is_empty() {
+                return None;
+            }
+            cells.push(choices);
+        }
+        Some(ShapedRecipePattern {
+            width: u8::try_from(cells.len()).ok()?,
+            height: 1,
+            cells,
+        })
+    } else {
+        parse_shaped_pattern(map)
+    };
     Some((
         RecipeEntry {
             id: id.to_string(),
@@ -1329,7 +1350,7 @@ fn ensure_cache_outside_pack(pack_or_mods_dir: &Path, cache_dir: &Path) -> Resul
 // ------------------------------------------------------------ binary codec
 
 const CACHE_MAGIC: &[u8; 8] = b"MCHREG01";
-const CACHE_VERSION: u8 = 5;
+const CACHE_VERSION: u8 = 6;
 const CACHE_HEADER_LEN: usize = 8 + 1 + 32 + 13 * 8;
 const CACHE_TRAILER_LEN: usize = 8;
 
@@ -2232,6 +2253,26 @@ mod tests {
             extract_pack_content_registry(Path::new("/definitely/not/here/mchyper-x")),
             Err(e) if e.kind() == io::ErrorKind::NotFound
         ));
+    }
+
+    #[test]
+    fn shapeless_cache_preserves_repetitions_and_choices() {
+        let (entry, pattern) = parse_recipe_with_pattern("ns:mix", br##"{
+            "type":"minecraft:crafting_shapeless",
+            "ingredients":[[{"item":"ns:a"},{"tag":"ns:b"}],{"item":"ns:a"},{"item":"ns:a"}],
+            "result":{"id":"ns:c","count":4}
+        }"##).unwrap();
+        assert_eq!(entry.ingredient_keys, ["ns:a", "#ns:b"]);
+        let mut registry = PackContentRegistry::default();
+        registry.shaped_patterns.insert(entry.id.clone(), pattern.unwrap());
+        registry.recipes.push(entry);
+        let bytes = encode_registry(&registry, &[9;32]);
+        let restored = decode_registry(&bytes, &[9;32]).unwrap();
+        let cells = &restored.shaped_patterns["ns:mix"].cells;
+        assert_eq!(cells.len(), 3);
+        assert_eq!(cells[0], ["ns:a", "#ns:b"]);
+        assert_eq!(cells[1], ["ns:a"]);
+        assert_eq!(cells[2], ["ns:a"]);
     }
 
     #[test]
