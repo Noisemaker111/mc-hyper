@@ -1,0 +1,56 @@
+/** MC Hyper local workspace checks. Run without arguments for discovery. */
+import { which } from "./lib/machine.ts";
+import { resolve } from "node:path";
+
+const server = resolve(import.meta.dir, "..");
+const client = resolve(server, "../mc-client-hyper");
+const mmt = resolve(server, "../modding-accelerator");
+const mode = process.argv[2] ?? "overview";
+if (!["overview", "check", "proof"].includes(mode) || process.argv.length > 3) {
+  console.error("Usage: bun tools/product.ts [overview|check|proof]");
+  process.exit(2);
+}
+
+let failed = false;
+for (const [dir, branch] of [[server,"hyper-v1"],[client,"main"],[mmt,"main"]]) {
+  const git = Bun.spawnSync(["git","status","-sb","--untracked-files=normal"], {cwd:dir});
+  const status = git.stdout.toString().trim();
+  console.log(dir, status);
+  if (!git.success || status.split(/[.\s]/)[1] !== branch) {
+    console.error("Expected trunk", branch, git.stderr.toString());
+    failed = true;
+  }
+}
+for (const [label, dir] of [["Server", server], ["Client", client]]) {
+  const graph = Bun.spawnSync(["cargo","metadata","--format-version","1","--no-deps"], {cwd:dir});
+  if (!graph.success) {
+    console.error(graph.stderr.toString());
+    failed = true;
+    continue;
+  }
+  const consumers = JSON.parse(graph.stdout.toString()).packages.filter(
+    (p: {dependencies: {name:string}[]}) => p.dependencies.some(d => d.name === "mmt-layer")
+  ).map((p: {name:string}) => p.name);
+  console.log(label, "direct mmt-layer dependencies:", consumers.join(", ") || "NONE (integration gap)");
+}
+console.log("check = component tests only | proof = client parity report, exits nonzero on gaps");
+if (failed) process.exit(1);
+
+function run(cwd:string, ...cmd:string[]) {
+  console.log(">", cmd.join(" "));
+  const result = Bun.spawnSync(cmd, {cwd, stdout:"inherit", stderr:"inherit", env:{...process.env, MMT_ROOT:mmt}});
+  if (!result.success) {
+    console.error("Failed:", cmd.join(" "), result.exitCode);
+    failed = true;
+  }
+}
+if (mode === "check") {
+  run(server, "bun", "run", "test:fast");
+  run(server, ...(which("compute") ? ["compute", "cargo"] : ["cargo"]),
+    "test", "-p", "mchyper-server", "--no-fail-fast", "--lib", "--test", "live_survival_loop_e2e", "--test", "pack_gap_census_proof");
+  run(mmt, "cargo", "test", "--manifest-path", "crates/mmt-layer/Cargo.toml");
+  run(client, "bun", "test", "tools/hyper");
+  run(client, "bun", "tools/hyper/sift.ts", "test");
+}
+if (mode === "proof") run(client, "bun", "tools/hyper/prove-client.ts");
+if (failed) process.exit(1);

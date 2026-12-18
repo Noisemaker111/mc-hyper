@@ -1,10 +1,27 @@
 # MC Hyper
 
-MC Hyper is a **100% pure-Rust, zero-JVM Minecraft server rewritten for mods**: no Java runtime, no bytecode agent, no `-javaagent` bolt-on. A Rust MMT compatibility layer abstracts Minecraft version (1.7.10–26.x) and mod loader while a Server Map layer auto-optimizes `.jar` bytecode and `.java` source mods found by structure (what code calls and shapes), not by mod or game names. It drops non-destructively into an existing modpack folder, and **MC Hyper trumps installed performance mods**: all 12/12 native optimizers stay on while overlapping external performance mixins are structurally suppressed before conflict resolution, with mod identities, dependencies, and gameplay patches preserved.
+Open a familiar pack, join a server and come back to the world you saved. MC Hyper aims to make that work across Minecraft Java Edition versions with a native Rust client and server. The two halves still need a shared gameplay proof.
 
-It is not ready for real servers yet. This page says what works, what we measured, and what comes next. Computed status comes from `bun tools/status.ts` (see `STATE.md` for the pointer); invariants are in `NORTH_STAR.md`; the historical rewrite design is in `docs/PLAN_PHASE0.md`.
+## One workspace, three repositories
 
-## Measured today
+| Folder | Responsibility | First thing to inspect |
+| --- | --- | --- |
+| `mc-hyper` | Original Rust server, world simulation, packets and mod execution | [Player acceptance test](NORTH_STAR.md) |
+| `mc-client-hyper` | Horizon fork, launcher integration, input and rendering | Fork README and client parity report |
+| `modding-accelerator` | MMT version graph, loader rules and knowledge fingerprints | Shared Rust crate and its tests |
+
+Keep the three checkouts beside each other. From the server folder with Git, Bun and Rust installed, run the same commands as the T3 buttons.
+
+- `bun tools/product.ts` shows checkout drift and direct dependencies. The server's own `mchyper-mmt` handles Server Map rules. Its name alone says nothing about shared MMT ingestion.
+- `bun tools/product.ts check` runs server tooling, library, survival and pack census tests, MMT ingestion, and scoped client tests. Compute runs the server suite when available and handles client builds on Windows without MSVC. These tests leave desktop behavior unverified.
+- `bun tools/status.ts` lists server receipts and available recipes.
+- `bun tools/product.ts proof` reports client parity gaps. Expect a failing exit until the live checks have evidence.
+
+## Reading the evidence
+
+The original server has recorded 1.21.1 gameplay. Booting an unmodified loader through the newer runtime is a separate experiment. The survival test checks furnace output across tick timing differences. The pack census distinguishes calls supplied by the runtime from outstanding host dependencies. Client launch inspection and jar scanning are earlier steps than rendering and playing. See [the shared goal](NORTH_STAR.md) for the comparison that ties them together.
+
+## Historical server measurements
 
 Highlights measured in this repo (benchmark receipts land in `results/`; branch, worktree, and map state come from `bun tools/status.ts`):
 
@@ -27,7 +44,7 @@ Highlights measured in this repo (benchmark receipts land in `results/`; branch,
 | Real worlds decoded | `22` multi-era worlds (`1.15–26.3`), `0` failures |
 | Trumps precedence across real modpacks | `16` multi-era packs: `12/12` optimizers active, `874` ATM10 & `120` RLCraft perf Mixins suppressed |
 
-## Drop Into Any Existing Modpack
+## Experimental server probes on disposable pack copies
 
 Point `mchyper-server` directly at any existing modpack folder with zero JVM and non-destructive defaults:
 
@@ -88,7 +105,3 @@ Every command below is a real, checked entry point. Server commands run the `mch
 | Tiered AOT regression sieve | `bun tools/aot-bucket.ts --tier 0` | `tools/aot-bucket.ts` |
 | Audit a real `.mca` save round-trip | `cargo run -p mchyper-world --example real_save_audit -- <path>` | `crates/mchyper-world/examples/real_save_audit.rs` |
 | Pack doctor example (standalone) | `cargo run -p mchyper-mmt --example pack_doctor -- <pack-dir>` | `crates/mchyper-mmt/examples/pack_doctor.rs` |
-
-## Status and plan
-
-Run `bun tools/status.ts` for computed branch sync, worktree count, unmerged branches, Server Map rows, and receipts; `bun tools/native-check.ts` for the pure-Rust workspace gate; `bun tools/real-client-test.ts --help` for real desktop-client join proof; and `git log` for recent landed work. `STATE.md` is a short computed-truth pointer, `NORTH_STAR.md` holds invariants, older measured numbers and methods are in `PERF.md`, and benchmark receipts land in `results/`.

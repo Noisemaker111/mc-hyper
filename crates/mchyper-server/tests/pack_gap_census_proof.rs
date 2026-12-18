@@ -162,7 +162,7 @@ fn whole_pack_census_ranks_platform_liftable_host_boundary_siblings_and_libs() {
     std::fs::write(libs_dir.join("platform-util.jar"), lib_jar).expect("write lib jar");
 
     // Mod A defines a sibling API class and calls FastMath (in libs),
-    // java/nio/file/Files + java/lang/System (true irreducible native OS/IO boundary),
+    // Files.exists (host I/O) and System.nanoTime (registered tick clock),
     // Level.getCapability + ModContainer.registerConfig (pure-Java platform-liftable!),
     // client renderer (client-only), and registers a server config (`SubPack/general.toml`).
     let mod_a_cls = build_minimal_class(
@@ -226,10 +226,9 @@ fn whole_pack_census_ranks_platform_liftable_host_boundary_siblings_and_libs() {
     assert_eq!(census.lib_indexed_classes, 1);
     assert_eq!(census.refs_pack_sibling, 1, "Beta -> AlphaApi must resolve as sibling");
     assert_eq!(census.refs_client_only, 1, "Minecraft client call must be excluded from server gaps");
-    assert_eq!(
-        census.refs_thin_host_boundary, 2,
-        "Files.exists + System.nanoTime are true irreducible native OS/IO/clock boundaries"
-    );
+    assert_eq!(census.refs_shimmed, 1, "System.nanoTime resolves to the registered tick clock");
+    assert_eq!(census.refs_thin_host_boundary, 1);
+    assert_eq!(census.top_host_boundary_methods[0].key, "java/nio/file/Files.exists:(Ljava/lang/Object;)Z");
     assert_eq!(
         census.refs_platform_liftable, 5,
         "FastMath x2 + RareHelper x1 + Level.getCapability + ModContainer.registerConfig (pure-Java MC/NeoForge are liftable!)"

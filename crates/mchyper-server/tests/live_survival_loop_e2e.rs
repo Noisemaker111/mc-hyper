@@ -931,15 +931,13 @@ fn live_crafting_table_and_furnace_gui_open_click_and_take_output() {
         "expected slot 0 = 1x cobblestone (wire 35), got {:?}",
         initial_slots[0]
     );
-    assert_eq!(
-        (
-            initial_slots[1].slot,
-            initial_slots[1].item_count,
-            initial_slots[1].item_id
-        ),
-        (1, 1, Some(803)),
-        "expected slot 1 = 1x coal (wire 803), got {:?}",
-        initial_slots[1]
+    // The first smelting tick consumes the coal. It can run between the
+    // load reply and OpenScreen. Verify the burn below in either ordering.
+    let fuel = &initial_slots[1];
+    assert_eq!(fuel.slot, 1);
+    assert!(
+        matches!((fuel.item_count, fuel.item_id), (1, Some(803)) | (0, None)),
+        "expected coal or its consumed slot, got {fuel:?}"
     );
     assert_eq!(
         (initial_slots[2].slot, initial_slots[2].item_count),
@@ -959,6 +957,11 @@ fn live_crafting_table_and_furnace_gui_open_click_and_take_output() {
         if status_field(&last_status, "output_count=") == 1
             && last_status.contains("output=minecraft:stone")
         {
+            let burn = status_field(&last_status, "burn=");
+            assert!(
+                (1..1600).contains(&burn) && last_status.contains("/1600 cook="),
+                "stone must come from an active coal burn, got {last_status}"
+            );
             saw_output = true;
             break;
         }
