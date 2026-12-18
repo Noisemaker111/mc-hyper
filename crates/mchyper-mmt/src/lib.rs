@@ -23,6 +23,8 @@ pub mod pack_import;
 pub mod pack_pipeline;
 pub mod plugin_bridge;
 
+pub use mmt_layer::sha256::sha256_hex;
+
 /// Load the same version graph and knowledge as Horizon with server cache isolation.
 pub fn load_server_layer(
     root: Option<&std::path::Path>,

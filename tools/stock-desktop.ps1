@@ -11,8 +11,11 @@ $stock = Join-Path $base "stock"
 if ((Get-FileHash "$game/client.jar" -Algorithm SHA1).Hash -ne '30c73b1c5da787909b2f73340419fdf13b9def88') {
     throw "Expected stock Minecraft 1.21.1"
 }
-$server = (Resolve-Path "$PSScriptRoot/../target/debug/mchyper-server.exe").Path
+$binary = (Resolve-Path "$PSScriptRoot/../target/debug/mchyper-server.exe").Path
 New-Item -ItemType Directory "$dir/client/assets/indexes" | Out-Null
+$server = "$dir/mchyper-server.exe"
+Copy-Item -LiteralPath $binary -Destination $server
+Copy-Item -LiteralPath "$base/inline.bin" -Destination "$dir/1.21.1.registries"
 Write-Output $dir
 function Get-ServerManifest($root) {
     Get-ChildItem -LiteralPath $root -File -Recurse | ForEach-Object {
@@ -58,11 +61,19 @@ $libs = Get-ChildItem "$game/libraries" -Recurse -Filter *.jar | Where-Object Na
 $cp = (@("$game/client.jar") + $libs.FullName) -join ';'
 $endpoint = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
 $endpoint.Start()
-$address = "127.0.0.1:" + $endpoint.LocalEndpoint.Port
+$endpointPort = $endpoint.LocalEndpoint.Port
+$address = "127.0.0.1:" + $endpointPort
 $endpoint.Stop()
 $hostProcess = Start-Process $server -WorkingDirectory "$dir/server" -ArgumentList "--serve --pack . --vanilla --multiplayer --bind $address" -WindowStyle Hidden -PassThru -RedirectStandardOutput "$dir/server.out" -RedirectStandardError "$dir/server.err"
 try {
-    if ($hostProcess.WaitForExit(1500)) { throw (Get-Content "$dir/server.err" -Raw) }
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    while (!(Select-String -Quiet "listening on" "$dir/server.out")) {
+        if ($hostProcess.WaitForExit(200) -or [DateTime]::UtcNow -gt $deadline) {
+            throw "Server did not start. $(Get-Content "$dir/server.err" -Raw)"
+        }
+    }
+    & bun "$PSScriptRoot/configuration-proof.ts" $base $endpointPort
+    if ($LASTEXITCODE -ne 0) { throw "Registry negotiation diverged from stock" }
     Set-Content "$dir/client/options.txt" "pauseOnLostFocus:false`nonboardAccessibility:false`nrenderDistance:4`nrealmsNotifications:false`nsoundCategory_master:0.0"
     $javaArgs = @('-Xmx2G','--enable-native-access=ALL-UNNAMED','-cp',"`"$cp`"",$metadata.mainClass,'--username','HorizonProbe','--uuid','c63dc98f330133bd8ec0c1a8d3c6f512','--accessToken','0','--version','1.21.1','--gameDir','.','--assetsDir','assets','--assetIndex','17','--quickPlayMultiplayer',$address)
     $client = Start-Process java -WorkingDirectory "$dir/client" -ArgumentList $javaArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput "$dir/client.out" -RedirectStandardError "$dir/client.err"

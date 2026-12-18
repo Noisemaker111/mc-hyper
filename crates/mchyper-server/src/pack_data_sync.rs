@@ -541,7 +541,24 @@ pub fn build_real_1_21_1_registries(
     known_pack_vanilla: bool,
     negotiated_namespaces: &BTreeSet<String>,
 ) -> Vec<RegistryDataS2C> {
-    let mut registries = if known_pack_vanilla {
+    build_with_catalog(registry, known_pack_vanilla, negotiated_namespaces, None)
+}
+
+pub(crate) fn build_with_catalog(
+    registry: Option<&PackContentRegistry>,
+    known_pack_vanilla: bool,
+    negotiated_namespaces: &BTreeSet<String>,
+    catalog: Option<&[RegistryDataS2C]>,
+) -> Vec<RegistryDataS2C> {
+    let mut registries = if let Some(catalog) = catalog {
+        let mut packets = catalog.to_vec();
+        if known_pack_vanilla {
+            for entry in packets.iter_mut().flat_map(|p| &mut p.entries) {
+                entry.nbt_data = None;
+            }
+        }
+        packets
+    } else if known_pack_vanilla {
         full_vanilla_1_21_1_registries_known_pack()
     } else {
         full_vanilla_1_21_1_registries()
@@ -1031,4 +1048,55 @@ fn is_non_server_config_stem(stem: &str) -> bool {
         || stem.ends_with("_common")
         || stem.ends_with("-startup")
         || stem.ends_with("_startup")
+}
+
+/// Load the locally generated 1.21.1 data before binding the server socket.
+pub(crate) fn load_inline_registries() -> std::io::Result<Option<Vec<RegistryDataS2C>>> {
+    use mchyper_proto::packets::Packet;
+    use std::io::{Error, ErrorKind::InvalidData};
+    let path = match std::env::var_os("MCHYPER_REGISTRIES_1_21_1") {
+        Some(explicit) => std::path::PathBuf::from(explicit),
+        None => {
+            let adjacent = std::env::current_exe()?.with_file_name("1.21.1.registries");
+            if !adjacent.try_exists()? {
+                return Ok(None);
+            }
+            adjacent
+        }
+    };
+    // Stock 1.21.1, all eleven inline registries in wire order. Check before
+    // decoding so a corrupt or wrong-version cache cannot alter world IDs.
+    const SHA256: &str = "668da8f06c79d5bdd447d9f11f47311dce54401b4936a724bdb1849289adcece";
+    let invalid = || Error::new(InvalidData, "invalid 1.21.1 inline registry cache");
+    if std::fs::metadata(&path)?.len() != 79_826 {
+        return Err(invalid());
+    }
+    let data = std::fs::read(path)?;
+    if mchyper_mmt::sha256_hex(&data) != SHA256 {
+        return Err(invalid());
+    }
+    let mut input = data.as_slice();
+    let mut packets = Vec::new();
+    let mut names = BTreeSet::new();
+    while !input.is_empty() {
+        let (prefix, rest) = input.split_at_checked(4).ok_or_else(invalid)?;
+        let size = u32::from_be_bytes(prefix.try_into().map_err(|_| invalid())?) as usize;
+        let (bytes, tail) = rest.split_at_checked(size).ok_or_else(invalid)?;
+        let packet = RegistryDataS2C::decode(bytes).map_err(|_| invalid())?;
+        let mut ids = BTreeSet::new();
+        if !ALL_SYNCED_REGISTRIES.contains(&packet.registry_id.as_str())
+            || !names.insert(packet.registry_id.clone())
+            || packet.entries.is_empty()
+            || packet.entries.iter().any(|e| e.nbt_data.is_none() || !ids.insert(&e.id))
+            || packet.encode() != bytes
+        {
+            return Err(invalid());
+        }
+        packets.push(packet);
+        input = tail;
+    }
+    if names.len() != ALL_SYNCED_REGISTRIES.len() {
+        return Err(invalid());
+    }
+    Ok(Some(packets))
 }

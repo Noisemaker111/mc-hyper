@@ -74,6 +74,8 @@ if (process.argv.includes("--join")) {
       },
     });
     await stock.start();
+    const { capture } = await import("./configuration-proof.ts");
+    await capture(port, run);
     const probe = Bun.spawn(["cargo", "run", "--locked", "-q", "-p", "horizon-protocol",
       "--example", "protocol_probe", "--", "127.0.0.1:" + port, "8", "--server-protocol",
       String(version.protocol_version)], {

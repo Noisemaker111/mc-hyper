@@ -267,6 +267,15 @@ impl ChunkSection {
     /// 2-byte big-endian `non_air_count`, paletted block container, and a
     /// single-valued biome container (plains, id 0).
     pub fn encode_wire_1_21_1<F: Fn(&str) -> i32>(&self, state_id_lookup: F) -> Vec<u8> {
+        self.encode_wire_with_biome_1_21_1(state_id_lookup, 0)
+    }
+
+    /// Encode the single-biome fallback using the connection's negotiated biome ID.
+    pub fn encode_wire_with_biome_1_21_1<F: Fn(&str) -> i32>(
+        &self,
+        state_id_lookup: F,
+        biome_id: i32,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&self.non_air_count.to_be_bytes());
         let state_ids: Vec<i32> = self
@@ -276,7 +285,7 @@ impl ChunkSection {
             .collect();
         out.extend_from_slice(&encode_paletted_blocks_wire(&state_ids, &self.blocks));
         out.push(0u8);
-        write_var_int(&mut out, 0);
+        write_var_int(&mut out, biome_id);
         write_var_int(&mut out, 0);
         out
     }

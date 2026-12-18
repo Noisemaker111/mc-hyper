@@ -454,6 +454,7 @@ impl Default for VanillaSessionConfig {
 /// Settings threaded into every connection handler.
 #[derive(Debug, Clone)]
 struct SessionSettings {
+    catalog: Option<Vec<RegistryDataS2C>>,
     motd: String,
     max_players: i32,
     compression_threshold: i32,
@@ -595,15 +596,16 @@ const WIRE_SECTION_COUNT: i32 = 26;
 /// skylight (`0xFF` x 2048) when skylight exists, and section `-5`
 /// below bedrock is empty.
 fn chunk_packet_from_column(column: &ChunkColumn, has_skylight: bool) -> ChunkDataPacket {
-    chunk_packet_from_column_with_lookup(column, has_skylight, lookup_default_state_id)
+    chunk_packet_from_column_with_lookup(column, has_skylight, 0, lookup_default_state_id)
 }
 
 fn chunk_packet_from_column_with_table(
     column: &ChunkColumn,
     has_skylight: bool,
+    plains_id: i32,
     table: &BlockStateProtocolTable,
 ) -> ChunkDataPacket {
-    chunk_packet_from_column_with_lookup(column, has_skylight, |name| {
+    chunk_packet_from_column_with_lookup(column, has_skylight, plains_id, |name| {
         let vanilla = lookup_default_state_id(name);
         if vanilla > 0 || name == "minecraft:air" {
             vanilla
@@ -616,6 +618,7 @@ fn chunk_packet_from_column_with_table(
 fn chunk_packet_from_column_with_lookup<F>(
     column: &ChunkColumn,
     has_skylight: bool,
+    plains_id: i32,
     lookup: F,
 ) -> ChunkDataPacket
 where
@@ -683,7 +686,9 @@ where
         chunk_x: column.pos.x,
         chunk_z: column.pos.z,
         heightmaps_nbt: vec![0x0A, 0x00],
-        section_data: column.encode_all_sections_wire_1_21_1(lookup),
+        section_data: column.sections.iter()
+            .flat_map(|section| section.encode_wire_with_biome_1_21_1(&lookup, plains_id))
+            .collect(),
         block_entity_count: 0,
         sky_light_mask: word_vec(sky_word),
         block_light_mask: word_vec(block_word),
@@ -722,11 +727,12 @@ fn packets_from_columns_with_table(
     columns: &[ChunkColumn],
     center: mchyper_core::ChunkPos,
     has_skylight: bool,
+    plains_id: i32,
     table: &BlockStateProtocolTable,
 ) -> Vec<ChunkDataPacket> {
     let mut packets: Vec<ChunkDataPacket> = columns
         .iter()
-        .map(|column| chunk_packet_from_column_with_table(column, has_skylight, table))
+        .map(|column| chunk_packet_from_column_with_table(column, has_skylight, plains_id, table))
         .collect();
     packets.sort_by_key(|p| {
         (
@@ -1066,6 +1072,7 @@ impl VanillaSessionServer {
         initial_columns: Vec<ChunkColumn>,
     ) -> Result<Self, io::Error> {
         let boot_start = Instant::now();
+        let catalog = crate::pack_data_sync::load_inline_registries()?;
         let listener = TcpListener::bind(bind)?;
         let addr = listener.local_addr()?;
         let region_dir = resolve_region_dir(&world_dir);
@@ -1479,6 +1486,7 @@ impl VanillaSessionServer {
             .as_deref()
             .map(|reg| Arc::new(RecipeIndex::from_registry(reg)));
         let thread_settings = Arc::new(SessionSettings {
+            catalog,
             motd: config.motd.clone(),
             max_players: config.max_players,
             compression_threshold: config.compression_threshold,
@@ -2223,6 +2231,7 @@ struct ConnState {
     item_protocol_table: ItemProtocolTable,
     /// Per-connection baked `BlockState` wire-id table matching
     /// `NeoForgeRegistryCallbacks$BlockCallbacks.onBake()`.
+    plains_id: i32,
     block_state_table: BlockStateProtocolTable,
 }
 
@@ -2258,6 +2267,7 @@ impl ConnState {
             select_known_packs_received: false,
             neoforge_query: None,
             item_protocol_table: ItemProtocolTable::vanilla(),
+            plains_id: 0,
             block_state_table: BlockStateProtocolTable::vanilla(),
         }
     }
@@ -2846,35 +2856,30 @@ fn send_configuration_registries_and_finish(
     conn: &mut ConnState,
 ) -> bool {
     refresh_item_protocol_table(settings, conn);
-    if settings.desktop_join && conn.known_pack_vanilla && conn.saw_real_client_config {
-        let namespaces = negotiated_namespaces(conn);
-        let registries = build_real_1_21_1_registries(
-            settings.content_registry.as_deref(),
-            true,
-            &namespaces,
-        );
-        for registry in &registries {
-            if !conn.writer.send(registry) {
-                return false;
-            }
-        }
-        if !conn
-            .writer
-            .send(&build_real_1_21_1_tags(settings.content_registry.as_deref()))
-        {
-            return false;
-        }
-        conn.phase = Phase::AwaitFinishAck;
-        return conn
-            .writer
-            .send(&mchyper_proto::packets::FinishConfiguration);
-    }
     let namespaces = negotiated_namespaces(conn);
     let registries = if settings.desktop_join {
-        build_real_1_21_1_registries(settings.content_registry.as_deref(), false, &namespaces)
+        let catalog = if conn.client_protocol == PROTOCOL_1_21_1 {
+            settings.catalog.as_deref()
+        } else {
+            None
+        };
+        crate::pack_data_sync::build_with_catalog(
+            settings.content_registry.as_deref(),
+            conn.known_pack_vanilla && conn.saw_real_client_config,
+            &namespaces,
+            catalog,
+        )
     } else {
         minimal_vanilla_1_21_1_registries()
     };
+    let Some(plains) = registries.iter()
+        .find(|r| r.registry_id == "minecraft:worldgen/biome")
+        .and_then(|r| r.entries.iter().position(|e| e.id == "minecraft:plains"))
+        .and_then(|id| i32::try_from(id).ok())
+    else {
+        return false;
+    };
+    conn.plains_id = plains;
     for registry in &registries {
         let packet: &RegistryDataS2C = registry;
         if !conn.writer.send(packet) {
@@ -3557,7 +3562,7 @@ fn handle_play_join(
     };
     let held_slot_u8 = u8::try_from(held_slot.clamp(0, 8)).unwrap_or(0);
     let modded_chunks_owned: Option<Vec<ChunkDataPacket>> =
-        if !conn.block_state_table.modded_defaults_sorted().is_empty() {
+        if conn.plains_id != 0 || !conn.block_state_table.modded_defaults_sorted().is_empty() {
             state.lock().ok().map(|guard| {
                 chunks
                     .iter()
@@ -3571,6 +3576,7 @@ fn handle_play_join(
                                     chunk_packet_from_column_with_table(
                                         col,
                                         true,
+                                        conn.plains_id,
                                         &conn.block_state_table,
                                     )
                                 },
@@ -3864,6 +3870,19 @@ fn handle_login_frame(
             return false;
         }
         conn.phase = Phase::AwaitKnownPacks;
+        if conn.client_protocol == PROTOCOL_1_21_1 && settings.catalog.is_some() && settings.desktop_join {
+            let mut brand = mchyper_proto::codec::WireWriter::new();
+            brand.write_string("minecraft:brand");
+            brand.write_string("MC Hyper");
+            let mut flags = mchyper_proto::codec::WireWriter::new();
+            flags.write_varint(1);
+            flags.write_string("minecraft:vanilla");
+            if !conn.writer.send_raw(CONFIG_CUSTOM_PAYLOAD_S2C_ID, &brand.into_bytes())
+                || !conn.writer.send_raw(0x0c, &flags.into_bytes())
+            {
+                return false;
+            }
+        }
         conn.writer.send(&SelectKnownPacksS2C {
             packs: known_packs(),
         })
@@ -4591,6 +4610,7 @@ fn handle_dim_command(
             &window_columns,
             dest_chunk,
             target_dim.path != "the_nether",
+            conn.plains_id,
             &conn.block_state_table,
         )
     };
@@ -6189,7 +6209,7 @@ fn stream_walk_chunks(
             .zip(columns)
             .map(|(pos, column)| {
                 let column = column.unwrap_or_else(|| generator.generate_chunk(*pos));
-                chunk_packet_from_column_with_table(&column, has_skylight, &conn.block_state_table)
+                chunk_packet_from_column_with_table(&column, has_skylight, conn.plains_id, &conn.block_state_table)
             })
             .collect();
         if !conn.writer.send(&SetCenterChunk {

@@ -24,6 +24,8 @@ export interface BotOptions {
   neoforge?: NfChannels | boolean; // answer NeoForge's configuration-phase negotiation with these declared channels (true: NeoForge's own)
   adhocChannels?: string[]; // extra ids registered ad-hoc (minecraft:register) after negotiation, so the server may send us on them
   viewDistance: number;
+  declineKnownPacks?: boolean;
+  onConfiguration?: (name: string, payload: Buffer) => void;
   chunksPerTick: number; // what this client reports in chunk_batch_received (1.20.2+)
   log?: (msg: string) => void;
 }
@@ -208,10 +210,11 @@ export class Bot {
   }
 
   private handleConfig(name: string, r: Reader) {
+    this.o.onConfiguration?.(name, Buffer.from(r.buf.subarray(r.off)));
     switch (name) {
       case "keep_alive": this.send("keep_alive", new Writer().i64(r.i64())); this.stats.keepalives++; break;
       case "ping": this.send("pong", new Writer().i32(r.i32())); break;
-      case "select_known_packs": this.send("select_known_packs", r.rest()); break; // we "know" exactly the packs the server offers
+      case "select_known_packs": this.send("select_known_packs", this.o.declineKnownPacks ? Buffer.of(0) : r.rest()); break;
       case "finish_configuration": this.send("finish_configuration"); this.state = "play"; break;
       case "disconnect": this.close(`config disconnect: ${printable(r.rest())}`); break;
       case "custom_payload": if (this.nf) this.neoforgeConfig(r); break;
