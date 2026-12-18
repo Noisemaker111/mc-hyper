@@ -1,5 +1,5 @@
 # Address only the isolated client's GLFW window. Never send global input.
-param([Diagnostics.Process]$Client, [string]$Directory)
+param([Diagnostics.Process]$Client, [string]$Directory, [switch]$Grid, [switch]$Reference)
 $ErrorActionPreference = 'Stop'
 Add-Type @"
 using System;
@@ -46,13 +46,37 @@ function Send-GameCommand([string]$Command, [string]$Expected) {
 }
 Wait-GameFrame world { param($image) $image.GetPixel(281,506).GetBrightness() -gt 0.7 }
 Save-GameFrame $Client "$Directory/before.png"
-Send-GameCommand "inv" "minecraft:oak_logx1"
-Send-GameCommand "craft planks" "crafted minecraft:oak_planksx4"
+if (!$Reference) { Send-GameCommand "inv" "minecraft:oak_logx1" }
+if ($Grid) {
+    function Select-InventorySlot([int]$X,[int]$Y) {
+        $point = ($Y -shl 16) -bor $X
+        Send-GameMessage 0x200 0 $point
+        Start-Sleep -Milliseconds 100 # watch-run: ok (mouse hover across a game tick before clicking)
+        Send-GameMessage 0x201 1 $point
+        Send-GameMessage 0x202 0 $point
+        Start-Sleep -Milliseconds 100 # watch-run: ok (separate physical clicks by two game ticks)
+    }
+    Send-GameMessage 0x100 69 0x120001
+    Send-GameMessage 0x101 69 0xC0120001
+    Wait-GameFrame inventory { param($image) $image.GetPixel(255,120).GetBrightness() -gt 0.65 }
+    Select-InventorySlot 283 374
+    Select-InventorySlot 463 126
+    Save-GameFrame $Client "$Directory/recipe.png"
+    Select-InventorySlot 575 146
+    Select-InventorySlot 283 374
+    Save-GameFrame $Client "$Directory/result.png"
+    Send-GameMessage 0x100 27 0x010001
+    Send-GameMessage 0x101 27 0xC0010001
+    Wait-GameFrame closed { param($image) $image.GetPixel(281,506).GetBrightness() -gt 0.7 }
+    if (!$Reference) { Send-GameCommand "inv" "minecraft:oak_planksx4" }
+} else {
+    Send-GameCommand "craft planks" "crafted minecraft:oak_planksx4"
+}
 Wait-GameFrame hotbar { param($image) $image.GetPixel(285,496).R -gt 55 }
 Save-GameFrame $Client "$Directory/crafted.png"
 Send-GameMessage 0x204 2 0
 Start-Sleep -Milliseconds 80 # watch-run: ok (physical right-button hold across a 50 ms game tick)
 Send-GameMessage 0x205 0 0
 Wait-GameFrame placed { param($image) $color = $image.GetPixel(430,255); $color.R -gt $color.B + 25 }
-Send-GameCommand "inv" "minecraft:oak_planksx3"
-Send-GameCommand "save-all" "saved chunks=1 blocks=1"
+if (!$Reference) { Send-GameCommand "inv" "minecraft:oak_planksx3" }
+if (!$Reference) { Send-GameCommand "save-all" "saved chunks=1 blocks=1" }

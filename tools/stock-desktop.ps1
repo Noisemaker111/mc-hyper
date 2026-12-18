@@ -1,5 +1,7 @@
-param([Parameter(Mandatory)][string]$Evidence, [switch]$Craft)
+param([Parameter(Mandatory)][string]$Evidence, [switch]$Craft, [switch]$Grid, [switch]$Reference)
 $ErrorActionPreference = 'Stop'
+if ($Reference) { $Grid = $true }
+if ($Grid) { $Craft = $true }
 $base = (Resolve-Path $Evidence).Path
 $runs = (Resolve-Path "$PSScriptRoot/../.runs").Path
 if ((Split-Path $base) -ne $runs -or (Split-Path $base -Leaf) -notmatch '^registry-[\w-]+$') {
@@ -66,33 +68,56 @@ $endpointPort = $endpoint.LocalEndpoint.Port
 $address = "127.0.0.1:" + $endpointPort
 $endpoint.Stop()
 $saveFlag = if ($Craft) { "--save-world" } else { "" }
-$hostProcess = Start-Process $server -WorkingDirectory "$dir/server" -ArgumentList "--serve --pack . --vanilla --multiplayer --bind $address $saveFlag" -WindowStyle Hidden -PassThru -RedirectStandardOutput "$dir/server.out" -RedirectStandardError "$dir/server.err"
+if ($Reference) {
+    $jar = "$game/server.jar"
+    if ((Get-FileHash $jar -Algorithm SHA1).Hash -ne '59353fb40c36d304f2035d51e7d6e6baa98dc05c') { throw "Wrong server jar" }
+    $info = [Diagnostics.ProcessStartInfo]::new("java")
+    $info.WorkingDirectory = "$dir/server"
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.Arguments = "-Xmx2G -jar `"$jar`" nogui --port $endpointPort"
+    $hostProcess = [Diagnostics.Process]::Start($info)
+} else {
+    $hostProcess = Start-Process $server -WorkingDirectory "$dir/server" -ArgumentList "--serve --pack . --vanilla --multiplayer --bind $address $saveFlag" -WindowStyle Hidden -PassThru -RedirectStandardOutput "$dir/server.out" -RedirectStandardError "$dir/server.err"
+}
 try {
     $deadline = [DateTime]::UtcNow.AddSeconds(60)
-    while (!(Select-String -Quiet "listening on" "$dir/server.out")) {
-        if ($hostProcess.WaitForExit(200) -or [DateTime]::UtcNow -gt $deadline) {
-            throw "Server did not start. $(Get-Content "$dir/server.err" -Raw)"
+    if ($Reference) {
+        while (!(Select-String -Quiet "Done \(" "$dir/server/logs/latest.log" -ErrorAction SilentlyContinue) -or (Get-Item "$dir/server/logs/latest.log").LastWriteTime -lt $hostProcess.StartTime) {
+            if ($hostProcess.WaitForExit(200) -or [DateTime]::UtcNow -gt $deadline) { throw "Stock server startup failed" }
         }
+    } else {
+        while (!(Select-String -Quiet "listening on" "$dir/server.out")) {
+            if ($hostProcess.WaitForExit(200) -or [DateTime]::UtcNow -gt $deadline) {
+                throw "Server did not start. $(Get-Content "$dir/server.err" -Raw)"
+            }
+        }
+        & bun "$PSScriptRoot/configuration-proof.ts" $base $endpointPort
+        if ($LASTEXITCODE -ne 0) { throw "Registry negotiation diverged from stock" }
     }
-    & bun "$PSScriptRoot/configuration-proof.ts" $base $endpointPort
-    if ($LASTEXITCODE -ne 0) { throw "Registry negotiation diverged from stock" }
     Set-Content "$dir/client/options.txt" "pauseOnLostFocus:false`nonboardAccessibility:false`nrenderDistance:4`nrealmsNotifications:false`nsoundCategory_master:0.0"
     $javaArgs = @('-Xmx2G','--enable-native-access=ALL-UNNAMED','-cp',"`"$cp`"",$metadata.mainClass,'--username','HorizonProbe','--uuid','c63dc98f330133bd8ec0c1a8d3c6f512','--accessToken','0','--version','1.21.1','--gameDir','.','--assetsDir','assets','--assetIndex','17','--quickPlayMultiplayer',$address)
     $client = Start-Process java -WorkingDirectory "$dir/client" -ArgumentList $javaArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput "$dir/client.out" -RedirectStandardError "$dir/client.err"
     $deadline = [DateTime]::UtcNow.AddSeconds(90)
-    while (!(Select-String -Quiet -SimpleMatch 'HorizonProbe joined the game' "$dir/client.out")) {
+    $joinLog = if ($Reference) { "$dir/server/logs/latest.log" } else { "$dir/client.out" }
+    while (!(Select-String -Quiet -SimpleMatch 'HorizonProbe joined the game' $joinLog)) {
         if ($client.WaitForExit(500) -or [DateTime]::UtcNow -gt $deadline) { throw "Stock client failed to join" }
     }
     if ($Craft) {
-        & "$PSScriptRoot/stock-craft.ps1" $client $dir
+        & "$PSScriptRoot/stock-craft.ps1" $client $dir -Grid:$Grid -Reference:$Reference
     } elseif ($client.WaitForExit(42000)) { throw "Stock client exited $($client.ExitCode)" }
     if ((Select-String -Quiet -Pattern 'disconnected|Timed out|Connection lost' "$dir/client.out")) { throw "Stock client disconnected after joining" }
     Save-GameFrame $client "$dir/frame.png"
-    Write-Output "Stock client logged join. Inspect frame.png for world rendering."
+    Write-Output "Join confirmed. Inspect frame.png for world rendering."
 } finally {
     if ($client -and !$client.HasExited) {
         $null = $client.CloseMainWindow()
         if (!$client.WaitForExit(10000)) { $client.Kill() }
+    }
+    if ($Reference -and !$hostProcess.HasExited) {
+        $hostProcess.StandardInput.WriteLine("stop")
+        $null = $hostProcess.WaitForExit(30000)
     }
     if (!$hostProcess.HasExited) { $hostProcess.Kill(); $hostProcess.WaitForExit() }
     $unchanged = if ($Craft) { @($stock) } else { @($stock, "$dir/server") }
