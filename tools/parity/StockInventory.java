@@ -209,6 +209,61 @@ public class StockInventory {
         if (out.checkError()) throw new IOException("cannot write recipe cases");
     }
 
+    // Exercise the real menu, including slot routing, merge order and fallback.
+    void quickMoves(PrintWriter out) throws Exception {
+        String inventory = "net/minecraft/world/entity/player/Inventory";
+        String player = "Lnet/minecraft/world/entity/player/Player;";
+        String base = "net/minecraft/world/inventory/";
+        String menu = base + "CraftingMenu";
+        String stack = "L" + STACK + ";";
+        var bag = constructor(inventory, "(" + player + ")V");
+        var makeMenu = constructor(menu, "(IL" + inventory + ";)V");
+        var getSlot = method(base + "AbstractContainerMenu", "getSlot", "(I)L" + base + "Slot;");
+        var read = method(base + "Slot", "getItem", "()" + stack);
+        var write = method(base + "Slot", "set", "(" + stack + ")V");
+        var move = method(menu, "quickMoveStack", "(" + player + "I)" + stack);
+        var count = method(STACK, "getCount", "()I");
+        var itemOf = method(STACK, "getItem", "()Lnet/minecraft/world/item/Item;");
+        var make = constructor(STACK, "(Lnet/minecraft/world/level/ItemLike;I)V");
+        var items = ((Iterable<?>) field(BUILTINS, "ITEM", "Lnet/minecraft/core/DefaultedRegistry;")).iterator();
+        items.next();
+        Object a = items.next();
+        Object b = items.next();
+        for (int source = 1; source < 46; source++) {
+            for (int n : new int[]{1, 2, 32, 63, 64}) {
+                for (int layout = 0; layout < 6; layout++) {
+                    Object table = makeMenu.newInstance(1, bag.newInstance((Object) null));
+                    Object[] slots = new Object[46];
+                    int[] before = new int[46];
+                    for (int i = 1; i < 46; i++) {
+                        slots[i] = getSlot.invoke(table, i);
+                        int value = switch (layout) {
+                            case 0 -> 0;
+                            case 1 -> i % 4 == 0 ? 63 : 0;
+                            case 2 -> i % 3 == 0 ? 60 : -64;
+                            case 3 -> i <= 9 ? -64 : 0;
+                            case 4 -> -64;
+                            default -> i % 5 == 0 ? 64 : (i % 2 == 0 ? -32 : 0);
+                        };
+                        if (i == source) value = n;
+                        before[i] = value;
+                        if (value != 0) write.invoke(slots[i], make.newInstance(value > 0 ? a : b, Math.abs(value)));
+                    }
+                    Object returned = move.invoke(table, null, source);
+                    out.print(source + " " + count.invoke(returned));
+                    for (int i = 1; i < 46; i++) out.print(" " + before[i]);
+                    for (int i = 1; i < 46; i++) {
+                        Object value = read.invoke(slots[i]);
+                        int amount = (Integer) count.invoke(value);
+                        out.print(" " + (itemOf.invoke(value) == b ? -amount : amount));
+                    }
+                    out.println();
+                }
+            }
+        }
+        if (out.checkError()) throw new IOException("cannot write quick moves");
+    }
+
     public static void main(String[] args) throws Exception {
         try (var lines = Files.lines(Path.of(args[0]))) {
             lines.forEach(line -> {
@@ -219,6 +274,9 @@ public class StockInventory {
         method("net/minecraft/SharedConstants", "tryDetectVersion", "()V").invoke(null);
         method("net/minecraft/server/Bootstrap", "bootStrap", "()V").invoke(null);
         var stock = new StockInventory();
+        try (var out = new PrintWriter(Files.newBufferedWriter(Path.of(args[5])))) {
+            stock.quickMoves(out);
+        }
         try (var out = new PrintWriter(Files.newBufferedWriter(Path.of(args[1])))) {
             stock.generate(out);
         }

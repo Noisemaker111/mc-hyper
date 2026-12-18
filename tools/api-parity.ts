@@ -57,6 +57,8 @@ const insert = "net/minecraft/world/inventory/Slot.safeInsert:(" + stack + "I)" 
 bindings.set(insert, "mchyper_server::vanilla_session::apply_stack_click (same-item insertion only)");
 bindings.set("net/minecraft/world/inventory/Slot.safeTake:(IILnet/minecraft/world/entity/player/Player;)" + stack,
   "mchyper_server::vanilla_session::apply_stack_click (plain slot pickup)");
+bindings.set("net/minecraft/world/inventory/CraftingMenu.quickMoveStack:(Lnet/minecraft/world/entity/player/Player;I)" + stack,
+  "mchyper_server::vanilla_session::menu::Menu::table_quick_move (slots 1..45, two plain items)");
 const crafting = "net/minecraft/world/item/crafting/";
 bindings.set(crafting + "Recipe.getRemainingItems:(L" + crafting + "RecipeInput;)Lnet/minecraft/core/NonNullList;",
   "mchyper_server::vanilla_session::menu::Menu::take_result (default single ingredient)");
@@ -111,11 +113,19 @@ for (const side of ["client", "server"]) {
   const jar = side === "client" ? join(game, "client.jar") : versions[0];
   const cp = [jar, ...libs].join(delimiter);
   execute(run, "java", "-cp", cp, oracle, join(run, side, "declarations.tsv"), side + ".tsv",
-    side + ".transfers", side + ".grids", side + ".remainders");
+    side + ".transfers", side + ".grids", side + ".remainders", side + ".quick");
 }
 const remainders = join(run, "server.remainders");
 const remainderHash = await digest(remainders);
 assert.equal(await digest(join(run, "client.remainders")), remainderHash);
+const quick = join(run, "server.quick");
+const quickHash = await digest(quick);
+assert.equal(await digest(join(run, "client.quick")), quickHash);
+process.env.MCHYPER_QUICK = quick;
+const quickReplay = execute(root, "cargo", "test", "--locked", "-q", "-p", "mchyper-server",
+  "--lib", "stock_table_quick_moves", "--", "--ignored");
+assert.match(quickReplay, /1 passed/);
+console.log("1,350 crafting table quick moves matched stock");
 const grids = join(run, "server.grids");
 const gridHash = await digest(grids);
 assert.equal(await digest(join(run, "client.grids")), gridHash);
@@ -165,4 +175,4 @@ const horizon = execute(resolve(root, "../mc-client-hyper"), "cargo", "run", "--
   "-p", "horizon-mmt-net", "--example", "stock_inventory", "--", stock);
 console.log(horizon);
 await Bun.write(join(run, "verified.json"), JSON.stringify({...report, hash, result, horizon,
-  remainderHash, gridHash, grids: 19764, transferHash, transfers: cases.length, control: "wrong output rejected"}, null, 2));
+  quickHash, remainderHash, gridHash, grids: 19764, transferHash, transfers: cases.length, control: "wrong output rejected"}, null, 2));
