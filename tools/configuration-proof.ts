@@ -2,7 +2,34 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { Bot } from "./bot/bot.ts";
-import { Reader } from "./bot/proto.ts";
+
+import { Framer, Reader, Writer } from "./bot/proto.ts";
+import { createConnection } from "node:net";
+
+// Horizon picks its adapter from a status request sent in its native protocol.
+// Forcing 767 in the protocol probe bypasses this decision.
+export async function discovery(port: number) {
+  for (const protocol of [767, 775, 777]) {
+    const version = await new Promise<{name: string; protocol: number}>((resolve, reject) => {
+      const socket = createConnection({host: "127.0.0.1", port});
+      const fail = (error: Error) => { socket.destroy(); reject(error); };
+      const framer = new Framer((id, body) => {
+        assert.equal(id, 0);
+        const status = JSON.parse(body.str());
+        socket.end();
+        resolve(status.version);
+      });
+      socket.setTimeout(5000, () => fail(Error("status timeout")));
+      socket.on("error", fail);
+      socket.on("close", () => reject(Error("status closed")));
+      socket.on("data", bytes => { try { framer.feed(bytes); } catch (e) { fail(e as Error); } });
+      socket.write(framer.frame(0, new Writer().varInt(protocol).str("127.0.0.1").u16(port).varInt(1).done()));
+      socket.write(framer.frame(0, Buffer.alloc(0)));
+    });
+    console.log("status", protocol, version);
+    assert.deepEqual(version, {name: "1.21.1", protocol: 767});
+  }
+}
 
 export async function configuration(port: number, decline: boolean) {
   const packets: {name: string, payload: Buffer}[] = [];
@@ -41,6 +68,7 @@ export async function configuration(port: number, decline: boolean) {
 }
 
 export async function capture(port: number, dir: string) {
+  await discovery(port);
   for (const decline of [true, false]) {
     const {data, summary} = await configuration(port, decline);
     const path = join(dir, decline ? "inline" : "core");
@@ -53,6 +81,7 @@ export async function capture(port: number, dir: string) {
 if (import.meta.main) {
   const [dir, port] = process.argv.slice(2);
   assert.ok(dir && port);
+  await discovery(Number(port));
   for (const decline of [true, false]) {
     const label = decline ? "inline" : "core";
     const stock = await Bun.file(join(dir, label + ".json")).json();

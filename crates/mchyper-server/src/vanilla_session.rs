@@ -58,7 +58,6 @@ use mchyper_proto::era_anchors::{
     ChatMessage1710C2S, ChatMessage1710S2C, ClientInfo26xC2S, JoinGame1710S2C, KeepAlive1710,
     LoginStart26xC2S, LoginStart1710C2S, LoginSuccess26xS2C, LoginSuccess1710S2C,
     PROTOCOL_1_7_10, PROTOCOL_26_X_MIN, SpawnPosition1710S2C, build_1_7_10_status_json,
-    build_26_x_status_json,
 };
 use mchyper_proto::gameplay_1_21_1::{
     ChatMessageC2S, ENTITY_TYPE_PLAYER, PlayerInfoEntry, PlayerInfoRemoveS2C, PlayerInfoUpdateS2C,
@@ -535,7 +534,7 @@ fn json_escape(value: &str) -> String {
 /// Server-list status JSON for protocol 767 (`online` is live).
 fn status_json(online: u64, motd: &str, max_players: i32) -> String {
     format!(
-        "{{\"version\":{{\"name\":\"1.21.1\",\"protocol\":767}},\"players\":{{\"max\":{max_players},\"online\":{online}}},\"description\":{{\"text\":\"{}\"}}}}",
+        "{{\"version\":{{\"name\":\"1.21.1\",\"protocol\":767}},\"players\":{{\"max\":{max_players},\"online\":{online}}},\"description\":{{\"text\":\"{}\"}},\"enforcesSecureChat\":false}}",
         json_escape(motd)
     )
 }
@@ -4190,20 +4189,14 @@ fn handle_26_x_status(
                     guard.pings_26_x += 1;
                     conn.status_ping_counted = true;
                 }
-                i32::try_from(guard.online_players).unwrap_or(i32::MAX)
+                guard.online_players
             } else {
                 0
             };
-            let Ok(json) = build_26_x_status_json(
-                "26.x",
-                conn.client_protocol,
-                &settings.motd,
-                settings.max_players,
-                online,
-            ) else {
-                return false;
-            };
-            conn.writer.send(&StatusResponse { json })
+            // Adapter discovery needs the host protocol, even when the ping is newer.
+            conn.writer.send(&StatusResponse {
+                json: status_json(online, &settings.motd, settings.max_players),
+            })
         }
         x if x == PingRequest::ID => {
             let Ok(ping) = PingRequest::decode(&frame.payload) else {

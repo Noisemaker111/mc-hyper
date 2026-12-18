@@ -607,7 +607,7 @@ fn five_eras_1_7_10_through_26_x_simultaneous_same_port() {
         assert_eq!(pong.payload, 0x1710_0000_CAFE_BABEu64.cast_signed());
     }
 
-    // 26.1 (protocol 775) Status JSON echoing protocol 775 + ping/pong.
+    // A modern ping discovers 1.21.1. Echoing 775 disables the Horizon adapter.
     {
         let mut status_26x = WireClient::connect(addr);
         status_26x.send(&Handshake26x {
@@ -625,7 +625,7 @@ fn five_eras_1_7_10_through_26_x_simultaneous_same_port() {
         let Some(JsonVal::Object(version)) = root.get("version") else {
             panic!("missing 26.x version object");
         };
-        assert_eq!(version.get("protocol"), Some(&JsonVal::Num(775)));
+        assert_eq!(version.get("protocol"), Some(&JsonVal::Num(767)));
         assert_eq!(root.get("enforcesSecureChat"), Some(&JsonVal::Bool(false)));
 
         status_26x.send(&PingRequest {
