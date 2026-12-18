@@ -457,6 +457,7 @@ impl Default for VanillaSessionConfig {
 /// Settings threaded into every connection handler.
 #[derive(Debug, Clone)]
 struct SessionSettings {
+    view_distance: i32,
     limits: Arc<ItemLimits>,
     catalog: Option<Vec<RegistryDataS2C>>,
     motd: String,
@@ -580,10 +581,6 @@ fn dir_has_mca(dir: &Path) -> bool {
     dir_has_mca_direct(dir) || dir_has_mca_direct(&dir.join("region"))
 }
 
-/// Chunk-column radius streamed around a walking player (`5x5` window).
-const WALK_STREAM_RADIUS: i32 = 2;
-/// Chunks farther than this (Chebyshev) from the player are evicted.
-const WALK_EVICT_RADIUS: i32 = WALK_STREAM_RADIUS + 2;
 /// Clientbound `ForgetLevelChunk` packet id (1.21.1 Play `0x21`).
 const FORGET_LEVEL_CHUNK_PACKET_ID: i32 = 0x21;
 /// Lowest wire section Y in the 1.21.1 `-4..=19` section order.
@@ -771,16 +768,17 @@ fn packets_from_columns(
 
 /// When `world_dir` holds a valid `level.dat`, sets `config.spawn_pos`
 /// to its real spawn and returns wire packets for the spawn-centered
-/// chunk window (radius 2). Read-only; `None` when absent/unreadable
+/// chunk window. Read-only; `None` when absent/unreadable
 /// or the window is empty so callers fall back to `WorldStore`.
 fn level_dat_spawn_packets(
     world_dir: &Path,
     config: &mut VanillaSessionConfig,
+    radius: i32,
 ) -> Option<(Vec<ChunkDataPacket>, Vec<ChunkColumn>)> {
     let level = LevelDat::read_from_file(&world_dir.join("level.dat")).ok()?;
     config.spawn_pos = (level.spawn_x, level.spawn_y, level.spawn_z);
     let center = level.spawn_chunk();
-    let columns = load_spawn_chunk_window(world_dir, center, 2).ok()?;
+    let columns = load_spawn_chunk_window(world_dir, center, radius).ok()?;
     if columns.is_empty() {
         return None;
     }
@@ -972,6 +970,10 @@ impl VanillaSessionServer {
         Self::start_with_config_inner(config, 2)
     }
 
+    pub(crate) fn start_dropin(config: VanillaSessionConfig, distance: i32) -> Result<Self, io::Error> {
+        Self::start_with_config_inner(config, distance.clamp(2, 32))
+    }
+
     fn start_with_config_inner(
         mut config: VanillaSessionConfig,
         spawn_radius: i32,
@@ -991,9 +993,12 @@ impl VanillaSessionServer {
         // Real level.dat spawn + spawn-centered window when present
         // (read-only); sets config.spawn_pos for the join burst.
         let level_packets = match config.world_dir.clone() {
-            Some(world_dir) => level_dat_spawn_packets(&world_dir, &mut config),
+            Some(world_dir) => level_dat_spawn_packets(&world_dir, &mut config, spawn_radius),
             None => None,
         };
+        // A missing save uses the small temporary fallback, never writes generated
+        // terrain into a player's installation.
+        let spawn_radius = if level_packets.is_some() { spawn_radius } else { spawn_radius.min(2) };
         let (dir, own_world, packets, columns) = if let Some((packets, columns)) = level_packets {
             (
                 config.world_dir.clone().unwrap_or_default(),
@@ -1037,7 +1042,7 @@ impl VanillaSessionServer {
             (dir, true, packets, columns)
         };
         let bind = config.bind_addr.clone();
-        Self::bind_with_chunks(&bind, config, dir, own_world, packets, columns)
+        Self::bind_with_chunks(&bind, config, dir, own_world, packets, columns, spawn_radius.max(2))
     }
 
     /// Binds `127.0.0.1:0` backed by the real world at `world_dir`:
@@ -1074,6 +1079,7 @@ impl VanillaSessionServer {
         own_world: bool,
         chunk_packets: Vec<ChunkDataPacket>,
         initial_columns: Vec<ChunkColumn>,
+        view_distance: i32,
     ) -> Result<Self, io::Error> {
         let boot_start = Instant::now();
         let catalog = crate::pack_data_sync::load_inline_registries()?;
@@ -1496,6 +1502,7 @@ impl VanillaSessionServer {
             .as_deref()
             .map(|reg| Arc::new(RecipeIndex::from_registry(reg)));
         let thread_settings = Arc::new(SessionSettings {
+            view_distance,
             limits: Arc::new(limits),
             catalog,
             motd: config.motd.clone(),
@@ -3588,7 +3595,7 @@ fn handle_play_join(
         is_hardcore: false,
         dimension_names: vec!["minecraft:overworld".to_owned()],
         max_players: settings.max_players,
-        view_distance: 10,
+        view_distance: settings.view_distance,
         simulation_distance: 10,
         reduced_debug_info: false,
         enable_respawn_screen: true,
@@ -6214,7 +6221,7 @@ fn chunk_pos_for_world(x: f64, z: f64) -> ChunkPos {
 }
 
 /// Walk-driven chunk streaming: crossing into a new chunk sends the
-/// newly entered slice of the radius-2 window around the player
+/// newly entered slice of the configured window around the player
 /// (center chunk, batch start/finish, baked-light chunk packets),
 /// then evicts chunks beyond `radius + 2` with `ForgetLevelChunk`.
 /// Moves inside the current chunk emit nothing. A disjoint jump
@@ -6225,6 +6232,7 @@ fn stream_walk_chunks(
     state: &Arc<Mutex<VanillaState>>,
     conn: &mut ConnState,
     new_chunk: ChunkPos,
+    radius: i32,
 ) -> bool {
     let Some(prev_chunk) = conn.current_chunk else {
         conn.current_chunk = Some(new_chunk);
@@ -6238,13 +6246,13 @@ fn stream_walk_chunks(
     let chebyshev = (new_chunk.x - prev_chunk.x)
         .abs()
         .max((new_chunk.z - prev_chunk.z).abs());
-    if chebyshev > WALK_STREAM_RADIUS * 2 {
+    if chebyshev > radius * 2 {
         conn.sent_chunks.clear();
         return true;
     }
     let mut target: Vec<ChunkPos> = Vec::new();
-    for cz in (new_chunk.z - WALK_STREAM_RADIUS)..=(new_chunk.z + WALK_STREAM_RADIUS) {
-        for cx in (new_chunk.x - WALK_STREAM_RADIUS)..=(new_chunk.x + WALK_STREAM_RADIUS) {
+    for cz in (new_chunk.z - radius)..=(new_chunk.z + radius) {
+        for cx in (new_chunk.x - radius)..=(new_chunk.x + radius) {
             target.push(ChunkPos::new(cx, cz));
         }
     }
@@ -6258,8 +6266,8 @@ fn stream_walk_chunks(
         .iter()
         .copied()
         .filter(|pos| {
-            (pos.x - new_chunk.x).abs() > WALK_EVICT_RADIUS
-                || (pos.z - new_chunk.z).abs() > WALK_EVICT_RADIUS
+            (pos.x - new_chunk.x).abs() > radius + 2
+                || (pos.z - new_chunk.z).abs() > radius + 2
         })
         .collect();
     if !newly_entered.is_empty() {
@@ -6272,7 +6280,7 @@ fn stream_walk_chunks(
             };
             if let Some(md) = ensure_multi_dim(&mut guard)
                 && md.dimension(&dim).is_some()
-                && let Err(err) = md.ensure_chunk_window(&dim, new_chunk, WALK_STREAM_RADIUS)
+                && let Err(err) = md.ensure_chunk_window(&dim, new_chunk, radius)
             {
                 eprintln!("vanilla session walk chunk window hydration for {dim} failed: {err}");
             }
@@ -6471,7 +6479,7 @@ fn handle_play_frame(
             ) {
                 return false;
             }
-            stream_walk_chunks(state, conn, chunk_pos_for_world(pkt.x, pkt.z))
+            stream_walk_chunks(state, conn, chunk_pos_for_world(pkt.x, pkt.z), settings.view_distance)
         }
         x if x == SetPlayerPositionAndRotationC2S::ID => {
             let Ok(pkt) = SetPlayerPositionAndRotationC2S::decode(&frame.payload) else {
@@ -6488,7 +6496,7 @@ fn handle_play_frame(
             ) {
                 return false;
             }
-            stream_walk_chunks(state, conn, chunk_pos_for_world(pkt.x, pkt.z))
+            stream_walk_chunks(state, conn, chunk_pos_for_world(pkt.x, pkt.z), settings.view_distance)
         }
         x if x == SetPlayerRotationC2S::ID => {
             let Ok(pkt) = SetPlayerRotationC2S::decode(&frame.payload) else {

@@ -1599,7 +1599,7 @@ fn dropin_reads_real_level_dat_spawn_and_parallel_aot() {
     }
     std::fs::write(
         pack.join("server.properties"),
-        "motd=LevelDat Drop-In\nmax-players=20\nnetwork-compression-threshold=256\nlevel-name=world\nserver-port=25570\nonline-mode=false\n",
+        "motd=LevelDat Drop-In\nview-distance=4\nmax-players=20\nnetwork-compression-threshold=256\nlevel-name=world\nserver-port=25570\nonline-mode=false\n",
     )
     .expect("write properties");
     let jar = stored_zip(&[
@@ -1661,6 +1661,8 @@ fn dropin_reads_real_level_dat_spawn_and_parallel_aot() {
         packets.iter().any(|p| (p.chunk_x, p.chunk_z) == (3, -2) && !p.section_data.is_empty()),
         "real chunk (3,-2) with section data must be in the window"
     );
+    assert!(packets.iter().any(|p| (p.chunk_x, p.chunk_z) == (-1, -2)));
+    assert!(packets.iter().all(|p| (p.chunk_x - 3).abs() <= 4 && (p.chunk_z + 2).abs() <= 4));
     let chunk_count = packets.len();
     let addr = session.addr();
 
@@ -1688,8 +1690,9 @@ fn dropin_reads_real_level_dat_spawn_and_parallel_aot() {
     assert_eq!(id, FinishConfiguration::ID);
     client.send_compressed(&AcknowledgeFinishConfiguration);
 
-    let (id, _payload) = client.read_compressed();
+    let (id, payload) = client.read_compressed();
     assert_eq!(id, VanillaPlayLoginS2C::ID);
+    assert_eq!(VanillaPlayLoginS2C::decode(&payload).unwrap().view_distance, 4);
     let (id, payload) = client.read_compressed();
     assert_eq!(id, SetDefaultSpawnPositionS2C::ID);
     let spawn = SetDefaultSpawnPositionS2C::decode(&payload).expect("decode default spawn");
@@ -1757,7 +1760,7 @@ fn dropin_reads_real_level_dat_spawn_and_parallel_aot() {
 
 /// Real dev-box smoke: the captured ATM10 world boots read-only at
 /// its real `level.dat` spawn (-32,67,0) streaming the full
-/// radius-2 window of 25 spawn-centered chunks.
+/// configured view, including the inner 25 spawn-centered chunks.
 #[test]
 fn real_atm10_world_level_dat_spawn_smoke() {
     let pack_root = Path::new("/srv/t3/.mmt/mc-hyper/worlds/pack-atm10-8.7-3c9667083d");
@@ -1777,11 +1780,13 @@ fn real_atm10_world_level_dat_spawn_smoke() {
     .expect("boot real ATM10 world");
     assert_eq!(session.server().spawn_pos(), (-32, 67, 0));
     let packets = session.server().chunk_packets();
-    assert_eq!(packets.len(), 25, "radius-2 spawn window must hold 25 chunks");
+    let distance = mchyper_server::pack_runner::DropInProperties::load(pack_root)
+        .view_distance.clamp(2, 32);
+    assert_eq!(packets.iter().filter(|p| (-4..=0).contains(&p.chunk_x) && (-2..=2).contains(&p.chunk_z)).count(), 25);
     assert_eq!((packets[0].chunk_x, packets[0].chunk_z), (-2, 0), "spawn chunk streams first");
     assert!(
-        packets.iter().all(|p| (-4..=0).contains(&p.chunk_x) && (-2..=2).contains(&p.chunk_z)),
-        "every packet must sit in the radius-2 window around (-2,0)"
+        packets.iter().all(|p| (p.chunk_x + 2).abs() <= distance && p.chunk_z.abs() <= distance),
+        "every packet must sit in the configured window around (-2,0)"
     );
     eprintln!(
         "ATM10 level.dat smoke: spawn={:?} chunks={} first=({},{})",

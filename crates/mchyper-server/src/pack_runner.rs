@@ -1896,7 +1896,7 @@ fn start_dropin_core(
         extra_server_configs,
     };
     let server =
-        VanillaSessionServer::start_with_config(config).map_err(|error| error.to_string())?;
+        VanillaSessionServer::start_dropin(config, properties.view_distance).map_err(|error| error.to_string())?;
     Ok(DropInVanillaSession {
         report,
         server,
