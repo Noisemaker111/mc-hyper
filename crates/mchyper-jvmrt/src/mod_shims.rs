@@ -8009,6 +8009,14 @@ fn register_default_mod_shims_with_state(
             .insert("path".to_owned(), JValue::Ref(path_str));
         Ok(Some(JValue::Ref(path_handle)))
     });
+    reg(loader, &state, &mut count, "java/nio/file/Path", "toString", "()Ljava/lang/String;", |state, rt, args| {
+        let base_h = recv_handle(args)?;
+        let base = object_prop_get(&lock(state), base_h, "path")
+            .as_ref()
+            .and_then(|h| heap_string(rt, JValue::Ref(h)))
+            .unwrap_or_default();
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(base))))
+    });
     reg(loader, &state, &mut count, "java/nio/file/Path", "getFileName", "()Ljava/nio/file/Path;", |state, rt, args| {
         let base_h = recv_handle(args)?;
         let base = object_prop_get(&lock(state), base_h, "path")
@@ -12140,6 +12148,14 @@ fn register_pack4_shims(
             st.object_props.entry(handle.0).or_default().insert("event_bus".to_owned(), JValue::Ref(bus));
             Ok(Some(JValue::Ref(bus)))
         });
+        for ep_desc in [
+            "(Ljava/lang/Class;Lnet/neoforged/fml/IExtensionPoint;)V",
+            "(Ljava/lang/Class;Ljava/util/function/Supplier;)V",
+        ] {
+            reg(loader, state, count, container_owner, "registerExtensionPoint", ep_desc, |_, _, _| {
+                Ok(None)
+            });
+        }
     }
     for field in ["COMMON", "CLIENT", "SERVER", "STARTUP"] {
         let captured = state.clone();

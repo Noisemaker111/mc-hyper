@@ -1807,7 +1807,7 @@ impl ModClassLoader {
         if let Some(handle) = self.class_object_by_name.get(class_name).copied() {
             return JValue::Ref(handle);
         }
-        let handle = rt.heap.alloc_instance(SHIM_CLASS_CLASS, 1);
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_CLASS, 32);
         let name_handle = rt.heap.alloc_string(class_name.to_owned());
         let _ = rt.heap.set_field(handle, 0, JValue::Ref(name_handle));
         self.class_objects.insert(handle, class_name.to_owned());
@@ -3663,6 +3663,50 @@ impl ModClassLoader {
                 }
             }
         }
+        if matches!(
+            owner,
+            "java/lang/invoke/VarHandle" | "java/lang/invoke/VarHandleReferences$Array"
+        ) && matches!(kind, InvokeKind::Virtual | InvokeKind::Special)
+            && let Some(JValue::Ref(vh_handle)) = receiver
+            && self.concrete_class_of(vh_handle, rt).ok().as_deref()
+                == Some("java/lang/invoke/VarHandleReferences$Array")
+            && let Some(arr) = args.first().and_then(|v| v.as_ref())
+            && let Some(idx) = args.get(1).and_then(|v| v.as_i32())
+            && let Ok(i) = usize::try_from(idx)
+        {
+            match name {
+                "get" | "getVolatile" | "getAcquire" | "getOpaque" => {
+                    let val = rt.heap.get_field(arr, i).unwrap_or(JValue::Null);
+                    return Ok(Some(val));
+                }
+                "set" | "setVolatile" | "setRelease" | "setOpaque" => {
+                    let val = args.get(2).copied().unwrap_or(JValue::Null);
+                    let _ = rt.heap.set_field(arr, i, val);
+                    return Ok(None);
+                }
+                "getAndSet" | "getAndSetAcquire" | "getAndSetRelease" => {
+                    let new_val = args.get(2).copied().unwrap_or(JValue::Null);
+                    let old = rt.heap.get_field(arr, i).unwrap_or(JValue::Null);
+                    let _ = rt.heap.set_field(arr, i, new_val);
+                    return Ok(Some(old));
+                }
+                "compareAndSet"
+                | "weakCompareAndSet"
+                | "weakCompareAndSetPlain"
+                | "weakCompareAndSetAcquire"
+                | "weakCompareAndSetRelease" => {
+                    let expected = args.get(2).copied().unwrap_or(JValue::Null);
+                    let new_val = args.get(3).copied().unwrap_or(JValue::Null);
+                    let cur = rt.heap.get_field(arr, i).unwrap_or(JValue::Null);
+                    let ok = cur == expected;
+                    if ok {
+                        let _ = rt.heap.set_field(arr, i, new_val);
+                    }
+                    return Ok(Some(JValue::I32(i32::from(ok))));
+                }
+                _ => {}
+            }
+        }
         if owner.starts_with('[')
             && matches!(kind, InvokeKind::Virtual | InvokeKind::Interface)
             && name == "clone"
@@ -5172,7 +5216,7 @@ impl ModClassLoader {
                 if let Some(handle) = self.class_object_by_name.get(&class_name).copied() {
                     return Ok(JValue::Ref(handle));
                 }
-                let handle = rt.heap.alloc_instance(SHIM_CLASS_CLASS, 1);
+                let handle = rt.heap.alloc_instance(SHIM_CLASS_CLASS, 32);
                 let name_handle = rt.heap.alloc_string(class_name.clone());
                 let _ = rt.heap.set_field(handle, 0, JValue::Ref(name_handle));
                 self.class_objects.insert(handle, class_name.clone());
