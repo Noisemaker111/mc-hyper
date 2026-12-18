@@ -8133,6 +8133,36 @@ fn register_default_mod_shims_with_state(
     reg(loader, &state, &mut count, "jdk/internal/misc/CDS", "getRandomSeedForDumping", "()J", |_, _, _| {
         Ok(Some(JValue::I64(0)))
     });
+    reg_ctx(loader, &state, &mut count, "java/lang/ref/Reference", "get0", "()Ljava/lang/Object;", |loader, _, rt, args| {
+        let handle = recv_handle(args)?;
+        let slot = loader
+            .field_slot("java/lang/ref/Reference", "referent", "Ljava/lang/Object;")
+            .unwrap_or(0);
+        Ok(Some(rt.heap.get_field(handle, slot).unwrap_or(JValue::Null)))
+    });
+    reg_ctx(loader, &state, &mut count, "java/lang/ref/Reference", "refersTo0", "(Ljava/lang/Object;)Z", |loader, _, rt, args| {
+        let handle = recv_handle(args)?;
+        let target = args.get(1).copied().unwrap_or(JValue::Null);
+        let slot = loader
+            .field_slot("java/lang/ref/Reference", "referent", "Ljava/lang/Object;")
+            .unwrap_or(0);
+        let referent = rt.heap.get_field(handle, slot).unwrap_or(JValue::Null);
+        Ok(Some(JValue::I32(i32::from(referent == target))))
+    });
+    reg_ctx(loader, &state, &mut count, "java/lang/ref/Reference", "clear0", "()V", |loader, _, rt, args| {
+        let handle = recv_handle(args)?;
+        let slot = loader
+            .field_slot("java/lang/ref/Reference", "referent", "Ljava/lang/Object;")
+            .unwrap_or(0);
+        let _ = rt.heap.set_field(handle, slot, JValue::Null);
+        Ok(None)
+    });
+    reg(loader, &state, &mut count, "java/lang/StringUTF16", "isBigEndian", "()Z", |_, _, _| {
+        Ok(Some(JValue::I32(0)))
+    });
+    reg(loader, &state, &mut count, "java/lang/Throwable", "fillInStackTrace", "(I)Ljava/lang/Throwable;", |_, _, args| {
+        Ok(Some(args.first().copied().unwrap_or(JValue::Null)))
+    });
     reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "getAndAddInt", "(Ljava/lang/Object;JI)I", |_, rt, args| {
         let Some(obj) = args.get(1).and_then(|v| v.as_ref()) else {
             return Ok(Some(JValue::I32(0)));

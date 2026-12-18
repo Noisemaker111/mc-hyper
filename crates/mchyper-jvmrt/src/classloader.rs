@@ -3175,7 +3175,8 @@ impl ModClassLoader {
         false
     }
 
-    fn field_slot(&self, class_name: &str, field_name: &str, descriptor: &str) -> Option<usize> {
+    /// Returns the heap field slot for `(class_name, field_name, descriptor)`.
+    pub fn field_slot(&self, class_name: &str, field_name: &str, descriptor: &str) -> Option<usize> {
         // The declaring class's own segment wins (hidden fields):
         // searching its full layout from the end picks its own field.
         self.layout_entries(class_name)
