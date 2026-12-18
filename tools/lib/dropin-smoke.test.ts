@@ -395,7 +395,7 @@ test("runs live --protocol 340 --fml dropin-smoke against synthetic server when 
     rmSync(packParent, { recursive: true, force: true });
     rmSync(cacheDir, { recursive: true, force: true });
   }
-});
+}, 30_000); // Allow the same 10s subprocess deadlines and cleanup as the current protocol.
 
 test("CLI --help lists new flags and exits 0; invalid protocol exits 2", () => {
   const help = Bun.spawnSync([process.execPath, join(ROOT, "tools", "dropin-smoke.ts"), "--help"], {
