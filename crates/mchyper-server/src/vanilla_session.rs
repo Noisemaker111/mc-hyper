@@ -595,6 +595,32 @@ const WIRE_SECTION_COUNT: i32 = 26;
 /// skylight (`0xFF` x 2048) when skylight exists, and section `-5`
 /// below bedrock is empty.
 fn chunk_packet_from_column(column: &ChunkColumn, has_skylight: bool) -> ChunkDataPacket {
+    chunk_packet_from_column_with_lookup(column, has_skylight, lookup_default_state_id)
+}
+
+fn chunk_packet_from_column_with_table(
+    column: &ChunkColumn,
+    has_skylight: bool,
+    table: &BlockStateProtocolTable,
+) -> ChunkDataPacket {
+    chunk_packet_from_column_with_lookup(column, has_skylight, |name| {
+        let vanilla = lookup_default_state_id(name);
+        if vanilla > 0 || name == "minecraft:air" {
+            vanilla
+        } else {
+            table.lookup_modded_default(name).unwrap_or(0)
+        }
+    })
+}
+
+fn chunk_packet_from_column_with_lookup<F>(
+    column: &ChunkColumn,
+    has_skylight: bool,
+    lookup: F,
+) -> ChunkDataPacket
+where
+    F: Fn(&str) -> i32,
+{
     let light = compute_chunk_light(column, has_skylight);
     let mut sky_word: i64 = 0;
     let mut empty_sky_word: i64 = 0;
@@ -657,7 +683,7 @@ fn chunk_packet_from_column(column: &ChunkColumn, has_skylight: bool) -> ChunkDa
         chunk_x: column.pos.x,
         chunk_z: column.pos.z,
         heightmaps_nbt: vec![0x0A, 0x00],
-        section_data: column.encode_all_sections_wire_1_21_1(lookup_default_state_id),
+        section_data: column.encode_all_sections_wire_1_21_1(lookup),
         block_entity_count: 0,
         sky_light_mask: word_vec(sky_word),
         block_light_mask: word_vec(block_word),
@@ -690,6 +716,26 @@ fn lookup_default_state_id(block_name: &str) -> i32 {
         Ok(index) => i32::try_from(layouts_1_21_1::DEFAULT_BLOCK_STATES[index].1).unwrap_or(0),
         Err(_) => 0,
     }
+}
+
+fn packets_from_columns_with_table(
+    columns: &[ChunkColumn],
+    center: mchyper_core::ChunkPos,
+    has_skylight: bool,
+    table: &BlockStateProtocolTable,
+) -> Vec<ChunkDataPacket> {
+    let mut packets: Vec<ChunkDataPacket> = columns
+        .iter()
+        .map(|column| chunk_packet_from_column_with_table(column, has_skylight, table))
+        .collect();
+    packets.sort_by_key(|p| {
+        (
+            (p.chunk_x - center.x).abs() + (p.chunk_z - center.z).abs(),
+            p.chunk_x,
+            p.chunk_z,
+        )
+    });
+    packets
 }
 
 /// Encodes decoded spawn-window columns as wire chunk packets,
@@ -3510,8 +3556,34 @@ fn handle_play_join(
         enforces_secure_chat: false,
     };
     let held_slot_u8 = u8::try_from(held_slot.clamp(0, 8)).unwrap_or(0);
+    let modded_chunks_owned: Option<Vec<ChunkDataPacket>> =
+        if !conn.block_state_table.modded_defaults_sorted().is_empty() {
+            state.lock().ok().map(|guard| {
+                chunks
+                    .iter()
+                    .map(|pkt| {
+                        guard
+                            .loaded_chunks
+                            .get(&ChunkPos::new(pkt.chunk_x, pkt.chunk_z))
+                            .map_or_else(
+                                || pkt.clone(),
+                                |col| {
+                                    chunk_packet_from_column_with_table(
+                                        col,
+                                        true,
+                                        &conn.block_state_table,
+                                    )
+                                },
+                            )
+                    })
+                    .collect()
+            })
+        } else {
+            None
+        };
+    let send_chunks: &[ChunkDataPacket] = modded_chunks_owned.as_deref().unwrap_or(chunks);
     let join_ok = if settings.desktop_join {
-        let batch_size = i32::try_from(chunks.len()).unwrap_or(i32::MAX);
+        let batch_size = i32::try_from(send_chunks.len()).unwrap_or(i32::MAX);
         conn.writer.send(&login)
             && conn.writer.send(&SetDefaultSpawnPositionS2C {
                 location: WireBlockPos::new(
@@ -3531,7 +3603,7 @@ fn handle_play_join(
                 chunk_z: settings.spawn_pos.2.div_euclid(16),
             })
             && conn.writer.send(&ChunkBatchStartS2C)
-            && chunks.iter().all(|chunk| conn.writer.send(chunk))
+            && send_chunks.iter().all(|chunk| conn.writer.send(chunk))
             && conn.writer.send(&ChunkBatchFinishedS2C { batch_size })
             && conn.writer.send(&SynchronizePlayerPosition {
                 x: pos[0],
@@ -3556,7 +3628,7 @@ fn handle_play_join(
                 chunk_x: settings.spawn_pos.0.div_euclid(16),
                 chunk_z: settings.spawn_pos.2.div_euclid(16),
             })
-            && chunks.iter().all(|chunk| conn.writer.send(chunk))
+            && send_chunks.iter().all(|chunk| conn.writer.send(chunk))
             && conn.writer.send(&SynchronizePlayerPosition {
                 x: pos[0],
                 y: pos[1],
@@ -4515,10 +4587,11 @@ fn handle_dim_command(
     let dim_chunk_packets = if window_columns.is_empty() {
         Vec::new()
     } else {
-        packets_from_columns(
+        packets_from_columns_with_table(
             &window_columns,
             dest_chunk,
             target_dim.path != "the_nether",
+            &conn.block_state_table,
         )
     };
 
@@ -6116,7 +6189,7 @@ fn stream_walk_chunks(
             .zip(columns)
             .map(|(pos, column)| {
                 let column = column.unwrap_or_else(|| generator.generate_chunk(*pos));
-                chunk_packet_from_column(&column, has_skylight)
+                chunk_packet_from_column_with_table(&column, has_skylight, &conn.block_state_table)
             })
             .collect();
         if !conn.writer.send(&SetCenterChunk {

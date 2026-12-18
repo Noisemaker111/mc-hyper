@@ -1853,9 +1853,14 @@ fn stream_codec_host_boundaries_round_trip_all_arities() {
                 "(Ljava/lang/Object;)Ljava/lang/Object;",
                 &[composite, buf],
             );
+            let decoded_val = if decoded.as_i32().is_some() {
+                Host::int(decoded)
+            } else {
+                Host::int(host.call("java/lang/Integer", "intValue", "()I", &[decoded]))
+            };
             let expected: i64 = (1..=arity as i64).map(|i| i * (base + i)).sum();
             assert_eq!(
-                i64::from(Host::int(decoded)),
+                i64::from(decoded_val),
                 expected,
                 "arity {arity} base {base}"
             );
@@ -1897,7 +1902,12 @@ fn stream_codec_host_boundaries_round_trip_all_arities() {
             "(Ljava/lang/Object;)Ljava/lang/Object;",
             &[stream_codec, buf],
         );
-        assert_eq!(Host::int(decoded), value);
+        let decoded_val = if decoded.as_i32().is_some() {
+            Host::int(decoded)
+        } else {
+            Host::int(host.call("java/lang/Integer", "intValue", "()I", &[decoded]))
+        };
+        assert_eq!(decoded_val, value);
     }
 }
 

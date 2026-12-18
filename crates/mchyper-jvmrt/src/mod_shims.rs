@@ -116,6 +116,8 @@ struct ShimState {
     suppressed: HashMap<i32, Vec<JValue>>,
     // ---- wave #3 state ----
     entity_id_counter: i32,
+    default_file_system: Option<ObjHandle>,
+    dedicated_server_dist: Option<ObjHandle>,
 }
 
 #[derive(Clone)]
@@ -2180,13 +2182,17 @@ fn stream_encode(
                 return Ok(());
             }
             let mut st = lock(state);
+            let unboxed = value
+                .as_ref()
+                .and_then(|h| st.boxed.get(&h.0).copied())
+                .unwrap_or(value);
             let buf = st.byte_bufs.entry(buf_handle.0).or_default();
             if kind == "STRING_UTF8" || kind == "STRING" {
                 let text = heap_string(rt, value).unwrap_or_default();
                 buf.write_utf(&text);
                 return Ok(());
             }
-            stream_write_primitive(buf, &kind, value)?;
+            stream_write_primitive(buf, &kind, unboxed)?;
             Ok(())
         }
         StreamCodecData::Of { writer, .. } => {
@@ -3560,9 +3566,13 @@ fn register_default_mod_shims_with_state(
         let b = str_arg(rt, args, 1)?;
         Ok(Some(JValue::I32(i32::from(a.ends_with(&b)))))
     });
-    reg(loader, &state, &mut count, "java/lang/String", "contains", "(Ljava/lang/CharSequence;)Z", |_, rt, args| {
+    reg(loader, &state, &mut count, "java/lang/String", "contains", "(Ljava/lang/CharSequence;)Z", |state, rt, args| {
         let a = heap_string(rt, args.first().copied().unwrap_or(JValue::Null)).ok_or_else(|| "contains on non-string".to_owned())?;
-        let b = str_arg(rt, args, 1)?;
+        let arg1 = args.get(1).copied().unwrap_or(JValue::Null);
+        let b = heap_string(rt, arg1).unwrap_or_else(|| {
+            let st = lock(state);
+            stringify(rt, &st, arg1)
+        });
         Ok(Some(JValue::I32(i32::from(a.contains(&b)))))
     });
     reg(loader, &state, &mut count, "java/lang/String", "substring", "(I)Ljava/lang/String;", |_, rt, args| {
@@ -7440,6 +7450,19 @@ fn register_default_mod_shims_with_state(
         lock(state).sets.insert(set_handle.0, Vec::new());
         Ok(Some(JValue::Ref(set_handle)))
     });
+    for (owner, desc) in [
+        ("java/util/EnumSet", "()Ljava/util/EnumSet;"),
+        ("java/util/HashSet", "()Ljava/util/EnumSet;"),
+        ("java/util/HashSet", "()Ljava/lang/Object;"),
+    ] {
+        reg(loader, &state, &mut count, owner, "clone", desc, |state, rt, args| {
+            let handle = recv_handle(args)?;
+            let cloned = lock(state).sets.get(&handle.0).cloned().unwrap_or_default();
+            let out = rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
+            lock(state).sets.insert(out.0, cloned);
+            Ok(Some(JValue::Ref(out)))
+        });
+    }
 
 
 
@@ -7979,11 +8002,22 @@ fn register_default_mod_shims_with_state(
         let mut st = lock(state);
         Ok(Some(alloc_stream(rt, &mut st, items)))
     });
-    reg(loader, &state, &mut count, "java/nio/file/Path", "getFileSystem", "()Ljava/nio/file/FileSystem;", |_, rt, _| {
-        Ok(Some(JValue::Ref(rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_FILE_SYSTEM, 0))))
+    reg(loader, &state, &mut count, "java/nio/file/Path", "getFileSystem", "()Ljava/nio/file/FileSystem;", |state, rt, _| {
+        let mut st = lock(state);
+        let handle = *st.default_file_system.get_or_insert_with(|| {
+            rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_FILE_SYSTEM, 0)
+        });
+        Ok(Some(JValue::Ref(handle)))
     });
-    reg(loader, &state, &mut count, "java/nio/file/FileSystems", "getDefault", "()Ljava/nio/file/FileSystem;", |_, rt, _| {
-        Ok(Some(JValue::Ref(rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_FILE_SYSTEM, 0))))
+    reg(loader, &state, &mut count, "java/nio/file/FileSystems", "getDefault", "()Ljava/nio/file/FileSystem;", |state, rt, _| {
+        let mut st = lock(state);
+        let handle = *st.default_file_system.get_or_insert_with(|| {
+            rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_FILE_SYSTEM, 0)
+        });
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, &state, &mut count, "java/nio/file/FileSystem", "provider", "()Ljava/nio/file/spi/FileSystemProvider;", |_, rt, _| {
+        Ok(Some(JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0))))
     });
     reg(loader, &state, &mut count, "java/nio/file/FileSystem", "getPath", "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;", |state, rt, args| {
         let mut full = str_arg(rt, args, 1).unwrap_or_default();
@@ -12333,6 +12367,37 @@ fn register_pack4_shims(
             .is_none_or(|(name, _)| name != "CLIENT");
         Ok(Some(JValue::I32(i32::from(is_server))))
     });
+    reg(loader, state, count, "net/neoforged/fml/loading/FMLLoader", "getDist", "()Lnet/neoforged/api/distmarker/Dist;", |state, rt, _| {
+        let mut st = lock(state);
+        let handle = *st
+            .dedicated_server_dist
+            .get_or_insert_with(|| rt.heap.alloc_instance(ClassId::OBJECT, 0));
+        st.enums
+            .entry(handle.0)
+            .or_insert_with(|| ("DEDICATED_SERVER".to_owned(), 1));
+        Ok(Some(JValue::Ref(handle)))
+    });
+    reg(loader, state, count, "net/neoforged/fml/loading/FMLLoader", "isProduction", "()Z", |_, _, _| {
+        Ok(Some(JValue::I32(1)))
+    });
+    {
+        let captured = state.clone();
+        loader.register_static_field_factory(
+            "net/neoforged/fml/loading/FMLEnvironment",
+            "dist",
+            "Lnet/neoforged/api/distmarker/Dist;",
+            Arc::new(move |rt| {
+                let mut st = lock(&captured);
+                let handle = *st
+                    .dedicated_server_dist
+                    .get_or_insert_with(|| rt.heap.alloc_instance(ClassId::OBJECT, 0));
+                st.enums
+                    .entry(handle.0)
+                    .or_insert_with(|| ("DEDICATED_SERVER".to_owned(), 1));
+                JValue::Ref(handle)
+            }),
+        );
+    }
     for owner in ["net/neoforged/fml/config/ModConfig", "net/neoforged/fml/event/config/ModConfigEvent"] {
         reg(loader, state, count, owner, "getType", "()Lnet/neoforged/fml/config/ModConfig$Type;", |state, _, args| {
             let handle = recv_handle(args)?;

@@ -201,6 +201,9 @@ pub struct CapturedLambda {
     pub descriptor: String,
     /// Single-abstract-method name declared by the `invokedynamic` call site.
     pub sam_name: String,
+    /// Single-abstract-method descriptor from `LambdaMetafactory` bootstrap arg 0
+    /// (e.g. `()Ljava/lang/Object;`), used for spec-compliant primitive boxing/unboxing.
+    pub sam_descriptor: String,
     /// Functional interface internal name returned by the `invokedynamic` call site.
     pub interface_name: String,
     /// Method-handle reference kind byte.
@@ -605,6 +608,47 @@ fn bind_locals(
         return Err(invalid(format!("unterminated descriptor: {descriptor}")));
     }
     Ok(locals)
+}
+
+/// Parses parameter field descriptors out of a JVM method descriptor.
+fn parse_descriptor_param_types(descriptor: &str) -> Vec<String> {
+    let bytes = descriptor.as_bytes();
+    if bytes.first() != Some(&b'(') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 1_usize;
+    while i < bytes.len() && bytes[i] != b')' {
+        let start = i;
+        match bytes[i] {
+            b'[' => {
+                while i < bytes.len() && bytes[i] == b'[' {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'L' {
+                    while i < bytes.len() && bytes[i] != b';' {
+                        i += 1;
+                    }
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            b'L' => {
+                while i < bytes.len() && bytes[i] != b';' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+        if let Ok(slice) = std::str::from_utf8(&bytes[start..i]) {
+            out.push(slice.to_owned());
+        }
+    }
+    out
 }
 
 /// Number of argument values in a method descriptor (wide types are
@@ -1061,26 +1105,44 @@ fn parse_one_annotation(
     );
     let pair_count = cur.u16().ok()?;
     let mut found_id: Option<String> = None;
+    let mut dist_values: Option<Vec<String>> = None;
     for _ in 0..pair_count {
         let name_idx = cur.u16().ok()?;
         let elem_name = cp_utf8(cp, name_idx).ok()?;
-        let val_str = parse_element_value(cur, cp, depth + 1)?;
+        let val = parse_element_value(cur, cp, depth + 1)?;
         if is_mod_ann
             && elem_name == "value"
-            && let Some(id) = val_str
+            && let AnnVal::Str(ref id) = val
             && !id.is_empty()
         {
-            found_id = Some(id);
+            found_id = Some(id.clone());
+        } else if is_mod_ann
+            && elem_name == "dist"
+            && let AnnVal::Enums(vals) = val
+        {
+            dist_values = Some(vals);
         }
     }
+    if let Some(ref dists) = dist_values
+        && !dists.is_empty()
+        && !dists.iter().any(|d| d == "DEDICATED_SERVER")
+    {
+        return Some(None);
+    }
     Some(found_id)
+}
+
+enum AnnVal {
+    Str(String),
+    Enums(Vec<String>),
+    Other,
 }
 
 fn parse_element_value(
     cur: &mut Cursor<'_>,
     cp: &[CpEntry],
     depth: u8,
-) -> Option<Option<String>> {
+) -> Option<AnnVal> {
     if depth > 10 {
         return None;
     }
@@ -1088,27 +1150,38 @@ fn parse_element_value(
     match tag {
         b's' => {
             let idx = cur.u16().ok()?;
-            Some(cp_utf8(cp, idx).ok())
+            Some(cp_utf8(cp, idx).ok().map_or(AnnVal::Other, AnnVal::Str))
         }
         b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' | b'c' => {
             let _ = cur.u16().ok()?;
-            Some(None)
+            Some(AnnVal::Other)
         }
         b'e' => {
-            let _ = cur.u16().ok()?;
-            let _ = cur.u16().ok()?;
-            Some(None)
+            let _type_idx = cur.u16().ok()?;
+            let const_idx = cur.u16().ok()?;
+            Some(
+                cp_utf8(cp, const_idx)
+                    .ok()
+                    .map_or(AnnVal::Other, |name| AnnVal::Enums(vec![name])),
+            )
         }
         b'@' => {
             let _ = parse_one_annotation(cur, cp, depth + 1)?;
-            Some(None)
+            Some(AnnVal::Other)
         }
         b'[' => {
             let n = cur.u16().ok()?;
+            let mut enums = Vec::new();
             for _ in 0..n {
-                let _ = parse_element_value(cur, cp, depth + 1)?;
+                if let AnnVal::Enums(mut more) = parse_element_value(cur, cp, depth + 1)? {
+                    enums.append(&mut more);
+                }
             }
-            Some(None)
+            if enums.is_empty() {
+                Some(AnnVal::Other)
+            } else {
+                Some(AnnVal::Enums(enums))
+            }
         }
         _ => None,
     }
@@ -3506,8 +3579,151 @@ impl ModClassLoader {
         Ok(handle)
     }
 
+    /// Boxes a primitive value into its JDK wrapper per `LambdaMetafactory` adaptation.
+    fn box_primitive_for_lambda(
+        &mut self,
+        prim_ty: &str,
+        value: JValue,
+        rt: &mut McRuntime,
+    ) -> Result<JValue, ClassLoadError> {
+        if matches!(value, JValue::Ref(_) | JValue::Null) {
+            return Ok(value);
+        }
+        let Some((cls, desc)) = (match prim_ty {
+            "Z" => Some(("java/lang/Boolean", "(Z)Ljava/lang/Boolean;")),
+            "B" => Some(("java/lang/Byte", "(B)Ljava/lang/Byte;")),
+            "S" => Some(("java/lang/Short", "(S)Ljava/lang/Short;")),
+            "C" => Some(("java/lang/Character", "(C)Ljava/lang/Character;")),
+            "I" => Some(("java/lang/Integer", "(I)Ljava/lang/Integer;")),
+            "J" => Some(("java/lang/Long", "(J)Ljava/lang/Long;")),
+            "F" => Some(("java/lang/Float", "(F)Ljava/lang/Float;")),
+            "D" => Some(("java/lang/Double", "(D)Ljava/lang/Double;")),
+            _ => None,
+        }) else {
+            return Ok(value);
+        };
+        Ok(self
+            .dispatch_invoke(
+                InvokeKind::Static,
+                cls,
+                "valueOf",
+                desc,
+                None,
+                vec![value],
+                None,
+                rt,
+            )?
+            .unwrap_or(value))
+    }
+
+    /// Unboxes a JDK wrapper reference into a primitive per `LambdaMetafactory` adaptation.
+    fn unbox_primitive_for_lambda(
+        &mut self,
+        prim_ty: &str,
+        value: JValue,
+        rt: &mut McRuntime,
+    ) -> Result<JValue, ClassLoadError> {
+        let JValue::Ref(_) = value else {
+            return Ok(value);
+        };
+        let Some((cls, method, desc)) = (match prim_ty {
+            "Z" => Some(("java/lang/Boolean", "booleanValue", "()Z")),
+            "B" => Some(("java/lang/Byte", "byteValue", "()B")),
+            "S" => Some(("java/lang/Short", "shortValue", "()S")),
+            "C" => Some(("java/lang/Character", "charValue", "()C")),
+            "I" => Some(("java/lang/Integer", "intValue", "()I")),
+            "J" => Some(("java/lang/Long", "longValue", "()J")),
+            "F" => Some(("java/lang/Float", "floatValue", "()F")),
+            "D" => Some(("java/lang/Double", "doubleValue", "()D")),
+            _ => None,
+        }) else {
+            return Ok(value);
+        };
+        Ok(self
+            .dispatch_invoke(
+                InvokeKind::Virtual,
+                cls,
+                method,
+                desc,
+                Some(value),
+                Vec::new(),
+                None,
+                rt,
+            )?
+            .unwrap_or(value))
+    }
+
+    /// Adapts a lambda return value between `impl_desc` and `sam_desc`
+    /// (auto-boxing primitive returns when SAM expects a reference, or unboxing).
+    fn adapt_lambda_return(
+        &mut self,
+        impl_desc: &str,
+        sam_desc: &str,
+        result: Option<JValue>,
+        rt: &mut McRuntime,
+    ) -> Result<Option<JValue>, ClassLoadError> {
+        let Some(val) = result else {
+            return Ok(None);
+        };
+        if sam_desc.is_empty() {
+            return Ok(Some(val));
+        }
+        let impl_ret = impl_desc.rsplit_once(')').map_or("V", |(_, r)| r);
+        let sam_ret = sam_desc.rsplit_once(')').map_or("V", |(_, r)| r);
+        if sam_ret == "V" {
+            return Ok(None);
+        }
+        let impl_is_prim = matches!(impl_ret, "Z" | "B" | "S" | "C" | "I" | "J" | "F" | "D");
+        let sam_is_ref = sam_ret.starts_with('L') || sam_ret.starts_with('[');
+        if impl_is_prim && sam_is_ref {
+            return Ok(Some(self.box_primitive_for_lambda(impl_ret, val, rt)?));
+        }
+        let sam_is_prim = matches!(sam_ret, "Z" | "B" | "S" | "C" | "I" | "J" | "F" | "D");
+        if sam_is_prim && matches!(val, JValue::Ref(_)) {
+            return Ok(Some(self.unbox_primitive_for_lambda(sam_ret, val, rt)?));
+        }
+        Ok(Some(val))
+    }
+
     /// Invokes a captured lambda's target with captured + call args.
     fn invoke_captured_lambda(
+        &mut self,
+        lambda: CapturedLambda,
+        mut call_args: Vec<JValue>,
+        rt: &mut McRuntime,
+    ) -> Result<Option<JValue>, ClassLoadError> {
+        let impl_desc = lambda.descriptor.clone();
+        let sam_desc = lambda.sam_descriptor.clone();
+        // Adapt call_args between SAM parameter types and impl parameter types
+        // (boxing primitive SAM args for reference impl params, unboxing vice versa).
+        if !call_args.is_empty() && !sam_desc.is_empty() {
+            let sam_params = parse_descriptor_param_types(&sam_desc);
+            let impl_params = parse_descriptor_param_types(&impl_desc);
+            let impl_offset = impl_params.len().saturating_sub(call_args.len());
+            for (idx, arg) in call_args.iter_mut().enumerate() {
+                let Some(sam_ty) = sam_params.get(idx) else {
+                    continue;
+                };
+                let Some(impl_ty) = impl_params.get(impl_offset + idx) else {
+                    continue;
+                };
+                let sam_is_prim =
+                    matches!(sam_ty.as_str(), "Z" | "B" | "S" | "C" | "I" | "J" | "F" | "D");
+                let impl_is_prim =
+                    matches!(impl_ty.as_str(), "Z" | "B" | "S" | "C" | "I" | "J" | "F" | "D");
+                if impl_is_prim && matches!(*arg, JValue::Ref(_)) {
+                    *arg = self.unbox_primitive_for_lambda(impl_ty, *arg, rt)?;
+                } else if sam_is_prim && !impl_is_prim && !matches!(*arg, JValue::Ref(_) | JValue::Null) {
+                    *arg = self.box_primitive_for_lambda(sam_ty, *arg, rt)?;
+                }
+            }
+        }
+        let raw = self.invoke_captured_lambda_raw(lambda, call_args, rt)?;
+        self.adapt_lambda_return(&impl_desc, &sam_desc, raw, rt)
+    }
+
+    /// Dispatches the underlying lambda target before SAM return adaptation.
+    fn invoke_captured_lambda_raw(
         &mut self,
         lambda: CapturedLambda,
         call_args: Vec<JValue>,
@@ -4893,6 +5109,15 @@ impl ModClassLoader {
                             })
                             .unwrap_or("")
                             .to_owned();
+                        let sam_descriptor = bootstrap
+                            .and_then(|entry| entry.arguments.first().copied())
+                            .and_then(|arg_index| match cp.get(usize::from(arg_index)) {
+                                Some(CpEntry::MethodType { descriptor_index }) => {
+                                    cp_utf8(&cp, *descriptor_index).ok()
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_default();
                         let handle = rt.heap.alloc_instance(SHIM_CLASS_LAMBDA, 0);
                         self.lambdas.insert(
                             handle,
@@ -4901,6 +5126,7 @@ impl ModClassLoader {
                                 name: t_name,
                                 descriptor: t_desc,
                                 sam_name: idy_name.clone(),
+                                sam_descriptor,
                                 interface_name,
                                 ref_kind: kind,
                                 captured: idy_args.clone(),
