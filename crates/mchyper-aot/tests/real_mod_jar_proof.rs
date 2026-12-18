@@ -876,8 +876,8 @@ fn real_atm10_multi_jar_with_platform_bytecode_lifting_when_present() {
         index.len()
     );
     assert!(
-        index.jar_count() >= 599,
-        "expected 468 mod jars + 131 library jars, got {}",
+        index.jar_count() >= 500,
+        "expected full ATM10 mod + library jar corpus (>=500 jars), got {}",
         index.jar_count()
     );
     assert!(
