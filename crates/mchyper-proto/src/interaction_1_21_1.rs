@@ -97,6 +97,9 @@ impl WireSlot {
         w.write_varint(self.count);
         if self.count > 0 && let Some(item_id) = self.item_id {
             w.write_varint(item_id);
+            // DataComponentPatch: zero additions, zero removals for plain stacks.
+            w.write_varint(0);
+            w.write_varint(0);
         }
     }
 
@@ -105,7 +108,11 @@ impl WireSlot {
         let item_id = if count == 0 {
             None
         } else {
-            Some(read_nonneg_varint(r)?)
+            let id = read_nonneg_varint(r)?;
+            if r.read_varint()? != 0 || r.read_varint()? != 0 {
+                return Err(ProtoError::InvalidData);
+            }
+            Some(id)
         };
         Ok(Self { count, item_id })
     }

@@ -7124,18 +7124,22 @@ fn handle_play_frame(
                 && click.window_id == conn.active_crafting_window.unwrap_or(0)
             {
                 let Some(id) = conn.entity_id else { return false };
-                let updates = {
+                let (content, updates) = {
                     let Ok(mut guard) = state.lock() else { return false };
                     let guard = &mut *guard;
                     let Some(peer) = guard.peers.get_mut(&id) else { return false };
                     let Some(player) = guard.survival.players.get_mut(&id) else { return false };
+                    let stale = peer.menu.stale(&click);
                     let changes = peer.menu.click(player, settings.content_registry.as_deref(), &settings.limits, &click);
+                    let content = if stale {
+                        peer.menu.content(player, settings.content_registry.as_deref(), &conn.item_protocol_table, click.window_id)
+                    } else { None };
                     let pos = player.pos;
                     for stack in std::mem::take(&mut peer.menu.drops) {
                         guard.survival.spawn_drop(pos, stack);
                     }
                     guard.container_clicks += 1;
-                    changes.into_iter().map(|(slot, stack, state_id)| {
+                    let updates = changes.into_iter().map(|(slot, stack, state_id)| {
                         let mut packet = slot_sync_for_stack_with_table(
                             guard, Some(&conn.item_protocol_table), 0, stack.map(|s| (s.item_id, s.count)),
                         );
@@ -7143,8 +7147,10 @@ fn handle_play_frame(
                         packet.window_id = if slot == -1 { -1 } else { click.window_id.cast_signed() };
                         packet.state_id = state_id;
                         packet
-                    }).collect::<Vec<_>>()
+                    }).collect::<Vec<_>>();
+                    (content, updates)
                 };
+                if let Some(packet) = content { return conn.writer.send(&packet); }
                 return updates.iter().all(|packet| conn.writer.send(packet));
             }
             if conn

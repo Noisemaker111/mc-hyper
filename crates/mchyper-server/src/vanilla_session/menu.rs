@@ -133,6 +133,11 @@ impl Menu {
         } else {
             self.cursor = Some(result);
         }
+        self.consume(player, limits);
+        true
+    }
+
+    fn consume(&mut self, player: &mut SurvivalPlayer, limits: &super::ItemLimits) {
         for slot in &mut self.grid {
             let Some(input) = slot else { continue };
             let residue = limits.remainder(&input.item_id).map(|id| {
@@ -141,7 +146,11 @@ impl Menu {
                 item
             });
             input.count -= 1;
+            self.revision = (self.revision + 1) & 32767;
             if input.count == 0 {
+                if residue.is_some() {
+                    self.revision = (self.revision + 1) & 32767;
+                }
                 *slot = residue;
             } else if let Some(item) = residue {
                 // ResultSlot.onTake tries the inventory before dropping the remainder.
@@ -150,7 +159,59 @@ impl Menu {
                 }
             }
         }
-        true
+    }
+
+    fn quick_result(
+        &mut self,
+        player: &mut SurvivalPlayer,
+        registry: &PackContentRegistry,
+        size: usize,
+        limits: &super::ItemLimits,
+        first: Stack,
+    ) -> bool {
+        // Result clicks traverse hotbar 8..0, then main storage 35..9.
+        let order = (0..9).rev().chain((9..36).rev());
+        let mut changed = false;
+        let mut next = Some(first.clone());
+        while let Some(mut output) = next {
+            if output.item_id != first.item_id || output.damage != first.damage {
+                break;
+            }
+            output.max_stack = limits.get(&output.item_id);
+            let before = output.count;
+            for i in order.clone() {
+                if let Some(dest) = &mut player.inventory[i] {
+                    if dest.item_id == output.item_id && dest.damage == output.damage {
+                        let moved = output
+                            .count
+                            .min(output.max_stack.saturating_sub(dest.count));
+                        dest.count += moved;
+                        output.count -= moved;
+                    }
+                }
+                if output.count == 0 {
+                    break;
+                }
+            }
+            if output.count > 0
+                && let Some(i) = order.clone().find(|&i| player.inventory[i].is_none())
+            {
+                let mut placed = output.clone();
+                placed.count = placed.count.min(placed.max_stack);
+                output.count -= placed.count;
+                player.inventory[i] = Some(placed);
+            }
+            if output.count == before {
+                break;
+            }
+            changed = true;
+            if output.count > 0 {
+                self.drops.push(output);
+            }
+            self.consume(player, limits);
+            next = self.result(registry, size);
+        }
+        changed
     }
 
     fn table_slot<'a>(&'a mut self, player: &'a mut SurvivalPlayer, wire: usize) -> &'a mut Slot {
@@ -213,6 +274,51 @@ impl Menu {
         changed
     }
 
+    pub(super) fn stale(&self, click: &ClickContainerC2S) -> bool {
+        self.revision != click.state_id
+    }
+
+    // A stale click is still applied. The server replies with the entire
+    // authoritative menu, including the cursor, in a single state revision.
+    pub(super) fn content(
+        &self,
+        player: &SurvivalPlayer,
+        registry: Option<&PackContentRegistry>,
+        table: &super::ItemProtocolTable,
+        window_id: u8,
+    ) -> Option<super::ContainerSetContentS2C> {
+        use super::WireSlot;
+        let wire = |slot: &Slot| match slot {
+            None => Some(WireSlot::EMPTY),
+            Some(s) => Some(WireSlot::new(
+                i32::try_from(s.count).ok()?,
+                table.lookup(&s.item_id)?,
+            )),
+        };
+        let size = if window_id == 0 { 2 } else { 3 };
+        let mut slots = vec![wire(&registry.and_then(|r| self.result(r, size)))?];
+        for slot in &self.grid[..size * size] {
+            slots.push(wire(slot)?);
+        }
+        if window_id == 0 {
+            for slot in player.armor.iter().rev() {
+                slots.push(wire(slot)?);
+            }
+        }
+        for i in (9..36).chain(0..9) {
+            slots.push(wire(&player.inventory[i])?);
+        }
+        if window_id == 0 {
+            slots.push(wire(&player.offhand)?);
+        }
+        Some(super::ContainerSetContentS2C {
+            window_id,
+            state_id: self.revision,
+            slots,
+            carried: wire(&self.cursor)?,
+        })
+    }
+
     pub(super) fn click(
         &mut self,
         player: &mut SurvivalPlayer,
@@ -223,6 +329,7 @@ impl Menu {
         let size = if click.window_id == 0 { 2 } else { 3 };
         let start = if size == 2 { 9 } else { 10 };
         let wire = |i: usize| start + (i + 27) % 36;
+        let stale = self.stale(click);
         let before = player.inventory.clone();
         let old = self.grid.clone();
         let mut result = registry.and_then(|r| self.result(r, size));
@@ -231,7 +338,11 @@ impl Menu {
         }
         let selected = usize::try_from(click.slot).ok();
         let mut accepted = false;
-        if size == 3 && click.mode == 1 && matches!(click.button, 0 | 1) {
+        if click.mode == 1 && selected == Some(0) && matches!(click.button, 0 | 1) {
+            if let (Some(reg), Some(first)) = (registry, result.clone()) {
+                accepted = self.quick_result(player, reg, size, limits, first);
+            }
+        } else if size == 3 && click.mode == 1 && matches!(click.button, 0 | 1) {
             if let Some(source @ 1..=45) = selected {
                 accepted = self.table_quick_move(player, source, limits);
             }
@@ -257,7 +368,10 @@ impl Menu {
             }
         }
         // Predictions are never authoritative. Correct stale or unsupported operations.
-        let reset = !accepted || click.state_id != self.revision;
+        let reset = !accepted || stale;
+        if self.grid != old && selected != Some(0) {
+            self.revision = (self.revision + 1) & 32767;
+        }
         let mut changes = Vec::new();
         for (i, slot) in player.inventory.iter().enumerate() {
             if reset || before[i] != *slot {
@@ -273,6 +387,13 @@ impl Menu {
             changes.push((0, registry.and_then(|r| self.result(r, size))));
         }
         changes.push((-1, self.cursor.clone()));
+        if stale {
+            self.revision = (self.revision + 1) & 32767;
+            return changes
+                .into_iter()
+                .map(|(slot, stack)| (slot, stack, self.revision))
+                .collect();
+        }
         changes
             .into_iter()
             .map(|(slot, stack)| {
@@ -360,6 +481,84 @@ mod tests {
         }
         assert_eq!(seen.len(), 81 + 19683);
         assert!(hits.iter().all(|count| *count > 0));
+    }
+
+    #[test]
+    #[ignore = "generated by bun tools/menu-proof.ts with a verified API directory"]
+    fn stock_live_clicks() {
+        use super::super::{ContainerSetContentS2C, ItemProtocolTable, WireSlot};
+        let root = std::path::PathBuf::from(std::env::var("MCHYPER_API").unwrap());
+        let file = std::path::PathBuf::from(std::env::var("MCHYPER_CLICKS").unwrap());
+        let limits =
+            super::super::ItemLimits::load(&root.join("generated/reports/items.json")).unwrap();
+        let registry = mchyper_mmt::content_registry::extract_pack_content_registry_with_base_jars(
+            file.parent().unwrap(),
+            &[root.join("META-INF/versions/1.21.1/server-1.21.1.jar")],
+        )
+        .unwrap();
+        let table = ItemProtocolTable::vanilla();
+        let wire = |s: &Slot| {
+            s.as_ref().map_or(WireSlot::EMPTY, |s| {
+                WireSlot::new(
+                    i32::try_from(s.count).unwrap(),
+                    table.lookup(&s.item_id).unwrap(),
+                )
+            })
+        };
+        let bytes = |hex: &str| {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let mut menu = Menu::default();
+        let mut player = SurvivalPlayer::new(1, [0.; 3]);
+        let mut rows = 0;
+        for line in std::fs::read_to_string(file).unwrap().lines() {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let [item, count, step, request, reply] = fields[..] else {
+                panic!("{line}")
+            };
+            if step == "0" {
+                menu = Menu::default();
+                player = SurvivalPlayer::new(1, [0.; 3]);
+                player.inventory[0] = Some(Stack::new(
+                    format!("minecraft:{item}"),
+                    count.parse().unwrap(),
+                ));
+            }
+            let click = ClickContainerC2S::decode(&bytes(request)).unwrap();
+            let expected = ContainerSetContentS2C::decode(&bytes(reply)).unwrap();
+            assert_eq!(expected.encode(), bytes(reply));
+            if step == "0" {
+                // The initial revision includes stock setup commands outside this replay.
+                menu.revision = expected.state_id - 1;
+            }
+            assert!(menu.stale(&click));
+            menu.click(&mut player, Some(&registry), &limits, &click);
+            let sent = menu
+                .content(&player, Some(&registry), &table, click.window_id)
+                .unwrap();
+            assert_eq!(sent.encode(), bytes(reply), "{line}");
+            assert_eq!(wire(&menu.cursor), expected.carried, "{line}");
+            assert_eq!(
+                wire(&menu.result(&registry, 2)),
+                expected.slots[0],
+                "{line}"
+            );
+            for i in 0..4 {
+                assert_eq!(wire(&menu.grid[i]), expected.slots[i + 1], "{line}");
+            }
+            for i in 0..36 {
+                assert_eq!(
+                    wire(&player.inventory[i]),
+                    expected.slots[9 + (i + 27) % 36],
+                    "{line}"
+                );
+            }
+            rows += 1;
+        }
+        assert_eq!(rows, 12);
     }
 
     #[test]

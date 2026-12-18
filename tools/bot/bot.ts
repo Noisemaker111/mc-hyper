@@ -25,6 +25,7 @@ export interface BotOptions {
   adhocChannels?: string[]; // extra ids registered ad-hoc (minecraft:register) after negotiation, so the server may send us on them
   viewDistance: number;
   declineKnownPacks?: boolean;
+  onPlay?: (name: string, payload: Buffer) => void;
   onConfiguration?: (name: string, payload: Buffer) => void;
   chunksPerTick: number; // what this client reports in chunk_batch_received (1.20.2+)
   log?: (msg: string) => void;
@@ -286,6 +287,7 @@ export class Bot {
   }
 
   private handlePlay(name: string, r: Reader) {
+    this.o.onPlay?.(name, r.buf.subarray(r.off));
     switch (name) {
       case "login":
         if (!this.has("configuration", "toServer", "settings")) this.clientInfo("play");
