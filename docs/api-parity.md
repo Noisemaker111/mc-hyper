@@ -28,3 +28,12 @@ slots, recipe output and saved inventory after each action. The current server
 returns without applying the first click when no separate menu is active.
 A successful command craft bypasses this path. Keep the desktop control
 separate from function coverage.
+
+Query a recorded path with the evidence directory printed by the runner.
+
+```powershell
+bun tools/api-path.ts $run server ServerGamePacketListenerImpl.handleContainerClick 'net/minecraft/world/inventory/Slot.safeInsert:(Lnet/minecraft/world/item/ItemStack;I)Lnet/minecraft/world/item/ItemStack;'
+```
+
+A null binding means no direct comparison. Ambiguous names require the full
+signature. The query excludes dynamic call sites and field references.
