@@ -18,8 +18,9 @@ assert.match(props, /^level-name=world\r?$/m);
 const port = props.match(/^server-port=(\d+)\r?$/m)?.[1];
 assert.ok(port);
 const baseline = await Bun.file(join(copy, "../adapter.log")).text();
-const position = baseline.match(/^position \[.*?\]/m)?.[0];
+const position = baseline.match(/^position \[.*?\]/gm)?.at(-1);
 assert.ok(position);
+const craft = await Bun.file(join(copy, "crafted.png")).exists();
 await main("stock-reopen", {}, async run => {
   await run.lease({wait: false});
   const jar = join(homedir(), ".mmt/game/1.21.1/server.jar");
@@ -33,6 +34,16 @@ await main("stock-reopen", {}, async run => {
     };
     child.exited.then(() => { clearTimeout(timer); reject(Error("stock stopped")); });
   });
+  if (craft) {
+    child.onLine = line => {
+      if (line.includes("HorizonProbe joined the game")) {
+        child.write([
+          "data get entity HorizonProbe Inventory",
+          "execute if block 0 91 2 minecraft:oak_planks run say placement-confirmed",
+        ]);
+      }
+    };
+  }
   const probe = Bun.spawn(["cargo", "run", "--locked", "-q", "-p", "horizon-protocol",
     "--example", "protocol_probe", "--", "127.0.0.1:" + port, "5", "--server-protocol", "767"], {
     cwd: resolve(import.meta.dir, "../../mc-client-hyper"),
@@ -43,5 +54,12 @@ await main("stock-reopen", {}, async run => {
   const log = await Bun.file(join(copy, "rejoin.log")).text();
   assert.equal(log.match(/^position \[.*?\]/m)?.[0], position);
   assert.match(log, /^[1-9]\d* chunk batches/m);
+  if (craft) {
+    const inventory = child.lines.find(line => line.includes("HorizonProbe has the following entity data"));
+    assert.ok(inventory && inventory.includes("minecraft:oak_planks") && /count: 3\b/.test(inventory)
+      && inventory.includes("Slot: 0b") && !inventory.includes("minecraft:oak_log"), inventory);
+    assert.ok(child.lines.some(line => line.includes("[Server] placement-confirmed")), "stock did not find planks");
+    run.log("Stock confirmed three planks in slot zero and one at (0, 91, 2)");
+  }
   run.log("Stock reopened the copy at " + position);
 });

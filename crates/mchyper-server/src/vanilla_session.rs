@@ -126,7 +126,7 @@ use mchyper_world::lighting::{
 };
 use mchyper_world::multi_dim_loader::MultiDimWorld;
 use mchyper_world::nbt::{NbtCompound, NbtRoot, NbtTag, encode_nbt};
-use mchyper_world::playerdata::PlayerSave;
+use mchyper_world::playerdata::{PlayerItemStack, PlayerSave};
 use mchyper_world::save_coordinator::{
     DimensionSaveBatch, PlayerSaveEntry, WorldSaveReport, WorldSaveRequest, flush_world_atomic,
 };
@@ -2399,6 +2399,32 @@ fn update_player_save_fields(
     save.xp_level = xp_level;
 }
 
+/// Only the main 36 slots belong to the survival inventory. Keep equipment,
+/// offhand and unrecognised slots, plus components on surviving stacks.
+fn snapshot_inventory(save: &mut PlayerSave, player: &SurvivalPlayer) {
+    save.inventory.retain_mut(|saved| {
+        let Ok(index) = usize::try_from(saved.slot) else { return true };
+        let Some(slot) = player.inventory.get(index) else { return true };
+        let Some(stack) = slot.as_ref().filter(|s| !s.is_empty() && s.item_id == saved.id) else {
+            return false;
+        };
+        saved.count = i32::try_from(stack.count).unwrap_or(i32::MAX);
+        true
+    });
+    for (index, slot) in player.inventory.iter().enumerate() {
+        let Some(stack) = slot.as_ref().filter(|s| !s.is_empty()) else { continue };
+        let slot = i8::try_from(index).expect("36 main inventory slots");
+        if !save.inventory.iter().any(|saved| saved.slot == slot) {
+            save.inventory.push(PlayerItemStack {
+                slot,
+                id: stack.item_id.clone(),
+                count: i32::try_from(stack.count).unwrap_or(i32::MAX),
+                extra_tags: Vec::new(),
+            });
+        }
+    }
+}
+
 fn save_peer_playerdata_atomic(
     world_dir: &Path,
     flush_lock: &Arc<Mutex<()>>,
@@ -3216,10 +3242,12 @@ fn handle_disconnect(
             return;
         };
         guard.online_players = guard.online_players.saturating_sub(1);
-        if let Some(id) = conn.entity_id {
-            guard.survival.players.remove(&id);
+        let mut removed = conn.entity_id.and_then(|id| guard.peers.remove(&id));
+        if let Some(player) = conn.entity_id.and_then(|id| guard.survival.players.remove(&id))
+            && let Some(save) = removed.as_mut().and_then(|peer| peer.player_save.as_mut())
+        {
+            snapshot_inventory(save, &player);
         }
-        let removed = conn.entity_id.and_then(|id| guard.peers.remove(&id));
         let remaining: Vec<PeerWriter> = guard.peers.values().map(|p| p.writer.clone()).collect();
         (removed, remaining)
     };
@@ -3722,20 +3750,43 @@ fn handle_play_join(
         is_real_client: conn.saw_real_client_config,
     };
 
+    let mut restored_slots = Vec::new();
     let existing_peers: Vec<PeerEntry> = {
         let Ok(mut guard) = state.lock() else {
             return false;
         };
         let mut peers: Vec<PeerEntry> = guard.peers.values().cloned().collect();
         peers.sort_by_key(|p| p.entity_id);
-        guard.peers.insert(entity_id, newcomer);
         let mut survival_player = SurvivalPlayer::new(entity_id, pos);
+        if let Some(save) = &newcomer.player_save {
+            for saved in &save.inventory {
+                let Ok(index) = usize::try_from(saved.slot) else { continue };
+                let Some(slot) = survival_player.inventory.get_mut(index) else { continue };
+                let Ok(count) = u32::try_from(saved.count) else { continue };
+                *slot = Some(SurvivalItemStack::new(saved.id.clone(), count));
+                if let Some(wire_id) = conn.item_protocol_table.lookup(&saved.id) {
+                    restored_slots.push(ContainerSetSlotS2C {
+                        window_id: 0,
+                        state_id: 0,
+                        slot: container_slot_for_inventory(index),
+                        item_count: saved.count,
+                        item_id: Some(wire_id),
+                    });
+                }
+            }
+        }
+        guard.peers.insert(entity_id, newcomer);
         survival_player.health = health;
         survival_player.food = food_level;
         survival_player.held_slot = usize::try_from(held_slot.clamp(0, 8)).unwrap_or(0);
         guard.survival.players.insert(entity_id, survival_player);
         peers
     };
+    for slot in restored_slots {
+        if !conn.writer.send(&slot) {
+            return false;
+        }
+    }
 
     if settings.multiplayer_visibility {
         let actions = PlayerInfoUpdateS2C::ADD_PLAYER
@@ -4785,6 +4836,32 @@ fn survival_command(
         .trim_start_matches('/')
         .to_ascii_lowercase();
     match token.as_str() {
+        "craft" => {
+            let arg = parts.next().unwrap_or("").to_ascii_lowercase();
+            let recipe = if arg == "table" { "crafting_table" } else { &arg };
+            let mut effects = CommandEffects::default();
+            if recipe.is_empty() {
+                return ("[MC Hyper] /craft failed: usage /craft <planks|sticks|table|furnace|chest|torches>".to_owned(), effects);
+            }
+            let Ok(mut guard) = state.lock() else {
+                return (format!("[MC Hyper] /craft {recipe} failed: state locked"), effects);
+            };
+            let Some(player) = entity_id.and_then(|id| guard.survival.players.get_mut(&id)) else {
+                return (format!("[MC Hyper] /craft {recipe} failed: no survival player"), effects);
+            };
+            let before = player.total_item_count();
+            let inventory = player.inventory.clone();
+            let Some(out) = player.craft_shaped_or_shapeless(recipe) else {
+                return (format!("[MC Hyper] /craft {recipe} failed: missing ingredients (inventory unchanged, items={before})"), effects);
+            };
+            let after = player.total_item_count();
+            for (idx, stack) in inventory_changes(&inventory, &player.inventory) {
+                effects.slots.push(slot_sync_for_stack_with_table(
+                    &mut guard, Some(item_table), idx, stack,
+                ));
+            }
+            (format!("[MC Hyper] /craft {recipe}: crafted {}x{} (items {before}->{after})", out.item_id, out.count), effects)
+        }
         "eat" => {
             let Some(id) = entity_id else {
                 return (
@@ -5041,7 +5118,7 @@ fn command_reply_with_effects(
         .unwrap_or("")
         .trim_start_matches('/')
         .to_ascii_lowercase();
-    if matches!(token.as_str(), "eat" | "give" | "furnace") {
+    if matches!(token.as_str(), "craft" | "eat" | "give" | "furnace") {
         survival_command(command, state, entity_id, item_table)
     } else {
         (
@@ -5213,42 +5290,6 @@ fn command_reply(
                 },
             )
         }
-        "craft" => {
-            let recipe_arg = parts.next().unwrap_or("").trim().to_ascii_lowercase();
-            if recipe_arg.is_empty() {
-                return "[MC Hyper] /craft failed: usage /craft <planks|sticks|table|furnace|chest|torches>".to_owned();
-            }
-            let recipe = if recipe_arg == "table" {
-                "crafting_table"
-            } else {
-                recipe_arg.as_str()
-            };
-            let Some(id) = entity_id else {
-                return format!("[MC Hyper] /craft {recipe} failed: no survival player");
-            };
-            state.lock().map_or_else(
-                |_| format!("[MC Hyper] /craft {recipe} failed: state locked"),
-                |mut guard| {
-                    let Some(player) = guard.survival.players.get_mut(&id) else {
-                        return format!("[MC Hyper] /craft {recipe} failed: no survival player");
-                    };
-                    let before = player.total_item_count();
-                    match player.craft_shaped_or_shapeless(recipe) {
-                        Some(out) => format!(
-                            "[MC Hyper] /craft {recipe}: crafted {}x{} (items {}->{})",
-                            out.item_id,
-                            out.count,
-                            before,
-                            player.total_item_count()
-                        ),
-                        None => format!(
-                            "[MC Hyper] /craft {recipe} failed: missing ingredients (inventory unchanged, items={})",
-                            player.total_item_count()
-                        ),
-                    }
-                },
-            )
-        }
         "smelt" => {
             let Some(id) = entity_id else {
                 return "[MC Hyper] /smelt failed: no survival player".to_owned();
@@ -5353,7 +5394,7 @@ fn command_reply(
                 )
             },
         ),
-        "eat" | "give" | "furnace" => {
+        "craft" | "eat" | "give" | "furnace" => {
             survival_command(command, state, entity_id, &ItemProtocolTable::vanilla()).0
         }
         _ => match settings.plugin_commands.get(&token) {
@@ -7458,6 +7499,9 @@ fn flush_pending_world_saves(
                 .filter_map(|peer| {
                     peer.player_save.as_ref().map(|save| {
                         let mut updated = save.clone();
+                        if let Some(player) = guard.survival.players.get(&peer.entity_id) {
+                            snapshot_inventory(&mut updated, player);
+                        }
                         update_player_save_fields(
                             &mut updated,
                             peer.pos,

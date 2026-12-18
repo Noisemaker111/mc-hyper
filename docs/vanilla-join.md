@@ -16,3 +16,11 @@ Stock and Rust returned the same player position (4.5, 65, 8.5). Before the fixe
 Without the catalog, the legacy fallback gives clients declining the core pack one biome. With the core pack accepted it sends 64 but assigns zero to plains instead of badlands. Keep the locally generated inline.bin beside the server executable as `1.21.1.registries` for stock ordering and inline data. A corrupt file fails startup. No Java process is needed to use it after capture. The server still uses a single plains fallback per chunk section. The check covers registry payloads and packet order, not tag values or per-cell biome fidelity.
 
 This checks a read-only switch back. It does not prove inventory or block persistence, a Horizon desktop session, or launcher integration.
+
+## Craft, place and reopen
+
+1. Run `bun tools/registry-proof.ts --join --craft`. On a fresh stock world this creates a platform, places a stone target, moves HorizonProbe to (0.5, 90, 0.5) and gives the player one oak log.
+2. Run `./tools/stock-desktop.ps1 .runs/registry-XXXXXX -Craft`. This enables saves only for the new copy. The stock desktop checks for the log, uses the server's `/craft planks` command, right-clicks the stone, checks the remaining three planks and requests a save. Window messages target only the isolated client. Inspect before.png, crafted.png and frame.png.
+3. Run `bun tools/stock-reopen.ts .runs/registry-XXXXXX/desktop-YYYY`. The stock server reads the player's inventory and checks the block at (0, 91, 2) while the Horizon protocol probe is connected. The command must report three planks in slot zero, the placed plank and the original position.
+
+The TCP restart test used to pass despite losing the remaining planks. After adding the inventory check, a separate desktop run exposed another defect. Both Rust codecs omitted the two component patch counts on plain stacks. The Java client disconnected as soon as it received the restored oak log. The stock client and stock server checks cover different failures.

@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 const server = resolve(import.meta.dir, "..");
 const client = resolve(server, "../mc-client-hyper");
 const mmt = resolve(server, "../modding-accelerator");
-const jar = resolve(process.argv.slice(2).find(arg => arg !== "--join") ?? join(homedir(), ".mmt/game/1.21.1/server.jar"));
+const jar = resolve(process.argv.slice(2).find(arg => !arg.startsWith("--")) ?? join(homedir(), ".mmt/game/1.21.1/server.jar"));
 const hash = createHash("sha1").update(await Bun.file(jar).bytes()).digest("hex");
 assert.equal(hash, "59353fb40c36d304f2035d51e7d6e6baa98dc05c", "expected Mojang 1.21.1 server");
 mkdirSync(join(server, ".runs"), { recursive: true });
@@ -82,6 +82,19 @@ if (process.argv.includes("--join")) {
       cwd: client, stdout: Bun.file(join(run, "adapter.log")), stderr: Bun.file(join(run, "adapter.err")),
     });
     context.defer(() => { if (probe.exitCode === null) probe.kill(); });
+    if (process.argv.includes("--craft")) {
+      await stock.waitLog(/HorizonProbe joined the game/, 90000);
+      // A disposable platform and a face within reach, with one log from stock.
+      const commands = [
+        "fill -2 89 -2 2 89 4 minecraft:stone",
+        "fill -2 90 -2 2 94 4 minecraft:air",
+        "setblock 0 91 3 minecraft:stone",
+        "tp HorizonProbe 0.5 90 0.5 0 0",
+        "give HorizonProbe minecraft:oak_log 1",
+      ];
+      for (const command of commands) context.log(await stock.rcon!.cmd(command));
+      await Bun.write(join(run, "craft-setup.json"), JSON.stringify(commands));
+    }
     assert.equal(await probe.exited, 0, "see adapter.err and adapter.log");
     const output = await Bun.file(join(run, "adapter.log")).text();
     assert.match(output, /^position .* teleport /m);

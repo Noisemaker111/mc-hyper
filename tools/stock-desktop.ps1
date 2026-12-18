@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Evidence)
+param([Parameter(Mandatory)][string]$Evidence, [switch]$Craft)
 $ErrorActionPreference = 'Stop'
 $base = (Resolve-Path $Evidence).Path
 $runs = (Resolve-Path "$PSScriptRoot/../.runs").Path
@@ -8,6 +8,7 @@ if ((Split-Path $base) -ne $runs -or (Split-Path $base -Leaf) -notmatch '^regist
 $dir = Join-Path $base ("desktop-" + [guid]::NewGuid().ToString("N"))
 $game = "$HOME/.mmt/game/1.21.1"
 $stock = Join-Path $base "stock"
+if ($Craft -and !(Test-Path "$base/craft-setup.json")) { throw "Use registry-proof --join --craft first" }
 if ((Get-FileHash "$game/client.jar" -Algorithm SHA1).Hash -ne '30c73b1c5da787909b2f73340419fdf13b9def88') {
     throw "Expected stock Minecraft 1.21.1"
 }
@@ -64,7 +65,8 @@ $endpoint.Start()
 $endpointPort = $endpoint.LocalEndpoint.Port
 $address = "127.0.0.1:" + $endpointPort
 $endpoint.Stop()
-$hostProcess = Start-Process $server -WorkingDirectory "$dir/server" -ArgumentList "--serve --pack . --vanilla --multiplayer --bind $address" -WindowStyle Hidden -PassThru -RedirectStandardOutput "$dir/server.out" -RedirectStandardError "$dir/server.err"
+$saveFlag = if ($Craft) { "--save-world" } else { "" }
+$hostProcess = Start-Process $server -WorkingDirectory "$dir/server" -ArgumentList "--serve --pack . --vanilla --multiplayer --bind $address $saveFlag" -WindowStyle Hidden -PassThru -RedirectStandardOutput "$dir/server.out" -RedirectStandardError "$dir/server.err"
 try {
     $deadline = [DateTime]::UtcNow.AddSeconds(60)
     while (!(Select-String -Quiet "listening on" "$dir/server.out")) {
@@ -81,7 +83,9 @@ try {
     while (!(Select-String -Quiet -SimpleMatch 'HorizonProbe joined the game' "$dir/client.out")) {
         if ($client.WaitForExit(500) -or [DateTime]::UtcNow -gt $deadline) { throw "Stock client failed to join" }
     }
-    if ($client.WaitForExit(42000)) { throw "Stock client exited $($client.ExitCode)" }
+    if ($Craft) {
+        & "$PSScriptRoot/stock-craft.ps1" $client $dir
+    } elseif ($client.WaitForExit(42000)) { throw "Stock client exited $($client.ExitCode)" }
     if ((Select-String -Quiet -Pattern 'disconnected|Timed out|Connection lost' "$dir/client.out")) { throw "Stock client disconnected after joining" }
     Save-GameFrame $client "$dir/frame.png"
     Write-Output "Stock client logged join. Inspect frame.png for world rendering."
@@ -91,7 +95,8 @@ try {
         if (!$client.WaitForExit(10000)) { $client.Kill() }
     }
     if (!$hostProcess.HasExited) { $hostProcess.Kill(); $hostProcess.WaitForExit() }
-    foreach ($root in @($stock, "$dir/server")) {
+    $unchanged = if ($Craft) { @($stock) } else { @($stock, "$dir/server") }
+    foreach ($root in $unchanged) {
         if (Compare-Object $before (Get-ServerManifest $root)) { throw "Unexpected server write in $root" }
     }
 }

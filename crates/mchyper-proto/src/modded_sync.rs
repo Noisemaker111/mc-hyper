@@ -89,12 +89,20 @@ fn read_item_id(r: &mut WireReader<'_>, item_count: i32) -> Result<Option<i32>, 
         return Ok(None);
     }
     let item_id = read_nonneg_varint(r)?;
+    // A populated 1.21.1 stack always carries a DataComponentPatch.
+    // This codec represents plain stacks only. Reject unsupported patches
+    // rather than reading the next changed slot at the wrong offset.
+    if r.read_varint()? != 0 || r.read_varint()? != 0 {
+        return Err(ProtoError::InvalidData);
+    }
     Ok(Some(item_id))
 }
 
 fn write_item_id(w: &mut WireWriter, item_count: i32, item_id: Option<i32>) {
     if item_count > 0 && let Some(item_id) = item_id {
         w.write_varint(item_id);
+        w.write_varint(0); // added components
+        w.write_varint(0); // removed components
     }
 }
 

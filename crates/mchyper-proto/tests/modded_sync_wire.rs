@@ -349,6 +349,14 @@ fn manual_set_slot(window_id: i8, item_count: i32, item_id: Option<i32>) -> Vec<
 
 #[test]
 fn container_set_slot_roundtrips_empty_and_populated() {
+    // Stock disconnected on login with the old seven-byte oak log payload.
+    let log = [0, 0, 0, 36, 1, 0x84, 1, 0, 0];
+    assert!(ContainerSetSlotS2C::decode(&log[..7]).is_err());
+    let mut hotbar = ContainerSetSlotS2C::decode(&log).expect("plain oak log");
+    assert_eq!(hotbar.item_id, Some(132));
+    hotbar.item_id = Some(36);
+    hotbar.item_count = 4;
+    assert_eq!(hotbar.encode(), [0, 0, 0, 36, 4, 36, 0, 0]);
     let empty = ContainerSetSlotS2C {
         window_id: 0,
         state_id: 41,

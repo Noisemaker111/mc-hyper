@@ -1081,12 +1081,13 @@ fn live_survival_world_and_block_persistence_across_restart() {
     let mut alice = SurvivalClient::connect(addr1);
     let (_id, _) = alice.join_play("Persister");
 
-    alice.send_chat_command("give minecraft:oak_planks 2");
-    let (give_text, _, _) = alice.read_chat_with_effects("/give oak_planks reply");
-    assert!(
-        give_text.contains("/give: gave 2xminecraft:oak_planks"),
-        "expected oak_planks, got: {give_text}"
-    );
+    alice.send_chat_command("give minecraft:oak_log 1");
+    let (give_text, _, _) = alice.read_chat_with_effects("/give oak_log reply");
+    assert!(give_text.contains("1xminecraft:oak_log"), "{give_text}");
+    alice.send_chat_command("craft planks");
+    let (crafted, _, slots) = alice.read_chat_with_effects("planks recipe");
+    assert!(slots.iter().any(|s| s.slot == 36 && s.item_id == Some(OAK_PLANKS_ITEM) && s.item_count == 4));
+    assert!(crafted.contains("minecraft:oak_planksx4"), "{crafted}");
     alice.send(&SetHeldItemC2S { slot: 0 });
     alice.send(&UseItemOnC2S {
         hand: 0,
@@ -1168,6 +1169,12 @@ fn live_survival_world_and_block_persistence_across_restart() {
     let addr2 = server2.addr();
     let mut alice2 = SurvivalClient::connect(addr2);
     let (_id2, sync) = alice2.join_play("Persister");
+    let restored: ContainerSetSlotS2C = alice2.read_until("restored hotbar stack");
+    assert_eq!((restored.window_id, restored.slot), (0, 36));
+    assert_eq!((restored.item_id, restored.item_count), (Some(OAK_PLANKS_ITEM), 3));
+    alice2.send_chat_command("inv");
+    let (inventory, _, _) = alice2.read_chat_with_effects("inventory after restart");
+    assert!(inventory.contains("minecraft:oak_planksx3"), "{inventory}");
     assert!(
         (sync.x - 5.5).abs() < 1e-6
             && (sync.y - 70.0).abs() < 1e-6
@@ -1214,7 +1221,7 @@ fn live_survival_world_and_block_persistence_across_restart() {
                 let slot = ContainerSetSlotS2C::decode(&frame.payload).expect("decode pickup");
                 if slot.window_id == 0
                     && (36..=44).contains(&slot.slot)
-                    && slot.item_count == 1
+                    && slot.item_count == 4
                     && slot.item_id == Some(OAK_PLANKS_ITEM)
                 {
                     saw_pickup = true;
