@@ -126,3 +126,56 @@ This is the mechanism behind the memmove/malloc/dispatch leaders in every stage.
 Floor note: stock HotSpot boots this same folder to settings in seconds
 (re-measure apples-to-apples with the identical harness); the gap to close is
 the 83.8% silent minecraft stage, not the 5.7s vm-start.
+
+## Appendix: 5-critic swarm synthesis (2026-12-18, all citations verified on contabo)
+
+Five read-only Ember critics attacked the fix order above. Lead verified every
+load-bearing `file:line` against `/tmp/mch-probe/upstream` on contabo (Beat 1),
+then attacked the critics' own math (Beat 2). Surviving conclusions:
+
+1. **"Crossing tax dominates" is plausible, not proven (C4+C5).** Guard self-time
+   is 3.2%; the minecraft-stage crossing self-sum (enter+invoke_slow+dispatch+
+   guard_ffi) is 9.0%. Inclusive 25s call-chain sample (2,285 stacks, exact
+   recount): `jit_fast_invoke_slow` in 60.0% of stacks, `FastStackSyncGuard`
+   in only 10.3%, both in 7.5%, interpreter body in 2.2%. Entry-share ceilings
+   are not time ceilings — but C5's ≤1.04× for invokedynamic is *also* flawed
+   for tiny methods (`StateHolder.getValue` body ≈ a few bytecodes; per-entry
+   overhead is the cost). Resolution: measure, don't argue (falsifier below).
+2. **Guard fix must stay eager (C1).** Slow paths execute Java that reads
+   `thread.stack` (`StackWalker`, `@CallerSensitive`, class init via
+   `initialize_class`); there is no lazy observer hook. Safe form: eager sync
+   with stack buffers (no Vec growth), one lock per push/pop. Also two latent
+   bugs to fix regardless: entry-frame PC is mutated by sync and never
+   restored (`exceptions.rs` Drop only unsyncs), and unsync blind-pops by
+   count. `take_frame` allocates on pool miss — pool-hit rate gates the win.
+3. **Invokedynamic: guarded direct extraction or nothing (C2).** A per-call
+   slow trampoline keeps ~1 crossing/entry (583k for `StateHolder.getValue`
+   alone). The interpreter re-reads `CallSite.getTarget()` and extracts
+   `form`/`member` on *every* execution (`invokedynamic.rs:943-1008`). Real
+   fix: resolve once, extract ultimate `MemberName` for `ConstantCallSite`
+   only (lambda/string-concat), compile like a normal invoke, publish
+   `DIRECT_FAST` with an `expected_target_ptr` guard (`fast/abi.rs:327-341`
+   `CallIc` currently has no target-identity field — mutable call sites must
+   stay slow). Bootstrap must run on first execution, not compile time
+   (`resolve_call_site` keys on the executing frame's PC).
+4. **Monitors: policy first, thin-lock later (C3).** Rejection is a flag
+   (`ristretto_jit/src/lib.rs:258-266`); CFG already handles the operand
+   stack. Lowering `monitorenter/exit` to the existing slow helper reuses the
+   `explicit_monitors` ledger exactly. `synchronized_method` rejection is
+   redundant — the monitor is already acquired pre-dispatch
+   (`thread/execution.rs:107-186`) — lift it under a `MonitorGuard`. A header
+   thin-lock would collide with identity-hash bits (`ristretto_gc/src/header.rs:73-82,301-324`)
+   and split from the registry monitor used by `wait/notify`; only if the
+   helper path profiles hot.
+5. **Intrinsic dispatch is the unmeasured elephant (C5).** 69.6M intrinsic
+   entries (59% of all entries) traverse async `dispatch_method`
+   (`thread/execution.rs:391`: `as_values` + scoped access + monitor await +
+   future per call). Inclusive share unknown. Synchronous intrinsic fast-path
+   may outrank everything above.
+
+**Falsifier (run before production compiler surgery):** A/B the eager
+allocation-light guard (stack walk buffer, exact-capacity Vecs, PC
+save/restore) on the identical 300s-capped trace vs this run's baseline
+(marker times + execution-profile entries). <10% progress → guard-first
+order falsified; pivot to intrinsic-dispatch fast-path measurement.
+≥10% → keep guard win, then C2/C3 in that order.
