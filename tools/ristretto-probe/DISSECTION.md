@@ -1,0 +1,128 @@
+# One NeoForge startup run, dissected (2026-12-18, contabo)
+
+Run: unmodified NeoForge 21.1.268 `--initSettings` on the pure-Rust Ristretto fork
+(v0.36.0 + `module.patch`), JDK 25 class libraries, `perf record` at ~1ms CPU
+sampling + monotonic log timeline + scheduler counters (`trace.sh`), hard-capped
+at 1500s by the *profiling wrapper* (`--seconds 1500`), not by any server limit.
+Exit 124 (cap), **no `server.properties` generated** — startup never finished.
+Raw artifacts: `/tmp/mch-init-slajeu0u` on contabo (`cpu.data`, `samples.tsv`,
+`stages.jsonl`, `events.jsonl`); local copy of decoded tables in `.runs/ristretto-dissection/`.
+
+Headline: **wall 1506.1s, CPU user 1767.9s + kernel 60.2s, peak RSS 2251 MB,
+865,282 perf samples. The leader (main) thread was runnable-busy 99.4% of the
+dominant stage and waited in the runqueue only 2,955 ms total.** This run is not
+blocked on I/O, locks, or the scheduler. It is burning a core for 25 minutes on
+runtime overhead per Java call.
+
+## Where the wall time went (stage = span from log marker; labels name the starting event)
+
+| stage | wall | % wall | CPU-s | leader CPU | samples | leader busy |
+|---|---|---|---|---|---|---|
+| vm-start | 5.7s | 0.4% | 6 | 5.6s | 2,516 | 98.5% |
+| launcher | 111.7s | 7.4% | 117 | 108.9s | 53,533 | 97.5% |
+| mod-launcher | 8.7s | 0.6% | 9 | 8.2s | 4,224 | 94.8% |
+| mixin | 21.3s | 1.4% | 23 | 19.8s | 10,430 | 93.1% |
+| discovery | 58.1s | 3.9% | 131 | 32.9s | 60,658 | 56.6% |
+| forge-server | 38.1s | 2.5% | 76 | 36.6s | 35,242 | 96.0% |
+| minecraft (after "Initializing MixinExtras", silent) | 1262.5s | 83.8% | 1466 | 1255.3s | 698,679 | 99.4% |
+
+After 06:02:59 (`Initializing MixinExtras`) the log goes completely silent for
+the remaining ~21 minutes while the leader thread stays saturated. Everything
+after that marker is one undifferentiated CPU burn — vanilla bootstrap inside
+`Main.main` (registries, block states, shapes) at interpreter speed.
+
+## What the CPU was doing (865,282 samples; sample counts are statistical, not ms)
+
+Overall families (regex on symbol names — fuzzy, see caveats): loader 23.8%,
+other 19.3%, libc-memory 15.7%, dispatch 15.1%, jit-bridge 10.0%, unknown
+(generated/native unattributed) 4.5%, heap 4.3%, interpreter 3.7%, compiler
+2.2%, intrinsics 1.3%.
+
+Top named symbols across all stages:
+
+- `[unknown]` 38,785 (4.5%) — generated JIT code / unattributed.
+- `__memmove_avx_unaligned_erms` 37,447 + `__memmove_avx_unaligned` 21,511 (6.8% combined).
+- `FastStackSyncGuard::enter` 28,052 (3.2%) — #1 named Rust symbol in every stage after vm-start.
+- `_int_malloc` 21,566 + `malloc` 19,421 + `_int_free`/`cfree` ~23k (7.4% combined allocator traffic).
+- `jit_fast_invoke_slow` closure 20,661; `dispatch_method` 19,806; `GcObject::as_reference` 20,161; `guard_ffi` 12,439.
+
+Per-10s-wall regime shift (`samples.tsv` buckets): 0–10s is Cranelift/regalloc
+(JDK bootstrap JIT burst); 10–170s the compiler share collapses and
+invoke_slow/memmove/malloc lock in; 170–390s sample rate triples (discovery
+worker threads, up to ~2.7 cores); from ~400s to the cap it is one saturated
+leader core at ~500 samples/10s, composition stable — a steady-state grind,
+not a phase that ends.
+
+## Why: the crossing tax + two rejected opcodes (execution-profile dump, survived in `run.log`)
+
+Ristretto's own counters at cap-exit: **entries interp=7,609,273 compiled=40,824,070
+intrinsic=69,613,422; jit_ok=13,781 jit_fail=0 jit_compile_ms=52,096.**
+
+Rejections by opcode (methods, interpreted entries):
+
+- `unsupported_instruction(0xba)` = invokedynamic: **1,650 methods, 5,282,934 entries (69% of ALL interpreted entries)**.
+- `unsupported_instruction(0xc2)` = monitorenter: 226 methods, 1,324,333 entries.
+- `synchronized_method`: 165 methods, 483,390 entries.
+- `native_method`: 260 methods, 0 entries.
+
+JIT compile is a non-issue (52s total, 0 failures, 0.8% of minecraft-stage
+samples). The top interpreted method is `StateHolder.getValue` (582,786
+entries, rejected for 0xba), followed by `Shapes` voxel-shape lambdas — vanilla
+bootstrap work that HotSpot would JIT after warmup but this runtime interprets
+forever, re-crossing the JIT↔runtime boundary on every call into them.
+
+Each crossing pays `FastStackSyncGuard::enter` (`ristretto_vm/src/fast_jit/exceptions.rs:68`):
+walk the whole JIT shadow-frame chain, allocate two fresh `Vec`s (`raw_frames`,
+`extra_frames`), `expand_inline_frames` allocates more, clone an `Arc<Class>` +
+`Arc<Method>` per frame, then `sync_fast_shadow_frames` takes the stack lock
+and pushes a mirrored frame per JIT frame (`thread.rs:624`); `Drop`/unsync
+reverses it under the lock again. Cost per crossing is O(call depth) allocations
+plus O(depth) lock+push work — paid on every `jit_fast_invoke_slow`, every
+intrinsic/native slow call (69.6M intrinsic entries!), every GC-safe slow path.
+This is the mechanism behind the memmove/malloc/dispatch leaders in every stage.
+
+## Assumption ledger (speed skill §4)
+
+- **Law:** leader busy 99.4%, runqueue wait ~3s total → not waiting-bound; CPU
+  work must simply be done less or cheaper. JIT compile totalled 52s and never
+  failed → compiler throughput is not the gap.
+- **Law:** 69% of interpreted entries come from invokedynamic-rejected methods;
+  HotSpot compiles them. Interpretation here is a *choice* (FastCompiler opcode
+  coverage), not a limit of the problem.
+- **Choice:** mirroring the full shadow stack on every crossing, with heap
+  allocation and per-frame `Arc` clones. Nothing in the Java/JVMS contract
+  requires eager full-chain sync — exact PCs are only observable on exception,
+  stack trace, GC root scan, or safepoint.
+- **Choice:** re-crossing per call into rejected/native/intrinsic methods
+  instead of inlining a direct-to-runtime stub with a cheap fixed-size frame
+  record. 118M total method entries in 1506s ≈ 78k entries/s — the crossings,
+  not the Java work, dominate.
+- **Unknown (honest):** `[unknown]` 4.5% + `other` 19.3% of samples hide
+  generated code and mis-categorized symbols (e.g. `GcObject::as_reference`
+  files under "loader"). Category percentages are indicative, never exclusive
+  costs. The last 25s call-chain sample (`late.data`, 2,285 stacks) showed
+  ~60% of stacks containing the invoke_slow + stack-sync path — overlapping
+  attribution, not additive.
+
+## Fix order this dissection implies (for swarm attack)
+
+1. **Make crossing cheap:** allocation-free FastStackSyncGuard (fixed-capacity
+   inline buffer, raw pointer + retain count instead of Arc clone per frame,
+   one lock acquisition for push and one for pop). Multiplies across all
+   118M entries and every stage.
+2. **Lower invokedynamic (0xba) in FastCompiler** via the existing slow-path
+   trampoline (bootstrap/link once, then direct call): unlocks 1,650 methods /
+   5.28M entries incl. `StateHolder.getValue` and the Shapes lambdas.
+3. **Lower monitorenter/monitorexit (0xc2/0xc3) + synchronized_method** with a
+   thin-lock fast path falling back to the existing slow path: 391 methods /
+   1.8M entries.
+4. **Attack allocator/memmove churn** in dispatch (`is_assignable_from` chains,
+   Vec drop glue seen in stage tops) once 1–3 land and re-profile — measure,
+   don't guess (Gate 0 rule).
+5. Re-run the identical capped trace; success = `minecraft` stage wall and
+   10s-bucket invoke_slow share both collapse, ideally `server.properties`
+   appears inside the cap.
+
+Floor note: stock HotSpot boots this same folder to settings in seconds
+(re-measure apples-to-apples with the identical harness); the gap to close is
+the 83.8% silent minecraft stage, not the 5.7s vm-start.
