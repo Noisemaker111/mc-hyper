@@ -66,3 +66,8 @@ and the last milestone before comparing two runs. Keep the entire directory.
   not elapsed milliseconds. Kernel CPU is included only in process accounting.
 * Use `--partial` for provisional inspection. It writes partial.jsonl and
   refreshes samples.tsv and symbols.json. Decode again after exit.
+
+For a 25-second call-chain sample while the probe is running, use
+`bash stacks.sh DIRECTORY` and then `python3 stacks.py DIRECTORY`. Counts
+overlap, include generic symbol names, and can end at generated frames.
+Do not sum them or interpret them as exclusive function costs.
