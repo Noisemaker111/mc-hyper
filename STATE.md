@@ -12,5 +12,5 @@ This file is a pointer, not a status board. Computed truth lives in commands and
 
 Rules for keeping this honest:
 - Never hand-type win counts, completion checkboxes, or readiness badges here; when this file and the commands disagree, the commands win.
-- `hyper-v1` / `t3/continue-unfinished-work` is the pure-Rust server (`crates/mchyper-*`); `client-v1` is the separate client rendering benchmark branch (`PERF.md`), not the server runtime.
+- `hyper-v1` is trunk and the pure-Rust server (`crates/mchyper-*`); `client-v1` is the separate client rendering benchmark branch (`PERF.md`), not the server runtime.
 - Gameplay or modpack readiness requires real desktop-client proof with `tools/real-client-test.ts`, never a headless probe alone.
