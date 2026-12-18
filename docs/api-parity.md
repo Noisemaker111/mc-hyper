@@ -16,13 +16,42 @@ Only verified.json records a successful replay. Compare the two stock jars
 first, then Rust against stock. The packet cases exercise plain stacks,
 signed windows, state changes and click mode encoding. The control corrupts
 the expected bytes and must produce a decoding or encoding mismatch.
-Horizon checks inbound slot translation and clears only. The transfer cases
-invoke Slot.safeInsert with ordinary same-item stacks at capacity boundaries.
+Horizon checks inbound slot translation, clears and full inventory transfers
+between a slot and the cursor for all 1,332 non-air items. The transfer cases
+invoke Slot.safeInsert at capacity boundaries and Slot.safeTake for every
+legal initial stack count. The plain-slot fixture supplies the requested
+amount for left and right clicks.
 Rust must reproduce the resulting slot, cursor and mutation flag. The game
 methods supply expected limits. Rust looks up each protocol ID in its item
 table and reads the limit by name from a separately generated report. A
 changed limit must fail validation. The desktop runner stages that report
-beside the executable. Without it the legacy default of 64 remains a gap.
+beside the executable along with MMT's verified crafting remainders. Without
+the item report the legacy default of 64 and missing remainders remain gaps.
+
+The table suite runs the original CraftingMenu.quickMoveStack on all 45
+non-result slots for five source sizes and six destination layouts. The
+fixture has no player entity and only exercises ordinary stacks. It checks
+every destination and source slot, including the no-space cases.
+
+## Live stock menu comparison
+
+After the API check, use its printed directory as $run.
+
+```powershell
+cargo build --locked -p mchyper-server
+bun tools/menu-proof.ts $run
+```
+
+This starts an isolated Java server and records the player save immediately
+before each pickup, grid placement and result shift-click sequence. It replays
+the same packets through the Rust menu and running server on copies. All
+clicks deliberately have a stale revision to force full slot and cursor
+snapshots. The initial revision offset varies with setup commands. Subsequent
+changes must match. Two logs yield eight planks. Two honey bottles yield six
+sugar with one empty bottle in inventory and one in the grid. Three stone
+blocks yield three buttons. Dirt stays in the grid as the unchanged control.
+The fixture covers default remainders and plain stacks. It does not establish
+special recipe, equipment or arbitrary component behavior.
 
 The grid comparison runs the original shaped and shapeless matchers for
 all 19,764 arrangements of empty, A and B on 2×2 and 3×3 grids. It uses
@@ -47,10 +76,25 @@ bun tools/stock-reopen.ts (Join-Path $base $session)
 Run the Rust rejoin first. It checks an independent read-only copy before
 stock opens the writable test save. Expect one log to become four planks,
 three left in slot zero, one at (0,91,2), position (0.5,90,0.5). The desktop
-is stock Java. The protocol probe is Horizon. This covers ordinary pickup
-clicks only. Compare the complete stock menu handler next, including quick
-move, crafting remainders, special recipes, component-bearing stacks and
-stale inventory state. These are outside the two matcher comparisons.
+is stock Java. The protocol probe is Horizon. That desktop sequence uses ordinary pickup clicks. The live comparison
+above covers a separate shift-click path.
+
+From the Horizon checkout, use the registry run directory relative to
+the server checkout for the paired game. These runs use software rendering
+when no hardware adapter is available.
+
+```powershell
+bun tools/hyper/stock-play.ts --fabric
+bun tools/hyper/stock-play.ts $base --recipe
+```
+
+The Fabric reference uses Loader 0.16.7, the base and resource loader modules
+from Fabric API 0.116.5+1.21.1, and Java 21. Without the resource loader the
+server discovered the mod but did not register its recipes. Java 25 failed
+during the resource loader's class transformation. The removal control keeps
+the loader modules. The pair also checks movement, restart and reopening the
+edited copy with stock Java. It stages runtime resources and uses a synthetic
+pack, so a player's launcher and signed-in account remain separate checks.
 
 Query a recorded path with the evidence directory printed by the runner.
 

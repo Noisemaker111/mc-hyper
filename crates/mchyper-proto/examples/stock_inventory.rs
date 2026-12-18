@@ -1,4 +1,5 @@
 //! Decode stock vectors, mutate server-side state, and compare to a second stock encoding.
+use mchyper_proto::interaction_1_21_1::{ContainerSetContentS2C, WireSlot};
 use mchyper_proto::modded_sync::{ClickContainerC2S, ContainerSetSlotS2C};
 use mchyper_proto::packets::Packet;
 use std::collections::BTreeMap;
@@ -40,6 +41,20 @@ fn main() {
                 slot.item_id = None;
                 slot.state_id += 1;
                 slot.encode() == expected
+            }),
+            "content" => ContainerSetContentS2C::decode(&source).is_ok_and(|mut packet| {
+                if packet.state_id != 127
+                    || i32::from(packet.window_id) != variant
+                    || packet.slots.len() != 46
+                    || index != 36
+                    || packet.slots[36] != WireSlot::new(1, item)
+                    || packet.carried != WireSlot::EMPTY
+                {
+                    return false;
+                }
+                std::mem::swap(&mut packet.carried, &mut packet.slots[36]);
+                packet.state_id += 1;
+                packet.encode() == expected
             }),
             "click" => ClickContainerC2S::decode(&source).is_ok_and(|mut click| {
                 if click.mode != variant

@@ -48,7 +48,7 @@ execute(mmt, "javac", "-J-XX:TieredStopAtLevel=1", "-cp", asm, "-d", classes, ..
 const packet = "net/minecraft/network/protocol/game/";
 const buffer = "(Lnet/minecraft/network/RegistryFriendlyByteBuf;)V";
 const bindings = new Map<string,string>();
-for (const [name, rust] of [["ClientboundContainerSetSlotPacket","ContainerSetSlotS2C"],["ServerboundContainerClickPacket","ClickContainerC2S"]]) {
+for (const [name, rust] of [["ClientboundContainerSetSlotPacket","ContainerSetSlotS2C"],["ServerboundContainerClickPacket","ClickContainerC2S"],["ClientboundContainerSetContentPacket","ContainerSetContentS2C"]]) {
   bindings.set(packet + name + ".write:" + buffer, rust + "::encode");
   bindings.set(packet + name + ".<init>:" + buffer, rust + "::decode");
 }
@@ -159,6 +159,7 @@ const distinct = new Set(vectors.map(row => row.split(" ", 4).join(" ")));
 assert.equal(vectors.length, distinct.size, "duplicate stock vectors");
 for (let id = 1; id <= 1332; id++) {
   for (const window of [-2, -1, 0, 1]) assert.ok(distinct.has(`slot ${window} ${window === -1 ? -1 : 36} ${id}`));
+  for (const window of [0, 1]) assert.ok(distinct.has(`content ${window} 36 ${id}`));
   for (let mode = 0; mode < 7; mode++) assert.ok(distinct.has(`click ${mode} 36 ${id}`));
 }
 const args = ["cargo", "run", "--locked", "-q", "-p", "mchyper-proto", "--example", "stock_inventory", "--"];

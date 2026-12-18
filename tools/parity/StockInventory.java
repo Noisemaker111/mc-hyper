@@ -70,10 +70,16 @@ public class StockInventory {
         }
     }
 
+    @SuppressWarnings("unchecked")
     void generate(PrintWriter out) throws Exception {
         var slot = constructor(SLOT, "(IIIL" + STACK + ";)V");
         var click = constructor(CLICK, "(IIIIL" + MODE + ";L" + STACK + ";Lit/unimi/dsi/fastutil/ints/Int2ObjectMap;)V");
         var stack = constructor(STACK, "(Lnet/minecraft/world/level/ItemLike;I)V");
+        String content = GAME + "ClientboundContainerSetContentPacket";
+        String list = "net/minecraft/core/NonNullList";
+        var full = constructor(content, "(IIL" + list + ";L" + STACK + ";)V");
+        var create = method(list, "create", "()L" + list + ";");
+        Object contentCodec = field(content, "STREAM_CODEC", CODEC);
         Object slotCodec = field(SLOT, "STREAM_CODEC", CODEC);
         Object clickCodec = field(CLICK, "STREAM_CODEC", CODEC);
         Object empty = field(STACK, "EMPTY", "L" + STACK + ";");
@@ -89,6 +95,15 @@ public class StockInventory {
                 out.println("slot " + window + " " + index + " " + id + " "
                         + wire(slotCodec, slot.newInstance(window, 127, index, input)) + " "
                         + wire(slotCodec, slot.newInstance(window, 128, index, empty)));
+            }
+            for (int window : new int[]{0, 1}) {
+                var slots = (List<Object>) create.invoke(null);
+                slots.addAll(Collections.nCopies(46, empty));
+                slots.set(36, input);
+                String before = wire(contentCodec, full.newInstance(window, 127, slots, empty));
+                slots.set(36, empty);
+                String after = wire(contentCodec, full.newInstance(window, 128, slots, input));
+                out.println("content " + window + " 36 " + id + " " + before + " " + after);
             }
             for (Object mode : modes) {
                 int ordinal = ((Enum<?>) mode).ordinal();
