@@ -198,3 +198,20 @@ Next measured levers, in order: (a) lift the `synchronized_method` rejection
 helper — one A/B each; (b) synchronous intrinsic fast-path in
 `dispatch_method` (69.6M intrinsic entries full-run); (c) invokedynamic
 guarded direct extraction (C2) for `ConstantCallSite`.
+
+### Lever (a1) result: synchronized lift = entries fixed, wall worse (reverted)
+
+Lifted the rejection for root compiles only (`rejection_in_root` +
+`can_compile_root`; inline planning and FastDirect publication still exclude
+synchronized targets, verified necessary: `jit_fast_invoke_slow` would
+otherwise publish DIRECT_FAST and bypass `acquire_sync_monitor`).
+300s A/B vs guard-only baseline: synchronized interp entries 416,236 → 3,322
+(−99.2%), but minecraft-start marker 245.0s → 254.5s (+3.9%), total entries
+28.31M → 26.78M per 306s (−5.4%), jit_compile_ms 44.6s → 48.1s. Verdict:
+**no wall win — reverted.** Entering compiled code through dispatch costs
+more than interpreting these mostly-tiny methods in-loop; entry counts are
+again shown not to be time. (Box load ~1.9 during A/Bs; deltas beyond the
+±1.6% noise band and consistently signed, so the no-win verdict stands.)
+Remaining levers: (b) synchronous intrinsic fast-path in `dispatch_method`;
+(c) invokedynamic guarded direct extraction (C2); monitorenter lowering only
+if a helper-path profile justifies it.
