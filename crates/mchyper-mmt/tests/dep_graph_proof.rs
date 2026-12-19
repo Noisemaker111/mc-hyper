@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mchyper_mmt::dep_graph::{
     DepGraphReport, DepOrdering, DepRelation, ModDepEdge, ModNode, analyze_pack_dependency_graph,
-    parse_fabric_mod_json, parse_mcmod_info, parse_mods_toml, resolve_mod_load_order,
+    discover_fabric_server_jars, parse_fabric_mod_json, parse_mcmod_info, parse_mods_toml,
+    resolve_mod_load_order,
 };
 
 // ------------------------------------------------------------ stored zip builder
@@ -43,35 +44,50 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 fn build_stored_jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    build_jar(entries, false)
+}
+
+fn build_jar(entries: &[(&str, &[u8])], deflate: bool) -> Vec<u8> {
+    use std::io::Read as _;
     let mut out: Vec<u8> = Vec::new();
     let mut central: Vec<u8> = Vec::new();
     for (name, data) in entries {
         let crc = crc32(data);
         let offset = out.len() as u32;
         let size = data.len() as u32;
+        let mut compressed = Vec::new();
+        let (method, payload) = if deflate {
+            flate2::read::DeflateEncoder::new(*data, flate2::Compression::fast())
+                .read_to_end(&mut compressed)
+                .unwrap();
+            (8u16, compressed.as_slice())
+        } else {
+            (0u16, *data)
+        };
+        let compressed_size = payload.len() as u32;
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // stored
+        out.extend_from_slice(&method.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&compressed_size.to_le_bytes());
         out.extend_from_slice(&size.to_le_bytes());
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(data);
+        out.extend_from_slice(payload);
 
         central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&method.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&compressed_size.to_le_bytes());
         central.extend_from_slice(&size.to_le_bytes());
         central.extend_from_slice(&(name.len() as u16).to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
@@ -405,4 +421,152 @@ fn fabric_server_selects_declared_classes_and_rejects_unhandled_adapters() {
         ("fabric.mod.json", b"{}"),
         ("META-INF/neoforge.mods.toml", b""),
     ])).unwrap().is_none());
+}
+
+fn fabric_jar(json: &str) -> Vec<u8> {
+    build_jar(&[("fabric.mod.json", json.as_bytes())], true)
+}
+
+#[test]
+fn fabric_discovery_selects_direct_server_and_support_jars_and_tracks_removal() {
+    let root = temp_root("discovery");
+    let mods = root.join("mods");
+    assert!(discover_fabric_server_jars(&mods).unwrap().is_empty());
+    assert!(!mods.exists());
+    fs::create_dir_all(mods.join("nested.jar")).unwrap();
+
+    let library = mods.join("z-library.jar");
+    let server = mods.join("b-server.JAR");
+    let common = mods.join("a-common.jar");
+    fs::write(
+        &library,
+        fabric_jar(r#"{"schemaVersion":1,"id":"api","version":"1"}"#),
+    )
+    .unwrap();
+    fs::write(&server, fabric_jar(r#"{"schemaVersion":1,"id":"dedicated","version":"1","environment":"server","entrypoints":{"server":["s.Start"]}}"#)).unwrap();
+    fs::write(&common, fabric_jar(r#"{"schemaVersion":1,"id":"shared","version":"1","environment":"*","depends":{"minecraft":"1.21.1"},"entrypoints":{"main":["m.Start"],"client":["c.Start::init"]}}"#)).unwrap();
+    // A client-only copy neither competes for the server ID nor validates its adapter.
+    fs::write(mods.join("client.jar"), fabric_jar(r#"{"id":"api","version":"2","environment":"client","entrypoints":{"main":[{"adapter":"custom","value":"c.Start"}]}}"#)).unwrap();
+    fs::write(
+        mods.join("legacy.jar"),
+        fabric_jar(r#"{"id":"legacy","version":"1","side":"client"}"#),
+    )
+    .unwrap();
+    for marker in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
+        fs::write(
+            mods.join(format!("{}.jar", marker.strip_prefix("META-INF/").unwrap())),
+            build_stored_jar(&[("fabric.mod.json", b"{"), (marker, b"")]),
+        )
+        .unwrap();
+    }
+    fs::write(
+        mods.join("other.jar"),
+        build_stored_jar(&[
+            ("quilt.mod.json", b"{}"),
+            ("META-INF/jars/nested.jar", &fs::read(&library).unwrap()),
+        ]),
+    )
+    .unwrap();
+    for name in ["nested.jar/child.jar", "disabled.jar.off", "notes.txt"] {
+        fs::write(mods.join(name), b"not an archive").unwrap();
+    }
+
+    let before = snapshot_tree(&mods);
+    assert_eq!(
+        discover_fabric_server_jars(&mods).unwrap(),
+        [common.as_path(), server.as_path(), library.as_path()]
+    );
+    assert_eq!(snapshot_tree(&mods), before);
+    fs::remove_file(&common).unwrap();
+    assert_eq!(
+        discover_fabric_server_jars(&mods).unwrap(),
+        [server, library]
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn fabric_discovery_reports_both_duplicate_paths_until_one_is_removed() {
+    let mods = temp_root("duplicate");
+    fs::create_dir_all(&mods).unwrap();
+    let first = mods.join("first.jar");
+    let second = mods.join("second.jar");
+    fs::write(&second, fabric_jar(r#"{"id":"same_id","version":"2"}"#)).unwrap();
+    fs::write(&first, fabric_jar(r#"{"id":"same_id","version":"1"}"#)).unwrap();
+    let err = discover_fabric_server_jars(&mods).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    let message = err.to_string();
+    assert!(message.contains("same_id"), "{message}");
+    assert!(message.find("first.jar").unwrap() < message.find("second.jar").unwrap());
+    fs::remove_file(second).unwrap();
+    assert_eq!(discover_fabric_server_jars(&mods).unwrap(), [first]);
+    fs::remove_dir_all(mods).unwrap();
+}
+
+#[test]
+fn fabric_discovery_rejects_malformed_descriptors_without_changing_explicit_jars() {
+    use mchyper_mmt::dep_graph::fabric_server;
+    let mods = temp_root("malformed");
+    fs::create_dir_all(&mods).unwrap();
+    let good = mods.join("a-good.jar");
+    let bad = mods.join("b-bad.jar");
+    fs::write(&good, fabric_jar(r#"{"id":"good","version":"1"}"#)).unwrap();
+    let no_id = fabric_jar(r#"{"entrypoints":{"main":["a.Start"]}}"#);
+    assert_eq!(fabric_server(&no_id).unwrap().unwrap().main, ["a/Start"]);
+    let descriptor = (
+        "fabric.mod.json",
+        br#"{"id":"bad","version":"1"}"#.as_slice(),
+    );
+    let mut unreadable = build_stored_jar(&[descriptor]);
+    unreadable[0] = 0;
+    assert!(fabric_server(&unreadable).unwrap().is_none());
+    for bytes in [
+        no_id,
+        unreadable,
+        build_stored_jar(&[descriptor, descriptor]),
+        fabric_jar("{"),
+        fabric_jar(r#"{"id":"bad","version":42}"#),
+        fabric_jar(r#"{"schemaVersion":"1","id":"bad","version":"1"}"#),
+        fabric_jar(r#"{"id":" ","version":"1"}"#),
+        fabric_jar(r#"{"id":"bad","version":"1","environment":"unknown"}"#),
+        fabric_jar(r#"{"id":"bad","version":"1","entrypoints":{"server":"s.Start"}}"#),
+        fabric_jar(r#"{"id":"bad","version":"1","entrypoints":{"main":["m.Start::init"]}}"#),
+    ] {
+        fs::write(&bad, bytes).unwrap();
+        let err = discover_fabric_server_jars(&mods).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("b-bad.jar"), "{err}");
+    }
+    fs::remove_file(bad).unwrap();
+    assert_eq!(discover_fabric_server_jars(&mods).unwrap(), [good]);
+    fs::remove_dir_all(mods).unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn fabric_discovery_skips_linked_files_and_refuses_a_symlinked_mods_directory() {
+    let root = temp_root("links");
+    let mods = root.join("mods");
+    fs::create_dir_all(&mods).unwrap();
+    let outside = root.join("outside.jar");
+    let local = mods.join("local.jar");
+    fs::write(&outside, fabric_jar(r#"{"id":"outside","version":"1"}"#)).unwrap();
+    fs::write(&local, fabric_jar(r#"{"id":"local","version":"1"}"#)).unwrap();
+    fs::hard_link(&outside, mods.join("linked.jar")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&outside, mods.join("alias.jar")).unwrap();
+        symlink(root.join("missing"), mods.join("dangling.jar")).unwrap();
+        let linked = root.join("alias");
+        symlink(&mods, &linked).unwrap();
+        for dir in [&linked, &linked.join("")] {
+            assert_eq!(
+                discover_fabric_server_jars(dir).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+    }
+    assert_eq!(discover_fabric_server_jars(&mods).unwrap(), [local]);
+    fs::remove_dir_all(root).unwrap();
 }
