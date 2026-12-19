@@ -425,6 +425,8 @@ pub struct VanillaSessionConfig {
     /// Mod `.jar` paths loaded on startup into the live block-entity
     /// ticker (`ModBeTicker`). Empty by default.
     pub mod_jars: Vec<PathBuf>,
+    /// All jars were selected from the installed Fabric server profile.
+    pub discovered_fabric: bool,
     /// Directories of jars indexed lazily by `PlatformClassIndex` so
     /// unshimmed sibling mod and platform library classes lift on demand.
     /// Empty by default.
@@ -454,6 +456,7 @@ impl Default for VanillaSessionConfig {
             live_tick_interval_ms: None,
             survival_broadcasts: false,
             mod_jars: Vec::new(),
+            discovered_fabric: false,
             platform_lib_dirs: Vec::new(),
             extra_server_configs: Vec::new(),
         }
@@ -1152,7 +1155,7 @@ impl VanillaSessionServer {
             mod_be_ticker.set_platform_index(Arc::new(index));
         }
         mod_be_ticker
-            .load_session_jars(&config.mod_jars)
+            .load_session_jars(&config.mod_jars, config.discovered_fabric)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         let _mod_init_receipt = mod_be_ticker.run_loaded_mod_initializers();
         let registered_server_configs = mod_be_ticker.registered_server_configs().to_vec();

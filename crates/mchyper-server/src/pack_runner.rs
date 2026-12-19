@@ -1913,6 +1913,7 @@ fn start_selected_pack(
         let mods = dir.join("mods");
         platform_lib_dirs.retain(|path| path != &mods);
     }
+    let discovered_fabric = discovered.is_some();
     let mod_jars = discovered.unwrap_or(options.mod_jars);
     let config = VanillaSessionConfig {
         mod_payloads: Vec::new(),
@@ -1933,6 +1934,7 @@ fn start_selected_pack(
         live_tick_interval_ms: options.live_tick_interval_ms,
         survival_broadcasts: false,
         mod_jars: mod_jars.clone(),
+        discovered_fabric,
         platform_lib_dirs,
         extra_server_configs,
     };

@@ -486,6 +486,38 @@ fn fabric_discovery_selects_direct_server_and_support_jars_and_tracks_removal() 
 }
 
 #[test]
+fn multi_loader_jar_uses_the_installed_profile_and_respects_server_side() {
+    let root = temp_root("profile");
+    let mods = root.join("mods");
+    fs::create_dir_all(&mods).unwrap();
+    let dual = mods.join("dual.jar");
+    let bytes = build_stored_jar(&[
+        ("META-INF/neoforge.mods.toml", b""),
+        ("fabric.mod.json", br#"{"id":"dual","version":"1","entrypoints":{"main":["shared.Start"]}}"#),
+    ]);
+    fs::write(&dual, &bytes).unwrap();
+    fs::write(mods.join("client.jar"), build_stored_jar(&[
+        ("fabric.mod.json", br#"{"id":"dual","version":"1","environment":"client"}"#),
+        ("META-INF/mods.toml", b""),
+    ])).unwrap();
+    let select = || discover_fabric_server_jars(&mods).unwrap();
+    assert!(select().is_empty());
+    fs::write(root.join("profile.json"), r#"{"loader":"fabric"}"#).unwrap();
+    assert_eq!(select(), [dual.clone()]);
+    let cf = root.join("minecraftinstance.json");
+    fs::write(&cf, r#"{"baseModLoader":{"name":"neoforge-21.1"}}"#).unwrap();
+    assert!(select().is_empty());
+    fs::write(&cf, r#"{"baseModLoader":{"name":"fabric-0.16.10"}}"#).unwrap();
+    assert_eq!(select(), [dual.clone()]);
+    assert_eq!(fs::read(dual).unwrap(), bytes);
+    let plan = mchyper_mmt::dep_graph::selected_fabric_server(&bytes).unwrap();
+    assert_eq!(plan.main, ["shared/Start"]);
+    let replacement = build_stored_jar(&[("META-INF/mods.toml", b"")]);
+    assert!(mchyper_mmt::dep_graph::selected_fabric_server(&replacement).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn fabric_discovery_reports_both_duplicate_paths_until_one_is_removed() {
     let mods = temp_root("duplicate");
     fs::create_dir_all(&mods).unwrap();

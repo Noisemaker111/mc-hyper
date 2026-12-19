@@ -73,6 +73,22 @@ fn installed_provider_changes_the_live_registry() {
     assert_eq!(count, 1);
     assert_eq!(full["minecraft:item"], ["probe:other", "probe:switch"]);
     assert_eq!(full["minecraft:block"], ["probe:switch"]);
+    // Keep the same classes, but add a second loader descriptor. Both
+    // discovery and the live session must follow the selected profile.
+    fs::create_dir(work.join("META-INF")).unwrap();
+    fs::write(work.join("META-INF/neoforge.mods.toml"), b"").unwrap();
+    assert!(std::process::Command::new("jar")
+        .current_dir(&work)
+        .arg("uf")
+        .arg(&installed)
+        .arg("META-INF/neoforge.mods.toml")
+        .status().unwrap().success());
+    let profile = pack.join("minecraftinstance.json");
+    fs::write(&profile, r#"{"baseModLoader":{"name":"neoforge-21.1"}}"#).unwrap();
+    assert_eq!(boot(vec![]).unwrap(), (0, BTreeMap::new()));
+    fs::write(&profile, r#"{"baseModLoader":{"name":"fabric-0.16.10"}}"#).unwrap();
+    assert_eq!(boot(vec![]).unwrap(), (count, full));
+    fs::remove_file(profile).unwrap();
     fs::copy(jars.join("broken.jar"), &installed).unwrap();
     assert_eq!(
         boot(vec![reduced]).unwrap(),

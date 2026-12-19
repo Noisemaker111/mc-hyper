@@ -1153,6 +1153,13 @@ enum JarScan {
     IncludeNested,
     Root,
     FabricDiscovery,
+    FabricPack,
+}
+
+impl JarScan {
+    fn discovery(self) -> bool {
+        matches!(self, Self::FabricDiscovery | Self::FabricPack)
+    }
 }
 
 fn extract_jar_entries(jar: &[u8], scan: JarScan) -> Option<Vec<(String, Vec<u8>)>> {
@@ -1198,8 +1205,8 @@ fn extract_jar_entries(jar: &[u8], scan: JarScan) -> Option<Vec<(String, Vec<u8>
 
         // Discovery must distinguish an absent descriptor from one we couldn't read.
         // FML markers alone suffice to leave the jar to its own loader.
-        if scan == JarScan::FabricDiscovery {
-            if is_fml_descriptor(&name) {
+        if scan.discovery() {
+            if scan == JarScan::FabricDiscovery && is_fml_descriptor(&name) {
                 return Some(Vec::new());
             }
             if name != "fabric.mod.json" {
@@ -1221,7 +1228,7 @@ fn extract_jar_entries(jar: &[u8], scan: JarScan) -> Option<Vec<(String, Vec<u8>
                 jar.get(start..start + compressed_size)
             };
         let decoded = payload.and_then(|data| match method {
-            0 if scan != JarScan::FabricDiscovery || data.len() == uncompressed_size => {
+            0 if !scan.discovery() || data.len() == uncompressed_size => {
                 Some(data.to_vec())
             }
             8 => {
@@ -1236,7 +1243,7 @@ fn extract_jar_entries(jar: &[u8], scan: JarScan) -> Option<Vec<(String, Vec<u8>
         });
         match decoded {
             Some(bytes) => out.push((name, bytes)),
-            None if scan == JarScan::FabricDiscovery => return None,
+            None if scan.discovery() => return None,
             None => continue,
         }
     }
@@ -1273,7 +1280,7 @@ fn fabric_descriptor(jar: &[u8], scan: JarScan) -> Result<Option<Value>, String>
     let Some((_, json)) = descriptors.next() else {
         return Ok(None);
     };
-    if scan == JarScan::FabricDiscovery && descriptors.next().is_some() {
+    if scan.discovery() && descriptors.next().is_some() {
         return Err("duplicate fabric.mod.json".to_owned());
     }
     let spec: Value = serde_json::from_slice(json).map_err(|e| e.to_string())?;
@@ -1319,8 +1326,16 @@ fn fabric_server_plan(spec: &Value) -> Result<FabricServer, String> {
     Ok(plan)
 }
 
-fn fabric_server_id(jar: &[u8]) -> Result<Option<String>, String> {
-    let Some(spec) = fabric_descriptor(jar, JarScan::FabricDiscovery)? else {
+/// Re-read a jar already selected for a Fabric session. Never fall back to
+/// sweeping all classes if the jar changes after discovery.
+pub fn selected_fabric_server(jar: &[u8]) -> Result<FabricServer, String> {
+    let spec = fabric_descriptor(jar, JarScan::FabricPack)?
+        .ok_or("selected jar has no Fabric descriptor")?;
+    fabric_server_plan(&spec)
+}
+
+fn fabric_server_id(jar: &[u8], scan: JarScan) -> Result<Option<String>, String> {
+    let Some(spec) = fabric_descriptor(jar, scan)? else {
         return Ok(None);
     };
     if let Some(env) = spec.get("environment")
@@ -1359,6 +1374,30 @@ fn fabric_server_id(jar: &[u8]) -> Result<Option<String>, String> {
     Ok(Some(id.to_owned()))
 }
 
+// A multi-loader jar alone does not tell us which entrypoint the player
+// installed. Match the launcher metadata used by the desktop client.
+fn profile_selects_fabric(root: &Path) -> io::Result<bool> {
+    for (name, pointer) in [
+        ("minecraftinstance.json", "/baseModLoader/name"),
+        ("profile.json", "/loader"),
+    ] {
+        let path = root.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            Ok(meta) if !meta.is_file() || meta.len() > MAX_DESCRIPTOR_BYTES as u64 => return Ok(false),
+            Ok(_) => {}
+        }
+        let Ok(profile) = serde_json::from_slice::<Value>(&std::fs::read(path)?) else {
+            return Ok(false);
+        };
+        return Ok(profile.pointer(pointer).and_then(Value::as_str).is_some_and(|name| {
+            name.split('-').next().is_some_and(|kind| kind.eq_ignore_ascii_case("fabric"))
+        }));
+    }
+    Ok(false)
+}
+
 /// Select direct, regular Fabric server jars in filename order, including
 /// libraries with no entrypoints. A missing mods directory is an empty set.
 /// Invalid descriptors and conflicting server IDs fail the whole discovery.
@@ -1389,13 +1428,18 @@ pub fn discover_fabric_server_jars(mods_dir: &Path) -> io::Result<Vec<PathBuf>> 
         }
     }
     candidates.sort();
+    let scan = if mods_dir.parent().map(profile_selects_fabric).transpose()?.unwrap_or(false) {
+        JarScan::FabricPack
+    } else {
+        JarScan::FabricDiscovery
+    };
     let mut selected = Vec::new();
     let mut by_id = HashMap::new();
     for path in &candidates {
         let mut file = std::fs::File::open(path)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        let Some(id) = fabric_server_id(&bytes).map_err(|err| {
+        let Some(id) = fabric_server_id(&bytes, scan).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{}: {err}", path.display()),

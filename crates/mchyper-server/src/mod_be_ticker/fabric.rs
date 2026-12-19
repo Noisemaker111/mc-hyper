@@ -21,15 +21,22 @@ impl ModBeTicker {
             .collect()
     }
 
-    pub(crate) fn load_session_jars(&mut self, paths: &[PathBuf]) -> Result<(), String> {
+    pub(crate) fn load_session_jars(
+        &mut self,
+        paths: &[PathBuf],
+        discovered_fabric: bool,
+    ) -> Result<(), String> {
         let mut application = Vec::new();
         let mut main = Vec::new();
         let mut server = Vec::new();
         for path in paths {
             let bytes = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
-            match mchyper_mmt::dep_graph::fabric_server(&bytes)
-                .map_err(|err| format!("{}: {err}", path.display()))?
-            {
+            let plan = if discovered_fabric {
+                mchyper_mmt::dep_graph::selected_fabric_server(&bytes).map(Some)
+            } else {
+                mchyper_mmt::dep_graph::fabric_server(&bytes)
+            };
+            match plan.map_err(|err| format!("{}: {err}", path.display()))? {
                 None => {
                     if let Err(err) = self.load_mod_jar_bytes(&bytes) {
                         eprintln!(
@@ -88,7 +95,7 @@ fn packaged_server_session() {
         ("reduced.jar", vec!["probe:other"]),
     ] {
         let mut ticker = ModBeTicker::new();
-        ticker.load_session_jars(&[dir.join(file)]).unwrap();
+        ticker.load_session_jars(&[dir.join(file)], false).unwrap();
         let receipt = ticker.run_loaded_mod_initializers();
         assert_eq!(receipt.clinits_attempted, 0);
         let entries = ticker.registered_mod_entries_by_registry();
@@ -112,7 +119,7 @@ fn packaged_server_session() {
     }
     let mut broken = ModBeTicker::new();
     let err = broken
-        .load_session_jars(&[dir.join("broken.jar")])
+        .load_session_jars(&[dir.join("broken.jar")], false)
         .unwrap_err();
     assert!(err.contains("onInitialize"), "{err}");
     assert_eq!(
