@@ -4,6 +4,7 @@ import java.util.IdentityHashMap;
 import java.util.TreeSet;
 import java.nio.file.Path;
 import net.minecraft.SharedConstants;
+import net.minecraft.Util;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
@@ -68,6 +69,32 @@ public final class StackFixture {
              | (registry.registry().equals(ResourceLocation.parse("minecraft:root")) ? 64 : 0);
     }
 
+    // Observe callback order and writes even when the initializer throws.
+    public static int configure(int n) {
+        trace = 1;
+        var stack = new ItemStack(Items.PAPER, 3);
+        try {
+            if (n == 4) return Util.make((java.util.function.Supplier<ItemStack>)null).getCount();
+            if (n == 5) return Util.make(stack, null).getCount();
+            ItemStack result = Util.make(() -> {
+                trace = 10 * trace + 2;
+                stack.shrink(1);
+                if (n == 1) throw new IllegalStateException();
+                return n == 3 ? null : stack;
+            });
+            ItemStack same = Util.make(result, value -> {
+                trace = 10 * trace + 3;
+                if (value != null) value.shrink(1);
+                if (n == 2) throw new IllegalStateException();
+            });
+            return same == null ? 10 + stack.getCount() : same == stack ? stack.getCount() : -1;
+        } catch (IllegalStateException expected) {
+            return 20 + stack.getCount();
+        } catch (NullPointerException expected) {
+            return 30 + stack.getCount();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
@@ -107,6 +134,11 @@ public final class StackFixture {
         for (int n = 0; n < 3; n++) {
             int result = registryKey(n);
             rows.append("StackFixture\tregistryKey\t(I)I\t").append(n)
+                .append("\t").append(result).append("\ttrace:").append(trace).append('\n');
+        }
+        for (int n = 0; n < 6; n++) {
+            int result = configure(n);
+            rows.append("StackFixture\tconfigure\t(I)I\t").append(n)
                 .append("\t").append(result).append("\ttrace:").append(trace).append('\n');
         }
         if (args.length > 0) {
