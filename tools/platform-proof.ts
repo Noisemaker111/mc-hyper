@@ -19,12 +19,13 @@ async function pinned(pattern: RegExp) {
 }
 const base = await pinned(/^java\.base\.jmod$/);
 const dist = await pinned(/^mergetool-.*-api\.jar$/);
+const loader = await pinned(/^loader-[\d.]+\.jar$/);
 const home = dirname(dirname(base));
 assert.equal(base, join(home, "jmods", "java.base.jmod"));
 if (process.env.MCHYPER_JDK) assert.equal(resolve(process.env.MCHYPER_JDK), home, "Selected JDK differs from pack");
 const mapped = process.env.MCHYPER_MAPPED_SERVER_JAR ?? join(homedir(), ".mmt/game/1.21.1/minecraft-1.21.1-named.jar");
 assert(await Bun.file(mapped).exists(), "Missing 1.21.1 mapped server jar");
-const env = {...process.env, MCHYPER_JDK: home, MCHYPER_DIST_JAR: dist, MCHYPER_MAPPED_SERVER_JAR: mapped};
+const env = {...process.env, MCHYPER_JDK: home, MCHYPER_FML_JAR: loader, MCHYPER_DIST_JAR: dist, MCHYPER_MAPPED_SERVER_JAR: mapped};
 console.log("Using", home, "with", basename(dist));
 for (const [target, filters] of [
   [["--lib"], ["mod_shims::"]],

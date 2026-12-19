@@ -424,9 +424,10 @@ public class ServiceCalls {
         String name() default "";
         boolean enabled() default true;
         Scope scope() default Scope.WORLD;
+        Class<?> type() default Service.class;
     }
     @Setting private int amount = 73;
-    @Setting(name="custom", enabled=false, scope=Scope.LOCAL) public String title = "original";
+    @Setting(name="custom", enabled=false, scope=Scope.LOCAL, type=String[].class) public String title = "original";
     public static int fields() throws ReflectiveOperationException {
         ServiceCalls obj = ServiceCalls.class.getConstructor().newInstance();
         var count = ServiceCalls.class.getDeclaredField("amount");
@@ -438,6 +439,7 @@ public class ServiceCalls {
         var title = ServiceCalls.class.getDeclaredField("title");
         var b = title.getAnnotation(Setting.class);
         if (a.scope() != Scope.WORLD || b.scope() != Scope.LOCAL) return -5;
+        if (a.type() != Service.class || b.type() != String[].class) return -6;
         if (b.enabled() || !b.name().equals("custom") || title.get(obj) != obj.title) return -3;
         if (ServiceCalls.class.getDeclaredField("made").getAnnotation(Setting.class) != null) return -4;
         return (int)count.get(obj);
@@ -564,17 +566,35 @@ public class ServiceCalls {
     let mut declarations = ModClassLoader::new();
     register_default_mod_shims(&mut declarations);
     let mut isolated = McRuntime::new();
-    let mirror = declarations.class_object_for_name("ServiceCalls", &mut isolated).as_ref().unwrap();
+    let mirror = declarations
+        .class_object_for_name("ServiceCalls", &mut isolated)
+        .as_ref()
+        .unwrap();
     let field = JValue::Ref(isolated.heap.alloc_string("amount"));
     let lookup = "(Ljava/lang/String;)Ljava/lang/reflect/Field;";
-    assert!(declarations.invoke_virtual(mirror, "getDeclaredField", lookup, &[field], &mut isolated).is_err());
+    assert!(
+        declarations
+            .invoke_virtual(mirror, "getDeclaredField", lookup, &[field], &mut isolated)
+            .is_err()
+    );
     declarations.set_declaration_index(index.clone());
-    let handle = declarations.invoke_virtual(mirror, "getDeclaredField", lookup, &[field], &mut isolated)
-        .unwrap().unwrap().as_ref().unwrap();
+    let handle = declarations
+        .invoke_virtual(mirror, "getDeclaredField", lookup, &[field], &mut isolated)
+        .unwrap()
+        .unwrap()
+        .as_ref()
+        .unwrap();
     let ty = declarations.class_object_for_name("int", &mut isolated);
-    assert_eq!(declarations.invoke_virtual(handle, "getType", "()Ljava/lang/Class;", &[], &mut isolated), Ok(Some(ty)));
+    assert_eq!(
+        declarations.invoke_virtual(handle, "getType", "()Ljava/lang/Class;", &[], &mut isolated),
+        Ok(Some(ty))
+    );
     assert!(!declarations.ensure_class_loaded("ServiceCalls"));
-    assert!(declarations.service_providers("ServiceCalls$Service").is_empty());
+    assert!(
+        declarations
+            .service_providers("ServiceCalls$Service")
+            .is_empty()
+    );
     loader.set_application_index(index);
     loader.set_platform_index(Arc::new(PlatformClassIndex::from_jars(vec![
         home.join("jmods/java.base.jmod"),
@@ -593,16 +613,30 @@ public class ServiceCalls {
 // ---------- proofs ----------
 
 #[test]
-#[ignore = "set MCHYPER_DIST_JAR to the installed NeoForge mergetool API jar"]
+#[ignore = "use tools/platform-proof.ts with a verified NeoForge constructor run"]
 fn installed_dist_matches_constructor_and_environment() {
     let jar = PathBuf::from(std::env::var_os("MCHYPER_DIST_JAR").unwrap());
+    let fml = PathBuf::from(std::env::var_os("MCHYPER_FML_JAR").unwrap());
+    let home = PathBuf::from(std::env::var_os("MCHYPER_JDK").unwrap());
+    let tool = |name: &str| {
+        home.join("bin")
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    };
     let tree = TempTree::new("dist");
     let source = tree.path().join("DistCalls.java");
     std::fs::write(
         &source,
         r#"
 import net.neoforged.api.distmarker.Dist;
+import net.neoforged.fml.config.ModConfig;
 public class DistCalls {
+    public static int scopes() {
+        ModConfig.Type[] a = ModConfig.Type.values();
+        a[0] = ModConfig.Type.SERVER;
+        ModConfig.Type[] b = ModConfig.Type.values();
+        if (a == b || b.length != 4 || b[0] != ModConfig.Type.COMMON || b[2] != a[0]) return -1;
+        return b[0].ordinal() * 1000 + b[1].ordinal() * 100 + b[2].ordinal() * 10 + b[3].ordinal();
+    }
     public static int probe(Dist value) {
         return 100 * value.ordinal() + (value.isClient() ? 10 : 0)
              + (value.isDedicatedServer() ? 1 : 0);
@@ -610,21 +644,22 @@ public class DistCalls {
     public static void main(String[] args) {
         System.out.println(probe(Dist.CLIENT));
         System.out.println(probe(Dist.DEDICATED_SERVER));
+        System.out.println(scopes());
     }
 }"#,
     )
     .unwrap();
     assert!(
-        std::process::Command::new("javac")
+        std::process::Command::new(tool("javac"))
             .arg("-cp")
-            .arg(&jar)
+            .arg(std::env::join_paths([&jar, &fml]).unwrap())
             .arg(&source)
             .status()
             .unwrap()
             .success()
     );
-    let cp = std::env::join_paths([tree.path(), jar.as_path()]).unwrap();
-    let output = std::process::Command::new("java")
+    let cp = std::env::join_paths([tree.path(), jar.as_path(), fml.as_path()]).unwrap();
+    let output = std::process::Command::new(tool("java"))
         .arg("-cp")
         .arg(cp)
         .arg("DistCalls")
@@ -636,8 +671,8 @@ public class DistCalls {
         .lines()
         .map(|s| s.parse().unwrap())
         .collect();
-    assert_eq!(expected, [10, 101]);
-    let index = Arc::new(PlatformClassIndex::from_jars(vec![jar]));
+    assert_eq!(expected, [10, 101, 123]);
+    let index = Arc::new(PlatformClassIndex::from_jars(vec![jar, fml]));
     let dist = "net/neoforged/api/distmarker/Dist";
     let desc = "Lnet/neoforged/api/distmarker/Dist;";
     assert!(index.contains(dist));
@@ -648,6 +683,12 @@ public class DistCalls {
     loader
         .define_class_bytes(&std::fs::read(tree.path().join("DistCalls.class")).unwrap())
         .unwrap();
+    assert_eq!(
+        loader
+            .invoke_static("DistCalls", "scopes", "()I", &[], &mut rt)
+            .unwrap(),
+        Some(JValue::I32(expected[2]))
+    );
     let injected = loader
         .resolve_static_field_shim(dist, "DEDICATED_SERVER", desc, &mut rt)
         .unwrap();

@@ -16,7 +16,7 @@ mod path_operations;
 mod payload_type;
 mod platform_properties;
 mod reflected_factory;
-mod reflected_fields;
+pub(crate) mod reflected_fields;
 mod registry_set_builder;
 mod service_loader;
 mod string_construction;
@@ -12355,17 +12355,19 @@ fn register_pack4_shims(
             });
         }
     }
-    for field in ["COMMON", "CLIENT", "SERVER", "STARTUP"] {
+    let config_type = "net/neoforged/fml/config/ModConfig$Type";
+    let scopes = ["COMMON", "CLIENT", "SERVER", "STARTUP"];
+    for (ordinal, field) in scopes.into_iter().enumerate() {
         let captured = state.clone();
         let field_owned = field.to_owned();
         loader.register_static_field_factory(
-            "net/neoforged/fml/config/ModConfig$Type",
+            config_type,
             field,
             "Lnet/neoforged/fml/config/ModConfig$Type;",
             Arc::new(move |rt| {
-                let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+                let handle = rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_CONFIG_TYPE, 0);
                 let mut st = lock(&captured);
-                st.enums.insert(handle.0, (field_owned.clone(), 0));
+                st.enums.insert(handle.0, (field_owned.clone(), ordinal as i32));
                 st.object_props.entry(handle.0).or_default().insert(
                     "enum_name".to_owned(),
                     JValue::Ref(rt.heap.alloc_string(field_owned.clone())),
@@ -12374,6 +12376,16 @@ fn register_pack4_shims(
             }),
         );
     }
+    reg(loader, state, count, config_type, "ordinal", "()I", |state, _, args| {
+        let handle = recv_handle(args)?;
+        let ordinal = lock(state).enums.get(&handle.0).ok_or("unknown config type")?.1;
+        Ok(Some(JValue::I32(ordinal)))
+    });
+    reg_ctx(loader, state, count, config_type, "values", "()[Lnet/neoforged/fml/config/ModConfig$Type;", move |loader, _, rt, _| {
+        let values = scopes.map(|name| loader.resolve_static_field_shim(config_type, name, "Lnet/neoforged/fml/config/ModConfig$Type;", rt));
+        let values = values.into_iter().collect::<Option<Vec<_>>>().ok_or_else(|| "missing config type".to_owned())?;
+        Ok(Some(alloc_object_array(rt, &values)))
+    });
     reg(loader, state, count, "net/neoforged/fml/ModContainer", "registerConfig", "(Lnet/neoforged/fml/config/ModConfig$Type;Lnet/neoforged/fml/config/IConfigSpec;)V", |state, rt, args| {
         let handle = recv_handle(args)?;
         let config_type = args.get(1).copied().unwrap_or(JValue::Null);

@@ -9,7 +9,7 @@ const LOOKUP: &str = "(Ljava/lang/String;)Ljava/lang/reflect/Field;";
 const ALL: &str = "()[Ljava/lang/reflect/Field;";
 const MISSING: &str = "java/lang/NoSuchFieldException";
 
-fn field_type(desc: &str) -> Result<(&str, Option<&str>), ClassLoadError> {
+pub(crate) fn field_type(desc: &str) -> Result<(&str, Option<&str>), ClassLoadError> {
     let component = desc.trim_start_matches('[');
     let name = match component {
         "Z" => "boolean",

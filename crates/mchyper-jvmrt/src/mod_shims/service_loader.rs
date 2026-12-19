@@ -99,8 +99,14 @@ pub(super) fn register(
 ) {
     for (method, desc) in [
         ("load", "(Ljava/lang/Class;)Ljava/util/ServiceLoader;"),
-        ("load", "(Ljava/lang/Class;Ljava/lang/ClassLoader;)Ljava/util/ServiceLoader;"),
-        ("loadInstalled", "(Ljava/lang/Class;)Ljava/util/ServiceLoader;"),
+        (
+            "load",
+            "(Ljava/lang/Class;Ljava/lang/ClassLoader;)Ljava/util/ServiceLoader;",
+        ),
+        (
+            "loadInstalled",
+            "(Ljava/lang/Class;)Ljava/util/ServiceLoader;",
+        ),
     ] {
         reg_ctx(
             loader,

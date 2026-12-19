@@ -554,6 +554,8 @@ pub const SHIM_CLASS_DATA_COMPONENT_BUILDER: ClassId = ClassId(1023);
 pub const SHIM_CLASS_DATA_COMPONENT_SIMPLE_TYPE: ClassId = ClassId(1024);
 /// Deferred registry bootstrap record.
 pub const SHIM_CLASS_REGISTRY_STUB: ClassId = ClassId(1026);
+/// NeoForge configuration scope.
+pub const SHIM_CLASS_CONFIG_TYPE: ClassId = ClassId(1031);
 /// Reflected declared field.
 pub const SHIM_CLASS_FIELD: ClassId = ClassId(1027);
 /// Isolated directory provider.
@@ -1213,6 +1215,7 @@ fn parse_one_annotation(
 
 #[derive(Clone, Debug, PartialEq)]
 enum AnnVal {
+    Class(String),
     Enum(String, String),
     Int(i32),
     Str(String),
@@ -1240,7 +1243,8 @@ fn parse_element_value(
                 _ => None,
             }
         }
-        b'D' | b'F' | b'J' | b'c' => {
+        b'c' => Some(AnnVal::Class(cp_utf8(cp, cur.u16().ok()?).ok()?)),
+        b'D' | b'F' | b'J' => {
             let _ = cur.u16().ok()?;
             Some(AnnVal::Other)
         }
@@ -2067,6 +2071,7 @@ impl ModClassLoader {
             SHIM_CLASS_DATA_COMPONENT_BUILDER => "net/minecraft/core/component/DataComponentType$Builder",
             SHIM_CLASS_DATA_COMPONENT_SIMPLE_TYPE => "net/minecraft/core/component/DataComponentType$Builder$SimpleType",
             SHIM_CLASS_REGISTRY_STUB => "net/minecraft/core/RegistrySetBuilder$RegistryStub",
+            SHIM_CLASS_CONFIG_TYPE => "net/neoforged/fml/config/ModConfig$Type",
             SHIM_CLASS_FIELD => "java/lang/reflect/Field",
             SHIM_CLASS_DIRECTORY_PROVIDER => "java/nio/file/spi/FileSystemProvider",
             SHIM_CLASS_DIRECTORY_ATTRIBUTES => "java/nio/file/attribute/BasicFileAttributes",
@@ -3703,6 +3708,7 @@ impl ModClassLoader {
             SHIM_CLASS_DATA_COMPONENT_BUILDER => &["net/minecraft/core/component/DataComponentType$Builder"],
             SHIM_CLASS_DATA_COMPONENT_SIMPLE_TYPE => &["net/minecraft/core/component/DataComponentType$Builder$SimpleType", "net/minecraft/core/component/DataComponentType"],
             SHIM_CLASS_REGISTRY_STUB => &["net/minecraft/core/RegistrySetBuilder$RegistryStub"],
+            SHIM_CLASS_CONFIG_TYPE => &["net/neoforged/fml/config/ModConfig$Type", "java/lang/Enum"],
             SHIM_CLASS_FIELD => &["java/lang/reflect/Field", "java/lang/reflect/AccessibleObject", "java/lang/reflect/Member", "java/lang/reflect/AnnotatedElement"],
             SHIM_CLASS_DIRECTORY_PROVIDER => &["java/nio/file/spi/FileSystemProvider"],
             SHIM_CLASS_DIRECTORY_ATTRIBUTES => &["java/nio/file/attribute/BasicFileAttributes"],
@@ -4366,6 +4372,21 @@ impl ModClassLoader {
                 return Ok(Some(self.class_object_for_name(concrete, rt)));
             }
             if let Some(value) = values.get(name) {
+                if let AnnVal::Class(desc) = value && descriptor == "()Ljava/lang/Class;" {
+                    let desc = desc.clone();
+                    let (class, component) = if desc == "V" {
+                        ("void", None)
+                    } else {
+                        crate::mod_shims::reflected_fields::field_type(&desc)?
+                    };
+                    if let Some(name) = component
+                        && !matches!(name, "java/lang/String" | "java/lang/Object" | "java/lang/Class")
+                        && self.declared_class(name).is_none()
+                    {
+                        return Err(self.implicit_exception("java/lang/TypeNotPresentException", rt));
+                    }
+                    return Ok(Some(self.class_object_for_name(class, rt)));
+                }
                 if let AnnVal::Enum(ty, constant) = value
                     && descriptor.strip_prefix("()") == Some(ty.as_str())
                 {
