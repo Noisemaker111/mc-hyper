@@ -314,9 +314,11 @@ fn synthetic_multi_class_jar_call_census_and_coverage_math() {
     assert!(summary.len() < 2048, "summary stays <2KB: {}", summary.len());
 
     // Coverage math: 2 of 3 covered, game call missing.
-    let implemented: HashSet<(String, String)> = [
-        ("java/util/HashMap".to_owned(), "put".to_owned()),
-        ("java/lang/String".to_owned(), "length".to_owned()),
+    let implemented: HashSet<(String, String, String)> = [
+        ("java/util/HashMap".to_owned(), "put".to_owned(), hashmap.descriptor.clone()),
+        ("java/lang/String".to_owned(), "length".to_owned(), length.descriptor.clone()),
+        (game.owner.clone(), game.name.clone(), "()I".to_owned()),
+        (game.owner.clone(), "wrong".to_owned(), game.descriptor.clone()),
     ]
     .into_iter()
     .collect();
@@ -335,7 +337,7 @@ fn synthetic_multi_class_jar_call_census_and_coverage_math() {
     assert_eq!(none.missing_methods, 3);
     assert_eq!(none.coverage_pct, 0.0);
     let mut full = implemented.clone();
-    full.insert(("net/minecraft/world/level/Level".to_owned(), "getBlockState".to_owned()));
+    full.insert(("net/minecraft/world/level/Level".to_owned(), "getBlockState".to_owned(), game.descriptor.clone()));
     let all = compute_shim_coverage(&via_jar, &full);
     assert_eq!(all.covered_methods, 3);
     assert_eq!(all.missing_methods, 0);

@@ -1,5 +1,22 @@
 # MC Hyper performance ledger
 
+## Compiled compatibility tooling, 2026-12-18
+
+24 verified server path requests took 13.27 s individually and 0.520 s in one batch on Windows. Client requests took 16.81 s and 0.606 s. This measures planning against an existing pinned 1.21.1 run, including a fresh graph per batch. It excludes fixture generation, compilation and gameplay.
+
+Run `bun tools/api-bench.ts RUN SIDE` for each side. It selects 24 different real handler roots with declared callees and compares serialized route, binding and plan hashes. It records wall time, CPU seconds, peak process memory, table bytes and output bytes in `api-bench.jsonl`. The workers use separate processes. The individual worker issues the same requests sequentially using the single-request API.
+
+| Stage | Individual | Batch | Evidence |
+| --- | --- | --- | --- |
+| Server plans | 13.27 s, 16.69 CPU s | 0.520 s, 0.515 CPU s | 69,722 identical bytes, 25.5× |
+| Client plans | 16.81 s, 20.14 CPU s | 0.606 s, 0.687 CPU s | 66,746 identical bytes, 27.8× |
+
+A verified batch must hash both tables and the jar. Rebuilding the graph per request was a choice. Reading each table once reduces the server table input from 2,647,137,288 to 110,297,387 bytes and the client from 3,418,502,928 to 142,437,622. One graph read is the floor for this design. These are logical input bytes, independent of OS caching.
+
+The separate `bun tools/api-demand.ts JAR_DIRECTORY` scan of 494 copied jars took 65.94 s cold and 4.44 s to verify the unchanged inputs and outputs. The comparison includes Cargo and JDK startup. The second run avoided extraction and aggregation. A changed archive requires resolving the combined hierarchy again. The warm time does not apply to changed inputs. No game or loader started.
+
+## Game benchmarks
+
 The number Jon feels: **server tick time (MSPT p95/p99) under real load**, with TPS held at 20 and zero parity differences. Secondary: RAM, GC pause ms, CPU-seconds per tick, chunk-send latency to a moving player, bytes on the wire.
 
 `bun tools/bench.ts` writes one JSONL line per stage per run under `results/`; `bun tools/bench.ts report` prints the latest run and its diff against the previous one.

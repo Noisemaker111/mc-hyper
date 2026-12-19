@@ -1,4 +1,27 @@
-# Stock API comparison
+# Shared compatibility workflow
+
+Start with `bun tools/api-demand.ts JAR_OR_DIRECTORY ...` using JDK 25, Cargo and Bun.
+Supply compiled artifacts in the same runtime namespace. Directory inputs
+select top-level jars. Pass nested or remapped dependencies explicitly.
+Never mix client and server definitions in one run. No game process starts.
+
+## Choose a shared gap
+
+- `inputs.tsv` records each distinct jar by SHA-256. `demand.tsv` groups exact owner, name and descriptor across ordinary calls, field access, bootstrap methods and lambda implementation handles. Rank by independent jars, then distinct caller methods. These are static sites, not invocation frequencies.
+- `registered` means an exact default Rust method, static field factory or built-in bootstrap key exists. `declared` includes inherited and abstract declarations. `ambiguous` marks duplicate definitions. `external` means class inputs are missing. `unresolved` means no declaration was found in the supplied hierarchy. None proves a working binding. Verify access, actual receiver, side and loader transformations before attributing a failure.
+- `dynamic.tsv` records dynamic sites and lambda targets. `possible.tsv` lists candidate virtual and interface declarations by signature. Treat both as leads only. Reflection, generated code, duplicate class precedence and runtime mixins can change dispatch. Keep unknowns visible.
+- A cache hit verifies the ordered jar hashes, extractor source, JDK version, current Rust registry and saved report hashes. Changing the jar set reuses unchanged per-jar facts and resolves the combined hierarchy again. A corrupted report fails closed. Keep generated artifacts in the ignored local run directory.
+- Compare one common mechanism across independent consumers. An isolated method comparison is cheaper and more specific than launching a pack. A full pack is reserved for a question that depends on actual integration or player acceptance.
+
+## Execute matching bytecode
+
+`bun tools/compiled-proof.ts` compiles callback fixtures, runs the same classes in the JDK and Rust loader, and checks state across calls. The controls change one answer, split the hierarchy across two jars, check a wrong overload and damage a cached report. The Rust class loader uses production shims. This does not verify the separate native compiler.
+
+`bun tools/compiled-proof.ts RUN SIDE` adds a verified 1.21.1 client or server jar. The extractor copies eligible self-contained static integer method bodies into an isolated class. It excludes calls, field access, exceptions and unsupported operations. Inspect `origins.tsv` for the original signatures and `calls.tsv` for inputs and Java results. A passing replay covers only those inputs. Expand shared instruction or argument families with controls. Avoid adding one test per mod.
+
+For many existing mapped call paths, use `bun tools/api-path.ts RUN SIDE --batch requests.json`. Supply a JSON array of objects with `from`, `to` and optional `action`. One batch builds one graph. Any action requires a verified replay and intact jar and tables. Direct paths exclude dynamic calls. Use the compiled demand output for candidate dispatch. `bun tools/api-bench.ts RUN SIDE` checks identical results on distinct packet callers and records timings in the run directory.
+
+## Stock API comparison
 
 Run `bun tools/product.ts api` on the three sibling trunks with JDK 25, Rust, Bun,
 the MMT porter dependencies and the official 1.21.1 jars and mappings in
@@ -105,7 +128,7 @@ bun tools/api-path.ts $run server ServerGamePacketListenerImpl.handleContainerCl
 A null binding means no direct comparison. Ambiguous names require the full
 signature. The query excludes dynamic call sites and field references.
 
-For independent investigations, append `--plan` and the exact player action.
+For diagnostics on a single direct path, append `--plan` and the exact player action.
 
 ```powershell
 bun tools/api-path.ts $run server ServerGamePacketListenerImpl.handleContainerClick 'net/minecraft/world/inventory/Slot.safeInsert:(Lnet/minecraft/world/item/ItemStack;I)Lnet/minecraft/world/item/ItemStack;' --plan 'Pick up a partial stack with an occupied cursor'
@@ -114,8 +137,7 @@ bun tools/api-path.ts $run server ServerGamePacketListenerImpl.handleContainerCl
 This checks the replay receipt, index and jar before returning one candidate
 research task per unbound signature on the path. Use the same host as the
 evidence directory. Each task includes the obfuscated JVM descriptor and
-`javap` arguments. Keep the evidence local. Dispatch only independent tasks
-that affect the action, skipping any already claimed. The lead resolves
+`javap` arguments. Keep the evidence local. Group results by shared behavior before assigning work. The lead resolves
 unknown declarations in `unresolved` and reviews the scope of existing
 bindings. A fixture proposal still needs a stock comparison and failing
 control before it can count as verified.

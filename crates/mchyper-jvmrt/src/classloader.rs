@@ -1569,6 +1569,20 @@ pub struct ModClassLoader {
     total_exec_steps: u64,
 }
 
+/// Descriptors from javap -s for the bootstraps handled by ModClassLoader.
+/// A constant-pool entry alone does not mean that the call site ran.
+pub fn bootstrap_keys() -> impl Iterator<Item = (String, String, String)> {
+    let prefix = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;";
+    let varargs = format!("{prefix}[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;");
+    [
+        ("java/lang/invoke/LambdaMetafactory", "metafactory", format!("{prefix}Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;")),
+        ("java/lang/invoke/LambdaMetafactory", "altMetafactory", varargs.clone()),
+        ("java/lang/invoke/StringConcatFactory", "makeConcatWithConstants", format!("{prefix}Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;")),
+        ("java/lang/runtime/ObjectMethods", "bootstrap", "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/TypeDescriptor;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;".into()),
+        ("java/lang/runtime/SwitchBootstraps", "typeSwitch", varargs),
+    ].into_iter().map(|(owner, name, desc)| (owner.to_owned(), name.to_owned(), desc))
+}
+
 impl ModClassLoader {
     /// Creates an empty loader.
     pub fn new() -> Self {
@@ -1902,6 +1916,11 @@ impl ModClassLoader {
             }
         }
         (ok, skipped)
+    }
+
+    /// Structural inventory only. Listing factories must not initialize fields.
+    pub fn registered_static_field_keys(&self) -> impl Iterator<Item = (String, String, String)> + '_ {
+        self.static_field_shims.keys().cloned()
     }
 
     /// Every registered shim key `(owner, name, descriptor)`, sorted,

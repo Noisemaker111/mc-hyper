@@ -5,20 +5,22 @@ Build one Minecraft experience in Rust across every Java Edition version. A play
 ## Start here
 
 - Run `bun tools/product.ts` from the server root. Check branches, local edits and the actual MMT consumers. Each folder has its own Git history and local instructions.
-- Read `NORTH_STAR.md` for the next player action. Pick the earliest failing boundary and capture a minimal reproduction against stock before changing it.
+- Read `NORTH_STAR.md` for player acceptance. Run `bun tools/api-demand.ts JAR_OR_DIRECTORY` on compiled inputs and `bun tools/compiled-proof.ts` for the isolated comparison. Reuse a verified run with `bun tools/compiled-proof.ts RUN SIDE` as described in `docs/api-parity.md`.
 - Run `bun tools/product.ts check` for component regressions and `bun tools/product.ts proof` for client gaps. Report the furthest action observed, the first divergence and the evidence that would distinguish the remaining explanations.
 
-## Keep the same destination
+## Compatibility first
 
-- Easy installation and rollback are part of gameplay acceptance. Follow the drop-in checks in `NORTH_STAR.md`. Defer tuning until compatibility and gameplay are substantially complete, except when performance blocks use or testing.
-- At handoff, leave a runnable reproduction with pinned inputs, the last passing player action, first failure and next test. Use the regression test and commit message to preserve why an approach failed.
-- Change course when a stock comparison or a real constraint disproves the current approach. State what changed, which evidence survives and how the new approach reaches the same player action. Bring product tradeoffs to Jon.
+- Group callers by shared compiler, runtime or API behavior. Rank gaps by distinct dependent jars and callers. Fix the shared mechanism and test independent callers. Never implement a mod by name, add a special case for a sample pack or march through mods one by one.
+- Use original bytecode as the reference. Compare isolated calls on the same inputs in Java and Rust, including mutated state, exceptions and callbacks where relevant. Include a failing control. A matching class, registration, possible target, stub or skipped call proves no behavior.
+- Index unchanged inputs once and batch comparisons. Keep unknown dispatch and untested behavior visible. Measure tooling cost with equivalent outputs. Defer gameplay performance work until compatibility works.
+- A stock ATM10 launch is never a prerequisite. Avoid recurring full-pack runs. Use a disposable integrated run only for a specific unresolved interaction or final player acceptance, including normal installation and rollback.
+- Leave pinned inputs, the first divergence, the last proven action and a test that distinguishes the remaining explanations. Preserve counterexamples with their tests.
 
 ## Parallel work
 
 - Before substantial implementation, identify the player action, first unknown and proof that would resolve it. Use parallel subagents for independent investigations, fixtures and tests while the lead tackles the blocking decision. Keep dependent work inline until its prerequisite is proven. Check active assignments first. Use `delegate_task` with automatic routing and no model picks.
-- For API gaps, reuse the pinned run and generate briefs with `bun tools/api-path.ts RUN SIDE FROM TO --plan "player action"` (see `docs/api-parity.md`). Dispatch only relevant, unclaimed signatures. For other work use the same Goal, Inputs, Ownership, Proof and Stop fields. Assign one discriminating comparison per worker. Give editors disjoint paths in separate worktrees. Never give a worker an entire gameplay system.
-- Accept a result only with a reproducible observation and a control or a precise blocker. Reuse that evidence, resolve conflicts centrally and assign the next unlocked comparison. One owner integrates shared bindings and runs the combined stock comparison. Reserve a single owner per desktop, build directory and writable save. Record which gaps closed, required rework or remain blocked. Only the integrated live run proves the player action.
+- Use one pinned index. Group `tools/api-path.ts` results by behavior. Assign one unclaimed comparison per worker with Goal, Inputs, Ownership, Proof and Stop. Give editors disjoint paths in separate worktrees. Never give a worker an entire gameplay system.
+- Accept a result only with a reproducible observation and a control or a precise blocker. One owner integrates shared bindings and runs the combined bytecode comparison. Reserve a single owner per desktop, build directory and writable save. Only the integrated live run proves the player action.
 
 ## Ownership
 

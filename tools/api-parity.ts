@@ -177,3 +177,9 @@ const horizon = execute(resolve(root, "../mc-client-hyper"), "cargo", "run", "--
 console.log(horizon);
 await Bun.write(join(run, "verified.json"), JSON.stringify({...report, hash, result, horizon,
   quickHash, remainderHash, gridHash, grids: 19764, transferHash, transfers: cases.length, control: "wrong output rejected"}, null, 2));
+
+// Use the receipt above for the independent compiled-call comparison.
+// Its scope is separate from the inventory fixtures in verified.json.
+for (const side of ["client", "server"]) {
+  console.log(execute(root, "bun", "tools/compiled-proof.ts", run, side));
+}

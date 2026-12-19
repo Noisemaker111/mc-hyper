@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathBetween, queryPath } from "../api-path.ts";
+import { pathBetween, queryBatch, queryPath } from "../api-path.ts";
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 const start = "stock/A.click:()V";
@@ -60,10 +60,16 @@ test("briefs require intact verified inputs and exclude bound or unresolved meth
       for (const label of ["Goal:", "Inputs:", "Ownership:", "Proof:", "Stop:"])
         expect(task.task).toContain(label);
     }
+    const batch = () => queryBatch(dir, "server", [
+      {from: start, to: end}, {from: "A.click", to: end, action: "place one"},
+    ]);
+    expect(await batch()).toEqual([route, result]);
     await write(jar, "other");
+    await expect(batch()).rejects.toThrow("Changed stock jar");
     await expect(plan()).rejects.toThrow("Changed stock jar");
     await write("server/references.tsv", refs + "\n");
     await expect(plan()).rejects.toThrow("Changed stock evidence");
+    await expect(batch()).rejects.toThrow("Changed stock evidence");
   } finally {
     rmSync(dir, {recursive: true, force: true});
   }

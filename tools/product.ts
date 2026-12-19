@@ -33,6 +33,7 @@ for (const [label, dir] of [["Server", server], ["Client", client]]) {
   ).map((p: {name:string}) => p.name);
   console.log(label, "direct mmt-layer dependencies:", consumers.join(", ") || "NONE (integration gap)");
 }
+console.log("api-demand.ts JARS = ranked compiled dependencies | compiled-proof.ts [RUN SIDE] = Java/Rust replay");
 console.log("api = stock method inventory and differential tests | check = component tests | proof = client gaps");
 if (failed) process.exit(1);
 
@@ -46,6 +47,8 @@ function run(cwd:string, ...cmd:string[]) {
 }
 if (mode === "check") {
   run(server, "bun", "run", "test:fast");
+  run(server, "bun", "tools/compiled-proof.ts");
+  run(server, "cargo", "test", "--locked", "-p", "mchyper-ir", "--test", "call_census_proof");
   run(server, ...(which("compute") ? ["compute", "cargo"] : ["cargo"]),
     "test", "-p", "mchyper-server", "--no-fail-fast", "--lib", "--test", "live_survival_loop_e2e", "--test", "pack_gap_census_proof");
   run(mmt, "cargo", "test", "--manifest-path", "crates/mmt-layer/Cargo.toml");

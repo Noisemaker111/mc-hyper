@@ -18,7 +18,7 @@ Start with 1.21.1 and a disposable world because the original server has a recor
 1. Pin both builds, game version, loader, seed and MMT knowledge fingerprint. Compare one version-sensitive registry entry in both processes. Change the source fixture and require both results to change or reject the mismatch.
 2. Join stock from the fork and join our server from stock separately. Record the first packet or registry difference. A matching bug in two Rust implementations can look like success.
 3. Join the Rust pair on a desktop, move, craft, place a block, save, restart and reconnect. Compare inventory and block state with stock and retain a screenshot plus the save and packet evidence.
-4. Repeat with one mod whose behavior is visible on both sides. Verify its effect disappears when removed. Expand one dimension at a time to another version, loader, then a real pack.
+4. Verify a shared modded behavior on both sides with an absent-provider control. Use these desktop checks for integration and acceptance. Drive daily work from compiled API comparisons across callers, versions and loaders. A stock ATM10 launch is unnecessary.
 
 ## What counts
 
@@ -26,4 +26,4 @@ A version claim covers only the tested combination and action. Keep receipts wit
 
 ## When to optimize
 
-Schedule the performance pass once ordinary installation, gameplay, mod behavior, persistence and rollback work across the intended compatibility range. Until then, fix a slowdown only when it prevents use or verification. Record the blocked action and stop tuning when it works. Later, compare equal workloads against stock with the same behavior and saves.
+Measure development tools now against identical inputs and outputs. Defer gameplay tuning until compatibility, ordinary installation, persistence and rollback work. Compare equivalent workloads and saves.

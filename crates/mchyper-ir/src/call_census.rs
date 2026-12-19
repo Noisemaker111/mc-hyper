@@ -310,19 +310,21 @@ impl JarCallCensus {
     }
 }
 
-/// Computes shim coverage: a method counts as covered when the implemented
-/// set contains `(owner, name)`. For caller convenience the fully qualified
-/// spellings `(owner.name, descriptor)` and `(owner, descriptor)` are also
-/// accepted as keys for the same method.
+/// Count exact registrations only. A matching overload or another member of
+/// the same class is no evidence that a particular JVM reference can bind.
 pub fn compute_shim_coverage(
     census: &JarCallCensus,
-    implemented_methods: &HashSet<(String, String)>,
+    implemented_methods: &HashSet<(String, String, String)>,
 ) -> ShimCoverageReport {
     let total_external_methods = census.external_methods.len();
     let mut missing: Vec<ExternalSymbolRef> = Vec::new();
     let mut covered_methods = 0usize;
     for symbol in &census.external_methods {
-        if is_implemented(symbol, implemented_methods) {
+        if implemented_methods.contains(&(
+            symbol.owner.clone(),
+            symbol.name.clone(),
+            symbol.descriptor.clone(),
+        )) {
             covered_methods += 1;
         } else {
             missing.push(symbol.clone());
@@ -341,11 +343,4 @@ pub fn compute_shim_coverage(
         coverage_pct,
         top_missing: missing,
     }
-}
-
-fn is_implemented(symbol: &ExternalSymbolRef, implemented: &HashSet<(String, String)>) -> bool {
-    let qualified = format!("{}.{}", symbol.owner, symbol.name);
-    implemented.contains(&(symbol.owner.clone(), symbol.name.clone()))
-        || implemented.contains(&(qualified, symbol.descriptor.clone()))
-        || implemented.contains(&(symbol.owner.clone(), symbol.descriptor.clone()))
 }
