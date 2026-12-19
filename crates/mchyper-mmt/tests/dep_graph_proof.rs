@@ -544,7 +544,7 @@ fn fabric_discovery_rejects_malformed_descriptors_without_changing_explicit_jars
 
 #[cfg(any(unix, windows))]
 #[test]
-fn fabric_discovery_skips_linked_files_and_refuses_a_symlinked_mods_directory() {
+fn fabric_discovery_accepts_regular_hardlinks_but_does_not_follow_symlinks() {
     let root = temp_root("links");
     let mods = root.join("mods");
     fs::create_dir_all(&mods).unwrap();
@@ -567,6 +567,6 @@ fn fabric_discovery_skips_linked_files_and_refuses_a_symlinked_mods_directory() 
             );
         }
     }
-    assert_eq!(discover_fabric_server_jars(&mods).unwrap(), [local]);
+    assert_eq!(discover_fabric_server_jars(&mods).unwrap(), [mods.join("linked.jar"), local]);
     fs::remove_dir_all(root).unwrap();
 }

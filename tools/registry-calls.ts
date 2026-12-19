@@ -13,7 +13,8 @@ function run(cwd: string, ...cmd: string[]) {
 const replay = Bun.argv.indexOf("--replay");
 const inventory = Bun.argv.includes("--inventory");
 const stacks = inventory || Bun.argv.includes("--client-stacks");
-const fabric = Bun.argv.includes("--fabric") || Bun.argv.includes("--server-session") || replay >= 0 || stacks;
+const discovery = Bun.argv.includes("--discovery");
+const fabric = discovery || Bun.argv.includes("--fabric") || Bun.argv.includes("--server-session") || replay >= 0 || stacks;
 const client = resolve(root, "../mc-client-hyper");
 mkdirSync(join(root, ".runs"), {recursive:true});
 if (replay >= 0) assert(Bun.argv[replay+1], "expected a trusted Fabric run directory");
@@ -135,6 +136,17 @@ async function serverSession() {
   return [receipt];
 }
 
+async function serverDiscovery() {
+  if (!discovery) return [];
+  const result = await execute(root, ["cargo", "test", "--locked", "-p", "mchyper-server",
+    "--test", "fabric_discovery", "--", "--ignored", "--nocapture"],
+    {...process.env, MCHYPER_REGISTRY_JARS: packaged});
+  assert.equal(result.code, 0, result.stderr + result.stdout);
+  const receipt = result.stdout.split(/\r?\n/).find(s => s.startsWith("Pack discovery matched"));
+  assert(receipt, result.stdout);
+  return [receipt];
+}
+
 async function serverChecks() {
   const exe = await build(root, "-p", "mchyper-jvmrt", "-p", "mchyper-aot", "--example", "compiled_calls", "--example", "native_calls");
   const programs = ["compiled_calls", "native_calls"].map(exe);
@@ -146,10 +158,10 @@ async function serverChecks() {
     assert.match(result.stderr, /FieldNotFound.*class_7923.*field_41178/);
   });
   const linked = programs.map(bin => capture(packaged, bin, "--intermediary", table, cases, ...classes));
-  const [results, packagedResults, session] = await Promise.all([
-    Promise.all(named), Promise.all(linked), serverSession(), Promise.all(absent),
+  const [results, packagedResults, session, selection] = await Promise.all([
+    Promise.all(named), Promise.all(linked), serverSession(), serverDiscovery(), Promise.all(absent),
   ]);
-  return [...results, ...packagedResults.map(line => "packaged " + line), ...session];
+  return [...results, ...packagedResults.map(line => "packaged " + line), ...session, ...selection];
 }
 
 async function clientChecks() {

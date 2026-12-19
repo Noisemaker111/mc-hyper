@@ -892,6 +892,25 @@ fn run_serve_pack(
             libs_dirs,
         );
     }
+    let options = DropInOptions {
+        bind_override: bind_override.map(str::to_string),
+        world_override: world_override.map(PathBuf::from),
+        aot_compile_limit: aot_limit,
+        sync_content,
+        save_world,
+        platform_lib_dirs: libs_dirs,
+        ..DropInOptions::default()
+    };
+    match mchyper_server::pack_runner::start_if_fabric_pack(pack_dir, options) {
+        Ok(Some(session)) => {
+            return finish_dropin_session(session, pack_dir, max_ticks, None, rcon_config);
+        }
+        Ok(None) => {}
+        Err(error) => {
+            eprintln!("mchyper-server failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
     if rcon_config.is_some() {
         return usage_error("--rcon-password requires --vanilla");
     }

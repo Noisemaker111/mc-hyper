@@ -1359,7 +1359,7 @@ fn fabric_server_id(jar: &[u8]) -> Result<Option<String>, String> {
     Ok(Some(id.to_owned()))
 }
 
-/// Select direct, unlinked Fabric server jars in filename order, including
+/// Select direct, regular Fabric server jars in filename order, including
 /// libraries with no entrypoints. A missing mods directory is an empty set.
 /// Invalid descriptors and conflicting server IDs fail the whole discovery.
 pub fn discover_fabric_server_jars(mods_dir: &Path) -> io::Result<Vec<PathBuf>> {
@@ -1393,14 +1393,6 @@ pub fn discover_fabric_server_jars(mods_dir: &Path) -> io::Result<Vec<PathBuf>> 
     let mut by_id = HashMap::new();
     for path in &candidates {
         let mut file = std::fs::File::open(path)?;
-        #[cfg(unix)]
-        if std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) != 1 {
-            continue;
-        }
-        #[cfg(windows)]
-        if has_hard_links(&file)? {
-            continue;
-        }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let Some(id) = fabric_server_id(&bytes).map_err(|err| {
@@ -1425,44 +1417,6 @@ pub fn discover_fabric_server_jars(mods_dir: &Path) -> io::Result<Vec<PathBuf>> 
         selected.push(path.clone());
     }
     Ok(selected)
-}
-
-// Windows MetadataExt::number_of_links is unstable on our Rust toolchain.
-#[cfg(windows)]
-fn has_hard_links(file: &std::fs::File) -> io::Result<bool> {
-    use std::os::windows::io::{AsRawHandle, RawHandle};
-    #[repr(C)]
-    #[derive(Default)]
-    struct FileStandardInfo {
-        allocation_size: i64,
-        end_of_file: i64,
-        number_of_links: u32,
-        delete_pending: u8,
-        directory: u8,
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileInformationByHandleEx(
-            file: RawHandle,
-            class: i32,
-            info: *mut FileStandardInfo,
-            size: u32,
-        ) -> i32;
-    }
-    let mut info = FileStandardInfo::default();
-    // SAFETY: the borrowed file keeps the handle live. Class 1 writes FILE_STANDARD_INFO.
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            1,
-            &mut info,
-            size_of::<FileStandardInfo>() as u32,
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(info.number_of_links != 1)
 }
 
 fn nodes_from_descriptor_texts(entries: &[(String, Vec<u8>)]) -> Vec<ModNode> {

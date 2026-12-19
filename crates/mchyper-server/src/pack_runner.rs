@@ -1229,12 +1229,11 @@ pub struct DropInVanillaOptions {
     /// breaks and places (`--save-world`). Default `false` (strictly
     /// read-only).
     pub save_world: bool,
-    /// Mod `.jar` paths loaded on startup into the live block-entity
-    /// ticker (`ModBeTicker`). Empty by default.
+    /// Explicit application jars replace automatic Fabric discovery in mods/.
     pub mod_jars: Vec<PathBuf>,
     /// Directories of jars indexed lazily by `PlatformClassIndex` so
     /// unshimmed sibling mod and platform library classes lift on demand.
-    /// Empty by default; pack boots also add `<pack_dir>/mods`.
+    /// Explicit jar mode also indexes siblings in `<pack_dir>/mods`.
     pub platform_lib_dirs: Vec<PathBuf>,
 }
 
@@ -1282,12 +1281,11 @@ pub struct DropInOptions {
     pub auto_map_limit: usize,
     /// Opt-in background live tick interval in milliseconds (`None` = disabled).
     pub live_tick_interval_ms: Option<u64>,
-    /// Mod `.jar` paths loaded on startup into the live block-entity
-    /// ticker (`ModBeTicker`). Empty by default.
+    /// Explicit application jars replace automatic Fabric discovery in mods/.
     pub mod_jars: Vec<PathBuf>,
     /// Directories of jars indexed lazily by `PlatformClassIndex` so
     /// unshimmed sibling mod and platform library classes lift on demand.
-    /// Empty by default; pack boots also add `<pack_dir>/mods`.
+    /// Explicit jar mode also indexes siblings in `<pack_dir>/mods`.
     pub platform_lib_dirs: Vec<PathBuf>,
 }
 
@@ -1727,6 +1725,41 @@ fn start_dropin_core(
     dir: &Path,
     options: DropInOptions,
 ) -> Result<DropInVanillaSession, String> {
+    let selection = if options.mod_jars.is_empty() {
+        Some(discover_server_jars(dir)?)
+    } else {
+        None
+    };
+    start_selected_pack(dir, options, selection)
+}
+
+fn discover_server_jars(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mods = dir.join("mods");
+    mchyper_mmt::dep_graph::discover_fabric_server_jars(&mods)
+        .map_err(|error| format!("Fabric discovery in {}: {error}", mods.display()))
+}
+
+/// A bare pack launch otherwise serves the legacy protocol. Select the
+/// Minecraft session when an installed server-side Fabric jar requires it.
+pub fn start_if_fabric_pack(
+    dir: &Path,
+    options: DropInOptions,
+) -> Result<Option<DropInVanillaSession>, String> {
+    if !options.mod_jars.is_empty() {
+        return start_dropin_core(dir, options).map(Some);
+    }
+    let selection = discover_server_jars(dir)?;
+    if selection.is_empty() {
+        return Ok(None);
+    }
+    start_selected_pack(dir, options, Some(selection)).map(Some)
+}
+
+fn start_selected_pack(
+    dir: &Path,
+    options: DropInOptions,
+    discovered: Option<Vec<PathBuf>>,
+) -> Result<DropInVanillaSession, String> {
     let multiplayer_visibility = options.multiplayer_visibility;
     let cache_dir = options.aot_cache_dir.unwrap_or_else(|| {
         let default = PathBuf::from(".runs/aot-cache");
@@ -1872,8 +1905,15 @@ fn start_dropin_core(
     {
         extra_platform_dirs.push(jmods);
     }
-    let platform_lib_dirs =
+    let mut platform_lib_dirs =
         mchyper_jvmrt::platform_loader::discover_pack_class_dirs(dir, &extra_platform_dirs);
+    // Do not let lazy linkage reach excluded client classes or disabled
+    // subfolders through a second recursive index of the same mods folder.
+    if discovered.is_some() {
+        let mods = dir.join("mods");
+        platform_lib_dirs.retain(|path| path != &mods);
+    }
+    let mod_jars = discovered.unwrap_or(options.mod_jars);
     let config = VanillaSessionConfig {
         mod_payloads: Vec::new(),
         bind_addr: options.bind_override.unwrap_or_else(|| {
@@ -1892,7 +1932,7 @@ fn start_dropin_core(
         multiplayer_visibility,
         live_tick_interval_ms: options.live_tick_interval_ms,
         survival_broadcasts: false,
-        mod_jars: options.mod_jars.clone(),
+        mod_jars: mod_jars.clone(),
         platform_lib_dirs,
         extra_server_configs,
     };
@@ -1924,6 +1964,6 @@ fn start_dropin_core(
         auto_map_summary,
         auto_map_jsonl_path,
         auto_map_cache_hit,
-        mod_jars: options.mod_jars,
+        mod_jars,
     })
 }
