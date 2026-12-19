@@ -1,0 +1,87 @@
+import assert from "node:assert/strict";
+import {join} from "node:path";
+import {attempts, compare, platformErrors, progress, summarize, type Attempt} from "./constructor-results";
+
+const lines = (s: string) => s.split(/\r?\n/).filter(Boolean);
+const hash = (s: string) => new Bun.CryptoHasher("sha256").update(s).digest("hex");
+export const key = (r: Attempt) => r.jar + "\t" + r.owner;
+
+export async function loadRun(dir: string) {
+  const read = (name: string) => Bun.file(join(dir, name)).text();
+  const [report, inputs, libraries, selected, output, errors] = await Promise.all([
+    Bun.file(join(dir,"report.json")).json(), read("inputs.tsv"), read("libraries.tsv"),
+    read("selected.tsv"), read("attempts.tsv"), read("initializers.tsv"),
+  ]);
+  assert.equal(hash(inputs), report.inputDigest, "Changed input manifest in " + dir);
+  assert.equal(hash(libraries), report.libraryDigest, "Changed library manifest in " + dir);
+  const declarations = report.declarationDigest ? await read("declarations.tsv") : "";
+  if (declarations) assert.equal(declarations.split("\t")[0], report.declarationDigest, "Changed game pin");
+  const rows = attempts(output, lines(selected));
+  const total = lines(inputs).length;
+  const stats = progress(summarize(rows, total), platformErrors(errors, rows));
+  assert.deepEqual(stats, report.progress, "Saved observations disagree with report in " + dir);
+  return {
+    dir, rows, errors, inputs, libraries, declarations, stats,
+    mode: {interpreter: !!report.interpreter, execution: report.execution ?? "declarations", support: (report.support ?? []) as string[]},
+    focused: !!(report.smoke || report.focus || report.initializer || report.groupSummary),
+  };
+}
+
+type Run = Awaited<ReturnType<typeof loadRun>>;
+type Observed = Pick<Run, "rows" | "errors">;
+
+export function sameInputs(a: Run, b: Run) {
+  for (const name of ["inputs", "libraries", "declarations"] as const)
+    assert(a[name] === b[name], "Different " + name + " in " + b.dir);
+}
+
+// A changed failure is still a failure. Keep losses separate from newcomers
+// and compare writes to the original caller, including its overload.
+export function losses(base: Observed, run: Observed) {
+  const diff = compare(base.rows, run.rows, {before:base.errors, after:run.errors});
+  const rows = diff.changed.filter(c => (c.before === "returned" && c.after !== "returned") ||
+    (c.cleanBefore && !c.cleanAfter) || c.removedWrites?.length);
+  return {rows, returns:diff.returnToFailure, clean:diff.cleanLosses,
+    writers:diff.callersWithRemovedWrites, missing:rows.reduce((n,c) => n + (c.removedWrites?.length ?? 0), 0)};
+}
+
+export function subset(run: Observed, keys: Set<string>) {
+  const rows = run.rows.filter(r => keys.has(key(r)));
+  const errors = lines(run.errors).filter(s => keys.has(s.split("\t",2).join("\t"))).join("\n");
+  return {rows, errors};
+}
+
+// A focused result can cover only some of the suspects. An omitted caller
+// is never evidence of a recovery. Report newly introduced losses too.
+export function review(base: Observed, run: Observed, check: Observed) {
+  const seen = new Set(check.rows.map(key));
+  const original = subset(base, seen);
+  assert.equal(original.rows.length, check.rows.length, "Unknown or duplicate replay caller");
+  const prior = losses(original, subset(run, seen));
+  const now = losses(original, check);
+  const ids = (rows: typeof prior.rows) => new Set(rows.map(r => r.jar + "\t" + r.owner));
+  const oldKeys = ids(prior.rows), newKeys = ids(now.rows);
+  const resolved = [...oldKeys].filter(k => !newKeys.has(k));
+  const introduced = [...newKeys].filter(k => !oldKeys.has(k));
+  return {covered: oldKeys.size, resolved, introduced, prior, now};
+}
+
+// Use the original error text, never a mod name. Multiple losses in a
+// single family are one request. A clean return with missing writes has
+// no error to filter on, so require a complete run in that case.
+export function replayArgs(run: Pick<Run,"mode"|"dir">, diff: ReturnType<typeof losses>, demand: string, filter?: string) {
+  const patterns = new Set<string>();
+  for (const row of diff.rows) {
+    const cause = row.after === "returned" ? row.newInit?.[0] : row.after;
+    if (filter && !cause?.includes(filter)) continue;
+    assert(cause, "Lost writes without a current error require a complete comparison");
+    patterns.add(cause);
+  }
+  assert(patterns.size, "No matching regressions to replay");
+  assert(["declarations","enums"].includes(run.mode.execution), "Unknown execution scope");
+  assert(!run.mode.support.length || run.mode.execution === "enums", "Unexpected support classes");
+  return [demand, "--compare", run.dir, ...(run.mode.interpreter ? ["--interpreter"] : []),
+    ...(run.mode.execution === "enums" ? ["--execute-enums"] : []),
+    ...run.mode.support.flatMap(name => ["--support-class", name]),
+    ...[...patterns].flatMap(cause => ["--match", cause])];
+}

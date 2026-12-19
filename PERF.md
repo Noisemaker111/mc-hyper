@@ -1,5 +1,15 @@
 # MC Hyper performance ledger
 
+## Constructor regression review, 2026-12-19
+
+Five saved follow-ups took 0.658 s as separate CLI invocations and 0.162 s in one batch on Windows. The two interleaved trials ran single, batch, batch, single. Both batches matched the separate JSON reports for all five runs, including caller identities and missing registry entries. This measures local evidence review, including process launch. It excludes Rust builds, executing constructors and the time an agent takes to read the output.
+
+Run `bun run constructor-loop BASE FULL CHECK1 CHECK2` from the server checkout. Use two complete constructor captures for BASE and FULL. Supply follow-ups in any order. For example, the local test used `constructors-hHWUQJ` and `constructors-nwXDao` as inputs, then `U8vUmV`, `vmA95n`, `hrIpw5`, `WiE3oL` and `RQb0ZC` with the same prefix under `.runs`. Add `--json NEW_FILE` for all details. The command checks the saved manifests, counts and caller identities. It distinguishes untested callers from recoveries and labels changes to execution settings. A return can still be missing registrations.
+
+To execute a new comparison on trusted inputs, use `bun run constructor-loop BASE FULL --replay DEMAND`. Add `--match TEXT` to narrow the current failure signatures. This invokes the existing pack runner once with FULL's execution settings and includes other callers matching those signatures as controls. A missing write with no remaining error needs a complete replay. The ordinary review path reads saved results without opening game archives.
+
+In the three hours ending at 21:32 UTC, seven complete startup comparisons started and finished. Their internal timers totaled 1,030 s. The Rust tests accounted for 916 s, Cargo for 93 s and the remaining work for about 21 s. The main opportunity is to run fewer full comparisons between related edits. Use focused groups first, then check a complete population for regressions before accepting the batch.
+
 ## Compiled compatibility tooling, 2026-12-18
 
 24 verified server path requests took 13.27 s individually and 0.520 s in one batch on Windows. Client requests took 16.81 s and 0.606 s. This measures planning against an existing pinned 1.21.1 run, including a fresh graph per batch. It excludes fixture generation, compilation and gameplay.
