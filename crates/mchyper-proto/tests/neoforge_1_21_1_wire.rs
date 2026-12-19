@@ -421,17 +421,17 @@ fn known_registry_data_maps_roundtrip_grouped_by_registry_and_reply() {
             KnownDataMapKey {
                 registry: "minecraft:block".to_owned(),
                 id: "mymod:flammable".to_owned(),
-                synced_version: "1".to_owned(),
+                mandatory: true,
             },
             KnownDataMapKey {
                 registry: "minecraft:block".to_owned(),
                 id: "mymod:mineable".to_owned(),
-                synced_version: "2".to_owned(),
+                mandatory: false,
             },
             KnownDataMapKey {
                 registry: "minecraft:item".to_owned(),
                 id: "mymod:extra_loot".to_owned(),
-                synced_version: "1".to_owned(),
+                mandatory: true,
             },
         ],
     };
@@ -450,37 +450,30 @@ fn known_registry_data_maps_roundtrip_grouped_by_registry_and_reply() {
         Ok(KnownRegistryDataMapsPayload::default())
     );
 
-    // Exact bytes: registry count, registry, item count, id, synced version.
+    // Exact bytes: registry count, registry, item count, id, mandatory flag.
     let mut w = WireWriter::new();
     w.write_varint(1);
     w.write_string("minecraft:item");
     w.write_varint(1);
     w.write_string("mymod:extra_loot");
-    w.write_string("1");
+    w.write_bool(true);
     let one = KnownRegistryDataMapsPayload {
         data_maps: vec![KnownDataMapKey {
             registry: "minecraft:item".to_owned(),
             id: "mymod:extra_loot".to_owned(),
-            synced_version: "1".to_owned(),
+            mandatory: true,
         }],
     };
     assert_eq!(one.encode(), w.into_bytes());
 
-    // The same body travels on the reply channel unchanged, and the
-    // dedicated reply payload mirrors it.
+    // The NeoForge reply sends ids only, without the advertised mandatory flag.
     let reply = value.to_custom_payload_reply();
     assert_eq!(reply.channel, CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY);
     let frame = CustomPayloadPacket::decode(&reply.encode()).expect("reply frame");
-    assert_eq!(
-        KnownRegistryDataMapsPayload::decode(&frame.data),
-        Ok(value.clone())
-    );
     let reply_payload = KnownRegistryDataMapsReplyPayload::mirror(&value);
-    assert_eq!(reply_payload.encode(), value.encode());
-    assert_eq!(
-        KnownRegistryDataMapsReplyPayload::decode(&value.encode()),
-        Ok(reply_payload.clone())
-    );
+    assert_eq!(reply_payload.encode().len() + value.data_maps.len(), value.encode().len());
+    assert_eq!(KnownRegistryDataMapsReplyPayload::decode(&frame.data), Ok(reply_payload.clone()));
+    assert!(KnownRegistryDataMapsReplyPayload::decode(&value.encode()).is_err());
     assert_eq!(
         reply_payload.to_custom_payload().channel,
         CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY
@@ -864,12 +857,12 @@ fn invalid_identifiers_without_colon_are_rejected() {
         KnownDataMapKey {
             registry: "item".to_owned(),
             id: "mymod:extra".to_owned(),
-            synced_version: "1".to_owned(),
+            mandatory: true,
         },
         KnownDataMapKey {
             registry: "minecraft:item".to_owned(),
             id: "extra".to_owned(),
-            synced_version: "1".to_owned(),
+            mandatory: true,
         },
     ] {
         let value = KnownRegistryDataMapsPayload {

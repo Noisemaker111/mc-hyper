@@ -88,7 +88,7 @@ use mchyper_proto::neoforge_1_21_1::{
     CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED, CHANNEL_NEOFORGE_KNOWN_DATA_MAPS,
     CHANNEL_NEOFORGE_KNOWN_DATA_MAPS_REPLY, CHANNEL_NEOFORGE_NETWORK, CommonRegisterPayload,
     CommonVersionPayload, ConfigFilePayload, ConnectionProtocol, FrozenRegistryPayload,
-    FrozenRegistrySyncCompletedPayload, KnownRegistryDataMapsPayload,
+    FrozenRegistrySyncCompletedPayload,
     KnownRegistryDataMapsReplyPayload, ModdedNetworkQueryPayload,
     neoforge_1_21_1_negotiated_burst_with_configs,
 };
@@ -457,6 +457,7 @@ impl Default for VanillaSessionConfig {
 /// Settings threaded into every connection handler.
 #[derive(Debug, Clone)]
 struct SessionSettings {
+    loader_network: Option<mchyper_mmt::network::Network>,
     view_distance: i32,
     limits: Arc<ItemLimits>,
     catalog: Option<Vec<RegistryDataS2C>>,
@@ -1502,6 +1503,7 @@ impl VanillaSessionServer {
             .as_deref()
             .map(|reg| Arc::new(RecipeIndex::from_registry(reg)));
         let thread_settings = Arc::new(SessionSettings {
+            loader_network: mchyper_mmt::network::Network::load().ok(),
             view_distance,
             limits: Arc::new(limits),
             catalog,
@@ -3011,6 +3013,17 @@ fn handle_configuration_custom_payload(
             Ok(query) => {
                 conn.is_neoforge_client = true;
                 conn.neoforge_query_recv = true;
+                if let Some(network) = &settings.loader_network {
+                    for (phase, components) in &query.by_protocol {
+                        for c in components.iter().filter(|c| c.id.starts_with("neoforge:")) {
+                            if let Err(reason) = network.validate(phase.ordinal(), &c.id, &c.version, c.flow.map(|f|f.ordinal())) {
+                                if reason == "missing.client.server" && c.optional { continue; }
+                                trace_wire(format!("NeoForge negotiation failed: {} {}", reason, c.id));
+                                return false;
+                            }
+                        }
+                    }
+                }
                 trace_wire(format!(
                     "neoforge_query_recv protocols={} components={} user={}",
                     query.by_protocol.len(),
@@ -3110,12 +3123,8 @@ fn handle_configuration_custom_payload(
                 reply.data_maps.len(),
                 conn.username
             ));
-        } else if let Ok(known) = KnownRegistryDataMapsPayload::decode(&packet.data) {
-            trace_wire(format!(
-                "neoforge_known_registry_data_maps_reply entries={} user={}",
-                known.data_maps.len(),
-                conn.username
-            ));
+        } else {
+            return false;
         }
         record_negotiated_channels(state, conn, std::slice::from_ref(&packet.channel));
         return true;
