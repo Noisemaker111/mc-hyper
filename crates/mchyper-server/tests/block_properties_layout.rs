@@ -46,6 +46,16 @@ fn properties_factory_supports_the_real_map_color_write() {
         .field_slot(PROPERTIES, "mapColor", "Ljava/util/function/Function;")
         .expect("mapColor field");
 
+    let collision = loader.field_slot(PROPERTIES, "hasCollision", "Z").unwrap();
+    assert_eq!(
+        rt.heap.get_field(factory, collision).unwrap(),
+        JValue::I32(1)
+    );
+    assert_ne!(
+        rt.heap.get_field(control, collision).unwrap(),
+        JValue::I32(1)
+    );
+
     for (source, receiver) in [("class layout", control), ("Properties.of()", factory)] {
         let HeapObject::Instance { fields, .. } = rt.heap.object(receiver).unwrap() else {
             panic!("{source} did not yield an instance");
