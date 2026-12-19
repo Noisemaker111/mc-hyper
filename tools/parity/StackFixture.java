@@ -5,6 +5,8 @@ import java.util.TreeSet;
 import java.nio.file.Path;
 import net.minecraft.SharedConstants;
 import net.minecraft.Util;
+import net.minecraft.core.MappedRegistry;
+import net.minecraft.core.Registry;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
@@ -67,6 +69,20 @@ public final class StackFixture {
              | ((Object)key == ResourceKey.create(Registries.ENCHANTMENT, location) ? 16 : 0)
              | (key.location().equals(location) ? 32 : 0)
              | (registry.registry().equals(ResourceLocation.parse("minecraft:root")) ? 64 : 0);
+    }
+
+    // Isolate key and receiver identity from lifecycle merging and holder binding.
+    public static int mapped(int n) {
+        ResourceKey<Registry<Object>> a = ResourceKey.createRegistryKey(ResourceLocation.parse("example:widgets"));
+        ResourceKey<Registry<Object>> b = ResourceKey.createRegistryKey(ResourceLocation.parse("other:widgets"));
+        var first = new MappedRegistry<>(a, null);
+        var second = new MappedRegistry<>(n == 0 ? a : b, null, n == 2);
+        Registry<Object> selected = n == 0 ? first : second;
+        trace = first.key().location().getNamespace().length() * 100
+              + selected.key().location().getNamespace().length();
+        return (first.key() == a ? 1 : 0) | (second.key() == b ? 2 : 0)
+             | (first.key() == second.key() ? 4 : 0) | (first != second ? 8 : 0)
+             | (selected.key() == a ? 16 : 0);
     }
 
     // Observe callback order and writes even when the initializer throws.
@@ -134,6 +150,9 @@ public final class StackFixture {
         for (int n = 0; n < 3; n++) {
             int result = registryKey(n);
             rows.append("StackFixture\tregistryKey\t(I)I\t").append(n)
+                .append("\t").append(result).append("\ttrace:").append(trace).append('\n');
+            result = mapped(n);
+            rows.append("StackFixture\tmapped\t(I)I\t").append(n)
                 .append("\t").append(result).append("\ttrace:").append(trace).append('\n');
         }
         for (int n = 0; n < 6; n++) {
