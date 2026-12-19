@@ -1017,7 +1017,16 @@ fn level_world_host_boundaries_are_stateful() {
     assert_eq!(resource_location_text(&mut host, location), "minecraft:overworld");
     let other_level = host.alloc_ref();
     let other_dimension = host.call(LEVEL, "dimension", "()Lnet/minecraft/resources/ResourceKey;", &[other_level]);
-    assert_ne!(other_dimension.as_ref(), Some(dimension_handle));
+    // ResourceKey.create interns (registry, location) across levels.
+    assert_eq!(other_dimension.as_ref(), Some(dimension_handle));
+    let other_location = new_resource_location(&mut host, "minecraft", "the_nether");
+    let registry_location = new_resource_location(&mut host, "minecraft", "dimension");
+    let registry_key = host.call(RESOURCE_KEY, "createRegistryKey",
+        "(Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/resources/ResourceKey;", &[registry_location]);
+    let nether_key = host.call(RESOURCE_KEY, "create",
+        "(Lnet/minecraft/resources/ResourceKey;Lnet/minecraft/resources/ResourceLocation;)Lnet/minecraft/resources/ResourceKey;",
+        &[registry_key, other_location]);
+    assert_ne!(nether_key.as_ref(), Some(dimension_handle));
 
     // ServerLevel.sendParticles accumulates particle state and returns 1.
     let server_particle_a = host.alloc_ref();
@@ -1562,7 +1571,7 @@ fn commands_registry_and_deferred_register_host_boundaries_are_stateful() {
     assert_eq!(first_block_entry.as_ref(), Some(block_one_handle));
 
     // RegistryAccess.registryOrThrow returns cached, stateful registries
-    // holding the deferred holders at their registered locations.
+    // that only expose actual values after registration.
     let level = host.alloc_ref();
     let access = host.call(
         LEVEL,
@@ -1613,7 +1622,13 @@ fn commands_registry_and_deferred_register_host_boundaries_are_stateful() {
         "(Lnet/minecraft/resources/ResourceLocation;)Ljava/lang/Object;",
         &[item_registry, gamma_location],
     );
-    assert_eq!(found_gamma.as_ref(), gamma.as_ref());
+    assert_eq!(found_gamma, JValue::Null);
+    assert_eq!(host.call(REGISTRY, "register",
+        "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceLocation;Ljava/lang/Object;)Ljava/lang/Object;",
+        &[item_registry, gamma_location, gamma_value]), gamma_value);
+    assert_eq!(host.call(REGISTRY, "get",
+        "(Lnet/minecraft/resources/ResourceLocation;)Ljava/lang/Object;",
+        &[item_registry, gamma_location]), gamma_value);
 
     let block_registry_location = new_resource_location(&mut host, "minecraft", "block");
     let block_registry_key = host.call(
@@ -1641,7 +1656,13 @@ fn commands_registry_and_deferred_register_host_boundaries_are_stateful() {
         "(Lnet/minecraft/resources/ResourceLocation;)Ljava/lang/Object;",
         &[block_registry, block_one_location],
     );
-    assert_eq!(found_block_one.as_ref(), block_one.as_ref());
+    assert_eq!(found_block_one, JValue::Null);
+    assert_eq!(host.call(REGISTRY, "register",
+        "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceLocation;Ljava/lang/Object;)Ljava/lang/Object;",
+        &[block_registry, block_one_location, block_one_value]), block_one_value);
+    assert_eq!(host.call(REGISTRY, "get",
+        "(Lnet/minecraft/resources/ResourceLocation;)Ljava/lang/Object;",
+        &[block_registry, block_one_location]), block_one_value);
 
     // A brand-new registry is allocated once and cached on the access.
     let biome_registry_location = new_resource_location(&mut host, "minecraft", "biome");

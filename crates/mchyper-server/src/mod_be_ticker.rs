@@ -11,6 +11,8 @@
 
 #[cfg(test)]
 mod constructor_probe;
+#[cfg(test)]
+mod enum_probe;
 mod fabric;
 mod names;
 

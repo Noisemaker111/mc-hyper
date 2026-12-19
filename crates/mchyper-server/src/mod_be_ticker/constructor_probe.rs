@@ -39,6 +39,23 @@ fn isolated_constructors() {
         let path = PathBuf::from(pin.trim_end().split_once('\t').unwrap().1);
         Arc::new(PlatformClassIndex::from_jars(vec![path]))
     });
+    let marker = root.join("executable-enums.sha256");
+    let lift_enums = marker.exists();
+    let mut support = Vec::new();
+    if lift_enums {
+        let pin = fs::read_to_string(root.join("declarations.tsv")).unwrap();
+        assert_eq!(pin.split_once('\t').unwrap().0, fs::read_to_string(marker).unwrap());
+        let extra = root.join("support-classes.txt");
+        if extra.exists() {
+            let source = declarations.as_ref().unwrap();
+            for name in fs::read_to_string(extra).unwrap().lines() {
+                assert!(!index.contains(name) && !platform.contains(name), "duplicate provider {name}");
+                let bytes = source.load_class_bytes(name).unwrap_or_else(|| panic!("missing {name}"));
+                support.push((name.to_owned(), bytes));
+            }
+        }
+    }
+    let support = support.as_slice();
     let selected = fs::read_to_string(root.join("selected.tsv")).unwrap();
     let lines: Vec<_> = selected.lines().collect();
     let next = AtomicUsize::new(0);
@@ -57,7 +74,7 @@ fn isolated_constructors() {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(line) = lines.get(i) else { break };
-                    send.send((i, probe(line, index.clone(), platform.clone(), declarations.clone(), versions)))
+                    send.send((i, probe(line, index.clone(), platform.clone(), declarations.clone(), lift_enums, support, versions)))
                         .unwrap();
                 }
             });
@@ -83,14 +100,26 @@ fn probe(
     index: Arc<PlatformClassIndex>,
     platform: Arc<PlatformClassIndex>,
     declarations: Option<Arc<PlatformClassIndex>>,
+    lift_enums: bool,
+    support: &[(String, Vec<u8>)],
     versions: &[(String, String)],
 ) -> (String, String) {
     let (_, class) = line.split_once('\t').unwrap();
     let mut ticker = ModBeTicker::new();
+    if env::var_os("MCHYPER_INTERPRET_PROBE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        ticker.loader = ModClassLoader::new();
+        register_default_mod_shims(&mut ticker.loader);
+    }
     ticker.loader.install_mod_versions(versions.iter().cloned());
     ticker.loader.set_application_index(index);
     ticker.set_platform_index(platform);
     if let Some(index) = declarations {
+        if lift_enums {
+            ticker.loader.set_enum_index(index.clone());
+            for (owner, bytes) in support {
+                assert_eq!(ticker.loader.define_class_bytes(bytes).unwrap(), *owner);
+            }
+        }
         ticker.loader.set_declaration_index(index);
     }
     ticker.loader.capture_platform_init_errors();

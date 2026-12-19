@@ -14,3 +14,5 @@ Do not re-propose or re-implement any item below (`invalidate/ground.ts` checks 
 10. **JVM GC tuning / Java 25 AOT / Netty incubator io_uring on Forge:** Already measured and ruled out (`docs/HISTORY.md`, `PERF.md`).
 11. **Arithmetic-mean tick assertions under parallel CI:** Gate stress tests on `p50`/`p95` to avoid single OS-preemption spike flakes.
 12. **Polling background tasks with `sleep` / `watch-run` loops:** Launch async and wait for reactive wakeup.
+
+13. **Blanket executable fallback for a reflection archive (2026-12-19).** On the 26 enum callers selected from `constructors-hHWUQJ`, strictly loading all missing classes from the mapped game jar terminated the Windows probe when an allocation of 17,179,869,184 bytes failed. The allocating frame was not identified. The enum-only comparison `constructors-9esdeu` completed on the same inputs. Keep reflection separate, check class flags and superclass before installing enums, and test additional trusted dependencies explicitly.

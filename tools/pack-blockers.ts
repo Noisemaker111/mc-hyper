@@ -13,18 +13,23 @@ const lines = (text: string) => text.split(/\r?\n/).filter(Boolean);
 
 main("pack-blockers", async args => {
   const {positionals, values} = parseArgs({args, allowPositionals: true, options: {
+    interpreter: {type:"boolean"}, "support-class": {type:"string", multiple:true}, "execute-enums": {type:"boolean"},
     match: {type:"string", multiple:true}, enums: {type:"boolean"}, plan: {type:"boolean"},
     library: {type:"string", multiple:true}, compare: {type:"string"}, smoke: {type:"boolean"},
     launcher: {type:"string"}, focus: {type:"string"}, declarations: {type:"string"}, initializer: {type:"string"},
   }});
   await need("one api-demand run", () => positionals.length === 1 ||
-    "bun tools/pack-blockers.ts DEMAND [--launcher VERSION.json] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
+    "bun tools/pack-blockers.ts DEMAND [--launcher VERSION.json] [--interpreter] [--execute-enums [--support-class INTERNAL_NAME]...] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
   const previous = values.compare && resolve(values.compare);
   const grouped = !!(values.enums || values.match);
   const focused = !!(values.focus || values.initializer || grouped);
   if (focused) assert(previous && !values.smoke && [values.focus, values.initializer, grouped].filter(Boolean).length === 1,
     "Use --compare and one selection mode without --smoke");
-  if (values.plan) assert(grouped && !values.library && !values.launcher && !values.declarations,
+  const execution = values["execute-enums"] ? "enums" : undefined;
+  const support = [...new Set(values["support-class"] ?? [])];
+  assert(support.every(s => /^[\w$]+(?:\/[\w$]+)*$/.test(s)) && (!support.length || execution),
+    "Use --support-class with an internal class name and --execute-enums");
+  if (values.plan) assert(grouped && !values.interpreter && !execution && !values.library && !values.launcher && !values.declarations,
     "Use --plan with --compare and --enums or --match on existing inputs");
   const demand = resolve(positionals[0]);
   const manifest = await read(demand, "inputs.tsv");
@@ -122,8 +127,17 @@ main("pack-blockers", async args => {
     declarationDigest = sha(await Bun.file(declarations).bytes());
     const pin = declarationDigest + "\t" + declarations;
     if (previousDeclarations) assert.equal(pin, previousDeclarations, "Changed declaration archive");
-    console.log("Reflection-only declarations:", declarationDigest, previous && !previousDeclarations ? "(added input)" : "");
+    console.log("Pinned declarations:", declarationDigest, previous && !previousDeclarations ? "(added input)" : "");
     await Bun.write(join(out, "declarations.tsv"), pin);
+  }
+  if (execution) {
+    assert(declarationDigest, "Game execution requires pinned game bytecode via --declarations or --compare");
+    console.log("Executable scope", execution, "from verified game archive", declarationDigest);
+    await Bun.write(join(out, "executable-enums.sha256"), declarationDigest);
+    if (support.length) {
+      console.log("Additional game bytecode", support);
+      await Bun.write(join(out, "support-classes.txt"), support.join("\n"));
+    }
   }
   const sources = [
     join(process.env.MMT_ROOT ?? resolve(root, "../modding-accelerator"), "bench/oracle/parity/ApiDemand.java"),
@@ -177,7 +191,7 @@ main("pack-blockers", async args => {
   await Bun.write(join(out, "selected.tsv"), selected.join("\n") + "\n");
   await step("run isolated constructors", () => exec(["cargo", "test", "--locked", "-p", "mchyper-server", "--lib",
     "--", "--exact", "mod_be_ticker::constructor_probe::isolated_constructors", "--ignored", "--nocapture"],
-    {cwd:root, env:{MCHYPER_PROBE_DIR:out, RUST_MIN_STACK:"33554432"}}));
+    {cwd:root, env:{MCHYPER_PROBE_DIR:out, MCHYPER_INTERPRET_PROBE:values.interpreter ? "1" : "0", RUST_MIN_STACK:"33554432"}}));
   const rows = attempts(await read(out, "attempts.tsv"), selected);
   const initializers = await read(out, "initializers.tsv");
   const suppressed = platformErrors(initializers, rows);
@@ -204,7 +218,7 @@ main("pack-blockers", async args => {
   const totals = progress(report, suppressed);
   const {families} = report;
   await Bun.write(join(out, "report.json"), JSON.stringify({...report, progress:totals, previousProgress, suppressed, smoke:!!values.smoke,
-    groupSummary, initializer:values.initializer,
+    groupSummary, interpreter:!!values.interpreter, execution, support, initializer:values.initializer,
     focus:values.focus, declarationDigest, inputDigest:sha(manifest), libraryDigest:sha(await read(out, "libraries.tsv"))}, null, 2));
   console.log(focused || values.smoke ? "Selected subset only" : "Isolated constructor results");
   console.log(formatProgress(totals));
