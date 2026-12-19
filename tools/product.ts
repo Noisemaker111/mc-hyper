@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 
 const server = resolve(import.meta.dir, "..");
 const client = resolve(server, "../mc-client-hyper");
-const mmt = resolve(server, "../modding-accelerator");
+const mmt = resolve(process.env.MMT_ROOT ?? resolve(server, "../modding-accelerator"));
 const mode = process.argv[2] ?? "overview";
 if (!["overview", "check", "proof", "api"].includes(mode) || process.argv.length > 3) {
   console.error("Usage: bun tools/product.ts [overview|check|proof|api]");
@@ -33,6 +33,7 @@ for (const [label, dir] of [["Server", server], ["Client", client]]) {
   ).map((p: {name:string}) => p.name);
   console.log(label, "direct mmt-layer dependencies:", consumers.join(", ") || "NONE (integration gap)");
 }
+console.log("mmt-oracle.ts check = Java, server and Horizon replay with negative controls");
 console.log("api-demand.ts JARS = ranked compiled dependencies | compiled-proof.ts [RUN SIDE] = Java/Rust replay");
 console.log("pack-blockers.ts DEMAND [--compare RUN [--focus TEXT | --initializer TEXT]] = rank isolated NeoForge constructor failures");
 console.log("api = stock method inventory and differential tests | check = component tests | proof = client gaps");
@@ -40,7 +41,7 @@ if (failed) process.exit(1);
 
 function run(cwd:string, ...cmd:string[]) {
   console.log(">", cmd.join(" "));
-  const result = Bun.spawnSync(cmd, {cwd, stdout:"inherit", stderr:"inherit", env:{...process.env, MMT_ROOT:mmt}});
+  const result = Bun.spawnSync(cmd, {cwd, stdout:"inherit", stderr:"inherit", env:{...process.env, MMT_ROOT:mmt, MC_HYPER_ROOT:server, HORIZON_ROOT:client}});
   if (!result.success) {
     console.error("Failed:", cmd.join(" "), result.exitCode);
     failed = true;
@@ -48,7 +49,7 @@ function run(cwd:string, ...cmd:string[]) {
 }
 if (mode === "check") {
   run(server, "bun", "run", "test:fast");
-  run(server, "bun", "tools/compiled-proof.ts");
+  run(mmt, "bun", "bench/oracle/run.ts", "check");
   run(server, "cargo", "test", "--locked", "-p", "mchyper-ir", "--test", "call_census_proof");
   run(server, ...(which("compute") ? ["compute", "cargo"] : ["cargo"]),
     "test", "-p", "mchyper-server", "--no-fail-fast", "--lib", "--test", "live_survival_loop_e2e", "--test", "pack_gap_census_proof");

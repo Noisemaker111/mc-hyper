@@ -7,6 +7,14 @@ $runs = (Resolve-Path "$PSScriptRoot/../.runs").Path
 if ((Split-Path $base) -ne $runs -or (Split-Path $base -Leaf) -notmatch '^registry-[\w-]+$') {
     throw "Expected a disposable registry-proof run"
 }
+$mmt = if ($env:MMT_ROOT) { $env:MMT_ROOT } else { "$PSScriptRoot/../../modding-accelerator" }
+$receipt = Get-Content -LiteralPath "$base/receipt.json" -Raw | ConvertFrom-Json
+if ($receipt.PSObject.Properties.Name -contains "inputs") {
+    & bun "$mmt/bench/oracle/run.ts" verify-inputs "$base/receipt.json"
+    if ($LASTEXITCODE -ne 0) { throw "The registry baseline uses different MMT contracts" }
+} else {
+    Write-Warning "Legacy registry baseline without version contract hashes"
+}
 $dir = Join-Path $base ("desktop-" + [guid]::NewGuid().ToString("N"))
 $game = "$HOME/.mmt/game/1.21.1"
 $stock = Join-Path $base "stock"
@@ -27,7 +35,7 @@ $server = "$dir/mchyper-server.exe"
 Copy-Item -LiteralPath $binary -Destination $server
 Copy-Item -LiteralPath "$base/inline.bin" -Destination "$dir/1.21.1.registries"
 Copy-Item -LiteralPath "$base/generated/reports/items.json" -Destination "$dir/1.21.1.items.json"
-Copy-Item -LiteralPath "$PSScriptRoot/../../modding-accelerator/knowledge/crafting-remainders-1.21.1.json" -Destination $dir
+Copy-Item -LiteralPath "$mmt/knowledge/crafting-remainders-1.21.1.json" -Destination $dir
 Write-Output $dir
 function Get-ServerManifest($root) {
     Get-ChildItem -LiteralPath $root -File -Recurse | ForEach-Object {

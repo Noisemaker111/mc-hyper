@@ -22,6 +22,8 @@ Start with 1.21.1 and a disposable world because the original server has a recor
 
 ## What counts
 
+The [shared MMT test guide](../modding-accelerator/bench/oracle/README.md) describes the comparison commands. Run `bun tools/mmt-oracle.ts check` for one Java reference replayed by both products.
+
 A version claim covers only the tested combination and action. Keep receipts with exact inputs and a failing control. A loader reaching discovery, a jar census and a headless login each answer different questions. None measures playable frame time.
 
 ## When to optimize

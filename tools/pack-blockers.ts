@@ -88,7 +88,10 @@ main("pack-blockers", async args => {
     console.log("Reflection-only declarations:", declarationDigest, previous && !previousDeclarations ? "(added input)" : "");
     await Bun.write(join(out, "declarations.tsv"), pin);
   }
-  const sources = ["ApiDemand", "ModConstructors"].map(name => join(root, "tools/parity", name + ".java"));
+  const sources = [
+    join(process.env.MMT_ROOT ?? resolve(root, "../modding-accelerator"), "bench/oracle/parity/ApiDemand.java"),
+    join(root, "tools/parity/ModConstructors.java"),
+  ];
   const key = sha(manifest + (await exec(["java", "--version"], {quiet:true})).out +
     (await Promise.all(sources.map(path => Bun.file(path).text()))).join("\n"));
   const cache = join(demand, "constructors-" + key + ".json");
