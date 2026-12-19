@@ -19,6 +19,7 @@ mod heap_buffer;
 mod id_resolver;
 mod java_logging;
 mod location_methods;
+mod logger_identity;
 mod mod_metadata;
 mod path_operations;
 mod payload_type;
@@ -165,6 +166,7 @@ struct ShimState {
     class_loaders: class_loading::Loaders,
     initialization_failures: HashMap<String, ClassLoadError>,
     logging: java_logging::Logging,
+    logger_identity: logger_identity::Loggers,
 }
 
 #[derive(Clone)]
@@ -8742,27 +8744,7 @@ fn register_default_mod_shims_with_state(
         lock(state).sets.insert(set.0, Vec::new());
         Ok(Some(JValue::Ref(set)))
     });
-    for desc in [
-        "()Lorg/apache/logging/log4j/Logger;",
-        "(Ljava/lang/String;)Lorg/apache/logging/log4j/Logger;",
-        "(Ljava/lang/Class;)Lorg/apache/logging/log4j/Logger;",
-        "(Ljava/lang/Object;)Lorg/apache/logging/log4j/Logger;",
-    ] {
-        reg(loader, &state, &mut count, "org/apache/logging/log4j/LogManager", "getLogger", desc, |_, rt, _| {
-            Ok(Some(JValue::Ref(rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_LOGGER, 0))))
-        });
-    }
-    reg(loader, &state, &mut count, "com/mojang/logging/LogUtils", "getLogger", "()Lorg/slf4j/Logger;", |_, rt, _| {
-        Ok(Some(JValue::Ref(rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_LOGGER, 0))))
-    });
-    for desc in [
-        "(Ljava/lang/String;)Lorg/slf4j/Logger;",
-        "(Ljava/lang/Class;)Lorg/slf4j/Logger;",
-    ] {
-        reg(loader, &state, &mut count, "org/slf4j/LoggerFactory", "getLogger", desc, |_, rt, _| {
-            Ok(Some(JValue::Ref(rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_LOGGER, 0))))
-        });
-    }
+    logger_identity::register(loader, &state, &mut count);
     for (field, relative) in [
         ("CONFIGDIR", "config"),
         ("DEFAULTCONFIGSDIR", "defaultconfigs"),
