@@ -418,7 +418,18 @@ fn has_loop_carried_hazard(func: &IrFunc) -> bool {
 
 /// Whether a lifted function is pure scalar compute using only native
 /// `IrOp`s (no host hooks, list ops, or void returns).
-fn is_native_supported_ir(func: &IrFunc, params: &[IrType], ret: IrType) -> bool {
+fn is_native_supported_ir(
+    func: &IrFunc,
+    params: &[IrType],
+    ret: IrType,
+    method: &mchyper_ir::classfile::ParsedMethod,
+) -> bool {
+    // The scalar ABI cannot resume a Java handler. Its integer division
+    // also returns a sentinel for zero, which Java callers could mistake
+    // for a successful result. Use the bytecode executor for these frames.
+    if method.code.as_ref().is_none_or(|code| !code.exception_handler_pcs.is_empty()) {
+        return false;
+    }
     if has_loop_carried_hazard(func) {
         return false;
     }
@@ -467,16 +478,15 @@ fn is_native_supported_ir(func: &IrFunc, params: &[IrType], ret: IrType) -> bool
                         return false;
                     }
                 }
+                IrOp::Div(..) if inst.ty != IrType::F64 => {
+                    return false;
+                }
                 IrOp::Add(..) | IrOp::Sub(..) | IrOp::Mul(..) | IrOp::Div(..) => {
                     if !matches!(inst.ty, IrType::I32 | IrType::I64 | IrType::F64) {
                         return false;
                     }
                 }
-                IrOp::Rem(..) => {
-                    if !matches!(inst.ty, IrType::I32 | IrType::I64) {
-                        return false;
-                    }
-                }
+                IrOp::Rem(..) => return false,
                 IrOp::BitAnd(..)
                 | IrOp::BitOr(..)
                 | IrOp::BitXor(..)
@@ -992,7 +1002,7 @@ pub fn compile_and_verify_jar_aot(
                 continue;
             };
             report.methods_lifted += 1;
-            if !is_native_supported_ir(&func, &param_types, ret_ty) {
+            if !is_native_supported_ir(&func, &param_types, ret_ty, concrete.method) {
                 continue;
             }
             let param_count = param_types.len();
@@ -1134,7 +1144,7 @@ impl CraneliftClassloaderExecutor {
         let is_static = method.access & 0x0008 != 0;
         let (param_types, ret_ty) = parse_abi_descriptor(descriptor, is_static)?;
         let func = lift_class_method_with_descriptor(&class, method_name, descriptor).ok()?;
-        if !is_native_supported_ir(&func, &param_types, ret_ty) {
+        if !is_native_supported_ir(&func, &param_types, ret_ty, method) {
             return None;
         }
         let needs_field_ctx = func_needs_field_ctx(&func);

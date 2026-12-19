@@ -16,8 +16,8 @@ function exec(...cmd: string[]) {
   assert(p.success, p.stderr.toString() + p.stdout.toString());
   return p.stdout.toString();
 }
-exec("javac", "-d", classes, join(source, "DispatchFixture.java"), join(source, "CompiledCalls.java"), join(source, "IsolateCalls.java"));
-const probes = ["DispatchFixture"];
+exec("javac", "-d", classes, join(source, "DispatchFixture.java"), join(source, "StateFixture.java"), join(source, "CompiledCalls.java"), join(source, "IsolateCalls.java"));
+const probes = ["DispatchFixture", "StateFixture"];
 if (Bun.argv[2]) {
   const side = Bun.argv[3];
   assert(side === "client" || side === "server", "bun tools/compiled-proof.ts RUN SIDE");
@@ -34,33 +34,83 @@ if (Bun.argv[2]) {
   probes.push("Isolated");
 }
 const rows = exec("java", "-cp", classes, "CompiledCalls", ...probes);
-if (probes.length > 1) {
+const lines = rows.trimEnd().split(/\r?\n/);
+const changes = new Set<string>();
+const stock = lines.filter(line => line.startsWith("Isolated\t"));
+if (probes.includes("Isolated")) {
   const origins = (await Bun.file(join(classes, "origins.tsv")).text()).trim().split(/\r?\n/);
-  const compared = rows.split(/\r?\n/).filter(row => row.startsWith("Isolated\t"));
-  assert.equal(compared.length, origins.length * 4);
-  for (const origin of origins) {
-    const name = origin.split("\t")[0];
-    assert.equal(compared.filter(row => row.split("\t")[1] === name).length, 4);
+  const compared = new Map<string, number>();
+  for (const line of stock) {
+    const [, name, , , , state] = line.split("\t");
+    compared.set(name, 1 + (compared.get(name) ?? 0));
+    if (state.startsWith("fields:") && state.slice(7).split(",").some((field, index) =>
+      Number(field.split("=")[1]) !== 17 + index)) changes.add(name);
   }
+  assert.equal(compared.size, origins.length);
+  for (const origin of origins) assert.equal(compared.get(origin.split("\t")[0]), 7);
+  assert(changes.size > 0, "No observed stock field changes");
 }
-const files = readdirSync(classes).filter(name => name.startsWith("DispatchFixture") && name.endsWith(".class"));
-if (probes.length > 1) files.push("Isolated.class");
+const files = readdirSync(classes).filter(name => (name.startsWith("DispatchFixture") || name.startsWith("StateFixture")) && name.endsWith(".class"));
+if (probes.includes("Isolated")) files.push("Isolated.class");
 const cases = join(run, "calls.tsv");
 await Bun.write(cases, rows);
-const methods = new Set(rows.trim().split(/\r?\n/).map(row => row.split("\t")[1]));
-for (const name of ["bound", "captured", "read", "virtual"]) assert(methods.has(name), name);
-const args = ["cargo", "run", "--quiet", "--locked", "-p", "mchyper-jvmrt", "--example", "compiled_calls", "--"];
-const replay = (file: string) => Bun.spawnSync([...args, file, ...files.map(name => join(classes, name))], {cwd: root});
+const methods = new Set(lines.map(row => row.split("\t")[1]));
+for (const name of ["bound", "captured", "read", "virtual", "callback", "collection", "interrupted", "escape", "afterThrow", "remainder", "wide",
+  "iterator", "bounds", "optional", "required", "floor", "missing", "nested"])
+  assert(methods.has(name), name);
+const build = Bun.spawnSync(["cargo", "build", "--locked", "--message-format=json", "-p", "mchyper-jvmrt", "-p", "mchyper-aot", "--example", "compiled_calls", "--example", "native_calls"], {cwd:root});
+if (!build.success) throw Error(build.stderr.toString() + build.stdout.toString());
+const outputs = build.stdout.toString().trim().split(/\r?\n/).map(line => JSON.parse(line));
+const programs = ["compiled_calls", "native_calls"].map(name => {
+  const artifact = outputs.find(item => item.target?.name === name && item.executable);
+  assert(artifact, "Missing replay executable " + name);
+  return artifact.executable as string;
+});
+const replay = (binary: string, file: string, inputs = files) =>
+  Bun.spawnSync([binary, file, ...inputs.map(name => join(classes, name))], {cwd: root});
 console.log("Evidence", run);
-const result = replay(cases);
-assert(result.success, result.stderr.toString());
-const wrong = join(run, "corrupt.tsv");
-await Bun.write(wrong, rows.replace(/\t-?\d+(?=\r?\n)/, x => "\t" + (Number(x) ^ 1)));
-const control = replay(wrong);
-assert(!control.success);
-assert.match(control.stderr.toString(), /first mismatch/);
-console.log(result.stdout.toString().trim(), "and rejected changed output");
-
+const missing = join(run, "missing-provider.tsv");
+await Bun.write(missing, lines.filter(line => line.startsWith("StateFixture\tmissing\t")).join("\n") + "\n");
+const results: string[] = [];
+for (const program of programs) {
+  const result = replay(program, cases);
+  assert(result.success, result.stderr.toString());
+  results.push(result.stdout.toString().trim());
+  console.log(results.at(-1));
+  // catch(Throwable) must not turn a broken host binding into a passing call.
+  const absent = replay(program, missing, files.filter(f => f !== "StateFixture$Provider.class"));
+  assert(!absent.success);
+  assert.match(absent.stderr.toString(), /(?:ClassNotFound|MethodNotFound).*StateFixture\$Provider/);
+}
+async function reject(label: string, edit: (row: string[]) => boolean, message: RegExp) {
+  const file = join(run, label + ".tsv");
+  const altered = lines.map(line => line.split("\t"));
+  const changed = altered.findIndex(edit);
+  assert(changed >= 0, "Control unavailable: " + label);
+  await Bun.write(file, altered.slice(0, changed + 1).map(row => row.join("\t")).join("\n") + "\n");
+  for (const program of programs) {
+    const control = replay(program, file);
+    assert(!control.success);
+    assert.match(control.stderr.toString(), message);
+  }
+}
+await reject("wrong-return", r => { r[4] = String(Number(r[4]) ^ 1); return true; }, /first mismatch/);
+await reject("wrong-exception", r => {
+  if (r[4] !== "throws:java/lang/ArithmeticException") return false;
+  r[4] = "throws:java/lang/IllegalArgumentException";
+  return true;
+}, /first mismatch/);
+await reject("wrong-trace", r => {
+  if (r[1] !== "interrupted") return false;
+  r[5] = "trace:0";
+  return true;
+}, /state mismatch/);
+if (probes.includes("Isolated")) await reject("wrong-receiver", r => {
+  if (!r[5].startsWith("fields:")) return false;
+  r[5] = r[5].replace(/=-?\d+/, n => "=" + (Number(n.slice(1)) ^ 1));
+  return true;
+}, /state mismatch/);
+console.log("Both loaders rejected missing providers, changed outcomes and changed state");
 
 // Split the hierarchy across archives. A new implementation must change
 // dispatch candidates without re-parsing the unchanged caller archive.
@@ -91,3 +141,14 @@ await Bun.write(join(full.out, "possible.tsv"), "corrupted");
 await assert.rejects(index([parentJar, childJar]), /Changed demand report/);
 await Bun.write(join(full.out, "possible.tsv"), edges);
 console.log("Changed archive, overload, callback and stale-report controls passed");
+
+const receipt = {
+  side: Bun.argv[3] ?? "fixtures", stockCalls: stock.length, fixtureCalls: lines.length - stock.length,
+  writersWithChanges: changes.size,
+  oracleSha256: new Bun.CryptoHasher("sha256").update(rows).digest("hex"),
+  bytecode: results[0], nativeFirst: results[1],
+  controls: ["missing provider", "wrong return", "wrong exception", "wrong trace",
+    ...(stock.length ? ["wrong receiver"] : []), "changed hierarchy", "overload", "damaged report"],
+};
+await Bun.write(join(run, "replay.json"), JSON.stringify(receipt, null, 2));
+console.log("Verified", receipt.stockCalls, "stock calls and", receipt.writersWithChanges, "observed field writers");

@@ -26,13 +26,13 @@ pub type NativeShimFn =
 /// the live [`ModClassLoader`] so it can re-enter captured lambdas,
 /// run class lookups, or dispatch interface calls (streams, holders).
 pub type ContextShimFn = Arc<
-    dyn Fn(&mut ModClassLoader, &mut McRuntime, &[JValue]) -> Result<Option<JValue>, String>
+    dyn Fn(&mut ModClassLoader, &mut McRuntime, &[JValue]) -> Result<Option<JValue>, ClassLoadError>
         + Send
         + Sync,
 >;
 
-/// Why loading, linking, or executing a class failed. Every variant
-/// fails closed: no partial state is committed on the failing path.
+/// Why loading, linking, or executing a class failed. Mutations before a
+/// Java throw remain observable by the handler, even in a different frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClassLoadError {
     /// The named class is not loaded.
@@ -48,11 +48,24 @@ pub enum ClassLoadError {
     /// A registered native shim returned an error.
     NativeBridgeError(String),
     /// An uncaught Java exception reached the frame boundary.
-    JavaException(String),
+    JavaException {
+        /// Original reference, including fields and identity, for catch/rethrow.
+        object: ObjHandle,
+        /// JVM internal class name without message text.
+        class: String,
+        /// Diagnostic detail for the host.
+        description: String,
+    },
     /// The operand stack was empty when a value was required.
     StackUnderflow,
     /// Execution exceeded the per-frame step budget.
     StepLimitExceeded,
+}
+
+impl From<String> for ClassLoadError {
+    fn from(error: String) -> Self {
+        Self::NativeBridgeError(error)
+    }
 }
 
 impl std::fmt::Display for ClassLoadError {
@@ -64,7 +77,7 @@ impl std::fmt::Display for ClassLoadError {
             Self::InvalidBytecode(msg) => write!(f, "invalid bytecode: {msg}"),
             Self::ClinitCycle(name) => write!(f, "class initialization cycle: {name}"),
             Self::NativeBridgeError(msg) => write!(f, "native bridge error: {msg}"),
-            Self::JavaException(msg) => write!(f, "java exception: {msg}"),
+            Self::JavaException { description, .. } => write!(f, "java exception: {description}"),
             Self::StackUnderflow => write!(f, "operand stack underflow"),
             Self::StepLimitExceeded => write!(f, "step limit exceeded"),
         }
@@ -1342,6 +1355,11 @@ fn with_live_field_ctx<R>(
     // loader for the duration of this native call; the loader itself
     // is not otherwise borrowed while native code runs.
     let ctx = unsafe { &mut *user.cast::<LiveFieldCtx>() };
+    // The native caller is unwinding. Never perform a later callback or
+    // commit writes after the first failed call returned its ABI sentinel.
+    if ctx.error.is_some() {
+        return None;
+    }
     let defining = ctx.defining_class.clone();
     let loader = unsafe { &mut *ctx.loader };
     let runtime = unsafe { &mut *ctx.runtime };
@@ -1418,6 +1436,11 @@ fn with_live_native_ctx<R>(
     // SAFETY: as `with_live_field_ctx`; the error slot lives in the
     // same live context, so recording is race-free on this thread.
     let ctx = unsafe { &mut *user.cast::<LiveFieldCtx>() };
+    // The native caller is unwinding. Never perform a later callback or
+    // commit writes after the first failed call returned its ABI sentinel.
+    if ctx.error.is_some() {
+        return None;
+    }
     let defining = ctx.defining_class.clone();
     let loader = unsafe { &mut *ctx.loader };
     let runtime = unsafe { &mut *ctx.runtime };
@@ -2050,38 +2073,14 @@ impl ModClassLoader {
         if target == "java/lang/Object" {
             return true;
         }
-        let mut candidates: Vec<String> = Vec::new();
-        if let Ok(concrete) = self.concrete_class_of(handle, rt) {
-            candidates.extend(self.chain_top_down(&concrete));
-        }
-        if let Some(lambda) = self.lambdas.get(&handle)
-            && !lambda.interface_name.is_empty()
-        {
-            candidates.push(lambda.interface_name.clone());
-        }
-        if let Some(class_id) = rt.heap.class_id_of(handle) {
-            candidates.extend(
-                Self::shim_class_names(class_id)
-                    .iter()
-                    .map(|name| (*name).to_owned()),
-            );
-        }
-        let mut idx = 0_usize;
-        while idx < candidates.len() {
-            let name = candidates[idx].clone();
-            if name == target {
-                return true;
-            }
-            if let Some(class) = self.classes.get(&name) {
-                for interface in &class.interfaces {
-                    if !candidates.contains(interface) {
-                        candidates.push(interface.clone());
-                    }
-                }
-            }
-            idx += 1;
-        }
-        false
+        // Reflection, catch matching and instanceof must cross the same
+        // boundary from a loaded subclass to a library-provided superclass.
+        let matches = |name: &str| crate::mod_shims::class_name_is_assignable(self, name, target);
+        self.concrete_class_of(handle, rt).is_ok_and(|name| matches(&name))
+            || self.lambdas.get(&handle).is_some_and(|lambda| matches(&lambda.interface_name))
+            || rt.heap.class_id_of(handle).is_some_and(|id| {
+                Self::shim_class_names(id).iter().any(|name| matches(name))
+            })
     }
 
     /// The loaded class with this internal name, if any.
@@ -3034,9 +3033,7 @@ impl ModClassLoader {
     ) -> Option<Result<Option<JValue>, ClassLoadError>> {
         let key = (owner.to_owned(), name.to_owned(), descriptor.to_owned());
         if let Some(shim) = self.context_shims.get(&key).cloned() {
-            return Some(
-                shim(self, rt, args).map_err(ClassLoadError::NativeBridgeError),
-            );
+            return Some(shim(self, rt, args));
         }
         if let Some(shim) = self.shims.get(&key).cloned() {
             return Some(shim(rt, args).map_err(ClassLoadError::NativeBridgeError));
@@ -3510,9 +3507,7 @@ impl ModClassLoader {
     ) -> Option<Result<Option<JValue>, ClassLoadError>> {
         let key = (owner.to_owned(), name.to_owned(), descriptor.to_owned());
         if let Some(shim) = self.context_shims.get(&key).cloned() {
-            return Some(
-                shim(self, rt, args).map_err(ClassLoadError::NativeBridgeError),
-            );
+            return Some(shim(self, rt, args));
         }
         if let Some(shim) = self.shims.get(&key).cloned() {
             return Some(shim(rt, args).map_err(ClassLoadError::NativeBridgeError));
@@ -3533,9 +3528,7 @@ impl ModClassLoader {
         };
         if let Some(matched) = context_key
             && let Some(shim) = self.context_shims.get(&matched).cloned() {
-                return Some(
-                    shim(self, rt, args).map_err(ClassLoadError::NativeBridgeError),
-                );
+                return Some(shim(self, rt, args));
             }
         let shim_key = {
             let mut matches = self
@@ -4216,24 +4209,7 @@ impl ModClassLoader {
         if matches!(catch, "java/lang/Throwable" | "java/lang/Object") {
             return true;
         }
-        let name = self.exception_name_of(thrown, rt);
-        if name == catch {
-            return true;
-        }
-        if let JValue::Ref(handle) = thrown
-            && self.is_instance_of_name(handle, catch, rt)
-        {
-            return true;
-        }
-        let runtime_family = matches!(
-            name.as_str(),
-            "java/lang/IllegalArgumentException"
-                | "java/lang/IllegalStateException"
-                | "java/lang/NullPointerException"
-                | "java/lang/RuntimeException"
-        );
-        (catch == "java/lang/RuntimeException" && runtime_family)
-            || (catch == "java/lang/Exception" && runtime_family)
+        crate::mod_shims::class_name_is_assignable(self, &self.exception_name_of(thrown, rt), catch)
     }
 
     fn describe_exception(&self, thrown: JValue, rt: &McRuntime) -> String {
@@ -4246,6 +4222,50 @@ impl ModClassLoader {
             return format!("{name}: {text}");
         }
         name
+    }
+
+    pub(crate) fn thrown(&self, object: ObjHandle, rt: &McRuntime) -> ClassLoadError {
+        let value = JValue::Ref(object);
+        ClassLoadError::JavaException {
+            object,
+            class: self.exception_name_of(value, rt),
+            description: self.describe_exception(value, rt),
+        }
+    }
+
+    pub(crate) fn implicit_exception(&mut self, class: &str, rt: &mut McRuntime) -> ClassLoadError {
+        let object = rt.heap.alloc_instance(self.ensure_class_id(class), 1);
+        self.thrown(object, rt)
+    }
+
+    // Use the *throwing instruction's* PC, including the caller's invoke
+    // instruction. The first matching handler receives only the throwable.
+    fn catch_at(
+        &self,
+        error: ClassLoadError,
+        method: &MethodCode,
+        opcode_pc: usize,
+        stack: &mut Vec<JValue>,
+        rt: &McRuntime,
+    ) -> Result<usize, ClassLoadError> {
+        let ClassLoadError::JavaException { object, .. } = &error else {
+            return Err(error);
+        };
+        let thrown = JValue::Ref(*object);
+        let Some(handler) = method.exception_table.iter().find(|h| {
+            usize::from(h.start_pc) <= opcode_pc
+                && opcode_pc < usize::from(h.end_pc)
+                && self.exception_matches(thrown, h.catch_type.as_deref(), rt)
+        }) else {
+            return Err(error);
+        };
+        let target = usize::from(handler.handler_pc);
+        if target >= method.code.len() {
+            return Err(invalid(format!("exception handler {target} out of range")));
+        }
+        stack.clear();
+        stack.push(thrown);
+        Ok(target)
     }
 
     fn clone_array_value(
@@ -4447,7 +4467,6 @@ impl ModClassLoader {
             .map(|class| (class.const_pool.clone(), class.bootstrap_methods.clone()))
             .ok_or_else(|| ClassLoadError::ClassNotFound(defining_class.to_owned()))?;
         let code = method.code.clone();
-        let exception_table = method.exception_table.clone();
         let frame_desc = method.descriptor.clone();
         let frame_name = method.name.clone();
         let mut locals = bind_locals(
@@ -4640,7 +4659,9 @@ impl ModClassLoader {
                     stack.swap(top, top - 1);
                 }
                 0x60..=0x73 => {
-                    self.exec_arith(op, &mut stack)?;
+                    if let Err(error) = self.exec_arith(op, &mut stack, rt) {
+                        pc = self.catch_at(error, method, opcode_pc, &mut stack, rt)?;
+                    }
                 }
                 0x74 => {
                     let value = pop_i32(&mut stack)?;
@@ -4651,7 +4672,7 @@ impl ModClassLoader {
                     stack.push(JValue::I64(value.wrapping_neg()));
                 }
                 0x76 | 0x77 => {
-                    self.exec_arith(op, &mut stack)?;
+                    self.exec_arith(op, &mut stack, rt)?;
                 }
                 0x78..=0x83 => {
                     self.exec_bitwise(op, &mut stack)?;
@@ -4968,7 +4989,7 @@ impl ModClassLoader {
                         0xB8 => InvokeKind::Static,
                         _ => InvokeKind::Interface,
                     };
-                    let result = self.dispatch_invoke(
+                    let result = match self.dispatch_invoke(
                         kind,
                         &owner,
                         &name,
@@ -4977,7 +4998,13 @@ impl ModClassLoader {
                         call_args,
                         Some(defining_class),
                         rt,
-                    )?;
+                    ) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            pc = self.catch_at(error, method, opcode_pc, &mut stack, rt)?;
+                            continue;
+                        }
+                    };
                     if method_return_type(&descriptor)? != 'V' {
                         match result {
                             Some(value) => stack.push(value),
@@ -5355,34 +5382,12 @@ impl ModClassLoader {
                     }
                 }
                 0xBF => {
-                    let thrown = pop(&mut stack)?;
-                    let handler = exception_table.iter().find(|handler| {
-                        usize::from(handler.start_pc) <= opcode_pc
-                            && opcode_pc < usize::from(handler.end_pc)
-                            && self.exception_matches(
-                                thrown,
-                                handler.catch_type.as_deref(),
-                                rt,
-                            )
-                    });
-                    match handler {
-                        Some(handler) => {
-                            let target = usize::from(handler.handler_pc);
-                            if target > code.len() {
-                                return Err(invalid(format!(
-                                    "athrow handler {target} out of range"
-                                )));
-                            }
-                            stack.clear();
-                            stack.push(thrown);
-                            pc = target;
-                        }
-                        None => {
-                            return Err(ClassLoadError::JavaException(
-                                self.describe_exception(thrown, rt),
-                            ));
-                        }
-                    }
+                    let error = match pop(&mut stack)? {
+                        JValue::Ref(handle) if !handle.is_null() => self.thrown(handle, rt),
+                        JValue::Null | JValue::Ref(_) => self.implicit_exception("java/lang/NullPointerException", rt),
+                        _ => return Err(invalid("athrow requires an object")),
+                    };
+                    pc = self.catch_at(error, method, opcode_pc, &mut stack, rt)?;
                 }
                 0xC4 => {
                     let wide_op = read_u8(&code, &mut pc)?;
@@ -5631,7 +5636,7 @@ impl ModClassLoader {
         Ok(())
     }
 
-    fn exec_arith(&self, op: u8, stack: &mut Vec<JValue>) -> Result<(), ClassLoadError> {
+    fn exec_arith(&mut self, op: u8, stack: &mut Vec<JValue>, rt: &mut McRuntime) -> Result<(), ClassLoadError> {
         if matches!(op, 0x76 | 0x77) {
             let value = pop_f64(stack)?;
             stack.push(JValue::F64(-value));
@@ -5661,12 +5666,11 @@ impl ModClassLoader {
                 0x61 => lhs.wrapping_add(rhs),
                 0x65 => lhs.wrapping_sub(rhs),
                 0x69 => lhs.wrapping_mul(rhs),
-                0x6D => lhs
-                    .checked_div(rhs)
-                    .ok_or_else(|| invalid("long division by zero"))?,
-                _ => lhs
-                    .checked_rem(rhs)
-                    .ok_or_else(|| invalid("long remainder by zero"))?,
+                0x6D | 0x71 if rhs == 0 => {
+                    return Err(self.implicit_exception("java/lang/ArithmeticException", rt));
+                }
+                0x6D => lhs.wrapping_div(rhs),
+                _ => lhs.wrapping_rem(rhs),
             };
             stack.push(JValue::I64(value));
             return Ok(());
@@ -5677,12 +5681,11 @@ impl ModClassLoader {
             0x60 => lhs.wrapping_add(rhs),
             0x64 => lhs.wrapping_sub(rhs),
             0x68 => lhs.wrapping_mul(rhs),
-            0x6C => lhs
-                .checked_div(rhs)
-                .ok_or_else(|| invalid("integer division by zero"))?,
-            0x70 => lhs
-                .checked_rem(rhs)
-                .ok_or_else(|| invalid("integer remainder by zero"))?,
+            0x6C | 0x70 if rhs == 0 => {
+                return Err(self.implicit_exception("java/lang/ArithmeticException", rt));
+            }
+            0x6C => lhs.wrapping_div(rhs),
+            0x70 => lhs.wrapping_rem(rhs),
             _ => {
                 return Err(invalid(format!("unsupported arithmetic opcode 0x{op:02x}")));
             }

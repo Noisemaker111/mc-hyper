@@ -8,7 +8,7 @@
 //! runtime heap as usual.
 
 use crate::classloader::{
-    ContextShimFn, ModClassLoader, SHIM_CLASS_BLOCK, SHIM_CLASS_BLOCK_ENTITY,
+    ClassLoadError, ContextShimFn, ModClassLoader, SHIM_CLASS_BLOCK, SHIM_CLASS_BLOCK_ENTITY,
     SHIM_CLASS_BLOCK_POS, SHIM_CLASS_BLOCK_STATE, SHIM_CLASS_BOOLEAN,
     SHIM_CLASS_CHARACTER, SHIM_CLASS_CHAT_FORMATTING, SHIM_CLASS_COLLECTOR, SHIM_CLASS_COMPONENT,
     SHIM_CLASS_DATA_COMPONENT, SHIM_CLASS_DEFERRED_HOLDER, SHIM_CLASS_DEFERRED_REGISTER,
@@ -1911,6 +1911,9 @@ fn builtin_supertypes(name: &str) -> &'static [&'static str] {
         "java/lang/AssertionError" => &["java/lang/Error", "java/lang/Throwable"],
         "java/lang/Error" => &["java/lang/Throwable"],
         "java/lang/MatchException"
+        | "java/lang/ArithmeticException"
+        | "java/lang/IndexOutOfBoundsException"
+        | "java/util/NoSuchElementException"
         | "java/lang/IllegalArgumentException"
         | "java/lang/IllegalStateException"
         | "java/lang/NullPointerException" => &[
@@ -1918,7 +1921,8 @@ fn builtin_supertypes(name: &str) -> &'static [&'static str] {
             "java/lang/Exception",
             "java/lang/Throwable",
         ],
-        "java/lang/RuntimeException" | "java/lang/Exception" => &["java/lang/Throwable"],
+        "java/lang/RuntimeException" => &["java/lang/Exception", "java/lang/Throwable"],
+        "java/lang/Exception" => &["java/lang/Throwable"],
         "net/minecraft/world/level/Level"
         | "net/minecraft/server/level/ServerLevel"
         | "net/minecraft/client/multiplayer/ClientLevel" => &[
@@ -1944,7 +1948,7 @@ fn builtin_supertypes(name: &str) -> &'static [&'static str] {
     }
 }
 
-fn class_name_is_assignable(loader: &ModClassLoader, actual: &str, target: &str) -> bool {
+pub(crate) fn class_name_is_assignable(loader: &ModClassLoader, actual: &str, target: &str) -> bool {
     if actual == target {
         return true;
     }
@@ -2156,7 +2160,7 @@ fn stream_encode(
     codec: JValue,
     buf_handle: ObjHandle,
     value: JValue,
-) -> Result<(), String> {
+) -> Result<(), ClassLoadError> {
     let handle = codec.as_ref().ok_or_else(|| "StreamCodec receiver missing".to_owned())?;
     let data = lock(state)
         .stream_codecs
@@ -2305,7 +2309,7 @@ fn stream_decode(
     rt: &mut McRuntime,
     codec: JValue,
     buf_handle: ObjHandle,
-) -> Result<JValue, String> {
+) -> Result<JValue, ClassLoadError> {
     let handle = codec.as_ref().ok_or_else(|| "StreamCodec receiver missing".to_owned())?;
     let data = lock(state)
         .stream_codecs
@@ -2351,7 +2355,7 @@ fn stream_decode(
             }
             let mut st = lock(state);
             let buf = st.byte_bufs.entry(buf_handle.0).or_default();
-            stream_read_primitive(buf, &kind, rt)
+            Ok(stream_read_primitive(buf, &kind, rt)?)
         }
         StreamCodecData::Of { reader, .. } => {
             let value = invoke_function(loader, rt, reader, JValue::Ref(buf_handle))?;
@@ -2382,7 +2386,7 @@ fn stream_decode(
                 },
                 &values,
             )?
-            .ok_or_else(|| "StreamCodec.composite constructor returned nothing".to_owned())
+            .ok_or_else(|| "StreamCodec.composite constructor returned nothing".to_owned().into())
         }
         StreamCodecData::Map { inner, backward, .. } => {
             let inner_value = JValue::Ref(ObjHandle(inner));
@@ -2673,7 +2677,7 @@ fn reg_ctx<F>(
     descriptor: &str,
     shim: F,
 ) where
-    F: Fn(&mut ModClassLoader, &Arc<Mutex<ShimState>>, &mut McRuntime, &[JValue]) -> ShimResult
+    F: Fn(&mut ModClassLoader, &Arc<Mutex<ShimState>>, &mut McRuntime, &[JValue]) -> Result<Option<JValue>, ClassLoadError>
         + Send
         + Sync
         + 'static,
@@ -2703,20 +2707,20 @@ fn invoke_object_method(
     method: &str,
     descriptor: &str,
     args: &[JValue],
-) -> Result<Option<JValue>, String> {
+) -> Result<Option<JValue>, ClassLoadError> {
     let handle = target
         .as_ref()
         .filter(|handle| !handle.is_null())
         .ok_or_else(|| format!("{method} target is not an object: {target:?}"))?;
     if loader.lambda_of(handle).is_some() {
         return loader
-            .invoke_virtual(handle, method, descriptor, args, rt)
-            .map_err(|err| err.to_string());
+            .invoke_virtual(handle, method, descriptor, args, rt);
     }
     match loader.invoke_virtual(handle, method, descriptor, args, rt) {
         Ok(value) => Ok(value),
         Err(err) => {
-            if method == "get"
+            if matches!(err, ClassLoadError::MethodNotFound(_))
+                && method == "get"
                 && descriptor == "()Ljava/lang/Object;"
                 && let Ok(value) = loader.invoke_static(
                     "net/neoforged/neoforge/registries/DeferredHolder",
@@ -2728,7 +2732,7 @@ fn invoke_object_method(
             {
                 return Ok(value);
             }
-            Err(err.to_string())
+            Err(err)
         }
     }
 }
@@ -2738,7 +2742,7 @@ fn invoke_function(
     rt: &mut McRuntime,
     function: JValue,
     value: JValue,
-) -> Result<JValue, String> {
+) -> Result<JValue, ClassLoadError> {
     Ok(
         invoke_object_method(
             loader,
@@ -2758,7 +2762,7 @@ fn invoke_bifunction(
     function: JValue,
     lhs: JValue,
     rhs: JValue,
-) -> Result<JValue, String> {
+) -> Result<JValue, ClassLoadError> {
     Ok(
         invoke_object_method(
             loader,
@@ -2777,7 +2781,7 @@ fn invoke_predicate(
     rt: &mut McRuntime,
     predicate: JValue,
     value: JValue,
-) -> Result<bool, String> {
+) -> Result<bool, ClassLoadError> {
     let result = invoke_object_method(
         loader,
         rt,
@@ -2795,7 +2799,7 @@ fn invoke_consumer(
     rt: &mut McRuntime,
     consumer: JValue,
     value: JValue,
-) -> Result<(), String> {
+) -> Result<(), ClassLoadError> {
     invoke_object_method(
         loader,
         rt,
@@ -2812,7 +2816,7 @@ fn invoke_int_function(
     rt: &mut McRuntime,
     function: JValue,
     value: i32,
-) -> Result<JValue, String> {
+) -> Result<JValue, ClassLoadError> {
     Ok(
         invoke_object_method(
             loader,
@@ -2831,7 +2835,7 @@ fn invoke_to_int_function(
     rt: &mut McRuntime,
     function: JValue,
     value: JValue,
-) -> Result<i32, String> {
+) -> Result<i32, ClassLoadError> {
     let result = invoke_object_method(
         loader,
         rt,
@@ -2844,7 +2848,7 @@ fn invoke_to_int_function(
     match result {
         JValue::I32(v) => Ok(v),
         JValue::I64(v) => Ok(v as i32),
-        other => Err(format!("ToIntFunction returned {other:?}")),
+        other => Err(format!("ToIntFunction returned {other:?}").into()),
     }
 }
 
@@ -2852,7 +2856,7 @@ fn invoke_supplier(
     loader: &mut ModClassLoader,
     rt: &mut McRuntime,
     supplier: JValue,
-) -> Result<JValue, String> {
+) -> Result<JValue, ClassLoadError> {
     Ok(
         invoke_object_method(
             loader,
@@ -3788,22 +3792,26 @@ fn register_default_mod_shims_with_state(
         let out = if value.is_nan() { 0_i32 } else { (value + 0.5).floor() as i32 };
         Ok(Some(JValue::I32(out)))
     });
-    reg(loader, &state, &mut count, "java/lang/Math", "floorMod", "(II)I", |_, _, args| {
-        let x = i32_arg(args, 0)?;
-        let y = i32_arg(args, 1)?;
-        if y == 0 {
-            return Err("ArithmeticException: / by zero".to_owned());
-        }
-        Ok(Some(JValue::I32(x.rem_euclid(y))))
-    });
-    reg(loader, &state, &mut count, "java/lang/Math", "floorDiv", "(II)I", |_, _, args| {
-        let x = i32_arg(args, 0)?;
-        let y = i32_arg(args, 1)?;
-        if y == 0 {
-            return Err("ArithmeticException: / by zero".to_owned());
-        }
-        Ok(Some(JValue::I32(x.div_euclid(y))))
-    });
+    for (name, quotient) in [("floorDiv", true), ("floorMod", false)] {
+        reg_ctx(loader, &state, &mut count, "java/lang/Math", name, "(II)I", move |loader, _, rt, args| {
+            let x = i32_arg(args, 0)?;
+            let y = i32_arg(args, 1)?;
+            if y == 0 {
+                return Err(loader.implicit_exception("java/lang/ArithmeticException", rt));
+            }
+            // Java rounds toward negative infinity even for negative divisors.
+            let rem = x.wrapping_rem(y);
+            let adjust = rem != 0 && (x ^ y) < 0;
+            let result = if quotient {
+                x.wrapping_div(y) - i32::from(adjust)
+            } else if adjust {
+                rem + y
+            } else {
+                rem
+            };
+            Ok(Some(JValue::I32(result)))
+        });
+    }
     reg(loader, &state, &mut count, "java/lang/Math", "clamp", "(III)I", |_, _, args| {
         let value = i32_arg(args, 0)?;
         let min = i32_arg(args, 1)?;
@@ -3871,17 +3879,17 @@ fn register_default_mod_shims_with_state(
     });
 
     // ---- java/util/Objects ----
-    reg(loader, &state, &mut count, "java/util/Objects", "requireNonNull", "(Ljava/lang/Object;)Ljava/lang/Object;", |_, _, args| {
+    reg_ctx(loader, &state, &mut count, "java/util/Objects", "requireNonNull", "(Ljava/lang/Object;)Ljava/lang/Object;", |loader, _, rt, args| {
         match args.first() {
-            Some(JValue::Null) | None => Err("NullPointerException".to_owned()),
-            Some(JValue::Ref(handle)) if handle.is_null() => Err("NullPointerException".to_owned()),
+            Some(JValue::Null) | None => Err(loader.implicit_exception("java/lang/NullPointerException", rt)),
+            Some(JValue::Ref(handle)) if handle.is_null() => Err(loader.implicit_exception("java/lang/NullPointerException", rt)),
             Some(value) => Ok(Some(*value)),
         }
     });
-    reg(loader, &state, &mut count, "java/util/Objects", "requireNonNull", "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;", |_, _, args| {
+    reg_ctx(loader, &state, &mut count, "java/util/Objects", "requireNonNull", "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;", |loader, _, rt, args| {
         match args.first() {
-            Some(JValue::Null) | None => Err("NullPointerException".to_owned()),
-            Some(JValue::Ref(handle)) if handle.is_null() => Err("NullPointerException".to_owned()),
+            Some(JValue::Null) | None => Err(loader.implicit_exception("java/lang/NullPointerException", rt)),
+            Some(JValue::Ref(handle)) if handle.is_null() => Err(loader.implicit_exception("java/lang/NullPointerException", rt)),
             Some(value) => Ok(Some(*value)),
         }
     });
@@ -3908,10 +3916,10 @@ fn register_default_mod_shims_with_state(
         let mut st = lock(state);
         Ok(Some(alloc_optional(rt, &mut st, None)))
     });
-    reg(loader, &state, &mut count, "java/util/Optional", "of", "(Ljava/lang/Object;)Ljava/util/Optional;", |state, rt, args| {
+    reg_ctx(loader, &state, &mut count, "java/util/Optional", "of", "(Ljava/lang/Object;)Ljava/util/Optional;", |loader, state, rt, args| {
         let value = args.first().copied().unwrap_or(JValue::Null);
-        if matches!(value, JValue::Null) {
-            return Err("NullPointerException: Optional.of".to_owned());
+        if is_null_value(value) {
+            return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
         }
         let mut st = lock(state);
         Ok(Some(alloc_optional(rt, &mut st, Some(value))))
@@ -3936,11 +3944,11 @@ fn register_default_mod_shims_with_state(
         let present = matches!(lock(state).optionals.get(&handle.0), Some(Some(_)));
         Ok(Some(JValue::I32(i32::from(!present))))
     });
-    reg(loader, &state, &mut count, "java/util/Optional", "get", "()Ljava/lang/Object;", |state, _, args| {
+    reg_ctx(loader, &state, &mut count, "java/util/Optional", "get", "()Ljava/lang/Object;", |loader, state, rt, args| {
         let handle = recv_handle(args)?;
         match lock(state).optionals.get(&handle.0) {
             Some(Some(value)) => Ok(Some(*value)),
-            _ => Err("NoSuchElementException".to_owned()),
+            _ => Err(loader.implicit_exception("java/util/NoSuchElementException", rt)),
         }
     });
     reg(loader, &state, &mut count, "java/util/Optional", "orElse", "(Ljava/lang/Object;)Ljava/lang/Object;", |state, _, args| {
@@ -3981,24 +3989,24 @@ fn register_default_mod_shims_with_state(
             lock(state).lists.entry(handle.0).or_default().extend(additions);
             Ok(Some(JValue::I32(i32::from(changed))))
         });
-        reg(loader, &state, &mut count, owner, "get", "(I)Ljava/lang/Object;", |state, _, args| {
+        reg_ctx(loader, &state, &mut count, owner, "get", "(I)Ljava/lang/Object;", |loader, state, rt, args| {
             let handle = recv_handle(args)?;
             let index = i32_arg(args, 1)?;
             let st = lock(state);
             let list = st.lists.get(&handle.0).ok_or_else(|| "get on non-list".to_owned())?;
-            list.get(usize::try_from(index).map_err(|_| format!("list index {index} out of bounds"))?)
+            usize::try_from(index).ok().and_then(|i| list.get(i))
                 .copied()
-                .ok_or_else(|| format!("list index {index} out of bounds"))
+                .ok_or_else(|| loader.implicit_exception("java/lang/IndexOutOfBoundsException", rt))
                 .map(Some)
         });
-        reg(loader, &state, &mut count, owner, "set", "(ILjava/lang/Object;)Ljava/lang/Object;", |state, _, args| {
+        reg_ctx(loader, &state, &mut count, owner, "set", "(ILjava/lang/Object;)Ljava/lang/Object;", |loader, state, rt, args| {
             let handle = recv_handle(args)?;
             let index = i32_arg(args, 1)?;
             let value = args.get(2).copied().unwrap_or(JValue::Null);
             let mut st = lock(state);
             let list = st.lists.get_mut(&handle.0).ok_or_else(|| "set on non-list".to_owned())?;
-            let slot = list.get_mut(usize::try_from(index).map_err(|_| format!("list index {index} out of bounds"))?)
-                .ok_or_else(|| format!("list index {index} out of bounds"))?;
+            let slot = usize::try_from(index).ok().and_then(|i| list.get_mut(i))
+                .ok_or_else(|| loader.implicit_exception("java/lang/IndexOutOfBoundsException", rt))?;
             let old = *slot;
             *slot = value;
             Ok(Some(old))
@@ -4093,11 +4101,11 @@ fn register_default_mod_shims_with_state(
             let has = st.iterators.get(&handle.0).is_some_and(|(items, cursor)| *cursor < items.len());
             Ok(Some(JValue::I32(i32::from(has))))
         });
-        reg(loader, &state, &mut count, iter_owner, "next", "()Ljava/lang/Object;", |state, _, args| {
+        reg_ctx(loader, &state, &mut count, iter_owner, "next", "()Ljava/lang/Object;", |loader, state, rt, args| {
             let handle = recv_handle(args)?;
             let mut st = lock(state);
             let entry = st.iterators.get_mut(&handle.0).ok_or_else(|| "next on non-iterator".to_owned())?;
-            let value = entry.0.get(entry.1).copied().ok_or_else(|| "NoSuchElementException".to_owned())?;
+            let value = entry.0.get(entry.1).copied().ok_or_else(|| loader.implicit_exception("java/util/NoSuchElementException", rt))?;
             entry.1 += 1;
             Ok(Some(value))
         });
@@ -4108,15 +4116,15 @@ fn register_default_mod_shims_with_state(
         let has = st.iterators.get(&handle.0).is_some_and(|(_, cursor)| *cursor > 0);
         Ok(Some(JValue::I32(i32::from(has))))
     });
-    reg(loader, &state, &mut count, "java/util/ListIterator", "previous", "()Ljava/lang/Object;", |state, _, args| {
+    reg_ctx(loader, &state, &mut count, "java/util/ListIterator", "previous", "()Ljava/lang/Object;", |loader, state, rt, args| {
         let handle = recv_handle(args)?;
         let mut st = lock(state);
         let entry = st.iterators.get_mut(&handle.0).ok_or_else(|| "previous on non-iterator".to_owned())?;
         if entry.1 == 0 {
-            return Err("NoSuchElementException".to_owned());
+            return Err(loader.implicit_exception("java/util/NoSuchElementException", rt));
         }
         entry.1 -= 1;
-        let value = entry.0.get(entry.1).copied().ok_or_else(|| "NoSuchElementException".to_owned())?;
+        let value = entry.0.get(entry.1).copied().ok_or_else(|| loader.implicit_exception("java/util/NoSuchElementException", rt))?;
         Ok(Some(value))
     });
     reg(loader, &state, &mut count, "java/util/ListIterator", "nextIndex", "()I", |state, _, args| {
@@ -5878,7 +5886,7 @@ fn register_default_mod_shims_with_state(
             if std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some() {
                 eprintln!("Stream.sorted failed: cmp={comparator:?} items={items:?} err={err}");
             }
-            return Err(err);
+            return Err(err.into());
         }
         let mut st = lock(state);
         Ok(Some(alloc_stream(rt, &mut st, items)))
@@ -5932,22 +5940,18 @@ fn register_default_mod_shims_with_state(
             // Generic Java Collector contract for any lifted JDK/Guava/mod Collector:
             // supplier().get() -> accumulator().accept(acc, elem) -> finisher().apply(acc)
             let supplier = loader
-                .invoke_virtual(collector_handle, "supplier", "()Ljava/util/function/Supplier;", &[], rt)
-                .map_err(|err| format!("Collector.supplier: {err}"))?
+                .invoke_virtual(collector_handle, "supplier", "()Ljava/util/function/Supplier;", &[], rt)?
                 .and_then(|v| v.as_ref())
                 .ok_or_else(|| "Stream.collect unknown collector (null supplier)".to_owned())?;
             let accumulator = loader
-                .invoke_virtual(collector_handle, "accumulator", "()Ljava/util/function/BiConsumer;", &[], rt)
-                .map_err(|err| format!("Collector.accumulator: {err}"))?
+                .invoke_virtual(collector_handle, "accumulator", "()Ljava/util/function/BiConsumer;", &[], rt)?
                 .and_then(|v| v.as_ref())
                 .ok_or_else(|| "Stream.collect null accumulator".to_owned())?;
             let finisher = loader
-                .invoke_virtual(collector_handle, "finisher", "()Ljava/util/function/Function;", &[], rt)
-                .map_err(|err| format!("Collector.finisher: {err}"))?
+                .invoke_virtual(collector_handle, "finisher", "()Ljava/util/function/Function;", &[], rt)?
                 .and_then(|v| v.as_ref());
             let acc = loader
-                .invoke_virtual(supplier, "get", "()Ljava/lang/Object;", &[], rt)
-                .map_err(|err| format!("Collector.supplier.get: {err}"))?
+                .invoke_virtual(supplier, "get", "()Ljava/lang/Object;", &[], rt)?
                 .unwrap_or(JValue::Null);
             for item in items {
                 loader
@@ -5957,8 +5961,7 @@ fn register_default_mod_shims_with_state(
                         "(Ljava/lang/Object;Ljava/lang/Object;)V",
                         &[acc, item],
                         rt,
-                    )
-                    .map_err(|err| format!("Collector.accumulator.accept: {err}"))?;
+                    )?;
             }
             let final_val = if let Some(fin_handle) = finisher {
                 loader
@@ -5968,8 +5971,7 @@ fn register_default_mod_shims_with_state(
                         "(Ljava/lang/Object;)Ljava/lang/Object;",
                         &[acc],
                         rt,
-                    )
-                    .map_err(|err| format!("Collector.finisher.apply: {err}"))?
+                    )?
                     .unwrap_or(acc)
             } else {
                 acc
@@ -7332,7 +7334,7 @@ fn register_default_mod_shims_with_state(
         loader.ensure_initialized(&class_name, rt).map_err(|err| err.to_string())?;
         match loader.get_static(&class_name, &name) {
             Some(value) => Ok(Some(value)),
-            None => Err(format!("Enum constant {class_name}.{name} not found")),
+            None => Err(format!("Enum constant {class_name}.{name} not found").into()),
         }
     });
 
@@ -7398,16 +7400,19 @@ fn register_default_mod_shims_with_state(
         match inner {
             Some(value) => Ok(Some(value)),
             None => {
-                let _ = invoke_supplier(loader, rt, supplier)?;
-                Err("NoSuchElementException".to_owned())
+                let supplied = invoke_supplier(loader, rt, supplier)?;
+                match supplied.as_ref().filter(|h| !h.is_null()) {
+                    Some(object) => Err(loader.thrown(object, rt)),
+                    None => Err(loader.implicit_exception("java/lang/NullPointerException", rt)),
+                }
             }
         }
     });
-    reg(loader, &state, &mut count, "java/util/Optional", "orElseThrow", "()Ljava/lang/Object;", |state, _, args| {
+    reg_ctx(loader, &state, &mut count, "java/util/Optional", "orElseThrow", "()Ljava/lang/Object;", |loader, state, rt, args| {
         let handle = recv_handle(args)?;
         match lock(state).optionals.get(&handle.0).copied().flatten() {
             Some(value) => Ok(Some(value)),
-            None => Err("NoSuchElementException".to_owned()),
+            None => Err(loader.implicit_exception("java/util/NoSuchElementException", rt)),
         }
     });
     reg(loader, &state, &mut count, "java/util/Optional", "stream", "()Ljava/util/stream/Stream;", |state, rt, args| {
@@ -7689,7 +7694,6 @@ fn register_default_mod_shims_with_state(
             loader
                 .invoke_virtual(action, "run", "()Ljava/lang/Object;", &[], rt)
                 .map(|opt| Some(opt.unwrap_or(JValue::Null)))
-                .map_err(|err| format!("AccessController.doPrivileged: {err}"))
         });
     }
     reg(loader, &state, &mut count, "net/minecraft/core/MappedRegistry", "setSync", "(Z)V", |_, _, _| Ok(None));
@@ -9612,7 +9616,7 @@ fn register_wave2_shims(
                     rt,
                 ) {
                     Ok(_) => return Ok(None),
-                    Err(err) if is_lambda => return Err(err.to_string()),
+                    Err(err) if is_lambda => return Err(err),
                     Err(_) => {}
                 }
             }
