@@ -541,7 +541,8 @@ fn decode_slot_nbt(bytes: &[u8], index: usize) -> Result<Option<NbtRoot>, MultiD
     Ok(Some(decode_nbt(&raw)?))
 }
 
-fn apply_mutation_to_loaded_chunk(column: &mut ChunkColumn, mutation: &BlockMutation) {
+/// Apply a mutation to its loaded column without queueing a second save.
+pub fn apply_mutation_to_loaded_chunk(column: &mut ChunkColumn, mutation: &BlockMutation) {
     let Ok(section_y) = i8::try_from(SectionIdx::from_block_pos(&mutation.pos).get()) else {
         return;
     };

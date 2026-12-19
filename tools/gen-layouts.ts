@@ -8,7 +8,7 @@ import { which } from "./lib/machine.ts";
 
 export type PacketRow = { phase: string; direction: string; id: number; name: string };
 export type RegistryRow = { id: number; name: string };
-export type DefaultBlockState = { name: string; id: number };
+export type DefaultBlockState = { name: string; id: number; properties?: [string, string][] };
 
 export type ParsedLayouts = {
   version: string;
@@ -83,12 +83,18 @@ function parseBlocks(raw: unknown, defaults: DefaultBlockState[]): number {
     const states = entry.states;
     if (!Array.isArray(states)) continue;
     total += states.length;
-    let defaultId: number | undefined;
+    let selected: DefaultBlockState | undefined;
     for (const s of states) {
       if (!isObj(s) || typeof s.id !== "number") continue;
-      if (s.default === true || defaultId === undefined) defaultId = s.id;
+      if (selected && s.default !== true) continue;
+      selected = { name, id: s.id };
+      if (isObj(s.properties)) {
+        selected.properties = Object.entries(s.properties)
+          .map(([key, value]): [string, string] => [key, String(value)])
+          .sort(([a], [b]) => cmpStr(a, b));
+      }
     }
-    if (defaultId !== undefined) defaults.push({ name, id: defaultId });
+    if (selected) defaults.push(selected);
   }
   return total;
 }
@@ -185,7 +191,25 @@ export function renderLayoutsRs(p: ParsedLayouts): string {
     for (const r of p.defaultBlockStates) lines.push(...tupleRow([rsStr(r.name), String(r.id)], p.defaultBlockStates.length > 1));
     lines.push("];");
   }
+  // Many blocks share the same default property set. Emit each set once.
+  const propertyGroups = new Map<string, number[]>();
+  for (const { id, properties } of p.defaultBlockStates) {
+    if (!properties?.length) continue;
+    const row = properties.map(([key, value]) => `(${rsStr(key)}, ${rsStr(value)})`).join(", ");
+    const ids = propertyGroups.get(row) ?? [];
+    ids.push(id);
+    propertyGroups.set(row, ids);
+  }
   lines.push(
+    "",
+    "/// Properties of vanilla default states, as stored in the Anvil palette.",
+    "#[rustfmt::skip]",
+    "pub fn default_state_properties(state_id: i32) -> &'static [(&'static str, &'static str)] {",
+    "    match state_id {",
+    ...Array.from(propertyGroups, ([row, ids]) => `        ${ids.sort((a, b) => a - b).join(" | ")} => &[${row}],`),
+    "        _ => &[],",
+    "    }",
+    "}",
     "",
     "pub fn packet_id(phase: &str, direction: &str, name: &str) -> Option<i32> {",
     "    PROTOCOL_PACKETS",

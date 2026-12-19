@@ -65,6 +65,23 @@ test("renderLayoutsRs is deterministic, carries provenance, and changes when an 
   expect(b.hashes.packets).not.toBe(a.hashes.packets);
 });
 
+test("Anvil properties follow the selected default when its state ID changes", () => {
+  const generate = (id: number) => renderLayoutsRs(parseReports({
+    blocksJson: JSON.stringify({
+      "example:post": { states: [
+        { id: 7, properties: { axis: "x" } },
+        { id, default: true, properties: { lit: "false", axis: "y" } },
+      ] },
+    }),
+  }));
+  const properties = '&[("axis", "y"), ("lit", "false")]';
+  expect(generate(8)).toContain(`8 => ${properties},`);
+  const changed = generate(12);
+  expect(changed).toContain(`12 => ${properties},`);
+  expect(changed).not.toContain(`8 => ${properties},`);
+  expect(changed).not.toContain('("axis", "x")');
+});
+
 test("absent inputs yield empty tables, not errors", () => {
   const p = parseReports({});
   expect(p.packets).toEqual([]);
