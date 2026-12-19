@@ -1220,6 +1220,68 @@ fn extract_jar_entries(jar: &[u8], include_nested: bool) -> Option<Vec<(String, 
     Some(out)
 }
 
+/// Server-side Java declarations. A client-only jar contributes no classes.
+#[derive(Debug, Default)]
+pub struct FabricServer {
+    pub client_only: bool,
+    pub main: Vec<String>,
+    pub server: Vec<String>,
+}
+
+/// Read just root descriptors, without inflating classes or nested dependencies.
+/// Preserve the existing FML path for jars that ship both loader descriptors.
+pub fn fabric_server(jar: &[u8]) -> Result<Option<FabricServer>, String> {
+    let entries = extract_jar_entries(jar, false).ok_or("invalid mod archive")?;
+    if entries.iter().any(|(path, _)| {
+        matches!(
+            path.as_str(),
+            "META-INF/mods.toml" | "META-INF/neoforge.mods.toml"
+        )
+    }) {
+        return Ok(None);
+    }
+    let Some((_, json)) = entries.iter().find(|(path, _)| path == "fabric.mod.json") else {
+        return Ok(None);
+    };
+    let spec: Value = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    if !spec.is_object()
+        || spec
+            .get("entrypoints")
+            .is_some_and(|entries| !entries.is_object())
+    {
+        return Err("invalid Fabric entrypoint descriptor".to_owned());
+    }
+    if spec["environment"] == "client" {
+        return Ok(Some(FabricServer {
+            client_only: true,
+            ..Default::default()
+        }));
+    }
+    let mut plan = FabricServer::default();
+    for (kind, owners) in [("main", &mut plan.main), ("server", &mut plan.server)] {
+        let Some(targets) = spec["entrypoints"].get(kind) else {
+            continue;
+        };
+        for target in targets
+            .as_array()
+            .ok_or("expected an array of Fabric entrypoints")?
+        {
+            if let Some(adapter) = target.get("adapter")
+                && adapter != "default"
+            {
+                return Err(format!("unsupported Fabric adapter {adapter}"));
+            }
+            let owner = target
+                .as_str()
+                .or_else(|| target["value"].as_str())
+                .filter(|s| !s.is_empty() && !s.contains("::"))
+                .ok_or_else(|| format!("expected a Fabric {kind} class, got {target}"))?;
+            owners.push(owner.replace('.', "/"));
+        }
+    }
+    Ok(Some(plan))
+}
+
 fn nodes_from_descriptor_texts(entries: &[(String, Vec<u8>)]) -> Vec<ModNode> {
     let find_text = |want_lower: &str| -> Option<String> {
         entries.iter().find_map(|(name, data)| {

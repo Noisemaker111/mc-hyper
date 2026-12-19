@@ -1,0 +1,97 @@
+//! Install declared Fabric classes lazily. They never join the speculative
+//! class-initializer sweep. Any exception aborts the unpublished session.
+use super::{ModBeTicker, PlatformClassIndex, names};
+use std::{path::PathBuf, sync::Arc};
+
+impl ModBeTicker {
+    pub(crate) fn load_session_jars(&mut self, paths: &[PathBuf]) -> Result<(), String> {
+        let mut application = Vec::new();
+        let mut main = Vec::new();
+        let mut server = Vec::new();
+        for path in paths {
+            let bytes = std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+            match mchyper_mmt::dep_graph::fabric_server(&bytes)
+                .map_err(|err| format!("{}: {err}", path.display()))?
+            {
+                None => {
+                    if let Err(err) = self.load_mod_jar_bytes(&bytes) {
+                        eprintln!(
+                            "vanilla session mod jar load failed {}: {err}",
+                            path.display()
+                        );
+                    }
+                }
+                Some(plan) if plan.client_only => {}
+                Some(plan) => {
+                    application.push(path.clone());
+                    main.extend(plan.main);
+                    server.extend(plan.server);
+                }
+            }
+        }
+        if application.is_empty() {
+            return Ok(());
+        }
+        self.loaded_jars += application.len();
+        self.loader
+            .set_application_index(Arc::new(PlatformClassIndex::from_jars(application)));
+        if (!main.is_empty() || !server.is_empty())
+            && let Some(table) = names::load("1.21.1")?
+        {
+            self.loader.set_intermediary(Arc::new(table));
+        }
+        for (method, owners) in [("onInitialize", main), ("onInitializeServer", server)] {
+            for owner in owners {
+                let mut run = || {
+                    let receiver = self.loader.new_instance(&owner, &mut self.runtime)?;
+                    self.loader.invoke_constructor(
+                        receiver,
+                        &owner,
+                        "()V",
+                        &[],
+                        &mut self.runtime,
+                    )?;
+                    self.loader
+                        .invoke_virtual(receiver, method, "()V", &[], &mut self.runtime)
+                };
+                run().map_err(|err| format!("{owner}.{method}()V: {err}"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "uses the verified intermediary jars from tools/registry-calls.ts"]
+fn packaged_server_session() {
+    let dir = PathBuf::from(std::env::var_os("MCHYPER_REGISTRY_JARS").unwrap());
+    for (file, expected) in [
+        ("full.jar", vec!["probe:other", "probe:switch"]),
+        ("reduced.jar", vec!["probe:other"]),
+    ] {
+        let mut ticker = ModBeTicker::new();
+        ticker.load_session_jars(&[dir.join(file)]).unwrap();
+        let receipt = ticker.run_loaded_mod_initializers();
+        assert_eq!(receipt.clinits_attempted, 0);
+        let entries = ticker.registered_mod_entries_by_registry();
+        assert_eq!(entries["minecraft:item"], expected);
+        assert_eq!(
+            entries.get("minecraft:block").map(Vec::as_slice),
+            (file == "full.jar").then_some(&[String::from("probe:switch")][..])
+        );
+        assert_eq!(
+            ticker.runtime.registry_writes.len(),
+            expected.len() + usize::from(file == "full.jar")
+        );
+    }
+    let mut broken = ModBeTicker::new();
+    let err = broken
+        .load_session_jars(&[dir.join("broken.jar")])
+        .unwrap_err();
+    assert!(err.contains("onInitialize"), "{err}");
+    assert_eq!(
+        broken.runtime.registry_writes,
+        [("minecraft:item".to_owned(), "probe:other".to_owned())]
+    );
+    println!("Server session matched both providers and refused startup after one write");
+}

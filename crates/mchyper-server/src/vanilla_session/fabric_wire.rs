@@ -5,6 +5,7 @@
 use super::*;
 
 const BRAND: &[u8] = b"\x0fminecraft:brand\x06fabric";
+const VANILLA: &[u8] = b"\x0fminecraft:brand\x07vanilla";
 const REGISTER: &[u8] = b"\x12minecraft:registerfabric:registry/sync/complete";
 const PING: &[u8] = b"\x00\xfa\xb7\x1c";
 const OFFER: &[u8] = b"\x12minecraft:registerfabric:registry/sync/direct";
@@ -43,12 +44,14 @@ fn direct_registry_configuration() {
         Malformed,
         PacksFirst,
         CompleteFirst,
+        VanillaBrand,
     }
     for case in [
         Case::NoOffer,
         Case::Malformed,
         Case::PacksFirst,
         Case::CompleteFirst,
+        Case::VanillaBrand,
     ] {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         client
@@ -82,7 +85,12 @@ fn direct_registry_configuration() {
             frame.payload
         };
         let before = server.modded_registry_syncs_sent();
-        assert!(send(&mut conn, 2, BRAND));
+        let brand = match case {
+            Case::NoOffer | Case::VanillaBrand => VANILLA,
+            _ => BRAND,
+        };
+        assert!(send(&mut conn, 2, brand));
+        assert_eq!(conn.registry_sync, RegistrySync::AwaitFabricRegistration);
         assert_eq!(read(1), REGISTER);
         assert_eq!(read(5), PING);
         if case != Case::CompleteFirst {

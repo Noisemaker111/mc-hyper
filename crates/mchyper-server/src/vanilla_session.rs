@@ -1150,14 +1150,9 @@ impl VanillaSessionServer {
             let index = PlatformClassIndex::from_dirs(&dirs);
             mod_be_ticker.set_platform_index(Arc::new(index));
         }
-        for jar_path in &config.mod_jars {
-            if let Err(err) = mod_be_ticker.load_mod_jar_path(jar_path) {
-                eprintln!(
-                    "vanilla session mod jar load failed {}: {err}",
-                    jar_path.display()
-                );
-            }
-        }
+        mod_be_ticker
+            .load_session_jars(&config.mod_jars)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         let _mod_init_receipt = mod_be_ticker.run_loaded_mod_initializers();
         let registered_server_configs = mod_be_ticker.registered_server_configs().to_vec();
         let captured_mod_registries = mod_be_ticker.registered_mod_entries_by_registry();
@@ -3004,9 +2999,8 @@ fn handle_configuration_custom_payload(
         conn.username
     ));
 
-    // minecraft:brand — vanilla clients stop here; a NeoForge brand
-    // triggers the empty-query handshake immediately (before
-    // FinishConfiguration, deferring it until negotiation completes).
+    // A brand is only a hint. A vanilla-branded peer may support Fabric
+    // channels and wait for our registration before offering its own.
     if packet.channel == CHANNEL_MINECRAFT_BRAND {
         conn.saw_real_client_config = true;
         let brand = decode_brand(&packet.data);
@@ -3014,7 +3008,14 @@ fn handle_configuration_custom_payload(
             "minecraft_brand brand={brand} user={}",
             conn.username
         ));
-        if conn.client_protocol == PROTOCOL_1_21_1 && brand.eq_ignore_ascii_case("fabric") {
+        if conn.client_protocol == PROTOCOL_1_21_1
+            && (brand.eq_ignore_ascii_case("fabric")
+                || (brand.eq_ignore_ascii_case("vanilla")
+                    && (settings.captured_mod_registries
+                        .get("minecraft:item")
+                        .is_some_and(|ids| !ids.is_empty())
+                        || !settings.captured_block_states.is_empty())))
+        {
             return fabric_sync::advertise(conn);
         }
         if brand.to_ascii_lowercase().contains("neoforge") {

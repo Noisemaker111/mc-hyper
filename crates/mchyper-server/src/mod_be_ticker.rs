@@ -9,6 +9,9 @@
 //! that single target: the remaining targets still tick and the server
 //! tick loop never aborts.
 
+mod fabric;
+mod names;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -177,7 +180,7 @@ impl ModBeTicker {
         self.runtime.registered_mod_entries.len()
     }
 
-    /// Executed `DeferredRegister` entries captured at runtime, grouped
+    /// Direct and deferred entries captured at runtime, grouped
     /// by canonical registry id (`"minecraft:item"`, `"minecraft:block"`,
     /// `"minecraft:block_entity_type"`, or `"minecraft:<kind>"` /
     /// `"<kind>"` as-is for other registries) with sorted, deduped
@@ -185,11 +188,14 @@ impl ModBeTicker {
     /// `"item"` / `"items"` / `"minecraft:item"` (and the block /
     /// block-entity equivalents) are normalized structurally; entries
     /// with invalid namespaces or paths are filtered out. Only entries
-    /// recorded by real executed mod bytecode running
-    /// `DeferredRegister.register(...)` appear here — never heuristic
-    /// asset filenames.
+    /// recorded by executed registration calls appear here.
     pub fn registered_mod_entries_by_registry(&self) -> BTreeMap<String, Vec<String>> {
         let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (registry, entry) in &self.runtime.registry_writes {
+            if crate::pack_data_sync::is_valid_namespaced(entry) {
+                grouped.entry(registry.clone()).or_default().insert(entry.clone());
+            }
+        }
         for (registry_kind, namespace, path) in &self.runtime.registered_mod_entries {
             let registry_kind = registry_kind.trim().to_ascii_lowercase();
             if registry_kind.is_empty() {

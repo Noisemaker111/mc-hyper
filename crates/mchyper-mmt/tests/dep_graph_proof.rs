@@ -381,3 +381,28 @@ fn real_atm10_and_rlcraft_pack_dependency_graph_proof() {
         assert!(report.total_edges > 0, "{label} should extract dependency edges");
     }
 }
+
+#[test]
+fn fabric_server_selects_declared_classes_and_rejects_unhandled_adapters() {
+    use mchyper_mmt::dep_graph::fabric_server;
+    let plan = |json: &str| fabric_server(&build_stored_jar(&[("fabric.mod.json", json.as_bytes())]));
+    let common = plan(r#"{"entrypoints":{"main":["a.First", {"value":"a.Second","adapter":"default"}],"client":["c.Only"],"server":["s.Dedicated"]}}"#)
+        .unwrap().unwrap();
+    assert_eq!(common.main, ["a/First", "a/Second"]);
+    assert_eq!(common.server, ["s/Dedicated"]);
+    assert!(!common.client_only);
+    let client = plan(r#"{"environment":"client","entrypoints":{"main":["c.Only"]}}"#)
+        .unwrap().unwrap();
+    assert!(client.client_only && client.main.is_empty());
+    for bad in [
+        r#"{"entrypoints":{"main":["a.Method::init"]}}"#,
+        r#"{"entrypoints":{"server":[{"value":"b.Start","adapter":"unknown"}]}}"#,
+        r#"{"entrypoints":[]}"#,
+    ] {
+        assert!(plan(bad).is_err());
+    }
+    assert!(fabric_server(&build_stored_jar(&[
+        ("fabric.mod.json", b"{}"),
+        ("META-INF/neoforge.mods.toml", b""),
+    ])).unwrap().is_none());
+}
