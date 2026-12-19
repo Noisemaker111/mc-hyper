@@ -1,0 +1,40 @@
+import { expect, test } from "bun:test";
+import { attempts, compare, summarize } from "./constructor-results";
+
+const selected = ["1\tOne", "1\tOther", "2\tTwo", "3\tThree", "3\tExtra", "4\tClient"];
+const first = "method not found: api/Shared.read(I)V";
+const overload = "method not found: api/Shared.read(J)V";
+const evidence = [
+  "1\tOne\ta\t()V\tfailed\t" + first + "\tminecraft:item=a:item",
+  "1\tOther\ta\t()V\tfailed\t" + first + "\t",
+  "2\tTwo\tb\t()V\tfailed\t" + first + "\t",
+  "3\tThree\tc\t()V\tfailed\t" + overload + "\t",
+  "3\tExtra\tc\t()V\treturned\t\tminecraft:block=c:block",
+  "4\tClient\t\t\tfiltered\t\t",
+].join("\n") + "\n";
+
+test("count each affected jar once and expose gaps, overloads and partial registrations", () => {
+  const rows = attempts(evidence, selected);
+  const result = summarize(rows, 5);
+  expect(result).toMatchObject({attemptedJars:3, failedJars:3, top12Jars:3,
+    signatures:2, noAttempt:2, returnedAndFailed:1});
+  expect(result.ranked[0]).toMatchObject({error:first, jars:[1,2], partialWrites:1});
+  expect(result.families).toEqual([{name:"method lookup on api/Shared", jars:[1,2,3], errors:[first,overload]}]);
+  rows[3].jar = 1;
+  expect(summarize(rows, 5).top12Jars).toBe(2);
+});
+
+test("a later failure is distinct from returning and losing a write is visible", () => {
+  const before = attempts(evidence, selected);
+  const after = attempts(evidence.replace(first, "next failure")
+    .replace("minecraft:item=a:item", "").replace("failed\t" + overload, "returned\t")
+    .replace("returned\t\tminecraft:block", "failed\tunexpected\tminecraft:block"), selected);
+  const diff = compare(before, after);
+  expect(diff).toMatchObject({newlyReturned:1, returnToFailure:1, changedFailure:1});
+  expect(diff.changed[0].writesChanged).toBeTrue();
+  expect(() => attempts(evidence.slice(0, evidence.lastIndexOf("4\t")), selected)).toThrow();
+  expect(() => attempts(evidence.replace("2\tTwo", "2\tOne"), selected)).toThrow();
+  expect(() => attempts(evidence.replace(first, ""), selected)).toThrow();
+  after[0].descriptor = "(I)V";
+  expect(() => compare(before, after)).toThrow();
+});

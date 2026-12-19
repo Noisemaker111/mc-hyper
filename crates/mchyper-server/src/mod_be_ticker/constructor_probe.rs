@@ -1,0 +1,112 @@
+//! Replay only the selected @Mod constructor. Each attempt gets fresh
+//! statics and heap, while the immutable pack classpath is shared.
+use super::*;
+use std::{
+    env, fs,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+};
+
+#[test]
+#[ignore = "uses verified local inputs from bun tools/pack-blockers.ts"]
+fn isolated_constructors() {
+    let root = PathBuf::from(env::var_os("MCHYPER_PROBE_DIR").unwrap());
+    let paths = fs::read_to_string(root.join("inputs.tsv")).unwrap();
+    let jars = paths
+        .lines()
+        .map(|row| PathBuf::from(row.splitn(3, '\t').nth(2).unwrap()))
+        .collect();
+    let index = Arc::new(PlatformClassIndex::from_jars(jars));
+    let libraries = fs::read_to_string(root.join("libraries.tsv")).unwrap();
+    let platform = Arc::new(PlatformClassIndex::from_jars(
+        libraries
+            .lines()
+            .map(|row| PathBuf::from(row.split_once('\t').unwrap().1))
+            .collect(),
+    ));
+    let selected = fs::read_to_string(root.join("selected.tsv")).unwrap();
+    let lines: Vec<_> = selected.lines().collect();
+    let next = AtomicUsize::new(0);
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    let mut rows = vec![String::new(); lines.len()];
+    thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::channel();
+        for _ in 0..workers {
+            let send = send.clone();
+            let (lines, next, index, platform) = (&lines, &next, &index, &platform);
+            scope.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(line) = lines.get(i) else { break };
+                    send.send((i, probe(line, index.clone(), platform.clone())))
+                        .unwrap();
+                }
+            });
+        }
+        drop(send);
+        let mut last = Instant::now();
+        for (count, (i, row)) in receive.into_iter().enumerate() {
+            rows[i] = row;
+            if last.elapsed().as_secs() >= 10 {
+                eprintln!("Completed {}/{} constructors", count + 1, lines.len());
+                last = Instant::now();
+            }
+        }
+    });
+    assert!(rows.iter().all(|row| !row.is_empty()));
+    fs::write(root.join("attempts.tsv"), rows.concat()).unwrap();
+}
+
+fn probe(line: &str, index: Arc<PlatformClassIndex>, platform: Arc<PlatformClassIndex>) -> String {
+    let (_, class) = line.split_once('\t').unwrap();
+    let mut ticker = ModBeTicker::new();
+    ticker.loader.set_application_index(index);
+    ticker.set_platform_index(platform);
+    let mut status = "unreadable";
+    let mut error = String::new();
+    let mut descriptor = String::new();
+    let mut id = String::new();
+    if ticker.loader.ensure_class_loaded(class) {
+        status = "filtered";
+        let entry = ticker
+            .loader
+            .mod_entrypoints()
+            .into_iter()
+            .find(|(name, _, _)| name == class);
+        if let Some(entry) = entry {
+            status = "unsupported_constructor";
+            id.clone_from(&entry.1);
+            ticker.run_constructors(vec![entry], false, |desc, result| {
+                descriptor = desc.to_owned();
+                match result {
+                    Ok(()) => status = "returned",
+                    Err(reason) => {
+                        status = "failed";
+                        error = reason;
+                    }
+                }
+            });
+        }
+    }
+    let clean = |v: &str| v.replace(['\t', '\n', '\r'], " ");
+    let writes = ticker
+        .registered_mod_entries_by_registry()
+        .into_iter()
+        .flat_map(|(registry, names)| {
+            names
+                .into_iter()
+                .map(move |name| format!("{registry}={name}"))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{line}\t{}\t{}\t{status}\t{}\t{}\n",
+        clean(&id),
+        clean(&descriptor),
+        clean(&error),
+        clean(&writes)
+    )
+}

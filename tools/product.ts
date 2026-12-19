@@ -34,6 +34,7 @@ for (const [label, dir] of [["Server", server], ["Client", client]]) {
   console.log(label, "direct mmt-layer dependencies:", consumers.join(", ") || "NONE (integration gap)");
 }
 console.log("api-demand.ts JARS = ranked compiled dependencies | compiled-proof.ts [RUN SIDE] = Java/Rust replay");
+console.log("pack-blockers.ts DEMAND [--compare RUN [--focus TEXT]] = rank isolated NeoForge constructor failures");
 console.log("api = stock method inventory and differential tests | check = component tests | proof = client gaps");
 if (failed) process.exit(1);
 

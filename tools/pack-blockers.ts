@@ -1,0 +1,125 @@
+// Isolate NeoForge server constructors across a verified api-demand index.
+import assert from "node:assert/strict";
+import { mkdtempSync, readdirSync, statSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { exec, main, need, step, verify } from "../lib/run";
+import { attempts, compare, summarize, type Attempt } from "./lib/constructor-results";
+
+const root = resolve(import.meta.dir, "..");
+const read = (dir: string, file: string) => Bun.file(join(dir, file)).text();
+const sha = (bytes: string | Uint8Array) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+const lines = (text: string) => text.split(/\r?\n/).filter(Boolean);
+
+main("pack-blockers", async args => {
+  const {positionals, values} = parseArgs({args, allowPositionals: true, options: {
+    library: {type:"string", multiple:true}, compare: {type:"string"}, smoke: {type:"boolean"},
+    launcher: {type:"string"}, focus: {type:"string"},
+  }});
+  await need("one api-demand run", () => positionals.length === 1 ||
+    "bun tools/pack-blockers.ts DEMAND [--launcher VERSION.json] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--focus ERROR_TEXT]]");
+  const previous = values.compare && resolve(values.compare);
+  if (values.focus) assert(previous && !values.smoke, "Focus needs --compare and cannot use --smoke");
+  const demand = resolve(positionals[0]);
+  const out = mkdtempSync(join(root, ".runs", "constructors-"));
+  console.log("Evidence", out);
+  const manifest = await read(demand, "inputs.tsv");
+  if (previous) assert.equal(sha(await read(previous, "inputs.tsv")), sha(manifest), "Different archive inputs");
+  const inputs = lines(manifest);
+  const hashes = new Set<string>();
+  for (const [i, line] of inputs.entries()) {
+    const [id, hash, file] = line.split("\t");
+    assert(Number(id) === i + 1 && /^[0-9a-f]{64}$/.test(hash) && file && !hashes.has(hash));
+    hashes.add(hash);
+  }
+  const aliases = new Set(lines(await read(demand, "duplicates.txt")));
+  await Bun.write(join(out, "inputs.tsv"), manifest);
+  const libraries = new Map<string, string>();
+  async function include(path: string, expected?: string) {
+    const bytes = await Bun.file(path).bytes();
+    if (expected) assert.equal(new Bun.CryptoHasher("sha1").update(bytes).digest("hex"), expected, path);
+    const hash = sha(bytes);
+    if (!hashes.has(hash) && !libraries.has(hash)) libraries.set(hash, path);
+  }
+  await step("pin ordered supporting libraries", async () => {
+    if (previous && !values.launcher && !values.library) {
+      for (const row of lines(await read(previous, "libraries.tsv"))) {
+        const [hash, path] = row.split("\t");
+        await include(path);
+        assert.equal(libraries.get(hash), path, "Changed supporting library " + path);
+      }
+    }
+    if (values.launcher) {
+      const version = resolve(values.launcher);
+      const base = resolve(version, "../../../libraries");
+      for (const {downloads} of (await Bun.file(version).json()).libraries) {
+        const artifact = downloads.artifact;
+        assert(artifact?.sha1 && artifact.path && !artifact.path.includes(".."));
+        await include(join(base, artifact.path), artifact.sha1);
+      }
+    }
+    for (const arg of values.library ?? []) {
+      const path = resolve(arg);
+      if (statSync(path).isDirectory()) {
+        const files = readdirSync(path, {recursive:true, encoding:"utf8"}).filter(f => /\.(jar|jmod)$/i.test(f)).sort();
+        assert(files.length, "Empty library directory " + path);
+        for (const file of files) await include(join(path, file));
+      } else await include(path);
+    }
+    const pinned = [...libraries].map(row => row.join("\t")).join("\n");
+    if (previous && await Bun.file(join(previous, "libraries.tsv")).exists()) {
+      const same = pinned === await read(previous, "libraries.tsv");
+      console.log("Same supporting libraries:", same);
+      if (values.focus) assert(same, "Focus requires unchanged libraries");
+    }
+    await Bun.write(join(out, "libraries.tsv"), pinned);
+  });
+  const sources = ["ApiDemand", "ModConstructors"].map(name => join(root, "tools/parity", name + ".java"));
+  const key = sha(manifest + (await exec(["java", "--version"], {quiet:true})).out +
+    (await Promise.all(sources.map(path => Bun.file(path).text()))).join("\n"));
+  const cache = join(demand, "constructors-" + key + ".json");
+  let before: Attempt[] | undefined;
+  const selected = await step("verify archive hashes and locate @Mod classes", async () => {
+    await exec(["javac", "-d", out, ...sources]);
+    const warm = await Bun.file(cache).exists();
+    const entries = join(out, "entrypoints.tsv");
+    await exec(["java", "-Xmx768m", "-cp", out, "ModConstructors", join(out, "inputs.tsv"), ...(warm ? [] : [entries])]);
+    const data = warm ? await Bun.file(cache).json() : {rows: await Bun.file(entries).text()};
+    if (warm) assert.equal(data.digest, sha(data.rows), "Damaged annotation cache");
+    else await Bun.write(cache, JSON.stringify({rows: data.rows, digest:sha(data.rows)}));
+    const rows = lines(data.rows);
+    const ambiguous = rows.filter(row => aliases.has(row.split("\t")[1]));
+    await Bun.write(join(out, "ambiguous.tsv"), ambiguous.join("\n"));
+    const unique = rows.filter(row => !aliases.has(row.split("\t")[1]));
+    console.log(inputs.length, "jars,", libraries.size, "libraries,", rows.length, "annotated,", ambiguous.length, "ambiguous");
+    assert(unique.length && new Set(unique).size === unique.length, "No unique candidates or duplicate rows");
+    const candidates = values.smoke ? unique.slice(0, 12) : unique;
+    if (previous) before = attempts(await read(previous, "attempts.tsv"), candidates);
+    if (values.focus && before) {
+      const pattern = values.focus;
+      before = before.filter(row => row.status === "failed" && row.error.includes(pattern));
+      assert(before.length, "No previous failures matched focus");
+      return before.map(row => row.jar + "\t" + row.owner);
+    }
+    return candidates;
+  });
+  await Bun.write(join(out, "selected.tsv"), selected.join("\n") + "\n");
+  await step("run isolated constructors", () => exec(["cargo", "test", "--locked", "-p", "mchyper-server", "--lib",
+    "--", "--exact", "mod_be_ticker::constructor_probe::isolated_constructors", "--ignored", "--nocapture"],
+    {cwd:root, env:{MCHYPER_PROBE_DIR:out, RUST_MIN_STACK:"33554432"}}));
+  const rows = attempts(await read(out, "attempts.tsv"), selected);
+  const report = summarize(rows, inputs.length);
+  await verify("all requested classes accounted for with observed execution", () => report.attemptedJars > 0);
+  if (before) {
+    const diff = compare(before, rows);
+    await Bun.write(join(out, "changes.json"), JSON.stringify(diff, null, 2));
+    const {changed, ...stats} = diff;
+    console.log("Transitions", stats, "total changed", changed.length);
+  }
+  const {ranked, families, ...stats} = report;
+  await Bun.write(join(out, "report.json"), JSON.stringify({...report, smoke:!!values.smoke,
+    focus:values.focus, inputDigest:sha(manifest), libraryDigest:sha(await read(out, "libraries.tsv"))}, null, 2));
+  console.log("Constructor results only", stats);
+  for (const group of families.slice(0, 12)) console.log(group.jars.length, "jars", group.name.slice(0, 155));
+  console.log("Evidence", basename(out));
+});

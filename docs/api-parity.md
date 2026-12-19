@@ -5,6 +5,18 @@ Supply compiled artifacts in the same runtime namespace. Directory inputs
 select top-level jars. Pass nested or remapped dependencies explicitly.
 Never mix client and server definitions in one run. No game process starts.
 
+## Ranking shared constructor failures
+
+Run `bun tools/pack-blockers.ts DEMAND --launcher VERSION.json --library UNIVERSAL.jar --library GAME_LIBRARIES --library JAVA_BASE.jmod` on the directory printed by api-demand. Use the launcher profile under the installation's versions directory, the matching NeoForge universal jar, the named game libraries and the target JDK's java.base.jmod. The launcher option reads the local artifact list and checks its hashes. Supply extra libraries in classpath order. Omitting libraries is a useful missing-dependency control. It can change the first failure for hundreds of callers.
+
+* Use `--smoke` for the first twelve unambiguous candidates. Save a full run before changing the runtime.
+* Run `bun tools/pack-blockers.ts DEMAND --compare RUN --focus 'TEXT'` to replay only previous failures containing that text. A focused report counts every unselected jar as unattempted.
+* Omit `--focus` to retest the full set, including previously successful callers. By default the comparison reuses and checks the ordered library hashes. Replacing the libraries tests a classpath change. Keep those results separate from runtime fixes.
+
+Java reads annotations without loading the mod classes. Rust runs each eligible dedicated-server constructor with the server's normal injection and a fresh heap and statics. Duplicate root definitions are excluded. The immutable class indexes are shared. See `attempts.tsv` for first failures and normalized registry entries, including writes before a failure. `report.json` counts distinct affected jars, preserving exact errors under each lookup owner. Overlapping groups cannot be added. `changes.json` separates new returns, regressions, changed errors and changed writes.
+
+A lookup owner may hide multiple causes. A constructor may return without doing useful work. Check shared fixes against stock Java with a failing control, then check the player action separately. This probe skips the fallback sweep, lifecycle events and interactions between initialized mods. It never launches the pack.
+
 ## Direct registration
 
 Run `bun tools/registry-calls.ts --horizon` from a server checkout next to the Horizon fork. The named 1.21.1 jar and libraries stay under the local MMT game cache. One compiled caller exercises the string, location and resource key overloads against disposable Minecraft registries with intrusive holders, then both Rust execution paths. Java supplies plain value objects to check reference identity without constructing a world. The Rust side uses the item and block constructors. Only registry behavior is compared.

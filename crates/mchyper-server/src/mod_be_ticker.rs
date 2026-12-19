@@ -9,6 +9,8 @@
 //! that single target: the remaining targets still tick and the server
 //! tick loop never aborts.
 
+#[cfg(test)]
+mod constructor_probe;
 mod fabric;
 mod names;
 
@@ -282,9 +284,18 @@ impl ModBeTicker {
         &mut self,
         trace: bool,
     ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let entrypoints = self.loader.mod_entrypoints();
+        self.run_constructors(entrypoints, trace, |_, _| {})
+    }
+
+    fn run_constructors(
+        &mut self,
+        entrypoints: Vec<(String, String, Vec<String>)>,
+        trace: bool,
+        mut observe: impl FnMut(&str, Result<(), String>),
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
         let mut succeeded = BTreeSet::new();
         let mut failed = BTreeSet::new();
-        let entrypoints = self.loader.mod_entrypoints();
         for (class_name, mod_id, inits) in entrypoints {
             let Some((descriptor, param_types)) = pick_mod_constructor(&inits) else {
                 continue;
@@ -329,6 +340,14 @@ impl ModBeTicker {
                 )
             }));
             self.runtime.active_mod_id = None;
+            observe(
+                &descriptor,
+                match &outcome {
+                    Ok(Ok(_)) => Ok(()),
+                    Ok(Err(err)) => Err(err.to_string()),
+                    Err(_) => Err("panic".into()),
+                },
+            );
             if matches!(outcome, Ok(Ok(()))) {
                 succeeded.insert(class_name.clone());
             } else {
