@@ -80,3 +80,13 @@ The archive numbers identify providers only in that manifest. The Java control r
 In the focused comparison both execution paths agreed on 8/8 enum values and on all registrations from the two extension callers. The previous vanilla-only comparison had lost 441/501 and 248/250 entries respectively. The transformed comparison recovered all of them, reaching 707 and 716 entries before stopping at a missing campfire field and block set type. The probe selects two providers and a single transformed enum. It does not install the transformation in live servers or prove a successful join.
 
 An initial implementation reached the same registration counts with a wrong italic flag. Minecraft compares boxed booleans by identity. The platform differential now tests shared constants, explicit false, inherited color, mutation and failure atomicity. Keep the real pipe default check alongside this test. A correct count of 256 states still allows the wrong default to be selected.
+
+The unfiltered follow-up `constructors-ltFf81` used the same 494 archive and 108 library inputs. All 471 attempts across 447 jars reproduced the earlier enum run's 19,524 registration entries by caller and added 1,570. Clean outcomes remained at 191/447 jars. Compared with the earlier declaration-only baseline, 430 of 18,761 entries were still missing across seven callers. Compare all three with
+
+```powershell
+bun tools/constructor-loop.ts .runs/constructors-hHWUQJ .runs/constructors-U8vUmV .runs/constructors-ltFf81
+```
+
+The first initializer failure among 17/18 returns with errors was in Java method handles. To trace the original call chain, use `MCHYPER_TRACE_BRIDGE=MethodHandleNatives.resolve` with the focused replay. The first two extension callers reach Log4j's service factory. MMT's optional service control compares a lazy provider, a throwing provider and provider removal. This is a Java reference for the next Rust comparison.
+
+On Windows the constructor process inherits output directly. Two earlier runs finished the Rust test and wrote the rows, then the wrapper stalled before writing a report. Only use complete reports as replay baselines. The focused and unfiltered runs both exited and wrote reports with the direct output path.

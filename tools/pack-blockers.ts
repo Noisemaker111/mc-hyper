@@ -219,7 +219,7 @@ main("pack-blockers", async args => {
   await Bun.write(join(out, "selected.tsv"), selected.join("\n") + "\n");
   await step("run isolated constructors", () => exec(["cargo", "test", "--locked", "-p", "mchyper-server", "--lib",
     "--", "--exact", "mod_be_ticker::constructor_probe::isolated_constructors", "--ignored", "--nocapture"],
-    {cwd:root, env:{MCHYPER_PROBE_DIR:out, MCHYPER_INTERPRET_PROBE:values.interpreter ? "1" : "0", RUST_MIN_STACK:"33554432"}}));
+    {cwd:root, inheritOutput:process.platform === "win32", env:{MCHYPER_PROBE_DIR:out, MCHYPER_INTERPRET_PROBE:values.interpreter ? "1" : "0", RUST_MIN_STACK:"33554432"}}));
   const rows = attempts(await read(out, "attempts.tsv"), selected);
   const initializers = await read(out, "initializers.tsv");
   const suppressed = platformErrors(initializers, rows);

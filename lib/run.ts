@@ -535,11 +535,14 @@ export type ExecResult = { code: number; out: string; ms: number };
  *  with the command, cwd, exit code, elapsed time and the last 40 lines, so `2>/dev/null`, `| tail` and `|| true` have nothing to add. */
 export async function exec(
   argv: string[],
-  o: { cwd?: string; env?: Record<string, string>; quiet?: boolean; ok?: number[] } = {},
+  o: { cwd?: string; env?: Record<string, string>; quiet?: boolean; ok?: number[]; inheritOutput?: boolean } = {},
 ): Promise<ExecResult> {
   const t = performance.now();
   const cwd = o.cwd ?? process.cwd();
-  const p = Bun.spawn(argv, { windowsHide: true, cwd, env: { ...process.env, ...o.env }, stdout: "pipe", stderr: "pipe" });
+  // Commands whose evidence lives in files can inherit the terminal. In that
+  // mode there is no captured tail or pipe EOF to wait for after child exit.
+  const output = o.inheritOutput && !o.quiet ? "inherit" : "pipe";
+  const p = Bun.spawn(argv, { windowsHide: true, cwd, env: { ...process.env, ...o.env }, stdout: output, stderr: output });
   const kill = () => {
     try {
       p.kill();
@@ -555,12 +558,14 @@ export async function exec(
       if (!o.quiet) sink.write(txt);
     }
   };
-  await Promise.all([pump(p.stdout, process.stdout), pump(p.stderr, process.stderr)]);
+  if (p.stdout && p.stderr) {
+    await Promise.all([pump(p.stdout, process.stdout), pump(p.stderr, process.stderr)]);
+  }
   const code = await p.exited;
   const ms = performance.now() - t;
   cleanups.splice(cleanups.indexOf(kill), 1);
   if (!(o.ok ?? [0]).includes(code)) {
-    const tail = out.trimEnd().split("\n").slice(-40).join("\n");
+    const tail = output === "inherit" ? "See child output above." : out.trimEnd().split("\n").slice(-40).join("\n");
     throw new Failure(`exit ${code} after ${(ms / 1000).toFixed(1)}s\n  cmd: ${argv.join(" ")}\n  cwd: ${cwd}\n  --- last 40 lines ---\n${tail}`);
   }
   return { code, out, ms };
