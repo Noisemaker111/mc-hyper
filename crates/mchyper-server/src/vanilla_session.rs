@@ -1144,7 +1144,9 @@ impl VanillaSessionServer {
             .map(|col| (col.pos, col))
             .collect();
         let flush_lock = Arc::new(Mutex::new(()));
-        let mut mod_be_ticker = ModBeTicker::new();
+        let mut mod_be_ticker = ModBeTicker::for_game(
+            mchyper_proto::version_adapter::SupportedProtocol::V1_21_1,
+        );
         if !config.mod_jars.is_empty() && !config.platform_lib_dirs.is_empty() {
             let dirs: Vec<&Path> = config
                 .platform_lib_dirs

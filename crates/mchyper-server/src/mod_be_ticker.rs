@@ -160,6 +160,14 @@ impl ModBeTicker {
         }
     }
 
+    /// A game session has a built-in game container even before any
+    /// external provider runs. A standalone bytecode loader does not.
+    pub(crate) fn for_game(protocol: mchyper_proto::version_adapter::SupportedProtocol) -> Self {
+        let mut ticker = Self::new();
+        ticker.loader.install_mod_versions([("minecraft".into(), protocol.version_name().into())]);
+        ticker
+    }
+
     /// Attaches a lazy multi-jar platform class index so unshimmed
     /// sibling mod and pure-Java library classes lift on demand.
     pub fn set_platform_index(&mut self, index: Arc<PlatformClassIndex>) {
