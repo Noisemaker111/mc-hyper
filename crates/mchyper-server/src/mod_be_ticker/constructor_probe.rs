@@ -25,6 +25,12 @@ fn isolated_constructors() {
             .map(|row| PathBuf::from(row.split_once('\t').unwrap().1))
             .collect(),
     ));
+    let declarations = root.join("declarations.tsv");
+    let declarations = declarations.exists().then(|| {
+        let pin = fs::read_to_string(declarations).unwrap();
+        let path = PathBuf::from(pin.trim_end().split_once('\t').unwrap().1);
+        Arc::new(PlatformClassIndex::from_jars(vec![path]))
+    });
     let selected = fs::read_to_string(root.join("selected.tsv")).unwrap();
     let lines: Vec<_> = selected.lines().collect();
     let next = AtomicUsize::new(0);
@@ -37,12 +43,13 @@ fn isolated_constructors() {
         let (send, receive) = std::sync::mpsc::channel();
         for _ in 0..workers {
             let send = send.clone();
+            let declarations = declarations.clone();
             let (lines, next, index, platform) = (&lines, &next, &index, &platform);
             scope.spawn(move || {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(line) = lines.get(i) else { break };
-                    send.send((i, probe(line, index.clone(), platform.clone())))
+                    send.send((i, probe(line, index.clone(), platform.clone(), declarations.clone())))
                         .unwrap();
                 }
             });
@@ -67,11 +74,15 @@ fn probe(
     line: &str,
     index: Arc<PlatformClassIndex>,
     platform: Arc<PlatformClassIndex>,
+    declarations: Option<Arc<PlatformClassIndex>>,
 ) -> (String, String) {
     let (_, class) = line.split_once('\t').unwrap();
     let mut ticker = ModBeTicker::new();
     ticker.loader.set_application_index(index);
     ticker.set_platform_index(platform);
+    if let Some(index) = declarations {
+        ticker.loader.set_declaration_index(index);
+    }
     ticker.loader.capture_platform_init_errors();
     ticker.loader.use_isolated_game_directory(env::current_dir().unwrap());
     let mut status = "unreadable";

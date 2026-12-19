@@ -14,7 +14,7 @@ const lines = (text: string) => text.split(/\r?\n/).filter(Boolean);
 main("pack-blockers", async args => {
   const {positionals, values} = parseArgs({args, allowPositionals: true, options: {
     library: {type:"string", multiple:true}, compare: {type:"string"}, smoke: {type:"boolean"},
-    launcher: {type:"string"}, focus: {type:"string"},
+    launcher: {type:"string"}, focus: {type:"string"}, declarations: {type:"string"},
   }});
   await need("one api-demand run", () => positionals.length === 1 ||
     "bun tools/pack-blockers.ts DEMAND [--launcher VERSION.json] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--focus ERROR_TEXT]]");
@@ -74,6 +74,18 @@ main("pack-blockers", async args => {
     }
     await Bun.write(join(out, "libraries.tsv"), pinned);
   });
+  // Keep declarations out of the executable class path and service index.
+  const previousDeclarations = previous && await Bun.file(join(previous, "declarations.tsv")).exists()
+    ? await read(previous, "declarations.tsv") : undefined;
+  const declarations = values.declarations ? resolve(values.declarations) : previousDeclarations?.split("\t")[1];
+  let declarationDigest: string | undefined;
+  if (declarations) {
+    declarationDigest = sha(await Bun.file(declarations).bytes());
+    const pin = declarationDigest + "\t" + declarations;
+    if (previousDeclarations) assert.equal(pin, previousDeclarations, "Changed declaration archive");
+    console.log("Reflection-only declarations:", declarationDigest, previous && !previousDeclarations ? "(added input)" : "");
+    await Bun.write(join(out, "declarations.tsv"), pin);
+  }
   const sources = ["ApiDemand", "ModConstructors"].map(name => join(root, "tools/parity", name + ".java"));
   const key = sha(manifest + (await exec(["java", "--version"], {quiet:true})).out +
     (await Promise.all(sources.map(path => Bun.file(path).text()))).join("\n"));
@@ -119,7 +131,7 @@ main("pack-blockers", async args => {
   }
   const {ranked, families, ...stats} = report;
   await Bun.write(join(out, "report.json"), JSON.stringify({...report, suppressed, smoke:!!values.smoke,
-    focus:values.focus, inputDigest:sha(manifest), libraryDigest:sha(await read(out, "libraries.tsv"))}, null, 2));
+    focus:values.focus, declarationDigest, inputDigest:sha(manifest), libraryDigest:sha(await read(out, "libraries.tsv"))}, null, 2));
   console.log("Constructor results only", stats);
   console.log("Suppressed platform failures affected", suppressed.jars, "jars and", suppressed.returned, "normal returns");
   console.log("Returns without a suppressed initializer error:", suppressed.returnedWithoutInitError);

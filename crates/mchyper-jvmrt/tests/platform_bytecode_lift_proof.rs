@@ -418,15 +418,17 @@ fn real_service_loader_matches_selected_jdk() {
     std::fs::write(&source, r#"
 import java.util.*;
 public class ServiceCalls {
+    public enum Scope { WORLD, LOCAL }
     @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
     public @interface Setting {
         String name() default "";
         boolean enabled() default true;
+        Scope scope() default Scope.WORLD;
     }
     @Setting private int amount = 73;
-    @Setting(name="custom", enabled=false) public String title = "original";
+    @Setting(name="custom", enabled=false, scope=Scope.LOCAL) public String title = "original";
     public static int fields() throws ReflectiveOperationException {
-        ServiceCalls obj = new ServiceCalls();
+        ServiceCalls obj = ServiceCalls.class.getConstructor().newInstance();
         var count = ServiceCalls.class.getDeclaredField("amount");
         count.setAccessible(true);
         var a = count.getAnnotation(Setting.class);
@@ -435,6 +437,7 @@ public class ServiceCalls {
         obj.amount = 81;
         var title = ServiceCalls.class.getDeclaredField("title");
         var b = title.getAnnotation(Setting.class);
+        if (a.scope() != Scope.WORLD || b.scope() != Scope.LOCAL) return -5;
         if (b.enabled() || !b.name().equals("custom") || title.get(obj) != obj.title) return -3;
         if (ServiceCalls.class.getDeclaredField("made").getAnnotation(Setting.class) != null) return -4;
         return (int)count.get(obj);
@@ -457,6 +460,9 @@ public class ServiceCalls {
         public Fails() { made += 100; throw new IllegalStateException(); }
     }
     public static int run() {
+        if (ServiceLoader.loadInstalled(Service.class).iterator().hasNext()) return -10;
+        var providers = ServiceLoader.loadInstalled(java.nio.file.spi.FileSystemProvider.class);
+        if (!providers.iterator().hasNext()) return -11;
         var loader = ServiceLoader.load(Service.class);
         var provider = loader.stream().findFirst().get();
         if (provider.type() != First.class || made != 0) return -1;
@@ -495,6 +501,7 @@ public class ServiceCalls {
     let classes = [
         "ServiceCalls",
         "ServiceCalls$Setting",
+        "ServiceCalls$Scope",
         "ServiceCalls$First",
         "ServiceCalls$Second",
         "ServiceCalls$Service",
@@ -553,7 +560,22 @@ public class ServiceCalls {
     );
     let mut loader = ModClassLoader::new();
     register_default_mod_shims(&mut loader);
-    loader.set_application_index(Arc::new(PlatformClassIndex::from_jars(vec![jar])));
+    let index = Arc::new(PlatformClassIndex::from_jars(vec![jar]));
+    let mut declarations = ModClassLoader::new();
+    register_default_mod_shims(&mut declarations);
+    let mut isolated = McRuntime::new();
+    let mirror = declarations.class_object_for_name("ServiceCalls", &mut isolated).as_ref().unwrap();
+    let field = JValue::Ref(isolated.heap.alloc_string("amount"));
+    let lookup = "(Ljava/lang/String;)Ljava/lang/reflect/Field;";
+    assert!(declarations.invoke_virtual(mirror, "getDeclaredField", lookup, &[field], &mut isolated).is_err());
+    declarations.set_declaration_index(index.clone());
+    let handle = declarations.invoke_virtual(mirror, "getDeclaredField", lookup, &[field], &mut isolated)
+        .unwrap().unwrap().as_ref().unwrap();
+    let ty = declarations.class_object_for_name("int", &mut isolated);
+    assert_eq!(declarations.invoke_virtual(handle, "getType", "()Ljava/lang/Class;", &[], &mut isolated), Ok(Some(ty)));
+    assert!(!declarations.ensure_class_loaded("ServiceCalls"));
+    assert!(declarations.service_providers("ServiceCalls$Service").is_empty());
+    loader.set_application_index(index);
     loader.set_platform_index(Arc::new(PlatformClassIndex::from_jars(vec![
         home.join("jmods/java.base.jmod"),
     ])));

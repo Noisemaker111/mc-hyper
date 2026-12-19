@@ -264,6 +264,7 @@ pub struct BootstrapMethod {
 /// One parsed `.class` file plus its computed layout/dispatch data.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedClass {
+    pub(crate) module_providers: Vec<(String, String)>,
     annotation_defaults: BTreeMap<String, AnnVal>,
     /// Internal name (e.g. `mod/FastMachine`).
     pub name: String,
@@ -1072,12 +1073,34 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
     }
     let mut bootstrap_methods: Vec<BootstrapMethod> = Vec::new();
     let mut mod_annotation_id: Option<String> = None;
+    let mut module_providers = Vec::new();
     let class_attr_count = cur.u16()?;
     for _ in 0..class_attr_count {
         let attr_name = cp_utf8(&cp, cur.u16()?)?;
         let len = cur.u32()? as usize;
         let payload = cur.take(len)?;
-        if attr_name == "BootstrapMethods" {
+        if attr_name == "Module" {
+            // JVMS 4.7.25. Only provides entries participate in discovery.
+            let mut module = Cursor::new(payload);
+            module.take(6)?;
+            let requires = usize::from(module.u16()?);
+            module.take(requires * 6)?;
+            for _ in 0..2 {
+                for _ in 0..module.u16()? {
+                    module.take(4)?;
+                    let targets = usize::from(module.u16()?);
+                    module.take(targets * 2)?;
+                }
+            }
+            let uses = usize::from(module.u16()?);
+            module.take(uses * 2)?;
+            for _ in 0..module.u16()? {
+                let service = cp_class_name(&cp, module.u16()?)?;
+                for _ in 0..module.u16()? {
+                    module_providers.push((service.clone(), cp_class_name(&cp, module.u16()?)?));
+                }
+            }
+        } else if attr_name == "BootstrapMethods" {
             let mut boot_cur = Cursor::new(payload);
             let boot_count = boot_cur.u16()?;
             for _ in 0..boot_count {
@@ -1117,6 +1140,7 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
         }
     }
     Ok(LoadedClass {
+        module_providers,
         annotation_defaults,
         name,
         super_name,
@@ -1170,11 +1194,12 @@ fn parse_one_annotation(
             && !id.is_empty()
         {
             found_id = Some(id.clone());
-        } else if is_mod_ann
-            && elem_name == "dist"
-            && let AnnVal::Enums(vals) = val
-        {
-            dist_values = Some(vals);
+        } else if is_mod_ann && elem_name == "dist" {
+            dist_values = match val {
+                AnnVal::Enum(_, name) => Some(vec![name]),
+                AnnVal::Enums(names) => Some(names),
+                _ => None,
+            };
         }
     }
     if let Some(ref dists) = dist_values
@@ -1188,6 +1213,7 @@ fn parse_one_annotation(
 
 #[derive(Clone, Debug, PartialEq)]
 enum AnnVal {
+    Enum(String, String),
     Int(i32),
     Str(String),
     Enums(Vec<String>),
@@ -1219,13 +1245,9 @@ fn parse_element_value(
             Some(AnnVal::Other)
         }
         b'e' => {
-            let _type_idx = cur.u16().ok()?;
+            let type_idx = cur.u16().ok()?;
             let const_idx = cur.u16().ok()?;
-            Some(
-                cp_utf8(cp, const_idx)
-                    .ok()
-                    .map_or(AnnVal::Other, |name| AnnVal::Enums(vec![name])),
-            )
+            Some(AnnVal::Enum(cp_utf8(cp, type_idx).ok()?, cp_utf8(cp, const_idx).ok()?))
         }
         b'@' => {
             let _ = parse_one_annotation(cur, cp, depth + 1)?;
@@ -1235,8 +1257,10 @@ fn parse_element_value(
             let n = cur.u16().ok()?;
             let mut enums = Vec::new();
             for _ in 0..n {
-                if let AnnVal::Enums(mut more) = parse_element_value(cur, cp, depth + 1)? {
-                    enums.append(&mut more);
+                match parse_element_value(cur, cp, depth + 1)? {
+                    AnnVal::Enum(_, name) => enums.push(name),
+                    AnnVal::Enums(mut more) => enums.append(&mut more),
+                    _ => {}
                 }
             }
             if enums.is_empty() {
@@ -1635,6 +1659,8 @@ pub struct ModClassLoader {
     class_object_by_name: BTreeMap<String, ObjHandle>,
     intermediary: Option<Arc<intermediary::Intermediary>>,
     application_index: Option<Arc<PlatformClassIndex>>,
+    declaration_index: Option<Arc<PlatformClassIndex>>,
+    reflected_classes: BTreeMap<String, LoadedClass>,
     platform_index: Option<Arc<PlatformClassIndex>>,
     platform_loaded: BTreeSet<String>,
     platform_init_errors: Option<Vec<(String, String)>>,
@@ -1680,6 +1706,26 @@ impl ModClassLoader {
         self.application_index = Some(index);
     }
 
+    /// A mapped reference jar can supply field declarations for host-backed
+    /// types. Never install its methods, static values or class initializers.
+    pub fn set_declaration_index(&mut self, index: Arc<PlatformClassIndex>) {
+        self.reflected_classes.clear();
+        self.declaration_index = Some(index);
+    }
+
+    pub(crate) fn declared_class(&mut self, name: &str) -> Option<&LoadedClass> {
+        if self.ensure_class_loaded(name) {
+            return self.classes.get(name);
+        }
+        if !self.reflected_classes.contains_key(name) {
+            let bytes = self.declaration_index.as_ref()?.load_class_bytes(name)?;
+            let parsed = parse_jvm_class(&bytes).ok()?;
+            if parsed.name != name { return None; }
+            self.reflected_classes.insert(name.to_owned(), parsed);
+        }
+        self.reflected_classes.get(name)
+    }
+
     /// Attaches a lazy multi-jar class index used as a fallback for
     /// external owners that have no registered native shim.
     pub fn set_platform_index(&mut self, index: Arc<PlatformClassIndex>) {
@@ -1717,6 +1763,15 @@ impl ModClassLoader {
             .flat_map(|index| index.service_providers(service_binary_name))
             .filter(|provider| seen.insert(provider.clone()))
             .collect()
+    }
+
+    /// Installed services are supplied by the selected JDK modules only.
+    pub(crate) fn installed_providers(&self, service: &str) -> Result<Vec<String>, ClassLoadError> {
+        let platform = self.platform_index.as_ref().ok_or_else(|| invalid("missing platform service index"))?;
+        if platform.invalid_module {
+            return Err(invalid("unreadable platform service declarations"));
+        }
+        Ok(platform.installed.get(service).cloned().unwrap_or_default())
     }
 
     /// Attaches the native-first static method executor.
@@ -2030,7 +2085,7 @@ impl ModClassLoader {
         annotation: &str,
         rt: &mut McRuntime,
     ) -> Result<JValue, ClassLoadError> {
-        let class = self.loaded_class(owner).ok_or_else(|| ClassLoadError::ClassNotFound(owner.into()))?;
+        let class = self.declared_class(owner).ok_or_else(|| ClassLoadError::ClassNotFound(owner.into()))?;
         let data = &class.fields.iter().find(|f| f.name == field)
             .ok_or_else(|| invalid("unknown reflected field"))?.visible_annotations;
         if data.is_empty() {
@@ -4311,6 +4366,21 @@ impl ModClassLoader {
                 return Ok(Some(self.class_object_for_name(concrete, rt)));
             }
             if let Some(value) = values.get(name) {
+                if let AnnVal::Enum(ty, constant) = value
+                    && descriptor.strip_prefix("()") == Some(ty.as_str())
+                {
+                    let (ty, constant) = (ty.clone(), constant.clone());
+                    let owner = ty.strip_prefix('L').and_then(|s| s.strip_suffix(';'))
+                        .ok_or_else(|| invalid("invalid annotation enum descriptor"))?;
+                    if let Some(value) = self.resolve_static_field_shim(owner, &constant, &ty, rt) {
+                        return Ok(Some(value));
+                    }
+                    self.ensure_initialized(owner, rt)?;
+                    let value = self.get_static(owner, &constant)
+                        .filter(|v| v.as_ref().is_some_and(|h| !h.is_null()))
+                        .ok_or_else(|| self.implicit_exception("java/lang/EnumConstantNotPresentException", rt))?;
+                    return Ok(Some(value));
+                }
                 return match (value, descriptor) {
                     (AnnVal::Str(text), "()Ljava/lang/String;") => Ok(Some(JValue::Ref(rt.heap.alloc_string(text.clone())))),
                     (AnnVal::Int(value), "()Z" | "()B" | "()C" | "()I" | "()S") => Ok(Some(JValue::I32(*value))),

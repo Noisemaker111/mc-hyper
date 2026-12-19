@@ -155,6 +155,8 @@ pub enum ClassByteSource {
 /// in a tree of jar/jmod files.
 #[derive(Debug, Default, Clone)]
 pub struct PlatformClassIndex {
+    pub(crate) installed: HashMap<String, Vec<String>>,
+    pub(crate) invalid_module: bool,
     entries: HashMap<String, ClassByteSource>,
     services: HashMap<String, Vec<ClassByteSource>>,
     jar_paths: Vec<PathBuf>,
@@ -197,6 +199,7 @@ impl PlatformClassIndex {
             entries: HashMap::new(),
             services: HashMap::new(),
             jar_paths,
+            ..Self::default()
         };
         if index.jar_paths.is_empty() {
             return index;
@@ -240,6 +243,18 @@ impl PlatformClassIndex {
             let Some(scanned) = scanned else {
                 continue;
             };
+            if let Some(source) = scanned.module_info {
+                if let Some(module) = index.read_source(source)
+                    .and_then(|bytes| crate::classloader::parse_jvm_class(&bytes).ok())
+                {
+                    for (service, provider) in module.module_providers {
+                        let providers = index.installed.entry(service).or_default();
+                        if !providers.contains(&provider) { providers.push(provider); }
+                    }
+                } else {
+                    index.invalid_module = true;
+                }
+            }
             for &inner_entry_loc in &scanned.nested_locs {
                 nested_jobs.push(NestedJarJob {
                     outer_jar_idx: jar_idx,
@@ -276,6 +291,7 @@ impl PlatformClassIndex {
                 entries,
                 services,
                 jar_paths,
+                ..
             } = &mut index;
             let jar_paths_ref: &[PathBuf] = jar_paths;
             let jobs = &nested_jobs;
@@ -628,6 +644,9 @@ fn parse_central_directory(
             .next()
             .unwrap_or(class_path);
         if base_name == b"module-info.class" {
+            if is_jmod && class_path == b"module-info.class" {
+                emit_class("module-info".into(), loc);
+            }
             continue;
         }
         let Ok(class_text) = std::str::from_utf8(class_path) else {
@@ -715,6 +734,7 @@ fn scan_nested_jar_bytes(
 
 #[derive(Default)]
 struct ScannedJar {
+    module_info: Option<ClassByteSource>,
     entries: Vec<(String, ClassByteSource)>,
     services: Vec<(String, ClassByteSource)>,
     nested_locs: Vec<JarEntryLoc>,
@@ -793,6 +813,10 @@ fn scan_jar(path: &Path, jar_idx: usize) -> ScannedJar {
         |class_name, mut entry_loc| {
             entry_loc.local_header_offset =
                 entry_loc.local_header_offset.saturating_add(zip_base);
+            if class_name == "module-info" {
+                scanned.module_info = Some(ClassByteSource::JarEntry { jar_path_idx: jar_idx, entry_loc });
+                return;
+            }
             scanned.entries.push((
                 class_name,
                 ClassByteSource::JarEntry {

@@ -97,25 +97,30 @@ pub(super) fn register(
     state: &Arc<Mutex<ShimState>>,
     count: &mut usize,
 ) {
-    for desc in [
-        "(Ljava/lang/Class;)Ljava/util/ServiceLoader;",
-        "(Ljava/lang/Class;Ljava/lang/ClassLoader;)Ljava/util/ServiceLoader;",
+    for (method, desc) in [
+        ("load", "(Ljava/lang/Class;)Ljava/util/ServiceLoader;"),
+        ("load", "(Ljava/lang/Class;Ljava/lang/ClassLoader;)Ljava/util/ServiceLoader;"),
+        ("loadInstalled", "(Ljava/lang/Class;)Ljava/util/ServiceLoader;"),
     ] {
         reg_ctx(
             loader,
             state,
             count,
             LOADER,
-            "load",
+            method,
             desc,
-            |loader, state, rt, args| {
+            move |loader, state, rt, args| {
                 let class = recv_handle(args)
                     .map_err(|_| loader.implicit_exception("java/lang/NullPointerException", rt))?;
                 let service = loader
                     .class_name_of_object(class)
                     .ok_or_else(|| "service requires a class mirror".to_owned())?
                     .to_owned();
-                let names = loader.service_providers(&service.replace('/', "."));
+                let names = if method == "loadInstalled" {
+                    loader.installed_providers(&service)?
+                } else {
+                    loader.service_providers(&service.replace('/', "."))
+                };
                 let handle = rt.heap.alloc_instance(SHIM_CLASS_SERVICE_LOADER, 0);
                 let mut st = lock(state);
                 let mut providers = Vec::with_capacity(names.len());

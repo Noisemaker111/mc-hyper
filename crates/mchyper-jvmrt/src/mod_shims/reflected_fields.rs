@@ -68,9 +68,8 @@ fn declared(
     {
         return Ok(Vec::new());
     }
-    loader.ensure_class_loaded(&name);
     let fields: Vec<_> = loader
-        .loaded_class(&name)
+        .declared_class(&name)
         .ok_or(ClassLoadError::ClassNotFound(name))?
         .fields
         .iter()
@@ -85,7 +84,7 @@ fn declared(
             let (ty, reference) = field_type(&field.descriptor)?;
             if let Some(component) = reference
                 && !matches!(component, "java/lang/Object" | "java/lang/String" | CLASS)
-                && !loader.ensure_class_loaded(component)
+                && loader.declared_class(component).is_none()
             {
                 return Err(exception(
                     loader,

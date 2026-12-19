@@ -8509,8 +8509,8 @@ fn register_default_mod_shims_with_state(
             }
         }
         let descriptor = format!("({})V", "Ljava/lang/Object;".repeat(setup_args.len()));
-        let instance = loader.new_instance(&class_name, rt).map_err(|err| err.to_string())?;
-        loader.invoke_virtual(instance, "<init>", &descriptor, &setup_args, rt).map_err(|err| err.to_string())?;
+        let instance = loader.new_instance(&class_name, rt)?;
+        loader.invoke_constructor(instance, &class_name, &descriptor, &setup_args, rt)?;
         Ok(Some(JValue::Ref(instance)))
     });
     reg(loader, &state, &mut count, "net/neoforged/fml/ModList", "get", "()Lnet/neoforged/fml/ModList;", |state, rt, _| {
@@ -12640,7 +12640,17 @@ fn register_pack4_shims(
     reg_ctx(loader, state, count, "java/lang/Class", "cast", "(Ljava/lang/Object;)Ljava/lang/Object;", |_, _, _, args| Ok(args.get(1).copied()));
     reg_ctx(loader, state, count, "java/lang/Class", "getConstructor", "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;", |loader, state, rt, args| {
         let class_handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "getConstructor class missing".to_owned())?;
-        let class_name = loader.class_name_of_handle(class_handle, rt).unwrap_or_else(|| "java/lang/Object".to_owned());
+        let class_name = loader.class_name_of_object(class_handle)
+            .ok_or_else(|| "getConstructor requires class mirror".to_owned())?.to_owned();
+        if args.get(1).and_then(|a| a.as_ref()).and_then(|a| array_len_of(rt, a)).is_some_and(|n| n != 0) {
+            return Err("parameterized public constructor lookup unsupported".to_owned().into());
+        }
+        if !loader.ensure_class_loaded(&class_name) {
+            return Err(ClassLoadError::ClassNotFound(class_name));
+        }
+        if !loader.loaded_class(&class_name).is_some_and(|c| c.methods.iter().any(|m| m.name == "<init>" && m.is_public && m.descriptor == "()V")) {
+            return Err(loader.implicit_exception("java/lang/NoSuchMethodException", rt));
+        }
         let constructor = rt.heap.alloc_instance(SHIM_CLASS_CONSTRUCTOR, 0);
         lock(state).constructors.insert(constructor.0, class_name);
         Ok(Some(JValue::Ref(constructor)))
