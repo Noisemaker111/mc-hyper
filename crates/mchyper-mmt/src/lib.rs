@@ -18,6 +18,7 @@ pub mod kubejs_recipes;
 pub mod loader;
 pub mod map_jsonl;
 pub mod mixin;
+pub mod network;
 pub mod optimize;
 pub mod pack_config;
 pub mod pack_import;

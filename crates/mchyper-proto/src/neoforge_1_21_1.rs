@@ -31,7 +31,7 @@
 //! - `neoforge:known_registry_data_maps` (and its reply): VarInt
 //!   registry map count; each entry is a resource-location registry
 //!   string, a VarInt list count, then each item (resource-location
-//!   id string + UTF-8 synced-version string). Empty is `[0x00]`.
+//!   id string + UTF-8 mandatory flag). Empty is `[0x00]`.
 //! - `neoforge:config_file`: file-name string + VarInt-length byte array.
 //! - `neoforge:frozen_registry_sync_start`: VarInt count + registry
 //!   identifier strings; empty is `[0x00]`.
@@ -1009,24 +1009,24 @@ impl ModdedNetworkPayload {
 }
 
 /// One known-data-map key: a registry identifier, a data-map
-/// identifier within it, and the synced version string.
+/// identifier within it, and the mandatory flag.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct KnownDataMapKey {
     /// Registry identifier (`ns:path`).
     pub registry: String,
     /// Data-map identifier (`ns:path`).
     pub id: String,
-    /// Synced version string for this data map.
-    pub synced_version: String,
+    /// Whether the receiver must support this map.
+    pub mandatory: bool,
 }
 
 impl KnownDataMapKey {
-    /// Encodes the raw item (id string + synced-version string); the
+    /// Encodes the raw item (id string + mandatory flag); the
     /// registry is carried by the enclosing map entry.
     pub fn encode(&self) -> Vec<u8> {
         let mut w = WireWriter::new();
         w.write_string(&self.id);
-        w.write_string(&self.synced_version);
+        w.write_bool(self.mandatory);
         w.into_bytes()
     }
 
@@ -1035,18 +1035,17 @@ impl KnownDataMapKey {
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
         let mut r = WireReader::new(bytes);
         let id = read_namespaced(&mut r)?;
-        let synced_version = r.read_string()?;
+        let mandatory = r.read_bool()?;
         finish(&r)?;
         Ok(Self {
             registry: String::new(),
             id,
-            synced_version,
+            mandatory,
         })
     }
 }
 
-/// `neoforge:known_registry_data_maps` payload (and the body of its
-/// `neoforge:known_registry_data_maps_reply` reply):
+/// `neoforge:known_registry_data_maps` advertisement:
 /// `Map<ResourceKey<Registry>, List<KnownDataMap>>` of the data maps
 /// the sender already knows. The empty map (`[0x00]`) means no custom
 /// data maps.
@@ -1090,7 +1089,7 @@ impl KnownRegistryDataMapsPayload {
             write_count(&mut w, items.len());
             for item in items {
                 w.write_string(&item.id);
-                w.write_string(&item.synced_version);
+                w.write_bool(item.mandatory);
             }
         }
         w.into_bytes()
@@ -1113,11 +1112,11 @@ impl KnownRegistryDataMapsPayload {
             let count = read_count(&mut r)?;
             for _ in 0..count {
                 let id = read_namespaced(&mut r)?;
-                let synced_version = r.read_string()?;
+                let mandatory = r.read_bool()?;
                 data_maps.push(KnownDataMapKey {
                     registry: registry.clone(),
                     id,
-                    synced_version,
+                    mandatory,
                 });
             }
         }
@@ -1132,7 +1131,7 @@ impl KnownRegistryDataMapsPayload {
 
     /// Wraps the payload as a custom payload on the reply channel.
     pub fn to_custom_payload_reply(&self) -> CustomPayloadPacket {
-        CustomPayloadPacket::new(Self::REPLY_CHANNEL, self.encode())
+        KnownRegistryDataMapsReplyPayload::mirror(self).to_custom_payload()
     }
 
     /// Channel this payload travels on.
@@ -1141,12 +1140,11 @@ impl KnownRegistryDataMapsPayload {
     }
 }
 
-/// `neoforge:known_registry_data_maps_reply` payload: same body shape
-/// as [`KnownRegistryDataMapsPayload`], carried on the reply channel.
+/// Reply groups contain only resource locations. Mandatory flags are server-only.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct KnownRegistryDataMapsReplyPayload {
-    /// Known data-map keys echoed back in the reply.
-    pub data_maps: Vec<KnownDataMapKey>,
+    /// Registry and its accepted data maps in wire order.
+    pub data_maps: Vec<(String, Vec<String>)>,
 }
 
 impl KnownRegistryDataMapsReplyPayload {
@@ -1155,18 +1153,32 @@ impl KnownRegistryDataMapsReplyPayload {
 
     /// Encodes the raw payload body (no channel string, no frame).
     pub fn encode(&self) -> Vec<u8> {
-        KnownRegistryDataMapsPayload {
-            data_maps: self.data_maps.clone(),
+        let mut w = WireWriter::new();
+        write_count(&mut w, self.data_maps.len());
+        for (registry, names) in &self.data_maps {
+            w.write_string(registry);
+            write_count(&mut w, names.len());
+            for name in names {
+                w.write_string(name);
+            }
         }
-        .encode()
+        w.into_bytes()
     }
 
-    /// Decodes a raw payload body produced by [`Self::encode`].
+    /// Decode registry keys and accepted map ids, preserving empty collections.
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
-        let payload = KnownRegistryDataMapsPayload::decode(bytes)?;
-        Ok(Self {
-            data_maps: payload.data_maps,
-        })
+        let mut r = WireReader::new(bytes);
+        let mut seen = BTreeSet::new();
+        let mut data_maps = Vec::new();
+        for _ in 0..read_count(&mut r)? {
+            let registry = read_namespaced(&mut r)?;
+            if !seen.insert(registry.clone()) { return Err(ProtoError::InvalidData); }
+            let mut names = Vec::new();
+            for _ in 0..read_count(&mut r)? { names.push(read_namespaced(&mut r)?); }
+            data_maps.push((registry, names));
+        }
+        finish(&r)?;
+        Ok(Self { data_maps })
     }
 
     /// Wraps the payload as a custom payload on [`Self::CHANNEL`].
@@ -1176,9 +1188,15 @@ impl KnownRegistryDataMapsReplyPayload {
 
     /// Builds a reply mirroring a received known-data-maps payload.
     pub fn mirror(payload: &KnownRegistryDataMapsPayload) -> Self {
-        Self {
-            data_maps: payload.data_maps.clone(),
+        let mut reply = Self::default();
+        for key in &payload.data_maps {
+            if let Some((_, names)) = reply.data_maps.iter_mut().find(|(r, _)| *r == key.registry) {
+                names.push(key.id.clone());
+            } else {
+                reply.data_maps.push((key.registry.clone(), vec![key.id.clone()]));
+            }
         }
+        reply
     }
 
     /// Channel this payload travels on.
@@ -1195,9 +1213,7 @@ impl From<&KnownRegistryDataMapsPayload> for KnownRegistryDataMapsReplyPayload {
 
 impl From<KnownRegistryDataMapsPayload> for KnownRegistryDataMapsReplyPayload {
     fn from(payload: KnownRegistryDataMapsPayload) -> Self {
-        Self {
-            data_maps: payload.data_maps,
-        }
+        Self::mirror(&payload)
     }
 }
 
