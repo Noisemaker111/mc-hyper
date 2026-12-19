@@ -862,7 +862,8 @@ fn level_world_host_boundaries_are_stateful() {
     assert_eq!(Host::double(host.probe.object_prop(level_handle, "last_sound_z")), -9.0);
     assert_eq!(Host::double(host.probe.object_prop(level_handle, "last_sound_pitch")), 0.75);
 
-    // Level.addFreshEntity(Entity) + getEntitiesOfClass observation.
+    // Level.addFreshEntity(Entity) has observable storage. The filtered
+    // spatial query requires a game provider, absent from this fixture.
     let entity = host.alloc_ref();
     let added = host.call(
         LEVEL,
@@ -881,20 +882,16 @@ fn level_world_host_boundaries_are_stateful() {
     );
     assert_eq!(Host::int(rejected), 0);
     assert_eq!(Host::int(host.probe.object_prop(level_handle, "entity_count")), 1);
-    let entities = host.call(
+    assert_eq!(host.probe.inserted_entities(level_handle), vec![entity]);
+    let missing = host.loader.invoke_static(
         LEVEL,
         "getEntitiesOfClass",
         "(Ljava/lang/Class;Lnet/minecraft/world/phys/AABB;)Ljava/util/List;",
         &[level, JValue::Null, JValue::Null],
+        &mut host.rt,
     );
-    assert_eq!(Host::int(host.call("java/util/ArrayList", "size", "()I", &[entities])), 1);
-    let stored_entity = host.call(
-        "java/util/ArrayList",
-        "get",
-        "(I)Ljava/lang/Object;",
-        &[entities, JValue::I32(0)],
-    );
-    assert_eq!(stored_entity.as_ref(), entity.as_ref());
+    assert!(matches!(missing, Err(mchyper_jvmrt::classloader::ClassLoadError::ClassNotFound(name)) if name == LEVEL));
+    assert_eq!(host.probe.inserted_entities(level_handle), vec![entity]);
 
     // Level.addParticle(ParticleOptions, x, y, z, dx, dy, dz).
     let particle_a = host.alloc_ref();
