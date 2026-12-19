@@ -26,6 +26,89 @@ fn property(st: &ShimState, handle: ObjHandle, key: &str) -> Result<JValue, Stri
     Ok(value)
 }
 
+// Maven 3.8 DefaultArtifactVersion.parseVersion treats a numeric fourth
+// segment, empty segment or leading zero as an opaque qualifier. The
+// comparison hierarchy is separate and is not synthesized here.
+fn version_parts(text: &str) -> ([Option<i32>; 4], Option<&str>) {
+    let (base, suffix) = text
+        .split_once('-')
+        .map_or((text, None), |(a, b)| (a, Some(b)));
+    let number = |s: &str| {
+        if s.is_empty()
+            || (s.len() > 1 && s.starts_with('0'))
+            || !s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        s.parse::<i32>().ok()
+    };
+    let mut values = [None; 4];
+    values[3] = suffix.and_then(number);
+    let mut qualifier = suffix.filter(|_| values[3].is_none());
+    let mut invalid = base.starts_with('.') || base.ends_with('.') || base.contains("..");
+    let mut tokens = base.split('.').filter(|s| !s.is_empty());
+    for (i, slot) in values[..3].iter_mut().enumerate() {
+        let Some(token) = tokens.next() else {
+            invalid |= i == 0;
+            break;
+        };
+        *slot = number(token);
+        invalid |= slot.is_none();
+    }
+    if let Some(tail) = tokens.next() {
+        qualifier = Some(tail);
+        invalid = tail.bytes().all(|b| b.is_ascii_digit())
+            || base.starts_with('.')
+            || base.ends_with('.')
+            || base.contains("..");
+    }
+    if invalid {
+        ([None; 4], Some(text))
+    } else {
+        (values, qualifier)
+    }
+}
+
+// Use the installed layout and run the library's actual getter bytecode.
+// Without the library only the existing text bridge is available.
+fn version_handle(
+    loader: &mut ModClassLoader,
+    st: &mut ShimState,
+    rt: &mut McRuntime,
+    text: &str,
+) -> Result<ObjHandle, String> {
+    if !loader.ensure_class_loaded(DEFAULT_VERSION) || !text.is_ascii() {
+        return Ok(rt.heap.alloc_instance(SHIM_CLASS_ARTIFACT_VERSION, 0));
+    }
+    let fields = [
+        "majorVersion",
+        "minorVersion",
+        "incrementalVersion",
+        "buildNumber",
+        "qualifier",
+    ];
+    let slots = fields
+        .map(|key| loader.field_slot_by_name(DEFAULT_VERSION, key))
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "unknown Maven version layout".to_owned())?;
+    let handle = rt
+        .heap
+        .alloc_instance(SHIM_CLASS_ARTIFACT_VERSION, 1 + slots.iter().max().unwrap());
+    let (numbers, qualifier) = version_parts(text);
+    for (slot, value) in slots.iter().zip(numbers) {
+        if let Some(n) = value {
+            let boxed = alloc_boxed(rt, st, SHIM_CLASS_INTEGER, JValue::I32(n));
+            mirror_field(rt, handle, *slot, boxed);
+        }
+    }
+    if let Some(label) = qualifier {
+        let label = rt.heap.alloc_string(label);
+        mirror_field(rt, handle, slots[4], JValue::Ref(label));
+    }
+    Ok(handle)
+}
+
 fn container(
     loader: &mut ModClassLoader,
     st: &mut ShimState,
@@ -44,9 +127,10 @@ fn container(
         .mod_versions
         .get(id)
         .filter(|s| !s.trim().is_empty() && !s.contains("${"))
+        .cloned()
         .ok_or_else(|| format!("no resolved version for installed mod {id}"))?;
     let info = rt.heap.alloc_instance(SHIM_CLASS_MOD_INFO, 0);
-    let version = rt.heap.alloc_instance(SHIM_CLASS_ARTIFACT_VERSION, 0);
+    let version = version_handle(loader, st, rt, &text)?;
     let name = JValue::Ref(rt.heap.alloc_string(id));
     set_object_prop(
         st,
@@ -369,7 +453,15 @@ public class MetadataCalls {
     static boolean loaded(String id) {
         return ModList.get().isLoaded(id);
     }
+    static String parts(org.apache.maven.artifact.versioning.ArtifactVersion version) {
+        return version.getMajorVersion() + "/" + version.getMinorVersion() + "/" +
+            version.getIncrementalVersion() + "/" + version.getBuildNumber() + "/" + version.getQualifier();
+    }
     public static void main(String[] jars) throws Exception {
+        for (String raw : List.of("10.7.17", "1.2.3-98", "4.2.7-rc1", "0.0.1", "2.04.6", "2.3.4.5",
+            "1.2.beta", "4.5.6.release", "2..1", "5.3-01", "2147483648", "12", "17.2", "v3-12")) {
+            System.out.println("parts\t" + raw + "\t" + parts(new org.apache.maven.artifact.versioning.DefaultArtifactVersion(raw)));
+        }
         List<ModInfo> infos = new ArrayList<>();
         List<ModContainer> containers = new ArrayList<>();
         for (String path : jars) {
@@ -396,6 +488,7 @@ public class MetadataCalls {
             String id = c.getModInfo().getModId();
             if (!loaded(id) || !byId(id).equals(injected(c))) throw new AssertionError(id);
             System.out.println("mod\t" + id + "\t" + injected(c));
+            System.out.println("parts\t" + injected(c) + "\t" + parts(c.getModInfo().getVersion()));
         }
         if (loaded("missing_provider")) throw new AssertionError();
         try {
@@ -484,6 +577,30 @@ public class MetadataCalls {
         }
         assert_eq!(loader.mod_versions.len(), 2);
         let mut rt = McRuntime::new();
+        let parts: Vec<_> = stock
+            .lines()
+            .filter_map(|s| s.strip_prefix("parts\t"))
+            .collect();
+        assert_eq!(parts.len(), 16);
+        for (i, line) in parts.into_iter().enumerate() {
+            let (raw, expected) = line.split_once('\t').unwrap();
+            let id = format!("version_{i}");
+            loader.install_mod_versions([(id.clone(), raw.to_owned())]);
+            let handle = loader.mod_container_for(&id, &mut rt);
+            let info = get(&mut loader, &mut rt, handle, "getModInfo", GET_INFO);
+            let version = get(&mut loader, &mut rt, info, "getVersion", GET_VERSION);
+            let result = loader
+                .invoke_static(
+                    "MetadataCalls",
+                    "parts",
+                    "(Lorg/apache/maven/artifact/versioning/ArtifactVersion;)Ljava/lang/String;",
+                    &[JValue::Ref(version)],
+                    &mut rt,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(heap_string(&rt, result).as_deref(), Some(expected), "{raw}");
+        }
         let results: Vec<_> = stock
             .lines()
             .filter_map(|s| s.strip_prefix("mod\t"))
