@@ -268,8 +268,7 @@ fn live_survival_block_drop_pickup_hotbar_commands_and_pvp_damage() {
             }
             x if x == SpawnEntityS2C::ID => {
                 let spawn = SpawnEntityS2C::decode(&frame.payload).expect("decode SpawnEntity");
-                // Item entity type id in 1.21.1 is 55 (or any non-player entity id).
-                if spawn.entity_id != bob_id && spawn.entity_id != alice_id {
+                if spawn.entity_type == 58 && spawn.entity_id != bob_id && spawn.entity_id != alice_id {
                     drop_entity_id = Some(spawn.entity_id);
                 }
             }
@@ -1213,7 +1212,7 @@ fn live_survival_world_and_block_persistence_across_restart() {
             }
             x if x == SpawnEntityS2C::ID => {
                 let spawn = SpawnEntityS2C::decode(&frame.payload).expect("decode drop spawn");
-                if spawn.entity_type == 49 {
+                if spawn.entity_type == 58 {
                     saw_drop_spawn = true;
                 }
             }

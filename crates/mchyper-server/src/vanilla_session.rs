@@ -6761,8 +6761,8 @@ fn handle_play_frame(
                         survival_spawn = Some(SpawnEntityS2C {
                             entity_id: drop_id,
                             entity_uuid: uuid,
-                            // 49 = minecraft:item in 1.21.1.
-                            entity_type: 49,
+                            // 1.21.1 entity_type registry: item = 58, goat = 49.
+                            entity_type: 58,
                             x: drop.pos[0],
                             y: drop.pos[1],
                             z: drop.pos[2],
