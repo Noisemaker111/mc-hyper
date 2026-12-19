@@ -634,6 +634,19 @@ fn earlier_directory_wins_on_duplicate_classes() {
         .invoke_static("org/example/Pick", "pick", "()I", &[], &mut rt)
         .expect("Pick.pick()");
     assert_eq!(picked, Some(JValue::I32(11)));
+
+    // The pack selected only b.jar. Even a conflicting sibling must stay invisible.
+    write_jar(
+        &second_dir.join("a-disabled.jar"),
+        &[("org/example/Pick.class", class_with_const("org/example/Pick", 33), 0)],
+    );
+    let selected = PlatformClassIndex::from_jars(vec![second_dir.join("b.jar")]);
+    let mut session = ModClassLoader::new();
+    session.set_application_index(Arc::new(selected));
+    assert_eq!(
+        session.invoke_static("org/example/Pick", "pick", "()I", &[], &mut McRuntime::new()),
+        Ok(Some(JValue::I32(22)))
+    );
 }
 
 fn jmod_helper_bytes() -> Vec<u8> {
@@ -834,6 +847,18 @@ fn resilient_platform_clinit_continues_to_pure_static_helper() {
     assert!(loader.loaded_class("org/example/Fragile").is_some());
     assert!(loader.lazy_loaded_class_count() >= 1);
 
+    let mut application = ModClassLoader::new();
+    application.set_application_index(Arc::new(PlatformClassIndex::from_jars(vec![
+        libs_dir.join("fragile.jar"),
+    ])));
+    let lazy = application.invoke_static(
+        "org/example/Fragile",
+        "add",
+        "(II)I",
+        &[JValue::I32(17), JValue::I32(25)],
+        &mut McRuntime::new(),
+    );
+
     // Explicitly defined non-platform classes keep strict <clinit> errors.
     let mut strict_loader = ModClassLoader::new();
     strict_loader
@@ -850,6 +875,7 @@ fn resilient_platform_clinit_continues_to_pure_static_helper() {
         strict.is_err(),
         "explicit mod class <clinit> failure must propagate"
     );
+    assert_eq!(lazy, strict, "lazy mod code must propagate the same failure");
 }
 
 fn real_libraries_dir() -> Option<PathBuf> {

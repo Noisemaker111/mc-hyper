@@ -1583,6 +1583,7 @@ pub struct ModClassLoader {
     resolved_static_fields: BTreeMap<(String, String, String), JValue>,
     class_objects: BTreeMap<ObjHandle, String>,
     class_object_by_name: BTreeMap<String, ObjHandle>,
+    application_index: Option<Arc<PlatformClassIndex>>,
     platform_index: Option<Arc<PlatformClassIndex>>,
     platform_loaded: BTreeSet<String>,
     lazy_loaded_count: usize,
@@ -1615,6 +1616,12 @@ impl ModClassLoader {
         }
     }
 
+    /// Lazily define selected mod jars with the same strict initialization
+    /// rules as explicit classes. Application entries precede platform libraries.
+    pub fn set_application_index(&mut self, index: Arc<PlatformClassIndex>) {
+        self.application_index = Some(index);
+    }
+
     /// Attaches a lazy multi-jar class index used as a fallback for
     /// external owners that have no registered native shim.
     pub fn set_platform_index(&mut self, index: Arc<PlatformClassIndex>) {
@@ -1624,9 +1631,13 @@ impl ModClassLoader {
     /// Resolves `META-INF/services/<service_binary_name>` provider internal
     /// class names from the attached [`PlatformClassIndex`].
     pub fn service_providers(&self, service_binary_name: &str) -> Vec<String> {
-        self.platform_index
-            .as_ref()
-            .map_or_else(Vec::new, |index| index.service_providers(service_binary_name))
+        let mut seen = BTreeSet::new();
+        self.application_index
+            .iter()
+            .chain(&self.platform_index)
+            .flat_map(|index| index.service_providers(service_binary_name))
+            .filter(|provider| seen.insert(provider.clone()))
+            .collect()
     }
 
     /// Attaches the native-first static method executor.
@@ -1642,13 +1653,13 @@ impl ModClassLoader {
             .map_or((0, 0, 0), |exec| exec.stats())
     }
 
-    /// Number of classes pulled lazily from the attached platform
+    /// Number of classes pulled lazily from either attached class
     /// index (never counts classes defined explicitly).
     pub fn lazy_loaded_class_count(&self) -> usize {
         self.lazy_loaded_count
     }
 
-    /// Lazily loads `class_name` from the attached platform index on
+    /// Lazily loads `class_name` from the attached indexes on
     /// demand, then lazily loads its superclass chain as well.
     /// Returns whether the class is loaded afterwards.
     pub fn ensure_class_loaded(&mut self, class_name: &str) -> bool {
@@ -2906,19 +2917,22 @@ impl ModClassLoader {
             return self.classes.contains_key(class_name);
         }
         if !self.classes.contains_key(class_name) {
-            let Some(bytes) = self
-                .platform_index
-                .as_ref()
+            let application = self.application_index.as_ref().filter(|i| i.contains(class_name));
+            let Some(bytes) = application
+                .or(self.platform_index.as_ref())
                 .and_then(|index| index.load_class_bytes(class_name))
             else {
                 visiting.remove(class_name);
                 return false;
             };
+            let platform = application.is_none();
             if self.define_class_bytes(&bytes).is_err() {
                 visiting.remove(class_name);
                 return false;
             }
-            self.platform_loaded.insert(class_name.to_owned());
+            if platform {
+                self.platform_loaded.insert(class_name.to_owned());
+            }
             self.lazy_loaded_count += 1;
         }
         let super_name = self

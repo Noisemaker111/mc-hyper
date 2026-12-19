@@ -180,6 +180,12 @@ impl PlatformClassIndex {
                 }
             }
         }
+        Self::from_jars(jar_paths)
+    }
+
+    /// Index an already resolved, ordered classpath. A session must never
+    /// discover extra archives by walking the parents of selected jars.
+    pub fn from_jars(jar_paths: Vec<PathBuf>) -> Self {
         let mut index = Self {
             entries: HashMap::new(),
             services: HashMap::new(),
