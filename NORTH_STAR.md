@@ -1,6 +1,18 @@
 # MC Hyper
 
-A Rust client and server that let friends keep their Minecraft worlds, launchers and mods across every Java Edition version. MMT owns the knowledge of what changed between versions and loaders. Both runtimes should work without a JVM. Stock Java remains the reference for behavior.
+A player should be able to open an existing Java Edition pack, join a friend and change the world together. After a restart, both should find their builds and inventory intact. The long-term target spans Java Edition versions and loaders. Each supported combination needs its own evidence.
+
+## One block across three repositories
+
+Consider a mod that adds a switch. A model in a jar tells us how the switch could look. The mod's initialization code determines whether the switch exists at all.
+
+1. **Identify the inputs.** Minecraft Modding Tools (MMT) records version changes, loader rules and versioned data such as registry entries and network definitions. The Rust server and Horizon fork each load those inputs through `mmt-layer`. Check their fingerprints before comparing behavior. A matching fingerprint establishes the same inputs.
+2. **Run the mod.** Each process loads the entrypoints for its side. Supported Java methods run as native code or through the Rust interpreter. The execution code originates in the server project. Horizon keeps a pinned copy of the parts that can run independently of the server world. Each process owns its own heap and registrations.
+3. **Join and draw.** The server announces the registered content. Horizon associates the server's IDs with local items and block states, resolves the switch's model and textures, and draws it in the hotbar, hand and world. A visible model alone cannot tell us whether the server recognizes it.
+4. **Change the world.** The server accepts or rejects placement, adjusts the stack, applies block behavior and broadcasts the resulting state. Horizon must show the same switch after a live update and after loading the chunk on a fresh connection.
+5. **Check independently.** Restart the Rust server, reconnect, then reopen a copy in stock Minecraft with the same provider. Check the position, block state and remaining stack. On a separate copy without the provider, confirm the corresponding item and recipe are unavailable.
+
+This division also tells us where a fix belongs. MMT owns reusable Java reference scenarios, version data and ordered comparisons. The server owns simulation, saves and the shared execution implementation. Horizon owns the client bindings, graphics, input and desktop checks. Both products own their live connections. Two Rust implementations can agree on the same mistake, so compare them to stock Java.
 
 ## Drop-in acceptance
 
@@ -22,7 +34,7 @@ Start with 1.21.1 and a disposable world because the original server has a recor
 
 ## What counts
 
-The [shared MMT test guide](../modding-accelerator/bench/oracle/README.md) describes the comparison commands. Run `bun tools/mmt-oracle.ts check` for one Java reference replayed by both products.
+The [shared MMT test guide](https://github.com/Noisemaker111/minecraft-modding-tools/blob/main/bench/oracle/README.md) describes the comparison commands. Run `bun tools/mmt-oracle.ts check` for one Java reference replayed by both products.
 
 A version claim covers only the tested combination and action. Keep receipts with exact inputs and a failing control. A loader reaching discovery, a jar census and a headless login each answer different questions. None measures playable frame time.
 

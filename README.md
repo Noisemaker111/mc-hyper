@@ -1,50 +1,39 @@
 # MC Hyper
 
-Open a familiar pack, join a server and come back to the world you saved. MC Hyper aims to make that work across Minecraft Java Edition versions with a native Rust client and server. The two halves still need a shared gameplay proof.
+Keep the launcher, mods and world you already use. The goal is to change the runtime, join a friend, build something together and find it intact after either of you switches back to stock Minecraft.
 
-The drop-in goal is one reversible runtime choice in the existing launcher and one launch command change on the server. Keep the pack, settings and world. [Installation and rollback checks](NORTH_STAR.md#drop-in-acceptance) define what a version must prove. Historical benchmarks are background for a later performance pass.
+This repository builds the Rust server and develops the Java execution code shared with our Horizon client fork. We want existing Java Edition mods to run from their original jars without a JVM in the game process. Stock Java gives us a reference for what those mods should do.
+
+**Experimental.** A controlled Fabric 1.21.1 scenario has exercised a registered block through placement, a Rust server restart, a Horizon reconnect and reopening a copy in stock Fabric. Full modpack compatibility, ordinary installation and recovery across versions remain open. Use disposable copies of packs and saves.
 
 ## One workspace, three repositories
 
-| Folder | Responsibility | First thing to inspect |
+Follow [one block from a mod jar to a saved world](NORTH_STAR.md#one-block-across-three-repositories) to see where the projects meet.
+
+| Checkout | Responsibility | Starting point |
 | --- | --- | --- |
-| `mc-hyper` | Original Rust server, world simulation, packets and mod execution | [Player acceptance test](NORTH_STAR.md) |
-| `mc-client-hyper` | Horizon fork, launcher integration, input and rendering | Fork README and client parity report |
-| `modding-accelerator` | MMT version graph, loader rules and knowledge fingerprints | Shared Rust crate and its tests |
+| `mc-hyper` on `hyper-v1` | Execute mod code, simulate the world, synchronize clients and persist changes | [Server](crates/mchyper-server), [Java runtime](crates/mchyper-jvmrt), [compiler](crates/mchyper-aot) |
+| `mc-client-hyper` on `main` | Run client mod code inside Horizon, bake assets, translate network IDs and draw the result | The fork guide at `mc-client-hyper/docs/MC_CLIENT_HYPER.md` |
+| `modding-accelerator` on `main` | Supply version and loader knowledge, generate Java references and check both Rust implementations | [Minecraft Modding Tools](https://github.com/Noisemaker111/minecraft-modding-tools) and its [shared test guide](https://github.com/Noisemaker111/minecraft-modding-tools/blob/main/bench/oracle/README.md) |
 
-Keep the three checkouts beside each other. From the server folder with Git, Bun and Rust installed, run the same commands as the T3 buttons.
+## How it works
 
-- `bun tools/product.ts` shows checkout drift and direct dependencies. The server's own `mchyper-mmt` handles Server Map rules. Its name alone says nothing about shared MMT ingestion.
-- `bun tools/product.ts check` runs server tooling, library, survival and pack census tests, MMT ingestion, and scoped client tests. Compute runs the server suite when available and handles client builds on Windows without MSVC. These tests leave desktop behavior unverified.
-- `bun tools/status.ts` lists server receipts and available recipes.
-- `bun tools/product.ts proof` reports client parity gaps. Expect a failing exit until the live checks have evidence.
+The server reads Java class files, resolves classes and methods, and runs supported code through Cranelift or the Rust bytecode interpreter. The two paths share a heap. If a mod registers a block and then throws, the registration must happen exactly once. Replaying the method after that write could duplicate a registration or an item.
 
-## Reading the evidence
+The server owns the outcomes players share. It validates placement, runs ticks, sends block and inventory updates, and saves world data. The client and server can assign different numbers to the same block. They must agree on its identity and state when it arrives in a live update and when a saved chunk loads.
 
-The original server has recorded 1.21.1 gameplay. Booting an unmodified loader through the newer runtime is a separate experiment. The survival test checks furnace output across tick timing differences. The pack census distinguishes calls supplied by the runtime from outstanding host dependencies. Client launch inspection and jar scanning are earlier steps than rendering and playing. See [the shared goal](NORTH_STAR.md) for the comparison that ties them together.
+We fix shared behavior across callers. A missing Java enum operation can break unrelated mods before they register anything. The [constructor investigation guide](docs/constructor-plan.md) explains how to identify the affected jars, replay the same calls and check for lost registrations or hidden initialization errors.
 
-## Historical server measurements
+## Start in the workspace
 
-Highlights measured in this repo (benchmark receipts land in `results/`; branch, worktree, and map state come from `bun tools/status.ts`):
+In T3, open `mc-hyper` as the project root and keep `mc-client-hyper` and `modding-accelerator` as tracked sibling folders. Each has its own Git history. Check the client checkout before building a new worktree. The fork's local `main` contains `horizon-mmt-host`. A worktree based on Horizon's upstream branch can lack the entire integration.
 
-| capability | measured |
-| --- | --- |
-| Full ATM10 8.7 AOT (468 jars, zero JVM) | `934,800` native ELF `.o` methods (`602.5 MB`), **`45.4 s` cold** (`3.5×` faster than Stock Java boot!) / **`1.58 s` warm (`468/468` hits)** |
-| Direct W^X `.o` Execution (ELF & COFF) | Zero-Cranelift warm execution: 500-tick item+FE pipe (`moved=1,000`, `parity=EXACT`), real ATM10 jar (`70` symbols) loaded in **`< 10 ms`** |
-| Universal F1–F12 Auto-Map (any pack) | RLCraft (`180` jars → `242,949` rows in **`4.87 s`**; `25 ms` warm cache), ATM10 (`468` jars → `486,472` rows in **`8.24 s`**) |
-| ATM10 Content Registry Cache (469 jars) | `52,467` blocks, `73,025` items, `80,328` recipes, `11,607` tags, `26` custom dimensions — cold `1.38 s`, **warm `113 ms`** |
-| ATM10 KubeJS Server Scripts (`204` scripts) | `440` ops (`209` removed, `223` custom added) applied in **`119 ms`** (zero JS engine) |
-| ATM10 Access Transformers & Wideners (`468` jars) | `3,045` merged widening rules across `1,073` classes in **`290 ms`** |
-| Real ATM10 Surgical CoW `.mca` Save Flush (`r.0.0.mca`, `1,024` chunks) | **`37 ms`**, `1,021` untouched chunks + all modded NBT tags preserved (`unexpected_diffs = 0`) |
-| Real ATM10 BlockEntity Audit (`512` chunks) | `105` block entities (`20` types) hydrated in **`62 ms`** |
-| 1,024 New Overworld Chunks (Terrain + Full Sky/Block Light) | **`0.19–0.22 s`** (`190–213 µs/chunk`, 5 cores) — **`176×` vs Vanilla**, **`401×` vs ATM10**, **`28×` vs Calcite** |
-| 4-Base Disjoint-Island Head-to-Head (`800` pipes, `256` drawers, `4` AE2 nets, `160` mobs, `400` items) | **MC Hyper `0.153 ms` p50 (`0.345 ms` p95)** vs **Stock ATM10 `34.74 ms` p50 (`44.71 ms` p95, `104.35 ms` max)** — **`227×` faster at p50** (`results/20261216-atm10-4base-stock-meltdown.jsonl`) |
-| 16 Hooked-Up Bases (`3,200` pipes, `32,768` slots, `256` machines, `640` entities) | **`0.78 ms` p50** (`1.56%` of a 20-TPS budget, `0` dupes, `parity = EXACT`, **`44.5×` faster than 4-base Stock ATM10**) |
-| 2,000 Live Entities (SoA `F9` Spatial Grid + `F10` Trapped-Mob Backoff) | **`0.354–0.629 ms` p50** (`15.2×` over naive O(N²), `95.5%` trapped-mob skips, exact parity) |
-| Live Multi-Era Wire Protocol (Same TCP Port) | **5 eras (`1.7.10`, `1.12.2` FML, `1.20.1` FML3, `1.21.1` NeoForge, `26.x`)** + live Source RCON & `/dim` portal streaming |
-| Real mod methods lifted to the IR | `>2.5M` across 6 eras (`1.12.2–26.2`) at `99.98%–100%` |
-| Real worlds decoded | `22` multi-era worlds (`1.15–26.3`), `0` failures |
-| Trumps precedence across real modpacks | `16` multi-era packs: `12/12` optimizers active, `874` ATM10 & `120` RLCraft perf Mixins suppressed |
+Use Git, Bun and Rust for discovery. The shared comparisons also require a JDK and the products' build dependencies.
+
+- `bun tools/product.ts` shows branches and the direct consumers of MMT. Expect `mchyper-mmt` on the server and `horizon-mmt` on the client.
+- `bun tools/mmt-oracle.ts check` compares one Java reference against both server execution paths and Horizon. It also tests whether the products detect changed version data.
+- `bun tools/product.ts check` runs the broader component checks. `bun tools/product.ts proof` reports gaps in the client evidence.
+- [Player acceptance](NORTH_STAR.md#drop-in-acceptance) covers installation, play, restart and rollback. [API comparisons](docs/api-parity.md) explain how to reproduce a smaller failure first.
 
 ## Experimental server probes on disposable pack copies
 
@@ -63,27 +52,6 @@ mchyper-server --serve --pack <pack-dir> --vanilla --multiplayer --save-world --
 # 4. Probe the live TCP session (NeoForge channel sync, movement/swing, /chest open+close, /tps)
 bun tools/client-probe.ts --host 127.0.0.1 --port 25565 --mode play --loader neoforge --test-move --test-chest
 ```
-
-## Reference baseline: stock chunk generation
-
-We ran the terrain benchmark (1,024 new chunks, seed 12345) on a quiet 8-vCPU cloud machine (AMD EPYC 7B12), all servers interleaved for 3 rounds in one job (`tools/chunks.ts`):
-
-| server | 1,024 new chunks | CPU time | peak memory | start-up |
-| --- | --- | --- | --- | --- |
-| vanilla 26.4 | 18.6–19.4 s | 103–106 s | 1.2–1.3 GB | 13 s |
-| Calcite 26.4 beta 4 | 5.9–6.1 s | 25–27 s | 0.30 GB | 1.1 s |
-| vanilla 1.21.1 | 37.5–38.7 s | 167–170 s | 1.5–1.6 GB | 16–18 s |
-| All the Mods 10 (8.7, 1.21.1) | 86–88 s | 290–293 s | 8.0–8.5 GB | 151–166 s |
-| RLCraft (2.9.3, Forge 1.12.2)\* | 28–30 s | 54–56 s | 4.0–4.1 GB | 64–71 s |
-
-\*RLCraft ran on the busier dev-box (its vanilla 1.21.1 control there took 44.6 s, about 17% slower than above), and 1.12 has no `forceload`, so it is timed with Forge's own `/forge gen` over the same 32 × 32 area, which generated 737–786 new chunks per round on the main thread. Compare its CPU time, not its wall time, with the rows above.
-
-## How it works
-
-- The pure-Rust server (`crates/mchyper-server`) owns the wire protocol, world, and tick loop with no JVM anywhere. Multi-version codecs, compression framing, and headless joins live in `crates/mchyper-proto`.
-- Worlds are flat structure-of-arrays chunks with Anvil `.mca` persistence in `crates/mchyper-world`.
-- Mods enter two ways: `.jar` bytecode and `.java` source are both lifted into one typed IR (`crates/mchyper-ir`), then the Server Map finds hot paths structurally and either interprets them through the pure-Rust runtime (`crates/mchyper-jvmrt`) or compiles them with Cranelift to native code (`crates/mchyper-aot`). Unrecognised shapes are left alone — the optimizer fails closed.
-- The MMT layer (`crates/mchyper-mmt`) abstracts version and loader across eras, resolves 12/12 optimizer families, and applies MC Hyper Trumps precedence so overlapping performance mixins never displace the native optimizers.
 
 ## Capability Map
 
@@ -107,3 +75,40 @@ These are component probes. Each covers only the inputs exercised. Server comman
 | Tiered AOT regression sieve | `bun tools/aot-bucket.ts --tier 0` | `tools/aot-bucket.ts` |
 | Audit a real `.mca` save round-trip | `cargo run -p mchyper-world --example real_save_audit -- <path>` | `crates/mchyper-world/examples/real_save_audit.rs` |
 | Pack doctor example (standalone) | `cargo run -p mchyper-mmt --example pack_doctor -- <pack-dir>` | `crates/mchyper-mmt/examples/pack_doctor.rs` |
+
+## Historical server measurements
+
+These measurements describe earlier experiments on different inputs. Compiling methods, reading a cache and simulating a workload measure different work from starting an installed pack. Use `bun tools/status.ts` to locate the original receipts. A player-facing speed comparison requires equivalent gameplay, machines and saves.
+
+| capability | measured |
+| --- | --- |
+| ATM10 8.7 method compilation (468 jars, zero JVM) | `934,800` native ELF `.o` methods (`602.5 MB`), **`45.4 s` cold** / **`1.58 s` warm (`468/468` hits)** |
+| Direct W^X `.o` Execution (ELF & COFF) | Zero-Cranelift warm execution: 500-tick item+FE pipe (`moved=1,000`, `parity=EXACT`), real ATM10 jar (`70` symbols) loaded in **`< 10 ms`** |
+| Universal F1–F12 Auto-Map (any pack) | RLCraft (`180` jars → `242,949` rows in **`4.87 s`**; `25 ms` warm cache), ATM10 (`468` jars → `486,472` rows in **`8.24 s`**) |
+| ATM10 Content Registry Cache (469 jars) | `52,467` blocks, `73,025` items, `80,328` recipes, `11,607` tags, `26` custom dimensions — cold `1.38 s`, **warm `113 ms`** |
+| ATM10 KubeJS Server Scripts (`204` scripts) | `440` ops (`209` removed, `223` custom added) applied in **`119 ms`** (zero JS engine) |
+| ATM10 Access Transformers & Wideners (`468` jars) | `3,045` merged widening rules across `1,073` classes in **`290 ms`** |
+| Real ATM10 Surgical CoW `.mca` Save Flush (`r.0.0.mca`, `1,024` chunks) | **`37 ms`**, `1,021` untouched chunks + all modded NBT tags preserved (`unexpected_diffs = 0`) |
+| Real ATM10 BlockEntity Audit (`512` chunks) | `105` block entities (`20` types) hydrated in **`62 ms`** |
+| 1,024 New Overworld Chunks (Terrain + Full Sky/Block Light) | **`0.19–0.22 s`** (`190–213 µs/chunk`, 5 cores) — **`176×` vs Vanilla**, **`401×` vs ATM10**, **`28×` vs Calcite** |
+| 4-Base Disjoint-Island Head-to-Head (`800` pipes, `256` drawers, `4` AE2 nets, `160` mobs, `400` items) | **MC Hyper `0.153 ms` p50 (`0.345 ms` p95)** vs **Stock ATM10 `34.74 ms` p50 (`44.71 ms` p95, `104.35 ms` max)** — **`227×` faster at p50** (`results/20261216-atm10-4base-stock-meltdown.jsonl`) |
+| 16 Hooked-Up Bases (`3,200` pipes, `32,768` slots, `256` machines, `640` entities) | **`0.78 ms` p50** (`1.56%` of a 20-TPS budget, `0` dupes, `parity = EXACT`, **`44.5×` faster than 4-base Stock ATM10**) |
+| 2,000 Live Entities (SoA `F9` Spatial Grid + `F10` Trapped-Mob Backoff) | **`0.354–0.629 ms` p50** (`15.2×` over naive O(N²), `95.5%` trapped-mob skips, exact parity) |
+| Live Multi-Era Wire Protocol (Same TCP Port) | **5 eras (`1.7.10`, `1.12.2` FML, `1.20.1` FML3, `1.21.1` NeoForge, `26.x`)** + live Source RCON & `/dim` portal streaming |
+| Real mod methods lifted to the IR | `>2.5M` across 6 eras (`1.12.2–26.2`) at `99.98%–100%` |
+| Real worlds decoded | `22` multi-era worlds (`1.15–26.3`), `0` failures |
+| Trumps precedence across real modpacks | `16` multi-era packs: `12/12` optimizers active, `874` ATM10 & `120` RLCraft perf Mixins suppressed |
+
+## Reference baseline: stock chunk generation
+
+We ran the terrain benchmark (1,024 new chunks, seed 12345) on a quiet 8-vCPU cloud machine (AMD EPYC 7B12), all servers interleaved for 3 rounds in one job (`tools/chunks.ts`):
+
+| server | 1,024 new chunks | CPU time | peak memory | start-up |
+| --- | --- | --- | --- | --- |
+| vanilla 26.4 | 18.6–19.4 s | 103–106 s | 1.2–1.3 GB | 13 s |
+| Calcite 26.4 beta 4 | 5.9–6.1 s | 25–27 s | 0.30 GB | 1.1 s |
+| vanilla 1.21.1 | 37.5–38.7 s | 167–170 s | 1.5–1.6 GB | 16–18 s |
+| All the Mods 10 (8.7, 1.21.1) | 86–88 s | 290–293 s | 8.0–8.5 GB | 151–166 s |
+| RLCraft (2.9.3, Forge 1.12.2)\* | 28–30 s | 54–56 s | 4.0–4.1 GB | 64–71 s |
+
+\*RLCraft ran on the busier dev-box (its vanilla 1.21.1 control there took 44.6 s, about 17% slower than above), and 1.12 has no `forceload`, so it is timed with Forge's own `/forge gen` over the same 32 × 32 area, which generated 737–786 new chunks per round on the main thread. Compare its CPU time, not its wall time, with the rows above.
