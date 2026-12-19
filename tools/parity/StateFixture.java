@@ -13,6 +13,46 @@ public final class StateFixture {
     public static int snapshot() { return trace; }
     static int divide(int x) { trace += 5; return Integer.MIN_VALUE / x; }
 
+    static final class Factory {
+        private static Cell build() { trace += 7; return new Cell(trace + 1); }
+        private static Cell build(int unused) { trace += 99; return null; }
+        private static Cell fail() { trace += 9; throw new IllegalStateException(); }
+    }
+
+    public static int reflected(int x) throws Exception {
+        trace = 1;
+        try {
+            var method = Factory.class.getDeclaredMethod(x == 0 ? "missing" : x == 7 ? "fail" : "build");
+            method.setAccessible(true);
+            Cell result = (Cell)(x == -1 ? method.invoke(null, "wrong") : method.invoke(null));
+            return result.value;
+        } catch (java.lang.reflect.InvocationTargetException expected) {
+            return expected.getCause() instanceof IllegalStateException ? 21 : -2;
+        } catch (NoSuchMethodException expected) {
+            return 31;
+        } catch (IllegalArgumentException expected) {
+            return 41;
+        }
+    }
+
+    public static int slice(int x) {
+        var b = new StringBuilder(2);
+        b.append("config", 0, 6).append('/');
+        trace = b.length();
+        try {
+            if (x == 7) b.append("server", 0, 6);
+            else if (x == 0) b.append((CharSequence)null, 1, 4);
+            else if (x == 31) b.append(b, 1, 5);
+            else if (x == -1) b.append((char)0xd83d).append((char)0xde80);
+            else b.append("bad", x, 2);
+        } finally {
+            trace = 100 * trace + b.length();
+        }
+        if (x == -1) return b.toString().length();
+        if (!String.valueOf(b.charAt(6)).equals("/")) return -1;
+        return b.toString().equals("config/server") ? 1 : b.charAt(7);
+    }
+
     public static int callback(int x) {
         Cell cell = new Cell(x);
         Step cb = v -> { cell.add(v); return divide(v); };

@@ -412,6 +412,247 @@ impl Drop for TempTree {
 // ---------- proofs ----------
 
 #[test]
+#[ignore = "set MCHYPER_DIST_JAR to the installed NeoForge mergetool API jar"]
+fn installed_dist_matches_constructor_and_environment() {
+    let jar = PathBuf::from(std::env::var_os("MCHYPER_DIST_JAR").unwrap());
+    let tree = TempTree::new("dist");
+    let source = tree.path().join("DistCalls.java");
+    std::fs::write(
+        &source,
+        r#"
+import net.neoforged.api.distmarker.Dist;
+public class DistCalls {
+    public static int probe(Dist value) {
+        return 100 * value.ordinal() + (value.isClient() ? 10 : 0)
+             + (value.isDedicatedServer() ? 1 : 0);
+    }
+    public static void main(String[] args) {
+        System.out.println(probe(Dist.CLIENT));
+        System.out.println(probe(Dist.DEDICATED_SERVER));
+    }
+}"#,
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new("javac")
+            .arg("-cp")
+            .arg(&jar)
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let cp = std::env::join_paths([tree.path(), jar.as_path()]).unwrap();
+    let output = std::process::Command::new("java")
+        .arg("-cp")
+        .arg(cp)
+        .arg("DistCalls")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let expected: Vec<i32> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert_eq!(expected, [10, 101]);
+    let index = Arc::new(PlatformClassIndex::from_jars(vec![jar]));
+    let dist = "net/neoforged/api/distmarker/Dist";
+    let desc = "Lnet/neoforged/api/distmarker/Dist;";
+    assert!(index.contains(dist));
+    let mut rt = McRuntime::new();
+    let mut loader = ModClassLoader::new();
+    register_default_mod_shims(&mut loader);
+    loader.set_platform_index(index);
+    loader
+        .define_class_bytes(&std::fs::read(tree.path().join("DistCalls.class")).unwrap())
+        .unwrap();
+    let injected = loader
+        .resolve_static_field_shim(dist, "DEDICATED_SERVER", desc, &mut rt)
+        .unwrap();
+    let client = loader
+        .resolve_static_field_shim(dist, "CLIENT", desc, &mut rt)
+        .unwrap();
+    let environment = loader
+        .resolve_static_field_shim(
+            "net/neoforged/fml/loading/FMLEnvironment",
+            "dist",
+            desc,
+            &mut rt,
+        )
+        .unwrap();
+    let current = loader
+        .invoke_static(
+            "net/neoforged/fml/loading/FMLLoader",
+            "getDist",
+            "()Lnet/neoforged/api/distmarker/Dist;",
+            &[],
+            &mut rt,
+        )
+        .unwrap()
+        .unwrap();
+    assert_ne!(injected, client);
+    assert_eq!(environment, injected);
+    assert_eq!(current, injected);
+    for (value, ordinal) in [(client, 0), (injected, 1)] {
+        let observed = loader
+            .invoke_static(
+                "DistCalls",
+                "probe",
+                "(Lnet/neoforged/api/distmarker/Dist;)I",
+                &[value],
+                &mut rt,
+            )
+            .unwrap();
+        assert_eq!(observed, Some(JValue::I32(expected[ordinal as usize])));
+        let receiver = value.as_ref().unwrap();
+        for (method, expected) in [
+            ("ordinal", ordinal),
+            ("isClient", 1 - ordinal),
+            ("isDedicatedServer", ordinal),
+        ] {
+            let sig = if method == "ordinal" { "()I" } else { "()Z" };
+            assert_eq!(
+                loader
+                    .invoke_virtual(receiver, method, sig, &[], &mut rt)
+                    .unwrap(),
+                Some(JValue::I32(expected))
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "set MCHYPER_JDK to the same JDK 21 used by the pack probe"]
+fn real_file_normalization_matches_selected_jdk() {
+    let home = PathBuf::from(std::env::var_os("MCHYPER_JDK").unwrap());
+    let temp = TempTree::new("file-normalization");
+    let source = temp.path().join("FileCalls.java");
+    std::fs::write(&source, r#"
+import java.io.File;
+public class FileCalls {
+    static class Provider implements java.util.function.Supplier<String> {
+        int count;
+        public String get() {
+            count++;
+            return count == 1 ? "once" : "repeated";
+        }
+    }
+    public static String supplied(String ignored) {
+        Provider p = new Provider();
+        java.util.function.Supplier<String> s = p;
+        String result = s.get();
+        if (p.count != 1) throw new AssertionError();
+        return result;
+    }
+    public static String normalized(String path) {
+        var file = new File(path);
+        return file.getPath();
+    }
+    public static String property(String key) {
+        var properties = System.getProperties();
+        if (properties != System.getProperties()) throw new AssertionError();
+        String value = properties.getProperty(key);
+        if (!System.getProperty(key).equals(value)) throw new AssertionError();
+        if (key.equals("file.separator") && (File.separator.length() != 1 || !File.separator.equals(value)))
+            throw new AssertionError();
+        if (key.equals("path.separator") && (File.pathSeparator.length() != 1 || !File.pathSeparator.equals(value)))
+            throw new AssertionError();
+        return value;
+    }
+    public static void main(String[] args) {
+        System.out.println(supplied("probe"));
+        for (String key : new String[]{"file.separator", "path.separator", "user.dir"})
+            System.out.println(property(key));
+        for (String path : args) System.out.println(normalized(path));
+    }
+}"#).unwrap();
+    let paths = [
+        "config",
+        "config//server/",
+        "mods/sub/file.txt",
+        "data/../other",
+    ];
+    let tool = |name: &str| {
+        home.join("bin")
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    };
+    assert!(
+        std::process::Command::new(tool("javac"))
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = std::process::Command::new(tool("java"))
+        .arg("-cp")
+        .arg(temp.path())
+        .arg("FileCalls")
+        .args(paths)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stock = String::from_utf8(output.stdout).unwrap();
+    let mut expected = stock.lines();
+    let mut loader = ModClassLoader::new();
+    register_default_mod_shims(&mut loader);
+    loader.capture_platform_init_errors();
+    loader.set_platform_index(Arc::new(PlatformClassIndex::from_jars(vec![
+        home.join("jmods/java.base.jmod"),
+    ])));
+    loader
+        .define_class_bytes(&std::fs::read(temp.path().join("FileCalls.class")).unwrap())
+        .unwrap();
+    loader
+        .define_class_bytes(&std::fs::read(temp.path().join("FileCalls$Provider.class")).unwrap())
+        .unwrap();
+    let mut rt = McRuntime::new();
+    for (method, input) in [("supplied", "probe")]
+        .into_iter()
+        .chain(["file.separator", "path.separator", "user.dir"].map(|k| ("property", k)))
+        .chain(paths.map(|p| ("normalized", p)))
+    {
+        let arg = JValue::Ref(rt.heap.alloc_string(input.to_owned()));
+        let result = loader
+            .invoke_static(
+                "FileCalls",
+                method,
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[arg],
+                &mut rt,
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{method}({input}): {e}, {:?}",
+                    loader.platform_init_errors()
+                )
+            })
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        let actual = rt.heap.java_string(result).unwrap();
+        assert_eq!(Some(actual), expected.next(), "{method}({input})");
+    }
+    assert!(expected.next().is_none());
+    assert!(
+        !loader
+            .platform_init_errors()
+            .iter()
+            .any(|(name, _)| name == "java/io/File")
+    );
+    assert!(
+        loader
+            .get_static("java/io/File", "FS")
+            .and_then(|v| v.as_ref())
+            .is_some()
+    );
+}
+
+#[test]
 fn lazy_multi_jar_sibling_and_library_bytecode_lifting() {
     let tree = TempTree::new("multi-jar");
     let mods_dir = tree.path().join("mods");

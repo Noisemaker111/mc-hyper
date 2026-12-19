@@ -7,6 +7,9 @@ import net.minecraft.SharedConstants;
 import net.minecraft.Util;
 import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.Registry;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
+import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
@@ -14,6 +17,8 @@ import net.minecraft.server.Bootstrap;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.state.BlockBehaviour;
+import net.minecraft.world.level.material.PushReaction;
 
 // Use original 1.21.1 methods for construction, mutation, copies and identity.
 // Both Rust executors replay the very same method bodies below.
@@ -85,6 +90,59 @@ public final class StackFixture {
              | (selected.key() == a ? 16 : 0);
     }
 
+    @SuppressWarnings("unchecked")
+    public static int builtins(int n) {
+        var root = (Registry<Registry<?>>)BuiltInRegistries.REGISTRY;
+        Registry<?> field = n == 0 ? BuiltInRegistries.FEATURE :
+            n == 1 ? BuiltInRegistries.TRIGGER_TYPES : BuiltInRegistries.ARMOR_MATERIAL;
+        var location = field.key().location();
+        trace = location.getPath().length();
+        return (BuiltInRegistries.REGISTRY.get(location) == field ? 1 : 0)
+            | (root.getKey(field).equals(location) ? 2 : 0)
+            | (BuiltInRegistries.REGISTRY.get(ResourceLocation.parse("example:missing")) == null ? 4 : 0)
+            | (field.key() == (Object)Registries.FEATURE ? 8 : 0);
+    }
+
+    static final class Wire { int value; }
+    static final class Part {
+        final int value;
+        Part(int n) { value = n; }
+        void write(Wire wire) {
+            trace = trace * 10 + 2;
+            wire.value = value + 41;
+            if (value == 2) throw new IllegalArgumentException();
+        }
+        static Part read(Wire wire) {
+            trace = trace * 10 + 3;
+            return new Part(wire.value - 41);
+        }
+    }
+
+    public static int memberCodec(int n) {
+        trace = 1;
+        var wire = new Wire();
+        StreamCodec<Wire, Part> codec = n == 0
+            ? StreamCodec.of((buffer, part) -> part.write(buffer), Part::read)
+            : StreamCodec.ofMember(Part::write, Part::read);
+        if (codec.cast() != codec) return -1;
+        try {
+            codec.encode(wire, new Part(n));
+            return 100 * wire.value + codec.decode(wire).value;
+        } catch (IllegalArgumentException expected) {
+            return -wire.value;
+        }
+    }
+
+    public static int payload(int n) {
+        var id = n == 2 ? null : ResourceLocation.parse("example:update");
+        var type = new CustomPacketPayload.Type<>(id);
+        var other = new CustomPacketPayload.Type<>(n == 2 ? null :
+            ResourceLocation.parse(n == 0 ? "example:update" : "example:other"));
+        trace = type.hashCode();
+        return (type.id() == id ? 1 : 0) | (type.equals(other) ? 2 : 0)
+            | (type.equals(id) ? 4 : 0) | (type.toString().equals("Type[id=example:update]") ? 8 : 0);
+    }
+
     public static int location(int n) {
         var original = ResourceLocation.tryParse(n == 0 ? ":rock" : "ore:rock");
         trace = original.getNamespace().length();
@@ -131,9 +189,35 @@ public final class StackFixture {
         }
     }
 
+    static void verifyProperties() throws Exception {
+        var p = BlockBehaviour.Properties.of();
+        var configured = p.noOcclusion().noCollission().forceSolidOn().forceSolidOff()
+            .requiresCorrectToolForDrops().randomTicks().dynamicShape().air().noTerrainParticles()
+            .ignitedByLava().replaceable().pushReaction(PushReaction.DESTROY)
+            .friction(-2.5f).speedFactor(-2.5f).jumpFactor(-2.5f).destroyTime(-2.5f).explosionResistance(-2.5f);
+        if (configured != p) throw new AssertionError("Properties receiver changed");
+        for (String field : new String[]{"canOcclude", "hasCollision", "isRandomlyTicking", "forceSolidOn",
+                "requiresCorrectToolForDrops", "dynamicShape", "ignitedByLava", "forceSolidOff",
+                "spawnTerrainParticles", "isAir", "replaceable", "friction", "speedFactor", "jumpFactor",
+                "destroyTime", "explosionResistance", "pushReaction"}) {
+            var member = BlockBehaviour.Properties.class.getDeclaredField(field);
+            member.setAccessible(true);
+            Object expected = switch (field) {
+                case "hasCollision", "canOcclude", "spawnTerrainParticles" -> false;
+                case "friction", "speedFactor", "jumpFactor", "destroyTime" -> -2.5f;
+                case "explosionResistance" -> 0.0f;
+                case "pushReaction" -> PushReaction.DESTROY;
+                default -> true;
+            };
+            if (!expected.equals(member.get(p))) throw new AssertionError(field);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+        StockRegistries.write();
+        verifyProperties();
         // A field can have a distinct lazy handle only if stock actually
         // publishes a unique, non-null item for it.
         var byIdentity = new IdentityHashMap<Item, String>();
@@ -173,6 +257,15 @@ public final class StackFixture {
                 .append("\t").append(result).append("\ttrace:").append(trace).append('\n');
             result = mapped(n);
             rows.append("StackFixture\tmapped\t(I)I\t").append(n)
+                .append("\t").append(result).append("\ttrace:").append(trace).append('\n');
+            result = builtins(n);
+            rows.append("StackFixture\tbuiltins\t(I)I\t").append(n)
+                .append("\t").append(result).append("\ttrace:").append(trace).append('\n');
+            result = payload(n);
+            rows.append("StackFixture\tpayload\t(I)I\t").append(n)
+                .append("\t").append(result).append("\ttrace:").append(trace).append('\n');
+            result = memberCodec(n);
+            rows.append("StackFixture\tmemberCodec\t(I)I\t").append(n)
                 .append("\t").append(result).append("\ttrace:").append(trace).append('\n');
         }
         for (int n = 0; n < 6; n++) {

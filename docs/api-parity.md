@@ -17,6 +17,12 @@ Java reads annotations without loading the mod classes. Rust runs each eligible 
 
 The loader tolerates some platform initializer failures. See `initializers.tsv` for the affected callers, classes and errors in completion order. The separate `suppressed` section counts how often this happened even on a normal return. A suppressed error can be unrelated to the final result.
 
+For a focused comparison with the installed platform, set `MCHYPER_JDK` to the JDK 21 directory containing the indexed java.base.jmod and `MCHYPER_DIST_JAR` to the matching NeoForge mergetool API jar. Run `cargo test --locked -p mchyper-jvmrt --test platform_bytecode_lift_proof -- --ignored installed_dist_matches_constructor_and_environment real_file_normalization_matches_selected_jdk`. These tests compile disposable callers and compare them against the original Java classes. The file test checks the system property object, working directory, separators and normalized paths. An earlier replay lost the prefix of `config//server/` in a sliced append. File normalization does not prove native file access.
+
+The stacks comparison also checks built-in registry order, root aliases, creative-tab keys and packet type identity. To check compiled field reads after mutating block properties, set `MCHYPER_MAPPED_SERVER_JAR` to the 1.21.1 named game jar and run `cargo test --locked -p mchyper-jvmrt --lib mapped_properties_expose_mutations_to_compiled_field_reads -- --ignored`.
+
+The packet fixture round-trips a nonzero value through both static and member encoders. It checks a writer that throws after a mutation. A separate fixture resolves a static factory by name, calls it through reflection, and checks missing and throwing methods. This path supports unambiguous zero-argument static factories with reference or void results. Other reflective signatures remain unsupported. Neither fixture proves a live mod channel.
+
 A lookup owner may hide multiple causes. A constructor may return without doing useful work. Check shared fixes against stock Java with a failing control, then check the player action separately. This probe skips the fallback sweep, lifecycle events and interactions between initialized mods. It never launches the pack.
 
 ## Direct registration

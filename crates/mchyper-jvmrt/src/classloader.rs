@@ -231,6 +231,8 @@ pub struct CapturedLambda {
 /// One declared method's bytecode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MethodCode {
+    /// JVM ACC_PUBLIC bit for reflective access checks.
+    pub is_public: bool,
     /// Method name (`<init>` / `<clinit>` for constructors).
     pub name: String,
     /// Method descriptor (e.g. `(II)I`).
@@ -532,6 +534,10 @@ pub const SHIM_CLASS_MOD_CONTAINER: ClassId = ClassId(1016);
 pub const SHIM_CLASS_THREAD: ClassId = ClassId(1017);
 /// `java/nio/file/FileSystem` handle.
 pub const SHIM_CLASS_FILE_SYSTEM: ClassId = ClassId(1018);
+/// NeoForge physical distribution enum.
+pub const SHIM_CLASS_DIST: ClassId = ClassId(1019);
+/// java.lang.reflect.Method for supported static factories.
+pub const SHIM_CLASS_METHOD: ClassId = ClassId(1020);
 /// `BlockEntity` model / BakedModel handle.
 pub const SHIM_CLASS_OBJECT: ClassId = ClassId::OBJECT;
 
@@ -1025,6 +1031,7 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
             }
         }
         methods.push(MethodCode {
+            is_public: access & 0x0001 != 0,
             name: method_name,
             descriptor,
             is_static: access & 0x0008 != 0,
@@ -1818,6 +1825,12 @@ impl ModClassLoader {
         self.lambdas.get(&handle)
     }
 
+    pub(crate) fn capture_lambda(&mut self, lambda: CapturedLambda, rt: &mut McRuntime) -> ObjHandle {
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_LAMBDA, 0);
+        self.lambdas.insert(handle, lambda);
+        handle
+    }
+
     /// The internal class name behind a `java/lang/Class` handle.
     pub fn class_name_of_object(&self, handle: ObjHandle) -> Option<&str> {
         self.class_objects.get(&handle).map(String::as_str)
@@ -1940,6 +1953,8 @@ impl ModClassLoader {
             SHIM_CLASS_MOD_CONTAINER => "net/neoforged/fml/javafmlmod/FMLModContainer",
             SHIM_CLASS_THREAD => "java/lang/Thread",
             SHIM_CLASS_FILE_SYSTEM => "java/nio/file/FileSystem",
+            SHIM_CLASS_DIST => "net/neoforged/api/distmarker/Dist",
+            SHIM_CLASS_METHOD => "java/lang/reflect/Method",
             SHIM_CLASS_LOGGER => "org/apache/logging/log4j/Logger",
             _ => return None,
         };
@@ -3519,6 +3534,8 @@ impl ModClassLoader {
             ],
             SHIM_CLASS_THREAD => &["java/lang/Thread"],
             SHIM_CLASS_FILE_SYSTEM => &["java/nio/file/FileSystem"],
+            SHIM_CLASS_DIST => &["net/neoforged/api/distmarker/Dist", "java/lang/Enum"],
+            SHIM_CLASS_METHOD => &["java/lang/reflect/Method", "java/lang/reflect/AccessibleObject"],
             SHIM_CLASS_BLOCK_PROPERTIES => &["net/minecraft/world/level/block/state/BlockBehaviour$Properties"],
             SHIM_CLASS_ITEM_PROPERTIES => &["net/minecraft/world/item/Item$Properties"],
             SHIM_CLASS_RECIPE_BUILDER => &[
@@ -5246,9 +5263,7 @@ impl ModClassLoader {
                                 _ => None,
                             })
                             .unwrap_or_default();
-                        let handle = rt.heap.alloc_instance(SHIM_CLASS_LAMBDA, 0);
-                        self.lambdas.insert(
-                            handle,
+                        let handle = self.capture_lambda(
                             CapturedLambda {
                                 owner: t_owner,
                                 name: t_name,
@@ -5259,6 +5274,7 @@ impl ModClassLoader {
                                 ref_kind: kind,
                                 captured: idy_args.clone(),
                             },
+                            rt,
                         );
                         stack.push(JValue::Ref(handle));
                     } else if is_concat {

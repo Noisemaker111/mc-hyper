@@ -7,7 +7,10 @@
 //! shared [`ShimState`] keyed by heap handle; strings live on the
 //! runtime heap as usual.
 
+mod block_properties;
 mod location_methods;
+mod payload_type;
+mod reflected_factory;
 
 use crate::classloader::{
     ClassLoadError, ContextShimFn, ModClassLoader, SHIM_CLASS_BLOCK, SHIM_CLASS_BLOCK_ENTITY,
@@ -43,7 +46,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// Mutable state behind every registered shim closure.
 #[derive(Default)]
 struct ShimState {
-    builders: HashMap<i32, String>,
+    builders: HashMap<i32, Vec<u16>>,
     lists: HashMap<i32, Vec<JValue>>,
     iterators: HashMap<i32, (Vec<JValue>, usize)>,
     maps: HashMap<i32, HashMap<String, JValue>>,
@@ -83,6 +86,7 @@ struct ShimState {
     resource_keys: HashMap<i32, ResourceKeyData>,
     interned_keys: HashMap<ResourceKeyData, ObjHandle>,
     registries: HashMap<i32, RegistryData>,
+    builtins: HashMap<&'static str, JValue>,
     item_handlers: HashMap<i32, Vec<JValue>>,
     block_states: HashMap<i32, BlockStateData>,
     blocks_air: HashMap<i32, bool>,
@@ -122,7 +126,9 @@ struct ShimState {
     // ---- wave #3 state ----
     entity_id_counter: i32,
     default_file_system: Option<ObjHandle>,
-    dedicated_server_dist: Option<ObjHandle>,
+    system_properties: Option<ObjHandle>,
+    distributions: [Option<ObjHandle>; 2],
+    methods: HashMap<i32, reflected_factory::Method>,
 }
 
 #[derive(Clone)]
@@ -356,6 +362,7 @@ enum StreamCodecData {
     StreamOf {
         encoder: JValue,
         decoder: JValue,
+        member: bool,
     },
     Composite {
         parts: Vec<(i32, JValue)>,
@@ -711,7 +718,7 @@ fn stringify(rt: &McRuntime, state: &ShimState, value: JValue) -> String {
                 return text;
             }
             if let Some(text) = state.builders.get(&handle.0) {
-                return text.clone();
+                return String::from_utf16_lossy(text);
             }
             if let Some((ns, path)) = state.locations.get(&handle.0) {
                 return format!("{ns}:{path}");
@@ -922,6 +929,52 @@ fn alloc_block_pos(
     mirror_field(rt, handle, 1, JValue::I32(coords.1));
     mirror_field(rt, handle, 2, JValue::I32(coords.2));
     handle
+}
+
+// FileSystem obtains its separators and working directory through getProperties,
+// while mods often call getProperty directly. Both read one per-loader snapshot.
+fn system_properties(st: &mut ShimState, rt: &mut McRuntime) -> Result<ObjHandle, String> {
+    if let Some(handle) = st.system_properties {
+        return Ok(handle);
+    }
+    let cwd = std::env::current_dir().map_err(|err| format!("reading user.dir: {err}"))?;
+    let (os, line, path) = if cfg!(windows) {
+        ("Windows", "\r\n", ";")
+    } else if cfg!(target_os = "macos") {
+        ("Mac OS X", "\n", ":")
+    } else {
+        ("Linux", "\n", ":")
+    };
+    let mut values = HashMap::new();
+    for (key, value) in [
+        ("line.separator", line),
+        ("file.separator", std::path::MAIN_SEPARATOR_STR),
+        ("path.separator", path),
+        ("os.name", os),
+        ("os.arch", if cfg!(target_arch = "x86_64") { "amd64" } else { std::env::consts::ARCH }),
+        ("java.version", "21.0.9"),
+        ("java.specification.version", "21"),
+        ("user.dir", cwd.to_str().ok_or("non-Unicode user.dir")?),
+        ("file.encoding", "UTF-8"),
+        ("native.encoding", "UTF-8"),
+        ("sun.jnu.encoding", "UTF-8"),
+    ] {
+        values.insert(format!("str:{key}"), JValue::Ref(rt.heap.alloc_string(value.to_owned())));
+    }
+    let handle = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
+    st.maps.insert(handle.0, values);
+    st.system_properties = Some(handle);
+    Ok(handle)
+}
+
+fn distribution(st: &mut ShimState, rt: &mut McRuntime, ordinal: usize) -> JValue {
+    let handle = *st.distributions[ordinal].get_or_insert_with(|| {
+        rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_DIST, 0)
+    });
+    st.enums.entry(handle.0).or_insert_with(|| {
+        (["CLIENT", "DEDICATED_SERVER"][ordinal].to_owned(), ordinal as i32)
+    });
+    JValue::Ref(handle)
 }
 
 fn parse_location(text: &str) -> (String, String) {
@@ -1945,7 +1998,9 @@ fn builtin_supertypes(name: &str) -> &'static [&'static str] {
         }
         "java/lang/AssertionError" => &["java/lang/Error", "java/lang/Throwable"],
         "java/lang/Error" => &["java/lang/Throwable"],
+        "java/lang/StringIndexOutOfBoundsException" => &["java/lang/IndexOutOfBoundsException"],
         "java/lang/MatchException"
+        | "java/lang/NegativeArraySizeException"
         | "java/lang/ArithmeticException"
         | "java/lang/IndexOutOfBoundsException"
         | "java/util/NoSuchElementException"
@@ -2239,8 +2294,10 @@ fn stream_encode(
             invoke_object_method(loader, rt, writer, "accept", "(Ljava/lang/Object;Ljava/lang/Object;)V", &[value, JValue::Ref(buf_handle)])?;
             Ok(())
         }
-        StreamCodecData::StreamOf { encoder, .. } => {
-            invoke_object_method(loader, rt, encoder, "encode", "(Ljava/lang/Object;Ljava/lang/Object;)V", &[JValue::Ref(buf_handle), value])?;
+        StreamCodecData::StreamOf { encoder, member, .. } => {
+            let buffer = JValue::Ref(buf_handle);
+            let arguments = if member { [value, buffer] } else { [buffer, value] };
+            invoke_object_method(loader, rt, encoder, "encode", "(Ljava/lang/Object;Ljava/lang/Object;)V", &arguments)?;
             Ok(())
         }
         StreamCodecData::Composite { parts, .. } => {
@@ -2952,6 +3009,36 @@ fn alloc_resource_key(
     JValue::Ref(handle)
 }
 
+fn builtin_id(id: &str) -> Option<&'static str> {
+    include_str!("builtin_registries_1_21_1.tsv").lines()
+        .filter_map(|row| row.rsplit_once('\t').map(|(_, name)| name))
+        .find(|name| *name == id)
+}
+
+fn builtin_registry(rt: &mut McRuntime, st: &mut ShimState, id: &'static str) -> JValue {
+    if let Some(value) = st.builtins.get(id) {
+        return *value;
+    }
+    let value = alloc_registry(rt, st, id.to_owned());
+    st.builtins.insert(id, value);
+    if id == "minecraft:root" {
+        // The two root fields alias one registry. Its entries are the very
+        // same objects exposed by the remaining static fields.
+        for row in include_str!("builtin_registries_1_21_1.tsv").lines() {
+            let (_, child) = row.rsplit_once('\t').expect("builtin id");
+            if child == id {
+                continue;
+            }
+            let entry = builtin_registry(rt, st, child);
+            let root = st.registries.get_mut(&value.as_ref().unwrap().0).unwrap();
+            root.order.push(child.to_owned());
+            root.entries.insert(child.to_owned(), entry);
+            root.by_value.insert(entry.as_ref().unwrap().0, child.to_owned());
+        }
+    }
+    value
+}
+
 fn alloc_registry(
     rt: &mut McRuntime,
     state: &mut ShimState,
@@ -3029,6 +3116,9 @@ fn register_deferred_holder(
     }
     let key_text = format!("{namespace}:{path}");
     let mut found = false;
+    if let Some(id) = builtin_id(&registry_id) {
+        builtin_registry(rt, state, id);
+    }
     for registry in state.registries.values_mut() {
         if registry.id == registry_id {
             registry.order.push(key_text.clone());
@@ -3563,7 +3653,7 @@ fn register_default_mod_shims_with_state(
     reg(loader, &state, &mut count, "java/lang/String", "length", "()I", |_, rt, args| {
         let text = heap_string(rt, args.first().copied().unwrap_or(JValue::Null))
             .ok_or_else(|| "length on non-string".to_owned())?;
-        Ok(Some(JValue::I32(text.chars().count() as i32)))
+        Ok(Some(JValue::I32(text.encode_utf16().count() as i32)))
     });
     reg(loader, &state, &mut count, "java/lang/String", "isEmpty", "()Z", |_, rt, args| {
         let text = heap_string(rt, args.first().copied().unwrap_or(JValue::Null))
@@ -3657,6 +3747,12 @@ fn register_default_mod_shims_with_state(
         let text = heap_string(rt, args.first().copied().unwrap_or(JValue::Null)).ok_or_else(|| "hashCode on non-string".to_owned())?;
         Ok(Some(JValue::I32(java_hash(&text))))
     });
+    reg(loader, &state, &mut count, "java/lang/String", "valueOf", "(C)Ljava/lang/String;", |_, rt, args| {
+        let unit = i32_arg(args, 0)? as u16;
+        let text = String::from_utf16(&[unit])
+            .map_err(|_| "String.valueOf: isolated UTF-16 surrogate unsupported".to_owned())?;
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(text))))
+    });
     reg(loader, &state, &mut count, "java/lang/String", "valueOf", "(I)Ljava/lang/String;", |_, rt, args| {
         Ok(Some(JValue::Ref(rt.heap.alloc_string(i32_arg(args, 0)?.to_string()))))
     });
@@ -3678,15 +3774,23 @@ fn register_default_mod_shims_with_state(
     });
 
     // ---- java/lang/StringBuilder ----
+    reg_ctx(loader, &state, &mut count, "java/lang/StringBuilder", "<init>", "(I)V", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        if i32_arg(args, 1)? < 0 {
+            return Err(loader.implicit_exception("java/lang/NegativeArraySizeException", rt));
+        }
+        lock(state).builders.insert(handle.0, Vec::new());
+        Ok(None)
+    });
     reg(loader, &state, &mut count, "java/lang/StringBuilder", "<init>", "()V", |state, _, args| {
         let handle = recv_handle(args)?;
-        lock(state).builders.insert(handle.0, String::new());
+        lock(state).builders.insert(handle.0, Vec::new());
         Ok(None)
     });
     reg(loader, &state, &mut count, "java/lang/StringBuilder", "<init>", "(Ljava/lang/String;)V", |state, rt, args| {
         let handle = recv_handle(args)?;
         let text = str_arg(rt, args, 1)?;
-        lock(state).builders.insert(handle.0, text);
+        lock(state).builders.insert(handle.0, text.encode_utf16().collect());
         Ok(None)
     });
     let sb_append = |loader: &mut ModClassLoader, count: &mut usize, descriptor: &str, kind: u8| {
@@ -3697,14 +3801,18 @@ fn register_default_mod_shims_with_state(
                 1 => i32_arg(args, 1)?.to_string(),
                 2 => i64_arg(args, 1)?.to_string(),
                 3 => if i32_arg(args, 1)? != 0 { "true".to_owned() } else { "false".to_owned() },
-                4 => char::from_u32(i32_arg(args, 1)? as u32).unwrap_or('\u{fffd}').to_string(),
+                4 => {
+                    let unit = i32_arg(args, 1)? as u16;
+                    lock(state).builders.entry(handle.0).or_default().push(unit);
+                    return Ok(Some(JValue::Ref(handle)));
+                }
                 _ => {
                     let st = lock(state);
                     stringify(rt, &st, args.get(1).copied().unwrap_or(JValue::Null))
                 }
             };
             let mut st = lock(state);
-            st.builders.entry(handle.0).or_default().push_str(&fragment);
+            st.builders.entry(handle.0).or_default().extend(fragment.encode_utf16());
             Ok(Some(JValue::Ref(handle)))
         });
     };
@@ -3714,14 +3822,56 @@ fn register_default_mod_shims_with_state(
     sb_append(loader, &mut count, "(Z)Ljava/lang/StringBuilder;", 3);
     sb_append(loader, &mut count, "(C)Ljava/lang/StringBuilder;", 4);
     sb_append(loader, &mut count, "(Ljava/lang/Object;)Ljava/lang/StringBuilder;", 5);
+    reg_ctx(loader, &state, &mut count, "java/lang/StringBuilder", "append", "(Ljava/lang/CharSequence;II)Ljava/lang/StringBuilder;", |loader, state, rt, args| {
+        let target = recv_handle(args)?;
+        let start = i32_arg(args, 2)?;
+        let end = i32_arg(args, 3)?;
+        let source = args[1];
+        // Java offsets are UTF-16 code units. Snapshot before a self-append.
+        let units: Option<Vec<u16>> = if is_null_value(source) {
+            Some("null".encode_utf16().collect())
+        } else if let Some(text) = heap_string(rt, source) {
+            Some(text.encode_utf16().collect())
+        } else {
+            source.as_ref().and_then(|h| lock(state).builders.get(&h.0).cloned())
+        };
+        let length = match &units {
+            Some(text) => text.len() as i32,
+            None => loader.invoke_virtual(recv_handle(&args[1..])?, "length", "()I", &[], rt)?
+                .and_then(JValue::as_i32).ok_or("CharSequence.length missing result".to_owned())?,
+        };
+        if start < 0 || start > end || end > length {
+            return Err(loader.implicit_exception("java/lang/IndexOutOfBoundsException", rt));
+        }
+        let mut fragment = Vec::new();
+        if let Some(text) = units {
+            fragment.extend_from_slice(&text[start as usize..end as usize]);
+        } else {
+            let sequence = recv_handle(&args[1..])?;
+            for index in start..end {
+                let unit = loader.invoke_virtual(sequence, "charAt", "(I)C", &[JValue::I32(index)], rt)?
+                    .and_then(JValue::as_i32).ok_or("CharSequence.charAt missing result".to_owned())?;
+                fragment.push(unit as u16);
+            }
+        }
+        lock(state).builders.entry(target.0).or_default().extend(fragment);
+        Ok(Some(JValue::Ref(target)))
+    });
+    reg_ctx(loader, &state, &mut count, "java/lang/StringBuilder", "charAt", "(I)C", |loader, state, rt, args| {
+        let handle = recv_handle(args)?;
+        let index = i32_arg(args, 1)? as usize;
+        let unit = lock(state).builders.get(&handle.0).and_then(|t| t.get(index)).copied()
+            .ok_or_else(|| loader.implicit_exception("java/lang/StringIndexOutOfBoundsException", rt))?;
+        Ok(Some(JValue::I32(i32::from(unit))))
+    });
     reg(loader, &state, &mut count, "java/lang/StringBuilder", "toString", "()Ljava/lang/String;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let text = lock(state).builders.get(&handle.0).cloned().unwrap_or_default();
-        Ok(Some(JValue::Ref(rt.heap.alloc_string(text))))
+        Ok(Some(JValue::Ref(rt.heap.alloc_string(String::from_utf16_lossy(&text)))))
     });
     reg(loader, &state, &mut count, "java/lang/StringBuilder", "length", "()I", |state, _, args| {
         let handle = recv_handle(args)?;
-        let len = lock(state).builders.get(&handle.0).map_or(0, |text| text.chars().count());
+        let len = lock(state).builders.get(&handle.0).map_or(0, Vec::len);
         Ok(Some(JValue::I32(len as i32)))
     });
 
@@ -4221,7 +4371,10 @@ fn register_default_mod_shims_with_state(
     });
 
     // ---- net/minecraft/resources/ResourceLocation ----
+    block_properties::register(loader, &state, &mut count);
     location_methods::register(loader, &state, &mut count);
+    payload_type::register(loader, &state, &mut count);
+    reflected_factory::register(loader, &state, &mut count);
     reg_ctx(loader, &state, &mut count, "net/minecraft/resources/ResourceLocation", "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", |loader, state, rt, args| {
         let namespace = str_arg(rt, args, 0)?;
         let path = str_arg(rt, args, 1)?;
@@ -5583,7 +5736,8 @@ fn register_default_mod_shims_with_state(
     }
 
     // ---- Shim Pack #2: java/util/function/* (lambda fallbacks; loader intercepts lambda handles) ----
-    reg(loader, &state, &mut count, "java/util/function/Supplier", "get", "()Ljava/lang/Object;", |_, _, _| Ok(Some(JValue::Null)));
+    // Supplier.get is abstract. A platform interface shim here masks real
+    // implementations (including memoizing suppliers) and returns a fake null.
     reg(loader, &state, &mut count, "java/util/function/Function", "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", |_, _, args| Ok(Some(args.get(1).copied().unwrap_or(JValue::Null))));
     reg(loader, &state, &mut count, "java/util/function/Consumer", "accept", "(Ljava/lang/Object;)V", |_, _, _| Ok(None));
     reg(loader, &state, &mut count, "java/util/function/Predicate", "test", "(Ljava/lang/Object;)Z", |_, _, _| Ok(Some(JValue::I32(0))));
@@ -6133,7 +6287,7 @@ fn register_default_mod_shims_with_state(
     });
     reg(loader, &state, &mut count, "java/util/stream/Collectors", "joining", "(Ljava/lang/CharSequence;)Ljava/util/stream/Collector;", |state, rt, args| {
         let handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Collectors.joining arg not ref".to_owned())?;
-        let delimiter = heap_string(rt, args[0]).or_else(|| lock(state).builders.get(&handle.0).cloned()).unwrap_or_default();
+        let delimiter = heap_string(rt, args[0]).or_else(|| lock(state).builders.get(&handle.0).map(|s| String::from_utf16_lossy(s))).unwrap_or_default();
         let mut st = lock(state);
         Ok(Some(alloc_collector(rt, &mut st, CollectorKind::Joining {
             delimiter,
@@ -6145,7 +6299,7 @@ fn register_default_mod_shims_with_state(
         let read = |index: usize| -> String {
             let Some(value) = args.get(index).copied() else { return String::new(); };
             let Some(handle) = value.as_ref() else { return String::new(); };
-            heap_string(rt, value).or_else(|| lock(state).builders.get(&handle.0).cloned()).unwrap_or_default()
+            heap_string(rt, value).or_else(|| lock(state).builders.get(&handle.0).map(|s| String::from_utf16_lossy(s))).unwrap_or_default()
         };
         let delimiter = read(1);
         let prefix = read(2);
@@ -6450,10 +6604,14 @@ fn register_default_mod_shims_with_state(
             if let Some(existing) = st.object_props.get(&access.0).and_then(|props| props.get(&prop_key)).copied() {
                 return Ok(Some(existing));
             }
-            let existing_handle = st.registries.iter().find(|(_, data)| data.id == registry_id).map(|(handle, _)| *handle);
-            let value = match existing_handle {
-                Some(handle) => JValue::Ref(ObjHandle(handle)),
-                None => alloc_registry(rt, &mut st, registry_id),
+            let value = if let Some(id) = builtin_id(&registry_id) {
+                builtin_registry(rt, &mut st, id)
+            } else {
+                let existing_handle = st.registries.iter().find(|(_, data)| data.id == registry_id).map(|(handle, _)| *handle);
+                match existing_handle {
+                    Some(handle) => JValue::Ref(ObjHandle(handle)),
+                    None => alloc_registry(rt, &mut st, registry_id),
+                }
             };
             st.object_props.entry(access.0).or_default().insert(prop_key, value);
             Ok(Some(value))
@@ -8045,57 +8203,27 @@ fn register_default_mod_shims_with_state(
     reg(loader, &state, &mut count, "java/lang/Double", "longBitsToDouble", "(J)D", |_, _, args| {
         Ok(Some(JValue::F64(f64::from_bits(i64_arg(args, 0)? as u64))))
     });
-    reg(loader, &state, &mut count, "java/lang/System", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;", |_, rt, args| {
-        let key = heap_string(rt, args.first().copied().unwrap_or(JValue::Null)).unwrap_or_default();
-        let val = match key.as_str() {
-            "line.separator" => Some("\n"),
-            "file.separator" => Some("/"),
-            "path.separator" => Some(":"),
-            "os.name" => Some("Linux"),
-            "os.arch" => Some("amd64"),
-            "java.version" => Some("21.0.9"),
-            "java.specification.version" => Some("21"),
-            "user.dir" => Some("."),
-            "file.encoding" | "native.encoding" | "sun.jnu.encoding" => Some("UTF-8"),
-            _ => None,
-        };
-        Ok(Some(val.map_or(JValue::Null, |s| JValue::Ref(rt.heap.alloc_string(s)))))
-    });
-    reg(loader, &state, &mut count, "java/lang/System", "getProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", |_, rt, args| {
-        let key = heap_string(rt, args.first().copied().unwrap_or(JValue::Null)).unwrap_or_default();
-        let default = args.get(1).copied().unwrap_or(JValue::Null);
-        let val = match key.as_str() {
-            "line.separator" => Some("\n"),
-            "file.separator" => Some("/"),
-            "path.separator" => Some(":"),
-            "os.name" => Some("Linux"),
-            "os.arch" => Some("amd64"),
-            "java.version" => Some("21.0.9"),
-            "java.specification.version" => Some("21"),
-            "user.dir" => Some("."),
-            "file.encoding" | "native.encoding" | "sun.jnu.encoding" => Some("UTF-8"),
-            _ => None,
-        };
-        Ok(Some(val.map_or(default, |s| JValue::Ref(rt.heap.alloc_string(s)))))
-    });
     reg(loader, &state, &mut count, "java/lang/System", "getProperties", "()Ljava/util/Properties;", |state, rt, _| {
-        let handle = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
-        let mut map = HashMap::new();
-        for (k, v) in [
-            ("line.separator", "\n"),
-            ("file.separator", "/"),
-            ("path.separator", ":"),
-            ("os.name", "Linux"),
-            ("os.arch", "amd64"),
-            ("java.version", "21.0.9"),
-            ("java.specification.version", "21"),
-            ("file.encoding", "UTF-8"),
-        ] {
-            map.insert(format!("str:{k}"), JValue::Ref(rt.heap.alloc_string(v)));
-        }
-        lock(state).maps.insert(handle.0, map);
-        Ok(Some(JValue::Ref(handle)))
+        Ok(Some(JValue::Ref(system_properties(&mut lock(state), rt)?)))
     });
+    for descriptor in [
+        "(Ljava/lang/String;)Ljava/lang/String;",
+        "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+    ] {
+        reg_ctx(loader, &state, &mut count, "java/lang/System", "getProperty", descriptor, |loader, state, rt, args| {
+            if args.first().copied().is_some_and(is_null_value) {
+                return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
+            }
+            let key = str_arg(rt, args, 0)?;
+            if key.is_empty() {
+                return Err(loader.implicit_exception("java/lang/IllegalArgumentException", rt));
+            }
+            let mut st = lock(state);
+            let handle = system_properties(&mut st, rt)?;
+            let value = st.maps[&handle.0].get(&format!("str:{key}")).copied();
+            Ok(Some(value.or_else(|| args.get(1).copied()).unwrap_or(JValue::Null)))
+        });
+    }
     reg(loader, &state, &mut count, "java/util/Properties", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let key = heap_string(rt, args.get(1).copied().unwrap_or(JValue::Null)).unwrap_or_default();
@@ -8618,24 +8746,6 @@ fn register_default_mod_shims_with_state(
         "Z",
         JValue::I32(1),
     );
-    loader.register_static_field_factory(
-        "net/neoforged/fml/loading/FMLEnvironment",
-        "dist",
-        "Lnet/neoforged/api/distmarker/Dist;",
-        {
-            let captured = state.clone();
-            Arc::new(move |rt| {
-                let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
-                let mut st = lock(&captured);
-                st.enums.insert(handle.0, ("DEDICATED_SERVER".to_owned(), 1));
-                st.object_props.entry(handle.0).or_default().insert(
-                    "enum_name".to_owned(),
-                    JValue::Ref(rt.heap.alloc_string("DEDICATED_SERVER".to_owned())),
-                );
-                JValue::Ref(handle)
-            })
-        },
-    );
     for owner in ["org/apache/logging/log4j/Logger", "org/slf4j/Logger"] {
         for method in ["info", "warn", "error", "debug", "trace", "fatal"] {
             for desc in [
@@ -8798,45 +8908,24 @@ fn register_default_mod_shims_with_state(
         loader.register_static_field("java/lang/Integer", "MIN_VALUE", "I", JValue::I32(i32::MIN));
         loader.register_static_field("java/lang/Long", "MAX_VALUE", "J", JValue::I64(i64::MAX));
         loader.register_static_field("java/lang/Long", "MIN_VALUE", "J", JValue::I64(i64::MIN));
-        for (registry_id, descriptor) in [
-            ("minecraft:item", "Lnet/minecraft/core/DefaultedRegistry;"),
-            ("minecraft:block", "Lnet/minecraft/core/DefaultedRegistry;"),
-            ("minecraft:fluid", "Lnet/minecraft/core/DefaultedRegistry;"),
-            ("minecraft:entity_type", "Lnet/minecraft/core/DefaultedRegistry;"),
-            ("minecraft:game_event", "Lnet/minecraft/core/DefaultedRegistry;"),
-            ("minecraft:data_component_type", "Lnet/minecraft/core/Registry;"),
-            ("minecraft:block_entity_type", "Lnet/minecraft/core/Registry;"),
-            ("minecraft:menu", "Lnet/minecraft/core/Registry;"),
-            ("minecraft:recipe_type", "Lnet/minecraft/core/Registry;"),
-            ("minecraft:recipe_serializer", "Lnet/minecraft/core/Registry;"),
-            ("minecraft:creative_mode_tab", "Lnet/minecraft/core/Registry;"),
-            ("minecraft:sound_event", "Lnet/minecraft/core/Registry;"),
-            ("minecraft:mob_effect", "Lnet/minecraft/core/Registry;"),
-            ("minecraft:particle_type", "Lnet/minecraft/core/Registry;"),
-            ("minecraft:attribute", "Lnet/minecraft/core/Registry;"),
-            ("minecraft:command_argument_type", "Lnet/minecraft/core/Registry;"),
-            ("minecraft:loot_condition_type", "Lnet/minecraft/core/Registry;"),
-            ("minecraft:loot_function_type", "Lnet/minecraft/core/Registry;"),
-            ("minecraft:loot_pool_entry_type", "Lnet/minecraft/core/Registry;"),
-            ("minecraft:trigger_type", "Lnet/minecraft/core/Registry;"),
-            ("minecraft:custom_stat", "Lnet/minecraft/core/Registry;"),
-            ("minecraft:potion", "Lnet/minecraft/core/Registry;"),
-            ("minecraft:villager_profession", "Lnet/minecraft/core/DefaultedRegistry;"),
-            ("minecraft:point_of_interest_type", "Lnet/minecraft/core/Registry;"),
-        ] {
-            let field_name = registry_id
-                .split_once(':')
-                .map_or(registry_id, |(_, path)| path)
-                .to_uppercase();
+        for row in include_str!("builtin_registries_1_21_1.tsv").lines() {
+            let (field, rest) = row.split_once('\t').expect("registry field");
+            let (descriptor, id) = rest.split_once('\t').expect("registry type");
             let captured = state.clone();
             loader.register_static_field_factory(
-                "net/minecraft/core/registries/BuiltInRegistries",
-                &field_name,
-                descriptor,
-                Arc::new(move |rt| {
-                    let mut st = lock(&captured);
-                    alloc_registry(rt, &mut st, registry_id.to_owned())
-                }),
+                "net/minecraft/core/registries/BuiltInRegistries", field, descriptor,
+                Arc::new(move |rt| builtin_registry(rt, &mut lock(&captured), id)),
+            );
+        }
+        for row in include_str!("creative_tabs_1_21_1.tsv").lines() {
+            let (field, rest) = row.split_once('\t').expect("tab field");
+            let (descriptor, id) = rest.split_once('\t').expect("tab type");
+            let (ns, path) = id.split_once(':').expect("tab location");
+            let captured = state.clone();
+            loader.register_static_field_factory(
+                "net/minecraft/world/item/CreativeModeTabs", field, descriptor,
+                Arc::new(move |rt| alloc_resource_key(rt, &mut lock(&captured),
+                    "minecraft:creative_mode_tab".to_owned(), ns.to_owned(), path.to_owned())),
             );
         }
         // Field names do not determine paths (e.g. BIOME is worldgen/biome).
@@ -11218,11 +11307,24 @@ fn register_pack4_shims(
         let mut st = lock(state);
         Ok(Some(alloc_stream_codec(rt, &mut st, StreamCodecData::Of { writer, reader })))
     });
-    reg(loader, state, count, "net/minecraft/network/codec/StreamCodec", "of", "(Lnet/minecraft/network/codec/StreamEncoder;Lnet/minecraft/network/codec/StreamDecoder;)Lnet/minecraft/network/codec/StreamCodec;", |state, rt, args| {
-        let encoder = args.first().copied().unwrap_or(JValue::Null);
-        let decoder = args.get(1).copied().unwrap_or(JValue::Null);
-        let mut st = lock(state);
-        Ok(Some(alloc_stream_codec(rt, &mut st, StreamCodecData::StreamOf { encoder, decoder })))
+    let stream = "net/minecraft/network/codec/StreamCodec";
+    let member_desc = "(Lnet/minecraft/network/codec/StreamMemberEncoder;Lnet/minecraft/network/codec/StreamDecoder;)Lnet/minecraft/network/codec/StreamCodec;";
+    for (owner, method, desc, member) in [
+        (stream, "of", "(Lnet/minecraft/network/codec/StreamEncoder;Lnet/minecraft/network/codec/StreamDecoder;)Lnet/minecraft/network/codec/StreamCodec;", false),
+        (stream, "ofMember", member_desc, true),
+        ("net/minecraft/network/protocol/common/custom/CustomPacketPayload", "codec", member_desc, true),
+    ] {
+        reg(loader, state, count, owner, method, desc, move |state, rt, args| {
+            let [encoder, decoder] = args else {
+                return Err("StreamCodec needs encoder and decoder".to_owned());
+            };
+            Ok(Some(alloc_stream_codec(rt, &mut lock(state), StreamCodecData::StreamOf {
+                encoder: *encoder, decoder: *decoder, member,
+            })))
+        });
+    }
+    reg(loader, state, count, stream, "cast", "()Lnet/minecraft/network/codec/StreamCodec;", |_, _, args| {
+        Ok(Some(JValue::Ref(recv_handle(args)?)))
     });
     reg(loader, state, count, "net/minecraft/network/codec/StreamCodec", "map", "(Ljava/util/function/Function;Ljava/util/function/Function;)Lnet/minecraft/network/codec/StreamCodec;", |state, rt, args| {
         let receiver = recv_handle(args)?;
@@ -11235,13 +11337,10 @@ fn register_pack4_shims(
         let receiver = recv_handle(args)?;
         let first = args.get(1).copied().unwrap_or(JValue::Null);
         let second = args.get(2).copied().unwrap_or(JValue::Null);
-        let first_is_buf = first.as_ref().is_some_and(|h| lock(state).byte_bufs.contains_key(&h.0));
-        let (buf_handle, value) = if first_is_buf {
-            (first.as_ref().unwrap(), second)
-        } else {
-            (second.as_ref().ok_or_else(|| "StreamCodec.encode buffer missing".to_owned())?, first)
-        };
-        stream_encode(loader, state, rt, JValue::Ref(receiver), buf_handle, value)?;
+        // StreamCodec<B,V>.encode always takes B first, including arbitrary
+        // user-defined buffers. Only the captured member encoder swaps them.
+        let buf_handle = first.as_ref().ok_or_else(|| "StreamCodec.encode buffer missing".to_owned())?;
+        stream_encode(loader, state, rt, JValue::Ref(receiver), buf_handle, second)?;
         Ok(None)
     });
     reg_ctx(loader, state, count, "net/minecraft/network/codec/StreamCodec", "decode", "(Ljava/lang/Object;)Ljava/lang/Object;", |loader, state, rt, args| {
@@ -12501,68 +12600,36 @@ fn register_pack4_shims(
             .unwrap_or_else(|| "mod".to_owned());
         Ok(Some(JValue::Ref(rt.heap.alloc_string(id))))
     });
-    for field in ["DEDICATED_SERVER", "CLIENT"] {
+    let dist = "net/neoforged/api/distmarker/Dist";
+    for (owner, field, ordinal) in [
+        (dist, "CLIENT", 0),
+        (dist, "DEDICATED_SERVER", 1),
+        ("net/neoforged/fml/loading/FMLEnvironment", "dist", 1),
+    ] {
         let captured = state.clone();
-        let field_name = field.to_owned();
         loader.register_static_field_factory(
-            "net/neoforged/api/distmarker/Dist",
-            field,
-            "Lnet/neoforged/api/distmarker/Dist;",
-            Arc::new(move |rt| {
-                let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
-                let ord = i32::from(field_name == "DEDICATED_SERVER");
-                lock(&captured).enums.insert(handle.0, (field_name.clone(), ord));
-                JValue::Ref(handle)
-            }),
+            owner, field, "Lnet/neoforged/api/distmarker/Dist;",
+            Arc::new(move |rt| distribution(&mut lock(&captured), rt, ordinal)),
         );
     }
-    reg(loader, state, count, "net/neoforged/api/distmarker/Dist", "isClient", "()Z", |state, _, args| {
+    for (method, ordinal) in [("isClient", 0), ("isDedicatedServer", 1)] {
+        reg(loader, state, count, dist, method, "()Z", move |state, _, args| {
+            let handle = recv_handle(args)?;
+            let matches = lock(state).distributions[ordinal] == Some(handle);
+            Ok(Some(JValue::I32(i32::from(matches))))
+        });
+    }
+    reg(loader, state, count, dist, "ordinal", "()I", |state, _, args| {
         let handle = recv_handle(args)?;
-        let is_client = lock(state)
-            .enums
-            .get(&handle.0)
-            .is_some_and(|(name, _)| name == "CLIENT");
-        Ok(Some(JValue::I32(i32::from(is_client))))
-    });
-    reg(loader, state, count, "net/neoforged/api/distmarker/Dist", "isDedicatedServer", "()Z", |state, _, args| {
-        let handle = recv_handle(args)?;
-        let is_server = lock(state)
-            .enums
-            .get(&handle.0)
-            .is_none_or(|(name, _)| name != "CLIENT");
-        Ok(Some(JValue::I32(i32::from(is_server))))
+        let ordinal = lock(state).enums.get(&handle.0).ok_or("missing distribution".to_owned())?.1;
+        Ok(Some(JValue::I32(ordinal)))
     });
     reg(loader, state, count, "net/neoforged/fml/loading/FMLLoader", "getDist", "()Lnet/neoforged/api/distmarker/Dist;", |state, rt, _| {
-        let mut st = lock(state);
-        let handle = *st
-            .dedicated_server_dist
-            .get_or_insert_with(|| rt.heap.alloc_instance(ClassId::OBJECT, 0));
-        st.enums
-            .entry(handle.0)
-            .or_insert_with(|| ("DEDICATED_SERVER".to_owned(), 1));
-        Ok(Some(JValue::Ref(handle)))
+        Ok(Some(distribution(&mut lock(state), rt, 1)))
     });
     reg(loader, state, count, "net/neoforged/fml/loading/FMLLoader", "isProduction", "()Z", |_, _, _| {
         Ok(Some(JValue::I32(1)))
     });
-    {
-        let captured = state.clone();
-        loader.register_static_field_factory(
-            "net/neoforged/fml/loading/FMLEnvironment",
-            "dist",
-            "Lnet/neoforged/api/distmarker/Dist;",
-            Arc::new(move |rt| {
-                let mut st = lock(&captured);
-                let handle = *st
-                    .dedicated_server_dist
-                    .get_or_insert_with(|| rt.heap.alloc_instance(ClassId::OBJECT, 0));
-                st.enums
-                    .entry(handle.0)
-                    .or_insert_with(|| ("DEDICATED_SERVER".to_owned(), 1));
-                JValue::Ref(handle)
-            }),
-        );
-    }
     for owner in ["net/neoforged/fml/config/ModConfig", "net/neoforged/fml/event/config/ModConfigEvent"] {
         reg(loader, state, count, owner, "getType", "()Lnet/neoforged/fml/config/ModConfig$Type;", |state, _, args| {
             let handle = recv_handle(args)?;
@@ -15235,6 +15302,41 @@ mod tests {
             "net/minecraft/core/registries/Registries", "UNDECLARED_REGISTRY",
             "Lnet/minecraft/resources/ResourceKey;", &mut rt,
         ), None);
+    }
+
+    #[test]
+    fn stock_root_and_creative_tab_keys_share_the_published_identities() {
+        let mut loader = ModClassLoader::new();
+        let (_, state) = register_default_mod_shims_with_state(&mut loader);
+        let mut rt = McRuntime::new();
+        let owner = "net/minecraft/core/registries/BuiltInRegistries";
+        let root = loader.resolve_static_field_shim(owner, "WRITABLE_REGISTRY",
+            "Lnet/minecraft/core/WritableRegistry;", &mut rt).unwrap();
+        assert_eq!(Some(root), loader.resolve_static_field_shim(owner, "REGISTRY",
+            "Lnet/minecraft/core/Registry;", &mut rt));
+        for row in include_str!("builtin_registries_1_21_1.tsv").lines() {
+            let (field, rest) = row.split_once('\t').unwrap();
+            let (desc, id) = rest.split_once('\t').unwrap();
+            let value = loader.resolve_static_field_shim(owner, field, desc, &mut rt).unwrap();
+            let st = lock(&state);
+            let root = &st.registries[&root.as_ref().unwrap().0];
+            if id == "minecraft:root" {
+                assert!(!root.entries.contains_key(id));
+            } else {
+                assert_eq!(root.entries[id], value);
+                assert_eq!(root.by_value[&value.as_ref().unwrap().0], id);
+            }
+        }
+        for row in include_str!("creative_tabs_1_21_1.tsv").lines() {
+            let (field, rest) = row.split_once('\t').unwrap();
+            let (desc, id) = rest.split_once('\t').unwrap();
+            let key = loader.resolve_static_field_shim("net/minecraft/world/item/CreativeModeTabs",
+                field, desc, &mut rt).unwrap();
+            let (ns, path) = parse_location(id);
+            let expected = alloc_resource_key(&mut rt, &mut lock(&state),
+                "minecraft:creative_mode_tab".to_owned(), ns, path);
+            assert_eq!(key, expected);
+        }
     }
 
     #[test]
