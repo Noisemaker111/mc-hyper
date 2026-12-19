@@ -26,6 +26,8 @@ export interface BotOptions {
   viewDistance: number;
   declineKnownPacks?: boolean;
   onPlay?: (name: string, payload: Buffer) => void;
+  afterConfigurationPayloads?: (send:()=>void)=>void;
+  configurationHandler?: (channel:string, body:Buffer, send:(id:string, data:Buffer)=>void)=>void;
   onConfiguration?: (name: string, payload: Buffer) => void;
   chunksPerTick: number; // what this client reports in chunk_batch_received (1.20.2+)
   log?: (msg: string) => void;
@@ -214,11 +216,21 @@ export class Bot {
     this.o.onConfiguration?.(name, Buffer.from(r.buf.subarray(r.off)));
     switch (name) {
       case "keep_alive": this.send("keep_alive", new Writer().i64(r.i64())); this.stats.keepalives++; break;
-      case "ping": this.send("pong", new Writer().i32(r.i32())); break;
+      case "ping": {
+        const payload = new Writer().i32(r.i32());
+        const pong = () => this.send("pong",payload);
+        if (this.o.afterConfigurationPayloads) this.o.afterConfigurationPayloads(pong);
+        else pong();
+        break;
+      }
       case "select_known_packs": this.send("select_known_packs", this.o.declineKnownPacks ? Buffer.of(0) : r.rest()); break;
       case "finish_configuration": this.send("finish_configuration"); this.state = "play"; break;
       case "disconnect": this.close(`config disconnect: ${printable(r.rest())}`); break;
-      case "custom_payload": if (this.nf) this.neoforgeConfig(r); break;
+      case "custom_payload":
+        if (this.o.configurationHandler) {
+          this.o.configurationHandler(r.str(), r.rest(), (id,data)=>this.sendPayload(id,data,"configuration"));
+        } else if (this.nf) this.neoforgeConfig(r);
+        break;
     }
   }
 
