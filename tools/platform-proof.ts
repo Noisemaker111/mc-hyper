@@ -55,15 +55,17 @@ if (pool) for (const [id, hash] of poolInputs) {
   const file = poolRows.find(r => r[0] === id)![2];
   assert.equal(new Bun.CryptoHasher("sha256").update(await Bun.file(file).bytes()).digest("hex"), hash, file);
 } else console.log("Skipping original pool comparison for a different archive index");
-const env = {...process.env, MCHYPER_CONSTRUCTOR_RUN: run, MCHYPER_NEOFORGE_JAR: neoforge, MCHYPER_METADATA_RUN: run, MCHYPER_JDK: home, MCHYPER_GUAVA: guava, MCHYPER_FML_JAR: loader, MCHYPER_DIST_JAR: dist, MCHYPER_MAPPED_SERVER_JAR: mapped};
+const env = {...process.env, RUST_MIN_STACK: "33554432", MCHYPER_CONSTRUCTOR_RUN: run, MCHYPER_NEOFORGE_JAR: neoforge, MCHYPER_METADATA_RUN: run, MCHYPER_JDK: home, MCHYPER_GUAVA: guava, MCHYPER_FML_JAR: loader, MCHYPER_DIST_JAR: dist, MCHYPER_MAPPED_SERVER_JAR: mapped};
 console.log("Using", home, "with", basename(dist));
 for (const [target, filters] of [
   [["--lib"], ["mod_shims::"]],
+  [["--test", "local_merge"], ["aliased_local_merges_match_selected_jdk"]],
   [["--test", "platform_bytecode_lift_proof"], ["installed_dist_matches_constructor_and_environment",
     "real_file_normalization_matches_selected_jdk", "real_service_loader_matches_selected_jdk", "class_loading_matches_selected_jdk", "resource_lookup_matches_selected_jdk",
     "saved_properties_match_selected_jdk", "selected_resources_share_class_scan_and_preserve_archive_boundaries"]],
 ]) {
-  const result = Bun.spawnSync(["cargo", "test", "--locked", "-p", "mchyper-jvmrt", ...target, "--", "--include-ignored", ...(pair ? [] : ["--skip", "installed_metadata_matches_loader"]), ...(pool ? [] : ["--skip", "original_annotation_entries_match_jdk21"]), ...filters],
+  const crate = target[1] === "local_merge" ? "mchyper-aot" : "mchyper-jvmrt";
+  const result = Bun.spawnSync(["cargo", "test", "--locked", "-p", crate, ...target, "--", "--include-ignored", ...(pair ? [] : ["--skip", "installed_metadata_matches_loader"]), ...(pool ? [] : ["--skip", "original_annotation_entries_match_jdk21"]), ...filters],
     {cwd: root, env, stderr: "inherit"});
   const log = result.stdout.toString();
   console.log(log);

@@ -219,6 +219,46 @@ fn build_jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
     jar
 }
 
+#[test]
+fn skipped_alias_copy_needs_a_phi_unless_overwritten() {
+    let method = |name, tail: &[u8]| {
+        // iload_2, ifeq join, iload_1, istore_0. Both parameters
+        // dominate the join, so instruction dominance alone cannot
+        // prove which parameter the following iload_0 should read.
+        let mut code = vec![0x1c, 0x99, 0, 5, 0x1b, 0x3b];
+        code.extend_from_slice(tail);
+        MethodSpec {
+            access: 0x0009,
+            name,
+            descriptor: "(III)I",
+            max_stack: 2,
+            max_locals: 3,
+            code,
+        }
+    };
+    let bytes = build_class("proof/LocalMerge", &[
+        method("pick", &[0x1a, 0xac]),
+        method("overwrite", &[0x1b, 0x10, 17, 0x60, 0x3b, 0x1a, 0xac]),
+    ]);
+    let mut loader = ModClassLoader::new();
+    loader.set_native_executor(Box::new(CraneliftClassloaderExecutor::new()));
+    let class = loader.define_class_bytes(&bytes).unwrap();
+    let mut rt = McRuntime::new();
+    for (name, flag, expected) in [("pick", 0, 11), ("pick", 1, 37), ("overwrite", 0, 54)] {
+        let args = [11, 37, flag].map(JValue::I32);
+        let before = loader.native_exec_stats();
+        let result = loader.invoke_static(&class, name, "(III)I", &args, &mut rt).unwrap();
+        assert_eq!(result, Some(JValue::I32(expected)));
+        let after = loader.native_exec_stats();
+        if name == "pick" {
+            assert_eq!(after.1, before.1);
+            assert!(after.2 > before.2);
+        } else {
+            assert!(after.1 > before.1);
+        }
+    }
+}
+
 fn synthetic_class() -> Vec<u8> {
     // (I)I: if (x <= 0) return 7 - x; else return x * 3 + 1;
     // pc0: iload_0; iconst_0; if_icmple -> pc11
