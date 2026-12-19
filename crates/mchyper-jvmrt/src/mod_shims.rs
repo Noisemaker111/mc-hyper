@@ -11919,13 +11919,6 @@ fn register_pack4_shims(
             st.levels.entry(handle.0).or_default().day_time = day_time;
             Ok(None)
         });
-        reg(loader, state, count, owner, "getEntitiesOfClass", "(Ljava/lang/Class;Lnet/minecraft/world/phys/AABB;)Ljava/util/List;", |state, rt, args| {
-            let handle = recv_handle(args)?;
-            let entities = lock(state).levels.get(&handle.0).map(|level| level.entities.clone()).unwrap_or_default();
-            let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-            lock(state).lists.insert(list.0, entities);
-            Ok(Some(JValue::Ref(list)))
-        });
     }
     for (method, desc) in [
         ("sendParticles", "(Lnet/minecraft/core/particles/ParticleOptions;DDDIDDDD)I"),
@@ -12942,7 +12935,6 @@ fn register_pack4_shims(
         st.lists.insert(list.0, vec![component]);
         Ok(Some(JValue::Ref(list)))
     });
-    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "hasFoil", "()Z", |_, _, _| Ok(Some(JValue::I32(0))));
     reg(loader, state, count, "net/minecraft/world/item/ItemStack", "isDamageableItem", "()Z", |state, _, args| {
         let handle = recv_handle(args)?;
         let item = lock(state).item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
@@ -12952,24 +12944,7 @@ fn register_pack4_shims(
         };
         Ok(Some(JValue::I32(i32::from(damage > 0))))
     });
-    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "isEnchantable", "()Z", |state, _, args| {
-        let handle = recv_handle(args)?;
-        let count = lock(state).item_stacks.get(&handle.0).copied().unwrap_or(0);
-        Ok(Some(JValue::I32(i32::from(count == 1))))
-    });
-    reg(loader, state, count, "net/minecraft/world/level/chunk/ChunkSource", "getChunkNow", "(II)Lnet/minecraft/world/level/chunk/LevelChunk;", |state, rt, _| {
-        let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
-        lock(state).object_props.entry(out.0).or_default();
-        Ok(Some(JValue::Ref(out)))
-    });
     // Level / server / player residuals
-    reg(loader, state, count, "net/minecraft/world/level/Level", "getEntitiesOfClass", "(Ljava/lang/Class;Lnet/minecraft/world/phys/AABB;)Ljava/util/List;", |state, rt, args| {
-        let handle = recv_handle(args)?;
-        let entities = lock(state).levels.get(&handle.0).map(|level| level.entities.clone()).unwrap_or_default();
-        let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-        lock(state).lists.insert(list.0, entities);
-        Ok(Some(JValue::Ref(list)))
-    });
     reg(loader, state, count, "net/minecraft/world/level/Level", "getRecipeManager", "()Lnet/minecraft/world/item/crafting/RecipeManager;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let existing = object_prop_get(&lock(state), handle, "recipe_manager");
@@ -15349,6 +15324,39 @@ mod tests {
             let expected = alloc_resource_key(&mut rt, &mut lock(&state),
                 "minecraft:creative_mode_tab".to_owned(), ns, path);
             assert_eq!(key, expected);
+        }
+    }
+
+    #[test]
+    fn game_queries_require_the_provider_and_preserve_its_answer() {
+        let mut loader = ModClassLoader::new();
+        register_default_mod_shims(&mut loader);
+        let mut rt = McRuntime::new();
+        let stack = "net/minecraft/world/item/ItemStack";
+        let entities = "(Ljava/lang/Class;Lnet/minecraft/world/phys/AABB;)Ljava/util/List;";
+        // The default table is consulted even before lazy platform loading.
+        for (owner, name, desc) in [
+            (stack, "hasFoil", "()Z"),
+            (stack, "isEnchantable", "()Z"),
+            ("net/minecraft/world/level/chunk/ChunkSource", "getChunkNow", "(II)Lnet/minecraft/world/level/chunk/LevelChunk;"),
+            ("net/minecraft/world/level/Level", "getEntitiesOfClass", entities),
+            ("net/minecraft/server/level/ServerLevel", "getEntitiesOfClass", entities),
+        ] {
+            assert!(!loader.registered_shim_keys().contains(&(owner.into(), name.into(), desc.into())));
+            assert!(matches!(loader.new_instance(owner, &mut rt), Err(ClassLoadError::ClassNotFound(_))));
+        }
+        let mut cp = CpBuilder::new();
+        let bytes = build_class(&mut cp, stack, "java/lang/Object", vec![], vec![
+            MethodSpec { access: 1, name: "hasFoil", descriptor: "()Z", max_stack: 1,
+                max_locals: 1, code: vec![0x04, 0xac] },
+            MethodSpec { access: 1, name: "isEnchantable", descriptor: "()Z", max_stack: 1,
+                max_locals: 1, code: vec![0x03, 0xac] },
+        ], vec![]);
+        loader.define_class_bytes(&bytes).unwrap();
+        let handle = loader.new_instance(stack, &mut rt).unwrap();
+        for (method, expected) in [("hasFoil", 1), ("isEnchantable", 0)] {
+            assert_eq!(loader.invoke_virtual(handle, method, "()Z", &[], &mut rt).unwrap(),
+                Some(JValue::I32(expected)));
         }
     }
 
