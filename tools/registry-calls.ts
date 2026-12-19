@@ -62,6 +62,14 @@ async function generate() {
     await Bun.write(join(out, "fabric.mod.json"), JSON.stringify({
       schemaVersion:1, id:"probe", version:"1.0.0", entrypoints:{main:["proof.Placeable"]},
     }));
+    // The generated client template is stone. Use a visibly different model
+    // so a missing jar resource layer cannot pass the desktop comparison.
+    await Bun.write(join(out, "assets/probe/models/block/switch.json"), JSON.stringify({
+      parent:"minecraft:block/cube_all", textures:{all:"minecraft:block/emerald_block"},
+    }));
+    await Bun.write(join(out, "assets/probe/lang/en_us.json"), JSON.stringify({
+      "block.probe.switch":"Signal Block", "item.probe.other":"Signal Sheet",
+    }));
     run(out, "jar", "cf", "placeable.jar", "fabric.mod.json", "assets", "proof/Placeable.class");
     const mmt = resolve(root, "../modding-accelerator");
     const port = join(mmt, "tools/port");
