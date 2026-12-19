@@ -109,15 +109,35 @@ function initializerEvents(text: string, rows: Attempt[]) {
   });
 }
 
-export function platformErrors(text: string, rows: Attempt[], match?: string) {
+export function platformErrors(text: string, rows: Attempt[], match?: string, legacyHandles = false) {
   const affected = new Set<Attempt>();
   const matching = new Set<Attempt>();
   const causes = new Map<string, Set<number>>();
   const first = new Map<string, Set<number>>();
+  // Keep the first observed failure per returning entrypoint. Later events
+  // can overlap or repeat, even within a single caller.
+  const returns = new Map<string, {
+    callers: {jar:number, owner:string}[];
+    later: Map<string, Set<Attempt>>;
+  }>();
+  const firstReturn = new Map<Attempt,string>();
   const windows = new Set<number>(), jdk = new Set<number>(), libraries = new Set<number>();
   for (const {row, owner, error} of initializerEvents(text, rows)) {
-    const key = owner + ": " + error;
-    if (match && key.includes(match)) matching.add(row);
+    const raw = owner + ": " + error;
+    const key = legacyHandles ? raw : stableError(raw);
+    if (match && (key.includes(match) || raw.includes(match))) matching.add(row);
+    if (row.status === "returned") {
+      const previous = firstReturn.get(row);
+      if (previous === undefined) {
+        firstReturn.set(row, key);
+        if (!returns.has(key)) returns.set(key, {callers:[], later:new Map()});
+        returns.get(key)!.callers.push({jar:row.jar, owner:row.owner});
+      } else {
+        const later = returns.get(previous)!.later;
+        if (!later.has(key)) later.set(key, new Set());
+        later.get(key)!.add(row);
+      }
+    }
     // Completion order is observable. The earliest failure is a lead,
     // not proof that it caused the terminal error.
     if (!affected.has(row)) {
@@ -136,7 +156,12 @@ export function platformErrors(text: string, rows: Attempt[], match?: string) {
     allReturnsClean: new Set(rows.filter(row => row.status === "returned" && !dirty.has(row.jar)).map(row => row.jar)).size,
     matching: match ? rows.filter(row => matching.has(row)) : undefined,
     callers: affected.size,
-    returned: [...affected].filter(r => r.status === "returned").length,
+    returned: firstReturn.size,
+    returnedFailures: [...returns].map(([error, {callers,later}]) => ({
+      error, callers, jars:[...new Set(callers.map(c=>c.jar))],
+      firstAcrossAllJars:first.get(error)!.size,
+      later:[...later].map(([error,seen]) => ({error, callers:seen.size})),
+    })).sort((a,b) => b.callers.length - a.callers.length || a.error.localeCompare(b.error)),
     returnedWithoutInitError: rows.filter(r => r.status === "returned" && !affected.has(r)).length,
     byOwner: {windows: windows.size, otherJdk: jdk.size, libraries: libraries.size},
     first: [...first].map(([error, jars]) => ({error, jars:[...jars]}))
@@ -145,6 +170,33 @@ export function platformErrors(text: string, rows: Attempt[], match?: string) {
     ranked: [...causes].map(([error, jars]) => ({error, jars:[...jars]}))
       .sort((a,b) => b.jars.length - a.jars.length || a.error.localeCompare(b.error)),
   };
+}
+
+export function startupSummary(p:ReturnType<typeof progress>, errors:ReturnType<typeof platformErrors>, run?:string) {
+  const failed = p.failedConstructors.value;
+  const attempted = p.attemptedConstructors.value;
+  const clean = attempted > 0 && failed === 0 && errors.returned === 0;
+  const lines = [
+    (clean ? "No errors recorded" : attempted ? "STARTUP ERRORS" : "NO STARTUP OBSERVATIONS") +
+    " among " + attempted + " attempts. " + failed + " failed, " + errors.returned + "/" +
+    p.returned.value + " returns had initializer errors.",
+  ];
+  for (const group of errors.returnedFailures.slice(0,5)) {
+    lines.push(group.callers.length + "/" + errors.returned + " affected returns in " +
+      group.jars.length + " jars first recorded " + group.error,
+      "  First seen in " + group.firstAcrossAllJars + "/" + p.attemptedJars.value +
+      " attempted jars including failures. Example callers " +
+      group.callers.slice(0,2).map(c=>c.jar + " " + c.owner).join(", "));
+    for (const next of group.later.slice(0,3))
+      lines.push("  Later in " + next.callers + "/" + group.callers.length + " (overlap possible) " + next.error);
+  }
+  const first = errors.returnedFailures[0]?.error;
+  if (first && run) {
+    const quote = (s:string) => "'" + s.replaceAll("'", "''") + "'";
+    lines.push("Inspect all matching callers in PowerShell (includes failed attempts)",
+      "bun tools/pack-blockers.ts " + quote(run) + " --compare " + quote(run) + " --plan --match " + quote(first));
+  }
+  return {clean, text:lines.join("\n")};
 }
 
 // Keep the population attached to each measurement. A jar can have several
@@ -274,7 +326,8 @@ export function selectGroup(rows: Attempt[], initializers: string, patterns: str
   assert(patterns.every(p => p.trim()), "Empty group pattern");
   const selectors = patterns.map(pattern => ({
     name: pattern, matches: (owner: string, error: string) =>
-      (owner ? owner + ": " + error : error).includes(pattern),
+      (owner ? owner + ": " + error : error).includes(pattern) ||
+      stableError(owner ? owner + ": " + error : error).includes(pattern),
   }));
   if (lookup) selectors.push({name:"enum members", matches: (_, error) => enumMember(error, lookup)});
   const events = initializerEvents(initializers, rows);

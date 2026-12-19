@@ -10,6 +10,8 @@ Run existing Java Edition mods on a Rust server. The player test is a change mad
 
 ## Find the first divergence
 
+- Batch source reads with `bun run inspect-code FILE:10-24 'OTHER::literal'`. Add `--run RUN '@game/class.name::method('` for pinned bytecode. Use one call for related windows. Keep tool failures visible and wait for job completion instead of repeatedly reading log tails.
+- Start from saved evidence. Use `bun tools/constructor-loop.ts RUN` for startup errors and `bun run edit-check --logs LOG ...` for recorded test outcomes. A completed probe can contain failures. Use `--require-clean` for startup, `--require-no-loss` for comparisons, and `--require-real` with real-jar test logs. See [the feedback guide](docs/edit-check.md).
 - Check the T3 edit monitor's `.runs/edit-check-watch/latest.json` before launching another build. Start `bun run edit-check --watch` once per checkout if absent, or pass changed file paths to `bun run edit-check` for one check. A green retry after a failure stays suspect. See [edit feedback](docs/edit-check.md) for scope and logs.
 - Start with the player action. Use `bun tools/api-demand.ts JAR_OR_DIRECTORY` and group callers by shared behavior and distinct jars. Index unchanged inputs once. [Constructor selection](docs/constructor-plan.md) covers overlapping failures, hidden initializer errors and previously successful callers.
 - Use `bun tools/mmt-oracle.ts check` for one Java reference through the server interpreter, native execution and Horizon. For a smaller replay see [API comparisons](docs/api-parity.md). Preserve prior writes, callbacks and exceptions. Decide on fallback before entering the frame. Fail explicitly on a missing provider.

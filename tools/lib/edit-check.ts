@@ -64,11 +64,19 @@ export class Changes {
 export async function watchEdits(root:string, changes:Changes, notify:()=>void, failed:(e:Error)=>void) {
   const digests=new Map<string,string>();
   let queued=false,closed=false;
+  const files=()=>["crates/**/*","lib/**/*","tools/**/*","Cargo.toml","Cargo.lock","package.json"]
+    .flatMap(pattern=>[...new Bun.Glob(pattern).scanSync({cwd:root,onlyFiles:true})])
+    .map(f=>f.replaceAll("\\","/")).filter(relevant);
+  const digest=(file:string)=>{
+    try { return Bun.SHA256.hash(readFileSync(join(root,file)),"hex"); }
+    catch { return "unreadable"; }
+  };
+  // Windows can send a change notification for an untouched file. Without
+  // an initial value the first notification always looked like a save.
+  for (const file of files()) digests.set(file,digest(file));
   const onEdit=(file:string)=>{
     if (closed || !relevant(file)) return;
-    let hash;
-    try { hash = new Bun.CryptoHasher("sha256").update(readFileSync(join(root,file))).digest("hex"); }
-    catch { hash = "unreadable"; }
+    const hash=digest(file);
     if (digests.get(file)===hash) return;
     digests.set(file,hash);
     changes.add(file);
@@ -93,6 +101,8 @@ export async function watchEdits(root:string, changes:Changes, notify:()=>void, 
   });
   await ready.promise;
   started=true;
+  // Cover creations, deletions and edits between the scan and watcher setup.
+  for (const file of new Set([...digests.keys(),...files()])) onEdit(file);
   return async ()=>{
     closed=true;
     await child.stdin.end();
@@ -117,10 +127,24 @@ export function plan(root:string, files:string[]) {
     }
   }
   const jobs:string[][] = [];
-  if (tools) {
+  // These tools have small, self-contained tests. Unknown files and shared
+  // infrastructure still select the complete suite, including Git and servers.
+  const local = new Set(["./tools/lib/lint.test.ts"]);
+  const isolated = tools && files.every(file=>{
+    const name=/^tools\/(?:lib\/)?(constructor-loop|constructor-results|pack-blockers|edit-check|inspect-code)(?:\.test)?\.ts$/.exec(file)?.[1];
+    if (!name || !existsSync(join(root,file))) return false;
+    const suites = name.startsWith("constructor-") || name==="pack-blockers" ?
+      ["constructor-loop","constructor-results"] : [name];
+    for (const suite of suites) local.add("./tools/lib/"+suite+".test.ts");
+    return true;
+  });
+  if (isolated && [...local].every(file=>existsSync(join(root,file)))) {
+    jobs.push([process.execPath,"test",...local]);
+  } else if (tools) {
     const script = JSON.parse(readFileSync(join(root,"package.json"),"utf8")).scripts["test:fast"];
     jobs.push(["bun","run","test:fast"]);
-    const extra = files.filter(f=>f.endsWith(".test.ts") && existsSync(join(root,f)) && !script.split(/\s+/).includes(f));
+    const covered = new Set(script.split(/\s+/).map(f=>f.replace(/^\.\//,"")));
+    const extra = files.filter(f=>f.endsWith(".test.ts") && existsSync(join(root,f)) && !covered.has(f));
     // A bare path is a substring filter in Bun. For example, lib/run.test.ts
     // also runs tools/lib/run.test.ts, including its deliberate hang tests.
     if (extra.length) jobs.push(["bun","test",...extra.map(f=>"./"+f)]);
@@ -128,14 +152,15 @@ export function plan(root:string, files:string[]) {
   if (packages.size) jobs.push(["cargo","test","--locked",...[...packages].sort().flatMap(p=>["-p",p]),"--lib","--no-fail-fast"]);
   for (const entry of [...integration].sort()) {
     const [pkg,name] = entry.split("/");
-    jobs.push(["cargo","test","--locked","-p",pkg,"--test",name]);
+    // Include captured diagnostics even when the test only checks accounting.
+    jobs.push(["cargo","test","--locked","-p",pkg,"--test",name,"--","--show-output"]);
   }
   return jobs;
 }
 
 // Compare explicit test failures only. Never retry a compiler or infrastructure
 // failure as if it were a flaky assertion, or turn a retry into a green check.
-export function outcome(result: Result) {
+export function outcome(result: Result, requireReal = false) {
   const text = result.output.replace(/\x1b\[[\d;]+m/g,"").replaceAll("\r","");
   const names = [...new Set([...text.matchAll(/^(?:test (.+?) \.\.\. FAILED|\(fail\) (.+?)(?: \[[\d.]+ms\])?)$/gm)]
     .map(m=>m[1]??m[2]))].sort();
@@ -143,11 +168,53 @@ export function outcome(result: Result) {
   const passed = counts.reduce((a,b)=>a+b,0);
   const failure = text.split("\n").find(line=>/^(?:error(?:\[|:)|.*panicked at |.*assertion .*failed)/.test(line));
   const message = (failure ?? text.trim().split("\n").at(-1) ?? "").slice(0,250);
-  if (result.code === 0 && !names.length && passed > 0 && counts.every(n=>n>0))
-    return {phase:"passed",message:passed+" tests passed",signature:""} as const;
+  const aborted = text.match(/^(?:.*(?:overflowed its stack|memory allocation of \d+ bytes failed)|compute: (?:stop requested|exit 130\b)|fatal runtime error:).*$/mi);
+  if (aborted || [130,137,143].includes(result.code))
+    return {phase:"blocked",message:[aborted?.[0].trim().slice(0,180) ?? "Interrupted", "exit "+result.code,
+      ...names.slice(0,3)].join(" / "),signature:""} as const;
+  if (result.code === 0) {
+    const masked = text.match(/^(?:test result: FAILED\.|[ \t]*[1-9]\d* fail$|error\[E\d+\]:|error: could not compile |rg: .*\(os error \d+\)|.*summary [\w-]+: FAILED \(exit \d+\)|Traceback \(most recent call last\):|\s*\| Cannot find path ).*$/m);
+    if (masked) return {phase:"blocked",message:"Failure despite exit 0: "+masked[0].trim().slice(0,250),signature:""} as const;
+    const missing = text.match(/^.*(?:command not found|is not recognized as (?:a|the) name|failed to spawn.*ENOENT|being used by another process).*$/mi);
+    if (missing) return {phase:"blocked",message:"Tool error despite exit 0: "+missing[0].slice(0,200),signature:""} as const;
+    const gaps = new Set<string>();
+    const layouts = [...text.matchAll(/^real .*?block-state materialization: clinits=(\d+)\/(\d+)/gm)];
+    for (const layout of layouts)
+      if (!Number(layout[2]) || layout[1] !== layout[2])
+        gaps.add("Block layout initialization "+layout[1]+"/"+layout[2]);
+    const suppliers = text.match(/^materialize .*?supplier\.get\(\) -> .*?Err\(.*$/gm) ?? [];
+    if (suppliers.length) gaps.add("Supplier errors "+suppliers.length+" "+suppliers[0].slice(0,200));
+    // Count server invocations only. The direct probe runs against a separate
+    // ticker and other tests deliberately exercise failing targets.
+    // The wire response can start with a line break and binary NBT framing.
+    let ticksSeen=false;
+    for (const reply of text.matchAll(/^real mod \/mods reply:[ \t]*\n?([^\n]*)/gm)) {
+      const counts = /\[MC Hyper\] \/mods: .*?\bok=(\d+) fail=(\d+)/.exec(reply[1]);
+      if (!counts) {gaps.add("Incomplete real jar tick counts");continue;}
+      const ok=Number(counts[1]), failed=Number(counts[2]);
+      if (!ok || failed) gaps.add("Real jar server ticks "+ok+"/"+(ok+failed)+" succeeded");
+      ticksSeen=true;
+    }
+    if (requireReal && (!ticksSeen || !layouts.length || /^SKIP real_|^skipping real /m.test(text)))
+      gaps.add("Missing real jar tick or layout evidence");
+    if (gaps.size) return {phase:"blocked",message:[...gaps].join(" / "),signature:""} as const;
+  }
+  if (result.code === 0 && !names.length && passed > 0 && counts.every(n=>n>0)) {
+    const skipped = text.match(/^(?:SKIP |skipping real )[^\n]+/gm);
+    return {phase:"passed",message:passed+" tests passed"+(skipped ? ", "+skipped.length+" probes skipped ("+skipped[0].slice(0,120)+")" : ""),signature:""} as const;
+  }
   if (result.code !== 0 && names.length)
     return {phase:"failed",message:names.slice(0,3).join(", ")+" "+message,signature:names.join("\n")} as const;
   return {phase:"blocked",message:"exit "+result.code+", no verified test result: "+message,signature:""} as const;
+}
+
+// Preserve recorded launcher failures. A log with no recorded exit can
+// establish observations only, never the success of the original launcher.
+export function inspectLog(output:string, requireReal=false) {
+  const exits=[...output.matchAll(/^compute: exit (-?\d+)\b/gm)].map(m=>Number(m[1]));
+  const code=exits.find(n=>n!==0) ?? 0;
+  const result=outcome({code,output},requireReal);
+  return {...result, recordedExit:exits.length ? code : undefined};
 }
 
 export async function confirm(run:()=>Promise<Result>, current:()=>boolean):Promise<Verdict> {

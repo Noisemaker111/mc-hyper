@@ -4,18 +4,30 @@ import {join,relative,resolve} from "node:path";
 import {parseArgs} from "node:util";
 import {main,need,onCleanup,verify} from "../lib/run";
 import {which} from "./lib/machine";
-import {Changes, confirm, plan, runtimeContracts, sourceFiles, watchEdits} from "./lib/edit-check";
+import {Changes, confirm, inspectLog, plan, runtimeContracts, sourceFiles, watchEdits} from "./lib/edit-check";
 
 const root = resolve(import.meta.dir,"..");
 const {values,positionals} = parseArgs({allowPositionals:true,options:{
   watch:{type:"boolean"}, "lint-only":{type:"boolean"}, help:{type:"boolean"},
-  status:{type:"boolean"},stop:{type:"boolean"},
+  status:{type:"boolean"},stop:{type:"boolean"},logs:{type:"boolean"},"require-real":{type:"boolean"},
 }});
 if (values.help) {
   console.log("bun run edit-check [--watch] [--lint-only] [crates/...rs tools/...ts ...]");
   console.log("Save to trigger. Without paths a one-shot checks JVM runtime library tests. Reports under .runs/edit-check*.");
   console.log("Use --status or --stop for the monitor in this checkout.");
+  console.log("Use --logs [--require-real] LOG ... to inspect saved test output without rebuilding.");
   process.exit(0);
+}
+if (values.logs || values["require-real"]) {
+  if (!values.logs || !positionals.length || values.watch || values.stop || values.status || values["lint-only"])
+    throw Error("Use --logs [--require-real] LOG ... by itself");
+  let failed=false;
+  for (const file of positionals) {
+    const check=inspectLog(readFileSync(file,"utf8"), values["require-real"]);
+    console.log(file,check.phase,check.message,check.recordedExit===undefined ? "(launcher exit unknown)" : "(exit "+check.recordedExit+")");
+    if (check.phase!=="passed") failed=true;
+  }
+  process.exit(failed ? 1 : 0);
 }
 const name = values.watch || values.status || values.stop ? "edit-check-watch" : "edit-check";
 const dir = join(root,".runs",name);
@@ -59,7 +71,7 @@ function syntax(files:string[]) {
 }
 
 async function test(argv:string[], log:string) {
-  const compute = which("compute");
+  const compute = argv[0]===process.execPath ? undefined : which("compute");
   const cmd = compute ? [compute,"--",...argv] : argv;
   // Do not wait on descendants that inherited a pipe after Cargo exited.
   const path = join(dir,log);
@@ -73,11 +85,12 @@ async function test(argv:string[], log:string) {
   } finally { closeSync(fd); clearInterval(pulse); active=undefined; }
 }
 
-let busy=false,lastWarnings="";
+let busy=false,stopped=false,lastWarnings="";
 async function check() {
+  if (stopped) return false;
   const {files,current,clear}=changes.snapshot();
   const start=performance.now();
-  const report=(phase:string,message:string)=>{if (current()) publish(phase,files,message,performance.now()-start);};
+  const report=(phase:string,message:string)=>{if (!stopped && current()) publish(phase,files,message,performance.now()-start);};
   try {
     const source=runtimeContracts(sourceFiles(root));
     if (source.errors.length) {report("failed",source.errors.slice(0,3).join("\n"));return false;}
@@ -86,6 +99,7 @@ async function check() {
     if (warnings && warnings!==lastWarnings) console.warn(warnings);
     lastWarnings=warnings;
     report("bindings",msg);
+    if (busy) return false; // Check the accumulated syntax once the current job drains.
     try { syntax(files); } catch(e) {report("failed",String(e).slice(0,500));return false;}
     const jobs=plan(root,files);
     if (values["lint-only"] || !files.length) {
@@ -95,7 +109,6 @@ async function check() {
     }
     if (!jobs.length) { report("blocked","No applicable suite");return false; }
     report("testing",msg);
-    if (busy) return false; // The current build will drain this edit.
     busy=true;
     try {
       const results:string[]=[];
@@ -143,7 +156,7 @@ main(name, async()=>{
   const control=watch(dir,(_,file)=>{if (file===stopFile && existsSync(join(dir,stopFile))) monitor.resolve();});
   onCleanup(()=>control.close());
   onCleanup(await watchEdits(root,changes,()=>void check(),monitor.reject));
-  onCleanup(()=>{active?.kill();publish("stopped",[],"Watcher stopped",0);});
+  onCleanup(()=>{stopped=true;active?.kill();publish("stopped",[],"Watcher stopped",0);});
   console.log("Watching MC Hyper edits in "+root);
   void check();
   await monitor.promise;

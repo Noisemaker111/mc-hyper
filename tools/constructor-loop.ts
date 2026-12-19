@@ -1,15 +1,35 @@
-// Command: `bun tools/constructor-loop.ts BASE FULL [CHECK ...]` — Trace lost returns, clean starts and registrations through saved runs.
+// Command: `bun tools/constructor-loop.ts RUN [--require-clean] | BASE FULL [CHECK ...]` — Inspect or compare saved startup evidence.
 import assert from "node:assert/strict";
 import {basename, join, resolve} from "node:path";
 import {parseArgs} from "node:util";
-import { exec, main, need, step, verify } from "../lib/run";
+import { exec, finding, main, need, step, verify } from "../lib/run";
 import {loadRun, losses, replayArgs, review, sameInputs} from "./lib/constructor-loop";
-import {selectGroup} from "./lib/constructor-results";
+import {formatProgress, selectGroup, startupSummary} from "./lib/constructor-results";
 
 main("constructor-loop", async (args) => {
   const {values,positionals} = parseArgs({args, allowPositionals:true, options:{
-    replay:{type:"string"}, match:{type:"string"}, json:{type:"string"},
+    replay:{type:"string"}, match:{type:"string"}, json:{type:"string"}, "require-clean":{type:"boolean"},
+    "require-no-loss":{type:"boolean"},
   }});
+  if (positionals.length === 1 || values["require-clean"]) {
+    assert(positionals.length === 1 && !values.match && !values.replay && !values.json && !values["require-no-loss"],
+      "Use RUN [--require-clean] for a saved report or BASE FULL for a comparison");
+    const run = await step("read saved startup evidence", () => loadRun(resolve(positionals[0])));
+    const summary = startupSummary(run.stats, run.suppressed, run.focused ? undefined : run.dir);
+    console.log(run.focused ? "Selected subset only" : "Isolated constructor results");
+    console.log(formatProgress(run.stats));
+    for (const group of run.families.slice(0,5))
+      console.log(group.jars.length + "/" + run.stats.jarsWithFailure.value, "failing jars", group.name);
+    console.log(summary.text);
+    if (!summary.clean) finding(summary.text.split("\n")[0]);
+    await verify("saved attempts and progress checked", () => run.stats.attemptedConstructors.value > 0);
+    if (values["require-clean"]) {
+      await verify("all attempted constructors in an unfiltered run returned cleanly", () =>
+        run.focused ? "A subset cannot establish clean startup across the attempted population" :
+        summary.clean || summary.text.split("\n")[0]);
+    }
+    return;
+  }
   await need("two complete runs and optional follow-ups", () =>
     (positionals.length >= 2 && (!values.match || values.replay) && (!values.replay || positionals.length === 2)) ||
     "BASE FULL [CHECK ... | --replay DEMAND [--match TEXT]] [--json NEW_FILE]");
@@ -19,6 +39,7 @@ main("constructor-loop", async (args) => {
   assert(!base.focused && !run.focused, "Use unfiltered baselines");
   sameInputs(base, run);
   const lost = losses(base, run);
+  if (lost.rows.length) finding(lost.rows.length + " callers lost returns, clean starts or registrations against the baseline");
   const total = run.stats.attemptedConstructors.value;
   console.log("Compared", total, "attempts.", lost.rows.length, "distinct callers flagged.",
     lost.returns, "lost returns,", lost.clean, "lost clean starts,", lost.writers, "callers missing", lost.missing, "registration entries.");
@@ -60,6 +81,10 @@ main("constructor-loop", async (args) => {
     return {label, mode:check.mode, modeChanged, ...result};
   });
   if (values.json) await Bun.write(values.json, JSON.stringify({base:base.dir, current:run.dir, baseMode:base.mode, mode:run.mode, lost, reports},null,2));
+  if (values["require-no-loss"]) {
+    await verify("full comparison has no lost returns, clean starts or registrations", () =>
+      !lost.rows.length && reports.every(r => !r.now.rows.length));
+  }
   await verify("caller identities and matched inputs checked", () =>
     total > 0 && reports.every(r => r.covered > 0 || lost.rows.length === 0));
-});
+}, {scopeByArgs:true});

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { attempts, compare, declarationLookup, enumMember, selectGroup, formatProgress, platformErrors, progress, summarize, verifyArchives } from "./constructor-results";
+import { attempts, compare, declarationLookup, enumMember, selectGroup, formatProgress, platformErrors, progress, startupSummary, summarize, verifyArchives } from "./constructor-results";
 
 const selected = ["1\tOne", "1\tOther", "2\tTwo", "3\tThree", "3\tExtra", "4\tClient"];
 const first = "method not found: api/Shared.read(I)V";
@@ -73,6 +73,35 @@ test("a later failure is distinct from returning and losing a write is visible",
   expect(() => compare(before, after)).toThrow();
 });
 
+test("returning callers keep ordered evidence without inflating repeated failures or shared jars", () => {
+  const rows = attempts(evidence, selected);
+  for (const row of rows.slice(0,3)) { row.status = "returned"; row.error = ""; }
+  const history = "1\tOne\tInit\tmissing\n1\tOne\tLog\tlookup\n1\tOne\tLog\tlookup\n" +
+    "1\tOther\tInit\tmissing\n2\tTwo\tInit\tmissing\n2\tTwo\tLog\tlookup\n" +
+    "3\tThree\tInit\tmissing\n3\tExtra\tFile\tother\n";
+  const errors = platformErrors(history,rows);
+  expect(errors.returned).toBe(4);
+  expect(errors.returnedFailures).toHaveLength(2);
+  expect(errors.returnedFailures[0]).toEqual({
+    error:"Init: missing", jars:[1,2], firstAcrossAllJars:3,
+    callers:[{jar:1,owner:"One"},{jar:1,owner:"Other"},{jar:2,owner:"Two"}],
+    later:[{error:"Log: lookup",callers:2}],
+  });
+  const summary = startupSummary(progress(summarize(rows,4),errors),errors,"Jon's run");
+  expect(summary.clean).toBeFalse();
+  expect(summary.text).toContain("3/4 affected returns in 2 jars");
+  expect(summary.text).toContain("Later in 2/3");
+  expect(summary.text).toContain("--compare 'Jon''s run' --plan --match 'Init: missing'");
+  const check=(cohort:typeof rows, events:string)=>{
+    const init=platformErrors(events,cohort);
+    return startupSummary(progress(summarize(cohort,4),init),init).clean;
+  };
+  expect(check(rows.slice(0,1),"")).toBeTrue();
+  expect(check(rows.slice(0,1),"1\tOne\tInit\tmissing")).toBeFalse();
+  expect(check(rows,"")).toBeFalse();
+  expect(check(rows.slice(-1),"")).toBeFalse();
+});
+
 test("first observed initializer per caller is distinct from overlapping owner counts", () => {
   const rows = attempts(evidence, selected);
   const result = platformErrors("1\tOne\tjava/io/WinNTFileSystem\tmissing\n" +
@@ -82,6 +111,16 @@ test("first observed initializer per caller is distinct from overlapping owner c
   expect(result.returnedWithoutInitError).toBe(1);
   expect(result.first).toEqual([{error:"java/io/WinNTFileSystem: missing", jars:[1]},
     {error:"java/util/Locale: missing", jars:[2]}]);
+});
+
+test("initializer rankings merge changing handles while keeping slots and original selections", () => {
+  const selected = Array.from({length:10},(_,i)=>(i+1)+"\tEntry");
+  const rows = attempts(selected.map(k=>k+"\tmod\t()V\treturned\t\t").join("\n"), selected);
+  const log = selected.map((k,i)=>k+"\tLib\tFieldOutOfBounds("+i+", "+(i===9?12:11)+")").join("\n");
+  const init = platformErrors(log,rows);
+  expect(init.first.map(g=>g.jars.length)).toEqual([9,1]);
+  expect(selectGroup(rows,log,[init.first[0].error]).attempts).toBe(9);
+  expect(selectGroup(rows,log,["FieldOutOfBounds(1, 11)"]).attempts).toBe(1);
 });
 
 test("moving heap handles cannot count as progress but different field slots remain visible", () => {

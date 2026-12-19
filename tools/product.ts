@@ -1,6 +1,7 @@
 /** MC Hyper local workspace checks. Run without arguments for discovery. */
 import { which } from "./lib/machine.ts";
 import { resolve } from "node:path";
+import { existsSync } from "node:fs";
 
 const server = resolve(import.meta.dir, "..");
 const client = resolve(server, "../mc-client-hyper");
@@ -11,6 +12,11 @@ if (!["overview", "check", "proof", "api"].includes(mode) || process.argv.length
   process.exit(2);
 }
 
+const missing = [server,client,mmt].filter(dir => !existsSync(resolve(dir,".git")));
+if (missing.length) {
+  console.error("Workspace overview needs all three checkouts on the same machine. Missing",missing.join(", "));
+  process.exit(2);
+}
 let failed = false;
 for (const [dir, branch] of [[server,"hyper-v1"],[client,"main"],[mmt,"main"]]) {
   const git = Bun.spawnSync(["git","status","-sb","--untracked-files=normal"], {cwd:dir});

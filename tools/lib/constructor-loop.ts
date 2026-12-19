@@ -18,7 +18,18 @@ export async function loadRun(dir: string) {
   if (declarations) assert.equal(declarations.split("\t")[0], report.declarationDigest, "Changed game pin");
   const rows = attempts(output, lines(selected));
   const total = lines(inputs).length;
-  const stats = progress(summarize(rows, total), platformErrors(errors, rows));
+  const suppressed = platformErrors(errors, rows);
+  const result = summarize(rows, total);
+  const stats = progress(result, suppressed);
+  if (report.attemptsDigest !== undefined || report.initializersDigest !== undefined) {
+    assert.equal(hash(output), report.attemptsDigest, "Changed constructor observations in " + dir);
+    assert.equal(hash(errors), report.initializersDigest, "Changed initializer observations in " + dir);
+  } else if (report.suppressed?.ranked) {
+    // Older receipts can only check the saved groupings and counts.
+    const legacy = platformErrors(errors, rows, undefined, true);
+    assert.deepEqual(legacy.ranked, report.suppressed.ranked, "Changed initializer groups in " + dir);
+    assert.deepEqual(legacy.first, report.suppressed.first, "Changed first initializer errors in " + dir);
+  }
   assert.deepEqual(stats, report.progress, "Saved observations disagree with report in " + dir);
   const transformation = report.transformation;
   if (transformation) {
@@ -32,7 +43,7 @@ export async function loadRun(dir: string) {
     assert(!await Bun.file(join(dir, "enum.tsv")).exists(), "Missing transformation receipt");
   }
   return {
-    dir, rows, errors, inputs, libraries, declarations, stats,
+    dir, rows, errors, inputs, libraries, declarations, stats, suppressed, families:result.families,
     mode: {interpreter: !!report.interpreter, execution: report.execution ?? "declarations",
       support: (report.support ?? []) as string[], ...(transformation && {enumDigest: transformation.classDigest as string})},
     focused: !!(report.smoke || report.focus || report.initializer || report.groupSummary),

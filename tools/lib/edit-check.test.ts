@@ -2,7 +2,7 @@ import {expect,test} from "bun:test";
 import {mkdirSync,mkdtempSync,renameSync,rmSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {Changes, confirm, outcome, plan, runtimeContracts, sourceFiles, watchEdits} from "./edit-check";
+import {Changes, confirm, inspectLog, outcome, plan, runtimeContracts, sourceFiles, watchEdits} from "./edit-check";
 import {ROOT} from "./machine";
 
 const pass={code:0,output:"test result: ok. 65 passed; 0 failed; 12 ignored;"};
@@ -11,8 +11,15 @@ const noBuild={code:101,output:"error[E0308]: mismatched types"};
 const src="crates/mchyper-jvmrt/src/mod_shims.rs";
 
 test("an edited test uses an exact path even when several files share its suffix",()=>{
-  const jobs=plan(ROOT,["lib/run.test.ts"]);
-  expect(jobs.at(-1)).toEqual(["bun","test","./lib/run.test.ts"]);
+  const jobs=plan(ROOT,["lib/run.test.ts","tools/lib/run.test.ts"]);
+  expect(jobs).toEqual([["bun","run","test:fast"],["bun","test","./tools/lib/run.test.ts"]]);
+});
+
+test("isolated tool edits avoid unrelated Git and server tests without shrinking the fallback",()=>{
+  const jobs=plan(ROOT,["tools/pack-blockers.ts","tools/lib/constructor-loop.test.ts","tools/inspect-code.ts"]);
+  expect(jobs).toEqual([[process.execPath,"test","./tools/lib/lint.test.ts","./tools/lib/constructor-loop.test.ts",
+    "./tools/lib/constructor-results.test.ts","./tools/lib/inspect-code.test.ts"]]);
+  expect(plan(ROOT,["tools/pack-blockers.ts","lib/run.ts"])[0]).toEqual(["bun","run","test:fast"]);
 });
 
 test("actual runtime literal bindings, class aliases, malformed arrays and overloads",()=>{
@@ -50,6 +57,43 @@ test("a retry passing or failing elsewhere stays red",async()=>{
   }
 });
 
+test("a zero exit cannot mask tool failures or count failed real jar ticks as working",async()=>{
+  const log=(line:string)=>({code:0,output:line+"\r\n"+pass.output});
+  for (const line of ["rg: crates/*: invalid path (os error 123)", "error[E0308]: mismatched types",
+    "test result: FAILED. 3 passed", " 1 fail", "[00:00.1] summary probe: FAILED (exit 2)",
+    "Traceback (most recent call last):", "     | Cannot find path 'input.tsv'",
+    "bash: tool: command not found","The process cannot access the file because it is being used by another process"]) {
+    expect(await confirm(async()=>log(line),()=>true)).toMatchObject({phase:"blocked",runs:1});
+  }
+  const ticks=(ok:number,failed:number)=>log("real mod /mods reply: \r\n\b\x00\x04text\x00�[MC Hyper] /mods: ticks=3 ok="+ok+" fail="+failed+" native_hits=42");
+  expect(outcome(ticks(0,12))).toMatchObject({phase:"blocked",message:expect.stringContaining("0/12")});
+  expect(outcome(ticks(9,3)).phase).toBe("blocked");
+  expect(outcome(ticks(12,0)).phase).toBe("passed");
+  expect(outcome(log("real mod /mods reply: [MC Hyper] /mods: ticks=3 ok=4 fail=0")).phase).toBe("passed");
+  expect(outcome(log("real mod /mods reply: truncated")).phase).toBe("blocked");
+  expect(outcome(log("SKIP real tick: no mod")).message).toContain("probes skipped");
+  expect(outcome(log("negative control ticks=3 ok=0 fail=12")).phase).toBe("passed");
+});
+
+test("a cancelled suite retains earlier failures and a partial layout is never green",async()=>{
+  for (const code of [101,130]) {
+    const abort = code===101 ? "fatal runtime error: stack overflow, aborting" : "compute: stop requested";
+    const result = await confirm(async()=>({code,output:fail.output+"\n"+abort}),()=>true);
+    expect(result).toMatchObject({phase:"blocked",runs:1});
+    expect(result.message).toContain(abort);
+    expect(result.message).toContain("path::read");
+  }
+  const layout = "real fixture block-state materialization: clinits=2/2\n"+pass.output;
+  expect(inspectLog(layout,true).phase).toBe("blocked");
+  const both = "real mod /mods reply: [MC Hyper] /mods: ticks=1 ok=1 fail=0\n"+layout;
+  expect(inspectLog(both,true).phase).toBe("passed");
+  expect(inspectLog("SKIP real_test\n"+both,true).phase).toBe("blocked");
+  expect(inspectLog(both+"\ncompute: exit 101 on pc")).toMatchObject({phase:"blocked",recordedExit:101});
+  expect(outcome({code:0,output:layout}).phase).toBe("passed");
+  expect(outcome({code:0,output:layout.replace("2/2","1/2")}).phase).toBe("blocked");
+  expect(outcome({code:0,output:"materialize block: supplier.get() -> Ok(Err(missing))\n"+layout}).phase).toBe("blocked");
+});
+
 test("a second edit supersedes a green result and preserves the union of changed suites",async()=>{
   const edits=new Changes();
   edits.add(src);
@@ -76,8 +120,11 @@ test("real file events reject a collision then clear it after a corrected save",
   let stop=async()=>{};
   try {
     for(const dir of ["tools","lib","crates/mchyper-jvmrt/src"])mkdirSync(join(root,dir),{recursive:true});
+    const untouched=join(root,"tools","unchanged.test.ts");
+    writeFileSync(untouched,"unchanged");
     let next=Promise.withResolvers<number>();
     stop=await watchEdits(root,edit,()=>next.resolve(runtimeContracts(sourceFiles(root)).errors.length),e=>next.reject(e));
+    writeFileSync(untouched,"unchanged");
     const text="pub const CLASS_ONE: ClassId = ClassId(1);\npub const CLASS_TWO: ClassId = ClassId(1);";
     for(let i=0;i<12;i++) {
       const first=edit.snapshot();
@@ -90,6 +137,7 @@ test("real file events reject a collision then clear it after a corrected save",
       }
       expect(await next.promise).toBe(i%2 ? 0 : 1);
       expect(first.current()).toBeFalse();
+      expect(edit.snapshot().files).toEqual([src]);
     }
   } finally {
     await stop();

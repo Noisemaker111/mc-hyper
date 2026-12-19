@@ -4,6 +4,12 @@ The player test is an existing installation that can join, craft, place a regist
 
 ## Pick the next group from a completed run
 
+Start with `bun tools/constructor-loop.ts RUN`. The report groups normally returning callers by their first recorded initializer failure. Subsequent errors can overlap and their order alone cannot establish causation. The printed selection command includes other callers that experienced the same error. New captures pin the raw attempts and initializer events. Older captures allow checks against the saved totals and available groupings only.
+
+A focused replay inherits the saved interpreter, enum transformation and support classes by default. Use `--reset-mode` to start with declarations only or specify the new execution flags for a deliberate experiment. Use `--compare RUN --same-mode` for a complete rerun with the saved settings. A change in execution settings limits attribution.
+
+Evidence collection can complete with findings. Use `bun tools/constructor-loop.ts RUN --require-clean` to reject subsets, empty runs, thrown errors and returns with initializer errors. This covers attempted entries only. Use `bun tools/constructor-loop.ts BASE FULL --require-no-loss` to reject any lost return, clean start or registration in the full comparison. Later focused checks cannot clear a loss in the full run.
+
 Run from the server checkout. Use the same demand index and full baseline for each candidate. The saved December 19 sample uses `.runs/demand-c2Bd90` and `.runs/constructors-hHWUQJ`. It predates the compiler branch-merge and loading-context fixes. Replace the baseline after measuring those changes on the same inputs.
 
 ```powershell

@@ -3,6 +3,8 @@
 import assert from "node:assert/strict";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { mkdirSync, mkdtempSync } from "node:fs";
+import { loggedChild } from "../lib/run";
 
 const root = resolve(import.meta.dir, "..");
 assert(Bun.argv.length === 3, "bun tools/platform-proof.ts CONSTRUCTOR_RUN");
@@ -79,6 +81,8 @@ if (pool) for (const [id, hash] of poolInputs) {
 } else console.log("Skipping original pool comparison for a different archive index");
 const env = {...process.env, MMT_ROOT: resolve(process.env.MMT_ROOT ?? join(root, "../modding-accelerator")), MCHYPER_ENUM_GAME: mapped, RUST_MIN_STACK: "33554432", MCHYPER_CONSTRUCTOR_RUN: run, MCHYPER_NEOFORGE_JAR: neoforge, MCHYPER_METADATA_RUN: run, MCHYPER_JDK: home, MCHYPER_GUAVA: guava, MCHYPER_FML_JAR: loader, MCHYPER_DIST_JAR: dist, MCHYPER_MAPPED_SERVER_JAR: mapped};
 console.log("Using", home, "with", basename(dist));
+mkdirSync(join(root,".runs"),{recursive:true});
+const logs = mkdtempSync(join(root,".runs/platform-"));
 for (const [target, filters] of [
   [["--lib"], ["mod_shims::"]],
   [["--lib"], ["enum_provider_matches_java"]],
@@ -88,11 +92,15 @@ for (const [target, filters] of [
     "saved_properties_match_selected_jdk", "selected_resources_share_class_scan_and_preserve_archive_boundaries"]],
 ]) {
   const crate = filters[0] === "enum_provider_matches_java" ? "mchyper-server" : target[1] === "local_merge" ? "mchyper-aot" : "mchyper-jvmrt";
-  const result = Bun.spawn(["cargo", "test", "--locked", "-p", crate, ...target, "--", "--include-ignored", ...(pair ? [] : ["--skip", "installed_metadata_matches_loader"]), ...(pool ? [] : ["--skip", "original_annotation_entries_match_jdk21"]), ...(channels ? [] : ["--skip", "isolated_channels_match_selected_jdk_and_pinned_callers"]), ...filters],
-    {cwd: root, env, stdout: "pipe", stderr: "inherit"});
-  const [log, code] = await Promise.all([new Response(result.stdout).text(), result.exited]);
-  console.log(log);
-  assert.equal(code, 0, "Rust platform comparison failed");
+  const file=join(logs,crate+"-"+(target[1]??"lib")+".log");
+  const {output:log,code,first}=await loggedChild(["cargo", "test", "--locked", "-p", crate, ...target, "--", "--include-ignored", ...(pair ? [] : ["--skip", "installed_metadata_matches_loader"]), ...(pool ? [] : ["--skip", "original_annotation_entries_match_jdk21"]), ...(channels ? [] : ["--skip", "isolated_channels_match_selected_jdk_and_pinned_callers"]), ...filters],file,root,env);
+  if (code!==0) {
+    const lines=log.split(/\r?\n/);
+    const at=lines.findIndex(line=>line.includes("panicked at "));
+    const detail=at>=0 ? lines.slice(at,at+4) : lines.slice(-12);
+    throw Error("Platform comparison exit "+code+" in "+file+"\n"+first+"\n"+detail.map(line=>line.slice(0,320)).join("\n"));
+  }
+  console.log(log.match(/^test result: .*$/gm)?.join("\n") ?? "No test summary in "+file);
   const required = crate === "mchyper-jvmrt" && target[0] === "--lib" ? ["unsafe_initialization_matches_selected_jdk",
     "id_resolver_matches_selected_game", "heap_short_reads_match_selected_jdk",
     "field_handles_match_selected_jdk", "original_factories_are_lazy_preserve_identity_and_propagate_throws",

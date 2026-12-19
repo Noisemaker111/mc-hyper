@@ -3,7 +3,7 @@
 // Every failed step / need / verify / crash is also auto-logged to the shared issue ledger (~/.4thwall-issues.jsonl, `issues list`),
 // and a later passing run marks it fixed. ISSUES_LEDGER=<path> moves the ledger, ISSUES_OFF=1 turns logging off (tests).
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -465,7 +465,8 @@ export function logIssues(inputs: IssueInput[], ledger?: string): IssueRecord[] 
 const SCRIPT = path.basename(process.argv[1] ?? "script");
 const quoteArg = (a: string) => (/^[\w@%+=:,./\\-]+$/.test(a) ? a : JSON.stringify(a));
 const REPRO = ["bun", (path.relative(process.cwd(), process.argv[1] ?? SCRIPT) || SCRIPT).replace(/\\/g, "/"), ...process.argv.slice(2)].map(quoteArg).join(" ");
-const runFp = (kind: IssueKind, at: string, category: string) => issueFp(kind, repoOf(), `${SCRIPT} › ${at}`, category);
+let issueScope = "";
+const runFp = (kind: IssueKind, at: string, category: string) => issueFp(kind, repoOf(), `${SCRIPT}${issueScope} › ${at}`, category);
 const loggedErrors = new WeakSet<object>();
 const passedAt: string[] = [];
 const active: string[] = [];
@@ -489,6 +490,12 @@ const stamp = () => {
 };
 const log = (line: string) => process.stderr.write(`${stamp()} ${line}\n`);
 const steps: { name: string; s: number; ok: boolean }[] = [];
+const findings: string[] = [];
+
+/** A probe can finish successfully while the behavior it measured failed. */
+export function finding(summary: string) {
+  findings.push(summary.replace(/[\r\n]+/g, " "));
+}
 const cleanups: (() => void | Promise<void>)[] = [];
 let verified = 0;
 let runDir = "";
@@ -531,6 +538,49 @@ export async function step<T>(name: string, fn: () => T | Promise<T>): Promise<T
 }
 
 export type ExecResult = { code: number; out: string; ms: number };
+// File-backed capture lets us finish when the direct child exits, even when
+// a descendant keeps its inherited output handle open on Windows.
+export async function loggedChild(argv:string[], file:string, cwd:string, env:NodeJS.ProcessEnv) {
+  const fd = openSync(file,"wx");
+  const reader = openSync(file,"r");
+  let offset=0, pending="", last="", first="";
+  const start=performance.now(), buffer=Buffer.alloc(65536), decoder=new TextDecoder();
+  function drain(final=false) {
+    let n;
+    while ((n=readSync(reader,buffer,0,buffer.length,offset))>0) {
+      offset+=n;
+      pending+=decoder.decode(buffer.subarray(0,n),{stream:true});
+    }
+    if (final) pending+=decoder.decode();
+    const lines=pending.split(/\r?\n/);
+    pending=final ? "" : lines.pop()!;
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      last=line.slice(0,240);
+      if (!first && /panicked at |^error(?:\[|:)| \.\.\. FAILED$|^fatal runtime error:/.test(line)) {
+        first=last;
+        log("First failure "+first+" (full output "+file+")");
+      }
+    }
+  }
+  let listener, pulse;
+  try {
+    listener=watch(file,()=>drain());
+    const child=Bun.spawn(argv,{cwd,env,stdout:fd,stderr:fd,stdin:"ignore",windowsHide:true});
+    log("Started PID "+child.pid+" -> "+file);
+    pulse=setInterval(()=>log("PID "+child.pid+" elapsed "+Math.round((performance.now()-start)/1000)+
+      "s, "+offset+" bytes, last output "+(last||"(none)")),15000);
+    const code=await child.exited;
+    drain(true);
+    return {code,first,output:readFileSync(file,"utf8")};
+  } finally {
+    clearInterval(pulse);
+    listener?.close();
+    closeSync(reader);
+    closeSync(fd);
+  }
+}
+
 /** Runs a program from argv (no shell, so no quoting bugs). Streams output live unless `quiet`; on a bad exit throws
  *  with the command, cwd, exit code, elapsed time and the last 40 lines, so `2>/dev/null`, `| tail` and `|| true` have nothing to add. */
 export async function exec(
@@ -697,8 +747,9 @@ const alive = (pid: number) => {
 export async function main(
   name: string,
   body: (args: string[]) => Promise<void>,
-  o: { report?: boolean; sweep?: (dir: string) => void } = {},
+  o: { report?: boolean; sweep?: (dir: string) => void; scopeByArgs?: boolean } = {},
 ): Promise<never> {
+  if (o.scopeByArgs) issueScope = " " + createHash("sha256").update(JSON.stringify(process.argv.slice(2))).digest("hex").slice(0,16);
   const dir = (runDir = path.join(process.cwd(), ".runs", name));
   const pidFile = path.join(dir, "pid");
   const kidsFile = path.join(dir, "children");
@@ -737,8 +788,10 @@ export async function main(
     rmSync(pidFile, { force: true });
     rmSync(kidsFile, { force: true });
     const total = (performance.now() - T0) / 1000;
-    writeFileSync(path.join(dir, "last.json"), JSON.stringify({ name, code, total, steps, at: new Date().toISOString() }));
-    log(`summary ${name}: ${code === 0 ? "ok" : `FAILED (exit ${code})`} in ${total.toFixed(1)}s | ${steps.map((s) => `${s.ok ? "" : "!"}${s.name} ${s.s.toFixed(1)}s`).join(" | ")}`);
+    writeFileSync(path.join(dir, "last.json"), JSON.stringify({ name, code, total, steps, findings, at: new Date().toISOString() }));
+    const status = code !== 0 ? `FAILED (exit ${code})` : findings.length ? "completed with findings" : "ok";
+    const details = [...findings, ...steps.map(s => `${s.ok ? "" : "!"}${s.name} ${s.s.toFixed(1)}s`)];
+    log(`summary ${name}: ${status} in ${total.toFixed(1)}s | ${details.join(" | ")}`);
   };
   for (const sig of ["SIGINT", "SIGTERM"] as const)
     process.on(sig, async () => {
@@ -756,7 +809,7 @@ export async function main(
   }
   // What failed before and passes now is fixed; a later failure reopens it as a regression.
   if (code === 0) passedAt.push("main");
-  if (passedAt.length && process.env.ISSUES_OFF !== "1")
+  if (passedAt.length && !findings.length && process.env.ISSUES_OFF !== "1")
     try {
       const fps = passedAt.flatMap((at) => [...Object.values(CATEGORY).map((c) => runFp("cmd", at, c)), runFp("crash", at, CRASH_WHY)]);
       const n = resolveIssues(fps, `auto: passed on ${new Date().toISOString()} (${REPRO})`);

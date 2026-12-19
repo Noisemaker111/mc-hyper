@@ -55,6 +55,21 @@ test("read a real report shape and reject mismatched pins or incomplete results"
       put("libraries.tsv",""),put("selected.tsv",keys[0]),put("attempts.tsv",row),put("initializers.tsv","")]);
     const run = await loadRun(root);
     expect(run.rows[0].writes).toEqual([write]);
+    const event = "1\tFirst\tSystem\tmissing";
+    const suppressed = platformErrors(event,rows);
+    const pinned = {...report,progress:progress(summarize(rows,1),suppressed),
+      attemptsDigest:sha(row), initializersDigest:sha(event)};
+    await put("report.json",JSON.stringify(pinned));
+    await put("initializers.tsv",event);
+    expect((await loadRun(root)).suppressed.returned).toBe(1);
+    await put("initializers.tsv",event.replace("missing","changed"));
+    await expect(loadRun(root)).rejects.toThrow("Changed initializer observations");
+    await put("initializers.tsv",event);
+    await put("attempts.tsv",row.replace(write,"other"));
+    await expect(loadRun(root)).rejects.toThrow("Changed constructor observations");
+    await put("attempts.tsv",row);
+    await put("initializers.tsv","");
+    await put("report.json",JSON.stringify(report));
     for (const name of ["libraries","inputs","declarations"])
       expect(() => sameInputs(run,{...run,[name]:"different"})).toThrow("Different "+name);
     await put("enum.tsv","game/Kind\t"+sha("class"));
