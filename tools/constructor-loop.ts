@@ -6,7 +6,7 @@ import { exec, finding, main, need, step, verify } from "../lib/run";
 import {loadRun, losses, replayArgs, review, sameInputs} from "./lib/constructor-loop";
 import {formatProgress, selectGroup, startupSummary} from "./lib/constructor-results";
 
-main("constructor-loop", async (args) => {
+await main("constructor-loop", async (args) => {
   const {values,positionals} = parseArgs({args, allowPositionals:true, options:{
     replay:{type:"string"}, match:{type:"string"}, json:{type:"string"}, "require-clean":{type:"boolean"},
     "require-no-loss":{type:"boolean"},

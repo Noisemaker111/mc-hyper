@@ -72,7 +72,7 @@ function reader(run?:string) {
   };
 }
 
-if (import.meta.main) main("inspect-code",async args=>{
+if (import.meta.main) await main("inspect-code",async args=>{
   const {values,positionals}=parseArgs({args,allowPositionals:true,options:{run:{type:"string"},context:{type:"string",default:"3"}}});
   const context=Number(values.context);
   await need("1–12 requests and 0–20 context lines",()=>positionals.length>=1 && positionals.length<=12 &&

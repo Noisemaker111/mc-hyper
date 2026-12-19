@@ -1,9 +1,31 @@
 import {expect, test} from "bun:test";
 import {exec, loggedChild, readIssues} from "./run";
-import {mkdtempSync,rmSync,readFileSync,writeFileSync} from "node:fs";
+import {existsSync,mkdtempSync,rmSync,readFileSync,writeFileSync} from "node:fs";
 import {pathToFileURL} from "node:url";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
+
+test("CLI entrypoints finish verification and cleanup when asynchronous inputs are missing",()=>{
+  const cwd=mkdtempSync(join(tmpdir(),"missing-input-"));
+  try {
+    writeFileSync(join(cwd,"valid.ts"),"known line\n");
+    for(const [name,...args] of [
+      ["inspect-code","missing.ts:1"],
+      ["inspect-code","missing.ts:1","valid.ts:1"],
+      ["constructor-loop","missing-run"],
+      ["pack-blockers","missing-run"],
+    ]) {
+      const child=Bun.spawnSync([process.execPath,join(import.meta.dir,"..","tools",name+".ts"),...args],
+        {cwd,windowsHide:true,env:{...process.env,ISSUES_OFF:"1"}});
+      expect(child.exitCode).toBe(name==="inspect-code" ? 3 : 1);
+      expect(child.stderr.toString()).toContain("summary "+name+": FAILED");
+      if(args.includes("valid.ts:1")) expect(child.stdout.toString()).toContain("1 known line");
+      const dir=join(cwd,".runs",name);
+      expect(existsSync(join(dir,"pid"))).toBeFalse();
+      expect(JSON.parse(readFileSync(join(dir,"last.json"),"utf8")).code).toBe(child.exitCode);
+    }
+  } finally { rmSync(cwd,{recursive:true,force:true}); }
+});
 
 test("a narrower scope and a completed probe with findings cannot clear an issue",()=>{
   const root=mkdtempSync(join(tmpdir(),"run-scope-"));

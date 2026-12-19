@@ -12,7 +12,7 @@ const read = (dir: string, file: string) => Bun.file(join(dir, file)).text();
 const sha = (bytes: string | Uint8Array) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 const lines = (text: string) => text.split(/\r?\n/).filter(Boolean);
 
-main("pack-blockers", async args => {
+await main("pack-blockers", async args => {
   const {positionals, values} = parseArgs({args, allowPositionals: true, options: {
     "enum-proof": {type:"string"}, interpreter: {type:"boolean"}, "support-class": {type:"string", multiple:true}, "execute-enums": {type:"boolean"},
     match: {type:"string", multiple:true}, enums: {type:"boolean"}, plan: {type:"boolean"},

@@ -139,7 +139,7 @@ async function check() {
   }
 }
 
-main(name, async()=>{
+await main(name, async()=>{
   await need("server checkout",()=>resolve(process.cwd())===root);
   for (const p of positionals) {
     const file=slash(relative(root,resolve(p)));
