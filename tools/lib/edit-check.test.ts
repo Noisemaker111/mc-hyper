@@ -85,7 +85,13 @@ test("a cancelled suite retains earlier failures and a partial layout is never g
   }
   const layout = "real fixture block-state materialization: clinits=2/2\n"+pass.output;
   expect(inspectLog(layout,true).phase).toBe("blocked");
-  const both = "real mod /mods reply: [MC Hyper] /mods: ticks=1 ok=1 fail=0\n"+layout;
+  const server = "real mod /mods reply: [MC Hyper] /mods: ticks=1 ok=1 fail=0\n"+layout;
+  expect(inspectLog(server,true).phase).toBe("blocked");
+  const both = "real mod jar direct tick: registered=4 ok=4 fail=0\n"+server;
+  for (const counts of ["registered=4 ok=0 fail=4","registered=4 ok=3 fail=0","truncated"]) {
+    expect(inspectLog("real mod jar direct tick: "+counts+"\n"+server,true).phase).toBe("blocked");
+  }
+  expect(inspectLog("SKIP real tick: missing jar\n"+both,true).phase).toBe("blocked");
   expect(inspectLog(both,true).phase).toBe("passed");
   expect(inspectLog("SKIP real_test\n"+both,true).phase).toBe("blocked");
   expect(inspectLog(both+"\ncompute: exit 101 on pc")).toMatchObject({phase:"blocked",recordedExit:101});

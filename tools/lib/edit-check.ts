@@ -184,8 +184,16 @@ export function outcome(result: Result, requireReal = false) {
         gaps.add("Block layout initialization "+layout[1]+"/"+layout[2]);
     const suppliers = text.match(/^materialize .*?supplier\.get\(\) -> .*?Err\(.*$/gm) ?? [];
     if (suppliers.length) gaps.add("Supplier errors "+suppliers.length+" "+suppliers[0].slice(0,200));
-    // Count server invocations only. The direct probe runs against a separate
-    // ticker and other tests deliberately exercise failing targets.
+    // The two real-jar probes run independently. Never let a clean server
+    // reply mask a failing direct callback in the same capture.
+    let directSeen=false;
+    for (const line of text.matchAll(/^real mod jar direct tick:[^\n]*/gm)) {
+      const counts = /registered=(\d+) ok=(\d+) fail=(\d+)\b/.exec(line[0]);
+      if (!counts) {gaps.add("Incomplete direct tick counts");continue;}
+      directSeen=true;
+      if (!Number(counts[1]) || counts[1] !== counts[2] || Number(counts[3]))
+        gaps.add("Real jar direct ticks "+counts[2]+"/"+counts[1]+" succeeded");
+    }
     // The wire response can start with a line break and binary NBT framing.
     let ticksSeen=false;
     for (const reply of text.matchAll(/^real mod \/mods reply:[ \t]*\n?([^\n]*)/gm)) {
@@ -195,7 +203,7 @@ export function outcome(result: Result, requireReal = false) {
       if (!ok || failed) gaps.add("Real jar server ticks "+ok+"/"+(ok+failed)+" succeeded");
       ticksSeen=true;
     }
-    if (requireReal && (!ticksSeen || !layouts.length || /^SKIP real_|^skipping real /m.test(text)))
+    if (requireReal && (!directSeen || !ticksSeen || !layouts.length || /^(?:SKIP real\b|SKIP real_|skipping real )/m.test(text)))
       gaps.add("Missing real jar tick or layout evidence");
     if (gaps.size) return {phase:"blocked",message:[...gaps].join(" / "),signature:""} as const;
   }

@@ -1674,20 +1674,22 @@ fn real_unmodified_mod_jar_loads_and_ticks_live_in_server() {
     assert!(targets_count >= 1, "/mods reply: {mods_reply}");
     assert!(active_count >= 1, "/mods reply: {mods_reply}");
     assert!(ticks >= 3, "/mods reply: {mods_reply}");
-    assert!(ok > 0, "no real target succeeded: {mods_reply}");
-    assert!(
-        ok + fail >= ticks,
-        "live target invocations must be counted: {mods_reply}"
-    );
 
     let final_stats = server.mod_be_stats();
+    client.disconnect();
+    server.shutdown();
+
+    // Keep both diagnostics even when the standalone invocation fails.
+    // An attempted callback is not evidence that the method returned.
+    assert_eq!(probe_tick.failed, 0, "direct tick: {:?}", probe_tick.last_failure);
+    assert_eq!(probe_tick.succeeded as usize, registered);
+    assert_eq!(fail, 0, "failed live target: {mods_reply}");
+    assert!(ok >= ticks, "no successful invocation per tick: {mods_reply}");
     assert!(final_stats.loaded_jars >= 1);
     assert!(final_stats.loaded_classes > 100);
     assert!(final_stats.total_ticks_executed >= 3);
-    assert!(final_stats.total_succeeded + final_stats.total_failed >= 3);
-
-    client.disconnect();
-    server.shutdown();
+    assert_eq!(final_stats.total_failed, 0);
+    assert!(final_stats.total_succeeded >= final_stats.total_ticks_executed);
 }
 
 /// `fluxmod/EnergyNode`: registers `fluxmod:energy_node` in both
