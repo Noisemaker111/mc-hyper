@@ -7,7 +7,13 @@ use std::{env, fs};
 
 pub fn replay(loader: &mut ModClassLoader) {
     let mut args = env::args().skip(1);
-    let path = args.next().expect("expected case file");
+    let mut path = args.next().expect("expected case file");
+    if path == "--intermediary" {
+        let table = fs::read(args.next().expect("expected MMT snapshot")).unwrap();
+        let names = mchyper_jvmrt::classloader::intermediary::Intermediary::decode(&table).unwrap();
+        loader.set_intermediary(std::sync::Arc::new(names));
+        path = args.next().expect("expected case file");
+    }
     mchyper_jvmrt::mod_shims::register_default_mod_shims(loader);
     if path == "--registry" {
         for (owner, name, descriptor) in loader

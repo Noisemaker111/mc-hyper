@@ -1,6 +1,6 @@
 // Exercise compiled registry calls with stock MappedRegistry and both Rust executors.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 
@@ -48,6 +48,41 @@ for (const [jar, entry] of [["full","RegistryCalls"], ["reduced","RegistryCalls$
   run(out, "jar", "cf", jar + ".jar", "fabric.mod.json", "assets", ...classes);
 }
 await Bun.write(join(out, "oracle.txt"), lines.join("\n") + "\n");
+const fabric = Bun.argv.includes("--fabric");
+if (fabric) {
+  const mmt = resolve(root, "../modding-accelerator");
+  const port = join(mmt, "tools/port");
+  const source = [port, ...readdirSync(port, {recursive:true, withFileTypes:true})
+    .filter(e => e.isDirectory()).map(e => join(e.parentPath, e.name)),
+    ...["cli", "", "common"].map(p => join(mmt, "tools", p))];
+  const asm = join(mmt, "tools/perf/lib/*");
+  const mappings = join(homedir(), ".mmt/mappings");
+  const api = join(mappings, "fabric-api-0.116.18+1.21.1.jar");
+  assert.equal(new Bun.CryptoHasher("sha256").update(await Bun.file(api).bytes()).digest("hex"),
+    "1cb46442dda6d3be9979a2619610eb1c1f6641cd7ed7cb3eec058589ce9eed46");
+  run(out, "javac", "-proc:none", "-cp", asm, "-sourcepath", source.join(delimiter), "-d", out,
+    join(import.meta.dir, "parity/RegistryPack.java"), join(port,"names/VersionMap.java"), join(port,"names/ModNames.java"));
+  run(out, "java", "-cp", "." + delimiter + asm, "RegistryPack", "1.21.1", api);
+  const wire = [".", "fabric-networking-api-v1.jar", "fabric-registry-sync-v0.jar", cp].join(delimiter);
+  run(out, "javac", "-proc:none", "-cp", wire, "-d", out, join(import.meta.dir, "parity/RegistryPackets.java"));
+  assert.equal(run(out, "java", "-cp", wire, "RegistryPackets").trim(), "fabric:registry/sync/complete");
+  const tiny = join(mappings, "intermediary-1.21.1-v2.jar");
+  const meta = statSync(tiny);
+  const key = new Bun.CryptoHasher("sha256").update("mojmap-v1\0" + "1.21.1\0" + mappings + "\0")
+    .update(await Bun.file(join(mappings, "version-1.21.1.json")).bytes())
+    .update("\0" + tiny + ":" + meta.size + ":" + Math.trunc(meta.mtimeMs)).digest("hex").slice(0,24);
+  const table = join(process.env.MMT_EXPOSURE_HOME ?? join(homedir(), ".mmt/exposure"), "snaps", "mojmap-1.21.1-" + key + ".bin");
+  assert(await Bun.file(table).exists(), "missing MMT snapshot " + table);
+  const packaged = join(out, "intermediary");
+  run(packaged, "jar", "xf", "full.jar");
+  for (const name of ["compiled_calls", "native_calls"]) {
+    const exe = artifacts.find(a => a.target?.name === name && a.executable).executable;
+    const absent = Bun.spawnSync([exe, cases, ...classes], {cwd:packaged});
+    assert(!absent.success);
+    assert.match(absent.stderr.toString(), /FieldNotFound.*class_7923.*field_41178/);
+    console.log("packaged", run(packaged, exe, "--intermediary", table, cases, ...classes).trim());
+  }
+}
 if (Bun.argv.includes("--horizon")) {
   const client = resolve(root, "../mc-client-hyper");
   console.log(run(client, "cargo", "run", "--locked", "-p", "horizon-mmt-cli", "--example", "registry_calls", "--", out).trim());
