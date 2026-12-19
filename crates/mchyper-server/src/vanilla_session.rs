@@ -347,6 +347,8 @@ enum Phase {
 /// Defaults reproduce the historical hardcoded session exactly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VanillaSessionConfig {
+    /// Mod payloads backed by installed handlers. Client offers cannot add handlers.
+    pub mod_payloads: Vec<(ConnectionProtocol, mchyper_proto::neoforge_1_21_1::ModdedNetworkComponent)>,
     /// Listen address, e.g. `127.0.0.1:0` or `0.0.0.0:25565`.
     pub bind_addr: String,
     /// Server-list MOTD text (JSON-escaped into the status reply).
@@ -433,6 +435,7 @@ pub struct VanillaSessionConfig {
 impl Default for VanillaSessionConfig {
     fn default() -> Self {
         Self {
+            mod_payloads: Vec::new(),
             bind_addr: "127.0.0.1:0".to_string(),
             motd: "MC Hyper pure-Rust zero-JVM 1.21.1".to_string(),
             max_players: 20,
@@ -457,6 +460,7 @@ impl Default for VanillaSessionConfig {
 /// Settings threaded into every connection handler.
 #[derive(Debug, Clone)]
 struct SessionSettings {
+    mod_payloads: Vec<(ConnectionProtocol, mchyper_proto::neoforge_1_21_1::ModdedNetworkComponent)>,
     loader_network: Option<mchyper_mmt::network::Network>,
     view_distance: i32,
     limits: Arc<ItemLimits>,
@@ -1503,6 +1507,7 @@ impl VanillaSessionServer {
             .as_deref()
             .map(|reg| Arc::new(RecipeIndex::from_registry(reg)));
         let thread_settings = Arc::new(SessionSettings {
+            mod_payloads: config.mod_payloads.clone(),
             loader_network: mchyper_mmt::network::Network::load().ok(),
             view_distance,
             limits: Arc::new(limits),
@@ -3013,15 +3018,53 @@ fn handle_configuration_custom_payload(
             Ok(query) => {
                 conn.is_neoforge_client = true;
                 conn.neoforge_query_recv = true;
-                if let Some(network) = &settings.loader_network {
-                    for (phase, components) in &query.by_protocol {
-                        for c in components.iter().filter(|c| c.id.starts_with("neoforge:")) {
-                            if let Err(reason) = network.validate(phase.ordinal(), &c.id, &c.version, c.flow.map(|f|f.ordinal())) {
-                                if reason == "missing.client.server" && c.optional { continue; }
-                                trace_wire(format!("NeoForge negotiation failed: {} {}", reason, c.id));
-                                return false;
+                let mut query = query;
+                {
+                    use mchyper_proto::neoforge_1_21_1::{
+                        PacketFlow, SetupFailure, setup_failure_packet,
+                    };
+                    let mut rejected = std::collections::BTreeMap::new();
+                    for (phase, components) in &mut query.by_protocol {
+                        let rules = settings.loader_network.as_ref().and_then(|n| n.channels.get(&phase.ordinal()));
+                        components.retain(|c| {
+                            if !c.id.starts_with("neoforge:") {
+                                let installed = settings.mod_payloads.iter().any(|(p, local)| {
+                                    p == phase && local.id == c.id && local.version == c.version
+                                        && local.flow == c.flow
+                                });
+                                if !installed && !c.optional {
+                                    rejected.insert(c.id.clone(), SetupFailure::Missing);
+                                }
+                                return installed;
                             }
+                            if settings.loader_network.is_none() {
+                                return true;
+                            }
+                            let rule = rules.and_then(|set| set.iter().find(|rule| rule.id == c.id));
+                            let reason = match rule {
+                                None if c.optional => return false,
+                                None => SetupFailure::Missing,
+                                Some(rule) if rule.version != c.version => {
+                                    SetupFailure::Version(c.version.clone(), rule.version.clone())
+                                }
+                                Some(rule) if rule.flow != c.flow.map(|f| f.ordinal()) => {
+                                    SetupFailure::Flow(
+                                        rule.flow.and_then(|f| PacketFlow::from_ordinal(f).ok()),
+                                        c.flow,
+                                    )
+                                }
+                                Some(_) => return true,
+                            };
+                            rejected.insert(c.id.clone(), reason);
+                            false
+                        });
+                    }
+                    if !rejected.is_empty() {
+                        trace_wire(format!("NeoForge negotiation failed: {rejected:?}"));
+                        if let Some(packet) = setup_failure_packet(&rejected) {
+                            conn.writer.send_raw(CONFIG_CUSTOM_PAYLOAD_S2C_ID, &packet.encode());
                         }
+                        return false;
                     }
                 }
                 trace_wire(format!(

@@ -236,7 +236,7 @@ fn write_modified_utf8(out: &mut Vec<u8>, ch: char) {
     }
 }
 
-fn modified_utf8_bytes(text: &str) -> Vec<u8> {
+pub(crate) fn modified_utf8_bytes(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     for ch in text.chars() {
         write_modified_utf8(&mut out, ch);

@@ -214,13 +214,23 @@ fn component(
     ModdedNetworkComponent::new(id, version, flow, optional)
 }
 
+// The server owns this registration. Stock ignores unknown optional client offers.
+fn with_test_payload() -> VanillaSessionConfig {
+    VanillaSessionConfig {
+        mod_payloads: vec![(ConnectionProtocol::Play, component(
+            "mymod:play_sync", "1", Some(PacketFlow::Clientbound), true,
+        ))],
+        ..VanillaSessionConfig::default()
+    }
+}
+
 #[test]
 fn neoforge_1_21_1_configuration_handshake_reaches_live_play() {
     assert_eq!(CHANNEL_NEOFORGE_NETWORK_NAME, "neoforge:network");
     assert_eq!(CHANNEL_COMMON_VERSION_NAME, "c:version");
     assert_eq!(CHANNEL_COMMON_REGISTER_NAME, "c:register");
 
-    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig::default())
+    let server = VanillaSessionServer::start_with_config(with_test_payload())
         .expect("start server");
     let addr = server.addr();
     let chunk_count = server.chunk_packets().len();
@@ -443,7 +453,7 @@ fn neoforge_1_21_1_configuration_handshake_reaches_live_play() {
 
 #[test]
 fn modded_client_offering_custom_play_channel_receives_both_server_configs_and_enters_play() {
-    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig::default())
+    let server = VanillaSessionServer::start_with_config(with_test_payload())
         .expect("start server");
     let addr = server.addr();
     let chunk_count = server.chunk_packets().len();
@@ -611,7 +621,7 @@ fn disk_server_configs_are_synced_with_real_bytes() {
     let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
         world_dir: Some(pack_world.clone()),
         read_only_pack: true,
-        ..VanillaSessionConfig::default()
+        ..with_test_payload()
     })
     .expect("start server");
     let addr = server.addr();
@@ -1044,4 +1054,38 @@ fn structural_nested_config_prefix_discovery_unions_recipes_and_blocks() {
         "recipe ids, recipe results, and block ids sharing an observed prefix become server configs"
     );
     let _ = std::fs::remove_dir_all(&pack_root);
+}
+
+#[test]
+#[ignore = "requires MMT_ROOT with the 21.1.268 network contract"]
+fn stock_loader_negotiation_replies_before_disconnect_and_prunes_optional_channels() {
+    mchyper_mmt::network::Network::load().expect("live MMT contract");
+    let server = VanillaSessionServer::start_with_config(VanillaSessionConfig::default()).unwrap();
+    for (index, (id, version, flow, optional, reason)) in [
+        ("neoforge:advanced_add_entity", "999", Some(PacketFlow::Clientbound), true, "version.mismatch"),
+        ("neoforge:advanced_add_entity", "1", Some(PacketFlow::Serverbound), true, "flow.client.mismatch"),
+        ("probe:required", "1", None, false, "missing.client.server"),
+        ("probe:unknown", "1", None, true, ""),
+    ].into_iter().enumerate() {
+        let mut client = Client::connect(server.addr());
+        login_to_configuration(&mut client, server.addr(), &format!("Check{index}"), 91 + index as u8);
+        client.send_custom(&brand_payload("neoforge"));
+        assert_eq!(client.read_custom().channel, CHANNEL_NEOFORGE_REGISTER);
+        let offer = ModdedNetworkQueryPayload::from_configuration_and_play(
+            vec![], vec![component(id, version, flow, optional)],
+        );
+        client.send_custom(&offer.to_custom_payload());
+        let packet = client.read_custom();
+        if reason.is_empty() {
+            assert_eq!(packet.channel, CHANNEL_NEOFORGE_NETWORK_NAME);
+            let setup = ModdedNetworkPayload::decode(&packet.data).unwrap();
+            assert!(setup.channel_ids(ConnectionProtocol::Play).is_empty());
+            assert_eq!(setup.encode(), packet.data);
+        } else {
+            assert_eq!(packet.channel,"neoforge:modded_network_setup_failed");
+            let text = String::from_utf8_lossy(&packet.data);
+            assert!(text.contains(id) && text.contains(reason),"{text}");
+        }
+    }
+    server.shutdown();
 }

@@ -1875,6 +1875,7 @@ fn start_dropin_core(
     let platform_lib_dirs =
         mchyper_jvmrt::platform_loader::discover_pack_class_dirs(dir, &extra_platform_dirs);
     let config = VanillaSessionConfig {
+        mod_payloads: Vec::new(),
         bind_addr: options.bind_override.unwrap_or_else(|| {
             format!("0.0.0.0:{}", properties.server_port)
         }),

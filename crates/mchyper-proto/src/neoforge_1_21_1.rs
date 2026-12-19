@@ -1629,3 +1629,71 @@ pub fn neoforge_1_21_1_config_handshake_burst(
         FrozenRegistrySyncCompletedPayload.to_custom_payload(),
     ]
 }
+
+/// Client offer rejected by a server with a known loader channel contract.
+#[derive(Debug, Clone)]
+pub enum SetupFailure {
+    /// No handler for a required client declaration.
+    Missing,
+    /// The client's declared version differs from the server version.
+    Version(String, String),
+    /// Expected and offered direction, in stock translation argument order.
+    Flow(Option<PacketFlow>, Option<PacketFlow>),
+}
+
+/// Stock encodes each reason as an anonymous network-NBT component. A list
+/// containing both a mod name and a component wraps the string in a compound
+/// with an empty key, as required by the homogeneous NBT list codec.
+pub fn setup_failure_packet(failures: &BTreeMap<String, SetupFailure>) -> Option<CustomPayloadPacket> {
+    fn string(w: &mut WireWriter, value: &str) -> Option<()> {
+        let bytes = crate::wire_1_20_1::modified_utf8_bytes(value);
+        w.write_u16(bytes.len().try_into().ok()?);
+        w.write_raw(&bytes);
+        Some(())
+    }
+    fn translate(w: &mut WireWriter, key: &str) -> Option<()> {
+        w.write_u8(8);
+        string(w, "translate")?;
+        string(w, &format!("neoforge.network.negotiation.failure.{key}"))?;
+        w.write_u8(0);
+        Some(())
+    }
+    fn direction(flow: Option<PacketFlow>) -> &'static str {
+        match flow {
+            Some(PacketFlow::Clientbound) => "CLIENTBOUND",
+            Some(PacketFlow::Serverbound) => "SERVERBOUND",
+            None => "BIDIRECTIONAL",
+        }
+    }
+    let mut w = WireWriter::new();
+    w.write_varint(failures.len().try_into().ok()?);
+    for (id, reason) in failures {
+        w.write_string(id);
+        w.write_u8(10);
+        let (key, first, second) = match reason {
+            SetupFailure::Missing => {
+                translate(&mut w,"missing.client.server")?;
+                continue;
+            }
+            SetupFailure::Version(client,server) => ("version.mismatch",client.as_str(),server.as_str()),
+            SetupFailure::Flow(server,client) => ("flow.client.mismatch",direction(*server),direction(*client)),
+        };
+        w.write_u8(9);
+        string(&mut w,"with")?;
+        w.write_u8(10);
+        w.write_i32(2);
+        w.write_u8(8);
+        string(&mut w,"")?;
+        string(&mut w,"NeoForge")?;
+        w.write_u8(0);
+        w.write_u8(9);
+        string(&mut w,"with")?;
+        w.write_u8(8);
+        w.write_i32(2);
+        string(&mut w,first)?;
+        string(&mut w,second)?;
+        translate(&mut w,key)?;
+        translate(&mut w,"mod")?;
+    }
+    Some(CustomPayloadPacket {channel:"neoforge:modded_network_setup_failed".into(),data:w.into_bytes()})
+}
