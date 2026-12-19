@@ -194,6 +194,9 @@ pub const CHANNEL_MINECRAFT_BRAND: &str = "minecraft:brand";
 /// Fabric registry-sync channel name.
 pub const CHANNEL_FABRIC_REGISTRY_SYNC: &str = "fabric:registry/sync";
 
+mod fabric_sync;
+#[cfg(test)]
+mod fabric_wire;
 mod menu;
 
 #[derive(Clone)]
@@ -459,6 +462,7 @@ impl Default for VanillaSessionConfig {
 
 /// Settings threaded into every connection handler.
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(Default))]
 struct SessionSettings {
     mod_payloads: Vec<(ConnectionProtocol, mchyper_proto::neoforge_1_21_1::ModdedNetworkComponent)>,
     loader_network: Option<mchyper_mmt::network::Network>,
@@ -2221,6 +2225,15 @@ struct ActiveFurnaceWindow {
     carried: Option<SurvivalItemStack>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegistrySync {
+    Idle,
+    AwaitFabricRegistration,
+    AwaitFabricComplete,
+    FabricComplete,
+    Done,
+}
+
 struct ConnState {
     phase: Phase,
     threshold: Option<i32>,
@@ -2231,7 +2244,7 @@ struct ConnState {
     current_dimension: DimensionId,
     next_teleport_id: i32,
     negotiated_channels: Vec<String>,
-    registry_sync_sent: bool,
+    registry_sync: RegistrySync,
     active_container: Option<ContainerWindow>,
     active_be: Option<ActiveBlockEntityContext>,
     active_furnace: Option<ActiveFurnaceWindow>,
@@ -2272,7 +2285,7 @@ impl ConnState {
             current_dimension: DimensionId::overworld(),
             next_teleport_id: 1,
             negotiated_channels: Vec::new(),
-            registry_sync_sent: false,
+            registry_sync: RegistrySync::Idle,
             active_container: None,
             active_be: None,
             active_furnace: None,
@@ -2493,10 +2506,7 @@ fn negotiated_sync_loader(channels: &[String]) -> Option<SyncLoader> {
         .any(|ch| ch == CHANNEL_NEOFORGE_REGISTER || ch.starts_with("neoforge:"))
     {
         Some(SyncLoader::NeoForge)
-    } else if channels
-        .iter()
-        .any(|ch| ch == CHANNEL_FABRIC_REGISTRY_SYNC || ch.starts_with("fabric:"))
-    {
+    } else if channels.iter().any(|ch| ch == CHANNEL_FABRIC_REGISTRY_SYNC) {
         Some(SyncLoader::Fabric)
     } else {
         None
@@ -2538,7 +2548,11 @@ fn negotiated_namespaces(conn: &ConnState) -> BTreeSet<String> {
 /// namespaces, storing it on the connection for the Play recipe sync.
 /// Vanilla (or namespace-less) clients get the vanilla table.
 fn refresh_item_protocol_table(settings: &SessionSettings, conn: &mut ConnState) {
-    let namespaces = negotiated_namespaces(conn);
+    let namespaces = if conn.registry_sync == RegistrySync::FabricComplete {
+        fabric_sync::namespaces(settings)
+    } else {
+        negotiated_namespaces(conn)
+    };
     conn.item_protocol_table = ItemProtocolTable::for_captured(
         &settings.captured_mod_registries,
         &namespaces,
@@ -2610,6 +2624,14 @@ fn handle_legacy_configuration_custom_payload(
     {
         return true;
     }
+    if conn.client_protocol == PROTOCOL_1_21_1 && packet.channel == CHANNEL_MINECRAFT_REGISTER {
+        if advertised.iter().any(|ch| ch == fabric_sync::DIRECT) {
+            return fabric_sync::start(state, settings, conn);
+        }
+        if conn.registry_sync == RegistrySync::AwaitFabricRegistration {
+            return fabric_sync::without_direct(settings, conn);
+        }
+    }
     let refs: Vec<&str> = advertised.iter().map(String::as_str).collect();
     let reply =
         CustomPayloadPacket::new(CHANNEL_MINECRAFT_REGISTER, encode_register_channels(&refs));
@@ -2619,7 +2641,7 @@ fn handle_legacy_configuration_custom_payload(
     {
         return false;
     }
-    if !conn.registry_sync_sent
+    if conn.registry_sync == RegistrySync::Idle
         && let Some(registry) = settings.content_registry.as_deref()
         && let Some(loader) = negotiated_sync_loader(&conn.negotiated_channels)
     {
@@ -2630,7 +2652,7 @@ fn handle_legacy_configuration_custom_payload(
         ) {
             return false;
         }
-        conn.registry_sync_sent = true;
+        conn.registry_sync = RegistrySync::Done;
         if let Ok(mut guard) = state.lock() {
             guard.modded_registry_syncs_sent += 1;
         }
@@ -2900,12 +2922,18 @@ fn send_neoforge_negotiation(
 
 /// Sends the Configuration registry burst (full or legacy shape, then
 /// tags, then `FinishConfiguration`) and moves to `AwaitFinishAck`.
-/// Used both for the vanilla `SelectKnownPacks` flow and for the
-/// deferred NeoForge flow once negotiation completes.
+/// Fabric can receive the known-pack selection before registration or
+/// sync completes. Resume here once both sides of the exchange are ready.
 fn send_configuration_registries_and_finish(
     settings: &SessionSettings,
     conn: &mut ConnState,
 ) -> bool {
+    if matches!(
+        conn.registry_sync,
+        RegistrySync::AwaitFabricRegistration | RegistrySync::AwaitFabricComplete
+    ) {
+        return true;
+    }
     refresh_item_protocol_table(settings, conn);
     let namespaces = negotiated_namespaces(conn);
     let registries = if settings.desktop_join {
@@ -2957,9 +2985,9 @@ fn send_configuration_registries_and_finish(
 /// (brand containing `"neoforge"`, or a direct `neoforge:register` /
 /// `c:version` / `c:register` payload). Structured NeoForge handshake
 /// channels are negotiated without any bogus `minecraft:register`
-/// echo; legacy `minecraft:register` / `fabric:*` payloads (and legacy
-/// NUL-delimited `neoforge:register` bodies the structured decoder
-/// rejects) keep the historical registration-echo behaviour.
+/// echo. Fabric negotiates its direct stream via `minecraft:register`
+/// and acknowledges it on a separate serverbound channel. Legacy
+/// registration lists retain their historical echo.
 fn handle_configuration_custom_payload(
     state: &Arc<Mutex<VanillaState>>,
     settings: &SessionSettings,
@@ -2986,6 +3014,9 @@ fn handle_configuration_custom_payload(
             "minecraft_brand brand={brand} user={}",
             conn.username
         ));
+        if conn.client_protocol == PROTOCOL_1_21_1 && brand.eq_ignore_ascii_case("fabric") {
+            return fabric_sync::advertise(conn);
+        }
         if brand.to_ascii_lowercase().contains("neoforge") {
             conn.is_neoforge_client = true;
             trace_wire(format!("neoforge_brand user={}", conn.username));
@@ -3010,6 +3041,15 @@ fn handle_configuration_custom_payload(
             }
         }
         return true;
+    }
+
+    if conn.client_protocol == PROTOCOL_1_21_1 {
+        match packet.channel.as_str() {
+            fabric_sync::COMPLETE => return fabric_sync::complete(settings, conn, &packet.data),
+            // Only a registration can offer this clientbound channel.
+            fabric_sync::DIRECT => return true,
+            _ => {}
+        }
     }
 
     // Structured NeoForge negotiation channel.
@@ -3467,6 +3507,13 @@ fn handle_frame(
             // and stay in this phase (vanilla clients never send it).
             if frame.packet_id == CONFIG_CUSTOM_PAYLOAD_C2S_ID {
                 return handle_configuration_custom_payload(state, settings, conn, &frame.payload);
+            }
+            if frame.packet_id == 0x05
+                && conn.client_protocol == PROTOCOL_1_21_1
+                && conn.registry_sync != RegistrySync::Idle
+                && frame.payload == fabric_sync::PING
+            {
+                return fabric_sync::without_direct(settings, conn);
             }
             if frame.packet_id != SelectKnownPacksC2S::ID {
                 return false;
