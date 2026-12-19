@@ -48,3 +48,7 @@ for (const [jar, entry] of [["full","RegistryCalls"], ["reduced","RegistryCalls$
   run(out, "jar", "cf", jar + ".jar", "fabric.mod.json", "assets", ...classes);
 }
 await Bun.write(join(out, "oracle.txt"), lines.join("\n") + "\n");
+if (Bun.argv.includes("--horizon")) {
+  const client = resolve(root, "../mc-client-hyper");
+  console.log(run(client, "cargo", "run", "--locked", "-p", "horizon-mmt-cli", "--example", "registry_calls", "--", out).trim());
+}

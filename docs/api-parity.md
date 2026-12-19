@@ -5,6 +5,12 @@ Supply compiled artifacts in the same runtime namespace. Directory inputs
 select top-level jars. Pass nested or remapped dependencies explicitly.
 Never mix client and server definitions in one run. No game process starts.
 
+## Direct registration
+
+Run `bun tools/registry-calls.ts --horizon` from a server checkout next to the Horizon fork. The named 1.21.1 jar and libraries stay under the local MMT game cache. One compiled caller exercises the string, location and resource key overloads against disposable Minecraft registries with intrusive holders, then both Rust execution paths. Java supplies plain value objects to check reference identity without constructing a world. The Rust side uses the item and block constructors. Only registry behavior is compared.
+
+The Horizon comparison mounts three jars with identical assets and different initializer declarations. It compares the resulting item and block IDs against Java, rejects a missing declaration before mutation and checks a throw after a write. It stops at content declarations. Numeric network IDs, loader remapping, rendering and in-world behavior require separate evidence.
+
 ## Choose a shared gap
 
 - `inputs.tsv` records each distinct jar by SHA-256. `demand.tsv` groups exact owner, name and descriptor across ordinary calls, field access, bootstrap methods and lambda implementation handles. Rank by independent jars, then distinct caller methods. These are static sites, not invocation frequencies.
