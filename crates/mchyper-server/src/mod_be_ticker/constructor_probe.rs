@@ -32,6 +32,7 @@ fn isolated_constructors() {
         .map_or(1, usize::from)
         .min(4);
     let mut rows = vec![String::new(); lines.len()];
+    let mut initializers = vec![String::new(); lines.len()];
     thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::channel();
         for _ in 0..workers {
@@ -48,8 +49,9 @@ fn isolated_constructors() {
         }
         drop(send);
         let mut last = Instant::now();
-        for (count, (i, row)) in receive.into_iter().enumerate() {
+        for (count, (i, (row, errors))) in receive.into_iter().enumerate() {
             rows[i] = row;
+            initializers[i] = errors;
             if last.elapsed().as_secs() >= 10 {
                 eprintln!("Completed {}/{} constructors", count + 1, lines.len());
                 last = Instant::now();
@@ -57,14 +59,20 @@ fn isolated_constructors() {
         }
     });
     assert!(rows.iter().all(|row| !row.is_empty()));
+    fs::write(root.join("initializers.tsv"), initializers.concat()).unwrap();
     fs::write(root.join("attempts.tsv"), rows.concat()).unwrap();
 }
 
-fn probe(line: &str, index: Arc<PlatformClassIndex>, platform: Arc<PlatformClassIndex>) -> String {
+fn probe(
+    line: &str,
+    index: Arc<PlatformClassIndex>,
+    platform: Arc<PlatformClassIndex>,
+) -> (String, String) {
     let (_, class) = line.split_once('\t').unwrap();
     let mut ticker = ModBeTicker::new();
     ticker.loader.set_application_index(index);
     ticker.set_platform_index(platform);
+    ticker.loader.capture_platform_init_errors();
     let mut status = "unreadable";
     let mut error = String::new();
     let mut descriptor = String::new();
@@ -102,11 +110,15 @@ fn probe(line: &str, index: Arc<PlatformClassIndex>, platform: Arc<PlatformClass
         })
         .collect::<Vec<_>>()
         .join(",");
-    format!(
+    let errors = ticker.loader.platform_init_errors().iter()
+        .map(|(owner, message)| format!("{line}\t{}\t{}\n", clean(owner), clean(message)))
+        .collect();
+    let row = format!(
         "{line}\t{}\t{}\t{status}\t{}\t{}\n",
         clean(&id),
         clean(&descriptor),
         clean(&error),
         clean(&writes)
-    )
+    );
+    (row, errors)
 }

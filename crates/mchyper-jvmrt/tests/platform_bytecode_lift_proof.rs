@@ -831,6 +831,7 @@ fn resilient_platform_clinit_continues_to_pure_static_helper() {
     let index = PlatformClassIndex::from_dirs(&[libs_dir.as_path()]);
     assert!(index.contains("org/example/Fragile"));
     let mut loader = ModClassLoader::new();
+    loader.capture_platform_init_errors();
     loader.set_platform_index(Arc::new(index));
     let mut rt = McRuntime::new();
 
@@ -845,9 +846,14 @@ fn resilient_platform_clinit_continues_to_pure_static_helper() {
         .expect("Fragile.add(17, 25) despite failing <clinit>");
     assert_eq!(sum, Some(JValue::I32(42)));
     assert!(loader.loaded_class("org/example/Fragile").is_some());
+    let errors = loader.platform_init_errors();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, "org/example/Fragile");
+    assert!(errors[0].1.contains("org/example/External"), "{errors:?}");
     assert!(loader.lazy_loaded_class_count() >= 1);
 
     let mut application = ModClassLoader::new();
+    application.capture_platform_init_errors();
     application.set_application_index(Arc::new(PlatformClassIndex::from_jars(vec![
         libs_dir.join("fragile.jar"),
     ])));
@@ -876,6 +882,7 @@ fn resilient_platform_clinit_continues_to_pure_static_helper() {
         "explicit mod class <clinit> failure must propagate"
     );
     assert_eq!(lazy, strict, "lazy mod code must propagate the same failure");
+    assert!(application.platform_init_errors().is_empty());
 }
 
 fn real_libraries_dir() -> Option<PathBuf> {

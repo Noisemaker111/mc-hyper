@@ -4,7 +4,7 @@ import { mkdtempSync, readdirSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { exec, main, need, step, verify } from "../lib/run";
-import { attempts, compare, summarize, type Attempt } from "./lib/constructor-results";
+import { attempts, compare, platformErrors, summarize, type Attempt } from "./lib/constructor-results";
 
 const root = resolve(import.meta.dir, "..");
 const read = (dir: string, file: string) => Bun.file(join(dir, file)).text();
@@ -108,6 +108,7 @@ main("pack-blockers", async args => {
     "--", "--exact", "mod_be_ticker::constructor_probe::isolated_constructors", "--ignored", "--nocapture"],
     {cwd:root, env:{MCHYPER_PROBE_DIR:out, RUST_MIN_STACK:"33554432"}}));
   const rows = attempts(await read(out, "attempts.tsv"), selected);
+  const suppressed = platformErrors(await read(out, "initializers.tsv"), rows);
   const report = summarize(rows, inputs.length);
   await verify("all requested classes accounted for with observed execution", () => report.attemptedJars > 0);
   if (before) {
@@ -117,9 +118,10 @@ main("pack-blockers", async args => {
     console.log("Transitions", stats, "total changed", changed.length);
   }
   const {ranked, families, ...stats} = report;
-  await Bun.write(join(out, "report.json"), JSON.stringify({...report, smoke:!!values.smoke,
+  await Bun.write(join(out, "report.json"), JSON.stringify({...report, suppressed, smoke:!!values.smoke,
     focus:values.focus, inputDigest:sha(manifest), libraryDigest:sha(await read(out, "libraries.tsv"))}, null, 2));
   console.log("Constructor results only", stats);
+  console.log("Suppressed platform failures affected", suppressed.jars, "jars and", suppressed.returned, "normal returns");
   for (const group of families.slice(0, 12)) console.log(group.jars.length, "jars", group.name.slice(0, 155));
   console.log("Evidence", basename(out));
 });

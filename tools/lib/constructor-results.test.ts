@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { attempts, compare, summarize } from "./constructor-results";
+import { attempts, compare, platformErrors, summarize } from "./constructor-results";
 
 const selected = ["1\tOne", "1\tOther", "2\tTwo", "3\tThree", "3\tExtra", "4\tClient"];
 const first = "method not found: api/Shared.read(I)V";
@@ -22,6 +22,16 @@ test("count each affected jar once and expose gaps, overloads and partial regist
   expect(result.families).toEqual([{name:"method lookup on api/Shared", jars:[1,2,3], errors:[first,overload]}]);
   rows[3].jar = 1;
   expect(summarize(rows, 5).top12Jars).toBe(2);
+});
+
+test("suppressed platform failures remain visible on return without double counting jars", () => {
+  const rows = attempts(evidence, selected);
+  const errors = "1\tOne\tLib\tmissing\n1\tOther\tLib\tmissing\n3\tExtra\tLib\tmissing\n3\tExtra\tFile\tother\n";
+  const report = platformErrors(errors, rows);
+  expect(report).toMatchObject({callers:3, returned:1, jars:2});
+  expect(report.ranked[0]).toEqual({error:"Lib: missing", jars:[1,3]});
+  expect(platformErrors("", rows).jars).toBe(0);
+  expect(() => platformErrors(errors.replace("Extra", "Unknown"), rows)).toThrow();
 });
 
 test("a later failure is distinct from returning and losing a write is visible", () => {

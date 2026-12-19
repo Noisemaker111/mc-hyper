@@ -74,6 +74,31 @@ export function summarize(rows: Attempt[], jarCount: number) {
   };
 }
 
+// A tolerated platform failure may be unrelated to the terminal error.
+// Report it separately, including when the constructor returned normally.
+export function platformErrors(text: string, rows: Attempt[]) {
+  const byCaller = new Map(rows.map(row => [row.jar + "\t" + row.owner, row]));
+  const affected = new Set<Attempt>();
+  const causes = new Map<string, Set<number>>();
+  for (const line of text.split(/\r?\n/).filter(Boolean)) {
+    const fields = line.split("\t");
+    const [jar, caller, owner, error] = fields;
+    const row = byCaller.get(jar + "\t" + caller);
+    assert(fields.length === 4 && row && owner && error, "Invalid platform error or unknown caller");
+    affected.add(row);
+    const key = owner + ": " + error;
+    if (!causes.has(key)) causes.set(key, new Set());
+    causes.get(key)!.add(row.jar);
+  }
+  return {
+    callers: affected.size,
+    returned: [...affected].filter(r => r.status === "returned").length,
+    jars: new Set([...affected].map(r => r.jar)).size,
+    ranked: [...causes].map(([error, jars]) => ({error, jars:[...jars]}))
+      .sort((a,b) => b.jars.length - a.jars.length || a.error.localeCompare(b.error)),
+  };
+}
+
 export function compare(before: Attempt[], after: Attempt[]) {
   assert.equal(before.length, after.length);
   const changed = [];

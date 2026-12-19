@@ -15,6 +15,8 @@ Run `bun tools/pack-blockers.ts DEMAND --launcher VERSION.json --library UNIVERS
 
 Java reads annotations without loading the mod classes. Rust runs each eligible dedicated-server constructor with the server's normal injection and a fresh heap and statics. Duplicate root definitions are excluded. The immutable class indexes are shared. See `attempts.tsv` for first failures and normalized registry entries, including writes before a failure. `report.json` counts distinct affected jars, preserving exact errors under each lookup owner. Overlapping groups cannot be added. `changes.json` separates new returns, regressions, changed errors and changed writes.
 
+The loader tolerates some platform initializer failures. See `initializers.tsv` for the affected callers, classes and errors in completion order. The separate `suppressed` section counts how often this happened even on a normal return. A suppressed error can be unrelated to the final result.
+
 A lookup owner may hide multiple causes. A constructor may return without doing useful work. Check shared fixes against stock Java with a failing control, then check the player action separately. This probe skips the fallback sweep, lifecycle events and interactions between initialized mods. It never launches the pack.
 
 ## Direct registration
