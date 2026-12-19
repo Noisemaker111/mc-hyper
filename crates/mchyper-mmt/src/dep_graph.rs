@@ -1148,7 +1148,14 @@ fn classify_jar_entry(name: &str) -> Option<JarEntryKind> {
     }
 }
 
-fn extract_jar_entries(jar: &[u8], include_nested: bool) -> Option<Vec<(String, Vec<u8>)>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JarScan {
+    IncludeNested,
+    Root,
+    FabricDiscovery,
+}
+
+fn extract_jar_entries(jar: &[u8], scan: JarScan) -> Option<Vec<(String, Vec<u8>)>> {
     if jar.len() < 22 {
         return None;
     }
@@ -1189,33 +1196,49 @@ fn extract_jar_entries(jar: &[u8], include_nested: bool) -> Option<Vec<(String, 
         let name = String::from_utf8_lossy(name_bytes).into_owned();
         cursor = name_start + name_len + extra_len + comment_len;
 
+        // Discovery must distinguish an absent descriptor from one we couldn't read.
+        // FML markers alone suffice to leave the jar to its own loader.
+        if scan == JarScan::FabricDiscovery {
+            if is_fml_descriptor(&name) {
+                return Some(Vec::new());
+            }
+            if name != "fabric.mod.json" {
+                continue;
+            }
+        }
         let max_bytes = match classify_jar_entry(&name) {
             Some(JarEntryKind::Descriptor) => MAX_DESCRIPTOR_BYTES,
-            Some(JarEntryKind::NestedJar) if include_nested => MAX_NESTED_JAR_BYTES,
+            Some(JarEntryKind::NestedJar) if scan == JarScan::IncludeNested => MAX_NESTED_JAR_BYTES,
             _ => continue,
         };
-        if uncompressed_size > max_bytes || u32le(jar, local_offset) != Some(0x0403_4b50) {
-            continue;
-        }
-        let local_name_len = usize::from(u16le(jar, local_offset + 26)?);
-        let local_extra_len = usize::from(u16le(jar, local_offset + 28)?);
-        let data_start = local_offset + 30 + local_name_len + local_extra_len;
-        let Some(data) = jar.get(data_start..data_start + compressed_size) else {
-            continue;
-        };
-        let entry_bytes = match method {
-            0 => data.to_vec(),
-            8 => {
-                let mut decoder = flate2::read::DeflateDecoder::new(data);
-                let mut buf = Vec::with_capacity(uncompressed_size);
-                if decoder.read_to_end(&mut buf).is_err() || buf.len() != uncompressed_size {
-                    continue;
-                }
-                buf
+        let payload =
+            if uncompressed_size > max_bytes || u32le(jar, local_offset) != Some(0x0403_4b50) {
+                None
+            } else {
+                let local_name_len = usize::from(u16le(jar, local_offset + 26)?);
+                let local_extra_len = usize::from(u16le(jar, local_offset + 28)?);
+                let start = local_offset + 30 + local_name_len + local_extra_len;
+                jar.get(start..start + compressed_size)
+            };
+        let decoded = payload.and_then(|data| match method {
+            0 if scan != JarScan::FabricDiscovery || data.len() == uncompressed_size => {
+                Some(data.to_vec())
             }
-            _ => continue,
-        };
-        out.push((name, entry_bytes));
+            8 => {
+                let mut buf = Vec::with_capacity(uncompressed_size);
+                flate2::read::DeflateDecoder::new(data)
+                    .take(uncompressed_size as u64 + 1)
+                    .read_to_end(&mut buf)
+                    .ok()?;
+                (buf.len() == uncompressed_size).then_some(buf)
+            }
+            _ => None,
+        });
+        match decoded {
+            Some(bytes) => out.push((name, bytes)),
+            None if scan == JarScan::FabricDiscovery => return None,
+            None => continue,
+        }
     }
     Some(out)
 }
@@ -1231,18 +1254,28 @@ pub struct FabricServer {
 /// Read just root descriptors, without inflating classes or nested dependencies.
 /// Preserve the existing FML path for jars that ship both loader descriptors.
 pub fn fabric_server(jar: &[u8]) -> Result<Option<FabricServer>, String> {
-    let entries = extract_jar_entries(jar, false).ok_or("invalid mod archive")?;
-    if entries.iter().any(|(path, _)| {
-        matches!(
-            path.as_str(),
-            "META-INF/mods.toml" | "META-INF/neoforge.mods.toml"
-        )
-    }) {
+    fabric_descriptor(jar, JarScan::Root)?
+        .as_ref()
+        .map(fabric_server_plan)
+        .transpose()
+}
+
+fn is_fml_descriptor(path: &str) -> bool {
+    matches!(path, "META-INF/mods.toml" | "META-INF/neoforge.mods.toml")
+}
+
+fn fabric_descriptor(jar: &[u8], scan: JarScan) -> Result<Option<Value>, String> {
+    let entries = extract_jar_entries(jar, scan).ok_or("invalid mod archive")?;
+    if entries.iter().any(|(path, _)| is_fml_descriptor(path)) {
         return Ok(None);
     }
-    let Some((_, json)) = entries.iter().find(|(path, _)| path == "fabric.mod.json") else {
+    let mut descriptors = entries.iter().filter(|(path, _)| path == "fabric.mod.json");
+    let Some((_, json)) = descriptors.next() else {
         return Ok(None);
     };
+    if scan == JarScan::FabricDiscovery && descriptors.next().is_some() {
+        return Err("duplicate fabric.mod.json".to_owned());
+    }
     let spec: Value = serde_json::from_slice(json).map_err(|e| e.to_string())?;
     if !spec.is_object()
         || spec
@@ -1251,11 +1284,15 @@ pub fn fabric_server(jar: &[u8]) -> Result<Option<FabricServer>, String> {
     {
         return Err("invalid Fabric entrypoint descriptor".to_owned());
     }
+    Ok(Some(spec))
+}
+
+fn fabric_server_plan(spec: &Value) -> Result<FabricServer, String> {
     if spec["environment"] == "client" {
-        return Ok(Some(FabricServer {
+        return Ok(FabricServer {
             client_only: true,
             ..Default::default()
-        }));
+        });
     }
     let mut plan = FabricServer::default();
     for (kind, owners) in [("main", &mut plan.main), ("server", &mut plan.server)] {
@@ -1279,7 +1316,153 @@ pub fn fabric_server(jar: &[u8]) -> Result<Option<FabricServer>, String> {
             owners.push(owner.replace('.', "/"));
         }
     }
-    Ok(Some(plan))
+    Ok(plan)
+}
+
+fn fabric_server_id(jar: &[u8]) -> Result<Option<String>, String> {
+    let Some(spec) = fabric_descriptor(jar, JarScan::FabricDiscovery)? else {
+        return Ok(None);
+    };
+    if let Some(env) = spec.get("environment")
+        && !matches!(env.as_str(), Some("*" | "client" | "server"))
+    {
+        return Err(format!("invalid Fabric environment {env}"));
+    }
+    let id = spec["id"]
+        .as_str()
+        .ok_or("missing or invalid Fabric mod id")?;
+    if !(2..=64).contains(&id.len())
+        || !id.as_bytes()[0].is_ascii_lowercase()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    {
+        return Err(format!("invalid Fabric mod id {id:?}"));
+    }
+    if let Some(schema) = spec.get("schemaVersion")
+        && !matches!(schema.as_u64(), Some(0 | 1))
+    {
+        return Err(format!("unsupported Fabric schemaVersion {schema}"));
+    }
+    if !spec["version"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err("missing or invalid Fabric mod version".to_owned());
+    }
+    // Older Fabric descriptors used "side" before schema 1 introduced "environment".
+    if (spec["schemaVersion"] != 1 && spec["side"] == "client")
+        || fabric_server_plan(&spec)?.client_only
+    {
+        return Ok(None);
+    }
+    Ok(Some(id.to_owned()))
+}
+
+/// Select direct, unlinked Fabric server jars in filename order, including
+/// libraries with no entrypoints. A missing mods directory is an empty set.
+/// Invalid descriptors and conflicting server IDs fail the whole discovery.
+pub fn discover_fabric_server_jars(mods_dir: &Path) -> io::Result<Vec<PathBuf>> {
+    // A trailing separator would make symlink_metadata follow the final link.
+    let mods_dir = mods_dir.components().as_path();
+    match std::fs::symlink_metadata(mods_dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+        Ok(meta) if meta.is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("linked mods directory: {}", mods_dir.display()),
+            ));
+        }
+        Ok(_) => {}
+    }
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(mods_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+            && entry.file_type()?.is_file()
+        {
+            candidates.push(path);
+        }
+    }
+    candidates.sort();
+    let mut selected = Vec::new();
+    let mut by_id = HashMap::new();
+    for path in &candidates {
+        let mut file = std::fs::File::open(path)?;
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) != 1 {
+            continue;
+        }
+        #[cfg(windows)]
+        if has_hard_links(&file)? {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let Some(id) = fabric_server_id(&bytes).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {err}", path.display()),
+            )
+        })?
+        else {
+            continue;
+        };
+        if let Some(previous) = by_id.insert(id.clone(), path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "duplicate Fabric mod id {id:?} in {} and {}",
+                    previous.display(),
+                    path.display()
+                ),
+            ));
+        }
+        selected.push(path.clone());
+    }
+    Ok(selected)
+}
+
+// Windows MetadataExt::number_of_links is unstable on our Rust toolchain.
+#[cfg(windows)]
+fn has_hard_links(file: &std::fs::File) -> io::Result<bool> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileStandardInfo {
+        allocation_size: i64,
+        end_of_file: i64,
+        number_of_links: u32,
+        delete_pending: u8,
+        directory: u8,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: RawHandle,
+            class: i32,
+            info: *mut FileStandardInfo,
+            size: u32,
+        ) -> i32;
+    }
+    let mut info = FileStandardInfo::default();
+    // SAFETY: the borrowed file keeps the handle live. Class 1 writes FILE_STANDARD_INFO.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            1,
+            &mut info,
+            size_of::<FileStandardInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.number_of_links != 1)
 }
 
 fn nodes_from_descriptor_texts(entries: &[(String, Vec<u8>)]) -> Vec<ModNode> {
@@ -1336,7 +1519,7 @@ fn extract_mod_nodes_from_jar(path: &Path) -> Vec<ModNode> {
         }];
     };
     let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        extract_jar_entries(&bytes, true)
+        extract_jar_entries(&bytes, JarScan::IncludeNested)
     }));
     let Some(entries) = extracted.ok().flatten() else {
         return vec![ModNode {
@@ -1359,7 +1542,7 @@ fn extract_mod_nodes_from_jar(path: &Path) -> Vec<ModNode> {
         if !matches!(classify_jar_entry(name), Some(JarEntryKind::NestedJar)) {
             continue;
         }
-        if let Some(nested_entries) = extract_jar_entries(data, false) {
+        if let Some(nested_entries) = extract_jar_entries(data, JarScan::Root) {
             for nested_node in nodes_from_descriptor_texts(&nested_entries) {
                 nested_provides.insert(nested_node.mod_id);
                 for alias in nested_node.provides {
