@@ -73,6 +73,7 @@ fn probe(
     ticker.loader.set_application_index(index);
     ticker.set_platform_index(platform);
     ticker.loader.capture_platform_init_errors();
+    ticker.loader.use_isolated_game_directory(env::current_dir().unwrap());
     let mut status = "unreadable";
     let mut error = String::new();
     let mut descriptor = String::new();

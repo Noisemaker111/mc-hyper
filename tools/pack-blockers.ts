@@ -122,6 +122,9 @@ main("pack-blockers", async args => {
     focus:values.focus, inputDigest:sha(manifest), libraryDigest:sha(await read(out, "libraries.tsv"))}, null, 2));
   console.log("Constructor results only", stats);
   console.log("Suppressed platform failures affected", suppressed.jars, "jars and", suppressed.returned, "normal returns");
+  console.log("Returns without a suppressed initializer error:", suppressed.returnedWithoutInitError);
+  console.log("Jars by failed initializer owner (overlap allowed):", suppressed.byOwner);
+  for (const group of suppressed.first.slice(0, 5)) console.log(group.jars.length, "jars first saw", group.error.slice(0, 150));
   for (const group of families.slice(0, 12)) console.log(group.jars.length, "jars", group.name.slice(0, 155));
   console.log("Evidence", basename(out));
 });

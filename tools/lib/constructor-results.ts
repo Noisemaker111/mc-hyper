@@ -80,19 +80,34 @@ export function platformErrors(text: string, rows: Attempt[]) {
   const byCaller = new Map(rows.map(row => [row.jar + "\t" + row.owner, row]));
   const affected = new Set<Attempt>();
   const causes = new Map<string, Set<number>>();
+  const first = new Map<string, Set<number>>();
+  const windows = new Set<number>(), jdk = new Set<number>(), libraries = new Set<number>();
   for (const line of text.split(/\r?\n/).filter(Boolean)) {
     const fields = line.split("\t");
     const [jar, caller, owner, error] = fields;
     const row = byCaller.get(jar + "\t" + caller);
     assert(fields.length === 4 && row && owner && error, "Invalid platform error or unknown caller");
-    affected.add(row);
     const key = owner + ": " + error;
+    // Completion order is observable. The earliest failure is a lead,
+    // not proof that it caused the terminal error.
+    if (!affected.has(row)) {
+      if (!first.has(key)) first.set(key, new Set());
+      first.get(key)!.add(row.jar);
+    }
+    affected.add(row);
+    if (/^(java\/io\/WinNTFileSystem|sun\/nio\/fs\/Windows|sun\/awt\/windows\/)/.test(owner)) windows.add(row.jar);
+    else if (/^(java|javax|jdk|sun|com\/sun)\//.test(owner)) jdk.add(row.jar);
+    else libraries.add(row.jar);
     if (!causes.has(key)) causes.set(key, new Set());
     causes.get(key)!.add(row.jar);
   }
   return {
     callers: affected.size,
     returned: [...affected].filter(r => r.status === "returned").length,
+    returnedWithoutInitError: rows.filter(r => r.status === "returned" && !affected.has(r)).length,
+    byOwner: {windows: windows.size, otherJdk: jdk.size, libraries: libraries.size},
+    first: [...first].map(([error, jars]) => ({error, jars:[...jars]}))
+      .sort((a,b) => b.jars.length - a.jars.length || a.error.localeCompare(b.error)),
     jars: new Set([...affected].map(r => r.jar)).size,
     ranked: [...causes].map(([error, jars]) => ({error, jars:[...jars]}))
       .sort((a,b) => b.jars.length - a.jars.length || a.error.localeCompare(b.error)),

@@ -48,3 +48,14 @@ test("a later failure is distinct from returning and losing a write is visible",
   after[0].descriptor = "(I)V";
   expect(() => compare(before, after)).toThrow();
 });
+
+test("first observed initializer per caller is distinct from overlapping owner counts", () => {
+  const rows = attempts(evidence, selected);
+  const result = platformErrors("1\tOne\tjava/io/WinNTFileSystem\tmissing\n" +
+    "1\tOne\tjava/util/Locale\tmissing\n1\tOther\tjava/io/WinNTFileSystem\tmissing\n" +
+    "2\tTwo\tjava/util/Locale\tmissing\n2\tTwo\torg/example/Library\tfailed\n", rows);
+  expect(result.byOwner).toEqual({windows:1, otherJdk:2, libraries:1});
+  expect(result.returnedWithoutInitError).toBe(1);
+  expect(result.first).toEqual([{error:"java/io/WinNTFileSystem: missing", jars:[1]},
+    {error:"java/util/Locale: missing", jars:[2]}]);
+});

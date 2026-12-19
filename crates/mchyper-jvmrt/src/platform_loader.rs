@@ -161,6 +161,13 @@ pub struct PlatformClassIndex {
 }
 
 impl PlatformClassIndex {
+    /// The JDK supplying platform classes takes precedence over a different
+    /// Java installation used to build or inspect the pack.
+    pub(crate) fn java_home(&self) -> Option<&Path> {
+        let base = self.jar_paths.iter().find(|p| p.ends_with("jmods/java.base.jmod"))?;
+        base.parent()?.parent()
+    }
+
     /// Recursively finds `.jar` and `.jmod` files under `dirs` (earlier
     /// directories take precedence when the same internal class name
     /// appears more than once) and indexes every class from ZIP central

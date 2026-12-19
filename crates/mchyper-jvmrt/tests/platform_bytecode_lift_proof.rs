@@ -409,6 +409,165 @@ impl Drop for TempTree {
     }
 }
 
+#[test]
+#[ignore = "set MCHYPER_JDK to a JDK with javac"]
+fn real_service_loader_matches_selected_jdk() {
+    let home = PathBuf::from(std::env::var_os("MCHYPER_JDK").unwrap());
+    let temp = TempTree::new("services");
+    let source = temp.path().join("ServiceCalls.java");
+    std::fs::write(&source, r#"
+import java.util.*;
+public class ServiceCalls {
+    @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
+    public @interface Setting {
+        String name() default "";
+        boolean enabled() default true;
+    }
+    @Setting private int amount = 73;
+    @Setting(name="custom", enabled=false) public String title = "original";
+    public static int fields() throws ReflectiveOperationException {
+        ServiceCalls obj = new ServiceCalls();
+        var count = ServiceCalls.class.getDeclaredField("amount");
+        count.setAccessible(true);
+        var a = count.getAnnotation(Setting.class);
+        if (!a.name().isBlank() || !a.enabled() || a.annotationType() != Setting.class) return -1;
+        if ((int)count.get(obj) != 73) return -2;
+        obj.amount = 81;
+        var title = ServiceCalls.class.getDeclaredField("title");
+        var b = title.getAnnotation(Setting.class);
+        if (b.enabled() || !b.name().equals("custom") || title.get(obj) != obj.title) return -3;
+        if (ServiceCalls.class.getDeclaredField("made").getAnnotation(Setting.class) != null) return -4;
+        return (int)count.get(obj);
+    }
+    public interface Service { int value(); }
+    public interface Empty {}
+    public interface Broken {}
+    public interface Missing {}
+    static int made;
+    public static class First implements Service {
+        final int id;
+        public First() { id = ++made; }
+        public int value() { return id; }
+    }
+    public static class Second implements Service {
+        public Second() { made += 10; }
+        public int value() { return 10; }
+    }
+    public static class Fails implements Broken {
+        public Fails() { made += 100; throw new IllegalStateException(); }
+    }
+    public static int run() {
+        var loader = ServiceLoader.load(Service.class);
+        var provider = loader.stream().findFirst().get();
+        if (provider.type() != First.class || made != 0) return -1;
+        var a = provider.get();
+        var b = provider.get();
+        if (a == b || a.value() != 1 || b.value() != 2) return -2;
+        var it = loader.iterator();
+        if (!it.hasNext() || made != 2) return -3;
+        var first = loader.findFirst().get();
+        if (first != it.next() || first.value() != 3) return -4;
+        if (it.next().value() != 10 || it.hasNext() || made != 13) return -5;
+        var all = loader.stream().map(ServiceLoader.Provider::get).toList();
+        if (all.size() != 2 || all.get(0).value() != 14 || made != 24) return -6;
+        if (ServiceLoader.load(Empty.class).findFirst().isPresent()) return -7;
+        try { ServiceLoader.load(Missing.class).findFirst(); return -8; }
+        catch (ServiceConfigurationError expected) {}
+        try { ServiceLoader.load(Broken.class).findFirst(); return -9; }
+        catch (ServiceConfigurationError expected) { return made; }
+    }
+    public static void main(String[] args) throws ReflectiveOperationException {
+        System.out.println(fields());
+        System.out.println(run());
+    }
+}"#).unwrap();
+    let tool = |name: &str| {
+        home.join("bin")
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    };
+    assert!(
+        std::process::Command::new(tool("javac"))
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let classes = [
+        "ServiceCalls",
+        "ServiceCalls$Setting",
+        "ServiceCalls$First",
+        "ServiceCalls$Second",
+        "ServiceCalls$Service",
+        "ServiceCalls$Empty",
+        "ServiceCalls$Broken",
+        "ServiceCalls$Missing",
+        "ServiceCalls$Fails",
+    ]
+    .map(|name| format!("{name}.class"));
+    let mut entries: Vec<_> = classes
+        .iter()
+        .map(|name| {
+            (
+                name.as_str(),
+                std::fs::read(temp.path().join(name)).unwrap(),
+                0,
+            )
+        })
+        .collect();
+    entries.extend([
+        (
+            "META-INF/services/ServiceCalls$Service",
+            b"ServiceCalls$First\nServiceCalls$First # duplicate\nServiceCalls$Second\n".to_vec(),
+            0,
+        ),
+        (
+            "META-INF/services/ServiceCalls$Broken",
+            b"ServiceCalls$Fails\n".to_vec(),
+            0,
+        ),
+        (
+            "META-INF/services/ServiceCalls$Missing",
+            b"AbsentProvider\n".to_vec(),
+            0,
+        ),
+    ]);
+    let jar = temp.path().join("services.jar");
+    write_jar(&jar, &entries);
+    let output = std::process::Command::new(tool("java"))
+        .arg("-cp")
+        .arg(&jar)
+        .arg("ServiceCalls")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["81", "124"]
+    );
+    let mut loader = ModClassLoader::new();
+    register_default_mod_shims(&mut loader);
+    loader.set_application_index(Arc::new(PlatformClassIndex::from_jars(vec![jar])));
+    loader.set_platform_index(Arc::new(PlatformClassIndex::from_jars(vec![
+        home.join("jmods/java.base.jmod"),
+    ])));
+    let mut rt = McRuntime::new();
+    let fields = loader
+        .invoke_static("ServiceCalls", "fields", "()I", &[], &mut rt)
+        .unwrap();
+    assert_eq!(fields, Some(JValue::I32(81)));
+    let result = loader
+        .invoke_static("ServiceCalls", "run", "()I", &[], &mut rt)
+        .unwrap();
+    assert_eq!(result, Some(JValue::I32(124)));
+}
+
 // ---------- proofs ----------
 
 #[test]
@@ -549,6 +708,42 @@ public class FileCalls {
         var file = new File(path);
         return file.getPath();
     }
+    public static String joined(String path) {
+        String a = new File(new File(path), "folder/file.cfg").getPath();
+        String b = new File(path, "folder/file.cfg").getPath();
+        if (!a.equals(b)) throw new AssertionError();
+        return a;
+    }
+    public static String locale(String ignored) {
+        return java.util.Locale.getDefault().toLanguageTag();
+    }
+    public static String directories(String root) throws java.io.IOException {
+        var folder = java.nio.file.Path.of(root, "sub");
+        var file = new File(root, "sub");
+        if (file.exists() || java.nio.file.Files.exists(folder)) throw new AssertionError();
+        if (java.nio.file.Files.createDirectory(folder) != folder) throw new AssertionError();
+        if (!file.exists() || !file.isDirectory() || !java.nio.file.Files.isDirectory(folder))
+            throw new AssertionError();
+        try { java.nio.file.Files.createDirectory(folder); throw new AssertionError(); }
+        catch (java.nio.file.FileAlreadyExistsException expected) {}
+        File child = new File(file, "nested");
+        if (!child.mkdir() || child.mkdir() || !java.nio.file.Files.exists(folder.resolve("nested")))
+            throw new AssertionError();
+        if (!new File(file, "../sub/nested").getCanonicalPath().equals(child.getPath()))
+            throw new AssertionError();
+        return "created";
+    }
+    public static String constructed(String ignored) {
+        String text = "caf\u00e9.\u03bb.\ud83c\udf0d";
+        char[] units = new char[text.length() + 1];
+        text.getChars(0, text.length(), units, 1);
+        String value = new String(units, 1, text.length());
+        units[1] = 'X';
+        if (!value.equals(text) || value == text || !value.replace(".", "-").equals("caf\u00e9-\u03bb-\ud83c\udf0d"))
+            throw new AssertionError();
+        try { new String(units, 2, text.length()); throw new AssertionError(); }
+        catch (StringIndexOutOfBoundsException expected) { return "copied"; }
+    }
     public static String property(String key) {
         var properties = System.getProperties();
         if (properties != System.getProperties()) throw new AssertionError();
@@ -560,13 +755,40 @@ public class FileCalls {
             throw new AssertionError();
         return value;
     }
-    public static void main(String[] args) {
+    public static void main(String[] args) throws java.io.IOException {
         System.out.println(supplied("probe"));
-        for (String key : new String[]{"file.separator", "path.separator", "user.dir"})
+        System.out.println(joined("config"));
+        System.out.println(constructed("probe"));
+        for (String key : args[0].split(","))
             System.out.println(property(key));
-        for (String path : args) System.out.println(normalized(path));
+        System.out.println(locale("probe"));
+        if (!args[1].isEmpty()) System.out.println(directories(args[1]));
+        for (int i = 2; i < args.length; i++) System.out.println(normalized(args[i]));
     }
 }"#).unwrap();
+    let mut keys = vec![
+        "file.separator",
+        "path.separator",
+        "user.dir",
+        "java.home",
+        "java.version",
+        "java.specification.version",
+        "user.home",
+        "user.name",
+        "java.io.tmpdir",
+    ];
+    if cfg!(windows) {
+        keys.extend([
+            "os.name",
+            "os.version",
+            "os.arch",
+            "file.encoding",
+            "native.encoding",
+            "sun.jnu.encoding",
+            "user.language",
+            "user.country",
+        ]);
+    }
     let paths = [
         "config",
         "config//server/",
@@ -588,6 +810,12 @@ public class FileCalls {
         .arg("-cp")
         .arg(temp.path())
         .arg("FileCalls")
+        .arg(keys.join(","))
+        .arg(if cfg!(windows) {
+            temp.path().to_str().unwrap()
+        } else {
+            ""
+        })
         .args(paths)
         .output()
         .unwrap();
@@ -611,10 +839,17 @@ public class FileCalls {
         .define_class_bytes(&std::fs::read(temp.path().join("FileCalls$Provider.class")).unwrap())
         .unwrap();
     let mut rt = McRuntime::new();
-    for (method, input) in [("supplied", "probe")]
-        .into_iter()
-        .chain(["file.separator", "path.separator", "user.dir"].map(|k| ("property", k)))
-        .chain(paths.map(|p| ("normalized", p)))
+    loader.use_isolated_game_directory(temp.path().to_owned());
+    for (method, input) in [
+        ("supplied", "probe"),
+        ("joined", "config"),
+        ("constructed", "probe"),
+    ]
+    .into_iter()
+    .chain(keys.into_iter().map(|k| ("property", k)))
+    .chain([("locale", "probe")])
+    .chain(cfg!(windows).then(|| ("directories", temp.path().to_str().unwrap())))
+    .chain(paths.map(|p| ("normalized", p)))
     {
         let arg = JValue::Ref(rt.heap.alloc_string(input.to_owned()));
         let result = loader
@@ -635,7 +870,12 @@ public class FileCalls {
             .as_ref()
             .unwrap();
         let actual = rt.heap.java_string(result).unwrap();
-        assert_eq!(Some(actual), expected.next(), "{method}({input})");
+        assert_eq!(
+            Some(actual),
+            expected.next(),
+            "{method}({input}), {:?}",
+            loader.platform_init_errors()
+        );
     }
     assert!(expected.next().is_none());
     assert!(
@@ -879,13 +1119,23 @@ fn earlier_directory_wins_on_duplicate_classes() {
     // The pack selected only b.jar. Even a conflicting sibling must stay invisible.
     write_jar(
         &second_dir.join("a-disabled.jar"),
-        &[("org/example/Pick.class", class_with_const("org/example/Pick", 33), 0)],
+        &[(
+            "org/example/Pick.class",
+            class_with_const("org/example/Pick", 33),
+            0,
+        )],
     );
     let selected = PlatformClassIndex::from_jars(vec![second_dir.join("b.jar")]);
     let mut session = ModClassLoader::new();
     session.set_application_index(Arc::new(selected));
     assert_eq!(
-        session.invoke_static("org/example/Pick", "pick", "()I", &[], &mut McRuntime::new()),
+        session.invoke_static(
+            "org/example/Pick",
+            "pick",
+            "()I",
+            &[],
+            &mut McRuntime::new()
+        ),
         Ok(Some(JValue::I32(22)))
     );
 }
@@ -1122,7 +1372,10 @@ fn resilient_platform_clinit_continues_to_pure_static_helper() {
         strict.is_err(),
         "explicit mod class <clinit> failure must propagate"
     );
-    assert_eq!(lazy, strict, "lazy mod code must propagate the same failure");
+    assert_eq!(
+        lazy, strict,
+        "lazy mod code must propagate the same failure"
+    );
     assert!(application.platform_init_errors().is_empty());
 }
 
@@ -1326,7 +1579,9 @@ fn real_joml_and_minecraft_pure_java_bytecode_lifts_with_zero_manual_shims() {
     assert!(shim_count >= 100);
     let keys = loader.registered_shim_keys();
     assert!(
-        !keys.iter().any(|(owner, _, _)| owner == "org/joml/Vector3f"),
+        !keys
+            .iter()
+            .any(|(owner, _, _)| owner == "org/joml/Vector3f"),
         "org/joml/Vector3f must have zero manual shims"
     );
     assert!(
@@ -1623,7 +1878,9 @@ fn real_vec3_and_aabb_bytecode_lifts_with_zero_manual_shims() {
         "new Vec3(3,4,0).add(1,0,0).x() = {added_x}, expected 4.0"
     );
     assert!(
-        loader.loaded_class("net/minecraft/world/phys/Vec3").is_some(),
+        loader
+            .loaded_class("net/minecraft/world/phys/Vec3")
+            .is_some(),
         "Vec3 was lifted from the real jar"
     );
 
@@ -1674,7 +1931,9 @@ fn real_vec3_and_aabb_bytecode_lifts_with_zero_manual_shims() {
         "new AABB(0,0,0,2,3,4).inflate(1.0).getXsize() = {inflated_xsize}, expected 4.0"
     );
     assert!(
-        loader.loaded_class("net/minecraft/world/phys/AABB").is_some(),
+        loader
+            .loaded_class("net/minecraft/world/phys/AABB")
+            .is_some(),
         "AABB was lifted from the real jar"
     );
     eprintln!(
