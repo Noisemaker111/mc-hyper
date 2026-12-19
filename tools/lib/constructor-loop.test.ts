@@ -81,6 +81,18 @@ test("read a real report shape and reject mismatched pins or incomplete results"
     const transformed = await loadRun(root);
     const args = replayArgs(transformed,losses(base,last),"index");
     expect(args.slice(3,6)).toEqual(["--execute-enums","--enum-proof",root]);
+    const patchedGame = {path:"patched game.jar",digest:sha("patch"),owners:["game/Support"]};
+    const patched = {...report,execution:"enums",transformation:{...transformation,patchHash:patchedGame.digest},
+      support:patchedGame.owners,patchedGame};
+    await put("report.json",JSON.stringify(patched));
+    await put("patched-game.tsv",[patchedGame.digest,patchedGame.path,"game/Other"].join("\t"));
+    await expect(loadRun(root)).rejects.toThrow("Changed patched game selection");
+    await put("patched-game.tsv",[patchedGame.digest,patchedGame.path,...patchedGame.owners].join("\t"));
+    expect(replayArgs(await loadRun(root),losses(base,last),"index").slice(6,10))
+      .toEqual(["--patched-game",patchedGame.path,"--support-class","game/Support"]);
+    await put("report.json",JSON.stringify({...patched,transformation}));
+    await expect(loadRun(root)).rejects.toThrow("Incorrect patched game pin");
+    await put("report.json",JSON.stringify(patched));
     await put("enum.class","changed");
     await expect(loadRun(root)).rejects.toThrow("Changed transformed enum");
     await put("attempts.tsv","");

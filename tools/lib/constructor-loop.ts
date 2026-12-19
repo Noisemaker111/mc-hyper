@@ -42,9 +42,15 @@ export async function loadRun(dir: string) {
   } else {
     assert(!await Bun.file(join(dir, "enum.tsv")).exists(), "Missing transformation receipt");
   }
+  const patch: {path:string, digest:string, owners:string[]} | undefined = report.patchedGame;
+  if (patch) {
+    assert(patch.path && patch.digest && patch.digest === transformation?.patchHash, "Incorrect patched game pin");
+    assert(patch.owners.length && patch.owners.every(n => report.support.includes(n)), "Unexpected patched class");
+    assert.equal(await read("patched-game.tsv"), [patch.digest,patch.path,...patch.owners].join("\t"), "Changed patched game selection");
+  } else assert(!await Bun.file(join(dir,"patched-game.tsv")).exists(), "Missing patched game receipt");
   return {
     dir, rows, errors, inputs, libraries, declarations, stats, suppressed, families:result.families,
-    mode: {interpreter: !!report.interpreter, execution: report.execution ?? "declarations",
+    mode: {interpreter: !!report.interpreter, execution: report.execution ?? "declarations", ...(patch && {patch}),
       support: (report.support ?? []) as string[], ...(transformation && {enumDigest: transformation.classDigest as string})},
     focused: !!(report.smoke || report.focus || report.initializer || report.groupSummary),
   };
@@ -106,6 +112,7 @@ export function replayArgs(run: Pick<Run,"mode"|"dir">, diff: ReturnType<typeof 
   return [demand, "--compare", run.dir, ...(run.mode.interpreter ? ["--interpreter"] : []),
     ...(run.mode.execution === "enums" ? ["--execute-enums"] : []),
     ...(run.mode.enumDigest ? ["--enum-proof", run.dir] : []),
+    ...(run.mode.patch ? ["--patched-game", run.mode.patch.path] : []),
     ...run.mode.support.flatMap(name => ["--support-class", name]),
     ...[...patterns].flatMap(cause => ["--match", cause])];
 }

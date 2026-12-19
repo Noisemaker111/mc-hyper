@@ -5,7 +5,8 @@ import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { exec, finding, main, need, step, verify } from "../lib/run";
 import { loadRun } from "./lib/constructor-loop";
-import { attempts, compare, declarationLookup, selectGroup, formatProgress, platformErrors, progress, startupSummary, summarize, verifyArchives, type Attempt } from "./lib/constructor-results";
+import { zipEntries } from "./lib/jar";
+import { attempts, compare, declarationLookup, missingClasses, selectGroup, formatProgress, platformErrors, progress, startupSummary, summarize, verifyArchives, type Attempt } from "./lib/constructor-results";
 
 const root = resolve(import.meta.dir, "..");
 const read = (dir: string, file: string) => Bun.file(join(dir, file)).text();
@@ -14,6 +15,7 @@ const lines = (text: string) => text.split(/\r?\n/).filter(Boolean);
 
 await main("pack-blockers", async args => {
   const {positionals, values} = parseArgs({args, allowPositionals: true, options: {
+    "patched-game": {type:"string"}, "extend-missing": {type:"boolean"},
     "enum-proof": {type:"string"}, interpreter: {type:"boolean"}, "support-class": {type:"string", multiple:true}, "execute-enums": {type:"boolean"},
     match: {type:"string", multiple:true}, enums: {type:"boolean"}, plan: {type:"boolean"},
     "same-mode":{type:"boolean"}, "reset-mode":{type:"boolean"},
@@ -21,13 +23,13 @@ await main("pack-blockers", async args => {
     launcher: {type:"string"}, focus: {type:"string"}, declarations: {type:"string"}, initializer: {type:"string"},
   }});
   await need("one api-demand run", () => positionals.length === 1 ||
-    "bun tools/pack-blockers.ts DEMAND [--launcher VERSION.json] [--interpreter] [--execute-enums [--enum-proof RUN] [--support-class INTERNAL_NAME]...] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--same-mode | --reset-mode] [--focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
+    "bun tools/pack-blockers.ts DEMAND [--launcher VERSION.json] [--extend-missing] [--patched-game JAR] [--interpreter] [--execute-enums [--enum-proof RUN] [--support-class INTERNAL_NAME]...] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--same-mode | --reset-mode] [--focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
   const previous = values.compare && resolve(values.compare);
   const grouped = !!(values.enums || values.match);
   const focused = !!(values.focus || values.initializer || grouped);
   if (focused) assert(previous && !values.smoke && [values.focus, values.initializer, grouped].filter(Boolean).length === 1,
     "Use --compare and one selection mode without --smoke");
-  const saved = previous && (focused || values["same-mode"]) ? await loadRun(previous) : undefined;
+  const saved = previous && (focused || values["same-mode"] || values["extend-missing"] || values["patched-game"]) ? await loadRun(previous) : undefined;
   if (saved) assert(!saved.focused, "Use a complete, unfiltered comparison as the baseline");
   if (values["same-mode"] || values["reset-mode"])
     assert(previous && !values.plan && !(values["same-mode"] && values["reset-mode"]),
@@ -41,7 +43,19 @@ await main("pack-blockers", async args => {
     console.log("Reusing saved execution settings", inherit.execution, inherit.support.length, "support classes");
   }
   const execution = values["execute-enums"] || inherit?.execution === "enums" ? "enums" : undefined;
+  const patch = values["patched-game"] ? resolve(values["patched-game"]) : inherit?.patch?.path;
+  if (values["patched-game"]) assert(!values.plan && !values["same-mode"] && !values["reset-mode"],
+    "Patched game is an execution change");
   const support = [...new Set(values["support-class"] ?? inherit?.support ?? [])];
+  if (values["extend-missing"]) {
+    assert(saved && inherit && execution && !values["same-mode"] && !values.smoke,
+      "Use --extend-missing with --compare and an existing game execution baseline");
+    const [digest, file] = saved.declarations.trimEnd().split("\t");
+    const lookup = declarationLookup(await Bun.file(file).bytes(), digest);
+    const additions = missingClasses(saved.rows, lookup).filter(n => !support.includes(n));
+    assert(additions.length, "No new missing classes in pinned game");
+    support.push(...additions);
+  }
   assert(support.every(s => /^[\w$]+(?:\/[\w$]+)*$/.test(s)) && (!support.length || execution),
     "Use --support-class with an internal class name and --execute-enums");
   const enumProof = values["enum-proof"] ? resolve(values["enum-proof"]) : inherit?.enumDigest ? previous : undefined;
@@ -177,6 +191,20 @@ await main("pack-blockers", async args => {
     await Bun.write(join(out, "enum.tsv"), [owner, classDigest].join("\t"));
     console.log("Verified transformed enum", owner, classDigest);
   }
+  let patchedGame;
+  if (patch) {
+    assert(transformation?.patchHash && support.length, "Patched support requires a pinned loader proof and support classes");
+    const bytes = await Bun.file(patch).bytes();
+    const digest = sha(bytes);
+    assert.equal(digest, transformation.patchHash, "Changed patched game archive");
+    const entries = new Set(zipEntries(Buffer.from(bytes)).map(e => e.name));
+    const owners = support.filter(name => entries.has(name + ".class"));
+    assert(owners.length, "No selected classes in patched game");
+    patchedGame = {path:patch, digest, owners};
+    if (inherit?.patch && !values["extend-missing"]) assert.deepEqual(patchedGame, inherit.patch, "Changed patched class selection");
+    console.log("Patched game support", owners);
+    await Bun.write(join(out, "patched-game.tsv"), [digest, patch, ...owners].join("\t"));
+  }
   const sources = [
     join(process.env.MMT_ROOT ?? resolve(root, "../modding-accelerator"), "bench/oracle/parity/ApiDemand.java"),
     join(root, "tools/parity/ModConstructors.java"),
@@ -230,7 +258,8 @@ await main("pack-blockers", async args => {
     return candidates;
   });
   await Bun.write(join(out, "selected.tsv"), selected.join("\n") + "\n");
-  await step("run isolated constructors", () => exec(["cargo", "test", "--locked", "-p", "mchyper-server", "--lib",
+  const guard = process.platform === "win32" ? ["python", join(root, "tools/constructor-job.py")] : [];
+  await step("run isolated constructors", () => exec([...guard, "cargo", "test", "--locked", "-p", "mchyper-server", "--lib",
     "--", "--exact", "mod_be_ticker::constructor_probe::isolated_constructors", "--ignored", "--nocapture"],
     {cwd:root, inheritOutput:process.platform === "win32", env:{MCHYPER_PROBE_DIR:out, MCHYPER_INTERPRET_PROBE:values.interpreter ? "1" : "0", RUST_MIN_STACK:"33554432"}}));
   const output = await read(out, "attempts.tsv");
@@ -262,7 +291,7 @@ await main("pack-blockers", async args => {
   const {families} = report;
   await Bun.write(join(out, "report.json"), JSON.stringify({...report, progress:totals, previousProgress, suppressed, smoke:!!values.smoke,
     attemptsDigest:sha(output), initializersDigest:sha(initializers), allAttemptsClean:summary.clean,
-    groupSummary, interpreter:!!values.interpreter, execution, support, transformation, initializer:values.initializer,
+    groupSummary, interpreter:!!values.interpreter, execution, support, transformation, patchedGame, initializer:values.initializer,
     focus:values.focus, declarationDigest, inputDigest:sha(manifest), libraryDigest:sha(await read(out, "libraries.tsv"))}, null, 2));
   console.log(focused || values.smoke ? "Selected subset only" : "Isolated constructor results");
   console.log(summary.text);

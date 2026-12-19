@@ -287,6 +287,18 @@ export function compare(before: Attempt[], after: Attempt[], errors?: {before:st
   };
 }
 
+// One diagnostic expansion at a time. A missing member is not evidence that
+// the entire owner should replace an existing runtime implementation.
+export function missingClasses(rows: Attempt[], lookup: (owner:string) => {name:string} | undefined) {
+  const owners = new Set<string>();
+  for (const row of rows) {
+    if (row.status !== "failed") continue;
+    const name = /^class not found: ([\w$]+(?:\/[\w$]+)+)$/.exec(row.error)?.[1];
+    if (name && lookup(name)?.name === name) owners.add(name);
+  }
+  return [...owners].sort();
+}
+
 // Only classify the compiler-generated enum surface after checking both the
 // owner and the exact member against the pinned, non-executable declarations.
 type Declaration = Pick<ClassFile, "name" | "access" | "superName" | "fields" | "methods">;

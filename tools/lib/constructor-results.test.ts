@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { attempts, compare, declarationLookup, enumMember, selectGroup, formatProgress, platformErrors, progress, startupSummary, summarize, verifyArchives } from "./constructor-results";
+import { attempts, compare, declarationLookup, enumMember, missingClasses, selectGroup, formatProgress, platformErrors, progress, startupSummary, summarize, verifyArchives } from "./constructor-results";
 
 const selected = ["1\tOne", "1\tOther", "2\tTwo", "3\tThree", "3\tExtra", "4\tClient"];
 const first = "method not found: api/Shared.read(I)V";
@@ -151,6 +151,14 @@ test("group replay takes an ordered union across terminal and initializer errors
   expect(() => selectGroup(rows, errors, ["missing", "typo"])).toThrow("typo");
   expect(() => selectGroup(rows, errors, [""])).toThrow("Empty");
   expect(() => selectGroup(rows, "4\tClient\tLib\tmissing", ["missing"])).toThrow("unattempted");
+});
+
+test("missing class expansion needs exact names and keeps member misses and absent providers out", () => {
+  const rows = attempts(evidence.replaceAll(first, "class not found: api/Outer$Builder")
+    .replace(overload, "class not found: missing/Other"),selected);
+  expect(missingClasses(rows, name => name.startsWith("api/") ? {name} : undefined)).toEqual(["api/Outer$Builder"]);
+  expect(missingClasses(rows, () => ({name:"wrong/Name"}))).toEqual([]);
+  expect(missingClasses(attempts(evidence, selected), name => ({name}))).toEqual([]);
 });
 
 test("enum group verifies the actual field, method, flags and declaring class", () => {

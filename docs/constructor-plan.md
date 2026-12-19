@@ -34,3 +34,12 @@ The baseline covers 447/494 jars and 471/562 candidate entries. Of the other ent
 * Compare the same caller identities. Inspect every loss of a clean return, initializer transition and changed registration. An error that moves later is a separate outcome. For conditional writes, run with the provider present and absent. The saved comparison includes a recipe serializer guarded by an optional provider. Use the ordered MMT transcript to detect duplicate events that the normalized registration snapshot cannot show.
 * After a batch, run all selected entries once, including prior successes. Report clean returns out of attempted constructors, jars with every attempt clean out of tested jars, and total archive coverage. Keep the complete run as the next reference only after reviewing regressions.
 * Verify matching MMT fingerprints, real registry payloads and save round-trips. Confirm the registered change through desktop play and stock recovery before making any drop-in or performance claim.
+
+## Test a loader-patched game archive
+
+Use a completed enum run with the MMT transformation receipt for this exact installation. Run `bun tools/pack-blockers.ts INDEX --compare BASE --extend-missing --patched-game JAR --match "class not found: net/minecraft/"` for the first focused experiment. Omit the match to check all entries. Use the same base without the two execution changes and with `--same-mode` to separate code changes from additional inputs.
+
+* `--extend-missing` adds one set of direct missing class owners from the full baseline. Each owner must exist under its exact internal name in the pinned named game. A missing method or field does not activate an entire class.
+* `--patched-game` takes the jar whose SHA-256 is pinned in the MMT enum receipt. Selected support classes present in that archive use its bytecode. Others still come from the mapped game. Transformed enum bytes remain separate. This tests a client patch as a diagnostic input. Never infer server distribution parity from this result.
+* A saved comparison carries the exact patched owner list and path into subsequent focused replays. Changing the jar fails before execution. Review moved failures, initializer transitions and removed writes even when the number of returns increases.
+* Windows uses Python 3 to limit the constructor job to 6 GiB committed memory. On abort, inspect `active-*.tsv` in the evidence directory. These identify unfinished callers only. Never use an incomplete directory as a baseline.

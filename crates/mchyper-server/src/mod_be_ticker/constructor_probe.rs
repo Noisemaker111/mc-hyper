@@ -67,16 +67,35 @@ fn isolated_constructors() {
         let extra = root.join("support-classes.txt");
         if extra.exists() {
             let source = declarations.as_ref().unwrap();
+            // Only the explicitly selected classes can use loader-patched
+            // bytecode. Do not promote the entire jar to the class path.
+            let patch = root.join("patched-game.tsv");
+            let mut patched = std::collections::BTreeMap::new();
+            if patch.exists() {
+                let pin = fs::read_to_string(patch).unwrap();
+                let mut parts = pin.split('\t');
+                let digest = parts.next().unwrap();
+                let path = PathBuf::from(parts.next().unwrap());
+                assert_eq!(mchyper_mmt::sha256_hex(&fs::read(&path).unwrap()), digest);
+                let provider = PlatformClassIndex::from_jars(vec![path]);
+                for name in parts {
+                    let bytes = provider.load_class_bytes(name).expect("missing patched class");
+                    assert!(patched.insert(name.to_owned(), bytes).is_none());
+                }
+                assert!(!patched.is_empty());
+            }
             for name in fs::read_to_string(extra).unwrap().lines() {
                 assert!(
                     !index.contains(name) && !platform.contains(name),
                     "duplicate provider {name}"
                 );
-                let bytes = source
-                    .load_class_bytes(name)
+                let bytes = patched
+                    .remove(name)
+                    .or_else(|| source.load_class_bytes(name))
                     .unwrap_or_else(|| panic!("missing {name}"));
                 support.push((name.to_owned(), bytes));
             }
+            assert!(patched.is_empty(), "unexpected patched classes");
         }
     }
     let support = support.as_slice();
@@ -119,14 +138,19 @@ fn isolated_constructors() {
     let mut initializers = vec![String::new(); lines.len()];
     thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::channel();
-        for _ in 0..workers {
+        for worker in 0..workers {
             let send = send.clone();
+            let active = root.join(format!("active-{worker}.tsv"));
             let (lines, next, fresh) = (&lines, &next, &fresh);
             scope.spawn(move || {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(line) = lines.get(i) else { break };
+                    // An abort must leave the active callers identifiable.
+                    // Only a complete run publishes attempts and initializer data.
+                    fs::write(&active, line).unwrap();
                     send.send((i, probe(line, fresh()))).unwrap();
+                    fs::remove_file(&active).unwrap();
                 }
             });
         }
