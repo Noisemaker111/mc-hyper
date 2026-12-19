@@ -99,7 +99,15 @@ public final class ApiDemand {
     final Set<String> duplicates = new TreeSet<>();
     long handles, bootstraps, calls, fields;
 
+    interface CallVisitor {
+        void visit(String owner, String method, String op, String target);
+    }
+
     void read(Path cache, int jar, Writer callbacks) throws IOException {
+        read(cache, jar, callbacks, (owner, method, op, target) -> {});
+    }
+
+    void read(Path cache, int jar, Writer callbacks, CallVisitor visitor) throws IOException {
         try (var in = new DataInputStream(new BufferedInputStream(new GZIPInputStream(Files.newInputStream(cache))))) {
             for (String owner; !(owner = safe(in.readUTF())).isEmpty();) {
                 var parents = new ArrayList<String>();
@@ -116,6 +124,7 @@ public final class ApiDemand {
                     var seen = new HashSet<String>();
                     for (String op; !(op = in.readUTF()).isEmpty();) {
                         String target = safe(in.readUTF());
+                        visitor.visit(owner, method, op, target);
                         if (op.startsWith("HANDLE_") || op.equals("BOOTSTRAP")) {
                             callbacks.write(jar + "\t" + owner + "." + method + "\t" + op + "\t" + target + "\n");
                             if (op.equals("BOOTSTRAP")) bootstraps++; else handles++;

@@ -1,5 +1,6 @@
 // Compare original class bodies in Java and the Rust loader with failing controls.
 import { indexDemand } from "./api-demand.ts";
+import { mmtNames } from "./parity/mmt-names.ts";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
@@ -19,6 +20,8 @@ function exec(...cmd: string[]) {
 const probes = ["DispatchFixture", "StateFixture", "IndexOfFixture"];
 exec("javac", "-d", classes, ...[...probes, "CompiledCalls", "IsolateCalls"].map(name => join(source, name + ".java")));
 const stacks = Bun.argv[2] === "--stacks";
+const predicates = stacks && Bun.argv[3] ? resolve(Bun.argv[3]) : null;
+let predicateCalls = 0;
 if (Bun.argv[2] && !stacks) {
   const side = Bun.argv[3];
   assert(side === "client" || side === "server", "bun tools/compiled-proof.ts RUN SIDE");
@@ -48,9 +51,22 @@ if (stacks) {
   const cp = [classes, named, resources, ...readdirSync(libs, {recursive:true})
     .filter(f => f.endsWith(".jar")).sort().map(f => join(libs, f))].join(delimiter);
   exec("javac", "-proc:none", "-cp", cp, "-d", classes, join(source, "StackFixture.java"));
-  exec("java", "-Xmx512m", "-cp", cp, "StackFixture");
+  if (predicates) {
+    const names = mmtNames(root, classes, "ApiDemand", "StackPredicates");
+    exec(...names.compile);
+    console.log(exec("java", "-cp", names.classpath, "StackPredicates", predicates).trim());
+    const bodies = (await Bun.file(join(run, "predicates.tsv")).text()).trim().split(/\r?\n/);
+    assert(bodies.length && bodies.every(line => /^predicate\d+\t[0-9a-f]{64}\t/.test(line)));
+    predicateCalls = bodies.length * 4;
+  }
+  exec("java", "-Xmx512m", "-cp", cp, "StackFixture", ...(predicates ? ["predicates.tsv"] : []));
+  const stockItems = await Bun.file(join(run, "items.txt")).text();
+  const bindings = join(root, "crates/mchyper-jvmrt/src/item_fields_1_21_1.txt");
+  assert(new Set(stockItems.trimEnd().split("\n")).size > 1, "Missing stock item identities");
+  assert.equal((await Bun.file(bindings).text()).replaceAll("\r\n", "\n"), stockItems,
+    "Stock item fields changed. Inspect " + join(run, "items.txt"));
   const calls = await Bun.file(join(run, "stack.tsv")).text();
-  assert.equal(calls.trimEnd().split("\n").length, 12);
+  assert.equal(calls.trimEnd().split("\n").length, 12 + predicateCalls);
   rows += calls;
   probes.push("StackFixture");
   await Bun.write(join(run, "origin.txt"), "named 1.21.1 " + hash);
@@ -145,6 +161,11 @@ if (stacks) await reject("wrong-stack", r => {
   r[4] = String(Number(r[4]) ^ 1);
   return true;
 }, /first mismatch/);
+if (predicates) await reject("wrong-predicate", r => {
+  if (r[0] !== "StackFixture$Predicates" || r[4] !== "1") return false;
+  r[4] = "0";
+  return true;
+}, /first mismatch/);
 if (probes.includes("Isolated")) await reject("wrong-receiver", r => {
   if (!r[5].startsWith("fields:")) return false;
   r[5] = r[5].replace(/=-?\d+/, n => "=" + (Number(n.slice(1)) ^ 1));
@@ -183,12 +204,13 @@ await Bun.write(join(full.out, "possible.tsv"), edges);
 console.log("Changed archive, overload, callback and stale-report controls passed");
 
 const receipt = {
-  side: stacks ? "stacks" : Bun.argv[3] ?? "fixtures", stockCalls: stock.length, fixtureCalls: lines.length - stock.length,
+  side: stacks ? "stacks" : Bun.argv[3] ?? "fixtures", stockCalls: stock.length, predicateCalls, fixtureCalls: lines.length - stock.length - predicateCalls,
   writersWithChanges: changes.size,
   oracleSha256: new Bun.CryptoHasher("sha256").update(rows).digest("hex"),
   bytecode: results[0], nativeFirst: results[1],
   controls: ["missing provider", "wrong return", "wrong exception", "wrong trace", "repeated comparison",
-    ...(stacks ? ["wrong stack"] : []), ...(stock.length ? ["wrong receiver"] : []), "changed hierarchy", "overload", "damaged report"],
+    ...(stacks ? ["wrong stack"] : []), ...(predicates ? ["wrong predicate"] : []), ...(stock.length ? ["wrong receiver"] : []), "changed hierarchy", "overload", "damaged report"],
 };
 await Bun.write(join(run, "replay.json"), JSON.stringify(receipt, null, 2));
-console.log("Verified", receipt.stockCalls, "stock calls and", receipt.writersWithChanges, "observed field writers");
+console.log("Verified", receipt.stockCalls, "stock integer calls,", receipt.predicateCalls,
+  "isolated item calls and", receipt.writersWithChanges, "observed field writers");

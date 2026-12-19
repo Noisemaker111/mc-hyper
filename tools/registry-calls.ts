@@ -1,5 +1,6 @@
 // Exercise compiled registry calls with stock MappedRegistry and both Rust executors.
 import assert from "node:assert/strict";
+import { mmtNames } from "./parity/mmt-names.ts";
 import { mkdirSync, mkdtempSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
@@ -71,19 +72,13 @@ async function generate() {
       "block.probe.switch":"Signal Block", "item.probe.other":"Signal Sheet",
     }));
     run(out, "jar", "cf", "placeable.jar", "fabric.mod.json", "assets", "proof/Placeable.class");
-    const mmt = resolve(root, "../modding-accelerator");
-    const port = join(mmt, "tools/port");
-    const source = [port, ...readdirSync(port, {recursive:true, withFileTypes:true})
-      .filter(e => e.isDirectory()).map(e => join(e.parentPath, e.name)),
-      ...["cli", "", "common"].map(p => join(mmt, "tools", p))];
-    const asm = join(mmt, "tools/perf/lib/*");
+    const names = mmtNames(root, out, "RegistryPack");
 
     const api = join(mappings, "fabric-api-0.116.18+1.21.1.jar");
     assert.equal(new Bun.CryptoHasher("sha256").update(await Bun.file(api).bytes()).digest("hex"),
       "1cb46442dda6d3be9979a2619610eb1c1f6641cd7ed7cb3eec058589ce9eed46");
-    run(out, "javac", "-proc:none", "-cp", asm, "-sourcepath", source.join(delimiter), "-d", out,
-      join(import.meta.dir, "parity/RegistryPack.java"), join(port,"names/VersionMap.java"), join(port,"names/ModNames.java"));
-    run(out, "java", "-cp", "." + delimiter + asm, "RegistryPack", "1.21.1", api);
+    run(out, ...names.compile);
+    run(out, "java", "-cp", names.classpath, "RegistryPack", "1.21.1", api);
     const wire = [".", "fabric-networking-api-v1.jar", "fabric-registry-sync-v0.jar", cp].join(delimiter);
     run(out, "javac", "-proc:none", "-cp", wire, "-d", out, join(import.meta.dir, "parity/RegistryPackets.java"));
     assert.equal(run(out, "java", "-cp", wire, "RegistryPackets").trim(), "fabric:registry/sync/complete");

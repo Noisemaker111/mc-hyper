@@ -1,7 +1,11 @@
+import java.lang.reflect.Modifier;
 import java.nio.file.Files;
+import java.util.IdentityHashMap;
+import java.util.TreeSet;
 import java.nio.file.Path;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 
@@ -11,6 +15,13 @@ public final class StackFixture {
     static int trace;
 
     public static int snapshot() { return trace; }
+
+    public static ItemStack consume(Item item, int count) {
+        var stack = new ItemStack(item, count);
+        stack.shrink(1);
+        trace = stack.getCount();
+        return stack;
+    }
 
     public static int spend(int n) {
         var stack = new ItemStack(Items.PAPER);
@@ -42,12 +53,43 @@ public final class StackFixture {
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+        // A field can have a distinct lazy handle only if stock actually
+        // publishes a unique, non-null item for it.
+        var byIdentity = new IdentityHashMap<Item, String>();
+        var fields = new TreeSet<String>();
+        for (var field : Items.class.getDeclaredFields()) {
+            int flags = field.getModifiers();
+            if (!Modifier.isPublic(flags) || !Modifier.isStatic(flags)
+                    || !Modifier.isFinal(flags) || field.getType() != Item.class) continue;
+            Item value = (Item)field.get(null);
+            if (value == null || byIdentity.put(value, field.getName()) != null)
+                throw new AssertionError("Missing or aliased item " + field);
+            fields.add(field.getName());
+        }
+        Files.writeString(Path.of("items.txt"), String.join("\n", fields) + "\n");
         var rows = new StringBuilder();
         for (String method : new String[]{"spend", "counted"}) {
             for (int n : new int[]{3, 1, 0, 65, -2, Integer.MAX_VALUE}) {
                 int result = method.equals("spend") ? spend(n) : counted(n);
                 rows.append("StackFixture\t").append(method).append("\t(I)I\t").append(n)
                     .append("\t").append(result).append("\ttrace:").append(trace).append('\n');
+            }
+        }
+        if (args.length > 0) {
+            var predicates = Class.forName("StackFixture$Predicates");
+            for (String origin : Files.readAllLines(Path.of(args[0]))) {
+                String id = origin.split("\t")[0];
+                for (String kind : new String[]{"match", "other"}) {
+                    var method = predicates.getMethod(id + kind, int.class);
+                    for (int count : new int[]{3, 1}) {
+                        int result = (int)method.invoke(null, count);
+                        if (result != (kind.equals("match") && count > 1 ? 1 : 0) || trace != count - 1)
+                            throw new AssertionError(origin + " " + kind + " " + count);
+                        rows.append(predicates.getName()).append('\t').append(method.getName())
+                            .append("\t(I)I\t").append(count).append('\t').append(result)
+                            .append("\ttrace:").append(trace).append('\n');
+                    }
+                }
             }
         }
         Files.writeString(Path.of("stack.tsv"), rows);
