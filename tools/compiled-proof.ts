@@ -3,7 +3,7 @@ import { indexDemand } from "./api-demand.ts";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
 const cache = join(root, ".runs");
@@ -18,7 +18,8 @@ function exec(...cmd: string[]) {
 }
 const probes = ["DispatchFixture", "StateFixture", "IndexOfFixture"];
 exec("javac", "-d", classes, ...[...probes, "CompiledCalls", "IsolateCalls"].map(name => join(source, name + ".java")));
-if (Bun.argv[2]) {
+const stacks = Bun.argv[2] === "--stacks";
+if (Bun.argv[2] && !stacks) {
   const side = Bun.argv[3];
   assert(side === "client" || side === "server", "bun tools/compiled-proof.ts RUN SIDE");
   const dir = resolve(Bun.argv[2]);
@@ -33,7 +34,27 @@ if (Bun.argv[2]) {
   console.log(exec("java", "-cp", classes, "IsolateCalls", input, classes).trim());
   probes.push("Isolated");
 }
-const rows = exec("java", "-cp", classes, "CompiledCalls", ...probes);
+let rows = exec("java", "-cp", classes, "CompiledCalls", ...probes);
+if (stacks) {
+  const game = join(homedir(), ".mmt/game/1.21.1");
+  const named = join(game, "minecraft-1.21.1-named.jar");
+  const hash = new Bun.CryptoHasher("sha256").update(await Bun.file(named).bytes()).digest("hex");
+  assert.equal(hash, "9bd927a24ab62f15caa9caa6db13d98317169100dc12595637cf93b7f83e7b3e");
+  const libs = join(game, "libraries");
+  // The remapped classes jar omits version.json and the bootstrap language bundle.
+  const resources = join(game, "client.jar");
+  assert.equal(new Bun.CryptoHasher("sha1").update(await Bun.file(resources).bytes()).digest("hex"),
+    "30c73b1c5da787909b2f73340419fdf13b9def88");
+  const cp = [classes, named, resources, ...readdirSync(libs, {recursive:true})
+    .filter(f => f.endsWith(".jar")).sort().map(f => join(libs, f))].join(delimiter);
+  exec("javac", "-proc:none", "-cp", cp, "-d", classes, join(source, "StackFixture.java"));
+  exec("java", "-Xmx512m", "-cp", cp, "StackFixture");
+  const calls = await Bun.file(join(run, "stack.tsv")).text();
+  assert.equal(calls.trimEnd().split("\n").length, 12);
+  rows += calls;
+  probes.push("StackFixture");
+  await Bun.write(join(run, "origin.txt"), "named 1.21.1 " + hash);
+}
 const lines = rows.trimEnd().split(/\r?\n/);
 const changes = new Set<string>();
 const stock = lines.filter(line => line.startsWith("Isolated\t"));
@@ -119,6 +140,11 @@ await reject("repeated-comparison", r => {
   r[5] = "trace:2";
   return true;
 }, /state mismatch/);
+if (stacks) await reject("wrong-stack", r => {
+  if (r[1] !== "spend" || r[3] !== "1") return false;
+  r[4] = String(Number(r[4]) ^ 1);
+  return true;
+}, /first mismatch/);
 if (probes.includes("Isolated")) await reject("wrong-receiver", r => {
   if (!r[5].startsWith("fields:")) return false;
   r[5] = r[5].replace(/=-?\d+/, n => "=" + (Number(n.slice(1)) ^ 1));
@@ -157,12 +183,12 @@ await Bun.write(join(full.out, "possible.tsv"), edges);
 console.log("Changed archive, overload, callback and stale-report controls passed");
 
 const receipt = {
-  side: Bun.argv[3] ?? "fixtures", stockCalls: stock.length, fixtureCalls: lines.length - stock.length,
+  side: stacks ? "stacks" : Bun.argv[3] ?? "fixtures", stockCalls: stock.length, fixtureCalls: lines.length - stock.length,
   writersWithChanges: changes.size,
   oracleSha256: new Bun.CryptoHasher("sha256").update(rows).digest("hex"),
   bytecode: results[0], nativeFirst: results[1],
   controls: ["missing provider", "wrong return", "wrong exception", "wrong trace", "repeated comparison",
-    ...(stock.length ? ["wrong receiver"] : []), "changed hierarchy", "overload", "damaged report"],
+    ...(stacks ? ["wrong stack"] : []), ...(stock.length ? ["wrong receiver"] : []), "changed hierarchy", "overload", "damaged report"],
 };
 await Bun.write(join(run, "replay.json"), JSON.stringify(receipt, null, 2));
 console.log("Verified", receipt.stockCalls, "stock calls and", receipt.writersWithChanges, "observed field writers");
