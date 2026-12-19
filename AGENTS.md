@@ -10,6 +10,7 @@ Run existing Java Edition mods on a Rust server. The player test is a change mad
 
 ## Find the first divergence
 
+- Check the T3 edit monitor's `.runs/edit-check-watch/latest.json` before launching another build. Start `bun run edit-check --watch` once per checkout if absent, or pass changed file paths to `bun run edit-check` for one check. A green retry after a failure stays suspect. See [edit feedback](docs/edit-check.md) for scope and logs.
 - Start with the player action. Use `bun tools/api-demand.ts JAR_OR_DIRECTORY` and group callers by shared behavior and distinct jars. Index unchanged inputs once. [Constructor selection](docs/constructor-plan.md) covers overlapping failures, hidden initializer errors and previously successful callers.
 - Use `bun tools/mmt-oracle.ts check` for one Java reference through the server interpreter, native execution and Horizon. For a smaller replay see [API comparisons](docs/api-parity.md). Preserve prior writes, callbacks and exceptions. Decide on fallback before entering the frame. Fail explicitly on a missing provider.
 - Test independent callers and a failing control. Keep unknown dispatch visible. Require a nonzero input, state change and output or save round trip in packet, opcode and runtime tests. Match bytecode, IR and JDK contracts structurally across mods. Keep the name guard in `tools/lib/map.test.ts`.

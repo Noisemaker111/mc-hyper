@@ -1,5 +1,13 @@
 # MC Hyper performance ledger
 
+## Feedback on save, 2026-12-19
+
+Use [edit checks](docs/edit-check.md) to separate binding mistakes, syntax errors, failed tests and missing infrastructure. A warm run on the Windows checkout scanned 142 class IDs and 654 literal Java bindings in 13 ms. Including syntax checks on the large shim file, the first test launched after 537 ms. This is time to start testing. A changed Rust library still requires compilation.
+
+One edited Bun test used to select an unrelated process-lifecycle suite by suffix. The broad command took 36.1 s including Compute. Passing the exact path took 1.75 s and ran the same intended assertion. The unrelated suite still runs when selected directly. The combined tool, focused test and JVM library check took 47.7 s before and 11.8 s after. Machine selection and build state can change those timings.
+
+Controls cover repeated direct writes and atomic replacements, overlapping edits, a changed failure on retry and a run reporting no tests. Rapid file events were unreliable with Bun on Linux. A persistent Node listener observed all 120 saves in each Windows and Linux stress run. Wait for its exit before removing temporary directories on Windows.
+
 ## Constructor regression review, 2026-12-19
 
 Five saved follow-ups took 0.658 s as separate CLI invocations and 0.162 s in one batch on Windows. The two interleaved trials ran single, batch, batch, single. Both batches matched the separate JSON reports for all five runs, including caller identities and missing registry entries. This measures local evidence review, including process launch. It excludes Rust builds, executing constructors and the time an agent takes to read the output.
