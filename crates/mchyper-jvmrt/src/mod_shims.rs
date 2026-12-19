@@ -7,6 +7,8 @@
 //! shared [`ShimState`] keyed by heap handle; strings live on the
 //! runtime heap as usual.
 
+mod location_methods;
+
 use crate::classloader::{
     ClassLoadError, ContextShimFn, ModClassLoader, SHIM_CLASS_BLOCK, SHIM_CLASS_BLOCK_ENTITY,
     SHIM_CLASS_BLOCK_POS, SHIM_CLASS_BLOCK_STATE, SHIM_CLASS_BOOLEAN,
@@ -4219,6 +4221,7 @@ fn register_default_mod_shims_with_state(
     });
 
     // ---- net/minecraft/resources/ResourceLocation ----
+    location_methods::register(loader, &state, &mut count);
     reg_ctx(loader, &state, &mut count, "net/minecraft/resources/ResourceLocation", "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", |loader, state, rt, args| {
         let namespace = str_arg(rt, args, 0)?;
         let path = str_arg(rt, args, 1)?;

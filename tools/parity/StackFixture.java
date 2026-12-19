@@ -85,6 +85,26 @@ public final class StackFixture {
              | (selected.key() == a ? 16 : 0);
     }
 
+    public static int location(int n) {
+        var original = ResourceLocation.tryParse(n == 0 ? ":rock" : "ore:rock");
+        trace = original.getNamespace().length();
+        try {
+            if (n == 1) return ResourceLocation.tryBuild("Bad", null) == null ? 1 : 0;
+            if (n == 2) return ResourceLocation.tryBuild("ore", null) == null ? 2 : 0;
+            if (n == 3) return ResourceLocation.tryParse("ore:bad:path") == null ? 3 : 0;
+            var changed = original.withPrefix("textures/").withSuffix(n == 4 ? ":bad" : ".png");
+            trace = 100 * trace + changed.getPath().length();
+            return (ResourceLocation.isValidNamespace(changed.getNamespace()) ? 1 : 0)
+                 | (changed.getPath().equals("textures/rock.png") ? 2 : 0)
+                 | (original.getPath().equals("rock") ? 4 : 0)
+                 | (changed != original ? 8 : 0);
+        } catch (NullPointerException expected) {
+            return 20 + original.getPath().length();
+        } catch (net.minecraft.ResourceLocationException expected) {
+            return 30 + original.getPath().length();
+        }
+    }
+
     // Observe callback order and writes even when the initializer throws.
     public static int configure(int n) {
         trace = 1;
@@ -158,6 +178,9 @@ public final class StackFixture {
         for (int n = 0; n < 6; n++) {
             int result = configure(n);
             rows.append("StackFixture\tconfigure\t(I)I\t").append(n)
+                .append("\t").append(result).append("\ttrace:").append(trace).append('\n');
+            result = location(n);
+            rows.append("StackFixture\tlocation\t(I)I\t").append(n)
                 .append("\t").append(result).append("\ttrace:").append(trace).append('\n');
         }
         if (args.length > 0) {

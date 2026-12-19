@@ -69,7 +69,7 @@ if (stacks) {
   assert.equal((await Bun.file(keys).text()).replaceAll("\r\n", "\n"),
     await Bun.file(join(run, "registry-keys.tsv")).text(), "Stock registry keys changed");
   const calls = await Bun.file(join(run, "stack.tsv")).text();
-  assert.equal(calls.trimEnd().split("\n").length, 24 + predicateCalls);
+  assert.equal(calls.trimEnd().split("\n").length, 30 + predicateCalls);
   rows += calls;
   probes.push("StackFixture");
   await Bun.write(join(run, "origin.txt"), "named 1.21.1 " + hash);
@@ -174,6 +174,12 @@ if (stacks) await reject("wrong-registry", r => {
   r[4] = String(Number(r[4]) ^ 4);
   return true;
 }, /first mismatch/);
+if (stacks) await reject("wrong-location", r => {
+  if (r[1] !== "location" || r[3] !== "4") return false;
+  assert.equal(r[4], "34");
+  r[4] = "15";
+  return true;
+}, /first mismatch/);
 if (stacks) await reject("repeated-callback", r => {
   if (r[1] !== "configure" || r[3] !== "2") return false;
   assert.equal(r[5], "trace:123");
@@ -228,7 +234,7 @@ const receipt = {
   oracleSha256: new Bun.CryptoHasher("sha256").update(rows).digest("hex"),
   bytecode: results[0], nativeFirst: results[1],
   controls: ["missing provider", "wrong return", "wrong exception", "wrong trace", "repeated comparison",
-    ...(stacks ? ["wrong stack", "wrong key", "wrong registry", "repeated callback"] : []), ...(predicates ? ["wrong predicate"] : []), ...(stock.length ? ["wrong receiver"] : []), "changed hierarchy", "overload", "damaged report"],
+    ...(stacks ? ["wrong stack", "wrong key", "wrong registry", "wrong location", "repeated callback"] : []), ...(predicates ? ["wrong predicate"] : []), ...(stock.length ? ["wrong receiver"] : []), "changed hierarchy", "overload", "damaged report"],
 };
 await Bun.write(join(run, "replay.json"), JSON.stringify(receipt, null, 2));
 console.log("Verified", receipt.stockCalls, "stock integer calls,", receipt.predicateCalls,
