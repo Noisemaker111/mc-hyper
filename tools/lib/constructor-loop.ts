@@ -20,9 +20,21 @@ export async function loadRun(dir: string) {
   const total = lines(inputs).length;
   const stats = progress(summarize(rows, total), platformErrors(errors, rows));
   assert.deepEqual(stats, report.progress, "Saved observations disagree with report in " + dir);
+  const transformation = report.transformation;
+  if (transformation) {
+    assert.equal(report.execution, "enums");
+    assert.equal(await read("enum.tsv"), [transformation.owner, transformation.classDigest].join("\t"));
+    assert.equal(await read("enum-values.txt"), transformation.values.join("\n"));
+    const bytes = await Bun.file(join(dir, "enum.class")).bytes();
+    assert.equal(new Bun.CryptoHasher("sha256").update(bytes).digest("hex"), transformation.classDigest,
+      "Changed transformed enum");
+  } else {
+    assert(!await Bun.file(join(dir, "enum.tsv")).exists(), "Missing transformation receipt");
+  }
   return {
     dir, rows, errors, inputs, libraries, declarations, stats,
-    mode: {interpreter: !!report.interpreter, execution: report.execution ?? "declarations", support: (report.support ?? []) as string[]},
+    mode: {interpreter: !!report.interpreter, execution: report.execution ?? "declarations",
+      support: (report.support ?? []) as string[], ...(transformation && {enumDigest: transformation.classDigest as string})},
     focused: !!(report.smoke || report.focus || report.initializer || report.groupSummary),
   };
 }
@@ -82,6 +94,7 @@ export function replayArgs(run: Pick<Run,"mode"|"dir">, diff: ReturnType<typeof 
   assert(!run.mode.support.length || run.mode.execution === "enums", "Unexpected support classes");
   return [demand, "--compare", run.dir, ...(run.mode.interpreter ? ["--interpreter"] : []),
     ...(run.mode.execution === "enums" ? ["--execute-enums"] : []),
+    ...(run.mode.enumDigest ? ["--enum-proof", run.dir] : []),
     ...run.mode.support.flatMap(name => ["--support-class", name]),
     ...[...patterns].flatMap(cause => ["--match", cause])];
 }

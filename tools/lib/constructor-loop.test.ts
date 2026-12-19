@@ -57,6 +57,17 @@ test("read a real report shape and reject mismatched pins or incomplete results"
     expect(run.rows[0].writes).toEqual([write]);
     for (const name of ["libraries","inputs","declarations"])
       expect(() => sameInputs(run,{...run,[name]:"different"})).toThrow("Different "+name);
+    await put("enum.tsv","game/Kind\t"+sha("class"));
+    await expect(loadRun(root)).rejects.toThrow("Missing transformation");
+    const transformation = {owner:"game/Kind",classDigest:sha("class"),values:["VALUE A 0 a","VALUE B 1 b"]};
+    await put("report.json",JSON.stringify({...report,execution:"enums",transformation}));
+    await put("enum-values.txt",transformation.values.join("\n"));
+    await put("enum.class","class");
+    const transformed = await loadRun(root);
+    const args = replayArgs(transformed,losses(base,last),"index");
+    expect(args.slice(3,6)).toEqual(["--execute-enums","--enum-proof",root]);
+    await put("enum.class","changed");
+    await expect(loadRun(root)).rejects.toThrow("Changed transformed enum");
     await put("attempts.tsv","");
     await expect(loadRun(root)).rejects.toThrow("Incomplete");
     await put("libraries.tsv","wrong");

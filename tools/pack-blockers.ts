@@ -13,13 +13,13 @@ const lines = (text: string) => text.split(/\r?\n/).filter(Boolean);
 
 main("pack-blockers", async args => {
   const {positionals, values} = parseArgs({args, allowPositionals: true, options: {
-    interpreter: {type:"boolean"}, "support-class": {type:"string", multiple:true}, "execute-enums": {type:"boolean"},
+    "enum-proof": {type:"string"}, interpreter: {type:"boolean"}, "support-class": {type:"string", multiple:true}, "execute-enums": {type:"boolean"},
     match: {type:"string", multiple:true}, enums: {type:"boolean"}, plan: {type:"boolean"},
     library: {type:"string", multiple:true}, compare: {type:"string"}, smoke: {type:"boolean"},
     launcher: {type:"string"}, focus: {type:"string"}, declarations: {type:"string"}, initializer: {type:"string"},
   }});
   await need("one api-demand run", () => positionals.length === 1 ||
-    "bun tools/pack-blockers.ts DEMAND [--launcher VERSION.json] [--interpreter] [--execute-enums [--support-class INTERNAL_NAME]...] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
+    "bun tools/pack-blockers.ts DEMAND [--launcher VERSION.json] [--interpreter] [--execute-enums [--enum-proof RUN] [--support-class INTERNAL_NAME]...] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
   const previous = values.compare && resolve(values.compare);
   const grouped = !!(values.enums || values.match);
   const focused = !!(values.focus || values.initializer || grouped);
@@ -29,6 +29,8 @@ main("pack-blockers", async args => {
   const support = [...new Set(values["support-class"] ?? [])];
   assert(support.every(s => /^[\w$]+(?:\/[\w$]+)*$/.test(s)) && (!support.length || execution),
     "Use --support-class with an internal class name and --execute-enums");
+  const enumProof = values["enum-proof"] && resolve(values["enum-proof"]);
+  if (enumProof) assert(execution && previous, "--enum-proof requires --execute-enums and --compare");
   if (values.plan) assert(grouped && !values.interpreter && !execution && !values.library && !values.launcher && !values.declarations,
     "Use --plan with --compare and --enums or --match on existing inputs");
   const demand = resolve(positionals[0]);
@@ -139,6 +141,32 @@ main("pack-blockers", async args => {
       await Bun.write(join(out, "support-classes.txt"), support.join("\n"));
     }
   }
+  let transformation;
+  if (enumProof) {
+    // A saved constructor run carries its own verified copy. Replays must
+    // keep that bytecode even when the original Java work directory is gone.
+    const saved = await Bun.file(join(enumProof, "report.json")).exists();
+    transformation = saved ? JSON.parse(await read(enumProof, "report.json")).transformation
+      : JSON.parse(await read(enumProof, "enum.json"));
+    assert(transformation, "Missing enum transformation");
+    const {owner, classDigest, inputDigest, libraryDigest} = transformation;
+    assert(/^[\w$]+(?:\/[\w$]+)+$/.test(owner) && !support.includes(owner), "Invalid or duplicate enum provider");
+    assert.equal(inputDigest, sha(manifest), "Changed enum providers");
+    assert.equal(libraryDigest, sha(await read(out, "libraries.tsv")), "Changed enum libraries");
+    assert.equal(transformation.declarationDigest, declarationDigest, "Changed enum base");
+    const bytes = await Bun.file(saved ? join(enumProof, "enum.class") : join(enumProof, "result", owner + ".class")).bytes();
+    assert.equal(sha(bytes), classDigest, "Changed transformed enum");
+    await Bun.write(join(out, "enum.class"), bytes);
+    const {values, original} = transformation;
+    assert(Array.isArray(values) && Array.isArray(original) && original.length > 0 && values.length > original.length);
+    assert.deepEqual(values.slice(0, original.length), original);
+    assert(values.every((v, i) => /^VALUE [^\s]+ [0-9]+ [^\r\n]+$/.test(v) && v.split(" ")[2] === String(i)),
+      "Invalid enum observation");
+    assert.equal(new Set(values.map(v => v.split(" ")[1])).size, values.length, "Duplicate enum value");
+    await Bun.write(join(out, "enum-values.txt"), values.join("\n"));
+    await Bun.write(join(out, "enum.tsv"), [owner, classDigest].join("\t"));
+    console.log("Verified transformed enum", owner, classDigest);
+  }
   const sources = [
     join(process.env.MMT_ROOT ?? resolve(root, "../modding-accelerator"), "bench/oracle/parity/ApiDemand.java"),
     join(root, "tools/parity/ModConstructors.java"),
@@ -218,7 +246,7 @@ main("pack-blockers", async args => {
   const totals = progress(report, suppressed);
   const {families} = report;
   await Bun.write(join(out, "report.json"), JSON.stringify({...report, progress:totals, previousProgress, suppressed, smoke:!!values.smoke,
-    groupSummary, interpreter:!!values.interpreter, execution, support, initializer:values.initializer,
+    groupSummary, interpreter:!!values.interpreter, execution, support, transformation, initializer:values.initializer,
     focus:values.focus, declarationDigest, inputDigest:sha(manifest), libraryDigest:sha(await read(out, "libraries.tsv"))}, null, 2));
   console.log(focused || values.smoke ? "Selected subset only" : "Isolated constructor results");
   console.log(formatProgress(totals));

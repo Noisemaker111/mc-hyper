@@ -44,18 +44,71 @@ fn isolated_constructors() {
     let mut support = Vec::new();
     if lift_enums {
         let pin = fs::read_to_string(root.join("declarations.tsv")).unwrap();
-        assert_eq!(pin.split_once('\t').unwrap().0, fs::read_to_string(marker).unwrap());
+        assert_eq!(
+            pin.split_once('\t').unwrap().0,
+            fs::read_to_string(marker).unwrap()
+        );
+        let transformed = root.join("enum.tsv");
+        if transformed.exists() {
+            let descriptor = fs::read_to_string(transformed).unwrap();
+            let (name, digest) = descriptor.split_once('\t').unwrap();
+            assert!(
+                !index.contains(name) && !platform.contains(name),
+                "duplicate provider {name}"
+            );
+            let bytes = fs::read(root.join("enum.class")).unwrap();
+            assert_eq!(mchyper_mmt::sha256_hex(&bytes), digest);
+            let parsed = mchyper_jvmrt::classloader::parse_jvm_class(&bytes).unwrap();
+            assert_eq!(parsed.name, name);
+            assert_eq!(parsed.super_name.as_deref(), Some("java/lang/Enum"));
+            assert_ne!(parsed.access_flags & 0x4000, 0);
+            support.push((name.to_owned(), bytes));
+        }
         let extra = root.join("support-classes.txt");
         if extra.exists() {
             let source = declarations.as_ref().unwrap();
             for name in fs::read_to_string(extra).unwrap().lines() {
-                assert!(!index.contains(name) && !platform.contains(name), "duplicate provider {name}");
-                let bytes = source.load_class_bytes(name).unwrap_or_else(|| panic!("missing {name}"));
+                assert!(
+                    !index.contains(name) && !platform.contains(name),
+                    "duplicate provider {name}"
+                );
+                let bytes = source
+                    .load_class_bytes(name)
+                    .unwrap_or_else(|| panic!("missing {name}"));
                 support.push((name.to_owned(), bytes));
             }
         }
     }
     let support = support.as_slice();
+    let fresh = || {
+        let mut ticker = ModBeTicker::new();
+        if env::var_os("MCHYPER_INTERPRET_PROBE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            ticker.loader = ModClassLoader::new();
+            register_default_mod_shims(&mut ticker.loader);
+        }
+        ticker.loader.install_mod_versions(versions.iter().cloned());
+        ticker.loader.set_application_index(index.clone());
+        ticker.set_platform_index(platform.clone());
+        if let Some(index) = declarations.clone() {
+            if lift_enums {
+                ticker.loader.set_enum_index(index.clone());
+                for (owner, bytes) in support {
+                    assert_eq!(ticker.loader.define_class_bytes(bytes).unwrap(), *owner);
+                }
+            }
+            ticker.loader.set_declaration_index(index);
+        }
+        ticker.loader.capture_platform_init_errors();
+        ticker
+            .loader
+            .use_isolated_game_directory(env::current_dir().unwrap());
+        ticker
+    };
+    if root.join("enum.tsv").exists() {
+        // Keep verification's heap and static side effects out of every probe.
+        let expected = fs::read_to_string(root.join("enum-values.txt")).unwrap();
+        check_transformed(fresh(), &support[0].0, &expected);
+    }
     let selected = fs::read_to_string(root.join("selected.tsv")).unwrap();
     let lines: Vec<_> = selected.lines().collect();
     let next = AtomicUsize::new(0);
@@ -68,14 +121,12 @@ fn isolated_constructors() {
         let (send, receive) = std::sync::mpsc::channel();
         for _ in 0..workers {
             let send = send.clone();
-            let declarations = declarations.clone();
-            let (lines, next, index, platform) = (&lines, &next, &index, &platform);
+            let (lines, next, fresh) = (&lines, &next, &fresh);
             scope.spawn(move || {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(line) = lines.get(i) else { break };
-                    send.send((i, probe(line, index.clone(), platform.clone(), declarations.clone(), lift_enums, support, versions)))
-                        .unwrap();
+                    send.send((i, probe(line, fresh()))).unwrap();
                 }
             });
         }
@@ -95,35 +146,8 @@ fn isolated_constructors() {
     fs::write(root.join("attempts.tsv"), rows.concat()).unwrap();
 }
 
-fn probe(
-    line: &str,
-    index: Arc<PlatformClassIndex>,
-    platform: Arc<PlatformClassIndex>,
-    declarations: Option<Arc<PlatformClassIndex>>,
-    lift_enums: bool,
-    support: &[(String, Vec<u8>)],
-    versions: &[(String, String)],
-) -> (String, String) {
+fn probe(line: &str, mut ticker: ModBeTicker) -> (String, String) {
     let (_, class) = line.split_once('\t').unwrap();
-    let mut ticker = ModBeTicker::new();
-    if env::var_os("MCHYPER_INTERPRET_PROBE").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        ticker.loader = ModClassLoader::new();
-        register_default_mod_shims(&mut ticker.loader);
-    }
-    ticker.loader.install_mod_versions(versions.iter().cloned());
-    ticker.loader.set_application_index(index);
-    ticker.set_platform_index(platform);
-    if let Some(index) = declarations {
-        if lift_enums {
-            ticker.loader.set_enum_index(index.clone());
-            for (owner, bytes) in support {
-                assert_eq!(ticker.loader.define_class_bytes(bytes).unwrap(), *owner);
-            }
-        }
-        ticker.loader.set_declaration_index(index);
-    }
-    ticker.loader.capture_platform_init_errors();
-    ticker.loader.use_isolated_game_directory(env::current_dir().unwrap());
     let mut status = "unreadable";
     let mut error = String::new();
     let mut descriptor = String::new();
@@ -161,7 +185,10 @@ fn probe(
         })
         .collect::<Vec<_>>()
         .join(",");
-    let errors = ticker.loader.platform_init_errors().iter()
+    let errors = ticker
+        .loader
+        .platform_init_errors()
+        .iter()
         .map(|(owner, message)| format!("{line}\t{}\t{}\n", clean(owner), clean(message)))
         .collect();
     let row = format!(
@@ -172,4 +199,58 @@ fn probe(
         clean(&writes)
     );
     (row, errors)
+}
+
+fn check_transformed(mut ticker: ModBeTicker, owner: &str, expected: &str) {
+    let loader = &mut ticker.loader;
+    let rt = &mut ticker.runtime;
+    let array = loader
+        .invoke_static(owner, "values", &format!("()[L{owner};"), &[], rt)
+        .unwrap()
+        .and_then(JValue::as_ref)
+        .unwrap();
+    let mut count = 0;
+    for (i, line) in expected.lines().enumerate() {
+        let value = rt.heap.get_field(array, i).unwrap();
+        let handle = value.as_ref().unwrap();
+        let name = loader
+            .invoke_virtual(handle, "name", "()Ljava/lang/String;", &[], rt)
+            .unwrap()
+            .unwrap();
+        let ordinal = loader
+            .invoke_virtual(handle, "ordinal", "()I", &[], rt)
+            .unwrap()
+            .unwrap()
+            .as_i32()
+            .unwrap();
+        let text = loader
+            .invoke_virtual(handle, "getSerializedName", "()Ljava/lang/String;", &[], rt)
+            .unwrap()
+            .and_then(JValue::as_ref)
+            .unwrap();
+        assert_eq!(ordinal as usize, i);
+        assert_eq!(
+            format!(
+                "VALUE {} {ordinal} {}",
+                rt.heap.java_string(name.as_ref().unwrap()).unwrap(),
+                rt.heap.java_string(text).unwrap()
+            ),
+            line
+        );
+        assert_eq!(
+            loader
+                .invoke_static(
+                    owner,
+                    "valueOf",
+                    &format!("(Ljava/lang/String;)L{owner};"),
+                    &[name],
+                    rt
+                )
+                .unwrap(),
+            Some(value)
+        );
+        count += 1;
+    }
+    assert!(count > 0 && rt.heap.get_field(array, count).is_err());
+    eprintln!("Verified {count}/{count} enum values against Java for {owner}");
 }

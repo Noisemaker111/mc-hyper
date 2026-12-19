@@ -62,3 +62,21 @@ bun tools/pack-blockers.ts .runs/demand-c2Bd90 --compare .runs/constructors-hHWU
 Add `--interpreter` to start each attempt without a native executor. This is a separate run with fresh state. Use `--match` against the full baseline for a narrower group. Set `MCHYPER_TRACE_BRIDGE` to a distinctive part of an error to trace the frames where it surfaced, including missing fields and Java exceptions.
 
 The replay covered 447/494 archives and attempted 471/562 entrypoints. Clean constructors rose from 207/471 to 212/471. There were 10 clean gains and 5 losses. Eight previous returns now failed and six failures returned. Compare registrations even for failing constructors. Nine callers lost 1,119 earlier entries. Two of those callers account for 689 entries and stop in `Rarity.valueOf`. Both declare loader enum extensions. The vanilla enum provider has no loader transformation. Compare the original loader's transformed class, constructor parameters, names, ordinals and callbacks before treating those values as installed. Never synthesize an enum member from a requested name.
+
+### Compare installed enum extensions
+
+Use MMT's `enum-proof` command on the same full constructor receipt and the NeoForge 21.1.268 patched game jar. The verified 1.21.1 comparison used these PowerShell arguments, where `$patched` names the local patched client jar and `$proof` is the output directory printed by the first command.
+
+```powershell
+bun tools/mmt-oracle.ts enum-proof (Resolve-Path .runs/constructors-U8vUmV) $patched net/minecraft/world/item/Rarity 106 133
+$extra = 'net/minecraft/network/chat/Style','net/minecraft/network/chat/Style$1','net/minecraft/network/chat/TextColor','net/minecraft/core/particles/ParticleGroup'
+$classes = @(Get-Content .runs/constructors-U8vUmV/support-classes.txt) + $extra
+$support = foreach ($name in $classes) { '--support-class'; $name }
+bun tools/pack-blockers.ts .runs/demand-c2Bd90 --compare .runs/constructors-hHWUQJ --execute-enums --enum-proof $proof @support
+```
+
+The archive numbers identify providers only in that manifest. The Java control rejects the final extension before transformation. The Rust probe checks the transformed class digest, every name, ordinal, serialized name and lookup identity in a separate loader before running constructors. Changing one byte in the class must stop the replay. A completed transformed constructor directory also works as `--enum-proof` input. The regression review retains this class for focused replays and flags changes to the execution settings.
+
+In the focused comparison both execution paths agreed on 8/8 enum values and on all registrations from the two extension callers. The previous vanilla-only comparison had lost 441/501 and 248/250 entries respectively. The transformed comparison recovered all of them, reaching 707 and 716 entries before stopping at a missing campfire field and block set type. The probe selects two providers and a single transformed enum. It does not install the transformation in live servers or prove a successful join.
+
+An initial implementation reached the same registration counts with a wrong italic flag. Minecraft compares boxed booleans by identity. The platform differential now tests shared constants, explicit false, inherited color, mutation and failure atomicity. Keep the real pipe default check alongside this test. A correct count of 256 states still allows the wrong default to be selected.

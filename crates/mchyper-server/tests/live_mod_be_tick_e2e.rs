@@ -1316,18 +1316,23 @@ fn live_server_ticks_loaded_mod_block_entities_and_reports_mods_command() {
     server
         .register_mod_be_instance(be_pos, "mod/BeTicker", "tick", "()V")
         .expect("register live valid block entity");
+    // Registration takes separate locks. Exercise a real tick in between.
+    wait_until("valid block entity ticks before ghost registration", || {
+        server.mod_be_stats().total_succeeded > 0
+    });
     server
         .register_mod_be_instance(ghost_pos, "mod/GhostCaller", "tick", "()V")
         .expect("register live ghost block entity");
+    let both = server.mod_be_stats();
 
     let chunk_count = server.chunk_packets().len();
     let mut client = LiveClient::connect_and_join(server.addr(), chunk_count);
 
     wait_until("mod block-entity live ticks >= 3", || {
         let stats = server.mod_be_stats();
-        stats.total_ticks_executed >= 3
-            && stats.total_succeeded >= 3
-            && stats.total_failed >= 3
+        stats.total_ticks_executed >= both.total_ticks_executed + 3
+            && stats.total_succeeded >= both.total_succeeded + 3
+            && stats.total_failed >= both.total_failed + 3
     });
 
     let mods_reply = client.send_command("mods");
@@ -1373,7 +1378,11 @@ fn live_server_ticks_loaded_mod_block_entities_and_reports_mods_command() {
         .expect("server state lock");
     assert!(stats.total_ticks_executed >= 3);
     assert_eq!(stats.total_succeeded, stats.total_ticks_executed);
-    assert_eq!(stats.total_failed, stats.total_ticks_executed);
+    assert_eq!(
+        stats.total_failed - both.total_failed,
+        stats.total_ticks_executed - both.total_ticks_executed,
+        "the ghost must fail once per tick while registered"
+    );
     assert_eq!(
         field_count,
         Some(i32::try_from(stats.total_succeeded).expect("tick count fits i32")),
