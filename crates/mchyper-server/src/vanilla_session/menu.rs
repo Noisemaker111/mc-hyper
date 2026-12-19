@@ -31,7 +31,7 @@ fn assign(options: &[u16], used: u16) -> bool {
     };
     let mut available = *first & !used;
     while available != 0 {
-        let bit = available & available.wrapping_neg();
+        let bit = available.isolate_lowest_one();
         if assign(rest, used | bit) {
             return true;
         }
@@ -180,14 +180,14 @@ impl Menu {
             output.max_stack = limits.get(&output.item_id);
             let before = output.count;
             for i in order.clone() {
-                if let Some(dest) = &mut player.inventory[i] {
-                    if dest.item_id == output.item_id && dest.damage == output.damage {
-                        let moved = output
-                            .count
-                            .min(output.max_stack.saturating_sub(dest.count));
-                        dest.count += moved;
-                        output.count -= moved;
-                    }
+                if let Some(dest) = &mut player.inventory[i]
+                    && dest.item_id == output.item_id && dest.damage == output.damage
+                {
+                    let moved = output
+                        .count
+                        .min(output.max_stack.saturating_sub(dest.count));
+                    dest.count += moved;
+                    output.count -= moved;
                 }
                 if output.count == 0 {
                     break;
@@ -346,25 +346,25 @@ impl Menu {
             if let Some(source @ 1..=45) = selected {
                 accepted = self.table_quick_move(player, source, limits);
             }
-        } else if click.mode == 0 && matches!(click.button, 0 | 1) {
-            if let Some(index) = selected {
-                if index == 0 {
-                    if let Some(stack) = result.clone() {
-                        accepted = self.take_result(stack, player, limits);
-                    }
-                } else if index <= size * size {
-                    accepted = apply_stack_click(
-                        &mut self.grid[index - 1],
-                        &mut self.cursor,
-                        click.button,
-                    );
-                } else if (start..start + 36).contains(&index) {
-                    let slot = &mut player.inventory[(index - start + 9) % 36];
-                    if let Some(stack) = slot {
-                        stack.max_stack = limits.get(&stack.item_id);
-                    }
-                    accepted = apply_stack_click(slot, &mut self.cursor, click.button);
+        } else if click.mode == 0 && matches!(click.button, 0 | 1)
+            && let Some(index) = selected
+        {
+            if index == 0 {
+                if let Some(stack) = result.clone() {
+                    accepted = self.take_result(stack, player, limits);
                 }
+            } else if index <= size * size {
+                accepted = apply_stack_click(
+                    &mut self.grid[index - 1],
+                    &mut self.cursor,
+                    click.button,
+                );
+            } else if (start..start + 36).contains(&index) {
+                let slot = &mut player.inventory[(index - start + 9) % 36];
+                if let Some(stack) = slot {
+                    stack.max_stack = limits.get(&stack.item_id);
+                }
+                accepted = apply_stack_click(slot, &mut self.cursor, click.button);
             }
         }
         // Predictions are never authoritative. Correct stale or unsupported operations.
