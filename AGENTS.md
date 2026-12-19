@@ -6,6 +6,7 @@ Build one Minecraft experience in Rust across every Java Edition version. A play
 
 - Run `bun tools/product.ts` from the server root. Check branches, local edits and the actual MMT consumers. Each folder has its own Git history and local instructions.
 - Read `NORTH_STAR.md` for player acceptance. Run `bun tools/api-demand.ts JAR_OR_DIRECTORY` on compiled inputs and `bun tools/compiled-proof.ts` for the isolated comparison. Reuse a verified run with `bun tools/compiled-proof.ts RUN SIDE` as described in `docs/api-parity.md`.
+- For registration and item sync, generate one reference with `bun tools/registry-calls.ts --fabric --horizon`. Reuse it with `bun tools/registry-calls.ts --replay RUN --horizon` for Rust edits. A native miss may enter the original bytecode only before the frame executes. Preserve throws and prior writes. Never retry a frame after a side effect or substitute a default for a missing provider.
 - Run `bun tools/product.ts check` for component regressions and `bun tools/product.ts proof` for client gaps. Report the furthest action observed, the first divergence and the evidence that would distinguish the remaining explanations.
 
 ## Compatibility first

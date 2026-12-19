@@ -9,7 +9,17 @@ Never mix client and server definitions in one run. No game process starts.
 
 Run `bun tools/registry-calls.ts --horizon` from a server checkout next to the Horizon fork. The named 1.21.1 jar and libraries stay under the local MMT game cache. One compiled caller exercises the string, location and resource key overloads against disposable Minecraft registries with intrusive holders, then both Rust execution paths. Java supplies plain value objects to check reference identity without constructing a world. The Rust side uses the item and block constructors. Only registry behavior is compared.
 
-The Horizon comparison mounts three jars with identical assets and different initializer declarations. It compares the resulting item and block IDs against Java, rejects a missing declaration before mutation and checks a throw after a write. It stops at content declarations. Numeric network IDs, loader remapping, rendering and in-world behavior require separate evidence.
+The Horizon comparison mounts three jars with identical assets and different initializer declarations. It compares the resulting item and block IDs against Java, rejects a missing declaration before mutation and checks a throw after a write. This command stops at content declarations.
+
+### Packaged Fabric calls and slots
+
+Run `bun tools/registry-calls.ts --fabric --horizon` with the MMT checkout alongside the server and the cached 1.21.1 game, mappings and Fabric API 0.116.18. Keep the printed evidence directory. MMT packages the same three jars with intermediary references. The Rust loaders must fail on the untranslated field without the versioned table and match the Java trace with it. Only exact class and member references in the exercised descriptors are covered. Inherited owners, reflection, mixins and general loader compatibility remain open.
+
+Fabric's direct registry encoder and decoder supply two transfers with different server item IDs. Horizon supplies the local names from each initializer. The test numbers them in reverse order in a disposable registry report, then sends a three-item slot update and returns a creative write through the protocol adapter. Removing one registration must fail before play with the missing name. The report substitutes for Horizon's content build. This leaves live inventory, rendering, block and state remapping, crafting and persistence unverified.
+
+Run `bun tools/registry-calls.ts --replay RUN --horizon` for the same Rust checks after an edit. Use trusted local output only. Replay checks the compiled classes, jars, Java sources, expected outputs, encoder transcript and MMT table against the saved digests. It rebuilds changed Rust examples and runs the controls without starting Java. Generate a fresh run when changing the reference game, API, packaging tools or mappings.
+
+Use `bun tools/registry-calls.ts --replay RUN --client-stacks` to include the game client's item decoder on Compute. This sends the small provider and packet transcripts to the off-PC check. The decoder must preserve the name and count for every stack. It stops before a live inventory update.
 
 ## Choose a shared gap
 
