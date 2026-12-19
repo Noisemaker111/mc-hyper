@@ -4,6 +4,9 @@ import java.util.IdentityHashMap;
 import java.util.TreeSet;
 import java.nio.file.Path;
 import net.minecraft.SharedConstants;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -50,6 +53,21 @@ public final class StackFixture {
              | (air.copy() == ItemStack.EMPTY ? 32 : 0);
     }
 
+    public static int registryKey(int n) {
+        ResourceKey<? extends net.minecraft.core.Registry<?>> registry = n == 0 ? Registries.ARMOR_MATERIAL :
+            n == 1 ? Registries.DIMENSION_TYPE : Registries.ENCHANTMENT;
+        var location = ResourceLocation.fromNamespaceAndPath("example", "ring");
+        var key = ResourceKey.create(Registries.ARMOR_MATERIAL, location);
+        trace = registry.location().getPath().length() * 100 + key.registry().getPath().length();
+        return (key.isFor(registry) ? 1 : 0)
+             | (key.registryKey() == registry ? 2 : 0)
+             | (ResourceKey.createRegistryKey(registry.location()) == registry ? 4 : 0)
+             | (key == ResourceKey.create(Registries.ARMOR_MATERIAL, ResourceLocation.parse("example:ring")) ? 8 : 0)
+             | ((Object)key == ResourceKey.create(Registries.ENCHANTMENT, location) ? 16 : 0)
+             | (key.location().equals(location) ? 32 : 0)
+             | (registry.registry().equals(ResourceLocation.parse("minecraft:root")) ? 64 : 0);
+    }
+
     public static void main(String[] args) throws Exception {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
@@ -67,6 +85,17 @@ public final class StackFixture {
             fields.add(field.getName());
         }
         Files.writeString(Path.of("items.txt"), String.join("\n", fields) + "\n");
+        var registries = new TreeSet<String>();
+        for (var field : Registries.class.getDeclaredFields()) {
+            int flags = field.getModifiers();
+            if (!Modifier.isPublic(flags) || !Modifier.isStatic(flags)
+                    || !Modifier.isFinal(flags) || field.getType() != ResourceKey.class) continue;
+            var key = (ResourceKey<?>)field.get(null);
+            if (ResourceKey.createRegistryKey(key.location()) != key)
+                throw new AssertionError("Registry key not interned: " + field);
+            registries.add(field.getName() + "\t" + key.registry() + "\t" + key.location());
+        }
+        Files.writeString(Path.of("registry-keys.tsv"), String.join("\n", registries) + "\n");
         var rows = new StringBuilder();
         for (String method : new String[]{"spend", "counted"}) {
             for (int n : new int[]{3, 1, 0, 65, -2, Integer.MAX_VALUE}) {
@@ -74,6 +103,11 @@ public final class StackFixture {
                 rows.append("StackFixture\t").append(method).append("\t(I)I\t").append(n)
                     .append("\t").append(result).append("\ttrace:").append(trace).append('\n');
             }
+        }
+        for (int n = 0; n < 3; n++) {
+            int result = registryKey(n);
+            rows.append("StackFixture\tregistryKey\t(I)I\t").append(n)
+                .append("\t").append(result).append("\ttrace:").append(trace).append('\n');
         }
         if (args.length > 0) {
             var predicates = Class.forName("StackFixture$Predicates");

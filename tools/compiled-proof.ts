@@ -65,8 +65,11 @@ if (stacks) {
   assert(new Set(stockItems.trimEnd().split("\n")).size > 1, "Missing stock item identities");
   assert.equal((await Bun.file(bindings).text()).replaceAll("\r\n", "\n"), stockItems,
     "Stock item fields changed. Inspect " + join(run, "items.txt"));
+  const keys = join(root, "crates/mchyper-jvmrt/src/registry_keys_1_21_1.tsv");
+  assert.equal((await Bun.file(keys).text()).replaceAll("\r\n", "\n"),
+    await Bun.file(join(run, "registry-keys.tsv")).text(), "Stock registry keys changed");
   const calls = await Bun.file(join(run, "stack.tsv")).text();
-  assert.equal(calls.trimEnd().split("\n").length, 12 + predicateCalls);
+  assert.equal(calls.trimEnd().split("\n").length, 15 + predicateCalls);
   rows += calls;
   probes.push("StackFixture");
   await Bun.write(join(run, "origin.txt"), "named 1.21.1 " + hash);
@@ -161,6 +164,11 @@ if (stacks) await reject("wrong-stack", r => {
   r[4] = String(Number(r[4]) ^ 1);
   return true;
 }, /first mismatch/);
+if (stacks) await reject("wrong-key", r => {
+  if (r[1] !== "registryKey" || r[3] !== "1") return false;
+  r[4] = String(Number(r[4]) ^ 8);
+  return true;
+}, /first mismatch/);
 if (predicates) await reject("wrong-predicate", r => {
   if (r[0] !== "StackFixture$Predicates" || r[4] !== "1") return false;
   r[4] = "0";
@@ -209,7 +217,7 @@ const receipt = {
   oracleSha256: new Bun.CryptoHasher("sha256").update(rows).digest("hex"),
   bytecode: results[0], nativeFirst: results[1],
   controls: ["missing provider", "wrong return", "wrong exception", "wrong trace", "repeated comparison",
-    ...(stacks ? ["wrong stack"] : []), ...(predicates ? ["wrong predicate"] : []), ...(stock.length ? ["wrong receiver"] : []), "changed hierarchy", "overload", "damaged report"],
+    ...(stacks ? ["wrong stack", "wrong key"] : []), ...(predicates ? ["wrong predicate"] : []), ...(stock.length ? ["wrong receiver"] : []), "changed hierarchy", "overload", "damaged report"],
 };
 await Bun.write(join(run, "replay.json"), JSON.stringify(receipt, null, 2));
 console.log("Verified", receipt.stockCalls, "stock integer calls,", receipt.predicateCalls,
