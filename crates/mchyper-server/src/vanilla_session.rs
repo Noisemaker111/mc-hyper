@@ -124,7 +124,7 @@ use mchyper_world::level_dat::{LevelDat, load_spawn_chunk_window};
 use mchyper_world::lighting::{
     ChunkLightData, block_light_props_for_name, compute_chunk_light, update_light_on_block_change,
 };
-use mchyper_world::multi_dim_loader::MultiDimWorld;
+use mchyper_world::multi_dim_loader::{MultiDimWorld, apply_mutation_to_loaded_chunk};
 use mchyper_world::nbt::{NbtCompound, NbtRoot, NbtTag, encode_nbt};
 use mchyper_world::playerdata::{PlayerItemStack, PlayerSave};
 use mchyper_world::save_coordinator::{
@@ -6966,7 +6966,7 @@ fn handle_play_frame(
                     record_block_mutation(
                         state,
                         &conn.current_dimension,
-                        BlockMutation::plain(target_be_pos, &placed_block_name),
+                        default_block_mutation(target_be_pos, &placed_block_name, placed_state_id),
                     );
                 }
                 if let Ok(mut guard) = state.lock() {
@@ -7106,7 +7106,7 @@ fn handle_play_frame(
                                 record_block_mutation(
                                     state,
                                     &conn.current_dimension,
-                                    BlockMutation::plain(be_pos, &normalized),
+                                    default_block_mutation(be_pos, &normalized, state_id),
                                 );
                             }
                             let mut peer_writers: Vec<PeerWriter> = Vec::new();
@@ -7522,6 +7522,16 @@ fn apply_block_change(
     }
 }
 
+// Resolve the properties while the placement's state ID still belongs to
+// this session. Anvil stores the name and values, never that runtime ID.
+fn default_block_mutation(pos: BlockPos, name: &str, state_id: i32) -> BlockMutation {
+    let properties = layouts_1_21_1::default_state_properties(state_id)
+        .iter()
+        .map(|&(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+    BlockMutation::with_properties(pos, name, properties)
+}
+
 fn record_block_mutation(
     state: &Arc<Mutex<VanillaState>>,
     dim: &DimensionId,
@@ -7532,9 +7542,7 @@ fn record_block_mutation(
             && let Some(dim_state) = md.dimension_mut(dim)
             && let Some(col) = dim_state.chunks.get_mut(&mutation.pos.chunk())
         {
-            let local_x = u8::try_from(mutation.pos.x.rem_euclid(16)).unwrap_or_default();
-            let local_z = u8::try_from(mutation.pos.z.rem_euclid(16)).unwrap_or_default();
-            col.set_block_at(local_x, mutation.pos.y, local_z, &mutation.new_block_name);
+            apply_mutation_to_loaded_chunk(col, &mutation);
         }
         guard
             .pending_mutations_by_dim

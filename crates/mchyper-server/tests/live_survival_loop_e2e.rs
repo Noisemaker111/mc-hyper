@@ -1243,3 +1243,6 @@ fn live_survival_world_and_block_persistence_across_restart() {
     server2.shutdown();
     let _ = std::fs::remove_dir_all(&world_dir);
 }
+
+#[path = "live_survival_loop_e2e/block_state_remap.rs"]
+mod block_state_remap;
