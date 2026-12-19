@@ -2005,3 +2005,354 @@ fn real_vec3_and_aabb_bytecode_lifts_with_zero_manual_shims() {
     );
     assert!(loader.lazy_loaded_class_count() >= 2);
 }
+
+#[test]
+#[ignore = "set MCHYPER_JDK to the selected pack JDK"]
+fn class_loading_matches_selected_jdk() {
+    let home = PathBuf::from(std::env::var_os("MCHYPER_JDK").unwrap());
+    let temp = TempTree::new("loading");
+    let source = temp.path().join("LoaderCalls.java");
+    std::fs::write(&source, r#"
+public class LoaderCalls {
+    static int trace = 7;
+    static class Target { static { trace = trace * 10 + 3; } }
+    static class Broken { static { trace++; if (trace != 0) throw new IllegalStateException(); } }
+    public static int probe() throws Exception {
+        var app = ClassLoader.getSystemClassLoader();
+        var platform = ClassLoader.getPlatformClassLoader();
+        if (app == null || app != Thread.currentThread().getContextClassLoader() ||
+            app != LoaderCalls.class.getClassLoader() || app.getParent() != platform ||
+            platform == null || platform.getParent() != null) return -1;
+        if (platform.loadClass("java.lang.String").getClassLoader() != null) return -2;
+        String name = "LoaderCalls$Target";
+        try { platform.loadClass(name); return -3; } catch (ClassNotFoundException expected) {}
+        try { Class.forName(name, false, null); return -4; } catch (ClassNotFoundException expected) {}
+        try { app.loadClass("no.such.Provider"); return -5; } catch (ClassNotFoundException expected) {}
+        var target = app.loadClass(name);
+        if (target != Class.forName(name, false, app) || trace != 7) return -6;
+        if (Class.forName("[LLoaderCalls$Target;", true, app).getClassLoader() != app || trace != 7) return -7;
+        if (target != Class.forName(name, true, app)) return -8;
+        if (Class.forName(name) != target || trace != 73) return -9;
+        try { Class.forName("LoaderCalls$Broken"); return -10; }
+        catch (ExceptionInInitializerError expected) {}
+        try { Class.forName("LoaderCalls$Broken", true, app); return -11; }
+        catch (NoClassDefFoundError expected) {}
+        return trace;
+    }
+    public static void main(String[] args) throws Exception { System.out.println(probe()); }
+}
+"#).unwrap();
+    let tool = |name: &str| {
+        let mut cmd = std::process::Command::new(
+            home.join("bin")
+                .join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+        );
+        cmd.current_dir(temp.path());
+        cmd
+    };
+    assert!(tool("javac").arg(&source).status().unwrap().success());
+    let stock = tool("java")
+        .args(["-cp", ".", "LoaderCalls"])
+        .output()
+        .unwrap();
+    assert!(stock.status.success());
+    let expected: i32 = String::from_utf8(stock.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(expected, 74);
+    let jar = temp.path().join("app.jar");
+    let target = "LoaderCalls$Target";
+    let path = format!("{target}.class");
+    write_jar(
+        &jar,
+        &[(&path, std::fs::read(temp.path().join(&path)).unwrap(), 8)],
+    );
+    let mut loader = ModClassLoader::new();
+    let mut rt = McRuntime::new();
+    loader.capture_platform_init_errors();
+    loader.set_platform_index(Arc::new(PlatformClassIndex::from_jars(vec![
+        home.join("jmods/java.base.jmod"),
+    ])));
+    loader.set_application_index(Arc::new(PlatformClassIndex::from_jars(vec![jar])));
+    loader
+        .define_class_bytes(&std::fs::read(temp.path().join("LoaderCalls.class")).unwrap())
+        .unwrap();
+    loader
+        .define_class_bytes(&std::fs::read(temp.path().join("LoaderCalls$Broken.class")).unwrap())
+        .unwrap();
+    register_default_mod_shims(&mut loader);
+    let owner = "java/lang/ClassLoader";
+    let lookup = "(Ljava/lang/String;)Ljava/lang/Class;";
+    assert!(
+        !loader
+            .registered_shim_keys()
+            .iter()
+            .any(|(_, n, _)| n == "findLoadedClass0")
+    );
+    let app = loader
+        .invoke_static(
+            owner,
+            "getSystemClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            &[],
+            &mut rt,
+        )
+        .unwrap()
+        .unwrap()
+        .as_ref()
+        .unwrap();
+    assert!(
+        loader
+            .get_static(owner, "nocerts")
+            .and_then(|v| v.as_ref())
+            .is_some()
+    );
+    let name = JValue::Ref(rt.heap.alloc_string(target));
+    assert_eq!(
+        loader
+            .invoke_virtual(app, "findLoadedClass0", lookup, &[name], &mut rt)
+            .unwrap(),
+        Some(JValue::Null)
+    );
+    assert!(loader.loaded_class(target).is_none());
+    assert_eq!(
+        loader
+            .invoke_static("LoaderCalls", "probe", "()I", &[], &mut rt)
+            .unwrap(),
+        Some(JValue::I32(expected))
+    );
+    let mirror = loader.class_object_for_name(target, &mut rt);
+    assert_eq!(
+        loader
+            .invoke_virtual(app, "findLoadedClass0", lookup, &[name], &mut rt)
+            .unwrap(),
+        Some(mirror)
+    );
+    assert_eq!(
+        loader
+            .invoke_static(owner, "findBootstrapClass", lookup, &[name], &mut rt)
+            .unwrap(),
+        Some(JValue::Null)
+    );
+    let string = JValue::Ref(rt.heap.alloc_string("java.lang.String"));
+    let boot = loader.class_object_for_name("java/lang/String", &mut rt);
+    assert_eq!(
+        loader
+            .invoke_static(owner, "findBootstrapClass", lookup, &[string], &mut rt)
+            .unwrap(),
+        Some(boot)
+    );
+    assert!(
+        !loader
+            .platform_init_errors()
+            .iter()
+            .any(|(class, _)| class == owner)
+    );
+}
+
+#[test]
+fn selected_resources_share_class_scan_and_preserve_archive_boundaries() {
+    let tree = TempTree::new("root-resources");
+    let one = tree.path().join("one.jar");
+    let two = tree.path().join("two.jar");
+    let key = "META-INF/version.txt";
+    let nested = build_jar(&[(key, b"nested".to_vec(), 8)]);
+    write_jar(
+        &one,
+        &[
+            (key, b"first".to_vec(), 8),
+            ("META-INF/unrelated.txt", b"ignored".to_vec(), 0),
+            ("META-INF/jarjar/child.jar", nested, 0),
+            ("org/example/MathUtil.class", math_util_bytes(), 8),
+        ],
+    );
+    write_jar(
+        &two,
+        &[(key, b"second".to_vec(), 0), (key, vec![1; 1025], 8)],
+    );
+    let mut read = Vec::new();
+    let index = PlatformClassIndex::from_jars_with_resources(
+        vec![one.clone(), two.clone()],
+        &[key],
+        1024,
+        |path, entries| read.push((path.to_owned(), entries.to_vec())),
+    );
+    assert_eq!(
+        read,
+        [
+            (one, vec![(key.to_owned(), b"first".to_vec())]),
+            (two, vec![(key.to_owned(), b"second".to_vec())]),
+        ]
+    );
+    assert_eq!(
+        index.load_class_bytes("org/example/MathUtil"),
+        Some(math_util_bytes())
+    );
+}
+
+#[test]
+#[ignore = "set MCHYPER_JDK to the selected pack JDK"]
+fn resource_lookup_matches_selected_jdk() {
+    let home = PathBuf::from(std::env::var_os("MCHYPER_JDK").unwrap());
+    let temp = TempTree::new("resources");
+    let one = temp.path().join("first archive.jar");
+    let two = temp.path().join("second.jar");
+    let name = "samples/numbers.txt";
+    write_jar(&one, &[(name, vec![17, 255], 8)]);
+    write_jar(&two, &[(name, vec![31], 0)]);
+    let source = temp.path().join("ResourceCalls.java");
+    std::fs::write(&source, r#"
+public class ResourceCalls {
+    public static int probe() throws Exception {
+        var loader = ClassLoader.getSystemClassLoader();
+        String name = "samples/numbers.txt";
+        if (loader.getParent().getResource(name) != null) return -1;
+        if (loader.getResourceAsStream("missing.txt") != null) return -2;
+        if (loader.getResources("missing.txt").hasMoreElements()) return -3;
+        var it = loader.getResources(name);
+        if (!it.hasMoreElements() || !it.hasMoreElements()) return -4;
+        var first = it.nextElement();
+        if (!first.toExternalForm().equals(loader.getResource(name).toExternalForm())) return -5;
+        var in = first.openStream();
+        int a = in.read();
+        if (in.read() != 255 || in.read() != -1) return -6;
+        if (first.openStream().read() != a || loader.getResourceAsStream(name).read() != a) return -7;
+        int b = it.nextElement().openStream().read();
+        if (it.hasMoreElements()) return -8;
+        try { it.nextElement(); return -9; } catch (java.util.NoSuchElementException expected) {}
+        try { loader.getResources(null); return -10; } catch (NullPointerException expected) {}
+        return a * 100 + b;
+    }
+    public static void main(String[] args) throws Exception { System.out.println(probe()); }
+}
+"#).unwrap();
+    let tool = |name: &str| {
+        let mut cmd = std::process::Command::new(
+            home.join("bin")
+                .join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+        );
+        cmd.current_dir(temp.path());
+        cmd
+    };
+    assert!(tool("javac").arg(&source).status().unwrap().success());
+    let app = std::fs::read(temp.path().join("ResourceCalls.class")).unwrap();
+    for (paths, value) in [(vec![one.clone(), two.clone()], 1731), (vec![two, one], -6)] {
+        let cp = std::env::join_paths(
+            std::iter::once(temp.path()).chain(paths.iter().map(|p| p.as_path())),
+        )
+        .unwrap();
+        let stock = tool("java")
+            .arg("-cp")
+            .arg(cp)
+            .arg("ResourceCalls")
+            .output()
+            .unwrap();
+        assert!(
+            stock.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stock.stderr)
+        );
+        let expected: i32 = String::from_utf8(stock.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(expected, value);
+        let mut loader = ModClassLoader::new();
+        let mut rt = McRuntime::new();
+        loader.capture_platform_init_errors();
+        loader.set_platform_index(Arc::new(PlatformClassIndex::from_jars(vec![
+            home.join("jmods/java.base.jmod"),
+        ])));
+        loader.set_application_index(Arc::new(PlatformClassIndex::from_jars(paths)));
+        loader.define_class_bytes(&app).unwrap();
+        register_default_mod_shims(&mut loader);
+        let actual = loader.invoke_static("ResourceCalls", "probe", "()I", &[], &mut rt);
+        assert_eq!(
+            actual,
+            Ok(Some(JValue::I32(expected))),
+            "{:?}",
+            loader.platform_init_errors()
+        );
+        assert!(
+            loader.platform_init_errors().is_empty(),
+            "{:?}",
+            loader.platform_init_errors()
+        );
+    }
+}
+
+#[test]
+#[ignore = "set MCHYPER_JDK to the selected pack JDK"]
+fn saved_properties_match_selected_jdk() {
+    let home = PathBuf::from(std::env::var_os("MCHYPER_JDK").unwrap());
+    let temp = TempTree::new("vm-snapshot");
+    let source = temp.path().join("PropertyCalls.java");
+    std::fs::write(&source, r#"
+import jdk.internal.misc.VM;
+public class PropertyCalls {
+    public static int probe() {
+        String key = "java.specification.version";
+        String original = System.setProperty(key, "changed");
+        if (!"21".equals(original) || !"changed".equals(System.getProperty(key))) return -1;
+        if (!original.equals(VM.getSavedProperty(key))) return -2;
+        if (!"changed".equals(System.getProperties().get(key))) return -10;
+        if (!"changed".equals(System.setProperty(key, "later"))) return -3;
+        if (!original.equals(VM.getSavedProperties().get(key))) return -4;
+        if (System.setProperty("probe.after.start", "present") != null) return -5;
+        if (VM.getSavedProperty("probe.after.start") != null) return -6;
+        try { System.setProperty("", "bad"); return -7; } catch (IllegalArgumentException expected) {}
+        try { System.setProperty(key, null); return -8; } catch (NullPointerException expected) {}
+        return "later".equals(System.getProperty(key)) ? 21 : -9;
+    }
+    public static void main(String[] args) { System.out.println(probe()); }
+}
+"#).unwrap();
+    let tool = |name: &str| {
+        let mut cmd = std::process::Command::new(
+            home.join("bin")
+                .join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
+        );
+        cmd.current_dir(temp.path())
+            .args(["--add-exports", "java.base/jdk.internal.misc=ALL-UNNAMED"]);
+        cmd
+    };
+    assert!(tool("javac").arg(&source).status().unwrap().success());
+    let stock = tool("java")
+        .args(["-cp", ".", "PropertyCalls"])
+        .output()
+        .unwrap();
+    assert!(stock.status.success());
+    let expected: i32 = String::from_utf8(stock.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(expected, 21);
+    let index = Arc::new(PlatformClassIndex::from_jars(vec![
+        home.join("jmods/java.base.jmod"),
+    ]));
+    let code = std::fs::read(temp.path().join("PropertyCalls.class")).unwrap();
+    for _ in 0..2 {
+        let mut loader = ModClassLoader::new();
+        let mut rt = McRuntime::new();
+        loader.capture_platform_init_errors();
+        loader.set_platform_index(index.clone());
+        loader.define_class_bytes(&code).unwrap();
+        register_default_mod_shims(&mut loader);
+        let actual = loader.invoke_static("PropertyCalls", "probe", "()I", &[], &mut rt);
+        assert_eq!(
+            actual,
+            Ok(Some(JValue::I32(expected))),
+            "{:?}",
+            loader.platform_init_errors()
+        );
+        assert!(
+            loader.platform_init_errors().is_empty(),
+            "{:?}",
+            loader.platform_init_errors()
+        );
+    }
+}

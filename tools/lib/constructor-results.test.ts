@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { attempts, compare, platformErrors, summarize } from "./constructor-results";
+import { attempts, compare, formatProgress, platformErrors, progress, summarize, verifyArchives } from "./constructor-results";
 
 const selected = ["1\tOne", "1\tOther", "2\tTwo", "3\tThree", "3\tExtra", "4\tClient"];
 const first = "method not found: api/Shared.read(I)V";
@@ -12,6 +12,28 @@ const evidence = [
   "3\tExtra\tc\t()V\treturned\t\tminecraft:block=c:block",
   "4\tClient\t\t\tfiltered\t\t",
 ].join("\n") + "\n";
+
+test("progress separates attempts from selected entries, jars and returns", () => {
+  const rows = attempts(evidence, selected);
+  const errors = platformErrors("3\tExtra\tLib\tmissing\n".repeat(2) +
+    "1\tOne\tLib\tmissing\n1\tOther\tLib\tother\n", rows, "Lib: missing");
+  expect(errors.matching).toEqual([rows[0], rows[4]]);
+  const result = progress(summarize(rows, 5), errors);
+  expect(result).toEqual({
+    attemptedConstructors:{value:5,total:6}, returned:{value:1,total:5},
+    returnedWithoutInitError:{value:0,total:5}, returnedWithInitError:{value:1,total:1},
+    failedConstructors:{value:4,total:5}, attemptedJars:{value:3,total:5},
+    jarsWithoutAttempt:{value:2,total:5}, jarsWithFailure:{value:3,total:3},
+    jarsWithAllAttemptsReturned:{value:0,total:3}, jarsWithInitError:{value:2,total:3},
+    jarsWithAllAttemptsClean:{value:0,total:3},
+  });
+  expect(platformErrors("", rows).allReturnsClean).toBe(0); // mixed jar
+  expect(platformErrors("", rows.slice(4)).allReturnsClean).toBe(1);
+  const filtered = rows.slice(-1);
+  const empty = formatProgress(progress(summarize(filtered, 5), platformErrors("", filtered)));
+  expect(empty).toContain("0/0 (no observations)");
+  expect(empty).not.toMatch(/NaN|Infinity/);
+});
 
 test("count each affected jar once and expose gaps, overloads and partial registrations", () => {
   const rows = attempts(evidence, selected);
@@ -58,4 +80,22 @@ test("first observed initializer per caller is distinct from overlapping owner c
   expect(result.returnedWithoutInitError).toBe(1);
   expect(result.first).toEqual([{error:"java/io/WinNTFileSystem: missing", jars:[1]},
     {error:"java/util/Locale: missing", jars:[2]}]);
+});
+
+test("moving heap handles cannot count as progress but different field slots remain visible", () => {
+  const row = (handle:number, slot:number) => attempts(evidence.replace(first,
+    "invalid bytecode: getfield api/Entry.flag FieldOutOfBounds(" + handle + ", " + slot + ")"), selected);
+  expect(compare(row(452, 7), row(736, 7)).changed).toHaveLength(0);
+  expect(compare(row(452, 7), row(736, 8)).changedFailure).toBe(1);
+});
+
+test("warm scan rechecks every input and rejects an archive with a changed digest", async () => {
+  const file = import.meta.path;
+  const hash = new Bun.CryptoHasher("sha256").update(await Bun.file(file).bytes()).digest("hex");
+  const rows = Array.from({length:7}, (_, i) => [i+1, hash, file].join("\t"));
+  const counts: number[] = [];
+  await verifyArchives(rows, n => counts.push(n));
+  expect(counts).toEqual([1,2,3,4,5,6,7]);
+  rows[5] = rows[5].replace(hash, "0".repeat(64));
+  await expect(verifyArchives(rows, () => {})).rejects.toThrow("Changed archive");
 });

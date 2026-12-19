@@ -13,11 +13,19 @@ use std::{
 fn isolated_constructors() {
     let root = PathBuf::from(env::var_os("MCHYPER_PROBE_DIR").unwrap());
     let paths = fs::read_to_string(root.join("inputs.tsv")).unwrap();
-    let jars = paths
+    let jars: Vec<_> = paths
         .lines()
         .map(|row| PathBuf::from(row.splitn(3, '\t').nth(2).unwrap()))
         .collect();
-    let index = Arc::new(PlatformClassIndex::from_jars(jars));
+    use mchyper_mmt::dep_graph::{FML_METADATA, MAX_DESCRIPTOR_BYTES, fml_versions_from_entries};
+    let mut versions = Vec::new();
+    let index = Arc::new(PlatformClassIndex::from_jars_with_resources(
+        jars,
+        FML_METADATA,
+        MAX_DESCRIPTOR_BYTES,
+        |_, entries| versions.extend(fml_versions_from_entries(entries)),
+    ));
+    let versions = versions.as_slice();
     let libraries = fs::read_to_string(root.join("libraries.tsv")).unwrap();
     let platform = Arc::new(PlatformClassIndex::from_jars(
         libraries
@@ -49,7 +57,7 @@ fn isolated_constructors() {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(line) = lines.get(i) else { break };
-                    send.send((i, probe(line, index.clone(), platform.clone(), declarations.clone())))
+                    send.send((i, probe(line, index.clone(), platform.clone(), declarations.clone(), versions)))
                         .unwrap();
                 }
             });
@@ -75,9 +83,11 @@ fn probe(
     index: Arc<PlatformClassIndex>,
     platform: Arc<PlatformClassIndex>,
     declarations: Option<Arc<PlatformClassIndex>>,
+    versions: &[(String, String)],
 ) -> (String, String) {
     let (_, class) = line.split_once('\t').unwrap();
     let mut ticker = ModBeTicker::new();
+    ticker.loader.install_mod_versions(versions.iter().cloned());
     ticker.loader.set_application_index(index);
     ticker.set_platform_index(platform);
     if let Some(index) = declarations {

@@ -602,3 +602,30 @@ fn fabric_discovery_accepts_regular_hardlinks_but_does_not_follow_symlinks() {
     assert_eq!(discover_fabric_server_jars(&mods).unwrap(), [mods.join("linked.jar"), local]);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn installed_fml_versions_use_root_manifest_and_keep_unknowns_visible() {
+    use mchyper_mmt::dep_graph::fml_versions;
+    let toml = br#"[[mods]]
+modId="alpha"
+version="${file.jarVersion}"
+[[mods]]
+modId="beta"
+version="2.3.4"
+"#;
+    let descriptor = ("META-INF/neoforge.mods.toml", toml.as_slice());
+    let manifest = b"Manifest-Version: 1.0\r\nImplementation-Version: 1.2.\r\n 5-beta\r\n\r\nName: abc\r\nImplementation-Version: wrong\r\n";
+    let entries = [descriptor, ("META-INF/MANIFEST.MF", manifest.as_slice())];
+    assert_eq!(
+        fml_versions(&build_jar(&entries, true)),
+        [
+            ("alpha".to_owned(), "1.2.5-beta".to_owned()),
+            ("beta".to_owned(), "2.3.4".to_owned())
+        ]
+    );
+    let section = b"Manifest-Version: 1.0\n\nName: abc\nImplementation-Version: wrong\n";
+    let missing = build_stored_jar(&[descriptor, ("META-INF/MANIFEST.MF", section)]);
+    assert_eq!(fml_versions(&missing)[0].1, "${file.jarVersion}");
+    let nested = build_stored_jar(&[("META-INF/jarjar/other.jar", &missing)]);
+    assert!(fml_versions(&nested).is_empty());
+}

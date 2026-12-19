@@ -305,10 +305,7 @@ impl ModBeTicker {
                 mchyper_jvmrt::classloader::SHIM_CLASS_EVENT_BUS,
                 0,
             );
-            let container = self.runtime.heap.alloc_instance(
-                mchyper_jvmrt::classloader::SHIM_CLASS_MOD_CONTAINER,
-                0,
-            );
+            let container = self.loader.mod_container_for(&mod_id, &mut self.runtime);
             let dist = self
                 .loader
                 .resolve_static_field_shim(
@@ -456,6 +453,7 @@ impl ModBeTicker {
     ) -> Result<ModBeJarLoadReceipt, String> {
         let entries = extract_jar_classes(jar_bytes)
             .map_err(|err| format!("extract jar classes: {err}"))?;
+        self.loader.install_mod_versions(mchyper_mmt::dep_graph::fml_versions(jar_bytes));
         let jar_classes = entries.len();
         self.loaded_jars = self.loaded_jars.saturating_add(1);
         let mut loaded_classes = 0_usize;

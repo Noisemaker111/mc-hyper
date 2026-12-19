@@ -30,7 +30,8 @@ const BUILTIN_PLATFORMS: &[&str] = &[
     "mcp",
 ];
 
-const MAX_DESCRIPTOR_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum expanded size for a single mod descriptor.
+pub const MAX_DESCRIPTOR_BYTES: usize = 4 * 1024 * 1024;
 const MAX_NESTED_JAR_BYTES: usize = 32 * 1024 * 1024;
 
 /// Dependency relationship declared by a mod toward a target mod ID.
@@ -1151,6 +1152,7 @@ fn classify_jar_entry(name: &str) -> Option<JarEntryKind> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum JarScan {
     IncludeNested,
+    Versions,
     Root,
     FabricDiscovery,
     FabricPack,
@@ -1214,6 +1216,7 @@ fn extract_jar_entries(jar: &[u8], scan: JarScan) -> Option<Vec<(String, Vec<u8>
             }
         }
         let max_bytes = match classify_jar_entry(&name) {
+            _ if scan == JarScan::Versions && name.eq_ignore_ascii_case("META-INF/MANIFEST.MF") => MAX_DESCRIPTOR_BYTES,
             Some(JarEntryKind::Descriptor) => MAX_DESCRIPTOR_BYTES,
             Some(JarEntryKind::NestedJar) if scan == JarScan::IncludeNested => MAX_NESTED_JAR_BYTES,
             _ => continue,
@@ -1461,6 +1464,72 @@ pub fn discover_fabric_server_jars(mods_dir: &Path) -> io::Result<Vec<PathBuf>> 
         selected.push(path.clone());
     }
     Ok(selected)
+}
+
+/// Archive resources needed for the installed FML version index.
+pub const FML_METADATA: &[&str] = &[
+    "META-INF/neoforge.mods.toml",
+    "META-INF/mods.toml",
+    "META-INF/MANIFEST.MF",
+];
+
+/// Installed FML providers only. Never infer an ID or version from a filename,
+/// an embedded dependency, or a different loader's descriptor.
+pub fn fml_versions(jar: &[u8]) -> Vec<(String, String)> {
+    let Some(entries) = extract_jar_entries(jar, JarScan::Versions) else {
+        return Vec::new();
+    };
+    fml_versions_from_entries(&entries)
+}
+
+/// Resolve versions from the same root entries when the classpath scanner
+/// already has the central directory and can read only the requested data.
+pub fn fml_versions_from_entries(entries: &[(String, Vec<u8>)]) -> Vec<(String, String)> {
+    let text = |key: &str| {
+        let mut found = entries
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(key));
+        let (_, value) = found.next()?;
+        if found.next().is_some() {
+            return None;
+        }
+        std::str::from_utf8(value).ok()
+    };
+    let Some(descriptor) =
+        text("META-INF/neoforge.mods.toml").or_else(|| text("META-INF/mods.toml"))
+    else {
+        return Vec::new();
+    };
+    // Main manifest attributes end at the first blank line. Continuation
+    // lines begin with one space, even in the middle of a version string.
+    let version = text("META-INF/MANIFEST.MF").and_then(|manifest| {
+        let mut lines = manifest
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .peekable();
+        while let Some(line) = lines.next() {
+            if let Some((key, value)) = line.split_once(": ")
+                && key.eq_ignore_ascii_case("Implementation-Version")
+            {
+                let mut version = value.to_owned();
+                while let Some(line) = lines.next_if(|next| next.starts_with(' ')) {
+                    version.push_str(&line[1..]);
+                }
+                return Some(version);
+            }
+        }
+        None
+    });
+    parse_mods_toml(descriptor)
+        .into_iter()
+        .map(|node| {
+            let resolved = match &version {
+                Some(v) => node.version.replace("${file.jarVersion}", v),
+                None => node.version,
+            };
+            (node.mod_id, resolved)
+        })
+        .collect()
 }
 
 fn nodes_from_descriptor_texts(entries: &[(String, Vec<u8>)]) -> Vec<ModNode> {

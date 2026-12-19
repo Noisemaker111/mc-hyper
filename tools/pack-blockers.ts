@@ -4,7 +4,7 @@ import { mkdtempSync, readdirSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { exec, main, need, step, verify } from "../lib/run";
-import { attempts, compare, platformErrors, summarize, type Attempt } from "./lib/constructor-results";
+import { attempts, compare, formatProgress, platformErrors, progress, summarize, verifyArchives, type Attempt } from "./lib/constructor-results";
 
 const root = resolve(import.meta.dir, "..");
 const read = (dir: string, file: string) => Bun.file(join(dir, file)).text();
@@ -14,12 +14,14 @@ const lines = (text: string) => text.split(/\r?\n/).filter(Boolean);
 main("pack-blockers", async args => {
   const {positionals, values} = parseArgs({args, allowPositionals: true, options: {
     library: {type:"string", multiple:true}, compare: {type:"string"}, smoke: {type:"boolean"},
-    launcher: {type:"string"}, focus: {type:"string"}, declarations: {type:"string"},
+    launcher: {type:"string"}, focus: {type:"string"}, declarations: {type:"string"}, initializer: {type:"string"},
   }});
   await need("one api-demand run", () => positionals.length === 1 ||
-    "bun tools/pack-blockers.ts DEMAND [--launcher VERSION.json] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--focus ERROR_TEXT]]");
+    "bun tools/pack-blockers.ts DEMAND [--launcher VERSION.json] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--focus ERROR_TEXT | --initializer ERROR_TEXT]]");
   const previous = values.compare && resolve(values.compare);
-  if (values.focus) assert(previous && !values.smoke, "Focus needs --compare and cannot use --smoke");
+  const focused = !!(values.focus || values.initializer);
+  if (focused) assert(previous && !values.smoke && !(values.focus && values.initializer),
+    "Use --compare and one of --focus or --initializer without --smoke");
   const demand = resolve(positionals[0]);
   const out = mkdtempSync(join(root, ".runs", "constructors-"));
   console.log("Evidence", out);
@@ -70,7 +72,7 @@ main("pack-blockers", async args => {
     if (previous && await Bun.file(join(previous, "libraries.tsv")).exists()) {
       const same = pinned === await read(previous, "libraries.tsv");
       console.log("Same supporting libraries:", same);
-      if (values.focus) assert(same, "Focus requires unchanged libraries");
+      if (focused) assert(same, "Focus requires unchanged libraries");
     }
     await Bun.write(join(out, "libraries.tsv"), pinned);
   });
@@ -92,10 +94,18 @@ main("pack-blockers", async args => {
   const cache = join(demand, "constructors-" + key + ".json");
   let before: Attempt[] | undefined;
   const selected = await step("verify archive hashes and locate @Mod classes", async () => {
-    await exec(["javac", "-d", out, ...sources]);
     const warm = await Bun.file(cache).exists();
     const entries = join(out, "entrypoints.tsv");
-    await exec(["java", "-Xmx768m", "-cp", out, "ModConstructors", join(out, "inputs.tsv"), ...(warm ? [] : [entries])]);
+    if (warm) {
+      // The source/JDK/manifest key already pins the scanner. Reverify
+      // contents in bounded parallel streams without recompiling the scanner.
+      await verifyArchives(inputs, checked => {
+        if (checked % 100 === 0 || checked === inputs.length) console.log("Verified", checked + "/" + inputs.length, "archives");
+      });
+    } else {
+      await exec(["javac", "-d", out, ...sources]);
+      await exec(["java", "-Xmx768m", "-cp", out, "ModConstructors", join(out, "inputs.tsv"), entries]);
+    }
     const data = warm ? await Bun.file(cache).json() : {rows: await Bun.file(entries).text()};
     if (warm) assert.equal(data.digest, sha(data.rows), "Damaged annotation cache");
     else await Bun.write(cache, JSON.stringify({rows: data.rows, digest:sha(data.rows)}));
@@ -107,6 +117,11 @@ main("pack-blockers", async args => {
     assert(unique.length && new Set(unique).size === unique.length, "No unique candidates or duplicate rows");
     const candidates = values.smoke ? unique.slice(0, 12) : unique;
     if (previous) before = attempts(await read(previous, "attempts.tsv"), candidates);
+    if (values.initializer && previous && before) {
+      before = platformErrors(await read(previous, "initializers.tsv"), before, values.initializer).matching!;
+      assert(before.length, "No previous initializer errors matched");
+      return before.map(row => row.jar + "\t" + row.owner);
+    }
     if (values.focus && before) {
       const pattern = values.focus;
       before = before.filter(row => row.status === "failed" && row.error.includes(pattern));
@@ -123,20 +138,31 @@ main("pack-blockers", async args => {
   const suppressed = platformErrors(await read(out, "initializers.tsv"), rows);
   const report = summarize(rows, inputs.length);
   await verify("all requested classes accounted for with observed execution", () => report.attemptedJars > 0);
-  if (before) {
+  let previousProgress;
+  if (before && previous) {
+    const selectedSet = new Set(selected);
+    const priorErrors = join(previous, "initializers.tsv");
+    if (await Bun.file(priorErrors).exists()) {
+      const subset = lines(await Bun.file(priorErrors).text()).filter(row =>
+        selectedSet.has(row.split("\t", 2).join("\t")));
+      previousProgress = progress(summarize(before, inputs.length), platformErrors(subset.join("\n"), before));
+      console.log("Previous run, same selected entries");
+      console.log(formatProgress(previousProgress));
+    }
     const diff = compare(before, rows);
     await Bun.write(join(out, "changes.json"), JSON.stringify(diff, null, 2));
     const {changed, ...stats} = diff;
     console.log("Transitions", stats, "total changed", changed.length);
   }
-  const {ranked, families, ...stats} = report;
-  await Bun.write(join(out, "report.json"), JSON.stringify({...report, suppressed, smoke:!!values.smoke,
+  const totals = progress(report, suppressed);
+  const {families} = report;
+  await Bun.write(join(out, "report.json"), JSON.stringify({...report, progress:totals, previousProgress, suppressed, smoke:!!values.smoke,
+    initializer:values.initializer,
     focus:values.focus, declarationDigest, inputDigest:sha(manifest), libraryDigest:sha(await read(out, "libraries.tsv"))}, null, 2));
-  console.log("Constructor results only", stats);
-  console.log("Suppressed platform failures affected", suppressed.jars, "jars and", suppressed.returned, "normal returns");
-  console.log("Returns without a suppressed initializer error:", suppressed.returnedWithoutInitError);
-  console.log("Jars by failed initializer owner (overlap allowed):", suppressed.byOwner);
-  for (const group of suppressed.first.slice(0, 5)) console.log(group.jars.length, "jars first saw", group.error.slice(0, 150));
-  for (const group of families.slice(0, 12)) console.log(group.jars.length, "jars", group.name.slice(0, 155));
+  console.log(focused || values.smoke ? "Selected subset only" : "Isolated constructor results");
+  console.log(formatProgress(totals));
+  console.log("Initializer owners among", report.attemptedJars, "attempted jars (overlap allowed):", suppressed.byOwner);
+  for (const group of suppressed.first.slice(0, 5)) console.log(group.jars.length + "/" + report.attemptedJars, "jars first saw", group.error.slice(0, 150));
+  for (const group of families.slice(0, 12)) console.log(group.jars.length + "/" + report.failedJars, "failing jars", group.name.slice(0, 155));
   console.log("Evidence", basename(out));
 });
