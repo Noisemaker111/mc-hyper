@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter, defaultdict
 from hashlib import file_digest, sha256
+from io import BytesIO
 import json
 from pathlib import Path
 import re
@@ -33,7 +34,14 @@ def metadata(path):
             "models": any(re.match(r"assets/[^/]+/models/.+\.json$", n) for n in names),
             "data": any(n.startswith("data/") and not n.endswith("/") for n in names),
         }
-        ids, required = set(), set()
+        ids, required, nested = set(), set(), set()
+        if flags["jarjar"]:
+            for member in json.loads(jar.read("META-INF/jarjar/metadata.json"))["jars"]:
+                with ZipFile(BytesIO(jar.read(member["path"]))) as child:
+                    descriptor = "META-INF/neoforge.mods.toml"
+                    if descriptor in child.namelist():
+                        doc = tomllib.loads(child.read(descriptor).decode("utf-8-sig"))
+                        nested.update(m["modId"] for m in doc.get("mods", []))
         if flags["neo"]:
             try:
                 doc = tomllib.loads(jar.read("META-INF/neoforge.mods.toml").decode("utf-8-sig"))
@@ -53,7 +61,7 @@ def metadata(path):
                     for dep in deps:
                         if dep.get("type", "required") == "required" and dep.get("side", "BOTH") != "CLIENT":
                             required.add(dep["modId"])
-        return {name for name, present in flags.items() if present}, ids, required
+        return {name for name, present in flags.items() if present}, ids, required, nested
 
 
 def family(message):
@@ -75,13 +83,16 @@ def main():
     args = cli.parse_args()
     manifest = (args.index / "inputs.tsv").read_bytes()
     hashes, features, providers, required = set(), defaultdict(set), defaultdict(set), {}
+    nested = defaultdict(set)
     for row in manifest.decode().splitlines():
         number, expected, path = row.split("\t")
         if expected in hashes or int(number) != len(hashes) + 1:
             raise ValueError("duplicate archive or invalid index")
         hashes.add(expected)
         verify(Path(path), expected)
-        flags, ids, required[number] = metadata(path)
+        flags, ids, required[number], children = metadata(path)
+        for mod in children:
+            nested[mod].add(number)
         for flag in flags:
             features[flag].add(number)
         for mod in ids:
@@ -100,9 +111,14 @@ def main():
         for mod in mods - {"neoforge", "minecraft", "java"}:
             dependents[mod].add(number)
     print("NeoForge top-level IDs", len(providers), "duplicate IDs", sum(len(v) > 1 for v in providers.values()))
+    indirect = dependents.keys() - providers.keys()
     print("required server/both edges by ID only", sum(map(len, dependents.values())),
-          "unique callers", len(set().union(*dependents.values())),
-          "IDs without top-level providers", sorted(dependents.keys() - providers.keys()))
+          "unique callers", len(set().union(*dependents.values())))
+    print("IDs provided only by first-level nested descriptors", sorted(indirect & nested.keys()),
+          "unresolved IDs", sorted(indirect - nested.keys()))
+    print("unique direct callers needing nested IDs", len(set().union(
+        *(dependents[m] for m in indirect & nested.keys()))), "nested IDs in multiple parents",
+        sum(len(v) > 1 for v in nested.values()))
     print("direct dependents", Counter({m: len(v) for m, v in dependents.items()}).most_common(12))
     if not args.run:
         return
