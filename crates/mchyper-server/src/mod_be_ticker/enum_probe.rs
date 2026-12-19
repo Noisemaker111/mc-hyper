@@ -160,7 +160,7 @@ public class EnumCalls {
     ]));
     for native in [false, true] {
         let mut loader = ModClassLoader::new();
-        register_default_mod_shims(&mut loader);
+        mchyper_jvmrt::mod_shims::register_default_mod_shims(&mut loader);
         if native {
             loader.set_native_executor(Box::new(CraneliftClassloaderExecutor::new()));
         }

@@ -103,7 +103,7 @@ fn isolated_constructors() {
         let mut ticker = ModBeTicker::new();
         if env::var_os("MCHYPER_INTERPRET_PROBE").as_deref() == Some(std::ffi::OsStr::new("1")) {
             ticker.loader = ModClassLoader::new();
-            register_default_mod_shims(&mut ticker.loader);
+            ticker.shim_probe = register_default_mod_shims_with_probe(&mut ticker.loader).1;
         }
         ticker.loader.install_mod_versions(versions.iter().cloned());
         ticker.loader.set_application_index(index.clone());

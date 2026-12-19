@@ -7,6 +7,7 @@
 //! shared [`ShimState`] keyed by heap handle; strings live on the
 //! runtime heap as usual.
 
+pub mod block_entity_level;
 mod block_properties;
 mod class_initialization;
 mod class_loading;
@@ -7664,7 +7665,7 @@ fn register_default_mod_shims_with_state(
         st.block_states.entry(handle.0).or_insert_with(|| BlockStateData { block: pos, air: true, props: Vec::new() });
         Ok(Some(alloc_block_state(rt, &mut st, pos, true, Vec::new())))
     });
-    reg(loader, &state, &mut count, "net/minecraft/world/level/block/entity/BlockEntity", "getLevel", "()Lnet/minecraft/world/level/Level;", |_, _, _| Ok(Some(JValue::Null)));
+    block_entity_level::register(loader, &state, &mut count);
 
     // ---- Shim Pack #3: FriendlyByteBuf / RegistryFriendlyByteBuf ----
     for owner in [

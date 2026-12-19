@@ -1352,6 +1352,7 @@ fn live_server_ticks_loaded_mod_block_entities_and_reports_mods_command() {
     assert!(targets >= 2, "/mods reply: {mods_reply}");
     assert_eq!(active, 2, "/mods reply: {mods_reply}");
     assert!(ticks >= 3, "/mods reply: {mods_reply}");
+    assert!(ok > 0, "no real target succeeded: {mods_reply}");
     assert!(ok >= 3, "/mods reply: {mods_reply}");
     assert!(fail >= 3, "/mods reply: {mods_reply}");
 
@@ -1673,6 +1674,7 @@ fn real_unmodified_mod_jar_loads_and_ticks_live_in_server() {
     assert!(targets_count >= 1, "/mods reply: {mods_reply}");
     assert!(active_count >= 1, "/mods reply: {mods_reply}");
     assert!(ticks >= 3, "/mods reply: {mods_reply}");
+    assert!(ok > 0, "no real target succeeded: {mods_reply}");
     assert!(
         ok + fail >= ticks,
         "live target invocations must be counted: {mods_reply}"
@@ -2374,4 +2376,452 @@ fn real_pipe_mod_materializes_exact_256_block_states_and_default_offsets() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// BlockEntity level binding (named-jar `level` field semantics).
+//
+// `mod/LevelBe` extends the named Minecraft `BlockEntity` and its
+// `tick(Level, BlockPos, BlockState)` mirrors SecurityCraft's
+// `LinkableBlockEntity.tick` guard: return immediately unless
+// `hasLevel()` (and `getLevel() != null`), otherwise increment `count`.
+// A detached receiver therefore ticks "successfully" while doing no
+// work; only a level-bound receiver mutates state. That distinction is
+// the whole point of the binding: counting successes alone would hide
+// the original all-null `getLevel()` failure.
+// ---------------------------------------------------------------------------
+
+const BLOCK_ENTITY_OWNER: &str = "net/minecraft/world/level/block/entity/BlockEntity";
+const LEVEL_DESC: &str = "Lnet/minecraft/world/level/Level;";
+const BE_TICK_DESC: &str = "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)V";
+const BE_TYPE_DESC: &str = "Lnet/minecraft/world/level/block/entity/BlockEntityType;";
+const BLOCK_POS_DESC: &str = "Lnet/minecraft/core/BlockPos;";
+const BLOCK_STATE_DESC: &str = "Lnet/minecraft/world/level/block/state/BlockState;";
+
+/// `mod/LevelBe extends BlockEntity`, field `int count`, no-arg ctor
+/// delegating to the named-jar 3-arg `BlockEntity.<init>(type,pos,state)`
+/// with nulls, and a guarded instance tick.
+fn level_be_class_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let count_field = cp.fieldref("mod/LevelBe", "count", "I");
+    let super_init = cp.methodref(
+        BLOCK_ENTITY_OWNER,
+        "<init>",
+        &format!("({BE_TYPE_DESC}{BLOCK_POS_DESC}{BLOCK_STATE_DESC})V"),
+    );
+    let has_level = cp.methodref(BLOCK_ENTITY_OWNER, "hasLevel", "()Z");
+    let get_level = cp.methodref(BLOCK_ENTITY_OWNER, "getLevel", &format!("(){LEVEL_DESC}"));
+
+    let init_code = cat(&[
+        vec![0x2A, 0x01, 0x01, 0x01], // aload_0; aconst_null x3
+        vec![0xB7],
+        u2(super_init), // invokespecial BlockEntity.<init>
+        vec![0xB1],
+    ]);
+    // if (!hasLevel()) return; if (getLevel() == null) return; count++;
+    let tick_code = cat(&[
+        vec![0x2A], // 0: aload_0
+        vec![0xB6],
+        u2(has_level),          // 1: invokevirtual hasLevel()Z
+        vec![0x9A, 0x00, 0x04], // 4: ifne +4 -> 8
+        vec![0xB1],             // 7: return
+        vec![0x2A],             // 8: aload_0
+        vec![0xB6],
+        u2(get_level),          // 9: invokevirtual getLevel()
+        vec![0xC7, 0x00, 0x04], // 12: ifnonnull +4 -> 16
+        vec![0xB1],             // 15: return
+        vec![0x2A, 0x59, 0xB4],
+        u2(count_field),  // 16: aload_0 dup getfield count
+        vec![0x04, 0x60], // iconst_1 iadd
+        vec![0xB5],
+        u2(count_field), // putfield count
+        vec![0xB1],
+    ]);
+    build_class(
+        &mut cp,
+        "mod/LevelBe",
+        BLOCK_ENTITY_OWNER,
+        vec![FieldSpec {
+            access: 0x0002,
+            name: "count",
+            descriptor: "I",
+        }],
+        vec![
+            MethodSpec {
+                access: 0x0001,
+                name: "<init>",
+                descriptor: "()V",
+                max_stack: 4,
+                max_locals: 1,
+                code: init_code,
+            },
+            MethodSpec {
+                access: 0x0001,
+                name: "tick",
+                descriptor: BE_TICK_DESC,
+                max_stack: 3,
+                max_locals: 4,
+                code: tick_code,
+            },
+        ],
+    )
+}
+
+/// `mod/StaticLevelTicker.tick(Level, BlockPos, BlockState, LevelBe)`:
+/// the 1.21.1 static ticker shape; increments the BE parameter's
+/// `count` only when the BE parameter `hasLevel()`.
+fn static_level_ticker_class_bytes() -> Vec<u8> {
+    let mut cp = CpBuilder::new();
+    let has_level = cp.methodref(BLOCK_ENTITY_OWNER, "hasLevel", "()Z");
+    let count_field = cp.fieldref("mod/LevelBe", "count", "I");
+    let tick_code = cat(&[
+        vec![0x2D], // 0: aload_3 (LevelBe param)
+        vec![0xB6],
+        u2(has_level),          // 1: invokevirtual hasLevel()Z
+        vec![0x9A, 0x00, 0x04], // 4: ifne +4 -> 8
+        vec![0xB1],             // 7: return
+        vec![0x2D, 0x59, 0xB4],
+        u2(count_field),  // 8: aload_3 dup getfield count
+        vec![0x04, 0x60], // iconst_1 iadd
+        vec![0xB5],
+        u2(count_field), // putfield count
+        vec![0xB1],
+    ]);
+    build_class(
+        &mut cp,
+        "mod/StaticLevelTicker",
+        "java/lang/Object",
+        Vec::new(),
+        vec![MethodSpec {
+            access: 0x0009,
+            name: "tick",
+            descriptor: "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lmod/LevelBe;)V",
+            max_stack: 3,
+            max_locals: 4,
+            code: tick_code,
+        }],
+    )
+}
+
+fn level_binding_jar() -> Vec<u8> {
+    let be = level_be_class_bytes();
+    let ticker = static_level_ticker_class_bytes();
+    build_stored_jar(&[
+        ("mod/LevelBe.class", &be),
+        ("mod/StaticLevelTicker.class", &ticker),
+    ])
+}
+
+#[test]
+fn level_bound_receivers_tick_and_detached_receivers_do_no_work() {
+    mchyper_jvmrt::classloader::parse_jvm_class(&level_be_class_bytes())
+        .expect("LevelBe class parses");
+    mchyper_jvmrt::classloader::parse_jvm_class(&static_level_ticker_class_bytes())
+        .expect("StaticLevelTicker class parses");
+    let jar = level_binding_jar();
+
+    // --- Attached instance receiver: registration binds the level. ---
+    let mut ticker = ModBeTicker::new();
+    let receipt = ticker
+        .load_mod_jar_bytes(&jar)
+        .expect("load level-binding jar");
+    assert_eq!(receipt.loaded_classes, 2);
+    assert!(receipt.discovered_targets.iter().any(|t| {
+        t.class_name == "mod/LevelBe"
+            && t.method_name == "tick"
+            && t.descriptor == BE_TICK_DESC
+            && !t.is_static
+    }));
+    assert!(
+        receipt
+            .discovered_targets
+            .iter()
+            .any(|t| { t.class_name == "mod/StaticLevelTicker" && t.is_static })
+    );
+
+    let pos = BlockPos::new(11, 64, 11);
+    ticker
+        .register_live_instance(pos, "mod/LevelBe", "tick", BE_TICK_DESC)
+        .expect("register attached LevelBe");
+    assert_eq!(
+        ticker.active_has_level(pos),
+        Some(true),
+        "registration must bind a level"
+    );
+    assert!(ticker.peek_tick_level_handle().is_some());
+    for tick in 1..=3_u64 {
+        let summary = ticker.tick_all(tick);
+        assert_eq!(summary.succeeded, 1, "attached tick {tick}: {summary:?}");
+        assert_eq!(summary.failed, 0);
+    }
+    assert_eq!(ticker.active_instance_field_i32(pos, "count"), Some(3));
+
+    // --- Detach control: same receiver, unbound -> guard returns. ---
+    // Ticks still "succeed" (the guard is a plain return), so the field
+    // count is the discriminating evidence, not the success counter.
+    assert!(ticker.detach_active_level(pos));
+    assert_eq!(ticker.active_has_level(pos), Some(false));
+    for tick in 4..=5_u64 {
+        let summary = ticker.tick_all(tick);
+        assert_eq!(
+            summary.succeeded, 1,
+            "detached guard tick {tick} returns cleanly"
+        );
+    }
+    assert_eq!(
+        ticker.active_instance_field_i32(pos, "count"),
+        Some(3),
+        "detached ticks must not mutate state"
+    );
+
+    // --- Rebind control: binding again resumes real work. ---
+    ticker.bind_active_level(pos).expect("rebind level");
+    assert_eq!(ticker.active_has_level(pos), Some(true));
+    let summary = ticker.tick_all(6);
+    assert_eq!(summary.succeeded, 1);
+    assert_eq!(ticker.active_instance_field_i32(pos, "count"), Some(4));
+
+    // Removal detaches the receiver.
+    assert!(ticker.active_handle(pos).is_some());
+    assert!(ticker.remove_live_instance(pos));
+    assert_eq!(ticker.active_has_level(pos), None);
+
+    // --- Attached static receiver: the BE parameter is bound too. ---
+    let static_pos = BlockPos::new(12, 64, 12);
+    ticker
+        .register_live_instance(
+            static_pos,
+            "mod/StaticLevelTicker",
+            "tick",
+            "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lmod/LevelBe;)V",
+        )
+        .expect("register static level ticker");
+    assert_eq!(ticker.active_has_level(static_pos), Some(true));
+    let be_handle = ticker
+        .active_handle(static_pos)
+        .expect("static BE parameter instance");
+    let count_slot = mchyper_jvmrt::classloader::parse_jvm_class(&level_be_class_bytes())
+        .expect("LevelBe parses")
+        .instance_field_slots["count"];
+    for tick in 7..=9_u64 {
+        let summary = ticker.tick_all(tick);
+        assert_eq!(summary.succeeded, 1, "static tick {tick}: {summary:?}");
+        assert_eq!(summary.failed, 0);
+    }
+    assert_eq!(
+        ticker
+            .read_runtime_state()
+            .heap
+            .get_field(be_handle, count_slot),
+        Ok(mchyper_jvmrt::heap::JValue::I32(3)),
+        "static BE parameter must tick through its bound level"
+    );
+    assert!(ticker.detach_active_level(static_pos));
+    assert_eq!(ticker.active_has_level(static_pos), Some(false));
+    let summary = ticker.tick_all(10);
+    assert_eq!(summary.succeeded, 1);
+    assert_eq!(
+        ticker
+            .read_runtime_state()
+            .heap
+            .get_field(be_handle, count_slot),
+        Ok(mchyper_jvmrt::heap::JValue::I32(3)),
+        "detached static BE parameter must not tick"
+    );
+
+    // --- Never-registered control: a fresh detached instance loaded
+    // directly (no ticker, no binding) runs the same guarded tick and
+    // does no work, proving the guard - not the ticker - gates it. ---
+    let mut loader = mchyper_jvmrt::classloader::ModClassLoader::new();
+    mchyper_jvmrt::mod_shims::register_default_mod_shims(&mut loader);
+    let mut rt = mchyper_jvmrt::mc_thunks::McRuntime::new();
+    for (_name, bytes) in mchyper_ir::classfile::extract_jar_classes(&jar).expect("extract jar") {
+        loader
+            .define_class_bytes(&bytes)
+            .expect("define LevelBe jar class");
+    }
+    let detached = loader
+        .new_instance("mod/LevelBe", &mut rt)
+        .expect("allocate detached LevelBe");
+    loader
+        .invoke_virtual(detached, "<init>", "()V", &[], &mut rt)
+        .expect("construct detached LevelBe");
+    loader
+        .invoke_virtual(
+            detached,
+            "tick",
+            BE_TICK_DESC,
+            &[
+                mchyper_jvmrt::heap::JValue::Null,
+                mchyper_jvmrt::heap::JValue::Null,
+                mchyper_jvmrt::heap::JValue::Null,
+            ],
+            &mut rt,
+        )
+        .expect("detached tick executes its guard and returns");
+    assert_eq!(
+        rt.heap.get_field(detached, count_slot),
+        Ok(mchyper_jvmrt::heap::JValue::I32(0)),
+        "never-bound receiver must do no tick work"
+    );
+
+    // Interpreter static control: a probe-bound BE parameter ticks
+    // through the static shape without the ticker's native executor.
+    let mut loader2 = mchyper_jvmrt::classloader::ModClassLoader::new();
+    let (_count, probe2) =
+        mchyper_jvmrt::mod_shims::register_default_mod_shims_with_probe(&mut loader2);
+    let mut rt2 = mchyper_jvmrt::mc_thunks::McRuntime::new();
+    for (_name, bytes) in mchyper_ir::classfile::extract_jar_classes(&jar).expect("extract jar") {
+        loader2
+            .define_class_bytes(&bytes)
+            .expect("define jar class");
+    }
+    let be2 = loader2
+        .new_instance("mod/LevelBe", &mut rt2)
+        .expect("allocate static BE param");
+    loader2
+        .invoke_virtual(be2, "<init>", "()V", &[], &mut rt2)
+        .expect("construct BE param");
+    let level2 = rt2.heap.alloc_instance(mchyper_jvmrt::heap::CLASS_LEVEL, 0);
+    mchyper_jvmrt::mod_shims::block_entity_level::bind_live(
+        &loader2,
+        &probe2,
+        &mut rt2,
+        be2,
+        Some(level2),
+    );
+    loader2
+        .invoke_static(
+            "mod/StaticLevelTicker",
+            "tick",
+            "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lmod/LevelBe;)V",
+            &[
+                mchyper_jvmrt::heap::JValue::Ref(level2),
+                mchyper_jvmrt::heap::JValue::Null,
+                mchyper_jvmrt::heap::JValue::Null,
+                mchyper_jvmrt::heap::JValue::Ref(be2),
+            ],
+            &mut rt2,
+        )
+        .expect("direct static tick");
+    assert_eq!(
+        rt2.heap.get_field(be2, count_slot),
+        Ok(mchyper_jvmrt::heap::JValue::I32(1)),
+        "interpreter static tick must increment the bound BE parameter"
+    );
+}
+
+/// Explicit real-jar check against the exact SecurityCraft and pinned
+/// named Minecraft jars (inputs/declarations digests recorded by the
+/// constructor run). Ignored by default; run explicitly:
+///
+/// ```text
+/// MCHYPER_REAL_SECURITYCRAFT_JAR=... MCHYPER_REAL_MINECRAFT_NAMED_JAR=... \
+///   cargo test -p mchyper-server --test live_mod_be_tick_e2e \
+///   real_securitycraft_linkable_tick_binds_level -- --ignored --nocapture
+/// ```
+///
+/// Missing jars or zero successful ticks are failures, never skips:
+/// this test cannot report 0/N as proof.
+#[test]
+#[ignore = "explicit real-jar check: set MCHYPER_REAL_SECURITYCRAFT_JAR and MCHYPER_REAL_MINECRAFT_NAMED_JAR"]
+fn real_securitycraft_linkable_tick_binds_level() {
+    let sc_jar = PathBuf::from(std::env::var_os("MCHYPER_REAL_SECURITYCRAFT_JAR")
+        .expect("set MCHYPER_REAL_SECURITYCRAFT_JAR to the pinned jar"));
+    let named_jar = PathBuf::from(std::env::var_os("MCHYPER_REAL_MINECRAFT_NAMED_JAR")
+        .expect("set MCHYPER_REAL_MINECRAFT_NAMED_JAR to the pinned jar"));
+    let named_bytes = std::fs::read(named_jar).expect("read named jar");
+    let sc_bytes = std::fs::read(sc_jar).expect("read mod jar");
+    assert_eq!(mchyper_mmt::sha256_hex(&named_bytes),
+        "9bd927a24ab62f15caa9caa6db13d98317169100dc12595637cf93b7f83e7b3e");
+    assert_eq!(mchyper_mmt::sha256_hex(&sc_bytes),
+        "75ac9e73c60caf58df7069f167dbacc00a640e1418207dff654f56a5fdb5f229");
+    let named_classes =
+        mchyper_ir::classfile::extract_jar_classes(&named_bytes).expect("extract named jar");
+    let block_entity = named_classes
+        .iter()
+        .find(|(name, _)| name == "net/minecraft/world/level/block/entity/BlockEntity.class")
+        .expect("named jar contains BlockEntity.class");
+    let parsed = mchyper_jvmrt::classloader::parse_jvm_class(&block_entity.1)
+        .expect("parse named BlockEntity");
+    for (name, desc) in [
+        ("getLevel", "()Lnet/minecraft/world/level/Level;"),
+        ("hasLevel", "()Z"),
+        ("setLevel", "(Lnet/minecraft/world/level/Level;)V"),
+    ] {
+        assert!(
+            parsed
+                .methods
+                .iter()
+                .any(|m| m.name == name && m.descriptor == desc),
+            "named BlockEntity must declare {name}{desc}; found: {:?}",
+            parsed
+                .methods
+                .iter()
+                .map(|m| format!("{}{}", m.name, m.descriptor))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // Live check against the exact SecurityCraft jar: its
+    // `LinkableBlockEntity.tick` is discovered, registered receivers are
+    // level-bound, and ticks must actually succeed (0/N is a failure).
+    let mut ticker = ModBeTicker::new();
+    let receipt = ticker
+        .load_mod_jar_bytes(&sc_bytes)
+        .expect("load real SecurityCraft jar");
+    assert!(
+        receipt.loaded_classes > 100,
+        "SecurityCraft classes loaded: {}",
+        receipt.loaded_classes
+    );
+    let linkable = "net/geforcemods/securitycraft/api/LinkableBlockEntity";
+    assert!(
+        receipt.discovered_targets.iter().any(|t| {
+            t.class_name == linkable
+                && t.method_name == "tick"
+                && t.descriptor == BE_TICK_DESC
+                && !t.is_static
+        }),
+        "SecurityCraft LinkableBlockEntity.tick{BE_TICK_DESC} target must be discovered; targets: {:?}",
+        receipt
+            .discovered_targets
+            .iter()
+            .map(|t| format!("{}.{}{}", t.class_name, t.method_name, t.descriptor))
+            .collect::<Vec<_>>()
+    );
+
+    let pos = BlockPos::new(21, 64, 21);
+    ticker
+        .register_live_instance(pos, linkable, "tick", BE_TICK_DESC)
+        .expect("register real LinkableBlockEntity receiver");
+    assert_eq!(
+        ticker.active_has_level(pos),
+        Some(true),
+        "registered real receiver must be level-bound before ticking"
+    );
+    let mut total_succeeded = 0_u64;
+    for tick in 1..=3_u64 {
+        let summary = ticker.tick_all(tick);
+        assert_eq!(summary.invocations, 1);
+        assert_eq!(
+            summary.failed, 0,
+            "real LinkableBlockEntity tick {tick} must not fail (last failure: {:?})",
+            summary.last_failure
+        );
+        total_succeeded += summary.succeeded;
+    }
+    assert_eq!(total_succeeded, 3);
+    println!(
+        "real SecurityCraft LinkableBlockEntity: classes={} targets={} succeeded={total_succeeded}/3",
+        receipt.loaded_classes,
+        receipt.discovered_targets.len()
+    );
+
+    // Detached control on the same live receiver: unbinding flips
+    // hasLevel without unregistering.
+    assert!(ticker.detach_active_level(pos));
+    assert_eq!(ticker.active_has_level(pos), Some(false));
+    ticker.bind_active_level(pos).expect("rebind real receiver");
+    assert_eq!(ticker.active_has_level(pos), Some(true));
 }

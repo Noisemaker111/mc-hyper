@@ -28,7 +28,8 @@ use mchyper_ir::classfile::extract_jar_classes;
 use mchyper_jvmrt::classloader::ModClassLoader;
 use mchyper_jvmrt::heap::{CLASS_LEVEL, CLASS_OBJECT, ClassId, JValue, ObjHandle};
 use mchyper_jvmrt::mc_thunks::{McRuntime, ModdedBlockStateLayout};
-use mchyper_jvmrt::mod_shims::register_default_mod_shims;
+use mchyper_jvmrt::mod_shims::block_entity_level;
+use mchyper_jvmrt::mod_shims::{HostBoundaryProbe, register_default_mod_shims_with_probe};
 use mchyper_jvmrt::platform_loader::PlatformClassIndex;
 
 /// One structurally discovered block-entity/tickable method target.
@@ -122,6 +123,8 @@ struct ActiveModBe {
 pub struct ModBeTicker {
     loader: ModClassLoader,
     runtime: McRuntime,
+    shim_probe: HostBoundaryProbe,
+    tick_level: Option<ObjHandle>,
     loaded_jars: usize,
     loaded_class_names: BTreeSet<String>,
     jar_class_groups: Vec<Vec<String>>,
@@ -143,7 +146,7 @@ impl ModBeTicker {
     /// surface installed on its class loader.
     pub fn new() -> Self {
         let mut loader = ModClassLoader::new();
-        register_default_mod_shims(&mut loader);
+        let (_shim_count, shim_probe) = register_default_mod_shims_with_probe(&mut loader);
         // Native-first: every live method frame (static and instance)
         // attempts real Cranelift x86-64 machine code before the
         // bytecode interpreter.
@@ -151,6 +154,8 @@ impl ModBeTicker {
         Self {
             loader,
             runtime: McRuntime::new(),
+            shim_probe,
+            tick_level: None,
             loaded_jars: 0,
             loaded_class_names: BTreeSet::new(),
             jar_class_groups: Vec::new(),
@@ -168,6 +173,31 @@ impl ModBeTicker {
         let mut ticker = Self::new();
         ticker.loader.install_mod_versions([("minecraft".into(), protocol.version_name().into())]);
         ticker
+    }
+
+    /// The ticker's single world-level handle, allocated lazily and
+    /// reused for every bound receiver and `Level` tick argument so a
+    /// block entity's `getLevel()` is identical to the level its tick
+    /// receives.
+    fn tick_level_handle(&mut self) -> ObjHandle {
+        *self
+            .tick_level
+            .get_or_insert_with(|| self.runtime.heap.alloc_instance(CLASS_LEVEL, 0))
+    }
+
+    /// The ticker's world-level handle if allocated, without forcing
+    /// allocation.
+    pub fn peek_tick_level_handle(&self) -> Option<ObjHandle> {
+        self.tick_level
+    }
+
+    fn bind_handle_level(&mut self, handle: ObjHandle) {
+        let level = self.tick_level_handle();
+        block_entity_level::bind_live(&self.loader, &self.shim_probe, &mut self.runtime, handle, Some(level));
+    }
+
+    fn detach_handle_level(&mut self, handle: ObjHandle) {
+        block_entity_level::bind_live(&self.loader, &self.shim_probe, &mut self.runtime, handle, None);
     }
 
     /// Attaches a lazy multi-jar platform class index so unshimmed
@@ -620,6 +650,15 @@ impl ModBeTicker {
             }
             Some(handle)
         };
+        // Attach the receiver to this ticker's level after construction:
+        // named-jar `BlockEntity.level` starts null and real tickers
+        // guard on `hasLevel()`, so an unbound receiver would tick as a
+        // silent no-op. Static tickers bind their block-entity parameter
+        // instance the same way.
+        if let Some(handle) = handle {
+            self.bind_handle_level(handle);
+        }
+        self.remove_live_instance(pos);
         self.active.insert(
             pos,
             ActiveModBe {
@@ -633,9 +672,48 @@ impl ModBeTicker {
         Ok(self.active.len())
     }
 
-    /// Removes any active mod block-entity instance registered at `pos`.
+    /// Removes any active mod block-entity instance registered at `pos`,
+    /// detaching its level first so the receiver returns to detached
+    /// (`hasLevel() == false`) semantics.
     pub fn remove_live_instance(&mut self, pos: BlockPos) -> bool {
-        self.active.remove(&pos).is_some()
+        let removed = self.active.remove(&pos);
+        if let Some(handle) = removed.as_ref().and_then(|entry| entry.handle) {
+            self.detach_handle_level(handle);
+        }
+        removed.is_some()
+    }
+
+    /// Whether the active receiver at `pos` currently has a bound level.
+    pub fn active_has_level(&self, pos: BlockPos) -> Option<bool> {
+        let handle = self.active.get(&pos)?.handle?;
+        Some(block_entity_level::block_entity_has_level(
+            &self.loader,
+            &self.shim_probe,
+            &self.runtime,
+            handle,
+        ))
+    }
+
+    /// Re-attaches the active receiver at `pos` to this ticker's level
+    /// (the same binding registration performs). Returns the level handle.
+    pub fn bind_active_level(&mut self, pos: BlockPos) -> Result<ObjHandle, String> {
+        let handle = self
+            .active
+            .get(&pos)
+            .and_then(|entry| entry.handle)
+            .ok_or_else(|| format!("no active block-entity instance handle at {pos:?}"))?;
+        self.bind_handle_level(handle);
+        Ok(self.tick_level_handle())
+    }
+
+    /// Detaches the active receiver at `pos` from its level without
+    /// unregistering it: subsequent ticks observe `hasLevel() == false`.
+    pub fn detach_active_level(&mut self, pos: BlockPos) -> bool {
+        let Some(handle) = self.active.get(&pos).and_then(|entry| entry.handle) else {
+            return false;
+        };
+        self.detach_handle_level(handle);
+        true
     }
 
     /// Structurally matches a placed modded block id (`ns:path`) to a
@@ -898,7 +976,7 @@ impl ModBeTicker {
                     } else if ty == "net/minecraft/world/level/Level"
                         || ty == "net/minecraft/server/level/ServerLevel"
                     {
-                        let handle = self.runtime.heap.alloc_instance(CLASS_LEVEL, 0);
+                        let handle = self.tick_level_handle();
                         level_handle = Some(handle);
                         args.push(JValue::Ref(handle));
                     } else if ty == "net/minecraft/world/level/block/state/BlockState" {
