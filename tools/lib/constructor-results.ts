@@ -257,7 +257,9 @@ export function compare(before: Attempt[], after: Attempt[], errors?: {before:st
   const changed = [];
   for (const [i, a] of before.entries()) {
     const b = after[i];
-    assert(a.jar === b.jar && a.owner === b.owner && a.id === b.id && a.descriptor === b.descriptor,
+    const firstAttempt = a.status === "unsupported_constructor" && !a.descriptor && !!b.descriptor &&
+      (b.status === "failed" || b.status === "returned");
+    assert(a.jar === b.jar && a.owner === b.owner && a.id === b.id && (a.descriptor === b.descriptor || firstAttempt),
       "Cannot compare different constructors");
     const writesChanged = a.writes.join(",") !== b.writes.join(",");
     const oldInit = prior?.get(a) ?? [], newInit = current?.get(b) ?? [];
@@ -265,6 +267,7 @@ export function compare(before: Attempt[], after: Attempt[], errors?: {before:st
     if (a.status === b.status && stableError(a.error) === stableError(b.error) && !writesChanged && !initChanged) continue;
     const priorWrites = new Set(a.writes), currentWrites = new Set(b.writes);
     changed.push({jar: a.jar, owner: a.owner, before: a.error || a.status, after: b.error || b.status, writesChanged,
+      ...(firstAttempt && {firstAttempt:b.descriptor}),
       ...(writesChanged && {
         removedWrites:a.writes.filter(w => !currentWrites.has(w)),
         addedWrites:b.writes.filter(w => !priorWrites.has(w)),
@@ -273,6 +276,7 @@ export function compare(before: Attempt[], after: Attempt[], errors?: {before:st
       ...(initChanged && {oldInit, newInit})});
   }
   return {
+    firstAttempts: changed.filter(c => c.firstAttempt).length,
     ...(errors && {
       cleanGains: changed.filter(c => !c.cleanBefore && c.cleanAfter).length,
       cleanLosses: changed.filter(c => c.cleanBefore && !c.cleanAfter).length,

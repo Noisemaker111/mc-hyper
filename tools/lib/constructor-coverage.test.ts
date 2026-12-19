@@ -117,7 +117,7 @@ const inner7 = storedZip([
 const jars: Buffer[] = [
   jarWith("example/Control", [BUS], [mod("control")]),
   jarWith("example/Filtered", [BUS], [mod("filtered", { dist: ["CLIENT"] })]),
-  jarWith("example/NeedsContainer", ["(Lnet/neoforged/fml/javafmlmod/FMLModContainer;)V"], [mod("needs")]),
+  jarWith("example/NeedsContainer", ["(Lexample/UnknownContainer;)V"], [mod("needs")]),
   jarWith("example/Dup", [BUS], [mod("dup")]),
   storedZip([
     { name: "example/Dup.class", data: classBytes("example/Dup", [BUS], [mod("dup")]) },
@@ -163,7 +163,9 @@ test("supportedConstructor mirrors the probe injection set", () => {
   expect(supportedConstructor(["()V", BUS, "(Lnet/neoforged/bus/api/IEventBus;Lnet/neoforged/fml/ModContainer;)V"]))
     .toBe("(Lnet/neoforged/bus/api/IEventBus;Lnet/neoforged/fml/ModContainer;)V");
   expect(supportedConstructor(["(I)V"])).toBeUndefined();
-  expect(supportedConstructor(["(Lnet/neoforged/fml/javafmlmod/FMLModContainer;)V"])).toBeUndefined();
+  const concrete = "Lnet/neoforged/fml/javafmlmod/FMLModContainer;";
+  expect(supportedConstructor([`(${concrete})V`])).toBe(`(${concrete})V`);
+  expect(supportedConstructor([`(${concrete}${concrete})V`])).toBeUndefined();
   expect(supportedConstructor(["(Lnet/neoforged/bus/api/IEventBus;)I"])).toBeUndefined();
   expect(supportedConstructor([])).toBeUndefined();
 });

@@ -334,7 +334,7 @@ impl ModBeTicker {
 
     /// Structurally instantiates every loaded `@Mod("...")` entrypoint class
     /// whose constructor injects any subset of NeoForge FML's standard
-    /// `(Dist, IEventBus, ModContainer)` parameters, capturing blocks, items,
+    /// `(Dist, IEventBus, ModContainer, FMLModContainer)` parameters, capturing blocks, items,
     /// block entities, and server configs registered during mod construction.
     /// Returns `(succeeded_classes, failed_classes)`. Purely structural;
     /// fail-closed per entrypoint.
@@ -379,7 +379,10 @@ impl ModBeTicker {
             for param in &param_types {
                 match param.as_str() {
                     "Lnet/neoforged/bus/api/IEventBus;" => args.push(JValue::Ref(event_bus)),
-                    "Lnet/neoforged/fml/ModContainer;" => args.push(JValue::Ref(container)),
+                    // FMLModContainer.constructMod exposes the same instance
+                    // under its abstract and concrete constructor types.
+                    "Lnet/neoforged/fml/ModContainer;"
+                    | "Lnet/neoforged/fml/javafmlmod/FMLModContainer;" => args.push(JValue::Ref(container)),
                     "Lnet/neoforged/api/distmarker/Dist;" => args.push(dist),
                     _ => args.push(JValue::Null),
                 }
@@ -1271,8 +1274,9 @@ fn pick_mod_constructor(inits: &[String]) -> Option<(String, Vec<String>)> {
                 ty,
                 "Lnet/neoforged/bus/api/IEventBus;"
                     | "Lnet/neoforged/fml/ModContainer;"
+                    | "Lnet/neoforged/fml/javafmlmod/FMLModContainer;"
                     | "Lnet/neoforged/api/distmarker/Dist;"
-            ) {
+            ) || params.iter().any(|seen| seen == ty) {
                 valid = false;
                 break;
             }
@@ -1293,6 +1297,18 @@ fn pick_mod_constructor(inits: &[String]) -> Option<(String, Vec<String>)> {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn inject_concrete_container_without_accepting_duplicate_types_or_legacy_context() {
+        let concrete = "Lnet/neoforged/fml/javafmlmod/FMLModContainer;";
+        for other in ["Lnet/neoforged/api/distmarker/Dist;", "Lnet/neoforged/bus/api/IEventBus;"] {
+            let signature = format!("({concrete}{other})V");
+            let (_, params) = pick_mod_constructor(&[signature]).unwrap();
+            assert_eq!(params, [concrete, other]);
+        }
+        assert!(pick_mod_constructor(&[format!("({concrete}{concrete})V")]).is_none());
+        assert!(pick_mod_constructor(&["(Lnet/minecraftforge/fml/javafmlmod/FMLJavaModLoadingContext;)V".into()]).is_none());
+    }
     use crate::pack_data_sync::{
         BlockStateProtocolTable, build_frozen_registry_payloads_with_layouts,
     };

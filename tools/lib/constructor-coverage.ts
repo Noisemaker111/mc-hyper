@@ -39,6 +39,7 @@ const ONLYIN_TYPES = new Set([
 export const SUPPORTED_PARAMS = [
   "Lnet/neoforged/bus/api/IEventBus;",
   "Lnet/neoforged/fml/ModContainer;",
+  "Lnet/neoforged/fml/javafmlmod/FMLModContainer;",
   "Lnet/neoforged/api/distmarker/Dist;",
 ] as const;
 const ATTEMPTED = new Set(["returned", "failed"]);
@@ -133,6 +134,7 @@ export function supportedConstructor(inits: string[]): string | undefined {
   for (const desc of inits) {
     if (!desc.startsWith("(") || !desc.endsWith(")V")) continue;
     const params = paramTypes(desc);
+    if (new Set(params).size !== params.length) continue;
     if (!params.every((p) => (SUPPORTED_PARAMS as readonly string[]).includes(p))) continue;
     if (params.length > bestParams) { best = desc; bestParams = params.length; }
   }

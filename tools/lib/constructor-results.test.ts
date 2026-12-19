@@ -4,6 +4,13 @@ import { attempts, compare, declarationLookup, enumMember, missingClasses, selec
 const selected = ["1\tOne", "1\tOther", "2\tTwo", "3\tThree", "3\tExtra", "4\tClient"];
 const first = "method not found: api/Shared.read(I)V";
 const overload = "method not found: api/Shared.read(J)V";
+test("allow a new attempt only for a previously unsupported entrypoint", () => {
+  const skipped = attempts("1\tOne\ta\t\tunsupported_constructor\t\t", ["1\tOne"]);
+  const returned = attempts("1\tOne\ta\t(Lapi/Container;)V\treturned\t\treg=a", ["1\tOne"]);
+  expect(compare(skipped, returned)).toMatchObject({firstAttempts:1, newlyReturned:1, returnToFailure:0});
+  expect(() => compare(returned, skipped)).toThrow("different constructors");
+  expect(() => compare(skipped, [{...returned[0],id:"other"}])).toThrow("different constructors");
+});
 const evidence = [
   "1\tOne\ta\t()V\tfailed\t" + first + "\tminecraft:item=a:item",
   "1\tOther\ta\t()V\tfailed\t" + first + "\t",
