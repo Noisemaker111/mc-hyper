@@ -54,6 +54,15 @@ async function generate() {
   }
   await Bun.write(join(out, "oracle.txt"), lines.join("\n") + "\n");
   if (fabric) {
+    const loader = join(mappings, "fabric-loader-0.20.1.jar");
+    assert.equal(new Bun.CryptoHasher("sha256").update(await Bun.file(loader).bytes()).digest("hex"),
+      "d0c5a082e07410aaff9de7ab196aa6b4236002870f9ba3ad5c1260fcce5110ad");
+    run(out, "javac", "--release", "21", "-proc:none", "-cp", cp + delimiter + loader,
+      "-d", out, join(import.meta.dir, "parity/Placeable.java"));
+    await Bun.write(join(out, "fabric.mod.json"), JSON.stringify({
+      schemaVersion:1, id:"probe", version:"1.0.0", entrypoints:{main:["proof.Placeable"]},
+    }));
+    run(out, "jar", "cf", "placeable.jar", "fabric.mod.json", "assets", "proof/Placeable.class");
     const mmt = resolve(root, "../modding-accelerator");
     const port = join(mmt, "tools/port");
     const source = [port, ...readdirSync(port, {recursive:true, withFileTypes:true})
@@ -89,6 +98,7 @@ if (fabric) {
   // Pin every byte consumed on replay, including the exact versioned name table.
   const files = [...classes, "oracle.txt", "full.jar", "reduced.jar", "broken.jar"];
   const inputs = [cases, table, join(out, "sync.tsv"),
+    join(import.meta.dir, "parity/Placeable.java"), join(out, "placeable.jar"), join(packaged, "placeable.jar"),
     ...[out, packaged].flatMap(dir => files.map(file => join(dir, file))),
     ...["RegistryCalls", "RegistryOracle", "RegistryPack", "RegistryPackets"]
       .map(name => join(import.meta.dir, "parity", name + ".java"))];

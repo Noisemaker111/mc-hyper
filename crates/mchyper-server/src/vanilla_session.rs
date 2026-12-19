@@ -497,6 +497,7 @@ struct SessionSettings {
     /// item protocol tables; empty when no executed mod registrations
     /// were captured.
     captured_mod_registries: BTreeMap<String, Vec<String>>,
+    direct_placements: BTreeMap<String, Option<String>>,
     /// Materialized `StateDefinition` layouts (`state_count`, `default_offset`)
     /// captured by running each registered modded block's constructor and
     /// `createBlockStateDefinition`.
@@ -1157,6 +1158,7 @@ impl VanillaSessionServer {
         let registered_server_configs = mod_be_ticker.registered_server_configs().to_vec();
         let captured_mod_registries = mod_be_ticker.registered_mod_entries_by_registry();
         let captured_block_states = mod_be_ticker.registered_block_states().clone();
+        let direct_placements = mod_be_ticker.direct_placements();
         let state = Arc::new(Mutex::new(VanillaState {
             blocks_by_dim: BTreeMap::new(),
             next_entity_id: 42,
@@ -1536,6 +1538,7 @@ impl VanillaSessionServer {
             extra_server_configs: config.extra_server_configs.clone(),
             registered_server_configs: registered_server_configs.clone(),
             captured_mod_registries: captured_mod_registries.clone(),
+            direct_placements,
             captured_block_states: captured_block_states.clone(),
             own_world,
             region_dir: region_dir.clone(),
@@ -6949,6 +6952,12 @@ fn handle_play_frame(
                     {
                         let held_idx = player.held_slot.min(8);
                         let candidate = player.inventory[held_idx].as_ref().and_then(|stack| {
+                            if let Some(target) = settings.direct_placements.get(&stack.item_id) {
+                                let block = target.as_ref()?;
+                                conn.item_protocol_table.lookup(&stack.item_id)?;
+                                let state = conn.block_state_table.lookup_modded_default(block)?;
+                                return Some((block.clone(), state, stack.count));
+                            }
                             let vanilla_state = lookup_default_state_id(&stack.item_id);
                             if vanilla_state > 0 {
                                 Some((stack.item_id.clone(), vanilla_state, stack.count))
@@ -6962,8 +6971,17 @@ fn handle_play_frame(
                                 None
                             }
                         });
-                        if let Some((item_name, state_id, count)) = candidate {
-                            placed_block_name = item_name;
+                        if candidate.is_none() && (conn.saw_real_client_config
+                            || player.inventory[held_idx].as_ref()
+                                .is_some_and(|stack| settings.direct_placements.contains_key(&stack.item_id)))
+                        {
+                            drop(guard);
+                            return conn.writer.send(&AcknowledgeBlockChangeS2C {
+                                sequence: place.sequence,
+                            });
+                        }
+                        if let Some((block_name, state_id, count)) = candidate {
+                            placed_block_name = block_name;
                             placed_state_id = state_id;
                             let remaining = count.saturating_sub(1);
                             let wire_slot = i16::try_from(36 + held_idx).unwrap_or(36);
@@ -6977,14 +6995,12 @@ fn handle_play_frame(
                                     item_id: None,
                                 });
                             } else {
-                                if let Some(stack) = player.inventory[held_idx].as_mut() {
-                                    stack.count = remaining;
-                                }
+                                let stack = player.inventory[held_idx].as_mut().expect("held candidate");
+                                stack.count = remaining;
                                 let item_id = conn
                                     .item_protocol_table
-                                    .lookup(&placed_block_name)
-                                    .or_else(|| vanilla_item_protocol_id(&placed_block_name))
-                                    .or(Some(1));
+                                    .lookup(&stack.item_id)
+                                    .or_else(|| vanilla_item_protocol_id(&stack.item_id));
                                 hotbar_slot_sync = Some(ContainerSetSlotS2C {
                                     window_id: 0,
                                     state_id: 0,

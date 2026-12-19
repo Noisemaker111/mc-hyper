@@ -165,3 +165,101 @@ fn registry_packets_java_vectors() {
         assert_eq!(fabric_sync::encode(&[table]).unwrap(), expected);
     }
 }
+
+#[test]
+fn placement_uses_the_registered_block_object_and_keeps_the_item_id() {
+    let server = VanillaSessionServer::bind_with_chunks(
+        "127.0.0.1:0",
+        VanillaSessionConfig::default(),
+        temp_world_dir(),
+        false,
+        vec![],
+        vec![],
+        2,
+    )
+    .unwrap();
+    let settings = SessionSettings {
+        captured_mod_registries: BTreeMap::from([
+            (
+                "minecraft:item".into(),
+                vec!["example:plain".into(), "example:handle".into()],
+            ),
+            (
+                "minecraft:block".into(),
+                vec!["example:plain".into(), "example:target".into()],
+            ),
+        ]),
+        direct_placements: BTreeMap::from([
+            ("example:plain".into(), None),
+            ("example:handle".into(), Some("example:target".into())),
+        ]),
+        ..Default::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    reader
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut conn = ConnState::new(PeerWriter::new(listener.accept().unwrap().0));
+    conn.entity_id = Some(42);
+    conn.saw_real_client_config = true;
+    conn.registry_sync = RegistrySync::FabricComplete;
+    refresh_item_protocol_table(&settings, &mut conn);
+    let mut read = |id| {
+        let frame = read_frame_from(&mut reader, DEFAULT_MAX_PACKET_BYTES).unwrap();
+        assert_eq!(frame.packet_id, id);
+        frame.payload
+    };
+    let target = WireBlockPos { x: 4, y: 65, z: 3 };
+    for (sequence, name) in [(11, "example:plain"), (12, "example:handle")] {
+        let mut player = SurvivalPlayer::new(42, [4.0, 65.0, 1.0]);
+        player.inventory[0] = Some(SurvivalItemStack::new(name, 3));
+        server
+            .state
+            .lock()
+            .unwrap()
+            .survival
+            .players
+            .insert(42, player);
+        let place = UseItemOnC2S {
+            hand: 0,
+            location: WireBlockPos { y: 64, ..target },
+            face: 1,
+            cursor_x: 0.5,
+            cursor_y: 0.5,
+            cursor_z: 0.5,
+            inside_block: false,
+            sequence,
+        };
+        let frame = RawFrame {
+            packet_id: UseItemOnC2S::ID,
+            payload: place.encode(),
+        };
+        assert!(handle_play_frame(
+            &server.state,
+            &settings,
+            &frame,
+            &mut conn
+        ));
+        let ack = AcknowledgeBlockChangeS2C::decode(&read(AcknowledgeBlockChangeS2C::ID)).unwrap();
+        assert_eq!(ack.sequence, sequence);
+        let stack = server.state.lock().unwrap().survival.players[&42].inventory[0]
+            .clone()
+            .unwrap();
+        assert_eq!(stack.item_id, name);
+        if sequence == 11 {
+            assert_eq!(stack.count, 3);
+            assert_eq!(server.block_state(target), None);
+            continue;
+        }
+        let update = BlockUpdate::decode(&read(BlockUpdate::ID)).unwrap();
+        assert_eq!(update.pos, target);
+        assert_eq!(update.block_state_id, 26685);
+        assert_eq!(server.block_state(target), Some(update.block_state_id));
+        let slot = ContainerSetSlotS2C::decode(&read(ContainerSetSlotS2C::ID)).unwrap();
+        assert_eq!(slot.slot, 36);
+        assert_eq!(stack.count, 2);
+        assert_eq!(slot.item_count, 2);
+        assert_eq!(slot.item_id, Some(1333));
+    }
+}

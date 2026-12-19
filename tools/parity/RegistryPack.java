@@ -7,7 +7,7 @@ public class RegistryPack {
         String version = args[0];
         var back = new ModNames.Back(version, new GameDiff.Snap(version));
         Files.createDirectories(Path.of("intermediary"));
-        for (String file : new String[]{"full.jar", "reduced.jar", "broken.jar"}) {
+        for (String file : new String[]{"full.jar", "reduced.jar", "broken.jar", "placeable.jar"}) {
             Files.write(Path.of("intermediary", file), back.jar(Files.readAllBytes(Path.of(file))));
         }
         Files.copy(Path.of("oracle.txt"), Path.of("intermediary/oracle.txt"), StandardCopyOption.REPLACE_EXISTING);

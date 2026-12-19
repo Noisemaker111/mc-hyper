@@ -4,6 +4,23 @@ use super::{ModBeTicker, PlatformClassIndex, names};
 use std::{path::PathBuf, sync::Arc};
 
 impl ModBeTicker {
+    /// A direct Item without a registered BlockItem target cannot place a
+    /// block, even if both registries happen to contain the same name.
+    pub(crate) fn direct_placements(&self) -> std::collections::BTreeMap<String, Option<String>> {
+        let rt = &self.runtime;
+        rt.direct_items
+            .iter()
+            .map(|(name, item)| {
+                let target = rt
+                    .block_item_targets
+                    .get(item)
+                    .and_then(|block| rt.direct_blocks.get(block))
+                    .cloned();
+                (name.clone(), target)
+            })
+            .collect()
+    }
+
     pub(crate) fn load_session_jars(&mut self, paths: &[PathBuf]) -> Result<(), String> {
         let mut application = Vec::new();
         let mut main = Vec::new();
@@ -67,6 +84,7 @@ fn packaged_server_session() {
     let dir = PathBuf::from(std::env::var_os("MCHYPER_REGISTRY_JARS").unwrap());
     for (file, expected) in [
         ("full.jar", vec!["probe:other", "probe:switch"]),
+        ("placeable.jar", vec!["probe:other", "probe:switch"]),
         ("reduced.jar", vec!["probe:other"]),
     ] {
         let mut ticker = ModBeTicker::new();
@@ -77,12 +95,20 @@ fn packaged_server_session() {
         assert_eq!(entries["minecraft:item"], expected);
         assert_eq!(
             entries.get("minecraft:block").map(Vec::as_slice),
-            (file == "full.jar").then_some(&[String::from("probe:switch")][..])
+            (file != "reduced.jar").then_some(&[String::from("probe:switch")][..])
         );
         assert_eq!(
             ticker.runtime.registry_writes.len(),
-            expected.len() + usize::from(file == "full.jar")
+            expected.len() + usize::from(file != "reduced.jar")
         );
+        let placements = ticker.direct_placements();
+        assert_eq!(placements["probe:other"], None);
+        if file != "reduced.jar" {
+            assert_eq!(
+                placements["probe:switch"].as_deref(),
+                (file == "placeable.jar").then_some("probe:switch")
+            );
+        }
     }
     let mut broken = ModBeTicker::new();
     let err = broken
@@ -93,5 +119,7 @@ fn packaged_server_session() {
         broken.runtime.registry_writes,
         [("minecraft:item".to_owned(), "probe:other".to_owned())]
     );
-    println!("Server session matched both providers and refused startup after one write");
+    println!(
+        "Server session matched plain, placeable and reduced providers and refused startup after one write"
+    );
 }
