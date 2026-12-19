@@ -1161,7 +1161,7 @@ impl VanillaSessionServer {
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         let _mod_init_receipt = mod_be_ticker.run_loaded_mod_initializers();
         let registered_server_configs = mod_be_ticker.registered_server_configs().to_vec();
-        let captured_mod_registries = mod_be_ticker.registered_mod_entries_by_registry();
+        let captured_mod_registries = mod_be_ticker.session_registry_entries();
         let captured_block_states = mod_be_ticker.registered_block_states().clone();
         let direct_placements = mod_be_ticker.direct_placements();
         let state = Arc::new(Mutex::new(VanillaState {

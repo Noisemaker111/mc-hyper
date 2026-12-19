@@ -229,6 +229,24 @@ impl ModBeTicker {
             .collect()
     }
 
+    /// Keep the diagnostic capture intact, but never send a failed supplier
+    /// through the single-state fallback used for direct registrations.
+    /// This matters even when every deferred layout failed.
+    pub(crate) fn session_registry_entries(&self) -> BTreeMap<String, Vec<String>> {
+        let mut entries = self.registered_mod_entries_by_registry();
+        if let Some(blocks) = entries.get_mut("minecraft:block") {
+            let unverified: BTreeSet<&str> = self
+                .runtime
+                .registered_block_suppliers
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .filter(|id| !self.runtime.registered_block_states.contains_key(*id))
+                .collect();
+            blocks.retain(|id| !unverified.contains(id.as_str()));
+        }
+        entries
+    }
+
     /// Materialized `StateDefinition` layouts for registered modded blocks
     /// (`ns:path -> ModdedBlockStateLayout`), computed by executing each
     /// block supplier and its `createBlockStateDefinition` + `registerDefaultState`.
@@ -381,6 +399,8 @@ impl ModBeTicker {
             );
         }
         for (block_id, supplier_val) in suppliers {
+            // A previous successful definition cannot certify a later failure.
+            self.runtime.registered_block_states.remove(&block_id);
             let Some(supplier_handle) = supplier_val.as_ref() else {
                 continue;
             };
@@ -428,6 +448,11 @@ impl ModBeTicker {
             };
             if trace {
                 eprintln!("materialize {block_id}: createBlockStateDefinition -> {cbsd:?}");
+            }
+            // Adding a property mutates the builder before the callback
+            // returns. A failed callback leaves a partial layout behind.
+            if !matches!(cbsd, Ok(Ok(None))) {
+                continue;
             }
             let props = self
                 .runtime
@@ -1183,4 +1208,79 @@ fn pick_mod_constructor(inits: &[String]) -> Option<(String, Vec<String>)> {
         }
     }
     best
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use crate::pack_data_sync::{
+        BlockStateProtocolTable, build_frozen_registry_payloads_with_layouts,
+    };
+    use mchyper_jvmrt::classloader::{SHIM_CLASS_BLOCK, SHIM_CLASS_DEFERRED_HOLDER};
+
+    #[test]
+    fn failed_definition_preserves_writes_but_never_publishes_partial_or_stale_states() {
+        let mut ticker = ModBeTicker::new();
+        let id = "probe:gate";
+        let supplier = ticker
+            .runtime
+            .heap
+            .alloc_instance(SHIM_CLASS_DEFERRED_HOLDER, 0);
+        ticker
+            .runtime
+            .registered_block_suppliers
+            .push((id.into(), JValue::Ref(supplier)));
+        ticker.runtime.record_mod_entry("block".into(), "probe".into(), "gate".into());
+        ticker
+            .runtime
+            .registry_writes
+            .push(("minecraft:block".into(), "probe:direct".into()));
+        ticker.loader.register_context_shim(
+            "net/neoforged/neoforge/registries/DeferredHolder",
+            "get",
+            "()Ljava/lang/Object;",
+            Arc::new(|_, rt, _| Ok(Some(JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_BLOCK, 0))))),
+        );
+        let namespaces = BTreeSet::from(["probe".to_owned()]);
+        for fail in [false, true] {
+            ticker.loader.register_context_shim(
+                "net/minecraft/world/level/block/Block",
+                "createBlockStateDefinition",
+                "(Lnet/minecraft/world/level/block/state/StateDefinition$Builder;)V",
+                Arc::new(move |_, rt, args| {
+                    let builder = args[1].as_ref().unwrap();
+                    rt.state_def_builders
+                        .entry(builder.0)
+                        .or_default()
+                        .insert("open".into(), vec!["true".into(), "false".into()]);
+                    if fail {
+                        return Err("failure after property write".to_owned().into());
+                    }
+                    Ok(None)
+                }),
+            );
+            ticker.materialize_registered_block_states();
+            let captures = ticker.registered_mod_entries_by_registry();
+            assert_eq!(captures["minecraft:block"], ["probe:direct", id]);
+            let entries = ticker.session_registry_entries();
+            let layouts = ticker.registered_block_states();
+            let table = BlockStateProtocolTable::for_materialized(&entries, &namespaces, layouts);
+            let payloads = build_frozen_registry_payloads_with_layouts(&entries, &namespaces, layouts);
+            let blocks = payloads
+                .iter()
+                .find(|p| p.registry_name == "minecraft:block")
+                .unwrap();
+            assert_eq!(blocks.ids.iter().any(|(_, name)| name == id), !fail);
+            if fail {
+                assert!(blocks.ids.iter().any(|(_, name)| name == "probe:direct"));
+                assert_eq!(ticker.runtime.state_def_builders.len(), 2);
+                assert!(!layouts.contains_key(id));
+                assert_eq!(entries["minecraft:block"], ["probe:direct"]);
+                assert_eq!(table.lookup_modded_range(id), None);
+                assert_eq!(table.lookup_modded_range("probe:direct").unwrap().1, 1);
+            } else {
+                assert_eq!(table.lookup_modded_range(id).unwrap().1, 2);
+            }
+        }
+    }
 }
