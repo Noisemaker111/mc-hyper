@@ -21,6 +21,7 @@ const base = await pinned(/^java\.base\.jmod$/);
 const guava = await pinned(/^guava-[\d.]+-jre\.jar$/);
 const dist = await pinned(/^mergetool-.*-api\.jar$/);
 const loader = await pinned(/^loader-[\d.]+\.jar$/);
+const neoforge = await pinned(/^neoforge-[\d.]+-universal\.jar$/);
 const home = dirname(dirname(base));
 assert.equal(base, join(home, "jmods", "java.base.jmod"));
 if (process.env.MCHYPER_JDK) assert.equal(resolve(process.env.MCHYPER_JDK), home, "Selected JDK differs from pack");
@@ -41,7 +42,20 @@ if (pair) {
     assert.equal(new Bun.CryptoHasher("sha256").update(await Bun.file(file).bytes()).digest("hex"), hash, file);
   }
 }
-const env = {...process.env, MCHYPER_METADATA_RUN: run, MCHYPER_JDK: home, MCHYPER_GUAVA: guava, MCHYPER_FML_JAR: loader, MCHYPER_DIST_JAR: dist, MCHYPER_MAPPED_SERVER_JAR: mapped};
+// These class-file observations are tied to the pinned archive order.
+// Other input sets can still exercise the synthetic pool and JDK cases.
+const poolRows = (await Bun.file(join(run, "inputs.tsv")).text()).trimEnd().split(/\r?\n/).map(row => row.split("\t"));
+const poolInputs = [
+  ["95", "0e604a7356111c1dd44a00ea42fc1aa960d9faeb978261349df1138fcee4d0b4"],
+  ["360", "63b41898366ac6370c1cbff7879fa23fce3ebc53ab12a1e66188d6106836f709"],
+  ["494", "b5c30321b46cfaa521645a04aff89d2804d8167a25bb23ad4b1ae8da73093a2f"],
+];
+const pool = poolInputs.every(([id,hash]) => poolRows.some(r => r[0] === id && r[1] === hash));
+if (pool) for (const [id, hash] of poolInputs) {
+  const file = poolRows.find(r => r[0] === id)![2];
+  assert.equal(new Bun.CryptoHasher("sha256").update(await Bun.file(file).bytes()).digest("hex"), hash, file);
+} else console.log("Skipping original pool comparison for a different archive index");
+const env = {...process.env, MCHYPER_CONSTRUCTOR_RUN: run, MCHYPER_NEOFORGE_JAR: neoforge, MCHYPER_METADATA_RUN: run, MCHYPER_JDK: home, MCHYPER_GUAVA: guava, MCHYPER_FML_JAR: loader, MCHYPER_DIST_JAR: dist, MCHYPER_MAPPED_SERVER_JAR: mapped};
 console.log("Using", home, "with", basename(dist));
 for (const [target, filters] of [
   [["--lib"], ["mod_shims::"]],
@@ -49,12 +63,14 @@ for (const [target, filters] of [
     "real_file_normalization_matches_selected_jdk", "real_service_loader_matches_selected_jdk", "class_loading_matches_selected_jdk", "resource_lookup_matches_selected_jdk",
     "saved_properties_match_selected_jdk", "selected_resources_share_class_scan_and_preserve_archive_boundaries"]],
 ]) {
-  const result = Bun.spawnSync(["cargo", "test", "--locked", "-p", "mchyper-jvmrt", ...target, "--", "--include-ignored", ...(pair ? [] : ["--skip", "installed_metadata_matches_loader"]), ...filters],
+  const result = Bun.spawnSync(["cargo", "test", "--locked", "-p", "mchyper-jvmrt", ...target, "--", "--include-ignored", ...(pair ? [] : ["--skip", "installed_metadata_matches_loader"]), ...(pool ? [] : ["--skip", "original_annotation_entries_match_jdk21"]), ...filters],
     {cwd: root, env, stderr: "inherit"});
   const log = result.stdout.toString();
   console.log(log);
   assert(result.success, "Rust platform comparison failed");
   const required = target[0] === "--lib" ? ["unsafe_initialization_matches_selected_jdk",
+    "field_handles_match_selected_jdk", "original_factories_are_lazy_preserve_identity_and_propagate_throws",
+    ...(pool ? ["original_annotation_entries_match_jdk21"] : []),
     ...(pair ? ["installed_metadata_matches_loader"] : []),
     "guava_loggers_match_selected_jdk", "public_fields_match_selected_jdk",
     "mapped_properties_expose_mutations_to_compiled_field_reads"] : filters;
