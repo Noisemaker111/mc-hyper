@@ -9135,6 +9135,7 @@ fn register_default_mod_shims_with_state(
             }
         }
         // The field and both registry lookup directions share one per-heap identity.
+        loader.require_exact_fields("net/minecraft/world/level/block/Blocks");
         for (name, descriptor, id, _) in stock_blocks() {
             let captured = state.clone();
             loader.register_static_field_factory(
@@ -10846,6 +10847,32 @@ fn register_pack4_shims(
         "java/util/concurrent/ConcurrentHashMap",
     ];
     for owner in map_owners {
+        if matches!(owner, "java/util/HashMap" | "java/util/LinkedHashMap") {
+            // Keep construction and mutation on the same backing store.
+            // JDK putMapEntries cannot use a shim-initialized loadFactor.
+            reg_ctx(loader, state, count, owner, "<init>", "(Ljava/util/Map;)V", move |loader, state, rt, args| {
+                let dest = recv_handle(args)?;
+                let value = args.get(1).copied().ok_or("missing map source".to_owned())?;
+                if is_null_value(value) {
+                    return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
+                }
+                let src = value.as_ref().ok_or("invalid map source".to_owned())?;
+                let mut st = lock(state);
+                let entries = st.maps.get(&src.0).ok_or("unsupported map copy source".to_owned())?;
+                let order = ordered_keys(&st, src, entries);
+                let capacity = (entries.len() * 4).div_ceil(3).max(1).next_power_of_two();
+                let entries = entries.clone();
+                let keys = st.map_keys.get(&src.0).cloned().unwrap_or_default();
+                st.maps.insert(dest.0, entries);
+                st.map_keys.insert(dest.0, keys);
+                st.map_order.insert(dest.0, MapOrder {
+                    linked: owner == "java/util/LinkedHashMap",
+                    capacity: if order.is_empty() { 16 } else { capacity },
+                    entries: order,
+                });
+                Ok(None)
+            });
+        }
         reg(loader, state, count, owner, "<init>", "()V", move |state, _, args| {
             let handle = recv_handle(args)?;
             let mut st = lock(state);
@@ -15321,6 +15348,29 @@ mod tests {
             let expected = alloc_resource_key(&mut rt, &mut lock(&state),
                 "minecraft:creative_mode_tab".to_owned(), ns, path);
             assert_eq!(key, expected);
+        }
+    }
+
+    #[test]
+    fn no_argument_loggers_use_the_java_caller_and_restore_the_frame() {
+        let mut loader = ModClassLoader::new();
+        register_default_mod_shims(&mut loader);
+        let mut rt = McRuntime::new();
+        for (owner, expected) in [("demo/First", "demo.First"), ("demo/Second", "demo.Second")] {
+            let mut cp = CpBuilder::new();
+            let get = cp.methodref("org/apache/logging/log4j/LogManager", "getLogger",
+                "()Lorg/apache/logging/log4j/Logger;");
+            let name = cp.interface_methodref("org/apache/logging/log4j/Logger", "getName",
+                "()Ljava/lang/String;");
+            let bytes = build_class(&mut cp, owner, "java/lang/Object", vec![], vec![MethodSpec {
+                access: 0x0009, name: "read", descriptor: "()Ljava/lang/String;",
+                max_stack: 1, max_locals: 0,
+                code: cat(&[ref_code(0xb8, get), iface_code(name, 1), vec![0xb0]]),
+            }], vec![]);
+            loader.define_class_bytes(&bytes).unwrap();
+            let value = loader.invoke_static(owner, "read", "()Ljava/lang/String;", &[], &mut rt).unwrap().unwrap();
+            assert_eq!(heap_string(&rt, value).as_deref(), Some(expected));
+            assert_eq!(loader.caller_class(), None);
         }
     }
 

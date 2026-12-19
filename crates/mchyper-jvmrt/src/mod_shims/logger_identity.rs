@@ -12,10 +12,8 @@
 //!   and null arguments throw NullPointerException.
 //! - `LogUtils.getLogger()` is the SLF4J logger for the caller class.
 //!
-//! The shim closures cannot see the calling frame (the existing
-//! `StackLocatorUtil.getCallerClass` shim likewise returns
-//! `java/lang/Object`), so caller forms resolve to that same fallback
-//! class here, keeping every caller form identical to each other.
+//! Java calls use the defining class of the current frame. Direct host
+//! invocations have no Java frame and retain the Object fallback.
 
 use super::*;
 use crate::classloader::SHIM_CLASS_LOGGER;
@@ -145,8 +143,8 @@ fn from_internal_class(
     from_name(state, rt, kind, name, None)
 }
 
-fn from_caller(state: &Arc<Mutex<ShimState>>, rt: &mut McRuntime, kind: Kind) -> JValue {
-    from_internal_class(state, rt, kind, FALLBACK_CLASS)
+fn from_caller(loader: &ModClassLoader, state: &Arc<Mutex<ShimState>>, rt: &mut McRuntime, kind: Kind) -> JValue {
+    from_internal_class(state, rt, kind, loader.caller_class().unwrap_or(FALLBACK_CLASS))
 }
 
 pub(super) fn register(
@@ -162,7 +160,7 @@ pub(super) fn register(
         "org/apache/logging/log4j/LogManager",
         "getLogger",
         "()Lorg/apache/logging/log4j/Logger;",
-        |_, state, rt, _| Ok(Some(from_caller(state, rt, Kind::Log4j))),
+        |loader, state, rt, _| Ok(Some(from_caller(loader, state, rt, Kind::Log4j))),
     );
     reg_ctx(
         loader,
@@ -171,10 +169,10 @@ pub(super) fn register(
         "org/apache/logging/log4j/LogManager",
         "getLogger",
         "(Ljava/lang/String;)Lorg/apache/logging/log4j/Logger;",
-        |_, state, rt, args| {
+        |loader, state, rt, args| {
             let value = args.first().copied().unwrap_or(JValue::Null);
             if is_null_value(value) {
-                return Ok(Some(from_caller(state, rt, Kind::Log4j)));
+                return Ok(Some(from_caller(loader, state, rt, Kind::Log4j)));
             }
             let name = heap_string(rt, value).ok_or_else(|| {
                 "LogManager.getLogger(String) argument is not a String".to_owned()
@@ -192,7 +190,7 @@ pub(super) fn register(
         |loader, state, rt, args| {
             let value = args.first().copied().unwrap_or(JValue::Null);
             if is_null_value(value) {
-                return Ok(Some(from_caller(state, rt, Kind::Log4j)));
+                return Ok(Some(from_caller(loader, state, rt, Kind::Log4j)));
             }
             let handle = value
                 .as_ref()
@@ -214,7 +212,7 @@ pub(super) fn register(
         |loader, state, rt, args| {
             let value = args.first().copied().unwrap_or(JValue::Null);
             if is_null_value(value) {
-                return Ok(Some(from_caller(state, rt, Kind::Log4j)));
+                return Ok(Some(from_caller(loader, state, rt, Kind::Log4j)));
             }
             let handle = value.as_ref().ok_or_else(|| {
                 "LogManager.getLogger(Object) argument is not an Object".to_owned()
@@ -276,7 +274,7 @@ pub(super) fn register(
         "com/mojang/logging/LogUtils",
         "getLogger",
         "()Lorg/slf4j/Logger;",
-        |_, state, rt, _| Ok(Some(from_caller(state, rt, Kind::Slf4j))),
+        |loader, state, rt, _| Ok(Some(from_caller(loader, state, rt, Kind::Slf4j))),
     );
 
     // ---- Logger.getName on both interfaces ----
