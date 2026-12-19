@@ -11,8 +11,9 @@ function run(cwd: string, ...cmd: string[]) {
   return p.stdout.toString();
 }
 const replay = Bun.argv.indexOf("--replay");
-const stacks = Bun.argv.includes("--client-stacks");
-const fabric = Bun.argv.includes("--fabric") || replay >= 0 || stacks;
+const inventory = Bun.argv.includes("--inventory");
+const stacks = inventory || Bun.argv.includes("--client-stacks");
+const fabric = Bun.argv.includes("--fabric") || Bun.argv.includes("--server-session") || replay >= 0 || stacks;
 const client = resolve(root, "../mc-client-hyper");
 mkdirSync(join(root, ".runs"), {recursive:true});
 if (replay >= 0) assert(Bun.argv[replay+1], "expected a trusted Fabric run directory");
@@ -97,11 +98,18 @@ if (fabric) {
   else await Bun.write(receipt, JSON.stringify(digests));
 }
 console.log((await Bun.file(join(out, "oracle.txt")).text()).trim().split(/\r?\n/).join(" "));
-async function capture(cwd: string, ...cmd: string[]) {
-  const p = Bun.spawn(cmd, {cwd, stdout:"pipe", stderr:"pipe"});
+async function execute(cwd: string, cmd: string[], env = process.env) {
+  const start = performance.now();
+  const p = Bun.spawn(cmd, {cwd, env, stdout:"pipe", stderr:"pipe"});
   const [code, stdout, stderr] = await Promise.all([
     p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()
   ]);
+  if (Bun.env.HYPER_PROFILE) console.error(Math.round(performance.now()-start), cmd[0], cmd[1]);
+  return {code, stdout, stderr};
+}
+
+async function capture(cwd: string, ...cmd: string[]) {
+  const {code, stdout, stderr} = await execute(cwd, cmd);
   assert.equal(code, 0, stderr + stdout);
   return stdout.trim();
 }
@@ -116,20 +124,32 @@ async function build(cwd: string, ...targets: string[]) {
   };
 }
 
+async function serverSession() {
+  if (!inventory && !Bun.argv.includes("--server-session")) return [];
+  const session = await execute(root, ["cargo", "test", "--locked", "-p", "mchyper-server", "--lib",
+    "mod_be_ticker::fabric::packaged_server_session", "--", "--ignored", "--exact", "--nocapture"],
+    {...process.env, MCHYPER_REGISTRY_JARS: packaged});
+  assert.equal(session.code, 0, session.stderr + session.stdout);
+  const receipt = session.stdout.split(/\r?\n/).find(s => s.startsWith("Server session matched"));
+  assert(receipt, session.stdout);
+  return [receipt];
+}
+
 async function serverChecks() {
   const exe = await build(root, "-p", "mchyper-jvmrt", "-p", "mchyper-aot", "--example", "compiled_calls", "--example", "native_calls");
   const programs = ["compiled_calls", "native_calls"].map(exe);
-  const results = await Promise.all(programs.map(bin => capture(out, bin, cases, ...classes)));
-  if (fabric) {
-    for (const bin of programs) {
-      const absent = Bun.spawnSync([bin, cases, ...classes], {cwd:packaged});
-      assert(!absent.success);
-      assert.match(absent.stderr.toString(), /FieldNotFound.*class_7923.*field_41178/);
-    }
-    const linked = await Promise.all(programs.map(bin => capture(packaged, bin, "--intermediary", table, cases, ...classes)));
-    results.push(...linked.map(line => "packaged " + line));
-  }
-  return results;
+  const named = programs.map(bin => capture(out, bin, cases, ...classes));
+  if (!fabric) return Promise.all(named);
+  const absent = programs.map(async bin => {
+    const result = await execute(packaged, [bin, cases, ...classes]);
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /FieldNotFound.*class_7923.*field_41178/);
+  });
+  const linked = programs.map(bin => capture(packaged, bin, "--intermediary", table, cases, ...classes));
+  const [results, packagedResults, session] = await Promise.all([
+    Promise.all(named), Promise.all(linked), serverSession(), Promise.all(absent),
+  ]);
+  return [...results, ...packagedResults.map(line => "packaged " + line), ...session];
 }
 
 async function clientChecks() {
@@ -138,7 +158,7 @@ async function clientChecks() {
   if (fabric) targets.push("-p", "horizon-mmt-net", "--example", "fabric_slots");
   const exe = await build(client, ...targets);
   const tasks = [capture(client, exe("registry_calls"), out)];
-  if (fabric) tasks.push(capture(client, exe("registry_calls"), packaged, join(out, "providers.json")));
+  if (fabric) tasks.push(capture(client, exe("registry_calls"), packaged, join(out, "providers.json"), join(out, "registrations.json")));
   const results = await Promise.all(tasks);
   if (fabric) results.push(await capture(client, exe("fabric_slots"), out));
   return results;
@@ -148,18 +168,32 @@ async function clientChecks() {
 const results = await Promise.all([serverChecks(), clientChecks()]);
 console.log(results.flat().join("\n"));
 if (stacks) {
-  // The off-PC client build only needs these two small test outputs.
+  // Only the generated probe jars and small transcripts leave the local run.
+  const inputs = inventory ? ["sync.tsv", "registrations.json", "full.jar", "reduced.jar"] : ["providers.json", "sync.tsv"];
   const command = [
     'dir=$(mktemp -d)',
-    `trap 'rm -f "$dir/providers.json" "$dir/sync.tsv" && rmdir "$dir"' EXIT`,
-    ...await Promise.all(["providers.json", "sync.tsv"].map(async name => {
-      const bytes = await Bun.file(join(out, name)).bytes();
+    `trap 'rm -rf -- "\${dir:?}"' EXIT`,
+    ...await Promise.all(inputs.map(async name => {
+      const bytes = await Bun.file(join(name.endsWith(".jar") ? packaged : out, name)).bytes();
       assert(bytes.length > 0 && bytes.length < 8192);
       return 'echo ' + Buffer.from(bytes).toString("base64") + ' | base64 -d > "$dir/' + name + '"';
     })),
+    inventory ? 'bash tools/hyper/inventory-proof.sh "$dir"' :
     'CARGO_PROFILE_DEV_DEBUG=0 cargo run -p horizon-mmt-host --features client-seam --example fabric_stacks -- "$dir"',
   ].join(" && ");
   const log = run(client, process.execPath, "tools/hyper/remote-run.ts", "test", "--", command);
-  assert.match(log, /Client item decoder preserved both names and counts/);
+  if (inventory) {
+    const transcript = await Bun.file(join(client, ".tmp/hyper-remote-run.log")).text();
+    await Bun.write(join(out, "hotbar.log"), transcript);
+    assert.match(log, /Generated registry and hotbar replay passed/);
+    for (const base of [7000, 9200]) {
+      for (const item of ["probe:switch", "probe:other"]) {
+        assert(transcript.includes(`connection ${base} hotbar[0] = ${item} x3`));
+      }
+      assert(transcript.includes(`server ${base}: missing provider rejected before play`));
+    }
+  } else {
+    assert.match(log, /Client item decoder preserved both names and counts/);
+  }
   console.log(log.trim());
 }
