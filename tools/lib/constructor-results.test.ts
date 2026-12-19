@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { attempts, compare, formatProgress, platformErrors, progress, summarize, verifyArchives } from "./constructor-results";
+import { attempts, compare, declarationLookup, enumMember, selectGroup, formatProgress, platformErrors, progress, summarize, verifyArchives } from "./constructor-results";
 
 const selected = ["1\tOne", "1\tOther", "2\tTwo", "3\tThree", "3\tExtra", "4\tClient"];
 const first = "method not found: api/Shared.read(I)V";
@@ -64,6 +64,8 @@ test("a later failure is distinct from returning and losing a write is visible",
   const diff = compare(before, after);
   expect(diff).toMatchObject({newlyReturned:1, returnToFailure:1, changedFailure:1});
   expect(diff.changed[0].writesChanged).toBeTrue();
+  expect(diff.callersWithRemovedWrites).toBe(1);
+  expect(diff.changed[0].removedWrites).toEqual(["minecraft:item=a:item"]);
   expect(() => attempts(evidence.slice(0, evidence.lastIndexOf("4\t")), selected)).toThrow();
   expect(() => attempts(evidence.replace("2\tTwo", "2\tOne"), selected)).toThrow();
   expect(() => attempts(evidence.replace(first, ""), selected)).toThrow();
@@ -98,4 +100,49 @@ test("warm scan rechecks every input and rejects an archive with a changed diges
   expect(counts).toEqual([1,2,3,4,5,6,7]);
   rows[5] = rows[5].replace(hash, "0".repeat(64));
   await expect(verifyArchives(rows, () => {})).rejects.toThrow("Changed archive");
+});
+
+test("group replay takes an ordered union across terminal and initializer errors", () => {
+  const rows = attempts(evidence, selected);
+  const errors = "1\tOne\tLib\tmissing\n".repeat(2) + "3\tExtra\tLib\tmissing\n2\tTwo\tDep\tmissing\n";
+  const group = selectGroup(rows, errors, ["Lib: missing", "Shared.read(I)", "missing"]);
+  expect(group.selected).toEqual([rows[0],rows[1],rows[2],rows[4]]);
+  expect(group).toMatchObject({jars:3, terminalJars:2, failedJars:2, attempts:4, withWrites:2});
+  expect(group.groups[0]).toMatchObject({terminalJars:0, initializerJars:2, returned:1});
+  expect(() => selectGroup(rows, errors, ["missing", "typo"])).toThrow("typo");
+  expect(() => selectGroup(rows, errors, [""])).toThrow("Empty");
+  expect(() => selectGroup(rows, "4\tClient\tLib\tmissing", ["missing"])).toThrow("unattempted");
+});
+
+test("enum group verifies the actual field, method, flags and declaring class", () => {
+  const type = "Lapi/Choice;";
+  const constant = "field not found: api/Choice.A:" + type;
+  const values = "method not found: api/Choice.values()[" + type;
+  const decl = {name:"api/Choice", access:0x4001, superName:"java/lang/Enum",
+    fields:[{name:"A", access:0x4019, desc:type, attrs:[]}],
+    methods:[{name:"values", access:9, desc:"()[" + type, attrs:[]}]};
+  const lookup = () => decl;
+  const rows = attempts(evidence.replace(first, values), selected);
+  expect(selectGroup(rows, "3\tExtra\tLib\t" + constant, [], lookup).selected).toEqual([rows[0],rows[4]]);
+  expect(enumMember(values.replace("()[", "()"), lookup)).toBeFalse();
+  expect(enumMember(constant.replace(".A:", ".B:"), lookup)).toBeFalse();
+  expect(enumMember(constant, () => undefined)).toBeFalse();
+  decl.fields[0].access = 0x19;
+  expect(enumMember(constant, lookup)).toBeFalse();
+  decl.access = 1;
+  expect(enumMember(values, lookup)).toBeFalse();
+  expect(() => declarationLookup(new Uint8Array([1]), "wrong")).toThrow("Changed declaration");
+});
+
+test("identical return totals cannot conceal one recovered and one newly dirty caller", () => {
+  const rows = attempts(evidence.replace(first, "").replace("failed\t\t", "returned\t\t"), selected);
+  const event = "1\tOne\tLib\tmissing\n";
+  const other = "3\tExtra\tLib\tmissing\n";
+  const diff = compare(rows, rows, {before:event, after:other});
+  expect(diff).toMatchObject({newlyReturned:0, cleanGains:1, cleanLosses:1, initializerChanges:2});
+  expect(diff.changed[0]).toMatchObject({oldInit:["Lib: missing"],newInit:[]});
+  const repeated = compare(rows, rows, {before:event, after:event.repeat(2)});
+  expect(repeated).toMatchObject({cleanGains:0, cleanLosses:0, initializerChanges:1});
+  expect(repeated.changed[0].newInit).toHaveLength(2);
+  expect(compare(rows,rows).cleanGains).toBeUndefined();
 });

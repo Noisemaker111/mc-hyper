@@ -4,7 +4,7 @@ import { mkdtempSync, readdirSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { exec, main, need, step, verify } from "../lib/run";
-import { attempts, compare, formatProgress, platformErrors, progress, summarize, verifyArchives, type Attempt } from "./lib/constructor-results";
+import { attempts, compare, declarationLookup, selectGroup, formatProgress, platformErrors, progress, summarize, verifyArchives, type Attempt } from "./lib/constructor-results";
 
 const root = resolve(import.meta.dir, "..");
 const read = (dir: string, file: string) => Bun.file(join(dir, file)).text();
@@ -13,18 +13,20 @@ const lines = (text: string) => text.split(/\r?\n/).filter(Boolean);
 
 main("pack-blockers", async args => {
   const {positionals, values} = parseArgs({args, allowPositionals: true, options: {
+    match: {type:"string", multiple:true}, enums: {type:"boolean"}, plan: {type:"boolean"},
     library: {type:"string", multiple:true}, compare: {type:"string"}, smoke: {type:"boolean"},
     launcher: {type:"string"}, focus: {type:"string"}, declarations: {type:"string"}, initializer: {type:"string"},
   }});
   await need("one api-demand run", () => positionals.length === 1 ||
-    "bun tools/pack-blockers.ts DEMAND [--launcher VERSION.json] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--focus ERROR_TEXT | --initializer ERROR_TEXT]]");
+    "bun tools/pack-blockers.ts DEMAND [--launcher VERSION.json] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
   const previous = values.compare && resolve(values.compare);
-  const focused = !!(values.focus || values.initializer);
-  if (focused) assert(previous && !values.smoke && !(values.focus && values.initializer),
-    "Use --compare and one of --focus or --initializer without --smoke");
+  const grouped = !!(values.enums || values.match);
+  const focused = !!(values.focus || values.initializer || grouped);
+  if (focused) assert(previous && !values.smoke && [values.focus, values.initializer, grouped].filter(Boolean).length === 1,
+    "Use --compare and one selection mode without --smoke");
+  if (values.plan) assert(grouped && !values.library && !values.launcher && !values.declarations,
+    "Use --plan with --compare and --enums or --match on existing inputs");
   const demand = resolve(positionals[0]);
-  const out = mkdtempSync(join(root, ".runs", "constructors-"));
-  console.log("Evidence", out);
   const manifest = await read(demand, "inputs.tsv");
   if (previous) assert.equal(sha(await read(previous, "inputs.tsv")), sha(manifest), "Different archive inputs");
   const inputs = lines(manifest);
@@ -34,6 +36,41 @@ main("pack-blockers", async args => {
     assert(Number(id) === i + 1 && /^[0-9a-f]{64}$/.test(hash) && file && !hashes.has(hash));
     hashes.add(hash);
   }
+  let groupSummary: Omit<ReturnType<typeof selectGroup>, "selected"> | undefined;
+  async function select(previous: string, rows: Attempt[]) {
+    const receipt = JSON.parse(await read(previous, "report.json"));
+    assert(!receipt.smoke && !receipt.focus && !receipt.initializer && !receipt.groupSummary,
+      "Use a complete, unfiltered comparison as the baseline");
+    assert.equal(receipt.inputDigest, sha(manifest), "Changed input manifest");
+    assert.equal(receipt.libraryDigest, sha(await read(previous, "libraries.tsv")), "Changed library manifest");
+    let lookup;
+    if (values.enums) {
+      const [digest, file] = (await read(previous, "declarations.tsv")).trimEnd().split("\t");
+      assert.equal(digest, receipt.declarationDigest, "Changed declaration pin");
+      lookup = declarationLookup(await Bun.file(file).bytes(), digest);
+    }
+    const errors = await read(previous, "initializers.tsv");
+    const report = summarize(rows, inputs.length);
+    assert.deepEqual(progress(report, platformErrors(errors, rows)), receipt.progress, "Baseline counts changed");
+    const {selected, ...summary} = selectGroup(rows, errors, values.match ?? [], lookup);
+    groupSummary = summary;
+    const total = report.attemptedJars;
+    for (const g of summary.groups) console.log(g.name, g.jars + "/" + total, "jars,",
+      g.terminalJars + "/" + report.failedJars, "terminal,", g.initializerJars + "/" + total, "initializer");
+    console.log("Union", summary.jars + "/" + total, "jars,", summary.terminalJars + "/" + report.failedJars,
+      "terminal matches,", summary.failedJars + "/" + report.failedJars, "failed for any reason,",
+      summary.attempts + "/" + receipt.progress.attemptedConstructors.value,
+      "attempts,", summary.withWrites + "/" + summary.attempts, "already recorded writes");
+    return selected;
+  }
+  if (values.plan && previous) {
+    const rows = attempts(await read(previous, "attempts.tsv"), lines(await read(previous, "selected.tsv")));
+    const selected = await select(previous, rows);
+    await verify("saved observations only, no constructor execution", () => selected.length > 0);
+    return;
+  }
+  const out = mkdtempSync(join(root, ".runs", "constructors-"));
+  console.log("Evidence", out);
   const aliases = new Set(lines(await read(demand, "duplicates.txt")));
   await Bun.write(join(out, "inputs.tsv"), manifest);
   const libraries = new Map<string, string>();
@@ -120,6 +157,10 @@ main("pack-blockers", async args => {
     assert(unique.length && new Set(unique).size === unique.length, "No unique candidates or duplicate rows");
     const candidates = values.smoke ? unique.slice(0, 12) : unique;
     if (previous) before = attempts(await read(previous, "attempts.tsv"), candidates);
+    if (grouped && previous && before) {
+      before = await select(previous, before);
+      return before.map(row => row.jar + "\t" + row.owner);
+    }
     if (values.initializer && previous && before) {
       before = platformErrors(await read(previous, "initializers.tsv"), before, values.initializer).matching!;
       assert(before.length, "No previous initializer errors matched");
@@ -138,21 +179,24 @@ main("pack-blockers", async args => {
     "--", "--exact", "mod_be_ticker::constructor_probe::isolated_constructors", "--ignored", "--nocapture"],
     {cwd:root, env:{MCHYPER_PROBE_DIR:out, RUST_MIN_STACK:"33554432"}}));
   const rows = attempts(await read(out, "attempts.tsv"), selected);
-  const suppressed = platformErrors(await read(out, "initializers.tsv"), rows);
+  const initializers = await read(out, "initializers.tsv");
+  const suppressed = platformErrors(initializers, rows);
   const report = summarize(rows, inputs.length);
   await verify("all requested classes accounted for with observed execution", () => report.attemptedJars > 0);
   let previousProgress;
   if (before && previous) {
     const selectedSet = new Set(selected);
     const priorErrors = join(previous, "initializers.tsv");
+    let history;
     if (await Bun.file(priorErrors).exists()) {
       const subset = lines(await Bun.file(priorErrors).text()).filter(row =>
         selectedSet.has(row.split("\t", 2).join("\t")));
-      previousProgress = progress(summarize(before, inputs.length), platformErrors(subset.join("\n"), before));
+      history = {before:subset.join("\n"), after:initializers};
+      previousProgress = progress(summarize(before, inputs.length), platformErrors(history.before, before));
       console.log("Previous run, same selected entries");
       console.log(formatProgress(previousProgress));
     }
-    const diff = compare(before, rows);
+    const diff = compare(before, rows, history);
     await Bun.write(join(out, "changes.json"), JSON.stringify(diff, null, 2));
     const {changed, ...stats} = diff;
     console.log("Transitions", stats, "total changed", changed.length);
@@ -160,7 +204,7 @@ main("pack-blockers", async args => {
   const totals = progress(report, suppressed);
   const {families} = report;
   await Bun.write(join(out, "report.json"), JSON.stringify({...report, progress:totals, previousProgress, suppressed, smoke:!!values.smoke,
-    initializer:values.initializer,
+    groupSummary, initializer:values.initializer,
     focus:values.focus, declarationDigest, inputDigest:sha(manifest), libraryDigest:sha(await read(out, "libraries.tsv"))}, null, 2));
   console.log(focused || values.smoke ? "Selected subset only" : "Isolated constructor results");
   console.log(formatProgress(totals));

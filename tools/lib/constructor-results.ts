@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {ACC_STATIC, parseClass, zipEntries, type ClassFile} from "./jar";
 
 export async function verifyArchives(inputs: string[], onVerified: (checked: number) => void) {
   let next = 0, checked = 0;
@@ -95,18 +96,26 @@ export function summarize(rows: Attempt[], jarCount: number) {
 
 // A tolerated platform failure may be unrelated to the terminal error.
 // Report it separately, including when the constructor returned normally.
-export function platformErrors(text: string, rows: Attempt[], match?: string) {
+function initializerEvents(text: string, rows: Attempt[]) {
   const byCaller = new Map(rows.map(row => [row.jar + "\t" + row.owner, row]));
+  assert.equal(byCaller.size, rows.length, "Duplicate constructor");
+  return text.split(/\r?\n/).filter(Boolean).map(line => {
+    const fields = line.split("\t");
+    const [jar, caller, owner, error] = fields;
+    const row = byCaller.get(jar + "\t" + caller);
+    assert(fields.length === 4 && row && owner && error, "Invalid platform error or unknown caller");
+    assert(row.status === "failed" || row.status === "returned", "Initializer on unattempted entry");
+    return {row, owner, error};
+  });
+}
+
+export function platformErrors(text: string, rows: Attempt[], match?: string) {
   const affected = new Set<Attempt>();
   const matching = new Set<Attempt>();
   const causes = new Map<string, Set<number>>();
   const first = new Map<string, Set<number>>();
   const windows = new Set<number>(), jdk = new Set<number>(), libraries = new Set<number>();
-  for (const line of text.split(/\r?\n/).filter(Boolean)) {
-    const fields = line.split("\t");
-    const [jar, caller, owner, error] = fields;
-    const row = byCaller.get(jar + "\t" + caller);
-    assert(fields.length === 4 && row && owner && error, "Invalid platform error or unknown caller");
+  for (const {row, owner, error} of initializerEvents(text, rows)) {
     const key = owner + ": " + error;
     if (match && key.includes(match)) matching.add(row);
     // Completion order is observable. The earliest failure is a lead,
@@ -180,21 +189,109 @@ export function formatProgress(p: ReturnType<typeof progress>) {
   ].join("\n");
 }
 
-export function compare(before: Attempt[], after: Attempt[]) {
+function initHistory(rows: Attempt[], text: string) {
+  const history = new Map<Attempt, string[]>();
+  for (const {row, owner, error} of initializerEvents(text, rows)) {
+    if (!history.has(row)) history.set(row, []);
+    history.get(row)!.push(owner + ": " + stableError(error));
+  }
+  return history;
+}
+
+export function compare(before: Attempt[], after: Attempt[], errors?: {before:string, after:string}) {
   assert.equal(before.length, after.length);
+  const prior = errors && initHistory(before, errors.before);
+  const current = errors && initHistory(after, errors.after);
   const changed = [];
   for (const [i, a] of before.entries()) {
     const b = after[i];
     assert(a.jar === b.jar && a.owner === b.owner && a.id === b.id && a.descriptor === b.descriptor,
       "Cannot compare different constructors");
     const writesChanged = a.writes.join(",") !== b.writes.join(",");
-    if (a.status === b.status && stableError(a.error) === stableError(b.error) && !writesChanged) continue;
-    changed.push({jar: a.jar, owner: a.owner, before: a.error || a.status, after: b.error || b.status, writesChanged});
+    const oldInit = prior?.get(a) ?? [], newInit = current?.get(b) ?? [];
+    const initChanged = oldInit.length !== newInit.length || oldInit.some((v, j) => v !== newInit[j]);
+    if (a.status === b.status && stableError(a.error) === stableError(b.error) && !writesChanged && !initChanged) continue;
+    const priorWrites = new Set(a.writes), currentWrites = new Set(b.writes);
+    changed.push({jar: a.jar, owner: a.owner, before: a.error || a.status, after: b.error || b.status, writesChanged,
+      ...(writesChanged && {
+        removedWrites:a.writes.filter(w => !currentWrites.has(w)),
+        addedWrites:b.writes.filter(w => !priorWrites.has(w)),
+      }),
+      ...(errors && {cleanBefore:a.status === "returned" && !oldInit.length, cleanAfter:b.status === "returned" && !newInit.length}),
+      ...(initChanged && {oldInit, newInit})});
   }
   return {
+    ...(errors && {
+      cleanGains: changed.filter(c => !c.cleanBefore && c.cleanAfter).length,
+      cleanLosses: changed.filter(c => c.cleanBefore && !c.cleanAfter).length,
+      initializerChanges: changed.filter(c => c.oldInit).length,
+    }),
+    registrationChanges: changed.filter(c => c.writesChanged).length,
+    callersWithRemovedWrites: changed.filter(c => c.removedWrites?.length).length,
     newlyReturned: changed.filter(c => c.before !== "returned" && c.after === "returned").length,
     returnToFailure: changed.filter(c => c.before === "returned" && c.after !== "returned").length,
     changedFailure: changed.filter(c => c.before !== "returned" && c.after !== "returned" && stableError(c.before) !== stableError(c.after)).length,
     changed,
   };
+}
+
+// Only classify the compiler-generated enum surface after checking both the
+// owner and the exact member against the pinned, non-executable declarations.
+type Declaration = Pick<ClassFile, "name" | "access" | "superName" | "fields" | "methods">;
+export function enumMember(error: string, lookup: (owner: string) => Declaration | undefined) {
+  const miss = /^(method|field) not found: ([^.\s]+)\.([^:(]+)(.*)$/.exec(error);
+  if (!miss) return false;
+  const [, kind, owner, name, suffix] = miss;
+  const type = "L" + owner + ";";
+  const field = kind === "field";
+  if (field ? suffix !== ":" + type : name !== "values" || suffix !== "()[" + type) return false;
+  const decl = lookup(owner);
+  const ACC_ENUM = 0x4000;
+  if (!decl || decl.name !== owner || !(decl.access & ACC_ENUM) || decl.superName !== "java/lang/Enum") return false;
+  const flags = field ? ACC_STATIC | ACC_ENUM : ACC_STATIC;
+  return (field ? decl.fields : decl.methods).some(member =>
+    member.name === name && member.desc === (field ? type : suffix) && (member.access & flags) === flags);
+}
+
+export function declarationLookup(bytes: Uint8Array, expected: string) {
+  assert.equal(new Bun.CryptoHasher("sha256").update(bytes).digest("hex"), expected, "Changed declaration archive");
+  const index = new Map(zipEntries(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))
+    .map(entry => [entry.name, entry] as const));
+  const cache = new Map<string, ClassFile>();
+  return (owner: string) => {
+    const entry = index.get(owner + ".class");
+    if (!entry) return;
+    if (!cache.has(owner)) cache.set(owner, parseClass(entry.read(), {code:false}));
+    return cache.get(owner);
+  };
+}
+
+// Select one ordered union. A caller can fail repeatedly while initializing,
+// then return normally or fail in a different API. Each remains one attempt.
+export function selectGroup(rows: Attempt[], initializers: string, patterns: string[],
+                            lookup?: (owner: string) => Declaration | undefined) {
+  assert(patterns.length || lookup, "Specify at least one group");
+  assert(patterns.every(p => p.trim()), "Empty group pattern");
+  const selectors = patterns.map(pattern => ({
+    name: pattern, matches: (owner: string, error: string) =>
+      (owner ? owner + ": " + error : error).includes(pattern),
+  }));
+  if (lookup) selectors.push({name:"enum members", matches: (_, error) => enumMember(error, lookup)});
+  const events = initializerEvents(initializers, rows);
+  const union = new Set<Attempt>(), direct = new Set<Attempt>();
+  const jars = (items: Attempt[]) => new Set(items.map(row => row.jar)).size;
+  const groups = selectors.map(({name, matches}) => {
+    const terminal = rows.filter(row => row.status === "failed" && matches("", row.error));
+    for (const row of terminal) direct.add(row);
+    const hidden = events.filter(e => matches(e.owner, e.error)).map(e => e.row);
+    const members = [...new Set([...terminal, ...hidden])];
+    assert(members.length, "No previous failures matched " + name);
+    for (const row of members) union.add(row);
+    return {name, terminalJars:jars(terminal), initializerJars:jars(hidden), jars:jars(members),
+      attempts:members.length, returned:members.filter(row => row.status === "returned").length};
+  });
+  const selected = rows.filter(row => union.has(row));
+  return {groups, selected, jars:jars(selected), terminalJars:jars([...direct]),
+    failedJars:jars(selected.filter(r => r.status === "failed")),
+    attempts:selected.length, withWrites:selected.filter(r => r.writes.length).length};
 }

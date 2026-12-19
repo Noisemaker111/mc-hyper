@@ -35,7 +35,7 @@ for (const [label, dir] of [["Server", server], ["Client", client]]) {
 }
 console.log("mmt-oracle.ts check = Java, server and Horizon replay with negative controls");
 console.log("api-demand.ts JARS = ranked compiled dependencies | compiled-proof.ts [RUN SIDE] = Java/Rust replay");
-console.log("pack-blockers.ts DEMAND [--compare RUN [--focus TEXT | --initializer TEXT]] = rank isolated NeoForge constructor failures");
+console.log("pack-blockers.ts DEMAND [--compare RUN [--focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]] = rank isolated NeoForge constructor failures");
 console.log("api = stock method inventory and differential tests | check = component tests | proof = client gaps");
 if (failed) process.exit(1);
 
