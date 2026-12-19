@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { Bot, discoverServerNeoforgeChannels } from "./bot/bot.ts";
 import { Reader } from "./bot/proto.ts";
-import { neoforgeInternalChannels, encodeModdedQuery, PROTO_PLAY, nfChannels, serializeNfChannels, cloneNfChannels } from "./bot/neoforge.ts";
+import { parseModdedQuery, neoforgeInternalChannels, encodeModdedQuery, PROTO_PLAY, nfChannels, serializeNfChannels, cloneNfChannels } from "./bot/neoforge.ts";
 import { linkTree } from "./lib/proc.ts";
 import { main } from "./lib/run.ts";
 import { Server, freePort } from "./lib/server.ts";
@@ -16,6 +16,9 @@ assert.equal(resolve(source, ".."), runs);
 const dir = mkdtempSync(join(runs, "nf-wire-"));
 console.log(dir);
 linkTree(join(source, "libraries"), join(dir, "libraries"));
+const offer = process.env.HORIZON_OFFER ? Buffer.from(await Bun.file(process.env.HORIZON_OFFER).bytes()) : undefined;
+const offered = offer && parseModdedQuery(new Reader(offer));
+if (offered) assert.deepEqual(encodeModdedQuery(offered),offer);
 const slice = process.argv[3];
 if (slice) {
   const manifest = await Bun.file(resolve(import.meta.dir, "../../mc-client-hyper/fixtures/golden/tier1/manifest.json")).json();
@@ -40,9 +43,9 @@ await main("nf-wire", {}, async context => {
   try {
     const learned = slice ? await discoverServerNeoforgeChannels("127.0.0.1",port,"1.21.1",console.log)
       : neoforgeInternalChannels();
-    for (const name of ["NeoProbe", "MissingProbe", "WrongVersion", "WrongFlow", "OptionalProbe", ...(slice ? ["EmptyProbe"] : [])]) {
+    for (const name of offer ? ["HorizonOffer"] : ["NeoProbe", "MissingProbe", "WrongVersion", "WrongFlow", "OptionalProbe", ...(slice ? ["EmptyProbe"] : [])]) {
       const control = name === "MissingProbe";
-      const channels = name === "EmptyProbe" ? nfChannels() : cloneNfChannels(learned);
+      const channels = offered ?? ( name === "EmptyProbe" ? nfChannels() : cloneNfChannels(learned));
       const missing = "probe:required";
       if (control) channels.get(PROTO_PLAY)!.set(missing, {id:missing, version:"1", optional:false});
       if (name === "WrongVersion" || name === "WrongFlow") {
@@ -70,6 +73,7 @@ await main("nf-wire", {}, async context => {
           bot.start().catch(reject);
         });
         const query = encodeModdedQuery(channels).toString("hex");
+        if (offer) assert.equal(query, offer.toString("hex"));
         await Bun.write(join(dir,name+".json"), JSON.stringify({query,packets,outcome,channels:serializeNfChannels(channels)},null,2));
         console.log(name, outcome, packets.map(p=>p.channel));
         assert.ok(packets.some(p=>p.channel==="neoforge:register"));
