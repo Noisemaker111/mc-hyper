@@ -44,6 +44,8 @@ def compare(mods, capture):
 
     if fields(actual) != fields(expected):
         raise AssertionError((fields(actual), fields(expected)))
+    if len(sys.argv)>3:
+        Path(sys.argv[3]).write_text(json.dumps(actual),encoding="utf-8")
     print(f"Matched {len(actual)} required Play declarations, including class-removal controls")
 
 
