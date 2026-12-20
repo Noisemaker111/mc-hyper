@@ -19,9 +19,7 @@ public class LegacyFileCalls {
         return t.getClass().getSimpleName();
     }
 
-    // Byte contents are appended per byte: the interpreter's
-    // String(byte[], off, len, charset) decode reads zeros even for
-    // Java-filled arrays, so it cannot witness readback bytes here.
+    // Check the bytes independently of the decoded String.
     static void appendBytes(StringBuilder out, byte[] b, int n) {
         for (int i = 0; i < n; i++) {
             out.append((char) b[i]);
@@ -138,6 +136,15 @@ public class LegacyFileCalls {
         try (FileInputStream f = new FileInputStream(p.toString())) {
             byte[] all = f.readAllBytes();
             appendBytes(out, all, all.length);
+            out.append(':').append(new String(all, 1, 3, StandardCharsets.UTF_8));
+            out.append(':').append(new String(all, StandardCharsets.UTF_8));
+            byte[] mixed = {88, -61, -87, -19, -96, -128, 89};
+            String decoded = new String(mixed, 1, 5, StandardCharsets.UTF_8);
+            mixed[1] = 0;
+            out.append(':').append(decoded.length()).append(':').append((int) decoded.charAt(0));
+            out.append(':').append((int) decoded.charAt(1));
+            try { new String(all, 3, 3, StandardCharsets.UTF_8); out.append("bad"); }
+            catch (StringIndexOutOfBoundsException expected) { out.append(":bounds"); }
             out.append(f.read()).append(',');
         }
         try (FileInputStream f = new FileInputStream(p.toFile())) {
@@ -395,7 +402,7 @@ fn isolated_channels_match_selected_jdk_and_pinned_callers() {
     );
     assert_eq!(
         stock("legacyRead"),
-        "true5,654,3BCD1,1E,-1-100,ABCDE-1,ABCDE,267-1670,-100,65,BCDEF,-10"
+        "true5,654,3BCD1,1E,-1-100,ABCDE:BCD:ABCDE:2:233:65533:bounds-1,ABCDE,267-1670,-100,65,BCDEF,-10"
     );
     assert_eq!(
         stock("legacyReadErrors"),
