@@ -1,12 +1,41 @@
+import com.google.gson.JsonParser;
+import com.mojang.serialization.JsonOps;
 import com.mojang.serialization.JavaOps;
 import java.util.List;
 import net.minecraft.Util;
+import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.ComponentSerialization;
 import net.minecraft.world.phys.Vec3;
 
 public final class CodecCalls {
     public static int text() {
         return ComponentSerialization.CODEC != null ? 1 : 0;
+    }
+
+    public static int textRoundTrip() throws Exception {
+        var base = Component.literal("hello").withStyle(s -> s.withBold(true).withColor(0xFF5555));
+        base.append(Component.literal(" world").withStyle(s -> s.withItalic(true).withUnderlined(true)));
+        var child = Component.literal("child").withStyle(s -> s.withObfuscated(false).withBold(false));
+        child.append(Component.literal("deep"));
+        base.append(child);
+
+        var codec = ComponentSerialization.CODEC;
+        var ops = JsonOps.INSTANCE;
+        var encoded = codec.encodeStart(ops, base);
+        var json = encoded.getOrThrow(msg -> new RuntimeException(String.valueOf(msg)));
+        var decoded = codec.parse(ops, json).getOrThrow(msg -> new RuntimeException(String.valueOf(msg)));
+
+        var json2 = codec.encodeStart(ops, decoded).getOrThrow(msg -> new RuntimeException(String.valueOf(msg)));
+        if (!json.equals(json2)) return 0;
+        if (!"hello worldchilddeep".equals(decoded.getString())) return 0;
+        if (decoded.getSiblings().isEmpty()) return 0;
+
+        var badColor = codec.parse(ops, JsonParser.parseString("{\"text\":\"ok\",\"color\":\"not-a-color\"}"));
+        if (!badColor.isError()) return 0;
+
+        var badNested = codec.parse(ops, JsonParser.parseString("{\"text\":\"ok\",\"extra\":[{\"text\":\"x\",\"color\":\"nope\"}]}"));
+        if (!badNested.isError()) return 0;
+        return 1;
     }
 
     private static int check(Vec3 v) {
@@ -73,6 +102,10 @@ public final class CodecCalls {
     }
 
     public static void main(String[] methods) throws Exception {
+        if (List.of(methods).contains("textRoundTrip")) {
+            net.minecraft.SharedConstants.tryDetectVersion();
+            net.minecraft.server.Bootstrap.bootStrap();
+        }
         for (String name : methods) {
             System.out.println(name + "=" + CodecCalls.class.getMethod(name).invoke(null));
         }

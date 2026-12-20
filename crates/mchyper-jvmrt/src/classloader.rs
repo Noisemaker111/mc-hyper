@@ -674,6 +674,11 @@ pub const SHIM_CLASS_SOUND_EVENT: ClassId = ClassId(1046);
 pub const SHIM_CLASS_LOG_MARKER: ClassId = ClassId(1047);
 /// SLF4J's adapter implements a different API from its Log4j delegate.
 pub const SHIM_CLASS_SLF4J_LOGGER: ClassId = ClassId(1048);
+/// Stock properties retain their concrete Java types for casts and overloads.
+pub const SHIM_CLASS_BOOLEAN_PROPERTY: ClassId = ClassId(1049);
+pub const SHIM_CLASS_INTEGER_PROPERTY: ClassId = ClassId(1050);
+pub const SHIM_CLASS_ENUM_PROPERTY: ClassId = ClassId(1051);
+pub const SHIM_CLASS_DIRECTION_PROPERTY: ClassId = ClassId(1052);
 /// `BlockEntity` model / BakedModel handle.
 pub const SHIM_CLASS_OBJECT: ClassId = ClassId::OBJECT;
 
@@ -2272,6 +2277,10 @@ impl ModClassLoader {
             SHIM_CLASS_BOOLEAN => "java/lang/Boolean",
             SHIM_CLASS_CHARACTER => "java/lang/Character",
             SHIM_CLASS_DIRECTION => "net/minecraft/core/Direction",
+            SHIM_CLASS_BOOLEAN_PROPERTY => "net/minecraft/world/level/block/state/properties/BooleanProperty",
+            SHIM_CLASS_INTEGER_PROPERTY => "net/minecraft/world/level/block/state/properties/IntegerProperty",
+            SHIM_CLASS_ENUM_PROPERTY => "net/minecraft/world/level/block/state/properties/EnumProperty",
+            SHIM_CLASS_DIRECTION_PROPERTY => "net/minecraft/world/level/block/state/properties/DirectionProperty",
             SHIM_CLASS_COMPONENT => "net/minecraft/network/chat/Component",
             SHIM_CLASS_UUID => "java/util/UUID",
             SHIM_CLASS_MAP_ENTRY => "java/util/Map$Entry",
@@ -4058,10 +4067,23 @@ impl ModClassLoader {
             SHIM_CLASS_BLOCK_STATE => &["net/minecraft/world/level/block/state/BlockState"],
             SHIM_CLASS_BLOCK_ENTITY => &["net/minecraft/world/level/block/entity/BlockEntity"],
             SHIM_CLASS_CHAT_FORMATTING => &["net/minecraft/ChatFormatting"],
-            SHIM_CLASS_PROPERTY => &[
-                "net/minecraft/world/level/block/state/properties/Property",
+            SHIM_CLASS_PROPERTY => &["net/minecraft/world/level/block/state/properties/Property"],
+            SHIM_CLASS_BOOLEAN_PROPERTY => &[
                 "net/minecraft/world/level/block/state/properties/BooleanProperty",
+                "net/minecraft/world/level/block/state/properties/Property",
+            ],
+            SHIM_CLASS_INTEGER_PROPERTY => &[
+                "net/minecraft/world/level/block/state/properties/IntegerProperty",
+                "net/minecraft/world/level/block/state/properties/Property",
+            ],
+            SHIM_CLASS_ENUM_PROPERTY => &[
+                "net/minecraft/world/level/block/state/properties/EnumProperty",
+                "net/minecraft/world/level/block/state/properties/Property",
+            ],
+            SHIM_CLASS_DIRECTION_PROPERTY => &[
                 "net/minecraft/world/level/block/state/properties/DirectionProperty",
+                "net/minecraft/world/level/block/state/properties/EnumProperty",
+                "net/minecraft/world/level/block/state/properties/Property",
             ],
             SHIM_CLASS_INT_STREAM => &["java/util/stream/IntStream"],
             SHIM_CLASS_DATA_COMPONENT => &["net/minecraft/core/component/DataComponentType"],

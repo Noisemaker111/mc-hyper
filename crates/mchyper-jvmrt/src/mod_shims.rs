@@ -11,6 +11,7 @@ pub mod block_entity_level;
 mod block_properties;
 mod class_initialization;
 mod class_loading;
+pub mod codec_providers;
 mod component_formatting;
 mod constant_pool;
 mod data_component_type;
@@ -19,6 +20,7 @@ mod directories;
 pub(crate) mod field_handles;
 mod heap_buffer;
 mod id_resolver;
+mod item_stack_set;
 mod java_logging;
 mod location_methods;
 mod logger_identity;
@@ -38,7 +40,9 @@ mod registry_holders;
 mod registry_set_builder;
 mod service_loader;
 mod sound_events;
+mod state_properties;
 mod string_construction;
+mod thread_groups;
 
 #[cfg(test)]
 fn oracle_source(name: &str) -> String {
@@ -59,7 +63,7 @@ use crate::classloader::{
     SHIM_CLASS_DIRECTION, SHIM_CLASS_HASH_SET, SHIM_CLASS_ILLEGAL_ARGUMENT,
     SHIM_CLASS_ILLEGAL_STATE, SHIM_CLASS_INTEGER,
     SHIM_CLASS_ITERATOR, SHIM_CLASS_LONG, SHIM_CLASS_NONNULL_LIST,
-    SHIM_CLASS_NULL_POINTER, SHIM_CLASS_OBJECT_ARRAY, SHIM_CLASS_OPTIONAL, SHIM_CLASS_PROPERTY,
+    SHIM_CLASS_NULL_POINTER, SHIM_CLASS_OBJECT_ARRAY, SHIM_CLASS_OPTIONAL,
     SHIM_CLASS_REGISTRY, SHIM_CLASS_RESOURCE_KEY, SHIM_CLASS_RESOURCE_LOCATION,
     SHIM_CLASS_RUNTIME, SHIM_CLASS_STREAM, SHIM_CLASS_TAG_KEY,
     SHIM_CLASS_EVENT_BUS, SHIM_CLASS_MOD_LIST,
@@ -99,6 +103,7 @@ struct ShimState {
     /// (`AbstractQueuedSynchronizer` / `ReentrantLock`) recognize the
     /// owning thread via reference identity (`current == exclusiveOwnerThread`).
     main_thread: Option<ObjHandle>,
+    next_thread_id: Option<i64>,
     optionals: HashMap<i32, Option<JValue>>,
     locations: HashMap<i32, (String, String)>,
     block_positions: HashMap<i32, (i32, i32, i32)>,
@@ -112,6 +117,7 @@ struct ShimState {
     boxed: HashMap<i32, JValue>,
     boolean_constants: [Option<JValue>; 2],
     sets: HashMap<i32, Vec<JValue>>,
+    stack_sets: std::collections::HashSet<i32>,
     enums: HashMap<i32, (String, i32)>,
     directions: HashMap<i32, (String, i32, i32, i32, i32)>,
     components: HashMap<i32, String>,
@@ -132,6 +138,7 @@ struct ShimState {
     levels: HashMap<i32, LevelData>,
     byte_bufs: HashMap<i32, ByteBufState>,
     properties: HashMap<i32, String>,
+    stock_properties: state_properties::Properties,
     chat_formattings: HashMap<i32, (String, i32)>,
     data_components: HashMap<i32, String>,
     tag_keys: HashMap<i32, (ObjHandle, ObjHandle)>,
@@ -3523,28 +3530,16 @@ fn alloc_completed_future(
 }
 
 fn alloc_property_with_values(
+    class_id: ClassId,
     rt: &mut McRuntime,
     state: &mut ShimState,
     name: String,
     values: Vec<String>,
 ) -> JValue {
-    let handle = rt.heap.alloc_instance(SHIM_CLASS_PROPERTY, 0);
+    let handle = rt.heap.alloc_instance(class_id, 0);
     state.properties.insert(handle.0, name.clone());
     rt.property_possible_values.insert(handle.0, (name, values));
     JValue::Ref(handle)
-}
-
-fn alloc_property(
-    rt: &mut McRuntime,
-    state: &mut ShimState,
-    name: String,
-) -> JValue {
-    alloc_property_with_values(
-        rt,
-        state,
-        name,
-        vec!["true".to_owned(), "false".to_owned()],
-    )
 }
 
 fn property_value_name(rt: &McRuntime, state: &ShimState, val: JValue) -> String {
@@ -3840,6 +3835,14 @@ fn register_default_mod_shims_with_state(
 
     // ---- java/lang/String ----
     string_construction::register(loader, &state, &mut count);
+    reg_ctx(loader, &state, &mut count, "java/lang/String", "charAt", "(I)C", |loader, _, rt, args| {
+        let receiver = recv_handle(args)?;
+        let index = i32_arg(args, 1)?;
+        let text = rt.heap.java_string(receiver).map_err(|_| "charAt on non-string".to_owned())?;
+        let unit = usize::try_from(index).ok().and_then(|i| text.encode_utf16().nth(i));
+        unit.map(|c| Some(JValue::I32(i32::from(c))))
+            .ok_or_else(|| loader.implicit_exception("java/lang/StringIndexOutOfBoundsException", rt))
+    });
     reg_ctx(loader, &state, &mut count, "java/lang/String", "length", "()I", |loader, _, rt, args| {
         let receiver = recv_handle(args)?;
         let text = heap_string(rt, JValue::Ref(receiver))
@@ -4615,6 +4618,7 @@ fn register_default_mod_shims_with_state(
     public_fields::register(loader, &state, &mut count);
     reflected_factory::register(loader, &state, &mut count);
     reflected_fields::register(loader, &state, &mut count);
+    codec_providers::register(loader, &state, &mut count);
     registry_codecs::register(loader, &state, &mut count);
     registry_holders::register(loader, &state, &mut count);
     sound_events::register(loader, &state, &mut count);
@@ -4996,16 +5000,7 @@ fn register_default_mod_shims_with_state(
         let rhs = args.get(1).and_then(|v| v.as_ref());
         let st = lock(state);
         let same = match (lhs, rhs) {
-            (Some(a), Some(b)) => {
-                let item_a = st.item_ids.get(&a.0).copied().unwrap_or(JValue::Null);
-                let item_b = st.item_ids.get(&b.0).copied().unwrap_or(JValue::Null);
-                if item_identity(rt, &st, item_a) != item_identity(rt, &st, item_b) {
-                    false
-                } else {
-                    st.item_components.get(&a.0).cloned().unwrap_or_default()
-                        == st.item_components.get(&b.0).cloned().unwrap_or_default()
-                }
-            }
+            (Some(a), Some(b)) => item_stack_set::same_stack(rt, &st, a, b),
             _ => false,
         };
         Ok(Some(JValue::I32(i32::from(same))))
@@ -5905,6 +5900,7 @@ fn register_default_mod_shims_with_state(
         Ok(Some(JValue::Ref(handle)))
     });
 
+    item_stack_set::register(loader, &state, &mut count);
     // ---- Shim Pack #2: java/util/HashSet & Set ----
     for owner in ["java/util/HashSet", "java/util/Set"] {
         reg(loader, &state, &mut count, owner, "<init>", "()V", |state, _, args| {
@@ -5919,7 +5915,7 @@ fn register_default_mod_shims_with_state(
             let exists = st
                 .sets
                 .get(&handle.0)
-                .is_some_and(|set| set.iter().any(|v| values_equal(rt, &st, *v, value)));
+                .is_some_and(|set| set.iter().any(|v| item_stack_set::equals(rt, &st, handle, *v, value)));
             if exists {
                 return Ok(Some(JValue::I32(0)));
             }
@@ -5930,7 +5926,7 @@ fn register_default_mod_shims_with_state(
             let handle = recv_handle(args)?;
             let needle = args.get(1).copied().unwrap_or(JValue::Null);
             let st = lock(state);
-            let found = st.sets.get(&handle.0).is_some_and(|set| set.iter().any(|v| values_equal(rt, &st, *v, needle)));
+            let found = st.sets.get(&handle.0).is_some_and(|set| set.iter().any(|v| item_stack_set::equals(rt, &st, handle, *v, needle)));
             Ok(Some(JValue::I32(i32::from(found))))
         });
         reg(loader, &state, &mut count, owner, "remove", "(Ljava/lang/Object;)Z", |state, rt, args| {
@@ -5940,7 +5936,7 @@ fn register_default_mod_shims_with_state(
             let pos = st
                 .sets
                 .get(&handle.0)
-                .and_then(|set| set.iter().position(|v| values_equal(rt, &st, *v, needle)));
+                .and_then(|set| set.iter().position(|v| item_stack_set::equals(rt, &st, handle, *v, needle)));
             match pos {
                 Some(index) => {
                     if let Some(set) = st.sets.get_mut(&handle.0) {
@@ -7413,6 +7409,7 @@ fn register_default_mod_shims_with_state(
         let name = str_arg(rt, args, 0)?;
         let mut st = lock(state);
         Ok(Some(alloc_property_with_values(
+            crate::classloader::SHIM_CLASS_BOOLEAN_PROPERTY,
             rt,
             &mut st,
             name,
@@ -7427,7 +7424,7 @@ fn register_default_mod_shims_with_state(
             .map(|n| n.to_string())
             .collect();
         let mut st = lock(state);
-        Ok(Some(alloc_property_with_values(rt, &mut st, name, values)))
+        Ok(Some(alloc_property_with_values(crate::classloader::SHIM_CLASS_INTEGER_PROPERTY, rt, &mut st, name, values)))
     });
     reg_ctx(loader, &state, &mut count, "net/minecraft/world/level/block/state/StateDefinition$Builder", "add", "([Lnet/minecraft/world/level/block/state/properties/Property;)Lnet/minecraft/world/level/block/state/StateDefinition$Builder;", |loader, state, rt, args| {
         let builder = recv_handle(args)?;
@@ -7531,18 +7528,7 @@ fn register_default_mod_shims_with_state(
         let mut st = lock(state);
         Ok(Some(alloc_block_state(rt, &mut st, JValue::Null, false, Vec::new())))
     });
-    reg_ctx(loader, &state, &mut count, "net/minecraft/world/level/block/state/properties/Property", "getName", "()Ljava/lang/String;", |loader, state, rt, args| {
-        let handle = recv_handle(args)?;
-        if let Some(name) = lock(state).properties.get(&handle.0).cloned() {
-            return Ok(Some(JValue::Ref(rt.heap.alloc_string(name))));
-        }
-        if let Some(field_val) = loader.get_instance_field_by_name(handle, "name", rt)
-            && let Some(name) = heap_string(rt, field_val)
-        {
-            return Ok(Some(JValue::Ref(rt.heap.alloc_string(name))));
-        }
-        Ok(Some(JValue::Ref(rt.heap.alloc_string(String::new()))))
-    });
+    state_properties::register(loader, &state, &mut count);
     for owner in ["net/minecraft/world/level/block/Block", "net/minecraft/world/level/block/state/BlockBehaviour"] {
         reg_ctx(loader, &state, &mut count, owner, "<init>", "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V", |loader, state, rt, args| {
             let handle = recv_handle(args)?;
@@ -7570,12 +7556,14 @@ fn register_default_mod_shims_with_state(
             {
                 data.block = JValue::Ref(handle);
                 let props_snapshot = data.props.clone();
-                for (prop_name, _prop_ref, prop_val) in props_snapshot {
+                for (prop_name, prop_ref, prop_val) in props_snapshot {
                     let clean_name = prop_name
                         .strip_prefix("prop:")
                         .unwrap_or(&prop_name)
                         .to_owned();
-                    prop_map.insert(clean_name, property_value_name(rt, &st, prop_val));
+                    let label = state_properties::saved_label(&st, prop_ref, prop_val)
+                        .map(str::to_owned).unwrap_or_else(|| property_value_name(rt, &st, prop_val));
+                    prop_map.insert(clean_name, label);
                 }
             }
             if !prop_map.is_empty() {
@@ -7643,6 +7631,9 @@ fn register_default_mod_shims_with_state(
         let handle = recv_handle(args)?;
         let property = args.get(1).copied().unwrap_or(JValue::Null);
         let value = args.get(2).copied().unwrap_or(JValue::Null);
+        if let Some(h) = property.as_ref() {
+            state_properties::label(loader, state, rt, h, value)?;
+        }
         let lifted_prop_name = property
             .as_ref()
             .and_then(|h| loader.get_instance_field_by_name(h, "name", rt))
@@ -8570,13 +8561,7 @@ fn register_default_mod_shims_with_state(
     reg(loader, &state, &mut count, "java/lang/Thread", "registerNatives", "()V", |_, _, _| {
         Ok(None)
     });
-    reg(loader, &state, &mut count, "java/lang/Thread", "currentThread", "()Ljava/lang/Thread;", |state, rt, _| {
-        let mut st = lock(state);
-        let handle = *st.main_thread.get_or_insert_with(|| {
-            rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_THREAD, 0)
-        });
-        Ok(Some(JValue::Ref(handle)))
-    });
+    thread_groups::register(loader, &state, &mut count);
     reg(loader, &state, &mut count, "java/lang/String", "intern", "()Ljava/lang/String;", |_, rt, args| {
         let handle = recv_handle(args)?;
         let Some(text) = heap_string(rt, JValue::Ref(handle)) else {
@@ -8584,15 +8569,6 @@ fn register_default_mod_shims_with_state(
         };
         let canonical = rt.heap.intern_string(text, Some(handle));
         Ok(Some(JValue::Ref(canonical)))
-    });
-    reg(loader, &state, &mut count, "java/lang/Thread", "isVirtual", "()Z", |_, _, _| {
-        Ok(Some(JValue::I32(0)))
-    });
-    reg(loader, &state, &mut count, "java/lang/Thread", "getThreadGroup", "()Ljava/lang/ThreadGroup;", |_, rt, _| {
-        Ok(Some(JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0))))
-    });
-    reg(loader, &state, &mut count, "java/lang/Thread", "getName", "()Ljava/lang/String;", |_, rt, _| {
-        Ok(Some(JValue::Ref(rt.heap.alloc_string("main"))))
     });
     for desc in [
         "(I)Ljava/lang/Class;",
@@ -8776,12 +8752,14 @@ fn register_default_mod_shims_with_state(
         let _ = rt.heap.set_field(obj, slot, JValue::I32(old.wrapping_add(delta)));
         Ok(Some(JValue::I32(old)))
     });
-    reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "getAndAddLong", "(Ljava/lang/Object;JJ)J", |_, rt, args| {
-        let Some(obj) = args.get(1).and_then(|v| v.as_ref()) else {
-            return Ok(Some(JValue::I64(0)));
-        };
-        let slot = i64_arg(args, 2)?.max(0) as usize;
+    reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "getAndAddLong", "(Ljava/lang/Object;JJ)J", |state, rt, args| {
+        let offset = i64_arg(args, 2)?;
         let delta = i64_arg(args, 3)?;
+        if matches!(args.get(1), Some(JValue::Null)) {
+            return thread_groups::atomic_add(state, offset, delta).map_err(|e|e.to_string());
+        }
+        let obj = recv_handle(&args[1..])?;
+        let slot = usize::try_from(offset).map_err(|_| "invalid atomic field offset".to_owned())?;
         let old = rt.heap.get_field(obj, slot).ok().and_then(|v| v.as_i64()).unwrap_or(0);
         let _ = rt.heap.set_field(obj, slot, JValue::I64(old.wrapping_add(delta)));
         Ok(Some(JValue::I64(old)))
@@ -9154,33 +9132,16 @@ fn register_default_mod_shims_with_state(
                 }),
             );
         }
-        for name in [
-            "CUSTOM_NAME",
-            "CONTAINER",
-            "CONTAINER_LOOT",
-            "JUKEBOX_PLAYABLE",
-        ] {
+        const COMPONENTS:&str = "net/minecraft/core/component/DataComponents";
+        loader.require_exact_fields(COMPONENTS);
+        for row in include_str!("component_fields_1_21_1.tsv").lines() {
+            let (field, rest) = row.split_once('\t').expect("component field");
+            let (descriptor,id) = rest.split_once('\t').expect("component registry key");
             let captured = state.clone();
-            loader.register_static_field_factory(
-                "net/minecraft/core/component/DataComponents",
-                name,
-                "Lnet/minecraft/core/component/DataComponentType;",
-                Arc::new(move |rt| {
-                    let mut st = lock(&captured);
-                    alloc_data_component(rt, &mut st, name)
-                }),
-            );
+            loader.register_static_field_factory(COMPONENTS, field, descriptor, Arc::new(move |rt| {
+                alloc_data_component(rt, &mut lock(&captured), id)
+            }));
         }
-        let captured = state.clone();
-        loader.register_static_field_factory(
-            "net/minecraft/world/level/block/state/properties/BlockStateProperties",
-            "WATERLOGGED",
-            "Lnet/minecraft/world/level/block/state/properties/BooleanProperty;",
-            Arc::new(move |rt| {
-                let mut st = lock(&captured);
-                alloc_property(rt, &mut st, "waterlogged".to_owned())
-            }),
-        );
         // MMT observes the canonical registry and location after stock bootstrap.
         for row in include_str!("tag_fields_1_21_1.tsv").lines() {
             let (owner, rest) = row.split_once('\t').expect("tag owner");
@@ -10625,7 +10586,7 @@ fn register_pack4_shims(
         let mut changed = false;
         if st.sets.contains_key(&handle.0) {
             for value in additions {
-                if !st.sets[&handle.0].iter().any(|v| values_equal(rt, &st, *v, value)) {
+                if !st.sets[&handle.0].iter().any(|v| item_stack_set::equals(rt, &st, handle, *v, value)) {
                     st.sets.entry(handle.0).or_default().push(value);
                     changed = true;
                 }
@@ -10839,7 +10800,7 @@ fn register_pack4_shims(
             let mut st = lock(state);
             let mut changed = false;
             for item in additions {
-                let exists = st.sets.get(&handle.0).is_some_and(|set| set.iter().any(|v| values_equal(rt, &st, *v, item)));
+                let exists = st.sets.get(&handle.0).is_some_and(|set| set.iter().any(|v| item_stack_set::equals(rt, &st, handle, *v, item)));
                 if !exists {
                     st.sets.entry(handle.0).or_default().push(item);
                     changed = true;
@@ -10862,7 +10823,7 @@ fn register_pack4_shims(
             let before = before_set.len();
             let kept: Vec<JValue> = before_set
                 .into_iter()
-                .filter(|item| !removals.iter().any(|r| values_equal(rt, &st, *item, *r)))
+                .filter(|item| !removals.iter().any(|r| item_stack_set::equals(rt, &st, handle, *item, *r)))
                 .collect();
             let changed = kept.len() != before;
             st.sets.insert(handle.0, kept);
@@ -10894,7 +10855,7 @@ fn register_pack4_shims(
                 }
                 items
             }).unwrap_or_default();
-            let all = needle.iter().all(|item| set.iter().any(|v| values_equal(rt, &st, *v, *item)));
+            let all = needle.iter().all(|item| set.iter().any(|v| item_stack_set::equals(rt, &st, handle, *v, *item)));
             Ok(Some(JValue::I32(i32::from(all))))
         });
     }
@@ -11721,7 +11682,7 @@ fn register_pack4_shims(
         let handle = recv_handle(args)?;
         let name = {
             let st = lock(state);
-            st.item_components.get(&handle.0).and_then(|c| c.get("dc:custom_name").copied()).and_then(|v| heap_string(rt, v))
+            st.item_components.get(&handle.0).and_then(|c| c.get("dc:minecraft:custom_name").copied()).and_then(|v| heap_string(rt, v))
         };
         let text = name.unwrap_or_else(|| {
             let st = lock(state);
@@ -12929,28 +12890,6 @@ fn register_pack4_shims(
         reg(loader, state, count, owner, "setAccessible", "(Z)V", |state, _, args| {
             set_object_prop(&mut lock(state), recv_handle(args)?, "accessible", JValue::I32(i32::from(bool_arg(args, 1))));
             Ok(None)
-        });
-        reg_ctx(loader, state, count, owner, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", |loader, state, rt, args| {
-            let field = recv_handle(args)?;
-            let (owner, name) = reflected_fields::identity(loader, rt, field)?;
-            let meta = loader.loaded_class(&owner).and_then(|c| c.fields.iter().find(|f| f.name == name))
-                .cloned().ok_or_else(|| "unknown reflected field".to_owned())?;
-            if meta.access_flags & 1 == 0 && object_prop_int(&lock(state), field, "accessible", 0) == 0 {
-                return Err(loader.implicit_exception("java/lang/IllegalAccessException", rt));
-            }
-            let value = if meta.is_static {
-                loader.ensure_initialized(&owner, rt)?;
-                loader.get_static(&owner, &name).ok_or_else(|| "missing reflected static field".to_owned())?
-            } else {
-                let target = recv_handle(&args[1..]).map_err(|_| loader.implicit_exception("java/lang/NullPointerException", rt))?;
-                let class = loader.class_name_of_handle(target, rt).ok_or_else(|| "unknown field target".to_owned())?;
-                if !loader.is_assignable_from(&owner, &class) {
-                    return Err(loader.implicit_exception("java/lang/IllegalArgumentException", rt));
-                }
-                let slot = loader.field_slot(&owner, &name, &meta.descriptor).ok_or_else(|| "missing field slot".to_owned())?;
-                rt.heap.get_field(target, slot).map_err(|err| format!("Field.get: {err:?}"))?
-            };
-            loader.box_primitive(&meta.descriptor, value, rt).map(Some)
         });
     }
     reg(loader, state, count, "net/minecraft/network/chat/Component", "getVisualOrderText", "()Lnet/minecraft/util/FormattedCharSequence;", |state, rt, args| {

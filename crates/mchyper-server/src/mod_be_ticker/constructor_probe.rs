@@ -123,6 +123,10 @@ fn isolated_constructors() {
         ticker.loader.install_mod_versions(versions.iter().cloned());
         ticker.loader.set_application_index(index.clone());
         ticker.set_platform_index(platform.clone());
+        if support.iter().any(|(owner, _)| owner == "net/minecraft/world/phys/Vec3") {
+            mchyper_jvmrt::mod_shims::codec_providers::bind_platform_codecs(&mut ticker.loader)
+                .expect("selected vector support requires real DFU and JDK providers");
+        }
         if let Some(index) = declarations.clone() {
             if lift_enums {
                 ticker.loader.set_enum_index(index.clone());

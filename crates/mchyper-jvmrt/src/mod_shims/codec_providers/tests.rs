@@ -58,21 +58,28 @@ fn installed_codec_providers() {
     ];
     let mut classes = vec![named.load_class_bytes(VECTOR).unwrap()];
     // Optional strict reproducer for the separate text initializer failure.
-    // Overlay just this class from the verified patch when available.
+    // Overlay the producer and its nested implementations as one unit.
     if env::var_os("MCHYPER_PROBE_TEXT_CODEC").is_some() {
         let patch = run.join("patched-game.tsv");
-        let bytes = if patch.exists() {
+        let source = if patch.exists() {
             PlatformClassIndex::from_jars(paths(&patch))
-                .load_class_bytes(TEXT)
-                .unwrap()
         } else {
-            named.load_class_bytes(TEXT).unwrap()
+            PlatformClassIndex::from_jars(vec![game.clone()])
         };
-        let target = dir.join(format!("{TEXT}.class"));
-        fs::create_dir_all(target.parent().unwrap()).unwrap();
-        fs::write(target, &bytes).unwrap();
-        classes.push(bytes);
+        for name in [
+            TEXT,
+            "net/minecraft/network/chat/ComponentSerialization$1",
+            "net/minecraft/network/chat/ComponentSerialization$FuzzyCodec",
+            "net/minecraft/network/chat/ComponentSerialization$StrictEither",
+        ] {
+            let bytes = source.load_class_bytes(name).unwrap();
+            let target = dir.join(format!("{name}.class"));
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&target, &bytes).unwrap();
+            classes.push(bytes);
+        }
         methods.push("text");
+        methods.push("textRoundTrip");
     }
 
     let cp = env::join_paths(
@@ -113,7 +120,7 @@ fn installed_codec_providers() {
     classes.push(fs::read(dir.join("CodecCalls$ThrowingList.class")).unwrap());
     fs::remove_dir_all(&dir).unwrap();
 
-    let platform = Arc::new(PlatformClassIndex::from_jars(libs));
+    let platform = Arc::new(PlatformClassIndex::from_jars(libs.clone()));
     // Fresh loaders matter. An earlier DFU call or List.size() otherwise
     // warms up the exact classes whose cold lookup is under test.
     for method in methods {
@@ -122,8 +129,44 @@ fn installed_codec_providers() {
             "{output}"
         );
         let mut loader = ModClassLoader::new();
-        register_default_mod_shims(&mut loader);
-        loader.set_platform_index(platform.clone());
+        let (mut count, state) = register_default_mod_shims_with_state(&mut loader);
+        if method.starts_with("text") {
+            // Construction-only trial. Real trusted stream accounting is still
+            // missing, so these adapters must never enter regular dispatch.
+            for (name, registries) in [
+                ("fromCodecWithRegistriesTrusted", true),
+                ("fromCodecTrusted", false),
+            ] {
+                reg(
+                    &mut loader,
+                    &state,
+                    &mut count,
+                    "net/minecraft/network/codec/ByteBufCodecs",
+                    name,
+                    "(Lcom/mojang/serialization/Codec;)Lnet/minecraft/network/codec/StreamCodec;",
+                    move |state, rt, args| {
+                        let source = recv_handle(args)?;
+                        let mut st = lock(state);
+                        let codec =
+                            alloc_stream_codec(rt, &mut st, StreamCodecData::FromCodec(source.0));
+                        if registries {
+                            st.object_props
+                                .entry(codec.as_ref().unwrap().0)
+                                .or_default()
+                                .insert("with_registries".into(), JValue::I32(1));
+                        }
+                        Ok(Some(codec))
+                    },
+                );
+            }
+        }
+        if method.starts_with("text") {
+            let mut text_inputs = libs.clone();
+            text_inputs.push(game.clone());
+            loader.set_platform_index(Arc::new(PlatformClassIndex::from_jars(text_inputs)));
+        } else {
+            loader.set_platform_index(platform.clone());
+        }
         loader.capture_platform_init_errors();
         bind_platform_codecs(&mut loader).unwrap();
         for class in &classes {
