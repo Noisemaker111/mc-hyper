@@ -640,6 +640,8 @@ pub const SHIM_CLASS_CONSTANT_POOL: ClassId = ClassId(1044);
 pub const SHIM_CLASS_MOD_CONTEXT: ClassId = ClassId(1045);
 /// Bridge for java/lang/invoke/VarHandle.
 pub const SHIM_CLASS_FIELD_HANDLE: ClassId = ClassId(1043);
+/// SoundEvent location and optional fixed range.
+pub const SHIM_CLASS_SOUND_EVENT: ClassId = ClassId(1046);
 /// `BlockEntity` model / BakedModel handle.
 pub const SHIM_CLASS_OBJECT: ClassId = ClassId::OBJECT;
 
@@ -2264,6 +2266,7 @@ impl ModClassLoader {
             SHIM_CLASS_CONSTANT_POOL => "jdk/internal/reflect/ConstantPool",
             SHIM_CLASS_MOD_CONTEXT => "net/neoforged/fml/ModLoadingContext",
             SHIM_CLASS_FIELD_HANDLE => "java/lang/invoke/VarHandle",
+            SHIM_CLASS_SOUND_EVENT => "net/minecraft/sounds/SoundEvent",
             SHIM_CLASS_LOGGER => "org/apache/logging/log4j/Logger",
             _ => return None,
         };
@@ -3971,6 +3974,7 @@ impl ModClassLoader {
             SHIM_CLASS_CONSTANT_POOL => &["jdk/internal/reflect/ConstantPool"],
             SHIM_CLASS_MOD_CONTEXT => &["net/neoforged/fml/ModLoadingContext"],
             SHIM_CLASS_FIELD_HANDLE => &["java/lang/invoke/VarHandle"],
+            SHIM_CLASS_SOUND_EVENT => &["net/minecraft/sounds/SoundEvent"],
             SHIM_CLASS_BLOCK_PROPERTIES => &["net/minecraft/world/level/block/state/BlockBehaviour$Properties"],
             SHIM_CLASS_ITEM_PROPERTIES => &["net/minecraft/world/item/Item$Properties"],
             SHIM_CLASS_RECIPE_BUILDER => &[
