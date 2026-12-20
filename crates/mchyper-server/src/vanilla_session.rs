@@ -113,7 +113,7 @@ use mchyper_proto::wire_1_20_1::{
 use mchyper_world::block_entities::{
     BlockEntityItem, BlockEntityRecord, BlockEntityStore, flush_block_entities_cow,
 };
-use mchyper_world::chunk::ChunkColumn;
+use mchyper_world::chunk::{ChunkColumn, PaletteEntry};
 use mchyper_world::chunk_save::{
     BlockMutation, ChunkSaveError, FlushReceipt, flush_mutations_cow,
 };
@@ -610,7 +610,9 @@ const WIRE_SECTION_COUNT: i32 = 26;
 /// skylight (`0xFF` x 2048) when skylight exists, and section `-5`
 /// below bedrock is empty.
 fn chunk_packet_from_column(column: &ChunkColumn, has_skylight: bool) -> ChunkDataPacket {
-    chunk_packet_from_column_with_lookup(column, has_skylight, 0, lookup_default_state_id)
+    chunk_packet_from_column_with_lookup(column, has_skylight, 0, |entry| {
+        lookup_default_state_id(&entry.name)
+    })
 }
 
 fn chunk_packet_from_column_with_table(
@@ -619,12 +621,12 @@ fn chunk_packet_from_column_with_table(
     plains_id: i32,
     table: &BlockStateProtocolTable,
 ) -> ChunkDataPacket {
-    chunk_packet_from_column_with_lookup(column, has_skylight, plains_id, |name| {
-        let vanilla = lookup_default_state_id(name);
-        if vanilla > 0 || name == "minecraft:air" {
+    chunk_packet_from_column_with_lookup(column, has_skylight, plains_id, |entry| {
+        let vanilla = lookup_default_state_id(&entry.name);
+        if vanilla > 0 || entry.name == "minecraft:air" {
             vanilla
         } else {
-            table.lookup_modded_default(name).unwrap_or(0)
+            table.mod_state_id(&entry.name, &entry.properties).unwrap_or(0)
         }
     })
 }
@@ -636,7 +638,7 @@ fn chunk_packet_from_column_with_lookup<F>(
     lookup: F,
 ) -> ChunkDataPacket
 where
-    F: Fn(&str) -> i32,
+    F: Fn(&PaletteEntry) -> i32,
 {
     let light = compute_chunk_light(column, has_skylight);
     let mut sky_word: i64 = 0;
@@ -701,7 +703,7 @@ where
         chunk_z: column.pos.z,
         heightmaps_nbt: vec![0x0A, 0x00],
         section_data: column.sections.iter()
-            .flat_map(|section| section.encode_wire_with_biome_1_21_1(&lookup, plains_id))
+            .flat_map(|section| section.encode_wire_states_1_21_1(&lookup, plains_id))
             .collect(),
         block_entity_count: 0,
         sky_light_mask: word_vec(sky_word),
@@ -6953,7 +6955,7 @@ fn handle_play_frame(
                 let mut peer_writers: Vec<PeerWriter> = Vec::new();
                 if let Ok(mut guard) = state.lock() {
                     if let Some(eid) = conn.entity_id
-                        && let Some(player) = guard.survival.players.get_mut(&eid)
+                        && let Some(player) = guard.survival.players.get(&eid)
                     {
                         let held_idx = player.held_slot.min(8);
                         let candidate = player.inventory[held_idx].as_ref().and_then(|stack| {
@@ -6986,8 +6988,31 @@ fn handle_play_frame(
                             });
                         }
                         if let Some((block_name, state_id, count)) = candidate {
+                            let yaw = guard.peers.get(&eid).map_or(0.0, |peer| peer.rotation[0]);
+                            let selected_state = if conn.block_state_table.lookup_modded_range(&block_name).is_some() {
+                                guard.mod_be_ticker.placement_properties(&block_name, yaw)
+                                    .map_err(|error| error.to_string())
+                                    .and_then(|props| match props {
+                                        None => Ok(state_id),
+                                        Some(props) => conn.block_state_table.mod_state_id(&block_name, &props)
+                                            .ok_or_else(|| "placement state is outside the registered domain".to_owned()),
+                                    })
+                            } else {
+                                Ok(state_id)
+                            };
+                            let placed = match selected_state {
+                                Ok(id) => id,
+                                Err(error) => {
+                                    eprintln!("placement of {block_name} at {target_be_pos:?} failed: {error}");
+                                    drop(guard);
+                                    return conn.writer.send(&AcknowledgeBlockChangeS2C {
+                                        sequence: place.sequence,
+                                    });
+                                }
+                            };
                             placed_block_name = block_name;
-                            placed_state_id = state_id;
+                            placed_state_id = placed;
+                            let player = guard.survival.players.get_mut(&eid).expect("held candidate has a player");
                             let remaining = count.saturating_sub(1);
                             let wire_slot = i16::try_from(36 + held_idx).unwrap_or(36);
                             if remaining == 0 {
@@ -7035,7 +7060,7 @@ fn handle_play_frame(
                     record_block_mutation(
                         state,
                         &conn.current_dimension,
-                        default_block_mutation(target_be_pos, &placed_block_name, placed_state_id),
+                        block_mutation(&conn.block_state_table, target_be_pos, &placed_block_name, placed_state_id),
                     );
                 }
                 if let Ok(mut guard) = state.lock() {
@@ -7175,7 +7200,7 @@ fn handle_play_frame(
                                 record_block_mutation(
                                     state,
                                     &conn.current_dimension,
-                                    default_block_mutation(be_pos, &normalized, state_id),
+                                    block_mutation(&conn.block_state_table, be_pos, &normalized, state_id),
                                 );
                             }
                             let mut peer_writers: Vec<PeerWriter> = Vec::new();
@@ -7593,11 +7618,18 @@ fn apply_block_change(
 
 // Resolve the properties while the placement's state ID still belongs to
 // this session. Anvil stores the name and values, never that runtime ID.
-fn default_block_mutation(pos: BlockPos, name: &str, state_id: i32) -> BlockMutation {
-    let properties = layouts_1_21_1::default_state_properties(state_id)
+fn block_mutation(
+    table: &BlockStateProtocolTable,
+    pos: BlockPos,
+    name: &str,
+    state_id: i32,
+) -> BlockMutation {
+    let properties = table.mod_state_properties(name, state_id).unwrap_or_else(|| {
+        layouts_1_21_1::default_state_properties(state_id)
         .iter()
         .map(|&(key, value)| (key.to_owned(), value.to_owned()))
-        .collect();
+        .collect()
+    });
     BlockMutation::with_properties(pos, name, properties)
 }
 

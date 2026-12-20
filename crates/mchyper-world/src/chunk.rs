@@ -276,12 +276,21 @@ impl ChunkSection {
         state_id_lookup: F,
         biome_id: i32,
     ) -> Vec<u8> {
+        self.encode_wire_states_1_21_1(|entry| state_id_lookup(&entry.name), biome_id)
+    }
+
+    /// Encode states using both the saved name and its palette properties.
+    pub fn encode_wire_states_1_21_1(
+        &self,
+        state_id_lookup: impl Fn(&PaletteEntry) -> i32,
+        biome_id: i32,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&self.non_air_count.to_be_bytes());
         let state_ids: Vec<i32> = self
             .palette
             .iter()
-            .map(|entry| state_id_lookup(&entry.name))
+            .map(state_id_lookup)
             .collect();
         out.extend_from_slice(&encode_paletted_blocks_wire(&state_ids, &self.blocks));
         out.push(0u8);

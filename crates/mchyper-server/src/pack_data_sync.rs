@@ -279,8 +279,7 @@ impl ItemProtocolTable {
 /// `StateDefinition` state range starting at `BLOCK_STATE_COUNT`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockStateProtocolTable {
-    modded_default_states: HashMap<String, i32>,
-    modded_state_ranges: HashMap<String, (i32, usize)>,
+    modded_states: BTreeMap<String, (i32, ModdedBlockStateLayout)>,
     total_states: usize,
 }
 
@@ -289,8 +288,7 @@ impl BlockStateProtocolTable {
     #[must_use]
     pub fn vanilla() -> Self {
         Self {
-            modded_default_states: HashMap::new(),
-            modded_state_ranges: HashMap::new(),
+            modded_states: BTreeMap::new(),
             total_states: layouts_1_21_1::BLOCK_STATE_COUNT,
         }
     }
@@ -315,22 +313,16 @@ impl BlockStateProtocolTable {
             &vanilla_block_names,
         );
         let mut next_state = layouts_1_21_1::BLOCK_STATE_COUNT;
-        let mut modded_default_states = HashMap::with_capacity(modded_blocks.len());
-        let mut modded_state_ranges = HashMap::with_capacity(modded_blocks.len());
+        let mut modded_states = BTreeMap::new();
         for block_name in modded_blocks {
-            let layout = layouts.get(&block_name).copied().unwrap_or_default();
+            let layout = layouts.get(&block_name).cloned().unwrap_or_default();
             let count = layout.state_count.max(1);
-            let default_offset = layout.default_offset.min(count.saturating_sub(1));
             let base_id = i32::try_from(next_state).unwrap_or(i32::MAX);
-            let default_id = i32::try_from(next_state.saturating_add(default_offset))
-                .unwrap_or(i32::MAX);
-            modded_state_ranges.insert(block_name.clone(), (base_id, count));
-            modded_default_states.insert(block_name, default_id);
+            modded_states.insert(block_name, (base_id, layout));
             next_state = next_state.saturating_add(count);
         }
         Self {
-            modded_default_states,
-            modded_state_ranges,
+            modded_states,
             total_states: next_state,
         }
     }
@@ -361,13 +353,33 @@ impl BlockStateProtocolTable {
     /// for vanilla or unknown blocks).
     #[must_use]
     pub fn lookup_modded_default(&self, block_name: &str) -> Option<i32> {
-        self.modded_default_states.get(block_name).copied()
+        self.mod_state_id(block_name, &[])
     }
 
     /// `(base_state_id, state_count)` for a modded block.
     #[must_use]
     pub fn lookup_modded_range(&self, block_name: &str) -> Option<(i32, usize)> {
-        self.modded_state_ranges.get(block_name).copied()
+        let (base, layout) = self.modded_states.get(block_name)?;
+        Some((*base, layout.state_count.max(1)))
+    }
+
+    /// Resolve palette properties to the connection's wire state. Older
+    /// saves without any properties use the registered default.
+    pub(crate) fn mod_state_id(&self, block_name: &str, properties: &[(String, String)]) -> Option<i32> {
+        let (base, layout) = self.modded_states.get(block_name)?;
+        let offset = if properties.is_empty() {
+            layout.default_offset.min(layout.state_count.saturating_sub(1))
+        } else {
+            layout.offset_for(properties)?
+        };
+        Some(base.saturating_add(i32::try_from(offset).unwrap_or(i32::MAX)))
+    }
+
+    /// Resolve a state before putting it in a persistent chunk palette.
+    pub(crate) fn mod_state_properties(&self, block_name: &str, state: i32) -> Option<Vec<(String, String)>> {
+        let (base, layout) = self.modded_states.get(block_name)?;
+        let offset = usize::try_from(state.checked_sub(*base)?).ok()?;
+        layout.properties_at(offset)
     }
 
     /// Total baked states (`BLOCK_STATE_COUNT + sum(modded state counts)`).
@@ -380,13 +392,10 @@ impl BlockStateProtocolTable {
     /// all negotiated modded blocks in this table.
     #[must_use]
     pub fn modded_defaults_sorted(&self) -> Vec<(String, i32)> {
-        let mut out: Vec<(String, i32)> = self
-            .modded_default_states
-            .iter()
-            .map(|(k, &v)| (k.clone(), v))
-            .collect();
-        out.sort_by(|a, b| a.0.cmp(&b.0));
-        out
+        self.modded_states
+            .keys()
+            .filter_map(|key| self.lookup_modded_default(key).map(|id| (key.clone(), id)))
+            .collect()
     }
 }
 

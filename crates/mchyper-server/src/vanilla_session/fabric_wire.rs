@@ -13,6 +13,39 @@ const END: &[u8] = b"\x1bfabric:registry/sync/direct";
 const COMPLETE: &[u8] = b"\x1dfabric:registry/sync/complete";
 
 #[test]
+fn saved_modded_state_uses_properties_after_registry_rebake() {
+    let block = "probe:table";
+    let domains = BTreeMap::from([
+        ("facing".to_owned(), vec!["north".to_owned(), "east".to_owned()]),
+        ("open".to_owned(), vec!["true".to_owned(), "false".to_owned()]),
+    ]);
+    let defaults = HashMap::from([
+        ("facing".to_owned(), "north".to_owned()),
+        ("open".to_owned(), "false".to_owned()),
+    ]);
+    let layout = ModdedBlockStateLayout::from_properties(&domains, &defaults);
+    let layouts = BTreeMap::from([(block.to_owned(), layout)]);
+    let namespaces = BTreeSet::from(["probe".to_owned()]);
+    let mut registries = BTreeMap::from([("minecraft:block".to_owned(), vec![block.to_owned()])]);
+    let before = BlockStateProtocolTable::for_captured(&registries, &namespaces, &layouts);
+    let expected = vec![
+        ("facing".to_owned(), "east".to_owned()),
+        ("open".to_owned(), "true".to_owned()),
+    ];
+    let state = before.mod_state_id(block, &expected).unwrap();
+    assert_ne!(Some(state), before.lookup_modded_default(block));
+    let saved = block_mutation(&before, BlockPos::new(0, 90, 0), block, state);
+    assert_eq!(saved.properties, expected);
+
+    registries.get_mut("minecraft:block").unwrap().push("probe:earlier".to_owned());
+    let reopened = BlockStateProtocolTable::for_captured(&registries, &namespaces, &layouts);
+    assert_eq!(reopened.mod_state_id(&saved.new_block_name, &saved.properties), Some(state + 1));
+    assert_eq!(reopened.mod_state_id(block, &[]), reopened.lookup_modded_default(block));
+    assert_eq!(reopened.mod_state_id(block, &[("facing".to_owned(), "up".to_owned())]), None);
+    assert_eq!(BlockStateProtocolTable::vanilla().mod_state_id(block, &saved.properties), None);
+}
+
+#[test]
 fn direct_registry_configuration() {
     // Only use the server's shared counters. Drive the frame handler
     // synchronously to observe deferral without timing out a socket.

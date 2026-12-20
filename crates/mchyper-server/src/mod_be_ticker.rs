@@ -286,6 +286,22 @@ impl ModBeTicker {
         &self.runtime.registered_block_states
     }
 
+    pub(crate) fn placement_properties(
+        &mut self,
+        name: &str,
+        yaw: f32,
+    ) -> Result<Option<Vec<(String, String)>>, mchyper_jvmrt::classloader::ClassLoadError> {
+        let Some((&block, _)) = self.runtime.direct_blocks.iter().find(|(_, id)| *id == name) else {
+            return Ok(None);
+        };
+        self.shim_probe.placement_properties(
+            &mut self.loader,
+            &mut self.runtime,
+            ObjHandle(block),
+            yaw,
+        )
+    }
+
     /// Instantiates `@Mod` entrypoints first (matching real NeoForge JVM
     /// lazy `<clinit>` semantics so unreferenced/feature-flagged classes in
     /// mods whose `@Mod` constructors succeed are never speculatively
@@ -461,6 +477,14 @@ impl ModBeTicker {
                     }
                 }
             };
+            if let Some(builder) = self.runtime.block_state_builders.get(&block_handle.0)
+                && let Some(properties) = self.runtime.state_def_builders.get(builder)
+            {
+                let defaults = self.runtime.block_default_props.get(&block_handle.0).cloned().unwrap_or_default();
+                let layout = ModdedBlockStateLayout::from_properties(properties, &defaults);
+                self.runtime.registered_block_states.insert(block_id, layout);
+                continue;
+            }
             let builder = self
                 .loader
                 .new_instance(
