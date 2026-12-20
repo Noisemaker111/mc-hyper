@@ -722,11 +722,27 @@ fn mod_shims_execute_real_javac_grade_bytecode() {
     let shim_count = register_default_mod_shims(&mut loader);
     println!("registered shims: {shim_count}");
     assert!(shim_count >= 100, "shim count: {shim_count}");
-    assert!(loader.registered_shim_keys().iter().any(|key| {
-        key.0 == "java/lang/StringBuilder"
-            && key.1 == "append"
-            && key.2 == "(Ljava/lang/String;)Ljava/lang/StringBuilder;"
-    }));
+    // StringBuilder and friends are the JDK's own classes.
+    let jmods = mchyper_jvmrt::platform_loader::discover_jmods_dir()
+        .expect("select the JDK 21 installation with JAVA_HOME");
+    // CompoundTag is Minecraft's own class from the installed server jar.
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from)
+        .expect("home directory");
+    let minecraft = home.join(".mmt/packs/minecraft/1.21.1");
+    let libraries = home.join(".mmt/packs/loaders/neoforge-client-1.21.1-21.1.267/libraries");
+    assert!(
+        minecraft.join("server-mojang.jar").is_file() && libraries.is_dir(),
+        "install Minecraft 1.21.1 and NeoForge 21.1.267 libraries with MMT"
+    );
+    loader.set_platform_index(std::sync::Arc::new(
+        mchyper_jvmrt::platform_loader::PlatformClassIndex::from_dirs(&[
+            minecraft.as_path(),
+            libraries.as_path(),
+            jmods.as_path(),
+        ]),
+    ));
 
     loader.define_class_bytes(&probe_bytes()).expect("define Probe");
     let probe = loader.loaded_class("mod/Probe").expect("probe loaded");

@@ -2385,3 +2385,75 @@ public class PropertyCalls {
         );
     }
 }
+
+/// Minecraft's own `net/minecraft/nbt` classes carry every tag the runtime
+/// sees: no hand-written tag methods or static values, and the host reads and
+/// writes tags only through the stock factories and accessors.
+#[test]
+fn real_minecraft_nbt_runs_original_bytecode_across_the_host_boundary() {
+    use mchyper_jvmrt::mod_shims::nbt_bridge::{SavedTag, java_tag, saved_tag};
+
+    let mut loader = ModClassLoader::new();
+    register_default_mod_shims(&mut loader);
+    let method_shims: Vec<_> = loader
+        .registered_shim_keys()
+        .into_iter()
+        .filter(|(owner, _, _)| owner.starts_with("net/minecraft/nbt/"))
+        .collect();
+    let field_shims: Vec<_> = loader
+        .registered_static_field_keys()
+        .filter(|(owner, _, _)| owner.starts_with("net/minecraft/nbt/"))
+        .collect();
+    assert!(method_shims.is_empty(), "hand-written NBT methods remain: {method_shims:?}");
+    assert!(field_shims.is_empty(), "hand-written NBT static values remain: {field_shims:?}");
+
+    let (Some(minecraft), Some(libraries), Some(jmods)) = (
+        real_minecraft_jar_dir(),
+        real_libraries_dir(),
+        mchyper_jvmrt::platform_loader::discover_jmods_dir(),
+    ) else {
+        eprintln!("skipping real NBT round trip: server-mojang.jar, NeoForge libraries or JDK jmods absent");
+        return;
+    };
+    loader.set_platform_index(Arc::new(PlatformClassIndex::from_dirs(&[
+        minecraft.as_path(),
+        libraries.as_path(),
+        jmods.as_path(),
+    ])));
+    let mut rt = McRuntime::new();
+    let tag = SavedTag::Compound(vec![
+        ("b".into(), SavedTag::Byte(1)),
+        ("ba".into(), SavedTag::ByteArray(vec![1, -2])),
+        ("d".into(), SavedTag::Double(2.5)),
+        ("f".into(), SavedTag::Float(1.5)),
+        ("i".into(), SavedTag::Int(7)),
+        ("ia".into(), SavedTag::IntArray(vec![3, -4])),
+        ("l".into(), SavedTag::Long(9)),
+        ("la".into(), SavedTag::LongArray(vec![4])),
+        ("list".into(), SavedTag::List(vec![SavedTag::String("x".into())])),
+        ("nested".into(), SavedTag::Compound(vec![("k".into(), SavedTag::Short(3))])),
+        ("str".into(), SavedTag::String("hi".into())),
+    ]);
+    let java = java_tag(&mut loader, &mut rt, &tag).expect("build tag with original bytecode");
+    let handle = java.as_ref().unwrap();
+    assert_eq!(
+        loader.class_name_of_handle(handle, &rt).as_deref(),
+        Some("net/minecraft/nbt/CompoundTag")
+    );
+    assert!(
+        loader.loaded_class("net/minecraft/nbt/CompoundTag").is_some(),
+        "CompoundTag must be lifted from server-mojang.jar"
+    );
+    let text = loader
+        .invoke_virtual(handle, "toString", "()Ljava/lang/String;", &[], &mut rt)
+        .expect("CompoundTag.toString")
+        .and_then(|value| value.as_ref())
+        .map(|text| rt.heap.java_string(text).unwrap().to_owned())
+        .unwrap();
+    assert_eq!(
+        text,
+        r#"{b:1b,ba:[B;1B,-2B],d:2.5d,f:1.5f,i:7,ia:[I;3,-4],l:9L,la:[L;4L],list:["x"],nested:{k:3s},str:"hi"}"#
+    );
+    let back = saved_tag(&mut loader, &mut rt, java).expect("read tag with original bytecode");
+    assert_eq!(back, tag);
+}

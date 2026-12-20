@@ -2812,8 +2812,22 @@ fn wave2_core_jdk_exceptions_functions_and_random_are_stateful() {
     );
 
     // BiConsumer.accept invokes captured lambda bytecode with both arguments.
-    let builder = host.alloc_ref();
-    host.call("java/lang/StringBuilder", "<init>", "()V", &[builder]);
+    // The receiver is the JDK's own StringBuilder.
+    let jmods = mchyper_jvmrt::platform_loader::discover_jmods_dir()
+        .expect("select the JDK 21 installation with JAVA_HOME");
+    host.loader.set_platform_index(std::sync::Arc::new(
+        mchyper_jvmrt::platform_loader::PlatformClassIndex::from_jars(vec![
+            jmods.join("java.base.jmod"),
+        ]),
+    ));
+    let builder = JValue::Ref(
+        host.loader
+            .new_instance("java/lang/StringBuilder", &mut host.rt)
+            .expect("allocate java/lang/StringBuilder"),
+    );
+    host.loader
+        .invoke_constructor(builder.as_ref().unwrap(), "java/lang/StringBuilder", "()V", &[], &mut host.rt)
+        .expect("StringBuilder()");
     let consumer = host.call(
         "host/BoundaryProbe",
         "biConsumer",
@@ -2828,12 +2842,11 @@ fn wave2_core_jdk_exceptions_functions_and_random_are_stateful() {
         "(Ljava/lang/Object;Ljava/lang/Object;)V",
         &[consumer, first_part, second_part],
     );
-    let appended = host.call(
-        "java/lang/StringBuilder",
-        "toString",
-        "()Ljava/lang/String;",
-        &[builder],
-    );
+    let appended = host
+        .loader
+        .invoke_virtual(builder.as_ref().unwrap(), "toString", "()Ljava/lang/String;", &[], &mut host.rt)
+        .expect("StringBuilder.toString")
+        .unwrap();
     assert_eq!(host.text(appended), "first-second");
 
     // Comparator.comparing extracts keys through Function and sorts list.

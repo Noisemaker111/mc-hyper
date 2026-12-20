@@ -748,9 +748,18 @@ pub(super) fn register(
             suffix: String::new(),
         })))
     });
-    reg(loader, state, count, "java/util/stream/Collectors", "joining", "(Ljava/lang/CharSequence;)Ljava/util/stream/Collector;", |state, rt, args| {
-        let handle = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "Collectors.joining arg not ref".to_owned())?;
-        let delimiter = heap_string(rt, args[0]).or_else(|| lock(state).builders.get(&handle.0).map(|s| String::from_utf16_lossy(s))).unwrap_or_default();
+    // StringJoiner requires non-null CharSequences and stores their toString().
+    let char_sequence = |loader: &mut ModClassLoader, rt: &mut McRuntime, value: JValue| -> Result<String, ClassLoadError> {
+        if let Some(text) = heap_string(rt, value) {
+            return Ok(text);
+        }
+        let handle = value.as_ref().filter(|h| !h.is_null())
+            .ok_or_else(|| loader.implicit_exception("java/lang/NullPointerException", rt))?;
+        let text = loader.invoke_virtual(handle, "toString", "()Ljava/lang/String;", &[], rt)?.unwrap_or(JValue::Null);
+        heap_string(rt, text).ok_or_else(|| "CharSequence.toString returned a non-string".to_owned().into())
+    };
+    reg_ctx(loader, state, count, "java/util/stream/Collectors", "joining", "(Ljava/lang/CharSequence;)Ljava/util/stream/Collector;", move |loader, state, rt, args| {
+        let delimiter = char_sequence(loader, rt, args.first().copied().unwrap_or(JValue::Null))?;
         let mut st = lock(state);
         Ok(Some(alloc_collector(rt, &mut st, CollectorKind::Joining {
             delimiter,
@@ -758,15 +767,11 @@ pub(super) fn register(
             suffix: String::new(),
         })))
     });
-    reg(loader, state, count, "java/util/stream/Collectors", "joining", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/util/stream/Collector;", |state, rt, args| {
-        let read = |index: usize| -> String {
-            let Some(value) = args.get(index).copied() else { return String::new(); };
-            let Some(handle) = value.as_ref() else { return String::new(); };
-            heap_string(rt, value).or_else(|| lock(state).builders.get(&handle.0).map(|s| String::from_utf16_lossy(s))).unwrap_or_default()
-        };
-        let delimiter = read(1);
-        let prefix = read(2);
-        let suffix = read(3);
+    reg_ctx(loader, state, count, "java/util/stream/Collectors", "joining", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/util/stream/Collector;", move |loader, state, rt, args| {
+        let arg = |index: usize| args.get(index).copied().unwrap_or(JValue::Null);
+        let delimiter = char_sequence(loader, rt, arg(0))?;
+        let prefix = char_sequence(loader, rt, arg(1))?;
+        let suffix = char_sequence(loader, rt, arg(2))?;
         let mut st = lock(state);
         Ok(Some(alloc_collector(rt, &mut st, CollectorKind::Joining { delimiter, prefix, suffix })))
     });

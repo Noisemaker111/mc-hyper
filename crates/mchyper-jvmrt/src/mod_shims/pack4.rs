@@ -1169,30 +1169,26 @@ pub(super) fn register_pack4_shims(
         });
     }
     for owner in ["net/minecraft/network/FriendlyByteBuf", "net/minecraft/network/RegistryFriendlyByteBuf"] {
-        reg(loader, state, count, owner, "writeNbt", "(Lnet/minecraft/nbt/Tag;)Lnet/minecraft/network/FriendlyByteBuf;", |state, _rt, args| {
+        reg_ctx(loader, state, count, owner, "writeNbt", "(Lnet/minecraft/nbt/Tag;)Lnet/minecraft/network/FriendlyByteBuf;", |loader, state, rt, args| {
             let handle = recv_handle(args)?;
             let tag = args.get(1).copied().unwrap_or(JValue::Null);
-            let text = nbt_stringify(&lock(state), tag);
+            let text = if is_null_value(tag) { "null".to_owned() } else { nbt_bridge::snbt(loader, rt, tag)? };
             let mut st = lock(state);
             let buf = st.byte_bufs.entry(handle.0).or_default();
             buf.write_utf(&text);
             Ok(Some(JValue::Ref(handle)))
         });
-        reg(loader, state, count, owner, "readNbt", "()Lnet/minecraft/nbt/CompoundTag;", |state, rt, args| {
+        reg_ctx(loader, state, count, owner, "readNbt", "()Lnet/minecraft/nbt/CompoundTag;", |loader, state, rt, args| {
             let handle = recv_handle(args)?;
             let text = {
                 let mut st = lock(state);
                 let buf = st.byte_bufs.entry(handle.0).or_default();
                 buf.read_utf()?
             };
-            let mut parser = SnbtParser { bytes: text.as_bytes(), pos: 0 };
-            let parsed = parser.parse_value().map_err(|err| format!("readNbt: {err}"))?;
-            let mut st = lock(state);
-            let value = parsed_to_nbt(rt, &mut st, &parsed);
-            if value.as_ref().is_some_and(|h| matches!(st.nbt_tags.get(&h.0), Some(NbtTag::Compound(_)))) {
-                return Ok(Some(value));
+            if text == "null" {
+                return Ok(Some(JValue::Null));
             }
-            Ok(Some(alloc_nbt_compound(rt, &mut st)))
+            Ok(Some(nbt_bridge::parse_snbt(loader, rt, &text)?))
         });
         reg(loader, state, count, owner, "writeUUID", "(Ljava/util/UUID;)Lnet/minecraft/network/FriendlyByteBuf;", |state, _rt, args| {
             let handle = recv_handle(args)?;
@@ -1415,48 +1411,41 @@ pub(super) fn register_pack4_shims(
         lock(state).item_damage.insert(handle.0, i32_arg(args, 1)?);
         Ok(None)
     });
-    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "save", "(Lnet/minecraft/core/HolderLookup$Provider;)Lnet/minecraft/nbt/Tag;", |state, rt, args| {
+    for (name, desc) in [
+        ("save", "(Lnet/minecraft/core/HolderLookup$Provider;)Lnet/minecraft/nbt/Tag;"),
+        ("saveOptional", "(Lnet/minecraft/core/HolderLookup$Provider;)Lnet/minecraft/nbt/Tag;"),
+    ] {
+        reg_ctx(loader, state, count, "net/minecraft/world/item/ItemStack", name, desc, |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            Ok(Some(nbt_tag_from_stack(loader, state, rt, JValue::Ref(handle))?))
+        });
+    }
+    reg_ctx(loader, state, count, "net/minecraft/world/item/ItemStack", "save", "(Lnet/minecraft/core/HolderLookup$Provider;Lnet/minecraft/nbt/Tag;)Lnet/minecraft/nbt/Tag;", |loader, state, rt, args| {
         let handle = recv_handle(args)?;
-        let mut st = lock(state);
-        let tag = nbt_tag_from_stack(rt, &mut st, JValue::Ref(handle));
-        Ok(Some(tag))
+        let source = nbt_tag_from_stack(loader, state, rt, JValue::Ref(handle))?;
+        let Some(existing) = args.get(2).and_then(|v| v.as_ref()).filter(|h| !h.is_null()) else {
+            return Ok(Some(source));
+        };
+        loader.invoke_virtual(existing, "merge", "(Lnet/minecraft/nbt/CompoundTag;)Lnet/minecraft/nbt/CompoundTag;", &[source], rt)?;
+        Ok(Some(JValue::Ref(existing)))
     });
-    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "save", "(Lnet/minecraft/core/HolderLookup$Provider;Lnet/minecraft/nbt/Tag;)Lnet/minecraft/nbt/Tag;", |state, rt, args| {
-        let handle = recv_handle(args)?;
-        let existing = args.get(2).and_then(|v| v.as_ref());
-        let mut st = lock(state);
-        let source = nbt_tag_from_stack(rt, &mut st, JValue::Ref(handle));
-        if let Some(existing) = existing {
-            let mut source_map = match st.nbt_tags.get(&source.as_ref().map_or(0, |h| h.0)).cloned() { Some(NbtTag::Compound(m)) => m, _ => HashMap::new() };
-            if let Some(NbtTag::Compound(target)) = st.nbt_tags.get_mut(&existing.0) {
-                for (key, value) in source_map.drain() {
-                    target.insert(key, value);
+    reg_ctx(loader, state, count, "net/minecraft/world/item/ItemStack", "parseOptional", "(Lnet/minecraft/core/HolderLookup$Provider;Lnet/minecraft/nbt/CompoundTag;)Lnet/minecraft/world/item/ItemStack;", |loader, state, rt, args| {
+        let count = match args.get(2).and_then(|v| v.as_ref()).filter(|h| !h.is_null()) {
+            Some(tag) => {
+                let key = JValue::Ref(rt.heap.alloc_string("count"));
+                let numeric = loader.invoke_virtual(tag, "contains", "(Ljava/lang/String;I)Z", &[key, JValue::I32(99)], rt)?;
+                if numeric.and_then(JValue::as_i32).unwrap_or(0) != 0 {
+                    loader.invoke_virtual(tag, "getInt", "(Ljava/lang/String;)I", &[key], rt)?
+                        .and_then(JValue::as_i32)
+                        .unwrap_or(0)
+                } else {
+                    1
                 }
             }
-            return Ok(Some(JValue::Ref(existing)));
-        }
-        Ok(Some(source))
-    });
-    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "saveOptional", "(Lnet/minecraft/core/HolderLookup$Provider;)Lnet/minecraft/nbt/Tag;", |state, rt, args| {
-        let handle = recv_handle(args)?;
+            None => 0,
+        };
         let mut st = lock(state);
-        let tag = nbt_tag_from_stack(rt, &mut st, JValue::Ref(handle));
-        Ok(Some(tag))
-    });
-    reg(loader, state, count, "net/minecraft/world/item/ItemStack", "parseOptional", "(Lnet/minecraft/core/HolderLookup$Provider;Lnet/minecraft/nbt/CompoundTag;)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
-        let tag = args.get(2).and_then(|v| v.as_ref());
-        let (item, count) = tag.and_then(|h| {
-            let st = lock(state);
-            match st.nbt_tags.get(&h.0) {
-                Some(NbtTag::Compound(map)) => {
-                    let count = map.get("count").and_then(|v| v.as_ref()).and_then(|ch| st.nbt_tags.get(&ch.0)).and_then(|t| match t { NbtTag::Int(v) => Some(*v), NbtTag::Byte(v) => Some(i32::from(*v)), _ => None }).unwrap_or(1);
-                    Some((JValue::Null, count))
-                }
-                _ => None,
-            }
-        }).unwrap_or((JValue::Null, 0));
-        let mut st = lock(state);
-        Ok(Some(alloc_item_stack_with(rt, &mut st, item, count)))
+        Ok(Some(alloc_item_stack_with(rt, &mut st, JValue::Null, count)))
     });
     reg(loader, state, count, "net/minecraft/world/item/ItemStack", "split", "(I)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
         let handle = recv_handle(args)?;
@@ -2499,35 +2488,12 @@ pub(super) fn register_pack4_shims(
             JValue::Ref(handle)
         }));
     }
-    loader.register_static_field_factory(
-        "net/minecraft/nbt/EndTag",
-        "INSTANCE",
-        "Lnet/minecraft/nbt/EndTag;",
-        Arc::new({
-            let captured = state.clone();
-            move |rt| {
-                let mut st = lock(&captured);
-                alloc_nbt_tag(rt, &mut st, NbtTag::End)
-            }
-        }),
-    );
     for fluid_name in ["WATER", "LAVA", "EMPTY", "FLOWING_WATER", "FLOWING_LAVA"] {
         let captured = state.clone();
         let name_owned = fluid_name.to_owned();
         loader.register_static_field_factory("net/minecraft/world/level/material/Fluids", fluid_name, "Lnet/minecraft/world/level/material/Fluid;", Arc::new(move |rt| {
             let handle = rt.heap.alloc_instance(SHIM_CLASS_FLUID, 0);
             lock(&captured).object_props.entry(handle.0).or_default().insert("fluid_name".to_owned(), JValue::Ref(rt.heap.alloc_string(name_owned.clone())));
-            JValue::Ref(handle)
-        }));
-    }
-
-    // JsonOps uses the executable DFU provider, including its compression flag.
-    {
-        let (owner, field) = ("net/minecraft/nbt/NbtOps", "INSTANCE");
-        let captured = state.clone();
-        loader.register_static_field_factory(owner, field, "Lcom/mojang/serialization/DynamicOps;", Arc::new(move |rt| {
-            let handle = rt.heap.alloc_instance(SHIM_CLASS_DYNAMIC_OPS, 0);
-            lock(&captured).object_props.entry(handle.0).or_default();
             JValue::Ref(handle)
         }));
     }
@@ -3196,7 +3162,6 @@ pub(super) fn register_pack4_shims(
         ("net/minecraft/resources/ResourceLocation", "CODEC", "STRING"),
         ("net/minecraft/core/BlockPos", "CODEC", "INT"),
         ("net/minecraft/core/Direction", "CODEC", "STRING"),
-        ("net/minecraft/nbt/CompoundTag", "CODEC", "STRING"),
         ("net/minecraft/world/item/ItemStack", "CODEC", "STRING"),
         ("net/minecraft/world/item/ItemStack", "OPTIONAL_CODEC", "STRING"),
         ("net/minecraft/world/item/ItemStack", "STRICT_CODEC", "STRING"),
@@ -3217,7 +3182,6 @@ pub(super) fn register_pack4_shims(
         "net/minecraft/resources/ResourceLocation",
         "net/minecraft/core/BlockPos",
         "net/minecraft/core/Direction",
-        "net/minecraft/nbt/CompoundTag",
         "net/minecraft/world/item/ItemStack",
         "net/minecraft/world/item/crafting/Ingredient",
         "net/neoforged/neoforge/fluids/FluidStack",

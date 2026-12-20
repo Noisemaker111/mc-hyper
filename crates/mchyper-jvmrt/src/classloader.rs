@@ -433,8 +433,6 @@ pub const SHIM_CLASS_RESOURCE_LOCATION: ClassId = ClassId(912);
 pub const SHIM_CLASS_BLOCK_POS: ClassId = ClassId(913);
 /// Heap class id for shim-allocated `ItemStack` objects.
 pub const SHIM_CLASS_ITEM_STACK: ClassId = ClassId(914);
-/// Heap class id for shim-allocated `CompoundTag` objects.
-pub const SHIM_CLASS_COMPOUND_TAG: ClassId = ClassId(915);
 /// Heap class id for shim-allocated boxed `java/lang/Integer` objects.
 pub const SHIM_CLASS_INTEGER: ClassId = ClassId(919);
 /// Heap class id for shim-allocated boxed `java/lang/Long` objects.
@@ -517,30 +515,6 @@ pub const SHIM_CLASS_MENU_TYPE: ClassId = ClassId(957);
 pub const SHIM_CLASS_BLOCK_ENTITY_TYPE: ClassId = ClassId(958);
 /// Heap class id for shim-allocated logger objects.
 pub const SHIM_CLASS_LOGGER: ClassId = ClassId(959);
-/// NBT list tag objects (`ListTag`).
-pub const SHIM_CLASS_LIST_TAG: ClassId = ClassId(960);
-/// NBT `ByteTag`.
-pub const SHIM_CLASS_BYTE_TAG: ClassId = ClassId(961);
-/// NBT `ShortTag`.
-pub const SHIM_CLASS_SHORT_TAG: ClassId = ClassId(962);
-/// NBT `IntTag`.
-pub const SHIM_CLASS_INT_TAG: ClassId = ClassId(963);
-/// NBT `LongTag`.
-pub const SHIM_CLASS_LONG_TAG: ClassId = ClassId(964);
-/// NBT `FloatTag`.
-pub const SHIM_CLASS_FLOAT_TAG: ClassId = ClassId(965);
-/// NBT `DoubleTag`.
-pub const SHIM_CLASS_DOUBLE_TAG: ClassId = ClassId(966);
-/// NBT `StringTag`.
-pub const SHIM_CLASS_STRING_TAG: ClassId = ClassId(967);
-/// NBT `ByteArrayTag`.
-pub const SHIM_CLASS_BYTE_ARRAY_TAG: ClassId = ClassId(968);
-/// NBT `IntArrayTag`.
-pub const SHIM_CLASS_INT_ARRAY_TAG: ClassId = ClassId(969);
-/// NBT `LongArrayTag`.
-pub const SHIM_CLASS_LONG_ARRAY_TAG: ClassId = ClassId(970);
-/// Generic NBT `Tag` handle.
-pub const SHIM_CLASS_TAG: ClassId = ClassId(971);
 /// NeoForge `FluidStack` handle.
 pub const SHIM_CLASS_FLUID_STACK: ClassId = ClassId(972);
 /// NeoForge fluid handler (`IFluidHandler` / `FluidTank`).
@@ -605,8 +579,6 @@ pub const SHIM_CLASS_ITEM_PROPERTIES: ClassId = ClassId(1001);
 pub const SHIM_CLASS_RECIPE_BUILDER: ClassId = ClassId(1002);
 /// `SynchedEntityData` handle.
 pub const SHIM_CLASS_SYNCED_DATA: ClassId = ClassId(1003);
-/// `DynamicOps` handle.
-pub const SHIM_CLASS_DYNAMIC_OPS: ClassId = ClassId(1004);
 /// Guava `ImmutableMap` handle.
 pub const SHIM_CLASS_IMMUTABLE_MAP: ClassId = ClassId(1005);
 /// Guava `ImmutableList` handle.
@@ -1609,15 +1581,6 @@ impl ModClassLoader {
             SHIM_CLASS_RESOURCE_LOCATION => "net/minecraft/resources/ResourceLocation",
             SHIM_CLASS_BLOCK_POS => "net/minecraft/core/BlockPos",
             SHIM_CLASS_ITEM_STACK => "net/minecraft/world/item/ItemStack",
-            SHIM_CLASS_COMPOUND_TAG => "net/minecraft/nbt/CompoundTag",
-            SHIM_CLASS_LIST_TAG => "net/minecraft/nbt/ListTag",
-            SHIM_CLASS_BYTE_TAG => "net/minecraft/nbt/ByteTag",
-            SHIM_CLASS_SHORT_TAG => "net/minecraft/nbt/ShortTag",
-            SHIM_CLASS_INT_TAG => "net/minecraft/nbt/IntTag",
-            SHIM_CLASS_LONG_TAG => "net/minecraft/nbt/LongTag",
-            SHIM_CLASS_FLOAT_TAG => "net/minecraft/nbt/FloatTag",
-            SHIM_CLASS_DOUBLE_TAG => "net/minecraft/nbt/DoubleTag",
-            SHIM_CLASS_STRING_TAG => "net/minecraft/nbt/StringTag",
             SHIM_CLASS_INTEGER => "java/lang/Integer",
             SHIM_CLASS_LONG => "java/lang/Long",
             SHIM_CLASS_BOOLEAN => "java/lang/Boolean",
@@ -1872,6 +1835,34 @@ impl ModClassLoader {
             }
         }
         handle
+    }
+
+    /// Allocates a primitive array exactly as `newarray` would (same typed
+    /// class id per JVMS §6.5 newarray) and stores `values` into it.
+    pub fn new_primitive_array(
+        &mut self,
+        rt: &mut McRuntime,
+        descriptor: &str,
+        values: &[JValue],
+    ) -> Result<ObjHandle, ClassLoadError> {
+        let (class_id, default) = match descriptor {
+            "[Z" => (CLASS_ARRAY_BOOL, JValue::I32(0)),
+            "[C" => (CLASS_ARRAY_CHAR, JValue::I32(0)),
+            "[F" => (CLASS_ARRAY_FLOAT, JValue::F64(0.0)),
+            "[D" => (CLASS_ARRAY_DOUBLE, JValue::F64(0.0)),
+            "[B" => (CLASS_ARRAY_BYTE, JValue::I32(0)),
+            "[S" => (CLASS_ARRAY_SHORT, JValue::I32(0)),
+            "[I" => (CLASS_ARRAY_INT, JValue::I32(0)),
+            "[J" => (CLASS_ARRAY_LONG, JValue::I64(0)),
+            other => return Err(invalid(format!("{other} is not a primitive array descriptor"))),
+        };
+        let handle = self.alloc_typed_array(rt, class_id, values.len(), default);
+        for (slot, value) in values.iter().enumerate() {
+            rt.heap
+                .set_field(handle, slot, *value)
+                .map_err(|err| invalid(format!("primitive array store: {err:?}")))?;
+        }
+        Ok(handle)
     }
 
     /// Allocates an object array (`SHIM_CLASS_OBJECT_ARRAY`) whose
@@ -2994,7 +2985,7 @@ impl ModClassLoader {
     }
 
     fn platform_shim_owner(
-        &self,
+        &mut self,
         owner: &str,
         concrete: &str,
         defining: Option<&str>,
@@ -3002,11 +2993,24 @@ impl ModClassLoader {
         name: &str,
         descriptor: &str,
     ) -> Option<String> {
+        // JVMS §5.4.6: selection starts at the receiver's class. When a real
+        // bytecode object's own class chain declares the method below the
+        // candidate, that override is selected and a supertype shim must not
+        // preempt it (e.g. `Object.toString` on a `java/lang/Byte`).
+        let real_receiver = class_id.is_some_and(|id| id.0 >= FIRST_CUSTOM_CLASS_ID)
+            && !self.has_shim_init(concrete);
         for candidate in [Some(owner), Some(concrete), defining]
             .into_iter()
             .flatten()
         {
             if !self.accepts_receiver(candidate, name, class_id) {
+                continue;
+            }
+            if real_receiver
+                && let Some(defining) = defining
+                && defining != candidate
+                && self.is_assignable_from(candidate, defining)
+            {
                 continue;
             }
             // Only route `java/util/{Iterator,Map,Set}` interface shims to
@@ -3412,7 +3416,6 @@ impl ModClassLoader {
             SHIM_CLASS_RESOURCE_LOCATION => &["net/minecraft/resources/ResourceLocation"],
             SHIM_CLASS_BLOCK_POS => &["net/minecraft/core/BlockPos"],
             SHIM_CLASS_ITEM_STACK => &["net/minecraft/world/item/ItemStack"],
-            SHIM_CLASS_COMPOUND_TAG => &["net/minecraft/nbt/CompoundTag"],
             SHIM_CLASS_INTEGER => &["java/lang/Integer", "java/lang/Number"],
             SHIM_CLASS_LONG => &["java/lang/Long", "java/lang/Number"],
             SHIM_CLASS_BOOLEAN => &["java/lang/Boolean"],
@@ -3513,18 +3516,6 @@ impl ModClassLoader {
             SHIM_CLASS_SYSTEM_OUTPUT => &["java/io/PrintStream"],
             SHIM_CLASS_LOGGER => &["org/apache/logging/log4j/Logger"],
             SHIM_CLASS_SLF4J_LOGGER => &["org/slf4j/Logger"],
-            SHIM_CLASS_LIST_TAG => &["net/minecraft/nbt/ListTag", "net/minecraft/nbt/Tag", "java/util/List"],
-            SHIM_CLASS_BYTE_TAG => &["net/minecraft/nbt/ByteTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_SHORT_TAG => &["net/minecraft/nbt/ShortTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_INT_TAG => &["net/minecraft/nbt/IntTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_LONG_TAG => &["net/minecraft/nbt/LongTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_FLOAT_TAG => &["net/minecraft/nbt/FloatTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_DOUBLE_TAG => &["net/minecraft/nbt/DoubleTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_STRING_TAG => &["net/minecraft/nbt/StringTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_BYTE_ARRAY_TAG => &["net/minecraft/nbt/ByteArrayTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_INT_ARRAY_TAG => &["net/minecraft/nbt/IntArrayTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_LONG_ARRAY_TAG => &["net/minecraft/nbt/LongArrayTag", "net/minecraft/nbt/Tag"],
-            SHIM_CLASS_TAG => &["net/minecraft/nbt/Tag"],
             SHIM_CLASS_FLUID_STACK => &["net/neoforged/neoforge/fluids/FluidStack"],
             SHIM_CLASS_FLUID_HANDLER => &[
                 "net/neoforged/neoforge/fluids/capability/IFluidHandler",
@@ -3604,7 +3595,6 @@ impl ModClassLoader {
                 "net/minecraft/data/recipes/ShapelessRecipeBuilder",
             ],
             SHIM_CLASS_SYNCED_DATA => &["net/minecraft/network/syncher/SynchedEntityData"],
-            SHIM_CLASS_DYNAMIC_OPS => &["com/mojang/serialization/DynamicOps"],
             SHIM_CLASS_IMMUTABLE_MAP => &[
                 "com/google/common/collect/ImmutableMap",
                 "com/google/common/collect/BiMap",

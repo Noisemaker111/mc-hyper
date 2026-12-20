@@ -41,6 +41,7 @@ Keep inner-loop checks under about two minutes; a slower check is a performance 
 - `MCHYPER_PROFILE_METHODS=N` prints the top N methods by self time after each constructor that takes at least 1 s.
 - `MCHYPER_MATERIALIZE_SAMPLE=N` with construct-only materializes the first N registered block suppliers and prints the slowest.
 - `bun tools/construction-diff.ts BEFORE.tsv AFTER.tsv` compares two receipts per entrypoint and exits 3 on any outcome change.
+- `tools/construct-gate.sh OUT [BASELINE.tsv]` runs the six-mod shim-slice gate (ComputerCraft, Jade, Just Dire Things, Cataclysm, AE2, CodeChickenLib) construct-only and diffs it against a baseline; `MCHYPER_GATE_EXE` compares another build under the same load.
 - `cargo run --profile iterate -p mchyper-server --example call_overhead -- CALLS PADDING` measures per-call interpreter cost in seconds.
 
 ## Repeatable work queue

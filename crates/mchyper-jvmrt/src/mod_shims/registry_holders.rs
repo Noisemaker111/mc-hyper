@@ -39,7 +39,6 @@ const REGISTER_KEY: &str = "(Lnet/minecraft/core/Registry;Lnet/minecraft/resourc
 const REGISTER_LOCATION: &str = "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceLocation;Ljava/lang/Object;)Ljava/lang/Object;";
 const FOR_HOLDER_KEY: &str = "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceKey;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;";
 const FOR_HOLDER_LOCATION: &str = "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceLocation;Ljava/lang/Object;)Lnet/minecraft/core/Holder$Reference;";
-const VALUE_OF: &str = "(Ljava/lang/Object;)Ljava/lang/String;";
 const ROOT: &str = "minecraft:root";
 
 /// Registries that BuiltInRegistries 1.21.1 creates through
@@ -235,15 +234,22 @@ pub(super) fn create_intrusive(
     Ok(holder)
 }
 
+/// `String.valueOf(Object)`: `"null"` or the receiver's own `toString()`.
 fn string_of(
     loader: &mut ModClassLoader,
     rt: &mut McRuntime,
     value: JValue,
 ) -> Result<String, ClassLoadError> {
+    let Some(handle) = value.as_ref().filter(|handle| !handle.is_null()) else {
+        return Ok("null".to_owned());
+    };
+    if let Some(text) = heap_string(rt, value) {
+        return Ok(text);
+    }
     let text = loader
-        .invoke_static("java/lang/String", "valueOf", VALUE_OF, &[value], rt)?
+        .invoke_virtual(handle, "toString", "()Ljava/lang/String;", &[], rt)?
         .unwrap_or(JValue::Null);
-    heap_string(rt, text).ok_or_else(|| "String.valueOf returned no string".to_owned().into())
+    heap_string(rt, text).ok_or_else(|| "toString returned no string".to_owned().into())
 }
 
 fn illegal_state(

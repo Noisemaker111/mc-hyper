@@ -33,6 +33,7 @@ mod location_methods;
 mod logger_identity;
 mod logging_markers;
 mod mod_metadata;
+pub mod nbt_bridge;
 mod netty_maps;
 mod object_equality;
 mod pack4;
@@ -87,19 +88,15 @@ use crate::classloader::{
     SHIM_CLASS_REGISTRY, SHIM_CLASS_RESOURCE_KEY, SHIM_CLASS_RESOURCE_LOCATION,
     SHIM_CLASS_RUNTIME, SHIM_CLASS_STREAM, SHIM_CLASS_TAG_KEY,
     SHIM_CLASS_EVENT_BUS, SHIM_CLASS_MOD_LIST,
-    SHIM_CLASS_LIST_TAG, SHIM_CLASS_BYTE_TAG, SHIM_CLASS_SHORT_TAG, SHIM_CLASS_INT_TAG,
-    SHIM_CLASS_LONG_TAG, SHIM_CLASS_FLOAT_TAG, SHIM_CLASS_DOUBLE_TAG, SHIM_CLASS_STRING_TAG,
-    SHIM_CLASS_BYTE_ARRAY_TAG, SHIM_CLASS_INT_ARRAY_TAG, SHIM_CLASS_LONG_ARRAY_TAG,
-    SHIM_CLASS_TAG, SHIM_CLASS_FLUID_STACK, SHIM_CLASS_CONTAINER,
+    SHIM_CLASS_FLUID_STACK, SHIM_CLASS_CONTAINER,
     SHIM_CLASS_MAP_ENTRY, SHIM_CLASS_UUID,
     SHIM_CLASS_VEC3, SHIM_CLASS_CODEC,
     SHIM_CLASS_STREAM_CODEC, SHIM_CLASS_DATA_RESULT,
     SHIM_CLASS_PATH, SHIM_CLASS_SYNCED_DATA,
-    SHIM_CLASS_DYNAMIC_OPS, SHIM_CLASS_IMMUTABLE_MAP, SHIM_CLASS_IMMUTABLE_LIST, SHIM_CLASS_IMMUTABLE_SET,
+    SHIM_CLASS_IMMUTABLE_MAP, SHIM_CLASS_IMMUTABLE_LIST, SHIM_CLASS_IMMUTABLE_SET,
     SHIM_CLASS_FLUID_STATE, SHIM_CLASS_FLUID,
     SHIM_CLASS_RANDOM_SOURCE, SHIM_CLASS_PLAYER, SHIM_CLASS_ITEM,
 };
-use crate::classloader::SHIM_CLASS_COMPOUND_TAG;
 use crate::heap::{ClassId, JValue, ObjHandle};
 use crate::host_abi::HostWorld;
 use crate::mc_thunks::McRuntime;
@@ -109,7 +106,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// Mutable state behind every registered shim closure.
 #[derive(Default)]
 struct ShimState {
-    builders: HashMap<i32, Vec<u16>>,
     lists: HashMap<i32, Vec<JValue>>,
     iterators: HashMap<i32, (Vec<JValue>, usize)>,
     maps: HashMap<i32, HashMap<String, JValue>>,
@@ -132,8 +128,6 @@ struct ShimState {
     item_stacks: HashMap<i32, i32>,
     item_ids: HashMap<i32, JValue>,
     item_components: HashMap<i32, HashMap<String, JValue>>,
-    nbt_tags: HashMap<i32, NbtTag>,
-    nbt_files: HashMap<String, JValue>,
     boxed: HashMap<i32, JValue>,
     boolean_constants: [Option<JValue>; 2],
     sets: HashMap<i32, Vec<JValue>>,
@@ -375,44 +369,6 @@ impl ByteBufState {
         let bytes = self.read_exact(len)?;
         String::from_utf8(bytes).map_err(|err| format!("bad utf8: {err}"))
     }
-}
-
-#[derive(Clone, Debug)]
-enum NbtTag {
-    End,
-    Byte(i8),
-    Short(i16),
-    Int(i32),
-    Long(i64),
-    Float(f32),
-    Double(f64),
-    ByteArray(Vec<i8>),
-    String(String),
-    List(Vec<JValue>),
-    Compound(HashMap<String, JValue>),
-    IntArray(Vec<i32>),
-    LongArray(Vec<i64>),
-}
-
-impl NbtTag {
-    fn type_id(&self) -> i8 {
-        match self {
-            NbtTag::End => 0,
-            NbtTag::Byte(_) => 1,
-            NbtTag::Short(_) => 2,
-            NbtTag::Int(_) => 3,
-            NbtTag::Long(_) => 4,
-            NbtTag::Float(_) => 5,
-            NbtTag::Double(_) => 6,
-            NbtTag::ByteArray(_) => 7,
-            NbtTag::String(_) => 8,
-            NbtTag::List(_) => 9,
-            NbtTag::Compound(_) => 10,
-            NbtTag::IntArray(_) => 11,
-            NbtTag::LongArray(_) => 12,
-        }
-    }
-
 }
 
 #[derive(Clone, Default)]
@@ -794,9 +750,6 @@ fn stringify(rt: &McRuntime, state: &ShimState, value: JValue) -> String {
         JValue::Ref(handle) => {
             if let Some(text) = heap_string(rt, value) {
                 return text;
-            }
-            if let Some(text) = state.builders.get(&handle.0) {
-                return String::from_utf16_lossy(text);
             }
             if let Some((ns, path)) = state.locations.get(&handle.0) {
                 return format!("{ns}:{path}");
@@ -1206,437 +1159,6 @@ fn boxed_inner(
 
 // ---------- shim pack #4 helpers: NBT, UUID, collections, math ----------
 
-fn nbt_class_id(tag: &NbtTag) -> ClassId {
-    match tag {
-        NbtTag::End => SHIM_CLASS_TAG,
-        NbtTag::Byte(_) => SHIM_CLASS_BYTE_TAG,
-        NbtTag::Short(_) => SHIM_CLASS_SHORT_TAG,
-        NbtTag::Int(_) => SHIM_CLASS_INT_TAG,
-        NbtTag::Long(_) => SHIM_CLASS_LONG_TAG,
-        NbtTag::Float(_) => SHIM_CLASS_FLOAT_TAG,
-        NbtTag::Double(_) => SHIM_CLASS_DOUBLE_TAG,
-        NbtTag::ByteArray(_) => SHIM_CLASS_BYTE_ARRAY_TAG,
-        NbtTag::String(_) => SHIM_CLASS_STRING_TAG,
-        NbtTag::List(_) => SHIM_CLASS_LIST_TAG,
-        NbtTag::Compound(_) => SHIM_CLASS_COMPOUND_TAG,
-        NbtTag::IntArray(_) => SHIM_CLASS_INT_ARRAY_TAG,
-        NbtTag::LongArray(_) => SHIM_CLASS_LONG_ARRAY_TAG,
-    }
-}
-
-fn alloc_nbt_tag(rt: &mut McRuntime, state: &mut ShimState, tag: NbtTag) -> JValue {
-    let handle = rt.heap.alloc_instance(nbt_class_id(&tag), 0);
-    state.nbt_tags.insert(handle.0, tag);
-    JValue::Ref(handle)
-}
-
-fn alloc_nbt_compound(rt: &mut McRuntime, state: &mut ShimState) -> JValue {
-    alloc_nbt_tag(rt, state, NbtTag::Compound(HashMap::new()))
-}
-
-fn alloc_nbt_list(rt: &mut McRuntime, state: &mut ShimState, items: Vec<JValue>) -> JValue {
-    alloc_nbt_tag(rt, state, NbtTag::List(items))
-}
-
-fn nbt_wrap_value(rt: &mut McRuntime, state: &mut ShimState, value: JValue) -> JValue {
-    if let Some(handle) = value.as_ref()
-        && state.nbt_tags.contains_key(&handle.0)
-    {
-        return value;
-    }
-    if let Some(text) = heap_string(rt, value) {
-        return alloc_nbt_tag(rt, state, NbtTag::String(text));
-    }
-    match value {
-        JValue::I32(v) => alloc_nbt_tag(rt, state, NbtTag::Int(v)),
-        JValue::I64(v) => alloc_nbt_tag(rt, state, NbtTag::Long(v)),
-        JValue::F64(v) => alloc_nbt_tag(rt, state, NbtTag::Double(v)),
-        JValue::Null => JValue::Null,
-        _ => value,
-    }
-}
-
-fn nbt_deep_copy(rt: &mut McRuntime, state: &mut ShimState, value: JValue) -> JValue {
-    let Some(handle) = value.as_ref() else {
-        return value;
-    };
-    let Some(tag) = state.nbt_tags.get(&handle.0).cloned() else {
-        return value;
-    };
-    match tag {
-        NbtTag::Compound(map) => {
-            let mut copied = HashMap::with_capacity(map.len());
-            for (key, child) in map {
-                copied.insert(key, nbt_deep_copy(rt, state, child));
-            }
-            alloc_nbt_tag(rt, state, NbtTag::Compound(copied))
-        }
-        NbtTag::List(items) => {
-            let copied: Vec<JValue> = items
-                .into_iter()
-                .map(|item| nbt_deep_copy(rt, state, item))
-                .collect();
-            alloc_nbt_list(rt, state, copied)
-        }
-        other => alloc_nbt_tag(rt, state, other),
-    }
-}
-
-fn nbt_escape_string(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            _ => out.push(ch),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn nbt_stringify(state: &ShimState, value: JValue) -> String {
-    let Some(handle) = value.as_ref() else {
-        return "null".to_owned();
-    };
-    let Some(tag) = state.nbt_tags.get(&handle.0) else {
-        return format!("object#{}", handle.0);
-    };
-    match tag {
-        NbtTag::End => "END".to_owned(),
-        NbtTag::Byte(v) => format!("{v}b"),
-        NbtTag::Short(v) => format!("{v}s"),
-        NbtTag::Int(v) => v.to_string(),
-        NbtTag::Long(v) => format!("{v}L"),
-        NbtTag::Float(v) => format!("{}f", format_f64(f64::from(*v))),
-        NbtTag::Double(v) => format!("{}d", format_f64(*v)),
-        NbtTag::ByteArray(values) => {
-            let parts: Vec<String> = values.iter().map(|v| format!("{v}b")).collect();
-            format!("[B;{}]", parts.join(","))
-        }
-        NbtTag::String(text) => nbt_escape_string(text),
-        NbtTag::List(items) => {
-            let parts: Vec<String> = items.iter().map(|item| nbt_stringify(state, *item)).collect();
-            format!("[{}]", parts.join(","))
-        }
-        NbtTag::Compound(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let parts: Vec<String> = keys
-                .into_iter()
-                .map(|key| format!("{}:{}", key, nbt_stringify(state, map[key])))
-                .collect();
-            format!("{{{}}}", parts.join(","))
-        }
-        NbtTag::IntArray(values) => {
-            let parts: Vec<String> = values.iter().map(i32::to_string).collect();
-            format!("[I;{}]", parts.join(","))
-        }
-        NbtTag::LongArray(values) => {
-            let parts: Vec<String> = values.iter().map(|v| format!("{v}L")).collect();
-            format!("[L;{}]", parts.join(","))
-        }
-    }
-}
-
-fn nbt_equal(state: &ShimState, lhs: JValue, rhs: JValue) -> bool {
-    let Some(lh) = lhs.as_ref() else { return false; };
-    let Some(rh) = rhs.as_ref() else { return false; };
-    if lh == rh {
-        return true;
-    }
-    let (Some(a), Some(b)) = (state.nbt_tags.get(&lh.0), state.nbt_tags.get(&rh.0)) else {
-        return false;
-    };
-    if a.type_id() != b.type_id() {
-        return false;
-    }
-    match (a, b) {
-        (NbtTag::Byte(x), NbtTag::Byte(y)) => x == y,
-        (NbtTag::Short(x), NbtTag::Short(y)) => x == y,
-        (NbtTag::Int(x), NbtTag::Int(y)) => x == y,
-        (NbtTag::Long(x), NbtTag::Long(y)) => x == y,
-        (NbtTag::Float(x), NbtTag::Float(y)) => x.to_bits() == y.to_bits(),
-        (NbtTag::Double(x), NbtTag::Double(y)) => x.to_bits() == y.to_bits(),
-        (NbtTag::String(x), NbtTag::String(y)) => x == y,
-        (NbtTag::IntArray(x), NbtTag::IntArray(y)) => x == y,
-        (NbtTag::LongArray(x), NbtTag::LongArray(y)) => x == y,
-        (NbtTag::ByteArray(x), NbtTag::ByteArray(y)) => x == y,
-        _ => nbt_stringify(state, lhs) == nbt_stringify(state, rhs),
-    }
-}
-
-#[derive(Clone, Debug)]
-enum ParsedNbt {
-    Byte(i8),
-    Short(i16),
-    Int(i32),
-    Long(i64),
-    Float(f32),
-    Double(f64),
-    String(String),
-    List(Vec<ParsedNbt>),
-    Compound(Vec<(String, ParsedNbt)>),
-    ByteArray(Vec<i8>),
-    IntArray(Vec<i32>),
-    LongArray(Vec<i64>),
-}
-
-struct SnbtParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> SnbtParser<'a> {
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        self.skip_ws();
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self) -> Result<ParsedNbt, String> {
-        match self.peek().ok_or_else(|| "unexpected end of SNBT".to_owned())? {
-            b'{' => self.parse_compound(),
-            b'[' => self.parse_bracket(),
-            b'"' | b'\'' => Ok(ParsedNbt::String(self.parse_quoted()?)),
-            _ => self.parse_primitive(),
-        }
-    }
-
-    fn parse_quoted(&mut self) -> Result<String, String> {
-        self.skip_ws();
-        let quote = self.bytes.get(self.pos).copied().unwrap_or(b'"');
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let byte = self.bytes[self.pos];
-            self.pos += 1;
-            if byte == quote {
-                return Ok(out);
-            }
-            if byte == b'\\' && self.pos < self.bytes.len() {
-                let escaped = self.bytes[self.pos];
-                self.pos += 1;
-                match escaped {
-                    b'n' => out.push('\n'),
-                    b't' => out.push('\t'),
-                    b'r' => out.push('\r'),
-                    other => out.push(other as char),
-                }
-            } else {
-                out.push(byte as char);
-            }
-        }
-        Err("unterminated SNBT string".to_owned())
-    }
-
-    fn parse_key(&mut self) -> Result<String, String> {
-        if matches!(self.peek(), Some(b'"') | Some(b'\'')) {
-            return self.parse_quoted();
-        }
-        let start = self.pos;
-        while self.pos < self.bytes.len() {
-            let byte = self.bytes[self.pos];
-            if byte == b':' || byte.is_ascii_whitespace() || byte == b',' || byte == b'}' {
-                break;
-            }
-            self.pos += 1;
-        }
-        if self.pos == start {
-            return Err("empty SNBT key".to_owned());
-        }
-        Ok(String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned())
-    }
-
-    fn parse_compound(&mut self) -> Result<ParsedNbt, String> {
-        self.pos += 1;
-        let mut entries = Vec::new();
-        loop {
-            self.skip_ws();
-            match self.bytes.get(self.pos).copied() {
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(ParsedNbt::Compound(entries));
-                }
-                None => return Err("unterminated SNBT compound".to_owned()),
-                _ => {}
-            }
-            let key = self.parse_key()?;
-            self.skip_ws();
-            if self.bytes.get(self.pos).copied() != Some(b':') {
-                return Err(format!("expected ':' after SNBT key {key}"));
-            }
-            self.pos += 1;
-            let value = self.parse_value()?;
-            entries.push((key, value));
-            self.skip_ws();
-            if self.bytes.get(self.pos).copied() == Some(b',') {
-                self.pos += 1;
-            }
-        }
-    }
-
-    fn parse_bracket(&mut self) -> Result<ParsedNbt, String> {
-        self.pos += 1;
-        self.skip_ws();
-        if matches!(self.bytes.get(self.pos).copied(), Some(b'B' | b'I' | b'L'))
-            && self.bytes.get(self.pos + 1).copied() == Some(b';')
-        {
-            let kind = self.bytes[self.pos];
-            self.pos += 2;
-            let mut items = Vec::new();
-            loop {
-                self.skip_ws();
-                if self.bytes.get(self.pos).copied() == Some(b']') {
-                    self.pos += 1;
-                    break;
-                }
-                let parsed = self.parse_primitive()?;
-                items.push(parsed);
-                self.skip_ws();
-                if self.bytes.get(self.pos).copied() == Some(b',') {
-                    self.pos += 1;
-                }
-            }
-            return match kind {
-                b'B' => Ok(ParsedNbt::ByteArray(
-                    items
-                        .into_iter()
-                        .map(|item| match item {
-                            ParsedNbt::Byte(v) => v,
-                            ParsedNbt::Int(v) => v as i8,
-                            _ => 0,
-                        })
-                        .collect(),
-                )),
-                b'I' => Ok(ParsedNbt::IntArray(
-                    items
-                        .into_iter()
-                        .map(|item| match item {
-                            ParsedNbt::Int(v) => v,
-                            _ => 0,
-                        })
-                        .collect(),
-                )),
-                _ => Ok(ParsedNbt::LongArray(
-                    items
-                        .into_iter()
-                        .map(|item| match item {
-                            ParsedNbt::Long(v) => v,
-                            ParsedNbt::Int(v) => i64::from(v),
-                            _ => 0,
-                        })
-                        .collect(),
-                )),
-            };
-        }
-        let mut items = Vec::new();
-        loop {
-            self.skip_ws();
-            if self.bytes.get(self.pos).copied() == Some(b']') {
-                self.pos += 1;
-                return Ok(ParsedNbt::List(items));
-            }
-            if self.pos >= self.bytes.len() {
-                return Err("unterminated SNBT list".to_owned());
-            }
-            items.push(self.parse_value()?);
-            self.skip_ws();
-            if self.bytes.get(self.pos).copied() == Some(b',') {
-                self.pos += 1;
-            }
-        }
-    }
-
-    fn parse_primitive(&mut self) -> Result<ParsedNbt, String> {
-        self.skip_ws();
-        let start = self.pos;
-        while self.pos < self.bytes.len() {
-            let byte = self.bytes[self.pos];
-            if byte.is_ascii_whitespace() || matches!(byte, b',' | b']' | b'}' | b':') {
-                break;
-            }
-            self.pos += 1;
-        }
-        let token = String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned();
-        if token.is_empty() {
-            return Err("empty SNBT token".to_owned());
-        }
-        if token == "true" {
-            return Ok(ParsedNbt::Byte(1));
-        }
-        if token == "false" {
-            return Ok(ParsedNbt::Byte(0));
-        }
-        if let Some(rest) = token.strip_suffix('b')
-            && let Ok(v) = rest.parse::<i8>() {
-                return Ok(ParsedNbt::Byte(v));
-            }
-        if let Some(rest) = token.strip_suffix('s')
-            && let Ok(v) = rest.parse::<i16>() {
-                return Ok(ParsedNbt::Short(v));
-            }
-        if let Some(rest) = token.strip_suffix('L')
-            && let Ok(v) = rest.parse::<i64>() {
-                return Ok(ParsedNbt::Long(v));
-            }
-        if let Some(rest) = token.strip_suffix('f')
-            && let Ok(v) = rest.parse::<f32>() {
-                return Ok(ParsedNbt::Float(v));
-            }
-        if let Some(rest) = token.strip_suffix('d')
-            && let Ok(v) = rest.parse::<f64>() {
-                return Ok(ParsedNbt::Double(v));
-            }
-        if let Ok(v) = token.parse::<i32>() {
-            return Ok(ParsedNbt::Int(v));
-        }
-        if let Ok(v) = token.parse::<f64>() {
-            return Ok(ParsedNbt::Double(v));
-        }
-        Ok(ParsedNbt::String(token))
-    }
-}
-
-fn parsed_to_nbt(rt: &mut McRuntime, state: &mut ShimState, parsed: &ParsedNbt) -> JValue {
-    match parsed {
-        ParsedNbt::Byte(v) => alloc_nbt_tag(rt, state, NbtTag::Byte(*v)),
-        ParsedNbt::Short(v) => alloc_nbt_tag(rt, state, NbtTag::Short(*v)),
-        ParsedNbt::Int(v) => alloc_nbt_tag(rt, state, NbtTag::Int(*v)),
-        ParsedNbt::Long(v) => alloc_nbt_tag(rt, state, NbtTag::Long(*v)),
-        ParsedNbt::Float(v) => alloc_nbt_tag(rt, state, NbtTag::Float(*v)),
-        ParsedNbt::Double(v) => alloc_nbt_tag(rt, state, NbtTag::Double(*v)),
-        ParsedNbt::String(v) => alloc_nbt_tag(rt, state, NbtTag::String(v.clone())),
-        ParsedNbt::ByteArray(v) => alloc_nbt_tag(rt, state, NbtTag::ByteArray(v.clone())),
-        ParsedNbt::IntArray(v) => alloc_nbt_tag(rt, state, NbtTag::IntArray(v.clone())),
-        ParsedNbt::LongArray(v) => alloc_nbt_tag(rt, state, NbtTag::LongArray(v.clone())),
-        ParsedNbt::List(items) => {
-            let children: Vec<JValue> = items
-                .iter()
-                .map(|item| parsed_to_nbt(rt, state, item))
-                .collect();
-            alloc_nbt_list(rt, state, children)
-        }
-        ParsedNbt::Compound(entries) => {
-            let mut map = HashMap::new();
-            for (key, value) in entries {
-                let child = parsed_to_nbt(rt, state, value);
-                map.insert(key.clone(), child);
-            }
-            alloc_nbt_tag(rt, state, NbtTag::Compound(map))
-        }
-    }
-}
-
 fn alloc_uuid(rt: &mut McRuntime, state: &mut ShimState, msb: i64, lsb: i64) -> JValue {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_UUID, 0);
     state.uuids.insert(handle.0, (msb, lsb));
@@ -1968,35 +1490,65 @@ fn action_name(state: &Arc<Mutex<ShimState>>, handle: Option<ObjHandle>) -> Stri
         .unwrap_or_default()
 }
 
-fn nbt_tag_from_stack(rt: &mut McRuntime, state: &mut ShimState, stack: JValue) -> JValue {
+/// The shimmed ItemStack's save tag, built from real `net/minecraft/nbt`
+/// objects. Component values that are already tags are stored as-is.
+fn nbt_tag_from_stack(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    stack: JValue,
+) -> Result<JValue, ClassLoadError> {
+    use nbt_bridge::SavedTag;
     let Some(handle) = stack.as_ref() else {
-        return alloc_nbt_compound(rt, state);
+        return nbt_bridge::new_compound(loader, rt);
     };
-    let count = state.item_stacks.get(&handle.0).copied().unwrap_or(0);
-    let damage = state.item_damage.get(&handle.0).copied().unwrap_or(0);
-    let item = state.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
-    let item_name = item
-        .as_ref()
-        .and_then(|item_handle| state.data_components.get(&item_handle.0).cloned())
-        .unwrap_or_else(|| "minecraft:air".to_owned());
-    let id_tag = alloc_nbt_tag(rt, state, NbtTag::String(item_name));
-    let count_tag = alloc_nbt_tag(rt, state, NbtTag::Int(count));
-    let damage_tag = alloc_nbt_tag(rt, state, NbtTag::Int(damage));
-    let mut map = HashMap::new();
-    map.insert("id".to_owned(), id_tag);
-    map.insert("count".to_owned(), count_tag);
-    map.insert("Damage".to_owned(), damage_tag);
-    let components = state.item_components.get(&handle.0).cloned().unwrap_or_default();
-    if !components.is_empty() {
-        let mut comp_map = HashMap::new();
-        for (key, value) in components {
-            let wrapped = nbt_wrap_value(rt, state, value);
-            comp_map.insert(key, wrapped);
-        }
-        let comp_tag = alloc_nbt_tag(rt, state, NbtTag::Compound(comp_map));
-        map.insert("components".to_owned(), comp_tag);
+    let (item_name, count, damage, components) = {
+        let st = lock(state);
+        let item = st.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
+        let item_name = item
+            .as_ref()
+            .and_then(|item_handle| st.data_components.get(&item_handle.0).cloned())
+            .unwrap_or_else(|| "minecraft:air".to_owned());
+        (
+            item_name,
+            st.item_stacks.get(&handle.0).copied().unwrap_or(0),
+            st.item_damage.get(&handle.0).copied().unwrap_or(0),
+            st.item_components.get(&handle.0).cloned().unwrap_or_default(),
+        )
+    };
+    let tag = nbt_bridge::java_tag(loader, rt, &SavedTag::Compound(vec![
+        ("id".to_owned(), SavedTag::String(item_name)),
+        ("count".to_owned(), SavedTag::Int(count)),
+        ("Damage".to_owned(), SavedTag::Int(damage)),
+    ]))?;
+    if components.is_empty() {
+        return Ok(tag);
     }
-    alloc_nbt_tag(rt, state, NbtTag::Compound(map))
+    let comp_tag = nbt_bridge::new_compound(loader, rt)?;
+    let comp_handle = comp_tag.as_ref().expect("constructed compound");
+    for (key, value) in components {
+        let wrapped = if nbt_bridge::is_tag(loader, rt, value) {
+            value
+        } else if let Some(text) = heap_string(rt, value) {
+            nbt_bridge::java_tag(loader, rt, &SavedTag::String(text))?
+        } else {
+            match value {
+                JValue::I32(v) => nbt_bridge::java_tag(loader, rt, &SavedTag::Int(v))?,
+                JValue::I64(v) => nbt_bridge::java_tag(loader, rt, &SavedTag::Long(v))?,
+                JValue::F64(v) => nbt_bridge::java_tag(loader, rt, &SavedTag::Double(v))?,
+                JValue::Null => continue,
+                JValue::Ref(_) => {
+                    return Err(format!("ItemStack component {key} has no NBT provider for its value").into());
+                }
+            }
+        };
+        let key = JValue::Ref(rt.heap.alloc_string(key));
+        loader.invoke_virtual(comp_handle, "put", "(Ljava/lang/String;Lnet/minecraft/nbt/Tag;)Lnet/minecraft/nbt/Tag;", &[key, wrapped], rt)?;
+    }
+    let key = JValue::Ref(rt.heap.alloc_string("components"));
+    let tag_handle = tag.as_ref().expect("constructed compound");
+    loader.invoke_virtual(tag_handle, "put", "(Ljava/lang/String;Lnet/minecraft/nbt/Tag;)Lnet/minecraft/nbt/Tag;", &[key, comp_tag], rt)?;
+    Ok(tag)
 }
 
 fn alloc_bare_object(
@@ -2196,9 +1748,6 @@ fn resolve_object_class_name(
     if state.optionals.contains_key(&handle.0) {
         return "java/util/Optional".to_owned();
     }
-    if state.builders.contains_key(&handle.0) {
-        return "java/lang/StringBuilder".to_owned();
-    }
     if state.iterators.contains_key(&handle.0) {
         return "java/util/Iterator".to_owned();
     }
@@ -2344,7 +1893,7 @@ fn stream_encode(
     match data {
         StreamCodecData::Primitive(kind) => {
             if kind == "COMPOUND_TAG" || kind == "NBT" {
-                let text = nbt_stringify(&lock(state), value);
+                let text = if is_null_value(value) { "null".to_owned() } else { nbt_bridge::snbt(loader, rt, value)? };
                 let mut st = lock(state);
                 let buf = st.byte_bufs.entry(buf_handle.0).or_default();
                 buf.write_utf(&text);
@@ -2500,14 +2049,10 @@ fn stream_decode(
                     let buf = st.byte_bufs.entry(buf_handle.0).or_default();
                     buf.read_utf()?
                 };
-                let mut parser = SnbtParser { bytes: text.as_bytes(), pos: 0 };
-                let parsed = parser.parse_value().map_err(|err| format!("readNbt: {err}"))?;
-                let mut st = lock(state);
-                let value = parsed_to_nbt(rt, &mut st, &parsed);
-                if value.as_ref().is_some_and(|h| matches!(st.nbt_tags.get(&h.0), Some(NbtTag::Compound(_)))) {
-                    return Ok(value);
+                if text == "null" {
+                    return Ok(JValue::Null);
                 }
-                return Ok(alloc_nbt_compound(rt, &mut st));
+                return nbt_bridge::parse_snbt(loader, rt, &text);
             }
             if kind == "UUID" {
                 let (msb, lsb) = {
