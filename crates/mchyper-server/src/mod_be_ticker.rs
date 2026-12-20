@@ -310,8 +310,18 @@ impl ModBeTicker {
     /// supplier. Failures are counted and skipped fail-closed.
     pub fn run_loaded_mod_initializers(&mut self) -> ModInitReceipt {
         let trace = std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some();
+        let phase = std::time::Instant::now();
         let (succeeded_entrypoints, failed_entrypoints) =
             self.run_mod_entrypoint_constructors(trace);
+        if !succeeded_entrypoints.is_empty() || !failed_entrypoints.is_empty() {
+            eprintln!(
+                "session phase: constructors {} clean, {} failed in {} ms",
+                succeeded_entrypoints.len(),
+                failed_entrypoints.len(),
+                phase.elapsed().as_millis()
+            );
+        }
+        let phase = std::time::Instant::now();
         let mut clinits_attempted = 0_usize;
         let mut clinits_succeeded = 0_usize;
         let groups: Vec<Vec<String>> = self.jar_class_groups.clone();
@@ -336,6 +346,12 @@ impl ModBeTicker {
                     eprintln!("clinit failed {class_name}: {outcome:?}");
                 }
             }
+        }
+        if clinits_attempted > 0 {
+            eprintln!(
+                "session phase: speculative class initializers {clinits_succeeded}/{clinits_attempted} in {} ms",
+                phase.elapsed().as_millis()
+            );
         }
         self.materialize_registered_block_states();
         ModInitReceipt {
@@ -402,6 +418,7 @@ impl ModBeTicker {
                     _ => args.push(JValue::Null),
                 }
             }
+            let started = std::time::Instant::now();
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 let instance = self.loader.new_instance(&class_name, &mut self.runtime)?;
                 self.loader.invoke_constructor(
@@ -428,7 +445,8 @@ impl ModBeTicker {
             }
             if trace {
                 eprintln!(
-                    "mod_entrypoint @Mod(\"{mod_id}\") {class_name}.<init>{descriptor} -> {outcome:?}"
+                    "mod_entrypoint @Mod(\"{mod_id}\") {class_name}.<init>{descriptor} {} ms -> {outcome:?}",
+                    started.elapsed().as_millis()
                 );
             }
         }

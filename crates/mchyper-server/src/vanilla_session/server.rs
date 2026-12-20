@@ -204,9 +204,17 @@ impl VanillaSessionServer {
                 .bind_fabric_game_directory(path)
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         }
+        let phase = std::time::Instant::now();
         mod_be_ticker
             .load_session_jars(&config.mod_jars, config.discovered_fabric)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        if !config.mod_jars.is_empty() {
+            eprintln!(
+                "session phase: loaded {} jars in {} ms",
+                config.mod_jars.len(),
+                phase.elapsed().as_millis()
+            );
+        }
         let _mod_init_receipt = mod_be_ticker.run_loaded_mod_initializers();
         let registered_server_configs = mod_be_ticker.registered_server_configs().to_vec();
         let captured_mod_registries = mod_be_ticker.session_registry_entries();

@@ -1753,6 +1753,7 @@ fn discover_server_jars(dir: &Path, cache_dir: &Path) -> Result<ServerSelection,
     let Some((version, universal)) = neoforge_server_install(dir) else {
         return Ok(ServerSelection { jars: Vec::new(), fabric: true });
     };
+    let mut clock = PhaseClock::start();
     let report = discover_neoforge_mods(&mods, &[universal], &["minecraft"])
         .map_err(|error| format!("NeoForge {version} discovery in {}: {error}", mods.display()))?;
     for path in &report.service_jars {
@@ -1767,12 +1768,26 @@ fn discover_server_jars(dir: &Path, cache_dir: &Path) -> Result<ServerSelection,
     let jars = report
         .materialize(&cache_dir.join("jarjar"))
         .map_err(|error| format!("NeoForge {version} nested jars: {error}"))?;
+    clock.lap("NeoForge discovery");
     println!(
         "neoforge discovery: {version} selected {} files ({} nested)",
         jars.len(),
         report.files.iter().filter(|f| f.path.is_none()).count()
     );
     Ok(ServerSelection { jars, fabric: false })
+}
+
+/// Startup stage timings on stderr, so every launch shows where time went.
+struct PhaseClock(std::time::Instant);
+
+impl PhaseClock {
+    fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+    fn lap(&mut self, label: &str) {
+        eprintln!("session phase: {label} in {} ms", self.0.elapsed().as_millis());
+        self.0 = std::time::Instant::now();
+    }
 }
 
 fn pack_cache_dir(dir: &Path, requested: Option<PathBuf>) -> PathBuf {
@@ -1809,8 +1824,10 @@ fn start_selected_pack(
     discovered: Option<ServerSelection>,
 ) -> Result<DropInVanillaSession, String> {
     let multiplayer_visibility = options.multiplayer_visibility;
+    let mut clock = PhaseClock::start();
     let cache_dir = pack_cache_dir(dir, options.aot_cache_dir);
     let report = inspect_pack_dir(dir, None)?;
+    clock.lap("inspected pack");
     let properties = report.properties.clone();
     let marker = record_aot_cache_readiness(dir, &report, &cache_dir)?;
     let (auto_map_summary, auto_map_jsonl_path, auto_map_cache_hit) = if options.auto_map_limit > 0
@@ -1877,6 +1894,7 @@ fn start_selected_pack(
             }
         }
     }
+    clock.lap("native AOT and executor");
     let mc_runtime = McRuntime::new();
     let registry_cache_dir = cache_dir.join("content-registry");
     let (
@@ -1919,6 +1937,7 @@ fn start_selected_pack(
     let content_items = content_registry.items.len();
     let content_recipes = content_registry.recipes.len();
     let extra_server_configs = discover_dynamic_item_server_configs(dir, &content_registry);
+    clock.lap("content registry");
     // Live plugin bridge: parse plugins/*.jar read-only, resolve
     // load order, register commands into the vanilla session.
     let (loaded_plugins, plugin_commands) = load_pack_plugin_commands(dir);
@@ -1979,6 +1998,7 @@ fn start_selected_pack(
         platform_lib_dirs,
         extra_server_configs,
     };
+    clock.lap("session setup");
     let server =
         VanillaSessionServer::start_dropin(config, properties.view_distance).map_err(|error| error.to_string())?;
     Ok(DropInVanillaSession {
