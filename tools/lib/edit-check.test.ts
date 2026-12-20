@@ -150,3 +150,10 @@ test("real file events reject a collision then clear it after a corrected save",
     rmSync(root,{recursive:true,force:true});
   }
 });
+
+test("compute's elapsed-time line prefix does not hide a routed job's result",()=>{
+  const routed = "[+   0.6s] compute: placed on fleet\n[+  26.8s] test result: ok. 128 passed; 0 failed; 35 ignored\n";
+  expect(outcome({code:0,output:routed}).phase).toBe("passed");
+  const failed = "[+  26.8s] test tests::x ... FAILED\n[+  26.9s] test result: FAILED. 127 passed; 1 failed\n";
+  expect(outcome({code:101,output:failed})).toMatchObject({phase:"failed",signature:"tests::x"});
+});

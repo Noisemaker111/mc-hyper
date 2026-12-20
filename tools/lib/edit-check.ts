@@ -161,7 +161,8 @@ export function plan(root:string, files:string[]) {
 // Compare explicit test failures only. Never retry a compiler or infrastructure
 // failure as if it were a flaky assertion, or turn a retry into a green check.
 export function outcome(result: Result, requireReal = false) {
-  const text = result.output.replace(/\x1b\[[\d;]+m/g,"").replaceAll("\r","");
+  // compute prefixes each line of a routed job with its elapsed time ("[+ 26.8s] ").
+  const text = result.output.replace(/\x1b\[[\d;]+m/g,"").replaceAll("\r","").replace(/^\[\+\s*[\d.]+s\] /gm,"");
   const names = [...new Set([...text.matchAll(/^(?:test (.+?) \.\.\. FAILED|\(fail\) (.+?)(?: \[[\d.]+ms\])?)$/gm)]
     .map(m=>m[1]??m[2]))].sort();
   const counts = [...text.matchAll(/^(?:test result: ok\. |[ \t]*)(\d+) pass(?:ed;|$)/gm)].map(m=>Number(m[1]));
