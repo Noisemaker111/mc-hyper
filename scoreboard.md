@@ -8,6 +8,8 @@ The [README](README.md#player-acceptance) defines drop-in play and recovery. **N
 
 **Hand-written shims remaining: 2,229.** 1,795 of them reimplement pure Java whose original bytecode ships in the pack or the JDK, 400 sit at the true native boundary, 34 are unmapped. They serve 100,471 of the references above (35.3%).
 
+**Invented runtime semantics open: 14/14**, in the interpreter, class loader and native compiler ([ledger](docs/invented-semantics.tsv)): integer divide-by-zero returning 0 in the AOT paths, step and depth budgets stock does not have, swallowed JDK initializer failures, descriptor-tolerant shim matches, field reads and writes that default or drop instead of throwing, and a String backing array copied on every read. Each row is closed only by matching the JVM specification or original method, or by removing the code in favor of the original bytecode. The 2,229 shims are counted above rather than audited one by one: the plan is to delete them, not to tune them.
+
 Rerun with `bun tools/reference-coverage.ts` (about 6 s; [reference.json](reference.json) declares the reference). Raise the headline by deleting shims and running the original bytecode, or by proving a native-boundary shim against the Java oracle. A new shim lowers it. The startup, join and play counts below are gates: they must not regress, but they are not the target.
 
 ## Cross-version & loader matrix (honest end-to-end status)
