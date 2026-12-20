@@ -1,9 +1,10 @@
-// Isolate NeoForge server constructors across a verified api-demand index.
+// compute: coordinator — verify local archives, then place the constructor test separately.
 import assert from "node:assert/strict";
 import { mkdtempSync, readdirSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { exec, finding, main, need, step, verify } from "../lib/run";
+import { probeConstructors } from "./lib/constructor-pool";
 import { loadRun } from "./lib/constructor-loop";
 import { firstBatch, selectLanes, workerCounts } from "./lib/constructor-lanes";
 import { zipEntries } from "./lib/jar";
@@ -269,10 +270,7 @@ await main("pack-blockers", async args => {
   await Bun.write(join(out, "selected.tsv"), selected.join("\n") + "\n");
   const first = saved && values["first-batch"] && firstBatch(saved.rows,saved.errors,values["first-batch"]);
   if (first) await Bun.write(join(out,"first-batch.txt"),first);
-  const guard = process.platform === "win32" ? ["python", join(root, "tools/constructor-job.py")] : [];
-  await step("run isolated constructors", () => exec([...guard, "cargo", "test", "--locked", "-p", "mchyper-server", "--lib",
-    "--", "--exact", "mod_be_ticker::constructor_probe::isolated_constructors", "--ignored", "--nocapture"],
-    {cwd:root, inheritOutput:process.platform === "win32", env:{MCHYPER_PROBE_DIR:out, MCHYPER_INTERPRET_PROBE:values.interpreter ? "1" : "0", RUST_MIN_STACK:"33554432"}}));
+  await step("run isolated constructors", () => probeConstructors(out, !!values.interpreter));
   const output = await read(out, "attempts.tsv");
   const rows = attempts(output, selected);
   const assignments = await read(out, "workers.tsv");

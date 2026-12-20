@@ -1,4 +1,5 @@
 // Command: `bun tools/constructor-loop.ts RUN [--require-clean] | BASE FULL [CHECK ...]` — Inspect or compare saved startup evidence.
+// compute: coordinator — read saved runs locally and let pack-blockers place replays.
 import assert from "node:assert/strict";
 import {basename, join, resolve} from "node:path";
 import {parseArgs} from "node:util";
