@@ -9,3 +9,5 @@ Use the [README](README.md) for the player outcome and the [scoreboard](scoreboa
 - Keep world simulation, saves, transport and shared execution here. Horizon owns client integration and rendering. MMT owns version and loader data and Java reference scenarios. Commit each repository separately.
 - Run the relevant checks from the [compatibility workflow](docs/compatibility-workflow.md). Use real desktop sessions for gameplay claims and disposable copies for packs and worlds. Compare performance on equivalent workloads after matching behavior.
 - Keep the golden guard in `tools/land.ts` and the reference fixtures under `fixtures/golden/`. Keep public Rust module lists and dispatch tables alphabetical. Leave live ARK servers untouched.
+
+**Ship:** `bun run check` is the gate for every commit (tool tests and the Rust runtime edit check in parallel, about 33 s). The repo is private, so GitHub runs nothing on push; dispatch the one-job `tools` workflow by hand to rerun the same check on Linux. Smoke recipes, pack runs and desktop sessions are manual or release gates.

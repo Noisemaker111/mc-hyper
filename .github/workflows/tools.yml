@@ -1,55 +1,26 @@
 name: tools
-# Every tool's smallest real case on a bare machine: an ubuntu:24.04 container with no systemd, an empty home (no
-# ~/.mmt JDKs, jars or packs), no curl, no Bun, no Rust, the way a fresh `compute --need quiet` VM starts. Pattern from
-# ~/Projects/modding-accelerator/.github/workflows/portable.yml: the list of checks lives in code (tools/jobs.ts smoke-* recipes and tools/lib/*.test.ts), not here; a hard timeout per job; the run
-# folders (each tool's run.log, status.json and its servers' console logs) uploaded on failure.
+# Private repo: GitHub-hosted minutes are billed, so nothing runs on push or
+# pull request. The gate is `bun run check` on the developer's machine (tool
+# tests + Rust runtime edit check, target 30 s–2 min). Dispatch this by hand
+# to run that same command on a clean Linux runner; one job, no matrix.
+# Smoke recipes (`bun tools/job.ts smoke-*`) are manual or release gates.
 on:
-  push:
-    paths: ["tools/**", "native/**", "crates/**", "fixtures/**", "Cargo.toml", "Cargo.lock", "package.json", ".github/workflows/tools.yml"]
-  pull_request:
-    paths: ["tools/**", "native/**", "crates/**", "fixtures/**", "Cargo.toml", "Cargo.lock", "package.json", ".github/workflows/tools.yml"]
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: tools-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
-  smoke:
-    name: ${{ matrix.check }}
+  check:
     runs-on: ubuntu-latest
-    container:
-      image: ubuntu:24.04
-      # netbench measures io_uring, which Docker's default seccomp profile blocks (EPERM); a VM has it, so that one
-      # check runs unconfined. tools/lib/machine.ts ioUring() makes netbench name this in preflight anywhere else.
-      options: ${{ matrix.check == 'smoke-netbench' && '--security-opt seccomp=unconfined' || '--init' }}
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        check: [unit, rust-check, smoke-chunks, smoke-bench, smoke-oracle, smoke-netbench, smoke-density, smoke-join]
+    # Hang protection only, not a budget.
+    timeout-minutes: 15
     steps:
-      # Without git in the container, checkout downloads a tarball with no .git; status and the golden guard read history.
-      - name: Git
-        run: apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git ca-certificates >/dev/null
       - uses: actions/checkout@v4
-      - name: Machine
-        run: 'echo "$(nproc) cores, $(free -g | awk "/Mem:/{print \$2}") GB, home $HOME: $(ls -A $HOME | tr "\n" " "), systemd: $(command -v systemctl || echo none), curl: $(command -v curl || echo none)"'
-      # nothing installed by hand: tools/job.sh puts the pinned Bun on, tools/job.ts installs what the recipe's tools
-      # lack (each tool's preflight names it), exactly what a fresh compute --need quiet VM goes through
-      - name: tools/job.sh ${{ matrix.check }}
-        env:
-          MCHYPER_RESULTS: .runs/ci-results
-        run: bash tools/job.sh ${{ matrix.check }}
-      - name: Run folders on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
         with:
-          name: runs-${{ matrix.check }}
-          path: |
-            .runs/logs
-            .runs/runs.jsonl
-            .runs/ci-results
-          include-hidden-files: true
-          if-no-files-found: ignore
-          retention-days: 7
+          # status and the golden guard read history
+          filter: blob:none
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - name: bun run check
+        run: bun run check
