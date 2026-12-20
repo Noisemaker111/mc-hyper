@@ -45,7 +45,7 @@ const SERVE_USAGE: &str = concat!(
     "       [--mod-jar <path> ...] [--libs-dir <dir> ...] [--live-tick] [--live-tick-ms <ms>] [--rcon-bind <addr>] [--rcon-password <secret>]\n",
     "       --doctor <pack-dir> [--map <map.jsonl>]\n",
     "       --gap-census <pack-or-mods-dir> [--libs <libs-dir> ...] [--top <n>] [--json <out.json>]\n",
-    "       --runtime-inventory [--mc-jar <jar> ...] [--libs <dir> ...] [--jmods <dir> ...] [--pack <dir>] [--top <n>]\n",
+    "       --runtime-inventory [--mc-jar <jar> ...] [--libs <dir> ...] [--jmods <dir> ...] [--pack <dir>] [--top <n>] [--shim-links <tsv>]\n",
     "       --auto-map <pack-dir> (--out <jsonl-path> | --cache-dir <dir>) [--max-jars <n>]\n",
     "       --serve --pack <pack-dir> [--bind <addr>] [--vanilla] [--multiplayer] [--max-ticks <n>]\n",
     "       [--world <world-dir>] [--aot-limit <n>] [--aot-cache <dir>] [--auto-map-limit <n>]\n",
@@ -1314,12 +1314,13 @@ fn run_runtime_inventory_cli(args: &[String]) -> ExitCode {
         top_n: 15,
         ..RuntimeInventoryOptions::default()
     };
+    let mut shim_links = None;
     let mut index = 0usize;
     while index < args.len() {
         let arg = args[index].as_str();
         index += 1;
         match arg {
-            "--mc-jar" | "--libs" | "--jmods" | "--pack" | "--top" => {
+            "--mc-jar" | "--libs" | "--jmods" | "--pack" | "--top" | "--shim-links" => {
                 let Some(value) = args.get(index) else {
                     return usage_error(&format!("missing value for {arg}"));
                 };
@@ -1329,6 +1330,7 @@ fn run_runtime_inventory_cli(args: &[String]) -> ExitCode {
                     "--libs" => opts.libs_dirs.push(clean_cli_path(value)),
                     "--jmods" => opts.jmod_dirs.push(clean_cli_path(value)),
                     "--pack" => opts.pack_dir = Some(clean_cli_path(value)),
+                    "--shim-links" => shim_links = Some(clean_cli_path(value)),
                     "--top" => match value.parse::<usize>() {
                         Ok(n) if n > 0 => opts.top_n = n,
                         _ => return usage_error(&format!("invalid --top value: {value}")),
@@ -1350,6 +1352,12 @@ fn run_runtime_inventory_cli(args: &[String]) -> ExitCode {
     }
     let report = run_runtime_inventory(&opts);
     print!("{}", format_runtime_inventory_report(&report));
+    if let Some(path) = shim_links
+        && let Err(err) = std::fs::write(&path, &report.shim_links_tsv)
+    {
+        eprintln!("runtime-inventory: cannot write {}: {err}", path.display());
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }
 
