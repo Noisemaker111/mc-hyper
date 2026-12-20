@@ -21,6 +21,7 @@ mod id_resolver;
 mod java_logging;
 mod location_methods;
 mod logger_identity;
+mod logging_markers;
 mod mod_metadata;
 mod path_operations;
 mod payload_type;
@@ -169,6 +170,7 @@ struct ShimState {
     initialization_failures: HashMap<String, ClassLoadError>,
     logging: java_logging::Logging,
     logger_identity: logger_identity::Loggers,
+    logging_markers: logging_markers::Markers,
 }
 
 #[derive(Clone)]
@@ -8814,6 +8816,7 @@ fn register_default_mod_shims_with_state(
         Ok(Some(JValue::Ref(set)))
     });
     logger_identity::register(loader, &state, &mut count);
+    logging_markers::register(loader, &state, &mut count);
     for (field, relative) in [
         ("CONFIGDIR", "config"),
         ("DEFAULTCONFIGSDIR", "defaultconfigs"),
