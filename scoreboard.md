@@ -2,6 +2,14 @@
 
 The [README](README.md#player-acceptance) defines drop-in play and recovery. **North Star:** any existing mod, any modpack, and any Minecraft version (`1.7.10`–`26.x`) across `Forge`, `NeoForge`, `Fabric`, `Quilt`, and `Paper` — running drop-in with zero JVM on both **MC Hyper** (Rust server) and **Horizon** (`mc-client-hyper`), backed by **MMT** (`modding-accelerator`). After each measured step, update the affected row with the result, input scope, receipt and first remaining gap. Keep the active plan current. Git records the previous scores.
 
+## Headline: original bytecode, not our guesses
+
+**External Java/MC call surface run from original bytecode or verified against the Java oracle: 170,251/284,710 (59.8%)**, over the server-side calls ATM10's 468 jars make into the JDK, Minecraft, NeoForge and libraries (one count per distinct method per jar; calls between mods in the pack excluded). No hand-written shim is mapped to an oracle check yet, so none count as verified.
+
+**Hand-written shims remaining: 2,229.** 1,795 of them reimplement pure Java whose original bytecode ships in the pack or the JDK, 400 sit at the true native boundary, 34 are unmapped. They serve 100,471 of the references above (35.3%).
+
+Rerun with `bun tools/reference-coverage.ts` (about 6 s; [reference.json](reference.json) declares the reference). Raise the headline by deleting shims and running the original bytecode, or by proving a native-boundary shim against the Java oracle. A new shim lowers it. The startup, join and play counts below are gates: they must not regress, but they are not the target.
+
 ## Cross-version & loader matrix (honest end-to-end status)
 
 Only **1.21.1** has real end-to-end mod execution today. Component probes (region decoding, wire handshakes, method lifting) never count as playable pack support.
