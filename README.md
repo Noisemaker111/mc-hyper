@@ -4,7 +4,7 @@ Keep the launcher, mods and world you already use. The goal is to change the run
 
 This repository builds the Rust server and develops the Java execution code shared with our Horizon client fork. We want existing Java Edition mods to run from their original jars without a JVM in the game process. Stock Java gives us a reference for what those mods should do.
 
-**Experimental.** A controlled Fabric 1.21.1 scenario has exercised a registered block through placement, a Rust server restart, a Horizon reconnect and reopening a copy in stock Fabric. Full modpack compatibility, ordinary installation and recovery across versions remain open. Use disposable copies of packs and saves.
+**Experimental.** The original Disenchanting Table 5.0.2 block has been placed from Horizon on the Rust server, recovered after a restart and reopened in stock Fabric 1.21.1 with the player inventory and position intact. Full modpack compatibility, ordinary installation and recovery across versions remain open. Use disposable copies of packs and saves.
 
 ## One workspace, three repositories
 
