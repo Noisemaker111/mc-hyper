@@ -41,6 +41,17 @@ bun tools/constructor-loop.ts CURRENT --require-clean
 bun tools/pack-stops.ts CURRENT_A CURRENT_B
 ```
 
+For multiple packs the following command repeats the same-mode checks in sequence. It verifies the index for every pair before starting. Use the second form on saved results to review progress without a build.
+
+```powershell
+bun tools/pack-wave.ts --run --local BASE_A INDEX_A BASE_B INDEX_B
+bun tools/pack-wave.ts BASE_A CURRENT_A BASE_B CURRENT_B --require-clean
+```
+
+The report stores the two populations, recovered hashes, changed and unchanged failures, regressions, initializer differences and per-caller losses. A hash recovers only when every attempted entrypoint across all its environments is clean. The default gate rejects lost clean starts, lost returns and removed writes, including repeated IDs. Review newly exposed initializer errors even when the original call failed. The clean gate also requires zero failing attempted archives. Skipped archives and untried player actions remain separate.
+
+To test new providers, use `bun tools/pack-blockers.ts INDEX --compare BASE --local --extend-providers` on an enum-enabled baseline. It checks exact observed signatures against the named game, MMT contracts and verified patch additions. For a server installation without a previously selected patch, add `--server-install ROOT` to reproduce the original installer patch and compare class bytes first. Add `--match TEXT` for a focused trial. Use `bun tools/pack-wave.ts --provider-experiment BASE_A EXPERIMENT_A BASE_B EXPERIMENT_B` only for complete runs with additional providers. Keep this result separate and use the new receipts as the next same-mode baselines only after reviewing all losses.
+
 For a missing method in a loader-patched enum, run `bun tools/patch-probe.ts CURRENT`. The probe checks both terminal and initializer errors, exact descriptors, enum metadata and an added public instance method in the pinned patch. It excludes already selected classes and the separately transformed enum. Use `--replay INDEX --local` for a focused experiment. This changes the executable providers. Keep the result separate from the full baseline. A missing proof, a different build or an unrelated declaration cannot authorize the substitution.
 
 Any lost return, clean start or registration requires investigation before promotion. Review new initializer errors and writes from partial failures. Re-rank after integration. Do not close a group merely because the first error moved. A valid removal of an invented success still needs an explicit record and a real replacement provider.

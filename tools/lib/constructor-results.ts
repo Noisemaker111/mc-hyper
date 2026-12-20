@@ -250,6 +250,18 @@ function initHistory(rows: Attempt[], text: string) {
   return history;
 }
 
+// A repeated registration is an observable event even when its ID is unchanged.
+function unmatched(events:string[], controls:string[]) {
+  const left = new Map<string,number>();
+  for (const key of controls) left.set(key,(left.get(key) ?? 0)+1);
+  return events.filter(key=>{
+    const count = left.get(key);
+    if (!count) return true;
+    left.set(key,count-1);
+    return false;
+  });
+}
+
 export function compare(before: Attempt[], after: Attempt[], errors?: {before:string, after:string}) {
   assert.equal(before.length, after.length);
   const prior = errors && initHistory(before, errors.before);
@@ -269,8 +281,8 @@ export function compare(before: Attempt[], after: Attempt[], errors?: {before:st
     changed.push({jar: a.jar, owner: a.owner, before: a.error || a.status, after: b.error || b.status, writesChanged,
       ...(firstAttempt && {firstAttempt:b.descriptor}),
       ...(writesChanged && {
-        removedWrites:a.writes.filter(w => !currentWrites.has(w)),
-        addedWrites:b.writes.filter(w => !priorWrites.has(w)),
+        removedWrites:unmatched(a.writes,b.writes),
+        addedWrites:unmatched(b.writes,a.writes),
       }),
       ...(errors && {cleanBefore:a.status === "returned" && !oldInit.length, cleanAfter:b.status === "returned" && !newInit.length}),
       ...(initChanged && {oldInit, newInit})});

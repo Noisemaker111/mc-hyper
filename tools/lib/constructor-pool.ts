@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { existsSync, linkSync, mkdirSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { exec } from "../../lib/run";
+import { which } from "./machine";
 
 const root = resolve(import.meta.dir, "../..");
 const indexes = new Map([["inputs.tsv", 1], ["libraries.tsv", 0], ["declarations.tsv", 0], ["patched-game.tsv", 0]]);
@@ -95,7 +96,7 @@ async function run(out: string, interpreter: boolean) {
 export async function probeConstructors(out: string, interpreter: boolean, local = false) {
   // A different host can change JDK platform properties and filesystem semantics.
   if (local) return run(out, interpreter);
-  const compute = process.platform === "win32" && Bun.which("compute");
+  const compute = process.platform === "win32" && which("compute");
   if (!compute) {
     if (process.platform === "win32") console.warn("Compute is missing from PATH. Running constructors locally under the Windows job guard.");
     return run(out,interpreter);

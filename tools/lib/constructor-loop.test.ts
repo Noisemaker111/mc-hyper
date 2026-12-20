@@ -113,6 +113,20 @@ test("read a real report shape and reject mismatched pins or incomplete results"
     await put("report.json",JSON.stringify(patched));
     await put("enum.class","changed");
     await expect(loadRun(root)).rejects.toThrow("Changed transformed enum");
+    for (const name of ["enum.class","enum.tsv","enum-values.txt"]) rmSync(join(root,name));
+    const serverEvidence = {side:"server",path:patchedGame.path,classes:2,
+      libraryDigest:report.libraryDigest,declarationDigest:executable.declarationDigest,digest:patchedGame.digest};
+    const server = {...patched,transformation:undefined,
+      patchedGame:{...patchedGame,serverInstall:"installation",serverEvidence}};
+    await put("report.json",JSON.stringify(server));
+    expect(replayArgs(await loadRun(root),losses(base,last),"index").slice(0,4))
+      .toEqual(["index","--compare",root,"--same-mode"]);
+    for (const bad of [{side:"client"},{classes:0},{libraryDigest:sha("wrong")},{path:"unknown.jar"}]) {
+      await put("report.json",JSON.stringify({...server,patchedGame:{...server.patchedGame,
+        serverEvidence:{...serverEvidence,...bad}}}));
+      await expect(loadRun(root)).rejects.toThrow("Changed server patch receipt");
+    }
+    await put("report.json",JSON.stringify(server));
     await put("attempts.tsv","");
     await expect(loadRun(root)).rejects.toThrow("Incomplete");
     await put("libraries.tsv","wrong");

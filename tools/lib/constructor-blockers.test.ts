@@ -1,5 +1,5 @@
 import {expect,test} from "bun:test";
-import {blockerReport,gameDeclaration,patchedEnumCandidates} from "./constructor-blockers";
+import {fieldProviders,blockerReport,gameDeclaration,patchedEnumCandidates} from "./constructor-blockers";
 import {attempts} from "./constructor-results";
 
 const owner = "net/minecraft/Example";
@@ -40,4 +40,15 @@ test("report jar changes once, deduplicate dependencies and retain lost controls
   expect(blockerReport(before,before,named).dependencies[0].jars).toEqual([1]);
   expect(blockerReport(before,before,named).details[0].failures.length).toBe(2);
   expect(()=>blockerReport(before,{...after,rows:after.rows.slice(1)},named)).toThrow();
+});
+
+test("enable a verified game field only for its observed static contract",()=>{
+  const contract={owner,name:"VALUE",desc:"I"};
+  const rows = attempts("1\tA\tm\t()V\treturned\t\t",["1\tA"]);
+  const errors = "1\tA\tLibrary\tfield not found: "+owner+".VALUE:I";
+  const declaration=(access=9)=>()=>({name:owner,fields:[{...contract,access}],methods:[]});
+  expect(fieldProviders({rows,errors},declaration(),[contract])).toEqual([owner]);
+  expect(fieldProviders({rows,errors},declaration(1),[contract])).toEqual([]);
+  expect(fieldProviders({rows,errors},declaration(),[])).toEqual([]);
+  expect(fieldProviders({rows,errors:errors+"I"},declaration(),[contract])).toEqual([]);
 });

@@ -5,6 +5,8 @@ import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { exec, finding, main, need, step, verify } from "../lib/run";
 import { probeConstructors } from "./lib/constructor-pool";
+import {serverPatch, verifiedGameFields} from "./lib/server-patch";
+import {fieldProviders,patchedEnumCandidates} from "./lib/constructor-blockers";
 import { loadRun } from "./lib/constructor-loop";
 import { firstBatch, selectLanes, workerCounts } from "./lib/constructor-lanes";
 import { zipEntries } from "./lib/jar";
@@ -18,6 +20,7 @@ const lines = (text: string) => text.split(/\r?\n/).filter(Boolean);
 await main("pack-blockers", async args => {
   const {positionals, values} = parseArgs({args, allowPositionals: true, options: {
     "patched-game": {type:"string"}, "extend-missing": {type:"boolean"}, local: {type:"boolean"},
+    "server-install": {type:"string"}, "extend-providers":{type:"boolean"},
     lane: {type:"string", multiple:true}, "first-batch":{type:"string", multiple:true},
     "enum-proof": {type:"string"}, interpreter: {type:"boolean"}, "support-class": {type:"string", multiple:true}, "execute-enums": {type:"boolean"},
     match: {type:"string", multiple:true}, enums: {type:"boolean"}, plan: {type:"boolean"},
@@ -26,7 +29,7 @@ await main("pack-blockers", async args => {
     launcher: {type:"string"}, focus: {type:"string"}, declarations: {type:"string"}, initializer: {type:"string"},
   }});
   await need("one api-demand run", () => positionals.length === 1 ||
-    "bun tools/pack-blockers.ts DEMAND [--local] [--launcher VERSION.json] [--extend-missing] [--patched-game JAR] [--interpreter] [--execute-enums [--enum-proof RUN] [--support-class INTERNAL_NAME]...] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--same-mode | --reset-mode] [--lane NAME ... | --first-batch NAME ... (requires --same-mode) | --focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
+    "bun tools/pack-blockers.ts DEMAND [--local] [--launcher VERSION.json] [--extend-missing | --extend-providers] [--server-install ROOT] [--patched-game JAR] [--interpreter] [--execute-enums [--enum-proof RUN] [--support-class INTERNAL_NAME]...] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--same-mode | --reset-mode] [--lane NAME ... | --first-batch NAME ... (requires --same-mode) | --focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
   const previous = values.compare && resolve(values.compare);
   const grouped = !!(values.enums || values.match);
   const focused = !!(values.focus || values.initializer || grouped || values.lane);
@@ -34,7 +37,7 @@ await main("pack-blockers", async args => {
     "--first-batch requires an unfiltered --same-mode comparison");
   if (focused) assert(previous && !values.smoke && [values.focus, values.initializer, grouped, values.lane].filter(Boolean).length === 1,
     "Use --compare and one selection mode without --smoke");
-  const saved = previous && (focused || values["same-mode"] || values["extend-missing"] || values["patched-game"]) ? await loadRun(previous) : undefined;
+  const saved = previous && (focused || values["same-mode"] || values["extend-missing"] || values["patched-game"] || values["server-install"] || values["extend-providers"]) ? await loadRun(previous) : undefined;
   if (saved) assert(!saved.focused, "Use a complete, unfiltered comparison as the baseline");
   if (values["same-mode"] || values["reset-mode"])
     assert(previous && !values.plan && !(values["same-mode"] && values["reset-mode"]),
@@ -48,10 +51,55 @@ await main("pack-blockers", async args => {
     console.log("Reusing saved execution settings", inherit.execution, inherit.support.length, "support classes");
   }
   const execution = values["execute-enums"] || inherit?.execution === "enums" ? "enums" : undefined;
-  const patch = values["patched-game"] ? resolve(values["patched-game"]) : inherit?.patch?.path;
+  let patch = values["patched-game"] ? resolve(values["patched-game"]) : inherit?.patch?.path;
   if (values["patched-game"]) assert(!values.plan && !values["same-mode"] && !values["reset-mode"],
     "Patched game is an execution change");
   const support = [...new Set(values["support-class"] ?? inherit?.support ?? [])];
+  const install = values["server-install"] ? resolve(values["server-install"]) : inherit?.patch?.serverInstall;
+  let evidence;
+  let serverOwners:string[] = [];
+  if (install) {
+    assert(saved && execution && !values.plan && !values["reset-mode"] && !values["patched-game"] &&
+      !values["enum-proof"] && !values.launcher && !values.library && !values["extend-missing"] && !saved.mode.enumDigest,
+      "Server patch requires a pinned baseline with no separately transformed enum");
+    if (values["server-install"]) assert(!values["same-mode"] && !saved.mode.patch && inherit,
+      "Server provider selection changes execution mode. Use an unpatched baseline.");
+    evidence = await serverPatch(install,saved.libraries,saved.declarations);
+    patch = evidence.path;
+    if (inherit?.patch) {
+      assert.equal(inherit.patch.digest,evidence.digest,"Changed server patch");
+      serverOwners = inherit.patch.owners;
+    } else {
+      const [digest,file] = saved.declarations.trimEnd().split("\t");
+      const candidates = patchedEnumCandidates(saved,
+        declarationLookup(await Bun.file(file).bytes(),digest),
+        declarationLookup(await Bun.file(evidence.path).bytes(),evidence.digest),new Set(support));
+      serverOwners = [...new Set(candidates.map(c=>c.owner))];
+      assert(serverOwners.length,"No verified new enum methods");
+      support.push(...serverOwners);
+      console.log("Selected server patch additions",candidates);
+    }
+  }
+  if (values["extend-providers"]) {
+    assert(saved && inherit && execution && !values["same-mode"] && !values.smoke && !values["extend-missing"]
+      && !values.launcher && !values.library && !values["patched-game"] && !values.interpreter,
+      "Extend only the providers of an existing native-first game execution");
+    const [digest,file] = saved.declarations.trimEnd().split("\t");
+    const named = declarationLookup(await Bun.file(file).bytes(),digest);
+    const fields = await verifiedGameFields(saved.libraries,digest);
+    const extra = new Set(fieldProviders(saved,named,fields));
+    if (inherit.patch && !install) {
+      const patched = declarationLookup(await Bun.file(inherit.patch.path).bytes(),inherit.patch.digest);
+      for (const c of patchedEnumCandidates(saved,named,patched,new Set(support))) extra.add(c.owner);
+      for (const field of fields) {
+        if (extra.has(field.owner)) assert(!patched(field.owner),"Unverified replacement for "+field.owner);
+      }
+    }
+    const additions = [...extra].filter(owner=>!support.includes(owner));
+    assert(additions.length || values["server-install"],"No new verified game providers");
+    support.push(...additions);
+    console.log("Adding game providers for observed stops",additions);
+  }
   if (values["extend-missing"]) {
     assert(saved && inherit && execution && !values["same-mode"] && !values.smoke,
       "Use --extend-missing with --compare and an existing game execution baseline");
@@ -199,15 +247,16 @@ await main("pack-blockers", async args => {
   }
   let patchedGame;
   if (patch) {
-    assert(transformation?.patchHash && support.length, "Patched support requires a pinned loader proof and support classes");
+    assert((transformation?.patchHash || evidence) && support.length, "Patched support requires a pinned loader proof and support classes");
     const bytes = await Bun.file(patch).bytes();
     const digest = sha(bytes);
-    assert.equal(digest, transformation.patchHash, "Changed patched game archive");
+    assert.equal(digest, evidence?.digest ?? transformation.patchHash, "Changed patched game archive");
     const entries = new Set(zipEntries(Buffer.from(bytes)).map(e => e.name));
-    const owners = support.filter(name => entries.has(name + ".class"));
+    const owners = evidence ? serverOwners : support.filter(name => entries.has(name + ".class"));
+    assert(owners.every(name=>entries.has(name+".class") && support.includes(name)), "Missing patch provider");
     assert(owners.length, "No selected classes in patched game");
-    patchedGame = {path:patch, digest, owners};
-    if (inherit?.patch && !values["extend-missing"]) assert.deepEqual(patchedGame, inherit.patch, "Changed patched class selection");
+    patchedGame = {path:patch, digest, owners, ...(evidence && {serverInstall:install,serverEvidence:evidence})};
+    if (inherit?.patch && !values["extend-missing"] && !values["extend-providers"]) assert.deepEqual(patchedGame, inherit.patch, "Changed patched class selection");
     console.log("Patched game support", owners);
     await Bun.write(join(out, "patched-game.tsv"), [digest, patch, ...owners].join("\t"));
   }

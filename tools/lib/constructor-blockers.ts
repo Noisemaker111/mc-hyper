@@ -90,3 +90,17 @@ export function blockerReport(a:Observations,b:Observations,named:Lookup,patched
   };
   return {totals,dependencies,details};
 }
+
+// Require a separately checked provider contract and an exact static field.
+// A declaration alone never opts a class into execution.
+export function fieldProviders(run:Observations, named:Lookup,
+    contracts:readonly {owner:string,name:string,desc:string}[]) {
+  const errors = new Set([...run.rows.filter(r=>r.status==="failed").map(r=>r.error),
+    ...initializerEvents(run.errors,run.rows).map(e=>e.error)]);
+  return contracts.flatMap(({owner,name,desc})=>{
+    if (!errors.has("field not found: "+owner+"."+name+":"+desc)) return [];
+    const type = named(owner);
+    return type?.name===owner && type.fields.some(f=>f.name===name && f.desc===desc && (f.access&9)===9)
+      ? [owner] : [];
+  });
+}

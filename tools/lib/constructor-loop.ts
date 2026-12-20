@@ -70,9 +70,17 @@ export async function loadRun(dir: string) {
   } else {
     assert(!await Bun.file(join(dir, "enum.tsv")).exists(), "Missing transformation receipt");
   }
-  const patch: {path:string, digest:string, owners:string[]} | undefined = report.patchedGame;
+  const patch: {path:string, digest:string, owners:string[], serverInstall?:string,serverEvidence?:{
+    digest:string,path:string,side:string,classes:number,libraryDigest:string,declarationDigest:string,
+  }} | undefined = report.patchedGame;
   if (patch) {
-    assert(patch.path && patch.digest && patch.digest === transformation?.patchHash, "Incorrect patched game pin");
+    const proof = patch.serverEvidence;
+    if (proof || patch.serverInstall) {
+      assert(proof && patch.serverInstall && !transformation && proof.side==="server" && proof.classes>0 &&
+        proof.libraryDigest===report.libraryDigest && proof.declarationDigest===report.declarationDigest &&
+        proof.path===patch.path,"Changed server patch receipt");
+    }
+    assert(patch.path && patch.digest && patch.digest === (proof?.digest ?? transformation?.patchHash), "Incorrect patched game pin");
     assert(patch.owners.length && patch.owners.every(n => report.support.includes(n)), "Unexpected patched class");
     assert.equal(await read("patched-game.tsv"), [patch.digest,patch.path,...patch.owners].join("\t"), "Changed patched game selection");
   } else assert(!await Bun.file(join(dir,"patched-game.tsv")).exists(), "Missing patched game receipt");
@@ -137,6 +145,8 @@ export function replayArgs(run: Pick<Run,"mode"|"dir">, diff: ReturnType<typeof 
   assert(patterns.size, "No matching regressions to replay");
   assert(["declarations","enums"].includes(run.mode.execution), "Unknown execution scope");
   assert(!run.mode.support.length || run.mode.execution === "enums", "Unexpected support classes");
+  if (run.mode.patch?.serverInstall) return [demand,"--compare",run.dir,"--same-mode",
+    ...[...patterns].flatMap(cause => ["--match",cause])];
   return [demand, "--compare", run.dir, ...(run.mode.interpreter ? ["--interpreter"] : []),
     ...(run.mode.execution === "enums" ? ["--execute-enums"] : []),
     ...(run.mode.enumDigest ? ["--enum-proof", run.dir] : []),
