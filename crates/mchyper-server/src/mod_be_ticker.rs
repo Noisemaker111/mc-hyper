@@ -206,6 +206,12 @@ impl ModBeTicker {
         self.loader.set_platform_index(index);
     }
 
+    pub(crate) fn bind_fabric_game_directory(&mut self, path: &Path) -> Result<(), String> {
+        self.shim_probe
+            .bind_fabric_game_directory(&mut self.loader, &mut self.runtime, path)
+            .map_err(|error| error.to_string())
+    }
+
     /// Number of classes lazily lifted from the attached platform index.
     pub fn lazy_loaded_class_count(&self) -> usize {
         self.loader.lazy_loaded_class_count()

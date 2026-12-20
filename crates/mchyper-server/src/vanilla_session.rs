@@ -427,6 +427,8 @@ pub struct VanillaSessionConfig {
     pub mod_jars: Vec<PathBuf>,
     /// All jars were selected from the installed Fabric server profile.
     pub discovered_fabric: bool,
+    /// Launch directory supplied to the installed Fabric Loader.
+    pub fabric_game_dir: Option<PathBuf>,
     /// Directories of jars indexed lazily by `PlatformClassIndex` so
     /// unshimmed sibling mod and platform library classes lift on demand.
     /// Empty by default.
@@ -457,6 +459,7 @@ impl Default for VanillaSessionConfig {
             survival_broadcasts: false,
             mod_jars: Vec::new(),
             discovered_fabric: false,
+            fabric_game_dir: None,
             platform_lib_dirs: Vec::new(),
             extra_server_configs: Vec::new(),
         }
@@ -1157,6 +1160,11 @@ impl VanillaSessionServer {
                 .collect();
             let index = PlatformClassIndex::from_dirs(&dirs);
             mod_be_ticker.set_platform_index(Arc::new(index));
+        }
+        if !config.mod_jars.is_empty() && let Some(path) = &config.fabric_game_dir {
+            mod_be_ticker
+                .bind_fabric_game_directory(path)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         }
         mod_be_ticker
             .load_session_jars(&config.mod_jars, config.discovered_fabric)

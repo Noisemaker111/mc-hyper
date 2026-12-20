@@ -1935,6 +1935,7 @@ fn start_selected_pack(
         survival_broadcasts: false,
         mod_jars: mod_jars.clone(),
         discovered_fabric,
+        fabric_game_dir: discovered_fabric.then(|| dir.to_path_buf()),
         platform_lib_dirs,
         extra_server_configs,
     };

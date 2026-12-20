@@ -3760,6 +3760,32 @@ pub struct HostBoundaryProbe {
 }
 
 impl HostBoundaryProbe {
+    /// Bind the launch directory in the installed Fabric Loader before mod
+    /// entrypoints run. The loader's own setter builds both Path values.
+    pub fn bind_fabric_game_directory(
+        &self,
+        loader: &mut ModClassLoader,
+        rt: &mut McRuntime,
+        game_dir: &std::path::Path,
+    ) -> Result<(), ClassLoadError> {
+        const FABRIC: &str = "net/fabricmc/loader/api/FabricLoader";
+        if !loader.ensure_class_loaded("net/fabricmc/loader/impl/FabricLoaderImpl") {
+            return Ok(());
+        }
+        let root = std::path::absolute(game_dir)
+            .map_err(|error| format!("cannot resolve Fabric game directory: {error}"))?;
+        let root = root.into_os_string().into_string()
+            .map_err(|_| "non-Unicode Fabric game directory".to_owned())?;
+        let instance = loader
+            .invoke_static(FABRIC, "getInstance", "()Lnet/fabricmc/loader/api/FabricLoader;", &[], rt)?
+            .and_then(JValue::as_ref)
+            .filter(|instance| !instance.is_null())
+            .ok_or_else(|| "Fabric Loader has no installed instance".to_owned())?;
+        let path = path_operations::alloc_path(&mut lock(&self.state), rt, root);
+        loader.invoke_virtual(instance, "setGameDir", "(Ljava/nio/file/Path;)V", &[path], rt)?;
+        Ok(())
+    }
+
     /// Unfiltered insertions for checking addFreshEntity independently of
     /// the game provider's spatial and type query.
     pub fn inserted_entities(&self, level: ObjHandle) -> Vec<JValue> {
