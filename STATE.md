@@ -8,7 +8,7 @@ This file is a pointer, not a status board. Computed truth lives in commands and
 - Golden parity diff and guard: `bun tools/parity-diff.ts`
 - Tool smoke / unit gate: `bun tools/job.ts smoke`
 - Recent landed work: `git log --oneline --decorate -20`
-- Invariants: `NORTH_STAR.md`; historical Phase 0 tooling design: `docs/PLAN_PHASE0.md`
+- Player acceptance: [README](README.md#player-acceptance); current plan and results: [scoreboard](scoreboard.md)
 
 Rules for keeping this honest:
 - Never hand-type win counts, completion checkboxes, or readiness badges here; when this file and the commands disagree, the commands win.

@@ -1,7 +1,7 @@
 # MC Hyper — Scalable Pure-Rust Substrate Architecture (Post-Swarm Plan)
 
 > **Status:** Active architectural baseline (synthesized after 5-critic adversarial `/swarm` review + direct disk verification).
-> **Hard invariants (`NORTH_STAR.md` & `docs/rejected-fixes.md`):**
+> **Implementation constraints and [rejected fixes](rejected-fixes.md)**
 > - **100% pure Rust, zero HotSpot, zero JNI at runtime** (no embedded JVM, no `-javaagent` main path).
 > - **One drop-in binary for any version/loader server folder** (`1.7.10–26.x`, Forge / NeoForge / Fabric) — NOT a ViaVersion cross-version join proxy.
 > - **Zero mod-specific, game-version-specific, or Minecraft-class-name hardcoding** in optimizers or runtime hooks.

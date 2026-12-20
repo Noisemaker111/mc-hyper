@@ -8,8 +8,6 @@ This repository builds the Rust server and develops the Java execution code shar
 
 ## One workspace, three repositories
 
-Follow [one block from a mod jar to a saved world](NORTH_STAR.md#one-block-across-three-repositories) to see where the projects meet.
-
 | Checkout | Responsibility | Starting point |
 | --- | --- | --- |
 | `mc-hyper` on `hyper-v1` | Execute mod code, simulate the world, synchronize clients and persist changes | [Server](crates/mchyper-server), [Java runtime](crates/mchyper-jvmrt), [compiler](crates/mchyper-aot) |
@@ -24,16 +22,22 @@ The server owns the outcomes players share. It validates placement, runs ticks, 
 
 We fix shared behavior across callers. A missing Java enum operation can break unrelated mods before they register anything. The [constructor investigation guide](docs/constructor-plan.md) explains how to identify the affected jars, replay the same calls and check for lost registrations or hidden initialization errors.
 
-## Start in the workspace
+## Player acceptance
 
-In T3, open `mc-hyper` as the project root and keep `mc-client-hyper` and `modding-accelerator` as tracked sibling folders. Each has its own Git history. Check the client checkout before building a new worktree. The fork's local `main` contains `horizon-mmt-host`. A worktree based on Horizon's upstream branch can lack the entire integration.
+Use the same launcher profile and server folder a player already uses. For each supported game and loader combination, record the manual steps, prove play on an isolated copy and verify that the original installation stays intact.
 
-Use Git, Bun and Rust for discovery. The shared comparisons also require a JDK and the products' build dependencies.
+1. Open the existing client instance through its normal launcher and start the server from the existing world folder. Preserve mods, resource packs, configs, accounts, player data and permissions. Detect unsupported inputs before writing. Record any repacking, conversion or mod removal as a gap.
+2. Test Horizon joining stock and stock joining the Rust server independently. In the Rust pair, use a registered block. Check the hotbar, held item, placement, inventory and live update on a second client.
+3. Restart from the same folder, reconnect and confirm the block, position and inventory. Reopen the changed copy in stock with the same provider. Exercise a missing provider on a separate copy and check the original files after an unsupported or interrupted launch.
 
-- `bun tools/product.ts` shows branches and the direct consumers of MMT. Expect `mchyper-mmt` on the server and `horizon-mmt` on the client.
-- `bun tools/mmt-oracle.ts check` compares one Java reference against both server execution paths and Horizon. It also tests whether the products detect changed version data.
-- `bun tools/product.ts check` runs the broader component checks. `bun tools/product.ts proof` reports gaps in the client evidence.
-- [Player acceptance](NORTH_STAR.md#drop-in-acceptance) covers installation, play, restart and rollback. [API comparisons](docs/api-parity.md) explain how to reproduce a smaller failure first.
+The [scoreboard](scoreboard.md) tracks progress against these outcomes. The [compatibility workflow](docs/compatibility-workflow.md) covers shared fixes and measurements.
+
+## Development workspace
+
+The T3 project uses this repository as its root, with the Horizon fork and MMT as sibling checkouts. Use Git, Bun and Rust. Shared Java comparisons also require a JDK and the products' build dependencies.
+
+- `bun tools/native-check.ts --ts` runs the server component and tool tests. Use [edit feedback](docs/edit-check.md) for a scoped run.
+- `bun tools/mmt-oracle.ts check` compares one Java reference on both server execution paths and Horizon. See [API comparisons](docs/api-parity.md) for a smaller reproduction.
 
 ## Experimental server probes on disposable pack copies
 
