@@ -43,9 +43,12 @@ export function transitions(pairs: {before:Sample,after:Sample}[]) {
 }
 
 export function compareWave(pairs:{before:Run, after:Run}[], providerExperiment=false) {
-  const binaries = new Set(pairs.flatMap(({after}) => after.probeBinary ? [after.probeBinary] : []));
-  assert(binaries.size <= 1, "The candidate packs ran different constructor executables");
-  const probeBinary = pairs.every(({after}) => after.probeBinary) ? binaries.values().next().value : undefined;
+  const baselineBinaries = new Set(pairs.map(({before}) => before.probeBinary));
+  const candidateBinaries = new Set(pairs.map(({after}) => after.probeBinary));
+  assert(baselineBinaries.size <= 1, "The baseline packs have different constructor executable receipts");
+  assert(candidateBinaries.size <= 1, "The candidate packs have different constructor executable receipts");
+  const baselineProbeBinary = baselineBinaries.values().next().value;
+  const probeBinary = candidateBinaries.values().next().value;
   const controls = pairs.map(({before,after})=>{
     sameInputs(before,after);
     const added = after.mode.support.filter(s=>!before.mode.support.includes(s));
@@ -76,5 +79,5 @@ export function compareWave(pairs:{before:Run, after:Run}[], providerExperiment=
   assert.equal(previous.distinct.failedAnywhere-changes.recovered.length+changes.regressed.length,
     current.distinct.failedAnywhere, "Failure accounting mismatch");
   const noLoss = !changes.regressed.length && controls.every(c=>!c.returns && !c.clean && !c.missing);
-  return {providerExperiment,probeBinary,controls,noLoss,allClean:current.distinct.failedAnywhere===0,changes,previous,current};
+  return {providerExperiment,baselineProbeBinary,probeBinary,controls,noLoss,allClean:current.distinct.failedAnywhere===0,changes,previous,current};
 }

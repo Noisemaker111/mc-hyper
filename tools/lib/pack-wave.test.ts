@@ -45,7 +45,11 @@ test("candidate packs must use the same probe binary",()=>{
   const after={...sample(),probeBinary:"b".repeat(64)};
   expect(compareWave([{before,after},{before,after}]).probeBinary).toBe(after.probeBinary);
   expect(()=>compareWave([{before,after},{before,after:{...after,probeBinary:"c".repeat(64)}}])).toThrow();
-  expect(compareWave([{before,after},{before,after:sample()}]).probeBinary).toBeUndefined();
+  expect(()=>compareWave([{before,after},{before,after:sample()}])).toThrow();
+  expect(()=>compareWave([{before,after},{before:after,after}])).toThrow();
+  const pinnedBaseline={...before,probeBinary:"a".repeat(64)};
+  expect(compareWave([{before:pinnedBaseline,after}]).baselineProbeBinary).toBe(pinnedBaseline.probeBinary);
+  expect(compareWave([{before,after:sample()}]).probeBinary).toBeUndefined();
 });
 
 test("provider experiments keep controls and duplicate writes visible",()=>{
