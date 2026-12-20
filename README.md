@@ -4,7 +4,7 @@ Keep the launcher, mods and world you already use. The goal is to change the run
 
 This repository builds the Rust server and develops the Java execution code shared with our Horizon client fork. We want existing Java Edition mods to run from their original jars without a JVM in the game process. Stock Java gives us a reference for what those mods should do.
 
-**Experimental.** The original Disenchanting Table 5.0.2 block has been placed from Horizon on the Rust server, recovered after a restart and reopened in stock Fabric 1.21.1 with the player inventory and position intact. Full modpack compatibility, ordinary installation and recovery across versions remain open. Use disposable copies of packs and saves.
+**Experimental — far from done on multi-version packs.** The long-term goal is **any existing mod, any modpack, and any Minecraft version (`1.7.10`–`26.x`) across `Forge`, `NeoForge`, `Fabric`, `Quilt`, and `Paper`**, running drop-in with zero JVM on both this Rust server and our Horizon client fork, backed by MMT. **Today, only Minecraft 1.21.1 has real end-to-end work:** the original Disenchanting Table 5.0.2 block (1 small Fabric mod) has been placed from Horizon on the Rust server, recovered after a restart and reopened in stock Fabric 1.21.1 with the player inventory and position intact. ATM10 startup is still partial (`267/456` jars clean, automatic launcher discovery selects `0` jars), and every other version/loader combo (`1.7.10`, `1.12.2`, `1.20.1`, `Forge`, `Quilt`, `Paper`, `26.x`) remains unverified end-to-end. Use disposable copies of packs and saves.
 
 ## One workspace, three repositories
 
@@ -82,7 +82,7 @@ These are component probes. Each covers only the inputs exercised. Server comman
 
 ## Historical server measurements
 
-These measurements describe earlier experiments on different inputs. Compiling methods, reading a cache and simulating a workload measure different work from starting an installed pack. Use `bun tools/status.ts` to locate the original receipts. A player-facing speed comparison requires equivalent gameplay, machines and saves.
+These measurements describe **earlier component micro-probes and synthetic workloads** — NOT playable multi-era modpacks. Compiling methods, reading a cache, decoding region files, or negotiating a wire handshake measures a tiny slice compared to starting and playing an installed pack. See the [scoreboard](scoreboard.md) for actual end-to-end status across versions and loaders, and use `bun tools/status.ts` to locate the original receipts. A player-facing speed comparison requires equivalent gameplay, machines and saves.
 
 | capability | measured |
 | --- | --- |

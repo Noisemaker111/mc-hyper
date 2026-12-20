@@ -1,6 +1,8 @@
 # MC Hyper
 
-Use the [README](README.md) for the player outcome and the [scoreboard](scoreboard.md) for the current plan, pass conditions and evidence.
+Use the [README](README.md) for the player outcome and the [scoreboard](scoreboard.md) for the current plan, version/loader matrix, pass conditions and evidence.
+
+**North Star:** run **any existing mod and any modpack on any Minecraft version (`1.7.10`–`26.x`) and loader (`Forge`, `NeoForge`, `Fabric`, `Quilt`, `Paper`)** drop-in with zero JVM, shared across **MC Hyper** (Rust server), **Horizon** (`mc-client-hyper` client fork), and **MMT** (`modding-accelerator` version/loader rules and Java oracle). **Operating model:** Jon sets product direction (non-technical partner). Agents own implementation, proof across all three repos, honest scoreboard updates, and keeping trunk aligned (check CI cost before pushing private repos).
 
 - Map the requested outcome across startup, execution, play and recovery. Tackle independent gaps together and follow dependent fixes through every affected repository. Update the scoreboard after each measured step with the result, denominator, first remaining gap and receipt. Use Git for the history.
 - Implement shared Java, loader and game behavior from original bytecode, loader metadata and stock observations. Resolve exact providers and descriptors. Keep missing providers explicit. Preserve writes, callbacks and exceptions, and decide interpreter fallback before a frame executes.
