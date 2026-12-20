@@ -257,12 +257,6 @@ pub(super) fn register(
         (LOADER, "getSystemClassLoader", GET, Scope::App),
         (LOADER, "getPlatformClassLoader", GET, Scope::Platform),
         ("java/lang/Thread", "getContextClassLoader", GET, Scope::App),
-        (
-            "org/apache/logging/log4j/util/StackLocatorUtil",
-            "getCallerClassLoader",
-            "(I)Ljava/lang/ClassLoader;",
-            Scope::App,
-        ),
     ] {
         reg_ctx(
             loader,

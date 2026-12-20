@@ -515,8 +515,6 @@ pub const SHIM_CLASS_MOD_LIST: ClassId = ClassId(956);
 pub const SHIM_CLASS_MENU_TYPE: ClassId = ClassId(957);
 /// Heap class id for shim-allocated `BlockEntityType` objects.
 pub const SHIM_CLASS_BLOCK_ENTITY_TYPE: ClassId = ClassId(958);
-/// Heap class id for shim-allocated logger objects.
-pub const SHIM_CLASS_LOGGER: ClassId = ClassId(959);
 /// NBT list tag objects (`ListTag`).
 pub const SHIM_CLASS_LIST_TAG: ClassId = ClassId(960);
 /// NBT `ByteTag`.
@@ -679,10 +677,6 @@ pub const SHIM_CLASS_MOD_CONTEXT: ClassId = ClassId(1045);
 pub const SHIM_CLASS_FIELD_HANDLE: ClassId = ClassId(1043);
 /// SoundEvent location and optional fixed range.
 pub const SHIM_CLASS_SOUND_EVENT: ClassId = ClassId(1046);
-/// A named marker in the installed SLF4J provider.
-pub const SHIM_CLASS_LOG_MARKER: ClassId = ClassId(1047);
-/// SLF4J's adapter implements a different API from its Log4j delegate.
-pub const SHIM_CLASS_SLF4J_LOGGER: ClassId = ClassId(1048);
 /// Stock properties retain their concrete Java types for casts and overloads.
 pub const SHIM_CLASS_BOOLEAN_PROPERTY: ClassId = ClassId(1049);
 pub const SHIM_CLASS_INTEGER_PROPERTY: ClassId = ClassId(1050);
@@ -1678,9 +1672,6 @@ impl ModClassLoader {
             SHIM_CLASS_MOD_CONTEXT => "net/neoforged/fml/ModLoadingContext",
             SHIM_CLASS_FIELD_HANDLE => "java/lang/invoke/VarHandle",
             SHIM_CLASS_SOUND_EVENT => "net/minecraft/sounds/SoundEvent",
-            SHIM_CLASS_LOG_MARKER => "org/slf4j/Marker",
-            SHIM_CLASS_LOGGER => "org/apache/logging/log4j/Logger",
-            SHIM_CLASS_SLF4J_LOGGER => "org/slf4j/Logger",
             _ => return None,
         };
         Some(name.to_owned())
@@ -3511,8 +3502,6 @@ impl ModClassLoader {
                 "net/minecraft/world/item/context/UseOnContext",
             ],
             SHIM_CLASS_SYSTEM_OUTPUT => &["java/io/PrintStream"],
-            SHIM_CLASS_LOGGER => &["org/apache/logging/log4j/Logger"],
-            SHIM_CLASS_SLF4J_LOGGER => &["org/slf4j/Logger"],
             SHIM_CLASS_LIST_TAG => &["net/minecraft/nbt/ListTag", "net/minecraft/nbt/Tag", "java/util/List"],
             SHIM_CLASS_BYTE_TAG => &["net/minecraft/nbt/ByteTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
             SHIM_CLASS_SHORT_TAG => &["net/minecraft/nbt/ShortTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
@@ -3596,7 +3585,6 @@ impl ModClassLoader {
             SHIM_CLASS_MOD_CONTEXT => &["net/neoforged/fml/ModLoadingContext"],
             SHIM_CLASS_FIELD_HANDLE => &["java/lang/invoke/VarHandle"],
             SHIM_CLASS_SOUND_EVENT => &["net/minecraft/sounds/SoundEvent"],
-            SHIM_CLASS_LOG_MARKER => &["org/slf4j/Marker"],
             SHIM_CLASS_BLOCK_PROPERTIES => &["net/minecraft/world/level/block/state/BlockBehaviour$Properties"],
             SHIM_CLASS_ITEM_PROPERTIES => &["net/minecraft/world/item/Item$Properties"],
             SHIM_CLASS_RECIPE_BUILDER => &[

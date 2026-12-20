@@ -30,8 +30,6 @@ mod id_resolver;
 mod item_stack_set;
 mod java_logging;
 mod location_methods;
-mod logger_identity;
-mod logging_markers;
 mod mod_metadata;
 mod netty_maps;
 mod object_equality;
@@ -204,8 +202,6 @@ struct ShimState {
     class_loaders: class_loading::Loaders,
     initialization_failures: HashMap<String, ClassLoadError>,
     logging: java_logging::Logging,
-    logger_identity: logger_identity::Loggers,
-    logging_markers: logging_markers::Markers,
 }
 
 #[derive(Clone)]
