@@ -208,7 +208,12 @@ impl ModBeTicker {
 
     pub(crate) fn bind_fabric_game_directory(&mut self, path: &Path) -> Result<(), String> {
         self.shim_probe
-            .bind_fabric_game_directory(&mut self.loader, &mut self.runtime, path)
+            .bind_fabric_profile(
+                &mut self.loader,
+                &mut self.runtime,
+                path,
+                mchyper_jvmrt::platform_loader::FabricSide::Server,
+            )
             .map_err(|error| error.to_string())
     }
 
