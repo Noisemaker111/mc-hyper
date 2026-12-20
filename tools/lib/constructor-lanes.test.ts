@@ -1,5 +1,5 @@
 import {expect,test} from "bun:test";
-import {partition, laneReport} from "./constructor-lanes";
+import {partition, laneReport, workerCounts} from "./constructor-lanes";
 import {attempts,missingClasses} from "./constructor-results";
 
 const selected = ["1\tOne","1\tOther","2\tTwo","3\tOk","4\tSide"];
@@ -40,4 +40,12 @@ test("automatic expansion does not shadow existing static field providers", () =
   const misses = ["game/Bound", "game/Available"].map(n=>({...rows[0],error:"class not found: "+n}));
   const registry = "game/Bound.A:Lgame/Bound;\ngame/Available.of:()Lgame/Bound;";
   expect(missingClasses(misses,name=>({name}),registry)).toEqual(["game/Available"]);
+});
+
+test("each jar is assigned once, counting all selected entries but excluding wholly filtered jars from totals", () => {
+  const receipt = "1\t3\t2\n2\t1\t1\n3\t1\t1\n4\t0\t1\n";
+  expect(workerCounts(rows,receipt)).toEqual({"1":2,"3":1});
+  expect(() => workerCounts(rows,receipt+"1\t0\t2")).toThrow("duplicate");
+  expect(() => workerCounts(rows,receipt.slice(6))).toThrow("missing worker");
+  expect(() => workerCounts(rows,receipt.replace("1\t3\t2","1\t3\t1"))).toThrow("incomplete");
 });

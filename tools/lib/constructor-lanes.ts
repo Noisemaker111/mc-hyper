@@ -63,3 +63,21 @@ export function laneReport(base: {rows:Attempt[],errors:string}, current = base)
   assert(before.size === after.size,"changed attempted population");
   return Object.fromEntries([...lanes].sort(([a],[b])=>a.localeCompare(b)));
 }
+
+export function workerCounts(rows: Attempt[], assignments: string) {
+  const pending = new Map<number,number>(), attempted = new Set<number>();
+  for (const row of rows) {
+    pending.set(row.jar, (pending.get(row.jar) ?? 0) + 1);
+    if (row.status === "returned" || row.status === "failed") attempted.add(row.jar);
+  }
+  const workers = new Map<number,number>();
+  for (const line of assignments.split(/\r?\n/).filter(Boolean)) {
+    assert(/^\d+\t\d+\t\d+$/.test(line),"invalid worker assignment");
+    const [jar,worker,count] = line.split("\t").map(Number);
+    assert(pending.get(jar) === count, "duplicate, unknown or incomplete jar assignment " + jar);
+    pending.delete(jar);
+    if (attempted.has(jar)) workers.set(worker, (workers.get(worker) ?? 0) + 1);
+  }
+  assert(!pending.size, "missing worker assignments");
+  return Object.fromEntries(workers);
+}

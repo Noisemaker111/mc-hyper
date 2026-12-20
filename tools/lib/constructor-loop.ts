@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {join} from "node:path";
+import {workerCounts} from "./constructor-lanes";
 import {attempts, compare, platformErrors, progress, summarize, type Attempt} from "./constructor-results";
 
 const lines = (s: string) => s.split(/\r?\n/).filter(Boolean);
@@ -17,6 +18,11 @@ export async function loadRun(dir: string) {
   const declarations = report.declarationDigest ? await read("declarations.tsv") : "";
   if (declarations) assert.equal(declarations.split("\t")[0], report.declarationDigest, "Changed game pin");
   const rows = attempts(output, lines(selected));
+  if (report.workersDigest !== undefined) {
+    const assignments = await read("workers.tsv");
+    assert.equal(hash(assignments), report.workersDigest, "Changed worker assignments");
+    workerCounts(rows, assignments);
+  }
   const total = lines(inputs).length;
   const suppressed = platformErrors(errors, rows);
   const result = summarize(rows, total);

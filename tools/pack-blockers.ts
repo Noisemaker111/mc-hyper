@@ -5,7 +5,7 @@ import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { exec, finding, main, need, step, verify } from "../lib/run";
 import { loadRun } from "./lib/constructor-loop";
-import { partition } from "./lib/constructor-lanes";
+import { partition, workerCounts } from "./lib/constructor-lanes";
 import { zipEntries } from "./lib/jar";
 import { attempts, compare, declarationLookup, missingClasses, selectGroup, formatProgress, platformErrors, progress, startupSummary, summarize, verifyArchives, type Attempt } from "./lib/constructor-results";
 
@@ -25,7 +25,7 @@ await main("pack-blockers", async args => {
     launcher: {type:"string"}, focus: {type:"string"}, declarations: {type:"string"}, initializer: {type:"string"},
   }});
   await need("one api-demand run", () => positionals.length === 1 ||
-    "bun tools/pack-blockers.ts DEMAND [--launcher VERSION.json] [--extend-missing] [--patched-game JAR] [--interpreter] [--execute-enums [--enum-proof RUN] [--support-class INTERNAL_NAME]...] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--same-mode | --reset-mode] [--focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
+    "bun tools/pack-blockers.ts DEMAND [--launcher VERSION.json] [--extend-missing] [--patched-game JAR] [--interpreter] [--execute-enums [--enum-proof RUN] [--support-class INTERNAL_NAME]...] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--same-mode | --reset-mode] [--lane NAME | --focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
   const previous = values.compare && resolve(values.compare);
   const grouped = !!(values.enums || values.match);
   const focused = !!(values.focus || values.initializer || grouped || values.lane);
@@ -273,6 +273,8 @@ await main("pack-blockers", async args => {
     {cwd:root, inheritOutput:process.platform === "win32", env:{MCHYPER_PROBE_DIR:out, MCHYPER_INTERPRET_PROBE:values.interpreter ? "1" : "0", RUST_MIN_STACK:"33554432"}}));
   const output = await read(out, "attempts.tsv");
   const rows = attempts(output, selected);
+  const assignments = await read(out, "workers.tsv");
+  console.log("Attempted jars by worker",workerCounts(rows,assignments));
   const initializers = await read(out, "initializers.tsv");
   const suppressed = platformErrors(initializers, rows);
   const report = summarize(rows, inputs.length);
@@ -299,7 +301,7 @@ await main("pack-blockers", async args => {
   const summary = startupSummary(totals, suppressed, focused || values.smoke ? undefined : out);
   const {families} = report;
   await Bun.write(join(out, "report.json"), JSON.stringify({...report, progress:totals, previousProgress, suppressed, smoke:!!values.smoke,
-    attemptsDigest:sha(output), initializersDigest:sha(initializers), allAttemptsClean:summary.clean,
+    attemptsDigest:sha(output), workersDigest:sha(assignments), initializersDigest:sha(initializers), allAttemptsClean:summary.clean,
     groupSummary, interpreter:!!values.interpreter, execution, support, transformation, patchedGame, initializer:values.initializer,
     focus:values.focus, lane:values.lane, declarationDigest, inputDigest:sha(manifest), libraryDigest:sha(await read(out, "libraries.tsv"))}, null, 2));
   console.log(focused || values.smoke ? "Selected subset only" : "Isolated constructor results");
