@@ -17,6 +17,22 @@ export async function loadRun(dir: string) {
   assert.equal(hash(libraries), report.libraryDigest, "Changed library manifest in " + dir);
   const declarations = report.declarationDigest ? await read("declarations.tsv") : "";
   if (declarations) assert.equal(declarations.split("\t")[0], report.declarationDigest, "Changed game pin");
+  // These files are the controls the Rust worker actually consumes. Checking
+  // only report.json can make a changed provider list look like a same-mode run.
+  const enabled = Bun.file(join(dir, "executable-enums.sha256"));
+  if (report.execution === "enums") {
+    assert(declarations && await enabled.exists(), "Missing game execution pin");
+    assert.equal(await enabled.text(), report.declarationDigest, "Changed game execution pin");
+  } else {
+    assert(!await enabled.exists(), "Unexpected game execution pin");
+  }
+  const support = Bun.file(join(dir, "support-classes.txt"));
+  if (report.support?.length) {
+    assert(report.execution === "enums" && await support.exists(), "Missing support selection");
+    assert.equal(await support.text(), report.support.join("\n"), "Changed support selection");
+  } else {
+    assert(!await support.exists(), "Unexpected support selection");
+  }
   const rows = attempts(output, lines(selected));
   if (report.workersDigest !== undefined) {
     const assignments = await read("workers.tsv");

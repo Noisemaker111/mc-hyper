@@ -75,16 +75,25 @@ test("read a real report shape and reject mismatched pins or incomplete results"
     await put("enum.tsv","game/Kind\t"+sha("class"));
     await expect(loadRun(root)).rejects.toThrow("Missing transformation");
     const transformation = {owner:"game/Kind",classDigest:sha("class"),values:["VALUE A 0 a","VALUE B 1 b"]};
-    await put("report.json",JSON.stringify({...report,execution:"enums",transformation}));
+    const executable = {...report,execution:"enums",declarationDigest:sha("game"),transformation};
+    await put("declarations.tsv",sha("game")+"\tgame.jar");
+    await put("report.json",JSON.stringify(executable));
+    await put("executable-enums.sha256",sha("other"));
+    await expect(loadRun(root)).rejects.toThrow("Changed game execution pin");
+    await put("executable-enums.sha256",sha("game"));
     await put("enum-values.txt",transformation.values.join("\n"));
     await put("enum.class","class");
     const transformed = await loadRun(root);
     const args = replayArgs(transformed,losses(base,last),"index");
     expect(args.slice(3,6)).toEqual(["--execute-enums","--enum-proof",root]);
     const patchedGame = {path:"patched game.jar",digest:sha("patch"),owners:["game/Support"]};
-    const patched = {...report,execution:"enums",transformation:{...transformation,patchHash:patchedGame.digest},
+    const patched = {...executable,transformation:{...transformation,patchHash:patchedGame.digest},
       support:patchedGame.owners,patchedGame};
+    await put("support-classes.txt","game/Other");
+    await expect(loadRun(root)).rejects.toThrow("Unexpected support selection");
     await put("report.json",JSON.stringify(patched));
+    await expect(loadRun(root)).rejects.toThrow("Changed support selection");
+    await put("support-classes.txt","game/Support");
     await put("patched-game.tsv",[patchedGame.digest,patchedGame.path,"game/Other"].join("\t"));
     await expect(loadRun(root)).rejects.toThrow("Changed patched game selection");
     await put("patched-game.tsv",[patchedGame.digest,patchedGame.path,...patchedGame.owners].join("\t"));
