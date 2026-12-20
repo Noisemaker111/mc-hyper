@@ -63,6 +63,29 @@ fn is_item_shim(rt: &McRuntime, receiver: ObjHandle) -> bool {
     rt.heap.class_id_of(receiver) == Some(SHIM_CLASS_ITEM_PROPERTIES)
 }
 
+// Item.Properties.buildAndValidateComponents checks the completed snapshot.
+// A setter may temporarily leave incompatible values on the builder.
+pub(super) fn item_snapshot(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    properties: Option<&JValue>,
+) -> Result<HashMap<String, JValue>, ClassLoadError> {
+    let props = properties.and_then(|v| v.as_ref())
+        .and_then(|h| lock(state).object_props.get(&h.0).cloned())
+        .unwrap_or_default();
+    if props.contains_key("damage")
+        && props.get("max_stack_size").and_then(|v| v.as_i32()).is_some_and(|n| n > 1)
+    {
+        let exception = rt.heap.alloc_instance(SHIM_CLASS_ILLEGAL_STATE, 1);
+        let message = JValue::Ref(rt.heap.alloc_string("Item cannot have both durability and be stackable"));
+        loader.invoke_constructor(exception, "java/lang/IllegalStateException",
+            "(Ljava/lang/String;)V", &[message], rt)?;
+        return Err(loader.thrown(exception, rt));
+    }
+    Ok(props)
+}
+
 /// Resolves a `DataComponents` type handle by field name: shim factory
 /// first, then the real static after initializing the owning class.
 fn item_data_type(
@@ -1052,8 +1075,12 @@ mod tests {
             .invoke_virtual(p, "stacksTo", INT_ITEM, &[JValue::I32(4)], &mut rt)
             .unwrap();
         assert_eq!(probe.object_prop(p, "max_stack_size"), JValue::I32(4));
-        let item = item_from(&mut loader, &mut rt, p);
-        assert_eq!(stack_max(&mut loader, &mut rt, item), 4);
+        let item = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+        let result = loader.invoke_constructor(item, "net/minecraft/world/item/Item",
+            &format!("(L{ITEM_OWNER};)V"), &[JValue::Ref(p)], &mut rt);
+        assert!(matches!(result, Err(ClassLoadError::JavaException {class,..})
+            if class == "java/lang/IllegalStateException"));
+        assert_eq!(probe.object_prop(item, "max_stack_size"), JValue::Null);
         // A bad durability argument preserves all three prior writes.
         let bad = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
         assert!(
