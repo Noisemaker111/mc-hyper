@@ -256,9 +256,9 @@ pub struct MethodCode {
     /// `max_locals` from the `Code` attribute (0 when abstract).
     pub max_locals: u16,
     /// Raw bytecode bytes (empty when the method has no `Code`).
-    pub code: Vec<u8>,
+    pub code: Arc<[u8]>,
     /// `exception_table` entries from the `Code` attribute.
-    pub exception_table: Vec<ExceptionHandler>,
+    pub exception_table: Arc<[ExceptionHandler]>,
 }
 
 /// One `BootstrapMethods` attribute entry: a method-handle pool
@@ -291,7 +291,7 @@ pub struct LoadedClass {
     /// Direct interface internal names.
     pub interfaces: Vec<String>,
     /// Constant pool; entry `i` is at index `i` (index 0 is padding).
-    pub const_pool: Vec<CpEntry>,
+    pub const_pool: Arc<Vec<CpEntry>>,
     /// Declared fields in file order.
     pub fields: Vec<FieldMeta>,
     /// Declared methods in file order.
@@ -302,7 +302,7 @@ pub struct LoadedClass {
     /// Virtual dispatch: `(name, descriptor)` -> defining class.
     pub vtable: BTreeMap<(String, String), String>,
     /// Parsed `BootstrapMethods` class attribute (empty when absent).
-    pub bootstrap_methods: Vec<BootstrapMethod>,
+    pub bootstrap_methods: Arc<Vec<BootstrapMethod>>,
     /// Raw `.class` bytes this class was loaded from, preserved for
     /// native/AOT executors that re-lift methods on demand.
     pub raw_bytes: Option<Arc<[u8]>>,
@@ -999,6 +999,18 @@ pub extern "C" fn live_new_array(user: *mut (), elem_kind: i32, len: i32) -> i64
         .unwrap_or(0)
 }
 
+/// Shim keys for one `(owner, name)`, in descriptor order, without
+/// scanning every registered shim.
+fn shim_overloads<'a, V>(
+    map: &'a BTreeMap<(String, String, String), V>,
+    owner: &'a str,
+    name: &'a str,
+) -> impl Iterator<Item = &'a (String, String, String)> + 'a {
+    map.range((owner.to_owned(), name.to_owned(), String::new())..)
+        .map(|(key, _)| key)
+        .take_while(move |(o, n, _)| o == owner && n == name)
+}
+
 /// `invoke_method` trampoline callback for live native execution.
 ///
 /// Re-entrancy: the native executor currently lives in the live
@@ -1072,6 +1084,9 @@ pub struct ModClassLoader {
     // on objects allocated and initialized by the original library.
     shim_receivers: BTreeMap<&'static str, BTreeMap<&'static str, ClassId>>,
     class_ids: BTreeMap<String, ClassId>,
+    /// Reverse of `class_ids`: every dispatch on a receiver maps its heap
+    /// class id back to a name, so this must not scan all loaded classes.
+    class_names: std::collections::HashMap<ClassId, String>,
     next_class_id: u32,
     initialized: BTreeSet<String>,
     init_stack: Vec<String>,
@@ -1095,7 +1110,13 @@ pub struct ModClassLoader {
     application_index: Option<Arc<PlatformClassIndex>>,
     declaration_index: Option<Arc<PlatformClassIndex>>,
     enum_index: Option<Arc<PlatformClassIndex>>,
-    enum_failures: BTreeMap<String, ClassLoadError>,
+    /// JVMS 5.5: a class whose initializer failed is erroneous, and later
+    /// initialization attempts fail at once instead of re-running it.
+    init_failures: BTreeMap<String, ClassLoadError>,
+    /// Initializers that ran out of the interpreter's step or depth budget,
+    /// with the `(steps used, depth, native depth)` they started from. Such
+    /// a failure is not a Java error: retry only with more headroom.
+    init_budget_failures: BTreeMap<String, (u64, u32, u32)>,
     reflected_classes: BTreeMap<String, LoadedClass>,
     platform_index: Option<Arc<PlatformClassIndex>>,
     platform_loaded: BTreeSet<String>,
@@ -1109,7 +1130,19 @@ pub struct ModClassLoader {
     active_owner: Option<ClassId>,
     parent_owner: Option<ClassId>,
     total_exec_steps: u64,
+    /// Opt-in per-method wall time, for finding interpreter hot spots.
+    method_profile: Option<Box<MethodProfile>>,
 }
+
+/// Inclusive and self wall time per executed method.
+#[derive(Debug, Default)]
+pub struct MethodProfile {
+    totals: std::collections::HashMap<String, (u64, u128, u128)>,
+    child_ns: Vec<u128>,
+}
+
+/// One profiled method: `(owner.name+descriptor, calls, inclusive ns, self ns)`.
+pub type MethodProfileRow = (String, u64, u128, u128);
 
 /// Descriptors from javap -s for the bootstraps handled by ModClassLoader.
 /// A constant-pool entry alone does not mean that the call site ran.
@@ -1132,6 +1165,22 @@ impl ModClassLoader {
             next_class_id: FIRST_CUSTOM_CLASS_ID,
             ..Self::default()
         }
+    }
+
+    /// Start recording per-method wall time (inclusive and self).
+    pub fn enable_method_profile(&mut self) {
+        self.method_profile = Some(Box::default());
+    }
+
+    /// Recorded rows since the last call, sorted by self time; keeps recording.
+    pub fn take_method_profile(&mut self) -> Vec<MethodProfileRow> {
+        let Some(profile) = self.method_profile.as_mut() else {
+            return Vec::new();
+        };
+        let mut rows: Vec<MethodProfileRow> =
+            profile.totals.drain().map(|(k, (calls, incl, own))| (k, calls, incl, own)).collect();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.3));
+        rows
     }
 
     /// Supply the session's MMT name table before defining any classes.
@@ -1341,12 +1390,18 @@ impl ModClassLoader {
         }
         let super_name = parsed.super_name.clone();
         self.initialized.remove(&name);
-        self.enum_failures.remove(&name);
+        self.init_failures.remove(&name);
+        self.init_budget_failures.remove(&name);
         self.platform_loaded.remove(&name);
-        self.classes.insert(name.clone(), parsed);
+        let previous = self.classes.insert(name.clone(), parsed);
         if let Some(sup) = super_name {
+            // Classes are never removed, so `name` is already listed under
+            // `sup` only when an earlier definition had the same superclass.
+            // Scanning every sibling (all of Object's) made defining N
+            // classes quadratic.
+            let listed = previous.as_ref().is_some_and(|old| old.super_name.as_ref() == Some(&sup));
             let subs = self.subclasses.entry(sup).or_default();
-            if !subs.iter().any(|s| s == &name) {
+            if !listed && (previous.is_none() || !subs.iter().any(|s| s == &name)) {
                 subs.push(name.clone());
             }
         }
@@ -1457,11 +1512,7 @@ impl ModClassLoader {
         // Descriptor-tolerant lookup: registered shims may use a base
         // type (e.g. `Codec` for `PrimitiveCodec`) while callers use a
         // narrower descriptor for the same static field.
-        let matched_key = self
-            .static_field_shims
-            .keys()
-            .find(|(key_owner, key_name, _)| key_owner == owner && key_name == name)
-            .cloned()?;
+        let matched_key = shim_overloads(&self.static_field_shims, owner, name).next().cloned()?;
         let factory = self.static_field_shims.get(&matched_key)?.clone();
         let value = factory(self, rt);
         self.resolved_static_fields.insert(key, value);
@@ -1763,10 +1814,7 @@ impl ModClassLoader {
 
     /// Whether any shim is registered for `(class_name, "<init>", _)`.
     fn has_shim_init(&self, class_name: &str) -> bool {
-        self.shims
-            .keys()
-            .chain(self.context_shims.keys())
-            .any(|(owner, name, _)| owner == class_name && name == "<init>")
+        self.has_shim_symbol(class_name, "<init>")
     }
 
     fn new_bytecode_object(
@@ -1928,13 +1976,11 @@ impl ModClassLoader {
     // StackWalker.getCallerClass skips its immediate Java caller. Track frame
     // identity, not distinct owners: two adjacent frames may be in one class.
     pub(crate) fn parent_class(&self) -> Option<&str> {
-        let owner = self.parent_owner?;
-        self.class_ids.iter().find_map(|(name, id)| (*id == owner).then_some(name.as_str()))
+        self.class_name_of_id(self.parent_owner?)
     }
 
     pub(crate) fn caller_class(&self) -> Option<&str> {
-        let owner = self.active_owner?;
-        self.class_ids.iter().find_map(|(name, id)| (*id == owner).then_some(name.as_str()))
+        self.class_name_of_id(self.active_owner?)
     }
 
     /// The heap class id assigned to a loaded class, if any.
@@ -1965,13 +2011,19 @@ impl ModClassLoader {
         if self.initialized.contains(class_name) {
             return Ok(());
         }
-        if let Some(failure) = self.enum_failures.get(class_name) {
+        if let Some(failure) = self.init_failures.get(class_name) {
             return Err(match failure {
                 ClassLoadError::JavaException { .. } => {
                     self.implicit_exception("java/lang/NoClassDefFoundError", rt)
                 }
                 other => other.clone(),
             });
+        }
+        let headroom = (self.total_exec_steps, self.exec_depth, self.native_invoke_depth);
+        if let Some(&(steps, depth, native)) = self.init_budget_failures.get(class_name)
+            && headroom.0 >= steps && headroom.1 >= depth && headroom.2 >= native
+        {
+            return Err(ClassLoadError::StepLimitExceeded);
         }
         if self.init_stack.iter().any(|name| name == class_name) {
             if from_super && !self.in_clinit_body.contains(class_name) {
@@ -2028,28 +2080,31 @@ impl ModClassLoader {
             self.init_stack.remove(pos);
         }
         if let Err(error) = &result {
-            if self.is_enum(class_name) {
-                self.enum_failures.insert(class_name.to_owned(), error.clone());
-                if let ClassLoadError::JavaException { class, object, .. } = error
-                    && !crate::mod_shims::class_name_is_assignable(self, class, "java/lang/Error")
-                {
-                    let wrapper = self.implicit_exception("java/lang/ExceptionInInitializerError", rt);
-                    if let ClassLoadError::JavaException { object: handle, .. } = &wrapper {
-                        // Root the cause in the wrapper while the exception unwinds.
-                        rt.heap.set_field(*handle, 0, JValue::Ref(*object))
-                            .map_err(|_| invalid("missing initializer cause slot"))?;
-                        if let Some(bound) = self.call_exact_shim(
-                            "java/lang/ExceptionInInitializerError",
-                            "<init>",
-                            "(Ljava/lang/Throwable;)V",
-                            &[JValue::Ref(*handle), JValue::Ref(*object)],
-                            rt,
-                        ) {
-                            bound?;
-                        }
+            if matches!(error, ClassLoadError::StepLimitExceeded) {
+                self.init_budget_failures.insert(class_name.to_owned(), headroom);
+            } else {
+                self.init_failures.insert(class_name.to_owned(), error.clone());
+            }
+            if self.is_enum(class_name)
+                && let ClassLoadError::JavaException { class, object, .. } = error
+                && !crate::mod_shims::class_name_is_assignable(self, class, "java/lang/Error")
+            {
+                let wrapper = self.implicit_exception("java/lang/ExceptionInInitializerError", rt);
+                if let ClassLoadError::JavaException { object: handle, .. } = &wrapper {
+                    // Root the cause in the wrapper while the exception unwinds.
+                    rt.heap.set_field(*handle, 0, JValue::Ref(*object))
+                        .map_err(|_| invalid("missing initializer cause slot"))?;
+                    if let Some(bound) = self.call_exact_shim(
+                        "java/lang/ExceptionInInitializerError",
+                        "<init>",
+                        "(Ljava/lang/Throwable;)V",
+                        &[JValue::Ref(*handle), JValue::Ref(*object)],
+                        rt,
+                    ) {
+                        bound?;
                     }
-                    return Err(wrapper);
                 }
+                return Err(wrapper);
             }
         } else {
             self.initialized.insert(class_name.to_owned());
@@ -2909,10 +2964,8 @@ impl ModClassLoader {
     }
 
     fn has_shim_symbol(&self, owner: &str, name: &str) -> bool {
-        self.shims
-            .keys()
-            .chain(self.context_shims.keys())
-            .any(|(shim_owner, shim_name, _)| shim_owner == owner && shim_name == name)
+        shim_overloads(&self.shims, owner, name).next().is_some()
+            || shim_overloads(&self.context_shims, owner, name).next().is_some()
     }
 
     fn has_exact_shim(&self, owner: &str, name: &str, descriptor: &str) -> bool {
@@ -3035,7 +3088,13 @@ impl ModClassLoader {
             .wrapping_add(1)
             .max(FIRST_CUSTOM_CLASS_ID);
         self.class_ids.insert(name.to_owned(), id);
+        self.class_names.insert(id, name.to_owned());
         id
+    }
+
+    /// The loaded class name behind a heap class id.
+    pub(crate) fn class_name_of_id(&self, id: ClassId) -> Option<&str> {
+        self.class_names.get(&id).map(String::as_str)
     }
 
     /// Loaded ancestor chain, root first, stopping at missing or
@@ -3586,8 +3645,8 @@ impl ModClassLoader {
             .heap
             .class_id_of(handle)
             .ok_or_else(|| invalid(format!("invalid object handle {}", handle.0)))?;
-        if let Some((name, _id)) = self.class_ids.iter().find(|(_name, id)| **id == class_id) {
-            return Ok(name.clone());
+        if let Some(name) = self.class_name_of_id(class_id) {
+            return Ok(name.to_owned());
         }
         if let Some(name) = Self::shim_class_names(class_id).first() {
             return Ok((*name).to_owned());
@@ -3627,8 +3686,8 @@ impl ModClassLoader {
         // provide other overloads. In particular (IF)V must never enter
         // the map copy constructor with an integer in place of a reference.
         if name == "<init>"
-            && self.context_shims.keys().any(|(o, n, _)| o == owner && n == name)
-            && self.shims.keys().any(|(o, n, _)| o == owner && n == name)
+            && shim_overloads(&self.context_shims, owner, name).next().is_some()
+            && shim_overloads(&self.shims, owner, name).next().is_some()
         {
             return None;
         }

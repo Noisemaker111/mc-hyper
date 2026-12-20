@@ -508,8 +508,8 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
             descriptor,
             is_static: access & 0x0008 != 0,
             max_locals,
-            code,
-            exception_table,
+            code: code.into(),
+            exception_table: exception_table.into(),
         });
     }
     let mut bootstrap_methods: Vec<BootstrapMethod> = Vec::new();
@@ -606,12 +606,12 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
         name,
         super_name,
         interfaces,
-        const_pool: cp,
+        const_pool: Arc::new(cp),
         fields,
         methods,
         instance_field_slots,
         vtable,
-        bootstrap_methods,
+        bootstrap_methods: Arc::new(bootstrap_methods),
         raw_bytes: Some(Arc::from(bytes)),
         mod_annotation_id,
     })

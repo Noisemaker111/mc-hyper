@@ -170,7 +170,23 @@ impl ModClassLoader {
         let previous = self.active_owner;
         let parent = std::mem::replace(&mut self.parent_owner, previous);
         self.active_owner = self.class_id_of(defining_class);
+        let started = self.method_profile.as_mut().map(|p| {
+            p.child_ns.push(0);
+            std::time::Instant::now()
+        });
         let result = self.execute_method_inner(defining_class, method, args_in, rt);
+        if let (Some(started), Some(profile)) = (started, self.method_profile.as_mut()) {
+            let inclusive = started.elapsed().as_nanos();
+            let children = profile.child_ns.pop().unwrap_or(0);
+            if let Some(parent) = profile.child_ns.last_mut() {
+                *parent += inclusive;
+            }
+            let key = format!("{defining_class}.{}{}", method.name, method.descriptor);
+            let entry = profile.totals.entry(key).or_default();
+            entry.0 += 1;
+            entry.1 += inclusive;
+            entry.2 += inclusive.saturating_sub(children);
+        }
         self.active_owner = previous;
         self.parent_owner = parent;
         self.exec_depth -= 1;
@@ -303,12 +319,12 @@ impl ModClassLoader {
                 }
             }
         }
-        let (cp, bootstrap_methods): (Vec<CpEntry>, Vec<BootstrapMethod>) = self
+        let (cp, bootstrap_methods) = self
             .classes
             .get(defining_class)
-            .map(|class| (class.const_pool.clone(), class.bootstrap_methods.clone()))
+            .map(|class| (Arc::clone(&class.const_pool), Arc::clone(&class.bootstrap_methods)))
             .ok_or_else(|| ClassLoadError::ClassNotFound(defining_class.to_owned()))?;
-        let code = method.code.clone();
+        let code = Arc::clone(&method.code);
         let frame_desc = method.descriptor.clone();
         let frame_name = method.name.clone();
         let mut locals = bind_locals(
@@ -1345,10 +1361,7 @@ impl ModClassLoader {
             return None;
         };
         let class_id = rt.heap.class_id_of(handle)?;
-        self.class_ids
-            .iter()
-            .find(|(_name, id)| **id == class_id)
-            .map(|(name, _id)| name.clone())
+        self.class_name_of_id(class_id).map(str::to_owned)
     }
 
     pub(super) fn record_field_value(

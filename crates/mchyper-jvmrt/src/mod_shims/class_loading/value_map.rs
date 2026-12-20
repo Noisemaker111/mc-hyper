@@ -32,7 +32,7 @@ fn verify_try_set_object_field(class: &LoadedClass) -> bool {
     }) else {
         return false;
     };
-    let (get_unsafe, class_idx, offset_ref, cas_ref) = match *method.code.as_slice() {
+    let (get_unsafe, class_idx, offset_ref, cas_ref) = match *method.code {
         // invokestatic, astore_3, ldc, astore 4, aload_3, aload 4, aload_1,
         // invokevirtual, lstore 5, aload_3, aload_0, lload 5, aconst_null,
         // aload_2, invokevirtual, ireturn
@@ -90,7 +90,7 @@ fn verify_provider(class: &LoadedClass) -> bool {
     }) else {
         return false;
     };
-    let (get1, new_ty, init_ref, field_str, try_set_ref, get2) = match *method.code.as_slice() {
+    let (get1, new_ty, init_ref, field_str, try_set_ref, get2) = match *method.code {
         // aload_0, getfield, astore_1, aload_1, ifnonnull +29,
         // new, dup, invokespecial, astore_1,
         // aload_0, ldc_w, aload_1, invokevirtual, istore_2, iload_2, ifne +8,
@@ -225,20 +225,12 @@ fn class_loader_value_map_shares_mutable_state_per_loader_and_rejects_wrong_rece
     let declared = loader.declared_class(LOADER).unwrap().clone();
     assert!(verify_provider(&declared));
     let mut bad_map = declared.clone();
-    bad_map
-        .methods
-        .iter_mut()
-        .find(|m| m.name == METHOD && m.descriptor == DESC)
-        .unwrap()
-        .code[0] = 0x00;
+    let method = bad_map.methods.iter_mut().find(|m| m.name == METHOD && m.descriptor == DESC).unwrap();
+    std::sync::Arc::make_mut(&mut method.code)[0] = 0x00;
     assert!(!verify_provider(&bad_map));
     let mut bad_cas = declared;
-    bad_cas
-        .methods
-        .iter_mut()
-        .find(|m| m.name == TRY_SET && m.descriptor == TRY_SET_DESC)
-        .unwrap()
-        .code[0] = 0x00;
+    let method = bad_cas.methods.iter_mut().find(|m| m.name == TRY_SET && m.descriptor == TRY_SET_DESC).unwrap();
+    std::sync::Arc::make_mut(&mut method.code)[0] = 0x00;
     assert!(!verify_provider(&bad_cas));
 
     let app = loader
