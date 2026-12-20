@@ -55,6 +55,15 @@ test("read a real report shape and reject mismatched pins or incomplete results"
       put("libraries.tsv",""),put("selected.tsv",keys[0]),put("attempts.tsv",row),put("initializers.tsv","")]);
     const run = await loadRun(root);
     expect(run.rows[0].writes).toEqual([write]);
+    await put("first-batch.txt","1\n");
+    await expect(loadRun(root)).rejects.toThrow("Unexpected first batch");
+    await put("report.json",JSON.stringify({...report,firstBatch:["files"],firstBatchDigest:sha("2\n")}));
+    await expect(loadRun(root)).rejects.toThrow("Changed first batch");
+    rmSync(join(root,"first-batch.txt"));
+    await put("report.json",JSON.stringify(report));
+    await put("nested/selected.tsv","unknown\n");
+    await expect(loadRun(root)).rejects.toThrow("Separate nested provider experiments");
+    rmSync(join(root,"nested","selected.tsv"));
     const event = "1\tFirst\tSystem\tmissing";
     const suppressed = platformErrors(event,rows);
     const pinned = {...report,progress:progress(summarize(rows,1),suppressed),

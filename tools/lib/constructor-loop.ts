@@ -34,9 +34,12 @@ export async function loadRun(dir: string) {
     assert(!await support.exists(), "Unexpected support selection");
   }
   const rows = attempts(output, lines(selected));
+  assert(!await Bun.file(join(dir,"nested","selected.tsv")).exists(),
+    "Separate nested provider experiments cannot be compared as baseline runs");
+  assert.equal(!!report.firstBatchDigest, !!report.firstBatch, "Missing first batch receipt");
   if (report.firstBatchDigest) {
     assert.equal(hash(await read("first-batch.txt")), report.firstBatchDigest, "Changed first batch");
-  }
+  } else assert(!await Bun.file(join(dir,"first-batch.txt")).exists(), "Unexpected first batch");
   if (report.workersDigest !== undefined) {
     const assignments = await read("workers.tsv");
     assert.equal(hash(assignments), report.workersDigest, "Changed worker assignments");
