@@ -30,4 +30,6 @@ if [ -z "$bun" ] || [ "$("$bun" --version)" != "$v" ]; then
     mkdir -p "${bun%/bun}" && mv "$part/bun-linux-x64/bun" "$bun"
   fi
 fi
+# Tools and tests start child tools as plain `bun`; make that the pinned one.
+export PATH="$(dirname "$bun"):$PATH"
 exec "$bun" "$root/tools/job.ts" "$@"
