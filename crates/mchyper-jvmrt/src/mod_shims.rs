@@ -2203,23 +2203,6 @@ fn resolve_object_class_name(
         .unwrap_or_else(|| "java/lang/Object".to_owned())
 }
 
-fn resolve_class_object_name(
-    loader: &ModClassLoader,
-    rt: &McRuntime,
-    handle: ObjHandle,
-) -> String {
-    if let Some(name) = loader.class_name_of_object(handle) {
-        return name.replace('.', "/");
-    }
-    if let Ok(field) = rt.heap.get_field(handle, 0)
-        && let Some(name_handle) = field.as_ref()
-        && let Ok(name) = rt.heap.java_string(name_handle)
-    {
-        return name.replace('.', "/");
-    }
-    "java/lang/Object".to_owned()
-}
-
 fn exception_display(rt: &McRuntime, state: &ShimState, value: JValue) -> String {
     if let Some(handle) = value.as_ref()
         && let Some((class_name, message)) = state.exceptions.get(&handle.0)
@@ -5819,19 +5802,15 @@ fn register_default_mod_shims_with_state(
     });
 
     // ---- Shim Pack #2: java/lang/Class ----
-    reg(loader, &state, &mut count, "java/lang/Class", "getName", "()Ljava/lang/String;", |_, rt, args| {
-        let handle = recv_handle(args)?;
-        let field = rt.heap.get_field(handle, 0).map_err(|e| format!("Class name field: {e:?}"))?;
-        let name_handle = field.as_ref().ok_or_else(|| "Class name not a ref".to_owned())?;
-        let name = rt.heap.java_string(name_handle).map_err(|e| format!("Class name: {e:?}"))?.to_owned();
+    reg_ctx(loader, &state, &mut count, "java/lang/Class", "getName", "()Ljava/lang/String;", |loader, _, rt, args| {
+        let name = loader.class_name_of_object(recv_handle(args)?)
+            .ok_or_else(|| "Class.getName requires a class mirror".to_owned())?;
         Ok(Some(JValue::Ref(rt.heap.alloc_string(name.replace('/', ".")))))
     });
-    reg(loader, &state, &mut count, "java/lang/Class", "getSimpleName", "()Ljava/lang/String;", |_, rt, args| {
-        let handle = recv_handle(args)?;
-        let field = rt.heap.get_field(handle, 0).map_err(|e| format!("Class name field: {e:?}"))?;
-        let name_handle = field.as_ref().ok_or_else(|| "Class name not a ref".to_owned())?;
-        let name = rt.heap.java_string(name_handle).map_err(|e| format!("Class name: {e:?}"))?.to_owned();
-        let tail = name.rsplit(['/', '.']).next().unwrap_or(&name);
+    reg_ctx(loader, &state, &mut count, "java/lang/Class", "getSimpleName", "()Ljava/lang/String;", |loader, _, rt, args| {
+        let name = loader.class_name_of_object(recv_handle(args)?)
+            .ok_or_else(|| "Class.getSimpleName requires a class mirror".to_owned())?;
+        let tail = name.rsplit(['/', '.']).next().unwrap_or(name);
         let simple = tail.rsplit(['$']).next().unwrap_or(tail).to_owned();
         Ok(Some(JValue::Ref(rt.heap.alloc_string(simple))))
     });
@@ -8322,7 +8301,8 @@ fn register_default_mod_shims_with_state(
     reg(loader, &state, &mut count, "java/lang/Class", "getClassFileVersion0", "()I", |_, _, _| Ok(Some(JValue::I32(65))));
     reg(loader, &state, &mut count, "java/lang/Class", "getClassAccessFlagsRaw0", "()I", |_, _, _| Ok(Some(JValue::I32(1))));
     reg_ctx(loader, &state, &mut count, "jdk/internal/reflect/Reflection", "getCallerClass", "()Ljava/lang/Class;", |loader, _, rt, _| {
-        Ok(Some(loader.class_object_for_name("java/lang/Object", rt)))
+        let caller = loader.parent_class().map(str::to_owned);
+        Ok(Some(caller.map_or(JValue::Null, |name| loader.class_object_for_name(&name, rt))))
     });
     reg(loader, &state, &mut count, "jdk/internal/reflect/Reflection", "getClassAccessFlags", "(Ljava/lang/Class;)I", |_, _, _| Ok(Some(JValue::I32(1))));
     reg(loader, &state, &mut count, "jdk/internal/reflect/Reflection", "areNestMates", "(Ljava/lang/Class;Ljava/lang/Class;)Z", |_, _, _| Ok(Some(JValue::I32(1))));
@@ -9397,7 +9377,8 @@ fn register_wave2_shims(
         "(Ljava/lang/Object;)Z",
         |loader, state, rt, args| {
             let class_handle = recv_handle(args)?;
-            let target = resolve_class_object_name(loader, rt, class_handle);
+            let target = loader.class_name_of_object(class_handle)
+                .ok_or_else(|| "Class.isInstance requires a class mirror".to_owned())?.to_owned();
             let value = args.get(1).copied().unwrap_or(JValue::Null);
             if is_null_value(value) {
                 return Ok(Some(JValue::I32(0)));

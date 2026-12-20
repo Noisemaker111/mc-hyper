@@ -2430,8 +2430,8 @@ impl ModClassLoader {
             return JValue::Ref(handle);
         }
         let handle = rt.heap.alloc_instance(SHIM_CLASS_CLASS, 32);
-        let name_handle = rt.heap.alloc_string(class_name.to_owned());
-        let _ = rt.heap.set_field(handle, 0, JValue::Ref(name_handle));
+        // Mirror identity is maintained here. Slot zero belongs to the
+        // installed Class layout (cachedConstructor on JDK 21).
         self.class_objects.insert(handle, class_name.to_owned());
         self.class_object_by_name
             .insert(class_name.to_owned(), handle);
@@ -6364,15 +6364,7 @@ impl ModClassLoader {
             }
             Some(CpEntry::Class { name_index }) => {
                 let class_name = cp_utf8(cp, *name_index)?;
-                if let Some(handle) = self.class_object_by_name.get(&class_name).copied() {
-                    return Ok(JValue::Ref(handle));
-                }
-                let handle = rt.heap.alloc_instance(SHIM_CLASS_CLASS, 32);
-                let name_handle = rt.heap.alloc_string(class_name.clone());
-                let _ = rt.heap.set_field(handle, 0, JValue::Ref(name_handle));
-                self.class_objects.insert(handle, class_name.clone());
-                self.class_object_by_name.insert(class_name, handle);
-                Ok(JValue::Ref(handle))
+                Ok(self.class_object_for_name(&class_name, rt))
             }
             slot => Err(invalid(format!("ldc index {index} unsupported: {slot:?}"))),
         }

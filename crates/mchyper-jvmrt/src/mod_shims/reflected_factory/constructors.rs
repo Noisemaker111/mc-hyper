@@ -38,6 +38,7 @@ pub(in crate::mod_shims) struct Constructor {
     desc: String,
     modifiers: u16,
     accessible: bool,
+    shared_params: Option<JValue>,
 }
 
 fn is_constructor_less_type(name: &str) -> bool {
@@ -63,6 +64,7 @@ fn alloc_constructor(
             desc,
             modifiers,
             accessible: false,
+            shared_params: None,
         },
     );
     JValue::Ref(handle)
@@ -485,6 +487,27 @@ pub(super) fn register(
             Ok(Some(JValue::I32(i32::from(ctor.modifiers & flag != 0))))
         });
     }
+    reg_ctx(
+        loader,
+        state,
+        count,
+        CONSTRUCTOR,
+        "getSharedParameterTypes",
+        "()[Ljava/lang/Class;",
+        |loader, state, rt, args| {
+            let handle = recv_handle(args)?;
+            let ctor = constructor_of(state, handle)?;
+            if let Some(params) = ctor.shared_params {
+                return Ok(Some(params));
+            }
+            let mirrors = parameter_type_mirrors(loader, rt, &ctor.desc)?;
+            let params = alloc_object_array(rt, &mirrors);
+            lock(state).constructors.get_mut(&handle.0)
+                .ok_or_else(|| "unknown reflected constructor".to_owned())?
+                .shared_params = Some(params);
+            Ok(Some(params))
+        },
+    );
     reg_ctx(
         loader,
         state,
@@ -1430,6 +1453,7 @@ mod tests {
             "CtorSample",
             "CtorProbe",
             "ReflectAccessCalls",
+            "ReflectAccessCalls$Cached",
         ] {
             let bytes = fs::read(dir.join(format!("{name}.class"))).unwrap();
             loader.define_class_bytes(&bytes).unwrap();
