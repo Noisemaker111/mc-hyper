@@ -79,6 +79,11 @@ pub struct ShimRedundancyAudit {
     pub redundant_in_mc_or_libs: usize,
     pub redundant_pure_java_in_jmods: usize,
     pub unmapped_shims: usize,
+    /// Hand-written static field values (`register_static_field*`), with the
+    /// share whose owner class ships as original bytecode.
+    pub static_field_shims: usize,
+    pub static_field_shims_in_mc_or_libs: usize,
+    pub static_field_shims_in_jmods: usize,
     /// Top redundant pure-Java owners currently hand-shimmed (owner, shim_count).
     pub top_redundant_mc_lib_owners: Vec<(String, usize)>,
     pub top_redundant_jmod_owners: Vec<(String, usize)>,
@@ -630,6 +635,15 @@ pub fn run_runtime_inventory(opts: &RuntimeInventoryOptions) -> RuntimeInventory
         }
     }
 
+    for (owner, _, _) in loader.registered_static_field_keys() {
+        shim_audit.static_field_shims += 1;
+        if mc_classes.contains(&owner) || lib_classes.contains(&owner) {
+            shim_audit.static_field_shims_in_mc_or_libs += 1;
+        } else if jmod_classes.contains(&owner) {
+            shim_audit.static_field_shims_in_jmods += 1;
+        }
+    }
+
     let mut r_mc: Vec<(String, usize)> = red_mc_owners.into_iter().collect();
     r_mc.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     r_mc.truncate(top_n);
@@ -704,6 +718,10 @@ pub fn format_runtime_inventory_report(r: &RuntimeInventoryReport) -> String {
         sa.redundant_in_mc_or_libs,
         sa.redundant_pure_java_in_jmods,
         sa.unmapped_shims,
+    ));
+    out.push_str(&format!(
+        "Static field shims (total={}):\n  owner_in_mc_libs={}  owner_in_jmods={}\n",
+        sa.static_field_shims, sa.static_field_shims_in_mc_or_libs, sa.static_field_shims_in_jmods,
     ));
     out.push_str("Top Redundant Pure-Java Shimmed Owners (MC+Libs — deletable once lifted):\n");
     for (owner, cnt) in sa.top_redundant_mc_lib_owners.iter().take(12) {

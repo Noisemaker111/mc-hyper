@@ -60,7 +60,7 @@ const minecraftJar = (pack: string) => {
 type PackResult = {
   pack: string; jars: number; external: number; original: number; oracleVerified: number;
   shimmedRefs: number; unclassified: number; shims: number; shimsWithOriginalBytecode: number;
-  shimsNativeBoundary: number; shimsUnmapped: number;
+  shimsNativeBoundary: number; shimsUnmapped: number; staticShims: number; staticShimsWithOriginalBytecode: number;
 };
 const results: PackResult[] = [];
 const scratch = mkdtempSync(join(tmpdir(), "reference-coverage-"));
@@ -73,12 +73,16 @@ for (const pack of packs) {
   const audit = /Redundancy Audit \(total=(\d+)\):\s*true_native_or_kernel=(\d+)\s+redundant_pure_java_in_mc_libs=(\d+)\s+redundant_pure_java_in_jmods=(\d+)\s+unmapped=(\d+)/.exec(inventory);
   if (!audit) throw Error("runtime inventory printed no shim redundancy audit");
   const [, total, native, inLibs, inJmods, unmapped] = audit.map(Number);
+  const statics = /Static field shims \(total=(\d+)\):\s*owner_in_mc_libs=(\d+)\s+owner_in_jmods=(\d+)/.exec(inventory);
+  if (!statics) throw Error("runtime inventory printed no static field shim audit (rebuild mchyper-server)");
+  const [, staticTotal, staticInLibs, staticInJmods] = statics.map(Number);
   const original = gap.refs_platform_liftable_in_libs + gap.refs_jdk_stdlib_in_jmods;
   const external = gap.refs_shimmed + gap.refs_platform_liftable + gap.refs_jdk_stdlib + gap.refs_thin_host_boundary;
   results.push({
     pack, jars: gap.jars_scanned, external, original, oracleVerified: 0,
     shimmedRefs: gap.refs_shimmed, unclassified: external - original - gap.refs_shimmed,
     shims: total, shimsWithOriginalBytecode: inLibs + inJmods, shimsNativeBoundary: native, shimsUnmapped: unmapped,
+    staticShims: staticTotal, staticShimsWithOriginalBytecode: staticInLibs + staticInJmods,
   });
 }
 
@@ -96,13 +100,14 @@ for (const r of results) {
   console.log(`    routed to original bytecode ${r.original}, oracle-verified shims ${r.oracleVerified} (shim-to-oracle mapping not built yet)`);
   console.log(`    hand-written shim refs ${r.shimmedRefs} (${pct(r.shimmedRefs, r.external)}%), host-boundary or unindexed ${r.unclassified}`);
   console.log(`  hand-written shims remaining: ${r.shims} (${r.shimsWithOriginalBytecode} duplicate pure Java with original bytecode, ${r.shimsNativeBoundary} at the native boundary, ${r.shimsUnmapped} unmapped)`);
+  console.log(`  hand-written static field values remaining: ${r.staticShims} (${r.staticShimsWithOriginalBytecode} stand in for a class whose original initializer ships)`);
 }
 console.log(`invented runtime semantics open: ${openInvented.length}/${ledger.length} (docs/invented-semantics.tsv)`);
 if (values.json) writeFileSync(values.json, JSON.stringify({ results, inventedOpen: openInvented.length, inventedTotal: ledger.length }, null, 2));
 
 // Ratchet over the first pack (the scoreboard's headline pack).
 const baselinePath = join(root, "tools/reference-baseline.json");
-const now = { pack: results[0].pack.replace(/\\/g, "/").replace(`${root.replace(/\\/g, "/")}/`, ""), original: results[0].original + results[0].oracleVerified, external: results[0].external, shims: results[0].shims, inventedOpen: openInvented.length };
+const now = { pack: results[0].pack.replace(/\\/g, "/").replace(`${root.replace(/\\/g, "/")}/`, ""), original: results[0].original + results[0].oracleVerified, external: results[0].external, shims: results[0].shims, staticShims: results[0].staticShims, inventedOpen: openInvented.length };
 if (values["update-baseline"]) {
   writeFileSync(baselinePath, `${JSON.stringify(now, null, 2)}\n`);
   console.log(`baseline updated: ${baselinePath}`);
@@ -110,6 +115,7 @@ if (values["update-baseline"]) {
   const base = JSON.parse(readFileSync(baselinePath, "utf8"));
   const problems: string[] = [];
   if (now.shims > base.shims) problems.push(`hand-written shims rose ${base.shims} -> ${now.shims}`);
+  if (now.staticShims > (base.staticShims ?? Infinity)) problems.push(`hand-written static field values rose ${base.staticShims} -> ${now.staticShims}`);
   if (now.inventedOpen > base.inventedOpen) problems.push(`open invented semantics rose ${base.inventedOpen} -> ${now.inventedOpen}`);
   if (now.original < base.original) problems.push(`original-bytecode refs fell ${base.original} -> ${now.original}`);
   if (problems.length) {
