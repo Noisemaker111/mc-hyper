@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Command: `bun tools/land-slice.ts --note "what landed" [--agents N] [--accept-gate-change "what it exposed"] [--dry-run]`
+// Command: `compute --here -- bun tools/land-slice.ts --note "what landed" [--agents N] [--accept-gate-change "what it exposed"] [--dry-run]`
 // Lands the current branch's commits on trunk (`origin hyper-v1`) for a shim-family owner:
 //   1. rebase onto origin/hyper-v1, resolving conflicts in generated records by regeneration
 //      (scoreboard headline, tools/reference-baseline.json, docs/throughput.tsv) and timing it;

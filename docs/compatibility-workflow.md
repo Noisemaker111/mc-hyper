@@ -27,7 +27,7 @@ When a stage fails, trace the earliest divergence that explains it. A failed ini
 
 ### Landing a shim-family slice
 
-Family owners land their own small slices with `bun tools/land-slice.ts --note "what landed"` from a clean branch. It rebases onto `origin/hyper-v1` (conflicts in the generated records resolve by regeneration; any other conflict stops it), builds the server, runs the reference ratchet, the six-mod construct gate against the last landed receipts and `bun run check`, then regenerates the scoreboard headline, `tools/reference-baseline.json` and a `docs/throughput.tsv` row (with the rebase time) and pushes. A faithful change that alters a gate outcome lands only with `--accept-gate-change "what it exposed"`. Never edit those three records by hand.
+Family owners land their own small slices with `compute --here -- bun tools/land-slice.ts --note "what landed"` from a clean branch (`--here` keeps it on this PC: it pushes with local git credentials and reads the local pack). It rebases onto `origin/hyper-v1` (conflicts in the generated records resolve by regeneration; any other conflict stops it), builds the server, runs the reference ratchet, the six-mod construct gate against the last landed receipts and `bun run check`, then regenerates the scoreboard headline, `tools/reference-baseline.json` and a `docs/throughput.tsv` row (with the rebase time) and pushes. A faithful change that alters a gate outcome lands only with `--accept-gate-change "what it exposed"`. Never edit those three records by hand.
 
 
 - `bun tools/reference-coverage.ts --check` keeps the scoreboard headline from sliding: original-bytecode coverage, hand-written shims and open invented semantics against `tools/reference-baseline.json`.
