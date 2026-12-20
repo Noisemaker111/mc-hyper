@@ -128,8 +128,13 @@ pub unsafe extern "system" fn Java_mchyper_bridge_Native_decompress(
     unsafe { mchyper_decompress(d as *mut _, format, src as *const u8, src_len, dst as *mut u8, dst_cap) }
 }
 
-/// Pins two `byte[]` ranges (bounds-checked against the arrays) and runs `f` on their addresses.
-unsafe fn with_arrays(env: Env, src: jbyteArray, so: jint, sl: jint, dst: jbyteArray, d_off: jint, dc: jint, f: impl FnOnce(*const u8, *mut u8) -> i32) -> i32 {
+/// Pins two `byte[]` ranges (`(array, offset, len)`, bounds-checked) and runs `f` on their addresses.
+unsafe fn with_arrays(
+    env: Env,
+    (src, so, sl): (jbyteArray, jint, jint),
+    (dst, d_off, dc): (jbyteArray, jint, jint),
+    f: impl FnOnce(*const u8, *mut u8) -> i32,
+) -> i32 {
     unsafe {
         let e = &**env;
         let (Some(len), Some(get), Some(rel)) = (e.GetArrayLength, e.GetPrimitiveArrayCritical, e.ReleasePrimitiveArrayCritical) else {
@@ -172,7 +177,7 @@ pub unsafe extern "system" fn Java_mchyper_bridge_Native_compressArray(
     dst_off: jint,
     dst_cap: jint,
 ) -> jint {
-    unsafe { with_arrays(env, src, src_off, src_len, dst, dst_off, dst_cap, |s, d| mchyper_compress(c as *mut _, format, s, src_len, d, dst_cap)) }
+    unsafe { with_arrays(env, (src, src_off, src_len), (dst, dst_off, dst_cap), |s, d| mchyper_compress(c as *mut _, format, s, src_len, d, dst_cap)) }
 }
 
 /// # Safety
@@ -190,7 +195,7 @@ pub unsafe extern "system" fn Java_mchyper_bridge_Native_decompressArray(
     dst_off: jint,
     dst_cap: jint,
 ) -> jint {
-    unsafe { with_arrays(env, src, src_off, src_len, dst, dst_off, dst_cap, |s, o| mchyper_decompress(d as *mut _, format, s, src_len, o, dst_cap)) }
+    unsafe { with_arrays(env, (src, src_off, src_len), (dst, dst_off, dst_cap), |s, o| mchyper_decompress(d as *mut _, format, s, src_len, o, dst_cap)) }
 }
 
 #[unsafe(no_mangle)]

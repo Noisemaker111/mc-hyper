@@ -62,7 +62,7 @@ impl Compressor {
 
     /// # Safety
     /// `p` must come from `into_raw` and not be used again by the caller while this value lives.
-    pub unsafe fn borrow_raw<'a>(p: *mut ld::libdeflate_compressor) -> std::mem::ManuallyDrop<Self> {
+    pub unsafe fn borrow_raw(p: *mut ld::libdeflate_compressor) -> std::mem::ManuallyDrop<Self> {
         std::mem::ManuallyDrop::new(Self(p))
     }
 }
@@ -109,7 +109,7 @@ impl Decompressor {
 
     /// # Safety
     /// `p` must come from `into_raw`.
-    pub unsafe fn borrow_raw<'a>(p: *mut ld::libdeflate_decompressor) -> std::mem::ManuallyDrop<Self> {
+    pub unsafe fn borrow_raw(p: *mut ld::libdeflate_decompressor) -> std::mem::ManuallyDrop<Self> {
         std::mem::ManuallyDrop::new(Self(p))
     }
 }

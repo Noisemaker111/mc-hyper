@@ -19,9 +19,9 @@ fn constructor(class: &LoadedClass, desc: &str) -> Option<&'static str> {
             && m.exception_table.is_empty()
     })?;
     // new, dup, [iload_0], invokespecial, areturn
-    let (ty, init, sig) = match method.code.as_slice() {
-        &[0xbb, a, b, 0x59, 0xb7, c, d, 0xb0] if desc == EMPTY => ([a, b], [c, d], "()V"),
-        &[0xbb, a, b, 0x59, 0x1a, 0xb7, c, d, 0xb0] if desc == CAPACITY => ([a, b], [c, d], "(I)V"),
+    let (ty, init, sig) = match *method.code.as_slice() {
+        [0xbb, a, b, 0x59, 0xb7, c, d, 0xb0] if desc == EMPTY => ([a, b], [c, d], "()V"),
+        [0xbb, a, b, 0x59, 0x1a, 0xb7, c, d, 0xb0] if desc == CAPACITY => ([a, b], [c, d], "(I)V"),
         _ => return None,
     };
     let cp = &class.const_pool;

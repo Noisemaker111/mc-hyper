@@ -5,8 +5,8 @@
 //! - `EpollPerPacket`: epoll_wait + read until EAGAIN; one write() per packet (what a flush per packet costs).
 //! - `EpollBatched`:   same receive; one write() per player per tick (a per-tick flush).
 //! - `Uring`:          multishot recv into a provided-buffer ring (armed once per socket), one registered (fixed)
-//!                     send buffer per player, every player's send queued as one SQE and submitted with one
-//!                     io_uring_enter per tick; completions reaped without a syscall.
+//!   send buffer per player, every player's send queued as one SQE and submitted with one
+//!   io_uring_enter per tick; completions reaped without a syscall.
 //!
 //! Every syscall the server side makes is counted here, so "syscalls per tick" is exact, not sampled.
 

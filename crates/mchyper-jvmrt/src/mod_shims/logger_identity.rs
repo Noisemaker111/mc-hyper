@@ -126,7 +126,7 @@ fn canonical_name_opt(internal: &str) -> Option<String> {
     {
         return None;
     }
-    Some(internal.replace('/', ".").replace('$', "."))
+    Some(internal.replace(['/', '$'], "."))
 }
 
 /// Name Log4j derives from a class: canonical name, else `getName()`.

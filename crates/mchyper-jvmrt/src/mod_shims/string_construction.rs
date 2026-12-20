@@ -79,8 +79,10 @@ fn decode_coder(bytes: &[u8], coder: i32) -> Result<String, String> {
         0 => Ok(bytes.iter().map(|b| char::from(*b)).collect()),
         1 if bytes.len().is_multiple_of(2) => {
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| u16::from_le_bytes(*p))
                 .collect();
             String::from_utf16(&units).map_err(|_| "unpaired UTF-16 surrogate in String".to_owned())
         }
@@ -323,7 +325,9 @@ pub(super) fn register(
                     match i32_arg(args, 2)? {
                         0 => units.into_iter().map(|n| n & 0xff).collect(),
                         1 if len.is_multiple_of(2) => units
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|p| u16::from_le_bytes([p[0] as u8, p[1] as u8]))
                             .collect(),
                         _ => return Err("invalid compact String encoding".to_owned().into()),

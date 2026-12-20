@@ -521,7 +521,7 @@ pub(super) fn register(
             let context = recv_handle(args)?;
             let value = object_prop_get(&lock(state), context, HORIZONTAL_DIRECTION);
             if is_null_value(value) {
-                return Err("placement context has no bound horizontal direction".to_owned().into());
+                return Err("placement context has no bound horizontal direction".to_owned());
             }
             Ok(Some(value))
         });
