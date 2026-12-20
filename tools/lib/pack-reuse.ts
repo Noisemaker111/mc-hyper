@@ -76,6 +76,57 @@ function archiveDetails(run:Evidence) {
   });
 }
 
+type Rollup = {name:string, predicate:string, unique:number, of:number, jars:number[][],
+  alsoRecordedInitializerErrors:{unique:number, jars:number[][]}};
+
+function rollupsFor(runs:Evidence[], failed:Set<string>): Rollup[] {
+  const defs: {name:string, predicate:string, match:(stop:string, prefix:string)=>boolean}[] = [
+    {name:"codec/streamcodec API",
+      predicate:'observation text contains "codec" (case-insensitive; terminal or initializer)',
+      match:(stop)=>/codec/i.test(stop)},
+    {name:"invalid bytecode",
+      predicate:"terminal observation starts with \"invalid bytecode:\"",
+      match:(stop,prefix)=>!prefix && stop.startsWith("invalid bytecode:")},
+    {name:"frameless java exception",
+      predicate:"terminal observation starts with \"java exception:\" (recorded format has no Java stack frame)",
+      match:(stop,prefix)=>!prefix && stop.startsWith("java exception:")},
+    {name:"receiver-shaped execution failure",
+      predicate:"terminal missing/null/without-receiver execution failure",
+      match:(stop,prefix)=>!prefix && /missing receiver|invoke_method null receiver|invokevirtual without receiver/.test(stop)},
+    {name:"missing symbol/lookup",
+      predicate:"field/method/class not found (terminal or initializer)",
+      match:(stop)=>/^(field|method|class) not found:/.test(stop)},
+  ];
+  const of = failed.size;
+  const buckets = defs.map(()=>({hashes:new Set<string>(), byPack:runs.map(()=>new Set<number>()),
+    initHashes:new Set<string>(), initByPack:runs.map(()=>new Set<number>())}));
+  runs.forEach((run, i)=>{
+    const hashes = [...archives(run.inputs).keys()];
+    const jars = partition(run.rows,run.errors);
+    for (const [jar, work] of jars) {
+      const hash = hashes[jar-1];
+      assert(hash, "Unknown jar in observation");
+      if (work.lane === "clean") continue;
+      const hasInit = work.initializers.length > 0;
+      const observations = [...work.terminal.map(stop=>({stop,prefix:""})),
+        ...work.initializers.map(stop=>({stop,prefix:"initializer: "}))];
+      defs.forEach((def, di)=>{
+        if (!observations.some(({stop,prefix})=>def.match(stop,prefix))) return;
+        const b = buckets[di];
+        b.hashes.add(hash);
+        b.byPack[i].add(jar);
+        if (hasInit) { b.initHashes.add(hash); b.initByPack[i].add(jar); }
+      });
+    }
+  });
+  return defs.map((def, di)=>{
+    const b = buckets[di];
+    return {name:def.name, predicate:def.predicate, unique:b.hashes.size, of,
+      jars:b.byPack.map(ids=>[...ids]),
+      alsoRecordedInitializerErrors:{unique:b.initHashes.size, jars:b.initByPack.map(ids=>[...ids])}};
+  }).filter(r=>r.unique>0);
+}
+
 // One archive may fail at several entrypoints or be clean in one environment
 // and fail in another. Retain all observations but count its bytes just once.
 export function crossPackStops(runs:Evidence[], plan=false) {
@@ -145,6 +196,7 @@ export function crossPackStops(runs:Evidence[], plan=false) {
   const mixed = [...failed].filter(hash=>clean.has(hash)).length;
   return {packs, distinct:{archives:all.size, attempted:tried.size, failedAnywhere:failed.size,
     cleanWhereAttempted:tried.size-failed.size, bothCleanAndFailed:mixed}, ranked, exactStops,
+    rollups: rollupsFor(runs, failed),
     ...(plan && {plan:{
       groups:rankWork([...workGroups.values()]),
       archives:runs.map(archiveDetails),

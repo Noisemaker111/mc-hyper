@@ -32,4 +32,13 @@ if (values.json) {
     for (const group of report.ranked.filter(g=>g.unique>1))
       console.log(group.unique,group.symptom,group.jars.map(ids=>ids.join(",")||"-").join(" | "));
   }
+  if (!values.json) {
+    console.log("Supplemental rollups (distinct failing archives; groups overlap; not causation).");
+    for (const r of report.rollups) {
+      const init = r.alsoRecordedInitializerErrors.unique;
+      const initNote = init ? `; ${init}/${r.unique} also recorded initializer errors (same archive, available order)` : "";
+      console.log(`${r.unique}/${r.of}  ${r.name}${initNote}`);
+      console.log(`  predicate: ${r.predicate}`);
+    }
+  }
 }

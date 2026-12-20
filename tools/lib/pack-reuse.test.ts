@@ -81,3 +81,42 @@ test("unattributed exception types stay separate work even across matching messa
   expect(ranked[0].unique).toBe(2);
   expect(plan!.groups.map(row=>[row.affected,row.allObservedCovered,row.stillOpen])).toEqual([[1,1,1],[1,1,0]]);
 });
+
+test("rollups group structural failures above per-owner symbols without claiming causation",()=>{
+  const c = "c".repeat(64), d = "d".repeat(64), e = "e".repeat(64);
+  const inputs = "1\t"+a+"\ta.jar\n2\t"+b+"\tb.jar\n3\t"+c+"\tc.jar\n4\t"+d+"\td.jar\n5\t"+e+"\te.jar";
+  const row = (jar:number,owner:string,error:string,status=error?"failed":"returned")=>({
+    jar,owner,id:owner,descriptor:"()V",status,error,writes:[],
+  });
+  const run = {inputs,errors:"",focused:false,rows:[
+    row(1,"A","field not found: net/minecraft/Foo.CODEC:Lcom/mojang/serialization/Codec;"),
+    row(2,"B","invalid bytecode: invoke_method null receiver for java/util/Map.get(Ljava/lang/Object;)Ljava/lang/Object;"),
+    row(3,"C","java exception: java/lang/IllegalStateException"),
+    row(4,"D","native bridge error: missing receiver"),
+    row(5,"E",""),
+  ]};
+  // give jar 4 a recorded initializer error (suppressed init) so association is evidence-backed
+  const withInit = {...run, errors:"4\tD\tSome/Init\tbad init"};
+  const report = crossPackStops([withInit]);
+  const byName = new Map(report.rollups.map(r=>[r.name,r]));
+  expect(report.distinct.failedAnywhere).toBe(4);
+  expect(byName.get("codec/streamcodec API")).toMatchObject({unique:1,of:4,jars:[[1]]});
+  expect(byName.get("invalid bytecode")).toMatchObject({unique:1,of:4,jars:[[2]]});
+  expect(byName.get("frameless java exception")).toMatchObject({unique:1,of:4,jars:[[3]]});
+  expect(byName.get("receiver-shaped execution failure")).toMatchObject({
+    unique:2,of:4,jars:[[2,4]],
+    alsoRecordedInitializerErrors:{unique:1,jars:[[4]]},
+  });
+  expect(byName.get("missing symbol/lookup")).toMatchObject({unique:1,of:4,jars:[[1]]});
+  // initializer observation mentioning codec counts, but denominator stays distinct failing archives
+  const initCodec = crossPackStops([{...run, errors:"5\tE\tSome/CodecOwner\tbad codec init", rows:[
+    row(1,"A","method not found: game/Factory.make()V"),
+    row(2,"B","invalid bytecode: invoke_method null receiver for java/util/Map.get(Ljava/lang/Object;)Ljava/lang/Object;"),
+    row(3,"C","java exception: java/lang/IllegalStateException"),
+    row(4,"D","native bridge error: missing receiver"),
+    row(5,"E","java exception: java/lang/RuntimeException"),
+  ]}]);
+  const codec = initCodec.rollups.find(r=>r.name==="codec/streamcodec API");
+  expect(codec).toMatchObject({unique:1,of:5,jars:[[5]]});
+  expect(initCodec.packs[0].skipped).toBe(0);
+});
