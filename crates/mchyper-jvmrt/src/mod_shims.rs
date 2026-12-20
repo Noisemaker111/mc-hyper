@@ -8162,16 +8162,14 @@ fn register_default_mod_shims_with_state(
     });
     reg_ctx(loader, &state, &mut count, "net/minecraft/world/item/Item", "<init>", "(Lnet/minecraft/world/item/Item$Properties;)V", |loader, state, rt, args| {
         let handle = recv_handle(args)?;
-        let props = block_properties::item_snapshot(loader, state, rt, args.get(1))?;
-        lock(state).object_props.insert(handle.0, props);
+        block_properties::initialize_item(loader, state, rt, handle, args.get(1))?;
         Ok(None)
     });
     reg_ctx(loader, &state, &mut count, "net/minecraft/world/item/BlockItem", "<init>", "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/world/item/Item$Properties;)V", |loader, state, rt, args| {
         let item = recv_handle(args)?;
         let block = args.get(1).and_then(|v| v.as_ref()).filter(|h| !h.is_null())
             .ok_or_else(|| "BlockItem requires a block".to_owned())?;
-        let props = block_properties::item_snapshot(loader, state, rt, args.get(2))?;
-        lock(state).object_props.insert(item.0, props);
+        block_properties::initialize_item(loader, state, rt, item, args.get(2))?;
         rt.block_item_targets.insert(item.0, block.0);
         Ok(None)
     });
