@@ -266,6 +266,8 @@ pub struct BootstrapMethod {
 /// One parsed `.class` file plus its computed layout/dispatch data.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedClass {
+    /// JVMS 4.1 preview classes can only execute on their own release.
+    preview_major: Option<u16>,
     /// JVMS class access flags, independent of field flags.
     pub access_flags: u16,
     /// Class-level attributes retain their original constant-pool indices.
@@ -1011,8 +1013,11 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
     if cur.u32()? != 0xCAFE_BABE {
         return Err(invalid("bad classfile magic"));
     }
-    cur.u16()?; // minor
-    cur.u16()?; // major
+    let minor = cur.u16()?;
+    let major = cur.u16()?;
+    if major >= 56 && !matches!(minor, 0 | u16::MAX) {
+        return Err(invalid(format!("invalid classfile version {major}.{minor}")));
+    }
     let cp_count = usize::from(cur.u16()?);
     let mut cp: Vec<CpEntry> = vec![CpEntry::Unused];
     while cp.len() < cp_count {
@@ -1229,6 +1234,7 @@ pub fn parse_jvm_class(bytes: &[u8]) -> Result<LoadedClass, ClassLoadError> {
         }
     }
     Ok(LoadedClass {
+        preview_major: (major >= 56 && minor == u16::MAX).then_some(major),
         access_flags,
         visible_annotations,
         visible_type_annotations,
@@ -1728,6 +1734,7 @@ pub extern "C" fn live_invoke_method(
 /// shims, and initialization state.
 #[derive(Default)]
 pub struct ModClassLoader {
+    preview_major: Option<u16>,
     pub(crate) mod_versions: BTreeMap<String, String>,
     ambiguous_mod_ids: BTreeSet<String>,
     pub(crate) mod_containers: BTreeMap<String, ObjHandle>,
@@ -1802,6 +1809,17 @@ impl ModClassLoader {
     /// Supply the session's MMT name table before defining any classes.
     pub fn set_intermediary(&mut self, names: Arc<intermediary::Intermediary>) {
         self.intermediary = Some(names);
+    }
+
+    /// Opt in at VM creation only. The default loader rejects preview classes.
+    pub fn with_preview(java_release: u16) -> Result<Self, ClassLoadError> {
+        let major = java_release.checked_add(44).filter(|&m| m >= 56)
+            .ok_or_else(|| invalid("invalid Java release for preview features"))?;
+        Ok(Self { preview_major: Some(major), ..Self::new() })
+    }
+
+    pub(crate) fn preview_enabled(&self) -> bool {
+        self.preview_major.is_some()
     }
 
     /// Lazily define selected mod jars with the same strict initialization
@@ -1976,6 +1994,11 @@ impl ModClassLoader {
     }
 
     fn install_class(&mut self, mut parsed: LoadedClass) -> Result<String, ClassLoadError> {
+        if let Some(version) = parsed.preview_major
+            && self.preview_major != Some(version)
+        {
+            return Err(invalid(format!("preview features not enabled for classfile {version}.65535")));
+        }
         if let Some(names) = &self.intermediary {
             names.link(&mut parsed)?;
         }
