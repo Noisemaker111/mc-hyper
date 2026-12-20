@@ -35,7 +35,7 @@ const ACC_ENUM: u16 = 0x4000;
 pub(in crate::mod_shims) struct Constructor {
     owner: String,
     desc: String,
-    public: bool,
+    modifiers: u16,
     accessible: bool,
 }
 
@@ -52,7 +52,7 @@ fn alloc_constructor(
     rt: &mut McRuntime,
     owner: String,
     desc: String,
-    public: bool,
+    modifiers: u16,
 ) -> JValue {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_CONSTRUCTOR, 0);
     lock(state).constructors.insert(
@@ -60,7 +60,7 @@ fn alloc_constructor(
         Constructor {
             owner,
             desc,
-            public,
+            modifiers,
             accessible: false,
         },
     );
@@ -90,7 +90,7 @@ fn declared_constructors(
     if class.access_flags & ACC_INTERFACE != 0 {
         return Ok(Vec::new());
     }
-    let found: Vec<(String, bool)> = class
+    let found: Vec<(String, u16)> = class
         .methods
         .iter()
         .filter(|m| !m.is_static && m.name == "<init>" && (!public_only || m.is_public))
@@ -103,12 +103,12 @@ fn declared_constructors(
                     m.descriptor
                 )));
             }
-            Ok((m.descriptor.clone(), m.is_public))
+            Ok((m.descriptor.clone(), m.access_flags))
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(found
         .into_iter()
-        .map(|(desc, public)| alloc_constructor(state, rt, owner.clone(), desc, public))
+        .map(|(desc, flags)| alloc_constructor(state, rt, owner.clone(), desc, flags))
         .collect())
 }
 
@@ -161,8 +161,8 @@ fn lookup_constructor(
         .into());
     }
     let desc = ctor.descriptor.clone();
-    let public = ctor.is_public;
-    Ok(Some(alloc_constructor(state, rt, owner, desc, public)))
+    let flags = ctor.access_flags;
+    Ok(Some(alloc_constructor(state, rt, owner, desc, flags)))
 }
 
 fn constructor_of(state: &Arc<Mutex<ShimState>>, handle: ObjHandle) -> Result<Constructor, String> {
@@ -298,7 +298,7 @@ pub(super) fn register(
         |loader, state, rt, args| {
             let handle = recv_handle(args)?;
             let ctor = constructor_of(state, handle)?;
-            if !ctor.public && !ctor.accessible {
+            if ctor.modifiers & ACC_PUBLIC == 0 && !ctor.accessible {
                 return Err(loader.implicit_exception("java/lang/IllegalAccessException", rt));
             }
             if args.len() != 2 {
@@ -411,7 +411,7 @@ pub(super) fn register(
             if !is_null_value(obj) {
                 return Err(loader.implicit_exception("java/lang/IllegalArgumentException", rt));
             }
-            Ok(Some(JValue::I32(i32::from(ctor.accessible || ctor.public))))
+            Ok(Some(JValue::I32(i32::from(ctor.accessible || ctor.modifiers & ACC_PUBLIC != 0))))
         },
     );
     reg_ctx(
@@ -448,13 +448,15 @@ pub(super) fn register(
         "()I",
         |state, _, args| {
             let ctor = constructor_of(state, recv_handle(args)?)?;
-            Ok(Some(JValue::I32(if ctor.public {
-                i32::from(ACC_PUBLIC)
-            } else {
-                0
-            })))
+            Ok(Some(JValue::I32(i32::from(ctor.modifiers))))
         },
     );
+    for (method, flag) in [("isVarArgs", 0x0080), ("isSynthetic", 0x1000)] {
+        reg(loader, state, count, CONSTRUCTOR, method, "()Z", move |state, _, args| {
+            let ctor = constructor_of(state, recv_handle(args)?)?;
+            Ok(Some(JValue::I32(i32::from(ctor.modifiers & flag != 0))))
+        });
+    }
     reg_ctx(
         loader,
         state,
@@ -529,7 +531,7 @@ pub(super) fn register(
                 rt,
                 ctor.owner,
                 ctor.desc,
-                ctor.public,
+                ctor.modifiers,
             )))
         },
     );
@@ -552,7 +554,12 @@ pub(super) fn register(
                 .iter()
                 .map(|p| type_name_for_descriptor(p))
                 .collect::<Result<Vec<_>, _>>()?;
-            let prefix = if ctor.public { "public " } else { "" };
+            let prefix = match ctor.modifiers & 7 {
+                ACC_PUBLIC => "public ",
+                2 => "private ",
+                4 => "protected ",
+                _ => "",
+            };
             let text = format!(
                 "{prefix}{}({})",
                 ctor.owner.replace('/', "."),
@@ -652,7 +659,7 @@ pub(super) fn register(
             let obj = args.get(1).copied().unwrap_or(JValue::Null);
             let st = lock(state);
             if let Some(ctor) = st.constructors.get(&receiver.0) {
-                let allowed = ctor.accessible || ctor.public;
+                let allowed = ctor.accessible || ctor.modifiers & ACC_PUBLIC != 0;
                 drop(st);
                 if !is_null_value(obj) {
                     return Err(loader.implicit_exception("java/lang/IllegalArgumentException", rt));
@@ -1347,147 +1354,6 @@ mod tests {
         assert_eq!(loader.get_static("demo/CtorTarget", "CALLS"), Some(JValue::I32(2)));
     }
 
-    const JDK_DIFF_SOURCE: &str = r#"
-import java.lang.reflect.AccessibleObject;
-import java.lang.reflect.Constructor;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Modifier;
-
-interface CtorIface {}
-
-abstract class CtorAbstract {
-    public CtorAbstract() {}
-}
-
-enum CtorEnum { A }
-
-class CtorLog {
-    static int CLINIT = 0;
-    static int CALLS = 0;
-}
-
-class CtorSample {
-    static { CtorLog.CLINIT = 42; }
-
-    final String label;
-    final long value;
-
-    public CtorSample() {
-        CtorLog.CALLS++;
-        this.label = "empty";
-        this.value = 0;
-    }
-
-    public CtorSample(String label) {
-        CtorLog.CALLS++;
-        this.label = label;
-        this.value = 1;
-    }
-
-    public CtorSample(String label, long value) {
-        CtorLog.CALLS++;
-        this.label = label;
-        this.value = value;
-    }
-
-    private CtorSample(int secret) {
-        CtorLog.CALLS++;
-        this.label = "secret";
-        this.value = secret;
-    }
-
-    public CtorSample(boolean explode) {
-        CtorLog.CALLS++;
-        throw new IllegalStateException("boom:" + explode);
-    }
-}
-
-public class CtorProbe {
-    static int probe() throws Exception {
-        Constructor<?>[] pub = CtorSample.class.getConstructors();
-        Constructor<?>[] decl = CtorSample.class.getDeclaredConstructors();
-        if (pub.length != 4 || decl.length != 5) return -1;
-        if (CtorLog.CLINIT != 0) return -2;
-
-        // Fresh array and fresh mirrors on every call.
-        Constructor<?> first = pub[0];
-        pub[0] = null;
-        Constructor<?>[] pub2 = CtorSample.class.getConstructors();
-        if (pub2.length != 4 || pub2[0] == null || pub2[0] == first || !pub2[0].equals(first)) return -3;
-        if (pub2[0].hashCode() != first.hashCode()) return -4;
-
-        // Public parameterized lookup + mirror metadata + widening invocation.
-        Constructor<CtorSample> c2 = CtorSample.class.getConstructor(String.class, long.class);
-        if (c2.getDeclaringClass() != CtorSample.class) return -5;
-        if (!c2.getName().equals("CtorSample")) return -6;
-        if (!Modifier.isPublic(c2.getModifiers())) return -7;
-        Class<?>[] pts = c2.getParameterTypes();
-        if (pts.length != 2 || pts[0] != String.class || pts[1] != long.class) return -8;
-        if (c2.getParameterCount() != 2) return -9;
-        if (!c2.canAccess(null)) return -10;
-        try { c2.canAccess("bad"); return -11; } catch (IllegalArgumentException expected) {}
-
-        // Unsupported / constructor-less types.
-        if (int.class.getConstructors().length != 0) return -12;
-        if (String[].class.getDeclaredConstructors().length != 0) return -13;
-        if (CtorIface.class.getConstructors().length != 0) return -14;
-        try { int.class.getDeclaredConstructor(); return -15; } catch (NoSuchMethodException expected) {}
-        try { CtorIface.class.getDeclaredConstructor(); return -16; } catch (NoSuchMethodException expected) {}
-
-        // Missing overloads (supertype-only, widening-only, private via getConstructor).
-        try { CtorSample.class.getConstructor(Object.class); return -17; } catch (NoSuchMethodException expected) {}
-        try { CtorSample.class.getConstructor(int.class); return -18; } catch (NoSuchMethodException expected) {}
-
-        // Private constructor access control + copy isolation.
-        Constructor<CtorSample> p1 = CtorSample.class.getDeclaredConstructor(int.class);
-        Constructor<CtorSample> p2 = CtorSample.class.getDeclaredConstructor(int.class);
-        if (Modifier.isPublic(p1.getModifiers())) return -19;
-        try { p1.newInstance(7); return -20; } catch (IllegalAccessException expected) {}
-        if (CtorLog.CLINIT != 0 || CtorLog.CALLS != 0) return -21;
-        ((AccessibleObject) p1).setAccessible(true);
-        CtorSample sPriv = p1.newInstance(7);
-        if (!"secret".equals(sPriv.label) || sPriv.value != 7) return -22;
-        if (CtorLog.CLINIT != 42 || CtorLog.CALLS != 1) return -23;
-        try { p2.newInstance(8); return -24; } catch (IllegalAccessException expected) {}
-
-        // Public parameterized invocation with int -> long widening.
-        CtorSample sPub = c2.newInstance("hi", Integer.valueOf(19));
-        if (!"hi".equals(sPub.label) || sPub.value != 19 || CtorLog.CALLS != 2) return -25;
-
-        // Abstract class -> InstantiationException.
-        Constructor<CtorAbstract> ca = CtorAbstract.class.getConstructor();
-        try { ca.newInstance(); return -26; } catch (InstantiationException expected) {}
-
-        // Enum class -> IllegalArgumentException even when accessible.
-        Constructor<CtorEnum> ce = CtorEnum.class.getDeclaredConstructor(String.class, int.class);
-        ce.setAccessible(true);
-        try { ce.newInstance("X", 1); return -27; } catch (IllegalArgumentException expected) {}
-
-        // Throwing constructor -> InvocationTargetException carrying cause, called once.
-        Constructor<CtorSample> cb = CtorSample.class.getConstructor(boolean.class);
-        try {
-            cb.newInstance(Boolean.TRUE);
-            return -28;
-        } catch (InvocationTargetException e) {
-            if (!(e.getCause() instanceof IllegalStateException)) return -29;
-            if (e.getTargetException() != e.getCause()) return -30;
-        }
-        if (CtorLog.CALLS != 3) return -31;
-
-        // Wrong argument type & null for primitive -> IllegalArgumentException, no extra call.
-        try { cb.newInstance(new Object[] { null }); return -32; } catch (IllegalArgumentException expected) {}
-        try { c2.newInstance(Integer.valueOf(1), Integer.valueOf(2)); return -33; } catch (IllegalArgumentException expected) {}
-        if (CtorLog.CALLS != 3) return -34;
-
-        return CtorLog.CLINIT * 10 + CtorLog.CALLS;
-    }
-
-    public static void main(String[] args) throws Exception {
-        System.out.println(probe());
-    }
-}
-"#;
-
     #[test]
     #[ignore = "set MCHYPER_JDK to the JDK 21 used by the pack probe"]
     fn constructors_match_selected_jdk() {
@@ -1511,7 +1377,7 @@ public class CtorProbe {
             );
             String::from_utf8(output.stdout).unwrap()
         };
-        fs::write(dir.join("CtorProbe.java"), JDK_DIFF_SOURCE).unwrap();
+        fs::write(dir.join("CtorProbe.java"), oracle_source("CtorProbe")).unwrap();
         run("javac", &["-proc:none", "CtorProbe.java"]);
         let stock: i32 = run("java", &["-cp", ".", "CtorProbe"])
             .trim()
