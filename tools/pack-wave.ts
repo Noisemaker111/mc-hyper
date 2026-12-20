@@ -4,6 +4,7 @@ import {mkdtempSync} from "node:fs";
 import {join,resolve} from "node:path";
 import {parseArgs} from "node:util";
 import {loadRun} from "./lib/constructor-loop";
+import {freezeConstructorProbe} from "./lib/constructor-pool";
 import {compareWave} from "./lib/pack-wave";
 
 const {positionals,values} = parseArgs({allowPositionals:true,options:{
@@ -36,6 +37,8 @@ for (const binding of values["server-install"] ?? []) {
 }
 const out = mkdtempSync(join(root,".runs","wave-"));
 console.log("Evidence",out);
+const binary = values.run && values.local ? await freezeConstructorProbe(out) : undefined;
+if (binary) console.log("Frozen constructor executable",binary.digest);
 const pairs = [];
 for (const [i,{before,input}] of planned.entries()) {
   let current = input;
@@ -47,7 +50,8 @@ for (const [i,{before,input}] of planned.entries()) {
     const install=installs.get(before.dir);
     if (install) mode.push("--server-install",install);
     const job = Bun.spawn([process.execPath,join(import.meta.dir,"pack-blockers.ts"),input,
-      "--compare",before.dir,...mode,...(values.local?["--local"]:[])],
+      "--compare",before.dir,...mode,...(values.local?["--local"]:[]),
+      ...(binary?["--probe-binary",binary.path]:[])],
       {cwd:root,stdout:Bun.file(log),stderr:"inherit"});
     assert.equal(await job.exited,0,"Constructor execution failed, see "+log);
     const text = await Bun.file(log).text();
@@ -57,6 +61,7 @@ for (const [i,{before,input}] of planned.entries()) {
   }
   const after = await loadRun(current);
   if (values.run) assert(after.probeBinary, "Missing constructor executable fingerprint for " + current);
+  if (binary) assert.equal(after.probeBinary,binary.digest,"Constructor executable changed in " + current);
   pairs.push({before,after});
   console.log("Compared",before.dir,"to",after.dir);
 }

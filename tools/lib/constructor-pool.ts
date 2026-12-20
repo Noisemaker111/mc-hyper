@@ -1,7 +1,7 @@
 // Only the verified archives and controls for this invocation travel. The local
 // reports retain the original paths, and remain the authority for comparisons.
 import assert from "node:assert/strict";
-import { existsSync, linkSync, mkdirSync } from "node:fs";
+import { constants, copyFileSync, existsSync, linkSync, mkdirSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { exec } from "../../lib/run";
 import { which } from "./machine";
@@ -13,8 +13,25 @@ const outputs = ["attempts.tsv", "initializers.tsv", "probe-binary.sha256", "wor
 const digest = /^[a-f0-9]{64}$/;
 const modulePath = /^jmods\/[A-Za-z0-9_][A-Za-z0-9_.-]*\.jmod$/;
 const job = /^constructors-[a-zA-Z0-9_-]+$/;
-const test = ["cargo", "test", "--locked", "-p", "mchyper-server", "--lib", "--", "--exact",
+const cargoTest = ["cargo", "test", "--locked", "-p", "mchyper-server", "--lib"];
+const testArgs = ["--exact",
   "mod_be_ticker::constructor_probe::isolated_constructors", "--ignored", "--nocapture"];
+const guard = process.platform === "win32" ? ["python", join(root, "tools/constructor-job.py")] : [];
+
+export async function freezeConstructorProbe(out: string) {
+  const build = Bun.spawn([...guard, ...cargoTest, "--no-run", "--message-format=json"],
+    {cwd: root, stdout: "pipe", stderr: "inherit", windowsHide: true});
+  const [output, code] = await Promise.all([new Response(build.stdout).text(), build.exited]);
+  assert.equal(code, 0, "Constructor executable build failed");
+  const executables = output.split(/\r?\n/).filter(line => line.startsWith("{"))
+    .map(line => JSON.parse(line))
+    .filter(row => row.reason === "compiler-artifact" && row.target?.name === "mchyper_server" && row.profile?.test && row.executable);
+  assert.equal(executables.length, 1, "Expected one constructor test executable");
+  const path = join(out, process.platform === "win32" ? "constructor-probe.exe" : "constructor-probe");
+  copyFileSync(executables[0].executable, path, constants.COPYFILE_EXCL);
+  const digest = new Bun.CryptoHasher("sha256").update(await Bun.file(path).bytes()).digest("hex");
+  return {path,digest};
+}
 
 function rewriteRows(text: string, column: number, map: (pin: string, file: string) => string) {
   return text.split("\n").map(line => {
@@ -86,16 +103,17 @@ export async function restoreInputs(cache: string, key: string, out: string) {
   }
 }
 
-async function run(out: string, interpreter: boolean) {
-  const guard = process.platform === "win32" ? ["python", join(root, "tools/constructor-job.py")] : [];
-  await exec([...guard,...test], {cwd:root, inheritOutput:true, env:{
+async function run(out: string, interpreter: boolean, binary?: string) {
+  const command = binary ? [binary, ...testArgs] : [...cargoTest, "--", ...testArgs];
+  await exec([...guard,...command], {cwd:root, inheritOutput:true, env:{
     MCHYPER_PROBE_DIR:out, MCHYPER_INTERPRET_PROBE:interpreter ? "1" : "0", RUST_MIN_STACK:"33554432",
   }});
 }
 
-export async function probeConstructors(out: string, interpreter: boolean, local = false) {
+export async function probeConstructors(out: string, interpreter: boolean, local = false, binary?: string) {
   // A different host can change JDK platform properties and filesystem semantics.
-  if (local) return run(out, interpreter);
+  if (local) return run(out, interpreter, binary);
+  assert(!binary, "Frozen constructor executables run locally");
   const compute = process.platform === "win32" && which("compute");
   if (!compute) {
     if (process.platform === "win32") console.warn("Compute is missing from PATH. Running constructors locally under the Windows job guard.");

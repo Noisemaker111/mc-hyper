@@ -27,9 +27,13 @@ await main("pack-blockers", async args => {
     "same-mode":{type:"boolean"}, "reset-mode":{type:"boolean"},
     library: {type:"string", multiple:true}, compare: {type:"string"}, smoke: {type:"boolean"},
     launcher: {type:"string"}, focus: {type:"string"}, declarations: {type:"string"}, initializer: {type:"string"},
+    "probe-binary": {type:"string"},
   }});
   await need("one api-demand run", () => positionals.length === 1 ||
-    "bun tools/pack-blockers.ts DEMAND [--local [--resume-from INCOMPLETE_RUN]] [--launcher VERSION.json] [--extend-missing | --extend-providers | --add-support INTERNAL_NAME ...] [--server-install ROOT] [--patched-game JAR] [--interpreter] [--execute-enums [--enum-proof RUN] [--support-class INTERNAL_NAME]...] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--same-mode | --reset-mode] [--lane NAME ... | --first-batch NAME ... (requires --same-mode) | --focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
+    "bun tools/pack-blockers.ts DEMAND [--local [--resume-from INCOMPLETE_RUN] [--probe-binary EXE]] [--launcher VERSION.json] [--extend-missing | --extend-providers | --add-support INTERNAL_NAME ...] [--server-install ROOT] [--patched-game JAR] [--interpreter] [--execute-enums [--enum-proof RUN] [--support-class INTERNAL_NAME]...] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--same-mode | --reset-mode] [--lane NAME ... | --first-batch NAME ... (requires --same-mode) | --focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
+  const binary = values["probe-binary"] && resolve(values["probe-binary"]);
+  if (binary) assert(values.local && !values.plan && statSync(binary).isFile(),
+    "--probe-binary needs a local constructor test executable");
   const resume=values["resume-from"] && resolve(values["resume-from"]);
   if (resume) {
     assert(values.local && !values.plan && await Bun.file(join(resume,"checkpoints","identity")).exists(),
@@ -351,7 +355,7 @@ await main("pack-blockers", async args => {
   const first = saved && values["first-batch"] && firstBatch(saved.rows,saved.errors,values["first-batch"]);
   if (first) await Bun.write(join(out,"first-batch.txt"),first);
   if (values.local) await Bun.write(join(out,"checkpoint-source.txt"),resume ?? "");
-  await step("run isolated constructors", () => probeConstructors(out, !!values.interpreter, values.local));
+  await step("run isolated constructors", () => probeConstructors(out, !!values.interpreter, values.local, binary));
   const probeBinary = await read(out, "probe-binary.sha256");
   assert(/^[a-f0-9]{64}$/.test(probeBinary), "Invalid constructor executable fingerprint");
   const output = await read(out, "attempts.tsv");
