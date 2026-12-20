@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Command: `bun tools/reference-coverage.ts [--pack SERVER_DIR]... [--jmods DIR] [--exe PATH] [--json OUT]`
+// Command: `bun tools/reference-coverage.ts [--pack SERVER_DIR]... [--jmods DIR] [--exe PATH] [--json OUT] [--check | --update-baseline]`
 // Scoreboard headline for reference.json: how much of the external Java/MC
 // call surface a pack's mods use runs from original bytecode, versus our
 // hand-written shims. Wraps the existing `--gap-census` and
@@ -14,6 +14,9 @@
 // Also prints the hand-written shim count, how many of those duplicate
 // pure Java that exists as real bytecode, and the open invented-semantics
 // rows in docs/invented-semantics.tsv.
+// --check exits 1 when, against tools/reference-baseline.json, the shim
+// count or open invented semantics rose or original-bytecode refs fell.
+// --update-baseline records the current numbers after a verified change.
 import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -27,6 +30,8 @@ const { values } = parseArgs({
     jmods: { type: "string" },
     exe: { type: "string" },
     json: { type: "string" },
+    check: { type: "boolean" },
+    "update-baseline": { type: "boolean" },
   },
 });
 const packs = values.pack ?? [join(root, ".runs/atm10-frameless-census/stock-atm10-server")];
@@ -94,3 +99,22 @@ for (const r of results) {
 }
 console.log(`invented runtime semantics open: ${openInvented.length}/${ledger.length} (docs/invented-semantics.tsv)`);
 if (values.json) writeFileSync(values.json, JSON.stringify({ results, inventedOpen: openInvented.length, inventedTotal: ledger.length }, null, 2));
+
+// Ratchet over the first pack (the scoreboard's headline pack).
+const baselinePath = join(root, "tools/reference-baseline.json");
+const now = { pack: results[0].pack.replace(/\\/g, "/").replace(`${root.replace(/\\/g, "/")}/`, ""), original: results[0].original + results[0].oracleVerified, external: results[0].external, shims: results[0].shims, inventedOpen: openInvented.length };
+if (values["update-baseline"]) {
+  writeFileSync(baselinePath, `${JSON.stringify(now, null, 2)}\n`);
+  console.log(`baseline updated: ${baselinePath}`);
+} else if (values.check) {
+  const base = JSON.parse(readFileSync(baselinePath, "utf8"));
+  const problems: string[] = [];
+  if (now.shims > base.shims) problems.push(`hand-written shims rose ${base.shims} -> ${now.shims}`);
+  if (now.inventedOpen > base.inventedOpen) problems.push(`open invented semantics rose ${base.inventedOpen} -> ${now.inventedOpen}`);
+  if (now.original < base.original) problems.push(`original-bytecode refs fell ${base.original} -> ${now.original}`);
+  if (problems.length) {
+    console.error(`reference ratchet failed:\n  ${problems.join("\n  ")}`);
+    process.exit(1);
+  }
+  console.log("reference ratchet ok");
+}
