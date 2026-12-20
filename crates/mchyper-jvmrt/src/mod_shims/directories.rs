@@ -6,6 +6,7 @@
 use super::*;
 use crate::classloader::{SHIM_CLASS_DIRECTORY_ATTRIBUTES, SHIM_CLASS_DIRECTORY_PROVIDER};
 use channels::{EXISTS, IsolatedFile};
+use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -386,6 +387,40 @@ impl Directories {
         self.entries.insert(key(&path), path);
         Ok(())
     }
+
+    fn list_names(&self, path: &Path) -> Result<Option<Vec<String>>, String> {
+        if self.kind_checked(path)? != Kind::Directory {
+            return Ok(None);
+        }
+        let mut entries = BTreeMap::new();
+        if let Some(backing) = &self.backing
+            && let Some((real, metadata)) = backing.host_entry(path)?
+            && metadata.is_dir()
+        {
+            let Ok(children) = fs::read_dir(real) else {
+                return Ok(None);
+            };
+            for child in children {
+                let Ok(child) = child else {
+                    return Ok(None);
+                };
+                let name = child.file_name();
+                entries.insert(key(Path::new(&name)), name);
+            }
+        }
+        let parent = key(path);
+        for child in self.entries.values().chain(self.files.values().map(|file| &file.path)) {
+            if child.parent().is_some_and(|p| key(p) == parent)
+                && let Some(name) = child.file_name()
+            {
+                entries.insert(key(Path::new(name)), name.to_owned());
+            }
+        }
+        let names = entries.into_values().map(|name| {
+            name.into_string().map_err(|_| "non-Unicode game directory entry".to_owned())
+        }).collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(names))
+    }
 }
 
 // WindowsLinkSupport collapses dot segments before checking names. Resolve
@@ -542,6 +577,37 @@ pub(super) fn register(
             },
         );
     }
+    reg_ctx(
+        loader,
+        state,
+        count,
+        WINDOWS,
+        "list0",
+        "(Ljava/io/File;)[Ljava/lang/String;",
+        |loader, state, rt, args| {
+            let names = {
+                let mut st = lock(state);
+                let dirs = &mut st.directories;
+                let slot = dirs.file_path_slot.ok_or_else(|| "uninitialized File.path slot".to_owned())?;
+                let file = recv_handle(&args[1..])?;
+                let value = rt.heap.get_field(file, slot).ok()
+                    .and_then(|value| heap_string(rt, value))
+                    .ok_or_else(|| "invalid File.path".to_owned())?;
+                if value.is_empty() {
+                    return Ok(Some(JValue::Null));
+                }
+                let path = dirs.resolve(loader, &value)?;
+                dirs.list_names(&path)?
+            };
+            let Some(names) = names else {
+                return Ok(Some(JValue::Null));
+            };
+            let elements: Vec<_> = names.into_iter()
+                .map(|name| JValue::Ref(rt.heap.alloc_string(name)))
+                .collect();
+            Ok(Some(alloc_object_array(rt, &elements)))
+        },
+    );
     reg_ctx(
         loader,
         state,

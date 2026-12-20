@@ -48,6 +48,28 @@ fn mounted_backed(
 }
 
 #[test]
+fn backed_listing_includes_overlay_entries_without_changing_disk() {
+    let tmp = TempDir::new("list");
+    let config = tmp.path.join("config");
+    fs::create_dir(&config).unwrap();
+    fs::write(config.join("stock.toml"), b"original").unwrap();
+    let (loader, _, _, state, _) = mounted_backed(&tmp.path);
+    let mut st = lock(&state);
+    let dirs = &mut st.directories;
+    let path = dirs.resolve(&loader, "config").unwrap();
+    let overlay = path.join("generated.toml");
+    assert_eq!(dirs.create_exclusively(overlay), Ok(true));
+    assert_eq!(
+        dirs.list_names(&path).unwrap(),
+        Some(vec!["generated.toml".to_owned(), "stock.toml".to_owned()])
+    );
+    assert_eq!(dirs.list_names(&path.join("stock.toml")).unwrap(), None);
+    assert_eq!(dirs.list_names(&path.join("missing")).unwrap(), None);
+    assert!(!config.join("generated.toml").exists());
+    assert_eq!(fs::read(config.join("stock.toml")).unwrap(), b"original");
+}
+
+#[test]
 fn backed_mount_reads_config_lazily_and_exposes_real_tree_only() {
     let tmp = TempDir::new("lazy");
     let game = tmp.path.join("game");

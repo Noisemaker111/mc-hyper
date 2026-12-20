@@ -144,3 +144,28 @@ fn packaged_server_session() {
         "Server session matched plain, placeable and reduced providers and refused startup after one write"
     );
 }
+
+#[test]
+#[ignore = "uses original Disenchanting Table and Fabric API jars and installed mapped game classes"]
+fn original_fabric_block_placement_callback() {
+    let pack = PathBuf::from(std::env::var_os("MCHYPER_FABRIC_PLACEMENT_PACK").unwrap());
+    let game = PathBuf::from(std::env::var_os("MCHYPER_MAPPED_SERVER_JAR").unwrap());
+    let paths = mchyper_mmt::dep_graph::discover_fabric_server_jars(&pack.join("mods")).unwrap();
+    let mut dirs = vec![game.parent().unwrap()];
+    let jmods = mchyper_jvmrt::platform_loader::discover_jmods_dir();
+    dirs.extend(jmods.as_deref());
+    let mut ticker = ModBeTicker::for_game(mchyper_proto::version_adapter::SupportedProtocol::V1_21_1);
+    ticker.set_platform_index(Arc::new(PlatformClassIndex::from_dirs(&dirs)));
+    // The table can register before a separate mod fails its initializer.
+    // This probe inspects that callback without publishing a game session.
+    if let Err(error) = ticker.load_session_jars(&paths, true) {
+        assert!(error.contains("MonoLibFabric.onInitialize()V"), "{error}");
+        println!("Later initializer stopped at {error}");
+    }
+    let id = "disenchanting_table:disenchanting_table";
+    assert_eq!(ticker.direct_placements()[id].as_deref(), Some(id));
+    for (yaw, facing) in [(0.0, "north"), (90.0, "east"), (180.0, "south"), (270.0, "west")] {
+        let selected = ticker.placement_properties(id, yaw).unwrap();
+        assert_eq!(selected, Some(vec![("facing".to_owned(), facing.to_owned())]));
+    }
+}

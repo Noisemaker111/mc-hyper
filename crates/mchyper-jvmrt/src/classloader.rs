@@ -681,6 +681,8 @@ pub const SHIM_CLASS_ENUM_PROPERTY: ClassId = ClassId(1051);
 pub const SHIM_CLASS_DIRECTION_PROPERTY: ClassId = ClassId(1052);
 /// A placement context supplied by the game host.
 pub const SHIM_CLASS_BLOCK_PLACE_CONTEXT: ClassId = ClassId(1053);
+/// A JVM standard output or error stream backed by the host.
+pub const SHIM_CLASS_SYSTEM_OUTPUT: ClassId = ClassId(1054);
 /// `BlockEntity` model / BakedModel handle.
 pub const SHIM_CLASS_OBJECT: ClassId = ClassId::OBJECT;
 
@@ -4132,6 +4134,7 @@ impl ModClassLoader {
                 "net/minecraft/world/item/context/BlockPlaceContext",
                 "net/minecraft/world/item/context/UseOnContext",
             ],
+            SHIM_CLASS_SYSTEM_OUTPUT => &["java/io/PrintStream"],
             SHIM_CLASS_LOGGER => &["org/apache/logging/log4j/Logger"],
             SHIM_CLASS_SLF4J_LOGGER => &["org/slf4j/Logger"],
             SHIM_CLASS_LIST_TAG => &["net/minecraft/nbt/ListTag", "net/minecraft/nbt/Tag", "java/util/List"],

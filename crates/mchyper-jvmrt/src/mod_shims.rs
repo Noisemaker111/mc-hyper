@@ -44,6 +44,7 @@ mod sound_events;
 mod stack_walker;
 mod state_properties;
 mod string_construction;
+mod system_streams;
 mod thread_groups;
 mod voxel_shapes;
 
@@ -3772,10 +3773,10 @@ impl HostBoundaryProbe {
         if !loader.ensure_class_loaded("net/fabricmc/loader/impl/FabricLoaderImpl") {
             return Ok(());
         }
-        let root = std::path::absolute(game_dir)
-            .map_err(|error| format!("cannot resolve Fabric game directory: {error}"))?;
-        let root = root.into_os_string().into_string()
-            .map_err(|_| "non-Unicode Fabric game directory".to_owned())?;
+        system_streams::install(loader, rt)?;
+        self.mount_game_directory(loader, game_dir)?;
+        let root = loader.isolated_root.as_deref().and_then(std::path::Path::to_str).map(str::to_owned)
+            .ok_or_else(|| "non-Unicode Fabric game directory".to_owned())?;
         let instance = loader
             .invoke_static(FABRIC, "getInstance", "()Lnet/fabricmc/loader/api/FabricLoader;", &[], rt)?
             .and_then(JValue::as_ref)
@@ -8636,6 +8637,7 @@ fn register_default_mod_shims_with_state(
     });
     directories::register(loader, &state, &mut count);
     path_operations::register(loader, &state, &mut count);
+    system_streams::register(loader, &state, &mut count);
     reg(loader, &state, &mut count, "java/util/concurrent/atomic/AtomicLong", "VMSupportsCS8", "()Z", |_, _, _| {
         Ok(Some(JValue::I32(1)))
     });
