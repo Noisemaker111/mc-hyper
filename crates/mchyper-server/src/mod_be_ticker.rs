@@ -459,15 +459,29 @@ impl ModBeTicker {
     /// compute exact Minecraft `StateDefinition` state counts and default
     /// state offsets. Purely structural; fail-closed per block.
     pub fn materialize_registered_block_states(&mut self) {
+        self.materialize_block_states_sample(usize::MAX);
+    }
+
+    /// Materializes the first `limit` registered suppliers and returns
+    /// the wall time of each, so a slow pass can be sampled in seconds.
+    pub(crate) fn materialize_block_states_sample(&mut self, limit: usize) -> Vec<(String, u128)> {
         let trace = std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some();
-        let suppliers = self.runtime.registered_block_suppliers.clone();
+        let suppliers: Vec<_> = self.runtime.registered_block_suppliers.iter().take(limit).cloned().collect();
+        let mut timings = Vec::with_capacity(suppliers.len());
         if trace {
             eprintln!(
                 "materialize_registered_block_states: suppliers={}",
                 suppliers.len()
             );
         }
+        // The body has many early `continue`s: time each supplier from its
+        // start to the next one's start.
+        let mut current: Option<(String, Instant)> = None;
         for (block_id, supplier_val) in suppliers {
+            if let Some((id, started)) = current.take() {
+                timings.push((id, started.elapsed().as_millis()));
+            }
+            current = Some((block_id.clone(), Instant::now()));
             // A previous successful definition cannot certify a later failure.
             self.runtime.registered_block_states.remove(&block_id);
             let Some(supplier_handle) = supplier_val.as_ref() else {
@@ -546,6 +560,10 @@ impl ModBeTicker {
             let layout = ModdedBlockStateLayout::from_properties(&props, &defaults);
             self.runtime.registered_block_states.insert(block_id, layout);
         }
+        if let Some((id, started)) = current {
+            timings.push((id, started.elapsed().as_millis()));
+        }
+        timings
     }
 
     /// Loads a mod `.jar` from disk bytes.

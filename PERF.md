@@ -1,5 +1,30 @@
 # MC Hyper performance ledger
 
+## NeoForge constructor interpreter, 2026-12-20
+
+Workload: ATM10 server copy, `--serve --pack` with `MCHYPER_CONSTRUCT_ONLY=integrateddynamics,cataclysm,chipped,draconicevolution,justdirethings,ae2` (10 entrypoints with predecessors) and `MCHYPER_PROFILE_METHODS=15`, iterate build, Windows. Compare receipts with `bun tools/construction-diff.ts BEFORE AFTER`; it exits 3 on any outcome or failure-detail change.
+
+| Change | Before | After | Evidence |
+| --- | --- | --- | --- |
+| 10 constructors, same inputs | 548,979 ms | 18,501 ms | 29.7×, 0 outcome changes (`profile-1` vs `profile-2`) |
+| Integrated Dynamics alone | 255,238 ms | 11,996 ms | same `step limit exceeded` outcome (`id-1`) |
+| `String.isLatin1` self time, Chipped | 183.5 µs/call | 19.9 µs/call | 17,169 calls in both |
+| `CharMatcher.indexIn` self time | 26–44 ms/call | 0.18–0.57 ms/call | same call counts |
+| Chipped block suppliers after construction | ~3,900 ms each (5,729 ≈ 6 h) | 4,341 ms for all 5,729 | `materialize-2` vs `materialize-4` |
+
+Causes, all shared runtime code: mapping a receiver's heap class id back to its name scanned every class id (O(loaded classes) per virtual dispatch, and the table grows as classes load); each interpreted call cloned the defining class's constant pool, bootstrap methods and bytecode; shim and static-field-shim misses scanned every registered key; defining a class scanned all siblings under its superclass (quadratic for `Object`); a class whose initializer failed was re-run on every use instead of staying erroneous (JVMS 5.5), so each Chipped supplier re-ran `ModBlocks.<clinit>` to the 5M step budget. Budget failures are retried only with more step or depth headroom.
+
+Microbenchmark, seconds instead of a pack: `cargo run --profile iterate -p mchyper-server --example call_overhead -- CALLS PADDING` runs `fixtures/bench/CallBench` loops on a session-like loader (`MCHYPER_PROFILE_METHODS=N` adds per-method rows). Old commit `0af0f8b` vs new, 20,000 calls, checksums equal:
+
+| Loop | Old | New |
+| --- | --- | --- |
+| static calls | 1.5–1.7 µs | 1.6–3.2 µs (noise, machine at ~80% load) |
+| virtual calls | 4.0–4.1 µs | 4.1–6.6 µs (noise) |
+| `String.codePointAt` | 191–217 µs | 38–42 µs |
+| define 20,000 classes | 475 ms | 85–145 ms; 200,000 in 946 ms (old did not finish in 120 s) |
+
+This microbenchmark does not reach the class-id scan (its receivers resolve before it); the pack receipts above carry that proof. Remaining per-call gap: `String.value` on host strings allocates a new byte array on every read, and a trivial interpreted call still costs 1.5–5 µs. Build old and new benchmarks in separate target directories: Cargo hashes workspace crates by relative path, so a shared directory overwrites one checkout's artifacts with the other's.
+
 ## Feedback on save, 2026-12-19
 
 Use [edit checks](docs/edit-check.md) to separate binding mistakes, syntax errors, failed tests and missing infrastructure. A warm run on the Windows checkout scanned 142 class IDs and 654 literal Java bindings in 13 ms. Including syntax checks on the large shim file, the first test launched after 537 ms. This is time to start testing. A changed Rust library still requires compilation.

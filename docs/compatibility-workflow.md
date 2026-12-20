@@ -27,6 +27,14 @@ When a stage fails, trace the earliest divergence that explains it. A failed ini
 
 Build launch experiments with `cargo build -p mchyper-server --profile iterate` (release optimization without fat LTO, seconds per rebuild) and keep `--release` for shipped binaries and stock timing comparisons. Every `--serve --pack` launch prints `session phase:` lines for discovery, inspection, AOT, content registry, session setup, jar loading, constructors and the initializer sweep. Set `MCHYPER_TRACE_BLOCK_STATES=1` for each constructor's outcome and milliseconds. Check a NeoForge selection against a stock log with `bun tools/neoforge-discovery.ts SERVER --stock-log logs/debug.log`.
 
+Keep inner-loop checks under about two minutes; a slower check is a performance bug to profile, not a reason to raise a timeout. Full-pack launches are acceptance runs.
+
+- `MCHYPER_CONSTRUCT_ONLY=id1,id2` constructs only those mods and their predecessors in stock order, skips block materialization and exits once receipts are written (about 30 s on ATM10, mostly jar loading).
+- `MCHYPER_PROFILE_METHODS=N` prints the top N methods by self time after each constructor that takes at least 1 s.
+- `MCHYPER_MATERIALIZE_SAMPLE=N` with construct-only materializes the first N registered block suppliers and prints the slowest.
+- `bun tools/construction-diff.ts BEFORE.tsv AFTER.tsv` compares two receipts per entrypoint and exits 3 on any outcome change.
+- `cargo run --profile iterate -p mchyper-server --example call_overhead -- CALLS PADDING` measures per-call interpreter cost in seconds.
+
 ## Repeatable work queue
 
 Use the [scoreboard](../scoreboard.md) to pick work that advances a player outcome. Keep packs and original saves read-only. Reserve a desktop, build directory, checkout and writable save for one writer each.
