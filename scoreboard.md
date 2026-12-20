@@ -4,13 +4,11 @@ The [README](README.md#player-acceptance) defines drop-in play and recovery. **N
 
 ## Headline: original bytecode, not our guesses
 
-**External Java/MC call surface run from original bytecode or verified against the Java oracle: 176,201/284,710 (61.9%)**, over the server-side calls ATM10's 468 jars make into the JDK, Minecraft, NeoForge and libraries (one count per distinct method per jar; calls between mods in the pack excluded). No hand-written shim is mapped to an oracle check yet, so none count as verified.
+<!-- generated:headline (bun tools/land-slice.ts) -->
+PLACEHOLDER
+<!-- /generated:headline -->
 
-**Hand-written shims remaining: 2,130.** 1,696 of them reimplement pure Java whose original bytecode ships in the pack or the JDK, 400 sit at the true native boundary, 34 are unmapped. They serve 94,521 of the references above (33.2%). **Hand-written static field values remaining: 5,433**, standing in for what Minecraft's own class initializers would build (1,603 `SoundEvents`, 1,333 `Items`, 1,060 `Blocks`, then tags and registry keys); every one of their owner classes ships as original bytecode.
-
-**Invented runtime semantics open: 15/16**, in the interpreter, class loader and native compiler ([ledger](docs/invented-semantics.tsv)): integer divide-by-zero returning 0 in the AOT paths, step and depth budgets stock does not have, swallowed JDK initializer failures, descriptor-tolerant shim matches, field reads and writes that default or drop instead of throwing, a String backing array copied on every read, and `Object.toString` guessing text instead of printing `Class@hash`. One spec violation is closed: a hand-written supertype method (such as `Object.toString`) no longer preempts the receiver's own override. Each row is closed only by matching the JVM specification or original method, or by removing the code in favor of the original bytecode. The 2,130 shims are counted above rather than audited one by one: the plan is to delete them, not to tune them.
-
-Rerun with `bun tools/reference-coverage.ts` (about 6 s; [reference.json](reference.json) declares the reference). Raise the headline by deleting shims and running the original bytecode, or by proving a native-boundary shim against the Java oracle. A new shim lowers it. The startup, join and play counts below are gates: they must not regress, but they are not the target.
+The block above is generated at land time by `bun tools/land-slice.ts`; do not edit it by hand. Rerun with `bun tools/reference-coverage.ts` (about 6 s; [reference.json](reference.json) declares the reference). Raise the headline by deleting shims and running the original bytecode, or by proving a native-boundary shim against the Java oracle. A new shim lowers it. The startup, join and play counts below are gates: they must not regress, but they are not the target.
 
 ## Cross-version & loader matrix (honest end-to-end status)
 

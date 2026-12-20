@@ -25,6 +25,11 @@ When a stage fails, trace the earliest divergence that explains it. A failed ini
 
 ## Repository checks
 
+### Landing a shim-family slice
+
+Family owners land their own small slices with `bun tools/land-slice.ts --note "what landed"` from a clean branch. It rebases onto `origin/hyper-v1` (conflicts in the generated records resolve by regeneration; any other conflict stops it), builds the server, runs the reference ratchet, the six-mod construct gate against the last landed receipts and `bun run check`, then regenerates the scoreboard headline, `tools/reference-baseline.json` and a `docs/throughput.tsv` row (with the rebase time) and pushes. A faithful change that alters a gate outcome lands only with `--accept-gate-change "what it exposed"`. Never edit those three records by hand.
+
+
 - `bun tools/reference-coverage.ts --check` keeps the scoreboard headline from sliding: original-bytecode coverage, hand-written shims and open invented semantics against `tools/reference-baseline.json`.
 - `bun tools/status.ts` shows branch sync, worktrees, unmerged branches, maps and receipts. `bun tools/native-check.ts` runs build, unit tests and clippy (`--clippy` for warnings as errors). `bun tools/job.ts smoke` checks the tools themselves.
 - `bun tools/parity-diff.ts` runs the golden parity diff and guard over `fixtures/golden/`.
