@@ -52,3 +52,20 @@ test("provider experiments keep controls and duplicate writes visible",()=>{
   after.mode.interpreter=true;
   expect(()=>compareWave([{before,after}],true)).toThrow();
 });
+
+test("provider trials retain unchanged controls while rejecting empty or reordered trials",()=>{
+  const before=sample("missing"), after=sample();
+  before.mode.support.push("Base");
+  after.mode.support.push("Base","New");
+  const control={before:sample(),after:sample()};
+  const trial={before,after};
+  expect(compareWave([control,trial],true).controls.map(c=>c.added)).toEqual([[],["New"]]);
+  expect(()=>compareWave([control],true)).toThrow();
+  after.mode.support.reverse();
+  expect(()=>compareWave([trial],true)).toThrow();
+  after.mode.support=["Base","New","New"];
+  expect(()=>compareWave([trial],true)).toThrow();
+  after.mode.support=["Base","New"];
+  control.after.mode.interpreter=true;
+  expect(()=>compareWave([control,trial],true)).toThrow();
+});

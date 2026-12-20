@@ -1,5 +1,5 @@
 import {expect,test} from "bun:test";
-import {fieldProviders,blockerReport,gameDeclaration,patchedEnumCandidates} from "./constructor-blockers";
+import {numericProviders,fieldProviders,blockerReport,gameDeclaration,patchedEnumCandidates} from "./constructor-blockers";
 import {attempts} from "./constructor-results";
 
 const owner = "net/minecraft/Example";
@@ -51,4 +51,17 @@ test("enable a verified game field only for its observed static contract",()=>{
   expect(fieldProviders({rows,errors},declaration(1),[contract])).toEqual([]);
   expect(fieldProviders({rows,errors},declaration(),[])).toEqual([]);
   expect(fieldProviders({rows,errors:errors+"I"},declaration(),[contract])).toEqual([]);
+});
+
+test("numeric experiments require a public static body without callbacks or initialization",()=>{
+  const rows=attempts("1\tA\tm\t()V\tfailed\tmethod not found: "+owner+".f(IF)F\t",["1\tA"]);
+  const run={rows,errors:""};
+  const valid=[0x1a,0x86,0x23,0x6a,0x0d,0x6a,0xae];
+  const cls=(bytes=valid,access=9,name="f")=>({name:owner,superName:"java/lang/Object",interfaces:[],
+    methods:[{name,desc:"(IF)F",access,code:{bytes:Uint8Array.from(bytes),handlers:[]}}]});
+  expect(numericProviders(run,()=>cls(),()=>false)).toEqual([owner]);
+  expect(numericProviders(run,()=>cls(),()=>true)).toEqual([]);
+  for (const c of [cls([0xb8,0xae]),cls([0x10,0x1a,0xae]),cls([0x23,0xac]),cls(valid,1),cls(valid,0x29),
+    {...cls(),methods:[...cls().methods,...cls(valid,8,"<clinit>").methods]}])
+    expect(numericProviders(run,()=>c,()=>false)).toEqual([]);
 });

@@ -38,3 +38,18 @@ test("count exact members and sites separately, regardless of registration",()=>
   expect(()=>compareDemand(base,[header,same,same])).toThrow();
   expect(()=>compareDemand(base,[header])).toThrow();
 });
+
+test("exact stops separate overloads and initializer failures across all copies",()=>{
+  const inputs = "1\t"+a+"\ta.jar\n2\t"+b+"\tb.jar";
+  const call = "method not found: game/Factory.make(I)V";
+  const other = "method not found: game/Factory.make(J)V";
+  const row = (jar:number,owner:string,error:string)=>({jar,owner,id:owner,descriptor:"()V",
+    status:"failed",error,writes:[]});
+  const one = {inputs,rows:[row(1,"A",call),row(1,"B",call),row(2,"C",call)],errors:"",focused:false};
+  const two = {...one,rows:[row(1,"A",other),row(2,"C",call)],errors:"1\tA\tDependency\t"+call};
+  const {exactStops} = crossPackStops([one,two]);
+  expect(exactStops).toHaveLength(3);
+  expect(exactStops[0]).toEqual({event:call,unique:2,sole:1,jars:[[1,2],[2]]});
+  expect(exactStops.find(e=>e.event===other)?.sole).toBe(0);
+  expect(exactStops.find(e=>e.event==="initializer: Dependency: "+call)?.jars).toEqual([[],[1]]);
+});

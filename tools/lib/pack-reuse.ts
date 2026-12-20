@@ -33,6 +33,10 @@ type Evidence = {inputs:string, rows:Attempt[], errors:string, focused:boolean};
 // and fail in another. Retain all observations but count its bytes just once.
 export function crossPackStops(runs:Evidence[]) {
   const all = new Set<string>(), tried = new Set<string>(), failed = new Set<string>(), clean = new Set<string>();
+  // Preserve descriptors and phase. A single archive may expose several
+  // errors, or the same error in more than one environment.
+  const byHash = new Map<string,Set<string>>();
+  const exact = new Map<string,{hashes:Set<string>,byPack:Set<number>[]}>();
   const groups = new Map<string, {hashes:Set<string>, byPack:Set<number>[], stops:Set<string>}>();
   const packs = runs.map((run, i)=>{
     assert(!run.focused, "Use unfiltered runs");
@@ -56,6 +60,13 @@ export function crossPackStops(runs:Evidence[]) {
       const observations = [...work.terminal.map(stop=>({stop,prefix:""})),
         ...work.initializers.map(stop=>({stop,prefix:"initializer: "}))];
       for (const {stop,prefix} of observations) {
+        const event = prefix + stop;
+        if (!byHash.has(hash)) byHash.set(hash,new Set());
+        byHash.get(hash)!.add(event);
+        if (!exact.has(event)) exact.set(event,{hashes:new Set(),byPack:runs.map(()=>new Set())});
+        const record = exact.get(event)!;
+        record.hashes.add(hash);
+        record.byPack[i].add(jar);
         const key = prefix + errorFamily(stop)
           .replace(/ObjHandle\(\d+\)/g,"ObjHandle(?)").replace(/object#\d+/g,"object#?");
         if (!groups.has(key)) groups.set(key,{hashes:new Set(), byPack:runs.map(()=>new Set()), stops:new Set()});
@@ -71,9 +82,14 @@ export function crossPackStops(runs:Evidence[]) {
   const ranked = [...groups].map(([symptom,g])=>({
     symptom, unique:g.hashes.size, jars:g.byPack.map(ids=>[...ids]), stops:[...g.stops],
   })).sort((a,b)=>b.unique-a.unique || a.symptom.localeCompare(b.symptom));
+  assert.equal(byHash.size,failed.size,"Unaccounted failing archive");
+  const exactStops = [...exact].map(([event,g])=>({
+    event, unique:g.hashes.size, sole:[...g.hashes].filter(h=>byHash.get(h)!.size===1).length,
+    jars:g.byPack.map(ids=>[...ids]),
+  })).sort((a,b)=>b.unique-a.unique || b.sole-a.sole || a.event.localeCompare(b.event));
   const mixed = [...failed].filter(hash=>clean.has(hash)).length;
   return {packs, distinct:{archives:all.size, attempted:tried.size, failedAnywhere:failed.size,
-    cleanWhereAttempted:tried.size-failed.size, bothCleanAndFailed:mixed}, ranked};
+    cleanWhereAttempted:tried.size-failed.size, bothCleanAndFailed:mixed}, ranked, exactStops};
 }
 
 export function compareDemand(previous: Iterable<string>, current: Iterable<string>) {

@@ -1,6 +1,7 @@
 //! Replay only the selected @Mod constructor. Each attempt gets fresh
 //! statics and heap, while the immutable pack classpath is shared.
 use super::*;
+mod checkpoint;
 use std::{
     env, fs,
     path::PathBuf,
@@ -171,8 +172,27 @@ fn isolated_constructors() {
     let mut owners = vec![None; lines.len()];
     let mut rows = vec![String::new(); lines.len()];
     let mut initializers = vec![String::new(); lines.len()];
+    let checkpoint = checkpoint::Store::open(&root);
     let mut completed = 0;
-    for groups in &batches {
+    for batch in &batches {
+        let mut pending = Vec::new();
+        for (jar, indices) in batch {
+            let prior = checkpoint.as_ref().and_then(|store|store.read(*jar, indices, &lines));
+            if let Some((worker, entries)) = prior {
+                for (&i, (row, errors)) in indices.iter().zip(entries) {
+                    owners[i] = Some(worker);
+                    rows[i] = row;
+                    initializers[i] = errors;
+                    completed += 1;
+                }
+            } else {
+                pending.push((*jar, indices));
+            }
+        }
+        if pending.len() < batch.len() {
+            eprintln!("Reused {} complete archive checkpoints", batch.len()-pending.len());
+        }
+        let groups = &pending;
         let next = AtomicUsize::new(0);
         let workers = thread::available_parallelism()
             .map_or(1, usize::from)
@@ -183,15 +203,22 @@ fn isolated_constructors() {
             for worker in 0..workers {
                 let send = send.clone();
                 let active = root.join(format!("active-{worker}.tsv"));
-                let (lines, next, fresh) = (&lines, &next, &fresh);
+                let (lines, next, fresh, checkpoint) = (&lines, &next, &fresh, &checkpoint);
                 scope.spawn(move || {
                     loop {
                         let job = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((_, indices)) = groups.get(job) else { break };
+                        let Some(&(jar, indices)) = groups.get(job) else { break };
+                        let mut entries = Vec::with_capacity(indices.len());
                         for &i in indices {
                             let line = lines[i];
                             fs::write(&active, line).unwrap();
-                            send.send((worker, i, probe(line, fresh()))).unwrap();
+                            entries.push(probe(line, fresh()));
+                        }
+                        if let Some(store) = checkpoint {
+                            store.save(jar, worker, &entries);
+                        }
+                        for (&i, entry) in indices.iter().zip(entries) {
+                            send.send((worker, i, entry)).unwrap();
                         }
                         fs::remove_file(&active).unwrap();
                     }

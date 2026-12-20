@@ -104,3 +104,30 @@ export function fieldProviders(run:Observations, named:Lookup,
       ? [owner] : [];
   });
 }
+
+// Exact, straight-line primitive bytecode only. These opcodes all occupy one
+// byte, so a branch offset or constant-pool operand cannot masquerade as code.
+// This selects original Java for an experiment, never a computed result.
+type NumericOwner = {name:string,superName:string|null,interfaces:string[],
+  methods:(Member & {code?:{bytes:Uint8Array,handlers:unknown[]}})[]};
+export function numericProviders(run:Observations,named:(name:string)=>NumericOwner|undefined,
+    replaced:(name:string)=>unknown) {
+  const hits = new Set<string>();
+  for (const error of [...run.rows.filter(r=>r.status==="failed").map(r=>r.error),
+      ...initializerEvents(run.errors,run.rows).map(e=>e.error)]) {
+    const match = /^method not found: ([^.\s]+)\.([^:(<>]+)(\([IJFD]*\)[IJFD])$/.exec(error);
+    if (!match) continue;
+    const [,owner,name,desc]=match;
+    const cls=named(owner);
+    if (!cls || cls.name!==owner || cls.superName!=="java/lang/Object" || cls.interfaces.length ||
+        cls.methods.some(m=>m.name==="<clinit>") || replaced(owner)) continue;
+    const m=cls.methods.find(m=>m.name===name && m.desc===desc);
+    if (!m?.code || (m.access & 0x0529)!==9 || m.code.handlers.length) continue;
+    const body=m.code.bytes;
+    if (body.length<2 || body.at(-1)!==0xac+"IJFD".indexOf(desc.slice(-1))) continue;
+    const pure=body.subarray(0,-1).every(op=>
+      op>=0x02 && op<=0x0f || op>=0x1a && op<=0x29 || op>=0x60 && op<=0x83 || op>=0x85 && op<=0x93);
+    if (pure) hits.add(owner);
+  }
+  return [...hits];
+}

@@ -6,7 +6,7 @@ import { parseArgs } from "node:util";
 import { exec, finding, main, need, step, verify } from "../lib/run";
 import { probeConstructors } from "./lib/constructor-pool";
 import {serverPatch, verifiedGameFields} from "./lib/server-patch";
-import {fieldProviders,patchedEnumCandidates} from "./lib/constructor-blockers";
+import {fieldProviders,numericProviders,patchedEnumCandidates} from "./lib/constructor-blockers";
 import { loadRun } from "./lib/constructor-loop";
 import { firstBatch, selectLanes, workerCounts } from "./lib/constructor-lanes";
 import { zipEntries } from "./lib/jar";
@@ -19,7 +19,7 @@ const lines = (text: string) => text.split(/\r?\n/).filter(Boolean);
 
 await main("pack-blockers", async args => {
   const {positionals, values} = parseArgs({args, allowPositionals: true, options: {
-    "patched-game": {type:"string"}, "extend-missing": {type:"boolean"}, local: {type:"boolean"},
+    "add-support":{type:"string",multiple:true}, "resume-from": {type:"string"}, "patched-game": {type:"string"}, "extend-missing": {type:"boolean"}, local: {type:"boolean"},
     "server-install": {type:"string"}, "extend-providers":{type:"boolean"},
     lane: {type:"string", multiple:true}, "first-batch":{type:"string", multiple:true},
     "enum-proof": {type:"string"}, interpreter: {type:"boolean"}, "support-class": {type:"string", multiple:true}, "execute-enums": {type:"boolean"},
@@ -29,7 +29,13 @@ await main("pack-blockers", async args => {
     launcher: {type:"string"}, focus: {type:"string"}, declarations: {type:"string"}, initializer: {type:"string"},
   }});
   await need("one api-demand run", () => positionals.length === 1 ||
-    "bun tools/pack-blockers.ts DEMAND [--local] [--launcher VERSION.json] [--extend-missing | --extend-providers] [--server-install ROOT] [--patched-game JAR] [--interpreter] [--execute-enums [--enum-proof RUN] [--support-class INTERNAL_NAME]...] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--same-mode | --reset-mode] [--lane NAME ... | --first-batch NAME ... (requires --same-mode) | --focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
+    "bun tools/pack-blockers.ts DEMAND [--local [--resume-from INCOMPLETE_RUN]] [--launcher VERSION.json] [--extend-missing | --extend-providers | --add-support INTERNAL_NAME ...] [--server-install ROOT] [--patched-game JAR] [--interpreter] [--execute-enums [--enum-proof RUN] [--support-class INTERNAL_NAME]...] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--same-mode | --reset-mode] [--lane NAME ... | --first-batch NAME ... (requires --same-mode) | --focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
+  const resume=values["resume-from"] && resolve(values["resume-from"]);
+  if (resume) {
+    assert(values.local && !values.plan && await Bun.file(join(resume,"checkpoints","identity")).exists(),
+      "Resume needs --local and an interrupted checkpointed execution");
+    assert(!await Bun.file(join(resume,"report.json")).exists(),"Already complete. Compare the saved report.");
+  }
   const previous = values.compare && resolve(values.compare);
   const grouped = !!(values.enums || values.match);
   const focused = !!(values.focus || values.initializer || grouped || values.lane);
@@ -37,7 +43,7 @@ await main("pack-blockers", async args => {
     "--first-batch requires an unfiltered --same-mode comparison");
   if (focused) assert(previous && !values.smoke && [values.focus, values.initializer, grouped, values.lane].filter(Boolean).length === 1,
     "Use --compare and one selection mode without --smoke");
-  const saved = previous && (focused || values["same-mode"] || values["extend-missing"] || values["patched-game"] || values["server-install"] || values["extend-providers"]) ? await loadRun(previous) : undefined;
+  const saved = previous && (focused || values["same-mode"] || values["extend-missing"] || values["patched-game"] || values["server-install"] || values["extend-providers"] || values["add-support"]) ? await loadRun(previous) : undefined;
   if (saved) assert(!saved.focused, "Use a complete, unfiltered comparison as the baseline");
   if (values["same-mode"] || values["reset-mode"])
     assert(previous && !values.plan && !(values["same-mode"] && values["reset-mode"]),
@@ -80,23 +86,48 @@ await main("pack-blockers", async args => {
       console.log("Selected server patch additions",candidates);
     }
   }
+  const trial = values["add-support"];
+  if (trial) {
+    assert(saved && inherit && execution && !values["same-mode"] && !values.smoke && !values.library &&
+      !values.launcher && !values["patched-game"] && !values["server-install"] &&
+      !values["extend-providers"] && !values["extend-missing"] && !values.interpreter,
+      "Add support to an existing native-first execution only, without replacing its settings");
+    const [digest,file] = saved.declarations.trimEnd().split("\t");
+    const named = declarationLookup(await Bun.file(file).bytes(),digest);
+    const patched = inherit.patch && declarationLookup(await Bun.file(inherit.patch.path).bytes(),inherit.patch.digest);
+    for (const owner of trial) {
+      assert(!support.includes(owner) && named(owner)?.name===owner,"Duplicate or unknown provider "+owner);
+      const replacement=patched?.(owner);
+      if (replacement) {
+        assert.equal(replacement.name,owner,"Changed class owner");
+        if (evidence) serverOwners=[...serverOwners,owner];
+      }
+      support.push(owner);
+      console.log("Explicit trial",owner,replacement?"patched":"named");
+    }
+  }
   if (values["extend-providers"]) {
     assert(saved && inherit && execution && !values["same-mode"] && !values.smoke && !values["extend-missing"]
       && !values.launcher && !values.library && !values["patched-game"] && !values.interpreter,
       "Extend only the providers of an existing native-first game execution");
     const [digest,file] = saved.declarations.trimEnd().split("\t");
-    const named = declarationLookup(await Bun.file(file).bytes(),digest);
+    const named = declarationLookup(await Bun.file(file).bytes(),digest,true);
     const fields = await verifiedGameFields(saved.libraries,digest);
     const extra = new Set(fieldProviders(saved,named,fields));
-    if (inherit.patch && !install) {
-      const patched = declarationLookup(await Bun.file(inherit.patch.path).bytes(),inherit.patch.digest);
+    const patchPin = evidence ?? inherit.patch;
+    const patched = patchPin && declarationLookup(await Bun.file(patchPin.path).bytes(),patchPin.digest);
+    for (const owner of numericProviders(saved,named,owner=>patched?.(owner))) extra.add(owner);
+    if (patched && !install) {
       for (const c of patchedEnumCandidates(saved,named,patched,new Set(support))) extra.add(c.owner);
       for (const field of fields) {
         if (extra.has(field.owner)) assert(!patched(field.owner),"Unverified replacement for "+field.owner);
       }
     }
     const additions = [...extra].filter(owner=>!support.includes(owner));
-    assert(additions.length || values["server-install"],"No new verified game providers");
+    if (!additions.length && !values["server-install"]) {
+      console.log("No new verified providers. Replaying this pack as an unchanged control.");
+      assert.deepEqual(serverOwners, evidence ? inherit.patch?.owners : []);
+    }
     support.push(...additions);
     console.log("Adding game providers for observed stops",additions);
   }
@@ -256,7 +287,7 @@ await main("pack-blockers", async args => {
     assert(owners.every(name=>entries.has(name+".class") && support.includes(name)), "Missing patch provider");
     assert(owners.length, "No selected classes in patched game");
     patchedGame = {path:patch, digest, owners, ...(evidence && {serverInstall:install,serverEvidence:evidence})};
-    if (inherit?.patch && !values["extend-missing"] && !values["extend-providers"]) assert.deepEqual(patchedGame, inherit.patch, "Changed patched class selection");
+    if (inherit?.patch && !trial && !values["extend-missing"] && !values["extend-providers"]) assert.deepEqual(patchedGame, inherit.patch, "Changed patched class selection");
     console.log("Patched game support", owners);
     await Bun.write(join(out, "patched-game.tsv"), [digest, patch, ...owners].join("\t"));
   }
@@ -319,6 +350,7 @@ await main("pack-blockers", async args => {
   await Bun.write(join(out, "selected.tsv"), selected.join("\n") + "\n");
   const first = saved && values["first-batch"] && firstBatch(saved.rows,saved.errors,values["first-batch"]);
   if (first) await Bun.write(join(out,"first-batch.txt"),first);
+  if (values.local) await Bun.write(join(out,"checkpoint-source.txt"),resume ?? "");
   await step("run isolated constructors", () => probeConstructors(out, !!values.interpreter, values.local));
   const output = await read(out, "attempts.tsv");
   const rows = attempts(output, selected);
@@ -349,7 +381,7 @@ await main("pack-blockers", async args => {
   const totals = progress(report, suppressed);
   const summary = startupSummary(totals, suppressed, focused || values.smoke ? undefined : out);
   const {families} = report;
-  await Bun.write(join(out, "report.json"), JSON.stringify({...report, progress:totals, previousProgress, suppressed, smoke:!!values.smoke,
+  await Bun.write(join(out, "report.json"), JSON.stringify({...report, resumedFrom:resume, progress:totals, previousProgress, suppressed, smoke:!!values.smoke,
     attemptsDigest:sha(output), workersDigest:sha(assignments), initializersDigest:sha(initializers), allAttemptsClean:summary.clean,
     groupSummary, interpreter:!!values.interpreter, execution, support, transformation, patchedGame, initializer:values.initializer,
     focus:values.focus, lane:values.lane, firstBatch:values["first-batch"], firstBatchDigest:first ? sha(first) : undefined,

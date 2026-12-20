@@ -336,7 +336,7 @@ export function enumMember(error: string, lookup: (owner: string) => Declaration
     member.name === name && member.desc === (field ? type : suffix) && (member.access & flags) === flags);
 }
 
-export function declarationLookup(bytes: Uint8Array, expected: string) {
+export function declarationLookup(bytes: Uint8Array, expected: string, code=false) {
   assert.equal(new Bun.CryptoHasher("sha256").update(bytes).digest("hex"), expected, "Changed declaration archive");
   const index = new Map(zipEntries(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength))
     .map(entry => [entry.name, entry] as const));
@@ -344,7 +344,7 @@ export function declarationLookup(bytes: Uint8Array, expected: string) {
   return (owner: string) => {
     const entry = index.get(owner + ".class");
     if (!entry) return;
-    if (!cache.has(owner)) cache.set(owner, parseClass(entry.read(), {code:false}));
+    if (!cache.has(owner)) cache.set(owner, parseClass(entry.read(), {code}));
     return cache.get(owner);
   };
 }

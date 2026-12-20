@@ -45,12 +45,14 @@ export function transitions(pairs: {before:Sample,after:Sample}[]) {
 export function compareWave(pairs:{before:Run, after:Run}[], providerExperiment=false) {
   const controls = pairs.map(({before,after})=>{
     sameInputs(before,after);
-    if (providerExperiment) {
+    const added = after.mode.support.filter(s=>!before.mode.support.includes(s));
+    if (providerExperiment && added.length) {
       assert.equal(before.mode.interpreter,after.mode.interpreter,"Changed execution mode");
       assert.equal(before.mode.execution,after.mode.execution,"Changed execution scope");
       assert.equal(before.mode.enumDigest,after.mode.enumDigest,"Changed transformed enum");
       assert(before.mode.support.every(owner=>after.mode.support.includes(owner)),"Removed support");
-      assert(after.mode.support.length>before.mode.support.length,"Expected added providers");
+      assert.deepEqual(after.mode.support,[...before.mode.support,...added],"Reordered support");
+      assert.equal(new Set(added).size,added.length,"Duplicate provider");
       if (before.mode.patch) {
         assert.equal(before.mode.patch.digest,after.mode.patch?.digest,"Changed patch build");
         assert(before.mode.patch.owners.every(owner=>after.mode.patch?.owners.includes(owner)),"Removed patch");
@@ -60,10 +62,11 @@ export function compareWave(pairs:{before:Run, after:Run}[], providerExperiment=
     const {changed} = compare(before.rows,after.rows,{before:before.errors,after:after.errors});
     const initializerChanges = changed.filter(c=>c.newInit);
     return {base:before.dir,current:after.dir,...losses(before,after),
-      added:after.mode.support.filter(s=>!before.mode.support.includes(s)),
+      added,
       newInitializerCallers:initializerChanges.filter(c=>!c.oldInit?.length && c.newInit?.length).length,
       initializerChanges};
   });
+  if (providerExperiment) assert(controls.some(c=>c.added.length),"Expected added providers in at least one pack");
   const previous = crossPackStops(pairs.map(p=>p.before));
   const current = crossPackStops(pairs.map(p=>p.after));
   const changes = transitions(pairs);
