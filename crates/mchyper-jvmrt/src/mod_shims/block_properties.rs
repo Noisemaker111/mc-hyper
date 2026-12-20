@@ -1404,7 +1404,13 @@ mod tests {
         let supplier = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
         probe.set_object_prop(src, "lootTableSupplier", supplier);
         let block = rt.heap.alloc_instance(ClassId::OBJECT, 0);
-        probe.set_object_prop(block, "properties", JValue::Ref(src));
+        let init = "(Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;)V";
+        loader.invoke_static("net/minecraft/world/level/block/Block", "<init>", init,
+            &[JValue::Ref(block), JValue::Ref(src)], &mut rt).unwrap();
+        for bad in [JValue::Null, sound] {
+            assert!(loader.invoke_static("net/minecraft/world/level/block/Block", "<init>", init,
+                &[JValue::Ref(block), bad], &mut rt).is_err());
+        }
         let copy_of = |loader: &mut ModClassLoader, rt: &mut McRuntime, method: &str| {
             loader
                 .invoke_static(OWNER, method, COPY_ARG, &[JValue::Ref(block)], rt)
