@@ -5,7 +5,11 @@ The [README](README.md#player-acceptance) defines drop-in play and recovery. **N
 ## Headline: original bytecode, not our guesses
 
 <!-- generated:headline (bun tools/land-slice.ts) -->
-PLACEHOLDER
+**External Java/MC call surface run from original bytecode or verified against the Java oracle: 176,201/284,710 (61.9%)**, over the server-side calls ATM10's 468 jars make into the JDK, Minecraft, NeoForge and libraries (one count per distinct method per jar; calls between mods in the pack excluded). Oracle-verified shims: 0.
+
+**Hand-written shims remaining: 2,130.** 1,696 reimplement pure Java whose original bytecode ships in the pack or the JDK, 400 sit at the native boundary, 34 are unmapped. They serve 94,521 of the references above (33.2%). **Hand-written static field values remaining: 5,433** (5,433 stand in for a class whose original initializer ships).
+
+**Invented runtime semantics open: 15/16** ([ledger](docs/invented-semantics.tsv)): `aot-int-div-zero`, `exec-step-budget`, `exec-depth-limit`, `ir-step-budget`, `platform-clinit-best-effort`, `eiie-enum-only`, `static-field-shim-descriptor-tolerant`, `method-shim-descriptor-tolerant`, `string-value-copy`, `string-unknown-field-default`, `native-getfield-default`, `native-putfield-dropped`, `interp-external-field-default`, `getfield-null-not-npe`, `object-tostring-stringify`.
 <!-- /generated:headline -->
 
 The block above is generated at land time by `bun tools/land-slice.ts`; do not edit it by hand. Rerun with `bun tools/reference-coverage.ts` (about 6 s; [reference.json](reference.json) declares the reference). Raise the headline by deleting shims and running the original bytecode, or by proving a native-boundary shim against the Java oracle. A new shim lowers it. The startup, join and play counts below are gates: they must not regress, but they are not the target.
