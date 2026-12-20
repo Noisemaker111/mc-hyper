@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {partition} from "./constructor-lanes";
-import {family as errorFamily, type Attempt} from "./constructor-results";
+import {family as errorFamily, initializerEvents, type Attempt} from "./constructor-results";
 
 // Only compare inputs using the same naming namespace. Do not collapse overloads
 // or treat a registered shim (or a previously seen reference) as execution.
@@ -28,19 +28,68 @@ export function splitInputs(base: string, next: string) {
 }
 
 type Evidence = {inputs:string, rows:Attempt[], errors:string, focused:boolean};
+type RankedStop = {symptom:string, hashes:Set<string>};
+
+function recordCoverage(groups:Map<string,RankedStop>, key:string, symptom:string, hash:string) {
+  if (!groups.has(key)) groups.set(key,{symptom,hashes:new Set()});
+  groups.get(key)!.hashes.add(hash);
+}
+
+// Rank by archives whose entire set of currently observed failures is covered.
+// An archive may reach a new failure once its current observations are resolved.
+function rankWork(groups:RankedStop[]) {
+  const remaining = new Map<string,number>();
+  for (const group of groups)
+    for (const hash of group.hashes) remaining.set(hash, (remaining.get(hash) ?? 0) + 1);
+  const seen = new Set<string>();
+  let open = remaining.size;
+  const work: {symptom:string, affected:number, newlyAffected:number, allObservedCovered:number, stillOpen:number}[] = [];
+  while (groups.length) {
+    const [best] = groups.map((group,index)=>({
+      ...group, index,
+      newlyAffected:[...group.hashes].filter(hash=>!seen.has(hash)).length,
+      allObservedCovered:[...group.hashes].filter(hash=>remaining.get(hash)===1).length,
+    })).sort((a,b)=>b.allObservedCovered-a.allObservedCovered || b.newlyAffected-a.newlyAffected ||
+      b.hashes.size-a.hashes.size || a.symptom.localeCompare(b.symptom));
+    groups.splice(best.index,1);
+    for (const hash of best.hashes) {
+      seen.add(hash);
+      remaining.set(hash,remaining.get(hash)!-1);
+    }
+    open-=best.allObservedCovered;
+    work.push({symptom:best.symptom,affected:best.hashes.size,newlyAffected:best.newlyAffected,
+      allObservedCovered:best.allObservedCovered,stillOpen:open});
+  }
+  return work;
+}
+
+function archiveDetails(run:Evidence) {
+  const rowsByJar = Map.groupBy(run.rows,row=>row.jar);
+  const initializersByJar = Map.groupBy(initializerEvents(run.errors,run.rows),event=>event.row.jar);
+  return [...archives(run.inputs)].map(([hash,path],index)=>{
+    const jar = index+1;
+    const rows = rowsByJar.get(jar) ?? [];
+    const initializers = (initializersByJar.get(jar) ?? []).map(({row,owner,error})=>({caller:row.owner,owner,error}));
+    const attempted = rows.filter(row=>row.status==="failed" || row.status==="returned").length;
+    const outcome = !attempted ? "skipped" : rows.some(row=>row.status==="failed") || initializers.length ? "failed" : "clean";
+    return {jar,archive:path.split(/[\\/]/).at(-1),hash,outcome,attempted,entrypoints:rows,initializers};
+  });
+}
 
 // One archive may fail at several entrypoints or be clean in one environment
 // and fail in another. Retain all observations but count its bytes just once.
-export function crossPackStops(runs:Evidence[]) {
+export function crossPackStops(runs:Evidence[], plan=false) {
   const all = new Set<string>(), tried = new Set<string>(), failed = new Set<string>(), clean = new Set<string>();
   // Preserve descriptors and phase. A single archive may expose several
   // errors, or the same error in more than one environment.
   const byHash = new Map<string,Set<string>>();
   const exact = new Map<string,{hashes:Set<string>,byPack:Set<number>[]}>();
   const groups = new Map<string, {hashes:Set<string>, byPack:Set<number>[], stops:Set<string>}>();
+  const workGroups = new Map<string,RankedStop>();
   const packs = runs.map((run, i)=>{
     assert(!run.focused, "Use unfiltered runs");
-    const hashes = [...archives(run.inputs).keys()];
+    const inputs = archives(run.inputs);
+    const hashes = [...inputs.keys()];
     const jars = partition(run.rows,run.errors);
     let passed = 0, withInitializerErrors = 0;
     for (const hash of hashes) all.add(hash);
@@ -74,6 +123,12 @@ export function crossPackStops(runs:Evidence[]) {
         group.hashes.add(hash);
         group.byPack[i].add(jar);
         group.stops.add(stop);
+        if (plan) {
+          // Exception types without a throwing frame don't identify a shared cause.
+          const independent = /^java exception:/.test(stop);
+          const name = inputs.get(hash)!.split(/[\\/]/).at(-1);
+          recordCoverage(workGroups,independent?key+"\0"+hash:key,independent?`${key} (${name})`:key,hash);
+        }
       }
     }
     return {archives:hashes.length, attempted:jars.size, clean:passed, failed:jars.size-passed, skipped:hashes.length-jars.size,
@@ -89,7 +144,12 @@ export function crossPackStops(runs:Evidence[]) {
   })).sort((a,b)=>b.unique-a.unique || b.sole-a.sole || a.event.localeCompare(b.event));
   const mixed = [...failed].filter(hash=>clean.has(hash)).length;
   return {packs, distinct:{archives:all.size, attempted:tried.size, failedAnywhere:failed.size,
-    cleanWhereAttempted:tried.size-failed.size, bothCleanAndFailed:mixed}, ranked, exactStops};
+    cleanWhereAttempted:tried.size-failed.size, bothCleanAndFailed:mixed}, ranked, exactStops,
+    ...(plan && {plan:{
+      groups:rankWork([...workGroups.values()]),
+      archives:runs.map(archiveDetails),
+    }}),
+  };
 }
 
 export function compareDemand(previous: Iterable<string>, current: Iterable<string>) {

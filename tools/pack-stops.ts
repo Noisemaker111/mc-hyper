@@ -5,18 +5,25 @@ import {parseArgs} from "node:util";
 import {loadRun} from "./lib/constructor-loop";
 import {crossPackStops} from "./lib/pack-reuse";
 
-const {positionals,values} = parseArgs({allowPositionals:true,options:{exact:{type:"boolean"},json:{type:"boolean"}}});
-assert(positionals.length, "pack-stops.ts RUN [RUN ...] [--exact] [--json]");
+const {positionals,values} = parseArgs({allowPositionals:true,options:{
+  exact:{type:"boolean"},plan:{type:"boolean"},json:{type:"boolean"},
+}});
+assert(positionals.length && !(values.exact && values.plan), "pack-stops.ts RUN [RUN ...] [--exact | --plan] [--json]");
 const paths = positionals.map(dir=>resolve(dir));
 assert(new Set(paths).size===paths.length,"Repeated constructor run");
 const runs = await Promise.all(paths.map(loadRun));
-const report = crossPackStops(runs);
+const report = crossPackStops(runs, values.plan);
 if (values.json) {
   console.log(JSON.stringify({paths,...report},null,2));
 } else {
   console.table(report.packs);
   console.log("Distinct archive hashes",report.distinct);
-  if (values.exact) {
+  if (report.plan) {
+    console.log("Affected / newly affected / all observations covered / remaining failures by candidate. Replays can expose later failures.");
+    for (const group of report.plan.groups.slice(0,12))
+      console.log(`${group.affected} / ${group.newlyAffected} / ${group.allObservedCovered} / ${group.stillOpen}  ${group.symptom}`);
+    console.log("Use --plan --json for every archive, entrypoint, initializer and shared symptom.");
+  } else if (values.exact) {
     console.log("Distinct archives, archives with only this observation, exact event, then jar IDs per run.");
     for (const group of report.exactStops)
       console.log(group.unique,group.sole,group.event,group.jars.map(ids=>ids.join(",")||"-").join(" | "));

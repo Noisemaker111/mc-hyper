@@ -53,3 +53,31 @@ test("exact stops separate overloads and initializer failures across all copies"
   expect(exactStops.find(e=>e.event===other)?.sole).toBe(0);
   expect(exactStops.find(e=>e.event==="initializer: Dependency: "+call)?.jars).toEqual([[],[1]]);
 });
+
+test("the plan retains every archive and counts overlap only after both causes are covered",()=>{
+  const c = "c".repeat(64);
+  const inputs = "1\t"+a+"\ta.jar\n2\t"+b+"\tb.jar\n3\t"+c+"\tmods\\c.jar";
+  const row = (jar:number,owner:string,error:string,status=error?"failed":"returned")=>({
+    jar,owner,id:owner,descriptor:"()V",status,error,writes:[],
+  });
+  const method = "method not found: game/Factory.make(I)V";
+  const run = {inputs,rows:[row(1,"A",method),row(2,"B",method),row(3,"C","","filtered")],
+    errors:"1\tA\tLibrary\tbroken",focused:false};
+  const {plan} = crossPackStops([run,{...run,rows:[row(1,"A",method),row(2,"B",method)],errors:""}],true);
+  expect(plan!.groups.map(g=>[g.affected,g.newlyAffected,g.allObservedCovered,g.stillOpen]))
+    .toEqual([[2,2,1,1],[1,0,1,0]]);
+  expect(plan!.archives[0].map(archive=>[archive.archive,archive.outcome,archive.attempted]))
+    .toEqual([["a.jar","failed",1],["b.jar","failed",1],["c.jar","skipped",0]]);
+  expect(plan!.archives[0][0].initializers).toEqual([{caller:"A",owner:"Library",error:"broken"}]);
+  expect(plan!.archives[1][2].entrypoints).toEqual([]);
+});
+
+test("unattributed exception types stay separate work even across matching messages",()=>{
+  const error = "java exception: java/lang/IllegalStateException";
+  const inputs = "1\t"+a+"\ta.jar\n2\t"+b+"\tb.jar";
+  const rows = [1,2].map(jar=>({jar,owner:"A",id:"mod",descriptor:"()V",status:"failed",error,writes:[]}));
+  const run = {inputs,rows,errors:"",focused:false};
+  const {ranked,plan} = crossPackStops([run,run],true);
+  expect(ranked[0].unique).toBe(2);
+  expect(plan!.groups.map(row=>[row.affected,row.allObservedCovered,row.stillOpen])).toEqual([[1,1,1],[1,1,0]]);
+});

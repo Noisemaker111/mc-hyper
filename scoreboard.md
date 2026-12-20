@@ -35,7 +35,7 @@ Sixteen archives occur in both packs, leaving 584 distinct hashes overall. Twent
 bun tools/pack-wave.ts --provider-experiment .runs/constructors-wdvnTR .runs/constructors-IpEtRk .runs/constructors-ocIasV .runs/constructors-4t0EVL
 bun tools/pack-wave.ts .runs/constructors-GqFqbl .runs/constructors-IpEtRk .runs/constructors-fJtCWX .runs/constructors-4t0EVL --require-clean
 bun tools/pack-wave.ts .runs/constructors-IpEtRk .runs/constructors-kcflRy .runs/constructors-4t0EVL .runs/constructors-lySMf8 --require-clean
-bun tools/pack-stops.ts .runs/constructors-kcflRy .runs/constructors-lySMf8 --exact
+bun tools/pack-stops.ts .runs/constructors-kcflRy .runs/constructors-lySMf8 --plan
 ```
 
 The clean-start gate exits 3 for the 241 failures. The exact queue still contains 162 recorded events. Six distinct archives require `ComponentSerialization.CODEC`. The nested and styled text in `compatibility-text-2026-12-20.json` re-encoded to the exact original JSON bytes. The probe separately observed that identical Gson object encodings can produce a false `equals` result in Rust. The trusted stream adapters remain diagnostic because stream accounting and failure behavior are unverified.
