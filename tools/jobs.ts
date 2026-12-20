@@ -1,5 +1,5 @@
 // Committed job recipes: what a timed or CI job runs, as data, so nobody writes a new inline `compute -- bash -c` script
-// per job (STATE.md Stage 0 cause 5). Run one with `bun tools/job.ts <recipe>`, on a quiet machine with
+// per job (docs/HISTORY.md Stage 0 cause 5). Run one with `bun tools/job.ts <recipe>`, on a quiet machine with
 // `compute --need quiet,cpu:16g -- tools/job.sh <recipe>`. Every step is one tool invocation; an A/B is interleaved
 // inside its tool (chunks.ts rounds, bench.ts ab), so rows of one job compare with each other (they share MCHYPER_JOB).
 // The smoke-* recipes are each tool's smallest real case: CI runs them on a bare container (.github/workflows/tools.yml).

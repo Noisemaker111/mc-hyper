@@ -23,6 +23,14 @@ Use explicit unknowns for missing inputs and unresolved behavior. Java reflectio
 
 When a stage fails, trace the earliest divergence that explains it. A failed initializer may be recorded after another one that it triggered. A common exception may have several causes. Keep the exact observations until a discriminating test proves which callers share the same prerequisite.
 
+## Repository checks
+
+- `bun tools/reference-coverage.ts --check` keeps the scoreboard headline from sliding: original-bytecode coverage, hand-written shims and open invented semantics against `tools/reference-baseline.json`.
+- `bun tools/status.ts` shows branch sync, worktrees, unmerged branches, maps and receipts. `bun tools/native-check.ts` runs build, unit tests and clippy (`--clippy` for warnings as errors). `bun tools/job.ts smoke` checks the tools themselves.
+- `bun tools/parity-diff.ts` runs the golden parity diff and guard over `fixtures/golden/`.
+- Gameplay or modpack readiness needs a real unmodified desktop client: `bun tools/real-client-test.ts --help`. A headless probe alone never counts.
+- `hyper-v1` is trunk for the Rust server; `client-v1` is the separate client rendering benchmark branch (`PERF.md`).
+
 ## Ordinary launch loop
 
 Build launch experiments with `cargo build -p mchyper-server --profile iterate` (release optimization without fat LTO, seconds per rebuild) and keep `--release` for shipped binaries and stock timing comparisons. Every `--serve --pack` launch prints `session phase:` lines for discovery, inspection, AOT, content registry, session setup, jar loading, constructors and the initializer sweep. Set `MCHYPER_TRACE_BLOCK_STATES=1` for each constructor's outcome and milliseconds. Check a NeoForge selection against a stock log with `bun tools/neoforge-discovery.ts SERVER --stock-log logs/debug.log`.

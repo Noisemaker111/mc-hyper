@@ -31,7 +31,7 @@ const bindable = (port: number) => new Promise<boolean>((res) => {
 /**
  * RCON client. Every request ends: with the answer, or with a RunFailure when the server exits, the connection closes, or
  * the server is idle and silent for `stallS` (under 5% of a core: hung or frozen; a busy command keeps it alive). Before
- * this a request to a frozen server waited forever while its run held the box lease (STATE.md Stage 0, SIGSTOP replay).
+ * this a request to a frozen server waited forever while its run held the box lease (docs/HISTORY.md Stage 0, SIGSTOP replay).
  */
 export class Rcon {
   private sock: any;

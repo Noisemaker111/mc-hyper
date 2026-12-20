@@ -1,7 +1,7 @@
 // The machine layer: what this machine is (worked out once, in milliseconds) and a preflight every tool runs before the
 // box lease and before any download. Preflight collects every problem it finds and fails with all of them at once,
 // each with its fix, so a fresh VM, a bare container or a worker's worktree fails in seconds naming the cause instead of
-// an hour in (STATE.md Stage 0, root cause 1: each tool used to discover the machine on its own, mid-run).
+// an hour in (docs/HISTORY.md Stage 0, root cause 1: each tool used to discover the machine on its own, mid-run).
 import { existsSync, readFileSync, statfsSync, mkdirSync, readdirSync } from "node:fs";
 import { availableParallelism, hostname, release, totalmem } from "node:os";
 import { createHash } from "node:crypto";

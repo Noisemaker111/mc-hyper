@@ -269,7 +269,7 @@ export class Run {
   machine!: Machine;
   stopping: string | null = null;
   /** Rejects once a signal has stopped every child: main() then finishes the run even if the body awaits something
-   * nothing will ever settle (an unguarded wait on a server that is gone; STATE.md Stage 0 "lock held through a hang"). */
+   * nothing will ever settle (an unguarded wait on a server that is gone; docs/HISTORY.md Stage 0 "lock held through a hang"). */
   readonly interrupted: Promise<never>;
   interrupt!: (e: Error) => void;
   status: "ok" | "failed" | "interrupted" | "preflight" = "ok";

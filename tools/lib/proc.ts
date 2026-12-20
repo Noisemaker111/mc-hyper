@@ -1,5 +1,5 @@
 // Short helper commands (javac, jar, tar, unzip, git) as argv arrays, never shell strings: a Bun shell template with
-// `&&`, `>` or `cd` broke on a Bun update (STATE.md Stage 0) and tools/lib/lint.test.ts now rejects shell operators in
+// `&&`, `>` or `cd` broke on a Bun update (docs/HISTORY.md Stage 0) and tools/lib/lint.test.ts now rejects shell operators in
 // any tools/ template. A failure names the command, its exit code and the end of its stderr.
 import { cpSync, linkSync, mkdirSync, readdirSync, statSync, symlinkSync, readlinkSync, lstatSync } from "node:fs";
 import { join } from "node:path";
@@ -21,7 +21,7 @@ export function execSync(argv: string[], o: ExecOpts = {}): string {
 
 /** Copies a tree as hard links (no extra disk; the files a server rewrites are replaced, not edited in place, or are
  * copied by the caller), falling back to a real copy across filesystems. Never symlinks: NeoForge 21.1 could not read a
- * mod's mixin config through a symlinked mods/ and ATM10 stopped at start (pack.ts, STATE.md Stage 0 cause 4). */
+ * mod's mixin config through a symlinked mods/ and ATM10 stopped at start (pack.ts, docs/HISTORY.md Stage 0 cause 4). */
 export function linkTree(src: string, dst: string) {
   mkdirSync(dst, { recursive: true });
   for (const ent of readdirSync(src, { withFileTypes: true })) {

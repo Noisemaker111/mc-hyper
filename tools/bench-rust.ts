@@ -2,7 +2,7 @@
 // Head-to-head pure-Rust vs stock benchmark receipt harness.
 //   bun tools/bench-rust.ts [--profile release|debug] [--world <region-dir>] [--mods <mods-dir>] [--map <map.jsonl>] [--n <3000>] [--bases <4>] [--chaos-ticks <200>] [--with-scale] [--with-lighting] [--out <receipt.json>] [--json]
 // Builds only the binaries the requested flags need, times each real subsystem cold,
-// parses its real output line, and compares against pinned stock baselines from STATE.md.
+// parses its real output line, and compares against pinned stock baselines (the stock receipts archived in docs/HISTORY.md).
 // Stdout stays at or under 2 KB. Unknown flags exit 2. World and mods paths are explicit CLI flags only.
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";

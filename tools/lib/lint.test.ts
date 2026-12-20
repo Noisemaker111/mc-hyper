@@ -1,4 +1,4 @@
-// Each class of bug from STATE.md Stage 0, made impossible to reintroduce anywhere under tools/ (a fix used to land in
+// Each class of bug from docs/HISTORY.md Stage 0, made impossible to reintroduce anywhere under tools/ (a fix used to land in
 // one file and stay broken next door). Each rule names the incident and the one place that does it right.
 import { test, expect } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";

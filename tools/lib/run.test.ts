@@ -1,4 +1,4 @@
-// The run lifecycle against real processes, one test per incident class in STATE.md Stage 0 (Calcite's bench-common.sh
+// The run lifecycle against real processes, one test per incident class in docs/HISTORY.md Stage 0 (Calcite's bench-common.sh
 // promises the same: one exit path, every child stopped). Fake children are tiny bun scripts so this runs anywhere in
 // seconds; the OOM case needs a systemd user session (dev-box) and is skipped elsewhere.
 import { test, expect, beforeAll } from "bun:test";

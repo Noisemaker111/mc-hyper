@@ -207,7 +207,7 @@ test("computeComparisons calculates world_gen_light_1024 speedups vs vanilla, he
   expect(zero.world_speedup_vs_rust_ref_x).toBeNull();
 });
 
-test("pinned baselines match the STATE.md stock receipts the brief names", () => {
+test("pinned baselines match the recorded stock receipts", () => {
   expect(STOCK_BASELINES.vanilla_boot_ms).toBe(17000);
   expect(STOCK_BASELINES.vanilla_ram_mb).toBe(1100);
   expect(STOCK_BASELINES.atm10_boot_ms).toBe(158000);
