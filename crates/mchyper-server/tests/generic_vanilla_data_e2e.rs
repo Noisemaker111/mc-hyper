@@ -25,7 +25,7 @@ use mchyper_proto::json_nbt::encode_json_bytes_to_network_nbt;
 use mchyper_proto::neoforge_1_21_1::{
     CHANNEL_COMMON_REGISTER, CHANNEL_COMMON_VERSION, CHANNEL_NEOFORGE_FROZEN_REGISTRY,
     CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED, CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_START,
-    CHANNEL_NEOFORGE_NETWORK, CHANNEL_NEOFORGE_REGISTER, FrozenRegistryPayload,
+    CHANNEL_NEOFORGE_NETWORK, CHANNEL_NEOFORGE_REGISTER, ConnectionProtocol, FrozenRegistryPayload,
     FrozenRegistrySyncStartPayload, ModdedNetworkComponent, ModdedNetworkQueryPayload, PacketFlow,
 };
 use mchyper_proto::plugin_channel::CustomPayloadPacket;
@@ -552,6 +552,13 @@ fn login_to_configuration(
     packs.packs
 }
 
+// A client offer alone cannot install a server provider. These positive
+// scenarios explicitly register the channel. The vanilla clients below
+// connect to the same server without negotiating it.
+fn custommod_sync() -> ModdedNetworkComponent {
+    ModdedNetworkComponent::new("custommod:sync", "1", Some(PacketFlow::Clientbound), true)
+}
+
 fn read_all_registries(client: &mut DesktopClient) -> Vec<RegistryDataS2C> {
     let mut packets = Vec::new();
     for _ in 0..11 {
@@ -632,6 +639,7 @@ fn neoforge_client_negotiating_custommod_receives_modded_nbt_vanilla_client_does
         encode_json_bytes_to_network_nbt(soul_edge_json).expect("encode soul_edge json");
 
     let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        mod_payloads: vec![(ConnectionProtocol::Play, custommod_sync())],
         content_registry: Some(Arc::new(registry)),
         ..VanillaSessionConfig::default()
     })
@@ -652,12 +660,7 @@ fn neoforge_client_negotiating_custommod_receives_modded_nbt_vanilla_client_does
 
         let client_query = ModdedNetworkQueryPayload::from_configuration_and_play(
             vec![],
-            vec![ModdedNetworkComponent::new(
-                "custommod:sync",
-                "1",
-                Some(PacketFlow::Clientbound),
-                true,
-            )],
+            vec![custommod_sync()],
         );
         client.send_raw(
             CONFIG_CUSTOM_PAYLOAD_C2S_ID,
@@ -1028,6 +1031,7 @@ fn executed_deferred_register_flows_into_frozen_registry_and_modded_recipe_sync(
     }
 
     let server = VanillaSessionServer::start_with_config(VanillaSessionConfig {
+        mod_payloads: vec![(ConnectionProtocol::Play, custommod_sync())],
         content_registry: Some(Arc::new(registry)),
         mod_jars: vec![mod_jar],
         ..VanillaSessionConfig::default()
@@ -1064,13 +1068,14 @@ fn executed_deferred_register_flows_into_frozen_registry_and_modded_recipe_sync(
                     Some(PacketFlow::Clientbound),
                     true,
                 ),
+                ModdedNetworkComponent::new(
+                    CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED,
+                    "1",
+                    None,
+                    true,
+                ),
             ],
-            vec![ModdedNetworkComponent::new(
-                "custommod:sync",
-                "1",
-                Some(PacketFlow::Clientbound),
-                true,
-            )],
+            vec![custommod_sync()],
         );
         client.send_raw(
             CONFIG_CUSTOM_PAYLOAD_C2S_ID,
@@ -1124,6 +1129,7 @@ fn executed_deferred_register_flows_into_frozen_registry_and_modded_recipe_sync(
             CHANNEL_NEOFORGE_FROZEN_REGISTRY_SYNC_COMPLETED
         );
         assert!(frozen_completed.data.is_empty());
+        client.send_raw(CONFIG_CUSTOM_PAYLOAD_C2S_ID, &frozen_completed.encode());
 
         client.send(&SelectKnownPacksC2S { packs });
         let _packets = read_all_registries(&mut client);
@@ -1165,6 +1171,15 @@ fn executed_deferred_register_flows_into_frozen_registry_and_modded_recipe_sync(
             &brand_payload("vanilla").encode(),
         );
         client.send(&SelectKnownPacksC2S { packs });
+        // A vanilla brand is also used by Fabric. Acknowledge the server's
+        // registration barrier without offering any client mod channels.
+        let registration = client.read_custom();
+        assert_eq!(registration.channel, "minecraft:register");
+        assert_eq!(registration.data, b"fabric:registry/sync/complete");
+        let ping = client.read_raw();
+        assert_eq!(ping.packet_id, 0x05);
+        assert_eq!(ping.payload, 16430876_i32.to_be_bytes());
+        client.send_raw(0x05, &ping.payload);
         let _packets = read_all_registries(&mut client);
         client.send(&AcknowledgeFinishConfiguration);
         read_desktop_play_burst(&mut client, chunk_count);
