@@ -128,3 +128,42 @@ public class MavenOracle {
     assert_eq!(checked, versions.len() * (versions.len() + 1) + ranges.len() * (ranges.len() + 1));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn construction_order_follows_ordering_edges_only() {
+    use crate::dep_graph::{DepOrdering, DepRelation, ModDepEdge, ModNode};
+    let edge = |target: &str, ordering| ModDepEdge { target_id: target.into(), relation: DepRelation::Required, ordering };
+    let node = |id: &str, deps| ModNode { mod_id: id.into(), deps, ..Default::default() };
+    let file = |name: &str, mods: Vec<ModNode>| DiscoveredModFile {
+        file_name: name.into(),
+        kind: ModFileType::Mod,
+        mod_ids: mods.iter().map(|m| m.mod_id.clone()).collect(),
+        mods,
+        module_name: name.into(),
+        path: None,
+        parent: None,
+        nested_bytes: None,
+        ambiguous_copy: false,
+    };
+    let report = NeoForgeDiscovery {
+        files: vec![
+            file("a.jar", vec![node("a", vec![edge("b", DepOrdering::After), edge("c", DepOrdering::None)])]),
+            file("b.jar", vec![node("b", vec![])]),
+            file("c.jar", vec![node("c", vec![edge("missing", DepOrdering::After)])]),
+        ],
+        ..Default::default()
+    };
+    let order = construction_order(&report, Path::new("does-not-exist")).unwrap();
+    let ids: Vec<&str> = order.iter().map(|m| m.mod_id.as_str()).collect();
+    assert_eq!(ids, ["minecraft", "b", "a", "c"]);
+    assert_eq!(order[2].predecessors, ["b"]);
+    assert!(order[3].predecessors.is_empty());
+    let cyclic = NeoForgeDiscovery {
+        files: vec![
+            file("x.jar", vec![node("x", vec![edge("y", DepOrdering::After)])]),
+            file("y.jar", vec![node("y", vec![edge("x", DepOrdering::After)])]),
+        ],
+        ..Default::default()
+    };
+    assert!(construction_order(&cyclic, Path::new("none")).is_err());
+}

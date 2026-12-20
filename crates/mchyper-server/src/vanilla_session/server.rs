@@ -215,7 +215,17 @@ impl VanillaSessionServer {
                 phase.elapsed().as_millis()
             );
         }
-        let _mod_init_receipt = mod_be_ticker.run_loaded_mod_initializers();
+        match &config.neoforge {
+            Some(neoforge) => {
+                mod_be_ticker
+                    .prepare_neoforge(&config.mod_jars, &neoforge.game_dir)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                mod_be_ticker.run_neoforge_mods(&neoforge.order, neoforge.receipts.as_deref());
+            }
+            None => {
+                mod_be_ticker.run_loaded_mod_initializers();
+            }
+        }
         let registered_server_configs = mod_be_ticker.registered_server_configs().to_vec();
         let captured_mod_registries = mod_be_ticker.session_registry_entries();
         let captured_block_states = mod_be_ticker.registered_block_states().clone();

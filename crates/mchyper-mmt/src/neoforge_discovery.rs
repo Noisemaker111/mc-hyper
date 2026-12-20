@@ -56,6 +56,8 @@ pub struct DiscoveredModFile {
     pub file_name: String,
     pub kind: ModFileType,
     pub mod_ids: Vec<String>,
+    /// Declared mods with dependency and ordering edges.
+    pub mods: Vec<crate::dep_graph::ModNode>,
     /// `UniqueModListBuilder.getModId`: first mod ID or module name.
     pub module_name: String,
     /// Root jar on disk, or `None` for a nested jar.
@@ -86,6 +88,8 @@ pub struct NeoForgeDiscovery {
     pub errors: Vec<String>,
     /// Warnings stock FML logs (duplicate identifications, source overrides).
     pub warnings: Vec<String>,
+    /// Mods declared by the launcher's own files (NeoForge universal).
+    pub game_mods: Vec<crate::dep_graph::ModNode>,
 }
 
 impl NeoForgeDiscovery {
@@ -111,6 +115,108 @@ impl NeoForgeDiscovery {
         }
         Ok(out)
     }
+}
+
+/// One mod in stock construction order. FML constructs mods in parallel,
+/// each after its `predecessors` finish; a failed predecessor skips it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderedMod {
+    pub mod_id: String,
+    /// File that declares the mod; `None` for launcher-supplied mods.
+    pub file_name: Option<String>,
+    pub predecessors: Vec<String>,
+}
+
+/// `config/fml.toml` `[dependencyOverrides]`: target -> (`+`/`-`, mod ID).
+fn dependency_overrides(game_dir: &Path) -> Vec<(String, bool, String)> {
+    let Ok(text) = std::fs::read_to_string(game_dir.join("config/fml.toml")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') {
+            inside = line == "[dependencyOverrides]";
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=').filter(|_| inside) else {
+            continue;
+        };
+        let target = key.trim().trim_matches('"').to_owned();
+        for item in value.split(['[', ']', ',']) {
+            let item = item.trim().trim_matches('"');
+            if let Some(dep) = item.strip_prefix('+') {
+                out.push((target.clone(), true, dep.to_owned()));
+            } else if let Some(dep) = item.strip_prefix('-') {
+                out.push((target.clone(), false, dep.to_owned()));
+            }
+        }
+    }
+    out
+}
+
+/// `ModSorter.sort`: ordering edges from `BEFORE`/`AFTER` declarations and
+/// `+` dependency overrides, Kahn's algorithm with file order as priority.
+/// Required dependencies without an ordering add no edge, as in stock.
+pub fn construction_order(report: &NeoForgeDiscovery, game_dir: &Path) -> Result<Vec<OrderedMod>, String> {
+    use crate::dep_graph::DepOrdering;
+    let mut nodes: Vec<(&crate::dep_graph::ModNode, Option<&str>)> = Vec::new();
+    let minecraft = crate::dep_graph::ModNode { mod_id: "minecraft".into(), ..Default::default() };
+    nodes.push((&minecraft, None));
+    nodes.extend(report.game_mods.iter().map(|m| (m, None)));
+    for file in report.files.iter().filter(|f| f.kind == ModFileType::Mod) {
+        nodes.extend(file.mods.iter().map(|m| (m, Some(file.file_name.as_str()))));
+    }
+    let index: HashMap<&str, usize> = nodes.iter().enumerate().map(|(i, (m, _))| (m.mod_id.as_str(), i)).collect();
+    let mut edges: std::collections::BTreeSet<(usize, usize)> = Default::default();
+    for (i, (node, _)) in nodes.iter().enumerate() {
+        for dep in &node.deps {
+            let Some(&j) = index.get(dep.target_id.as_str()) else { continue };
+            if i == j {
+                continue;
+            }
+            match dep.ordering {
+                DepOrdering::Before => edges.insert((i, j)),
+                DepOrdering::After => edges.insert((j, i)),
+                DepOrdering::None => false,
+            };
+        }
+    }
+    for (target, add, dep) in dependency_overrides(game_dir) {
+        if let (true, Some(&t), Some(&d)) = (add, index.get(target.as_str()), index.get(dep.as_str())) {
+            edges.insert((d, t));
+        }
+    }
+    let mut indegree = vec![0usize; nodes.len()];
+    let mut predecessors = vec![Vec::new(); nodes.len()];
+    let mut successors = vec![Vec::new(); nodes.len()];
+    for &(from, to) in &edges {
+        indegree[to] += 1;
+        predecessors[to].push(nodes[from].0.mod_id.clone());
+        successors[from].push(to);
+    }
+    let mut ready: std::collections::BinaryHeap<std::cmp::Reverse<usize>> =
+        (0..nodes.len()).filter(|&i| indegree[i] == 0).map(std::cmp::Reverse).collect();
+    let mut out = Vec::with_capacity(nodes.len());
+    while let Some(std::cmp::Reverse(i)) = ready.pop() {
+        out.push(OrderedMod {
+            mod_id: nodes[i].0.mod_id.clone(),
+            file_name: nodes[i].1.map(str::to_owned),
+            predecessors: std::mem::take(&mut predecessors[i]),
+        });
+        for &next in &successors[i] {
+            indegree[next] -= 1;
+            if indegree[next] == 0 {
+                ready.push(std::cmp::Reverse(next));
+            }
+        }
+    }
+    if out.len() != nodes.len() {
+        let cycle: Vec<&str> = (0..nodes.len()).filter(|&i| indegree[i] > 0).map(|i| nodes[i].0.mod_id.as_str()).collect();
+        return Err(format!("mod ordering cycle among {}", cycle.join(", ")));
+    }
+    Ok(out)
 }
 
 /// The NeoForge server install in `game_dir`: version and universal jar.
@@ -147,6 +253,7 @@ struct Candidate {
     bytes: std::sync::Arc<Vec<u8>>,
     kind: ModFileType,
     mod_ids: Vec<String>,
+    mods: Vec<crate::dep_graph::ModNode>,
     /// First mod's version, or the jar version for files without mods.
     version: ArtifactVersion,
     module_name: String,
@@ -342,17 +449,15 @@ fn read_candidate(
         (None, None, Some(_)) => ModFileType::Library,
         (None, None, None) => return Ok(None),
     };
-    let (mod_ids, version) = match &toml {
+    let (mods, version) = match &toml {
         Some(text) => {
             let mods = crate::dep_graph::parse_mods_toml(&String::from_utf8_lossy(text));
             let version = mods.first().map(|m| m.version.replace("${file.jarVersion}", &jar_version));
-            (
-                mods.into_iter().map(|m| m.mod_id).collect::<Vec<_>>(),
-                version.filter(|v| !v.is_empty()).unwrap_or_else(|| "1".to_owned()),
-            )
+            (mods, version.filter(|v| !v.is_empty()).unwrap_or_else(|| "1".to_owned()))
         }
         None => (Vec::new(), jar_version),
     };
+    let mod_ids: Vec<String> = mods.iter().map(|m| m.mod_id.clone()).collect();
     let module_name = match mod_ids.first() {
         Some(id) => id.clone(),
         None => match jar.read("module-info.class")? {
@@ -370,6 +475,7 @@ fn read_candidate(
         parent,
         kind,
         mod_ids,
+        mods,
         version: ArtifactVersion::parse(&version),
         module_name,
         metadata,
@@ -570,6 +676,7 @@ pub fn discover_neoforge_mods(
     let mut all: Vec<Candidate> = roots;
     all.extend(nested);
     let all = unique(all, &mut report.errors);
+    report.game_mods = all.iter().filter(|c| c.game).flat_map(|c| c.mods.clone()).collect();
     let (mut root_files, nested_files): (Vec<_>, Vec<_>) =
         all.into_iter().filter(|c| !c.game).partition(|c| c.path.is_some());
     root_files.sort_by_key(|c| root_order.get(&c.file_name).copied().unwrap_or(usize::MAX));
@@ -578,6 +685,7 @@ pub fn discover_neoforge_mods(
             file_name: c.file_name,
             kind: c.kind,
             mod_ids: c.mod_ids,
+            mods: c.mods,
             module_name: c.module_name,
             nested_bytes: c.path.is_none().then_some(c.bytes),
             path: c.path,

@@ -443,6 +443,9 @@ pub struct VanillaSessionConfig {
     pub discovered_fabric: bool,
     /// Launch directory supplied to the installed Fabric Loader.
     pub fabric_game_dir: Option<PathBuf>,
+    /// A discovered NeoForge selection: stock construction order replaces
+    /// the unordered constructor pass and the speculative initializer sweep.
+    pub neoforge: Option<NeoForgeSession>,
     /// Directories of jars indexed lazily by `PlatformClassIndex` so
     /// unshimmed sibling mod and platform library classes lift on demand.
     /// Empty by default.
@@ -451,6 +454,16 @@ pub struct VanillaSessionConfig {
     /// `"<ns>/<item>.toml"`) seeded with minimal `b"\n"` defaults during
     /// NeoForge config sync. Real on-disk files always take precedence.
     pub extra_server_configs: Vec<String>,
+}
+
+/// NeoForge launch inputs for [`VanillaSessionConfig::neoforge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeoForgeSession {
+    pub order: Vec<mchyper_mmt::neoforge_discovery::OrderedMod>,
+    /// Server folder mounted read-only as FML's game directory.
+    pub game_dir: PathBuf,
+    /// Where to stream the per-constructor receipt.
+    pub receipts: Option<PathBuf>,
 }
 
 impl Default for VanillaSessionConfig {
@@ -474,6 +487,7 @@ impl Default for VanillaSessionConfig {
             mod_jars: Vec::new(),
             discovered_fabric: false,
             fabric_game_dir: None,
+            neoforge: None,
             platform_lib_dirs: Vec::new(),
             extra_server_configs: Vec::new(),
         }

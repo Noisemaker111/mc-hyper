@@ -15,6 +15,7 @@ mod constructor_probe;
 mod enum_probe;
 mod fabric;
 mod names;
+mod neoforge;
 mod placement;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

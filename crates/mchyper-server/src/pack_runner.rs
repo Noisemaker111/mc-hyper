@@ -1737,6 +1737,8 @@ fn start_dropin_core(
 struct ServerSelection {
     jars: Vec<PathBuf>,
     fabric: bool,
+    /// Stock construction order for a NeoForge selection.
+    order: Option<Vec<mchyper_mmt::neoforge_discovery::OrderedMod>>,
 }
 
 /// Fabric jars when any are installed, otherwise the stock NeoForge
@@ -1747,11 +1749,11 @@ fn discover_server_jars(dir: &Path, cache_dir: &Path) -> Result<ServerSelection,
     let fabric = mchyper_mmt::dep_graph::discover_fabric_server_jars(&mods)
         .map_err(|error| format!("Fabric discovery in {}: {error}", mods.display()))?;
     if !fabric.is_empty() {
-        return Ok(ServerSelection { jars: fabric, fabric: true });
+        return Ok(ServerSelection { jars: fabric, fabric: true, order: None });
     }
-    use mchyper_mmt::neoforge_discovery::{discover_neoforge_mods, neoforge_server_install};
+    use mchyper_mmt::neoforge_discovery::{construction_order, discover_neoforge_mods, neoforge_server_install};
     let Some((version, universal)) = neoforge_server_install(dir) else {
-        return Ok(ServerSelection { jars: Vec::new(), fabric: true });
+        return Ok(ServerSelection { jars: Vec::new(), fabric: true, order: None });
     };
     let mut clock = PhaseClock::start();
     let report = discover_neoforge_mods(&mods, &[universal], &["minecraft"])
@@ -1765,6 +1767,7 @@ fn discover_server_jars(dir: &Path, cache_dir: &Path) -> Result<ServerSelection,
     if !report.errors.is_empty() {
         return Err(format!("NeoForge {version} discovery: {}", report.errors.join("; ")));
     }
+    let order = construction_order(&report, dir).map_err(|error| format!("NeoForge {version} mod sorting: {error}"))?;
     let jars = report
         .materialize(&cache_dir.join("jarjar"))
         .map_err(|error| format!("NeoForge {version} nested jars: {error}"))?;
@@ -1774,7 +1777,7 @@ fn discover_server_jars(dir: &Path, cache_dir: &Path) -> Result<ServerSelection,
         jars.len(),
         report.files.iter().filter(|f| f.path.is_none()).count()
     );
-    Ok(ServerSelection { jars, fabric: false })
+    Ok(ServerSelection { jars, fabric: false, order: Some(order) })
 }
 
 /// Startup stage timings on stderr, so every launch shows where time went.
@@ -1821,7 +1824,7 @@ pub fn start_if_modded_pack(
 fn start_selected_pack(
     dir: &Path,
     options: DropInOptions,
-    discovered: Option<ServerSelection>,
+    mut discovered: Option<ServerSelection>,
 ) -> Result<DropInVanillaSession, String> {
     let multiplayer_visibility = options.multiplayer_visibility;
     let mut clock = PhaseClock::start();
@@ -1973,6 +1976,16 @@ fn start_selected_pack(
         platform_lib_dirs.retain(|path| path != &mods);
     }
     let discovered_fabric = discovered.as_ref().is_some_and(|s| s.fabric);
+    let neoforge = discovered.as_mut().and_then(|s| s.order.take()).map(|order| {
+        crate::vanilla_session::NeoForgeSession {
+            order,
+            game_dir: dir.to_path_buf(),
+            receipts: Some(
+                std::env::var_os("MCHYPER_CONSTRUCTION_RECEIPTS")
+                    .map_or_else(|| cache_dir.join("construction.tsv"), PathBuf::from),
+            ),
+        }
+    });
     let mod_jars = discovered.map_or(options.mod_jars, |s| s.jars);
     let config = VanillaSessionConfig {
         mod_payloads: Vec::new(),
@@ -1995,6 +2008,7 @@ fn start_selected_pack(
         mod_jars: mod_jars.clone(),
         discovered_fabric,
         fabric_game_dir: discovered_fabric.then(|| dir.to_path_buf()),
+        neoforge,
         platform_lib_dirs,
         extra_server_configs,
     };

@@ -3,7 +3,7 @@
 //! jars; copies is `differ` when several parents ship different bytes).
 //!   cargo run -p mchyper-mmt --example neoforge_discovery -- SERVER_DIR [UNIVERSAL_JAR]
 //! The universal jar defaults to the server folder's own NeoForge install.
-use mchyper_mmt::neoforge_discovery::{discover_neoforge_mods, neoforge_server_install};
+use mchyper_mmt::neoforge_discovery::{construction_order, discover_neoforge_mods, neoforge_server_install};
 use std::path::PathBuf;
 
 fn main() {
@@ -23,6 +23,14 @@ fn main() {
             file.sha256().unwrap_or_else(|| "-".into()),
             if file.ambiguous_copy { "differ" } else { "same" }
         );
+    }
+    match construction_order(&report, &dir) {
+        Ok(order) => {
+            for (i, m) in order.iter().enumerate() {
+                eprintln!("order\t{i}\t{}\t{}", m.mod_id, m.predecessors.join(","));
+            }
+        }
+        Err(err) => eprintln!("error\t{err}"),
     }
     for path in &report.service_jars {
         eprintln!("service\t{}", path.display());
