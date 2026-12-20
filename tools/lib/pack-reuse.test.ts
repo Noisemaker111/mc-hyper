@@ -1,5 +1,5 @@
 import {expect,test} from "bun:test";
-import {compareDemand,crossPackStops,splitInputs} from "./pack-reuse";
+import {compareDemand,crossPackStops,firstPackStops,splitInputs} from "./pack-reuse";
 
 const a = "a".repeat(64), b = "b".repeat(64);
 test("same archive across packs and entrypoints counts once without hiding mixed outcomes",()=>{
@@ -52,6 +52,24 @@ test("exact stops separate overloads and initializer failures across all copies"
   expect(exactStops[0]).toEqual({event:call,unique:2,sole:1,jars:[[1,2],[2]]});
   expect(exactStops.find(e=>e.event===other)?.sole).toBe(0);
   expect(exactStops.find(e=>e.event==="initializer: Dependency: "+call)?.jars).toEqual([[],[1]]);
+});
+
+test("first stops use each caller's first initializer event and keep its terminal outcome",()=>{
+  const inputs = `1\t${a}\ta.jar\n2\t${b}\tb.jar`;
+  const row = (jar:number,owner:string,error="")=>({jar,owner,id:owner,descriptor:"()V",
+    status:error?"failed":"returned",error,writes:[]});
+  const first = {inputs,rows:[row(1,"A","terminal"),row(1,"B","other terminal"),row(2,"C")],
+    errors:"1\tA\tDependency\tearliest\n1\tA\tOther\tlater\n2\tC\tDependency\tearliest",focused:false};
+  const second = {...first, rows:[row(1,"A"),row(2,"C","terminal")],errors:""};
+  const report = firstPackStops([first,second]);
+  expect(report.failed).toBe(2);
+  expect(report.withInitializer).toBe(2);
+  expect(report.ranked[0]).toEqual({event:"initializer Dependency: earliest",unique:2,jars:[[1,2],[]]});
+  expect(report.ranked.some(group=>group.event.includes("later"))).toBe(false);
+  expect(report.callers.map(row=>[row.pack,row.caller,row.phase,row.terminal])).toEqual([
+    [0,"A","initializer","terminal"],[0,"B","terminal","other terminal"],
+    [0,"C","initializer",undefined],[1,"C","terminal","terminal"],
+  ]);
 });
 
 test("the plan retains every archive and counts overlap only after both causes are covered",()=>{

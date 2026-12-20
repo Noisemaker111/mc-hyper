@@ -30,6 +30,42 @@ export function splitInputs(base: string, next: string) {
 type Evidence = {inputs:string, rows:Attempt[], errors:string, focused:boolean};
 type RankedStop = {symptom:string, hashes:Set<string>};
 
+export function firstPackStops(runs:Evidence[]) {
+  const groups = new Map<string,{hashes:Set<string>, byPack:Set<number>[]}>();
+  const failed = new Set<string>(), withInitializer = new Set<string>();
+  const callers = runs.flatMap((run, pack)=>{
+    assert(!run.focused, "Use unfiltered runs");
+    const first = new Map<Attempt,{owner:string,error:string}>();
+    for (const {row,owner,error} of initializerEvents(run.errors,run.rows)) {
+      if (!first.has(row)) first.set(row,{owner,error});
+    }
+    const inputs = [...archives(run.inputs)];
+    return run.rows.flatMap(row=>{
+      const initializer = first.get(row);
+      if (!initializer && !row.error) return [];
+      const [hash,path] = inputs[row.jar-1];
+      failed.add(hash);
+      if (initializer) withInitializer.add(hash);
+      const error = initializer?.error ?? row.error;
+      const phase = initializer ? "initializer" : "terminal";
+      // Keep exception categories visible, but callers without a frame do not
+      // provide evidence of one shared failure site.
+      const independent = /^java exception:/.test(error);
+      const event = initializer ? `${phase} ${initializer.owner}: ${error}` : `${phase}: ${error}`;
+      const key = independent ? `${event}\0${hash}` : event;
+      if (!groups.has(key)) groups.set(key,{hashes:new Set(),byPack:runs.map(()=>new Set())});
+      const group = groups.get(key)!;
+      group.hashes.add(hash);
+      group.byPack[pack].add(row.jar);
+      return [{pack,hash,archive:path.split(/[\\/]/).at(-1),caller:row.owner,phase,initializer,
+        terminal:row.error || undefined}];
+    });
+  });
+  const ranked = [...groups].map(([event,g])=>({event:event.split("\0")[0],unique:g.hashes.size,
+    jars:g.byPack.map(ids=>[...ids])})).sort((a,b)=>b.unique-a.unique || a.event.localeCompare(b.event));
+  return {failed:failed.size,withInitializer:withInitializer.size,ranked,callers};
+}
+
 function recordCoverage(groups:Map<string,RankedStop>, key:string, symptom:string, hash:string) {
   if (!groups.has(key)) groups.set(key,{symptom,hashes:new Set()});
   groups.get(key)!.hashes.add(hash);
