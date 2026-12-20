@@ -220,6 +220,45 @@ fn build_jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 #[test]
+fn compact_local_slots_and_float_precision_survive_native_dispatch() {
+    let method = |name, descriptor, code| MethodSpec {
+        access: 0x0009, name, descriptor, max_stack: 4, max_locals: 6, code,
+    };
+    let bytes = build_class("proof/LocalSlots", &[
+        method("second", "(JJ)J", vec![0x20, 0xad]),
+        method("odd", "(ID)D", vec![0x27, 0xaf]),
+        // Store into local 3 with the compact form, reload with the generic form.
+        method("storeLong", "(J)J", vec![0x1e, 0x42, 0x16, 3, 0xad]),
+        method("storeFloat", "(F)F", vec![0x22, 0x46, 0x17, 3, 0xae]),
+        method("divide", "(FF)F", vec![0x22, 0x23, 0x6e, 0xae]),
+        method("divideDouble", "(DD)D", vec![0x26, 0x28, 0x6f, 0xaf]),
+        // bipush 98 includes the fadd opcode as data.
+        method("literal", "()I", vec![0x10, 0x62, 0xac]),
+    ]);
+    use JValue::{I32,I64,F64};
+    let mut loader = ModClassLoader::new();
+    loader.set_native_executor(Box::new(CraneliftClassloaderExecutor::new()));
+    let class = loader.define_class_bytes(&bytes).unwrap();
+    let mut rt = McRuntime::new();
+    for (name, desc, args, expected) in [
+        ("second", "(JJ)J", vec![I64(7), I64(1 << 42)], I64(1 << 42)),
+        ("odd", "(ID)D", vec![I32(5), F64(3.25)], F64(3.25)),
+        ("storeLong", "(J)J", vec![I64(-31)], I64(-31)),
+        ("storeFloat", "(F)F", vec![F64(2.25)], F64(2.25)),
+        ("divide", "(FF)F", vec![F64(1.), F64(10.)], F64(f64::from(0.1f32))),
+        ("divideDouble", "(DD)D", vec![F64(1.), F64(10.)], F64(0.1)),
+        ("literal", "()I", vec![], I32(98)),
+    ] {
+        let before = loader.native_exec_stats();
+        let result = loader.invoke_static(&class, name, desc, &args, &mut rt).unwrap();
+        assert_eq!(result, Some(expected), "{name}");
+        let after = loader.native_exec_stats();
+        assert_eq!(after.1 > before.1, name != "divide", "{name}");
+        assert_eq!(after.2 > before.2, name == "divide", "{name}");
+    }
+}
+
+#[test]
 fn skipped_alias_copy_needs_a_phi_unless_overwritten() {
     let method = |name, tail: &[u8]| {
         // iload_2, ifeq join, iload_1, istore_0. Both parameters

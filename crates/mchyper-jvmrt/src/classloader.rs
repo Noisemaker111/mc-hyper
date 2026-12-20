@@ -344,6 +344,30 @@ fn guest_array_budget_rejects_oversized_shapes_before_writing_the_heap() {
 }
 
 #[test]
+fn float_instructions_round_each_result_without_narrowing_double_operations() {
+    let mut loader = ModClassLoader::new();
+    let mut rt = McRuntime::new();
+    let mut run = |op, left, right| {
+        let mut stack = vec![JValue::F64(left), JValue::F64(right)];
+        loader.exec_arith(op, &mut stack, &mut rt).unwrap();
+        assert_eq!(stack.len(), 1);
+        let JValue::F64(result) = stack[0] else { panic!("expected a floating result") };
+        result
+    };
+    assert_eq!(run(0x62, 16777216.0, 1.0), 16777216.0);
+    assert_eq!(run(0x63, 16777216.0, 1.0), 16777217.0);
+    assert_eq!(run(0x66, -16777216.0, 1.0), -16777216.0);
+    assert_eq!(run(0x67, -16777216.0, 1.0), -16777217.0);
+    let max = f64::from(f32::MAX);
+    assert!(run(0x6A, max, 2.0).is_infinite());
+    assert_eq!(run(0x6B, max, 2.0), max * 2.0);
+    assert_eq!(run(0x6E, 1.0, 10.0), f64::from(0.1f32));
+    assert_eq!(run(0x6F, 1.0, 10.0), 0.1);
+    assert_eq!(run(0x72, -2.0, 1.0).to_bits(), (-0.0f64).to_bits());
+    assert!(run(0x72, 1.0, 0.0).is_nan());
+}
+
+#[test]
 fn mixed_constructor_overloads_never_treat_capacity_as_a_map() {
     let mut loader = ModClassLoader::new();
     let mut rt = McRuntime::new();
@@ -6401,7 +6425,7 @@ impl ModClassLoader {
     fn exec_arith(&mut self, op: u8, stack: &mut Vec<JValue>, rt: &mut McRuntime) -> Result<(), ClassLoadError> {
         if matches!(op, 0x76 | 0x77) {
             let value = pop_f64(stack)?;
-            stack.push(JValue::F64(-value));
+            stack.push(JValue::F64(if op == 0x76 { f64::from(-(value as f32)) } else { -value }));
             return Ok(());
         }
         if matches!(
@@ -6410,12 +6434,25 @@ impl ModClassLoader {
         ) {
             let rhs = pop_f64(stack)?;
             let lhs = pop_f64(stack)?;
-            let value = match op {
-                0x62 | 0x63 => lhs + rhs,
-                0x66 | 0x67 => lhs - rhs,
-                0x6A | 0x6B => lhs * rhs,
-                0x6E | 0x6F => lhs / rhs,
-                _ => lhs % rhs,
+            // Float and double share a stack representation, but Java rounds
+            // each float operation to binary32 before the next instruction.
+            let value = if op & 1 == 0 {
+                let (lhs, rhs) = (lhs as f32, rhs as f32);
+                f64::from(match op {
+                    0x62 => lhs + rhs,
+                    0x66 => lhs - rhs,
+                    0x6A => lhs * rhs,
+                    0x6E => lhs / rhs,
+                    _ => lhs % rhs,
+                })
+            } else {
+                match op {
+                    0x63 => lhs + rhs,
+                    0x67 => lhs - rhs,
+                    0x6B => lhs * rhs,
+                    0x6F => lhs / rhs,
+                    _ => lhs % rhs,
+                }
             };
             stack.push(JValue::F64(value));
             return Ok(());
