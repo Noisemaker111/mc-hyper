@@ -1,6 +1,12 @@
 # MC Hyper server and Java runtime
 
-Run existing Java Edition mods on a Rust server. The player test is a change made in Horizon that survives restart, reconnect and reopening the save in stock. Follow [one registered block](NORTH_STAR.md#one-block-across-three-repositories) across the three repositories.
+Run existing Java Edition mods on a Rust server. The player test is a change made in Horizon that survives restart, reconnect and reopening the save in stock. Use [one registered block](NORTH_STAR.md#one-block-across-three-repositories) as an acceptance check. Plan implementation by [shared capabilities across packs](docs/compatibility-workflow.md).
+
+## Build reusable compatibility
+
+- Start with the exact game, mappings, side, loader build, transformed classes, libraries and archive hashes. Names and paths locate candidates. Never derive a registry ID, behavior, side, dependency, provider or success from a filename, package, field spelling or folder. Follow the actual metadata, class files and stock observations. Keep missing or conflicting evidence explicit.
+- Prefer running the original bytecode. Lower recurring instruction patterns only with state, exception and callback comparisons. Generate repeated data from verified Java references in MMT. Use a narrow host binding for external state. Never add pack-specific dispatch or treat a missing provider as null, empty or successful.
+- Start from saved reports. Use `bun tools/pack-stops.ts RUN_A RUN_B --json` for distinct affected archive hashes and `bun tools/pack-reuse.ts MODS_A MODS_B SHARED_NAMESPACE` for static demand after verifying both mappings. Rank the earliest shared cause and retain a different pack as a control. Recheck full populations, initializer errors and individual registration losses. Record unknowns separately from failures.
 
 ## Choose the owner
 

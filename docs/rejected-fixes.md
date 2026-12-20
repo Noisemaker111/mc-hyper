@@ -1,6 +1,8 @@
 # Rejected Fixes & Dead Ends (MC Hyper)
 
-Do not re-propose or re-implement any item below (`invalidate/ground.ts` checks every plan against this file):
+Do not re-propose or re-implement the items below. Use the [compatibility workflow](compatibility-workflow.md) when evaluating alternatives. Keep a failing control for each rejected shortcut.
+
+**Deriving behavior from names.** A field called `MINEABLE_WITH_AXE` resolves to `minecraft:mineable/axe`. NeoForge's `NUGGETS_IRON` uses `c:nuggets/iron`. Lowercasing, splitting on underscores or borrowing a namespace invents identities. Read the initialized value or execute the provider. A path prefix such as `client/` cannot establish distribution either. Inspect the loader metadata.
 
 1. **Embedded JVM / JNI runtime bridge for the Rust server (2026-12-15):** Jon locked the server architecture to 100% pure Rust, zero JVM at runtime. Do not build an in-process HotSpot host or keep extending `-javaagent:mc-hyper.jar` as the main architecture (existing `agent/` stays archived as reference/parity baseline only).
 2. **Mod-specific, game-version-specific, or class-name-hardcoded rules:** Every finder, fix family, and AOT optimization must match bytecode/IR/JDK contracts structurally (`tools/lib/map.test.ts` fails on any mod or game name).

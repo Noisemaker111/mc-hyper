@@ -92,7 +92,9 @@ async function run(out: string, interpreter: boolean) {
   }});
 }
 
-export async function probeConstructors(out: string, interpreter: boolean) {
+export async function probeConstructors(out: string, interpreter: boolean, local = false) {
+  // A different host can change JDK platform properties and filesystem semantics.
+  if (local) return run(out, interpreter);
   const compute = process.platform === "win32" && Bun.which("compute");
   if (!compute) {
     if (process.platform === "win32") console.warn("Compute is missing from PATH. Running constructors locally under the Windows job guard.");

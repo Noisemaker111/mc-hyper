@@ -2,6 +2,10 @@
 
 A player should be able to open an existing Java Edition pack, join a friend and change the world together. After a restart, both should find their builds and inventory intact. The long-term target spans Java Edition versions and loaders. Each supported combination needs its own evidence.
 
+## How support carries across packs
+
+The unit of implementation is a shared Java, loader or game behavior. The unit of acceptance is a player journey. The [compatibility workflow](docs/compatibility-workflow.md) connects them. Use the compiler and interpreter for the original code, generate versioned data from original providers and give each external service one tested implementation. A new pack should supply inputs and test cases. It should never require a list of exceptions keyed by mod name.
+
 ## One block across three repositories
 
 Consider a mod that adds a switch. A model in a jar tells us how the switch could look. The mod's initialization code determines whether the switch exists at all.

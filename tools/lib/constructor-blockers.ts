@@ -1,9 +1,33 @@
 import {partition} from "./constructor-lanes";
-import {compare, type Attempt} from "./constructor-results";
+import {compare, initializerEvents, type Attempt} from "./constructor-results";
 
 type Observations = {rows:Attempt[], errors:string};
 type Member = {name:string, desc:string, access:number};
 type Lookup = (name:string) => {name:string, fields:Member[], methods:Member[]} | undefined;
+type EnumLookup = (name:string) => {name:string, access:number, superName:string|null, methods:Member[]} | undefined;
+
+// Narrow experiment for an executable enum whose original loader patch
+// added an instance method. Never treat the declaration as a working call.
+export function patchedEnumCandidates(run:Observations, named:EnumLookup, patch:EnumLookup, excluded:Set<string>) {
+  const events = [...run.rows.filter(r=>r.status==="failed").map(row=>({row,error:row.error})),
+    ...initializerEvents(run.errors,run.rows)];
+  const hits = new Map<string,{owner:string, jars:Set<number>}>();
+  for (const {row,error} of events) {
+    const match = /^method not found: ([^.:\s]+)\.([^:(<>]+)(\(.*)$/.exec(error);
+    if (!match) continue;
+    const [,owner,name,desc] = match;
+    if (excluded.has(owner)) continue;
+    const base = named(owner), replacement = patch(owner);
+    if (!base || !replacement || ![base,replacement].every(c=>
+      c.name===owner && (c.access&0x4000)!==0 && c.superName==="java/lang/Enum")) continue;
+    const exact = (m:Member)=>m.name===name && m.desc===desc;
+    if (base.methods.some(exact) || !replacement.methods.some(m=>
+      exact(m) && (m.access & (0x0001|0x0008|0x0100|0x0400))===0x0001)) continue;
+    if (!hits.has(error)) hits.set(error,{owner,jars:new Set()});
+    hits.get(error)!.jars.add(row.jar);
+  }
+  return [...hits].map(([error,{owner,jars}])=>({error,owner,jars:[...jars]}));
+}
 
 // Evidence of a declaration only. Inherited members, initialization order
 // and the availability of other providers need independent execution checks.

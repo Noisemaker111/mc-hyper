@@ -2,7 +2,9 @@
 
 The player test is an existing installation that can join, craft, place a registered block, restart, reconnect and reopen in stock with the same inventory, position and block state. Use disposable copies. Isolated constructor results decide where to work. Only the player test establishes compatibility.
 
-## Replay the 228 remaining jars in two batches
+Start with the [cross-pack workflow](compatibility-workflow.md). The saved groups below reproduce an earlier comparison. Recompute current failures from complete receipts before assigning work. Pass `--local` to `pack-blockers.ts` to keep a Windows reference on the same host when testing platform behavior.
+
+## Reproduce the historical 228-jar comparison
 
 Keep the original assignments even if a failure changes. The 456 attempted jars in constructors-rQTLUI split into 228 clean controls, 161 jars in the first four groups and 67 in the next four. A jar's first terminal failure takes precedence over initializer errors. All its entrypoints stay together. Group names describe the symptom used for scheduling. Use bytecode and independent Java calls to identify the underlying cause.
 

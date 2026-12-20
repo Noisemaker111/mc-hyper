@@ -1,5 +1,33 @@
 # Pack compatibility work order
 
+Use the [compatibility workflow](compatibility-workflow.md) for new inputs. The observations below refer to local, read-only pack copies. Recompute the queue from current receipts before scheduling work.
+
+## Cross-pack startup evidence
+
+Both Windows runs use Minecraft 1.21.1, Microsoft JDK 21.0.13 and native-first execution with the same 26 selected support names. Each pack keeps its own ordered libraries. The ATM10 experiment includes a pinned transformed enum and selected client-patched classes. The second pack uses its server libraries and the named game without that transformation. Compare each row against its own baseline. Differences between rows cannot establish the effect of a loader version.
+
+| Installation | Demand index | Baseline → current | Clean jars / attempted | No attempt | Initializer errors by jar | Registration writes |
+| --- | --- | --- | --- | --- | --- | --- |
+| ATM10, NeoForge 21.1.268 | demand-c2Bd90 | constructors-lSClV0 → constructors-wdvnTR | 243 → 245 / 456 | 38 of 494 | 21 → 23 | 26,831 → 27,011 |
+| Second pack, NeoForge 21.1.233 | demand-9bslYv | constructors-CryFVA → constructors-ocIasV | 44 → 48 / 99 | 7 of 106 | 3 → 5 | 1,135 → 1,674 |
+
+Neither comparison lost a return, clean start or prior registration. Both clean-start checks failed. Each has one returning call with a recorded initializer failure. Changed terminal observations without clean startup affected 12 and 10 jars respectively. Writes include partial work. The ATM10 skips comprise 20 jars without a selected entry and 18 with only filtered entries. All seven second-pack skips lacked a selected entry.
+
+The two verified manifests share 16 identical archives. Among the other 90 second-pack jars, 17,157 of 19,414 distinct references to Java, Minecraft and NeoForge members also occurred in ATM10. They account for 344,312 of 347,670 static sites. The count uses owner, name and descriptor. It includes fields and bootstrap references and says nothing about execution order, reflection or dynamic frequency. Different bytes can still be different versions of the same mod.
+
+Across 584 distinct archive hashes, 539 had an attempted entrypoint. Clean results rose from 276 to 282. The remaining 257 have a recorded failure somewhere. No hash was clean in one pack and failed in the other. Use `bun tools/pack-stops.ts .runs/constructors-wdvnTR .runs/constructors-ocIasV --json` to recover the overlapping symptoms, exact errors and jar IDs.
+
+The stock capture enumerated 552 tag fields on 16 holders. It verifies actual registry and location identities. The runtime removed the guessed NeoForge tag table and executes loader providers when available. Java fixture replay compiled-NEfVRD matched 252 calls on the interpreter, native-first path and Horizon, including the tag identity trace and rejection of its altered result. It contains zero isolated stock integer calls. Live asset resolution, tag membership after data-pack loading, multiplayer and stock save recovery remain unverified.
+
+## Next shared work in dependency order
+
+1. **Select actual loader patches.** Four distinct archives recorded a missing `DyeColor.getTag()` during item tag initialization. A focused ATM10 experiment using the pinned replacement removed both initializer failures, with one clean caller and one remaining callback failure. Verify the second installation's loader output independently. MMT owns the reference and the server owns executable selection. Check a missing or altered patch, shadowing, all earlier clean callers and preservation of writes before activation.
+2. **Resolve shared codecs.** Six archives stop at the text component codec and five at the vector codec. Trace the first missing producer and compare real decoding, encoding, registry lookup and malformed input in Java. Keep lifecycle dependencies separate from codec construction. An empty codec cannot satisfy this test.
+3. **Generate typed block properties.** Five archives stop on four property fields on one owner. Capture type, allowed values, ordering, aliases and invalid assignments through MMT and check both runtimes. A matching field name alone gives none of those semantics.
+4. **Exercise collection identity.** Five archives request the same component-aware item set factory. Use stock comparisons with equal items, changed components, different counts, removal and reinsertion. Preserve ordering and equality when executing the original bytecode. Trace generic Object lookup failures by receiver before grouping them with this work.
+
+After every integration re-run the affected journeys and complete comparisons. The [drop-in acceptance checks](../NORTH_STAR.md#drop-in-acceptance) remain the release criteria. The following earlier plans and populations are retained for reproduction.
+
 ## Reference population and limits
 
 The initial census below is historical. For the expanded 456-jar population see the replay results at the end.

@@ -96,7 +96,7 @@ export function summarize(rows: Attempt[], jarCount: number) {
 
 // A tolerated platform failure may be unrelated to the terminal error.
 // Report it separately, including when the constructor returned normally.
-function initializerEvents(text: string, rows: Attempt[]) {
+export function initializerEvents(text: string, rows: Attempt[]) {
   const byCaller = new Map(rows.map(row => [row.jar + "\t" + row.owner, row]));
   assert.equal(byCaller.size, rows.length, "Duplicate constructor");
   return text.split(/\r?\n/).filter(Boolean).map(line => {

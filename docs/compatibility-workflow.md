@@ -1,0 +1,52 @@
+# Building compatibility across packs
+
+The deliverable is an unchanged Java Edition installation that opens, joins and recovers its world. Use an actual player action to decide what to measure. Implement the shared behavior that explains the failure. A mod name belongs in evidence and test inputs, never in execution rules.
+
+## What counts as evidence
+
+| Question | Evidence to keep | Common error |
+| --- | --- | --- |
+| Which classes are selected? | Loader descriptors, side, dependency constraints, selected nested jars, transformations, exact class bytes | Guessing from a folder, filename, package, mod ID or a match in a different build |
+| What is referenced? | Owner, name, descriptor, call kind, calling archive hash and naming namespace | Treating an API list as a list of working features |
+| What does a member mean? | Original implementation and independent Java observations of inputs, return, state, order, identity and exceptions | Lowercasing a field, synthesizing a path or accepting a plausible default |
+| Did startup work? | Complete per-entrypoint attempts, initializer errors, writes and skips on unchanged inputs | Combining subsets, dropping previous successes, or calling a changed error a fix |
+| Can the player use it? | Real launch, join, actions and observed recovery in both products and stock | Substituting construction, ping, a model or a tick that returned early |
+
+Use explicit unknowns for missing inputs and unresolved behavior. Java reflection, dynamic loading, callbacks, native services, data packs and network state can change the calls a mod makes. A finite set of installed archives gives a reproducible inventory of observed demand. It cannot bound all future mods.
+
+## Work in dependency order
+
+1. **Resolve providers.** Verify the game version, mappings, loader build, side, JDK, ordered libraries, archives, configuration, MMT revision and data fingerprints. Capture a read-only input index. Run the original loader selector when multiple versions or nested providers compete. Compare transformed bytes before diagnosing a missing member. Preserve conflicting or absent providers as explicit failures.
+2. **Link and execute.** Match descriptors, inheritance and actual receiver storage. Run original JVM bytecode through the interpreter. Lower proven instruction and control-flow patterns in the compiler. Decide fallback before entering a frame. Preserve earlier writes, exceptions, callbacks and initialization order. Never retry a partially executed method through another path.
+3. **Supply external behavior.** For repeated immutable data, generate the complete supported family from a pinned MMT Java capture. Check the exact registry, values, aliases and identity through a second lookup. For mutable services, define ownership, lifetime, isolation and failure rules once. Compare an independent caller, an invalid input and a changed provider. Keep game and loader builds separate.
+4. **Integrate the session.** Verify lifecycle events, ordered registrations, ID assignment and handshake before exercising assets, rendering, simulation and inventory. Require a state change and a visible result. Exercise remove, replacement, missing provider and throwing initialization. Then restart and reconnect using a disposable save. Reopen a copy with the original Java installation and compare the world and inventory.
+
+When a stage fails, trace the earliest divergence that explains it. A failed initializer may be recorded after another one that it triggered. A common exception may have several causes. Keep the exact observations until a discriminating test proves which callers share the same prerequisite.
+
+## Repeatable work queue
+
+Start in the server checkout with `bun tools/product.ts`. Use the same MMT checkout for both products. Keep packs and original saves read-only. Reserve a desktop, build directory, checkout and writable save for one writer each.
+
+1. Index each unchanged installation once with `bun tools/api-demand.ts MODS`. After verifying the mapping namespace for both, run `bun tools/pack-reuse.ts MODS_A MODS_B SHARED_NAMESPACE`. This reuses MMT's archive cache and removes byte-identical jars before recomputing the second pack's demand. Its namespace argument records the operator's verified mapping choice. It does not remap names. The report includes references to Java, Minecraft and NeoForge packages, including fields and bootstrap sites. The site counts are static occurrences, never execution frequencies.
+2. Establish a complete baseline for each pack using [the constructor plan](constructor-plan.md). Supply the actual libraries and declarations. Never borrow another pack's enum proof, transformed classes or support claim. Use `--local` to reproduce host-specific behavior on the reference OS. Identify skipped entries with `bun tools/constructor-coverage.ts RUN --require-no-unknown`. Save the counts of all archives, attempted jars, calls, returns with initialization errors, clean jars, writes and skipped jars.
+3. Run `bun tools/pack-stops.ts RUN_A RUN_B --json`. The report counts each archive hash once per symptom across all runs. The jar IDs in each group follow input run order. It flags binaries with mixed outcomes across environments. Overlapping groups must never be added together. Trace the exact errors and initializer history in the source receipts. Prefer a prerequisite with many independent callers, a reliable reference and a cheap proof. Keep another pack as a transfer test.
+4. Write down the shared hypothesis, counterexample, provider hashes, owner, smallest comparison, expected state change and stop condition. Split independent work only after defining the shared interfaces. Each editor gets a separate worktree and build output. The lead integrates and verifies all populations.
+5. For each baseline, use a focused probe first, then run the complete comparison below. Keep the OS, ordered inputs, execution settings and selection equal within each pair. If a provider or setting changes, record that as a separate experiment. Treat an incomplete run as interrupted. Keep the clean-start gate red while failures remain.
+
+```powershell
+bun tools/pack-blockers.ts INDEX --local --compare BASE --same-mode
+bun tools/constructor-loop.ts BASE CURRENT --require-no-loss
+bun tools/constructor-blockers.ts BASE CURRENT --json
+bun tools/constructor-loop.ts CURRENT --require-clean
+bun tools/pack-stops.ts CURRENT_A CURRENT_B
+```
+
+For a missing method in a loader-patched enum, run `bun tools/patch-probe.ts CURRENT`. The probe checks both terminal and initializer errors, exact descriptors, enum metadata and an added public instance method in the pinned patch. It excludes already selected classes and the separately transformed enum. Use `--replay INDEX --local` for a focused experiment. This changes the executable providers. Keep the result separate from the full baseline. A missing proof, a different build or an unrelated declaration cannot authorize the substitution.
+
+Any lost return, clean start or registration requires investigation before promotion. Review new initializer errors and writes from partial failures. Re-rank after integration. Do not close a group merely because the first error moved. A valid removal of an invented success still needs an explicit record and a real replacement provider.
+
+## Regenerate, verify and publish
+
+For stock tables, run `bun tools/mmt-oracle.ts compiled-proof --stacks --capture-tables`. Inspect the generated values and the exact provider before updating server data. Run `bun tools/mmt-oracle.ts compiled-proof --stacks` against the result. The JVM reference, interpreter and native-first replay must agree and reject altered results. The separate [pack evidence](pack-compatibility.md) records what has actually been tried.
+
+Commit each repository separately. Refresh the Horizon mirror from the verified server revision, including any new table. Run `bun ../mc-client-hyper/tools/hyper/sync-dispatch.ts --check` and `bun tools/mmt-oracle.ts dispatch-proof COMPILED_RUN`. Check remotes before publishing. The last acceptance gate is [drop-in play and recovery](../NORTH_STAR.md#drop-in-acceptance). A constructor success rate always needs its denominator and cannot substitute for this gate.

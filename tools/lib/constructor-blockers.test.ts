@@ -1,9 +1,22 @@
 import {expect,test} from "bun:test";
-import {blockerReport,gameDeclaration} from "./constructor-blockers";
+import {blockerReport,gameDeclaration,patchedEnumCandidates} from "./constructor-blockers";
 import {attempts} from "./constructor-results";
 
 const owner = "net/minecraft/Example";
 const api = "method not found: "+owner+".make(I)V";
+test("only patch-added public enum bodies qualify, including failures hidden by a return",()=>{
+  const rows=attempts("1\tA\tm\t()V\treturned\t\t\n2\tB\tn\t()V\tfailed\t"+api+"\t",["1\tA","2\tB"]);
+  const run={rows,errors:"1\tA\tLibrary\t"+api+"\n1\tA\tOther\t"+api};
+  const type=(access=1,desc="(I)V")=>()=>({name:owner,access:0x4000,superName:"java/lang/Enum",methods:[{name:"make",desc,access}]});
+  const base=type(1,"(J)V");
+  const candidate=patchedEnumCandidates(run,base,type(),new Set());
+  expect(candidate).toHaveLength(1);
+  expect(candidate[0].jars.sort()).toEqual([1,2]);
+  for (const other of [base,type(9),type(0x401),type(0x101),()=>undefined,()=>({...type()(),access:0})])
+    expect(patchedEnumCandidates(run,base,other,new Set())).toEqual([]);
+  expect(patchedEnumCandidates(run,type(),type(),new Set())).toEqual([]);
+  expect(patchedEnumCandidates(run,base,type(),new Set([owner]))).toEqual([]);
+});
 const named = (name:string) => name===owner ?
   {name,fields:[],methods:[{name:"make",desc:"(I)V",access:8}]} : undefined;
 
