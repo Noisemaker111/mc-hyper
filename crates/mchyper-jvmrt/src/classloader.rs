@@ -889,7 +889,7 @@ fn cp_utf8(cp: &[CpEntry], index: u16) -> Result<String, ClassLoadError> {
     }
 }
 
-fn cp_class_name(cp: &[CpEntry], index: u16) -> Result<String, ClassLoadError> {
+pub(crate) fn cp_class_name(cp: &[CpEntry], index: u16) -> Result<String, ClassLoadError> {
     match cp.get(usize::from(index)) {
         Some(CpEntry::Class { name_index }) => cp_utf8(cp, *name_index),
         slot => Err(invalid(format!(
@@ -912,7 +912,7 @@ fn cp_name_and_type(cp: &[CpEntry], index: u16) -> Result<(String, String), Clas
 
 /// Resolves a field/method/interface-method reference pool entry to
 /// `(class name, member name, descriptor)`.
-fn cp_member_ref(cp: &[CpEntry], index: u16) -> Result<(String, String, String), ClassLoadError> {
+pub(crate) fn cp_member_ref(cp: &[CpEntry], index: u16) -> Result<(String, String, String), ClassLoadError> {
     let (class_index, nat_index) = match cp.get(usize::from(index)) {
         Some(CpEntry::Fieldref {
             class_index,

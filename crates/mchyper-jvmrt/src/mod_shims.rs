@@ -23,6 +23,7 @@ mod location_methods;
 mod logger_identity;
 mod logging_markers;
 mod mod_metadata;
+mod netty_maps;
 mod path_operations;
 mod payload_type;
 mod platform_properties;
@@ -8817,6 +8818,7 @@ fn register_default_mod_shims_with_state(
     });
     logger_identity::register(loader, &state, &mut count);
     logging_markers::register(loader, &state, &mut count);
+    netty_maps::register(loader, &state, &mut count);
     for (field, relative) in [
         ("CONFIGDIR", "config"),
         ("DEFAULTCONFIGSDIR", "defaultconfigs"),
@@ -11057,10 +11059,13 @@ fn register_pack4_shims(
             let old = st.maps.get_mut(&handle.0).and_then(|map| map.remove(&key));
             Ok(Some(old.unwrap_or(JValue::Null)))
         });
-        reg(loader, state, count, owner, "putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
+        reg_ctx(loader, state, count, owner, "putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", move |loader, state, rt, args| {
             let handle = recv_handle(args)?;
             let key_value = args.get(1).copied().unwrap_or(JValue::Null);
             let value = args.get(2).copied().unwrap_or(JValue::Null);
+            if owner == "java/util/concurrent/ConcurrentHashMap" && (is_null_value(key_value) || is_null_value(value)) {
+                return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
+            }
             let mut st = lock(state);
             let key = key_of(rt, &st, key_value);
             let existing = st.maps.get(&handle.0).and_then(|map| map.get(&key)).copied();
