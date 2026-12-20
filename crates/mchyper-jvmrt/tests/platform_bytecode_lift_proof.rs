@@ -419,20 +419,45 @@ fn real_service_loader_matches_selected_jdk() {
 import java.util.*;
 public class ServiceCalls {
     public enum Scope { WORLD, LOCAL }
+    @java.lang.annotation.Inherited
     @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
     public @interface Setting {
+        String[] aliases() default {};
+        double minimum() default -3.5;
+        float factor() default 1.25f;
+        long limit() default 5000000000L;
         String name() default "";
         boolean enabled() default true;
         Scope scope() default Scope.WORLD;
         Class<?> type() default Service.class;
     }
+    @Setting(aliases={"old","legacy"}, minimum=0.25)
+    public static class Parent { static { made++; } }
+    public static class Child extends Parent {}
+    @Setting public interface Marked {}
+    public static class Implements implements Marked {}
     @Setting private int amount = 73;
     @Setting(name="custom", enabled=false, scope=Scope.LOCAL, type=String[].class) public String title = "original";
     public static int fields() throws ReflectiveOperationException {
+        var setting = Child.class.getAnnotation(Setting.class);
+        if (setting == null || setting != Parent.class.getDeclaredAnnotation(Setting.class)) return -11;
+        if (Child.class.getDeclaredAnnotation(Setting.class) != null || !Child.class.isAnnotationPresent(Setting.class)) return -12;
+        if (Implements.class.isAnnotationPresent(Setting.class) || made != 0) return -13;
+        if (setting.minimum() != 0.25 || setting.factor() != 1.25f || setting.limit() != 5000000000L) return -14;
+        String[] aliases = setting.aliases();
+        aliases[0] = "changed";
+        if (!setting.aliases()[0].equals("old") || !aliases[1].equals("legacy")) return -15;
+        try { Child.class.getAnnotation(null); return -16; } catch (NullPointerException ok) {}
+        List<Object> list = new ArrayList<>();
+        list.add(0,"b"); list.add(0,"a"); list.add(2,null);
+        try { list.add(-1,"bad"); return -17; } catch (IndexOutOfBoundsException ok) {}
+        try { list.add(4,"bad"); return -18; } catch (IndexOutOfBoundsException ok) {}
+        if (list.size()!=3 || !list.get(0).equals("a") || !list.get(1).equals("b") || list.get(2)!=null) return -19;
         ServiceCalls obj = ServiceCalls.class.getConstructor().newInstance();
         var count = ServiceCalls.class.getDeclaredField("amount");
         count.setAccessible(true);
         var a = count.getAnnotation(Setting.class);
+        if (!count.isAnnotationPresent(Setting.class) || a.aliases().length != 0 || a.minimum() != -3.5) return -20;
         if (!a.name().isBlank() || !a.enabled() || a.annotationType() != Setting.class) return -1;
         if ((int)count.get(obj) != 73) return -2;
         obj.amount = 81;
@@ -503,6 +528,10 @@ public class ServiceCalls {
     let classes = [
         "ServiceCalls",
         "ServiceCalls$Setting",
+        "ServiceCalls$Parent",
+        "ServiceCalls$Child",
+        "ServiceCalls$Marked",
+        "ServiceCalls$Implements",
         "ServiceCalls$Scope",
         "ServiceCalls$First",
         "ServiceCalls$Second",
