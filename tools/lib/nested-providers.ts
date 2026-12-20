@@ -345,8 +345,14 @@ export function buildProviderIndex(sources: readonly JarSource[], opts: { maxDep
           const desc = resolve(cf);
           if (desc !== undefined)
             return { status: "found", owner, member: { kind: member.kind, name: member.name, desc }, declaringOwner: cur, via, location: cl };
-          if (cf.superName) queue2.push({ owner: cf.superName, via: [...via, cf.superName] });
-          for (const iface of cf.interfaces) queue2.push({ owner: iface, via: [...via, iface] });
+          if (member.kind === "field") {
+            // JVMS 5.4.3.2. Exhaust each direct interface before the superclass.
+            const parents = [...cf.interfaces, ...(cf.superName ? [cf.superName] : [])];
+            queue2.unshift(...parents.map(owner => ({ owner, via: [...via, owner] })));
+          } else {
+            if (cf.superName) queue2.push({ owner: cf.superName, via: [...via, cf.superName] });
+            for (const iface of cf.interfaces) queue2.push({ owner: iface, via: [...via, iface] });
+          }
         }
       }
     }

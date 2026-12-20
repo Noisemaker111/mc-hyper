@@ -2803,11 +2803,13 @@ impl ModClassLoader {
         {
             return Ok(encode_jvalue_bits(value));
         }
-        if self.classes.contains_key(&owner) && !self.initialized.contains(&owner) {
-            self.ensure_initialized(&owner, rt)?;
-        }
-        if let Some(value) = self.get_static(&owner, &name) {
-            return Ok(encode_jvalue_bits(value));
+        if let Some(declaring) = self.static_owner(&owner, &name, &descriptor) {
+            if !self.initialized.contains(&declaring) {
+                self.ensure_initialized(&declaring, rt)?;
+            }
+            if let Some(value) = self.statics.get(&(declaring, name.clone())) {
+                return Ok(encode_jvalue_bits(*value));
+            }
         }
         if let Some(value) = self.resolve_static_field_shim(&owner, &name, &descriptor, rt) {
             return Ok(encode_jvalue_bits(value));
@@ -2829,7 +2831,8 @@ impl ModClassLoader {
         };
         let _ = rt;
         let value = decode_bits_jvalue(&descriptor, val_bits);
-        if (self.static_owner(&owner, &name, &descriptor).is_none()
+        let declaring = self.static_owner(&owner, &name, &descriptor);
+        if (declaring.is_none()
             || self.platform_loaded.contains(&owner))
             && self
                 .static_field_shims
@@ -2839,7 +2842,7 @@ impl ModClassLoader {
             self.resolved_static_fields
                 .insert((owner.clone(), name.clone(), descriptor), value);
         }
-        self.set_static(&owner, &name, value);
+        self.set_static(declaring.as_deref().unwrap_or(&owner), &name, value);
     }
 
     /// Resolves a constant-pool index against the defining class.
@@ -3857,15 +3860,32 @@ impl ModClassLoader {
         None
     }
 
-    fn static_owner(&self, class_name: &str, field_name: &str, descriptor: &str) -> Option<String> {
-        for owner in self.chain_top_down(class_name).into_iter().rev() {
-            if let Some(class) = self.classes.get(&owner)
-                && class
-                    .fields
-                    .iter()
-                    .any(|f| f.is_static && f.name == field_name && f.descriptor == descriptor)
-            {
-                return Some(owner);
+    fn static_owner(&mut self, class_name: &str, field_name: &str, descriptor: &str) -> Option<String> {
+        // JVMS 5.4.3.2: search direct superinterfaces recursively before
+        // the superclass. Loading a declaration must not initialize it.
+        // Keep an unloaded symbolic owner eligible for exact host bindings.
+        let class = self.classes.get(class_name)?;
+        let matches = |f: &&FieldMeta| f.name == field_name && f.descriptor == descriptor;
+        if let Some(field) = class.fields.iter().find(matches) {
+            return field.is_static.then(|| class_name.to_owned());
+        }
+        let enqueue = |pending: &mut Vec<String>, c: &LoadedClass| {
+            if let Some(parent) = &c.super_name && parent != "java/lang/Object" {
+                pending.push(parent.clone());
+            }
+            pending.extend(c.interfaces.iter().rev().cloned());
+        };
+        let mut pending = Vec::new();
+        enqueue(&mut pending, class);
+        let mut visited = BTreeSet::from([class_name.to_owned()]);
+        while let Some(current) = pending.pop() {
+            if !visited.insert(current.clone()) { continue; }
+            self.ensure_class_loaded(&current);
+            if let Some(c) = self.classes.get(&current) {
+                if let Some(field) = c.fields.iter().find(matches) {
+                    return field.is_static.then_some(current);
+                }
+                enqueue(&mut pending, c);
             }
         }
         None
