@@ -30,6 +30,7 @@ mod platform_properties;
 mod public_fields;
 mod reflected_factory;
 pub(crate) mod reflected_fields;
+mod registry_codecs;
 mod registry_holders;
 mod registry_set_builder;
 mod service_loader;
@@ -4567,6 +4568,7 @@ fn register_default_mod_shims_with_state(
     public_fields::register(loader, &state, &mut count);
     reflected_factory::register(loader, &state, &mut count);
     reflected_fields::register(loader, &state, &mut count);
+    registry_codecs::register(loader, &state, &mut count);
     registry_holders::register(loader, &state, &mut count);
     sound_events::register(loader, &state, &mut count);
     registry_set_builder::register(loader, &state, &mut count);
@@ -8442,6 +8444,16 @@ fn register_default_mod_shims_with_state(
         let saved = st.boot_properties.ok_or_else(|| "missing VM startup properties".to_owned())?;
         loader.set_static("jdk/internal/misc/VM", "savedProps", JValue::Ref(saved));
         Ok(None)
+    });
+    // Java caches this at VM startup. Changing the public property must
+    // not change a later Writer.newLine() or the identity of this String.
+    reg_ctx(loader, &state, &mut count, "java/lang/System", "lineSeparator", "()Ljava/lang/String;", |loader, state, rt, _| {
+        let mut st = lock(state);
+        system_properties(loader, &mut st, rt)?;
+        let separator = st.boot_properties.and_then(|saved| st.maps.get(&saved.0))
+            .and_then(|values| values.get(&string_key("line.separator"))).copied()
+            .ok_or_else(|| "missing startup line separator".to_owned())?;
+        Ok(Some(separator))
     });
     reg_ctx(loader, &state, &mut count, "java/lang/System", "setProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", |loader, state, rt, args| {
         if is_null_value(args[0]) {
