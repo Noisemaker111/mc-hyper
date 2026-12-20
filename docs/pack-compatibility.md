@@ -85,6 +85,14 @@ For the next comparison, start with the following observed dependencies. The gro
 3. Four jars have both InnocuousThread initialization failures and a null Cleaner receiver. Trace construction first, then prove cleanup occurs exactly once. Count those four once. Four separate ProcessEnvironment failures occur during initialization. Avoid exposing the host environment to pack code.
 4. Three callers cannot copy properties from bare block handles. Capture the source field values, registry identities and behavior callbacks before attempting copies. Verify a newly constructed modded block and a built-in block separately. The stock copy tests are controls for this work.
 
+### Final formatting replay
+
+The full Windows replay constructors-lSClV0 used the same two batches and Windows runner after the remaining formatting patch. All three previously affected jars reached a different error. The next stops were version discovery, a missing registry key and list selection with a random source. The registry caller added 758 entries before failing. All 26,073 entries from constructors-grim8b survived, bringing the total to 26,831. All 243 clean jars stayed clean. The strict startup check still failed with 214 failed calls in 213 jars. Coverage stayed at 456 of 494 archives.
+
+The same compiled Java caller checked the order of color and decoration changes, preserved receiver identity, replacement, reset and null behavior on stock Java and in both runtime products. The installed Style implementation must run outside the shared host lock. The independent missing-provider control must fail instead of inventing an empty style.
+
+Run `bun tools/constructor-blockers.ts .runs/constructors-rQTLUI .runs/constructors-lSClV0 --json` for per-caller evidence and unique jar IDs for each direct game declaration. Of the original 228 affected jars, 15 became clean, 34 changed their stopping error and 179 kept the same stop. Of the remaining 213, 89 have at least one exact declaration match across 59 signatures and 43 declaring classes. A declaration alone does not establish that its initialization, dependencies or downstream calls work. The report keeps initializer observations separate and rejects changed settings and lost baseline successes.
+
 ### What the controls separated
 
 * Configuration reads in constructors-CvpiM9 and constructors-4nqybn had different outcomes under native and interpreted execution. For a Java float of 1.5 the former formatted a non-number. The bytecode compiler doubled the index of the second long argument on the path to Math.multiplyHigh. The decimal test now requires actual native hits and checks both paths. Single-precision arithmetic rounds after each instruction in the interpreter. Methods that need that rounding enter the interpreter before executing any native instructions. In constructors-T5aLtH the two installed callers reached an unfreeze operation and a block tag instead.
