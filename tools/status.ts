@@ -55,7 +55,7 @@ export interface StatusReport {
   maps: MapCorpusSummary[];
   recentResults: ResultReceipt[];
   packs: string[];
-  recipes: { timed: string[]; smoke: string[]; util: string[] };
+  recipes: { timed: string[]; util: string[] };
 }
 
 export const WORKTREE_WARN_THRESHOLD = 4;
@@ -186,8 +186,7 @@ export function collectStatus(root = ROOT): StatusReport {
 
   const recipeNames = Object.keys(RECIPES);
   const timed = recipeNames.filter((k) => RECIPES[k].quiet);
-  const smoke = recipeNames.filter((k) => k.startsWith("smoke-"));
-  const util = recipeNames.filter((k) => !RECIPES[k].quiet && !k.startsWith("smoke-"));
+  const util = recipeNames.filter((k) => !RECIPES[k].quiet);
 
   return {
     root,
@@ -205,7 +204,7 @@ export function collectStatus(root = ROOT): StatusReport {
     maps: summarizeMapDir(join(root, "map")),
     recentResults: summarizeResultsDir(join(root, "results"), 5),
     packs: Object.keys(manifest.packs),
-    recipes: { timed, smoke, util },
+    recipes: { timed, util },
   };
 }
 
@@ -248,7 +247,7 @@ export function formatStatus(s: StatusReport): string {
 
   lines.push("", `Pinned packs: ${s.packs.join(", ") || "none"}`);
   lines.push(`Timed recipes (compute --need quiet,cpu:16g -- tools/job.sh <r>): ${s.recipes.timed.join(", ")}`);
-  lines.push(`Utility / smoke: ${s.recipes.util.join(", ")} | ${s.recipes.smoke.join(", ")}`);
+  lines.push(`Utility: ${s.recipes.util.join(", ")}`);
   return lines.join("\n");
 }
 

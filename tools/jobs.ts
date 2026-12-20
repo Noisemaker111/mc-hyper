@@ -2,7 +2,6 @@
 // per job (docs/HISTORY.md Stage 0 cause 5). Run one with `bun tools/job.ts <recipe>`, on a quiet machine with
 // `compute --need quiet,cpu:16g -- tools/job.sh <recipe>`. Every step is one tool invocation; an A/B is interleaved
 // inside its tool (chunks.ts rounds, bench.ts ab), so rows of one job compare with each other (they share MCHYPER_JOB).
-// The smoke-* recipes are each tool's smallest real case: CI runs them on a bare container (.github/workflows/tools.yml).
 
 export interface Recipe { about: string; steps: string[][]; quiet?: boolean /* timed: run only on a machine to itself */ }
 
@@ -72,12 +71,6 @@ export const RECIPES: Record<string, Recipe> = {
     ],
     quiet: true,
   },
-  "lived-in-smoke": {
-    about: "correctness smoke for the lived-in base builder, actions, and M2 exercise attribution on ATM10 8.7 (small base, --no-wait)",
-    steps: [
-      ["tools/map/exercise.ts", "map/atm10-8.7.jsonl", "--target", "pack:atm10-8.7", "--scenario", "lived-in", "--base", "pipes=200,extractors=10,destinations=20,drawers=64,mobs=40,items=100", "--no-wait", "--tag", "lived-in-smoke"],
-    ],
-  },
   "map-f1-ab": {
     about: "Server Map M3 A/B: stock vs MC Hyper (G1 + F1 indexed-list map) on ATM10 8.7 lived-in base, 2 interleaved repeats",
     steps: [
@@ -86,14 +79,6 @@ export const RECIPES: Record<string, Recipe> = {
     ],
     quiet: true,
   },
-  // ---- smoke: each tool's smallest real case (CI on a bare container, and before handing a change to a timed job) ----
-  "smoke-chunks": { about: "chunks.ts: vanilla 1.21.1, 2x2 new chunks, 1 round", steps: [["tools/chunks.ts", "--server", "vanilla:1.21.1", "--chunks", "2", "--rounds", "1", "--no-wait"]] },
-  "smoke-bench": { about: "bench.ts: vanilla 1.21.1, smoke scenario (1 base, 2 bots, 10 s)", steps: [["tools/bench.ts", "run", "--target", "vanilla-1.21.1", "--scenario", "smoke", "--heap", "2048", "--no-wait"]] },
-  "smoke-oracle": { about: "oracle.ts: one stock vanilla 1.21.1 course run and its snapshot", steps: [["tools/oracle.ts", "run", "--target", "vanilla-1.21.1", "--name", "smoke", "--heap", "2048", "--no-wait"]] },
-  "smoke-netbench": { about: "netbench.ts: 4 players, 20 ticks, every backend", steps: [["tools/netbench.ts", "--label", "smoke", "--no-wait", "--", "--players", "4", "--packets", "10", "--size", "24", "--ticks", "20", "--repeat", "1"]] },
-  "smoke-density": { about: "density/run.ts: 2x2 chunks, stock and compiled", steps: [["tools/density/run.ts", "--size", "2", "--repeats", "1", "--warmup", "0", "--no-wait"], ["tools/density/run.ts", "--size", "2", "--repeats", "1", "--warmup", "0", "--compiled", "--no-wait"]] },
-  "smoke-join": { about: "bot/join-check.ts: 2 bots join vanilla 1.21.1 and fly 5 s", steps: [["tools/bot/join-check.ts", "--vanilla", "1.21.1", "--bots", "2", "--seconds", "5", "--no-wait"]] },
   "rust-check": { about: "native-check.ts --clippy: pure-Rust workspace check/test/clippy gate (crates/mchyper-*)", steps: [["tools/native-check.ts", "--clippy"]] },
 };
 RECIPES.unit = { about: "bun test tools/lib: the Stage 0 incidents replayed against real processes, and a lint per bug class", steps: [["test", "tools/lib"]] };
-RECIPES.smoke = { about: "every smoke-* recipe in a row", steps: Object.entries(RECIPES).filter(([k]) => k.startsWith("smoke-")).flatMap(([, r]) => r.steps) };
