@@ -8,6 +8,7 @@
 //! runtime heap as usual.
 
 pub mod block_entity_level;
+pub mod block_entity_save;
 mod block_properties;
 mod class_initialization;
 mod class_loading;
@@ -47,6 +48,8 @@ mod string_construction;
 mod system_streams;
 mod thread_groups;
 mod voxel_shapes;
+
+pub use state_properties::PlacementState;
 
 #[cfg(test)]
 fn oracle_source(name: &str) -> String {
@@ -7832,6 +7835,10 @@ fn register_default_mod_shims_with_state(
     reg(loader, &state, &mut count, "net/minecraft/world/level/block/entity/BlockEntity", "getBlockState", "()Lnet/minecraft/world/level/block/state/BlockState;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let mut st = lock(state);
+        let supplied = object_prop_get(&st, handle, "block_entity_state");
+        if !is_null_value(supplied) {
+            return Ok(Some(supplied));
+        }
         let pos = st.block_entity_positions.get(&handle.0).copied().unwrap_or(JValue::Null);
         st.block_states.entry(handle.0).or_insert_with(|| BlockStateData { block: pos, air: true, props: Vec::new() });
         Ok(Some(alloc_block_state(rt, &mut st, pos, true, Vec::new())))
@@ -8243,7 +8250,10 @@ fn register_default_mod_shims_with_state(
         let handle = recv_handle(args)?;
         let pos = args.get(2).copied().unwrap_or(JValue::Null);
         let _ = rt;
-        lock(state).block_entity_positions.insert(handle.0, pos);
+        let mut st = lock(state);
+        st.block_entity_positions.insert(handle.0, pos);
+        set_object_prop(&mut st, handle, "block_entity_type", args.get(1).copied().unwrap_or(JValue::Null));
+        set_object_prop(&mut st, handle, "block_entity_state", args.get(3).copied().unwrap_or(JValue::Null));
         Ok(None)
     });
 

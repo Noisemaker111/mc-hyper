@@ -738,7 +738,21 @@ fn negative_controls_fail_closed_and_ignore_malformed_entries() {
     );
     assert_eq!(std::fs::read(&mca_path).expect("read"), baseline_bytes);
 
-    // 4. Malformed entries inside `block_entities` do not panic.
+    // A complete newly serialized entity can supply its own raw tags.
+    let mut raw = NbtCompound::new();
+    raw.insert("id", NbtTag::String("fixture:machine".to_owned()));
+    raw.insert("x", NbtTag::Int(1));
+    raw.insert("y", NbtTag::Int(64));
+    raw.insert("z", NbtTag::Int(1));
+    raw.insert("CustomProgress", NbtTag::Int(8));
+    let new = BlockEntityRecord::from_compound(&raw).unwrap();
+    for _ in 0..2 {
+        flush_block_entities_cow(&region_dir, std::slice::from_ref(&new)).unwrap();
+    }
+    let loaded = BlockEntityStore::load_from_region_dir(&region_dir, usize::MAX).unwrap();
+    assert_eq!(loaded.get(new.pos), Some(&new));
+
+    // Malformed entries inside `block_entities` do not panic.
     let mut bad_root = NbtCompound::new();
     bad_root.insert(
         "block_entities",

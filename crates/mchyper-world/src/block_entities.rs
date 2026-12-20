@@ -64,6 +64,13 @@ pub struct BlockEntityRecord {
     pub raw_compound: NbtCompound,
 }
 
+impl BlockEntityRecord {
+    /// Projects a serialized block entity while keeping every custom tag.
+    pub fn from_compound(compound: &NbtCompound) -> Option<Self> {
+        parse_block_entity_compound(compound)
+    }
+}
+
 /// Summary receipt returned by [`flush_block_entities_cow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BeFlushReceipt {
@@ -502,8 +509,9 @@ fn read_int_tag(tag: Option<&NbtTag>) -> Option<i32> {
 /// Surgically flushes updated block entities back to `.mca` files using
 /// Copy-On-Write: untouched chunks copy their raw compressed bytes verbatim,
 /// only targeted chunks are decompressed and patched at matching `(x, y, z)`
-/// entries (updating `Items`, `Energy`, and `Fluid` while keeping every other
-/// custom tag bit-identical), and `.mca` files are written atomically via
+/// entries. An update preserves custom fields already on disk. A new record
+/// can be inserted if its complete serialized compound matches its identity
+/// and coordinates. The `.mca` files are written atomically via
 /// `r.<rx>.<rz>.mca.tmp.<pid>` + `sync_all` + `fs::rename`.
 pub fn flush_block_entities_cow(
     region_dir: &Path,
@@ -767,16 +775,31 @@ fn apply_block_entity_updates_to_chunk_nbt(
 ) -> Result<usize, BlockEntityError> {
     let data_version = data_version_of(root);
     let list = find_block_entity_list_mut(root)?;
+    if !list.items.is_empty() && list.element_type != 10 {
+        return Err(BlockEntityError::InvalidNbt {
+            field: "block_entities".to_owned(), reason: "expected a list of compounds".to_owned(),
+        });
+    }
     for &update in updates {
-        let Some(entry) = list.items.iter_mut().find_map(|item| {
+        let entry = list.items.iter_mut().find_map(|item| {
             let NbtTag::Compound(compound) = item else {
                 return None;
             };
             (parse_block_pos(compound) == Some(update.pos)).then_some(compound)
-        }) else {
-            return Err(BlockEntityError::BlockEntityNotFound { pos: update.pos });
-        };
-        patch_block_entity_compound(entry, update, data_version);
+        });
+        if let Some(entry) = entry {
+            patch_block_entity_compound(entry, update, data_version);
+        } else {
+            if !matches!(update.raw_compound.get("id"), Some(NbtTag::String(id)) if *id == update.id)
+                || parse_block_pos(&update.raw_compound) != Some(update.pos)
+            {
+                return Err(BlockEntityError::BlockEntityNotFound { pos: update.pos });
+            }
+            let mut entry = update.raw_compound.clone();
+            patch_block_entity_compound(&mut entry, update, data_version);
+            list.element_type = 10;
+            list.items.push(NbtTag::Compound(entry));
+        }
     }
     Ok(updates.len())
 }

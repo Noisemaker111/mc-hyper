@@ -6962,6 +6962,7 @@ fn handle_play_frame(
                 let mut hotbar_slot_sync: Option<ContainerSetSlotS2C> = None;
                 let mut peer_writers: Vec<PeerWriter> = Vec::new();
                 if let Ok(mut guard) = state.lock() {
+                    let mut new_entity = None;
                     if let Some(eid) = conn.entity_id
                         && let Some(player) = guard.survival.players.get(&eid)
                     {
@@ -6997,19 +6998,23 @@ fn handle_play_frame(
                         }
                         if let Some((block_name, state_id, count)) = candidate {
                             let yaw = guard.peers.get(&eid).map_or(0.0, |peer| peer.rotation[0]);
-                            let selected_state = if conn.block_state_table.lookup_modded_range(&block_name).is_some() {
-                                guard.mod_be_ticker.placement_properties(&block_name, yaw)
-                                    .map_err(|error| error.to_string())
-                                    .and_then(|props| match props {
-                                        None => Ok(state_id),
-                                        Some(props) => conn.block_state_table.mod_state_id(&block_name, &props)
-                                            .ok_or_else(|| "placement state is outside the registered domain".to_owned()),
-                                    })
-                            } else {
-                                Ok(state_id)
-                            };
-                            let placed = match selected_state {
-                                Ok(id) => id,
+                            let placement = (|| -> Result<_, String> {
+                                if conn.block_state_table.lookup_modded_range(&block_name).is_none() {
+                                    return Ok((state_id, None));
+                                }
+                                let selected = guard.mod_be_ticker.placement_state(&block_name, yaw)?;
+                                let placed = match &selected {
+                                    None => state_id,
+                                    Some(state) => conn.block_state_table.mod_state_id(&block_name, &state.properties)
+                                        .ok_or_else(|| "placement state is outside the registered domain".to_owned())?,
+                                };
+                                let entity = guard.mod_be_ticker.new_block_entity_record(
+                                    &block_name, selected.map(|state| state.object), target_be_pos,
+                                )?;
+                                Ok((placed, entity))
+                            })();
+                            let (placed, entity) = match placement {
+                                Ok(placement) => placement,
                                 Err(error) => {
                                     eprintln!("placement of {block_name} at {target_be_pos:?} failed: {error}");
                                     drop(guard);
@@ -7020,6 +7025,7 @@ fn handle_play_frame(
                             };
                             placed_block_name = block_name;
                             placed_state_id = placed;
+                            new_entity = entity;
                             let player = guard.survival.players.get_mut(&eid).expect("held candidate has a player");
                             let remaining = count.saturating_sub(1);
                             let wire_slot = i16::try_from(36 + held_idx).unwrap_or(36);
@@ -7057,22 +7063,20 @@ fn handle_play_frame(
                             .map(|p| p.writer.clone())
                             .collect();
                     }
-                }
-                apply_block_change(
-                    state,
-                    &conn.current_dimension,
-                    target_wire_pos,
-                    placed_state_id,
-                );
-                if settings.save_world {
-                    record_block_mutation(
-                        state,
-                        &conn.current_dimension,
-                        block_mutation(&conn.block_state_table, target_be_pos, &placed_block_name, placed_state_id),
-                    );
-                }
-                if let Ok(mut guard) = state.lock() {
-                    if !placed_block_name.starts_with("minecraft:") {
+                    let dim = &conn.current_dimension;
+                    guard.blocks_by_dim.entry(dim.clone()).or_default().insert(target_wire_pos, placed_state_id);
+                    guard.block_changes += 1;
+                    if settings.save_world {
+                        queue_block_mutation(&mut guard, dim,
+                            block_mutation(&conn.block_state_table, target_be_pos, &placed_block_name, placed_state_id),
+                        );
+                    }
+                    if let Some(record) = new_entity {
+                        guard.block_entities_by_dim.entry(dim.clone()).or_default().insert(record);
+                        if settings.save_world {
+                            guard.dirty_be_by_dim.entry(dim.clone()).or_default().insert(pos_key(target_be_pos));
+                        }
+                    } else if !placed_block_name.starts_with("minecraft:") {
                         let _ = guard
                             .mod_be_ticker
                             .attach_matching_target_for_block(target_be_pos, &placed_block_name);
@@ -7647,18 +7651,18 @@ fn record_block_mutation(
     mutation: BlockMutation,
 ) {
     if let Ok(mut guard) = state.lock() {
-        if let Some(md) = guard.multi_dim.as_mut()
-            && let Some(dim_state) = md.dimension_mut(dim)
-            && let Some(col) = dim_state.chunks.get_mut(&mutation.pos.chunk())
-        {
-            apply_mutation_to_loaded_chunk(col, &mutation);
-        }
-        guard
-            .pending_mutations_by_dim
-            .entry(dim.clone())
-            .or_default()
-            .push(mutation);
+        queue_block_mutation(&mut guard, dim, mutation);
     }
+}
+
+fn queue_block_mutation(guard: &mut VanillaState, dim: &DimensionId, mutation: BlockMutation) {
+    if let Some(md) = guard.multi_dim.as_mut()
+        && let Some(dim_state) = md.dimension_mut(dim)
+        && let Some(col) = dim_state.chunks.get_mut(&mutation.pos.chunk())
+    {
+        apply_mutation_to_loaded_chunk(col, &mutation);
+    }
+    guard.pending_mutations_by_dim.entry(dim.clone()).or_default().push(mutation);
 }
 
 fn has_coordinator_region_layout(world_dir: &Path) -> bool {

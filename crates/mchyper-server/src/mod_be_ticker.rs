@@ -15,6 +15,7 @@ mod constructor_probe;
 mod enum_probe;
 mod fabric;
 mod names;
+mod placement;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -295,22 +296,6 @@ impl ModBeTicker {
     /// block supplier and its `createBlockStateDefinition` + `registerDefaultState`.
     pub fn registered_block_states(&self) -> &BTreeMap<String, ModdedBlockStateLayout> {
         &self.runtime.registered_block_states
-    }
-
-    pub(crate) fn placement_properties(
-        &mut self,
-        name: &str,
-        yaw: f32,
-    ) -> Result<Option<Vec<(String, String)>>, mchyper_jvmrt::classloader::ClassLoadError> {
-        let Some((&block, _)) = self.runtime.direct_blocks.iter().find(|(_, id)| *id == name) else {
-            return Ok(None);
-        };
-        self.shim_probe.placement_properties(
-            &mut self.loader,
-            &mut self.runtime,
-            ObjHandle(block),
-            yaw,
-        )
     }
 
     /// Instantiates `@Mod` entrypoints first (matching real NeoForge JVM
