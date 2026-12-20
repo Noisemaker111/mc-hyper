@@ -1726,30 +1726,78 @@ fn start_dropin_core(
     options: DropInOptions,
 ) -> Result<DropInVanillaSession, String> {
     let selection = if options.mod_jars.is_empty() {
-        Some(discover_server_jars(dir)?)
+        Some(discover_server_jars(dir, &pack_cache_dir(dir, options.aot_cache_dir.clone()))?)
     } else {
         None
     };
     start_selected_pack(dir, options, selection)
 }
 
-fn discover_server_jars(dir: &Path) -> Result<Vec<PathBuf>, String> {
+/// Jars the installed loader would select, and whether they are Fabric's.
+struct ServerSelection {
+    jars: Vec<PathBuf>,
+    fabric: bool,
+}
+
+/// Fabric jars when any are installed, otherwise the stock NeoForge
+/// selection for a NeoForge server install (nested jars are written to the
+/// cache, never into the server folder). Stock loading errors stop the launch.
+fn discover_server_jars(dir: &Path, cache_dir: &Path) -> Result<ServerSelection, String> {
     let mods = dir.join("mods");
-    mchyper_mmt::dep_graph::discover_fabric_server_jars(&mods)
-        .map_err(|error| format!("Fabric discovery in {}: {error}", mods.display()))
+    let fabric = mchyper_mmt::dep_graph::discover_fabric_server_jars(&mods)
+        .map_err(|error| format!("Fabric discovery in {}: {error}", mods.display()))?;
+    if !fabric.is_empty() {
+        return Ok(ServerSelection { jars: fabric, fabric: true });
+    }
+    use mchyper_mmt::neoforge_discovery::{discover_neoforge_mods, neoforge_server_install};
+    let Some((version, universal)) = neoforge_server_install(dir) else {
+        return Ok(ServerSelection { jars: Vec::new(), fabric: true });
+    };
+    let report = discover_neoforge_mods(&mods, &[universal], &["minecraft"])
+        .map_err(|error| format!("NeoForge {version} discovery in {}: {error}", mods.display()))?;
+    for path in &report.service_jars {
+        eprintln!("neoforge discovery: launcher service not executed: {}", path.display());
+    }
+    for warning in &report.warnings {
+        eprintln!("neoforge discovery: {warning}");
+    }
+    if !report.errors.is_empty() {
+        return Err(format!("NeoForge {version} discovery: {}", report.errors.join("; ")));
+    }
+    let jars = report
+        .materialize(&cache_dir.join("jarjar"))
+        .map_err(|error| format!("NeoForge {version} nested jars: {error}"))?;
+    println!(
+        "neoforge discovery: {version} selected {} files ({} nested)",
+        jars.len(),
+        report.files.iter().filter(|f| f.path.is_none()).count()
+    );
+    Ok(ServerSelection { jars, fabric: false })
+}
+
+fn pack_cache_dir(dir: &Path, requested: Option<PathBuf>) -> PathBuf {
+    requested.unwrap_or_else(|| {
+        let default = PathBuf::from(".runs/aot-cache");
+        if path_is_inside(&default, dir) || absolutize_lexical(&default) == absolutize_lexical(dir) {
+            // Operators normally launch from inside the server folder.
+            std::env::home_dir().unwrap_or_default().join(".mmt/mc-hyper/aot-cache")
+        } else {
+            default
+        }
+    })
 }
 
 /// A bare pack launch otherwise serves the legacy protocol. Select the
-/// Minecraft session when an installed server-side Fabric jar requires it.
-pub fn start_if_fabric_pack(
+/// Minecraft session when the installed loader selects server-side jars.
+pub fn start_if_modded_pack(
     dir: &Path,
     options: DropInOptions,
 ) -> Result<Option<DropInVanillaSession>, String> {
     if !options.mod_jars.is_empty() {
         return start_dropin_core(dir, options).map(Some);
     }
-    let selection = discover_server_jars(dir)?;
-    if selection.is_empty() {
+    let selection = discover_server_jars(dir, &pack_cache_dir(dir, options.aot_cache_dir.clone()))?;
+    if selection.jars.is_empty() {
         return Ok(None);
     }
     start_selected_pack(dir, options, Some(selection)).map(Some)
@@ -1758,18 +1806,10 @@ pub fn start_if_fabric_pack(
 fn start_selected_pack(
     dir: &Path,
     options: DropInOptions,
-    discovered: Option<Vec<PathBuf>>,
+    discovered: Option<ServerSelection>,
 ) -> Result<DropInVanillaSession, String> {
     let multiplayer_visibility = options.multiplayer_visibility;
-    let cache_dir = options.aot_cache_dir.unwrap_or_else(|| {
-        let default = PathBuf::from(".runs/aot-cache");
-        if path_is_inside(&default, dir) || absolutize_lexical(&default) == absolutize_lexical(dir) {
-            // Operators normally launch from inside the server folder.
-            std::env::home_dir().unwrap_or_default().join(".mmt/mc-hyper/aot-cache")
-        } else {
-            default
-        }
-    });
+    let cache_dir = pack_cache_dir(dir, options.aot_cache_dir);
     let report = inspect_pack_dir(dir, None)?;
     let properties = report.properties.clone();
     let marker = record_aot_cache_readiness(dir, &report, &cache_dir)?;
@@ -1913,8 +1953,8 @@ fn start_selected_pack(
         let mods = dir.join("mods");
         platform_lib_dirs.retain(|path| path != &mods);
     }
-    let discovered_fabric = discovered.is_some();
-    let mod_jars = discovered.unwrap_or(options.mod_jars);
+    let discovered_fabric = discovered.as_ref().is_some_and(|s| s.fabric);
+    let mod_jars = discovered.map_or(options.mod_jars, |s| s.jars);
     let config = VanillaSessionConfig {
         mod_payloads: Vec::new(),
         bind_addr: options.bind_override.unwrap_or_else(|| {

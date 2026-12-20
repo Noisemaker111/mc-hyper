@@ -901,7 +901,7 @@ fn run_serve_pack(
         platform_lib_dirs: libs_dirs,
         ..DropInOptions::default()
     };
-    match mchyper_server::pack_runner::start_if_fabric_pack(pack_dir, options) {
+    match mchyper_server::pack_runner::start_if_modded_pack(pack_dir, options) {
         Ok(Some(session)) => {
             return finish_dropin_session(session, pack_dir, max_ticks, None, rcon_config);
         }
