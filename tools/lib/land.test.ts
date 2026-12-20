@@ -1,4 +1,8 @@
-import { test, expect } from "bun:test";
+import { setDefaultTimeout, test, expect } from "bun:test";
+
+// These tests build real git repositories with dozens of git processes; with
+// parallel agents compiling on the same machine they exceed the 5 s default.
+setDefaultTimeout(30_000);
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
