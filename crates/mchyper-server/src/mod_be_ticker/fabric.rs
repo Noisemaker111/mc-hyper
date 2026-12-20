@@ -57,8 +57,22 @@ impl ModBeTicker {
             return Ok(());
         }
         self.loaded_jars += application.len();
-        self.loader
-            .set_application_index(Arc::new(PlatformClassIndex::from_jars(application)));
+        let (index, report) = PlatformClassIndex::from_fabric_jars(
+            application,
+            mchyper_jvmrt::platform_loader::FabricSide::Server,
+        )?;
+        let unexecuted: Vec<&str> = report
+            .unexecuted_entrypoints()
+            .map(|provider| provider.id.as_str())
+            .collect();
+        if !unexecuted.is_empty() {
+            eprintln!(
+                "fabric embedded lifecycle not executed for {} provider(s) (classes indexed only): {}",
+                unexecuted.len(),
+                unexecuted.join(", ")
+            );
+        }
+        self.loader.set_application_index(Arc::new(index));
         if (!main.is_empty() || !server.is_empty())
             && let Some(table) = names::load("1.21.1")?
         {
