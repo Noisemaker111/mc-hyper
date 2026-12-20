@@ -2,6 +2,22 @@
 
 Use the [compatibility workflow](compatibility-workflow.md) for new inputs. The observations below refer to local, read-only pack copies. Recompute the queue from current receipts before scheduling work.
 
+## Plan and scoreboard
+
+The first player milestone is one real registered modded block in an existing Java Edition instance. Join the Rust server from Horizon, use the block, save, restart, reconnect, and open the changed save in stock with the same provider. The full finish line is [drop-in play and recovery](../NORTH_STAR.md#drop-in-acceptance) for each supported loader and version, with the existing launcher, world, configuration, and rollback path.
+
+| Outcome | Latest evidence | Pass condition |
+| --- | --- | --- |
+| Startup on the pinned packs | 298 of 539 distinct attempted archives clean, 241 failing, 45 skipped. The expanded provider comparison recovered 16 with zero lost returns, clean starts, or registered IDs. | Zero unexplained startup or initializer failures and zero losses on unchanged inputs. Every skipped archive has an evidence-backed disposition. |
+| Shared execution | 278 Java fixture calls matched on interpreter, native-first execution, and Horizon. | Affected Java cases agree on returns, state, writes, and exceptions. Wrong-result, removed-provider, and failure controls reject. Current MMT fingerprints and Horizon dispatch agree with the candidate builds. |
+| Real cross-joins and registered content | Desktop proof remains open. | Horizon joins a stock server, stock joins the Rust server, and the Rust pair agrees on the selected block's registration, delivery, rendering, and behavior. Preserve the first wire or registry difference for any failing direction. |
+| Restart, stock reopen, and rollback | The complete player path remains unverified. | After craft or placement and restart without explicit jar arguments, reconnect and reopen a copy in stock. Position, block state, ownership, and item counts match, and the absent-provider control rejects the corresponding item and recipe. Preserve original worlds and instance files through the unsupported-input and interrupted-launch controls. |
+
+1. **Verify the baseline.** Run `bun tools/product.ts` to check all three local checkouts. Regrade the frozen two-pack receipts below, keeping the expanded provider experiment distinct from the fixed-provider comparison. Check the exact failure queue and skipped-archive reasons before picking work.
+2. **Cover the next independent gaps.** Trace formatted-text decoding and filesystem events against original Java in the same batch where their edits are independent. Verify original game providers and runtime lifecycle separately where the pinned data supports a useful comparison. Trace the first missing piece of the one-block player path alongside the startup work. Tackle shared causes across callers and packs and preserve negative controls.
+3. **Integrate and remeasure.** Verify the Java comparisons on both server modes and Horizon, then run `bun ../mc-client-hyper/tools/hyper/sync-dispatch.ts --check` from the server checkout. Compare both complete packs with unchanged inputs and retain the per-caller loss checks. A changed stopping point stays an open failure. Update the scoreboard with clean, failing, and unverified counts plus the first remaining player-path gap.
+4. **Close the product rows.** Use `bun tools/product.ts proof` to locate client evidence gaps, then go through the [first shared play session](../NORTH_STAR.md#first-shared-play-session) on isolated copies. Repeat through the ordinary launcher and server startup before crediting drop-in acceptance. Finish the cross-joins, play, restart, stock reopen, and rollback independently of the constructor census.
+
 ## Cross-pack startup evidence
 
 The Windows replays use Minecraft 1.21.1, Microsoft JDK 21.0.13 and native-first execution. The original pair selected 26 executable support classes. The latest pair selects 36 per pack. Each installation retains its own provider order, libraries and patch receipts. ATM10 uses a transformed enum and selected client-patched classes. The second installation uses the reproduced NeoForge server patch for DyeColor. These runs measure constructor behavior. They cannot establish an effect of the loader version or prove that a world runs.
