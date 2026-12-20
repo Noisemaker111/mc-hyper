@@ -648,6 +648,8 @@ pub const SHIM_CLASS_FIELD_HANDLE: ClassId = ClassId(1043);
 pub const SHIM_CLASS_SOUND_EVENT: ClassId = ClassId(1046);
 /// A named marker in the installed SLF4J provider.
 pub const SHIM_CLASS_LOG_MARKER: ClassId = ClassId(1047);
+/// SLF4J's adapter implements a different API from its Log4j delegate.
+pub const SHIM_CLASS_SLF4J_LOGGER: ClassId = ClassId(1048);
 /// `BlockEntity` model / BakedModel handle.
 pub const SHIM_CLASS_OBJECT: ClassId = ClassId::OBJECT;
 
@@ -2298,6 +2300,7 @@ impl ModClassLoader {
             SHIM_CLASS_SOUND_EVENT => "net/minecraft/sounds/SoundEvent",
             SHIM_CLASS_LOG_MARKER => "org/slf4j/Marker",
             SHIM_CLASS_LOGGER => "org/apache/logging/log4j/Logger",
+            SHIM_CLASS_SLF4J_LOGGER => "org/slf4j/Logger",
             _ => return None,
         };
         Some(name.to_owned())
@@ -3983,7 +3986,8 @@ impl ModClassLoader {
             SHIM_CLASS_MOD_LIST => &["net/neoforged/fml/ModList"],
             SHIM_CLASS_MENU_TYPE => &["net/minecraft/world/inventory/MenuType"],
             SHIM_CLASS_BLOCK_ENTITY_TYPE => &["net/minecraft/world/level/block/entity/BlockEntityType"],
-            SHIM_CLASS_LOGGER => &["org/apache/logging/log4j/Logger", "org/slf4j/Logger"],
+            SHIM_CLASS_LOGGER => &["org/apache/logging/log4j/Logger"],
+            SHIM_CLASS_SLF4J_LOGGER => &["org/slf4j/Logger"],
             SHIM_CLASS_LIST_TAG => &["net/minecraft/nbt/ListTag", "net/minecraft/nbt/Tag", "java/util/List"],
             SHIM_CLASS_BYTE_TAG => &["net/minecraft/nbt/ByteTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
             SHIM_CLASS_SHORT_TAG => &["net/minecraft/nbt/ShortTag", "net/minecraft/nbt/NumericTag", "net/minecraft/nbt/Tag"],
