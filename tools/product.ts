@@ -43,7 +43,7 @@ console.log("mmt-oracle.ts check = Java, server and Horizon replay with negative
 console.log("api-demand.ts JARS = ranked compiled dependencies | compiled-proof.ts [RUN SIDE] = Java/Rust replay");
 console.log("pack-reuse.ts MODS_A MODS_B SHARED_NAMESPACE = static overlap excluding identical jars");
 console.log("pack-wave.ts --run --local BASE_A INDEX_A BASE_B INDEX_B = repeat full startup checks with per-caller loss controls");
-console.log("pack-stops.ts RUN_A RUN_B [--json] = distinct affected archives and overlapping symptoms | docs/compatibility-workflow.md");
+console.log("pack-stops.ts RUN_A RUN_B [--exact] [--json] = distinct affected archives, exact failures and overlapping symptoms | docs/compatibility-workflow.md");
 console.log("pack-blockers.ts DEMAND [--compare RUN [--focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]] = rank isolated NeoForge constructor failures");
 console.log("api = stock method inventory and differential tests | check = component tests | proof = client gaps");
 if (failed) process.exit(1);

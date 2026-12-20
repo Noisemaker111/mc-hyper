@@ -4,27 +4,35 @@ Use the [compatibility workflow](compatibility-workflow.md) for new inputs. The 
 
 ## Cross-pack startup evidence
 
-Both Windows runs use Minecraft 1.21.1, Microsoft JDK 21.0.13 and native-first execution with the same 26 selected support names. Each pack keeps its own ordered libraries. The ATM10 experiment includes a pinned transformed enum and selected client-patched classes. The second pack uses its server libraries and the named game without that transformation. Compare each row against its own baseline. Differences between rows cannot establish the effect of a loader version.
+The Windows replays use Minecraft 1.21.1, Microsoft JDK 21.0.13 and native-first execution. The original pair selected 26 executable support classes. The latest pair selects 36 per pack. Each installation retains its own provider order, libraries and patch receipts. ATM10 uses a transformed enum and selected client-patched classes. The second installation uses the reproduced NeoForge server patch for DyeColor. These runs measure constructor behavior. They cannot establish an effect of the loader version or prove that a world runs.
 
-| Installation | Demand index | Baseline → current | Clean jars / attempted | No attempt | Initializer errors by jar | Registration writes |
+| Installation | Demand index | Original → latest | Clean jars / attempted | No attempt | Initializer errors by jar | Registration writes |
 | --- | --- | --- | --- | --- | --- | --- |
-| ATM10, NeoForge 21.1.268 | demand-c2Bd90 | constructors-lSClV0 → constructors-wdvnTR | 243 → 245 / 456 | 38 of 494 | 21 → 23 | 26,831 → 27,011 |
-| Second pack, NeoForge 21.1.233 | demand-9bslYv | constructors-CryFVA → constructors-ocIasV | 44 → 48 / 99 | 7 of 106 | 3 → 5 | 1,135 → 1,674 |
+| ATM10, NeoForge 21.1.268 | demand-c2Bd90 | constructors-wdvnTR → constructors-IpEtRk | 245 → 257 / 456 | 38 of 494 | 23 → 18 | 27,011 → 27,270 |
+| Second pack, NeoForge 21.1.233 | demand-9bslYv | constructors-ocIasV → constructors-4t0EVL | 48 → 52 / 99 | 7 of 106 | 5 → 2 | 1,674 → 1,678 |
 
-Neither comparison lost a return, clean start or prior registration. Both clean-start checks failed. Each has one returning call with a recorded initializer failure. Changed terminal observations without clean startup affected 12 and 10 jars respectively. Writes include partial work. The ATM10 skips comprise 20 jars without a selected entry and 18 with only filtered entries. All seven second-pack skips lacked a selected entry.
+The aggregate provider experiment `wave-xjft41` covers 584 distinct archive hashes. Among 539 attempted hashes, 282 remained clean, 16 recovered, 38 reached a different failure and 203 retained the same failure. All 298 clean hashes passed wherever attempted. No previous return, clean start or registered ID was lost. No new caller reported an initializer error. Writes can come from partially failed calls. The 45 skipped archives remain outside the success rate. ATM10 had 20 without a selected entry and 18 with only filtered entries. All seven second-pack skips lacked a selected entry.
+
+The intermediate complete pairs in ATM10 then second-pack order were `DSzocH / EtmYKs` (252 failures), `ZX0cvu / mN0GFJ` (245), and `GqFqbl / fJtCWX` (243). The last pair added seven original game geometry classes. The subsequent comparison kept these providers fixed and recovered two more hashes after correcting class mirror storage and constructor access. Only the isolated comparison can distinguish this change from provider expansion.
+
+```powershell
+bun tools/pack-wave.ts --provider-experiment .runs/constructors-wdvnTR .runs/constructors-IpEtRk .runs/constructors-ocIasV .runs/constructors-4t0EVL
+bun tools/pack-wave.ts .runs/constructors-GqFqbl .runs/constructors-IpEtRk .runs/constructors-fJtCWX .runs/constructors-4t0EVL --require-clean
+bun tools/pack-stops.ts .runs/constructors-IpEtRk .runs/constructors-4t0EVL --exact
+```
+
+The clean gate exits 3 because 241 hashes still fail. The exact queue contains 162 distinct recorded events, 106 seen in a single hash. Across all attempted environments, 219 failing hashes report one distinct event and 22 report multiple events. The event count measures observed failures. One generic exception may hide different causes. An earlier failure can prevent later calls from executing.
 
 The two verified manifests share 16 identical archives. Among the other 90 second-pack jars, 17,157 of 19,414 distinct references to Java, Minecraft and NeoForge members also occurred in ATM10. They account for 344,312 of 347,670 static sites. The count uses owner, name and descriptor. It includes fields and bootstrap references and says nothing about execution order, reflection or dynamic frequency. Different bytes can still be different versions of the same mod.
 
-Across 584 distinct archive hashes, 539 had an attempted entrypoint. Clean results rose from 276 to 282. The remaining 257 have a recorded failure somewhere. No hash was clean in one pack and failed in the other. Use `bun tools/pack-stops.ts .runs/constructors-wdvnTR .runs/constructors-ocIasV --json` to recover the overlapping symptoms, exact errors and jar IDs.
-
-The stock capture enumerated 552 tag fields on 16 holders. It verifies actual registry and location identities. The runtime removed the guessed NeoForge tag table and executes loader providers when available. Java fixture replay compiled-NEfVRD matched 252 calls on the interpreter, native-first path and Horizon, including the tag identity trace and rejection of its altered result. It contains zero isolated stock integer calls. Live asset resolution, tag membership after data-pack loading, multiplayer and stock save recovery remain unverified.
+The Java 21 comparison `compiled-g67JJI` matched 278 fixture calls on the interpreter, native-first path and Horizon, including list equality callbacks and exceptions. The checks rejected altered results, state, exceptions and absent providers. This run included zero isolated stock integer or item predicate calls. The live asset, registry, multiplayer and stock-save checks remain open.
 
 ## Next shared work in dependency order
 
-1. **Select actual loader patches.** Four distinct archives recorded a missing `DyeColor.getTag()` during item tag initialization. A focused ATM10 experiment using the pinned replacement removed both initializer failures, with one clean caller and one remaining callback failure. Verify the second installation's loader output independently. MMT owns the reference and the server owns executable selection. Check a missing or altered patch, shadowing, all earlier clean callers and preservation of writes before activation.
-2. **Resolve shared codecs.** Six archives stop at the text component codec and five at the vector codec. Trace the first missing producer and compare real decoding, encoding, registry lookup and malformed input in Java. Keep lifecycle dependencies separate from codec construction. An empty codec cannot satisfy this test.
-3. **Generate typed block properties.** Five archives stop on four property fields on one owner. Capture type, allowed values, ordering, aliases and invalid assignments through MMT and check both runtimes. A matching field name alone gives none of those semantics.
-4. **Exercise collection identity.** Five archives request the same component-aware item set factory. Use stock comparisons with equal items, changed components, different counts, removal and reinsertion. Preserve ordering and equality when executing the original bytecode. Trace generic Object lookup failures by receiver before grouping them with this work.
+1. **Trace text decoding.** Six distinct archives request the component codec. With the opt-in test adapters, the Java reference retains the nested children and styles. The interpreter produces JSON with both children and then loses siblings on decode. Keep the trusted stream adapters out of regular dispatch until accounting and failure behavior are verified. Five archives separately request the common space component. Check the actual provider graph before grouping these stops.
+2. **Observe file events.** Six archives request a watch service. One other caller requests a path matcher. Compare isolated file creation, modification, deletion, event ordering, cancellation and closure against Java. A successful empty watcher would hide writes.
+3. **Probe original game providers.** Four archives need the possible-effect class and three report the outer food properties class. Verify constructor descriptors and static codec producers against each installation before adding providers. Keep missing class, initializer and codec observations distinct.
+4. **Separate lifecycle failures.** Four archives report process environment initialization failures and four report the cleaner reaching thread startup. Use a controlled environment and compare actual callbacks and state before exposing host services. Do not forward arbitrary host environment values to mods.
 
 After every integration re-run the affected journeys and complete comparisons. The [drop-in acceptance checks](../NORTH_STAR.md#drop-in-acceptance) remain the release criteria. The following earlier plans and populations are retained for reproduction.
 
