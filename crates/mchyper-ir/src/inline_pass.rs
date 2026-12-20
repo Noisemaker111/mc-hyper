@@ -919,9 +919,15 @@ fn fold_and_simplify_pass(
 /// Pure instructions that may be dropped when their SSA result is unused.
 /// `Param` is excluded so function arity stays intact; `CallHost`, `ListNew`,
 /// `ListPush`, and all terminators are never removable.
-fn is_pure_removable(op: &IrOp) -> bool {
+/// Integer `Div`/`Rem` are never dropped: JVMS 6.5 idiv/irem/ldiv/lrem
+/// throw `ArithmeticException` for a zero divisor even when the
+/// quotient is unused.
+fn is_pure_removable(inst: &IrInst) -> bool {
+    if matches!(inst.op, IrOp::Div(..) | IrOp::Rem(..)) {
+        return inst.ty == IrType::F64;
+    }
     matches!(
-        op,
+        inst.op,
         IrOp::ConstBool(_)
             | IrOp::ConstI32(_)
             | IrOp::ConstI64(_)
@@ -929,8 +935,6 @@ fn is_pure_removable(op: &IrOp) -> bool {
             | IrOp::Add(..)
             | IrOp::Sub(..)
             | IrOp::Mul(..)
-            | IrOp::Div(..)
-            | IrOp::Rem(..)
             | IrOp::Eq(..)
             | IrOp::Ne(..)
             | IrOp::Lt(..)
@@ -969,7 +973,7 @@ fn eliminate_dead_pure(func: &mut IrFunc) -> usize {
     let mut used: HashSet<IrValue> = HashSet::new();
     for block in &func.blocks {
         for inst in &block.insts {
-            if !is_pure_removable(&inst.op) {
+            if !is_pure_removable(inst) {
                 used.extend(operands(&inst.op));
             }
         }
@@ -979,7 +983,7 @@ fn eliminate_dead_pure(func: &mut IrFunc) -> usize {
         let mut grew = false;
         for block in &func.blocks {
             for inst in &block.insts {
-                if is_pure_removable(&inst.op)
+                if is_pure_removable(inst)
                     && let Some(r) = inst.result
                     && used.contains(&r)
                 {
@@ -1000,7 +1004,7 @@ fn eliminate_dead_pure(func: &mut IrFunc) -> usize {
     for block in &mut func.blocks {
         let before = block.insts.len();
         block.insts.retain(|inst| {
-            !is_pure_removable(&inst.op) || inst.result.is_some_and(|r| used.contains(&r))
+            !is_pure_removable(inst) || inst.result.is_some_and(|r| used.contains(&r))
         });
         removed += before - block.insts.len();
     }

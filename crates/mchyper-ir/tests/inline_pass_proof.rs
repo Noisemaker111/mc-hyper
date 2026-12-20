@@ -36,6 +36,9 @@ struct EvalOutcome {
     lists: Vec<Vec<i64>>,
 }
 
+/// The throw JVMS 6.5 idiv/irem/ldiv/lrem raise for a zero divisor.
+const ARITHMETIC_DIV_ZERO: &str = "java/lang/ArithmeticException: / by zero";
+
 fn eval_ir(
     func: &IrFunc,
     params: &[EvalVal],
@@ -135,20 +138,13 @@ fn eval_ir_inner(
                                 IrOp::Add(..) => x.wrapping_add(y),
                                 IrOp::Sub(..) => x.wrapping_sub(y),
                                 IrOp::Mul(..) => x.wrapping_mul(y),
-                                IrOp::Div(..) => {
-                                    if y == 0 {
-                                        0
-                                    } else {
-                                        x.wrapping_div(y)
-                                    }
+                                // JVMS 6.5 idiv/irem/ldiv/lrem: zero divisor
+                                // throws; MIN / -1 wraps to MIN, MIN % -1 is 0.
+                                IrOp::Div(..) | IrOp::Rem(..) if y == 0 => {
+                                    return Err(ARITHMETIC_DIV_ZERO.to_string());
                                 }
-                                _ => {
-                                    if y == 0 {
-                                        0
-                                    } else {
-                                        x.wrapping_rem(y)
-                                    }
-                                }
+                                IrOp::Div(..) => x.wrapping_div(y),
+                                _ => x.wrapping_rem(y),
                             };
                             EvalVal::I32(r)
                         }
@@ -157,20 +153,13 @@ fn eval_ir_inner(
                                 IrOp::Add(..) => x.wrapping_add(y),
                                 IrOp::Sub(..) => x.wrapping_sub(y),
                                 IrOp::Mul(..) => x.wrapping_mul(y),
-                                IrOp::Div(..) => {
-                                    if y == 0 {
-                                        0
-                                    } else {
-                                        x.wrapping_div(y)
-                                    }
+                                // JVMS 6.5 idiv/irem/ldiv/lrem: zero divisor
+                                // throws; MIN / -1 wraps to MIN, MIN % -1 is 0.
+                                IrOp::Div(..) | IrOp::Rem(..) if y == 0 => {
+                                    return Err(ARITHMETIC_DIV_ZERO.to_string());
                                 }
-                                _ => {
-                                    if y == 0 {
-                                        0
-                                    } else {
-                                        x.wrapping_rem(y)
-                                    }
-                                }
+                                IrOp::Div(..) => x.wrapping_div(y),
+                                _ => x.wrapping_rem(y),
                             };
                             EvalVal::I64(r)
                         }

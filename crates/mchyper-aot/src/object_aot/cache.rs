@@ -10,15 +10,17 @@ impl AotDiskCache {
         Self
     }
 
-    /// Deterministic path `<hex16>-<map16>.o` inside `cache_dir`:
-    /// the first 8 bytes of each SHA-256, hex-encoded.
+    /// Deterministic path `<hex16>-<map16>-g<codegen>.o` inside
+    /// `cache_dir`: the first 8 bytes of each SHA-256, hex-encoded, and
+    /// [`OBJECT_CODEGEN_VERSION`] so objects from an older lowering are
+    /// never loaded.
     pub fn cache_path(
         cache_dir: &Path,
         artifact_sha256: &[u8; 32],
         map_sha256: &[u8; 32],
     ) -> PathBuf {
         cache_dir.join(format!(
-            "{}-{}.o",
+            "{}-{}-g{OBJECT_CODEGEN_VERSION}.o",
             hex16(artifact_sha256),
             hex16(map_sha256)
         ))
@@ -314,8 +316,9 @@ fn combined_map_hash_with_policy(
     suppressed: &BTreeSet<String>,
     policy: &ColdCompilePolicy,
 ) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(64 + 17);
+    let mut buf = Vec::with_capacity(64 + 21);
     buf.extend_from_slice(map_hash);
+    buf.extend_from_slice(&OBJECT_CODEGEN_VERSION.to_le_bytes());
     buf.extend_from_slice(&suppressed_hash(suppressed));
     buf.extend_from_slice(
         &u64::try_from(policy.max_insts_per_method)

@@ -39,9 +39,16 @@ use mchyper_ir::{IrFunc, IrOp, IrType, IrValue};
 use crate::cranelift_jit::{
     HOOK_LIST_CONTAINS, HOOK_LIST_INDEX_OF, HOOK_LIST_LEN, HOOK_LIST_NEW, HOOK_LIST_PUSH,
     RT_ARRAY_GET, RT_ARRAY_LEN, RT_ARRAY_SET, RT_CONST_STRING, RT_GET_FIELD, RT_GET_STATIC,
-    RT_INVOKE_METHOD, RT_NEW_ARRAY, RT_NEW_OBJ, RT_PUT_FIELD, RT_PUT_STATIC, ir_type_tag,
-    rt_signature,
+    RT_INVOKE_METHOD, RT_NEW_ARRAY, RT_NEW_OBJ, RT_PUT_FIELD, RT_PUT_STATIC, RT_THROW,
+    THROW_ARITHMETIC, ir_type_tag, needs_throw_exit, rt_signature,
 };
+
+/// Version of the emitted object semantics, mixed into every disk-cache
+/// key. Bump it whenever a lowering changes observable behavior so a
+/// cached `.o` from older code is recompiled, never executed.
+/// 2: integer div/rem by zero throws `ArithmeticException` and
+/// `MIN / -1` no longer traps (JVMS 6.5 idiv).
+pub const OBJECT_CODEGEN_VERSION: u32 = 2;
 
 /// Why native object compilation (or the disk cache) refused.
 #[derive(Debug)]
@@ -431,6 +438,11 @@ fn analyze_and_precheck(func: &IrFunc, analysis: &mut AnalysisScratch) -> Result
                 if !analysis.needed_field_hooks.contains(&field_hook) {
                     analysis.needed_field_hooks.push(field_hook);
                 }
+            }
+            // The throw exit takes a null ctx in ctx-less signatures, so
+            // it must not switch the function to a ctx signature.
+            if needs_throw_exit(inst) && !analysis.needed_field_hooks.contains(&RT_THROW) {
+                analysis.needed_field_hooks.push(RT_THROW);
             }
             if let Some(result) = inst.result {
                 if matches!(inst.ty, IrType::Void) {
@@ -1709,6 +1721,7 @@ fn compile_one_reused(
                 func_ret: func.ret,
                 scalar_abi,
                 param_count,
+                pointer_ty,
             };
             for (block, &cblock) in func.blocks.iter().zip(&scratch.ordered_blocks) {
                 lowerer.bcx.switch_to_block(cblock);
@@ -1772,6 +1785,7 @@ struct Lowerer<'a, 'b> {
     func_ret: IrType,
     scalar_abi: bool,
     param_count: usize,
+    pointer_ty: types::Type,
 }
 
 impl Lowerer<'_, '_> {
@@ -2048,34 +2062,87 @@ impl Lowerer<'_, '_> {
         found.ok_or_else(|| AotObjectError::UnsupportedOp(format!("unknown block {id}")))
     }
 
-    fn div_rem(&mut self, is_div: bool, ty: IrType, a: Value, b: Value) -> Value {
-        let (zero, one, minus_one, min) = match ty {
-            IrType::I32 => (
-                self.bcx.ins().iconst(types::I32, 0),
-                self.bcx.ins().iconst(types::I32, 1),
-                self.bcx.ins().iconst(types::I32, -1),
-                self.bcx.ins().iconst(types::I32, i64::from(i32::MIN)),
-            ),
-            _ => (
-                self.bcx.ins().iconst(types::I64, 0),
-                self.bcx.ins().iconst(types::I64, 1),
-                self.bcx.ins().iconst(types::I64, -1),
-                self.bcx.ins().iconst(types::I64, i64::MIN),
-            ),
+    /// JVMS 6.5 idiv/irem/ldiv/lrem: a zero divisor throws
+    /// `ArithmeticException`, and `MIN / -1` overflows to `MIN` with
+    /// remainder `0` (no exception). Mirrors the JIT lowering exactly:
+    /// zero branches to a cold [`RT_THROW`] exit; a `MIN / -1` divisor
+    /// is replaced by `1`, which yields `MIN` and `0` without a trap.
+    fn div_rem(
+        &mut self,
+        is_div: bool,
+        ty: IrType,
+        a: Value,
+        b: Value,
+    ) -> Result<Value, AotObjectError> {
+        let cty = cranelift_type(ty)?;
+        let min = match cty {
+            types::I64 => i64::MIN,
+            types::I32 => i64::from(i32::MIN),
+            other => {
+                return Err(AotObjectError::TypeMismatch(format!(
+                    "integer div/rem on {other}"
+                )));
+            }
         };
+        let zero = self.bcx.ins().iconst(cty, 0);
         let b_is_zero = self.bcx.ins().icmp(IntCC::Equal, b, zero);
-        let safe_b = self.bcx.ins().select(b_is_zero, one, b);
-        let raw = if is_div {
+        let throw_block = self.bcx.create_block();
+        let cont_block = self.bcx.create_block();
+        self.bcx.set_cold_block(throw_block);
+        self.bcx.ins().brif(b_is_zero, throw_block, &[], cont_block, &[]);
+        self.bcx.switch_to_block(throw_block);
+        self.throw_exit(THROW_ARITHMETIC)?;
+        self.bcx.switch_to_block(cont_block);
+        let one = self.bcx.ins().iconst(cty, 1);
+        let minus_one = self.bcx.ins().iconst(cty, -1);
+        let min = self.bcx.ins().iconst(cty, min);
+        let a_is_min = self.bcx.ins().icmp(IntCC::Equal, a, min);
+        let b_is_minus_one = self.bcx.ins().icmp(IntCC::Equal, b, minus_one);
+        let b_or_one = self.bcx.ins().select(b_is_minus_one, one, b);
+        let safe_b = self.bcx.ins().select(a_is_min, b_or_one, b);
+        Ok(if is_div {
             self.bcx.ins().sdiv(a, safe_b)
         } else {
             self.bcx.ins().srem(a, safe_b)
+        })
+    }
+
+    /// Raises implicit exception `kind` through [`RT_THROW`] and returns
+    /// at once (JVMS 2.10 abrupt completion); the caller's
+    /// [`crate::cranelift_jit::run_native`] reports the throw.
+    fn throw_exit(&mut self, kind: i32) -> Result<(), AotObjectError> {
+        let fref = self
+            .field_refs
+            .iter()
+            .find_map(|&(n, fref)| (n == RT_THROW).then_some(fref))
+            .ok_or_else(|| {
+                AotObjectError::UnsupportedOp(format!("runtime trampoline {RT_THROW} not declared"))
+            })?;
+        let ctx = match self.ctx_val {
+            Some(ctx) => ctx,
+            None => self.bcx.ins().iconst(self.pointer_ty, 0),
         };
-        let a_is_min = self.bcx.ins().icmp(IntCC::Equal, a, min);
-        let b_is_minus_one = self.bcx.ins().icmp(IntCC::Equal, b, minus_one);
-        let overflow_value = if is_div { min } else { zero };
-        let on_overflow = self.bcx.ins().select(b_is_minus_one, overflow_value, raw);
-        let guarded = self.bcx.ins().select(a_is_min, on_overflow, raw);
-        self.bcx.ins().select(b_is_zero, zero, guarded)
+        let kind = self.bcx.ins().iconst(types::I32, i64::from(kind));
+        self.bcx.ins().call(fref, &[ctx, kind]);
+        if self.scalar_abi {
+            let zero = self.bcx.ins().iconst(types::I64, 0);
+            self.bcx.ins().return_(&[zero]);
+        } else {
+            match ret_type(self.func_ret)? {
+                None => {
+                    self.bcx.ins().return_(&[]);
+                }
+                Some(types::F64) => {
+                    let zero = self.bcx.ins().f64const(0.0);
+                    self.bcx.ins().return_(&[zero]);
+                }
+                Some(ty) => {
+                    let zero = self.bcx.ins().iconst(ty, 0);
+                    self.bcx.ins().return_(&[zero]);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn lower(&mut self, inst: &mchyper_ir::IrInst) -> Result<(), AotObjectError> {
@@ -2224,7 +2291,7 @@ impl Lowerer<'_, '_> {
                     }
                     let av = self.widen_int(ta, av, compute_ty);
                     let bv = self.widen_int(tb, bv, compute_ty);
-                    let raw = self.div_rem(is_div, compute_ty, av, bv);
+                    let raw = self.div_rem(is_div, compute_ty, av, bv)?;
                     let v = self.convert_int_result(compute_ty, raw, inst.ty);
                     self.define(inst.result, v)?;
                 }
