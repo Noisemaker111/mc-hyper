@@ -125,7 +125,8 @@ fn isolated_constructors() {
         }
         ticker.loader.install_mod_versions(versions.iter().cloned());
         ticker.loader.set_application_index(index.clone());
-        ticker.set_platform_index(platform.clone());
+        ticker.loader.capture_platform_init_errors();
+        ticker.set_platform_index(platform.clone()).expect("install constructor platform");
         if support.iter().any(|(owner, _)| owner == "net/minecraft/world/phys/Vec3") {
             mchyper_jvmrt::mod_shims::codec_providers::bind_platform_codecs(&mut ticker.loader)
                 .expect("selected vector support requires real DFU and JDK providers");
@@ -139,7 +140,6 @@ fn isolated_constructors() {
             }
             ticker.loader.set_declaration_index(index);
         }
-        ticker.loader.capture_platform_init_errors();
         ticker
             .loader
             .use_isolated_game_directory(env::current_dir().unwrap());

@@ -156,7 +156,7 @@ fn original_fabric_block_placement_callback() {
     let jmods = mchyper_jvmrt::platform_loader::discover_jmods_dir();
     dirs.extend(jmods.as_deref());
     let mut ticker = ModBeTicker::for_game(mchyper_proto::version_adapter::SupportedProtocol::V1_21_1);
-    ticker.set_platform_index(Arc::new(PlatformClassIndex::from_dirs(&dirs)));
+    ticker.set_platform_index(Arc::new(PlatformClassIndex::from_dirs(&dirs))).unwrap();
     ticker.bind_fabric_game_directory(&pack).unwrap();
     ticker.load_session_jars(&paths, true).unwrap();
     let id = "disenchanting_table:disenchanting_table";

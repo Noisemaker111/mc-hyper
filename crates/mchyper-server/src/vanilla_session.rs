@@ -1159,7 +1159,9 @@ impl VanillaSessionServer {
                 .map(PathBuf::as_path)
                 .collect();
             let index = PlatformClassIndex::from_dirs(&dirs);
-            mod_be_ticker.set_platform_index(Arc::new(index));
+            mod_be_ticker
+                .set_platform_index(Arc::new(index))
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         }
         if !config.mod_jars.is_empty() && let Some(path) = &config.fabric_game_dir {
             mod_be_ticker

@@ -2175,7 +2175,7 @@ fn real_pipe_mod_materializes_exact_256_block_states_and_default_offsets() {
     let index = std::sync::Arc::new(mchyper_jvmrt::platform_loader::PlatformClassIndex::from_dirs(
         &dir_refs,
     ));
-    ticker.set_platform_index(index);
+    ticker.set_platform_index(index).unwrap();
     ticker.load_mod_jar_path(&jar_path).expect("load real pipez jar");
     let elevator_jar = mods_dir.join("elevatorid-neoforge-1.21.1-1.11.4.jar");
     if elevator_jar.is_file() {

@@ -203,8 +203,11 @@ impl ModBeTicker {
 
     /// Attaches a lazy multi-jar platform class index so unshimmed
     /// sibling mod and pure-Java library classes lift on demand.
-    pub fn set_platform_index(&mut self, index: Arc<PlatformClassIndex>) {
+    pub fn set_platform_index(&mut self, index: Arc<PlatformClassIndex>) -> Result<(), String> {
         self.loader.set_platform_index(index);
+        self.shim_probe
+            .bind_standard_streams(&mut self.loader, &mut self.runtime)
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn bind_fabric_game_directory(&mut self, path: &Path) -> Result<(), String> {
