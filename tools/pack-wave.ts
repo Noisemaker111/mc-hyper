@@ -56,6 +56,7 @@ for (const [i,{before,input}] of planned.entries()) {
     current = join(root,".runs",name);
   }
   const after = await loadRun(current);
+  if (values.run) assert(after.probeBinary, "Missing constructor executable fingerprint for " + current);
   pairs.push({before,after});
   console.log("Compared",before.dir,"to",after.dir);
 }

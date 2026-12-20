@@ -9,7 +9,7 @@ import { which } from "./machine";
 const root = resolve(import.meta.dir, "../..");
 const indexes = new Map([["inputs.tsv", 1], ["libraries.tsv", 0], ["declarations.tsv", 0], ["patched-game.tsv", 0]]);
 const controls = ["selected.tsv", "first-batch.txt", "enum.tsv", "enum.class", "enum-values.txt", "executable-enums.sha256", "support-classes.txt"];
-const outputs = ["attempts.tsv", "initializers.tsv", "workers.tsv"];
+const outputs = ["attempts.tsv", "initializers.tsv", "probe-binary.sha256", "workers.tsv"];
 const digest = /^[a-f0-9]{64}$/;
 const modulePath = /^jmods\/[A-Za-z0-9_][A-Za-z0-9_.-]*\.jmod$/;
 const job = /^constructors-[a-zA-Z0-9_-]+$/;

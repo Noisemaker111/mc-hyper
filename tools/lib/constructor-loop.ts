@@ -15,6 +15,10 @@ export async function loadRun(dir: string) {
   ]);
   assert.equal(hash(inputs), report.inputDigest, "Changed input manifest in " + dir);
   assert.equal(hash(libraries), report.libraryDigest, "Changed library manifest in " + dir);
+  const binaryReceipt = Bun.file(join(dir, "probe-binary.sha256"));
+  const probeBinary = await binaryReceipt.exists() ? await binaryReceipt.text() : undefined;
+  assert.equal(probeBinary, report.probeBinary, "Changed executable fingerprint in " + dir);
+  if (probeBinary !== undefined) assert(/^[a-f0-9]{64}$/.test(probeBinary), "Invalid executable fingerprint");
   const declarations = report.declarationDigest ? await read("declarations.tsv") : "";
   if (declarations) assert.equal(declarations.split("\t")[0], report.declarationDigest, "Changed game pin");
   // These files are the controls the Rust worker actually consumes. Checking
@@ -85,7 +89,7 @@ export async function loadRun(dir: string) {
     assert.equal(await read("patched-game.tsv"), [patch.digest,patch.path,...patch.owners].join("\t"), "Changed patched game selection");
   } else assert(!await Bun.file(join(dir,"patched-game.tsv")).exists(), "Missing patched game receipt");
   return {
-    dir, rows, errors, inputs, libraries, declarations, stats, suppressed, families:result.families,
+    dir, rows, errors, inputs, libraries, declarations, stats, suppressed, probeBinary, families:result.families,
     mode: {interpreter: !!report.interpreter, execution: report.execution ?? "declarations", ...(patch && {patch}),
       support: (report.support ?? []) as string[], ...(transformation && {enumDigest: transformation.classDigest as string})},
     focused: !!(report.smoke || report.focus || report.lane || report.initializer || report.groupSummary),

@@ -40,6 +40,14 @@ test("focus, changed provider, changed constructor and altered inputs cannot est
   expect(()=>transitions([])).toThrow();
 });
 
+test("candidate packs must use the same probe binary",()=>{
+  const before=sample();
+  const after={...sample(),probeBinary:"b".repeat(64)};
+  expect(compareWave([{before,after},{before,after}]).probeBinary).toBe(after.probeBinary);
+  expect(()=>compareWave([{before,after},{before,after:{...after,probeBinary:"c".repeat(64)}}])).toThrow();
+  expect(compareWave([{before,after},{before,after:sample()}]).probeBinary).toBeUndefined();
+});
+
 test("provider experiments keep controls and duplicate writes visible",()=>{
   const before=sample("missing",["block=x:a","block=x:a"]);
   const after=sample("next",["block=x:a"],"1\tExample\tLibrary\tinit failed");

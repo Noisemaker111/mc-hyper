@@ -13,6 +13,8 @@ use std::{
 #[ignore = "uses verified local inputs from bun tools/pack-blockers.ts"]
 fn isolated_constructors() {
     let root = PathBuf::from(env::var_os("MCHYPER_PROBE_DIR").unwrap());
+    let binary = mchyper_mmt::sha256_hex(&fs::read(env::current_exe().unwrap()).unwrap());
+    fs::write(root.join("probe-binary.sha256"), &binary).unwrap();
     let paths = fs::read_to_string(root.join("inputs.tsv")).unwrap();
     let mut jars: Vec<_> = paths
         .lines()
@@ -172,7 +174,7 @@ fn isolated_constructors() {
     let mut owners = vec![None; lines.len()];
     let mut rows = vec![String::new(); lines.len()];
     let mut initializers = vec![String::new(); lines.len()];
-    let checkpoint = checkpoint::Store::open(&root);
+    let checkpoint = checkpoint::Store::open(&root, &binary);
     let mut completed = 0;
     for batch in &batches {
         let mut pending = Vec::new();

@@ -40,7 +40,7 @@ fn fingerprint(root: &Path, executable: &str, mode: &str) -> String {
 }
 
 impl Store {
-    pub(super) fn open(root: &Path) -> Option<Self> {
+    pub(super) fn open(root: &Path, binary: &str) -> Option<Self> {
         let marker = root.join("checkpoint-source.txt");
         if !marker.exists() {
             return None;
@@ -50,8 +50,7 @@ impl Store {
             "nested experiment cannot resume"
         );
         let source = fs::read_to_string(marker).unwrap();
-        let bin = sha256_hex(&fs::read(env::current_exe().unwrap()).unwrap());
-        let key = fingerprint(root, &bin, &env::var("MCHYPER_INTERPRET_PROBE").unwrap());
+        let key = fingerprint(root, binary, &env::var("MCHYPER_INTERPRET_PROBE").unwrap());
         let prior = (!source.is_empty()).then(|| {
             let dir = PathBuf::from(&source).join("checkpoints");
             assert_eq!(

@@ -352,6 +352,8 @@ await main("pack-blockers", async args => {
   if (first) await Bun.write(join(out,"first-batch.txt"),first);
   if (values.local) await Bun.write(join(out,"checkpoint-source.txt"),resume ?? "");
   await step("run isolated constructors", () => probeConstructors(out, !!values.interpreter, values.local));
+  const probeBinary = await read(out, "probe-binary.sha256");
+  assert(/^[a-f0-9]{64}$/.test(probeBinary), "Invalid constructor executable fingerprint");
   const output = await read(out, "attempts.tsv");
   const rows = attempts(output, selected);
   const assignments = await read(out, "workers.tsv");
@@ -382,7 +384,7 @@ await main("pack-blockers", async args => {
   const summary = startupSummary(totals, suppressed, focused || values.smoke ? undefined : out);
   const {families} = report;
   await Bun.write(join(out, "report.json"), JSON.stringify({...report, resumedFrom:resume, progress:totals, previousProgress, suppressed, smoke:!!values.smoke,
-    attemptsDigest:sha(output), workersDigest:sha(assignments), initializersDigest:sha(initializers), allAttemptsClean:summary.clean,
+    attemptsDigest:sha(output), probeBinary, workersDigest:sha(assignments), initializersDigest:sha(initializers), allAttemptsClean:summary.clean,
     groupSummary, interpreter:!!values.interpreter, execution, support, transformation, patchedGame, initializer:values.initializer,
     focus:values.focus, lane:values.lane, firstBatch:values["first-batch"], firstBatchDigest:first ? sha(first) : undefined,
     declarationDigest, inputDigest:sha(manifest), libraryDigest:sha(await read(out, "libraries.tsv"))}, null, 2));
