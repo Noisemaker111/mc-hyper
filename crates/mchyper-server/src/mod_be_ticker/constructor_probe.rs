@@ -13,10 +13,25 @@ use std::{
 fn isolated_constructors() {
     let root = PathBuf::from(env::var_os("MCHYPER_PROBE_DIR").unwrap());
     let paths = fs::read_to_string(root.join("inputs.tsv")).unwrap();
-    let jars: Vec<_> = paths
+    let mut jars: Vec<_> = paths
         .lines()
         .map(|row| PathBuf::from(row.splitn(3, '\t').nth(2).unwrap()))
         .collect();
+    // Separate experiment using the installed loader's actual selection.
+    // Keep root jar IDs stable. Unselected files in this cache are ignored.
+    let nested = root.join("nested/selected.tsv");
+    if nested.exists() {
+        let mut seen = std::collections::BTreeSet::new();
+        for line in fs::read_to_string(nested).unwrap().lines() {
+            let (digest, _) = line.split_once('\t').unwrap();
+            assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(seen.insert(digest.to_owned()), "duplicate selected archive");
+            let file = root.join("nested").join(format!("{digest}.jar"));
+            assert_eq!(mchyper_mmt::sha256_hex(&fs::read(&file).unwrap()), digest);
+            jars.push(file);
+        }
+        assert!(!seen.is_empty(), "empty nested selection");
+    }
     use mchyper_mmt::dep_graph::{FML_METADATA, MAX_DESCRIPTOR_BYTES, fml_versions_from_entries};
     let mut versions = Vec::new();
     let index = Arc::new(PlatformClassIndex::from_jars_with_resources(
