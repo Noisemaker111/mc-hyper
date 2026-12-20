@@ -30,7 +30,7 @@ fn paths_match_windows_jdk_and_legacy_config_caller() {
     fs::create_dir(&root).unwrap();
     fs::create_dir(root.join("config")).unwrap();
     fs::create_dir(root.join("mods")).unwrap();
-    fs::write(root.join("PathCalls.java"), include_str!("PathCalls.java")).unwrap();
+    fs::write(root.join("PathCalls.java"), crate::mod_shims::oracle_source("PathCalls")).unwrap();
     let compile = Command::new(home.join("bin/javac"))
         .current_dir(&root)
         .args(["-proc:none", "-cp", caller, "PathCalls.java"])

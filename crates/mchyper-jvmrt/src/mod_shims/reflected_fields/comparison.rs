@@ -75,7 +75,7 @@ fn compare(
 fn field_access_matches_selected_jdk() {
     compare(
         "FieldProbe",
-        include_str!("FieldProbe.java"),
+        &crate::mod_shims::oracle_source("FieldProbe"),
         &["Limit", "Label", "Options", "Child", "Registry", "Locked"],
         &[
             ("ReadConfig", 99),
@@ -92,7 +92,7 @@ fn field_access_matches_selected_jdk() {
 fn property_data_matches_selected_jdk() {
     compare(
         "CarryProbe",
-        include_str!("CarryProbe.java"),
+        &crate::mod_shims::oracle_source("CarryProbe"),
         &[
             "tschipp/carryon/config/AnnotationData",
             "tschipp/carryon/config/PropertyData",

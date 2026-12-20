@@ -108,7 +108,7 @@ fn installed_codec_providers() {
         cmd.current_dir(&dir).arg("-cp").arg(&cp);
         cmd
     };
-    fs::write(dir.join("CodecCalls.java"), include_str!("CodecCalls.java")).unwrap();
+    fs::write(dir.join("CodecCalls.java"), crate::mod_shims::oracle_source("CodecCalls")).unwrap();
     assert!(
         cmd("javac")
             .args(["-proc:none", "CodecCalls.java"])
