@@ -9,61 +9,84 @@
 
 pub mod block_entity_level;
 pub mod block_entity_save;
+mod block_pos;
 mod block_properties;
+mod block_states;
+mod boxed_numbers;
+mod byte_buf;
 mod class_initialization;
 mod class_loading;
 mod class_modifiers;
 pub mod codec_providers;
+mod codecs;
+mod collection_utils;
+mod collections;
+mod commands;
 mod component_formatting;
+mod components;
 mod constant_pool;
 mod data_component_type;
-mod default_nbt;
-mod default_pack2;
-mod default_registries;
-mod default_runtime;
-mod default_shims;
 mod deferred_helpers;
+mod direction;
 mod directories;
+mod entities;
+mod exceptions;
 pub(crate) mod field_handles;
+mod filesystem;
+mod fluids;
+mod futures;
+mod game_singletons;
 mod heap_buffer;
 mod id_resolver;
+mod item_stack;
 mod item_stack_set;
 mod java_logging;
+mod jdk_internals;
+mod level;
 mod location_methods;
+mod log4j;
 mod logger_identity;
 mod logging_markers;
+mod mod_loading;
 mod mod_metadata;
 pub mod nbt_bridge;
 mod netty_maps;
 mod object_equality;
-mod pack4;
+mod objects;
+mod optional;
 mod path_operations;
 mod payload_type;
 mod platform_properties;
 #[cfg(test)]
 mod preview_tests;
 mod public_fields;
+mod random;
 mod reflected_factory;
 pub(crate) mod reflected_fields;
+mod reflection;
+mod registries;
 mod registry_codecs;
 mod registry_holders;
 mod registry_set_builder;
+mod resource_location;
 mod service_loader;
 mod sound_events;
 mod stack_walker;
 mod state_properties;
+mod static_values;
+mod streams;
 mod string_construction;
+mod strings;
+mod system;
 mod system_streams;
 #[cfg(test)]
 mod tests;
 mod thread_groups;
+mod uuid;
+mod vec3;
 mod voxel_shapes;
-mod wave2;
 
 pub use state_properties::PlacementState;
-use default_shims::register_default_mod_shims_with_state;
-use pack4::register_pack4_shims;
-use wave2::register_wave2_shims;
 
 #[cfg(test)]
 fn oracle_source(name: &str) -> String {
@@ -3303,6 +3326,96 @@ fn register_component_key(
         JValue::Null => "null".to_owned(),
         other => key_of(rt, state, other),
     }
+}
+
+/// Registers one shim family on the loader with the shared state.
+type RegisterFamily = fn(&mut ModClassLoader, &Arc<Mutex<ShimState>>, &mut usize);
+
+/// Every shim family, alphabetical. No key is registered by two families,
+/// so the order here does not decide which binding wins.
+const FAMILIES: &[RegisterFamily] = &[
+    block_entity_level::register,
+    block_pos::register,
+    block_properties::register,
+    block_states::register,
+    boxed_numbers::register,
+    byte_buf::register,
+    class_initialization::register,
+    class_loading::register,
+    class_modifiers::register,
+    codec_providers::register,
+    codecs::register,
+    collection_utils::register,
+    collections::register,
+    commands::register,
+    component_formatting::register,
+    components::register,
+    constant_pool::register,
+    data_component_type::register,
+    deferred_helpers::register,
+    direction::register,
+    directories::register,
+    entities::register,
+    exceptions::register,
+    field_handles::register,
+    filesystem::register,
+    fluids::register,
+    futures::register,
+    game_singletons::register,
+    heap_buffer::register,
+    id_resolver::register,
+    item_stack::register,
+    item_stack_set::register,
+    java_logging::register,
+    jdk_internals::register,
+    level::register,
+    location_methods::register,
+    log4j::register,
+    logger_identity::register,
+    logging_markers::register,
+    mod_loading::register,
+    mod_metadata::register,
+    netty_maps::register,
+    object_equality::register,
+    objects::register,
+    optional::register,
+    path_operations::register,
+    payload_type::register,
+    public_fields::register,
+    random::register,
+    reflected_factory::register,
+    reflected_fields::register,
+    reflection::register,
+    registries::register,
+    registry_codecs::register,
+    registry_holders::register,
+    registry_set_builder::register,
+    resource_location::register,
+    service_loader::register,
+    sound_events::register,
+    stack_walker::register,
+    state_properties::register,
+    static_values::register,
+    streams::register,
+    string_construction::register,
+    strings::register,
+    system::register,
+    system_streams::register,
+    thread_groups::register,
+    uuid::register,
+    vec3::register,
+    voxel_shapes::register,
+];
+
+fn register_default_mod_shims_with_state(
+    loader: &mut ModClassLoader,
+) -> (usize, Arc<Mutex<ShimState>>) {
+    let state = Arc::new(Mutex::new(ShimState::default()));
+    let mut count = 0_usize;
+    for register in FAMILIES {
+        register(loader, &state, &mut count);
+    }
+    (count, state)
 }
 
 /// Registers the full default JDK + Minecraft API shim surface on
