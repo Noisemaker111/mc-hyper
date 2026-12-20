@@ -52,7 +52,7 @@ export async function loadRun(dir: string) {
     dir, rows, errors, inputs, libraries, declarations, stats, suppressed, families:result.families,
     mode: {interpreter: !!report.interpreter, execution: report.execution ?? "declarations", ...(patch && {patch}),
       support: (report.support ?? []) as string[], ...(transformation && {enumDigest: transformation.classDigest as string})},
-    focused: !!(report.smoke || report.focus || report.initializer || report.groupSummary),
+    focused: !!(report.smoke || report.focus || report.lane || report.initializer || report.groupSummary),
   };
 }
 

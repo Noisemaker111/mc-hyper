@@ -43,3 +43,13 @@ Use a completed enum run with the MMT transformation receipt for this exact inst
 * `--patched-game` takes the jar whose SHA-256 is pinned in the MMT enum receipt. Selected support classes present in that archive use its bytecode. Others still come from the mapped game. Transformed enum bytes remain separate. This tests a client patch as a diagnostic input. Never infer server distribution parity from this result.
 * A saved comparison carries the exact patched owner list and path into subsequent focused replays. Changing the jar fails before execution. Review moved failures, initializer transitions and removed writes even when the number of returns increases.
 * Windows uses Python 3 to limit the constructor job to 6 GiB committed memory. On abort, inspect `active-*.tsv` in the evidence directory. These identify unfinished callers only. Never use an incomplete directory as a baseline.
+
+## Parallel replay
+
+Run `bun tools/constructor-lanes.ts BASE` or add `--json` for exact archive IDs. A jar with more than one attempted entrypoint belongs to one group based on the first terminal error in manifest order. Jars with only initializer errors form their own group. Clean jars are regression controls. The labels are for scheduling, not diagnoses. Retain every underlying event in the constructor run.
+
+Use `bun tools/pack-blockers.ts INDEX --compare BASE --lane files` to exercise all selected entries in the matching jars. Each entrypoint gets fresh runtime state. For the integrated result use `--same-mode` without a lane. The shared immutable archive index feeds up to four workers. One worker handles every entrypoint for each jar and the coordinator restores manifest order. The worker receipt records jar, worker and selected entry count, including filtered companions.
+
+Run `bun tools/constructor-lanes.ts BASE CURRENT` to compare unchanged populations and flag losses. Always run `bun tools/constructor-loop.ts BASE CURRENT --require-no-loss` as well. A missing return, newly dirty startup or lost registration blocks promotion. Do not combine focused runs to infer a full pass.
+
+The automatic missing-class experiment consults the demand index's static field registrations and leaves their owners with the current provider. On the 456-jar baseline, replacing a sound class while its dependency was missing cost four clean starts and 712 recorded writes across nine jars. Excluding that provider retained all earlier starts and writes while preserving two additional clean callers. Index metadata can age, so inspect the current registrations before deliberately overriding a provider.

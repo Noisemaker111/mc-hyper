@@ -5,6 +5,7 @@ import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { exec, finding, main, need, step, verify } from "../lib/run";
 import { loadRun } from "./lib/constructor-loop";
+import { partition } from "./lib/constructor-lanes";
 import { zipEntries } from "./lib/jar";
 import { attempts, compare, declarationLookup, missingClasses, selectGroup, formatProgress, platformErrors, progress, startupSummary, summarize, verifyArchives, type Attempt } from "./lib/constructor-results";
 
@@ -16,6 +17,7 @@ const lines = (text: string) => text.split(/\r?\n/).filter(Boolean);
 await main("pack-blockers", async args => {
   const {positionals, values} = parseArgs({args, allowPositionals: true, options: {
     "patched-game": {type:"string"}, "extend-missing": {type:"boolean"},
+    lane: {type:"string"},
     "enum-proof": {type:"string"}, interpreter: {type:"boolean"}, "support-class": {type:"string", multiple:true}, "execute-enums": {type:"boolean"},
     match: {type:"string", multiple:true}, enums: {type:"boolean"}, plan: {type:"boolean"},
     "same-mode":{type:"boolean"}, "reset-mode":{type:"boolean"},
@@ -26,8 +28,8 @@ await main("pack-blockers", async args => {
     "bun tools/pack-blockers.ts DEMAND [--launcher VERSION.json] [--extend-missing] [--patched-game JAR] [--interpreter] [--execute-enums [--enum-proof RUN] [--support-class INTERNAL_NAME]...] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--same-mode | --reset-mode] [--focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
   const previous = values.compare && resolve(values.compare);
   const grouped = !!(values.enums || values.match);
-  const focused = !!(values.focus || values.initializer || grouped);
-  if (focused) assert(previous && !values.smoke && [values.focus, values.initializer, grouped].filter(Boolean).length === 1,
+  const focused = !!(values.focus || values.initializer || grouped || values.lane);
+  if (focused) assert(previous && !values.smoke && [values.focus, values.initializer, grouped, values.lane].filter(Boolean).length === 1,
     "Use --compare and one selection mode without --smoke");
   const saved = previous && (focused || values["same-mode"] || values["extend-missing"] || values["patched-game"]) ? await loadRun(previous) : undefined;
   if (saved) assert(!saved.focused, "Use a complete, unfiltered comparison as the baseline");
@@ -52,7 +54,8 @@ await main("pack-blockers", async args => {
       "Use --extend-missing with --compare and an existing game execution baseline");
     const [digest, file] = saved.declarations.trimEnd().split("\t");
     const lookup = declarationLookup(await Bun.file(file).bytes(), digest);
-    const additions = missingClasses(saved.rows, lookup).filter(n => !support.includes(n));
+    const registry = await read(resolve(positionals[0]), "registry.tsv");
+    const additions = missingClasses(saved.rows, lookup, registry).filter(n => !support.includes(n));
     assert(additions.length, "No new missing classes in pinned game");
     support.push(...additions);
   }
@@ -240,6 +243,12 @@ await main("pack-blockers", async args => {
       assert.deepEqual(saved.rows.map(r=>r.jar+"\t"+r.owner),candidates,"Changed baseline entrypoints");
       before = saved.rows;
     } else if (previous) before = attempts(await read(previous, "attempts.tsv"), candidates);
+    if (values.lane && saved) {
+      const work = partition(saved.rows, saved.errors);
+      before = saved.rows.filter(row => work.get(row.jar)?.lane === values.lane);
+      assert(before.length, "Unknown or empty baseline lane " + values.lane);
+      return before.map(row => row.jar + "\t" + row.owner);
+    }
     if (grouped && previous && before) {
       before = await select(before);
       return before.map(row => row.jar + "\t" + row.owner);
@@ -292,7 +301,7 @@ await main("pack-blockers", async args => {
   await Bun.write(join(out, "report.json"), JSON.stringify({...report, progress:totals, previousProgress, suppressed, smoke:!!values.smoke,
     attemptsDigest:sha(output), initializersDigest:sha(initializers), allAttemptsClean:summary.clean,
     groupSummary, interpreter:!!values.interpreter, execution, support, transformation, patchedGame, initializer:values.initializer,
-    focus:values.focus, declarationDigest, inputDigest:sha(manifest), libraryDigest:sha(await read(out, "libraries.tsv"))}, null, 2));
+    focus:values.focus, lane:values.lane, declarationDigest, inputDigest:sha(manifest), libraryDigest:sha(await read(out, "libraries.tsv"))}, null, 2));
   console.log(focused || values.smoke ? "Selected subset only" : "Isolated constructor results");
   console.log(summary.text);
   console.log(formatProgress(totals));

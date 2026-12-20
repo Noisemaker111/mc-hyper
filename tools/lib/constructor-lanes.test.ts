@@ -1,0 +1,43 @@
+import {expect,test} from "bun:test";
+import {partition, laneReport} from "./constructor-lanes";
+import {attempts,missingClasses} from "./constructor-results";
+
+const selected = ["1\tOne","1\tOther","2\tTwo","3\tOk","4\tSide"];
+const rows = attempts([
+  "1\tOne\ta\t()V\tfailed\tmethod not found: java/io/File.open()V\treg=a",
+  "1\tOther\tb\t()V\tfailed\tfield not found: game/Value.CODEC:Ltest/Codec;\t",
+  "2\tTwo\tc\t()V\treturned\t\t",
+  "3\tOk\td\t()V\treturned\t\treg=d",
+  "4\tSide\t\t\tfiltered\t\t",
+].join("\n"),selected);
+const base = {rows,errors:"1\tOne\tLibrary\tfirst\n2\tTwo\tLibrary\tmissing\n"};
+
+test("parallel assignments keep each jar whole and distinguish returned initializers from clean controls", () => {
+  const work = partition(rows,base.errors);
+  expect([...work.keys()]).toEqual([1,2,3]);
+  expect(work.get(1)).toMatchObject({attempts:2,lane:"files",initializers:["Library: first"]});
+  expect(work.get(1)!.terminal.length).toBe(2);
+  expect(laneReport(base)).toEqual({
+    clean:{jars:[3], attempts:1, clean:1, losses:[]},
+    files:{jars:[1], attempts:2, clean:0, losses:[]},
+    initializers:{jars:[2], attempts:1, clean:0, losses:[]},
+  });
+  expect(() => partition([...rows,rows[0]],"")).toThrow("duplicate");
+  expect(() => partition(rows,"4\tSide\tLibrary\tmissing")).toThrow("without attempted");
+});
+
+test("lanes preserve the baseline even after failures move and flag lost registrations", () => {
+  const changed = rows.map(r=>({...r,writes:[]}));
+  changed[0].error = "field not found: game/Other.CODEC:Ltest/Codec;";
+  const report = laneReport(base,{rows:changed,errors:""});
+  expect(report.files.losses).toEqual([1]);
+  expect(report.clean.losses).toEqual([3]);
+  expect(report.initializers.clean).toBe(1);
+  expect(() => laneReport(base,{rows:changed.slice(1),errors:""})).toThrow();
+});
+
+test("automatic expansion does not shadow existing static field providers", () => {
+  const misses = ["game/Bound", "game/Available"].map(n=>({...rows[0],error:"class not found: "+n}));
+  const registry = "game/Bound.A:Lgame/Bound;\ngame/Available.of:()Lgame/Bound;";
+  expect(missingClasses(misses,name=>({name}),registry)).toEqual(["game/Available"]);
+});

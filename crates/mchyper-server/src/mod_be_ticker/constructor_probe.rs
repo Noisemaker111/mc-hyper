@@ -130,10 +130,20 @@ fn isolated_constructors() {
     }
     let selected = fs::read_to_string(root.join("selected.tsv")).unwrap();
     let lines: Vec<_> = selected.lines().collect();
+    // Schedule each archive once, including every entrypoint and any
+    // side-filtered companions. Keep the result order independent of timing.
+    let mut groups = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+    for (i, line) in lines.iter().enumerate() {
+        let id = line.split_once('\t').unwrap().0.parse::<usize>().unwrap();
+        groups.entry(id).or_default().push(i);
+    }
+    let groups: Vec<_> = groups.into_iter().collect();
     let next = AtomicUsize::new(0);
     let workers = thread::available_parallelism()
         .map_or(1, usize::from)
+        .min(groups.len())
         .min(4);
+    let mut owners = vec![None; lines.len()];
     let mut rows = vec![String::new(); lines.len()];
     let mut initializers = vec![String::new(); lines.len()];
     thread::scope(|scope| {
@@ -141,22 +151,24 @@ fn isolated_constructors() {
         for worker in 0..workers {
             let send = send.clone();
             let active = root.join(format!("active-{worker}.tsv"));
-            let (lines, next, fresh) = (&lines, &next, &fresh);
+            let (lines, groups, next, fresh) = (&lines, &groups, &next, &fresh);
             scope.spawn(move || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(line) = lines.get(i) else { break };
-                    // An abort must leave the active callers identifiable.
-                    // Only a complete run publishes attempts and initializer data.
-                    fs::write(&active, line).unwrap();
-                    send.send((i, probe(line, fresh()))).unwrap();
+                    let job = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((_, indices)) = groups.get(job) else { break };
+                    for &i in indices {
+                        let line = lines[i];
+                        fs::write(&active, line).unwrap();
+                        send.send((worker, i, probe(line, fresh()))).unwrap();
+                    }
                     fs::remove_file(&active).unwrap();
                 }
             });
         }
         drop(send);
         let mut last = Instant::now();
-        for (count, (i, (row, errors))) in receive.into_iter().enumerate() {
+        for (count, (worker, i, (row, errors))) in receive.into_iter().enumerate() {
+            assert!(owners[i].replace(worker).is_none(), "duplicate constructor result");
             rows[i] = row;
             initializers[i] = errors;
             if last.elapsed().as_secs() >= 10 {
@@ -166,6 +178,13 @@ fn isolated_constructors() {
         }
     });
     assert!(rows.iter().all(|row| !row.is_empty()));
+    let mut assignments = String::new();
+    for (jar, indices) in groups {
+        let worker = owners[indices[0]].unwrap();
+        assert!(indices.iter().all(|&i| owners[i] == Some(worker)));
+        assignments.push_str(&format!("{jar}\t{worker}\t{}\n", indices.len()));
+    }
+    fs::write(root.join("workers.tsv"), assignments).unwrap();
     fs::write(root.join("initializers.tsv"), initializers.concat()).unwrap();
     fs::write(root.join("attempts.tsv"), rows.concat()).unwrap();
 }
