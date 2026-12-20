@@ -1,13 +1,17 @@
 //! Print the stock NeoForge selection for a server folder as TSV:
 //! `kind  file  parent  sha256  copies` (parent and digest are `-` for root
 //! jars; copies is `differ` when several parents ship different bytes).
-//!   cargo run -p mchyper-mmt --example neoforge_discovery -- SERVER_DIR
+//!   cargo run -p mchyper-mmt --example neoforge_discovery -- SERVER_DIR [UNIVERSAL_JAR]
+//! The universal jar defaults to the server folder's own NeoForge install.
 use mchyper_mmt::neoforge_discovery::{discover_neoforge_mods, neoforge_server_install};
 use std::path::PathBuf;
 
 fn main() {
     let dir = PathBuf::from(std::env::args().nth(1).expect("usage: neoforge_discovery SERVER_DIR"));
-    let (version, universal) = neoforge_server_install(&dir).expect("no NeoForge server install");
+    let (version, universal) = match std::env::args().nth(2) {
+        Some(jar) => ("external".to_owned(), PathBuf::from(jar)),
+        None => neoforge_server_install(&dir).expect("no NeoForge server install"),
+    };
     let report = discover_neoforge_mods(&dir.join("mods"), &[universal], &["minecraft"]).expect("discovery");
     eprintln!("neoforge {version}: {} files", report.files.len());
     for file in &report.files {

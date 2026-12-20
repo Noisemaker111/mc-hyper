@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Compare the Rust NeoForge selection with a stock server launch.
-//   bun tools/neoforge-discovery.ts SERVER_DIR [--stock-log logs/debug.log] [--out DIR]
+//   bun tools/neoforge-discovery.ts SERVER_DIR [--stock-log logs/debug.log] [--universal JAR] [--out DIR]
 // Rust selection: crates/mchyper-mmt/examples/neoforge_discovery.rs (no JVM).
 // Stock truth: FML's "Found <kind> file" lines minus UniqueModListBuilder losers.
 // Third-party launcher services (IDependencyLocator etc.) are reported, not run,
@@ -10,11 +10,12 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 const { values, positionals } = parseArgs({ args: Bun.argv.slice(2), allowPositionals: true,
-  options: { "stock-log": { type: "string" }, out: { type: "string" } } });
+  options: { "stock-log": { type: "string" }, universal: { type: "string" }, out: { type: "string" } } });
 if (positionals.length !== 1) { console.error("usage: neoforge-discovery.ts SERVER_DIR [--stock-log FILE] [--out DIR]"); process.exit(2); }
 const root = resolve(import.meta.dir, "..");
 const server = resolve(positionals[0]);
-const run = Bun.spawnSync(["cargo", "run", "--locked", "-q", "-p", "mchyper-mmt", "--example", "neoforge_discovery", "--", server],
+const run = Bun.spawnSync(["cargo", "run", "--locked", "-q", "-p", "mchyper-mmt", "--example", "neoforge_discovery", "--", server,
+  ...(values.universal ? [resolve(values.universal)] : [])],
   { cwd: root, stderr: "pipe" });
 const notes = run.stderr.toString();
 if (run.exitCode !== 0 && run.exitCode !== 3) { console.error(notes); process.exit(2); }
