@@ -27,6 +27,7 @@ mod logger_identity;
 mod logging_markers;
 mod mod_metadata;
 mod netty_maps;
+mod object_equality;
 mod path_operations;
 mod payload_type;
 mod platform_properties;
@@ -40,9 +41,11 @@ mod registry_holders;
 mod registry_set_builder;
 mod service_loader;
 mod sound_events;
+mod stack_walker;
 mod state_properties;
 mod string_construction;
 mod thread_groups;
+mod voxel_shapes;
 
 #[cfg(test)]
 fn oracle_source(name: &str) -> String {
@@ -4293,11 +4296,7 @@ fn register_default_mod_shims_with_state(
             Some(value) => Ok(Some(*value)),
         }
     });
-    reg(loader, &state, &mut count, "java/util/Objects", "equals", "(Ljava/lang/Object;Ljava/lang/Object;)Z", |state, rt, args| {
-        let st = lock(state);
-        let equal = values_equal(rt, &st, args.first().copied().unwrap_or(JValue::Null), args.get(1).copied().unwrap_or(JValue::Null));
-        Ok(Some(JValue::I32(i32::from(equal))))
-    });
+    object_equality::register(loader, &state, &mut count);
     reg(loader, &state, &mut count, "java/util/Objects", "hashCode", "(Ljava/lang/Object;)I", |state, rt, args| {
         let st = lock(state);
         Ok(Some(JValue::I32(hash_of(rt, &st, args.first().copied().unwrap_or(JValue::Null)))))
@@ -8561,7 +8560,9 @@ fn register_default_mod_shims_with_state(
     reg(loader, &state, &mut count, "java/lang/Thread", "registerNatives", "()V", |_, _, _| {
         Ok(None)
     });
+    stack_walker::register(loader, &state, &mut count);
     thread_groups::register(loader, &state, &mut count);
+    voxel_shapes::register(loader, &state, &mut count);
     reg(loader, &state, &mut count, "java/lang/String", "intern", "()Ljava/lang/String;", |_, rt, args| {
         let handle = recv_handle(args)?;
         let Some(text) = heap_string(rt, JValue::Ref(handle)) else {
@@ -8797,8 +8798,23 @@ fn register_default_mod_shims_with_state(
     reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "arrayBaseOffset0", "(Ljava/lang/Class;)I", |_, _, _| {
         Ok(Some(JValue::I32(0)))
     });
-    reg(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "arrayIndexScale0", "(Ljava/lang/Class;)I", |_, _, _| {
-        Ok(Some(JValue::I32(1)))
+    reg_ctx(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "arrayIndexScale0", "(Ljava/lang/Class;)I", |loader, _, rt, args| {
+        // ArraysSupport derives its vector width from long[]. A unit stride
+        // for every primitive made the JDK attempt overlapping 8-byte reads.
+        // References still use one slot in the interpreter's reference heap.
+        let mirror = args.get(1).and_then(|v| v.as_ref())
+            .ok_or_else(|| loader.implicit_exception("java/lang/NullPointerException", rt))?;
+        let width = match loader.class_name_of_object(mirror) {
+            Some("[Z" | "[B") => 1,
+            Some("[S" | "[C") => 2,
+            Some("[I" | "[F") => 4,
+            Some("[J" | "[D") => 8,
+            Some(name) if name.starts_with("[L") || name.starts_with("[[") => 1,
+            // This HotSpot build attempts to throw java/lang/InvalidClassException
+            // for non-arrays. The class does not exist in java.lang.
+            _ => return Err(loader.implicit_exception("java/lang/NoClassDefFoundError", rt)),
+        };
+        Ok(Some(JValue::I32(width)))
     });
     reg_ctx(loader, &state, &mut count, "jdk/internal/misc/Unsafe", "allocateUninitializedArray", "(Ljava/lang/Class;I)Ljava/lang/Object;", |loader, _, rt, args| {
         let cls = args.get(1).and_then(|v| v.as_ref());

@@ -82,11 +82,22 @@ fn installed_codec_providers() {
         methods.push("textRoundTrip");
     }
 
+    // The named jar omits the language bundle and version.json. The stock
+    // caller verifies the original resource archive before running bootstrap.
+    let resources = methods.contains(&"textRoundTrip").then(|| {
+        PathBuf::from(
+            env::var_os("MCHYPER_STOCK_RESOURCES")
+                .expect("original 1.21.1 client resource archive"),
+        )
+    });
     let cp = env::join_paths(
-        [&dir, &game].into_iter().chain(
-            libs.iter()
-                .filter(|p| p.extension().is_some_and(|e| e == "jar")),
-        ),
+        [&dir, &game]
+            .into_iter()
+            .chain(
+                libs.iter()
+                    .filter(|p| p.extension().is_some_and(|e| e == "jar")),
+            )
+            .chain(resources.iter()),
     )
     .unwrap();
     let cmd = |name: &str| {
@@ -169,6 +180,18 @@ fn installed_codec_providers() {
         }
         loader.capture_platform_init_errors();
         bind_platform_codecs(&mut loader).unwrap();
+        if method == "textRoundTrip" {
+            // The stock text codec needs the complete component tree. A
+            // flattened chat string cannot supply styles and siblings.
+            for owner in [
+                "net/minecraft/network/chat/Component",
+                "net/minecraft/network/chat/MutableComponent",
+            ] {
+                loader
+                    .define_class_bytes(&named.load_class_bytes(owner).unwrap())
+                    .unwrap();
+            }
+        }
         for class in &classes {
             loader.define_class_bytes(class).unwrap();
         }

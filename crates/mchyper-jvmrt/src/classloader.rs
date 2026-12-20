@@ -1812,6 +1812,7 @@ pub struct ModClassLoader {
     exec_depth: u32,
     // Defining class of the Java frame currently calling into host shims.
     active_owner: Option<ClassId>,
+    parent_owner: Option<ClassId>,
     total_exec_steps: u64,
 }
 
@@ -2597,6 +2598,13 @@ impl ModClassLoader {
     /// The loaded class with this internal name, if any.
     pub fn loaded_class(&self, name: &str) -> Option<&LoadedClass> {
         self.classes.get(name)
+    }
+
+    // StackWalker.getCallerClass skips its immediate Java caller. Track frame
+    // identity, not distinct owners: two adjacent frames may be in one class.
+    pub(crate) fn parent_class(&self) -> Option<&str> {
+        let owner = self.parent_owner?;
+        self.class_ids.iter().find_map(|(name, id)| (*id == owner).then_some(name.as_str()))
     }
 
     pub(crate) fn caller_class(&self) -> Option<&str> {
@@ -5201,9 +5209,11 @@ impl ModClassLoader {
         }
         self.exec_depth += 1;
         let previous = self.active_owner;
+        let parent = std::mem::replace(&mut self.parent_owner, previous);
         self.active_owner = self.class_id_of(defining_class);
         let result = self.execute_method_inner(defining_class, method, args_in, rt);
         self.active_owner = previous;
+        self.parent_owner = parent;
         self.exec_depth -= 1;
         if matches!(result, Err(ClassLoadError::StepLimitExceeded))
             && std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some()

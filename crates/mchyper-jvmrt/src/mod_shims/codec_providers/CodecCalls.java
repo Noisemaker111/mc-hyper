@@ -19,22 +19,29 @@ public final class CodecCalls {
         child.append(Component.literal("deep"));
         base.append(child);
 
+        if (base.getSiblings().size() != 2 || child.getSiblings().size() != 1)
+            throw new AssertionError("lost children before encoding");
         var codec = ComponentSerialization.CODEC;
         var ops = JsonOps.INSTANCE;
         var encoded = codec.encodeStart(ops, base);
-        var json = encoded.getOrThrow(msg -> new RuntimeException(String.valueOf(msg)));
-        var decoded = codec.parse(ops, json).getOrThrow(msg -> new RuntimeException(String.valueOf(msg)));
+        var json = encoded.getOrThrow(msg -> new RuntimeException("encode: " + msg));
+        var fields = json.getAsJsonObject();
+        if (!fields.has("extra") || !fields.has("color") || !fields.has("bold") ||
+                fields.getAsJsonArray("extra").size() != 2) return -6;
+        var decoded = codec.parse(ops, json).getOrThrow(msg -> new RuntimeException("decode: " + msg));
 
-        var json2 = codec.encodeStart(ops, decoded).getOrThrow(msg -> new RuntimeException(String.valueOf(msg)));
-        if (!json.equals(json2)) return 0;
-        if (!"hello worldchilddeep".equals(decoded.getString())) return 0;
-        if (decoded.getSiblings().isEmpty()) return 0;
+        if (decoded.getSiblings().size()!=2) return -7;
+        if (!decoded.getStyle().isBold()) return -8;
+        var json2 = codec.encodeStart(ops, decoded).getOrThrow(msg -> new RuntimeException("re-encode: " + msg));
+        if (!json.equals(json2)) throw new IllegalStateException(json.toString() + " vs " + json2.toString());
+        if (!"hello worldchilddeep".equals(decoded.getString())) return -2;
+        if (decoded.getSiblings().isEmpty()) return -3;
 
         var badColor = codec.parse(ops, JsonParser.parseString("{\"text\":\"ok\",\"color\":\"not-a-color\"}"));
-        if (!badColor.isError()) return 0;
+        if (!badColor.isError()) return -4;
 
         var badNested = codec.parse(ops, JsonParser.parseString("{\"text\":\"ok\",\"extra\":[{\"text\":\"x\",\"color\":\"nope\"}]}"));
-        if (!badNested.isError()) return 0;
+        if (!badNested.isError()) return -5;
         return 1;
     }
 
@@ -102,12 +109,20 @@ public final class CodecCalls {
     }
 
     public static void main(String[] methods) throws Exception {
+        // Bootstrap installs a logging PrintStream. Keep the comparison
+        // output on the original stream so each method has an exact row.
+        var results = System.out;
         if (List.of(methods).contains("textRoundTrip")) {
+            var resources = java.nio.file.Path.of(System.getenv("MCHYPER_STOCK_RESOURCES"));
+            var digest = java.security.MessageDigest.getInstance("SHA-1")
+                    .digest(java.nio.file.Files.readAllBytes(resources));
+            if (!"30c73b1c5da787909b2f73340419fdf13b9def88".equals(java.util.HexFormat.of().formatHex(digest)))
+                throw new AssertionError("wrong stock resources");
             net.minecraft.SharedConstants.tryDetectVersion();
             net.minecraft.server.Bootstrap.bootStrap();
         }
         for (String name : methods) {
-            System.out.println(name + "=" + CodecCalls.class.getMethod(name).invoke(null));
+            results.println(name + "=" + CodecCalls.class.getMethod(name).invoke(null));
         }
     }
 }
