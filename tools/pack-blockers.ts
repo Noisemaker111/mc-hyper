@@ -25,7 +25,7 @@ await main("pack-blockers", async args => {
     launcher: {type:"string"}, focus: {type:"string"}, declarations: {type:"string"}, initializer: {type:"string"},
   }});
   await need("one api-demand run", () => positionals.length === 1 ||
-    "bun tools/pack-blockers.ts DEMAND [--launcher VERSION.json] [--extend-missing] [--patched-game JAR] [--interpreter] [--execute-enums [--enum-proof RUN] [--support-class INTERNAL_NAME]...] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--same-mode | --reset-mode] [--lane NAME | --focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
+    "bun tools/pack-blockers.ts DEMAND [--launcher VERSION.json] [--extend-missing] [--patched-game JAR] [--interpreter] [--execute-enums [--enum-proof RUN] [--support-class INTERNAL_NAME]...] [--library JAR_OR_DIR] [--smoke] [--compare RUN [--same-mode | --reset-mode] [--lane NAME ... | --first-batch NAME ... (requires --same-mode) | --focus TEXT | --initializer TEXT | [--enums] [--match TEXT]... [--plan]]]");
   const previous = values.compare && resolve(values.compare);
   const grouped = !!(values.enums || values.match);
   const focused = !!(values.focus || values.initializer || grouped || values.lane);

@@ -2,6 +2,27 @@
 
 The player test is an existing installation that can join, craft, place a registered block, restart, reconnect and reopen in stock with the same inventory, position and block state. Use disposable copies. Isolated constructor results decide where to work. Only the player test establishes compatibility.
 
+## Replay the 228 remaining jars in two batches
+
+Keep the original assignments even if a failure changes. The 456 attempted jars in constructors-rQTLUI split into 228 clean controls, 161 jars in the first four groups and 67 in the next four. A jar's first terminal failure takes precedence over initializer errors. All its entrypoints stay together. Group names describe the symptom used for scheduling. Use bytecode and independent Java calls to identify the underlying cause.
+
+```powershell
+$base = ".runs/constructors-rQTLUI"
+$index = ".runs/demand-c2Bd90"
+$one = @("--lane","runtime","--lane","registries","--lane","files","--lane","exceptions")
+$two = @("--lane","game","--lane","properties","--lane","providers","--lane","initializers")
+bun tools/pack-blockers.ts $index --compare $base --same-mode @one
+bun tools/constructor-lanes.ts $base FIRST_RESULT @one
+bun tools/pack-blockers.ts $index --compare $base --same-mode @two
+bun tools/constructor-lanes.ts $base SECOND_RESULT @two
+bun tools/pack-blockers.ts $index --compare $base --same-mode --first-batch runtime --first-batch registries --first-batch files --first-batch exceptions
+bun tools/constructor-lanes.ts $base FULL_RESULT
+bun tools/constructor-loop.ts $base FULL_RESULT --require-no-loss
+bun tools/constructor-loop.ts FULL_RESULT --require-clean
+```
+
+Replace the result placeholders with the corresponding evidence directories. Check each exit code before continuing. Focused comparisons reject missing, additional or reordered callers and settings changes. A complete run with `--first-batch` drains the selected groups before starting the remainder and controls. Inspect both batch completion counts and the worker receipt. The last two checks answer different questions. Prior successes can survive while many constructors still fail.
+
 ## Pick the next group from a completed run
 
 Start with `bun tools/constructor-loop.ts RUN`. The report groups normally returning callers by their first recorded initializer failure. Subsequent errors can overlap and their order alone cannot establish causation. The printed selection command includes other callers that experienced the same error. New captures pin the raw attempts and initializer events. Older captures allow checks against the saved totals and available groupings only.
