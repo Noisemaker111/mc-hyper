@@ -127,7 +127,9 @@ async function main() {
     const scoreboardPath = join(root, "scoreboard.md");
     writeFileSync(scoreboardPath, replaceHeadline(readFileSync(scoreboardPath, "utf8"), renderHeadline(cov, ledger.filter((r) => r[1] === "open").map((r) => r[0]))));
     const note = values["accept-gate-change"] ? `${values.note} (gate change: ${values["accept-gate-change"]})` : values.note;
-    const time = new Date().toISOString().slice(0, 16);
+    const now = new Date();
+    // Local wall-clock time, matching the earlier rows of docs/throughput.tsv.
+    const time = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
     const agents = Number(values.agents ?? process.env.MCHYPER_AGENTS ?? 1);
     writeFileSync(join(root, "docs/throughput.tsv"), readFileSync(join(root, "docs/throughput.tsv"), "utf8").replace(/\n*$/, "\n") + throughputRow(time, head, agents, cov, rebaseSeconds, note) + "\n");
     git(["add", ...GENERATED]);
