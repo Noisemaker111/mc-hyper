@@ -175,6 +175,12 @@ test("identical duplicates collapse to one selection with both occurrences", () 
   expect(idx.selections[0].status).toBe("selected");
   expect(idx.selections[0].occurrences).toHaveLength(2);
   expect(idx.lookupMember("example/Lib", { kind: "method", name: "go", desc: "()V" }).status).toBe("found");
+  const missing = storedZip([
+    {name: "META-INF/jarjar/metadata.json", data: metadata([contained("g","lib","2.0","META-INF/jarjar/missing.jar")])},
+  ]);
+  const incomplete = buildProviderIndex([src("a.jar",mk()),src("b.jar",missing)]);
+  expect(incomplete.selections[0].status).toBe("absent");
+  expect(incomplete.lookupMember("example/Lib", {kind:"method",name:"go",desc:"()V"}).status).toBe("nested-not-selected");
 });
 
 test("missing and unsafe metadata paths yield no provider", () => {

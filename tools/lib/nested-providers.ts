@@ -249,7 +249,10 @@ export function buildProviderIndex(sources: readonly JarSource[], opts: { maxDep
       missingOccurrences: missingById.get(key) ?? 0,
     };
     const distinct = new Map(groupCands.map((c) => [`${c.meta.artifactVersion}\0${c.sha256}\0${c.meta.isObfuscated ? 1 : 0}`, c]));
-    if (distinct.size > 1) {
+    if (sel.missingOccurrences > 0) {
+      // A missing copy can carry a conflicting range or different bytes.
+      sel.status = "absent";
+    } else if (distinct.size > 1) {
       sel.status = "ambiguous";
     } else if (distinct.size === 1) {
       const [only] = distinct.values();
