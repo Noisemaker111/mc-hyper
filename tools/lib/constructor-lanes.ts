@@ -81,3 +81,23 @@ export function workerCounts(rows: Attempt[], assignments: string) {
   assert(!pending.size, "missing worker assignments");
   return Object.fromEntries(workers);
 }
+
+// Keep the original jar partition even after a failure moves to another
+// subsystem. Filtered companions travel with the rest of their archive.
+export function selectLanes(rows: Attempt[], errors: string, requested: string[]) {
+  const work = partition(rows,errors);
+  const names = new Set([...work.values()].map(w=>w.lane));
+  assert(requested.length && new Set(requested).size === requested.length,"empty or duplicate lane");
+  for (const name of requested) assert(names.has(name),"unknown or empty baseline lane " + name);
+  return rows.filter(row => requested.includes(work.get(row.jar)?.lane ?? ""));
+}
+
+// For a complete run, drain the first group before scheduling the rest.
+// Include untouched clean controls and filtered-only jars in the last batch.
+export function firstBatch(rows: Attempt[], errors: string, requested: string[]) {
+  assert(!requested.includes("clean"),"clean controls run with the final batch");
+  const jars = new Set(selectLanes(rows,errors,requested).map(row=>row.jar));
+  assert([...partition(rows,errors).values()].some(w=>w.lane!=="clean" && !jars.has(w.jar)),
+    "no second group of failing jars");
+  return [...jars].sort((a,b)=>a-b).join("\n")+"\n";
+}

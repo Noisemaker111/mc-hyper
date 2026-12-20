@@ -1,5 +1,5 @@
 import {expect,test} from "bun:test";
-import {partition, laneReport, workerCounts} from "./constructor-lanes";
+import {firstBatch, selectLanes, partition, laneReport, workerCounts} from "./constructor-lanes";
 import {attempts,missingClasses} from "./constructor-results";
 
 const selected = ["1\tOne","1\tOther","2\tTwo","3\tOk","4\tSide"];
@@ -11,6 +11,15 @@ const rows = attempts([
   "4\tSide\t\t\tfiltered\t\t",
 ].join("\n"),selected);
 const base = {rows,errors:"1\tOne\tLibrary\tfirst\n2\tTwo\tLibrary\tmissing\n"};
+
+test("staged comparisons select whole archives and reserve controls for the final batch", () => {
+  expect(selectLanes(rows,base.errors,["initializers","files"]).map(r=>r.jar)).toEqual([1,1,2]);
+  expect(firstBatch(rows,base.errors,["files"])).toBe("1\n");
+  expect(() => firstBatch(rows,base.errors,["files","initializers"])).toThrow("no second");
+  expect(() => firstBatch(rows,base.errors,["clean"])).toThrow("controls");
+  expect(() => selectLanes(rows,base.errors,["files","files"])).toThrow("duplicate");
+  expect(() => selectLanes(rows,base.errors,["files","missing"])).toThrow("unknown");
+});
 
 test("parallel assignments keep each jar whole and distinguish returned initializers from clean controls", () => {
   const work = partition(rows,base.errors);

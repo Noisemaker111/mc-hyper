@@ -5,7 +5,7 @@ import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { exec, finding, main, need, step, verify } from "../lib/run";
 import { loadRun } from "./lib/constructor-loop";
-import { partition, workerCounts } from "./lib/constructor-lanes";
+import { firstBatch, selectLanes, workerCounts } from "./lib/constructor-lanes";
 import { zipEntries } from "./lib/jar";
 import { attempts, compare, declarationLookup, missingClasses, selectGroup, formatProgress, platformErrors, progress, startupSummary, summarize, verifyArchives, type Attempt } from "./lib/constructor-results";
 
@@ -17,7 +17,7 @@ const lines = (text: string) => text.split(/\r?\n/).filter(Boolean);
 await main("pack-blockers", async args => {
   const {positionals, values} = parseArgs({args, allowPositionals: true, options: {
     "patched-game": {type:"string"}, "extend-missing": {type:"boolean"},
-    lane: {type:"string"},
+    lane: {type:"string", multiple:true}, "first-batch":{type:"string", multiple:true},
     "enum-proof": {type:"string"}, interpreter: {type:"boolean"}, "support-class": {type:"string", multiple:true}, "execute-enums": {type:"boolean"},
     match: {type:"string", multiple:true}, enums: {type:"boolean"}, plan: {type:"boolean"},
     "same-mode":{type:"boolean"}, "reset-mode":{type:"boolean"},
@@ -29,6 +29,8 @@ await main("pack-blockers", async args => {
   const previous = values.compare && resolve(values.compare);
   const grouped = !!(values.enums || values.match);
   const focused = !!(values.focus || values.initializer || grouped || values.lane);
+  if (values["first-batch"]) assert(!focused && values["same-mode"] && !values.smoke,
+    "--first-batch requires an unfiltered --same-mode comparison");
   if (focused) assert(previous && !values.smoke && [values.focus, values.initializer, grouped, values.lane].filter(Boolean).length === 1,
     "Use --compare and one selection mode without --smoke");
   const saved = previous && (focused || values["same-mode"] || values["extend-missing"] || values["patched-game"]) ? await loadRun(previous) : undefined;
@@ -244,9 +246,7 @@ await main("pack-blockers", async args => {
       before = saved.rows;
     } else if (previous) before = attempts(await read(previous, "attempts.tsv"), candidates);
     if (values.lane && saved) {
-      const work = partition(saved.rows, saved.errors);
-      before = saved.rows.filter(row => work.get(row.jar)?.lane === values.lane);
-      assert(before.length, "Unknown or empty baseline lane " + values.lane);
+      before = selectLanes(saved.rows, saved.errors, values.lane);
       return before.map(row => row.jar + "\t" + row.owner);
     }
     if (grouped && previous && before) {
@@ -267,6 +267,8 @@ await main("pack-blockers", async args => {
     return candidates;
   });
   await Bun.write(join(out, "selected.tsv"), selected.join("\n") + "\n");
+  const first = saved && values["first-batch"] && firstBatch(saved.rows,saved.errors,values["first-batch"]);
+  if (first) await Bun.write(join(out,"first-batch.txt"),first);
   const guard = process.platform === "win32" ? ["python", join(root, "tools/constructor-job.py")] : [];
   await step("run isolated constructors", () => exec([...guard, "cargo", "test", "--locked", "-p", "mchyper-server", "--lib",
     "--", "--exact", "mod_be_ticker::constructor_probe::isolated_constructors", "--ignored", "--nocapture"],
@@ -303,7 +305,8 @@ await main("pack-blockers", async args => {
   await Bun.write(join(out, "report.json"), JSON.stringify({...report, progress:totals, previousProgress, suppressed, smoke:!!values.smoke,
     attemptsDigest:sha(output), workersDigest:sha(assignments), initializersDigest:sha(initializers), allAttemptsClean:summary.clean,
     groupSummary, interpreter:!!values.interpreter, execution, support, transformation, patchedGame, initializer:values.initializer,
-    focus:values.focus, lane:values.lane, declarationDigest, inputDigest:sha(manifest), libraryDigest:sha(await read(out, "libraries.tsv"))}, null, 2));
+    focus:values.focus, lane:values.lane, firstBatch:values["first-batch"], firstBatchDigest:first ? sha(first) : undefined,
+    declarationDigest, inputDigest:sha(manifest), libraryDigest:sha(await read(out, "libraries.tsv"))}, null, 2));
   console.log(focused || values.smoke ? "Selected subset only" : "Isolated constructor results");
   console.log(summary.text);
   console.log(formatProgress(totals));

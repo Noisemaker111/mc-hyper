@@ -34,6 +34,9 @@ export async function loadRun(dir: string) {
     assert(!await support.exists(), "Unexpected support selection");
   }
   const rows = attempts(output, lines(selected));
+  if (report.firstBatchDigest) {
+    assert.equal(hash(await read("first-batch.txt")), report.firstBatchDigest, "Changed first batch");
+  }
   if (report.workersDigest !== undefined) {
     const assignments = await read("workers.tsv");
     assert.equal(hash(assignments), report.workersDigest, "Changed worker assignments");

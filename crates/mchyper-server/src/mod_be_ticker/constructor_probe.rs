@@ -137,49 +137,65 @@ fn isolated_constructors() {
         let id = line.split_once('\t').unwrap().0.parse::<usize>().unwrap();
         groups.entry(id).or_default().push(i);
     }
-    let groups: Vec<_> = groups.into_iter().collect();
-    let next = AtomicUsize::new(0);
-    let workers = thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(groups.len())
-        .min(4);
+    let first_path = root.join("first-batch.txt");
+    let mut batches = Vec::new();
+    if first_path.exists() {
+        let mut first = Vec::new();
+        for entry in fs::read_to_string(first_path).unwrap().lines() {
+            let id = entry.parse::<usize>().unwrap();
+            first.push((id, groups.remove(&id).expect("duplicate or unknown first-batch jar")));
+        }
+        assert!(!first.is_empty() && !groups.is_empty());
+        batches.push(first);
+    }
+    batches.push(groups.into_iter().collect());
     let mut owners = vec![None; lines.len()];
     let mut rows = vec![String::new(); lines.len()];
     let mut initializers = vec![String::new(); lines.len()];
-    thread::scope(|scope| {
-        let (send, receive) = std::sync::mpsc::channel();
-        for worker in 0..workers {
-            let send = send.clone();
-            let active = root.join(format!("active-{worker}.tsv"));
-            let (lines, groups, next, fresh) = (&lines, &groups, &next, &fresh);
-            scope.spawn(move || {
-                loop {
-                    let job = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((_, indices)) = groups.get(job) else { break };
-                    for &i in indices {
-                        let line = lines[i];
-                        fs::write(&active, line).unwrap();
-                        send.send((worker, i, probe(line, fresh()))).unwrap();
+    let mut completed = 0;
+    for groups in &batches {
+        let next = AtomicUsize::new(0);
+        let workers = thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(groups.len())
+            .min(4);
+        thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            for worker in 0..workers {
+                let send = send.clone();
+                let active = root.join(format!("active-{worker}.tsv"));
+                let (lines, next, fresh) = (&lines, &next, &fresh);
+                scope.spawn(move || {
+                    loop {
+                        let job = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((_, indices)) = groups.get(job) else { break };
+                        for &i in indices {
+                            let line = lines[i];
+                            fs::write(&active, line).unwrap();
+                            send.send((worker, i, probe(line, fresh()))).unwrap();
+                        }
+                        fs::remove_file(&active).unwrap();
                     }
-                    fs::remove_file(&active).unwrap();
-                }
-            });
-        }
-        drop(send);
-        let mut last = Instant::now();
-        for (count, (worker, i, (row, errors))) in receive.into_iter().enumerate() {
-            assert!(owners[i].replace(worker).is_none(), "duplicate constructor result");
-            rows[i] = row;
-            initializers[i] = errors;
-            if last.elapsed().as_secs() >= 10 {
-                eprintln!("Completed {}/{} constructors", count + 1, lines.len());
-                last = Instant::now();
+                });
             }
-        }
-    });
+            drop(send);
+            let mut last = Instant::now();
+            for (count, (worker, i, (row, errors))) in receive.into_iter().enumerate() {
+                assert!(owners[i].replace(worker).is_none(), "duplicate constructor result");
+                rows[i] = row;
+                initializers[i] = errors;
+                if last.elapsed().as_secs() >= 10 {
+                    eprintln!("Completed {}/{} constructors", completed + count + 1, lines.len());
+                    last = Instant::now();
+                }
+            }
+        });
+        completed += groups.iter().map(|(_, indices)| indices.len()).sum::<usize>();
+        eprintln!("Batch complete: {completed}/{} entries", lines.len());
+    }
     assert!(rows.iter().all(|row| !row.is_empty()));
     let mut assignments = String::new();
-    for (jar, indices) in groups {
+    for (jar, indices) in batches.into_iter().flatten() {
         let worker = owners[indices[0]].unwrap();
         assert!(indices.iter().all(|&i| owners[i] == Some(worker)));
         assignments.push_str(&format!("{jar}\t{worker}\t{}\n", indices.len()));
