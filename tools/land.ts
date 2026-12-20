@@ -5,7 +5,7 @@
 // merged/patch-equivalent worktrees (dry-run by default, fail-closed).
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve as resolvePath } from "node:path";
-import { ROOT } from "./lib/machine.ts";
+import { ROOT, which } from "./lib/machine.ts";
 import { checkGoldenGuard } from "./parity-diff.ts";
 
 export interface LandArgs {
@@ -263,6 +263,14 @@ export function readyCheck(explicitBase?: string, root = ROOT): ReadyResult {
       const shown = gitOut(["show", "HEAD:" + rel], root);
       const text = shown ?? (existsSync(join(root, rel)) ? readFileSync(join(root, rel), "utf8") : "");
       for (const hit of scanRustForStubs(rel, text)) reasons.push("stub macro in changed Rust: " + hit);
+    }
+    // `/// Java `net.minecraft.pkg.Class#method`` tags in changed Rust must name real vanilla symbols, and
+    // changed code that clearly recreates a vanilla method says which (.portmap.toml; skips without portmap/jar).
+    const portmap = checkedRustFiles.length && existsSync(join(root, ".portmap.toml")) ? which("portmap") : null;
+    if (portmap) {
+      const r = Bun.spawnSync([portmap, "lint", "--changed", "--base", base], { cwd: root, stdout: "pipe", stderr: "pipe" });
+      const out = r.stdout.toString().trim().split(/\r?\n/);
+      if (r.exitCode === 1) reasons.push("portmap lint: " + out.filter((l) => !l.startsWith("portmap lint:")).slice(0, 6).join(" | "));
     }
   }
   return { ready: reasons.length === 0, sha, base, reasons, checkedRustFiles };

@@ -1,0 +1,47 @@
+# portmap (Better Rust Dev): one-call dossiers + shared notes for vanilla Minecraft classes/methods,
+# and `/// Java `net.minecraft.pkg.Class#method`` tags linking our Rust to the vanilla code it recreates.
+# Notes describe vanilla itself, so MC Hyper and Horizon share one store outside every checkout.
+#   portmap show net.minecraft.world.level.block.state.BlockBehaviour       members + notes + ports
+#   portmap show BlockBehaviour#getShape                                     javap -c of that method
+#   portmap note <Class or Class#method> "<finding>"
+
+[project]
+name = "mc-hyper"
+tags = ["Java"]
+variants = ["Vanilla", "Port of vanilla", "Mirrors vanilla"]
+optout = "none"
+symbol = '[a-z][\w]*(?:\.[a-z_][\w]*)*\.[A-Z][\w$]*(?:#[\w$<>]+)?'
+member_sep = "#"
+owner_segment_seps = [".", "$"]
+store = "{home}/.portmap/stores/minecraft-vanilla"
+autocommit = true
+store_git_init = true
+
+[vars]
+# Same pin tools/platform-proof.ts uses; MCHYPER_MAPPED_SERVER_JAR overrides it.
+jar = "${MCHYPER_MAPPED_SERVER_JAR:-{home}/.mmt/game/1.21.1/minecraft-1.21.1-named.jar}"
+javap = "${PORTMAP_JAVAP:-{home}/.mmt/jdks/temurin-25-windows-x64/bin/javap.exe}"
+
+[[source]]
+name = "vanilla"
+label = "1.21.1 (Mojang names)"
+index_cmd = "{self} adapter jvm-index {jar} --javap {javap} --prefix net.minecraft.,com.mojang."
+columns = ["symbol", "kind", "decl"]
+fingerprint = ["{jar}"]
+match_filter = '\tmethod\t'
+body_cmd = "{javap} -c -p -cp {jar} {owner}"
+body_section_start = '^  \S.*[ .]{member_re}\('
+body_section_end = '^$'
+owner_cmd = "{javap} -p -cp {jar} {owner}"
+owner_lines = 60
+
+[lint]
+scan = ["crates"]
+port_dirs = ["crates/mchyper-world/src", "crates/mchyper-server/src", "crates/mchyper-proto/src", "crates/mchyper-jvmrt/src/mod_shims"]
+base = "origin/hyper-v1"
+
+[hint]
+patterns = [
+  '''javap\b.*?\s["']?((?:net\.minecraft|com\.mojang)(?:\.\w+)+(?:\$\w+)*)''',
+  '''@game/((?:net\.minecraft|com\.mojang)(?:\.\w+)+(?:\$\w+)*)''',
+]
