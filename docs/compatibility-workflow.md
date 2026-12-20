@@ -23,6 +23,10 @@ Use explicit unknowns for missing inputs and unresolved behavior. Java reflectio
 
 When a stage fails, trace the earliest divergence that explains it. A failed initializer may be recorded after another one that it triggered. A common exception may have several causes. Keep the exact observations until a discriminating test proves which callers share the same prerequisite.
 
+## Ordinary launch loop
+
+Build launch experiments with `cargo build -p mchyper-server --profile iterate` (release optimization without fat LTO, seconds per rebuild) and keep `--release` for shipped binaries and stock timing comparisons. Every `--serve --pack` launch prints `session phase:` lines for discovery, inspection, AOT, content registry, session setup, jar loading, constructors and the initializer sweep. Set `MCHYPER_TRACE_BLOCK_STATES=1` for each constructor's outcome and milliseconds. Check a NeoForge selection against a stock log with `bun tools/neoforge-discovery.ts SERVER --stock-log logs/debug.log`.
+
 ## Repeatable work queue
 
 Use the [scoreboard](../scoreboard.md) to pick work that advances a player outcome. Keep packs and original saves read-only. Reserve a desktop, build directory, checkout and writable save for one writer each.
