@@ -58,6 +58,11 @@ impl ModClassLoader {
 
     pub(crate) fn implicit_exception(&mut self, class: &str, rt: &mut McRuntime) -> ClassLoadError {
         let object = rt.heap.alloc_instance(self.ensure_class_id(class), 1);
+        if let Some(filter) = trace_throw()
+            && class.contains(filter)
+        {
+            eprintln!("throw {class} raised in {}", self.caller_class().unwrap_or("<host>"));
+        }
         self.thrown(object, rt)
     }
 
@@ -194,6 +199,12 @@ impl ModClassLoader {
             && std::env::var_os("MCHYPER_TRACE_BLOCK_STATES").is_some()
         {
             eprintln!("unwinding {} {defining_class}.{}{}", self.exec_depth, method.name, method.descriptor);
+        }
+        if let Err(ClassLoadError::JavaException { class, description, .. }) = &result
+            && let Some(filter) = trace_throw()
+            && class.contains(filter)
+        {
+            eprintln!("throw {description} through {defining_class}.{}{}", method.name, method.descriptor);
         }
         if let Err(message) = &result
             && let Ok(filter) = std::env::var("MCHYPER_TRACE_BRIDGE")
@@ -1577,6 +1588,13 @@ impl ModClassLoader {
         stack.push(JValue::I32(value));
         Ok(())
     }
+}
+
+/// `MCHYPER_TRACE_THROW=<class substring>`: print where a matching Java
+/// exception is raised and every frame it unwinds through. Read once.
+fn trace_throw() -> Option<&'static str> {
+    static FILTER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    FILTER.get_or_init(|| std::env::var("MCHYPER_TRACE_THROW").ok()).as_deref()
 }
 
 pub(super) fn read_u8(code: &[u8], pc: &mut usize) -> Result<u8, ClassLoadError> {
