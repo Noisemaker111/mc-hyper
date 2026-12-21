@@ -3,6 +3,11 @@ import { setDefaultTimeout, test, expect } from "bun:test";
 // These tests build real git repositories with dozens of git processes; with
 // parallel agents compiling on the same machine they exceed the 5 s default.
 setDefaultTimeout(30_000);
+// Throwaway test repos must not run the user's global git hooks (core.hooksPath):
+// each hook spawns bun, and under load a hooked commit or push outlives the timeout.
+process.env.GIT_CONFIG_COUNT = "1";
+process.env.GIT_CONFIG_KEY_0 = "core.hooksPath";
+process.env.GIT_CONFIG_VALUE_0 = "/nonexistent-test-hooks";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

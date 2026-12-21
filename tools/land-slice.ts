@@ -29,6 +29,8 @@ const pct = (a: number, b: number) => (b ? ((100 * a) / b).toFixed(1) : "0.0");
 
 /** Conflicted paths that only touch generated records can be resolved by regenerating them. */
 export const onlyGenerated = (paths: string[]) => paths.length > 0 && paths.every((p) => GENERATED.includes(p));
+// A push loses a race only when the remote moved; anything else (a hook, credentials) must surface.
+export const pushRaced = (out: string) => /\[rejected\]|fetch first|non-fast-forward|cannot lock ref/.test(out);
 
 /** The scoreboard headline, rendered from reference-coverage output and the open ledger rows. */
 export function renderHeadline(cov: Coverage, openRows: string[]): string {
@@ -147,8 +149,9 @@ async function main() {
       console.log(`landed ${head} + records on hyper-v1 (attempt ${attempt}, rebase ${rebaseSeconds} s)`);
       return;
     }
-    console.log(`push raced another landing (attempt ${attempt}); dropping the records commit and retrying`);
     git(["reset", "-q", "--hard", "HEAD~1"]);
+    if (!pushRaced(push.out)) throw Error(`push failed (not a race with another landing):\n${push.out.slice(-3000)}`);
+    console.log(`push raced another landing (attempt ${attempt}); dropping the records commit and retrying`);
   }
   throw Error("could not land after 5 attempts");
 }
