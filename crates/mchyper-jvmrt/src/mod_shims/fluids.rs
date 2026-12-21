@@ -782,3 +782,6 @@ pub(super) fn register(
         Ok(Some(JValue::Ref(out)))
     });
 }
+
+#[cfg(test)]
+mod tests;

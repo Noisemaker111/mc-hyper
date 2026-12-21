@@ -162,3 +162,6 @@ pub(super) fn register(
         Ok(Some(JValue::I32(block_pos_hash(x, y, z))))
     });
 }
+
+#[cfg(test)]
+mod tests;

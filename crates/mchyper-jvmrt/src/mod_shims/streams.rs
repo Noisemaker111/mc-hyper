@@ -507,3 +507,6 @@ pub(super) fn register(
         Ok(Some(alloc_stream(rt, &mut st, items)))
     });
 }
+
+#[cfg(test)]
+mod tests;

@@ -343,3 +343,6 @@ pub(super) fn register(
         Ok(Some(alloc_object_array(rt, &elems)))
     });
 }
+
+#[cfg(test)]
+mod tests;

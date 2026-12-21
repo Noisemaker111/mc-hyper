@@ -58,8 +58,6 @@ mod optional;
 mod path_operations;
 mod payload_type;
 mod platform_properties;
-#[cfg(test)]
-mod preview_tests;
 mod public_fields;
 mod random;
 mod reflected_factory;
@@ -82,7 +80,7 @@ mod support;
 mod system;
 mod system_streams;
 #[cfg(test)]
-mod tests;
+mod test_support;
 mod thread_groups;
 mod uuid;
 mod vec3;

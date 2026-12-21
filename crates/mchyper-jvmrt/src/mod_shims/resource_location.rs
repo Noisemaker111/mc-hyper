@@ -212,3 +212,6 @@ pub(super) fn register(
         });
     }
 }
+
+#[cfg(test)]
+mod tests;

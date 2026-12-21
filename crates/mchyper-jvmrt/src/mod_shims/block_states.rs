@@ -491,3 +491,6 @@ pub(super) fn register(
         let _ = captured;
     }
 }
+
+#[cfg(test)]
+mod tests;
