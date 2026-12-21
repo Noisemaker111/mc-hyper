@@ -18,10 +18,12 @@ exe="${MCHYPER_GATE_EXE:-$here/target/iterate/mchyper-server}"
 [ -x "$exe" ] || { echo "build first: cargo build -p mchyper-server --profile iterate" >&2; exit 2; }
 [ -d "$pack" ] || { echo "missing pack: $pack" >&2; exit 2; }
 mkdir -p "$out"
+# A free loopback port per run, so parallel family owners never collide.
+port="${MCHYPER_GATE_PORT:-$(bun -e 'const s = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } }); console.log(s.port); s.stop(true)')}"
 start=$(date +%s)
 set +e
 MCHYPER_CONSTRUCT_ONLY="$mods" MCHYPER_CONSTRUCTION_RECEIPTS="$out/construction.tsv" \
-  timeout 115 "$exe" --serve --pack "$pack" --bind 127.0.0.1:25599 --max-ticks 1 \
+  timeout 115 "$exe" --serve --pack "$pack" --bind "127.0.0.1:$port" --max-ticks 1 \
   >"$out/stdout.log" 2>"$out/stderr.log"
 status=$?
 set -e
