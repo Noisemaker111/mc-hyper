@@ -1,6 +1,7 @@
 //! Shims standing in for `jdk.internal` (`Unsafe`, `CDS`, `VM`, `SharedSecrets`), `AccessController` and references.
 
 use super::*;
+use crate::mod_shims::system::system_properties;
 
 pub(super) fn register(
     loader: &mut ModClassLoader,

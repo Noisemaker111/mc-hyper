@@ -1,6 +1,7 @@
 //! Name-based registry codecs. DFU owns the actual codec, ops, compression
 //! and result propagation. The host supplies the registry identity lookups.
 use super::*;
+use crate::mod_shims::resource_location::{parse_location, valid_location};
 use crate::classloader::{CapturedLambda, SHIM_CLASS_HOLDER};
 
 const CODEC: &str = "com/mojang/serialization/Codec";

@@ -1,6 +1,18 @@
 //! Shims standing in for FML / NeoForge mod containers, config, events, distribution and payload handling.
 
 use super::*;
+use crate::mod_shims::futures::alloc_completed_future;
+use crate::mod_shims::item_stack::empty_item_stack;
+
+pub(super) fn distribution(st: &mut ShimState, rt: &mut McRuntime, ordinal: usize) -> JValue {
+    let handle = *st.distributions[ordinal].get_or_insert_with(|| {
+        rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_DIST, 0)
+    });
+    st.enums.entry(handle.0).or_insert_with(|| {
+        (["CLIENT", "DEDICATED_SERVER"][ordinal].to_owned(), ordinal as i32)
+    });
+    JValue::Ref(handle)
+}
 
 pub(super) fn register(
     loader: &mut ModClassLoader,

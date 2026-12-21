@@ -2,6 +2,60 @@
 
 use super::*;
 
+pub(super) fn component_style(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    handle: ObjHandle,
+) -> Result<JValue, ClassLoadError> {
+    if rt.heap.class_id_of(handle) != Some(SHIM_CLASS_COMPONENT) {
+        return Err("expected a lightweight text component".to_owned().into());
+    }
+    // Explicit setStyle(null) is distinguishable from an untouched component.
+    if let Some(style) = lock(state).object_props.get(&handle.0).and_then(|p| p.get("style")).copied() {
+        return Ok(style);
+    }
+    const STYLE: &str = "net/minecraft/network/chat/Style";
+    loader.ensure_initialized(STYLE, rt)?;
+    loader.get_static(STYLE, "EMPTY").filter(|v| !is_null_value(*v))
+        .ok_or_else(|| ClassLoadError::FieldNotFound(format!("{STYLE}.EMPTY")))
+}
+
+pub(super) fn alloc_component(rt: &mut McRuntime, text: String, state: &mut ShimState) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_COMPONENT, 1);
+    state.components.insert(handle.0, text);
+    JValue::Ref(handle)
+}
+
+pub(super) fn alloc_chat_formatting(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    name: &str,
+) -> JValue {
+    let color = match name {
+        "BLACK" => 0,
+        "DARK_BLUE" => 0x0000AA,
+        "DARK_GREEN" => 0x00AA00,
+        "DARK_AQUA" => 0x00AAAA,
+        "DARK_RED" => 0xAA0000,
+        "DARK_PURPLE" => 0xAA00AA,
+        "GOLD" => 0xFFAA00,
+        "GRAY" => 0xAAAAAA,
+        "DARK_GRAY" => 0x555555,
+        "BLUE" => 0x5555FF,
+        "GREEN" => 0x55FF55,
+        "AQUA" => 0x55FFFF,
+        "RED" => 0xFF5555,
+        "LIGHT_PURPLE" => 0xFF55FF,
+        "YELLOW" => 0xFFFF55,
+        "WHITE" => 0xFFFFFF,
+        _ => -1,
+    };
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_CHAT_FORMATTING, 0);
+    state.chat_formattings.insert(handle.0, (name.to_owned(), color));
+    JValue::Ref(handle)
+}
+
 pub(super) fn register(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,

@@ -2,6 +2,8 @@
 //! packs without game bytecode.
 
 use super::*;
+use crate::mod_shims::boxed_numbers::boxed_inner;
+use crate::mod_shims::item_stack::register_component_key;
 use crate::classloader::{CapturedLambda, SHIM_CLASS_BLOCK_PROPERTIES, SHIM_CLASS_ITEM_PROPERTIES};
 
 mod stock_settings;

@@ -1,6 +1,7 @@
 //! ResourceLocation's nullable factories and immutable path edits.
 
 use super::*;
+use crate::mod_shims::resource_location::{alloc_location, parse_location, valid_location};
 
 const OWNER: &str = "net/minecraft/resources/ResourceLocation";
 const ONE_STRING: &str = "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;";

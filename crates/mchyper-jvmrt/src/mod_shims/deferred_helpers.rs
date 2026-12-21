@@ -1,6 +1,8 @@
 //! Bridge erased DeferredRegister receivers to NeoForge's original factory bodies.
 
 use super::*;
+use crate::mod_shims::registries::register_deferred_holder;
+use crate::mod_shims::resource_location::alloc_location;
 use crate::classloader::{CapturedLambda, SHIM_CLASS_ITEM_PROPERTIES};
 
 const BASE: &str = "net/neoforged/neoforge/registries/DeferredRegister";

@@ -2,6 +2,37 @@
 
 use super::*;
 
+pub(super) fn alloc_literal_builder(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    literal: JValue,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+    let children = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+    state.lists.insert(children.0, Vec::new());
+    let props = state.object_props.entry(handle.0).or_default();
+    props.insert("literal".to_owned(), literal);
+    props.insert("children".to_owned(), JValue::Ref(children));
+    JValue::Ref(handle)
+}
+
+pub(super) fn alloc_argument_builder(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    name: JValue,
+    argument_type: JValue,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+    let children = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
+    state.lists.insert(children.0, Vec::new());
+    let props = state.object_props.entry(handle.0).or_default();
+    props.insert("literal".to_owned(), name);
+    props.insert("name".to_owned(), name);
+    props.insert("argument_type".to_owned(), argument_type);
+    props.insert("children".to_owned(), JValue::Ref(children));
+    JValue::Ref(handle)
+}
+
 pub(super) fn register(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,

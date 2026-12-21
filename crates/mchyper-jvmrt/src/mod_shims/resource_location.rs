@@ -2,6 +2,76 @@
 
 use super::*;
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct ResourceKeyData {
+    pub(super) registry: String,
+    pub(super) namespace: String,
+    pub(super) path: String,
+}
+
+pub(super) fn parse_location(text: &str) -> (String, String) {
+    let (ns, path) = text.split_once(':').unwrap_or(("minecraft", text));
+    (if ns.is_empty() { "minecraft" } else { ns }.to_owned(), path.to_owned())
+}
+
+pub(super) fn valid_location(ns: &str, path: &str) -> bool {
+    let valid = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-');
+    ns.bytes().all(valid) && path.bytes().all(|c| c == b'/' || valid(c))
+}
+
+pub(super) fn alloc_location(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    namespace: String,
+    path: String,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_RESOURCE_LOCATION, 2);
+    state.locations.insert(handle.0, (namespace, path));
+    JValue::Ref(handle)
+}
+
+pub(super) fn alloc_resource_key(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    registry: String,
+    namespace: String,
+    path: String,
+) -> JValue {
+    let key = ResourceKeyData { registry, namespace, path };
+    if let Some(&handle) = state.interned_keys.get(&key) {
+        return JValue::Ref(handle);
+    }
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_RESOURCE_KEY, 0);
+    state.interned_keys.insert(key.clone(), handle);
+    state.resource_keys.insert(handle.0, key);
+    JValue::Ref(handle)
+}
+
+pub(super) fn tag_key(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    registry: ObjHandle,
+    location: ObjHandle,
+) -> Result<JValue, String> {
+    if !state.resource_keys.contains_key(&registry.0) {
+        return Err("TagKey.create expected ResourceKey".to_owned());
+    }
+    let (namespace, path) = state.locations.get(&location.0).cloned()
+        .ok_or_else(|| "TagKey.create expected ResourceLocation".to_owned())?;
+    let key = (registry, namespace, path);
+    let handle = *state.interned_tags.entry(key).or_insert_with(|| {
+        let handle = rt.heap.alloc_instance(SHIM_CLASS_TAG_KEY, 0);
+        state.tag_keys.insert(handle.0, (registry, location));
+        handle
+    });
+    Ok(JValue::Ref(handle))
+}
+
+pub(super) fn tag_registry(rt: &mut McRuntime, state: &mut ShimState, id: &str) -> ObjHandle {
+    let (ns, path) = parse_location(id);
+    alloc_resource_key(rt, state, "minecraft:root".to_owned(), ns, path).as_ref().unwrap()
+}
+
 pub(super) fn register(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,

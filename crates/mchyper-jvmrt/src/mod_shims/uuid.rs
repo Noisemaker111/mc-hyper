@@ -1,6 +1,57 @@
 //! Shims standing in for `UUID` and `UUIDUtil`.
 
 use super::*;
+use crate::mod_shims::codecs::{StreamCodecData, alloc_stream_codec};
+
+pub(super) fn alloc_uuid(rt: &mut McRuntime, state: &mut ShimState, msb: i64, lsb: i64) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_UUID, 0);
+    state.uuids.insert(handle.0, (msb, lsb));
+    JValue::Ref(handle)
+}
+
+pub(super) fn uuid_bits(state: &ShimState, handle: ObjHandle) -> Option<(i64, i64)> {
+    state.uuids.get(&handle.0).copied()
+}
+
+pub(super) fn parse_uuid_text(text: &str) -> Result<(i64, i64), String> {
+    let hex: String = text.chars().filter(|ch| *ch != '-').collect();
+    if hex.len() != 32 {
+        return Err(format!("invalid UUID string: {text}"));
+    }
+    let high = u64::from_str_radix(&hex[..16], 16)
+        .map_err(|_| format!("invalid UUID string: {text}"))?;
+    let low = u64::from_str_radix(&hex[16..], 16)
+        .map_err(|_| format!("invalid UUID string: {text}"))?;
+    Ok((high as i64, low as i64))
+}
+
+pub(super) fn uuid_to_string_text(msb: i64, lsb: i64) -> String {
+    let high = msb as u64;
+    let low = lsb as u64;
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        high >> 32,
+        (high >> 16) & 0xFFFF,
+        high & 0xFFFF,
+        low >> 48,
+        low & 0x0000_FFFF_FFFF_FFFF
+    )
+}
+
+pub(super) fn next_uuid_bits(state: &mut ShimState) -> (i64, i64) {
+    state.uuid_counter = state.uuid_counter.wrapping_add(1);
+    let mut seed = state.uuid_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ 0xA5A5_5A5A_1234_5678;
+    seed ^= seed >> 30;
+    seed = seed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    seed ^= seed >> 27;
+    seed = seed.wrapping_mul(0x94D0_49BB_1331_11EB);
+    seed ^= seed >> 31;
+    let high = (seed as i64 & !0xF000_i64) | 0x4000_i64;
+    let low = (seed.rotate_left(29) as i64 & !(0xC000_0000_0000_0000_u64 as i64))
+        | 0x8000_0000_0000_0000_u64 as i64;
+    (high, low)
+}
 
 pub(super) fn register(
     loader: &mut ModClassLoader,

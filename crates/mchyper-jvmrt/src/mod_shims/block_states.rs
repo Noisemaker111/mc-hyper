@@ -1,6 +1,90 @@
 //! Shims standing in for `Block`, `BlockState`, `BlockEntity`, state definitions and block properties.
 
 use super::*;
+use crate::mod_shims::block_pos::alloc_block_pos;
+use crate::mod_shims::components::alloc_component;
+use crate::mod_shims::direction::direction_of;
+use crate::mod_shims::item_stack::item_identity;
+
+#[derive(Clone)]
+pub(super) struct BlockStateData {
+    pub(super) block: JValue,
+    pub(super) air: bool,
+    pub(super) props: Vec<(String, JValue, JValue)>,
+}
+
+pub(super) fn alloc_property_with_values(
+    class_id: ClassId,
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    name: String,
+    values: Vec<String>,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(class_id, 0);
+    state.properties.insert(handle.0, name.clone());
+    rt.property_possible_values.insert(handle.0, (name, values));
+    JValue::Ref(handle)
+}
+
+pub(super) fn property_value_name(rt: &McRuntime, state: &ShimState, val: JValue) -> String {
+    match val {
+        JValue::I32(n) => n.to_string(),
+        JValue::I64(n) => n.to_string(),
+        JValue::F64(f) => f.to_string(),
+        JValue::Null => "null".to_owned(),
+        JValue::Ref(handle) => {
+            if let Some(text) = heap_string(rt, JValue::Ref(handle)) {
+                return text;
+            }
+            if let Some((dir_name, _, _, _, _)) = direction_of(state, handle) {
+                return dir_name.to_ascii_lowercase();
+            }
+            if let Some(inner) = state.boxed.get(&handle.0).copied() {
+                if rt.heap.class_id_of(handle) == Some(SHIM_CLASS_BOOLEAN) {
+                    return if matches!(inner, JValue::I32(n) if n != 0) {
+                        "true".to_owned()
+                    } else {
+                        "false".to_owned()
+                    };
+                }
+                return property_value_name(rt, state, inner);
+            }
+            if let Ok(name_val) = rt.heap.get_field(handle, 0)
+                && let Some(enum_name) = heap_string(rt, name_val)
+            {
+                return enum_name.to_ascii_lowercase();
+            }
+            format!("ref_{}", handle.0)
+        }
+    }
+}
+
+pub(super) fn alloc_block_state(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    block: JValue,
+    air: bool,
+    props: Vec<(String, JValue, JValue)>,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_BLOCK_STATE, 0);
+    state.block_states.insert(
+        handle.0,
+        BlockStateData { block, air, props },
+    );
+    JValue::Ref(handle)
+}
+
+pub(super) fn property_key(state: &ShimState, property: JValue) -> String {
+    if let Some(handle) = property.as_ref()
+        && let Some(name) = state.properties.get(&handle.0)
+    {
+        return format!("prop:{name}");
+    }
+    match property {
+        JValue::Ref(handle) if !handle.is_null() => format!("prop_ref:{}", handle.0),
+        other => format!("prop_val:{other:?}"),
+    }
+}
 
 pub(super) fn register(
     loader: &mut ModClassLoader,

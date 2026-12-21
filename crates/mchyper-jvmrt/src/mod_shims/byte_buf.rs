@@ -1,6 +1,112 @@
 //! Shims standing in for `FriendlyByteBuf`.
 
 use super::*;
+use crate::mod_shims::block_pos::{alloc_block_pos, pos_of};
+use crate::mod_shims::collections::list_values;
+use crate::mod_shims::uuid::{alloc_uuid, uuid_bits};
+
+#[derive(Default)]
+pub(super) struct ByteBufState {
+    pub(super) data: Vec<u8>,
+    pub(super) cursor: usize,
+}
+
+impl ByteBufState {
+    pub(super) fn write_varint(&mut self, value: i32) {
+        let mut remaining = value as u32;
+        loop {
+            if remaining & !0x7F == 0 {
+                self.data.push(remaining as u8);
+                break;
+            }
+            self.data.push(((remaining & 0x7F) | 0x80) as u8);
+            remaining >>= 7;
+        }
+    }
+
+    pub(super) fn read_varint(&mut self) -> Result<i32, String> {
+        let mut result: u32 = 0;
+        let mut shift = 0_u32;
+        loop {
+            let byte = *self
+                .data
+                .get(self.cursor)
+                .ok_or_else(|| "VarInt read past end of buffer".to_owned())?;
+            self.cursor += 1;
+            result |= u32::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(result as i32);
+            }
+            shift += 7;
+            if shift >= 35 {
+                return Err("VarInt too long".to_owned());
+            }
+        }
+    }
+
+    pub(super) fn read_exact(&mut self, count: usize) -> Result<Vec<u8>, String> {
+        let end = self
+            .cursor
+            .checked_add(count)
+            .ok_or_else(|| "buffer cursor overflow".to_owned())?;
+        let slice = self
+            .data
+            .get(self.cursor..end)
+            .ok_or_else(|| {
+                format!(
+                    "read {count} bytes at cursor {} past end {}",
+                    self.cursor,
+                    self.data.len()
+                )
+            })?;
+        self.cursor = end;
+        Ok(slice.to_vec())
+    }
+
+    pub(super) fn read_u8(&mut self) -> Result<u8, String> {
+        Ok(self.read_exact(1)?[0])
+    }
+
+    pub(super) fn write_varlong(&mut self, value: i64) {
+        let mut remaining = value as u64;
+        loop {
+            if remaining & !0x7F == 0 {
+                self.data.push(remaining as u8);
+                break;
+            }
+            self.data.push(((remaining & 0x7F) | 0x80) as u8);
+            remaining >>= 7;
+        }
+    }
+
+    pub(super) fn read_varlong(&mut self) -> Result<i64, String> {
+        let mut result: u64 = 0;
+        let mut shift = 0_u32;
+        loop {
+            let byte = self.read_u8()?;
+            result |= u64::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(result as i64);
+            }
+            shift += 7;
+            if shift >= 70 {
+                return Err("VarLong too long".to_owned());
+            }
+        }
+    }
+
+    pub(super) fn write_utf(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        self.write_varint(bytes.len() as i32);
+        self.data.extend_from_slice(bytes);
+    }
+
+    pub(super) fn read_utf(&mut self) -> Result<String, String> {
+        let len = self.read_varint()?.max(0) as usize;
+        let bytes = self.read_exact(len)?;
+        String::from_utf8(bytes).map_err(|err| format!("bad utf8: {err}"))
+    }
+}
 
 pub(super) fn register(
     loader: &mut ModClassLoader,

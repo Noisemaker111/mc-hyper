@@ -1,6 +1,38 @@
 //! Shims standing in for NeoForge fluids, energy, item handlers and capabilities.
 
 use super::*;
+use crate::mod_shims::components::alloc_component;
+use crate::mod_shims::item_stack::{alloc_item_stack_with, empty_item_stack, item_identity, item_stack_copy, set_item_count};
+
+#[derive(Clone, Default)]
+pub(super) struct EnergyData {
+    pub(super) energy: i32,
+    pub(super) capacity: i32,
+    pub(super) max_receive: i32,
+    pub(super) max_extract: i32,
+    pub(super) can_receive: bool,
+    pub(super) can_extract: bool,
+}
+
+pub(super) fn action_name(state: &Arc<Mutex<ShimState>>, handle: Option<ObjHandle>) -> String {
+    let Some(handle) = handle else {
+        return String::new();
+    };
+    let st = lock(state);
+    if let Some((name, _)) = st.enums.get(&handle.0) {
+        return name.clone();
+    }
+    st.object_props
+        .get(&handle.0)
+        .and_then(|props| props.get("enum_name"))
+        .and_then(|value| value.as_ref())
+        .map(|h| h.0.to_string())
+        .unwrap_or_default()
+}
+
+pub(super) fn handler_slot_limit(_slot: i32) -> i32 {
+    64
+}
 
 pub(super) fn register(
     loader: &mut ModClassLoader,

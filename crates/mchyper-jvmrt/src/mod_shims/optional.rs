@@ -1,6 +1,17 @@
 //! Shims standing in for `Optional`.
 
 use super::*;
+use crate::mod_shims::streams::alloc_stream;
+
+pub(super) fn alloc_optional(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    value: Option<JValue>,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_OPTIONAL, 1);
+    state.optionals.insert(handle.0, value);
+    JValue::Ref(handle)
+}
 
 pub(super) fn register(
     loader: &mut ModClassLoader,

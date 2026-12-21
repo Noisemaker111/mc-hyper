@@ -1,6 +1,233 @@
 //! Shims standing in for `Collection`, `List`, `Set`, `Map`, `Iterator` and their JDK implementations.
 
 use super::*;
+use crate::mod_shims::collection_utils::sort_values_by_comparator;
+use crate::mod_shims::streams::alloc_stream;
+
+pub(super) fn alloc_map_entry(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    key: JValue,
+    value: JValue,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_MAP_ENTRY, 0);
+    state.map_entries.insert(handle.0, (key, value));
+    JValue::Ref(handle)
+}
+
+pub(super) fn alloc_immutable_list(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    items: Vec<JValue>,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_LIST, 0);
+    state.lists.insert(handle.0, items);
+    JValue::Ref(handle)
+}
+
+pub(super) fn alloc_immutable_set(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    items: Vec<JValue>,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_SET, 0);
+    state.sets.insert(handle.0, items);
+    JValue::Ref(handle)
+}
+
+pub(super) fn alloc_hash_set(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    items: Vec<JValue>,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
+    state.sets.insert(handle.0, items);
+    JValue::Ref(handle)
+}
+
+pub(super) fn extract_collection_items(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    source: JValue,
+) -> Vec<JValue> {
+    let Some(h) = source.as_ref() else {
+        return Vec::new();
+    };
+    {
+        let st = lock(state);
+        if let Some(items) = st
+            .lists
+            .get(&h.0)
+            .or_else(|| st.sets.get(&h.0))
+            .or_else(|| st.containers.get(&h.0))
+        {
+            return items.clone();
+        }
+    }
+    if let Ok(Some(JValue::Ref(arr))) =
+        invoke_object_method(loader, rt, source, "toArray", "()[Ljava/lang/Object;", &[])
+        && let Some(len) = array_len_of(rt, arr)
+    {
+        let mut out = Vec::with_capacity(len);
+        for idx in 0..len {
+            out.push(array_elem_of(rt, arr, idx).unwrap_or(JValue::Null));
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+pub(super) fn list_values(state: &ShimState, handle: ObjHandle) -> Vec<JValue> {
+    state
+        .lists
+        .get(&handle.0)
+        .cloned()
+        .or_else(|| state.containers.get(&handle.0).cloned())
+        .unwrap_or_default()
+}
+
+pub(super) fn set_values(state: &ShimState, handle: ObjHandle) -> Vec<JValue> {
+    state.sets.get(&handle.0).cloned().unwrap_or_default()
+}
+
+pub(super) fn map_string_values(state: &ShimState, handle: ObjHandle) -> HashMap<String, JValue> {
+    state.maps.get(&handle.0).cloned().unwrap_or_default()
+}
+
+// Sources initialized by library bytecode do not have a shim backing store.
+// Visit the JDK 21 MapN table in MapNIterator order. The seed and direction
+// belong to this loader. A missing table must not silently become an empty map.
+pub(super) fn immutable_map_entries(
+    loader: &ModClassLoader,
+    rt: &McRuntime,
+    source: ObjHandle,
+) -> Result<Vec<(JValue, JValue)>, String> {
+    let class = loader.class_name_of_handle(source, rt);
+    let field = |handle, name| loader.get_instance_field_by_name(handle, name, rt)
+        .ok_or_else(|| format!("missing immutable map field {name}"));
+    match class.as_deref() {
+        Some("java/util/ImmutableCollections$MapN") => {
+            let size = field(source, "size")?.as_i32().ok_or("invalid MapN size")?;
+            let table = field(source, "table")?.as_ref().ok_or("missing MapN table")?;
+            let len = array_len_of(rt, table).ok_or("invalid MapN table")?;
+            if size < 0 || len % 2 != 0 || size as usize > len / 2 {
+                return Err("invalid MapN layout".into());
+            }
+            let mut pairs = Vec::new();
+            if len != 0 {
+                let owner = "java/util/ImmutableCollections";
+                let Some(JValue::I64(salt)) = loader.get_static(owner, "SALT32L") else {
+                    return Err("missing immutable map iteration salt".into());
+                };
+                let Some(JValue::I32(reverse)) = loader.get_static(owner, "REVERSE") else {
+                    return Err("missing immutable map iteration direction".into());
+                };
+                let buckets = len / 2;
+                let mut index = ((salt as u32 as u64 * buckets as u64) >> 32) as usize;
+                for _ in 0..buckets {
+                    index = (index + if reverse != 0 { 1 } else { buckets - 1 }) % buckets;
+                    let key = array_elem_of(rt, table, index * 2).ok_or("missing MapN key")?;
+                    let value = array_elem_of(rt, table, index * 2 + 1).ok_or("missing MapN value")?;
+                    if is_null_value(key) != is_null_value(value) {
+                        return Err("incomplete MapN entry".into());
+                    }
+                    if !is_null_value(key) { pairs.push((key, value)); }
+                }
+            }
+            if pairs.len() != size as usize { return Err("incorrect MapN size".into()); }
+            Ok(pairs)
+        }
+        Some("com/google/common/collect/RegularImmutableMap") => {
+            let entries = field(source, "entries")?.as_ref().ok_or("missing immutable map entries")?;
+            let len = array_len_of(rt, entries).ok_or("invalid immutable map entries")?;
+            (0..len).map(|i| {
+                let entry = array_elem_of(rt, entries, i).and_then(|e| e.as_ref())
+                    .ok_or("missing immutable map entry")?;
+                Ok((field(entry, "key")?, field(entry, "value")?))
+            }).collect()
+        }
+        _ => Err(format!("unsupported map copy source {class:?}")),
+    }
+}
+
+/// JDK HashMap visits buckets in index order, retaining insertion order
+/// within ordinary chains. LinkedHashMap instead traverses its linked list.
+/// Track default constructed maps separately from other Map implementations.
+pub(super) struct MapOrder {
+    pub(super) linked: bool,
+    pub(super) capacity: usize,
+    pub(super) entries: Vec<String>,
+}
+
+pub(super) fn note_key(st: &mut ShimState, handle: ObjHandle, key: &str) {
+    if st.maps.get(&handle.0).is_some_and(|m| m.contains_key(key)) { return; }
+    if let Some(order) = st.map_order.get_mut(&handle.0) {
+        order.entries.push(key.to_owned());
+        if order.entries.len() > order.capacity * 3 / 4 {
+            order.capacity *= 2;
+        }
+    }
+}
+
+pub(super) fn ordered_keys(st: &ShimState, handle: ObjHandle, map: &HashMap<String, JValue>) -> Vec<String> {
+    if let Some(order) = st.map_order.get(&handle.0)
+        && order.entries.len() == map.len()
+        && order.entries.iter().all(|k| map.contains_key(k))
+    {
+        if order.linked {
+            return order.entries.clone();
+        }
+        if order.entries.iter().all(|key| key.starts_with("s:")) {
+            let mut keys = order.entries.clone();
+            keys.sort_by_key(|key| {
+                let h = java_hash(&key[2..]) as u32;
+                (h ^ (h >> 16)) as usize & (order.capacity - 1)
+            });
+            return keys;
+        }
+    }
+    let mut keys: Vec<_> = map.keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+pub(super) fn map_key_values_for(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    handle: ObjHandle,
+    map: &HashMap<String, JValue>,
+) -> Vec<JValue> {
+    let keys = ordered_keys(state, handle, map);
+    let preserved = state.map_keys.get(&handle.0).cloned();
+    keys.iter()
+        .map(|key| {
+            preserved
+                .as_ref()
+                .and_then(|kmap| kmap.get(key).copied())
+                .unwrap_or_else(|| decode_map_key(rt, state, key))
+        })
+        .collect()
+}
+
+pub(super) fn map_entry_values_for(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    handle: ObjHandle,
+    map: &HashMap<String, JValue>,
+) -> Vec<JValue> {
+    let pairs = ordered_keys(state, handle, map).into_iter().map(|k| (k.clone(), map[&k]));
+    let preserved = state.map_keys.get(&handle.0).cloned();
+    let mut out = Vec::with_capacity(map.len());
+    for (key, value) in pairs {
+        let decoded = preserved
+            .as_ref()
+            .and_then(|kmap| kmap.get(&key).copied())
+            .unwrap_or_else(|| decode_map_key(rt, state, &key));
+        out.push(alloc_map_entry(rt, state, decoded, value));
+    }
+    out
+}
 
 pub(super) fn register(
     loader: &mut ModClassLoader,

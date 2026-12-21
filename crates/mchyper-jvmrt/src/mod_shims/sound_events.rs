@@ -2,6 +2,8 @@
 //! Loading the registry and reading a direct or holder field must converge.
 //! This does not provide an audio device or play a sound.
 use super::*;
+use crate::mod_shims::registries::builtin_registry;
+use crate::mod_shims::resource_location::{alloc_location, parse_location};
 use crate::classloader::SHIM_CLASS_SOUND_EVENT;
 
 const EVENT: &str = "net/minecraft/sounds/SoundEvent";

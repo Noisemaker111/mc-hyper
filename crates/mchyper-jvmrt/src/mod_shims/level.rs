@@ -1,6 +1,65 @@
 //! Shims standing in for `Level`, `ServerLevel` and `ClientLevel`.
 
 use super::*;
+use crate::mod_shims::block_pos::pos_of;
+use crate::mod_shims::block_states::alloc_block_state;
+use crate::mod_shims::resource_location::alloc_resource_key;
+
+#[derive(Default)]
+pub(super) struct LevelData {
+    pub(super) client_side: bool,
+    pub(super) blocks: HashMap<(i32, i32, i32), JValue>,
+    pub(super) block_entities: HashMap<(i32, i32, i32), JValue>,
+    pub(super) entities: Vec<JValue>,
+    pub(super) game_time: i64,
+    pub(super) day_time: i64,
+    pub(super) loaded_chunks: HashSet<(i32, i32)>,
+}
+
+pub(super) fn level_random_value(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    handle: ObjHandle,
+) -> JValue {
+    let existing = object_prop_get(state, handle, "random");
+    if !is_null_value(existing) {
+        return existing;
+    }
+    let random = rt.heap.alloc_instance(SHIM_CLASS_RANDOM_SOURCE, 0);
+    let seed = 0x9E37_79B9_7F4A_7C15_u64
+        ^ (handle.0 as u32 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    state.random_seed.insert(random.0, seed);
+    let value = JValue::Ref(random);
+    set_object_prop(state, handle, "random", value);
+    set_object_prop(state, random, "level", JValue::Ref(handle));
+    value
+}
+
+pub(super) fn level_chunk_source_value(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    handle: ObjHandle,
+) -> JValue {
+    let existing = object_prop_get(state, handle, "chunk_source");
+    if !is_null_value(existing) {
+        return existing;
+    }
+    let source = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+    let value = JValue::Ref(source);
+    set_object_prop(state, source, "level", JValue::Ref(handle));
+    set_object_prop(state, handle, "chunk_source", value);
+    value
+}
+
+pub(super) fn alloc_block_entity(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    pos: JValue,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_BLOCK_ENTITY, 0);
+    state.block_entity_positions.insert(handle.0, pos);
+    JValue::Ref(handle)
+}
 
 pub(super) fn register(
     loader: &mut ModClassLoader,

@@ -1,6 +1,110 @@
 //! Shims standing in for entities, players, inventories and the server player list.
 
 use super::*;
+use crate::mod_shims::block_pos::alloc_block_pos;
+use crate::mod_shims::collections::alloc_immutable_list;
+use crate::mod_shims::components::alloc_component;
+use crate::mod_shims::item_stack::{empty_item_stack, item_count, item_stack_copy, set_item_count};
+use crate::mod_shims::uuid::{alloc_uuid, next_uuid_bits};
+
+pub(super) fn entity_level_value(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    handle: ObjHandle,
+) -> JValue {
+    let existing = object_prop_get(state, handle, "level");
+    if !is_null_value(existing) {
+        return existing;
+    }
+    let level = rt.heap.alloc_instance(crate::heap::CLASS_LEVEL, 0);
+    let value = JValue::Ref(level);
+    set_object_prop(state, handle, "level", value);
+    state.levels.entry(level.0).or_default();
+    value
+}
+
+pub(super) fn entity_coord(state: &ShimState, handle: ObjHandle, axis: &str) -> f64 {
+    let Some(props) = state.object_props.get(&handle.0) else {
+        return 0.0;
+    };
+    let getter = match axis {
+        "x" => "getX",
+        "y" => "getY",
+        _ => "getZ",
+    };
+    for key in [axis, getter] {
+        if let Some(value) = props.get(key) {
+            if let Some(coord) = value.as_f64() {
+                return coord;
+            }
+            if let Some(coord) = value.as_i32() {
+                return f64::from(coord);
+            }
+        }
+    }
+    0.0
+}
+
+pub(super) fn entity_id_value(state: &mut ShimState, handle: ObjHandle) -> i32 {
+    if let Some(id) = state
+        .object_props
+        .get(&handle.0)
+        .and_then(|props| props.get("id"))
+        .and_then(|value| value.as_i32())
+    {
+        return id;
+    }
+    state.entity_id_counter = state.entity_id_counter.wrapping_add(1).max(1);
+    let id = state.entity_id_counter;
+    set_object_prop(state, handle, "id", JValue::I32(id));
+    id
+}
+
+pub(super) fn interaction_hand_key(state: &ShimState, hand: JValue) -> String {
+    hand.as_ref()
+        .and_then(|handle| state.enums.get(&handle.0))
+        .map(|entry| entry.0.clone())
+        .unwrap_or_else(|| "MAIN_HAND".to_owned())
+}
+
+pub(super) fn entity_hand_stack(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    handle: ObjHandle,
+    hand_key: &str,
+) -> JValue {
+    let stored = object_prop_get(state, handle, &format!("hand:{hand_key}"));
+    if !is_null_value(stored) {
+        stored
+    } else {
+        empty_item_stack(rt, state)
+    }
+}
+
+pub(super) fn player_flag(state: &ShimState, handle: ObjHandle, key: &str) -> bool {
+    let Some(props) = state.object_props.get(&handle.0) else {
+        return false;
+    };
+    if let Some(value) = props.get(key) {
+        return truthy(*value);
+    }
+    if let Some(abilities) = props.get("abilities").and_then(|value| value.as_ref())
+        && let Some(ability_props) = state.object_props.get(&abilities.0)
+    {
+        let ability_key = if key == "creative" {
+            "instabuild"
+        } else {
+            "spectator"
+        };
+        if let Some(value) = ability_props.get(ability_key) {
+            return truthy(*value);
+        }
+        if let Some(value) = ability_props.get(key) {
+            return truthy(*value);
+        }
+    }
+    false
+}
 
 pub(super) fn register(
     loader: &mut ModClassLoader,

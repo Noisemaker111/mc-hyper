@@ -15,6 +15,7 @@ mod constructors;
 pub(super) use constructors::Constructor;
 
 use super::*;
+use crate::mod_shims::boxed_numbers::boxed_inner;
 use crate::classloader::SHIM_CLASS_METHOD;
 
 const METHOD: &str = "java/lang/reflect/Method";

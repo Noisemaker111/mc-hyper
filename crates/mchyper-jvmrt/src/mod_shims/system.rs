@@ -2,6 +2,27 @@
 
 use super::*;
 
+// FileSystem obtains its separators and working directory through getProperties,
+// while mods often call getProperty directly. Both read one per-loader snapshot.
+pub(super) fn system_properties(loader: &ModClassLoader, st: &mut ShimState, rt: &mut McRuntime) -> Result<ObjHandle, String> {
+    if let Some(handle) = st.system_properties {
+        return Ok(handle);
+    }
+    let mut values = HashMap::new();
+    for (key, value) in platform_properties::snapshot(loader.java_home())? {
+        values.insert(string_key(key), JValue::Ref(rt.heap.alloc_string(value)));
+    }
+    let handle = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
+    // The JDK keeps a private startup copy even when code changes System
+    // properties before the first lazy VM access.
+    let saved = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
+    st.maps.insert(saved.0, values.clone());
+    st.boot_properties = Some(saved);
+    st.maps.insert(handle.0, values);
+    st.system_properties = Some(handle);
+    Ok(handle)
+}
+
 pub(super) fn register(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,

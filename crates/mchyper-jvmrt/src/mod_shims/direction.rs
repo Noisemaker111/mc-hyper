@@ -1,6 +1,42 @@
 //! Shims standing in for `Direction`.
 
 use super::*;
+use crate::mod_shims::block_pos::alloc_block_pos;
+use crate::mod_shims::boxed_numbers::boolean_constant;
+use crate::mod_shims::components::alloc_chat_formatting;
+use crate::mod_shims::data_component_type::alloc_data_component;
+use crate::mod_shims::item_stack::{air_item, empty_item_stack};
+use crate::mod_shims::registries::{builtin_registry, stock_blocks};
+use crate::mod_shims::resource_location::{alloc_location, alloc_resource_key, parse_location, tag_key, tag_registry};
+
+pub(super) const DIRECTIONS: [(&str, i32, i32, i32, i32, &str); 6] = [
+    ("down", 0, -1, 0, 0, "up"),
+    ("up", 0, 1, 0, 1, "down"),
+    ("north", 0, 0, -1, 2, "south"),
+    ("south", 0, 0, 1, 3, "north"),
+    ("west", -1, 0, 0, 4, "east"),
+    ("east", 1, 0, 0, 5, "west"),
+];
+
+pub(super) fn alloc_direction(rt: &mut McRuntime, state: &mut ShimState, name: &str) -> JValue {
+    let entry = DIRECTIONS
+        .iter()
+        .find(|entry| entry.0 == name)
+        .copied()
+        .unwrap_or(DIRECTIONS[2]);
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_DIRECTION, 2);
+    let label = rt.heap.alloc_string(entry.0.to_owned());
+    mirror_field(rt, handle, 1, JValue::Ref(label));
+    state
+        .directions
+        .insert(handle.0, (entry.0.to_owned(), entry.1, entry.2, entry.3, entry.4));
+    mirror_field(rt, handle, 0, JValue::I32(entry.4));
+    JValue::Ref(handle)
+}
+
+pub(super) fn direction_of(state: &ShimState, handle: ObjHandle) -> Option<(String, i32, i32, i32, i32)> {
+    state.directions.get(&handle.0).cloned()
+}
 
 pub(super) fn register(
     loader: &mut ModClassLoader,

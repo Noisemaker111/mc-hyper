@@ -1,4 +1,5 @@
-use super::{ShimState, component_style, is_null_value, lock, recv_handle, set_object_prop};
+use super::{ShimState, is_null_value, lock, recv_handle, set_object_prop};
+use super::components::component_style;
 use crate::classloader::{ClassLoadError, ModClassLoader};
 use crate::heap::JValue;
 use crate::mc_thunks::McRuntime;

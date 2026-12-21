@@ -1,6 +1,36 @@
 //! Shims standing in for `BlockPos`.
 
 use super::*;
+use crate::mod_shims::direction::direction_of;
+
+pub(super) fn pos_of(rt: &McRuntime, state: &ShimState, handle: ObjHandle) -> Option<(i32, i32, i32)> {
+    if let Some(coords) = state.block_positions.get(&handle.0) {
+        return Some(*coords);
+    }
+    let x = rt.heap.get_field(handle, 0).ok()?.as_i32()?;
+    let y = rt.heap.get_field(handle, 1).ok()?.as_i32()?;
+    let z = rt.heap.get_field(handle, 2).ok()?.as_i32()?;
+    Some((x, y, z))
+}
+
+pub(super) fn block_pos_hash(x: i32, y: i32, z: i32) -> i32 {
+    let mut hash = x;
+    hash = hash.wrapping_mul(31).wrapping_add(y);
+    hash.wrapping_mul(31).wrapping_add(z)
+}
+
+pub(super) fn alloc_block_pos(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    coords: (i32, i32, i32),
+) -> ObjHandle {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_BLOCK_POS, 3);
+    state.block_positions.insert(handle.0, coords);
+    mirror_field(rt, handle, 0, JValue::I32(coords.0));
+    mirror_field(rt, handle, 1, JValue::I32(coords.1));
+    mirror_field(rt, handle, 2, JValue::I32(coords.2));
+    handle
+}
 
 pub(super) fn register(
     loader: &mut ModClassLoader,

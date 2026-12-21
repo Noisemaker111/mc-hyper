@@ -15,6 +15,12 @@
 //! through aliases first; aliases are not modelled.
 
 use super::*;
+use crate::mod_shims::optional::alloc_optional;
+#[cfg(test)]
+use crate::mod_shims::registries::{builtin_id, builtin_registry};
+#[cfg(test)]
+use crate::mod_shims::resource_location::alloc_location;
+use crate::mod_shims::resource_location::{alloc_resource_key, parse_location};
 use crate::classloader::{SHIM_CLASS_HOLDER, SHIM_CLASS_ILLEGAL_STATE};
 
 const REGISTRY_OWNERS: [&str; 3] = [

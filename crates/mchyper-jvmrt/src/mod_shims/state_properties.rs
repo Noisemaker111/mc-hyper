@@ -1,6 +1,10 @@
 //! Domains come from the bootstrapped game. In particular the same name
 //! ("facing", "age", ...) can have different legal values and iteration order.
 use super::*;
+use crate::mod_shims::block_states::{alloc_block_state, property_value_name};
+use crate::mod_shims::boxed_numbers::{alloc_boxed, boolean_constant, boxed_inner};
+use crate::mod_shims::collections::alloc_immutable_set;
+use crate::mod_shims::optional::alloc_optional;
 use crate::classloader::{
     SHIM_CLASS_BLOCK_PLACE_CONTEXT, SHIM_CLASS_BOOLEAN_PROPERTY, SHIM_CLASS_DIRECTION_PROPERTY,
     SHIM_CLASS_ENUM_PROPERTY, SHIM_CLASS_INTEGER_PROPERTY,

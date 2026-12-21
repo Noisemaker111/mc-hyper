@@ -1,6 +1,177 @@
 //! Shims standing in for registries, `DeferredRegister` and `DeferredHolder`.
 
 use super::*;
+use crate::mod_shims::optional::alloc_optional;
+use crate::mod_shims::resource_location::{alloc_location, alloc_resource_key, parse_location, valid_location};
+use crate::mod_shims::streams::alloc_stream;
+
+#[derive(Clone)]
+pub(super) struct DeferredRegisterData {
+    pub(super) namespace: String,
+    pub(super) registry: String,
+    pub(super) entries: Vec<ObjHandle>,
+}
+
+#[derive(Clone)]
+pub(super) struct DeferredHolderData {
+    pub(super) namespace: String,
+    pub(super) path: String,
+    pub(super) registry: String,
+    pub(super) supplier: Option<JValue>,
+    pub(super) value: Option<JValue>,
+    pub(super) bound: bool,
+}
+
+#[derive(Default)]
+pub(super) struct RegistryData {
+    pub(super) id: String,
+    pub(super) key: Option<JValue>,
+    pub(super) sync: bool,
+    // Java uses reference identity for the reverse lookup.
+    pub(super) by_value: HashMap<i32, String>,
+    pub(super) entries: HashMap<String, JValue>,
+    pub(super) order: Vec<String>,
+    pub(super) holders: registry_holders::Holders,
+}
+
+pub(super) fn builtin_id(id: &str) -> Option<&'static str> {
+    include_str!("../builtin_registries_1_21_1.tsv").lines()
+        .filter_map(|row| row.rsplit_once('\t').map(|(_, name)| name))
+        .find(|name| *name == id)
+}
+
+// Generated in registry order by MMT StockRegistries after stock bootstrap.
+pub(super) fn stock_blocks() -> impl Iterator<Item = (&'static str, &'static str, &'static str, bool)> {
+    include_str!("../block_fields_1_21_1.tsv").lines().map(|row| {
+        let (field, rest) = row.split_once('\t').expect("block field");
+        let (descriptor, rest) = rest.split_once('\t').expect("block type");
+        let (id, air) = rest.split_once('\t').expect("block id");
+        (field, descriptor, id, air.parse().expect("block air flag"))
+    })
+}
+
+pub(super) fn builtin_registry(rt: &mut McRuntime, st: &mut ShimState, id: &'static str) -> JValue {
+    if let Some(value) = st.builtins.get(id) {
+        return *value;
+    }
+    let value = alloc_registry(rt, st, id.to_owned());
+    st.builtins.insert(id, value);
+    if id != "minecraft:root" {
+        let data = st.registries.get_mut(&value.as_ref().unwrap().0).unwrap();
+        // The stock BlockEntityType constructor runs as Java bytecode and
+        // creates its reference before Registry.register binds it.
+        data.holders = registry_holders::Holders::builtin(id, id == "minecraft:block_entity_type");
+    }
+    if id == sound_events::REGISTRY {
+        sound_events::install(rt, st, value.as_ref().unwrap());
+    }
+    if id == "minecraft:block" {
+        let data = st.registries.get_mut(&value.as_ref().unwrap().0).unwrap();
+        for (_, _, key, air) in stock_blocks() {
+            let handle = rt.heap.alloc_instance(SHIM_CLASS_BLOCK, 0);
+            st.blocks_air.insert(handle.0, air);
+            data.order.push(key.to_owned());
+            data.entries.insert(key.to_owned(), JValue::Ref(handle));
+            data.by_value.insert(handle.0, key.to_owned());
+        }
+    }
+    if id == "minecraft:root" {
+        // The two root fields alias one registry. Its entries are the very
+        // same objects exposed by the remaining static fields.
+        for row in include_str!("../builtin_registries_1_21_1.tsv").lines() {
+            let (_, child) = row.rsplit_once('\t').expect("builtin id");
+            if child == id {
+                continue;
+            }
+            let entry = builtin_registry(rt, st, child);
+            let root = st.registries.get_mut(&value.as_ref().unwrap().0).unwrap();
+            root.order.push(child.to_owned());
+            root.entries.insert(child.to_owned(), entry);
+            root.by_value.insert(entry.as_ref().unwrap().0, child.to_owned());
+        }
+    }
+    value
+}
+
+pub(super) fn alloc_registry(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    id: String,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_REGISTRY, 0);
+    state.registries.insert(
+        handle.0,
+        RegistryData {
+            id,
+            ..RegistryData::default()
+        },
+    );
+    JValue::Ref(handle)
+}
+
+pub(super) fn alloc_deferred_register_handle(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    namespace: String,
+    registry_id: String,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_DEFERRED_REGISTER, 0);
+    let namespace_value = JValue::Ref(rt.heap.alloc_string(namespace.clone()));
+    let registry_value = JValue::Ref(rt.heap.alloc_string(registry_id.clone()));
+    state.deferred_registers.insert(
+        handle.0,
+        DeferredRegisterData {
+            namespace,
+            registry: registry_id,
+            entries: Vec::new(),
+        },
+    );
+    let props = state.object_props.entry(handle.0).or_default();
+    props.insert("namespace".to_owned(), namespace_value);
+    props.insert("registry".to_owned(), registry_value);
+    JValue::Ref(handle)
+}
+
+pub(super) fn register_deferred_holder(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    register: ObjHandle,
+    path: String,
+    supplier: Option<JValue>,
+    value: Option<JValue>,
+) -> Result<JValue, String> {
+    let (namespace, registry_id) = state
+        .deferred_registers
+        .get(&register.0)
+        .map(|data| (data.namespace.clone(), data.registry.clone()))
+        .ok_or_else(|| "DeferredRegister.register on non-register".to_owned())?;
+    rt.record_mod_entry(registry_id.clone(), namespace.clone(), path.clone());
+    let holder = rt.heap.alloc_instance(SHIM_CLASS_DEFERRED_HOLDER, 0);
+    if matches!(registry_id.as_str(), "block" | "blocks" | "minecraft:block")
+        && let Some(sup) = supplier
+        && !is_null_value(sup)
+    {
+        rt.registered_block_suppliers
+            .push((format!("{namespace}:{path}"), sup));
+    }
+    state.deferred_holders.insert(
+        holder.0,
+        DeferredHolderData {
+            namespace: namespace.clone(),
+            path: path.clone(),
+            registry: registry_id.clone(),
+            supplier,
+            value,
+            bound: true,
+        },
+    );
+    if let Some(data) = state.deferred_registers.get_mut(&register.0) {
+        data.entries.push(holder);
+    }
+    // DeferredRegister owns pending suppliers. They are observable via
+    // getEntries, but do not become registry values before registration.
+    Ok(JValue::Ref(holder))
+}
 
 pub(super) fn register(
     loader: &mut ModClassLoader,

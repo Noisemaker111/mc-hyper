@@ -1,4 +1,8 @@
 use super::*;
+use crate::mod_shims::block_states::property_value_name;
+use crate::mod_shims::collections::immutable_map_entries;
+use crate::mod_shims::registries::stock_blocks;
+use crate::mod_shims::resource_location::{alloc_location, alloc_resource_key, parse_location};
 use crate::classloader::{ModClassLoader, SHIM_CLASS_BYTE_BUF};
 use crate::heap::CLASS_ITEM_STACK;
 use crate::mc_thunks::McRuntime;

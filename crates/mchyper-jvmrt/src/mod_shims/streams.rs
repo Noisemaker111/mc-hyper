@@ -1,6 +1,40 @@
 //! Shims standing in for `Stream`, `IntStream` and `Collectors`.
 
 use super::*;
+use crate::mod_shims::collection_utils::sort_values_by_comparator;
+use crate::mod_shims::optional::alloc_optional;
+
+#[derive(Clone)]
+pub(super) enum CollectorKind {
+    ToList,
+    ToSet,
+    Joining {
+        delimiter: String,
+        prefix: String,
+        suffix: String,
+    },
+    Counting,
+}
+
+pub(super) fn alloc_stream(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    items: Vec<JValue>,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_STREAM, 0);
+    state.streams.insert(handle.0, items);
+    JValue::Ref(handle)
+}
+
+pub(super) fn alloc_collector(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    kind: CollectorKind,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_COLLECTOR, 0);
+    state.collectors.insert(handle.0, kind);
+    JValue::Ref(handle)
+}
 
 pub(super) fn register(
     loader: &mut ModClassLoader,

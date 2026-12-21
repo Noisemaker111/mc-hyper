@@ -1,6 +1,203 @@
 //! Shims standing in for `ItemStack`, `Item`, `NonNullList` and item properties.
 
 use super::*;
+use crate::mod_shims::codecs::{StreamCodecData, alloc_stream_codec};
+use crate::mod_shims::components::alloc_component;
+use crate::mod_shims::streams::alloc_stream;
+
+pub(super) fn air_item(rt: &mut McRuntime, state: &mut ShimState) -> JValue {
+    let handle = *state.air_item.get_or_insert_with(|| rt.heap.alloc_instance(SHIM_CLASS_ITEM, 0));
+    state.data_components.entry(handle.0).or_insert_with(|| "item:AIR".to_owned());
+    JValue::Ref(handle)
+}
+
+pub(super) fn stack_item(rt: &mut McRuntime, state: &mut ShimState, handle: ObjHandle) -> JValue {
+    if item_count(rt, state, handle) == 0 {
+        return air_item(rt, state);
+    }
+    state.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null)
+}
+
+pub(super) fn item_count(rt: &McRuntime, state: &ShimState, handle: ObjHandle) -> i32 {
+    if state.empty_stack == Some(handle)
+        || state.air_item.is_some_and(|air| state.item_ids.get(&handle.0) == Some(&JValue::Ref(air)))
+    {
+        return 0;
+    }
+    if let Some(count) = state.item_stacks.get(&handle.0) {
+        return (*count).max(0);
+    }
+    rt.heap
+        .get_field(handle, 1)
+        .ok()
+        .and_then(|value| value.as_i32())
+        .unwrap_or(0)
+}
+
+pub(super) fn set_item_count(rt: &mut McRuntime, state: &mut ShimState, handle: ObjHandle, count: i32) {
+    // Inventory limits constrain insertion. ItemStack itself stores the raw Java int.
+    state.item_stacks.insert(handle.0, count);
+    mirror_field(rt, handle, 1, JValue::I32(count));
+}
+
+/// The shimmed ItemStack's save tag, built from real `net/minecraft/nbt`
+/// objects. Component values that are already tags are stored as-is.
+pub(super) fn nbt_tag_from_stack(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    stack: JValue,
+) -> Result<JValue, ClassLoadError> {
+    use nbt_bridge::SavedTag;
+    let Some(handle) = stack.as_ref() else {
+        return nbt_bridge::new_compound(loader, rt);
+    };
+    let (item_name, count, damage, components) = {
+        let st = lock(state);
+        let item = st.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
+        let item_name = item
+            .as_ref()
+            .and_then(|item_handle| st.data_components.get(&item_handle.0).cloned())
+            .unwrap_or_else(|| "minecraft:air".to_owned());
+        (
+            item_name,
+            st.item_stacks.get(&handle.0).copied().unwrap_or(0),
+            st.item_damage.get(&handle.0).copied().unwrap_or(0),
+            st.item_components.get(&handle.0).cloned().unwrap_or_default(),
+        )
+    };
+    let tag = nbt_bridge::java_tag(loader, rt, &SavedTag::Compound(vec![
+        ("id".to_owned(), SavedTag::String(item_name)),
+        ("count".to_owned(), SavedTag::Int(count)),
+        ("Damage".to_owned(), SavedTag::Int(damage)),
+    ]))?;
+    if components.is_empty() {
+        return Ok(tag);
+    }
+    let comp_tag = nbt_bridge::new_compound(loader, rt)?;
+    let comp_handle = comp_tag.as_ref().expect("constructed compound");
+    for (key, value) in components {
+        let wrapped = if nbt_bridge::is_tag(loader, rt, value) {
+            value
+        } else if let Some(text) = heap_string(rt, value) {
+            nbt_bridge::java_tag(loader, rt, &SavedTag::String(text))?
+        } else {
+            match value {
+                JValue::I32(v) => nbt_bridge::java_tag(loader, rt, &SavedTag::Int(v))?,
+                JValue::I64(v) => nbt_bridge::java_tag(loader, rt, &SavedTag::Long(v))?,
+                JValue::F64(v) => nbt_bridge::java_tag(loader, rt, &SavedTag::Double(v))?,
+                JValue::Null => continue,
+                JValue::Ref(_) => {
+                    return Err(format!("ItemStack component {key} has no NBT provider for its value").into());
+                }
+            }
+        };
+        let key = JValue::Ref(rt.heap.alloc_string(key));
+        loader.invoke_virtual(comp_handle, "put", "(Ljava/lang/String;Lnet/minecraft/nbt/Tag;)Lnet/minecraft/nbt/Tag;", &[key, wrapped], rt)?;
+    }
+    let key = JValue::Ref(rt.heap.alloc_string("components"));
+    let tag_handle = tag.as_ref().expect("constructed compound");
+    loader.invoke_virtual(tag_handle, "put", "(Ljava/lang/String;Lnet/minecraft/nbt/Tag;)Lnet/minecraft/nbt/Tag;", &[key, comp_tag], rt)?;
+    Ok(tag)
+}
+
+pub(super) fn item_identity(rt: &McRuntime, state: &ShimState, item: JValue) -> String {
+    match item {
+        JValue::Null => "null".to_owned(),
+        JValue::Ref(handle) => {
+            if let Some(text) = heap_string(rt, item) {
+                format!("s:{text}")
+            } else {
+                format!("ref:{}", handle.0)
+            }
+        }
+        other => key_of(rt, state, other),
+    }
+}
+
+pub(super) fn item_stack_copy(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    source: ObjHandle,
+) -> JValue {
+    let count = item_count(rt, state, source);
+    if count == 0 {
+        return empty_item_stack(rt, state);
+    }
+    let item = state.item_ids.get(&source.0).copied().unwrap_or(JValue::Null);
+    let components = state
+        .item_components
+        .get(&source.0)
+        .cloned()
+        .unwrap_or_default();
+    let handle = rt.heap.alloc_instance(crate::heap::CLASS_ITEM_STACK, 2);
+    state.item_stacks.insert(handle.0, count);
+    state.item_ids.insert(handle.0, item);
+    state.item_components.insert(handle.0, components);
+    mirror_field(rt, handle, 0, item);
+    mirror_field(rt, handle, 1, JValue::I32(count));
+    JValue::Ref(handle)
+}
+
+pub(super) fn alloc_item_stack_with(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    item: JValue,
+    count: i32,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(crate::heap::CLASS_ITEM_STACK, 2);
+    set_item_count(rt, state, handle, count);
+    state.item_ids.insert(handle.0, item);
+    state.item_components.insert(handle.0, HashMap::new());
+    mirror_field(rt, handle, 0, item);
+    JValue::Ref(handle)
+}
+
+pub(super) fn empty_item_stack(rt: &mut McRuntime, state: &mut ShimState) -> JValue {
+    if let Some(handle) = state.empty_stack {
+        return JValue::Ref(handle);
+    }
+    let empty = alloc_item_stack_with(rt, state, JValue::Null, 0);
+    state.empty_stack = empty.as_ref();
+    empty
+}
+
+pub(super) fn alloc_nonnull_list(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    items: Vec<JValue>,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_NONNULL_LIST, 0);
+    state.lists.insert(handle.0, items);
+    JValue::Ref(handle)
+}
+
+pub(super) fn register_component_key(
+    rt: &McRuntime,
+    state: &ShimState,
+    component: JValue,
+    fallback: Option<&str>,
+) -> String {
+    if let Some(handle) = component.as_ref() {
+        if let Some(name) = state.data_components.get(&handle.0) {
+            return format!("dc:{name}");
+        }
+        if let Some(name) = state.properties.get(&handle.0) {
+            return format!("prop:{name}");
+        }
+        if let Some(text) = heap_string(rt, component) {
+            return string_key(&text);
+        }
+        if let Some(fallback) = fallback {
+            return format!("{fallback}:{}", handle.0);
+        }
+        return format!("ref:{}", handle.0);
+    }
+    match component {
+        JValue::Null => "null".to_owned(),
+        other => key_of(rt, state, other),
+    }
+}
 
 pub(super) fn register(
     loader: &mut ModClassLoader,

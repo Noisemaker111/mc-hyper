@@ -2,6 +2,28 @@
 
 use super::*;
 
+pub(super) fn next_random(state: &mut ShimState, handle: i32) -> u64 {
+    let mut x = state.random_seed.get(&handle).copied().unwrap_or(0x9E37_79B9_7F4A_7C15);
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    state.random_seed.insert(handle, x);
+    x
+}
+
+/// SplitMix64 draw for `java.util.Random` seeded state.
+pub(super) fn next_splitmix64(state: &mut ShimState, handle: i32) -> u64 {
+    let entry = state
+        .random_seed
+        .entry(handle)
+        .or_insert(0x1234_5678_9ABC_DEF0);
+    *entry = entry.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *entry;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 pub(super) fn register(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,

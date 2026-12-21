@@ -2,6 +2,27 @@
 
 use super::*;
 
+pub(super) fn exception_message_arg(rt: &McRuntime, args: &[JValue], index: usize) -> String {
+    if args.len() <= index {
+        return String::new();
+    }
+    heap_string(rt, args[index]).unwrap_or_default()
+}
+
+pub(super) fn exception_display(rt: &McRuntime, state: &ShimState, value: JValue) -> String {
+    if let Some(handle) = value.as_ref()
+        && let Some((class_name, message)) = state.exceptions.get(&handle.0)
+    {
+        let class_name = class_name.replace('/', ".");
+        return if message.is_empty() {
+            class_name
+        } else {
+            format!("{class_name}: {message}")
+        };
+    }
+    stringify(rt, state, value)
+}
+
 pub(super) fn register(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,

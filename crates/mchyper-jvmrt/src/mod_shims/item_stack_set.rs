@@ -1,6 +1,8 @@
 //! ItemStackLinkedSet has insertion order and a strategy specific to this
 //! factory. Keep its elements and identity in the same loader as other sets.
 use super::*;
+use crate::mod_shims::collections::alloc_hash_set;
+use crate::mod_shims::item_stack::item_count;
 
 pub(super) fn register(
     loader: &mut ModClassLoader,
@@ -59,9 +61,8 @@ pub(super) fn equals(rt: &McRuntime, st: &ShimState, set: ObjHandle, a: JValue, 
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        alloc_item_stack_with, lock as lock_state, register_default_mod_shims_with_state,
-    };
+    use super::super::{lock as lock_state, register_default_mod_shims_with_state};
+    use crate::mod_shims::item_stack::alloc_item_stack_with;
     use super::*;
     use crate::classloader::ModClassLoader;
     use crate::mc_thunks::McRuntime;

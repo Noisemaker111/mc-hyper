@@ -1,6 +1,86 @@
 //! Shims standing in for `java.util.Arrays`, `Collections` and `Comparator`.
 
 use super::*;
+use crate::mod_shims::collections::{alloc_immutable_set, list_values, map_string_values, set_values};
+use crate::mod_shims::streams::alloc_stream;
+
+pub(super) fn default_value_cmp(
+    rt: &McRuntime,
+    state: &ShimState,
+    lhs: JValue,
+    rhs: JValue,
+) -> std::cmp::Ordering {
+    let unbox = |value: JValue| -> JValue {
+        if let Some(handle) = value.as_ref()
+            && let Some(inner) = state.boxed.get(&handle.0)
+        {
+            return *inner;
+        }
+        value
+    };
+    match (unbox(lhs), unbox(rhs)) {
+        (JValue::I32(a), JValue::I32(b)) => a.cmp(&b),
+        (JValue::I64(a), JValue::I64(b)) => a.cmp(&b),
+        (JValue::I32(a), JValue::I64(b)) => i64::from(a).cmp(&b),
+        (JValue::I64(a), JValue::I32(b)) => a.cmp(&i64::from(b)),
+        (JValue::F64(a), JValue::F64(b)) => a.total_cmp(&b),
+        (JValue::F64(a), JValue::I32(b)) => a.total_cmp(&f64::from(b)),
+        (JValue::I32(a), JValue::F64(b)) => f64::from(a).total_cmp(&b),
+        (JValue::F64(a), JValue::I64(b)) => a.total_cmp(&(b as f64)),
+        (JValue::I64(a), JValue::F64(b)) => (a as f64).total_cmp(&b),
+        (a, b) => stringify(rt, state, a).cmp(&stringify(rt, state, b)),
+    }
+}
+
+pub(super) fn sort_values_by_comparator(
+    loader: &mut ModClassLoader,
+    state: &Arc<Mutex<ShimState>>,
+    rt: &mut McRuntime,
+    values: &mut [JValue],
+    comparator: JValue,
+) -> Result<(), String> {
+    if values.len() < 2 {
+        return Ok(());
+    }
+    if is_null_value(comparator) {
+        let st = lock(state);
+        values.sort_by(|a, b| default_value_cmp(rt, &st, *a, *b));
+        return Ok(());
+    }
+    // Stable insertion sort invoking the comparator shim through the loader.
+    for i in 1..values.len() {
+        let mut j = i;
+        while j > 0 {
+            let cmp = match invoke_object_method(
+                loader,
+                rt,
+                comparator,
+                "compare",
+                "(Ljava/lang/Object;Ljava/lang/Object;)I",
+                &[values[j - 1], values[j]],
+            ) {
+                Ok(value) => value.unwrap_or(JValue::I32(0)),
+                Err(_) => loader
+                    .invoke_static(
+                        "java/util/Comparator",
+                        "compare",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)I",
+                        &[comparator, values[j - 1], values[j]],
+                        rt,
+                    )
+                    .map_err(|err| err.to_string())?
+                    .unwrap_or(JValue::I32(0)),
+            };
+            let greater = matches!(cmp, JValue::I32(v) if v > 0);
+            if !greater {
+                break;
+            }
+            values.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn register(
     loader: &mut ModClassLoader,

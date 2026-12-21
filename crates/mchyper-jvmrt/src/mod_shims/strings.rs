@@ -1,6 +1,256 @@
 //! Shims standing in for `String`.
 
 use super::*;
+use crate::mod_shims::streams::alloc_stream;
+
+pub(super) fn format_f64(value: f64) -> String {
+    if value.is_nan() {
+        "NaN".to_owned()
+    } else if value.is_infinite() {
+        if value > 0.0 {
+            "Infinity".to_owned()
+        } else {
+            "-Infinity".to_owned()
+        }
+    } else if value.fract() == 0.0 && value.abs() < 1.0e15 {
+        format!("{value:.1}")
+    } else {
+        format!("{value}")
+    }
+}
+
+pub(super) fn format_integer_arg(state: &ShimState, value: JValue) -> Option<i64> {
+    match value {
+        JValue::I32(v) => Some(i64::from(v)),
+        JValue::I64(v) => Some(v),
+        JValue::F64(v) => Some(v as i64),
+        JValue::Ref(handle) => state
+            .boxed
+            .get(&handle.0)
+            .and_then(|inner| format_integer_arg(state, *inner)),
+        JValue::Null => None,
+    }
+}
+
+pub(super) fn format_float_arg(state: &ShimState, value: JValue) -> Option<f64> {
+    match value {
+        JValue::I32(v) => Some(f64::from(v)),
+        JValue::I64(v) => Some(v as f64),
+        JValue::F64(v) => Some(v),
+        JValue::Ref(handle) => state
+            .boxed
+            .get(&handle.0)
+            .and_then(|inner| format_float_arg(state, *inner)),
+        JValue::Null => None,
+    }
+}
+
+pub(super) fn group_decimal_integer(text: &str) -> String {
+    let (sign, body) = match text.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", text),
+    };
+    let (integer, fraction) = body.split_once('.').unwrap_or((body, ""));
+    let mut grouped = String::new();
+    for (index, ch) in integer.chars().rev().enumerate() {
+        if index > 0 && index % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    let integer: String = grouped.chars().rev().collect();
+    if fraction.is_empty() {
+        format!("{sign}{integer}")
+    } else {
+        format!("{sign}{integer}.{fraction}")
+    }
+}
+
+pub(super) fn pad_formatted(text: String, width: usize, left: bool, zero: bool) -> String {
+    let len = text.chars().count();
+    if width <= len {
+        return text;
+    }
+    let pad = width - len;
+    if left {
+        format!("{text}{}", " ".repeat(pad))
+    } else if zero {
+        if let Some(rest) = text.strip_prefix('-') {
+            format!("-{}{rest}", "0".repeat(pad))
+        } else if let Some(rest) = text.strip_prefix('+') {
+            format!("+{}{rest}", "0".repeat(pad))
+        } else {
+            format!("{}{text}", "0".repeat(pad))
+        }
+    } else {
+        format!("{}{text}", " ".repeat(pad))
+    }
+}
+
+pub(super) fn java_string_format(
+    rt: &McRuntime,
+    state: &ShimState,
+    format: &str,
+    args: &[JValue],
+) -> Result<String, String> {
+    let mut chars = format.chars().peekable();
+    let mut out = String::new();
+    let mut arg_index = 0_usize;
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('%') => {
+                chars.next();
+                out.push('%');
+                continue;
+            }
+            Some('n') => {
+                chars.next();
+                out.push('\n');
+                continue;
+            }
+            None => return Err("incomplete format specifier".to_owned()),
+            _ => {}
+        }
+        let mut flags = String::new();
+        while let Some(flag) = chars.peek().copied() {
+            if matches!(flag, '-' | '+' | ' ' | '0' | ',' | '(' | '#') {
+                flags.push(flag);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let mut width_text = String::new();
+        while let Some(digit) = chars.peek().copied() {
+            if digit.is_ascii_digit() {
+                width_text.push(digit);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let width: usize = width_text.parse().unwrap_or(0);
+        let mut precision: Option<usize> = None;
+        if chars.peek() == Some(&'.') {
+            chars.next();
+            let mut precision_text = String::new();
+            while let Some(digit) = chars.peek().copied() {
+                if digit.is_ascii_digit() {
+                    precision_text.push(digit);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            precision = Some(precision_text.parse().unwrap_or(0));
+        }
+        let conversion = chars
+            .next()
+            .ok_or_else(|| "incomplete format specifier".to_owned())?;
+        let value = args.get(arg_index).copied().unwrap_or(JValue::Null);
+        arg_index += 1;
+        let left = flags.contains('-');
+        let zero = flags.contains('0');
+        let formatted = match conversion {
+            's' | 'S' => {
+                let mut text = stringify(rt, state, value);
+                if let Some(limit) = precision {
+                    text = text.chars().take(limit).collect();
+                }
+                if conversion == 'S' {
+                    text.to_uppercase()
+                } else {
+                    text
+                }
+            }
+            'd' => {
+                let integer = format_integer_arg(state, value)
+                    .ok_or_else(|| format!("%d argument is not integral: {value:?}"))?;
+                if flags.contains('+') && integer >= 0 {
+                    format!("+{integer}")
+                } else if flags.contains(' ') && integer >= 0 {
+                    format!(" {integer}")
+                } else {
+                    integer.to_string()
+                }
+            }
+            'f' => {
+                let float = format_float_arg(state, value)
+                    .ok_or_else(|| format!("%f argument is not numeric: {value:?}"))?;
+                let digits = precision.unwrap_or(6);
+                let mut text = format!("{float:.digits$}");
+                if flags.contains(',') {
+                    text = group_decimal_integer(&text);
+                }
+                if flags.contains('+') && !text.starts_with('-') {
+                    text.insert(0, '+');
+                } else if flags.contains(' ') && !text.starts_with('-') {
+                    text.insert(0, ' ');
+                }
+                text
+            }
+            'x' | 'X' => {
+                let integer = format_integer_arg(state, value)
+                    .ok_or_else(|| format!("%x argument is not integral: {value:?}"))?;
+                let text = if integer < 0 {
+                    format!("{:x}", integer as u64)
+                } else {
+                    format!("{integer:x}")
+                };
+                if conversion == 'X' {
+                    text.to_uppercase()
+                } else {
+                    text
+                }
+            }
+            'b' | 'B' => {
+                let truth = match value {
+                    JValue::Null => false,
+                    JValue::Ref(handle) => match state.boxed.get(&handle.0) {
+                        Some(JValue::I32(v)) => *v != 0,
+                        Some(_) => true,
+                        None => true,
+                    },
+                    _ => true,
+                };
+                let text = if truth { "true" } else { "false" };
+                if conversion == 'B' {
+                    text.to_uppercase()
+                } else {
+                    text.to_owned()
+                }
+            }
+            'c' | 'C' => {
+                let code = format_integer_arg(state, value).unwrap_or(-1);
+                let text = if code >= 0 {
+                    char::from_u32(code as u32)
+                        .unwrap_or('\u{fffd}')
+                        .to_string()
+                } else {
+                    stringify(rt, state, value)
+                        .chars()
+                        .next()
+                        .unwrap_or('\u{fffd}')
+                        .to_string()
+                };
+                if conversion == 'C' {
+                    text.to_uppercase()
+                } else {
+                    text
+                }
+            }
+            other => {
+                return Err(format!("unsupported format conversion %{other}"));
+            }
+        };
+        out.push_str(&pad_formatted(formatted, width, left, zero));
+    }
+    Ok(out)
+}
 
 pub(super) fn register(
     loader: &mut ModClassLoader,

@@ -4,6 +4,8 @@
 //! The builder is reusable. Each SimpleType captures both references at build.
 
 use super::*;
+#[cfg(test)]
+use crate::mod_shims::codecs::{StreamCodecData, stream_decode, stream_encode};
 use crate::classloader::{
     SHIM_CLASS_DATA_COMPONENT_BUILDER, SHIM_CLASS_DATA_COMPONENT_SIMPLE_TYPE,
 };
@@ -91,6 +93,16 @@ fn build(
     write(rt, component, CODEC, codec)?;
     write(rt, component, STREAM, stream)?;
     Ok(JValue::Ref(component))
+}
+
+pub(super) fn alloc_data_component(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    name: &str,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(SHIM_CLASS_DATA_COMPONENT, 0);
+    state.data_components.insert(handle.0, name.to_owned());
+    JValue::Ref(handle)
 }
 
 pub(super) fn register(

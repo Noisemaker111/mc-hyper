@@ -2,6 +2,18 @@
 
 use super::*;
 
+pub(super) fn alloc_completed_future(
+    rt: &mut McRuntime,
+    state: &mut ShimState,
+    result: JValue,
+) -> JValue {
+    let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
+    let props = state.object_props.entry(handle.0).or_default();
+    props.insert("completed".to_owned(), JValue::I32(1));
+    props.insert("result".to_owned(), result);
+    JValue::Ref(handle)
+}
+
 pub(super) fn register(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,
