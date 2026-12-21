@@ -19,28 +19,28 @@ pub(super) fn stringify(rt: &McRuntime, state: &ShimState, value: JValue) -> Str
             if let Some(text) = heap_string(rt, value) {
                 return text;
             }
-            if let Some((ns, path)) = state.locations.get(&handle.0) {
+            if let Some((ns, path)) = state.resource_location.locations.get(&handle.0) {
                 return format!("{ns}:{path}");
             }
-            if let Some(inner) = state.boxed.get(&handle.0) {
+            if let Some(inner) = state.boxed_numbers.boxed.get(&handle.0) {
                 return stringify(rt, state, *inner);
             }
             if let Some((x, y, z)) = pos_of(rt, state, handle) {
                 return format!("BlockPos{{x={x}, y={y}, z={z}}}");
             }
-            if let Some(Some(inner)) = state.optionals.get(&handle.0) {
+            if let Some(Some(inner)) = state.optional.optionals.get(&handle.0) {
                 return format!("Optional[{}]", stringify(rt, state, *inner));
             }
-            if let Some((name, _)) = state.enums.get(&handle.0) {
+            if let Some((name, _)) = state.objects.enums.get(&handle.0) {
                 return name.clone();
             }
-            if let Some((name, _, _, _, _)) = state.directions.get(&handle.0) {
+            if let Some((name, _, _, _, _)) = state.direction.directions.get(&handle.0) {
                 return name.clone();
             }
-            if let Some(text) = state.components.get(&handle.0) {
+            if let Some(text) = state.components.components.get(&handle.0) {
                 return text.clone();
             }
-            if let Some((_, message)) = state.exceptions.get(&handle.0) {
+            if let Some((_, message)) = state.exceptions.exceptions.get(&handle.0) {
                 return message.clone();
             }
             format!("object#{}", handle.0)
@@ -61,27 +61,27 @@ pub(super) fn values_equal(rt: &McRuntime, state: &ShimState, lhs: JValue, rhs: 
                 return text_a == text_b;
             }
             if let (Some(inner_a), Some(inner_b)) =
-                (state.boxed.get(&a.0), state.boxed.get(&b.0))
+                (state.boxed_numbers.boxed.get(&a.0), state.boxed_numbers.boxed.get(&b.0))
             {
                 return values_equal(rt, state, *inner_a, *inner_b);
             }
             if let (Some(loc_a), Some(loc_b)) =
-                (state.locations.get(&a.0), state.locations.get(&b.0))
+                (state.resource_location.locations.get(&a.0), state.resource_location.locations.get(&b.0))
             {
                 return loc_a == loc_b;
             }
             if let (Some(pos_a), Some(pos_b)) = (pos_of(rt, state, a), pos_of(rt, state, b)) {
                 return pos_a == pos_b;
             }
-            if state.enums.contains_key(&a.0) && state.enums.contains_key(&b.0) {
+            if state.objects.enums.contains_key(&a.0) && state.objects.enums.contains_key(&b.0) {
                 // Identical handles already returned true. Distinct enum
                 // classes can have the same constant name and ordinal.
                 return false;
             }
-            if let (Some(da), Some(db)) = (state.directions.get(&a.0), state.directions.get(&b.0)) {
+            if let (Some(da), Some(db)) = (state.direction.directions.get(&a.0), state.direction.directions.get(&b.0)) {
                 return da.0 == db.0;
             }
-            if let (Some(ca), Some(cb)) = (state.components.get(&a.0), state.components.get(&b.0)) {
+            if let (Some(ca), Some(cb)) = (state.components.components.get(&a.0), state.components.components.get(&b.0)) {
                 return ca == cb;
             }
             false
@@ -113,22 +113,22 @@ pub(super) fn hash_of(rt: &McRuntime, state: &ShimState, value: JValue) -> i32 {
             if let Some(text) = heap_string(rt, value) {
                 return java_hash(&text);
             }
-            if let Some(inner) = state.boxed.get(&handle.0) {
+            if let Some(inner) = state.boxed_numbers.boxed.get(&handle.0) {
                 return hash_of(rt, state, *inner);
             }
             if let Some((x, y, z)) = pos_of(rt, state, handle) {
                 return block_pos_hash(x, y, z);
             }
-            if let Some((ns, path)) = state.locations.get(&handle.0) {
+            if let Some((ns, path)) = state.resource_location.locations.get(&handle.0) {
                 return java_hash(&format!("{ns}:{path}"));
             }
-            if let Some((name, ordinal)) = state.enums.get(&handle.0) {
+            if let Some((name, ordinal)) = state.objects.enums.get(&handle.0) {
                 return java_hash(name).wrapping_add(*ordinal);
             }
-            if let Some((name, _, _, _, _)) = state.directions.get(&handle.0) {
+            if let Some((name, _, _, _, _)) = state.direction.directions.get(&handle.0) {
                 return java_hash(name);
             }
-            if let Some(text) = state.components.get(&handle.0) {
+            if let Some(text) = state.components.components.get(&handle.0) {
                 return java_hash(text);
             }
             handle.0
@@ -146,22 +146,22 @@ pub(super) fn key_of(rt: &McRuntime, state: &ShimState, value: JValue) -> String
             if let Some(text) = heap_string(rt, value) {
                 return string_key(&text);
             }
-            if let Some(inner) = state.boxed.get(&handle.0) {
+            if let Some(inner) = state.boxed_numbers.boxed.get(&handle.0) {
                 return key_of(rt, state, *inner);
             }
-            if let Some((ns, path)) = state.locations.get(&handle.0) {
+            if let Some((ns, path)) = state.resource_location.locations.get(&handle.0) {
                 return format!("rl:{ns}:{path}");
             }
             if let Some((x, y, z)) = pos_of(rt, state, handle) {
                 return format!("bp:{x},{y},{z}");
             }
-            if let Some((name, ordinal)) = state.enums.get(&handle.0) {
+            if let Some((name, ordinal)) = state.objects.enums.get(&handle.0) {
                 return format!("en:{name}:{ordinal}");
             }
-            if let Some((name, _, _, _, _)) = state.directions.get(&handle.0) {
+            if let Some((name, _, _, _, _)) = state.direction.directions.get(&handle.0) {
                 return format!("dir:{name}");
             }
-            if let Some(text) = state.components.get(&handle.0) {
+            if let Some(text) = state.components.components.get(&handle.0) {
                 return format!("comp:{text}");
             }
             format!("r:{}", handle.0)
@@ -336,7 +336,7 @@ pub(super) fn resolve_object_class_name(
     state: &ShimState,
     handle: ObjHandle,
 ) -> String {
-    if let Some((name, _)) = state.exceptions.get(&handle.0) {
+    if let Some((name, _)) = state.exceptions.exceptions.get(&handle.0) {
         return name.clone();
     }
     if let Some(name) = loader.class_name_of_handle(handle, rt)
@@ -344,34 +344,34 @@ pub(super) fn resolve_object_class_name(
     {
         return name;
     }
-    if state.lists.contains_key(&handle.0) {
+    if state.collections.lists.contains_key(&handle.0) {
         return "java/util/ArrayList".to_owned();
     }
-    if state.sets.contains_key(&handle.0) {
+    if state.collections.sets.contains_key(&handle.0) {
         return "java/util/HashSet".to_owned();
     }
-    if state.maps.contains_key(&handle.0) {
+    if state.collections.maps.contains_key(&handle.0) {
         return "java/util/HashMap".to_owned();
     }
-    if state.optionals.contains_key(&handle.0) {
+    if state.optional.optionals.contains_key(&handle.0) {
         return "java/util/Optional".to_owned();
     }
-    if state.iterators.contains_key(&handle.0) {
+    if state.collections.iterators.contains_key(&handle.0) {
         return "java/util/Iterator".to_owned();
     }
-    if state.stream_codecs.contains_key(&handle.0) {
+    if state.codecs.stream_codecs.contains_key(&handle.0) {
         return "net/minecraft/network/codec/StreamCodec".to_owned();
     }
-    if state.locations.contains_key(&handle.0) {
+    if state.resource_location.locations.contains_key(&handle.0) {
         return "net/minecraft/resources/ResourceLocation".to_owned();
     }
-    if state.block_positions.contains_key(&handle.0) {
+    if state.block_pos.block_positions.contains_key(&handle.0) {
         return "net/minecraft/core/BlockPos".to_owned();
     }
-    if state.components.contains_key(&handle.0) {
+    if state.components.components.contains_key(&handle.0) {
         return "net/minecraft/network/chat/Component".to_owned();
     }
-    if state.uuids.contains_key(&handle.0) {
+    if state.uuid.uuids.contains_key(&handle.0) {
         return "java/util/UUID".to_owned();
     }
     loader
@@ -397,7 +397,7 @@ pub(super) fn decode_map_key(rt: &mut McRuntime, state: &mut ShimState, key: &st
         let (name, ordinal) = value.split_once(':').unwrap_or((value, "0"));
         let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
         state
-            .enums
+            .objects.enums
             .insert(handle.0, (name.to_owned(), ordinal.parse().unwrap_or(0)));
         JValue::Ref(handle)
     } else if let Some(value) = key.strip_prefix("dir:") {

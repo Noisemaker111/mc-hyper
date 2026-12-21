@@ -7,6 +7,14 @@ use crate::mod_shims::components::alloc_component;
 use crate::mod_shims::item_stack::{empty_item_stack, item_count, item_stack_copy, set_item_count};
 use crate::mod_shims::uuid::{alloc_uuid, next_uuid_bits};
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) containers: HashMap<i32, Vec<JValue>>,
+    pub(super) entity_data: HashMap<i32, HashMap<String, JValue>>,
+    pub(super) entity_id_counter: i32,
+}
+
 pub(super) fn entity_level_value(
     rt: &mut McRuntime,
     state: &mut ShimState,
@@ -19,7 +27,7 @@ pub(super) fn entity_level_value(
     let level = rt.heap.alloc_instance(crate::heap::CLASS_LEVEL, 0);
     let value = JValue::Ref(level);
     set_object_prop(state, handle, "level", value);
-    state.levels.entry(level.0).or_default();
+    state.level.levels.entry(level.0).or_default();
     value
 }
 
@@ -54,15 +62,15 @@ pub(super) fn entity_id_value(state: &mut ShimState, handle: ObjHandle) -> i32 {
     {
         return id;
     }
-    state.entity_id_counter = state.entity_id_counter.wrapping_add(1).max(1);
-    let id = state.entity_id_counter;
+    state.entities.entity_id_counter = state.entities.entity_id_counter.wrapping_add(1).max(1);
+    let id = state.entities.entity_id_counter;
     set_object_prop(state, handle, "id", JValue::I32(id));
     id
 }
 
 pub(super) fn interaction_hand_key(state: &ShimState, hand: JValue) -> String {
     hand.as_ref()
-        .and_then(|handle| state.enums.get(&handle.0))
+        .and_then(|handle| state.objects.enums.get(&handle.0))
         .map(|entry| entry.0.clone())
         .unwrap_or_else(|| "MAIN_HAND".to_owned())
 }
@@ -137,7 +145,7 @@ pub(super) fn register(
         let inv_handle = rt.heap.alloc_instance(SHIM_CLASS_CONTAINER, 0);
         let mut st = lock(state);
         let slots = vec![empty_item_stack(rt, &mut st); 36];
-        st.containers.insert(inv_handle.0, slots);
+        st.entities.containers.insert(inv_handle.0, slots);
         st.object_props.entry(handle.0).or_default().insert("inventory".to_owned(), JValue::Ref(inv_handle));
         Ok(Some(JValue::Ref(inv_handle)))
     });
@@ -163,7 +171,7 @@ pub(super) fn register(
     });
     reg(loader, state, count, "net/minecraft/world/entity/player/Player", "setItemInHand", "(Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/item/ItemStack;)V", |state, _, args| {
         let handle = recv_handle(args)?;
-        let hand = args.get(1).and_then(|v| v.as_ref()).map(|h| lock(state).enums.get(&h.0).map(|e| e.0.clone()).unwrap_or_else(|| "MAIN_HAND".to_owned())).unwrap_or_else(|| "MAIN_HAND".to_owned());
+        let hand = args.get(1).and_then(|v| v.as_ref()).map(|h| lock(state).objects.enums.get(&h.0).map(|e| e.0.clone()).unwrap_or_else(|| "MAIN_HAND".to_owned())).unwrap_or_else(|| "MAIN_HAND".to_owned());
         let stack = args.get(2).copied().unwrap_or(JValue::Null);
         lock(state).object_props.entry(handle.0).or_default().insert(format!("hand:{hand}"), stack);
         Ok(None)
@@ -182,7 +190,7 @@ pub(super) fn register(
         let data = rt.heap.alloc_instance(SHIM_CLASS_SYNCED_DATA, 0);
         let mut st = lock(state);
         st.object_props.entry(data.0).or_default().insert("player".to_owned(), JValue::Ref(handle));
-        st.entity_data.entry(data.0).or_default().insert("player".to_owned(), JValue::Ref(handle));
+        st.entities.entity_data.entry(data.0).or_default().insert("player".to_owned(), JValue::Ref(handle));
         st.object_props.entry(handle.0).or_default().insert("entity_data".to_owned(), JValue::Ref(data));
         Ok(Some(JValue::Ref(data)))
     });
@@ -219,7 +227,7 @@ pub(super) fn register(
         let z = entity_coord(&st, handle, "z");
         drop(st);
         let pos = rt.heap.alloc_instance(SHIM_CLASS_VEC3, 0);
-        lock(state).vec3s.insert(pos.0, (x, y, z));
+        lock(state).vec3.vec3s.insert(pos.0, (x, y, z));
         Ok(Some(JValue::Ref(pos)))
     });
     reg(loader, state, count, "net/minecraft/world/entity/player/Player", "getName", "()Lnet/minecraft/network/chat/Component;", |state, rt, args| {
@@ -327,7 +335,7 @@ pub(super) fn register(
     });
     reg(loader, state, count, "net/minecraft/world/entity/player/Player", "getItemBySlot", "(Lnet/minecraft/world/entity/EquipmentSlot;)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
         let handle = recv_handle(args)?;
-        let slot = args.get(1).and_then(|v| v.as_ref()).map(|h| lock(state).enums.get(&h.0).map(|e| e.0.clone()).unwrap_or_default()).unwrap_or_default();
+        let slot = args.get(1).and_then(|v| v.as_ref()).map(|h| lock(state).objects.enums.get(&h.0).map(|e| e.0.clone()).unwrap_or_default()).unwrap_or_default();
         let key = format!("equip:{slot}");
         let stack = object_prop_get(&lock(state), handle, &key);
         if !is_null_value(stack) { return Ok(Some(stack)); }
@@ -400,7 +408,7 @@ pub(super) fn register(
         let handle = recv_handle(args)?;
         let stack = args.get(1).copied().unwrap_or(JValue::Null);
         let mut st = lock(state);
-        let items = st.containers.entry(handle.0).or_default();
+        let items = st.entities.containers.entry(handle.0).or_default();
         items.push(stack);
         Ok(Some(JValue::I32(1)))
     });
@@ -449,9 +457,9 @@ pub(super) fn register(
         Ok(Some(JValue::Ref(out)))
     });
     reg(loader, state, count, "net/minecraft/server/MinecraftServer", "getWorldPath", "(Lnet/minecraft/world/level/storage/LevelResource;)Ljava/nio/file/Path;", |state, rt, args| {
-        let resource = args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).properties.get(&h.0).cloned()).unwrap_or_else(|| "world".to_owned());
+        let resource = args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).state_properties.properties.get(&h.0).cloned()).unwrap_or_else(|| "world".to_owned());
         let path = rt.heap.alloc_instance(SHIM_CLASS_PATH, 0);
-        lock(state).files.insert(path.0, format!("world:{resource}"));
+        lock(state).filesystem.files.insert(path.0, format!("world:{resource}"));
         Ok(Some(JValue::Ref(path)))
     });
     reg(loader, state, count, "net/minecraft/server/MinecraftServer", "registryAccess", "()Lnet/minecraft/core/RegistryAccess$Frozen;", |state, rt, _| {
@@ -473,7 +481,7 @@ pub(super) fn register(
         let player_list = rt.heap.alloc_instance(ClassId::OBJECT, 0);
         let players = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
         let mut st = lock(state);
-        st.lists.insert(players.0, Vec::new());
+        st.collections.lists.insert(players.0, Vec::new());
         let props = st.object_props.entry(player_list.0).or_default();
         props.insert("players".to_owned(), JValue::Ref(players));
         set_object_prop(&mut st, server, "player_list", JValue::Ref(player_list));
@@ -487,7 +495,7 @@ pub(super) fn register(
         }
         let players = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
         let mut st = lock(state);
-        st.lists.insert(players.0, Vec::new());
+        st.collections.lists.insert(players.0, Vec::new());
         set_object_prop(&mut st, handle, "players", JValue::Ref(players));
         Ok(Some(JValue::Ref(players)))
     });
@@ -496,7 +504,7 @@ pub(super) fn register(
         let st = lock(state);
         let count = object_prop_get(&st, handle, "players")
             .as_ref()
-            .and_then(|players| st.lists.get(&players.0))
+            .and_then(|players| st.collections.lists.get(&players.0))
             .map_or(0, |list| list.len() as i32);
         Ok(Some(JValue::I32(count)))
     });
@@ -532,7 +540,7 @@ pub(super) fn register(
                 )
             };
             let pos = rt.heap.alloc_instance(SHIM_CLASS_VEC3, 0);
-            lock(state).vec3s.insert(pos.0, (x, y, z));
+            lock(state).vec3.vec3s.insert(pos.0, (x, y, z));
             Ok(Some(JValue::Ref(pos)))
         });
         reg(loader, state, count, owner, "isRemoved", "()Z", |state, _, args| {
@@ -618,7 +626,7 @@ pub(super) fn register(
         let handle = recv_handle(args)?;
         let index = i32_arg(args, 1)?.max(0) as usize;
         let existing = lock(state)
-            .containers
+            .entities.containers
             .get(&handle.0)
             .and_then(|slots| slots.get(index))
             .copied();
@@ -635,18 +643,18 @@ pub(super) fn register(
         let index = i32_arg(args, 1)?.max(0) as usize;
         let value = args.get(2).copied().unwrap_or(JValue::Null);
         let mut st = lock(state);
-        let mut slots = st.containers.get(&handle.0).cloned().unwrap_or_default();
+        let mut slots = st.entities.containers.get(&handle.0).cloned().unwrap_or_default();
         if slots.len() <= index {
             let empty = empty_item_stack(rt, &mut st);
             slots.resize(index + 1, empty);
         }
         slots[index] = value;
-        st.containers.insert(handle.0, slots);
+        st.entities.containers.insert(handle.0, slots);
         Ok(None)
     });
     reg(loader, state, count, "net/minecraft/world/entity/player/Inventory", "getContainerSize", "()I", |state, _, args| {
         let handle = recv_handle(args)?;
-        let size = lock(state).containers.get(&handle.0).map_or(0, |slots| slots.len() as i32);
+        let size = lock(state).entities.containers.get(&handle.0).map_or(0, |slots| slots.len() as i32);
         Ok(Some(JValue::I32(size)))
     });
     reg(loader, state, count, "net/minecraft/world/entity/player/Inventory", "add", "(Lnet/minecraft/world/item/ItemStack;)Z", |state, rt, args| {
@@ -659,11 +667,11 @@ pub(super) fn register(
         if item_count(rt, &st, stack_handle) <= 0 {
             return Ok(Some(JValue::I32(0)));
         }
-        let mut slots = st.containers.get(&handle.0).cloned().unwrap_or_default();
+        let mut slots = st.entities.containers.get(&handle.0).cloned().unwrap_or_default();
         let mut placed = false;
         for slot in slots.iter_mut() {
             let empty = slot.as_ref().is_none_or(|handle| {
-                st.item_stacks.get(&handle.0).copied().unwrap_or(0) <= 0
+                st.item_stack.item_stacks.get(&handle.0).copied().unwrap_or(0) <= 0
             });
             if empty {
                 *slot = stack;
@@ -675,7 +683,7 @@ pub(super) fn register(
             slots.push(stack);
             placed = true;
         }
-        st.containers.insert(handle.0, slots);
+        st.entities.containers.insert(handle.0, slots);
         Ok(Some(JValue::I32(i32::from(placed))))
     });
     reg(loader, state, count, "net/minecraft/world/entity/player/Inventory", "removeItem", "(II)Lnet/minecraft/world/item/ItemStack;", |state, rt, args| {
@@ -684,7 +692,7 @@ pub(super) fn register(
         let amount = i32_arg(args, 2)?.max(0);
         let mut st = lock(state);
         let existing = st
-            .containers
+            .entities.containers
             .get(&handle.0)
             .and_then(|slots| slots.get(index))
             .copied();
@@ -706,7 +714,7 @@ pub(super) fn register(
         let remaining = count - removed;
         if remaining <= 0 {
             let empty = empty_item_stack(rt, &mut st);
-            if let Some(slots) = st.containers.get_mut(&handle.0)
+            if let Some(slots) = st.entities.containers.get_mut(&handle.0)
                 && index < slots.len()
             {
                 slots[index] = empty;

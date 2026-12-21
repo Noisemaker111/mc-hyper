@@ -5,6 +5,15 @@ use crate::mod_shims::optional::alloc_optional;
 use crate::mod_shims::resource_location::{alloc_location, alloc_resource_key, parse_location, valid_location};
 use crate::mod_shims::streams::alloc_stream;
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) deferred_registers: HashMap<i32, DeferredRegisterData>,
+    pub(super) deferred_holders: HashMap<i32, DeferredHolderData>,
+    pub(super) registries: HashMap<i32, RegistryData>,
+    pub(super) builtins: HashMap<&'static str, JValue>,
+}
+
 #[derive(Clone)]
 pub(super) struct DeferredRegisterData {
     pub(super) namespace: String,
@@ -51,13 +60,13 @@ pub(super) fn stock_blocks() -> impl Iterator<Item = (&'static str, &'static str
 }
 
 pub(super) fn builtin_registry(rt: &mut McRuntime, st: &mut ShimState, id: &'static str) -> JValue {
-    if let Some(value) = st.builtins.get(id) {
+    if let Some(value) = st.registries.builtins.get(id) {
         return *value;
     }
     let value = alloc_registry(rt, st, id.to_owned());
-    st.builtins.insert(id, value);
+    st.registries.builtins.insert(id, value);
     if id != "minecraft:root" {
-        let data = st.registries.get_mut(&value.as_ref().unwrap().0).unwrap();
+        let data = st.registries.registries.get_mut(&value.as_ref().unwrap().0).unwrap();
         // The stock BlockEntityType constructor runs as Java bytecode and
         // creates its reference before Registry.register binds it.
         data.holders = registry_holders::Holders::builtin(id, id == "minecraft:block_entity_type");
@@ -66,10 +75,10 @@ pub(super) fn builtin_registry(rt: &mut McRuntime, st: &mut ShimState, id: &'sta
         sound_events::install(rt, st, value.as_ref().unwrap());
     }
     if id == "minecraft:block" {
-        let data = st.registries.get_mut(&value.as_ref().unwrap().0).unwrap();
+        let data = st.registries.registries.get_mut(&value.as_ref().unwrap().0).unwrap();
         for (_, _, key, air) in stock_blocks() {
             let handle = rt.heap.alloc_instance(SHIM_CLASS_BLOCK, 0);
-            st.blocks_air.insert(handle.0, air);
+            st.block_states.blocks_air.insert(handle.0, air);
             data.order.push(key.to_owned());
             data.entries.insert(key.to_owned(), JValue::Ref(handle));
             data.by_value.insert(handle.0, key.to_owned());
@@ -84,7 +93,7 @@ pub(super) fn builtin_registry(rt: &mut McRuntime, st: &mut ShimState, id: &'sta
                 continue;
             }
             let entry = builtin_registry(rt, st, child);
-            let root = st.registries.get_mut(&value.as_ref().unwrap().0).unwrap();
+            let root = st.registries.registries.get_mut(&value.as_ref().unwrap().0).unwrap();
             root.order.push(child.to_owned());
             root.entries.insert(child.to_owned(), entry);
             root.by_value.insert(entry.as_ref().unwrap().0, child.to_owned());
@@ -99,7 +108,7 @@ pub(super) fn alloc_registry(
     id: String,
 ) -> JValue {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_REGISTRY, 0);
-    state.registries.insert(
+    state.registries.registries.insert(
         handle.0,
         RegistryData {
             id,
@@ -118,7 +127,7 @@ pub(super) fn alloc_deferred_register_handle(
     let handle = rt.heap.alloc_instance(SHIM_CLASS_DEFERRED_REGISTER, 0);
     let namespace_value = JValue::Ref(rt.heap.alloc_string(namespace.clone()));
     let registry_value = JValue::Ref(rt.heap.alloc_string(registry_id.clone()));
-    state.deferred_registers.insert(
+    state.registries.deferred_registers.insert(
         handle.0,
         DeferredRegisterData {
             namespace,
@@ -141,7 +150,7 @@ pub(super) fn register_deferred_holder(
     value: Option<JValue>,
 ) -> Result<JValue, String> {
     let (namespace, registry_id) = state
-        .deferred_registers
+        .registries.deferred_registers
         .get(&register.0)
         .map(|data| (data.namespace.clone(), data.registry.clone()))
         .ok_or_else(|| "DeferredRegister.register on non-register".to_owned())?;
@@ -154,7 +163,7 @@ pub(super) fn register_deferred_holder(
         rt.registered_block_suppliers
             .push((format!("{namespace}:{path}"), sup));
     }
-    state.deferred_holders.insert(
+    state.registries.deferred_holders.insert(
         holder.0,
         DeferredHolderData {
             namespace: namespace.clone(),
@@ -165,7 +174,7 @@ pub(super) fn register_deferred_holder(
             bound: true,
         },
     );
-    if let Some(data) = state.deferred_registers.get_mut(&register.0) {
+    if let Some(data) = state.registries.deferred_registers.get_mut(&register.0) {
         data.entries.push(holder);
     }
     // DeferredRegister owns pending suppliers. They are observable via
@@ -192,10 +201,10 @@ pub(super) fn register(
             let (ns, path) = match key_type {
                 "java/lang/String" => parse_location(&str_arg(rt, args, 1)?),
                 "net/minecraft/resources/ResourceKey" => {
-                    let data = st.resource_keys.get(&key.0).ok_or_else(|| "invalid registry key".to_owned())?;
+                    let data = st.resource_location.resource_keys.get(&key.0).ok_or_else(|| "invalid registry key".to_owned())?;
                     (data.namespace.clone(), data.path.clone())
                 }
-                _ => st.locations.get(&key.0).cloned().ok_or_else(|| "invalid registry location".to_owned())?,
+                _ => st.resource_location.locations.get(&key.0).cloned().ok_or_else(|| "invalid registry location".to_owned())?,
             };
             if !valid_location(&ns, &path) {
                 return Err(loader.implicit_exception("net/minecraft/ResourceLocationException", rt));
@@ -203,14 +212,14 @@ pub(super) fn register(
             let Some(object) = handle(*value) else {
                 return Err(loader.implicit_exception("java/lang/NullPointerException", rt));
             };
-            if !st.registries.contains_key(&registry.0) {
+            if !st.registries.registries.contains_key(&registry.0) {
                 return Err("unbound registry".to_owned().into());
             }
             if let Err(refusal) = registry_holders::bind_registration(rt, &mut st, registry, &ns, &path, *value) {
                 drop(st);
                 return Err(registry_holders::refusal_error(loader, rt, refusal));
             }
-            let data = st.registries.get_mut(&registry.0).ok_or_else(|| "unbound registry".to_owned())?;
+            let data = st.registries.registries.get_mut(&registry.0).ok_or_else(|| "unbound registry".to_owned())?;
             let id = format!("{ns}:{path}");
             data.order.push(id.clone());
             data.by_value.insert(object.0, id.clone());
@@ -246,11 +255,11 @@ pub(super) fn register(
                 .ok_or_else(|| "MappedRegistry missing key".to_owned())?;
             let lifecycle = args.get(2).copied().ok_or_else(|| "MappedRegistry missing lifecycle".to_owned())?;
             let mut st = lock(state);
-            let data = st.resource_keys.get(&key.0)
+            let data = st.resource_location.resource_keys.get(&key.0)
                 .ok_or_else(|| "MappedRegistry invalid key".to_owned())?;
             let id = format!("{}:{}", data.namespace, data.path);
             let intrusive = matches!(args.get(3), Some(JValue::I32(flag)) if *flag != 0);
-            st.registries.insert(receiver.0, RegistryData {
+            st.registries.registries.insert(receiver.0, RegistryData {
                 id,
                 key: Some(JValue::Ref(key)),
                 holders: if intrusive {
@@ -270,13 +279,13 @@ pub(super) fn register(
         reg(loader, state, count, owner, "setSync", "(Z)V", |state, _, args| {
             let receiver = recv_handle(args)?;
             let sync = i32_arg(args, 1)? != 0;
-            lock(state).registries.get_mut(&receiver.0)
+            lock(state).registries.registries.get_mut(&receiver.0)
                 .ok_or_else(|| "setSync on unbound registry".to_owned())?.sync = sync;
             Ok(None)
         });
         reg(loader, state, count, owner, "doesSync", "()Z", |state, _, args| {
             let receiver = recv_handle(args)?;
-            let sync = lock(state).registries.get(&receiver.0)
+            let sync = lock(state).registries.registries.get(&receiver.0)
                 .ok_or_else(|| "doesSync on unbound registry".to_owned())?.sync;
             Ok(Some(JValue::I32(i32::from(sync))))
         });
@@ -285,7 +294,7 @@ pub(super) fn register(
         reg(loader, state, count, owner, "key", "()Lnet/minecraft/resources/ResourceKey;", |state, rt, args| {
             let handle = recv_handle(args)?;
             let mut st = lock(state);
-            let data = st.registries.get(&handle.0).ok_or_else(|| "key on unbound registry".to_owned())?;
+            let data = st.registries.registries.get(&handle.0).ok_or_else(|| "key on unbound registry".to_owned())?;
             if let Some(key) = data.key {
                 return Ok(Some(key));
             }
@@ -298,23 +307,23 @@ pub(super) fn register(
             let registry = recv_handle(args)?;
             let location = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "Registry.get location missing".to_owned())?;
             let st = lock(state);
-            let key_text = st.locations.get(&location.0).map(|(ns, path)| format!("{ns}:{path}")).ok_or_else(|| "Registry.get location not ResourceLocation".to_owned())?;
-            let found = st.registries.get(&registry.0).and_then(|reg| reg.entries.get(&key_text)).copied();
+            let key_text = st.resource_location.locations.get(&location.0).map(|(ns, path)| format!("{ns}:{path}")).ok_or_else(|| "Registry.get location not ResourceLocation".to_owned())?;
+            let found = st.registries.registries.get(&registry.0).and_then(|reg| reg.entries.get(&key_text)).copied();
             Ok(Some(found.unwrap_or(JValue::Null)))
         });
         reg(loader, state, count, owner, "containsKey", "(Lnet/minecraft/resources/ResourceLocation;)Z", |state, _rt, args| {
             let registry = recv_handle(args)?;
             let location = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "Registry.containsKey location missing".to_owned())?;
             let st = lock(state);
-            let key_text = st.locations.get(&location.0).map(|(ns, path)| format!("{ns}:{path}")).unwrap_or_default();
-            let found = st.registries.get(&registry.0).is_some_and(|reg| reg.entries.contains_key(&key_text));
+            let key_text = st.resource_location.locations.get(&location.0).map(|(ns, path)| format!("{ns}:{path}")).unwrap_or_default();
+            let found = st.registries.registries.get(&registry.0).is_some_and(|reg| reg.entries.contains_key(&key_text));
             Ok(Some(JValue::I32(i32::from(found))))
         });
         reg(loader, state, count, owner, "containsValue", "(Ljava/lang/Object;)Z", |state, rt, args| {
             let registry = recv_handle(args)?;
             let needle = args.get(1).copied().unwrap_or(JValue::Null);
             let st = lock(state);
-            let found = st.registries.get(&registry.0).is_some_and(|reg| {
+            let found = st.registries.registries.get(&registry.0).is_some_and(|reg| {
                 reg.entries.values().any(|value| values_equal(rt, &st, *value, needle))
             });
             Ok(Some(JValue::I32(i32::from(found))))
@@ -323,7 +332,7 @@ pub(super) fn register(
             let registry = recv_handle(args)?;
             let needle = args.get(1).copied().unwrap_or(JValue::Null);
             let mut st = lock(state);
-            let key_text = st.registries.get(&registry.0).and_then(|reg| {
+            let key_text = st.registries.registries.get(&registry.0).and_then(|reg| {
                 needle.as_ref().and_then(|h| reg.by_value.get(&h.0)).cloned().or_else(|| {
                     reg.order.iter().find(|key| reg.entries.get(*key) == Some(&needle)).cloned()
                 })
@@ -352,7 +361,7 @@ pub(super) fn register(
         });
         reg(loader, state, count, owner, "stream", "()Ljava/util/stream/Stream;", |state, rt, args| {
             let registry = recv_handle(args)?;
-            let items: Vec<JValue> = lock(state).registries.get(&registry.0).map(|reg| reg.order.iter().filter_map(|key| reg.entries.get(key).copied()).collect()).unwrap_or_default();
+            let items: Vec<JValue> = lock(state).registries.registries.get(&registry.0).map(|reg| reg.order.iter().filter_map(|key| reg.entries.get(key).copied()).collect()).unwrap_or_default();
             let mut st = lock(state);
             Ok(Some(alloc_stream(rt, &mut st, items)))
         });
@@ -366,7 +375,7 @@ pub(super) fn register(
     }
     reg(loader, state, count, "net/minecraft/core/DefaultedRegistry", "getTagOrEmpty", "(Lnet/minecraft/tags/TagKey;)Ljava/lang/Iterable;", |state, rt, _| {
         let list_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-        lock(state).lists.insert(list_handle.0, Vec::new());
+        lock(state).collections.lists.insert(list_handle.0, Vec::new());
         Ok(Some(JValue::Ref(list_handle)))
     });
 
@@ -378,7 +387,7 @@ pub(super) fn register(
             let access = recv_handle(args)?;
             let key = args.get(1).and_then(|value| value.as_ref()).ok_or_else(|| "RegistryAccess.registryOrThrow key missing".to_owned())?;
             let mut st = lock(state);
-            let key_data = st.resource_keys.get(&key.0).cloned().ok_or_else(|| "RegistryAccess.registryOrThrow key not ResourceKey".to_owned())?;
+            let key_data = st.resource_location.resource_keys.get(&key.0).cloned().ok_or_else(|| "RegistryAccess.registryOrThrow key not ResourceKey".to_owned())?;
             let registry_id = format!("{}:{}", key_data.namespace, key_data.path);
             let prop_key = format!("registry:{registry_id}");
             if let Some(existing) = st.object_props.get(&access.0).and_then(|props| props.get(&prop_key)).copied() {
@@ -387,7 +396,7 @@ pub(super) fn register(
             let value = if let Some(id) = builtin_id(&registry_id) {
                 builtin_registry(rt, &mut st, id)
             } else {
-                let existing_handle = st.registries.iter().find(|(_, data)| data.id == registry_id).map(|(handle, _)| *handle);
+                let existing_handle = st.registries.registries.iter().find(|(_, data)| data.id == registry_id).map(|(handle, _)| *handle);
                 match existing_handle {
                     Some(handle) => JValue::Ref(ObjHandle(handle)),
                     None => alloc_registry(rt, &mut st, registry_id),
@@ -402,7 +411,7 @@ pub(super) fn register(
         let registry = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "DeferredRegister.create registry missing".to_owned())?;
         let namespace = str_arg(rt, args, 1)?;
         let mut st = lock(state);
-        let registry_id = st.registries.get(&registry.0).map(|reg| reg.id.clone())
+        let registry_id = st.registries.registries.get(&registry.0).map(|reg| reg.id.clone())
             .ok_or_else(|| "DeferredRegister.create unbound registry".to_owned())?;
         Ok(Some(alloc_deferred_register_handle(rt, &mut st, namespace, registry_id)))
     });
@@ -410,7 +419,7 @@ pub(super) fn register(
         let resource_key = args.first().and_then(|v| v.as_ref()).ok_or_else(|| "DeferredRegister.create key missing".to_owned())?;
         let namespace = str_arg(rt, args, 1)?;
         let mut st = lock(state);
-        let registry_id = st.resource_keys.get(&resource_key.0).map(|key| format!("{}:{}", key.namespace, key.path))
+        let registry_id = st.resource_location.resource_keys.get(&resource_key.0).map(|key| format!("{}:{}", key.namespace, key.path))
             .ok_or_else(|| "DeferredRegister.create invalid registry key".to_owned())?;
         Ok(Some(alloc_deferred_register_handle(rt, &mut st, namespace, registry_id)))
     });
@@ -419,7 +428,7 @@ pub(super) fn register(
         let namespace = str_arg(rt, args, 1)?;
         let mut st = lock(state);
         let registry_id = loc
-            .and_then(|h| st.locations.get(&h.0))
+            .and_then(|h| st.resource_location.locations.get(&h.0))
             .map(|(ns, p)| format!("{ns}:{p}"))
             .unwrap_or_else(|| "minecraft:registry".to_owned());
         Ok(Some(alloc_deferred_register_handle(rt, &mut st, namespace, registry_id)))
@@ -447,7 +456,7 @@ pub(super) fn register(
         let register = recv_handle(args)?;
         let mut st = lock(state);
         let reg_id = st
-            .deferred_registers
+            .registries.deferred_registers
             .get(&register.0)
             .map(|d| d.registry.clone())
             .unwrap_or_else(|| "minecraft:registry".to_owned());
@@ -533,7 +542,7 @@ pub(super) fn register(
                     JValue::Ref(rt.heap.alloc_instance(SHIM_CLASS_ITEM, 0))
                 } else {
                     let block_handle = rt.heap.alloc_instance(SHIM_CLASS_BLOCK, 0);
-                    st.blocks_air.insert(block_handle.0, false);
+                    st.block_states.blocks_air.insert(block_handle.0, false);
                     JValue::Ref(block_handle)
                 };
                 Ok(Some(register_deferred_holder(rt, &mut st, register, path, None, Some(value))?))
@@ -548,9 +557,9 @@ pub(super) fn register(
         });
         reg(loader, state, count, owner, "getEntries", "()Ljava/util/Collection;", |state, rt, args| {
             let register = recv_handle(args)?;
-            let entries: Vec<JValue> = lock(state).deferred_registers.get(&register.0).map(|data| data.entries.iter().map(|handle| JValue::Ref(*handle)).collect()).unwrap_or_default();
+            let entries: Vec<JValue> = lock(state).registries.deferred_registers.get(&register.0).map(|data| data.entries.iter().map(|handle| JValue::Ref(*handle)).collect()).unwrap_or_default();
             let list_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-            lock(state).lists.insert(list_handle.0, entries);
+            lock(state).collections.lists.insert(list_handle.0, entries);
             Ok(Some(JValue::Ref(list_handle)))
         });
         reg(loader, state, count, owner, "get", "()Ljava/util/function/Supplier;", |_, _, args| {
@@ -587,7 +596,7 @@ pub(super) fn register(
                     .ok_or_else(|| "registerSimpleBlockItem block holder missing".to_owned())?;
                 let mut st = lock(state);
                 let path = st
-                    .deferred_holders
+                    .registries.deferred_holders
                     .get(&block_holder.0)
                     .map(|data| data.path.clone())
                     .ok_or_else(|| "registerSimpleBlockItem unknown block holder".to_owned())?;
@@ -599,9 +608,9 @@ pub(super) fn register(
     reg(loader, state, count, "net/neoforged/neoforge/registries/DeferredRegister", "register", "(Lnet/neoforged/bus/api/IEventBus;)V", |_, _, _| Ok(None));
     reg(loader, state, count, "net/neoforged/neoforge/registries/DeferredRegister", "getEntries", "()Ljava/util/Collection;", |state, rt, args| {
         let register = recv_handle(args)?;
-        let entries: Vec<JValue> = lock(state).deferred_registers.get(&register.0).map(|data| data.entries.iter().map(|handle| JValue::Ref(*handle)).collect()).unwrap_or_default();
+        let entries: Vec<JValue> = lock(state).registries.deferred_registers.get(&register.0).map(|data| data.entries.iter().map(|handle| JValue::Ref(*handle)).collect()).unwrap_or_default();
         let list_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-        lock(state).lists.insert(list_handle.0, entries);
+        lock(state).collections.lists.insert(list_handle.0, entries);
         Ok(Some(JValue::Ref(list_handle)))
     });
     reg(loader, state, count, "net/neoforged/neoforge/registries/DeferredRegister", "get", "()Ljava/util/function/Supplier;", |_, _, args| {
@@ -616,13 +625,13 @@ pub(super) fn register(
         loader.restrict_shim_receiver(owner, &["get", "value", "isBound", "getId", "getKey"], SHIM_CLASS_DEFERRED_HOLDER);
         reg_ctx(loader, state, count, owner, "get", "()Ljava/lang/Object;", move |loader, state, rt, args| {
             let handle = recv_handle(args)?;
-            let data = lock(state).deferred_holders.get(&handle.0).cloned().ok_or_else(|| format!("{owner}.get on non-holder"))?;
+            let data = lock(state).registries.deferred_holders.get(&handle.0).cloned().ok_or_else(|| format!("{owner}.get on non-holder"))?;
             if let Some(value) = data.value {
                 return Ok(Some(value));
             }
             if let Some(supplier) = data.supplier {
                 let value = invoke_supplier(loader, rt, supplier)?;
-                if let Some(holder) = lock(state).deferred_holders.get_mut(&handle.0) {
+                if let Some(holder) = lock(state).registries.deferred_holders.get_mut(&handle.0) {
                     holder.value = Some(value);
                 }
                 return Ok(Some(value));
@@ -631,13 +640,13 @@ pub(super) fn register(
         });
         reg_ctx(loader, state, count, owner, "value", "()Ljava/lang/Object;", move |loader, state, rt, args| {
             let handle = recv_handle(args)?;
-            let data = lock(state).deferred_holders.get(&handle.0).cloned().ok_or_else(|| format!("{owner}.value on non-holder"))?;
+            let data = lock(state).registries.deferred_holders.get(&handle.0).cloned().ok_or_else(|| format!("{owner}.value on non-holder"))?;
             if let Some(value) = data.value {
                 return Ok(Some(value));
             }
             if let Some(supplier) = data.supplier {
                 let value = invoke_supplier(loader, rt, supplier)?;
-                if let Some(holder) = lock(state).deferred_holders.get_mut(&handle.0) {
+                if let Some(holder) = lock(state).registries.deferred_holders.get_mut(&handle.0) {
                     holder.value = Some(value);
                 }
                 return Ok(Some(value));
@@ -646,18 +655,18 @@ pub(super) fn register(
         });
         reg(loader, state, count, owner, "isBound", "()Z", |state, _, args| {
             let handle = recv_handle(args)?;
-            let bound = lock(state).deferred_holders.get(&handle.0).is_some_and(|data| data.bound || data.value.is_some());
+            let bound = lock(state).registries.deferred_holders.get(&handle.0).is_some_and(|data| data.bound || data.value.is_some());
             Ok(Some(JValue::I32(i32::from(bound))))
         });
         reg(loader, state, count, owner, "getId", "()Lnet/minecraft/resources/ResourceLocation;", |state, rt, args| {
             let handle = recv_handle(args)?;
-            let (namespace, path) = lock(state).deferred_holders.get(&handle.0).map(|data| (data.namespace.clone(), data.path.clone())).ok_or_else(|| "DeferredHolder.getId on non-holder".to_owned())?;
+            let (namespace, path) = lock(state).registries.deferred_holders.get(&handle.0).map(|data| (data.namespace.clone(), data.path.clone())).ok_or_else(|| "DeferredHolder.getId on non-holder".to_owned())?;
             let mut st = lock(state);
             Ok(Some(alloc_location(rt, &mut st, namespace, path)))
         });
         reg(loader, state, count, owner, "getKey", "()Lnet/minecraft/resources/ResourceKey;", |state, rt, args| {
             let handle = recv_handle(args)?;
-            let data = lock(state).deferred_holders.get(&handle.0).cloned().ok_or_else(|| "DeferredHolder.getKey on non-holder".to_owned())?;
+            let data = lock(state).registries.deferred_holders.get(&handle.0).cloned().ok_or_else(|| "DeferredHolder.getKey on non-holder".to_owned())?;
             let mut st = lock(state);
             Ok(Some(alloc_resource_key(rt, &mut st, data.registry, data.namespace, data.path)))
         });

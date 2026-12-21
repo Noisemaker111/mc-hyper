@@ -5,6 +5,12 @@ use crate::mod_shims::block_pos::{alloc_block_pos, pos_of};
 use crate::mod_shims::collections::list_values;
 use crate::mod_shims::uuid::{alloc_uuid, uuid_bits};
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) byte_bufs: HashMap<i32, ByteBufState>,
+}
+
 #[derive(Default)]
 pub(super) struct ByteBufState {
     pub(super) data: Vec<u8>,
@@ -120,70 +126,70 @@ pub(super) fn register(
     ] {
         reg(loader, state, count, owner, "<init>", "()V", |state, rt, args| {
             let handle = recv_handle(args)?;
-            lock(state).byte_bufs.insert(handle.0, ByteBufState::default());
+            lock(state).byte_buf.byte_bufs.insert(handle.0, ByteBufState::default());
             let _ = rt;
             Ok(None)
         });
         reg(loader, state, count, owner, "<init>", "(Lio/netty/buffer/ByteBuf;Lnet/minecraft/core/RegistryAccess;)V", |state, _, args| {
             let handle = recv_handle(args)?;
-            lock(state).byte_bufs.insert(handle.0, ByteBufState::default());
+            lock(state).byte_buf.byte_bufs.insert(handle.0, ByteBufState::default());
             Ok(None)
         });
         reg(loader, state, count, owner, "writeInt", "(I)Lnet/minecraft/network/FriendlyByteBuf;", |state, _, args| {
             let handle = recv_handle(args)?;
             let value = i32_arg(args, 1)?;
-            lock(state).byte_bufs.entry(handle.0).or_default().data.extend_from_slice(&value.to_be_bytes());
+            lock(state).byte_buf.byte_bufs.entry(handle.0).or_default().data.extend_from_slice(&value.to_be_bytes());
             Ok(Some(JValue::Ref(handle)))
         });
         reg(loader, state, count, owner, "readInt", "()I", |state, _, args| {
             let handle = recv_handle(args)?;
             let mut st = lock(state);
-            let bytes = st.byte_bufs.entry(handle.0).or_default().read_exact(4)?;
+            let bytes = st.byte_buf.byte_bufs.entry(handle.0).or_default().read_exact(4)?;
             Ok(Some(JValue::I32(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))))
         });
         reg(loader, state, count, owner, "writeVarInt", "(I)Lnet/minecraft/network/FriendlyByteBuf;", |state, _, args| {
             let handle = recv_handle(args)?;
             let value = i32_arg(args, 1)?;
-            lock(state).byte_bufs.entry(handle.0).or_default().write_varint(value);
+            lock(state).byte_buf.byte_bufs.entry(handle.0).or_default().write_varint(value);
             Ok(Some(JValue::Ref(handle)))
         });
         reg(loader, state, count, owner, "readVarInt", "()I", |state, _, args| {
             let handle = recv_handle(args)?;
-            let value = lock(state).byte_bufs.entry(handle.0).or_default().read_varint()?;
+            let value = lock(state).byte_buf.byte_bufs.entry(handle.0).or_default().read_varint()?;
             Ok(Some(JValue::I32(value)))
         });
         reg(loader, state, count, owner, "writeLong", "(J)Lnet/minecraft/network/FriendlyByteBuf;", |state, _, args| {
             let handle = recv_handle(args)?;
             let value = i64_arg(args, 1)?;
-            lock(state).byte_bufs.entry(handle.0).or_default().data.extend_from_slice(&value.to_be_bytes());
+            lock(state).byte_buf.byte_bufs.entry(handle.0).or_default().data.extend_from_slice(&value.to_be_bytes());
             Ok(Some(JValue::Ref(handle)))
         });
         reg(loader, state, count, owner, "readLong", "()J", |state, _, args| {
             let handle = recv_handle(args)?;
             let mut st = lock(state);
-            let bytes = st.byte_bufs.entry(handle.0).or_default().read_exact(8)?;
+            let bytes = st.byte_buf.byte_bufs.entry(handle.0).or_default().read_exact(8)?;
             Ok(Some(JValue::I64(i64::from_be_bytes(bytes.try_into().map_err(|_| "bad long bytes".to_owned())?))))
         });
         reg(loader, state, count, owner, "writeBoolean", "(Z)Lnet/minecraft/network/FriendlyByteBuf;", |state, _, args| {
             let handle = recv_handle(args)?;
             let value = if i32_arg(args, 1)? != 0 { 1_u8 } else { 0_u8 };
-            lock(state).byte_bufs.entry(handle.0).or_default().data.push(value);
+            lock(state).byte_buf.byte_bufs.entry(handle.0).or_default().data.push(value);
             Ok(Some(JValue::Ref(handle)))
         });
         reg(loader, state, count, owner, "readBoolean", "()Z", |state, _, args| {
             let handle = recv_handle(args)?;
-            let value = lock(state).byte_bufs.entry(handle.0).or_default().read_u8()?;
+            let value = lock(state).byte_buf.byte_bufs.entry(handle.0).or_default().read_u8()?;
             Ok(Some(JValue::I32(i32::from(value != 0))))
         });
         reg(loader, state, count, owner, "writeByte", "(I)Lnet/minecraft/network/FriendlyByteBuf;", |state, _, args| {
             let handle = recv_handle(args)?;
             let value = i32_arg(args, 1)? as u8;
-            lock(state).byte_bufs.entry(handle.0).or_default().data.push(value);
+            lock(state).byte_buf.byte_bufs.entry(handle.0).or_default().data.push(value);
             Ok(Some(JValue::Ref(handle)))
         });
         reg(loader, state, count, owner, "readByte", "()B", |state, _, args| {
             let handle = recv_handle(args)?;
-            let value = lock(state).byte_bufs.entry(handle.0).or_default().read_u8()?;
+            let value = lock(state).byte_buf.byte_bufs.entry(handle.0).or_default().read_u8()?;
             Ok(Some(JValue::I32(i32::from(value as i8))))
         });
         reg(loader, state, count, owner, "writeUtf", "(Ljava/lang/String;)Lnet/minecraft/network/FriendlyByteBuf;", |state, rt, args| {
@@ -191,7 +197,7 @@ pub(super) fn register(
             let text = str_arg(rt, args, 1)?;
             let bytes = text.as_bytes();
             let mut st = lock(state);
-            let buf = st.byte_bufs.entry(handle.0).or_default();
+            let buf = st.byte_buf.byte_bufs.entry(handle.0).or_default();
             buf.write_varint(bytes.len() as i32);
             buf.data.extend_from_slice(bytes);
             Ok(Some(JValue::Ref(handle)))
@@ -200,7 +206,7 @@ pub(super) fn register(
             let handle = recv_handle(args)?;
             let (length, bytes) = {
                 let mut st = lock(state);
-                let buf = st.byte_bufs.entry(handle.0).or_default();
+                let buf = st.byte_buf.byte_bufs.entry(handle.0).or_default();
                 let length = buf.read_varint()?.max(0) as usize;
                 let bytes = buf.read_exact(length)?;
                 (length, bytes)
@@ -217,7 +223,7 @@ pub(super) fn register(
                 pos_of(rt, &st, pos_handle).ok_or_else(|| "writeBlockPos pos not BlockPos".to_owned())?
             };
             let mut st = lock(state);
-            let buf = st.byte_bufs.entry(handle.0).or_default();
+            let buf = st.byte_buf.byte_bufs.entry(handle.0).or_default();
             buf.data.extend_from_slice(&(coords.0 as i64).to_be_bytes());
             buf.data.extend_from_slice(&(coords.1 as i64).to_be_bytes());
             buf.data.extend_from_slice(&(coords.2 as i64).to_be_bytes());
@@ -227,7 +233,7 @@ pub(super) fn register(
             let handle = recv_handle(args)?;
             let mut st = lock(state);
             let coords = {
-                let buf = st.byte_bufs.entry(handle.0).or_default();
+                let buf = st.byte_buf.byte_bufs.entry(handle.0).or_default();
                 let bx = buf.read_exact(8)?;
                 let by = buf.read_exact(8)?;
                 let bz = buf.read_exact(8)?;
@@ -247,7 +253,7 @@ pub(super) fn register(
             let tag = args.get(1).copied().unwrap_or(JValue::Null);
             let text = if is_null_value(tag) { "null".to_owned() } else { nbt_bridge::snbt(loader, rt, tag)? };
             let mut st = lock(state);
-            let buf = st.byte_bufs.entry(handle.0).or_default();
+            let buf = st.byte_buf.byte_bufs.entry(handle.0).or_default();
             buf.write_utf(&text);
             Ok(Some(JValue::Ref(handle)))
         });
@@ -255,7 +261,7 @@ pub(super) fn register(
             let handle = recv_handle(args)?;
             let text = {
                 let mut st = lock(state);
-                let buf = st.byte_bufs.entry(handle.0).or_default();
+                let buf = st.byte_buf.byte_bufs.entry(handle.0).or_default();
                 buf.read_utf()?
             };
             if text == "null" {
@@ -268,7 +274,7 @@ pub(super) fn register(
             let uuid = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "writeUUID uuid missing".to_owned())?;
             let (msb, lsb) = uuid_bits(&lock(state), uuid).ok_or_else(|| "writeUUID arg not UUID".to_owned())?;
             let mut st = lock(state);
-            let buf = st.byte_bufs.entry(handle.0).or_default();
+            let buf = st.byte_buf.byte_bufs.entry(handle.0).or_default();
             buf.data.extend_from_slice(&msb.to_be_bytes());
             buf.data.extend_from_slice(&lsb.to_be_bytes());
             Ok(Some(JValue::Ref(handle)))
@@ -277,7 +283,7 @@ pub(super) fn register(
             let handle = recv_handle(args)?;
             let (msb, lsb) = {
                 let mut st = lock(state);
-                let buf = st.byte_bufs.entry(handle.0).or_default();
+                let buf = st.byte_buf.byte_bufs.entry(handle.0).or_default();
                 let bytes = buf.read_exact(16)?;
                 let msb = i64::from_be_bytes(bytes[0..8].try_into().map_err(|_| "bad uuid".to_owned())?);
                 let lsb = i64::from_be_bytes(bytes[8..16].try_into().map_err(|_| "bad uuid".to_owned())?);
@@ -289,12 +295,12 @@ pub(super) fn register(
         reg_ctx(loader, state, count, owner, "writeEnum", "(Ljava/lang/Enum;)Lnet/minecraft/network/FriendlyByteBuf;", |loader, state, rt, args| {
             let handle = recv_handle(args)?;
             let enum_value = args.get(1).copied().unwrap_or(JValue::Null);
-            let ordinal = enum_value.as_ref().and_then(|h| lock(state).enums.get(&h.0).map(|e| e.1)).unwrap_or_else(|| {
+            let ordinal = enum_value.as_ref().and_then(|h| lock(state).objects.enums.get(&h.0).map(|e| e.1)).unwrap_or_else(|| {
                 let _ = loader.class_name_of_handle(handle, rt);
                 0
             });
             let mut st = lock(state);
-            st.byte_bufs.entry(handle.0).or_default().write_varint(ordinal);
+            st.byte_buf.byte_bufs.entry(handle.0).or_default().write_varint(ordinal);
             Ok(Some(JValue::Ref(handle)))
         });
         reg_ctx(loader, state, count, owner, "readEnum", "(Ljava/lang/Class;)Ljava/lang/Enum;", |loader, state, rt, args| {
@@ -302,7 +308,7 @@ pub(super) fn register(
             let class_handle = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "readEnum class missing".to_owned())?;
             let ordinal = {
                 let mut st = lock(state);
-                st.byte_bufs.entry(handle.0).or_default().read_varint()?
+                st.byte_buf.byte_bufs.entry(handle.0).or_default().read_varint()?
             };
             let class_name = loader.class_name_of_object(class_handle).unwrap_or("java/lang/Enum").to_owned();
             let values_desc = format!("()[L{class_name};");
@@ -319,7 +325,7 @@ pub(super) fn register(
             let encoder = args.get(2).copied().unwrap_or(JValue::Null);
             {
                 let mut st = lock(state);
-                st.byte_bufs.entry(handle.0).or_default().write_varint(collection.len() as i32);
+                st.byte_buf.byte_bufs.entry(handle.0).or_default().write_varint(collection.len() as i32);
             }
             for item in collection {
                 let _ = invoke_object_method(loader, rt, encoder, "encode", "(Ljava/lang/Object;Ljava/lang/Object;)V", &[item, JValue::Ref(handle)]);
@@ -331,7 +337,7 @@ pub(super) fn register(
             let decoder = args.get(1).copied().unwrap_or(JValue::Null);
             let count = {
                 let mut st = lock(state);
-                st.byte_bufs.entry(handle.0).or_default().read_varint()?
+                st.byte_buf.byte_bufs.entry(handle.0).or_default().read_varint()?
             };
             let mut items = Vec::new();
             for _ in 0..count.max(0) {
@@ -340,7 +346,7 @@ pub(super) fn register(
             }
             let mut st = lock(state);
             let list_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-            st.lists.insert(list_handle.0, items);
+            st.collections.lists.insert(list_handle.0, items);
             Ok(Some(JValue::Ref(list_handle)))
         });
     }

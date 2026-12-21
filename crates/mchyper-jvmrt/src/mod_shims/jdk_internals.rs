@@ -135,7 +135,7 @@ pub(super) fn register(
     reg_ctx(loader, state, count, "jdk/internal/misc/VM", "initialize", "()V", |loader, state, rt, _| {
         let mut st = lock(state);
         system_properties(loader, &mut st, rt)?;
-        let saved = st.boot_properties.ok_or_else(|| "missing VM startup properties".to_owned())?;
+        let saved = st.system.boot_properties.ok_or_else(|| "missing VM startup properties".to_owned())?;
         loader.set_static("jdk/internal/misc/VM", "savedProps", JValue::Ref(saved));
         Ok(None)
     });

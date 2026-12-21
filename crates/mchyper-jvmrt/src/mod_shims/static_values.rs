@@ -31,7 +31,7 @@ pub(super) fn register(
         loader.register_static_field_factory(owner, field, "Ljava/lang/Object;", Arc::new(move |rt| {
             let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
             let mut st = lock(&captured);
-            st.enums.insert(handle.0, (name_owned.clone(), 0));
+            st.objects.enums.insert(handle.0, (name_owned.clone(), 0));
             st.object_props.entry(handle.0).or_default().insert("enum_name".to_owned(), JValue::Ref(rt.heap.alloc_string(name_owned.clone())));
             JValue::Ref(handle)
         }));
@@ -46,7 +46,7 @@ pub(super) fn register(
             let field_owned = (*field).to_owned();
             loader.register_static_field_factory(owner, field, "Ljava/lang/Object;", Arc::new(move |rt| {
                 let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
-                lock(&captured).enums.insert(handle.0, (field_owned.clone(), 0));
+                lock(&captured).objects.enums.insert(handle.0, (field_owned.clone(), 0));
                 JValue::Ref(handle)
             }));
         }

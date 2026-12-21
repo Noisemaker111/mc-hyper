@@ -9,6 +9,12 @@ use crate::mod_shims::item_stack::{air_item, empty_item_stack};
 use crate::mod_shims::registries::{builtin_registry, stock_blocks};
 use crate::mod_shims::resource_location::{alloc_location, alloc_resource_key, parse_location, tag_key, tag_registry};
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) directions: HashMap<i32, (String, i32, i32, i32, i32)>,
+}
+
 pub(super) const DIRECTIONS: [(&str, i32, i32, i32, i32, &str); 6] = [
     ("down", 0, -1, 0, 0, "up"),
     ("up", 0, 1, 0, 1, "down"),
@@ -28,14 +34,14 @@ pub(super) fn alloc_direction(rt: &mut McRuntime, state: &mut ShimState, name: &
     let label = rt.heap.alloc_string(entry.0.to_owned());
     mirror_field(rt, handle, 1, JValue::Ref(label));
     state
-        .directions
+        .direction.directions
         .insert(handle.0, (entry.0.to_owned(), entry.1, entry.2, entry.3, entry.4));
     mirror_field(rt, handle, 0, JValue::I32(entry.4));
     JValue::Ref(handle)
 }
 
 pub(super) fn direction_of(state: &ShimState, handle: ObjHandle) -> Option<(String, i32, i32, i32, i32)> {
-    state.directions.get(&handle.0).cloned()
+    state.direction.directions.get(&handle.0).cloned()
 }
 
 pub(super) fn register(
@@ -111,7 +117,7 @@ pub(super) fn register(
             Arc::new(move |rt| {
                 let mut st = lock(&captured);
                 let handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-                st.lists.insert(handle.0, Vec::new());
+                st.collections.lists.insert(handle.0, Vec::new());
                 JValue::Ref(handle)
             }),
         );
@@ -243,7 +249,7 @@ pub(super) fn register(
                 Arc::new(move |rt| {
                     let mut st = lock(&captured);
                     let registry = builtin_registry(rt, &mut st, "minecraft:block").as_ref().unwrap();
-                    st.registries[&registry.0].entries[id]
+                    st.registries.registries[&registry.0].entries[id]
                 }),
             );
         }
@@ -266,7 +272,7 @@ pub(super) fn register(
                         return air_item(rt, &mut lock(&captured));
                     }
                     let handle = rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_ITEM, 0);
-                    lock(&captured).data_components.insert(handle.0, format!("item:{name}"));
+                    lock(&captured).data_component_type.data_components.insert(handle.0, format!("item:{name}"));
                     JValue::Ref(handle)
                 }),
             );
@@ -278,7 +284,7 @@ pub(super) fn register(
             "Lnet/neoforged/bus/api/IEventBus;",
             Arc::new(move |rt| {
                 let handle = rt.heap.alloc_instance(SHIM_CLASS_EVENT_BUS, 0);
-                lock(&captured).event_bus_listeners.entry(handle.0).or_default();
+                lock(&captured).mod_loading.event_bus_listeners.entry(handle.0).or_default();
                 JValue::Ref(handle)
             }),
         );
@@ -289,7 +295,7 @@ pub(super) fn register(
             "Ljava/util/stream/Collector$Characteristics;",
             Arc::new(move |rt| {
                 let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
-                lock(&captured).enums.insert(handle.0, ("IDENTITY_FINISH".to_owned(), 0));
+                lock(&captured).objects.enums.insert(handle.0, ("IDENTITY_FINISH".to_owned(), 0));
                 JValue::Ref(handle)
             }),
         );

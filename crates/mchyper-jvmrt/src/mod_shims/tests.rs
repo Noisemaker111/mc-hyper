@@ -963,7 +963,7 @@ fn stock_root_and_creative_tab_keys_share_the_published_identities() {
         let (desc, id) = rest.split_once('\t').unwrap();
         let value = loader.resolve_static_field_shim(owner, field, desc, &mut rt).unwrap();
         let st = lock(&state);
-        let root = &st.registries[&root.as_ref().unwrap().0];
+        let root = &st.registries.registries[&root.as_ref().unwrap().0];
         if id == "minecraft:root" {
             assert!(!root.entries.contains_key(id));
         } else {
@@ -1080,11 +1080,11 @@ fn stock_block_fields_share_registry_order_and_reverse_lookup() {
         let handle = value.as_ref().unwrap().0;
         assert!(handles.insert(handle));
         let st = lock(&state);
-        let data = &st.registries[&registry.0];
+        let data = &st.registries.registries[&registry.0];
         assert_eq!(data.order[index], id);
         assert_eq!(data.entries[id], value);
         assert_eq!(data.by_value[&handle], id);
-        assert_eq!(st.blocks_air[&handle], air);
+        assert_eq!(st.block_states.blocks_air[&handle], air);
     }
     assert_eq!(handles.len(), 1060);
     assert_eq!(loader.resolve_static_field_shim(owner, "WHEAT", "Ljava/lang/Object;", &mut rt), None);

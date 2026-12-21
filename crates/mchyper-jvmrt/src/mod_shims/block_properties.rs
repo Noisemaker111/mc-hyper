@@ -6,6 +6,12 @@ use crate::mod_shims::boxed_numbers::boxed_inner;
 use crate::mod_shims::item_stack::register_component_key;
 use crate::classloader::{CapturedLambda, SHIM_CLASS_BLOCK_PROPERTIES, SHIM_CLASS_ITEM_PROPERTIES};
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) stock_block_predicates: HashMap<&'static str, JValue>,
+}
+
 mod stock_settings;
 
 const OWNER: &str = "net/minecraft/world/level/block/state/BlockBehaviour$Properties";
@@ -254,7 +260,7 @@ fn shim_item_component(
     let mut st = lock(state);
     let generic_key = register_component_key(rt, &st, type_value, Some("dc"));
     let flat_key = type_value.as_ref().and_then(|handle| {
-        st.data_components
+        st.data_component_type.data_components
             .get(&handle.0)
             .and_then(|name| match name.as_str() {
                 "minecraft:max_stack_size" => Some("max_stack_size"),

@@ -4,6 +4,15 @@ use super::*;
 use crate::mod_shims::components::alloc_component;
 use crate::mod_shims::item_stack::{alloc_item_stack_with, empty_item_stack, item_identity, item_stack_copy, set_item_count};
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) item_handlers: HashMap<i32, Vec<JValue>>,
+    pub(super) fluid_stacks: HashMap<i32, (JValue, i32)>,
+    pub(super) fluid_handlers: HashMap<i32, Vec<(JValue, i32, i32)>>,
+    pub(super) energy: HashMap<i32, EnergyData>,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct EnergyData {
     pub(super) energy: i32,
@@ -19,7 +28,7 @@ pub(super) fn action_name(state: &Arc<Mutex<ShimState>>, handle: Option<ObjHandl
         return String::new();
     };
     let st = lock(state);
-    if let Some((name, _)) = st.enums.get(&handle.0) {
+    if let Some((name, _)) = st.objects.enums.get(&handle.0) {
         return name.clone();
     }
     st.object_props
@@ -50,7 +59,7 @@ pub(super) fn register(
             let handle = recv_handle(args)?;
             let mut st = lock(state);
             let empty = empty_item_stack(rt, &mut st);
-            st.item_handlers.insert(handle.0, vec![empty; 9]);
+            st.fluids.item_handlers.insert(handle.0, vec![empty; 9]);
             Ok(None)
         });
         reg(loader, state, count, owner, "<init>", "(I)V", |state, rt, args| {
@@ -58,13 +67,13 @@ pub(super) fn register(
             let size = i32_arg(args, 1)?.max(0) as usize;
             let mut st = lock(state);
             let empty = empty_item_stack(rt, &mut st);
-            st.item_handlers.insert(handle.0, vec![empty; size]);
+            st.fluids.item_handlers.insert(handle.0, vec![empty; size]);
             Ok(None)
         });
         reg(loader, state, count, owner, "<init>", "(Lnet/minecraft/core/NonNullList;)V", |state, rt, args| {
             let handle = recv_handle(args)?;
             let source = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "ItemStackHandler nonnull list missing".to_owned())?;
-            let mut slots = lock(state).lists.get(&source.0).cloned().unwrap_or_default();
+            let mut slots = lock(state).collections.lists.get(&source.0).cloned().unwrap_or_default();
             let empty = {
                 let mut st = lock(state);
                 empty_item_stack(rt, &mut st)
@@ -72,18 +81,18 @@ pub(super) fn register(
             if slots.is_empty() {
                 slots = vec![empty; 9];
             }
-            lock(state).item_handlers.insert(handle.0, slots);
+            lock(state).fluids.item_handlers.insert(handle.0, slots);
             Ok(None)
         });
         reg(loader, state, count, owner, "getSlots", "()I", |state, _, args| {
             let handle = recv_handle(args)?;
-            let slots = lock(state).item_handlers.get(&handle.0).map_or(0, Vec::len);
+            let slots = lock(state).fluids.item_handlers.get(&handle.0).map_or(0, Vec::len);
             Ok(Some(JValue::I32(slots as i32)))
         });
         reg(loader, state, count, owner, "getSlotLimit", "(I)I", |state, _, args| {
             let handle = recv_handle(args)?;
             let slot = i32_arg(args, 1)?;
-            let limit = if slot >= 0 && lock(state).item_handlers.get(&handle.0).is_some_and(|slots| (slot as usize) < slots.len()) {
+            let limit = if slot >= 0 && lock(state).fluids.item_handlers.get(&handle.0).is_some_and(|slots| (slot as usize) < slots.len()) {
                 handler_slot_limit(slot)
             } else {
                 0
@@ -97,7 +106,7 @@ pub(super) fn register(
                 return Err("getStackInSlot negative slot".to_owned());
             }
             let st = lock(state);
-            let stack = st.item_handlers.get(&handle.0).and_then(|slots| slots.get(slot as usize).copied());
+            let stack = st.fluids.item_handlers.get(&handle.0).and_then(|slots| slots.get(slot as usize).copied());
             Ok(Some(stack.unwrap_or(JValue::Null)))
         });
         reg(loader, state, count, owner, "setStackInSlot", "(ILnet/minecraft/world/item/ItemStack;)V", |state, _, args| {
@@ -105,7 +114,7 @@ pub(super) fn register(
             let slot = i32_arg(args, 1)?;
             let stack = args.get(2).copied().unwrap_or(JValue::Null);
             let mut st = lock(state);
-            let slots = st.item_handlers.get_mut(&handle.0).ok_or_else(|| "setStackInSlot on non-handler".to_owned())?;
+            let slots = st.fluids.item_handlers.get_mut(&handle.0).ok_or_else(|| "setStackInSlot on non-handler".to_owned())?;
             if slot < 0 || slot as usize >= slots.len() {
                 return Err(format!("setStackInSlot slot {slot} out of bounds"));
             }
@@ -117,8 +126,8 @@ pub(super) fn register(
             let slot = i32_arg(args, 1)?;
             let stack = args.get(2).copied().unwrap_or(JValue::Null);
             let st = lock(state);
-            let in_range = st.item_handlers.get(&handle.0).is_some_and(|slots| slot >= 0 && (slot as usize) < slots.len());
-            let non_empty = stack.as_ref().is_some_and(|h| st.item_stacks.get(&h.0).copied().unwrap_or(0) > 0);
+            let in_range = st.fluids.item_handlers.get(&handle.0).is_some_and(|slots| slot >= 0 && (slot as usize) < slots.len());
+            let non_empty = stack.as_ref().is_some_and(|h| st.item_stack.item_stacks.get(&h.0).copied().unwrap_or(0) > 0);
             let _ = rt;
             Ok(Some(JValue::I32(i32::from(in_range && non_empty))))
         });
@@ -129,20 +138,20 @@ pub(super) fn register(
             let simulate = i32_arg(args, 3)? != 0;
             let incoming_handle = incoming.as_ref().ok_or_else(|| "insertItem stack missing".to_owned())?;
             let mut st = lock(state);
-            let incoming_count = st.item_stacks.get(&incoming_handle.0).copied().unwrap_or(0);
+            let incoming_count = st.item_stack.item_stacks.get(&incoming_handle.0).copied().unwrap_or(0);
             if incoming_count <= 0 {
                 let empty = empty_item_stack(rt, &mut st);
                 return Ok(Some(empty));
             }
-            let incoming_item = st.item_ids.get(&incoming_handle.0).copied().unwrap_or(JValue::Null);
-            let slots = st.item_handlers.get(&handle.0).cloned().ok_or_else(|| "insertItem on non-handler".to_owned())?;
+            let incoming_item = st.item_stack.item_ids.get(&incoming_handle.0).copied().unwrap_or(JValue::Null);
+            let slots = st.fluids.item_handlers.get(&handle.0).cloned().ok_or_else(|| "insertItem on non-handler".to_owned())?;
             if slot < 0 || slot as usize >= slots.len() {
                 return Err(format!("insertItem slot {slot} out of bounds"));
             }
             let existing = slots[slot as usize];
             let existing_handle = existing.as_ref();
-            let existing_count = existing_handle.and_then(|h| st.item_stacks.get(&h.0).copied()).unwrap_or(0);
-            let existing_item = existing_handle.and_then(|h| st.item_ids.get(&h.0).copied()).unwrap_or(JValue::Null);
+            let existing_count = existing_handle.and_then(|h| st.item_stack.item_stacks.get(&h.0).copied()).unwrap_or(0);
+            let existing_item = existing_handle.and_then(|h| st.item_stack.item_ids.get(&h.0).copied()).unwrap_or(JValue::Null);
             if existing_count > 0 && item_identity(rt, &st, existing_item) != item_identity(rt, &st, incoming_item) {
                 let remainder = item_stack_copy(rt, &mut st, incoming_handle);
                 return Ok(Some(remainder));
@@ -158,7 +167,7 @@ pub(super) fn register(
                     }
                 } else {
                     let replacement = alloc_item_stack_with(rt, &mut st, incoming_item, moved);
-                    if let Some(slots) = st.item_handlers.get_mut(&handle.0) {
+                    if let Some(slots) = st.fluids.item_handlers.get_mut(&handle.0) {
                         slots[slot as usize] = replacement;
                     }
                 }
@@ -176,7 +185,7 @@ pub(super) fn register(
             let amount = i32_arg(args, 2)?;
             let simulate = i32_arg(args, 3)? != 0;
             let mut st = lock(state);
-            let slots = st.item_handlers.get(&handle.0).cloned().ok_or_else(|| "extractItem on non-handler".to_owned())?;
+            let slots = st.fluids.item_handlers.get(&handle.0).cloned().ok_or_else(|| "extractItem on non-handler".to_owned())?;
             if slot < 0 || slot as usize >= slots.len() {
                 return Err(format!("extractItem slot {slot} out of bounds"));
             }
@@ -184,7 +193,7 @@ pub(super) fn register(
                 let empty = empty_item_stack(rt, &mut st);
                 return Ok(Some(empty));
             };
-            let existing_count = st.item_stacks.get(&existing.0).copied().unwrap_or(0);
+            let existing_count = st.item_stack.item_stacks.get(&existing.0).copied().unwrap_or(0);
             let extracted = existing_count.min(amount.max(0));
             if extracted <= 0 {
                 let empty = empty_item_stack(rt, &mut st);
@@ -199,7 +208,7 @@ pub(super) fn register(
                 set_item_count(rt, &mut st, existing, remaining);
                 if remaining == 0 {
                     let empty = empty_item_stack(rt, &mut st);
-                    if let Some(slots) = st.item_handlers.get_mut(&handle.0) {
+                    if let Some(slots) = st.fluids.item_handlers.get_mut(&handle.0) {
                         slots[slot as usize] = empty;
                     }
                 }
@@ -212,7 +221,7 @@ pub(super) fn register(
         let handle = recv_handle(args)?;
         let fluid = args.get(1).copied().unwrap_or(JValue::Null);
         let amount = i32_arg(args, 2)?.max(0);
-        lock(state).fluid_stacks.insert(handle.0, (fluid, amount));
+        lock(state).fluids.fluid_stacks.insert(handle.0, (fluid, amount));
         Ok(None)
     });
     reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "<init>", "(Lnet/minecraft/world/level/material/Fluid;ILnet/minecraft/core/component/DataComponentPatch;)V", |state, _, args| {
@@ -221,35 +230,35 @@ pub(super) fn register(
         let amount = i32_arg(args, 2)?.max(0);
         let patch = args.get(3).copied().unwrap_or(JValue::Null);
         let mut st = lock(state);
-        st.fluid_stacks.insert(handle.0, (fluid, amount));
+        st.fluids.fluid_stacks.insert(handle.0, (fluid, amount));
         st.object_props.entry(handle.0).or_default().insert("components_patch".to_owned(), patch);
         Ok(None)
     });
     reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "getFluid", "()Lnet/minecraft/world/level/material/Fluid;", |state, _, args| {
         let handle = recv_handle(args)?;
-        Ok(Some(lock(state).fluid_stacks.get(&handle.0).map_or(JValue::Null, |fs| fs.0)))
+        Ok(Some(lock(state).fluids.fluid_stacks.get(&handle.0).map_or(JValue::Null, |fs| fs.0)))
     });
     reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "getAmount", "()I", |state, _, args| {
         let handle = recv_handle(args)?;
-        Ok(Some(JValue::I32(lock(state).fluid_stacks.get(&handle.0).map_or(0, |fs| fs.1))))
+        Ok(Some(JValue::I32(lock(state).fluids.fluid_stacks.get(&handle.0).map_or(0, |fs| fs.1))))
     });
     reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "setAmount", "(I)V", |state, _, args| {
         let handle = recv_handle(args)?;
         let amount = i32_arg(args, 1)?.max(0);
-        if let Some(fs) = lock(state).fluid_stacks.get_mut(&handle.0) { fs.1 = amount; }
+        if let Some(fs) = lock(state).fluids.fluid_stacks.get_mut(&handle.0) { fs.1 = amount; }
         Ok(None)
     });
     reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "isEmpty", "()Z", |state, _, args| {
         let handle = recv_handle(args)?;
-        let empty = lock(state).fluid_stacks.get(&handle.0).is_none_or(|fs| fs.1 <= 0 || is_null_value(fs.0));
+        let empty = lock(state).fluids.fluid_stacks.get(&handle.0).is_none_or(|fs| fs.1 <= 0 || is_null_value(fs.0));
         Ok(Some(JValue::I32(i32::from(empty))))
     });
     reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "copy", "()Lnet/neoforged/neoforge/fluids/FluidStack;", |state, rt, args| {
         let handle = recv_handle(args)?;
-        let (fluid, amount) = lock(state).fluid_stacks.get(&handle.0).copied().unwrap_or((JValue::Null, 0));
+        let (fluid, amount) = lock(state).fluids.fluid_stacks.get(&handle.0).copied().unwrap_or((JValue::Null, 0));
         let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
         let mut st = lock(state);
-        st.fluid_stacks.insert(out.0, (fluid, amount));
+        st.fluids.fluid_stacks.insert(out.0, (fluid, amount));
         let patch = st.object_props.get(&handle.0).and_then(|p| p.get("components_patch")).copied();
         if let Some(patch) = patch { st.object_props.entry(out.0).or_default().insert("components_patch".to_owned(), patch); }
         Ok(Some(JValue::Ref(out)))
@@ -257,13 +266,13 @@ pub(super) fn register(
     reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "grow", "(I)Lnet/neoforged/neoforge/fluids/FluidStack;", |state, _, args| {
         let handle = recv_handle(args)?;
         let delta = i32_arg(args, 1)?;
-        if let Some(fs) = lock(state).fluid_stacks.get_mut(&handle.0) { fs.1 = (fs.1 + delta).max(0); }
+        if let Some(fs) = lock(state).fluids.fluid_stacks.get_mut(&handle.0) { fs.1 = (fs.1 + delta).max(0); }
         Ok(Some(JValue::Ref(handle)))
     });
     reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "shrink", "(I)V", |state, _, args| {
         let handle = recv_handle(args)?;
         let delta = i32_arg(args, 1)?;
-        if let Some(fs) = lock(state).fluid_stacks.get_mut(&handle.0) { fs.1 = (fs.1 - delta).max(0); }
+        if let Some(fs) = lock(state).fluids.fluid_stacks.get_mut(&handle.0) { fs.1 = (fs.1 - delta).max(0); }
         Ok(None)
     });
     for (method, desc) in [
@@ -274,7 +283,7 @@ pub(super) fn register(
             let handle = recv_handle(args)?;
             let other = args.get(1).copied().unwrap_or(JValue::Null);
             let st = lock(state);
-            let fluid = st.fluid_stacks.get(&handle.0).map_or(JValue::Null, |fs| fs.0);
+            let fluid = st.fluids.fluid_stacks.get(&handle.0).map_or(JValue::Null, |fs| fs.0);
             let matches = if desc.contains("TagKey") {
                 false
             } else {
@@ -287,15 +296,15 @@ pub(super) fn register(
         let handle = recv_handle(args)?;
         let other = args.get(1).and_then(|v| v.as_ref());
         let st = lock(state);
-        let lhs = st.fluid_stacks.get(&handle.0).map(|fs| fs.0);
-        let rhs = other.and_then(|h| st.fluid_stacks.get(&h.0).map(|fs| fs.0));
+        let lhs = st.fluids.fluid_stacks.get(&handle.0).map(|fs| fs.0);
+        let rhs = other.and_then(|h| st.fluids.fluid_stacks.get(&h.0).map(|fs| fs.0));
         Ok(Some(JValue::I32(i32::from(lhs.is_some() && lhs == rhs))))
     });
     reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "isSameFluidSameComponents", "(Lnet/neoforged/neoforge/fluids/FluidStack;Lnet/neoforged/neoforge/fluids/FluidStack;)Z", |state, _, args| {
         let lhs = args.first().and_then(|v| v.as_ref());
         let rhs = args.get(1).and_then(|v| v.as_ref());
         let st = lock(state);
-        let same = lhs.and_then(|h| st.fluid_stacks.get(&h.0).map(|fs| fs.0)) == rhs.and_then(|h| st.fluid_stacks.get(&h.0).map(|fs| fs.0));
+        let same = lhs.and_then(|h| st.fluids.fluid_stacks.get(&h.0).map(|fs| fs.0)) == rhs.and_then(|h| st.fluids.fluid_stacks.get(&h.0).map(|fs| fs.0));
         Ok(Some(JValue::I32(i32::from(same && lhs.is_some()))))
     });
     reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "getComponentsPatch", "()Lnet/minecraft/core/component/DataComponentPatch;", |state, rt, args| {
@@ -304,13 +313,13 @@ pub(super) fn register(
         if !is_null_value(existing) { return Ok(Some(existing)); }
         let patch = rt.heap.alloc_instance(ClassId::OBJECT, 0);
         let mut st = lock(state);
-        st.maps.insert(patch.0, HashMap::new());
+        st.collections.maps.insert(patch.0, HashMap::new());
         st.object_props.entry(handle.0).or_default().insert("components_patch".to_owned(), JValue::Ref(patch));
         Ok(Some(JValue::Ref(patch)))
     });
     reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "getHoverName", "()Lnet/minecraft/network/chat/Component;", |state, rt, args| {
         let handle = recv_handle(args)?;
-        let fluid = lock(state).fluid_stacks.get(&handle.0).map_or(JValue::Null, |fs| fs.0);
+        let fluid = lock(state).fluids.fluid_stacks.get(&handle.0).map_or(JValue::Null, |fs| fs.0);
         let mut st = lock(state);
         Ok(Some(alloc_component(rt, format!("fluid#{}", fluid.as_ref().map_or(0, |h| h.0)), &mut st)))
     });
@@ -318,8 +327,8 @@ pub(super) fn register(
         let handle = recv_handle(args)?;
         let other = args.get(1).and_then(|v| v.as_ref());
         let st = lock(state);
-        let lhs = st.fluid_stacks.get(&handle.0).map(|fs| (fs.0, fs.1));
-        let rhs = other.and_then(|h| st.fluid_stacks.get(&h.0).map(|fs| (fs.0, fs.1)));
+        let lhs = st.fluids.fluid_stacks.get(&handle.0).map(|fs| (fs.0, fs.1));
+        let rhs = other.and_then(|h| st.fluids.fluid_stacks.get(&h.0).map(|fs| (fs.0, fs.1)));
         Ok(Some(JValue::I32(i32::from(lhs.is_some() && lhs == rhs))))
     });
     // Fluid handler / FluidTank
@@ -331,49 +340,49 @@ pub(super) fn register(
             let handle = recv_handle(args)?;
             let capacity = i32_arg(args, 1)?.max(0);
             let fluid = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
-            lock(state).fluid_stacks.insert(fluid.0, (JValue::Null, 0));
-            lock(state).fluid_handlers.insert(handle.0, vec![(JValue::Ref(fluid), 0, capacity)]);
+            lock(state).fluids.fluid_stacks.insert(fluid.0, (JValue::Null, 0));
+            lock(state).fluids.fluid_handlers.insert(handle.0, vec![(JValue::Ref(fluid), 0, capacity)]);
             Ok(None)
         });
         reg(loader, state, count, owner, "getTanks", "()I", |state, _, args| {
             let handle = recv_handle(args)?;
-            Ok(Some(JValue::I32(lock(state).fluid_handlers.get(&handle.0).map_or(0, |t| t.len() as i32))))
+            Ok(Some(JValue::I32(lock(state).fluids.fluid_handlers.get(&handle.0).map_or(0, |t| t.len() as i32))))
         });
         reg(loader, state, count, owner, "getFluidInTank", "(I)Lnet/neoforged/neoforge/fluids/FluidStack;", |state, rt, args| {
             let handle = recv_handle(args)?;
             let index = i32_arg(args, 1)?.max(0) as usize;
-            let tank = lock(state).fluid_handlers.get(&handle.0).and_then(|t| t.get(index)).cloned();
+            let tank = lock(state).fluids.fluid_handlers.get(&handle.0).and_then(|t| t.get(index)).cloned();
             let Some((fluid_stack_handle, amount, _capacity)) = tank else {
                 let mut st = lock(state);
                 let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
-                st.fluid_stacks.insert(out.0, (JValue::Null, 0));
+                st.fluids.fluid_stacks.insert(out.0, (JValue::Null, 0));
                 return Ok(Some(JValue::Ref(out)));
             };
-            let fluid = fluid_stack_handle.as_ref().and_then(|h| lock(state).fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
+            let fluid = fluid_stack_handle.as_ref().and_then(|h| lock(state).fluids.fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
             let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
-            lock(state).fluid_stacks.insert(out.0, (fluid, amount));
+            lock(state).fluids.fluid_stacks.insert(out.0, (fluid, amount));
             Ok(Some(JValue::Ref(out)))
         });
         reg(loader, state, count, owner, "getTankCapacity", "(I)I", |state, _, args| {
             let handle = recv_handle(args)?;
             let index = i32_arg(args, 1)?.max(0) as usize;
-            Ok(Some(JValue::I32(lock(state).fluid_handlers.get(&handle.0).and_then(|t| t.get(index)).map_or(0, |t| t.2))))
+            Ok(Some(JValue::I32(lock(state).fluids.fluid_handlers.get(&handle.0).and_then(|t| t.get(index)).map_or(0, |t| t.2))))
         });
         reg_ctx(loader, state, count, owner, "fill", "(Lnet/neoforged/neoforge/fluids/FluidStack;Lnet/neoforged/neoforge/fluids/capability/IFluidHandler$FluidAction;)I", |_, state, rt, args| {
             let handle = recv_handle(args)?;
             let stack = args.get(1).and_then(|v| v.as_ref());
             let action = args.get(2).and_then(|v| v.as_ref());
-            let (incoming_fluid, incoming_amount) = stack.and_then(|h| lock(state).fluid_stacks.get(&h.0).copied()).unwrap_or((JValue::Null, 0));
+            let (incoming_fluid, incoming_amount) = stack.and_then(|h| lock(state).fluids.fluid_stacks.get(&h.0).copied()).unwrap_or((JValue::Null, 0));
             let simulate = action_name(state, action).contains("SIMULATE");
             let (mut tanks, fluids) = {
                 let st = lock(state);
-                let tanks = st.fluid_handlers.get(&handle.0).cloned().unwrap_or_default();
-                (tanks, st.fluid_stacks.clone())
+                let tanks = st.fluids.fluid_handlers.get(&handle.0).cloned().unwrap_or_default();
+                (tanks, st.fluids.fluid_stacks.clone())
             };
             if tanks.is_empty() {
                 let fluid_stack = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
                 let mut st = lock(state);
-                st.fluid_stacks.insert(fluid_stack.0, (JValue::Null, 0));
+                st.fluids.fluid_stacks.insert(fluid_stack.0, (JValue::Null, 0));
                 tanks.push((JValue::Ref(fluid_stack), 0, 0));
             }
             let mut accepted = 0_i32;
@@ -396,7 +405,7 @@ pub(super) fn register(
             if !simulate && accepted > 0 {
                 for (index, (fluid_handle, amount, _capacity)) in tanks.iter().enumerate() {
                     if let Some(h) = fluid_handle.as_ref()
-                        && let Some(fs) = st.fluid_stacks.get_mut(&h.0)
+                        && let Some(fs) = st.fluids.fluid_stacks.get_mut(&h.0)
                             && (fs.1 != *amount || *amount > 0) {
                                 fs.0 = incoming_fluid;
                                 fs.1 = *amount;
@@ -404,32 +413,32 @@ pub(super) fn register(
                     let _ = index;
                 }
             }
-            st.fluid_handlers.insert(handle.0, tanks);
+            st.fluids.fluid_handlers.insert(handle.0, tanks);
             Ok(Some(JValue::I32(accepted)))
         });
         reg_ctx(loader, state, count, owner, "drain", "(Lnet/neoforged/neoforge/fluids/FluidStack;Lnet/neoforged/neoforge/fluids/capability/IFluidHandler$FluidAction;)Lnet/neoforged/neoforge/fluids/FluidStack;", |_, state, rt, args| {
             let handle = recv_handle(args)?;
-            let requested = args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).fluid_stacks.get(&h.0).map(|fs| fs.1)).unwrap_or(0);
+            let requested = args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).fluids.fluid_stacks.get(&h.0).map(|fs| fs.1)).unwrap_or(0);
             let action = args.get(2).and_then(|v| v.as_ref());
             let simulate = action_name(state, action).contains("SIMULATE");
             let mut drained = (JValue::Null, 0);
             {
                 let mut st = lock(state);
-                let mut tanks = st.fluid_handlers.get(&handle.0).cloned().unwrap_or_default();
+                let mut tanks = st.fluids.fluid_handlers.get(&handle.0).cloned().unwrap_or_default();
                 if let Some((fluid_handle, amount, _capacity)) = tanks.first_mut() {
                     let take = requested.max(0).min(*amount);
-                    let fluid = fluid_handle.as_ref().and_then(|h| st.fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
+                    let fluid = fluid_handle.as_ref().and_then(|h| st.fluids.fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
                     if !simulate {
                         *amount -= take;
                         if let Some(h) = fluid_handle.as_ref()
-                            && let Some(fs) = st.fluid_stacks.get_mut(&h.0) { fs.1 = *amount; }
+                            && let Some(fs) = st.fluids.fluid_stacks.get_mut(&h.0) { fs.1 = *amount; }
                     }
                     drained = (fluid, take);
                 }
-                st.fluid_handlers.insert(handle.0, tanks);
+                st.fluids.fluid_handlers.insert(handle.0, tanks);
             }
             let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
-            lock(state).fluid_stacks.insert(out.0, drained);
+            lock(state).fluids.fluid_stacks.insert(out.0, drained);
             Ok(Some(JValue::Ref(out)))
         });
         reg_ctx(loader, state, count, owner, "drain", "(ILnet/neoforged/neoforge/fluids/capability/IFluidHandler$FluidAction;)Lnet/neoforged/neoforge/fluids/FluidStack;", |_, state, rt, args| {
@@ -440,21 +449,21 @@ pub(super) fn register(
             let mut drained = (JValue::Null, 0);
             {
                 let mut st = lock(state);
-                let mut tanks = st.fluid_handlers.get(&handle.0).cloned().unwrap_or_default();
+                let mut tanks = st.fluids.fluid_handlers.get(&handle.0).cloned().unwrap_or_default();
                 if let Some((fluid_handle, amount, _capacity)) = tanks.first_mut() {
                     let take = requested.min(*amount);
-                    let fluid = fluid_handle.as_ref().and_then(|h| st.fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
+                    let fluid = fluid_handle.as_ref().and_then(|h| st.fluids.fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
                     if !simulate {
                         *amount -= take;
                         if let Some(h) = fluid_handle.as_ref()
-                            && let Some(fs) = st.fluid_stacks.get_mut(&h.0) { fs.1 = *amount; }
+                            && let Some(fs) = st.fluids.fluid_stacks.get_mut(&h.0) { fs.1 = *amount; }
                     }
                     drained = (fluid, take);
                 }
-                st.fluid_handlers.insert(handle.0, tanks);
+                st.fluids.fluid_handlers.insert(handle.0, tanks);
             }
             let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
-            lock(state).fluid_stacks.insert(out.0, drained);
+            lock(state).fluids.fluid_stacks.insert(out.0, drained);
             Ok(Some(JValue::Ref(out)))
         });
         reg(loader, state, count, owner, "isFluidValid", "(ILnet/neoforged/neoforge/fluids/FluidStack;)Z", |_, _, _| Ok(Some(JValue::I32(1))));
@@ -489,7 +498,7 @@ pub(super) fn register(
                 let max_extract = if arity >= 3 { i32_arg(args, 3)? } else { capacity };
                 let energy = if arity >= 4 { i32_arg(args, 4)? } else { 0 };
                 let mut st = lock(state);
-                st.energy.insert(handle.0, EnergyData {
+                st.fluids.energy.insert(handle.0, EnergyData {
                     energy: energy.min(capacity),
                     capacity,
                     max_receive,
@@ -505,7 +514,7 @@ pub(super) fn register(
             let amount = i32_arg(args, 1)?.max(0);
             let simulate = bool_arg(args, 2);
             let mut st = lock(state);
-            let data = st.energy.entry(handle.0).or_default();
+            let data = st.fluids.energy.entry(handle.0).or_default();
             let accepted = if data.can_receive { amount.min(data.max_receive.min((data.capacity - data.energy).max(0))).max(0) } else { 0 };
             if !simulate { data.energy += accepted; }
             Ok(Some(JValue::I32(accepted)))
@@ -515,32 +524,32 @@ pub(super) fn register(
             let amount = i32_arg(args, 1)?.max(0);
             let simulate = bool_arg(args, 2);
             let mut st = lock(state);
-            let data = st.energy.entry(handle.0).or_default();
+            let data = st.fluids.energy.entry(handle.0).or_default();
             let extracted = if data.can_extract { amount.min(data.max_extract).min(data.energy).max(0) } else { 0 };
             if !simulate { data.energy -= extracted; }
             Ok(Some(JValue::I32(extracted)))
         });
         reg(loader, state, count, owner, "getEnergyStored", "()I", |state, _, args| {
             let handle = recv_handle(args)?;
-            Ok(Some(JValue::I32(lock(state).energy.get(&handle.0).map_or(0, |e| e.energy))))
+            Ok(Some(JValue::I32(lock(state).fluids.energy.get(&handle.0).map_or(0, |e| e.energy))))
         });
         reg(loader, state, count, owner, "getMaxEnergyStored", "()I", |state, _, args| {
             let handle = recv_handle(args)?;
-            Ok(Some(JValue::I32(lock(state).energy.get(&handle.0).map_or(0, |e| e.capacity))))
+            Ok(Some(JValue::I32(lock(state).fluids.energy.get(&handle.0).map_or(0, |e| e.capacity))))
         });
         reg(loader, state, count, owner, "canExtract", "()Z", |state, _, args| {
             let handle = recv_handle(args)?;
-            Ok(Some(JValue::I32(i32::from(lock(state).energy.get(&handle.0).is_some_and(|e| e.can_extract)))))
+            Ok(Some(JValue::I32(i32::from(lock(state).fluids.energy.get(&handle.0).is_some_and(|e| e.can_extract)))))
         });
         reg(loader, state, count, owner, "canReceive", "()Z", |state, _, args| {
             let handle = recv_handle(args)?;
-            Ok(Some(JValue::I32(i32::from(lock(state).energy.get(&handle.0).is_some_and(|e| e.can_receive)))))
+            Ok(Some(JValue::I32(i32::from(lock(state).fluids.energy.get(&handle.0).is_some_and(|e| e.can_receive)))))
         });
     }
     reg(loader, state, count, "net/neoforged/neoforge/energy/EnergyStorage", "setEnergy", "(I)V", |state, _, args| {
         let handle = recv_handle(args)?;
         let value = i32_arg(args, 1)?;
-        if let Some(data) = lock(state).energy.get_mut(&handle.0) {
+        if let Some(data) = lock(state).fluids.energy.get_mut(&handle.0) {
             data.energy = value.clamp(0, data.capacity);
         }
         Ok(None)
@@ -625,7 +634,7 @@ pub(super) fn register(
             let captured = state.clone();
             move |rt| {
                 let handle = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
-                lock(&captured).fluid_stacks.insert(handle.0, (JValue::Null, 0));
+                lock(&captured).fluids.fluid_stacks.insert(handle.0, (JValue::Null, 0));
                 JValue::Ref(handle)
             }
         }),
@@ -649,8 +658,8 @@ pub(super) fn register(
             let capacity = i32_arg(args, 1)?.max(0);
             let fluid_handle = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
             let mut st = lock(state);
-            st.fluid_stacks.insert(fluid_handle.0, (JValue::Null, 0));
-            st.fluid_handlers.insert(handle.0, vec![(JValue::Ref(fluid_handle), 0, capacity)]);
+            st.fluids.fluid_stacks.insert(fluid_handle.0, (JValue::Null, 0));
+            st.fluids.fluid_handlers.insert(handle.0, vec![(JValue::Ref(fluid_handle), 0, capacity)]);
             Ok(None)
         });
         reg(loader, state, count, owner, "<init>", "(ILjava/util/function/Predicate;)V", |state, rt, args| {
@@ -659,47 +668,47 @@ pub(super) fn register(
             let predicate = args.get(2).copied().unwrap_or(JValue::Null);
             let fluid_handle = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
             let mut st = lock(state);
-            st.fluid_stacks.insert(fluid_handle.0, (JValue::Null, 0));
-            st.fluid_handlers.insert(handle.0, vec![(JValue::Ref(fluid_handle), 0, capacity)]);
+            st.fluids.fluid_stacks.insert(fluid_handle.0, (JValue::Null, 0));
+            st.fluids.fluid_handlers.insert(handle.0, vec![(JValue::Ref(fluid_handle), 0, capacity)]);
             st.object_props.entry(handle.0).or_default().insert("validator".to_owned(), predicate);
             Ok(None)
         });
         reg(loader, state, count, owner, "getCapacity", "()I", |state, _, args| {
             let handle = recv_handle(args)?;
-            Ok(Some(JValue::I32(lock(state).fluid_handlers.get(&handle.0).and_then(|t| t.first()).map_or(0, |t| t.2))))
+            Ok(Some(JValue::I32(lock(state).fluids.fluid_handlers.get(&handle.0).and_then(|t| t.first()).map_or(0, |t| t.2))))
         });
         reg(loader, state, count, owner, "getFluid", "()Lnet/neoforged/neoforge/fluids/FluidStack;", |state, rt, args| {
             let handle = recv_handle(args)?;
-            let tank = lock(state).fluid_handlers.get(&handle.0).and_then(|t| t.first()).cloned();
+            let tank = lock(state).fluids.fluid_handlers.get(&handle.0).and_then(|t| t.first()).cloned();
             let (fluid_handle, amount) = tank.map_or((None, 0), |(fh, amount, _)| (fh.as_ref(), amount));
-            let fluid = fluid_handle.and_then(|h| lock(state).fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
+            let fluid = fluid_handle.and_then(|h| lock(state).fluids.fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
             let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
-            lock(state).fluid_stacks.insert(out.0, (fluid, amount));
+            lock(state).fluids.fluid_stacks.insert(out.0, (fluid, amount));
             Ok(Some(JValue::Ref(out)))
         });
         reg(loader, state, count, owner, "getFluidAmount", "()I", |state, _, args| {
             let handle = recv_handle(args)?;
-            Ok(Some(JValue::I32(lock(state).fluid_handlers.get(&handle.0).and_then(|t| t.first()).map_or(0, |t| t.1))))
+            Ok(Some(JValue::I32(lock(state).fluids.fluid_handlers.get(&handle.0).and_then(|t| t.first()).map_or(0, |t| t.1))))
         });
         reg_ctx(loader, state, count, owner, "fill", "(Lnet/neoforged/neoforge/fluids/FluidStack;Lnet/neoforged/neoforge/fluids/capability/IFluidHandler$FluidAction;)I", |_, state, _rt, args| {
             let handle = recv_handle(args)?;
-            let incoming_fluid = args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
-            let incoming_amount = args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).fluid_stacks.get(&h.0).map(|fs| fs.1)).unwrap_or(0);
+            let incoming_fluid = args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).fluids.fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
+            let incoming_amount = args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).fluids.fluid_stacks.get(&h.0).map(|fs| fs.1)).unwrap_or(0);
             let simulate = action_name(state, args.get(2).and_then(|v| v.as_ref())).contains("SIMULATE");
             let mut st = lock(state);
             let (capacity, current, tank_fluid) = {
-                let tanks = st.fluid_handlers.entry(handle.0).or_default();
+                let tanks = st.fluids.fluid_handlers.entry(handle.0).or_default();
                 let first = tanks.first().cloned();
                 first.map_or((0, 0, None), |(fh, amount, cap)| (cap, amount, fh.as_ref()))
             };
             let accepted = incoming_amount.max(0).min((capacity - current).max(0));
             if !simulate && accepted > 0 {
-                if let Some(tanks) = st.fluid_handlers.get_mut(&handle.0)
+                if let Some(tanks) = st.fluids.fluid_handlers.get_mut(&handle.0)
                     && let Some(tank) = tanks.first_mut() {
                         tank.1 += accepted;
                     }
                 if let Some(h) = tank_fluid
-                    && let Some(fs) = st.fluid_stacks.get_mut(&h.0) { fs.0 = incoming_fluid; fs.1 = current + accepted; }
+                    && let Some(fs) = st.fluids.fluid_stacks.get_mut(&h.0) { fs.0 = incoming_fluid; fs.1 = current + accepted; }
             }
             Ok(Some(JValue::I32(accepted)))
         });
@@ -712,30 +721,30 @@ pub(super) fn register(
                 let requested = if drain_desc.starts_with("(I") {
                     i32_arg(args, 1)?.max(0)
                 } else {
-                    args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).fluid_stacks.get(&h.0).map(|fs| fs.1)).unwrap_or(0)
+                    args.get(1).and_then(|v| v.as_ref()).and_then(|h| lock(state).fluids.fluid_stacks.get(&h.0).map(|fs| fs.1)).unwrap_or(0)
                 };
                 let simulate = action_name(state, args.get(2).and_then(|v| v.as_ref())).contains("SIMULATE");
                 let mut st = lock(state);
                 let mut drained = (JValue::Null, 0);
                 let tank_info = {
-                    let tanks = st.fluid_handlers.entry(handle.0).or_default();
+                    let tanks = st.fluids.fluid_handlers.entry(handle.0).or_default();
                     tanks.first().cloned()
                 };
                 if let Some((fh, amount, _)) = tank_info {
                     let take = requested.min(amount);
-                    let fluid = fh.as_ref().and_then(|h| st.fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
+                    let fluid = fh.as_ref().and_then(|h| st.fluids.fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
                     if !simulate {
-                        if let Some(tanks) = st.fluid_handlers.get_mut(&handle.0)
+                        if let Some(tanks) = st.fluids.fluid_handlers.get_mut(&handle.0)
                             && let Some(tank) = tanks.first_mut() {
                                 tank.1 -= take;
                             }
                         if let Some(h) = fh.as_ref()
-                            && let Some(fs) = st.fluid_stacks.get_mut(&h.0) { fs.1 = amount - take; }
+                            && let Some(fs) = st.fluids.fluid_stacks.get_mut(&h.0) { fs.1 = amount - take; }
                     }
                     drained = (fluid, take);
                 }
                 let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
-                st.fluid_stacks.insert(out.0, drained);
+                st.fluids.fluid_stacks.insert(out.0, drained);
                 Ok(Some(JValue::Ref(out)))
             });
         }
@@ -746,14 +755,14 @@ pub(super) fn register(
             reg(loader, state, count, owner, method, desc, move |state, rt, args| {
                 let handle = recv_handle(args)?;
                 let index = i32_arg(args, 1)?.max(0) as usize;
-                let tank = lock(state).fluid_handlers.get(&handle.0).and_then(|t| t.get(index)).cloned();
+                let tank = lock(state).fluids.fluid_handlers.get(&handle.0).and_then(|t| t.get(index)).cloned();
                 if method == "getTankCapacity" {
                     return Ok(Some(JValue::I32(tank.map_or(0, |t| t.2))));
                 }
                 let (fluid_handle, amount) = tank.map_or((None, 0), |(fh, amount, _)| (fh.as_ref(), amount));
-                let fluid = fluid_handle.and_then(|h| lock(state).fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
+                let fluid = fluid_handle.and_then(|h| lock(state).fluids.fluid_stacks.get(&h.0).map(|fs| fs.0)).unwrap_or(JValue::Null);
                 let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
-                lock(state).fluid_stacks.insert(out.0, (fluid, amount));
+                lock(state).fluids.fluid_stacks.insert(out.0, (fluid, amount));
                 Ok(Some(JValue::Ref(out)))
             });
         }
@@ -766,10 +775,10 @@ pub(super) fn register(
     });
     reg(loader, state, count, "net/neoforged/neoforge/fluids/FluidStack", "copyWithAmount", "(I)Lnet/neoforged/neoforge/fluids/FluidStack;", |state, rt, args| {
         let handle = recv_handle(args)?;
-        let fluid = lock(state).fluid_stacks.get(&handle.0).map_or(JValue::Null, |fs| fs.0);
+        let fluid = lock(state).fluids.fluid_stacks.get(&handle.0).map_or(JValue::Null, |fs| fs.0);
         let amount = i32_arg(args, 1)?.max(0);
         let out = rt.heap.alloc_instance(SHIM_CLASS_FLUID_STACK, 0);
-        lock(state).fluid_stacks.insert(out.0, (fluid, amount));
+        lock(state).fluids.fluid_stacks.insert(out.0, (fluid, amount));
         Ok(Some(JValue::Ref(out)))
     });
 }

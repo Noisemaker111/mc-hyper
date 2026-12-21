@@ -5,9 +5,21 @@ use crate::mod_shims::codecs::{StreamCodecData, alloc_stream_codec};
 use crate::mod_shims::components::alloc_component;
 use crate::mod_shims::streams::alloc_stream;
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) air_item: Option<ObjHandle>,
+    pub(super) empty_stack: Option<ObjHandle>,
+    pub(super) item_stacks: HashMap<i32, i32>,
+    pub(super) item_ids: HashMap<i32, JValue>,
+    pub(super) item_components: HashMap<i32, HashMap<String, JValue>>,
+    pub(super) component_patches: HashMap<i32, HashMap<String, JValue>>,
+    pub(super) item_damage: HashMap<i32, i32>,
+}
+
 pub(super) fn air_item(rt: &mut McRuntime, state: &mut ShimState) -> JValue {
-    let handle = *state.air_item.get_or_insert_with(|| rt.heap.alloc_instance(SHIM_CLASS_ITEM, 0));
-    state.data_components.entry(handle.0).or_insert_with(|| "item:AIR".to_owned());
+    let handle = *state.item_stack.air_item.get_or_insert_with(|| rt.heap.alloc_instance(SHIM_CLASS_ITEM, 0));
+    state.data_component_type.data_components.entry(handle.0).or_insert_with(|| "item:AIR".to_owned());
     JValue::Ref(handle)
 }
 
@@ -15,16 +27,16 @@ pub(super) fn stack_item(rt: &mut McRuntime, state: &mut ShimState, handle: ObjH
     if item_count(rt, state, handle) == 0 {
         return air_item(rt, state);
     }
-    state.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null)
+    state.item_stack.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null)
 }
 
 pub(super) fn item_count(rt: &McRuntime, state: &ShimState, handle: ObjHandle) -> i32 {
-    if state.empty_stack == Some(handle)
-        || state.air_item.is_some_and(|air| state.item_ids.get(&handle.0) == Some(&JValue::Ref(air)))
+    if state.item_stack.empty_stack == Some(handle)
+        || state.item_stack.air_item.is_some_and(|air| state.item_stack.item_ids.get(&handle.0) == Some(&JValue::Ref(air)))
     {
         return 0;
     }
-    if let Some(count) = state.item_stacks.get(&handle.0) {
+    if let Some(count) = state.item_stack.item_stacks.get(&handle.0) {
         return (*count).max(0);
     }
     rt.heap
@@ -36,7 +48,7 @@ pub(super) fn item_count(rt: &McRuntime, state: &ShimState, handle: ObjHandle) -
 
 pub(super) fn set_item_count(rt: &mut McRuntime, state: &mut ShimState, handle: ObjHandle, count: i32) {
     // Inventory limits constrain insertion. ItemStack itself stores the raw Java int.
-    state.item_stacks.insert(handle.0, count);
+    state.item_stack.item_stacks.insert(handle.0, count);
     mirror_field(rt, handle, 1, JValue::I32(count));
 }
 
@@ -54,16 +66,16 @@ pub(super) fn nbt_tag_from_stack(
     };
     let (item_name, count, damage, components) = {
         let st = lock(state);
-        let item = st.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
+        let item = st.item_stack.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
         let item_name = item
             .as_ref()
-            .and_then(|item_handle| st.data_components.get(&item_handle.0).cloned())
+            .and_then(|item_handle| st.data_component_type.data_components.get(&item_handle.0).cloned())
             .unwrap_or_else(|| "minecraft:air".to_owned());
         (
             item_name,
-            st.item_stacks.get(&handle.0).copied().unwrap_or(0),
-            st.item_damage.get(&handle.0).copied().unwrap_or(0),
-            st.item_components.get(&handle.0).cloned().unwrap_or_default(),
+            st.item_stack.item_stacks.get(&handle.0).copied().unwrap_or(0),
+            st.item_stack.item_damage.get(&handle.0).copied().unwrap_or(0),
+            st.item_stack.item_components.get(&handle.0).cloned().unwrap_or_default(),
         )
     };
     let tag = nbt_bridge::java_tag(loader, rt, &SavedTag::Compound(vec![
@@ -124,16 +136,16 @@ pub(super) fn item_stack_copy(
     if count == 0 {
         return empty_item_stack(rt, state);
     }
-    let item = state.item_ids.get(&source.0).copied().unwrap_or(JValue::Null);
+    let item = state.item_stack.item_ids.get(&source.0).copied().unwrap_or(JValue::Null);
     let components = state
-        .item_components
+        .item_stack.item_components
         .get(&source.0)
         .cloned()
         .unwrap_or_default();
     let handle = rt.heap.alloc_instance(crate::heap::CLASS_ITEM_STACK, 2);
-    state.item_stacks.insert(handle.0, count);
-    state.item_ids.insert(handle.0, item);
-    state.item_components.insert(handle.0, components);
+    state.item_stack.item_stacks.insert(handle.0, count);
+    state.item_stack.item_ids.insert(handle.0, item);
+    state.item_stack.item_components.insert(handle.0, components);
     mirror_field(rt, handle, 0, item);
     mirror_field(rt, handle, 1, JValue::I32(count));
     JValue::Ref(handle)
@@ -147,18 +159,18 @@ pub(super) fn alloc_item_stack_with(
 ) -> JValue {
     let handle = rt.heap.alloc_instance(crate::heap::CLASS_ITEM_STACK, 2);
     set_item_count(rt, state, handle, count);
-    state.item_ids.insert(handle.0, item);
-    state.item_components.insert(handle.0, HashMap::new());
+    state.item_stack.item_ids.insert(handle.0, item);
+    state.item_stack.item_components.insert(handle.0, HashMap::new());
     mirror_field(rt, handle, 0, item);
     JValue::Ref(handle)
 }
 
 pub(super) fn empty_item_stack(rt: &mut McRuntime, state: &mut ShimState) -> JValue {
-    if let Some(handle) = state.empty_stack {
+    if let Some(handle) = state.item_stack.empty_stack {
         return JValue::Ref(handle);
     }
     let empty = alloc_item_stack_with(rt, state, JValue::Null, 0);
-    state.empty_stack = empty.as_ref();
+    state.item_stack.empty_stack = empty.as_ref();
     empty
 }
 
@@ -168,7 +180,7 @@ pub(super) fn alloc_nonnull_list(
     items: Vec<JValue>,
 ) -> JValue {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_NONNULL_LIST, 0);
-    state.lists.insert(handle.0, items);
+    state.collections.lists.insert(handle.0, items);
     JValue::Ref(handle)
 }
 
@@ -179,10 +191,10 @@ pub(super) fn register_component_key(
     fallback: Option<&str>,
 ) -> String {
     if let Some(handle) = component.as_ref() {
-        if let Some(name) = state.data_components.get(&handle.0) {
+        if let Some(name) = state.data_component_type.data_components.get(&handle.0) {
             return format!("dc:{name}");
         }
-        if let Some(name) = state.properties.get(&handle.0) {
+        if let Some(name) = state.state_properties.properties.get(&handle.0) {
             return format!("prop:{name}");
         }
         if let Some(text) = heap_string(rt, component) {
@@ -210,8 +222,8 @@ pub(super) fn register(
         let handle = recv_handle(args)?;
         let mut st = lock(state);
         set_item_count(rt, &mut st, handle, 0);
-        st.item_ids.insert(handle.0, JValue::Null);
-        st.item_components.insert(handle.0, HashMap::new());
+        st.item_stack.item_ids.insert(handle.0, JValue::Null);
+        st.item_stack.item_components.insert(handle.0, HashMap::new());
         Ok(None)
     });
     for desc in [
@@ -227,8 +239,8 @@ pub(super) fn register(
             let count = if args.len() > 2 { i32_arg(args, 2)? } else { 1 };
             let mut st = lock(state);
             set_item_count(rt, &mut st, handle, count);
-            st.item_ids.insert(handle.0, item);
-            st.item_components.insert(handle.0, HashMap::new());
+            st.item_stack.item_ids.insert(handle.0, item);
+            st.item_stack.item_components.insert(handle.0, HashMap::new());
             mirror_field(rt, handle, 0, item);
             Ok(None)
         });
@@ -269,7 +281,7 @@ pub(super) fn register(
     reg(loader, state, count, "net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", |state, _, args| {
         let handle = recv_handle(args)?;
         let st = lock(state);
-        let item = st.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
+        let item = st.item_stack.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
         let max_stack = item
             .as_ref()
             .and_then(|h| st.object_props.get(&h.0))
@@ -293,7 +305,7 @@ pub(super) fn register(
         let mut st = lock(state);
         let copied = item_stack_copy(rt, &mut st, handle);
         if let Some(copied_handle) = copied.as_ref()
-            && Some(copied_handle) != st.empty_stack
+            && Some(copied_handle) != st.item_stack.empty_stack
         {
             set_item_count(rt, &mut st, copied_handle, count_value);
         }
@@ -313,16 +325,16 @@ pub(super) fn register(
         let st = lock(state);
         let key = register_component_key(rt, &st, component, Some("dc"));
         let found = st
-            .item_components
+            .item_stack.item_components
             .get(&handle.0)
             .and_then(|map| map.get(&key))
             .copied()
             .or_else(|| {
-                let item = st.item_ids.get(&handle.0).copied()?;
+                let item = st.item_stack.item_ids.get(&handle.0).copied()?;
                 let item_handle = item.as_ref()?;
                 let components = st.object_props.get(&item_handle.0)?.get("components").copied()?;
                 let map_handle = components.as_ref()?;
-                st.maps.get(&map_handle.0)?.get(&key).copied()
+                st.collections.maps.get(&map_handle.0)?.get(&key).copied()
             });
         Ok(Some(found.unwrap_or(JValue::Null)))
     });
@@ -332,7 +344,7 @@ pub(super) fn register(
         let value = args.get(2).copied().unwrap_or(JValue::Null);
         let mut st = lock(state);
         let key = register_component_key(rt, &st, component, Some("dc"));
-        let old = st.item_components.entry(handle.0).or_default().insert(key, value);
+        let old = st.item_stack.item_components.entry(handle.0).or_default().insert(key, value);
         Ok(Some(old.unwrap_or(JValue::Null)))
     });
     reg(loader, state, count, "net/minecraft/world/item/ItemStack", "has", "(Lnet/minecraft/core/component/DataComponentType;)Z", |state, rt, args| {
@@ -340,13 +352,13 @@ pub(super) fn register(
         let component = args.get(1).copied().unwrap_or(JValue::Null);
         let st = lock(state);
         let key = register_component_key(rt, &st, component, Some("dc"));
-        let found = st.item_components.get(&handle.0).is_some_and(|map| map.contains_key(&key))
+        let found = st.item_stack.item_components.get(&handle.0).is_some_and(|map| map.contains_key(&key))
             || (|| {
-                let item = st.item_ids.get(&handle.0).copied()?;
+                let item = st.item_stack.item_ids.get(&handle.0).copied()?;
                 let item_handle = item.as_ref()?;
                 let components = st.object_props.get(&item_handle.0)?.get("components").copied()?;
                 let map_handle = components.as_ref()?;
-                Some(st.maps.get(&map_handle.0)?.contains_key(&key))
+                Some(st.collections.maps.get(&map_handle.0)?.contains_key(&key))
             })()
             .unwrap_or(false);
         Ok(Some(JValue::I32(i32::from(found))))
@@ -356,7 +368,7 @@ pub(super) fn register(
         let component = args.get(1).copied().unwrap_or(JValue::Null);
         let mut st = lock(state);
         let key = register_component_key(rt, &st, component, Some("dc"));
-        let old = st.item_components.get_mut(&handle.0).and_then(|map| map.remove(&key));
+        let old = st.item_stack.item_components.get_mut(&handle.0).and_then(|map| map.remove(&key));
         Ok(Some(old.unwrap_or(JValue::Null)))
     });
     reg_ctx(loader, state, count, "net/minecraft/world/item/ItemStack", "has", "(Ljava/util/function/Supplier;)Z", |loader, state, rt, args| {
@@ -365,7 +377,7 @@ pub(super) fn register(
         let component = invoke_supplier(loader, rt, supplier)?;
         let st = lock(state);
         let key = register_component_key(rt, &st, component, Some("dc"));
-        let found = st.item_components.get(&handle.0).is_some_and(|map| map.contains_key(&key));
+        let found = st.item_stack.item_components.get(&handle.0).is_some_and(|map| map.contains_key(&key));
         Ok(Some(JValue::I32(i32::from(found))))
     });
     reg_ctx(loader, state, count, "net/minecraft/world/item/ItemStack", "get", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", |loader, state, rt, args| {
@@ -374,7 +386,7 @@ pub(super) fn register(
         let component = invoke_supplier(loader, rt, supplier)?;
         let st = lock(state);
         let key = register_component_key(rt, &st, component, Some("dc"));
-        let found = st.item_components.get(&handle.0).and_then(|map| map.get(&key)).copied();
+        let found = st.item_stack.item_components.get(&handle.0).and_then(|map| map.get(&key)).copied();
         Ok(Some(found.unwrap_or(JValue::Null)))
     });
     reg_ctx(loader, state, count, "net/minecraft/world/item/ItemStack", "set", "(Ljava/util/function/Supplier;Ljava/lang/Object;)Ljava/lang/Object;", |loader, state, rt, args| {
@@ -384,7 +396,7 @@ pub(super) fn register(
         let component = invoke_supplier(loader, rt, supplier)?;
         let mut st = lock(state);
         let key = register_component_key(rt, &st, component, Some("dc"));
-        let old = st.item_components.entry(handle.0).or_default().insert(key, value);
+        let old = st.item_stack.item_components.entry(handle.0).or_default().insert(key, value);
         Ok(Some(old.unwrap_or(JValue::Null)))
     });
     reg_ctx(loader, state, count, "net/minecraft/world/item/ItemStack", "getOrDefault", "(Ljava/util/function/Supplier;Ljava/lang/Object;)Ljava/lang/Object;", |loader, state, rt, args| {
@@ -394,7 +406,7 @@ pub(super) fn register(
         let component = invoke_supplier(loader, rt, supplier)?;
         let st = lock(state);
         let key = register_component_key(rt, &st, component, Some("dc"));
-        let found = st.item_components.get(&handle.0).and_then(|map| map.get(&key)).copied();
+        let found = st.item_stack.item_components.get(&handle.0).and_then(|map| map.get(&key)).copied();
         Ok(Some(found.unwrap_or(fallback)))
     });
     reg(loader, state, count, "net/minecraft/world/item/ItemStack", "isSameItemSameComponents", "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;)Z", |state, rt, args| {
@@ -413,8 +425,8 @@ pub(super) fn register(
         let st = lock(state);
         let same = match (lhs, rhs) {
             (Some(a), Some(b)) => {
-                let item_a = st.item_ids.get(&a.0).copied().unwrap_or(JValue::Null);
-                let item_b = st.item_ids.get(&b.0).copied().unwrap_or(JValue::Null);
+                let item_a = st.item_stack.item_ids.get(&a.0).copied().unwrap_or(JValue::Null);
+                let item_b = st.item_stack.item_ids.get(&b.0).copied().unwrap_or(JValue::Null);
                 item_identity(rt, &st, item_a) == item_identity(rt, &st, item_b)
             }
             _ => false,
@@ -423,7 +435,7 @@ pub(super) fn register(
     });
     reg_ctx(loader, state, count, "net/minecraft/core/NonNullList", "stream", "()Ljava/util/stream/Stream;", |_loader, state, rt, args| {
         let handle = recv_handle(args)?;
-        let items = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        let items = lock(state).collections.lists.get(&handle.0).cloned().unwrap_or_default();
         let mut st = lock(state);
         Ok(Some(alloc_stream(rt, &mut st, items)))
     });
@@ -433,7 +445,7 @@ pub(super) fn register(
         let size = i32_arg(args, 0)?.max(0) as usize;
         let element = args.get(1).copied().unwrap_or(JValue::Null);
         let handle = rt.heap.alloc_instance(SHIM_CLASS_NONNULL_LIST, 0);
-        lock(state).lists.insert(handle.0, vec![element; size]);
+        lock(state).collections.lists.insert(handle.0, vec![element; size]);
         Ok(Some(JValue::Ref(handle)))
     });
     reg(loader, state, count, "net/minecraft/core/NonNullList", "create", "()Lnet/minecraft/core/NonNullList;", |state, rt, _| {
@@ -456,7 +468,7 @@ pub(super) fn register(
         let handle = recv_handle(args)?;
         let index = i32_arg(args, 1)?;
         let st = lock(state);
-        let value = st.lists.get(&handle.0).and_then(|list| list.get(usize::try_from(index).ok()?)).copied().ok_or_else(|| format!("NonNullList index {index} out of bounds"))?;
+        let value = st.collections.lists.get(&handle.0).and_then(|list| list.get(usize::try_from(index).ok()?)).copied().ok_or_else(|| format!("NonNullList index {index} out of bounds"))?;
         Ok(Some(value))
     });
     reg(loader, state, count, "net/minecraft/core/NonNullList", "set", "(ILjava/lang/Object;)Ljava/lang/Object;", |state, _, args| {
@@ -464,49 +476,49 @@ pub(super) fn register(
         let index = i32_arg(args, 1)?;
         let value = args.get(2).copied().unwrap_or(JValue::Null);
         let mut st = lock(state);
-        let slot = st.lists.get_mut(&handle.0).and_then(|list| list.get_mut(usize::try_from(index).ok()?)).ok_or_else(|| format!("NonNullList index {index} out of bounds"))?;
+        let slot = st.collections.lists.get_mut(&handle.0).and_then(|list| list.get_mut(usize::try_from(index).ok()?)).ok_or_else(|| format!("NonNullList index {index} out of bounds"))?;
         let old = *slot;
         *slot = value;
         Ok(Some(old))
     });
     reg(loader, state, count, "net/minecraft/core/NonNullList", "size", "()I", |state, _, args| {
         let handle = recv_handle(args)?;
-        let size = lock(state).lists.get(&handle.0).map_or(0, Vec::len);
+        let size = lock(state).collections.lists.get(&handle.0).map_or(0, Vec::len);
         Ok(Some(JValue::I32(size as i32)))
     });
     reg(loader, state, count, "net/minecraft/core/NonNullList", "clear", "()V", |state, _, args| {
         let handle = recv_handle(args)?;
         let mut st = lock(state);
-        if let Some(list) = st.lists.get_mut(&handle.0) {
+        if let Some(list) = st.collections.lists.get_mut(&handle.0) {
             list.clear();
         }
         Ok(None)
     });
     reg(loader, state, count, "net/minecraft/core/NonNullList", "iterator", "()Ljava/util/Iterator;", |state, rt, args| {
         let handle = recv_handle(args)?;
-        let snapshot = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        let snapshot = lock(state).collections.lists.get(&handle.0).cloned().unwrap_or_default();
         let iter_handle = rt.heap.alloc_instance(SHIM_CLASS_ITERATOR, 0);
-        lock(state).iterators.insert(iter_handle.0, (snapshot, 0));
-        lock(state).iterator_sources.insert(iter_handle.0, handle.0);
+        lock(state).collections.iterators.insert(iter_handle.0, (snapshot, 0));
+        lock(state).collections.iterator_sources.insert(iter_handle.0, handle.0);
         Ok(Some(JValue::Ref(iter_handle)))
     });
     reg(loader, state, count, "net/minecraft/core/NonNullList", "isEmpty", "()Z", |state, _, args| {
         let handle = recv_handle(args)?;
-        let empty = lock(state).lists.get(&handle.0).is_none_or(Vec::is_empty);
+        let empty = lock(state).collections.lists.get(&handle.0).is_none_or(Vec::is_empty);
         Ok(Some(JValue::I32(i32::from(empty))))
     });
     reg(loader, state, count, "net/minecraft/core/NonNullList", "add", "(Ljava/lang/Object;)Z", |state, _, args| {
         let handle = recv_handle(args)?;
         let value = args.get(1).copied().unwrap_or(JValue::Null);
-        lock(state).lists.entry(handle.0).or_default().push(value);
+        lock(state).collections.lists.entry(handle.0).or_default().push(value);
         Ok(Some(JValue::I32(1)))
     });
     reg(loader, state, count, "net/minecraft/core/NonNullList", "addAll", "(Ljava/util/Collection;)Z", |state, _, args| {
         let handle = recv_handle(args)?;
         let source = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "NonNullList.addAll source missing".to_owned())?;
         let mut st = lock(state);
-        let additions = st.lists.get(&source.0).cloned().unwrap_or_default();
-        let list = st.lists.entry(handle.0).or_default();
+        let additions = st.collections.lists.get(&source.0).cloned().unwrap_or_default();
+        let list = st.collections.lists.entry(handle.0).or_default();
         let changed = !additions.is_empty();
         list.extend(additions);
         Ok(Some(JValue::I32(i32::from(changed))))
@@ -541,22 +553,22 @@ pub(super) fn register(
     // ItemStack extras
     reg(loader, state, count, "net/minecraft/world/item/ItemStack", "getComponentsPatch", "()Lnet/minecraft/core/component/DataComponentPatch;", |state, rt, args| {
         let handle = recv_handle(args)?;
-        let components = lock(state).item_components.get(&handle.0).cloned().unwrap_or_default();
+        let components = lock(state).item_stack.item_components.get(&handle.0).cloned().unwrap_or_default();
         let patch = rt.heap.alloc_instance(ClassId::OBJECT, 0);
         let mut st = lock(state);
-        st.component_patches.insert(patch.0, components.clone());
-        st.maps.insert(patch.0, components);
+        st.item_stack.component_patches.insert(patch.0, components.clone());
+        st.collections.maps.insert(patch.0, components);
         Ok(Some(JValue::Ref(patch)))
     });
     reg(loader, state, count, "net/minecraft/world/item/ItemStack", "getHoverName", "()Lnet/minecraft/network/chat/Component;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let name = {
             let st = lock(state);
-            st.item_components.get(&handle.0).and_then(|c| c.get("dc:minecraft:custom_name").copied()).and_then(|v| heap_string(rt, v))
+            st.item_stack.item_components.get(&handle.0).and_then(|c| c.get("dc:minecraft:custom_name").copied()).and_then(|v| heap_string(rt, v))
         };
         let text = name.unwrap_or_else(|| {
             let st = lock(state);
-            st.item_ids.get(&handle.0).and_then(|item| item.as_ref()).and_then(|h| st.data_components.get(&h.0).cloned()).unwrap_or_else(|| "item".to_owned())
+            st.item_stack.item_ids.get(&handle.0).and_then(|item| item.as_ref()).and_then(|h| st.data_component_type.data_components.get(&h.0).cloned()).unwrap_or_else(|| "item".to_owned())
         });
         let mut st = lock(state);
         Ok(Some(alloc_component(rt, text, &mut st)))
@@ -564,17 +576,17 @@ pub(super) fn register(
     reg(loader, state, count, "net/minecraft/world/item/ItemStack", "applyComponents", "(Lnet/minecraft/core/component/DataComponentPatch;)V", |state, rt, args| {
         let handle = recv_handle(args)?;
         let patch = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "applyComponents patch missing".to_owned())?;
-        let incoming = lock(state).maps.get(&patch.0).cloned().unwrap_or_default();
+        let incoming = lock(state).collections.maps.get(&patch.0).cloned().unwrap_or_default();
         let mut st = lock(state);
-        st.component_patches.entry(patch.0).or_insert_with(|| incoming.clone());
-        st.item_components.entry(handle.0).or_default().extend(incoming);
+        st.item_stack.component_patches.entry(patch.0).or_insert_with(|| incoming.clone());
+        st.item_stack.item_components.entry(handle.0).or_default().extend(incoming);
         let _ = rt;
         Ok(None)
     });
     reg(loader, state, count, "net/minecraft/world/item/ItemStack", "getCapability", "(Lnet/neoforged/neoforge/capabilities/ItemCapability;)Ljava/lang/Object;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let capability = args.get(1).copied().unwrap_or(JValue::Null);
-        let existing = object_prop_get(&lock(state), handle, "capability_item").as_ref().and_then(|h| lock(state).maps.get(&h.0).and_then(|m| m.get("item_capability")).copied());
+        let existing = object_prop_get(&lock(state), handle, "capability_item").as_ref().and_then(|h| lock(state).collections.maps.get(&h.0).and_then(|m| m.get("item_capability")).copied());
         if let Some(value) = existing { return Ok(Some(value)); }
         let cap_handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
         let mut st = lock(state);
@@ -583,7 +595,7 @@ pub(super) fn register(
         let map_handle = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
         let mut m = HashMap::new();
         m.insert("item_capability".to_owned(), JValue::Ref(cap_handle));
-        st.maps.insert(map_handle.0, m);
+        st.collections.maps.insert(map_handle.0, m);
         st.object_props.entry(handle.0).or_default().insert("capability_item".to_owned(), JValue::Ref(map_handle));
         Ok(Some(JValue::Ref(cap_handle)))
     });
@@ -601,11 +613,11 @@ pub(super) fn register(
     });
     reg(loader, state, count, "net/minecraft/world/item/ItemStack", "getDamageValue", "()I", |state, _, args| {
         let handle = recv_handle(args)?;
-        Ok(Some(JValue::I32(lock(state).item_damage.get(&handle.0).copied().unwrap_or(0))))
+        Ok(Some(JValue::I32(lock(state).item_stack.item_damage.get(&handle.0).copied().unwrap_or(0))))
     });
     reg(loader, state, count, "net/minecraft/world/item/ItemStack", "setDamageValue", "(I)V", |state, _, args| {
         let handle = recv_handle(args)?;
-        lock(state).item_damage.insert(handle.0, i32_arg(args, 1)?);
+        lock(state).item_stack.item_damage.insert(handle.0, i32_arg(args, 1)?);
         Ok(None)
     });
     for (name, desc) in [
@@ -648,11 +660,11 @@ pub(super) fn register(
         let handle = recv_handle(args)?;
         let amount = i32_arg(args, 1)?.max(0);
         let mut st = lock(state);
-        let current = st.item_stacks.get(&handle.0).copied().unwrap_or(0);
+        let current = st.item_stack.item_stacks.get(&handle.0).copied().unwrap_or(0);
         let take = amount.min(current);
-        st.item_stacks.insert(handle.0, current - take);
-        if let Some(crate_count) = st.item_stacks.get_mut(&handle.0) { let _ = crate_count; }
-        let item = st.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
+        st.item_stack.item_stacks.insert(handle.0, current - take);
+        if let Some(crate_count) = st.item_stack.item_stacks.get_mut(&handle.0) { let _ = crate_count; }
+        let item = st.item_stack.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
         Ok(Some(alloc_item_stack_with(rt, &mut st, item, take)))
     });
     for field in ["NONE", "THIRD_PERSON_LEFT_HAND", "THIRD_PERSON_RIGHT_HAND", "FIRST_PERSON_LEFT_HAND", "FIRST_PERSON_RIGHT_HAND", "HEAD", "GUI", "GROUND", "FIXED"] {
@@ -660,14 +672,14 @@ pub(super) fn register(
         let field_owned = field.to_owned();
         loader.register_static_field_factory("net/minecraft/world/item/ItemDisplayContext", field, "Lnet/minecraft/world/item/ItemDisplayContext;", Arc::new(move |rt| {
             let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
-            lock(&captured).enums.insert(handle.0, (field_owned.clone(), 0));
+            lock(&captured).objects.enums.insert(handle.0, (field_owned.clone(), 0));
             JValue::Ref(handle)
         }));
     }
     reg(loader, state, count, "net/minecraft/world/item/ItemStack", "getDescriptionId", "()Ljava/lang/String;", |state, rt, args| {
         let handle = recv_handle(args)?;
-        let item = lock(state).item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
-        let id = item.as_ref().and_then(|h| lock(state).data_components.get(&h.0).cloned()).unwrap_or_else(|| "item".to_owned());
+        let item = lock(state).item_stack.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
+        let id = item.as_ref().and_then(|h| lock(state).data_component_type.data_components.get(&h.0).cloned()).unwrap_or_else(|| "item".to_owned());
         Ok(Some(JValue::Ref(rt.heap.alloc_string(format!("item.{id}")))))
     });
     reg(loader, state, count, "net/minecraft/world/item/ItemStack", "getTooltipLines", "(Lnet/minecraft/world/item/Item$TooltipContext;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/item/TooltipFlag;)Ljava/util/List;", |state, rt, args| {
@@ -675,16 +687,16 @@ pub(super) fn register(
         let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
         let name = {
             let st = lock(state);
-            st.item_ids.get(&handle.0).and_then(|item| item.as_ref()).and_then(|h| st.data_components.get(&h.0).cloned()).unwrap_or_else(|| "item".to_owned())
+            st.item_stack.item_ids.get(&handle.0).and_then(|item| item.as_ref()).and_then(|h| st.data_component_type.data_components.get(&h.0).cloned()).unwrap_or_else(|| "item".to_owned())
         };
         let mut st = lock(state);
         let component = alloc_component(rt, name, &mut st);
-        st.lists.insert(list.0, vec![component]);
+        st.collections.lists.insert(list.0, vec![component]);
         Ok(Some(JValue::Ref(list)))
     });
     reg(loader, state, count, "net/minecraft/world/item/ItemStack", "isDamageableItem", "()Z", |state, _, args| {
         let handle = recv_handle(args)?;
-        let item = lock(state).item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
+        let item = lock(state).item_stack.item_ids.get(&handle.0).copied().unwrap_or(JValue::Null);
         let damage = {
             let st = lock(state);
             item.as_ref().and_then(|h| st.object_props.get(&h.0)).and_then(|p| p.get("max_damage")).and_then(|v| v.as_i32()).unwrap_or(0)

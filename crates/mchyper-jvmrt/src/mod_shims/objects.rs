@@ -2,6 +2,12 @@
 
 use super::*;
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) enums: HashMap<i32, (String, i32)>,
+}
+
 pub(super) fn register(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,
@@ -60,22 +66,22 @@ pub(super) fn register(
         let handle = recv_handle(args)?;
         let name = str_arg(rt, args, 1)?;
         let ordinal = i32_arg(args, 2)?;
-        lock(state).enums.insert(handle.0, (name, ordinal));
+        lock(state).objects.enums.insert(handle.0, (name, ordinal));
         Ok(None)
     });
     reg(loader, state, count, "java/lang/Enum", "name", "()Ljava/lang/String;", |state, rt, args| {
         let handle = recv_handle(args)?;
-        let name = lock(state).enums.get(&handle.0).map(|e| e.0.clone()).unwrap_or_default();
+        let name = lock(state).objects.enums.get(&handle.0).map(|e| e.0.clone()).unwrap_or_default();
         Ok(Some(JValue::Ref(rt.heap.alloc_string(name))))
     });
     reg(loader, state, count, "java/lang/Enum", "ordinal", "()I", |state, _, args| {
         let handle = recv_handle(args)?;
-        let ordinal = lock(state).enums.get(&handle.0).map_or(0, |e| e.1);
+        let ordinal = lock(state).objects.enums.get(&handle.0).map_or(0, |e| e.1);
         Ok(Some(JValue::I32(ordinal)))
     });
     reg(loader, state, count, "java/lang/Enum", "toString", "()Ljava/lang/String;", |state, rt, args| {
         let handle = recv_handle(args)?;
-        let name = lock(state).enums.get(&handle.0).map(|e| e.0.clone()).unwrap_or_default();
+        let name = lock(state).objects.enums.get(&handle.0).map(|e| e.0.clone()).unwrap_or_default();
         Ok(Some(JValue::Ref(rt.heap.alloc_string(name))))
     });
     reg(loader, state, count, "java/lang/Enum", "equals", "(Ljava/lang/Object;)Z", |_, _, args| {

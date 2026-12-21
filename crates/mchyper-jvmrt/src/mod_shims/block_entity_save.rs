@@ -74,10 +74,10 @@ impl HostBoundaryProbe {
             .ok_or_else(|| "block entity has no type handle".to_owned())?;
         let id = {
             let st = lock(&self.state);
-            st.builtins
+            st.registries.builtins
                 .get("minecraft:block_entity_type")
                 .and_then(|value| value.as_ref())
-                .and_then(|registry| st.registries.get(&registry.0))
+                .and_then(|registry| st.registries.registries.get(&registry.0))
                 .and_then(|registry| registry.by_value.get(&type_handle.0))
                 .cloned()
                 .ok_or_else(|| "block entity type was never registered".to_owned())?

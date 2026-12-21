@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) components: HashMap<i32, String>,
+    pub(super) chat_formattings: HashMap<i32, (String, i32)>,
+}
+
 pub(super) fn component_style(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,
@@ -23,7 +30,7 @@ pub(super) fn component_style(
 
 pub(super) fn alloc_component(rt: &mut McRuntime, text: String, state: &mut ShimState) -> JValue {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_COMPONENT, 1);
-    state.components.insert(handle.0, text);
+    state.components.components.insert(handle.0, text);
     JValue::Ref(handle)
 }
 
@@ -52,7 +59,7 @@ pub(super) fn alloc_chat_formatting(
         _ => -1,
     };
     let handle = rt.heap.alloc_instance(SHIM_CLASS_CHAT_FORMATTING, 0);
-    state.chat_formattings.insert(handle.0, (name.to_owned(), color));
+    state.components.chat_formattings.insert(handle.0, (name.to_owned(), color));
     JValue::Ref(handle)
 }
 
@@ -83,7 +90,7 @@ pub(super) fn register(
     for owner in ["net/minecraft/network/chat/Component", "net/minecraft/network/chat/MutableComponent"] {
         reg(loader, state, count, owner, "getString", "()Ljava/lang/String;", |state, rt, args| {
             let handle = recv_handle(args)?;
-            let text = lock(state).components.get(&handle.0).cloned().unwrap_or_default();
+            let text = lock(state).components.components.get(&handle.0).cloned().unwrap_or_default();
             Ok(Some(JValue::Ref(rt.heap.alloc_string(text))))
         });
         reg(loader, state, count, owner, "append", "(Ljava/lang/Object;)Lnet/minecraft/network/chat/MutableComponent;", |state, rt, args| {
@@ -93,7 +100,7 @@ pub(super) fn register(
                 stringify(rt, &st, args.get(1).copied().unwrap_or(JValue::Null))
             };
             let mut st = lock(state);
-            st.components.entry(handle.0).or_default().push_str(&fragment);
+            st.components.components.entry(handle.0).or_default().push_str(&fragment);
             Ok(Some(JValue::Ref(handle)))
         });
     }
@@ -123,12 +130,12 @@ pub(super) fn register(
     }
     reg(loader, state, count, "net/minecraft/network/chat/Component", "getVisualOrderText", "()Lnet/minecraft/util/FormattedCharSequence;", |state, rt, args| {
         let handle = recv_handle(args)?;
-        let text = lock(state).components.get(&handle.0).cloned().unwrap_or_default();
+        let text = lock(state).components.components.get(&handle.0).cloned().unwrap_or_default();
         Ok(Some(JValue::Ref(rt.heap.alloc_string(text))))
     });
     reg(loader, state, count, "net/minecraft/network/chat/MutableComponent", "getVisualOrderText", "()Lnet/minecraft/util/FormattedCharSequence;", |state, rt, args| {
         let handle = recv_handle(args)?;
-        let text = lock(state).components.get(&handle.0).cloned().unwrap_or_default();
+        let text = lock(state).components.components.get(&handle.0).cloned().unwrap_or_default();
         Ok(Some(JValue::Ref(rt.heap.alloc_string(text))))
     });
 }

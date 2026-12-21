@@ -2,14 +2,21 @@
 
 use super::*;
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) boxed: HashMap<i32, JValue>,
+    pub(super) boolean_constants: [Option<JValue>; 2],
+}
+
 // Both the no-loader native bridge and getstatic must see the same objects.
 pub(super) fn boolean_constant(rt: &mut McRuntime, state: &mut ShimState, value: bool) -> JValue {
     let slot = usize::from(value);
-    if let Some(existing) = state.boolean_constants[slot] {
+    if let Some(existing) = state.boxed_numbers.boolean_constants[slot] {
         return existing;
     }
     let boxed = alloc_boxed(rt, state, SHIM_CLASS_BOOLEAN, JValue::I32(i32::from(value)));
-    state.boolean_constants[slot] = Some(boxed);
+    state.boxed_numbers.boolean_constants[slot] = Some(boxed);
     boxed
 }
 
@@ -20,7 +27,7 @@ pub(super) fn alloc_boxed(
     inner: JValue,
 ) -> JValue {
     let handle = rt.heap.alloc_instance(class_id, 1);
-    state.boxed.insert(handle.0, inner);
+    state.boxed_numbers.boxed.insert(handle.0, inner);
     mirror_field(rt, handle, 0, inner);
     JValue::Ref(handle)
 }
@@ -33,7 +40,7 @@ pub(super) fn boxed_inner(
     match value {
         JValue::I32(_) | JValue::I64(_) => Ok(value),
         JValue::Ref(handle) => {
-            if let Some(inner) = state.boxed.get(&handle.0) {
+            if let Some(inner) = state.boxed_numbers.boxed.get(&handle.0) {
                 return Ok(*inner);
             }
             rt.heap

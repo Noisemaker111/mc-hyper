@@ -2,19 +2,25 @@
 
 use super::*;
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) random_seed: HashMap<i32, u64>,
+}
+
 pub(super) fn next_random(state: &mut ShimState, handle: i32) -> u64 {
-    let mut x = state.random_seed.get(&handle).copied().unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let mut x = state.random.random_seed.get(&handle).copied().unwrap_or(0x9E37_79B9_7F4A_7C15);
     x ^= x << 13;
     x ^= x >> 7;
     x ^= x << 17;
-    state.random_seed.insert(handle, x);
+    state.random.random_seed.insert(handle, x);
     x
 }
 
 /// SplitMix64 draw for `java.util.Random` seeded state.
 pub(super) fn next_splitmix64(state: &mut ShimState, handle: i32) -> u64 {
     let entry = state
-        .random_seed
+        .random.random_seed
         .entry(handle)
         .or_insert(0x1234_5678_9ABC_DEF0);
     *entry = entry.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -38,12 +44,12 @@ pub(super) fn register(
     }
     reg(loader, state, count, "net/minecraft/util/RandomSource", "create", "()Lnet/minecraft/util/RandomSource;", |state, rt, _| {
         let handle = rt.heap.alloc_instance(SHIM_CLASS_RANDOM_SOURCE, 0);
-        lock(state).random_seed.insert(handle.0, 0x9E37_79B9_7F4A_7C15);
+        lock(state).random.random_seed.insert(handle.0, 0x9E37_79B9_7F4A_7C15);
         Ok(Some(JValue::Ref(handle)))
     });
     reg(loader, state, count, "net/minecraft/util/RandomSource", "create", "(J)Lnet/minecraft/util/RandomSource;", |state, rt, args| {
         let handle = rt.heap.alloc_instance(SHIM_CLASS_RANDOM_SOURCE, 0);
-        lock(state).random_seed.insert(handle.0, i64_arg(args, 0)? as u64);
+        lock(state).random.random_seed.insert(handle.0, i64_arg(args, 0)? as u64);
         Ok(Some(JValue::Ref(handle)))
     });
     reg(loader, state, count, "net/minecraft/util/RandomSource", "nextInt", "()I", |state, _, args| {
@@ -82,7 +88,7 @@ pub(super) fn register(
     });
     reg(loader, state, count, "net/minecraft/util/RandomSource", "setSeed", "(J)V", |state, _, args| {
         let handle = recv_handle(args)?;
-        lock(state).random_seed.insert(handle.0, i64_arg(args, 1)? as u64);
+        lock(state).random.random_seed.insert(handle.0, i64_arg(args, 1)? as u64);
         Ok(None)
     });
 
@@ -96,7 +102,7 @@ pub(super) fn register(
         |state, _, args| {
             let handle = recv_handle(args)?;
             lock(state)
-                .random_seed
+                .random.random_seed
                 .insert(handle.0, 0x1234_5678_9ABC_DEF0);
             Ok(None)
         },
@@ -111,7 +117,7 @@ pub(super) fn register(
         |state, _, args| {
             let handle = recv_handle(args)?;
             let seed = i64_arg(args, 1)? as u64;
-            lock(state).random_seed.insert(handle.0, seed);
+            lock(state).random.random_seed.insert(handle.0, seed);
             Ok(None)
         },
     );
@@ -211,7 +217,7 @@ pub(super) fn register(
         |state, _, args| {
             let handle = recv_handle(args)?;
             let seed = i64_arg(args, 1)? as u64;
-            lock(state).random_seed.insert(handle.0, seed);
+            lock(state).random.random_seed.insert(handle.0, seed);
             Ok(None)
         },
     );

@@ -7,15 +7,6 @@
 //! shared [`ShimState`] keyed by heap handle; strings live on the
 //! runtime heap as usual.
 
-use block_states::BlockStateData;
-use byte_buf::ByteBufState;
-use codecs::{CodecData, StreamCodecData};
-use collections::MapOrder;
-use fluids::EnergyData;
-use level::LevelData;
-use registries::{DeferredHolderData, DeferredRegisterData, RegistryData};
-use resource_location::ResourceKeyData;
-use streams::CollectorKind;
 pub mod block_entity_level;
 pub mod block_entity_save;
 mod block_pos;
@@ -132,100 +123,45 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// Mutable state behind every registered shim closure.
 #[derive(Default)]
 struct ShimState {
-    lists: HashMap<i32, Vec<JValue>>,
-    iterators: HashMap<i32, (Vec<JValue>, usize)>,
-    maps: HashMap<i32, HashMap<String, JValue>>,
-    /// Preserves the exact original JVM `JValue` key object for every entry
-    /// inserted into `maps[handle]`, so `keySet()`/`entrySet()`/`forEach()`
-    /// maintain exact JVM reference identity (`==`) for enums, `Direction`,
-    /// `Block`, `ResourceLocation`, etc.
-    map_keys: HashMap<i32, HashMap<String, JValue>>,
-    map_order: HashMap<i32, MapOrder>,
-    /// Singleton `Thread.currentThread()` handle so re-entrant locks
-    /// (`AbstractQueuedSynchronizer` / `ReentrantLock`) recognize the
-    /// owning thread via reference identity (`current == exclusiveOwnerThread`).
-    main_thread: Option<ObjHandle>,
-    next_thread_id: Option<i64>,
-    optionals: HashMap<i32, Option<JValue>>,
-    locations: HashMap<i32, (String, String)>,
-    block_positions: HashMap<i32, (i32, i32, i32)>,
-    air_item: Option<ObjHandle>,
-    empty_stack: Option<ObjHandle>,
-    item_stacks: HashMap<i32, i32>,
-    item_ids: HashMap<i32, JValue>,
-    item_components: HashMap<i32, HashMap<String, JValue>>,
-    boxed: HashMap<i32, JValue>,
-    boolean_constants: [Option<JValue>; 2],
-    sets: HashMap<i32, Vec<JValue>>,
-    stack_sets: std::collections::HashSet<i32>,
-    enums: HashMap<i32, (String, i32)>,
-    directions: HashMap<i32, (String, i32, i32, i32, i32)>,
-    components: HashMap<i32, String>,
-    exceptions: HashMap<i32, (String, String)>,
-    block_entity_positions: HashMap<i32, JValue>,
-    streams: HashMap<i32, Vec<JValue>>,
-    int_streams: HashMap<i32, Vec<i32>>,
-    collectors: HashMap<i32, CollectorKind>,
-    deferred_registers: HashMap<i32, DeferredRegisterData>,
-    deferred_holders: HashMap<i32, DeferredHolderData>,
-    resource_keys: HashMap<i32, ResourceKeyData>,
-    interned_keys: HashMap<ResourceKeyData, ObjHandle>,
-    registries: HashMap<i32, RegistryData>,
-    builtins: HashMap<&'static str, JValue>,
-    item_handlers: HashMap<i32, Vec<JValue>>,
-    block_states: HashMap<i32, BlockStateData>,
-    blocks_air: HashMap<i32, bool>,
-    stock_block_predicates: HashMap<&'static str, JValue>,
-    state_builder_properties: HashMap<i32, std::collections::BTreeMap<String, ObjHandle>>,
-    levels: HashMap<i32, LevelData>,
-    byte_bufs: HashMap<i32, ByteBufState>,
-    properties: HashMap<i32, String>,
-    stock_properties: state_properties::Properties,
-    chat_formattings: HashMap<i32, (String, i32)>,
-    data_components: HashMap<i32, String>,
-    tag_keys: HashMap<i32, (ObjHandle, ObjHandle)>,
-    interned_tags: HashMap<(ObjHandle, String, String), ObjHandle>,
-    constructors: HashMap<i32, reflected_factory::Constructor>,
-    event_bus_listeners: HashMap<i32, Vec<JValue>>,
-    minecraft_singleton: Option<JValue>,
-    minecraft_objects: HashMap<String, JValue>,
-    mod_list: Option<JValue>,
-    // ---- shim pack #4 state ----
-    uuids: HashMap<i32, (i64, i64)>,
-    uuid_counter: u64,
-    object_props: HashMap<i32, HashMap<String, JValue>>,
-    map_entries: HashMap<i32, (JValue, JValue)>,
-    vec3s: HashMap<i32, (f64, f64, f64)>,
-    fluid_stacks: HashMap<i32, (JValue, i32)>,
-    fluid_handlers: HashMap<i32, Vec<(JValue, i32, i32)>>,
-    energy: HashMap<i32, EnergyData>,
-    containers: HashMap<i32, Vec<JValue>>,
-    codecs: HashMap<i32, CodecData>,
-    stream_codecs: HashMap<i32, StreamCodecData>,
-    data_results: HashMap<i32, Option<JValue>>,
-    files: HashMap<i32, String>,
-    render_state: HashMap<String, JValue>,
-    component_patches: HashMap<i32, HashMap<String, JValue>>,
-    item_damage: HashMap<i32, i32>,
-    entity_data: HashMap<i32, HashMap<String, JValue>>,
-    random_seed: HashMap<i32, u64>,
-    // ---- wave #2 state ----
-    iterator_sources: HashMap<i32, i32>,
-    suppressed: HashMap<i32, Vec<JValue>>,
-    // ---- wave #3 state ----
-    entity_id_counter: i32,
-    default_file_system: Option<ObjHandle>,
-    directories: directories::Directories,
-    system_properties: Option<ObjHandle>,
-    boot_properties: Option<ObjHandle>,
-    distributions: [Option<ObjHandle>; 2],
-    methods: HashMap<i32, reflected_factory::Method>,
-    services: service_loader::Services,
+    block_pos: block_pos::State,
+    block_properties: block_properties::State,
+    block_states: block_states::State,
+    boxed_numbers: boxed_numbers::State,
+    byte_buf: byte_buf::State,
     class_loaders: class_loading::Loaders,
+    codecs: codecs::State,
+    collections: collections::State,
+    components: components::State,
+    data_component_type: data_component_type::State,
+    direction: direction::State,
+    directories: directories::Directories,
+    entities: entities::State,
+    exceptions: exceptions::State,
+    filesystem: filesystem::State,
+    fluids: fluids::State,
+    game_singletons: game_singletons::State,
     initialization_failures: HashMap<String, ClassLoadError>,
-    logging: java_logging::Logging,
+    item_stack: item_stack::State,
+    item_stack_set: item_stack_set::State,
+    level: level::State,
     logger_identity: logger_identity::Loggers,
+    logging: java_logging::Logging,
     logging_markers: logging_markers::Markers,
+    mod_loading: mod_loading::State,
+    object_props: HashMap<i32, HashMap<String, JValue>>,
+    objects: objects::State,
+    optional: optional::State,
+    random: random::State,
+    reflected_factory: reflected_factory::State,
+    registries: registries::State,
+    resource_location: resource_location::State,
+    services: service_loader::Services,
+    state_properties: state_properties::State,
+    streams: streams::State,
+    system: system::State,
+    thread_groups: thread_groups::State,
+    uuid: uuid::State,
+    vec3: vec3::State,
 }
 
 // ---------- shim pack #4 helpers: NBT, UUID, collections, math ----------
@@ -400,7 +336,7 @@ impl HostBoundaryProbe {
     /// Unfiltered insertions for checking addFreshEntity independently of
     /// the game provider's spatial and type query.
     pub fn inserted_entities(&self, level: ObjHandle) -> Vec<JValue> {
-        lock(&self.state).levels.get(&level.0)
+        lock(&self.state).level.levels.get(&level.0)
             .map(|data| data.entities.clone()).unwrap_or_default()
     }
 
@@ -416,12 +352,12 @@ impl HostBoundaryProbe {
 
     /// Sets the client-side flag of a host Level for proof input injection.
     pub fn set_level_client_side(&self, handle: ObjHandle, client_side: bool) {
-        lock(&self.state).levels.entry(handle.0).or_default().client_side = client_side;
+        lock(&self.state).level.levels.entry(handle.0).or_default().client_side = client_side;
     }
 
     /// Sets the game time of a host Level for proof input injection.
     pub fn set_level_game_time(&self, handle: ObjHandle, game_time: i64) {
-        lock(&self.state).levels.entry(handle.0).or_default().game_time = game_time;
+        lock(&self.state).level.levels.entry(handle.0).or_default().game_time = game_time;
     }
 }
 

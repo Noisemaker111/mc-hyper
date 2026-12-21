@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) exceptions: HashMap<i32, (String, String)>,
+    pub(super) render_state: HashMap<String, JValue>,
+    pub(super) suppressed: HashMap<i32, Vec<JValue>>,
+}
+
 pub(super) fn exception_message_arg(rt: &McRuntime, args: &[JValue], index: usize) -> String {
     if args.len() <= index {
         return String::new();
@@ -11,7 +19,7 @@ pub(super) fn exception_message_arg(rt: &McRuntime, args: &[JValue], index: usiz
 
 pub(super) fn exception_display(rt: &McRuntime, state: &ShimState, value: JValue) -> String {
     if let Some(handle) = value.as_ref()
-        && let Some((class_name, message)) = state.exceptions.get(&handle.0)
+        && let Some((class_name, message)) = state.exceptions.exceptions.get(&handle.0)
     {
         let class_name = class_name.replace('/', ".");
         return if message.is_empty() {
@@ -39,7 +47,7 @@ pub(super) fn register(
         reg(loader, state, count, owner, "<init>", "()V", move |state, rt, args| {
             let handle = recv_handle(args)?;
             let mut st = lock(state);
-            st.exceptions.insert(handle.0, (class_name.to_owned(), String::new()));
+            st.exceptions.exceptions.insert(handle.0, (class_name.to_owned(), String::new()));
             set_object_prop(&mut st, handle, "detailMessage", JValue::Null);
             mirror_field(rt, handle, 0, JValue::Null);
             Ok(None)
@@ -48,7 +56,7 @@ pub(super) fn register(
             let handle = recv_handle(args)?;
             let message = exception_message_arg(rt, args, 1);
             let mut st = lock(state);
-            st.exceptions.insert(handle.0, (class_name.to_owned(), message));
+            st.exceptions.exceptions.insert(handle.0, (class_name.to_owned(), message));
             let detail = args.get(1).copied().unwrap_or(JValue::Null);
             set_object_prop(&mut st, handle, "detailMessage", detail);
             mirror_field(rt, handle, 0, detail);
@@ -62,17 +70,17 @@ pub(super) fn register(
         let handle = recv_handle(args)?;
         let message = {
             let st = lock(state);
-            st.exceptions.get(&handle.0).map(|(name, msg)| if msg.is_empty() { name.clone() } else { format!("{name}: {msg}") }).unwrap_or_default()
+            st.exceptions.exceptions.get(&handle.0).map(|(name, msg)| if msg.is_empty() { name.clone() } else { format!("{name}: {msg}") }).unwrap_or_default()
         };
         let _ = rt;
-        lock(state).render_state.insert("last_stack_trace".to_owned(), JValue::Ref(rt.heap.alloc_string(message)));
+        lock(state).exceptions.render_state.insert("last_stack_trace".to_owned(), JValue::Ref(rt.heap.alloc_string(message)));
         Ok(None)
     });
     for owner in ["java/lang/IOException", "java/io/IOException"] {
         reg(loader, state, count, owner, "<init>", "(Ljava/lang/String;)V", |state, rt, args| {
             let handle = recv_handle(args)?;
             let message = exception_message_arg(rt, args, 1);
-            lock(state).exceptions.insert(handle.0, ("java/io/IOException".to_owned(), message));
+            lock(state).exceptions.exceptions.insert(handle.0, ("java/io/IOException".to_owned(), message));
             Ok(None)
         });
     }
@@ -90,7 +98,7 @@ pub(super) fn register(
             let cause = args.get(2).copied().unwrap_or(JValue::Null);
             let msg_handle = rt.heap.alloc_string(message.clone());
             let mut st = lock(state);
-            st.exceptions
+            st.exceptions.exceptions
                 .insert(handle.0, ("java/lang/MatchException".to_owned(), message));
             if !is_null_value(cause) {
                 st.object_props
@@ -113,7 +121,7 @@ pub(super) fn register(
             let handle = recv_handle(args)?;
             let msg_handle = rt.heap.alloc_string(String::new());
             let mut st = lock(state);
-            st.exceptions
+            st.exceptions.exceptions
                 .insert(handle.0, ("java/lang/AssertionError".to_owned(), String::new()));
             mirror_field(rt, handle, 0, JValue::Ref(msg_handle));
             Ok(None)
@@ -133,7 +141,7 @@ pub(super) fn register(
                 let st = lock(state);
                 let is_exception = detail
                     .as_ref()
-                    .is_some_and(|handle| st.exceptions.contains_key(&handle.0));
+                    .is_some_and(|handle| st.exceptions.exceptions.contains_key(&handle.0));
                 let message = if is_exception {
                     exception_display(rt, &st, detail)
                 } else {
@@ -143,7 +151,7 @@ pub(super) fn register(
             };
             let msg_handle = rt.heap.alloc_string(message.clone());
             let mut st = lock(state);
-            st.exceptions
+            st.exceptions.exceptions
                 .insert(handle.0, ("java/lang/AssertionError".to_owned(), message));
             if let Some(cause) = cause {
                 st.object_props
@@ -175,7 +183,7 @@ pub(super) fn register(
             };
             let msg_handle = rt.heap.alloc_string(message.clone());
             let mut st = lock(state);
-            st.exceptions
+            st.exceptions.exceptions
                 .insert(handle.0, ("java/lang/RuntimeException".to_owned(), message));
             if !is_null_value(cause) {
                 st.object_props
@@ -191,7 +199,7 @@ pub(super) fn register(
         reg(loader, state, count, owner, "<init>", "(Ljava/lang/String;Ljava/lang/Throwable;)V", move |state, rt, args| {
             let handle = recv_handle(args)?;
             let mut st = lock(state);
-            st.exceptions.insert(handle.0, (owner.to_owned(), exception_message_arg(rt, args, 1)));
+            st.exceptions.exceptions.insert(handle.0, (owner.to_owned(), exception_message_arg(rt, args, 1)));
             set_object_prop(&mut st, handle, "detailMessage", args[1]);
             set_object_prop(&mut st, handle, "cause", args[2]);
             Ok(None)
@@ -224,7 +232,7 @@ pub(super) fn register(
             if let Some(detail) = st.object_props.get(&handle.0).and_then(|p| p.get("detailMessage")) {
                 return Ok(Some(*detail));
             }
-            if let Some((_, message)) = st.exceptions.get(&handle.0) {
+            if let Some((_, message)) = st.exceptions.exceptions.get(&handle.0) {
                 return Ok(Some(JValue::Ref(rt.heap.alloc_string(message.clone()))));
             }
             Ok(Some(loader.get_instance_field_by_name(handle, "detailMessage", rt).unwrap_or(JValue::Null)))
@@ -264,7 +272,7 @@ pub(super) fn register(
                     return Err("IllegalArgumentException: self-suppression not permitted".to_owned());
                 }
                 lock(state)
-                    .suppressed
+                    .exceptions.suppressed
                     .entry(handle.0)
                     .or_default()
                     .push(suppressed);
@@ -281,7 +289,7 @@ pub(super) fn register(
             |state, rt, args| {
                 let handle = recv_handle(args)?;
                 let items = lock(state)
-                    .suppressed
+                    .exceptions.suppressed
                     .get(&handle.0)
                     .cloned()
                     .unwrap_or_default();

@@ -12,7 +12,7 @@ pub(super) fn default_value_cmp(
 ) -> std::cmp::Ordering {
     let unbox = |value: JValue| -> JValue {
         if let Some(handle) = value.as_ref()
-            && let Some(inner) = state.boxed.get(&handle.0)
+            && let Some(inner) = state.boxed_numbers.boxed.get(&handle.0)
         {
             return *inner;
         }
@@ -97,7 +97,7 @@ pub(super) fn register(
             elems.push(array_elem_of(rt, arr, i).unwrap_or(JValue::Null));
         }
         let handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-        lock(state).lists.insert(handle.0, elems);
+        lock(state).collections.lists.insert(handle.0, elems);
         Ok(Some(JValue::Ref(handle)))
     });
     for desc in ["([Ljava/lang/Object;I)[Ljava/lang/Object;", "([II)[I"] {
@@ -120,34 +120,34 @@ pub(super) fn register(
     reg(loader, state, count, "java/util/Collections", "emptyList", "()Ljava/util/List;", |state, rt, _| {
         let mut st = lock(state);
         let handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-        st.lists.insert(handle.0, Vec::new());
+        st.collections.lists.insert(handle.0, Vec::new());
         Ok(Some(JValue::Ref(handle)))
     });
     reg(loader, state, count, "java/util/Collections", "emptyMap", "()Ljava/util/Map;", |state, rt, _| {
         let mut st = lock(state);
         let handle = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
-        st.maps.insert(handle.0, HashMap::new());
+        st.collections.maps.insert(handle.0, HashMap::new());
         Ok(Some(JValue::Ref(handle)))
     });
     reg(loader, state, count, "java/util/Collections", "emptySet", "()Ljava/util/Set;", |state, rt, _| {
         let mut st = lock(state);
         let handle = rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
-        st.sets.insert(handle.0, Vec::new());
+        st.collections.sets.insert(handle.0, Vec::new());
         Ok(Some(JValue::Ref(handle)))
     });
     reg(loader, state, count, "java/util/Collections", "singletonList", "(Ljava/lang/Object;)Ljava/util/List;", |state, rt, args| {
         let value = args.first().copied().unwrap_or(JValue::Null);
         let mut st = lock(state);
         let handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-        st.lists.insert(handle.0, vec![value]);
+        st.collections.lists.insert(handle.0, vec![value]);
         Ok(Some(JValue::Ref(handle)))
     });
     reg(loader, state, count, "java/util/Collections", "unmodifiableList", "(Ljava/util/List;)Ljava/util/List;", |state, rt, args| {
         let src = args.first().and_then(|v| v.as_ref());
-        let snapshot = src.and_then(|h| lock(state).lists.get(&h.0).cloned()).unwrap_or_default();
+        let snapshot = src.and_then(|h| lock(state).collections.lists.get(&h.0).cloned()).unwrap_or_default();
         let mut st = lock(state);
         let handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-        st.lists.insert(handle.0, snapshot);
+        st.collections.lists.insert(handle.0, snapshot);
         Ok(Some(JValue::Ref(handle)))
     });
     reg(loader, state, count, "java/util/Arrays", "stream", "([Ljava/lang/Object;)Ljava/util/stream/Stream;", |state, rt, args| {
@@ -248,7 +248,7 @@ pub(super) fn register(
         let len = array_len_of(rt, array).unwrap_or(0);
         let values: Vec<i32> = (0..len).map(|i| array_elem_of(rt, array, i).and_then(|v| v.as_i32()).unwrap_or(0)).collect();
         let handle = rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_INT_STREAM, 0);
-        lock(state).int_streams.insert(handle.0, values);
+        lock(state).streams.int_streams.insert(handle.0, values);
         Ok(Some(JValue::Ref(handle)))
     });
 
@@ -256,10 +256,10 @@ pub(super) fn register(
     reg(loader, state, count, "java/util/Collections", "shuffle", "(Ljava/util/List;)V", |state, _, args| {
         let handle = recv_handle(args)?;
         let mut st = lock(state);
-        st.uuid_counter = st.uuid_counter.wrapping_add(0x9E37_79B9);
-        let seed = st.uuid_counter;
+        st.uuid.uuid_counter = st.uuid.uuid_counter.wrapping_add(0x9E37_79B9);
+        let seed = st.uuid.uuid_counter;
         let mut rng = seed | 1;
-        if let Some(list) = st.lists.get_mut(&handle.0) {
+        if let Some(list) = st.collections.lists.get_mut(&handle.0) {
             for i in (1..list.len()).rev() {
                 rng ^= rng << 13;
                 rng ^= rng >> 7;
@@ -279,7 +279,7 @@ pub(super) fn register(
         let src = args.first().and_then(|v| v.as_ref()).map(|h| map_string_values(&lock(state), h)).unwrap_or_default();
         let mut st = lock(state);
         let handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_MAP, 0);
-        st.maps.insert(handle.0, src);
+        st.collections.maps.insert(handle.0, src);
         Ok(Some(JValue::Ref(handle)))
     });
     reg(loader, state, count, "java/util/Collections", "max", "(Ljava/util/Collection;)Ljava/lang/Object;", |state, rt, args| {
@@ -304,22 +304,22 @@ pub(super) fn register(
     });
     reg_ctx(loader, state, count, "java/util/Collections", "sort", "(Ljava/util/List;)V", |loader, state, rt, args| {
         let handle = recv_handle(args)?;
-        let mut values = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        let mut values = lock(state).collections.lists.get(&handle.0).cloned().unwrap_or_default();
         sort_values_by_comparator(loader, state, rt, &mut values, JValue::Null)?;
-        lock(state).lists.insert(handle.0, values);
+        lock(state).collections.lists.insert(handle.0, values);
         Ok(None)
     });
     reg_ctx(loader, state, count, "java/util/Collections", "sort", "(Ljava/util/List;Ljava/util/Comparator;)V", |loader, state, rt, args| {
         let handle = recv_handle(args)?;
         let comparator = args.get(1).copied().unwrap_or(JValue::Null);
-        let mut values = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        let mut values = lock(state).collections.lists.get(&handle.0).cloned().unwrap_or_default();
         sort_values_by_comparator(loader, state, rt, &mut values, comparator)?;
-        lock(state).lists.insert(handle.0, values);
+        lock(state).collections.lists.insert(handle.0, values);
         Ok(None)
     });
     reg(loader, state, count, "java/util/Collections", "reverse", "(Ljava/util/List;)V", |state, _, args| {
         let handle = recv_handle(args)?;
-        if let Some(list) = lock(state).lists.get_mut(&handle.0) {
+        if let Some(list) = lock(state).collections.lists.get_mut(&handle.0) {
             list.reverse();
         }
         Ok(None)
@@ -328,7 +328,7 @@ pub(super) fn register(
         let handle = recv_handle(args)?;
         let i = i32_arg(args, 1)?;
         let j = i32_arg(args, 2)?;
-        if let Some(list) = lock(state).lists.get_mut(&handle.0) {
+        if let Some(list) = lock(state).collections.lists.get_mut(&handle.0) {
             let (Ok(i), Ok(j)) = (usize::try_from(i), usize::try_from(j)) else { return Err("swap index out of bounds".to_owned()); };
             if i >= list.len() || j >= list.len() {
                 return Err("swap index out of bounds".to_owned());
@@ -348,16 +348,16 @@ pub(super) fn register(
         }
         let mut st = lock(state);
         let mut changed = false;
-        if st.sets.contains_key(&handle.0) {
+        if st.collections.sets.contains_key(&handle.0) {
             for value in additions {
-                if !st.sets[&handle.0].iter().any(|v| item_stack_set::equals(rt, &st, handle, *v, value)) {
-                    st.sets.entry(handle.0).or_default().push(value);
+                if !st.collections.sets[&handle.0].iter().any(|v| item_stack_set::equals(rt, &st, handle, *v, value)) {
+                    st.collections.sets.entry(handle.0).or_default().push(value);
                     changed = true;
                 }
             }
         } else {
             changed = !additions.is_empty();
-            st.lists.entry(handle.0).or_default().extend(additions);
+            st.collections.lists.entry(handle.0).or_default().extend(additions);
         }
         Ok(Some(JValue::I32(i32::from(changed))))
     });

@@ -10,6 +10,12 @@ use crate::classloader::{
     SHIM_CLASS_DATA_COMPONENT_BUILDER, SHIM_CLASS_DATA_COMPONENT_SIMPLE_TYPE,
 };
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) data_components: HashMap<i32, String>,
+}
+
 const TYPE: &str = "net/minecraft/core/component/DataComponentType";
 const COMPONENTS: &str = "net/minecraft/core/component/DataComponents";
 const BUILDER: &str = "net/minecraft/core/component/DataComponentType$Builder";
@@ -101,7 +107,7 @@ pub(super) fn alloc_data_component(
     name: &str,
 ) -> JValue {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_DATA_COMPONENT, 0);
-    state.data_components.insert(handle.0, name.to_owned());
+    state.data_component_type.data_components.insert(handle.0, name.to_owned());
     JValue::Ref(handle)
 }
 
@@ -318,7 +324,7 @@ mod tests {
         let buf = f.rt.heap.alloc_instance(SHIM_CLASS_BYTE_BUF, 0);
         let value = JValue::Ref(f.rt.heap.alloc_string("ore"));
         stream_encode(&mut f.loader, &f.state, &mut f.rt, stream, buf, value).unwrap();
-        assert_eq!(lock(&f.state).byte_bufs[&buf.0].data.as_slice(), b"\x03ore");
+        assert_eq!(lock(&f.state).byte_buf.byte_bufs[&buf.0].data.as_slice(), b"\x03ore");
         let decoded = stream_decode(&mut f.loader, &f.state, &mut f.rt, stream, buf).unwrap();
         assert_eq!(heap_string(&f.rt, decoded).unwrap(), "ore");
     }
@@ -342,7 +348,7 @@ mod tests {
         let handle = derived.as_ref().unwrap();
         let state = lock(&f.state);
         assert!(
-            matches!(state.stream_codecs.get(&handle.0), Some(StreamCodecData::FromCodec(inner)) if *inner == codec.as_ref().unwrap().0)
+            matches!(state.codecs.stream_codecs.get(&handle.0), Some(StreamCodecData::FromCodec(inner)) if *inner == codec.as_ref().unwrap().0)
         );
         assert_eq!(
             object_prop_get(&state, handle, "with_registries"),

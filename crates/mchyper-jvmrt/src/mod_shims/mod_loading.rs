@@ -4,11 +4,20 @@ use super::*;
 use crate::mod_shims::futures::alloc_completed_future;
 use crate::mod_shims::item_stack::empty_item_stack;
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) event_bus_listeners: HashMap<i32, Vec<JValue>>,
+    pub(super) minecraft_objects: HashMap<String, JValue>,
+    pub(super) mod_list: Option<JValue>,
+    pub(super) distributions: [Option<ObjHandle>; 2],
+}
+
 pub(super) fn distribution(st: &mut ShimState, rt: &mut McRuntime, ordinal: usize) -> JValue {
-    let handle = *st.distributions[ordinal].get_or_insert_with(|| {
+    let handle = *st.mod_loading.distributions[ordinal].get_or_insert_with(|| {
         rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_DIST, 0)
     });
-    st.enums.entry(handle.0).or_insert_with(|| {
+    st.objects.enums.entry(handle.0).or_insert_with(|| {
         (["CLIENT", "DEDICATED_SERVER"][ordinal].to_owned(), ordinal as i32)
     });
     JValue::Ref(handle)
@@ -21,15 +30,15 @@ pub(super) fn register(
 ) {
     reg(loader, state, count, "net/neoforged/fml/ModList", "get", "()Lnet/neoforged/fml/ModList;", |state, rt, _| {
         let mut st = lock(state);
-        if st.mod_list.is_none() {
+        if st.mod_loading.mod_list.is_none() {
             let handle = rt.heap.alloc_instance(SHIM_CLASS_MOD_LIST, 0);
-            st.mod_list = Some(JValue::Ref(handle));
+            st.mod_loading.mod_list = Some(JValue::Ref(handle));
         }
-        Ok(Some(st.mod_list.unwrap_or(JValue::Null)))
+        Ok(Some(st.mod_loading.mod_list.unwrap_or(JValue::Null)))
     });
     reg(loader, state, count, "net/neoforged/fml/ModList", "getAllScanData", "()Ljava/util/List;", |state, rt, _| {
         let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-        lock(state).lists.insert(list.0, Vec::new());
+        lock(state).collections.lists.insert(list.0, Vec::new());
         Ok(Some(JValue::Ref(list)))
     });
     reg(loader, state, count, "net/neoforged/fml/ModList", "getModFileById", "(Ljava/lang/String;)Lnet/neoforged/neoforgespi/language/IModFileInfo;", |_, rt, _| {
@@ -43,7 +52,7 @@ pub(super) fn register(
     });
     reg(loader, state, count, "net/neoforged/neoforgespi/language/ModFileScanData", "getAnnotations", "()Ljava/util/Set;", |state, rt, _| {
         let set = rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
-        lock(state).sets.insert(set.0, Vec::new());
+        lock(state).collections.sets.insert(set.0, Vec::new());
         Ok(Some(JValue::Ref(set)))
     });
     for (field, relative) in [
@@ -88,7 +97,7 @@ pub(super) fn register(
     reg(loader, state, count, "net/neoforged/bus/api/IEventBus", "addListener", "(Ljava/util/function/Consumer;)V", |state, _, args| {
         let handle = recv_handle(args)?;
         let listener = args.get(1).copied().unwrap_or(JValue::Null);
-        lock(state).event_bus_listeners.entry(handle.0).or_default().push(listener);
+        lock(state).mod_loading.event_bus_listeners.entry(handle.0).or_default().push(listener);
         Ok(None)
     });
     for (desc, idx) in [
@@ -103,14 +112,14 @@ pub(super) fn register(
         reg(loader, state, count, "net/neoforged/bus/api/IEventBus", "addListener", desc, move |state, _, args| {
             let handle = recv_handle(args)?;
             let listener = args.get(idx).copied().unwrap_or(JValue::Null);
-            lock(state).event_bus_listeners.entry(handle.0).or_default().push(listener);
+            lock(state).mod_loading.event_bus_listeners.entry(handle.0).or_default().push(listener);
             Ok(None)
         });
     }
     reg(loader, state, count, "net/neoforged/bus/api/IEventBus", "register", "(Ljava/lang/Object;)V", |state, _, args| {
         let handle = recv_handle(args)?;
         let listener = args.get(1).copied().unwrap_or(JValue::Null);
-        lock(state).event_bus_listeners.entry(handle.0).or_default().push(listener);
+        lock(state).mod_loading.event_bus_listeners.entry(handle.0).or_default().push(listener);
         Ok(None)
     });
     reg(loader, state, count, "net/neoforged/bus/api/IEventBus", "post", "(Lnet/neoforged/bus/api/Event;)Lnet/neoforged/bus/api/Event;", |_, _, args| {
@@ -130,7 +139,7 @@ pub(super) fn register(
     reg(loader, state, count, "net/neoforged/neoforge/network/handling/IPayloadContext", "level", "()Lnet/minecraft/world/level/Level;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let mut st = lock(state);
-        let level = st.minecraft_objects.get("player_level").copied().unwrap_or_else(|| { let h = rt.heap.alloc_instance(crate::heap::CLASS_LEVEL, 0); st.minecraft_objects.insert("player_level".to_owned(), JValue::Ref(h)); JValue::Ref(h) });
+        let level = st.mod_loading.minecraft_objects.get("player_level").copied().unwrap_or_else(|| { let h = rt.heap.alloc_instance(crate::heap::CLASS_LEVEL, 0); st.mod_loading.minecraft_objects.insert("player_level".to_owned(), JValue::Ref(h)); JValue::Ref(h) });
         st.object_props.entry(handle.0).or_default().insert("level".to_owned(), level);
         Ok(Some(level))
     });
@@ -160,7 +169,7 @@ pub(super) fn register(
             if !is_null_value(existing) { return Ok(Some(existing)); }
             let bus = rt.heap.alloc_instance(SHIM_CLASS_EVENT_BUS, 0);
             let mut st = lock(state);
-            st.event_bus_listeners.entry(bus.0).or_default();
+            st.mod_loading.event_bus_listeners.entry(bus.0).or_default();
             st.object_props.entry(handle.0).or_default().insert("event_bus".to_owned(), JValue::Ref(bus));
             Ok(Some(JValue::Ref(bus)))
         });
@@ -185,7 +194,7 @@ pub(super) fn register(
             Arc::new(move |rt| {
                 let handle = rt.heap.alloc_instance(crate::classloader::SHIM_CLASS_CONFIG_TYPE, 0);
                 let mut st = lock(&captured);
-                st.enums.insert(handle.0, (field_owned.clone(), ordinal as i32));
+                st.objects.enums.insert(handle.0, (field_owned.clone(), ordinal as i32));
                 st.object_props.entry(handle.0).or_default().insert(
                     "enum_name".to_owned(),
                     JValue::Ref(rt.heap.alloc_string(field_owned.clone())),
@@ -196,7 +205,7 @@ pub(super) fn register(
     }
     reg(loader, state, count, config_type, "ordinal", "()I", |state, _, args| {
         let handle = recv_handle(args)?;
-        let ordinal = lock(state).enums.get(&handle.0).ok_or("unknown config type")?.1;
+        let ordinal = lock(state).objects.enums.get(&handle.0).ok_or("unknown config type")?.1;
         Ok(Some(JValue::I32(ordinal)))
     });
     reg_ctx(loader, state, count, config_type, "values", "()[Lnet/neoforged/fml/config/ModConfig$Type;", move |loader, _, rt, _| {
@@ -220,7 +229,7 @@ pub(super) fn register(
                 .unwrap_or_else(|| "mod".to_owned());
             let is_server = config_type
                 .as_ref()
-                .and_then(|config_handle| st.enums.get(&config_handle.0).map(|(name, _)| name.clone()))
+                .and_then(|config_handle| st.objects.enums.get(&config_handle.0).map(|(name, _)| name.clone()))
                 .as_deref()
                 == Some("SERVER");
             (mod_id, is_server)
@@ -243,7 +252,7 @@ pub(super) fn register(
             let st = lock(state);
             config_type
                 .as_ref()
-                .and_then(|config_handle| st.enums.get(&config_handle.0).map(|(name, _)| name.clone()))
+                .and_then(|config_handle| st.objects.enums.get(&config_handle.0).map(|(name, _)| name.clone()))
                 .as_deref()
                 == Some("SERVER")
         };
@@ -281,13 +290,13 @@ pub(super) fn register(
     for (method, ordinal) in [("isClient", 0), ("isDedicatedServer", 1)] {
         reg(loader, state, count, dist, method, "()Z", move |state, _, args| {
             let handle = recv_handle(args)?;
-            let matches = lock(state).distributions[ordinal] == Some(handle);
+            let matches = lock(state).mod_loading.distributions[ordinal] == Some(handle);
             Ok(Some(JValue::I32(i32::from(matches))))
         });
     }
     reg(loader, state, count, dist, "ordinal", "()I", |state, _, args| {
         let handle = recv_handle(args)?;
-        let ordinal = lock(state).enums.get(&handle.0).ok_or("missing distribution".to_owned())?.1;
+        let ordinal = lock(state).objects.enums.get(&handle.0).ok_or("missing distribution".to_owned())?.1;
         Ok(Some(JValue::I32(ordinal)))
     });
     reg(loader, state, count, "net/neoforged/fml/loading/FMLLoader", "getDist", "()Lnet/neoforged/api/distmarker/Dist;", |state, rt, _| {
@@ -327,14 +336,14 @@ pub(super) fn register(
                     return Ok(None);
                 }
                 let existing = object_prop_get(&lock(state), handle, "event_data");
-                let map = existing.as_ref().and_then(|h| lock(state).maps.get(&h.0).cloned()).unwrap_or_default();
+                let map = existing.as_ref().and_then(|h| lock(state).collections.maps.get(&h.0).cloned()).unwrap_or_default();
                 if let Some(value) = map.get(method).copied() {
                     return Ok(Some(value));
                 }
                 match method {
                     "getLevel" => {
                         let mut st = lock(state);
-                        let level = st.minecraft_objects.get("player_level").copied().unwrap_or_else(|| { let h = rt.heap.alloc_instance(crate::heap::CLASS_LEVEL, 0); st.minecraft_objects.insert("player_level".to_owned(), JValue::Ref(h)); JValue::Ref(h) });
+                        let level = st.mod_loading.minecraft_objects.get("player_level").copied().unwrap_or_else(|| { let h = rt.heap.alloc_instance(crate::heap::CLASS_LEVEL, 0); st.mod_loading.minecraft_objects.insert("player_level".to_owned(), JValue::Ref(h)); JValue::Ref(h) });
                         Ok(Some(level))
                     }
                     "getEntity" => {
@@ -360,7 +369,7 @@ pub(super) fn register(
         let existing = object_prop_get(&lock(state), handle, "flow");
         if !is_null_value(existing) { return Ok(Some(existing)); }
         let out = rt.heap.alloc_instance(ClassId::OBJECT, 0);
-        lock(state).enums.insert(out.0, ("CLIENTBOUND".to_owned(), 0));
+        lock(state).objects.enums.insert(out.0, ("CLIENTBOUND".to_owned(), 0));
         set_object_prop(&mut lock(state), handle, "flow", JValue::Ref(out));
         Ok(Some(JValue::Ref(out)))
     });
@@ -416,12 +425,12 @@ pub(super) fn register(
                 return Ok(None);
             }
             let existing = object_prop_get(&lock(state), handle, "event_data");
-            let map = existing.as_ref().and_then(|h| lock(state).maps.get(&h.0).cloned()).unwrap_or_default();
+            let map = existing.as_ref().and_then(|h| lock(state).collections.maps.get(&h.0).cloned()).unwrap_or_default();
             if let Some(value) = map.get(&method_owned).copied() { return Ok(Some(value)); }
             let value = match method_owned.as_str() {
                 "getDrops" | "getToolTip" => {
                     let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-                    lock(state).lists.insert(list.0, Vec::new());
+                    lock(state).collections.lists.insert(list.0, Vec::new());
                     JValue::Ref(list)
                 }
                 "getItemStack" => { let mut st = lock(state); empty_item_stack(rt, &mut st) }

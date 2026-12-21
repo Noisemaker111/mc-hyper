@@ -4,6 +4,23 @@ use super::*;
 use crate::mod_shims::collection_utils::sort_values_by_comparator;
 use crate::mod_shims::streams::alloc_stream;
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) lists: HashMap<i32, Vec<JValue>>,
+    pub(super) iterators: HashMap<i32, (Vec<JValue>, usize)>,
+    pub(super) maps: HashMap<i32, HashMap<String, JValue>>,
+    /// Preserves the exact original JVM `JValue` key object for every entry
+    /// inserted into `maps[handle]`, so `keySet()`/`entrySet()`/`forEach()`
+    /// maintain exact JVM reference identity (`==`) for enums, `Direction`,
+    /// `Block`, `ResourceLocation`, etc.
+    pub(super) map_keys: HashMap<i32, HashMap<String, JValue>>,
+    pub(super) map_order: HashMap<i32, MapOrder>,
+    pub(super) sets: HashMap<i32, Vec<JValue>>,
+    pub(super) map_entries: HashMap<i32, (JValue, JValue)>,
+    pub(super) iterator_sources: HashMap<i32, i32>,
+}
+
 pub(super) fn alloc_map_entry(
     rt: &mut McRuntime,
     state: &mut ShimState,
@@ -11,7 +28,7 @@ pub(super) fn alloc_map_entry(
     value: JValue,
 ) -> JValue {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_MAP_ENTRY, 0);
-    state.map_entries.insert(handle.0, (key, value));
+    state.collections.map_entries.insert(handle.0, (key, value));
     JValue::Ref(handle)
 }
 
@@ -21,7 +38,7 @@ pub(super) fn alloc_immutable_list(
     items: Vec<JValue>,
 ) -> JValue {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_LIST, 0);
-    state.lists.insert(handle.0, items);
+    state.collections.lists.insert(handle.0, items);
     JValue::Ref(handle)
 }
 
@@ -31,7 +48,7 @@ pub(super) fn alloc_immutable_set(
     items: Vec<JValue>,
 ) -> JValue {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_SET, 0);
-    state.sets.insert(handle.0, items);
+    state.collections.sets.insert(handle.0, items);
     JValue::Ref(handle)
 }
 
@@ -41,7 +58,7 @@ pub(super) fn alloc_hash_set(
     items: Vec<JValue>,
 ) -> JValue {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
-    state.sets.insert(handle.0, items);
+    state.collections.sets.insert(handle.0, items);
     JValue::Ref(handle)
 }
 
@@ -57,10 +74,10 @@ pub(super) fn extract_collection_items(
     {
         let st = lock(state);
         if let Some(items) = st
-            .lists
+            .collections.lists
             .get(&h.0)
-            .or_else(|| st.sets.get(&h.0))
-            .or_else(|| st.containers.get(&h.0))
+            .or_else(|| st.collections.sets.get(&h.0))
+            .or_else(|| st.entities.containers.get(&h.0))
         {
             return items.clone();
         }
@@ -80,19 +97,19 @@ pub(super) fn extract_collection_items(
 
 pub(super) fn list_values(state: &ShimState, handle: ObjHandle) -> Vec<JValue> {
     state
-        .lists
+        .collections.lists
         .get(&handle.0)
         .cloned()
-        .or_else(|| state.containers.get(&handle.0).cloned())
+        .or_else(|| state.entities.containers.get(&handle.0).cloned())
         .unwrap_or_default()
 }
 
 pub(super) fn set_values(state: &ShimState, handle: ObjHandle) -> Vec<JValue> {
-    state.sets.get(&handle.0).cloned().unwrap_or_default()
+    state.collections.sets.get(&handle.0).cloned().unwrap_or_default()
 }
 
 pub(super) fn map_string_values(state: &ShimState, handle: ObjHandle) -> HashMap<String, JValue> {
-    state.maps.get(&handle.0).cloned().unwrap_or_default()
+    state.collections.maps.get(&handle.0).cloned().unwrap_or_default()
 }
 
 // Sources initialized by library bytecode do not have a shim backing store.
@@ -161,8 +178,8 @@ pub(super) struct MapOrder {
 }
 
 pub(super) fn note_key(st: &mut ShimState, handle: ObjHandle, key: &str) {
-    if st.maps.get(&handle.0).is_some_and(|m| m.contains_key(key)) { return; }
-    if let Some(order) = st.map_order.get_mut(&handle.0) {
+    if st.collections.maps.get(&handle.0).is_some_and(|m| m.contains_key(key)) { return; }
+    if let Some(order) = st.collections.map_order.get_mut(&handle.0) {
         order.entries.push(key.to_owned());
         if order.entries.len() > order.capacity * 3 / 4 {
             order.capacity *= 2;
@@ -171,7 +188,7 @@ pub(super) fn note_key(st: &mut ShimState, handle: ObjHandle, key: &str) {
 }
 
 pub(super) fn ordered_keys(st: &ShimState, handle: ObjHandle, map: &HashMap<String, JValue>) -> Vec<String> {
-    if let Some(order) = st.map_order.get(&handle.0)
+    if let Some(order) = st.collections.map_order.get(&handle.0)
         && order.entries.len() == map.len()
         && order.entries.iter().all(|k| map.contains_key(k))
     {
@@ -199,7 +216,7 @@ pub(super) fn map_key_values_for(
     map: &HashMap<String, JValue>,
 ) -> Vec<JValue> {
     let keys = ordered_keys(state, handle, map);
-    let preserved = state.map_keys.get(&handle.0).cloned();
+    let preserved = state.collections.map_keys.get(&handle.0).cloned();
     keys.iter()
         .map(|key| {
             preserved
@@ -217,7 +234,7 @@ pub(super) fn map_entry_values_for(
     map: &HashMap<String, JValue>,
 ) -> Vec<JValue> {
     let pairs = ordered_keys(state, handle, map).into_iter().map(|k| (k.clone(), map[&k]));
-    let preserved = state.map_keys.get(&handle.0).cloned();
+    let preserved = state.collections.map_keys.get(&handle.0).cloned();
     let mut out = Vec::with_capacity(map.len());
     for (key, value) in pairs {
         let decoded = preserved
@@ -243,7 +260,7 @@ pub(super) fn register(
             let index = i32_arg(args, 1)?;
             let value = *args.get(2).ok_or_else(|| "missing list element".to_owned())?;
             let mut st = lock(state);
-            let list = st.lists.get_mut(&handle.0).ok_or_else(|| "indexed add on non-list".to_owned())?;
+            let list = st.collections.lists.get_mut(&handle.0).ok_or_else(|| "indexed add on non-list".to_owned())?;
             if index < 0 || index as usize > list.len() {
                 drop(st);
                 return Err(loader.implicit_exception("java/lang/IndexOutOfBoundsException", rt));
@@ -261,18 +278,18 @@ pub(super) fn register(
     ] {
         reg(loader, state, count, owner, "<init>", "()V", |state, _, args| {
             let handle = recv_handle(args)?;
-            lock(state).lists.insert(handle.0, Vec::new());
+            lock(state).collections.lists.insert(handle.0, Vec::new());
             Ok(None)
         });
         reg(loader, state, count, owner, "<init>", "(I)V", |state, _, args| {
             let handle = recv_handle(args)?;
-            lock(state).lists.insert(handle.0, Vec::new());
+            lock(state).collections.lists.insert(handle.0, Vec::new());
             Ok(None)
         });
         reg(loader, state, count, owner, "add", "(Ljava/lang/Object;)Z", |state, _, args| {
             let handle = recv_handle(args)?;
             let value = args.get(1).copied().unwrap_or(JValue::Null);
-            lock(state).lists.entry(handle.0).or_default().push(value);
+            lock(state).collections.lists.entry(handle.0).or_default().push(value);
             Ok(Some(JValue::I32(1)))
         });
         reg_ctx(loader, state, count, owner, "addAll", "(Ljava/util/Collection;)Z", |loader, state, rt, args| {
@@ -280,14 +297,14 @@ pub(super) fn register(
             let source = args.get(1).copied().unwrap_or(JValue::Null);
             let additions = extract_collection_items(loader, state, rt, source);
             let changed = !additions.is_empty();
-            lock(state).lists.entry(handle.0).or_default().extend(additions);
+            lock(state).collections.lists.entry(handle.0).or_default().extend(additions);
             Ok(Some(JValue::I32(i32::from(changed))))
         });
         reg_ctx(loader, state, count, owner, "get", "(I)Ljava/lang/Object;", |loader, state, rt, args| {
             let handle = recv_handle(args)?;
             let index = i32_arg(args, 1)?;
             let st = lock(state);
-            let list = st.lists.get(&handle.0).ok_or_else(|| "get on non-list".to_owned())?;
+            let list = st.collections.lists.get(&handle.0).ok_or_else(|| "get on non-list".to_owned())?;
             usize::try_from(index).ok().and_then(|i| list.get(i))
                 .copied()
                 .ok_or_else(|| loader.implicit_exception("java/lang/IndexOutOfBoundsException", rt))
@@ -298,7 +315,7 @@ pub(super) fn register(
             let index = i32_arg(args, 1)?;
             let value = args.get(2).copied().unwrap_or(JValue::Null);
             let mut st = lock(state);
-            let list = st.lists.get_mut(&handle.0).ok_or_else(|| "set on non-list".to_owned())?;
+            let list = st.collections.lists.get_mut(&handle.0).ok_or_else(|| "set on non-list".to_owned())?;
             let slot = usize::try_from(index).ok().and_then(|i| list.get_mut(i))
                 .ok_or_else(|| loader.implicit_exception("java/lang/IndexOutOfBoundsException", rt))?;
             let old = *slot;
@@ -311,31 +328,31 @@ pub(super) fn register(
             let to = i32_arg(args, 2)?;
             let items = {
                 let st = lock(state);
-                let list = st.lists.get(&handle.0).cloned().unwrap_or_default();
+                let list = st.collections.lists.get(&handle.0).cloned().unwrap_or_default();
                 let len = list.len();
                 let lo = usize::try_from(from).unwrap_or(0).min(len);
                 let hi = usize::try_from(to).unwrap_or(lo).clamp(lo, len);
                 list[lo..hi].to_vec()
             };
             let out = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-            lock(state).lists.insert(out.0, items);
+            lock(state).collections.lists.insert(out.0, items);
             Ok(Some(JValue::Ref(out)))
         });
         reg(loader, state, count, owner, "size", "()I", |state, _, args| {
             let handle = recv_handle(args)?;
-            let size = lock(state).lists.get(&handle.0).map_or(0, Vec::len);
+            let size = lock(state).collections.lists.get(&handle.0).map_or(0, Vec::len);
             Ok(Some(JValue::I32(size as i32)))
         });
         reg(loader, state, count, owner, "isEmpty", "()Z", |state, _, args| {
             let handle = recv_handle(args)?;
-            let empty = lock(state).lists.get(&handle.0).is_none_or(Vec::is_empty);
+            let empty = lock(state).collections.lists.get(&handle.0).is_none_or(Vec::is_empty);
             Ok(Some(JValue::I32(i32::from(empty))))
         });
         reg(loader, state, count, owner, "contains", "(Ljava/lang/Object;)Z", |state, rt, args| {
             let handle = recv_handle(args)?;
             let needle = args.get(1).copied().unwrap_or(JValue::Null);
             let st = lock(state);
-            let found = st.lists.get(&handle.0).is_some_and(|list| {
+            let found = st.collections.lists.get(&handle.0).is_some_and(|list| {
                 list.iter().any(|value| values_equal(rt, &st, *value, needle))
             });
             Ok(Some(JValue::I32(i32::from(found))))
@@ -343,7 +360,7 @@ pub(super) fn register(
         reg(loader, state, count, owner, "clear", "()V", |state, _, args| {
             let handle = recv_handle(args)?;
             let mut st = lock(state);
-            if let Some(list) = st.lists.get_mut(&handle.0) {
+            if let Some(list) = st.collections.lists.get_mut(&handle.0) {
                 list.clear();
             }
             Ok(None)
@@ -352,7 +369,7 @@ pub(super) fn register(
             let handle = recv_handle(args)?;
             let index = i32_arg(args, 1)?;
             let mut st = lock(state);
-            let list = st.lists.get_mut(&handle.0).ok_or_else(|| "remove on non-list".to_owned())?;
+            let list = st.collections.lists.get_mut(&handle.0).ok_or_else(|| "remove on non-list".to_owned())?;
             let idx = usize::try_from(index).map_err(|_| format!("list index {index} out of bounds"))?;
             if idx >= list.len() {
                 return Err(format!("list index {index} out of bounds"));
@@ -361,28 +378,28 @@ pub(super) fn register(
         });
         reg(loader, state, count, owner, "iterator", "()Ljava/util/Iterator;", |state, rt, args| {
             let handle = recv_handle(args)?;
-            let snapshot = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+            let snapshot = lock(state).collections.lists.get(&handle.0).cloned().unwrap_or_default();
             let iter_handle = rt.heap.alloc_instance(SHIM_CLASS_ITERATOR, 0);
-            lock(state).iterators.insert(iter_handle.0, (snapshot, 0));
-            lock(state).iterator_sources.insert(iter_handle.0, handle.0);
+            lock(state).collections.iterators.insert(iter_handle.0, (snapshot, 0));
+            lock(state).collections.iterator_sources.insert(iter_handle.0, handle.0);
             Ok(Some(JValue::Ref(iter_handle)))
         });
         reg(loader, state, count, owner, "listIterator", "()Ljava/util/ListIterator;", |state, rt, args| {
             let handle = recv_handle(args)?;
-            let snapshot = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+            let snapshot = lock(state).collections.lists.get(&handle.0).cloned().unwrap_or_default();
             let iter_handle = rt.heap.alloc_instance(SHIM_CLASS_ITERATOR, 0);
-            lock(state).iterators.insert(iter_handle.0, (snapshot, 0));
-            lock(state).iterator_sources.insert(iter_handle.0, handle.0);
+            lock(state).collections.iterators.insert(iter_handle.0, (snapshot, 0));
+            lock(state).collections.iterator_sources.insert(iter_handle.0, handle.0);
             Ok(Some(JValue::Ref(iter_handle)))
         });
         reg(loader, state, count, owner, "listIterator", "(I)Ljava/util/ListIterator;", |state, rt, args| {
             let handle = recv_handle(args)?;
             let start = i32_arg(args, 1)?.max(0) as usize;
-            let snapshot = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+            let snapshot = lock(state).collections.lists.get(&handle.0).cloned().unwrap_or_default();
             let cursor = start.min(snapshot.len());
             let iter_handle = rt.heap.alloc_instance(SHIM_CLASS_ITERATOR, 0);
-            lock(state).iterators.insert(iter_handle.0, (snapshot, cursor));
-            lock(state).iterator_sources.insert(iter_handle.0, handle.0);
+            lock(state).collections.iterators.insert(iter_handle.0, (snapshot, cursor));
+            lock(state).collections.iterator_sources.insert(iter_handle.0, handle.0);
             Ok(Some(JValue::Ref(iter_handle)))
         });
     }
@@ -391,11 +408,11 @@ pub(super) fn register(
         reg_ctx(loader, state, count, owner, "indexOf", "(Ljava/lang/Object;)I", |loader, state, rt, args| {
             let handle = recv_handle(args)?;
             let needle = *args.get(1).ok_or_else(|| "indexOf missing argument".to_owned())?;
-            let len = lock(state).lists.get(&handle.0).ok_or_else(|| "indexOf on non-list".to_owned())?.len();
+            let len = lock(state).collections.lists.get(&handle.0).ok_or_else(|| "indexOf on non-list".to_owned())?.len();
             for index in 0..len {
                 // Release the lock before equals. It can re-enter the list and
                 // replace a later element, which the next comparison must see.
-                let item = lock(state).lists.get(&handle.0)
+                let item = lock(state).collections.lists.get(&handle.0)
                     .and_then(|list| list.get(index)).copied().unwrap_or(JValue::Null);
                 let matched = if is_null_value(needle) {
                     is_null_value(item)
@@ -416,13 +433,13 @@ pub(super) fn register(
         reg(loader, state, count, iter_owner, "hasNext", "()Z", |state, _, args| {
             let handle = recv_handle(args)?;
             let st = lock(state);
-            let has = st.iterators.get(&handle.0).is_some_and(|(items, cursor)| *cursor < items.len());
+            let has = st.collections.iterators.get(&handle.0).is_some_and(|(items, cursor)| *cursor < items.len());
             Ok(Some(JValue::I32(i32::from(has))))
         });
         reg_ctx(loader, state, count, iter_owner, "next", "()Ljava/lang/Object;", |loader, state, rt, args| {
             let handle = recv_handle(args)?;
             let mut st = lock(state);
-            let entry = st.iterators.get_mut(&handle.0).ok_or_else(|| "next on non-iterator".to_owned())?;
+            let entry = st.collections.iterators.get_mut(&handle.0).ok_or_else(|| "next on non-iterator".to_owned())?;
             let value = entry.0.get(entry.1).copied().ok_or_else(|| loader.implicit_exception("java/util/NoSuchElementException", rt))?;
             entry.1 += 1;
             if st.services.iterators.contains(&handle.0) {
@@ -435,13 +452,13 @@ pub(super) fn register(
     reg(loader, state, count, "java/util/ListIterator", "hasPrevious", "()Z", |state, _, args| {
         let handle = recv_handle(args)?;
         let st = lock(state);
-        let has = st.iterators.get(&handle.0).is_some_and(|(_, cursor)| *cursor > 0);
+        let has = st.collections.iterators.get(&handle.0).is_some_and(|(_, cursor)| *cursor > 0);
         Ok(Some(JValue::I32(i32::from(has))))
     });
     reg_ctx(loader, state, count, "java/util/ListIterator", "previous", "()Ljava/lang/Object;", |loader, state, rt, args| {
         let handle = recv_handle(args)?;
         let mut st = lock(state);
-        let entry = st.iterators.get_mut(&handle.0).ok_or_else(|| "previous on non-iterator".to_owned())?;
+        let entry = st.collections.iterators.get_mut(&handle.0).ok_or_else(|| "previous on non-iterator".to_owned())?;
         if entry.1 == 0 {
             return Err(loader.implicit_exception("java/util/NoSuchElementException", rt));
         }
@@ -451,19 +468,19 @@ pub(super) fn register(
     });
     reg(loader, state, count, "java/util/ListIterator", "nextIndex", "()I", |state, _, args| {
         let handle = recv_handle(args)?;
-        let idx = lock(state).iterators.get(&handle.0).map_or(0, |(_, cursor)| *cursor as i32);
+        let idx = lock(state).collections.iterators.get(&handle.0).map_or(0, |(_, cursor)| *cursor as i32);
         Ok(Some(JValue::I32(idx)))
     });
     reg(loader, state, count, "java/util/ListIterator", "previousIndex", "()I", |state, _, args| {
         let handle = recv_handle(args)?;
-        let idx = lock(state).iterators.get(&handle.0).map_or(-1, |(_, cursor)| *cursor as i32 - 1);
+        let idx = lock(state).collections.iterators.get(&handle.0).map_or(-1, |(_, cursor)| *cursor as i32 - 1);
         Ok(Some(JValue::I32(idx)))
     });
     // ---- Shim Pack #2: java/util/HashSet & Set ----
     for owner in ["java/util/HashSet", "java/util/Set"] {
         reg(loader, state, count, owner, "<init>", "()V", |state, _, args| {
             let handle = recv_handle(args)?;
-            lock(state).sets.insert(handle.0, Vec::new());
+            lock(state).collections.sets.insert(handle.0, Vec::new());
             Ok(None)
         });
         reg(loader, state, count, owner, "add", "(Ljava/lang/Object;)Z", |state, rt, args| {
@@ -471,20 +488,20 @@ pub(super) fn register(
             let value = args.get(1).copied().unwrap_or(JValue::Null);
             let mut st = lock(state);
             let exists = st
-                .sets
+                .collections.sets
                 .get(&handle.0)
                 .is_some_and(|set| set.iter().any(|v| item_stack_set::equals(rt, &st, handle, *v, value)));
             if exists {
                 return Ok(Some(JValue::I32(0)));
             }
-            st.sets.entry(handle.0).or_default().push(value);
+            st.collections.sets.entry(handle.0).or_default().push(value);
             Ok(Some(JValue::I32(1)))
         });
         reg(loader, state, count, owner, "contains", "(Ljava/lang/Object;)Z", |state, rt, args| {
             let handle = recv_handle(args)?;
             let needle = args.get(1).copied().unwrap_or(JValue::Null);
             let st = lock(state);
-            let found = st.sets.get(&handle.0).is_some_and(|set| set.iter().any(|v| item_stack_set::equals(rt, &st, handle, *v, needle)));
+            let found = st.collections.sets.get(&handle.0).is_some_and(|set| set.iter().any(|v| item_stack_set::equals(rt, &st, handle, *v, needle)));
             Ok(Some(JValue::I32(i32::from(found))))
         });
         reg(loader, state, count, owner, "remove", "(Ljava/lang/Object;)Z", |state, rt, args| {
@@ -492,12 +509,12 @@ pub(super) fn register(
             let needle = args.get(1).copied().unwrap_or(JValue::Null);
             let mut st = lock(state);
             let pos = st
-                .sets
+                .collections.sets
                 .get(&handle.0)
                 .and_then(|set| set.iter().position(|v| item_stack_set::equals(rt, &st, handle, *v, needle)));
             match pos {
                 Some(index) => {
-                    if let Some(set) = st.sets.get_mut(&handle.0) {
+                    if let Some(set) = st.collections.sets.get_mut(&handle.0) {
                         set.remove(index);
                     }
                     Ok(Some(JValue::I32(1)))
@@ -507,28 +524,28 @@ pub(super) fn register(
         });
         reg(loader, state, count, owner, "size", "()I", |state, _, args| {
             let handle = recv_handle(args)?;
-            let size = lock(state).sets.get(&handle.0).map_or(0, Vec::len);
+            let size = lock(state).collections.sets.get(&handle.0).map_or(0, Vec::len);
             Ok(Some(JValue::I32(size as i32)))
         });
         reg(loader, state, count, owner, "isEmpty", "()Z", |state, _, args| {
             let handle = recv_handle(args)?;
-            let empty = lock(state).sets.get(&handle.0).is_none_or(Vec::is_empty);
+            let empty = lock(state).collections.sets.get(&handle.0).is_none_or(Vec::is_empty);
             Ok(Some(JValue::I32(i32::from(empty))))
         });
         reg(loader, state, count, owner, "clear", "()V", |state, _, args| {
             let handle = recv_handle(args)?;
             let mut st = lock(state);
-            if let Some(set) = st.sets.get_mut(&handle.0) {
+            if let Some(set) = st.collections.sets.get_mut(&handle.0) {
                 set.clear();
             }
             Ok(None)
         });
         reg(loader, state, count, owner, "iterator", "()Ljava/util/Iterator;", |state, rt, args| {
             let handle = recv_handle(args)?;
-            let snapshot = lock(state).sets.get(&handle.0).cloned().unwrap_or_default();
+            let snapshot = lock(state).collections.sets.get(&handle.0).cloned().unwrap_or_default();
             let iter_handle = rt.heap.alloc_instance(SHIM_CLASS_ITERATOR, 0);
-            lock(state).iterators.insert(iter_handle.0, (snapshot, 0));
-            lock(state).iterator_sources.insert(iter_handle.0, handle.0);
+            lock(state).collections.iterators.insert(iter_handle.0, (snapshot, 0));
+            lock(state).collections.iterator_sources.insert(iter_handle.0, handle.0);
             Ok(Some(JValue::Ref(iter_handle)))
         });
     }
@@ -545,9 +562,9 @@ pub(super) fn register(
             let handle = recv_handle(args)?;
             let st = lock(state);
             let items = st
-                .lists
+                .collections.lists
                 .get(&handle.0)
-                .or_else(|| st.sets.get(&handle.0))
+                .or_else(|| st.collections.sets.get(&handle.0))
                 .cloned()
                 .unwrap_or_default();
             drop(st);
@@ -558,7 +575,7 @@ pub(super) fn register(
     for owner in ["java/util/Set", "java/util/HashSet"] {
         reg(loader, state, count, owner, "stream", "()Ljava/util/stream/Stream;", |state, rt, args| {
             let handle = recv_handle(args)?;
-            let items = lock(state).sets.get(&handle.0).cloned().unwrap_or_default();
+            let items = lock(state).collections.sets.get(&handle.0).cloned().unwrap_or_default();
             let mut st = lock(state);
             Ok(Some(alloc_stream(rt, &mut st, items)))
         });
@@ -579,9 +596,9 @@ pub(super) fn register(
             let handle = recv_handle(args)?;
             let st = lock(state);
             let items = st
-                .lists
+                .collections.lists
                 .get(&handle.0)
-                .or_else(|| st.sets.get(&handle.0))
+                .or_else(|| st.collections.sets.get(&handle.0))
                 .cloned()
                 .unwrap_or_default();
             drop(st);
@@ -592,9 +609,9 @@ pub(super) fn register(
             let target = args.get(1).and_then(|v| v.as_ref());
             let st = lock(state);
             let items = st
-                .lists
+                .collections.lists
                 .get(&handle.0)
-                .or_else(|| st.sets.get(&handle.0))
+                .or_else(|| st.collections.sets.get(&handle.0))
                 .cloned()
                 .unwrap_or_default();
             drop(st);
@@ -615,7 +632,7 @@ pub(super) fn register(
     reg(loader, state, count, "java/util/EnumSet", "of", "(Ljava/lang/Enum;)Ljava/util/EnumSet;", |state, rt, args| {
         let value = args.first().copied().unwrap_or(JValue::Null);
         let set_handle = rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
-        lock(state).sets.insert(set_handle.0, vec![value]);
+        lock(state).collections.sets.insert(set_handle.0, vec![value]);
         Ok(Some(JValue::Ref(set_handle)))
     });
     reg(loader, state, count, "java/util/EnumSet", "of", "(Ljava/lang/Enum;[Ljava/lang/Enum;)Ljava/util/EnumSet;", |state, rt, args| {
@@ -627,12 +644,12 @@ pub(super) fn register(
             }
         }
         let set_handle = rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
-        lock(state).sets.insert(set_handle.0, values);
+        lock(state).collections.sets.insert(set_handle.0, values);
         Ok(Some(JValue::Ref(set_handle)))
     });
     reg(loader, state, count, "java/util/EnumSet", "noneOf", "(Ljava/lang/Class;)Ljava/util/EnumSet;", |state, rt, _| {
         let set_handle = rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
-        lock(state).sets.insert(set_handle.0, Vec::new());
+        lock(state).collections.sets.insert(set_handle.0, Vec::new());
         Ok(Some(JValue::Ref(set_handle)))
     });
     for (owner, desc) in [
@@ -642,28 +659,28 @@ pub(super) fn register(
     ] {
         reg(loader, state, count, owner, "clone", desc, |state, rt, args| {
             let handle = recv_handle(args)?;
-            let cloned = lock(state).sets.get(&handle.0).cloned().unwrap_or_default();
+            let cloned = lock(state).collections.sets.get(&handle.0).cloned().unwrap_or_default();
             let out = rt.heap.alloc_instance(SHIM_CLASS_HASH_SET, 0);
-            lock(state).sets.insert(out.0, cloned);
+            lock(state).collections.sets.insert(out.0, cloned);
             Ok(Some(JValue::Ref(out)))
         });
     }
     reg(loader, state, count, "java/util/concurrent/ConcurrentLinkedQueue", "offer", "(Ljava/lang/Object;)Z", |state, _, args| {
         let handle = recv_handle(args)?;
         let value = args.get(1).copied().unwrap_or(JValue::Null);
-        lock(state).lists.entry(handle.0).or_default().push(value);
+        lock(state).collections.lists.entry(handle.0).or_default().push(value);
         Ok(Some(JValue::I32(1)))
     });
     reg(loader, state, count, "java/util/concurrent/ConcurrentLinkedQueue", "poll", "()Ljava/lang/Object;", |state, _, args| {
         let handle = recv_handle(args)?;
         let mut st = lock(state);
-        let list = st.lists.entry(handle.0).or_default();
+        let list = st.collections.lists.entry(handle.0).or_default();
         Ok(Some(if list.is_empty() { JValue::Null } else { list.remove(0) }))
     });
     reg(loader, state, count, "java/util/concurrent/ConcurrentLinkedQueue", "peek", "()Ljava/lang/Object;", |state, _, args| {
         let handle = recv_handle(args)?;
         let st = lock(state);
-        Ok(Some(st.lists.get(&handle.0).and_then(|l| l.first().copied()).unwrap_or(JValue::Null)))
+        Ok(Some(st.collections.lists.get(&handle.0).and_then(|l| l.first().copied()).unwrap_or(JValue::Null)))
     });
 
     for owner in [
@@ -678,9 +695,9 @@ pub(super) fn register(
             let consumer = args.get(1).copied().unwrap_or(JValue::Null);
             let items = {
                 let st = lock(state);
-                let mut items = st.lists.get(&handle.0).cloned().unwrap_or_default();
+                let mut items = st.collections.lists.get(&handle.0).cloned().unwrap_or_default();
                 if items.is_empty() {
-                    items = st.sets.get(&handle.0).cloned().unwrap_or_default();
+                    items = st.collections.sets.get(&handle.0).cloned().unwrap_or_default();
                 }
                 items
             };
@@ -693,15 +710,15 @@ pub(super) fn register(
             let handle = recv_handle(args)?;
             let items = {
                 let st = lock(state);
-                let mut items = st.lists.get(&handle.0).cloned().unwrap_or_default();
+                let mut items = st.collections.lists.get(&handle.0).cloned().unwrap_or_default();
                 if items.is_empty() {
-                    items = st.sets.get(&handle.0).cloned().unwrap_or_default();
+                    items = st.collections.sets.get(&handle.0).cloned().unwrap_or_default();
                 }
                 items
             };
             let iter_handle = rt.heap.alloc_instance(SHIM_CLASS_ITERATOR, 0);
-            lock(state).iterators.insert(iter_handle.0, (items, 0));
-            lock(state).iterator_sources.insert(iter_handle.0, handle.0);
+            lock(state).collections.iterators.insert(iter_handle.0, (items, 0));
+            lock(state).collections.iterator_sources.insert(iter_handle.0, handle.0);
             Ok(Some(JValue::Ref(iter_handle)))
         });
     }
@@ -709,9 +726,9 @@ pub(super) fn register(
     reg_ctx(loader, state, count, "java/util/List", "sort", "(Ljava/util/Comparator;)V", |loader, state, rt, args| {
         let handle = recv_handle(args)?;
         let comparator = args.get(1).copied().unwrap_or(JValue::Null);
-        let mut values = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        let mut values = lock(state).collections.lists.get(&handle.0).cloned().unwrap_or_default();
         sort_values_by_comparator(loader, state, rt, &mut values, comparator)?;
-        lock(state).lists.insert(handle.0, values);
+        lock(state).collections.lists.insert(handle.0, values);
         Ok(None)
     });
     {
@@ -719,9 +736,9 @@ pub(super) fn register(
         reg_ctx(loader, state, count, owner, "sort", "(Ljava/util/Comparator;)V", |loader, state, rt, args| {
             let handle = recv_handle(args)?;
             let comparator = args.get(1).copied().unwrap_or(JValue::Null);
-            let mut values = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+            let mut values = lock(state).collections.lists.get(&handle.0).cloned().unwrap_or_default();
             sort_values_by_comparator(loader, state, rt, &mut values, comparator)?;
-            lock(state).lists.insert(handle.0, values);
+            lock(state).collections.lists.insert(handle.0, values);
             Ok(None)
         });
     }
@@ -731,18 +748,18 @@ pub(super) fn register(
             let handle = recv_handle(args)?;
             let additions = args.get(1).and_then(|v| v.as_ref()).map(|h| {
                 let st = lock(state);
-                let mut items = st.lists.get(&h.0).cloned().unwrap_or_default();
+                let mut items = st.collections.lists.get(&h.0).cloned().unwrap_or_default();
                 if items.is_empty() {
-                    items = st.sets.get(&h.0).cloned().unwrap_or_default();
+                    items = st.collections.sets.get(&h.0).cloned().unwrap_or_default();
                 }
                 items
             }).unwrap_or_default();
             let mut st = lock(state);
             let mut changed = false;
             for item in additions {
-                let exists = st.sets.get(&handle.0).is_some_and(|set| set.iter().any(|v| item_stack_set::equals(rt, &st, handle, *v, item)));
+                let exists = st.collections.sets.get(&handle.0).is_some_and(|set| set.iter().any(|v| item_stack_set::equals(rt, &st, handle, *v, item)));
                 if !exists {
-                    st.sets.entry(handle.0).or_default().push(item);
+                    st.collections.sets.entry(handle.0).or_default().push(item);
                     changed = true;
                 }
             }
@@ -752,21 +769,21 @@ pub(super) fn register(
             let handle = recv_handle(args)?;
             let removals = args.get(1).and_then(|v| v.as_ref()).map(|h| {
                 let st = lock(state);
-                let mut items = st.lists.get(&h.0).cloned().unwrap_or_default();
+                let mut items = st.collections.lists.get(&h.0).cloned().unwrap_or_default();
                 if items.is_empty() {
-                    items = st.sets.get(&h.0).cloned().unwrap_or_default();
+                    items = st.collections.sets.get(&h.0).cloned().unwrap_or_default();
                 }
                 items
             }).unwrap_or_default();
             let mut st = lock(state);
-            let before_set = st.sets.get(&handle.0).cloned().unwrap_or_default();
+            let before_set = st.collections.sets.get(&handle.0).cloned().unwrap_or_default();
             let before = before_set.len();
             let kept: Vec<JValue> = before_set
                 .into_iter()
                 .filter(|item| !removals.iter().any(|r| item_stack_set::equals(rt, &st, handle, *item, *r)))
                 .collect();
             let changed = kept.len() != before;
-            st.sets.insert(handle.0, kept);
+            st.collections.sets.insert(handle.0, kept);
             Ok(Some(JValue::I32(i32::from(changed))))
         });
         reg_ctx(loader, state, count, owner, "forEach", "(Ljava/util/function/Consumer;)V", |loader, state, rt, args| {
@@ -787,11 +804,11 @@ pub(super) fn register(
             let handle = recv_handle(args)?;
             let other = args.get(1).and_then(|v| v.as_ref());
             let st = lock(state);
-            let set = st.sets.get(&handle.0).cloned().unwrap_or_default();
+            let set = st.collections.sets.get(&handle.0).cloned().unwrap_or_default();
             let needle = other.map(|h| {
-                let mut items = st.lists.get(&h.0).cloned().unwrap_or_default();
+                let mut items = st.collections.lists.get(&h.0).cloned().unwrap_or_default();
                 if items.is_empty() {
-                    items = st.sets.get(&h.0).cloned().unwrap_or_default();
+                    items = st.collections.sets.get(&h.0).cloned().unwrap_or_default();
                 }
                 items
             }).unwrap_or_default();
@@ -827,8 +844,8 @@ pub(super) fn register(
                     loader.ensure_initialized("java/util/ImmutableCollections", rt)?;
                 }
                 let mut st = lock(state);
-                let (entries, keys, order) = if let Some(entries) = st.maps.get(&src.0) {
-                    (entries.clone(), st.map_keys.get(&src.0).cloned().unwrap_or_default(),
+                let (entries, keys, order) = if let Some(entries) = st.collections.maps.get(&src.0) {
+                    (entries.clone(), st.collections.map_keys.get(&src.0).cloned().unwrap_or_default(),
                         ordered_keys(&st, src, entries))
                 } else {
                     let mut entries = HashMap::new();
@@ -845,9 +862,9 @@ pub(super) fn register(
                     (entries, keys, order)
                 };
                 let capacity = (entries.len() * 4).div_ceil(3).max(1).next_power_of_two();
-                st.maps.insert(dest.0, entries);
-                st.map_keys.insert(dest.0, keys);
-                st.map_order.insert(dest.0, MapOrder {
+                st.collections.maps.insert(dest.0, entries);
+                st.collections.map_keys.insert(dest.0, keys);
+                st.collections.map_order.insert(dest.0, MapOrder {
                     linked: owner == "java/util/LinkedHashMap",
                     capacity: if order.is_empty() { 16 } else { capacity },
                     entries: order,
@@ -858,9 +875,9 @@ pub(super) fn register(
         reg(loader, state, count, owner, "<init>", "()V", move |state, _, args| {
             let handle = recv_handle(args)?;
             let mut st = lock(state);
-            st.maps.insert(handle.0, HashMap::new());
+            st.collections.maps.insert(handle.0, HashMap::new());
             if matches!(owner, "java/util/HashMap" | "java/util/LinkedHashMap" | "java/util/concurrent/ConcurrentHashMap") {
-                st.map_order.insert(handle.0, MapOrder {
+                st.collections.map_order.insert(handle.0, MapOrder {
                     linked: owner == "java/util/LinkedHashMap", capacity: 16, entries: Vec::new(),
                 });
             }
@@ -868,13 +885,13 @@ pub(super) fn register(
         });
         reg(loader, state, count, owner, "<init>", "(I)V", |state, _, args| {
             let handle = recv_handle(args)?;
-            lock(state).maps.insert(handle.0, HashMap::new());
+            lock(state).collections.maps.insert(handle.0, HashMap::new());
             Ok(None)
         });
         reg(loader, state, count, owner, "<init>", "(Ljava/util/Comparator;)V", |state, _, args| {
             let handle = recv_handle(args)?;
             let mut st = lock(state);
-            st.maps.insert(handle.0, HashMap::new());
+            st.collections.maps.insert(handle.0, HashMap::new());
             if let Some(cmp) = args.get(1).copied() {
                 st.object_props.entry(handle.0).or_default().insert("comparator".to_owned(), cmp);
             }
@@ -883,7 +900,7 @@ pub(super) fn register(
         if owner == "java/util/EnumMap" {
             reg(loader, state, count, owner, "<init>", "(Ljava/lang/Class;)V", |state, _, args| {
                 let handle = recv_handle(args)?;
-                lock(state).maps.insert(handle.0, HashMap::new());
+                lock(state).collections.maps.insert(handle.0, HashMap::new());
                 Ok(None)
             });
             reg(loader, state, count, owner, "put", "(Ljava/lang/Enum;Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
@@ -893,8 +910,8 @@ pub(super) fn register(
                 let mut st = lock(state);
                 let key = key_of(rt, &st, key_value);
                 note_key(&mut st, handle, &key);
-                st.map_keys.entry(handle.0).or_default().insert(key.clone(), key_value);
-                let old = st.maps.entry(handle.0).or_default().insert(key, value);
+                st.collections.map_keys.entry(handle.0).or_default().insert(key.clone(), key_value);
+                let old = st.collections.maps.entry(handle.0).or_default().insert(key, value);
                 Ok(Some(old.unwrap_or(JValue::Null)))
             });
         }
@@ -905,15 +922,15 @@ pub(super) fn register(
             let mut st = lock(state);
             let key = key_of(rt, &st, key_value);
             note_key(&mut st, handle, &key);
-            st.map_keys.entry(handle.0).or_default().insert(key.clone(), key_value);
-            let old = st.maps.entry(handle.0).or_default().insert(key, value);
+            st.collections.map_keys.entry(handle.0).or_default().insert(key.clone(), key_value);
+            let old = st.collections.maps.entry(handle.0).or_default().insert(key, value);
             Ok(Some(old.unwrap_or(JValue::Null)))
         });
         reg(loader, state, count, owner, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
             let handle = recv_handle(args)?;
             let st = lock(state);
             let key = key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null));
-            let found = st.maps.get(&handle.0).and_then(|map| map.get(&key)).copied();
+            let found = st.collections.maps.get(&handle.0).and_then(|map| map.get(&key)).copied();
             Ok(Some(found.unwrap_or(JValue::Null)))
         });
         reg(loader, state, count, owner, "getOrDefault", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
@@ -921,32 +938,32 @@ pub(super) fn register(
             let fallback = args.get(2).copied().unwrap_or(JValue::Null);
             let st = lock(state);
             let key = key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null));
-            let found = st.maps.get(&handle.0).and_then(|map| map.get(&key)).copied();
+            let found = st.collections.maps.get(&handle.0).and_then(|map| map.get(&key)).copied();
             Ok(Some(found.unwrap_or(fallback)))
         });
         reg(loader, state, count, owner, "containsKey", "(Ljava/lang/Object;)Z", |state, rt, args| {
             let handle = recv_handle(args)?;
             let st = lock(state);
             let key = key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null));
-            let found = st.maps.get(&handle.0).is_some_and(|map| map.contains_key(&key));
+            let found = st.collections.maps.get(&handle.0).is_some_and(|map| map.contains_key(&key));
             Ok(Some(JValue::I32(i32::from(found))))
         });
         reg(loader, state, count, owner, "containsValue", "(Ljava/lang/Object;)Z", |state, rt, args| {
             let handle = recv_handle(args)?;
             let needle = args.get(1).copied().unwrap_or(JValue::Null);
             let st = lock(state);
-            let found = st.maps.get(&handle.0).is_some_and(|map| map.values().any(|v| values_equal(rt, &st, *v, needle)));
+            let found = st.collections.maps.get(&handle.0).is_some_and(|map| map.values().any(|v| values_equal(rt, &st, *v, needle)));
             Ok(Some(JValue::I32(i32::from(found))))
         });
         reg(loader, state, count, owner, "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", |state, rt, args| {
             let handle = recv_handle(args)?;
             let mut st = lock(state);
             let key = key_of(rt, &st, args.get(1).copied().unwrap_or(JValue::Null));
-            if let Some(kmap) = st.map_keys.get_mut(&handle.0) {
+            if let Some(kmap) = st.collections.map_keys.get_mut(&handle.0) {
                 kmap.remove(&key);
             }
-            if let Some(order) = st.map_order.get_mut(&handle.0) { order.entries.retain(|k| k != &key); }
-            let old = st.maps.get_mut(&handle.0).and_then(|map| map.remove(&key));
+            if let Some(order) = st.collections.map_order.get_mut(&handle.0) { order.entries.retain(|k| k != &key); }
+            let old = st.collections.maps.get_mut(&handle.0).and_then(|map| map.remove(&key));
             Ok(Some(old.unwrap_or(JValue::Null)))
         });
         reg_ctx(loader, state, count, owner, "putIfAbsent", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", move |loader, state, rt, args| {
@@ -958,13 +975,13 @@ pub(super) fn register(
             }
             let mut st = lock(state);
             let key = key_of(rt, &st, key_value);
-            let existing = st.maps.get(&handle.0).and_then(|map| map.get(&key)).copied();
+            let existing = st.collections.maps.get(&handle.0).and_then(|map| map.get(&key)).copied();
             let old = match existing {
                 Some(existing) if !is_null_value(existing) => existing,
                 _ => {
                     note_key(&mut st, handle, &key);
-                    st.map_keys.entry(handle.0).or_default().insert(key.clone(), key_value);
-                    st.maps.entry(handle.0).or_default().insert(key, value);
+                    st.collections.map_keys.entry(handle.0).or_default().insert(key.clone(), key_value);
+                    st.collections.maps.entry(handle.0).or_default().insert(key, value);
                     JValue::Null
                 }
             };
@@ -979,7 +996,7 @@ pub(super) fn register(
                     let st = lock(state);
                     (
                         map_string_values(&st, h),
-                        st.map_keys.get(&h.0).cloned().unwrap_or_default(),
+                        st.collections.map_keys.get(&h.0).cloned().unwrap_or_default(),
                     )
                 })
                 .unwrap_or_default();
@@ -989,28 +1006,28 @@ pub(super) fn register(
                     note_key(&mut st, handle, &key);
                 }
             }
-            st.maps.entry(handle.0).or_default().extend(source);
-            st.map_keys.entry(handle.0).or_default().extend(source_keys);
+            st.collections.maps.entry(handle.0).or_default().extend(source);
+            st.collections.map_keys.entry(handle.0).or_default().extend(source_keys);
             Ok(None)
         });
         reg(loader, state, count, owner, "size", "()I", |state, _, args| {
             let handle = recv_handle(args)?;
-            let size = lock(state).maps.get(&handle.0).map_or(0, HashMap::len);
+            let size = lock(state).collections.maps.get(&handle.0).map_or(0, HashMap::len);
             Ok(Some(JValue::I32(size as i32)))
         });
         reg(loader, state, count, owner, "isEmpty", "()Z", |state, _, args| {
             let handle = recv_handle(args)?;
-            let empty = lock(state).maps.get(&handle.0).is_none_or(HashMap::is_empty);
+            let empty = lock(state).collections.maps.get(&handle.0).is_none_or(HashMap::is_empty);
             Ok(Some(JValue::I32(i32::from(empty))))
         });
         reg(loader, state, count, owner, "clear", "()V", |state, _, args| {
             let handle = recv_handle(args)?;
             let mut st = lock(state);
-            if let Some(map) = st.maps.get_mut(&handle.0) {
+            if let Some(map) = st.collections.maps.get_mut(&handle.0) {
                 map.clear();
-                if let Some(order) = st.map_order.get_mut(&handle.0) { order.entries.clear(); }
+                if let Some(order) = st.collections.map_order.get_mut(&handle.0) { order.entries.clear(); }
             }
-            if let Some(kmap) = st.map_keys.get_mut(&handle.0) {
+            if let Some(kmap) = st.collections.map_keys.get_mut(&handle.0) {
                 kmap.clear();
             }
             Ok(None)
@@ -1033,11 +1050,11 @@ pub(super) fn register(
             let handle = recv_handle(args)?;
             let mut st = lock(state);
             let values: Vec<JValue> = {
-                let map = st.maps.get(&handle.0).cloned().unwrap_or_default();
+                let map = st.collections.maps.get(&handle.0).cloned().unwrap_or_default();
                 ordered_keys(&st, handle, &map).into_iter().map(|k| map[&k]).collect()
             };
             let list_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-            st.lists.insert(list_handle.0, values);
+            st.collections.lists.insert(list_handle.0, values);
             Ok(Some(JValue::Ref(list_handle)))
         });
         reg_ctx(loader, state, count, owner, "forEach", "(Ljava/util/function/BiConsumer;)V", |loader, state, rt, args| {
@@ -1047,7 +1064,7 @@ pub(super) fn register(
                 let st = lock(state);
                 (
                     map_string_values(&st, handle),
-                    st.map_keys.get(&handle.0).cloned().unwrap_or_default(),
+                    st.collections.map_keys.get(&handle.0).cloned().unwrap_or_default(),
                 )
             };
             let keys = ordered_keys(&lock(state), handle, &map);
@@ -1069,7 +1086,7 @@ pub(super) fn register(
                 let st = lock(state);
                 key_of(rt, &st, key_value)
             };
-            let existing = lock(state).maps.get(&handle.0).and_then(|map| map.get(&key)).copied();
+            let existing = lock(state).collections.maps.get(&handle.0).and_then(|map| map.get(&key)).copied();
             if let Some(value) = existing
                 && !is_null_value(value)
             {
@@ -1079,8 +1096,8 @@ pub(super) fn register(
             if !is_null_value(computed) {
                 let mut st = lock(state);
                 note_key(&mut st, handle, &key);
-                st.map_keys.entry(handle.0).or_default().insert(key.clone(), key_value);
-                st.maps.entry(handle.0).or_default().insert(key, computed);
+                st.collections.map_keys.entry(handle.0).or_default().insert(key.clone(), key_value);
+                st.collections.maps.entry(handle.0).or_default().insert(key, computed);
             }
             Ok(Some(computed))
         });
@@ -1093,25 +1110,25 @@ pub(super) fn register(
                 let st = lock(state);
                 key_of(rt, &st, key_value)
             };
-            let existing = lock(state).maps.get(&handle.0).and_then(|map| map.get(&key)).copied();
+            let existing = lock(state).collections.maps.get(&handle.0).and_then(|map| map.get(&key)).copied();
             let merged = match existing {
                 Some(old) if !is_null_value(old) => invoke_bifunction(loader, rt, function, old, value)?,
                 _ => value,
             };
             if is_null_value(merged) {
                 let mut st = lock(state);
-                if let Some(map) = st.maps.get_mut(&handle.0) {
+                if let Some(map) = st.collections.maps.get_mut(&handle.0) {
                     map.remove(&key);
-                    if let Some(order) = st.map_order.get_mut(&handle.0) { order.entries.retain(|k| k != &key); }
+                    if let Some(order) = st.collections.map_order.get_mut(&handle.0) { order.entries.retain(|k| k != &key); }
                 }
-                if let Some(kmap) = st.map_keys.get_mut(&handle.0) {
+                if let Some(kmap) = st.collections.map_keys.get_mut(&handle.0) {
                     kmap.remove(&key);
                 }
             } else {
                 let mut st = lock(state);
                 note_key(&mut st, handle, &key);
-                st.map_keys.entry(handle.0).or_default().insert(key.clone(), key_value);
-                st.maps.entry(handle.0).or_default().insert(key, merged);
+                st.collections.map_keys.entry(handle.0).or_default().insert(key.clone(), key_value);
+                st.collections.maps.entry(handle.0).or_default().insert(key, merged);
             }
             Ok(Some(merged))
         });
@@ -1119,7 +1136,7 @@ pub(super) fn register(
     reg(loader, state, count, "java/util/Map", "of", "()Ljava/util/Map;", |state, rt, _| {
         let mut st = lock(state);
         let handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_MAP, 0);
-        st.maps.insert(handle.0, HashMap::new());
+        st.collections.maps.insert(handle.0, HashMap::new());
         Ok(Some(JValue::Ref(handle)))
     });
     for (params, desc) in [
@@ -1139,8 +1156,8 @@ pub(super) fn register(
                 map.insert(key, value);
             }
             let handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_MAP, 0);
-            st.maps.insert(handle.0, map);
-            st.map_keys.insert(handle.0, kmap);
+            st.collections.maps.insert(handle.0, map);
+            st.collections.map_keys.insert(handle.0, kmap);
             Ok(Some(JValue::Ref(handle)))
         });
     }
@@ -1161,25 +1178,25 @@ pub(super) fn register(
             }
         }
         let handle = rt.heap.alloc_instance(SHIM_CLASS_IMMUTABLE_MAP, 0);
-        st.maps.insert(handle.0, map);
-        st.map_keys.insert(handle.0, kmap);
+        st.collections.maps.insert(handle.0, map);
+        st.collections.map_keys.insert(handle.0, kmap);
         Ok(Some(JValue::Ref(handle)))
     });
     reg(loader, state, count, "java/util/Map$Entry", "getKey", "()Ljava/lang/Object;", |state, _, args| {
         let handle = recv_handle(args)?;
-        let key = lock(state).map_entries.get(&handle.0).map(|(key, _)| *key).unwrap_or(JValue::Null);
+        let key = lock(state).collections.map_entries.get(&handle.0).map(|(key, _)| *key).unwrap_or(JValue::Null);
         Ok(Some(key))
     });
     reg(loader, state, count, "java/util/Map$Entry", "getValue", "()Ljava/lang/Object;", |state, _, args| {
         let handle = recv_handle(args)?;
-        let value = lock(state).map_entries.get(&handle.0).map(|(_, value)| *value).unwrap_or(JValue::Null);
+        let value = lock(state).collections.map_entries.get(&handle.0).map(|(_, value)| *value).unwrap_or(JValue::Null);
         Ok(Some(value))
     });
     reg(loader, state, count, "java/util/Map$Entry", "setValue", "(Ljava/lang/Object;)Ljava/lang/Object;", |state, _, args| {
         let handle = recv_handle(args)?;
         let value = args.get(1).copied().unwrap_or(JValue::Null);
         let mut st = lock(state);
-        let entry = st.map_entries.entry(handle.0).or_insert((JValue::Null, JValue::Null));
+        let entry = st.collections.map_entries.entry(handle.0).or_insert((JValue::Null, JValue::Null));
         let old = entry.1;
         entry.1 = value;
         Ok(Some(old))
@@ -1188,7 +1205,7 @@ pub(super) fn register(
         let handle = recv_handle(args)?;
         let other = args.get(1).copied().unwrap_or(JValue::Null);
         let st = lock(state);
-        let equal = match (st.map_entries.get(&handle.0), other.as_ref().and_then(|h| st.map_entries.get(&h.0))) {
+        let equal = match (st.collections.map_entries.get(&handle.0), other.as_ref().and_then(|h| st.collections.map_entries.get(&h.0))) {
             (Some((ka, va)), Some((kb, vb))) => values_equal(rt, &st, *ka, *kb) && values_equal(rt, &st, *va, *vb),
             _ => false,
         };
@@ -1197,7 +1214,7 @@ pub(super) fn register(
     reg(loader, state, count, "java/util/Map$Entry", "hashCode", "()I", |state, rt, args| {
         let handle = recv_handle(args)?;
         let st = lock(state);
-        let (key, value) = st.map_entries.get(&handle.0).copied().unwrap_or((JValue::Null, JValue::Null));
+        let (key, value) = st.collections.map_entries.get(&handle.0).copied().unwrap_or((JValue::Null, JValue::Null));
         let hash = hash_of(rt, &st, key) ^ hash_of(rt, &st, value);
         Ok(Some(JValue::I32(hash)))
     });
@@ -1218,7 +1235,7 @@ pub(super) fn register(
                 let handle = recv_handle(args)?;
                 let source = args.get(1).copied().unwrap_or(JValue::Null);
                 let items = extract_collection_items(loader, state, rt, source);
-                lock(state).lists.insert(handle.0, items);
+                lock(state).collections.lists.insert(handle.0, items);
                 Ok(None)
             },
         );
@@ -1337,7 +1354,7 @@ pub(super) fn register(
                 let mut st = lock(state);
                 let position = {
                     let list = st
-                        .lists
+                        .collections.lists
                         .get(&handle.0)
                         .ok_or_else(|| "remove on non-list".to_owned())?;
                     list.iter()
@@ -1345,7 +1362,7 @@ pub(super) fn register(
                 };
                 match position {
                     Some(index) => {
-                        if let Some(list) = st.lists.get_mut(&handle.0) {
+                        if let Some(list) = st.collections.lists.get_mut(&handle.0) {
                             list.remove(index);
                         }
                         Ok(Some(JValue::I32(1)))
@@ -1366,10 +1383,10 @@ pub(super) fn register(
         |state, rt, args| {
             let handle = recv_handle(args)?;
             let mut st = lock(state);
-            let source = st.iterator_sources.get(&handle.0).copied();
+            let source = st.collections.iterator_sources.get(&handle.0).copied();
             let removed = {
                 let (items, cursor) = st
-                    .iterators
+                    .collections.iterators
                     .get_mut(&handle.0)
                     .ok_or_else(|| "remove on non-iterator".to_owned())?;
                 if *cursor == 0 {
@@ -1385,25 +1402,25 @@ pub(super) fn register(
                 removed
             };
             if let Some(source) = source {
-                let snapshot_list = st.lists.get(&source).cloned();
+                let snapshot_list = st.collections.lists.get(&source).cloned();
                 if let Some(list_snapshot) = snapshot_list {
                     let position = list_snapshot
                         .iter()
                         .position(|value| values_equal(rt, &st, *value, removed));
                     if let Some(position) = position
-                        && let Some(list) = st.lists.get_mut(&source)
+                        && let Some(list) = st.collections.lists.get_mut(&source)
                         && position < list.len()
                     {
                         list.remove(position);
                     }
                 } else {
-                    let snapshot_set = st.sets.get(&source).cloned();
+                    let snapshot_set = st.collections.sets.get(&source).cloned();
                     if let Some(set_snapshot) = snapshot_set {
                         let position = set_snapshot
                             .iter()
                             .position(|value| values_equal(rt, &st, *value, removed));
                         if let Some(position) = position
-                            && let Some(set) = st.sets.get_mut(&source)
+                            && let Some(set) = st.collections.sets.get_mut(&source)
                             && position < set.len()
                         {
                             set.remove(position);

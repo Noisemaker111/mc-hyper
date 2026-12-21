@@ -34,7 +34,7 @@ pub(super) fn install(rt: &mut McRuntime, st: &mut ShimState, registry: ObjHandl
         let (ns, path) = parse_location(id);
         let location = alloc_location(rt, st, ns, path);
         let value = event(rt, location, JValue::Null);
-        let data = st.registries.get_mut(&registry.0).unwrap();
+        let data = st.registries.registries.get_mut(&registry.0).unwrap();
         data.order.push(id.to_owned());
         data.entries.insert(id.to_owned(), value);
         data.by_value
@@ -71,7 +71,7 @@ pub(super) fn register(
                         .expect("stock sound registered");
                     JValue::Ref(holder)
                 } else {
-                    st.registries[&registry.0].entries[id]
+                    st.registries.registries[&registry.0].entries[id]
                 }
             }),
         );
@@ -163,7 +163,7 @@ fn every_sound_field_resolves_to_its_registered_value() {
     let mut named = 0;
     for (name, descriptor, id) in rows() {
         assert!(expected.remove(id), "duplicate or unexpected sound {id}");
-        let registered = lock(&state).registries[&registry.0].entries[id];
+        let registered = lock(&state).registries.registries[&registry.0].entries[id];
         if name == "-" {
             continue;
         }

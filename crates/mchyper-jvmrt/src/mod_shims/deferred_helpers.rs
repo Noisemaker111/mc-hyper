@@ -107,7 +107,7 @@ pub(super) fn register(
                             // Bind the key here so the holder can call Supplier.get().
                             let mut st = lock(state);
                             let ns = st
-                                .deferred_registers
+                                .registries.deferred_registers
                                 .get(&register.0)
                                 .ok_or_else(|| "missing item register".to_owned())?
                                 .namespace

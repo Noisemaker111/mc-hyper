@@ -5,6 +5,14 @@ use crate::mod_shims::byte_buf::ByteBufState;
 use crate::mod_shims::collections::list_values;
 use crate::mod_shims::uuid::{alloc_uuid, uuid_bits};
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) codecs: HashMap<i32, CodecData>,
+    pub(super) stream_codecs: HashMap<i32, StreamCodecData>,
+    pub(super) data_results: HashMap<i32, Option<JValue>>,
+}
+
 #[derive(Clone)]
 pub(super) enum CodecData {
     Primitive(String),
@@ -53,7 +61,7 @@ pub(super) enum StreamCodecData {
 
 pub(super) fn alloc_codec(rt: &mut McRuntime, state: &mut ShimState, data: CodecData) -> JValue {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_CODEC, 0);
-    state.codecs.insert(handle.0, data);
+    state.codecs.codecs.insert(handle.0, data);
     JValue::Ref(handle)
 }
 
@@ -63,13 +71,13 @@ pub(super) fn alloc_stream_codec(
     data: StreamCodecData,
 ) -> JValue {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_STREAM_CODEC, 0);
-    state.stream_codecs.insert(handle.0, data);
+    state.codecs.stream_codecs.insert(handle.0, data);
     JValue::Ref(handle)
 }
 
 pub(super) fn alloc_data_result_ok(rt: &mut McRuntime, state: &mut ShimState, value: JValue) -> JValue {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_DATA_RESULT, 0);
-    state.data_results.insert(handle.0, Some(value));
+    state.codecs.data_results.insert(handle.0, Some(value));
     JValue::Ref(handle)
 }
 
@@ -165,7 +173,7 @@ pub(super) fn stream_encode(
 ) -> Result<(), ClassLoadError> {
     let handle = codec.as_ref().ok_or_else(|| "StreamCodec receiver missing".to_owned())?;
     let data = lock(state)
-        .stream_codecs
+        .codecs.stream_codecs
         .get(&handle.0)
         .cloned()
         .ok_or_else(|| "unknown StreamCodec".to_owned())?;
@@ -174,7 +182,7 @@ pub(super) fn stream_encode(
             if kind == "COMPOUND_TAG" || kind == "NBT" {
                 let text = if is_null_value(value) { "null".to_owned() } else { nbt_bridge::snbt(loader, rt, value)? };
                 let mut st = lock(state);
-                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                let buf = st.byte_buf.byte_bufs.entry(buf_handle.0).or_default();
                 buf.write_utf(&text);
                 return Ok(());
             }
@@ -182,7 +190,7 @@ pub(super) fn stream_encode(
                 let bits = value.as_ref().and_then(|h| uuid_bits(&lock(state), h));
                 let (msb, lsb) = bits.ok_or_else(|| "StreamCodec UUID value not UUID".to_owned())?;
                 let mut st = lock(state);
-                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                let buf = st.byte_buf.byte_bufs.entry(buf_handle.0).or_default();
                 buf.data.extend_from_slice(&msb.to_be_bytes());
                 buf.data.extend_from_slice(&lsb.to_be_bytes());
                 return Ok(());
@@ -190,9 +198,9 @@ pub(super) fn stream_encode(
             let mut st = lock(state);
             let unboxed = value
                 .as_ref()
-                .and_then(|h| st.boxed.get(&h.0).copied())
+                .and_then(|h| st.boxed_numbers.boxed.get(&h.0).copied())
                 .unwrap_or(value);
-            let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+            let buf = st.byte_buf.byte_bufs.entry(buf_handle.0).or_default();
             if kind == "STRING_UTF8" || kind == "STRING" {
                 let text = heap_string(rt, value).unwrap_or_default();
                 buf.write_utf(&text);
@@ -233,7 +241,7 @@ pub(super) fn stream_encode(
                 let mut st = lock(state);
                 let raw = value
                     .as_ref()
-                    .and_then(|handle| st.maps.get(&handle.0).cloned())
+                    .and_then(|handle| st.collections.maps.get(&handle.0).cloned())
                     .unwrap_or_default();
                 let mut pairs: Vec<(String, JValue)> = raw.into_iter().collect();
                 pairs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -246,7 +254,7 @@ pub(super) fn stream_encode(
             };
             {
                 let mut st = lock(state);
-                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                let buf = st.byte_buf.byte_bufs.entry(buf_handle.0).or_default();
                 buf.write_varint(entries.len() as i32);
             }
             for (key, entry_value) in entries {
@@ -262,7 +270,7 @@ pub(super) fn stream_encode(
             let items = value.as_ref().map(|h| list_values(&lock(state), h)).unwrap_or_default();
             {
                 let mut st = lock(state);
-                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                let buf = st.byte_buf.byte_bufs.entry(buf_handle.0).or_default();
                 buf.write_varint(items.len() as i32);
             }
             for item in items {
@@ -275,7 +283,7 @@ pub(super) fn stream_encode(
             let present = !is_null_value(value);
             {
                 let mut st = lock(state);
-                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                let buf = st.byte_buf.byte_bufs.entry(buf_handle.0).or_default();
                 buf.data.push(if present { 1 } else { 0 });
             }
             if present {
@@ -289,14 +297,14 @@ pub(super) fn stream_encode(
             let result = codec_encode_value(loader, state, rt, codec_handle, value)?;
             let encoded = result
                 .as_ref()
-                .and_then(|rh| lock(state).data_results.get(&rh.0).copied().flatten())
+                .and_then(|rh| lock(state).codecs.data_results.get(&rh.0).copied().flatten())
                 .unwrap_or(value);
             let text = {
                 let st = lock(state);
                 stringify(rt, &st, encoded)
             };
             let mut st = lock(state);
-            let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+            let buf = st.byte_buf.byte_bufs.entry(buf_handle.0).or_default();
             buf.write_utf(&text);
             Ok(())
         }
@@ -316,7 +324,7 @@ pub(super) fn stream_decode(
 ) -> Result<JValue, ClassLoadError> {
     let handle = codec.as_ref().ok_or_else(|| "StreamCodec receiver missing".to_owned())?;
     let data = lock(state)
-        .stream_codecs
+        .codecs.stream_codecs
         .get(&handle.0)
         .cloned()
         .ok_or_else(|| "unknown StreamCodec".to_owned())?;
@@ -325,7 +333,7 @@ pub(super) fn stream_decode(
             if kind == "COMPOUND_TAG" || kind == "NBT" {
                 let text = {
                     let mut st = lock(state);
-                    let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                    let buf = st.byte_buf.byte_bufs.entry(buf_handle.0).or_default();
                     buf.read_utf()?
                 };
                 if text == "null" {
@@ -336,7 +344,7 @@ pub(super) fn stream_decode(
             if kind == "UUID" {
                 let (msb, lsb) = {
                     let mut st = lock(state);
-                    let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                    let buf = st.byte_buf.byte_bufs.entry(buf_handle.0).or_default();
                     let bytes = buf.read_exact(16)?;
                     let msb = i64::from_be_bytes(bytes[0..8].try_into().map_err(|_| "bad uuid".to_owned())?);
                     let lsb = i64::from_be_bytes(bytes[8..16].try_into().map_err(|_| "bad uuid".to_owned())?);
@@ -348,13 +356,13 @@ pub(super) fn stream_decode(
             if kind == "STRING_UTF8" || kind == "STRING" {
                 let text = {
                     let mut st = lock(state);
-                    let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                    let buf = st.byte_buf.byte_bufs.entry(buf_handle.0).or_default();
                     buf.read_utf()?
                 };
                 return Ok(JValue::Ref(rt.heap.alloc_string(text)));
             }
             let mut st = lock(state);
-            let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+            let buf = st.byte_buf.byte_bufs.entry(buf_handle.0).or_default();
             Ok(stream_read_primitive(buf, &kind, rt)?)
         }
         StreamCodecData::Of { reader, .. } => {
@@ -400,7 +408,7 @@ pub(super) fn stream_decode(
         } => {
             let count = {
                 let mut st = lock(state);
-                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                let buf = st.byte_buf.byte_bufs.entry(buf_handle.0).or_default();
                 buf.read_varint()?
             };
             let mut map = HashMap::new();
@@ -417,14 +425,14 @@ pub(super) fn stream_decode(
             }
             let map_handle = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
             let mut st = lock(state);
-            st.maps.insert(map_handle.0, map);
+            st.collections.maps.insert(map_handle.0, map);
             Ok(JValue::Ref(map_handle))
         }
         StreamCodecData::Unit(unit) => Ok(unit),
         StreamCodecData::Collection { inner, factory } => {
             let count = {
                 let mut st = lock(state);
-                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                let buf = st.byte_buf.byte_bufs.entry(buf_handle.0).or_default();
                 buf.read_varint()?
             };
             let mut items = Vec::new();
@@ -443,13 +451,13 @@ pub(super) fn stream_decode(
                 }
             let mut st = lock(state);
             let list_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-            st.lists.insert(list_handle.0, items);
+            st.collections.lists.insert(list_handle.0, items);
             Ok(JValue::Ref(list_handle))
         }
         StreamCodecData::Optional { inner } => {
             let present = {
                 let mut st = lock(state);
-                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                let buf = st.byte_buf.byte_bufs.entry(buf_handle.0).or_default();
                 buf.read_u8()? != 0
             };
             if present {
@@ -462,7 +470,7 @@ pub(super) fn stream_decode(
         StreamCodecData::FromCodec(inner) => {
             let text = {
                 let mut st = lock(state);
-                let buf = st.byte_bufs.entry(buf_handle.0).or_default();
+                let buf = st.byte_buf.byte_bufs.entry(buf_handle.0).or_default();
                 buf.read_utf()?
             };
             let input = JValue::Ref(rt.heap.alloc_string(text));
@@ -470,7 +478,7 @@ pub(super) fn stream_decode(
             let result = codec_decode_value(loader, state, rt, codec_handle, input)?;
             let decoded = result
                 .as_ref()
-                .and_then(|rh| lock(state).data_results.get(&rh.0).copied().flatten());
+                .and_then(|rh| lock(state).codecs.data_results.get(&rh.0).copied().flatten());
             Ok(decoded.unwrap_or(input))
         }
         StreamCodecData::Applied { inner, .. } => {
@@ -489,7 +497,7 @@ pub(super) fn codec_encode_value(
 ) -> Result<JValue, String> {
     let handle = codec.as_ref().ok_or_else(|| "Codec receiver missing".to_owned())?;
     let data = lock(state)
-        .codecs
+        .codecs.codecs
         .get(&handle.0)
         .cloned()
         .ok_or_else(|| "unknown Codec".to_owned())?;
@@ -517,7 +525,7 @@ pub(super) fn codec_decode_value(
 ) -> Result<JValue, String> {
     let handle = codec.as_ref().ok_or_else(|| "Codec receiver missing".to_owned())?;
     let data = lock(state)
-        .codecs
+        .codecs.codecs
         .get(&handle.0)
         .cloned()
         .ok_or_else(|| "unknown Codec".to_owned())?;

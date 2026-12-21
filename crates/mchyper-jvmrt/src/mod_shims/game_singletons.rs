@@ -2,6 +2,12 @@
 
 use super::*;
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) minecraft_singleton: Option<JValue>,
+}
+
 pub(super) fn register(
     loader: &mut ModClassLoader,
     state: &Arc<Mutex<ShimState>>,
@@ -27,10 +33,10 @@ pub(super) fn register(
     });
     reg(loader, state, count, "net/minecraft/client/Minecraft", "getInstance", "()Lnet/minecraft/client/Minecraft;", |state, rt, _| {
         let mut st = lock(state);
-        if st.minecraft_singleton.is_none() {
-            st.minecraft_singleton = Some(JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0)));
+        if st.game_singletons.minecraft_singleton.is_none() {
+            st.game_singletons.minecraft_singleton = Some(JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0)));
         }
-        Ok(Some(st.minecraft_singleton.unwrap_or(JValue::Null)))
+        Ok(Some(st.game_singletons.minecraft_singleton.unwrap_or(JValue::Null)))
     });
     for (method, desc) in [
         ("font", "()Lnet/minecraft/client/gui/Font;"),
@@ -42,11 +48,11 @@ pub(super) fn register(
     ] {
         reg(loader, state, count, "net/minecraft/client/Minecraft", method, desc, move |state, rt, _| {
             let mut st = lock(state);
-            if let Some(value) = st.minecraft_objects.get(method) {
+            if let Some(value) = st.mod_loading.minecraft_objects.get(method) {
                 return Ok(Some(*value));
             }
             let value = JValue::Ref(rt.heap.alloc_instance(ClassId::OBJECT, 0));
-            st.minecraft_objects.insert(method.to_owned(), value);
+            st.mod_loading.minecraft_objects.insert(method.to_owned(), value);
             Ok(Some(value))
         });
     }

@@ -2,10 +2,17 @@
 
 use super::*;
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) system_properties: Option<ObjHandle>,
+    pub(super) boot_properties: Option<ObjHandle>,
+}
+
 // FileSystem obtains its separators and working directory through getProperties,
 // while mods often call getProperty directly. Both read one per-loader snapshot.
 pub(super) fn system_properties(loader: &ModClassLoader, st: &mut ShimState, rt: &mut McRuntime) -> Result<ObjHandle, String> {
-    if let Some(handle) = st.system_properties {
+    if let Some(handle) = st.system.system_properties {
         return Ok(handle);
     }
     let mut values = HashMap::new();
@@ -16,10 +23,10 @@ pub(super) fn system_properties(loader: &ModClassLoader, st: &mut ShimState, rt:
     // The JDK keeps a private startup copy even when code changes System
     // properties before the first lazy VM access.
     let saved = rt.heap.alloc_instance(crate::heap::CLASS_HASH_MAP, 0);
-    st.maps.insert(saved.0, values.clone());
-    st.boot_properties = Some(saved);
-    st.maps.insert(handle.0, values);
-    st.system_properties = Some(handle);
+    st.collections.maps.insert(saved.0, values.clone());
+    st.system.boot_properties = Some(saved);
+    st.collections.maps.insert(handle.0, values);
+    st.system.system_properties = Some(handle);
     Ok(handle)
 }
 
@@ -64,7 +71,7 @@ pub(super) fn register(
     reg_ctx(loader, state, count, "java/lang/System", "lineSeparator", "()Ljava/lang/String;", |loader, state, rt, _| {
         let mut st = lock(state);
         system_properties(loader, &mut st, rt)?;
-        let separator = st.boot_properties.and_then(|saved| st.maps.get(&saved.0))
+        let separator = st.system.boot_properties.and_then(|saved| st.collections.maps.get(&saved.0))
             .and_then(|values| values.get(&string_key("line.separator"))).copied()
             .ok_or_else(|| "missing startup line separator".to_owned())?;
         Ok(Some(separator))
@@ -82,7 +89,7 @@ pub(super) fn register(
         }
         let mut st = lock(state);
         let handle = system_properties(loader, &mut st, rt)?;
-        let map = st.maps.get_mut(&handle.0).ok_or_else(|| "missing System properties".to_owned())?;
+        let map = st.collections.maps.get_mut(&handle.0).ok_or_else(|| "missing System properties".to_owned())?;
         Ok(Some(map.insert(string_key(&key), args[1]).unwrap_or(JValue::Null)))
     });
     reg_ctx(loader, state, count, "java/lang/System", "getProperties", "()Ljava/util/Properties;", |loader, state, rt, _| {
@@ -102,21 +109,21 @@ pub(super) fn register(
             }
             let mut st = lock(state);
             let handle = system_properties(loader, &mut st, rt)?;
-            let value = st.maps[&handle.0].get(&string_key(&key)).copied();
+            let value = st.collections.maps[&handle.0].get(&string_key(&key)).copied();
             Ok(Some(value.or_else(|| args.get(1).copied()).unwrap_or(JValue::Null)))
         });
     }
     reg(loader, state, count, "java/util/Properties", "getProperty", "(Ljava/lang/String;)Ljava/lang/String;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let key = heap_string(rt, args.get(1).copied().unwrap_or(JValue::Null)).unwrap_or_default();
-        let val = lock(state).maps.get(&handle.0).and_then(|m| m.get(&string_key(&key)).copied());
+        let val = lock(state).collections.maps.get(&handle.0).and_then(|m| m.get(&string_key(&key)).copied());
         Ok(Some(val.unwrap_or(JValue::Null)))
     });
     reg(loader, state, count, "java/util/Properties", "getProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let key = heap_string(rt, args.get(1).copied().unwrap_or(JValue::Null)).unwrap_or_default();
         let default = args.get(2).copied().unwrap_or(JValue::Null);
-        let val = lock(state).maps.get(&handle.0).and_then(|m| m.get(&string_key(&key)).copied());
+        let val = lock(state).collections.maps.get(&handle.0).and_then(|m| m.get(&string_key(&key)).copied());
         Ok(Some(val.unwrap_or(default)))
     });
     reg(loader, state, count, "java/lang/Runtime", "availableProcessors", "()I", |_, _, _| {

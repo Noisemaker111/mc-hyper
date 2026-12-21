@@ -9,7 +9,7 @@ pub(super) fn alloc_literal_builder(
 ) -> JValue {
     let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
     let children = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-    state.lists.insert(children.0, Vec::new());
+    state.collections.lists.insert(children.0, Vec::new());
     let props = state.object_props.entry(handle.0).or_default();
     props.insert("literal".to_owned(), literal);
     props.insert("children".to_owned(), JValue::Ref(children));
@@ -24,7 +24,7 @@ pub(super) fn alloc_argument_builder(
 ) -> JValue {
     let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
     let children = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-    state.lists.insert(children.0, Vec::new());
+    state.collections.lists.insert(children.0, Vec::new());
     let props = state.object_props.entry(handle.0).or_default();
     props.insert("literal".to_owned(), name);
     props.insert("name".to_owned(), name);
@@ -71,7 +71,7 @@ pub(super) fn register(
                 let mut st = lock(state);
                 let children = st.object_props.get(&handle.0).and_then(|props| props.get("children")).and_then(|value| value.as_ref());
                 if let Some(children) = children {
-                    st.lists.entry(children.0).or_default().push(child);
+                    st.collections.lists.entry(children.0).or_default().push(child);
                 }
                 Ok(Some(JValue::Ref(handle)))
             });
@@ -103,7 +103,7 @@ pub(super) fn register(
             }
             let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
             let mut st = lock(state);
-            st.lists.insert(list.0, Vec::new());
+            st.collections.lists.insert(list.0, Vec::new());
             set_object_prop(&mut st, handle, "children", JValue::Ref(list));
             Ok(Some(JValue::Ref(list)))
         });
@@ -172,10 +172,10 @@ pub(super) fn register(
                     .and_then(|value| value.as_ref())
                     .map(|children| children.0);
                 if let Some(children) = children {
-                    st.lists.entry(children).or_default().push(child);
+                    st.collections.lists.entry(children).or_default().push(child);
                 } else {
                     let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-                    st.lists.insert(list.0, vec![child]);
+                    st.collections.lists.insert(list.0, vec![child]);
                     set_object_prop(&mut st, handle, "children", JValue::Ref(list));
                 }
                 Ok(Some(JValue::Ref(handle)))
@@ -227,7 +227,7 @@ pub(super) fn register(
             }
             let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
             let mut st = lock(state);
-            st.lists.insert(list.0, Vec::new());
+            st.collections.lists.insert(list.0, Vec::new());
             set_object_prop(&mut st, handle, "children", JValue::Ref(list));
             Ok(Some(JValue::Ref(list)))
         });
@@ -347,7 +347,7 @@ pub(super) fn register(
                 .heap
                 .alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
             let mut st = lock(state);
-            st.lists.entry(commands.0).or_default();
+            st.collections.lists.entry(commands.0).or_default();
             let props = st.object_props.entry(dispatcher.0).or_default();
             props.insert("event".to_owned(), JValue::Ref(event));
             props.insert("commands".to_owned(), JValue::Ref(commands));
@@ -401,7 +401,7 @@ pub(super) fn register(
             };
             let node = rt.heap.alloc_instance(ClassId::OBJECT, 0);
             let mut st = lock(state);
-            let list = st.lists.entry(list_handle.0).or_default();
+            let list = st.collections.lists.entry(list_handle.0).or_default();
             list.push(literal);
             let command_count = list.len() as i32;
             let dispatcher_props = st.object_props.entry(dispatcher.0).or_default();

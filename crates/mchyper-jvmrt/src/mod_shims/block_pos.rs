@@ -3,8 +3,14 @@
 use super::*;
 use crate::mod_shims::direction::direction_of;
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) block_positions: HashMap<i32, (i32, i32, i32)>,
+}
+
 pub(super) fn pos_of(rt: &McRuntime, state: &ShimState, handle: ObjHandle) -> Option<(i32, i32, i32)> {
-    if let Some(coords) = state.block_positions.get(&handle.0) {
+    if let Some(coords) = state.block_pos.block_positions.get(&handle.0) {
         return Some(*coords);
     }
     let x = rt.heap.get_field(handle, 0).ok()?.as_i32()?;
@@ -25,7 +31,7 @@ pub(super) fn alloc_block_pos(
     coords: (i32, i32, i32),
 ) -> ObjHandle {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_BLOCK_POS, 3);
-    state.block_positions.insert(handle.0, coords);
+    state.block_pos.block_positions.insert(handle.0, coords);
     mirror_field(rt, handle, 0, JValue::I32(coords.0));
     mirror_field(rt, handle, 1, JValue::I32(coords.1));
     mirror_field(rt, handle, 2, JValue::I32(coords.2));
@@ -43,7 +49,7 @@ pub(super) fn register(
         let handle = recv_handle(args)?;
         let coords = (i32_arg(args, 1)?, i32_arg(args, 2)?, i32_arg(args, 3)?);
         let mut st = lock(state);
-        st.block_positions.insert(handle.0, coords);
+        st.block_pos.block_positions.insert(handle.0, coords);
         mirror_field(rt, handle, 0, JValue::I32(coords.0));
         mirror_field(rt, handle, 1, JValue::I32(coords.1));
         mirror_field(rt, handle, 2, JValue::I32(coords.2));

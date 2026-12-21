@@ -36,7 +36,7 @@ fn apply_formatting(
         == Some(crate::classloader::SHIM_CLASS_CHAT_FORMATTING)
     {
         let name = lock(state)
-            .chat_formattings
+            .components.chat_formattings
             .get(&fmt_handle.0)
             .map(|(name, _)| name.clone())
             .ok_or_else(|| "unknown formatting handle".to_owned())?;

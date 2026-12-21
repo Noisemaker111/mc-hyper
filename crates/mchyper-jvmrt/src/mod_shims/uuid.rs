@@ -3,14 +3,21 @@
 use super::*;
 use crate::mod_shims::codecs::{StreamCodecData, alloc_stream_codec};
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) uuids: HashMap<i32, (i64, i64)>,
+    pub(super) uuid_counter: u64,
+}
+
 pub(super) fn alloc_uuid(rt: &mut McRuntime, state: &mut ShimState, msb: i64, lsb: i64) -> JValue {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_UUID, 0);
-    state.uuids.insert(handle.0, (msb, lsb));
+    state.uuid.uuids.insert(handle.0, (msb, lsb));
     JValue::Ref(handle)
 }
 
 pub(super) fn uuid_bits(state: &ShimState, handle: ObjHandle) -> Option<(i64, i64)> {
-    state.uuids.get(&handle.0).copied()
+    state.uuid.uuids.get(&handle.0).copied()
 }
 
 pub(super) fn parse_uuid_text(text: &str) -> Result<(i64, i64), String> {
@@ -39,8 +46,8 @@ pub(super) fn uuid_to_string_text(msb: i64, lsb: i64) -> String {
 }
 
 pub(super) fn next_uuid_bits(state: &mut ShimState) -> (i64, i64) {
-    state.uuid_counter = state.uuid_counter.wrapping_add(1);
-    let mut seed = state.uuid_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    state.uuid.uuid_counter = state.uuid.uuid_counter.wrapping_add(1);
+    let mut seed = state.uuid.uuid_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ 0xA5A5_5A5A_1234_5678;
     seed ^= seed >> 30;
     seed = seed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -63,7 +70,7 @@ pub(super) fn register(
         let handle = recv_handle(args)?;
         let msb = i64_arg(args, 1)?;
         let lsb = i64_arg(args, 2)?;
-        lock(state).uuids.insert(handle.0, (msb, lsb));
+        lock(state).uuid.uuids.insert(handle.0, (msb, lsb));
         Ok(None)
     });
     reg(loader, state, count, "java/util/UUID", "randomUUID", "()Ljava/util/UUID;", |state, rt, _| {

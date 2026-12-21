@@ -6,6 +6,15 @@ use crate::mod_shims::components::alloc_component;
 use crate::mod_shims::direction::direction_of;
 use crate::mod_shims::item_stack::item_identity;
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) block_entity_positions: HashMap<i32, JValue>,
+    pub(super) block_states: HashMap<i32, BlockStateData>,
+    pub(super) blocks_air: HashMap<i32, bool>,
+    pub(super) state_builder_properties: HashMap<i32, std::collections::BTreeMap<String, ObjHandle>>,
+}
+
 #[derive(Clone)]
 pub(super) struct BlockStateData {
     pub(super) block: JValue,
@@ -21,7 +30,7 @@ pub(super) fn alloc_property_with_values(
     values: Vec<String>,
 ) -> JValue {
     let handle = rt.heap.alloc_instance(class_id, 0);
-    state.properties.insert(handle.0, name.clone());
+    state.state_properties.properties.insert(handle.0, name.clone());
     rt.property_possible_values.insert(handle.0, (name, values));
     JValue::Ref(handle)
 }
@@ -39,7 +48,7 @@ pub(super) fn property_value_name(rt: &McRuntime, state: &ShimState, val: JValue
             if let Some((dir_name, _, _, _, _)) = direction_of(state, handle) {
                 return dir_name.to_ascii_lowercase();
             }
-            if let Some(inner) = state.boxed.get(&handle.0).copied() {
+            if let Some(inner) = state.boxed_numbers.boxed.get(&handle.0).copied() {
                 if rt.heap.class_id_of(handle) == Some(SHIM_CLASS_BOOLEAN) {
                     return if matches!(inner, JValue::I32(n) if n != 0) {
                         "true".to_owned()
@@ -67,7 +76,7 @@ pub(super) fn alloc_block_state(
     props: Vec<(String, JValue, JValue)>,
 ) -> JValue {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_BLOCK_STATE, 0);
-    state.block_states.insert(
+    state.block_states.block_states.insert(
         handle.0,
         BlockStateData { block, air, props },
     );
@@ -76,7 +85,7 @@ pub(super) fn alloc_block_state(
 
 pub(super) fn property_key(state: &ShimState, property: JValue) -> String {
     if let Some(handle) = property.as_ref()
-        && let Some(name) = state.properties.get(&handle.0)
+        && let Some(name) = state.state_properties.properties.get(&handle.0)
     {
         return format!("prop:{name}");
     }
@@ -95,17 +104,17 @@ pub(super) fn register(
     // ---- Shim Pack #2: BlockEntity ----
     reg(loader, state, count, "net/minecraft/world/level/block/entity/BlockEntity", "<init>", "()V", |state, _, args| {
         let handle = recv_handle(args)?;
-        lock(state).block_entity_positions.remove(&handle.0);
+        lock(state).block_states.block_entity_positions.remove(&handle.0);
         Ok(None)
     });
     reg(loader, state, count, "net/minecraft/world/level/block/entity/BlockEntity", "getBlockPos", "()Lnet/minecraft/core/BlockPos;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let mut st = lock(state);
-        if let Some(pos) = st.block_entity_positions.get(&handle.0).copied() {
+        if let Some(pos) = st.block_states.block_entity_positions.get(&handle.0).copied() {
             return Ok(Some(pos));
         }
         let pos = JValue::Ref(alloc_block_pos(rt, &mut st, (0, 0, 0)));
-        st.block_entity_positions.insert(handle.0, pos);
+        st.block_states.block_entity_positions.insert(handle.0, pos);
         Ok(Some(pos))
     });
     reg(loader, state, count, "net/minecraft/world/level/block/entity/BlockEntity", "setChanged", "()V", |_, _, _| Ok(None));
@@ -170,9 +179,9 @@ pub(super) fn register(
                 ) {
                     let raw_items: Vec<JValue> = {
                         let st = lock(state);
-                        if let Some(list) = st.lists.get(&coll_handle.0) {
+                        if let Some(list) = st.collections.lists.get(&coll_handle.0) {
                             list.clone()
-                        } else if let Some(set) = st.sets.get(&coll_handle.0) {
+                        } else if let Some(set) = st.collections.sets.get(&coll_handle.0) {
                             set.clone()
                         } else {
                             Vec::new()
@@ -221,7 +230,7 @@ pub(super) fn register(
             }
             let target = rt.state_def_builders.entry(builder.0).or_default();
             let mut st = lock(state);
-            let captured = st.state_builder_properties.entry(builder.0).or_default();
+            let captured = st.block_states.state_builder_properties.entry(builder.0).or_default();
             for (prop_name, values, property) in entries {
                 captured.insert(prop_name.clone(), property);
                 target.insert(prop_name, values);
@@ -259,7 +268,7 @@ pub(super) fn register(
             let mut st = lock(state);
             let mut prop_map = HashMap::new();
             if let Some(state_handle) = state_value.as_ref()
-                && let Some(data) = st.block_states.get_mut(&state_handle.0)
+                && let Some(data) = st.block_states.block_states.get_mut(&state_handle.0)
             {
                 data.block = JValue::Ref(handle);
                 let props_snapshot = data.props.clone();
@@ -288,14 +297,14 @@ pub(super) fn register(
             if !is_null_value(stored) {
                 return Ok(Some(stored));
             }
-            let air = lock(state).blocks_air.get(&handle.0).copied().unwrap_or(false);
+            let air = lock(state).block_states.blocks_air.get(&handle.0).copied().unwrap_or(false);
             let mut st = lock(state);
             Ok(Some(alloc_block_state(rt, &mut st, JValue::Ref(handle), air, Vec::new())))
         });
     }
     reg(loader, state, count, "net/minecraft/world/level/block/Block", "getDescriptionId", "()Ljava/lang/String;", |state, rt, args| {
         let handle = recv_handle(args)?;
-        let text = match lock(state).blocks_air.get(&handle.0).copied() {
+        let text = match lock(state).block_states.blocks_air.get(&handle.0).copied() {
             Some(true) => "block.minecraft.air".to_owned(),
             _ => format!("block.object.{}", handle.0),
         };
@@ -303,7 +312,7 @@ pub(super) fn register(
     });
     reg(loader, state, count, "net/minecraft/world/level/block/Block", "getName", "()Lnet/minecraft/network/chat/MutableComponent;", |state, rt, args| {
         let handle = recv_handle(args)?;
-        let text = match lock(state).blocks_air.get(&handle.0).copied() {
+        let text = match lock(state).block_states.blocks_air.get(&handle.0).copied() {
             Some(true) => "block.minecraft.air".to_owned(),
             _ => format!("block.object.{}", handle.0),
         };
@@ -313,17 +322,17 @@ pub(super) fn register(
     reg(loader, state, count, "net/minecraft/world/level/block/state/BlockState", "<init>", "()V", |state, _rt, args| {
         let handle = recv_handle(args)?;
         let mut st = lock(state);
-        st.block_states.insert(handle.0, BlockStateData { block: JValue::Null, air: true, props: Vec::new() });
+        st.block_states.block_states.insert(handle.0, BlockStateData { block: JValue::Null, air: true, props: Vec::new() });
         Ok(None)
     });
     reg(loader, state, count, "net/minecraft/world/level/block/state/BlockState", "getBlock", "()Lnet/minecraft/world/level/block/Block;", |state, _, args| {
         let handle = recv_handle(args)?;
-        let block = lock(state).block_states.get(&handle.0).map(|data| data.block).unwrap_or(JValue::Null);
+        let block = lock(state).block_states.block_states.get(&handle.0).map(|data| data.block).unwrap_or(JValue::Null);
         Ok(Some(block))
     });
     reg(loader, state, count, "net/minecraft/world/level/block/state/BlockState", "isAir", "()Z", |state, _, args| {
         let handle = recv_handle(args)?;
-        let air = lock(state).block_states.get(&handle.0).is_some_and(|data| data.air);
+        let air = lock(state).block_states.block_states.get(&handle.0).is_some_and(|data| data.air);
         Ok(Some(JValue::I32(i32::from(air))))
     });
     reg(loader, state, count, "net/minecraft/world/level/block/state/BlockState", "getValue", "(Lnet/minecraft/world/level/block/state/properties/Property;)Ljava/lang/Comparable;", |state, _, args| {
@@ -331,7 +340,7 @@ pub(super) fn register(
         let property = args.get(1).copied().unwrap_or(JValue::Null);
         let st = lock(state);
         let key = property_key(&st, property);
-        let value = st.block_states.get(&handle.0).and_then(|data| data.props.iter().find(|(k, _, _)| *k == key).map(|(_, _, v)| *v)).unwrap_or(JValue::Null);
+        let value = st.block_states.block_states.get(&handle.0).and_then(|data| data.props.iter().find(|(k, _, _)| *k == key).map(|(_, _, v)| *v)).unwrap_or(JValue::Null);
         Ok(Some(value))
     });
     reg_ctx(loader, state, count, "net/minecraft/world/level/block/state/BlockState", "setValue", "(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;", |loader, state, rt, args| {
@@ -347,9 +356,9 @@ pub(super) fn register(
             .and_then(|v| heap_string(rt, v));
         let mut st = lock(state);
         if let (Some(h), Some(name)) = (property.as_ref(), lifted_prop_name) {
-            st.properties.entry(h.0).or_insert(name);
+            st.state_properties.properties.entry(h.0).or_insert(name);
         }
-        let data = st.block_states.get(&handle.0).cloned().ok_or_else(|| "BlockState.setValue on non-state".to_owned())?;
+        let data = st.block_states.block_states.get(&handle.0).cloned().ok_or_else(|| "BlockState.setValue on non-state".to_owned())?;
         let key = property_key(&st, property);
         let mut props = data.props.clone();
         if let Some(entry) = props.iter_mut().find(|(k, _, _)| *k == key) {
@@ -363,7 +372,7 @@ pub(super) fn register(
         let handle = recv_handle(args)?;
         let block = args.get(1).copied().unwrap_or(JValue::Null);
         let st = lock(state);
-        let own = st.block_states.get(&handle.0).map(|data| data.block).unwrap_or(JValue::Null);
+        let own = st.block_states.block_states.get(&handle.0).map(|data| data.block).unwrap_or(JValue::Null);
         let equal = item_identity(rt, &st, own) == item_identity(rt, &st, block);
         Ok(Some(JValue::I32(i32::from(equal))))
     });
@@ -372,14 +381,14 @@ pub(super) fn register(
         let property = args.get(1).copied().unwrap_or(JValue::Null);
         let st = lock(state);
         let key = property_key(&st, property);
-        let found = st.block_states.get(&handle.0).is_some_and(|data| data.props.iter().any(|(k, _, _)| *k == key));
+        let found = st.block_states.block_states.get(&handle.0).is_some_and(|data| data.props.iter().any(|(k, _, _)| *k == key));
         Ok(Some(JValue::I32(i32::from(found))))
     });
     reg(loader, state, count, "net/minecraft/world/level/block/state/BlockState", "getProperties", "()Ljava/util/Collection;", |state, rt, args| {
         let handle = recv_handle(args)?;
-        let props: Vec<JValue> = lock(state).block_states.get(&handle.0).map(|data| data.props.iter().map(|(_, p, _)| *p).collect()).unwrap_or_default();
+        let props: Vec<JValue> = lock(state).block_states.block_states.get(&handle.0).map(|data| data.props.iter().map(|(_, p, _)| *p).collect()).unwrap_or_default();
         let list_handle = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-        lock(state).lists.insert(list_handle.0, props);
+        lock(state).collections.lists.insert(list_handle.0, props);
         Ok(Some(JValue::Ref(list_handle)))
     });
     reg(loader, state, count, "net/minecraft/world/level/block/state/BlockState", "getLightEmission", "(Lnet/minecraft/world/level/block/BlockGetter;Lnet/minecraft/core/BlockPos;)I", |_, _, _| Ok(Some(JValue::I32(0))));
@@ -390,8 +399,8 @@ pub(super) fn register(
         if !is_null_value(supplied) {
             return Ok(Some(supplied));
         }
-        let pos = st.block_entity_positions.get(&handle.0).copied().unwrap_or(JValue::Null);
-        st.block_states.entry(handle.0).or_insert_with(|| BlockStateData { block: pos, air: true, props: Vec::new() });
+        let pos = st.block_states.block_entity_positions.get(&handle.0).copied().unwrap_or(JValue::Null);
+        st.block_states.block_states.entry(handle.0).or_insert_with(|| BlockStateData { block: pos, air: true, props: Vec::new() });
         Ok(Some(alloc_block_state(rt, &mut st, pos, true, Vec::new())))
     });
     reg_ctx(loader, state, count, "net/minecraft/world/level/block/state/BlockBehaviour$Properties", "of", "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", |loader, state, rt, _| {
@@ -413,7 +422,7 @@ pub(super) fn register(
         let pos = args.get(2).copied().unwrap_or(JValue::Null);
         let _ = rt;
         let mut st = lock(state);
-        st.block_entity_positions.insert(handle.0, pos);
+        st.block_states.block_entity_positions.insert(handle.0, pos);
         set_object_prop(&mut st, handle, "block_entity_type", args.get(1).copied().unwrap_or(JValue::Null));
         set_object_prop(&mut st, handle, "block_entity_state", args.get(3).copied().unwrap_or(JValue::Null));
         Ok(None)
@@ -475,7 +484,7 @@ pub(super) fn register(
         loader.register_static_field_factory("net/minecraft/world/level/block/Block", "stateDefinition", "Lnet/minecraft/world/level/block/state/StateDefinition;", Arc::new(move |rt| {
             let handle = rt.heap.alloc_instance(ClassId::OBJECT, 0);
             let mut st = lock(&captured);
-            st.maps.entry(handle.0).or_default();
+            st.collections.maps.entry(handle.0).or_default();
             st.object_props.entry(handle.0).or_default();
             JValue::Ref(handle)
         }));

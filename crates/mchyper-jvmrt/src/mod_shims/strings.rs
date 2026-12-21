@@ -25,7 +25,7 @@ pub(super) fn format_integer_arg(state: &ShimState, value: JValue) -> Option<i64
         JValue::I64(v) => Some(v),
         JValue::F64(v) => Some(v as i64),
         JValue::Ref(handle) => state
-            .boxed
+            .boxed_numbers.boxed
             .get(&handle.0)
             .and_then(|inner| format_integer_arg(state, *inner)),
         JValue::Null => None,
@@ -38,7 +38,7 @@ pub(super) fn format_float_arg(state: &ShimState, value: JValue) -> Option<f64> 
         JValue::I64(v) => Some(v as f64),
         JValue::F64(v) => Some(v),
         JValue::Ref(handle) => state
-            .boxed
+            .boxed_numbers.boxed
             .get(&handle.0)
             .and_then(|inner| format_float_arg(state, *inner)),
         JValue::Null => None,
@@ -210,7 +210,7 @@ pub(super) fn java_string_format(
             'b' | 'B' => {
                 let truth = match value {
                     JValue::Null => false,
-                    JValue::Ref(handle) => match state.boxed.get(&handle.0) {
+                    JValue::Ref(handle) => match state.boxed_numbers.boxed.get(&handle.0) {
                         Some(JValue::I32(v)) => *v != 0,
                         Some(_) => true,
                         None => true,

@@ -5,6 +5,12 @@ use crate::mod_shims::block_pos::pos_of;
 use crate::mod_shims::block_states::alloc_block_state;
 use crate::mod_shims::resource_location::alloc_resource_key;
 
+/// Side tables this family keeps in [`ShimState`].
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) levels: HashMap<i32, LevelData>,
+}
+
 #[derive(Default)]
 pub(super) struct LevelData {
     pub(super) client_side: bool,
@@ -28,7 +34,7 @@ pub(super) fn level_random_value(
     let random = rt.heap.alloc_instance(SHIM_CLASS_RANDOM_SOURCE, 0);
     let seed = 0x9E37_79B9_7F4A_7C15_u64
         ^ (handle.0 as u32 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    state.random_seed.insert(random.0, seed);
+    state.random.random_seed.insert(random.0, seed);
     let value = JValue::Ref(random);
     set_object_prop(state, handle, "random", value);
     set_object_prop(state, random, "level", JValue::Ref(handle));
@@ -57,7 +63,7 @@ pub(super) fn alloc_block_entity(
     pos: JValue,
 ) -> JValue {
     let handle = rt.heap.alloc_instance(SHIM_CLASS_BLOCK_ENTITY, 0);
-    state.block_entity_positions.insert(handle.0, pos);
+    state.block_states.block_entity_positions.insert(handle.0, pos);
     JValue::Ref(handle)
 }
 
@@ -73,11 +79,11 @@ pub(super) fn register(
         let pos_handle = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "Level.getBlockState pos missing".to_owned())?;
         let mut st = lock(state);
         let coords = pos_of(rt, &st, pos_handle).ok_or_else(|| "Level.getBlockState pos not BlockPos".to_owned())?;
-        if let Some(value) = st.levels.get(&level_handle.0).and_then(|level| level.blocks.get(&coords)).copied() {
+        if let Some(value) = st.level.levels.get(&level_handle.0).and_then(|level| level.blocks.get(&coords)).copied() {
             return Ok(Some(value));
         }
         let air = alloc_block_state(rt, &mut st, JValue::Null, true, Vec::new());
-        st.levels.entry(level_handle.0).or_default().blocks.insert(coords, air);
+        st.level.levels.entry(level_handle.0).or_default().blocks.insert(coords, air);
         Ok(Some(air))
     };
     let level_block_entity_getter = |state: &Arc<Mutex<ShimState>>, rt: &mut McRuntime, args: &[JValue]| -> ShimResult {
@@ -86,11 +92,11 @@ pub(super) fn register(
         let pos_handle = pos_value.as_ref().ok_or_else(|| "Level.getBlockEntity pos missing".to_owned())?;
         let mut st = lock(state);
         let coords = pos_of(rt, &st, pos_handle).ok_or_else(|| "Level.getBlockEntity pos not BlockPos".to_owned())?;
-        if let Some(value) = st.levels.get(&level_handle.0).and_then(|level| level.block_entities.get(&coords)).copied() {
+        if let Some(value) = st.level.levels.get(&level_handle.0).and_then(|level| level.block_entities.get(&coords)).copied() {
             return Ok(Some(value));
         }
         let entity = alloc_block_entity(rt, &mut st, pos_value);
-        st.levels.entry(level_handle.0).or_default().block_entities.insert(coords, entity);
+        st.level.levels.entry(level_handle.0).or_default().block_entities.insert(coords, entity);
         Ok(Some(entity))
     };
     for owner in [
@@ -114,7 +120,7 @@ pub(super) fn register(
     }
     reg(loader, state, count, "net/minecraft/world/level/Level", "isClientSide", "()Z", |state, _, args| {
         let handle = recv_handle(args)?;
-        let client = lock(state).levels.get(&handle.0).is_some_and(|level| level.client_side);
+        let client = lock(state).level.levels.get(&handle.0).is_some_and(|level| level.client_side);
         Ok(Some(JValue::I32(i32::from(client))))
     });
     for owner in [
@@ -123,14 +129,14 @@ pub(super) fn register(
     ] {
         reg(loader, state, count, owner, "isClientSide", "()Z", |state, _, args| {
             let handle = recv_handle(args)?;
-            let client = lock(state).levels.get(&handle.0).is_some_and(|level| level.client_side);
+            let client = lock(state).level.levels.get(&handle.0).is_some_and(|level| level.client_side);
             Ok(Some(JValue::I32(i32::from(client))))
         });
     }
     reg(loader, state, count, "net/minecraft/client/multiplayer/ClientLevel", "isClientSide", "()Z", |_, _, _| Ok(Some(JValue::I32(1))));
     reg(loader, state, count, "net/minecraft/world/level/Level", "getGameTime", "()J", |state, rt, args| {
         let handle = recv_handle(args)?;
-        let tick = lock(state).levels.get(&handle.0).map_or_else(|| rt.world.current_tick() as i64, |level| level.game_time);
+        let tick = lock(state).level.levels.get(&handle.0).map_or_else(|| rt.world.current_tick() as i64, |level| level.game_time);
         Ok(Some(JValue::I64(tick)))
     });
     reg(loader, state, count, "net/minecraft/world/level/Level", "setBlockAndUpdate", "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;)Z", |state, rt, args| {
@@ -139,7 +145,7 @@ pub(super) fn register(
         let block_state = args.get(2).copied().unwrap_or(JValue::Null);
         let mut st = lock(state);
         let coords = pos_of(rt, &st, pos_handle).ok_or_else(|| "Level.setBlockAndUpdate pos not BlockPos".to_owned())?;
-        st.levels.entry(level_handle.0).or_default().blocks.insert(coords, block_state);
+        st.level.levels.entry(level_handle.0).or_default().blocks.insert(coords, block_state);
         Ok(Some(JValue::I32(1)))
     });
     reg(loader, state, count, "net/minecraft/world/level/Level", "setBlock", "(Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;I)Z", |state, rt, args| {
@@ -148,7 +154,7 @@ pub(super) fn register(
         let block_state = args.get(2).copied().unwrap_or(JValue::Null);
         let mut st = lock(state);
         let coords = pos_of(rt, &st, pos_handle).ok_or_else(|| "Level.setBlock pos not BlockPos".to_owned())?;
-        st.levels.entry(level_handle.0).or_default().blocks.insert(coords, block_state);
+        st.level.levels.entry(level_handle.0).or_default().blocks.insert(coords, block_state);
         Ok(Some(JValue::I32(1)))
     });
     reg(loader, state, count, "net/minecraft/world/level/Level", "removeBlockEntity", "(Lnet/minecraft/core/BlockPos;)V", |state, rt, args| {
@@ -156,7 +162,7 @@ pub(super) fn register(
         let pos_handle = args.get(1).and_then(|v| v.as_ref()).ok_or_else(|| "Level.removeBlockEntity pos missing".to_owned())?;
         let mut st = lock(state);
         let coords = pos_of(rt, &st, pos_handle).ok_or_else(|| "Level.removeBlockEntity pos not BlockPos".to_owned())?;
-        if let Some(level) = st.levels.get_mut(&level_handle.0) {
+        if let Some(level) = st.level.levels.get_mut(&level_handle.0) {
             level.block_entities.remove(&coords);
         }
         Ok(None)
@@ -297,7 +303,7 @@ pub(super) fn register(
                 return Ok(Some(JValue::I32(0)));
             }
             let mut st = lock(state);
-            st.levels.entry(handle.0).or_default().entities.push(entity);
+            st.level.levels.entry(handle.0).or_default().entities.push(entity);
             let props = st.object_props.entry(handle.0).or_default();
             props.insert("last_entity".to_owned(), entity);
             let count = props.get("entity_count").and_then(|value| value.as_i32()).unwrap_or(0) + 1;
@@ -326,7 +332,7 @@ pub(super) fn register(
             let flags = args.get(4).and_then(|value| value.as_i32()).unwrap_or(0);
             let mut st = lock(state);
             let coords = pos_of(rt, &st, pos_handle).ok_or_else(|| "Level.sendBlockUpdated pos not BlockPos".to_owned())?;
-            let level = st.levels.entry(handle.0).or_default();
+            let level = st.level.levels.entry(handle.0).or_default();
             level.blocks.insert(coords, block_state);
             let props = st.object_props.entry(handle.0).or_default();
             props.insert("last_block_update_state".to_owned(), block_state);
@@ -336,14 +342,14 @@ pub(super) fn register(
         reg(loader, state, count, owner, "getDayTime", "()J", |state, _, args| {
             let handle = recv_handle(args)?;
             let st = lock(state);
-            let day_time = st.levels.get(&handle.0).map_or(0, |level| level.day_time);
+            let day_time = st.level.levels.get(&handle.0).map_or(0, |level| level.day_time);
             Ok(Some(JValue::I64(day_time)))
         });
         reg(loader, state, count, owner, "setDayTime", "(J)V", |state, _, args| {
             let handle = recv_handle(args)?;
             let day_time = i64_arg(args, 1)?;
             let mut st = lock(state);
-            st.levels.entry(handle.0).or_default().day_time = day_time;
+            st.level.levels.entry(handle.0).or_default().day_time = day_time;
             Ok(None)
         });
     }
@@ -371,7 +377,7 @@ pub(super) fn register(
     reg(loader, state, count, "net/minecraft/server/level/ServerLevel", "isClientSide", "()Z", |_, _, _| Ok(Some(JValue::I32(0))));
     reg(loader, state, count, "net/minecraft/client/multiplayer/ClientLevel", "getGameTime", "()J", |state, _, args| {
         let handle = recv_handle(args)?;
-        Ok(Some(JValue::I64(lock(state).levels.get(&handle.0).map_or(0, |l| l.game_time))))
+        Ok(Some(JValue::I64(lock(state).level.levels.get(&handle.0).map_or(0, |l| l.game_time))))
     });
     reg(loader, state, count, "net/minecraft/client/multiplayer/ClientLevel", "isAreaLoaded", "(Lnet/minecraft/core/BlockPos;I)Z", |_, _, _| Ok(Some(JValue::I32(1))));
     reg(loader, state, count, "net/minecraft/client/multiplayer/ClientLevel", "registryAccess", "()Lnet/minecraft/core/RegistryAccess;", |state, rt, args| {
@@ -388,7 +394,7 @@ pub(super) fn register(
     });
     reg(loader, state, count, "net/minecraft/server/level/ServerLevel", "getGameTime", "()J", |state, _, args| {
         let handle = recv_handle(args)?;
-        Ok(Some(JValue::I64(lock(state).levels.get(&handle.0).map_or(0, |l| l.game_time))))
+        Ok(Some(JValue::I64(lock(state).level.levels.get(&handle.0).map_or(0, |l| l.game_time))))
     });
     // Level / server / player residuals
     reg(loader, state, count, "net/minecraft/world/level/Level", "getRecipeManager", "()Lnet/minecraft/world/item/crafting/RecipeManager;", |state, rt, args| {
@@ -443,10 +449,10 @@ pub(super) fn register(
     reg(loader, state, count, "net/minecraft/server/level/ServerLevel", "getPlayers", "(Ljava/util/function/Predicate;)Ljava/util/List;", |state, rt, args| {
         let handle = recv_handle(args)?;
         let predicate = args.get(1).copied().unwrap_or(JValue::Null);
-        let existing = lock(state).lists.get(&handle.0).cloned().unwrap_or_default();
+        let existing = lock(state).collections.lists.get(&handle.0).cloned().unwrap_or_default();
         let mut st = lock(state);
         let list = rt.heap.alloc_instance(crate::heap::CLASS_ARRAY_LIST, 0);
-        st.lists.insert(list.0, existing);
+        st.collections.lists.insert(list.0, existing);
         let _ = predicate;
         Ok(Some(JValue::Ref(list)))
     });
@@ -493,7 +499,7 @@ pub(super) fn register(
                 .ok_or_else(|| "Level.isLoaded pos not BlockPos".to_owned())?;
             let chunk = (coords.0.div_euclid(16), coords.2.div_euclid(16));
             let loaded = st
-                .levels
+                .level.levels
                 .get(&handle.0)
                 .is_some_and(|level| level.loaded_chunks.contains(&chunk));
             Ok(Some(JValue::I32(i32::from(loaded))))
@@ -503,7 +509,7 @@ pub(super) fn register(
             let chunk_x = i32_arg(args, 1)?;
             let chunk_z = i32_arg(args, 2)?;
             let loaded = lock(state)
-                .levels
+                .level.levels
                 .get(&handle.0)
                 .is_some_and(|level| level.loaded_chunks.contains(&(chunk_x, chunk_z)));
             Ok(Some(JValue::I32(i32::from(loaded))))
@@ -518,7 +524,7 @@ pub(super) fn register(
             let mut st = lock(state);
             let coords = pos_of(rt, &st, pos_handle)
                 .ok_or_else(|| "Level.setBlockAndUpdate pos not BlockPos".to_owned())?;
-            let level = st.levels.entry(level_handle.0).or_default();
+            let level = st.level.levels.entry(level_handle.0).or_default();
             level.blocks.insert(coords, block_state);
             level
                 .loaded_chunks
@@ -535,7 +541,7 @@ pub(super) fn register(
             let coords = pos_of(rt, &st, pos_handle)
                 .ok_or_else(|| "Level.removeBlock pos not BlockPos".to_owned())?;
             let removed = st
-                .levels
+                .level.levels
                 .get_mut(&level_handle.0)
                 .and_then(|level| level.blocks.remove(&coords))
                 .is_some();

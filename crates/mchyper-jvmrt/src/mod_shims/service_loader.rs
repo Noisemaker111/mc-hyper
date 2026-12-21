@@ -175,7 +175,7 @@ pub(super) fn register(
             let it = rt.heap.alloc_instance(SHIM_CLASS_ITERATOR, 0);
             let mut st = lock(state);
             st.services.iterators.insert(it.0);
-            st.iterators.insert(it.0, (providers, 0));
+            st.collections.iterators.insert(it.0, (providers, 0));
             Ok(Some(JValue::Ref(it)))
         },
     );
