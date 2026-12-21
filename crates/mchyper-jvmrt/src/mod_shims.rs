@@ -69,6 +69,7 @@ mod registry_holders;
 mod registry_set_builder;
 mod resource_location;
 mod service_loader;
+pub(crate) mod shim_classes;
 mod sound_events;
 mod stack_walker;
 mod state_properties;
