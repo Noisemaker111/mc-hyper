@@ -28,6 +28,8 @@ use mchyper_server::rcon::{RconConfig, RconServer};
 use mchyper_server::runtime_inventory::{
     RuntimeInventoryOptions, format_runtime_inventory_report, run_runtime_inventory,
 };
+mod fleet_emit;
+
 use mchyper_server::server::{HyperServer, ServerConfig, serve};
 use mchyper_server::vanilla_session::{VanillaSessionConfig, VanillaSessionServer};
 use mchyper_server::world_store::WorldStore;
@@ -1377,6 +1379,13 @@ fn main() -> ExitCode {
 
 fn run_main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    fleet_emit::emit(
+        "cli.invoke",
+        args.first().map(String::as_str).unwrap_or("self-check"),
+    );
+    if args.first().map(String::as_str) == Some("--serve") {
+        fleet_emit::emit("server.start", "serve");
+    }
     match args.as_slice() {
         [] => {
             println!(
