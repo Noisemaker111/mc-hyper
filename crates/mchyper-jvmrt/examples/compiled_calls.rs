@@ -3,5 +3,5 @@
 mod oracle;
 
 fn main() {
-    oracle::replay(&mut mchyper_jvmrt::classloader::ModClassLoader::new());
+    oracle::on_java_thread(|| oracle::replay(&mut mchyper_jvmrt::classloader::ModClassLoader::new()));
 }
