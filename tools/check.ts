@@ -1,10 +1,8 @@
 #!/usr/bin/env bun
-// Command: `bun run check` — the one gate for a commit: tool tests and the Rust
-// runtime edit check in parallel, each streamed with its name and timed.
-// Target 30 s–2 min on Jon's PC. Pack runs and desktop sessions are release or
-// manual gates, never per commit.
-// The repo is private, so GitHub runs this only when dispatched by hand
-// (.github/workflows/tools.yml); there is no push-triggered hosted CI.
+// Command: `bun run check` — the fast tool tests and the Rust runtime edit check in
+// parallel, each streamed with its name and timed. It runs on the door's runner
+// after every landing (door.json `after`); the door itself checks what a change
+// reaches. Pack runs and desktop sessions are release or manual gates.
 import { runSteps, type Step } from "./lib/check-steps.ts";
 
 const STEPS: Step[] = [

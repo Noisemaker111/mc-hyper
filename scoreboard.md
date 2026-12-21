@@ -12,7 +12,7 @@ The [README](README.md#player-acceptance) defines drop-in play and recovery. **N
 **Invented runtime semantics open: 13/16** ([ledger](docs/invented-semantics.tsv)): `exec-step-budget`, `exec-depth-limit`, `platform-clinit-best-effort`, `eiie-enum-only`, `static-field-shim-descriptor-tolerant`, `method-shim-descriptor-tolerant`, `string-value-copy`, `string-unknown-field-default`, `native-getfield-default`, `native-putfield-dropped`, `interp-external-field-default`, `getfield-null-not-npe`, `object-tostring-stringify`.
 <!-- /generated:headline -->
 
-The block above is generated at land time by `bun tools/land-slice.ts`; do not edit it by hand. Rerun with `bun tools/reference-coverage.ts` (about 6 s; [reference.json](reference.json) declares the reference). Raise the headline by deleting shims and running the original bytecode, or by proving a native-boundary shim against the Java oracle. A new shim lowers it. The startup, join and play counts below are gates: they must not regress, but they are not the target.
+The block above is regenerated after each landing by `bun tools/land-slice.ts --after`; do not edit it by hand. Rerun with `bun tools/reference-coverage.ts` (about 6 s; [reference.json](reference.json) declares the reference). Raise the headline by deleting shims and running the original bytecode, or by proving a native-boundary shim against the Java oracle. A new shim lowers it. The startup, join and play counts below are gates: they must not regress, but they are not the target.
 
 ## Cross-version & loader matrix (honest end-to-end status)
 

@@ -11,7 +11,7 @@ Use this when running tests, profiling `crates/mchyper-*`, verifying parity, or 
 
 - Fast cross-platform check (`<1s` on Windows or Linux): `bun run test:fast` (lint, map finders, profile, density summary, status, tool unit checks).
 - Full pure-Rust workspace gate: `bun tools/native-check.ts` (cargo check/test across `crates/mchyper-*`); add `--clippy` for warnings-as-errors lint and `--ts` for the TypeScript fast gate.
-- Tool smoke suite (matches `.github/workflows/tools.yml`): `bun tools/job.ts --list`, then `bun tools/job.ts smoke` or `bun tools/job.ts rust-check`.
+- Tool smoke suite: `bun tools/job.ts --list`, then `bun tools/job.ts smoke` or `bun tools/job.ts rust-check`.
 - Real unmodified desktop-client proof: `bun tools/real-client-test.ts --client-dir <dir> --spawn-server target/release/mchyper-server --pack <pack-dir> --world <world-dir>` (see `--help`; exits 0 only on a clean client-side play entry that holds with no disconnect or exception).
 - Parity check: `bun tools/parity-diff.ts --golden <expected.json> <actual.json>` (or positional `<expected> <actual>`), with `--check-guard` before merge and `--negative-control` when changing the checker.
 - Quiet timed jobs (evidence for receipts in `results/`): run from Jon's PC via `compute --need quiet,cpu:16g -- tools/job.sh <recipe>`; list recipes with `bun tools/job.ts --list`.

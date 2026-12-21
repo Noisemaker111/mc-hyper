@@ -1,0 +1,107 @@
+{
+  "trunk": "hyper-v1",
+  "format": [
+    {
+      "name": "whitespace and conflict markers",
+      "run": "git diff --check {base} {sha}"
+    }
+  ],
+  "lint": [
+    {
+      "name": "golden guard and stub macros in changed Rust (land.ts ready)",
+      "run": "bun tools/land.ts ready --base {base}"
+    },
+    {
+      "name": "binding lint and syntax of changed files (edit-check --lint-only)",
+      "files": [
+        "crates/**/*.rs",
+        "native/**/*.rs",
+        "tools/**/*.ts",
+        "lib/**/*.ts"
+      ],
+      "run": "bun tools/edit-check.ts --lint-only {files}"
+    }
+  ],
+  "typecheck": [
+    {
+      "name": "cargo check --workspace (rebuilds only what the change reaches)",
+      "when": [
+        "**/*.rs",
+        "**/Cargo.toml",
+        "Cargo.lock"
+      ],
+      "env": {
+        "CARGO_TARGET_DIR": "{cache}/target",
+        "CARGO_PROFILE_DEV_DEBUG": "0"
+      },
+      "run": "cargo check --locked --workspace"
+    }
+  ],
+  "tests": [
+    {
+      "name": "bun tool tests the change reaches",
+      "tests": [
+        "tools/**/*.test.ts",
+        "lib/**/*.test.ts"
+      ],
+      "skip": [
+        "**/*.perf.test.ts",
+        "tools/base/run-4base.test.ts",
+        "tools/lib/client-probe.test.ts",
+        "tools/lib/constructor-blockers.test.ts",
+        "tools/lib/constructor-coverage.test.ts",
+        "tools/lib/constructor-lanes.test.ts",
+        "tools/lib/constructor-pool.test.ts",
+        "tools/lib/main.test.ts",
+        "tools/lib/nested-providers.test.ts",
+        "tools/lib/pack-matrix.test.ts",
+        "tools/lib/pack-reuse.test.ts",
+        "tools/lib/pack-wave.test.ts",
+        "tools/lib/real-client.test.ts",
+        "tools/lib/run.test.ts",
+        "tools/lib/steps.test.ts"
+      ],
+      "run": "bun test --timeout 30000 $(for t in {tests}; do printf './%s ' \"$t\"; done)"
+    },
+    {
+      "name": "cargo test --lib (crates owning the change; mchyper-aot's after landing)",
+      "crates": "owners",
+      "env": {
+        "CARGO_TARGET_DIR": "{cache}/target",
+        "CARGO_PROFILE_DEV_DEBUG": "0"
+      },
+      "run": "cargo test --locked {crates} --lib --no-fail-fast",
+      "skipCrates": [
+        "mchyper-aot"
+      ]
+    }
+  ],
+  "leak": {
+    "public": false
+  },
+  "after": [
+    {
+      "run": "bun run check",
+      "okExit": [
+        0
+      ],
+      "maxMinutes": 30
+    },
+    {
+      "run": "cargo test --locked --workspace --lib --no-fail-fast",
+      "okExit": [
+        0
+      ],
+      "maxMinutes": 30
+    },
+    {
+      "run": "bun tools/land-slice.ts --after",
+      "on": "pc",
+      "okExit": [
+        0
+      ],
+      "maxMinutes": 60
+    }
+  ],
+  "live": "~/Projects/mc-hyper"
+}

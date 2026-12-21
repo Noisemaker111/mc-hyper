@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { HEADLINE_END, HEADLINE_START, type Coverage, onlyGenerated, pushRaced, renderHeadline, replaceHeadline, throughputRow } from "../land-slice.ts";
+import { HEADLINE_END, HEADLINE_START, type Coverage, onlyGenerated, renderHeadline, replaceHeadline, throughputRow } from "../land-slice.ts";
 
 const cov: Coverage = {
   results: [{ pack: "p", jars: 468, external: 284710, original: 176201, oracleVerified: 0, shimmedRefs: 94521, shims: 2130,
@@ -9,7 +9,7 @@ const cov: Coverage = {
   inventedOpen: 15, inventedTotal: 16,
 };
 
-test("only conflicts in generated records are resolved by regeneration", () => {
+test("a change that touched only the generated records is a records commit", () => {
   expect(onlyGenerated(["scoreboard.md", "docs/throughput.tsv"])).toBe(true);
   expect(onlyGenerated(["scoreboard.md", "crates/mchyper-jvmrt/src/mod_shims.rs"])).toBe(false);
   expect(onlyGenerated([])).toBe(false);
@@ -38,10 +38,4 @@ test("a throughput row has one cell per header column", () => {
   expect(row.length).toBe(header.length);
   expect(row[header.indexOf("rebase_s")]).toBe("12");
   expect(row[header.indexOf("percent")]).toBe("61.9");
-});
-
-test("only a moved remote counts as a push race; hook failures surface", () => {
-  expect(pushRaced(" ! [rejected]        HEAD -> hyper-v1 (fetch first)\nerror: failed to push some refs")).toBe(true);
-  expect(pushRaced(" ! [rejected]        HEAD -> hyper-v1 (non-fast-forward)")).toBe(true);
-  expect(pushRaced("error: failed to push some refs to 'origin'\n4thwall pre-push: blocked")).toBe(false);
 });

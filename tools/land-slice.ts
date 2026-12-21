@@ -1,12 +1,13 @@
 #!/usr/bin/env bun
-// Command: `compute --here -- bun tools/land-slice.ts --note "what landed" [--agents N] [--accept-gate-change "what it exposed"] [--dry-run]`
-// Lands the current branch's commits on trunk (`origin hyper-v1`) for a shim-family owner:
-//   1. rebase onto origin/hyper-v1, resolving conflicts in generated records by regeneration
-//      (scoreboard headline, tools/reference-baseline.json, docs/throughput.tsv) and timing it;
-//   2. build the server, run the reference ratchet, the six-mod construct gate and `bun run check`;
-//   3. regenerate the records from `reference-coverage`, commit them, push; on a push race, repeat.
-// Nobody edits the generated records by hand, so parallel slices never conflict on bookkeeping.
-import { existsSync, mkdirSync, mkdtempSync, copyFileSync, readFileSync, writeFileSync } from "node:fs";
+// Command: `bun tools/land-slice.ts --after` (door.json's after on this PC) | `bun tools/land-slice.ts --accept-gate-change "what it exposed"`
+// Changes land with `door`; this never gates one. After a landing, on this PC (it holds the pack):
+//   1. build the server, run the reference ratchet and the six-mod construct gate against the last landed receipts;
+//   2. regenerate the records (scoreboard headline, tools/reference-baseline.json, docs/throughput.tsv) from
+//      reference-coverage in a scratch worktree of the landed commit, and land them with one `door` run.
+// A landing that touched only the records is skipped, so a records commit never regenerates itself.
+// Nobody edits the generated records by hand. A construct-gate outcome change fails the run (the door opens an
+// issue); once it is judged faithful, `--accept-gate-change` makes that run's receipts the new baseline.
+import { existsSync, mkdirSync, mkdtempSync, copyFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -27,10 +28,8 @@ export type Coverage = {
 const n = (v: number) => v.toLocaleString("en-US");
 const pct = (a: number, b: number) => (b ? ((100 * a) / b).toFixed(1) : "0.0");
 
-/** Conflicted paths that only touch generated records can be resolved by regenerating them. */
+/** A change that touched only the generated records (a records commit): nothing to regenerate after it lands. */
 export const onlyGenerated = (paths: string[]) => paths.length > 0 && paths.every((p) => GENERATED.includes(p));
-// A push loses a race only when the remote moved; anything else (a hook, credentials) must surface.
-export const pushRaced = (out: string) => /\[rejected\]|fetch first|non-fast-forward|cannot lock ref/.test(out);
 
 /** The scoreboard headline, rendered from reference-coverage output and the open ledger rows. */
 export function renderHeadline(cov: Coverage, openRows: string[]): string {
@@ -61,99 +60,89 @@ export function throughputRow(time: string, commit: string, agents: number, cov:
 }
 
 function sh(cmd: string[], opts: { cwd: string; allowFail?: boolean; quiet?: boolean }) {
-  const p = Bun.spawnSync(cmd, { cwd: opts.cwd, stdout: "pipe", stderr: "pipe", env: process.env });
+  const p = Bun.spawnSync(cmd, { cwd: opts.cwd, stdout: "pipe", stderr: "pipe", env: process.env, windowsHide: true });
   const out = p.stdout.toString() + p.stderr.toString();
   if (!opts.quiet) process.stdout.write(out.split("\n").slice(-12).join("\n"));
   if (p.exitCode !== 0 && !opts.allowFail) throw Error(`${cmd.join(" ")} failed (exit ${p.exitCode})\n${out.slice(-3000)}`);
   return { code: p.exitCode ?? 1, out };
 }
 
+const EXES = ["target/iterate/mchyper-server.exe", "target/iterate/mchyper-server"];
+const GATE_OUT = ".runs/land-gate";
+const GATE_BASE = join(MAIN, ".runs/shim-slices/latest/construction.tsv");
+
+/** Makes the newest construct-gate receipts the baseline the next after run compares against. */
+function acceptGateChange(root: string, why: string) {
+  const receipts = join(root, GATE_OUT, "construction.tsv");
+  if (!existsSync(receipts)) throw Error(`no construct-gate receipts at ${receipts}: the after run makes them`);
+  mkdirSync(join(MAIN, ".runs/shim-slices/latest"), { recursive: true });
+  copyFileSync(receipts, GATE_BASE);
+  console.log(`construct-gate baseline is now ${receipts} (${why})`);
+}
+
+/** door.json's after on this PC: gates against the last landed receipts, then the records, landed by one door run. */
+async function after(root: string, agents: number) {
+  const git = (args: string[], cwd = root) => sh(["git", ...args], { cwd, quiet: true }).out.trim();
+  const head = git(["rev-parse", "HEAD"]);
+  const touched = git(["diff-tree", "--no-commit-id", "--name-only", "-r", head]).split(/\r?\n/).filter(Boolean);
+  if (onlyGenerated(touched)) return console.log(`${head.slice(0, 9)} touched only the records: nothing to regenerate`);
+  const pack = existsSync(join(root, CANONICAL_PACK)) ? join(root, CANONICAL_PACK) : join(MAIN, CANONICAL_PACK);
+
+  // 1. Gates.
+  sh(["cargo", "build", "-p", "mchyper-server", "--profile", "iterate"], { cwd: root });
+  const exe = EXES.map((e) => join(root, e)).find((e) => existsSync(e));
+  if (!exe) throw Error("cargo build -p mchyper-server --profile iterate made no server binary");
+  const scratch = mkdtempSync(join(tmpdir(), "land-slice-"));
+  try {
+    const covJson = join(scratch, "coverage.json");
+    sh(["bun", "tools/reference-coverage.ts", "--pack", pack, "--exe", exe, "--json", covJson, "--check"], { cwd: root });
+    const cov = JSON.parse(readFileSync(covJson, "utf8")) as Coverage;
+    const gate = sh(["bash", "tools/construct-gate.sh", join(root, GATE_OUT), ...(existsSync(GATE_BASE) ? [GATE_BASE] : [])], { cwd: root, allowFail: true });
+    if (gate.code === 3) throw Error('construct gate outcome changed versus the last landed receipts; if the change is faithful: bun tools/land-slice.ts --accept-gate-change "what it exposed"');
+    if (gate.code !== 0) throw Error(`construct gate failed (exit ${gate.code})`);
+    acceptGateChange(root, `same outcome at ${head.slice(0, 9)}`);
+
+    // 2. Records, regenerated in a scratch worktree of the landed commit (the live checkout stays clean).
+    const wt = join(scratch, "records");
+    git(["worktree", "add", "-q", "--detach", wt, head]);
+    try {
+      sh(["bun", "tools/reference-coverage.ts", "--pack", pack, "--exe", exe, "--update-baseline"], { cwd: wt, quiet: true });
+      const baselinePath = join(wt, "tools/reference-baseline.json");
+      const baseline = JSON.parse(readFileSync(baselinePath, "utf8"));
+      baseline.pack = CANONICAL_PACK;
+      writeFileSync(baselinePath, `${JSON.stringify(baseline, null, 2)}\n`);
+      const ledger = readFileSync(join(wt, "docs/invented-semantics.tsv"), "utf8").split(/\r?\n/).slice(1).filter(Boolean).map((l) => l.split("\t"));
+      const scoreboardPath = join(wt, "scoreboard.md");
+      writeFileSync(scoreboardPath, replaceHeadline(readFileSync(scoreboardPath, "utf8"), renderHeadline(cov, ledger.filter((r) => r[1] === "open").map((r) => r[0]))));
+      const note = git(["log", "-1", "--format=%s", head]);
+      const now = new Date();
+      // Local wall-clock time, matching the earlier rows of docs/throughput.tsv. The door does the rebase now: 0 s here.
+      const time = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+      const tsv = join(wt, "docs/throughput.tsv");
+      writeFileSync(tsv, readFileSync(tsv, "utf8").replace(/\n*$/, "\n") + throughputRow(time, head.slice(0, 7), agents, cov, 0, note) + "\n");
+      git(["add", ...GENERATED], wt);
+      git(["commit", "-q", "-m", `records: ${note}\n\nRegenerated by tools/land-slice.ts --after from reference-coverage.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`], wt);
+      // One door run, no retry: when trunk moved, the newer landing's own after run regenerates the records.
+      const door = sh(["door"], { cwd: wt, allowFail: true });
+      if (door.code === 2 && /trunk moved/.test(door.out)) return console.log("trunk moved before the records landed: the newer landing's after run regenerates them");
+      if (door.code !== 0) throw Error(`door could not land the records (exit ${door.code})`);
+    } finally {
+      sh(["git", "worktree", "remove", "--force", wt], { cwd: root, allowFail: true, quiet: true });
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const { values } = parseArgs({
     args: Bun.argv.slice(2),
-    options: {
-      note: { type: "string" },
-      agents: { type: "string" },
-      "accept-gate-change": { type: "string" },
-      "dry-run": { type: "boolean" },
-    },
+    options: { after: { type: "boolean" }, agents: { type: "string" }, "accept-gate-change": { type: "string" } },
   });
-  if (!values.note) throw Error('usage: bun tools/land-slice.ts --note "what landed" [--agents N] [--accept-gate-change "..."]');
   const root = resolve(import.meta.dir, "..");
-  const git = (args: string[], allowFail = false) => sh(["git", ...args], { cwd: root, allowFail, quiet: true });
-  if (git(["status", "--porcelain", "--untracked-files=no"]).out.trim()) throw Error("commit or stash your changes first");
-  const pack = existsSync(join(root, CANONICAL_PACK)) ? join(root, CANONICAL_PACK) : join(MAIN, CANONICAL_PACK);
-  const gateBase = join(MAIN, ".runs/shim-slices/latest/construction.tsv");
-
-  for (let attempt = 1; attempt <= 5; attempt++) {
-    // 1. Rebase, regenerating any record conflicts.
-    const t0 = performance.now();
-    git(["fetch", "-q", "origin", "hyper-v1"]);
-    let rebase = git(["rebase", "origin/hyper-v1"], true);
-    while (rebase.code !== 0) {
-      const conflicted = git(["diff", "--name-only", "--diff-filter=U"]).out.split(/\r?\n/).filter(Boolean);
-      if (!onlyGenerated(conflicted)) {
-        git(["rebase", "--abort"], true);
-        throw Error(`rebase conflicts outside generated records, resolve them by hand: ${conflicted.join(", ") || rebase.out.slice(-500)}`);
-      }
-      // During a rebase "ours" is the upstream side; the records are regenerated below anyway.
-      git(["checkout", "--ours", "--", ...conflicted]);
-      git(["add", "--", ...conflicted]);
-      rebase = sh(["git", "-c", "core.editor=true", "rebase", "--continue"], { cwd: root, allowFail: true, quiet: true });
-    }
-    const rebaseSeconds = Math.round((performance.now() - t0) / 1000);
-    console.log(`rebased onto origin/hyper-v1 in ${rebaseSeconds} s`);
-
-    // 2. Gates.
-    sh(["cargo", "build", "-p", "mchyper-server", "--profile", "iterate"], { cwd: root });
-    const scratch = mkdtempSync(join(tmpdir(), "land-slice-"));
-    const covJson = join(scratch, "coverage.json");
-    sh(["bun", "tools/reference-coverage.ts", "--pack", pack, "--json", covJson, "--check"], { cwd: root });
-    const cov = JSON.parse(readFileSync(covJson, "utf8")) as Coverage;
-    const gateOut = join(root, ".runs/land-gate");
-    const gate = sh(["bash", "tools/construct-gate.sh", gateOut, ...(existsSync(gateBase) ? [gateBase] : [])], { cwd: root, allowFail: true });
-    if (gate.code === 3 && !values["accept-gate-change"]) {
-      throw Error("construct gate outcome changed; if the change is faithful, rerun with --accept-gate-change \"what it exposed\"");
-    }
-    if (gate.code !== 0 && gate.code !== 3) throw Error(`construct gate failed (exit ${gate.code})`);
-    sh(["bun", "run", "check"], { cwd: root });
-
-    // 3. Regenerate records and commit them.
-    const head = git(["rev-parse", "--short", "HEAD"]).out.trim();
-    sh(["bun", "tools/reference-coverage.ts", "--pack", pack, "--update-baseline"], { cwd: root, quiet: true });
-    const baselinePath = join(root, "tools/reference-baseline.json");
-    const baseline = JSON.parse(readFileSync(baselinePath, "utf8"));
-    baseline.pack = CANONICAL_PACK;
-    writeFileSync(baselinePath, `${JSON.stringify(baseline, null, 2)}\n`);
-    const ledger = readFileSync(join(root, "docs/invented-semantics.tsv"), "utf8").split(/\r?\n/).slice(1).filter(Boolean).map((l) => l.split("\t"));
-    const scoreboardPath = join(root, "scoreboard.md");
-    writeFileSync(scoreboardPath, replaceHeadline(readFileSync(scoreboardPath, "utf8"), renderHeadline(cov, ledger.filter((r) => r[1] === "open").map((r) => r[0]))));
-    const note = values["accept-gate-change"] ? `${values.note} (gate change: ${values["accept-gate-change"]})` : values.note;
-    const now = new Date();
-    // Local wall-clock time, matching the earlier rows of docs/throughput.tsv.
-    const time = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
-    const agents = Number(values.agents ?? process.env.MCHYPER_AGENTS ?? 1);
-    writeFileSync(join(root, "docs/throughput.tsv"), readFileSync(join(root, "docs/throughput.tsv"), "utf8").replace(/\n*$/, "\n") + throughputRow(time, head, agents, cov, rebaseSeconds, note) + "\n");
-    git(["add", ...GENERATED]);
-    git(["commit", "-q", "-m", `records: ${values.note}\n\nRegenerated by tools/land-slice.ts from reference-coverage.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`]);
-    if (values["dry-run"]) {
-      console.log("dry run: not pushing");
-      return;
-    }
-    const push = git(["push", "origin", "HEAD:hyper-v1"], true);
-    if (push.code === 0) {
-      if (gate.code === 0 || values["accept-gate-change"]) {
-        mkdirSync(join(MAIN, ".runs/shim-slices/latest"), { recursive: true });
-        copyFileSync(join(gateOut, "construction.tsv"), gateBase);
-      }
-      console.log(`landed ${head} + records on hyper-v1 (attempt ${attempt}, rebase ${rebaseSeconds} s)`);
-      return;
-    }
-    git(["reset", "-q", "--hard", "HEAD~1"]);
-    if (!pushRaced(push.out)) throw Error(`push failed (not a race with another landing):\n${push.out.slice(-3000)}`);
-    console.log(`push raced another landing (attempt ${attempt}); dropping the records commit and retrying`);
-  }
-  throw Error("could not land after 5 attempts");
+  if (values["accept-gate-change"]) return acceptGateChange(root, values["accept-gate-change"]);
+  if (!values.after) throw Error('usage: bun tools/land-slice.ts --after | --accept-gate-change "what it exposed" (changes land with door)');
+  await after(root, Number(values.agents ?? process.env.MCHYPER_AGENTS ?? 1));
 }
 
 if (import.meta.main) await main();
