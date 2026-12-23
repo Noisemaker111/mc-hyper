@@ -152,6 +152,40 @@ priv fn emit_runtime_helpers(mut out: std.bytes.Bytes) {
     out.push_str("    if v < lo { lo } else if v > hi { hi } else { v }\n")
     out.push_str("}\n\n")
 
+    out.push_str("@overflow(wrap)\n")
+    out.push_str("pub fn jvm_i64_clamp_i32(v: i64, lo: i32, hi: i32) -> i32 {\n")
+    out.push_str("    let lo64 = lo.to_i64()\n")
+    out.push_str("    let hi64 = hi.to_i64()\n")
+    out.push_str("    if v < lo64 { lo } else if v > hi64 { hi } else { v.to_i32() }\n")
+    out.push_str("}\n\n")
+
+    out.push_str("@overflow(wrap)\n")
+    out.push_str("pub fn jvm_i32_reverse_bytes(x: i32) -> i32 {\n")
+    out.push_str("    let u = x.to_u32()\n")
+    out.push_str("    (((u & 0xffu32) << 24u32) | ((u & 0xff00u32) << 8u32) | ((u >> 8u32) & 0xff00u32) | (u >> 24u32)).to_i32()\n")
+    out.push_str("}\n\n")
+
+    out.push_str("@overflow(wrap)\n")
+    out.push_str("pub fn jvm_i64_reverse_bytes(x: i64) -> i64 {\n")
+    out.push_str("    let u = x.to_u64()\n")
+    out.push_str("    let b0 = (u & 0xffu64) << 56u64\n")
+    out.push_str("    let b1 = (u & 0xff00u64) << 40u64\n")
+    out.push_str("    let b2 = (u & 0xff0000u64) << 24u64\n")
+    out.push_str("    let b3 = (u & 0xff000000u64) << 8u64\n")
+    out.push_str("    let b4 = (u >> 8u64) & 0xff000000u64\n")
+    out.push_str("    let b5 = (u >> 24u64) & 0xff0000u64\n")
+    out.push_str("    let b6 = (u >> 40u64) & 0xff00u64\n")
+    out.push_str("    let b7 = (u >> 56u64) & 0xffu64\n")
+    out.push_str("    (b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7).to_i64()\n")
+    out.push_str("}\n\n")
+
+    out.push_str("@overflow(wrap)\n")
+    out.push_str("pub fn jvm_i64_highest_one_bit(x: i64) -> i64 {\n")
+    out.push_str("    if x == 0i64 { return 0i64 }\n")
+    out.push_str("    let lz = x.to_u64().leading_zeros()\n")
+    out.push_str("    (0x8000000000000000u64 >> lz).to_i64()\n")
+    out.push_str("}\n\n")
+
     out.push_str("pub fn jvm_f32_min(a: f32, b: f32) -> f32 {\n")
     out.push_str("    if std.f32.is_nan(a) { return a }\n")
     out.push_str("    if std.f32.is_nan(b) { return b }\n")
@@ -895,11 +929,33 @@ priv fn emit_method_fn(
         push_line(mut out, 1u64, "let _hraw: u64 = 0u64")
         push_line(mut out, 1u64, "let _hargs: Vec<u64> = []")
     }
+    if lm.uses_host_ctx && lm.is_synchronized {
+        if lm.is_static {
+            push_line(mut out, 1u64, "_hraw = AotHostC.op(ctx, 19u32, ${lm.sync_class_type_id}u32, 1u32, 0u64)")
+            if lm.ret == .Void {
+                push_line(mut out, 1u64, "if AotHostC.has_exc(ctx) != 0u32 { return }")
+            } else {
+                push_line(mut out, 1u64, "if AotHostC.has_exc(ctx) != 0u32 { return ${val_type_default(lm.ret)} }")
+            }
+            push_line(mut out, 1u64, "defer { AotHostC.monitor_exit(ctx, ${lm.sync_class_type_id}u32, 1u32) }")
+        } else {
+            push_line(mut out, 1u64, "_hraw = AotHostC.op(ctx, 19u32, p0_r, 0u32, 0u64)")
+            if lm.ret == .Void {
+                push_line(mut out, 1u64, "if AotHostC.has_exc(ctx) != 0u32 { return }")
+            } else {
+                push_line(mut out, 1u64, "if AotHostC.has_exc(ctx) != 0u32 { return ${val_type_default(lm.ret)} }")
+            }
+            push_line(mut out, 1u64, "defer { AotHostC.monitor_exit(ctx, p0_r, 0u32) }")
+        }
+    }
 
     // Try structured emission first; fall back to dense match state machine if irreducible
+    // or if the method uses `exception_table` dispatch (which transfers to synthetic handler BBs).
     let blocks = lm.blocks.view_of()
     let used_structured = false
-    if blocks.len() == 1u64 {
+    if lm.has_exc_handlers {
+        emit_state_machine_body(blocks, call_meta, lm.ret, mut out)
+    } else if blocks.len() == 1u64 {
         let blk = blocks[0u64]
         for st in blk.stmts.view_of() {
             emit_stmt(st, call_meta, 1u64, mut out)
@@ -1284,6 +1340,11 @@ priv fn emit_aot_host_bridge_c(num_statics: u64) -> EmitFile {
     out.push_str("    if (!ctx) return 0u;\n")
     out.push_str("    VmHostCtx *h = (VmHostCtx *)(uintptr_t)ctx;\n")
     out.push_str("    return (uint32_t)h->dispatch(ctx, 17u, type_id, (uint32_t)len, 0ULL, dims, (uint32_t)len);\n")
+    out.push_str("}\n\n")
+    out.push_str("void aot_host_monitor_exit(uint64_t ctx, uint32_t obj_or_type, uint32_t is_class) {\n")
+    out.push_str("    if (!ctx) return;\n")
+    out.push_str("    VmHostCtx *h = (VmHostCtx *)(uintptr_t)ctx;\n")
+    out.push_str("    (void)h->dispatch(ctx, 20u, obj_or_type, is_class, 0ULL, NULL, 0u);\n")
     out.push_str("}\n")
     let content = out.to_str() catch { std.Malformed { .. } => "/* utf8 error */\n" }
     EmitFile { filename: "aot_host_bridge.c", content: move content }
@@ -1305,6 +1366,7 @@ priv fn emit_cdylib_host_service(mut out: std.bytes.Bytes, static_fields: [Stati
     out.push_str("    fn indy0(ctx: u64, indy_id: u32) -> u64 = \"aot_host_indy0\";\n")
     out.push_str("    fn indy_n(ctx: u64, indy_id: u32, args: [u64]) -> u64 = \"aot_host_indy_n\";\n")
     out.push_str("    fn multianew(ctx: u64, type_id: u32, dims: [u64]) -> u32 = \"aot_host_multianew\";\n")
+    out.push_str("    fn monitor_exit(ctx: u64, obj_or_type: u32, is_class: u32) = \"aot_host_monitor_exit\";\n")
     out.push_str("    fn has_exc(ctx: u64) -> u32 = \"aot_host_has_exc\";\n")
     out.push_str("    fn static_get(idx: u32) -> u64 = \"aot_static_get\";\n")
     out.push_str("    fn static_set(idx: u32, val: u64) = \"aot_static_set\";\n")
@@ -1506,7 +1568,7 @@ pub fn emit_blood_module(module: LoweredModule, kind: EmitKind) -> EmitResult {
 
     // 1. Emit `mod_aot_common.blood`
     let common = std.bytes.Bytes.with_capacity(16_384u64)
-    common.push_str("/// Auto-generated by blood-mod-aot v2.0 (DO NOT HAND-EDIT)\n")
+    common.push_str("/// Auto-generated by blood-mod-aot v3.0 (DO NOT HAND-EDIT)\n")
     common.push_str("/// Mod: ${module.mod_id} (${loader_kind_name(module.loader)})\n")
     common.push_str("/// Coverage: ${module.methods_aot}/${module.methods_total} methods (pure=${module.methods_pure_aot}, host_bridged=${module.methods_host_aot})\n")
     common.push_str("namespace mod_aot_gen\n\n")

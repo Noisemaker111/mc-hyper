@@ -981,3 +981,76 @@ test "aot_runtime_cache_key_value_packing_and_fiber_pool" {
         assert(AotBridgeC.dlopen(missing.view_of()) == 0u64)
     }
 }
+
+// ── Test 11: Phase 3 Composite Cache Key, Extended JDK Shims & Exceptions ──
+
+test "phase3_composite_cache_key_and_extended_jdk_shims" {
+    provide { AotBridgeC } {
+        // 1. Composite modpack BLAKE3 cache key invalidation on mixin order & version changes
+        let jar = std.bytes.of_str("target-mod-jar")
+        let l_a = AotMixinLayer { layer_id: "sodium", blake3_hex: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+        let l_b = AotMixinLayer { layer_id: "lithium", blake3_hex: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+        let ab: Vec<AotMixinLayer> = [
+            AotMixinLayer { layer_id: l_a.layer_id.clone(), blake3_hex: l_a.blake3_hex.clone() },
+            AotMixinLayer { layer_id: l_b.layer_id.clone(), blake3_hex: l_b.blake3_hex.clone() },
+        ]
+        let ba: Vec<AotMixinLayer> = [
+            AotMixinLayer { layer_id: l_b.layer_id.clone(), blake3_hex: l_b.blake3_hex.clone() },
+            AotMixinLayer { layer_id: l_a.layer_id.clone(), blake3_hex: l_a.blake3_hex.clone() },
+        ]
+        let k_base = compute_jar_cdylib_cache_key(jar.view_of())
+        let k_ab = compute_composite_cdylib_cache_key(jar.view_of(), ab.view_of(), "refmap-1", "fabric-0.16")
+        let k_ba = compute_composite_cdylib_cache_key(jar.view_of(), ba.view_of(), "refmap-1", "fabric-0.16")
+        let k_ref = compute_composite_cdylib_cache_key(jar.view_of(), ab.view_of(), "refmap-2", "fabric-0.16")
+        assert(k_ab != k_base)
+        assert(k_ab != k_ba)
+        assert(k_ab != k_ref)
+
+        // 2. HostException subclass hierarchy
+        assert(is_host_exception_subclass("java/lang/NumberFormatException", "java/lang/IllegalArgumentException"))
+        assert(is_host_exception_subclass("java/lang/NumberFormatException", "java/lang/RuntimeException"))
+        assert(is_host_exception_subclass("java/lang/ArithmeticException", "java/lang/Exception"))
+        assert(!is_host_exception_subclass("java/lang/ArithmeticException", "java/lang/IllegalArgumentException"))
+
+        // 3. Extended JDK shims: Integer.reverseBytes, Long.reverseBytes, Float/Double raw bits,
+        //    Math.clamp(JII)I, Math.floorDiv(JJ)J, Math.floorMod(JJ)J, overlapping System.arraycopy,
+        //    Arrays.fill(range), Arrays.copyOf(long[]), Objects.checkIndex, StringBuilder fast append
+        let vm = Vm.new()
+        let empty_classes = vm.classes.view_of()
+
+        let a_rb32: Vec<JvmVal> = [jval_int(0x12345678i32)]
+        assert(try_extended_host_native("java/lang/Integer", "reverseBytes", "(I)I", a_rb32.view_of(), empty_classes, mut vm.state)? == .Some(.Some(jval_int(0x78563412i32))))
+
+        let a_rb64: Vec<JvmVal> = [jval_long(0x0102030405060708i64)]
+        assert(try_extended_host_native("java/lang/Long", "reverseBytes", "(J)J", a_rb64.view_of(), empty_classes, mut vm.state)? == .Some(.Some(jval_long(0x0807060504030201i64))))
+
+        let a_clamp: Vec<JvmVal> = [jval_long(5000000000i64), jval_int(-10i32), jval_int(100i32)]
+        assert(try_extended_host_native("java/lang/Math", "clamp", "(JII)I", a_clamp.view_of(), empty_classes, mut vm.state)? == .Some(.Some(jval_int(100i32))))
+
+        let a_fdiv: Vec<JvmVal> = [jval_long(-7i64), jval_long(3i64)]
+        assert(try_extended_host_native("java/lang/Math", "floorDiv", "(JJ)J", a_fdiv.view_of(), empty_classes, mut vm.state)? == .Some(.Some(jval_long(-3i64))))
+        assert(try_extended_host_native("java/lang/Math", "floorMod", "(JJ)J", a_fdiv.view_of(), empty_classes, mut vm.state)? == .Some(.Some(jval_long(2i64))))
+
+        // Overlapping System.arraycopy (backward memmove: [1,2,3,4,5] -> copy 0..3 into 1..4 -> [1,1,2,3,5])
+        let arr_id = vm.state.heap.alloc_int_array([1i32, 2i32, 3i32, 4i32, 5i32])
+        let ac_args: Vec<JvmVal> = [.Ref { id: arr_id }, jval_int(0i32), .Ref { id: arr_id }, jval_int(1i32), jval_int(3i32)]
+        let _r1 = try_extended_host_native("java/lang/System", "arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V", ac_args.view_of(), empty_classes, mut vm.state)?
+        let .IntArray { idx: ai } = vm.state.heap.kinds.view_of()[arr_id.to_u64() - 1u64] else { assert(false); return }
+        let elems = vm.state.heap.int_arrays.view_of()[ai.to_u64()].view_of()
+        assert(elems[0u64] == 1i32 && elems[1u64] == 1i32 && elems[2u64] == 2i32 && elems[3u64] == 3i32 && elems[4u64] == 5i32)
+
+        // Arrays.fill(int[], from, to, val)
+        let fill_args: Vec<JvmVal> = [.Ref { id: arr_id }, jval_int(1i32), jval_int(4i32), jval_int(99i32)]
+        let _r2 = try_extended_host_native("java/util/Arrays", "fill", "([IIII)V", fill_args.view_of(), empty_classes, mut vm.state)?
+        let elems2 = vm.state.heap.int_arrays.view_of()[ai.to_u64()].view_of()
+        assert(elems2[0u64] == 1i32 && elems2[1u64] == 99i32 && elems2[3u64] == 99i32 && elems2[4u64] == 5i32)
+
+        // Fast StringBuilder append + reverse
+        let sb_id = vm.state.heap.alloc_string_builder("mc")
+        let sb_a1: Vec<JvmVal> = [.Ref { id: sb_id }, jval_int(42i32)]
+        let _r3 = try_extended_host_native("java/lang/StringBuilder", "append", "(I)Ljava/lang/StringBuilder;", sb_a1.view_of(), empty_classes, mut vm.state)?
+        let sb_rev: Vec<JvmVal> = [.Ref { id: sb_id }]
+        let _r4 = try_extended_host_native("java/lang/StringBuilder", "reverse", "()Ljava/lang/StringBuilder;", sb_rev.view_of(), empty_classes, mut vm.state)?
+        assert(heap_read_string(vm.state.heap, sb_id)? == "24cm")
+    }
+}

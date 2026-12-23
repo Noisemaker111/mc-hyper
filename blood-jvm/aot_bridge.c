@@ -312,8 +312,10 @@ int32_t jvm_aot_fiber_resume(int32_t fid, uint64_t resp, uint32_t set_exc) {
     if (fid < 0 || fid >= AOT_MAX_FIBERS) return 1;
     AotFiber *f = &g_fibers[fid];
     f->resp = resp;
-    if (set_exc) {
+    if (set_exc == 1u) {
         f->ctx.has_exception = 1u;
+    } else if (set_exc == 2u) {
+        f->ctx.has_exception = 0u;
     }
 #if defined(__x86_64__) && defined(__linux__)
     aot_ctx_switch(&f->host_sp, f->aot_sp);

@@ -18,6 +18,63 @@ priv fn push_cp_utf8(mut b: std.bytes.Bytes, s: str) {
     b.push_bytes(raw.view_of())
 }
 
+/// Build a valid JVMS §4 `.class` with one method carrying `code`, custom `access_flags`,
+/// and an optional `exception_table` (`[(start_pc, end_pc, handler_pc, catch_type)]`).
+priv fn make_method_class_ex(
+    class_name: str,
+    method_name: str,
+    method_desc: str,
+    access_flags: u16,
+    max_stack: u16,
+    max_locals: u16,
+    code: [u8],
+    ex_table: [ExceptionHandler],
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    push_u32_be(mut b, 0xcafebabeu32)
+    push_u16_be(mut b, 0u16)
+    push_u16_be(mut b, 69u16) // Java 25 major version
+    push_u16_be(mut b, 8u16)  // cp_count = 8 (indices 1..7)
+    push_cp_utf8(mut b, class_name)
+    b.push_byte(7u8)
+    push_u16_be(mut b, 1u16)
+    push_cp_utf8(mut b, "java/lang/Object")
+    b.push_byte(7u8)
+    push_u16_be(mut b, 3u16)
+    push_cp_utf8(mut b, method_name)
+    push_cp_utf8(mut b, method_desc)
+    push_cp_utf8(mut b, "Code")
+
+    push_u16_be(mut b, ACC_PUBLIC)
+    push_u16_be(mut b, 2u16)
+    push_u16_be(mut b, 4u16)
+    push_u16_be(mut b, 0u16)
+    push_u16_be(mut b, 0u16)
+
+    push_u16_be(mut b, 1u16)
+    push_u16_be(mut b, access_flags)
+    push_u16_be(mut b, 5u16)
+    push_u16_be(mut b, 6u16)
+    push_u16_be(mut b, 1u16)
+    push_u16_be(mut b, 7u16)
+    let attr_len: u32 = 12u32 + code.len().to_u32() + (ex_table.len() * 8u64).to_u32()
+    push_u32_be(mut b, attr_len)
+    push_u16_be(mut b, max_stack)
+    push_u16_be(mut b, max_locals)
+    push_u32_be(mut b, code.len().to_u32())
+    b.push_bytes(code)
+    push_u16_be(mut b, ex_table.len().to_u16())
+    for eh in ex_table {
+        push_u16_be(mut b, eh.start_pc)
+        push_u16_be(mut b, eh.end_pc)
+        push_u16_be(mut b, eh.handler_pc)
+        push_u16_be(mut b, eh.catch_type)
+    }
+    push_u16_be(mut b, 0u16)
+    push_u16_be(mut b, 0u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
 /// Build a valid JVMS §4 `.class` with one `public static` method carrying `code`.
 priv fn make_single_method_class(
     class_name: str,
@@ -27,53 +84,8 @@ priv fn make_single_method_class(
     max_locals: u16,
     code: [u8],
 ) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(512u64)
-    push_u32_be(mut b, 0xcafebabeu32)
-    push_u16_be(mut b, 0u16)
-    push_u16_be(mut b, 69u16) // Java 25 major version
-    push_u16_be(mut b, 8u16)  // cp_count = 8 (indices 1..7)
-    // #1 Utf8 class_name
-    push_cp_utf8(mut b, class_name)
-    // #2 Class -> #1
-    b.push_byte(7u8)
-    push_u16_be(mut b, 1u16)
-    // #3 Utf8 java/lang/Object
-    push_cp_utf8(mut b, "java/lang/Object")
-    // #4 Class -> #3
-    b.push_byte(7u8)
-    push_u16_be(mut b, 3u16)
-    // #5 Utf8 method_name
-    push_cp_utf8(mut b, method_name)
-    // #6 Utf8 method_desc
-    push_cp_utf8(mut b, method_desc)
-    // #7 Utf8 Code
-    push_cp_utf8(mut b, "Code")
-
-    push_u16_be(mut b, ACC_PUBLIC) // access_flags
-    push_u16_be(mut b, 2u16)       // this_class
-    push_u16_be(mut b, 4u16)       // super_class
-    push_u16_be(mut b, 0u16)       // interfaces_count
-    push_u16_be(mut b, 0u16)       // fields_count
-
-    // 1 method
-    push_u16_be(mut b, 1u16)
-    push_u16_be(mut b, ACC_PUBLIC | ACC_STATIC)
-    push_u16_be(mut b, 5u16)
-    push_u16_be(mut b, 6u16)
-    push_u16_be(mut b, 1u16) // 1 attr: Code
-    push_u16_be(mut b, 7u16) // "Code"
-    let attr_len: u32 = 12u32 + code.len().to_u32()
-    push_u32_be(mut b, attr_len)
-    push_u16_be(mut b, max_stack)
-    push_u16_be(mut b, max_locals)
-    push_u32_be(mut b, code.len().to_u32())
-    b.push_bytes(code)
-    push_u16_be(mut b, 0u16) // exception_table_length
-    push_u16_be(mut b, 0u16) // nested attrs
-
-    // class attrs
-    push_u16_be(mut b, 0u16)
-    std.bytes.Bytes.into_vec(move b)
+    let empty_ex: Vec<ExceptionHandler> = []
+    make_method_class_ex(class_name, method_name, method_desc, ACC_PUBLIC | ACC_STATIC, max_stack, max_locals, code, empty_ex.view_of())
 }
 
 test "descriptor_parser_and_mangling" {
@@ -124,6 +136,36 @@ test "blake3_mod_hash_determinism_and_invalidation" {
     // Same JAR but different emit mode -> same JAR BLAKE3, different cache key
     assert(h1.0 == h4.0)
     assert(h1.1 != h4.1)
+
+    // Phase 3: Composite Modpack Cache Key invalidation (mixins order, mixin content, refmap, loader)
+    let m_a = MixinLayerDigest { layer_id: "sodium", blake3_hex: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    let m_b = MixinLayerDigest { layer_id: "lithium", blake3_hex: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+    let m_b2 = MixinLayerDigest { layer_id: "lithium", blake3_hex: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" }
+    let order_ab: Vec<MixinLayerDigest> = [
+        MixinLayerDigest { layer_id: m_a.layer_id.clone(), blake3_hex: m_a.blake3_hex.clone() },
+        MixinLayerDigest { layer_id: m_b.layer_id.clone(), blake3_hex: m_b.blake3_hex.clone() },
+    ]
+    let order_ba: Vec<MixinLayerDigest> = [
+        MixinLayerDigest { layer_id: m_b.layer_id.clone(), blake3_hex: m_b.blake3_hex.clone() },
+        MixinLayerDigest { layer_id: m_a.layer_id.clone(), blake3_hex: m_a.blake3_hex.clone() },
+    ]
+    let order_ab2: Vec<MixinLayerDigest> = [
+        MixinLayerDigest { layer_id: m_a.layer_id.clone(), blake3_hex: m_a.blake3_hex.clone() },
+        MixinLayerDigest { layer_id: m_b2.layer_id.clone(), blake3_hex: m_b2.blake3_hex.clone() },
+    ]
+    let c_ab = compute_composite_mod_hash(jar_a.view_of(), .Cdylib, "", [], order_ab.view_of(), "intermediary-1.21.1", "fabric-0.16.9")
+    let c_ab_same = compute_composite_mod_hash(jar_a.view_of(), .Cdylib, "", [], order_ab.view_of(), "intermediary-1.21.1", "fabric-0.16.9")
+    let c_ba = compute_composite_mod_hash(jar_a.view_of(), .Cdylib, "", [], order_ba.view_of(), "intermediary-1.21.1", "fabric-0.16.9")
+    let c_ab2 = compute_composite_mod_hash(jar_a.view_of(), .Cdylib, "", [], order_ab2.view_of(), "intermediary-1.21.1", "fabric-0.16.9")
+    let c_refmap = compute_composite_mod_hash(jar_a.view_of(), .Cdylib, "", [], order_ab.view_of(), "mojmap-26.3", "fabric-0.16.9")
+    let c_loader = compute_composite_mod_hash(jar_a.view_of(), .Cdylib, "", [], order_ab.view_of(), "intermediary-1.21.1", "neoforge-21.1.119")
+
+    assert(c_ab.1 == c_ab_same.1)
+    assert(c_ab.1 != h4.1)       // mixins invalidate standalone key
+    assert(c_ab.1 != c_ba.1)     // swapping mixin priority order invalidates key
+    assert(c_ab.1 != c_ab2.1)    // editing a mixin JAR invalidates key
+    assert(c_ab.1 != c_refmap.1) // changing refmap version invalidates key
+    assert(c_ab.1 != c_loader.1) // changing loader version invalidates key
 }
 
 test "lower_and_emit_structured_loop" {
@@ -176,38 +218,47 @@ test "lower_array_and_fallback_classification" {
     ]
     let cf_arr = parse_class(make_single_method_class("bench/ArrMod", "arrOp", "(I)I", 4u16, 2u16, arr_code.view_of()).view_of())?
 
-    // Method 2: contains monitorenter/monitorexit (0xc2/0xc3) -> MUST classify as FALLBACK_INTERP(.SynchronizedOrMonitor)
-    let sync_code: Vec<u8> = [0x01u8, 0xc2u8, 0x03u8, 0xacu8]
-    let cf_sync = parse_class(make_single_method_class("bench/SyncMod", "badSync", "()I", 2u16, 1u16, sync_code.view_of()).view_of())?
+    // Method 2: contains monitorenter/monitorexit (0xc2/0xc3) -> Phase 3 lowers via VmHostCtx ops 19/20!
+    //   0: aload_0; 1: dup; 2: monitorenter; 3: monitorexit; 4: iconst_1; 5: ireturn
+    let sync_code: Vec<u8> = [0x2au8, 0x59u8, 0xc2u8, 0xc3u8, 0x04u8, 0xacu8]
+    let cf_sync = parse_class(make_single_method_class("bench/SyncMod", "withMonitor", "(Ljava/lang/Object;)I", 2u16, 1u16, sync_code.view_of()).view_of())?
 
-    // Method 3: takes ObjRef + ifnull branch -> lowers cleanly via VmHostCtx / ObjRef ABI!
-    //   0: aload_0; 1: ifnull +6 (7); 4: iconst_1; 5: ireturn; 7: iconst_0; 8: ireturn
-    let obj_code: Vec<u8> = [0x2au8, 0xc6u8, 0x00u8, 0x06u8, 0x04u8, 0xacu8, 0x00u8, 0x03u8, 0xacu8]
-    let cf_obj = parse_class(make_single_method_class("bench/ObjMod", "isNonNull", "(Ljava/lang/Object;)I", 2u16, 1u16, obj_code.view_of()).view_of())?
+    // Method 3: ACC_SYNCHRONIZED + try/catch (exception_table) -> Phase 3 lowers with defer monitor_exit + handler dispatch!
+    //   0: iload_0; 1: iload_1; 2: idiv; 3: ireturn
+    //   4 (handler_pc, catch_type=0): astore_2; 5: iconst_m1; 6: ireturn
+    let try_code: Vec<u8> = [0x1au8, 0x1bu8, 0x6cu8, 0xacu8, 0x4du8, 0x02u8, 0xacu8]
+    let try_ex: Vec<ExceptionHandler> = [ExceptionHandler { start_pc: 0u16, end_pc: 4u16, handler_pc: 4u16, catch_type: 0u16 }]
+    let cf_try = parse_class(make_method_class_ex("bench/TryMod", "safeDiv", "(II)I", ACC_PUBLIC | ACC_STATIC | ACC_SYNCHRONIZED, 2u16, 3u16, try_code.view_of(), try_ex.view_of()).view_of())?
+
+    // Method 4: legacy jsr/ret (0xa8) -> MUST classify as FALLBACK_INTERP(.UnsupportedOpcode)
+    let jsr_code: Vec<u8> = [0xa8u8, 0x00u8, 0x03u8, 0x03u8, 0xacu8]
+    let cf_jsr = parse_class(make_single_method_class("bench/OldMod", "badJsr", "()I", 2u16, 1u16, jsr_code.view_of()).view_of())?
 
     let bundle = LoadedJarBundle {
-        classes: [move cf_arr, move cf_sync, move cf_obj],
+        classes: [move cf_arr, move cf_sync, move cf_try, move cf_jsr],
         mods: [],
         nested_jar_count: 0u64,
         nested_class_count: 0u64,
         max_class_major: 69u16,
     }
     let lowered = lower_jar_bundle(bundle, "mixed")
-    assert(lowered.methods_total == 3u64)
-    assert(lowered.methods_aot == 2u64)
+    assert(lowered.methods_total == 4u64)
+    assert(lowered.methods_aot == 3u64)
     assert(lowered.methods_pure_aot == 1u64)
-    assert(lowered.methods_host_aot == 1u64)
+    assert(lowered.methods_host_aot == 2u64)
     assert(lowered.methods_fallback == 1u64)
-    assert(lowered.reason_counts[reason_index(.SynchronizedOrMonitor)] == 1u64)
+    assert(lowered.reason_counts[reason_index(.UnsupportedOpcode)] == 1u64)
 
     let emitted = emit_blood_module(lowered, .Cdylib)
-    assert(emitted.emitted_methods == 2u64)
+    assert(emitted.emitted_methods == 3u64)
     assert(emitted.emitted_pure_methods == 1u64)
-    assert(emitted.emitted_host_methods == 1u64)
+    assert(emitted.emitted_host_methods == 2u64)
     assert(emitted.c_bridge.is_some())
     assert(emitted.source.contains("jvm_new_i8_arr"))
     assert(emitted.source.contains("@export("))
     assert(emitted.source.contains("AotHostC"))
+    assert(emitted.source.contains("monitor_exit"))
+    assert(emitted.source.contains("AotHostC.op(ctx, 18u32"))
 }
 
 test "manifest_json_roundtrip" {

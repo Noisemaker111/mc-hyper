@@ -65,7 +65,7 @@ priv fn default_cache_dir() -> str needs { std.sys.Env } {
 priv fn print_usage() needs { std.sys.Stdio } {
     write_out("blood-mod-aot — Content-addressed per-mod-hash JVM -> Blood AOT compiler\n")
     write_out("Usage:\n")
-    write_out("  blood-mod-aot compile <jar> [--cache DIR] [--prefix P] [--classes C1,C2] [--emit exe|cdylib] [--force] [--emit-only]\n")
+    write_out("  blood-mod-aot compile <jar> [--cache DIR] [--prefix P] [--classes C1,C2] [--emit exe|cdylib] [--mixin-jar JAR]... [--refmap-version V] [--loader-version V] [--force] [--emit-only]\n")
     write_out("  blood-mod-aot inspect <jar> [--prefix P] [--classes C1,C2]\n")
     write_out("  blood-mod-aot run <jar> <class> <method> <desc> [args...] [--cache DIR]\n")
     write_out("  blood-mod-aot bench <jar> <class> <method> <desc> <iters> [args...] [--cache DIR]\n")
@@ -147,6 +147,9 @@ priv fn cmd_compile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
     let cache_root = default_cache_dir()
     let prefix: str = ""
     let exact: Vec<str> = []
+    let mixin_jars: Vec<str> = []
+    let refmap_version: str = ""
+    let loader_version: str = ""
     let kind: EmitKind = .Exe
     let force = false
     let emit_only = false
@@ -161,6 +164,15 @@ priv fn cmd_compile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
             i += 2u64
         } else if args[i] == "--classes" && i + 1u64 < args.len() {
             exact = parse_csv_classes(args[i + 1u64])
+            i += 2u64
+        } else if args[i] == "--mixin-jar" && i + 1u64 < args.len() {
+            mixin_jars.push(args[i + 1u64].clone())
+            i += 2u64
+        } else if args[i] == "--refmap-version" && i + 1u64 < args.len() {
+            refmap_version = args[i + 1u64].clone()
+            i += 2u64
+        } else if args[i] == "--loader-version" && i + 1u64 < args.len() {
+            loader_version = args[i + 1u64].clone()
             i += 2u64
         } else if args[i] == "--emit" && i + 1u64 < args.len() {
             if args[i + 1u64] == "cdylib" {
@@ -184,6 +196,9 @@ priv fn cmd_compile(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.
         kind,
         prefix: move prefix,
         exact_classes: move exact,
+        mixin_jars: move mixin_jars,
+        refmap_version: move refmap_version,
+        loader_version: move loader_version,
         force_rebuild: force,
         skip_native_build: emit_only,
     }
@@ -232,6 +247,9 @@ priv fn cmd_run_or_bench(args: [str], is_bench: bool) -> u8 needs { std.sys.Fs, 
         kind: .Exe,
         prefix: "",
         exact_classes: [],
+        mixin_jars: [],
+        refmap_version: "",
+        loader_version: "",
         force_rebuild: false,
         skip_native_build: false,
     }
@@ -318,6 +336,9 @@ priv fn cmd_mc_proof(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
             "net/minecraft/core/SectionPos",
             "net/minecraft/world/level/levelgen/Xoroshiro128PlusPlus",
         ],
+        mixin_jars: [],
+        refmap_version: "",
+        loader_version: "",
         force_rebuild: force,
         skip_native_build: false,
     }
@@ -331,6 +352,9 @@ priv fn cmd_mc_proof(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
             "net/minecraft/core/SectionPos",
             "net/minecraft/world/level/levelgen/Xoroshiro128PlusPlus",
         ],
+        mixin_jars: [],
+        refmap_version: "",
+        loader_version: "",
         force_rebuild: false,
         skip_native_build: false,
     }

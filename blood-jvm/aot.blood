@@ -5,7 +5,12 @@
 /// `VmHostCtx` object-graph callbacks directly into `blood-jvm`'s live `JvmHeap`.
 namespace jvm
 
-pub const AOT_CACHE_COMPILER_VERSION: str = "blood-mod-aot-v2.0"
+pub const AOT_CACHE_COMPILER_VERSION: str = "blood-mod-aot-v3.0"
+
+pub struct AotMixinLayer {
+    pub layer_id: str
+    pub blake3_hex: str
+}
 
 // ── Native C Bridge Service (`aot_bridge.c`) ────────────────────────────────
 
@@ -203,9 +208,43 @@ priv fn bytes32_to_hex(digest: [u8; 32], max_bytes: u64) -> str {
     out.to_str() catch { std.Malformed { .. } => "00000000" }
 }
 
+priv fn push_len_prefixed_str(mut buf: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    buf.push_u32_le(raw.len().to_u32())
+    buf.push_bytes(raw.view_of())
+}
+
 pub fn compute_jar_cdylib_cache_key(jar_bytes: [u8]) -> str {
     let ctx = "mc-hyper:$AOT_CACHE_COMPILER_VERSION:cdylib:all"
     let key_digest = std.hash.blake3_derive_key(ctx, jar_bytes)
+    bytes32_to_hex(key_digest, 16u64)
+}
+
+/// Composite modpack BLAKE3 cache key matching `blood-mod-aot`'s `compute_composite_mod_hash`.
+/// Encodes target JAR + ordered active Mixin JARs + refmap/loader version + compiler version.
+pub fn compute_composite_cdylib_cache_key(
+    jar_bytes: [u8],
+    mixin_layers: [AotMixinLayer],
+    refmap_version: str,
+    loader_version: str,
+) -> str {
+    if mixin_layers.is_empty() && refmap_version.is_empty() && loader_version.is_empty() {
+        return compute_jar_cdylib_cache_key(jar_bytes)
+    }
+    let jar_hex = bytes32_to_hex(std.hash.blake3(jar_bytes), 32u64)
+    let payload = std.bytes.Bytes.with_capacity(256u64 + mixin_layers.len() * 96u64)
+    push_len_prefixed_str(mut payload, jar_hex)
+    push_len_prefixed_str(mut payload, loader_version)
+    push_len_prefixed_str(mut payload, refmap_version)
+    payload.push_u64_le(mixin_layers.len())
+    for i in 0u64..mixin_layers.len() {
+        let ml = mixin_layers[i]
+        payload.push_u32_le(i.to_u32())
+        push_len_prefixed_str(mut payload, ml.layer_id)
+        push_len_prefixed_str(mut payload, ml.blake3_hex)
+    }
+    let ctx = "mc-hyper-modpack:$AOT_CACHE_COMPILER_VERSION:cdylib:all"
+    let key_digest = std.hash.blake3_derive_key(ctx, payload.view_of())
     bytes32_to_hex(key_digest, 16u64)
 }
 
@@ -403,19 +442,30 @@ pub fn find_aot_compiler_bin() -> str needs { std.sys.Env } {
     "blood-mod-aot"
 }
 
-/// Hash `jar_path` -> look up `<cache_root>/<mod-hash>/libmod_native.so` (warm hit < 2 ms)
-/// or invoke `blood-mod-aot compile <jar> --emit cdylib --cache <cache_root>` on cache miss,
-/// then `dlopen` and register all native symbols into `rt`!
-pub fn AotRuntime.load_or_compile_jar(
+/// Hash `jar_path` + ordered active Mixin JARs + refmap/loader version -> look up composite
+/// `<cache_root>/<composite-key>/libmod_native.so` or invoke `blood-mod-aot compile --emit cdylib`
+/// on cache miss, then `dlopen` and register all native symbols into `rt`!
+pub fn AotRuntime.load_or_compile_jar_composite(
     mut rt: AotRuntime,
     jar_path: str,
     cache_root: str,
     aot_bin: str,
+    mixin_jar_paths: [str],
+    refmap_version: str,
+    loader_version: str,
 ) -> (bool, u64) needs { std.sys.Fs, std.sys.Process, AotBridgeC } fails { AotLoadError } {
     let raw_jar = try { std.sys.Fs.read(jar_path)? } catch {
         err => fail .Io { err }
     }
-    let key = compute_jar_cdylib_cache_key(raw_jar.view_of())
+    let layers: Vec<AotMixinLayer> = Vec.with_capacity(mixin_jar_paths.len())
+    for mp in mixin_jar_paths {
+        let mraw = try { std.sys.Fs.read(mp)? } catch {
+            err => fail .Io { err }
+        }
+        let hex = bytes32_to_hex(std.hash.blake3(mraw.view_of()), 32u64)
+        layers.push(AotMixinLayer { layer_id: mp.clone(), blake3_hex: move hex })
+    }
+    let key = compute_composite_cdylib_cache_key(raw_jar.view_of(), layers.view_of(), refmap_version, loader_version)
     let mod_dir = std.path.join(cache_root, key)
     let manifest_path = std.path.join(mod_dir, "manifest.json")
     let so_path = std.path.join(mod_dir, "libmod_native.so")
@@ -432,6 +482,18 @@ pub fn AotRuntime.load_or_compile_jar(
         std.sys.arg(mut cmd, "cdylib")
         std.sys.arg(mut cmd, "--cache")
         std.sys.arg(mut cmd, cache_root)
+        for mp in mixin_jar_paths {
+            std.sys.arg(mut cmd, "--mixin-jar")
+            std.sys.arg(mut cmd, mp)
+        }
+        if !refmap_version.is_empty() {
+            std.sys.arg(mut cmd, "--refmap-version")
+            std.sys.arg(mut cmd, refmap_version)
+        }
+        if !loader_version.is_empty() {
+            std.sys.arg(mut cmd, "--loader-version")
+            std.sys.arg(mut cmd, loader_version)
+        }
         let _out = try { std.sys.Process.run(cmd)? } catch {
             std.sys.Nonzero { output } => fail .CompileFailed { detail: "${output.stderr}${output.stdout}" }
             err => fail .Io { err }
@@ -440,4 +502,17 @@ pub fn AotRuntime.load_or_compile_jar(
 
     let count = rt.load_from_cache_dir(mod_dir)?
     (cache_hit, count)
+}
+
+/// Hash `jar_path` -> look up `<cache_root>/<mod-hash>/libmod_native.so` (warm hit < 2 ms)
+/// or invoke `blood-mod-aot compile <jar> --emit cdylib --cache <cache_root>` on cache miss,
+/// then `dlopen` and register all native symbols into `rt`!
+pub fn AotRuntime.load_or_compile_jar(
+    mut rt: AotRuntime,
+    jar_path: str,
+    cache_root: str,
+    aot_bin: str,
+) -> (bool, u64) needs { std.sys.Fs, std.sys.Process, AotBridgeC } fails { AotLoadError } {
+    let empty_mixins: Vec<str> = []
+    rt.load_or_compile_jar_composite(jar_path, cache_root, aot_bin, empty_mixins.view_of(), "", "")?
 }

@@ -168,6 +168,15 @@ pub fn format_jval_with_desc(v: JvmVal, desc: str, heap: JvmHeap, classes: [Load
                     b.push_str("}")
                     b.finish()
                 }
+                .HostExceptionObj { idx: eidx } => {
+                    let ex = heap.exceptions.view_of()[eidx.to_u64()]
+                    let dot_cls = ex.class_name.replace("/", ".")
+                    if ex.message.is_empty() {
+                        dot_cls
+                    } else {
+                        "$dot_cls: ${ex.message}"
+                    }
+                }
                 _ => "Ref@$id"
             }
         }
@@ -415,7 +424,7 @@ priv fn compare_str_lex(a: str, b: str) -> i32 {
     al.to_i32() - bl.to_i32()
 }
 
-// ── System.arraycopy (all 8 primitive array kinds + reference arrays) ───────
+// ── System.arraycopy (zero-allocation fast typed path, overlap-safe memmove) ──
 
 priv fn native_arraycopy(
     src_ref: u32,
@@ -437,6 +446,8 @@ priv fn native_arraycopy(
     }
     let sp = src_pos.to_u64()
     let dp = dst_pos.to_u64()
+    let same = src_ref == dst_ref
+    let backward = same && dp > sp
     let sk = heap.kinds.view_of()[src_ref.to_u64() - 1u64]
     let dk = heap.kinds.view_of()[dst_ref.to_u64() - 1u64]
     match sk {
@@ -445,75 +456,197 @@ priv fn native_arraycopy(
             let slen = heap.int_arrays.view_of()[si.to_u64()].len()
             let dlen = heap.int_arrays.view_of()[di.to_u64()].len()
             if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
-            let tmp: Vec<i32> = Vec.with_capacity(n)
-            for k in 0u64..n { tmp.push(heap.int_arrays.view_of()[si.to_u64()].view_of()[sp + k]) }
-            for k in 0u64..n { heap.int_arrays[di.to_u64()][dp + k] = tmp.view_of()[k] }
+            if backward {
+                let k = n
+                while k > 0u64 {
+                    k -= 1u64
+                    let v = heap.int_arrays[si.to_u64()][sp + k]
+                    heap.int_arrays[di.to_u64()][dp + k] = v
+                }
+            } else {
+                for k in 0u64..n {
+                    let v = heap.int_arrays[si.to_u64()][sp + k]
+                    heap.int_arrays[di.to_u64()][dp + k] = v
+                }
+            }
         }
         .LongArray { idx: si } => {
             let .LongArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
             let slen = heap.long_arrays.view_of()[si.to_u64()].len()
             let dlen = heap.long_arrays.view_of()[di.to_u64()].len()
             if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
-            let tmp: Vec<i64> = Vec.with_capacity(n)
-            for k in 0u64..n { tmp.push(heap.long_arrays.view_of()[si.to_u64()].view_of()[sp + k]) }
-            for k in 0u64..n { heap.long_arrays[di.to_u64()][dp + k] = tmp.view_of()[k] }
+            if backward {
+                let k = n
+                while k > 0u64 {
+                    k -= 1u64
+                    let v = heap.long_arrays[si.to_u64()][sp + k]
+                    heap.long_arrays[di.to_u64()][dp + k] = v
+                }
+            } else {
+                for k in 0u64..n {
+                    let v = heap.long_arrays[si.to_u64()][sp + k]
+                    heap.long_arrays[di.to_u64()][dp + k] = v
+                }
+            }
         }
         .FloatArray { idx: si } => {
             let .FloatArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
             let slen = heap.float_arrays.view_of()[si.to_u64()].len()
             let dlen = heap.float_arrays.view_of()[di.to_u64()].len()
             if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
-            let tmp: Vec<f32> = Vec.with_capacity(n)
-            for k in 0u64..n { tmp.push(heap.float_arrays.view_of()[si.to_u64()].view_of()[sp + k]) }
-            for k in 0u64..n { heap.float_arrays[di.to_u64()][dp + k] = tmp.view_of()[k] }
+            if backward {
+                let k = n
+                while k > 0u64 {
+                    k -= 1u64
+                    let v = heap.float_arrays[si.to_u64()][sp + k]
+                    heap.float_arrays[di.to_u64()][dp + k] = v
+                }
+            } else {
+                for k in 0u64..n {
+                    let v = heap.float_arrays[si.to_u64()][sp + k]
+                    heap.float_arrays[di.to_u64()][dp + k] = v
+                }
+            }
         }
         .DoubleArray { idx: si } => {
             let .DoubleArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
             let slen = heap.double_arrays.view_of()[si.to_u64()].len()
             let dlen = heap.double_arrays.view_of()[di.to_u64()].len()
             if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
-            let tmp: Vec<f64> = Vec.with_capacity(n)
-            for k in 0u64..n { tmp.push(heap.double_arrays.view_of()[si.to_u64()].view_of()[sp + k]) }
-            for k in 0u64..n { heap.double_arrays[di.to_u64()][dp + k] = tmp.view_of()[k] }
+            if backward {
+                let k = n
+                while k > 0u64 {
+                    k -= 1u64
+                    let v = heap.double_arrays[si.to_u64()][sp + k]
+                    heap.double_arrays[di.to_u64()][dp + k] = v
+                }
+            } else {
+                for k in 0u64..n {
+                    let v = heap.double_arrays[si.to_u64()][sp + k]
+                    heap.double_arrays[di.to_u64()][dp + k] = v
+                }
+            }
         }
         .ByteArray { idx: si } => {
             let .ByteArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
             let slen = heap.byte_arrays.view_of()[si.to_u64()].len()
             let dlen = heap.byte_arrays.view_of()[di.to_u64()].len()
             if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
-            let tmp: Vec<i8> = Vec.with_capacity(n)
-            for k in 0u64..n { tmp.push(heap.byte_arrays.view_of()[si.to_u64()].view_of()[sp + k]) }
-            for k in 0u64..n { heap.byte_arrays[di.to_u64()][dp + k] = tmp.view_of()[k] }
+            if backward {
+                let k = n
+                while k > 0u64 {
+                    k -= 1u64
+                    let v = heap.byte_arrays[si.to_u64()][sp + k]
+                    heap.byte_arrays[di.to_u64()][dp + k] = v
+                }
+            } else {
+                for k in 0u64..n {
+                    let v = heap.byte_arrays[si.to_u64()][sp + k]
+                    heap.byte_arrays[di.to_u64()][dp + k] = v
+                }
+            }
         }
         .CharArray { idx: si } => {
             let .CharArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
             let slen = heap.char_arrays.view_of()[si.to_u64()].len()
             let dlen = heap.char_arrays.view_of()[di.to_u64()].len()
             if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
-            let tmp: Vec<u16> = Vec.with_capacity(n)
-            for k in 0u64..n { tmp.push(heap.char_arrays.view_of()[si.to_u64()].view_of()[sp + k]) }
-            for k in 0u64..n { heap.char_arrays[di.to_u64()][dp + k] = tmp.view_of()[k] }
+            if backward {
+                let k = n
+                while k > 0u64 {
+                    k -= 1u64
+                    let v = heap.char_arrays[si.to_u64()][sp + k]
+                    heap.char_arrays[di.to_u64()][dp + k] = v
+                }
+            } else {
+                for k in 0u64..n {
+                    let v = heap.char_arrays[si.to_u64()][sp + k]
+                    heap.char_arrays[di.to_u64()][dp + k] = v
+                }
+            }
         }
         .ShortArray { idx: si } => {
             let .ShortArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
             let slen = heap.short_arrays.view_of()[si.to_u64()].len()
             let dlen = heap.short_arrays.view_of()[di.to_u64()].len()
             if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
-            let tmp: Vec<i16> = Vec.with_capacity(n)
-            for k in 0u64..n { tmp.push(heap.short_arrays.view_of()[si.to_u64()].view_of()[sp + k]) }
-            for k in 0u64..n { heap.short_arrays[di.to_u64()][dp + k] = tmp.view_of()[k] }
+            if backward {
+                let k = n
+                while k > 0u64 {
+                    k -= 1u64
+                    let v = heap.short_arrays[si.to_u64()][sp + k]
+                    heap.short_arrays[di.to_u64()][dp + k] = v
+                }
+            } else {
+                for k in 0u64..n {
+                    let v = heap.short_arrays[si.to_u64()][sp + k]
+                    heap.short_arrays[di.to_u64()][dp + k] = v
+                }
+            }
         }
         .RefArray { idx: si } => {
             let .RefArray { idx: di } = dk else { fail .TypeMismatch { detail: "arraycopy type mismatch" } }
             let slen = heap.ref_arrays.view_of()[si.to_u64()].len()
             let dlen = heap.ref_arrays.view_of()[di.to_u64()].len()
             if sp + n > slen || dp + n > dlen { fail .ArrayIndexOutOfBounds { index: length, len: slen } }
-            let tmp: Vec<u32> = Vec.with_capacity(n)
-            for k in 0u64..n { tmp.push(heap.ref_arrays.view_of()[si.to_u64()].view_of()[sp + k]) }
-            for k in 0u64..n { heap.ref_arrays[di.to_u64()][dp + k] = tmp.view_of()[k] }
+            if backward {
+                let k = n
+                while k > 0u64 {
+                    k -= 1u64
+                    let v = heap.ref_arrays[si.to_u64()][sp + k]
+                    heap.ref_arrays[di.to_u64()][dp + k] = v
+                }
+            } else {
+                for k in 0u64..n {
+                    let v = heap.ref_arrays[si.to_u64()][sp + k]
+                    heap.ref_arrays[di.to_u64()][dp + k] = v
+                }
+            }
         }
         _ => fail .TypeMismatch { detail: "arraycopy on non-array" }
     }
+}
+
+priv fn u32_to_hex_str(v: u32) -> str {
+    if v == 0u32 { return "0" }
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    let started = false
+    let shift: u32 = 28u32
+    for _ in 0u64..8u64 {
+        let nib = ((v >> shift) & 0xfu32).to_u64()
+        if nib != 0u64 || started {
+            started = true
+            out.push_byte(std.enc.hex_digit_lower(nib))
+        }
+        if shift >= 4u32 { shift -= 4u32 }
+    }
+    out.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+priv fn u64_to_hex_str(v: u64) -> str {
+    if v == 0u64 { return "0" }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let started = false
+    let shift: u64 = 60u64
+    for _ in 0u64..16u64 {
+        let nib = (v >> shift) & 0xfu64
+        if nib != 0u64 || started {
+            started = true
+            out.push_byte(std.enc.hex_digit_lower(nib))
+        }
+        if shift >= 4u64 { shift -= 4u64 }
+    }
+    out.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+priv fn popcount_u64_shim(v: u64) -> i32 {
+    let x = v
+    let c: i32 = 0i32
+    while x != 0u64 {
+        x = x & (x - 1u64)
+        c += 1i32
+    }
+    c
 }
 
 // ── External static field bridge (JDK constants & MC framework singletons) ──
@@ -624,9 +757,43 @@ pub fn try_extended_host_native(
     }
 
     // ── java/lang/Record & Object & Exception ctors/methods ──
-    if name == "<init>" && (owner == "java/lang/Record" || owner == "java/lang/IllegalArgumentException" || owner == "java/lang/IllegalStateException" || owner == "java/lang/UnsupportedOperationException" || owner == "java/lang/IndexOutOfBoundsException" || owner == "java/lang/NullPointerException") {
+    if owner == "java/lang/Record" && name == "<init>" {
         state.native_calls += 1u64
         return .Some(.None)
+    }
+    if is_known_host_exception_class(owner) {
+        if name == "<init>" {
+            state.native_calls += 1u64
+            if args.len() >= 2u64 && (desc == "(Ljava/lang/String;)V" || desc == "(Ljava/lang/String;Ljava/lang/Throwable;)V") {
+                let er = jval_as_ref(args[0u64])?
+                let mr = jval_as_ref(args[1u64])?
+                if er != 0u32 && mr != 0u32 {
+                    if state.heap.kinds.view_of()[er.to_u64() - 1u64] is .HostExceptionObj { idx: eidx } {
+                        let msg = heap_read_string(state.heap, mr)?
+                        state.heap.exceptions[eidx.to_u64()].message = move msg
+                    }
+                }
+            }
+            return .Some(.None)
+        }
+        if name == "getMessage" && desc == "()Ljava/lang/String;" {
+            state.native_calls += 1u64
+            let er = jval_as_ref(args[0u64])?
+            if er == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[er.to_u64() - 1u64] is .HostExceptionObj { idx: eidx } {
+                let msg = state.heap.exceptions.view_of()[eidx.to_u64()].message
+                if msg.is_empty() {
+                    return .Some(.Some(jval_null()))
+                }
+                return .Some(.Some(.Ref { id: state.heap.alloc_string(msg.clone()) }))
+            }
+            return .Some(.Some(jval_null()))
+        }
+        if name == "toString" && desc == "()Ljava/lang/String;" {
+            state.native_calls += 1u64
+            let s = format_jval_with_desc(args[0u64], "Ljava/lang/Throwable;", state.heap, classes)
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(move s) }))
+        }
     }
 
     if owner == "java/lang/Object" {
@@ -681,6 +848,55 @@ pub fn try_extended_host_native(
             if r == 0u32 { fail .NullPointer { pc: 0u64 } }
             return .Some(.Some(.Ref { id: r }))
         }
+        if name == "requireNonNullElse" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" {
+            let r = jval_as_ref(args[0u64])?
+            if r != 0u32 {
+                return .Some(.Some(.Ref { id: r }))
+            }
+            let dr = jval_as_ref(args[1u64])?
+            if dr == 0u32 { fail .NullPointer { pc: 0u64 } }
+            return .Some(.Some(.Ref { id: dr }))
+        }
+        if name == "checkIndex" && desc == "(II)I" {
+            let idx = jval_as_int(args[0u64])?
+            let ln = jval_as_int(args[1u64])?
+            if idx < 0i32 || idx >= ln {
+                fail .ArrayIndexOutOfBounds { index: idx, len: if ln > 0i32 { ln.to_u64() } else { 0u64 } }
+            }
+            return .Some(.Some(jval_int(idx)))
+        }
+        if name == "checkFromToIndex" && desc == "(III)I" {
+            let from_i = jval_as_int(args[0u64])?
+            let to_i = jval_as_int(args[1u64])?
+            let ln = jval_as_int(args[2u64])?
+            if from_i < 0i32 || from_i > to_i || to_i > ln {
+                fail .ArrayIndexOutOfBounds { index: to_i, len: if ln > 0i32 { ln.to_u64() } else { 0u64 } }
+            }
+            return .Some(.Some(jval_int(from_i)))
+        }
+        if name == "checkFromIndexSize" && desc == "(III)I" {
+            let from_i = jval_as_int(args[0u64])?
+            let sz = jval_as_int(args[1u64])?
+            let ln = jval_as_int(args[2u64])?
+            if from_i < 0i32 || sz < 0i32 || from_i.to_i64() + sz.to_i64() > ln.to_i64() {
+                fail .ArrayIndexOutOfBounds { index: from_i, len: if ln > 0i32 { ln.to_u64() } else { 0u64 } }
+            }
+            return .Some(.Some(jval_int(from_i)))
+        }
+        if name == "hash" && desc == "([Ljava/lang/Object;)I" {
+            let ar = jval_as_ref(args[0u64])?
+            if ar == 0u32 { return .Some(.Some(jval_int(0i32))) }
+            let .RefArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else {
+                return .Some(.Some(jval_int(0i32)))
+            }
+            let refs = state.heap.ref_arrays.view_of()[ai.to_u64()].view_of()
+            let h: i32 = 1i32
+            for r in refs {
+                let eh = jval_hashcode(.Ref { id: r }, state.heap)
+                h = std.i32.wrapping_add(std.i32.wrapping_mul(31i32, h), eh)
+            }
+            return .Some(.Some(jval_int(h)))
+        }
         if name == "equals" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Z" {
             let eq = jval_equals(args[0u64], args[1u64], state.heap)
             return .Some(.Some(jval_int(if eq { 1i32 } else { 0i32 })))
@@ -710,8 +926,8 @@ pub fn try_extended_host_native(
         }
     }
 
-    // ── Extended java/lang/Math (trig, exp, log, pow, clamp, round, signum) ──
-    if owner == "java/lang/Math" {
+    // ── Extended java/lang/Math & StrictMath (trig, exp, log, pow, clamp, floorDiv/Mod, round, signum) ──
+    if owner == "java/lang/Math" || owner == "java/lang/StrictMath" {
         if name == "sin" && desc == "(D)D" {
             state.native_calls += 1u64
             return .Some(.Some(jval_double(std.f64.sin(jval_as_double(args[0u64])?))))
@@ -806,6 +1022,90 @@ pub fn try_extended_host_native(
             let r = if v < lo { lo } else if v > hi { hi } else { v }
             return .Some(.Some(jval_float(r)))
         }
+        if name == "clamp" && desc == "(JII)I" {
+            state.native_calls += 1u64
+            let v = jval_as_long(args[0u64])?
+            let lo = jval_as_int(args[1u64])?
+            let hi = jval_as_int(args[2u64])?
+            let r = if v < lo.to_i64() { lo } else if v > hi.to_i64() { hi } else { v.to_i32() }
+            return .Some(.Some(jval_int(r)))
+        }
+        if name == "floorDiv" && desc == "(JJ)J" {
+            state.native_calls += 1u64
+            let a = jval_as_long(args[0u64])?
+            let b = jval_as_long(args[1u64])?
+            let r = j_ldiv(a, b)?
+            let adj = if (a ^ b) < 0i64 && (std.i64.wrapping_mul(r, b) != a) { std.i64.wrapping_sub(r, 1i64) } else { r }
+            return .Some(.Some(jval_long(adj)))
+        }
+        if name == "floorDiv" && desc == "(JI)J" {
+            state.native_calls += 1u64
+            let a = jval_as_long(args[0u64])?
+            let b = jval_as_int(args[1u64])?.to_i64()
+            let r = j_ldiv(a, b)?
+            let adj = if (a ^ b) < 0i64 && (std.i64.wrapping_mul(r, b) != a) { std.i64.wrapping_sub(r, 1i64) } else { r }
+            return .Some(.Some(jval_long(adj)))
+        }
+        if name == "floorMod" && desc == "(JJ)J" {
+            state.native_calls += 1u64
+            let a = jval_as_long(args[0u64])?
+            let b = jval_as_long(args[1u64])?
+            let q = j_ldiv(a, b)?
+            let fdiv = if (a ^ b) < 0i64 && (std.i64.wrapping_mul(q, b) != a) { std.i64.wrapping_sub(q, 1i64) } else { q }
+            return .Some(.Some(jval_long(std.i64.wrapping_sub(a, std.i64.wrapping_mul(fdiv, b)))))
+        }
+        if name == "floorMod" && desc == "(JI)I" {
+            state.native_calls += 1u64
+            let a = jval_as_long(args[0u64])?
+            let b = jval_as_int(args[1u64])?.to_i64()
+            let q = j_ldiv(a, b)?
+            let fdiv = if (a ^ b) < 0i64 && (std.i64.wrapping_mul(q, b) != a) { std.i64.wrapping_sub(q, 1i64) } else { q }
+            return .Some(.Some(jval_int(std.i64.wrapping_sub(a, std.i64.wrapping_mul(fdiv, b)).to_i32())))
+        }
+        if name == "fma" && desc == "(DDD)D" {
+            state.native_calls += 1u64
+            let a = jval_as_double(args[0u64])?
+            let b = jval_as_double(args[1u64])?
+            let c = jval_as_double(args[2u64])?
+            return .Some(.Some(jval_double(a * b + c)))
+        }
+        if name == "fma" && desc == "(FFF)F" {
+            state.native_calls += 1u64
+            let a = jval_as_float(args[0u64])?
+            let b = jval_as_float(args[1u64])?
+            let c = jval_as_float(args[2u64])?
+            return .Some(.Some(jval_float(a * b + c)))
+        }
+        if name == "addExact" && desc == "(II)I" {
+            state.native_calls += 1u64
+            let a = jval_as_int(args[0u64])?
+            let b = jval_as_int(args[1u64])?
+            let r = a.to_i64() + b.to_i64()
+            if r < -2147483648i64 || r > 2147483647i64 { fail .Arithmetic { detail: "integer overflow" } }
+            return .Some(.Some(jval_int(r.to_i32())))
+        }
+        if name == "subtractExact" && desc == "(II)I" {
+            state.native_calls += 1u64
+            let a = jval_as_int(args[0u64])?
+            let b = jval_as_int(args[1u64])?
+            let r = a.to_i64() - b.to_i64()
+            if r < -2147483648i64 || r > 2147483647i64 { fail .Arithmetic { detail: "integer overflow" } }
+            return .Some(.Some(jval_int(r.to_i32())))
+        }
+        if name == "multiplyExact" && desc == "(II)I" {
+            state.native_calls += 1u64
+            let a = jval_as_int(args[0u64])?
+            let b = jval_as_int(args[1u64])?
+            let r = a.to_i64() * b.to_i64()
+            if r < -2147483648i64 || r > 2147483647i64 { fail .Arithmetic { detail: "integer overflow" } }
+            return .Some(.Some(jval_int(r.to_i32())))
+        }
+        if name == "toIntExact" && desc == "(J)I" {
+            state.native_calls += 1u64
+            let v = jval_as_long(args[0u64])?
+            if v < -2147483648i64 || v > 2147483647i64 { fail .Arithmetic { detail: "integer overflow" } }
+            return .Some(.Some(jval_int(v.to_i32())))
+        }
         if name == "signum" && desc == "(D)D" {
             state.native_calls += 1u64
             let x = jval_as_double(args[0u64])?
@@ -873,6 +1173,82 @@ pub fn try_extended_host_native(
             let eq = jval_equals(args[0u64], args[1u64], state.heap)
             return .Some(.Some(jval_int(if eq { 1i32 } else { 0i32 })))
         }
+        if name == "reverseBytes" && desc == "(I)I" {
+            state.native_calls += 1u64
+            let u = jval_as_int(args[0u64])?.to_u32()
+            let r = ((u & 0xffu32) << 24u32) | ((u & 0xff00u32) << 8u32) | ((u >> 8u32) & 0xff00u32) | (u >> 24u32)
+            return .Some(.Some(jval_int(r.to_i32())))
+        }
+        if name == "numberOfTrailingZeros" && desc == "(I)I" {
+            state.native_calls += 1u64
+            let u = jval_as_int(args[0u64])?.to_u32()
+            return .Some(.Some(jval_int(u.trailing_zeros().to_i32())))
+        }
+        if name == "rotateLeft" && desc == "(II)I" {
+            state.native_calls += 1u64
+            let x = jval_as_int(args[0u64])?
+            let d = jval_as_int(args[1u64])? & 31i32
+            return .Some(.Some(jval_int(std.i32.rotate_left(x, d))))
+        }
+        if name == "rotateRight" && desc == "(II)I" {
+            state.native_calls += 1u64
+            let x = jval_as_int(args[0u64])?
+            let d = jval_as_int(args[1u64])? & 31i32
+            return .Some(.Some(jval_int(std.i32.rotate_right(x, d))))
+        }
+        if name == "highestOneBit" && desc == "(I)I" {
+            state.native_calls += 1u64
+            let x = jval_as_int(args[0u64])?
+            if x == 0i32 { return .Some(.Some(jval_int(0i32))) }
+            let lz = x.to_u32().leading_zeros()
+            return .Some(.Some(jval_int((0x8000_0000u32 >> lz).to_i32())))
+        }
+        if name == "lowestOneBit" && desc == "(I)I" {
+            state.native_calls += 1u64
+            let x = jval_as_int(args[0u64])?
+            return .Some(.Some(jval_int(x & std.i32.wrapping_sub(0i32, x))))
+        }
+        if name == "reverse" && desc == "(I)I" {
+            state.native_calls += 1u64
+            let u = jval_as_int(args[0u64])?.to_u32()
+            return .Some(.Some(jval_int(u.reverse_bits().to_i32())))
+        }
+        if name == "compareUnsigned" && desc == "(II)I" {
+            state.native_calls += 1u64
+            let a = jval_as_int(args[0u64])?.to_u32()
+            let b = jval_as_int(args[1u64])?.to_u32()
+            return .Some(.Some(jval_int(if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 })))
+        }
+        if name == "max" && desc == "(II)I" {
+            state.native_calls += 1u64
+            let a = jval_as_int(args[0u64])?
+            let b = jval_as_int(args[1u64])?
+            return .Some(.Some(jval_int(if a > b { a } else { b })))
+        }
+        if name == "min" && desc == "(II)I" {
+            state.native_calls += 1u64
+            let a = jval_as_int(args[0u64])?
+            let b = jval_as_int(args[1u64])?
+            return .Some(.Some(jval_int(if a < b { a } else { b })))
+        }
+        if name == "sum" && desc == "(II)I" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(std.i32.wrapping_add(jval_as_int(args[0u64])?, jval_as_int(args[1u64])?))))
+        }
+        if name == "signum" && desc == "(I)I" {
+            state.native_calls += 1u64
+            let x = jval_as_int(args[0u64])?
+            return .Some(.Some(jval_int(if x > 0i32 { 1i32 } else if x < 0i32 { -1i32 } else { 0i32 })))
+        }
+        if name == "toUnsignedLong" && desc == "(I)J" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_long(jval_as_int(args[0u64])?.to_u32().to_u64().to_i64())))
+        }
+        if name == "toHexString" && desc == "(I)Ljava/lang/String;" {
+            state.native_calls += 1u64
+            let u = jval_as_int(args[0u64])?.to_u32()
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(u32_to_hex_str(u)) }))
+        }
         if name == "toString" && desc == "()Ljava/lang/String;" {
             state.native_calls += 1u64
             let s = format_jval_with_desc(args[0u64], "Ljava/lang/Integer;", state.heap, classes)
@@ -881,6 +1257,104 @@ pub fn try_extended_host_native(
     }
 
     if owner == "java/lang/Long" {
+        if name == "reverseBytes" && desc == "(J)J" {
+            state.native_calls += 1u64
+            let u = jval_as_long(args[0u64])?.to_u64()
+            let r = ((u & 0xffu64) << 56u64)
+                | ((u & 0xff00u64) << 40u64)
+                | ((u & 0xff0000u64) << 24u64)
+                | ((u & 0xff000000u64) << 8u64)
+                | ((u >> 8u64) & 0xff000000u64)
+                | ((u >> 24u64) & 0xff0000u64)
+                | ((u >> 40u64) & 0xff00u64)
+                | ((u >> 56u64) & 0xffu64)
+            return .Some(.Some(jval_long(r.to_i64())))
+        }
+        if name == "numberOfLeadingZeros" && desc == "(J)I" {
+            state.native_calls += 1u64
+            let u = jval_as_long(args[0u64])?.to_u64()
+            return .Some(.Some(jval_int(u.leading_zeros().to_i32())))
+        }
+        if name == "numberOfTrailingZeros" && desc == "(J)I" {
+            state.native_calls += 1u64
+            let u = jval_as_long(args[0u64])?.to_u64()
+            return .Some(.Some(jval_int(u.trailing_zeros().to_i32())))
+        }
+        if name == "bitCount" && desc == "(J)I" {
+            state.native_calls += 1u64
+            let u = jval_as_long(args[0u64])?.to_u64()
+            return .Some(.Some(jval_int(popcount_u64_shim(u))))
+        }
+        if name == "rotateLeft" && desc == "(JI)J" {
+            state.native_calls += 1u64
+            let x = jval_as_long(args[0u64])?
+            let d = jval_as_int(args[1u64])?.to_i64() & 63i64
+            return .Some(.Some(jval_long(std.i64.rotate_left(x, d))))
+        }
+        if name == "rotateRight" && desc == "(JI)J" {
+            state.native_calls += 1u64
+            let x = jval_as_long(args[0u64])?
+            let d = jval_as_int(args[1u64])?.to_i64() & 63i64
+            return .Some(.Some(jval_long(std.i64.rotate_right(x, d))))
+        }
+        if name == "highestOneBit" && desc == "(J)J" {
+            state.native_calls += 1u64
+            let x = jval_as_long(args[0u64])?
+            if x == 0i64 { return .Some(.Some(jval_long(0i64))) }
+            let lz = x.to_u64().leading_zeros()
+            return .Some(.Some(jval_long((0x8000_0000_0000_0000u64 >> lz).to_i64())))
+        }
+        if name == "lowestOneBit" && desc == "(J)J" {
+            state.native_calls += 1u64
+            let x = jval_as_long(args[0u64])?
+            return .Some(.Some(jval_long(x & std.i64.wrapping_sub(0i64, x))))
+        }
+        if name == "reverse" && desc == "(J)J" {
+            state.native_calls += 1u64
+            let u = jval_as_long(args[0u64])?.to_u64()
+            return .Some(.Some(jval_long(u.reverse_bits().to_i64())))
+        }
+        if name == "compareUnsigned" && desc == "(JJ)I" {
+            state.native_calls += 1u64
+            let a = jval_as_long(args[0u64])?.to_u64()
+            let b = jval_as_long(args[1u64])?.to_u64()
+            return .Some(.Some(jval_int(if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 })))
+        }
+        if name == "max" && desc == "(JJ)J" {
+            state.native_calls += 1u64
+            let a = jval_as_long(args[0u64])?
+            let b = jval_as_long(args[1u64])?
+            return .Some(.Some(jval_long(if a > b { a } else { b })))
+        }
+        if name == "min" && desc == "(JJ)J" {
+            state.native_calls += 1u64
+            let a = jval_as_long(args[0u64])?
+            let b = jval_as_long(args[1u64])?
+            return .Some(.Some(jval_long(if a < b { a } else { b })))
+        }
+        if name == "sum" && desc == "(JJ)J" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_long(std.i64.wrapping_add(jval_as_long(args[0u64])?, jval_as_long(args[1u64])?))))
+        }
+        if name == "signum" && desc == "(J)I" {
+            state.native_calls += 1u64
+            let x = jval_as_long(args[0u64])?
+            return .Some(.Some(jval_int(if x > 0i64 { 1i32 } else if x < 0i64 { -1i32 } else { 0i32 })))
+        }
+        if name == "parseLong" && desc == "(Ljava/lang/String;)J" {
+            state.native_calls += 1u64
+            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let v = std.num.parse_i64(s) catch {
+                std.Malformed { .. } => fail .Arithmetic { detail: "NumberFormatException" }
+                std.Overflow { .. } => fail .Arithmetic { detail: "NumberFormatException" }
+            }
+            return .Some(.Some(jval_long(v)))
+        }
+        if name == "toHexString" && desc == "(J)Ljava/lang/String;" {
+            state.native_calls += 1u64
+            let u = jval_as_long(args[0u64])?.to_u64()
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(u64_to_hex_str(u)) }))
+        }
         if name == "valueOf" && desc == "(J)Ljava/lang/Long;" {
             state.native_calls += 1u64
             return .Some(.Some(.Ref { id: state.heap.alloc_boxed_long(jval_as_long(args[0u64])?) }))
@@ -931,6 +1405,30 @@ pub fn try_extended_host_native(
             let x = jval_as_float(args[0u64])?
             return .Some(.Some(jval_int(if x != x { 1i32 } else { 0i32 })))
         }
+        if name == "isInfinite" && desc == "(F)Z" {
+            state.native_calls += 1u64
+            let bits = match args[0u64] { .Float { bits: b } => b, _ => fail .TypeMismatch { detail: "Float.isInfinite" } }
+            return .Some(.Some(jval_int(if (bits & 0x7fff_ffffu32) == 0x7f80_0000u32 { 1i32 } else { 0i32 })))
+        }
+        if name == "isFinite" && desc == "(F)Z" {
+            state.native_calls += 1u64
+            let bits = match args[0u64] { .Float { bits: b } => b, _ => fail .TypeMismatch { detail: "Float.isFinite" } }
+            return .Some(.Some(jval_int(if (bits & 0x7f80_0000u32) != 0x7f80_0000u32 { 1i32 } else { 0i32 })))
+        }
+        if name == "max" && desc == "(FF)F" {
+            state.native_calls += 1u64
+            let a = jval_as_float(args[0u64])?
+            let b = jval_as_float(args[1u64])?
+            let r = if std.f32.is_nan(a) { a } else if std.f32.is_nan(b) { b } else if a > b { a } else { b }
+            return .Some(.Some(jval_float(r)))
+        }
+        if name == "min" && desc == "(FF)F" {
+            state.native_calls += 1u64
+            let a = jval_as_float(args[0u64])?
+            let b = jval_as_float(args[1u64])?
+            let r = if std.f32.is_nan(a) { a } else if std.f32.is_nan(b) { b } else if a < b { a } else { b }
+            return .Some(.Some(jval_float(r)))
+        }
     }
 
     if owner == "java/lang/Double" {
@@ -952,6 +1450,58 @@ pub fn try_extended_host_native(
             state.native_calls += 1u64
             let x = jval_as_double(args[0u64])?
             return .Some(.Some(jval_int(if x != x { 1i32 } else { 0i32 })))
+        }
+        if name == "isInfinite" && desc == "(D)Z" {
+            state.native_calls += 1u64
+            let bits = match args[0u64] { .Double { bits: b } => b, _ => fail .TypeMismatch { detail: "Double.isInfinite" } }
+            return .Some(.Some(jval_int(if (bits & 0x7fff_ffff_ffff_ffffu64) == 0x7ff0_0000_0000_0000u64 { 1i32 } else { 0i32 })))
+        }
+        if name == "isFinite" && desc == "(D)Z" {
+            state.native_calls += 1u64
+            let bits = match args[0u64] { .Double { bits: b } => b, _ => fail .TypeMismatch { detail: "Double.isFinite" } }
+            return .Some(.Some(jval_int(if (bits & 0x7ff0_0000_0000_0000u64) != 0x7ff0_0000_0000_0000u64 { 1i32 } else { 0i32 })))
+        }
+        if name == "max" && desc == "(DD)D" {
+            state.native_calls += 1u64
+            let a = jval_as_double(args[0u64])?
+            let b = jval_as_double(args[1u64])?
+            let r = if std.f64.is_nan(a) { a } else if std.f64.is_nan(b) { b } else if a > b { a } else { b }
+            return .Some(.Some(jval_double(r)))
+        }
+        if name == "min" && desc == "(DD)D" {
+            state.native_calls += 1u64
+            let a = jval_as_double(args[0u64])?
+            let b = jval_as_double(args[1u64])?
+            let r = if std.f64.is_nan(a) { a } else if std.f64.is_nan(b) { b } else if a < b { a } else { b }
+            return .Some(.Some(jval_double(r)))
+        }
+    }
+
+    if owner == "java/lang/Byte" {
+        if name == "toUnsignedInt" && desc == "(B)I" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(jval_as_int(args[0u64])? & 0xffi32)))
+        }
+        if name == "toUnsignedLong" && desc == "(B)J" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_long(jval_as_int(args[0u64])?.to_i64() & 0xffi64)))
+        }
+    }
+
+    if owner == "java/lang/Short" {
+        if name == "toUnsignedInt" && desc == "(S)I" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_int(jval_as_int(args[0u64])? & 0xffffi32)))
+        }
+        if name == "toUnsignedLong" && desc == "(S)J" {
+            state.native_calls += 1u64
+            return .Some(.Some(jval_long(jval_as_int(args[0u64])?.to_i64() & 0xffffi64)))
+        }
+        if name == "reverseBytes" && desc == "(S)S" {
+            state.native_calls += 1u64
+            let x = jval_as_int(args[0u64])?
+            let r = (((x & 0xffi32) << 8i32) | ((x >> 8i32) & 0xffi32)).to_i16().to_i32()
+            return .Some(.Some(jval_int(r)))
         }
     }
 
@@ -1112,10 +1662,83 @@ pub fn try_extended_host_native(
             return .Some(.None)
         }
         if name == "append" {
+            // Fast-path typed StringBuilder.append with zero descriptor-Vec allocation
+            if desc == "(Ljava/lang/String;)Ljava/lang/StringBuilder;" {
+                let sref = jval_as_ref(args[1u64])?
+                if sref == 0u32 {
+                    state.heap.string_builders[sbidx.to_u64()].push("null")
+                } else if state.heap.kinds.view_of()[sref.to_u64() - 1u64] is .StringObj { idx: sidx } {
+                    let s = state.heap.strings.view_of()[sidx.to_u64()].clone()
+                    state.heap.string_builders[sbidx.to_u64()].push(s)
+                } else {
+                    let part = format_jval_with_desc(args[1u64], "Ljava/lang/String;", state.heap, classes)
+                    state.heap.string_builders[sbidx.to_u64()].push(part)
+                }
+                return .Some(.Some(.Ref { id: sb_ref }))
+            }
+            if desc == "(I)Ljava/lang/StringBuilder;" {
+                let iv = jval_as_int(args[1u64])?
+                std.text.push_i64(mut state.heap.string_builders[sbidx.to_u64()], iv.to_i64())
+                return .Some(.Some(.Ref { id: sb_ref }))
+            }
+            if desc == "(J)Ljava/lang/StringBuilder;" {
+                let lv = jval_as_long(args[1u64])?
+                std.text.push_i64(mut state.heap.string_builders[sbidx.to_u64()], lv)
+                return .Some(.Some(.Ref { id: sb_ref }))
+            }
+            if desc == "(Z)Ljava/lang/StringBuilder;" {
+                let bv = jval_as_int(args[1u64])?
+                state.heap.string_builders[sbidx.to_u64()].push(if bv != 0i32 { "true" } else { "false" })
+                return .Some(.Some(.Ref { id: sb_ref }))
+            }
+            if desc == "(C)Ljava/lang/StringBuilder;" {
+                let cv = jval_as_int(args[1u64])?.to_u16()
+                let tb = std.text.Builder.new()
+                let _n = tb.push_scalar(cv.to_u32())
+                state.heap.string_builders[sbidx.to_u64()].push(tb.finish())
+                return .Some(.Some(.Ref { id: sb_ref }))
+            }
+            if desc == "([C)Ljava/lang/StringBuilder;" {
+                let cr = jval_as_ref(args[1u64])?
+                if cr == 0u32 { fail .NullPointer { pc: 0u64 } }
+                if state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .CharArray { idx: ci } {
+                    let chars = state.heap.char_arrays.view_of()[ci.to_u64()].view_of()
+                    let tb = std.text.Builder.new()
+                    for ch in chars { let _n = tb.push_scalar(ch.to_u32()) }
+                    state.heap.string_builders[sbidx.to_u64()].push(tb.finish())
+                    return .Some(.Some(.Ref { id: sb_ref }))
+                }
+            }
             let pdescs = parse_method_param_descs(desc)
             let pd = if !pdescs.is_empty() { pdescs.view_of()[0u64] } else { "" }
             let part = format_jval_with_desc(args[1u64], pd, state.heap, classes)
             state.heap.string_builders[sbidx.to_u64()].push(part)
+            return .Some(.Some(.Ref { id: sb_ref }))
+        }
+        if name == "charAt" && desc == "(I)C" {
+            let idx = jval_as_int(args[1u64])?
+            let cur = state.heap.string_builders.view_of()[sbidx.to_u64()]
+            if idx < 0i32 || idx.to_u64() >= cur.len() { fail .ArrayIndexOutOfBounds { index: idx, len: cur.len() } }
+            return .Some(.Some(jval_int(cur.byte(idx.to_u64()).to_i32())))
+        }
+        if name == "substring" && desc == "(II)Ljava/lang/String;" {
+            let s0 = jval_as_int(args[1u64])?
+            let s1 = jval_as_int(args[2u64])?
+            let cur = state.heap.string_builders.view_of()[sbidx.to_u64()]
+            if s0 < 0i32 || s1 < s0 || s1.to_u64() > cur.len() { fail .ArrayIndexOutOfBounds { index: s1, len: cur.len() } }
+            return .Some(.Some(.Ref { id: state.heap.alloc_string(cur[s0.to_u64()..s1.to_u64()].clone()) }))
+        }
+        if name == "reverse" && desc == "()Ljava/lang/StringBuilder;" {
+            let cur = state.heap.string_builders.view_of()[sbidx.to_u64()]
+            let n = cur.len()
+            let rb = std.bytes.Bytes.with_capacity(n)
+            let k = n
+            while k > 0u64 {
+                k -= 1u64
+                rb.push_byte(cur.byte(k))
+            }
+            let rev = rb.to_str() catch { std.Malformed { .. } => cur.clone() }
+            state.heap.string_builders[sbidx.to_u64()] = move rev
             return .Some(.Some(.Ref { id: sb_ref }))
         }
         if name == "toString" && desc == "()Ljava/lang/String;" {
@@ -1202,6 +1825,39 @@ pub fn try_extended_host_native(
                         }
                         state.heap.array_lists[lidx.to_u64()] = move rebuilt
                         return .Some(.Some(removed))
+                    }
+                    if name == "remove" && desc == "(Ljava/lang/Object;)Z" {
+                        let ln = state.heap.array_lists.view_of()[lidx.to_u64()].len()
+                        let found_i: Option<u64> = for k in 0u64..ln {
+                            if jval_equals(state.heap.array_lists.view_of()[lidx.to_u64()].view_of()[k], args[1u64], state.heap) {
+                                break .Some(k)
+                            }
+                        } else { .None }
+                        if found_i is .Some(fi) {
+                            let old = state.heap.array_lists.view_of()[lidx.to_u64()].view_of()
+                            let rebuilt: Vec<JvmVal> = Vec.with_capacity(ln - 1u64)
+                            for k in 0u64..ln {
+                                if k != fi { rebuilt.push(old[k]) }
+                            }
+                            state.heap.array_lists[lidx.to_u64()] = move rebuilt
+                            return .Some(.Some(jval_int(1i32)))
+                        }
+                        return .Some(.Some(jval_int(0i32)))
+                    }
+                    if name == "addAll" && desc == "(Ljava/util/Collection;)Z" {
+                        let cr = jval_as_ref(args[1u64])?
+                        if cr == 0u32 { fail .NullPointer { pc: 0u64 } }
+                        if state.heap.kinds.view_of()[cr.to_u64() - 1u64] is .ArrayListObj { idx: src_idx } {
+                            let src_view = state.heap.array_lists.view_of()[src_idx.to_u64()].view_of()
+                            let snap: Vec<JvmVal> = Vec.with_capacity(src_view.len())
+                            for it in src_view { snap.push(it) }
+                            let added = !snap.is_empty()
+                            for it in snap.view_of() {
+                                state.heap.array_lists[lidx.to_u64()].push(it)
+                            }
+                            return .Some(.Some(jval_int(if added { 1i32 } else { 0i32 })))
+                        }
+                        return .Some(.Some(jval_int(0i32)))
                     }
                     if name == "size" && desc == "()I" {
                         return .Some(.Some(jval_int(state.heap.array_lists.view_of()[lidx.to_u64()].len().to_i32())))
@@ -1358,6 +2014,61 @@ pub fn try_extended_host_native(
                         }
                         return .Some(.Some(jval_null()))
                     }
+                    if name == "putIfAbsent" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" {
+                        let k = args[1u64]
+                        let v = args[2u64]
+                        let keys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
+                        for i in 0u64..keys.len() {
+                            if jval_equals(keys[i], k, state.heap) {
+                                let existing = state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()[i]
+                                if existing is .Ref { id: eid } && eid == 0u32 {
+                                    state.heap.hash_maps[midx.to_u64()].vals[i] = v
+                                }
+                                return .Some(.Some(existing))
+                            }
+                        }
+                        state.heap.hash_maps[midx.to_u64()].keys.push(k)
+                        state.heap.hash_maps[midx.to_u64()].vals.push(v)
+                        return .Some(.Some(jval_null()))
+                    }
+                    if name == "containsValue" && desc == "(Ljava/lang/Object;)Z" {
+                        let target = args[1u64]
+                        let vals = state.heap.hash_maps.view_of()[midx.to_u64()].vals.view_of()
+                        for i in 0u64..vals.len() {
+                            if jval_equals(vals[i], target, state.heap) {
+                                return .Some(.Some(jval_int(1i32)))
+                            }
+                        }
+                        return .Some(.Some(jval_int(0i32)))
+                    }
+                    if name == "putAll" && desc == "(Ljava/util/Map;)V" {
+                        let sr = jval_as_ref(args[1u64])?
+                        if sr == 0u32 { fail .NullPointer { pc: 0u64 } }
+                        if state.heap.kinds.view_of()[sr.to_u64() - 1u64] is .HashMapObj { idx: smidx } {
+                            let ks_src = state.heap.hash_maps.view_of()[smidx.to_u64()].keys.view_of()
+                            let vs_src = state.heap.hash_maps.view_of()[smidx.to_u64()].vals.view_of()
+                            let ks: Vec<JvmVal> = Vec.with_capacity(ks_src.len())
+                            let vs: Vec<JvmVal> = Vec.with_capacity(vs_src.len())
+                            for k in ks_src { ks.push(k) }
+                            for v in vs_src { vs.push(v) }
+                            for j in 0u64..ks.len() {
+                                let k = ks[j]
+                                let v = vs[j]
+                                let dkeys = state.heap.hash_maps.view_of()[midx.to_u64()].keys.view_of()
+                                let updated = for i in 0u64..dkeys.len() {
+                                    if jval_equals(dkeys[i], k, state.heap) {
+                                        state.heap.hash_maps[midx.to_u64()].vals[i] = v
+                                        break true
+                                    }
+                                } else { false }
+                                if !updated {
+                                    state.heap.hash_maps[midx.to_u64()].keys.push(k)
+                                    state.heap.hash_maps[midx.to_u64()].vals.push(v)
+                                }
+                            }
+                        }
+                        return .Some(.None)
+                    }
                     if name == "size" && desc == "()I" {
                         return .Some(.Some(jval_int(state.heap.hash_maps.view_of()[midx.to_u64()].keys.len().to_i32())))
                     }
@@ -1415,7 +2126,7 @@ pub fn try_extended_host_native(
                 return .Some(.None)
             }
         }
-        if name == "fill" && desc == "([BB)V" {
+        if name == "fill" && (desc == "([BB)V" || desc == "([ZZ)V") {
             let ar = jval_as_ref(args[0u64])?
             let v = jval_as_int(args[1u64])?.to_i8()
             if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
@@ -1424,6 +2135,201 @@ pub fn try_extended_host_native(
                 for k in 0u64..ln { state.heap.byte_arrays[ai.to_u64()][k] = v }
                 return .Some(.None)
             }
+        }
+        if name == "fill" && desc == "([SS)V" {
+            let ar = jval_as_ref(args[0u64])?
+            let v = jval_as_int(args[1u64])?.to_i16()
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .ShortArray { idx: ai } {
+                let ln = state.heap.short_arrays[ai.to_u64()].len()
+                for k in 0u64..ln { state.heap.short_arrays[ai.to_u64()][k] = v }
+                return .Some(.None)
+            }
+        }
+        if name == "fill" && desc == "([CC)V" {
+            let ar = jval_as_ref(args[0u64])?
+            let v = jval_as_int(args[1u64])?.to_u16()
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .CharArray { idx: ai } {
+                let ln = state.heap.char_arrays[ai.to_u64()].len()
+                for k in 0u64..ln { state.heap.char_arrays[ai.to_u64()][k] = v }
+                return .Some(.None)
+            }
+        }
+        if name == "fill" && desc == "([FF)V" {
+            let ar = jval_as_ref(args[0u64])?
+            let v = jval_as_float(args[1u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .FloatArray { idx: ai } {
+                let ln = state.heap.float_arrays[ai.to_u64()].len()
+                for k in 0u64..ln { state.heap.float_arrays[ai.to_u64()][k] = v }
+                return .Some(.None)
+            }
+        }
+        if name == "fill" && desc == "([DD)V" {
+            let ar = jval_as_ref(args[0u64])?
+            let v = jval_as_double(args[1u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .DoubleArray { idx: ai } {
+                let ln = state.heap.double_arrays[ai.to_u64()].len()
+                for k in 0u64..ln { state.heap.double_arrays[ai.to_u64()][k] = v }
+                return .Some(.None)
+            }
+        }
+        if name == "fill" && desc == "([Ljava/lang/Object;Ljava/lang/Object;)V" {
+            let ar = jval_as_ref(args[0u64])?
+            let v = jval_as_ref(args[1u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .RefArray { idx: ai } {
+                let ln = state.heap.ref_arrays[ai.to_u64()].len()
+                for k in 0u64..ln { state.heap.ref_arrays[ai.to_u64()][k] = v }
+                return .Some(.None)
+            }
+        }
+        if name == "fill" && desc == "([IIII)V" {
+            let ar = jval_as_ref(args[0u64])?
+            let from_i = jval_as_int(args[1u64])?
+            let to_i = jval_as_int(args[2u64])?
+            let v = jval_as_int(args[3u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .IntArray { idx: ai } {
+                let ln = state.heap.int_arrays[ai.to_u64()].len()
+                if from_i < 0i32 || from_i > to_i || to_i.to_u64() > ln { fail .ArrayIndexOutOfBounds { index: to_i, len: ln } }
+                for k in from_i.to_u64()..to_i.to_u64() { state.heap.int_arrays[ai.to_u64()][k] = v }
+                return .Some(.None)
+            }
+        }
+        if name == "fill" && (desc == "([BIIB)V" || desc == "([ZIIZ)V") {
+            let ar = jval_as_ref(args[0u64])?
+            let from_i = jval_as_int(args[1u64])?
+            let to_i = jval_as_int(args[2u64])?
+            let v = jval_as_int(args[3u64])?.to_i8()
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .ByteArray { idx: ai } {
+                let ln = state.heap.byte_arrays[ai.to_u64()].len()
+                if from_i < 0i32 || from_i > to_i || to_i.to_u64() > ln { fail .ArrayIndexOutOfBounds { index: to_i, len: ln } }
+                for k in from_i.to_u64()..to_i.to_u64() { state.heap.byte_arrays[ai.to_u64()][k] = v }
+                return .Some(.None)
+            }
+        }
+        if name == "fill" && desc == "([JIIJ)V" {
+            let ar = jval_as_ref(args[0u64])?
+            let from_i = jval_as_int(args[1u64])?
+            let to_i = jval_as_int(args[2u64])?
+            let v = jval_as_long(args[3u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .LongArray { idx: ai } {
+                let ln = state.heap.long_arrays[ai.to_u64()].len()
+                if from_i < 0i32 || from_i > to_i || to_i.to_u64() > ln { fail .ArrayIndexOutOfBounds { index: to_i, len: ln } }
+                for k in from_i.to_u64()..to_i.to_u64() { state.heap.long_arrays[ai.to_u64()][k] = v }
+                return .Some(.None)
+            }
+        }
+        if name == "copyOf" && desc == "([JI)[J" {
+            let ar = jval_as_ref(args[0u64])?
+            let new_len = jval_as_int(args[1u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if new_len < 0i32 { fail .ArrayIndexOutOfBounds { index: new_len, len: 0u64 } }
+            let .LongArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { fail .TypeMismatch { detail: "Arrays.copyOf(long[])" } }
+            let src = state.heap.long_arrays.view_of()[ai.to_u64()].view_of()
+            let n = new_len.to_u64()
+            let dst: Vec<i64> = Vec.with_capacity(n)
+            for k in 0u64..n { dst.push(if k < src.len() { src[k] } else { 0i64 }) }
+            return .Some(.Some(.Ref { id: state.heap.alloc_long_array(move dst) }))
+        }
+        if name == "copyOf" && (desc == "([BI)[B" || desc == "([ZI)[Z") {
+            let ar = jval_as_ref(args[0u64])?
+            let new_len = jval_as_int(args[1u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if new_len < 0i32 { fail .ArrayIndexOutOfBounds { index: new_len, len: 0u64 } }
+            let .ByteArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { fail .TypeMismatch { detail: "Arrays.copyOf(byte[])" } }
+            let src = state.heap.byte_arrays.view_of()[ai.to_u64()].view_of()
+            let n = new_len.to_u64()
+            let dst: Vec<i8> = Vec.with_capacity(n)
+            for k in 0u64..n { dst.push(if k < src.len() { src[k] } else { 0i8 }) }
+            return .Some(.Some(.Ref { id: state.heap.alloc_byte_array(move dst) }))
+        }
+        if name == "copyOf" && desc == "([FI)[F" {
+            let ar = jval_as_ref(args[0u64])?
+            let new_len = jval_as_int(args[1u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if new_len < 0i32 { fail .ArrayIndexOutOfBounds { index: new_len, len: 0u64 } }
+            let .FloatArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { fail .TypeMismatch { detail: "Arrays.copyOf(float[])" } }
+            let src = state.heap.float_arrays.view_of()[ai.to_u64()].view_of()
+            let n = new_len.to_u64()
+            let dst: Vec<f32> = Vec.with_capacity(n)
+            for k in 0u64..n { dst.push(if k < src.len() { src[k] } else { 0.0f32 }) }
+            return .Some(.Some(.Ref { id: state.heap.alloc_float_array(move dst) }))
+        }
+        if name == "copyOf" && desc == "([DI)[D" {
+            let ar = jval_as_ref(args[0u64])?
+            let new_len = jval_as_int(args[1u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if new_len < 0i32 { fail .ArrayIndexOutOfBounds { index: new_len, len: 0u64 } }
+            let .DoubleArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { fail .TypeMismatch { detail: "Arrays.copyOf(double[])" } }
+            let src = state.heap.double_arrays.view_of()[ai.to_u64()].view_of()
+            let n = new_len.to_u64()
+            let dst: Vec<f64> = Vec.with_capacity(n)
+            for k in 0u64..n { dst.push(if k < src.len() { src[k] } else { 0.0f64 }) }
+            return .Some(.Some(.Ref { id: state.heap.alloc_double_array(move dst) }))
+        }
+        if name == "copyOf" && desc == "([SI)[S" {
+            let ar = jval_as_ref(args[0u64])?
+            let new_len = jval_as_int(args[1u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if new_len < 0i32 { fail .ArrayIndexOutOfBounds { index: new_len, len: 0u64 } }
+            let .ShortArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { fail .TypeMismatch { detail: "Arrays.copyOf(short[])" } }
+            let src = state.heap.short_arrays.view_of()[ai.to_u64()].view_of()
+            let n = new_len.to_u64()
+            let dst: Vec<i16> = Vec.with_capacity(n)
+            for k in 0u64..n { dst.push(if k < src.len() { src[k] } else { 0i16 }) }
+            return .Some(.Some(.Ref { id: state.heap.alloc_short_array(move dst) }))
+        }
+        if name == "copyOf" && desc == "([CI)[C" {
+            let ar = jval_as_ref(args[0u64])?
+            let new_len = jval_as_int(args[1u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if new_len < 0i32 { fail .ArrayIndexOutOfBounds { index: new_len, len: 0u64 } }
+            let .CharArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { fail .TypeMismatch { detail: "Arrays.copyOf(char[])" } }
+            let src = state.heap.char_arrays.view_of()[ai.to_u64()].view_of()
+            let n = new_len.to_u64()
+            let dst: Vec<u16> = Vec.with_capacity(n)
+            for k in 0u64..n { dst.push(if k < src.len() { src[k] } else { 0u16 }) }
+            return .Some(.Some(.Ref { id: state.heap.alloc_char_array(move dst) }))
+        }
+        if name == "copyOfRange" && desc == "([III)[I" {
+            let ar = jval_as_ref(args[0u64])?
+            let from_i = jval_as_int(args[1u64])?
+            let to_i = jval_as_int(args[2u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if from_i < 0i32 || to_i < from_i { fail .ArrayIndexOutOfBounds { index: from_i, len: 0u64 } }
+            let .IntArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { fail .TypeMismatch { detail: "Arrays.copyOfRange(int[])" } }
+            let src = state.heap.int_arrays.view_of()[ai.to_u64()].view_of()
+            let n = (to_i - from_i).to_u64()
+            let dst: Vec<i32> = Vec.with_capacity(n)
+            for k in 0u64..n {
+                let si = from_i.to_u64() + k
+                dst.push(if si < src.len() { src[si] } else { 0i32 })
+            }
+            return .Some(.Some(.Ref { id: state.heap.alloc_int_array(move dst) }))
+        }
+        if name == "hashCode" && desc == "([I)I" {
+            let ar = jval_as_ref(args[0u64])?
+            if ar == 0u32 { return .Some(.Some(jval_int(0i32))) }
+            let .IntArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { fail .TypeMismatch { detail: "Arrays.hashCode(int[])" } }
+            let src = state.heap.int_arrays.view_of()[ai.to_u64()].view_of()
+            let h: i32 = 1i32
+            for x in src { h = std.i32.wrapping_add(std.i32.wrapping_mul(31i32, h), x) }
+            return .Some(.Some(jval_int(h)))
+        }
+        if name == "hashCode" && desc == "([B)I" {
+            let ar = jval_as_ref(args[0u64])?
+            if ar == 0u32 { return .Some(.Some(jval_int(0i32))) }
+            let .ByteArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { fail .TypeMismatch { detail: "Arrays.hashCode(byte[])" } }
+            let src = state.heap.byte_arrays.view_of()[ai.to_u64()].view_of()
+            let h: i32 = 1i32
+            for x in src { h = std.i32.wrapping_add(std.i32.wrapping_mul(31i32, h), x.to_i32()) }
+            return .Some(.Some(jval_int(h)))
         }
         if name == "copyOf" && desc == "([II)[I" {
             let ar = jval_as_ref(args[0u64])?

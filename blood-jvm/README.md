@@ -8,14 +8,14 @@ Standalone pure-Blood (`v0.0.19`) Java Classfile (JVMS §4) parser, recursive Ja
 - `classfile.blood` — full JVMS §4 parser (Java 1.1 through Java 25 / major 69): all 17 constant pool tags, Java Modified UTF-8 decoder, access flags, fields, methods, `Code` attributes, `BootstrapMethods`, `SourceFile`, `Signature`, and `RuntimeVisible`/`RuntimeInvisible` annotations
 - `jar.blood` — recursive `.jar` container scanner & bundle loader on `pkg/zip`, unpacking nested Jar-in-Jar (`META-INF/jars/*.jar`, up to depth 8) and extracting Fabric (`fabric.mod.json`), NeoForge (`META-INF/neoforge.mods.toml`), Forge (`META-INF/mods.toml`), Paper/Bukkit (`plugin.yml`/`paper-plugin.yml`), and `META-INF/MANIFEST.MF`
 - `aot_bridge.c` / `aot.blood` — **live hybrid AOT dynamic loader & `VmHostCtx` bridge**:
-  - Hashes each loaded `.jar` with BLAKE3 (`blood-mod-aot-v2.0` cache key), looks up `<cache-dir>/<mod-hash>/libmod_native.so` (or compiles it on demand via `blood-mod-aot --emit cdylib`), `dlopen`s the library (entering the Blood runtime thread cleanly), parses `manifest.json`, and binds every `AOT_LOWERED` method's `@export` symbol via `dlsym`.
-  - Routes pure native methods through zero-overhead direct C-ABI dispatch (`jvm_aot_call_direct_reg6` / `slice`) and `VmHostCtx`-bridged methods through a 64-slot reentrant stackful fiber pool (zero-syscall x86-64 SysV asm context switch with `ucontext` fallback) so AOT code can allocate heap objects, read/write `ObjRef` fields/arrays, and call back into `blood-jvm` (`invokevirtual`/`invokedynamic`/shims/reentrant AOT) without reentrancy hazards or ownership violations.
+  - Hashes each loaded `.jar` (or composite modpack `target JAR + ordered Mixin JARs + refmap/loader version`) with BLAKE3 (`blood-mod-aot-v3.0` cache key), looks up `<cache-dir>/<mod-hash>/libmod_native.so` (or compiles it on demand via `blood-mod-aot --emit cdylib`), `dlopen`s the library (entering the Blood runtime thread cleanly), parses `manifest.json`, and binds every `AOT_LOWERED` method's `@export` symbol via `dlsym`.
+  - Routes pure native methods through zero-overhead direct C-ABI dispatch (`jvm_aot_call_direct_reg6` / `slice`) and `VmHostCtx`-bridged methods through a 64-slot reentrant stackful fiber pool (zero-syscall x86-64 SysV asm context switch with `ucontext` fallback) supporting live `try/catch` (`CATCH_EXC` op 18), balanced monitors (`MONITOR_ENTER`/`MONITOR_EXIT` ops 19–20), and `HostExceptionObj` subclass hierarchy matching.
 - `interp.blood` — pure-Blood JVM bytecode interpreter + O(1) AOT interception in `exec_frame`:
-  - Transparently routes `AOT_LOWERED` methods straight to `libmod_native.so` and `FALLBACK_INTERP` methods (e.g. `try/catch` blocks, `synchronized`) to the interpreter, sharing one `JvmHeap`, `ObjRef` ID space, static table, and exception state.
+  - Transparently routes `AOT_LOWERED` methods (including `try/catch` and `synchronized`) straight to `libmod_native.so` and remaining `FALLBACK_INTERP` methods (e.g. complex `<clinit>`) to the interpreter, sharing one `JvmHeap`, `ObjRef` ID space, monitor lock table, static table, and exception state.
   - Topological superclass linking (`Vm.link_classes`), automatic JVMS §5.5 lazy `<clinit>` chains, `invokedynamic` (`LambdaMetafactory`, `StringConcatFactory`, `ObjectMethods`), `multianewarray`, `athrow` + `exception_table` unwinding, and native `mc/World` + event hook bridge.
-- `shims.blood` — core JDK shims (`java/lang/String`, `StringBuilder`, `Object`, `Record`, `Math`, `System.arraycopy`, boxed primitives, `java/util/ArrayList`, `HashMap`, `Iterator`, `Arrays`, `Objects`, `StringConcatFactory` formatter, `Codec`/`StreamCodec` stubs)
+- `shims.blood` — expanded JDK native boundary shims (`Integer.reverseBytes`/bit ops, `Long.reverseBytes`/bit ops, `Float.floatToRawIntBits`/`floatToIntBits`/`intBitsToFloat`, `Double.doubleToRawLongBits`/`doubleToLongBits`/`longBitsToDouble`, zero-allocation overlap-safe `System.arraycopy`, full/range `Arrays.fill`/`copyOf`/`copyOfRange`/`hashCode`, `Math`/`StrictMath` `clamp`/`floorDiv`/`floorMod`/`fma`, `Objects.requireNonNull`/`checkIndex`, zero-Vec-alloc `StringBuilder` fast append + `reverse`, `HashMap`/`ArrayList` core paths, `HostExceptionObj`, `StringConcatFactory`, `Codec`/`StreamCodec` stubs)
 - `main.blood` — CLI (`scan`, `run`, `run-jar`, `bench`, `mc-proof`, `mod-run`, with `--aot-cache DIR` enabling live hybrid AOT dispatch)
-- `jvm_tests.blood` — 10 self-contained unit & integration tests (all JVMS §4/interpreter tests + `aot_runtime_cache_key_value_packing_and_fiber_pool`)
+- `jvm_tests.blood` — 11 self-contained unit & integration tests (all JVMS §4/interpreter tests + `aot_runtime_cache_key_value_packing_and_fiber_pool` + `phase3_composite_cache_key_and_extended_jdk_shims`)
 
 ## Verified Measurements (`dev-box`, Xeon E3-1270 v6, Blood `v0.0.19 #5e13f0cd`, JDK `25.0.5.1`)
 
@@ -26,7 +26,12 @@ Real Java 25 (`javac 25`) mod JAR bundling unmodified MC 26.3 `Mth`/`ChunkPos`/`
 - **Bit-exact parity** vs HotSpot JDK 25 and pure `blood-jvm` interpreter:
   - `MOD_LOG`: `Biome[plains,h=64,score=1611]|payload=overworld:tick=1|loop=145179489|mc=-7814361855287050407`
   - `block(10,64,-5) = 1348`, `block_score(10) = 3960`, `hybridWorkload(5) = 3030101879981101376`
-- **Live real-mod `dlopen` check (`sodium-fabric-0.9.3+mc26.3.jar`)**: `blood-jvm` `dlopen`s Sodium's `7.8 MB` `libmod_native.so`, resolves **6,007 native `@export` symbols** in `29.8–45.6 ms`, and executes `ColorARGB.pack(255, 10, 20, 30) = 520030740` (`aot_calls=1(direct=1)`, `ops=0` interpreted) bit-for-bit identical to HotSpot JDK 25.
+- **Phase 3 Live Native `try/catch` + `synchronized` + Extended JDK Shims Proof (`javac 25`, `11/11 = 100%` AOT, `BLOOD_RT_SCRUB=1`)**:
+  - Executes multi-catch (`ArithmeticException` divide-by-zero, `IllegalArgumentException` with `getMessage()`, `IndexOutOfBoundsException` via `Objects.checkIndex`), nested `try/finally`, `synchronized` static/instance methods + `synchronized (lock)` blocks (normal & exceptional unwind), `Integer.reverseBytes`, `Long.reverseBytes`, `Float`/`Double` raw bits, overlapping `System.arraycopy`, `Arrays.fill`/`copyOf`/`hashCode`, `Math.clamp`/`floorDiv`/`floorMod`, fast `StringBuilder`, `HashMap`/`ArrayList` natively via `libmod_native.so` (`aot_calls=18`, `interp=1` for `<clinit>` only, `0.26 ms`) — **100% bit-for-bit identical to OpenJDK 25 HotSpot**.
+- **Live real-mod `dlopen` native execution (`BLOOD_RT_SCRUB=1`, `ops=0` interpreted, 12/12 bit-exact)**:
+  - `sodium-fabric-0.9.3+mc26.3.jar` (`8.2 MB`, **6,108 syms**): `ColorARGB.pack(255,10,20,30) = 520030740`, `ColorARGB.toABGR(520030740) = 504630015`, `ColorMixer.mix(520030740,16711935,128) = 268371337` (all 3 verified bit-exact vs HotSpot JDK 25), `LightDataAccess.packBL(13) = 13`.
+  - `lithium-fabric-0.15.2+mc1.21.1.jar` (`2.6 MB`, **1,913 syms**): `VoxelShapeHelper.getIndex(3,4,5,1,2,3) = 35`, `MoveToBlockGoalDistances.getVanillaSortOrderInt(3,-2,4) = 197639`, `getRing(5,-7) = 7`, `ItemEntityLazyIterationConsumer.getTransferAmount(64,12,100) = 52`, `ChunkAwareBlockCollisionSweeper.expandMin(16) = 15`, `expandMax(15) = 16`.
+  - `ferritecore-7.0.0-fabric.jar` (`477 KB`, **305 syms**): `FastMap.useArrayMapForSize(4) = 1`, `FastMap.useArrayMapForSize(32) = 0`.
 
 | Hybrid Workload (Exact Same `.jar`, 5-run median) | `blood-jvm` Live Hybrid (Warm `.so`) | HotSpot JDK 25 | `blood-jvm` Pure Interp | Live Hybrid Speedup |
 |---|---:|---:|---:|---|
@@ -63,9 +68,9 @@ Loaded straight from `minecraft-extracted_server.jar` + nested `joml-1.10.9.jar`
 ### 4. Build, Check & Gate Numbers
 
 - `blood check --all-errors`: `ok: check`
-- `blood build --release -o blood-jvm`: **1.8 MiB**
+- `blood build --release -o blood-jvm`: **1.9 MiB**
 - `blood lint classfile.blood jar.blood aot.blood interp.blood shims.blood main.blood jvm_tests.blood`: **0 findings**
-- `BLOOD_RT_SCRUB=1 blood test --release`: **10/10 passed, 0 failed, 0 skipped, 0 refused**
+- `BLOOD_RT_SCRUB=1 blood test --release`: **11/11 passed, 0 failed, 0 skipped, 0 refused**
 
 ## Commands
 

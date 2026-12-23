@@ -148,6 +148,12 @@ pub enum HeapKind {
     BoxedBool { value: bool }
     BoxedChar { value: u16 }
     HostStub { tag: u32 }
+    HostExceptionObj { idx: u32 }
+}
+
+pub struct HostExceptionData {
+    pub class_name: str
+    pub message: str
 }
 
 pub struct HeapInstance {
@@ -193,6 +199,7 @@ pub struct JvmHeap {
     pub array_lists: Vec<Vec<JvmVal>>
     pub hash_maps: Vec<HashMapData>
     pub iterators: Vec<IteratorData>
+    pub exceptions: Vec<HostExceptionData>
 }
 
 pub fn JvmHeap.new() -> JvmHeap {
@@ -213,6 +220,7 @@ pub fn JvmHeap.new() -> JvmHeap {
         array_lists: [],
         hash_maps: [],
         iterators: [],
+        exceptions: [],
     }
 }
 
@@ -298,6 +306,13 @@ pub fn JvmHeap.alloc_boxed_char(mut h: JvmHeap, value: u16) -> u32 {
 
 pub fn JvmHeap.alloc_host_stub(mut h: JvmHeap, tag: u32) -> u32 {
     h.kinds.push(.HostStub { tag })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_host_exception(mut h: JvmHeap, move class_name: str, move message: str) -> u32 {
+    let idx = h.exceptions.len().to_u32()
+    h.exceptions.push(HostExceptionData { class_name: move class_name, message: move message })
+    h.kinds.push(.HostExceptionObj { idx })
     h.kinds.len().to_u32()
 }
 
@@ -507,6 +522,9 @@ pub struct VmState {
     pub call_depth: u32
     pub max_steps: u64
     pub aot: AotRuntime
+    pub monitor_counts: Map<u64, u32>
+    pub monitor_enters: u64
+    pub monitor_exits: u64
 }
 
 pub struct Vm {
@@ -545,8 +563,27 @@ pub fn Vm.new() -> Vm {
             call_depth: 0u32,
             max_steps: 500_000_000u64,
             aot: AotRuntime.new(),
+            monitor_counts: Map.new(),
+            monitor_enters: 0u64,
+            monitor_exits: 0u64,
         },
     }
+}
+
+priv fn monitor_enter_key(mut state: VmState, key: u64) {
+    let prev = state.monitor_counts.lookup(key) ?? 0u32
+    state.monitor_counts.insert(key, prev + 1u32)
+    state.monitor_enters += 1u64
+}
+
+priv fn monitor_exit_key(mut state: VmState, key: u64) {
+    let prev = state.monitor_counts.lookup(key) ?? 0u32
+    if prev <= 1u32 {
+        let _old = state.monitor_counts.remove(key)
+    } else {
+        state.monitor_counts.insert(key, prev - 1u32)
+    }
+    state.monitor_exits += 1u64
 }
 
 pub fn Vm.load_aot_cache_dir(mut vm: Vm, mod_cache_dir: str) -> u64 needs { std.sys.Fs, AotBridgeC } fails { AotLoadError } {
@@ -1149,12 +1186,12 @@ priv fn try_host_native(
     }
 
     // ── Standard Java JDK core methods ──
-    if name == "<init>" && (owner == "java/lang/Object" || owner == "java/lang/Throwable" || owner == "java/lang/Exception" || owner == "java/lang/RuntimeException") {
+    if name == "<init>" && owner == "java/lang/Object" {
         state.native_calls += 1u64
         return .Some(.None)
     }
 
-    if owner == "java/lang/Math" {
+    if owner == "java/lang/Math" || owner == "java/lang/StrictMath" {
         if name == "abs" && desc == "(I)I" {
             state.native_calls += 1u64
             let a = jval_as_int(args[0u64])?
@@ -1263,11 +1300,25 @@ priv fn try_host_native(
     }
 
     if owner == "java/lang/Float" {
-        if (name == "floatToRawIntBits" || name == "floatToIntBits") && desc == "(F)I" {
+        if name == "floatToRawIntBits" && desc == "(F)I" {
             state.native_calls += 1u64
             let bits = match args[0u64] {
                 .Float { bits: b } => b
                 _ => fail .TypeMismatch { detail: "Float.floatToRawIntBits" }
+            }
+            return .Some(.Some(jval_int(bits.to_i32())))
+        }
+        if name == "floatToIntBits" && desc == "(F)I" {
+            state.native_calls += 1u64
+            let bits = match args[0u64] {
+                .Float { bits: b } => {
+                    if (b & 0x7f80_0000u32) == 0x7f80_0000u32 && (b & 0x007f_ffffu32) != 0u32 {
+                        0x7fc0_0000u32
+                    } else {
+                        b
+                    }
+                }
+                _ => fail .TypeMismatch { detail: "Float.floatToIntBits" }
             }
             return .Some(.Some(jval_int(bits.to_i32())))
         }
@@ -1279,11 +1330,25 @@ priv fn try_host_native(
     }
 
     if owner == "java/lang/Double" {
-        if (name == "doubleToRawLongBits" || name == "doubleToLongBits") && desc == "(D)J" {
+        if name == "doubleToRawLongBits" && desc == "(D)J" {
             state.native_calls += 1u64
             let bits = match args[0u64] {
                 .Double { bits: b } => b
                 _ => fail .TypeMismatch { detail: "Double.doubleToRawLongBits" }
+            }
+            return .Some(.Some(jval_long(bits.to_i64())))
+        }
+        if name == "doubleToLongBits" && desc == "(D)J" {
+            state.native_calls += 1u64
+            let bits = match args[0u64] {
+                .Double { bits: b } => {
+                    if (b & 0x7ff0_0000_0000_0000u64) == 0x7ff0_0000_0000_0000u64 && (b & 0x000f_ffff_ffff_ffffu64) != 0u64 {
+                        0x7ff8_0000_0000_0000u64
+                    } else {
+                        b
+                    }
+                }
+                _ => fail .TypeMismatch { detail: "Double.doubleToLongBits" }
             }
             return .Some(.Some(jval_long(bits.to_i64())))
         }
@@ -1459,8 +1524,11 @@ priv fn alloc_object_by_name(
     if cname == "java/lang/String" {
         return state.heap.alloc_string("")
     }
-    if cname == "java/lang/Object" || cname == "java/lang/RuntimeException" || cname == "java/lang/Exception" || cname == "java/lang/Throwable" || cname == "java/lang/IllegalArgumentException" || cname == "java/lang/IllegalStateException" || cname == "java/lang/UnsupportedOperationException" || cname == "java/lang/IndexOutOfBoundsException" || cname == "java/lang/NullPointerException" {
+    if cname == "java/lang/Object" {
         return state.heap.alloc_instance(0u32, [])
+    }
+    if is_known_host_exception_class(cname) {
+        return state.heap.alloc_host_exception(cname.clone(), "")
     }
     fail .ClassNotFound { name: cname.clone() }
 }
@@ -1689,6 +1757,96 @@ priv fn invoke_receiver_dispatch(
     }
 }
 
+pub fn is_known_host_exception_class(cname: str) -> bool {
+    cname == "java/lang/Throwable"
+        || cname == "java/lang/Exception"
+        || cname == "java/lang/RuntimeException"
+        || cname == "java/lang/IllegalArgumentException"
+        || cname == "java/lang/NumberFormatException"
+        || cname == "java/lang/IllegalStateException"
+        || cname == "java/lang/UnsupportedOperationException"
+        || cname == "java/lang/IndexOutOfBoundsException"
+        || cname == "java/lang/ArrayIndexOutOfBoundsException"
+        || cname == "java/lang/StringIndexOutOfBoundsException"
+        || cname == "java/lang/NullPointerException"
+        || cname == "java/lang/ArithmeticException"
+        || cname == "java/lang/ClassCastException"
+        || cname == "java/lang/NoSuchElementException"
+        || cname == "java/lang/Error"
+        || cname == "java/lang/AssertionError"
+        || cname == "java/io/IOException"
+        || cname == "java/util/NoSuchElementException"
+}
+
+pub fn is_host_exception_subclass(sub_name: str, target_name: str) -> bool {
+    if sub_name == target_name {
+        return true
+    }
+    if target_name == "java/lang/Object" || target_name == "java/lang/Throwable" {
+        return true
+    }
+    if target_name == "java/lang/Error" {
+        return sub_name == "java/lang/AssertionError"
+    }
+    if target_name == "java/lang/Exception" {
+        return sub_name != "java/lang/Throwable"
+            && sub_name != "java/lang/Error"
+            && sub_name != "java/lang/AssertionError"
+    }
+    if target_name == "java/lang/RuntimeException" {
+        return sub_name == "java/lang/IllegalArgumentException"
+            || sub_name == "java/lang/NumberFormatException"
+            || sub_name == "java/lang/IllegalStateException"
+            || sub_name == "java/lang/UnsupportedOperationException"
+            || sub_name == "java/lang/IndexOutOfBoundsException"
+            || sub_name == "java/lang/ArrayIndexOutOfBoundsException"
+            || sub_name == "java/lang/StringIndexOutOfBoundsException"
+            || sub_name == "java/lang/NullPointerException"
+            || sub_name == "java/lang/ArithmeticException"
+            || sub_name == "java/lang/ClassCastException"
+            || sub_name == "java/lang/NoSuchElementException"
+            || sub_name == "java/util/NoSuchElementException"
+    }
+    if target_name == "java/lang/IllegalArgumentException" {
+        return sub_name == "java/lang/NumberFormatException"
+    }
+    if target_name == "java/lang/IndexOutOfBoundsException" {
+        return sub_name == "java/lang/ArrayIndexOutOfBoundsException"
+            || sub_name == "java/lang/StringIndexOutOfBoundsException"
+    }
+    false
+}
+
+priv fn exception_ref_matches(
+    classes: [LoadedClass],
+    heap: JvmHeap,
+    ex_ref: u32,
+    catch_name: str,
+) -> bool {
+    if ex_ref == 0u32 {
+        return catch_name == "java/lang/Throwable" || catch_name == "java/lang/Object"
+    }
+    match heap.kinds.view_of()[ex_ref.to_u64() - 1u64] {
+        .Instance { idx: iidx } => {
+            let ex_cid = heap.instances.view_of()[iidx.to_u64()].class_id
+            if ex_cid.to_u64() < classes.len() {
+                if is_subclass_of(classes, ex_cid, catch_name) {
+                    return true
+                }
+            }
+            catch_name == "java/lang/Throwable"
+                || catch_name == "java/lang/Exception"
+                || catch_name == "java/lang/RuntimeException"
+                || catch_name == "java/lang/Object"
+        }
+        .HostExceptionObj { idx: eidx } => {
+            let ex_cls = heap.exceptions.view_of()[eidx.to_u64()].class_name
+            is_host_exception_subclass(ex_cls, catch_name)
+        }
+        _ => catch_name == "java/lang/Throwable" || catch_name == "java/lang/Object"
+    }
+}
+
 priv fn find_exception_handler(
     classes: [LoadedClass],
     cls: LoadedClass,
@@ -1705,16 +1863,8 @@ priv fn find_exception_handler(
             let cidx = h.catch_type.to_u64()
             if cidx < cls.cp_resolved.len() {
                 if cls.cp_resolved.view_of()[cidx] is .ClassRef { name: catch_name } {
-                    if catch_name == "java/lang/Throwable" || catch_name == "java/lang/Exception" || catch_name == "java/lang/RuntimeException" || catch_name == "java/lang/Object" {
+                    if exception_ref_matches(classes, heap, ex_ref, catch_name) {
                         return .Some(h.handler_pc.to_u64())
-                    }
-                    if ex_ref > 0u32 {
-                        if heap.kinds.view_of()[ex_ref.to_u64() - 1u64] is .Instance { idx: iidx } {
-                            let ex_cid = heap.instances.view_of()[iidx.to_u64()].class_id
-                            if is_subclass_of(classes, ex_cid, catch_name) {
-                                return .Some(h.handler_pc.to_u64())
-                            }
-                        }
                     }
                 }
             }
@@ -1964,9 +2114,19 @@ priv fn handle_aot_host_req(
     if op == 11u32 {
         if a0 == 0u32 { return 0u64 }
         let target = state.aot.modules[mi].host_types[a1.to_u64()].clone()
-        if state.heap.kinds.view_of()[a0.to_u64() - 1u64] is .Instance { idx: iidx } {
-            let ocid = state.heap.instances.view_of()[iidx.to_u64()].class_id
-            return if is_subclass_of(classes, ocid, target) { 1u64 } else { 0u64 }
+        match state.heap.kinds.view_of()[a0.to_u64() - 1u64] {
+            .Instance { idx: iidx } => {
+                let ocid = state.heap.instances.view_of()[iidx.to_u64()].class_id
+                return if is_subclass_of(classes, ocid, target) { 1u64 } else { 0u64 }
+            }
+            .HostExceptionObj { idx: eidx } => {
+                let ec = state.heap.exceptions.view_of()[eidx.to_u64()].class_name
+                return if is_host_exception_subclass(ec, target) { 1u64 } else { 0u64 }
+            }
+            .StringObj { .. } => {
+                return if target == "java/lang/String" || target == "java/lang/CharSequence" || target == "java/lang/Object" { 1u64 } else { 0u64 }
+            }
+            _ => {}
         }
         return if target == "java/lang/Object" { 1u64 } else { 0u64 }
     }
@@ -1974,11 +2134,20 @@ priv fn handle_aot_host_req(
     if op == 12u32 {
         if a0 != 0u32 {
             let target = state.aot.modules[mi].host_types[a1.to_u64()].clone()
-            if state.heap.kinds.view_of()[a0.to_u64() - 1u64] is .Instance { idx: iidx } {
-                let ocid = state.heap.instances.view_of()[iidx.to_u64()].class_id
-                if !is_subclass_of(classes, ocid, target) {
-                    fail .TypeMismatch { detail: "ClassCastException" }
+            match state.heap.kinds.view_of()[a0.to_u64() - 1u64] {
+                .Instance { idx: iidx } => {
+                    let ocid = state.heap.instances.view_of()[iidx.to_u64()].class_id
+                    if !is_subclass_of(classes, ocid, target) {
+                        fail .TypeMismatch { detail: "ClassCastException" }
+                    }
                 }
+                .HostExceptionObj { idx: eidx } => {
+                    let ec = state.heap.exceptions.view_of()[eidx.to_u64()].class_name
+                    if !is_host_exception_subclass(ec, target) {
+                        fail .TypeMismatch { detail: "ClassCastException" }
+                    }
+                }
+                _ => {}
             }
         }
         return a0.to_u64()
@@ -2114,6 +2283,11 @@ priv fn handle_aot_host_req(
                 }
                 .StringObj { .. } => {
                     if try_host_native("java/lang/String", mname, mdesc, call_args.view_of(), classes, mut state)? is .Some(ret_opt) {
+                        return match ret_opt { .Some(rv) => pack_jval_u64(rv), .None => 0u64 }
+                    }
+                }
+                .HostExceptionObj { .. } => {
+                    if try_host_native("java/lang/Throwable", mname, mdesc, call_args.view_of(), classes, mut state)? is .Some(ret_opt) {
                         return match ret_opt { .Some(rv) => pack_jval_u64(rv), .None => 0u64 }
                     }
                 }
@@ -2306,7 +2480,114 @@ priv fn handle_aot_host_req(
         }
         return alloc_multi_array(mut state.heap, adesc, 0u64, counts.view_of())?.to_u64()
     }
+    // 19 = MONITOR_ENTER (a0=obj_ref or type_id, a1=is_class)
+    if op == 19u32 {
+        if a1 == 0u32 {
+            if a0 == 0u32 { fail .NullPointer { pc: 0u64 } }
+            monitor_enter_key(mut state, a0.to_u64())
+        } else {
+            monitor_enter_key(mut state, (1u64 << 32u64) | a0.to_u64())
+        }
+        return 0u64
+    }
+    // 20 = MONITOR_EXIT (a0=obj_ref or type_id, a1=is_class)
+    if op == 20u32 {
+        if a1 == 0u32 {
+            if a0 == 0u32 { fail .NullPointer { pc: 0u64 } }
+            monitor_exit_key(mut state, a0.to_u64())
+        } else {
+            monitor_exit_key(mut state, (1u64 << 32u64) | a0.to_u64())
+        }
+        return 0u64
+    }
+    // 21 = THROW_VM_ERR (a0=err_code: 1=ArithmeticException, 2=NullPointerException)
+    if op == 21u32 {
+        if a0 == 1u32 {
+            fail .Arithmetic { detail: "/ by zero" }
+        }
+        if a0 == 2u32 {
+            fail .NullPointer { pc: 0u64 }
+        }
+        fail .TypeMismatch { detail: "vm_runtime_error" }
+    }
     fail .TypeMismatch { detail: "unknown AOT host op $op" }
+}
+
+/// Try matching a pending `JvmError` against an AOT `try/catch` handler's catch type.
+/// `catch_arg == 0` is catch-all (`finally`/any); `catch_arg == tid + 1` matches `host_types[tid]`.
+/// Returns `.Some(exc_ref)` if matched (allocating a `HostExceptionObj` for VM runtime errors).
+priv fn try_match_aot_catch(
+    classes: [LoadedClass],
+    mut state: VmState,
+    mod_idx: u32,
+    catch_arg: u32,
+    err: JvmError,
+) -> Option<u32> {
+    if err is .StepLimitExceeded { .. } {
+        return .None
+    }
+    let catch_all = catch_arg == 0u32
+    let catch_name: str = if catch_all {
+        ""
+    } else {
+        state.aot.modules[mod_idx.to_u64()].host_types[(catch_arg - 1u32).to_u64()].clone()
+    }
+    match err {
+        .UncaughtException { ref_id, .. } => {
+            if catch_all || exception_ref_matches(classes, state.heap, ref_id, catch_name) {
+                .Some(ref_id)
+            } else {
+                .None
+            }
+        }
+        .NullPointer { .. } => {
+            let cname = "java/lang/NullPointerException"
+            if catch_all || is_host_exception_subclass(cname, catch_name) {
+                .Some(state.heap.alloc_host_exception(cname, ""))
+            } else {
+                .None
+            }
+        }
+        .ArrayIndexOutOfBounds { index, .. } => {
+            let cname = "java/lang/ArrayIndexOutOfBoundsException"
+            if catch_all || is_host_exception_subclass(cname, catch_name) {
+                .Some(state.heap.alloc_host_exception(cname, "Index $index out of bounds"))
+            } else {
+                .None
+            }
+        }
+        .Arithmetic { detail } => {
+            let cname: str = if detail == "NumberFormatException" {
+                "java/lang/NumberFormatException"
+            } else {
+                "java/lang/ArithmeticException"
+            }
+            if catch_all || is_host_exception_subclass(cname, catch_name) {
+                .Some(state.heap.alloc_host_exception(cname, detail.clone()))
+            } else {
+                .None
+            }
+        }
+        .TypeMismatch { detail } => {
+            let cname: str = if detail == "ClassCastException" {
+                "java/lang/ClassCastException"
+            } else {
+                "java/lang/RuntimeException"
+            }
+            if catch_all || is_host_exception_subclass(cname, catch_name) {
+                .Some(state.heap.alloc_host_exception(cname, detail.clone()))
+            } else {
+                .None
+            }
+        }
+        _ => {
+            if catch_all || is_host_exception_subclass("java/lang/RuntimeException", catch_name) {
+                .Some(state.heap.alloc_host_exception("java/lang/RuntimeException", ""))
+            } else {
+                .None
+            }
+        }
+    }
 }
 
 /// Execute a resolved native AOT method from `libmod_native.so`:
@@ -2401,14 +2682,44 @@ priv fn exec_aot_entry(
 
     let pending_err: Option<JvmError> = .None
     while done == 0i32 {
+        let req_op = AotBridgeC.req_op(fid)
         let resp: u64 = 0u64
         let set_exc: u32 = 0u32
-        try {
-            resp = handle_aot_host_req(classes, class_map, mut state, entry.module_idx, fid, base_sp, next_local_base)?
-        } catch {
-            err => {
-                pending_err = .Some(move err)
-                set_exc = 1u32
+        if req_op == 18u32 {
+            // 18 = CATCH_EXC (a0 = 0 for catch-all, else host_types[a0 - 1])
+            state.aot.host_callbacks += 1u64
+            let catch_arg = AotBridgeC.req_a0(fid)
+            let taken = std.mem.replace(mut pending_err, .None)
+            if taken is .Some(err) {
+                if try_match_aot_catch(classes, mut state, entry.module_idx, catch_arg, err) is .Some(ex_ref) {
+                    resp = (1u64 << 32u64) | ex_ref.to_u64()
+                    set_exc = 2u32 // Clear has_exception on VmHostCtx
+                } else {
+                    pending_err = .Some(move err)
+                    resp = 0u64
+                    set_exc = 0u32
+                }
+            }
+        } else if req_op == 20u32 && pending_err.is_some() {
+            // 20 = MONITOR_EXIT during exceptional unwind (`defer`): release monitor without clobbering `pending_err`!
+            state.aot.host_callbacks += 1u64
+            let a0 = AotBridgeC.req_a0(fid)
+            let a1 = AotBridgeC.req_a1(fid)
+            if a1 == 0u32 {
+                if a0 != 0u32 { monitor_exit_key(mut state, a0.to_u64()) }
+            } else {
+                monitor_exit_key(mut state, (1u64 << 32u64) | a0.to_u64())
+            }
+            resp = 0u64
+            set_exc = 0u32
+        } else {
+            try {
+                resp = handle_aot_host_req(classes, class_map, mut state, entry.module_idx, fid, base_sp, next_local_base)?
+            } catch {
+                err => {
+                    pending_err = .Some(move err)
+                    set_exc = 1u32
+                }
             }
         }
         done = AotBridgeC.fiber_resume(fid, resp, set_exc)
@@ -2585,6 +2896,10 @@ priv fn exec_frame(
                     .Double { bits } => JvmVal.Double { bits }
                     .StringLit { text } => {
                         let id = state.heap.alloc_string(text.clone())
+                        .Ref { id }
+                    }
+                    .ClassRef { name } => {
+                        let id = state.heap.alloc_string(name.clone())
                         .Ref { id }
                     }
                     _ => fail .TypeMismatch { detail: "unsupported ldc entry" }
@@ -3640,6 +3955,17 @@ priv fn exec_frame(
                                     continue
                                 }
                             }
+                            .HostExceptionObj { .. } => {
+                                let fallback = try_host_native("java/lang/Throwable", mname, mdesc, state.eval_stack.view_of()[sp..sp + arg_count], classes, mut state)?
+                                if fallback is .Some(ret_opt) {
+                                    if ret_opt is .Some(rv) {
+                                        state.eval_stack[sp] = rv
+                                        sp += 1u64
+                                    }
+                                    pc += step_len
+                                    continue
+                                }
+                            }
                             .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } => {
                                 let fallback = try_host_native("java/lang/Object", mname, mdesc, state.eval_stack.view_of()[sp..sp + arg_count], classes, mut state)?
                                 if fallback is .Some(ret_opt) {
@@ -3957,10 +4283,18 @@ priv fn exec_frame(
                 state.eval_stack[sp - 1u64] = jval_int(matched)
                 pc += 3u64
             }
-            0xc2u8 | 0xc3u8 => { // monitorenter / monitorexit
+            0xc2u8 => { // monitorenter
                 sp -= 1u64
                 let r = jval_as_ref(state.eval_stack.view_of()[sp])?
                 if r == 0u32 { fail .NullPointer { pc } }
+                monitor_enter_key(mut state, r.to_u64())
+                pc += 1u64
+            }
+            0xc3u8 => { // monitorexit
+                sp -= 1u64
+                let r = jval_as_ref(state.eval_stack.view_of()[sp])?
+                if r == 0u32 { fail .NullPointer { pc } }
+                monitor_exit_key(mut state, r.to_u64())
                 pc += 1u64
             }
             0xc4u8 => { // wide

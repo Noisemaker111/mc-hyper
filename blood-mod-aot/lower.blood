@@ -644,6 +644,9 @@ pub struct LoweredMethod {
     pub uses_statics: bool
     pub uses_host_ctx: bool
     pub mutates_self: bool
+    pub has_exc_handlers: bool
+    pub is_synchronized: bool
+    pub sync_class_type_id: u32
     pub active: bool
 }
 
@@ -901,6 +904,7 @@ priv fn lower_jdk_intrinsic(
         if name == "clamp" {
             if desc == "(III)I" { return .Some((.I32, "jvm_i32_clamp(${args[0]}, ${args[1]}, ${args[2]})")) }
             if desc == "(JJJ)J" { return .Some((.I64, "jvm_i64_clamp(${args[0]}, ${args[1]}, ${args[2]})")) }
+            if desc == "(JII)I" { return .Some((.I32, "jvm_i64_clamp_i32(${args[0]}, ${args[1]}, ${args[2]})")) }
             if desc == "(FFF)F" { return .Some((.F32, "jvm_f32_clamp(${args[0]}, ${args[1]}, ${args[2]})")) }
             if desc == "(DDD)D" { return .Some((.F64, "jvm_f64_clamp(${args[0]}, ${args[1]}, ${args[2]})")) }
         }
@@ -927,10 +931,12 @@ priv fn lower_jdk_intrinsic(
         if name == "floorDiv" {
             if desc == "(II)I" { return .Some((.I32, "jvm_i32_floor_div(${args[0]}, ${args[1]})")) }
             if desc == "(JJ)J" { return .Some((.I64, "jvm_i64_floor_div(${args[0]}, ${args[1]})")) }
+            if desc == "(JI)J" { return .Some((.I64, "jvm_i64_floor_div(${args[0]}, (${args[1]}).to_i64())")) }
         }
         if name == "floorMod" {
             if desc == "(II)I" { return .Some((.I32, "jvm_i32_floor_mod(${args[0]}, ${args[1]})")) }
             if desc == "(JJ)J" { return .Some((.I64, "jvm_i64_floor_mod(${args[0]}, ${args[1]})")) }
+            if desc == "(JI)I" { return .Some((.I32, "jvm_i64_floor_mod(${args[0]}, (${args[1]}).to_i64()).to_i32()")) }
         }
         if name == "round" {
             if desc == "(F)I" { return .Some((.I32, "jvm_f32_to_i32(std.f32.floor(${args[0]} + 0.5f32))")) }
@@ -952,6 +958,8 @@ priv fn lower_jdk_intrinsic(
         if name == "highestOneBit" && desc == "(I)I" { return .Some((.I32, "jvm_i32_highest_one_bit(${args[0]})")) }
         if name == "lowestOneBit" && desc == "(I)I" { return .Some((.I32, "(${args[0]} & (0i32 - ${args[0]}))")) }
         if name == "reverse" && desc == "(I)I" { return .Some((.I32, "(${args[0]}).to_u32().reverse_bits().to_i32()")) }
+        if name == "reverseBytes" && desc == "(I)I" { return .Some((.I32, "jvm_i32_reverse_bytes(${args[0]})")) }
+        if name == "toUnsignedLong" && desc == "(I)J" { return .Some((.I64, "((${args[0]}).to_u32().to_u64().to_i64())")) }
         if name == "compare" && desc == "(II)I" { return .Some((.I32, "if ${args[0]} < ${args[1]} { -1i32 } else if ${args[0]} > ${args[1]} { 1i32 } else { 0i32 }")) }
         if name == "compareUnsigned" && desc == "(II)I" { return .Some((.I32, "if (${args[0]}).to_u32() < (${args[1]}).to_u32() { -1i32 } else if (${args[0]}).to_u32() > (${args[1]}).to_u32() { 1i32 } else { 0i32 }")) }
         if name == "max" && desc == "(II)I" { return .Some((.I32, "if ${args[0]} > ${args[1]} { ${args[0]} } else { ${args[1]} }")) }
@@ -967,6 +975,10 @@ priv fn lower_jdk_intrinsic(
         if name == "rotateRight" && desc == "(JI)J" { return .Some((.I64, "std.i64.rotate_right(${args[0]}, (${args[1]}).to_i64() & 63i64)")) }
         if name == "bitCount" && desc == "(J)I" { return .Some((.I32, "jvm_i64_bit_count(${args[0]})")) }
         if name == "reverse" && desc == "(J)J" { return .Some((.I64, "(${args[0]}).to_u64().reverse_bits().to_i64()")) }
+        if name == "reverseBytes" && desc == "(J)J" { return .Some((.I64, "jvm_i64_reverse_bytes(${args[0]})")) }
+        if name == "highestOneBit" && desc == "(J)J" { return .Some((.I64, "jvm_i64_highest_one_bit(${args[0]})")) }
+        if name == "lowestOneBit" && desc == "(J)J" { return .Some((.I64, "(${args[0]} & (0i64 - ${args[0]}))")) }
+        if name == "compareUnsigned" && desc == "(JJ)I" { return .Some((.I32, "if (${args[0]}).to_u64() < (${args[1]}).to_u64() { -1i32 } else if (${args[0]}).to_u64() > (${args[1]}).to_u64() { 1i32 } else { 0i32 }")) }
         if name == "compare" && desc == "(JJ)I" { return .Some((.I32, "if ${args[0]} < ${args[1]} { -1i32 } else if ${args[0]} > ${args[1]} { 1i32 } else { 0i32 }")) }
         if name == "max" && desc == "(JJ)J" { return .Some((.I64, "if ${args[0]} > ${args[1]} { ${args[0]} } else { ${args[1]} }")) }
         if name == "min" && desc == "(JJ)J" { return .Some((.I64, "if ${args[0]} < ${args[1]} { ${args[0]} } else { ${args[1]} }")) }
@@ -975,8 +987,11 @@ priv fn lower_jdk_intrinsic(
         if name == "hashCode" && desc == "(J)I" { return .Some((.I32, "((${args[0]} ^ ((${args[0]}).to_u64() >> 32u64).to_i64()).to_i32())")) }
     }
     if owner == "java/lang/Float" {
-        if (name == "floatToRawIntBits" || name == "floatToIntBits") && desc == "(F)I" {
+        if name == "floatToRawIntBits" && desc == "(F)I" {
             return .Some((.I32, "std.f32.to_bits(${args[0]}).to_i32()"))
+        }
+        if name == "floatToIntBits" && desc == "(F)I" {
+            return .Some((.I32, "if std.f32.is_nan(${args[0]}) { 0x7fc00000i32 } else { std.f32.to_bits(${args[0]}).to_i32() }"))
         }
         if name == "intBitsToFloat" && desc == "(I)F" {
             return .Some((.F32, "std.f32.from_bits((${args[0]}).to_u32())"))
@@ -984,19 +999,34 @@ priv fn lower_jdk_intrinsic(
         if name == "isNaN" && desc == "(F)Z" {
             return .Some((.I32, "if std.f32.is_nan(${args[0]}) { 1i32 } else { 0i32 }"))
         }
+        if name == "isInfinite" && desc == "(F)Z" {
+            return .Some((.I32, "if (std.f32.to_bits(${args[0]}) & 0x7fffffffu32) == 0x7f800000u32 { 1i32 } else { 0i32 }"))
+        }
+        if name == "isFinite" && desc == "(F)Z" {
+            return .Some((.I32, "if (std.f32.to_bits(${args[0]}) & 0x7f800000u32) != 0x7f800000u32 { 1i32 } else { 0i32 }"))
+        }
         if name == "max" && desc == "(FF)F" { return .Some((.F32, "jvm_f32_max(${args[0]}, ${args[1]})")) }
         if name == "min" && desc == "(FF)F" { return .Some((.F32, "jvm_f32_min(${args[0]}, ${args[1]})")) }
         if name == "sum" && desc == "(FF)F" { return .Some((.F32, "(${args[0]} + ${args[1]})")) }
     }
     if owner == "java/lang/Double" {
-        if (name == "doubleToRawLongBits" || name == "doubleToLongBits") && desc == "(D)J" {
+        if name == "doubleToRawLongBits" && desc == "(D)J" {
             return .Some((.I64, "std.f64.to_bits(${args[0]}).to_i64()"))
+        }
+        if name == "doubleToLongBits" && desc == "(D)J" {
+            return .Some((.I64, "if std.f64.is_nan(${args[0]}) { 0x7ff8000000000000i64 } else { std.f64.to_bits(${args[0]}).to_i64() }"))
         }
         if name == "longBitsToDouble" && desc == "(J)D" {
             return .Some((.F64, "std.f64.from_bits((${args[0]}).to_u64())"))
         }
         if name == "isNaN" && desc == "(D)Z" {
             return .Some((.I32, "if std.f64.is_nan(${args[0]}) { 1i32 } else { 0i32 }"))
+        }
+        if name == "isInfinite" && desc == "(D)Z" {
+            return .Some((.I32, "if (std.f64.to_bits(${args[0]}) & 0x7fffffffffffffffu64) == 0x7ff0000000000000u64 { 1i32 } else { 0i32 }"))
+        }
+        if name == "isFinite" && desc == "(D)Z" {
+            return .Some((.I32, "if (std.f64.to_bits(${args[0]}) & 0x7ff0000000000000u64) != 0x7ff0000000000000u64 { 1i32 } else { 0i32 }"))
         }
         if name == "max" && desc == "(DD)D" { return .Some((.F64, "jvm_f64_max(${args[0]}, ${args[1]})")) }
         if name == "min" && desc == "(DD)D" { return .Some((.F64, "jvm_f64_min(${args[0]}, ${args[1]})")) }
@@ -1009,6 +1039,10 @@ priv fn lower_jdk_intrinsic(
     if owner == "java/lang/Short" {
         if name == "toUnsignedInt" && desc == "(S)I" { return .Some((.I32, "(${args[0]} & 0xffffi32)")) }
         if name == "toUnsignedLong" && desc == "(S)J" { return .Some((.I64, "((${args[0]}).to_i64() & 0xffffi64)")) }
+        if name == "reverseBytes" && desc == "(S)S" { return .Some((.I32, "(((${args[0]} & 0xffi32) << 8i32) | ((${args[0]} >> 8i32) & 0xffi32)).to_i16().to_i32()")) }
+    }
+    if owner == "java/lang/Character" {
+        if name == "reverseBytes" && desc == "(C)C" { return .Some((.I32, "(((${args[0]} & 0xffi32) << 8i32) | ((${args[0]} >> 8i32) & 0xffi32)) & 0xffffi32")) }
     }
     if owner == "java/lang/Boolean" {
         if name == "hashCode" && desc == "(Z)I" { return .Some((.I32, "if ${args[0]} != 0i32 { 1231i32 } else { 1237i32 }")) }
@@ -1284,8 +1318,13 @@ priv fn branch_target_pc(insn: DecodedInsn) -> i64 {
     insn.pc.to_i64() + insn.arg1.to_i64()
 }
 
-priv fn emit_exc_check(method_ret: ValType, mut stmts: Vec<IrStmt>) {
-    if method_ret == .Void {
+priv fn emit_exc_check(method_ret: ValType, exc_disp_bb: Option<u32>, mut stmts: Vec<IrStmt>) {
+    if exc_disp_bb is .Some(dbb) {
+        stmts.push(.Line { code: "if AotHostC.has_exc(ctx) != 0u32 {" })
+        stmts.push(.Line { code: "    bb = ${dbb}u32" })
+        stmts.push(.Line { code: "    continue" })
+        stmts.push(.Line { code: "}" })
+    } else if method_ret == .Void {
         stmts.push(.Line { code: "if AotHostC.has_exc(ctx) != 0u32 { return }" })
     } else {
         stmts.push(.Line { code: "if AotHostC.has_exc(ctx) != 0u32 { return ${val_type_default(method_ret)} }" })
@@ -1322,6 +1361,7 @@ priv fn emit_host_invoke_call(
     arg_types: [ValType],
     ret_ty: ValType,
     method_ret: ValType,
+    exc_disp_bb: Option<u32>,
     is_indy: bool,
     stack: [StackSlot],
     mut phi_seen: Set<str>,
@@ -1365,7 +1405,7 @@ priv fn emit_host_invoke_call(
         "AotHostC.invoke_n(ctx, ${site_id}u32, _hargs.view_of())"
     }
     stmts.push(.Line { code: "_hraw = $call_expr" })
-    emit_exc_check(method_ret, mut stmts)
+    emit_exc_check(method_ret, exc_disp_bb, mut stmts)
     if ret_ty == .Void {
         return .None
     }
@@ -1384,17 +1424,23 @@ priv fn lower_single_method(
     pure_direct_ok: Set<str>,
     mut ht: HostTables,
 ) -> LoweredMethod fails { LowerFail } {
-    if (m.access_flags & ACC_SYNCHRONIZED) != 0u16 {
+    let is_synchronized = (m.access_flags & ACC_SYNCHRONIZED) != 0u16
+    if !host_mode && is_synchronized {
         fail .Failed { reason: .SynchronizedOrMonitor, detail: "ACC_SYNCHRONIZED" }
     }
     let .Some(code_attr) = m.code else {
         fail .Failed { reason: .AbstractOrNative, detail: "no_code_attribute" }
     }
-    if !code_attr.exception_table.is_empty() {
+    if !host_mode && !code_attr.exception_table.is_empty() {
         fail .Failed { reason: .ExceptionHandler, detail: "exception_table" }
     }
     let is_static = (m.access_flags & ACC_STATIC) != 0u16
     let is_clinit = m.name == "<clinit>" && is_static
+    let sync_class_type_id: u32 = if host_mode && is_synchronized && is_static {
+        intern_host_type(mut ht, cf.this_name)
+    } else {
+        0u32
+    }
     if !host_mode && !is_static && !bidx.prim_classes.contains(cf.this_name) {
         fail .Failed { reason: .UnsupportedDescriptor, detail: "non_primitive_receiver_class" }
     }
@@ -1435,13 +1481,13 @@ priv fn lower_single_method(
     // Quick opcode scan to report exact primary reason early
     for insn in insns.view_of() {
         let op = insn.op
-        if op == 0xc2u8 || op == 0xc3u8 {
-            fail .Failed { reason: .SynchronizedOrMonitor, detail: "monitorenter_exit" }
-        }
         if op == 0xa8u8 || op == 0xa9u8 || op == 0xc9u8 {
             fail .Failed { reason: .UnsupportedOpcode, detail: "jsr_ret" }
         }
         if !host_mode {
+            if op == 0xc2u8 || op == 0xc3u8 {
+                fail .Failed { reason: .SynchronizedOrMonitor, detail: "monitorenter_exit" }
+            }
             if op == 0xbau8 {
                 fail .Failed { reason: .InvokeDynamic, detail: "invokedynamic" }
             }
@@ -1460,6 +1506,17 @@ priv fn lower_single_method(
     // Discover basic block leaders (sorted unique PCs)
     let leader_set: Set<u32> = Set.new()
     leader_set.insert(min_pc)
+    let exc_table = code_attr.exception_table.view_of()
+    if host_mode && !exc_table.is_empty() {
+        for eh in exc_table {
+            let spc = eh.start_pc.to_u32()
+            let epc = eh.end_pc.to_u32()
+            let hpc = eh.handler_pc.to_u32()
+            if spc >= min_pc && spc < code_len { leader_set.insert(spc) }
+            if epc >= min_pc && epc < code_len { leader_set.insert(epc) }
+            if hpc >= min_pc && hpc < code_len { leader_set.insert(hpc) }
+        }
+    }
     for k in 0u64..insns.len() {
         let insn = insns[k]
         let op = insn.op
@@ -1498,7 +1555,7 @@ priv fn lower_single_method(
         }
     }
     let num_bbs = bb_pcs.len()
-    if num_bbs == 0u64 || num_bbs > 2048u64 {
+    if num_bbs == 0u64 || num_bbs > 4096u64 {
         fail .Failed { reason: .VerifyError, detail: "bb_count_limit" }
     }
 
@@ -1559,6 +1616,8 @@ priv fn lower_single_method(
     let uses_statics = false
     let mutates_self = false
     let temp_id: u64 = 0u64
+    let disp_map: Map<str, u32> = Map.new()
+    let disp_blocks: Vec<LoweredBlock> = []
 
     // Worklist BFS starting from BB 0 (empty stack)
     bb_visited[0u64] = true
@@ -1568,6 +1627,81 @@ priv fn lower_single_method(
     while wl_head < worklist.len() {
         let b = worklist[wl_head]
         wl_head += 1u64
+
+        // Resolve active exception handlers covering this basic block (if any)
+        let bb_exc_disp: Option<u32> = .None
+        if host_mode && !exc_table.is_empty() {
+            let b_pc = bb_pcs[b]
+            let h_catch_args: Vec<u32> = []
+            let h_target_bbs: Vec<u32> = []
+            let key_parts: Vec<str> = []
+            for eh in exc_table {
+                let spc = eh.start_pc.to_u32()
+                let epc = eh.end_pc.to_u32()
+                if spc < epc && b_pc >= spc && b_pc < epc {
+                    let hpc = eh.handler_pc.to_u32()
+                    if find_bb_for_pc(bb_pcs.view_of(), hpc) is .Some(h_bb) {
+                        let catch_arg: u32 = if eh.catch_type == 0u16 {
+                            0u32
+                        } else {
+                            let cname = try { cp_class_name(cp, eh.catch_type)? } catch {
+                                _ce => fail .Failed { reason: .VerifyError, detail: "bad_catch_type_cp" }
+                            }
+                            intern_host_type(mut ht, cname) + 1u32
+                        }
+                        // Seed handler BB into worklist with JVMS entry stack `[ObjRef]` (`s0_r`)
+                        let h_idx = h_bb.to_u64()
+                        if !bb_visited[h_idx] {
+                            bb_visited[h_idx] = true
+                            bb_entry_types[h_idx] = [.ObjRef]
+                            worklist.push(h_idx)
+                        } else {
+                            let exp = bb_entry_types[h_idx].view_of()
+                            if exp.len() != 1u64 || exp[0u64] != .ObjRef {
+                                fail .Failed { reason: .VerifyError, detail: "exc_handler_stack_mismatch" }
+                            }
+                        }
+                        let _p0 = record_phi(0u64, .ObjRef, mut phi_seen, mut phi_decls)
+                        h_catch_args.push(catch_arg)
+                        h_target_bbs.push(h_bb)
+                        key_parts.push("${catch_arg}:${h_bb}")
+                    }
+                }
+            }
+            if !h_target_bbs.is_empty() {
+                let dkey = std.text.join(key_parts, ",")
+                if disp_map.lookup(dkey) is .Some(existing_dbb) {
+                    bb_exc_disp = .Some(existing_dbb)
+                } else {
+                    let dbb = (num_bbs + disp_blocks.len()).to_u32()
+                    disp_map.insert(move dkey, dbb)
+                    let dstmts: Vec<IrStmt> = []
+                    for hi in 0u64..h_target_bbs.len() {
+                        let ca = h_catch_args[hi]
+                        let hb = h_target_bbs[hi]
+                        dstmts.push(.Line { code: "_hraw = AotHostC.op(ctx, 18u32, ${ca}u32, 0u32, 0u64)" })
+                        dstmts.push(.Line { code: "if (_hraw >> 32u64) != 0u64 {" })
+                        dstmts.push(.Line { code: "    s0_r = _hraw.to_u32()" })
+                        dstmts.push(.Line { code: "    bb = ${hb}u32" })
+                        dstmts.push(.Line { code: "    continue" })
+                        dstmts.push(.Line { code: "}" })
+                    }
+                    let dterm: IrTerm = if pd.ret == .Void {
+                        .ReturnVoid
+                    } else {
+                        .ReturnVal { expr: val_type_default(pd.ret) }
+                    }
+                    disp_blocks.push(LoweredBlock {
+                        id: dbb,
+                        start_pc: b_pc,
+                        end_pc: b_pc,
+                        stmts: move dstmts,
+                        term: move dterm,
+                    })
+                    bb_exc_disp = .Some(dbb)
+                }
+            }
+        }
 
         // Initialize symbolic stack from bb_entry_types[b]
         let stack: Vec<StackSlot> = []
@@ -1783,7 +1917,7 @@ priv fn lower_single_method(
                     if host_mode && arr_v.ty == .ObjRef {
                         let tv = alloc_reg(stack.view_of(), .I32, mut phi_seen, mut phi_decls)
                         stmts.push(.Line { code: "$tv = AotHostC.op(ctx, 8u32, ${arr_v.expr}, (${idx_v.expr}).to_u32(), 0u64).to_u32().to_i32()" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                         stack.push(StackSlot { ty: .I32, expr: move tv, is_owned_arr: false })
                     } else {
                         expect_type(arr_v.ty, .ArrI32, "iaload_arr")?
@@ -1799,7 +1933,7 @@ priv fn lower_single_method(
                     if host_mode && arr_v.ty == .ObjRef {
                         let tv = alloc_reg(stack.view_of(), .I64, mut phi_seen, mut phi_decls)
                         stmts.push(.Line { code: "$tv = AotHostC.op(ctx, 8u32, ${arr_v.expr}, (${idx_v.expr}).to_u32(), 1u64).to_i64()" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                         stack.push(StackSlot { ty: .I64, expr: move tv, is_owned_arr: false })
                     } else {
                         expect_type(arr_v.ty, .ArrI64, "laload_arr")?
@@ -1815,7 +1949,7 @@ priv fn lower_single_method(
                     if host_mode && arr_v.ty == .ObjRef {
                         let tv = alloc_reg(stack.view_of(), .F32, mut phi_seen, mut phi_decls)
                         stmts.push(.Line { code: "$tv = std.f32.from_bits(AotHostC.op(ctx, 8u32, ${arr_v.expr}, (${idx_v.expr}).to_u32(), 2u64).to_u32())" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                         stack.push(StackSlot { ty: .F32, expr: move tv, is_owned_arr: false })
                     } else {
                         expect_type(arr_v.ty, .ArrF32, "faload_arr")?
@@ -1831,7 +1965,7 @@ priv fn lower_single_method(
                     if host_mode && arr_v.ty == .ObjRef {
                         let tv = alloc_reg(stack.view_of(), .F64, mut phi_seen, mut phi_decls)
                         stmts.push(.Line { code: "$tv = std.f64.from_bits(AotHostC.op(ctx, 8u32, ${arr_v.expr}, (${idx_v.expr}).to_u32(), 3u64))" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                         stack.push(StackSlot { ty: .F64, expr: move tv, is_owned_arr: false })
                     } else {
                         expect_type(arr_v.ty, .ArrF64, "daload_arr")?
@@ -1850,7 +1984,7 @@ priv fn lower_single_method(
                     expect_type(arr_v.ty, .ObjRef, "aaload_arr")?
                     let tv = alloc_reg(stack.view_of(), .ObjRef, mut phi_seen, mut phi_decls)
                     stmts.push(.Line { code: "$tv = AotHostC.op(ctx, 8u32, ${arr_v.expr}, (${idx_v.expr}).to_u32(), 7u64).to_u32()" })
-                    emit_exc_check(pd.ret, mut stmts)
+                    emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                     stack.push(StackSlot { ty: .ObjRef, expr: move tv, is_owned_arr: false })
                 }
                 0x33u8 => {
@@ -1860,7 +1994,7 @@ priv fn lower_single_method(
                     if host_mode && arr_v.ty == .ObjRef {
                         let tv = alloc_reg(stack.view_of(), .I32, mut phi_seen, mut phi_decls)
                         stmts.push(.Line { code: "$tv = AotHostC.op(ctx, 8u32, ${arr_v.expr}, (${idx_v.expr}).to_u32(), 4u64).to_u32().to_i32()" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                         stack.push(StackSlot { ty: .I32, expr: move tv, is_owned_arr: false })
                     } else {
                         expect_type(arr_v.ty, .ArrI8, "baload_arr")?
@@ -1876,7 +2010,7 @@ priv fn lower_single_method(
                     if host_mode && arr_v.ty == .ObjRef {
                         let tv = alloc_reg(stack.view_of(), .I32, mut phi_seen, mut phi_decls)
                         stmts.push(.Line { code: "$tv = AotHostC.op(ctx, 8u32, ${arr_v.expr}, (${idx_v.expr}).to_u32(), 5u64).to_u32().to_i32()" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                         stack.push(StackSlot { ty: .I32, expr: move tv, is_owned_arr: false })
                     } else {
                         expect_type(arr_v.ty, .ArrU16, "caload_arr")?
@@ -1892,7 +2026,7 @@ priv fn lower_single_method(
                     if host_mode && arr_v.ty == .ObjRef {
                         let tv = alloc_reg(stack.view_of(), .I32, mut phi_seen, mut phi_decls)
                         stmts.push(.Line { code: "$tv = AotHostC.op(ctx, 8u32, ${arr_v.expr}, (${idx_v.expr}).to_u32(), 6u64).to_u32().to_i32()" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                         stack.push(StackSlot { ty: .I32, expr: move tv, is_owned_arr: false })
                     } else {
                         expect_type(arr_v.ty, .ArrI16, "saload_arr")?
@@ -1910,7 +2044,7 @@ priv fn lower_single_method(
                     expect_type(idx_v.ty, .I32, "iastore_idx")?
                     if host_mode && arr_v.ty == .ObjRef {
                         stmts.push(.Line { code: "AotHostC.arr_set(ctx, ${arr_v.expr}, (${idx_v.expr}).to_u32(), 0u32, ${val_type_pack_u64(.I32, val_v.expr)})" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                     } else {
                         expect_type(arr_v.ty, .ArrI32, "iastore_arr")?
                         stmts.push(.Line { code: "${arr_v.expr}[(${idx_v.expr}).to_u64()] = ${val_v.expr}" })
@@ -1924,7 +2058,7 @@ priv fn lower_single_method(
                     expect_type(idx_v.ty, .I32, "lastore_idx")?
                     if host_mode && arr_v.ty == .ObjRef {
                         stmts.push(.Line { code: "AotHostC.arr_set(ctx, ${arr_v.expr}, (${idx_v.expr}).to_u32(), 1u32, ${val_type_pack_u64(.I64, val_v.expr)})" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                     } else {
                         expect_type(arr_v.ty, .ArrI64, "lastore_arr")?
                         stmts.push(.Line { code: "${arr_v.expr}[(${idx_v.expr}).to_u64()] = ${val_v.expr}" })
@@ -1938,7 +2072,7 @@ priv fn lower_single_method(
                     expect_type(idx_v.ty, .I32, "fastore_idx")?
                     if host_mode && arr_v.ty == .ObjRef {
                         stmts.push(.Line { code: "AotHostC.arr_set(ctx, ${arr_v.expr}, (${idx_v.expr}).to_u32(), 2u32, ${val_type_pack_u64(.F32, val_v.expr)})" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                     } else {
                         expect_type(arr_v.ty, .ArrF32, "fastore_arr")?
                         stmts.push(.Line { code: "${arr_v.expr}[(${idx_v.expr}).to_u64()] = ${val_v.expr}" })
@@ -1952,7 +2086,7 @@ priv fn lower_single_method(
                     expect_type(idx_v.ty, .I32, "dastore_idx")?
                     if host_mode && arr_v.ty == .ObjRef {
                         stmts.push(.Line { code: "AotHostC.arr_set(ctx, ${arr_v.expr}, (${idx_v.expr}).to_u32(), 3u32, ${val_type_pack_u64(.F64, val_v.expr)})" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                     } else {
                         expect_type(arr_v.ty, .ArrF64, "dastore_arr")?
                         stmts.push(.Line { code: "${arr_v.expr}[(${idx_v.expr}).to_u64()] = ${val_v.expr}" })
@@ -1969,7 +2103,7 @@ priv fn lower_single_method(
                     expect_type(idx_v.ty, .I32, "aastore_idx")?
                     expect_type(arr_v.ty, .ObjRef, "aastore_arr")?
                     stmts.push(.Line { code: "AotHostC.arr_set(ctx, ${arr_v.expr}, (${idx_v.expr}).to_u32(), 7u32, ${val_type_pack_u64(.ObjRef, val_v.expr)})" })
-                    emit_exc_check(pd.ret, mut stmts)
+                    emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                 }
                 0x54u8 => {
                     let val_v = stack_pop(mut stack)?
@@ -1979,7 +2113,7 @@ priv fn lower_single_method(
                     expect_type(idx_v.ty, .I32, "bastore_idx")?
                     if host_mode && arr_v.ty == .ObjRef {
                         stmts.push(.Line { code: "AotHostC.arr_set(ctx, ${arr_v.expr}, (${idx_v.expr}).to_u32(), 4u32, ${val_type_pack_u64(.I32, val_v.expr)})" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                     } else {
                         expect_type(arr_v.ty, .ArrI8, "bastore_arr")?
                         stmts.push(.Line { code: "${arr_v.expr}[(${idx_v.expr}).to_u64()] = (${val_v.expr}).to_i8()" })
@@ -1993,7 +2127,7 @@ priv fn lower_single_method(
                     expect_type(idx_v.ty, .I32, "castore_idx")?
                     if host_mode && arr_v.ty == .ObjRef {
                         stmts.push(.Line { code: "AotHostC.arr_set(ctx, ${arr_v.expr}, (${idx_v.expr}).to_u32(), 5u32, ${val_type_pack_u64(.I32, val_v.expr)})" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                     } else {
                         expect_type(arr_v.ty, .ArrU16, "castore_arr")?
                         stmts.push(.Line { code: "${arr_v.expr}[(${idx_v.expr}).to_u64()] = (${val_v.expr}).to_u16()" })
@@ -2007,7 +2141,7 @@ priv fn lower_single_method(
                     expect_type(idx_v.ty, .I32, "sastore_idx")?
                     if host_mode && arr_v.ty == .ObjRef {
                         stmts.push(.Line { code: "AotHostC.arr_set(ctx, ${arr_v.expr}, (${idx_v.expr}).to_u32(), 6u32, ${val_type_pack_u64(.I32, val_v.expr)})" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                     } else {
                         expect_type(arr_v.ty, .ArrI16, "sastore_arr")?
                         stmts.push(.Line { code: "${arr_v.expr}[(${idx_v.expr}).to_u64()] = (${val_v.expr}).to_i16()" })
@@ -2020,7 +2154,7 @@ priv fn lower_single_method(
                     if host_mode {
                         let tv = alloc_reg(stack.view_of(), .ObjRef, mut phi_seen, mut phi_decls)
                         stmts.push(.Line { code: "$tv = AotHostC.op(ctx, 16u32, ${insn.arg1.to_u32()}u32, (${len_v.expr}).to_u32(), 0u64).to_u32()" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                         stack.push(StackSlot { ty: .ObjRef, expr: move tv, is_owned_arr: false })
                     } else {
                         let tv = "t$temp_id"
@@ -2044,7 +2178,7 @@ priv fn lower_single_method(
                     if host_mode && arr_v.ty == .ObjRef {
                         let tv = alloc_reg(stack.view_of(), .I32, mut phi_seen, mut phi_decls)
                         stmts.push(.Line { code: "$tv = AotHostC.op(ctx, 7u32, ${arr_v.expr}, 0u32, 0u64).to_u32().to_i32()" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                         stack.push(StackSlot { ty: .I32, expr: move tv, is_owned_arr: false })
                     } else {
                         if !val_type_is_array(arr_v.ty) {
@@ -2066,7 +2200,7 @@ priv fn lower_single_method(
                     let tid = intern_host_type(mut ht, cname)
                     let tv = alloc_reg(stack.view_of(), .ObjRef, mut phi_seen, mut phi_decls)
                     stmts.push(.Line { code: "$tv = AotHostC.op(ctx, 5u32, ${tid}u32, 0u32, 0u64).to_u32()" })
-                    emit_exc_check(pd.ret, mut stmts)
+                    emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                     stack.push(StackSlot { ty: .ObjRef, expr: move tv, is_owned_arr: false })
                 }
                 0xbdu8 => {
@@ -2081,7 +2215,7 @@ priv fn lower_single_method(
                     let tid = intern_host_type(mut ht, cname)
                     let tv = alloc_reg(stack.view_of(), .ObjRef, mut phi_seen, mut phi_decls)
                     stmts.push(.Line { code: "$tv = AotHostC.op(ctx, 6u32, ${tid}u32, (${len_v.expr}).to_u32(), 0u64).to_u32()" })
-                    emit_exc_check(pd.ret, mut stmts)
+                    emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                     stack.push(StackSlot { ty: .ObjRef, expr: move tv, is_owned_arr: false })
                 }
                 0xc5u8 => {
@@ -2105,7 +2239,7 @@ priv fn lower_single_method(
                     let tid = intern_host_type(mut ht, cname)
                     let tv = alloc_reg(stack.view_of(), .ObjRef, mut phi_seen, mut phi_decls)
                     stmts.push(.Line { code: "$tv = AotHostC.multianew(ctx, ${tid}u32, _hargs.view_of())" })
-                    emit_exc_check(pd.ret, mut stmts)
+                    emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                     stack.push(StackSlot { ty: .ObjRef, expr: move tv, is_owned_arr: false })
                 }
                 0xc0u8 => {
@@ -2120,7 +2254,7 @@ priv fn lower_single_method(
                     let tid = intern_host_type(mut ht, cname)
                     let tv = alloc_reg(stack.view_of(), .ObjRef, mut phi_seen, mut phi_decls)
                     stmts.push(.Line { code: "$tv = AotHostC.op(ctx, 12u32, ${obj_v.expr}, ${tid}u32, 0u64).to_u32()" })
-                    emit_exc_check(pd.ret, mut stmts)
+                    emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                     stack.push(StackSlot { ty: .ObjRef, expr: move tv, is_owned_arr: false })
                 }
                 0xc1u8 => {
@@ -2144,12 +2278,24 @@ priv fn lower_single_method(
                     let exc_v = stack_pop(mut stack)?
                     expect_type(exc_v.ty, .ObjRef, "athrow")?
                     stmts.push(.Line { code: "_hraw = AotHostC.op(ctx, 15u32, ${exc_v.expr}, 0u32, 0u64)" })
-                    if pd.ret == .Void {
+                    if bb_exc_disp is .Some(dbb) {
+                        term = .Goto { target_bb: dbb, phi_moves: [] }
+                    } else if pd.ret == .Void {
                         term = .ReturnVoid
                     } else {
                         term = .ReturnVal { expr: val_type_default(pd.ret) }
                     }
                     terminated = true
+                }
+                0xc2u8 | 0xc3u8 => {
+                    if !host_mode {
+                        fail .Failed { reason: .SynchronizedOrMonitor, detail: "monitorenter_exit" }
+                    }
+                    let mon_v = stack_pop(mut stack)?
+                    expect_type(mon_v.ty, .ObjRef, "monitor")?
+                    let hop: u32 = if eff_op == 0xc2u8 { 19u32 } else { 20u32 }
+                    stmts.push(.Line { code: "_hraw = AotHostC.op(ctx, ${hop}u32, ${mon_v.expr}, 0u32, 0u64)" })
+                    emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                 }
                 // Stack manipulation
                 0x57u8 => {
@@ -2278,6 +2424,19 @@ priv fn lower_single_method(
                     let a_v = stack_pop(mut stack)?
                     expect_type(a_v.ty, .I32, "i32_bin_a")?
                     expect_type(b_v.ty, .I32, "i32_bin_b")?
+                    if host_mode && (eff_op == 0x6cu8 || eff_op == 0x70u8) {
+                        stmts.push(.Line { code: "if ${b_v.expr} == 0i32 {" })
+                        stmts.push(.Line { code: "    _hraw = AotHostC.op(ctx, 21u32, 1u32, 0u32, 0u64)" })
+                        if bb_exc_disp is .Some(dbb) {
+                            stmts.push(.Line { code: "    bb = ${dbb}u32" })
+                            stmts.push(.Line { code: "    continue" })
+                        } else if pd.ret == .Void {
+                            stmts.push(.Line { code: "    return" })
+                        } else {
+                            stmts.push(.Line { code: "    return ${val_type_default(pd.ret)}" })
+                        }
+                        stmts.push(.Line { code: "}" })
+                    }
                     let tv = alloc_reg(stack.view_of(), .I32, mut phi_seen, mut phi_decls)
                     let rhs: str = match eff_op {
                         0x60u8 => "${a_v.expr} + ${b_v.expr}"
@@ -2301,6 +2460,19 @@ priv fn lower_single_method(
                     let a_v = stack_pop(mut stack)?
                     expect_type(a_v.ty, .I64, "i64_bin_a")?
                     expect_type(b_v.ty, .I64, "i64_bin_b")?
+                    if host_mode && (eff_op == 0x6du8 || eff_op == 0x71u8) {
+                        stmts.push(.Line { code: "if ${b_v.expr} == 0i64 {" })
+                        stmts.push(.Line { code: "    _hraw = AotHostC.op(ctx, 21u32, 1u32, 0u32, 0u64)" })
+                        if bb_exc_disp is .Some(dbb) {
+                            stmts.push(.Line { code: "    bb = ${dbb}u32" })
+                            stmts.push(.Line { code: "    continue" })
+                        } else if pd.ret == .Void {
+                            stmts.push(.Line { code: "    return" })
+                        } else {
+                            stmts.push(.Line { code: "    return ${val_type_default(pd.ret)}" })
+                        }
+                        stmts.push(.Line { code: "}" })
+                    }
                     let tv = alloc_reg(stack.view_of(), .I64, mut phi_seen, mut phi_decls)
                     let rhs: str = match eff_op {
                         0x61u8 => "${a_v.expr} + ${b_v.expr}"
@@ -2568,7 +2740,7 @@ priv fn lower_single_method(
                         }
                         let fid = intern_host_field(mut ht, mr.0, mr.1, mr.2)
                         stmts.push(.Line { code: "_hraw = AotHostC.op(ctx, 3u32, ${fid}u32, 0u32, 0u64)" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                         let tv = alloc_reg(stack.view_of(), ft, mut phi_seen, mut phi_decls)
                         stmts.push(.Line { code: "$tv = ${val_type_unpack_u64(ft, "_hraw")}" })
                         stack.push(StackSlot { ty: ft, expr: move tv, is_owned_arr: false })
@@ -2604,7 +2776,7 @@ priv fn lower_single_method(
                         expect_type(v.ty, ft, "putstatic")?
                         let fid = intern_host_field(mut ht, mr.0, mr.1, mr.2)
                         stmts.push(.Line { code: "_hraw = AotHostC.op(ctx, 4u32, ${fid}u32, 0u32, ${val_type_pack_u64(ft, v.expr)})" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                     }
                 }
                 // Instance fields: getfield / putfield
@@ -2620,7 +2792,7 @@ priv fn lower_single_method(
                         }
                         let fid = intern_host_field(mut ht, mr.0, mr.1, mr.2)
                         stmts.push(.Line { code: "_hraw = AotHostC.op(ctx, 1u32, ${obj.expr}, ${fid}u32, 0u64)" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                         let tv = alloc_reg(stack.view_of(), ft, mut phi_seen, mut phi_decls)
                         stmts.push(.Line { code: "$tv = ${val_type_unpack_u64(ft, "_hraw")}" })
                         stack.push(StackSlot { ty: ft, expr: move tv, is_owned_arr: false })
@@ -2651,7 +2823,7 @@ priv fn lower_single_method(
                         expect_type(val.ty, ft, "putfield_val")?
                         let fid = intern_host_field(mut ht, mr.0, mr.1, mr.2)
                         stmts.push(.Line { code: "_hraw = AotHostC.op(ctx, 2u32, ${obj.expr}, ${fid}u32, ${val_type_pack_u64(ft, val.expr)})" })
-                        emit_exc_check(pd.ret, mut stmts)
+                        emit_exc_check(pd.ret, bb_exc_disp, mut stmts)
                     } else {
                         if obj.ty != .ThisObj || mr.0 != cf.this_name {
                             fail .Failed { reason: .UnsupportedFieldType, detail: "putfield_${mr.0}.${mr.1}" }
@@ -2745,7 +2917,7 @@ priv fn lower_single_method(
                             }
                         }
                         let sid = intern_host_call(mut ht, 0xb8u8, mr.0, mr.1, mr.2)
-                        if emit_host_invoke_call(sid, arg_exprs.view_of(), cpd.params.view_of(), cpd.ret, pd.ret, false, stack.view_of(), mut phi_seen, mut phi_decls, mut stmts) is .Some(rslot) {
+                        if emit_host_invoke_call(sid, arg_exprs.view_of(), cpd.params.view_of(), cpd.ret, pd.ret, bb_exc_disp, false, stack.view_of(), mut phi_seen, mut phi_decls, mut stmts) is .Some(rslot) {
                             stack.push(move rslot)
                         }
                     }
@@ -2777,7 +2949,7 @@ priv fn lower_single_method(
                             arg_types.push(cpd.params[ai])
                         }
                         let sid = intern_host_call(mut ht, eff_op, mr.0, mr.1, mr.2)
-                        if emit_host_invoke_call(sid, arg_exprs.view_of(), arg_types.view_of(), cpd.ret, pd.ret, false, stack.view_of(), mut phi_seen, mut phi_decls, mut stmts) is .Some(rslot) {
+                        if emit_host_invoke_call(sid, arg_exprs.view_of(), arg_types.view_of(), cpd.ret, pd.ret, bb_exc_disp, false, stack.view_of(), mut phi_seen, mut phi_decls, mut stmts) is .Some(rslot) {
                             stack.push(move rslot)
                         }
                     } else {
@@ -2858,7 +3030,7 @@ priv fn lower_single_method(
                         arg_exprs.push(slot_val.expr.clone())
                     }
                     let iid = intern_host_indy(mut ht, cf.this_name, idy.0, idy.1, idy.2)
-                    if emit_host_invoke_call(iid, arg_exprs.view_of(), cpd.params.view_of(), cpd.ret, pd.ret, true, stack.view_of(), mut phi_seen, mut phi_decls, mut stmts) is .Some(rslot) {
+                    if emit_host_invoke_call(iid, arg_exprs.view_of(), cpd.params.view_of(), cpd.ret, pd.ret, bb_exc_disp, true, stack.view_of(), mut phi_seen, mut phi_decls, mut stmts) is .Some(rslot) {
                         stack.push(move rslot)
                     }
                 }
@@ -3091,7 +3263,8 @@ priv fn lower_single_method(
     }
 
     // Collect lowered blocks (filling unreachable blocks with .Unreachable so BB ids stay dense)
-    let blocks: Vec<LoweredBlock> = Vec.with_capacity(num_bbs)
+    let has_exc_handlers = !disp_blocks.is_empty()
+    let blocks: Vec<LoweredBlock> = Vec.with_capacity(num_bbs + disp_blocks.len())
     for b in 0u64..num_bbs {
         let slot = std.mem.replace(mut bb_lowered[b], .None)
         if slot is .Some(lb) {
@@ -3105,6 +3278,17 @@ priv fn lower_single_method(
                 term: .Unreachable,
             })
         }
+    }
+    for dblk in mut disp_blocks {
+        let placeholder = LoweredBlock {
+            id: 0u32,
+            start_pc: 0u32,
+            end_pc: 0u32,
+            stmts: [],
+            term: .Unreachable,
+        }
+        let moved_blk = std.mem.replace(mut dblk, move placeholder)
+        blocks.push(move moved_blk)
     }
 
     // Guard against Blood resolver MAX_RESOLVE_DEPTH = 192 on giant generated methods
@@ -3135,6 +3319,9 @@ priv fn lower_single_method(
         uses_statics,
         uses_host_ctx: host_mode,
         mutates_self,
+        has_exc_handlers,
+        is_synchronized,
+        sync_class_type_id,
         active: true,
     }
 }

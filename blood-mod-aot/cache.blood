@@ -5,7 +5,7 @@
 /// ZIP decompression, zero classfile parsing, zero bytecode lowering, and zero recompilation.
 namespace mod_aot
 
-pub const AOT_COMPILER_VERSION: str = "blood-mod-aot-v2.0"
+pub const AOT_COMPILER_VERSION: str = "blood-mod-aot-v3.0"
 
 pub enum CacheError {
     Io { err: std.sys.IoError }
@@ -14,10 +14,18 @@ pub enum CacheError {
     CorruptManifest { path: str, detail: str }
 }
 
+pub struct MixinLayerDigest {
+    pub layer_id: str
+    pub blake3_hex: str
+}
+
 pub struct ModCacheManifest {
     pub cache_key: str
     pub jar_blake3: str
     pub compiler_version: str
+    pub refmap_version: str
+    pub loader_version: str
+    pub mixin_layers: Vec<MixinLayerDigest>
     pub mod_id: str
     pub loader: str
     pub version: str
@@ -65,6 +73,9 @@ pub struct CompileOptions {
     pub kind: EmitKind
     pub prefix: str
     pub exact_classes: Vec<str>
+    pub mixin_jars: Vec<str>
+    pub refmap_version: str
+    pub loader_version: str
     pub force_rebuild: bool
     pub skip_native_build: bool
 }
@@ -87,7 +98,62 @@ pub fn emit_kind_name(k: EmitKind) -> str {
     }
 }
 
-/// Compute `(full_64hex_jar_blake3, 32hex_cache_key)` for raw JAR bytes.
+priv fn push_len_prefixed_str(mut buf: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    buf.push_u32_le(raw.len().to_u32())
+    buf.push_bytes(raw.view_of())
+}
+
+/// Compute `(full_64hex_jar_blake3, 32hex_cache_key)` for raw JAR bytes + ordered active
+/// Mixin layers + refmap/loader version + compiler version (`AOT_COMPILER_VERSION`).
+///
+/// Whenever no composite modpack layers/versions are provided, matches single-JAR hashing.
+/// When Mixin layers, refmap version, or loader version are present, encodes every component
+/// with length-prefixed order-preserving BLAKE3 key derivation so adding, editing, or
+/// reordering any Mixin JAR automatically invalidates the cached `libmod_native.so`.
+pub fn compute_composite_mod_hash(
+    jar_bytes: [u8],
+    kind: EmitKind,
+    prefix: str,
+    exact_classes: [str],
+    mixin_layers: [MixinLayerDigest],
+    refmap_version: str,
+    loader_version: str,
+) -> (str, str) {
+    if mixin_layers.is_empty() && refmap_version.is_empty() && loader_version.is_empty() {
+        return compute_mod_hash(jar_bytes, kind, prefix, exact_classes)
+    }
+
+    let raw_digest = std.hash.blake3(jar_bytes)
+    let jar_hex = bytes32_to_hex(raw_digest, 32u64)
+    let filter_tag: str = if exact_classes.len() > 0u64 {
+        let parts: Vec<str> = Vec.with_capacity(exact_classes.len())
+        for c in exact_classes { parts.push(c.clone()) }
+        "exact:${std.text.join(parts, ",")}"
+    } else if !prefix.is_empty() {
+        "prefix:$prefix"
+    } else {
+        "all"
+    }
+
+    let payload = std.bytes.Bytes.with_capacity(256u64 + mixin_layers.len() * 96u64)
+    push_len_prefixed_str(mut payload, jar_hex)
+    push_len_prefixed_str(mut payload, loader_version)
+    push_len_prefixed_str(mut payload, refmap_version)
+    payload.push_u64_le(mixin_layers.len())
+    for i in 0u64..mixin_layers.len() {
+        let ml = mixin_layers[i]
+        payload.push_u32_le(i.to_u32())
+        push_len_prefixed_str(mut payload, ml.layer_id)
+        push_len_prefixed_str(mut payload, ml.blake3_hex)
+    }
+    let ctx = "mc-hyper-modpack:$AOT_COMPILER_VERSION:${emit_kind_name(kind)}:$filter_tag"
+    let key_digest = std.hash.blake3_derive_key(ctx, payload.view_of())
+    let key_hex = bytes32_to_hex(key_digest, 16u64)
+    (move jar_hex, move key_hex)
+}
+
+/// Compute `(full_64hex_jar_blake3, 32hex_cache_key)` for a standalone JAR (no mixin layers).
 pub fn compute_mod_hash(
     jar_bytes: [u8],
     kind: EmitKind,
@@ -109,6 +175,23 @@ pub fn compute_mod_hash(
     let key_digest = std.hash.blake3_derive_key(ctx, jar_bytes)
     let key_hex = bytes32_to_hex(key_digest, 16u64)
     (move jar_hex, move key_hex)
+}
+
+/// Hash ordered active Mixin JAR files on disk into `MixinLayerDigest` entries.
+pub fn hash_mixin_jar_paths(paths: [str]) -> Vec<MixinLayerDigest> needs { std.sys.Fs } fails { CacheError } {
+    let out: Vec<MixinLayerDigest> = Vec.with_capacity(paths.len())
+    for p in paths {
+        let raw = try { std.sys.Fs.read(p)? } catch {
+            err => fail .Io { err }
+        }
+        let digest = std.hash.blake3(raw.view_of())
+        let hex = bytes32_to_hex(digest, 32u64)
+        out.push(MixinLayerDigest {
+            layer_id: p.clone(),
+            blake3_hex: move hex,
+        })
+    }
+    out
 }
 
 // ── JSON Serialization & Parsing ────────────────────────────────────────────
@@ -139,7 +222,21 @@ priv fn serialize_manifest_json(
     push_json_str(mut out, m.jar_blake3)
     out.push_str(",\n  \"compiler_version\": ")
     push_json_str(mut out, m.compiler_version)
-    out.push_str(",\n  \"mod_id\": ")
+    out.push_str(",\n  \"refmap_version\": ")
+    push_json_str(mut out, m.refmap_version)
+    out.push_str(",\n  \"loader_version\": ")
+    push_json_str(mut out, m.loader_version)
+    out.push_str(",\n  \"mixin_layers\": [\n")
+    for i in 0u64..m.mixin_layers.len() {
+        let ml = m.mixin_layers[i]
+        out.push_str("    {\"id\": ")
+        push_json_str(mut out, ml.layer_id)
+        out.push_str(", \"blake3\": ")
+        push_json_str(mut out, ml.blake3_hex)
+        let comma = if i + 1u64 < m.mixin_layers.len() { "," } else { "" }
+        out.push_str("}$comma\n")
+    }
+    out.push_str("  ],\n  \"mod_id\": ")
     push_json_str(mut out, m.mod_id)
     out.push_str(",\n  \"loader\": ")
     push_json_str(mut out, m.loader)
@@ -278,6 +375,23 @@ pub fn parse_manifest_json(raw: [u8], cache_dir: str, path: str) -> (ModCacheMan
     let compiler_version = try { root.str_or("compiler_version", "")? } catch {
         std.json.Bad { .. } => fail .CorruptManifest { path: path.clone(), detail: "bad compiler_version" }
     }
+    let refmap_version = try { root.str_or("refmap_version", "")? } catch {
+        std.json.Bad { .. } => fail .CorruptManifest { path: path.clone(), detail: "bad refmap_version" }
+    }
+    let loader_version = try { root.str_or("loader_version", "")? } catch {
+        std.json.Bad { .. } => fail .CorruptManifest { path: path.clone(), detail: "bad loader_version" }
+    }
+    let mixin_layers: Vec<MixinLayerDigest> = []
+    if (root.opt_field("mixin_layers") catch { std.json.Bad { .. } => .None }) is .Some(arr_c) {
+        let arr = arr_c
+        loop {
+            let elem = arr.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(ec) = elem else { break }
+            let lid = ec.str_or("id", "") catch { std.json.Bad { .. } => continue }
+            let b3 = ec.str_or("blake3", "") catch { std.json.Bad { .. } => continue }
+            mixin_layers.push(MixinLayerDigest { layer_id: move lid, blake3_hex: move b3 })
+        }
+    }
     let mod_id = try { root.str_or("mod_id", "")? } catch {
         std.json.Bad { .. } => fail .CorruptManifest { path: path.clone(), detail: "bad mod_id" }
     }
@@ -340,6 +454,9 @@ pub fn parse_manifest_json(raw: [u8], cache_dir: str, path: str) -> (ModCacheMan
         cache_key: move cache_key,
         jar_blake3: move jar_blake3,
         compiler_version: move compiler_version,
+        refmap_version: move refmap_version,
+        loader_version: move loader_version,
+        mixin_layers: move mixin_layers,
         mod_id: move mod_id,
         loader: move loader,
         version: move version,
@@ -488,12 +605,21 @@ pub fn compile_jar_cached(
     let force_rebuild = opts.force_rebuild
     let skip_native_build = opts.skip_native_build
 
-    // 1. Read JAR bytes and compute BLAKE3 content hash + compiler version key
+    // 1. Read JAR bytes + ordered active Mixin JARs and compute composite BLAKE3 cache key
     let raw_jar = try { std.sys.Fs.read(jar_path)? } catch {
         err => fail .Io { err }
     }
     let t_hash0 = std.perf.now_ns()
-    let hashes = compute_mod_hash(raw_jar.view_of(), kind, prefix, exact_classes)
+    let mixin_layers = hash_mixin_jar_paths(opts.mixin_jars.view_of())?
+    let hashes = compute_composite_mod_hash(
+        raw_jar.view_of(),
+        kind,
+        prefix,
+        exact_classes,
+        mixin_layers.view_of(),
+        opts.refmap_version,
+        opts.loader_version,
+    )
     let jar_blake3 = hashes.0
     let cache_key = hashes.1
     let hash_ns = std.perf.now_ns() - t_hash0
@@ -520,7 +646,12 @@ pub fn compile_jar_cached(
                 err => fail .Io { err }
             }
             let parsed = parse_manifest_json(mraw.view_of(), mod_dir, manifest_path)?
-            if parsed.0.compiler_version == AOT_COMPILER_VERSION && parsed.0.jar_blake3 == jar_blake3 {
+            if parsed.0.compiler_version == AOT_COMPILER_VERSION
+                && parsed.0.jar_blake3 == jar_blake3
+                && parsed.0.cache_key == cache_key
+                && parsed.0.refmap_version == opts.refmap_version
+                && parsed.0.loader_version == opts.loader_version
+            {
                 let total_ns = std.perf.now_ns() - t_total0
                 return CompileOutcome {
                     cache_hit: true,
@@ -616,6 +747,9 @@ pub fn compile_jar_cached(
         cache_key: move cache_key,
         jar_blake3: move jar_blake3,
         compiler_version: AOT_COMPILER_VERSION,
+        refmap_version: opts.refmap_version.clone(),
+        loader_version: opts.loader_version.clone(),
+        mixin_layers: move mixin_layers,
         mod_id: module.mod_id.clone(),
         loader: loader_kind_name(module.loader),
         version: module.version.clone(),

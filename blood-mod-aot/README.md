@@ -1,6 +1,6 @@
 # `blood-mod-aot` — Content-Addressed Per-Mod-Hash JVM-to-Blood AOT Compiler
 
-Pure-Blood (`v0.0.19`) ahead-of-time compiler that hashes any Java `.jar` mod by content (BLAKE3 + compiler version key `blood-mod-aot-v2.0`), lifts real JVM bytecode into sharded `@overflow(wrap)` Blood source modules, compiles them with `blood build` into a cached native executable or C-ABI `.so` shared library (`--emit cdylib`), and explicitly classifies every remaining unsupported method as `FALLBACK_INTERP` (for `blood-jvm`) with zero silent drops.
+Pure-Blood (`v0.0.19`) ahead-of-time compiler that hashes any Java `.jar` mod + ordered active Mixin layers + refmap/loader version by content (composite BLAKE3 + compiler version key `blood-mod-aot-v3.0`), lifts real JVM bytecode (including `try/catch`/`exception_table` and `synchronized`/`monitorenter`/`monitorexit`) into sharded `@overflow(wrap)` Blood source modules, compiles them with `blood build` into a cached native executable or C-ABI `.so` shared library (`--emit cdylib`), and explicitly classifies every remaining unsupported method as `FALLBACK_INTERP` (for `blood-jvm`) with zero silent drops.
 
 ## Files
 
@@ -8,28 +8,28 @@ Pure-Blood (`v0.0.19`) ahead-of-time compiler that hashes any Java `.jar` mod by
 - `classfile.blood` — JVMS §4 classfile parser (Java 1.1–25 / major 69, all 17 CP tags, MUTF-8, `ConstantValue`, `Code` + `exception_table`, `String`/`InvokeDynamic` CP helpers) and recursive Jar-in-Jar (`META-INF/jars/*.jar`) + Fabric/NeoForge/Forge metadata loader
 - `lower.blood` — 2-stage JVM bytecode lowering:
   - **Pass 1A/2A/3A (Pure Zero-Overhead Native):** primitive ops, shifts, bitwise, conversions, comparisons, branches, loops, `tableswitch`/`lookupswitch`, all 7 primitive array types with zero-copy borrow-safe ownership tracking, static fields + `<clinit>` / primitive-suffix `<clinit>` extraction, primitive-field instance structs, direct `invokestatic` call graph + JDK `Math`/`StrictMath`/`Integer`/`Long`/`Float`/`Double`/`Byte`/`Short`/`Boolean` intrinsics.
-  - **Pass 1B (`VmHostCtx` / `ObjRef` Shared-Heap Bridge):** lowers remaining object-graph methods (`L...;` descriptors, `<init>`, instance methods, `getfield`/`putfield`, `getstatic`/`putstatic`, `invokevirtual`/`invokespecial`/`invokeinterface`/`invokedynamic`, `new`/`anewarray`/`multianewarray`/`checkcast`/`instanceof`/`ldc`/`aaload`/`aastore`/`athrow`, `dup2_x1`/`dup2_x2`) through a compact `ObjRef` (`u32`) handle + `VmHostCtx` (`u64`) callback ABI (`AotHostC`) while preserving zero-overhead direct calls into Pass 1A pure kernels.
+  - **Pass 1B (`VmHostCtx` / `ObjRef` Shared-Heap Bridge + Phase 3 `try/catch` & `synchronized`):** lowers remaining object-graph methods (`L...;` descriptors, `<init>`, instance methods, `getfield`/`putfield`, `getstatic`/`putstatic`, `invokevirtual`/`invokespecial`/`invokeinterface`/`invokedynamic`, `new`/`anewarray`/`multianewarray`/`checkcast`/`instanceof`/`ldc`/`aaload`/`aastore`/`athrow`, `dup2_x1`/`dup2_x2`), **`exception_table` (`try/catch`/`try/finally`, multi-catch, `idiv`/`ldiv` divide-by-zero traps, deduplicated synthetic handler-dispatch blocks)**, and **`ACC_SYNCHRONIZED` + `monitorenter`/`monitorexit`** (with `defer` balanced monitor release on normal and exceptional returns) through a compact `ObjRef` (`u32`) handle + `VmHostCtx` (`u64`) callback ABI (`AotHostC`) while preserving zero-overhead direct calls into Pass 1A pure kernels.
   - **Live-stack register reuse (`alloc_reg`) + resolver-depth guard:** reuses pre-declared typed registers (`r0_i`, `r0_r`, ...) instead of per-instruction `let` bindings so giant generated Java methods stay well under Blood `0.0.19`'s `MAX_RESOLVE_DEPTH = 192`.
 - `emit.blood` — structured control-flow recovery emitter (relooper recovering straight-line, `loop`, and `if`/`else` regions with dense `match` state-machine fallback), **sharded multi-file codegen (`EMIT_SHARD_SIZE = 48` methods/shard)** producing `mod_aot_common.blood`, `mod_aot_shard_NNN.blood`, sharded CLI dispatch (`mod_aot_cli_NNN.blood` + `mod_aot_main.blood`), and sharded `@export("aot_<fn>")` C-ABI trampolines (`reg6` for <=6 args, `slice` for 7+ args) + `aot_host_bridge.c`
-- `cache.blood` — content-addressed per-mod cache (`<cache-dir>/<mod-hash>/`: `manifest.json` with `host_fields`/`host_calls`/`host_consts`/`host_types`/`host_indys` + per-method `c_sym`/`abi`/`argc`/`ret`/`uses_host_ctx`, `package.blood`, sharded `.blood` files, `aot_host_bridge.c`, `mod_native` / `libmod_native.so`) + global `<cache-dir>/index.json`
+- `cache.blood` — content-addressed per-mod & **composite modpack BLAKE3 cache** (`target JAR + ordered active Mixin JARs + refmap_version + loader_version + compiler_version`, `<cache-dir>/<mod-hash>/`: `manifest.json` with `mixin_layers`/`refmap_version`/`loader_version`/`host_fields`/`host_calls`/`host_consts`/`host_types`/`host_indys` + per-method `c_sym`/`abi`/`argc`/`ret`/`uses_host_ctx`, `package.blood`, sharded `.blood` files, `aot_host_bridge.c`, `mod_native` / `libmod_native.so`) + global `<cache-dir>/index.json`
 - `main.blood` — CLI (`compile`, `inspect`, `run`, `bench`, `mc-proof`, `cache-list`)
 - `aot_tests.blood` — self-contained unit & integration tests (passes under `BLOOD_RT_SCRUB=1 blood test --release`)
 
 ## Verified Measurements (`dev-box`, Xeon E3-1270 v6, Blood `v0.0.19 #5e13f0cd`, OpenJDK `25.0.5.1`)
 
-### 1. Real Unmodified Mod & MC 26.3 JAR AOT Coverage (Phase 1 -> Phase 2 `VmHostCtx` + Sharded Codegen)
+### 1. Real Unmodified Mod & MC 26.3 JAR AOT Coverage (Phase 1 -> Phase 2 -> Phase 3 `try/catch` + `synchronized`)
 
-All 5 real unmodified Fabric/MC 26.3 mod JARs compile end-to-end to cached native `libmod_native.so` (`--emit cdylib`) with zero compiler errors (including `sodium`'s 6,280 methods across 258 shards and `fabric-api`'s 5,431 methods across 222 shards):
+All 5 real unmodified Fabric/MC 26.3 mod JARs compile end-to-end to cached native `libmod_native.so` (`--emit cdylib`) with zero compiler errors (**0 `synchronized_or_monitor` fallbacks** across all 6 real JARs, **99.1%–99.81% concrete bytecode coverage**; the remaining 1–111 fallbacks are `<clinit>` methods run lazily by `blood-jvm`):
 
-| Real Unmodified JAR | Phase 1 AOT Coverage | Phase 2 AOT Coverage (`pure` + `host_bridged`) | Concrete Bytecode Coverage | Shards | Cold `cdylib` Compile | Warm Hit | `.so` Size |
+| Real Unmodified JAR | Phase 1 -> Phase 2 | Phase 3 AOT Coverage (`pure` + `host_bridged`) | Phase 2 -> Phase 3 Concrete Coverage | Shards | Cold `cdylib` Compile | Warm Hit | `.so` Size |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `ferritecore-7.0.0-fabric.jar` | 18 / 379 (4.7%) | **306 / 379 (80.7%)** (`18` + `288`) | **94.2%** (`306/325`) | 15 | **2.26 s** | **0.44 ms** | 444 KB |
-| `lithium-fabric-0.15.2+mc1.21.1.jar` | 99 / 2,191 (4.5%) | **1,952 / 2,191 (89.0%)** (`66` + `1,886`) | **98.6%** (`1,952/1,979`) | 82 | **11.11 s** | **1.63 ms** | 2.6 MB |
-| `waystones-fabric-1.21.1-21.1.19.jar` | 101 / 1,892 (5.3%) | **1,757 / 1,892 (92.8%)** (`89` + `1,668`) | **99.3%** (`1,757/1,769`) | 73 | **10.45 s** | **1.60 ms** | 2.4 MB |
-| `sodium-fabric-0.9.3+mc26.3.jar` (Java 25, 9 nested JARs) | 522 / 7,100 (7.3%) *(failed exe)* | **6,280 / 7,100 (88.4%)** (`443` + `5,837`) | **97.9%** (`6,280/6,416`) | 258 | **31.58 s** (`exe`: **2.61 s**) | **4.98 ms** | 7.8 MB |
-| `fabric-api-0.102.0+1.21.jar` (48 nested JARs) | 340 / 6,383 (5.3%) | **5,431 / 6,383 (85.0%)** (`313` + `5,118`) | **98.1%** (`5,431/5,539`) | 222 | **23.99 s** | **4.42 ms** | 6.3 MB |
-| `minecraft-extracted_server.jar` (5 core math/pos classes) | 150 / 319 (47.0%) | **318 / 319 (99.6%)** (`130` + `188`) | **99.7%** (`318/319`) | — | **1.58 s** (`mc-proof` exe) | **24.13 ms** | 386 KB |
-| `minecraft-extracted_server.jar` (full 7,762-class inspect) | 4,462 / 72,269 (6.1%) | **69,014 / 72,269 (95.4%)** (`3,703` + `65,311`) | **98.8%** (`69,014/69,821`) | 2,809 | 2.81 s (inspect) | — | — |
+| `ferritecore-7.0.0-fabric.jar` | 4.7% -> 80.7% | **322 / 379 (84.9%)** (`18` + `304`) | 94.2% -> **99.1%** (`322/325`) | 15 | **2.60 s** | **0.39 ms** | 477 KB |
+| `lithium-fabric-0.15.2+mc1.21.1.jar` | 4.5% -> 89.0% | **1,966 / 2,191 (89.7%)** (`66` + `1,900`) | 98.6% -> **99.3%** (`1,966/1,979`) | 82 | **11.16 s** | **1.67 ms** | 2.6 MB |
+| `waystones-fabric-1.21.1-21.1.19.jar` | 5.3% -> 92.8% | **1,764 / 1,892 (93.2%)** (`89` + `1,675`) | 99.3% -> **99.7%** (`1,764/1,769`) | 74 | **14.34 s** | **2.30 ms** | 2.4 MB |
+| `sodium-fabric-0.9.3+mc26.3.jar` (Java 25, 9 nested JARs) | 7.3% -> 88.4% | **6,385 / 7,100 (89.9%)** (`454` + `5,931`) | 97.9% -> **99.5%** (`6,385/6,416`) | 263 | **56.55 s** | **8.89 ms** | 8.2 MB |
+| `fabric-api-0.102.0+1.21.jar` (48 nested JARs) | 5.3% -> 85.0% | **5,515 / 6,383 (86.4%)** (`313` + `5,202`) | 98.1% -> **99.6%** (`5,515/5,539`) | 225 | **25.62 s** | **4.37 ms** | 6.5 MB |
+| `minecraft-extracted_server.jar` (5 core math/pos classes) | 47.0% -> 99.6% | **318 / 319 (99.6%)** (`130` + `188`) | 99.7% -> **99.7%** (`318/319`) | — | **1.43 s** (`mc-proof` exe) | **25.12 ms** | 386 KB |
+| `minecraft-extracted_server.jar` (full 7,762-class inspect) | 6.1% -> 95.4% | **69,691 / 72,269 (96.4%)** (`3,710` + `65,981`) | 98.8% -> **99.81%** (`69,691/69,821`) | 2,838 | 4.53 s (inspect) | — | — |
 
 ### 2. Real Unmodified Minecraft 26.3 Server Classes (`blood-mod-aot mc-proof`)
 
@@ -62,7 +62,7 @@ All 5 pure-kernel benchmarks verified **100% bit-for-bit identical** across all 
 - `blood check --all-errors`: `ok: check`
 - `blood lint classfile.blood lower.blood emit.blood cache.blood main.blood aot_tests.blood`: `ok: 0 lint findings`
 - `BLOOD_RT_SCRUB=1 blood test --release`: `5/5 passed, 0 failed, 0 skipped, 0 refused`
-- `blood build --release -o blood-mod-aot`: **2.5 MiB**
+- `blood build --release -o blood-mod-aot`: **2.6 MiB**
 
 ## Commands
 
@@ -72,7 +72,7 @@ blood lint classfile.blood lower.blood emit.blood cache.blood main.blood aot_tes
 BLOOD_RT_SCRUB=1 blood test --release
 blood build --release -o blood-mod-aot
 ./blood-mod-aot inspect path/to/mod.jar
-./blood-mod-aot compile path/to/mod.jar --cache .aot-cache [--emit exe|cdylib]
+./blood-mod-aot compile path/to/mod.jar --cache .aot-cache [--emit exe|cdylib] [--mixin-jar MIXIN.jar]... [--refmap-version V] [--loader-version V]
 ./blood-mod-aot run path/to/mod.jar pkg/Class method "(I)I" 42 --cache .aot-cache
 ./blood-mod-aot mc-proof path/to/minecraft-extracted_server.jar --cache .aot-cache
 ./blood-mod-aot cache-list --cache .aot-cache
