@@ -1,0 +1,187 @@
+namespace mc_server
+
+/// Vanilla 1.21.1 block state IDs for our flat 16x16x384 world.
+pub const STATE_AIR: i32 = 0
+pub const STATE_STONE: i32 = 1
+pub const STATE_GRASS_BLOCK: i32 = 9
+pub const STATE_DIRT: i32 = 10
+pub const STATE_BEDROCK: i32 = 79
+
+/// Writes one single-valued 1.21.1 paletted container (blocks or biomes).
+priv fn write_single_palette(mut out: std.bytes.Bytes, value: i32) {
+    out.push_byte(0u8)
+    write_varint(mut out, value)
+    write_varint(mut out, 0)
+}
+
+/// Writes one 16x16x16 chunk section filled uniformly with `state_id`.
+priv fn write_uniform_section(mut out: std.bytes.Bytes, state_id: i32) {
+    let non_air: i16 = if state_id == STATE_AIR { 0i16 } else { 4096i16 }
+    write_i16_be(mut out, non_air)
+    write_single_palette(mut out, state_id)
+    write_single_palette(mut out, 0) // biome 0 = minecraft:plains
+}
+
+/// Writes one 16x16x16 chunk section with per-Y-layer palette indices using
+/// an indirect 4-bit-per-entry paletted container (16 entries per i64, 256 longs).
+/// `layer_idx` must have length 16, holding palette indices 0..15 for local y = 0..15.
+priv fn write_layered_section(
+    mut out: std.bytes.Bytes,
+    palette: [i32],
+    layer_idx: [u8],
+    non_air: i16,
+) {
+    write_i16_be(mut out, non_air)
+    // Indirect palette: bits_per_entry = 4
+    out.push_byte(4u8)
+    write_varint(mut out, palette.len().to_i32())
+    let p: u64 = 0u64
+    while p < palette.len() {
+        write_varint(mut out, palette[p])
+        p = p + 1u64
+    }
+    // 4096 blocks / 16 blocks per u64 = 256 u64 words (Minecraft 1.16+ non-spanning packing)
+    write_varint(mut out, 256)
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let idx: u64 = (layer_idx[y] & 0x0fu8).to_u64()
+        // All 16 blocks along X in a row share the same layer palette index
+        let word: u64 = 0u64
+        let x: u64 = 0u64
+        while x < 16u64 {
+            word = word | (idx << (x * 4u64))
+            x = x + 1u64
+        }
+        // 16 Z rows per Y layer => 16 identical u64 words per Y layer
+        let z: u64 = 0u64
+        while z < 16u64 {
+            out.push_u64_be(word)
+            z = z + 1u64
+        }
+        y = y + 1u64
+    }
+    // Biome container: single-valued plains (0)
+    write_single_palette(mut out, 0)
+}
+
+/// Builds the anonymous NBT `MOTION_BLOCKING` heightmap for a flat world whose
+/// top solid block is at y = 63 (height index 128 above min_y = -64).
+/// 256 columns * 9 bits/entry, non-spanning: 7 entries per u64 => 37 u64 words.
+priv fn build_flat_heightmaps_nbt() -> Vec<u8> {
+    let h: u64 = 128u64 // 63 - (-64) + 1
+    let full_word: u64 = 0u64
+    let slot: u64 = 0u64
+    while slot < 7u64 {
+        full_word = full_word | (h << (slot * 9u64))
+        slot = slot + 1u64
+    }
+    // Last word holds 256 - 36*7 = 4 entries
+    let tail_word: u64 = 0u64
+    let t: u64 = 0u64
+    while t < 4u64 {
+        tail_word = tail_word | (h << (t * 9u64))
+        t = t + 1u64
+    }
+    let longs = Vec.with_capacity<u64>(37u64)
+    let i: u64 = 0u64
+    while i < 36u64 {
+        longs.push(full_word)
+        i = i + 1u64
+    }
+    longs.push(tail_word)
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    nbt_start_root(mut out)
+    nbt_long_array(mut out, "MOTION_BLOCKING", longs.view_of())
+    nbt_end_compound(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds the serialized 24-section (16x16x384, y = -64..319) flat chunk data:
+/// - Section 0 (y = -64..-49): bedrock at y=-64, stone above
+/// - Sections 1..6 (y = -48..47): solid stone
+/// - Section 7 (y = 48..63): stone (0..11), dirt (12..14), grass_block (15)
+/// - Sections 8..23 (y = 64..319): air
+pub fn build_flat_sections_16x16x384() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5120u64)
+    // Section 0: bedrock + stone
+    let s0_pal = [STATE_BEDROCK, STATE_STONE]
+    let s0_layers = [0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8]
+    write_layered_section(mut out, s0_pal, s0_layers, 4096i16)
+
+    // Sections 1..6: solid stone (6 sections)
+    let s: u64 = 1u64
+    while s <= 6u64 {
+        write_uniform_section(mut out, STATE_STONE)
+        s = s + 1u64
+    }
+
+    // Section 7: stone (12), dirt (3), grass_block (1) -> surface at y = 63
+    let s7_pal = [STATE_STONE, STATE_DIRT, STATE_GRASS_BLOCK]
+    let s7_layers = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 2u8]
+    write_layered_section(mut out, s7_pal, s7_layers, 4096i16)
+
+    // Sections 8..23: air (16 sections)
+    let a: u64 = 8u64
+    while a < 24u64 {
+        write_uniform_section(mut out, STATE_AIR)
+        a = a + 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a complete, valid Vanilla 1.21.1 `ChunkData` (Play S2C `0x27`) payload
+/// for a 16x16x384 flat chunk at `(chunk_x, chunk_z)`.
+pub fn build_flat_chunk_packet(chunk_x: i32, chunk_z: i32) -> Vec<u8> {
+    let heightmaps = build_flat_heightmaps_nbt()
+    let sections = build_flat_sections_16x16x384()
+    let out = std.bytes.Bytes.with_capacity(heightmaps.len() + sections.len() + 36_000u64)
+
+    // Chunk X, Z (big-endian i32)
+    write_i32_be(mut out, chunk_x)
+    write_i32_be(mut out, chunk_z)
+
+    // Raw anonymous network NBT heightmaps
+    out.push_bytes(heightmaps.view_of())
+
+    // VarInt-length-prefixed section bytes
+    write_varint(mut out, sections.len().to_i32())
+    out.push_bytes(sections.view_of())
+
+    // Block entity count = 0
+    write_varint(mut out, 0)
+
+    // 26 light sections (1 below + 24 chunk + 1 above).
+    // Bits 0..8 are underground (empty sky light); bits 9..25 (17 sections) have full sky light (0xFF).
+    let sky_mask: u64 = 0x03ff_fe00u64 // bits 9..25 set (17 bits)
+    let empty_sky_mask: u64 = 0x0000_01ffu64 // bits 0..8 set
+    let empty_block_mask: u64 = 0x03ff_ffffu64 // all 26 bits set
+
+    // sky_light_mask: [1 word]
+    write_varint(mut out, 1)
+    out.push_u64_be(sky_mask)
+    // block_light_mask: [0 words]
+    write_varint(mut out, 0)
+    // empty_sky_light_mask: [1 word]
+    write_varint(mut out, 1)
+    out.push_u64_be(empty_sky_mask)
+    // empty_block_light_mask: [1 word]
+    write_varint(mut out, 1)
+    out.push_u64_be(empty_block_mask)
+
+    // 17 sky light nibble arrays of 2048 bytes each (0xFF = full daylight 15)
+    let full_light = std.bytes.Bytes.with_capacity(2048u64)
+    full_light.resize(2048u64, 0xffu8)
+    let light_slice = full_light.view_of()
+    write_varint(mut out, 17)
+    let k: u64 = 0u64
+    while k < 17u64 {
+        write_varint(mut out, 2048)
+        out.push_bytes(light_slice)
+        k = k + 1u64
+    }
+
+    // 0 block light arrays
+    write_varint(mut out, 0)
+
+    std.bytes.Bytes.into_vec(move out)
+}

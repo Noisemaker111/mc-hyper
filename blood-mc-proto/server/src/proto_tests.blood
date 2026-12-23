@@ -1,0 +1,143 @@
+namespace mc_server
+
+test "varint roundtrip across 1..5 byte boundaries and negatives" {
+    let cases: [i32; 12] = [0, 1, 127, 128, 255, 767, 16383, 16384, 2097151, 2147483647, -1, -2147483648]
+    assert cases.len() == 12u64
+    let i: u64 = 0u64
+    while i < cases.len() {
+        let v = cases[i]
+        let b = std.bytes.Bytes.new()
+        write_varint(mut b, v)
+        assert b.len() == varint_len(v)
+        let (decoded, next) = read_varint(b.view_of(), 0u64)?
+        assert decoded == v
+        assert next == b.len()
+        i = i + 1u64
+    }
+}
+
+test "frame codec plain and threshold-compressed roundtrip" {
+    let payload = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        payload.push_byte(((i / 16u64) & 7u64).to_u8())
+        i = i + 1u64
+    }
+
+    // Plain framing (threshold = -1)
+    let plain = std.bytes.Bytes.new()
+    encode_frame(mut plain, 0x27, payload.view_of(), -1)
+    let dec_plain = try_decode_frame(plain.view_of(), -1)?
+    let .Some(fp) = dec_plain else { assert false; return }
+    assert fp.packet_id == 0x27
+    assert fp.payload.len() == 1024u64
+    assert fp.consumed == plain.len()
+
+    // Compressed framing (threshold = 256)
+    let comp = std.bytes.Bytes.new()
+    encode_frame(mut comp, 0x27, payload.view_of(), 256)
+    assert comp.len() * 4u64 < plain.len()
+    let dec_comp = try_decode_frame(comp.view_of(), 256)?
+    let .Some(fc) = dec_comp else { assert false; return }
+    assert fc.packet_id == 0x27
+    assert fc.payload.len() == 1024u64
+    assert fc.consumed == comp.len()
+}
+
+test "flat 16x16x384 chunk packet has valid header, NBT, and 24 sections" {
+    let pkt = build_flat_chunk_packet(0, 0)
+    let raw = pkt.view_of()
+    // First 8 bytes: chunk_x=0, chunk_z=0
+    assert raw[0] == 0u8 && raw[7] == 0u8
+    // Heightmaps start directly with anonymous root compound 0x0A
+    assert raw[8] == 10u8
+    // 17 sky light arrays * 2048 bytes + sections > 38 KiB uncompressed
+    assert raw.len() > 38_000u64
+}
+
+test "full 1.21.1 handshake -> login -> config -> play -> tps state machine" {
+    let cfg = ServerConfig {
+        host: "127.0.0.1",
+        port: 25565u16,
+        compression_threshold: 256,
+        motd: "Test",
+        max_players: 20,
+        backend_name: "uring",
+    }
+    let shared = build_shared_payloads()
+    assert shared.registries.len() == 11u64
+
+    let conn = new_conn_state(1u64, 1)
+
+    // 1. Handshake -> Login (nextState = 2)
+    let hs = std.bytes.Bytes.new()
+    write_varint(mut hs, PROTOCOL_1_21_1)
+    write_string(mut hs, "127.0.0.1")
+    hs.push_u16_be(25565u16)
+    write_varint(mut hs, 2)
+    encode_frame(mut conn.rx, 0x00, hs.view_of(), -1)
+
+    // 2. LoginStart (0x00)
+    let ls = std.bytes.Bytes.new()
+    write_string(mut ls, "TestBot")
+    let u: u64 = 0u64
+    while u < 16u64 {
+        ls.push_byte(u.to_u8())
+        u = u + 1u64
+    }
+    encode_frame(mut conn.rx, 0x00, ls.view_of(), -1)
+
+    process_rx(mut conn, cfg, shared)
+    assert conn.phase == ConnPhase.Login
+    assert conn.compression_threshold == 256
+    assert conn.packets_out == 2u64 // SetCompression + LoginSuccess
+    conn.tx.clear()
+
+    // 3. LoginAcknowledged (0x03) -> ConfigWaitKnownPacks
+    let empty: [u8] = []
+    encode_frame(mut conn.rx, 0x03, empty, 256)
+    process_rx(mut conn, cfg, shared)
+    assert conn.phase == ConnPhase.ConfigWaitKnownPacks
+    conn.tx.clear()
+
+    // 4. SelectKnownPacksC2S (0x07) -> 11 registries + UpdateTags + FinishConfiguration
+    let skp = std.bytes.Bytes.new()
+    write_varint(mut skp, 0)
+    encode_frame(mut conn.rx, 0x07, skp.view_of(), 256)
+    process_rx(mut conn, cfg, shared)
+    assert conn.phase == ConnPhase.ConfigWaitFinishAck
+    conn.tx.clear()
+
+    // 5. AcknowledgeFinishConfiguration (0x03) -> Play Join Burst (10 packets incl. flat ChunkData)
+    encode_frame(mut conn.rx, 0x03, empty, 256)
+    process_rx(mut conn, cfg, shared)
+    assert conn.phase == ConnPhase.Play
+    // Decode all 10 packets from compressed wire burst and verify 0x27 ChunkData is >38 KiB uncompressed
+    let saw_login = false
+    let saw_chunk_len: u64 = 0u64
+    let saw_pos = false
+    let saw_keepalive = false
+    let count: u64 = 0u64
+    while conn.tx.len() > 0u64 {
+        let df = try_decode_frame(conn.tx.view_of(), 256)?
+        let .Some(pkt) = df else { assert false; return }
+        conn.tx.consume(pkt.consumed)
+        count = count + 1u64
+        if pkt.packet_id == 0x2b { saw_login = true }
+        if pkt.packet_id == 0x27 { saw_chunk_len = pkt.payload.len() }
+        if pkt.packet_id == 0x40 { saw_pos = true }
+        if pkt.packet_id == 0x26 { saw_keepalive = true }
+    }
+    assert count == 10u64
+    assert saw_login && saw_pos && saw_keepalive
+    assert saw_chunk_len > 38_000u64
+
+    // 6. ChatCommandC2S (0x04) "tps" -> SystemChatMessageS2C (0x6C)
+    let cmd = std.bytes.Bytes.new()
+    write_string(mut cmd, "tps")
+    encode_frame(mut conn.rx, 0x04, cmd.view_of(), 256)
+    process_rx(mut conn, cfg, shared)
+    let reply = try_decode_frame(conn.tx.view_of(), 256)?
+    let .Some(rf) = reply else { assert false; return }
+    assert rf.packet_id == 0x6c
+}

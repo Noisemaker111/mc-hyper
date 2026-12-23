@@ -1,0 +1,527 @@
+namespace mc_server
+
+pub const PROTOCOL_1_21_1: i32 = 767
+pub const PLAY_KEEP_ALIVE_ID: i64 = 0x1211_CAFE_0001i64
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ConnPhase {
+    Handshaking,
+    Status,
+    Login,
+    ConfigWaitKnownPacks,
+    ConfigWaitFinishAck,
+    Play,
+    Closed,
+}
+
+pub struct ServerConfig {
+    pub host: str,
+    pub port: u16,
+    pub compression_threshold: i32,
+    pub motd: str,
+    pub max_players: i32,
+    pub backend_name: str,
+}
+
+/// Pre-encoded static 1.21.1 payloads built once at startup and shared across all connections.
+pub struct SharedPayloads {
+    pub registries: Vec<Vec<u8>>,
+    pub update_tags: Vec<u8>,
+    pub select_known_packs: Vec<u8>,
+    pub flat_chunk_0_0: Vec<u8>,
+}
+
+priv fn build_registry_packet(registry_id: str, entries: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    write_string(mut out, registry_id)
+    write_varint(mut out, entries.len().to_i32())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let (id, nbt) = entries[i]
+        write_string(mut out, id)
+        if nbt.len() > 0u64 {
+            write_bool(mut out, true)
+            out.push_bytes(nbt.view_of())
+        } else {
+            write_bool(mut out, false)
+        }
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_damage_nbt(msg_id: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    nbt_start_root(mut b)
+    nbt_str(mut b, "message_id", msg_id)
+    nbt_str(mut b, "scaling", "when_caused_by_living_non_player")
+    nbt_f32(mut b, "exhaustion", 0.1f32)
+    nbt_end_compound(mut b)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Builds all 11 registries required by Vanilla 1.21.1 desktop clients during Configuration.
+pub fn build_vanilla_1_21_1_registries() -> Vec<Vec<u8>> {
+    let regs = Vec.with_capacity<Vec<u8>>(11u64)
+
+    // 1. minecraft:dimension_type
+    let dim_nbt = std.bytes.Bytes.with_capacity(384u64)
+    nbt_start_root(mut dim_nbt)
+    nbt_bool(mut dim_nbt, "has_skylight", true)
+    nbt_bool(mut dim_nbt, "has_ceiling", false)
+    nbt_bool(mut dim_nbt, "ultrawarm", false)
+    nbt_bool(mut dim_nbt, "natural", true)
+    nbt_f64(mut dim_nbt, "coordinate_scale", 1.0)
+    nbt_bool(mut dim_nbt, "bed_works", true)
+    nbt_bool(mut dim_nbt, "respawn_anchor_works", false)
+    nbt_i32(mut dim_nbt, "min_y", -64)
+    nbt_i32(mut dim_nbt, "height", 384)
+    nbt_i32(mut dim_nbt, "logical_height", 384)
+    nbt_str(mut dim_nbt, "infiniburn", "#minecraft:infiniburn_overworld")
+    nbt_str(mut dim_nbt, "effects", "minecraft:overworld")
+    nbt_f32(mut dim_nbt, "ambient_light", 0.0f32)
+    nbt_bool(mut dim_nbt, "piglin_safe", false)
+    nbt_bool(mut dim_nbt, "has_raids", true)
+    nbt_i32(mut dim_nbt, "monster_spawn_light_level", 7)
+    nbt_i32(mut dim_nbt, "monster_spawn_block_light_limit", 0)
+    nbt_end_compound(mut dim_nbt)
+    let dim_entries = Vec.new<(str, Vec<u8>)>()
+    dim_entries.push(("minecraft:overworld", std.bytes.Bytes.into_vec(move dim_nbt)))
+    regs.push(build_registry_packet("minecraft:dimension_type", dim_entries))
+
+    // 2. minecraft:worldgen/biome
+    let bio_nbt = std.bytes.Bytes.with_capacity(256u64)
+    nbt_start_root(mut bio_nbt)
+    nbt_byte(mut bio_nbt, "has_precipitation", 1u8)
+    nbt_f32(mut bio_nbt, "temperature", 0.8f32)
+    nbt_f32(mut bio_nbt, "downfall", 0.4f32)
+    nbt_start_compound(mut bio_nbt, "effects")
+    nbt_i32(mut bio_nbt, "sky_color", 7_907_327)
+    nbt_i32(mut bio_nbt, "water_fog_color", 329_011)
+    nbt_i32(mut bio_nbt, "fog_color", 12_638_463)
+    nbt_i32(mut bio_nbt, "water_color", 4_159_204)
+    nbt_end_compound(mut bio_nbt)
+    nbt_end_compound(mut bio_nbt)
+    let bio_entries = Vec.new<(str, Vec<u8>)>()
+    bio_entries.push(("minecraft:plains", std.bytes.Bytes.into_vec(move bio_nbt)))
+    regs.push(build_registry_packet("minecraft:worldgen/biome", bio_entries))
+
+    // 3. minecraft:damage_type
+    let dmg_names = [
+        "generic", "in_fire", "on_fire", "lava", "fall", "drown", "starve",
+        "cactus", "out_of_world", "player_attack", "mob_attack", "arrow",
+        "explosion", "magic", "wither", "dragon_breath", "generic_kill",
+    ]
+    let dmg_entries = Vec.with_capacity<(str, Vec<u8>)>(dmg_names.len())
+    let di: u64 = 0u64
+    while di < dmg_names.len() {
+        let short = dmg_names[di]
+        dmg_entries.push(("minecraft:$short", build_damage_nbt(short)))
+        di = di + 1u64
+    }
+    regs.push(build_registry_packet("minecraft:damage_type", dmg_entries))
+
+    // 4. minecraft:wolf_variant
+    let wolf_nbt = std.bytes.Bytes.with_capacity(256u64)
+    nbt_start_root(mut wolf_nbt)
+    nbt_str(mut wolf_nbt, "wild_texture", "minecraft:entity/wolf/wolf_wild")
+    nbt_str(mut wolf_nbt, "tame_texture", "minecraft:entity/wolf/wolf")
+    nbt_str(mut wolf_nbt, "angry_texture", "minecraft:entity/wolf/wolf_angry")
+    let wolf_biomes = ["minecraft:plains"]
+    nbt_string_list(mut wolf_nbt, "biomes", wolf_biomes)
+    nbt_end_compound(mut wolf_nbt)
+    let wolf_entries = Vec.new<(str, Vec<u8>)>()
+    wolf_entries.push(("minecraft:pale", std.bytes.Bytes.into_vec(move wolf_nbt)))
+    regs.push(build_registry_packet("minecraft:wolf_variant", wolf_entries))
+
+    // 5. minecraft:painting_variant
+    let paint_nbt = std.bytes.Bytes.with_capacity(128u64)
+    nbt_start_root(mut paint_nbt)
+    nbt_str(mut paint_nbt, "asset_id", "minecraft:kebab")
+    nbt_i32(mut paint_nbt, "width", 1)
+    nbt_i32(mut paint_nbt, "height", 1)
+    nbt_end_compound(mut paint_nbt)
+    let paint_entries = Vec.new<(str, Vec<u8>)>()
+    paint_entries.push(("minecraft:kebab", std.bytes.Bytes.into_vec(move paint_nbt)))
+    regs.push(build_registry_packet("minecraft:painting_variant", paint_entries))
+
+    // 6. minecraft:chat_type
+    let chat_nbt = std.bytes.Bytes.with_capacity(160u64)
+    nbt_start_root(mut chat_nbt)
+    nbt_start_compound(mut chat_nbt, "chat")
+    nbt_str(mut chat_nbt, "translation_key", "chat.type.text")
+    nbt_end_compound(mut chat_nbt)
+    nbt_start_compound(mut chat_nbt, "narration")
+    nbt_str(mut chat_nbt, "translation_key", "chat.type.narration")
+    nbt_end_compound(mut chat_nbt)
+    nbt_end_compound(mut chat_nbt)
+    let chat_entries = Vec.new<(str, Vec<u8>)>()
+    chat_entries.push(("minecraft:chat", std.bytes.Bytes.into_vec(move chat_nbt)))
+    regs.push(build_registry_packet("minecraft:chat_type", chat_entries))
+
+    // 7. minecraft:trim_pattern
+    let tp_nbt = std.bytes.Bytes.with_capacity(160u64)
+    nbt_start_root(mut tp_nbt)
+    nbt_str(mut tp_nbt, "asset_id", "minecraft:coast")
+    nbt_str(mut tp_nbt, "template_item", "minecraft:iron_axe")
+    nbt_start_compound(mut tp_nbt, "description")
+    nbt_str(mut tp_nbt, "text", "")
+    nbt_end_compound(mut tp_nbt)
+    nbt_bool(mut tp_nbt, "decal", false)
+    nbt_end_compound(mut tp_nbt)
+    let tp_entries = Vec.new<(str, Vec<u8>)>()
+    tp_entries.push(("minecraft:coast", std.bytes.Bytes.into_vec(move tp_nbt)))
+    regs.push(build_registry_packet("minecraft:trim_pattern", tp_entries))
+
+    // 8. minecraft:trim_material
+    let tm_nbt = std.bytes.Bytes.with_capacity(160u64)
+    nbt_start_root(mut tm_nbt)
+    nbt_str(mut tm_nbt, "asset_name", "minecraft:iron")
+    nbt_str(mut tm_nbt, "ingredient", "minecraft:iron_ingot")
+    nbt_f32(mut tm_nbt, "item_model_index", 1.0f32)
+    nbt_start_compound(mut tm_nbt, "description")
+    nbt_str(mut tm_nbt, "text", "")
+    nbt_end_compound(mut tm_nbt)
+    nbt_end_compound(mut tm_nbt)
+    let tm_entries = Vec.new<(str, Vec<u8>)>()
+    tm_entries.push(("minecraft:iron", std.bytes.Bytes.into_vec(move tm_nbt)))
+    regs.push(build_registry_packet("minecraft:trim_material", tm_entries))
+
+    // 9. minecraft:banner_pattern
+    let bp_nbt = std.bytes.Bytes.with_capacity(128u64)
+    nbt_start_root(mut bp_nbt)
+    nbt_str(mut bp_nbt, "asset_id", "minecraft:base")
+    nbt_str(mut bp_nbt, "translation_key", "block.minecraft.banner.base")
+    nbt_end_compound(mut bp_nbt)
+    let bp_entries = Vec.new<(str, Vec<u8>)>()
+    bp_entries.push(("minecraft:base", std.bytes.Bytes.into_vec(move bp_nbt)))
+    regs.push(build_registry_packet("minecraft:banner_pattern", bp_entries))
+
+    // 10. minecraft:enchantment
+    let ench_nbt = std.bytes.Bytes.with_capacity(128u64)
+    nbt_start_root(mut ench_nbt)
+    nbt_start_compound(mut ench_nbt, "description")
+    nbt_str(mut ench_nbt, "translate", "enchantment.minecraft.unbreaking")
+    nbt_end_compound(mut ench_nbt)
+    nbt_end_compound(mut ench_nbt)
+    let ench_entries = Vec.new<(str, Vec<u8>)>()
+    ench_entries.push(("minecraft:unbreaking", std.bytes.Bytes.into_vec(move ench_nbt)))
+    regs.push(build_registry_packet("minecraft:enchantment", ench_entries))
+
+    // 11. minecraft:jukebox_song
+    let jb_nbt = std.bytes.Bytes.with_capacity(160u64)
+    nbt_start_root(mut jb_nbt)
+    nbt_str(mut jb_nbt, "sound_event", "minecraft:jukebox.click")
+    nbt_start_compound(mut jb_nbt, "description")
+    nbt_str(mut jb_nbt, "translate", "jukebox_song.minecraft.13")
+    nbt_end_compound(mut jb_nbt)
+    nbt_f32(mut jb_nbt, "length_in_seconds", 178.0f32)
+    nbt_i32(mut jb_nbt, "comparator_output", 6)
+    nbt_end_compound(mut jb_nbt)
+    let jb_entries = Vec.new<(str, Vec<u8>)>()
+    jb_entries.push(("minecraft:13", std.bytes.Bytes.into_vec(move jb_nbt)))
+    regs.push(build_registry_packet("minecraft:jukebox_song", jb_entries))
+
+    regs
+}
+
+pub fn build_shared_payloads() -> SharedPayloads {
+    let kp = std.bytes.Bytes.with_capacity(64u64)
+    write_varint(mut kp, 1)
+    write_string(mut kp, "minecraft")
+    write_string(mut kp, "core")
+    write_string(mut kp, "1.21.1")
+
+    let tags = std.bytes.Bytes.with_capacity(8u64)
+    write_varint(mut tags, 0)
+
+    SharedPayloads {
+        registries: build_vanilla_1_21_1_registries(),
+        update_tags: std.bytes.Bytes.into_vec(move tags),
+        select_known_packs: std.bytes.Bytes.into_vec(move kp),
+        flat_chunk_0_0: build_flat_chunk_packet(0, 0),
+    }
+}
+
+pub struct ConnState {
+    pub id: u64,
+    pub entity_id: i32,
+    pub phase: ConnPhase,
+    pub protocol_version: i32,
+    pub compression_threshold: i32,
+    pub username: str,
+    pub rx: std.bytes.Bytes,
+    pub tx: std.bytes.Bytes,
+    pub should_close: bool,
+    pub packets_in: u64,
+    pub packets_out: u64,
+}
+
+pub fn new_conn_state(id: u64, entity_id: i32) -> ConnState {
+    ConnState {
+        id,
+        entity_id,
+        phase: ConnPhase.Handshaking,
+        protocol_version: PROTOCOL_1_21_1,
+        compression_threshold: -1,
+        username: "",
+        rx: std.bytes.Bytes.with_capacity(4096u64),
+        tx: std.bytes.Bytes.with_capacity(8192u64),
+        should_close: false,
+        packets_in: 0u64,
+        packets_out: 0u64,
+    }
+}
+
+priv fn send_packet(mut conn: ConnState, packet_id: i32, payload: [u8]) {
+    encode_frame(mut conn.tx, packet_id, payload, conn.compression_threshold)
+    conn.packets_out = conn.packets_out + 1u64
+}
+
+priv fn handle_handshake(mut conn: ConnState, payload: [u8]) fails { WireError } {
+    let (proto, p1) = read_varint(payload, 0u64)?
+    let (_addr, p2) = read_string(payload, p1)?
+    let (_port, p3) = read_u16_be(payload, p2)?
+    let (next_state, _p4) = read_varint(payload, p3)?
+    conn.protocol_version = proto
+    if next_state == 1 {
+        conn.phase = ConnPhase.Status
+    } else if next_state == 2 {
+        conn.phase = ConnPhase.Login
+    } else {
+        conn.should_close = true
+        conn.phase = ConnPhase.Closed
+    }
+}
+
+priv fn handle_status(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerConfig) fails { WireError } {
+    if packet_id == 0x00 {
+        let json = "{\"version\":{\"name\":\"1.21.1\",\"protocol\":767},\"players\":{\"max\":${cfg.max_players},\"online\":0},\"description\":{\"text\":\"${cfg.motd}\"}}"
+        let body = std.bytes.Bytes.with_capacity(json.len() + 8u64)
+        write_string(mut body, json)
+        send_packet(mut conn, 0x00, body.view_of())
+    } else if packet_id == 0x01 {
+        let (ping_val, _end) = read_i64_be(payload, 0u64)?
+        let body = std.bytes.Bytes.with_capacity(8u64)
+        write_i64_be(mut body, ping_val)
+        send_packet(mut conn, 0x01, body.view_of())
+    }
+}
+
+priv fn handle_login(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerConfig, shared: SharedPayloads) fails { WireError } {
+    if packet_id == 0x00 {
+        let (name, p1) = read_string(payload, 0u64)?
+        if p1 + 16u64 > payload.len() {
+            fail WireError.Truncated
+        }
+        conn.username = name.clone()
+
+        // Optional SetCompression (0x03) before enabling threshold for LoginSuccess onward
+        if cfg.compression_threshold >= 0 {
+            let comp = std.bytes.Bytes.with_capacity(8u64)
+            write_varint(mut comp, cfg.compression_threshold)
+            send_packet(mut conn, 0x03, comp.view_of())
+            conn.compression_threshold = cfg.compression_threshold
+        }
+
+        // LoginSuccess (0x02): 16-byte UUID + username + 0 properties + strict=false
+        let ls = std.bytes.Bytes.with_capacity(32u64 + name.len())
+        ls.push_bytes(payload[p1..p1 + 16u64])
+        write_string(mut ls, name)
+        write_varint(mut ls, 0)
+        write_bool(mut ls, false)
+        send_packet(mut conn, 0x02, ls.view_of())
+    } else if packet_id == 0x03 {
+        // LoginAcknowledged -> enter Configuration and send SelectKnownPacks (0x0E)
+        conn.phase = ConnPhase.ConfigWaitKnownPacks
+        send_packet(mut conn, 0x0e, shared.select_known_packs.view_of())
+    }
+}
+
+priv fn handle_config(mut conn: ConnState, packet_id: i32, payload: [u8], shared: SharedPayloads) fails { WireError } {
+    if conn.phase == ConnPhase.ConfigWaitKnownPacks {
+        if packet_id == 0x07 {
+            // SelectKnownPacksC2S received -> emit all 11 registries, UpdateTags, FinishConfiguration
+            let i: u64 = 0u64
+            while i < shared.registries.len() {
+                send_packet(mut conn, 0x07, shared.registries[i].view_of())
+                i = i + 1u64
+            }
+            send_packet(mut conn, 0x0d, shared.update_tags.view_of())
+            let empty: [u8] = []
+            send_packet(mut conn, 0x03, empty)
+            conn.phase = ConnPhase.ConfigWaitFinishAck
+        } else if packet_id == 0x02 {
+            // Optional plugin channel registration echo
+            let (ch, rest) = read_string(payload, 0u64)?
+            if ch == "minecraft:register" || ch == "neoforge:register" {
+                let reply = std.bytes.Bytes.with_capacity(payload.len())
+                write_string(mut reply, ch)
+                reply.push_bytes(payload[rest..payload.len()])
+                send_packet(mut conn, 0x01, reply.view_of())
+            }
+        }
+    } else if conn.phase == ConnPhase.ConfigWaitFinishAck {
+        if packet_id == 0x03 {
+            // AcknowledgeFinishConfiguration -> enter Play and send the full 1.21.1 join burst!
+            conn.phase = ConnPhase.Play
+            emit_play_join_burst(mut conn, shared)
+        }
+    }
+}
+
+priv fn emit_play_join_burst(mut conn: ConnState, shared: SharedPayloads) {
+    // 1. VanillaPlayLoginS2C (0x2B)
+    let login = std.bytes.Bytes.with_capacity(128u64)
+    write_i32_be(mut login, conn.entity_id)
+    write_bool(mut login, false) // is_hardcore
+    write_varint(mut login, 1) // 1 dimension
+    write_string(mut login, "minecraft:overworld")
+    write_varint(mut login, 100) // max_players
+    write_varint(mut login, 8) // view_distance
+    write_varint(mut login, 8) // simulation_distance
+    write_bool(mut login, false) // reduced_debug_info
+    write_bool(mut login, true) // enable_respawn_screen
+    write_bool(mut login, false) // do_limited_crafting
+    write_varint(mut login, 0) // dimension_type_id
+    write_string(mut login, "minecraft:overworld")
+    write_i64_be(mut login, 0i64) // hashed_seed
+    login.push_byte(1u8) // game_mode = creative
+    login.push_byte(0xffu8) // previous_game_mode = -1
+    write_bool(mut login, false) // is_debug
+    write_bool(mut login, true) // is_flat
+    write_bool(mut login, false) // has_death_location
+    write_varint(mut login, 0) // portal_cooldown
+    write_bool(mut login, false) // enforces_secure_chat
+    send_packet(mut conn, 0x2b, login.view_of())
+
+    // 2. SetDefaultSpawnPositionS2C (0x56)
+    let spawn = std.bytes.Bytes.with_capacity(16u64)
+    spawn.push_u64_be(pack_block_pos_1211(0, 64, 0))
+    write_f32_be(mut spawn, 0.0f32)
+    send_packet(mut conn, 0x56, spawn.view_of())
+
+    // 3. SetHeldItemS2C (0x53)
+    let held = std.bytes.Bytes.with_capacity(1u64)
+    held.push_byte(0u8)
+    send_packet(mut conn, 0x53, held.view_of())
+
+    // 4. GameEventS2C(13 = StartWaitingForLevelChunks) (0x22)
+    let ge = std.bytes.Bytes.with_capacity(5u64)
+    ge.push_byte(13u8)
+    write_f32_be(mut ge, 0.0f32)
+    send_packet(mut conn, 0x22, ge.view_of())
+
+    // 5. SetCenterChunk (0x54)
+    let center = std.bytes.Bytes.with_capacity(4u64)
+    write_varint(mut center, 0)
+    write_varint(mut center, 0)
+    send_packet(mut conn, 0x54, center.view_of())
+
+    // 6. ChunkBatchStartS2C (0x0D)
+    let empty: [u8] = []
+    send_packet(mut conn, 0x0d, empty)
+
+    // 7. ChunkDataPacket (0x27): 16x16x384 flat chunk at (0, 0)
+    send_packet(mut conn, 0x27, shared.flat_chunk_0_0.view_of())
+
+    // 8. ChunkBatchFinishedS2C (0x0C): batch_size = 1
+    let cbf = std.bytes.Bytes.with_capacity(4u64)
+    write_varint(mut cbf, 1)
+    send_packet(mut conn, 0x0c, cbf.view_of())
+
+    // 9. SynchronizePlayerPosition (0x40)
+    let pos = std.bytes.Bytes.with_capacity(40u64)
+    write_f64_be(mut pos, 0.5)
+    write_f64_be(mut pos, 64.0)
+    write_f64_be(mut pos, 0.5)
+    write_f32_be(mut pos, 0.0f32)
+    write_f32_be(mut pos, 0.0f32)
+    pos.push_byte(0u8) // flags
+    write_varint(mut pos, 1) // teleport_id = 1
+    send_packet(mut conn, 0x40, pos.view_of())
+
+    // 10. PlayKeepAliveS2C (0x26)
+    let ka = std.bytes.Bytes.with_capacity(8u64)
+    write_i64_be(mut ka, PLAY_KEEP_ALIVE_ID)
+    send_packet(mut conn, 0x26, ka.view_of())
+}
+
+priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerConfig) fails { WireError } {
+    if packet_id == 0x04 {
+        // ChatCommandC2S -> answer with SystemChatMessageS2C (0x6C)
+        let (cmd, _end) = read_string(payload, 0u64)?
+        let msg = "TPS: 20.0 (Blood MC 1.21.1 Spike 2, backend=${cfg.backend_name}, cmd=/$cmd)"
+        let nbt = nbt_plain_text(msg)
+        let out = std.bytes.Bytes.with_capacity(nbt.len() + 1u64)
+        out.push_bytes(nbt.view_of())
+        write_bool(mut out, false) // overlay = false
+        send_packet(mut conn, 0x6c, out.view_of())
+    }
+    // ConfirmTeleportation (0x00), ChunkBatchReceived (0x08), KeepAlive (0x18),
+    // Position/Rotation (0x1A/0x1B/0x1C/0x1D), SwingArm (0x36) are accepted cleanly.
+}
+
+/// Decodes and processes every complete packet frame buffered in `conn.rx`.
+pub fn process_rx(mut conn: ConnState, cfg: ServerConfig, shared: SharedPayloads) {
+    while !conn.should_close && conn.rx.len() > 0u64 {
+        let decoded = try {
+            try_decode_frame(conn.rx.view_of(), conn.compression_threshold)?
+        } catch {
+            WireError.Truncated => {
+                conn.should_close = true
+                return
+            },
+            WireError.VarIntTooLong => {
+                conn.should_close = true
+                return
+            },
+            WireError.InvalidLength => {
+                conn.should_close = true
+                return
+            },
+            WireError.InvalidData => {
+                conn.should_close = true
+                return
+            },
+            WireError.DecompressFailed => {
+                conn.should_close = true
+                return
+            },
+        }
+        let .Some(frame) = decoded else {
+            return
+        }
+        conn.rx.consume(frame.consumed)
+        conn.packets_in = conn.packets_in + 1u64
+        let raw_payload = frame.payload.view_of()
+        let ok = try {
+            match conn.phase {
+                ConnPhase.Handshaking => {
+                    if frame.packet_id == 0x00 {
+                        handle_handshake(mut conn, raw_payload)?
+                    } else {
+                        conn.should_close = true
+                    }
+                },
+                ConnPhase.Status => handle_status(mut conn, frame.packet_id, raw_payload, cfg)?,
+                ConnPhase.Login => handle_login(mut conn, frame.packet_id, raw_payload, cfg, shared)?,
+                ConnPhase.ConfigWaitKnownPacks => handle_config(mut conn, frame.packet_id, raw_payload, shared)?,
+                ConnPhase.ConfigWaitFinishAck => handle_config(mut conn, frame.packet_id, raw_payload, shared)?,
+                ConnPhase.Play => handle_play(mut conn, frame.packet_id, raw_payload, cfg)?,
+                ConnPhase.Closed => { conn.should_close = true },
+            }
+            true
+        } catch {
+            WireError.Truncated => false,
+            WireError.VarIntTooLong => false,
+            WireError.InvalidLength => false,
+            WireError.InvalidData => false,
+            WireError.DecompressFailed => false,
+        }
+        if !ok {
+            conn.should_close = true
+            return
+        }
+    }
+}

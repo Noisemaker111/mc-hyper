@@ -1,0 +1,282 @@
+namespace mc_server
+
+priv const TOKEN_LISTENER: u64 = 0u64
+priv const TOKEN_SIGNAL: u64 = 1u64
+priv const TOKEN_CONN_BASE: u64 = 2u64
+
+priv struct PollSlot {
+    pub active: bool,
+    pub raw_fd: i32,
+    pub want_write: bool,
+    pub proto: ConnState,
+}
+
+priv fn empty_poll_slot() -> PollSlot {
+    PollSlot {
+        active: false,
+        raw_fd: -1,
+        want_write: false,
+        proto: new_conn_state(0u64, 0),
+    }
+}
+
+priv fn find_free_poll_slot(mut slots: Vec<PollSlot>) -> u64 {
+    let i: u64 = 0u64
+    while i < slots.len() {
+        if !slots[i].active {
+            return i
+        }
+        i = i + 1u64
+    }
+    let idx = slots.len()
+    slots.push(empty_poll_slot())
+    idx
+}
+
+priv fn poll_close_slot(mut poller: std.sys.Poller, mut slot: PollSlot) needs { std.sys.Net, std.sys.Poll } {
+    if !slot.active {
+        return
+    }
+    if slot.raw_fd >= 0 {
+        let _dereg_ok: bool = try {
+            std.sys.Poll.deregister(mut poller, slot.raw_fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let fd = std.os.from_raw(slot.raw_fd)
+        std.sys.Net.close_quiet(move fd)
+        slot.raw_fd = -1
+    }
+    slot.active = false
+    slot.want_write = false
+    slot.proto.rx.clear()
+    slot.proto.tx.clear()
+}
+
+priv fn poll_update_interest(mut poller: std.sys.Poller, mut slot: PollSlot, token_id: u64) needs { std.sys.Poll } {
+    let need_w = slot.proto.tx.len() > 0u64
+    if need_w == slot.want_write {
+        return
+    }
+    let interest = if need_w {
+        std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable)
+    } else {
+        std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    }
+    let mod_ok: bool = try {
+        std.sys.Poll.modify(mut poller, slot.raw_fd, std.sys.Token { raw: token_id }, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if mod_ok {
+        slot.want_write = need_w
+    }
+}
+
+/// Flushes queued `tx` bytes non-blockingly; returns `false` on fatal socket error.
+priv fn poll_flush_tx(mut slot: PollSlot) -> bool needs { std.sys.Net } {
+    while slot.proto.tx.len() > 0u64 {
+        let fd = std.os.from_raw(slot.raw_fd)
+        let res = try {
+            let n = std.sys.Net.send_from(fd, slot.proto.tx, 0u64)?
+            (true, n)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.WouldBlock {
+                    (true, 0u64)
+                } else {
+                    (false, 0u64)
+                }
+            },
+        }
+        let _ = std.os.into_raw(move fd)
+        let (ok, n) = res
+        if !ok {
+            return false
+        }
+        if n == 0u64 {
+            return true
+        }
+        slot.proto.tx.consume(n)
+    }
+    true
+}
+
+/// Runs the MC 1.21.1 TCP server on `std.sys.Poll` (epoll on Linux, kqueue on macOS).
+pub fn serve_poll(
+    listener: std.os.Fd,
+    cfg: ServerConfig,
+    shared: SharedPayloads,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    let linterest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(listener), std.sys.Token { raw: TOKEN_LISTENER }, linterest)?
+
+    let watched = Vec.with_capacity<std.sys.Signal>(2u64)
+    watched.push(std.sys.Signal.Int)
+    watched.push(std.sys.Signal.Term)
+    let sig_watcher = std.sys.Signals.open(watched)?
+    let sig_reg_ok: bool = match std.sys.Signals.poll_fd(sig_watcher) {
+        .Some { value: sfd } => try {
+            std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: TOKEN_SIGNAL }, linterest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        },
+        .None => true,
+    }
+    if !sig_reg_ok {
+        let _sc: bool = try {
+            std.sys.Signals.close(move sig_watcher)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _pc: bool = try {
+            std.sys.Poll.close(mut poller)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "signalfd" }
+    }
+
+    let slots = Vec.with_capacity<PollSlot>(64u64)
+    let events = Vec.with_capacity<std.sys.PollEvent>(128u64)
+    let next_conn_id: u64 = 1u64
+    let next_entity_id: i32 = 1
+    let stopping = false
+
+    while !stopping {
+        let waited = try {
+            std.sys.Poll.wait(mut poller, mut events, .None)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if waited == 0u64 {
+            // Spurious EINTR (e.g. io_uring teardown TIF_NOTIFY_SIGNAL): check signals and keep polling.
+            let sig = try {
+                std.sys.Signals.try_recv(sig_watcher)?
+            } catch {
+                std.sys.IoError { .. } => Option<std.sys.Signal>.None,
+            }
+            if sig.is_some() {
+                break
+            }
+            continue
+        }
+        let ei: u64 = 0u64
+        while ei < events.len() {
+            let ev = events[ei]
+            if ev.token.raw == TOKEN_SIGNAL {
+                let sig = try {
+                    std.sys.Signals.try_recv(sig_watcher)?
+                } catch {
+                    std.sys.IoError { .. } => Option<std.sys.Signal>.None,
+                }
+                if sig.is_some() {
+                    stopping = true
+                    break
+                }
+            } else if ev.token.raw == TOKEN_LISTENER {
+                // Drain all pending connections on the non-blocking listener
+                loop {
+                    let accepted: Option<i32> = try {
+                        let cfd = std.sys.Net.accept_nonblocking(listener)?
+                        Option.Some(std.os.into_raw(move cfd))
+                    } catch {
+                        std.sys.IoError { .. } => Option.None,
+                    }
+                    let .Some(raw_fd) = accepted else {
+                        break
+                    }
+                    let idx = find_free_poll_slot(mut slots)
+                    let cid = next_conn_id
+                    let eid = next_entity_id
+                    next_conn_id = next_conn_id + 1u64
+                    next_entity_id = next_entity_id + 1
+                    slots[idx] = PollSlot {
+                        active: true,
+                        raw_fd,
+                        want_write: false,
+                        proto: new_conn_state(cid, eid),
+                    }
+                    let tok = std.sys.Token { raw: idx + TOKEN_CONN_BASE }
+                    let reg_ok = try {
+                        std.sys.Poll.register(mut poller, raw_fd, tok, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !reg_ok {
+                        poll_close_slot(mut poller, mut slots[idx])
+                    }
+                }
+            } else if ev.token.raw >= TOKEN_CONN_BASE {
+                let idx = ev.token.raw - TOKEN_CONN_BASE
+                if idx < slots.len() && slots[idx].active {
+                    let drop_conn = ev.error
+                    if !drop_conn && (ev.readable || ev.hangup) {
+                        loop {
+                            let fd = std.os.from_raw(slots[idx].raw_fd)
+                            let r: i32 = try {
+                                let n = std.sys.Net.recv_upto(fd, mut slots[idx].proto.rx, 16_384u64)?
+                                if n == 0u64 { 2 } else { 1 } // 2 = EOF, 1 = read bytes
+                            } catch {
+                                std.sys.IoError { kind, .. } => {
+                                    if kind == std.sys.IoKind.WouldBlock { 0 } else { 2 }
+                                },
+                            }
+                            let _ = std.os.into_raw(move fd)
+                            if r == 0 {
+                                break
+                            }
+                            if r == 2 {
+                                drop_conn = true
+                                break
+                            }
+                        }
+                        if slots[idx].proto.rx.len() > 0u64 {
+                            process_rx(mut slots[idx].proto, cfg, shared)
+                            if slots[idx].proto.should_close {
+                                drop_conn = true
+                            }
+                        }
+                    }
+                    if !drop_conn && (ev.writable || slots[idx].proto.tx.len() > 0u64) {
+                        if !poll_flush_tx(mut slots[idx]) {
+                            drop_conn = true
+                        }
+                    }
+                    if drop_conn {
+                        poll_close_slot(mut poller, mut slots[idx])
+                    } else {
+                        poll_update_interest(mut poller, mut slots[idx], idx + TOKEN_CONN_BASE)
+                    }
+                }
+            }
+            ei = ei + 1u64
+        }
+    }
+
+    let j: u64 = 0u64
+    while j < slots.len() {
+        poll_close_slot(mut poller, mut slots[j])
+        j = j + 1u64
+    }
+    let _sig_closed: bool = try {
+        std.sys.Signals.close(move sig_watcher)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _closed: bool = try {
+        std.sys.Poll.close(mut poller)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

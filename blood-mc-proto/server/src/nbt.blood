@@ -1,0 +1,87 @@
+namespace mc_server
+
+// Anonymous network NBT writer for Minecraft 1.21.1 (root compound `0x0A ... 0x00`).
+
+pub fn nbt_start_root(mut out: std.bytes.Bytes) {
+    out.push_byte(10u8)
+}
+
+pub fn nbt_end_compound(mut out: std.bytes.Bytes) {
+    out.push_byte(0u8)
+}
+
+priv fn nbt_write_key(mut out: std.bytes.Bytes, tag: u8, key: str) {
+    let raw: [u8] = key
+    out.push_byte(tag)
+    out.push_u16_be(raw.len().to_u16())
+    out.push_bytes(raw)
+}
+
+priv fn nbt_write_str_payload(mut out: std.bytes.Bytes, val: str) {
+    let raw: [u8] = val
+    out.push_u16_be(raw.len().to_u16())
+    out.push_bytes(raw)
+}
+
+pub fn nbt_byte(mut out: std.bytes.Bytes, key: str, val: u8) {
+    nbt_write_key(mut out, 1u8, key)
+    out.push_byte(val)
+}
+
+pub fn nbt_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    nbt_byte(mut out, key, if val { 1u8 } else { 0u8 })
+}
+
+pub fn nbt_i32(mut out: std.bytes.Bytes, key: str, val: i32) {
+    nbt_write_key(mut out, 3u8, key)
+    write_i32_be(mut out, val)
+}
+
+pub fn nbt_f32(mut out: std.bytes.Bytes, key: str, val: f32) {
+    nbt_write_key(mut out, 5u8, key)
+    write_f32_be(mut out, val)
+}
+
+pub fn nbt_f64(mut out: std.bytes.Bytes, key: str, val: f64) {
+    nbt_write_key(mut out, 6u8, key)
+    write_f64_be(mut out, val)
+}
+
+pub fn nbt_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    nbt_write_key(mut out, 8u8, key)
+    nbt_write_str_payload(mut out, val)
+}
+
+pub fn nbt_start_compound(mut out: std.bytes.Bytes, key: str) {
+    nbt_write_key(mut out, 10u8, key)
+}
+
+pub fn nbt_string_list(mut out: std.bytes.Bytes, key: str, items: [str]) {
+    nbt_write_key(mut out, 9u8, key)
+    out.push_byte(8u8)
+    write_i32_be(mut out, items.len().to_i32())
+    let i: u64 = 0u64
+    while i < items.len() {
+        nbt_write_str_payload(mut out, items[i])
+        i = i + 1u64
+    }
+}
+
+pub fn nbt_long_array(mut out: std.bytes.Bytes, key: str, items: [u64]) {
+    nbt_write_key(mut out, 12u8, key)
+    write_i32_be(mut out, items.len().to_i32())
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push_u64_be(items[i])
+        i = i + 1u64
+    }
+}
+
+/// Builds a valid anonymous network-NBT chat text compound: `{ text: msg }`.
+pub fn nbt_plain_text(msg: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(msg.len() + 16u64)
+    nbt_start_root(mut out)
+    nbt_str(mut out, "text", msg)
+    nbt_end_compound(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}

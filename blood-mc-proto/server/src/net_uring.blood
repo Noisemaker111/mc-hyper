@@ -1,0 +1,325 @@
+namespace mc_server
+
+// User-data tagging for std.sys.Uring (must stay <= URING_USER_DATA_MAX = 0x1fff_ffff_ffff_ffff):
+// Bits 56..59 carry the op kind; bits 0..31 carry the slot index.
+priv const UD_KIND_ACCEPT: u64 = 0x0100_0000_0000_0000u64
+priv const UD_KIND_RECV: u64   = 0x0200_0000_0000_0000u64
+priv const UD_KIND_SEND: u64   = 0x0300_0000_0000_0000u64
+priv const UD_KIND_MASK: u64   = 0x0f00_0000_0000_0000u64
+priv const UD_SLOT_MASK: u64   = 0x0000_0000_ffff_ffffu64
+
+priv struct UringSlot {
+    pub active: bool,
+    pub closing: bool,
+    pub raw_fd: i32,
+    pub recv_armed: bool,
+    pub send_inflight: bool,
+    pub send_off: u64,
+    pub send_len: u64,
+    pub proto: ConnState,
+}
+
+priv fn empty_uring_slot() -> UringSlot {
+    UringSlot {
+        active: false,
+        closing: false,
+        raw_fd: -1,
+        recv_armed: false,
+        send_inflight: false,
+        send_off: 0u64,
+        send_len: 0u64,
+        proto: new_conn_state(0u64, 0),
+    }
+}
+
+priv fn uring_tune_raw(u: std.sys.Uring, raw_fd: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw_fd)
+    match std.sys.Net.native_fd(fd) {
+        .Some { value: nat } => u.tune_tcp(nat),
+        .None => (),
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn uring_arm_recv(mut u: std.sys.Uring, raw_fd: i32, slot_idx: u64) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw_fd)
+    let ok = match std.sys.Net.native_fd(fd) {
+        .Some { value: nat } => u.push_recv_mshot(nat, UD_KIND_RECV | slot_idx),
+        .None => false,
+    }
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+priv fn uring_shutdown_raw(u: std.sys.Uring, raw_fd: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw_fd)
+    match std.sys.Net.native_fd(fd) {
+        .Some { value: nat } => u.shutdown_rdwr(nat),
+        .None => (),
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn uring_kick_send(mut u: std.sys.Uring, mut slot: UringSlot, slot_idx: u64) needs { std.sys.Net } {
+    if slot.send_inflight || slot.closing || slot.proto.tx.len() == 0u64 {
+        return
+    }
+    let tx_buf = std.mem.replace(mut slot.proto.tx, std.bytes.Bytes.new())
+    let tx_len = tx_buf.len()
+    let fd = std.os.from_raw(slot.raw_fd)
+    let push_res = match std.sys.Net.native_fd(fd) {
+        .Some { value: nat } => u.push_send(nat, move tx_buf, 0u64, UD_KIND_SEND | slot_idx),
+        .None => std.sys.UringSendPush.Full { buf: move tx_buf },
+    }
+    let _ = std.os.into_raw(move fd)
+    match push_res {
+        .Queued => {
+            slot.send_inflight = true
+            slot.send_off = 0u64
+            slot.send_len = tx_len
+        },
+        .Empty { buf } => {
+            slot.proto.tx = move buf
+        },
+        .Full { buf } => {
+            // Re-queue into slot.proto.tx (preserving any newly appended bytes)
+            let pending = std.mem.replace(mut slot.proto.tx, move buf)
+            if pending.len() > 0u64 {
+                slot.proto.tx.push_bytes(pending.view_of())
+            }
+        },
+    }
+}
+
+priv fn uring_try_reap_slot(mut slot: UringSlot) needs { std.sys.Net } {
+    if !slot.active || !slot.closing {
+        return
+    }
+    if slot.recv_armed || slot.send_inflight {
+        return
+    }
+    if slot.raw_fd >= 0 {
+        let fd = std.os.from_raw(slot.raw_fd)
+        std.sys.Net.close_quiet(move fd)
+        slot.raw_fd = -1
+    }
+    slot.active = false
+    slot.closing = false
+    slot.proto.rx.clear()
+    slot.proto.tx.clear()
+}
+
+priv fn uring_begin_close(mut u: std.sys.Uring, mut slot: UringSlot, slot_idx: u64) needs { std.sys.Net } {
+    if !slot.active {
+        return
+    }
+    if !slot.closing {
+        slot.closing = true
+        if slot.raw_fd >= 0 {
+            uring_shutdown_raw(u, slot.raw_fd)
+        }
+        if slot.recv_armed {
+            let _ = u.push_cancel_recv(UD_KIND_RECV | slot_idx, 0u64)
+        }
+        if slot.send_inflight {
+            let _ = u.push_cancel_send(UD_KIND_SEND | slot_idx, 0u64)
+        }
+    }
+    uring_try_reap_slot(mut slot)
+}
+
+priv fn find_free_uring_slot(mut slots: Vec<UringSlot>) -> u64 {
+    let i: u64 = 0u64
+    while i < slots.len() {
+        if !slots[i].active {
+            return i
+        }
+        i = i + 1u64
+    }
+    let idx = slots.len()
+    slots.push(empty_uring_slot())
+    idx
+}
+
+/// Runs the MC 1.21.1 TCP server on `std.sys.Uring` (Linux io_uring with registered
+/// 128 x 16 KiB provided buffer ring and zero-copy owned send buffers).
+pub fn serve_uring(
+    listener: std.os.Fd,
+    move ring: std.sys.Uring,
+    cfg: ServerConfig,
+    shared: SharedPayloads,
+) needs { std.sys.Net } {
+    let slots = Vec.with_capacity<UringSlot>(64u64)
+    let next_conn_id: u64 = 1u64
+    let next_entity_id: i32 = 1
+
+    let accept_armed = match std.sys.Net.native_fd(listener) {
+        .Some { value: lnat } => ring.push_accept(lnat, UD_KIND_ACCEPT),
+        .None => false,
+    }
+    if !accept_armed {
+        std.sys.Uring.close(move ring)
+        return
+    }
+
+    loop {
+        let rc = ring.submit_and_wait(1u32)
+        if rc < 0 {
+            let err = -rc
+            if err == std.os.EINTR {
+                // Interrupted by signal -> clean shutdown
+                break
+            }
+            continue
+        }
+
+        loop {
+            let cqe = ring.pop_cqe()
+            if !cqe.ok {
+                break
+            }
+            let kind = cqe.user_data & UD_KIND_MASK
+            let slot_idx = cqe.user_data & UD_SLOT_MASK
+
+            if kind == UD_KIND_ACCEPT {
+                // Re-arm accept immediately so concurrent handshakes never stall
+                if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 {
+                    let _ = match std.sys.Net.native_fd(listener) {
+                        .Some { value: lnat } => ring.push_accept(lnat, UD_KIND_ACCEPT),
+                        .None => false,
+                    }
+                }
+                if cqe.res >= 0 {
+                    let client_raw = cqe.res
+                    uring_tune_raw(ring, client_raw)
+                    let idx = find_free_uring_slot(mut slots)
+                    let cid = next_conn_id
+                    let eid = next_entity_id
+                    next_conn_id = next_conn_id + 1u64
+                    next_entity_id = next_entity_id + 1
+                    slots[idx] = UringSlot {
+                        active: true,
+                        closing: false,
+                        raw_fd: client_raw,
+                        recv_armed: false,
+                        send_inflight: false,
+                        send_off: 0u64,
+                        send_len: 0u64,
+                        proto: new_conn_state(cid, eid),
+                    }
+                    let armed = uring_arm_recv(mut ring, client_raw, idx)
+                    if armed {
+                        slots[idx].recv_armed = true
+                    } else {
+                        uring_begin_close(mut ring, mut slots[idx], idx)
+                    }
+                }
+            } else if kind == UD_KIND_RECV {
+                let has_buf = (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32
+                let has_more = (cqe.flags & std.sys.URING_CQE_F_MORE) != 0u32
+                let bid: u16 = (cqe.flags >> 16u32).to_u16()
+
+                if slot_idx < slots.len() && slots[slot_idx].active {
+                    if !has_more {
+                        slots[slot_idx].recv_armed = false
+                    }
+                    if cqe.res > 0 && has_buf {
+                        if !slots[slot_idx].closing {
+                            ring.copy_buf_into(bid, cqe.res.to_u32(), mut slots[slot_idx].proto.rx)
+                        }
+                        ring.recycle_buf(bid)
+                        if !slots[slot_idx].closing {
+                            process_rx(mut slots[slot_idx].proto, cfg, shared)
+                            if slots[slot_idx].proto.should_close {
+                                uring_begin_close(mut ring, mut slots[slot_idx], slot_idx)
+                            } else {
+                                uring_kick_send(mut ring, mut slots[slot_idx], slot_idx)
+                                if !has_more {
+                                    let re = uring_arm_recv(mut ring, slots[slot_idx].raw_fd, slot_idx)
+                                    slots[slot_idx].recv_armed = re
+                                    if !re {
+                                        uring_begin_close(mut ring, mut slots[slot_idx], slot_idx)
+                                    }
+                                }
+                            }
+                        } else {
+                            uring_try_reap_slot(mut slots[slot_idx])
+                        }
+                    } else {
+                        if has_buf {
+                            ring.recycle_buf(bid)
+                        }
+                        let neg_enobufs = -std.os.ENOBUFS
+                        let neg_eagain = -std.os.EAGAIN
+                        if !slots[slot_idx].closing && (cqe.res == neg_enobufs || cqe.res == neg_eagain) {
+                            let re = uring_arm_recv(mut ring, slots[slot_idx].raw_fd, slot_idx)
+                            slots[slot_idx].recv_armed = re
+                            if !re {
+                                uring_begin_close(mut ring, mut slots[slot_idx], slot_idx)
+                            }
+                        } else {
+                            uring_begin_close(mut ring, mut slots[slot_idx], slot_idx)
+                        }
+                    }
+                } else if has_buf {
+                    ring.recycle_buf(bid)
+                }
+            } else if kind == UD_KIND_SEND {
+                let reclaimed = if cqe.has_send_buf {
+                    ring.take_send_buf()
+                } else {
+                    std.bytes.Bytes.new()
+                }
+                if slot_idx < slots.len() && slots[slot_idx].active {
+                    slots[slot_idx].send_inflight = false
+                    if slots[slot_idx].closing {
+                        uring_try_reap_slot(mut slots[slot_idx])
+                    } else if cqe.res < 0 {
+                        uring_begin_close(mut ring, mut slots[slot_idx], slot_idx)
+                    } else {
+                        let written = cqe.res.to_u64()
+                        let next_off = slots[slot_idx].send_off + written
+                        if next_off < slots[slot_idx].send_len {
+                            // Short write: continue sending remaining tail of reclaimed buffer
+                            let fd = std.os.from_raw(slots[slot_idx].raw_fd)
+                            let push_res = match std.sys.Net.native_fd(fd) {
+                                .Some { value: nat } => ring.push_send(nat, move reclaimed, next_off, UD_KIND_SEND | slot_idx),
+                                .None => std.sys.UringSendPush.Full { buf: move reclaimed },
+                            }
+                            let _ = std.os.into_raw(move fd)
+                            match push_res {
+                                .Queued => {
+                                    slots[slot_idx].send_inflight = true
+                                    slots[slot_idx].send_off = next_off
+                                },
+                                .Empty { .. } => {
+                                    uring_kick_send(mut ring, mut slots[slot_idx], slot_idx)
+                                },
+                                .Full { .. } => {
+                                    uring_begin_close(mut ring, mut slots[slot_idx], slot_idx)
+                                },
+                            }
+                        } else {
+                            // Whole buffer sent; if more bytes were queued while in-flight, send them now
+                            uring_kick_send(mut ring, mut slots[slot_idx], slot_idx)
+                        }
+                    }
+                }
+            }
+        }
+        ring.commit_cq()
+    }
+
+    // Clean shutdown: drain ring before closing sockets
+    std.sys.Uring.close(move ring)
+    let j: u64 = 0u64
+    while j < slots.len() {
+        if slots[j].active && slots[j].raw_fd >= 0 {
+            let fd = std.os.from_raw(slots[j].raw_fd)
+            std.sys.Net.close_quiet(move fd)
+            slots[j].raw_fd = -1
+            slots[j].active = false
+        }
+        j = j + 1u64
+    }
+}

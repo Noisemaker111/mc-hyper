@@ -1,0 +1,292 @@
+namespace zlib_bench
+
+extern service Libdeflate {
+    fn available() -> i32 = "mc_libdeflate_available";
+    fn alloc(level: i32) -> u64 = "mc_libdeflate_alloc";
+    fn free(handle: u64) = "mc_libdeflate_free";
+    fn zlib_bound(handle: u64, in_len: u64) -> u64 = "mc_libdeflate_zlib_bound";
+    fn zlib_compress(handle: u64, input: [u8], mut out: [u8]) -> u64 = "mc_libdeflate_zlib_compress";
+}
+
+priv fn read_u32_be(buf: [u8], pos: u64) -> u32 {
+    let b0: u32 = buf[pos].to_u32()
+    let b1: u32 = buf[pos + 1u64].to_u32()
+    let b2: u32 = buf[pos + 2u64].to_u32()
+    let b3: u32 = buf[pos + 3u64].to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+/// Extracts up to `target_count` real decompressed chunk NBT payloads from an Anvil `.mca` file.
+pub fn extract_mca_chunks(mca_bytes: [u8], target_count: u64) -> Vec<Vec<u8>> {
+    let chunks = Vec.with_capacity<Vec<u8>>(target_count)
+    if mca_bytes.len() < 8192u64 {
+        return chunks
+    }
+    let opts = std.compress.deflate.Options {
+        max_out: 4_194_304u64,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+    }
+    let idx: u64 = 0u64
+    while idx < 1024u64 && chunks.len() < target_count {
+        let entry = read_u32_be(mca_bytes, idx * 4u64)
+        let sector_off: u64 = (entry >> 8u32).to_u64()
+        let sector_cnt: u64 = (entry & 0xffu32).to_u64()
+        if sector_off >= 2u64 && sector_cnt > 0u64 {
+            let byte_off = sector_off * 4096u64
+            if byte_off + 5u64 <= mca_bytes.len() {
+                let raw_len = read_u32_be(mca_bytes, byte_off).to_u64()
+                let comp_type = mca_bytes[byte_off + 4u64]
+                if raw_len > 1u64 && comp_type == 2u8 {
+                    let comp_start = byte_off + 5u64
+                    let comp_end = comp_start + (raw_len - 1u64)
+                    if comp_end <= mca_bytes.len() {
+                        let maybe_chunk = (try std.compress.deflate.inflate_zlib(mca_bytes[comp_start..comp_end], opts)).ok()
+                        if maybe_chunk is .Some(raw_chunk) {
+                            if raw_chunk.len() > 0u64 {
+                                chunks.push(move raw_chunk)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        idx = idx + 1u64
+    }
+    chunks
+}
+
+priv fn fmt_fixed2(scaled_x100: u64) -> str {
+    let whole = scaled_x100 / 100u64
+    let frac = scaled_x100 % 100u64
+    if frac < 10u64 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+priv fn verify_zlib_roundtrip(original: [u8], compressed: [u8]) -> bool {
+    let opts = std.compress.deflate.Options {
+        max_out: 4_194_304u64,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+    }
+    let decoded = (try std.compress.deflate.inflate_zlib(compressed, opts)).ok()
+    let .Some(out) = decoded else {
+        return false
+    }
+    if out.len() != original.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < original.len() {
+        if out[i] != original[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn bench_blood_level(
+    chunks: Vec<Vec<u8>>,
+    total_raw_bytes: u64,
+    level: u8,
+    iters: u64,
+) -> (u64, u64, u64) {
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let out = Vec.with_capacity<u8>(262_144u64)
+
+    // Warmup + verify roundtrip on all 64 chunks
+    let compressed_sum: u64 = 0u64
+    let c: u64 = 0u64
+    while c < chunks.len() {
+        out.clear()
+        let n = std.compress.deflate.deflate_zlib_level_with_scratch_into(
+            chunks[c].view_of(),
+            level,
+            mut scratch,
+            mut out,
+        )
+        assert verify_zlib_roundtrip(chunks[c].view_of(), out.view_of())
+        compressed_sum = compressed_sum + n
+        c = c + 1u64
+    }
+
+    let t0 = std.perf.now_ns()
+    let total_out: u64 = 0u64
+    let it: u64 = 0u64
+    while it < iters {
+        let j: u64 = 0u64
+        while j < chunks.len() {
+            out.clear()
+            let n = std.compress.deflate.deflate_zlib_level_with_scratch_into(
+                chunks[j].view_of(),
+                level,
+                mut scratch,
+                mut out,
+            )
+            total_out = total_out + n
+            j = j + 1u64
+        }
+        it = it + 1u64
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let _keep = total_out.black_box()
+    let total_in = total_raw_bytes * iters
+    // MB/s * 100 = (total_in * 100 * 1e9) / (elapsed_ns * 1e6) = (total_in * 100_000) / elapsed_ns
+    let mbps_x100 = if elapsed_ns > 0u64 { (total_in * 100_000u64) / elapsed_ns } else { 0u64 }
+    (mbps_x100, compressed_sum, elapsed_ns)
+}
+
+priv fn bench_libdeflate_level(
+    chunks: Vec<Vec<u8>>,
+    total_raw_bytes: u64,
+    level: i32,
+    iters: u64,
+) -> (u64, u64, u64) needs { Libdeflate } {
+    let handle = Libdeflate.alloc(level)
+    assert handle != 0u64
+    let out = std.bytes.Bytes.with_capacity(524_288u64)
+    out.resize(524_288u64, 0u8)
+
+    // Warmup + verify roundtrip on all 64 chunks
+    let compressed_sum: u64 = 0u64
+    let c: u64 = 0u64
+    while c < chunks.len() {
+        let bound = Libdeflate.zlib_bound(handle, chunks[c].len())
+        if bound > out.len() {
+            out.resize(bound, 0u8)
+        }
+        let n = Libdeflate.zlib_compress(handle, chunks[c].view_of(), mut out.slice_mut(0u64, out.len()))
+        assert n > 0u64
+        assert verify_zlib_roundtrip(chunks[c].view_of(), out.view_range(0u64, n))
+        compressed_sum = compressed_sum + n
+        c = c + 1u64
+    }
+
+    let t0 = std.perf.now_ns()
+    let total_out: u64 = 0u64
+    let it: u64 = 0u64
+    while it < iters {
+        let j: u64 = 0u64
+        while j < chunks.len() {
+            let n = Libdeflate.zlib_compress(handle, chunks[j].view_of(), mut out.slice_mut(0u64, out.len()))
+            total_out = total_out + n
+            j = j + 1u64
+        }
+        it = it + 1u64
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let _keep = total_out.black_box()
+    Libdeflate.free(handle)
+    let total_in = total_raw_bytes * iters
+    let mbps_x100 = if elapsed_ns > 0u64 { (total_in * 100_000u64) / elapsed_ns } else { 0u64 }
+    (mbps_x100, compressed_sum, elapsed_ns)
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let _ok: bool = try {
+        std.sys.Stdio.write_out("$s\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn run_bench() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, Libdeflate } {
+    let args = std.os.args()
+    if args.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: zlib_bench <path-to-region.mca> [iters]")
+        return 2u8
+    }
+    let mca_path = args[0].clone()
+    let iters: u64 = if args.len() >= 2u64 {
+        try {
+            std.num.parse_u64(args[1])?
+        } catch {
+            std.Malformed { .. } => 20u64,
+            std.Overflow { .. } => 20u64,
+        }
+    } else {
+        20u64
+    }
+
+    let mca_bytes = try {
+        std.sys.Fs.read(mca_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("zlib_bench: failed to read $mca_path")
+            return 1u8
+        },
+    }
+
+    let chunks = extract_mca_chunks(mca_bytes.view_of(), 64u64)
+    if chunks.len() == 0u64 {
+        std.sys.Stdio.eprintln("zlib_bench: found 0 zlib chunks in $mca_path")
+        return 1u8
+    }
+    let total_raw: u64 = 0u64
+    let i: u64 = 0u64
+    while i < chunks.len() {
+        total_raw = total_raw + chunks[i].len()
+        i = i + 1u64
+    }
+    let avg_chunk = total_raw / chunks.len()
+    println("DATASET mca=$mca_path chunks=${chunks.len()} total_raw_bytes=$total_raw avg_chunk_bytes=$avg_chunk iters=$iters")
+
+    let has_libdeflate = Libdeflate.available() == 1
+    println("LIBDEFLATE available=$has_libdeflate")
+
+    let levels: [u8; 3] = [1u8, 4u8, 6u8]
+    let li: u64 = 0u64
+    while li < levels.len() {
+        let lv = levels[li]
+        let (b_mbps, b_comp, b_ns) = bench_blood_level(chunks, total_raw, lv, iters)
+        let b_ratio_x100 = (b_comp * 10_000u64) / total_raw
+        let b_us_chunk = (b_ns / 1000u64) / (chunks.len() * iters)
+        println("BLOOD_STD    level=$lv  mb_s=${fmt_fixed2(b_mbps)}  ratio=${fmt_fixed2(b_ratio_x100)}%  comp_bytes=$b_comp  us_per_chunk=$b_us_chunk  elapsed_ms=${b_ns / 1_000_000u64}")
+
+        if has_libdeflate {
+            let (l_mbps, l_comp, l_ns) = bench_libdeflate_level(chunks, total_raw, lv.to_i32(), iters)
+            let l_ratio_x100 = (l_comp * 10_000u64) / total_raw
+            let l_us_chunk = (l_ns / 1000u64) / (chunks.len() * iters)
+            let speedup_x100 = if b_mbps > 0u64 { (l_mbps * 100u64) / b_mbps } else { 0u64 }
+            println("LIBDEFLATE   level=$lv  mb_s=${fmt_fixed2(l_mbps)}  ratio=${fmt_fixed2(l_ratio_x100)}%  comp_bytes=$l_comp  us_per_chunk=$l_us_chunk  elapsed_ms=${l_ns / 1_000_000u64}  speedup=${fmt_fixed2(speedup_x100)}x")
+        }
+        li = li + 1u64
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Libdeflate } {
+        run_bench()
+    }
+}
+
+test "roundtrip synthetic chunk with both std.compress.deflate and libdeflate" {
+    let raw = std.bytes.Bytes.with_capacity(4096u64)
+    let i: u64 = 0u64
+    while i < 4096u64 {
+        raw.push_byte(((i * 13u64 + (i / 64u64)) & 0x3fu64).to_u8())
+        i = i + 1u64
+    }
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let out = Vec.with_capacity<u8>(8192u64)
+    let n = std.compress.deflate.deflate_zlib_level_with_scratch_into(raw.view_of(), 4u8, mut scratch, mut out)
+    assert n > 0u64
+    assert verify_zlib_roundtrip(raw.view_of(), out.view_of())
+
+    provide { Libdeflate } {
+        if Libdeflate.available() == 1 {
+            let h = Libdeflate.alloc(4)
+            assert h != 0u64
+            let lout = std.bytes.Bytes.with_capacity(8192u64)
+            lout.resize(8192u64, 0u8)
+            let ln = Libdeflate.zlib_compress(h, raw.view_of(), mut lout.slice_mut(0u64, lout.len()))
+            assert ln > 0u64
+            assert verify_zlib_roundtrip(raw.view_of(), lout.view_range(0u64, ln))
+            Libdeflate.free(h)
+        }
+    }
+}

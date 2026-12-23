@@ -1,0 +1,128 @@
+namespace mc_server
+
+priv fn parse_cli() -> (str, u16, bool, i32) needs { std.sys.Env } {
+    let args = std.os.args()
+    let host = "127.0.0.1"
+    let port: u16 = 25565u16
+    let force_poll = false
+    let compress: i32 = 256
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--host" && i + 1u64 < args.len() {
+            host = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--port" && i + 1u64 < args.len() {
+            let p = try {
+                std.num.parse_u64(args[i + 1u64])?
+            } catch {
+                std.Malformed { .. } => 25565u64,
+                std.Overflow { .. } => 25565u64,
+            }
+            port = p.to_u16()
+            i = i + 2u64
+        } else if a == "--poll" {
+            force_poll = true
+            i = i + 1u64
+        } else if a == "--compress" && i + 1u64 < args.len() {
+            let c = try {
+                std.num.parse_i64(args[i + 1u64])?
+            } catch {
+                std.Malformed { .. } => 256i64,
+                std.Overflow { .. } => 256i64,
+            }
+            compress = c.to_i32()
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    (host, port, force_poll, compress)
+}
+
+priv fn run_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio } {
+    let (host, req_port, force_poll, compress) = parse_cli()
+    let ip = try {
+        std.sys.Ipv4Addr.parse(host)?
+    } catch {
+        std.Malformed { .. } => std.sys.Ipv4Addr.LOCALHOST,
+    }
+    let addr = std.sys.SocketAddr.V4 { ip, port: req_port }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 256 }
+    let listener = try {
+        std.sys.Net.listen(addr, opts)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("mc_server: failed to bind $host:$req_port")
+            return 1u8
+        },
+    }
+    let bound_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { .. } => req_port,
+    }
+
+    let shared = build_shared_payloads()
+
+    if !force_poll {
+        let maybe_ring: Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
+            .Some { value: nat } => std.sys.Uring.open(nat),
+            .None => Option.None,
+        }
+        match maybe_ring {
+            .Some { value: ring } => {
+                let cfg = ServerConfig {
+                    host: host.clone(),
+                    port: bound_port,
+                    compression_threshold: compress,
+                    motd: "MC Hyper Blood Spike 2 (io_uring)",
+                    max_players: 100,
+                    backend_name: "uring",
+                }
+                let _printed: bool = try {
+                    std.sys.Stdio.write_out("READY host=$host port=$bound_port backend=uring compress=$compress\n")?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                serve_uring(listener, move ring, cfg, shared)
+                std.sys.Net.close_quiet(move listener)
+                return 0u8
+            },
+            .None => (),
+        }
+    }
+
+    let cfg = ServerConfig {
+        host: host.clone(),
+        port: bound_port,
+        compression_threshold: compress,
+        motd: "MC Hyper Blood Spike 2 (poll)",
+        max_players: 100,
+        backend_name: "poll",
+    }
+    let _printed: bool = try {
+        std.sys.Stdio.write_out("READY host=$host port=$bound_port backend=poll compress=$compress\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let exit_code: u8 = try {
+        serve_poll(listener, cfg, shared)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("mc_server: poll loop failed")
+            1u8
+        },
+    }
+    std.sys.Net.close_quiet(move listener)
+    exit_code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_server()
+    }
+}
