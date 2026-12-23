@@ -1,0 +1,1144 @@
+/// Flat-arena owned binary NBT decoder (`NbtArena`) with SIMD-accelerated
+/// ASCII/MUTF-8 validation and big-endian array decoding (`u8x32` / `u8x16`).
+///
+/// Replaces per-compound/per-list/per-string heap allocations with:
+/// - One flat `Vec<ArenaNode>` pool (16 bytes/node, `Copy`, 4 nodes per cache line,
+///   with O(1) subtree skipping via `end_idx` stored in `val_off`)
+/// - One flat `Vec<u8>` owned byte slab holding all keys, validated UTF-8 strings,
+///   scalars, byte/int/long arrays, and packed primitive lists
+/// - One reusable iterative parser stack (zero recursion, zero per-chunk heap allocations
+///   when reused across chunks in `std.tasks.PoolTasks`).
+namespace anvil
+
+/// Sentinel node index indicating "no child / end of container".
+pub const ARENA_NONE: u32 = 0xFFFF_FFFFu32
+
+/// One compact 16-byte POD node inside an [[NbtArena]].
+///
+/// Layout by `tag`:
+/// - Scalars (`Byte`/`Short`/`Int`/`Long`/`Float`/`Double`):
+///   `val_off` = byte offset of big-endian scalar in `arena.slab`, `val_aux` = 0.
+/// - `String`: `val_off` = byte offset in `arena.slab` (validated UTF-8), `val_aux` = byte length.
+/// - `ByteArray`: `val_off` = byte offset in `arena.slab`, `val_aux` = byte count.
+/// - `IntArray` / `LongArray`: `val_off` = byte offset of big-endian elements in `arena.slab`, `val_aux` = element count.
+/// - `List` of fixed-width primitives (`Byte`..`Double`): `elem_type` = wire element tag,
+///   `val_off` = byte offset of packed big-endian elements in `arena.slab`, `val_aux` = element count (0 child nodes).
+/// - `Compound` or non-primitive `List`: `val_off` = `end_idx` (node index right after this
+///   container's entire subtree), `val_aux` = direct child / element count.
+@derive(Copy, Eq)
+pub struct ArenaNode {
+    pub tag: u8
+    pub elem_type: u8
+    pub key_len: u16
+    pub key_off: u32
+    pub val_off: u32
+    pub val_aux: u32
+}
+
+@derive(Copy)
+priv struct ArenaFrame {
+    priv node_idx: u32
+    priv count: u32
+    priv remaining: u32
+    priv kind: u8
+    priv elem_type: u8
+}
+
+priv const ARENA_FRAME_COMPOUND: u8 = 0u8
+priv const ARENA_FRAME_LIST: u8 = 1u8
+
+/// Flat-arena owned NBT document supporting zero-allocation reuse across chunks.
+pub struct NbtArena {
+    pub nodes: Vec<ArenaNode>
+    pub slab: Vec<u8>
+    priv stack: Vec<ArenaFrame>
+}
+
+/// Constructs an empty [[NbtArena]].
+pub fn NbtArena.new() -> NbtArena {
+    NbtArena {
+        nodes: [],
+        slab: [],
+        stack: [],
+    }
+}
+
+/// Constructs an [[NbtArena]] with pre-reserved node and byte slab capacities.
+pub fn NbtArena.with_capacity(node_cap: u64, slab_cap: u64) -> NbtArena {
+    NbtArena {
+        nodes: Vec.with_capacity<ArenaNode>(node_cap),
+        slab: Vec.with_capacity_u8(slab_cap),
+        stack: Vec.with_capacity<ArenaFrame>(32u64),
+    }
+}
+
+/// Clears all nodes and slab bytes while keeping allocated capacities for reuse.
+pub fn NbtArena.clear(mut a: NbtArena) {
+    a.nodes.clear()
+    a.slab.clear()
+    a.stack.clear()
+}
+
+/// Returns the number of nodes in the arena.
+pub fn NbtArena.len(a: NbtArena) -> u64 { a.nodes.len() }
+
+/// Returns `true` if the arena holds no decoded document.
+pub fn NbtArena.is_empty(a: NbtArena) -> bool { a.nodes.is_empty() }
+
+/// Returns the root compound node index (`0`).
+@inline
+pub fn NbtArena.root_idx(a: NbtArena) -> u32 {
+    let _ = a.nodes.len()
+    0u32
+}
+
+/// Returns `true` if a `TAG_LIST` element type is stored packed inline (no per-element nodes).
+@inline
+pub fn is_primitive_list_elem(elem_type: u8) -> bool {
+    elem_type >= TAG_BYTE && elem_type <= TAG_DOUBLE
+}
+
+/// Returns `true` if node `n` spans child nodes up to `n.val_off` (`end_idx`).
+@inline
+pub fn ArenaNode.is_container(n: ArenaNode) -> bool {
+    n.tag == TAG_COMPOUND || (n.tag == TAG_LIST && !is_primitive_list_elem(n.elem_type))
+}
+
+/// Byte size of a fixed-width scalar NBT tag (`Byte..=Double`), or `0` otherwise.
+@inline
+pub fn scalar_tag_size(tag_id: u8) -> u64 {
+    match tag_id {
+        1u8 => 1u64,
+        2u8 => 2u64,
+        3u8 => 4u64,
+        4u8 => 8u64,
+        5u8 => 4u64,
+        6u8 => 8u64,
+        _ => 0u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SIMD Helpers (checked index math + slice hoisting; NO @overflow(wrap)!)
+// ---------------------------------------------------------------------------
+
+/// Checks whether `bytes` contains only 7-bit ASCII (`0x00..=0x7F`) using AVX2 `u8x32` /
+/// SSE `u8x16` SIMD vectors with SWAR `u64` and scalar tails.
+pub fn is_ascii_simd(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    if n == 0u64 { return true }
+    if n <= 16u64 {
+        if n >= 8u64 {
+            let w0: u64 = std.bytes.load_u64_le(bytes, 0u64)
+            let w1: u64 = std.bytes.load_u64_le(bytes, n - 8u64)
+            return ((w0 | w1) & 0x8080_8080_8080_8080u64) == 0u64
+        }
+        let acc: u8 = 0u8
+        for i in 0u64..n { acc |= bytes[i] }
+        return (acc & 0x80u8) == 0u8
+    }
+    if n <= 32u64 {
+        let v0: simd<u8, 16> = std.simd.u8x16.load_slice(bytes, 0u64)
+        let v1: simd<u8, 16> = std.simd.u8x16.load_slice(bytes, n - 16u64)
+        return std.simd.u8x16.in_range(v0, 0u8, 127u8).all()
+            && std.simd.u8x16.in_range(v1, 0u8, 127u8).all()
+    }
+    let p: u64 = 0u64
+    let lim32: u64 = n - 32u64
+    while p <= lim32 {
+        let v: simd<u8, 32> = std.simd.u8x32.load_slice(bytes, p)
+        if !std.simd.u8x32.in_range(v, 0u8, 127u8).all() {
+            return false
+        }
+        p += 32u64
+    }
+    if p < n {
+        let tail: simd<u8, 32> = std.simd.u8x32.load_slice(bytes, lim32)
+        if !std.simd.u8x32.in_range(tail, 0u8, 127u8).all() {
+            return false
+        }
+    }
+    true
+}
+
+/// Zero-loop fast ASCII span check:
+/// - `1..=8` bytes (with 8B headroom): 1 masked `u64` load (3 instructions)
+/// - `9..=16` bytes: 2 overlapping `u64` loads (4 instructions)
+/// - `17..=32` bytes: 2 overlapping SSE `u8x16` loads
+/// - `> 32` bytes: AVX2 `u8x32` loop + overlapping tail
+@inline
+priv fn is_ascii_span(src: [u8], off: u64, len: u64) -> bool {
+    let src_len: u64 = src.len()
+    if len <= 8u64 {
+        if off + 8u64 <= src_len {
+            let shift: u64 = (8u64 - len) * 8u64
+            let mask: u64 = 0x8080_8080_8080_8080u64 >> shift
+            return (std.bytes.load_u64_le(src, off) & mask) == 0u64
+        }
+        let acc: u8 = 0u8
+        let p: u64 = off
+        let end: u64 = off + len
+        while p < end {
+            acc |= src[p]
+            p += 1u64
+        }
+        return (acc & 0x80u8) == 0u8
+    }
+    if len <= 16u64 {
+        let w0: u64 = std.bytes.load_u64_le(src, off)
+        let w1: u64 = std.bytes.load_u64_le(src, off + len - 8u64)
+        return ((w0 | w1) & 0x8080_8080_8080_8080u64) == 0u64
+    }
+    is_ascii_simd(src[off..off + len])
+}
+
+/// Byte-swaps packed big-endian 32-bit words from `src` into little-endian `dst`
+/// using AVX2 `u8x32.swizzle` (`vpshufb`, 8 ints/op) and SSE `u8x16.swizzle` (4 ints/op).
+pub fn bswap32_be_to_le_simd(src: [u8], mut dst: [u8]) {
+    let n: u64 = if src.len() < dst.len() { src.len() } else { dst.len() }
+    let aligned: u64 = n & (~3u64)
+    let p: u64 = 0u64
+    if aligned >= 32u64 {
+        let idx32: simd<u8, 32> = std.simd.u8x32.from_array([
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        ])
+        let lim32: u64 = aligned - 32u64
+        while p <= lim32 {
+            let v: simd<u8, 32> = std.simd.u8x32.load_slice(src, p)
+            let s: simd<u8, 32> = std.simd.u8x32.swizzle(v, idx32)
+            std.simd.u8x32.store_slice(s, mut dst, p)
+            p += 32u64
+        }
+    }
+    if p + 16u64 <= aligned {
+        let idx16: simd<u8, 16> = std.simd.u8x16.from_array([
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        ])
+        let v16: simd<u8, 16> = std.simd.u8x16.load_slice(src, p)
+        let s16: simd<u8, 16> = std.simd.u8x16.swizzle(v16, idx16)
+        std.simd.u8x16.store_slice(s16, mut dst, p)
+        p += 16u64
+    }
+    while p + 4u64 <= aligned {
+        let b0: u8 = src[p]
+        let b1: u8 = src[p + 1u64]
+        let b2: u8 = src[p + 2u64]
+        let b3: u8 = src[p + 3u64]
+        dst[p] = b3
+        dst[p + 1u64] = b2
+        dst[p + 2u64] = b1
+        dst[p + 3u64] = b0
+        p += 4u64
+    }
+}
+
+/// Byte-swaps packed big-endian 64-bit words from `src` into little-endian `dst`
+/// using AVX2 `u8x32.swizzle` (`vpshufb`, 4 longs/op) and SSE `u8x16.swizzle` (2 longs/op).
+pub fn bswap64_be_to_le_simd(src: [u8], mut dst: [u8]) {
+    let n: u64 = if src.len() < dst.len() { src.len() } else { dst.len() }
+    let aligned: u64 = n & (~7u64)
+    let p: u64 = 0u64
+    if aligned >= 32u64 {
+        let idx32: simd<u8, 32> = std.simd.u8x32.from_array([
+            7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8,
+            15u8, 14u8, 13u8, 12u8, 11u8, 10u8, 9u8, 8u8,
+            7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8,
+            15u8, 14u8, 13u8, 12u8, 11u8, 10u8, 9u8, 8u8,
+        ])
+        let lim32: u64 = aligned - 32u64
+        while p <= lim32 {
+            let v: simd<u8, 32> = std.simd.u8x32.load_slice(src, p)
+            let s: simd<u8, 32> = std.simd.u8x32.swizzle(v, idx32)
+            std.simd.u8x32.store_slice(s, mut dst, p)
+            p += 32u64
+        }
+    }
+    if p + 16u64 <= aligned {
+        let idx16: simd<u8, 16> = std.simd.u8x16.from_array([
+            7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8,
+            15u8, 14u8, 13u8, 12u8, 11u8, 10u8, 9u8, 8u8,
+        ])
+        let v16: simd<u8, 16> = std.simd.u8x16.load_slice(src, p)
+        let s16: simd<u8, 16> = std.simd.u8x16.swizzle(v16, idx16)
+        std.simd.u8x16.store_slice(s16, mut dst, p)
+        p += 16u64
+    }
+    while p + 8u64 <= aligned {
+        let b0: u8 = src[p]
+        let b1: u8 = src[p + 1u64]
+        let b2: u8 = src[p + 2u64]
+        let b3: u8 = src[p + 3u64]
+        let b4: u8 = src[p + 4u64]
+        let b5: u8 = src[p + 5u64]
+        let b6: u8 = src[p + 6u64]
+        let b7: u8 = src[p + 7u64]
+        dst[p] = b7
+        dst[p + 1u64] = b6
+        dst[p + 2u64] = b5
+        dst[p + 3u64] = b4
+        dst[p + 4u64] = b3
+        dst[p + 5u64] = b2
+        dst[p + 6u64] = b1
+        dst[p + 7u64] = b0
+        p += 8u64
+    }
+}
+
+/// Cold path: validates non-ASCII UTF-8 in place, or decodes Java Modified UTF-8
+/// (`0xC0 0x80` NUL and 6-byte CESU-8 surrogates) into the tail of `slab`.
+@cold
+priv fn resolve_non_ascii_mutf8(
+    src: [u8],
+    off: u64,
+    len: u64,
+    mut slab: Vec<u8>,
+) -> (u32, u32) fails { NbtError } {
+    let slice: [u8] = src[off..off + len]
+    if std.bytes.is_valid_utf8(slice) {
+        return (off.to_u32(), len.to_u32())
+    }
+    let decoded: str = decode_mutf8(slice)?
+    let db: [u8] = decoded
+    let new_off: u32 = slab.len().to_u32()
+    slab.push_bytes(db)
+    (new_off, db.len().to_u32())
+}
+
+@inline
+priv fn validate_or_decode_string(
+    src: [u8],
+    off: u64,
+    len: u64,
+    mut slab: Vec<u8>,
+) -> (u32, u32) fails { NbtError } {
+    if len == 0u64 || is_ascii_span(src, off, len) {
+        (off.to_u32(), len.to_u32())
+    } else {
+        resolve_non_ascii_mutf8(src, off, len, mut slab)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Iterative Flat-Arena Decoder
+// ---------------------------------------------------------------------------
+
+priv fn decode_arena_body(
+    src: [u8],
+    start_at: u64,
+    root_key_off: u32,
+    root_key_len: u16,
+    mut arena: NbtArena,
+) -> u64 fails { NbtError } {
+    let src_len: u64 = src.len()
+    let at: u64 = start_at
+
+    arena.nodes.push(ArenaNode {
+        tag: TAG_COMPOUND,
+        elem_type: 0u8,
+        key_len: root_key_len,
+        key_off: root_key_off,
+        val_off: 1u32,
+        val_aux: 0u32,
+    })
+
+    let cur_node: u32 = 0u32
+    let cur_count: u32 = 0u32
+    let cur_rem: u32 = 0u32
+    let cur_kind: u8 = ARENA_FRAME_COMPOUND
+    let cur_elem_type: u8 = 0u8
+
+    while true {
+        let tag_id: u8 = 0u8
+        let key_off: u32 = 0u32
+        let key_len: u16 = 0u16
+
+        if cur_kind == ARENA_FRAME_COMPOUND {
+            if at >= src_len { fail .Truncated }
+            tag_id = src[at]
+            at += 1u64
+            if tag_id == TAG_END {
+                let end_idx: u32 = arena.nodes.len().to_u32()
+                let n_i: u64 = cur_node.to_u64()
+                arena.nodes[n_i].val_off = end_idx
+                arena.nodes[n_i].val_aux = cur_count
+                if arena.stack.is_empty() {
+                    break
+                }
+                let parent = arena.stack.pop() catch {
+                    std.NotFound { .. } => break,
+                }
+                cur_node = parent.node_idx
+                cur_count = parent.count
+                cur_rem = parent.remaining
+                cur_kind = parent.kind
+                cur_elem_type = parent.elem_type
+                continue
+            }
+            if at + 2u64 > src_len { fail .Truncated }
+            let klen: u64 = std.bytes.load_u16_be(src, at).to_u64()
+            at += 2u64
+            if at + klen > src_len { fail .Truncated }
+            let (rk_off, rk_len) = validate_or_decode_string(src, at, klen, mut arena.slab)?
+            key_off = rk_off
+            key_len = rk_len.to_u16()
+            at += klen
+            cur_count += 1u32
+        } else {
+            if cur_rem == 0u32 {
+                let end_idx: u32 = arena.nodes.len().to_u32()
+                arena.nodes[cur_node.to_u64()].val_off = end_idx
+                if arena.stack.is_empty() {
+                    break
+                }
+                let parent = arena.stack.pop() catch {
+                    std.NotFound { .. } => break,
+                }
+                cur_node = parent.node_idx
+                cur_count = parent.count
+                cur_rem = parent.remaining
+                cur_kind = parent.kind
+                cur_elem_type = parent.elem_type
+                continue
+            }
+            cur_rem -= 1u32
+            tag_id = cur_elem_type
+        }
+
+        match tag_id {
+            1u8 => {
+                if at + 1u64 > src_len { fail .Truncated }
+                arena.nodes.push(ArenaNode {
+                    tag: TAG_BYTE,
+                    elem_type: 0u8,
+                    key_len,
+                    key_off,
+                    val_off: at.to_u32(),
+                    val_aux: 0u32,
+                })
+                at += 1u64
+            },
+            2u8 => {
+                if at + 2u64 > src_len { fail .Truncated }
+                arena.nodes.push(ArenaNode {
+                    tag: TAG_SHORT,
+                    elem_type: 0u8,
+                    key_len,
+                    key_off,
+                    val_off: at.to_u32(),
+                    val_aux: 0u32,
+                })
+                at += 2u64
+            },
+            3u8 => {
+                if at + 4u64 > src_len { fail .Truncated }
+                arena.nodes.push(ArenaNode {
+                    tag: TAG_INT,
+                    elem_type: 0u8,
+                    key_len,
+                    key_off,
+                    val_off: at.to_u32(),
+                    val_aux: 0u32,
+                })
+                at += 4u64
+            },
+            4u8 => {
+                if at + 8u64 > src_len { fail .Truncated }
+                arena.nodes.push(ArenaNode {
+                    tag: TAG_LONG,
+                    elem_type: 0u8,
+                    key_len,
+                    key_off,
+                    val_off: at.to_u32(),
+                    val_aux: 0u32,
+                })
+                at += 8u64
+            },
+            5u8 => {
+                if at + 4u64 > src_len { fail .Truncated }
+                arena.nodes.push(ArenaNode {
+                    tag: TAG_FLOAT,
+                    elem_type: 0u8,
+                    key_len,
+                    key_off,
+                    val_off: at.to_u32(),
+                    val_aux: 0u32,
+                })
+                at += 4u64
+            },
+            6u8 => {
+                if at + 8u64 > src_len { fail .Truncated }
+                arena.nodes.push(ArenaNode {
+                    tag: TAG_DOUBLE,
+                    elem_type: 0u8,
+                    key_len,
+                    key_off,
+                    val_off: at.to_u32(),
+                    val_aux: 0u32,
+                })
+                at += 8u64
+            },
+            7u8 => {
+                if at + 4u64 > src_len { fail .Truncated }
+                let raw_len: i32 = std.bytes.load_i32_be(src, at)
+                at += 4u64
+                if raw_len < 0i32 { fail .InvalidLength { len: raw_len } }
+                let count: u64 = raw_len.to_u64()
+                if at + count > src_len { fail .Truncated }
+                arena.nodes.push(ArenaNode {
+                    tag: TAG_BYTE_ARRAY,
+                    elem_type: 0u8,
+                    key_len,
+                    key_off,
+                    val_off: at.to_u32(),
+                    val_aux: count.to_u32(),
+                })
+                at += count
+            },
+            8u8 => {
+                if at + 2u64 > src_len { fail .Truncated }
+                let slen: u64 = std.bytes.load_u16_be(src, at).to_u64()
+                at += 2u64
+                if at + slen > src_len { fail .Truncated }
+                let (s_off, s_len) = validate_or_decode_string(src, at, slen, mut arena.slab)?
+                at += slen
+                arena.nodes.push(ArenaNode {
+                    tag: TAG_STRING,
+                    elem_type: 0u8,
+                    key_len,
+                    key_off,
+                    val_off: s_off,
+                    val_aux: s_len,
+                })
+            },
+            9u8 => {
+                if arena.stack.len() >= MAX_NBT_DEPTH { fail .DepthLimit }
+                if at + 5u64 > src_len { fail .Truncated }
+                let et: u8 = src[at]
+                at += 1u64
+                if et > TAG_LONG_ARRAY { fail .InvalidTag { id: et } }
+                let raw_len: i32 = std.bytes.load_i32_be(src, at)
+                at += 4u64
+                if raw_len < 0i32 { fail .InvalidLength { len: raw_len } }
+                let count: u64 = raw_len.to_u64()
+                if count == 0u64 {
+                    let end_idx: u32 = (arena.nodes.len() + 1u64).to_u32()
+                    arena.nodes.push(ArenaNode {
+                        tag: TAG_LIST,
+                        elem_type: et,
+                        key_len,
+                        key_off,
+                        val_off: end_idx,
+                        val_aux: 0u32,
+                    })
+                } else if et == TAG_END {
+                    fail .InvalidTag { id: TAG_END }
+                } else if is_primitive_list_elem(et) {
+                    let byte_len: u64 = count * scalar_tag_size(et)
+                    if at + byte_len > src_len { fail .Truncated }
+                    arena.nodes.push(ArenaNode {
+                        tag: TAG_LIST,
+                        elem_type: et,
+                        key_len,
+                        key_off,
+                        val_off: at.to_u32(),
+                        val_aux: count.to_u32(),
+                    })
+                    at += byte_len
+                } else if et == TAG_STRING {
+                    if count > src_len - at { fail .Truncated }
+                    let hdr_idx: u64 = arena.nodes.len()
+                    arena.nodes.push(ArenaNode {
+                        tag: TAG_LIST,
+                        elem_type: TAG_STRING,
+                        key_len,
+                        key_off,
+                        val_off: 0u32,
+                        val_aux: count.to_u32(),
+                    })
+                    for _ in 0u64..count {
+                        if at + 2u64 > src_len { fail .Truncated }
+                        let slen: u64 = std.bytes.load_u16_be(src, at).to_u64()
+                        at += 2u64
+                        if at + slen > src_len { fail .Truncated }
+                        let (s_off, s_len) = validate_or_decode_string(src, at, slen, mut arena.slab)?
+                        at += slen
+                        arena.nodes.push(ArenaNode {
+                            tag: TAG_STRING,
+                            elem_type: 0u8,
+                            key_len: 0u16,
+                            key_off: 0u32,
+                            val_off: s_off,
+                            val_aux: s_len,
+                        })
+                    }
+                    arena.nodes[hdr_idx].val_off = arena.nodes.len().to_u32()
+                } else {
+                    if count > src_len - at { fail .Truncated }
+                    let idx: u32 = arena.nodes.len().to_u32()
+                    arena.nodes.push(ArenaNode {
+                        tag: TAG_LIST,
+                        elem_type: et,
+                        key_len,
+                        key_off,
+                        val_off: idx + 1u32,
+                        val_aux: count.to_u32(),
+                    })
+                    arena.stack.push(ArenaFrame {
+                        node_idx: cur_node,
+                        count: cur_count,
+                        remaining: cur_rem,
+                        kind: cur_kind,
+                        elem_type: cur_elem_type,
+                    })
+                    cur_node = idx
+                    cur_count = count.to_u32()
+                    cur_rem = count.to_u32()
+                    cur_kind = ARENA_FRAME_LIST
+                    cur_elem_type = et
+                }
+            },
+            10u8 => {
+                if at < src_len && src[at] == TAG_END {
+                    if arena.stack.len() >= MAX_NBT_DEPTH { fail .DepthLimit }
+                    at += 1u64
+                    let end_idx: u32 = (arena.nodes.len() + 1u64).to_u32()
+                    arena.nodes.push(ArenaNode {
+                        tag: TAG_COMPOUND,
+                        elem_type: 0u8,
+                        key_len,
+                        key_off,
+                        val_off: end_idx,
+                        val_aux: 0u32,
+                    })
+                } else {
+                    if arena.stack.len() >= MAX_NBT_DEPTH { fail .DepthLimit }
+                    let idx: u32 = arena.nodes.len().to_u32()
+                    arena.nodes.push(ArenaNode {
+                        tag: TAG_COMPOUND,
+                        elem_type: 0u8,
+                        key_len,
+                        key_off,
+                        val_off: idx + 1u32,
+                        val_aux: 0u32,
+                    })
+                    arena.stack.push(ArenaFrame {
+                        node_idx: cur_node,
+                        count: cur_count,
+                        remaining: cur_rem,
+                        kind: cur_kind,
+                        elem_type: cur_elem_type,
+                    })
+                    cur_node = idx
+                    cur_count = 0u32
+                    cur_rem = 0u32
+                    cur_kind = ARENA_FRAME_COMPOUND
+                    cur_elem_type = 0u8
+                }
+            },
+            11u8 => {
+                if at + 4u64 > src_len { fail .Truncated }
+                let raw_len: i32 = std.bytes.load_i32_be(src, at)
+                at += 4u64
+                if raw_len < 0i32 { fail .InvalidLength { len: raw_len } }
+                let count: u64 = raw_len.to_u64()
+                let byte_len: u64 = count * 4u64
+                if at + byte_len > src_len { fail .Truncated }
+                arena.nodes.push(ArenaNode {
+                    tag: TAG_INT_ARRAY,
+                    elem_type: 0u8,
+                    key_len,
+                    key_off,
+                    val_off: at.to_u32(),
+                    val_aux: count.to_u32(),
+                })
+                at += byte_len
+            },
+            12u8 => {
+                if at + 4u64 > src_len { fail .Truncated }
+                let raw_len: i32 = std.bytes.load_i32_be(src, at)
+                at += 4u64
+                if raw_len < 0i32 { fail .InvalidLength { len: raw_len } }
+                let count: u64 = raw_len.to_u64()
+                let byte_len: u64 = count * 8u64
+                if at + byte_len > src_len { fail .Truncated }
+                arena.nodes.push(ArenaNode {
+                    tag: TAG_LONG_ARRAY,
+                    elem_type: 0u8,
+                    key_len,
+                    key_off,
+                    val_off: at.to_u32(),
+                    val_aux: count.to_u32(),
+                })
+                at += byte_len
+            },
+            _ => fail .InvalidTag { id: tag_id },
+        }
+    }
+
+    at
+}
+
+/// Decodes a standard named-root binary NBT document into a reusable [[NbtArena]],
+/// rejecting trailing bytes. Zero heap allocations after the arena's capacities warm up.
+pub fn decode_nbt_arena_into(src: [u8], mut arena: NbtArena) fails { NbtError } {
+    arena.clear()
+    let src_len: u64 = src.len()
+    if src_len == 0u64 { fail .Truncated }
+    let root_id: u8 = src[0u64]
+    if root_id != TAG_COMPOUND { fail .RootNotCompound { id: root_id } }
+    if src_len < 3u64 { fail .Truncated }
+    let name_len: u64 = std.bytes.load_u16_be(src, 1u64).to_u64()
+    if 3u64 + name_len > src_len { fail .Truncated }
+
+    if arena.slab.cap() < src_len {
+        arena.slab.reserve_u8(src_len)
+    }
+    let est_nodes: u64 = src_len / 32u64 + 64u64
+    if arena.nodes.cap() < est_nodes {
+        arena.nodes.reserve(est_nodes)
+    }
+    arena.slab.push_bytes(src)
+
+    let (rk_off, rk_len) = validate_or_decode_string(src, 3u64, name_len, mut arena.slab)?
+    let consumed: u64 = decode_arena_body(src, 3u64 + name_len, rk_off, rk_len.to_u16(), mut arena)?
+    if consumed != src_len {
+        fail .TrailingBytes { count: src_len - consumed }
+    }
+}
+
+/// Decodes a standard named-root binary NBT document into a freshly allocated [[NbtArena]].
+pub fn decode_nbt_arena(src: [u8]) -> NbtArena fails { NbtError } {
+    let arena = NbtArena.with_capacity(src.len() / 32u64 + 64u64, src.len())
+    decode_nbt_arena_into(src, mut arena)?
+    arena
+}
+
+/// Decodes a 1.20.2+ / 1.21.1 anonymous network NBT compound prefix into `arena`,
+/// returning bytes consumed.
+pub fn decode_network_nbt_arena_prefix_into(src: [u8], mut arena: NbtArena) -> u64 fails { NbtError } {
+    arena.clear()
+    let src_len: u64 = src.len()
+    if src_len == 0u64 { fail .Truncated }
+    let root_id: u8 = src[0u64]
+    if root_id != TAG_COMPOUND { fail .RootNotCompound { id: root_id } }
+    if arena.slab.cap() < src_len {
+        arena.slab.reserve_u8(src_len)
+    }
+    let est_nodes: u64 = src_len / 32u64 + 64u64
+    if arena.nodes.cap() < est_nodes {
+        arena.nodes.reserve(est_nodes)
+    }
+    arena.slab.push_bytes(src)
+    decode_arena_body(src, 1u64, 0u32, 0u16, mut arena)?
+}
+
+// ---------------------------------------------------------------------------
+// Arena Navigation & Typed Accessors
+// ---------------------------------------------------------------------------
+
+/// Returns the owned UTF-8 key bytes of node `idx` (empty for list items or unnamed root).
+@inline
+pub fn NbtArena.key_bytes(a: NbtArena, idx: u32) -> [u8] {
+    let n = a.nodes[idx.to_u64()]
+    let off: u64 = n.key_off.to_u64()
+    a.slab.view_of()[off..off + n.key_len.to_u64()]
+}
+
+/// Returns the first direct child node index of a `Compound` or non-primitive `List`,
+/// or `ARENA_NONE` if empty.
+@inline
+pub fn NbtArena.first_child(a: NbtArena, idx: u32) -> u32 {
+    let end: u32 = a.nodes[idx.to_u64()].val_off
+    if idx + 1u32 < end { idx + 1u32 } else { ARENA_NONE }
+}
+
+/// Returns the node index immediately after the subtree of a `Compound` or non-primitive `List`.
+@inline
+pub fn NbtArena.end_idx(a: NbtArena, idx: u32) -> u32 {
+    a.nodes[idx.to_u64()].val_off
+}
+
+/// Returns the next sibling index after node `idx` in O(1) using `end_idx` for containers.
+@inline
+pub fn NbtArena.next_sibling(a: NbtArena, idx: u32) -> u32 {
+    let n = a.nodes[idx.to_u64()]
+    if n.is_container() { n.val_off } else { idx + 1u32 }
+}
+
+/// Returns the child count (for `Compound`) or element count (for `List` / arrays).
+@inline
+pub fn NbtArena.count(a: NbtArena, idx: u32) -> u64 {
+    a.nodes[idx.to_u64()].val_aux.to_u64()
+}
+
+/// Finds the first direct child of compound `comp_idx` whose key equals `key` bytes,
+/// jumping nested subtrees in O(1) via `end_idx`.
+pub fn NbtArena.find_child(a: NbtArena, comp_idx: u32, key: [u8]) -> Option<u32> {
+    let target_len: u64 = key.len()
+    if target_len > 65_535u64 { return .None }
+    let target_len16: u16 = target_len.to_u16()
+    let slab: [u8] = a.slab.view_of()
+    let nodes: [ArenaNode] = a.nodes.view_of()
+    let end: u32 = nodes[comp_idx.to_u64()].val_off
+    let cur: u32 = comp_idx + 1u32
+    while cur < end {
+        let node = nodes[cur.to_u64()]
+        if node.key_len == target_len16 {
+            let off: u64 = node.key_off.to_u64()
+            if std.bytes.eq(slab[off..off + target_len], key) {
+                return .Some(cur)
+            }
+        }
+        cur = if node.is_container() { node.val_off } else { cur + 1u32 }
+    }
+    .None
+}
+
+/// Finds the first direct child of compound `comp_idx` named `key`.
+@inline
+pub fn NbtArena.find_child_str(a: NbtArena, comp_idx: u32, key: str) -> Option<u32> {
+    let kb: [u8] = key
+    a.find_child(comp_idx, kb)
+}
+
+@inline pub fn NbtArena.as_i8(a: NbtArena, idx: u32) -> i8 {
+    a.slab[a.nodes[idx.to_u64()].val_off.to_u64()].to_i8()
+}
+@inline pub fn NbtArena.as_i16(a: NbtArena, idx: u32) -> i16 {
+    std.bytes.load_i16_be(a.slab.view_of(), a.nodes[idx.to_u64()].val_off.to_u64())
+}
+@inline pub fn NbtArena.as_i32(a: NbtArena, idx: u32) -> i32 {
+    std.bytes.load_i32_be(a.slab.view_of(), a.nodes[idx.to_u64()].val_off.to_u64())
+}
+@inline pub fn NbtArena.as_i64(a: NbtArena, idx: u32) -> i64 {
+    std.bytes.load_i64_be(a.slab.view_of(), a.nodes[idx.to_u64()].val_off.to_u64())
+}
+@inline pub fn NbtArena.as_f32(a: NbtArena, idx: u32) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_be(a.slab.view_of(), a.nodes[idx.to_u64()].val_off.to_u64()))
+}
+@inline pub fn NbtArena.as_f64(a: NbtArena, idx: u32) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_be(a.slab.view_of(), a.nodes[idx.to_u64()].val_off.to_u64()))
+}
+
+/// Returns the owned validated UTF-8 bytes of a `TAG_STRING` node.
+@inline
+pub fn NbtArena.str_bytes(a: NbtArena, idx: u32) -> [u8] {
+    let n = a.nodes[idx.to_u64()]
+    let off: u64 = n.val_off.to_u64()
+    a.slab.view_of()[off..off + n.val_aux.to_u64()]
+}
+
+/// Returns an owned `str` copy of a `TAG_STRING` node.
+pub fn NbtArena.str_value(a: NbtArena, idx: u32) -> str fails { NbtError } {
+    std.text.from_utf8_slice(a.str_bytes(idx)) catch {
+        std.Malformed { .. } => fail .InvalidUtf8,
+    }
+}
+
+/// Returns the raw byte slice of a `TAG_BYTE_ARRAY` node.
+@inline
+pub fn NbtArena.byte_array_bytes(a: NbtArena, idx: u32) -> [u8] {
+    let n = a.nodes[idx.to_u64()]
+    let off: u64 = n.val_off.to_u64()
+    a.slab.view_of()[off..off + n.val_aux.to_u64()]
+}
+
+/// Returns element `i` of a `TAG_INT_ARRAY` node.
+@inline
+pub fn NbtArena.int_at(a: NbtArena, idx: u32, i: u64) -> i32 {
+    let off: u64 = a.nodes[idx.to_u64()].val_off.to_u64() + i * 4u64
+    std.bytes.load_i32_be(a.slab.view_of(), off)
+}
+
+/// Returns element `i` of a `TAG_LONG_ARRAY` node.
+@inline
+pub fn NbtArena.long_at(a: NbtArena, idx: u32, i: u64) -> i64 {
+    let off: u64 = a.nodes[idx.to_u64()].val_off.to_u64() + i * 8u64
+    std.bytes.load_i64_be(a.slab.view_of(), off)
+}
+
+/// Decodes a `TAG_INT_ARRAY` node into little-endian bytes inside `dst_bytes` using AVX2 SIMD swizzle.
+pub fn NbtArena.decode_int_array_le_bytes(a: NbtArena, idx: u32, mut dst_bytes: Vec<u8>) {
+    let n = a.nodes[idx.to_u64()]
+    let off: u64 = n.val_off.to_u64()
+    let byte_len: u64 = n.val_aux.to_u64() * 4u64
+    dst_bytes.clear()
+    dst_bytes.resize_u8(byte_len, 0u8)
+    let src_slice: [u8] = a.slab.view_of()[off..off + byte_len]
+    bswap32_be_to_le_simd(src_slice, mut dst_bytes.slice_mut(0u64, byte_len))
+}
+
+/// Decodes a `TAG_LONG_ARRAY` node into little-endian bytes inside `dst_bytes` using AVX2 SIMD swizzle.
+pub fn NbtArena.decode_long_array_le_bytes(a: NbtArena, idx: u32, mut dst_bytes: Vec<u8>) {
+    let n = a.nodes[idx.to_u64()]
+    let off: u64 = n.val_off.to_u64()
+    let byte_len: u64 = n.val_aux.to_u64() * 8u64
+    dst_bytes.clear()
+    dst_bytes.resize_u8(byte_len, 0u8)
+    let src_slice: [u8] = a.slab.view_of()[off..off + byte_len]
+    bswap64_be_to_le_simd(src_slice, mut dst_bytes.slice_mut(0u64, byte_len))
+}
+
+/// Decodes a `TAG_INT_ARRAY` node into native `Vec<i32>`.
+pub fn NbtArena.copy_int_array_into(a: NbtArena, idx: u32, mut out: Vec<i32>) {
+    let n = a.nodes[idx.to_u64()]
+    let off: u64 = n.val_off.to_u64()
+    let count: u64 = n.val_aux.to_u64()
+    out.clear()
+    out.reserve(count)
+    let byte_len: u64 = count * 4u64
+    let slice: [u8] = a.slab.view_of()[off..off + byte_len]
+    let pos: u64 = 0u64
+    while pos + 16u64 <= byte_len {
+        out.push(std.bytes.load_i32_be(slice, pos))
+        out.push(std.bytes.load_i32_be(slice, pos + 4u64))
+        out.push(std.bytes.load_i32_be(slice, pos + 8u64))
+        out.push(std.bytes.load_i32_be(slice, pos + 12u64))
+        pos += 16u64
+    }
+    while pos + 4u64 <= byte_len {
+        out.push(std.bytes.load_i32_be(slice, pos))
+        pos += 4u64
+    }
+}
+
+/// Decodes a `TAG_LONG_ARRAY` node into native `Vec<i64>`.
+pub fn NbtArena.copy_long_array_into(a: NbtArena, idx: u32, mut out: Vec<i64>) {
+    let n = a.nodes[idx.to_u64()]
+    let off: u64 = n.val_off.to_u64()
+    let count: u64 = n.val_aux.to_u64()
+    out.clear()
+    out.reserve(count)
+    let byte_len: u64 = count * 8u64
+    let slice: [u8] = a.slab.view_of()[off..off + byte_len]
+    let pos: u64 = 0u64
+    while pos + 32u64 <= byte_len {
+        out.push(std.bytes.load_i64_be(slice, pos))
+        out.push(std.bytes.load_i64_be(slice, pos + 8u64))
+        out.push(std.bytes.load_i64_be(slice, pos + 16u64))
+        out.push(std.bytes.load_i64_be(slice, pos + 24u64))
+        pos += 32u64
+    }
+    while pos + 8u64 <= byte_len {
+        out.push(std.bytes.load_i64_be(slice, pos))
+        pos += 8u64
+    }
+}
+
+/// Returns element `i` of a packed primitive `TAG_LIST`.
+@inline pub fn NbtArena.list_i8_at(a: NbtArena, idx: u32, i: u64) -> i8 {
+    a.slab[a.nodes[idx.to_u64()].val_off.to_u64() + i].to_i8()
+}
+@inline pub fn NbtArena.list_i16_at(a: NbtArena, idx: u32, i: u64) -> i16 {
+    std.bytes.load_i16_be(a.slab.view_of(), a.nodes[idx.to_u64()].val_off.to_u64() + i * 2u64)
+}
+@inline pub fn NbtArena.list_i32_at(a: NbtArena, idx: u32, i: u64) -> i32 {
+    std.bytes.load_i32_be(a.slab.view_of(), a.nodes[idx.to_u64()].val_off.to_u64() + i * 4u64)
+}
+@inline pub fn NbtArena.list_i64_at(a: NbtArena, idx: u32, i: u64) -> i64 {
+    std.bytes.load_i64_be(a.slab.view_of(), a.nodes[idx.to_u64()].val_off.to_u64() + i * 8u64)
+}
+@inline pub fn NbtArena.list_f32_at(a: NbtArena, idx: u32, i: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_be(a.slab.view_of(), a.nodes[idx.to_u64()].val_off.to_u64() + i * 4u64))
+}
+@inline pub fn NbtArena.list_f64_at(a: NbtArena, idx: u32, i: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_be(a.slab.view_of(), a.nodes[idx.to_u64()].val_off.to_u64() + i * 8u64))
+}
+
+// ---------------------------------------------------------------------------
+// Conversion to Owned NbtRoot & Bit-Exact Wire Encoder
+// ---------------------------------------------------------------------------
+
+priv fn arena_node_to_tag(a: NbtArena, idx: u32) -> NbtTag fails { NbtError } {
+    let n = a.nodes[idx.to_u64()]
+    if n.tag == TAG_BYTE {
+        .Byte { v: a.as_i8(idx) }
+    } else if n.tag == TAG_SHORT {
+        .Short { v: a.as_i16(idx) }
+    } else if n.tag == TAG_INT {
+        .Int { v: a.as_i32(idx) }
+    } else if n.tag == TAG_LONG {
+        .Long { v: a.as_i64(idx) }
+    } else if n.tag == TAG_FLOAT {
+        .Float { v: a.as_f32(idx) }
+    } else if n.tag == TAG_DOUBLE {
+        .Double { v: a.as_f64(idx) }
+    } else if n.tag == TAG_BYTE_ARRAY {
+        let raw: [u8] = a.byte_array_bytes(idx)
+        let items: Vec<i8> = Vec.with_capacity<i8>(raw.len())
+        for i in 0u64..raw.len() { items.push(raw[i].to_i8()) }
+        .ByteArray { items: move items }
+    } else if n.tag == TAG_STRING {
+        .String { v: a.str_value(idx)? }
+    } else if n.tag == TAG_INT_ARRAY {
+        let items: Vec<i32> = Vec.with_capacity<i32>(n.val_aux.to_u64())
+        a.copy_int_array_into(idx, mut items)
+        .IntArray { items: move items }
+    } else if n.tag == TAG_LONG_ARRAY {
+        let items: Vec<i64> = Vec.with_capacity<i64>(n.val_aux.to_u64())
+        a.copy_long_array_into(idx, mut items)
+        .LongArray { items: move items }
+    } else if n.tag == TAG_LIST {
+        let count: u64 = n.val_aux.to_u64()
+        let items: Vec<NbtTag> = Vec.with_capacity<NbtTag>(count)
+        if is_primitive_list_elem(n.elem_type) {
+            for i in 0u64..count {
+                if n.elem_type == TAG_BYTE {
+                    items.push(.Byte { v: a.list_i8_at(idx, i) })
+                } else if n.elem_type == TAG_SHORT {
+                    items.push(.Short { v: a.list_i16_at(idx, i) })
+                } else if n.elem_type == TAG_INT {
+                    items.push(.Int { v: a.list_i32_at(idx, i) })
+                } else if n.elem_type == TAG_LONG {
+                    items.push(.Long { v: a.list_i64_at(idx, i) })
+                } else if n.elem_type == TAG_FLOAT {
+                    items.push(.Float { v: a.list_f32_at(idx, i) })
+                } else {
+                    items.push(.Double { v: a.list_f64_at(idx, i) })
+                }
+            }
+        } else {
+            let cur: u32 = idx + 1u32
+            let end: u32 = n.val_off
+            while cur < end {
+                items.push(arena_node_to_tag(a, cur)?)
+                cur = a.next_sibling(cur)
+            }
+        }
+        .List { list: NbtList { element_type: n.elem_type, items: move items } }
+    } else if n.tag == TAG_COMPOUND {
+        let entries: Vec<NbtEntry> = Vec.with_capacity<NbtEntry>(n.val_aux.to_u64())
+        let cur: u32 = idx + 1u32
+        let end: u32 = n.val_off
+        while cur < end {
+            let key: str = std.text.from_utf8_slice(a.key_bytes(cur)) catch {
+                std.Malformed { .. } => fail .InvalidUtf8,
+            }
+            let tag: NbtTag = arena_node_to_tag(a, cur)?
+            entries.push(move NbtEntry { name: move key, tag: move tag })
+            cur = a.next_sibling(cur)
+        }
+        .Compound { compound: NbtCompound { entries: move entries } }
+    } else {
+        .End
+    }
+}
+
+/// Converts an [[NbtArena]] into the existing tree-based [[NbtRoot]] representation.
+pub fn NbtArena.to_nbt_root(a: NbtArena) -> NbtRoot fails { NbtError } {
+    if a.nodes.is_empty() { fail .Truncated }
+    let root_name: str = std.text.from_utf8_slice(a.key_bytes(0u32)) catch {
+        std.Malformed { .. } => fail .InvalidUtf8,
+    }
+    let root_tag = arena_node_to_tag(a, 0u32)?
+    let .Compound { compound } = root_tag else { fail .RootNotCompound { id: a.nodes[0u64].tag } }
+    NbtRoot { name: move root_name, value: move compound }
+}
+
+priv fn write_arena_mutf8_bytes(sb: [u8], mut out: Vec<u8>) {
+    let needs_escape: bool = for i in 0u64..sb.len() {
+        let b: u8 = sb[i]
+        if b == 0u8 || b >= 0xF0u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_escape {
+        out.push_u16_be(sb.len().to_u16())
+        out.push_bytes(sb)
+        return
+    }
+    let tmp: Vec<u8> = Vec.with_capacity_u8(sb.len() + 8u64)
+    let n: u64 = sb.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = sb[i]
+        if b0 == 0u8 {
+            tmp.push(0xC0u8)
+            tmp.push(0x80u8)
+            i += 1u64
+        } else if b0 < 0xF0u8 {
+            tmp.push(b0)
+            i += 1u64
+        } else {
+            let b1: u8 = sb[i + 1u64]
+            let b2: u8 = sb[i + 2u64]
+            let b3: u8 = sb[i + 3u64]
+            let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                | (b3 & 0x3Fu8).to_u32()
+            let adj: u32 = cp - 0x10000u32
+            let hi: u32 = 0xD800u32 + (adj >> 10u32)
+            let lo: u32 = 0xDC00u32 + (adj & 0x3FFu32)
+            tmp.push((0xE0u32 | (hi >> 12u32)).to_u8())
+            tmp.push((0x80u32 | ((hi >> 6u32) & 0x3Fu32)).to_u8())
+            tmp.push((0x80u32 | (hi & 0x3Fu32)).to_u8())
+            tmp.push((0xE0u32 | (lo >> 12u32)).to_u8())
+            tmp.push((0x80u32 | ((lo >> 6u32) & 0x3Fu32)).to_u8())
+            tmp.push((0x80u32 | (lo & 0x3Fu32)).to_u8())
+            i += 4u64
+        }
+    }
+    out.push_u16_be(tmp.len().to_u16())
+    out.push_bytes(tmp.view_of())
+}
+
+priv fn write_arena_payload(a: NbtArena, idx: u32, mut out: Vec<u8>) {
+    let n = a.nodes[idx.to_u64()]
+    let slab: [u8] = a.slab.view_of()
+    let off: u64 = n.val_off.to_u64()
+    if n.tag >= TAG_BYTE && n.tag <= TAG_DOUBLE {
+        out.push_bytes(slab[off..off + scalar_tag_size(n.tag)])
+    } else if n.tag == TAG_BYTE_ARRAY {
+        out.push_u32_be(n.val_aux)
+        out.push_bytes(slab[off..off + n.val_aux.to_u64()])
+    } else if n.tag == TAG_STRING {
+        write_arena_mutf8_bytes(slab[off..off + n.val_aux.to_u64()], mut out)
+    } else if n.tag == TAG_INT_ARRAY {
+        out.push_u32_be(n.val_aux)
+        out.push_bytes(slab[off..off + n.val_aux.to_u64() * 4u64])
+    } else if n.tag == TAG_LONG_ARRAY {
+        out.push_u32_be(n.val_aux)
+        out.push_bytes(slab[off..off + n.val_aux.to_u64() * 8u64])
+    } else if n.tag == TAG_LIST {
+        out.push(n.elem_type)
+        out.push_u32_be(n.val_aux)
+        if is_primitive_list_elem(n.elem_type) {
+            let byte_len: u64 = n.val_aux.to_u64() * scalar_tag_size(n.elem_type)
+            out.push_bytes(slab[off..off + byte_len])
+        } else {
+            let cur: u32 = idx + 1u32
+            let end: u32 = n.val_off
+            while cur < end {
+                write_arena_payload(a, cur, mut out)
+                cur = a.next_sibling(cur)
+            }
+        }
+    } else if n.tag == TAG_COMPOUND {
+        let cur: u32 = idx + 1u32
+        let end: u32 = n.val_off
+        while cur < end {
+            let child = a.nodes[cur.to_u64()]
+            out.push(child.tag)
+            let koff: u64 = child.key_off.to_u64()
+            write_arena_mutf8_bytes(slab[koff..koff + child.key_len.to_u64()], mut out)
+            write_arena_payload(a, cur, mut out)
+            cur = a.next_sibling(cur)
+        }
+        out.push(TAG_END)
+    }
+}
+
+/// Encodes an [[NbtArena]] back into bit-exact named-root binary NBT wire bytes.
+pub fn encode_arena_into(a: NbtArena, mut out: Vec<u8>) {
+    if a.nodes.is_empty() { return }
+    out.push(TAG_COMPOUND)
+    write_arena_mutf8_bytes(a.key_bytes(0u32), mut out)
+    write_arena_payload(a, 0u32, mut out)
+}

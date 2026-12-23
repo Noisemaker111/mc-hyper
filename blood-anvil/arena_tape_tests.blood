@@ -1,0 +1,288 @@
+/// Unit, SIMD, zero-allocation reuse, malformed-input, and real-world `.mca`
+/// 6-field checksum parity tests for [[NbtArena]] (`arena.blood`) and [[NbtTape]] (`tape.blood`).
+namespace anvil
+
+priv const REAL_VANILLA_MCA: str = "/srv/t3/.mmt/mc-hyper/worlds/vanilla-1.21.1-43f1ba732d/world/region/r.0.0.mca"
+priv const REAL_ATM10_MCA: str = "/srv/t3/.mmt/mc-hyper/worlds/pack-atm10-8.7-05e8370d74/world/region/r.0.0.mca"
+
+priv fn build_rich_test_compound() -> NbtCompound {
+    let c = NbtCompound.new()
+    c.push("b_min", .Byte { v: -128i8 })
+    c.push("b_max", .Byte { v: 127i8 })
+    c.push("s_val", .Short { v: -23456i16 })
+    c.push("i_val", .Int { v: 0x1234_5678i32 })
+    c.push("l_val", .Long { v: -0x0123_4567_89AB_CDEFi64 })
+    c.push("f_neg0", .Float { v: std.f32.from_bits(0x8000_0000u32) })
+    c.push("f_nan", .Float { v: std.f32.from_bits(0x7FC5_4321u32) })
+    c.push("d_neg0", .Double { v: std.f64.from_bits(0x8000_0000_0000_0000u64) })
+    c.push("d_nan", .Double { v: std.f64.from_bits(0x7FF8_0000_CAFE_BABEu64) })
+
+    let ba: Vec<i8> = [-128i8, -1i8, 0i8, 1i8, 127i8]
+    c.push("byte_arr", .ByteArray { items: move ba })
+    c.push("short_ascii", .String { v: "stone" })
+    c.push("long_ascii", .String { v: "minecraft:waxed_weathered_cut_copper_stairs_long_identifier_for_simd" })
+    c.push("utf8_str", .String { v: "café 日本語" })
+
+    c.push("empty_comp", .Compound { compound: NbtCompound.new() })
+    c.push("empty_list", .List { list: NbtList.empty(TAG_END) })
+    let shorts: Vec<NbtTag> = [.Short { v: 1i16 }, .Short { v: -2i16 }, .Short { v: 30000i16 }]
+    c.push("short_list", .List { list: NbtList.new(TAG_SHORT, move shorts) })
+    let doubles: Vec<NbtTag> = [.Double { v: 1.5 }, .Double { v: -2.25 }, .Double { v: 3.125 }]
+    c.push("double_list", .List { list: NbtList.new(TAG_DOUBLE, move doubles) })
+    let strs: Vec<NbtTag> = [.String { v: "minecraft:plains" }, .String { v: "biomeswevegone:baobab_savanna" }]
+    c.push("str_list", .List { list: NbtList.new(TAG_STRING, move strs) })
+
+    let inner1 = NbtCompound.new()
+    inner1.push("Y", .Byte { v: -4i8 })
+    let inner2 = NbtCompound.new()
+    inner2.push("Y", .Byte { v: 0i8 })
+    let comps: Vec<NbtTag> = [.Compound { compound: move inner1 }, .Compound { compound: move inner2 }]
+    c.push("sections", .List { list: NbtList.new(TAG_COMPOUND, move comps) })
+
+    // 11 ints & 7 longs to exercise AVX2 32B + SSE 16B + scalar tails.
+    let ia: Vec<i32> = [
+        -1i32, 0i32, 1i32, 0x1234_5678i32, -0x7654_3210i32,
+        42i32, 999_999i32, -999_999i32, 100i32, 200i32, 300i32,
+    ]
+    c.push("int_arr", .IntArray { items: move ia })
+    let la: Vec<i64> = [
+        -9_223_372_036_854_775_808i64, 0i64, 9_223_372_036_854_775_807i64,
+        0x0123_4567_89AB_CDEFi64, -0x0123_4567_89AB_CDEFi64, 17i64, -42i64,
+    ]
+    c.push("long_arr", .LongArray { items: move la })
+    c
+}
+
+test "arena and tape all 13 tags bit-for-bit parity, NaN/-0.0, and SIMD array decode" {
+    let root = NbtRoot.new("ArenaTapeRoot", build_rich_test_compound())
+    let wire: Vec<u8> = encode_nbt(root)
+
+    // Arena decode, DOM bridge, and bit-exact re-encode.
+    let arena = decode_nbt_arena(wire.view_of())?
+    let root_from_arena = arena.to_nbt_root()?
+    assert root_from_arena == root
+    let reenc: Vec<u8> = Vec.with_capacity_u8(wire.len())
+    encode_arena_into(arena, mut reenc)
+    assert std.bytes.eq(wire.view_of(), reenc.view_of())
+
+    // Tape decode, SIMD string validation, and DOM bridge.
+    let tape = decode_nbt_tape(wire.view_of())?
+    tape.validate_strings_simd(wire.view_of())?
+    let root_from_tape = tape.to_nbt_root(wire.view_of())?
+    assert root_from_tape == root
+
+    // Direct field lookups & SIMD byte-swapped array reads.
+    let .Some(a_ia) = arena.find_child_str(0u32, "int_arr") else {
+        assert false
+        return
+    }
+    let .Some(t_ia) = tape.find_field_str(wire.view_of(), 0u32, "int_arr") else {
+        assert false
+        return
+    }
+    assert arena.count(a_ia) == 11u64
+    assert tape.count(t_ia) == 11u64
+    let le32_a: Vec<u8> = []
+    let le32_t: Vec<u8> = []
+    arena.decode_int_array_le_bytes(a_ia, mut le32_a)
+    tape.decode_int_array_le_bytes(wire.view_of(), t_ia, mut le32_t)
+    assert std.bytes.eq(le32_a.view_of(), le32_t.view_of())
+    assert le32_a.len() == 44u64
+    for i in 0u64..11u64 {
+        assert std.bytes.load_i32_le(le32_a.view_of(), i * 4u64) == arena.int_at(a_ia, i)
+        assert tape.int_at(wire.view_of(), t_ia, i) == arena.int_at(a_ia, i)
+    }
+
+    let .Some(a_la) = arena.find_child_str(0u32, "long_arr") else {
+        assert false
+        return
+    }
+    let .Some(t_la) = tape.find_field_str(wire.view_of(), 0u32, "long_arr") else {
+        assert false
+        return
+    }
+    assert arena.count(a_la) == 7u64
+    assert tape.count(t_la) == 7u64
+    let le64_a: Vec<u8> = []
+    let le64_t: Vec<u8> = []
+    arena.decode_long_array_le_bytes(a_la, mut le64_a)
+    tape.decode_long_array_le_bytes(wire.view_of(), t_la, mut le64_t)
+    assert std.bytes.eq(le64_a.view_of(), le64_t.view_of())
+    assert le64_a.len() == 56u64
+    for i in 0u64..7u64 {
+        assert std.bytes.load_i64_le(le64_a.view_of(), i * 8u64) == arena.long_at(a_la, i)
+        assert tape.long_at(wire.view_of(), t_la, i) == arena.long_at(a_la, i)
+    }
+
+    // Primitive list element access parity.
+    let .Some(a_sl) = arena.find_child_str(0u32, "short_list") else {
+        assert false
+        return
+    }
+    let .Some(t_sl) = tape.find_field_str(wire.view_of(), 0u32, "short_list") else {
+        assert false
+        return
+    }
+    assert arena.count(a_sl) == 3u64 && tape.count(t_sl) == 3u64
+    assert arena.list_i16_at(a_sl, 1u64) == -2i16
+    assert tape.list_i16_at(wire.view_of(), t_sl, 2u64) == 30000i16
+}
+
+test "arena and tape java MUTF-8 NUL and CESU-8 supplementary surrogate pairs" {
+    let raw: Vec<u8> = [
+        0x61u8,
+        0xC0u8, 0x80u8,
+        0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB8u8, 0x80u8,
+        0x7Au8,
+    ]
+    let decoded_str: str = decode_mutf8(raw.view_of())?
+    let c = NbtCompound.new()
+    c.push("mutf8", .String { v: move decoded_str })
+    let root = NbtRoot.unnamed(move c)
+    let wire: Vec<u8> = encode_nbt(root)
+
+    let arena = decode_nbt_arena(wire.view_of())?
+    assert arena.to_nbt_root()? == root
+    let reenc: Vec<u8> = []
+    encode_arena_into(arena, mut reenc)
+    assert std.bytes.eq(wire.view_of(), reenc.view_of())
+
+    let tape = decode_nbt_tape(wire.view_of())?
+    tape.validate_strings_simd(wire.view_of())?
+    assert tape.to_nbt_root(wire.view_of())? == root
+}
+
+test "arena and tape reject malformed inputs identically to decode_nbt" {
+    let r_empty_a = try decode_nbt_arena([])
+    let r_empty_t = try decode_nbt_tape([])
+    assert r_empty_a is .Err(.Truncated)
+    assert r_empty_t is .Err(.Truncated)
+
+    let bad_root: Vec<u8> = [TAG_INT, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+    assert (try decode_nbt_arena(bad_root.view_of())) is .Err(.RootNotCompound { id: 3u8 })
+    assert (try decode_nbt_tape(bad_root.view_of())) is .Err(.RootNotCompound { id: 3u8 })
+
+    let bad_tag: Vec<u8> = [TAG_COMPOUND, 0u8, 0u8, 99u8, 0u8, 1u8, 0x61u8, 0u8]
+    assert (try decode_nbt_arena(bad_tag.view_of())) is .Err(.InvalidTag { id: 99u8 })
+    assert (try decode_nbt_tape(bad_tag.view_of())) is .Err(.InvalidTag { id: 99u8 })
+
+    let trailing: Vec<u8> = [TAG_COMPOUND, 0u8, 0u8, TAG_END, 0xFFu8]
+    assert (try decode_nbt_arena(trailing.view_of())) is .Err(.TrailingBytes { count: 1u64 })
+    assert (try decode_nbt_tape(trailing.view_of())) is .Err(.TrailingBytes { count: 1u64 })
+
+    let deep: Vec<u8> = Vec.with_capacity_u8(2048u64)
+    deep.push(TAG_COMPOUND)
+    deep.push_u16_be(0u16)
+    for _ in 0u64..515u64 {
+        deep.push(TAG_COMPOUND)
+        deep.push_u16_be(1u16)
+        deep.push(0x61u8)
+    }
+    for _ in 0u64..516u64 {
+        deep.push(TAG_END)
+    }
+    assert (try decode_nbt_arena(deep.view_of())) is .Err(.DepthLimit)
+    assert (try decode_nbt_tape(deep.view_of())) is .Err(.DepthLimit)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_arena_zero_alloc(src: [u8], mut arena: NbtArena) -> u64 fails { NbtError } {
+    decode_nbt_arena_into(src, mut arena)?
+    arena.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_tape_zero_alloc(src: [u8], mut tape: NbtTape) -> u64 fails { NbtError } {
+    decode_nbt_tape_into(src, mut tape)?
+    tape.len()
+}
+
+test "arena and tape perform zero heap allocations when reused across chunks" {
+    let root = NbtRoot.unnamed(build_rich_test_compound())
+    let wire: Vec<u8> = encode_nbt(root)
+
+    let arena = NbtArena.with_capacity(256u64, wire.len() + 64u64)
+    let tape = NbtTape.with_capacity(256u64)
+    // Warm up once.
+    decode_nbt_arena_into(wire.view_of(), mut arena)?
+    decode_nbt_tape_into(wire.view_of(), mut tape)?
+
+    // Subsequent decodes must allocate zero bytes on the heap.
+    let n_a: u64 = decode_arena_zero_alloc(wire.view_of(), mut arena)?
+    let n_t: u64 = decode_tape_zero_alloc(wire.view_of(), mut tape)?
+    assert n_a > 10u64 && n_t == n_a
+}
+
+test "real Vanilla 1.21.1 and ATM10 .mca 6-field checksum parity across DOM, Arena, and Tape" {
+    provide { std.sys.Host } {
+        let paths: Vec<str> = [REAL_VANILLA_MCA, REAL_ATM10_MCA]
+        let expected_uncomp: Vec<u64> = [24_053_946u64, 32_378_229u64]
+        let scratch = std.compress.deflate.InflateScratch.new()
+        let raw_buf: Vec<u8> = Vec.with_capacity_u8(131_072u64)
+        let reenc: Vec<u8> = Vec.with_capacity_u8(131_072u64)
+        let arena = NbtArena.with_capacity(1024u64, 131_072u64)
+        let tape = NbtTape.with_capacity(1024u64)
+
+        for p_idx in 0u64..paths.len() {
+            let path = paths[p_idx]
+            if !std.sys.Fs.exists(path)? { continue }
+            let bytes = std.sys.Fs.read(path)?
+            let hdr = parse_region_header(bytes.view_of())?
+            assert hdr.populated_count == 1024u64
+
+            let a_chunks: u64 = 0u64
+            let a_sum_x: i64 = 0i64
+            let a_sum_z: i64 = 0i64
+            let a_sum_dv: i64 = 0i64
+            let a_sections: u64 = 0u64
+            let a_uncomp: u64 = 0u64
+
+            let t_chunks: u64 = 0u64
+            let t_sum_x: i64 = 0i64
+            let t_sum_z: i64 = 0i64
+            let t_sum_dv: i64 = 0i64
+            let t_sections: u64 = 0u64
+            let t_uncomp: u64 = 0u64
+
+            for slot in 0u64..CHUNK_SLOTS {
+                let loc = hdr.locations[slot]
+                if loc.is_empty() { continue }
+                let info = decompress_chunk_loc_into(bytes.view_of(), slot, loc, mut scratch, mut raw_buf)?
+                let raw: [u8] = raw_buf.view_of()
+
+                decode_nbt_arena_into(raw, mut arena)?
+                decode_nbt_tape_into(raw, mut tape)?
+
+                // Verify bit-for-bit arena re-encode on first 32 chunks of each world.
+                if slot < 32u64 {
+                    reenc.clear()
+                    encode_arena_into(arena, mut reenc)
+                    assert std.bytes.eq(raw, reenc.view_of())
+                    tape.validate_strings_simd(raw)?
+                }
+
+                a_chunks += 1u64
+                a_uncomp += info.uncompressed_bytes
+                if arena.find_child_str(0u32, "xPos") is .Some(ix) { a_sum_x += arena.as_i32(ix).to_i64() }
+                if arena.find_child_str(0u32, "zPos") is .Some(iz) { a_sum_z += arena.as_i32(iz).to_i64() }
+                if arena.find_child_str(0u32, "DataVersion") is .Some(idv) { a_sum_dv += arena.as_i32(idv).to_i64() }
+                if arena.find_child_str(0u32, "sections") is .Some(isec) { a_sections += arena.count(isec) }
+
+                t_chunks += 1u64
+                t_uncomp += info.uncompressed_bytes
+                if tape.find_field_str(raw, 0u32, "xPos") is .Some(ix) { t_sum_x += tape.read_i32(raw, ix).to_i64() }
+                if tape.find_field_str(raw, 0u32, "zPos") is .Some(iz) { t_sum_z += tape.read_i32(raw, iz).to_i64() }
+                if tape.find_field_str(raw, 0u32, "DataVersion") is .Some(idv) { t_sum_dv += tape.read_i32(raw, idv).to_i64() }
+                if tape.find_field_str(raw, 0u32, "sections") is .Some(isec) { t_sections += tape.count(isec) }
+            }
+
+            // Bit-exact 6-field checksum parity across Vanilla 1.21.1 & Modded ATM10.
+            assert a_chunks == 1024u64 && t_chunks == 1024u64
+            assert a_sum_x == 15872i64 && t_sum_x == 15872i64
+            assert a_sum_z == 15872i64 && t_sum_z == 15872i64
+            assert a_sum_dv == 4_049_920i64 && t_sum_dv == 4_049_920i64
+            assert a_sections == 24576u64 && t_sections == 24576u64
+            assert a_uncomp == expected_uncomp[p_idx] && t_uncomp == expected_uncomp[p_idx]
+        }
+    }
+}
