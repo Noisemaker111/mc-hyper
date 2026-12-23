@@ -1,12 +1,25 @@
-/// Vanilla Minecraft 1.21.1 (protocol 767) Configuration registries and Play S2C/C2S packets.
+/// Vanilla Minecraft 1.21.1 (protocol 767) Configuration registries, gameplay tags,
+/// KnownPacks negotiation, and Play S2C/C2S wire codecs.
 namespace mc_proto
 
 pub const PROTOCOL_1_21_1: i32 = 767
+
+// Exact Vanilla 1.21.1 minecraft:entity_type protocol IDs
+pub const ENTITY_TYPE_ARMADILLO: i32 = 2
+pub const ENTITY_TYPE_CAT: i32 = 15
+pub const ENTITY_TYPE_CHICKEN: i32 = 19
 pub const ENTITY_TYPE_COW: i32 = 22
+pub const ENTITY_TYPE_CREEPER: i32 = 23
+pub const ENTITY_TYPE_HORSE: i32 = 53
 pub const ENTITY_TYPE_ITEM: i32 = 58
+pub const ENTITY_TYPE_PARROT: i32 = 75
 pub const ENTITY_TYPE_PIG: i32 = 77
+pub const ENTITY_TYPE_RABBIT: i32 = 84
 pub const ENTITY_TYPE_SHEEP: i32 = 87
 pub const ENTITY_TYPE_SKELETON: i32 = 91
+pub const ENTITY_TYPE_TURTLE: i32 = 111
+pub const ENTITY_TYPE_VILLAGER: i32 = 113
+pub const ENTITY_TYPE_WOLF: i32 = 122
 pub const ENTITY_TYPE_ZOMBIE: i32 = 124
 pub const ENTITY_TYPE_PLAYER: i32 = 128
 
@@ -16,6 +29,7 @@ pub const S2C_ACK_BLOCK_CHANGE: i32 = 0x05
 pub const S2C_BLOCK_UPDATE: i32 = 0x09
 pub const S2C_CHUNK_BATCH_FINISHED: i32 = 0x0c
 pub const S2C_CHUNK_BATCH_START: i32 = 0x0d
+pub const S2C_CONTAINER_SET_CONTENT: i32 = 0x13
 pub const S2C_CONTAINER_SET_SLOT: i32 = 0x15
 pub const S2C_FORGET_LEVEL_CHUNK: i32 = 0x21
 pub const S2C_GAME_EVENT: i32 = 0x22
@@ -23,6 +37,7 @@ pub const S2C_KEEP_ALIVE: i32 = 0x26
 pub const S2C_CHUNK_DATA: i32 = 0x27
 pub const S2C_LOGIN: i32 = 0x2b
 pub const S2C_MOVE_ENTITY_POS_ROT: i32 = 0x2f
+pub const S2C_OPEN_SCREEN: i32 = 0x33
 pub const S2C_PLAYER_INFO_REMOVE: i32 = 0x3d
 pub const S2C_PLAYER_INFO_UPDATE: i32 = 0x3e
 pub const S2C_SYNC_PLAYER_POS: i32 = 0x40
@@ -31,9 +46,13 @@ pub const S2C_ROTATE_HEAD: i32 = 0x48
 pub const S2C_SET_HELD_ITEM: i32 = 0x53
 pub const S2C_SET_CENTER_CHUNK: i32 = 0x54
 pub const S2C_SET_DEFAULT_SPAWN: i32 = 0x56
+pub const S2C_SET_HEALTH: i32 = 0x5d
 pub const S2C_SET_TIME: i32 = 0x64
 pub const S2C_SYSTEM_CHAT: i32 = 0x6c
 pub const S2C_TELEPORT_ENTITY: i32 = 0x70
+
+// OpenScreenS2C window types (1.21.1)
+pub const WINDOW_TYPE_CRAFTING_TABLE: i32 = 11
 
 // GameEventS2C (0x22) event IDs
 pub const GAME_EVENT_END_RAINING: u8 = 1u8
@@ -48,13 +67,21 @@ pub const C2S_CONFIRM_TELEPORT: i32 = 0x00
 pub const C2S_CHAT_COMMAND: i32 = 0x04
 pub const C2S_CHAT_MESSAGE: i32 = 0x06
 pub const C2S_CHUNK_BATCH_RECEIVED: i32 = 0x08
+pub const C2S_CLIENT_TICK_END: i32 = 0x09
+pub const C2S_CLIENT_INFORMATION: i32 = 0x0a
+pub const C2S_CONTAINER_CLICK: i32 = 0x0e
+pub const C2S_CONTAINER_CLOSE: i32 = 0x0f
+pub const C2S_CUSTOM_PAYLOAD: i32 = 0x12
 pub const C2S_KEEP_ALIVE: i32 = 0x18
 pub const C2S_SET_PLAYER_POS: i32 = 0x1a
 pub const C2S_SET_PLAYER_POS_ROT: i32 = 0x1b
 pub const C2S_SET_PLAYER_ROT: i32 = 0x1c
 pub const C2S_SET_PLAYER_ON_GROUND: i32 = 0x1d
+pub const C2S_PLAYER_ABILITIES: i32 = 0x22
 pub const C2S_PLAYER_ACTION: i32 = 0x24
+pub const C2S_PLAYER_COMMAND: i32 = 0x25
 pub const C2S_SET_HELD_ITEM: i32 = 0x2f
+pub const C2S_SET_CREATIVE_MODE_SLOT: i32 = 0x32
 pub const C2S_SWING_ARM: i32 = 0x36
 pub const C2S_USE_ITEM_ON: i32 = 0x38
 
@@ -66,8 +93,14 @@ pub const PLAYER_INFO_UPDATE_LATENCY: u8 = 0x10u8
 pub const PLAY_KEEP_ALIVE_ID_BASE: i64 = 0x1211_CAFE_0001i64
 
 /// Pre-encoded static 1.21.1 Configuration payloads built once at startup.
+/// - `registries_known_pack`: all 11 official Vanilla 1.21.1 registries with `has_data = false`
+///   for stock Mojang 1.21.1 clients that select `minecraft:core:1.21.1`.
+/// - `registries`: all 11 registries with full valid anonymous inline NBT for clients
+///   that decline `minecraft:core:1.21.1` (e.g. headless wire probes).
+/// - `update_tags`: real 1.21.1 `minecraft:block`, `minecraft:item`, and `minecraft:fluid` tags.
 pub struct SharedPayloads {
     pub registries: Vec<Vec<u8>>
+    pub registries_known_pack: Vec<Vec<u8>>
     pub update_tags: Vec<u8>
     pub select_known_packs: Vec<u8>
 }
@@ -89,6 +122,18 @@ priv fn build_registry_packet(registry_id: str, entries: Vec<(str, Vec<u8>)>) ->
     std.bytes.Bytes.into_vec(move out)
 }
 
+priv fn build_bare_registry_packet(registry_id: str, short_ids: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + short_ids.len() * 28u64)
+    write_string(mut out, registry_id)
+    write_varint(mut out, short_ids.len().to_i32())
+    for i in 0u64..short_ids.len() {
+        let short = short_ids[i]
+        write_string(mut out, "minecraft:$short")
+        write_bool(mut out, false)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
 priv fn build_damage_nbt(msg_id: str) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(128u64)
     nbt_start_root(mut b)
@@ -99,7 +144,142 @@ priv fn build_damage_nbt(msg_id: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// Builds all 11 registries required by Vanilla 1.21.1 desktop clients during Configuration.
+/// All 47 official Vanilla 1.21.1 `minecraft:damage_type` short IDs.
+priv fn vanilla_1_21_1_damage_type_ids() -> Vec<str> {
+    [
+        "arrow", "bad_respawn_point", "cactus", "campfire", "cramming",
+        "dragon_breath", "drown", "dry_out", "explosion", "fall",
+        "falling_anvil", "falling_block", "falling_stalactite", "fireball",
+        "fireworks", "fly_into_wall", "freeze", "generic", "generic_kill",
+        "hot_floor", "in_fire", "in_wall", "indirect_magic", "lava",
+        "lightning_bolt", "magic", "mob_attack", "mob_attack_no_aggro",
+        "mob_projectile", "on_fire", "out_of_world", "outside_border",
+        "player_attack", "player_explosion", "sonic_boom", "spit",
+        "stalagmite", "starve", "sting", "sweet_berry_bush", "thorns",
+        "thrown", "trident", "unattributed_fireball", "wind_charge",
+        "wither", "wither_skull",
+    ]
+}
+
+/// Builds all 11 official Vanilla 1.21.1 registries with `has_data = false` so a real
+/// unmodified Mojang 1.21.1 client loads the exact built-in data from its `client.jar`
+/// after selecting the `minecraft:core:1.21.1` known pack.
+pub fn build_vanilla_1_21_1_registries_known_pack() -> Vec<Vec<u8>> {
+    let regs = Vec.with_capacity<Vec<u8>>(11u64)
+
+    // 1. minecraft:dimension_type (overworld at index 0)
+    let dims = ["overworld", "overworld_caves", "the_end", "the_nether"]
+    regs.push(build_bare_registry_packet("minecraft:dimension_type", dims))
+
+    // 2. minecraft:worldgen/biome (plains at index 0, all 64 Vanilla 1.21.1 biomes)
+    let biomes = [
+        "plains", "badlands", "bamboo_jungle", "basalt_deltas", "beach",
+        "birch_forest", "cherry_grove", "cold_ocean", "crimson_forest",
+        "dark_forest", "deep_cold_ocean", "deep_dark", "deep_frozen_ocean",
+        "deep_lukewarm_ocean", "deep_ocean", "desert", "dripstone_caves",
+        "end_barrens", "end_highlands", "end_midlands", "eroded_badlands",
+        "flower_forest", "forest", "frozen_ocean", "frozen_peaks",
+        "frozen_river", "grove", "ice_spikes", "jagged_peaks", "jungle",
+        "lukewarm_ocean", "lush_caves", "mangrove_swamp", "meadow",
+        "mushroom_fields", "nether_wastes", "ocean", "old_growth_birch_forest",
+        "old_growth_pine_taiga", "old_growth_spruce_taiga", "river", "savanna",
+        "savanna_plateau", "small_end_islands", "snowy_beach", "snowy_plains",
+        "snowy_slopes", "snowy_taiga", "soul_sand_valley", "sparse_jungle",
+        "stony_peaks", "stony_shore", "sunflower_plains", "swamp", "taiga",
+        "the_end", "the_void", "warm_ocean", "warped_forest",
+        "windswept_forest", "windswept_gravelly_hills", "windswept_hills",
+        "windswept_savanna", "wooded_badlands",
+    ]
+    regs.push(build_bare_registry_packet("minecraft:worldgen/biome", biomes))
+
+    // 3. minecraft:damage_type (all 47)
+    let dmgs = vanilla_1_21_1_damage_type_ids()
+    regs.push(build_bare_registry_packet("minecraft:damage_type", dmgs.view_of()))
+
+    // 4. minecraft:wolf_variant (all 9)
+    let wolves = [
+        "ashen", "black", "chestnut", "pale", "rusty", "snowy", "spotted",
+        "striped", "woods",
+    ]
+    regs.push(build_bare_registry_packet("minecraft:wolf_variant", wolves))
+
+    // 5. minecraft:painting_variant (all 50)
+    let paintings = [
+        "alban", "aztec", "aztec2", "backyard", "baroque", "bomb", "bouquet",
+        "burning_skull", "bust", "cavebird", "changing", "cotan", "courbet",
+        "creebet", "donkey_kong", "earth", "endboss", "fern", "fighters",
+        "finding", "fire", "graham", "humble", "kebab", "lowmist", "match",
+        "meditative", "orb", "owlemons", "passage", "pigscene", "plant",
+        "pointer", "pond", "pool", "prairie_ride", "sea", "skeleton",
+        "skull_and_roses", "stage", "sunflowers", "sunset", "tides",
+        "unpacked", "void", "wanderer", "wasteland", "water", "wind", "wither",
+    ]
+    regs.push(build_bare_registry_packet("minecraft:painting_variant", paintings))
+
+    // 6. minecraft:chat_type (all 7)
+    let chats = [
+        "chat", "emote_command", "msg_command_incoming", "msg_command_outgoing",
+        "say_command", "team_msg_command_incoming", "team_msg_command_outgoing",
+    ]
+    regs.push(build_bare_registry_packet("minecraft:chat_type", chats))
+
+    // 7. minecraft:trim_pattern (all 18)
+    let trim_patterns = [
+        "bolt", "coast", "dune", "eye", "flow", "host", "raiser", "rib",
+        "sentry", "shaper", "silence", "snout", "spire", "tide", "vex",
+        "ward", "wayfinder", "wild",
+    ]
+    regs.push(build_bare_registry_packet("minecraft:trim_pattern", trim_patterns))
+
+    // 8. minecraft:trim_material (all 10)
+    let trim_materials = [
+        "amethyst", "copper", "diamond", "emerald", "gold", "iron", "lapis",
+        "netherite", "quartz", "redstone",
+    ]
+    regs.push(build_bare_registry_packet("minecraft:trim_material", trim_materials))
+
+    // 9. minecraft:banner_pattern (all 43)
+    let banners = [
+        "base", "border", "bricks", "circle", "creeper", "cross",
+        "curly_border", "diagonal_left", "diagonal_right", "diagonal_up_left",
+        "diagonal_up_right", "flow", "flower", "globe", "gradient",
+        "gradient_up", "guster", "half_horizontal", "half_horizontal_bottom",
+        "half_vertical", "half_vertical_right", "mojang", "piglin", "rhombus",
+        "skull", "small_stripes", "square_bottom_left", "square_bottom_right",
+        "square_top_left", "square_top_right", "straight_cross",
+        "stripe_bottom", "stripe_center", "stripe_downleft", "stripe_downright",
+        "stripe_left", "stripe_middle", "stripe_right", "stripe_top",
+        "triangle_bottom", "triangle_top", "triangles_bottom", "triangles_top",
+    ]
+    regs.push(build_bare_registry_packet("minecraft:banner_pattern", banners))
+
+    // 10. minecraft:enchantment (all 42)
+    let enchantments = [
+        "aqua_affinity", "bane_of_arthropods", "binding_curse",
+        "blast_protection", "breach", "channeling", "density", "depth_strider",
+        "efficiency", "feather_falling", "fire_aspect", "fire_protection",
+        "flame", "fortune", "frost_walker", "impaling", "infinity",
+        "knockback", "looting", "loyalty", "luck_of_the_sea", "lure",
+        "mending", "multishot", "piercing", "power", "projectile_protection",
+        "protection", "punch", "quick_charge", "respiration", "riptide",
+        "sharpness", "silk_touch", "smite", "soul_speed", "sweeping_edge",
+        "swift_sneak", "thorns", "unbreaking", "vanishing_curse", "wind_burst",
+    ]
+    regs.push(build_bare_registry_packet("minecraft:enchantment", enchantments))
+
+    // 11. minecraft:jukebox_song (all 19)
+    let songs = [
+        "11", "13", "5", "blocks", "cat", "chirp", "creator",
+        "creator_music_box", "far", "mall", "mellohi", "otherside", "pigstep",
+        "precipice", "relic", "stal", "strad", "wait", "ward",
+    ]
+    regs.push(build_bare_registry_packet("minecraft:jukebox_song", songs))
+
+    regs
+}
+
+/// Builds all 11 registries with complete valid inline anonymous NBT (fallback for clients
+/// that do not select `minecraft:core:1.21.1` during `SelectKnownPacks`).
 pub fn build_vanilla_1_21_1_registries() -> Vec<Vec<u8>> {
     let regs = Vec.with_capacity<Vec<u8>>(11u64)
 
@@ -145,12 +325,8 @@ pub fn build_vanilla_1_21_1_registries() -> Vec<Vec<u8>> {
     bio_entries.push(("minecraft:plains", std.bytes.Bytes.into_vec(move bio_nbt)))
     regs.push(build_registry_packet("minecraft:worldgen/biome", bio_entries))
 
-    // 3. minecraft:damage_type
-    let dmg_names = [
-        "generic", "in_fire", "on_fire", "lava", "fall", "drown", "starve",
-        "cactus", "out_of_world", "player_attack", "mob_attack", "arrow",
-        "explosion", "magic", "wither", "dragon_breath", "generic_kill",
-    ]
+    // 3. minecraft:damage_type (all 47 required Vanilla 1.21.1 damage types)
+    let dmg_names = vanilla_1_21_1_damage_type_ids()
     let dmg_entries = Vec.with_capacity<(str, Vec<u8>)>(dmg_names.len())
     for di in 0u64..dmg_names.len() {
         let short = dmg_names[di]
@@ -182,14 +358,17 @@ pub fn build_vanilla_1_21_1_registries() -> Vec<Vec<u8>> {
     paint_entries.push(("minecraft:kebab", std.bytes.Bytes.into_vec(move paint_nbt)))
     regs.push(build_registry_packet("minecraft:painting_variant", paint_entries))
 
-    // 6. minecraft:chat_type
-    let chat_nbt = std.bytes.Bytes.with_capacity(160u64)
+    // 6. minecraft:chat_type (with required 1.21.1 `parameters` lists)
+    let chat_nbt = std.bytes.Bytes.with_capacity(256u64)
+    let chat_params = ["sender", "content"]
     nbt_start_root(mut chat_nbt)
     nbt_start_compound(mut chat_nbt, "chat")
     nbt_str(mut chat_nbt, "translation_key", "chat.type.text")
+    nbt_string_list(mut chat_nbt, "parameters", chat_params)
     nbt_end_compound(mut chat_nbt)
     nbt_start_compound(mut chat_nbt, "narration")
     nbt_str(mut chat_nbt, "translation_key", "chat.type.narration")
+    nbt_string_list(mut chat_nbt, "parameters", chat_params)
     nbt_end_compound(mut chat_nbt)
     nbt_end_compound(mut chat_nbt)
     let chat_entries = Vec.new<(str, Vec<u8>)>()
@@ -234,12 +413,26 @@ pub fn build_vanilla_1_21_1_registries() -> Vec<Vec<u8>> {
     bp_entries.push(("minecraft:base", std.bytes.Bytes.into_vec(move bp_nbt)))
     regs.push(build_registry_packet("minecraft:banner_pattern", bp_entries))
 
-    // 10. minecraft:enchantment
-    let ench_nbt = std.bytes.Bytes.with_capacity(128u64)
+    // 10. minecraft:enchantment (complete 1.21.1 Enchantment codec fields)
+    let ench_nbt = std.bytes.Bytes.with_capacity(256u64)
+    let ench_slots = ["any"]
     nbt_start_root(mut ench_nbt)
     nbt_start_compound(mut ench_nbt, "description")
     nbt_str(mut ench_nbt, "translate", "enchantment.minecraft.unbreaking")
     nbt_end_compound(mut ench_nbt)
+    nbt_str(mut ench_nbt, "supported_items", "#minecraft:pickaxes")
+    nbt_i32(mut ench_nbt, "weight", 5)
+    nbt_i32(mut ench_nbt, "max_level", 3)
+    nbt_start_compound(mut ench_nbt, "min_cost")
+    nbt_i32(mut ench_nbt, "base", 5)
+    nbt_i32(mut ench_nbt, "per_level_above_first", 8)
+    nbt_end_compound(mut ench_nbt)
+    nbt_start_compound(mut ench_nbt, "max_cost")
+    nbt_i32(mut ench_nbt, "base", 55)
+    nbt_i32(mut ench_nbt, "per_level_above_first", 8)
+    nbt_end_compound(mut ench_nbt)
+    nbt_i32(mut ench_nbt, "anvil_cost", 2)
+    nbt_string_list(mut ench_nbt, "slots", ench_slots)
     nbt_end_compound(mut ench_nbt)
     let ench_entries = Vec.new<(str, Vec<u8>)>()
     ench_entries.push(("minecraft:unbreaking", std.bytes.Bytes.into_vec(move ench_nbt)))
@@ -248,18 +441,137 @@ pub fn build_vanilla_1_21_1_registries() -> Vec<Vec<u8>> {
     // 11. minecraft:jukebox_song
     let jb_nbt = std.bytes.Bytes.with_capacity(160u64)
     nbt_start_root(mut jb_nbt)
-    nbt_str(mut jb_nbt, "sound_event", "minecraft:jukebox.click")
+    nbt_str(mut jb_nbt, "sound_event", "minecraft:music_disc.13")
     nbt_start_compound(mut jb_nbt, "description")
     nbt_str(mut jb_nbt, "translate", "jukebox_song.minecraft.13")
     nbt_end_compound(mut jb_nbt)
     nbt_f32(mut jb_nbt, "length_in_seconds", 178.0f32)
-    nbt_i32(mut jb_nbt, "comparator_output", 6)
+    nbt_i32(mut jb_nbt, "comparator_output", 1)
     nbt_end_compound(mut jb_nbt)
     let jb_entries = Vec.new<(str, Vec<u8>)>()
     jb_entries.push(("minecraft:13", std.bytes.Bytes.into_vec(move jb_nbt)))
     regs.push(build_registry_packet("minecraft:jukebox_song", jb_entries))
 
     regs
+}
+
+priv fn write_tag_entry(mut out: std.bytes.Bytes, name: str, ids: [i32]) {
+    write_string(mut out, name)
+    write_varint(mut out, ids.len().to_i32())
+    for i in 0u64..ids.len() {
+        write_varint(mut out, ids[i])
+    }
+}
+
+/// Builds the real Vanilla 1.21.1 `UpdateTagsS2C` (`0x0D`) payload containing
+/// `minecraft:block`, `minecraft:item`, and `minecraft:fluid` tags with exact verified
+/// protocol-767 numeric registry IDs so water/lava physics, mining speed, tool tiers,
+/// and `infiniburn_overworld` work identically to a stock Mojang 1.21.1 server.
+pub fn build_vanilla_1_21_1_update_tags() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    write_varint(mut out, 3) // 3 registries: block, item, fluid
+
+    // 1. minecraft:block (11 core gameplay tags)
+    write_string(mut out, "minecraft:block")
+    write_varint(mut out, 11)
+
+    let pickaxe_blocks: [i32; 42] = [
+        1, 2, 3, 4, 5, 6, 7, 12, 1023, 1024, 1028, 1036, 1032, 1040,
+        43, 44, 41, 42, 936, 937, 39, 40, 242, 243, 342, 343, 95, 96,
+        179, 180, 417, 45, 841, 164, 163, 181, 347, 97, 932, 840, 185, 170,
+    ]
+    write_tag_entry(mut out, "minecraft:mineable/pickaxe", pickaxe_blocks)
+
+    let axe_blocks: [i32; 22] = [
+        46, 47, 48, 49, 50, 51, 52, 53, 13, 14, 15, 16, 17, 18, 19, 20,
+        182, 177, 411, 774, 167, 786,
+    ]
+    write_tag_entry(mut out, "minecraft:mineable/axe", axe_blocks)
+
+    let shovel_blocks: [i32; 13] = [8, 9, 10, 11, 1021, 1022, 34, 36, 37, 251, 249, 247, 184]
+    write_tag_entry(mut out, "minecraft:mineable/shovel", shovel_blocks)
+
+    let needs_stone: [i32; 7] = [41, 42, 164, 936, 937, 95, 96]
+    write_tag_entry(mut out, "minecraft:needs_stone_tool", needs_stone)
+
+    let needs_iron: [i32; 10] = [39, 40, 163, 179, 180, 181, 342, 343, 242, 243]
+    write_tag_entry(mut out, "minecraft:needs_iron_tool", needs_iron)
+
+    let planks_blocks: [i32; 10] = [13, 14, 15, 16, 17, 18, 19, 20, 21, 810]
+    write_tag_entry(mut out, "minecraft:planks", planks_blocks)
+
+    let logs_blocks: [i32; 10] = [46, 47, 48, 49, 50, 51, 52, 53, 798, 789]
+    write_tag_entry(mut out, "minecraft:logs", logs_blocks)
+
+    let dirt_blocks: [i32; 7] = [8, 9, 10, 11, 1021, 1022, 323]
+    write_tag_entry(mut out, "minecraft:dirt", dirt_blocks)
+
+    let sand_blocks: [i32; 3] = [34, 36, 35]
+    write_tag_entry(mut out, "minecraft:sand", sand_blocks)
+
+    let climbable_blocks: [i32; 3] = [196, 317, 772]
+    write_tag_entry(mut out, "minecraft:climbable", climbable_blocks)
+
+    let infiniburn_blocks: [i32; 2] = [255, 607]
+    write_tag_entry(mut out, "minecraft:infiniburn_overworld", infiniburn_blocks)
+
+    // 2. minecraft:item (8 core gameplay tags)
+    write_string(mut out, "minecraft:item")
+    write_varint(mut out, 8)
+
+    let planks_items: [i32; 10] = [36, 37, 38, 39, 40, 41, 42, 43, 44, 45]
+    write_tag_entry(mut out, "minecraft:planks", planks_items)
+
+    let logs_items: [i32; 10] = [132, 133, 134, 135, 136, 137, 138, 139, 142, 143]
+    write_tag_entry(mut out, "minecraft:logs", logs_items)
+
+    let coals_items: [i32; 2] = [803, 804]
+    write_tag_entry(mut out, "minecraft:coals", coals_items)
+
+    let stone_tools: [i32; 3] = [35, 9, 1228]
+    write_tag_entry(mut out, "minecraft:stone_tool_materials", stone_tools)
+
+    let pickaxes: [i32; 6] = [820, 825, 830, 835, 840, 845]
+    write_tag_entry(mut out, "minecraft:pickaxes", pickaxes)
+
+    let axes: [i32; 6] = [821, 826, 831, 836, 841, 846]
+    write_tag_entry(mut out, "minecraft:axes", axes)
+
+    let shovels: [i32; 6] = [819, 824, 829, 834, 839, 844]
+    write_tag_entry(mut out, "minecraft:shovels", shovels)
+
+    let swords: [i32; 6] = [818, 823, 828, 833, 838, 843]
+    write_tag_entry(mut out, "minecraft:swords", swords)
+
+    // 3. minecraft:fluid (water + lava exact 1.21.1 fluid IDs)
+    write_string(mut out, "minecraft:fluid")
+    write_varint(mut out, 2)
+    let water_fluids: [i32; 2] = [1, 2]
+    write_tag_entry(mut out, "minecraft:water", water_fluids)
+    let lava_fluids: [i32; 2] = [3, 4]
+    write_tag_entry(mut out, "minecraft:lava", lava_fluids)
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Strictly parses Configuration `SelectKnownPacksC2S` (`0x07`) and returns `true`
+/// if the client confirmed it owns `minecraft:core:1.21.1`.
+pub fn client_selected_vanilla_core_pack(payload: [u8]) -> bool fails { WireError } {
+    let (count, pos) = read_varint(payload, 0u64)?
+    if count < 0 || count > 1024 {
+        fail WireError.InvalidLength
+    }
+    let has_core = false
+    for _ in 0i32..count {
+        let (ns, p1) = read_string(payload, pos)?
+        let (id, p2) = read_string(payload, p1)?
+        let (ver, p3) = read_string(payload, p2)?
+        pos = p3
+        if ns == "minecraft" && id == "core" && ver == "1.21.1" {
+            has_core = true
+        }
+    }
+    has_core
 }
 
 pub fn build_shared_payloads() -> SharedPayloads {
@@ -269,18 +581,21 @@ pub fn build_shared_payloads() -> SharedPayloads {
     write_string(mut kp, "core")
     write_string(mut kp, "1.21.1")
 
-    let tags = std.bytes.Bytes.with_capacity(8u64)
-    write_varint(mut tags, 0)
-
     SharedPayloads {
         registries: build_vanilla_1_21_1_registries(),
-        update_tags: std.bytes.Bytes.into_vec(move tags),
+        registries_known_pack: build_vanilla_1_21_1_registries_known_pack(),
+        update_tags: build_vanilla_1_21_1_update_tags(),
         select_known_packs: std.bytes.Bytes.into_vec(move kp),
     }
 }
 
-/// Encodes `VanillaPlayLoginS2C` (0x2B).
-pub fn encode_play_login(entity_id: i32, max_players: i32, view_distance: i32) -> Vec<u8> {
+/// Encodes `VanillaPlayLoginS2C` (0x2B) with explicit `game_mode` (`0=survival, 1=creative`).
+pub fn encode_play_login_with_mode(
+    entity_id: i32,
+    max_players: i32,
+    view_distance: i32,
+    game_mode: u8,
+) -> Vec<u8> {
     let login = std.bytes.Bytes.with_capacity(128u64)
     write_i32_be(mut login, entity_id)
     write_bool(mut login, false) // is_hardcore
@@ -295,7 +610,7 @@ pub fn encode_play_login(entity_id: i32, max_players: i32, view_distance: i32) -
     write_varint(mut login, 0) // dimension_type_id
     write_string(mut login, "minecraft:overworld")
     write_i64_be(mut login, 0i64) // hashed_seed
-    login.push_byte(1u8) // game_mode = creative
+    login.push_byte(game_mode)
     login.push_byte(0xffu8) // previous_game_mode = -1
     write_bool(mut login, false) // is_debug
     write_bool(mut login, false) // is_flat (real Overworld terrain)
@@ -305,12 +620,36 @@ pub fn encode_play_login(entity_id: i32, max_players: i32, view_distance: i32) -
     std.bytes.Bytes.into_vec(move login)
 }
 
+/// Encodes `VanillaPlayLoginS2C` (0x2B) defaulting to creative mode (`1`).
+pub fn encode_play_login(entity_id: i32, max_players: i32, view_distance: i32) -> Vec<u8> {
+    encode_play_login_with_mode(entity_id, max_players, view_distance, 1u8)
+}
+
 /// Encodes `SystemChatMessageS2C` (0x6C) with anonymous network NBT text.
 pub fn encode_system_chat(msg: str) -> Vec<u8> {
     let nbt = nbt_plain_text(msg)
     let out = std.bytes.Bytes.with_capacity(nbt.len() + 1u64)
     out.push_bytes(nbt.view_of())
     write_bool(mut out, false)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `OpenScreenS2C` (0x33): `window_id`, `window_type` (`11 = crafting`), anonymous NBT title.
+pub fn encode_open_screen(window_id: i32, window_type: i32, title: str) -> Vec<u8> {
+    let nbt = nbt_plain_text(title)
+    let out = std.bytes.Bytes.with_capacity(nbt.len() + 16u64)
+    write_varint(mut out, window_id)
+    write_varint(mut out, window_type)
+    out.push_bytes(nbt.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `SetHealthS2C` (0x5D): `health: f32`, `food: VarInt`, `saturation: f32`.
+pub fn encode_set_health(health: f32, food: i32, saturation: f32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    write_f32_be(mut out, health)
+    write_varint(mut out, food)
+    write_f32_be(mut out, saturation)
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -484,21 +823,112 @@ pub fn encode_player_info_game_mode(uuid: [u8], game_mode: i32) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Encodes `ContainerSetSlotS2C` (0x15) for Vanilla 1.21.1 (with 0 added / 0 removed item components).
+/// Writes one 1.21.1 `Slot` (`ItemStack.OPTIONAL_STREAM_CODEC`) with empty component patch.
+pub fn write_wire_slot(mut out: std.bytes.Bytes, st: ItemStack) {
+    if st.is_empty() {
+        write_varint(mut out, 0)
+    } else {
+        write_varint(mut out, st.count)
+        write_varint(mut out, st.item_id)
+        write_varint(mut out, 0) // added data components
+        write_varint(mut out, 0) // removed data components
+    }
+}
+
+/// Reads one 1.21.1 `Slot` (`count`, and if `count > 0`, `item_id` + 0/0 component patch counts).
+pub fn read_wire_slot(buf: [u8], pos: u64) -> (ItemStack, u64) fails { WireError } {
+    let (count, p1) = read_varint(buf, pos)?
+    if count < 0 {
+        fail WireError.InvalidData
+    }
+    if count == 0 {
+        return (ItemStack.empty(), p1)
+    }
+    let (item_id, p2) = read_varint(buf, p1)?
+    if item_id < 0 {
+        fail WireError.InvalidData
+    }
+    let (add_c, p3) = read_varint(buf, p2)?
+    let (rem_c, p4) = read_varint(buf, p3)?
+    if add_c < 0 || rem_c < 0 {
+        fail WireError.InvalidData
+    }
+    (ItemStack { item_id, count }, p4)
+}
+
+/// Encodes `ContainerSetSlotS2C` (0x15) for Vanilla 1.21.1.
 pub fn encode_container_set_slot(window_id: u8, state_id: i32, slot: i16, item_count: i32, item_id: i32) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(20u64)
     out.push_byte(window_id)
     write_varint(mut out, state_id)
     write_i16_be(mut out, slot)
-    if item_count <= 0 || item_id <= 0 {
-        write_varint(mut out, 0)
-    } else {
-        write_varint(mut out, item_count)
-        write_varint(mut out, item_id)
-        write_varint(mut out, 0) // added data components
-        write_varint(mut out, 0) // removed data components
-    }
+    write_wire_slot(mut out, ItemStack { item_id, count: item_count })
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `ContainerSetContentS2C` (0x13) for Vanilla 1.21.1 (all window slots + cursor stack).
+pub fn encode_container_set_content(
+    window_id: u8,
+    state_id: i32,
+    slots: [ItemStack],
+    carried: ItemStack,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64 + slots.len() * 8u64)
+    out.push_byte(window_id)
+    write_varint(mut out, state_id)
+    write_varint(mut out, slots.len().to_i32())
+    for i in 0u64..slots.len() {
+        write_wire_slot(mut out, slots[i])
+    }
+    write_wire_slot(mut out, carried)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decoded `ClickContainerC2S` (Play C2S `0x0E`, 1.21.1).
+@derive(Copy, Eq, Show)
+pub struct ClickContainerPacket {
+    pub window_id: u8
+    pub state_id: i32
+    pub slot: i16
+    pub button: i8
+    pub mode: i32
+}
+
+/// Strictly decodes `ClickContainerC2S` (`0x0E`) following the exact 1.21.1 wire layout.
+pub fn decode_click_container(payload: [u8]) -> ClickContainerPacket fails { WireError } {
+    let (window_id, p1) = read_u8(payload, 0u64)?
+    let (state_id, p2) = read_varint(payload, p1)?
+    let (slot, p3) = read_i16_be(payload, p2)?
+    let (btn_u8, p4) = read_u8(payload, p3)?
+    let (mode, p5) = read_varint(payload, p4)?
+    if mode < 0 || mode > 6 {
+        fail WireError.InvalidData
+    }
+    let (changed_count, pos) = read_varint(payload, p5)?
+    if changed_count < 0 || changed_count > 128 {
+        fail WireError.InvalidLength
+    }
+    for _ in 0i32..changed_count {
+        let (_cslot, np1) = read_i16_be(payload, pos)?
+        let (_cst, np2) = read_wire_slot(payload, np1)?
+        pos = np2
+    }
+    // Carried cursor item stack
+    let (_carried, _end) = read_wire_slot(payload, pos)?
+    ClickContainerPacket {
+        window_id,
+        state_id,
+        slot,
+        button: btn_u8.to_i8(),
+        mode,
+    }
+}
+
+/// Strictly decodes `SetCreativeModeSlotC2S` (`0x32`).
+pub fn decode_set_creative_mode_slot(payload: [u8]) -> (i16, ItemStack) fails { WireError } {
+    let (slot, p1) = read_i16_be(payload, 0u64)?
+    let (stack, _end) = read_wire_slot(payload, p1)?
+    (slot, stack)
 }
 
 /// Encodes `AddEntityS2C` (0x01) for any Vanilla 1.21.1 entity (mobs, items, etc.) into `out`.

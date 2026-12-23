@@ -1,11 +1,13 @@
-/// Survival & creative gameplay helpers for `mc_proto`:
-/// - 9-slot player hotbar (`ItemStack`, Vanilla 1.21.1 item IDs <-> block state IDs)
-/// - Reach & player-AABB collision validation on block placement
-/// - Dropped block `ItemEntity` physics & automatic player pickup into hotbar
-/// - Crafting recipes (`/craft`), `/give`, `/gamemode`, `/time`, `/weather` parsing helpers
+/// Survival & creative gameplay core for `mc_proto`:
+/// - Full 36-slot player inventory (`0..9` hotbar, `9..36` main storage) + 2x2 / 3x3 crafting grid
+/// - Exact Vanilla 1.21.1 numeric item IDs <-> block state IDs
+/// - Real Vanilla block hardness, tool speed multipliers, harvest tiers, and survival dig timing
+/// - Reach & player/mob AABB collision validation on block placement
+/// - Dropped block `ItemEntity` physics & automatic player pickup into inventory
+/// - Live 2x2 & 3x3 Vanilla shaped/shapeless crafting (`ContainerClickC2S 0x0E` + `/craft`)
 namespace mc_proto
 
-// Vanilla 1.21.1 numeric item IDs (from minecraft:item registry)
+// Exact Vanilla 1.21.1 numeric item registry IDs (verified from minecraft:item registry)
 pub const ITEM_AIR: i32 = 0
 pub const ITEM_STONE: i32 = 1
 pub const ITEM_GRANITE: i32 = 2
@@ -28,15 +30,48 @@ pub const ITEM_DIAMOND_BLOCK: i32 = 91
 pub const ITEM_OAK_LOG: i32 = 132
 pub const ITEM_OAK_LEAVES: i32 = 176
 pub const ITEM_GLASS: i32 = 188
+pub const ITEM_SANDSTONE: i32 = 191
 pub const ITEM_WHITE_WOOL: i32 = 202
 pub const ITEM_BRICKS: i32 = 285
 pub const ITEM_OBSIDIAN: i32 = 290
 pub const ITEM_TORCH: i32 = 291
 pub const ITEM_CHEST: i32 = 299
 pub const ITEM_CRAFTING_TABLE: i32 = 300
+pub const ITEM_FURNACE: i32 = 302
+pub const ITEM_COAL: i32 = 803
+pub const ITEM_CHARCOAL: i32 = 804
+pub const ITEM_DIAMOND: i32 = 805
+pub const ITEM_IRON_INGOT: i32 = 811
+pub const ITEM_GOLD_INGOT: i32 = 815
+pub const ITEM_WOODEN_SWORD: i32 = 818
+pub const ITEM_WOODEN_SHOVEL: i32 = 819
+pub const ITEM_WOODEN_PICKAXE: i32 = 820
+pub const ITEM_WOODEN_AXE: i32 = 821
+pub const ITEM_STONE_SWORD: i32 = 823
+pub const ITEM_STONE_SHOVEL: i32 = 824
+pub const ITEM_STONE_PICKAXE: i32 = 825
+pub const ITEM_STONE_AXE: i32 = 826
+pub const ITEM_IRON_SWORD: i32 = 833
+pub const ITEM_IRON_SHOVEL: i32 = 834
+pub const ITEM_IRON_PICKAXE: i32 = 835
+pub const ITEM_IRON_AXE: i32 = 836
+pub const ITEM_DIAMOND_SWORD: i32 = 838
+pub const ITEM_DIAMOND_SHOVEL: i32 = 839
+pub const ITEM_DIAMOND_PICKAXE: i32 = 840
+pub const ITEM_DIAMOND_AXE: i32 = 841
+pub const ITEM_STICK: i32 = 848
+
+// Block state constants matching blood-server/mc-world/block_states_1211.blood
+pub const STATE_SANDSTONE: u16 = 535u16
+pub const STATE_TORCH: u16 = 2355u16
+pub const STATE_OBSIDIAN: u16 = 2354u16
+pub const STATE_CHEST: u16 = 2955u16
+pub const STATE_CRAFTING_TABLE: u16 = 4277u16
+pub const STATE_FURNACE: u16 = 4295u16
 
 pub const MAX_STACK_COUNT: i32 = 64
 pub const HOTBAR_SLOTS: u64 = 9u64
+pub const PLAYER_INV_SLOTS: u64 = 36u64 // 0..9 hotbar, 9..36 main storage
 pub const PLAYER_INV_HOTBAR_BASE: i16 = 36i16
 pub const SURVIVAL_REACH_MAX_SQ: f64 = 36.0 // 6.0 blocks
 pub const CREATIVE_REACH_MAX_SQ: f64 = 64.0 // 8.0 blocks
@@ -58,20 +93,36 @@ pub fn ItemStack.is_empty(s: ItemStack) -> bool {
     s.item_id <= 0 || s.count <= 0
 }
 
-/// Starter 9-slot hotbar matching default building blocks so creative/survival clients
-/// have real items immediately synced via `ContainerSetSlotS2C` (`0x15`).
+/// Returns the Vanilla max stack size for `item_id` (1 for tools/weapons, 64 for blocks/materials).
+pub fn item_max_stack(item_id: i32) -> i32 {
+    if item_id >= ITEM_WOODEN_SWORD && item_id <= ITEM_DIAMOND_AXE {
+        return 1
+    }
+    MAX_STACK_COUNT
+}
+
+/// Starter 36-slot player inventory (`0..9` hotbar populated with real building blocks,
+/// `9..36` empty main storage) synced via `ContainerSetSlotS2C` (`0x15`).
+pub fn default_player_inventory() -> Vec<ItemStack> {
+    let inv = Vec.with_capacity<ItemStack>(PLAYER_INV_SLOTS)
+    inv.push(ItemStack { item_id: ITEM_STONE, count: 64 })
+    inv.push(ItemStack { item_id: ITEM_COBBLESTONE, count: 64 })
+    inv.push(ItemStack { item_id: ITEM_OAK_PLANKS, count: 64 })
+    inv.push(ItemStack { item_id: ITEM_OAK_LOG, count: 64 })
+    inv.push(ItemStack { item_id: ITEM_GRASS_BLOCK, count: 64 })
+    inv.push(ItemStack { item_id: ITEM_DIRT, count: 64 })
+    inv.push(ItemStack { item_id: ITEM_SAND, count: 64 })
+    inv.push(ItemStack { item_id: ITEM_OAK_LEAVES, count: 64 })
+    inv.push(ItemStack { item_id: ITEM_DEEPSLATE, count: 64 })
+    for _ in HOTBAR_SLOTS..PLAYER_INV_SLOTS {
+        inv.push(ItemStack.empty())
+    }
+    inv
+}
+
+/// Backwards-compatible alias for tests.
 pub fn default_hotbar() -> Vec<ItemStack> {
-    let hb = Vec.with_capacity<ItemStack>(HOTBAR_SLOTS)
-    hb.push(ItemStack { item_id: ITEM_STONE, count: 64 })
-    hb.push(ItemStack { item_id: ITEM_COBBLESTONE, count: 64 })
-    hb.push(ItemStack { item_id: ITEM_OAK_PLANKS, count: 64 })
-    hb.push(ItemStack { item_id: ITEM_OAK_LOG, count: 64 })
-    hb.push(ItemStack { item_id: ITEM_GRASS_BLOCK, count: 64 })
-    hb.push(ItemStack { item_id: ITEM_DIRT, count: 64 })
-    hb.push(ItemStack { item_id: ITEM_SAND, count: 64 })
-    hb.push(ItemStack { item_id: ITEM_OAK_LEAVES, count: 64 })
-    hb.push(ItemStack { item_id: ITEM_DEEPSLATE, count: 64 })
-    hb
+    default_player_inventory()
 }
 
 /// Maps a Vanilla 1.21.1 numeric item ID to its placeable block state ID (if any).
@@ -98,20 +149,27 @@ pub fn item_id_to_block_state(item_id: i32) -> Option<u16> {
         132 => .Some(mc_world.OAK_LOG_STATE),
         176 => .Some(mc_world.OAK_LEAVES_STATE),
         188 => .Some(519u16), // glass
+        191 => .Some(STATE_SANDSTONE),
         202 => .Some(2047u16), // white_wool
         285 => .Some(2093u16), // bricks
-        290 => .Some(2354u16), // obsidian
-        291 => .Some(2880u16), // torch
-        299 => .Some(2955u16), // chest
-        300 => .Some(4277u16), // crafting_table
+        290 => .Some(STATE_OBSIDIAN),
+        291 => .Some(STATE_TORCH),
+        299 => .Some(STATE_CHEST),
+        300 => .Some(STATE_CRAFTING_TABLE),
+        302 => .Some(STATE_FURNACE),
         _ => .None,
     }
 }
 
 /// Maps a broken Vanilla 1.21.1 block state ID to the survival item ID it drops.
-/// Mirrors Vanilla drops (e.g. `stone` -> `cobblestone`, `grass_block` -> `dirt`).
+/// Mirrors Vanilla drops (e.g. `stone` -> `cobblestone`, `grass_block` -> `dirt`,
+/// `coal_ore` -> `coal`, `diamond_ore` -> `diamond`).
 pub fn block_state_to_drop_item(state_id: u16) -> Option<i32> {
-    if mc_world.is_air_state(state_id) || state_id == mc_world.WATER_STATE || state_id == mc_world.BEDROCK_1211_STATE || state_id == mc_world.BEDROCK_STATE {
+    if mc_world.is_air_state(state_id)
+        || mc_world.is_fluid_state(state_id)
+        || state_id == mc_world.BEDROCK_1211_STATE
+        || state_id == mc_world.BEDROCK_STATE
+    {
         return .None
     }
     match state_id {
@@ -127,23 +185,169 @@ pub fn block_state_to_drop_item(state_id: u16) -> Option<i32> {
         118u16 => .Some(ITEM_GRAVEL),
         123u16 => .Some(ITEM_GOLD_ORE),
         125u16 => .Some(ITEM_IRON_ORE),
-        127u16 => .Some(ITEM_COAL_ORE),
+        127u16 => .Some(ITEM_COAL), // coal_ore -> coal
         131u16 => .Some(ITEM_OAK_LOG),
         264u16 => .Some(ITEM_OAK_LEAVES),
-        519u16 => .Some(ITEM_GLASS),
+        519u16 => .None, // glass shatters without silk touch
+        535u16 => .Some(ITEM_SANDSTONE),
         2047u16 => .Some(ITEM_WHITE_WOOL),
         2091u16 => .Some(ITEM_GOLD_BLOCK),
         2092u16 => .Some(ITEM_IRON_BLOCK),
         2093u16 => .Some(ITEM_BRICKS),
         2354u16 => .Some(ITEM_OBSIDIAN),
-        2880u16 => .Some(ITEM_TORCH),
+        2355u16 => .Some(ITEM_TORCH),
         2955u16 => .Some(ITEM_CHEST),
-        4274u16 => .Some(ITEM_DIAMOND_ORE),
+        4274u16 => .Some(ITEM_DIAMOND), // diamond_ore -> diamond
         4276u16 => .Some(ITEM_DIAMOND_BLOCK),
         4277u16 => .Some(ITEM_CRAFTING_TABLE),
+        4295u16 => .Some(ITEM_FURNACE),
         24905u16 => .Some(ITEM_DEEPSLATE),
         _ => .Some(ITEM_COBBLESTONE),
     }
+}
+
+/// Vanilla 1.21.1 block hardness in seconds-base (`-1.0` = unbreakable, `0.0` = instant break).
+pub fn block_hardness(state_id: u16) -> f64 {
+    if state_id == mc_world.BEDROCK_1211_STATE || state_id == mc_world.BEDROCK_STATE {
+        return -1.0
+    }
+    if mc_world.is_air_state(state_id) || state_id == STATE_TORCH || state_id == 2005u16 || state_id == 2006u16 || state_id == 10756u16 {
+        return 0.0
+    }
+    match state_id {
+        264u16 => 0.2, // oak_leaves
+        519u16 => 0.3, // glass
+        10u16 => 0.5, // dirt
+        112u16 => 0.5, // sand
+        118u16 => 0.6, // gravel
+        9u16 => 0.6, // grass_block
+        535u16 => 0.8, // sandstone
+        2047u16 => 0.8, // white_wool
+        1u16 => 1.5, // stone
+        2u16 => 1.5, // granite
+        4u16 => 1.5, // diorite
+        6u16 => 1.5, // andesite
+        14u16 => 2.0, // cobblestone
+        15u16 => 2.0, // oak_planks
+        131u16 => 2.0, // oak_log
+        2093u16 => 2.0, // bricks
+        2955u16 => 2.5, // chest
+        4277u16 => 2.5, // crafting_table
+        123u16 => 3.0, // gold_ore
+        125u16 => 3.0, // iron_ore
+        127u16 => 3.0, // coal_ore
+        4274u16 => 3.0, // diamond_ore
+        24905u16 => 3.0, // deepslate
+        4295u16 => 3.5, // furnace
+        2091u16 => 3.0, // gold_block
+        2092u16 => 5.0, // iron_block
+        4276u16 => 5.0, // diamond_block
+        2354u16 => 50.0, // obsidian
+        _ => 1.0,
+    }
+}
+
+// Tool class tags: 0 = none, 1 = pickaxe, 2 = axe, 3 = shovel, 4 = sword
+priv fn tool_class_and_tier(item_id: i32) -> (u8, u8, f64) {
+    match item_id {
+        820 => (1u8, 1u8, 2.0), // wooden_pickaxe
+        825 => (1u8, 2u8, 4.0), // stone_pickaxe
+        835 => (1u8, 3u8, 6.0), // iron_pickaxe
+        840 => (1u8, 4u8, 8.0), // diamond_pickaxe
+        821 => (2u8, 1u8, 2.0), // wooden_axe
+        826 => (2u8, 2u8, 4.0), // stone_axe
+        836 => (2u8, 3u8, 6.0), // iron_axe
+        841 => (2u8, 4u8, 8.0), // diamond_axe
+        819 => (3u8, 1u8, 2.0), // wooden_shovel
+        824 => (3u8, 2u8, 4.0), // stone_shovel
+        834 => (3u8, 3u8, 6.0), // iron_shovel
+        839 => (3u8, 4u8, 8.0), // diamond_shovel
+        818 => (4u8, 1u8, 1.5), // wooden_sword
+        823 => (4u8, 2u8, 1.5), // stone_sword
+        833 => (4u8, 3u8, 1.5), // iron_sword
+        838 => (4u8, 4u8, 1.5), // diamond_sword
+        _ => (0u8, 0u8, 1.0),
+    }
+}
+
+/// Returns `(preferred_tool_class, min_tier_required_for_drop)` for `state_id`.
+/// `min_tier_required_for_drop == 0` means breakable & droppable by bare hand.
+priv fn block_tool_requirement(state_id: u16) -> (u8, u8) {
+    match state_id {
+        // Shovel blocks (droppable by hand)
+        9u16 => (3u8, 0u8), // grass_block
+        10u16 => (3u8, 0u8), // dirt
+        112u16 => (3u8, 0u8), // sand
+        118u16 => (3u8, 0u8), // gravel
+        // Axe blocks (droppable by hand)
+        15u16 => (2u8, 0u8), // oak_planks
+        131u16 => (2u8, 0u8), // oak_log
+        2955u16 => (2u8, 0u8), // chest
+        4277u16 => (2u8, 0u8), // crafting_table
+        // Pickaxe blocks (wood+ required)
+        1u16 => (1u8, 1u8), // stone
+        2u16 => (1u8, 1u8), // granite
+        4u16 => (1u8, 1u8), // diorite
+        6u16 => (1u8, 1u8), // andesite
+        14u16 => (1u8, 1u8), // cobblestone
+        127u16 => (1u8, 1u8), // coal_ore
+        535u16 => (1u8, 1u8), // sandstone
+        2093u16 => (1u8, 1u8), // bricks
+        4295u16 => (1u8, 1u8), // furnace
+        24905u16 => (1u8, 1u8), // deepslate
+        // Stone+ pickaxe required
+        125u16 => (1u8, 2u8), // iron_ore
+        2092u16 => (1u8, 2u8), // iron_block
+        // Iron+ pickaxe required
+        123u16 => (1u8, 3u8), // gold_ore
+        2091u16 => (1u8, 3u8), // gold_block
+        4274u16 => (1u8, 3u8), // diamond_ore
+        4276u16 => (1u8, 3u8), // diamond_block
+        // Diamond pickaxe required
+        2354u16 => (1u8, 4u8), // obsidian
+        _ => (0u8, 0u8),
+    }
+}
+
+/// Whether `held_item_id` satisfies Vanilla harvest tier requirements to drop loot from `state_id`.
+pub fn can_harvest_block(state_id: u16, held_item_id: i32) -> bool {
+    let (req_class, req_tier) = block_tool_requirement(state_id)
+    if req_tier == 0u8 {
+        return true
+    }
+    let (tool_class, tool_tier, _speed) = tool_class_and_tier(held_item_id)
+    tool_class == req_class && tool_tier >= req_tier
+}
+
+/// Computes exact Vanilla 1.21.1 survival break time in server ticks (20 TPS) for breaking
+/// `state_id` while holding `held_item_id`. Returns `-1` for unbreakable blocks, `0` for instant.
+pub fn vanilla_break_ticks(state_id: u16, held_item_id: i32) -> i64 {
+    let h: f64 = block_hardness(state_id)
+    if h < 0.0 {
+        return -1i64
+    }
+    if h == 0.0 {
+        return 0i64
+    }
+    let (req_class, req_tier) = block_tool_requirement(state_id)
+    let (tool_class, tool_tier, tool_speed) = tool_class_and_tier(held_item_id)
+    let right_tool: bool = req_class != 0u8 && tool_class == req_class
+    let speed: f64 = if right_tool { tool_speed } else { 1.0 }
+    let harvest_ok: bool = req_tier == 0u8 || (right_tool && tool_tier >= req_tier)
+    let mult: f64 = if harvest_ok { 1.5 } else { 5.0 }
+    let seconds: f64 = (h * mult) / speed
+    let ticks_f: f64 = seconds * 20.0
+    let ticks: i64 = ticks_f.to_i64()
+    if ticks.to_f64() < ticks_f { ticks + 1i64 } else if ticks < 1i64 { 1i64 } else { ticks }
+}
+
+/// Validates survival dig duration allowing standard Vanilla ~30% network latency tolerance.
+pub fn survival_dig_timing_ok(elapsed_ticks: i64, expected_ticks: i64) -> bool {
+    if expected_ticks <= 1i64 {
+        return true
+    }
+    let min_ticks: i64 = (expected_ticks * 7i64) / 10i64
+    elapsed_ticks >= min_ticks
 }
 
 /// Resolves an item name (with or without `minecraft:` prefix) to a Vanilla 1.21.1 item ID.
@@ -164,6 +368,7 @@ pub fn parse_item_name(raw_name: str) -> Option<i32> {
         "cobblestone" => .Some(ITEM_COBBLESTONE),
         "oak_planks" => .Some(ITEM_OAK_PLANKS),
         "sand" => .Some(ITEM_SAND),
+        "sandstone" => .Some(ITEM_SANDSTONE),
         "gravel" => .Some(ITEM_GRAVEL),
         "coal_ore" => .Some(ITEM_COAL_ORE),
         "iron_ore" => .Some(ITEM_IRON_ORE),
@@ -181,6 +386,29 @@ pub fn parse_item_name(raw_name: str) -> Option<i32> {
         "torch" => .Some(ITEM_TORCH),
         "chest" => .Some(ITEM_CHEST),
         "crafting_table" => .Some(ITEM_CRAFTING_TABLE),
+        "furnace" => .Some(ITEM_FURNACE),
+        "coal" => .Some(ITEM_COAL),
+        "charcoal" => .Some(ITEM_CHARCOAL),
+        "diamond" => .Some(ITEM_DIAMOND),
+        "iron_ingot" => .Some(ITEM_IRON_INGOT),
+        "gold_ingot" => .Some(ITEM_GOLD_INGOT),
+        "stick" => .Some(ITEM_STICK),
+        "wooden_sword" => .Some(ITEM_WOODEN_SWORD),
+        "wooden_shovel" => .Some(ITEM_WOODEN_SHOVEL),
+        "wooden_pickaxe" => .Some(ITEM_WOODEN_PICKAXE),
+        "wooden_axe" => .Some(ITEM_WOODEN_AXE),
+        "stone_sword" => .Some(ITEM_STONE_SWORD),
+        "stone_shovel" => .Some(ITEM_STONE_SHOVEL),
+        "stone_pickaxe" => .Some(ITEM_STONE_PICKAXE),
+        "stone_axe" => .Some(ITEM_STONE_AXE),
+        "iron_sword" => .Some(ITEM_IRON_SWORD),
+        "iron_shovel" => .Some(ITEM_IRON_SHOVEL),
+        "iron_pickaxe" => .Some(ITEM_IRON_PICKAXE),
+        "iron_axe" => .Some(ITEM_IRON_AXE),
+        "diamond_sword" => .Some(ITEM_DIAMOND_SWORD),
+        "diamond_shovel" => .Some(ITEM_DIAMOND_SHOVEL),
+        "diamond_pickaxe" => .Some(ITEM_DIAMOND_PICKAXE),
+        "diamond_axe" => .Some(ITEM_DIAMOND_AXE),
         _ => .None,
     }
 }
@@ -209,45 +437,68 @@ pub fn item_id_name(item_id: i32) -> str {
         132 => "oak_log",
         176 => "oak_leaves",
         188 => "glass",
+        191 => "sandstone",
         202 => "white_wool",
         285 => "bricks",
         290 => "obsidian",
         291 => "torch",
         299 => "chest",
         300 => "crafting_table",
+        302 => "furnace",
+        803 => "coal",
+        804 => "charcoal",
+        805 => "diamond",
+        811 => "iron_ingot",
+        815 => "gold_ingot",
+        818 => "wooden_sword",
+        819 => "wooden_shovel",
+        820 => "wooden_pickaxe",
+        821 => "wooden_axe",
+        823 => "stone_sword",
+        824 => "stone_shovel",
+        825 => "stone_pickaxe",
+        826 => "stone_axe",
+        833 => "iron_sword",
+        834 => "iron_shovel",
+        835 => "iron_pickaxe",
+        836 => "iron_axe",
+        838 => "diamond_sword",
+        839 => "diamond_shovel",
+        840 => "diamond_pickaxe",
+        841 => "diamond_axe",
+        848 => "stick",
         _ => "air",
     }
 }
 
-/// Adds `count` of `item_id` into a 9-slot hotbar, merging into existing stacks first,
-/// then empty slots. Returns `(added_count, last_touched_slot)`.
-pub fn hotbar_add_item(mut hotbar: Vec<ItemStack>, item_id: i32, count: i32) -> (i32, i16) {
+/// Adds `count` of `item_id` into player inventory (hotbar `0..9` first, then main `9..36`),
+/// merging into existing stacks before filling empty slots. Returns `(added_count, last_slot)`.
+pub fn hotbar_add_item(mut inv: Vec<ItemStack>, item_id: i32, count: i32) -> (i32, i16) {
     if item_id <= 0 || count <= 0 {
         return (0, -1i16)
     }
+    let max_st: i32 = item_max_stack(item_id)
     let remaining: i32 = count
     let touched: i16 = -1i16
-    // Pass 1: merge into existing partial stacks of same item_id
-    for i in 0u64..hotbar.len() {
+    for i in 0u64..inv.len() {
         if remaining <= 0 {
             break
         }
-        if hotbar[i].item_id == item_id && hotbar[i].count < MAX_STACK_COUNT {
-            let space: i32 = MAX_STACK_COUNT - hotbar[i].count
+        if inv[i].item_id == item_id && inv[i].count < max_st {
+            let space: i32 = max_st - inv[i].count
             let take: i32 = if remaining < space { remaining } else { space }
-            hotbar[i].count += take
+            inv[i].count += take
             remaining -= take
             touched = i.to_i16()
         }
     }
-    // Pass 2: fill empty slots
-    for i in 0u64..hotbar.len() {
+    for i in 0u64..inv.len() {
         if remaining <= 0 {
             break
         }
-        if hotbar[i].is_empty() {
-            let take: i32 = if remaining < MAX_STACK_COUNT { remaining } else { MAX_STACK_COUNT }
-            hotbar[i] = ItemStack { item_id, count: take }
+        if inv[i].is_empty() {
+            let take: i32 = if remaining < max_st { remaining } else { max_st }
+            inv[i] = ItemStack { item_id, count: take }
             remaining -= take
             touched = i.to_i16()
         }
@@ -255,32 +506,32 @@ pub fn hotbar_add_item(mut hotbar: Vec<ItemStack>, item_id: i32, count: i32) -> 
     (count - remaining, touched)
 }
 
-/// Counts total items of `item_id` across the 9-slot hotbar.
-pub fn hotbar_count_item(hotbar: [ItemStack], item_id: i32) -> i32 {
+/// Counts total items of `item_id` across the player inventory.
+pub fn hotbar_count_item(inv: [ItemStack], item_id: i32) -> i32 {
     let total: i32 = 0
-    for i in 0u64..hotbar.len() {
-        if hotbar[i].item_id == item_id && hotbar[i].count > 0 {
-            total += hotbar[i].count
+    for i in 0u64..inv.len() {
+        if inv[i].item_id == item_id && inv[i].count > 0 {
+            total += inv[i].count
         }
     }
     total
 }
 
-/// Consumes `need` items of `item_id` from the 9-slot hotbar (caller must verify count >= need).
-pub fn hotbar_consume_item(mut hotbar: Vec<ItemStack>, item_id: i32, need: i32) -> bool {
-    if hotbar_count_item(hotbar.view_of(), item_id) < need {
+/// Consumes `need` items of `item_id` from player inventory (returns `false` if insufficient).
+pub fn hotbar_consume_item(mut inv: Vec<ItemStack>, item_id: i32, need: i32) -> bool {
+    if hotbar_count_item(inv.view_of(), item_id) < need {
         return false
     }
     let rem: i32 = need
-    for i in 0u64..hotbar.len() {
+    for i in 0u64..inv.len() {
         if rem <= 0 {
             break
         }
-        if hotbar[i].item_id == item_id && hotbar[i].count > 0 {
-            let take: i32 = if rem < hotbar[i].count { rem } else { hotbar[i].count }
-            hotbar[i].count -= take
-            if hotbar[i].count <= 0 {
-                hotbar[i] = ItemStack.empty()
+        if inv[i].item_id == item_id && inv[i].count > 0 {
+            let take: i32 = if rem < inv[i].count { rem } else { inv[i].count }
+            inv[i].count -= take
+            if inv[i].count <= 0 {
+                inv[i] = ItemStack.empty()
             }
             rem -= take
         }
@@ -288,50 +539,566 @@ pub fn hotbar_consume_item(mut hotbar: Vec<ItemStack>, item_id: i32, need: i32) 
     true
 }
 
-/// Executes a survival crafting recipe against a player's 9-slot hotbar.
-/// Returns `Ok(summary_msg)` on success or `Err(reason)` if unknown or missing ingredients.
-pub fn try_craft_in_hotbar(mut hotbar: Vec<ItemStack>, recipe: str) -> Result<str, str> {
+// ---------------------------------------------------------------------------
+// Real Vanilla 1.21.1 2x2 & 3x3 Crafting Grid Matcher
+// ---------------------------------------------------------------------------
+
+priv fn grid_cell_id(grid: [ItemStack], dim: u64, row: u64, col: u64) -> i32 {
+    let idx: u64 = row * dim + col
+    if idx >= grid.len() || grid[idx].is_empty() {
+        0
+    } else {
+        grid[idx].item_id
+    }
+}
+
+priv fn tool_pickaxe_for_mat(mat: i32) -> i32 {
+    match mat {
+        36 => ITEM_WOODEN_PICKAXE,
+        35 => ITEM_STONE_PICKAXE,
+        811 => ITEM_IRON_PICKAXE,
+        805 => ITEM_DIAMOND_PICKAXE,
+        _ => 0,
+    }
+}
+
+priv fn tool_axe_for_mat(mat: i32) -> i32 {
+    match mat {
+        36 => ITEM_WOODEN_AXE,
+        35 => ITEM_STONE_AXE,
+        811 => ITEM_IRON_AXE,
+        805 => ITEM_DIAMOND_AXE,
+        _ => 0,
+    }
+}
+
+priv fn tool_shovel_for_mat(mat: i32) -> i32 {
+    match mat {
+        36 => ITEM_WOODEN_SHOVEL,
+        35 => ITEM_STONE_SHOVEL,
+        811 => ITEM_IRON_SHOVEL,
+        805 => ITEM_DIAMOND_SHOVEL,
+        _ => 0,
+    }
+}
+
+priv fn tool_sword_for_mat(mat: i32) -> i32 {
+    match mat {
+        36 => ITEM_WOODEN_SWORD,
+        35 => ITEM_STONE_SWORD,
+        811 => ITEM_IRON_SWORD,
+        805 => ITEM_DIAMOND_SWORD,
+        _ => 0,
+    }
+}
+
+/// Evaluates a live 2x2 (`dim = 2`, 4 cells) or 3x3 (`dim = 3`, 9 cells) Vanilla crafting grid
+/// and returns the resulting `ItemStack` (or `.None` if no Vanilla recipe matches).
+pub fn evaluate_crafting_grid(grid: [ItemStack], dim: u64) -> Option<ItemStack> {
+    if dim != 2u64 && dim != 3u64 {
+        return .None
+    }
+    let min_r: u64 = dim
+    let max_r: u64 = 0u64
+    let min_c: u64 = dim
+    let max_c: u64 = 0u64
+    let occupied: u64 = 0u64
+    let single_id: i32 = 0
+
+    for r in 0u64..dim {
+        for c in 0u64..dim {
+            let id: i32 = grid_cell_id(grid, dim, r, c)
+            if id > 0 {
+                occupied += 1u64
+                single_id = id
+                if r < min_r { min_r = r }
+                if r > max_r { max_r = r }
+                if c < min_c { min_c = c }
+                if c > max_c { max_c = c }
+            }
+        }
+    }
+    if occupied == 0u64 {
+        return .None
+    }
+
+    let h: u64 = max_r - min_r + 1u64
+    let w: u64 = max_c - min_c + 1u64
+
+    // 1x1 shapeless conversions
+    if occupied == 1u64 {
+        if single_id == ITEM_OAK_LOG {
+            return .Some(ItemStack { item_id: ITEM_OAK_PLANKS, count: 4 })
+        }
+        if single_id == ITEM_IRON_BLOCK {
+            return .Some(ItemStack { item_id: ITEM_IRON_INGOT, count: 9 })
+        }
+        if single_id == ITEM_GOLD_BLOCK {
+            return .Some(ItemStack { item_id: ITEM_GOLD_INGOT, count: 9 })
+        }
+        if single_id == ITEM_DIAMOND_BLOCK {
+            return .Some(ItemStack { item_id: ITEM_DIAMOND, count: 9 })
+        }
+        return .None
+    }
+
+    // 1x2 vertical recipes (2x2 & 3x3): sticks, torches
+    if w == 1u64 && h == 2u64 && occupied == 2u64 {
+        let top: i32 = grid_cell_id(grid, dim, min_r, min_c)
+        let bot: i32 = grid_cell_id(grid, dim, min_r + 1u64, min_c)
+        if top == ITEM_OAK_PLANKS && bot == ITEM_OAK_PLANKS {
+            return .Some(ItemStack { item_id: ITEM_STICK, count: 4 })
+        }
+        if (top == ITEM_COAL || top == ITEM_CHARCOAL) && bot == ITEM_STICK {
+            return .Some(ItemStack { item_id: ITEM_TORCH, count: 4 })
+        }
+        return .None
+    }
+
+    // 2x2 recipes (2x2 & 3x3): crafting_table, sandstone, bricks
+    if w == 2u64 && h == 2u64 && occupied == 4u64 {
+        let a: i32 = grid_cell_id(grid, dim, min_r, min_c)
+        let b: i32 = grid_cell_id(grid, dim, min_r, min_c + 1u64)
+        let c: i32 = grid_cell_id(grid, dim, min_r + 1u64, min_c)
+        let d: i32 = grid_cell_id(grid, dim, min_r + 1u64, min_c + 1u64)
+        if a == b && b == c && c == d {
+            if a == ITEM_OAK_PLANKS {
+                return .Some(ItemStack { item_id: ITEM_CRAFTING_TABLE, count: 1 })
+            }
+            if a == ITEM_SAND {
+                return .Some(ItemStack { item_id: ITEM_SANDSTONE, count: 1 })
+            }
+            if a == ITEM_COBBLESTONE {
+                return .Some(ItemStack { item_id: ITEM_BRICKS, count: 4 })
+            }
+        }
+        return .None
+    }
+
+    // Remaining recipes require a 3x3 crafting table
+    if dim < 3u64 {
+        return .None
+    }
+
+    // 1x3 vertical recipes: shovel (M / S / S) and sword (M / M / S)
+    if w == 1u64 && h == 3u64 && occupied == 3u64 {
+        let r0: i32 = grid_cell_id(grid, dim, 0u64, min_c)
+        let r1: i32 = grid_cell_id(grid, dim, 1u64, min_c)
+        let r2: i32 = grid_cell_id(grid, dim, 2u64, min_c)
+        if r1 == ITEM_STICK && r2 == ITEM_STICK {
+            let shov: i32 = tool_shovel_for_mat(r0)
+            if shov > 0 {
+                return .Some(ItemStack { item_id: shov, count: 1 })
+            }
+        }
+        if r0 == r1 && r2 == ITEM_STICK {
+            let sw: i32 = tool_sword_for_mat(r0)
+            if sw > 0 {
+                return .Some(ItemStack { item_id: sw, count: 1 })
+            }
+        }
+        return .None
+    }
+
+    // 2x3 recipes: axe (MM / MS / _S or mirrored MM / SM / S_)
+    if w == 2u64 && h == 3u64 && occupied == 5u64 {
+        let c00: i32 = grid_cell_id(grid, dim, 0u64, min_c)
+        let c01: i32 = grid_cell_id(grid, dim, 0u64, min_c + 1u64)
+        let c10: i32 = grid_cell_id(grid, dim, 1u64, min_c)
+        let c11: i32 = grid_cell_id(grid, dim, 1u64, min_c + 1u64)
+        let c20: i32 = grid_cell_id(grid, dim, 2u64, min_c)
+        let c21: i32 = grid_cell_id(grid, dim, 2u64, min_c + 1u64)
+        if c00 == c01 && c00 == c10 && c11 == ITEM_STICK && c20 == 0 && c21 == ITEM_STICK {
+            let ax: i32 = tool_axe_for_mat(c00)
+            if ax > 0 { return .Some(ItemStack { item_id: ax, count: 1 }) }
+        }
+        if c00 == c01 && c00 == c11 && c10 == ITEM_STICK && c20 == ITEM_STICK && c21 == 0 {
+            let ax: i32 = tool_axe_for_mat(c00)
+            if ax > 0 { return .Some(ItemStack { item_id: ax, count: 1 }) }
+        }
+        return .None
+    }
+
+    // 3x3 recipes: pickaxe, chest, furnace, 9x mineral blocks
+    if w == 3u64 && h == 3u64 {
+        let c00: i32 = grid_cell_id(grid, dim, 0u64, 0u64)
+        let c01: i32 = grid_cell_id(grid, dim, 0u64, 1u64)
+        let c02: i32 = grid_cell_id(grid, dim, 0u64, 2u64)
+        let c10: i32 = grid_cell_id(grid, dim, 1u64, 0u64)
+        let c11: i32 = grid_cell_id(grid, dim, 1u64, 1u64)
+        let c12: i32 = grid_cell_id(grid, dim, 1u64, 2u64)
+        let c20: i32 = grid_cell_id(grid, dim, 2u64, 0u64)
+        let c21: i32 = grid_cell_id(grid, dim, 2u64, 1u64)
+        let c22: i32 = grid_cell_id(grid, dim, 2u64, 2u64)
+
+        // Pickaxe: MMM / _S_ / _S_
+        if occupied == 5u64 && c00 == c01 && c01 == c02 && c10 == 0 && c11 == ITEM_STICK && c12 == 0 && c20 == 0 && c21 == ITEM_STICK && c22 == 0 {
+            let pk: i32 = tool_pickaxe_for_mat(c00)
+            if pk > 0 {
+                return .Some(ItemStack { item_id: pk, count: 1 })
+            }
+        }
+
+        // Ring (chest / furnace): 8 identical around empty center
+        if occupied == 8u64 && c11 == 0 && c00 == c01 && c00 == c02 && c00 == c10 && c00 == c12 && c00 == c20 && c00 == c21 && c00 == c22 {
+            if c00 == ITEM_OAK_PLANKS {
+                return .Some(ItemStack { item_id: ITEM_CHEST, count: 1 })
+            }
+            if c00 == ITEM_COBBLESTONE {
+                return .Some(ItemStack { item_id: ITEM_FURNACE, count: 1 })
+            }
+        }
+
+        // Full 3x3 mineral storage blocks
+        if occupied == 9u64 && c00 == c01 && c00 == c02 && c00 == c10 && c00 == c11 && c00 == c12 && c00 == c20 && c00 == c21 && c00 == c22 {
+            if c00 == ITEM_IRON_INGOT {
+                return .Some(ItemStack { item_id: ITEM_IRON_BLOCK, count: 1 })
+            }
+            if c00 == ITEM_GOLD_INGOT {
+                return .Some(ItemStack { item_id: ITEM_GOLD_BLOCK, count: 1 })
+            }
+            if c00 == ITEM_DIAMOND {
+                return .Some(ItemStack { item_id: ITEM_DIAMOND_BLOCK, count: 1 })
+            }
+        }
+    }
+
+    .None
+}
+
+/// Builds the full wire slot array for `ContainerSetContentS2C` (`0x13`):
+/// - `window_id == 0` (player inventory, 46 slots):
+///   `0` = 2x2 craft result, `1..=4` = 2x2 grid, `5..=8` = armor (empty),
+///   `9..=35` = main inv (`9..36`), `36..=44` = hotbar (`0..9`), `45` = offhand (empty).
+/// - `window_id > 0` (3x3 crafting table, 46 slots):
+///   `0` = 3x3 craft result, `1..=9` = 3x3 grid,
+///   `10..=36` = main inv (`9..36`), `37..=45` = hotbar (`0..9`).
+pub fn build_container_window_slots(
+    inv: [ItemStack],
+    craft_grid: [ItemStack],
+    window_id: u8,
+) -> Vec<ItemStack> {
+    let out = Vec.with_capacity<ItemStack>(46u64)
+    if window_id == 0u8 {
+        let res = evaluate_crafting_grid(craft_grid, 2u64) ?? ItemStack.empty()
+        out.push(res)
+        for i in 0u64..4u64 {
+            out.push(if i < craft_grid.len() { craft_grid[i] } else { ItemStack.empty() })
+        }
+        // Armor slots 5..=8
+        for _ in 0u64..4u64 {
+            out.push(ItemStack.empty())
+        }
+        // Main inventory slots 9..=35
+        for i in 9u64..36u64 {
+            out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
+        }
+        // Hotbar slots 36..=44
+        for i in 0u64..9u64 {
+            out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
+        }
+        // Offhand slot 45
+        out.push(ItemStack.empty())
+    } else {
+        let res = evaluate_crafting_grid(craft_grid, 3u64) ?? ItemStack.empty()
+        out.push(res)
+        for i in 0u64..9u64 {
+            out.push(if i < craft_grid.len() { craft_grid[i] } else { ItemStack.empty() })
+        }
+        // Main inventory slots 10..=36
+        for i in 9u64..36u64 {
+            out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
+        }
+        // Hotbar slots 37..=45
+        for i in 0u64..9u64 {
+            out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
+        }
+    }
+    out
+}
+
+/// Applies one standard pickup/place click (`button == 0` left, `button == 1` right) between
+/// `target` slot and `carried` cursor stack, returning `(new_target, new_carried)`.
+priv fn apply_slot_pickup_place(target: ItemStack, carried: ItemStack, button: i8) -> (ItemStack, ItemStack) {
+    if button == 0i8 {
+        // Left click: pick up, place all, merge, or swap
+        if carried.is_empty() {
+            return (ItemStack.empty(), target)
+        }
+        if target.is_empty() {
+            return (carried, ItemStack.empty())
+        }
+        if target.item_id == carried.item_id {
+            let max_st: i32 = item_max_stack(target.item_id)
+            let space: i32 = max_st - target.count
+            if space > 0 {
+                let take: i32 = if carried.count < space { carried.count } else { space }
+                let nt = ItemStack { item_id: target.item_id, count: target.count + take }
+                let rem: i32 = carried.count - take
+                let nc = if rem > 0 { ItemStack { item_id: carried.item_id, count: rem } } else { ItemStack.empty() }
+                return (nt, nc)
+            }
+        }
+        return (carried, target)
+    } else if button == 1i8 {
+        // Right click: split half when cursor empty, or place 1 item when holding stack
+        if carried.is_empty() {
+            if target.is_empty() {
+                return (target, carried)
+            }
+            let take: i32 = (target.count + 1) / 2
+            let rem: i32 = target.count - take
+            let nt = if rem > 0 { ItemStack { item_id: target.item_id, count: rem } } else { ItemStack.empty() }
+            return (nt, ItemStack { item_id: target.item_id, count: take })
+        }
+        if target.is_empty() {
+            let rem: i32 = carried.count - 1
+            let nc = if rem > 0 { ItemStack { item_id: carried.item_id, count: rem } } else { ItemStack.empty() }
+            return (ItemStack { item_id: carried.item_id, count: 1 }, nc)
+        }
+        if target.item_id == carried.item_id && target.count < item_max_stack(target.item_id) {
+            let rem: i32 = carried.count - 1
+            let nc = if rem > 0 { ItemStack { item_id: carried.item_id, count: rem } } else { ItemStack.empty() }
+            return (ItemStack { item_id: target.item_id, count: target.count + 1 }, nc)
+        }
+    }
+    (target, carried)
+}
+
+/// Applies one `ClickContainerC2S` (`0x0E`) action onto player `inv`, `craft_grid`, and `carried`
+/// cursor stack for either window `0` (2x2 player crafting) or window `> 0` (3x3 crafting table).
+/// Returns updated `carried` stack.
+pub fn apply_container_click(
+    mut inv: Vec<ItemStack>,
+    mut craft_grid: Vec<ItemStack>,
+    carried: ItemStack,
+    window_id: u8,
+    slot: i16,
+    button: i8,
+    mode: i32,
+) -> ItemStack {
+    let dim: u64 = if window_id == 0u8 { 2u64 } else { 3u64 }
+    let grid_cells: u64 = dim * dim
+
+    // Slot 0 = crafting result output
+    if slot == 0i16 {
+        let .Some(result) = evaluate_crafting_grid(craft_grid.view_of(), dim) else {
+            return carried
+        }
+        if mode == 1 {
+            // Shift-click: craft as many as fit into inventory (up to 64 cycles)
+            let cur_res_opt: Option<ItemStack> = .Some(result)
+            let cycles: i32 = 0
+            while cycles < 64 {
+                let .Some(cur_res) = cur_res_opt else { break }
+                if cur_res.item_id != result.item_id { break }
+                let (added, _) = hotbar_add_item(mut inv, cur_res.item_id, cur_res.count)
+                if added < cur_res.count { break }
+                for gi in 0u64..grid_cells {
+                    if !craft_grid[gi].is_empty() {
+                        craft_grid[gi].count -= 1
+                        if craft_grid[gi].count <= 0 {
+                            craft_grid[gi] = ItemStack.empty()
+                        }
+                    }
+                }
+                cur_res_opt = evaluate_crafting_grid(craft_grid.view_of(), dim)
+                cycles += 1
+            }
+            return carried
+        }
+        // Normal click on result slot -> pick up into cursor and consume 1 per non-empty grid cell
+        let can_take: bool = if carried.is_empty() {
+            true
+        } else {
+            carried.item_id == result.item_id
+                && (carried.count + result.count) <= item_max_stack(result.item_id)
+        }
+        if !can_take {
+            return carried
+        }
+        let next_carried = if carried.is_empty() {
+            result
+        } else {
+            ItemStack { item_id: carried.item_id, count: carried.count + result.count }
+        }
+        for gi in 0u64..grid_cells {
+            if !craft_grid[gi].is_empty() {
+                craft_grid[gi].count -= 1
+                if craft_grid[gi].count <= 0 {
+                    craft_grid[gi] = ItemStack.empty()
+                }
+            }
+        }
+        return next_carried
+    }
+
+    if slot < 0i16 {
+        return carried
+    }
+    let s_u64: u64 = slot.to_u64()
+
+    // Crafting grid input slots: 1..=4 (window 0) or 1..=9 (window > 0)
+    if s_u64 >= 1u64 && s_u64 <= grid_cells {
+        let gi: u64 = s_u64 - 1u64
+        if mode == 1 {
+            // Shift-click from grid back to inventory
+            if !craft_grid[gi].is_empty() {
+                let (added, _) = hotbar_add_item(mut inv, craft_grid[gi].item_id, craft_grid[gi].count)
+                craft_grid[gi].count -= added
+                if craft_grid[gi].count <= 0 {
+                    craft_grid[gi] = ItemStack.empty()
+                }
+            }
+            return carried
+        }
+        let (nt, nc) = apply_slot_pickup_place(craft_grid[gi], carried, button)
+        craft_grid[gi] = nt
+        return nc
+    }
+
+    // Resolve player inventory index from wire slot
+    let inv_idx_opt: Option<u64> = if window_id == 0u8 {
+        if s_u64 >= 9u64 && s_u64 <= 35u64 {
+            .Some(s_u64)
+        } else if s_u64 >= 36u64 && s_u64 <= 44u64 {
+            .Some(s_u64 - 36u64)
+        } else {
+            .None
+        }
+    } else {
+        if s_u64 >= 10u64 && s_u64 <= 36u64 {
+            .Some(s_u64 - 1u64) // maps 10..=36 -> 9..=35
+        } else if s_u64 >= 37u64 && s_u64 <= 45u64 {
+            .Some(s_u64 - 37u64) // maps 37..=45 -> 0..=8
+        } else {
+            .None
+        }
+    }
+
+    let .Some(inv_idx) = inv_idx_opt else {
+        return carried
+    }
+    if inv_idx >= inv.len() {
+        return carried
+    }
+
+    if mode == 1 {
+        // Shift-click from inventory into first empty crafting grid slot
+        if !inv[inv_idx].is_empty() {
+            for gi in 0u64..grid_cells {
+                if craft_grid[gi].is_empty() {
+                    craft_grid[gi] = inv[inv_idx]
+                    inv[inv_idx] = ItemStack.empty()
+                    break
+                }
+            }
+        }
+        return carried
+    }
+
+    let (nt, nc) = apply_slot_pickup_place(inv[inv_idx], carried, button)
+    inv[inv_idx] = nt
+    nc
+}
+
+/// Executes a survival crafting recipe via `/craft <recipe>` against player inventory.
+pub fn try_craft_in_hotbar(mut inv: Vec<ItemStack>, recipe: str) -> Result<str, str> {
     let r: str = if recipe.starts_with("minecraft:") {
         recipe[10u64..recipe.len()].clone()
     } else {
         recipe.clone()
     }
     if r == "oak_planks" {
-        if !hotbar_consume_item(mut hotbar, ITEM_OAK_LOG, 1) {
+        if !hotbar_consume_item(mut inv, ITEM_OAK_LOG, 1) {
             return .Err("Need 1x oak_log to craft 4x oak_planks")
         }
-        let (added, _) = hotbar_add_item(mut hotbar, ITEM_OAK_PLANKS, 4)
+        let (added, _) = hotbar_add_item(mut inv, ITEM_OAK_PLANKS, 4)
         return .Ok("Crafted ${added}x oak_planks from 1x oak_log")
     }
+    if r == "stick" || r == "sticks" {
+        if !hotbar_consume_item(mut inv, ITEM_OAK_PLANKS, 2) {
+            return .Err("Need 2x oak_planks to craft 4x stick")
+        }
+        let (added, _) = hotbar_add_item(mut inv, ITEM_STICK, 4)
+        return .Ok("Crafted ${added}x stick from 2x oak_planks")
+    }
     if r == "crafting_table" {
-        if !hotbar_consume_item(mut hotbar, ITEM_OAK_PLANKS, 4) {
+        if !hotbar_consume_item(mut inv, ITEM_OAK_PLANKS, 4) {
             return .Err("Need 4x oak_planks to craft 1x crafting_table")
         }
-        let (added, _) = hotbar_add_item(mut hotbar, ITEM_CRAFTING_TABLE, 1)
+        let (added, _) = hotbar_add_item(mut inv, ITEM_CRAFTING_TABLE, 1)
         return .Ok("Crafted ${added}x crafting_table from 4x oak_planks")
     }
     if r == "chest" {
-        if !hotbar_consume_item(mut hotbar, ITEM_OAK_PLANKS, 8) {
+        if !hotbar_consume_item(mut inv, ITEM_OAK_PLANKS, 8) {
             return .Err("Need 8x oak_planks to craft 1x chest")
         }
-        let (added, _) = hotbar_add_item(mut hotbar, ITEM_CHEST, 1)
+        let (added, _) = hotbar_add_item(mut inv, ITEM_CHEST, 1)
         return .Ok("Crafted ${added}x chest from 8x oak_planks")
     }
+    if r == "furnace" {
+        if !hotbar_consume_item(mut inv, ITEM_COBBLESTONE, 8) {
+            return .Err("Need 8x cobblestone to craft 1x furnace")
+        }
+        let (added, _) = hotbar_add_item(mut inv, ITEM_FURNACE, 1)
+        return .Ok("Crafted ${added}x furnace from 8x cobblestone")
+    }
     if r == "bricks" {
-        if !hotbar_consume_item(mut hotbar, ITEM_COBBLESTONE, 4) {
+        if !hotbar_consume_item(mut inv, ITEM_COBBLESTONE, 4) {
             return .Err("Need 4x cobblestone to craft 4x bricks")
         }
-        let (added, _) = hotbar_add_item(mut hotbar, ITEM_BRICKS, 4)
+        let (added, _) = hotbar_add_item(mut inv, ITEM_BRICKS, 4)
         return .Ok("Crafted ${added}x bricks from 4x cobblestone")
     }
     if r == "torch" {
-        if !hotbar_consume_item(mut hotbar, ITEM_OAK_PLANKS, 1) {
-            return .Err("Need 1x oak_planks to craft 4x torch")
+        if hotbar_consume_item(mut inv, ITEM_COAL, 1) && hotbar_consume_item(mut inv, ITEM_STICK, 1) {
+            let (added, _) = hotbar_add_item(mut inv, ITEM_TORCH, 4)
+            return .Ok("Crafted ${added}x torch from 1x coal + 1x stick")
         }
-        let (added, _) = hotbar_add_item(mut hotbar, ITEM_TORCH, 4)
+        if !hotbar_consume_item(mut inv, ITEM_OAK_PLANKS, 1) {
+            return .Err("Need 1x coal + 1x stick (or 1x oak_planks) to craft 4x torch")
+        }
+        let (added, _) = hotbar_add_item(mut inv, ITEM_TORCH, 4)
         return .Ok("Crafted ${added}x torch from 1x oak_planks")
     }
-    .Err("Unknown recipe '${recipe}'. Try: oak_planks, crafting_table, chest, bricks, torch")
+    if r == "wooden_pickaxe" {
+        if hotbar_count_item(inv.view_of(), ITEM_OAK_PLANKS) < 3 || hotbar_count_item(inv.view_of(), ITEM_STICK) < 2 {
+            return .Err("Need 3x oak_planks + 2x stick to craft 1x wooden_pickaxe")
+        }
+        let _ = hotbar_consume_item(mut inv, ITEM_OAK_PLANKS, 3)
+        let _ = hotbar_consume_item(mut inv, ITEM_STICK, 2)
+        let (added, _) = hotbar_add_item(mut inv, ITEM_WOODEN_PICKAXE, 1)
+        return .Ok("Crafted ${added}x wooden_pickaxe")
+    }
+    if r == "stone_pickaxe" {
+        if hotbar_count_item(inv.view_of(), ITEM_COBBLESTONE) < 3 || hotbar_count_item(inv.view_of(), ITEM_STICK) < 2 {
+            return .Err("Need 3x cobblestone + 2x stick to craft 1x stone_pickaxe")
+        }
+        let _ = hotbar_consume_item(mut inv, ITEM_COBBLESTONE, 3)
+        let _ = hotbar_consume_item(mut inv, ITEM_STICK, 2)
+        let (added, _) = hotbar_add_item(mut inv, ITEM_STONE_PICKAXE, 1)
+        return .Ok("Crafted ${added}x stone_pickaxe")
+    }
+    if r == "iron_pickaxe" {
+        if hotbar_count_item(inv.view_of(), ITEM_IRON_INGOT) < 3 || hotbar_count_item(inv.view_of(), ITEM_STICK) < 2 {
+            return .Err("Need 3x iron_ingot + 2x stick to craft 1x iron_pickaxe")
+        }
+        let _ = hotbar_consume_item(mut inv, ITEM_IRON_INGOT, 3)
+        let _ = hotbar_consume_item(mut inv, ITEM_STICK, 2)
+        let (added, _) = hotbar_add_item(mut inv, ITEM_IRON_PICKAXE, 1)
+        return .Ok("Crafted ${added}x iron_pickaxe")
+    }
+    if r == "diamond_pickaxe" {
+        if hotbar_count_item(inv.view_of(), ITEM_DIAMOND) < 3 || hotbar_count_item(inv.view_of(), ITEM_STICK) < 2 {
+            return .Err("Need 3x diamond + 2x stick to craft 1x diamond_pickaxe")
+        }
+        let _ = hotbar_consume_item(mut inv, ITEM_DIAMOND, 3)
+        let _ = hotbar_consume_item(mut inv, ITEM_STICK, 2)
+        let (added, _) = hotbar_add_item(mut inv, ITEM_DIAMOND_PICKAXE, 1)
+        return .Ok("Crafted ${added}x diamond_pickaxe")
+    }
+    .Err("Unknown recipe '${recipe}'. Try: oak_planks, stick, crafting_table, chest, furnace, bricks, torch, wooden_pickaxe, stone_pickaxe, iron_pickaxe, diamond_pickaxe")
 }
 
 /// Checks whether a block at `pos` is within player reach distance from eye position `(px, py+1.62, pz)`.
@@ -362,6 +1129,26 @@ pub fn block_intersects_player(pos: mc_world.BlockPos, px: f64, py: f64, pz: f64
     let pz1: f64 = pz + 0.3
 
     (bx0 < px1 && bx1 > px0) && (by0 < py1 && by1 > py0) && (bz0 < pz1 && bz1 > pz0)
+}
+
+/// Returns `true` if placing a solid block at `pos` intersects a mob's bounding box
+/// (`width = 0.8`, `height = 1.6`, centered at `(mx, mz)` with feet at `my`).
+pub fn block_intersects_mob(pos: mc_world.BlockPos, mx: f64, my: f64, mz: f64) -> bool {
+    let bx0: f64 = pos.x.to_f64()
+    let bx1: f64 = bx0 + 1.0
+    let by0: f64 = pos.y.to_f64()
+    let by1: f64 = by0 + 1.0
+    let bz0: f64 = pos.z.to_f64()
+    let bz1: f64 = bz0 + 1.0
+
+    let mx0: f64 = mx - 0.4
+    let mx1: f64 = mx + 0.4
+    let my0: f64 = my
+    let my1: f64 = my + 1.6
+    let mz0: f64 = mz - 0.4
+    let mz1: f64 = mz + 0.4
+
+    (bx0 < mx1 && bx1 > mx0) && (by0 < my1 && by1 > my0) && (bz0 < mz1 && bz1 > mz0)
 }
 
 /// Parses `/gamemode <arg>` into Vanilla mode ID (`0=survival, 1=creative, 2=adventure, 3=spectator`).
@@ -425,7 +1212,7 @@ pub struct DroppedItem {
     pub pickup_delay: u16
 }
 
-/// Pool of live dropped item entities spawned when players break blocks.
+/// Pool of live dropped item entities spawned when players break blocks or loaded from `.mca`.
 pub struct ItemDropPool {
     pub items: Vec<DroppedItem>
     pub next_entity_id: i32

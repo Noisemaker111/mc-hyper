@@ -184,6 +184,8 @@ pub linear struct WorldHost {
     pub weather_thunder: bool
     pub disk_chunks_loaded: u64
     pub gen_chunks_loaded: u64
+    pub disk_items_loaded: u64
+    pub entities_loaded_chunks: Set<mc_world.ChunkPos>
     pub chunks_streamed_total: u64
     pub chunks_unloaded_total: u64
     pub saves_completed: u64
@@ -221,6 +223,60 @@ priv fn region_dir_path(world_dir: str) -> str {
 
 priv fn region_file_path(world_dir: str, rp: mc_world.RegionPos) -> str {
     "${region_dir_path(world_dir)}/r.${rp.rx}.${rp.rz}.mca"
+}
+
+priv fn entities_dir_path(world_dir: str) -> str {
+    if world_dir.ends_with("/") {
+        "${world_dir}entities"
+    } else {
+        "${world_dir}/entities"
+    }
+}
+
+priv fn entities_file_path(world_dir: str, rp: mc_world.RegionPos) -> str {
+    "${entities_dir_path(world_dir)}/r.${rp.rx}.${rp.rz}.mca"
+}
+
+priv fn level_dat_path(world_dir: str) -> str {
+    if world_dir.ends_with("/") {
+        "${world_dir}level.dat"
+    } else {
+        "${world_dir}/level.dat"
+    }
+}
+
+/// Spawns decoded real `.mca` entities into `mobs` (living mobs) or `drops` (`minecraft:item`).
+priv fn hydrate_disk_entities_into(
+    entities: [mc_world.DiskEntity],
+    mut mobs: mc_tick.MobPool,
+    mut drops: ItemDropPool,
+) -> u64 {
+    let items_loaded: u64 = 0u64
+    for i in 0u64..entities.len() {
+        let e = entities[i]
+        if mc_tick.parse_mob_kind(e.entity_id_str) is .Some(kind) {
+            let _ = mobs.spawn_full(
+                kind,
+                e.x,
+                e.y,
+                e.z,
+                e.vx,
+                e.vy,
+                e.vz,
+                e.yaw,
+                e.pitch,
+                e.health,
+                e.on_ground,
+                mc_tick.MobSpawnOrigin.FromDisk,
+            )
+        } else if e.entity_id_str == "minecraft:item" {
+            let item_id: i32 = parse_item_name(e.item_id_str) ?? ITEM_COBBLESTONE
+            let cnt: i32 = if e.item_count > 0 { e.item_count } else { 1 }
+            let _ = drops.spawn(item_id, cnt, e.x, e.y, e.z)
+            items_loaded += 1u64
+        }
+    }
+    items_loaded
 }
 
 /// Collects all chunk coords in `(center_x - r ..= center_x + r) x (center_z - r ..= center_z + r)`
@@ -315,6 +371,8 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
         weather_thunder: false,
         disk_chunks_loaded: 0u64,
         gen_chunks_loaded: total_gen,
+        disk_items_loaded: 0u64,
+        entities_loaded_chunks: Set.new<mc_world.ChunkPos>(),
         chunks_streamed_total: 0u64,
         chunks_unloaded_total: 0u64,
         saves_completed: 0u64,
@@ -339,9 +397,10 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
     }
 }
 
-/// Loads real 1.21.1 Anvil chunks from `<world_dir>/region/r.x.z.mca` via `blood-anvil`
-/// (preserving full disk NBT bytes for lossless round-trip saves), falling back to
-/// deterministic varied Overworld generation for any missing region or chunk slot.
+/// Loads real 1.21.1 Anvil chunks from `<world_dir>/region/r.x.z.mca`, real world metadata
+/// from `<world_dir>/level.dat`, and real Vanilla entities from `<world_dir>/entities/r.x.z.mca`
+/// via `blood-anvil`, preserving full disk NBT bytes for lossless round-trip saves and falling
+/// back to deterministic varied Overworld generation for any missing region or chunk slot.
 pub fn WorldHost.load_or_generate(
     world_dir: str,
     chunk_radius: i32,
@@ -351,10 +410,43 @@ pub fn WorldHost.load_or_generate(
         return WorldHost.generate(chunk_radius, seed)
     }
 
-    let coords = collect_sorted_chunk_coords_around(0, 0, chunk_radius)
+    // Read real Vanilla `level.dat` when present for authentic spawn point & world time.
+    let spawn_block_x: i32 = 0
+    let spawn_block_z: i32 = 0
+    let spawn_surface_y: i32 = 64i32
+    let has_level_dat = false
+    let init_world_age: i64 = 0i64
+    let init_day_time: i64 = 1000i64
 
-    // Discover unique region files needed for this radius and parse only their 8 KiB headers.
+    let lpath: str = level_dat_path(world_dir)
+    let has_ld: bool = std.sys.Fs.exists(lpath) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if has_ld {
+        let lbytes = try std.sys.Fs.read(lpath)
+        if lbytes is .Ok(raw_ld) {
+            let parsed_ld = try mc_world.parse_level_dat_bytes(raw_ld.view_of())
+            if parsed_ld is .Ok(info) {
+                spawn_block_x = info.spawn_x
+                spawn_block_z = info.spawn_z
+                spawn_surface_y = info.spawn_y
+                init_world_age = info.world_age
+                init_day_time = info.day_time % 24_000i64
+                if init_day_time < 0i64 {
+                    init_day_time += 24_000i64
+                }
+                has_level_dat = true
+            }
+        }
+    }
+
+    let center_cx: i32 = mc_world.floor_div_16(spawn_block_x)
+    let center_cz: i32 = mc_world.floor_div_16(spawn_block_z)
+    let coords = collect_sorted_chunk_coords_around(center_cx, center_cz, chunk_radius)
+
+    // Discover unique region & entities .mca files needed for this spawn window.
     let loaded_mcas: Vec<LoadedMcaRegion> = []
+    let loaded_ent_mcas: Vec<LoadedMcaRegion> = []
     let seen_regions: Vec<mc_world.RegionPos> = []
     for i in 0u64..coords.len() {
         let rp = coords[i].region_pos()
@@ -365,22 +457,40 @@ pub fn WorldHost.load_or_generate(
             continue
         }
         seen_regions.push(rp)
+
         let path: str = region_file_path(world_dir, rp)
         let exists: bool = std.sys.Fs.exists(path) catch {
             std.sys.IoError { .. } => false,
         }
-        if !exists {
-            continue
+        if exists {
+            let read_res = try std.sys.Fs.read(path)
+            if read_res is .Ok(bytes) {
+                let hdr_res = try anvil.parse_region_header(bytes.view_of())
+                if hdr_res is .Ok(header) {
+                    loaded_mcas.push(LoadedMcaRegion {
+                        pos: rp,
+                        bytes: move bytes,
+                        header: move header,
+                    })
+                }
+            }
         }
-        let read_res = try std.sys.Fs.read(path)
-        if read_res is .Ok(bytes) {
-            let hdr_res = try anvil.parse_region_header(bytes.view_of())
-            if hdr_res is .Ok(header) {
-                loaded_mcas.push(LoadedMcaRegion {
-                    pos: rp,
-                    bytes: move bytes,
-                    header: move header,
-                })
+
+        let epath: str = entities_file_path(world_dir, rp)
+        let e_exists: bool = std.sys.Fs.exists(epath) catch {
+            std.sys.IoError { .. } => false,
+        }
+        if e_exists {
+            let eread = try std.sys.Fs.read(epath)
+            if eread is .Ok(ebytes) {
+                let ehdr = try anvil.parse_region_header(ebytes.view_of())
+                if ehdr is .Ok(eheader) {
+                    loaded_ent_mcas.push(LoadedMcaRegion {
+                        pos: rp,
+                        bytes: move ebytes,
+                        header: move eheader,
+                    })
+                }
             }
         }
     }
@@ -391,9 +501,12 @@ pub fn WorldHost.load_or_generate(
     let pending_regions: Vec<mc_world.Region> = []
     let chunk_cache: Vec<ChunkCacheEntry> = Vec.with_capacity<ChunkCacheEntry>(coords.len())
     let chunk_index: Map<mc_world.ChunkPos, u64> = Map.new<mc_world.ChunkPos, u64>()
-    let spawn_surface_y: i32 = 64i32
+    let entities_loaded_chunks: Set<mc_world.ChunkPos> = Set.new<mc_world.ChunkPos>()
+    let mobs = mc_tick.MobPool.new(1024u64, seed)
+    let drops = ItemDropPool.new()
     let disk_loaded: u64 = 0u64
     let gen_loaded: u64 = 0u64
+    let disk_items_loaded: u64 = 0u64
 
     for i in 0u64..coords.len() {
         let cp = coords[i]
@@ -427,6 +540,31 @@ pub fn WorldHost.load_or_generate(
             }
         }
 
+        // Hydrate real entities from `<world_dir>/entities/r.x.z.mca` for this chunk.
+        let emca_idx: u64 = for ei in 0u64..loaded_ent_mcas.len() {
+            if loaded_ent_mcas[ei].pos == rp { break ei }
+        } else { loaded_ent_mcas.len() }
+        if emca_idx < loaded_ent_mcas.len() {
+            let eslot: u64 = anvil.chunk_slot(cp.x, cp.z)
+            let eloc = loaded_ent_mcas[emca_idx].header.locations[eslot]
+            if !eloc.is_empty() {
+                let edec = try anvil.decompress_chunk_loc_into(
+                    loaded_ent_mcas[emca_idx].bytes.view_of(),
+                    eslot,
+                    eloc,
+                    mut inflate_scratch,
+                    mut raw_buf,
+                )
+                if edec is .Ok(_) {
+                    let ents_res = try mc_world.decode_entities_chunk_nbt(raw_buf.view_of())
+                    if ents_res is .Ok(ents) {
+                        disk_items_loaded += hydrate_disk_entities_into(ents.view_of(), mut mobs, mut drops)
+                    }
+                }
+            }
+        }
+        let _ = entities_loaded_chunks.insert(cp)
+
         let from_disk: bool = disk_chunk.is_some()
         let chunk: mc_world.Chunk = match disk_chunk {
             .Some(c) => {
@@ -439,9 +577,11 @@ pub fn WorldHost.load_or_generate(
             },
         }
 
-        if cp.x == 0 && cp.z == 0 {
-            let sy: i32 = chunk.surface_y(0u8, 0u8)
-            spawn_surface_y = if sy <= mc_world.CHUNK_MIN_Y { 64i32 } else { sy }
+        if cp.x == center_cx && cp.z == center_cz {
+            let sy: i32 = chunk.surface_y(mc_world.floor_mod_16(spawn_block_x), mc_world.floor_mod_16(spawn_block_z))
+            if sy > mc_world.CHUNK_MIN_Y && (!has_level_dat || sy > spawn_surface_y) {
+                spawn_surface_y = sy
+            }
         }
 
         let wire_payload = encode_chunk_from_world(chunk)
@@ -476,28 +616,36 @@ pub fn WorldHost.load_or_generate(
         regions.add_region(move reg)
     }
 
+    let spawn_y_f: f64 = if has_level_dat {
+        spawn_surface_y.to_f64() + 1.0
+    } else {
+        (spawn_surface_y + 1i32).to_f64()
+    }
+
     WorldHost {
         regions,
         chunk_cache,
         chunk_index,
         chunk_radius,
         seed,
-        spawn_x: 0.5,
-        spawn_y: (spawn_surface_y + 1i32).to_f64(),
-        spawn_z: 0.5,
+        spawn_x: spawn_block_x.to_f64() + 0.5,
+        spawn_y: spawn_y_f,
+        spawn_z: spawn_block_z.to_f64() + 0.5,
         world_dir: world_dir.clone(),
-        world_age: 0i64,
-        day_time: 1000i64,
+        world_age: init_world_age,
+        day_time: init_day_time,
         weather_rain: false,
         weather_thunder: false,
         disk_chunks_loaded: disk_loaded,
         gen_chunks_loaded: gen_loaded,
+        disk_items_loaded,
+        entities_loaded_chunks,
         chunks_streamed_total: 0u64,
         chunks_unloaded_total: 0u64,
         saves_completed: 0u64,
         chunks_saved_total: 0u64,
-        mobs: mc_tick.MobPool.new(1024u64, seed),
-        drops: ItemDropPool.new(),
+        mobs,
+        drops,
         track_scratch: mc_tick.TrackScratch.new(128u64),
         visibility_bits: Vec.with_capacity<u64>(256u64),
         mob_track_scratch: mc_tick.TrackScratch.new(1024u64),
@@ -558,6 +706,46 @@ pub fn WorldHost.ensure_chunk_loaded(
                             if parsed is .Some(c) {
                                 disk_chunk = .Some(move c)
                                 disk_nbt = move raw_buf
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Hydrate real entities from `<world_dir>/entities/r.x.z.mca` once per chunk.
+        if !host.entities_loaded_chunks.contains(cp) {
+            let _ = host.entities_loaded_chunks.insert(cp)
+            let epath: str = entities_file_path(host.world_dir, rp)
+            let e_exists: bool = std.sys.Fs.exists(epath) catch {
+                std.sys.IoError { .. } => false,
+            }
+            if e_exists {
+                let eread = try std.sys.Fs.read(epath)
+                if eread is .Ok(ebytes) {
+                    let ehdr = try anvil.parse_region_header(ebytes.view_of())
+                    if ehdr is .Ok(eheader) {
+                        let eslot: u64 = anvil.chunk_slot(cp.x, cp.z)
+                        let eloc = eheader.locations[eslot]
+                        if !eloc.is_empty() {
+                            let escratch = std.compress.deflate.InflateScratch.new()
+                            let eraw: Vec<u8> = Vec.with_capacity_u8(16_384u64)
+                            let edec = try anvil.decompress_chunk_loc_into(
+                                ebytes.view_of(),
+                                eslot,
+                                eloc,
+                                mut escratch,
+                                mut eraw,
+                            )
+                            if edec is .Ok(_) {
+                                let ents_res = try mc_world.decode_entities_chunk_nbt(eraw.view_of())
+                                if ents_res is .Ok(ents) {
+                                    host.disk_items_loaded += hydrate_disk_entities_into(
+                                        ents.view_of(),
+                                        mut host.mobs,
+                                        mut host.drops,
+                                    )
+                                }
                             }
                         }
                     }
@@ -925,6 +1113,138 @@ pub fn WorldHost.ensure_chunk_framed(mut host: WorldHost, idx: u64, threshold: i
         encode_frame(mut out, S2C_CHUNK_DATA, host.chunk_cache[idx].wire_payload.view_of(), threshold)
         host.chunk_cache[idx].framed_chunk = std.bytes.Bytes.into_vec(move out)
         host.chunk_cache[idx].framed_threshold = threshold
+    }
+}
+
+@inline(always)
+priv fn floor_f64_i32_wh(v: f64) -> i32 {
+    let i: i64 = v.to_i64()
+    if i.to_f64() > v { (i - 1i64).to_i32() } else { i.to_i32() }
+}
+
+@inline(always)
+priv fn region_block_or_air(r: mc_world.Region, pos: mc_world.BlockPos) -> u16 {
+    let st_opt: Option<u16> = try r.get_block(pos)
+    st_opt ?? mc_world.AIR_STATE
+}
+
+/// Probes real loaded `mc_world.Chunk` blocks for every active mob to populate
+/// `ground_y` and `wall_flags` (solid-wall blocking, 1-block step-up, water buoyancy)
+/// with zero heap allocations before `MobPool.tick_zero_alloc_with_collision`.
+pub fn WorldHost.probe_mob_terrain(mut host: WorldHost) {
+    let n: u64 = host.mobs.len()
+    if n == 0u64 {
+        return
+    }
+    let mv = host.mobs.mobs.view_of_mut()
+    for i in 0u64..n {
+        let x: f64 = mv.x[i]
+        let y: f64 = mv.y[i]
+        let z: f64 = mv.z[i]
+        let vx: f64 = mv.vx[i]
+        let vz: f64 = mv.vz[i]
+
+        let bx: i32 = floor_f64_i32_wh(x)
+        let by: i32 = floor_f64_i32_wh(y)
+        let bz: i32 = floor_f64_i32_wh(z)
+        let pos = mc_world.BlockPos { x: bx, y: by, z: bz }
+        let rp = pos.region_pos()
+
+        let .Some(bucket) = host.regions.share_bucket(rp) else {
+            mv.wall_flags[i] = 0u8
+            continue
+        }
+        let probe: (f64, u8) = Shared.with_mutex(bucket.handle) { mut r =>
+            let cp = pos.chunk_pos()
+            if !r.has_chunk(cp) {
+                (y, 0u8)
+            } else {
+                let flags: u8 = 0u8
+                let feet_st: u16 = region_block_or_air(r, pos)
+                if mc_world.is_fluid_state(feet_st) {
+                    flags |= mc_tick.WALL_FLAG_IN_WATER
+                }
+
+                // Scan downward from feet to find real solid floor (keeps cave & surface mobs grounded).
+                let gy: f64 = y
+                let found_g = false
+                if !mc_world.is_passable_state(feet_st) {
+                    let above_st: u16 = region_block_or_air(r, mc_world.BlockPos { x: bx, y: by + 1, z: bz })
+                    if mc_world.is_passable_state(above_st) {
+                        gy = (by + 1).to_f64()
+                        found_g = true
+                    }
+                }
+                if !found_g {
+                    let sy: i32 = by - 1
+                    let min_scan: i32 = if by - 16 > mc_world.CHUNK_MIN_Y { by - 16 } else { mc_world.CHUNK_MIN_Y }
+                    while sy >= min_scan {
+                        let st: u16 = region_block_or_air(r, mc_world.BlockPos { x: bx, y: sy, z: bz })
+                        if !mc_world.is_passable_state(st) {
+                            gy = (sy + 1).to_f64()
+                            found_g = true
+                            break
+                        }
+                        sy -= 1
+                    }
+                }
+                if found_g {
+                    flags |= mc_tick.WALL_FLAG_HAS_GROUND
+                }
+
+                // Probe horizontal collision along X axis (with 1-block step-up support).
+                if vx != 0.0 {
+                    let probe_x: f64 = x + vx + (if vx > 0.0 { 0.35 } else { -0.35 })
+                    let nbx: i32 = floor_f64_i32_wh(probe_x)
+                    if nbx != bx {
+                        let npos_f = mc_world.BlockPos { x: nbx, y: by, z: bz }
+                        if npos_f.region_pos() == rp && r.has_chunk(npos_f.chunk_pos()) {
+                            let sf: u16 = region_block_or_air(r, npos_f)
+                            let sh: u16 = region_block_or_air(r, mc_world.BlockPos { x: nbx, y: by + 1, z: bz })
+                            if !mc_world.is_passable_state(sf) {
+                                let sh2: u16 = region_block_or_air(r, mc_world.BlockPos { x: nbx, y: by + 2, z: bz })
+                                if mc_world.is_passable_state(sh) && mc_world.is_passable_state(sh2) {
+                                    flags |= mc_tick.WALL_FLAG_STEP_X
+                                } else {
+                                    flags |= mc_tick.WALL_FLAG_BLOCK_X
+                                }
+                            } else if !mc_world.is_passable_state(sh) {
+                                flags |= mc_tick.WALL_FLAG_BLOCK_X
+                            }
+                        }
+                    }
+                }
+
+                // Probe horizontal collision along Z axis (with 1-block step-up support).
+                if vz != 0.0 {
+                    let probe_z: f64 = z + vz + (if vz > 0.0 { 0.35 } else { -0.35 })
+                    let nbz: i32 = floor_f64_i32_wh(probe_z)
+                    if nbz != bz {
+                        let npos_f = mc_world.BlockPos { x: bx, y: by, z: nbz }
+                        if npos_f.region_pos() == rp && r.has_chunk(npos_f.chunk_pos()) {
+                            let sf: u16 = region_block_or_air(r, npos_f)
+                            let sh: u16 = region_block_or_air(r, mc_world.BlockPos { x: bx, y: by + 1, z: nbz })
+                            if !mc_world.is_passable_state(sf) {
+                                let sh2: u16 = region_block_or_air(r, mc_world.BlockPos { x: bx, y: by + 2, z: nbz })
+                                if mc_world.is_passable_state(sh) && mc_world.is_passable_state(sh2) {
+                                    flags |= mc_tick.WALL_FLAG_STEP_Z
+                                } else {
+                                    flags |= mc_tick.WALL_FLAG_BLOCK_Z
+                                }
+                            } else if !mc_world.is_passable_state(sh) {
+                                flags |= mc_tick.WALL_FLAG_BLOCK_Z
+                            }
+                        }
+                    }
+                }
+
+                (gy, flags)
+            }
+        }
+        bucket.release()
+        let (gy, flags) = probe
+        mv.ground_y[i] = gy
+        mv.wall_flags[i] = flags
     }
 }
 

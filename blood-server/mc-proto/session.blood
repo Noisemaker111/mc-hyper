@@ -7,6 +7,7 @@ namespace mc_proto
 pub const PLAYER_TRACK_RANGE: i32 = 128i32
 pub const PLAYER_VIEW_RANGE: i32 = 128i32
 pub const TIME_SYNC_INTERVAL_TICKS: u64 = 20u64 // broadcast SetTime every 1s
+pub const MAX_UNACKED_CHUNK_BATCHES: u64 = 16u64 // Vanilla PlayerChunkSender window with headroom for teleports
 
 @derive(std.Eq, std.Show, Copy)
 pub enum ConnPhase {
@@ -22,10 +23,16 @@ pub enum ConnPhase {
 pub enum ClientAction {
     EnteredPlay,
     ChunkBoundaryCrossed { cx: i32, cz: i32 },
+    FlushChunkBatch,
     ChatCommand { cmd: str },
     ChatMessage { msg: str },
-    BreakBlock { pos: mc_world.BlockPos, sequence: i32 },
+    StartDig { pos: mc_world.BlockPos, sequence: i32 },
+    AbortDig { sequence: i32 },
+    FinishDig { pos: mc_world.BlockPos, sequence: i32 },
+    DropHeldItem { drop_all: bool },
     PlaceBlock { clicked: mc_world.BlockPos, face: i32, sequence: i32 },
+    ContainerClick { pkt: ClickContainerPacket },
+    ContainerClose { window_id: u8 },
 }
 
 pub struct ConnState {
@@ -34,9 +41,13 @@ pub struct ConnState {
     pub phase: ConnPhase
     pub protocol_version: i32
     pub compression_threshold: i32
+    pub client_has_core_pack: bool
     pub username: str
     pub uuid: Vec<u8>
     pub game_mode: i32
+    pub health: f32
+    pub food: i32
+    pub saturation: f32
     pub x: f64
     pub y: f64
     pub z: f64
@@ -52,9 +63,24 @@ pub struct ConnState {
     pub current_chunk_x: i32
     pub current_chunk_z: i32
     pub sent_chunks: Vec<mc_world.ChunkPos>
+    pub pending_chunk_queue: Vec<mc_world.ChunkPos>
+    pub unacked_chunk_batches: u64
+    pub desired_chunks_per_tick: f32
+    pub chunk_batches_acked: u64
+    pub teleports_confirmed: u64
+    pub keep_alives_acked: u64
+    pub client_ticks_ended: u64
     pub held_slot: i16
     pub hotbar: Vec<ItemStack>
+    pub craft_grid: Vec<ItemStack>
+    pub carried: ItemStack
+    pub open_window_id: u8
+    pub next_window_id: u8
     pub inv_state_id: i32
+    pub dig_active: bool
+    pub dig_pos: mc_world.BlockPos
+    pub dig_start_tick: i64
+    pub dig_expected_ticks: i64
     pub teleport_id: i32
     pub known_peers: Vec<i32>
     pub tab_peers: Vec<i32>
@@ -87,6 +113,14 @@ priv fn floor_f64_i32(v: f64) -> i32 {
     if i.to_f64() > v { (i - 1i64).to_i32() } else { i.to_i32() }
 }
 
+priv fn empty_craft_grid() -> Vec<ItemStack> {
+    let g = Vec.with_capacity<ItemStack>(9u64)
+    for _ in 0u64..9u64 {
+        g.push(ItemStack.empty())
+    }
+    g
+}
+
 pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn_z: f64) -> ConnState {
     ConnState {
         id,
@@ -94,9 +128,13 @@ pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn
         phase: ConnPhase.Handshaking,
         protocol_version: PROTOCOL_1_21_1,
         compression_threshold: -1,
+        client_has_core_pack: false,
         username: "",
         uuid: default_uuid_bytes(),
         game_mode: 1, // creative by default; switchable via /gamemode survival
+        health: 20.0f32,
+        food: 20,
+        saturation: 5.0f32,
         x: spawn_x,
         y: spawn_y,
         z: spawn_z,
@@ -112,9 +150,24 @@ pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn
         current_chunk_x: mc_world.floor_div_16(floor_f64_i32(spawn_x)),
         current_chunk_z: mc_world.floor_div_16(floor_f64_i32(spawn_z)),
         sent_chunks: Vec.with_capacity<mc_world.ChunkPos>(64u64),
+        pending_chunk_queue: Vec.with_capacity<mc_world.ChunkPos>(64u64),
+        unacked_chunk_batches: 0u64,
+        desired_chunks_per_tick: 9.0f32,
+        chunk_batches_acked: 0u64,
+        teleports_confirmed: 0u64,
+        keep_alives_acked: 0u64,
+        client_ticks_ended: 0u64,
         held_slot: 0i16,
-        hotbar: default_hotbar(),
+        hotbar: default_player_inventory(),
+        craft_grid: empty_craft_grid(),
+        carried: ItemStack.empty(),
+        open_window_id: 0u8,
+        next_window_id: 1u8,
         inv_state_id: 1,
+        dig_active: false,
+        dig_pos: mc_world.BlockPos { x: 0, y: 0, z: 0 },
+        dig_start_tick: 0i64,
+        dig_expected_ticks: 0i64,
         teleport_id: 1,
         known_peers: [],
         tab_peers: [],
@@ -195,7 +248,7 @@ priv fn abs_f64(v: f64) -> f64 {
 }
 
 priv fn sync_hotbar_slot(mut conn: ConnState, slot_idx: u64) {
-    if slot_idx >= conn.hotbar.len() {
+    if slot_idx >= HOTBAR_SLOTS || slot_idx >= conn.hotbar.len() {
         return
     }
     conn.inv_state_id += 1
@@ -211,9 +264,20 @@ priv fn sync_hotbar_slot(mut conn: ConnState, slot_idx: u64) {
 }
 
 priv fn sync_all_hotbar_slots(mut conn: ConnState) {
-    for i in 0u64..conn.hotbar.len() {
+    for i in 0u64..HOTBAR_SLOTS {
         sync_hotbar_slot(mut conn, i)
     }
+}
+
+priv fn sync_container_window(mut conn: ConnState, window_id: u8) {
+    conn.inv_state_id += 1
+    let wslots = build_container_window_slots(
+        conn.hotbar.view_of(),
+        conn.craft_grid.view_of(),
+        window_id,
+    )
+    let pkt = encode_container_set_content(window_id, conn.inv_state_id, wslots.view_of(), conn.carried)
+    send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
 }
 
 priv fn offset_by_face(pos: mc_world.BlockPos, face: i32) -> mc_world.BlockPos {
@@ -303,8 +367,16 @@ priv fn handle_config(
 ) needs { std.sys.Fs } fails { WireError } {
     if conn.phase == ConnPhase.ConfigWaitKnownPacks {
         if packet_id == 0x07 {
-            for i in 0u64..shared.registries.len() {
-                send_packet(mut conn, 0x07, shared.registries[i].view_of())
+            let has_core: bool = client_selected_vanilla_core_pack(payload)?
+            conn.client_has_core_pack = has_core
+            if has_core {
+                for i in 0u64..shared.registries_known_pack.len() {
+                    send_packet(mut conn, 0x07, shared.registries_known_pack[i].view_of())
+                }
+            } else {
+                for i in 0u64..shared.registries.len() {
+                    send_packet(mut conn, 0x07, shared.registries[i].view_of())
+                }
             }
             send_packet(mut conn, 0x0d, shared.update_tags.view_of())
             let empty: [u8] = []
@@ -319,37 +391,91 @@ priv fn handle_config(
                 send_packet(mut conn, 0x01, reply.view_of())
             }
         }
+        // Benign Configuration C2S packets (0x00 ClientInformation, 0x01 CookieResponse,
+        // 0x04 KeepAlive, 0x05 Pong, 0x06 ResourcePackResponse) are accepted cleanly.
     } else if conn.phase == ConnPhase.ConfigWaitFinishAck {
         if packet_id == 0x03 {
             conn.phase = ConnPhase.Play
             emit_play_join_burst(mut conn, cfg, mut host)
             actions.push(ClientAction.EnteredPlay)
+        } else if packet_id == 0x02 {
+            let (ch, rest) = read_string(payload, 0u64)?
+            if ch == "minecraft:register" || ch == "neoforge:register" {
+                let reply = std.bytes.Bytes.with_capacity(payload.len())
+                write_string(mut reply, ch)
+                reply.push_bytes(payload[rest..payload.len()])
+                send_packet(mut conn, 0x01, reply.view_of())
+            }
         }
     }
 }
 
+/// Flushes up to `max_batch` chunks from `conn.pending_chunk_queue` wrapped in
+/// `ChunkBatchStartS2C` (`0x0D`) / `ChunkBatchFinishedS2C` (`0x0C`) for Vanilla 1.21.1 pacing.
+priv fn flush_next_chunk_batch(
+    mut conn: ConnState,
+    mut host: WorldHost,
+    max_batch: u64,
+) -> u64 needs { std.sys.Fs } {
+    let qlen: u64 = conn.pending_chunk_queue.len()
+    if qlen == 0u64 {
+        return 0u64
+    }
+    let batch_n: u64 = if qlen < max_batch { qlen } else { max_batch }
+    let empty: [u8] = []
+    send_packet(mut conn, S2C_CHUNK_BATCH_START, empty)
+    let thresh: i32 = conn.compression_threshold
+    for i in 0u64..batch_n {
+        let cp = conn.pending_chunk_queue[i]
+        let ci: u64 = host.ensure_chunk_loaded(cp)
+        host.ensure_chunk_framed(ci, thresh)
+        conn.tx.push_bytes(host.chunk_cache[ci].framed_chunk.view_of())
+        conn.packets_out += 1u64
+        conn.sent_chunks.push(cp)
+    }
+    // Shift remaining queued chunks down (preserves center-out ordering)
+    let rem: u64 = qlen - batch_n
+    for j in 0u64..rem {
+        conn.pending_chunk_queue[j] = conn.pending_chunk_queue[j + batch_n]
+    }
+    for _ in 0u64..batch_n {
+        let _popped: mc_world.ChunkPos = conn.pending_chunk_queue.pop() catch {
+            NotFound { .. } => break,
+        }
+    }
+    let cbf = std.bytes.Bytes.with_capacity(4u64)
+    write_varint(mut cbf, batch_n.to_i32())
+    send_packet(mut conn, S2C_CHUNK_BATCH_FINISHED, cbf.view_of())
+    conn.unacked_chunk_batches += 1u64
+    host.chunks_streamed_total += batch_n
+    batch_n
+}
+
 /// Emits the full 1.21.1 Play join burst, streaming the `(2*radius + 1)^2` chunk window
-/// around spawn `(0, 0)`, syncing the 9-slot hotbar, world time, and weather state.
+/// around spawn `(spawn_cx, spawn_cz)` with Vanilla chunk-batch pacing, syncing the
+/// 9-slot hotbar, health/food, world time, and weather state.
 priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: WorldHost) needs { std.sys.Fs } {
     let view_dist: i32 = if cfg.chunk_radius + 2 > 8 { cfg.chunk_radius + 2 } else { 8 }
     let spawn_cx: i32 = mc_world.floor_div_16(floor_f64_i32(host.spawn_x))
     let spawn_cz: i32 = mc_world.floor_div_16(floor_f64_i32(host.spawn_z))
 
     // 1. VanillaPlayLoginS2C (0x2B)
-    let login = encode_play_login(conn.entity_id, cfg.max_players, view_dist)
+    let login = encode_play_login_with_mode(conn.entity_id, cfg.max_players, view_dist, conn.game_mode.to_u8())
     send_packet(mut conn, S2C_LOGIN, login.view_of())
 
     // 2. SetDefaultSpawnPositionS2C (0x56)
     let spawn = std.bytes.Bytes.with_capacity(16u64)
-    spawn.push_u64_be(pack_block_pos_1211(0, host.spawn_y.to_i32(), 0))
+    spawn.push_u64_be(pack_block_pos_1211(floor_f64_i32(host.spawn_x), host.spawn_y.to_i32(), floor_f64_i32(host.spawn_z)))
     write_f32_be(mut spawn, 0.0f32)
     send_packet(mut conn, S2C_SET_DEFAULT_SPAWN, spawn.view_of())
 
-    // 3. SetHeldItemS2C (0x53) + 9-slot hotbar ContainerSetSlotS2C (0x15)
+    // 3. SetHeldItemS2C (0x53) + 9-slot hotbar ContainerSetSlotS2C (0x15) + SetHealthS2C (0x5D)
     let held = std.bytes.Bytes.with_capacity(1u64)
     held.push_byte(conn.held_slot.to_u8())
     send_packet(mut conn, S2C_SET_HELD_ITEM, held.view_of())
     sync_all_hotbar_slots(mut conn)
+    let hp_pkt = encode_set_health(conn.health, conn.food, conn.saturation)
+    send_packet(mut conn, S2C_SET_HEALTH, hp_pkt.view_of())
 
     // 4. SetTimeS2C (0x64) + Weather state (GameEvent 0x22)
     let time_pkt = encode_set_time(host.world_age, host.day_time)
@@ -375,27 +501,15 @@ priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: W
     let center = encode_set_center_chunk(spawn_cx, spawn_cz)
     send_packet(mut conn, S2C_SET_CENTER_CHUNK, center.view_of())
 
-    // 7. ChunkBatchStartS2C (0x0D)
-    let empty: [u8] = []
-    send_packet(mut conn, S2C_CHUNK_BATCH_START, empty)
-
-    // 8. Stream the player's chunk window centered at (spawn_cx, spawn_cz)
+    // 7-9. Queue chunk window centered at (spawn_cx, spawn_cz) and flush first batch (<=25 chunks).
+    //      For radii > 2 (e.g. 49 chunks at radius=3), remaining chunks pace via ChunkBatchReceivedC2S (0x08).
     let coords = collect_sorted_chunk_coords_around(spawn_cx, spawn_cz, host.chunk_radius)
     conn.sent_chunks.clear()
+    conn.pending_chunk_queue.clear()
     for i in 0u64..coords.len() {
-        let cp = coords[i]
-        let ci: u64 = host.ensure_chunk_loaded(cp)
-        host.ensure_chunk_framed(ci, conn.compression_threshold)
-        conn.tx.push_bytes(host.chunk_cache[ci].framed_chunk.view_of())
-        conn.packets_out += 1u64
-        conn.sent_chunks.push(cp)
+        conn.pending_chunk_queue.push(coords[i])
     }
-    host.chunks_streamed_total += coords.len()
-
-    // 9. ChunkBatchFinishedS2C (0x0C)
-    let cbf = std.bytes.Bytes.with_capacity(4u64)
-    write_varint(mut cbf, coords.len().to_i32())
-    send_packet(mut conn, S2C_CHUNK_BATCH_FINISHED, cbf.view_of())
+    let _ = flush_next_chunk_batch(mut conn, mut host, 25u64)
 
     // 10. Self PlayerInfoUpdate (0x3E) so client tab list has own entry immediately
     let self_info = encode_player_info_add(conn.uuid.view_of(), conn.username, conn.game_mode, 0)
@@ -447,32 +561,29 @@ pub fn stream_chunks_for_player(
     let center_pkt = encode_set_center_chunk(new_cx, new_cz)
     send_packet(mut slots[actor_idx].conn, S2C_SET_CENTER_CHUNK, center_pkt.view_of())
 
-    // 2. Collect newly visible chunks in center-out order
+    // 2. Collect newly visible chunks in center-out order and enqueue for paced streaming
     let target = collect_sorted_chunk_coords_around(new_cx, new_cz, radius)
-    let newly_visible: Vec<mc_world.ChunkPos> = []
     for i in 0u64..target.len() {
         let cp = target[i]
-        if !vec_contains_chunk(slots[actor_idx].conn.sent_chunks.view_of(), cp) {
-            newly_visible.push(cp)
+        if !vec_contains_chunk(slots[actor_idx].conn.sent_chunks.view_of(), cp)
+            && !vec_contains_chunk(slots[actor_idx].conn.pending_chunk_queue.view_of(), cp)
+        {
+            slots[actor_idx].conn.pending_chunk_queue.push(cp)
         }
     }
 
-    if newly_visible.len() > 0u64 {
-        let empty: [u8] = []
-        send_packet(mut slots[actor_idx].conn, S2C_CHUNK_BATCH_START, empty)
-        let thresh: i32 = slots[actor_idx].conn.compression_threshold
-        for i in 0u64..newly_visible.len() {
-            let cp = newly_visible[i]
-            let ci: u64 = host.ensure_chunk_loaded(cp)
-            host.ensure_chunk_framed(ci, thresh)
-            slots[actor_idx].conn.tx.push_bytes(host.chunk_cache[ci].framed_chunk.view_of())
-            slots[actor_idx].conn.packets_out += 1u64
-            slots[actor_idx].conn.sent_chunks.push(cp)
+    // Match Vanilla 1.21.1 PlayerChunkSender: allow up to MAX_UNACKED_CHUNK_BATCHES (10)
+    // in flight before applying backpressure until ChunkBatchReceivedC2S (0x08) arrives.
+    if slots[actor_idx].conn.unacked_chunk_batches < MAX_UNACKED_CHUNK_BATCHES
+        && slots[actor_idx].conn.pending_chunk_queue.len() > 0u64
+    {
+        let limit: u64 = if slots[actor_idx].conn.chunk_batches_acked == 0u64 {
+            25u64
+        } else {
+            let desired_i: i32 = slots[actor_idx].conn.desired_chunks_per_tick.to_i32()
+            if desired_i < 4 { 4u64 } else if desired_i > 25 { 25u64 } else { desired_i.to_u64() }
         }
-        let cbf = std.bytes.Bytes.with_capacity(4u64)
-        write_varint(mut cbf, newly_visible.len().to_i32())
-        send_packet(mut slots[actor_idx].conn, S2C_CHUNK_BATCH_FINISHED, cbf.view_of())
-        host.chunks_streamed_total += newly_visible.len()
+        let _ = flush_next_chunk_batch(mut slots[actor_idx].conn, mut host, limit)
     }
 
     // 3. Send ForgetLevelChunk (0x21) for chunks outside evict_radius and remove from sent_chunks
@@ -506,7 +617,34 @@ priv fn check_chunk_crossing(conn: ConnState, mut actions: Vec<ClientAction>) {
 }
 
 priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut actions: Vec<ClientAction>) fails { WireError } {
-    if packet_id == C2S_CHAT_COMMAND {
+    if packet_id == C2S_CONFIRM_TELEPORT {
+        let (_tid, _end) = read_varint(payload, 0u64)?
+        conn.teleports_confirmed += 1u64
+    } else if packet_id == C2S_CHUNK_BATCH_RECEIVED {
+        let (cpt, _end) = read_f32_be(payload, 0u64)?
+        if cpt < 0.0f32 {
+            fail WireError.InvalidData
+        }
+        conn.desired_chunks_per_tick = if cpt < 1.0f32 { 1.0f32 } else if cpt > 64.0f32 { 64.0f32 } else { cpt }
+        if conn.unacked_chunk_batches > 0u64 {
+            conn.unacked_chunk_batches -= 1u64
+        }
+        conn.chunk_batches_acked += 1u64
+        if conn.pending_chunk_queue.len() > 0u64 {
+            actions.push(ClientAction.FlushChunkBatch)
+        }
+    } else if packet_id == C2S_CLIENT_TICK_END {
+        conn.client_ticks_ended += 1u64
+    } else if packet_id == C2S_KEEP_ALIVE {
+        let (_ka_id, _end) = read_i64_be(payload, 0u64)?
+        conn.keep_alives_acked += 1u64
+    } else if packet_id == C2S_CONTAINER_CLICK {
+        let pkt = decode_click_container(payload)?
+        actions.push(ClientAction.ContainerClick { pkt })
+    } else if packet_id == C2S_CONTAINER_CLOSE {
+        let (wid, _end) = read_u8(payload, 0u64)?
+        actions.push(ClientAction.ContainerClose { window_id: wid })
+    } else if packet_id == C2S_CHAT_COMMAND {
         let (cmd, _end) = read_string(payload, 0u64)?
         actions.push(ClientAction.ChatCommand { cmd })
     } else if packet_id == C2S_CHAT_MESSAGE {
@@ -554,17 +692,30 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
         if slot >= 0i16 && slot <= 8i16 {
             conn.held_slot = slot
         }
+    } else if packet_id == C2S_SET_CREATIVE_MODE_SLOT {
+        let (slot, stack) = decode_set_creative_mode_slot(payload)?
+        if conn.game_mode == 1 && slot >= 0i16 {
+            let su: u64 = slot.to_u64()
+            if su >= 36u64 && su <= 44u64 {
+                conn.hotbar[su - 36u64] = stack
+            } else if su >= 9u64 && su <= 35u64 {
+                conn.hotbar[su] = stack
+            }
+        }
     } else if packet_id == C2S_PLAYER_ACTION {
         let (status, p1) = read_varint(payload, 0u64)?
         let (packed, p2) = read_u64_be(payload, p1)?
         let (_face, p3) = read_u8(payload, p2)?
         let (sequence, _p4) = read_varint(payload, p3)?
-        // Status 0 = start destroy (creative instant break), status 2 = finish destroy
-        if status == 0 || status == 2 {
-            actions.push(ClientAction.BreakBlock {
-                pos: unpack_block_pos_1211(packed),
-                sequence,
-            })
+        let pos = unpack_block_pos_1211(packed)
+        if status == 0 {
+            actions.push(ClientAction.StartDig { pos, sequence })
+        } else if status == 1 {
+            actions.push(ClientAction.AbortDig { sequence })
+        } else if status == 2 {
+            actions.push(ClientAction.FinishDig { pos, sequence })
+        } else if status == 3 || status == 4 {
+            actions.push(ClientAction.DropHeldItem { drop_all: status == 3 })
         }
     } else if packet_id == C2S_USE_ITEM_ON {
         let (_hand, p1) = read_varint(payload, 0u64)?
@@ -581,6 +732,8 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
             sequence,
         })
     }
+    // Benign Play C2S packets (0x0A ClientInformation, 0x12 CustomPayload, 0x22 PlayerAbilities,
+    // 0x25 PlayerCommand, 0x36 SwingArm, etc.) are accepted cleanly without disconnecting.
 }
 
 /// Decodes all buffered frames on `conn.rx` and collects any cross-player `actions`.
@@ -817,6 +970,7 @@ priv fn handle_slash_command(
                     let ncx: i32 = mc_world.floor_div_16(floor_f64_i32(tx))
                     let ncz: i32 = mc_world.floor_div_16(floor_f64_i32(tz))
                     if ncx != slots[actor_idx].conn.current_chunk_x || ncz != slots[actor_idx].conn.current_chunk_z {
+                        slots[actor_idx].conn.unacked_chunk_batches = 0u64
                         stream_chunks_for_player(mut slots, actor_idx, ncx, ncz, mut host)
                     }
                     let pos = std.bytes.Bytes.with_capacity(40u64)
@@ -964,13 +1118,32 @@ priv fn handle_slash_command(
                 } else {
                     1
                 }
-                let (added, touched) = hotbar_add_item(mut slots[actor_idx].conn.hotbar, item_id, count)
-                if added > 0 {
+                let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
+                // Try hotbar slots 0..9 first; if hotbar is full, place directly into held slot
+                let placed_slot: i16 = -1i16
+                let max_st: i32 = item_max_stack(item_id)
+                for hi in 0u64..HOTBAR_SLOTS {
+                    if slots[actor_idx].conn.hotbar[hi].item_id == item_id
+                        && slots[actor_idx].conn.hotbar[hi].count + count <= max_st
+                    {
+                        slots[actor_idx].conn.hotbar[hi].count += count
+                        placed_slot = hi.to_i16()
+                        break
+                    }
+                }
+                if placed_slot < 0i16 {
+                    for hi in 0u64..HOTBAR_SLOTS {
+                        if slots[actor_idx].conn.hotbar[hi].is_empty() {
+                            slots[actor_idx].conn.hotbar[hi] = ItemStack { item_id, count }
+                            placed_slot = hi.to_i16()
+                            break
+                        }
+                    }
+                }
+                if placed_slot >= 0i16 {
                     sync_all_hotbar_slots(mut slots[actor_idx].conn)
-                    reply = "Gave ${added}x ${item_id_name(item_id)} to ${slots[actor_idx].conn.username} (slot ${touched})"
+                    reply = "Gave ${count}x ${item_id_name(item_id)} to ${slots[actor_idx].conn.username} (slot ${placed_slot})"
                 } else {
-                    // Put into currently held slot if hotbar is full
-                    let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
                     slots[actor_idx].conn.hotbar[hs] = ItemStack { item_id, count }
                     sync_hotbar_slot(mut slots[actor_idx].conn, hs)
                     reply = "Gave ${count}x ${item_id_name(item_id)} into held slot ${hs}"
@@ -1046,6 +1219,77 @@ priv fn handle_slash_command(
     need_vis
 }
 
+/// Helper: executes a validated block break at `pos`, broadcasts `BlockUpdate` + `Ack`,
+/// and spawns a survival dropped `ItemEntity` when `gm == 0` and harvestable.
+priv fn complete_block_break(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    pos: mc_world.BlockPos,
+    sequence: i32,
+    held_item_id: i32,
+    enforce_harvest: bool,
+    mut host: WorldHost,
+) {
+    let gm: i32 = slots[actor_idx].conn.game_mode
+    let res = try host.set_block(pos, mc_world.AIR_STATE)
+    if res is .Ok(old_state) {
+        host.metrics.blocks_broken += 1u64
+        broadcast_block_update(mut slots, actor_idx, pos, mc_world.AIR_STATE, sequence)
+        if gm == 0 {
+            let harvest_ok: bool = if enforce_harvest {
+                can_harvest_block(old_state, held_item_id)
+            } else {
+                true
+            }
+            if harvest_ok {
+                if block_state_to_drop_item(old_state) is .Some(drop_item_id) {
+                    let drop = host.drops.spawn(
+                        drop_item_id,
+                        1,
+                        pos.x.to_f64() + 0.5,
+                        pos.y.to_f64() + 0.35,
+                        pos.z.to_f64() + 0.5,
+                    )
+                    broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
+                }
+            }
+        }
+    } else {
+        let ack = encode_ack_block_change(sequence)
+        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+    }
+}
+
+priv fn reject_block_change(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    pos: mc_world.BlockPos,
+    sequence: i32,
+    host: WorldHost,
+) {
+    let ack = encode_ack_block_change(sequence)
+    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+    if (try host.get_block(pos)) is .Ok(cur_st) {
+        let resync = encode_block_update(pos, cur_st.to_i32())
+        send_packet(mut slots[actor_idx].conn, S2C_BLOCK_UPDATE, resync.view_of())
+    }
+}
+
+priv fn apply_conn_container_click(mut conn: ConnState, pkt: ClickContainerPacket) {
+    let prev_carried = conn.carried
+    let new_carried = apply_container_click(
+        mut conn.hotbar,
+        mut conn.craft_grid,
+        prev_carried,
+        pkt.window_id,
+        pkt.slot,
+        pkt.button,
+        pkt.mode,
+    )
+    conn.carried = new_carried
+    sync_container_window(mut conn, pkt.window_id)
+}
+
 /// Dispatches cross-player actions produced while decoding packets for `slots[actor_idx]`.
 pub fn dispatch_client_actions(
     mut slots: Vec<SessionSlot>,
@@ -1065,6 +1309,13 @@ pub fn dispatch_client_actions(
                     stream_chunks_for_player(mut slots, actor_idx, cx, cz, mut host)
                 }
             },
+            ClientAction.FlushChunkBatch => {
+                if slots[actor_idx].conn.pending_chunk_queue.len() > 0u64 {
+                    let desired_i: i32 = slots[actor_idx].conn.desired_chunks_per_tick.to_i32()
+                    let limit: u64 = if desired_i < 4 { 4u64 } else if desired_i > 25 { 25u64 } else { desired_i.to_u64() }
+                    let _ = flush_next_chunk_batch(mut slots[actor_idx].conn, mut host, limit)
+                }
+            },
             ClientAction.ChatCommand { cmd } => {
                 if handle_slash_command(mut slots, actor_idx, cmd, mut host) {
                     need_vis_sync = true
@@ -1075,7 +1326,7 @@ pub fn dispatch_client_actions(
                 let pkt = encode_system_chat("<$sender> $msg")
                 broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, pkt.view_of())
             },
-            ClientAction.BreakBlock { pos, sequence } => {
+            ClientAction.StartDig { pos, sequence } => {
                 let gm: i32 = slots[actor_idx].conn.game_mode
                 let reach_ok: bool = is_within_reach(
                     slots[actor_idx].conn.x,
@@ -1085,57 +1336,140 @@ pub fn dispatch_client_actions(
                     gm,
                 )
                 if !reach_ok {
-                    // Reject out-of-reach break: ack + resync true server block state
-                    let ack = encode_ack_block_change(sequence)
-                    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                    if (try host.get_block(pos)) is .Ok(cur_st) {
-                        let resync = encode_block_update(pos, cur_st.to_i32())
-                        send_packet(mut slots[actor_idx].conn, S2C_BLOCK_UPDATE, resync.view_of())
-                    }
+                    reject_block_change(mut slots, actor_idx, pos, sequence, host)
                     continue
                 }
                 let prev_res = try host.get_block(pos)
-                let can_break: bool = match prev_res {
-                    .Ok(prev) => !(gm == 0 && (prev == mc_world.BEDROCK_1211_STATE || prev == mc_world.BEDROCK_STATE)),
-                    .Err(_) => false,
-                }
-                if !can_break {
+                let .Ok(prev_state) = prev_res else {
                     let ack = encode_ack_block_change(sequence)
                     send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                    if prev_res is .Ok(cur_st) {
-                        let resync = encode_block_update(pos, cur_st.to_i32())
-                        send_packet(mut slots[actor_idx].conn, S2C_BLOCK_UPDATE, resync.view_of())
-                    }
                     continue
                 }
-                let res = try host.set_block(pos, mc_world.AIR_STATE)
-                if res is .Ok(old_state) {
-                    host.metrics.blocks_broken += 1u64
-                    broadcast_block_update(mut slots, actor_idx, pos, mc_world.AIR_STATE, sequence)
-                    // Spawn a real dropped ItemEntity in survival mode when breaking a droppable block
-                    if gm == 0 {
-                        if block_state_to_drop_item(old_state) is .Some(drop_item_id) {
-                            let drop = host.drops.spawn(
-                                drop_item_id,
-                                1,
-                                pos.x.to_f64() + 0.5,
-                                pos.y.to_f64() + 0.35,
-                                pos.z.to_f64() + 0.5,
-                            )
-                            broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
-                        }
-                    }
+                if gm == 1 {
+                    // Creative mode: instant break on StartDig
+                    complete_block_break(mut slots, actor_idx, pos, sequence, 0, false, mut host)
                 } else {
+                    let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
+                    let held_id: i32 = if hs < slots[actor_idx].conn.hotbar.len() {
+                        slots[actor_idx].conn.hotbar[hs].item_id
+                    } else {
+                        0
+                    }
+                    let expected: i64 = vanilla_break_ticks(prev_state, held_id)
+                    if expected < 0i64 {
+                        // Unbreakable (bedrock)
+                        slots[actor_idx].conn.dig_active = false
+                        reject_block_change(mut slots, actor_idx, pos, sequence, host)
+                    } else if expected == 0i64 {
+                        // Instant-break survival block (torch, grass, flower)
+                        slots[actor_idx].conn.dig_active = false
+                        complete_block_break(mut slots, actor_idx, pos, sequence, held_id, true, mut host)
+                    } else {
+                        // Begin timed survival digging; await FinishDig (status=2)
+                        slots[actor_idx].conn.dig_active = true
+                        slots[actor_idx].conn.dig_pos = pos
+                        slots[actor_idx].conn.dig_start_tick = host.world_age
+                        slots[actor_idx].conn.dig_expected_ticks = expected
+                        let ack = encode_ack_block_change(sequence)
+                        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+                    }
+                }
+            },
+            ClientAction.AbortDig { sequence } => {
+                slots[actor_idx].conn.dig_active = false
+                let ack = encode_ack_block_change(sequence)
+                send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+            },
+            ClientAction.FinishDig { pos, sequence } => {
+                let gm: i32 = slots[actor_idx].conn.game_mode
+                let reach_ok: bool = is_within_reach(
+                    slots[actor_idx].conn.x,
+                    slots[actor_idx].conn.y,
+                    slots[actor_idx].conn.z,
+                    pos,
+                    gm,
+                )
+                if !reach_ok {
+                    slots[actor_idx].conn.dig_active = false
+                    reject_block_change(mut slots, actor_idx, pos, sequence, host)
+                    continue
+                }
+                let prev_res = try host.get_block(pos)
+                let .Ok(prev_state) = prev_res else {
+                    slots[actor_idx].conn.dig_active = false
                     let ack = encode_ack_block_change(sequence)
                     send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+                    continue
+                }
+                if gm == 0 && (prev_state == mc_world.BEDROCK_1211_STATE || prev_state == mc_world.BEDROCK_STATE) {
+                    slots[actor_idx].conn.dig_active = false
+                    reject_block_change(mut slots, actor_idx, pos, sequence, host)
+                    continue
+                }
+                let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
+                let held_id: i32 = if hs < slots[actor_idx].conn.hotbar.len() {
+                    slots[actor_idx].conn.hotbar[hs].item_id
+                } else {
+                    0
+                }
+                let had_start_dig: bool = slots[actor_idx].conn.dig_active && slots[actor_idx].conn.dig_pos == pos
+                if gm == 0 && had_start_dig {
+                    let elapsed: i64 = host.world_age - slots[actor_idx].conn.dig_start_tick
+                    let expected: i64 = slots[actor_idx].conn.dig_expected_ticks
+                    slots[actor_idx].conn.dig_active = false
+                    if !survival_dig_timing_ok(elapsed, expected) {
+                        reject_block_change(mut slots, actor_idx, pos, sequence, host)
+                        continue
+                    }
+                } else {
+                    slots[actor_idx].conn.dig_active = false
+                }
+                let enforce_harvest: bool = gm == 0 && (had_start_dig || (held_id >= ITEM_WOODEN_SWORD && held_id <= ITEM_DIAMOND_AXE))
+                complete_block_break(mut slots, actor_idx, pos, sequence, held_id, enforce_harvest, mut host)
+            },
+            ClientAction.DropHeldItem { drop_all } => {
+                let hs: u64 = slots[actor_idx].conn.held_slot.to_u64()
+                if hs < slots[actor_idx].conn.hotbar.len() && !slots[actor_idx].conn.hotbar[hs].is_empty() {
+                    let st = slots[actor_idx].conn.hotbar[hs]
+                    let drop_cnt: i32 = if drop_all { st.count } else { 1 }
+                    slots[actor_idx].conn.hotbar[hs].count -= drop_cnt
+                    if slots[actor_idx].conn.hotbar[hs].count <= 0 {
+                        slots[actor_idx].conn.hotbar[hs] = ItemStack.empty()
+                    }
+                    sync_hotbar_slot(mut slots[actor_idx].conn, hs)
+                    let drop = host.drops.spawn(
+                        st.item_id,
+                        drop_cnt,
+                        slots[actor_idx].conn.x + 1.5,
+                        slots[actor_idx].conn.y + 1.0,
+                        slots[actor_idx].conn.z,
+                    )
+                    broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
                 }
             },
             ClientAction.PlaceBlock { clicked, face, sequence } => {
                 let gm: i32 = slots[actor_idx].conn.game_mode
                 let existing_res = try host.get_block(clicked)
+
+                // Right-clicking a crafting_table opens a real 3x3 crafting screen (OpenScreenS2C 0x33)
+                if existing_res is .Ok(ex_st) && ex_st == STATE_CRAFTING_TABLE {
+                    let ack = encode_ack_block_change(sequence)
+                    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+                    let wid: u8 = slots[actor_idx].conn.next_window_id
+                    slots[actor_idx].conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
+                    slots[actor_idx].conn.open_window_id = wid
+                    for gi in 0u64..slots[actor_idx].conn.craft_grid.len() {
+                        slots[actor_idx].conn.craft_grid[gi] = ItemStack.empty()
+                    }
+                    let open_pkt = encode_open_screen(wid.to_i32(), WINDOW_TYPE_CRAFTING_TABLE, "Crafting")
+                    send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open_pkt.view_of())
+                    sync_container_window(mut slots[actor_idx].conn, wid)
+                    continue
+                }
+
                 let target_pos: mc_world.BlockPos = match existing_res {
                     .Ok(existing) => {
-                        if !mc_world.is_air_state(existing) && existing != mc_world.WATER_STATE {
+                        if !mc_world.is_air_state(existing) && !mc_world.is_fluid_state(existing) {
                             offset_by_face(clicked, face)
                         } else {
                             clicked
@@ -1152,7 +1486,7 @@ pub fn dispatch_client_actions(
                     target_pos,
                     gm,
                 )
-                // Player-AABB collision validation across all online Play players
+                // Player & mob AABB collision validation
                 let collides = false
                 if reach_ok {
                     for pi in 0u64..slots.len() {
@@ -1161,6 +1495,15 @@ pub fn dispatch_client_actions(
                                 collides = true
                                 break
                             }
+                        }
+                    }
+                }
+                if reach_ok && !collides && host.mobs.len() > 0u64 {
+                    let mv = host.mobs.mobs.view_of()
+                    for mi in 0u64..host.mobs.len() {
+                        if block_intersects_mob(target_pos, mv.x[mi], mv.y[mi], mv.z[mi]) {
+                            collides = true
+                            break
                         }
                     }
                 }
@@ -1179,12 +1522,7 @@ pub fn dispatch_client_actions(
                 }
 
                 if !reach_ok || collides || place_state_opt.is_none() {
-                    let ack = encode_ack_block_change(sequence)
-                    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
-                    if (try host.get_block(target_pos)) is .Ok(cur_st) {
-                        let resync = encode_block_update(target_pos, cur_st.to_i32())
-                        send_packet(mut slots[actor_idx].conn, S2C_BLOCK_UPDATE, resync.view_of())
-                    }
+                    reject_block_change(mut slots, actor_idx, target_pos, sequence, host)
                     continue
                 }
 
@@ -1204,6 +1542,33 @@ pub fn dispatch_client_actions(
                 } else {
                     let ack = encode_ack_block_change(sequence)
                     send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+                }
+            },
+            ClientAction.ContainerClick { pkt } => {
+                let valid_window: bool = pkt.window_id == 0u8 || pkt.window_id == slots[actor_idx].conn.open_window_id
+                if valid_window {
+                    apply_conn_container_click(mut slots[actor_idx].conn, pkt)
+                }
+            },
+            ClientAction.ContainerClose { window_id } => {
+                // Return any items remaining in the crafting grid or cursor back into inventory
+                if window_id == 0u8 || window_id == slots[actor_idx].conn.open_window_id {
+                    for gi in 0u64..slots[actor_idx].conn.craft_grid.len() {
+                        let st = slots[actor_idx].conn.craft_grid[gi]
+                        if !st.is_empty() {
+                            let _ = hotbar_add_item(mut slots[actor_idx].conn.hotbar, st.item_id, st.count)
+                            slots[actor_idx].conn.craft_grid[gi] = ItemStack.empty()
+                        }
+                    }
+                    if !slots[actor_idx].conn.carried.is_empty() {
+                        let cst = slots[actor_idx].conn.carried
+                        let _ = hotbar_add_item(mut slots[actor_idx].conn.hotbar, cst.item_id, cst.count)
+                        slots[actor_idx].conn.carried = ItemStack.empty()
+                    }
+                    if window_id != 0u8 && window_id == slots[actor_idx].conn.open_window_id {
+                        slots[actor_idx].conn.open_window_id = 0u8
+                    }
+                    sync_container_window(mut slots[actor_idx].conn, 0u8)
                 }
             },
         }
@@ -1471,13 +1836,16 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
     }
     let n_play: u64 = play_indices.len()
 
-    // 1. Zero-allocation SoA mob AI tick (wander, gravity, Overworld terrain height, hostile aggro)
+    // 1. Probe real loaded `.mca` chunk blocks for floor/wall/water collision, then tick
+    //    zero-alloc SoA mob AI (wander, gravity, 1-block step-up, wall avoidance, hostile aggro)
     let tm0: u64 = std.perf.now_ns()
+    host.probe_mob_terrain()
     let _moved_n: u64 = host.mobs.tick_zero_alloc(
         host.player_px_scratch.view_of(),
         host.player_py_scratch.view_of(),
         host.player_pz_scratch.view_of(),
         host.seed,
+        true,
     )
     host.metrics.last_mob_tick_ns = std.perf.now_ns() - tm0
 

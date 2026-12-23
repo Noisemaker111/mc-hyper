@@ -1,9 +1,10 @@
-/// Zero-allocation `@derive(std.SoA)` mob AI pool for MC 1.21.1 passive & hostile mobs
-/// (cows, sheep, pigs, zombies, skeletons).
+/// Zero-allocation `@derive(std.SoA)` mob AI pool for MC 1.21.1 Overworld entities
+/// (cows, sheep, pigs, chickens, zombies, skeletons, creepers, villagers, wolves,
+/// horses, rabbits, armadillos, turtles, parrots, cats).
 ///
-/// Steps wandering, gravity, Overworld terrain-height clamping, and hostile player aggro
-/// at 20 TPS under `@budget(max_heap_allocs: 0)` and mirrors coordinates into an `Entity.SoA`
-/// table for AVX2 `std.simd.f64x4` `sweep_track_xz_simd` spatial AOI culling.
+/// Steps wandering, real block-backed gravity/wall-collision/1-block-step-up/water-buoyancy,
+/// and hostile player aggro at 20 TPS under `@budget(max_heap_allocs: 0)` while mirroring
+/// coordinates into an `Entity.SoA` table for AVX2 `std.simd.f64x4` spatial AOI culling.
 namespace mc_tick
 
 pub const MOB_KIND_COW: u8 = 0u8
@@ -11,12 +12,41 @@ pub const MOB_KIND_SHEEP: u8 = 1u8
 pub const MOB_KIND_PIG: u8 = 2u8
 pub const MOB_KIND_ZOMBIE: u8 = 3u8
 pub const MOB_KIND_SKELETON: u8 = 4u8
+pub const MOB_KIND_CREEPER: u8 = 5u8
+pub const MOB_KIND_CHICKEN: u8 = 6u8
+pub const MOB_KIND_VILLAGER: u8 = 7u8
+pub const MOB_KIND_WOLF: u8 = 8u8
+pub const MOB_KIND_HORSE: u8 = 9u8
+pub const MOB_KIND_RABBIT: u8 = 10u8
+pub const MOB_KIND_ARMADILLO: u8 = 11u8
+pub const MOB_KIND_TURTLE: u8 = 12u8
+pub const MOB_KIND_PARROT: u8 = 13u8
+pub const MOB_KIND_CAT: u8 = 14u8
 
+// Exact Vanilla 1.21.1 minecraft:entity_type protocol IDs
+pub const MOB_ENTITY_TYPE_ARMADILLO: i32 = 2
+pub const MOB_ENTITY_TYPE_CAT: i32 = 15
+pub const MOB_ENTITY_TYPE_CHICKEN: i32 = 19
 pub const MOB_ENTITY_TYPE_COW: i32 = 22
+pub const MOB_ENTITY_TYPE_CREEPER: i32 = 23
+pub const MOB_ENTITY_TYPE_HORSE: i32 = 53
+pub const MOB_ENTITY_TYPE_PARROT: i32 = 75
 pub const MOB_ENTITY_TYPE_PIG: i32 = 77
+pub const MOB_ENTITY_TYPE_RABBIT: i32 = 84
 pub const MOB_ENTITY_TYPE_SHEEP: i32 = 87
 pub const MOB_ENTITY_TYPE_SKELETON: i32 = 91
+pub const MOB_ENTITY_TYPE_TURTLE: i32 = 111
+pub const MOB_ENTITY_TYPE_VILLAGER: i32 = 113
+pub const MOB_ENTITY_TYPE_WOLF: i32 = 122
 pub const MOB_ENTITY_TYPE_ZOMBIE: i32 = 124
+
+// Collision probe flags filled from real loaded chunks before zero-alloc SoA ticking
+pub const WALL_FLAG_BLOCK_X: u8 = 0x01u8
+pub const WALL_FLAG_BLOCK_Z: u8 = 0x02u8
+pub const WALL_FLAG_STEP_X: u8 = 0x04u8
+pub const WALL_FLAG_STEP_Z: u8 = 0x08u8
+pub const WALL_FLAG_IN_WATER: u8 = 0x10u8
+pub const WALL_FLAG_HAS_GROUND: u8 = 0x20u8
 
 pub const MOB_TRACK_RANGE: i32 = 64i32
 pub const MOB_AGGRO_RANGE_SQ: f64 = 256.0 // 16 blocks
@@ -24,7 +54,7 @@ pub const MOB_GRAVITY: f64 = 0.08
 pub const MOB_DRAG_Y: f64 = 0.98
 pub const MOB_ENTITY_ID_BASE: i32 = 100_000
 
-/// Converts internal `MOB_KIND_*` tag to Vanilla 1.21.1 numeric `EntityType` ID.
+/// Converts internal `MOB_KIND_*` tag to exact Vanilla 1.21.1 numeric `EntityType` ID.
 @inline
 pub fn mob_kind_entity_type(kind: u8) -> i32 {
     match kind {
@@ -33,6 +63,16 @@ pub fn mob_kind_entity_type(kind: u8) -> i32 {
         2u8 => MOB_ENTITY_TYPE_PIG,
         3u8 => MOB_ENTITY_TYPE_ZOMBIE,
         4u8 => MOB_ENTITY_TYPE_SKELETON,
+        5u8 => MOB_ENTITY_TYPE_CREEPER,
+        6u8 => MOB_ENTITY_TYPE_CHICKEN,
+        7u8 => MOB_ENTITY_TYPE_VILLAGER,
+        8u8 => MOB_ENTITY_TYPE_WOLF,
+        9u8 => MOB_ENTITY_TYPE_HORSE,
+        10u8 => MOB_ENTITY_TYPE_RABBIT,
+        11u8 => MOB_ENTITY_TYPE_ARMADILLO,
+        12u8 => MOB_ENTITY_TYPE_TURTLE,
+        13u8 => MOB_ENTITY_TYPE_PARROT,
+        14u8 => MOB_ENTITY_TYPE_CAT,
         _ => MOB_ENTITY_TYPE_COW,
     }
 }
@@ -40,22 +80,55 @@ pub fn mob_kind_entity_type(kind: u8) -> i32 {
 /// Whether `kind` is a hostile mob that aggros onto nearby players.
 @inline
 pub fn mob_kind_is_hostile(kind: u8) -> bool {
-    kind == MOB_KIND_ZOMBIE || kind == MOB_KIND_SKELETON
+    kind == MOB_KIND_ZOMBIE || kind == MOB_KIND_SKELETON || kind == MOB_KIND_CREEPER
 }
 
-/// Parses a mob type name (case-insensitive common aliases) into `MOB_KIND_*`.
-pub fn parse_mob_kind(name: str) -> Option<u8> {
+/// Default Vanilla max health for `MOB_KIND_*`.
+@inline
+pub fn mob_kind_default_health(kind: u8) -> f32 {
+    match kind {
+        0u8 => 10.0f32, // cow
+        1u8 => 8.0f32, // sheep
+        2u8 => 10.0f32, // pig
+        3u8 => 20.0f32, // zombie
+        4u8 => 20.0f32, // skeleton
+        5u8 => 20.0f32, // creeper
+        6u8 => 4.0f32, // chicken
+        7u8 => 20.0f32, // villager
+        8u8 => 8.0f32, // wolf
+        9u8 => 22.0f32, // horse
+        10u8 => 3.0f32, // rabbit
+        11u8 => 12.0f32, // armadillo
+        12u8 => 30.0f32, // turtle
+        13u8 => 6.0f32, // parrot
+        14u8 => 10.0f32, // cat
+        _ => 10.0f32,
+    }
+}
+
+/// Parses a Vanilla 1.21.1 mob name (with or without `minecraft:` prefix) into `MOB_KIND_*`.
+pub fn parse_mob_kind(raw_name: str) -> Option<u8> {
+    let name: str = if raw_name.starts_with("minecraft:") {
+        raw_name[10u64..raw_name.len()].clone()
+    } else {
+        raw_name.clone()
+    }
     match name {
         "cow" => .Some(MOB_KIND_COW),
-        "minecraft:cow" => .Some(MOB_KIND_COW),
         "sheep" => .Some(MOB_KIND_SHEEP),
-        "minecraft:sheep" => .Some(MOB_KIND_SHEEP),
         "pig" => .Some(MOB_KIND_PIG),
-        "minecraft:pig" => .Some(MOB_KIND_PIG),
         "zombie" => .Some(MOB_KIND_ZOMBIE),
-        "minecraft:zombie" => .Some(MOB_KIND_ZOMBIE),
         "skeleton" => .Some(MOB_KIND_SKELETON),
-        "minecraft:skeleton" => .Some(MOB_KIND_SKELETON),
+        "creeper" => .Some(MOB_KIND_CREEPER),
+        "chicken" => .Some(MOB_KIND_CHICKEN),
+        "villager" => .Some(MOB_KIND_VILLAGER),
+        "wolf" => .Some(MOB_KIND_WOLF),
+        "horse" => .Some(MOB_KIND_HORSE),
+        "rabbit" => .Some(MOB_KIND_RABBIT),
+        "armadillo" => .Some(MOB_KIND_ARMADILLO),
+        "turtle" => .Some(MOB_KIND_TURTLE),
+        "parrot" => .Some(MOB_KIND_PARROT),
+        "cat" => .Some(MOB_KIND_CAT),
         _ => .None,
     }
 }
@@ -68,6 +141,16 @@ pub fn mob_kind_name(kind: u8) -> str {
         2u8 => "pig",
         3u8 => "zombie",
         4u8 => "skeleton",
+        5u8 => "creeper",
+        6u8 => "chicken",
+        7u8 => "villager",
+        8u8 => "wolf",
+        9u8 => "horse",
+        10u8 => "rabbit",
+        11u8 => "armadillo",
+        12u8 => "turtle",
+        13u8 => "parrot",
+        14u8 => "cat",
         _ => "cow",
     }
 }
@@ -85,12 +168,16 @@ pub struct Mob {
     pub last_sent_x: f64
     pub last_sent_y: f64
     pub last_sent_z: f64
+    pub ground_y: f64
     pub yaw: f32
     pub pitch: f32
+    pub health: f32
     pub kind: u8
     pub hostile: u8
     pub on_ground: u8
     pub moved: u8
+    pub wall_flags: u8
+    pub fuse_ticks: u16
     pub ai_timer: u16
     pub ai_seed: u64
     pub track_range: i32
@@ -102,6 +189,7 @@ pub struct MobPool {
     pub entities: Entity.SoA
     pub next_entity_id: i32
     pub spawn_rng: Rng
+    pub disk_entities_loaded: u64
 }
 
 pub fn MobPool.new(cap: u64, seed: u64) -> MobPool {
@@ -111,6 +199,7 @@ pub fn MobPool.new(cap: u64, seed: u64) -> MobPool {
         entities: Entity.SoA.with_capacity(cap),
         next_entity_id: MOB_ENTITY_ID_BASE,
         spawn_rng: Rng { state: s },
+        disk_entities_loaded: 0u64,
     }
 }
 
@@ -185,8 +274,30 @@ priv fn dir8_z(idx: u64) -> f64 {
     }
 }
 
-/// Spawns one mob of `kind` at `(x, y, z)` and returns its assigned entity ID.
-pub fn MobPool.spawn(mut pool: MobPool, kind: u8, x: f64, y: f64, z: f64) -> i32 {
+/// Whether a spawned mob originated from a live world action or an on-disk `.mca` entity chunk.
+@derive(Copy, Eq, Show)
+pub enum MobSpawnOrigin {
+    Live,
+    FromDisk,
+}
+
+/// Spawns one mob of `kind` with full pose, velocity, health, and on-ground state
+/// (used both for `/spawnmob` and real `entities/r.*.mca` hydration).
+pub fn MobPool.spawn_full(
+    mut pool: MobPool,
+    kind: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    yaw: f32,
+    pitch: f32,
+    health: f32,
+    on_ground: bool,
+    origin: MobSpawnOrigin,
+) -> i32 {
     let eid: i32 = pool.next_entity_id
     pool.next_entity_id += 1
     let rseed: u64 = pool.spawn_rng.next()
@@ -200,18 +311,22 @@ pub fn MobPool.spawn(mut pool: MobPool, kind: u8, x: f64, y: f64, z: f64) -> i32
         x,
         y,
         z,
-        vx: 0.0,
-        vy: 0.0,
-        vz: 0.0,
+        vx,
+        vy,
+        vz,
         last_sent_x: x,
         last_sent_y: y,
         last_sent_z: z,
-        yaw: 0.0f32,
-        pitch: 0.0f32,
+        ground_y: y,
+        yaw,
+        pitch,
+        health,
         kind,
         hostile,
-        on_ground: 1u8,
+        on_ground: if on_ground { 1u8 } else { 0u8 },
         moved: 0u8,
+        wall_flags: 0u8,
+        fuse_ticks: 0u16,
         ai_timer: timer,
         ai_seed,
         track_range: MOB_TRACK_RANGE,
@@ -221,18 +336,39 @@ pub fn MobPool.spawn(mut pool: MobPool, kind: u8, x: f64, y: f64, z: f64) -> i32
         x,
         y,
         z,
-        vx: 0.0,
-        vy: 0.0,
-        vz: 0.0,
+        vx,
+        vy,
+        vz,
         track_range: MOB_TRACK_RANGE,
         kind: etype.to_u16(),
         flags: ENTITY_FLAG_ACTIVE,
     })
+    if origin == MobSpawnOrigin.FromDisk {
+        pool.disk_entities_loaded += 1u64
+    }
     eid
 }
 
-/// Spawns `count` mixed mobs (cows, sheep, pigs, zombies, skeletons) distributed around `(cx, cz)`
-/// within `spread` blocks, placed cleanly on the Overworld terrain surface.
+/// Spawns one mob of `kind` at `(x, y, z)` and returns its assigned entity ID.
+pub fn MobPool.spawn(mut pool: MobPool, kind: u8, x: f64, y: f64, z: f64) -> i32 {
+    pool.spawn_full(
+        kind,
+        x,
+        y,
+        z,
+        0.0,
+        0.0,
+        0.0,
+        0.0f32,
+        0.0f32,
+        mob_kind_default_health(kind),
+        true,
+        MobSpawnOrigin.Live,
+    )
+}
+
+/// Spawns `count` mixed mobs (cows, sheep, pigs, zombies, skeletons, creepers, villagers, chickens)
+/// distributed around `(cx, cz)` within `spread` blocks on the Overworld terrain surface.
 pub fn MobPool.spawn_mixed_around(
     mut pool: MobPool,
     count: u64,
@@ -243,7 +379,7 @@ pub fn MobPool.spawn_mixed_around(
 ) {
     let half: f64 = if spread < 4.0 { 4.0 } else { spread }
     for i in 0u64..count {
-        let kind: u8 = (i % 5u64).to_u8()
+        let kind: u8 = (i % 8u64).to_u8()
         let rx: f64 = (pool.spawn_rng.unit_f64() - 0.5) * 2.0 * half
         let rz: f64 = (pool.spawn_rng.unit_f64() - 0.5) * 2.0 * half
         let mx: f64 = center_x + rx
@@ -255,13 +391,14 @@ pub fn MobPool.spawn_mixed_around(
     }
 }
 
-/// Zero-allocation `@budget(max_heap_allocs: 0)` 20 TPS SoA mob AI tick:
-/// - Hostile mobs (zombies, skeletons) aggro and chase the nearest player within 16 blocks.
-/// - Passive mobs (cows, sheep, pigs) and idle hostiles wander deterministically.
-/// - Gravity (`-0.08/tick`), Overworld terrain-height surface clamping (`rich_surface_height`),
-///   and water surface buoyancy keep mobs grounded across rolling hills and lakes.
+/// Zero-allocation `@budget(max_heap_allocs: 0)` 20 TPS SoA mob AI & physics tick:
+/// - Hostile mobs (`zombie`, `skeleton`, `creeper`) aggro & pursue the nearest player within 16 blocks.
+/// - Passive mobs & villagers wander, graze, and turn cleanly away from solid walls (`wall_flags`).
+/// - Real block-backed gravity (`-0.08/tick`), 1-block step-up (`WALL_FLAG_STEP_X/Z`),
+///   solid-wall collision (`WALL_FLAG_BLOCK_X/Z`), water buoyancy (`WALL_FLAG_IN_WATER`),
+///   and floor clamping against probed real chunk terrain (`ground_y`) when `use_probed_terrain`
+///   is set (falling back to `rich_surface_height` for unloaded/benchmark chunks).
 /// - Mirrors updated `(x, y, z)` into `pool.entities` for zero-alloc SIMD `sweep_track_xz_simd`.
-/// Returns the number of mobs that moved meaningfully this tick.
 @budget(max_heap_allocs: 0)
 @overflow(wrap)
 pub fn MobPool.tick_zero_alloc(
@@ -270,6 +407,7 @@ pub fn MobPool.tick_zero_alloc(
     py: [f64],
     pz: [f64],
     world_seed: u64,
+    use_probed_terrain: bool,
 ) -> u64 {
     let n: u64 = pool.mobs.len()
     if n == 0u64 {
@@ -290,10 +428,13 @@ pub fn MobPool.tick_zero_alloc(
         let yaw: f32 = mv.yaw[i]
         let kind: u8 = mv.kind[i]
         let hostile: u8 = mv.hostile[i]
+        let wflags: u8 = mv.wall_flags[i]
+        let fuse: u16 = mv.fuse_ticks[i]
         let timer: u16 = mv.ai_timer[i]
         let s: u64 = mv.ai_seed[i]
 
         let chased = false
+        let chased_py: f64 = y
         if hostile != 0u8 && np > 0u64 {
             let best_d2: f64 = MOB_AGGRO_RANGE_SQ
             let best_dx: f64 = 0.0
@@ -307,41 +448,68 @@ pub fn MobPool.tick_zero_alloc(
                     best_d2 = d2
                     best_dx = dx
                     best_dz = dz
+                    chased_py = py[p]
                     found = true
                 }
             }
             if found {
                 chased = true
                 let dist: f64 = fast_sqrt(best_d2)
-                // Skeletons pause around 6 blocks to aim; zombies pursue to melee range
-                let stop_dist: f64 = if kind == MOB_KIND_SKELETON { 5.5 } else { 1.4 }
+                let stop_dist: f64 = if kind == MOB_KIND_SKELETON {
+                    5.5
+                } else if kind == MOB_KIND_CREEPER {
+                    2.5
+                } else {
+                    1.4
+                }
                 if dist > stop_dist {
-                    let speed: f64 = if kind == MOB_KIND_ZOMBIE { 0.115 } else { 0.105 }
+                    let speed: f64 = if kind == MOB_KIND_ZOMBIE {
+                        0.115
+                    } else if kind == MOB_KIND_CREEPER {
+                        0.100
+                    } else {
+                        0.105
+                    }
                     let inv: f64 = speed / dist
                     vx = best_dx * inv
                     vz = best_dz * inv
+                    if kind == MOB_KIND_CREEPER && fuse > 0u16 {
+                        fuse -= 1u16
+                    }
                 } else {
                     vx = 0.0
                     vz = 0.0
+                    if kind == MOB_KIND_CREEPER && fuse < 30u16 {
+                        fuse += 1u16
+                    }
                 }
                 yaw = vec_to_mc_yaw(best_dx, best_dz)
+            } else if kind == MOB_KIND_CREEPER && fuse > 0u16 {
+                fuse -= 1u16
             }
         }
 
         if !chased {
-            if timer == 0u16 {
-                // Inline xorshift64 (0 allocations)
+            // If blocked by a solid wall during wandering, pick a fresh heading next tick
+            let hit_wall: bool = (wflags & (WALL_FLAG_BLOCK_X | WALL_FLAG_BLOCK_Z)) != 0u8
+            if timer == 0u16 || hit_wall {
                 s ^= s << 13u64
                 s ^= s >> 7u64
                 s ^= s << 17u64
-                if (s & 3u64) == 0u64 {
-                    // Idle/graze pause
+                if !hit_wall && (s & 3u64) == 0u64 {
                     vx = 0.0
                     vz = 0.0
                     timer = (20u64 + ((s >> 8u64) % 40u64)).to_u16()
                 } else {
-                    // Pick a wander heading
-                    let speed: f64 = if hostile != 0u8 { 0.085 } else { 0.070 }
+                    let speed: f64 = if hostile != 0u8 {
+                        0.085
+                    } else if kind == MOB_KIND_HORSE {
+                        0.110
+                    } else if kind == MOB_KIND_TURTLE {
+                        0.035
+                    } else {
+                        0.070
+                    }
                     let dir: u64 = (s >> 4u64) & 7u64
                     vx = dir8_x(dir) * speed
                     vz = dir8_z(dir) * speed
@@ -353,16 +521,48 @@ pub fn MobPool.tick_zero_alloc(
             }
         }
 
-        // Integrate horizontal + vertical physics
-        let nx: f64 = x + vx
-        let nz: f64 = z + vz
-        let nvy: f64 = (vy - MOB_GRAVITY) * MOB_DRAG_Y
-        let ny: f64 = y + nvy
+        // Apply real block collision on X and Z axes (stop at solid walls, step up 1-block ledges)
+        let nx: f64 = x
+        let nz: f64 = z
+        let stepped = false
+        if use_probed_terrain {
+            if (wflags & WALL_FLAG_BLOCK_X) != 0u8 {
+                vx = 0.0
+            } else {
+                nx = x + vx
+                if (wflags & WALL_FLAG_STEP_X) != 0u8 {
+                    stepped = true
+                }
+            }
+            if (wflags & WALL_FLAG_BLOCK_Z) != 0u8 {
+                vz = 0.0
+            } else {
+                nz = z + vz
+                if (wflags & WALL_FLAG_STEP_Z) != 0u8 {
+                    stepped = true
+                }
+            }
+        } else {
+            nx = x + vx
+            nz = z + vz
+        }
 
-        // Clamp against Overworld surface height (or sea level for buoyancy)
-        let h_surf: i32 = mc_world.rich_surface_height(floor_f64_to_i64(nx), floor_f64_to_i64(nz), world_seed)
-        let ground_i: i32 = if h_surf < mc_world.SEA_LEVEL { mc_world.SEA_LEVEL } else { h_surf }
-        let ground_y: f64 = (ground_i + 1i32).to_f64()
+        // Vertical physics: gravity, water buoyancy, 1-block step-up, and real terrain floor clamping
+        let nvy: f64 = if use_probed_terrain && (wflags & WALL_FLAG_IN_WATER) != 0u8 {
+            // Gentle swimming buoyancy in real water blocks
+            (vy + 0.04) * 0.8
+        } else {
+            (vy - MOB_GRAVITY) * MOB_DRAG_Y
+        }
+        let ny: f64 = if stepped { y + 1.0 } else { y + nvy }
+
+        let ground_y: f64 = if use_probed_terrain && (wflags & WALL_FLAG_HAS_GROUND) != 0u8 {
+            mv.ground_y[i]
+        } else {
+            let h_surf: i32 = mc_world.rich_surface_height(floor_f64_to_i64(nx), floor_f64_to_i64(nz), world_seed)
+            let ground_i: i32 = if h_surf < mc_world.SEA_LEVEL { mc_world.SEA_LEVEL } else { h_surf }
+            (ground_i + 1i32).to_f64()
+        }
 
         let on_g: u8 = 0u8
         if ny <= ground_y {
@@ -371,10 +571,9 @@ pub fn MobPool.tick_zero_alloc(
             on_g = 1u8
         }
 
-        // Compute gentle pitch toward chased player if any (keep 0.0 when wandering)
         let pitch: f32 = 0.0f32
-        if chased && np > 0u64 {
-            let dy_p: f64 = py[0] - ny
+        if chased {
+            let dy_p: f64 = chased_py - ny
             pitch = if dy_p > 1.0 { -15.0f32 } else if dy_p < -1.0 { 15.0f32 } else { 0.0f32 }
         }
 
@@ -398,18 +597,22 @@ pub fn MobPool.tick_zero_alloc(
         mv.pitch[i] = pitch
         mv.on_ground[i] = on_g
         mv.moved[i] = moved
+        mv.fuse_ticks[i] = fuse
         mv.ai_timer[i] = timer
         mv.ai_seed[i] = s
 
         ev.x[i] = nx
         ev.y[i] = ny
         ev.z[i] = nz
+        ev.vx[i] = vx
+        ev.vy[i] = nvy
+        ev.vz[i] = vz
     }
 
     moved_count
 }
 
-/// Marks `last_sent_*` coordinates for all mobs that moved this tick (0 heap allocs).
+/// Commits all moved mobs' current `(x, y, z)` as their last-broadcast position after network sync.
 @budget(max_heap_allocs: 0)
 pub fn MobPool.commit_sent_positions(mut pool: MobPool) {
     let n: u64 = pool.mobs.len()

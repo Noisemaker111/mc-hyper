@@ -364,3 +364,178 @@ pub fn apply_block_edits_to_nbt(
 
     root.value.set("sections", anvil.NbtTag.List { list: move sec_list })
 }
+
+/// Parsed Overworld metadata from a real Vanilla 1.21.1 `level.dat`.
+@derive(Copy, Eq, Show)
+pub struct LevelDatInfo {
+    pub spawn_x: i32
+    pub spawn_y: i32
+    pub spawn_z: i32
+    pub world_age: i64
+    pub day_time: i64
+    pub data_version: i32
+}
+
+priv fn compound_int_or(c: anvil.NbtCompound, key: str, fallback: i32) -> i32 {
+    let .Some(idx) = c.find_index(key) else { return fallback }
+    match c.entries[idx].tag {
+        .Int { v } => v,
+        .Short { v } => v.to_i32(),
+        .Byte { v } => v.to_i32(),
+        _ => fallback,
+    }
+}
+
+priv fn compound_long_or(c: anvil.NbtCompound, key: str, fallback: i64) -> i64 {
+    let .Some(idx) = c.find_index(key) else { return fallback }
+    match c.entries[idx].tag {
+        .Long { v } => v,
+        .Int { v } => v.to_i64(),
+        _ => fallback,
+    }
+}
+
+priv fn compound_float_or(c: anvil.NbtCompound, key: str, fallback: f32) -> f32 {
+    let .Some(idx) = c.find_index(key) else { return fallback }
+    match c.entries[idx].tag {
+        .Float { v } => v,
+        .Double { v } => v.to_f32(),
+        _ => fallback,
+    }
+}
+
+priv fn compound_str_or(c: anvil.NbtCompound, key: str, fallback: str) -> str {
+    let .Some(idx) = c.find_index(key) else { return fallback.clone() }
+    match c.entries[idx].tag {
+        .String { v } => v.clone(),
+        _ => fallback.clone(),
+    }
+}
+
+/// Parses a real Vanilla 1.21.1 `level.dat` (GZip-compressed or raw NBT) via `blood-anvil`.
+pub fn parse_level_dat_bytes(bytes: [u8]) -> LevelDatInfo fails { anvil.NbtError } {
+    if bytes.len() < 3u64 {
+        fail anvil.NbtError.Truncated
+    }
+    let raw: Vec<u8> = if bytes[0] == 0x1fu8 && bytes[1] == 0x8bu8 {
+        let out: Vec<u8> = Vec.with_capacity_u8(8192u64)
+        let _ = std.compress.gzip.decompress_into(bytes, 4_194_304u64, mut out) catch {
+            _ => fail anvil.NbtError.Truncated,
+        }
+        move out
+    } else {
+        let out: Vec<u8> = Vec.with_capacity_u8(bytes.len())
+        out.push_bytes(bytes)
+        move out
+    }
+    let root = anvil.decode_nbt(raw.view_of())?
+    let .Some(didx) = root.value.find_index("Data") else {
+        fail anvil.NbtError.InvalidTag { id: 0u8 }
+    }
+    let .Compound { compound: data } = root.value.entries[didx].tag else {
+        fail anvil.NbtError.InvalidTag { id: 0u8 }
+    }
+    LevelDatInfo {
+        spawn_x: compound_int_or(data, "SpawnX", 0),
+        spawn_y: compound_int_or(data, "SpawnY", 64),
+        spawn_z: compound_int_or(data, "SpawnZ", 0),
+        world_age: compound_long_or(data, "Time", 0i64),
+        day_time: compound_long_or(data, "DayTime", 1000i64),
+        data_version: compound_int_or(data, "DataVersion", DATA_VERSION_1_21_1),
+    }
+}
+
+/// One entity decoded from a real Vanilla 1.21.1 `entities/r.x.z.mca` chunk NBT record.
+pub struct DiskEntity {
+    pub entity_id_str: str
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub health: f32
+    pub on_ground: bool
+    pub item_id_str: str
+    pub item_count: i32
+}
+
+priv fn read_double_triple(c: anvil.NbtCompound, key: str) -> Option<(f64, f64, f64)> {
+    let .Some(idx) = c.find_index(key) else { return .None }
+    let .List { list } = c.entries[idx].tag else { return .None }
+    if list.items.len() < 3u64 {
+        return .None
+    }
+    let x: f64 = match list.items[0] { .Double { v } => v, .Float { v } => v.to_f64(), _ => return .None }
+    let y: f64 = match list.items[1] { .Double { v } => v, .Float { v } => v.to_f64(), _ => return .None }
+    let z: f64 = match list.items[2] { .Double { v } => v, .Float { v } => v.to_f64(), _ => return .None }
+    .Some((x, y, z))
+}
+
+priv fn read_float_pair(c: anvil.NbtCompound, key: str) -> (f32, f32) {
+    let .Some(idx) = c.find_index(key) else { return (0.0f32, 0.0f32) }
+    let .List { list } = c.entries[idx].tag else { return (0.0f32, 0.0f32) }
+    if list.items.len() < 2u64 {
+        return (0.0f32, 0.0f32)
+    }
+    let yaw: f32 = match list.items[0] { .Float { v } => v, .Double { v } => v.to_f32(), _ => 0.0f32 }
+    let pitch: f32 = match list.items[1] { .Float { v } => v, .Double { v } => v.to_f32(), _ => 0.0f32 }
+    (yaw, pitch)
+}
+
+/// Decodes all entities stored in one decompressed `entities/r.x.z.mca` chunk NBT record.
+pub fn decode_entities_chunk_nbt(raw_nbt: [u8]) -> Vec<DiskEntity> fails { anvil.NbtError } {
+    let root = anvil.decode_nbt(raw_nbt)?
+    let out: Vec<DiskEntity> = []
+    let .Some(eidx) = root.value.find_index("Entities") else {
+        return out
+    }
+    let .List { list: ent_list } = root.value.entries[eidx].tag else {
+        return out
+    }
+    for i in 0u64..ent_list.items.len() {
+        let .Compound { compound: ec } = ent_list.items[i] else {
+            continue
+        }
+        let id_str: str = compound_str_or(ec, "id", "")
+        if id_str == "" {
+            continue
+        }
+        let .Some((x, y, z)) = read_double_triple(ec, "Pos") else {
+            continue
+        }
+        let (vx, vy, vz) = read_double_triple(ec, "Motion") ?? (0.0, 0.0, 0.0)
+        let (yaw, pitch) = read_float_pair(ec, "Rotation")
+        let health: f32 = compound_float_or(ec, "Health", 10.0f32)
+        let on_g_int: i32 = compound_int_or(ec, "OnGround", 1)
+        let item_id_str: str = ""
+        let item_count: i32 = 0
+        if id_str == "minecraft:item" {
+            if ec.find_index("Item") is .Some(it_idx) {
+                if ec.entries[it_idx].tag is .Compound { compound: ic } {
+                    item_id_str = compound_str_or(ic, "id", "")
+                    let cnt: i32 = compound_int_or(ic, "count", 0)
+                    item_count = if cnt > 0 { cnt } else { compound_int_or(ic, "Count", 1) }
+                }
+            }
+        }
+        out.push(DiskEntity {
+            entity_id_str: move id_str,
+            x,
+            y,
+            z,
+            vx,
+            vy,
+            vz,
+            yaw,
+            pitch,
+            health,
+            on_ground: on_g_int != 0,
+            item_id_str: move item_id_str,
+            item_count,
+        })
+    }
+    out
+}

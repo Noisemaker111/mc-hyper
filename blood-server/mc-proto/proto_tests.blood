@@ -569,3 +569,319 @@ test "Phase 3 dynamic streaming across regions, gameplay loop, hotbar/craft/drop
         assert persisted? == 4276u16
     }
 }
+
+priv fn encode_test_click(
+    window_id: u8,
+    state_id: i32,
+    slot: i16,
+    button: u8,
+    mode: i32,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_byte(window_id)
+    write_varint(mut b, state_id)
+    write_i16_be(mut b, slot)
+    b.push_byte(button)
+    write_varint(mut b, mode)
+    write_varint(mut b, 0) // 0 changed_slots
+    write_varint(mut b, 0) // empty carried
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn run_phase4_protocol_and_survival(
+    mut host: WorldHost,
+    cfg: ServerConfig,
+    shared: SharedPayloads,
+) needs { std.sys.Fs, std.sys.Clock } fails { WireError, mc_world.WorldError } {
+    let slots: Vec<SessionSlot> = []
+    slots.push(SessionSlot {
+        active: true,
+        raw_fd: -1,
+        want_write: false,
+        conn: new_conn_state(1u64, 1, host.spawn_x, host.spawn_y, host.spawn_z),
+    })
+    let actions: Vec<ClientAction> = []
+
+    // 1. Handshake + LoginStart + LoginAck
+    let hs = std.bytes.Bytes.new()
+    write_varint(mut hs, PROTOCOL_1_21_1)
+    write_string(mut hs, "127.0.0.1")
+    hs.push_u16_be(25565u16)
+    write_varint(mut hs, 2)
+    encode_frame(mut slots[0].conn.rx, 0x00, hs.view_of(), -1)
+    let ls = std.bytes.Bytes.new()
+    write_string(mut ls, "VanillaPlayer")
+    let u = make_test_uuid(9u8)
+    ls.push_bytes(u.view_of())
+    encode_frame(mut slots[0].conn.rx, 0x00, ls.view_of(), -1)
+    process_conn_rx(mut slots[0].conn, cfg, shared, 0, mut host, mut actions)
+    slots[0].conn.tx.clear()
+
+    let empty: [u8] = []
+    encode_frame(mut slots[0].conn.rx, 0x03, empty, cfg.compression_threshold)
+    process_conn_rx(mut slots[0].conn, cfg, shared, 0, mut host, mut actions)
+    assert slots[0].conn.phase == ConnPhase.ConfigWaitKnownPacks
+    slots[0].conn.tx.clear()
+
+    // 2. SelectKnownPacksC2S (0x07) echoing minecraft:core:1.21.1 (exact stock Mojang client)
+    let skp = std.bytes.Bytes.new()
+    write_varint(mut skp, 1)
+    write_string(mut skp, "minecraft")
+    write_string(mut skp, "core")
+    write_string(mut skp, "1.21.1")
+    encode_frame(mut slots[0].conn.rx, 0x07, skp.view_of(), cfg.compression_threshold)
+    process_conn_rx(mut slots[0].conn, cfg, shared, 0, mut host, mut actions)
+    assert slots[0].conn.client_has_core_pack
+    assert slots[0].conn.phase == ConnPhase.ConfigWaitFinishAck
+
+    let cfg_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    let reg_count: u64 = 0u64
+    let saw_tags = false
+    let saw_finish = false
+    let saw_64_biomes = false
+    let saw_47_damage = false
+    for i in 0u64..cfg_frames.len() {
+        if cfg_frames[i].packet_id == 0x07 {
+            reg_count += 1u64
+            let (rid, p1) = read_string(cfg_frames[i].payload.view_of(), 0u64)?
+            let (ecnt, _) = read_varint(cfg_frames[i].payload.view_of(), p1)?
+            if rid == "minecraft:worldgen/biome" && ecnt == 64 { saw_64_biomes = true }
+            if rid == "minecraft:damage_type" && ecnt == 47 { saw_47_damage = true }
+        }
+        if cfg_frames[i].packet_id == 0x0d {
+            let (tregs, _) = read_varint(cfg_frames[i].payload.view_of(), 0u64)?
+            if tregs == 3 { saw_tags = true }
+        }
+        if cfg_frames[i].packet_id == 0x03 { saw_finish = true }
+    }
+    assert reg_count == 11u64 && saw_64_biomes && saw_47_damage && saw_tags && saw_finish
+
+    // 3. FinishConfigAck -> enters Play; first batch sends 25 of 49 chunks + SetHealth
+    actions.clear()
+    encode_frame(mut slots[0].conn.rx, 0x03, empty, cfg.compression_threshold)
+    process_conn_rx(mut slots[0].conn, cfg, shared, 0, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    let batch1 = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    let b1_chunks: u64 = 0u64
+    let saw_health = false
+    for i in 0u64..batch1.len() {
+        if batch1[i].packet_id == S2C_CHUNK_DATA { b1_chunks += 1u64 }
+        if batch1[i].packet_id == S2C_SET_HEALTH { saw_health = true }
+    }
+    assert b1_chunks == 25u64 && saw_health
+    assert slots[0].conn.pending_chunk_queue.len() == 24u64
+
+    // 4. Send ConfirmTeleport (0x00) + KeepAlive (0x18) + ClientTickEnd (0x09) + ChunkBatchReceived (0x08)
+    let ct = std.bytes.Bytes.new()
+    write_varint(mut ct, 1)
+    encode_frame(mut slots[0].conn.rx, C2S_CONFIRM_TELEPORT, ct.view_of(), cfg.compression_threshold)
+    let ka = std.bytes.Bytes.new()
+    write_i64_be(mut ka, PLAY_KEEP_ALIVE_ID_BASE)
+    encode_frame(mut slots[0].conn.rx, C2S_KEEP_ALIVE, ka.view_of(), cfg.compression_threshold)
+    encode_frame(mut slots[0].conn.rx, C2S_CLIENT_TICK_END, empty, cfg.compression_threshold)
+    let cbr = std.bytes.Bytes.new()
+    write_f32_be(mut cbr, 25.0f32)
+    encode_frame(mut slots[0].conn.rx, C2S_CHUNK_BATCH_RECEIVED, cbr.view_of(), cfg.compression_threshold)
+
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert slots[0].conn.teleports_confirmed == 1u64
+    assert slots[0].conn.keep_alives_acked == 1u64
+    assert slots[0].conn.client_ticks_ended == 1u64
+    assert slots[0].conn.chunk_batches_acked == 1u64
+    assert slots[0].conn.pending_chunk_queue.len() == 0u64
+    let batch2 = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    let b2_chunks: u64 = 0u64
+    for i in 0u64..batch2.len() {
+        if batch2[i].packet_id == S2C_CHUNK_DATA { b2_chunks += 1u64 }
+    }
+    assert b2_chunks == 24u64
+
+    // 5. Survival block-breaking hardness & tool timing validation
+    send_test_cmd(mut slots, 0u64, "gamemode survival", cfg, shared, mut host)
+    let stone_pos = mc_world.BlockPos { x: 2, y: 65, z: 0 }
+    let _ = host.set_block(stone_pos, mc_world.STONE_STATE)?
+    slots[0].conn.held_slot = 0i16
+    slots[0].conn.hotbar[0] = ItemStack { item_id: ITEM_DIAMOND_PICKAXE, count: 1 }
+    // Diamond pickaxe on stone = ceil(1.5 * 1.5 / 8.0 * 20) = 6 ticks (min allowed = 4 ticks)
+    assert vanilla_break_ticks(mc_world.STONE_STATE, ITEM_DIAMOND_PICKAXE) == 6i64
+    assert vanilla_break_ticks(STATE_OBSIDIAN, ITEM_WOODEN_PICKAXE) > 1000i64
+
+    // StartDig -> immediate FinishDig (0 ticks elapsed) must be REJECTED (stone remains)
+    let pa0 = std.bytes.Bytes.new()
+    write_varint(mut pa0, 0)
+    pa0.push_u64_be(pack_block_pos_1211(stone_pos.x, stone_pos.y, stone_pos.z))
+    pa0.push_byte(1u8)
+    write_varint(mut pa0, 70)
+    encode_frame(mut slots[0].conn.rx, C2S_PLAYER_ACTION, pa0.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+
+    let pa2_early = std.bytes.Bytes.new()
+    write_varint(mut pa2_early, 2)
+    pa2_early.push_u64_be(pack_block_pos_1211(stone_pos.x, stone_pos.y, stone_pos.z))
+    pa2_early.push_byte(1u8)
+    write_varint(mut pa2_early, 71)
+    encode_frame(mut slots[0].conn.rx, C2S_PLAYER_ACTION, pa2_early.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert host.get_block(stone_pos)? == mc_world.STONE_STATE
+
+    // StartDig -> advance 6 ticks -> FinishDig succeeds & drops cobblestone!
+    encode_frame(mut slots[0].conn.rx, C2S_PLAYER_ACTION, pa0.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    for _ in 0u64..6u64 {
+        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+    }
+    encode_frame(mut slots[0].conn.rx, C2S_PLAYER_ACTION, pa2_early.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert host.get_block(stone_pos)? == mc_world.AIR_STATE
+    assert host.drops.items.len() >= 1u64
+
+    // 6. Live 2x2 ContainerClick crafting (window 0): oak_log -> 4 oak_planks
+    slots[0].conn.hotbar[3] = ItemStack { item_id: ITEM_OAK_LOG, count: 4 }
+    let c1 = encode_test_click(0u8, 1, 39i16, 0u8, 0)
+    let c2 = encode_test_click(0u8, 2, 1i16, 1u8, 0)
+    let c3 = encode_test_click(0u8, 3, 39i16, 0u8, 0)
+    let c4 = encode_test_click(0u8, 4, 0i16, 0u8, 0)
+    encode_frame(mut slots[0].conn.rx, C2S_CONTAINER_CLICK, c1.view_of(), cfg.compression_threshold)
+    encode_frame(mut slots[0].conn.rx, C2S_CONTAINER_CLICK, c2.view_of(), cfg.compression_threshold)
+    encode_frame(mut slots[0].conn.rx, C2S_CONTAINER_CLICK, c3.view_of(), cfg.compression_threshold)
+    encode_frame(mut slots[0].conn.rx, C2S_CONTAINER_CLICK, c4.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert slots[0].conn.carried == ItemStack { item_id: ITEM_OAK_PLANKS, count: 4 }
+
+    // 7. 3x3 Crafting Table GUI: place crafting_table, right-click -> OpenScreen(0x33, type=11)
+    let ct_pos = mc_world.BlockPos { x: 2, y: 65, z: 1 }
+    let _ = host.set_block(ct_pos, STATE_CRAFTING_TABLE)?
+    slots[0].conn.carried = ItemStack.empty()
+    slots[0].conn.tx.clear()
+    let uio = std.bytes.Bytes.new()
+    write_varint(mut uio, 0)
+    uio.push_u64_be(pack_block_pos_1211(ct_pos.x, ct_pos.y, ct_pos.z))
+    write_varint(mut uio, 1)
+    write_f32_be(mut uio, 0.5f32)
+    write_f32_be(mut uio, 0.5f32)
+    write_f32_be(mut uio, 0.5f32)
+    write_bool(mut uio, false)
+    write_varint(mut uio, 88)
+    encode_frame(mut slots[0].conn.rx, C2S_USE_ITEM_ON, uio.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert slots[0].conn.open_window_id > 0u8
+    let open_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    let saw_open_screen = false
+    let saw_set_content = false
+    for i in 0u64..open_frames.len() {
+        if open_frames[i].packet_id == S2C_OPEN_SCREEN { saw_open_screen = true }
+        if open_frames[i].packet_id == S2C_CONTAINER_SET_CONTENT { saw_set_content = true }
+    }
+    assert saw_open_screen && saw_set_content
+
+    // Evaluate 3x3 wooden_pickaxe recipe directly
+    let g3: Vec<ItemStack> = [
+        ItemStack { item_id: ITEM_OAK_PLANKS, count: 1 },
+        ItemStack { item_id: ITEM_OAK_PLANKS, count: 1 },
+        ItemStack { item_id: ITEM_OAK_PLANKS, count: 1 },
+        ItemStack.empty(),
+        ItemStack { item_id: ITEM_STICK, count: 1 },
+        ItemStack.empty(),
+        ItemStack.empty(),
+        ItemStack { item_id: ITEM_STICK, count: 1 },
+        ItemStack.empty(),
+    ]
+    assert evaluate_crafting_grid(g3.view_of(), 3u64) == .Some(ItemStack { item_id: ITEM_WOODEN_PICKAXE, count: 1 })
+
+    // Close crafting table window (0x0F)
+    let cc = std.bytes.Bytes.new()
+    cc.push_byte(slots[0].conn.open_window_id)
+    encode_frame(mut slots[0].conn.rx, C2S_CONTAINER_CLOSE, cc.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert slots[0].conn.open_window_id == 0u8
+}
+
+test "Phase 4 stock 1.21.1 KnownPacks, UpdateTags, ChunkBatch pacing, digging hardness, and 2x2/3x3 ContainerClick crafting" {
+    provide { std.sys.Host } {
+        let cfg = ServerConfig.default()
+        cfg.chunk_radius = 3 // 7x7 = 49 chunks -> exercises 2 paced batches (25 + 24)
+        let shared = build_shared_payloads()
+        let host = WorldHost.generate(3, 42u64)
+        let outcome: Option<()> = try run_phase4_protocol_and_survival(mut host, cfg, shared)
+        host.release()
+        assert outcome.is_some()
+    }
+}
+
+test "Phase 4 real Anvil entity chunk NBT & level.dat decoding" {
+    // Build a genuine Vanilla 1.21.1 entity chunk NBT with cow + villager + dropped item
+    let root = anvil.NbtCompound.new()
+    root.push("DataVersion", anvil.NbtTag.Int { v: 3955 })
+    let ents: Vec<anvil.NbtTag> = []
+
+    let cow = anvil.NbtCompound.new()
+    cow.push("id", anvil.NbtTag.String { v: "minecraft:cow" })
+    let cpos: Vec<anvil.NbtTag> = [
+        anvil.NbtTag.Double { v: -28.5 },
+        anvil.NbtTag.Double { v: 67.0 },
+        anvil.NbtTag.Double { v: 4.25 },
+    ]
+    cow.push("Pos", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_DOUBLE, move cpos) })
+    let crot: Vec<anvil.NbtTag> = [anvil.NbtTag.Float { v: 90.0f32 }, anvil.NbtTag.Float { v: 0.0f32 }]
+    cow.push("Rotation", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_FLOAT, move crot) })
+    cow.push("Health", anvil.NbtTag.Float { v: 10.0f32 })
+    cow.push("OnGround", anvil.NbtTag.Byte { v: 1i8 })
+    ents.push(anvil.NbtTag.Compound { compound: move cow })
+
+    let it = anvil.NbtCompound.new()
+    it.push("id", anvil.NbtTag.String { v: "minecraft:item" })
+    let ipos: Vec<anvil.NbtTag> = [
+        anvil.NbtTag.Double { v: -25.0 },
+        anvil.NbtTag.Double { v: 68.0 },
+        anvil.NbtTag.Double { v: 1.0 },
+    ]
+    it.push("Pos", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_DOUBLE, move ipos) })
+    let ic = anvil.NbtCompound.new()
+    ic.push("id", anvil.NbtTag.String { v: "minecraft:oak_log" })
+    ic.push("count", anvil.NbtTag.Int { v: 3 })
+    it.push("Item", anvil.NbtTag.Compound { compound: move ic })
+    ents.push(anvil.NbtTag.Compound { compound: move it })
+
+    root.push("Entities", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move ents) })
+    let raw = anvil.encode_nbt(anvil.NbtRoot.unnamed(move root))
+
+    let decoded = mc_world.decode_entities_chunk_nbt(raw.view_of())?
+    assert decoded.len() == 2u64
+    assert decoded[0].entity_id_str == "minecraft:cow"
+    assert decoded[0].x == -28.5 && decoded[0].y == 67.0
+    assert decoded[1].entity_id_str == "minecraft:item"
+    assert decoded[1].item_id_str == "minecraft:oak_log" && decoded[1].item_count == 3
+
+    // Build & parse a gzipped level.dat
+    let ld_data = anvil.NbtCompound.new()
+    ld_data.push("SpawnX", anvil.NbtTag.Int { v: -32 })
+    ld_data.push("SpawnY", anvil.NbtTag.Int { v: 67 })
+    ld_data.push("SpawnZ", anvil.NbtTag.Int { v: 0 })
+    ld_data.push("Time", anvil.NbtTag.Long { v: 1261i64 })
+    ld_data.push("DayTime", anvil.NbtTag.Long { v: 1261i64 })
+    ld_data.push("DataVersion", anvil.NbtTag.Int { v: 3955 })
+    let ld_root = anvil.NbtCompound.new()
+    ld_root.push("Data", anvil.NbtTag.Compound { compound: move ld_data })
+    let ld_raw = anvil.encode_nbt(anvil.NbtRoot.unnamed(move ld_root))
+    let ld_gz: Vec<u8> = []
+    let _ = std.compress.gzip.compress_level_into(ld_raw.view_of(), 6u8, mut ld_gz)
+    let info = mc_world.parse_level_dat_bytes(ld_gz.view_of())?
+    assert info.spawn_x == -32 && info.spawn_y == 67 && info.spawn_z == 0
+    assert info.world_age == 1261i64 && info.day_time == 1261i64
+}
