@@ -2256,6 +2256,55 @@ priv fn extract_toml_refs(
     }
 }
 
+/// @derived org/quiltmc/loader/impl/metadata/qmj/V1ModMetadataParser
+priv fn extract_quilt_refs(
+    raw: [u8],
+    mut mod_ids: Vec<str>,
+    mut mixin_paths: Vec<str>,
+    mut aw_paths: Vec<str>,
+) {
+    let root = std.json.Cursor.new(raw)
+    if (root.opt_field("quilt_loader") catch { std.json.Bad { .. } => .None }) is .Some(ql) {
+        if (ql.opt_str("id") catch { std.json.Bad { .. } => .None }) is .Some(mid) {
+            if !mid.is_empty() && !mod_ids.contains(mid) {
+                mod_ids.push(move mid)
+            }
+        }
+    }
+    if (root.opt_str("access_widener") catch { std.json.Bad { .. } => .None }) is .Some(aw) {
+        if !aw.is_empty() && !aw_paths.contains(aw) {
+            aw_paths.push(move aw)
+        }
+    }
+    if (root.opt_field("mixin") catch { std.json.Bad { .. } => .None }) is .Some(mx_cur) {
+        let mk = mx_cur.kind() catch { std.json.Bad { .. } => .Null }
+        if mk is .Str {
+            let s = mx_cur.as_str() catch { std.json.Bad { .. } => "" }
+            if !s.is_empty() && !mixin_paths.contains(s) {
+                mixin_paths.push(move s)
+            }
+        } else if mk is .Array {
+            let arr = mx_cur
+            loop {
+                let e_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(ec) = e_opt else { break }
+                let ek = ec.kind() catch { std.json.Bad { .. } => continue }
+                if ek is .Str {
+                    let s = ec.as_str() catch { std.json.Bad { .. } => continue }
+                    if !s.is_empty() && !mixin_paths.contains(s) {
+                        mixin_paths.push(move s)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// @derived net/neoforged/jarjar/metadata/MetadataIOHandler
+priv fn is_nested_mod_jar(path: str) -> bool {
+    path.ends_with(".jar") && (path.starts_with("META-INF/jars/") || path.starts_with("META-INF/jarjar/"))
+}
+
 priv fn is_root_mixin_json(path: str) -> bool {
     if path.contains("/") {
         return false
@@ -2294,6 +2343,10 @@ priv fn load_mod_jar_depth(
             buf.clear()
             let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch { err => fail .Zip { err } }
             extract_fabric_refs(buf.view_of(), mut out.mod_ids, mut mixin_paths, mut aw_paths)
+        } else if p == "quilt.mod.json" {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch { err => fail .Zip { err } }
+            extract_quilt_refs(buf.view_of(), mut out.mod_ids, mut mixin_paths, mut aw_paths)
         } else if p == "META-INF/neoforge.mods.toml" || p == "META-INF/mods.toml" {
             buf.clear()
             let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch { err => fail .Zip { err } }
@@ -2388,11 +2441,11 @@ priv fn load_mod_jar_depth(
         out.refmaps.push(move rm)
     }
 
-    // 5. Recurse into nested Jar-in-Jar (`META-INF/jars/*.jar`)
+    // 5. Recurse into nested Jar-in-Jar (`META-INF/jars/*.jar` and NeoForge/Forge `META-INF/jarjar/*.jar`)
     if depth < max_depth {
         for i in 0u64..n_entries {
             let p = archive.entry_path(i)
-            if p.starts_with("META-INF/jars/") && p.ends_with(".jar") {
+            if is_nested_mod_jar(p) {
                 out.nested_jar_count += 1u64
                 buf.clear()
                 let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch { err => fail .Zip { err } }

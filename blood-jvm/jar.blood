@@ -9,6 +9,7 @@ namespace jvm
 @derive(Copy, Eq, Show)
 pub enum ModLoaderKind {
     Fabric
+    Quilt
     NeoForge
     Forge
     Paper
@@ -75,7 +76,7 @@ pub fn jar_zip_options() -> zip.Options {
     }
 }
 
-priv fn push_entrypoint_value(c: std.json.Cursor, group: str, mut out: Vec<str>) {
+pub fn push_entrypoint_value(c: std.json.Cursor, group: str, mut out: Vec<str>) {
     let kind = c.kind() catch { std.json.Bad { .. } => return }
     match kind {
         .Str => {
@@ -253,7 +254,7 @@ priv fn parse_manifest_main_class(raw: [u8]) -> str {
 }
 
 priv fn is_jij_path(path: str) -> bool {
-    path.starts_with("META-INF/jars/") && path.ends_with(".jar")
+    is_nested_mod_jar_path(path)
 }
 
 priv fn scan_jar_bytes_depth(data: [u8], label: str, depth: u32, max_depth: u32) -> JarScanStats fails { JarError } {
@@ -315,6 +316,13 @@ priv fn scan_jar_bytes_depth(data: [u8], label: str, depth: u32, max_depth: u32)
                 err => fail .Zip { err }
             }
             let m = parse_fabric_mod_json(buf.view_of())?
+            mods.push(move m)
+        } else if path == "quilt.mod.json" {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            let m = parse_quilt_mod_json(buf.view_of())?
             mods.push(move m)
         } else if path == "META-INF/neoforge.mods.toml" {
             buf.clear()
@@ -490,6 +498,13 @@ priv fn load_jar_bundle_depth(
                 err => fail .Zip { err }
             }
             let m = parse_fabric_mod_json(buf.view_of())?
+            mods.push(move m)
+        } else if path == "quilt.mod.json" {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
+                err => fail .Zip { err }
+            }
+            let m = parse_quilt_mod_json(buf.view_of())?
             mods.push(move m)
         } else if path == "META-INF/neoforge.mods.toml" {
             buf.clear()

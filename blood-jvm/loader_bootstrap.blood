@@ -1,0 +1,340 @@
+/// Cross-loader bootstrap helpers for `blood-jvm`:
+/// - JAR `META-INF/MANIFEST.MF` line-unfolding (`Main-Class`, `Class-Path`, `Multi-Release`)
+/// - Fabric & Quilt `*-server-launcher.properties` parsing (`launch.mainClass`, `serverJar`)
+/// - Quilt `quilt.mod.json` metadata extraction (`quilt_loader.*`, `mixin`, `access_widener`)
+/// - NeoForge/Forge JarJar (`META-INF/jarjar/*.jar` & `metadata.json`) + Fabric/Quilt JiJ (`META-INF/jars/*.jar`)
+/// - Multi-Release JAR (`META-INF/versions/<N>/...`) version selection up to target Java release (21)
+/// - Minecraft bundler JAR `META-INF/versions.list` & `META-INF/libraries.list` parsing
+namespace jvm
+
+/// Target Java feature release implemented by the Blood JVM runtime.
+pub const BLOOD_JVM_JAVA_RELEASE: u32 = 21u32
+
+/// Parsed header fields from a JAR `META-INF/MANIFEST.MF` (RFC / JAR spec continuation folding).
+pub struct JarManifestInfo {
+    pub main_class: str
+    pub class_path: Vec<str>
+    pub multi_release: bool
+}
+
+/// Parsed fields from `fabric-server-launch.properties` or `quilt-server-launch.properties`.
+pub struct LauncherProperties {
+    pub launch_main_class: str
+    pub server_jar: str
+}
+
+/// One entry in a Minecraft bundler JAR's `META-INF/versions.list` or `META-INF/libraries.list`.
+pub struct BundlerListEntry {
+    pub sha256: str
+    pub id: str
+    pub path: str
+}
+
+/// Parsed `META-INF/jarjar/metadata.json` embedded archive entry (NeoForge / Forge JarJar).
+pub struct JarJarEntry {
+    pub path: str
+    pub group: str
+    pub artifact: str
+    pub version: str
+    pub is_obfuscated: bool
+}
+
+/// Returns true for nested Jar-in-Jar paths across Fabric/Quilt (`META-INF/jars/*.jar`)
+/// and NeoForge/Forge JarJar (`META-INF/jarjar/*.jar`).
+/// @derived net/neoforged/jarjar/metadata/MetadataIOHandler
+pub fn is_nested_mod_jar_path(path: str) -> bool {
+    if !path.ends_with(".jar") {
+        return false
+    }
+    path.starts_with("META-INF/jars/") || path.starts_with("META-INF/jarjar/")
+}
+
+/// Unfold JAR manifest continuation lines (lines starting with a single ASCII space per JAR File Spec).
+/// @derived https://docs.oracle.com/en/java/javase/21/docs/specs/jar/jar.html#notes-on-manifest-and-signature-files
+pub fn unfold_manifest_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_ln in text.lines().view_of() {
+        let ln = if raw_ln.ends_with("\r") {
+            raw_ln[0u64..raw_ln.len() - 1u64]
+        } else {
+            raw_ln
+        }
+        if ln.starts_with(" ") && !out.is_empty() {
+            let cont = ln[1u64..ln.len()]
+            let prev = out.pop() ?? ""
+            out.push("$prev$cont")
+        } else if !ln.is_empty() {
+            out.push(ln.clone())
+        }
+    }
+    out
+}
+
+/// Parse `Main-Class`, `Class-Path`, and `Multi-Release` from a JAR `META-INF/MANIFEST.MF`.
+/// @derived https://docs.oracle.com/en/java/javase/21/docs/specs/jar/jar.html#main-attributes
+pub fn parse_jar_manifest(raw: [u8]) -> JarManifestInfo {
+    let empty_cp: Vec<str> = []
+    let text = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => {
+            return JarManifestInfo { main_class: "", class_path: empty_cp, multi_release: false }
+        }
+    }
+    let main_class: str = ""
+    let class_path: Vec<str> = []
+    let multi_release = false
+
+    let lines = unfold_manifest_lines(text)
+    for ln in lines.view_of() {
+        if ln.starts_with("Main-Class:") {
+            main_class = ln[11u64..ln.len()].trim().replace(".", "/")
+        } else if ln.starts_with("Class-Path:") {
+            let rest = ln[11u64..ln.len()].trim()
+            let parts = rest.split(" ")
+            for p in parts.view_of() {
+                let t = p.trim()
+                if !t.is_empty() && !class_path.contains(t) {
+                    class_path.push(t.clone())
+                }
+            }
+        } else if ln.starts_with("Multi-Release:") {
+            let v = ln[14u64..ln.len()].trim()
+            if v == "true" || v == "TRUE" {
+                multi_release = true
+            }
+        }
+    }
+    JarManifestInfo {
+        main_class: move main_class,
+        class_path: move class_path,
+        multi_release,
+    }
+}
+
+/// Parse `fabric-server-launch.properties` or `quilt-server-launch.properties`.
+/// @derived net/fabricmc/loader/impl/launch/server/FabricServerLauncher
+pub fn parse_launcher_properties(raw: [u8]) -> LauncherProperties {
+    let text = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => {
+            return LauncherProperties { launch_main_class: "", server_jar: "" }
+        }
+    }
+    let launch_main_class: str = ""
+    let server_jar: str = ""
+    for raw_ln in text.lines().view_of() {
+        let ln = raw_ln.trim()
+        if ln.is_empty() || ln.starts_with("#") || ln.starts_with("!") {
+            continue
+        }
+        let eq_opt: Option<u64> = try { .Some(ln.find("=")?) } catch { NotFound => .None }
+        let .Some(pos) = eq_opt else { continue }
+        let key = ln[0u64..pos].trim()
+        let val = ln[pos + 1u64..ln.len()].trim()
+        if key == "launch.mainClass" {
+            launch_main_class = val.replace(".", "/")
+        } else if key == "serverJar" {
+            server_jar = val.clone()
+        }
+    }
+    LauncherProperties {
+        launch_main_class: move launch_main_class,
+        server_jar: move server_jar,
+    }
+}
+
+/// Parse Minecraft bundler `META-INF/versions.list` or `META-INF/libraries.list` (tab-separated `<sha256>\t<id>\t<path>`).
+/// @derived net/minecraft/bundler/Main
+pub fn parse_bundler_list(raw: [u8]) -> Vec<BundlerListEntry> {
+    let out: Vec<BundlerListEntry> = []
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => return out }
+    for raw_ln in text.lines().view_of() {
+        let ln = raw_ln.trim()
+        if ln.is_empty() { continue }
+        let cols = ln.split("\t")
+        if cols.len() >= 3u64 {
+            out.push(BundlerListEntry {
+                sha256: cols.view_of()[0u64].trim().clone(),
+                id: cols.view_of()[1u64].trim().clone(),
+                path: cols.view_of()[2u64].trim().clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Parse NeoForge / Forge `META-INF/jarjar/metadata.json` (`jars: [{ path, identifier: { group, artifact }, version: { range }, isObfuscated }]`).
+/// @derived net/neoforged/jarjar/metadata/MetadataIOHandler
+pub fn parse_jarjar_metadata(raw: [u8]) -> Vec<JarJarEntry> {
+    let out: Vec<JarJarEntry> = []
+    let root = std.json.Cursor.new(raw)
+    let jars_opt = root.opt_field("jars") catch { std.json.Bad { .. } => .None }
+    let .Some(jars_cur) = jars_opt else { return out }
+    let kind = jars_cur.kind() catch { std.json.Bad { .. } => .Null }
+    if !(kind is .Array) { return out }
+    let arr = jars_cur
+    loop {
+        let elem_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(ec) = elem_opt else { break }
+        let ek = ec.kind() catch { std.json.Bad { .. } => continue }
+        if !(ek is .Object) { continue }
+        let path = (ec.opt_str("path") catch { std.json.Bad { .. } => .None }) ?? ""
+        if path.is_empty() { continue }
+        let group: str = ""
+        let artifact: str = ""
+        if (ec.opt_field("identifier") catch { std.json.Bad { .. } => .None }) is .Some(id_cur) {
+            group = (id_cur.opt_str("group") catch { std.json.Bad { .. } => .None }) ?? ""
+            artifact = (id_cur.opt_str("artifact") catch { std.json.Bad { .. } => .None }) ?? ""
+        }
+        let version: str = ""
+        if (ec.opt_field("version") catch { std.json.Bad { .. } => .None }) is .Some(ver_cur) {
+            version = (ver_cur.opt_str("artifactVersion") catch { std.json.Bad { .. } => .None }) ?? ""
+            if version.is_empty() {
+                version = (ver_cur.opt_str("range") catch { std.json.Bad { .. } => .None }) ?? ""
+            }
+        }
+        let is_obf = (ec.opt_bool("isObfuscated") catch { std.json.Bad { .. } => .None }) ?? false
+        out.push(JarJarEntry {
+            path: move path,
+            group: move group,
+            artifact: move artifact,
+            version: move version,
+            is_obfuscated: is_obf,
+        })
+    }
+    out
+}
+
+/// If `entry_path` is a Multi-Release JAR entry `META-INF/versions/<N>/<rel>`, returns `Some((N, rel))`
+/// when `N` is a valid positive integer, otherwise `None`.
+/// @derived https://docs.oracle.com/en/java/javase/21/docs/specs/jar/jar.html#multi-release-jar-files
+pub fn parse_multi_release_entry(entry_path: str) -> Option<(u32, str)> {
+    let prefix = "META-INF/versions/"
+    if !entry_path.starts_with(prefix) {
+        return .None
+    }
+    let rest = entry_path[prefix.len()..entry_path.len()]
+    let slash_opt: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound => .None }
+    let .Some(slash_pos) = slash_opt else { return .None }
+    if slash_pos == 0u64 || slash_pos + 1u64 >= rest.len() {
+        return .None
+    }
+    let ver_s = rest[0u64..slash_pos]
+    let rel = rest[slash_pos + 1u64..rest.len()]
+    let ver = std.num.parse_u32(ver_s) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if ver < 9u32 {
+        return .None
+    }
+    .Some((ver, rel.clone()))
+}
+
+/// Parse Quilt `quilt.mod.json` bytes into `ModMetadata`.
+/// Supports schema version 1 (`quilt_loader.id`, `quilt_loader.version`, `quilt_loader.metadata`,
+/// `quilt_loader.entrypoints`, `quilt_loader.depends`, top-level `mixin`, and `access_widener`).
+/// @derived org/quiltmc/loader/impl/metadata/qmj/V1ModMetadataParser
+pub fn parse_quilt_mod_json(raw: [u8]) -> ModMetadata fails { JarError } {
+    let root = std.json.Cursor.new(raw)
+    let ql_opt = root.opt_field("quilt_loader") catch {
+        std.json.Bad { .. } => fail .Metadata { path: "quilt.mod.json", detail: "invalid json" }
+    }
+    let .Some(ql) = ql_opt else {
+        fail .Metadata { path: "quilt.mod.json", detail: "missing quilt_loader object" }
+    }
+    let mod_id = try { ql.str_or("id", "")? } catch {
+        std.json.Bad { .. } => fail .Metadata { path: "quilt.mod.json", detail: "invalid quilt_loader.id" }
+    }
+    let version = (ql.opt_str("version") catch { std.json.Bad { .. } => .None }) ?? ""
+    let name = mod_id.clone()
+    let description: str = ""
+    if (ql.opt_field("metadata") catch { std.json.Bad { .. } => .None }) is .Some(meta) {
+        if (meta.opt_str("name") catch { std.json.Bad { .. } => .None }) is .Some(mn) {
+            name = move mn
+        }
+        if (meta.opt_str("description") catch { std.json.Bad { .. } => .None }) is .Some(md) {
+            description = move md
+        }
+    }
+    let access_widener = (root.opt_str("access_widener") catch { std.json.Bad { .. } => .None }) ?? ""
+    let entrypoints: Vec<str> = []
+    if (ql.opt_field("entrypoints") catch { std.json.Bad { .. } => .None }) is .Some(ep_cur) {
+        let cur = ep_cur
+        loop {
+            let f_opt = cur.next_field() catch { std.json.Bad { .. } => .None }
+            let .Some(f) = f_opt else { break }
+            let group = f.key_str() catch { std.json.Bad { .. } => continue }
+            let val_cur = f.value
+            let vk = val_cur.kind() catch { std.json.Bad { .. } => continue }
+            if vk is .Array {
+                let arr = val_cur
+                loop {
+                    let e_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+                    let .Some(ec) = e_opt else { break }
+                    push_entrypoint_value(ec, group, mut entrypoints)
+                }
+            } else {
+                push_entrypoint_value(val_cur, group, mut entrypoints)
+            }
+        }
+    }
+
+    // Quilt allows `"mixin": "foo.mixins.json"` OR `"mixin": ["foo.mixins.json", ...]`
+    let mixins: Vec<str> = []
+    if (root.opt_field("mixin") catch { std.json.Bad { .. } => .None }) is .Some(mx_cur) {
+        let mk = mx_cur.kind() catch { std.json.Bad { .. } => .Null }
+        if mk is .Str {
+            let s = mx_cur.as_str() catch {
+                std.json.Bad { .. } => fail .Metadata { path: "quilt.mod.json", detail: "invalid mixin string" }
+            }
+            if !s.is_empty() {
+                mixins.push(move s)
+            }
+        } else if mk is .Array {
+            let arr = mx_cur
+            loop {
+                let e_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(ec) = e_opt else { break }
+                let ek = ec.kind() catch { std.json.Bad { .. } => continue }
+                if ek is .Str {
+                    let s = ec.as_str() catch { std.json.Bad { .. } => continue }
+                    if !s.is_empty() { mixins.push(move s) }
+                }
+            }
+        }
+    }
+
+    let depends: Vec<str> = []
+    if (ql.opt_field("depends") catch { std.json.Bad { .. } => .None }) is .Some(dep_cur) {
+        let dk = dep_cur.kind() catch { std.json.Bad { .. } => .Null }
+        if dk is .Array {
+            let arr = dep_cur
+            loop {
+                let e_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(ec) = e_opt else { break }
+                let ek = ec.kind() catch { std.json.Bad { .. } => continue }
+                if ek is .Str {
+                    let s = ec.as_str() catch { std.json.Bad { .. } => continue }
+                    if !s.is_empty() { depends.push(move s) }
+                } else if ek is .Object {
+                    if (ec.opt_str("id") catch { std.json.Bad { .. } => .None }) is .Some(did) {
+                        if !did.is_empty() { depends.push(move did) }
+                    }
+                }
+            }
+        }
+    }
+
+    ModMetadata {
+        loader: .Quilt,
+        mod_id: move mod_id,
+        version: move version,
+        name: move name,
+        description: move description,
+        environment: "*",
+        entrypoints: move entrypoints,
+        mixins: move mixins,
+        access_widener: move access_widener,
+        depends: move depends,
+        manifest_main_class: "",
+    }
+}

@@ -927,3 +927,25 @@ test "weave_phase3_wrap_op_new_constant_and_expression_mev" {
     let reparsed = parse_class(bytes.view_of())?
     assert(reparsed.bootstrap_methods.len() == 2u64)
 }
+
+test "quilt_mod_json_and_jarjar_mixin_discovery" {
+    // Nested NeoForge/Forge JarJar archive with AT + mixin config
+    let inner = zip.Archive.new()
+    inner.put("META-INF/accesstransformer.cfg", std.bytes.of_str("public net.minecraft.world.level.Level random\n").view_of(), .Stored)?
+    inner.put("sub.mixins.json", std.bytes.of_str("{\"package\":\"com.sub.mixin\",\"mixins\":[]}").view_of(), .Stored)?
+    let inner_bytes = inner.to_bytes()
+
+    // Outer Quilt mod JAR with quilt.mod.json + AW + nested META-INF/jarjar/sub.jar
+    let outer = zip.Archive.new()
+    outer.put("quilt.mod.json", std.bytes.of_str("{\"schema_version\":1,\"quilt_loader\":{\"id\":\"quilt_demo\"},\"mixin\":\"qdemo.mixins.json\",\"access_widener\":\"qdemo.accesswidener\"}").view_of(), .Stored)?
+    outer.put("qdemo.accesswidener", std.bytes.of_str("accessWidener v2 named\naccessible class net/minecraft/world/Item\n").view_of(), .Stored)?
+    outer.put("qdemo.mixins.json", std.bytes.of_str("{\"package\":\"com.qdemo.mixin\",\"mixins\":[]}").view_of(), .Stored)?
+    outer.put("META-INF/jarjar/sub.jar", inner_bytes.view_of(), .Stored)?
+    let outer_bytes = outer.to_bytes()
+
+    let bundle = load_mod_jar_bundle(outer_bytes.view_of(), "quilt_demo.jar", .All)?
+    assert(bundle.mod_ids.contains("quilt_demo"))
+    assert(bundle.nested_jar_count == 1u64)
+    assert(bundle.mixin_configs.len() == 2u64)
+    assert(bundle.access_rules.len() == 2u64)
+}

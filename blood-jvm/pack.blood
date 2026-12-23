@@ -36,8 +36,10 @@ pub struct IndexedArchive {
     pub path: str
     pub kind: PackSourceKind
     pub is_jmod: bool
-    /// Non-empty when this entry comes from a nested JAR inside a parent JAR (e.g. `META-INF/jars/...` or bundler `META-INF/versions/...`).
+    /// Non-empty when this entry comes from a nested JAR inside a parent JAR (e.g. `META-INF/jars/...` or `META-INF/jarjar/...`).
     pub nested_entry: str
+    /// Index of the parent archive when `nested_entry` is non-empty, or `0xffff_ffffu32` for top-level archives.
+    pub parent_archive: u32
 }
 
 @derive(Copy)
@@ -231,21 +233,49 @@ priv fn split_classpath_entries(raw: str) -> Vec<str> {
     out
 }
 
-priv fn read_manifest_main_from_jar(jar_path: str) -> str needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read(jar_path) catch { std.sys.IoError { .. } => return "" }
-    let .Ok(scanned) = try scan_zip_central_dir(raw.view_of()) else { return "" }
-    for e in scanned.1.view_of() {
-        if e.path == "META-INF/MANIFEST.MF" {
-            let .Ok(mbytes) = try extract_zip_entry(raw.view_of(), e, scanned.0) else { return "" }
-            let text = std.text.from_utf8_slice(mbytes.view_of()) catch { std.Malformed { .. } => return "" }
-            for ln in text.lines().view_of() {
-                if ln.starts_with("Main-Class:") {
-                    return ln[11u64..ln.len()].trim().replace(".", "/")
-                }
-            }
+/// @derived https://docs.oracle.com/en/java/javase/21/docs/specs/jar/jar.html#main-attributes
+priv fn read_manifest_info_from_jar(jar_path: str) -> JarManifestInfo needs { std.sys.Fs } {
+    let empty_cp: Vec<str> = []
+    let raw = std.sys.Fs.read(jar_path) catch {
+        std.sys.IoError { .. } => {
+            return JarManifestInfo { main_class: "", class_path: empty_cp, multi_release: false }
         }
     }
-    ""
+    let .Ok(scanned) = try scan_zip_central_dir(raw.view_of()) else {
+        return JarManifestInfo { main_class: "", class_path: empty_cp, multi_release: false }
+    }
+    for e in scanned.1.view_of() {
+        if e.path == "META-INF/MANIFEST.MF" {
+            let .Ok(mbytes) = try extract_zip_entry(raw.view_of(), e, scanned.0) else {
+                return JarManifestInfo { main_class: "", class_path: empty_cp, multi_release: false }
+            }
+            return parse_jar_manifest(mbytes.view_of())
+        }
+    }
+    JarManifestInfo { main_class: "", class_path: empty_cp, multi_release: false }
+}
+
+/// @derived net/fabricmc/loader/impl/launch/server/FabricServerLauncher
+priv fn read_launcher_props_from_jar(jar_path: str, props_entry: str) -> LauncherProperties needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(jar_path) catch {
+        std.sys.IoError { .. } => return LauncherProperties { launch_main_class: "", server_jar: "" }
+    }
+    let .Ok(scanned) = try scan_zip_central_dir(raw.view_of()) else {
+        return LauncherProperties { launch_main_class: "", server_jar: "" }
+    }
+    for e in scanned.1.view_of() {
+        if e.path == props_entry {
+            let .Ok(pbytes) = try extract_zip_entry(raw.view_of(), e, scanned.0) else {
+                return LauncherProperties { launch_main_class: "", server_jar: "" }
+            }
+            return parse_launcher_properties(pbytes.view_of())
+        }
+    }
+    LauncherProperties { launch_main_class: "", server_jar: "" }
+}
+
+priv fn read_manifest_main_from_jar(jar_path: str) -> str needs { std.sys.Fs } {
+    read_manifest_info_from_jar(jar_path).main_class
 }
 
 /// Auto-discover JDK `jmods/` directory from explicit override, `$JAVA_HOME`, or standard Linux/macOS paths.
@@ -462,17 +492,67 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
         }
     }
 
-    // 4. Discover Fabric (`fabric-server-launch.jar`) or Vanilla (`server.jar`) server packs when no args file exists
+    // 4. Discover Quilt (`quilt-server-launch.jar`), Fabric (`fabric-server-launch.jar`), or Vanilla (`server.jar`) server packs when no args file exists
     if main_class.is_empty() {
+        let quilt_launch = std.path.join(pack_dir, "quilt-server-launch.jar")
         let fabric_launch = std.path.join(pack_dir, "fabric-server-launch.jar")
-        if fs_exists(fabric_launch) {
+        if fs_exists(quilt_launch) {
+            loader = .Quilt
+            let mf = read_manifest_info_from_jar(quilt_launch)
+            let props = read_launcher_props_from_jar(quilt_launch, "quilt-server-launch.properties")
+            main_class = if !mf.main_class.is_empty() {
+                mf.main_class.clone()
+            } else if !props.launch_main_class.is_empty() {
+                props.launch_main_class.clone()
+            } else {
+                "org/quiltmc/loader/impl/launch/server/QuiltServerLauncher"
+            }
+            push_unique_path(mut module_path_jars, mut seen_jars, quilt_launch)
+            for rel_cp in mf.class_path.view_of() {
+                let full = resolve_pack_rel(pack_dir, rel_cp)
+                if fs_exists(full) {
+                    push_unique_path(mut legacy_cp_jars, mut seen_jars, full)
+                }
+            }
+            if !props.server_jar.is_empty() {
+                let sfull = resolve_pack_rel(pack_dir, props.server_jar)
+                if fs_exists(sfull) {
+                    push_unique_path(mut server_base_jars, mut seen_jars, sfull)
+                }
+            }
+        } else if fs_exists(fabric_launch) {
             loader = .Fabric
-            let mc = read_manifest_main_from_jar(fabric_launch)
-            main_class = if mc.is_empty() { "net/fabricmc/loader/impl/launch/server/FabricServerLauncher" } else { mc }
+            let mf = read_manifest_info_from_jar(fabric_launch)
+            let props = read_launcher_props_from_jar(fabric_launch, "fabric-server-launch.properties")
+            main_class = if !mf.main_class.is_empty() {
+                mf.main_class.clone()
+            } else if !props.launch_main_class.is_empty() {
+                props.launch_main_class.clone()
+            } else {
+                "net/fabricmc/loader/impl/launch/server/FabricServerLauncher"
+            }
             push_unique_path(mut module_path_jars, mut seen_jars, fabric_launch)
+            for rel_cp in mf.class_path.view_of() {
+                let full = resolve_pack_rel(pack_dir, rel_cp)
+                if fs_exists(full) {
+                    push_unique_path(mut legacy_cp_jars, mut seen_jars, full)
+                }
+            }
+            if !props.server_jar.is_empty() {
+                let sfull = resolve_pack_rel(pack_dir, props.server_jar)
+                if fs_exists(sfull) {
+                    push_unique_path(mut server_base_jars, mut seen_jars, sfull)
+                }
+            }
         } else {
             for j in all_lib_jars.view_of() {
-                if j.contains("fabric-loader") {
+                if j.contains("quilt-loader") {
+                    loader = .Quilt
+                    let mc = read_manifest_main_from_jar(j)
+                    if !mc.is_empty() { main_class = mc }
+                    push_unique_path(mut module_path_jars, mut seen_jars, j)
+                    break
+                } else if j.contains("fabric-loader") {
                     loader = .Fabric
                     let mc = read_manifest_main_from_jar(j)
                     if !mc.is_empty() { main_class = mc }
@@ -554,6 +634,7 @@ pub fn discover_pack(pack_dir: str, jmods_override: str) -> PackSpec needs { std
             .NeoForge => "neoforge"
             .Forge => "forge"
             .Fabric => "fabric"
+            .Quilt => "quilt"
             .Vanilla => "vanilla"
             .Paper => "paper"
             .Unknown => "unknown"
@@ -612,16 +693,21 @@ priv fn register_service_providers(mut cp: ClassPathIndex, svc_name: str, provid
     cp.service_providers.insert(svc_name.clone(), move existing)
 }
 
-/// Index a single `.jar` or `.jmod` archive into `cp` (central-directory scan only; zero class decompression!).
-/// First indexed archive wins for duplicate class names (preserving standard classpath priority).
-pub fn ClassPathIndex.add_archive(
+/// Index central-directory entries of one archive blob (`raw`) into `cp`.
+/// Supports Multi-Release JAR (`META-INF/versions/<N>/` for `9 <= N <= 21`), `module-info.class` `provides`,
+/// `META-INF/services/*`, and nested Jar-in-Jar (`META-INF/jars/*.jar` and `META-INF/jarjar/*.jar`) up to depth 2.
+/// @derived https://docs.oracle.com/en/java/javase/21/docs/specs/jar/jar.html#multi-release-jar-files
+priv fn index_archive_bytes(
     mut cp: ClassPathIndex,
+    raw: [u8],
     path: str,
+    nested_entry: str,
+    parent_archive: u32,
     kind: PackSourceKind,
+    depth: u32,
     mut stats: ClassPathStats,
-) needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return }
-    let .Ok(scanned) = try scan_zip_central_dir(raw.view_of()) else { return }
+) {
+    let .Ok(scanned) = try scan_zip_central_dir(raw) else { return }
     let is_jmod = scanned.0
     let entries = scanned.1
     let aidx = cp.archives.len().to_u32()
@@ -629,57 +715,108 @@ pub fn ClassPathIndex.add_archive(
         path: path.clone(),
         kind,
         is_jmod,
-        nested_entry: "",
+        nested_entry: nested_entry.clone(),
+        parent_archive,
     })
     stats.archives_indexed += 1u64
+
+    let is_multi_release = false
+    let declared_nested: Set<str> = Set.new()
+    if !is_jmod {
+        for e in entries.view_of() {
+            if e.path == "META-INF/MANIFEST.MF" {
+                if (try extract_zip_entry(raw, e, false)) is .Ok(mbytes) {
+                    is_multi_release = parse_jar_manifest(mbytes.view_of()).multi_release
+                }
+            } else if depth == 0u32 && e.path == "META-INF/jarjar/metadata.json" {
+                if (try extract_zip_entry(raw, e, false)) is .Ok(jbytes) {
+                    for je in parse_jarjar_metadata(jbytes.view_of()).view_of() {
+                        let _ins = declared_nested.insert(je.path.clone())
+                    }
+                }
+            } else if depth == 0u32 && (e.path == "META-INF/versions.list" || e.path == "META-INF/libraries.list") {
+                if (try extract_zip_entry(raw, e, false)) is .Ok(lbytes) {
+                    let prefix = if e.path == "META-INF/versions.list" { "META-INF/versions/" } else { "META-INF/libraries/" }
+                    for be in parse_bundler_list(lbytes.view_of()).view_of() {
+                        let _ins = declared_nested.insert("$prefix${be.path}")
+                    }
+                }
+            }
+        }
+    }
+    let mr_best: Map<str, u32> = Map.new()
 
     for e in entries.view_of() {
         let ep = e.path
         if ep == "module-info.class" || (is_jmod && ep == "classes/module-info.class") {
-            let .Ok(mbytes) = try extract_zip_entry(raw.view_of(), e, is_jmod) else { continue }
+            let .Ok(mbytes) = try extract_zip_entry(raw, e, is_jmod) else { continue }
             let mod_provs = parse_module_info_provides(mbytes.view_of())
             for mp in mod_provs.view_of() {
                 register_service_providers(mut cp, mp.0, mp.1.view_of())
                 stats.services_indexed += mp.1.len()
             }
+        } else if depth == 0u32 && !is_jmod && !(kind is .JdkJmod) && (is_nested_mod_jar_path(ep) || declared_nested.contains(ep)) {
+            if (try extract_zip_entry(raw, e, false)) is .Ok(nbytes) {
+                index_archive_bytes(mut cp, nbytes.view_of(), path, ep, aidx, kind, depth + 1u32, mut stats)
+            }
         } else if ep.ends_with(".class") {
-            let cname_opt: Option<str> = if is_jmod {
+            let cname_opt: Option<str> = .None
+            let mr_ver: u32 = 0u32
+            if is_jmod {
                 if ep.starts_with("classes/") && ep.len() > 14u64 {
-                    .Some(ep[8u64..ep.len() - 6u64].clone())
-                } else {
-                    .None
+                    cname_opt = .Some(ep[8u64..ep.len() - 6u64].clone())
                 }
             } else if ep.starts_with("META-INF/versions/") {
-                // Multi-release JAR entry: skip overriding base unless absent
-                .None
+                if is_multi_release {
+                    if parse_multi_release_entry(ep) is .Some(mr) {
+                        if mr.0 <= BLOOD_JVM_JAVA_RELEASE && mr.1.ends_with(".class") && mr.1.len() > 6u64 {
+                            cname_opt = .Some(mr.1[0u64..mr.1.len() - 6u64].clone())
+                            mr_ver = mr.0
+                        }
+                    }
+                }
             } else if ep.len() > 6u64 {
-                .Some(ep[0u64..ep.len() - 6u64].clone())
-            } else {
-                .None
+                cname_opt = .Some(ep[0u64..ep.len() - 6u64].clone())
             }
             if cname_opt is .Some(cname) {
-                if cname != "module-info" && !cname.ends_with("/module-info") && !cp.class_entries.contains(cname) {
-                    cp.class_entries.insert(move cname, ClassLoc {
-                        archive_idx: aidx,
-                        method: e.method,
-                        crc32: e.crc32,
-                        comp_size: e.comp_size,
-                        plain_size: e.plain_size,
-                        lfh_off: e.lfh_off,
-                    })
-                    stats.classes_indexed += 1u64
-                    match kind {
-                        .WovenDir => { stats.woven_indexed += 1u64 }
-                        .ServerJar => { stats.server_indexed += 1u64 }
-                        .ModulePathJar | .LibraryJar => { stats.lib_indexed += 1u64 }
-                        .ModJar => { stats.mod_indexed += 1u64 }
-                        .JdkJmod => { stats.jmod_indexed += 1u64 }
+                if cname != "module-info" && !cname.ends_with("/module-info") {
+                    let should_insert = if mr_ver > 0u32 {
+                        let prev = mr_best.lookup(cname) ?? 0u32
+                        if mr_ver > prev {
+                            mr_best.insert(cname.clone(), mr_ver)
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        !cp.class_entries.contains(cname)
+                    }
+                    if should_insert {
+                        let existed = cp.class_entries.contains(cname)
+                        cp.class_entries.insert(move cname, ClassLoc {
+                            archive_idx: aidx,
+                            method: e.method,
+                            crc32: e.crc32,
+                            comp_size: e.comp_size,
+                            plain_size: e.plain_size,
+                            lfh_off: e.lfh_off,
+                        })
+                        if !existed {
+                            stats.classes_indexed += 1u64
+                            match kind {
+                                .WovenDir => { stats.woven_indexed += 1u64 }
+                                .ServerJar => { stats.server_indexed += 1u64 }
+                                .ModulePathJar | .LibraryJar => { stats.lib_indexed += 1u64 }
+                                .ModJar => { stats.mod_indexed += 1u64 }
+                                .JdkJmod => { stats.jmod_indexed += 1u64 }
+                            }
+                        }
                     }
                 }
             }
         } else if ep.starts_with("META-INF/services/") && ep.len() > 18u64 && !ep.ends_with("/") {
             let svc = ep[18u64..ep.len()].clone()
-            let .Ok(sbytes) = try extract_zip_entry(raw.view_of(), e, is_jmod) else { continue }
+            let .Ok(sbytes) = try extract_zip_entry(raw, e, is_jmod) else { continue }
             let providers = parse_service_lines(sbytes.view_of())
             if !providers.is_empty() {
                 register_service_providers(mut cp, svc, providers.view_of())
@@ -687,7 +824,7 @@ pub fn ClassPathIndex.add_archive(
             }
         } else if is_jmod && ep.starts_with("classes/META-INF/services/") && ep.len() > 26u64 && !ep.ends_with("/") {
             let svc = ep[26u64..ep.len()].clone()
-            let .Ok(sbytes) = try extract_zip_entry(raw.view_of(), e, is_jmod) else { continue }
+            let .Ok(sbytes) = try extract_zip_entry(raw, e, is_jmod) else { continue }
             let providers = parse_service_lines(sbytes.view_of())
             if !providers.is_empty() {
                 register_service_providers(mut cp, svc, providers.view_of())
@@ -711,6 +848,18 @@ pub fn ClassPathIndex.add_archive(
             }
         }
     }
+}
+
+/// Index a single `.jar` or `.jmod` archive into `cp` (central-directory scan only; zero class decompression!).
+/// First indexed archive wins for duplicate class names (preserving standard classpath priority).
+pub fn ClassPathIndex.add_archive(
+    mut cp: ClassPathIndex,
+    path: str,
+    kind: PackSourceKind,
+    mut stats: ClassPathStats,
+) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return }
+    index_archive_bytes(mut cp, raw.view_of(), path, "", 0xffff_ffffu32, kind, 0u32, mut stats)
 }
 
 /// @derived JVMS §4.7.25
@@ -939,8 +1088,29 @@ priv fn get_cached_archive_bytes(mut cp: ClassPathIndex, aidx: u32) -> Option<u6
             return .Some(i)
         }
     }
-    let path = cp.archives.view_of()[aidx.to_u64()].path.clone()
-    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    let arch = cp.archives.view_of()[aidx.to_u64()]
+    let nested_entry = arch.nested_entry.clone()
+    let parent_idx = arch.parent_archive
+    let raw: Vec<u8> = if !nested_entry.is_empty() && parent_idx != 0xffff_ffffu32 {
+        let .Some(pslot) = get_cached_archive_bytes(mut cp, parent_idx) else { return .None }
+        let .Ok(scanned) = try scan_zip_central_dir(cp.cache_blobs.view_of()[pslot].view_of()) else { return .None }
+        let found: Vec<u8> = []
+        let ok = false
+        for e in scanned.1.view_of() {
+            if e.path == nested_entry {
+                if (try extract_zip_entry(cp.cache_blobs.view_of()[pslot].view_of(), e, scanned.0)) is .Ok(nb) {
+                    found = move nb
+                    ok = true
+                }
+                break
+            }
+        }
+        if !ok { return .None }
+        move found
+    } else {
+        let path = arch.path.clone()
+        std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    }
     // Keep up to 24 hot archives cached in RAM (evict oldest non-java.base entry if full)
     if cp.cache_keys.len() >= 24u64 {
         let evict_idx: u64 = 0u64

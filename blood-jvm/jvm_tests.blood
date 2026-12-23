@@ -1612,3 +1612,129 @@ test "slice2_invoke_varhandle_posix_utf16" {
         assert(try_unsafe_mem_native("getInt", "(Ljava/lang/Object;J)I", [jval_null(), jval_null(), jval_long(addr)], mut vm.state)? == .Some(.Some(jval_int(0x12345678i32))))
     }
 }
+
+test "cross_loader_manifest_properties_mr_and_bundler" {
+    // 1. Folded JAR MANIFEST.MF (exact Fabric/Quilt launcher shape)
+    let mf_text = "Manifest-Version: 1.0\r\nMain-Class: org.quiltmc.loader.impl.launch.server.QuiltServerLauncher\r\nClass-Path: libraries/org/quiltmc/quilt-loader/0.29.1/quilt-load\r\n er-0.29.1.jar libraries/org/ow2/asm/asm/9.8/asm-9.8.jar\r\nMulti-Release: true\r\n"
+    let mf = parse_jar_manifest(std.bytes.of_str(mf_text).view_of())
+    assert(mf.main_class == "org/quiltmc/loader/impl/launch/server/QuiltServerLauncher")
+    assert(mf.multi_release)
+    assert(mf.class_path.len() == 2u64)
+    assert(mf.class_path.view_of()[0u64] == "libraries/org/quiltmc/quilt-loader/0.29.1/quilt-loader-0.29.1.jar")
+    assert(mf.class_path.view_of()[1u64] == "libraries/org/ow2/asm/asm/9.8/asm-9.8.jar")
+
+    // 2. Launcher properties (`fabric-server-launch.properties` / `quilt-server-launch.properties`)
+    let lp_text = "# launcher config\nlaunch.mainClass=net.fabricmc.loader.impl.launch.knot.KnotServer\nserverJar=versions/1.21.1/server-1.21.1.jar\n"
+    let lp = parse_launcher_properties(std.bytes.of_str(lp_text).view_of())
+    assert(lp.launch_main_class == "net/fabricmc/loader/impl/launch/knot/KnotServer")
+    assert(lp.server_jar == "versions/1.21.1/server-1.21.1.jar")
+
+    // 3. Quilt `quilt.mod.json` (single-string mixin + array mixin + access_widener)
+    let qmj = "{\"schema_version\":1,\"quilt_loader\":{\"id\":\"demo_quilt\",\"version\":\"1.2.3\",\"metadata\":{\"name\":\"Demo Quilt\",\"description\":\"Test mod\"},\"entrypoints\":{\"init\":\"com.example.DemoInit\"},\"depends\":[{\"id\":\"quilt_loader\",\"versions\":\">=0.20.0\"},\"minecraft\"]},\"mixin\":\"demo.mixins.json\",\"access_widener\":\"demo.accesswidener\"}"
+    let qm = parse_quilt_mod_json(std.bytes.of_str(qmj).view_of())?
+    assert(qm.loader == .Quilt)
+    assert(qm.mod_id == "demo_quilt")
+    assert(qm.version == "1.2.3")
+    assert(qm.name == "Demo Quilt")
+    assert(qm.access_widener == "demo.accesswidener")
+    assert(qm.mixins.len() == 1u64 && qm.mixins.view_of()[0u64] == "demo.mixins.json")
+    assert(qm.entrypoints.len() == 1u64 && qm.entrypoints.view_of()[0u64] == "init:com.example.DemoInit")
+    assert(qm.depends.len() == 2u64)
+
+    // 4. NeoForge/Forge `META-INF/jarjar/metadata.json`
+    let jjm = "{\"jars\":[{\"identifier\":{\"group\":\"net.example\",\"artifact\":\"sublib\"},\"version\":{\"artifactVersion\":\"2.0.1\",\"range\":\"[2.0,3.0)\"},\"path\":\"META-INF/jarjar/sublib-2.0.1.jar\",\"isObfuscated\":false}]}"
+    let jj = parse_jarjar_metadata(std.bytes.of_str(jjm).view_of())
+    assert(jj.len() == 1u64)
+    assert(jj.view_of()[0u64].path == "META-INF/jarjar/sublib-2.0.1.jar")
+    assert(jj.view_of()[0u64].group == "net.example")
+    assert(jj.view_of()[0u64].artifact == "sublib")
+    assert(jj.view_of()[0u64].version == "2.0.1")
+    assert(is_nested_mod_jar_path("META-INF/jarjar/sublib-2.0.1.jar"))
+    assert(is_nested_mod_jar_path("META-INF/jars/inner.jar"))
+    assert(!is_nested_mod_jar_path("META-INF/other/skip.jar"))
+
+    // 5. Multi-Release JAR entry parser + bundler `versions.list`
+    assert(parse_multi_release_entry("META-INF/versions/21/pkg/Foo.class") == .Some((21u32, "pkg/Foo.class")))
+    assert(parse_multi_release_entry("META-INF/versions/8/pkg/Old.class") == .None)
+    assert(parse_multi_release_entry("pkg/Foo.class") == .None)
+    let bl = parse_bundler_list(std.bytes.of_str("abc123\t1.21.1\t1.21.1/server-1.21.1.jar\n").view_of())
+    assert(bl.len() == 1u64)
+    assert(bl.view_of()[0u64].id == "1.21.1")
+    assert(bl.view_of()[0u64].path == "1.21.1/server-1.21.1.jar")
+}
+
+test "cross_loader_quilt_pack_and_jarjar_classpath_index" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs } {
+        // Build nested JarJar archive with a class + META-INF/services entry
+        let inner = zip.Archive.new()
+        let icb = ClassBuilder.new()
+        icb.this_class_idx = icb.add_class("jj/Helper")
+        icb.super_class_idx = icb.add_class("java/lang/Object")
+        let icls = icb.build(ACC_PUBLIC | ACC_SUPER)
+        inner.put("jj/Helper.class", icls.view_of(), .Stored)?
+        inner.put("META-INF/services/demo.Service", std.bytes.of_str("jj.Helper\n").view_of(), .Stored)?
+        let inner_bytes = inner.to_bytes()
+
+        // Build outer Quilt mod JAR containing quilt.mod.json + META-INF/jarjar/helper.jar + Multi-Release overrides
+        let outer = zip.Archive.new()
+        outer.put("META-INF/MANIFEST.MF", std.bytes.of_str("Manifest-Version: 1.0\nMulti-Release: true\n").view_of(), .Stored)?
+        outer.put("quilt.mod.json", std.bytes.of_str("{\"schema_version\":1,\"quilt_loader\":{\"id\":\"qmod\",\"version\":\"1.0.0\"},\"mixin\":[\"qmod.mixins.json\"]}").view_of(), .Stored)?
+        outer.put("META-INF/jarjar/helper.jar", inner_bytes.view_of(), .Stored)?
+        let b_base = ClassBuilder.new()
+        b_base.this_class_idx = b_base.add_class("mr/Ver")
+        b_base.super_class_idx = b_base.add_class("java/lang/Object")
+        let base_bytes = b_base.build(ACC_PUBLIC | ACC_SUPER)
+        let b_21 = ClassBuilder.new()
+        b_21.this_class_idx = b_21.add_class("mr/Ver")
+        b_21.super_class_idx = b_21.add_class("java/lang/Object")
+        b_21.add_field(ACC_PUBLIC | ACC_STATIC, "FROM_21", "I")
+        let v21_bytes = b_21.build(ACC_PUBLIC | ACC_SUPER)
+        let b_25 = ClassBuilder.new()
+        b_25.this_class_idx = b_25.add_class("mr/Ver")
+        b_25.super_class_idx = b_25.add_class("java/lang/Object")
+        b_25.add_field(ACC_PUBLIC | ACC_STATIC, "FROM_25", "I")
+        let v25_bytes = b_25.build(ACC_PUBLIC | ACC_SUPER)
+        outer.put("mr/Ver.class", base_bytes.view_of(), .Stored)?
+        outer.put("META-INF/versions/21/mr/Ver.class", v21_bytes.view_of(), .Stored)?
+        outer.put("META-INF/versions/25/mr/Ver.class", v25_bytes.view_of(), .Stored)?
+        let outer_bytes = outer.to_bytes()
+
+        // jar.blood scan_jar_bytes picks up quilt.mod.json + nested JarJar
+        let qstats = scan_jar_bytes(outer_bytes.view_of(), "qmod.jar")?
+        assert(qstats.nested_jar_count == 1u64)
+        assert(qstats.nested_class_count == 1u64)
+        assert(qstats.mods.len() == 1u64)
+        assert(qstats.mods.view_of()[0u64].loader == .Quilt)
+        assert(qstats.mods.view_of()[0u64].mod_id == "qmod")
+
+        // Create fake Quilt server pack on MemFs and verify discover_pack + ClassPathIndex
+        std.sys.Fs.make_dir_all("/mem/quilt/mods")?
+        std.sys.Fs.make_dir_all("/mem/quilt/libraries/org/quiltmc")?
+        std.sys.Fs.write("/mem/quilt/mods/qmod.jar", outer_bytes)?
+        std.sys.Fs.write("/mem/quilt/libraries/org/quiltmc/qlib.jar", inner_bytes)?
+        let ql = zip.Archive.new()
+        ql.put("META-INF/MANIFEST.MF", std.bytes.of_str("Manifest-Version: 1.0\r\nMain-Class: org.quiltmc.loader.impl.launch.server.QuiltServerLauncher\r\nClass-Path: libraries/org/quiltmc/ql\r\n ib.jar\r\n").view_of(), .Stored)?
+        ql.put("quilt-server-launch.properties", std.bytes.of_str("serverJar=server.jar\n").view_of(), .Stored)?
+        std.sys.Fs.write("/mem/quilt/quilt-server-launch.jar", ql.to_bytes())?
+        std.sys.Fs.write("/mem/quilt/server.jar", inner_bytes)?
+
+        let spec = discover_pack("/mem/quilt", "")
+        assert(spec.loader == .Quilt)
+        assert(spec.main_class == "org/quiltmc/loader/impl/launch/server/QuiltServerLauncher")
+        assert(spec.legacy_cp_jars.len() == 1u64)
+        assert(spec.server_base_jars.len() == 1u64)
+
+        let built = build_pack_classpath(spec, "")
+        let cp = built.0
+        assert(cp.class_entries.contains("jj/Helper"))
+        assert(cp.service_providers.contains("demo.Service"))
+        let .Some(hbytes) = cp.read_class_bytes("jj/Helper") else { assert(false); return }
+        assert(parse_class(hbytes.0.view_of())?.this_name == "jj/Helper")
+        let .Some(mrbytes) = cp.read_class_bytes("mr/Ver") else { assert(false); return }
+        let mr_cf = parse_class(mrbytes.0.view_of())?
+        assert(mr_cf.fields.len() == 1u64)
+        assert(mr_cf.fields.view_of()[0u64].name == "FROM_21")
+    }
+    }
+}
