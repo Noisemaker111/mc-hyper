@@ -1,0 +1,330 @@
+/// Unit & round-trip tests for `blood-mixin`.
+namespace mixin
+
+// ── Test helpers: build minimal valid JVMS §4 classfiles ────────────────────
+
+priv fn make_empty_class(name: str, super_name: str, flags: u16) -> ClassFile fails { ClassError } {
+    let cp: Vec<CpEntry> = [.Empty]
+    let this_cls = cp_add_class(mut cp, name)?
+    let super_cls: u16 = if super_name.is_empty() { 0u16 } else { cp_add_class(mut cp, super_name)? }
+    ClassFile {
+        minor_version: 0u16,
+        major_version: 65u16,
+        cp: move cp,
+        access_flags: flags,
+        this_class: this_cls,
+        super_class: super_cls,
+        this_name: name.clone(),
+        super_name: super_name.clone(),
+        interfaces: [],
+        interface_names: [],
+        fields: [],
+        methods: [],
+        attrs: [],
+        bootstrap_methods: [],
+        annotations: [],
+    }
+}
+
+priv fn add_field(mut cf: ClassFile, flags: u16, name: str, desc: str) fails { ClassError } {
+    let ni = cp_add_utf8(mut cf.cp, name)?
+    let di = cp_add_utf8(mut cf.cp, desc)?
+    cf.fields.push(FieldInfo {
+        access_flags: flags,
+        name_index: ni,
+        descriptor_index: di,
+        name: name.clone(),
+        descriptor: desc.clone(),
+        attrs: [],
+        annotations: [],
+    })
+}
+
+priv fn add_method_code(
+    mut cf: ClassFile,
+    flags: u16,
+    name: str,
+    desc: str,
+    max_stack: u16,
+    max_locals: u16,
+    move bytecode: Vec<u8>,
+    move ex_table: Vec<ExceptionHandler>,
+) fails { ClassError } {
+    let ni = cp_add_utf8(mut cf.cp, name)?
+    let di = cp_add_utf8(mut cf.cp, desc)?
+    let cni = cp_add_utf8(mut cf.cp, "Code")?
+    let attrs: Vec<RawAttr> = [RawAttr { name_index: cni, name: "Code", data: [] }]
+    cf.methods.push(MethodInfo {
+        access_flags: flags,
+        name_index: ni,
+        descriptor_index: di,
+        name: name.clone(),
+        descriptor: desc.clone(),
+        code: .Some(CodeAttr {
+            max_stack,
+            max_locals,
+            bytecode: move bytecode,
+            exception_table: move ex_table,
+            attrs: [],
+        }),
+        attrs: move attrs,
+        annotations: [],
+    })
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────
+
+test "mutf8_roundtrip_ascii_nul_and_surrogate_pair" {
+    let a = encode_mutf8("net/minecraft/world/entity/Entity")
+    let da = decode_mutf8(a.view_of(), 1u16)?
+    assert(da == "net/minecraft/world/entity/Entity")
+
+    // Embedded NUL -> 0xC0 0x80
+    let nul_bytes: Vec<u8> = [65u8, 0u8, 66u8]
+    let nul_str = std.text.from_utf8_slice(nul_bytes.view_of())?
+    let enc_nul = encode_mutf8(nul_str)
+    assert(enc_nul.len() == 4u64)
+    assert(enc_nul.view_of()[1u64] == 0xc0u8)
+    assert(enc_nul.view_of()[2u64] == 0x80u8)
+    let dec_nul = decode_mutf8(enc_nul.view_of(), 2u16)?
+    assert(dec_nul == nul_str)
+
+    // 4-byte UTF-8 supplementary codepoint (U+1F600 = F0 9F 98 80) -> 6-byte MUTF-8 surrogate pair
+    let em_bytes: Vec<u8> = [0xf0u8, 0x9fu8, 0x98u8, 0x80u8]
+    let emoji = std.text.from_utf8_slice(em_bytes.view_of())?
+    let enc_em = encode_mutf8(emoji)
+    assert(enc_em.len() == 6u64)
+    let dec_em = decode_mutf8(enc_em.view_of(), 3u16)?
+    assert(dec_em == emoji)
+}
+
+test "classfile_lossless_roundtrip_with_long_double_and_code" {
+    let cf = make_empty_class("com/example/Demo", "java/lang/Object", ACC_PUBLIC | ACC_SUPER)?
+    let _li = cp_add_long(mut cf.cp, 0x1122334455667788i64)?
+    let _di = cp_add_double(mut cf.cp, 0x400921fb54442d18u64)?
+    let _si = cp_add_string(mut cf.cp, "hello world")?
+    add_field(mut cf, ACC_PRIVATE | ACC_FINAL, "value", "I")?
+    let bc: Vec<u8> = [0x10u8, 42u8, 0xacu8]
+    add_method_code(mut cf, ACC_PUBLIC, "getValue", "()I", 1u16, 1u16, move bc, [])?
+
+    let bytes1 = write_class(cf)?
+    assert(bytes1.len() > 40u64)
+    let parsed = parse_class(bytes1.view_of())?
+    assert(parsed.this_name == "com/example/Demo")
+    assert(parsed.super_name == "java/lang/Object")
+    assert(parsed.fields.len() == 1u64)
+    assert(parsed.methods.len() == 1u64)
+
+    let bytes2 = write_class(parsed)?
+    assert(diff_bytes(bytes1.view_of(), bytes2.view_of()) is .None)
+}
+
+test "access_widener_and_access_transformer_rules" {
+    let aw_text = """
+accessWidener v2 named
+# comment line
+accessible class net/minecraft/Demo
+extendable class net/minecraft/Demo
+accessible field net/minecraft/Demo secret I
+mutable field net/minecraft/Demo secret I
+transitive-accessible method net/minecraft/Demo hidden ()V
+"""
+    let aw_rules: Vec<AccessRule> = []
+    parse_access_widener_into(std.bytes.of_str(aw_text).view_of(), "demo.accesswidener", mut aw_rules)?
+    assert(aw_rules.len() == 5u64)
+
+    let at_text = """
+# NeoForge AT
+public-f net.minecraft.Demo
+public-f net.minecraft.Demo secret
+public net.minecraft.Demo hidden()V
+public net.minecraft.Demo *
+"""
+    let at_rules: Vec<AccessRule> = []
+    parse_access_transformer_into(std.bytes.of_str(at_text).view_of(), "accesstransformer.cfg", mut at_rules)?
+    assert(at_rules.len() == 4u64)
+
+    let cf = make_empty_class("net/minecraft/Demo", "java/lang/Object", ACC_FINAL)?
+    add_field(mut cf, ACC_PRIVATE | ACC_FINAL, "secret", "I")?
+    let hbc: Vec<u8> = [0xb1u8]
+    add_method_code(mut cf, ACC_PRIVATE | ACC_FINAL, "hidden", "()V", 0u16, 1u16, move hbc, [])?
+
+    let stats = empty_weave_stats()
+    for r in aw_rules.view_of() {
+        let _ok = apply_access_rule(mut cf, r, mut stats)
+    }
+    assert((cf.access_flags & ACC_PUBLIC) != 0u16)
+    assert((cf.access_flags & ACC_FINAL) == 0u16)
+    assert((cf.fields.view_of()[0u64].access_flags & ACC_PUBLIC) != 0u16)
+    assert((cf.fields.view_of()[0u64].access_flags & ACC_FINAL) == 0u16)
+    assert((cf.methods.view_of()[0u64].access_flags & ACC_PUBLIC) != 0u16)
+    assert(stats.access_rules_applied == 5u64)
+
+    let emitted = write_class(cf)?
+    let reparsed = parse_class(emitted.view_of())?
+    assert((reparsed.access_flags & ACC_PUBLIC) != 0u16)
+}
+
+test "mixin_config_json_parser" {
+    let json = """
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "net.example.mod.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": ["EntityMixin", "level.ChunkMixin"],
+  "client": ["client.CameraMixin"],
+  "server": ["server.TickMixin"],
+  "injectors": { "defaultRequire": 1 },
+  "overwrites": { "conformVisibility": true }
+}
+"""
+    let cfg = parse_mixin_config(std.bytes.of_str(json).view_of(), "example.mixins.json")?
+    assert(cfg.package == "net.example.mod.mixin")
+    assert(cfg.compatibility_level == "JAVA_21")
+    assert(cfg.default_require == 1i64)
+    assert(cfg.conform_visibility)
+    let names = mixin_config_class_names(cfg, .All)
+    assert(names.len() == 4u64)
+    assert(names.view_of()[0u64] == "net/example/mod/mixin/EntityMixin")
+    assert(names.view_of()[1u64] == "net/example/mod/mixin/level/ChunkMixin")
+}
+
+test "weave_accessor_invoker_overwrite_and_inject_head_return" {
+    let target = make_empty_class("net/example/Target", "java/lang/Object", ACC_PUBLIC | ACC_SUPER)?
+    add_field(mut target, ACC_PRIVATE | ACC_FINAL, "count", "I")?
+    let sb: Vec<u8> = [0x1bu8, 0xacu8]
+    add_method_code(mut target, ACC_PRIVATE, "secretAdd", "(IJ)I", 1u16, 4u16, move sb, [])?
+    // public int compute(int x): if (x != 0) goto pc=6; return 1; pc=6: return 2;
+    let cb: Vec<u8> = [0x1bu8, 0x9au8, 0x00u8, 0x05u8, 0x04u8, 0xacu8, 0x05u8, 0xacu8]
+    add_method_code(mut target, ACC_PUBLIC, "compute", "(I)I", 2u16, 2u16, move cb, [])?
+    let rb: Vec<u8> = [0x03u8, 0xacu8]
+    add_method_code(mut target, ACC_PUBLIC, "replaceMe", "()I", 1u16, 1u16, move rb, [])?
+
+    let mx = make_empty_class("com/mod/TargetMixin", "java/lang/Object", ACC_PUBLIC | ACC_SUPER)?
+    let mx_fref = cp_add_fieldref(mut mx.cp, "com/mod/TargetMixin", "count", "I")?
+    let ob: Vec<u8> = [0x2au8, 0xb4u8, ((mx_fref >> 8u16) & 0xffu16).to_u8(), (mx_fref & 0xffu16).to_u8(), 0xacu8]
+    add_method_code(mut mx, ACC_PUBLIC, "replaceMe", "()I", 1u16, 1u16, move ob, [])?
+    let hb: Vec<u8> = [0xb1u8]
+    add_method_code(
+        mut mx,
+        ACC_PRIVATE,
+        "onCompute",
+        "(ILorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;)V",
+        0u16,
+        3u16,
+        move hb,
+        [],
+    )?
+
+    let spec = MixinClassSpec {
+        mixin_class: "com/mod/TargetMixin",
+        target_classes: ["net/example/Target"],
+        priority: 1000i32,
+        is_interface: false,
+        shadow_fields: [ShadowMember { name: "count", descriptor: "I", is_final: true, is_mutable: false }],
+        shadow_methods: [],
+        unique_fields: [],
+        unique_methods: [],
+        injects: [
+            InjectSpec {
+                handler_name: "onCompute",
+                handler_desc: "(ILorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;)V",
+                is_static: false,
+                target_methods: ["compute(I)I"],
+                at_points: [
+                    AtSpec { value: "HEAD", target: "", ordinal: -1i32, shift: "", opcode: -1i32 },
+                    AtSpec { value: "RETURN", target: "", ordinal: -1i32, shift: "", opcode: -1i32 },
+                ],
+                cancellable: true,
+                require: 1i32,
+                remap: false,
+            },
+        ],
+        overwrites: [
+            OverwriteSpec {
+                method_name: "replaceMe",
+                descriptor: "()I",
+                is_static: false,
+                aliases: [],
+            },
+        ],
+        accessors: [
+            AccessorSpec {
+                method_name: "getCount",
+                descriptor: "()I",
+                target_field: "count",
+                is_setter: false,
+                is_mutable: false,
+                is_static: false,
+            },
+            AccessorSpec {
+                method_name: "setCount",
+                descriptor: "(I)V",
+                target_field: "count",
+                is_setter: true,
+                is_mutable: true,
+                is_static: false,
+            },
+        ],
+        invokers: [
+            InvokerSpec {
+                method_name: "callSecretAdd",
+                descriptor: "(IJ)I",
+                target_method: "secretAdd",
+                is_static: false,
+            },
+        ],
+        phase2_hooks: [],
+    }
+
+    let stats = empty_weave_stats()
+    let seq: u64 = 0u64
+    let ok = weave_mixin_into_class(mx, spec, mut target, mut seq, mut stats)?
+    assert(ok)
+    assert(stats.accessors_woven == 2u64)
+    assert(stats.invokers_woven == 1u64)
+    assert(stats.overwrites_woven == 1u64)
+    assert(stats.injects_head_woven == 1u64)
+    assert(stats.injects_return_woven == 1u64)
+    assert((target.fields.view_of()[0u64].access_flags & ACC_FINAL) == 0u16)
+
+    let woven_bytes = write_class(target)?
+    let reparsed = parse_class(woven_bytes.view_of())?
+    assert(find_method_index(reparsed, "getCount", "()I") is .Some(_))
+    assert(find_method_index(reparsed, "setCount", "(I)V") is .Some(_))
+    assert(find_method_index(reparsed, "callSecretAdd", "(IJ)I") is .Some(_))
+
+    // Verify overwritten `replaceMe` references `net/example/Target.count`
+    let .Some(rmi) = find_method_index(reparsed, "replaceMe", "()I") else { assert(false); return }
+    let .Some(rc) = reparsed.methods.view_of()[rmi].code else { assert(false); return }
+    assert(rc.bytecode.view_of()[1u64] == 0xb4u8)
+    let remapped_fref: u16 = (rc.bytecode.view_of()[2u64].to_u16() << 8u16) | rc.bytecode.view_of()[3u64].to_u16()
+    let mr = cp_member_ref(reparsed.cp.view_of(), remapped_fref)?
+    assert(mr.0 == "net/example/Target")
+    assert(mr.1 == "count")
+}
+
+test "ldc_promotes_to_ldc_w_when_remapped_cp_exceeds_255" {
+    // Target with >260 constant pool entries
+    let target = make_empty_class("net/example/BigCp", "java/lang/Object", ACC_PUBLIC | ACC_SUPER)?
+    for i in 0u64..260u64 {
+        let _u = cp_add_utf8(mut target.cp, "filler_$i")?
+    }
+    let mx = make_empty_class("com/mod/LdcMixin", "java/lang/Object", ACC_PUBLIC | ACC_SUPER)?
+    let sidx = cp_add_string(mut mx.cp, "unique_mixin_literal")?
+    assert(sidx <= 255u16)
+    // ldc <sidx>; areturn
+    let src_code = CodeAttr {
+        max_stack: 1u16,
+        max_locals: 1u16,
+        bytecode: [0x12u8, sidx.to_u8(), 0xb0u8],
+        exception_table: [],
+        attrs: [],
+    }
+    let remapped = remap_code_attr(mx, mut target, src_code, "com/mod/LdcMixin", "net/example/BigCp")?
+    // Promoted from 2-byte `ldc` to 3-byte `ldc_w` (0x13) + 1-byte `areturn` = 4 bytes!
+    assert(remapped.bytecode.len() == 4u64)
+    assert(remapped.bytecode.view_of()[0u64] == 0x13u8)
+    assert(remapped.bytecode.view_of()[3u64] == 0xb0u8)
+}

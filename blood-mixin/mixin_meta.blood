@@ -1,0 +1,1130 @@
+/// Real SpongePowered Mixin (`*.mixins.json` + bytecode annotations),
+/// Fabric Access Widener (`*.accesswidener`), and NeoForge/Forge Access Transformer
+/// (`META-INF/accesstransformer.cfg`) parsers & mod JAR inspector.
+namespace mixin
+
+// ── Errors ──────────────────────────────────────────────────────────────────
+
+pub enum MetaError {
+    Zip { err: zip.Error }
+    Class { path: str, err: ClassError }
+    Json { path: str, detail: str }
+    Toml { path: str, detail: str }
+    Parse { path: str, line: u64, detail: str }
+    Io { err: std.sys.IoError }
+}
+
+// ── Access Widener / Access Transformer IR ──────────────────────────────────
+
+@derive(Copy, Eq, Show)
+pub enum AccessSource {
+    AccessWidener
+    AccessTransformer
+}
+
+@derive(Copy, Eq, Show)
+pub enum AccessTargetKind {
+    Class
+    Field
+    Method
+    AllFields
+    AllMethods
+}
+
+pub struct AccessRule {
+    pub source: AccessSource
+    pub kind: AccessTargetKind
+    pub class_name: str
+    pub member_name: str
+    pub descriptor: str
+    pub make_public: bool
+    pub make_protected: bool
+    pub make_package_private: bool
+    pub remove_final: bool
+    pub add_final: bool
+}
+
+// ── Mixin config (`*.mixins.json`) IR ───────────────────────────────────────
+
+pub struct MixinConfig {
+    pub config_path: str
+    pub package: str
+    pub compatibility_level: str
+    pub min_version: str
+    pub refmap: str
+    pub plugin: str
+    pub required: bool
+    pub default_require: i64
+    pub conform_visibility: bool
+    pub mixins: Vec<str>
+    pub server: Vec<str>
+    pub client: Vec<str>
+}
+
+// ── Mixin bytecode annotation IR ────────────────────────────────────────────
+
+pub struct AtSpec {
+    pub value: str
+    pub target: str
+    pub ordinal: i32
+    pub shift: str
+    pub opcode: i32
+}
+
+pub struct InjectSpec {
+    pub handler_name: str
+    pub handler_desc: str
+    pub is_static: bool
+    pub target_methods: Vec<str>
+    pub at_points: Vec<AtSpec>
+    pub cancellable: bool
+    pub require: i32
+    pub remap: bool
+}
+
+pub struct OverwriteSpec {
+    pub method_name: str
+    pub descriptor: str
+    pub is_static: bool
+    pub aliases: Vec<str>
+}
+
+pub struct AccessorSpec {
+    pub method_name: str
+    pub descriptor: str
+    pub target_field: str
+    pub is_setter: bool
+    pub is_mutable: bool
+    pub is_static: bool
+}
+
+pub struct InvokerSpec {
+    pub method_name: str
+    pub descriptor: str
+    pub target_method: str
+    pub is_static: bool
+}
+
+pub struct ShadowMember {
+    pub name: str
+    pub descriptor: str
+    pub is_final: bool
+    pub is_mutable: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase2Kind {
+    Redirect
+    ModifyVariable
+    ModifyArg
+    ModifyArgs
+    ModifyConstant
+    ModifyExpressionValue
+    WrapOperation
+    WrapWithCondition
+    OtherInjection
+}
+
+pub struct Phase2Hook {
+    pub kind: Phase2Kind
+    pub handler_name: str
+    pub handler_desc: str
+    pub target_methods: Vec<str>
+    pub at_value: str
+}
+
+pub struct MixinClassSpec {
+    pub mixin_class: str
+    pub target_classes: Vec<str>
+    pub priority: i32
+    pub is_interface: bool
+    pub shadow_fields: Vec<ShadowMember>
+    pub shadow_methods: Vec<ShadowMember>
+    pub unique_fields: Vec<str>
+    pub unique_methods: Vec<str>
+    pub injects: Vec<InjectSpec>
+    pub overwrites: Vec<OverwriteSpec>
+    pub accessors: Vec<AccessorSpec>
+    pub invokers: Vec<InvokerSpec>
+    pub phase2_hooks: Vec<Phase2Hook>
+}
+
+pub struct LoadedMixinEntry {
+    pub config_path: str
+    pub spec: MixinClassSpec
+    pub class_file: ClassFile
+}
+
+pub struct ModWeaveBundle {
+    pub label: str
+    pub mod_ids: Vec<str>
+    pub mixin_configs: Vec<MixinConfig>
+    pub mixins: Vec<LoadedMixinEntry>
+    pub access_rules: Vec<AccessRule>
+    pub missing_mixin_classes: u64
+    pub nested_jar_count: u64
+}
+
+// ── Annotation lookup helpers ───────────────────────────────────────────────
+
+priv fn find_pair(pairs: [AnnPair], name: str) -> Option<u64> {
+    for i in 0u64..pairs.len() {
+        if pairs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ann_str(pairs: [AnnPair], name: str, fallback: str) -> str {
+    let .Some(i) = find_pair(pairs, name) else { return fallback.clone() }
+    match pairs[i].value {
+        .Str { value } => value.clone()
+        _ => fallback.clone()
+    }
+}
+
+priv fn ann_bool(pairs: [AnnPair], name: str, fallback: bool) -> bool {
+    let .Some(i) = find_pair(pairs, name) else { return fallback }
+    match pairs[i].value {
+        .Bool { value } => value
+        _ => fallback
+    }
+}
+
+priv fn ann_int(pairs: [AnnPair], name: str, fallback: i32) -> i32 {
+    let .Some(i) = find_pair(pairs, name) else { return fallback }
+    match pairs[i].value {
+        .Int { value } => value
+        _ => fallback
+    }
+}
+
+priv fn ann_str_list(pairs: [AnnPair], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(i) = find_pair(pairs, name) else { return out }
+    match pairs[i].value {
+        .Str { value } => out.push(value.clone())
+        .Array { items } => {
+            for item in items.view_of() {
+                if item is .Str { value } {
+                    out.push(value.clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn descriptor_to_internal_name(desc: str) -> str {
+    let s = desc.trim()
+    if s.starts_with("L") && s.ends_with(";") && s.len() >= 3u64 {
+        let inner = s[1u64..s.len() - 1u64].clone()
+        return inner.replace(".", "/")
+    }
+    s.replace(".", "/")
+}
+
+priv fn has_annotation(anns: [AnnotationNode], desc: str) -> bool {
+    for a in anns {
+        if a.type_desc == desc {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_annotation(anns: [AnnotationNode], desc: str) -> Option<u64> {
+    for i in 0u64..anns.len() {
+        if anns[i].type_desc == desc {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_at_pairs(pairs: [AnnPair]) -> AtSpec {
+    let value = ann_str(pairs, "value", "")
+    let target = ann_str(pairs, "target", "")
+    let ordinal = ann_int(pairs, "ordinal", -1i32)
+    let opcode = ann_int(pairs, "opcode", -1i32)
+    let shift: str = match find_pair(pairs, "shift") {
+        .Some(idx) => {
+            match pairs[idx].value {
+                .EnumConst { const_name, .. } => const_name.clone()
+                .Str { value: sv } => sv.clone()
+                _ => ""
+            }
+        }
+        .None => ""
+    }
+    AtSpec {
+        value: move value,
+        target: move target,
+        ordinal,
+        shift: move shift,
+        opcode,
+    }
+}
+
+priv fn parse_at_list(pairs: [AnnPair]) -> Vec<AtSpec> {
+    let out: Vec<AtSpec> = []
+    let .Some(i) = find_pair(pairs, "at") else { return out }
+    match pairs[i].value {
+        .Nested { pairs: np, .. } => {
+            out.push(parse_at_pairs(np.view_of()))
+        }
+        .Array { items } => {
+            for item in items.view_of() {
+                if item is .Nested { pairs: np, .. } {
+                    out.push(parse_at_pairs(np.view_of()))
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+// ── Accessor / Invoker name inference (SpongePowered Mixin spec) ────────────
+
+priv fn ascii_is_upper(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+priv fn ascii_to_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Convert suffix after `get`/`is`/`set`/`call`/`invoke` to target Java member name:
+/// - `RawTemplates` -> `rawTemplates`
+/// - `MIN_Z` (2nd char uppercase or `_`) -> `MIN_Z`
+priv fn decapitalize_mixin_member(suffix: str) -> str {
+    if suffix.is_empty() {
+        return ""
+    }
+    let raw = std.bytes.of_str(suffix)
+    let bytes = raw.view_of()
+    let n = bytes.len()
+    if n >= 2u64 {
+        let b1 = bytes[1u64]
+        if ascii_is_upper(b1) || b1 == 95u8 {
+            return suffix.clone()
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_byte(ascii_to_lower(bytes[0u64]))
+    for i in 1u64..n {
+        out.push_byte(bytes[i])
+    }
+    out.to_str() catch { std.Malformed { .. } => suffix.clone() }
+}
+
+priv fn infer_accessor_target(method_name: str, descriptor: str, explicit: str) -> (str, bool) {
+    let is_void_ret = descriptor.ends_with(")V")
+    if !explicit.is_empty() {
+        return (explicit.clone(), is_void_ret)
+    }
+    if method_name.starts_with("set") && method_name.len() > 3u64 && is_void_ret {
+        let suffix = method_name[3u64..method_name.len()].clone()
+        return (decapitalize_mixin_member(suffix), true)
+    }
+    if method_name.starts_with("get") && method_name.len() > 3u64 {
+        let suffix = method_name[3u64..method_name.len()].clone()
+        return (decapitalize_mixin_member(suffix), false)
+    }
+    if method_name.starts_with("is") && method_name.len() > 2u64 {
+        let suffix = method_name[2u64..method_name.len()].clone()
+        return (decapitalize_mixin_member(suffix), false)
+    }
+    (method_name.clone(), is_void_ret)
+}
+
+priv fn infer_invoker_target(method_name: str, explicit: str) -> str {
+    if !explicit.is_empty() {
+        return explicit.clone()
+    }
+    if method_name.starts_with("invoke") && method_name.len() > 6u64 {
+        let suffix = method_name[6u64..method_name.len()].clone()
+        return decapitalize_mixin_member(suffix)
+    }
+    if method_name.starts_with("call") && method_name.len() > 4u64 {
+        let suffix = method_name[4u64..method_name.len()].clone()
+        return decapitalize_mixin_member(suffix)
+    }
+    if method_name.starts_with("create") || method_name.starts_with("new") {
+        return "<init>"
+    }
+    method_name.clone()
+}
+
+// ── Mixin ClassFile annotation extractor ────────────────────────────────────
+
+/// Extract full SpongePowered `@Mixin` specification from a parsed `ClassFile`.
+/// Returns `.None` if the class does not carry `@org.spongepowered.asm.mixin.Mixin`.
+pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
+    let anns = cf.annotations.view_of()
+    let .Some(mx_idx) = find_annotation(anns, "Lorg/spongepowered/asm/mixin/Mixin;") else {
+        return .None
+    }
+    let mx_pairs = anns[mx_idx].pairs.view_of()
+    let target_classes: Vec<str> = []
+
+    // `@Mixin(value = { Target.class, ... })`
+    if find_pair(mx_pairs, "value") is .Some(vi) {
+        match mx_pairs[vi].value {
+            .ClassDesc { desc } => target_classes.push(descriptor_to_internal_name(desc))
+            .Array { items } => {
+                for item in items.view_of() {
+                    if item is .ClassDesc { desc } {
+                        target_classes.push(descriptor_to_internal_name(desc))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // `@Mixin(targets = { "net.minecraft...." })`
+    let str_targets = ann_str_list(mx_pairs, "targets")
+    for st in str_targets.view_of() {
+        let norm = descriptor_to_internal_name(st)
+        if !norm.is_empty() && !target_classes.contains(norm) {
+            target_classes.push(move norm)
+        }
+    }
+
+    let priority = ann_int(mx_pairs, "priority", 1000i32)
+    let is_interface = (cf.access_flags & ACC_INTERFACE) != 0u16
+
+    let shadow_fields: Vec<ShadowMember> = []
+    let unique_fields: Vec<str> = []
+    for f in cf.fields.view_of() {
+        let fa = f.annotations.view_of()
+        let is_shadow = has_annotation(fa, "Lorg/spongepowered/asm/mixin/Shadow;")
+        let is_unique = has_annotation(fa, "Lorg/spongepowered/asm/mixin/Unique;")
+        let is_final = has_annotation(fa, "Lorg/spongepowered/asm/mixin/Final;")
+        let is_mutable = has_annotation(fa, "Lorg/spongepowered/asm/mixin/Mutable;")
+        if is_shadow {
+            shadow_fields.push(ShadowMember {
+                name: f.name.clone(),
+                descriptor: f.descriptor.clone(),
+                is_final,
+                is_mutable,
+            })
+        } else if is_unique {
+            unique_fields.push(f.name.clone())
+        }
+    }
+
+    let shadow_methods: Vec<ShadowMember> = []
+    let unique_methods: Vec<str> = []
+    let injects: Vec<InjectSpec> = []
+    let overwrites: Vec<OverwriteSpec> = []
+    let accessors: Vec<AccessorSpec> = []
+    let invokers: Vec<InvokerSpec> = []
+    let phase2_hooks: Vec<Phase2Hook> = []
+
+    for m in cf.methods.view_of() {
+        let ma = m.annotations.view_of()
+        let is_static = (m.access_flags & ACC_STATIC) != 0u16
+        let is_mutable = has_annotation(ma, "Lorg/spongepowered/asm/mixin/Mutable;")
+        let is_final = has_annotation(ma, "Lorg/spongepowered/asm/mixin/Final;")
+
+        if has_annotation(ma, "Lorg/spongepowered/asm/mixin/Shadow;") {
+            shadow_methods.push(ShadowMember {
+                name: m.name.clone(),
+                descriptor: m.descriptor.clone(),
+                is_final,
+                is_mutable,
+            })
+        }
+        if has_annotation(ma, "Lorg/spongepowered/asm/mixin/Unique;") {
+            unique_methods.push(m.name.clone())
+        }
+        if find_annotation(ma, "Lorg/spongepowered/asm/mixin/injection/Inject;") is .Some(ai) {
+            let ps = ma[ai].pairs.view_of()
+            let tms = ann_str_list(ps, "method")
+            let ats = parse_at_list(ps)
+            let cancellable = ann_bool(ps, "cancellable", false)
+            let req = ann_int(ps, "require", -1i32)
+            let remap = ann_bool(ps, "remap", true)
+            injects.push(InjectSpec {
+                handler_name: m.name.clone(),
+                handler_desc: m.descriptor.clone(),
+                is_static,
+                target_methods: move tms,
+                at_points: move ats,
+                cancellable,
+                require: req,
+                remap,
+            })
+        }
+        if find_annotation(ma, "Lorg/spongepowered/asm/mixin/Overwrite;") is .Some(ai) {
+            let ps = ma[ai].pairs.view_of()
+            let aliases = ann_str_list(ps, "aliases")
+            overwrites.push(OverwriteSpec {
+                method_name: m.name.clone(),
+                descriptor: m.descriptor.clone(),
+                is_static,
+                aliases: move aliases,
+            })
+        }
+        if find_annotation(ma, "Lorg/spongepowered/asm/mixin/gen/Accessor;") is .Some(ai) {
+            let ps = ma[ai].pairs.view_of()
+            let explicit = ann_str(ps, "value", "")
+            let inf = infer_accessor_target(m.name, m.descriptor, explicit)
+            accessors.push(AccessorSpec {
+                method_name: m.name.clone(),
+                descriptor: m.descriptor.clone(),
+                target_field: move inf.0,
+                is_setter: inf.1,
+                is_mutable,
+                is_static,
+            })
+        }
+        if find_annotation(ma, "Lorg/spongepowered/asm/mixin/gen/Invoker;") is .Some(ai) {
+            let ps = ma[ai].pairs.view_of()
+            let explicit = ann_str(ps, "value", "")
+            let target_method = infer_invoker_target(m.name, explicit)
+            invokers.push(InvokerSpec {
+                method_name: m.name.clone(),
+                descriptor: m.descriptor.clone(),
+                target_method: move target_method,
+                is_static,
+            })
+        }
+
+        // Track Phase 2 injection/MixinExtras annotation types cleanly
+        for a in ma {
+            let p2: Option<Phase2Kind> = if a.type_desc == "Lorg/spongepowered/asm/mixin/injection/Redirect;" {
+                .Some(.Redirect)
+            } else if a.type_desc == "Lorg/spongepowered/asm/mixin/injection/ModifyVariable;" {
+                .Some(.ModifyVariable)
+            } else if a.type_desc == "Lorg/spongepowered/asm/mixin/injection/ModifyArg;" {
+                .Some(.ModifyArg)
+            } else if a.type_desc == "Lorg/spongepowered/asm/mixin/injection/ModifyArgs;" {
+                .Some(.ModifyArgs)
+            } else if a.type_desc == "Lorg/spongepowered/asm/mixin/injection/ModifyConstant;" {
+                .Some(.ModifyConstant)
+            } else if a.type_desc == "Lcom/llamalad7/mixinextras/injector/ModifyExpressionValue;" {
+                .Some(.ModifyExpressionValue)
+            } else if a.type_desc == "Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;" {
+                .Some(.WrapOperation)
+            } else if a.type_desc == "Lcom/llamalad7/mixinextras/injector/v2/WrapWithCondition;"
+                || a.type_desc == "Lcom/llamalad7/mixinextras/injector/WrapWithCondition;" {
+                .Some(.WrapWithCondition)
+            } else if a.type_desc == "Lcom/llamalad7/mixinextras/injector/ModifyReturnValue;"
+                || a.type_desc == "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;" {
+                .Some(.OtherInjection)
+            } else {
+                .None
+            }
+            if p2 is .Some(kind) {
+                let ps = a.pairs.view_of()
+                let tms = ann_str_list(ps, "method")
+                let ats = parse_at_list(ps)
+                let at_val: str = if !ats.is_empty() { ats.view_of()[0u64].value.clone() } else { "" }
+                phase2_hooks.push(Phase2Hook {
+                    kind,
+                    handler_name: m.name.clone(),
+                    handler_desc: m.descriptor.clone(),
+                    target_methods: move tms,
+                    at_value: move at_val,
+                })
+            }
+        }
+    }
+
+    .Some(MixinClassSpec {
+        mixin_class: cf.this_name.clone(),
+        target_classes: move target_classes,
+        priority,
+        is_interface,
+        shadow_fields: move shadow_fields,
+        shadow_methods: move shadow_methods,
+        unique_fields: move unique_fields,
+        unique_methods: move unique_methods,
+        injects: move injects,
+        overwrites: move overwrites,
+        accessors: move accessors,
+        invokers: move invokers,
+        phase2_hooks: move phase2_hooks,
+    })
+}
+
+// ── `*.mixins.json` parser ──────────────────────────────────────────────────
+
+priv fn parse_json_str_array(root: std.json.Cursor, field_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let f_opt = root.opt_field(field_name) catch { std.json.Bad { .. } => .None }
+    let .Some(cur) = f_opt else { return out }
+    let k = cur.kind() catch { std.json.Bad { .. } => .Null }
+    if !(k is .Array) {
+        return out
+    }
+    let arr = cur
+    loop {
+        let e_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(ec) = e_opt else { break }
+        let ek = ec.kind() catch { std.json.Bad { .. } => continue }
+        if ek is .Str {
+            let s = ec.as_str() catch { std.json.Bad { .. } => continue }
+            out.push(move s)
+        }
+    }
+    out
+}
+
+/// Parse a SpongePowered `*.mixins.json` configuration file.
+pub fn parse_mixin_config(raw: [u8], config_path: str) -> MixinConfig fails { MetaError } {
+    let root = std.json.Cursor.new(raw)
+    let rk = root.kind() catch {
+        std.json.Bad { .. } => fail .Json { path: config_path.clone(), detail: "invalid json" }
+    }
+    if !(rk is .Object) {
+        fail .Json { path: config_path.clone(), detail: "expected json object" }
+    }
+    let package = (root.opt_str("package") catch { std.json.Bad { .. } => .None }) ?? ""
+    let compatibility_level = (root.opt_str("compatibilityLevel") catch { std.json.Bad { .. } => .None }) ?? ""
+    let min_version = (root.opt_str("minVersion") catch { std.json.Bad { .. } => .None }) ?? ""
+    let refmap = (root.opt_str("refmap") catch { std.json.Bad { .. } => .None }) ?? ""
+    let plugin = (root.opt_str("plugin") catch { std.json.Bad { .. } => .None }) ?? ""
+    let required = (root.opt_bool("required") catch { std.json.Bad { .. } => .None }) ?? false
+
+    let default_require: i64 = 0i64
+    let inj_opt = root.opt_field("injectors") catch { std.json.Bad { .. } => .None }
+    if inj_opt is .Some(inj_cur) {
+        let dr = inj_cur.opt_field("defaultRequire") catch { std.json.Bad { .. } => .None }
+        if dr is .Some(drc) {
+            default_require = drc.as_i64() catch { std.json.Bad { .. } => 0i64 }
+        }
+    }
+
+    let conform_visibility = false
+    let ov_opt = root.opt_field("overwrites") catch { std.json.Bad { .. } => .None }
+    if ov_opt is .Some(ov_cur) {
+        conform_visibility = (ov_cur.opt_bool("conformVisibility") catch { std.json.Bad { .. } => .None }) ?? false
+    }
+
+    let mixins = parse_json_str_array(root, "mixins")
+    let server = parse_json_str_array(root, "server")
+    let client = parse_json_str_array(root, "client")
+
+    MixinConfig {
+        config_path: config_path.clone(),
+        package: move package,
+        compatibility_level: move compatibility_level,
+        min_version: move min_version,
+        refmap: move refmap,
+        plugin: move plugin,
+        required,
+        default_require,
+        conform_visibility,
+        mixins: move mixins,
+        server: move server,
+        client: move client,
+    }
+}
+
+priv fn push_mixin_rel(pkg_prefix: str, rel: str, mut out: Vec<str>) {
+    let r = rel.replace(".", "/")
+    let full = if pkg_prefix.is_empty() { r } else { "$pkg_prefix/$r" }
+    if !out.contains(full) {
+        out.push(move full)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MixinSide {
+    Common
+    Client
+    Server
+    All
+}
+
+/// Resolve all relative mixin entries in a `MixinConfig` into internal JVM class names.
+pub fn mixin_config_class_names(cfg: MixinConfig, side: MixinSide) -> Vec<str> {
+    let pkg_prefix = cfg.package.replace(".", "/")
+    let out: Vec<str> = []
+    for m in cfg.mixins.view_of() {
+        push_mixin_rel(pkg_prefix, m, mut out)
+    }
+    if side is .Server || side is .All {
+        for m in cfg.server.view_of() {
+            push_mixin_rel(pkg_prefix, m, mut out)
+        }
+    }
+    if side is .Client || side is .All {
+        for m in cfg.client.view_of() {
+            push_mixin_rel(pkg_prefix, m, mut out)
+        }
+    }
+    out
+}
+
+// ── Whitespace/comment splitting helper ─────────────────────────────────────
+
+priv fn strip_line_comment(line: str) -> str {
+    let idx = line.find("#") catch { NotFound => return line.trim() }
+    line[0u64..idx].trim()
+}
+
+priv fn split_ws_tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n {
+            let b = line.byte(i)
+            if b == 32u8 || b == 9u8 || b == 13u8 {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        let start = i
+        while i < n {
+            let b = line.byte(i)
+            if b == 32u8 || b == 9u8 || b == 13u8 {
+                break
+            }
+            i += 1u64
+        }
+        if i > start {
+            out.push(line[start..i].clone())
+        }
+    }
+    out
+}
+
+// ── Fabric Access Widener (`*.accesswidener`) parser ────────────────────────
+
+/// Parse a Fabric `*.accesswidener` (v1 / v2) file, appending `AccessRule` entries into `out`.
+pub fn parse_access_widener_into(raw: [u8], path: str, mut rules: Vec<AccessRule>) fails { MetaError } {
+    let text = try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { .. } => fail .Parse { path: path.clone(), line: 0u64, detail: "invalid utf-8" }
+    }
+    let lines = text.lines()
+    let seen_header = false
+    for li in 0u64..lines.len() {
+        let clean = strip_line_comment(lines[li])
+        if clean.is_empty() {
+            continue
+        }
+        let toks = split_ws_tokens(clean)
+        if toks.is_empty() {
+            continue
+        }
+        let t0 = toks.view_of()[0u64]
+        if !seen_header && t0 == "accessWidener" {
+            seen_header = true
+            continue
+        }
+        if toks.len() < 3u64 {
+            continue
+        }
+        let mode = if t0.starts_with("transitive-") {
+            t0[11u64..t0.len()].clone()
+        } else {
+            t0.clone()
+        }
+        let make_public = mode == "accessible" || mode == "extendable"
+        let remove_final = mode == "extendable" || mode == "mutable"
+        if !make_public && !remove_final {
+            continue
+        }
+        let target_kw = toks.view_of()[1u64]
+        let cls = toks.view_of()[2u64].replace(".", "/")
+        if target_kw == "class" {
+            rules.push(AccessRule {
+                source: .AccessWidener,
+                kind: .Class,
+                class_name: move cls,
+                member_name: "",
+                descriptor: "",
+                make_public,
+                make_protected: false,
+                make_package_private: false,
+                remove_final,
+                add_final: false,
+            })
+        } else if target_kw == "field" && toks.len() >= 5u64 {
+            rules.push(AccessRule {
+                source: .AccessWidener,
+                kind: .Field,
+                class_name: move cls,
+                member_name: toks.view_of()[3u64].clone(),
+                descriptor: toks.view_of()[4u64].clone(),
+                make_public,
+                make_protected: false,
+                make_package_private: false,
+                remove_final,
+                add_final: false,
+            })
+        } else if target_kw == "method" && toks.len() >= 5u64 {
+            rules.push(AccessRule {
+                source: .AccessWidener,
+                kind: .Method,
+                class_name: move cls,
+                member_name: toks.view_of()[3u64].clone(),
+                descriptor: toks.view_of()[4u64].clone(),
+                make_public,
+                make_protected: false,
+                make_package_private: false,
+                remove_final,
+                add_final: false,
+            })
+        }
+    }
+}
+
+// ── NeoForge/Forge Access Transformer (`META-INF/accesstransformer.cfg`) ────
+
+/// Parse a NeoForge/Forge Access Transformer `.cfg` file, appending `AccessRule` entries into `out`.
+pub fn parse_access_transformer_into(raw: [u8], path: str, mut rules: Vec<AccessRule>) fails { MetaError } {
+    let text = try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { .. } => fail .Parse { path: path.clone(), line: 0u64, detail: "invalid utf-8" }
+    }
+    let lines = text.lines()
+    for li in 0u64..lines.len() {
+        let clean = strip_line_comment(lines[li])
+        if clean.is_empty() {
+            continue
+        }
+        let toks = split_ws_tokens(clean)
+        if toks.len() < 2u64 {
+            continue
+        }
+        let mod_tok = toks.view_of()[0u64]
+        let remove_final = mod_tok.ends_with("-f")
+        let add_final = mod_tok.ends_with("+f")
+        let base_mod: str = if remove_final || add_final {
+            mod_tok[0u64..mod_tok.len() - 2u64].clone()
+        } else {
+            mod_tok.clone()
+        }
+        let make_public = base_mod == "public"
+        let make_protected = base_mod == "protected"
+        let make_package_private = base_mod == "default"
+        if !make_public && !make_protected && !make_package_private && base_mod != "private" {
+            continue
+        }
+
+        let cls = toks.view_of()[1u64].replace(".", "/")
+        if toks.len() == 2u64 {
+            rules.push(AccessRule {
+                source: .AccessTransformer,
+                kind: .Class,
+                class_name: move cls,
+                member_name: "",
+                descriptor: "",
+                make_public,
+                make_protected,
+                make_package_private,
+                remove_final,
+                add_final,
+            })
+        } else {
+            let member = toks.view_of()[2u64]
+            if member == "*" {
+                rules.push(AccessRule {
+                    source: .AccessTransformer,
+                    kind: .AllFields,
+                    class_name: move cls,
+                    member_name: "",
+                    descriptor: "",
+                    make_public,
+                    make_protected,
+                    make_package_private,
+                    remove_final,
+                    add_final,
+                })
+            } else if member == "*()" {
+                rules.push(AccessRule {
+                    source: .AccessTransformer,
+                    kind: .AllMethods,
+                    class_name: move cls,
+                    member_name: "",
+                    descriptor: "",
+                    make_public,
+                    make_protected,
+                    make_package_private,
+                    remove_final,
+                    add_final,
+                })
+            } else {
+                let paren_opt: Option<u64> = try { .Some(member.find("(")?) } catch { NotFound => .None }
+                if paren_opt is .Some(pi) {
+                    let mname = member[0u64..pi].clone()
+                    let mdesc = member[pi..member.len()].clone()
+                    rules.push(AccessRule {
+                        source: .AccessTransformer,
+                        kind: .Method,
+                        class_name: move cls,
+                        member_name: move mname,
+                        descriptor: move mdesc,
+                        make_public,
+                        make_protected,
+                        make_package_private,
+                        remove_final,
+                        add_final,
+                    })
+                } else {
+                    rules.push(AccessRule {
+                        source: .AccessTransformer,
+                        kind: .Field,
+                        class_name: move cls,
+                        member_name: member.clone(),
+                        descriptor: "",
+                        make_public,
+                        make_protected,
+                        make_package_private,
+                        remove_final,
+                        add_final,
+                    })
+                }
+            }
+        }
+    }
+}
+
+// ── Mod JAR loader (Fabric + NeoForge + Forge + Jar-in-Jar) ─────────────────
+
+pub fn jar_zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: 65_535u64,
+        max_archive_bytes: 512u64 * 1024u64 * 1024u64,
+        max_entry_bytes: 64u64 * 1024u64 * 1024u64,
+        max_inflated_bytes: 512u64 * 1024u64 * 1024u64,
+        max_inflate_bytes: 64u64 * 1024u64 * 1024u64,
+    }
+}
+
+priv fn extract_fabric_refs(
+    raw: [u8],
+    mut mod_ids: Vec<str>,
+    mut mixin_paths: Vec<str>,
+    mut aw_paths: Vec<str>,
+) {
+    let root = std.json.Cursor.new(raw)
+    let id_opt = root.opt_str("id") catch { std.json.Bad { .. } => .None }
+    if id_opt is .Some(mid) {
+        if !mid.is_empty() && !mod_ids.contains(mid) {
+            mod_ids.push(move mid)
+        }
+    }
+    let aw_opt = root.opt_str("accessWidener") catch { std.json.Bad { .. } => .None }
+    if aw_opt is .Some(aw) {
+        if !aw.is_empty() && !aw_paths.contains(aw) {
+            aw_paths.push(move aw)
+        }
+    }
+    let mx_opt = root.opt_field("mixins") catch { std.json.Bad { .. } => .None }
+    if mx_opt is .Some(mx_cur) {
+        let mk = mx_cur.kind() catch { std.json.Bad { .. } => .Null }
+        if mk is .Array {
+            let arr = mx_cur
+            loop {
+                let e_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(ec) = e_opt else { break }
+                let ek = ec.kind() catch { std.json.Bad { .. } => continue }
+                if ek is .Str {
+                    let s = ec.as_str() catch { std.json.Bad { .. } => continue }
+                    if !mixin_paths.contains(s) { mixin_paths.push(move s) }
+                } else if ek is .Object {
+                    let cfg = ec.opt_str("config") catch { std.json.Bad { .. } => .None }
+                    if cfg is .Some(cs) {
+                        if !mixin_paths.contains(cs) { mixin_paths.push(move cs) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn extract_toml_refs(
+    raw: [u8],
+    mut mod_ids: Vec<str>,
+    mut mixin_paths: Vec<str>,
+    mut at_paths: Vec<str>,
+) {
+    let doc = toml.parse_bytes(raw) catch { toml.Error { .. } => return }
+    if doc.get_array("mods") is .Some(marr) {
+        for mv in marr.view_of() {
+            if mv.get_str("modId") is .Some(mid) {
+                if !mid.is_empty() && !mod_ids.contains(mid) {
+                    mod_ids.push(move mid)
+                }
+            }
+        }
+    }
+    if doc.get_array("mixins") is .Some(marr) {
+        for mv in marr.view_of() {
+            if mv.get_str("config") is .Some(cfg) {
+                if !cfg.is_empty() && !mixin_paths.contains(cfg) {
+                    mixin_paths.push(move cfg)
+                }
+            }
+        }
+    }
+    if doc.get_array("accessTransformers") is .Some(atarr) {
+        for av in atarr.view_of() {
+            if av.get_str("file") is .Some(f) {
+                if !f.is_empty() && !at_paths.contains(f) {
+                    at_paths.push(move f)
+                }
+            }
+        }
+    }
+}
+
+priv fn is_root_mixin_json(path: str) -> bool {
+    if path.contains("/") {
+        return false
+    }
+    path.ends_with(".mixins.json") || path.ends_with(".mixin.json") || path == "mixins.json"
+}
+
+priv fn load_mod_jar_depth(
+    data: [u8],
+    side: MixinSide,
+    depth: u32,
+    max_depth: u32,
+    mut out: ModWeaveBundle,
+) fails { MetaError } {
+    let opts = jar_zip_options()
+    let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
+        err => fail .Zip { err }
+    }
+    let entries = archive.entries()
+    let path_to_idx: Map<str, u64> = Map.new()
+    for i in 0u64..entries.len() {
+        path_to_idx.insert(entries[i].path.clone(), i)
+    }
+
+    let mixin_paths: Vec<str> = []
+    let aw_paths: Vec<str> = []
+    let at_paths: Vec<str> = []
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = Vec.with_capacity(32_768u64)
+
+    // 1. Inspect loader descriptors & conventional paths
+    for i in 0u64..entries.len() {
+        let p = entries[i].path
+        if p == "fabric.mod.json" {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch { err => fail .Zip { err } }
+            extract_fabric_refs(buf.view_of(), mut out.mod_ids, mut mixin_paths, mut aw_paths)
+        } else if p == "META-INF/neoforge.mods.toml" || p == "META-INF/mods.toml" {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch { err => fail .Zip { err } }
+            extract_toml_refs(buf.view_of(), mut out.mod_ids, mut mixin_paths, mut at_paths)
+        } else if is_root_mixin_json(p) {
+            if !mixin_paths.contains(p) {
+                mixin_paths.push(p.clone())
+            }
+        } else if p.ends_with(".accesswidener") && !p.contains("/") {
+            if !aw_paths.contains(p) {
+                aw_paths.push(p.clone())
+            }
+        } else if p.starts_with("META-INF/accesstransformer") && p.ends_with(".cfg") {
+            if !at_paths.contains(p) {
+                at_paths.push(p.clone())
+            }
+        }
+    }
+
+    // 2. Parse Access Wideners
+    for awp in aw_paths.view_of() {
+        if path_to_idx.lookup(awp) is .Some(ei) {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(ei, opts, mut scratch, mut buf)? } catch { err => fail .Zip { err } }
+            parse_access_widener_into(buf.view_of(), awp, mut out.access_rules)?
+        }
+    }
+
+    // 3. Parse Access Transformers
+    for atp in at_paths.view_of() {
+        if path_to_idx.lookup(atp) is .Some(ei) {
+            buf.clear()
+            let _n = try { archive.bytes_at_into(ei, opts, mut scratch, mut buf)? } catch { err => fail .Zip { err } }
+            parse_access_transformer_into(buf.view_of(), atp, mut out.access_rules)?
+        }
+    }
+
+    // 4. Parse Mixin configs & their referenced Mixin classes
+    let seen_mixin_classes: Set<str> = Set.new()
+    for mxp in mixin_paths.view_of() {
+        let .Some(ei) = path_to_idx.lookup(mxp) else { continue }
+        buf.clear()
+        let _n = try { archive.bytes_at_into(ei, opts, mut scratch, mut buf)? } catch { err => fail .Zip { err } }
+        let cfg = parse_mixin_config(buf.view_of(), mxp) catch {
+            MetaError.Json { .. } => continue
+            err => fail err
+        }
+        let class_names = mixin_config_class_names(cfg, side)
+        for cn in class_names.view_of() {
+            if seen_mixin_classes.contains(cn) {
+                continue
+            }
+            let _ins = seen_mixin_classes.insert(cn.clone())
+            let class_path = "$cn.class"
+            let .Some(ci) = path_to_idx.lookup(class_path) else {
+                out.missing_mixin_classes += 1u64
+                continue
+            }
+            buf.clear()
+            let _cn = try { archive.bytes_at_into(ci, opts, mut scratch, mut buf)? } catch { err => fail .Zip { err } }
+            let cf = try { parse_class(buf.view_of())? } catch {
+                err => fail .Class { path: move class_path, err }
+            }
+            if extract_mixin_class_spec(cf) is .Some(spec) {
+                out.mixins.push(LoadedMixinEntry {
+                    config_path: mxp.clone(),
+                    spec: move spec,
+                    class_file: move cf,
+                })
+            }
+        }
+        out.mixin_configs.push(move cfg)
+    }
+
+    // 5. Recurse into nested Jar-in-Jar (`META-INF/jars/*.jar`)
+    if depth < max_depth {
+        for i in 0u64..entries.len() {
+            let p = entries[i].path
+            if p.starts_with("META-INF/jars/") && p.ends_with(".jar") {
+                out.nested_jar_count += 1u64
+                buf.clear()
+                let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch { err => fail .Zip { err } }
+                let nested_bytes = buf.slice(0u64, buf.len())
+                load_mod_jar_depth(nested_bytes.view_of(), side, depth + 1u32, max_depth, mut out)?
+            }
+        }
+    }
+}
+
+/// Load all Mixin configs, Mixin class specs, Access Wideners, and Access Transformers
+/// from a real mod `.jar` (including nested `META-INF/jars/*.jar`).
+pub fn load_mod_jar_bundle(data: [u8], label: str, side: MixinSide) -> ModWeaveBundle fails { MetaError } {
+    let out = ModWeaveBundle {
+        label: label.clone(),
+        mod_ids: [],
+        mixin_configs: [],
+        mixins: [],
+        access_rules: [],
+        missing_mixin_classes: 0u64,
+        nested_jar_count: 0u64,
+    }
+    load_mod_jar_depth(data, side, 0u32, 4u32, mut out)?
+    out
+}
+
+/// Read a mod `.jar` from disk and extract its weave bundle.
+pub fn load_mod_jar_file(path: str, side: MixinSide) -> ModWeaveBundle needs { std.sys.Fs } fails { MetaError } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        err => fail .Io { err }
+    }
+    load_mod_jar_bundle(raw.view_of(), path, side)?
+}

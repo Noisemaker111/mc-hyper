@@ -1,0 +1,274 @@
+/// Pure-Blood JVMS §4 Classfile Binary Serializer (`writer.blood`).
+///
+/// Emits valid JVM `.class` binary files from `ClassFile` IR:
+/// - Magic `0xCAFEBABE`, minor/major versions
+/// - Full constant pool (all 17 JVMS §4.4 tags, preserving exact MUTF-8 bytes & Long/Double 2-slot layout)
+/// - Access flags, `this_class`, `super_class`, `interfaces`
+/// - `fields` + attributes
+/// - `methods` + structured `Code` attributes (max_stack, max_locals, bytecode, exception_table, nested attrs)
+///   serialized in original attribute order
+/// - Class attributes (including updated `BootstrapMethods` when new entries were woven)
+///
+/// Guarantees lossless byte-for-byte round-trip (`write_class(parse_class(raw)) == raw`)
+/// on unmodified Java 1.1 through Java 25+ classfiles.
+namespace mixin
+
+priv fn serialize_code_payload(code: CodeAttr) -> Vec<u8> {
+    let est = 12u64 + code.bytecode.len() + code.exception_table.len() * 8u64 + 64u64
+    let buf = std.bytes.Bytes.with_capacity(est)
+    buf.push_u16_be(code.max_stack)
+    buf.push_u16_be(code.max_locals)
+    buf.push_u32_be(code.bytecode.len().to_u32())
+    buf.push_bytes(code.bytecode.view_of())
+    buf.push_u16_be(code.exception_table.len().to_u16())
+    for ex in code.exception_table.view_of() {
+        buf.push_u16_be(ex.start_pc)
+        buf.push_u16_be(ex.end_pc)
+        buf.push_u16_be(ex.handler_pc)
+        buf.push_u16_be(ex.catch_type)
+    }
+    buf.push_u16_be(code.attrs.len().to_u16())
+    for a in code.attrs.view_of() {
+        buf.push_u16_be(a.name_index)
+        buf.push_u32_be(a.data.len().to_u32())
+        buf.push_bytes(a.data.view_of())
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Serialize a `BootstrapMethods` attribute payload from structured `BootstrapMethod` entries.
+pub fn serialize_bootstrap_methods_payload(bsms: [BootstrapMethod]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(2u64 + bsms.len() * 8u64)
+    buf.push_u16_be(bsms.len().to_u16())
+    for b in bsms {
+        buf.push_u16_be(b.method_ref)
+        buf.push_u16_be(b.arguments.len().to_u16())
+        for arg in b.arguments.view_of() {
+            buf.push_u16_be(arg)
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+/// Sync `cf.bootstrap_methods` back into the `BootstrapMethods` `RawAttr` on `cf`.
+/// Call after appending new bootstrap methods during weaving.
+pub fn sync_bootstrap_methods_attr(mut cf: ClassFile) fails { ClassError } {
+    if cf.bootstrap_methods.is_empty() {
+        return
+    }
+    let payload = serialize_bootstrap_methods_payload(cf.bootstrap_methods.view_of())
+    let attrs = cf.attrs.view_of()
+    let found_idx: Option<u64> = .None
+    for i in 0u64..attrs.len() {
+        if attrs[i].name == "BootstrapMethods" {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    if found_idx is .Some(idx) {
+        let name_idx = cf.attrs.view_of()[idx].name_index
+        let _old = cf.attrs.replace(idx, RawAttr {
+            name_index: name_idx,
+            name: "BootstrapMethods",
+            data: move payload,
+        }) catch {
+            NotFound => RawAttr { name_index: 0u16, name: "", data: [] }
+        }
+    } else {
+        let name_idx = cp_add_utf8(mut cf.cp, "BootstrapMethods")?
+        cf.attrs.push(RawAttr {
+            name_index: name_idx,
+            name: "BootstrapMethods",
+            data: move payload,
+        })
+    }
+}
+
+/// Serialize a `ClassFile` into a JVMS §4 binary `.class` byte vector.
+pub fn write_class(cf: ClassFile) -> Vec<u8> fails { ClassError } {
+    if cf.cp.len() > 65_535u64 {
+        fail .CpOverflow { size: cf.cp.len() }
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+
+    // Header
+    out.push_u32_be(0xcafebabeu32)
+    out.push_u16_be(cf.minor_version)
+    out.push_u16_be(cf.major_version)
+
+    // Constant pool (slots 1..cp.len()-1)
+    let cp = cf.cp.view_of()
+    out.push_u16_be(cp.len().to_u16())
+    let i: u64 = 1u64
+    while i < cp.len() {
+        match cp[i] {
+            .Empty => {
+                i += 1u64
+            }
+            .Utf8 { raw_bytes, .. } => {
+                out.push_byte(CP_UTF8)
+                out.push_u16_be(raw_bytes.len().to_u16())
+                out.push_bytes(raw_bytes.view_of())
+                i += 1u64
+            }
+            .Integer { value } => {
+                out.push_byte(CP_INTEGER)
+                out.push_u32_be(value.to_u32())
+                i += 1u64
+            }
+            .Float { bits } => {
+                out.push_byte(CP_FLOAT)
+                out.push_u32_be(bits)
+                i += 1u64
+            }
+            .Long { value } => {
+                out.push_byte(CP_LONG)
+                out.push_u64_be(value.to_u64())
+                i += 2u64
+            }
+            .Double { bits } => {
+                out.push_byte(CP_DOUBLE)
+                out.push_u64_be(bits)
+                i += 2u64
+            }
+            .Class { name_index } => {
+                out.push_byte(CP_CLASS)
+                out.push_u16_be(name_index)
+                i += 1u64
+            }
+            .StringRef { string_index } => {
+                out.push_byte(CP_STRING)
+                out.push_u16_be(string_index)
+                i += 1u64
+            }
+            .Fieldref { class_index, name_and_type_index } => {
+                out.push_byte(CP_FIELDREF)
+                out.push_u16_be(class_index)
+                out.push_u16_be(name_and_type_index)
+                i += 1u64
+            }
+            .Methodref { class_index, name_and_type_index } => {
+                out.push_byte(CP_METHODREF)
+                out.push_u16_be(class_index)
+                out.push_u16_be(name_and_type_index)
+                i += 1u64
+            }
+            .InterfaceMethodref { class_index, name_and_type_index } => {
+                out.push_byte(CP_INTERFACE_METHODREF)
+                out.push_u16_be(class_index)
+                out.push_u16_be(name_and_type_index)
+                i += 1u64
+            }
+            .NameAndType { name_index, descriptor_index } => {
+                out.push_byte(CP_NAME_AND_TYPE)
+                out.push_u16_be(name_index)
+                out.push_u16_be(descriptor_index)
+                i += 1u64
+            }
+            .MethodHandle { reference_kind, reference_index } => {
+                out.push_byte(CP_METHOD_HANDLE)
+                out.push_byte(reference_kind)
+                out.push_u16_be(reference_index)
+                i += 1u64
+            }
+            .MethodType { descriptor_index } => {
+                out.push_byte(CP_METHOD_TYPE)
+                out.push_u16_be(descriptor_index)
+                i += 1u64
+            }
+            .Dynamic { bootstrap_method_attr_index, name_and_type_index } => {
+                out.push_byte(CP_DYNAMIC)
+                out.push_u16_be(bootstrap_method_attr_index)
+                out.push_u16_be(name_and_type_index)
+                i += 1u64
+            }
+            .InvokeDynamic { bootstrap_method_attr_index, name_and_type_index } => {
+                out.push_byte(CP_INVOKE_DYNAMIC)
+                out.push_u16_be(bootstrap_method_attr_index)
+                out.push_u16_be(name_and_type_index)
+                i += 1u64
+            }
+            .Module { name_index } => {
+                out.push_byte(CP_MODULE)
+                out.push_u16_be(name_index)
+                i += 1u64
+            }
+            .Package { name_index } => {
+                out.push_byte(CP_PACKAGE)
+                out.push_u16_be(name_index)
+                i += 1u64
+            }
+        }
+    }
+
+    // Class header & interfaces
+    out.push_u16_be(cf.access_flags)
+    out.push_u16_be(cf.this_class)
+    out.push_u16_be(cf.super_class)
+    out.push_u16_be(cf.interfaces.len().to_u16())
+    for ic in cf.interfaces.view_of() {
+        out.push_u16_be(ic)
+    }
+
+    // Fields
+    out.push_u16_be(cf.fields.len().to_u16())
+    for f in cf.fields.view_of() {
+        out.push_u16_be(f.access_flags)
+        out.push_u16_be(f.name_index)
+        out.push_u16_be(f.descriptor_index)
+        out.push_u16_be(f.attrs.len().to_u16())
+        for a in f.attrs.view_of() {
+            out.push_u16_be(a.name_index)
+            out.push_u32_be(a.data.len().to_u32())
+            out.push_bytes(a.data.view_of())
+        }
+    }
+
+    // Methods
+    out.push_u16_be(cf.methods.len().to_u16())
+    for m in cf.methods.view_of() {
+        out.push_u16_be(m.access_flags)
+        out.push_u16_be(m.name_index)
+        out.push_u16_be(m.descriptor_index)
+        // Check if Code already has a slot in m.attrs; if m.code is Some and no Code slot exists
+        // (e.g. a synthesized method), we still emit all attrs (synthesized methods include the Code placeholder).
+        out.push_u16_be(m.attrs.len().to_u16())
+        for a in m.attrs.view_of() {
+            if a.name == "Code" && m.code is .Some(c) {
+                let code_bytes = serialize_code_payload(c)
+                out.push_u16_be(a.name_index)
+                out.push_u32_be(code_bytes.len().to_u32())
+                out.push_bytes(code_bytes.view_of())
+            } else {
+                out.push_u16_be(a.name_index)
+                out.push_u32_be(a.data.len().to_u32())
+                out.push_bytes(a.data.view_of())
+            }
+        }
+    }
+
+    // Class attributes
+    out.push_u16_be(cf.attrs.len().to_u16())
+    for a in cf.attrs.view_of() {
+        out.push_u16_be(a.name_index)
+        out.push_u32_be(a.data.len().to_u32())
+        out.push_bytes(a.data.view_of())
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Compare two byte slices for exact byte-for-byte equality.
+/// Returns `.None` if identical, or `.Some(first_diff_offset)` if different.
+pub fn diff_bytes(a: [u8], b: [u8]) -> Option<u64> {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        if a[i] != b[i] {
+            return .Some(i)
+        }
+    }
+    if a.len() != b.len() {
+        return .Some(min_len)
+    }
+    .None
+}

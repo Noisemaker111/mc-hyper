@@ -1,0 +1,1207 @@
+/// Lossless pure-Blood JVMS §4 Classfile IR, parser, and constant-pool builder.
+///
+/// Preserves every constant-pool entry (all 17 JVMS tags, including exact MUTF-8 bytes),
+/// every class/field/method/Code attribute in original order for byte-for-byte round-trip,
+/// AND parses full recursive RuntimeVisible/RuntimeInvisible annotation trees (including
+/// nested `@At(...)` annotations inside `@Inject`).
+namespace mixin
+
+// ── Access flags (JVMS §4.1, §4.5, §4.6) ────────────────────────────────────
+
+pub const ACC_PUBLIC: u16 = 0x0001u16
+pub const ACC_PRIVATE: u16 = 0x0002u16
+pub const ACC_PROTECTED: u16 = 0x0004u16
+pub const ACC_STATIC: u16 = 0x0008u16
+pub const ACC_FINAL: u16 = 0x0010u16
+pub const ACC_SUPER: u16 = 0x0020u16
+pub const ACC_SYNCHRONIZED: u16 = 0x0020u16
+pub const ACC_VOLATILE: u16 = 0x0040u16
+pub const ACC_BRIDGE: u16 = 0x0040u16
+pub const ACC_TRANSIENT: u16 = 0x0080u16
+pub const ACC_VARARGS: u16 = 0x0080u16
+pub const ACC_NATIVE: u16 = 0x0100u16
+pub const ACC_INTERFACE: u16 = 0x0200u16
+pub const ACC_ABSTRACT: u16 = 0x0400u16
+pub const ACC_STRICT: u16 = 0x0800u16
+pub const ACC_SYNTHETIC: u16 = 0x1000u16
+pub const ACC_ANNOTATION: u16 = 0x2000u16
+pub const ACC_ENUM: u16 = 0x4000u16
+pub const ACC_MODULE: u16 = 0x8000u16
+
+// ── Constant pool tags (JVMS §4.4) ──────────────────────────────────────────
+
+pub const CP_UTF8: u8 = 1u8
+pub const CP_INTEGER: u8 = 3u8
+pub const CP_FLOAT: u8 = 4u8
+pub const CP_LONG: u8 = 5u8
+pub const CP_DOUBLE: u8 = 6u8
+pub const CP_CLASS: u8 = 7u8
+pub const CP_STRING: u8 = 8u8
+pub const CP_FIELDREF: u8 = 9u8
+pub const CP_METHODREF: u8 = 10u8
+pub const CP_INTERFACE_METHODREF: u8 = 11u8
+pub const CP_NAME_AND_TYPE: u8 = 12u8
+pub const CP_METHOD_HANDLE: u8 = 15u8
+pub const CP_METHOD_TYPE: u8 = 16u8
+pub const CP_DYNAMIC: u8 = 17u8
+pub const CP_INVOKE_DYNAMIC: u8 = 18u8
+pub const CP_MODULE: u8 = 19u8
+pub const CP_PACKAGE: u8 = 20u8
+
+// ── Error type ──────────────────────────────────────────────────────────────
+
+@derive(Eq, Show, Copy)
+pub enum ClassError {
+    BadMagic { found: u32 }
+    Truncated { offset: u64, needed: u64, len: u64 }
+    InvalidCpTag { index: u16, tag: u8 }
+    InvalidCpIndex { index: u16 }
+    InvalidCpKind { index: u16 }
+    InvalidUtf8 { index: u16 }
+    InvalidAnnotationTag { tag: u8 }
+    AttributeOverflow { offset: u64 }
+    CpOverflow { size: u64 }
+}
+
+// ── Constant pool & lossless classfile IR ───────────────────────────────────
+
+pub enum CpEntry {
+    /// Slot 0 and the second slot after Long/Double are unusable per JVMS §4.4.5.
+    Empty
+    Utf8 { text: str, raw_bytes: Vec<u8> }
+    Integer { value: i32 }
+    Float { bits: u32 }
+    Long { value: i64 }
+    Double { bits: u64 }
+    Class { name_index: u16 }
+    StringRef { string_index: u16 }
+    Fieldref { class_index: u16, name_and_type_index: u16 }
+    Methodref { class_index: u16, name_and_type_index: u16 }
+    InterfaceMethodref { class_index: u16, name_and_type_index: u16 }
+    NameAndType { name_index: u16, descriptor_index: u16 }
+    MethodHandle { reference_kind: u8, reference_index: u16 }
+    MethodType { descriptor_index: u16 }
+    Dynamic { bootstrap_method_attr_index: u16, name_and_type_index: u16 }
+    InvokeDynamic { bootstrap_method_attr_index: u16, name_and_type_index: u16 }
+    Module { name_index: u16 }
+    Package { name_index: u16 }
+}
+
+pub struct RawAttr {
+    pub name_index: u16
+    pub name: str
+    pub data: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ExceptionHandler {
+    pub start_pc: u16
+    pub end_pc: u16
+    pub handler_pc: u16
+    pub catch_type: u16
+}
+
+pub struct CodeAttr {
+    pub max_stack: u16
+    pub max_locals: u16
+    pub bytecode: Vec<u8>
+    pub exception_table: Vec<ExceptionHandler>
+    pub attrs: Vec<RawAttr>
+}
+
+pub struct AnnPair {
+    pub name: str
+    pub value: AnnVal
+}
+
+pub enum AnnVal {
+    Str { value: str }
+    Int { value: i32 }
+    Long { value: i64 }
+    Float { bits: u32 }
+    Double { bits: u64 }
+    Bool { value: bool }
+    EnumConst { type_desc: str, const_name: str }
+    ClassDesc { desc: str }
+    Nested { type_desc: str, pairs: Vec<AnnPair> }
+    Array { items: Vec<AnnVal> }
+}
+
+pub struct AnnotationNode {
+    pub type_desc: str
+    pub visible: bool
+    pub pairs: Vec<AnnPair>
+}
+
+pub struct BootstrapMethod {
+    pub method_ref: u16
+    pub arguments: Vec<u16>
+}
+
+pub struct FieldInfo {
+    pub access_flags: u16
+    pub name_index: u16
+    pub descriptor_index: u16
+    pub name: str
+    pub descriptor: str
+    pub attrs: Vec<RawAttr>
+    pub annotations: Vec<AnnotationNode>
+}
+
+pub struct MethodInfo {
+    pub access_flags: u16
+    pub name_index: u16
+    pub descriptor_index: u16
+    pub name: str
+    pub descriptor: str
+    pub code: Option<CodeAttr>
+    pub attrs: Vec<RawAttr>
+    pub annotations: Vec<AnnotationNode>
+}
+
+pub struct ClassFile {
+    pub minor_version: u16
+    pub major_version: u16
+    pub cp: Vec<CpEntry>
+    pub access_flags: u16
+    pub this_class: u16
+    pub super_class: u16
+    pub this_name: str
+    pub super_name: str
+    pub interfaces: Vec<u16>
+    pub interface_names: Vec<str>
+    pub fields: Vec<FieldInfo>
+    pub methods: Vec<MethodInfo>
+    pub attrs: Vec<RawAttr>
+    pub bootstrap_methods: Vec<BootstrapMethod>
+    pub annotations: Vec<AnnotationNode>
+}
+
+// ── Binary reader cursor ────────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct Reader {
+    pos: u64
+    len: u64
+}
+
+priv fn read_u8(data: [u8], mut r: Reader) -> u8 fails { ClassError } {
+    if r.pos >= r.len {
+        fail .Truncated { offset: r.pos, needed: 1u64, len: r.len }
+    }
+    let b = data[r.pos]
+    r.pos += 1u64
+    b
+}
+
+priv fn read_u16(data: [u8], mut r: Reader) -> u16 fails { ClassError } {
+    if r.pos + 2u64 > r.len {
+        fail .Truncated { offset: r.pos, needed: 2u64, len: r.len }
+    }
+    let b0 = data[r.pos].to_u16()
+    let b1 = data[r.pos + 1u64].to_u16()
+    r.pos += 2u64
+    let res: u16 = (b0 << 8u16) | b1
+    res
+}
+
+priv fn read_u32(data: [u8], mut r: Reader) -> u32 fails { ClassError } {
+    if r.pos + 4u64 > r.len {
+        fail .Truncated { offset: r.pos, needed: 4u64, len: r.len }
+    }
+    let b0 = data[r.pos].to_u32()
+    let b1 = data[r.pos + 1u64].to_u32()
+    let b2 = data[r.pos + 2u64].to_u32()
+    let b3 = data[r.pos + 3u64].to_u32()
+    r.pos += 4u64
+    let res: u32 = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+    res
+}
+
+priv fn read_u64(data: [u8], mut r: Reader) -> u64 fails { ClassError } {
+    let hi = read_u32(data, mut r)?.to_u64()
+    let lo = read_u32(data, mut r)?.to_u64()
+    (hi << 32u64) | lo
+}
+
+priv fn read_vec(data: [u8], mut r: Reader, n: u64) -> Vec<u8> fails { ClassError } {
+    if r.pos + n > r.len {
+        fail .Truncated { offset: r.pos, needed: n, len: r.len }
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let end = r.pos + n
+    let i: u64 = r.pos
+    while i < end {
+        out.push(data[i])
+        i += 1u64
+    }
+    r.pos = end
+    out
+}
+
+// ── Java Modified UTF-8 codec (JVMS §4.4.7) ────────────────────────────────
+
+/// Decode Java Modified UTF-8 (MUTF-8) into standard UTF-8 `str`.
+pub fn decode_mutf8(bytes: [u8], cp_index: u16) -> str fails { ClassError } {
+    let n = bytes.len()
+    let pure_ascii = for i in 0u64..n {
+        let b = bytes[i]
+        if b == 0u8 || b >= 0x80u8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if pure_ascii {
+        return try { std.text.from_utf8_slice(bytes)? } catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { index: cp_index }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            out.push_byte(b0)
+            i += 1u64
+        } else if (b0 & 0xe0u8) == 0xc0u8 && i + 1u64 < n {
+            let b1 = bytes[i + 1u64]
+            if b0 == 0xc0u8 && b1 == 0x80u8 {
+                out.push_byte(0u8)
+            } else if (b1 & 0xc0u8) == 0x80u8 {
+                let cp: u32 = ((b0 & 0x1fu8).to_u32() << 6u32) | (b1 & 0x3fu8).to_u32()
+                if cp < 0x80u32 {
+                    out.push_byte(cp.to_u8())
+                } else {
+                    out.push_byte(b0)
+                    out.push_byte(b1)
+                }
+            } else {
+                out.push_byte(0xefu8)
+                out.push_byte(0xbfu8)
+                out.push_byte(0xbdu8)
+            }
+            i += 2u64
+        } else if (b0 & 0xf0u8) == 0xe0u8 && i + 2u64 < n {
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            if (b1 & 0xc0u8) == 0x80u8 && (b2 & 0xc0u8) == 0x80u8 {
+                let c1: u32 = ((b0 & 0x0fu8).to_u32() << 12u32)
+                    | ((b1 & 0x3fu8).to_u32() << 6u32)
+                    | (b2 & 0x3fu8).to_u32()
+                if c1 >= 0xd800u32 && c1 <= 0xdbffu32 && i + 5u64 < n {
+                    let b3 = bytes[i + 3u64]
+                    let b4 = bytes[i + 4u64]
+                    let b5 = bytes[i + 5u64]
+                    if b3 == 0xedu8 && (b4 & 0xf0u8) == 0xb0u8 && (b5 & 0xc0u8) == 0x80u8 {
+                        let c2: u32 = ((b3 & 0x0fu8).to_u32() << 12u32)
+                            | ((b4 & 0x3fu8).to_u32() << 6u32)
+                            | (b5 & 0x3fu8).to_u32()
+                        let scalar: u32 = 0x10000u32 + ((c1 - 0xd800u32) << 10u32) + (c2 - 0xdc00u32)
+                        out.push_byte((0xf0u32 | ((scalar >> 18u32) & 0x07u32)).to_u8())
+                        out.push_byte((0x80u32 | ((scalar >> 12u32) & 0x3fu32)).to_u8())
+                        out.push_byte((0x80u32 | ((scalar >> 6u32) & 0x3fu32)).to_u8())
+                        out.push_byte((0x80u32 | (scalar & 0x3fu32)).to_u8())
+                        i += 6u64
+                    } else {
+                        out.push_byte(0xefu8)
+                        out.push_byte(0xbfu8)
+                        out.push_byte(0xbdu8)
+                        i += 3u64
+                    }
+                } else if c1 >= 0xd800u32 && c1 <= 0xdfffu32 {
+                    out.push_byte(0xefu8)
+                    out.push_byte(0xbfu8)
+                    out.push_byte(0xbdu8)
+                    i += 3u64
+                } else if c1 < 0x80u32 {
+                    out.push_byte(c1.to_u8())
+                    i += 3u64
+                } else if c1 < 0x800u32 {
+                    out.push_byte((0xc0u32 | (c1 >> 6u32)).to_u8())
+                    out.push_byte((0x80u32 | (c1 & 0x3fu32)).to_u8())
+                    i += 3u64
+                } else {
+                    out.push_byte(b0)
+                    out.push_byte(b1)
+                    out.push_byte(b2)
+                    i += 3u64
+                }
+            } else {
+                out.push_byte(0xefu8)
+                out.push_byte(0xbfu8)
+                out.push_byte(0xbdu8)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(0xefu8)
+            out.push_byte(0xbfu8)
+            out.push_byte(0xbdu8)
+            i += 1u64
+        }
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { index: cp_index }
+    }
+}
+
+/// Encode standard UTF-8 `str` into Java Modified UTF-8 (MUTF-8) bytes (JVMS §4.4.7).
+/// Maps U+0000 -> `0xC0 0x80`, and U+10000..U+10FFFF -> 6-byte CESU-8 surrogate pair.
+pub fn encode_mutf8(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let bytes = raw.view_of()
+    let n = bytes.len()
+    let pure_ascii = for i in 0u64..n {
+        let b = bytes[i]
+        if b == 0u8 || b >= 0x80u8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if pure_ascii {
+        return raw
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = bytes[i]
+        if b0 == 0u8 {
+            out.push(0xc0u8)
+            out.push(0x80u8)
+            i += 1u64
+        } else if b0 < 0x80u8 {
+            out.push(b0)
+            i += 1u64
+        } else if (b0 & 0xe0u8) == 0xc0u8 && i + 1u64 < n {
+            out.push(b0)
+            out.push(bytes[i + 1u64])
+            i += 2u64
+        } else if (b0 & 0xf0u8) == 0xe0u8 && i + 2u64 < n {
+            out.push(b0)
+            out.push(bytes[i + 1u64])
+            out.push(bytes[i + 2u64])
+            i += 3u64
+        } else if (b0 & 0xf8u8) == 0xf0u8 && i + 3u64 < n {
+            let b1 = bytes[i + 1u64]
+            let b2 = bytes[i + 2u64]
+            let b3 = bytes[i + 3u64]
+            let scalar: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b1 & 0x3fu8).to_u32() << 12u32)
+                | ((b2 & 0x3fu8).to_u32() << 6u32)
+                | (b3 & 0x3fu8).to_u32()
+            let adj = scalar - 0x10000u32
+            let hi: u32 = 0xd800u32 + (adj >> 10u32)
+            let lo: u32 = 0xdc00u32 + (adj & 0x3ffu32)
+            out.push((0xe0u32 | (hi >> 12u32)).to_u8())
+            out.push((0x80u32 | ((hi >> 6u32) & 0x3fu32)).to_u8())
+            out.push((0x80u32 | (hi & 0x3fu32)).to_u8())
+            out.push((0xe0u32 | (lo >> 12u32)).to_u8())
+            out.push((0x80u32 | ((lo >> 6u32) & 0x3fu32)).to_u8())
+            out.push((0x80u32 | (lo & 0x3fu32)).to_u8())
+            i += 4u64
+        } else {
+            out.push(b0)
+            i += 1u64
+        }
+    }
+    out
+}
+
+// ── Constant pool lookups ───────────────────────────────────────────────────
+
+pub fn cp_utf8(cp: [CpEntry], index: u16) -> str fails { ClassError } {
+    let idx = index.to_u64()
+    if idx == 0u64 || idx >= cp.len() {
+        fail .InvalidCpIndex { index }
+    }
+    match cp[idx] {
+        .Utf8 { text, .. } => text.clone()
+        _ => fail .InvalidCpKind { index }
+    }
+}
+
+pub fn cp_class_name(cp: [CpEntry], index: u16) -> str fails { ClassError } {
+    let idx = index.to_u64()
+    if idx == 0u64 || idx >= cp.len() {
+        fail .InvalidCpIndex { index }
+    }
+    match cp[idx] {
+        .Class { name_index } => cp_utf8(cp, name_index)?
+        _ => fail .InvalidCpKind { index }
+    }
+}
+
+pub fn cp_name_and_type(cp: [CpEntry], index: u16) -> (str, str) fails { ClassError } {
+    let idx = index.to_u64()
+    if idx == 0u64 || idx >= cp.len() {
+        fail .InvalidCpIndex { index }
+    }
+    match cp[idx] {
+        .NameAndType { name_index, descriptor_index } => {
+            let name = cp_utf8(cp, name_index)?
+            let desc = cp_utf8(cp, descriptor_index)?
+            (name, desc)
+        }
+        _ => fail .InvalidCpKind { index }
+    }
+}
+
+priv fn cp_member_ref(cp: [CpEntry], index: u16) -> (str, str, str) fails { ClassError } {
+    let idx = index.to_u64()
+    if idx == 0u64 || idx >= cp.len() {
+        fail .InvalidCpIndex { index }
+    }
+    let pair: (u16, u16) = match cp[idx] {
+        .Fieldref { class_index, name_and_type_index } => (class_index, name_and_type_index)
+        .Methodref { class_index, name_and_type_index } => (class_index, name_and_type_index)
+        .InterfaceMethodref { class_index, name_and_type_index } => (class_index, name_and_type_index)
+        _ => fail .InvalidCpKind { index }
+    }
+    let owner = cp_class_name(cp, pair.0)?
+    let nt = cp_name_and_type(cp, pair.1)?
+    (owner, nt.0, nt.1)
+}
+
+// ── Constant pool mutating builder (deduplicating) ──────────────────────────
+
+priv fn ensure_cp_room(cp: [CpEntry], slots: u64) fails { ClassError } {
+    if cp.len() + slots > 65_535u64 {
+        fail .CpOverflow { size: cp.len() + slots }
+    }
+}
+
+pub fn cp_add_utf8(mut cp: Vec<CpEntry>, text: str) -> u16 fails { ClassError } {
+    let view = cp.view_of()
+    for i in 1u64..view.len() {
+        if view[i] is .Utf8 { text: t, .. } {
+            if t == text {
+                return i.to_u16()
+            }
+        }
+    }
+    ensure_cp_room(cp.view_of(), 1u64)?
+    let idx = cp.len().to_u16()
+    let raw = encode_mutf8(text)
+    cp.push(.Utf8 { text: text.clone(), raw_bytes: move raw })
+    idx
+}
+
+pub fn cp_add_integer(mut cp: Vec<CpEntry>, value: i32) -> u16 fails { ClassError } {
+    let view = cp.view_of()
+    for i in 1u64..view.len() {
+        if view[i] is .Integer { value: v } {
+            if v == value {
+                return i.to_u16()
+            }
+        }
+    }
+    ensure_cp_room(cp.view_of(), 1u64)?
+    let idx = cp.len().to_u16()
+    cp.push(.Integer { value })
+    idx
+}
+
+pub fn cp_add_float(mut cp: Vec<CpEntry>, bits: u32) -> u16 fails { ClassError } {
+    let view = cp.view_of()
+    for i in 1u64..view.len() {
+        if view[i] is .Float { bits: b } {
+            if b == bits {
+                return i.to_u16()
+            }
+        }
+    }
+    ensure_cp_room(cp.view_of(), 1u64)?
+    let idx = cp.len().to_u16()
+    cp.push(.Float { bits })
+    idx
+}
+
+pub fn cp_add_long(mut cp: Vec<CpEntry>, value: i64) -> u16 fails { ClassError } {
+    let view = cp.view_of()
+    for i in 1u64..view.len() {
+        if view[i] is .Long { value: v } {
+            if v == value {
+                return i.to_u16()
+            }
+        }
+    }
+    ensure_cp_room(cp.view_of(), 2u64)?
+    let idx = cp.len().to_u16()
+    cp.push(.Long { value })
+    cp.push(.Empty)
+    idx
+}
+
+pub fn cp_add_double(mut cp: Vec<CpEntry>, bits: u64) -> u16 fails { ClassError } {
+    let view = cp.view_of()
+    for i in 1u64..view.len() {
+        if view[i] is .Double { bits: b } {
+            if b == bits {
+                return i.to_u16()
+            }
+        }
+    }
+    ensure_cp_room(cp.view_of(), 2u64)?
+    let idx = cp.len().to_u16()
+    cp.push(.Double { bits })
+    cp.push(.Empty)
+    idx
+}
+
+pub fn cp_add_class(mut cp: Vec<CpEntry>, internal_name: str) -> u16 fails { ClassError } {
+    let name_idx = cp_add_utf8(mut cp, internal_name)?
+    let view = cp.view_of()
+    for i in 1u64..view.len() {
+        if view[i] is .Class { name_index } {
+            if name_index == name_idx {
+                return i.to_u16()
+            }
+        }
+    }
+    ensure_cp_room(cp.view_of(), 1u64)?
+    let idx = cp.len().to_u16()
+    cp.push(.Class { name_index: name_idx })
+    idx
+}
+
+pub fn cp_add_string(mut cp: Vec<CpEntry>, text: str) -> u16 fails { ClassError } {
+    let str_idx = cp_add_utf8(mut cp, text)?
+    let view = cp.view_of()
+    for i in 1u64..view.len() {
+        if view[i] is .StringRef { string_index } {
+            if string_index == str_idx {
+                return i.to_u16()
+            }
+        }
+    }
+    ensure_cp_room(cp.view_of(), 1u64)?
+    let idx = cp.len().to_u16()
+    cp.push(.StringRef { string_index: str_idx })
+    idx
+}
+
+pub fn cp_add_name_and_type(mut cp: Vec<CpEntry>, name: str, descriptor: str) -> u16 fails { ClassError } {
+    let name_idx = cp_add_utf8(mut cp, name)?
+    let desc_idx = cp_add_utf8(mut cp, descriptor)?
+    let view = cp.view_of()
+    for i in 1u64..view.len() {
+        if view[i] is .NameAndType { name_index, descriptor_index } {
+            if name_index == name_idx && descriptor_index == desc_idx {
+                return i.to_u16()
+            }
+        }
+    }
+    ensure_cp_room(cp.view_of(), 1u64)?
+    let idx = cp.len().to_u16()
+    cp.push(.NameAndType { name_index: name_idx, descriptor_index: desc_idx })
+    idx
+}
+
+pub fn cp_add_fieldref(mut cp: Vec<CpEntry>, owner: str, name: str, descriptor: str) -> u16 fails { ClassError } {
+    let cls_idx = cp_add_class(mut cp, owner)?
+    let nt_idx = cp_add_name_and_type(mut cp, name, descriptor)?
+    let view = cp.view_of()
+    for i in 1u64..view.len() {
+        if view[i] is .Fieldref { class_index, name_and_type_index } {
+            if class_index == cls_idx && name_and_type_index == nt_idx {
+                return i.to_u16()
+            }
+        }
+    }
+    ensure_cp_room(cp.view_of(), 1u64)?
+    let idx = cp.len().to_u16()
+    cp.push(.Fieldref { class_index: cls_idx, name_and_type_index: nt_idx })
+    idx
+}
+
+pub fn cp_add_methodref(mut cp: Vec<CpEntry>, owner: str, name: str, descriptor: str) -> u16 fails { ClassError } {
+    let cls_idx = cp_add_class(mut cp, owner)?
+    let nt_idx = cp_add_name_and_type(mut cp, name, descriptor)?
+    let view = cp.view_of()
+    for i in 1u64..view.len() {
+        if view[i] is .Methodref { class_index, name_and_type_index } {
+            if class_index == cls_idx && name_and_type_index == nt_idx {
+                return i.to_u16()
+            }
+        }
+    }
+    ensure_cp_room(cp.view_of(), 1u64)?
+    let idx = cp.len().to_u16()
+    cp.push(.Methodref { class_index: cls_idx, name_and_type_index: nt_idx })
+    idx
+}
+
+pub fn cp_add_interface_methodref(mut cp: Vec<CpEntry>, owner: str, name: str, descriptor: str) -> u16 fails { ClassError } {
+    let cls_idx = cp_add_class(mut cp, owner)?
+    let nt_idx = cp_add_name_and_type(mut cp, name, descriptor)?
+    let view = cp.view_of()
+    for i in 1u64..view.len() {
+        if view[i] is .InterfaceMethodref { class_index, name_and_type_index } {
+            if class_index == cls_idx && name_and_type_index == nt_idx {
+                return i.to_u16()
+            }
+        }
+    }
+    ensure_cp_room(cp.view_of(), 1u64)?
+    let idx = cp.len().to_u16()
+    cp.push(.InterfaceMethodref { class_index: cls_idx, name_and_type_index: nt_idx })
+    idx
+}
+
+pub fn cp_add_method_handle(mut cp: Vec<CpEntry>, reference_kind: u8, reference_index: u16) -> u16 fails { ClassError } {
+    let view = cp.view_of()
+    for i in 1u64..view.len() {
+        if view[i] is .MethodHandle { reference_kind: rk, reference_index: ri } {
+            if rk == reference_kind && ri == reference_index {
+                return i.to_u16()
+            }
+        }
+    }
+    ensure_cp_room(cp.view_of(), 1u64)?
+    let idx = cp.len().to_u16()
+    cp.push(.MethodHandle { reference_kind, reference_index })
+    idx
+}
+
+pub fn cp_add_method_type(mut cp: Vec<CpEntry>, descriptor: str) -> u16 fails { ClassError } {
+    let desc_idx = cp_add_utf8(mut cp, descriptor)?
+    let view = cp.view_of()
+    for i in 1u64..view.len() {
+        if view[i] is .MethodType { descriptor_index } {
+            if descriptor_index == desc_idx {
+                return i.to_u16()
+            }
+        }
+    }
+    ensure_cp_room(cp.view_of(), 1u64)?
+    let idx = cp.len().to_u16()
+    cp.push(.MethodType { descriptor_index: desc_idx })
+    idx
+}
+
+pub fn cp_add_invoke_dynamic(mut cp: Vec<CpEntry>, bsm_idx: u16, name: str, descriptor: str) -> u16 fails { ClassError } {
+    let nt_idx = cp_add_name_and_type(mut cp, name, descriptor)?
+    let view = cp.view_of()
+    for i in 1u64..view.len() {
+        if view[i] is .InvokeDynamic { bootstrap_method_attr_index, name_and_type_index } {
+            if bootstrap_method_attr_index == bsm_idx && name_and_type_index == nt_idx {
+                return i.to_u16()
+            }
+        }
+    }
+    ensure_cp_room(cp.view_of(), 1u64)?
+    let idx = cp.len().to_u16()
+    cp.push(.InvokeDynamic { bootstrap_method_attr_index: bsm_idx, name_and_type_index: nt_idx })
+    idx
+}
+
+pub fn cp_add_dynamic(mut cp: Vec<CpEntry>, bsm_idx: u16, name: str, descriptor: str) -> u16 fails { ClassError } {
+    let nt_idx = cp_add_name_and_type(mut cp, name, descriptor)?
+    let view = cp.view_of()
+    for i in 1u64..view.len() {
+        if view[i] is .Dynamic { bootstrap_method_attr_index, name_and_type_index } {
+            if bootstrap_method_attr_index == bsm_idx && name_and_type_index == nt_idx {
+                return i.to_u16()
+            }
+        }
+    }
+    ensure_cp_room(cp.view_of(), 1u64)?
+    let idx = cp.len().to_u16()
+    cp.push(.Dynamic { bootstrap_method_attr_index: bsm_idx, name_and_type_index: nt_idx })
+    idx
+}
+
+// ── Full recursive annotation parser (JVMS §4.7.16) ─────────────────────────
+
+priv fn parse_element_value(data: [u8], mut r: Reader, cp: [CpEntry], depth: u32) -> AnnVal fails { ClassError } {
+    if depth > 64u32 {
+        fail .AttributeOverflow { offset: r.pos }
+    }
+    let tag = read_u8(data, mut r)?
+    match tag {
+        115u8 => {
+            // 's' -> String
+            let ci = read_u16(data, mut r)?
+            let s = cp_utf8(cp, ci)?
+            .Str { value: move s }
+        }
+        90u8 => {
+            // 'Z' -> boolean (Integer 0 or 1)
+            let ci = read_u16(data, mut r)?
+            let idx = ci.to_u64()
+            if idx == 0u64 || idx >= cp.len() {
+                fail .InvalidCpIndex { index: ci }
+            }
+            match cp[idx] {
+                .Integer { value } => .Bool { value: value != 0i32 }
+                _ => fail .InvalidCpKind { index: ci }
+            }
+        }
+        66u8 | 67u8 | 73u8 | 83u8 => {
+            // 'B', 'C', 'I', 'S' -> Integer
+            let ci = read_u16(data, mut r)?
+            let idx = ci.to_u64()
+            if idx == 0u64 || idx >= cp.len() {
+                fail .InvalidCpIndex { index: ci }
+            }
+            match cp[idx] {
+                .Integer { value } => .Int { value }
+                _ => fail .InvalidCpKind { index: ci }
+            }
+        }
+        74u8 => {
+            // 'J' -> Long
+            let ci = read_u16(data, mut r)?
+            let idx = ci.to_u64()
+            if idx == 0u64 || idx >= cp.len() {
+                fail .InvalidCpIndex { index: ci }
+            }
+            match cp[idx] {
+                .Long { value } => .Long { value }
+                _ => fail .InvalidCpKind { index: ci }
+            }
+        }
+        70u8 => {
+            // 'F' -> Float
+            let ci = read_u16(data, mut r)?
+            let idx = ci.to_u64()
+            if idx == 0u64 || idx >= cp.len() {
+                fail .InvalidCpIndex { index: ci }
+            }
+            match cp[idx] {
+                .Float { bits } => .Float { bits }
+                _ => fail .InvalidCpKind { index: ci }
+            }
+        }
+        68u8 => {
+            // 'D' -> Double
+            let ci = read_u16(data, mut r)?
+            let idx = ci.to_u64()
+            if idx == 0u64 || idx >= cp.len() {
+                fail .InvalidCpIndex { index: ci }
+            }
+            match cp[idx] {
+                .Double { bits } => .Double { bits }
+                _ => fail .InvalidCpKind { index: ci }
+            }
+        }
+        101u8 => {
+            // 'e' -> enum_const_value
+            let type_idx = read_u16(data, mut r)?
+            let const_idx = read_u16(data, mut r)?
+            let td = cp_utf8(cp, type_idx)?
+            let cn = cp_utf8(cp, const_idx)?
+            .EnumConst { type_desc: move td, const_name: move cn }
+        }
+        99u8 => {
+            // 'c' -> class_info_index
+            let ci = read_u16(data, mut r)?
+            let desc = cp_utf8(cp, ci)?
+            .ClassDesc { desc: move desc }
+        }
+        64u8 => {
+            // '@' -> nested annotation
+            let type_idx = read_u16(data, mut r)?
+            let num_pairs = read_u16(data, mut r)?.to_u64()
+            let td = cp_utf8(cp, type_idx)?
+            let pairs: Vec<AnnPair> = Vec.with_capacity(num_pairs)
+            for _ in 0u64..num_pairs {
+                let nidx = read_u16(data, mut r)?
+                let ename = cp_utf8(cp, nidx)?
+                let eval = parse_element_value(data, mut r, cp, depth + 1u32)?
+                pairs.push(AnnPair { name: move ename, value: move eval })
+            }
+            .Nested { type_desc: move td, pairs: move pairs }
+        }
+        91u8 => {
+            // '[' -> array_value
+            let count = read_u16(data, mut r)?.to_u64()
+            let items: Vec<AnnVal> = Vec.with_capacity(count)
+            for _ in 0u64..count {
+                let v = parse_element_value(data, mut r, cp, depth + 1u32)?
+                items.push(move v)
+            }
+            .Array { items: move items }
+        }
+        _ => fail .InvalidAnnotationTag { tag }
+    }
+}
+
+priv fn parse_single_annotation(data: [u8], mut r: Reader, cp: [CpEntry], visible: bool) -> AnnotationNode fails { ClassError } {
+    let type_index = read_u16(data, mut r)?
+    let num_pairs = read_u16(data, mut r)?.to_u64()
+    let type_desc = cp_utf8(cp, type_index)?
+    let pairs: Vec<AnnPair> = Vec.with_capacity(num_pairs)
+    for _ in 0u64..num_pairs {
+        let name_idx = read_u16(data, mut r)?
+        let ename = cp_utf8(cp, name_idx)?
+        let eval = parse_element_value(data, mut r, cp, 0u32)?
+        pairs.push(AnnPair { name: move ename, value: move eval })
+    }
+    AnnotationNode {
+        type_desc: move type_desc,
+        visible,
+        pairs: move pairs,
+    }
+}
+
+priv fn parse_annotations_bytes(attr_data: [u8], cp: [CpEntry], visible: bool, mut out: Vec<AnnotationNode>) fails { ClassError } {
+    let r = Reader { pos: 0u64, len: attr_data.len() }
+    let count = read_u16(attr_data, mut r)?.to_u64()
+    for _ in 0u64..count {
+        let ann = parse_single_annotation(attr_data, mut r, cp, visible)?
+        out.push(move ann)
+    }
+}
+
+// ── Code attribute parser (JVMS §4.7.3) ─────────────────────────────────────
+
+priv fn parse_code_attr(data: [u8], mut r: Reader, cp: [CpEntry], end_pos: u64) -> CodeAttr fails { ClassError } {
+    let max_stack = read_u16(data, mut r)?
+    let max_locals = read_u16(data, mut r)?
+    let code_len = read_u32(data, mut r)?.to_u64()
+    if r.pos + code_len > end_pos {
+        fail .AttributeOverflow { offset: r.pos }
+    }
+    let bytecode = read_vec(data, mut r, code_len)?
+    let ex_len = read_u16(data, mut r)?.to_u64()
+    let exception_table: Vec<ExceptionHandler> = Vec.with_capacity(ex_len)
+    for _ in 0u64..ex_len {
+        let start_pc = read_u16(data, mut r)?
+        let end_pc = read_u16(data, mut r)?
+        let handler_pc = read_u16(data, mut r)?
+        let catch_type = read_u16(data, mut r)?
+        exception_table.push(ExceptionHandler { start_pc, end_pc, handler_pc, catch_type })
+    }
+    let nested_count = read_u16(data, mut r)?.to_u64()
+    let attrs: Vec<RawAttr> = Vec.with_capacity(nested_count)
+    for _ in 0u64..nested_count {
+        let aname_idx = read_u16(data, mut r)?
+        let alen = read_u32(data, mut r)?.to_u64()
+        if r.pos + alen > end_pos {
+            fail .AttributeOverflow { offset: r.pos }
+        }
+        let aname = cp_utf8(cp, aname_idx)?
+        let adata = read_vec(data, mut r, alen)?
+        attrs.push(RawAttr { name_index: aname_idx, name: move aname, data: move adata })
+    }
+    r.pos = end_pos
+    CodeAttr {
+        max_stack,
+        max_locals,
+        bytecode: move bytecode,
+        exception_table: move exception_table,
+        attrs: move attrs,
+    }
+}
+
+priv fn parse_bootstrap_methods(attr_data: [u8], mut out: Vec<BootstrapMethod>) fails { ClassError } {
+    let r = Reader { pos: 0u64, len: attr_data.len() }
+    let bcount = read_u16(attr_data, mut r)?.to_u64()
+    for _ in 0u64..bcount {
+        let mref = read_u16(attr_data, mut r)?
+        let argc = read_u16(attr_data, mut r)?.to_u64()
+        let args: Vec<u16> = Vec.with_capacity(argc)
+        for _ in 0u64..argc {
+            args.push(read_u16(attr_data, mut r)?)
+        }
+        out.push(BootstrapMethod { method_ref: mref, arguments: move args })
+    }
+}
+
+// ── Top-level lossless classfile parser (JVMS §4.1) ─────────────────────────
+
+/// Parse a complete Java `.class` file losslessly (preserving every attribute & MUTF-8 byte).
+pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
+    let r = Reader { pos: 0u64, len: data.len() }
+    let magic = read_u32(data, mut r)?
+    if magic != 0xcafebabeu32 {
+        fail .BadMagic { found: magic }
+    }
+    let minor_version = read_u16(data, mut r)?
+    let major_version = read_u16(data, mut r)?
+    let cp_count = read_u16(data, mut r)?.to_u64()
+    let cp: Vec<CpEntry> = Vec.with_capacity(cp_count)
+    cp.push(.Empty)
+
+    let i: u64 = 1u64
+    while i < cp_count {
+        let tag = read_u8(data, mut r)?
+        match tag {
+            1u8 => {
+                let slen = read_u16(data, mut r)?.to_u64()
+                let raw_bytes = read_vec(data, mut r, slen)?
+                let text = decode_mutf8(raw_bytes.view_of(), i.to_u16())?
+                cp.push(.Utf8 { text: move text, raw_bytes: move raw_bytes })
+                i += 1u64
+            }
+            3u8 => {
+                let raw = read_u32(data, mut r)?
+                cp.push(.Integer { value: raw.to_i32() })
+                i += 1u64
+            }
+            4u8 => {
+                let bits = read_u32(data, mut r)?
+                cp.push(.Float { bits })
+                i += 1u64
+            }
+            5u8 => {
+                let raw = read_u64(data, mut r)?
+                cp.push(.Long { value: raw.to_i64() })
+                cp.push(.Empty)
+                i += 2u64
+            }
+            6u8 => {
+                let bits = read_u64(data, mut r)?
+                cp.push(.Double { bits })
+                cp.push(.Empty)
+                i += 2u64
+            }
+            7u8 => {
+                let name_index = read_u16(data, mut r)?
+                cp.push(.Class { name_index })
+                i += 1u64
+            }
+            8u8 => {
+                let string_index = read_u16(data, mut r)?
+                cp.push(.StringRef { string_index })
+                i += 1u64
+            }
+            9u8 => {
+                let class_index = read_u16(data, mut r)?
+                let name_and_type_index = read_u16(data, mut r)?
+                cp.push(.Fieldref { class_index, name_and_type_index })
+                i += 1u64
+            }
+            10u8 => {
+                let class_index = read_u16(data, mut r)?
+                let name_and_type_index = read_u16(data, mut r)?
+                cp.push(.Methodref { class_index, name_and_type_index })
+                i += 1u64
+            }
+            11u8 => {
+                let class_index = read_u16(data, mut r)?
+                let name_and_type_index = read_u16(data, mut r)?
+                cp.push(.InterfaceMethodref { class_index, name_and_type_index })
+                i += 1u64
+            }
+            12u8 => {
+                let name_index = read_u16(data, mut r)?
+                let descriptor_index = read_u16(data, mut r)?
+                cp.push(.NameAndType { name_index, descriptor_index })
+                i += 1u64
+            }
+            15u8 => {
+                let reference_kind = read_u8(data, mut r)?
+                let reference_index = read_u16(data, mut r)?
+                cp.push(.MethodHandle { reference_kind, reference_index })
+                i += 1u64
+            }
+            16u8 => {
+                let descriptor_index = read_u16(data, mut r)?
+                cp.push(.MethodType { descriptor_index })
+                i += 1u64
+            }
+            17u8 => {
+                let bootstrap_method_attr_index = read_u16(data, mut r)?
+                let name_and_type_index = read_u16(data, mut r)?
+                cp.push(.Dynamic { bootstrap_method_attr_index, name_and_type_index })
+                i += 1u64
+            }
+            18u8 => {
+                let bootstrap_method_attr_index = read_u16(data, mut r)?
+                let name_and_type_index = read_u16(data, mut r)?
+                cp.push(.InvokeDynamic { bootstrap_method_attr_index, name_and_type_index })
+                i += 1u64
+            }
+            19u8 => {
+                let name_index = read_u16(data, mut r)?
+                cp.push(.Module { name_index })
+                i += 1u64
+            }
+            20u8 => {
+                let name_index = read_u16(data, mut r)?
+                cp.push(.Package { name_index })
+                i += 1u64
+            }
+            _ => fail .InvalidCpTag { index: i.to_u16(), tag }
+        }
+    }
+
+    let access_flags = read_u16(data, mut r)?
+    let this_class = read_u16(data, mut r)?
+    let super_class = read_u16(data, mut r)?
+    let cp_view = cp.view_of()
+    let this_name = cp_class_name(cp_view, this_class)?
+    let super_name: str = if super_class != 0u16 {
+        cp_class_name(cp_view, super_class)?
+    } else {
+        ""
+    }
+
+    let iface_count = read_u16(data, mut r)?.to_u64()
+    let interfaces: Vec<u16> = Vec.with_capacity(iface_count)
+    let interface_names: Vec<str> = Vec.with_capacity(iface_count)
+    for _ in 0u64..iface_count {
+        let ic = read_u16(data, mut r)?
+        interfaces.push(ic)
+        let iname = cp_class_name(cp_view, ic)?
+        interface_names.push(move iname)
+    }
+
+    // Fields
+    let field_count = read_u16(data, mut r)?.to_u64()
+    let fields: Vec<FieldInfo> = Vec.with_capacity(field_count)
+    for _ in 0u64..field_count {
+        let f_flags = read_u16(data, mut r)?
+        let f_name_idx = read_u16(data, mut r)?
+        let f_desc_idx = read_u16(data, mut r)?
+        let f_name = cp_utf8(cp_view, f_name_idx)?
+        let f_desc = cp_utf8(cp_view, f_desc_idx)?
+        let attr_count = read_u16(data, mut r)?.to_u64()
+        let f_attrs: Vec<RawAttr> = Vec.with_capacity(attr_count)
+        let f_anns: Vec<AnnotationNode> = []
+        for _ in 0u64..attr_count {
+            let aname_idx = read_u16(data, mut r)?
+            let alen = read_u32(data, mut r)?.to_u64()
+            let aname = cp_utf8(cp_view, aname_idx)?
+            let adata = read_vec(data, mut r, alen)?
+            if aname == "RuntimeVisibleAnnotations" {
+                parse_annotations_bytes(adata.view_of(), cp_view, true, mut f_anns)?
+            } else if aname == "RuntimeInvisibleAnnotations" {
+                parse_annotations_bytes(adata.view_of(), cp_view, false, mut f_anns)?
+            }
+            f_attrs.push(RawAttr { name_index: aname_idx, name: move aname, data: move adata })
+        }
+        fields.push(FieldInfo {
+            access_flags: f_flags,
+            name_index: f_name_idx,
+            descriptor_index: f_desc_idx,
+            name: move f_name,
+            descriptor: move f_desc,
+            attrs: move f_attrs,
+            annotations: move f_anns,
+        })
+    }
+
+    // Methods
+    let method_count = read_u16(data, mut r)?.to_u64()
+    let methods: Vec<MethodInfo> = Vec.with_capacity(method_count)
+    for _ in 0u64..method_count {
+        let m_flags = read_u16(data, mut r)?
+        let m_name_idx = read_u16(data, mut r)?
+        let m_desc_idx = read_u16(data, mut r)?
+        let m_name = cp_utf8(cp_view, m_name_idx)?
+        let m_desc = cp_utf8(cp_view, m_desc_idx)?
+        let attr_count = read_u16(data, mut r)?.to_u64()
+        let m_code: Option<CodeAttr> = .None
+        let m_attrs: Vec<RawAttr> = Vec.with_capacity(attr_count)
+        let m_anns: Vec<AnnotationNode> = []
+        for _ in 0u64..attr_count {
+            let aname_idx = read_u16(data, mut r)?
+            let alen = read_u32(data, mut r)?.to_u64()
+            let end_pos = r.pos + alen
+            if end_pos > r.len {
+                fail .Truncated { offset: r.pos, needed: alen, len: r.len }
+            }
+            let aname = cp_utf8(cp_view, aname_idx)?
+            if aname == "Code" {
+                m_code = .Some(parse_code_attr(data, mut r, cp_view, end_pos)?)
+                // Placeholder preserves exact attribute position for lossless round-trip.
+                m_attrs.push(RawAttr { name_index: aname_idx, name: move aname, data: [] })
+            } else {
+                let adata = read_vec(data, mut r, alen)?
+                if aname == "RuntimeVisibleAnnotations" {
+                    parse_annotations_bytes(adata.view_of(), cp_view, true, mut m_anns)?
+                } else if aname == "RuntimeInvisibleAnnotations" {
+                    parse_annotations_bytes(adata.view_of(), cp_view, false, mut m_anns)?
+                }
+                m_attrs.push(RawAttr { name_index: aname_idx, name: move aname, data: move adata })
+            }
+        }
+        methods.push(MethodInfo {
+            access_flags: m_flags,
+            name_index: m_name_idx,
+            descriptor_index: m_desc_idx,
+            name: move m_name,
+            descriptor: move m_desc,
+            code: move m_code,
+            attrs: move m_attrs,
+            annotations: move m_anns,
+        })
+    }
+
+    // Class attributes
+    let class_attr_count = read_u16(data, mut r)?.to_u64()
+    let class_attrs: Vec<RawAttr> = Vec.with_capacity(class_attr_count)
+    let bootstrap_methods: Vec<BootstrapMethod> = []
+    let class_anns: Vec<AnnotationNode> = []
+    for _ in 0u64..class_attr_count {
+        let aname_idx = read_u16(data, mut r)?
+        let alen = read_u32(data, mut r)?.to_u64()
+        let aname = cp_utf8(cp_view, aname_idx)?
+        let adata = read_vec(data, mut r, alen)?
+        if aname == "BootstrapMethods" {
+            parse_bootstrap_methods(adata.view_of(), mut bootstrap_methods)?
+        } else if aname == "RuntimeVisibleAnnotations" {
+            parse_annotations_bytes(adata.view_of(), cp_view, true, mut class_anns)?
+        } else if aname == "RuntimeInvisibleAnnotations" {
+            parse_annotations_bytes(adata.view_of(), cp_view, false, mut class_anns)?
+        }
+        class_attrs.push(RawAttr { name_index: aname_idx, name: move aname, data: move adata })
+    }
+
+    ClassFile {
+        minor_version,
+        major_version,
+        cp: move cp,
+        access_flags,
+        this_class,
+        super_class,
+        this_name: move this_name,
+        super_name: move super_name,
+        interfaces: move interfaces,
+        interface_names: move interface_names,
+        fields: move fields,
+        methods: move methods,
+        attrs: move class_attrs,
+        bootstrap_methods: move bootstrap_methods,
+        annotations: move class_anns,
+    }
+}
+
+/// Find a method index on `cf` matching both `name` and `descriptor`.
+pub fn find_method_index(cf: ClassFile, name: str, descriptor: str) -> Option<u64> {
+    let ms = cf.methods.view_of()
+    for i in 0u64..ms.len() {
+        if ms[i].name == name && ms[i].descriptor == descriptor {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Find a method index on `cf` matching `name` alone (used when descriptor is omitted in `@Inject`).
+pub fn find_method_by_name(cf: ClassFile, name: str) -> Option<u64> {
+    let ms = cf.methods.view_of()
+    for i in 0u64..ms.len() {
+        if ms[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Find a field index on `cf` matching `name` (and optional `descriptor` when non-empty).
+pub fn find_field_index(cf: ClassFile, name: str, descriptor: str) -> Option<u64> {
+    let fs = cf.fields.view_of()
+    for i in 0u64..fs.len() {
+        if fs[i].name == name && (descriptor.is_empty() || fs[i].descriptor == descriptor) {
+            return .Some(i)
+        }
+    }
+    .None
+}

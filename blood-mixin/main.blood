@@ -1,0 +1,412 @@
+/// CLI entrypoint for `blood-mixin`:
+/// - `roundtrip <jar1> [jar2 ...]` — lossless JVMS §4 parse -> write byte-for-byte identity check
+/// - `inspect <mod1.jar> [mod2.jar ...]` — inspect real Mixin configs, annotations, AW & AT rules
+/// - `weave <target.jar> <mod1.jar> [mod2.jar ...] [--out-dir <dir>]` — weave real mods into real MC classes
+namespace mixin
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "$s\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}
+
+priv fn fmt_class_err(e: ClassError) -> str {
+    match e {
+        .BadMagic { found } => "BadMagic($found)"
+        .Truncated { offset, needed, len } => "Truncated(off=$offset needed=$needed len=$len)"
+        .InvalidCpTag { index, tag } => "InvalidCpTag(idx=$index tag=$tag)"
+        .InvalidCpIndex { index } => "InvalidCpIndex($index)"
+        .InvalidCpKind { index } => "InvalidCpKind($index)"
+        .InvalidUtf8 { index } => "InvalidUtf8($index)"
+        .InvalidAnnotationTag { tag } => "InvalidAnnotationTag($tag)"
+        .AttributeOverflow { offset } => "AttributeOverflow($offset)"
+        .CpOverflow { size } => "CpOverflow($size)"
+    }
+}
+
+priv fn fmt_meta_err(e: MetaError) -> str {
+    match e {
+        .Zip { .. } => "ZipError"
+        .Class { path, err } => "ClassError($path: ${fmt_class_err(err)})"
+        .Json { path, detail } => "JsonError($path: $detail)"
+        .Toml { path, detail } => "TomlError($path: $detail)"
+        .Parse { path, line, detail } => "ParseError($path:$line: $detail)"
+        .Io { .. } => "IoError"
+    }
+}
+
+priv fn fmt_weave_err(e: WeaveError) -> str {
+    match e {
+        .Class { err } => "ClassError(${fmt_class_err(err)})"
+        .InvalidDescriptor { desc } => "InvalidDescriptor($desc)"
+        .InvalidBytecode { pc, opcode } => "InvalidBytecode(pc=$pc op=$opcode)"
+        .BranchOverflow { pc, delta } => "BranchOverflow(pc=$pc delta=$delta)"
+    }
+}
+
+priv fn write_class_file_to_dir(out_dir: str, internal_name: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = "$out_dir/$internal_name.class"
+    let parent_opt: Option<str> = try { .Some(std.path.parent(full)?) } catch { NotFound => .None }
+    if parent_opt is .Some(p) {
+        std.sys.Fs.make_dir_all(p)?
+    }
+    std.sys.Fs.write(full, bytes)?
+}
+
+// ── `roundtrip` command ─────────────────────────────────────────────────────
+
+priv fn cmd_roundtrip(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2u64 {
+        write_line("usage: blood-mixin roundtrip <jar1> [jar2 ...]")?
+        return 1u8
+    }
+    let opts = jar_zip_options()
+    let total_classes: u64 = 0u64
+    let total_exact: u64 = 0u64
+    let total_diff: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let t_all = std.perf.now_ns()
+
+    for i in 1u64..args.len() {
+        let path = args[i]
+        let raw = try { std.sys.Fs.read(path)? } catch {
+            _err => {
+                write_line("READ_FAIL $path")?
+                return 1u8
+            }
+        }
+        let archive = try { zip.Archive.from_bytes_with(raw.view_of(), opts)? } catch {
+            _err => {
+                write_line("ZIP_FAIL $path")?
+                return 1u8
+            }
+        }
+        let entries = archive.entries()
+        let scratch = zip.DecodeScratch.new()
+        let buf: Vec<u8> = Vec.with_capacity(32_768u64)
+        let jar_classes: u64 = 0u64
+        let jar_exact: u64 = 0u64
+        let jar_diff: u64 = 0u64
+        let jar_bytes: u64 = 0u64
+        let t0 = std.perf.now_ns()
+
+        for ei in 0u64..entries.len() {
+            let ep = entries[ei].path
+            if !ep.ends_with(".class") {
+                continue
+            }
+            buf.clear()
+            let _n = try { archive.bytes_at_into(ei, opts, mut scratch, mut buf)? } catch {
+                _err => {
+                    write_line("ENTRY_FAIL $path!$ep")?
+                    return 1u8
+                }
+            }
+            jar_classes += 1u64
+            jar_bytes += buf.len()
+            let cf = try { parse_class(buf.view_of())? } catch {
+                err => {
+                    write_line("PARSE_FAIL $path!$ep: ${fmt_class_err(err)}")?
+                    return 1u8
+                }
+            }
+            let emitted = try { write_class(cf)? } catch {
+                err => {
+                    write_line("WRITE_FAIL $path!$ep: ${fmt_class_err(err)}")?
+                    return 1u8
+                }
+            }
+            if diff_bytes(buf.view_of(), emitted.view_of()) is .Some(off) {
+                jar_diff += 1u64
+                if jar_diff <= 5u64 {
+                    write_line("DIFF $path!$ep at byte $off (orig=${buf.len()}B emitted=${emitted.len()}B)")?
+                }
+            } else {
+                jar_exact += 1u64
+            }
+        }
+        let dt_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0f64
+        write_line("ROUNDTRIP $path | classes=$jar_classes exact=$jar_exact diff=$jar_diff bytes=$jar_bytes | ${dt_ms} ms")?
+        total_classes += jar_classes
+        total_exact += jar_exact
+        total_diff += jar_diff
+        total_bytes += jar_bytes
+    }
+
+    let total_ms = (std.perf.now_ns() - t_all).to_f64() / 1_000_000.0f64
+    write_line("ROUNDTRIP_TOTAL classes=$total_classes exact=$total_exact diff=$total_diff bytes=$total_bytes | ${total_ms} ms")?
+    if total_diff == 0u64 { 0u8 } else { 1u8 }
+}
+
+// ── `inspect` command ───────────────────────────────────────────────────────
+
+priv fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2u64 {
+        write_line("usage: blood-mixin inspect <mod1.jar> [mod2.jar ...]")?
+        return 1u8
+    }
+    let tot_configs: u64 = 0u64
+    let tot_mixins: u64 = 0u64
+    let tot_aw_at: u64 = 0u64
+    let tot_inj: u64 = 0u64
+    let tot_ov: u64 = 0u64
+    let tot_acc: u64 = 0u64
+    let tot_inv: u64 = 0u64
+    let tot_p2: u64 = 0u64
+    let t0 = std.perf.now_ns()
+
+    for i in 1u64..args.len() {
+        let path = args[i]
+        let b = try { load_mod_jar_file(path, .All)? } catch {
+            err => {
+                write_line("INSPECT_FAIL $path: ${fmt_meta_err(err)}")?
+                continue
+            }
+        }
+        let inj_c: u64 = 0u64
+        let ov_c: u64 = 0u64
+        let acc_c: u64 = 0u64
+        let inv_c: u64 = 0u64
+        let p2_c: u64 = 0u64
+        for m in b.mixins.view_of() {
+            inj_c += m.spec.injects.len()
+            ov_c += m.spec.overwrites.len()
+            acc_c += m.spec.accessors.len()
+            inv_c += m.spec.invokers.len()
+            p2_c += m.spec.phase2_hooks.len()
+        }
+        let ids = std.text.join(b.mod_ids, ",")
+        write_line("MOD $path | ids=[$ids] configs=${b.mixin_configs.len()} mixins=${b.mixins.len()} aw_at=${b.access_rules.len()} inject=$inj_c overwrite=$ov_c accessor=$acc_c invoker=$inv_c phase2=$p2_c")?
+        tot_configs += b.mixin_configs.len()
+        tot_mixins += b.mixins.len()
+        tot_aw_at += b.access_rules.len()
+        tot_inj += inj_c
+        tot_ov += ov_c
+        tot_acc += acc_c
+        tot_inv += inv_c
+        tot_p2 += p2_c
+    }
+    let dt_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0f64
+    write_line("INSPECT_TOTAL configs=$tot_configs mixins=$tot_mixins aw_at=$tot_aw_at inject=$tot_inj overwrite=$tot_ov accessor=$tot_acc invoker=$tot_inv phase2=$tot_p2 | ${dt_ms} ms")?
+    0u8
+}
+
+// ── `weave` command ─────────────────────────────────────────────────────────
+
+priv fn cmd_weave(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 3u64 {
+        write_line("usage: blood-mixin weave <target.jar> <mod1.jar> [mod2.jar ...] [--out-dir <dir>]")?
+        return 1u8
+    }
+    let target_jar_path = args[1u64]
+    let out_dir: str = ""
+    let mod_paths: Vec<str> = []
+    let i: u64 = 2u64
+    while i < args.len() {
+        if args[i] == "--out-dir" && i + 1u64 < args.len() {
+            out_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            mod_paths.push(args[i].clone())
+            i += 1u64
+        }
+    }
+
+    let t_start = std.perf.now_ns()
+
+    // 1. Load all mod bundles & build target-class index
+    let bundles: Vec<ModWeaveBundle> = []
+    let target_rule_idxs: Map<str, Vec<(u64, u64)>> = Map.new()
+    let target_mixin_idxs: Map<str, Vec<(u64, u64)>> = Map.new()
+    let affected_classes: Set<str> = Set.new()
+    let mod_loaded_count: u64 = 0u64
+    let config_count: u64 = 0u64
+    let total_mixin_classes: u64 = 0u64
+    let total_access_rules: u64 = 0u64
+
+    for mp in mod_paths.view_of() {
+        let bundle = try { load_mod_jar_file(mp, .All)? } catch {
+            err => {
+                write_line("MOD_LOAD_WARN $mp: ${fmt_meta_err(err)}")?
+                continue
+            }
+        }
+        let bidx = bundles.len()
+        mod_loaded_count += 1u64
+        config_count += bundle.mixin_configs.len()
+        total_access_rules += bundle.access_rules.len()
+        total_mixin_classes += bundle.mixins.len()
+        let rules_v = bundle.access_rules.view_of()
+        for ridx in 0u64..rules_v.len() {
+            let cn = rules_v[ridx].class_name.clone()
+            let _ins = affected_classes.insert(cn.clone())
+            if target_rule_idxs.lookup(cn) is .Some(v) {
+                v.push((bidx, ridx))
+                target_rule_idxs.insert(move cn, move v)
+            } else {
+                let v: Vec<(u64, u64)> = [(bidx, ridx)]
+                target_rule_idxs.insert(move cn, move v)
+            }
+        }
+        let mixins_v = bundle.mixins.view_of()
+        for midx in 0u64..mixins_v.len() {
+            for tc in mixins_v[midx].spec.target_classes.view_of() {
+                let _ins = affected_classes.insert(tc.clone())
+                if target_mixin_idxs.lookup(tc) is .Some(v) {
+                    v.push((bidx, midx))
+                    target_mixin_idxs.insert(tc.clone(), move v)
+                } else {
+                    let v: Vec<(u64, u64)> = [(bidx, midx)]
+                    target_mixin_idxs.insert(tc.clone(), move v)
+                }
+            }
+        }
+        bundles.push(move bundle)
+    }
+    let t_mods_loaded = std.perf.now_ns()
+
+    // 2. Open target Minecraft JAR and weave every matched class
+    let target_raw = try { std.sys.Fs.read(target_jar_path)? } catch {
+        _err => {
+            write_line("TARGET_READ_FAIL $target_jar_path")?
+            return 1u8
+        }
+    }
+    let opts = jar_zip_options()
+    let archive = try { zip.Archive.from_bytes_with(target_raw.view_of(), opts)? } catch {
+        _err => {
+            write_line("TARGET_ZIP_FAIL $target_jar_path")?
+            return 1u8
+        }
+    }
+    let entries = archive.entries()
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = Vec.with_capacity(65_536u64)
+
+    let stats = empty_weave_stats()
+    let handler_seq: u64 = 0u64
+    let classes_matched: u64 = 0u64
+    let classes_emitted: u64 = 0u64
+    let emitted_bytes: u64 = 0u64
+    let weave_errors: u64 = 0u64
+
+    let t_weave_start = std.perf.now_ns()
+    let bundles_v = bundles.view_of()
+    for ei in 0u64..entries.len() {
+        let ep = entries[ei].path
+        if !ep.ends_with(".class") {
+            continue
+        }
+        let internal_name = ep[0u64..ep.len() - 6u64].clone()
+        if !affected_classes.contains(internal_name) {
+            continue
+        }
+        classes_matched += 1u64
+        buf.clear()
+        let _n = try { archive.bytes_at_into(ei, opts, mut scratch, mut buf)? } catch {
+            _zerr => {
+                write_line("TARGET_ENTRY_FAIL $ep")?
+                weave_errors += 1u64
+                continue
+            }
+        }
+        let cf = try { parse_class(buf.view_of())? } catch {
+            err => {
+                write_line("TARGET_PARSE_FAIL $ep: ${fmt_class_err(err)}")?
+                weave_errors += 1u64
+                continue
+            }
+        }
+        let modified = false
+
+        // Apply all Access Widener / Access Transformer rules targeting this class
+        if target_rule_idxs.get_view(internal_name) is .Some(ridxs) {
+            for pair in ridxs.view_of() {
+                let rule = bundles_v[pair.0].access_rules.view_of()[pair.1]
+                if apply_access_rule(mut cf, rule, mut stats) {
+                    modified = true
+                }
+            }
+        }
+
+        // Apply all Mixin classes targeting this class
+        if target_mixin_idxs.get_view(internal_name) is .Some(midxs) {
+            for pair in midxs.view_of() {
+                let entry = bundles_v[pair.0].mixins.view_of()[pair.1]
+                let ok = try {
+                    weave_mixin_into_class(entry.class_file, entry.spec, mut cf, mut handler_seq, mut stats)?
+                } catch {
+                    err => {
+                        write_line("WEAVE_ERR ${entry.spec.mixin_class} -> $internal_name: ${fmt_weave_err(err)}")?
+                        weave_errors += 1u64
+                        false
+                    }
+                }
+                if ok {
+                    modified = true
+                }
+            }
+        }
+
+        if modified {
+            let out_bytes = try { write_class(cf)? } catch {
+                err => {
+                    write_line("EMIT_ERR $internal_name: ${fmt_class_err(err)}")?
+                    weave_errors += 1u64
+                    continue
+                }
+            }
+            // Self-check: verify emitted bytes re-parse cleanly via our own JVMS §4 parser
+            let _reparse = try { parse_class(out_bytes.view_of())? } catch {
+                err => {
+                    write_line("REPARSE_ERR $internal_name: ${fmt_class_err(err)}")?
+                    weave_errors += 1u64
+                    continue
+                }
+            }
+            classes_emitted += 1u64
+            emitted_bytes += out_bytes.len()
+            if !out_dir.is_empty() {
+                write_class_file_to_dir(out_dir, internal_name, out_bytes)?
+            }
+        }
+    }
+    let t_done = std.perf.now_ns()
+
+    let load_ms = (t_mods_loaded - t_start).to_f64() / 1_000_000.0f64
+    let weave_ms = (t_done - t_weave_start).to_f64() / 1_000_000.0f64
+    let total_ms = (t_done - t_start).to_f64() / 1_000_000.0f64
+
+    write_line("WEAVE_SUMMARY target=$target_jar_path mods=$mod_loaded_count configs=$config_count mixin_classes=$total_mixin_classes access_rules=$total_access_rules")?
+    write_line("WEAVE_EMITTED matched_classes=$classes_matched emitted_classes=$classes_emitted emitted_bytes=$emitted_bytes errors=$weave_errors")?
+    write_line("WEAVE_ACCESS applied=${stats.access_rules_applied} classes=${stats.classes_widened} fields=${stats.fields_widened} methods=${stats.methods_widened}")?
+    write_line("WEAVE_MIXINS applied=${stats.mixins_applied} inject_head=${stats.injects_head_woven} inject_return=${stats.injects_return_woven} inject_tail=${stats.injects_tail_woven} overwrite=${stats.overwrites_woven} accessor=${stats.accessors_woven} invoker=${stats.invokers_woven} unique_fields=${stats.unique_fields_copied} unique_methods=${stats.unique_methods_copied} ifaces=${stats.interfaces_added}")?
+    write_line("WEAVE_PHASE2_QUEUE inject_other_at=${stats.injects_other_at_queued} redirect=${stats.phase2_redirect} modify_var=${stats.phase2_modify_var} modify_arg=${stats.phase2_modify_arg} modify_const=${stats.phase2_modify_const} mixinextras=${stats.phase2_mixinextras} target_member_miss=${stats.targets_not_found}")?
+    write_line("WEAVE_TIMING mod_load=${load_ms} ms weave_and_emit=${weave_ms} ms total=${total_ms} ms")?
+    if weave_errors == 0u64 { 0u8 } else { 1u8 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            if args.is_empty() {
+                write_line("blood-mixin: pure-Blood JVMS §4 classfile writer + @Mixin / AW / AT bytecode weaver")?
+                write_line("commands: roundtrip <jar...> | inspect <mod.jar...> | weave <target.jar> <mod.jar...> [--out-dir <dir>]")?
+                return 0u8
+            }
+            let cmd = args[0u64]
+            if cmd == "roundtrip" {
+                cmd_roundtrip(args.view_of())?
+            } else if cmd == "inspect" {
+                cmd_inspect(args.view_of())?
+            } else if cmd == "weave" {
+                cmd_weave(args.view_of())?
+            } else {
+                write_line("unknown command: $cmd")?
+                1u8
+            }
+        } catch {
+            std.sys.IoError { .. } => 2u8
+        }
+    }
+}
