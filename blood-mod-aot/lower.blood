@@ -3638,10 +3638,12 @@ pub fn lower_jar_bundle(bundle: LoadedJarBundle, fallback_mod_id: str) -> Lowere
             let is_clinit = m.name == "<clinit>" && is_static
             if is_clinit { continue }
 
-            // If this static method ALREADY succeeded in Pure Mode, keep it pure (zero overhead)!
+            // If this static method ALREADY succeeded in Pure Mode (without mutable statics),
+            // keep it pure (zero overhead)! Methods touching mutable statics promote to Host Mode
+            // so `getstatic`/`putstatic` share `blood-jvm`'s single coherent `LoadedClass.static_vals`.
             if is_static {
                 if method_idx_by_key.lookup(mkey) is .Some(existing_idx) {
-                    if lowered_methods[existing_idx].active {
+                    if lowered_methods[existing_idx].active && !lowered_methods[existing_idx].uses_statics {
                         continue
                     }
                 }

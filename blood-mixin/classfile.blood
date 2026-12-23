@@ -157,6 +157,7 @@ pub struct MethodInfo {
     pub code: Option<CodeAttr>
     pub attrs: Vec<RawAttr>
     pub annotations: Vec<AnnotationNode>
+    pub param_annotations: Vec<Vec<AnnotationNode>>
 }
 
 pub struct ClassFile {
@@ -857,6 +858,29 @@ priv fn parse_annotations_bytes(attr_data: [u8], cp: [CpEntry], visible: bool, m
     }
 }
 
+priv fn parse_param_annotations_bytes(
+    attr_data: [u8],
+    cp: [CpEntry],
+    visible: bool,
+    mut out: Vec<Vec<AnnotationNode>>,
+) fails { ClassError } {
+    let r = Reader { pos: 0u64, len: attr_data.len() }
+    let num_params = read_u8(attr_data, mut r)?.to_u64()
+    if out.len() < num_params {
+        let missing = num_params - out.len()
+        for _ in 0u64..missing {
+            out.push([])
+        }
+    }
+    for pi in 0u64..num_params {
+        let count = read_u16(attr_data, mut r)?.to_u64()
+        for _ in 0u64..count {
+            let ann = parse_single_annotation(attr_data, mut r, cp, visible)?
+            out[pi].push(move ann)
+        }
+    }
+}
+
 // ── Code attribute parser (JVMS §4.7.3) ─────────────────────────────────────
 
 priv fn parse_code_attr(data: [u8], mut r: Reader, cp: [CpEntry], end_pos: u64) -> CodeAttr fails { ClassError } {
@@ -1100,6 +1124,7 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
         let m_code: Option<CodeAttr> = .None
         let m_attrs: Vec<RawAttr> = Vec.with_capacity(attr_count)
         let m_anns: Vec<AnnotationNode> = []
+        let m_param_anns: Vec<Vec<AnnotationNode>> = []
         for _ in 0u64..attr_count {
             let aname_idx = read_u16(data, mut r)?
             let alen = read_u32(data, mut r)?.to_u64()
@@ -1118,6 +1143,10 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
                     parse_annotations_bytes(adata.view_of(), cp_view, true, mut m_anns)?
                 } else if aname == "RuntimeInvisibleAnnotations" {
                     parse_annotations_bytes(adata.view_of(), cp_view, false, mut m_anns)?
+                } else if aname == "RuntimeVisibleParameterAnnotations" {
+                    parse_param_annotations_bytes(adata.view_of(), cp_view, true, mut m_param_anns)?
+                } else if aname == "RuntimeInvisibleParameterAnnotations" {
+                    parse_param_annotations_bytes(adata.view_of(), cp_view, false, mut m_param_anns)?
                 }
                 m_attrs.push(RawAttr { name_index: aname_idx, name: move aname, data: move adata })
             }
@@ -1131,6 +1160,7 @@ pub fn parse_class(data: [u8]) -> ClassFile fails { ClassError } {
             code: move m_code,
             attrs: move m_attrs,
             annotations: move m_anns,
+            param_annotations: move m_param_anns,
         })
     }
 

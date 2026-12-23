@@ -140,6 +140,14 @@ pub enum HeapKind {
     StringBuilderObj { idx: u32 }
     ArrayListObj { idx: u32 }
     HashMapObj { idx: u32 }
+    HashSetObj { idx: u32 }
+    BitSetObj { idx: u32 }
+    UuidObj { idx: u32 }
+    ByteBufferObj { idx: u32 }
+    AtomicObj { idx: u32 }
+    OptionalObj { idx: u32 }
+    ArgsObj { idx: u32 }
+    LoggerObj { idx: u32 }
     IteratorObj { idx: u32 }
     BoxedInt { value: i32 }
     BoxedLong { value: i64 }
@@ -147,8 +155,27 @@ pub enum HeapKind {
     BoxedDouble { bits: u64 }
     BoxedBool { value: bool }
     BoxedChar { value: u16 }
+    BoxedByte { value: i8 }
+    BoxedShort { value: i16 }
     HostStub { tag: u32 }
     HostExceptionObj { idx: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct UuidData {
+    pub msb: i64
+    pub lsb: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ByteBufferData {
+    pub backing_arr: u32
+    pub offset: u64
+    pub pos: u64
+    pub limit: u64
+    pub capacity: u64
+    pub mark: i64
+    pub big_endian: bool
 }
 
 pub struct HostExceptionData {
@@ -198,6 +225,14 @@ pub struct JvmHeap {
     pub string_builders: Vec<str>
     pub array_lists: Vec<Vec<JvmVal>>
     pub hash_maps: Vec<HashMapData>
+    pub hash_sets: Vec<Vec<JvmVal>>
+    pub bit_sets: Vec<Vec<u64>>
+    pub uuids: Vec<UuidData>
+    pub byte_buffers: Vec<ByteBufferData>
+    pub atomics: Vec<JvmVal>
+    pub optionals: Vec<JvmVal>
+    pub args_objs: Vec<Vec<JvmVal>>
+    pub loggers: Vec<str>
     pub iterators: Vec<IteratorData>
     pub exceptions: Vec<HostExceptionData>
 }
@@ -219,6 +254,14 @@ pub fn JvmHeap.new() -> JvmHeap {
         string_builders: [],
         array_lists: [],
         hash_maps: [],
+        hash_sets: [],
+        bit_sets: [],
+        uuids: [],
+        byte_buffers: [],
+        atomics: [],
+        optionals: [],
+        args_objs: [],
+        loggers: [],
         iterators: [],
         exceptions: [],
     }
@@ -264,6 +307,90 @@ pub fn JvmHeap.alloc_hash_map(mut h: JvmHeap) -> u32 {
     let idx = h.hash_maps.len().to_u32()
     h.hash_maps.push(HashMapData { keys: [], vals: [] })
     h.kinds.push(.HashMapObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_hash_set(mut h: JvmHeap) -> u32 {
+    let idx = h.hash_sets.len().to_u32()
+    let empty: Vec<JvmVal> = []
+    h.hash_sets.push(move empty)
+    h.kinds.push(.HashSetObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_bit_set(mut h: JvmHeap) -> u32 {
+    let idx = h.bit_sets.len().to_u32()
+    let empty: Vec<u64> = []
+    h.bit_sets.push(move empty)
+    h.kinds.push(.BitSetObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_uuid(mut h: JvmHeap, msb: i64, lsb: i64) -> u32 {
+    let idx = h.uuids.len().to_u32()
+    h.uuids.push(UuidData { msb, lsb })
+    h.kinds.push(.UuidObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_byte_buffer(
+    mut h: JvmHeap,
+    backing_arr: u32,
+    offset: u64,
+    pos: u64,
+    limit: u64,
+    capacity: u64,
+    big_endian: bool,
+) -> u32 {
+    let idx = h.byte_buffers.len().to_u32()
+    h.byte_buffers.push(ByteBufferData {
+        backing_arr,
+        offset,
+        pos,
+        limit,
+        capacity,
+        mark: -1i64,
+        big_endian,
+    })
+    h.kinds.push(.ByteBufferObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_atomic(mut h: JvmHeap, init: JvmVal) -> u32 {
+    let idx = h.atomics.len().to_u32()
+    h.atomics.push(init)
+    h.kinds.push(.AtomicObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_optional(mut h: JvmHeap, val: JvmVal) -> u32 {
+    let idx = h.optionals.len().to_u32()
+    h.optionals.push(val)
+    h.kinds.push(.OptionalObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_args(mut h: JvmHeap, move vals: Vec<JvmVal>) -> u32 {
+    let idx = h.args_objs.len().to_u32()
+    h.args_objs.push(move vals)
+    h.kinds.push(.ArgsObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_logger(mut h: JvmHeap, move name: str) -> u32 {
+    let idx = h.loggers.len().to_u32()
+    h.loggers.push(move name)
+    h.kinds.push(.LoggerObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_boxed_byte(mut h: JvmHeap, value: i8) -> u32 {
+    h.kinds.push(.BoxedByte { value })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_boxed_short(mut h: JvmHeap, value: i16) -> u32 {
+    h.kinds.push(.BoxedShort { value })
     h.kinds.len().to_u32()
 }
 
@@ -1529,8 +1656,29 @@ priv fn alloc_object_by_name(
     if cname == "java/util/ArrayList" {
         return state.heap.alloc_array_list()
     }
-    if cname == "java/util/HashMap" || cname == "java/util/LinkedHashMap" {
+    if cname == "java/util/HashMap" || cname == "java/util/LinkedHashMap" || cname == "java/util/concurrent/ConcurrentHashMap" {
         return state.heap.alloc_hash_map()
+    }
+    if cname == "java/util/HashSet" || cname == "java/util/LinkedHashSet" {
+        return state.heap.alloc_hash_set()
+    }
+    if cname == "java/util/BitSet" {
+        return state.heap.alloc_bit_set()
+    }
+    if cname == "java/util/UUID" {
+        return state.heap.alloc_uuid(0i64, 0i64)
+    }
+    if cname == "java/util/concurrent/atomic/AtomicInteger" || cname == "java/util/concurrent/atomic/AtomicBoolean" {
+        return state.heap.alloc_atomic(jval_int(0i32))
+    }
+    if cname == "java/util/concurrent/atomic/AtomicLong" {
+        return state.heap.alloc_atomic(jval_long(0i64))
+    }
+    if cname == "java/util/concurrent/atomic/AtomicReference" {
+        return state.heap.alloc_atomic(jval_null())
+    }
+    if cname == "org/spongepowered/asm/mixin/injection/invoke/arg/Args" {
+        return state.heap.alloc_args([])
     }
     if cname == "java/lang/String" {
         return state.heap.alloc_string("")
@@ -2131,21 +2279,7 @@ priv fn handle_aot_host_req(
     if op == 11u32 {
         if a0 == 0u32 { return 0u64 }
         let target = state.aot.modules[mi].host_types[a1.to_u64()].clone()
-        match state.heap.kinds.view_of()[a0.to_u64() - 1u64] {
-            .Instance { idx: iidx } => {
-                let ocid = state.heap.instances.view_of()[iidx.to_u64()].class_id
-                return if is_subclass_of(classes, ocid, target) { 1u64 } else { 0u64 }
-            }
-            .HostExceptionObj { idx: eidx } => {
-                let ec = state.heap.exceptions.view_of()[eidx.to_u64()].class_name
-                return if is_host_exception_subclass(ec, target) { 1u64 } else { 0u64 }
-            }
-            .StringObj { .. } => {
-                return if target == "java/lang/String" || target == "java/lang/CharSequence" || target == "java/lang/Object" { 1u64 } else { 0u64 }
-            }
-            _ => {}
-        }
-        return if target == "java/lang/Object" { 1u64 } else { 0u64 }
+        return if heap_ref_instanceof(state.heap, classes, a0, target) { 1u64 } else { 0u64 }
     }
     // 12 = CHECKCAST (a0=obj_ref, a1=type_id)
     if op == 12u32 {
@@ -2214,15 +2348,27 @@ priv fn handle_aot_host_req(
             let _r = invoke_receiver_dispatch(classes, class_map, mut state, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
             return pack_jval_u64(target_obj)
         }
-        if has_recv && mname == "forEach" && mdesc == "(Ljava/util/function/Consumer;)V" && (owner == "java/util/ArrayList" || owner == "java/util/List" || owner == "java/lang/Iterable" || owner == "java/util/Collection") {
+        if has_recv && mname == "forEach" && mdesc == "(Ljava/util/function/Consumer;)V" && (owner == "java/util/ArrayList" || owner == "java/util/List" || owner == "java/util/HashSet" || owner == "java/util/LinkedHashSet" || owner == "java/util/Set" || owner == "java/lang/Iterable" || owner == "java/util/Collection") {
             let lr = jval_as_ref(call_args[0u64])?
             if lr == 0u32 { fail .NullPointer { pc: 0u64 } }
-            if state.heap.kinds.view_of()[lr.to_u64() - 1u64] is .ArrayListObj { idx: lidx } {
+            let snap_opt: Option<Vec<JvmVal>> = match state.heap.kinds.view_of()[lr.to_u64() - 1u64] {
+                .ArrayListObj { idx: lidx } => {
+                    let src = state.heap.array_lists.view_of()[lidx.to_u64()].view_of()
+                    let s: Vec<JvmVal> = Vec.with_capacity(src.len())
+                    for it in src { s.push(it) }
+                    .Some(move s)
+                }
+                .HashSetObj { idx: sidx } => {
+                    let src = state.heap.hash_sets.view_of()[sidx.to_u64()].view_of()
+                    let s: Vec<JvmVal> = Vec.with_capacity(src.len())
+                    for it in src { s.push(it) }
+                    .Some(move s)
+                }
+                _ => .None
+            }
+            if snap_opt is .Some(snap) {
                 state.native_calls += 1u64
                 let consumer_val = call_args[1u64]
-                let snap_src = state.heap.array_lists.view_of()[lidx.to_u64()].view_of()
-                let snap: Vec<JvmVal> = Vec.with_capacity(snap_src.len())
-                for it in snap_src { snap.push(it) }
                 for it in snap.view_of() {
                     let cb_args: Vec<JvmVal> = [consumer_val, it]
                     let _r = invoke_receiver_dispatch(classes, class_map, mut state, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
@@ -2230,7 +2376,7 @@ priv fn handle_aot_host_req(
                 return 0u64
             }
         }
-        if has_recv && mname == "forEach" && mdesc == "(Ljava/util/function/BiConsumer;)V" && (owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/Map") {
+        if has_recv && mname == "forEach" && mdesc == "(Ljava/util/function/BiConsumer;)V" && (owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/concurrent/ConcurrentHashMap" || owner == "java/util/concurrent/ConcurrentMap" || owner == "java/util/Map") {
             let mr = jval_as_ref(call_args[0u64])?
             if mr == 0u32 { fail .NullPointer { pc: 0u64 } }
             if state.heap.kinds.view_of()[mr.to_u64() - 1u64] is .HashMapObj { idx: midx } {
@@ -2249,7 +2395,7 @@ priv fn handle_aot_host_req(
                 return 0u64
             }
         }
-        if has_recv && mname == "computeIfAbsent" && mdesc == "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;" && (owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/Map") {
+        if has_recv && mname == "computeIfAbsent" && mdesc == "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;" && (owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/concurrent/ConcurrentHashMap" || owner == "java/util/concurrent/ConcurrentMap" || owner == "java/util/Map") {
             let mr = jval_as_ref(call_args[0u64])?
             if mr == 0u32 { fail .NullPointer { pc: 0u64 } }
             if state.heap.kinds.view_of()[mr.to_u64() - 1u64] is .HashMapObj { idx: midx } {
@@ -2272,6 +2418,43 @@ priv fn handle_aot_host_req(
                     }
                 }
                 return pack_jval_u64(out_val)
+            }
+        }
+        if has_recv && owner == "java/util/Optional" {
+            let or = jval_as_ref(call_args[0u64])?
+            if or == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[or.to_u64() - 1u64] is .OptionalObj { idx: oidx } {
+                let inner = state.heap.optionals.view_of()[oidx.to_u64()]
+                let present = !(inner is .Ref { id } && id == 0u32)
+                if mname == "ifPresent" && mdesc == "(Ljava/util/function/Consumer;)V" {
+                    state.native_calls += 1u64
+                    if present {
+                        let cb_args: Vec<JvmVal> = [call_args[1u64], inner]
+                        let _r = invoke_receiver_dispatch(classes, class_map, mut state, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+                    }
+                    return 0u64
+                }
+                if mname == "map" && mdesc == "(Ljava/util/function/Function;)Ljava/util/Optional;" {
+                    state.native_calls += 1u64
+                    if !present { return or.to_u64() }
+                    let cb_args: Vec<JvmVal> = [call_args[1u64], inner]
+                    let mapped = invoke_receiver_dispatch(classes, class_map, mut state, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+                    return state.heap.alloc_optional(mapped).to_u64()
+                }
+                if mname == "flatMap" && mdesc == "(Ljava/util/function/Function;)Ljava/util/Optional;" {
+                    state.native_calls += 1u64
+                    if !present { return or.to_u64() }
+                    let cb_args: Vec<JvmVal> = [call_args[1u64], inner]
+                    let mapped = invoke_receiver_dispatch(classes, class_map, mut state, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+                    return pack_jval_u64(mapped)
+                }
+                if mname == "orElseGet" && mdesc == "(Ljava/util/function/Supplier;)Ljava/lang/Object;" {
+                    state.native_calls += 1u64
+                    if present { return pack_jval_u64(inner) }
+                    let cb_args: Vec<JvmVal> = [call_args[1u64]]
+                    let res = invoke_receiver_dispatch(classes, class_map, mut state, "get", "()Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+                    return pack_jval_u64(res)
+                }
             }
         }
 
@@ -2308,7 +2491,7 @@ priv fn handle_aot_host_req(
                         return match ret_opt { .Some(rv) => pack_jval_u64(rv), .None => 0u64 }
                     }
                 }
-                .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } => {
+                .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .UuidObj { .. } | .BitSetObj { .. } | .OptionalObj { .. } | .AtomicObj { .. } | .HashSetObj { .. } | .HashMapObj { .. } | .ArrayListObj { .. } | .ByteBufferObj { .. } | .LoggerObj { .. } => {
                     if try_host_native("java/lang/Object", mname, mdesc, call_args.view_of(), classes, mut state)? is .Some(ret_opt) {
                         return match ret_opt { .Some(rv) => pack_jval_u64(rv), .None => 0u64 }
                     }
@@ -3849,17 +4032,29 @@ priv fn exec_frame(
                     pc += step_len
                     continue
                 }
-                if has_receiver && mname == "forEach" && mdesc == "(Ljava/util/function/Consumer;)V" && (owner == "java/util/ArrayList" || owner == "java/util/List" || owner == "java/lang/Iterable" || owner == "java/util/Collection") {
+                if has_receiver && mname == "forEach" && mdesc == "(Ljava/util/function/Consumer;)V" && (owner == "java/util/ArrayList" || owner == "java/util/List" || owner == "java/util/HashSet" || owner == "java/util/LinkedHashSet" || owner == "java/util/Set" || owner == "java/lang/Iterable" || owner == "java/util/Collection") {
                     let lr = jval_as_ref(state.eval_stack.view_of()[sp])?
                     if lr == 0u32 { fail .NullPointer { pc } }
-                    if state.heap.kinds.view_of()[lr.to_u64() - 1u64] is .ArrayListObj { idx: lidx } {
+                    let snap_opt: Option<Vec<JvmVal>> = match state.heap.kinds.view_of()[lr.to_u64() - 1u64] {
+                        .ArrayListObj { idx: lidx } => {
+                            let src = state.heap.array_lists.view_of()[lidx.to_u64()].view_of()
+                            let s: Vec<JvmVal> = Vec.with_capacity(src.len())
+                            for it in src { s.push(it) }
+                            .Some(move s)
+                        }
+                        .HashSetObj { idx: sidx } => {
+                            let src = state.heap.hash_sets.view_of()[sidx.to_u64()].view_of()
+                            let s: Vec<JvmVal> = Vec.with_capacity(src.len())
+                            for it in src { s.push(it) }
+                            .Some(move s)
+                        }
+                        _ => .None
+                    }
+                    if snap_opt is .Some(snap) {
                         state.native_calls += 1u64
                         state.ops_executed += local_ops
                         local_ops = 0u64
                         let consumer_val = state.eval_stack.view_of()[sp + 1u64]
-                        let snap_src = state.heap.array_lists.view_of()[lidx.to_u64()].view_of()
-                        let snap: Vec<JvmVal> = Vec.with_capacity(snap_src.len())
-                        for it in snap_src { snap.push(it) }
                         for it in snap.view_of() {
                             let cb_args: Vec<JvmVal> = [consumer_val, it]
                             let _r = invoke_receiver_dispatch(classes, class_map, mut state, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
@@ -3868,7 +4063,7 @@ priv fn exec_frame(
                         continue
                     }
                 }
-                if has_receiver && mname == "forEach" && mdesc == "(Ljava/util/function/BiConsumer;)V" && (owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/Map") {
+                if has_receiver && mname == "forEach" && mdesc == "(Ljava/util/function/BiConsumer;)V" && (owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/concurrent/ConcurrentHashMap" || owner == "java/util/concurrent/ConcurrentMap" || owner == "java/util/Map") {
                     let mr = jval_as_ref(state.eval_stack.view_of()[sp])?
                     if mr == 0u32 { fail .NullPointer { pc } }
                     if state.heap.kinds.view_of()[mr.to_u64() - 1u64] is .HashMapObj { idx: midx } {
@@ -3890,7 +4085,7 @@ priv fn exec_frame(
                         continue
                     }
                 }
-                if has_receiver && mname == "computeIfAbsent" && mdesc == "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;" && (owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/Map") {
+                if has_receiver && mname == "computeIfAbsent" && mdesc == "(Ljava/lang/Object;Ljava/util/function/Function;)Ljava/lang/Object;" && (owner == "java/util/HashMap" || owner == "java/util/LinkedHashMap" || owner == "java/util/concurrent/ConcurrentHashMap" || owner == "java/util/concurrent/ConcurrentMap" || owner == "java/util/Map") {
                     let mr = jval_as_ref(state.eval_stack.view_of()[sp])?
                     if mr == 0u32 { fail .NullPointer { pc } }
                     if state.heap.kinds.view_of()[mr.to_u64() - 1u64] is .HashMapObj { idx: midx } {
@@ -3918,6 +4113,70 @@ priv fn exec_frame(
                         sp += 1u64
                         pc += step_len
                         continue
+                    }
+                }
+                if has_receiver && owner == "java/util/Optional" {
+                    let or = jval_as_ref(state.eval_stack.view_of()[sp])?
+                    if or == 0u32 { fail .NullPointer { pc } }
+                    if state.heap.kinds.view_of()[or.to_u64() - 1u64] is .OptionalObj { idx: oidx } {
+                        let inner = state.heap.optionals.view_of()[oidx.to_u64()]
+                        let present = !(inner is .Ref { id } && id == 0u32)
+                        if mname == "ifPresent" && mdesc == "(Ljava/util/function/Consumer;)V" {
+                            state.native_calls += 1u64
+                            state.ops_executed += local_ops
+                            local_ops = 0u64
+                            if present {
+                                let cb_args: Vec<JvmVal> = [state.eval_stack.view_of()[sp + 1u64], inner]
+                                let _r = invoke_receiver_dispatch(classes, class_map, mut state, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+                            }
+                            pc += step_len
+                            continue
+                        }
+                        if mname == "map" && mdesc == "(Ljava/util/function/Function;)Ljava/util/Optional;" {
+                            state.native_calls += 1u64
+                            state.ops_executed += local_ops
+                            local_ops = 0u64
+                            if !present {
+                                state.eval_stack[sp] = .Ref { id: or }
+                            } else {
+                                let cb_args: Vec<JvmVal> = [state.eval_stack.view_of()[sp + 1u64], inner]
+                                let mapped = invoke_receiver_dispatch(classes, class_map, mut state, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+                                state.eval_stack[sp] = .Ref { id: state.heap.alloc_optional(mapped) }
+                            }
+                            sp += 1u64
+                            pc += step_len
+                            continue
+                        }
+                        if mname == "flatMap" && mdesc == "(Ljava/util/function/Function;)Ljava/util/Optional;" {
+                            state.native_calls += 1u64
+                            state.ops_executed += local_ops
+                            local_ops = 0u64
+                            if !present {
+                                state.eval_stack[sp] = .Ref { id: or }
+                            } else {
+                                let cb_args: Vec<JvmVal> = [state.eval_stack.view_of()[sp + 1u64], inner]
+                                let mapped = invoke_receiver_dispatch(classes, class_map, mut state, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+                                state.eval_stack[sp] = mapped
+                            }
+                            sp += 1u64
+                            pc += step_len
+                            continue
+                        }
+                        if mname == "orElseGet" && mdesc == "(Ljava/util/function/Supplier;)Ljava/lang/Object;" {
+                            state.native_calls += 1u64
+                            state.ops_executed += local_ops
+                            local_ops = 0u64
+                            if present {
+                                state.eval_stack[sp] = inner
+                            } else {
+                                let cb_args: Vec<JvmVal> = [state.eval_stack.view_of()[sp + 1u64]]
+                                let res = invoke_receiver_dispatch(classes, class_map, mut state, "get", "()Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+                                state.eval_stack[sp] = res
+                            }
+                            sp += 1u64
+                            pc += step_len
+                            continue
+                        }
                     }
                 }
 
@@ -3983,7 +4242,7 @@ priv fn exec_frame(
                                     continue
                                 }
                             }
-                            .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } => {
+                            .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .UuidObj { .. } | .BitSetObj { .. } | .OptionalObj { .. } | .AtomicObj { .. } | .HashSetObj { .. } | .HashMapObj { .. } | .ArrayListObj { .. } | .ByteBufferObj { .. } | .LoggerObj { .. } => {
                                 let fallback = try_host_native("java/lang/Object", mname, mdesc, state.eval_stack.view_of()[sp..sp + arg_count], classes, mut state)?
                                 if fallback is .Some(ret_opt) {
                                     if ret_opt is .Some(rv) {
@@ -4288,12 +4547,7 @@ priv fn exec_frame(
                 let matched: i32 = if obj_ref == 0u32 {
                     0i32
                 } else if cp[idx] is .ClassRef { name: target } {
-                    if state.heap.kinds.view_of()[obj_ref.to_u64() - 1u64] is .Instance { idx: iidx } {
-                        let ocid = state.heap.instances.view_of()[iidx.to_u64()].class_id
-                        if is_subclass_of(classes, ocid, target) { 1i32 } else { 0i32 }
-                    } else {
-                        0i32
-                    }
+                    if heap_ref_instanceof(state.heap, classes, obj_ref, target) { 1i32 } else { 0i32 }
                 } else {
                     0i32
                 }

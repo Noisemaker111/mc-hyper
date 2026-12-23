@@ -69,6 +69,16 @@ pub struct AtSpec {
     pub ordinal: i32
     pub shift: str
     pub opcode: i32
+    pub args: Vec<str>
+}
+
+pub struct LocalParamSpec {
+    pub param_index: u64
+    pub is_local: bool
+    pub ordinal: i32
+    pub index: i32
+    pub args_only: bool
+    pub names: Vec<str>
 }
 
 pub struct InjectSpec {
@@ -78,6 +88,8 @@ pub struct InjectSpec {
     pub target_methods: Vec<str>
     pub at_points: Vec<AtSpec>
     pub cancellable: bool
+    pub local_capture: bool
+    pub local_params: Vec<LocalParamSpec>
     pub require: i32
     pub remap: bool
 }
@@ -139,6 +151,7 @@ pub struct RedirectSpec {
     pub is_static: bool
     pub target_methods: Vec<str>
     pub at: AtSpec
+    pub local_params: Vec<LocalParamSpec>
     pub require: i32
     pub remap: bool
 }
@@ -152,6 +165,7 @@ pub struct ModifyVariableSpec {
     pub args_only: bool
     pub index: i32
     pub ordinal: i32
+    pub local_params: Vec<LocalParamSpec>
     pub require: i32
     pub remap: bool
 }
@@ -163,6 +177,7 @@ pub struct ModifyArgSpec {
     pub target_methods: Vec<str>
     pub at: AtSpec
     pub arg_index: i32
+    pub local_params: Vec<LocalParamSpec>
     pub require: i32
     pub remap: bool
 }
@@ -173,6 +188,99 @@ pub struct ModifyReturnValueSpec {
     pub is_static: bool
     pub target_methods: Vec<str>
     pub at_points: Vec<AtSpec>
+    pub local_params: Vec<LocalParamSpec>
+    pub require: i32
+    pub remap: bool
+}
+
+pub struct WrapOperationSpec {
+    pub handler_name: str
+    pub handler_desc: str
+    pub is_static: bool
+    pub target_methods: Vec<str>
+    pub at_points: Vec<AtSpec>
+    pub local_params: Vec<LocalParamSpec>
+    pub require: i32
+    pub remap: bool
+}
+
+pub struct ModifyExpressionValueSpec {
+    pub handler_name: str
+    pub handler_desc: str
+    pub is_static: bool
+    pub target_methods: Vec<str>
+    pub at_points: Vec<AtSpec>
+    pub local_params: Vec<LocalParamSpec>
+    pub require: i32
+    pub remap: bool
+}
+
+pub struct WrapWithConditionSpec {
+    pub handler_name: str
+    pub handler_desc: str
+    pub is_static: bool
+    pub target_methods: Vec<str>
+    pub at_points: Vec<AtSpec>
+    pub local_params: Vec<LocalParamSpec>
+    pub require: i32
+    pub remap: bool
+}
+
+pub struct ModifyArgsSpec {
+    pub handler_name: str
+    pub handler_desc: str
+    pub is_static: bool
+    pub target_methods: Vec<str>
+    pub at: AtSpec
+    pub local_params: Vec<LocalParamSpec>
+    pub require: i32
+    pub remap: bool
+}
+
+pub struct ConstantSpec {
+    pub has_int: bool
+    pub int_value: i32
+    pub has_float: bool
+    pub float_bits: u32
+    pub has_long: bool
+    pub long_value: i64
+    pub has_double: bool
+    pub double_bits: u64
+    pub has_string: bool
+    pub string_value: str
+    pub has_class: bool
+    pub class_desc: str
+    pub null_value: bool
+    pub ordinal: i32
+}
+
+pub struct ModifyConstantSpec {
+    pub handler_name: str
+    pub handler_desc: str
+    pub is_static: bool
+    pub target_methods: Vec<str>
+    pub constants: Vec<ConstantSpec>
+    pub local_params: Vec<LocalParamSpec>
+    pub require: i32
+    pub remap: bool
+}
+
+pub struct WrapMethodSpec {
+    pub handler_name: str
+    pub handler_desc: str
+    pub is_static: bool
+    pub target_methods: Vec<str>
+    pub require: i32
+    pub remap: bool
+}
+
+pub struct ModifyReceiverSpec {
+    pub handler_name: str
+    pub handler_desc: str
+    pub is_static: bool
+    pub target_methods: Vec<str>
+    pub at_points: Vec<AtSpec>
+    pub local_params: Vec<LocalParamSpec>
     pub require: i32
     pub remap: bool
 }
@@ -200,6 +308,13 @@ pub struct MixinClassSpec {
     pub modify_vars: Vec<ModifyVariableSpec>
     pub modify_args: Vec<ModifyArgSpec>
     pub modify_returns: Vec<ModifyReturnValueSpec>
+    pub wrap_operations: Vec<WrapOperationSpec>
+    pub modify_exprs: Vec<ModifyExpressionValueSpec>
+    pub wrap_conditions: Vec<WrapWithConditionSpec>
+    pub modify_args_multi: Vec<ModifyArgsSpec>
+    pub modify_constants: Vec<ModifyConstantSpec>
+    pub wrap_methods: Vec<WrapMethodSpec>
+    pub modify_receivers: Vec<ModifyReceiverSpec>
     pub phase2_hooks: Vec<Phase2Hook>
 }
 
@@ -300,11 +415,63 @@ priv fn find_annotation(anns: [AnnotationNode], desc: str) -> Option<u64> {
     .None
 }
 
+priv fn clone_str_vec(vs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(vs.len())
+    for s in vs { out.push(s.clone()) }
+    out
+}
+
+priv fn clone_at_spec(at: AtSpec) -> AtSpec {
+    AtSpec {
+        value: at.value.clone(),
+        target: at.target.clone(),
+        ordinal: at.ordinal,
+        shift: at.shift.clone(),
+        opcode: at.opcode,
+        args: clone_str_vec(at.args.view_of()),
+    }
+}
+
+priv fn clone_local_params(lps: [LocalParamSpec]) -> Vec<LocalParamSpec> {
+    let out: Vec<LocalParamSpec> = Vec.with_capacity(lps.len())
+    for lp in lps {
+        out.push(LocalParamSpec {
+            param_index: lp.param_index,
+            is_local: lp.is_local,
+            ordinal: lp.ordinal,
+            index: lp.index,
+            args_only: lp.args_only,
+            names: clone_str_vec(lp.names.view_of()),
+        })
+    }
+    out
+}
+
+priv fn clone_constant_spec(c: ConstantSpec) -> ConstantSpec {
+    ConstantSpec {
+        has_int: c.has_int,
+        int_value: c.int_value,
+        has_float: c.has_float,
+        float_bits: c.float_bits,
+        has_long: c.has_long,
+        long_value: c.long_value,
+        has_double: c.has_double,
+        double_bits: c.double_bits,
+        has_string: c.has_string,
+        string_value: c.string_value.clone(),
+        has_class: c.has_class,
+        class_desc: c.class_desc.clone(),
+        null_value: c.null_value,
+        ordinal: c.ordinal,
+    }
+}
+
 priv fn parse_at_pairs(pairs: [AnnPair]) -> AtSpec {
     let value = ann_str(pairs, "value", "")
     let target = ann_str(pairs, "target", "")
     let ordinal = ann_int(pairs, "ordinal", -1i32)
     let opcode = ann_int(pairs, "opcode", -1i32)
+    let args = ann_str_list(pairs, "args")
     let shift: str = match find_pair(pairs, "shift") {
         .Some(idx) => {
             match pairs[idx].value {
@@ -321,7 +488,99 @@ priv fn parse_at_pairs(pairs: [AnnPair]) -> AtSpec {
         ordinal,
         shift: move shift,
         opcode,
+        args: move args,
     }
+}
+
+priv fn parse_constant_pairs(pairs: [AnnPair]) -> ConstantSpec {
+    let has_int = false
+    let int_value: i32 = 0i32
+    let has_float = false
+    let float_bits: u32 = 0u32
+    let has_long = false
+    let long_value: i64 = 0i64
+    let has_double = false
+    let double_bits: u64 = 0u64
+    let has_string = false
+    let string_value: str = ""
+    let has_class = false
+    let class_desc: str = ""
+    let null_value = false
+    let ordinal: i32 = -1i32
+
+    for p in pairs {
+        if p.name == "intValue" {
+            if p.value is .Int { value } { has_int = true; int_value = value }
+        } else if p.name == "floatValue" {
+            if p.value is .Float { bits } { has_float = true; float_bits = bits }
+        } else if p.name == "longValue" {
+            if p.value is .Long { value } { has_long = true; long_value = value }
+        } else if p.name == "doubleValue" {
+            if p.value is .Double { bits } { has_double = true; double_bits = bits }
+        } else if p.name == "stringValue" {
+            if p.value is .Str { value } { has_string = true; string_value = value.clone() }
+        } else if p.name == "classValue" {
+            if p.value is .ClassDesc { desc } { has_class = true; class_desc = desc.clone() }
+        } else if p.name == "nullValue" {
+            if p.value is .Bool { value } { null_value = value }
+        } else if p.name == "ordinal" {
+            if p.value is .Int { value } { ordinal = value }
+        }
+    }
+    ConstantSpec {
+        has_int,
+        int_value,
+        has_float,
+        float_bits,
+        has_long,
+        long_value,
+        has_double,
+        double_bits,
+        has_string,
+        string_value: move string_value,
+        has_class,
+        class_desc: move class_desc,
+        null_value,
+        ordinal,
+    }
+}
+
+priv fn parse_constant_list(pairs: [AnnPair]) -> Vec<ConstantSpec> {
+    let out: Vec<ConstantSpec> = []
+    let .Some(i) = find_pair(pairs, "constant") else { return out }
+    match pairs[i].value {
+        .Nested { pairs: np, .. } => {
+            out.push(parse_constant_pairs(np.view_of()))
+        }
+        .Array { items } => {
+            for item in items.view_of() {
+                if item is .Nested { pairs: np, .. } {
+                    out.push(parse_constant_pairs(np.view_of()))
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn extract_local_params(param_anns: [Vec<AnnotationNode>]) -> Vec<LocalParamSpec> {
+    let out: Vec<LocalParamSpec> = []
+    for pi in 0u64..param_anns.len() {
+        let anns = param_anns[pi].view_of()
+        if find_annotation(anns, "Lcom/llamalad7/mixinextras/sugar/Local;") is .Some(ai) {
+            let ps = anns[ai].pairs.view_of()
+            out.push(LocalParamSpec {
+                param_index: pi,
+                is_local: true,
+                ordinal: ann_int(ps, "ordinal", -1i32),
+                index: ann_int(ps, "index", -1i32),
+                args_only: ann_bool(ps, "argsOnly", false),
+                names: ann_str_list(ps, "name"),
+            })
+        }
+    }
+    out
 }
 
 priv fn parse_at_list(pairs: [AnnPair]) -> Vec<AtSpec> {
@@ -483,6 +742,13 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
     let modify_vars: Vec<ModifyVariableSpec> = []
     let modify_args: Vec<ModifyArgSpec> = []
     let modify_returns: Vec<ModifyReturnValueSpec> = []
+    let wrap_operations: Vec<WrapOperationSpec> = []
+    let modify_exprs: Vec<ModifyExpressionValueSpec> = []
+    let wrap_conditions: Vec<WrapWithConditionSpec> = []
+    let modify_args_multi: Vec<ModifyArgsSpec> = []
+    let modify_constants: Vec<ModifyConstantSpec> = []
+    let wrap_methods: Vec<WrapMethodSpec> = []
+    let modify_receivers: Vec<ModifyReceiverSpec> = []
     let phase2_hooks: Vec<Phase2Hook> = []
 
     for m in cf.methods.view_of() {
@@ -490,6 +756,7 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
         let is_static = (m.access_flags & ACC_STATIC) != 0u16
         let is_mutable = has_annotation(ma, "Lorg/spongepowered/asm/mixin/Mutable;")
         let is_final = has_annotation(ma, "Lorg/spongepowered/asm/mixin/Final;")
+        let local_params = extract_local_params(m.param_annotations.view_of())
 
         if has_annotation(ma, "Lorg/spongepowered/asm/mixin/Shadow;") {
             shadow_methods.push(ShadowMember {
@@ -507,6 +774,15 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
             let tms = ann_str_list(ps, "method")
             let ats = parse_at_list(ps)
             let cancellable = ann_bool(ps, "cancellable", false)
+            let local_capture = match find_pair(ps, "locals") {
+                .Some(li) => {
+                    match ps[li].value {
+                        .EnumConst { const_name, .. } => const_name != "NO_CAPTURE"
+                        _ => false
+                    }
+                }
+                .None => false
+            }
             let req = ann_int(ps, "require", -1i32)
             let remap = ann_bool(ps, "remap", true)
             injects.push(InjectSpec {
@@ -516,6 +792,8 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
                 target_methods: move tms,
                 at_points: move ats,
                 cancellable,
+                local_capture,
+                local_params: clone_local_params(local_params.view_of()),
                 require: req,
                 remap,
             })
@@ -560,9 +838,9 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
             let tms = ann_str_list(ps, "method")
             let ats = parse_at_list(ps)
             let at = if !ats.is_empty() {
-                ats.view_of()[0u64]
+                clone_at_spec(ats.view_of()[0u64])
             } else {
-                AtSpec { value: "", target: "", ordinal: -1i32, shift: "", opcode: -1i32 }
+                AtSpec { value: "", target: "", ordinal: -1i32, shift: "", opcode: -1i32, args: [] }
             }
             let req = ann_int(ps, "require", -1i32)
             let remap = ann_bool(ps, "remap", true)
@@ -571,13 +849,8 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
                 handler_desc: m.descriptor.clone(),
                 is_static,
                 target_methods: move tms,
-                at: AtSpec {
-                    value: at.value.clone(),
-                    target: at.target.clone(),
-                    ordinal: at.ordinal,
-                    shift: at.shift.clone(),
-                    opcode: at.opcode,
-                },
+                at: move at,
+                local_params: clone_local_params(local_params.view_of()),
                 require: req,
                 remap,
             })
@@ -587,9 +860,9 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
             let tms = ann_str_list(ps, "method")
             let ats = parse_at_list(ps)
             let at = if !ats.is_empty() {
-                ats.view_of()[0u64]
+                clone_at_spec(ats.view_of()[0u64])
             } else {
-                AtSpec { value: "HEAD", target: "", ordinal: -1i32, shift: "", opcode: -1i32 }
+                AtSpec { value: "HEAD", target: "", ordinal: -1i32, shift: "", opcode: -1i32, args: [] }
             }
             let args_only = ann_bool(ps, "argsOnly", false)
             let idx = ann_int(ps, "index", -1i32)
@@ -601,16 +874,11 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
                 handler_desc: m.descriptor.clone(),
                 is_static,
                 target_methods: move tms,
-                at: AtSpec {
-                    value: at.value.clone(),
-                    target: at.target.clone(),
-                    ordinal: at.ordinal,
-                    shift: at.shift.clone(),
-                    opcode: at.opcode,
-                },
+                at: move at,
                 args_only,
                 index: idx,
                 ordinal: ord,
+                local_params: clone_local_params(local_params.view_of()),
                 require: req,
                 remap,
             })
@@ -620,9 +888,9 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
             let tms = ann_str_list(ps, "method")
             let ats = parse_at_list(ps)
             let at = if !ats.is_empty() {
-                ats.view_of()[0u64]
+                clone_at_spec(ats.view_of()[0u64])
             } else {
-                AtSpec { value: "INVOKE", target: "", ordinal: -1i32, shift: "", opcode: -1i32 }
+                AtSpec { value: "INVOKE", target: "", ordinal: -1i32, shift: "", opcode: -1i32, args: [] }
             }
             let arg_index = ann_int(ps, "index", -1i32)
             let req = ann_int(ps, "require", -1i32)
@@ -632,14 +900,9 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
                 handler_desc: m.descriptor.clone(),
                 is_static,
                 target_methods: move tms,
-                at: AtSpec {
-                    value: at.value.clone(),
-                    target: at.target.clone(),
-                    ordinal: at.ordinal,
-                    shift: at.shift.clone(),
-                    opcode: at.opcode,
-                },
+                at: move at,
                 arg_index,
+                local_params: clone_local_params(local_params.view_of()),
                 require: req,
                 remap,
             })
@@ -656,42 +919,135 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
                 is_static,
                 target_methods: move tms,
                 at_points: move ats,
+                local_params: clone_local_params(local_params.view_of()),
                 require: req,
                 remap,
             })
         }
-
-        // Track remaining unimplemented injection/MixinExtras annotation types cleanly
-        for a in ma {
-            let p2: Option<Phase2Kind> = if a.type_desc == "Lorg/spongepowered/asm/mixin/injection/ModifyArgs;" {
-                .Some(.ModifyArgs)
-            } else if a.type_desc == "Lorg/spongepowered/asm/mixin/injection/ModifyConstant;" {
-                .Some(.ModifyConstant)
-            } else if a.type_desc == "Lcom/llamalad7/mixinextras/injector/ModifyExpressionValue;" {
-                .Some(.ModifyExpressionValue)
-            } else if a.type_desc == "Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;" {
-                .Some(.WrapOperation)
-            } else if a.type_desc == "Lcom/llamalad7/mixinextras/injector/v2/WrapWithCondition;"
-                || a.type_desc == "Lcom/llamalad7/mixinextras/injector/WrapWithCondition;" {
-                .Some(.WrapWithCondition)
-            } else if a.type_desc == "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;" {
-                .Some(.OtherInjection)
+        if find_annotation(ma, "Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;") is .Some(ai) {
+            let ps = ma[ai].pairs.view_of()
+            let tms = ann_str_list(ps, "method")
+            let ats = parse_at_list(ps)
+            let req = ann_int(ps, "require", -1i32)
+            let remap = ann_bool(ps, "remap", true)
+            wrap_operations.push(WrapOperationSpec {
+                handler_name: m.name.clone(),
+                handler_desc: m.descriptor.clone(),
+                is_static,
+                target_methods: move tms,
+                at_points: move ats,
+                local_params: clone_local_params(local_params.view_of()),
+                require: req,
+                remap,
+            })
+        }
+        if find_annotation(ma, "Lcom/llamalad7/mixinextras/injector/ModifyExpressionValue;") is .Some(ai) {
+            let ps = ma[ai].pairs.view_of()
+            let tms = ann_str_list(ps, "method")
+            let ats = parse_at_list(ps)
+            let req = ann_int(ps, "require", -1i32)
+            let remap = ann_bool(ps, "remap", true)
+            modify_exprs.push(ModifyExpressionValueSpec {
+                handler_name: m.name.clone(),
+                handler_desc: m.descriptor.clone(),
+                is_static,
+                target_methods: move tms,
+                at_points: move ats,
+                local_params: clone_local_params(local_params.view_of()),
+                require: req,
+                remap,
+            })
+        }
+        let wwc_opt: Option<u64> = match find_annotation(ma, "Lcom/llamalad7/mixinextras/injector/v2/WrapWithCondition;") {
+            .Some(idx) => .Some(idx)
+            .None => find_annotation(ma, "Lcom/llamalad7/mixinextras/injector/WrapWithCondition;")
+        }
+        if wwc_opt is .Some(ai) {
+            let ps = ma[ai].pairs.view_of()
+            let tms = ann_str_list(ps, "method")
+            let ats = parse_at_list(ps)
+            let req = ann_int(ps, "require", -1i32)
+            let remap = ann_bool(ps, "remap", true)
+            wrap_conditions.push(WrapWithConditionSpec {
+                handler_name: m.name.clone(),
+                handler_desc: m.descriptor.clone(),
+                is_static,
+                target_methods: move tms,
+                at_points: move ats,
+                local_params: clone_local_params(local_params.view_of()),
+                require: req,
+                remap,
+            })
+        }
+        if find_annotation(ma, "Lorg/spongepowered/asm/mixin/injection/ModifyArgs;") is .Some(ai) {
+            let ps = ma[ai].pairs.view_of()
+            let tms = ann_str_list(ps, "method")
+            let ats = parse_at_list(ps)
+            let at = if !ats.is_empty() {
+                clone_at_spec(ats.view_of()[0u64])
             } else {
-                .None
+                AtSpec { value: "INVOKE", target: "", ordinal: -1i32, shift: "", opcode: -1i32, args: [] }
             }
-            if p2 is .Some(kind) {
-                let ps = a.pairs.view_of()
-                let tms = ann_str_list(ps, "method")
-                let ats = parse_at_list(ps)
-                let at_val: str = if !ats.is_empty() { ats.view_of()[0u64].value.clone() } else { "" }
-                phase2_hooks.push(Phase2Hook {
-                    kind,
-                    handler_name: m.name.clone(),
-                    handler_desc: m.descriptor.clone(),
-                    target_methods: move tms,
-                    at_value: move at_val,
-                })
-            }
+            let req = ann_int(ps, "require", -1i32)
+            let remap = ann_bool(ps, "remap", true)
+            modify_args_multi.push(ModifyArgsSpec {
+                handler_name: m.name.clone(),
+                handler_desc: m.descriptor.clone(),
+                is_static,
+                target_methods: move tms,
+                at: move at,
+                local_params: clone_local_params(local_params.view_of()),
+                require: req,
+                remap,
+            })
+        }
+        if find_annotation(ma, "Lorg/spongepowered/asm/mixin/injection/ModifyConstant;") is .Some(ai) {
+            let ps = ma[ai].pairs.view_of()
+            let tms = ann_str_list(ps, "method")
+            let consts = parse_constant_list(ps)
+            let req = ann_int(ps, "require", -1i32)
+            let remap = ann_bool(ps, "remap", true)
+            modify_constants.push(ModifyConstantSpec {
+                handler_name: m.name.clone(),
+                handler_desc: m.descriptor.clone(),
+                is_static,
+                target_methods: move tms,
+                constants: move consts,
+                local_params: clone_local_params(local_params.view_of()),
+                require: req,
+                remap,
+            })
+        }
+        if find_annotation(ma, "Lcom/llamalad7/mixinextras/injector/wrapmethod/WrapMethod;") is .Some(ai) {
+            let ps = ma[ai].pairs.view_of()
+            let tms = ann_str_list(ps, "method")
+            let req = ann_int(ps, "require", -1i32)
+            let remap = ann_bool(ps, "remap", true)
+            wrap_methods.push(WrapMethodSpec {
+                handler_name: m.name.clone(),
+                handler_desc: m.descriptor.clone(),
+                is_static,
+                target_methods: move tms,
+                require: req,
+                remap,
+            })
+        }
+        if find_annotation(ma, "Lcom/llamalad7/mixinextras/injector/ModifyReceiver;") is .Some(ai) {
+            let ps = ma[ai].pairs.view_of()
+            let tms = ann_str_list(ps, "method")
+            let ats = parse_at_list(ps)
+            let req = ann_int(ps, "require", -1i32)
+            let remap = ann_bool(ps, "remap", true)
+            modify_receivers.push(ModifyReceiverSpec {
+                handler_name: m.name.clone(),
+                handler_desc: m.descriptor.clone(),
+                is_static,
+                target_methods: move tms,
+                at_points: move ats,
+                local_params: clone_local_params(local_params.view_of()),
+                require: req,
+                remap,
+            })
         }
     }
 
@@ -712,6 +1068,13 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
         modify_vars: move modify_vars,
         modify_args: move modify_args,
         modify_returns: move modify_returns,
+        wrap_operations: move wrap_operations,
+        modify_exprs: move modify_exprs,
+        wrap_conditions: move wrap_conditions,
+        modify_args_multi: move modify_args_multi,
+        modify_constants: move modify_constants,
+        wrap_methods: move wrap_methods,
+        modify_receivers: move modify_receivers,
         phase2_hooks: move phase2_hooks,
     })
 }
@@ -1242,6 +1605,7 @@ priv fn remap_at_spec(
         ordinal: at.ordinal,
         shift: at.shift.clone(),
         opcode: at.opcode,
+        args: clone_str_vec(at.args.view_of()),
     }
 }
 
@@ -1337,6 +1701,8 @@ pub fn apply_refmap_to_spec(
             target_methods: move tms,
             at_points: move ats,
             cancellable: inj.cancellable,
+            local_capture: inj.local_capture,
+            local_params: clone_local_params(inj.local_params.view_of()),
             require: inj.require,
             remap: inj.remap,
         })
@@ -1429,6 +1795,7 @@ pub fn apply_refmap_to_spec(
             is_static: rd.is_static,
             target_methods: move tms,
             at: move at,
+            local_params: clone_local_params(rd.local_params.view_of()),
             require: rd.require,
             remap: rd.remap,
         })
@@ -1448,12 +1815,13 @@ pub fn apply_refmap_to_spec(
             args_only: mv.args_only,
             index: mv.index,
             ordinal: mv.ordinal,
+            local_params: clone_local_params(mv.local_params.view_of()),
             require: mv.require,
             remap: mv.remap,
         })
     }
 
-    // 8. ModifyArgs
+    // 8. ModifyArg
     let modify_args: Vec<ModifyArgSpec> = Vec.with_capacity(spec.modify_args.len())
     for ma in spec.modify_args.view_of() {
         let tms = remap_selector_list(ma.target_methods.view_of(), refmaps, query, mcls, ma.remap, mut hits)
@@ -1465,6 +1833,7 @@ pub fn apply_refmap_to_spec(
             target_methods: move tms,
             at: move at,
             arg_index: ma.arg_index,
+            local_params: clone_local_params(ma.local_params.view_of()),
             require: ma.require,
             remap: ma.remap,
         })
@@ -1484,8 +1853,140 @@ pub fn apply_refmap_to_spec(
             is_static: mr.is_static,
             target_methods: move tms,
             at_points: move ats,
+            local_params: clone_local_params(mr.local_params.view_of()),
             require: mr.require,
             remap: mr.remap,
+        })
+    }
+
+    // 10. WrapOperations
+    let wrap_operations: Vec<WrapOperationSpec> = Vec.with_capacity(spec.wrap_operations.len())
+    for wo in spec.wrap_operations.view_of() {
+        let tms = remap_selector_list(wo.target_methods.view_of(), refmaps, query, mcls, wo.remap, mut hits)
+        let ats: Vec<AtSpec> = Vec.with_capacity(wo.at_points.len())
+        for at in wo.at_points.view_of() {
+            ats.push(remap_at_spec(at, refmaps, query, mcls, wo.remap, mut hits))
+        }
+        wrap_operations.push(WrapOperationSpec {
+            handler_name: wo.handler_name.clone(),
+            handler_desc: wo.handler_desc.clone(),
+            is_static: wo.is_static,
+            target_methods: move tms,
+            at_points: move ats,
+            local_params: clone_local_params(wo.local_params.view_of()),
+            require: wo.require,
+            remap: wo.remap,
+        })
+    }
+
+    // 11. ModifyExpressionValues
+    let modify_exprs: Vec<ModifyExpressionValueSpec> = Vec.with_capacity(spec.modify_exprs.len())
+    for me in spec.modify_exprs.view_of() {
+        let tms = remap_selector_list(me.target_methods.view_of(), refmaps, query, mcls, me.remap, mut hits)
+        let ats: Vec<AtSpec> = Vec.with_capacity(me.at_points.len())
+        for at in me.at_points.view_of() {
+            ats.push(remap_at_spec(at, refmaps, query, mcls, me.remap, mut hits))
+        }
+        modify_exprs.push(ModifyExpressionValueSpec {
+            handler_name: me.handler_name.clone(),
+            handler_desc: me.handler_desc.clone(),
+            is_static: me.is_static,
+            target_methods: move tms,
+            at_points: move ats,
+            local_params: clone_local_params(me.local_params.view_of()),
+            require: me.require,
+            remap: me.remap,
+        })
+    }
+
+    // 12. WrapWithConditions
+    let wrap_conditions: Vec<WrapWithConditionSpec> = Vec.with_capacity(spec.wrap_conditions.len())
+    for wc in spec.wrap_conditions.view_of() {
+        let tms = remap_selector_list(wc.target_methods.view_of(), refmaps, query, mcls, wc.remap, mut hits)
+        let ats: Vec<AtSpec> = Vec.with_capacity(wc.at_points.len())
+        for at in wc.at_points.view_of() {
+            ats.push(remap_at_spec(at, refmaps, query, mcls, wc.remap, mut hits))
+        }
+        wrap_conditions.push(WrapWithConditionSpec {
+            handler_name: wc.handler_name.clone(),
+            handler_desc: wc.handler_desc.clone(),
+            is_static: wc.is_static,
+            target_methods: move tms,
+            at_points: move ats,
+            local_params: clone_local_params(wc.local_params.view_of()),
+            require: wc.require,
+            remap: wc.remap,
+        })
+    }
+
+    // 13. ModifyArgs
+    let modify_args_multi: Vec<ModifyArgsSpec> = Vec.with_capacity(spec.modify_args_multi.len())
+    for mam in spec.modify_args_multi.view_of() {
+        let tms = remap_selector_list(mam.target_methods.view_of(), refmaps, query, mcls, mam.remap, mut hits)
+        let at = remap_at_spec(mam.at, refmaps, query, mcls, mam.remap, mut hits)
+        modify_args_multi.push(ModifyArgsSpec {
+            handler_name: mam.handler_name.clone(),
+            handler_desc: mam.handler_desc.clone(),
+            is_static: mam.is_static,
+            target_methods: move tms,
+            at: move at,
+            local_params: clone_local_params(mam.local_params.view_of()),
+            require: mam.require,
+            remap: mam.remap,
+        })
+    }
+
+    // 14. ModifyConstants
+    let modify_constants: Vec<ModifyConstantSpec> = Vec.with_capacity(spec.modify_constants.len())
+    for mc in spec.modify_constants.view_of() {
+        let tms = remap_selector_list(mc.target_methods.view_of(), refmaps, query, mcls, mc.remap, mut hits)
+        let cs: Vec<ConstantSpec> = Vec.with_capacity(mc.constants.len())
+        for c in mc.constants.view_of() {
+            cs.push(clone_constant_spec(c))
+        }
+        modify_constants.push(ModifyConstantSpec {
+            handler_name: mc.handler_name.clone(),
+            handler_desc: mc.handler_desc.clone(),
+            is_static: mc.is_static,
+            target_methods: move tms,
+            constants: move cs,
+            local_params: clone_local_params(mc.local_params.view_of()),
+            require: mc.require,
+            remap: mc.remap,
+        })
+    }
+
+    // 15. WrapMethods
+    let wrap_methods: Vec<WrapMethodSpec> = Vec.with_capacity(spec.wrap_methods.len())
+    for wm in spec.wrap_methods.view_of() {
+        let tms = remap_selector_list(wm.target_methods.view_of(), refmaps, query, mcls, wm.remap, mut hits)
+        wrap_methods.push(WrapMethodSpec {
+            handler_name: wm.handler_name.clone(),
+            handler_desc: wm.handler_desc.clone(),
+            is_static: wm.is_static,
+            target_methods: move tms,
+            require: wm.require,
+            remap: wm.remap,
+        })
+    }
+
+    // 16. ModifyReceivers
+    let modify_receivers: Vec<ModifyReceiverSpec> = Vec.with_capacity(spec.modify_receivers.len())
+    for mrc in spec.modify_receivers.view_of() {
+        let tms = remap_selector_list(mrc.target_methods.view_of(), refmaps, query, mcls, mrc.remap, mut hits)
+        let ats: Vec<AtSpec> = Vec.with_capacity(mrc.at_points.len())
+        for at in mrc.at_points.view_of() {
+            ats.push(remap_at_spec(at, refmaps, query, mcls, mrc.remap, mut hits))
+        }
+        modify_receivers.push(ModifyReceiverSpec {
+            handler_name: mrc.handler_name.clone(),
+            handler_desc: mrc.handler_desc.clone(),
+            is_static: mrc.is_static,
+            target_methods: move tms,
+            at_points: move ats,
+            local_params: clone_local_params(mrc.local_params.view_of()),
+            require: mrc.require,
+            remap: mrc.remap,
         })
     }
 
@@ -1525,6 +2026,13 @@ pub fn apply_refmap_to_spec(
         modify_vars: move modify_vars,
         modify_args: move modify_args,
         modify_returns: move modify_returns,
+        wrap_operations: move wrap_operations,
+        modify_exprs: move modify_exprs,
+        wrap_conditions: move wrap_conditions,
+        modify_args_multi: move modify_args_multi,
+        modify_constants: move modify_constants,
+        wrap_methods: move wrap_methods,
+        modify_receivers: move modify_receivers,
         phase2_hooks: move p2s,
     }
     (move out, hits)
@@ -1818,6 +2326,13 @@ pub fn resolve_bundle_refmaps(mut bundle: ModWeaveBundle, env: str) -> u64 {
                     modify_vars: [],
                     modify_args: [],
                     modify_returns: [],
+                    wrap_operations: [],
+                    modify_exprs: [],
+                    wrap_conditions: [],
+                    modify_args_multi: [],
+                    modify_constants: [],
+                    wrap_methods: [],
+                    modify_receivers: [],
                     phase2_hooks: [],
                 },
                 class_file: ClassFile {

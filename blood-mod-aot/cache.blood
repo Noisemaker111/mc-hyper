@@ -5,7 +5,7 @@
 /// ZIP decompression, zero classfile parsing, zero bytecode lowering, and zero recompilation.
 namespace mod_aot
 
-pub const AOT_COMPILER_VERSION: str = "blood-mod-aot-v4.0"
+pub const AOT_COMPILER_VERSION: str = "blood-mod-aot-v4.1"
 
 pub enum CacheError {
     Io { err: std.sys.IoError }
@@ -28,8 +28,16 @@ pub struct WeaveSummary {
     pub injects_woven: u64
     pub redirects_woven: u64
     pub modify_args_woven: u64
+    pub modify_args_multi_woven: u64
     pub modify_vars_woven: u64
     pub modify_returns_woven: u64
+    pub modify_constants_woven: u64
+    pub wrap_operations_woven: u64
+    pub modify_expr_woven: u64
+    pub wrap_conditions_woven: u64
+    pub wrap_methods_woven: u64
+    pub modify_receivers_woven: u64
+    pub locals_captured: u64
     pub overwrites_woven: u64
     pub accessors_woven: u64
     pub invokers_woven: u64
@@ -44,8 +52,16 @@ pub fn empty_weave_summary() -> WeaveSummary {
         injects_woven: 0u64,
         redirects_woven: 0u64,
         modify_args_woven: 0u64,
+        modify_args_multi_woven: 0u64,
         modify_vars_woven: 0u64,
         modify_returns_woven: 0u64,
+        modify_constants_woven: 0u64,
+        wrap_operations_woven: 0u64,
+        modify_expr_woven: 0u64,
+        wrap_conditions_woven: 0u64,
+        wrap_methods_woven: 0u64,
+        modify_receivers_woven: 0u64,
+        locals_captured: 0u64,
         overwrites_woven: 0u64,
         accessors_woven: 0u64,
         invokers_woven: 0u64,
@@ -308,8 +324,16 @@ priv fn serialize_manifest_json(
     out.push_str("\"injects\": ${m.weave.injects_woven}, ")
     out.push_str("\"redirects\": ${m.weave.redirects_woven}, ")
     out.push_str("\"modify_args\": ${m.weave.modify_args_woven}, ")
+    out.push_str("\"modify_args_multi\": ${m.weave.modify_args_multi_woven}, ")
     out.push_str("\"modify_vars\": ${m.weave.modify_vars_woven}, ")
     out.push_str("\"modify_returns\": ${m.weave.modify_returns_woven}, ")
+    out.push_str("\"modify_constants\": ${m.weave.modify_constants_woven}, ")
+    out.push_str("\"wrap_operations\": ${m.weave.wrap_operations_woven}, ")
+    out.push_str("\"modify_exprs\": ${m.weave.modify_expr_woven}, ")
+    out.push_str("\"wrap_conditions\": ${m.weave.wrap_conditions_woven}, ")
+    out.push_str("\"wrap_methods\": ${m.weave.wrap_methods_woven}, ")
+    out.push_str("\"modify_receivers\": ${m.weave.modify_receivers_woven}, ")
+    out.push_str("\"locals_captured\": ${m.weave.locals_captured}, ")
     out.push_str("\"overwrites\": ${m.weave.overwrites_woven}, ")
     out.push_str("\"accessors\": ${m.weave.accessors_woven}, ")
     out.push_str("\"invokers\": ${m.weave.invokers_woven}, ")
@@ -489,8 +513,16 @@ pub fn parse_manifest_json(raw: [u8], cache_dir: str, path: str) -> (ModCacheMan
             injects_woven: try { ws.field("injects")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
             redirects_woven: try { ws.field("redirects")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
             modify_args_woven: try { ws.field("modify_args")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            modify_args_multi_woven: try { ws.field("modify_args_multi")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
             modify_vars_woven: try { ws.field("modify_vars")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
             modify_returns_woven: try { ws.field("modify_returns")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            modify_constants_woven: try { ws.field("modify_constants")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            wrap_operations_woven: try { ws.field("wrap_operations")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            modify_expr_woven: try { ws.field("modify_exprs")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            wrap_conditions_woven: try { ws.field("wrap_conditions")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            wrap_methods_woven: try { ws.field("wrap_methods")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            modify_receivers_woven: try { ws.field("modify_receivers")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
+            locals_captured: try { ws.field("locals_captured")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
             overwrites_woven: try { ws.field("overwrites")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
             accessors_woven: try { ws.field("accessors")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
             invokers_woven: try { ws.field("invokers")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 },
@@ -846,8 +878,16 @@ pub fn compile_jar_cached(
             injects_woven: ws.injects_head_woven + ws.injects_return_woven + ws.injects_tail_woven + ws.injects_invoke_woven + ws.injects_field_woven,
             redirects_woven: ws.redirects_woven,
             modify_args_woven: ws.modify_args_woven,
+            modify_args_multi_woven: ws.modify_args_multi_woven,
             modify_vars_woven: ws.modify_vars_woven,
             modify_returns_woven: ws.modify_returns_woven,
+            modify_constants_woven: ws.modify_constants_woven,
+            wrap_operations_woven: ws.wrap_operations_woven,
+            modify_expr_woven: ws.modify_expr_woven,
+            wrap_conditions_woven: ws.wrap_conditions_woven,
+            wrap_methods_woven: ws.wrap_methods_woven,
+            modify_receivers_woven: ws.modify_receivers_woven,
+            locals_captured: ws.locals_captured,
             overwrites_woven: ws.overwrites_woven,
             accessors_woven: ws.accessors_woven,
             invokers_woven: ws.invokers_woven,

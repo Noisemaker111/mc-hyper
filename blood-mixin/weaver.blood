@@ -41,6 +41,14 @@ pub struct WeaveStats {
     pub modify_vars_woven: u64
     pub modify_args_woven: u64
     pub modify_returns_woven: u64
+    pub wrap_operations_woven: u64
+    pub modify_expr_woven: u64
+    pub wrap_conditions_woven: u64
+    pub modify_args_multi_woven: u64
+    pub modify_constants_woven: u64
+    pub wrap_methods_woven: u64
+    pub modify_receivers_woven: u64
+    pub locals_captured: u64
     pub unique_fields_copied: u64
     pub unique_methods_copied: u64
     pub interfaces_added: u64
@@ -74,6 +82,14 @@ pub fn empty_weave_stats() -> WeaveStats {
         modify_vars_woven: 0u64,
         modify_args_woven: 0u64,
         modify_returns_woven: 0u64,
+        wrap_operations_woven: 0u64,
+        modify_expr_woven: 0u64,
+        wrap_conditions_woven: 0u64,
+        modify_args_multi_woven: 0u64,
+        modify_constants_woven: 0u64,
+        wrap_methods_woven: 0u64,
+        modify_receivers_woven: 0u64,
+        locals_captured: 0u64,
         unique_fields_copied: 0u64,
         unique_methods_copied: 0u64,
         interfaces_added: 0u64,
@@ -257,6 +273,7 @@ priv fn dummy_method() -> MethodInfo {
         code: .None,
         attrs: [],
         annotations: [],
+        param_annotations: [],
     }
 }
 
@@ -1781,7 +1798,467 @@ priv fn add_synthesized_method(
         code: .Some(move code),
         attrs: move attrs,
         annotations: [],
+        param_annotations: [],
     })
+}
+
+// ── Phase 2 Bytecode Helpers: Boxing, Unboxing, Int Consts, LambdaMetafactory, @Local ──
+
+priv fn jvm_type_to_desc(ty: JvmType) -> str {
+    match ty {
+        .Boolean => "Z"
+        .Byte => "B"
+        .Char => "C"
+        .Short => "S"
+        .Int => "I"
+        .Long => "J"
+        .Float => "F"
+        .Double => "D"
+        .Void => "V"
+        .Ref { desc } => desc.clone()
+    }
+}
+
+priv fn ref_desc_to_checkcast_name(desc: str) -> str {
+    if desc.starts_with("L") && desc.ends_with(";") && desc.len() >= 3u64 {
+        return desc[1u64..desc.len() - 1u64].clone()
+    }
+    desc.clone()
+}
+
+priv fn jvm_types_ref_compat(a: JvmType, b: JvmType) -> bool {
+    if jvm_types_equal(a, b) {
+        return true
+    }
+    if a is .Ref { .. } && b is .Ref { .. } {
+        return true
+    }
+    false
+}
+
+priv fn is_operation_type(t: JvmType) -> bool {
+    if t is .Ref { desc } {
+        return desc == "Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;"
+    }
+    false
+}
+
+priv fn is_args_type(t: JvmType) -> bool {
+    if t is .Ref { desc } {
+        return desc == "Lorg/spongepowered/asm/mixin/injection/invoke/arg/Args;"
+    }
+    false
+}
+
+priv fn emit_default_val(mut bc: Vec<u8>, ty: JvmType) {
+    match ty {
+        .Boolean | .Byte | .Char | .Short | .Int => bc.push(0x03u8) // iconst_0
+        .Long => bc.push(0x09u8) // lconst_0
+        .Float => bc.push(0x0bu8) // fconst_0
+        .Double => bc.push(0x0eu8) // dconst_0
+        .Ref { .. } => bc.push(0x01u8) // aconst_null
+        .Void => {}
+    }
+}
+
+priv fn emit_int_const(mut target_cf: ClassFile, mut bc: Vec<u8>, v: i32) fails { WeaveError } {
+    if v >= -1i32 && v <= 5i32 {
+        bc.push((0x03i32 + v).to_u8())
+    } else if v >= -128i32 && v <= 127i32 {
+        bc.push(0x10u8) // bipush
+        bc.push(v.to_i8().to_u8())
+    } else if v >= -32_768i32 && v <= 32_767i32 {
+        bc.push(0x11u8) // sipush
+        emit_u16(mut bc, v.to_i16().to_u16())
+    } else {
+        let ci = try { cp_add_integer(mut target_cf.cp, v)? } catch { err => fail .Class { err } }
+        emit_ldc(mut bc, ci)
+    }
+}
+
+priv fn emit_checkcast_if_needed(mut target_cf: ClassFile, mut bc: Vec<u8>, actual: JvmType, expected: JvmType) fails { WeaveError } {
+    if jvm_types_equal(actual, expected) {
+        return
+    }
+    if expected is .Ref { desc } {
+        if desc != "Ljava/lang/Object;" {
+            let cname = ref_desc_to_checkcast_name(desc)
+            let cidx = try { cp_add_class(mut target_cf.cp, cname)? } catch { err => fail .Class { err } }
+            bc.push(0xc0u8) // checkcast
+            emit_u16(mut bc, cidx)
+        }
+    }
+}
+
+priv fn emit_box_primitive(mut target_cf: ClassFile, mut bc: Vec<u8>, ty: JvmType) fails { WeaveError } {
+    let spec: Option<(str, str)> = match ty {
+        .Boolean => .Some(("java/lang/Boolean", "(Z)Ljava/lang/Boolean;"))
+        .Byte => .Some(("java/lang/Byte", "(B)Ljava/lang/Byte;"))
+        .Char => .Some(("java/lang/Character", "(C)Ljava/lang/Character;"))
+        .Short => .Some(("java/lang/Short", "(S)Ljava/lang/Short;"))
+        .Int => .Some(("java/lang/Integer", "(I)Ljava/lang/Integer;"))
+        .Long => .Some(("java/lang/Long", "(J)Ljava/lang/Long;"))
+        .Float => .Some(("java/lang/Float", "(F)Ljava/lang/Float;"))
+        .Double => .Some(("java/lang/Double", "(D)Ljava/lang/Double;"))
+        .Void => {
+            bc.push(0x01u8) // aconst_null
+            .None
+        }
+        .Ref { .. } => .None
+    }
+    if spec is .Some(pair) {
+        let mref = try { cp_add_methodref(mut target_cf.cp, pair.0, "valueOf", pair.1)? } catch { err => fail .Class { err } }
+        bc.push(0xb8u8) // invokestatic
+        emit_u16(mut bc, mref)
+    }
+}
+
+priv fn emit_unbox_or_cast(mut target_cf: ClassFile, mut bc: Vec<u8>, ty: JvmType) fails { WeaveError } {
+    match ty {
+        .Boolean => {
+            let cidx = try { cp_add_class(mut target_cf.cp, "java/lang/Boolean")? } catch { err => fail .Class { err } }
+            let mref = try { cp_add_methodref(mut target_cf.cp, "java/lang/Boolean", "booleanValue", "()Z")? } catch { err => fail .Class { err } }
+            bc.push(0xc0u8); emit_u16(mut bc, cidx); bc.push(0xb6u8); emit_u16(mut bc, mref)
+        }
+        .Byte => {
+            let cidx = try { cp_add_class(mut target_cf.cp, "java/lang/Byte")? } catch { err => fail .Class { err } }
+            let mref = try { cp_add_methodref(mut target_cf.cp, "java/lang/Byte", "byteValue", "()B")? } catch { err => fail .Class { err } }
+            bc.push(0xc0u8); emit_u16(mut bc, cidx); bc.push(0xb6u8); emit_u16(mut bc, mref)
+        }
+        .Char => {
+            let cidx = try { cp_add_class(mut target_cf.cp, "java/lang/Character")? } catch { err => fail .Class { err } }
+            let mref = try { cp_add_methodref(mut target_cf.cp, "java/lang/Character", "charValue", "()C")? } catch { err => fail .Class { err } }
+            bc.push(0xc0u8); emit_u16(mut bc, cidx); bc.push(0xb6u8); emit_u16(mut bc, mref)
+        }
+        .Short => {
+            let cidx = try { cp_add_class(mut target_cf.cp, "java/lang/Short")? } catch { err => fail .Class { err } }
+            let mref = try { cp_add_methodref(mut target_cf.cp, "java/lang/Short", "shortValue", "()S")? } catch { err => fail .Class { err } }
+            bc.push(0xc0u8); emit_u16(mut bc, cidx); bc.push(0xb6u8); emit_u16(mut bc, mref)
+        }
+        .Int => {
+            let cidx = try { cp_add_class(mut target_cf.cp, "java/lang/Integer")? } catch { err => fail .Class { err } }
+            let mref = try { cp_add_methodref(mut target_cf.cp, "java/lang/Integer", "intValue", "()I")? } catch { err => fail .Class { err } }
+            bc.push(0xc0u8); emit_u16(mut bc, cidx); bc.push(0xb6u8); emit_u16(mut bc, mref)
+        }
+        .Long => {
+            let cidx = try { cp_add_class(mut target_cf.cp, "java/lang/Long")? } catch { err => fail .Class { err } }
+            let mref = try { cp_add_methodref(mut target_cf.cp, "java/lang/Long", "longValue", "()J")? } catch { err => fail .Class { err } }
+            bc.push(0xc0u8); emit_u16(mut bc, cidx); bc.push(0xb6u8); emit_u16(mut bc, mref)
+        }
+        .Float => {
+            let cidx = try { cp_add_class(mut target_cf.cp, "java/lang/Float")? } catch { err => fail .Class { err } }
+            let mref = try { cp_add_methodref(mut target_cf.cp, "java/lang/Float", "floatValue", "()F")? } catch { err => fail .Class { err } }
+            bc.push(0xc0u8); emit_u16(mut bc, cidx); bc.push(0xb6u8); emit_u16(mut bc, mref)
+        }
+        .Double => {
+            let cidx = try { cp_add_class(mut target_cf.cp, "java/lang/Double")? } catch { err => fail .Class { err } }
+            let mref = try { cp_add_methodref(mut target_cf.cp, "java/lang/Double", "doubleValue", "()D")? } catch { err => fail .Class { err } }
+            bc.push(0xc0u8); emit_u16(mut bc, cidx); bc.push(0xb6u8); emit_u16(mut bc, mref)
+        }
+        .Ref { desc } => {
+            if desc != "Ljava/lang/Object;" {
+                let cname = ref_desc_to_checkcast_name(desc)
+                let cidx = try { cp_add_class(mut target_cf.cp, cname)? } catch { err => fail .Class { err } }
+                bc.push(0xc0u8) // checkcast
+                emit_u16(mut bc, cidx)
+            }
+        }
+        .Void => bc.push(0x57u8) // pop
+    }
+}
+
+priv fn add_operation_indy(
+    mut target_cf: ClassFile,
+    orig_method_name: str,
+    orig_method_desc: str,
+    capture_this: bool,
+) -> u16 fails { WeaveError } {
+    let bsm_mref = try {
+        cp_add_methodref(
+            mut target_cf.cp,
+            "java/lang/invoke/LambdaMetafactory",
+            "metafactory",
+            "(Ljava/lang/invoke/MethodHandles$$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+        )?
+    } catch { err => fail .Class { err } }
+    let bsm_mh = try { cp_add_method_handle(mut target_cf.cp, 6u8, bsm_mref)? } catch { err => fail .Class { err } }
+    let sam_mt = try { cp_add_method_type(mut target_cf.cp, "([Ljava/lang/Object;)Ljava/lang/Object;")? } catch { err => fail .Class { err } }
+    let impl_mref = try {
+        cp_add_methodref(mut target_cf.cp, target_cf.this_name, orig_method_name, orig_method_desc)?
+    } catch { err => fail .Class { err } }
+    let impl_kind: u8 = if capture_this { 7u8 } else { 6u8 } // REF_invokeSpecial / REF_invokeStatic
+    let impl_mh = try { cp_add_method_handle(mut target_cf.cp, impl_kind, impl_mref)? } catch { err => fail .Class { err } }
+
+    let bsm_args: Vec<u16> = [sam_mt, impl_mh, sam_mt]
+    let bsm_idx: u16 = 0u16
+    let found_bsm = false
+    let existing = target_cf.bootstrap_methods.view_of()
+    for i in 0u64..existing.len() {
+        if existing[i].method_ref == bsm_mh && existing[i].arguments.len() == 3u64 {
+            let av = existing[i].arguments.view_of()
+            if av[0u64] == sam_mt && av[1u64] == impl_mh && av[2u64] == sam_mt {
+                bsm_idx = i.to_u16()
+                found_bsm = true
+                break
+            }
+        }
+    }
+    if !found_bsm {
+        bsm_idx = target_cf.bootstrap_methods.len().to_u16()
+        target_cf.bootstrap_methods.push(BootstrapMethod { method_ref: bsm_mh, arguments: move bsm_args })
+        try { sync_bootstrap_methods_attr(mut target_cf)? } catch { err => fail .Class { err } }
+    }
+    let indy_desc: str = if capture_this {
+        "(L${target_cf.this_name};)Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;"
+    } else {
+        "()Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;"
+    }
+    try { cp_add_invoke_dynamic(mut target_cf.cp, bsm_idx, "call", indy_desc)? } catch { err => fail .Class { err } }
+}
+
+// ── LocalVariableTable & `@Local` / `LocalCapture` resolver ─────────────────
+
+priv struct LvtEntry {
+    start_pc: u64
+    end_pc: u64
+    name: str
+    desc: str
+    slot: u16
+}
+
+priv fn parse_local_variable_table(code: CodeAttr, cp: [CpEntry]) -> Vec<LvtEntry> {
+    let out: Vec<LvtEntry> = []
+    for a in code.attrs.view_of() {
+        if a.name != "LocalVariableTable" { continue }
+        let raw = a.data.view_of()
+        if raw.len() < 2u64 { continue }
+        let count = read_be_u16(raw, 0u64).to_u64()
+        for i in 0u64..count {
+            let off = 2u64 + i * 10u64
+            if off + 10u64 > raw.len() { break }
+            let start_pc = read_be_u16(raw, off).to_u64()
+            let length = read_be_u16(raw, off + 2u64).to_u64()
+            let name_idx = read_be_u16(raw, off + 4u64)
+            let desc_idx = read_be_u16(raw, off + 6u64)
+            let slot = read_be_u16(raw, off + 8u64)
+            let name_opt: Option<str> = try { .Some(cp_utf8(cp, name_idx)?) } catch { ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. } | ClassError.BadMagic { .. } | ClassError.Truncated { .. } | ClassError.InvalidCpTag { .. } | ClassError.InvalidAnnotationTag { .. } | ClassError.AttributeOverflow { .. } | ClassError.CpOverflow { .. } => .None }
+            let desc_opt: Option<str> = try { .Some(cp_utf8(cp, desc_idx)?) } catch { ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. } | ClassError.BadMagic { .. } | ClassError.Truncated { .. } | ClassError.InvalidCpTag { .. } | ClassError.InvalidAnnotationTag { .. } | ClassError.AttributeOverflow { .. } | ClassError.CpOverflow { .. } => .None }
+            if desc_opt is .Some(desc) {
+                let name = name_opt ?? ""
+                if !desc.is_empty() {
+                    out.push(LvtEntry { start_pc, end_pc: start_pc + length, name: move name, desc: move desc, slot })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn find_local_param_spec(local_params: [LocalParamSpec], param_index: u64) -> Option<u64> {
+    for i in 0u64..local_params.len() {
+        if local_params[i].param_index == param_index && local_params[i].is_local {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Resolve a verifier-safe local variable slot for `@Local` or `LocalCapture` at `splice_pc`.
+/// Checks: (1) method parameters when `args_only` or explicit param slot,
+/// (2) `LocalVariableTable` active entries at `splice_pc`,
+/// (3) straight-line primitive stores before `splice_pc` when LVT is stripped.
+/// Returns `.None` if no slot can be proven type-safe at `splice_pc` (caller pushes typed default).
+priv fn resolve_local_slot(
+    cur_code: CodeAttr,
+    lvt: [LvtEntry],
+    target_is_static: bool,
+    target_sig: MethodSig,
+    splice_pc: u64,
+    want_ty: JvmType,
+    lp_opt: Option<LocalParamSpec>,
+    fallback_ord: i32,
+) -> Option<u16> fails { WeaveError } {
+    let min_slot: u16 = if target_is_static { 0u16 } else { 1u16 }
+    let param_end_slot: u16 = min_slot + target_sig.param_slots
+
+    let explicit_idx: i32 = match lp_opt {
+        .Some(lp) => lp.index
+        .None => -1i32
+    }
+    let want_ord: i32 = match lp_opt {
+        .Some(lp) => if lp.ordinal >= 0i32 { lp.ordinal } else { 0i32 }
+        .None => fallback_ord
+    }
+    let args_only: bool = match lp_opt {
+        .Some(lp) => lp.args_only
+        .None => false
+    }
+
+    // 1. Explicit `@Local(index = N)` — verify type via params or LVT at splice_pc
+    if explicit_idx >= 0i32 {
+        let target_slot = explicit_idx.to_u16()
+        let pslot: u16 = min_slot
+        for p in target_sig.params.view_of() {
+            if pslot == target_slot && jvm_types_equal(p, want_ty) {
+                return .Some(target_slot)
+            }
+            pslot += type_slots(p)
+        }
+        for e in lvt {
+            if e.slot == target_slot && e.start_pc <= splice_pc && splice_pc <= e.end_pc {
+                let ety = parse_field_type(e.desc)?
+                if jvm_types_equal(ety, want_ty) {
+                    return .Some(target_slot)
+                }
+            }
+        }
+        return .None
+    }
+
+    // 2. `@Local(argsOnly = true)` — match target method parameter of matching type
+    if args_only {
+        return find_param_slot_of_type(target_is_static, target_sig, want_ty, want_ord)
+    }
+
+    // 3. `@Local(name = { ... })` — match LocalVariableTable by variable name & exact type
+    if lp_opt is .Some(lp) {
+        if !lp.names.is_empty() {
+            for e in lvt {
+                if e.slot >= min_slot && e.start_pc <= splice_pc && splice_pc <= e.end_pc {
+                    if lp.names.contains(e.name) {
+                        let ety = parse_field_type(e.desc)?
+                        if jvm_types_equal(ety, want_ty) {
+                            return .Some(e.slot)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. `LocalVariableTable` active entries at `splice_pc` (for LocalCapture: non-param locals first)
+    if !lvt.is_empty() {
+        let matched_slots: Vec<u16> = []
+        let skip_params = lp_opt is .None
+        for e in lvt {
+            if e.slot < min_slot { continue }
+            if skip_params && e.slot < param_end_slot { continue }
+            if e.start_pc <= splice_pc && splice_pc <= e.end_pc {
+                let ety = parse_field_type(e.desc)?
+                if jvm_types_equal(ety, want_ty) && !matched_slots.contains(e.slot) {
+                    matched_slots.push(e.slot)
+                }
+            }
+        }
+        if !matched_slots.is_empty() {
+            matched_slots.sort()
+            if want_ord >= 0i32 && want_ord.to_u64() < matched_slots.len() {
+                return .Some(matched_slots.view_of()[want_ord.to_u64()])
+            }
+            if lp_opt is .Some(_) {
+                return .Some(matched_slots.view_of()[0u64])
+            }
+        }
+    }
+
+    // 5. Fallback when LVT is stripped: check straight-line primitive stores before splice_pc
+    let is_prim = !(want_ty is .Ref { .. }) && !(want_ty is .Void)
+    if is_prim && splice_pc > 0u64 {
+        let bc = cur_code.bytecode.view_of()
+        let straight_line = true
+        let stores: Vec<u16> = []
+        let pc: u64 = 0u64
+        while pc < splice_pc && pc < bc.len() {
+            let op = bc[pc]
+            if is_branch16_op(op) || is_branch32_op(op) || op == 0xaau8 || op == 0xabu8 {
+                straight_line = false
+                break
+            }
+            if decode_local_store_slot(bc, pc, want_ty) is .Some(st_slot) {
+                if st_slot >= param_end_slot && !stores.contains(st_slot) {
+                    stores.push(st_slot)
+                }
+            }
+            pc += instr_len(bc, pc)?
+        }
+        if straight_line && !stores.is_empty() {
+            if lp_opt is .Some(_) {
+                // MixinExtras @Local ordinal includes matching params + locals
+                let combined: Vec<u16> = []
+                let pslot: u16 = min_slot
+                for p in target_sig.params.view_of() {
+                    if jvm_types_equal(p, want_ty) { combined.push(pslot) }
+                    pslot += type_slots(p)
+                }
+                for st in stores.view_of() { combined.push(st) }
+                if want_ord >= 0i32 && want_ord.to_u64() < combined.len() {
+                    return .Some(combined.view_of()[want_ord.to_u64()])
+                }
+            } else if want_ord >= 0i32 && want_ord.to_u64() < stores.len() {
+                return .Some(stores.view_of()[want_ord.to_u64()])
+            }
+        }
+    }
+
+    // 6. Final check for `@Local`: matching method parameter slot
+    if lp_opt is .Some(_) {
+        return find_param_slot_of_type(target_is_static, target_sig, want_ty, want_ord)
+    }
+    .None
+}
+
+/// Emit bytecode loading trailing handler parameters (`hsig.params[start_idx..]`),
+/// supporting `@Local` sugar, target method parameter capture, and verifier-safe defaults.
+priv fn emit_extra_handler_params(
+    mut target_cf: ClassFile,
+    cur_code: CodeAttr,
+    lvt: [LvtEntry],
+    target_is_static: bool,
+    target_sig: MethodSig,
+    hsig: MethodSig,
+    local_params: [LocalParamSpec],
+    start_param_idx: u64,
+    splice_pc: u64,
+    mut bc: Vec<u8>,
+    mut stats: WeaveStats,
+) fails { WeaveError } {
+    let t_cursor: u64 = 0u64
+    let t_slot: u16 = if target_is_static { 0u16 } else { 1u16 }
+    let pi = start_param_idx
+    while pi < hsig.params.len() {
+        let hp = hsig.params.view_of()[pi]
+        if find_local_param_spec(local_params, pi) is .Some(lpi) {
+            let lp = local_params[lpi]
+            let lp_copy = LocalParamSpec {
+                param_index: lp.param_index,
+                is_local: lp.is_local,
+                ordinal: lp.ordinal,
+                index: lp.index,
+                args_only: lp.args_only,
+                names: [],
+            }
+            for nm in lp.names.view_of() { lp_copy.names.push(nm.clone()) }
+            if resolve_local_slot(cur_code, lvt, target_is_static, target_sig, splice_pc, hp, .Some(move lp_copy), 0i32)? is .Some(slot) {
+                emit_load(mut bc, hp, slot)
+                stats.locals_captured += 1u64
+            } else {
+                emit_default_val(mut bc, hp)
+            }
+        } else if t_cursor < target_sig.params.len() {
+            let tp = target_sig.params.view_of()[t_cursor]
+            if jvm_types_ref_compat(tp, hp) {
+                emit_load(mut bc, tp, t_slot)
+                emit_checkcast_if_needed(mut target_cf, mut bc, tp, hp)?
+            } else {
+                emit_default_val(mut bc, hp)
+            }
+            t_slot += type_slots(tp)
+            t_cursor += 1u64
+        } else {
+            emit_default_val(mut bc, hp)
+        }
+        pi += 1u64
+    }
 }
 
 // ── `@Accessor` weaver ──────────────────────────────────────────────────────
@@ -2238,8 +2715,12 @@ priv fn find_field_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<MemberSite>
 
 /// Build the linear (or cancellable) call stub invoking `handler_name` from inside `target_method`.
 /// `point_mode`: 0 = HEAD, 1 = RETURN/TAIL, 2 = INVOKE/FIELD.
+/// Supports `@Local` sugar parameters and `LocalCapture` parameters appearing after `CallbackInfo`/`CallbackInfoReturnable`.
 priv fn build_inject_stub(
     mut target_cf: ClassFile,
+    cur_code: CodeAttr,
+    lvt: [LvtEntry],
+    splice_pc: u64,
     target_name: str,
     target_is_static: bool,
     target_sig: MethodSig,
@@ -2247,8 +2728,11 @@ priv fn build_inject_stub(
     handler_desc: str,
     handler_is_static: bool,
     cancellable: bool,
+    local_capture: bool,
+    local_params: [LocalParamSpec],
     point_mode: u8,
     scratch_local: u16,
+    mut stats: WeaveStats,
 ) -> (Vec<u8>, u16, u16, Option<CancelFrameSpec>) fails { WeaveError } {
     let hsig = parse_method_descriptor(handler_desc)?
     let h_mref = try {
@@ -2268,10 +2752,23 @@ priv fn build_inject_stub(
         next_local += type_slots(target_sig.ret)
     }
 
-    // Check whether handler expects CallbackInfo / CallbackInfoReturnable as last param
+    // Locate CallbackInfo / CallbackInfoReturnable parameter (may be followed by @Local / LocalCapture params)
     let n_hp = hsig.params.len()
-    let has_ci = n_hp > 0u64 && is_callback_info_type(hsig.params.view_of()[n_hp - 1u64])
-    let has_cir = n_hp > 0u64 && is_callback_info_returnable_type(hsig.params.view_of()[n_hp - 1u64])
+    let ci_param_idx: Option<u64> = .None
+    let has_ci = false
+    let has_cir = false
+    for idx in 0u64..n_hp {
+        let hp = hsig.params.view_of()[idx]
+        if is_callback_info_returnable_type(hp) {
+            ci_param_idx = .Some(idx)
+            has_cir = true
+            break
+        } else if is_callback_info_type(hp) {
+            ci_param_idx = .Some(idx)
+            has_ci = true
+            break
+        }
+    }
     let ci_slot: u16 = 0u16
     let ci_class = if has_cir {
         "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable"
@@ -2321,33 +2818,56 @@ priv fn build_inject_stub(
         bc.push(0x2au8) // aload_0
     }
 
-    // Load target parameters matching handler parameters (before trailing CallbackInfo)
-    let pass_count = if has_ci || has_cir { n_hp - 1u64 } else { n_hp }
-    let target_param_count = target_sig.params.len()
-    let p_slot: u16 = if target_is_static { 0u16 } else { 1u16 }
-    let pi: u64 = 0u64
-    while pi < pass_count && pi < target_param_count {
-        let tp = target_sig.params.view_of()[pi]
-        emit_load(mut bc, tp, p_slot)
-        p_slot += type_slots(tp)
-        pi += 1u64
-    }
-    // If handler declared extra local-capture params beyond target params, push typed zero/null defaults
-    while pi < pass_count {
-        let hp = hsig.params.view_of()[pi]
-        match hp {
-            .Boolean | .Byte | .Char | .Short | .Int => bc.push(0x03u8) // iconst_0
-            .Long => bc.push(0x09u8) // lconst_0
-            .Float => bc.push(0x0bu8) // fconst_0
-            .Double => bc.push(0x0eu8) // dconst_0
-            .Ref { .. } => bc.push(0x01u8) // aconst_null
-            .Void => {}
+    // Load all handler parameters in exact order (target params, CallbackInfo, @Local / LocalCapture)
+    let t_cursor: u64 = 0u64
+    let t_slot: u16 = if target_is_static { 0u16 } else { 1u16 }
+    let capture_ord: i32 = 0i32
+    let passed_ci = false
+    for pi in 0u64..n_hp {
+        if ci_param_idx is .Some(cidx) && pi == cidx {
+            emit_load(mut bc, .Ref { desc: "L$ci_class;" }, ci_slot)
+            passed_ci = true
+            continue
         }
-        pi += 1u64
-    }
-
-    if has_ci || has_cir {
-        emit_load(mut bc, .Ref { desc: "L$ci_class;" }, ci_slot)
+        let hp = hsig.params.view_of()[pi]
+        if find_local_param_spec(local_params, pi) is .Some(lpi) {
+            let lp = local_params[lpi]
+            let lp_copy = LocalParamSpec {
+                param_index: lp.param_index,
+                is_local: lp.is_local,
+                ordinal: lp.ordinal,
+                index: lp.index,
+                args_only: lp.args_only,
+                names: [],
+            }
+            for nm in lp.names.view_of() { lp_copy.names.push(nm.clone()) }
+            if resolve_local_slot(cur_code, lvt, target_is_static, target_sig, splice_pc, hp, .Some(move lp_copy), 0i32)? is .Some(slot) {
+                emit_load(mut bc, hp, slot)
+                stats.locals_captured += 1u64
+            } else {
+                emit_default_val(mut bc, hp)
+            }
+        } else if !passed_ci && t_cursor < target_sig.params.len() {
+            let tp = target_sig.params.view_of()[t_cursor]
+            if jvm_types_ref_compat(tp, hp) {
+                emit_load(mut bc, tp, t_slot)
+                emit_checkcast_if_needed(mut target_cf, mut bc, tp, hp)?
+            } else {
+                emit_default_val(mut bc, hp)
+            }
+            t_slot += type_slots(tp)
+            t_cursor += 1u64
+        } else if local_capture || passed_ci {
+            if resolve_local_slot(cur_code, lvt, target_is_static, target_sig, splice_pc, hp, .None, capture_ord)? is .Some(slot) {
+                emit_load(mut bc, hp, slot)
+                stats.locals_captured += 1u64
+            } else {
+                emit_default_val(mut bc, hp)
+            }
+            capture_ord += 1i32
+        } else {
+            emit_default_val(mut bc, hp)
+        }
     }
 
     // Invoke woven synthetic handler method
@@ -2520,6 +3040,7 @@ priv fn weave_inject(
                 continue
             }
 
+            let lvt = parse_local_variable_table(cur_code, target_cf.cp.view_of())
             let ret_pcs = find_return_pcs(cur_code.bytecode.view_of())?
             let patches: Vec<BytecodePatch> = []
             let max_extra_stack: u16 = 0u16
@@ -2529,6 +3050,9 @@ priv fn weave_inject(
                 if at.value == "HEAD" {
                     let built = build_inject_stub(
                         mut target_cf,
+                        cur_code,
+                        lvt.view_of(),
+                        0u64,
                         tm_name,
                         tm_is_static,
                         target_sig,
@@ -2536,8 +3060,11 @@ priv fn weave_inject(
                         handler_desc,
                         spec.is_static,
                         spec.cancellable,
+                        spec.local_capture,
+                        spec.local_params.view_of(),
                         0u8,
                         cur_code.max_locals,
+                        mut stats,
                     )?
                     if built.1 > max_extra_stack { max_extra_stack = built.1 }
                     if built.2 > max_min_locals { max_min_locals = built.2 }
@@ -2552,6 +3079,9 @@ priv fn weave_inject(
                     let last_pc = ret_pcs.view_of()[ret_pcs.len() - 1u64]
                     let built = build_inject_stub(
                         mut target_cf,
+                        cur_code,
+                        lvt.view_of(),
+                        last_pc,
                         tm_name,
                         tm_is_static,
                         target_sig,
@@ -2559,8 +3089,11 @@ priv fn weave_inject(
                         handler_desc,
                         spec.is_static,
                         spec.cancellable,
+                        spec.local_capture,
+                        spec.local_params.view_of(),
                         1u8,
                         cur_code.max_locals,
+                        mut stats,
                     )?
                     if built.1 > max_extra_stack { max_extra_stack = built.1 }
                     if built.2 > max_min_locals { max_min_locals = built.2 }
@@ -2576,8 +3109,12 @@ priv fn weave_inject(
                         if at.ordinal >= 0i32 && at.ordinal.to_u64() != ri {
                             continue
                         }
+                        let rpc = ret_pcs.view_of()[ri]
                         let built = build_inject_stub(
                             mut target_cf,
+                            cur_code,
+                            lvt.view_of(),
+                            rpc,
                             tm_name,
                             tm_is_static,
                             target_sig,
@@ -2585,13 +3122,16 @@ priv fn weave_inject(
                             handler_desc,
                             spec.is_static,
                             spec.cancellable,
+                            spec.local_capture,
+                            spec.local_params.view_of(),
                             1u8,
                             cur_code.max_locals,
+                            mut stats,
                         )?
                         if built.1 > max_extra_stack { max_extra_stack = built.1 }
                         if built.2 > max_min_locals { max_min_locals = built.2 }
                         patches.push(BytecodePatch {
-                            pc: ret_pcs.view_of()[ri],
+                            pc: rpc,
                             replace_len: 0u64,
                             stub: move built.0,
                             cancel_frame: move built.3,
@@ -2605,6 +3145,9 @@ priv fn weave_inject(
                         if splice_pc < cur_code.bytecode.len() {
                             let built = build_inject_stub(
                                 mut target_cf,
+                                cur_code,
+                                lvt.view_of(),
+                                splice_pc,
                                 tm_name,
                                 tm_is_static,
                                 target_sig,
@@ -2612,8 +3155,11 @@ priv fn weave_inject(
                                 handler_desc,
                                 spec.is_static,
                                 spec.cancellable,
+                                spec.local_capture,
+                                spec.local_params.view_of(),
                                 2u8,
                                 cur_code.max_locals,
+                                mut stats,
                             )?
                             if built.1 > max_extra_stack { max_extra_stack = built.1 }
                             if built.2 > max_min_locals { max_min_locals = built.2 }
@@ -2633,6 +3179,9 @@ priv fn weave_inject(
                         if splice_pc < cur_code.bytecode.len() {
                             let built = build_inject_stub(
                                 mut target_cf,
+                                cur_code,
+                                lvt.view_of(),
+                                splice_pc,
                                 tm_name,
                                 tm_is_static,
                                 target_sig,
@@ -2640,8 +3189,11 @@ priv fn weave_inject(
                                 handler_desc,
                                 spec.is_static,
                                 spec.cancellable,
+                                spec.local_capture,
+                                spec.local_params.view_of(),
                                 2u8,
                                 cur_code.max_locals,
+                                mut stats,
                             )?
                             if built.1 > max_extra_stack { max_extra_stack = built.1 }
                             if built.2 > max_min_locals { max_min_locals = built.2 }
@@ -3550,6 +4102,1702 @@ priv fn weave_modify_return_value(
     woven_any
 }
 
+// ── Constant, InstanceOf, and New-Init site finders ─────────────────────────
+
+priv struct SimpleSite {
+    pc: u64
+    ilen: u64
+    opcode: u8
+    desc: str
+}
+
+priv fn parse_at_constant_args(at: AtSpec) -> ConstantSpec {
+    let c = ConstantSpec {
+        has_int: false,
+        int_value: 0i32,
+        has_float: false,
+        float_bits: 0u32,
+        has_long: false,
+        long_value: 0i64,
+        has_double: false,
+        double_bits: 0u64,
+        has_string: false,
+        string_value: "",
+        has_class: false,
+        class_desc: "",
+        null_value: false,
+        ordinal: at.ordinal,
+    }
+    for arg in at.args.view_of() {
+        let eq_opt: Option<u64> = try { .Some(arg.find("=")?) } catch { NotFound => .None }
+        let .Some(ei) = eq_opt else { continue }
+        let k = arg[0u64..ei].trim()
+        let v = arg[ei + 1u64..arg.len()].trim()
+        if k == "intValue" {
+            let parsed = std.num.parse_i64(v) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+            c.has_int = true
+            c.int_value = parsed.to_i32()
+        } else if k == "longValue" {
+            let clean = if v.ends_with("L") || v.ends_with("l") { v[0u64..v.len() - 1u64].clone() } else { v.clone() }
+            let parsed = std.num.parse_i64(clean) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+            c.has_long = true
+            c.long_value = parsed
+        } else if k == "floatValue" {
+            let clean = if v.ends_with("F") || v.ends_with("f") { v[0u64..v.len() - 1u64].clone() } else { v.clone() }
+            let parsed = std.num.parse_f64(clean) catch { std.Malformed { .. } => continue }
+            c.has_float = true
+            c.float_bits = std.f32.to_bits(parsed.to_f32())
+        } else if k == "doubleValue" {
+            let clean = if v.ends_with("D") || v.ends_with("d") { v[0u64..v.len() - 1u64].clone() } else { v.clone() }
+            let parsed = std.num.parse_f64(clean) catch { std.Malformed { .. } => continue }
+            c.has_double = true
+            c.double_bits = std.f64.to_bits(parsed)
+        } else if k == "stringValue" {
+            c.has_string = true
+            c.string_value = v.clone()
+        } else if k == "classValue" {
+            c.has_class = true
+            c.class_desc = v.clone()
+        } else if k == "nullValue" && v == "true" {
+            c.null_value = true
+        }
+    }
+    c
+}
+
+priv fn find_constant_sites(
+    cf: ClassFile,
+    bc: [u8],
+    cspec: ConstantSpec,
+    want_ty: JvmType,
+) -> Vec<SimpleSite> fails { WeaveError } {
+    let out: Vec<SimpleSite> = []
+    let cp = cf.cp.view_of()
+    let has_explicit = cspec.has_int || cspec.has_long || cspec.has_float || cspec.has_double || cspec.has_string || cspec.has_class || cspec.null_value
+    let pc: u64 = 0u64
+    let match_ord: i32 = 0i32
+
+    while pc < bc.len() {
+        let ilen = instr_len(bc, pc)?
+        let op = bc[pc]
+        let matched = false
+
+        match want_ty {
+            .Boolean | .Byte | .Char | .Short | .Int => {
+                let target_iv: i32 = if cspec.has_int { cspec.int_value } else if !has_explicit { 0i32 } else { -2147483648i32 }
+                if cspec.has_int || !has_explicit {
+                    if op >= 0x02u8 && op <= 0x08u8 {
+                        let iv = op.to_i32() - 3i32
+                        if iv == target_iv { matched = true }
+                    } else if op == 0x10u8 {
+                        let iv = bc[pc + 1u64].to_i8().to_i32()
+                        if iv == target_iv { matched = true }
+                    } else if op == 0x11u8 {
+                        let iv = read_be_i16(bc, pc + 1u64)
+                        if iv == target_iv { matched = true }
+                    } else if op == 0x12u8 || op == 0x13u8 {
+                        let cpi: u64 = if op == 0x12u8 { bc[pc + 1u64].to_u64() } else { read_be_u16(bc, pc + 1u64).to_u64() }
+                        if cpi > 0u64 && cpi < cp.len() {
+                            if cp[cpi] is .Integer { value } && value == target_iv { matched = true }
+                        }
+                    }
+                }
+            }
+            .Long => {
+                let target_lv: i64 = if cspec.has_long { cspec.long_value } else { 0i64 }
+                if cspec.has_long || !has_explicit {
+                    if op == 0x09u8 && target_lv == 0i64 { matched = true }
+                    else if op == 0x0au8 && target_lv == 1i64 { matched = true }
+                    else if op == 0x14u8 {
+                        let cpi = read_be_u16(bc, pc + 1u64).to_u64()
+                        if cpi > 0u64 && cpi < cp.len() {
+                            if cp[cpi] is .Long { value } && value == target_lv { matched = true }
+                        }
+                    }
+                }
+            }
+            .Float => {
+                let target_fb: u32 = if cspec.has_float { cspec.float_bits } else { 0u32 }
+                if cspec.has_float || !has_explicit {
+                    if op == 0x0bu8 && target_fb == 0u32 { matched = true }
+                    else if op == 0x0cu8 && target_fb == 0x3f80_0000u32 { matched = true }
+                    else if op == 0x0du8 && target_fb == 0x4000_0000u32 { matched = true }
+                    else if op == 0x12u8 || op == 0x13u8 {
+                        let cpi: u64 = if op == 0x12u8 { bc[pc + 1u64].to_u64() } else { read_be_u16(bc, pc + 1u64).to_u64() }
+                        if cpi > 0u64 && cpi < cp.len() {
+                            if cp[cpi] is .Float { bits } && bits == target_fb { matched = true }
+                        }
+                    }
+                }
+            }
+            .Double => {
+                let target_db: u64 = if cspec.has_double { cspec.double_bits } else { 0u64 }
+                if cspec.has_double || !has_explicit {
+                    if op == 0x0eu8 && target_db == 0u64 { matched = true }
+                    else if op == 0x0fu8 && target_db == 0x3ff0_0000_0000_0000u64 { matched = true }
+                    else if op == 0x14u8 {
+                        let cpi = read_be_u16(bc, pc + 1u64).to_u64()
+                        if cpi > 0u64 && cpi < cp.len() {
+                            if cp[cpi] is .Double { bits } && bits == target_db { matched = true }
+                        }
+                    }
+                }
+            }
+            .Ref { desc } => {
+                if cspec.null_value {
+                    if op == 0x01u8 { matched = true }
+                } else if cspec.has_string || (!has_explicit && desc == "Ljava/lang/String;") {
+                    if op == 0x12u8 || op == 0x13u8 {
+                        let cpi: u64 = if op == 0x12u8 { bc[pc + 1u64].to_u64() } else { read_be_u16(bc, pc + 1u64).to_u64() }
+                        if cpi > 0u64 && cpi < cp.len() {
+                            if cp[cpi] is .StringRef { string_index } {
+                                let txt_opt: Option<str> = try { .Some(cp_utf8(cp, string_index)?) } catch {
+                                    ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. } | ClassError.BadMagic { .. } | ClassError.Truncated { .. } | ClassError.InvalidCpTag { .. } | ClassError.InvalidAnnotationTag { .. } | ClassError.AttributeOverflow { .. } | ClassError.CpOverflow { .. } => .None
+                                }
+                                if txt_opt is .Some(txt) && txt == cspec.string_value { matched = true }
+                            }
+                        }
+                    }
+                } else if cspec.has_class {
+                    let want_cls = ref_desc_to_checkcast_name(cspec.class_desc.replace(".", "/"))
+                    if op == 0x12u8 || op == 0x13u8 {
+                        let cpi: u64 = if op == 0x12u8 { bc[pc + 1u64].to_u64() } else { read_be_u16(bc, pc + 1u64).to_u64() }
+                        if cpi > 0u64 && cpi < cp.len() {
+                            if cp[cpi] is .Class { name_index } {
+                                let cname_opt: Option<str> = try { .Some(cp_utf8(cp, name_index)?) } catch {
+                                    ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. } | ClassError.BadMagic { .. } | ClassError.Truncated { .. } | ClassError.InvalidCpTag { .. } | ClassError.InvalidAnnotationTag { .. } | ClassError.AttributeOverflow { .. } | ClassError.CpOverflow { .. } => .None
+                                }
+                                if cname_opt is .Some(cname) && cname == want_cls { matched = true }
+                            }
+                        }
+                    }
+                }
+            }
+            .Void => {}
+        }
+
+        if matched {
+            if cspec.ordinal < 0i32 || cspec.ordinal == match_ord {
+                out.push(SimpleSite { pc, ilen, opcode: op, desc: jvm_type_to_desc(want_ty) })
+            }
+            match_ord += 1i32
+        }
+        pc += ilen
+    }
+    out
+}
+
+priv fn find_instanceof_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<SimpleSite> fails { WeaveError } {
+    let out: Vec<SimpleSite> = []
+    let want_cls = ref_desc_to_checkcast_name(at.target.trim().replace(".", "/"))
+    let cp = cf.cp.view_of()
+    let pc: u64 = 0u64
+    let match_ord: i32 = 0i32
+    while pc < bc.len() {
+        let ilen = instr_len(bc, pc)?
+        let op = bc[pc]
+        if op == 0xc1u8 {
+            let cpi = read_be_u16(bc, pc + 1u64)
+            let cname_opt: Option<str> = try { .Some(cp_class_name(cp, cpi)?) } catch {
+                ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. } | ClassError.BadMagic { .. } | ClassError.Truncated { .. } | ClassError.InvalidCpTag { .. } | ClassError.InvalidAnnotationTag { .. } | ClassError.AttributeOverflow { .. } | ClassError.CpOverflow { .. } => .None
+            }
+            if cname_opt is .Some(cname) && (want_cls.is_empty() || cname == want_cls) {
+                if at.ordinal < 0i32 || at.ordinal == match_ord {
+                    out.push(SimpleSite { pc, ilen, opcode: op, desc: "L$cname;" })
+                }
+                match_ord += 1i32
+            }
+        }
+        pc += ilen
+    }
+    out
+}
+
+/// Find `invokespecial <init>` sites for `@At("NEW")` (returning the `invokespecial` PC/len so
+/// `@ModifyExpressionValue` can splice immediately after the initialized object reference is on top of stack).
+priv fn find_new_init_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<MemberSite> fails { WeaveError } {
+    let out: Vec<MemberSite> = []
+    let raw_t = at.target.trim()
+    // Target forms: `Lnet/foo/Bar;`, `net/foo/Bar`, `(I)Lnet/foo/Bar;`, `Lnet/foo/Bar;<init>(I)V`
+    let want_owner: str = ""
+    let want_params: str = ""
+    let paren_opt: Option<u64> = try { .Some(raw_t.find("(")?) } catch { NotFound => .None }
+    if paren_opt is .Some(pi) {
+        let close_opt: Option<u64> = try { .Some(raw_t.find_from(")", pi)?) } catch { NotFound => .None }
+        if close_opt is .Some(ci) {
+            if pi == 0u64 {
+                // `(args)Lowner;` form
+                want_params = raw_t[0u64..ci + 1u64].clone()
+                want_owner = ref_desc_to_checkcast_name(raw_t[ci + 1u64..raw_t.len()].trim().replace(".", "/"))
+            } else {
+                let parsed = parse_at_target(raw_t)
+                want_owner = move parsed.0
+                if parsed.2.starts_with("(") {
+                    let c2: Option<u64> = try { .Some(parsed.2.find(")")?) } catch { NotFound => .None }
+                    if c2 is .Some(c2i) { want_params = parsed.2[0u64..c2i + 1u64].clone() }
+                }
+            }
+        }
+    } else {
+        want_owner = ref_desc_to_checkcast_name(raw_t.replace(".", "/"))
+    }
+    if want_owner.is_empty() { return out }
+
+    let cp = cf.cp.view_of()
+    let pc: u64 = 0u64
+    let match_ord: i32 = 0i32
+    let last_new_was_dup = false
+    let last_new_owner: str = ""
+    while pc < bc.len() {
+        let ilen = instr_len(bc, pc)?
+        let op = bc[pc]
+        if op == 0xbbu8 {
+            let cpi = read_be_u16(bc, pc + 1u64)
+            let cname_opt: Option<str> = try { .Some(cp_class_name(cp, cpi)?) } catch {
+                ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. } | ClassError.BadMagic { .. } | ClassError.Truncated { .. } | ClassError.InvalidCpTag { .. } | ClassError.InvalidAnnotationTag { .. } | ClassError.AttributeOverflow { .. } | ClassError.CpOverflow { .. } => .None
+            }
+            if cname_opt is .Some(cname) {
+                last_new_owner = move cname
+                last_new_was_dup = (pc + ilen < bc.len() && bc[pc + ilen] == 0x59u8)
+            } else {
+                last_new_was_dup = false
+            }
+        } else if op == 0xb7u8 {
+            let cpi = read_be_u16(bc, pc + 1u64)
+            let mr = cp_member_ref(cp, cpi) catch {
+                ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. } | ClassError.BadMagic { .. } | ClassError.Truncated { .. } | ClassError.InvalidCpTag { .. } | ClassError.InvalidAnnotationTag { .. } | ClassError.AttributeOverflow { .. } | ClassError.CpOverflow { .. } => {
+                    pc += ilen
+                    continue
+                }
+            }
+            if mr.1 == "<init>" && mr.0 == want_owner && last_new_was_dup && last_new_owner == want_owner {
+                let desc_ok = want_params.is_empty() || mr.2 == "${want_params}V"
+                if desc_ok {
+                    if at.ordinal < 0i32 || at.ordinal == match_ord {
+                        out.push(MemberSite { pc, ilen, opcode: op, owner: move mr.0, name: move mr.1, desc: move mr.2 })
+                    }
+                    match_ord += 1i32
+                }
+                last_new_was_dup = false
+            }
+        }
+        pc += ilen
+    }
+    out
+}
+
+// ── MixinExtras `@ModifyExpressionValue` weaver ─────────────────────────────
+
+priv fn build_modify_expr_stub(
+    mut target_cf: ClassFile,
+    cur_code: CodeAttr,
+    lvt: [LvtEntry],
+    splice_pc: u64,
+    target_is_static: bool,
+    target_sig: MethodSig,
+    handler_name: str,
+    handler_desc: str,
+    handler_is_static: bool,
+    local_params: [LocalParamSpec],
+    expr_ty: JvmType,
+    scratch_local: u16,
+    mut stats: WeaveStats,
+) -> (Vec<u8>, u16, u16) fails { WeaveError } {
+    let hsig = parse_method_descriptor(handler_desc)?
+    let h_mref = try {
+        cp_add_methodref(mut target_cf.cp, target_cf.this_name, handler_name, handler_desc)?
+    } catch { err => fail .Class { err } }
+
+    let bc: Vec<u8> = []
+    let next_local = scratch_local
+    let p0 = hsig.params.view_of()[0u64]
+    let extra_h = hsig.params.len() - 1u64
+
+    if handler_is_static && extra_h == 0u64 {
+        emit_checkcast_if_needed(mut target_cf, mut bc, expr_ty, p0)?
+        bc.push(0xb8u8) // invokestatic
+        emit_u16(mut bc, h_mref)
+        emit_checkcast_if_needed(mut target_cf, mut bc, hsig.ret, expr_ty)?
+    } else {
+        let val_slot = next_local
+        emit_store(mut bc, expr_ty, val_slot)
+        next_local += type_slots(expr_ty)
+        if !handler_is_static && !target_is_static {
+            bc.push(0x2au8) // aload_0
+        }
+        emit_load(mut bc, expr_ty, val_slot)
+        emit_checkcast_if_needed(mut target_cf, mut bc, expr_ty, p0)?
+        emit_extra_handler_params(
+            mut target_cf,
+            cur_code,
+            lvt,
+            target_is_static,
+            target_sig,
+            hsig,
+            local_params,
+            1u64,
+            splice_pc,
+            mut bc,
+            mut stats,
+        )?
+        bc.push(if handler_is_static { 0xb8u8 } else { 0xb7u8 })
+        emit_u16(mut bc, h_mref)
+        emit_checkcast_if_needed(mut target_cf, mut bc, hsig.ret, expr_ty)?
+    }
+    let extra_s: u16 = 4u16 + hsig.param_slots
+    (move bc, extra_s, next_local)
+}
+
+priv fn weave_modify_expression_value(
+    mixin_cf: ClassFile,
+    mut target_cf: ClassFile,
+    spec: ModifyExpressionValueSpec,
+    handler_seq: u64,
+    mut stats: WeaveStats,
+) -> bool fails { WeaveError } {
+    let .Some(src_mi) = find_method_index(mixin_cf, spec.handler_name, spec.handler_desc) else {
+        return false
+    }
+    let src_m = mixin_cf.methods.view_of()[src_mi]
+    let .Some(src_code) = src_m.code else { return false }
+    let synthetic_name = "blood_mixin$$mev${handler_seq}$$${spec.handler_name}"
+    let handler_desc = remap_descriptor(spec.handler_desc, mixin_cf.this_name, target_cf.this_name)
+    let hsig = parse_method_descriptor(handler_desc)?
+    if hsig.params.is_empty() { return false }
+    let p0 = clone_jvm_type(hsig.params.view_of()[0u64])
+    if !jvm_types_ref_compat(p0, hsig.ret) { return false }
+
+    let handler_added = false
+    let woven_any = false
+    let seen_methods: Set<u64> = Set.new()
+
+    for sel in spec.target_methods.view_of() {
+        let matches = find_matching_target_methods(target_cf, sel)
+        for ti in matches.view_of() {
+            if seen_methods.contains(ti) { continue }
+            let _ins = seen_methods.insert(ti)
+            let tm_view = target_cf.methods.view_of()[ti]
+            if tm_view.code is .None { continue }
+            let tm_name = tm_view.name.clone()
+            let tm_desc = tm_view.descriptor.clone()
+            let tm_is_static = (tm_view.access_flags & ACC_STATIC) != 0u16
+            let tm_is_init = tm_name == "<init>"
+            if tm_is_static && !spec.is_static { continue }
+            let target_sig = parse_method_descriptor(tm_desc)?
+
+            let taken = target_cf.methods.replace(ti, dummy_method()) catch { NotFound => dummy_method() }
+            let prev_code_opt = std.mem.replace(mut taken.code, .None)
+            let .Some(cur_code) = prev_code_opt else {
+                let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+                continue
+            }
+
+            let lvt = parse_local_variable_table(cur_code, target_cf.cp.view_of())
+            let bc_v = cur_code.bytecode.view_of()
+            let patches: Vec<BytecodePatch> = []
+            let max_extra_stack: u16 = 0u16
+            let max_min_locals: u16 = cur_code.max_locals
+
+            for at in spec.at_points.view_of() {
+                if at.value == "INVOKE" {
+                    let sites = find_invoke_sites(target_cf, bc_v, at)?
+                    for site in sites.view_of() {
+                        let csig = parse_method_descriptor(site.desc)?
+                        if csig.ret is .Void || !jvm_types_ref_compat(csig.ret, p0) { continue }
+                        let splice_pc = site.pc + site.ilen
+                        if splice_pc >= bc_v.len() { continue }
+                        if !handler_added {
+                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
+                            handler_added = true
+                        }
+                        let built = build_modify_expr_stub(
+                            mut target_cf, cur_code, lvt.view_of(), splice_pc,
+                            tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
+                            spec.local_params.view_of(), csig.ret, cur_code.max_locals, mut stats,
+                        )?
+                        if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                        if built.2 > max_min_locals { max_min_locals = built.2 }
+                        patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0, cancel_frame: .None })
+                        stats.modify_expr_woven += 1u64
+                    }
+                } else if at.value == "FIELD" {
+                    let sites = find_field_sites(target_cf, bc_v, at)?
+                    for site in sites.view_of() {
+                        if site.opcode != 0xb2u8 && site.opcode != 0xb4u8 { continue }
+                        let fty = parse_field_type(site.desc)?
+                        if !jvm_types_ref_compat(fty, p0) { continue }
+                        let splice_pc = site.pc + site.ilen
+                        if splice_pc >= bc_v.len() { continue }
+                        if !handler_added {
+                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
+                            handler_added = true
+                        }
+                        let built = build_modify_expr_stub(
+                            mut target_cf, cur_code, lvt.view_of(), splice_pc,
+                            tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
+                            spec.local_params.view_of(), fty, cur_code.max_locals, mut stats,
+                        )?
+                        if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                        if built.2 > max_min_locals { max_min_locals = built.2 }
+                        patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0, cancel_frame: .None })
+                        stats.modify_expr_woven += 1u64
+                    }
+                } else if at.value == "CONSTANT" {
+                    let cspec = parse_at_constant_args(at)
+                    let sites = find_constant_sites(target_cf, bc_v, cspec, p0)?
+                    for site in sites.view_of() {
+                        let splice_pc = site.pc + site.ilen
+                        if splice_pc >= bc_v.len() { continue }
+                        if !handler_added {
+                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
+                            handler_added = true
+                        }
+                        let built = build_modify_expr_stub(
+                            mut target_cf, cur_code, lvt.view_of(), splice_pc,
+                            tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
+                            spec.local_params.view_of(), p0, cur_code.max_locals, mut stats,
+                        )?
+                        if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                        if built.2 > max_min_locals { max_min_locals = built.2 }
+                        patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0, cancel_frame: .None })
+                        stats.modify_expr_woven += 1u64
+                    }
+                } else if at.value == "NEW" {
+                    let sites = find_new_init_sites(target_cf, bc_v, at)?
+                    for site in sites.view_of() {
+                        let new_ty: JvmType = .Ref { desc: "L${site.owner};" }
+                        if !jvm_types_ref_compat(new_ty, p0) { continue }
+                        let splice_pc = site.pc + site.ilen
+                        if splice_pc >= bc_v.len() { continue }
+                        if !handler_added {
+                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
+                            handler_added = true
+                        }
+                        let built = build_modify_expr_stub(
+                            mut target_cf, cur_code, lvt.view_of(), splice_pc,
+                            tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
+                            spec.local_params.view_of(), new_ty, cur_code.max_locals, mut stats,
+                        )?
+                        if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                        if built.2 > max_min_locals { max_min_locals = built.2 }
+                        patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0, cancel_frame: .None })
+                        stats.modify_expr_woven += 1u64
+                    }
+                } else {
+                    stats.phase2_mixinextras += 1u64
+                }
+            }
+
+            if !patches.is_empty() {
+                let spliced = apply_bytecode_patches(
+                    mut target_cf, tm_is_static, tm_is_init, target_sig,
+                    cur_code, patches.view_of(), max_extra_stack, max_min_locals, mut stats,
+                )?
+                taken.code = .Some(move spliced)
+                woven_any = true
+            } else {
+                taken.code = .Some(move cur_code)
+            }
+            let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+        }
+    }
+    woven_any
+}
+
+// ── MixinExtras `@WrapOperation` weaver ─────────────────────────────────────
+
+/// Synthesize `private [static] Object blood_mixin$$wo_orig$N(Object[] args)` executing
+/// the exact original bytecode instruction `orig_instr` with typed unboxing & return boxing.
+priv fn synthesize_operation_adapter(
+    mut target_cf: ClassFile,
+    adapter_name: str,
+    stack_args: [JvmType],
+    orig_instr: [u8],
+    ret_ty: JvmType,
+    capture_this: bool,
+) fails { WeaveError } {
+    let bc: Vec<u8> = []
+    let arr_slot: u16 = if capture_this { 1u16 } else { 0u16 }
+    let max_stack: u16 = 4u16
+    for i in 0u64..stack_args.len() {
+        if capture_this && i == 0u64 {
+            bc.push(0x2au8) // aload_0 (bound `this` for invokespecial super)
+        } else {
+            emit_load(mut bc, .Ref { desc: "[Ljava/lang/Object;" }, arr_slot)
+            emit_int_const(mut target_cf, mut bc, i.to_i32())?
+            bc.push(0x32u8) // aaload
+            emit_unbox_or_cast(mut target_cf, mut bc, stack_args[i])?
+        }
+        max_stack += type_slots(stack_args[i]) + 2u16
+    }
+    for b in orig_instr {
+        bc.push(b)
+    }
+    emit_box_primitive(mut target_cf, mut bc, ret_ty)?
+    bc.push(0xb0u8) // areturn
+
+    let flags: u16 = if capture_this {
+        ACC_PRIVATE | ACC_SYNTHETIC
+    } else {
+        ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC
+    }
+    let max_locals: u16 = if capture_this { 2u16 } else { 1u16 }
+    add_synthesized_method(
+        mut target_cf,
+        flags,
+        adapter_name,
+        "([Ljava/lang/Object;)Ljava/lang/Object;",
+        CodeAttr {
+            max_stack,
+            max_locals,
+            bytecode: move bc,
+            exception_table: [],
+            attrs: [],
+        },
+    )?
+}
+
+priv fn build_wrap_operation_stub(
+    mut target_cf: ClassFile,
+    cur_code: CodeAttr,
+    lvt: [LvtEntry],
+    splice_pc: u64,
+    target_is_static: bool,
+    target_sig: MethodSig,
+    handler_name: str,
+    handler_desc: str,
+    handler_is_static: bool,
+    local_params: [LocalParamSpec],
+    stack_args: [JvmType],
+    expect_ret: JvmType,
+    indy_cp_idx: u16,
+    capture_this: bool,
+    scratch_local: u16,
+    mut stats: WeaveStats,
+) -> (Vec<u8>, u16, u16) fails { WeaveError } {
+    let hsig = parse_method_descriptor(handler_desc)?
+    let h_mref = try {
+        cp_add_methodref(mut target_cf.cp, target_cf.this_name, handler_name, handler_desc)?
+    } catch { err => fail .Class { err } }
+
+    let bc: Vec<u8> = []
+    let next_local = scratch_local
+    let n_stack = stack_args.len()
+    let extra_start = n_stack + 1u64
+
+    // Pop stack_args into scratch locals so we can push receiver + typed casts + Operation cleanly
+    let saved_slots: Vec<u16> = Vec.with_capacity(n_stack)
+    for _ in 0u64..n_stack { saved_slots.push(0u16) }
+    let i = n_stack
+    while i > 0u64 {
+        i -= 1u64
+        let ty = stack_args[i]
+        let slot = next_local
+        let _old = saved_slots.replace(i, slot) catch { NotFound => 0u16 }
+        emit_store(mut bc, ty, slot)
+        next_local += type_slots(ty)
+    }
+
+    if !handler_is_static && !target_is_static {
+        bc.push(0x2au8) // aload_0
+    }
+    for j in 0u64..n_stack {
+        emit_load(mut bc, stack_args[j], saved_slots.view_of()[j])
+        emit_checkcast_if_needed(mut target_cf, mut bc, stack_args[j], hsig.params.view_of()[j])?
+    }
+
+    // Push Operation<R> lambda bound via invokedynamic LambdaMetafactory!
+    if capture_this {
+        bc.push(0x2au8) // aload_0
+    }
+    bc.push(0xbau8) // invokedynamic
+    emit_u16(mut bc, indy_cp_idx)
+    bc.push(0u8)
+    bc.push(0u8)
+
+    if extra_start < hsig.params.len() {
+        emit_extra_handler_params(
+            mut target_cf,
+            cur_code,
+            lvt,
+            target_is_static,
+            target_sig,
+            hsig,
+            local_params,
+            extra_start,
+            splice_pc,
+            mut bc,
+            mut stats,
+        )?
+    }
+
+    bc.push(if handler_is_static { 0xb8u8 } else { 0xb7u8 })
+    emit_u16(mut bc, h_mref)
+    if !(expect_ret is .Void) {
+        emit_checkcast_if_needed(mut target_cf, mut bc, hsig.ret, expect_ret)?
+    } else if !(hsig.ret is .Void) {
+        if type_slots(hsig.ret) == 2u16 { bc.push(0x58u8) } else { bc.push(0x57u8) } // pop2 / pop
+    }
+
+    let extra_s: u16 = 6u16 + hsig.param_slots
+    (move bc, extra_s, next_local)
+}
+
+priv fn weave_wrap_operation(
+    mixin_cf: ClassFile,
+    mut target_cf: ClassFile,
+    spec: WrapOperationSpec,
+    handler_seq: u64,
+    mut stats: WeaveStats,
+) -> bool fails { WeaveError } {
+    let .Some(src_mi) = find_method_index(mixin_cf, spec.handler_name, spec.handler_desc) else {
+        return false
+    }
+    let src_m = mixin_cf.methods.view_of()[src_mi]
+    let .Some(src_code) = src_m.code else { return false }
+
+    let synthetic_name = "blood_mixin$$wo${handler_seq}$$${spec.handler_name}"
+    let handler_desc = remap_descriptor(spec.handler_desc, mixin_cf.this_name, target_cf.this_name)
+    let hsig = parse_method_descriptor(handler_desc)?
+    if hsig.params.is_empty() { return false }
+
+    let handler_added = false
+    let woven_any = false
+    let adapter_seq: u64 = 0u64
+    let seen_methods: Set<u64> = Set.new()
+
+    for sel in spec.target_methods.view_of() {
+        let matches = find_matching_target_methods(target_cf, sel)
+        for ti in matches.view_of() {
+            if seen_methods.contains(ti) { continue }
+            let _ins = seen_methods.insert(ti)
+            let tm_view = target_cf.methods.view_of()[ti]
+            if tm_view.code is .None { continue }
+            let tm_name = tm_view.name.clone()
+            let tm_desc = tm_view.descriptor.clone()
+            let tm_is_static = (tm_view.access_flags & ACC_STATIC) != 0u16
+            let tm_is_init = tm_name == "<init>"
+            if tm_is_static && !spec.is_static { continue }
+            let target_sig = parse_method_descriptor(tm_desc)?
+
+            let taken = target_cf.methods.replace(ti, dummy_method()) catch { NotFound => dummy_method() }
+            let prev_code_opt = std.mem.replace(mut taken.code, .None)
+            let .Some(cur_code) = prev_code_opt else {
+                let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+                continue
+            }
+
+            let lvt = parse_local_variable_table(cur_code, target_cf.cp.view_of())
+            let bc_v = cur_code.bytecode.view_of()
+            let patches: Vec<BytecodePatch> = []
+            let max_extra_stack: u16 = 0u16
+            let max_min_locals: u16 = cur_code.max_locals
+
+            for at in spec.at_points.view_of() {
+                if at.value == "INVOKE" {
+                    let sites = find_invoke_sites(target_cf, bc_v, at)?
+                    for site in sites.view_of() {
+                        if site.name == "<init>" { continue }
+                        let csig = parse_method_descriptor(site.desc)?
+                        let stack_args: Vec<JvmType> = []
+                        if site.opcode != 0xb8u8 {
+                            stack_args.push(.Ref { desc: "L${site.owner};" })
+                        }
+                        for p in csig.params.view_of() { stack_args.push(clone_jvm_type(p)) }
+                        let n_s = stack_args.len()
+                        if hsig.params.len() <= n_s || !is_operation_type(hsig.params.view_of()[n_s]) { continue }
+                        let args_ok = for ai in 0u64..n_s {
+                            if !jvm_types_ref_compat(stack_args.view_of()[ai], hsig.params.view_of()[ai]) { break false }
+                        } else { true }
+                        if !args_ok { continue }
+                        if !(csig.ret is .Void) && !jvm_types_ref_compat(hsig.ret, csig.ret) { continue }
+
+                        if !handler_added {
+                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
+                            handler_added = true
+                        }
+                        let capture_this = !tm_is_static && site.opcode == 0xb7u8 && site.owner != target_cf.this_name
+                        adapter_seq += 1u64
+                        let adapter_name = "blood_mixin$$wo_orig${handler_seq}_${adapter_seq}"
+                        let orig_slice = bc_v[site.pc..site.pc + site.ilen]
+                        synthesize_operation_adapter(mut target_cf, adapter_name, stack_args.view_of(), orig_slice, csig.ret, capture_this)?
+                        let indy_idx = add_operation_indy(mut target_cf, adapter_name, "([Ljava/lang/Object;)Ljava/lang/Object;", capture_this)?
+
+                        let built = build_wrap_operation_stub(
+                            mut target_cf, cur_code, lvt.view_of(), site.pc,
+                            tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
+                            spec.local_params.view_of(), stack_args.view_of(), csig.ret,
+                            indy_idx, capture_this, cur_code.max_locals, mut stats,
+                        )?
+                        if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                        if built.2 > max_min_locals { max_min_locals = built.2 }
+                        patches.push(BytecodePatch { pc: site.pc, replace_len: site.ilen, stub: move built.0, cancel_frame: .None })
+                        stats.wrap_operations_woven += 1u64
+                    }
+                } else if at.value == "FIELD" {
+                    let sites = find_field_sites(target_cf, bc_v, at)?
+                    for site in sites.view_of() {
+                        let fty = parse_field_type(site.desc)?
+                        let stack_args: Vec<JvmType> = []
+                        let expect_ret: JvmType = .Void
+                        if site.opcode == 0xb2u8 {
+                            expect_ret = clone_jvm_type(fty)
+                        } else if site.opcode == 0xb3u8 {
+                            stack_args.push(clone_jvm_type(fty))
+                        } else if site.opcode == 0xb4u8 {
+                            stack_args.push(.Ref { desc: "L${site.owner};" })
+                            expect_ret = clone_jvm_type(fty)
+                        } else if site.opcode == 0xb5u8 {
+                            stack_args.push(.Ref { desc: "L${site.owner};" })
+                            stack_args.push(clone_jvm_type(fty))
+                        }
+                        let n_s = stack_args.len()
+                        if hsig.params.len() <= n_s || !is_operation_type(hsig.params.view_of()[n_s]) { continue }
+                        let args_ok = for ai in 0u64..n_s {
+                            if !jvm_types_ref_compat(stack_args.view_of()[ai], hsig.params.view_of()[ai]) { break false }
+                        } else { true }
+                        if !args_ok { continue }
+                        if !(expect_ret is .Void) && !jvm_types_ref_compat(hsig.ret, expect_ret) { continue }
+
+                        if !handler_added {
+                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
+                            handler_added = true
+                        }
+                        adapter_seq += 1u64
+                        let adapter_name = "blood_mixin$$wo_orig${handler_seq}_${adapter_seq}"
+                        let orig_slice = bc_v[site.pc..site.pc + site.ilen]
+                        synthesize_operation_adapter(mut target_cf, adapter_name, stack_args.view_of(), orig_slice, expect_ret, false)?
+                        let indy_idx = add_operation_indy(mut target_cf, adapter_name, "([Ljava/lang/Object;)Ljava/lang/Object;", false)?
+
+                        let built = build_wrap_operation_stub(
+                            mut target_cf, cur_code, lvt.view_of(), site.pc,
+                            tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
+                            spec.local_params.view_of(), stack_args.view_of(), expect_ret,
+                            indy_idx, false, cur_code.max_locals, mut stats,
+                        )?
+                        if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                        if built.2 > max_min_locals { max_min_locals = built.2 }
+                        patches.push(BytecodePatch { pc: site.pc, replace_len: site.ilen, stub: move built.0, cancel_frame: .None })
+                        stats.wrap_operations_woven += 1u64
+                    }
+                } else if at.value == "INSTANCEOF" {
+                    let sites = find_instanceof_sites(target_cf, bc_v, at)?
+                    for site in sites.view_of() {
+                        let stack_args: Vec<JvmType> = [.Ref { desc: "Ljava/lang/Object;" }]
+                        if hsig.params.len() <= 1u64 || !is_operation_type(hsig.params.view_of()[1u64]) { continue }
+                        if !(hsig.ret is .Boolean || hsig.ret is .Int) { continue }
+                        if !handler_added {
+                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
+                            handler_added = true
+                        }
+                        adapter_seq += 1u64
+                        let adapter_name = "blood_mixin$$wo_orig${handler_seq}_${adapter_seq}"
+                        let orig_slice = bc_v[site.pc..site.pc + site.ilen]
+                        synthesize_operation_adapter(mut target_cf, adapter_name, stack_args.view_of(), orig_slice, .Boolean, false)?
+                        let indy_idx = add_operation_indy(mut target_cf, adapter_name, "([Ljava/lang/Object;)Ljava/lang/Object;", false)?
+
+                        let built = build_wrap_operation_stub(
+                            mut target_cf, cur_code, lvt.view_of(), site.pc,
+                            tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
+                            spec.local_params.view_of(), stack_args.view_of(), .Boolean,
+                            indy_idx, false, cur_code.max_locals, mut stats,
+                        )?
+                        if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                        if built.2 > max_min_locals { max_min_locals = built.2 }
+                        patches.push(BytecodePatch { pc: site.pc, replace_len: site.ilen, stub: move built.0, cancel_frame: .None })
+                        stats.wrap_operations_woven += 1u64
+                    }
+                } else {
+                    stats.phase2_mixinextras += 1u64
+                }
+            }
+
+            if !patches.is_empty() {
+                let spliced = apply_bytecode_patches(
+                    mut target_cf, tm_is_static, tm_is_init, target_sig,
+                    cur_code, patches.view_of(), max_extra_stack, max_min_locals, mut stats,
+                )?
+                taken.code = .Some(move spliced)
+                woven_any = true
+            } else {
+                taken.code = .Some(move cur_code)
+            }
+            let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+        }
+    }
+    woven_any
+}
+
+// ── MixinExtras `@WrapWithCondition` weaver (branch-free outlined helper!) ──
+
+/// Synthesize a self-contained private helper method that checks the `@WrapWithCondition`
+/// boolean predicate and conditionally executes `orig_instr`. Because the branch lives inside
+/// this helper (with an exact 1-entry `same_frame` StackMapTable), replacing the call site in
+/// the target method adds ZERO branches and NEVER disturbs the target's StackMapTable!
+priv fn synthesize_wwc_helper(
+    mut target_cf: ClassFile,
+    helper_name: str,
+    helper_is_static: bool,
+    handler_name: str,
+    handler_desc: str,
+    handler_is_static: bool,
+    stack_args: [JvmType],
+    extra_param_types: [JvmType],
+    orig_instr: [u8],
+) -> str fails { WeaveError } {
+    let h_mref = try {
+        cp_add_methodref(mut target_cf.cp, target_cf.this_name, handler_name, handler_desc)?
+    } catch { err => fail .Class { err } }
+
+    let desc_b = std.text.Builder.new()
+    desc_b.push_str("(")
+    for t in stack_args { desc_b.push_str(jvm_type_to_desc(t)) }
+    for t in extra_param_types { desc_b.push_str(jvm_type_to_desc(t)) }
+    desc_b.push_str(")V")
+    let helper_desc = desc_b.finish()
+    let hsig = parse_method_descriptor(handler_desc)?
+
+    let bc: Vec<u8> = []
+    let base_slot: u16 = if helper_is_static { 0u16 } else { 1u16 }
+    if !handler_is_static && !helper_is_static {
+        bc.push(0x2au8) // aload_0
+    }
+    let slot = base_slot
+    for i in 0u64..stack_args.len() {
+        emit_load(mut bc, stack_args[i], slot)
+        emit_checkcast_if_needed(mut target_cf, mut bc, stack_args[i], hsig.params.view_of()[i])?
+        slot += type_slots(stack_args[i])
+    }
+    for j in 0u64..extra_param_types.len() {
+        emit_load(mut bc, extra_param_types[j], slot)
+        slot += type_slots(extra_param_types[j])
+    }
+    let total_locals = slot
+    bc.push(if handler_is_static { 0xb8u8 } else { 0xb7u8 })
+    emit_u16(mut bc, h_mref)
+
+    let ifeq_pc = bc.len()
+    bc.push(0x99u8) // ifeq <end_pc>
+    let ifeq_patch = bc.len()
+    bc.push(0u8)
+    bc.push(0u8)
+
+    let rslot = base_slot
+    for i in 0u64..stack_args.len() {
+        emit_load(mut bc, stack_args[i], rslot)
+        rslot += type_slots(stack_args[i])
+    }
+    for b in orig_instr {
+        bc.push(b)
+    }
+
+    let end_pc = bc.len()
+    bc.push(0xb1u8) // return
+    write_be_u16_at(mut bc, ifeq_patch, (end_pc - ifeq_pc).to_u16())
+
+    // Build exact 1-entry `same_frame` StackMapTable at `end_pc`
+    let smt = std.bytes.Bytes.with_capacity(8u64)
+    smt.push_u16_be(1u16)
+    if end_pc <= 63u64 {
+        smt.push_byte(end_pc.to_u8())
+    } else {
+        smt.push_byte(251u8)
+        smt.push_u16_be(end_pc.to_u16())
+    }
+    let smt_name_idx = try { cp_add_utf8(mut target_cf.cp, "StackMapTable")? } catch { err => fail .Class { err } }
+    let code_attrs: Vec<RawAttr> = [RawAttr {
+        name_index: smt_name_idx,
+        name: "StackMapTable",
+        data: std.bytes.Bytes.into_vec(move smt),
+    }]
+
+    let flags: u16 = if helper_is_static {
+        ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC
+    } else {
+        ACC_PRIVATE | ACC_SYNTHETIC
+    }
+    let max_stack: u16 = total_locals + 4u16
+    add_synthesized_method(
+        mut target_cf,
+        flags,
+        helper_name,
+        helper_desc,
+        CodeAttr {
+            max_stack,
+            max_locals: if total_locals > 0u16 { total_locals } else { 1u16 },
+            bytecode: move bc,
+            exception_table: [],
+            attrs: move code_attrs,
+        },
+    )?
+    helper_desc
+}
+
+priv fn weave_wrap_with_condition(
+    mixin_cf: ClassFile,
+    mut target_cf: ClassFile,
+    spec: WrapWithConditionSpec,
+    handler_seq: u64,
+    mut stats: WeaveStats,
+) -> bool fails { WeaveError } {
+    let .Some(src_mi) = find_method_index(mixin_cf, spec.handler_name, spec.handler_desc) else {
+        return false
+    }
+    let src_m = mixin_cf.methods.view_of()[src_mi]
+    let .Some(src_code) = src_m.code else { return false }
+
+    let synthetic_name = "blood_mixin$$wwc${handler_seq}$$${spec.handler_name}"
+    let handler_desc = remap_descriptor(spec.handler_desc, mixin_cf.this_name, target_cf.this_name)
+    let hsig = parse_method_descriptor(handler_desc)?
+    if !(hsig.ret is .Boolean || hsig.ret is .Int) { return false }
+
+    let handler_added = false
+    let woven_any = false
+    let helper_seq: u64 = 0u64
+    let seen_methods: Set<u64> = Set.new()
+
+    for sel in spec.target_methods.view_of() {
+        let matches = find_matching_target_methods(target_cf, sel)
+        for ti in matches.view_of() {
+            if seen_methods.contains(ti) { continue }
+            let _ins = seen_methods.insert(ti)
+            let tm_view = target_cf.methods.view_of()[ti]
+            if tm_view.code is .None { continue }
+            let tm_name = tm_view.name.clone()
+            let tm_desc = tm_view.descriptor.clone()
+            let tm_is_static = (tm_view.access_flags & ACC_STATIC) != 0u16
+            let tm_is_init = tm_name == "<init>"
+            if tm_is_static && !spec.is_static { continue }
+            let target_sig = parse_method_descriptor(tm_desc)?
+
+            let taken = target_cf.methods.replace(ti, dummy_method()) catch { NotFound => dummy_method() }
+            let prev_code_opt = std.mem.replace(mut taken.code, .None)
+            let .Some(cur_code) = prev_code_opt else {
+                let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+                continue
+            }
+
+            let lvt = parse_local_variable_table(cur_code, target_cf.cp.view_of())
+            let bc_v = cur_code.bytecode.view_of()
+            let patches: Vec<BytecodePatch> = []
+            let max_extra_stack: u16 = 0u16
+            let max_min_locals: u16 = cur_code.max_locals
+
+            for at in spec.at_points.view_of() {
+                let site_list: Vec<(u64, u64, Vec<JvmType>)> = []
+                if at.value == "INVOKE" {
+                    let sites = find_invoke_sites(target_cf, bc_v, at)?
+                    for site in sites.view_of() {
+                        if site.name == "<init>" { continue }
+                        let csig = parse_method_descriptor(site.desc)?
+                        if !(csig.ret is .Void) { continue }
+                        let sargs: Vec<JvmType> = []
+                        if site.opcode != 0xb8u8 { sargs.push(.Ref { desc: "L${site.owner};" }) }
+                        for p in csig.params.view_of() { sargs.push(clone_jvm_type(p)) }
+                        site_list.push((site.pc, site.ilen, move sargs))
+                    }
+                } else if at.value == "FIELD" {
+                    let sites = find_field_sites(target_cf, bc_v, at)?
+                    for site in sites.view_of() {
+                        if site.opcode != 0xb3u8 && site.opcode != 0xb5u8 { continue }
+                        let fty = parse_field_type(site.desc)?
+                        let sargs: Vec<JvmType> = []
+                        if site.opcode == 0xb5u8 { sargs.push(.Ref { desc: "L${site.owner};" }) }
+                        sargs.push(move fty)
+                        site_list.push((site.pc, site.ilen, move sargs))
+                    }
+                } else {
+                    stats.phase2_mixinextras += 1u64
+                }
+
+                for entry in site_list.view_of() {
+                    let spc = entry.0
+                    let silen = entry.1
+                    let sargs = entry.2.view_of()
+                    let n_s = sargs.len()
+                    if hsig.params.len() < n_s { continue }
+                    let args_ok = for ai in 0u64..n_s {
+                        if !jvm_types_ref_compat(sargs[ai], hsig.params.view_of()[ai]) { break false }
+                    } else { true }
+                    if !args_ok { continue }
+
+                    if !handler_added {
+                        let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                        let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                        add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
+                        handler_added = true
+                    }
+
+                    let extra_types: Vec<JvmType> = []
+                    for ei in n_s..hsig.params.len() {
+                        extra_types.push(clone_jvm_type(hsig.params.view_of()[ei]))
+                    }
+                    let helper_is_static = spec.is_static && !(bc_v[spc] == 0xb7u8 && !tm_is_static)
+                    helper_seq += 1u64
+                    let helper_name = "blood_mixin$$wwc_w${handler_seq}_${helper_seq}"
+                    let orig_slice = bc_v[spc..spc + silen]
+                    let helper_desc = synthesize_wwc_helper(
+                        mut target_cf,
+                        helper_name,
+                        helper_is_static,
+                        synthetic_name,
+                        handler_desc,
+                        spec.is_static,
+                        sargs,
+                        extra_types.view_of(),
+                        orig_slice,
+                    )?
+                    let helper_mref = try {
+                        cp_add_methodref(mut target_cf.cp, target_cf.this_name, helper_name, helper_desc)?
+                    } catch { err => fail .Class { err } }
+
+                    // Branch-free replacement stub at spc
+                    let bc: Vec<u8> = []
+                    let next_local = cur_code.max_locals
+                    if helper_is_static && extra_types.is_empty() {
+                        bc.push(0xb8u8) // invokestatic helper
+                        emit_u16(mut bc, helper_mref)
+                    } else {
+                        let saved_slots: Vec<u16> = Vec.with_capacity(n_s)
+                        for _ in 0u64..n_s { saved_slots.push(0u16) }
+                        let k = n_s
+                        while k > 0u64 {
+                            k -= 1u64
+                            let sl = next_local
+                            let _old = saved_slots.replace(k, sl) catch { NotFound => 0u16 }
+                            emit_store(mut bc, sargs[k], sl)
+                            next_local += type_slots(sargs[k])
+                        }
+                        if !helper_is_static && !tm_is_static {
+                            bc.push(0x2au8) // aload_0
+                        }
+                        for j in 0u64..n_s {
+                            emit_load(mut bc, sargs[j], saved_slots.view_of()[j])
+                        }
+                        if !extra_types.is_empty() {
+                            emit_extra_handler_params(
+                                mut target_cf, cur_code, lvt.view_of(), tm_is_static, target_sig,
+                                hsig, spec.local_params.view_of(), n_s, spc, mut bc, mut stats,
+                            )?
+                        }
+                        bc.push(if helper_is_static { 0xb8u8 } else { 0xb7u8 })
+                        emit_u16(mut bc, helper_mref)
+                    }
+                    let extra_s: u16 = 4u16 + hsig.param_slots
+                    if extra_s > max_extra_stack { max_extra_stack = extra_s }
+                    if next_local > max_min_locals { max_min_locals = next_local }
+                    patches.push(BytecodePatch { pc: spc, replace_len: silen, stub: move bc, cancel_frame: .None })
+                    stats.wrap_conditions_woven += 1u64
+                }
+            }
+
+            if !patches.is_empty() {
+                let spliced = apply_bytecode_patches(
+                    mut target_cf, tm_is_static, tm_is_init, target_sig,
+                    cur_code, patches.view_of(), max_extra_stack, max_min_locals, mut stats,
+                )?
+                taken.code = .Some(move spliced)
+                woven_any = true
+            } else {
+                taken.code = .Some(move cur_code)
+            }
+            let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+        }
+    }
+    woven_any
+}
+
+// ── `@ModifyArgs` weaver (`Args` multi-argument wrapper) ────────────────────
+
+priv fn weave_modify_args_multi(
+    mixin_cf: ClassFile,
+    mut target_cf: ClassFile,
+    spec: ModifyArgsSpec,
+    handler_seq: u64,
+    mut stats: WeaveStats,
+) -> bool fails { WeaveError } {
+    if spec.at.value != "INVOKE" {
+        stats.phase2_modify_arg += 1u64
+        return false
+    }
+    let .Some(src_mi) = find_method_index(mixin_cf, spec.handler_name, spec.handler_desc) else {
+        return false
+    }
+    let src_m = mixin_cf.methods.view_of()[src_mi]
+    let .Some(src_code) = src_m.code else { return false }
+
+    let synthetic_name = "blood_mixin$$mas${handler_seq}$$${spec.handler_name}"
+    let handler_desc = remap_descriptor(spec.handler_desc, mixin_cf.this_name, target_cf.this_name)
+    let hsig = parse_method_descriptor(handler_desc)?
+    if hsig.params.is_empty() || !is_args_type(hsig.params.view_of()[0u64]) { return false }
+
+    let handler_added = false
+    let woven_any = false
+    let seen_methods: Set<u64> = Set.new()
+
+    for sel in spec.target_methods.view_of() {
+        let matches = find_matching_target_methods(target_cf, sel)
+        for ti in matches.view_of() {
+            if seen_methods.contains(ti) { continue }
+            let _ins = seen_methods.insert(ti)
+            let tm_view = target_cf.methods.view_of()[ti]
+            if tm_view.code is .None { continue }
+            let tm_name = tm_view.name.clone()
+            let tm_desc = tm_view.descriptor.clone()
+            let tm_is_static = (tm_view.access_flags & ACC_STATIC) != 0u16
+            let tm_is_init = tm_name == "<init>"
+            if tm_is_static && !spec.is_static { continue }
+            let target_sig = parse_method_descriptor(tm_desc)?
+
+            let taken = target_cf.methods.replace(ti, dummy_method()) catch { NotFound => dummy_method() }
+            let prev_code_opt = std.mem.replace(mut taken.code, .None)
+            let .Some(cur_code) = prev_code_opt else {
+                let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+                continue
+            }
+
+            let lvt = parse_local_variable_table(cur_code, target_cf.cp.view_of())
+            let sites = find_invoke_sites(target_cf, cur_code.bytecode.view_of(), spec.at)?
+            let patches: Vec<BytecodePatch> = []
+            let max_extra_stack: u16 = 0u16
+            let max_min_locals: u16 = cur_code.max_locals
+
+            for site in sites.view_of() {
+                let csig = parse_method_descriptor(site.desc)?
+                let n_p = csig.params.len()
+                if !handler_added {
+                    let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                    let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                    add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
+                    handler_added = true
+                }
+                let h_mref = try { cp_add_methodref(mut target_cf.cp, target_cf.this_name, synthetic_name, handler_desc)? } catch { err => fail .Class { err } }
+                let obj_cls = try { cp_add_class(mut target_cf.cp, "java/lang/Object")? } catch { err => fail .Class { err } }
+                let args_cls = try { cp_add_class(mut target_cf.cp, "org/spongepowered/asm/mixin/injection/invoke/arg/Args")? } catch { err => fail .Class { err } }
+                let args_ctor = try { cp_add_methodref(mut target_cf.cp, "org/spongepowered/asm/mixin/injection/invoke/arg/Args", "<init>", "([Ljava/lang/Object;)V")? } catch { err => fail .Class { err } }
+                let args_get = try { cp_add_methodref(mut target_cf.cp, "org/spongepowered/asm/mixin/injection/invoke/arg/Args", "get", "(I)Ljava/lang/Object;")? } catch { err => fail .Class { err } }
+
+                let bc: Vec<u8> = []
+                let next_local = cur_code.max_locals
+                let saved_slots: Vec<u16> = Vec.with_capacity(n_p)
+                for _ in 0u64..n_p { saved_slots.push(0u16) }
+
+                // 1. Pop invoke arguments (leaving receiver underneath if non-static)
+                let k = n_p
+                while k > 0u64 {
+                    k -= 1u64
+                    let pty = csig.params.view_of()[k]
+                    let sl = next_local
+                    let _old = saved_slots.replace(k, sl) catch { NotFound => 0u16 }
+                    emit_store(mut bc, pty, sl)
+                    next_local += type_slots(pty)
+                }
+
+                // 2. Pack into Object[n_p]
+                emit_int_const(mut target_cf, mut bc, n_p.to_i32())?
+                bc.push(0xbdu8) // anewarray java/lang/Object
+                emit_u16(mut bc, obj_cls)
+                let arr_slot = next_local
+                emit_store(mut bc, .Ref { desc: "[Ljava/lang/Object;" }, arr_slot)
+                next_local += 1u16
+
+                for j in 0u64..n_p {
+                    emit_load(mut bc, .Ref { desc: "[Ljava/lang/Object;" }, arr_slot)
+                    emit_int_const(mut target_cf, mut bc, j.to_i32())?
+                    let pty = csig.params.view_of()[j]
+                    emit_load(mut bc, pty, saved_slots.view_of()[j])
+                    emit_box_primitive(mut target_cf, mut bc, pty)?
+                    bc.push(0x53u8) // aastore
+                }
+
+                // 3. Instantiate Args(Object[])
+                bc.push(0xbbu8) // new Args
+                emit_u16(mut bc, args_cls)
+                bc.push(0x59u8) // dup
+                emit_load(mut bc, .Ref { desc: "[Ljava/lang/Object;" }, arr_slot)
+                bc.push(0xb7u8) // invokespecial Args.<init>
+                emit_u16(mut bc, args_ctor)
+                let args_slot = next_local
+                emit_store(mut bc, .Ref { desc: "Lorg/spongepowered/asm/mixin/injection/invoke/arg/Args;" }, args_slot)
+                next_local += 1u16
+
+                // 4. Call handler(args, extra...)
+                if !spec.is_static && !tm_is_static {
+                    bc.push(0x2au8) // aload_0
+                }
+                emit_load(mut bc, .Ref { desc: "Lorg/spongepowered/asm/mixin/injection/invoke/arg/Args;" }, args_slot)
+                if hsig.params.len() > 1u64 {
+                    emit_extra_handler_params(
+                        mut target_cf, cur_code, lvt.view_of(), tm_is_static, target_sig,
+                        hsig, spec.local_params.view_of(), 1u64, site.pc, mut bc, mut stats,
+                    )?
+                }
+                bc.push(if spec.is_static { 0xb8u8 } else { 0xb7u8 })
+                emit_u16(mut bc, h_mref)
+
+                // 5. Unpack updated args[0..n_p-1] back onto operand stack for original INVOKE
+                for j in 0u64..n_p {
+                    emit_load(mut bc, .Ref { desc: "Lorg/spongepowered/asm/mixin/injection/invoke/arg/Args;" }, args_slot)
+                    emit_int_const(mut target_cf, mut bc, j.to_i32())?
+                    bc.push(0xb6u8) // invokevirtual Args.get(I)Object
+                    emit_u16(mut bc, args_get)
+                    emit_unbox_or_cast(mut target_cf, mut bc, csig.params.view_of()[j])?
+                }
+
+                let extra_s: u16 = 6u16 + csig.param_slots + hsig.param_slots
+                if extra_s > max_extra_stack { max_extra_stack = extra_s }
+                if next_local > max_min_locals { max_min_locals = next_local }
+                patches.push(BytecodePatch { pc: site.pc, replace_len: 0u64, stub: move bc, cancel_frame: .None })
+                stats.modify_args_multi_woven += 1u64
+            }
+
+            if !patches.is_empty() {
+                let spliced = apply_bytecode_patches(
+                    mut target_cf, tm_is_static, tm_is_init, target_sig,
+                    cur_code, patches.view_of(), max_extra_stack, max_min_locals, mut stats,
+                )?
+                taken.code = .Some(move spliced)
+                woven_any = true
+            } else {
+                taken.code = .Some(move cur_code)
+            }
+            let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+        }
+    }
+    woven_any
+}
+
+// ── `@ModifyConstant` weaver ────────────────────────────────────────────────
+
+priv fn weave_modify_constant(
+    mixin_cf: ClassFile,
+    mut target_cf: ClassFile,
+    spec: ModifyConstantSpec,
+    handler_seq: u64,
+    mut stats: WeaveStats,
+) -> bool fails { WeaveError } {
+    let .Some(src_mi) = find_method_index(mixin_cf, spec.handler_name, spec.handler_desc) else {
+        return false
+    }
+    let src_m = mixin_cf.methods.view_of()[src_mi]
+    let .Some(src_code) = src_m.code else { return false }
+
+    let synthetic_name = "blood_mixin$$mc${handler_seq}$$${spec.handler_name}"
+    let handler_desc = remap_descriptor(spec.handler_desc, mixin_cf.this_name, target_cf.this_name)
+    let hsig = parse_method_descriptor(handler_desc)?
+    if hsig.params.is_empty() { return false }
+    let const_ty = clone_jvm_type(hsig.params.view_of()[0u64])
+    if !jvm_types_ref_compat(const_ty, hsig.ret) { return false }
+
+    let cspecs: Vec<ConstantSpec> = []
+    if spec.constants.is_empty() {
+        cspecs.push(ConstantSpec {
+            has_int: false, int_value: 0i32, has_float: false, float_bits: 0u32,
+            has_long: false, long_value: 0i64, has_double: false, double_bits: 0u64,
+            has_string: false, string_value: "", has_class: false, class_desc: "",
+            null_value: false, ordinal: -1i32,
+        })
+    } else {
+        for c in spec.constants.view_of() {
+            cspecs.push(ConstantSpec {
+                has_int: c.has_int, int_value: c.int_value,
+                has_float: c.has_float, float_bits: c.float_bits,
+                has_long: c.has_long, long_value: c.long_value,
+                has_double: c.has_double, double_bits: c.double_bits,
+                has_string: c.has_string, string_value: c.string_value.clone(),
+                has_class: c.has_class, class_desc: c.class_desc.clone(),
+                null_value: c.null_value, ordinal: c.ordinal,
+            })
+        }
+    }
+
+    let handler_added = false
+    let woven_any = false
+    let seen_methods: Set<u64> = Set.new()
+
+    for sel in spec.target_methods.view_of() {
+        let matches = find_matching_target_methods(target_cf, sel)
+        for ti in matches.view_of() {
+            if seen_methods.contains(ti) { continue }
+            let _ins = seen_methods.insert(ti)
+            let tm_view = target_cf.methods.view_of()[ti]
+            if tm_view.code is .None { continue }
+            let tm_name = tm_view.name.clone()
+            let tm_desc = tm_view.descriptor.clone()
+            let tm_is_static = (tm_view.access_flags & ACC_STATIC) != 0u16
+            let tm_is_init = tm_name == "<init>"
+            if tm_is_static && !spec.is_static { continue }
+            let target_sig = parse_method_descriptor(tm_desc)?
+
+            let taken = target_cf.methods.replace(ti, dummy_method()) catch { NotFound => dummy_method() }
+            let prev_code_opt = std.mem.replace(mut taken.code, .None)
+            let .Some(cur_code) = prev_code_opt else {
+                let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+                continue
+            }
+
+            let lvt = parse_local_variable_table(cur_code, target_cf.cp.view_of())
+            let bc_v = cur_code.bytecode.view_of()
+            let patches: Vec<BytecodePatch> = []
+            let max_extra_stack: u16 = 0u16
+            let max_min_locals: u16 = cur_code.max_locals
+
+            for cs in cspecs.view_of() {
+                let sites = find_constant_sites(target_cf, bc_v, cs, const_ty)?
+                for site in sites.view_of() {
+                    let splice_pc = site.pc + site.ilen
+                    if splice_pc >= bc_v.len() { continue }
+                    if !handler_added {
+                        let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                        let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                        add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
+                        handler_added = true
+                    }
+                    let built = build_modify_expr_stub(
+                        mut target_cf, cur_code, lvt.view_of(), splice_pc,
+                        tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
+                        spec.local_params.view_of(), const_ty, cur_code.max_locals, mut stats,
+                    )?
+                    if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                    if built.2 > max_min_locals { max_min_locals = built.2 }
+                    patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0, cancel_frame: .None })
+                    stats.modify_constants_woven += 1u64
+                }
+            }
+
+            if !patches.is_empty() {
+                let spliced = apply_bytecode_patches(
+                    mut target_cf, tm_is_static, tm_is_init, target_sig,
+                    cur_code, patches.view_of(), max_extra_stack, max_min_locals, mut stats,
+                )?
+                taken.code = .Some(move spliced)
+                woven_any = true
+            } else {
+                taken.code = .Some(move cur_code)
+            }
+            let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+        }
+    }
+    woven_any
+}
+
+// ── MixinExtras `@WrapMethod` weaver ────────────────────────────────────────
+
+priv fn weave_wrap_method(
+    mixin_cf: ClassFile,
+    mut target_cf: ClassFile,
+    spec: WrapMethodSpec,
+    handler_seq: u64,
+    mut stats: WeaveStats,
+) -> bool fails { WeaveError } {
+    let .Some(src_mi) = find_method_index(mixin_cf, spec.handler_name, spec.handler_desc) else {
+        return false
+    }
+    let src_m = mixin_cf.methods.view_of()[src_mi]
+    let .Some(src_code) = src_m.code else { return false }
+
+    let synthetic_name = "blood_mixin$$wm${handler_seq}$$${spec.handler_name}"
+    let handler_desc = remap_descriptor(spec.handler_desc, mixin_cf.this_name, target_cf.this_name)
+    let hsig = parse_method_descriptor(handler_desc)?
+    if hsig.params.is_empty() { return false }
+
+    let handler_added = false
+    let woven_any = false
+    let wrap_seq: u64 = 0u64
+    let seen_methods: Set<u64> = Set.new()
+
+    for sel in spec.target_methods.view_of() {
+        let matches = find_matching_target_methods(target_cf, sel)
+        for ti in matches.view_of() {
+            if seen_methods.contains(ti) { continue }
+            let _ins = seen_methods.insert(ti)
+            let tm_view = target_cf.methods.view_of()[ti]
+            if tm_view.code is .None { continue }
+            let tm_name = tm_view.name.clone()
+            let tm_desc = tm_view.descriptor.clone()
+            if tm_name == "<init>" || tm_name == "<clinit>" { continue }
+            let tm_is_static = (tm_view.access_flags & ACC_STATIC) != 0u16
+            if tm_is_static && !spec.is_static { continue }
+            let target_sig = parse_method_descriptor(tm_desc)?
+            let n_tp = target_sig.params.len()
+            if hsig.params.len() != n_tp + 1u64 || !is_operation_type(hsig.params.view_of()[n_tp]) { continue }
+            let params_ok = for pi in 0u64..n_tp {
+                if !jvm_types_ref_compat(target_sig.params.view_of()[pi], hsig.params.view_of()[pi]) { break false }
+            } else { true }
+            if !params_ok { continue }
+            if !(target_sig.ret is .Void) && !jvm_types_ref_compat(hsig.ret, target_sig.ret) { continue }
+
+            let taken = target_cf.methods.replace(ti, dummy_method()) catch { NotFound => dummy_method() }
+            let prev_code_opt = std.mem.replace(mut taken.code, .None)
+            let .Some(orig_code) = prev_code_opt else {
+                let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+                continue
+            }
+
+            if !handler_added {
+                let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
+                handler_added = true
+            }
+
+            // 1. Move original target body into `blood_mixin$$wm_body$N`
+            wrap_seq += 1u64
+            let orig_body_name = "blood_mixin$$wm_body${handler_seq}_${wrap_seq}"
+            let body_flags: u16 = if tm_is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+            add_synthesized_method(mut target_cf, body_flags, orig_body_name, tm_desc, move orig_code)?
+
+            // 2. Synthesize Operation adapter `blood_mixin$$wm_op$N(Object[] args)` calling `orig_body_name`
+            let op_name = "blood_mixin$$wm_op${handler_seq}_${wrap_seq}"
+            let body_mref = try { cp_add_methodref(mut target_cf.cp, target_cf.this_name, orig_body_name, tm_desc)? } catch { err => fail .Class { err } }
+            let orig_instr: Vec<u8> = [if tm_is_static { 0xb8u8 } else { 0xb7u8 }, ((body_mref >> 8u16) & 0xffu16).to_u8(), (body_mref & 0xffu16).to_u8()]
+            let op_args: Vec<JvmType> = []
+            if !tm_is_static { op_args.push(.Ref { desc: "L${target_cf.this_name};" }) }
+            for p in target_sig.params.view_of() { op_args.push(clone_jvm_type(p)) }
+            let op_bc: Vec<u8> = []
+            let op_max_stack: u16 = 4u16
+            let arr_slot: u16 = if tm_is_static { 0u16 } else { 1u16 }
+            if !tm_is_static { op_bc.push(0x2au8) } // aload_0 (`this`)
+            for j in 0u64..n_tp {
+                emit_load(mut op_bc, .Ref { desc: "[Ljava/lang/Object;" }, arr_slot)
+                emit_int_const(mut target_cf, mut op_bc, j.to_i32())?
+                op_bc.push(0x32u8) // aaload
+                emit_unbox_or_cast(mut target_cf, mut op_bc, target_sig.params.view_of()[j])?
+                op_max_stack += type_slots(target_sig.params.view_of()[j]) + 2u16
+            }
+            for b in orig_instr.view_of() { op_bc.push(b) }
+            emit_box_primitive(mut target_cf, mut op_bc, target_sig.ret)?
+            op_bc.push(0xb0u8) // areturn
+            add_synthesized_method(
+                mut target_cf,
+                body_flags,
+                op_name,
+                "([Ljava/lang/Object;)Ljava/lang/Object;",
+                CodeAttr {
+                    max_stack: op_max_stack,
+                    max_locals: if tm_is_static { 1u16 } else { 2u16 },
+                    bytecode: move op_bc,
+                    exception_table: [],
+                    attrs: [],
+                },
+            )?
+            let indy_idx = add_operation_indy(mut target_cf, op_name, "([Ljava/lang/Object;)Ljava/lang/Object;", !tm_is_static)?
+
+            // 3. Replace target method body with call to `handler(params..., Operation)`
+            let h_mref = try { cp_add_methodref(mut target_cf.cp, target_cf.this_name, synthetic_name, handler_desc)? } catch { err => fail .Class { err } }
+            let new_bc: Vec<u8> = []
+            if !spec.is_static && !tm_is_static {
+                new_bc.push(0x2au8) // aload_0
+            }
+            let pslot: u16 = if tm_is_static { 0u16 } else { 1u16 }
+            for pi in 0u64..n_tp {
+                let tp = target_sig.params.view_of()[pi]
+                emit_load(mut new_bc, tp, pslot)
+                emit_checkcast_if_needed(mut target_cf, mut new_bc, tp, hsig.params.view_of()[pi])?
+                pslot += type_slots(tp)
+            }
+            if !tm_is_static {
+                new_bc.push(0x2au8) // aload_0 for Operation indy
+            }
+            new_bc.push(0xbau8) // invokedynamic
+            emit_u16(mut new_bc, indy_idx)
+            new_bc.push(0u8)
+            new_bc.push(0u8)
+            new_bc.push(if spec.is_static { 0xb8u8 } else { 0xb7u8 })
+            emit_u16(mut new_bc, h_mref)
+            if !(target_sig.ret is .Void) {
+                emit_checkcast_if_needed(mut target_cf, mut new_bc, hsig.ret, target_sig.ret)?
+            } else if !(hsig.ret is .Void) {
+                if type_slots(hsig.ret) == 2u16 { new_bc.push(0x58u8) } else { new_bc.push(0x57u8) }
+            }
+            emit_return(mut new_bc, target_sig.ret)
+
+            taken.code = .Some(CodeAttr {
+                max_stack: pslot + 6u16,
+                max_locals: if pslot > 0u16 { pslot } else { 1u16 },
+                bytecode: move new_bc,
+                exception_table: [],
+                attrs: [],
+            })
+            let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+            stats.wrap_methods_woven += 1u64
+            woven_any = true
+        }
+    }
+    woven_any
+}
+
+// ── MixinExtras `@ModifyReceiver` weaver ────────────────────────────────────
+
+priv fn weave_modify_receiver(
+    mixin_cf: ClassFile,
+    mut target_cf: ClassFile,
+    spec: ModifyReceiverSpec,
+    handler_seq: u64,
+    mut stats: WeaveStats,
+) -> bool fails { WeaveError } {
+    let .Some(src_mi) = find_method_index(mixin_cf, spec.handler_name, spec.handler_desc) else {
+        return false
+    }
+    let src_m = mixin_cf.methods.view_of()[src_mi]
+    let .Some(src_code) = src_m.code else { return false }
+
+    let synthetic_name = "blood_mixin$$mrec${handler_seq}$$${spec.handler_name}"
+    let handler_desc = remap_descriptor(spec.handler_desc, mixin_cf.this_name, target_cf.this_name)
+    let hsig = parse_method_descriptor(handler_desc)?
+    if hsig.params.is_empty() { return false }
+    let recv_h_ty = clone_jvm_type(hsig.params.view_of()[0u64])
+    if !(recv_h_ty is .Ref { .. }) || !jvm_types_ref_compat(recv_h_ty, hsig.ret) { return false }
+
+    let handler_added = false
+    let woven_any = false
+    let seen_methods: Set<u64> = Set.new()
+
+    for sel in spec.target_methods.view_of() {
+        let matches = find_matching_target_methods(target_cf, sel)
+        for ti in matches.view_of() {
+            if seen_methods.contains(ti) { continue }
+            let _ins = seen_methods.insert(ti)
+            let tm_view = target_cf.methods.view_of()[ti]
+            if tm_view.code is .None { continue }
+            let tm_name = tm_view.name.clone()
+            let tm_desc = tm_view.descriptor.clone()
+            let tm_is_static = (tm_view.access_flags & ACC_STATIC) != 0u16
+            let tm_is_init = tm_name == "<init>"
+            if tm_is_static && !spec.is_static { continue }
+            let target_sig = parse_method_descriptor(tm_desc)?
+
+            let taken = target_cf.methods.replace(ti, dummy_method()) catch { NotFound => dummy_method() }
+            let prev_code_opt = std.mem.replace(mut taken.code, .None)
+            let .Some(cur_code) = prev_code_opt else {
+                let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+                continue
+            }
+
+            let lvt = parse_local_variable_table(cur_code, target_cf.cp.view_of())
+            let bc_v = cur_code.bytecode.view_of()
+            let patches: Vec<BytecodePatch> = []
+            let max_extra_stack: u16 = 0u16
+            let max_min_locals: u16 = cur_code.max_locals
+
+            for at in spec.at_points.view_of() {
+                let site_list: Vec<(u64, JvmType, Vec<JvmType>)> = []
+                if at.value == "INVOKE" {
+                    let sites = find_invoke_sites(target_cf, bc_v, at)?
+                    for site in sites.view_of() {
+                        if site.opcode == 0xb8u8 || site.name == "<init>" { continue }
+                        let csig = parse_method_descriptor(site.desc)?
+                        let tail: Vec<JvmType> = []
+                        for p in csig.params.view_of() { tail.push(clone_jvm_type(p)) }
+                        site_list.push((site.pc, .Ref { desc: "L${site.owner};" }, move tail))
+                    }
+                } else if at.value == "FIELD" {
+                    let sites = find_field_sites(target_cf, bc_v, at)?
+                    for site in sites.view_of() {
+                        if site.opcode != 0xb4u8 && site.opcode != 0xb5u8 { continue }
+                        let tail: Vec<JvmType> = []
+                        if site.opcode == 0xb5u8 { tail.push(parse_field_type(site.desc)?) }
+                        site_list.push((site.pc, .Ref { desc: "L${site.owner};" }, move tail))
+                    }
+                } else {
+                    stats.phase2_mixinextras += 1u64
+                }
+
+                for entry in site_list.view_of() {
+                    let spc = entry.0
+                    let rty = entry.1
+                    let tail = entry.2.view_of()
+                    let n_t = tail.len()
+                    if hsig.params.len() < 1u64 + n_t { continue }
+                    let args_ok = for ai in 0u64..n_t {
+                        if !jvm_types_ref_compat(tail[ai], hsig.params.view_of()[1u64 + ai]) { break false }
+                    } else { true }
+                    if !args_ok { continue }
+
+                    if !handler_added {
+                        let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                        let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                        add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
+                        handler_added = true
+                    }
+                    let h_mref = try { cp_add_methodref(mut target_cf.cp, target_cf.this_name, synthetic_name, handler_desc)? } catch { err => fail .Class { err } }
+
+                    let bc: Vec<u8> = []
+                    let next_local = cur_code.max_locals
+                    let tail_slots: Vec<u16> = Vec.with_capacity(n_t)
+                    for _ in 0u64..n_t { tail_slots.push(0u16) }
+                    let k = n_t
+                    while k > 0u64 {
+                        k -= 1u64
+                        let sl = next_local
+                        let _old = tail_slots.replace(k, sl) catch { NotFound => 0u16 }
+                        emit_store(mut bc, tail[k], sl)
+                        next_local += type_slots(tail[k])
+                    }
+                    let recv_slot = next_local
+                    emit_store(mut bc, rty, recv_slot)
+                    next_local += 1u16
+
+                    if !spec.is_static && !tm_is_static { bc.push(0x2au8) } // aload_0
+                    emit_load(mut bc, rty, recv_slot)
+                    emit_checkcast_if_needed(mut target_cf, mut bc, rty, recv_h_ty)?
+                    for j in 0u64..n_t {
+                        emit_load(mut bc, tail[j], tail_slots.view_of()[j])
+                        emit_checkcast_if_needed(mut target_cf, mut bc, tail[j], hsig.params.view_of()[1u64 + j])?
+                    }
+                    if hsig.params.len() > 1u64 + n_t {
+                        emit_extra_handler_params(
+                            mut target_cf, cur_code, lvt.view_of(), tm_is_static, target_sig,
+                            hsig, spec.local_params.view_of(), 1u64 + n_t, spc, mut bc, mut stats,
+                        )?
+                    }
+                    bc.push(if spec.is_static { 0xb8u8 } else { 0xb7u8 })
+                    emit_u16(mut bc, h_mref)
+                    emit_checkcast_if_needed(mut target_cf, mut bc, hsig.ret, rty)?
+
+                    // Restore tail args above new receiver
+                    for j in 0u64..n_t {
+                        emit_load(mut bc, tail[j], tail_slots.view_of()[j])
+                    }
+
+                    let extra_s: u16 = 4u16 + hsig.param_slots
+                    if extra_s > max_extra_stack { max_extra_stack = extra_s }
+                    if next_local > max_min_locals { max_min_locals = next_local }
+                    patches.push(BytecodePatch { pc: spc, replace_len: 0u64, stub: move bc, cancel_frame: .None })
+                    stats.modify_receivers_woven += 1u64
+                }
+            }
+
+            if !patches.is_empty() {
+                let spliced = apply_bytecode_patches(
+                    mut target_cf, tm_is_static, tm_is_init, target_sig,
+                    cur_code, patches.view_of(), max_extra_stack, max_min_locals, mut stats,
+                )?
+                taken.code = .Some(move spliced)
+                woven_any = true
+            } else {
+                taken.code = .Some(move cur_code)
+            }
+            let _old = target_cf.methods.replace(ti, move taken) catch { NotFound => dummy_method() }
+        }
+    }
+    woven_any
+}
+
 // ── Copy `@Unique` fields/methods & duck interfaces into target ─────────────
 
 priv fn copy_unique_members(
@@ -3692,6 +5940,48 @@ pub fn weave_mixin_into_class(
     for mr in spec.modify_returns.view_of() {
         handler_seq += 1u64
         if weave_modify_return_value(mixin_cf, mut target_cf, mr, handler_seq, mut stats)? {
+            modified = true
+        }
+    }
+    for wo in spec.wrap_operations.view_of() {
+        handler_seq += 1u64
+        if weave_wrap_operation(mixin_cf, mut target_cf, wo, handler_seq, mut stats)? {
+            modified = true
+        }
+    }
+    for me in spec.modify_exprs.view_of() {
+        handler_seq += 1u64
+        if weave_modify_expression_value(mixin_cf, mut target_cf, me, handler_seq, mut stats)? {
+            modified = true
+        }
+    }
+    for wc in spec.wrap_conditions.view_of() {
+        handler_seq += 1u64
+        if weave_wrap_with_condition(mixin_cf, mut target_cf, wc, handler_seq, mut stats)? {
+            modified = true
+        }
+    }
+    for mam in spec.modify_args_multi.view_of() {
+        handler_seq += 1u64
+        if weave_modify_args_multi(mixin_cf, mut target_cf, mam, handler_seq, mut stats)? {
+            modified = true
+        }
+    }
+    for mc in spec.modify_constants.view_of() {
+        handler_seq += 1u64
+        if weave_modify_constant(mixin_cf, mut target_cf, mc, handler_seq, mut stats)? {
+            modified = true
+        }
+    }
+    for wm in spec.wrap_methods.view_of() {
+        handler_seq += 1u64
+        if weave_wrap_method(mixin_cf, mut target_cf, wm, handler_seq, mut stats)? {
+            modified = true
+        }
+    }
+    for mrc in spec.modify_receivers.view_of() {
+        handler_seq += 1u64
+        if weave_modify_receiver(mixin_cf, mut target_cf, mrc, handler_seq, mut stats)? {
             modified = true
         }
     }
