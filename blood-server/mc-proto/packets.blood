@@ -42,6 +42,7 @@ pub const S2C_HURT_ANIMATION: i32 = 0x24
 pub const S2C_KEEP_ALIVE: i32 = 0x26
 pub const S2C_CHUNK_DATA: i32 = 0x27
 pub const S2C_LOGIN: i32 = 0x2b
+pub const S2C_MERCHANT_OFFERS: i32 = 0x2d
 pub const S2C_MOVE_ENTITY_POS_ROT: i32 = 0x2f
 pub const S2C_OPEN_SCREEN: i32 = 0x33
 pub const S2C_PLAYER_COMBAT_KILL: i32 = 0x3c
@@ -63,10 +64,16 @@ pub const S2C_TELEPORT_ENTITY: i32 = 0x70
 
 // OpenScreenS2C window types (1.21.1)
 pub const WINDOW_TYPE_GENERIC_9X3: i32 = 2
+pub const WINDOW_TYPE_ANVIL: i32 = 8
 pub const WINDOW_TYPE_BLAST_FURNACE: i32 = 10
+pub const WINDOW_TYPE_BREWING_STAND: i32 = 11
 pub const WINDOW_TYPE_CRAFTING_TABLE: i32 = 11
 pub const WINDOW_TYPE_FURNACE: i32 = 14
+pub const WINDOW_TYPE_MERCHANT: i32 = 19
 pub const WINDOW_TYPE_SMOKER: i32 = 22
+
+// Exact 1.21.1 minecraft:data_component_type protocol IDs
+pub const DATA_COMPONENT_CUSTOM_NAME: i32 = 5
 
 // Vanilla 1.21.1 block entity type protocol IDs
 pub const BLOCK_ENTITY_TYPE_FURNACE: i32 = 0
@@ -110,6 +117,8 @@ pub const C2S_SET_PLAYER_ON_GROUND: i32 = 0x1d
 pub const C2S_PLAYER_ABILITIES: i32 = 0x22
 pub const C2S_PLAYER_ACTION: i32 = 0x24
 pub const C2S_PLAYER_COMMAND: i32 = 0x25
+pub const C2S_RENAME_ITEM: i32 = 0x2a
+pub const C2S_SELECT_TRADE: i32 = 0x2d
 pub const C2S_SET_HELD_ITEM: i32 = 0x2f
 pub const C2S_SET_CREATIVE_MODE_SLOT: i32 = 0x32
 pub const C2S_SIGN_UPDATE: i32 = 0x35
@@ -927,7 +936,61 @@ pub fn write_wire_slot(mut out: std.bytes.Bytes, st: ItemStack) {
     }
 }
 
-/// Reads one 1.21.1 `Slot` (`count`, and if `count > 0`, `item_id` + 0/0 component patch counts).
+/// Writes one 1.21.1 `Slot` with an optional `minecraft:custom_name` (`id = 5`) anonymous NBT component.
+pub fn write_wire_slot_named(mut out: std.bytes.Bytes, st: ItemStack, custom_name: str) {
+    if st.is_empty() {
+        write_varint(mut out, 0)
+    } else if custom_name == "" {
+        write_wire_slot(mut out, st)
+    } else {
+        write_varint(mut out, st.count)
+        write_varint(mut out, st.item_id)
+        write_varint(mut out, 1) // 1 added component (custom_name)
+        write_varint(mut out, 0) // 0 removed components
+        write_varint(mut out, DATA_COMPONENT_CUSTOM_NAME)
+        let nbt = nbt_plain_text(custom_name)
+        out.push_bytes(nbt.view_of())
+    }
+}
+
+priv fn skip_anon_nbt_tag(buf: [u8], pos: u64, tag_id: u8) -> u64 fails { WireError } {
+    if tag_id == 0u8 { return pos }
+    if tag_id == 1u8 {
+        if pos + 1u64 > buf.len() { fail WireError.Truncated }
+        return pos + 1u64
+    }
+    if tag_id == 2u8 {
+        if pos + 2u64 > buf.len() { fail WireError.Truncated }
+        return pos + 2u64
+    }
+    if tag_id == 3u8 || tag_id == 5u8 {
+        if pos + 4u64 > buf.len() { fail WireError.Truncated }
+        return pos + 4u64
+    }
+    if tag_id == 4u8 || tag_id == 6u8 {
+        if pos + 8u64 > buf.len() { fail WireError.Truncated }
+        return pos + 8u64
+    }
+    if tag_id == 8u8 {
+        let (slen, p1) = read_u16_be(buf, pos)?
+        if p1 + slen.to_u64() > buf.len() { fail WireError.Truncated }
+        return p1 + slen.to_u64()
+    }
+    if tag_id == 10u8 {
+        let p: u64 = pos
+        loop {
+            let (t, p1) = read_u8(buf, p)?
+            if t == 0u8 { return p1 }
+            let (nlen, p2) = read_u16_be(buf, p1)?
+            let p3: u64 = p2 + nlen.to_u64()
+            if p3 > buf.len() { fail WireError.Truncated }
+            p = skip_anon_nbt_tag(buf, p3, t)?
+        }
+    }
+    fail WireError.InvalidData
+}
+
+/// Reads one 1.21.1 `Slot` (`count`, `item_id`, added/removed component patches including `custom_name`).
 pub fn read_wire_slot(buf: [u8], pos: u64) -> (ItemStack, u64) fails { WireError } {
     let (count, p1) = read_varint(buf, pos)?
     if count < 0 {
@@ -941,11 +1004,47 @@ pub fn read_wire_slot(buf: [u8], pos: u64) -> (ItemStack, u64) fails { WireError
         fail WireError.InvalidData
     }
     let (add_c, p3) = read_varint(buf, p2)?
-    let (rem_c, p4) = read_varint(buf, p3)?
-    if add_c < 0 || rem_c < 0 {
+    let (rem_c, cur) = read_varint(buf, p3)?
+    if add_c < 0 || rem_c < 0 || add_c > 32 || rem_c > 32 {
         fail WireError.InvalidData
     }
-    (ItemStack { item_id, count }, p4)
+    for _ in 0i32..add_c {
+        let (comp_id, np1) = read_varint(buf, cur)?
+        if comp_id == DATA_COMPONENT_CUSTOM_NAME {
+            let (root_tag, np2) = read_u8(buf, np1)?
+            cur = skip_anon_nbt_tag(buf, np2, root_tag)?
+        } else {
+            // Best-effort skip unknown scalar component if ever sent
+            let (_v, np2) = read_varint(buf, np1)?
+            cur = np2
+        }
+    }
+    for _ in 0i32..rem_c {
+        let (_rid, np1) = read_varint(buf, cur)?
+        cur = np1
+    }
+    (ItemStack { item_id, count }, cur)
+}
+
+/// Encodes `ContainerSetContentS2C` (0x13) with per-slot optional `minecraft:custom_name` components.
+pub fn encode_container_set_content_named(
+    window_id: u8,
+    state_id: i32,
+    slots: [ItemStack],
+    names: [str],
+    carried: ItemStack,
+    carried_name: str,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + slots.len() * 12u64)
+    out.push_byte(window_id)
+    write_varint(mut out, state_id)
+    write_varint(mut out, slots.len().to_i32())
+    for i in 0u64..slots.len() {
+        let nm: str = if i < names.len() { names[i].clone() } else { "" }
+        write_wire_slot_named(mut out, slots[i], nm)
+    }
+    write_wire_slot_named(mut out, carried, carried_name)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Encodes `ContainerSetSlotS2C` (0x15) for Vanilla 1.21.1.

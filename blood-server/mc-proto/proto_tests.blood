@@ -1387,3 +1387,214 @@ test "Phase 6 multi-dimension portals (Nether 1:8 + End 12-frame), blood-worldge
         assert en_b? == 4276u16
     }
 }
+
+priv fn run_phase7_survival_features(
+    mut host: WorldHost,
+    cfg: ServerConfig,
+    shared: SharedPayloads,
+) needs { std.sys.Fs, std.sys.Clock } fails { WireError, mc_world.WorldError, WorldSaveError } {
+    let slots: Vec<SessionSlot> = []
+    slots.push(SessionSlot {
+        active: true,
+        raw_fd: -1,
+        want_write: false,
+        conn: new_conn_state(1u64, 1, host.spawn_x, host.spawn_y, host.spawn_z),
+    })
+    drive_client_to_play(mut slots, 0u64, "Phase7Tester", 9u8, cfg, shared, mut host)
+    slots[0].conn.tx.clear()
+
+    // 1. Random block ticks: wheat growth, grass spread + decay, sapling -> tree, unsupported leaf decay, ice melt
+    let farm_p = mc_world.BlockPos { x: 2, y: 80, z: 2 }
+    let crop_p = mc_world.BlockPos { x: 2, y: 81, z: 2 }
+    let water_p = mc_world.BlockPos { x: 3, y: 80, z: 2 }
+    let _ = host.set_block(farm_p, mc_world.FARMLAND_MIN_STATE)?
+    let _ = host.set_block(water_p, mc_world.WATER_STATE)?
+    let _ = host.set_block(crop_p, mc_world.WHEAT_MIN_STATE)?
+
+    let grass_src = mc_world.BlockPos { x: 6, y: 80, z: 2 }
+    let dirt_dst = mc_world.BlockPos { x: 7, y: 80, z: 2 }
+    let grass_covered = mc_world.BlockPos { x: 6, y: 80, z: 5 }
+    let _ = host.set_block(grass_src, mc_world.GRASS_BLOCK_STATE)?
+    let _ = host.set_block(dirt_dst, mc_world.DIRT_STATE)?
+    let _ = host.set_block(mc_world.BlockPos { x: 6, y: 81, z: 2 }, mc_world.AIR_STATE)?
+    let _ = host.set_block(mc_world.BlockPos { x: 7, y: 81, z: 2 }, mc_world.AIR_STATE)?
+    let _ = host.set_block(grass_covered, mc_world.GRASS_BLOCK_STATE)?
+    let _ = host.set_block(mc_world.BlockPos { x: 6, y: 81, z: 5 }, mc_world.STONE_STATE)?
+
+    let leaf_p = mc_world.BlockPos { x: 10, y: 95, z: 10 }
+    let _ = host.set_block(leaf_p, mc_world.OAK_LEAVES_STATE)? // distance=7, persistent=false
+
+    let ice_p = mc_world.BlockPos { x: 10, y: 80, z: 2 }
+    let torch_p = mc_world.BlockPos { x: 11, y: 80, z: 2 }
+    let _ = host.set_block(ice_p, mc_world.ICE_STATE)?
+    let _ = host.set_block(torch_p, STATE_TORCH)?
+
+    let sap_base = mc_world.BlockPos { x: 2, y: 80, z: 10 }
+    let sap_p = mc_world.BlockPos { x: 2, y: 81, z: 10 }
+    let _ = host.set_block(sap_base, mc_world.GRASS_BLOCK_STATE)?
+    let _ = host.set_block(sap_p, mc_world.OAK_SAPLING_MIN_STATE)?
+    for dy in 1i32..=7i32 {
+        let _ = host.set_block(mc_world.BlockPos { x: 2, y: 81 + dy, z: 10 }, mc_world.AIR_STATE)?
+    }
+
+    // Exercise /gamerule randomTickSpeed and direct deterministic random tick evaluation
+    send_test_cmd(mut slots, 0u64, "gamerule randomTickSpeed 60", cfg, shared, mut host)
+    assert host.random_ticks.random_tick_speed == 60u32
+    for _ in 0u64..12u64 {
+        eval_random_tick_block(mut host, farm_p, host.get_block(farm_p)?)
+        eval_random_tick_block(mut host, crop_p, host.get_block(crop_p)?)
+        eval_random_tick_block(mut host, grass_src, host.get_block(grass_src)?)
+        eval_random_tick_block(mut host, grass_covered, host.get_block(grass_covered)?)
+        eval_random_tick_block(mut host, leaf_p, host.get_block(leaf_p)?)
+        eval_random_tick_block(mut host, ice_p, host.get_block(ice_p)?)
+        eval_random_tick_block(mut host, sap_p, host.get_block(sap_p)?)
+        for ci in 0u64..host.random_ticks.change_pos.len() {
+            let _ = host.set_block(host.random_ticks.change_pos[ci], host.random_ticks.change_state[ci])?
+        }
+        host.random_ticks.change_pos.clear()
+        host.random_ticks.change_state.clear()
+    }
+    assert host.get_block(farm_p)? == mc_world.FARMLAND_MAX_STATE
+    assert host.get_block(crop_p)? > mc_world.WHEAT_MIN_STATE
+    assert host.get_block(dirt_dst)? == mc_world.GRASS_BLOCK_STATE
+    assert host.get_block(grass_covered)? == mc_world.DIRT_STATE
+    assert host.get_block(leaf_p)? == mc_world.AIR_STATE
+    assert host.get_block(ice_p)? == mc_world.WATER_STATE
+    assert host.get_block(sap_p)? == mc_world.OAK_LOG_STATE
+
+    // 2. Natural weather cycle transition (clear -> rain) via zero-alloc state machine
+    slots[0].conn.tx.clear()
+    host.weather_rain = false
+    host.weather_thunder = false
+    host.random_ticks.clear_weather_ticks = 0
+    assert step_weather_cycle(mut slots, mut host)
+    assert host.weather_rain
+    let wframes = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    let saw_rain_ev = false
+    for i in 0u64..wframes.len() {
+        if wframes[i].packet_id == S2C_GAME_EVENT && wframes[i].payload.len() >= 1u64 && wframes[i].payload[0] == GAME_EVENT_BEGIN_RAINING {
+            saw_rain_ev = true
+        }
+    }
+    assert saw_rain_ev
+
+    // 3. Protocol-767 Villager Trading: Interact(0) -> OpenScreen(type=19) + MerchantOffers(0x2D) + SelectTrade(0x2D) + Trade click!
+    let vil_eid: i32 = host.mobs.spawn(mc_tick.MOB_KIND_VILLAGER, slots[0].conn.x + 2.0, slots[0].conn.y, slots[0].conn.z)
+    let cow_eid: i32 = host.mobs.spawn(mc_tick.MOB_KIND_COW, slots[0].conn.x + 3.0, slots[0].conn.y, slots[0].conn.z)
+    if host.mobs.find_index_by_id(cow_eid) is .Some(cmi) {
+        let _ = host.mobs.damage_mob(cmi, 4.0f32, 0.0, 0.0, 0.0) // 10 -> 6 HP
+    }
+    host.entities_dirty = true
+    slots[0].conn.hotbar[0] = ItemStack { item_id: ITEM_EMERALD, count: 4 }
+    slots[0].conn.tx.clear()
+
+    let inter = std.bytes.Bytes.new()
+    write_varint(mut inter, vil_eid)
+    write_varint(mut inter, 0) // interact
+    write_varint(mut inter, 0) // main hand
+    write_bool(mut inter, false)
+    encode_frame(mut slots[0].conn.rx, C2S_INTERACT, inter.view_of(), cfg.compression_threshold)
+    let actions: Vec<ClientAction> = []
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert slots[0].conn.open_window_id > 0u8 && slots[0].conn.open_container_kind == CONTAINER_MERCHANT
+    let mwid: u8 = slots[0].conn.open_window_id
+
+    let mframes = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    let saw_m_open = false
+    let saw_m_offers = false
+    for i in 0u64..mframes.len() {
+        if mframes[i].packet_id == S2C_OPEN_SCREEN {
+            let (_w, p1) = read_varint(mframes[i].payload.view_of(), 0u64)?
+            let (wtype, _) = read_varint(mframes[i].payload.view_of(), p1)?
+            if wtype == WINDOW_TYPE_MERCHANT { saw_m_open = true }
+        }
+        if mframes[i].packet_id == S2C_MERCHANT_OFFERS { saw_m_offers = true }
+    }
+    assert saw_m_open && saw_m_offers
+
+    // SelectTrade(0) -> Emerald -> 6 Bread, then shift-click output slot 2
+    let st_pkt = std.bytes.Bytes.new()
+    write_varint(mut st_pkt, 0)
+    encode_frame(mut slots[0].conn.rx, C2S_SELECT_TRADE, st_pkt.view_of(), cfg.compression_threshold)
+    let mc_pkt = encode_test_click(mwid, 1, 2i16, 0u8, 1) // shift-click output slot 2
+    encode_frame(mut slots[0].conn.rx, C2S_CONTAINER_CLICK, mc_pkt.view_of(), cfg.compression_threshold)
+    let cc_pkt = std.bytes.Bytes.new()
+    cc_pkt.push_byte(mwid)
+    encode_frame(mut slots[0].conn.rx, C2S_CONTAINER_CLOSE, cc_pkt.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert hotbar_count_item(slots[0].conn.hotbar.view_of(), ITEM_BREAD) == 6
+    assert hotbar_count_item(slots[0].conn.hotbar.view_of(), ITEM_EMERALD) == 3
+
+    // 4. Protocol-767 Anvil Rename & Repair (`OpenScreen type=8` + `RenameItem 0x2A`)
+    let anvil_p = mc_world.BlockPos { x: 2, y: 65, z: 0 }
+    let _ = host.set_block(anvil_p, mc_world.ANVIL_DEFAULT_STATE)?
+    slots[0].conn.hotbar[1] = ItemStack { item_id: ITEM_DIAMOND_SWORD, count: 1 }
+    slots[0].conn.tx.clear()
+    send_use_item_on_test(mut slots, 0u64, anvil_p.x, anvil_p.y, anvil_p.z, 1, 300, cfg, shared, mut host)
+    assert slots[0].conn.open_window_id > 0u8 && slots[0].conn.open_container_kind == CONTAINER_ANVIL
+    let awid: u8 = slots[0].conn.open_window_id
+
+    // Move diamond_sword from hotbar slot 1 (wire slot 31) into anvil slot 0, send RenameItem("Excalibur"), take output slot 2
+    let ac1 = encode_test_click(awid, 1, 31i16, 0u8, 0)
+    let ac2 = encode_test_click(awid, 2, 0i16, 0u8, 0)
+    let ren = std.bytes.Bytes.new()
+    write_string(mut ren, "Excalibur")
+    let ac3 = encode_test_click(awid, 3, 2i16, 0u8, 1) // shift-click renamed output
+    let acc = std.bytes.Bytes.new()
+    acc.push_byte(awid)
+    encode_frame(mut slots[0].conn.rx, C2S_CONTAINER_CLICK, ac1.view_of(), cfg.compression_threshold)
+    encode_frame(mut slots[0].conn.rx, C2S_CONTAINER_CLICK, ac2.view_of(), cfg.compression_threshold)
+    encode_frame(mut slots[0].conn.rx, C2S_RENAME_ITEM, ren.view_of(), cfg.compression_threshold)
+    encode_frame(mut slots[0].conn.rx, C2S_CONTAINER_CLICK, ac3.view_of(), cfg.compression_threshold)
+    encode_frame(mut slots[0].conn.rx, C2S_CONTAINER_CLOSE, acc.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    let found_excalibur: bool = for i in 0u64..slots[0].conn.item_custom_names.len() {
+        if slots[0].conn.item_custom_names[i] == "Excalibur" { break true }
+    } else { false }
+    assert found_excalibur
+
+    // 5. Nether `DIM-1` on-demand generation uses `blood-worldgen` Phase 2 Nether engine!
+    let _ = host.ensure_chunk_loaded_in_dim(DIM_NETHER, mc_world.ChunkPos { x: 4, z: 4 })
+    assert host.nether_worldgen_chunks_generated >= 1u64
+
+    // 6. Save all chunks + entities/r.*.mca atomically
+    let _saved_c: u64 = host.save_dirty_chunks()?
+    assert host.entity_chunks_saved_total >= 1u64
+}
+
+test "Phase 7 entities/r.*.mca persistence, random ticks & weather cycle, blood-worldgen DIM-1, villager trading & anvil" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mchyper-p7-live-")?
+        let world_dir: str = tmp.path().clone()
+        let cfg = ServerConfig.default()
+        cfg.chunk_radius = 1
+        cfg.world_dir = world_dir.clone()
+        let shared = build_shared_payloads()
+
+        let host = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let res: Option<()> = try run_phase7_survival_features(mut host, cfg, shared)
+        host.release()
+        assert res.is_some()
+
+        // Verify entities/r.0.0.mca was created atomically and reload preserves villager + 6-HP cow!
+        let has_ent_mca: bool = std.sys.Fs.exists("${world_dir}/entities/r.0.0.mca") catch { std.sys.IoError { .. } => false }
+        let host2 = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let mv = host2.mobs.mobs.view_of()
+        let found_vil = false
+        let found_hurt_cow = false
+        for i in 0u64..host2.mobs.len() {
+            if mv.alive[i] == 0u8 { continue }
+            if mv.kind[i] == mc_tick.MOB_KIND_VILLAGER { found_vil = true }
+            if mv.kind[i] == mc_tick.MOB_KIND_COW && mv.health[i] == 6.0f32 { found_hurt_cow = true }
+        }
+        host2.release()
+        tmp.close()?
+
+        assert has_ent_mca && found_vil && found_hurt_cow
+    }
+}

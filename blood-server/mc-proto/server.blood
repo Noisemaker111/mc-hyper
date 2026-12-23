@@ -122,18 +122,20 @@ priv fn flush_all_pending(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot
     }
 }
 
-/// Flushes all dirty chunks to disk via `blood-anvil`, reporting errors cleanly to stderr.
+/// Flushes all dirty chunks & entities to disk via `blood-anvil`, reporting errors cleanly to stderr.
 priv fn flush_dirty_world_logged(mut host: WorldHost, reason: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if host.world_dir == "" || host.dirty_chunk_count() == 0u64 {
+    if host.world_dir == "" || (host.dirty_chunk_count() == 0u64 && !host.entities_dirty) {
         return
     }
     let t0: u64 = std.perf.now_ns()
+    let prev_ent: u64 = host.entity_chunks_saved_total
     let save_res = try host.save_dirty_chunks()
     match save_res {
         .Ok(saved) => {
             let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
-            if saved > 0u64 {
-                std.sys.Stdio.eprintln("mchyper-blood: ${reason} saved ${saved} chunk(s) to ${host.world_dir}/region (${ms}ms)")
+            let ent_saved: u64 = host.entity_chunks_saved_total - prev_ent
+            if saved > 0u64 || ent_saved > 0u64 {
+                std.sys.Stdio.eprintln("mchyper-blood: ${reason} saved ${saved} chunk(s) + ${ent_saved} entity chunk(s) to ${host.world_dir} (${ms}ms)")
             }
         },
         .Err(err) => match err {

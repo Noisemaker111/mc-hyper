@@ -1,0 +1,542 @@
+/// Real Vanilla Minecraft 1.21.1 Random Block Ticks (`randomTickSpeed`, default `3` blocks per
+/// non-empty section per tick, zero-alloc sampling) and Natural Weather Cycle (`clear`/`rain`/
+/// `thunder` with Protocol-767 `GameEvent 0x22` broadcasts).
+///
+/// Drives survival world life:
+/// - Wheat, Carrot, Potato, and Beetroot crop growth (with hydrated farmland moisture bonus)
+/// - Farmland hydration (nearby water or rain) & dehydration
+/// - Oak, Spruce, and Birch sapling stage progression & full Vanilla tree growth
+/// - Grass block & Mycelium spread onto adjacent lit dirt and decay under opaque blocks
+/// - Unsupported non-persistent leaf decay (no log within 4 blocks)
+/// - Ice melt into water near torches, glowstone, lava, lit lamps, or lit furnaces
+/// - Deterministic natural clear <-> rain <-> thunder weather cycle
+namespace mc_proto
+
+pub const DEFAULT_RANDOM_TICK_SPEED: u32 = 3u32
+pub const RANDOM_TICK_SAMPLE_CAP: u64 = 256u64
+pub const RANDOM_TICK_ACTIVE_CHUNK_RADIUS: i32 = 8i32
+
+/// Exact Vanilla weather state (`Clear`, `Rain`, or `Thunder`).
+@derive(Copy, Eq, Show)
+pub enum WeatherKind {
+    Clear,
+    Rain,
+    Thunder,
+}
+
+priv fn weather_from_flags(rain: bool, thunder: bool) -> WeatherKind {
+    if !rain {
+        .Clear
+    } else if thunder {
+        .Thunder
+    } else {
+        .Rain
+    }
+}
+
+/// Pre-allocated random-tick & weather state embedded in `WorldHost` (0 allocs per steady tick).
+pub struct RandomTickState {
+    pub random_tick_speed: u32
+    pub rng_state: u64
+    pub clear_weather_ticks: i32
+    pub rain_ticks: i32
+    pub thunder_ticks: i32
+    pub total_random_ticks: u64
+    pub total_block_mutations: u64
+    pub sample_buf: Vec<mc_world.RandomTickSample>
+    pub change_pos: Vec<mc_world.BlockPos>
+    pub change_state: Vec<u16>
+}
+
+@overflow(wrap)
+priv fn rt_next_u64(state: u64) -> u64 {
+    let s: u64 = if state == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { state }
+    s ^= s << 13u64
+    s ^= s >> 7u64
+    s ^= s << 17u64
+    s
+}
+
+pub fn RandomTickState.new(seed: u64) -> RandomTickState {
+    let s0: u64 = rt_next_u64(seed ^ 0x5241_4E44_5449_434Bu64)
+    let clear_ticks: i32 = 24_000 + (s0 % 120_000u64).to_i32()
+    let samples = Vec.with_capacity<mc_world.RandomTickSample>(RANDOM_TICK_SAMPLE_CAP)
+    let dummy = mc_world.RandomTickSample {
+        pos: mc_world.BlockPos { x: 0, y: 0, z: 0 },
+        state_id: mc_world.AIR_STATE,
+    }
+    for _ in 0u64..RANDOM_TICK_SAMPLE_CAP {
+        samples.push(dummy)
+    }
+    RandomTickState {
+        random_tick_speed: DEFAULT_RANDOM_TICK_SPEED,
+        rng_state: rt_next_u64(s0),
+        clear_weather_ticks: clear_ticks,
+        rain_ticks: 0,
+        thunder_ticks: 0,
+        total_random_ticks: 0u64,
+        total_block_mutations: 0u64,
+        sample_buf: move samples,
+        change_pos: Vec.with_capacity<mc_world.BlockPos>(RANDOM_TICK_SAMPLE_CAP),
+        change_state: Vec.with_capacity<u16>(RANDOM_TICK_SAMPLE_CAP),
+    }
+}
+
+/// Resets weather countdown timers when `/weather <clear|rain|thunder> [seconds]` is run.
+pub fn RandomTickState.set_weather_manual(mut rt: RandomTickState, kind: WeatherKind, duration_ticks: i32) {
+    let dur: i32 = if duration_ticks <= 0 { 6000 } else { duration_ticks }
+    match kind {
+        .Clear => {
+            rt.clear_weather_ticks = dur
+            rt.rain_ticks = 0
+            rt.thunder_ticks = 0
+        },
+        .Rain => {
+            rt.clear_weather_ticks = 0
+            rt.rain_ticks = dur
+            rt.thunder_ticks = 0
+        },
+        .Thunder => {
+            rt.clear_weather_ticks = 0
+            rt.rain_ticks = dur
+            rt.thunder_ticks = dur
+        },
+    }
+}
+
+/// Zero-allocation natural Vanilla weather state machine stepped once per server tick.
+/// Returns `(transitioned, next_weather)`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn RandomTickState.step_weather_zero_alloc(
+    mut rt: RandomTickState,
+    current: WeatherKind,
+) -> (bool, WeatherKind) {
+    if current == .Clear {
+        if rt.clear_weather_ticks > 0 {
+            rt.clear_weather_ticks -= 1
+            return (false, .Clear)
+        }
+        // Clear period elapsed -> begin rain (25% chance of thunderstorm)
+        let r: u64 = rt_next_u64(rt.rng_state)
+        rt.rng_state = r
+        let rain_dur: i32 = 12_000 + (r % 12_000u64).to_i32()
+        rt.rain_ticks = rain_dur
+        let start_thunder: bool = ((r >> 16u64) & 3u64) == 0u64
+        rt.thunder_ticks = if start_thunder { 3_600 + ((r >> 20u64) % 9_000u64).to_i32() } else { 0 }
+        return (true, if start_thunder { .Thunder } else { .Rain })
+    }
+
+    let next_w: WeatherKind = current
+    let changed = false
+
+    if rt.rain_ticks > 0 {
+        rt.rain_ticks -= 1
+    }
+    if current == .Thunder {
+        if rt.thunder_ticks > 0 {
+            rt.thunder_ticks -= 1
+        }
+        if rt.thunder_ticks <= 0 {
+            next_w = .Rain
+            changed = true
+        }
+    }
+    if rt.rain_ticks <= 0 {
+        next_w = .Clear
+        let r: u64 = rt_next_u64(rt.rng_state)
+        rt.rng_state = r
+        rt.clear_weather_ticks = 12_000 + (r % 168_000u64).to_i32()
+        rt.thunder_ticks = 0
+        changed = true
+    }
+    (changed, next_w)
+}
+
+/// Broadcasts a weather change (`GameEvent 0x22`: begin/end rain + rain/thunder levels)
+/// to all Overworld Play players.
+pub fn broadcast_weather_state(mut slots: Vec<SessionSlot>, kind: WeatherKind) {
+    let rain: bool = kind != .Clear
+    let thunder: bool = kind == .Thunder
+    let e1 = encode_game_event(if rain { GAME_EVENT_BEGIN_RAINING } else { GAME_EVENT_END_RAINING }, 0.0f32)
+    let e2 = encode_game_event(GAME_EVENT_RAIN_LEVEL, if rain { 1.0f32 } else { 0.0f32 })
+    let e3 = encode_game_event(GAME_EVENT_THUNDER_LEVEL, if thunder { 1.0f32 } else { 0.0f32 })
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.phase == ConnPhase.Play && slots[i].conn.dimension == DIM_OVERWORLD {
+            send_packet(mut slots[i].conn, S2C_GAME_EVENT, e1.view_of())
+            send_packet(mut slots[i].conn, S2C_GAME_EVENT, e2.view_of())
+            send_packet(mut slots[i].conn, S2C_GAME_EVENT, e3.view_of())
+        }
+    }
+}
+
+/// Steps the natural Overworld weather cycle once per tick, emitting `GameEvent (0x22)` on transitions.
+pub fn step_weather_cycle(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> bool {
+    let cur = weather_from_flags(host.weather_rain, host.weather_thunder)
+    let (changed, next_w) = host.random_ticks.step_weather_zero_alloc(cur)
+    if changed {
+        host.weather_rain = next_w != .Clear
+        host.weather_thunder = next_w == .Thunder
+        broadcast_weather_state(mut slots, next_w)
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla Random Block Tick Evaluators (Zero-Alloc into Pre-Allocated Scratch)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn rt_get_block_or_air(host: WorldHost, pos: mc_world.BlockPos) -> u16 {
+    let r: Option<u16> = try host.get_block(pos)
+    r ?? mc_world.AIR_STATE
+}
+
+priv fn rt_queue_change(mut host: WorldHost, pos: mc_world.BlockPos, state_id: u16) {
+    if host.random_ticks.change_pos.len() < RANDOM_TICK_SAMPLE_CAP {
+        host.random_ticks.change_pos.push(pos)
+        host.random_ticks.change_state.push(state_id)
+    }
+}
+
+priv fn is_farmland_hydrated_near(host: WorldHost, pos: mc_world.BlockPos) -> bool {
+    if host.weather_rain {
+        return true
+    }
+    for dy in 0i32..=1i32 {
+        for dz in -4i32..=4i32 {
+            for dx in -4i32..=4i32 {
+                let nb = mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
+                if mc_world.is_water_state(rt_get_block_or_air(host, nb)) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn has_nearby_log_within_4(host: WorldHost, pos: mc_world.BlockPos) -> bool {
+    for dy in -3i32..=3i32 {
+        for dz in -4i32..=4i32 {
+            for dx in -4i32..=4i32 {
+                let adx: i32 = if dx < 0 { -dx } else { dx }
+                let ady: i32 = if dy < 0 { -dy } else { dy }
+                let adz: i32 = if dz < 0 { -dz } else { dz }
+                if adx + ady + adz > 4 {
+                    continue
+                }
+                let nb = mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
+                if mc_world.is_log_state(rt_get_block_or_air(host, nb)) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn has_warm_light_for_ice(host: WorldHost, pos: mc_world.BlockPos) -> bool {
+    for dy in -2i32..=2i32 {
+        for dz in -2i32..=2i32 {
+            for dx in -2i32..=2i32 {
+                let adx: i32 = if dx < 0 { -dx } else { dx }
+                let ady: i32 = if dy < 0 { -dy } else { dy }
+                let adz: i32 = if dz < 0 { -dz } else { dz }
+                let dist: i32 = adx + ady + adz
+                if dist == 0 || dist > 3 {
+                    continue
+                }
+                let nb = mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
+                let emit: i32 = mc_world.block_light_emission(rt_get_block_or_air(host, nb)).to_i32()
+                // Exact Vanilla ice melt threshold: block light reaching the ice > 11 - opacity (11)
+                if emit - dist >= 11 {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn queue_tree_growth(mut host: WorldHost, base: mc_world.BlockPos, sapling_state: u16, rng: u64) {
+    let (log_st, leaf_st): (u16, u16) = if sapling_state <= mc_world.OAK_SAPLING_MAX_STATE {
+        // distance=1, persistent=false, waterlogged=false => min + 3
+        (mc_world.OAK_LOG_STATE, mc_world.OAK_LEAVES_MIN_STATE + 3u16)
+    } else if sapling_state <= mc_world.SPRUCE_SAPLING_MAX_STATE {
+        (mc_world.SPRUCE_LOG_STATE, mc_world.SPRUCE_LEAVES_MIN_STATE + 3u16)
+    } else {
+        (mc_world.BIRCH_LOG_STATE, mc_world.BIRCH_LEAVES_MIN_STATE + 3u16)
+    }
+
+    let trunk_h: i32 = 4 + (rng % 3u64).to_i32() // 4..=6 blocks tall
+    if base.y + trunk_h + 2 > mc_world.CHUNK_MAX_Y {
+        return
+    }
+    // Check vertical headroom
+    for dy in 1i32..=(trunk_h + 1) {
+        let p = mc_world.BlockPos { x: base.x, y: base.y + dy, z: base.z }
+        let st: u16 = rt_get_block_or_air(host, p)
+        if !mc_world.is_air_state(st) && !mc_world.is_leaves_state(st) {
+            return
+        }
+    }
+
+    // Convert grass beneath trunk to dirt
+    let below = mc_world.BlockPos { x: base.x, y: base.y - 1, z: base.z }
+    if rt_get_block_or_air(host, below) == mc_world.GRASS_BLOCK_STATE {
+        rt_queue_change(mut host, below, mc_world.DIRT_STATE)
+    }
+
+    // Place trunk
+    for dy in 0i32..trunk_h {
+        rt_queue_change(mut host, mc_world.BlockPos { x: base.x, y: base.y + dy, z: base.z }, log_st)
+    }
+
+    // Place Vanilla oak/birch/spruce canopy layers
+    for ly in (trunk_h - 2)..=(trunk_h + 1) {
+        let rad: i32 = if ly >= trunk_h { 1 } else { 2 }
+        for dz in -rad..=rad {
+            for dx in -rad..=rad {
+                if dx == 0 && dz == 0 && ly < trunk_h {
+                    continue
+                }
+                if rad == 2 && (dx == 2 || dx == -2) && (dz == 2 || dz == -2) && ly == trunk_h - 1 {
+                    continue
+                }
+                let lp = mc_world.BlockPos { x: base.x + dx, y: base.y + ly, z: base.z + dz }
+                if mc_world.is_air_state(rt_get_block_or_air(host, lp)) {
+                    rt_queue_change(mut host, lp, leaf_st)
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates one sampled random-tick block `(pos, st)` and appends any resulting Vanilla block
+/// changes into `host.random_ticks.change_pos` / `change_state`.
+@overflow(wrap)
+pub fn eval_random_tick_block(mut host: WorldHost, pos: mc_world.BlockPos, st: u16) {
+    let r: u64 = rt_next_u64(host.random_ticks.rng_state)
+    host.random_ticks.rng_state = r
+
+    // 1. Crops: wheat (age 0..=7), carrots (0..=7), potatoes (0..=7), beetroots (0..=3)
+    if mc_world.is_crop_state(st) {
+        let below_st: u16 = rt_get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: pos.y - 1, z: pos.z })
+        if !mc_world.is_farmland_state(below_st) {
+            return
+        }
+        let moisture: u16 = below_st - mc_world.FARMLAND_MIN_STATE
+        let grow: bool = if moisture > 0u16 { (r & 1u64) == 0u64 } else { (r & 3u64) == 0u64 }
+        if !grow {
+            return
+        }
+        if st >= mc_world.WHEAT_MIN_STATE && st < mc_world.WHEAT_MAX_STATE {
+            rt_queue_change(mut host, pos, st + 1u16)
+        } else if st >= mc_world.CARROTS_MIN_STATE && st < mc_world.CARROTS_MAX_STATE {
+            rt_queue_change(mut host, pos, st + 1u16)
+        } else if st >= mc_world.POTATOES_MIN_STATE && st < mc_world.POTATOES_MAX_STATE {
+            rt_queue_change(mut host, pos, st + 1u16)
+        } else if st >= mc_world.BEETROOTS_MIN_STATE && st < mc_world.BEETROOTS_MAX_STATE {
+            rt_queue_change(mut host, pos, st + 1u16)
+        }
+        return
+    }
+
+    // 2. Farmland hydration & dehydration
+    if mc_world.is_farmland_state(st) {
+        let moisture: u16 = st - mc_world.FARMLAND_MIN_STATE
+        if is_farmland_hydrated_near(host, pos) {
+            if moisture < 7u16 {
+                rt_queue_change(mut host, pos, mc_world.FARMLAND_MAX_STATE)
+            }
+        } else if moisture > 0u16 {
+            rt_queue_change(mut host, pos, st - 1u16)
+        } else {
+            let above_st: u16 = rt_get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z })
+            if !mc_world.is_crop_state(above_st) {
+                rt_queue_change(mut host, pos, mc_world.DIRT_STATE)
+            }
+        }
+        return
+    }
+
+    // 3. Sapling stage advance & tree growth
+    if mc_world.is_sapling_state(st) {
+        if (r & 1u64) != 0u64 {
+            return
+        }
+        let stage: u16 = (st - mc_world.OAK_SAPLING_MIN_STATE) & 1u16
+        if stage == 0u16 {
+            rt_queue_change(mut host, pos, st + 1u16)
+        } else {
+            queue_tree_growth(mut host, pos, st, r >> 8u64)
+        }
+        return
+    }
+
+    // 4. Grass block & Mycelium decay under opaque blocks / spread to adjacent lit dirt
+    if st == mc_world.GRASS_BLOCK_STATE || st == mc_world.MYCELIUM_STATE {
+        let above_st: u16 = rt_get_block_or_air(host, mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z })
+        if mc_world.is_opaque_for_grass(above_st) {
+            rt_queue_change(mut host, pos, mc_world.DIRT_STATE)
+            return
+        }
+        // Up to 4 Vanilla spread attempts into [-1..=1, -3..=1, -1..=1]
+        let s: u64 = r
+        for _ in 0u64..4u64 {
+            s = rt_next_u64(s)
+            let dx: i32 = (s % 3u64).to_i32() - 1
+            let dz: i32 = ((s >> 4u64) % 3u64).to_i32() - 1
+            let dy: i32 = ((s >> 8u64) % 5u64).to_i32() - 3
+            if dx == 0 && dy == 0 && dz == 0 {
+                continue
+            }
+            let tp = mc_world.BlockPos { x: pos.x + dx, y: pos.y + dy, z: pos.z + dz }
+            if tp.y <= mc_world.CHUNK_MIN_Y || tp.y >= mc_world.CHUNK_MAX_Y - 1 {
+                continue
+            }
+            if rt_get_block_or_air(host, tp) == mc_world.DIRT_STATE {
+                let t_above: u16 = rt_get_block_or_air(host, mc_world.BlockPos { x: tp.x, y: tp.y + 1, z: tp.z })
+                if !mc_world.is_opaque_for_grass(t_above) && !mc_world.is_fluid_state(t_above) {
+                    rt_queue_change(mut host, tp, st)
+                }
+            }
+        }
+        host.random_ticks.rng_state = s
+        return
+    }
+
+    // 5. Unsupported non-persistent leaf decay
+    if mc_world.is_leaves_state(st) && !mc_world.is_leaves_persistent(st) {
+        if !has_nearby_log_within_4(host, pos) {
+            rt_queue_change(mut host, pos, mc_world.AIR_STATE)
+        }
+        return
+    }
+
+    // 6. Ice melt near torches / warm light sources
+    if st == mc_world.ICE_STATE {
+        if has_warm_light_for_ice(host, pos) {
+            rt_queue_change(mut host, pos, mc_world.WATER_STATE)
+        }
+    }
+}
+
+priv fn chunk_near_any_overworld_player(slots: [SessionSlot], cx: i32, cz: i32) -> bool {
+    for si in 0u64..slots.len() {
+        if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != DIM_OVERWORLD {
+            continue
+        }
+        let dx: i32 = cx - slots[si].conn.current_chunk_x
+        let dz: i32 = cz - slots[si].conn.current_chunk_z
+        let adx: i32 = if dx < 0 { -dx } else { dx }
+        let adz: i32 = if dz < 0 { -dz } else { dz }
+        if adx <= RANDOM_TICK_ACTIVE_CHUNK_RADIUS && adz <= RANDOM_TICK_ACTIVE_CHUNK_RADIUS {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs one server tick of deterministic Vanilla random block ticks across active Overworld
+/// chunks (`randomTickSpeed` samples per non-empty section), applies mutations, schedules fluid
+/// ticks for melted ice, and broadcasts `BlockUpdate (0x09)` to nearby Overworld Play players.
+pub fn step_random_block_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 {
+    let speed: u32 = host.random_ticks.random_tick_speed
+    if speed == 0u32 || host.chunk_cache.len() == 0u64 {
+        return 0u64
+    }
+
+    // Skip chunk random ticks when no Overworld Play player is online (exact Vanilla behavior)
+    let has_ow_player: bool = for si in 0u64..slots.len() {
+        if slots[si].active && slots[si].conn.phase == ConnPhase.Play && slots[si].conn.dimension == DIM_OVERWORLD {
+            break true
+        }
+    } else { false }
+    if !has_ow_player {
+        return 0u64
+    }
+
+    // 1. Sample random blocks per non-empty section with ZERO allocations
+    let hit_count: u64 = 0u64
+    let drawn_total: u64 = 0u64
+    let rng: u64 = host.random_ticks.rng_state
+    let n_chunks: u64 = host.chunk_cache.len()
+    for ci in 0u64..n_chunks {
+        let cx: i32 = host.chunk_cache[ci].cx
+        let cz: i32 = host.chunk_cache[ci].cz
+        if !chunk_near_any_overworld_player(slots.view_of(), cx, cz) {
+            continue
+        }
+        let cp = mc_world.ChunkPos { x: cx, z: cz }
+        let .Some(bucket) = host.regions.share_bucket(cp.region_pos()) else {
+            continue
+        }
+        let res: (u64, u64, u64) = Shared.with_mutex(bucket.handle) { mut r =>
+            r.sample_chunk_random_ticks_zero_alloc(
+                cp,
+                speed,
+                rng,
+                mut host.random_ticks.sample_buf.slice_mut(0u64, RANDOM_TICK_SAMPLE_CAP),
+                hit_count,
+            )
+        }
+        bucket.release()
+        let (next_rng, drawn, new_hits) = res
+        rng = next_rng
+        drawn_total += drawn
+        hit_count = new_hits
+        if hit_count >= RANDOM_TICK_SAMPLE_CAP {
+            break
+        }
+    }
+    host.random_ticks.rng_state = rng
+    host.random_ticks.total_random_ticks += drawn_total
+
+    if hit_count == 0u64 {
+        return 0u64
+    }
+
+    // 2. Evaluate all sampled hits into pre-allocated change buffers
+    host.random_ticks.change_pos.clear()
+    host.random_ticks.change_state.clear()
+    for hi in 0u64..hit_count {
+        let sample = host.random_ticks.sample_buf[hi]
+        eval_random_tick_block(mut host, sample.pos, sample.state_id)
+    }
+
+    // 3. Apply mutations & broadcast `BlockUpdateS2C (0x09)` to nearby Overworld Play players
+    let n_changes: u64 = host.random_ticks.change_pos.len()
+    if n_changes == 0u64 {
+        return 0u64
+    }
+
+    let applied: u64 = 0u64
+    let max_d2: f64 = (PLAYER_VIEW_RANGE * PLAYER_VIEW_RANGE).to_f64()
+    for i in 0u64..n_changes {
+        let bpos = host.random_ticks.change_pos[i]
+        let next_st: u16 = host.random_ticks.change_state[i]
+        if (try host.set_block(bpos, next_st)) is .Ok(old_st) && old_st != next_st {
+            applied += 1u64
+            if mc_world.is_water_state(next_st) {
+                schedule_updates_around(mut host, bpos, host.world_age)
+            }
+            let upd = encode_block_update(bpos, next_st.to_i32())
+            let bx: f64 = bpos.x.to_f64() + 0.5
+            let bz: f64 = bpos.z.to_f64() + 0.5
+            for si in 0u64..slots.len() {
+                if !slots[si].active || slots[si].conn.phase != ConnPhase.Play || slots[si].conn.dimension != DIM_OVERWORLD {
+                    continue
+                }
+                let dx: f64 = slots[si].conn.x - bx
+                let dz: f64 = slots[si].conn.z - bz
+                if dx * dx + dz * dz <= max_d2 {
+                    send_packet(mut slots[si].conn, S2C_BLOCK_UPDATE, upd.view_of())
+                }
+            }
+        }
+    }
+    host.random_ticks.total_block_mutations += applied
+    applied
+}

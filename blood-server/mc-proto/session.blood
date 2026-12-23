@@ -38,6 +38,8 @@ pub enum ClientAction {
     UseHeldItem,
     PerformRespawn,
     UpdateSign { pkt: SignUpdatePacket },
+    RenameItem { name: str },
+    SelectTrade { slot: i32 },
 }
 
 pub struct ConnState {
@@ -79,11 +81,19 @@ pub struct ConnState {
     pub client_ticks_ended: u64
     pub held_slot: i16
     pub hotbar: Vec<ItemStack>
+    pub item_custom_names: Vec<str>
     pub craft_grid: Vec<ItemStack>
+    pub station_slots: Vec<ItemStack>
+    pub station_names: Vec<str>
     pub carried: ItemStack
+    pub carried_name: str
     pub open_window_id: u8
     pub open_container_kind: u8
     pub open_container_pos: mc_world.BlockPos
+    pub open_merchant_eid: i32
+    pub selected_trade_index: i32
+    pub anvil_rename_text: str
+    pub anvil_repair_cost: i32
     pub next_window_id: u8
     pub inv_state_id: i32
     pub is_dead: bool
@@ -136,6 +146,22 @@ priv fn empty_craft_grid() -> Vec<ItemStack> {
     g
 }
 
+priv fn empty_station_slots() -> Vec<ItemStack> {
+    let g = Vec.with_capacity<ItemStack>(STATION_SLOT_COUNT)
+    for _ in 0u64..STATION_SLOT_COUNT {
+        g.push(ItemStack.empty())
+    }
+    g
+}
+
+priv fn empty_string_vec(count: u64) -> Vec<str> {
+    let v = Vec.with_capacity<str>(count)
+    for _ in 0u64..count {
+        v.push("")
+    }
+    v
+}
+
 pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn_z: f64) -> ConnState {
     ConnState {
         id,
@@ -176,11 +202,19 @@ pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn
         client_ticks_ended: 0u64,
         held_slot: 0i16,
         hotbar: default_player_inventory(),
+        item_custom_names: empty_string_vec(PLAYER_INV_SLOTS),
         craft_grid: empty_craft_grid(),
+        station_slots: empty_station_slots(),
+        station_names: empty_string_vec(STATION_SLOT_COUNT),
         carried: ItemStack.empty(),
+        carried_name: "",
         open_window_id: 0u8,
         open_container_kind: CONTAINER_NONE,
         open_container_pos: mc_world.BlockPos { x: 0, y: 0, z: 0 },
+        open_merchant_eid: 0,
+        selected_trade_index: 0,
+        anvil_rename_text: "",
+        anvil_repair_cost: 0,
         next_window_id: 1u8,
         inv_state_id: 1,
         is_dead: false,
@@ -734,6 +768,12 @@ priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut acti
     } else if packet_id == C2S_SET_PLAYER_ON_GROUND {
         let (on_ground, _p1) = read_bool(payload, 0u64)?
         conn.on_ground = on_ground
+    } else if packet_id == C2S_RENAME_ITEM {
+        let (name, _end) = read_string(payload, 0u64)?
+        actions.push(ClientAction.RenameItem { name })
+    } else if packet_id == C2S_SELECT_TRADE {
+        let (slot, _end) = read_varint(payload, 0u64)?
+        actions.push(ClientAction.SelectTrade { slot })
     } else if packet_id == C2S_SET_HELD_ITEM {
         let (slot, _p1) = read_i16_be(payload, 0u64)?
         if slot >= 0i16 && slot <= 8i16 {
@@ -984,7 +1024,7 @@ priv fn handle_slash_command(
             host.day_time,
         )
         let dname = dim_resource_name(slots[actor_idx].conn.dimension)
-        reply = "${base_tps} | dim=${dname} wg=${host.worldgen_chunks_generated} switches=${host.dimension_switches}"
+        reply = "${base_tps} | dim=${dname} wg=${host.worldgen_chunks_generated} nether_wg=${host.nether_worldgen_chunks_generated} rticks=${host.random_ticks.total_block_mutations} ent_saved=${host.entity_chunks_saved_total} switches=${host.dimension_switches}"
     } else if head == "dim" || head == "dimension" {
         if tokens.len() >= 2u64 {
             if parse_dimension_name(tokens[1]) is .Some(target_dim) {
@@ -1015,11 +1055,14 @@ priv fn handle_slash_command(
             reply = "Saved 0 chunks (in-memory mode; pass --world <dir> to persist .mca)"
         } else {
             let t0: u64 = std.perf.now_ns()
+            let prev_ent: u64 = host.entity_chunks_saved_total
+            host.entities_dirty = true
             let save_res = try host.save_dirty_chunks()
             reply = match save_res {
                 .Ok(saved) => {
                     let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
-                    "Saved ${saved} dirty chunk(s) to ${host.world_dir}/region (${ms}ms)"
+                    let ent_saved: u64 = host.entity_chunks_saved_total - prev_ent
+                    "Saved ${saved} dirty chunk(s) + ${ent_saved} entity chunk(s) to ${host.world_dir}/region (${ms}ms)"
                 },
                 .Err(err) => match err {
                     WorldSaveError.Io => "save-all failed: I/O error writing ${host.world_dir}/region",
@@ -1136,41 +1179,58 @@ priv fn handle_slash_command(
     } else if head == "weather" {
         if tokens.len() >= 2u64 {
             let w = tokens[1]
+            let dur_ticks: i32 = if tokens.len() >= 3u64 {
+                let sec: i64 = std.num.parse_i64(tokens[2]) catch {
+                    std.Malformed { .. } => 300i64,
+                    std.Overflow { .. } => 300i64,
+                }
+                if sec <= 0i64 { 20 } else if sec > 86400i64 { 1_728_000 } else { (sec * 20i64).to_i32() }
+            } else {
+                6000
+            }
             if w == "clear" {
                 host.weather_rain = false
                 host.weather_thunder = false
-                let e1 = encode_game_event(GAME_EVENT_END_RAINING, 0.0f32)
-                let e2 = encode_game_event(GAME_EVENT_RAIN_LEVEL, 0.0f32)
-                let e3 = encode_game_event(GAME_EVENT_THUNDER_LEVEL, 0.0f32)
-                broadcast_to_all_play(mut slots, S2C_GAME_EVENT, e1.view_of())
-                broadcast_to_all_play(mut slots, S2C_GAME_EVENT, e2.view_of())
-                broadcast_to_all_play(mut slots, S2C_GAME_EVENT, e3.view_of())
+                host.random_ticks.set_weather_manual(WeatherKind.Clear, dur_ticks)
+                broadcast_weather_state(mut slots, WeatherKind.Clear)
                 reply = "Set the weather to clear"
             } else if w == "rain" {
                 host.weather_rain = true
                 host.weather_thunder = false
-                let e1 = encode_game_event(GAME_EVENT_BEGIN_RAINING, 0.0f32)
-                let e2 = encode_game_event(GAME_EVENT_RAIN_LEVEL, 1.0f32)
-                let e3 = encode_game_event(GAME_EVENT_THUNDER_LEVEL, 0.0f32)
-                broadcast_to_all_play(mut slots, S2C_GAME_EVENT, e1.view_of())
-                broadcast_to_all_play(mut slots, S2C_GAME_EVENT, e2.view_of())
-                broadcast_to_all_play(mut slots, S2C_GAME_EVENT, e3.view_of())
+                host.random_ticks.set_weather_manual(WeatherKind.Rain, dur_ticks)
+                broadcast_weather_state(mut slots, WeatherKind.Rain)
                 reply = "Set the weather to rain"
             } else if w == "thunder" {
                 host.weather_rain = true
                 host.weather_thunder = true
-                let e1 = encode_game_event(GAME_EVENT_BEGIN_RAINING, 0.0f32)
-                let e2 = encode_game_event(GAME_EVENT_RAIN_LEVEL, 1.0f32)
-                let e3 = encode_game_event(GAME_EVENT_THUNDER_LEVEL, 1.0f32)
-                broadcast_to_all_play(mut slots, S2C_GAME_EVENT, e1.view_of())
-                broadcast_to_all_play(mut slots, S2C_GAME_EVENT, e2.view_of())
-                broadcast_to_all_play(mut slots, S2C_GAME_EVENT, e3.view_of())
+                host.random_ticks.set_weather_manual(WeatherKind.Thunder, dur_ticks)
+                broadcast_weather_state(mut slots, WeatherKind.Thunder)
                 reply = "Set the weather to rain & thunder"
             } else {
-                reply = "Usage: /weather <clear|rain|thunder>"
+                reply = "Usage: /weather <clear|rain|thunder> [seconds]"
             }
         } else {
-            reply = "Usage: /weather <clear|rain|thunder>"
+            reply = "Usage: /weather <clear|rain|thunder> [seconds]"
+        }
+    } else if head == "gamerule" {
+        if tokens.len() >= 2u64 && (tokens[1] == "randomTickSpeed" || tokens[1] == "randomtickspeed") {
+            if tokens.len() >= 3u64 {
+                let parsed: Option<u64> = try std.num.parse_u64(tokens[2])
+                match parsed {
+                    .Some(v) => {
+                        let clamped: u32 = if v > 4096u64 { 4096u32 } else { v.to_u32() }
+                        host.random_ticks.random_tick_speed = clamped
+                        reply = "Gamerule randomTickSpeed is now set to: ${clamped}"
+                    },
+                    .None => {
+                        reply = "Invalid integer '${tokens[2]}' for randomTickSpeed"
+                    },
+                }
+            } else {
+                reply = "Gamerule randomTickSpeed is currently set to: ${host.random_ticks.random_tick_speed}"
+            }
+        } else {
+            reply = "Usage: /gamerule randomTickSpeed [value]"
         }
     } else if head == "give" {
         if tokens.len() >= 2u64 {
@@ -1267,9 +1327,11 @@ priv fn handle_slash_command(
                     let my: f64 = (host.surface_y_at(floor_f64_i32(mx), floor_f64_i32(mz)) + 1).to_f64()
                     let _ = host.mobs.spawn(kind, mx, my, mz)
                 }
+                host.entities_dirty = true
                 reply = "Spawned ${count}x ${mc_tick.mob_kind_name(kind)} (total mobs=${host.mobs.len()})"
             } else if tokens[1] == "mixed" {
                 host.mobs.spawn_mixed_around(count, slots[actor_idx].conn.x, slots[actor_idx].conn.z, 48.0, host.seed)
+                host.entities_dirty = true
                 reply = "Spawned ${count}x mixed mobs (total mobs=${host.mobs.len()})"
             } else {
                 reply = "Unknown mob '${tokens[1]}'. Use: cow, sheep, pig, zombie, skeleton, mixed"
@@ -1547,6 +1609,7 @@ pub fn dispatch_client_actions(
                         slots[actor_idx].conn.y + 1.0,
                         slots[actor_idx].conn.z,
                     )
+                    host.entities_dirty = true
                     broadcast_item_drop_spawn(mut slots, drop, mut host.mob_pkt_scratch)
                 }
             },
@@ -1679,6 +1742,33 @@ pub fn dispatch_client_actions(
                         let cpkt = encode_container_set_content(wid, slots[actor_idx].conn.inv_state_id, wslots.view_of(), slots[actor_idx].conn.carried)
                         send_packet(mut slots[actor_idx].conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
                         sync_furnace_data(mut slots[actor_idx].conn, wid, host.block_entities.entries[be_idx])
+                        continue
+                    }
+                    if mc_world.is_anvil_state(ex_st) {
+                        let ack = encode_ack_block_change(sequence)
+                        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+                        open_anvil_screen(mut slots[actor_idx].conn, clicked)
+                        continue
+                    }
+                    if mc_world.is_brewing_stand_state(ex_st) {
+                        let ack = encode_ack_block_change(sequence)
+                        send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+                        let be_idx: u64 = host.block_entities.ensure_at(clicked, BlockEntityKind.BrewingStand)
+                        let wid: u8 = slots[actor_idx].conn.next_window_id
+                        slots[actor_idx].conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
+                        slots[actor_idx].conn.open_window_id = wid
+                        slots[actor_idx].conn.open_container_kind = CONTAINER_BREWING_STAND
+                        slots[actor_idx].conn.open_container_pos = clicked
+                        let open_pkt = encode_open_screen(wid.to_i32(), WINDOW_TYPE_BREWING_STAND, "Brewing Stand")
+                        send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open_pkt.view_of())
+                        slots[actor_idx].conn.inv_state_id += 1
+                        let wslots = build_brewing_window_slots(
+                            host.block_entities.entries[be_idx].slots.view_of(),
+                            slots[actor_idx].conn.hotbar.view_of(),
+                        )
+                        let cpkt = encode_container_set_content(wid, slots[actor_idx].conn.inv_state_id, wslots.view_of(), slots[actor_idx].conn.carried)
+                        send_packet(mut slots[actor_idx].conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
+                        sync_brewing_data(mut slots[actor_idx].conn, wid, host.block_entities.entries[be_idx])
                         continue
                     }
                 }
@@ -1827,11 +1917,39 @@ pub fn dispatch_client_actions(
                             send_packet(mut slots[actor_idx].conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
                             sync_furnace_data(mut slots[actor_idx].conn, pkt.window_id, host.block_entities.entries[be_idx])
                         }
+                    } else if ckind == CONTAINER_MERCHANT {
+                        handle_merchant_container_click(mut slots[actor_idx].conn, pkt, mut host)
+                    } else if ckind == CONTAINER_ANVIL {
+                        handle_anvil_container_click(mut slots[actor_idx].conn, pkt)
+                    } else if ckind == CONTAINER_BREWING_STAND {
+                        let bpos = slots[actor_idx].conn.open_container_pos
+                        if host.block_entities.get_index(bpos) is .Some(be_idx) {
+                            let prev_c = slots[actor_idx].conn.carried
+                            let next_c = apply_brewing_click(
+                                mut slots[actor_idx].conn.hotbar,
+                                mut host.block_entities.entries[be_idx].slots,
+                                prev_c,
+                                pkt.slot,
+                                pkt.button,
+                                pkt.mode,
+                            )
+                            slots[actor_idx].conn.carried = next_c
+                            host.block_entities.entries[be_idx].dirty_save = true
+                            host.mark_chunk_dirty_save(bpos.chunk_pos())
+                            slots[actor_idx].conn.inv_state_id += 1
+                            let wslots = build_brewing_window_slots(
+                                host.block_entities.entries[be_idx].slots.view_of(),
+                                slots[actor_idx].conn.hotbar.view_of(),
+                            )
+                            let cpkt = encode_container_set_content(pkt.window_id, slots[actor_idx].conn.inv_state_id, wslots.view_of(), slots[actor_idx].conn.carried)
+                            send_packet(mut slots[actor_idx].conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
+                            sync_brewing_data(mut slots[actor_idx].conn, pkt.window_id, host.block_entities.entries[be_idx])
+                        }
                     }
                 }
             },
             ClientAction.ContainerClose { window_id } => {
-                // Return any items remaining in the crafting grid or cursor back into inventory
+                // Return any items remaining in crafting grid, merchant/anvil slots, or cursor back into inventory
                 if window_id == 0u8 || window_id == slots[actor_idx].conn.open_window_id {
                     for gi in 0u64..slots[actor_idx].conn.craft_grid.len() {
                         let st = slots[actor_idx].conn.craft_grid[gi]
@@ -1840,14 +1958,36 @@ pub fn dispatch_client_actions(
                             slots[actor_idx].conn.craft_grid[gi] = ItemStack.empty()
                         }
                     }
+                    for si in 0u64..2u64 {
+                        let st = slots[actor_idx].conn.station_slots[si]
+                        if !st.is_empty() {
+                            let (added, touched) = hotbar_add_item(mut slots[actor_idx].conn.hotbar, st.item_id, st.count)
+                            if added > 0 && touched >= 0i16 && touched.to_u64() < slots[actor_idx].conn.item_custom_names.len() {
+                                if slots[actor_idx].conn.station_names[si] != "" {
+                                    slots[actor_idx].conn.item_custom_names[touched.to_u64()] = slots[actor_idx].conn.station_names[si].clone()
+                                }
+                            }
+                            slots[actor_idx].conn.station_slots[si] = ItemStack.empty()
+                            slots[actor_idx].conn.station_names[si] = ""
+                        }
+                    }
+                    slots[actor_idx].conn.station_slots[2] = ItemStack.empty()
+                    slots[actor_idx].conn.station_names[2] = ""
                     if !slots[actor_idx].conn.carried.is_empty() {
                         let cst = slots[actor_idx].conn.carried
-                        let _ = hotbar_add_item(mut slots[actor_idx].conn.hotbar, cst.item_id, cst.count)
+                        let (added, touched) = hotbar_add_item(mut slots[actor_idx].conn.hotbar, cst.item_id, cst.count)
+                        if added > 0 && touched >= 0i16 && touched.to_u64() < slots[actor_idx].conn.item_custom_names.len() {
+                            if slots[actor_idx].conn.carried_name != "" {
+                                slots[actor_idx].conn.item_custom_names[touched.to_u64()] = slots[actor_idx].conn.carried_name.clone()
+                            }
+                        }
                         slots[actor_idx].conn.carried = ItemStack.empty()
+                        slots[actor_idx].conn.carried_name = ""
                     }
                     if window_id != 0u8 && window_id == slots[actor_idx].conn.open_window_id {
                         slots[actor_idx].conn.open_window_id = 0u8
                         slots[actor_idx].conn.open_container_kind = CONTAINER_NONE
+                        slots[actor_idx].conn.anvil_rename_text = ""
                     }
                     sync_container_window(mut slots[actor_idx].conn, 0u8)
                 }
@@ -1855,7 +1995,15 @@ pub fn dispatch_client_actions(
             ClientAction.InteractEntity { pkt } => {
                 if pkt.action_type == 1 {
                     handle_player_attack_entity(mut slots, actor_idx, pkt.entity_id, mut host)
+                } else if pkt.action_type == 0 || pkt.action_type == 2 {
+                    let _ = open_villager_trading(mut slots, actor_idx, pkt.entity_id, mut host)
                 }
+            },
+            ClientAction.RenameItem { name } => {
+                handle_anvil_rename_item(mut slots[actor_idx].conn, name)
+            },
+            ClientAction.SelectTrade { slot } => {
+                handle_select_trade(mut slots[actor_idx].conn, slot, host)
             },
             ClientAction.UseHeldItem => {
                 let _ = handle_player_eat_food(mut slots, actor_idx)
@@ -2103,6 +2251,7 @@ priv fn step_item_drops(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
         }
 
         if remove_drop {
+            host.entities_dirty = true
             let rem = encode_remove_entity(drop.entity_id)
             broadcast_to_all_play(mut slots, S2C_REMOVE_ENTITIES, rem.view_of())
             let last: u64 = host.drops.items.len() - 1u64
@@ -2149,13 +2298,16 @@ priv fn step_mobs_and_broadcast_aoi(mut slots: Vec<SessionSlot>, mut host: World
     //    zero-alloc SoA mob AI (wander, gravity, 1-block step-up, wall avoidance, hostile aggro)
     let tm0: u64 = std.perf.now_ns()
     host.probe_mob_terrain()
-    let _moved_n: u64 = host.mobs.tick_zero_alloc(
+    let moved_n: u64 = host.mobs.tick_zero_alloc(
         host.player_px_scratch.view_of(),
         host.player_py_scratch.view_of(),
         host.player_pz_scratch.view_of(),
         host.seed,
         true,
     )
+    if moved_n > 0u64 {
+        host.entities_dirty = true
+    }
     host.metrics.last_mob_tick_ns = std.perf.now_ns() - tm0
 
     if n_play == 0u64 {
@@ -2384,9 +2536,14 @@ pub fn step_server_tick(
     }
 
     let _bt_changed: u64 = step_world_block_ticks(mut slots, mut host)
+    let _rt_changed: u64 = step_random_block_ticks(mut slots, mut host)
+    let _weather_changed: bool = step_weather_cycle(mut slots, mut host)
     let _active_furnaces: u64 = step_furnace_ticks(mut slots, mut host)
     step_combat_and_hunger(mut slots, mut host)
-    let _night_spawned: u64 = step_night_hostile_spawning(slots.view_of(), mut host)
+    let night_spawned: u64 = step_night_hostile_spawning(slots.view_of(), mut host)
+    if night_spawned > 0u64 {
+        host.entities_dirty = true
+    }
 
     let visible_pairs: u64 = sync_player_visibility_simd(mut slots, mut host)
     let _mob_vis: u64 = step_mobs_and_broadcast_aoi(mut slots, mut host)

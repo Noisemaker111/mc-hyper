@@ -121,15 +121,16 @@ pub fn DimWorld.release(move dw: DimWorld) {
 
 /// Ensures chunk `cp` is loaded in `dw`, reading real `<world_dir>/DIM-1/region/*.mca` or
 /// `<world_dir>/DIM1/region/*.mca` via `blood-anvil` when present, or generating authentic
-/// Nether / The End terrain on demand.
+/// 5-biome pre-lit Nether terrain via `blood-worldgen` (`nether_gen`) / The End terrain on demand.
 pub fn DimWorld.ensure_chunk_loaded(
     mut dw: DimWorld,
     world_dir: str,
     seed: u64,
     cp: mc_world.ChunkPos,
-) -> u64 needs { std.sys.Fs } {
+    mut nether_gen: mc_world.NetherGenEngine,
+) -> (u64, bool) needs { std.sys.Fs } {
     if dw.chunk_index.lookup(cp) is .Some(existing) {
-        return existing
+        return (existing, false)
     }
 
     let rp = cp.region_pos()
@@ -175,6 +176,7 @@ pub fn DimWorld.ensure_chunk_loaded(
     }
 
     let from_disk: bool = disk_chunk.is_some()
+    let used_nether_wg = false
     let chunk: mc_world.Chunk = match disk_chunk {
         .Some(c) => {
             dw.disk_chunks_loaded += 1u64
@@ -183,7 +185,11 @@ pub fn DimWorld.ensure_chunk_loaded(
         .None => {
             dw.gen_chunks_loaded += 1u64
             if dw.dim == DIM_NETHER {
-                mc_world.generate_nether_chunk(cp, seed)
+                // Phase 7: real 5-biome pre-lit Nether (`DIM-1`) terrain via `blood-worldgen`!
+                let (wg_chunk, wg_nbt) = nether_gen.generate_chunk(cp)
+                disk_nbt = move wg_nbt
+                used_nether_wg = true
+                move wg_chunk
             } else {
                 mc_world.generate_end_chunk(cp, seed)
             }
@@ -221,7 +227,7 @@ pub fn DimWorld.ensure_chunk_loaded(
         base_nbt_bytes: move disk_nbt,
         pending_edits: [],
     })
-    idx
+    (idx, used_nether_wg)
 }
 
 pub fn DimWorld.get_block(dw: DimWorld, pos: mc_world.BlockPos) -> u16 fails { mc_world.WorldError } {

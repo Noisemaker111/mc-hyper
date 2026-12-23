@@ -230,3 +230,136 @@ test "Phase 6 blood-worldgen bridge + Nether/End 16-section chunks round-trip th
     let e_reloaded = chunk_from_anvil_bytes(anvil.encode_nbt(e_root).view_of())?
     assert e_reloaded.get_block(4u8, 49i32, 0u8)? == eye_state
 }
+
+test "Phase 7 blood-worldgen Nether DIM-1 engine, lossless entity NBT patch, and zero-alloc random tick sampling" {
+    // 1. blood-worldgen Phase 2 Nether engine produces pre-lit 5-biome 1.21.1 Nether chunks
+    let neng = NetherGenEngine.new(42i64)
+    let (n_chunk, n_nbt) = neng.generate_chunk(ChunkPos { x: 2i32, z: -3i32 })
+    assert neng.chunks_generated == 1u64
+    assert n_chunk.get_block(0u8, 0i32, 0u8)? == BEDROCK_1211_STATE
+    assert n_chunk.get_block(0u8, 127i32, 0u8)? == BEDROCK_1211_STATE
+    assert n_chunk.non_air_count() > 10_000u64
+    assert n_nbt.len() > 256u64
+    let n_decoded = chunk_from_anvil_bytes(n_nbt.view_of())?
+    assert n_decoded.pos == ChunkPos { x: 2i32, z: -3i32 }
+    assert n_decoded.get_block(0u8, 0i32, 0u8)? == BEDROCK_1211_STATE
+    assert n_decoded.get_block(0u8, 127i32, 0u8)? == BEDROCK_1211_STATE
+
+    // 2. Lossless entity chunk NBT patching preserves unmanaged armor_stand + managed villager custom tags
+    let orig_root = anvil.NbtCompound.new()
+    orig_root.push("DataVersion", anvil.NbtTag.Int { v: 3955 })
+    let orig_ents: Vec<anvil.NbtTag> = []
+
+    let stand = anvil.NbtCompound.new()
+    stand.push("id", anvil.NbtTag.String { v: "minecraft:armor_stand" })
+    stand.push("CustomTag", anvil.NbtTag.String { v: "keep_untouched" })
+    let spos: Vec<anvil.NbtTag> = [anvil.NbtTag.Double { v: 5.5 }, anvil.NbtTag.Double { v: 65.0 }, anvil.NbtTag.Double { v: 5.5 }]
+    stand.push("Pos", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_DOUBLE, move spos) })
+    orig_ents.push(anvil.NbtTag.Compound { compound: move stand })
+
+    let vil = anvil.NbtCompound.new()
+    vil.push("id", anvil.NbtTag.String { v: "minecraft:villager" })
+    vil.push("SpecialVillagerTag", anvil.NbtTag.Int { v: 777 })
+    let vpos: Vec<anvil.NbtTag> = [anvil.NbtTag.Double { v: 3.0 }, anvil.NbtTag.Double { v: 65.0 }, anvil.NbtTag.Double { v: 3.0 }]
+    vil.push("Pos", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_DOUBLE, move vpos) })
+    vil.push("Health", anvil.NbtTag.Float { v: 20.0f32 })
+    orig_ents.push(anvil.NbtTag.Compound { compound: move vil })
+
+    orig_root.push("Entities", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move orig_ents) })
+    let orig_bytes = anvil.encode_nbt(anvil.NbtRoot.unnamed(move orig_root))
+
+    let dec_ents = decode_entities_chunk_nbt(orig_bytes.view_of())?
+    assert dec_ents.len() == 2u64
+    assert dec_ents[1].entity_id_str == "minecraft:villager"
+    assert dec_ents[1].raw_compound_nbt.len() > 0u64
+
+    // Update villager position/HP + add a newly spawned cow, then patch onto orig_bytes
+    let saves: Vec<SaveEntityRecord> = []
+    saves.push(SaveEntityRecord {
+        entity_id_str: "minecraft:villager",
+        entity_num: 100_001,
+        x: 7.25,
+        y: 66.0,
+        z: 8.5,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 45.0f32,
+        pitch: 0.0f32,
+        health: 14.5f32,
+        on_ground: true,
+        item_id_str: "",
+        item_count: 0,
+        preserved_nbt: dec_ents[1].raw_compound_nbt.clone(),
+    })
+    saves.push(SaveEntityRecord {
+        entity_id_str: "minecraft:cow",
+        entity_num: 100_002,
+        x: 9.0,
+        y: 65.0,
+        z: 9.0,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        health: 8.0f32,
+        on_ground: true,
+        item_id_str: "",
+        item_count: 0,
+        preserved_nbt: [],
+    })
+
+    let patched_bytes = patch_entities_chunk_nbt(orig_bytes.view_of(), 0, 0, saves.view_of())
+    let patched_root = anvil.decode_nbt(patched_bytes.view_of())?
+    let .Some(eidx) = patched_root.value.find_index("Entities") else { assert false; return }
+    let .List { list: out_list } = patched_root.value.entries[eidx].tag else { assert false; return }
+    assert out_list.items.len() == 3u64 // untouched armor_stand + patched villager + new cow
+
+    let saw_stand_tag = false
+    let saw_vil_tag = false
+    for i in 0u64..out_list.items.len() {
+        if out_list.items[i] is .Compound { compound: c } {
+            if c.contains("CustomTag") { saw_stand_tag = true }
+            if c.contains("SpecialVillagerTag") { saw_vil_tag = true }
+        }
+    }
+    assert saw_stand_tag && saw_vil_tag
+
+    let redecoded = decode_entities_chunk_nbt(patched_bytes.view_of())?
+    assert redecoded.len() == 3u64
+    let found_vil_hp = false
+    let found_cow = false
+    for i in 0u64..redecoded.len() {
+        if redecoded[i].entity_id_str == "minecraft:villager" && redecoded[i].x == 7.25 && redecoded[i].health == 14.5f32 {
+            found_vil_hp = true
+        }
+        if redecoded[i].entity_id_str == "minecraft:cow" && redecoded[i].health == 8.0f32 {
+            found_cow = true
+        }
+    }
+    assert found_vil_hp && found_cow
+
+    // 3. Zero-alloc random-tick sampling on a real Region chunk
+    let cp = ChunkPos { x: 0i32, z: 0i32 }
+    let chunk = Chunk.new_empty(cp)
+    for x in 0u8..16u8 {
+        for z in 0u8..16u8 {
+            let _ = chunk.set_block(x, 64i32, z, WHEAT_MIN_STATE)?
+        }
+    }
+    let reg = Region.new(cp.region_pos())
+    let _ = reg.insert_chunk(move chunk)
+    let buf: Vec<RandomTickSample> = Vec.filled<RandomTickSample>(64u64, RandomTickSample {
+        pos: BlockPos { x: 0, y: 0, z: 0 },
+        state_id: AIR_STATE,
+    })
+    let (_rng, drawn, hits) = reg.sample_chunk_random_ticks_zero_alloc(
+        cp,
+        64u32,
+        12345u64,
+        mut buf.slice_mut(0u64, 64u64),
+        0u64,
+    )
+    assert drawn == 64u64 && hits >= 1u64
+}

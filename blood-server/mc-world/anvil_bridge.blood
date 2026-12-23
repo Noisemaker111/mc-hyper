@@ -117,6 +117,69 @@ pub fn palette_entry_to_wire_state_1211(entry: anvil.BlockPaletteEntry) -> u16 {
         let has_eye: bool = palette_prop_value(entry, "eye") is .Some(ev) && ev == "true"
         return if has_eye { END_PORTAL_FRAME_MIN_STATE + facing_off } else { END_PORTAL_FRAME_DEFAULT_STATE + facing_off }
     }
+    if entry.name == "minecraft:wheat" || entry.name == "minecraft:carrots" || entry.name == "minecraft:potatoes" {
+        if palette_prop_value(entry, "age") is .Some(age_s) {
+            let age: u64 = std.num.parse_u64(age_s) catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if age <= 7u64 {
+                return base + age.to_u16()
+            }
+        }
+        return base
+    }
+    if entry.name == "minecraft:beetroots" {
+        if palette_prop_value(entry, "age") is .Some(age_s) {
+            let age: u64 = std.num.parse_u64(age_s) catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if age <= 3u64 {
+                return BEETROOTS_MIN_STATE + age.to_u16()
+            }
+        }
+        return base
+    }
+    if entry.name == "minecraft:farmland" {
+        if palette_prop_value(entry, "moisture") is .Some(ms) {
+            let m: u64 = std.num.parse_u64(ms) catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if m <= 7u64 {
+                return FARMLAND_MIN_STATE + m.to_u16()
+            }
+        }
+        return base
+    }
+    if entry.name == "minecraft:oak_sapling" || entry.name == "minecraft:spruce_sapling" || entry.name == "minecraft:birch_sapling" {
+        if palette_prop_value(entry, "stage") is .Some(st_s) && st_s == "1" {
+            return base + 1u16
+        }
+        return base
+    }
+    if entry.name == "minecraft:oak_leaves" || entry.name == "minecraft:spruce_leaves" || entry.name == "minecraft:birch_leaves" {
+        let min_st: u16 = if entry.name == "minecraft:oak_leaves" {
+            OAK_LEAVES_MIN_STATE
+        } else if entry.name == "minecraft:spruce_leaves" {
+            SPRUCE_LEAVES_MIN_STATE
+        } else {
+            BIRCH_LEAVES_MIN_STATE
+        }
+        let dist: u64 = if palette_prop_value(entry, "distance") is .Some(ds) {
+            let d: u64 = std.num.parse_u64(ds) catch {
+                std.Malformed { .. } => 7u64,
+                std.Overflow { .. } => 7u64,
+            }
+            if d >= 1u64 && d <= 7u64 { d } else { 7u64 }
+        } else { 7u64 }
+        let pers: bool = palette_prop_value(entry, "persistent") is .Some(pv) && pv == "true"
+        let wl: bool = palette_prop_value(entry, "waterlogged") is .Some(wv) && wv == "true"
+        let p_off: u16 = if pers { 0u16 } else { 2u16 }
+        let w_off: u16 = if wl { 0u16 } else { 1u16 }
+        return min_st + (dist - 1u64).to_u16() * 4u16 + p_off + w_off
+    }
     base
 }
 
@@ -195,6 +258,67 @@ priv fn make_palette_entry_tag_for_state(state_id: u16) -> anvil.NbtTag {
         }
         props.push("eye", anvil.NbtTag.String { v: if has_eye { "true" } else { "false" } })
         props.push("facing", anvil.NbtTag.String { v: facing_str })
+        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
+        return anvil.NbtTag.Compound { compound: move c }
+    }
+    if is_crop_state(state_id) {
+        let (cname, age): (str, u16) = if state_id >= WHEAT_MIN_STATE && state_id <= WHEAT_MAX_STATE {
+            ("minecraft:wheat", state_id - WHEAT_MIN_STATE)
+        } else if state_id >= CARROTS_MIN_STATE && state_id <= CARROTS_MAX_STATE {
+            ("minecraft:carrots", state_id - CARROTS_MIN_STATE)
+        } else if state_id >= POTATOES_MIN_STATE && state_id <= POTATOES_MAX_STATE {
+            ("minecraft:potatoes", state_id - POTATOES_MIN_STATE)
+        } else {
+            ("minecraft:beetroots", state_id - BEETROOTS_MIN_STATE)
+        }
+        let c = anvil.NbtCompound.with_capacity(2u64)
+        c.push("Name", anvil.NbtTag.String { v: move cname })
+        let props = anvil.NbtCompound.with_capacity(1u64)
+        props.push("age", anvil.NbtTag.String { v: "${age}" })
+        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
+        return anvil.NbtTag.Compound { compound: move c }
+    }
+    if is_farmland_state(state_id) {
+        let m: u16 = state_id - FARMLAND_MIN_STATE
+        let c = anvil.NbtCompound.with_capacity(2u64)
+        c.push("Name", anvil.NbtTag.String { v: "minecraft:farmland" })
+        let props = anvil.NbtCompound.with_capacity(1u64)
+        props.push("moisture", anvil.NbtTag.String { v: "${m}" })
+        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
+        return anvil.NbtTag.Compound { compound: move c }
+    }
+    if is_sapling_state(state_id) {
+        let (sname, stage): (str, u16) = if state_id <= OAK_SAPLING_MAX_STATE {
+            ("minecraft:oak_sapling", state_id - OAK_SAPLING_MIN_STATE)
+        } else if state_id <= SPRUCE_SAPLING_MAX_STATE {
+            ("minecraft:spruce_sapling", state_id - SPRUCE_SAPLING_MIN_STATE)
+        } else {
+            ("minecraft:birch_sapling", state_id - BIRCH_SAPLING_MIN_STATE)
+        }
+        let c = anvil.NbtCompound.with_capacity(2u64)
+        c.push("Name", anvil.NbtTag.String { v: move sname })
+        let props = anvil.NbtCompound.with_capacity(1u64)
+        props.push("stage", anvil.NbtTag.String { v: "${stage}" })
+        c.push("Properties", anvil.NbtTag.Compound { compound: move props })
+        return anvil.NbtTag.Compound { compound: move c }
+    }
+    if is_leaves_state(state_id) {
+        let (lname, off): (str, u16) = if state_id <= OAK_LEAVES_STATE {
+            ("minecraft:oak_leaves", state_id - OAK_LEAVES_MIN_STATE)
+        } else if state_id <= SPRUCE_LEAVES_STATE {
+            ("minecraft:spruce_leaves", state_id - SPRUCE_LEAVES_MIN_STATE)
+        } else {
+            ("minecraft:birch_leaves", state_id - BIRCH_LEAVES_MIN_STATE)
+        }
+        let dist: u16 = (off / 4u16) + 1u16
+        let pers: bool = (off & 2u16) == 0u16
+        let wl: bool = (off & 1u16) == 0u16
+        let c = anvil.NbtCompound.with_capacity(2u64)
+        c.push("Name", anvil.NbtTag.String { v: move lname })
+        let props = anvil.NbtCompound.with_capacity(3u64)
+        props.push("distance", anvil.NbtTag.String { v: "${dist}" })
+        props.push("persistent", anvil.NbtTag.String { v: if pers { "true" } else { "false" } })
+        props.push("waterlogged", anvil.NbtTag.String { v: if wl { "true" } else { "false" } })
         c.push("Properties", anvil.NbtTag.Compound { compound: move props })
         return anvil.NbtTag.Compound { compound: move c }
     }
@@ -387,7 +511,12 @@ priv fn patch_section_nbt_blocks(
             continue
         }
         let want_name: str = wire_state_to_block_name_1211(ed.state_id)
-        let needs_props: bool = is_nether_portal_state(ed.state_id) || is_end_portal_frame_state(ed.state_id)
+        let needs_props: bool = is_nether_portal_state(ed.state_id)
+            || is_end_portal_frame_state(ed.state_id)
+            || is_crop_state(ed.state_id)
+            || is_farmland_state(ed.state_id)
+            || is_sapling_state(ed.state_id)
+            || is_leaves_state(ed.state_id)
         let pal_len: u64 = pal_items.len()
         let found: u64 = if needs_props {
             pal_len
@@ -615,7 +744,10 @@ pub fn parse_level_dat_bytes(bytes: [u8]) -> LevelDatInfo fails { anvil.NbtError
     }
 }
 
-/// One entity decoded from a real Vanilla 1.21.1 `entities/r.x.z.mca` chunk NBT record.
+/// One entity decoded from a real Vanilla 1.21.1 `entities/r.x.z.mca` chunk NBT record,
+/// carrying its exact original `raw_compound_nbt` bytes so untouched Vanilla/modded tags
+/// (`UUID`, `VillagerData`, `Offers`, `Brain`, `Color`, `Variant`, `Attributes`, etc.)
+/// survive lossless round-trips even if the mob walks across chunk boundaries.
 pub struct DiskEntity {
     pub entity_id_str: str
     pub x: f64
@@ -630,6 +762,171 @@ pub struct DiskEntity {
     pub on_ground: bool
     pub item_id_str: str
     pub item_count: i32
+    pub raw_compound_nbt: Vec<u8>
+}
+
+/// Live entity snapshot ready to be persisted losslessly into `entities/r.<rx>.<rz>.mca`.
+pub struct SaveEntityRecord {
+    pub entity_id_str: str
+    pub entity_num: i32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub vx: f64
+    pub vy: f64
+    pub vz: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub health: f32
+    pub on_ground: bool
+    pub item_id_str: str
+    pub item_count: i32
+    pub preserved_nbt: Vec<u8>
+}
+
+/// Whether `id` is an entity type actively simulated by `blood-server` (all 15 managed mobs +
+/// dropped `minecraft:item`). Any other entity compound (e.g. `item_frame`, `minecart`,
+/// `painting`, `armor_stand`, modded entities) is preserved verbatim during entity saves.
+pub fn is_managed_entity_id_str(id: str) -> bool {
+    match id {
+        "minecraft:cow"
+        | "minecraft:sheep"
+        | "minecraft:pig"
+        | "minecraft:zombie"
+        | "minecraft:skeleton"
+        | "minecraft:creeper"
+        | "minecraft:chicken"
+        | "minecraft:villager"
+        | "minecraft:wolf"
+        | "minecraft:horse"
+        | "minecraft:rabbit"
+        | "minecraft:armadillo"
+        | "minecraft:turtle"
+        | "minecraft:parrot"
+        | "minecraft:cat"
+        | "minecraft:item" => true,
+        _ => false,
+    }
+}
+
+priv fn double_triple_tag(a: f64, b: f64, c: f64) -> anvil.NbtTag {
+    let items: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(3u64)
+    items.push(anvil.NbtTag.Double { v: a })
+    items.push(anvil.NbtTag.Double { v: b })
+    items.push(anvil.NbtTag.Double { v: c })
+    anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_DOUBLE, move items) }
+}
+
+priv fn float_pair_tag(a: f32, b: f32) -> anvil.NbtTag {
+    let items: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(2u64)
+    items.push(anvil.NbtTag.Float { v: a })
+    items.push(anvil.NbtTag.Float { v: b })
+    anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_FLOAT, move items) }
+}
+
+priv fn build_save_entity_compound(rec: SaveEntityRecord) -> anvil.NbtTag {
+    if rec.preserved_nbt.len() > 0u64 {
+        if (try anvil.decode_nbt(rec.preserved_nbt.view_of())) is .Ok(root) {
+            let c = move root.value
+            c.set("Pos", double_triple_tag(rec.x, rec.y, rec.z))
+            c.set("Motion", double_triple_tag(rec.vx, rec.vy, rec.vz))
+            c.set("Rotation", float_pair_tag(rec.yaw, rec.pitch))
+            c.set("OnGround", anvil.NbtTag.Byte { v: if rec.on_ground { 1i8 } else { 0i8 } })
+            if rec.entity_id_str != "minecraft:item" {
+                c.set("Health", anvil.NbtTag.Float { v: rec.health })
+            }
+            return anvil.NbtTag.Compound { compound: move c }
+        }
+    }
+
+    let c = anvil.NbtCompound.with_capacity(14u64)
+    c.push("id", anvil.NbtTag.String { v: rec.entity_id_str.clone() })
+    let uuid_ints: Vec<i32> = Vec.with_capacity<i32>(4u64)
+    uuid_ints.push(0x4D43_4859)
+    uuid_ints.push(0x4000_1211)
+    uuid_ints.push(rec.entity_num)
+    uuid_ints.push(rec.entity_num ^ 0x5A5A_1357)
+    c.push("UUID", anvil.NbtTag.IntArray { items: move uuid_ints })
+    c.push("Pos", double_triple_tag(rec.x, rec.y, rec.z))
+    c.push("Motion", double_triple_tag(rec.vx, rec.vy, rec.vz))
+    c.push("Rotation", float_pair_tag(rec.yaw, rec.pitch))
+    c.push("OnGround", anvil.NbtTag.Byte { v: if rec.on_ground { 1i8 } else { 0i8 } })
+    c.push("FallDistance", anvil.NbtTag.Float { v: 0.0f32 })
+    c.push("Fire", anvil.NbtTag.Short { v: -1i16 })
+    c.push("Air", anvil.NbtTag.Short { v: 300i16 })
+    c.push("Invulnerable", anvil.NbtTag.Byte { v: 0i8 })
+    c.push("PortalCooldown", anvil.NbtTag.Int { v: 0 })
+
+    if rec.entity_id_str == "minecraft:item" {
+        let it = anvil.NbtCompound.with_capacity(2u64)
+        it.push("id", anvil.NbtTag.String { v: rec.item_id_str.clone() })
+        it.push("count", anvil.NbtTag.Int { v: if rec.item_count > 0 { rec.item_count } else { 1 } })
+        c.push("Item", anvil.NbtTag.Compound { compound: move it })
+        c.push("Age", anvil.NbtTag.Short { v: 0i16 })
+        c.push("PickupDelay", anvil.NbtTag.Short { v: 10i16 })
+    } else {
+        c.push("Health", anvil.NbtTag.Float { v: rec.health })
+    }
+    anvil.NbtTag.Compound { compound: move c }
+}
+
+/// Losslessly patches one `entities/r.x.z.mca` chunk NBT record:
+/// - Preserves every unmanaged / modded entity compound (e.g. `item_frame`, `painting`,
+///   `minecart`, `armor_stand`, etc.) verbatim from `existing_raw_nbt`.
+/// - Writes every live managed mob & dropped item currently located in `(chunk_x, chunk_z)`,
+///   patching `Pos`, `Motion`, `Rotation`, `Health`, `OnGround` onto preserved disk NBT when
+///   available so untouched tags (`UUID`, `VillagerData`, `Offers`, `Brain`, `Color`) survive.
+pub fn patch_entities_chunk_nbt(
+    existing_raw_nbt: [u8],
+    chunk_x: i32,
+    chunk_z: i32,
+    live_entities: [SaveEntityRecord],
+) -> Vec<u8> {
+    let preserved_unmanaged: Vec<anvil.NbtTag> = []
+    if existing_raw_nbt.len() > 0u64 {
+        if (try anvil.decode_nbt(existing_raw_nbt)) is .Ok(root) {
+            if root.value.find_index("Entities") is .Some(eidx) {
+                let taken = root.value.entries.replace(eidx, anvil.NbtEntry { name: "Entities", tag: .End }) catch {
+                    std.NotFound { .. } => anvil.NbtEntry { name: "Entities", tag: .End },
+                }
+                if taken.tag is .List { list: ent_list } {
+                    for i in 0u64..ent_list.items.len() {
+                        let keep = false
+                        if ent_list.items[i] is .Compound { compound: ec } {
+                            let id_str: str = compound_str_or(ec, "id", "")
+                            if id_str != "" && !is_managed_entity_id_str(id_str) {
+                                keep = true
+                            }
+                        }
+                        if keep {
+                            let tag = ent_list.items.replace(i, .End) catch {
+                                std.NotFound { .. } => .End,
+                            }
+                            preserved_unmanaged.push(move tag)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let merged: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(preserved_unmanaged.len() + live_entities.len())
+    while preserved_unmanaged.len() > 0u64 {
+        let .Ok(t) = try preserved_unmanaged.pop() else { break }
+        merged.push(move t)
+    }
+    for i in 0u64..live_entities.len() {
+        merged.push(build_save_entity_compound(live_entities[i]))
+    }
+
+    let root = anvil.NbtCompound.with_capacity(3u64)
+    let pos_arr: Vec<i32> = Vec.with_capacity<i32>(2u64)
+    pos_arr.push(chunk_x)
+    pos_arr.push(chunk_z)
+    root.push("Position", anvil.NbtTag.IntArray { items: move pos_arr })
+    root.push("DataVersion", anvil.NbtTag.Int { v: DATA_VERSION_1_21_1 })
+    root.push("Entities", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move merged) })
+    anvil.encode_nbt(anvil.NbtRoot.unnamed(move root))
 }
 
 priv fn read_double_triple(c: anvil.NbtCompound, key: str) -> Option<(f64, f64, f64)> {
@@ -666,7 +963,10 @@ pub fn decode_entities_chunk_nbt(raw_nbt: [u8]) -> Vec<DiskEntity> fails { anvil
         return out
     }
     for i in 0u64..ent_list.items.len() {
-        let .Compound { compound: ec } = ent_list.items[i] else {
+        let taken_ent = ent_list.items.replace(i, .End) catch {
+            std.NotFound { .. } => .End,
+        }
+        let .Compound { compound: ec } = taken_ent else {
             continue
         }
         let id_str: str = compound_str_or(ec, "id", "")
@@ -691,6 +991,11 @@ pub fn decode_entities_chunk_nbt(raw_nbt: [u8]) -> Vec<DiskEntity> fails { anvil
                 }
             }
         }
+        let raw_compound_nbt: Vec<u8> = if is_managed_entity_id_str(id_str) {
+            anvil.encode_nbt(anvil.NbtRoot.unnamed(move ec))
+        } else {
+            []
+        }
         out.push(DiskEntity {
             entity_id_str: move id_str,
             x,
@@ -705,6 +1010,7 @@ pub fn decode_entities_chunk_nbt(raw_nbt: [u8]) -> Vec<DiskEntity> fails { anvil
             on_ground: on_g_int != 0,
             item_id_str: move item_id_str,
             item_count,
+            raw_compound_nbt: move raw_compound_nbt,
         })
     }
     out
@@ -785,6 +1091,7 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
             && id_str != "minecraft:furnace"
             && id_str != "minecraft:blast_furnace"
             && id_str != "minecraft:smoker"
+            && id_str != "minecraft:brewing_stand"
             && id_str != "minecraft:sign"
             && id_str != "minecraft:hanging_sign"
         {
@@ -814,9 +1121,21 @@ pub fn decode_chunk_block_entities_nbt(raw_nbt: [u8]) -> Vec<DiskBlockEntity> fa
             }
         }
 
-        let burn_time: i16 = compound_short_or(bc, "BurnTime", 0i16)
-        let cook_time: i16 = compound_short_or(bc, "CookTime", 0i16)
-        let cook_total: i16 = compound_short_or(bc, "CookTimeTotal", 200i16)
+        let burn_time: i16 = if id_str == "minecraft:brewing_stand" {
+            compound_int_or(bc, "Fuel", 0).to_i16()
+        } else {
+            compound_short_or(bc, "BurnTime", 0i16)
+        }
+        let cook_time: i16 = if id_str == "minecraft:brewing_stand" {
+            compound_short_or(bc, "BrewTime", 0i16)
+        } else {
+            compound_short_or(bc, "CookTime", 0i16)
+        }
+        let cook_total: i16 = if id_str == "minecraft:brewing_stand" {
+            400i16
+        } else {
+            compound_short_or(bc, "CookTimeTotal", 200i16)
+        }
 
         let front_lines: Vec<str> = Vec.with_capacity<str>(4u64)
         if bc.find_index("front_text") is .Some(ft_idx) {
@@ -892,6 +1211,9 @@ priv fn build_block_entity_nbt_tag(be: DiskBlockEntity) -> anvil.NbtTag {
             c.push("BurnTime", anvil.NbtTag.Short { v: be.burn_time })
             c.push("CookTime", anvil.NbtTag.Short { v: be.cook_time })
             c.push("CookTimeTotal", anvil.NbtTag.Short { v: be.cook_time_total })
+        } else if be.id == "minecraft:brewing_stand" {
+            c.push("BrewTime", anvil.NbtTag.Short { v: be.cook_time })
+            c.push("Fuel", anvil.NbtTag.Byte { v: be.burn_time.to_i8() })
         }
     }
     anvil.NbtTag.Compound { compound: move c }

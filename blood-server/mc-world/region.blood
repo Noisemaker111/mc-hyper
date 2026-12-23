@@ -259,6 +259,70 @@ pub fn Region.encode_chunk_anvil_nbt_for_dim(
     ))
 }
 
+/// One random-tick sample hit `(pos, state_id)` collected with zero allocations.
+@derive(Copy, Eq, Show)
+pub struct RandomTickSample {
+    pub pos: BlockPos
+    pub state_id: u16
+}
+
+/// Samples `speed` random blocks per non-empty section of chunk `pos` inside this region,
+/// writing any random-tickable hits (`crops`, `farmland`, `saplings`, `grass_block`, `mycelium`,
+/// non-persistent `leaves`, `ice`) into pre-allocated `out` with **ZERO heap allocations**.
+/// Returns `(updated_rng_state, samples_drawn, hits_written)`.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn Region.sample_chunk_random_ticks_zero_alloc(
+    r: Region,
+    pos: ChunkPos,
+    speed: u32,
+    rng_in: u64,
+    mut out: [RandomTickSample],
+    out_used: u64,
+) -> (u64, u64, u64) {
+    if speed == 0u32 || pos.region_pos() != r.pos {
+        return (rng_in, 0u64, out_used)
+    }
+    let idx: i32 = r.slot_to_idx[pos.region_slot()]
+    if idx < 0i32 {
+        return (rng_in, 0u64, out_used)
+    }
+    let cidx: u64 = idx.to_u64()
+    let base_wx: i32 = pos.x * 16i32
+    let base_wz: i32 = pos.z * 16i32
+    let rng: u64 = if rng_in == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { rng_in }
+    let drawn: u64 = 0u64
+    let used: u64 = out_used
+    let cap: u64 = out.len()
+    let n_sec: u64 = r.chunks[cidx].sections.len()
+
+    for si in 0u64..n_sec {
+        if r.chunks[cidx].sections[si].non_air_count == 0u16 {
+            continue
+        }
+        let sec_base_y: i32 = r.chunks[cidx].sections[si].section_y.to_i32() * 16i32
+        for _ in 0u32..speed {
+            rng ^= rng << 13u64
+            rng ^= rng >> 7u64
+            rng ^= rng << 17u64
+            let local_idx: u64 = rng & 4095u64
+            drawn += 1u64
+            let st: u16 = r.chunks[cidx].sections[si].blocks.get(local_idx)
+            if is_random_tickable_state(st) && used < cap {
+                let lx: i32 = (local_idx & 15u64).to_i32()
+                let lz: i32 = ((local_idx >> 4u64) & 15u64).to_i32()
+                let ly: i32 = ((local_idx >> 8u64) & 15u64).to_i32()
+                out[used] = RandomTickSample {
+                    pos: BlockPos { x: base_wx + lx, y: sec_base_y + ly, z: base_wz + lz },
+                    state_id: st,
+                }
+                used += 1u64
+            }
+        }
+    }
+    (rng, drawn, used)
+}
+
 /// Linear handle to one `Shared<Mutex<Region>>` bucket paired with its immutable canonical key.
 pub linear struct RegionBucket {
     pub pos: RegionPos

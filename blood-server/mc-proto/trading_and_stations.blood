@@ -1,0 +1,643 @@
+/// Protocol-767 Villager Trading (`OpenScreen` merchant `type=19` + `MerchantOffers 0x2D` +
+/// `SelectTrade 0x2D`) and Anvil Repair & Rename (`OpenScreen` anvil `type=8` + `RenameItem 0x2A`).
+namespace mc_proto
+
+pub const STATION_SLOT_COUNT: u64 = 3u64 // slots 0, 1 (inputs) + slot 2 (output)
+
+@derive(Copy, Eq, Show)
+pub struct MerchantTrade {
+    pub cost_a: ItemStack
+    pub cost_b: ItemStack
+    pub output: ItemStack
+    pub uses: i32
+    pub max_uses: i32
+    pub xp: i32
+    pub price_multiplier: f32
+}
+
+pub struct VillagerTradeState {
+    pub profession_name: str
+    pub level: i32
+    pub xp: i32
+    pub trades: Vec<MerchantTrade>
+}
+
+/// Builds deterministic Vanilla survival trades for a villager `entity_id`.
+pub fn build_default_villager_trades(entity_id: i32) -> VillagerTradeState {
+    let prof_idx: i32 = (if entity_id < 0 { -entity_id } else { entity_id }) % 4
+    let trades = Vec.with_capacity<MerchantTrade>(4u64)
+
+    // Trade 0: universal Emerald -> Bread trade (alive in every Vanilla village!)
+    trades.push(MerchantTrade {
+        cost_a: ItemStack { item_id: ITEM_EMERALD, count: 1 },
+        cost_b: ItemStack.empty(),
+        output: ItemStack { item_id: ITEM_BREAD, count: 6 },
+        uses: 0,
+        max_uses: 16,
+        xp: 2,
+        price_multiplier: 0.05f32,
+    })
+
+    let prof_name: str = if prof_idx == 0 {
+        trades.push(MerchantTrade {
+            cost_a: ItemStack { item_id: ITEM_WHEAT, count: 20 },
+            cost_b: ItemStack.empty(),
+            output: ItemStack { item_id: ITEM_EMERALD, count: 1 },
+            uses: 0,
+            max_uses: 16,
+            xp: 2,
+            price_multiplier: 0.05f32,
+        })
+        trades.push(MerchantTrade {
+            cost_a: ItemStack { item_id: ITEM_EMERALD, count: 1 },
+            cost_b: ItemStack.empty(),
+            output: ItemStack { item_id: ITEM_APPLE, count: 4 },
+            uses: 0,
+            max_uses: 16,
+            xp: 1,
+            price_multiplier: 0.05f32,
+        })
+        "Farmer"
+    } else if prof_idx == 1 {
+        trades.push(MerchantTrade {
+            cost_a: ItemStack { item_id: ITEM_COAL, count: 15 },
+            cost_b: ItemStack.empty(),
+            output: ItemStack { item_id: ITEM_EMERALD, count: 1 },
+            uses: 0,
+            max_uses: 16,
+            xp: 2,
+            price_multiplier: 0.05f32,
+        })
+        trades.push(MerchantTrade {
+            cost_a: ItemStack { item_id: ITEM_EMERALD, count: 3 },
+            cost_b: ItemStack.empty(),
+            output: ItemStack { item_id: ITEM_IRON_PICKAXE, count: 1 },
+            uses: 0,
+            max_uses: 12,
+            xp: 5,
+            price_multiplier: 0.2f32,
+        })
+        "Toolsmith"
+    } else if prof_idx == 2 {
+        trades.push(MerchantTrade {
+            cost_a: ItemStack { item_id: ITEM_IRON_INGOT, count: 4 },
+            cost_b: ItemStack.empty(),
+            output: ItemStack { item_id: ITEM_EMERALD, count: 1 },
+            uses: 0,
+            max_uses: 12,
+            xp: 5,
+            price_multiplier: 0.05f32,
+        })
+        trades.push(MerchantTrade {
+            cost_a: ItemStack { item_id: ITEM_EMERALD, count: 2 },
+            cost_b: ItemStack.empty(),
+            output: ItemStack { item_id: ITEM_IRON_SWORD, count: 1 },
+            uses: 0,
+            max_uses: 12,
+            xp: 5,
+            price_multiplier: 0.2f32,
+        })
+        "Weaponsmith"
+    } else {
+        trades.push(MerchantTrade {
+            cost_a: ItemStack { item_id: ITEM_EMERALD, count: 1 },
+            cost_b: ItemStack.empty(),
+            output: ItemStack { item_id: ITEM_TORCH, count: 4 },
+            uses: 0,
+            max_uses: 16,
+            xp: 2,
+            price_multiplier: 0.05f32,
+        })
+        trades.push(MerchantTrade {
+            cost_a: ItemStack { item_id: ITEM_EMERALD, count: 4 },
+            cost_b: ItemStack.empty(),
+            output: ItemStack { item_id: ITEM_ENDER_EYE, count: 1 },
+            uses: 0,
+            max_uses: 12,
+            xp: 10,
+            price_multiplier: 0.2f32,
+        })
+        "Villager"
+    }
+
+    VillagerTradeState {
+        profession_name: move prof_name,
+        level: 1,
+        xp: 0,
+        trades: move trades,
+    }
+}
+
+/// Writes one Protocol-767 `ItemCost` (`VarInt item_id`, `VarInt count`, `VarInt 0` predicates).
+priv fn write_item_cost_1211(mut out: std.bytes.Bytes, st: ItemStack) {
+    write_varint(mut out, st.item_id)
+    write_varint(mut out, st.count)
+    write_varint(mut out, 0) // 0 data component predicates
+}
+
+/// Encodes `MerchantOffersS2C` (`0x2D`, Protocol 767).
+pub fn encode_merchant_offers(
+    window_id: i32,
+    state: VillagerTradeState,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + state.trades.len() * 48u64)
+    write_varint(mut out, window_id)
+    write_varint(mut out, state.trades.len().to_i32())
+    for i in 0u64..state.trades.len() {
+        let tr = state.trades[i]
+        write_item_cost_1211(mut out, tr.cost_a)
+        write_wire_slot(mut out, tr.output)
+        if !tr.cost_b.is_empty() {
+            write_bool(mut out, true)
+            write_item_cost_1211(mut out, tr.cost_b)
+        } else {
+            write_bool(mut out, false)
+        }
+        write_bool(mut out, tr.uses >= tr.max_uses)
+        write_i32_be(mut out, tr.uses)
+        write_i32_be(mut out, tr.max_uses)
+        write_i32_be(mut out, tr.xp)
+        write_i32_be(mut out, 0) // special_price
+        write_f32_be(mut out, tr.price_multiplier)
+        write_i32_be(mut out, 0) // demand
+    }
+    write_varint(mut out, state.level)
+    write_varint(mut out, state.xp)
+    write_bool(mut out, true) // show_progress
+    write_bool(mut out, true) // can_restock
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a 39-slot container window (`0..=2` station slots, `3..=29` main inv, `30..=38` hotbar).
+pub fn build_station_window_slots(station_slots: [ItemStack], inv: [ItemStack]) -> Vec<ItemStack> {
+    let out = Vec.with_capacity<ItemStack>(39u64)
+    for i in 0u64..STATION_SLOT_COUNT {
+        out.push(if i < station_slots.len() { station_slots[i] } else { ItemStack.empty() })
+    }
+    for i in 9u64..36u64 {
+        out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
+    }
+    for i in 0u64..9u64 {
+        out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
+    }
+    out
+}
+
+/// Builds the parallel 39-slot custom-name array for Anvil / Merchant windows.
+pub fn build_station_window_names(station_names: [str], inv_names: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(39u64)
+    for i in 0u64..STATION_SLOT_COUNT {
+        out.push(if i < station_names.len() { station_names[i].clone() } else { "" })
+    }
+    for i in 9u64..36u64 {
+        out.push(if i < inv_names.len() { inv_names[i].clone() } else { "" })
+    }
+    for i in 0u64..9u64 {
+        out.push(if i < inv_names.len() { inv_names[i].clone() } else { "" })
+    }
+    out
+}
+
+/// Ensures villager `entity_id` has a live `VillagerTradeState` in `host.villager_trades`.
+pub fn ensure_villager_trades(mut host: WorldHost, villager_eid: i32) {
+    if !host.villager_trades.contains(villager_eid) {
+        host.villager_trades.insert(villager_eid, build_default_villager_trades(villager_eid))
+    }
+}
+
+priv fn sync_merchant_window(mut conn: ConnState, window_id: u8) {
+    conn.inv_state_id += 1
+    let wslots = build_station_window_slots(conn.station_slots.view_of(), conn.hotbar.view_of())
+    let pkt = encode_container_set_content(window_id, conn.inv_state_id, wslots.view_of(), conn.carried)
+    send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
+}
+
+/// Opens Protocol-767 Villager trading (`OpenScreen 0x33 type=19` + `MerchantOffers 0x2D` +
+/// `ContainerSetContent 0x13`) when a player right-clicks an alive villager.
+pub fn open_villager_trading(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    villager_eid: i32,
+    mut host: WorldHost,
+) -> bool {
+    let .Some(midx) = host.mobs.find_index_by_id(villager_eid) else {
+        return false
+    }
+    let mv = host.mobs.mobs.view_of()
+    if mv.kind[midx] != mc_tick.MOB_KIND_VILLAGER {
+        return false
+    }
+    let dx: f64 = mv.x[midx] - slots[actor_idx].conn.x
+    let dz: f64 = mv.z[midx] - slots[actor_idx].conn.z
+    if dx * dx + dz * dz > 64.0 {
+        return false
+    }
+
+    ensure_villager_trades(mut host, villager_eid)
+    let .Some(vt) = host.villager_trades.get_view(villager_eid) else {
+        return false
+    }
+
+    let wid: u8 = slots[actor_idx].conn.next_window_id
+    slots[actor_idx].conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
+    slots[actor_idx].conn.open_window_id = wid
+    slots[actor_idx].conn.open_container_kind = CONTAINER_MERCHANT
+    slots[actor_idx].conn.open_merchant_eid = villager_eid
+    slots[actor_idx].conn.selected_trade_index = 0
+    for si in 0u64..STATION_SLOT_COUNT {
+        slots[actor_idx].conn.station_slots[si] = ItemStack.empty()
+        slots[actor_idx].conn.station_names[si] = ""
+    }
+
+    let open_pkt = encode_open_screen(wid.to_i32(), WINDOW_TYPE_MERCHANT, vt.profession_name)
+    send_packet(mut slots[actor_idx].conn, S2C_OPEN_SCREEN, open_pkt.view_of())
+    let offers_pkt = encode_merchant_offers(wid.to_i32(), vt)
+    send_packet(mut slots[actor_idx].conn, S2C_MERCHANT_OFFERS, offers_pkt.view_of())
+    sync_merchant_window(mut slots[actor_idx].conn, wid)
+    true
+}
+
+priv fn refresh_merchant_output(mut conn: ConnState, host: WorldHost) {
+    conn.station_slots[2] = ItemStack.empty()
+    let .Some(vt) = host.villager_trades.get_view(conn.open_merchant_eid) else {
+        return
+    }
+    if conn.selected_trade_index < 0 || conn.selected_trade_index.to_u64() >= vt.trades.len() {
+        return
+    }
+    let tr = vt.trades[conn.selected_trade_index.to_u64()]
+    if tr.uses >= tr.max_uses {
+        return
+    }
+    let s0 = conn.station_slots[0]
+    let s1 = conn.station_slots[1]
+    let ok_a: bool = s0.item_id == tr.cost_a.item_id && s0.count >= tr.cost_a.count
+    let ok_b: bool = tr.cost_b.is_empty() || (s1.item_id == tr.cost_b.item_id && s1.count >= tr.cost_b.count)
+    if ok_a && ok_b {
+        conn.station_slots[2] = tr.output
+    }
+}
+
+/// Handles `SelectTradeC2S (0x2D)`: returns existing merchant inputs to player inventory,
+/// pulls matching payment stacks into slots `0..2`, computes output slot `2`, and syncs.
+pub fn handle_select_trade(mut conn: ConnState, trade_index: i32, host: WorldHost) {
+    if conn.open_window_id == 0u8 || conn.open_container_kind != CONTAINER_MERCHANT {
+        return
+    }
+    // Return current payment slots 0..2 to player inventory first
+    for si in 0u64..2u64 {
+        if !conn.station_slots[si].is_empty() {
+            let _ = hotbar_add_item(mut conn.hotbar, conn.station_slots[si].item_id, conn.station_slots[si].count)
+            conn.station_slots[si] = ItemStack.empty()
+        }
+    }
+    conn.station_slots[2] = ItemStack.empty()
+
+    let .Some(vt) = host.villager_trades.get_view(conn.open_merchant_eid) else {
+        sync_merchant_window(mut conn, conn.open_window_id)
+        return
+    }
+    if trade_index < 0 || trade_index.to_u64() >= vt.trades.len() {
+        sync_merchant_window(mut conn, conn.open_window_id)
+        return
+    }
+    conn.selected_trade_index = trade_index
+    let tr = vt.trades[trade_index.to_u64()]
+    if tr.uses < tr.max_uses {
+        let have_a: i32 = hotbar_count_item(conn.hotbar.view_of(), tr.cost_a.item_id)
+        let move_a: i32 = if have_a > item_max_stack(tr.cost_a.item_id) {
+            item_max_stack(tr.cost_a.item_id)
+        } else {
+            have_a
+        }
+        if move_a > 0 && hotbar_consume_item(mut conn.hotbar, tr.cost_a.item_id, move_a) {
+            conn.station_slots[0] = ItemStack { item_id: tr.cost_a.item_id, count: move_a }
+        }
+        if !tr.cost_b.is_empty() {
+            let have_b: i32 = hotbar_count_item(conn.hotbar.view_of(), tr.cost_b.item_id)
+            let move_b: i32 = if have_b > item_max_stack(tr.cost_b.item_id) {
+                item_max_stack(tr.cost_b.item_id)
+            } else {
+                have_b
+            }
+            if move_b > 0 && hotbar_consume_item(mut conn.hotbar, tr.cost_b.item_id, move_b) {
+                conn.station_slots[1] = ItemStack { item_id: tr.cost_b.item_id, count: move_b }
+            }
+        }
+        refresh_merchant_output(mut conn, host)
+    }
+    sync_merchant_window(mut conn, conn.open_window_id)
+}
+
+/// Applies one `ClickContainerC2S (0x0E)` click inside an open Merchant trading window.
+pub fn handle_merchant_container_click(
+    mut conn: ConnState,
+    pkt: ClickContainerPacket,
+    mut host: WorldHost,
+) {
+    if pkt.slot < 0i16 {
+        return
+    }
+    let s: u64 = pkt.slot.to_u64()
+    if s == 2u64 {
+        // Output slot: execute trade!
+        refresh_merchant_output(mut conn, host)
+        let out_st = conn.station_slots[2]
+        if out_st.is_empty() {
+            sync_merchant_window(mut conn, pkt.window_id)
+            return
+        }
+        let eid: i32 = conn.open_merchant_eid
+        let tidx_i: i32 = conn.selected_trade_index
+        let .Some(vt) = host.villager_trades.remove(eid) else {
+            sync_merchant_window(mut conn, pkt.window_id)
+            return
+        }
+        let tidx: u64 = tidx_i.to_u64()
+        let traded = false
+        let xp_gain: i32 = 0
+        if tidx < vt.trades.len() {
+            let tr = vt.trades[tidx]
+            let can_take: bool = if pkt.mode == 1 {
+                true
+            } else if conn.carried.is_empty() {
+                true
+            } else {
+                conn.carried.item_id == out_st.item_id
+                    && conn.carried.count + out_st.count <= item_max_stack(out_st.item_id)
+            }
+            if can_take && tr.uses < tr.max_uses {
+                conn.station_slots[0].count -= tr.cost_a.count
+                if conn.station_slots[0].count <= 0 {
+                    conn.station_slots[0] = ItemStack.empty()
+                }
+                if !tr.cost_b.is_empty() {
+                    conn.station_slots[1].count -= tr.cost_b.count
+                    if conn.station_slots[1].count <= 0 {
+                        conn.station_slots[1] = ItemStack.empty()
+                    }
+                }
+                if pkt.mode == 1 {
+                    let _ = hotbar_add_item(mut conn.hotbar, out_st.item_id, out_st.count)
+                } else if conn.carried.is_empty() {
+                    conn.carried = out_st
+                } else {
+                    conn.carried.count += out_st.count
+                }
+                vt.trades[tidx].uses += 1
+                vt.xp += tr.xp
+                if vt.xp >= 10 && vt.level < 2 { vt.level = 2 }
+                if vt.xp >= 70 && vt.level < 3 { vt.level = 3 }
+                xp_gain = if tr.xp > 0 { tr.xp } else { 1 }
+                traded = true
+            }
+        }
+        let offers_pkt = encode_merchant_offers(pkt.window_id.to_i32(), vt)
+        host.villager_trades.insert(eid, move vt)
+        if traded {
+            award_player_xp(mut conn, xp_gain)
+            send_packet(mut conn, S2C_MERCHANT_OFFERS, offers_pkt.view_of())
+        }
+        refresh_merchant_output(mut conn, host)
+        sync_merchant_window(mut conn, pkt.window_id)
+        return
+    }
+
+    if s < 2u64 {
+        if pkt.mode == 1 {
+            if !conn.station_slots[s].is_empty() {
+                let (added, _) = hotbar_add_item(mut conn.hotbar, conn.station_slots[s].item_id, conn.station_slots[s].count)
+                conn.station_slots[s].count -= added
+                if conn.station_slots[s].count <= 0 {
+                    conn.station_slots[s] = ItemStack.empty()
+                }
+            }
+        } else {
+            let (nt, nc) = apply_slot_pickup_place(conn.station_slots[s], conn.carried, pkt.button)
+            conn.station_slots[s] = nt
+            conn.carried = nc
+        }
+        refresh_merchant_output(mut conn, host)
+        sync_merchant_window(mut conn, pkt.window_id)
+        return
+    }
+
+    let inv_idx_opt: Option<u64> = if s >= 3u64 && s <= 29u64 {
+        .Some(s + 6u64)
+    } else if s >= 30u64 && s <= 38u64 {
+        .Some(s - 30u64)
+    } else {
+        .None
+    }
+    if inv_idx_opt is .Some(inv_idx) && inv_idx < conn.hotbar.len() {
+        let (nt, nc) = apply_slot_pickup_place(conn.hotbar[inv_idx], conn.carried, pkt.button)
+        conn.hotbar[inv_idx] = nt
+        conn.carried = nc
+    }
+    refresh_merchant_output(mut conn, host)
+    sync_merchant_window(mut conn, pkt.window_id)
+}
+
+// ---------------------------------------------------------------------------
+// Protocol-767 Anvil Repair & Rename (`OpenScreen type=8` + `RenameItem 0x2A`)
+// ---------------------------------------------------------------------------
+
+priv fn anvil_repair_material_matches(tool_id: i32, mat_id: i32) -> bool {
+    if tool_id >= ITEM_WOODEN_SWORD && tool_id <= ITEM_WOODEN_AXE {
+        return mat_id == ITEM_OAK_PLANKS
+    }
+    if tool_id >= ITEM_STONE_SWORD && tool_id <= ITEM_STONE_AXE {
+        return mat_id == ITEM_COBBLESTONE
+    }
+    if tool_id >= ITEM_IRON_SWORD && tool_id <= ITEM_IRON_AXE {
+        return mat_id == ITEM_IRON_INGOT
+    }
+    if tool_id >= ITEM_DIAMOND_SWORD && tool_id <= ITEM_DIAMOND_AXE {
+        return mat_id == ITEM_DIAMOND
+    }
+    false
+}
+
+/// Recomputes Anvil output slot `2`, output custom name, and XP level cost (`conn.anvil_repair_cost`).
+pub fn recompute_anvil_output(mut conn: ConnState) {
+    conn.station_slots[2] = ItemStack.empty()
+    conn.station_names[2] = ""
+    conn.anvil_repair_cost = 0
+
+    let left = conn.station_slots[0]
+    let right = conn.station_slots[1]
+    if left.is_empty() {
+        return
+    }
+
+    let left_name: str = conn.station_names[0].clone()
+    let want_name: str = conn.anvil_rename_text.trim()
+    let has_rename: bool = want_name != "" && want_name != left_name
+    let is_repair: bool = !right.is_empty()
+        && ((right.item_id == left.item_id && item_max_stack(left.item_id) == 1)
+            || anvil_repair_material_matches(left.item_id, right.item_id))
+
+    if !has_rename && !is_repair {
+        return
+    }
+
+    let cost: i32 = (if is_repair { 2 } else { 0 }) + (if has_rename { 1 } else { 0 })
+    conn.anvil_repair_cost = cost
+    conn.station_slots[2] = left
+    conn.station_names[2] = if has_rename { want_name } else { left_name }
+}
+
+priv fn sync_anvil_window(mut conn: ConnState, window_id: u8) {
+    conn.inv_state_id += 1
+    let wslots = build_station_window_slots(conn.station_slots.view_of(), conn.hotbar.view_of())
+    let wnames = build_station_window_names(conn.station_names.view_of(), conn.item_custom_names.view_of())
+    let cpkt = encode_container_set_content_named(
+        window_id,
+        conn.inv_state_id,
+        wslots.view_of(),
+        wnames.view_of(),
+        conn.carried,
+        conn.carried_name,
+    )
+    send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
+    let dpkt = encode_container_set_data(window_id, 0i16, conn.anvil_repair_cost.to_i16())
+    send_packet(mut conn, S2C_CONTAINER_SET_DATA, dpkt.view_of())
+}
+
+/// Opens Protocol-767 Anvil (`OpenScreen 0x33 type=8` + `ContainerSetContent 0x13`).
+pub fn open_anvil_screen(mut conn: ConnState, pos: mc_world.BlockPos) {
+    let wid: u8 = conn.next_window_id
+    conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
+    conn.open_window_id = wid
+    conn.open_container_kind = CONTAINER_ANVIL
+    conn.open_container_pos = pos
+    conn.anvil_rename_text = ""
+    conn.anvil_repair_cost = 0
+    for si in 0u64..STATION_SLOT_COUNT {
+        conn.station_slots[si] = ItemStack.empty()
+        conn.station_names[si] = ""
+    }
+    let open_pkt = encode_open_screen(wid.to_i32(), WINDOW_TYPE_ANVIL, "Repair & Name")
+    send_packet(mut conn, S2C_OPEN_SCREEN, open_pkt.view_of())
+    sync_anvil_window(mut conn, wid)
+}
+
+/// Handles `RenameItemC2S (0x2A)` while an Anvil screen is open.
+pub fn handle_anvil_rename_item(mut conn: ConnState, new_name: str) {
+    if conn.open_window_id == 0u8 || conn.open_container_kind != CONTAINER_ANVIL {
+        return
+    }
+    let trimmed: str = new_name.trim()
+    conn.anvil_rename_text = if trimmed.len() > 50u64 { trimmed[0u64..50u64].clone() } else { move trimmed }
+    recompute_anvil_output(mut conn)
+    sync_anvil_window(mut conn, conn.open_window_id)
+}
+
+/// Applies one `ClickContainerC2S (0x0E)` click inside an open Anvil window.
+pub fn handle_anvil_container_click(mut conn: ConnState, pkt: ClickContainerPacket) {
+    if pkt.slot < 0i16 {
+        return
+    }
+    let s: u64 = pkt.slot.to_u64()
+    if s == 2u64 {
+        recompute_anvil_output(mut conn)
+        let out_st = conn.station_slots[2]
+        let out_nm: str = conn.station_names[2].clone()
+        let cost: i32 = conn.anvil_repair_cost
+        if out_st.is_empty() || cost <= 0 {
+            sync_anvil_window(mut conn, pkt.window_id)
+            return
+        }
+        let can_afford: bool = conn.game_mode == 1 || conn.xp_level >= cost
+        if !can_afford {
+            sync_anvil_window(mut conn, pkt.window_id)
+            return
+        }
+        let can_take: bool = pkt.mode == 1 || conn.carried.is_empty()
+        if !can_take {
+            sync_anvil_window(mut conn, pkt.window_id)
+            return
+        }
+
+        // Consume left slot and optional right repair material
+        conn.station_slots[0] = ItemStack.empty()
+        conn.station_names[0] = ""
+        if !conn.station_slots[1].is_empty() {
+            conn.station_slots[1].count -= 1
+            if conn.station_slots[1].count <= 0 {
+                conn.station_slots[1] = ItemStack.empty()
+                conn.station_names[1] = ""
+            }
+        }
+        if conn.game_mode != 1 {
+            conn.xp_level -= cost
+            let xp_pkt = encode_set_experience(conn.xp_progress, conn.xp_level, conn.xp_total)
+            send_packet(mut conn, S2C_SET_EXPERIENCE, xp_pkt.view_of())
+        }
+        if pkt.mode == 1 {
+            let (added, touched) = hotbar_add_item(mut conn.hotbar, out_st.item_id, out_st.count)
+            if added > 0 && touched >= 0i16 && touched.to_u64() < conn.item_custom_names.len() {
+                conn.item_custom_names[touched.to_u64()] = move out_nm
+            }
+        } else {
+            conn.carried = out_st
+            conn.carried_name = move out_nm
+        }
+        conn.anvil_rename_text = ""
+        recompute_anvil_output(mut conn)
+        sync_anvil_window(mut conn, pkt.window_id)
+        return
+    }
+
+    if s < 2u64 {
+        let prev_slot = conn.station_slots[s]
+        let prev_name: str = conn.station_names[s].clone()
+        let prev_carried = conn.carried
+        let prev_cname: str = conn.carried_name.clone()
+        let (nt, nc) = apply_slot_pickup_place(prev_slot, prev_carried, pkt.button)
+        conn.station_slots[s] = nt
+        conn.carried = nc
+        if nt.is_empty() {
+            conn.station_names[s] = ""
+        } else if prev_slot.is_empty() && !prev_carried.is_empty() {
+            conn.station_names[s] = move prev_cname
+        }
+        if nc.is_empty() {
+            conn.carried_name = ""
+        } else if prev_carried.is_empty() && !prev_slot.is_empty() {
+            conn.carried_name = prev_name
+        }
+        recompute_anvil_output(mut conn)
+        sync_anvil_window(mut conn, pkt.window_id)
+        return
+    }
+
+    let inv_idx_opt: Option<u64> = if s >= 3u64 && s <= 29u64 {
+        .Some(s + 6u64)
+    } else if s >= 30u64 && s <= 38u64 {
+        .Some(s - 30u64)
+    } else {
+        .None
+    }
+    if inv_idx_opt is .Some(inv_idx) && inv_idx < conn.hotbar.len() {
+        let prev_slot = conn.hotbar[inv_idx]
+        let prev_name: str = conn.item_custom_names[inv_idx].clone()
+        let prev_carried = conn.carried
+        let prev_cname: str = conn.carried_name.clone()
+        let (nt, nc) = apply_slot_pickup_place(prev_slot, prev_carried, pkt.button)
+        conn.hotbar[inv_idx] = nt
+        conn.carried = nc
+        if nt.is_empty() {
+            conn.item_custom_names[inv_idx] = ""
+        } else if prev_slot.is_empty() && !prev_carried.is_empty() {
+            conn.item_custom_names[inv_idx] = move prev_cname
+        }
+        if nc.is_empty() {
+            conn.carried_name = ""
+        } else if prev_carried.is_empty() && !prev_slot.is_empty() {
+            conn.carried_name = prev_name
+        }
+    }
+    recompute_anvil_output(mut conn)
+    sync_anvil_window(mut conn, pkt.window_id)
+}

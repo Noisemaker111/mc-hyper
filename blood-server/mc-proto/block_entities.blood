@@ -9,11 +9,15 @@ namespace mc_proto
 
 pub const CHEST_SLOT_COUNT: u64 = 27u64
 pub const FURNACE_SLOT_COUNT: u64 = 3u64
+pub const BREWING_SLOT_COUNT: u64 = 5u64 // 0..2 bottles, 3 ingredient, 4 blaze_powder fuel
 
 pub const CONTAINER_NONE: u8 = 0u8
 pub const CONTAINER_CRAFTING_TABLE: u8 = 1u8
 pub const CONTAINER_CHEST: u8 = 2u8
 pub const CONTAINER_FURNACE: u8 = 3u8
+pub const CONTAINER_MERCHANT: u8 = 4u8
+pub const CONTAINER_ANVIL: u8 = 5u8
+pub const CONTAINER_BREWING_STAND: u8 = 6u8
 
 @derive(Copy, Eq, Show)
 pub enum BlockEntityKind {
@@ -21,6 +25,7 @@ pub enum BlockEntityKind {
     Furnace,
     BlastFurnace,
     Smoker,
+    BrewingStand,
     Sign,
 }
 
@@ -30,6 +35,7 @@ pub fn block_entity_kind_id_str(kind: BlockEntityKind) -> str {
         .Furnace => "minecraft:furnace",
         .BlastFurnace => "minecraft:blast_furnace",
         .Smoker => "minecraft:smoker",
+        .BrewingStand => "minecraft:brewing_stand",
         .Sign => "minecraft:sign",
     }
 }
@@ -41,6 +47,7 @@ pub fn block_entity_kind_from_id_str(id: str) -> Option<BlockEntityKind> {
         "minecraft:furnace" => .Some(.Furnace),
         "minecraft:blast_furnace" => .Some(.BlastFurnace),
         "minecraft:smoker" => .Some(.Smoker),
+        "minecraft:brewing_stand" => .Some(.BrewingStand),
         "minecraft:sign" => .Some(.Sign),
         "minecraft:hanging_sign" => .Some(.Sign),
         _ => .None,
@@ -59,6 +66,9 @@ pub fn block_entity_kind_for_state(state_id: u16) -> Option<BlockEntityKind> {
     }
     if mc_world.is_smoker_state(state_id) {
         return .Some(.Smoker)
+    }
+    if mc_world.is_brewing_stand_state(state_id) {
+        return .Some(.BrewingStand)
     }
     if mc_world.is_sign_state(state_id) {
         return .Some(.Sign)
@@ -158,6 +168,7 @@ priv fn make_empty_be(pos: mc_world.BlockPos, kind: BlockEntityKind) -> LiveBloc
         .Furnace => FURNACE_SLOT_COUNT,
         .BlastFurnace => FURNACE_SLOT_COUNT,
         .Smoker => FURNACE_SLOT_COUNT,
+        .BrewingStand => BREWING_SLOT_COUNT,
         .Sign => 0u64,
     }
     let slots = Vec.with_capacity<ItemStack>(n_slots)
@@ -562,6 +573,72 @@ pub fn apply_furnace_click(
     nc
 }
 
+/// Builds the 41-slot wire array for `minecraft:brewing_stand` (`window_type = 11`):
+/// `0..=2` bottles, `3` ingredient, `4` blaze_powder fuel, `5..=31` main inv, `32..=40` hotbar.
+pub fn build_brewing_window_slots(brew_slots: [ItemStack], inv: [ItemStack]) -> Vec<ItemStack> {
+    let out = Vec.with_capacity<ItemStack>(41u64)
+    for i in 0u64..BREWING_SLOT_COUNT {
+        out.push(if i < brew_slots.len() { brew_slots[i] } else { ItemStack.empty() })
+    }
+    for i in 9u64..36u64 {
+        out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
+    }
+    for i in 0u64..9u64 {
+        out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
+    }
+    out
+}
+
+/// Applies one `ClickContainerC2S (0x0E)` click on a Brewing Stand window (`0..=4` stand, `5..=40` player).
+pub fn apply_brewing_click(
+    mut inv: Vec<ItemStack>,
+    mut bslots: Vec<ItemStack>,
+    carried: ItemStack,
+    slot: i16,
+    button: i8,
+    mode: i32,
+) -> ItemStack {
+    if slot < 0i16 {
+        return carried
+    }
+    let s: u64 = slot.to_u64()
+    if s < BREWING_SLOT_COUNT && s < bslots.len() {
+        if mode == 1 {
+            if !bslots[s].is_empty() {
+                let (added, _) = hotbar_add_item(mut inv, bslots[s].item_id, bslots[s].count)
+                bslots[s].count -= added
+                if bslots[s].count <= 0 {
+                    bslots[s] = ItemStack.empty()
+                }
+            }
+            return carried
+        }
+        let (nt, nc) = apply_slot_pickup_place(bslots[s], carried, button)
+        bslots[s] = nt
+        return nc
+    }
+    let inv_idx_opt: Option<u64> = if s >= 5u64 && s <= 31u64 {
+        .Some(s + 4u64) // 5..=31 -> 9..=35
+    } else if s >= 32u64 && s <= 40u64 {
+        .Some(s - 32u64) // 32..=40 -> 0..=8
+    } else {
+        .None
+    }
+    let .Some(inv_idx) = inv_idx_opt else { return carried }
+    if inv_idx >= inv.len() { return carried }
+    let (nt, nc) = apply_slot_pickup_place(inv[inv_idx], carried, button)
+    inv[inv_idx] = nt
+    nc
+}
+
+/// Sends live `ContainerSetDataS2C (0x14)` brewing stand properties (`0 = brew_time`, `1 = fuel`).
+pub fn sync_brewing_data(mut conn: ConnState, window_id: u8, be: LiveBlockEntity) {
+    let p0 = encode_container_set_data(window_id, 0i16, be.cook_time)
+    let p1 = encode_container_set_data(window_id, 1i16, be.burn_time)
+    send_packet(mut conn, S2C_CONTAINER_SET_DATA, p0.view_of())
+    send_packet(mut conn, S2C_CONTAINER_SET_DATA, p1.view_of())
+}
+
 /// Sends live `ContainerSetDataS2C (0x14)` furnace progress properties (0..=3) to `conn`.
 pub fn sync_furnace_data(mut conn: ConnState, window_id: u8, be: LiveBlockEntity) {
     let p0 = encode_container_set_data(window_id, 0i16, be.burn_time)
@@ -589,6 +666,85 @@ pub fn step_furnace_ticks(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u
             continue
         }
         let kind = host.block_entities.entries[i].kind
+        if kind == .BrewingStand {
+            // Refuel blaze_powder (slot 4 -> fuel = 20)
+            let b_changed = false
+            let b_items_changed = false
+            if host.block_entities.entries[i].burn_time <= 0i16
+                && host.block_entities.entries[i].slots[4].item_id == ITEM_BLAZE_POWDER
+                && host.block_entities.entries[i].slots[4].count > 0
+            {
+                host.block_entities.entries[i].burn_time = 20i16
+                host.block_entities.entries[i].slots[4].count -= 1
+                if host.block_entities.entries[i].slots[4].count <= 0 {
+                    host.block_entities.entries[i].slots[4] = ItemStack.empty()
+                }
+                b_changed = true
+                b_items_changed = true
+            }
+            let ing_id: i32 = host.block_entities.entries[i].slots[3].item_id
+            let valid_ing: bool = ing_id == ITEM_NETHER_WART || ing_id == ITEM_SUGAR || ing_id == ITEM_REDSTONE || ing_id == ITEM_GLOWSTONE
+            let any_bottle: bool = for bi in 0u64..3u64 {
+                let bid: i32 = host.block_entities.entries[i].slots[bi].item_id
+                if bid == ITEM_GLASS_BOTTLE || bid == ITEM_POTION { break true }
+            } else { false }
+
+            if valid_ing && any_bottle && host.block_entities.entries[i].burn_time > 0i16 {
+                active_count += 1u64
+                if host.block_entities.entries[i].cook_time <= 0i16 {
+                    host.block_entities.entries[i].cook_time = 400i16
+                    b_changed = true
+                } else {
+                    host.block_entities.entries[i].cook_time -= 1i16
+                    b_changed = true
+                    if host.block_entities.entries[i].cook_time == 0i16 {
+                        host.block_entities.entries[i].burn_time -= 1i16
+                        host.block_entities.entries[i].slots[3].count -= 1
+                        if host.block_entities.entries[i].slots[3].count <= 0 {
+                            host.block_entities.entries[i].slots[3] = ItemStack.empty()
+                        }
+                        for bi in 0u64..3u64 {
+                            let bid: i32 = host.block_entities.entries[i].slots[bi].item_id
+                            if bid == ITEM_GLASS_BOTTLE || bid == ITEM_POTION {
+                                host.block_entities.entries[i].slots[bi] = ItemStack { item_id: ITEM_POTION, count: 1 }
+                            }
+                        }
+                        b_items_changed = true
+                    }
+                }
+            } else if host.block_entities.entries[i].cook_time > 0i16 {
+                host.block_entities.entries[i].cook_time = 0i16
+                b_changed = true
+            }
+
+            let bpos = host.block_entities.entries[i].pos
+            if b_items_changed {
+                host.block_entities.entries[i].dirty_save = true
+                host.mark_chunk_dirty_save(bpos.chunk_pos())
+            }
+            if b_changed || b_items_changed {
+                for si in 0u64..slots.len() {
+                    if !slots[si].active || slots[si].conn.phase != ConnPhase.Play { continue }
+                    if slots[si].conn.open_window_id != 0u8
+                        && slots[si].conn.open_container_kind == CONTAINER_BREWING_STAND
+                        && slots[si].conn.open_container_pos == bpos
+                    {
+                        let wid: u8 = slots[si].conn.open_window_id
+                        sync_brewing_data(mut slots[si].conn, wid, host.block_entities.entries[i])
+                        if b_items_changed {
+                            slots[si].conn.inv_state_id += 1
+                            let wslots = build_brewing_window_slots(
+                                host.block_entities.entries[i].slots.view_of(),
+                                slots[si].conn.hotbar.view_of(),
+                            )
+                            let pkt = encode_container_set_content(wid, slots[si].conn.inv_state_id, wslots.view_of(), slots[si].conn.carried)
+                            send_packet(mut slots[si].conn, S2C_CONTAINER_SET_CONTENT, pkt.view_of())
+                        }
+                    }
+                }
+            }
+            continue
+        }
         if kind != .Furnace && kind != .BlastFurnace && kind != .Smoker {
             continue
         }
