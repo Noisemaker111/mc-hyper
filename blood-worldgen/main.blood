@@ -461,8 +461,27 @@ pub fn main() -> u8 {
             let dlabel: str = dimension_label(dim)
             write_line("VERIFY_WORLD dim=${dlabel} regions=${v.regions_checked} chunks=${v.chunks_decoded} nbt_bytes=${v.total_uncompressed_nbt_bytes} errors=${v.errors}")?
             return if v.errors == 0u64 { 0u8 } else { 2u8 }
+        } else if cmd == "audit-seams" {
+            let dir: str = "out_world"
+            let dim: Dimension = .Overworld
+            let i: u64 = 1u64
+            while i < args.len() {
+                if args[i] == "--dir" && i + 1u64 < args.len() {
+                    dir = args[i + 1u64].clone()
+                    i += 2u64
+                } else if args[i] == "--dimension" && i + 1u64 < args.len() {
+                    dim = parse_dimension(args[i + 1u64])
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+            }
+            let a = audit_world_seams_dim(dir, dim)?
+            let dlabel: str = dimension_label(dim)
+            write_line("AUDIT_SEAMS dim=${dlabel} regions=${a.regions_checked} chunks=${a.chunks_audited} seams=${a.seams_checked} sky_errors=${a.sky_seam_errors} block_errors=${a.block_seam_errors} decode_errors=${a.decode_errors}")?
+            return if a.sky_seam_errors == 0u64 && a.block_seam_errors == 0u64 && a.decode_errors == 0u64 { 0u8 } else { 2u8 }
         } else {
-            write_line("Usage: worldgen <bench|gen-world|verify> [--dimension overworld|nether|end] [options]")?
+            write_line("Usage: worldgen <bench|gen-world|verify|audit-seams> [--dimension overworld|nether|end] [options]")?
             return 1u8
         }
     } catch {

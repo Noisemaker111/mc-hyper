@@ -655,6 +655,16 @@ pub struct WorldVerifyReport {
     pub errors: u64
 }
 
+@derive(Copy, Eq, Show)
+pub struct SeamAuditReport {
+    pub regions_checked: u64
+    pub chunks_audited: u64
+    pub seams_checked: u64
+    pub sky_seam_errors: u64
+    pub block_seam_errors: u64
+    pub decode_errors: u64
+}
+
 priv struct RegionBuildSlot {
     priv rx: i32
     priv rz: i32
@@ -1433,5 +1443,525 @@ pub fn verify_world_mca_dim(world_dir: str, dim: Dimension) -> WorldVerifyReport
         chunks_decoded,
         total_uncompressed_nbt_bytes: total_uncomp,
         errors,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Voxel-by-Voxel Cross-Chunk Lighting Seam Auditor (Reads Actual Disk `.mca`)
+// ---------------------------------------------------------------------------
+
+/// Maps a `"minecraft:..."` block name from Anvil NBT `block_states.palette` directly
+/// to its Minecraft 1.21.1 light opacity (`0`, `1`, or `15`) for seam auditing.
+priv fn block_name_light_opacity(name: str) -> u8 {
+    match name {
+        "minecraft:air" | "minecraft:cave_air" | "minecraft:short_grass" | "minecraft:dandelion"
+        | "minecraft:poppy" | "minecraft:allium" | "minecraft:azure_bluet" | "minecraft:oxeye_daisy"
+        | "minecraft:cornflower" | "minecraft:sunflower" | "minecraft:pink_petals"
+        | "minecraft:dead_bush" | "minecraft:cactus" | "minecraft:lily_pad" | "minecraft:bamboo"
+        | "minecraft:torch" | "minecraft:soul_torch" | "minecraft:lantern" | "minecraft:soul_lantern"
+        | "minecraft:glass_pane" | "minecraft:magenta_stained_glass" | "minecraft:oak_fence"
+        | "minecraft:nether_brick_fence" | "minecraft:nether_wart" | "minecraft:dark_oak_fence"
+        | "minecraft:iron_bars" | "minecraft:chain" | "minecraft:wheat" | "minecraft:carrots"
+        | "minecraft:snow" | "minecraft:pointed_dripstone" | "minecraft:moss_carpet"
+        | "minecraft:azalea" | "minecraft:flowering_azalea" | "minecraft:cave_vines"
+        | "minecraft:cave_vines_plant" | "minecraft:spore_blossom" | "minecraft:big_dripleaf"
+        | "minecraft:sculk_vein" | "minecraft:sculk_sensor" | "minecraft:sculk_shrieker"
+        | "minecraft:amethyst_cluster" | "minecraft:crimson_fungus" | "minecraft:warped_fungus"
+        | "minecraft:weeping_vines" | "minecraft:twisting_vines" | "minecraft:fire"
+        | "minecraft:soul_fire" | "minecraft:stone_pressure_plate" | "minecraft:bell"
+        | "minecraft:oak_door" | "minecraft:iron_door" | "minecraft:rail" | "minecraft:chest"
+        | "minecraft:end_portal" | "minecraft:end_portal_frame" | "minecraft:end_rod"
+        | "minecraft:chorus_plant" | "minecraft:chorus_flower" | "minecraft:end_gateway"
+        | "minecraft:red_bed" | "minecraft:ladder" | "minecraft:oak_trapdoor"
+        | "minecraft:brewing_stand" | "minecraft:cauldron" | "minecraft:flower_pot"
+        | "minecraft:white_carpet" | "minecraft:gray_carpet" | "minecraft:red_carpet"
+        | "minecraft:black_carpet" | "minecraft:copper_grate" | "minecraft:waxed_copper_grate"
+        | "minecraft:waxed_oxidized_copper_grate" => 0u8,
+        "minecraft:water" | "minecraft:ice" | "minecraft:cobweb" | "minecraft:spawner"
+        | "minecraft:oak_leaves" | "minecraft:spruce_leaves" | "minecraft:birch_leaves"
+        | "minecraft:jungle_leaves" | "minecraft:acacia_leaves" | "minecraft:cherry_leaves"
+        | "minecraft:dark_oak_leaves" | "minecraft:mangrove_leaves" | "minecraft:mangrove_roots"
+        | "minecraft:seagrass" | "minecraft:kelp" | "minecraft:sea_pickle"
+        | "minecraft:powder_snow" | "minecraft:trial_spawner" | "minecraft:vault" => 1u8,
+        _ => 15u8,
+    }
+}
+
+priv struct BorderFacesChunk {
+    priv cx: i32
+    priv cz: i32
+    priv sec_cnt: u64
+    priv has_sky: bool
+    // 4 boundary faces (each `sec_cnt * 256` bytes, indexed by `y_rel * 16 + t`):
+    // `x0` (`lx=0, t=lz`), `x15` (`lx=15, t=lz`), `z0` (`lz=0, t=lx`), `z15` (`lz=15, t=lx`)
+    priv op_x0: Vec<u8>
+    priv op_x15: Vec<u8>
+    priv op_z0: Vec<u8>
+    priv op_z15: Vec<u8>
+    priv sky_x0: Vec<u8>
+    priv sky_x15: Vec<u8>
+    priv sky_z0: Vec<u8>
+    priv sky_z15: Vec<u8>
+    priv blk_x0: Vec<u8>
+    priv blk_x15: Vec<u8>
+    priv blk_z0: Vec<u8>
+    priv blk_z15: Vec<u8>
+}
+
+priv fn nbt_skip_payload(raw: [u8], tag: u8, mut pos: u64) -> bool {
+    let n: u64 = raw.len()
+    match tag {
+        1u8 => { if pos + 1u64 > n { return false }; pos += 1u64; true },
+        2u8 => { if pos + 2u64 > n { return false }; pos += 2u64; true },
+        3u8 | 5u8 => { if pos + 4u64 > n { return false }; pos += 4u64; true },
+        4u8 | 6u8 => { if pos + 8u64 > n { return false }; pos += 8u64; true },
+        7u8 => {
+            if pos + 4u64 > n { return false }
+            let cnt: u64 = std.bytes.load_u32_be(raw, pos).to_u64()
+            pos += 4u64
+            if pos + cnt > n { return false }
+            pos += cnt
+            true
+        },
+        8u8 => {
+            if pos + 2u64 > n { return false }
+            let sl: u64 = std.bytes.load_u16_be(raw, pos).to_u64()
+            pos += 2u64
+            if pos + sl > n { return false }
+            pos += sl
+            true
+        },
+        9u8 => {
+            if pos + 5u64 > n { return false }
+            let elem_t: u8 = raw[pos]
+            let cnt: u64 = std.bytes.load_u32_be(raw, pos + 1u64).to_u64()
+            pos += 5u64
+            for _ in 0u64..cnt {
+                if !nbt_skip_payload(raw, elem_t, mut pos) { return false }
+            }
+            true
+        },
+        10u8 => {
+            while pos < n {
+                let t: u8 = raw[pos]
+                pos += 1u64
+                if t == TAG_END { return true }
+                if pos + 2u64 > n { return false }
+                let kl: u64 = std.bytes.load_u16_be(raw, pos).to_u64()
+                pos += 2u64
+                if pos + kl > n { return false }
+                pos += kl
+                if !nbt_skip_payload(raw, t, mut pos) { return false }
+            }
+            false
+        },
+        11u8 => {
+            if pos + 4u64 > n { return false }
+            let cnt: u64 = std.bytes.load_u32_be(raw, pos).to_u64()
+            pos += 4u64
+            if pos + cnt * 4u64 > n { return false }
+            pos += cnt * 4u64
+            true
+        },
+        12u8 => {
+            if pos + 4u64 > n { return false }
+            let cnt: u64 = std.bytes.load_u32_be(raw, pos).to_u64()
+            pos += 4u64
+            if pos + cnt * 8u64 > n { return false }
+            pos += cnt * 8u64
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn nbt_read_str_slice(raw: [u8], mut pos: u64) -> Option<str> {
+    if pos + 2u64 > raw.len() { return .None }
+    let sl: u64 = std.bytes.load_u16_be(raw, pos).to_u64()
+    pos += 2u64
+    if pos + sl > raw.len() { return .None }
+    let s: str = std.text.from_utf8_slice(raw[pos..(pos + sl)]) catch {
+        Malformed { .. } => return .None,
+    }
+    pos += sl
+    .Some(s)
+}
+
+priv fn decode_chunk_border_faces(raw: [u8], sec_cnt: u64, min_sec_y: i32, has_sky: bool) -> Option<BorderFacesChunk> {
+    let n: u64 = raw.len()
+    if n < 4u64 || raw[0] != TAG_COMPOUND { return .None }
+    let root_name_len: u64 = std.bytes.load_u16_be(raw, 1u64).to_u64()
+    let pos: u64 = 3u64 + root_name_len
+    if pos > n { return .None }
+
+    let face_len: u64 = sec_cnt * 256u64
+    let cx: i32 = 0i32
+    let cz: i32 = 0i32
+    let op_x0: Vec<u8> = Vec.filled<u8>(face_len, 0u8)
+    let op_x15: Vec<u8> = Vec.filled<u8>(face_len, 0u8)
+    let op_z0: Vec<u8> = Vec.filled<u8>(face_len, 0u8)
+    let op_z15: Vec<u8> = Vec.filled<u8>(face_len, 0u8)
+    let sky_x0: Vec<u8> = Vec.filled<u8>(face_len, 0u8)
+    let sky_x15: Vec<u8> = Vec.filled<u8>(face_len, 0u8)
+    let sky_z0: Vec<u8> = Vec.filled<u8>(face_len, 0u8)
+    let sky_z15: Vec<u8> = Vec.filled<u8>(face_len, 0u8)
+    let blk_x0: Vec<u8> = Vec.filled<u8>(face_len, 0u8)
+    let blk_x15: Vec<u8> = Vec.filled<u8>(face_len, 0u8)
+    let blk_z0: Vec<u8> = Vec.filled<u8>(face_len, 0u8)
+    let blk_z15: Vec<u8> = Vec.filled<u8>(face_len, 0u8)
+
+    let pal_ops: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    let data_longs: Vec<u64> = Vec.with_capacity<u64>(512u64)
+
+    while pos < n {
+        let t: u8 = raw[pos]
+        pos += 1u64
+        if t == TAG_END { break }
+        let .Some(key) = nbt_read_str_slice(raw, mut pos) else { return .None }
+
+        if t == TAG_INT && key == "xPos" {
+            if pos + 4u64 > n { return .None }
+            cx = std.bytes.load_u32_be(raw, pos).to_i32()
+            pos += 4u64
+        } else if t == TAG_INT && key == "zPos" {
+            if pos + 4u64 > n { return .None }
+            cz = std.bytes.load_u32_be(raw, pos).to_i32()
+            pos += 4u64
+        } else if t == TAG_LIST && key == "sections" {
+            if pos + 5u64 > n { return .None }
+            let elem_t: u8 = raw[pos]
+            let cnt: u64 = std.bytes.load_u32_be(raw, pos + 1u64).to_u64()
+            pos += 5u64
+            if elem_t != TAG_COMPOUND { return .None }
+
+            for _ in 0u64..cnt {
+                let sy_i32: i32 = -128i32
+                pal_ops.clear()
+                data_longs.clear()
+                let has_blk_arr: bool = false
+                let blk_off: u64 = 0u64
+                let has_sky_arr: bool = false
+                let sky_off: u64 = 0u64
+
+                while pos < n {
+                    let st: u8 = raw[pos]
+                    pos += 1u64
+                    if st == TAG_END { break }
+                    let .Some(sk) = nbt_read_str_slice(raw, mut pos) else { return .None }
+                    if st == TAG_BYTE && sk == "Y" {
+                        if pos + 1u64 > n { return .None }
+                        sy_i32 = raw[pos].to_i8().to_i32()
+                        pos += 1u64
+                    } else if st == TAG_BYTE_ARRAY && sk == "BlockLight" {
+                        if pos + 4u64 > n { return .None }
+                        let blen: u64 = std.bytes.load_u32_be(raw, pos).to_u64()
+                        pos += 4u64
+                        if pos + blen > n { return .None }
+                        if blen == LIGHT_NIBBLE_BYTES {
+                            has_blk_arr = true
+                            blk_off = pos
+                        }
+                        pos += blen
+                    } else if st == TAG_BYTE_ARRAY && sk == "SkyLight" {
+                        if pos + 4u64 > n { return .None }
+                        let slen: u64 = std.bytes.load_u32_be(raw, pos).to_u64()
+                        pos += 4u64
+                        if pos + slen > n { return .None }
+                        if slen == LIGHT_NIBBLE_BYTES {
+                            has_sky_arr = true
+                            sky_off = pos
+                        }
+                        pos += slen
+                    } else if st == TAG_COMPOUND && sk == "block_states" {
+                        while pos < n {
+                            let bt: u8 = raw[pos]
+                            pos += 1u64
+                            if bt == TAG_END { break }
+                            let .Some(bk) = nbt_read_str_slice(raw, mut pos) else { return .None }
+                            if bt == TAG_LIST && bk == "palette" {
+                                if pos + 5u64 > n { return .None }
+                                let pt: u8 = raw[pos]
+                                let pcnt: u64 = std.bytes.load_u32_be(raw, pos + 1u64).to_u64()
+                                pos += 5u64
+                                if pt != TAG_COMPOUND { return .None }
+                                for _ in 0u64..pcnt {
+                                    let entry_op: u8 = 15u8
+                                    while pos < n {
+                                        let et: u8 = raw[pos]
+                                        pos += 1u64
+                                        if et == TAG_END { break }
+                                        let .Some(ek) = nbt_read_str_slice(raw, mut pos) else { return .None }
+                                        if et == TAG_STRING && ek == "Name" {
+                                            let .Some(bname) = nbt_read_str_slice(raw, mut pos) else { return .None }
+                                            entry_op = block_name_light_opacity(bname)
+                                        } else {
+                                            if !nbt_skip_payload(raw, et, mut pos) { return .None }
+                                        }
+                                    }
+                                    pal_ops.push(entry_op)
+                                }
+                            } else if bt == TAG_LONG_ARRAY && bk == "data" {
+                                if pos + 4u64 > n { return .None }
+                                let lcnt: u64 = std.bytes.load_u32_be(raw, pos).to_u64()
+                                pos += 4u64
+                                if pos + lcnt * 8u64 > n { return .None }
+                                for _ in 0u64..lcnt {
+                                    data_longs.push(std.bytes.load_u64_be(raw, pos))
+                                    pos += 8u64
+                                }
+                            } else {
+                                if !nbt_skip_payload(raw, bt, mut pos) { return .None }
+                            }
+                        }
+                    } else {
+                        if !nbt_skip_payload(raw, st, mut pos) { return .None }
+                    }
+                }
+
+                let si_rel: i32 = sy_i32 - min_sec_y
+                if si_rel >= 0i32 && si_rel.to_u64() < sec_cnt {
+                    let si_u: u64 = si_rel.to_u64()
+                    let bpe: u64 = block_bits_per_entry(pal_ops.len()).to_u64()
+                    let per_long: u64 = if bpe > 0u64 { 64u64 / bpe } else { 1u64 }
+                    let mask: u64 = if bpe > 0u64 { (1u64 << bpe) - 1u64 } else { 0u64 }
+
+                    for ly in 0u64..16u64 {
+                        let y_rel: u64 = (si_u << 4u64) | ly
+                        let f_base: u64 = y_rel << 4u64
+                        for t_coord in 0u64..16u64 {
+                            // 4 face coordinates: x0, x15, z0, z15
+                            let idx_x0: u64 = (ly << 8u64) | (t_coord << 4u64)
+                            let idx_x15: u64 = idx_x0 | 15u64
+                            let idx_z0: u64 = (ly << 8u64) | t_coord
+                            let idx_z15: u64 = (ly << 8u64) | 240u64 | t_coord
+
+                            let f_idx: u64 = f_base | t_coord
+                            if pal_ops.len() == 1u64 {
+                                let op0: u8 = pal_ops[0]
+                                op_x0[f_idx] = op0
+                                op_x15[f_idx] = op0
+                                op_z0[f_idx] = op0
+                                op_z15[f_idx] = op0
+                            } else if pal_ops.len() > 1u64 && bpe > 0u64 {
+                                let p_x0: u64 = (data_longs[idx_x0 / per_long] >> ((idx_x0 % per_long) * bpe)) & mask
+                                let p_x15: u64 = (data_longs[idx_x15 / per_long] >> ((idx_x15 % per_long) * bpe)) & mask
+                                let p_z0: u64 = (data_longs[idx_z0 / per_long] >> ((idx_z0 % per_long) * bpe)) & mask
+                                let p_z15: u64 = (data_longs[idx_z15 / per_long] >> ((idx_z15 % per_long) * bpe)) & mask
+                                op_x0[f_idx] = pal_ops[p_x0]
+                                op_x15[f_idx] = pal_ops[p_x15]
+                                op_z0[f_idx] = pal_ops[p_z0]
+                                op_z15[f_idx] = pal_ops[p_z15]
+                            }
+
+                            if has_blk_arr {
+                                let bnib = raw[blk_off..(blk_off + LIGHT_NIBBLE_BYTES)]
+                                blk_x0[f_idx] = read_light_nibble(bnib, idx_x0)
+                                blk_x15[f_idx] = read_light_nibble(bnib, idx_x15)
+                                blk_z0[f_idx] = read_light_nibble(bnib, idx_z0)
+                                blk_z15[f_idx] = read_light_nibble(bnib, idx_z15)
+                            }
+                            if has_sky && has_sky_arr {
+                                let snib = raw[sky_off..(sky_off + LIGHT_NIBBLE_BYTES)]
+                                sky_x0[f_idx] = read_light_nibble(snib, idx_x0)
+                                sky_x15[f_idx] = read_light_nibble(snib, idx_x15)
+                                sky_z0[f_idx] = read_light_nibble(snib, idx_z0)
+                                sky_z15[f_idx] = read_light_nibble(snib, idx_z15)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if !nbt_skip_payload(raw, t, mut pos) { return .None }
+        }
+    }
+
+    .Some(BorderFacesChunk {
+        cx,
+        cz,
+        sec_cnt,
+        has_sky,
+        op_x0: move op_x0,
+        op_x15: move op_x15,
+        op_z0: move op_z0,
+        op_z15: move op_z15,
+        sky_x0: move sky_x0,
+        sky_x15: move sky_x15,
+        sky_z0: move sky_z0,
+        sky_z15: move sky_z15,
+        blk_x0: move blk_x0,
+        blk_x15: move blk_x15,
+        blk_z0: move blk_z0,
+        blk_z15: move blk_z15,
+    })
+}
+
+priv fn count_face_seam_errors(
+    l_a: [u8],
+    op_a: [u8],
+    l_b: [u8],
+    op_b: [u8],
+) -> u64 {
+    let errs: u64 = 0u64
+    let len: u64 = l_a.len()
+    for i in 0u64..len {
+        let la: u8 = l_a[i]
+        let lb: u8 = l_b[i]
+        let oa: u8 = op_a[i]
+        let ob: u8 = op_b[i]
+        if ob < 15u8 {
+            let att: u8 = if ob > 1u8 { ob } else { 1u8 }
+            if la > att && lb < la - att {
+                errs += 1u64
+            }
+        }
+        if oa < 15u8 {
+            let att: u8 = if oa > 1u8 { oa } else { 1u8 }
+            if lb > att && la < lb - att {
+                errs += 1u64
+            }
+        }
+    }
+    errs
+}
+
+/// Performs a complete voxel-by-voxel cross-chunk `SkyLight` and `BlockLight` seam audit
+/// directly over every `.mca` file on disk in `<world_dir>` for `dim`.
+pub fn audit_world_seams_dim(world_dir: str, dim: Dimension) -> SeamAuditReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let region_dir: str = dimension_region_dir(world_dir, dim)
+    let entries = std.sys.Fs.list(region_dir)?
+
+    let sec_cnt: u64 = match dim {
+        .Overworld => SECTIONS_PER_CHUNK,
+        .Nether => NETHER_SECTIONS,
+        .End => END_SECTIONS,
+    }
+    let min_sec_y: i32 = match dim {
+        .Overworld => -4i32,
+        .Nether => 0i32,
+        .End => 0i32,
+    }
+    let has_sky: bool = match dim {
+        .Overworld => true,
+        .Nether => false,
+        .End => false,
+    }
+
+    let regions_checked: u64 = 0u64
+    let decode_errors: u64 = 0u64
+    let chunks: Vec<BorderFacesChunk> = []
+    let index_map: Map<i64, u64> = Map.new()
+    let inflate_scratch = std.compress.deflate.InflateScratch.new()
+    let raw_buf: Vec<u8> = Vec.with_capacity_u8(131_072u64)
+
+    for i in 0u64..entries.len() {
+        let name: str = entries[i].name
+        if !name.ends_with(".mca") { continue }
+        regions_checked += 1u64
+        let fpath: str = std.path.join(region_dir, name)
+        let bytes: Vec<u8> = std.sys.Fs.read(fpath)?
+        let raw_view: [u8] = bytes.view_of()
+        if raw_view.len() < HEADER_BYTES || (raw_view.len() % SECTOR_BYTES) != 0u64 {
+            decode_errors += 1u64
+            continue
+        }
+        for slot in 0u64..CHUNK_SLOTS {
+            let off: u64 = slot * 4u64
+            let sector_off: u32 = std.bytes.load_u24_be(raw_view, off)
+            let sector_cnt: u8 = raw_view[off + 3u64]
+            if sector_off == 0u32 && sector_cnt == 0u8 { continue }
+            if sector_off < 2u32 || sector_cnt == 0u8 {
+                decode_errors += 1u64
+                continue
+            }
+            let start: u64 = sector_off.to_u64() * SECTOR_BYTES
+            let cap: u64 = sector_cnt.to_u64() * SECTOR_BYTES
+            if start + cap > raw_view.len() || cap < 5u64 {
+                decode_errors += 1u64
+                continue
+            }
+            let plen: u64 = std.bytes.load_u32_be(raw_view, start).to_u64()
+            let comp: u8 = raw_view[start + 4u64]
+            if plen <= 1u64 || plen + 4u64 > cap || comp != COMPRESSION_ZLIB {
+                decode_errors += 1u64
+                continue
+            }
+            let payload: [u8] = raw_view[(start + 5u64)..(start + 4u64 + plen)]
+            raw_buf.clear()
+            let opts = std.compress.deflate.Options { max_out: 16_777_216u64 }
+            let inf = try std.compress.deflate.inflate_zlib_with_scratch_into(payload, opts, mut inflate_scratch, mut raw_buf)
+            match inf {
+                .Err(_) => { decode_errors += 1u64 },
+                .Ok(written) => {
+                    match decode_chunk_border_faces(raw_buf.view_of()[0u64..written], sec_cnt, min_sec_y, has_sky) {
+                        .None => { decode_errors += 1u64 },
+                        .Some(fc) => {
+                            let key: i64 = (fc.cx.to_u32().to_u64() << 32u64 | fc.cz.to_u32().to_u64()).to_i64()
+                            let idx: u64 = chunks.len()
+                            index_map.insert(key, idx)
+                            chunks.push(move fc)
+                        },
+                    }
+                },
+            }
+        }
+    }
+
+    let seams_checked: u64 = 0u64
+    let sky_seam_errors: u64 = 0u64
+    let block_seam_errors: u64 = 0u64
+
+    for i in 0u64..chunks.len() {
+        let cx: i32 = chunks[i].cx
+        let cz: i32 = chunks[i].cz
+
+        // +X neighbor `(cx + 1, cz)`
+        let k_east: i64 = (((cx + 1i32).to_u32().to_u64() << 32u64) | cz.to_u32().to_u64()).to_i64()
+        if index_map.lookup(k_east) is .Some(j) {
+            seams_checked += 1u64
+            block_seam_errors += count_face_seam_errors(
+                chunks[i].blk_x15.view_of(),
+                chunks[i].op_x15.view_of(),
+                chunks[j].blk_x0.view_of(),
+                chunks[j].op_x0.view_of(),
+            )
+            if has_sky {
+                sky_seam_errors += count_face_seam_errors(
+                    chunks[i].sky_x15.view_of(),
+                    chunks[i].op_x15.view_of(),
+                    chunks[j].sky_x0.view_of(),
+                    chunks[j].op_x0.view_of(),
+                )
+            }
+        }
+
+        // +Z neighbor `(cx, cz + 1)`
+        let k_south: i64 = ((cx.to_u32().to_u64() << 32u64) | (cz + 1i32).to_u32().to_u64()).to_i64()
+        if index_map.lookup(k_south) is .Some(j) {
+            seams_checked += 1u64
+            block_seam_errors += count_face_seam_errors(
+                chunks[i].blk_z15.view_of(),
+                chunks[i].op_z15.view_of(),
+                chunks[j].blk_z0.view_of(),
+                chunks[j].op_z0.view_of(),
+            )
+            if has_sky {
+                sky_seam_errors += count_face_seam_errors(
+                    chunks[i].sky_z15.view_of(),
+                    chunks[i].op_z15.view_of(),
+                    chunks[j].sky_z0.view_of(),
+                    chunks[j].op_z0.view_of(),
+                )
+            }
+        }
+    }
+
+    SeamAuditReport {
+        regions_checked,
+        chunks_audited: chunks.len(),
+        seams_checked,
+        sky_seam_errors,
+        block_seam_errors,
+        decode_errors,
     }
 }

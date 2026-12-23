@@ -18,6 +18,22 @@
 /// - Mineshafts (`spacing=12, sep=4, salt=29482711`): underground oak/dark-oak plank support
 ///   tunnels with `rail` tracks, `torch`es, `chain`s, cave-spider `cobweb`s + `spawner`, and
 ///   abandoned mineshaft loot chests.
+/// - Ocean Monuments (`spacing=32, sep=5, salt=10387313`): Deep Ocean prismarine pyramid,
+///   arches, sea_lanterns (light 15), wet_sponge room, and 2x2x2 gold block core.
+/// - Ancient Cities (`spacing=24, sep=8, salt=20083232`): Deep Dark `y=-51` deepslate brick
+///   corridors, gray wool paths, soul_lanterns, sculk shriekers/sensors, 50-block
+///   reinforced_deepslate central frame, and 4 `ancient_city` loot chests.
+/// - Trial Chambers (`spacing=34, sep=12, salt=94251327`): underground `y=-30..-10` copper/tuff
+///   chambers with oxidized/waxed copper bulbs (light 15), tuff brick corridors, trial spawners,
+///   vaults, and 4 `minecraft:chests/trial_chambers/reward` loot chests.
+/// - Woodland Mansions (`spacing=80, sep=20, salt=10387319`): Dark Forest 3-story dark oak &
+///   cobblestone mansion, red/white/gray carpet corridors, library, torches/lanterns, and
+///   4 `minecraft:chests/woodland_mansion` loot chests.
+/// - Igloos (`spacing=32, sep=8, salt=14357618`): Snowy Plains/Taiga/Slopes snow dome with ice
+///   windows + hidden oak_trapdoor ladder shaft to stone-brick basement with brewing_stand,
+///   cauldron, iron_bars, and `minecraft:chests/igloo_chest`.
+/// - Swamp Huts (`spacing=32, sep=8, salt=14357620`): Swamp/Mangrove Swamp spruce cabin on oak
+///   log stilts with cauldron, crafting_table, flower_pot, and torch.
 namespace worldgen
 
 pub const VILLAGE_SPACING: i32 = 34i32
@@ -47,6 +63,22 @@ pub const OCEAN_MONUMENT_SALT: i64 = 10387313i64
 pub const ANCIENT_CITY_SPACING: i32 = 24i32
 pub const ANCIENT_CITY_SEPARATION: i32 = 8i32
 pub const ANCIENT_CITY_SALT: i64 = 20083232i64
+
+pub const TRIAL_CHAMBERS_SPACING: i32 = 34i32
+pub const TRIAL_CHAMBERS_SEPARATION: i32 = 12i32
+pub const TRIAL_CHAMBERS_SALT: i64 = 94251327i64
+
+pub const WOODLAND_MANSION_SPACING: i32 = 80i32
+pub const WOODLAND_MANSION_SEPARATION: i32 = 20i32
+pub const WOODLAND_MANSION_SALT: i64 = 10387319i64
+
+pub const IGLOO_SPACING: i32 = 32i32
+pub const IGLOO_SEPARATION: i32 = 8i32
+pub const IGLOO_SALT: i64 = 14357618i64
+
+pub const SWAMP_HUT_SPACING: i32 = 32i32
+pub const SWAMP_HUT_SEPARATION: i32 = 8i32
+pub const SWAMP_HUT_SALT: i64 = 14357620i64
 
 pub const STRONGHOLD_RING_DISTANCE: i32 = 32i32
 pub const STRONGHOLD_RING_COUNT: u64 = 8u64
@@ -1442,6 +1474,691 @@ priv fn place_ancient_city(
 }
 
 // ---------------------------------------------------------------------------
+// 9. Trial Chambers (Underground y=-30..-10 Copper/Tuff Chambers, Bulbs, Spawners, Vaults)
+// ---------------------------------------------------------------------------
+
+/// Deterministic Trial Chambers masonry helper blending tuff bricks and chiseled tuff.
+@inline(always)
+priv fn trial_tuff_wall(seed: i64, wx: i32, wy: i32, wz: i32) -> u16 {
+    let h: u64 = pos_hash_10(seed, wx, wy, wz)
+    if h < 720u64 {
+        BLOCK_TUFF_BRICKS
+    } else if h < 900u64 {
+        BLOCK_POLISHED_TUFF
+    } else {
+        BLOCK_TUFF
+    }
+}
+
+/// Stamps a multi-chunk Vanilla 1.21.1 Trial Chamber underground (`y = -30..-10`):
+/// - Central `17x15x17` copper/tuff combat atrium with elevated catwalks, oxidized & waxed
+///   copper bulbs (light 15), 4 `trial_spawner`s, and 2 `vault`s
+/// - Four radiating tuff-brick corridors (`-22..=22`) with copper grates & bulb ceiling lamps
+/// - East & West reward vault rooms with additional `trial_spawner`s, `vault`s, and
+///   4 `minecraft:chests/trial_chambers/reward` `LootTable` chests.
+priv fn place_trial_chamber(
+    router: OverworldNoiseRouter,
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    ax: i32,
+    ay: i32,
+    az: i32,
+) {
+    // Fast overall AABB reject (`ax-22..=ax+22, az-22..=az+22`).
+    if ax + 22i32 < base_wx || ax - 22i32 >= base_wx + 16i32 || az + 22i32 < base_wz || az - 22i32 >= base_wz + 16i32 {
+        return
+    }
+    let seed: i64 = router.seed
+
+    // 1. Central Copper/Tuff Combat Atrium (`dx, dz in -8..=8, dy in 0..=14`, spans `y = -28..-11`).
+    if ax + 8i32 >= base_wx && ax - 8i32 < base_wx + 16i32 && az + 8i32 >= base_wz && az - 8i32 < base_wz + 16i32 {
+        for dy in 0i32..=14i32 {
+            for dx in -8i32..=8i32 {
+                let wx: i32 = ax + dx
+                if wx < base_wx || wx >= base_wx + 16i32 { continue }
+                for dz in -8i32..=8i32 {
+                    let wz: i32 = az + dz
+                    if wz < base_wz || wz >= base_wz + 16i32 { continue }
+                    let adx: i32 = abs_i32(dx)
+                    let adz: i32 = abs_i32(dz)
+                    let edge_x: bool = adx == 8i32
+                    let edge_z: bool = adz == 8i32
+                    let on_wall: bool = edge_x || edge_z
+
+                    let blk: u16 = if dy == 0i32 {
+                        if adx <= 1i32 || adz <= 1i32 {
+                            BLOCK_WAXED_CUT_COPPER
+                        } else if ((dx + dz) & 3i32) == 0i32 {
+                            BLOCK_WAXED_OXIDIZED_COPPER_GRATE
+                        } else if ((dx + dz) & 1i32) == 0i32 {
+                            BLOCK_TUFF_BRICKS
+                        } else {
+                            BLOCK_POLISHED_TUFF
+                        }
+                    } else if dy == 14i32 {
+                        if (adx == 4i32 && adz == 4i32) || (dx == 0i32 && dz == 0i32) {
+                            BLOCK_WAXED_COPPER_BULB
+                        } else if (adx == 4i32 && dz == 0i32) || (dx == 0i32 && adz == 4i32) {
+                            BLOCK_WAXED_OXIDIZED_COPPER_BULB
+                        } else if adx == 4i32 || adz == 4i32 {
+                            BLOCK_WAXED_OXIDIZED_COPPER
+                        } else {
+                            BLOCK_TUFF_BRICKS
+                        }
+                    } else if on_wall {
+                        // Cardinal doorways into the 4 tuff-brick corridors (`dy = 1..4, coord in -1..=1`).
+                        let is_door: bool = dy >= 1i32 && dy <= 4i32 && ((edge_x && adz <= 1i32) || (edge_z && adx <= 1i32))
+                        if is_door {
+                            BLOCK_AIR
+                        } else if dy == 3i32 && ((edge_x && adz == 4i32) || (edge_z && adx == 4i32)) {
+                            BLOCK_WAXED_COPPER_BULB
+                        } else if dy == 9i32 && ((edge_x && adz == 4i32) || (edge_z && adx == 4i32)) {
+                            BLOCK_WAXED_OXIDIZED_COPPER_BULB
+                        } else if dy == 1i32 || dy == 6i32 || dy == 13i32 {
+                            BLOCK_CHISELED_TUFF_BRICKS
+                        } else if dy == 7i32 {
+                            BLOCK_WAXED_OXIDIZED_CUT_COPPER
+                        } else if adx == 8i32 && adz == 8i32 {
+                            BLOCK_WAXED_COPPER_BLOCK
+                        } else {
+                            trial_tuff_wall(seed, wx, ay + dy, wz)
+                        }
+                    } else if dy == 6i32 && (adx == 7i32 || adz == 7i32 || (adx == 6i32 && adz >= 4i32) || (adz == 6i32 && adx >= 4i32)) {
+                        // Elevated copper catwalk gallery around the atrium perimeter.
+                        if ((dx + dz) & 1i32) == 0i32 {
+                            BLOCK_WAXED_CUT_COPPER
+                        } else {
+                            BLOCK_WAXED_OXIDIZED_COPPER_GRATE
+                        }
+                    } else if adx == 5i32 && adz == 5i32 && dy <= 13i32 {
+                        // Four interior copper/tuff structural pillars.
+                        if dy == 1i32 || dy == 6i32 || dy == 13i32 {
+                            BLOCK_WAXED_CHISELED_COPPER
+                        } else if dy == 10i32 {
+                            BLOCK_WAXED_COPPER_BULB
+                        } else {
+                            BLOCK_POLISHED_TUFF
+                        }
+                    } else {
+                        BLOCK_AIR
+                    }
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, blk)
+                }
+            }
+        }
+
+        // Solid subfloor beneath copper grates (`dy = -1`, still >= -29).
+        for dx in -8i32..=8i32 {
+            let wx: i32 = ax + dx
+            if wx < base_wx || wx >= base_wx + 16i32 { continue }
+            for dz in -8i32..=8i32 {
+                let wz: i32 = az + dz
+                if wz < base_wz || wz >= base_wz + 16i32 { continue }
+                set_struct_block(mut scratch, base_wx, base_wz, wx, ay - 1i32, wz, BLOCK_TUFF)
+            }
+        }
+
+        // 4 Trial Spawners on chiseled tuff brick pedestals in the combat atrium.
+        let sp_dx: [i32; 4] = [-3i32, 3i32, -3i32, 3i32]
+        let sp_dz: [i32; 4] = [-3i32, -3i32, 3i32, 3i32]
+        for si in 0u64..4u64 {
+            let sx: i32 = ax + sp_dx[si]
+            let sz: i32 = az + sp_dz[si]
+            set_struct_block(mut scratch, base_wx, base_wz, sx, ay + 1i32, sz, BLOCK_CHISELED_TUFF_BRICKS)
+            set_struct_be_block(mut scratch, base_wx, base_wz, sx, ay + 2i32, sz, BLOCK_TRIAL_SPAWNER, BE_TRIAL_SPAWNER)
+        }
+
+        // 2 Trial Vaults framed in oxidized chiseled copper alcoves on the N/S atrium sides.
+        set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 1i32, az - 6i32, BLOCK_WAXED_OXIDIZED_CHISELED_COPPER)
+        set_struct_be_block(mut scratch, base_wx, base_wz, ax, ay + 2i32, az - 6i32, BLOCK_VAULT, BE_VAULT)
+        set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 1i32, az + 6i32, BLOCK_WAXED_OXIDIZED_CHISELED_COPPER)
+        set_struct_be_block(mut scratch, base_wx, base_wz, ax, ay + 2i32, az + 6i32, BLOCK_VAULT, BE_VAULT)
+
+        // Hanging central copper bulb lantern fixture (`light = 15`).
+        set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 13i32, az, BLOCK_CHAIN)
+        set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 12i32, az, BLOCK_WAXED_COPPER_BULB)
+    }
+
+    // 2. East-West Tuff Brick Corridors (`dx in -20..-9` and `9..=20`, `dz in -2..=2, dy in 0..=6`).
+    if az + 2i32 >= base_wz && az - 2i32 < base_wz + 16i32 {
+        for dx in -20i32..=20i32 {
+            if abs_i32(dx) <= 8i32 { continue }
+            let wx: i32 = ax + dx
+            if wx < base_wx || wx >= base_wx + 16i32 { continue }
+            for dz in -2i32..=2i32 {
+                let wz: i32 = az + dz
+                if wz < base_wz || wz >= base_wz + 16i32 { continue }
+                let wall_z: bool = abs_i32(dz) == 2i32
+                for dy in 0i32..=6i32 {
+                    let blk: u16 = if dy == 0i32 {
+                        if dz == 0i32 { BLOCK_WAXED_CUT_COPPER } else { BLOCK_POLISHED_TUFF }
+                    } else if dy == 6i32 {
+                        if dz == 0i32 && (abs_i32(dx) == 12i32 || abs_i32(dx) == 16i32) {
+                            if abs_i32(dx) == 12i32 { BLOCK_WAXED_COPPER_BULB } else { BLOCK_WAXED_OXIDIZED_COPPER_BULB }
+                        } else {
+                            BLOCK_TUFF_BRICKS
+                        }
+                    } else if wall_z {
+                        if dy == 3i32 && ((dx & 3i32) == 0i32) {
+                            BLOCK_WAXED_OXIDIZED_COPPER_GRATE
+                        } else if (dx & 3i32) == 0i32 {
+                            BLOCK_CHISELED_TUFF
+                        } else {
+                            trial_tuff_wall(seed, wx, ay + dy, wz)
+                        }
+                    } else {
+                        BLOCK_AIR
+                    }
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, blk)
+                }
+            }
+        }
+    }
+
+    // 3. North-South Tuff Brick Corridors (`dz in -20..-9` and `9..=20`, `dx in -2..=2, dy in 0..=6`).
+    if ax + 2i32 >= base_wx && ax - 2i32 < base_wx + 16i32 {
+        for dz in -20i32..=20i32 {
+            if abs_i32(dz) <= 8i32 { continue }
+            let wz: i32 = az + dz
+            if wz < base_wz || wz >= base_wz + 16i32 { continue }
+            for dx in -2i32..=2i32 {
+                let wx: i32 = ax + dx
+                if wx < base_wx || wx >= base_wx + 16i32 { continue }
+                let wall_x: bool = abs_i32(dx) == 2i32
+                for dy in 0i32..=6i32 {
+                    let blk: u16 = if dy == 0i32 {
+                        if dx == 0i32 { BLOCK_WAXED_CUT_COPPER } else { BLOCK_POLISHED_TUFF }
+                    } else if dy == 6i32 {
+                        if dx == 0i32 && (abs_i32(dz) == 12i32 || abs_i32(dz) == 16i32) {
+                            if abs_i32(dz) == 12i32 { BLOCK_WAXED_COPPER_BULB } else { BLOCK_WAXED_OXIDIZED_COPPER_BULB }
+                        } else {
+                            BLOCK_TUFF_BRICKS
+                        }
+                    } else if wall_x {
+                        if dy == 3i32 && ((dz & 3i32) == 0i32) {
+                            BLOCK_WAXED_COPPER_GRATE
+                        } else if (dz & 3i32) == 0i32 {
+                            BLOCK_CHISELED_TUFF
+                        } else {
+                            trial_tuff_wall(seed, wx, ay + dy, wz)
+                        }
+                    } else {
+                        BLOCK_AIR
+                    }
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, blk)
+                }
+            }
+        }
+    }
+
+    // 4. East & West Trial Vault Reward Chambers (`dx in 16..=22` and `-22..=-16`, `dz in -4..=4, dy in 0..=7`).
+    for side in 0i32..2i32 {
+        let rx0: i32 = if side == 0i32 { ax - 22i32 } else { ax + 16i32 }
+        let rx1: i32 = rx0 + 6i32
+        if rx1 < base_wx || rx0 >= base_wx + 16i32 || az + 4i32 < base_wz || az - 4i32 >= base_wz + 16i32 {
+            continue
+        }
+        for dx in 0i32..=6i32 {
+            let wx: i32 = rx0 + dx
+            if wx < base_wx || wx >= base_wx + 16i32 { continue }
+            for dz in -4i32..=4i32 {
+                let wz: i32 = az + dz
+                if wz < base_wz || wz >= base_wz + 16i32 { continue }
+                let on_x: bool = dx == 0i32 || dx == 6i32
+                let on_z: bool = abs_i32(dz) == 4i32
+                let entry_x: bool = (side == 0i32 && dx == 6i32) || (side == 1i32 && dx == 0i32)
+                for dy in 0i32..=7i32 {
+                    let blk: u16 = if dy == 0i32 {
+                        if abs_i32(dz) <= 1i32 { BLOCK_WAXED_OXIDIZED_CUT_COPPER } else { BLOCK_TUFF_BRICKS }
+                    } else if dy == 7i32 {
+                        if dx == 3i32 && dz == 0i32 {
+                            BLOCK_WAXED_OXIDIZED_COPPER_BULB
+                        } else {
+                            BLOCK_TUFF_BRICKS
+                        }
+                    } else if on_x || on_z {
+                        if entry_x && abs_i32(dz) <= 1i32 && dy >= 1i32 && dy <= 4i32 {
+                            BLOCK_AIR
+                        } else if dy == 4i32 && dx == 3i32 && on_z {
+                            BLOCK_WAXED_COPPER_BULB
+                        } else if dy == 1i32 || dy == 6i32 {
+                            BLOCK_CHISELED_TUFF_BRICKS
+                        } else {
+                            BLOCK_TUFF_BRICKS
+                        }
+                    } else {
+                        BLOCK_AIR
+                    }
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, blk)
+                }
+            }
+        }
+        let cx_mid: i32 = rx0 + 3i32
+        let far_x: i32 = if side == 0i32 { rx0 + 1i32 } else { rx0 + 5i32 }
+        set_struct_be_block(mut scratch, base_wx, base_wz, cx_mid, ay + 1i32, az, BLOCK_TRIAL_SPAWNER, BE_TRIAL_SPAWNER)
+        set_struct_be_block(mut scratch, base_wx, base_wz, far_x, ay + 1i32, az, BLOCK_VAULT, BE_VAULT)
+        let ls1: i64 = mth_get_seed(far_x, ay + 1i32, az - 2i32) ^ seed
+        let ls2: i64 = mth_get_seed(far_x, ay + 1i32, az + 2i32) ^ seed
+        set_struct_chest(mut scratch, base_wx, base_wz, far_x, ay + 1i32, az - 2i32, LOOT_TRIAL_CHAMBERS_REWARD, ls1)
+        set_struct_chest(mut scratch, base_wx, base_wz, far_x, ay + 1i32, az + 2i32, LOOT_TRIAL_CHAMBERS_REWARD, ls2)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Woodland Mansion (Dark Forest Multi-Story Dark Oak & Cobblestone Rooms)
+// ---------------------------------------------------------------------------
+
+/// Stamps a multi-chunk 3-story Dark Forest Woodland Mansion (`33x27`, `dy = 0..24`):
+/// - Deep cobblestone foundation & basement plinth so hills never leave floating edges
+/// - Dark oak plank & log exterior with tall glass windows and cobblestone trim
+/// - Grand red/white/gray carpet corridors, library bookshelves, dining hall, stairwell,
+///   torches & hanging lanterns, and 4 `minecraft:chests/woodland_mansion` loot chests.
+priv fn place_woodland_mansion(
+    router: OverworldNoiseRouter,
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    ax: i32,
+    ay: i32,
+    az: i32,
+) {
+    // Fast AABB reject (`ax-16..=ax+16, az-14..=az+13`).
+    if ax + 16i32 < base_wx || ax - 16i32 >= base_wx + 16i32 || az + 13i32 < base_wz || az - 14i32 >= base_wz + 16i32 {
+        return
+    }
+    let seed: i64 = router.seed
+
+    // 1. Stories 1 & 2 (`dx in -16..=16, dz in -13..=13, dy in 0..=12`).
+    for dx in -16i32..=16i32 {
+        let wx: i32 = ax + dx
+        if wx < base_wx || wx >= base_wx + 16i32 { continue }
+        for dz in -13i32..=13i32 {
+            let wz: i32 = az + dz
+            if wz < base_wz || wz >= base_wz + 16i32 { continue }
+            let adx: i32 = abs_i32(dx)
+            let adz: i32 = abs_i32(dz)
+            let ext_x: bool = adx == 16i32
+            let ext_z: bool = adz == 13i32
+            let on_ext: bool = ext_x || ext_z
+
+            // Ground foundation & cobblestone base.
+            set_struct_block(mut scratch, base_wx, base_wz, wx, ay, wz, BLOCK_COBBLESTONE)
+            fill_foundation_down(mut scratch, base_wx, base_wz, wx, ay - 1i32, wz, BLOCK_COBBLESTONE, 14i32)
+
+            for dy in 1i32..=12i32 {
+                let story2: bool = dy >= 7i32
+                let local_y: i32 = if story2 { dy - 6i32 } else { dy }
+                let blk: u16 = if dy == 6i32 || dy == 12i32 {
+                    // Story ceilings / upper floors (`birch_planks` & `dark_oak_planks` border).
+                    if on_ext {
+                        BLOCK_DARK_OAK_LOG
+                    } else if dy == 6i32 && dx >= -1i32 && dx <= 1i32 && dz >= 5i32 && dz <= 9i32 {
+                        // Stairwell opening between Story 1 and Story 2.
+                        BLOCK_AIR
+                    } else {
+                        BLOCK_BIRCH_PLANKS
+                    }
+                } else if on_ext {
+                    // Grand front entrance doorway on `-Z` face (`dz == -13, dx in -2..=2, dy = 1..4`).
+                    if dz == -13i32 && adx <= 2i32 && dy <= 4i32 {
+                        if adx == 2i32 { BLOCK_DARK_OAK_LOG } else { BLOCK_AIR }
+                    } else if (ext_x && ext_z) || (ext_x && (adz == 4i32 || adz == 9i32)) || (ext_z && (adx == 4i32 || adx == 10i32)) {
+                        BLOCK_DARK_OAK_LOG
+                    } else if dy <= 2i32 {
+                        BLOCK_COBBLESTONE
+                    } else if (local_y == 3i32 || local_y == 4i32) && ((ext_x && (adz == 2i32 || adz == 6i32 || adz == 11i32)) || (ext_z && (adx == 2i32 || adx == 7i32 || adx == 13i32))) {
+                        BLOCK_GLASS_PANE
+                    } else {
+                        BLOCK_DARK_OAK_PLANKS
+                    }
+                } else {
+                    // Interior room partition walls with wide arched doorways into central corridors.
+                    let part_x: bool = adx == 6i32 && adz > 2i32
+                    let part_z: bool = adz == 4i32 && adx > 2i32 && adx != 11i32
+                    if (part_x || part_z) && !(local_y <= 3i32 && ((part_x && (adz == 8i32 || adz == 9i32)) || (part_z && (adx == 10i32 || adx == 12i32)))) {
+                        if local_y == 1i32 { BLOCK_COBBLESTONE } else { BLOCK_DARK_OAK_PLANKS }
+                    } else if local_y == 1i32 && (adz <= 2i32 || adx <= 2i32) {
+                        // Grand carpet corridors on Story 1 (`dy=1`) and Story 2 (`dy=7`).
+                        if adz <= 1i32 && adx <= 14i32 {
+                            if dz == 0i32 { BLOCK_RED_CARPET } else { BLOCK_WHITE_CARPET }
+                        } else if adx <= 1i32 && adz <= 11i32 {
+                            if dx == 0i32 { BLOCK_RED_CARPET } else { BLOCK_GRAY_CARPET }
+                        } else {
+                            BLOCK_AIR
+                        }
+                    } else {
+                        BLOCK_AIR
+                    }
+                }
+                set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, blk)
+            }
+        }
+    }
+
+    // 2. Story 3 Upper Gallery (`dx in -12..=12, dz in -9..=9, dy in 13..=18`) + Pitched Dark Oak Roof (`dy in 19..=24`).
+    for dx in -16i32..=16i32 {
+        let wx: i32 = ax + dx
+        if wx < base_wx || wx >= base_wx + 16i32 { continue }
+        for dz in -13i32..=13i32 {
+            let wz: i32 = az + dz
+            if wz < base_wz || wz >= base_wz + 16i32 { continue }
+            let adx: i32 = abs_i32(dx)
+            let adz: i32 = abs_i32(dz)
+
+            if adx <= 12i32 && adz <= 9i32 {
+                let on_x3: bool = adx == 12i32
+                let on_z3: bool = adz == 9i32
+                for dy in 13i32..=18i32 {
+                    let blk: u16 = if dy == 18i32 {
+                        if on_x3 || on_z3 { BLOCK_DARK_OAK_LOG } else { BLOCK_OAK_PLANKS }
+                    } else if on_x3 || on_z3 {
+                        if (on_x3 && on_z3) || (on_x3 && adz == 4i32) || (on_z3 && adx == 6i32) {
+                            BLOCK_DARK_OAK_LOG
+                        } else if (dy == 15i32 || dy == 16i32) && ((on_x3 && adz == 0i32) || (on_z3 && (adx == 3i32 || adx == 9i32))) {
+                            BLOCK_GLASS_PANE
+                        } else {
+                            BLOCK_DARK_OAK_PLANKS
+                        }
+                    } else if dy == 13i32 && adz <= 1i32 && adx <= 10i32 {
+                        if dz == 0i32 { BLOCK_RED_CARPET } else { BLOCK_WHITE_CARPET }
+                    } else {
+                        BLOCK_AIR
+                    }
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, blk)
+                }
+                // Pitched dark oak roof over Story 3 (`dy = 19..=23`, ridge along X axis).
+                let roof_h: i32 = 19i32 + (9i32 - adz) / 2i32
+                for ry in 19i32..roof_h {
+                    let rb: u16 = if adx == 12i32 { BLOCK_DARK_OAK_PLANKS } else { BLOCK_AIR }
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + ry, wz, rb)
+                }
+                set_struct_block(mut scratch, base_wx, base_wz, wx, ay + roof_h, wz, if adz == 0i32 { BLOCK_COBBLESTONE } else { BLOCK_DARK_OAK_STAIRS })
+                set_struct_block(mut scratch, base_wx, base_wz, wx, ay + roof_h + 1i32, wz, BLOCK_AIR)
+            } else {
+                // Lower wing pitched parapet roof (`dy = 13..15`).
+                let rim: bool = adx == 16i32 || adz == 13i32
+                set_struct_block(mut scratch, base_wx, base_wz, wx, ay + 13i32, wz, if rim { BLOCK_COBBLESTONE } else { BLOCK_DARK_OAK_STAIRS })
+                set_struct_block(mut scratch, base_wx, base_wz, wx, ay + 14i32, wz, BLOCK_AIR)
+            }
+        }
+    }
+
+    // 3. Interior Staircase connecting Story 1 -> Story 2 (`dx = 0, dz = 5..9, dy = 1..5`).
+    for s in 0i32..5i32 {
+        set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 1i32 + s, az + 5i32 + s, BLOCK_DARK_OAK_STAIRS)
+        set_struct_block(mut scratch, base_wx, base_wz, ax - 1i32, ay + 1i32 + s, az + 5i32 + s, BLOCK_DARK_OAK_STAIRS)
+        set_struct_block(mut scratch, base_wx, base_wz, ax + 1i32, ay + 1i32 + s, az + 5i32 + s, BLOCK_DARK_OAK_STAIRS)
+    }
+
+    // 4. West Wing Library Bookshelves (Story 1, `dx in -14..-9, dz in -11..-7`).
+    for bx in -14i32..=-9i32 {
+        for by in 1i32..=4i32 {
+            set_struct_block(mut scratch, base_wx, base_wz, ax + bx, ay + by, az - 11i32, BLOCK_BOOKSHELF)
+            set_struct_block(mut scratch, base_wx, base_wz, ax + bx, ay + by, az - 7i32, BLOCK_BOOKSHELF)
+        }
+    }
+
+    // 5. Front Porch Steps & Flanking Lanterns (`dz = -14`).
+    for sx in -2i32..=2i32 {
+        set_struct_block(mut scratch, base_wx, base_wz, ax + sx, ay, az - 14i32, BLOCK_COBBLESTONE_STAIRS)
+        fill_foundation_down(mut scratch, base_wx, base_wz, ax + sx, ay - 1i32, az - 14i32, BLOCK_COBBLESTONE, 10i32)
+    }
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 3i32, ay + 2i32, az - 14i32, BLOCK_LANTERN)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 3i32, ay + 2i32, az - 14i32, BLOCK_LANTERN)
+
+    // 6. Corridor Torches & Hanging Chandelier Lanterns across all 3 stories.
+    let lamp_x: [i32; 6] = [-10i32, 0i32, 10i32, -10i32, 0i32, 10i32]
+    let lamp_z: [i32; 6] = [0i32, 0i32, 0i32, -8i32, 8i32, 8i32]
+    for li in 0u64..6u64 {
+        let lx: i32 = ax + lamp_x[li]
+        let lz: i32 = az + lamp_z[li]
+        // Story 1 hanging lantern
+        set_struct_block(mut scratch, base_wx, base_wz, lx, ay + 5i32, lz, BLOCK_CHAIN)
+        set_struct_block(mut scratch, base_wx, base_wz, lx, ay + 4i32, lz, BLOCK_LANTERN)
+        // Story 2 wall/floor torch
+        set_struct_block(mut scratch, base_wx, base_wz, lx, ay + 10i32, lz, BLOCK_TORCH)
+    }
+    // Story 3 upper gallery lanterns & torches
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 6i32, ay + 17i32, az, BLOCK_LANTERN)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 6i32, ay + 17i32, az, BLOCK_LANTERN)
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 14i32, az, BLOCK_TORCH)
+
+    // 7. Four Woodland Mansion Loot Chests (`minecraft:chests/woodland_mansion`).
+    let m1: i64 = mth_get_seed(ax - 12i32, ay + 1i32, az - 9i32) ^ seed
+    let m2: i64 = mth_get_seed(ax + 12i32, ay + 1i32, az + 9i32) ^ seed
+    let m3: i64 = mth_get_seed(ax - 12i32, ay + 7i32, az + 9i32) ^ seed
+    let m4: i64 = mth_get_seed(ax + 8i32, ay + 13i32, az - 6i32) ^ seed
+    set_struct_chest(mut scratch, base_wx, base_wz, ax - 12i32, ay + 1i32, az - 9i32, LOOT_WOODLAND_MANSION, m1)
+    set_struct_chest(mut scratch, base_wx, base_wz, ax + 12i32, ay + 1i32, az + 9i32, LOOT_WOODLAND_MANSION, m2)
+    set_struct_chest(mut scratch, base_wx, base_wz, ax - 12i32, ay + 7i32, az + 9i32, LOOT_WOODLAND_MANSION, m3)
+    set_struct_chest(mut scratch, base_wx, base_wz, ax + 8i32, ay + 13i32, az - 6i32, LOOT_WOODLAND_MANSION, m4)
+}
+
+// ---------------------------------------------------------------------------
+// 11. Igloo (Snow Dome, Ice Windows, Hidden Ladder Shaft, Brewing Stand & Igloo Chest)
+// ---------------------------------------------------------------------------
+
+priv fn place_igloo(
+    router: OverworldNoiseRouter,
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    ax: i32,
+    ay: i32,
+    az: i32,
+) {
+    // Fast AABB reject (`ax-4..=ax+4, az-6..=az+4`).
+    if ax + 4i32 < base_wx || ax - 4i32 >= base_wx + 16i32 || az + 4i32 < base_wz || az - 6i32 >= base_wz + 16i32 {
+        return
+    }
+    let seed: i64 = router.seed
+
+    // 1. Snow Block Dome (`dx, dz in -3..=3, dy in 0..=4`) + Entrance Tunnel (`dz = -5..-4`).
+    for dx in -3i32..=3i32 {
+        for dz in -3i32..=3i32 {
+            let wx: i32 = ax + dx
+            let wz: i32 = az + dz
+            let adx: i32 = abs_i32(dx)
+            let adz: i32 = abs_i32(dz)
+            if adx == 3i32 && adz == 3i32 { continue }
+            set_struct_block(mut scratch, base_wx, base_wz, wx, ay, wz, BLOCK_SNOW_BLOCK)
+            fill_foundation_down(mut scratch, base_wx, base_wz, wx, ay - 1i32, wz, BLOCK_SNOW_BLOCK, 6i32)
+
+            for dy in 1i32..=4i32 {
+                let d2: i32 = dx * dx + dz * dz
+                let blk: u16 = if dy <= 2i32 {
+                    if adx == 3i32 || adz == 3i32 {
+                        if dz == -3i32 && dx == 0i32 {
+                            BLOCK_AIR
+                        } else if dy == 2i32 && adx == 3i32 && dz == 0i32 {
+                            BLOCK_ICE
+                        } else {
+                            BLOCK_SNOW_BLOCK
+                        }
+                    } else if dy == 1i32 {
+                        if adx <= 1i32 && adz <= 1i32 {
+                            if dx == 0i32 && dz == 0i32 { BLOCK_RED_CARPET } else { BLOCK_WHITE_CARPET }
+                        } else {
+                            BLOCK_AIR
+                        }
+                    } else {
+                        BLOCK_AIR
+                    }
+                } else if dy == 3i32 {
+                    if d2 >= 5i32 && d2 <= 10i32 { BLOCK_SNOW_BLOCK } else { BLOCK_AIR }
+                } else {
+                    if d2 <= 5i32 { BLOCK_SNOW_BLOCK } else { BLOCK_AIR }
+                }
+                set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, blk)
+            }
+        }
+    }
+
+    // Front snow entrance tunnel (`dz = -5..-4, dx in -1..=1, dy = 0..=3`).
+    for dz in -5i32..=-4i32 {
+        for dx in -1i32..=1i32 {
+            let wx: i32 = ax + dx
+            let wz: i32 = az + dz
+            set_struct_block(mut scratch, base_wx, base_wz, wx, ay, wz, BLOCK_SNOW_BLOCK)
+            fill_foundation_down(mut scratch, base_wx, base_wz, wx, ay - 1i32, wz, BLOCK_SNOW_BLOCK, 6i32)
+            for dy in 1i32..=3i32 {
+                let blk: u16 = if dx == 0i32 && dy <= 2i32 { BLOCK_AIR } else { BLOCK_SNOW_BLOCK }
+                set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, blk)
+            }
+        }
+    }
+
+    // Surface interior furnishings: red_bed, crafting_table, furnace (BE), and torch.
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 2i32, ay + 1i32, az + 1i32, BLOCK_RED_BED)
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 2i32, ay + 1i32, az + 1i32, BLOCK_CRAFTING_TABLE)
+    set_struct_be_block(mut scratch, base_wx, base_wz, ax - 2i32, ay + 1i32, az + 2i32, BLOCK_FURNACE, BE_FURNACE)
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 2i32, az + 2i32, BLOCK_TORCH)
+
+    // 2. Hidden Basement Ladder Shaft (`ay - 12 .. ay`) under the center carpet (`oak_trapdoor` + `ladder`).
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay, az, BLOCK_OAK_TRAPDOOR)
+    for dy in -12i32..=-1i32 {
+        for dx in -1i32..=1i32 {
+            for dz in -1i32..=1i32 {
+                let blk: u16 = if dx == 0i32 && dz == 0i32 {
+                    BLOCK_LADDER
+                } else {
+                    stronghold_brick(seed, ax + dx, ay + dy, az + dz)
+                }
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az + dz, blk)
+            }
+        }
+    }
+
+    // 3. Underground Stone-Brick Laboratory Basement (`dx, dz in -3..=3, dy in -16..=-12`).
+    for dy in -16i32..=-12i32 {
+        for dx in -3i32..=3i32 {
+            for dz in -3i32..=3i32 {
+                let shell: bool = abs_i32(dx) == 3i32 || abs_i32(dz) == 3i32 || dy == -16i32 || dy == -12i32
+                let blk: u16 = if dy == -12i32 && dx == 0i32 && dz == 0i32 {
+                    BLOCK_LADDER
+                } else if shell {
+                    stronghold_brick(seed, ax + dx, ay + dy, az + dz)
+                } else {
+                    BLOCK_AIR
+                }
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az + dz, blk)
+            }
+        }
+    }
+
+    // Basement iron-bar prison cells, brewing_stand (BE), cauldron, torches, and `igloo_chest`.
+    for by in -15i32..=-13i32 {
+        set_struct_block(mut scratch, base_wx, base_wz, ax - 1i32, ay + by, az + 2i32, BLOCK_IRON_BARS)
+        set_struct_block(mut scratch, base_wx, base_wz, ax + 1i32, ay + by, az + 2i32, BLOCK_IRON_BARS)
+    }
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay - 15i32, az, BLOCK_LADDER)
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay - 14i32, az, BLOCK_LADDER)
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay - 13i32, az, BLOCK_LADDER)
+    set_struct_be_block(mut scratch, base_wx, base_wz, ax - 2i32, ay - 15i32, az - 2i32, BLOCK_BREWING_STAND, BE_BREWING_STAND)
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 2i32, ay - 15i32, az - 1i32, BLOCK_CAULDRON)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 2i32, ay - 14i32, az, BLOCK_TORCH)
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 2i32, ay - 14i32, az, BLOCK_TORCH)
+    let ig_seed: i64 = mth_get_seed(ax + 2i32, ay - 15i32, az - 2i32) ^ seed
+    set_struct_chest(mut scratch, base_wx, base_wz, ax + 2i32, ay - 15i32, az - 2i32, LOOT_IGLOO_CHEST, ig_seed)
+}
+
+// ---------------------------------------------------------------------------
+// 12. Swamp Hut (Spruce Cabin on Oak Log Stilts with Cauldron & Crafting Table)
+// ---------------------------------------------------------------------------
+
+priv fn place_swamp_hut(
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    ax: i32,
+    ay: i32,
+    az: i32,
+) {
+    // Fast AABB reject (`ax-4..=ax+4, az-4..=az+5`).
+    if ax + 4i32 < base_wx || ax - 4i32 >= base_wx + 16i32 || az + 5i32 < base_wz || az - 4i32 >= base_wz + 16i32 {
+        return
+    }
+    let hut_y: i32 = if ay < SEA_LEVEL + 2i32 { SEA_LEVEL + 2i32 } else { ay + 2i32 }
+
+    // 1. Four Oak Log Stilts descending into swamp water & mud.
+    let stilt_x: [i32; 4] = [-3i32, 3i32, -3i32, 3i32]
+    let stilt_z: [i32; 4] = [-3i32, -3i32, 4i32, 4i32]
+    for si in 0u64..4u64 {
+        let sx: i32 = ax + stilt_x[si]
+        let sz: i32 = az + stilt_z[si]
+        set_struct_block(mut scratch, base_wx, base_wz, sx, hut_y, sz, BLOCK_OAK_LOG)
+        fill_foundation_down(mut scratch, base_wx, base_wz, sx, hut_y - 1i32, sz, BLOCK_OAK_LOG, 12i32)
+    }
+
+    // 2. Elevated Spruce Planks Floor Deck & Porch (`dx in -3..=3, dz in -3..=4`).
+    for dx in -3i32..=3i32 {
+        for dz in -3i32..=4i32 {
+            let wx: i32 = ax + dx
+            let wz: i32 = az + dz
+            let corner_stilt: bool = abs_i32(dx) == 3i32 && (dz == -3i32 || dz == 4i32)
+            if !corner_stilt {
+                set_struct_block(mut scratch, base_wx, base_wz, wx, hut_y, wz, BLOCK_SPRUCE_PLANKS)
+            }
+
+            if dz < -1i32 {
+                // Open front porch (`dz = -3..-2`) with oak fence railing and corner posts.
+                for dy in 1i32..=3i32 {
+                    let blk: u16 = if dy == 1i32 && ((dz == -3i32 && dx != 0i32) || abs_i32(dx) == 3i32) {
+                        BLOCK_OAK_FENCE
+                    } else if abs_i32(dx) == 3i32 && dz == -3i32 {
+                        BLOCK_OAK_FENCE
+                    } else {
+                        BLOCK_AIR
+                    }
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, hut_y + dy, wz, blk)
+                }
+            } else {
+                // Cabin walls (`dx in -3..=3, dz in -1..=4, dy in 1..=3`).
+                let wall_x: bool = abs_i32(dx) == 3i32
+                let wall_z: bool = dz == -1i32 || dz == 4i32
+                for dy in 1i32..=3i32 {
+                    let blk: u16 = if wall_x && wall_z {
+                        BLOCK_OAK_LOG
+                    } else if wall_x || wall_z {
+                        if dz == -1i32 && dx == 0i32 && dy <= 2i32 {
+                            BLOCK_AIR
+                        } else if dy == 2i32 && ((wall_x && (dz == 1i32 || dz == 2i32)) || (dz == 4i32 && dx == 0i32)) {
+                            BLOCK_AIR
+                        } else {
+                            BLOCK_SPRUCE_PLANKS
+                        }
+                    } else {
+                        BLOCK_AIR
+                    }
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, hut_y + dy, wz, blk)
+                }
+            }
+        }
+    }
+
+    // 3. Overhanging Spruce Roof (`dx in -4..=4, dz in -4..=5, dy = 4..=5`).
+    for dx in -4i32..=4i32 {
+        for dz in -4i32..=5i32 {
+            let rim: bool = abs_i32(dx) == 4i32 || dz == -4i32 || dz == 5i32
+            set_struct_block(mut scratch, base_wx, base_wz, ax + dx, hut_y + 4i32, az + dz, if rim { BLOCK_SPRUCE_STAIRS } else { BLOCK_SPRUCE_PLANKS })
+            if abs_i32(dx) <= 2i32 && dz >= -2i32 && dz <= 3i32 {
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, hut_y + 5i32, az + dz, BLOCK_SPRUCE_PLANKS)
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, hut_y + 6i32, az + dz, BLOCK_AIR)
+            } else {
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, hut_y + 5i32, az + dz, BLOCK_AIR)
+            }
+        }
+    }
+
+    // 4. Classic Witch's Hut Interior: Cauldron, Crafting Table, Window Flower Pot & Torch.
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 2i32, hut_y + 1i32, az + 2i32, BLOCK_CAULDRON)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 2i32, hut_y + 1i32, az + 2i32, BLOCK_CRAFTING_TABLE)
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 3i32, hut_y + 2i32, az + 1i32, BLOCK_FLOWER_POT)
+    set_struct_block(mut scratch, base_wx, base_wz, ax, hut_y + 2i32, az + 3i32, BLOCK_TORCH)
+}
+
+// ---------------------------------------------------------------------------
 // Public Multi-Chunk Structure Dispatcher (Zero-Alloc, Order-Independent)
 // ---------------------------------------------------------------------------
 
@@ -1623,7 +2340,102 @@ pub fn place_overworld_structures(
         gx += 1i32
     }
 
-    // 8. Concentric-Ring Strongholds (8 rings, 128 total; fast O(1) radial reject outside ring bands).
+    // 8. Trial Chambers (`reach = 2` chunks around anchor; underground `y = -30..-10` outside Deep Dark).
+    let tcx0: i32 = floor_div_i32(chunk_x - 2i32, TRIAL_CHAMBERS_SPACING)
+    let tcx1: i32 = floor_div_i32(chunk_x + 2i32, TRIAL_CHAMBERS_SPACING)
+    let tcz0: i32 = floor_div_i32(chunk_z - 2i32, TRIAL_CHAMBERS_SPACING)
+    let tcz1: i32 = floor_div_i32(chunk_z + 2i32, TRIAL_CHAMBERS_SPACING)
+    gx = tcx0
+    while gx <= tcx1 {
+        let gz: i32 = tcz0
+        while gz <= tcz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, TRIAL_CHAMBERS_SPACING, TRIAL_CHAMBERS_SEPARATION, TRIAL_CHAMBERS_SALT)
+            if abs_i32(acx - chunk_x) <= 2i32 && abs_i32(acz - chunk_z) <= 2i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let pt = sample_climate(router, awx, -24i32, awz)
+                let sb: u8 = classify_biome(pt)
+                if classify_biome_3d(pt, -24i32, sb) != BIOME_DEEP_DARK {
+                    let h: u64 = pos_hash_10(seed, awx, -24i32, awz)
+                    let ay: i32 = -28i32 + (h % 4u64).to_i32()
+                    place_trial_chamber(router, mut scratch, base_wx, base_wz, awx, ay, awz)
+                }
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+
+    // 9. Woodland Mansions (`reach = 2` chunks around anchor; Dark Forest biomes only).
+    let wmx0: i32 = floor_div_i32(chunk_x - 2i32, WOODLAND_MANSION_SPACING)
+    let wmx1: i32 = floor_div_i32(chunk_x + 2i32, WOODLAND_MANSION_SPACING)
+    let wmz0: i32 = floor_div_i32(chunk_z - 2i32, WOODLAND_MANSION_SPACING)
+    let wmz1: i32 = floor_div_i32(chunk_z + 2i32, WOODLAND_MANSION_SPACING)
+    gx = wmx0
+    while gx <= wmx1 {
+        let gz: i32 = wmz0
+        while gz <= wmz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, WOODLAND_MANSION_SPACING, WOODLAND_MANSION_SEPARATION, WOODLAND_MANSION_SALT)
+            if abs_i32(acx - chunk_x) <= 2i32 && abs_i32(acz - chunk_z) <= 2i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let (ay, b) = structure_anchor_surface(router, awx, awz)
+                if b == BIOME_DARK_FOREST {
+                    place_woodland_mansion(router, mut scratch, base_wx, base_wz, awx, ay, awz)
+                }
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+
+    // 10. Igloos (`reach = 1` chunk around anchor; Snowy Plains / Snowy Taiga / Snowy Slopes).
+    let igx0: i32 = floor_div_i32(chunk_x - 1i32, IGLOO_SPACING)
+    let igx1: i32 = floor_div_i32(chunk_x + 1i32, IGLOO_SPACING)
+    let igz0: i32 = floor_div_i32(chunk_z - 1i32, IGLOO_SPACING)
+    let igz1: i32 = floor_div_i32(chunk_z + 1i32, IGLOO_SPACING)
+    gx = igx0
+    while gx <= igx1 {
+        let gz: i32 = igz0
+        while gz <= igz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, IGLOO_SPACING, IGLOO_SEPARATION, IGLOO_SALT)
+            if abs_i32(acx - chunk_x) <= 1i32 && abs_i32(acz - chunk_z) <= 1i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let (ay, b) = structure_anchor_surface(router, awx, awz)
+                if b == BIOME_SNOWY_PLAINS || b == BIOME_SNOWY_TAIGA || b == BIOME_SNOWY_SLOPES {
+                    place_igloo(router, mut scratch, base_wx, base_wz, awx, ay, awz)
+                }
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+
+    // 11. Swamp Huts (`reach = 1` chunk around anchor; Swamp / Mangrove Swamp).
+    let shx0: i32 = floor_div_i32(chunk_x - 1i32, SWAMP_HUT_SPACING)
+    let shx1: i32 = floor_div_i32(chunk_x + 1i32, SWAMP_HUT_SPACING)
+    let shz0: i32 = floor_div_i32(chunk_z - 1i32, SWAMP_HUT_SPACING)
+    let shz1: i32 = floor_div_i32(chunk_z + 1i32, SWAMP_HUT_SPACING)
+    gx = shx0
+    while gx <= shx1 {
+        let gz: i32 = shz0
+        while gz <= shz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, SWAMP_HUT_SPACING, SWAMP_HUT_SEPARATION, SWAMP_HUT_SALT)
+            if abs_i32(acx - chunk_x) <= 1i32 && abs_i32(acz - chunk_z) <= 1i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let (ay, b) = structure_anchor_surface(router, awx, awz)
+                if b == BIOME_SWAMP || b == BIOME_MANGROVE_SWAMP {
+                    place_swamp_hut(mut scratch, base_wx, base_wz, awx, ay, awz)
+                }
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+
+    // 12. Concentric-Ring Strongholds (8 rings, 128 total; fast O(1) radial reject outside ring bands).
     let cx64: i64 = chunk_x.to_i64()
     let cz64: i64 = chunk_z.to_i64()
     let r2_c: i64 = cx64 * cx64 + cz64 * cz64
