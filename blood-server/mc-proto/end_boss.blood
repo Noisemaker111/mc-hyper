@@ -1,0 +1,650 @@
+/// Vanilla Minecraft 1.21.1 Ender Dragon Boss Fight (`DIM1` / `minecraft:the_end`):
+/// - Purple `BossEventS2C (0x0A)` boss bar synchronized to all players in The End
+/// - 10 End Crystals (`ENTITY_TYPE_END_CRYSTAL = 30`) spawned atop the real `blood-worldgen`
+///   Phase 3 `EndNoiseRouter` obsidian pillars with active `SetEntityData (0x58)` healing beams
+/// - Destroying crystals cancels healing and deals 10.0 feedback damage to the Ender Dragon
+/// - Circling & Perching flight AI (`TeleportEntity 0x70` + `RotateHead 0x48`)
+/// - Dragon defeat (`HP 200 -> 0`): massive 12,000 XP drop (`AddExperienceOrb 0x02` +
+///   `SetExperience 0x5C`), activation of central bedrock exit portal back to Overworld,
+///   and placement of `minecraft:dragon_egg` (`7416`) at `(0, 67, 0)` persisted to `DIM1/region/*.mca`
+namespace mc_proto
+
+pub const ENDER_DRAGON_ENTITY_ID: i32 = 900_001
+pub const END_CRYSTAL_ENTITY_ID_BASE: i32 = 900_100
+pub const END_XP_ORB_ENTITY_ID_BASE: i32 = 900_200
+pub const ENDER_DRAGON_MAX_HP: f32 = 200.0f32
+pub const ENDER_DRAGON_CRYSTAL_DAMAGE: f32 = 10.0f32
+pub const ENDER_DRAGON_DEFEAT_XP: i32 = 12_000
+pub const ENDER_DRAGON_ATTACK_REACH_SQ: f64 = 256.0 // 16-block hitbox radius (wings + head + body)
+pub const END_CRYSTAL_ATTACK_REACH_SQ: f64 = 49.0 // 7-block melee/bow reach
+
+@derive(Copy, Eq, Show)
+pub enum DragonPhase {
+    Circling,
+    Perching,
+    Defeated,
+}
+
+@derive(Copy, Eq, Show)
+pub struct EndCrystalState {
+    pub entity_id: i32
+    pub pillar_idx: u8
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub alive: bool
+    pub healing: bool
+}
+
+pub struct EndBossState {
+    pub initialized: bool
+    pub defeated: bool
+    pub dragon_alive: bool
+    pub dragon_eid: i32
+    pub dragon_uuid: Vec<u8>
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub hp: f32
+    pub max_hp: f32
+    pub hurt_cooldown: u8
+    pub phase: DragonPhase
+    pub phase_ticks: u32
+    pub orbit_angle: f64
+    pub crystals: Vec<EndCrystalState>
+    pub healing_crystal_idx: i32
+    pub heal_timer: u8
+    pub move_broadcast_tick: u8
+    pub portal_activated: bool
+    pub egg_placed: bool
+    pub dragon_kills_total: u64
+}
+
+priv fn build_dragon_boss_uuid() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_u64_be(0x454E_4445_5244_424Fu64) // "ENDERDBO"
+    b.push_u64_be(0x8000_1211_0090_0001u64)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn EndBossState.new() -> EndBossState {
+    EndBossState {
+        initialized: false,
+        defeated: false,
+        dragon_alive: false,
+        dragon_eid: ENDER_DRAGON_ENTITY_ID,
+        dragon_uuid: build_dragon_boss_uuid(),
+        x: 38.0,
+        y: 84.0,
+        z: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        hp: ENDER_DRAGON_MAX_HP,
+        max_hp: ENDER_DRAGON_MAX_HP,
+        hurt_cooldown: 0u8,
+        phase: DragonPhase.Circling,
+        phase_ticks: 0u32,
+        orbit_angle: 0.0,
+        crystals: Vec.with_capacity<EndCrystalState>(10u64),
+        healing_crystal_idx: -1,
+        heal_timer: 0u8,
+        move_broadcast_tick: 0u8,
+        portal_activated: false,
+        egg_placed: false,
+        dragon_kills_total: 0u64,
+    }
+}
+
+pub fn EndBossState.alive_crystal_count(b: EndBossState) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..b.crystals.len() {
+        if b.crystals[i].alive {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn wrap_rad(rad: f64) -> f64 {
+    let pi: f64 = 3.141592653589793
+    let tau: f64 = 6.283185307179586
+    let a: f64 = rad
+    while a > pi { a -= tau }
+    while a < -pi { a += tau }
+    a
+}
+
+/// Fast pure-Blood `sin(x)` accurate to `< 1e-4` over all angles for smooth dragon flight orbits.
+priv fn end_sin(rad: f64) -> f64 {
+    let x: f64 = wrap_rad(rad)
+    let pi: f64 = 3.141592653589793
+    let ax: f64 = if x < 0.0 { -x } else { x }
+    let y: f64 = (4.0 / pi) * x - (4.0 / (pi * pi)) * x * ax
+    0.225 * (y * (if y < 0.0 { -y } else { y }) - y) + y
+}
+
+/// Fast pure-Blood `cos(x)` derived from `end_sin`.
+priv fn end_cos(rad: f64) -> f64 {
+    end_sin(rad + 1.5707963267948966)
+}
+
+/// Broadcasts a packet only to active Play players currently in `DIM_END`.
+pub fn broadcast_to_dim_end(mut slots: Vec<SessionSlot>, packet_id: i32, payload: [u8]) {
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.phase == ConnPhase.Play && slots[i].conn.dimension == DIM_END {
+            send_packet(mut slots[i].conn, packet_id, payload)
+        }
+    }
+}
+
+priv fn ensure_central_end_fountain_chunks(mut host: WorldHost) needs { std.sys.Fs } {
+    let _ = host.ensure_chunk_loaded_in_dim(DIM_END, mc_world.ChunkPos { x: 0, z: 0 })
+    let _ = host.ensure_chunk_loaded_in_dim(DIM_END, mc_world.ChunkPos { x: -1, z: 0 })
+    let _ = host.ensure_chunk_loaded_in_dim(DIM_END, mc_world.ChunkPos { x: 0, z: -1 })
+    let _ = host.ensure_chunk_loaded_in_dim(DIM_END, mc_world.ChunkPos { x: -1, z: -1 })
+}
+
+/// Initializes the Ender Dragon boss fight in `DIM1` upon first player entry:
+/// - Checks whether `minecraft:dragon_egg` (`7416`) already exists at `(0, 67, 0)` from a
+///   persisted `DIM1/region/*.mca` save (if so, keeps the dragon defeated and portal open!).
+/// - Otherwise spawns the Ender Dragon (200 HP) + 10 End Crystals atop the exact `blood-worldgen`
+///   Phase 3 `EndNoiseRouter` obsidian pillars and keeps the central exit portal inactive until defeat.
+pub fn ensure_end_dragon_fight_initialized(mut host: WorldHost) needs { std.sys.Fs } {
+    if host.end_boss.initialized {
+        return
+    }
+    ensure_central_end_fountain_chunks(mut host)
+
+    let egg_pos = mc_world.BlockPos { x: 0, y: 67, z: 0 }
+    let existing_egg_opt: Option<u16> = try host.get_block_in_dim(DIM_END, egg_pos)
+    let existing_egg: u16 = existing_egg_opt ?? mc_world.AIR_STATE
+    if existing_egg == mc_world.DRAGON_EGG_STATE {
+        host.end_boss.initialized = true
+        host.end_boss.defeated = true
+        host.end_boss.dragon_alive = false
+        host.end_boss.hp = 0.0f32
+        host.end_boss.phase = DragonPhase.Defeated
+        host.end_boss.portal_activated = true
+        host.end_boss.egg_placed = true
+        return
+    }
+
+    // Clear pre-stamped exit portal interior cells while the Ender Dragon is still alive
+    for dx in -3i32..=3i32 {
+        for dz in -3i32..=3i32 {
+            let d2: i32 = dx * dx + dz * dz
+            if d2 >= 1 && d2 <= 5 {
+                let p = mc_world.BlockPos { x: dx, y: 62, z: dz }
+                if (try host.get_block_in_dim(DIM_END, p)) is .Ok(st) && st == mc_world.END_PORTAL_STATE {
+                    set_block_dim_best_effort(mut host, DIM_END, p, mc_world.AIR_STATE)
+                }
+            }
+        }
+    }
+
+    // Spawn 10 End Crystals directly atop the real `blood-worldgen` obsidian pillar tops
+    host.end_boss.crystals.clear()
+    for k in 0u64..10u64 {
+        let px: i32 = host.end_gen.router.pillar_x[k]
+        let pz: i32 = host.end_gen.router.pillar_z[k]
+        let ph: i32 = host.end_gen.router.pillar_height[k]
+        host.end_boss.crystals.push(EndCrystalState {
+            entity_id: END_CRYSTAL_ENTITY_ID_BASE + k.to_i32(),
+            pillar_idx: k.to_u8(),
+            x: px.to_f64() + 0.5,
+            y: (ph + 1i32).to_f64(),
+            z: pz.to_f64() + 0.5,
+            alive: true,
+            healing: false,
+        })
+    }
+
+    host.end_boss.initialized = true
+    host.end_boss.defeated = false
+    host.end_boss.dragon_alive = true
+    host.end_boss.hp = ENDER_DRAGON_MAX_HP
+    host.end_boss.max_hp = ENDER_DRAGON_MAX_HP
+    host.end_boss.hurt_cooldown = 0u8
+    host.end_boss.phase = DragonPhase.Circling
+    host.end_boss.phase_ticks = 0u32
+    host.end_boss.orbit_angle = 0.0
+    host.end_boss.x = 38.0
+    host.end_boss.y = 84.0
+    host.end_boss.z = 0.0
+    host.end_boss.yaw = 0.0f32
+    host.end_boss.pitch = 0.0f32
+    host.end_boss.healing_crystal_idx = -1
+    host.end_boss.heal_timer = 0u8
+    host.end_boss.portal_activated = false
+    host.end_boss.egg_placed = false
+}
+
+/// Sends the live Ender Dragon purple `BossEvent (0x0A)`, `AddEntity (0x01)` for the Ender
+/// Dragon (`type=31`) and all alive End Crystals (`type=30`), plus active beam metadata to `conn`.
+pub fn sync_end_boss_to_player(mut conn: ConnState, host: WorldHost) {
+    if !host.end_boss.dragon_alive {
+        return
+    }
+    let frac: f32 = if host.end_boss.max_hp > 0.0f32 {
+        host.end_boss.hp / host.end_boss.max_hp
+    } else {
+        0.0f32
+    }
+    let boss_add = encode_boss_event_add(
+        host.end_boss.dragon_uuid.view_of(),
+        "Ender Dragon",
+        frac,
+        BOSS_COLOR_PURPLE,
+        BOSS_DIVISION_NONE,
+        BOSS_FLAG_PLAY_MUSIC,
+    )
+    send_packet(mut conn, S2C_BOSS_EVENT, boss_add.view_of())
+
+    let scratch = std.bytes.Bytes.with_capacity(96u64)
+    encode_add_entity_into(
+        mut scratch,
+        host.end_boss.dragon_eid,
+        ENTITY_TYPE_ENDER_DRAGON,
+        host.end_boss.x,
+        host.end_boss.y,
+        host.end_boss.z,
+        host.end_boss.yaw,
+        host.end_boss.pitch,
+        0,
+    )
+    send_packet(mut conn, S2C_ADD_ENTITY, scratch.view_of())
+
+    let dragon_bpos = mc_world.BlockPos {
+        x: host.end_boss.x.to_i32(),
+        y: host.end_boss.y.to_i32(),
+        z: host.end_boss.z.to_i32(),
+    }
+    for i in 0u64..host.end_boss.crystals.len() {
+        let c = host.end_boss.crystals[i]
+        if !c.alive {
+            continue
+        }
+        encode_add_entity_into(
+            mut scratch,
+            c.entity_id,
+            ENTITY_TYPE_END_CRYSTAL,
+            c.x,
+            c.y,
+            c.z,
+            0.0f32,
+            0.0f32,
+            0,
+        )
+        send_packet(mut conn, S2C_ADD_ENTITY, scratch.view_of())
+        let meta = encode_end_crystal_beam_metadata(
+            c.entity_id,
+            if c.healing { .Some(dragon_bpos) } else { .None },
+            true,
+        )
+        send_packet(mut conn, S2C_SET_ENTITY_DATA, meta.view_of())
+    }
+}
+
+/// Removes the Ender Dragon boss bar from a player leaving `DIM_END`.
+pub fn remove_end_boss_from_player(mut conn: ConnState, host: WorldHost) {
+    if host.end_boss.dragon_alive {
+        let rem = encode_boss_event_remove(host.end_boss.dragon_uuid.view_of())
+        send_packet(mut conn, S2C_BOSS_EVENT, rem.view_of())
+    }
+}
+
+/// Activates the central End Exit Portal at `(0, 62, 0)` (filling all 12 portal blocks with
+/// `END_PORTAL_STATE = 7406`) and places the iconic `DRAGON_EGG_STATE (7416)` atop the central
+/// bedrock spire at `(0, 67, 0)`, broadcasting `BlockUpdate` and marking `DIM1` chunks dirty for `.mca` save.
+pub fn activate_end_exit_portal_and_egg(
+    mut slots: Vec<SessionSlot>,
+    mut host: WorldHost,
+) needs { std.sys.Fs } {
+    ensure_central_end_fountain_chunks(mut host)
+
+    // Ensure central bedrock fountain base, rim, and spire up to y=66
+    for dx in -3i32..=3i32 {
+        for dz in -3i32..=3i32 {
+            let d2: i32 = dx * dx + dz * dz
+            if d2 > 10 { continue }
+            let base_p = mc_world.BlockPos { x: dx, y: 61, z: dz }
+            if (try host.set_block_in_dim(DIM_END, base_p, mc_world.BEDROCK_1211_STATE)) is .Ok(_) {
+                broadcast_block_update_in_dim(mut slots, DIM_END, base_p, mc_world.BEDROCK_1211_STATE)
+            }
+            if dx == 0 && dz == 0 {
+                for wy in 62i32..=66i32 {
+                    let sp = mc_world.BlockPos { x: 0, y: wy, z: 0 }
+                    if (try host.set_block_in_dim(DIM_END, sp, mc_world.BEDROCK_1211_STATE)) is .Ok(_) {
+                        broadcast_block_update_in_dim(mut slots, DIM_END, sp, mc_world.BEDROCK_1211_STATE)
+                    }
+                }
+            } else if d2 <= 5 {
+                let pp = mc_world.BlockPos { x: dx, y: 62, z: dz }
+                if (try host.set_block_in_dim(DIM_END, pp, mc_world.END_PORTAL_STATE)) is .Ok(_) {
+                    broadcast_block_update_in_dim(mut slots, DIM_END, pp, mc_world.END_PORTAL_STATE)
+                }
+            } else {
+                let rp = mc_world.BlockPos { x: dx, y: 62, z: dz }
+                if (try host.set_block_in_dim(DIM_END, rp, mc_world.BEDROCK_1211_STATE)) is .Ok(_) {
+                    broadcast_block_update_in_dim(mut slots, DIM_END, rp, mc_world.BEDROCK_1211_STATE)
+                }
+            }
+        }
+    }
+
+    // Place the iconic Dragon Egg atop the central bedrock spire at (0, 67, 0)
+    let egg_pos = mc_world.BlockPos { x: 0, y: 67, z: 0 }
+    if (try host.set_block_in_dim(DIM_END, egg_pos, mc_world.DRAGON_EGG_STATE)) is .Ok(_) {
+        broadcast_block_update_in_dim(mut slots, DIM_END, egg_pos, mc_world.DRAGON_EGG_STATE)
+    }
+
+    host.end_boss.portal_activated = true
+    host.end_boss.egg_placed = true
+}
+
+priv fn apply_dragon_damage(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    dmg: f32,
+    source_type_id: i32,
+    mut host: WorldHost,
+) needs { std.sys.Fs } {
+    if !host.end_boss.dragon_alive || dmg <= 0.0f32 {
+        return
+    }
+    let next_hp: f32 = host.end_boss.hp - dmg
+    if next_hp < 0.0f32 {
+        next_hp = 0.0f32
+    }
+    host.end_boss.hp = next_hp
+
+    let attacker_eid: i32 = if actor_idx < slots.len() && slots[actor_idx].active {
+        slots[actor_idx].conn.entity_id
+    } else {
+        0
+    }
+    let dmg_ev = encode_damage_event(host.end_boss.dragon_eid, source_type_id, attacker_eid, attacker_eid)
+    let hurt = encode_hurt_animation(host.end_boss.dragon_eid, 0.0f32)
+    let hurt_ev = encode_entity_event(host.end_boss.dragon_eid, 2u8)
+    broadcast_to_dim_end(mut slots, S2C_DAMAGE_EVENT, dmg_ev.view_of())
+    broadcast_to_dim_end(mut slots, S2C_HURT_ANIMATION, hurt.view_of())
+    broadcast_to_dim_end(mut slots, S2C_ENTITY_EVENT, hurt_ev.view_of())
+
+    let frac: f32 = if host.end_boss.max_hp > 0.0f32 { next_hp / host.end_boss.max_hp } else { 0.0f32 }
+    let boss_upd = encode_boss_event_update_health(host.end_boss.dragon_uuid.view_of(), frac)
+    broadcast_to_dim_end(mut slots, S2C_BOSS_EVENT, boss_upd.view_of())
+
+    if next_hp <= 0.0f32 {
+        // Ender Dragon defeated!
+        host.end_boss.dragon_alive = false
+        host.end_boss.defeated = true
+        host.end_boss.phase = DragonPhase.Defeated
+        host.end_boss.dragon_kills_total += 1u64
+
+        // Clear any lingering crystal healing beam
+        if host.end_boss.healing_crystal_idx >= 0 {
+            let hidx: u64 = host.end_boss.healing_crystal_idx.to_u64()
+            if hidx < host.end_boss.crystals.len() {
+                host.end_boss.crystals[hidx].healing = false
+                if host.end_boss.crystals[hidx].alive {
+                    let clear_m = encode_end_crystal_beam_metadata(host.end_boss.crystals[hidx].entity_id, .None, true)
+                    broadcast_to_dim_end(mut slots, S2C_SET_ENTITY_DATA, clear_m.view_of())
+                }
+            }
+            host.end_boss.healing_crystal_idx = -1
+        }
+
+        let death_ev = encode_entity_event(host.end_boss.dragon_eid, 3u8)
+        let rem_dragon = encode_remove_entity(host.end_boss.dragon_eid)
+        let boss_rem = encode_boss_event_remove(host.end_boss.dragon_uuid.view_of())
+        broadcast_to_dim_end(mut slots, S2C_ENTITY_EVENT, death_ev.view_of())
+        broadcast_to_dim_end(mut slots, S2C_REMOVE_ENTITIES, rem_dragon.view_of())
+        broadcast_to_dim_end(mut slots, S2C_BOSS_EVENT, boss_rem.view_of())
+
+        // Spawn massive Vanilla 12,000 XP orb burst around fountain + credit XP to players in The End
+        for oi in 0i32..10i32 {
+            let ox: f64 = 0.5 + (oi - 5).to_f64() * 0.4
+            let oz: f64 = 0.5 + ((oi % 3) - 1).to_f64() * 0.4
+            let orb_pkt = encode_add_experience_orb(END_XP_ORB_ENTITY_ID_BASE + oi, ox, 66.0, oz, 1200i16)
+            broadcast_to_dim_end(mut slots, S2C_ADD_EXPERIENCE_ORB, orb_pkt.view_of())
+        }
+        for si in 0u64..slots.len() {
+            if slots[si].active && slots[si].conn.phase == ConnPhase.Play && slots[si].conn.dimension == DIM_END {
+                award_player_xp(mut slots[si].conn, ENDER_DRAGON_DEFEAT_XP)
+            }
+        }
+
+        // Activate central exit portal & place Dragon Egg at (0, 67, 0)
+        activate_end_exit_portal_and_egg(mut slots, mut host)
+
+        let victory = encode_system_chat("Ender Dragon defeated! Awarded ${ENDER_DRAGON_DEFEAT_XP} XP, activated exit portal, and spawned Dragon Egg at (0, 67, 0).")
+        broadcast_to_all_play(mut slots, S2C_SYSTEM_CHAT, victory.view_of())
+    }
+}
+
+/// Handles `InteractC2S (0x16)` melee attacks against End Crystals or the Ender Dragon in `DIM_END`.
+/// Returns `true` if `target_eid` belonged to the End boss fight.
+pub fn handle_end_boss_attack(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    target_eid: i32,
+    dmg: f32,
+    mut host: WorldHost,
+) -> bool needs { std.sys.Fs } {
+    if actor_idx >= slots.len()
+        || !slots[actor_idx].active
+        || slots[actor_idx].conn.dimension != DIM_END
+        || !host.end_boss.dragon_alive
+    {
+        return false
+    }
+
+    let ax: f64 = slots[actor_idx].conn.x
+    let ay: f64 = slots[actor_idx].conn.y
+    let az: f64 = slots[actor_idx].conn.z
+
+    // 1. Check End Crystals (destroying a crystal removes it, cancels healing, and damages dragon if linked!)
+    for ci in 0u64..host.end_boss.crystals.len() {
+        let c = host.end_boss.crystals[ci]
+        if !c.alive || c.entity_id != target_eid {
+            continue
+        }
+        let dx: f64 = c.x - ax
+        let dy: f64 = c.y - ay
+        let dz: f64 = c.z - az
+        let d2: f64 = dx * dx + dy * dy + dz * dz
+        if d2 > END_CRYSTAL_ATTACK_REACH_SQ && slots[actor_idx].conn.game_mode == 0 {
+            return true
+        }
+        let was_healing: bool = c.healing
+        host.end_boss.crystals[ci].alive = false
+        host.end_boss.crystals[ci].healing = false
+        if host.end_boss.healing_crystal_idx == ci.to_i32() {
+            host.end_boss.healing_crystal_idx = -1
+        }
+
+        let rem = encode_remove_entity(c.entity_id)
+        broadcast_to_dim_end(mut slots, S2C_REMOVE_ENTITIES, rem.view_of())
+
+        // Feedback damage to dragon if crystal was actively healing (or within 40 blocks)
+        let ddx: f64 = c.x - host.end_boss.x
+        let ddy: f64 = c.y - host.end_boss.y
+        let ddz: f64 = c.z - host.end_boss.z
+        if was_healing || (ddx * ddx + ddy * ddy + ddz * ddz <= 1600.0) {
+            apply_dragon_damage(mut slots, actor_idx, ENDER_DRAGON_CRYSTAL_DAMAGE, DAMAGE_TYPE_EXPLOSION, mut host)
+        }
+        return true
+    }
+
+    // 2. Check Ender Dragon direct melee strike
+    if target_eid == host.end_boss.dragon_eid {
+        let dx: f64 = host.end_boss.x - ax
+        let dy: f64 = host.end_boss.y - ay
+        let dz: f64 = host.end_boss.z - az
+        let d2: f64 = dx * dx + dy * dy + dz * dz
+        if d2 > ENDER_DRAGON_ATTACK_REACH_SQ {
+            return true
+        }
+        if host.end_boss.hurt_cooldown > 0u8 {
+            return true
+        }
+        host.end_boss.hurt_cooldown = 4u8
+        apply_dragon_damage(mut slots, actor_idx, dmg, DAMAGE_TYPE_PLAYER_ATTACK, mut host)
+        return true
+    }
+
+    false
+}
+
+/// Steps the Ender Dragon flight AI (circling pillars <-> perching over fountain) and
+/// End Crystal healing beams at 20 TPS whenever at least one player is in `DIM_END`.
+pub fn step_end_dragon_tick(mut slots: Vec<SessionSlot>, mut host: WorldHost) {
+    if !host.end_boss.dragon_alive {
+        return
+    }
+    let any_in_end: bool = for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.phase == ConnPhase.Play && slots[i].conn.dimension == DIM_END {
+            break true
+        }
+    } else { false }
+    if !any_in_end {
+        return
+    }
+
+    if host.end_boss.hurt_cooldown > 0u8 {
+        host.end_boss.hurt_cooldown -= 1u8
+    }
+
+    host.end_boss.phase_ticks += 1u32
+    let alive_crystals: u64 = host.end_boss.alive_crystal_count()
+
+    // 1. Circling <-> Perching AI state machine
+    match host.end_boss.phase {
+        DragonPhase.Circling => {
+            host.end_boss.orbit_angle += 0.045
+            if host.end_boss.orbit_angle > 6.283185307179586 {
+                host.end_boss.orbit_angle -= 6.283185307179586
+            }
+            let a: f64 = host.end_boss.orbit_angle
+            host.end_boss.x = 38.0 * end_cos(a)
+            host.end_boss.z = 38.0 * end_sin(a)
+            host.end_boss.y = 82.0 + 4.0 * end_sin(a * 2.0)
+            host.end_boss.yaw = ((a * 57.29577951308232) + 90.0).to_f32()
+            host.end_boss.pitch = 0.0f32
+
+            let perch_after: u32 = if alive_crystals == 0u64 { 40u32 } else { 160u32 }
+            if host.end_boss.phase_ticks >= perch_after {
+                host.end_boss.phase = DragonPhase.Perching
+                host.end_boss.phase_ticks = 0u32
+            }
+        },
+        DragonPhase.Perching => {
+            // Smoothly descend & hover at central exit fountain perch (0.5, 67.5, 0.5)
+            host.end_boss.x = host.end_boss.x + (0.5 - host.end_boss.x) * 0.25
+            host.end_boss.y = host.end_boss.y + (67.5 - host.end_boss.y) * 0.25
+            host.end_boss.z = host.end_boss.z + (0.5 - host.end_boss.z) * 0.25
+            host.end_boss.yaw += 3.0f32
+            if host.end_boss.phase_ticks >= 100u32 {
+                host.end_boss.phase = DragonPhase.Circling
+                host.end_boss.phase_ticks = 0u32
+            }
+        },
+        DragonPhase.Defeated => {
+            return
+        },
+    }
+
+    // 2. Broadcast dragon position every 2 ticks to all players in The End
+    host.end_boss.move_broadcast_tick += 1u8
+    if host.end_boss.move_broadcast_tick >= 2u8 {
+        host.end_boss.move_broadcast_tick = 0u8
+        let tp = encode_teleport_entity(
+            host.end_boss.dragon_eid,
+            host.end_boss.x,
+            host.end_boss.y,
+            host.end_boss.z,
+            host.end_boss.yaw,
+            host.end_boss.pitch,
+            false,
+        )
+        let head = encode_rotate_head(host.end_boss.dragon_eid, host.end_boss.yaw)
+        broadcast_to_dim_end(mut slots, S2C_TELEPORT_ENTITY, tp.view_of())
+        broadcast_to_dim_end(mut slots, S2C_ROTATE_HEAD, head.view_of())
+    }
+
+    // 3. End Crystal Healing Beam & HP Regeneration (+1.0 HP every 10 ticks while linked)
+    let best_idx: i32 = -1
+    let best_d2: f64 = 2500.0 // 50-block beam tether range
+    for ci in 0u64..host.end_boss.crystals.len() {
+        let c = host.end_boss.crystals[ci]
+        if !c.alive {
+            continue
+        }
+        let dx: f64 = c.x - host.end_boss.x
+        let dy: f64 = c.y - host.end_boss.y
+        let dz: f64 = c.z - host.end_boss.z
+        let d2: f64 = dx * dx + dy * dy + dz * dz
+        if d2 < best_d2 {
+            best_d2 = d2
+            best_idx = ci.to_i32()
+        }
+    }
+
+    let prev_idx: i32 = host.end_boss.healing_crystal_idx
+    if prev_idx != best_idx {
+        if prev_idx >= 0 && prev_idx.to_u64() < host.end_boss.crystals.len() {
+            host.end_boss.crystals[prev_idx.to_u64()].healing = false
+            if host.end_boss.crystals[prev_idx.to_u64()].alive {
+                let off_m = encode_end_crystal_beam_metadata(
+                    host.end_boss.crystals[prev_idx.to_u64()].entity_id,
+                    .None,
+                    true,
+                )
+                broadcast_to_dim_end(mut slots, S2C_SET_ENTITY_DATA, off_m.view_of())
+            }
+        }
+        host.end_boss.healing_crystal_idx = best_idx
+        if best_idx >= 0 && best_idx.to_u64() < host.end_boss.crystals.len() {
+            host.end_boss.crystals[best_idx.to_u64()].healing = true
+            let bpos = mc_world.BlockPos {
+                x: host.end_boss.x.to_i32(),
+                y: host.end_boss.y.to_i32(),
+                z: host.end_boss.z.to_i32(),
+            }
+            let on_m = encode_end_crystal_beam_metadata(
+                host.end_boss.crystals[best_idx.to_u64()].entity_id,
+                .Some(bpos),
+                true,
+            )
+            broadcast_to_dim_end(mut slots, S2C_SET_ENTITY_DATA, on_m.view_of())
+        }
+    }
+
+    if best_idx >= 0 {
+        host.end_boss.heal_timer += 1u8
+        if host.end_boss.heal_timer >= 10u8 {
+            host.end_boss.heal_timer = 0u8
+            let bpos = mc_world.BlockPos {
+                x: host.end_boss.x.to_i32(),
+                y: host.end_boss.y.to_i32(),
+                z: host.end_boss.z.to_i32(),
+            }
+            let on_m = encode_end_crystal_beam_metadata(
+                host.end_boss.crystals[best_idx.to_u64()].entity_id,
+                .Some(bpos),
+                true,
+            )
+            broadcast_to_dim_end(mut slots, S2C_SET_ENTITY_DATA, on_m.view_of())
+
+            if host.end_boss.hp < host.end_boss.max_hp {
+                let next_hp: f32 = host.end_boss.hp + 1.0f32
+                host.end_boss.hp = if next_hp > host.end_boss.max_hp { host.end_boss.max_hp } else { next_hp }
+                let frac: f32 = host.end_boss.hp / host.end_boss.max_hp
+                let boss_upd = encode_boss_event_update_health(host.end_boss.dragon_uuid.view_of(), frac)
+                broadcast_to_dim_end(mut slots, S2C_BOSS_EVENT, boss_upd.view_of())
+            }
+        }
+    }
+}

@@ -121,13 +121,14 @@ pub fn DimWorld.release(move dw: DimWorld) {
 
 /// Ensures chunk `cp` is loaded in `dw`, reading real `<world_dir>/DIM-1/region/*.mca` or
 /// `<world_dir>/DIM1/region/*.mca` via `blood-anvil` when present, or generating authentic
-/// 5-biome pre-lit Nether terrain via `blood-worldgen` (`nether_gen`) / The End terrain on demand.
+/// 5-biome pre-lit Nether (`nether_gen`) / 5-biome pre-lit End (`end_gen`) terrain on demand.
 pub fn DimWorld.ensure_chunk_loaded(
     mut dw: DimWorld,
     world_dir: str,
-    seed: u64,
+    _seed: u64,
     cp: mc_world.ChunkPos,
     mut nether_gen: mc_world.NetherGenEngine,
+    mut end_gen: mc_world.EndGenEngine,
 ) -> (u64, bool) needs { std.sys.Fs } {
     if dw.chunk_index.lookup(cp) is .Some(existing) {
         return (existing, false)
@@ -176,7 +177,7 @@ pub fn DimWorld.ensure_chunk_loaded(
     }
 
     let from_disk: bool = disk_chunk.is_some()
-    let used_nether_wg = false
+    let used_wg = false
     let chunk: mc_world.Chunk = match disk_chunk {
         .Some(c) => {
             dw.disk_chunks_loaded += 1u64
@@ -188,10 +189,14 @@ pub fn DimWorld.ensure_chunk_loaded(
                 // Phase 7: real 5-biome pre-lit Nether (`DIM-1`) terrain via `blood-worldgen`!
                 let (wg_chunk, wg_nbt) = nether_gen.generate_chunk(cp)
                 disk_nbt = move wg_nbt
-                used_nether_wg = true
+                used_wg = true
                 move wg_chunk
             } else {
-                mc_world.generate_end_chunk(cp, seed)
+                // Phase 8: real 5-biome pre-lit The End (`DIM1`) terrain via `blood-worldgen` Phase 3!
+                let (wg_chunk, wg_nbt) = end_gen.generate_chunk(cp)
+                disk_nbt = move wg_nbt
+                used_wg = true
+                move wg_chunk
             }
         },
     }
@@ -227,7 +232,7 @@ pub fn DimWorld.ensure_chunk_loaded(
         base_nbt_bytes: move disk_nbt,
         pending_edits: [],
     })
-    (idx, used_nether_wg)
+    (idx, used_wg)
 }
 
 pub fn DimWorld.get_block(dw: DimWorld, pos: mc_world.BlockPos) -> u16 fails { mc_world.WorldError } {
@@ -980,6 +985,10 @@ pub fn transition_player_dimension(
         return
     }
     let actor_eid: i32 = slots[actor_idx].conn.entity_id
+    let prev_dim: u8 = slots[actor_idx].conn.dimension
+    if prev_dim == DIM_END && target_dim != DIM_END {
+        remove_end_boss_from_player(mut slots[actor_idx].conn, host)
+    }
 
     // 1. Tell peers in old dimension to despawn this player; clear player's old-dimension known peers & mobs
     let rem_self = encode_remove_entity(actor_eid)
@@ -1084,6 +1093,12 @@ pub fn transition_player_dimension(
     pos_buf.push_byte(0u8)
     write_varint(mut pos_buf, tid)
     send_packet(mut slots[actor_idx].conn, S2C_SYNC_PLAYER_POS, pos_buf.view_of())
+
+    // 7b. Entering The End: initialize Ender Dragon fight (if not already defeated) & sync boss bar + crystals
+    if target_dim == DIM_END {
+        ensure_end_dragon_fight_initialized(mut host)
+        sync_end_boss_to_player(mut slots[actor_idx].conn, host)
+    }
 
     // 8. Reclaim clean unviewed chunks across all 3 dimensions
     let _ = host.unload_unviewed_clean_chunks(slots.view_of(), host.chunk_radius + 1)

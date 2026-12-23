@@ -17,6 +17,9 @@ pub const WIRE_BIOME_DEEP_DARK: u16 = 11u16
 pub const WIRE_BIOME_DEEP_OCEAN: u16 = 14u16
 pub const WIRE_BIOME_DESERT: u16 = 15u16
 pub const WIRE_BIOME_DRIPSTONE_CAVES: u16 = 16u16
+pub const WIRE_BIOME_END_BARRENS: u16 = 17u16
+pub const WIRE_BIOME_END_HIGHLANDS: u16 = 18u16
+pub const WIRE_BIOME_END_MIDLANDS: u16 = 19u16
 pub const WIRE_BIOME_FOREST: u16 = 22u16
 pub const WIRE_BIOME_JUNGLE: u16 = 29u16
 pub const WIRE_BIOME_LUSH_CAVES: u16 = 31u16
@@ -24,6 +27,7 @@ pub const WIRE_BIOME_NETHER_WASTES: u16 = 35u16
 pub const WIRE_BIOME_OCEAN: u16 = 36u16
 pub const WIRE_BIOME_RIVER: u16 = 40u16
 pub const WIRE_BIOME_SAVANNA: u16 = 41u16
+pub const WIRE_BIOME_SMALL_END_ISLANDS: u16 = 43u16
 pub const WIRE_BIOME_SNOWY_PLAINS: u16 = 45u16
 pub const WIRE_BIOME_SOUL_SAND_VALLEY: u16 = 48u16
 pub const WIRE_BIOME_STONY_PEAKS: u16 = 50u16
@@ -33,7 +37,7 @@ pub const WIRE_BIOME_THE_END: u16 = 55u16
 pub const WIRE_BIOME_WARPED_FOREST: u16 = 58u16
 pub const WIRE_BIOME_WINDSWEPT_HILLS: u16 = 61u16
 
-/// Maps any `blood-worldgen` biome ID (`0..=22`: 15 Overworld surface + 3 cave + 5 Nether)
+/// Maps any `blood-worldgen` biome ID (`0..=27`: 15 Overworld surface + 3 cave + 5 Nether + 5 End)
 /// to its exact Vanilla 1.21.1 protocol registry index.
 pub fn worldgen_biome_to_wire_id(wg_biome: u8) -> u16 {
     match wg_biome {
@@ -60,6 +64,11 @@ pub fn worldgen_biome_to_wire_id(wg_biome: u8) -> u16 {
         20u8 => WIRE_BIOME_WARPED_FOREST,
         21u8 => WIRE_BIOME_SOUL_SAND_VALLEY,
         22u8 => WIRE_BIOME_BASALT_DELTAS,
+        23u8 => WIRE_BIOME_THE_END,
+        24u8 => WIRE_BIOME_END_HIGHLANDS,
+        25u8 => WIRE_BIOME_END_MIDLANDS,
+        26u8 => WIRE_BIOME_SMALL_END_ISLANDS,
+        27u8 => WIRE_BIOME_END_BARRENS,
         _ => WIRE_BIOME_PLAINS,
     }
 }
@@ -109,9 +118,6 @@ pub fn OverworldGenEngine.generate_chunk(mut eng: OverworldGenEngine, pos: Chunk
         sections.push(move sec)
     }
 
-    worldgen.encode_chunk_nbt_into(eng.scratch, mut eng.nbt_buf)
-    let raw_nbt = eng.nbt_buf.clone()
-
     let chunk = Chunk {
         pos,
         sections,
@@ -120,6 +126,7 @@ pub fn OverworldGenEngine.generate_chunk(mut eng: OverworldGenEngine, pos: Chunk
         revision: 1u64,
         item_count: 0i64,
     }
+    let raw_nbt = anvil.encode_nbt(chunk_to_anvil_nbt(chunk, 0i64))
     (move chunk, move raw_nbt)
 }
 
@@ -187,8 +194,81 @@ pub fn NetherGenEngine.generate_chunk(mut eng: NetherGenEngine, pos: ChunkPos) -
         sections.push(move sec)
     }
 
-    worldgen.encode_chunk_nbt_into(eng.scratch, mut eng.nbt_buf)
-    let raw_nbt = eng.nbt_buf.clone()
+    let chunk = Chunk {
+        pos,
+        sections,
+        dirty_mesh: true,
+        dirty_save: false,
+        revision: 1u64,
+        item_count: 0i64,
+    }
+    let raw_nbt = anvil.encode_nbt(chunk_to_anvil_nbt_for_dim(chunk, 0i32, 255i32, 4u64, 16u64, "minecraft:nether_wastes", 0i64))
+    (move chunk, move raw_nbt)
+}
+
+/// Reusable on-demand 1.21.1 The End (`DIM1`) generator backed by `blood-worldgen`'s
+/// Phase 3 SIMD End engine (`worldgen.EndNoiseRouter`: central obsidian-pillar main island
+/// with 10 deterministic pillars + iron-bar cages + central fountain + outer gateway,
+/// 1,000-block void gap, and outer 3D floating islands with chorus trees & End Cities).
+pub struct EndGenEngine {
+    pub seed: i64
+    pub router: worldgen.EndNoiseRouter
+    pub scratch: worldgen.ChunkScratch
+    pub nbt_buf: Vec<u8>
+    pub chunks_generated: u64
+    pub total_gen_ns: u64
+}
+
+pub fn EndGenEngine.new(seed: i64) -> EndGenEngine {
+    EndGenEngine {
+        seed,
+        router: worldgen.EndNoiseRouter.new(seed),
+        scratch: worldgen.ChunkScratch.new(),
+        nbt_buf: Vec.with_capacity_u8(65_536u64),
+        chunks_generated: 0u64,
+        total_gen_ns: 0u64,
+    }
+}
+
+/// Generates one authentic 5-biome pre-lit 1.21.1 The End (`DIM1`, `Y = 0..=255`) chunk via
+/// `blood-worldgen` Phase 3, storing sections `Y = 0..=15` in `Chunk.sections[4..20]` and
+/// returning full pre-lit Anvil NBT bytes ready for lossless `DIM1/region/*.mca` persistence.
+pub fn EndGenEngine.generate_chunk(mut eng: EndGenEngine, pos: ChunkPos) -> (Chunk, Vec<u8>) {
+    let t0: u64 = std.perf.now_ns()
+    worldgen.generate_end_chunk_into(eng.router, pos.x, pos.z, mut eng.scratch)
+    let dt: u64 = std.perf.now_ns() - t0
+    eng.chunks_generated += 1u64
+    eng.total_gen_ns += dt
+
+    let blocks_ro = eng.scratch.blocks.view_of()
+    let biomes_ro = eng.scratch.biomes.view_of()
+    let sections: Vec<ChunkSection> = Vec.with_capacity<ChunkSection>(SECTIONS_PER_CHUNK)
+
+    // Unused below-0 sections (`section_y = -4..-1`)
+    for si in 0u64..4u64 {
+        let sy: i8 = (si.to_i32() - 4i32).to_i8()
+        let sec = ChunkSection.new_air(sy)
+        sec.biome_id = WIRE_BIOME_THE_END
+        sections.push(move sec)
+    }
+
+    // Active 16 End sections (`section_y = 0..=15`, covering Y = 0..255)
+    for esi in 0u64..16u64 {
+        let sy: i8 = esi.to_i8()
+        let b_start: u64 = esi * SECTION_VOLUME
+        let sec = ChunkSection.from_states(sy, blocks_ro[b_start..(b_start + SECTION_VOLUME)])
+        let wg_bio: u8 = biomes_ro[esi * 64u64 + 42u64]
+        sec.biome_id = worldgen_biome_to_wire_id(wg_bio)
+        sections.push(move sec)
+    }
+
+    // Unused above-255 sections (`section_y = 16..=19`)
+    for si in 20u64..SECTIONS_PER_CHUNK {
+        let sy: i8 = (si.to_i32() - 4i32).to_i8()
+        let sec = ChunkSection.new_air(sy)
+        sec.biome_id = WIRE_BIOME_THE_END
+        sections.push(move sec)
+    }
 
     let chunk = Chunk {
         pos,
@@ -198,6 +278,7 @@ pub fn NetherGenEngine.generate_chunk(mut eng: NetherGenEngine, pos: ChunkPos) -
         revision: 1u64,
         item_count: 0i64,
     }
+    let raw_nbt = anvil.encode_nbt(chunk_to_anvil_nbt_for_dim(chunk, 0i32, 255i32, 4u64, 16u64, "minecraft:the_end", 0i64))
     (move chunk, move raw_nbt)
 }
 

@@ -10,6 +10,9 @@ pub const ENTITY_TYPE_CAT: i32 = 15
 pub const ENTITY_TYPE_CHICKEN: i32 = 19
 pub const ENTITY_TYPE_COW: i32 = 22
 pub const ENTITY_TYPE_CREEPER: i32 = 23
+pub const ENTITY_TYPE_END_CRYSTAL: i32 = 30
+pub const ENTITY_TYPE_ENDER_DRAGON: i32 = 31
+pub const ENTITY_TYPE_EXPERIENCE_ORB: i32 = 38
 pub const ENTITY_TYPE_HORSE: i32 = 53
 pub const ENTITY_TYPE_ITEM: i32 = 58
 pub const ENTITY_TYPE_PARROT: i32 = 75
@@ -25,9 +28,11 @@ pub const ENTITY_TYPE_PLAYER: i32 = 128
 
 // Play S2C packet IDs (1.21.1 / protocol 767)
 pub const S2C_ADD_ENTITY: i32 = 0x01
+pub const S2C_ADD_EXPERIENCE_ORB: i32 = 0x02
 pub const S2C_ACK_BLOCK_CHANGE: i32 = 0x05
 pub const S2C_BLOCK_ENTITY_DATA: i32 = 0x07
 pub const S2C_BLOCK_UPDATE: i32 = 0x09
+pub const S2C_BOSS_EVENT: i32 = 0x0a
 pub const S2C_CHUNK_BATCH_FINISHED: i32 = 0x0c
 pub const S2C_CHUNK_BATCH_START: i32 = 0x0d
 pub const S2C_CONTAINER_CLOSE: i32 = 0x12
@@ -55,6 +60,7 @@ pub const S2C_ROTATE_HEAD: i32 = 0x48
 pub const S2C_SET_HELD_ITEM: i32 = 0x53
 pub const S2C_SET_CENTER_CHUNK: i32 = 0x54
 pub const S2C_SET_DEFAULT_SPAWN: i32 = 0x56
+pub const S2C_SET_ENTITY_DATA: i32 = 0x58
 pub const S2C_SET_ENTITY_MOTION: i32 = 0x5a
 pub const S2C_SET_EXPERIENCE: i32 = 0x5c
 pub const S2C_SET_HEALTH: i32 = 0x5d
@@ -68,12 +74,31 @@ pub const WINDOW_TYPE_ANVIL: i32 = 8
 pub const WINDOW_TYPE_BLAST_FURNACE: i32 = 10
 pub const WINDOW_TYPE_BREWING_STAND: i32 = 11
 pub const WINDOW_TYPE_CRAFTING_TABLE: i32 = 11
+pub const WINDOW_TYPE_ENCHANTMENT: i32 = 13
 pub const WINDOW_TYPE_FURNACE: i32 = 14
 pub const WINDOW_TYPE_MERCHANT: i32 = 19
 pub const WINDOW_TYPE_SMOKER: i32 = 22
 
 // Exact 1.21.1 minecraft:data_component_type protocol IDs
 pub const DATA_COMPONENT_CUSTOM_NAME: i32 = 5
+pub const DATA_COMPONENT_ENCHANTMENTS: i32 = 9
+
+// Exact 1.21.1 minecraft:enchantment registry indices (matching build_vanilla_1_21_1_registries_known_pack)
+pub const ENCHANT_EFFICIENCY: i32 = 8
+pub const ENCHANT_FIRE_ASPECT: i32 = 10
+pub const ENCHANT_FORTUNE: i32 = 13
+pub const ENCHANT_KNOCKBACK: i32 = 17
+pub const ENCHANT_LOOTING: i32 = 18
+pub const ENCHANT_PROTECTION: i32 = 27
+pub const ENCHANT_SHARPNESS: i32 = 32
+pub const ENCHANT_SMITE: i32 = 34
+pub const ENCHANT_UNBREAKING: i32 = 39
+
+// BossEventS2C (0x0A) constants
+pub const BOSS_COLOR_PINK: i32 = 0
+pub const BOSS_COLOR_PURPLE: i32 = 5
+pub const BOSS_DIVISION_NONE: i32 = 0
+pub const BOSS_FLAG_PLAY_MUSIC: u8 = 0x02u8
 
 // Vanilla 1.21.1 block entity type protocol IDs
 pub const BLOCK_ENTITY_TYPE_FURNACE: i32 = 0
@@ -105,6 +130,7 @@ pub const C2S_CHUNK_BATCH_RECEIVED: i32 = 0x08
 pub const C2S_CLIENT_COMMAND: i32 = 0x09
 pub const C2S_CLIENT_TICK_END: i32 = 0x09
 pub const C2S_CLIENT_INFORMATION: i32 = 0x0a
+pub const C2S_CONTAINER_BUTTON_CLICK: i32 = 0x0d
 pub const C2S_CONTAINER_CLICK: i32 = 0x0e
 pub const C2S_CONTAINER_CLOSE: i32 = 0x0f
 pub const C2S_CUSTOM_PAYLOAD: i32 = 0x12
@@ -936,21 +962,93 @@ pub fn write_wire_slot(mut out: std.bytes.Bytes, st: ItemStack) {
     }
 }
 
-/// Writes one 1.21.1 `Slot` with an optional `minecraft:custom_name` (`id = 5`) anonymous NBT component.
-pub fn write_wire_slot_named(mut out: std.bytes.Bytes, st: ItemStack, custom_name: str) {
+/// One Vanilla 1.21.1 item enchantment (`minecraft:enchantment` registry index + level `1..=5`).
+@derive(Copy, Eq, Show)
+pub struct ItemEnchantment {
+    pub id: i32
+    pub level: i32
+}
+
+/// Maps a Vanilla 1.21.1 `minecraft:enchantment` registry index to its resource ID string.
+pub fn enchantment_id_to_name(ench_id: i32) -> str {
+    match ench_id {
+        8 => "minecraft:efficiency",
+        10 => "minecraft:fire_aspect",
+        13 => "minecraft:fortune",
+        17 => "minecraft:knockback",
+        18 => "minecraft:looting",
+        27 => "minecraft:protection",
+        32 => "minecraft:sharpness",
+        34 => "minecraft:smite",
+        39 => "minecraft:unbreaking",
+        _ => "minecraft:unbreaking",
+    }
+}
+
+/// Parses a Vanilla 1.21.1 enchantment resource ID string to its protocol-767 registry index.
+pub fn enchantment_name_to_id(raw: str) -> Option<i32> {
+    let name: str = if raw.starts_with("minecraft:") {
+        raw[10u64..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    match name {
+        "efficiency" => .Some(ENCHANT_EFFICIENCY),
+        "fire_aspect" => .Some(ENCHANT_FIRE_ASPECT),
+        "fortune" => .Some(ENCHANT_FORTUNE),
+        "knockback" => .Some(ENCHANT_KNOCKBACK),
+        "looting" => .Some(ENCHANT_LOOTING),
+        "protection" => .Some(ENCHANT_PROTECTION),
+        "sharpness" => .Some(ENCHANT_SHARPNESS),
+        "smite" => .Some(ENCHANT_SMITE),
+        "unbreaking" => .Some(ENCHANT_UNBREAKING),
+        _ => .None,
+    }
+}
+
+/// Writes one 1.21.1 `Slot` with optional `minecraft:custom_name` (`id = 5`) and
+/// `minecraft:enchantments` (`id = 9`, `ItemEnchantments.STREAM_CODEC`) components.
+pub fn write_wire_slot_full(
+    mut out: std.bytes.Bytes,
+    st: ItemStack,
+    custom_name: str,
+    enchants: [ItemEnchantment],
+) {
     if st.is_empty() {
         write_varint(mut out, 0)
-    } else if custom_name == "" {
+        return
+    }
+    let has_name: bool = custom_name != ""
+    let has_ench: bool = enchants.len() > 0u64
+    if !has_name && !has_ench {
         write_wire_slot(mut out, st)
-    } else {
-        write_varint(mut out, st.count)
-        write_varint(mut out, st.item_id)
-        write_varint(mut out, 1) // 1 added component (custom_name)
-        write_varint(mut out, 0) // 0 removed components
+        return
+    }
+    let added: i32 = (if has_name { 1 } else { 0 }) + (if has_ench { 1 } else { 0 })
+    write_varint(mut out, st.count)
+    write_varint(mut out, st.item_id)
+    write_varint(mut out, added)
+    write_varint(mut out, 0)
+    if has_name {
         write_varint(mut out, DATA_COMPONENT_CUSTOM_NAME)
         let nbt = nbt_plain_text(custom_name)
         out.push_bytes(nbt.view_of())
     }
+    if has_ench {
+        write_varint(mut out, DATA_COMPONENT_ENCHANTMENTS)
+        write_varint(mut out, enchants.len().to_i32())
+        for i in 0u64..enchants.len() {
+            write_varint(mut out, enchants[i].id)
+            write_varint(mut out, enchants[i].level)
+        }
+        write_bool(mut out, true) // show_in_tooltip
+    }
+}
+
+/// Writes one 1.21.1 `Slot` with an optional `minecraft:custom_name` (`id = 5`) anonymous NBT component.
+pub fn write_wire_slot_named(mut out: std.bytes.Bytes, st: ItemStack, custom_name: str) {
+    let empty_e: Vec<ItemEnchantment> = []
+    write_wire_slot_full(mut out, st, custom_name, empty_e.view_of())
 }
 
 priv fn skip_anon_nbt_tag(buf: [u8], pos: u64, tag_id: u8) -> u64 fails { WireError } {
@@ -1013,6 +1111,18 @@ pub fn read_wire_slot(buf: [u8], pos: u64) -> (ItemStack, u64) fails { WireError
         if comp_id == DATA_COMPONENT_CUSTOM_NAME {
             let (root_tag, np2) = read_u8(buf, np1)?
             cur = skip_anon_nbt_tag(buf, np2, root_tag)?
+        } else if comp_id == DATA_COMPONENT_ENCHANTMENTS {
+            let (ecnt, ep) = read_varint(buf, np1)?
+            if ecnt < 0 || ecnt > 64 {
+                fail WireError.InvalidData
+            }
+            for _ in 0i32..ecnt {
+                let (_eid, ep1) = read_varint(buf, ep)?
+                let (_elvl, ep2) = read_varint(buf, ep1)?
+                ep = ep2
+            }
+            let (_show, ep3) = read_bool(buf, ep)?
+            cur = ep3
         } else {
             // Best-effort skip unknown scalar component if ever sent
             let (_v, np2) = read_varint(buf, np1)?
@@ -1024,6 +1134,137 @@ pub fn read_wire_slot(buf: [u8], pos: u64) -> (ItemStack, u64) fails { WireError
         cur = np1
     }
     (ItemStack { item_id, count }, cur)
+}
+
+/// Encodes `ContainerSetContentS2C` (0x13) with per-slot optional `minecraft:custom_name`
+/// and `minecraft:enchantments` (`id = 9`) components.
+pub fn encode_container_set_content_full(
+    window_id: u8,
+    state_id: i32,
+    slots: [ItemStack],
+    names: [str],
+    enchants: [Vec<ItemEnchantment>],
+    carried: ItemStack,
+    carried_name: str,
+    carried_enchants: [ItemEnchantment],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + slots.len() * 14u64)
+    out.push_byte(window_id)
+    write_varint(mut out, state_id)
+    write_varint(mut out, slots.len().to_i32())
+    let empty_e: Vec<ItemEnchantment> = []
+    for i in 0u64..slots.len() {
+        let nm: str = if i < names.len() { names[i].clone() } else { "" }
+        if i < enchants.len() {
+            write_wire_slot_full(mut out, slots[i], nm, enchants[i].view_of())
+        } else {
+            write_wire_slot_full(mut out, slots[i], nm, empty_e.view_of())
+        }
+    }
+    write_wire_slot_full(mut out, carried, carried_name, carried_enchants)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `ContainerSetSlotS2C` (0x15) with optional `custom_name` and `enchantments` components.
+pub fn encode_container_set_slot_full(
+    window_id: u8,
+    state_id: i32,
+    slot: i16,
+    st: ItemStack,
+    custom_name: str,
+    enchants: [ItemEnchantment],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_byte(window_id)
+    write_varint(mut out, state_id)
+    write_i16_be(mut out, slot)
+    write_wire_slot_full(mut out, st, custom_name, enchants)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `BossEventS2C` (`0x0A`) Add action (`action = 0`) for the Ender Dragon purple boss bar.
+pub fn encode_boss_event_add(
+    uuid: [u8],
+    title: str,
+    health: f32,
+    color: i32,
+    division: i32,
+    flags: u8,
+) -> Vec<u8> {
+    let nbt = nbt_plain_text(title)
+    let out = std.bytes.Bytes.with_capacity(32u64 + nbt.len())
+    out.push_bytes(uuid)
+    write_varint(mut out, 0) // action = Add
+    out.push_bytes(nbt.view_of())
+    write_f32_be(mut out, health)
+    write_varint(mut out, color)
+    write_varint(mut out, division)
+    out.push_byte(flags)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `BossEventS2C` (`0x0A`) UpdateHealth action (`action = 2`).
+pub fn encode_boss_event_update_health(uuid: [u8], health: f32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    out.push_bytes(uuid)
+    write_varint(mut out, 2) // action = UpdateHealth
+    write_f32_be(mut out, health)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `BossEventS2C` (`0x0A`) Remove action (`action = 1`).
+pub fn encode_boss_event_remove(uuid: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    out.push_bytes(uuid)
+    write_varint(mut out, 1) // action = Remove
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `SetEntityDataS2C` (`0x58`) for a Vanilla 1.21.1 `EndCrystal` (`index 8 = Optional<BlockPos>`
+/// beam target serializer `11`, `index 9 = Boolean` `show_bottom` serializer `8`).
+pub fn encode_end_crystal_beam_metadata(
+    entity_id: i32,
+    beam_target: Option<mc_world.BlockPos>,
+    show_bottom: bool,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    write_varint(mut out, entity_id)
+    // Entry 8: DATA_BEAM_TARGET (serializer 11 = OPTIONAL_BLOCK_POS)
+    out.push_byte(8u8)
+    write_varint(mut out, 11)
+    match beam_target {
+        .Some(pos) => {
+            write_bool(mut out, true)
+            out.push_u64_be(pack_block_pos_1211(pos.x, pos.y, pos.z))
+        },
+        .None => {
+            write_bool(mut out, false)
+        },
+    }
+    // Entry 9: DATA_SHOW_BOTTOM (serializer 8 = BOOLEAN)
+    out.push_byte(9u8)
+    write_varint(mut out, 8)
+    write_bool(mut out, show_bottom)
+    // End-of-metadata sentinel
+    out.push_byte(0xffu8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes `AddExperienceOrbS2C` (`0x02`) for Vanilla 1.21.1.
+pub fn encode_add_experience_orb(
+    entity_id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    count: i16,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    write_varint(mut out, entity_id)
+    write_f64_be(mut out, x)
+    write_f64_be(mut out, y)
+    write_f64_be(mut out, z)
+    write_i16_be(mut out, count)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Encodes `ContainerSetContentS2C` (0x13) with per-slot optional `minecraft:custom_name` components.

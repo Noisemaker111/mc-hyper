@@ -641,3 +641,458 @@ pub fn handle_anvil_container_click(mut conn: ConnState, pkt: ClickContainerPack
     recompute_anvil_output(mut conn)
     sync_anvil_window(mut conn, pkt.window_id)
 }
+
+// ---------------------------------------------------------------------------
+// Protocol-767 Enchanting Table (`OpenScreen type=13` + Bookshelf Scan +
+// `ContainerSetData 0x14` + `ContainerButtonClick 0x0D` + `minecraft:enchantments`)
+// ---------------------------------------------------------------------------
+
+pub const ENCHANT_SLOT_COUNT: u64 = 2u64 // slot 0 = item to enchant, slot 1 = lapis lazuli
+
+/// Scans the exact Vanilla 5x5 ring at distance 2 around `table_pos` (`dy = 0..=1`,
+/// verifying the intervening block at `(dx/2, dy, dz/2)` is air) and counts
+/// `minecraft:bookshelf` (`2096`) blocks up to Vanilla's cap of 15 (unlocking level-30 enchants).
+pub fn count_nearby_bookshelves(host: WorldHost, dim: u8, table_pos: mc_world.BlockPos) -> i32 {
+    let count: i32 = 0
+    for dx in -2i32..=2i32 {
+        for dz in -2i32..=2i32 {
+            let adx: i32 = if dx < 0 { -dx } else { dx }
+            let adz: i32 = if dz < 0 { -dz } else { dz }
+            if adx != 2 && adz != 2 {
+                continue
+            }
+            let mid_x: i32 = table_pos.x + (dx / 2)
+            let mid_z: i32 = table_pos.z + (dz / 2)
+            for dy in 0i32..=1i32 {
+                let mid_p = mc_world.BlockPos { x: mid_x, y: table_pos.y + dy, z: mid_z }
+                let mid_opt: Option<u16> = try host.get_block_in_dim(dim, mid_p)
+                let mid_st: u16 = mid_opt ?? mc_world.STONE_STATE
+                if !mc_world.is_air_state(mid_st) {
+                    continue
+                }
+                let shelf_p = mc_world.BlockPos { x: table_pos.x + dx, y: table_pos.y + dy, z: table_pos.z + dz }
+                let shelf_opt: Option<u16> = try host.get_block_in_dim(dim, shelf_p)
+                let shelf_st: u16 = shelf_opt ?? mc_world.AIR_STATE
+                if shelf_st == mc_world.BOOKSHELF_STATE {
+                    count += 1
+                    if count >= 15 {
+                        return 15
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Returns item enchant category: `1 = sword`, `2 = tool`, `3 = armor`, `4 = book`, `0 = none`.
+pub fn enchant_item_category(item_id: i32) -> u8 {
+    if item_id == ITEM_WOODEN_SWORD
+        || item_id == ITEM_STONE_SWORD
+        || item_id == ITEM_IRON_SWORD
+        || item_id == ITEM_DIAMOND_SWORD
+        || item_id == ITEM_NETHERITE_SWORD
+    {
+        return 1u8
+    }
+    if item_id == ITEM_WOODEN_PICKAXE
+        || item_id == ITEM_STONE_PICKAXE
+        || item_id == ITEM_IRON_PICKAXE
+        || item_id == ITEM_DIAMOND_PICKAXE
+        || item_id == ITEM_WOODEN_AXE
+        || item_id == ITEM_STONE_AXE
+        || item_id == ITEM_IRON_AXE
+        || item_id == ITEM_DIAMOND_AXE
+        || item_id == ITEM_WOODEN_SHOVEL
+        || item_id == ITEM_STONE_SHOVEL
+        || item_id == ITEM_IRON_SHOVEL
+        || item_id == ITEM_DIAMOND_SHOVEL
+    {
+        return 2u8
+    }
+    if item_id >= ITEM_IRON_CHESTPLATE && item_id <= ITEM_DIAMOND_BOOTS {
+        return 3u8
+    }
+    if item_id == ITEM_BOOK {
+        return 4u8
+    }
+    0u8
+}
+
+@overflow(wrap)
+priv fn enchant_mix(seed: i32, salt: u64) -> u64 {
+    let x: u64 = (seed.to_i64().to_u64() ^ 0x9E37_79B9_7F4A_7C15u64) + salt * 0xBF58_476D_1CE4_E5B9u64
+    x ^= x >> 30u64
+    x *= 0xBF58_476D_1CE4_E5B9u64
+    x ^= x >> 27u64
+    x *= 0x94D0_49BB_1331_11EBu64
+    x ^ (x >> 31u64)
+}
+
+/// Recomputes Vanilla 1.21.1 Enchanting Table level requirements (1..=30 based on bookshelves),
+/// clue enchantment IDs, and clue enchantment levels for `conn.station_slots[0]`.
+pub fn recompute_enchant_offers(mut conn: ConnState) {
+    for ti in 0u64..3u64 {
+        conn.enchant_costs[ti] = 0
+        conn.enchant_ids[ti] = -1
+        conn.enchant_levels[ti] = -1
+    }
+    let target = conn.station_slots[0]
+    if target.is_empty() || conn.station_enchants[0].len() > 0u64 {
+        return
+    }
+    let cat: u8 = enchant_item_category(target.item_id)
+    if cat == 0u8 {
+        return
+    }
+
+    let b: i32 = if conn.enchant_bookshelves < 0 { 0 } else if conn.enchant_bookshelves > 15 { 15 } else { conn.enchant_bookshelves }
+    let r0: i32 = (enchant_mix(conn.enchant_seed, target.item_id.to_i64().to_u64() + 1u64) % 8u64).to_i32()
+    let r1: i32 = (enchant_mix(conn.enchant_seed, target.item_id.to_i64().to_u64() + 2u64) % (b + 1).to_u64()).to_i32()
+    let base: i32 = 1 + r0 + (b / 2) + r1
+
+    let c0: i32 = if base / 3 < 1 { 1 } else { base / 3 }
+    let c1: i32 = (base * 2) / 3 + 1
+    let c2_raw: i32 = if base > b * 2 { base } else { b * 2 }
+    let c2: i32 = if c2_raw > 30 { 30 } else if c2_raw < c1 { c1 } else { c2_raw }
+    conn.enchant_costs[0] = c0
+    conn.enchant_costs[1] = c1
+    conn.enchant_costs[2] = c2
+
+    for ti in 0u64..3u64 {
+        let lvl_req: i32 = conn.enchant_costs[ti]
+        let tier_lvl: i32 = if lvl_req >= 26 {
+            4
+        } else if lvl_req >= 16 {
+            3
+        } else if lvl_req >= 8 {
+            2
+        } else {
+            1
+        }
+        if cat == 1u8 {
+            // Sword: Sharpness (32), Unbreaking (39), Knockback (17)
+            conn.enchant_ids[ti] = if ti == 0u64 {
+                ENCHANT_SHARPNESS
+            } else if ti == 1u64 {
+                ENCHANT_UNBREAKING
+            } else {
+                ENCHANT_SHARPNESS
+            }
+            conn.enchant_levels[ti] = if conn.enchant_ids[ti] == ENCHANT_UNBREAKING && tier_lvl > 3 { 3 } else { tier_lvl }
+        } else if cat == 2u8 {
+            // Pickaxe/Axe/Shovel: Efficiency (8), Unbreaking (39), Fortune (13)
+            conn.enchant_ids[ti] = if ti == 1u64 { ENCHANT_UNBREAKING } else { ENCHANT_EFFICIENCY }
+            conn.enchant_levels[ti] = if conn.enchant_ids[ti] == ENCHANT_UNBREAKING && tier_lvl > 3 { 3 } else { tier_lvl }
+        } else if cat == 3u8 {
+            // Armor: Protection (27), Unbreaking (39)
+            conn.enchant_ids[ti] = if ti == 1u64 { ENCHANT_UNBREAKING } else { ENCHANT_PROTECTION }
+            conn.enchant_levels[ti] = if conn.enchant_ids[ti] == ENCHANT_UNBREAKING && tier_lvl > 3 { 3 } else { tier_lvl }
+        } else {
+            // Book
+            conn.enchant_ids[ti] = if ti == 0u64 {
+                ENCHANT_UNBREAKING
+            } else if ti == 1u64 {
+                ENCHANT_EFFICIENCY
+            } else {
+                ENCHANT_SHARPNESS
+            }
+            conn.enchant_levels[ti] = if conn.enchant_ids[ti] == ENCHANT_UNBREAKING && tier_lvl > 3 { 3 } else { tier_lvl }
+        }
+    }
+}
+
+/// Builds the 38-slot wire array for `minecraft:enchantment` (`0` item, `1` lapis, `2..=28` main, `29..=37` hotbar).
+pub fn build_enchanting_window_slots(station_slots: [ItemStack], inv: [ItemStack]) -> Vec<ItemStack> {
+    let out = Vec.with_capacity<ItemStack>(38u64)
+    for i in 0u64..ENCHANT_SLOT_COUNT {
+        out.push(if i < station_slots.len() { station_slots[i] } else { ItemStack.empty() })
+    }
+    for i in 9u64..36u64 {
+        out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
+    }
+    for i in 0u64..9u64 {
+        out.push(if i < inv.len() { inv[i] } else { ItemStack.empty() })
+    }
+    out
+}
+
+priv fn build_enchanting_window_names(station_names: [str], inv_names: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(38u64)
+    for i in 0u64..ENCHANT_SLOT_COUNT {
+        out.push(if i < station_names.len() { station_names[i].clone() } else { "" })
+    }
+    for i in 9u64..36u64 {
+        out.push(if i < inv_names.len() { inv_names[i].clone() } else { "" })
+    }
+    for i in 0u64..9u64 {
+        out.push(if i < inv_names.len() { inv_names[i].clone() } else { "" })
+    }
+    out
+}
+
+priv fn build_enchanting_window_enchants(
+    station_enchants: [Vec<ItemEnchantment>],
+    inv_enchants: [Vec<ItemEnchantment>],
+) -> Vec<Vec<ItemEnchantment>> {
+    let out = Vec.with_capacity<Vec<ItemEnchantment>>(38u64)
+    for i in 0u64..ENCHANT_SLOT_COUNT {
+        out.push(if i < station_enchants.len() { station_enchants[i].clone() } else { [] })
+    }
+    for i in 9u64..36u64 {
+        out.push(if i < inv_enchants.len() { inv_enchants[i].clone() } else { [] })
+    }
+    for i in 0u64..9u64 {
+        out.push(if i < inv_enchants.len() { inv_enchants[i].clone() } else { [] })
+    }
+    out
+}
+
+/// Syncs `ContainerSetContentS2C (0x13)` (with `minecraft:enchantments` components) and all
+/// 10 `ContainerSetDataS2C (0x14)` enchanting properties (`0..2` costs, `3` seed, `4..6` clue IDs, `7..9` clue levels).
+pub fn sync_enchanting_window(mut conn: ConnState, window_id: u8) {
+    conn.inv_state_id += 1
+    let wslots = build_enchanting_window_slots(conn.station_slots.view_of(), conn.hotbar.view_of())
+    let wnames = build_enchanting_window_names(conn.station_names.view_of(), conn.item_custom_names.view_of())
+    let wench = build_enchanting_window_enchants(conn.station_enchants.view_of(), conn.item_enchants.view_of())
+    let cpkt = encode_container_set_content_full(
+        window_id,
+        conn.inv_state_id,
+        wslots.view_of(),
+        wnames.view_of(),
+        wench.view_of(),
+        conn.carried,
+        conn.carried_name,
+        conn.carried_enchants.view_of(),
+    )
+    send_packet(mut conn, S2C_CONTAINER_SET_CONTENT, cpkt.view_of())
+
+    for ti in 0u64..3u64 {
+        let p_cost = encode_container_set_data(window_id, ti.to_i16(), conn.enchant_costs[ti].to_i16())
+        send_packet(mut conn, S2C_CONTAINER_SET_DATA, p_cost.view_of())
+    }
+    let p_seed = encode_container_set_data(window_id, 3i16, (conn.enchant_seed & 0x7FFF).to_i16())
+    send_packet(mut conn, S2C_CONTAINER_SET_DATA, p_seed.view_of())
+    for ti in 0u64..3u64 {
+        let p_id = encode_container_set_data(window_id, (4u64 + ti).to_i16(), conn.enchant_ids[ti].to_i16())
+        send_packet(mut conn, S2C_CONTAINER_SET_DATA, p_id.view_of())
+    }
+    for ti in 0u64..3u64 {
+        let p_lvl = encode_container_set_data(window_id, (7u64 + ti).to_i16(), conn.enchant_levels[ti].to_i16())
+        send_packet(mut conn, S2C_CONTAINER_SET_DATA, p_lvl.view_of())
+    }
+}
+
+/// Opens Protocol-767 Enchanting Table (`OpenScreen 0x33 type=13`), scanning surrounding
+/// bookshelves (`0..=15`) for level 1..30 offers.
+pub fn open_enchanting_screen(mut conn: ConnState, host: WorldHost, pos: mc_world.BlockPos) {
+    let wid: u8 = conn.next_window_id
+    conn.next_window_id = if wid >= 100u8 { 1u8 } else { wid + 1u8 }
+    conn.open_window_id = wid
+    conn.open_container_kind = CONTAINER_ENCHANTING
+    conn.open_container_pos = pos
+    conn.enchant_bookshelves = count_nearby_bookshelves(host, conn.dimension, pos)
+    for si in 0u64..STATION_SLOT_COUNT {
+        conn.station_slots[si] = ItemStack.empty()
+        conn.station_names[si] = ""
+        conn.station_enchants[si].clear()
+    }
+    recompute_enchant_offers(mut conn)
+    let open_pkt = encode_open_screen(wid.to_i32(), WINDOW_TYPE_ENCHANTMENT, "Enchant")
+    send_packet(mut conn, S2C_OPEN_SCREEN, open_pkt.view_of())
+    sync_enchanting_window(mut conn, wid)
+}
+
+/// Applies one `ClickContainerC2S (0x0E)` click inside an open Enchanting Table window
+/// (`0` item, `1` lapis, `2..=28` main inv `9..36`, `29..=37` hotbar `0..9`).
+pub fn handle_enchant_container_click(mut conn: ConnState, pkt: ClickContainerPacket) {
+    if pkt.slot < 0i16 {
+        return
+    }
+    let s: u64 = pkt.slot.to_u64()
+    if s < ENCHANT_SLOT_COUNT {
+        if pkt.mode == 1 {
+            // Shift-click item/lapis out of enchanting table back to player inventory
+            let st = conn.station_slots[s]
+            if !st.is_empty() {
+                let nm: str = conn.station_names[s].clone()
+                let enchs = conn.station_enchants[s].clone()
+                let (added, touched) = hotbar_add_item(mut conn.hotbar, st.item_id, st.count)
+                if added > 0 && touched >= 0i16 {
+                    let tu: u64 = touched.to_u64()
+                    if nm != "" && tu < conn.item_custom_names.len() {
+                        conn.item_custom_names[tu] = move nm
+                    }
+                    if enchs.len() > 0u64 && tu < conn.item_enchants.len() {
+                        conn.item_enchants[tu] = move enchs
+                    }
+                }
+                conn.station_slots[s].count -= added
+                if conn.station_slots[s].count <= 0 {
+                    conn.station_slots[s] = ItemStack.empty()
+                    conn.station_names[s] = ""
+                    conn.station_enchants[s].clear()
+                }
+            }
+            recompute_enchant_offers(mut conn)
+            sync_enchanting_window(mut conn, pkt.window_id)
+            return
+        }
+        // Only allow lapis lazuli into slot 1
+        if s == 1u64 && !conn.carried.is_empty() && conn.carried.item_id != ITEM_LAPIS_LAZULI {
+            sync_enchanting_window(mut conn, pkt.window_id)
+            return
+        }
+        let prev_slot = conn.station_slots[s]
+        let prev_name: str = conn.station_names[s].clone()
+        let prev_ench = conn.station_enchants[s].clone()
+        let prev_carried = conn.carried
+        let prev_cname: str = conn.carried_name.clone()
+        let prev_cench = conn.carried_enchants.clone()
+        let (nt, nc) = apply_slot_pickup_place(prev_slot, prev_carried, pkt.button)
+        conn.station_slots[s] = nt
+        conn.carried = nc
+        if nt.is_empty() {
+            conn.station_names[s] = ""
+            conn.station_enchants[s].clear()
+        } else if prev_slot.is_empty() && !prev_carried.is_empty() {
+            conn.station_names[s] = move prev_cname
+            conn.station_enchants[s] = move prev_cench
+        }
+        if nc.is_empty() {
+            conn.carried_name = ""
+            conn.carried_enchants.clear()
+        } else if prev_carried.is_empty() && !prev_slot.is_empty() {
+            conn.carried_name = move prev_name
+            conn.carried_enchants = move prev_ench
+        }
+        recompute_enchant_offers(mut conn)
+        sync_enchanting_window(mut conn, pkt.window_id)
+        return
+    }
+
+    let inv_idx_opt: Option<u64> = if s >= 2u64 && s <= 28u64 {
+        .Some(s + 7u64) // 2..=28 -> 9..=35
+    } else if s >= 29u64 && s <= 37u64 {
+        .Some(s - 29u64) // 29..=37 -> 0..=8
+    } else {
+        .None
+    }
+    if inv_idx_opt is .Some(inv_idx) && inv_idx < conn.hotbar.len() {
+        if pkt.mode == 1 {
+            // Shift-click from inventory into enchanting table: lapis -> slot 1, enchantable -> slot 0
+            let st = conn.hotbar[inv_idx]
+            if !st.is_empty() {
+                if st.item_id == ITEM_LAPIS_LAZULI {
+                    if conn.station_slots[1].is_empty() {
+                        conn.station_slots[1] = st
+                        conn.hotbar[inv_idx] = ItemStack.empty()
+                    } else if conn.station_slots[1].item_id == ITEM_LAPIS_LAZULI {
+                        let space: i32 = MAX_STACK_COUNT - conn.station_slots[1].count
+                        let take: i32 = if st.count < space { st.count } else { space }
+                        conn.station_slots[1].count += take
+                        conn.hotbar[inv_idx].count -= take
+                        if conn.hotbar[inv_idx].count <= 0 {
+                            conn.hotbar[inv_idx] = ItemStack.empty()
+                        }
+                    }
+                } else if enchant_item_category(st.item_id) != 0u8 && conn.station_slots[0].is_empty() {
+                    conn.station_slots[0] = ItemStack { item_id: st.item_id, count: 1 }
+                    conn.station_names[0] = conn.item_custom_names[inv_idx].clone()
+                    conn.station_enchants[0] = conn.item_enchants[inv_idx].clone()
+                    conn.hotbar[inv_idx].count -= 1
+                    if conn.hotbar[inv_idx].count <= 0 {
+                        conn.hotbar[inv_idx] = ItemStack.empty()
+                        conn.item_custom_names[inv_idx] = ""
+                        conn.item_enchants[inv_idx].clear()
+                    }
+                }
+            }
+            recompute_enchant_offers(mut conn)
+            sync_enchanting_window(mut conn, pkt.window_id)
+            return
+        }
+        let prev_slot = conn.hotbar[inv_idx]
+        let prev_name: str = conn.item_custom_names[inv_idx].clone()
+        let prev_ench = conn.item_enchants[inv_idx].clone()
+        let prev_carried = conn.carried
+        let prev_cname: str = conn.carried_name.clone()
+        let prev_cench = conn.carried_enchants.clone()
+        let (nt, nc) = apply_slot_pickup_place(prev_slot, prev_carried, pkt.button)
+        conn.hotbar[inv_idx] = nt
+        conn.carried = nc
+        if nt.is_empty() {
+            conn.item_custom_names[inv_idx] = ""
+            conn.item_enchants[inv_idx].clear()
+        } else if prev_slot.is_empty() && !prev_carried.is_empty() {
+            conn.item_custom_names[inv_idx] = move prev_cname
+            conn.item_enchants[inv_idx] = move prev_cench
+        }
+        if nc.is_empty() {
+            conn.carried_name = ""
+            conn.carried_enchants.clear()
+        } else if prev_carried.is_empty() && !prev_slot.is_empty() {
+            conn.carried_name = move prev_name
+            conn.carried_enchants = move prev_ench
+        }
+    }
+    recompute_enchant_offers(mut conn)
+    sync_enchanting_window(mut conn, pkt.window_id)
+}
+
+/// Handles `ContainerButtonClickC2S (0x0D)` for an open Enchanting Table (`button_id` in `0..=2`):
+/// validates XP level >= offer cost and lapis >= tier (`1..=3`), spends `(button_id + 1)` XP
+/// levels + lapis lazuli, attaches real `minecraft:enchantments` item component(s), rotates
+/// the enchant seed, and syncs `SetExperience (0x5C)` + `ContainerSetContent (0x13)` + `ContainerSetData (0x14)`.
+pub fn handle_enchant_button_click(mut conn: ConnState, window_id: u8, button_id: u8) {
+    if conn.open_window_id == 0u8
+        || window_id != conn.open_window_id
+        || conn.open_container_kind != CONTAINER_ENCHANTING
+        || button_id > 2u8
+    {
+        return
+    }
+    let tier: u64 = button_id.to_u64()
+    let req_level: i32 = conn.enchant_costs[tier]
+    let clue_id: i32 = conn.enchant_ids[tier]
+    let clue_lvl: i32 = conn.enchant_levels[tier]
+    if req_level <= 0 || clue_id < 0 || clue_lvl <= 0 || conn.station_slots[0].is_empty() || conn.station_enchants[0].len() > 0u64 {
+        sync_enchanting_window(mut conn, window_id)
+        return
+    }
+
+    let lapis_cost: i32 = (tier + 1u64).to_i32()
+    let is_creative: bool = conn.game_mode == 1
+    if !is_creative {
+        if conn.xp_level < req_level {
+            sync_enchanting_window(mut conn, window_id)
+            return
+        }
+        if conn.station_slots[1].item_id != ITEM_LAPIS_LAZULI || conn.station_slots[1].count < lapis_cost {
+            sync_enchanting_window(mut conn, window_id)
+            return
+        }
+        // Consume lapis lazuli & spend `tier + 1` XP levels (exact Vanilla 1.21.1 rule)
+        conn.station_slots[1].count -= lapis_cost
+        if conn.station_slots[1].count <= 0 {
+            conn.station_slots[1] = ItemStack.empty()
+        }
+        conn.xp_level -= lapis_cost
+        if conn.xp_level < 0 { conn.xp_level = 0 }
+        let xp_pkt = encode_set_experience(conn.xp_progress, conn.xp_level, conn.xp_total)
+        send_packet(mut conn, S2C_SET_EXPERIENCE, xp_pkt.view_of())
+    }
+
+    // Attach primary enchantment + high-level bonus Unbreaking III on level >= 22 top-tier roll
+    conn.station_enchants[0].push(ItemEnchantment { id: clue_id, level: clue_lvl })
+    if tier == 2u64 && req_level >= 22 && clue_id != ENCHANT_UNBREAKING {
+        conn.station_enchants[0].push(ItemEnchantment { id: ENCHANT_UNBREAKING, level: 3 })
+    }
+    if conn.station_slots[0].item_id == ITEM_BOOK {
+        conn.station_slots[0].item_id = ITEM_ENCHANTED_BOOK
+    }
+
+    conn.enchant_seed = (conn.enchant_seed + 137) & 0x7FFF
+    recompute_enchant_offers(mut conn)
+    sync_enchanting_window(mut conn, window_id)
+}

@@ -172,13 +172,13 @@ priv fn clear_mob_bit_for_all_players(mut slots: Vec<SessionSlot>, mi: u64) {
 }
 
 /// Handles `InteractC2S (0x16)` with `action_type == 1` (melee attack) from `slots[actor_idx]`
-/// against a mob or survival player with entity ID `target_eid`.
+/// against End Crystals / Ender Dragon (`DIM_END`), a mob, or a survival player.
 pub fn handle_player_attack_entity(
     mut slots: Vec<SessionSlot>,
     actor_idx: u64,
     target_eid: i32,
     mut host: WorldHost,
-) {
+) needs { std.sys.Fs } {
     if actor_idx >= slots.len() || !slots[actor_idx].active || slots[actor_idx].conn.phase != ConnPhase.Play {
         return
     }
@@ -199,6 +199,20 @@ pub fn handle_player_attack_entity(
         0
     }
     let dmg: f32 = weapon_melee_damage(held_id)
+    // Apply Sharpness enchantment bonus (`+0.5 * level + 0.5`, exact Vanilla 1.21.1 formula)
+    if hs < slots[actor_idx].conn.item_enchants.len() {
+        for ei in 0u64..slots[actor_idx].conn.item_enchants[hs].len() {
+            let enc = slots[actor_idx].conn.item_enchants[hs][ei]
+            if enc.id == ENCHANT_SHARPNESS && enc.level > 0 {
+                dmg += 0.5f32 * enc.level.to_f32() + 0.5f32
+            }
+        }
+    }
+
+    // 0. Check End Crystals & Ender Dragon in The End (`DIM1`)
+    if handle_end_boss_attack(mut slots, actor_idx, target_eid, dmg, mut host) {
+        return
+    }
 
     // 1. Check live mobs in `host.mobs`
     if host.mobs.find_index_by_id(target_eid) is .Some(mi) {

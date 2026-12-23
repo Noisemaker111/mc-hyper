@@ -1598,3 +1598,246 @@ test "Phase 7 entities/r.*.mca persistence, random ticks & weather cycle, blood-
         assert has_ent_mca && found_vil && found_hurt_cow
     }
 }
+
+priv fn run_phase8_end_dragon_and_enchanting(
+    mut host: WorldHost,
+    cfg: ServerConfig,
+    shared: SharedPayloads,
+) needs { std.sys.Fs, std.sys.Clock } fails { WireError, mc_world.WorldError, WorldSaveError } {
+    let slots: Vec<SessionSlot> = []
+    slots.push(SessionSlot {
+        active: true,
+        raw_fd: -1,
+        want_write: false,
+        conn: new_conn_state(1u64, 1, host.spawn_x, host.spawn_y, host.spawn_z),
+    })
+    drive_client_to_play(mut slots, 0u64, "DragonSlayer", 11u8, cfg, shared, mut host)
+    slots[0].conn.game_mode = 0 // survival
+    slots[0].conn.tx.clear()
+
+    // 1. Enter The End via /dim end -> generates DIM1 via blood-worldgen Phase 3, spawns purple BossEvent + Dragon + 10 Crystals!
+    send_test_cmd(mut slots, 0u64, "dim end", cfg, shared, mut host)
+    assert slots[0].conn.dimension == DIM_END
+    assert host.end_worldgen_chunks_generated >= 9u64
+    assert host.end_boss.dragon_alive && host.end_boss.hp == ENDER_DRAGON_MAX_HP
+    assert host.end_boss.alive_crystal_count() == 10u64
+    // Exit portal interior must be inactive before dragon defeat
+    assert host.get_block_in_dim(DIM_END, mc_world.BlockPos { x: 1, y: 62, z: 0 })? == mc_world.AIR_STATE
+
+    let end_join_frames = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    let saw_boss_add = false
+    let saw_dragon_spawn = false
+    let crystal_spawns: u64 = 0u64
+    for i in 0u64..end_join_frames.len() {
+        if end_join_frames[i].packet_id == S2C_BOSS_EVENT {
+            let (act, _) = read_varint(end_join_frames[i].payload.view_of(), 16u64)?
+            if act == 0 { saw_boss_add = true }
+        }
+        if end_join_frames[i].packet_id == S2C_ADD_ENTITY {
+            let (_eid, p1) = read_varint(end_join_frames[i].payload.view_of(), 0u64)?
+            let (etype, _) = read_varint(end_join_frames[i].payload.view_of(), p1 + 16u64)?
+            if etype == ENTITY_TYPE_ENDER_DRAGON { saw_dragon_spawn = true }
+            if etype == ENTITY_TYPE_END_CRYSTAL { crystal_spawns += 1u64 }
+        }
+    }
+    assert saw_boss_add && saw_dragon_spawn && crystal_spawns == 10u64
+
+    // 2. Step dragon ticks -> crystal healing beam activates (SetEntityData 0x58) & dragon orbits!
+    for _ in 0u64..12u64 {
+        step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+    }
+    assert host.end_boss.healing_crystal_idx >= 0
+    let hidx: u64 = host.end_boss.healing_crystal_idx.to_u64()
+    let target_c = host.end_boss.crystals[hidx]
+    slots[0].conn.x = target_c.x
+    slots[0].conn.y = target_c.y
+    slots[0].conn.z = target_c.z
+    slots[0].conn.tx.clear()
+
+    // Attack the healing End Crystal -> destroys crystal, cancels healing, deals 10 feedback damage to dragon!
+    let catk = std.bytes.Bytes.new()
+    write_varint(mut catk, target_c.entity_id)
+    write_varint(mut catk, 1) // attack
+    write_bool(mut catk, false)
+    encode_frame(mut slots[0].conn.rx, C2S_INTERACT, catk.view_of(), cfg.compression_threshold)
+    let actions: Vec<ClientAction> = []
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert host.end_boss.alive_crystal_count() == 9u64
+    assert host.end_boss.hp == 190.0f32
+
+    // Destroy remaining 9 crystals
+    for ci in 0u64..host.end_boss.crystals.len() {
+        if !host.end_boss.crystals[ci].alive { continue }
+        let cc = host.end_boss.crystals[ci]
+        slots[0].conn.x = cc.x
+        slots[0].conn.y = cc.y
+        slots[0].conn.z = cc.z
+        let a = std.bytes.Bytes.new()
+        write_varint(mut a, cc.entity_id)
+        write_varint(mut a, 1)
+        write_bool(mut a, false)
+        encode_frame(mut slots[0].conn.rx, C2S_INTERACT, a.view_of(), cfg.compression_threshold)
+        actions.clear()
+        process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+        dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    }
+    assert host.end_boss.alive_crystal_count() == 0u64
+
+    // 3. Defeat the Ender Dragon with diamond_sword -> XP 12,000, exit portal activated, Dragon Egg at (0,67,0)!
+    slots[0].conn.hotbar[0] = ItemStack { item_id: ITEM_DIAMOND_SWORD, count: 1 }
+    slots[0].conn.held_slot = 0i16
+    let strikes: u64 = 0u64
+    while host.end_boss.dragon_alive && strikes < 60u64 {
+        slots[0].conn.x = host.end_boss.x
+        slots[0].conn.y = host.end_boss.y
+        slots[0].conn.z = host.end_boss.z
+        let da = std.bytes.Bytes.new()
+        write_varint(mut da, host.end_boss.dragon_eid)
+        write_varint(mut da, 1)
+        write_bool(mut da, false)
+        encode_frame(mut slots[0].conn.rx, C2S_INTERACT, da.view_of(), cfg.compression_threshold)
+        actions.clear()
+        process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+        dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+        for _ in 0u64..5u64 {
+            step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+        }
+        strikes += 1u64
+    }
+    assert !host.end_boss.dragon_alive && host.end_boss.defeated
+    assert slots[0].conn.xp_total >= ENDER_DRAGON_DEFEAT_XP
+    assert slots[0].conn.xp_level >= 30
+    assert host.get_block_in_dim(DIM_END, mc_world.BlockPos { x: 0, y: 67, z: 0 })? == mc_world.DRAGON_EGG_STATE
+    assert host.get_block_in_dim(DIM_END, mc_world.BlockPos { x: 1, y: 62, z: 0 })? == mc_world.END_PORTAL_STATE
+
+    // 4. Step through the activated Exit Portal -> returns cleanly to Overworld!
+    slots[0].conn.portal_cooldown_ticks = 0u16
+    send_move_pos_test(mut slots, 0u64, 1.5, 62.0, 0.5, cfg, shared, mut host)
+    assert slots[0].conn.dimension == DIM_OVERWORLD
+
+    // 5. Build Enchanting Table + 15 Bookshelves in Overworld, open screen (type=13), enchant diamond sword at level 30!
+    let et_p = mc_world.BlockPos { x: 4, y: 72, z: 4 }
+    for dx in -2i32..=2i32 {
+        for dz in -2i32..=2i32 {
+            for dy in 0i32..=2i32 {
+                let _ = host.set_block(mc_world.BlockPos { x: et_p.x + dx, y: et_p.y + dy, z: et_p.z + dz }, mc_world.AIR_STATE)?
+            }
+        }
+    }
+    let _ = host.set_block(et_p, mc_world.ENCHANTING_TABLE_STATE)?
+    // Place 15 bookshelves on the distance-2 ring around the table
+    let placed_shelves: i32 = 0
+    for dx in -2i32..=2i32 {
+        for dz in -2i32..=2i32 {
+            let adx: i32 = if dx < 0 { -dx } else { dx }
+            let adz: i32 = if dz < 0 { -dz } else { dz }
+            if (adx == 2 || adz == 2) && placed_shelves < 15 {
+                let _ = host.set_block(mc_world.BlockPos { x: et_p.x + dx, y: et_p.y, z: et_p.z + dz }, mc_world.BOOKSHELF_STATE)?
+                placed_shelves += 1
+            }
+        }
+    }
+    assert count_nearby_bookshelves(host, DIM_OVERWORLD, et_p) == 15
+
+    slots[0].conn.x = 4.5
+    slots[0].conn.y = 73.0
+    slots[0].conn.z = 5.5
+    slots[0].conn.hotbar[0] = ItemStack { item_id: ITEM_DIAMOND_SWORD, count: 1 }
+    slots[0].conn.item_enchants[0].clear()
+    slots[0].conn.hotbar[1] = ItemStack { item_id: ITEM_LAPIS_LAZULI, count: 16 }
+    slots[0].conn.tx.clear()
+
+    send_use_item_on_test(mut slots, 0u64, et_p.x, et_p.y, et_p.z, 1, 500, cfg, shared, mut host)
+    assert slots[0].conn.open_window_id > 0u8 && slots[0].conn.open_container_kind == CONTAINER_ENCHANTING
+    assert slots[0].conn.enchant_bookshelves == 15
+    let ewid: u8 = slots[0].conn.open_window_id
+
+    // Shift-click diamond sword (hotbar 0 -> wire slot 29) & lapis (hotbar 1 -> wire slot 30) into table
+    let ec1 = encode_test_click(ewid, 1, 29i16, 0u8, 1)
+    let ec2 = encode_test_click(ewid, 2, 30i16, 0u8, 1)
+    encode_frame(mut slots[0].conn.rx, C2S_CONTAINER_CLICK, ec1.view_of(), cfg.compression_threshold)
+    encode_frame(mut slots[0].conn.rx, C2S_CONTAINER_CLICK, ec2.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert slots[0].conn.enchant_costs[2] == 30
+    assert slots[0].conn.enchant_ids[2] == ENCHANT_SHARPNESS
+
+    // Click tier-3 enchant button (button_id = 2) via ContainerButtonClick (0x0D)
+    let xp_before: i32 = slots[0].conn.xp_level
+    let btn = std.bytes.Bytes.new()
+    btn.push_byte(ewid)
+    btn.push_byte(2u8)
+    encode_frame(mut slots[0].conn.rx, C2S_CONTAINER_BUTTON_CLICK, btn.view_of(), cfg.compression_threshold)
+    let cc = std.bytes.Bytes.new()
+    cc.push_byte(ewid)
+    encode_frame(mut slots[0].conn.rx, C2S_CONTAINER_CLOSE, cc.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 1, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+
+    assert slots[0].conn.xp_level == xp_before - 3
+    let sword_slot: u64 = for i in 0u64..slots[0].conn.hotbar.len() {
+        if slots[0].conn.hotbar[i].item_id == ITEM_DIAMOND_SWORD { break i }
+    } else { 99u64 }
+    assert sword_slot < slots[0].conn.hotbar.len()
+    assert slots[0].conn.item_enchants[sword_slot].len() == 2u64
+    assert slots[0].conn.item_enchants[sword_slot][0] == ItemEnchantment { id: ENCHANT_SHARPNESS, level: 4 }
+    assert slots[0].conn.item_enchants[sword_slot][1] == ItemEnchantment { id: ENCHANT_UNBREAKING, level: 3 }
+
+    // 6. Store enchanted diamond sword in a Chest and save all 3 dimensions atomically to .mca!
+    let chest_p = mc_world.BlockPos { x: 4, y: 72, z: 7 }
+    let _ = host.set_block(chest_p, STATE_CHEST)?
+    let be_idx: u64 = host.block_entities.ensure_at(chest_p, BlockEntityKind.Chest)
+    host.block_entities.entries[be_idx].slots[0] = ItemStack { item_id: ITEM_DIAMOND_SWORD, count: 1 }
+    host.block_entities.entries[be_idx].slot_enchants[0] = slots[0].conn.item_enchants[sword_slot].clone()
+    host.mark_chunk_dirty_save(chest_p.chunk_pos())
+
+    let saved: u64 = host.save_dirty_chunks()?
+    assert saved >= 2u64
+}
+
+test "Phase 8 blood-worldgen DIM1, Ender Dragon boss fight, Dragon Egg + exit portal, and level-30 Enchanting Table persistence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mchyper-p8-boss-")?
+        let world_dir: str = tmp.path().clone()
+        let cfg = ServerConfig.default()
+        cfg.chunk_radius = 1
+        cfg.world_dir = world_dir.clone()
+        let shared = build_shared_payloads()
+
+        let host = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        let res: Option<()> = try run_phase8_end_dragon_and_enchanting(mut host, cfg, shared)
+        host.release()
+        assert res.is_some()
+
+        // Reload fresh WorldHost from disk: verify DIM1 Dragon Egg (keeping dragon defeated!) + enchanted sword in chest!
+        let host2 = WorldHost.load_or_generate(world_dir, 1, 42u64)
+        ensure_end_dragon_fight_initialized(mut host2)
+        let egg_st = try host2.get_block_in_dim(DIM_END, mc_world.BlockPos { x: 0, y: 67, z: 0 })
+        let portal_st = try host2.get_block_in_dim(DIM_END, mc_world.BlockPos { x: 1, y: 62, z: 0 })
+        let stayed_defeated: bool = host2.end_boss.defeated && !host2.end_boss.dragon_alive
+        let chest_ok = false
+        if host2.block_entities.get_index(mc_world.BlockPos { x: 4, y: 72, z: 7 }) is .Some(ci) {
+            let st = host2.block_entities.entries[ci].slots[0]
+            let en = host2.block_entities.entries[ci].slot_enchants[0].view_of()
+            let exp0 = ItemEnchantment { id: ENCHANT_SHARPNESS, level: 4 }
+            let exp1 = ItemEnchantment { id: ENCHANT_UNBREAKING, level: 3 }
+            if st.item_id == ITEM_DIAMOND_SWORD
+                && en.len() == 2u64
+                && en[0] == exp0
+                && en[1] == exp1
+            {
+                chest_ok = true
+            }
+        }
+        host2.release()
+        tmp.close()?
+
+        assert egg_st? == mc_world.DRAGON_EGG_STATE
+        assert portal_st? == mc_world.END_PORTAL_STATE
+        assert stayed_defeated
+        assert chest_ok
+    }
+}

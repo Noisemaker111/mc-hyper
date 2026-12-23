@@ -174,8 +174,10 @@ pub linear struct WorldHost {
     pub chunk_index: Map<mc_world.ChunkPos, u64>
     pub overworld_gen: mc_world.OverworldGenEngine
     pub nether_gen: mc_world.NetherGenEngine
+    pub end_gen: mc_world.EndGenEngine
     pub nether: DimWorld
     pub the_end: DimWorld
+    pub end_boss: EndBossState
     pub chunk_radius: i32
     pub seed: u64
     pub spawn_x: f64
@@ -190,6 +192,7 @@ pub linear struct WorldHost {
     pub gen_chunks_loaded: u64
     pub worldgen_chunks_generated: u64
     pub nether_worldgen_chunks_generated: u64
+    pub end_worldgen_chunks_generated: u64
     pub dimension_switches: u64
     pub disk_items_loaded: u64
     pub entities_loaded_chunks: Set<mc_world.ChunkPos>
@@ -384,8 +387,10 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
         chunk_index,
         overworld_gen: mc_world.OverworldGenEngine.new(seed.to_i64()),
         nether_gen: mc_world.NetherGenEngine.new(seed.to_i64()),
+        end_gen: mc_world.EndGenEngine.new(seed.to_i64()),
         nether: DimWorld.new(DIM_NETHER),
         the_end: DimWorld.new(DIM_END),
+        end_boss: EndBossState.new(),
         chunk_radius,
         seed,
         spawn_x: 0.5,
@@ -400,6 +405,7 @@ pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
         gen_chunks_loaded: total_gen,
         worldgen_chunks_generated: 0u64,
         nether_worldgen_chunks_generated: 0u64,
+        end_worldgen_chunks_generated: 0u64,
         dimension_switches: 0u64,
         disk_items_loaded: 0u64,
         entities_loaded_chunks: Set.new<mc_world.ChunkPos>(),
@@ -483,6 +489,7 @@ pub fn WorldHost.load_or_generate(
 
     let overworld_gen = mc_world.OverworldGenEngine.new(effective_seed)
     let nether_gen = mc_world.NetherGenEngine.new(effective_seed)
+    let end_gen = mc_world.EndGenEngine.new(effective_seed)
     let wg_generated: u64 = 0u64
 
     let center_cx: i32 = mc_world.floor_div_16(spawn_block_x)
@@ -687,8 +694,10 @@ pub fn WorldHost.load_or_generate(
         chunk_index,
         overworld_gen,
         nether_gen,
+        end_gen,
         nether: DimWorld.new(DIM_NETHER),
         the_end: DimWorld.new(DIM_END),
+        end_boss: EndBossState.new(),
         chunk_radius,
         seed: effective_seed.to_u64(),
         spawn_x: spawn_block_x.to_f64() + 0.5,
@@ -703,6 +712,7 @@ pub fn WorldHost.load_or_generate(
         gen_chunks_loaded: gen_loaded,
         worldgen_chunks_generated: wg_generated,
         nether_worldgen_chunks_generated: 0u64,
+        end_worldgen_chunks_generated: 0u64,
         dimension_switches: 0u64,
         disk_items_loaded,
         entities_loaded_chunks,
@@ -962,14 +972,14 @@ pub fn WorldHost.unload_unviewed_clean_chunks(
 
 /// Dimension-aware chunk loader: routes Overworld (`0`) to `ensure_chunk_loaded` (`blood-worldgen`
 /// + `region/*.mca`), Nether (`1`) to `DIM-1/region/*.mca` + `blood-worldgen` Phase 2 Nether engine,
-/// and The End (`2`) to `DIM1/region/*.mca`.
+/// and The End (`2`) to `DIM1/region/*.mca` + `blood-worldgen` Phase 3 End engine.
 pub fn WorldHost.ensure_chunk_loaded_in_dim(
     mut host: WorldHost,
     dim: u8,
     cp: mc_world.ChunkPos,
 ) -> u64 needs { std.sys.Fs } {
     if dim == DIM_NETHER {
-        let (idx, used_wg) = host.nether.ensure_chunk_loaded(host.world_dir, host.seed, cp, mut host.nether_gen)
+        let (idx, used_wg) = host.nether.ensure_chunk_loaded(host.world_dir, host.seed, cp, mut host.nether_gen, mut host.end_gen)
         if used_wg {
             host.worldgen_chunks_generated += 1u64
             host.nether_worldgen_chunks_generated += 1u64
@@ -977,7 +987,11 @@ pub fn WorldHost.ensure_chunk_loaded_in_dim(
         return idx
     }
     if dim == DIM_END {
-        let (idx, _) = host.the_end.ensure_chunk_loaded(host.world_dir, host.seed, cp, mut host.nether_gen)
+        let (idx, used_wg) = host.the_end.ensure_chunk_loaded(host.world_dir, host.seed, cp, mut host.nether_gen, mut host.end_gen)
+        if used_wg {
+            host.worldgen_chunks_generated += 1u64
+            host.end_worldgen_chunks_generated += 1u64
+        }
         return idx
     }
     host.ensure_chunk_loaded(cp)

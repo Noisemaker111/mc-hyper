@@ -363,3 +363,63 @@ test "Phase 7 blood-worldgen Nether DIM-1 engine, lossless entity NBT patch, and
     )
     assert drawn == 64u64 && hits >= 1u64
 }
+
+test "Phase 8 blood-worldgen End DIM1 engine and enchanted chest item NBT round-trip" {
+    // 1. blood-worldgen Phase 3 EndGenEngine generates central obsidian pillars + end stone + Anvil NBT
+    let eeng = EndGenEngine.new(42i64)
+    let (center_chunk, center_nbt) = eeng.generate_chunk(ChunkPos { x: 0i32, z: 0i32 })
+    assert eeng.chunks_generated == 1u64
+    assert center_chunk.non_air_count() > 5_000u64
+    assert center_nbt.len() > 256u64
+    let center_dec = chunk_from_anvil_bytes(center_nbt.view_of())?
+    assert center_dec.pos == ChunkPos { x: 0i32, z: 0i32 }
+    assert center_dec.get_block(0u8, 62i32, 0u8)? == BEDROCK_1211_STATE
+
+    // Verify pillar chunk contains real obsidian from EndNoiseRouter
+    let px: i32 = eeng.router.pillar_x[0]
+    let pz: i32 = eeng.router.pillar_z[0]
+    let pcx: i32 = floor_div_16(px)
+    let pcz: i32 = floor_div_16(pz)
+    let (pillar_chunk, _) = eeng.generate_chunk(ChunkPos { x: pcx, z: pcz })
+    assert pillar_chunk.get_block(floor_mod_16(px), 65i32, floor_mod_16(pz))? == OBSIDIAN_1211_STATE
+
+    // Verify outer island chunk past 1000-block void gap generates cleanly
+    let (outer_chunk, outer_nbt) = eeng.generate_chunk(ChunkPos { x: 70i32, z: 0i32 })
+    assert eeng.chunks_generated == 3u64
+    assert outer_nbt.len() > 128u64
+    assert outer_chunk.sections.len() == SECTIONS_PER_CHUNK
+
+    // 2. Enchanted item inside a chest block entity round-trips losslessly through 1.21.1 NBT!
+    let base_chunk = Chunk.new_empty(ChunkPos { x: 0i32, z: 0i32 })
+    let root = chunk_to_anvil_nbt(base_chunk, 100i64)
+    let enchs: Vec<DiskItemEnchant> = [
+        DiskItemEnchant { id_str: "minecraft:sharpness", level: 4 },
+        DiskItemEnchant { id_str: "minecraft:unbreaking", level: 3 },
+    ]
+    let items: Vec<DiskSlotItem> = [
+        DiskSlotItem { slot: 0u8, item_id_str: "minecraft:diamond_sword", count: 1, enchants: move enchs },
+    ]
+    let bes: Vec<DiskBlockEntity> = [
+        DiskBlockEntity {
+            id: "minecraft:chest",
+            x: 3,
+            y: 65,
+            z: 3,
+            items: move items,
+            burn_time: 0i16,
+            cook_time: 0i16,
+            cook_time_total: 200i16,
+            front_lines: ["", "", "", ""],
+            removed: false,
+        },
+    ]
+    apply_block_entities_to_nbt(mut root, bes.view_of())
+    let raw = anvil.encode_nbt(root)
+    let dec_bes = decode_chunk_block_entities_nbt(raw.view_of())?
+    assert dec_bes.len() == 1u64
+    assert dec_bes[0].items.len() == 1u64
+    assert dec_bes[0].items[0].item_id_str == "minecraft:diamond_sword"
+    assert dec_bes[0].items[0].enchants.len() == 2u64
+    assert dec_bes[0].items[0].enchants[0].id_str == "minecraft:sharpness" && dec_bes[0].items[0].enchants[0].level == 4
+    assert dec_bes[0].items[0].enchants[1].id_str == "minecraft:unbreaking" && dec_bes[0].items[0].enchants[1].level == 3
+}
