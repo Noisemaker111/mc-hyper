@@ -558,7 +558,7 @@ pub fn dispatch_client_actions(
     actor_idx: u64,
     actions: [ClientAction],
     mut host: WorldHost,
-) {
+) needs { std.sys.Fs, std.sys.Clock } {
     let need_vis_sync = false
     for ai in 0u64..actions.len() {
         match actions[ai] {
@@ -570,6 +570,26 @@ pub fn dispatch_client_actions(
                 let online: i32 = count_online_players(slots.view_of())
                 let reply: str = if cmd == "tps" || cmd.starts_with("tps ") {
                     host.metrics.format_tps_report(online, host.chunk_cache.len())
+                } else if cmd == "save-all" || cmd.starts_with("save-all ") {
+                    if host.world_dir == "" {
+                        "Saved 0 chunks (in-memory mode; pass --world <dir> to persist .mca)"
+                    } else {
+                        let t0: u64 = std.perf.now_ns()
+                        let save_res = try host.save_dirty_chunks()
+                        let save_msg: str = match save_res {
+                            .Ok(saved) => {
+                                let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+                                "Saved ${saved} dirty chunk(s) to ${host.world_dir}/region (${ms}ms)"
+                            },
+                            .Err(err) => match err {
+                                WorldSaveError.Io => "save-all failed: I/O error writing ${host.world_dir}/region",
+                                WorldSaveError.Mca => "save-all failed: .mca encoding error",
+                                WorldSaveError.Nbt => "save-all failed: NBT decode error",
+                                WorldSaveError.Chunk => "save-all failed: chunk section patch error",
+                            },
+                        }
+                        save_msg
+                    }
                 } else {
                     let tps_line = host.metrics.format_tps_report(online, host.chunk_cache.len())
                     "/$cmd -> $tps_line"

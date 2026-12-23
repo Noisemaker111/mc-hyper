@@ -120,13 +120,36 @@ priv fn flush_all_pending(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot
     }
 }
 
+/// Flushes all dirty chunks to disk via `blood-anvil`, reporting errors cleanly to stderr.
+priv fn flush_dirty_world_logged(mut host: WorldHost, reason: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if host.world_dir == "" || host.dirty_chunk_count() == 0u64 {
+        return
+    }
+    let t0: u64 = std.perf.now_ns()
+    let save_res = try host.save_dirty_chunks()
+    match save_res {
+        .Ok(saved) => {
+            let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+            if saved > 0u64 {
+                std.sys.Stdio.eprintln("mchyper-blood: ${reason} saved ${saved} chunk(s) to ${host.world_dir}/region (${ms}ms)")
+            }
+        },
+        .Err(err) => match err {
+            WorldSaveError.Io => std.sys.Stdio.eprintln("mchyper-blood: ${reason} save failed (I/O error)"),
+            WorldSaveError.Mca => std.sys.Stdio.eprintln("mchyper-blood: ${reason} save failed (.mca error)"),
+            WorldSaveError.Nbt => std.sys.Stdio.eprintln("mchyper-blood: ${reason} save failed (NBT error)"),
+            WorldSaveError.Chunk => std.sys.Stdio.eprintln("mchyper-blood: ${reason} save failed (chunk patch error)"),
+        },
+    }
+}
+
 /// Runs the live 20 TPS MC 1.21.1 TCP server on `std.sys.Poll` + `std.sys.Signals`.
 pub fn serve_live_20tps(
     listener: std.os.Fd,
     cfg: ServerConfig,
     shared: SharedPayloads,
     move host: WorldHost,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true) catch {
         std.sys.IoError { kind, path } => {
             host.release()
@@ -325,6 +348,9 @@ pub fn serve_live_20tps(
             let send_ka: bool = (next_tick_num % KEEPALIVE_INTERVAL_TICKS) == 0u64
             step_server_tick(mut slots, mut host, interval_ns, send_ka)
             flush_all_pending(mut poller, mut slots)
+            if cfg.autosave_ticks > 0u64 && (next_tick_num % cfg.autosave_ticks) == 0u64 {
+                flush_dirty_world_logged(mut host, "autosave")
+            }
             last_tick_ns = tick_now
             next_tick_num += 1u64
             // If stalled more than 5 ticks behind, resync deadline rather than spiral.
@@ -336,17 +362,19 @@ pub fn serve_live_20tps(
         }
     }
 
-    // Graceful shutdown: close all client sockets, release linear WorldRegions, close watchers.
+    // Graceful shutdown: close all client sockets, flush dirty chunks atomically to .mca,
+    // release linear WorldRegions, and close watchers.
     for j in 0u64..slots.len() {
         poll_close_slot(mut poller, mut slots, j)
     }
+    flush_dirty_world_logged(mut host, "shutdown")
     host.release()
     let _sc = try std.sys.Signals.close(move sig_watcher)
     let _pc = try std.sys.Poll.close(mut poller)
 }
 
 /// Parses CLI flags and runs the unified pure-Blood MC 1.21.1 server.
-pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio } {
+pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let args = std.os.args()
     let cfg = ServerConfig.default()
     let i: u64 = 0u64
@@ -393,6 +421,16 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
         } else if a == "--motd" && i + 1u64 < args.len() {
             cfg.motd = args[i + 1u64].clone()
             i += 2u64
+        } else if a == "--world" && i + 1u64 < args.len() {
+            cfg.world_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--autosave-ticks" && i + 1u64 < args.len() {
+            let at: u64 = std.num.parse_u64(args[i + 1u64]) catch {
+                std.Malformed { .. } => DEFAULT_AUTOSAVE_TICKS,
+                std.Overflow { .. } => DEFAULT_AUTOSAVE_TICKS,
+            }
+            cfg.autosave_ticks = at
+            i += 2u64
         } else {
             i += 1u64
         }
@@ -416,12 +454,12 @@ pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals
 
     let t0: u64 = std.perf.now_ns()
     let shared = build_shared_payloads()
-    let host = WorldHost.generate(cfg.chunk_radius, cfg.seed)
+    let host = WorldHost.load_or_generate(cfg.world_dir, cfg.chunk_radius, cfg.seed)
     let n_chunks: u64 = host.chunk_cache.len()
     let n_regions: u64 = host.regions.len()
     let gen_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
 
-    let ready_line = "READY host=${cfg.host} port=${bound_port} chunks=${n_chunks} regions=${n_regions} spawn_y=${host.spawn_y.to_i32()} compress=${cfg.compression_threshold} gen_ms=${gen_ms}\n"
+    let ready_line = "READY host=${cfg.host} port=${bound_port} chunks=${n_chunks} disk_chunks=${host.disk_chunks_loaded} gen_chunks=${host.gen_chunks_loaded} regions=${n_regions} spawn_y=${host.spawn_y.to_i32()} compress=${cfg.compression_threshold} gen_ms=${gen_ms}\n"
     let _wrote: bool = try {
         std.sys.Stdio.write_out(ready_line)?
         true

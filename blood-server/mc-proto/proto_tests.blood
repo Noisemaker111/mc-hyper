@@ -17,7 +17,7 @@ priv fn drive_client_to_play(
     cfg: ServerConfig,
     shared: SharedPayloads,
     mut host: WorldHost,
-) {
+) needs { std.sys.Fs, std.sys.Clock } {
     let actions: Vec<ClientAction> = []
 
     // 1. Handshake (nextState = 2 -> Login)
@@ -155,7 +155,7 @@ test "rich 5x5 Overworld generates varied terrain across 4 regions and streams 2
     assert saw_bedrock && saw_stone && saw_grass && saw_water_or_sand && saw_tree
 }
 
-priv fn run_multiplayer_scenario(mut host: WorldHost) fails { WireError, mc_world.WorldError } {
+priv fn run_multiplayer_scenario(mut host: WorldHost) needs { std.sys.Fs, std.sys.Clock } fails { WireError, mc_world.WorldError } {
     let cfg = ServerConfig.default()
     let shared = build_shared_payloads()
 
@@ -306,8 +306,66 @@ priv fn run_multiplayer_scenario(mut host: WorldHost) fails { WireError, mc_worl
 }
 
 test "multiplayer join, mc_tick SIMD movement sync, block break/place in WorldRegions, /tps, and disconnect" {
-    let host = WorldHost.generate(2, 42u64)
-    let ok: Option<()> = try run_multiplayer_scenario(mut host)
-    host.release()
-    assert ok.is_some()
+    provide { std.sys.Host } {
+        let host = WorldHost.generate(2, 42u64)
+        let ok: Option<()> = try run_multiplayer_scenario(mut host)
+        host.release()
+        assert ok.is_some()
+    }
+}
+
+priv fn exercise_world_persistence(world_dir: str) needs { std.sys.Fs, std.sys.Clock } fails { mc_world.WorldError, WorldSaveError, std.sys.IoError } {
+    // 1. Boot fresh world, break a surface block and place cobblestone + oak_planks, then save atomically to .mca
+    let host1 = WorldHost.load_or_generate(world_dir, 1, 42u64)
+    let break_pos = mc_world.BlockPos { x: 2, y: 64, z: 2 }
+    let place_pos = mc_world.BlockPos { x: 3, y: 65, z: 2 }
+    let neg_pos = mc_world.BlockPos { x: -4, y: 65, z: -4 }
+
+    let step1_ok: bool = host1.disk_chunks_loaded == 0u64 && host1.gen_chunks_loaded == 9u64
+    let r1 = try host1.set_block(break_pos, mc_world.AIR_STATE)
+    let r2 = try host1.set_block(place_pos, mc_world.COBBLESTONE_STATE)
+    let r3 = try host1.set_block(neg_pos, mc_world.OAK_PLANKS_STATE)
+    let dirty_before: u64 = host1.dirty_chunk_count()
+    let save_res = try host1.save_dirty_chunks()
+    let dirty_after: u64 = host1.dirty_chunk_count()
+    host1.release()
+
+    assert step1_ok
+    let _ = r1?
+    let _ = r2?
+    let _ = r3?
+    assert dirty_before == 2u64
+    assert save_res? == 2u64
+    assert dirty_after == 0u64
+
+    // Confirm both r.0.0.mca and r.-1.-1.mca were written atomically to disk
+    assert std.sys.Fs.exists("${world_dir}/region/r.0.0.mca")?
+    assert std.sys.Fs.exists("${world_dir}/region/r.-1.-1.mca")?
+
+    // 2. Reload from disk and verify exact edited blocks + procedural fallback for untouched chunks
+    let host2 = WorldHost.load_or_generate(world_dir, 1, 42u64)
+    let disk_n: u64 = host2.disk_chunks_loaded
+    let gen_n: u64 = host2.gen_chunks_loaded
+    let b1 = try host2.get_block(break_pos)
+    let b2 = try host2.get_block(place_pos)
+    let b3 = try host2.get_block(neg_pos)
+    let b4 = try host2.get_block(mc_world.BlockPos { x: 2, y: -64, z: 2 })
+    host2.release()
+
+    assert disk_n == 2u64
+    assert gen_n == 7u64
+    assert b1? == mc_world.AIR_STATE
+    assert b2? == mc_world.COBBLESTONE_STATE
+    assert b3? == mc_world.OAK_PLANKS_STATE
+    assert b4? == mc_world.BEDROCK_1211_STATE
+}
+
+test "WorldHost --world persistence saves edited chunks atomically to .mca and reloads exact blocks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("mchyper-blood-world")?
+        let world_dir: str = tmp.path().clone()
+        let outcome: Option<()> = try exercise_world_persistence(world_dir)
+        tmp.close()?
+        assert outcome.is_some()
+    }
 }

@@ -131,3 +131,67 @@ test "Anvil .mca Zlib + 1.21.1 NBT round-trip preserves every block across Singl
     let missing_res = try decode_chunk_from_mca(mca_bytes.view_of(), ChunkPos { x: -2i32, z: 2i32 })
     assert missing_res is .Err(.ChunkNotFound)
 }
+
+test "Vanilla 1.21.1 block state table round-trips all key blocks and unknown modded fallback" {
+    assert vanilla_block_name_to_state_id("minecraft:air") == .Some(AIR_STATE)
+    assert vanilla_block_name_to_state_id("minecraft:stone") == .Some(STONE_STATE)
+    assert vanilla_block_name_to_state_id("minecraft:grass_block") == .Some(GRASS_BLOCK_STATE)
+    assert vanilla_block_name_to_state_id("minecraft:dirt") == .Some(DIRT_STATE)
+    assert vanilla_block_name_to_state_id("minecraft:cobblestone") == .Some(COBBLESTONE_STATE)
+    assert vanilla_block_name_to_state_id("minecraft:oak_planks") == .Some(OAK_PLANKS_STATE)
+    assert vanilla_block_name_to_state_id("minecraft:bedrock") == .Some(BEDROCK_1211_STATE)
+    assert vanilla_block_name_to_state_id("minecraft:water") == .Some(WATER_STATE)
+    assert vanilla_block_name_to_state_id("minecraft:sand") == .Some(SAND_STATE)
+    assert vanilla_block_name_to_state_id("minecraft:iron_ore") == .Some(IRON_ORE_1211_STATE)
+    assert vanilla_block_name_to_state_id("minecraft:oak_log") == .Some(OAK_LOG_STATE)
+    assert vanilla_block_name_to_state_id("minecraft:oak_leaves") == .Some(OAK_LEAVES_STATE)
+    assert vanilla_block_name_to_state_id("minecraft:void_air") == .Some(VOID_AIR_STATE)
+    assert vanilla_block_name_to_state_id("minecraft:cave_air") == .Some(CAVE_AIR_STATE)
+    assert vanilla_block_name_to_state_id("minecraft:deepslate") == .Some(DEEPSLATE_1211_STATE)
+
+    assert vanilla_state_id_to_block_name(GRASS_BLOCK_STATE) == .Some("minecraft:grass_block")
+    assert vanilla_state_id_to_block_name(DEEPSLATE_1211_STATE) == .Some("minecraft:deepslate")
+    assert block_name_to_wire_state_1211("mekanism:metallurgic_infuser") == STONE_STATE
+    assert wire_state_to_block_name_1211(OAK_PLANKS_STATE) == "minecraft:oak_planks"
+}
+
+test "blood-anvil bridge preserves full NBT properties, modded blocks, and block_entities across edits" {
+    let chunk = Chunk.generate_overworld_rich(ChunkPos { x: 0i32, z: 0i32 }, 42u64)
+    let root = chunk_to_anvil_nbt(chunk, 100i64)
+
+    // Inject a custom block entity and a modded chunk tag to prove full NBT preservation
+    let be = anvil.NbtCompound.with_capacity(4u64)
+    be.push("id", anvil.NbtTag.String { v: "minecraft:chest" })
+    be.push("x", anvil.NbtTag.Int { v: 5i32 })
+    be.push("y", anvil.NbtTag.Int { v: 64i32 })
+    be.push("z", anvil.NbtTag.Int { v: 5i32 })
+    let be_items: Vec<anvil.NbtTag> = []
+    be_items.push(anvil.NbtTag.Compound { compound: move be })
+    root.value.set("block_entities", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move be_items) })
+    root.value.push("ModCustomTag", anvil.NbtTag.String { v: "preserved_across_edit" })
+
+    // Apply edits: break (2, 64, 2) -> air, place (3, 65, 3) -> oak_planks
+    let _ = chunk.set_block(2u8, 64i32, 2u8, AIR_STATE)?
+    let _ = chunk.set_block(3u8, 65i32, 3u8, OAK_PLANKS_STATE)?
+    let hm = chunk.compute_motion_blocking_heightmap()
+    let edits: Vec<ChunkBlockEdit> = [
+        ChunkBlockEdit { x: 2u8, y: 64i32, z: 2u8, state_id: AIR_STATE },
+        ChunkBlockEdit { x: 3u8, y: 65i32, z: 3u8, state_id: OAK_PLANKS_STATE },
+    ]
+    apply_block_edits_to_nbt(mut root, edits.view_of(), hm.view_of(), 200i64)?
+
+    // Round-trip through full binary NBT + blood-anvil streaming decoder
+    let encoded = anvil.encode_nbt(root)
+    let reloaded = chunk_from_anvil_bytes(encoded.view_of())?
+    assert reloaded.get_block(2u8, 64i32, 2u8)? == AIR_STATE
+    assert reloaded.get_block(3u8, 65i32, 3u8)? == OAK_PLANKS_STATE
+    assert reloaded.get_block(0u8, -64i32, 0u8)? == BEDROCK_1211_STATE
+
+    // Confirm custom NBT & block entity survived untouched
+    let decoded_root = anvil.decode_nbt(encoded.view_of())?
+    assert decoded_root.value.contains("ModCustomTag")
+    let col = anvil.decode_chunk_1_21_1(decoded_root)?
+    assert col.last_update == 200i64
+    assert col.block_entities.len() == 1u64
+    assert col.block_entities[0].id == "minecraft:chest"
+}

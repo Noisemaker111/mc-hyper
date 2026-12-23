@@ -1,0 +1,366 @@
+/// Bridge between `blood-anvil` (`anvil.*` pure-Blood `.mca` + full binary NBT codec)
+/// and `mc_world.Chunk` runtime storage.
+///
+/// - Loads real Minecraft 1.21.1 `.mca` chunks directly via `anvil.decode_chunk_1_21_1_bytes`,
+///   mapping all 1,060 Vanilla 1.21.1 block names to exact protocol 767 block state IDs.
+/// - Encodes newly generated `mc_world.Chunk`s into standard 1.21.1 `anvil.NbtRoot` compounds.
+/// - Patches player block edits directly into a chunk's preserved `anvil.NbtRoot`, keeping
+///   untouched sections, block state `Properties`, modded blocks, biomes, lighting,
+///   block entities, heightmaps, and structures intact across disk round-trips.
+namespace mc_world
+
+/// A single block mutation within a chunk (`x, z` in `0..16`, world `y` in `-64..=319`).
+@derive(Copy, Eq, Show)
+pub struct ChunkBlockEdit {
+    pub x: u8
+    pub y: i32
+    pub z: u8
+    pub state_id: u16
+}
+
+/// Converts a decoded `anvil.ChunkColumn` into a live 24-section `mc_world.Chunk`.
+pub fn chunk_from_anvil_column(col: anvil.ChunkColumn) -> Chunk {
+    let chunk = Chunk.new_empty(ChunkPos { x: col.x_pos, z: col.z_pos })
+    let states: Vec<u16> = Vec.filled<u16>(SECTION_VOLUME, AIR_STATE)
+
+    for i in 0u64..col.sections.len() {
+        let sy: i32 = col.sections[i].section_y.to_i32()
+        if sy < -4i32 || sy > 19i32 {
+            continue
+        }
+        if !col.sections[i].has_blocks() || col.sections[i].block_palette.len() == 0u64 {
+            continue
+        }
+        let pal_len: u64 = col.sections[i].block_palette.len()
+        let pal_ids: Vec<u16> = Vec.with_capacity<u16>(pal_len)
+        for pi in 0u64..pal_len {
+            pal_ids.push(block_name_to_wire_state_1211(col.sections[i].block_palette[pi].name))
+        }
+        let si: u64 = (sy + 4i32).to_u64()
+        if pal_len == 1u64 {
+            chunk.sections[si] = ChunkSection.new_filled(col.sections[i].section_y, pal_ids[0])
+        } else {
+            let sm = states.slice_mut(0u64, SECTION_VOLUME)
+            let blocks_view = col.sections[i].blocks.view_of()
+            let pal_view = pal_ids.view_of()
+            for vi in 0u64..SECTION_VOLUME {
+                let idx: u64 = blocks_view[vi].to_u64()
+                sm[vi] = if idx < pal_len { pal_view[idx] } else { AIR_STATE }
+            }
+            chunk.sections[si] = ChunkSection.from_states(col.sections[i].section_y, states.view_of())
+        }
+    }
+
+    chunk.dirty_mesh = true
+    chunk.dirty_save = false
+    chunk.revision = 1u64
+    chunk
+}
+
+/// Decodes raw uncompressed 1.21.1 chunk NBT bytes into a live `mc_world.Chunk` using
+/// `blood-anvil`'s zero-DOM streaming decoder.
+pub fn chunk_from_anvil_bytes(raw_nbt: [u8]) -> Chunk fails { anvil.NbtError, anvil.ChunkDecodeError } {
+    let col = anvil.decode_chunk_1_21_1_bytes(raw_nbt)?
+    chunk_from_anvil_column(col)
+}
+
+priv fn make_palette_entry_tag(move name: str) -> anvil.NbtTag {
+    let c = anvil.NbtCompound.with_capacity(1u64)
+    c.push("Name", anvil.NbtTag.String { v: move name })
+    anvil.NbtTag.Compound { compound: move c }
+}
+
+priv fn make_default_biomes_tag() -> anvil.NbtTag {
+    let pal_items: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(1u64)
+    pal_items.push(anvil.NbtTag.String { v: "minecraft:plains" })
+    let bm = anvil.NbtCompound.with_capacity(1u64)
+    bm.push("palette", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_STRING, move pal_items) })
+    anvil.NbtTag.Compound { compound: move bm }
+}
+
+priv fn build_section_block_states_tag(s: ChunkSection) -> anvil.NbtTag {
+    let bs = anvil.NbtCompound.with_capacity(2u64)
+    match s.blocks.mode {
+        .SingleValue => {
+            let pal_items: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(1u64)
+            pal_items.push(make_palette_entry_tag(wire_state_to_block_name_1211(s.blocks.single_state)))
+            bs.push("palette", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move pal_items) })
+        },
+        .Indirect => {
+            let pal_items: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(s.blocks.palette.len())
+            for i in 0u64..s.blocks.palette.len() {
+                pal_items.push(make_palette_entry_tag(wire_state_to_block_name_1211(s.blocks.palette[i])))
+            }
+            bs.push("palette", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move pal_items) })
+            let longs: Vec<i64> = Vec.with_capacity<i64>(s.blocks.data.len())
+            for i in 0u64..s.blocks.data.len() {
+                longs.push(s.blocks.data[i].to_i64())
+            }
+            bs.push("data", anvil.NbtTag.LongArray { items: move longs })
+        },
+        .Direct => {
+            let states: Vec<u16> = Vec.filled<u16>(SECTION_VOLUME, AIR_STATE)
+            s.blocks.unpack_into(mut states.slice_mut(0u64, SECTION_VOLUME))
+            let pal: Vec<u16> = []
+            let id_to_slot: Map<u16, u16> = Map.new()
+            let indices: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+            for i in 0u64..SECTION_VOLUME {
+                let st: u16 = states[i]
+                if id_to_slot.lookup(st) is .Some(slot) {
+                    indices.push(slot)
+                } else {
+                    let next_slot: u16 = pal.len().to_u16()
+                    pal.push(st)
+                    id_to_slot.insert(st, next_slot)
+                    indices.push(next_slot)
+                }
+            }
+            let pal_items: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(pal.len())
+            for i in 0u64..pal.len() {
+                pal_items.push(make_palette_entry_tag(wire_state_to_block_name_1211(pal[i])))
+            }
+            bs.push("palette", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move pal_items) })
+            if pal.len() > 1u64 {
+                let bpe: u8 = anvil.block_bits_per_entry(pal.len())
+                let packed = anvil.pack_paletted_indices(indices.view_of(), bpe)
+                bs.push("data", anvil.NbtTag.LongArray { items: move packed })
+            }
+        },
+    }
+    anvil.NbtTag.Compound { compound: move bs }
+}
+
+priv fn u64s_to_i64s(src: [u64]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity<i64>(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i].to_i64())
+    }
+    out
+}
+
+/// Encodes a full `mc_world.Chunk` into a standard Minecraft 1.21.1 `anvil.NbtRoot`.
+pub fn chunk_to_anvil_nbt(c: Chunk, last_update: i64) -> anvil.NbtRoot {
+    let root = anvil.NbtCompound.with_capacity(10u64)
+    root.push("DataVersion", anvil.NbtTag.Int { v: DATA_VERSION_1_21_1 })
+    root.push("xPos", anvil.NbtTag.Int { v: c.pos.x })
+    root.push("zPos", anvil.NbtTag.Int { v: c.pos.z })
+    root.push("yPos", anvil.NbtTag.Int { v: -4i32 })
+    root.push("Status", anvil.NbtTag.String { v: "minecraft:full" })
+    root.push("LastUpdate", anvil.NbtTag.Long { v: last_update })
+    root.push("InhabitedTime", anvil.NbtTag.Long { v: 0i64 })
+
+    let hm = anvil.NbtCompound.with_capacity(1u64)
+    let mb = c.compute_motion_blocking_heightmap()
+    hm.push("MOTION_BLOCKING", anvil.NbtTag.LongArray { items: u64s_to_i64s(mb.view_of()) })
+    root.push("Heightmaps", anvil.NbtTag.Compound { compound: move hm })
+
+    let sec_items: Vec<anvil.NbtTag> = Vec.with_capacity<anvil.NbtTag>(c.sections.len())
+    for si in 0u64..c.sections.len() {
+        let sec = anvil.NbtCompound.with_capacity(3u64)
+        sec.push("Y", anvil.NbtTag.Byte { v: c.sections[si].section_y })
+        sec.push("block_states", build_section_block_states_tag(c.sections[si]))
+        sec.push("biomes", make_default_biomes_tag())
+        sec_items.push(anvil.NbtTag.Compound { compound: move sec })
+    }
+    root.push("sections", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move sec_items) })
+    root.push("block_entities", anvil.NbtTag.List { list: anvil.NbtList.empty(anvil.TAG_COMPOUND) })
+    anvil.NbtRoot.unnamed(move root)
+}
+
+priv fn section_compound_y(sec: anvil.NbtCompound) -> Option<i8> {
+    let .Some(idx) = sec.find_index("Y") else { return .None }
+    match sec.entries[idx].tag {
+        .Byte { v } => .Some(v),
+        .Int { v } => .Some(v.to_i8()),
+        _ => .None,
+    }
+}
+
+priv fn palette_entry_matches_plain_name(tag: anvil.NbtTag, want_name: str) -> bool {
+    let .Compound { compound: c } = tag else { return false }
+    let .Some(nidx) = c.find_index("Name") else { return false }
+    let .String { v: nm } = c.entries[nidx].tag else { return false }
+    if nm != want_name {
+        return false
+    }
+    if anvil.is_air_block(want_name) {
+        return true
+    }
+    !c.contains("Properties")
+}
+
+/// Patches a single section's `block_states` NBT compound in-place with all `edits` targeting
+/// `target_sy`, preserving every untouched palette entry (including `Properties` and modded blocks),
+/// `biomes`, `BlockLight`, `SkyLight`, and any other section tags.
+priv fn patch_section_nbt_blocks(
+    mut sec: anvil.NbtCompound,
+    target_sy: i8,
+    edits: [ChunkBlockEdit],
+) fails { anvil.ChunkDecodeError } {
+    let pal_items: Vec<anvil.NbtTag> = []
+    let indices: Vec<u16> = Vec.filled<u16>(SECTION_VOLUME, 0u16)
+
+    if sec.find_index("block_states") is .Some(bs_idx) {
+        let taken_bs = sec.entries.replace(bs_idx, anvil.NbtEntry { name: "block_states", tag: .End }) catch {
+            std.NotFound { .. } => fail .MissingField,
+        }
+        let .Compound { compound: bs } = taken_bs.tag else { fail .InvalidType }
+        let .Some(p_idx) = bs.find_index("palette") else { fail .MissingField }
+        let taken_pal = bs.entries.replace(p_idx, anvil.NbtEntry { name: "palette", tag: .End }) catch {
+            std.NotFound { .. } => fail .MissingField,
+        }
+        let .List { list: pal_list } = taken_pal.tag else { fail .InvalidType }
+        pal_items = move pal_list.items
+        let pal_len: u64 = pal_items.len()
+        if pal_len == 0u64 { fail .EmptyPalette }
+        let bpe: u8 = anvil.block_bits_per_entry(pal_len)
+        if bpe > 0u8 {
+            let .Some(d_idx) = bs.find_index("data") else {
+                fail .TruncatedPackedData {
+                    expected_longs: anvil.packed_long_count(SECTION_VOLUME, bpe),
+                    actual_longs: 0u64,
+                }
+            }
+            let .LongArray { items: longs } = bs.entries[d_idx].tag else { fail .InvalidType }
+            indices = anvil.unpack_paletted_indices(SECTION_VOLUME, pal_len, bpe, longs.view_of())?
+        }
+    } else {
+        pal_items.push(make_palette_entry_tag("minecraft:air"))
+    }
+
+    // Apply edits belonging to `target_sy` in chronological order.
+    let target_sy_i32: i32 = target_sy.to_i32()
+    for ei in 0u64..edits.len() {
+        let ed = edits[ei]
+        if floor_div_16(ed.y) != target_sy_i32 {
+            continue
+        }
+        let want_name: str = wire_state_to_block_name_1211(ed.state_id)
+        let pal_len: u64 = pal_items.len()
+        let found: u64 = for pi in 0u64..pal_len {
+            if palette_entry_matches_plain_name(pal_items[pi], want_name) {
+                break pi
+            }
+        } else { pal_len }
+        let slot_idx: u16 = if found < pal_len {
+            found.to_u16()
+        } else {
+            let new_idx: u16 = pal_len.to_u16()
+            pal_items.push(make_palette_entry_tag(move want_name))
+            new_idx
+        }
+        let ly: u8 = floor_mod_16(ed.y)
+        indices[anvil.pack_local(ed.x, ly, ed.z)] = slot_idx
+    }
+
+    let new_bs = anvil.NbtCompound.with_capacity(2u64)
+    let new_pal_len: u64 = pal_items.len()
+    new_bs.push("palette", anvil.NbtTag.List { list: anvil.NbtList.new(anvil.TAG_COMPOUND, move pal_items) })
+    let new_bpe: u8 = anvil.block_bits_per_entry(new_pal_len)
+    if new_bpe > 0u8 {
+        let packed = anvil.pack_paletted_indices(indices.view_of(), new_bpe)
+        new_bs.push("data", anvil.NbtTag.LongArray { items: move packed })
+    }
+    sec.set("block_states", anvil.NbtTag.Compound { compound: move new_bs })
+}
+
+/// Applies `edits` and updated `MOTION_BLOCKING` heightmap directly onto an existing
+/// chunk `anvil.NbtRoot`, preserving all untouched sections, properties, biomes,
+/// lighting, block entities, and custom/modded NBT tags.
+pub fn apply_block_edits_to_nbt(
+    mut root: anvil.NbtRoot,
+    edits: [ChunkBlockEdit],
+    heightmap_longs: [u64],
+    last_update: i64,
+) fails { anvil.ChunkDecodeError } {
+    root.value.set("LastUpdate", anvil.NbtTag.Long { v: last_update })
+
+    // Update Heightmaps.MOTION_BLOCKING while preserving all other heightmap entries.
+    if heightmap_longs.len() > 0u64 {
+        let mb_tag = anvil.NbtTag.LongArray { items: u64s_to_i64s(heightmap_longs) }
+        if root.value.find_index("Heightmaps") is .Some(hm_idx) {
+            let taken = root.value.entries.replace(hm_idx, anvil.NbtEntry { name: "Heightmaps", tag: .End }) catch {
+                std.NotFound { .. } => fail .MissingField,
+            }
+            if taken.tag is .Compound { compound: hm_c } {
+                hm_c.set("MOTION_BLOCKING", move mb_tag)
+                let _ = root.value.entries.replace(
+                    hm_idx,
+                    anvil.NbtEntry { name: "Heightmaps", tag: anvil.NbtTag.Compound { compound: move hm_c } },
+                ) catch {
+                    std.NotFound { .. } => anvil.NbtEntry { name: "", tag: .End },
+                }
+            } else {
+                let hm_new = anvil.NbtCompound.with_capacity(1u64)
+                hm_new.push("MOTION_BLOCKING", move mb_tag)
+                let _ = root.value.entries.replace(
+                    hm_idx,
+                    anvil.NbtEntry { name: "Heightmaps", tag: anvil.NbtTag.Compound { compound: move hm_new } },
+                ) catch {
+                    std.NotFound { .. } => anvil.NbtEntry { name: "", tag: .End },
+                }
+            }
+        } else {
+            let hm_new = anvil.NbtCompound.with_capacity(1u64)
+            hm_new.push("MOTION_BLOCKING", move mb_tag)
+            root.value.push("Heightmaps", anvil.NbtTag.Compound { compound: move hm_new })
+        }
+    }
+
+    if edits.len() == 0u64 {
+        return
+    }
+
+    // Collect distinct edited section Y values.
+    let touched_ys: Vec<i8> = []
+    for ei in 0u64..edits.len() {
+        let sy: i8 = floor_div_16(edits[ei].y).to_i8()
+        let seen: bool = for j in 0u64..touched_ys.len() {
+            if touched_ys[j] == sy { break true }
+        } else { false }
+        if !seen {
+            touched_ys.push(sy)
+        }
+    }
+
+    // Extract `sections` list (creating if absent), patch each touched section, put back.
+    let sec_list: anvil.NbtList = if root.value.find_index("sections") is .Some(s_idx) {
+        let taken = root.value.entries.replace(s_idx, anvil.NbtEntry { name: "sections", tag: .End }) catch {
+            std.NotFound { .. } => fail .MissingField,
+        }
+        let .List { list } = taken.tag else { fail .InvalidType }
+        move list
+    } else {
+        anvil.NbtList.empty(anvil.TAG_COMPOUND)
+    }
+
+    for ti in 0u64..touched_ys.len() {
+        let sy: i8 = touched_ys[ti]
+        let found_idx: u64 = for si in 0u64..sec_list.items.len() {
+            if sec_list.items[si] is .Compound { compound: sc } {
+                if section_compound_y(sc) is .Some(cur_y) && cur_y == sy {
+                    break si
+                }
+            }
+        } else { sec_list.items.len() }
+
+        if found_idx < sec_list.items.len() {
+            let taken_sec = sec_list.items.replace(found_idx, .End) catch {
+                std.NotFound { .. } => fail .MissingField,
+            }
+            let .Compound { compound: sc } = taken_sec else { fail .InvalidType }
+            patch_section_nbt_blocks(mut sc, sy, edits)?
+            let _ = sec_list.items.replace(found_idx, anvil.NbtTag.Compound { compound: move sc }) catch {
+                std.NotFound { .. } => .End,
+            }
+        } else {
+            let new_sec = anvil.NbtCompound.with_capacity(3u64)
+            new_sec.push("Y", anvil.NbtTag.Byte { v: sy })
+            new_sec.push("biomes", make_default_biomes_tag())
+            patch_section_nbt_blocks(mut new_sec, sy, edits)?
+            sec_list.items.push(anvil.NbtTag.Compound { compound: move new_sec })
+        }
+    }
+
+    root.value.set("sections", anvil.NbtTag.List { list: move sec_list })
+}
