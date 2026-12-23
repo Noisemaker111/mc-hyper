@@ -115,6 +115,8 @@ pub struct ModApiHost {
     pub entrypoints_succeeded: u64
     pub entrypoints_failed: u64
     pub last_entrypoint_error: str
+    pub succeeded_entrypoints: Vec<str>
+    pub failed_entrypoints: Vec<str>
     pub starting_events_fired: u64
     pub started_events_fired: u64
     pub stopping_events_fired: u64
@@ -153,6 +155,8 @@ pub fn ModApiHost.new(config_dir: str) -> ModApiHost {
         entrypoints_succeeded: 0u64,
         entrypoints_failed: 0u64,
         last_entrypoint_error: "",
+        succeeded_entrypoints: [],
+        failed_entrypoints: [],
         starting_events_fired: 0u64,
         started_events_fired: 0u64,
         stopping_events_fired: 0u64,
@@ -406,13 +410,42 @@ pub fn ModApiHost.collect_commands(api: ModApiHost) -> Vec<ModRegisteredCommand>
     out
 }
 
+pub fn format_jvm_error_brief(err: jvm.JvmError) -> str {
+    match err {
+        .ClassNotFound { name } => "ClassNotFound(${name})",
+        .MethodNotFound { class_name, name, descriptor } => "MethodNotFound(${class_name}.${name}${descriptor})",
+        .FieldNotFound { class_name, name } => "FieldNotFound(${class_name}.${name})",
+        .NoCode { class_name, name } => "NoCode(${class_name}.${name})",
+        .NullPointer { pc } => "NullPointer(pc=${pc})",
+        .ArrayIndexOutOfBounds { index, len } => "ArrayIndexOutOfBounds(${index}/${len})",
+        .Arithmetic { detail } => "Arithmetic(${detail})",
+        .StackUnderflow { pc } => "StackUnderflow(pc=${pc})",
+        .StackOverflow { pc } => "StackOverflow(pc=${pc})",
+        .TypeMismatch { detail } => "TypeMismatch(${detail})",
+        .UnsupportedOpcode { opcode, pc } => "UnsupportedOpcode(${opcode}@${pc})",
+        .UnsupportedInvokeDynamic { owner, name } => "UnsupportedInvokeDynamic(${owner}.${name})",
+        .ClassFormat { .. } => "ClassFormat",
+        .UncaughtException { ref_id, pc } => "UncaughtException(ref=${ref_id}@${pc})",
+        .StepLimitExceeded { steps } => "StepLimitExceeded(${steps})",
+    }
+}
+
 pub fn ModApiHost.format_api_summary(api: ModApiHost) -> str {
     let mod_ids = std.text.join(api.mod_order, ",")
     let item_ids = std.text.join(api.item_order, ",")
     let block_ids = std.text.join(api.block_order, ",")
     let cmd_ids = std.text.join(api.command_order, ",")
+    let ok_eps = std.text.join(api.succeeded_entrypoints, ",")
+    let err_eps = std.text.join(api.failed_entrypoints, ",")
     let ph = lifecycle_phase_name(api.phase)
-    "ModAPI [phase=${ph} shims=${api.shims_installed} config_dir=${api.config_dir} mods=${api.mod_order.len()}(${mod_ids}) entrypoints=${api.entrypoints_succeeded}/${api.entrypoints_invoked} items=${api.item_order.len()}(${item_ids}) blocks=${api.block_order.len()}(${block_ids}) cmds=${api.command_order.len()}(${cmd_ids}) lifecycle=(starting=${api.starting_events_fired},started=${api.started_events_fired},stopping=${api.stopping_events_fired},stopped=${api.stopped_events_fired}) ticks=(start=${api.start_server_tick_fired},end=${api.end_server_tick_fired},world_start=${api.start_world_tick_fired},world_end=${api.end_world_tick_fired}) cmd_reg=${api.command_reg_events_fired}]"
+    let ep_detail: str = if !api.failed_entrypoints.is_empty() {
+        " ep_ok=[${ok_eps}] ep_err=[${err_eps}]"
+    } else if !api.succeeded_entrypoints.is_empty() {
+        " ep_ok=[${ok_eps}]"
+    } else {
+        ""
+    }
+    "ModAPI [phase=${ph} shims=${api.shims_installed} config_dir=${api.config_dir} mods=${api.mod_order.len()}(${mod_ids}) entrypoints=${api.entrypoints_succeeded}/${api.entrypoints_invoked}${ep_detail} items=${api.item_order.len()}(${item_ids}) blocks=${api.block_order.len()}(${block_ids}) cmds=${api.command_order.len()}(${cmd_ids}) lifecycle=(starting=${api.starting_events_fired},started=${api.started_events_fired},stopping=${api.stopping_events_fired},stopped=${api.stopped_events_fired}) ticks=(start=${api.start_server_tick_fired},end=${api.end_server_tick_fired},world_start=${api.start_world_tick_fired},world_end=${api.end_world_tick_fired}) cmd_reg=${api.command_reg_events_fired}]"
 }
 
 // ── Pure-Blood JVM ClassFile Builder for Fabric / NeoForge / MC API Shims ───
@@ -627,54 +660,6 @@ priv fn build_marker_interface(name: str) -> jvm.ClassFile {
 
 // ── Individual Fabric / NeoForge / Minecraft API Shim Classes ───────────────
 
-priv fn build_path_shim_class() -> jvm.ClassFile {
-    let cls = "java/nio/file/Path"
-    let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
-    b.add_field(jvm.ACC_PUBLIC, "raw", "Ljava/lang/String;")
-    let f_raw = b.add_fieldref(cls, "raw", "Ljava/lang/String;")
-    let c_path = b.add_class(cls)
-    let m_obj_init = b.add_methodref("java/lang/Object", "<init>", "()V")
-    let c_sb = b.add_class("java/lang/StringBuilder")
-    let m_sb_init = b.add_methodref("java/lang/StringBuilder", "<init>", "()V")
-    let m_sb_app = b.add_methodref("java/lang/StringBuilder", "append", "(Ljava/lang/String;)Ljava/lang/StringBuilder;")
-    let m_sb_str = b.add_methodref("java/lang/StringBuilder", "toString", "()Ljava/lang/String;")
-    let s_slash = b.add_string("/")
-
-    // <init>(String)
-    let c_init: Vec<u8> = [OP_ALOAD_0]
-    emit_u16_op(mut c_init, OP_INVOKESPECIAL, m_obj_init)
-    c_init.push(OP_ALOAD_0)
-    c_init.push(OP_ALOAD_1)
-    emit_u16_op(mut c_init, OP_PUTFIELD, f_raw)
-    c_init.push(OP_RETURN)
-    b.add_method(jvm.ACC_PUBLIC, "<init>", "(Ljava/lang/String;)V", 4u16, 2u16, move c_init)
-
-    // toString() -> raw
-    b.add_method(jvm.ACC_PUBLIC, "toString", "()Ljava/lang/String;", 2u16, 1u16, build_getter_ref_code(f_raw))
-
-    // resolve(String child) -> new Path(this.raw + "/" + child)
-    let m_path_init = b.add_methodref(cls, "<init>", "(Ljava/lang/String;)V")
-    let c_res: Vec<u8> = []
-    emit_u16_op(mut c_res, OP_NEW, c_path)
-    c_res.push(OP_DUP)
-    emit_u16_op(mut c_res, OP_NEW, c_sb)
-    c_res.push(OP_DUP)
-    emit_u16_op(mut c_res, OP_INVOKESPECIAL, m_sb_init)
-    c_res.push(OP_ALOAD_0)
-    emit_u16_op(mut c_res, OP_GETFIELD, f_raw)
-    emit_u16_op(mut c_res, OP_INVOKEVIRTUAL, m_sb_app)
-    emit_u16_op(mut c_res, OP_LDC_W, s_slash)
-    emit_u16_op(mut c_res, OP_INVOKEVIRTUAL, m_sb_app)
-    c_res.push(OP_ALOAD_1)
-    emit_u16_op(mut c_res, OP_INVOKEVIRTUAL, m_sb_app)
-    emit_u16_op(mut c_res, OP_INVOKEVIRTUAL, m_sb_str)
-    emit_u16_op(mut c_res, OP_INVOKESPECIAL, m_path_init)
-    c_res.push(OP_ARETURN)
-    b.add_method(jvm.ACC_PUBLIC, "resolve", "(Ljava/lang/String;)Ljava/nio/file/Path;", 6u16, 2u16, move c_res)
-
-    b.build()
-}
-
 priv fn build_version_shim_class() -> jvm.ClassFile {
     let cls = "net/fabricmc/loader/api/Version"
     let b = JvmClassBuilder.new(cls, "java/lang/Object", jvm.ACC_PUBLIC)
@@ -696,6 +681,7 @@ priv fn build_mod_metadata_shim_class() -> jvm.ClassFile {
     let f_ver = b.add_fieldref(cls, "version", "Lnet/fabricmc/loader/api/Version;")
     b.add_method(jvm.ACC_PUBLIC, "getId", "()Ljava/lang/String;", 2u16, 1u16, build_getter_ref_code(f_id))
     b.add_method(jvm.ACC_PUBLIC, "getName", "()Ljava/lang/String;", 2u16, 1u16, build_getter_ref_code(f_name))
+    b.add_method(jvm.ACC_PUBLIC, "getDescription", "()Ljava/lang/String;", 2u16, 1u16, build_getter_ref_code(f_name))
     b.add_method(jvm.ACC_PUBLIC, "getVersion", "()Lnet/fabricmc/loader/api/Version;", 2u16, 1u16, build_getter_ref_code(f_ver))
     b.build()
 }
@@ -707,8 +693,18 @@ priv fn build_mod_container_shim_class() -> jvm.ClassFile {
     b.add_field(jvm.ACC_PUBLIC, "rootPath", "Ljava/nio/file/Path;")
     let f_meta = b.add_fieldref(cls, "metadata", "Lnet/fabricmc/loader/api/metadata/ModMetadata;")
     let f_root = b.add_fieldref(cls, "rootPath", "Ljava/nio/file/Path;")
+    let m_resolve = b.add_methodref("java/nio/file/Path", "resolve", "(Ljava/lang/String;)Ljava/nio/file/Path;")
+    let m_opt_of = b.add_methodref("java/util/Optional", "ofNullable", "(Ljava/lang/Object;)Ljava/util/Optional;")
     b.add_method(jvm.ACC_PUBLIC, "getMetadata", "()Lnet/fabricmc/loader/api/metadata/ModMetadata;", 2u16, 1u16, build_getter_ref_code(f_meta))
     b.add_method(jvm.ACC_PUBLIC, "getRootPath", "()Ljava/nio/file/Path;", 2u16, 1u16, build_getter_ref_code(f_root))
+    // findPath(String sub) -> Optional.ofNullable(this.rootPath.resolve(sub))
+    let c_fp: Vec<u8> = [OP_ALOAD_0]
+    emit_u16_op(mut c_fp, OP_GETFIELD, f_root)
+    c_fp.push(OP_ALOAD_1)
+    emit_u16_op(mut c_fp, OP_INVOKEVIRTUAL, m_resolve)
+    emit_u16_op(mut c_fp, OP_INVOKESTATIC, m_opt_of)
+    c_fp.push(OP_ARETURN)
+    b.add_method(jvm.ACC_PUBLIC, "findPath", "(Ljava/lang/String;)Ljava/util/Optional;", 4u16, 2u16, move c_fp)
     b.build()
 }
 
@@ -719,11 +715,13 @@ priv fn build_fabric_loader_shim_class() -> jvm.ClassFile {
     b.add_field(jvm.ACC_PUBLIC, "modMap", "Ljava/util/HashMap;")
     b.add_field(jvm.ACC_PUBLIC, "allMods", "Ljava/util/ArrayList;")
     b.add_field(jvm.ACC_PUBLIC, "configDir", "Ljava/nio/file/Path;")
+    b.add_field(jvm.ACC_PUBLIC, "gameDir", "Ljava/nio/file/Path;")
 
     let f_inst = b.add_fieldref(cls, "INSTANCE", "Lnet/fabricmc/loader/api/FabricLoader;")
     let f_map = b.add_fieldref(cls, "modMap", "Ljava/util/HashMap;")
     let f_all = b.add_fieldref(cls, "allMods", "Ljava/util/ArrayList;")
     let f_cfg = b.add_fieldref(cls, "configDir", "Ljava/nio/file/Path;")
+    let f_game = b.add_fieldref(cls, "gameDir", "Ljava/nio/file/Path;")
     let m_contains = b.add_methodref("java/util/HashMap", "containsKey", "(Ljava/lang/Object;)Z")
     let m_get = b.add_methodref("java/util/HashMap", "get", "(Ljava/lang/Object;)Ljava/lang/Object;")
     let m_opt_nullable = b.add_methodref("java/util/Optional", "ofNullable", "(Ljava/lang/Object;)Ljava/util/Optional;")
@@ -750,6 +748,9 @@ priv fn build_fabric_loader_shim_class() -> jvm.ClassFile {
 
     // getConfigDir() -> this.configDir
     b.add_method(jvm.ACC_PUBLIC, "getConfigDir", "()Ljava/nio/file/Path;", 2u16, 1u16, build_getter_ref_code(f_cfg))
+
+    // getGameDir() -> this.gameDir
+    b.add_method(jvm.ACC_PUBLIC, "getGameDir", "()Ljava/nio/file/Path;", 2u16, 1u16, build_getter_ref_code(f_game))
 
     // getAllMods() -> this.allMods
     b.add_method(jvm.ACC_PUBLIC, "getAllMods", "()Ljava/util/Collection;", 2u16, 1u16, build_getter_ref_code(f_all))
@@ -1208,10 +1209,8 @@ priv fn alloc_vm_registry_obj(mut vm: jvm.Vm, reg_cid: u32, reg_name: str) -> u3
     vm.state.heap.alloc_instance(reg_cid, move fields)
 }
 
-priv fn alloc_vm_path_obj(mut vm: jvm.Vm, path_cid: u32, raw_path: str) -> u32 {
-    let sref = vm.state.heap.alloc_string(raw_path.clone())
-    let fields: Vec<jvm.JvmVal> = [jvm.JvmVal.Ref { id: sref }]
-    vm.state.heap.alloc_instance(path_cid, move fields)
+priv fn alloc_vm_path_obj(mut vm: jvm.Vm, raw_path: str) -> u32 {
+    vm.state.heap.alloc_path(jvm.nio_normalize_path(raw_path))
 }
 
 priv fn push_hashmap_entry(mut heap: jvm.JvmHeap, map_ref: u32, key_ref: u32, val: jvm.JvmVal) {
@@ -1247,7 +1246,7 @@ pub fn install_fabric_neoforge_shims(
     }
 
     // 1. Load all shim classes into `vm` (skips any already loaded).
-    let _c0 = try vm.load_class(build_path_shim_class())
+    let _c0 = try vm.load_class(build_marker_interface("java/nio/file/Path"))
     let _c1 = try vm.load_class(build_marker_interface("net/fabricmc/api/ModInitializer"))
     let _c2 = try vm.load_class(build_marker_interface("net/fabricmc/api/DedicatedServerModInitializer"))
     let _c3 = try vm.load_class(build_version_shim_class())
@@ -1274,7 +1273,6 @@ pub fn install_fabric_neoforge_shims(
     vm.link_classes()
 
     // 2. Hydrate FabricLoader.INSTANCE, ModList.INSTANCE, and FMLPaths.CONFIGDIR with real mod containers
-    let path_cid = vm.class_map.lookup("java/nio/file/Path") ?? 0u32
     let ver_cid = vm.class_map.lookup("net/fabricmc/loader/api/Version") ?? 0u32
     let meta_cid = vm.class_map.lookup("net/fabricmc/loader/api/metadata/ModMetadata") ?? 0u32
     let cont_cid = vm.class_map.lookup("net/fabricmc/loader/api/ModContainer") ?? 0u32
@@ -1284,7 +1282,12 @@ pub fn install_fabric_neoforge_shims(
 
     let mod_map_ref = vm.state.heap.alloc_hash_map()
     let all_mods_ref = vm.state.heap.alloc_array_list()
-    let cfg_path_ref = alloc_vm_path_obj(mut vm, path_cid, api.config_dir)
+    vm.state.heap.vfs_ensure_dir(api.config_dir)
+    let cfg_path_ref = alloc_vm_path_obj(mut vm, api.config_dir)
+    let game_dir_str = jvm.nio_parent_path(api.config_dir)
+    let game_dir_eff: str = if game_dir_str.is_empty() { "." } else { game_dir_str }
+    vm.state.heap.vfs_ensure_dir(game_dir_eff)
+    let game_path_ref = alloc_vm_path_obj(mut vm, game_dir_eff)
 
     // Always register built-in `minecraft` + `fabricloader` containers alongside all loaded mods
     let builtin_ids: [str; 2] = ["minecraft", "fabricloader"]
@@ -1301,7 +1304,7 @@ pub fn install_fabric_neoforge_shims(
             jvm.JvmVal.Ref { id: nm_sref },
             jvm.JvmVal.Ref { id: v_obj },
         ])
-        let root_p = alloc_vm_path_obj(mut vm, path_cid, api.config_dir)
+        let root_p = alloc_vm_path_obj(mut vm, api.config_dir)
         let cont_obj = vm.state.heap.alloc_instance(cont_cid, [
             jvm.JvmVal.Ref { id: meta_obj },
             jvm.JvmVal.Ref { id: root_p },
@@ -1322,7 +1325,7 @@ pub fn install_fabric_neoforge_shims(
             jvm.JvmVal.Ref { id: nm_sref },
             jvm.JvmVal.Ref { id: v_obj },
         ])
-        let root_p = alloc_vm_path_obj(mut vm, path_cid, m.jar_file)
+        let root_p = alloc_vm_path_obj(mut vm, m.jar_file)
         let cont_obj = vm.state.heap.alloc_instance(cont_cid, [
             jvm.JvmVal.Ref { id: meta_obj },
             jvm.JvmVal.Ref { id: root_p },
@@ -1336,6 +1339,7 @@ pub fn install_fabric_neoforge_shims(
         jvm.JvmVal.Ref { id: mod_map_ref },
         jvm.JvmVal.Ref { id: all_mods_ref },
         jvm.JvmVal.Ref { id: cfg_path_ref },
+        jvm.JvmVal.Ref { id: game_path_ref },
     ])
     set_static_field(mut vm, "net/fabricmc/loader/api/FabricLoader", "INSTANCE", jvm.JvmVal.Ref { id: fl_inst })
 

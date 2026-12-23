@@ -41,6 +41,7 @@ pub fn heap_ref_instanceof(heap: JvmHeap, classes: [LoadedClass], rid: u32, targ
         .ClassObj { .. } => target == "java/lang/Class"
         .ReflectFieldObj { .. } => target == "java/lang/reflect/Field" || target == "java/lang/reflect/AccessibleObject" || target == "java/lang/reflect/Member"
         .ReflectMethodObj { .. } => target == "java/lang/reflect/Method" || target == "java/lang/reflect/Executable" || target == "java/lang/reflect/AccessibleObject" || target == "java/lang/reflect/Member"
+        .PathObj { .. } => target == "java/nio/file/Path" || target == "java/lang/Comparable" || target == "java/lang/Iterable"
         .IntArray { .. } => target == "[I" || target == "java/lang/Cloneable" || target == "java/io/Serializable"
         .LongArray { .. } => target == "[J" || target == "java/lang/Cloneable" || target == "java/io/Serializable"
         .FloatArray { .. } => target == "[F" || target == "java/lang/Cloneable" || target == "java/io/Serializable"
@@ -237,6 +238,7 @@ pub fn format_jval_with_desc(v: JvmVal, desc: str, heap: JvmHeap, classes: [Load
                     let rm = heap.reflect_methods.view_of()[midx.to_u64()]
                     "${format_java_class_name(rm.owner)}.${rm.name}${rm.desc}"
                 }
+                .PathObj { idx: pidx } => heap.paths.view_of()[pidx.to_u64()].clone()
                 .HostStub { tag } => {
                     if tag == HOST_STUB_BYTEORDER_BE { "BIG_ENDIAN" }
                     else if tag == HOST_STUB_BYTEORDER_LE { "LITTLE_ENDIAN" }
@@ -380,6 +382,11 @@ pub fn jval_equals(a: JvmVal, b: JvmVal, heap: JvmHeap) -> bool {
                 ma.owner == mb.owner && ma.name == mb.name && ma.desc == mb.desc
             } else { false }
         }
+        .PathObj { idx: ia } => {
+            if kb is .PathObj { idx: ib } {
+                nio_normalize_path(heap.paths.view_of()[ia.to_u64()]) == nio_normalize_path(heap.paths.view_of()[ib.to_u64()])
+            } else { false }
+        }
         _ => false
     }
 }
@@ -418,6 +425,7 @@ pub fn jval_hashcode(v: JvmVal, heap: JvmHeap) -> i32 {
                 .BitSetObj { idx: bidx } => bitset_hash_code(heap.bit_sets.view_of()[bidx.to_u64()].view_of())
                 .OptionalObj { idx: oidx } => jval_hashcode(heap.optionals.view_of()[oidx.to_u64()], heap)
                 .ClassObj { idx: cidx } => java_string_hash(heap.class_objs.view_of()[cidx.to_u64()])
+                .PathObj { idx: pidx } => java_string_hash(nio_normalize_path(heap.paths.view_of()[pidx.to_u64()]))
                 _ => id.to_i32()
             }
         }
@@ -2103,8 +2111,15 @@ priv fn try_phase2_java_base_native(
             return .Some(.Some(jval_int(if present { 0i32 } else { 1i32 })))
         }
         if (name == "get" || name == "orElseThrow") && desc == "()Ljava/lang/Object;" {
-            if !present { fail .Arithmetic { detail: "NoSuchElementException: No value present" } }
+            if !present {
+                let ex = state.heap.alloc_host_exception("java/util/NoSuchElementException", "No value present")
+                fail .UncaughtException { ref_id: ex, pc: 0u64 }
+            }
             return .Some(.Some(inner))
+        }
+        if name == "stream" && desc == "()Ljava/util/stream/Stream;" {
+            let items: Vec<JvmVal> = if present { [inner] } else { [] }
+            return .Some(.Some(.Ref { id: state.heap.alloc_stream(move items) }))
         }
         if name == "orElse" && desc == "(Ljava/lang/Object;)Ljava/lang/Object;" {
             return .Some(.Some(if present { inner } else { args[1u64] }))
@@ -4453,7 +4468,7 @@ priv fn field_desc_to_class_name(desc: str) -> str {
     }
 }
 
-priv fn heap_ref_internal_class_name(heap: JvmHeap, classes: [LoadedClass], rid: u32) -> str {
+pub fn heap_ref_internal_class_name(heap: JvmHeap, classes: [LoadedClass], rid: u32) -> str {
     match heap.kinds.view_of()[rid.to_u64() - 1u64] {
         .Instance { idx: iidx } => {
             let cid = heap.instances.view_of()[iidx.to_u64()].class_id.to_u64()
@@ -4485,6 +4500,7 @@ priv fn heap_ref_internal_class_name(heap: JvmHeap, classes: [LoadedClass], rid:
         .ClassObj { .. } => "java/lang/Class"
         .ReflectFieldObj { .. } => "java/lang/reflect/Field"
         .ReflectMethodObj { .. } => "java/lang/reflect/Method"
+        .PathObj { .. } => "java/nio/file/Path"
         .BoxedInt { .. } => "java/lang/Integer"
         .BoxedLong { .. } => "java/lang/Long"
         .BoxedFloat { .. } => "java/lang/Float"
@@ -5316,5 +5332,309 @@ priv fn try_phase3_stream_and_reflect_native(
         }
     }
 
+    // ── java/nio/file/Path, java/nio/file/Paths, java/nio/file/Files (config-path & VFS shims) ──
+    if owner == "java/nio/file/Path" || owner == "java/nio/file/Paths" {
+        if (name == "of" || name == "get") && (desc == "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;" || desc == "(Ljava/lang/String;)Ljava/nio/file/Path;") {
+            state.native_calls += 1u64
+            let base_r = jval_as_ref(args[0u64])?
+            let cur = if base_r == 0u32 { "" } else { heap_read_string(state.heap, base_r)? }
+            if args.len() >= 2u64 {
+                let more_r = jval_as_ref(args[1u64])?
+                if more_r != 0u32 {
+                    if state.heap.kinds.view_of()[more_r.to_u64() - 1u64] is .RefArray { idx: ri } {
+                        let arr = state.heap.ref_arrays.view_of()[ri.to_u64()].view_of()
+                        for k in 0u64..arr.len() {
+                            if arr[k] != 0u32 {
+                                let seg = heap_read_string(state.heap, arr[k])?
+                                cur = nio_join_path(cur, seg)
+                            }
+                        }
+                    }
+                }
+            }
+            let pid = state.heap.alloc_path(nio_normalize_path(cur))
+            return .Some(.Some(.Ref { id: pid }))
+        }
+        if !args.is_empty() {
+            let pr = jval_as_ref(args[0u64])?
+            if pr == 0u32 { fail .NullPointer { pc: 0u64 } }
+            let pstr = heap_read_path_str(state.heap, pr)?
+            state.native_calls += 1u64
+            if name == "toString" && desc == "()Ljava/lang/String;" {
+                return .Some(.Some(.Ref { id: state.heap.alloc_string(move pstr) }))
+            }
+            if name == "resolve" && desc == "(Ljava/lang/String;)Ljava/nio/file/Path;" {
+                let cr = jval_as_ref(args[1u64])?
+                let child = if cr == 0u32 { "" } else { heap_read_string(state.heap, cr)? }
+                return .Some(.Some(.Ref { id: state.heap.alloc_path(nio_join_path(pstr, child)) }))
+            }
+            if name == "resolve" && desc == "(Ljava/nio/file/Path;)Ljava/nio/file/Path;" {
+                let cr = jval_as_ref(args[1u64])?
+                let child = if cr == 0u32 { "" } else { heap_read_path_str(state.heap, cr)? }
+                return .Some(.Some(.Ref { id: state.heap.alloc_path(nio_join_path(pstr, child)) }))
+            }
+            if name == "resolveSibling" && (desc == "(Ljava/lang/String;)Ljava/nio/file/Path;" || desc == "(Ljava/nio/file/Path;)Ljava/nio/file/Path;") {
+                let cr = jval_as_ref(args[1u64])?
+                let sib = if cr == 0u32 { "" } else { heap_read_path_str(state.heap, cr)? }
+                let par = nio_parent_path(pstr)
+                let joined = if par.is_empty() { nio_normalize_path(sib) } else { nio_join_path(par, sib) }
+                return .Some(.Some(.Ref { id: state.heap.alloc_path(move joined) }))
+            }
+            if name == "getParent" && desc == "()Ljava/nio/file/Path;" {
+                let par = nio_parent_path(pstr)
+                if par.is_empty() {
+                    return .Some(.Some(jval_null()))
+                }
+                return .Some(.Some(.Ref { id: state.heap.alloc_path(move par) }))
+            }
+            if name == "getFileName" && desc == "()Ljava/nio/file/Path;" {
+                let fname = nio_file_name(pstr)
+                if fname.is_empty() {
+                    return .Some(.Some(jval_null()))
+                }
+                return .Some(.Some(.Ref { id: state.heap.alloc_path(move fname) }))
+            }
+            if name == "normalize" && desc == "()Ljava/nio/file/Path;" {
+                return .Some(.Some(.Ref { id: state.heap.alloc_path(nio_normalize_path(pstr)) }))
+            }
+            if (name == "toAbsolutePath" || name == "toRealPath") && (desc == "()Ljava/nio/file/Path;" || desc == "([Ljava/nio/file/LinkOption;)Ljava/nio/file/Path;") {
+                let norm = nio_normalize_path(pstr)
+                let abs = if norm.starts_with("/") { norm } else { "/${norm}" }
+                return .Some(.Some(.Ref { id: state.heap.alloc_path(move abs) }))
+            }
+            if name == "isAbsolute" && desc == "()Z" {
+                return .Some(.Some(jval_int(if pstr.starts_with("/") { 1i32 } else { 0i32 })))
+            }
+            if name == "startsWith" && (desc == "(Ljava/lang/String;)Z" || desc == "(Ljava/nio/file/Path;)Z") {
+                let cr = jval_as_ref(args[1u64])?
+                let other = if cr == 0u32 { "" } else { heap_read_path_str(state.heap, cr)? }
+                let ok = nio_normalize_path(pstr).starts_with(nio_normalize_path(other))
+                return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+            }
+            if name == "endsWith" && (desc == "(Ljava/lang/String;)Z" || desc == "(Ljava/nio/file/Path;)Z") {
+                let cr = jval_as_ref(args[1u64])?
+                let other = if cr == 0u32 { "" } else { heap_read_path_str(state.heap, cr)? }
+                let ok = nio_normalize_path(pstr).ends_with(nio_normalize_path(other))
+                return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+            }
+            if name == "equals" && desc == "(Ljava/lang/Object;)Z" {
+                let eq = jval_equals(args[0u64], args[1u64], state.heap)
+                return .Some(.Some(jval_int(if eq { 1i32 } else { 0i32 })))
+            }
+            if name == "hashCode" && desc == "()I" {
+                return .Some(.Some(jval_int(java_string_hash(nio_normalize_path(pstr)))))
+            }
+            if name == "compareTo" && (desc == "(Ljava/nio/file/Path;)I" || desc == "(Ljava/lang/Object;)I") {
+                let cr = jval_as_ref(args[1u64])?
+                let other = if cr == 0u32 { "" } else { heap_read_path_str(state.heap, cr)? }
+                return .Some(.Some(jval_int(compare_str_lex(nio_normalize_path(pstr), nio_normalize_path(other)))))
+            }
+        }
+    }
+
+    if owner == "java/nio/file/Files" {
+        if !args.is_empty() {
+            let pr = jval_as_ref(args[0u64])?
+            if pr == 0u32 { fail .NullPointer { pc: 0u64 } }
+            let norm = nio_normalize_path(heap_read_path_str(state.heap, pr)?)
+            state.native_calls += 1u64
+            if name == "exists" && desc == "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z" {
+                let ok = state.heap.vfs_files.contains(norm) || state.heap.vfs_dirs.contains(norm)
+                return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+            }
+            if name == "notExists" && desc == "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z" {
+                let ok = !(state.heap.vfs_files.contains(norm) || state.heap.vfs_dirs.contains(norm))
+                return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+            }
+            if name == "isDirectory" && desc == "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z" {
+                let ok = state.heap.vfs_dirs.contains(norm)
+                return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+            }
+            if name == "isRegularFile" && desc == "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z" {
+                let ok = state.heap.vfs_files.contains(norm)
+                return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+            }
+            if (name == "isReadable" || name == "isWritable") && desc == "(Ljava/nio/file/Path;)Z" {
+                let ok = state.heap.vfs_files.contains(norm) || state.heap.vfs_dirs.contains(norm)
+                return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+            }
+            if (name == "createDirectories" || name == "createDirectory") && desc == "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;" {
+                state.heap.vfs_ensure_dir(norm)
+                return .Some(.Some(args[0u64]))
+            }
+            if name == "createFile" && desc == "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;" {
+                if !state.heap.vfs_files.contains(norm) {
+                    let empty_bytes: Vec<u8> = []
+                    state.heap.vfs_write_file(norm, move empty_bytes)
+                }
+                return .Some(.Some(args[0u64]))
+            }
+            if name == "writeString" && (desc == "(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;" || desc == "(Ljava/nio/file/Path;Ljava/lang/CharSequence;Ljava/nio/charset/Charset;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;") {
+                let sr = jval_as_ref(args[1u64])?
+                let text = if sr == 0u32 { "" } else { heap_read_string(state.heap, sr)? }
+                let raw = std.bytes.of_str(text)
+                state.heap.vfs_write_file(norm, move raw)
+                return .Some(.Some(args[0u64]))
+            }
+            if name == "readString" && (desc == "(Ljava/nio/file/Path;)Ljava/lang/String;" || desc == "(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/lang/String;") {
+                let .Some(bv) = state.heap.vfs_files.get_view(norm) else {
+                    let ex = state.heap.alloc_host_exception("java/nio/file/NoSuchFileException", norm)
+                    fail .UncaughtException { ref_id: ex, pc: 0u64 }
+                }
+                let text = std.text.from_utf8_slice(bv.view_of()) catch {
+                    std.Malformed { .. } => {
+                        let ex = state.heap.alloc_host_exception("java/io/IOException", "Malformed UTF-8 in ${norm}")
+                        fail .UncaughtException { ref_id: ex, pc: 0u64 }
+                    }
+                }
+                return .Some(.Some(.Ref { id: state.heap.alloc_string(move text) }))
+            }
+            if name == "write" && desc == "(Ljava/nio/file/Path;[B[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;" {
+                let br = jval_as_ref(args[1u64])?
+                let out: Vec<u8> = []
+                if br != 0u32 {
+                    if state.heap.kinds.view_of()[br.to_u64() - 1u64] is .ByteArray { idx: bi } {
+                        let src = state.heap.byte_arrays.view_of()[bi.to_u64()].view_of()
+                        for k in 0u64..src.len() { out.push(src[k].to_u8()) }
+                    }
+                }
+                state.heap.vfs_write_file(norm, move out)
+                return .Some(.Some(args[0u64]))
+            }
+            if name == "readAllBytes" && desc == "(Ljava/nio/file/Path;)[B" {
+                let .Some(bv) = state.heap.vfs_files.get_view(norm) else {
+                    let ex = state.heap.alloc_host_exception("java/nio/file/NoSuchFileException", norm)
+                    fail .UncaughtException { ref_id: ex, pc: 0u64 }
+                }
+                let arr: Vec<i8> = Vec.with_capacity(bv.len())
+                for b in bv.view_of() { arr.push(b.to_i8()) }
+                return .Some(.Some(.Ref { id: state.heap.alloc_byte_array(move arr) }))
+            }
+            if name == "readAllLines" && (desc == "(Ljava/nio/file/Path;)Ljava/util/List;" || desc == "(Ljava/nio/file/Path;Ljava/nio/charset/Charset;)Ljava/util/List;") {
+                let .Some(bv) = state.heap.vfs_files.get_view(norm) else {
+                    let ex = state.heap.alloc_host_exception("java/nio/file/NoSuchFileException", norm)
+                    fail .UncaughtException { ref_id: ex, pc: 0u64 }
+                }
+                let text = std.text.from_utf8_slice(bv.view_of()) catch {
+                    std.Malformed { .. } => {
+                        let ex = state.heap.alloc_host_exception("java/io/IOException", "Malformed UTF-8 in ${norm}")
+                        fail .UncaughtException { ref_id: ex, pc: 0u64 }
+                    }
+                }
+                let lid = state.heap.alloc_array_list()
+                let .ArrayListObj { idx: li } = state.heap.kinds.view_of()[lid.to_u64() - 1u64] else { fail .TypeMismatch { detail: "readAllLines" } }
+                let lines = text.lines()
+                for ln in lines.view_of() {
+                    let sref = state.heap.alloc_string(ln.clone())
+                    state.heap.array_lists[li.to_u64()].push(.Ref { id: sref })
+                }
+                return .Some(.Some(.Ref { id: lid }))
+            }
+            if name == "size" && desc == "(Ljava/nio/file/Path;)J" {
+                let .Some(bv) = state.heap.vfs_files.get_view(norm) else {
+                    let ex = state.heap.alloc_host_exception("java/nio/file/NoSuchFileException", norm)
+                    fail .UncaughtException { ref_id: ex, pc: 0u64 }
+                }
+                return .Some(.Some(jval_long(bv.len().to_i64())))
+            }
+            if name == "delete" && desc == "(Ljava/nio/file/Path;)V" {
+                let removed = state.heap.vfs_files.remove(norm).is_some() || state.heap.vfs_dirs.remove(norm)
+                if !removed {
+                    let ex = state.heap.alloc_host_exception("java/nio/file/NoSuchFileException", norm)
+                    fail .UncaughtException { ref_id: ex, pc: 0u64 }
+                }
+                return .Some(.None)
+            }
+            if name == "deleteIfExists" && desc == "(Ljava/nio/file/Path;)Z" {
+                let removed = state.heap.vfs_files.remove(norm).is_some() || state.heap.vfs_dirs.remove(norm)
+                return .Some(.Some(jval_int(if removed { 1i32 } else { 0i32 })))
+            }
+        }
+    }
+
     .None
+}
+
+// ── java/nio/file Path normalization & read helpers ─────────────────────────
+
+pub fn nio_normalize_path(raw: str) -> str {
+    let cleaned = raw.replace("\\", "/")
+    if cleaned.is_empty() { return "" }
+    let is_abs = cleaned.starts_with("/")
+    let raw_parts = cleaned.split("/")
+    let stack: Vec<str> = []
+    for p in raw_parts.view_of() {
+        if p.is_empty() || p == "." { continue }
+        if p == ".." {
+            if !stack.is_empty() && stack.view_of()[stack.len() - 1u64] != ".." {
+                let _pop = try stack.pop()
+            } else if !is_abs {
+                stack.push("..")
+            }
+        } else {
+            stack.push(p.clone())
+        }
+    }
+    let joined = std.text.join(stack, "/")
+    if is_abs {
+        if joined.is_empty() { "/" } else { "/${joined}" }
+    } else if joined.is_empty() {
+        "."
+    } else {
+        joined
+    }
+}
+
+pub fn nio_join_path(base: str, child: str) -> str {
+    let c = child.replace("\\", "/")
+    if c.is_empty() { return nio_normalize_path(base) }
+    if c.starts_with("/") { return nio_normalize_path(c) }
+    let b = nio_normalize_path(base)
+    if b.is_empty() || b == "." { return nio_normalize_path(c) }
+    if b == "/" { return nio_normalize_path("/${c}") }
+    nio_normalize_path("${b}/${c}")
+}
+
+pub fn nio_parent_path(raw: str) -> str {
+    let norm = nio_normalize_path(raw)
+    if norm.is_empty() || norm == "/" || norm == "." { return "" }
+    let last_slash: Option<u64> = .None
+    for i in 0u64..norm.len() {
+        if norm.byte(i) == 47u8 { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(pos) => if pos == 0u64 { "/" } else { norm[0u64..pos].clone() }
+        .None => ""
+    }
+}
+
+pub fn nio_file_name(raw: str) -> str {
+    let norm = nio_normalize_path(raw)
+    if norm.is_empty() || norm == "/" { return "" }
+    let last_slash: Option<u64> = .None
+    for i in 0u64..norm.len() {
+        if norm.byte(i) == 47u8 { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(pos) => norm[pos + 1u64..norm.len()].clone()
+        .None => norm
+    }
+}
+
+priv fn heap_read_path_str(heap: JvmHeap, rid: u32) -> str fails { JvmError } {
+    if rid == 0u32 { fail .NullPointer { pc: 0u64 } }
+    match heap.kinds.view_of()[rid.to_u64() - 1u64] {
+        .PathObj { idx: pidx } => heap.paths.view_of()[pidx.to_u64()].clone()
+        .StringObj { idx: sidx } => heap.strings.view_of()[sidx.to_u64()].clone()
+        .Instance { idx: iidx } => {
+            let fields = heap.instances.view_of()[iidx.to_u64()].fields.view_of()
+            if !fields.is_empty() {
+                if fields[0u64] is .Ref { id: sr } && sr != 0u32 {
+                    return heap_read_string(heap, sr)?
+                }
+            }
+            fail .TypeMismatch { detail: "expected Path object" }
+        }
+        _ => fail .TypeMismatch { detail: "expected Path object" }
+    }
 }

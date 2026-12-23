@@ -219,7 +219,7 @@ pub fn compute_server_modpack_hash(
         mod_push_len_str(mut payload, sorted_mods[i].filename)
         mod_push_len_str(mut payload, sorted_mods[i].blake3_hex)
     }
-    let ctx = "mc-hyper-server-modpack-v1:${compiler_version}"
+    let ctx = "mc-hyper-server-modpack-v2:${compiler_version}"
     let digest = std.hash.blake3_derive_key(ctx, payload.view_of())
     mod_aot.bytes32_to_hex(digest, 16u64)
 }
@@ -534,6 +534,76 @@ priv fn copy_small_jar_classes_for_warm_vm(
     }
 }
 
+/// Extracts `main:`/`server:` entrypoint classes and their direct same-JAR dependency closure
+/// (bounded to `max_classes`) into `hook_classes_dir` so BOTH cold and <5 ms warm boots can
+/// execute real unmodified Fabric/NeoForge `onInitialize()` entrypoints (e.g. `LithiumFabricMod`
+/// + `LithiumMod`, `FabricWaystones` + `Waystones`) without re-parsing large mod JARs on warm boot.
+priv fn copy_entrypoint_closure_for_warm_vm(
+    raw: [u8],
+    ep_internal_names: [str],
+    hook_classes_dir: str,
+    woven_set: Set<str>,
+    mut hook_class_names: Vec<str>,
+) needs { std.sys.Fs } {
+    if ep_internal_names.is_empty() {
+        return
+    }
+    let opts = jvm.jar_zip_options()
+    let archive_res = try zip.Archive.from_bytes_with(raw, opts)
+    let .Ok(archive) = archive_res else { return }
+    let entries = archive.entries()
+    let by_name: Map<str, u64> = Map.new()
+    for i in 0u64..entries.len() {
+        let p = entries[i].path
+        if p.ends_with(".class") && p.len() > 6u64 {
+            let cname = p[0u64..p.len() - 6u64].clone()
+            by_name.insert(move cname, i)
+        }
+    }
+    let queue: Vec<str> = []
+    let visited: Set<str> = Set.new()
+    for ep in ep_internal_names {
+        if by_name.contains(ep) && !visited.contains(ep) {
+            let _ins = visited.insert(ep.clone())
+            queue.push(ep.clone())
+        }
+    }
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = Vec.with_capacity(16_384u64)
+    let q_idx: u64 = 0u64
+    let extracted: u64 = 0u64
+    let max_classes: u64 = 24u64
+    while q_idx < queue.len() && extracted < max_classes {
+        let cname = queue.view_of()[q_idx].clone()
+        q_idx += 1u64
+        let .Some(eidx) = by_name.lookup(cname) else { continue }
+        buf.clear()
+        let rd = try archive.bytes_at_into(eidx, opts, mut scratch, mut buf)
+        if rd is .Err(_) { continue }
+        extracted += 1u64
+        if !woven_set.contains(cname) && !hook_class_names.contains(cname) {
+            write_cached_class_file(hook_classes_dir, cname, buf.view_of())
+            hook_class_names.push(cname.clone())
+        }
+        // Walk constant pool Class refs to include same-JAR helper classes (e.g. LithiumMod)
+        if (try jvm.parse_class(buf.view_of())) is .Ok(cf) {
+            for cp_ent in cf.cp.view_of() {
+                if cp_ent is jvm.CpEntry.Class { name_index } {
+                    let ni = name_index.to_u64()
+                    if ni < cf.cp.len() {
+                        if cf.cp.view_of()[ni] is jvm.CpEntry.Utf8 { text: ref_cls } {
+                            if !ref_cls.starts_with("[") && by_name.contains(ref_cls) && !visited.contains(ref_cls) && queue.len() < max_classes {
+                                let _ins = visited.insert(ref_cls.clone())
+                                queue.push(ref_cls.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ── Live Lifecycle Hook Discovery & Dispatch ────────────────────────────────
 
 priv struct HookTarget {
@@ -840,10 +910,13 @@ pub fn ModRuntimeHost.fire_server_init(mut rt: ModRuntimeHost) -> u64 needs { jv
     if !rt.api.shims_installed {
         let cfg_dir = derive_mod_config_dir(rt.mods_dir)
         install_fabric_neoforge_shims(mut rt.vm, mut rt.api, rt.mods.view_of(), cfg_dir)
+    } else {
+        rt.vm.link_classes()
     }
 
     // 1. Run any Fabric/NeoForge entrypoints whose classes are present in `rt.vm`
     for mi in 0u64..rt.mods.len() {
+        let mod_id = rt.mods[mi].mod_id.clone()
         let eps = rt.mods[mi].entrypoints.view_of()
         for ei in 0u64..eps.len() {
             let ep = eps[ei]
@@ -859,22 +932,29 @@ pub fn ModRuntimeHost.fire_server_init(mut rt: ModRuntimeHost) -> u64 needs { jv
             if rt.vm.class_map.lookup(internal).is_none() { continue }
             rt.api.entrypoints_invoked += 1u64
             let empty_args: Vec<jvm.JvmVal> = []
+            let mname = if ep.starts_with("server:") { "onInitializeServer" } else { "onInitialize" }
             let inst_res = try rt.vm.new_instance(internal, "()V", empty_args.view_of())
             match inst_res {
                 .Ok(obj_ref) => {
-                    let mname = if ep.starts_with("server:") { "onInitializeServer" } else { "onInitialize" }
                     let inv_res = try rt.vm.invoke_instance(obj_ref, mname, "()V", empty_args.view_of())
                     match inv_res {
-                        .Ok(_) => { rt.api.entrypoints_succeeded += 1u64 },
-                        .Err(_) => {
+                        .Ok(_) => {
+                            rt.api.entrypoints_succeeded += 1u64
+                            rt.api.succeeded_entrypoints.push("${mod_id}:${dot_cls}.${mname}")
+                        },
+                        .Err(e) => {
+                            let brief = format_jvm_error_brief(e)
                             rt.api.entrypoints_failed += 1u64
-                            rt.api.last_entrypoint_error = "entrypoint failed: ${internal}.${mname}"
+                            rt.api.last_entrypoint_error = "${mod_id}:${internal}.${mname}: ${brief}"
+                            rt.api.failed_entrypoints.push("${mod_id}:${dot_cls}.${mname}(${brief})")
                         },
                     }
                 },
-                .Err(_) => {
+                .Err(e) => {
+                    let brief = format_jvm_error_brief(e)
                     rt.api.entrypoints_failed += 1u64
-                    rt.api.last_entrypoint_error = "entrypoint ctor failed: ${internal}"
+                    rt.api.last_entrypoint_error = "${mod_id}:${internal}.<init>: ${brief}"
+                    rt.api.failed_entrypoints.push("${mod_id}:${dot_cls}.<init>(${brief})")
                 },
             }
         }
@@ -1440,9 +1520,28 @@ pub fn ModRuntimeHost.load_mods_dir(
                 copy_small_jar_classes_for_warm_vm(praw.view_of(), hook_classes_dir, woven_set, mut hook_class_names)
             }
             for i in 0u64..digests.len() {
-                if digests[i].size <= 131_072u64 {
+                let ep_internals: Vec<str> = []
+                for pmi in 0u64..parsed_mods.len() {
+                    if parsed_mods[pmi].jar_file == digests[i].filename {
+                        for ep in parsed_mods[pmi].entrypoints.view_of() {
+                            if ep.starts_with("main:") {
+                                let raw_cls = ep[5u64..ep.len()].clone()
+                                ep_internals.push(raw_cls.replace(".", "/"))
+                            } else if ep.starts_with("server:") {
+                                let raw_cls = ep[7u64..ep.len()].clone()
+                                ep_internals.push(raw_cls.replace(".", "/"))
+                            }
+                        }
+                    }
+                }
+                if digests[i].size <= 131_072u64 || !ep_internals.is_empty() {
                     if (try std.sys.Fs.read(digests[i].path)) is .Ok(mraw) {
-                        copy_small_jar_classes_for_warm_vm(mraw.view_of(), hook_classes_dir, woven_set, mut hook_class_names)
+                        if digests[i].size <= 131_072u64 {
+                            copy_small_jar_classes_for_warm_vm(mraw.view_of(), hook_classes_dir, woven_set, mut hook_class_names)
+                        }
+                        if !ep_internals.is_empty() {
+                            copy_entrypoint_closure_for_warm_vm(mraw.view_of(), ep_internals.view_of(), hook_classes_dir, woven_set, mut hook_class_names)
+                        }
                     }
                 }
             }
@@ -1684,8 +1783,14 @@ pub fn ModRuntimeHost.invoke_live_method(
     let res = try rt.vm.invoke_static(class_name, method_name, descriptor, jargs.view_of())
     match res {
         .Ok(v) => {
-            let val_i64 = jvm_val_to_i64(v)
             let mode = if rt.vm.state.aot.aot_calls > aot_before { "AOT_BRIDGED" } else { "INTERP" }
+            if v is .Some(.Ref { id }) && id != 0u32 {
+                if rt.vm.state.heap.kinds.view_of()[id.to_u64() - 1u64] is .StringObj { idx: sidx } {
+                    let s_val = rt.vm.state.heap.strings.view_of()[sidx.to_u64()]
+                    return "MODCALL ${full_key} => ${s_val} | mode=${mode} aot_calls=${rt.vm.state.aot.aot_calls} interp=${rt.vm.state.aot.interp_calls}"
+                }
+            }
+            let val_i64 = jvm_val_to_i64(v)
             "MODCALL ${full_key} => ${val_i64} | mode=${mode} aot_calls=${rt.vm.state.aot.aot_calls} interp=${rt.vm.state.aot.interp_calls}"
         },
         .Err(_) => "MODCALL_ERR ${full_key}: invocation failed",

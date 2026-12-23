@@ -154,6 +154,7 @@ pub enum HeapKind {
     ClassObj { idx: u32 }
     ReflectFieldObj { idx: u32 }
     ReflectMethodObj { idx: u32 }
+    PathObj { idx: u32 }
     BoxedInt { value: i32 }
     BoxedLong { value: i64 }
     BoxedFloat { bits: u32 }
@@ -270,6 +271,9 @@ pub struct JvmHeap {
     pub class_objs: Vec<str>
     pub reflect_fields: Vec<ReflectFieldData>
     pub reflect_methods: Vec<ReflectMethodData>
+    pub paths: Vec<str>
+    pub vfs_dirs: Set<str>
+    pub vfs_files: Map<str, Vec<u8>>
     pub exceptions: Vec<HostExceptionData>
 }
 
@@ -304,6 +308,9 @@ pub fn JvmHeap.new() -> JvmHeap {
         class_objs: [],
         reflect_fields: [],
         reflect_methods: [],
+        paths: [],
+        vfs_dirs: Set.new(),
+        vfs_files: Map.new(),
         exceptions: [],
     }
 }
@@ -545,6 +552,35 @@ pub fn JvmHeap.alloc_host_exception(mut h: JvmHeap, move class_name: str, move m
     h.exceptions.push(HostExceptionData { class_name: move class_name, message: move message })
     h.kinds.push(.HostExceptionObj { idx })
     h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_path(mut h: JvmHeap, move raw_path: str) -> u32 {
+    let idx = h.paths.len().to_u32()
+    h.paths.push(move raw_path)
+    h.kinds.push(.PathObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.vfs_ensure_dir(mut h: JvmHeap, raw_path: str) {
+    let norm = nio_normalize_path(raw_path)
+    if norm.is_empty() { return }
+    let _ins = h.vfs_dirs.insert(norm.clone())
+    let n = norm.len()
+    for i in 1u64..n {
+        if norm.byte(i) == 47u8 {
+            let _p = h.vfs_dirs.insert(norm[0u64..i].clone())
+        }
+    }
+}
+
+pub fn JvmHeap.vfs_write_file(mut h: JvmHeap, raw_path: str, move data: Vec<u8>) {
+    let norm = nio_normalize_path(raw_path)
+    if norm.is_empty() { return }
+    let parent = nio_parent_path(norm)
+    if !parent.is_empty() {
+        h.vfs_ensure_dir(parent)
+    }
+    h.vfs_files.insert(move norm, move data)
 }
 
 pub fn JvmHeap.alloc_int_array(mut h: JvmHeap, move data: Vec<i32>) -> u32 {
@@ -2036,8 +2072,130 @@ priv fn invoke_receiver_dispatch(
             }
             exec_frame(classes, class_map, mut state, resolved.0, resolved.1, sp, next_local_base)?
         }
-        _ => fail .TypeMismatch { detail: "dispatch on non-instance/non-lambda receiver" }
+        _ => {
+            let owner = heap_ref_internal_class_name(state.heap, classes, recv_ref)
+            if owner == "java/util/Optional" {
+                if try_optional_callback_native(mname, mdesc, call_args, classes, class_map, mut state, sp, next_local_base, 0u64)? is .Some(rv) {
+                    return rv
+                }
+            }
+            if try_host_native(owner, mname, mdesc, call_args, classes, mut state)? is .Some(rv) {
+                return rv
+            }
+            if try_host_native("java/lang/Object", mname, mdesc, call_args, classes, mut state)? is .Some(rv) {
+                return rv
+            }
+            fail .TypeMismatch { detail: "dispatch on non-instance/non-lambda receiver" }
+        }
     }
+}
+
+/// Higher-order `java/util/Optional` lambda-dispatching methods (`ifPresent`,
+/// `ifPresentOrElse`, `map`, `flatMap`, `filter`, `or`, `orElseGet`, `orElseThrow(Supplier)`).
+priv fn try_optional_callback_native(
+    mname: str,
+    mdesc: str,
+    call_args: [JvmVal],
+    classes: [LoadedClass],
+    class_map: Map<str, u32>,
+    mut state: VmState,
+    sp: u64,
+    next_local_base: u64,
+    pc: u64,
+) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
+    if call_args.is_empty() {
+        return .None
+    }
+    let or = jval_as_ref(call_args[0u64])?
+    if or == 0u32 { fail .NullPointer { pc } }
+    let .OptionalObj { idx: oidx } = state.heap.kinds.view_of()[or.to_u64() - 1u64] else {
+        return .None
+    }
+    let inner = state.heap.optionals.view_of()[oidx.to_u64()]
+    let present = !(inner is .Ref { id } && id == 0u32)
+
+    if mname == "ifPresent" && mdesc == "(Ljava/util/function/Consumer;)V" {
+        state.native_calls += 1u64
+        if present {
+            let cb_args: Vec<JvmVal> = [call_args[1u64], inner]
+            let _r = invoke_receiver_dispatch(classes, class_map, mut state, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+        }
+        return .Some(.None)
+    }
+    if mname == "ifPresentOrElse" && mdesc == "(Ljava/util/function/Consumer;Ljava/lang/Runnable;)V" {
+        state.native_calls += 1u64
+        if present {
+            let cb_args: Vec<JvmVal> = [call_args[1u64], inner]
+            let _r = invoke_receiver_dispatch(classes, class_map, mut state, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+        } else {
+            let cb_args: Vec<JvmVal> = [call_args[2u64]]
+            let _r = invoke_receiver_dispatch(classes, class_map, mut state, "run", "()V", cb_args.view_of(), sp, next_local_base)?
+        }
+        return .Some(.None)
+    }
+    if mname == "map" && mdesc == "(Ljava/util/function/Function;)Ljava/util/Optional;" {
+        state.native_calls += 1u64
+        if !present {
+            return .Some(.Some(.Ref { id: or }))
+        }
+        let cb_args: Vec<JvmVal> = [call_args[1u64], inner]
+        let mapped = invoke_receiver_dispatch(classes, class_map, mut state, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+        return .Some(.Some(.Ref { id: state.heap.alloc_optional(mapped) }))
+    }
+    if mname == "flatMap" && mdesc == "(Ljava/util/function/Function;)Ljava/util/Optional;" {
+        state.native_calls += 1u64
+        if !present {
+            return .Some(.Some(.Ref { id: or }))
+        }
+        let cb_args: Vec<JvmVal> = [call_args[1u64], inner]
+        let mapped = invoke_receiver_dispatch(classes, class_map, mut state, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+        return .Some(.Some(mapped))
+    }
+    if mname == "filter" && mdesc == "(Ljava/util/function/Predicate;)Ljava/util/Optional;" {
+        state.native_calls += 1u64
+        if !present {
+            return .Some(.Some(.Ref { id: or }))
+        }
+        let cb_args: Vec<JvmVal> = [call_args[1u64], inner]
+        let keep = invoke_receiver_dispatch(classes, class_map, mut state, "test", "(Ljava/lang/Object;)Z", cb_args.view_of(), sp, next_local_base)? ?? jval_int(0i32)
+        if jval_as_int(keep)? != 0i32 {
+            return .Some(.Some(.Ref { id: or }))
+        }
+        return .Some(.Some(.Ref { id: state.heap.alloc_optional(jval_null()) }))
+    }
+    if mname == "or" && mdesc == "(Ljava/util/function/Supplier;)Ljava/util/Optional;" {
+        state.native_calls += 1u64
+        if present {
+            return .Some(.Some(.Ref { id: or }))
+        }
+        let cb_args: Vec<JvmVal> = [call_args[1u64]]
+        let res = invoke_receiver_dispatch(classes, class_map, mut state, "get", "()Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+        return .Some(.Some(res))
+    }
+    if mname == "orElseGet" && mdesc == "(Ljava/util/function/Supplier;)Ljava/lang/Object;" {
+        state.native_calls += 1u64
+        if present {
+            return .Some(.Some(inner))
+        }
+        let cb_args: Vec<JvmVal> = [call_args[1u64]]
+        let res = invoke_receiver_dispatch(classes, class_map, mut state, "get", "()Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+        return .Some(.Some(res))
+    }
+    if mname == "orElseThrow" && mdesc == "(Ljava/util/function/Supplier;)Ljava/lang/Object;" {
+        state.native_calls += 1u64
+        if present {
+            return .Some(.Some(inner))
+        }
+        let cb_args: Vec<JvmVal> = [call_args[1u64]]
+        let ex_val = invoke_receiver_dispatch(classes, class_map, mut state, "get", "()Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+        let ex_ref = jval_as_ref(ex_val)?
+        if ex_ref == 0u32 {
+            let npe = state.heap.alloc_host_exception("java/lang/NullPointerException", "Optional.orElseThrow supplier returned null")
+            fail .UncaughtException { ref_id: npe, pc }
+        }
+        fail .UncaughtException { ref_id: ex_ref, pc }
+    }
+    .None
 }
 
 /// Higher-order callback & reflective-execution host shims that may re-enter the JVM
@@ -2286,6 +2444,9 @@ pub fn is_known_host_exception_class(cname: str) -> bool {
         || cname == "java/lang/Error"
         || cname == "java/lang/AssertionError"
         || cname == "java/io/IOException"
+        || cname == "java/io/FileNotFoundException"
+        || cname == "java/nio/file/NoSuchFileException"
+        || cname == "java/nio/file/FileAlreadyExistsException"
         || cname == "java/util/NoSuchElementException"
         || cname == "java/lang/ReflectiveOperationException"
         || cname == "java/lang/NoSuchFieldException"
@@ -2323,6 +2484,11 @@ pub fn is_host_exception_subclass(sub_name: str, target_name: str) -> bool {
             || sub_name == "java/lang/ClassCastException"
             || sub_name == "java/lang/NoSuchElementException"
             || sub_name == "java/util/NoSuchElementException"
+    }
+    if target_name == "java/io/IOException" {
+        return sub_name == "java/io/FileNotFoundException"
+            || sub_name == "java/nio/file/NoSuchFileException"
+            || sub_name == "java/nio/file/FileAlreadyExistsException"
     }
     if target_name == "java/lang/IllegalArgumentException" {
         return sub_name == "java/lang/NumberFormatException"
@@ -2778,39 +2944,10 @@ priv fn handle_aot_host_req(
             }
         }
         if has_recv && owner == "java/util/Optional" {
-            let or = jval_as_ref(call_args[0u64])?
-            if or == 0u32 { fail .NullPointer { pc: 0u64 } }
-            if state.heap.kinds.view_of()[or.to_u64() - 1u64] is .OptionalObj { idx: oidx } {
-                let inner = state.heap.optionals.view_of()[oidx.to_u64()]
-                let present = !(inner is .Ref { id } && id == 0u32)
-                if mname == "ifPresent" && mdesc == "(Ljava/util/function/Consumer;)V" {
-                    state.native_calls += 1u64
-                    if present {
-                        let cb_args: Vec<JvmVal> = [call_args[1u64], inner]
-                        let _r = invoke_receiver_dispatch(classes, class_map, mut state, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
-                    }
-                    return 0u64
-                }
-                if mname == "map" && mdesc == "(Ljava/util/function/Function;)Ljava/util/Optional;" {
-                    state.native_calls += 1u64
-                    if !present { return or.to_u64() }
-                    let cb_args: Vec<JvmVal> = [call_args[1u64], inner]
-                    let mapped = invoke_receiver_dispatch(classes, class_map, mut state, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
-                    return state.heap.alloc_optional(mapped).to_u64()
-                }
-                if mname == "flatMap" && mdesc == "(Ljava/util/function/Function;)Ljava/util/Optional;" {
-                    state.native_calls += 1u64
-                    if !present { return or.to_u64() }
-                    let cb_args: Vec<JvmVal> = [call_args[1u64], inner]
-                    let mapped = invoke_receiver_dispatch(classes, class_map, mut state, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
-                    return pack_jval_u64(mapped)
-                }
-                if mname == "orElseGet" && mdesc == "(Ljava/util/function/Supplier;)Ljava/lang/Object;" {
-                    state.native_calls += 1u64
-                    if present { return pack_jval_u64(inner) }
-                    let cb_args: Vec<JvmVal> = [call_args[1u64]]
-                    let res = invoke_receiver_dispatch(classes, class_map, mut state, "get", "()Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
-                    return pack_jval_u64(res)
+            if try_optional_callback_native(mname, mdesc, call_args.view_of(), classes, class_map, mut state, sp, next_local_base, 0u64)? is .Some(ret_opt) {
+                return match ret_opt {
+                    .Some(rv) => pack_jval_u64(rv)
+                    .None => 0u64
                 }
             }
         }
@@ -2854,7 +2991,7 @@ priv fn handle_aot_host_req(
                         return match ret_opt { .Some(rv) => pack_jval_u64(rv), .None => 0u64 }
                     }
                 }
-                .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .UuidObj { .. } | .BitSetObj { .. } | .OptionalObj { .. } | .AtomicObj { .. } | .HashSetObj { .. } | .HashMapObj { .. } | .ArrayListObj { .. } | .ByteBufferObj { .. } | .LoggerObj { .. } | .StreamObj { .. } | .CollectorObj { .. } | .ClassObj { .. } | .ReflectFieldObj { .. } | .ReflectMethodObj { .. } | .IntArray { .. } | .LongArray { .. } | .FloatArray { .. } | .DoubleArray { .. } | .ByteArray { .. } | .CharArray { .. } | .ShortArray { .. } | .RefArray { .. } => {
+                .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .UuidObj { .. } | .BitSetObj { .. } | .OptionalObj { .. } | .AtomicObj { .. } | .HashSetObj { .. } | .HashMapObj { .. } | .ArrayListObj { .. } | .ByteBufferObj { .. } | .LoggerObj { .. } | .StreamObj { .. } | .CollectorObj { .. } | .ClassObj { .. } | .ReflectFieldObj { .. } | .ReflectMethodObj { .. } | .PathObj { .. } | .IntArray { .. } | .LongArray { .. } | .FloatArray { .. } | .DoubleArray { .. } | .ByteArray { .. } | .CharArray { .. } | .ShortArray { .. } | .RefArray { .. } => {
                     if try_host_native("java/lang/Object", mname, mdesc, call_args.view_of(), classes, mut state)? is .Some(ret_opt) {
                         return match ret_opt { .Some(rv) => pack_jval_u64(rv), .None => 0u64 }
                     }
@@ -4479,67 +4616,34 @@ priv fn exec_frame(
                     }
                 }
                 if has_receiver && owner == "java/util/Optional" {
-                    let or = jval_as_ref(state.eval_stack.view_of()[sp])?
-                    if or == 0u32 { fail .NullPointer { pc } }
-                    if state.heap.kinds.view_of()[or.to_u64() - 1u64] is .OptionalObj { idx: oidx } {
-                        let inner = state.heap.optionals.view_of()[oidx.to_u64()]
-                        let present = !(inner is .Ref { id } && id == 0u32)
-                        if mname == "ifPresent" && mdesc == "(Ljava/util/function/Consumer;)V" {
-                            state.native_calls += 1u64
-                            state.ops_executed += local_ops
-                            local_ops = 0u64
-                            if present {
-                                let cb_args: Vec<JvmVal> = [state.eval_stack.view_of()[sp + 1u64], inner]
-                                let _r = invoke_receiver_dispatch(classes, class_map, mut state, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+                    let opt_args: Vec<JvmVal> = Vec.with_capacity(arg_count)
+                    for ai in 0u64..arg_count {
+                        opt_args.push(state.eval_stack.view_of()[sp + ai])
+                    }
+                    let opt_res = try {
+                        try_optional_callback_native(mname, mdesc, opt_args.view_of(), classes, class_map, mut state, sp, next_local_base, pc)?
+                    } catch {
+                        JvmError.UncaughtException { ref_id, pc: _epc } => {
+                            if find_exception_handler(classes, cls, method.exception_table.view_of(), pc, ref_id, state.heap) is .Some(hpc) {
+                                sp = base_sp
+                                state.eval_stack[sp] = .Ref { id: ref_id }
+                                sp += 1u64
+                                pc = hpc
+                                continue
                             }
-                            pc += step_len
-                            continue
+                            fail .UncaughtException { ref_id, pc }
                         }
-                        if mname == "map" && mdesc == "(Ljava/util/function/Function;)Ljava/util/Optional;" {
-                            state.native_calls += 1u64
-                            state.ops_executed += local_ops
-                            local_ops = 0u64
-                            if !present {
-                                state.eval_stack[sp] = .Ref { id: or }
-                            } else {
-                                let cb_args: Vec<JvmVal> = [state.eval_stack.view_of()[sp + 1u64], inner]
-                                let mapped = invoke_receiver_dispatch(classes, class_map, mut state, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
-                                state.eval_stack[sp] = .Ref { id: state.heap.alloc_optional(mapped) }
-                            }
+                        err => fail err
+                    }
+                    if opt_res is .Some(ret_opt) {
+                        state.ops_executed += local_ops
+                        local_ops = 0u64
+                        if ret_opt is .Some(rv) {
+                            state.eval_stack[sp] = rv
                             sp += 1u64
-                            pc += step_len
-                            continue
                         }
-                        if mname == "flatMap" && mdesc == "(Ljava/util/function/Function;)Ljava/util/Optional;" {
-                            state.native_calls += 1u64
-                            state.ops_executed += local_ops
-                            local_ops = 0u64
-                            if !present {
-                                state.eval_stack[sp] = .Ref { id: or }
-                            } else {
-                                let cb_args: Vec<JvmVal> = [state.eval_stack.view_of()[sp + 1u64], inner]
-                                let mapped = invoke_receiver_dispatch(classes, class_map, mut state, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
-                                state.eval_stack[sp] = mapped
-                            }
-                            sp += 1u64
-                            pc += step_len
-                            continue
-                        }
-                        if mname == "orElseGet" && mdesc == "(Ljava/util/function/Supplier;)Ljava/lang/Object;" {
-                            state.native_calls += 1u64
-                            state.ops_executed += local_ops
-                            local_ops = 0u64
-                            if present {
-                                state.eval_stack[sp] = inner
-                            } else {
-                                let cb_args: Vec<JvmVal> = [state.eval_stack.view_of()[sp + 1u64]]
-                                let res = invoke_receiver_dispatch(classes, class_map, mut state, "get", "()Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
-                                state.eval_stack[sp] = res
-                            }
-                            sp += 1u64
-                            pc += step_len
-                            continue
-                        }
+                        pc += step_len
+                        continue
                     }
                 }
                 if owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream" || owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Field" {
@@ -4561,7 +4665,21 @@ priv fn exec_frame(
 
                 // Fast check for native Blood host bridge
                 let call_args: [JvmVal] = state.eval_stack.view_of()[sp..sp + arg_count]
-                let native_res = try_host_native(owner, mname, mdesc, call_args, classes, mut state)?
+                let native_res = try {
+                    try_host_native(owner, mname, mdesc, call_args, classes, mut state)?
+                } catch {
+                    JvmError.UncaughtException { ref_id, pc: _epc } => {
+                        if find_exception_handler(classes, cls, method.exception_table.view_of(), pc, ref_id, state.heap) is .Some(hpc) {
+                            sp = base_sp
+                            state.eval_stack[sp] = .Ref { id: ref_id }
+                            sp += 1u64
+                            pc = hpc
+                            continue
+                        }
+                        fail .UncaughtException { ref_id, pc }
+                    }
+                    err => fail err
+                }
                 if native_res is .Some(ret_opt) {
                     if ret_opt is .Some(rv) {
                         state.eval_stack[sp] = rv
@@ -4621,7 +4739,7 @@ priv fn exec_frame(
                                     continue
                                 }
                             }
-                            .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .UuidObj { .. } | .BitSetObj { .. } | .OptionalObj { .. } | .AtomicObj { .. } | .HashSetObj { .. } | .HashMapObj { .. } | .ArrayListObj { .. } | .ByteBufferObj { .. } | .LoggerObj { .. } | .StreamObj { .. } | .CollectorObj { .. } | .ClassObj { .. } | .ReflectFieldObj { .. } | .ReflectMethodObj { .. } | .IntArray { .. } | .LongArray { .. } | .FloatArray { .. } | .DoubleArray { .. } | .ByteArray { .. } | .CharArray { .. } | .ShortArray { .. } | .RefArray { .. } => {
+                            .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .UuidObj { .. } | .BitSetObj { .. } | .OptionalObj { .. } | .AtomicObj { .. } | .HashSetObj { .. } | .HashMapObj { .. } | .ArrayListObj { .. } | .ByteBufferObj { .. } | .LoggerObj { .. } | .StreamObj { .. } | .CollectorObj { .. } | .ClassObj { .. } | .ReflectFieldObj { .. } | .ReflectMethodObj { .. } | .PathObj { .. } | .IntArray { .. } | .LongArray { .. } | .FloatArray { .. } | .DoubleArray { .. } | .ByteArray { .. } | .CharArray { .. } | .ShortArray { .. } | .RefArray { .. } => {
                                 let fallback = try_host_native("java/lang/Object", mname, mdesc, state.eval_stack.view_of()[sp..sp + arg_count], classes, mut state)?
                                 if fallback is .Some(ret_opt) {
                                     if ret_opt is .Some(rv) {

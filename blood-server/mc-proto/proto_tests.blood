@@ -2517,3 +2517,104 @@ test "Phase 11 blood-worldgen Phase 5 /locate structure (Fortress, Bastion, Monu
         assert anc_ok
     }
 }
+
+test "Phase 12 Optional.orElseThrow(Supplier), FabricLoader config Path/Files VFS, and real mod initializer shim parity" {
+    provide { std.sys.Host, jvm.AotBridgeC } {
+        let rt = ModRuntimeHost.empty()
+        rt.enabled = true
+        let sample_mods: Vec<LoadedModInfo> = [
+            LoadedModInfo {
+                mod_id: "lithium",
+                name: "Lithium",
+                version: "0.15.2+mc1.21.1",
+                loader: "fabric",
+                jar_file: "lithium-fabric-0.15.2+mc1.21.1.jar",
+                jar_blake3: "deadbeef",
+                entrypoints: ["main:net.caffeinemc.mods.lithium.fabric.LithiumFabricMod"],
+                mixins: ["lithium.mixins.json"],
+                access_widener: "lithium.accesswidener",
+                aot_status: ModAotStatus.WarmAot,
+                native_symbols: 1200u64,
+                total_methods: 1500u64,
+            },
+        ]
+        rt.mods = move sample_mods
+        install_fabric_neoforge_shims(mut rt.vm, mut rt.api, rt.mods.view_of(), "/srv/world/config")
+
+        // 1. FabricLoader.getInstance().getConfigDir() returns a native PathObj pre-registered in VFS
+        let fl_res = rt.vm.invoke_static(
+            "net/fabricmc/loader/api/FabricLoader",
+            "getInstance",
+            "()Lnet/fabricmc/loader/api/FabricLoader;",
+            [],
+        )?
+        let .Some(.Ref { id: fl_ref }) = fl_res else { assert false; return }
+        let cfg_res = rt.vm.invoke_instance(fl_ref, "getConfigDir", "()Ljava/nio/file/Path;", [])?
+        let .Some(.Ref { id: cfg_p }) = cfg_res else { assert false; return }
+        let empty_arr = rt.vm.state.heap.alloc_ref_array([])
+        assert jvm.try_extended_host_native(
+            "java/nio/file/Files",
+            "isDirectory",
+            "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z",
+            [jvm.JvmVal.Ref { id: cfg_p }, jvm.JvmVal.Ref { id: empty_arr }],
+            rt.vm.classes.view_of(),
+            mut rt.vm.state,
+        )? == .Some(.Some(jvm.jval_int(1i32)))
+
+        // 2. Path.resolve + Files.writeString + Files.readString round-trip under config_dir
+        let fn_s = rt.vm.state.heap.alloc_string("lithium.properties")
+        let .Some(.Some(.Ref { id: lit_p })) = jvm.try_extended_host_native(
+            "java/nio/file/Path",
+            "resolve",
+            "(Ljava/lang/String;)Ljava/nio/file/Path;",
+            [jvm.JvmVal.Ref { id: cfg_p }, jvm.JvmVal.Ref { id: fn_s }],
+            rt.vm.classes.view_of(),
+            mut rt.vm.state,
+        )? else { assert false; return }
+        let body_s = rt.vm.state.heap.alloc_string("mixin.world.tick_scheduler=true")
+        let _wr = jvm.try_extended_host_native(
+            "java/nio/file/Files",
+            "writeString",
+            "(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;",
+            [jvm.JvmVal.Ref { id: lit_p }, jvm.JvmVal.Ref { id: body_s }, jvm.JvmVal.Ref { id: empty_arr }],
+            rt.vm.classes.view_of(),
+            mut rt.vm.state,
+        )?
+        let .Some(.Some(.Ref { id: rd_s })) = jvm.try_extended_host_native(
+            "java/nio/file/Files",
+            "readString",
+            "(Ljava/nio/file/Path;)Ljava/lang/String;",
+            [jvm.JvmVal.Ref { id: lit_p }],
+            rt.vm.classes.view_of(),
+            mut rt.vm.state,
+        )? else { assert false; return }
+        assert jvm.heap_read_string(rt.vm.state.heap, rd_s)? == "mixin.world.tick_scheduler=true"
+
+        // 3. FabricLoader.getModContainer("lithium") -> ModContainer -> Version.getFriendlyString() == "0.15.2+mc1.21.1"
+        let lit_id = rt.vm.state.heap.alloc_string("lithium")
+        let opt_res = rt.vm.invoke_instance(
+            fl_ref,
+            "getModContainer",
+            "(Ljava/lang/String;)Ljava/util/Optional;",
+            [jvm.JvmVal.Ref { id: lit_id }],
+        )?
+        let .Some(.Ref { id: opt_ref }) = opt_res else { assert false; return }
+        let .Some(.Some(.Ref { id: cont_ref })) = jvm.try_extended_host_native(
+            "java/util/Optional",
+            "orElseThrow",
+            "()Ljava/lang/Object;",
+            [jvm.JvmVal.Ref { id: opt_ref }],
+            rt.vm.classes.view_of(),
+            mut rt.vm.state,
+        )? else { assert false; return }
+        let meta_res = rt.vm.invoke_instance(cont_ref, "getMetadata", "()Lnet/fabricmc/loader/api/metadata/ModMetadata;", [])?
+        let .Some(.Ref { id: meta_ref }) = meta_res else { assert false; return }
+        let ver_res = rt.vm.invoke_instance(meta_ref, "getVersion", "()Lnet/fabricmc/loader/api/Version;", [])?
+        let .Some(.Ref { id: ver_ref }) = ver_res else { assert false; return }
+        let str_res = rt.vm.invoke_instance(ver_ref, "getFriendlyString", "()Ljava/lang/String;", [])?
+        let .Some(.Ref { id: ver_sref }) = str_res else { assert false; return }
+        assert jvm.heap_read_string(rt.vm.state.heap, ver_sref)? == "0.15.2+mc1.21.1"
+
+        rt.close()
+    }
+}

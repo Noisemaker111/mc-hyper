@@ -1218,3 +1218,138 @@ test "phase3_stream_collectors_and_reflect_shims" {
         assert(vm.state.heap.kinds.view_of()[sum_ref.to_u64() - 1u64] == .BoxedInt { value: 42i32 })
     }
 }
+
+test "phase12_optional_lambdas_and_nio_path_files_shims" {
+    provide { AotBridgeC } {
+        let vm = Vm.new()
+        let cb = ClassBuilder.new()
+        cb.this_class_idx = cb.add_class("test/OptHelper")
+        cb.super_class_idx = cb.add_class("java/lang/Object")
+        // static String fallback() -> returns "fb"
+        let s_fb = cb.add_string("fb")
+        let fb_code: Vec<u8> = [0x13u8, ((s_fb >> 8u16) & 0xffu16).to_u8(), (s_fb & 0xffu16).to_u8(), 0xb0u8]
+        cb.add_method(ACC_PUBLIC | ACC_STATIC, "fallback", "()Ljava/lang/String;", 2u16, 0u16, fb_code)
+        // static String upper(String s) -> returns s.toUpperCase()
+        let m_up = cb.add_member_ref(10u8, "java/lang/String", "toUpperCase", "()Ljava/lang/String;")
+        let up_code: Vec<u8> = [0x2au8, 0xb6u8, ((m_up >> 8u16) & 0xffu16).to_u8(), (m_up & 0xffu16).to_u8(), 0xb0u8]
+        cb.add_method(ACC_PUBLIC | ACC_STATIC, "upper", "(Ljava/lang/String;)Ljava/lang/String;", 2u16, 1u16, up_code)
+        // static boolean isNonEmpty(String s) -> returns !s.isEmpty()
+        let m_emp = cb.add_member_ref(10u8, "java/lang/String", "isEmpty", "()Z")
+        let ne_code: Vec<u8> = [
+            0x2au8, 0xb6u8, ((m_emp >> 8u16) & 0xffu16).to_u8(), (m_emp & 0xffu16).to_u8(),
+            0x04u8, 0x82u8, 0xacu8, // iconst_1; ixor; ireturn
+        ]
+        cb.add_method(ACC_PUBLIC | ACC_STATIC, "isNonEmpty", "(Ljava/lang/String;)Z", 2u16, 1u16, ne_code)
+        // static void record(String s) -> mc/World.log(s)
+        let m_log = cb.add_member_ref(10u8, "mc/World", "log", "(Ljava/lang/String;)V")
+        let rec_code: Vec<u8> = [0x2au8, 0xb8u8, ((m_log >> 8u16) & 0xffu16).to_u8(), (m_log & 0xffu16).to_u8(), 0xb1u8]
+        cb.add_method(ACC_PUBLIC | ACC_STATIC, "record", "(Ljava/lang/String;)V", 2u16, 1u16, rec_code)
+        let raw = cb.build(ACC_PUBLIC | ACC_SUPER)
+        let _cid = vm.load_class_bytes(raw.view_of())?
+        vm.link_classes()
+        let cls_v = vm.classes.view_of()
+
+        // 1. Optional.orElseThrow(Supplier) on present vs empty (REF_newInvokeSpecial NullPointerException::new)
+        let v_hi = vm.state.heap.alloc_string("lithium-0.15.2")
+        let opt_p = vm.state.heap.alloc_optional(.Ref { id: v_hi })
+        let opt_e = vm.state.heap.alloc_optional(jval_null())
+        let npe_sup = vm.state.heap.alloc_lambda(LambdaClosure {
+            sam_name: "get",
+            sam_desc: "()Ljava/lang/Object;",
+            instantiated_desc: "()Ljava/lang/NullPointerException;",
+            impl_ref_kind: 8u8,
+            impl_owner: "java/lang/NullPointerException",
+            impl_name: "<init>",
+            impl_desc: "()V",
+            captures: [],
+        })
+        let r_pres = try_optional_callback_native("orElseThrow", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", [.Ref { id: opt_p }, .Ref { id: npe_sup }], cls_v, vm.class_map, mut vm.state, 0u64, 0u64, 0u64)?
+        assert(r_pres == .Some(.Some(.Ref { id: v_hi })))
+
+        let threw_npe = false
+        let r_emp = try try_optional_callback_native("orElseThrow", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", [.Ref { id: opt_e }, .Ref { id: npe_sup }], cls_v, vm.class_map, mut vm.state, 0u64, 0u64, 0u64)
+        if r_emp is .Err(JvmError.UncaughtException { ref_id, .. }) {
+            threw_npe = heap_ref_instanceof(vm.state.heap, cls_v, ref_id, "java/lang/NullPointerException")
+        }
+        assert(threw_npe)
+
+        // 2. Optional.orElseGet / map / filter / ifPresent / stream
+        let fb_sup = vm.state.heap.alloc_lambda(LambdaClosure {
+            sam_name: "get",
+            sam_desc: "()Ljava/lang/Object;",
+            instantiated_desc: "()Ljava/lang/String;",
+            impl_ref_kind: 6u8,
+            impl_owner: "test/OptHelper",
+            impl_name: "fallback",
+            impl_desc: "()Ljava/lang/String;",
+            captures: [],
+        })
+        let .Some(.Some(.Ref { id: got_fb })) = try_optional_callback_native("orElseGet", "(Ljava/util/function/Supplier;)Ljava/lang/Object;", [.Ref { id: opt_e }, .Ref { id: fb_sup }], cls_v, vm.class_map, mut vm.state, 0u64, 0u64, 0u64)? else { assert(false); return }
+        assert(heap_read_string(vm.state.heap, got_fb)? == "fb")
+
+        let up_fn = vm.state.heap.alloc_lambda(LambdaClosure {
+            sam_name: "apply",
+            sam_desc: "(Ljava/lang/Object;)Ljava/lang/Object;",
+            instantiated_desc: "(Ljava/lang/String;)Ljava/lang/String;",
+            impl_ref_kind: 6u8,
+            impl_owner: "test/OptHelper",
+            impl_name: "upper",
+            impl_desc: "(Ljava/lang/String;)Ljava/lang/String;",
+            captures: [],
+        })
+        let .Some(.Some(.Ref { id: mapped_opt })) = try_optional_callback_native("map", "(Ljava/util/function/Function;)Ljava/util/Optional;", [.Ref { id: opt_p }, .Ref { id: up_fn }], cls_v, vm.class_map, mut vm.state, 0u64, 0u64, 0u64)? else { assert(false); return }
+        let .Some(.Some(.Ref { id: mapped_s })) = try_extended_host_native("java/util/Optional", "get", "()Ljava/lang/Object;", [.Ref { id: mapped_opt }], cls_v, mut vm.state)? else { assert(false); return }
+        assert(heap_read_string(vm.state.heap, mapped_s)? == "LITHIUM-0.15.2")
+
+        let pred_fn = vm.state.heap.alloc_lambda(LambdaClosure {
+            sam_name: "test",
+            sam_desc: "(Ljava/lang/Object;)Z",
+            instantiated_desc: "(Ljava/lang/String;)Z",
+            impl_ref_kind: 6u8,
+            impl_owner: "test/OptHelper",
+            impl_name: "isNonEmpty",
+            impl_desc: "(Ljava/lang/String;)Z",
+            captures: [],
+        })
+        let .Some(.Some(.Ref { id: filt_p })) = try_optional_callback_native("filter", "(Ljava/util/function/Predicate;)Ljava/util/Optional;", [.Ref { id: opt_p }, .Ref { id: pred_fn }], cls_v, vm.class_map, mut vm.state, 0u64, 0u64, 0u64)? else { assert(false); return }
+        assert(filt_p == opt_p)
+
+        let rec_con = vm.state.heap.alloc_lambda(LambdaClosure {
+            sam_name: "accept",
+            sam_desc: "(Ljava/lang/Object;)V",
+            instantiated_desc: "(Ljava/lang/String;)V",
+            impl_ref_kind: 6u8,
+            impl_owner: "test/OptHelper",
+            impl_name: "record",
+            impl_desc: "(Ljava/lang/String;)V",
+            captures: [],
+        })
+        let _ip = try_optional_callback_native("ifPresent", "(Ljava/util/function/Consumer;)V", [.Ref { id: opt_p }, .Ref { id: rec_con }], cls_v, vm.class_map, mut vm.state, 0u64, 0u64, 0u64)?
+        assert(vm.state.world.event_log.len() == 1u64 && vm.state.world.event_log.view_of()[0u64] == "lithium-0.15.2")
+
+        let .Some(.Some(.Ref { id: st_opt })) = try_extended_host_native("java/util/Optional", "stream", "()Ljava/util/stream/Stream;", [.Ref { id: opt_p }], cls_v, mut vm.state)? else { assert(false); return }
+        assert(try_extended_host_native("java/util/stream/Stream", "count", "()J", [.Ref { id: st_opt }], cls_v, mut vm.state)? == .Some(.Some(jval_long(1i64))))
+
+        // 3. java/nio/file/Path + Paths + Files config-path VFS shims
+        let empty_arr = vm.state.heap.alloc_ref_array([])
+        let cfg_s = vm.state.heap.alloc_string("/srv/server/config")
+        let .Some(.Some(.Ref { id: cfg_p })) = try_extended_host_native("java/nio/file/Path", "of", "(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;", [.Ref { id: cfg_s }, .Ref { id: empty_arr }], cls_v, mut vm.state)? else { assert(false); return }
+        let prop_s = vm.state.heap.alloc_string("lithium.properties")
+        let .Some(.Some(.Ref { id: file_p })) = try_extended_host_native("java/nio/file/Path", "resolve", "(Ljava/lang/String;)Ljava/nio/file/Path;", [.Ref { id: cfg_p }, .Ref { id: prop_s }], cls_v, mut vm.state)? else { assert(false); return }
+        let .Some(.Some(.Ref { id: f_str })) = try_extended_host_native("java/nio/file/Path", "toString", "()Ljava/lang/String;", [.Ref { id: file_p }], cls_v, mut vm.state)? else { assert(false); return }
+        assert(heap_read_string(vm.state.heap, f_str)? == "/srv/server/config/lithium.properties")
+        assert(try_extended_host_native("java/nio/file/Files", "exists", "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z", [.Ref { id: file_p }, .Ref { id: empty_arr }], cls_v, mut vm.state)? == .Some(.Some(jval_int(0i32))))
+
+        let _mk = try_extended_host_native("java/nio/file/Files", "createDirectories", "(Ljava/nio/file/Path;[Ljava/nio/file/attribute/FileAttribute;)Ljava/nio/file/Path;", [.Ref { id: cfg_p }, .Ref { id: empty_arr }], cls_v, mut vm.state)?
+        assert(try_extended_host_native("java/nio/file/Files", "isDirectory", "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z", [.Ref { id: cfg_p }, .Ref { id: empty_arr }], cls_v, mut vm.state)? == .Some(.Some(jval_int(1i32))))
+
+        let body_s = vm.state.heap.alloc_string("mixin.alloc.blockstate=true\n")
+        let _wr = try_extended_host_native("java/nio/file/Files", "writeString", "(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;", [.Ref { id: file_p }, .Ref { id: body_s }, .Ref { id: empty_arr }], cls_v, mut vm.state)?
+        assert(try_extended_host_native("java/nio/file/Files", "isRegularFile", "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z", [.Ref { id: file_p }, .Ref { id: empty_arr }], cls_v, mut vm.state)? == .Some(.Some(jval_int(1i32))))
+        let .Some(.Some(.Ref { id: rd_s })) = try_extended_host_native("java/nio/file/Files", "readString", "(Ljava/nio/file/Path;)Ljava/lang/String;", [.Ref { id: file_p }], cls_v, mut vm.state)? else { assert(false); return }
+        assert(heap_read_string(vm.state.heap, rd_s)? == "mixin.alloc.blockstate=true\n")
+
+        assert(try_extended_host_native("java/nio/file/Files", "deleteIfExists", "(Ljava/nio/file/Path;)Z", [.Ref { id: file_p }], cls_v, mut vm.state)? == .Some(.Some(jval_int(1i32))))
+        assert(try_extended_host_native("java/nio/file/Files", "notExists", "(Ljava/nio/file/Path;[Ljava/nio/file/LinkOption;)Z", [.Ref { id: file_p }, .Ref { id: empty_arr }], cls_v, mut vm.state)? == .Some(.Some(jval_int(1i32))))
+    }
+}
