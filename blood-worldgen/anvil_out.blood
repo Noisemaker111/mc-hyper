@@ -2,8 +2,10 @@
 /// Multi-Region World Writer & Round-Trip Verifier (100% Pure Blood, zero C FFI).
 ///
 /// Outputs standard Minecraft 1.21.1 Anvil `.mca` region files (`DataVersion = 3955`,
-/// `sections` with non-spanning packed `block_states` and `biomes`, `Heightmaps`,
-/// `block_entities`, Zlib compression `2`, 4096-byte aligned sectors) plus GZip `level.dat`,
+/// `isLightOn = 1`, `sections` with non-spanning packed `block_states` and `biomes`,
+/// 2048-byte `SkyLight` and `BlockLight` nibble arrays, `Heightmaps`, `block_entities`
+/// with chest loot tables, Zlib compression `2`, 4096-byte aligned sectors) for BOTH
+/// Overworld (`region/r.*.mca`) and Nether (`DIM-1/region/r.*.mca`) plus GZip `level.dat`,
 /// 100% compatible with `blood-anvil`, `blood-server`, and stock Vanilla 1.21.1.
 namespace worldgen
 
@@ -22,10 +24,17 @@ priv const TAG_END: u8 = 0u8
 priv const TAG_BYTE: u8 = 1u8
 priv const TAG_INT: u8 = 3u8
 priv const TAG_LONG: u8 = 4u8
+priv const TAG_BYTE_ARRAY: u8 = 7u8
 priv const TAG_STRING: u8 = 8u8
 priv const TAG_LIST: u8 = 9u8
 priv const TAG_COMPOUND: u8 = 10u8
 priv const TAG_LONG_ARRAY: u8 = 12u8
+
+@derive(Copy, Eq, Show)
+pub enum Dimension {
+    Overworld,
+    Nether,
+}
 
 @derive(Copy, Eq, Show)
 pub enum AnvilWriteError {
@@ -157,13 +166,14 @@ pub fn compute_heightmaps(scratch: ChunkScratch) -> (Vec<i64>, Vec<i64>, Vec<i64
     let mb: Vec<u16> = Vec.with_capacity<u16>(256u64)
     let of: Vec<u16> = Vec.with_capacity<u16>(256u64)
     let blocks = scratch.blocks.view_of()
+    let max_y_rel: i32 = (scratch.section_count * 16u64).to_i32() - 1i32
 
     for lz in 0u64..16u64 {
         for lx in 0u64..16u64 {
             let h_ws: u16 = 0u16
             let h_mb: u16 = 0u16
             let h_of: u16 = 0u16
-            let y: i32 = 383i32
+            let y: i32 = max_y_rel
             while y >= 0i32 {
                 let b: u16 = blocks[block_index(lx, y.to_u64(), lz)]
                 if b != BLOCK_AIR && b != BLOCK_CAVE_AIR {
@@ -239,6 +249,12 @@ priv fn nbt_write_long_array(name: str, items: [i64], mut out: Vec<u8>) {
     }
 }
 
+priv fn nbt_write_light_nibble_array(name: str, light4096: [u8], mut out: Vec<u8>) requires light4096.len() == SECTION_VOLUME {
+    nbt_write_tag_hdr(TAG_BYTE_ARRAY, name, mut out)
+    out.push_u32_be(LIGHT_NIBBLE_BYTES.to_u32())
+    pack_light_nibbles_into(light4096, mut out)
+}
+
 priv fn nbt_write_block_states_compound(states: [u16], mut out: Vec<u8>) requires states.len() == SECTION_VOLUME {
     let sec = pack_block_section(0i8, states)
     nbt_write_tag_hdr(TAG_COMPOUND, "block_states", mut out)
@@ -310,19 +326,21 @@ priv fn nbt_write_biomes_compound(biomes64: [u8], mut out: Vec<u8>) requires bio
     out.push(TAG_END)
 }
 
-/// Encodes a generated chunk directly into standard named-root Minecraft 1.21.1 binary NBT
-/// inside `out` (cleared first), with zero intermediate NBT DOM allocations.
+/// Encodes a generated chunk (Overworld or Nether) directly into standard named-root Minecraft
+/// 1.21.1 binary NBT inside `out` (cleared first), including 2048-byte `SkyLight`/`BlockLight`
+/// nibble arrays and structure `block_entities`, with zero intermediate NBT DOM allocations.
 pub fn encode_chunk_nbt_into(scratch: ChunkScratch, mut out: Vec<u8>) {
     out.clear()
-    // Named root compound `""`
     out.push(TAG_COMPOUND)
     out.push_u16_be(0u16)
 
+    let min_sec_y: i32 = scratch.min_y / 16i32
     nbt_write_int("DataVersion", DATA_VERSION_1_21_1, mut out)
     nbt_write_int("xPos", scratch.chunk_x, mut out)
     nbt_write_int("zPos", scratch.chunk_z, mut out)
-    nbt_write_int("yPos", -4i32, mut out)
+    nbt_write_int("yPos", min_sec_y, mut out)
     nbt_write_string("Status", "minecraft:full", mut out)
+    nbt_write_byte("isLightOn", 1i8, mut out)
     nbt_write_long("LastUpdate", 0i64, mut out)
     nbt_write_long("InhabitedTime", 0i64, mut out)
 
@@ -335,24 +353,43 @@ pub fn encode_chunk_nbt_into(scratch: ChunkScratch, mut out: Vec<u8>) {
 
     nbt_write_tag_hdr(TAG_LIST, "sections", mut out)
     out.push(TAG_COMPOUND)
-    out.push_u32_be(SECTIONS_PER_CHUNK.to_u32())
+    out.push_u32_be(scratch.section_count.to_u32())
     let blocks_ro = scratch.blocks.view_of()
     let biomes_ro = scratch.biomes.view_of()
-    for si in 0u64..SECTIONS_PER_CHUNK {
-        let sy: i8 = (si.to_i32() - 4i32).to_i8()
+    let sky_ro = scratch.sky_light.view_of()
+    let blk_ro = scratch.block_light.view_of()
+    for si in 0u64..scratch.section_count {
+        let sy: i8 = (min_sec_y + si.to_i32()).to_i8()
         let b_start: u64 = si * SECTION_VOLUME
         let bm_start: u64 = si * BIOME_SECTION_VOLUME
         nbt_write_byte("Y", sy, mut out)
         nbt_write_block_states_compound(blocks_ro[b_start..(b_start + SECTION_VOLUME)], mut out)
         nbt_write_biomes_compound(biomes_ro[bm_start..(bm_start + BIOME_SECTION_VOLUME)], mut out)
+        nbt_write_light_nibble_array("BlockLight", blk_ro[b_start..(b_start + SECTION_VOLUME)], mut out)
+        if scratch.has_sky_light {
+            nbt_write_light_nibble_array("SkyLight", sky_ro[b_start..(b_start + SECTION_VOLUME)], mut out)
+        }
         out.push(TAG_END)
     }
 
+    let bes = scratch.block_entities.view_of()
     nbt_write_tag_hdr(TAG_LIST, "block_entities", mut out)
     out.push(TAG_COMPOUND)
-    out.push_u32_be(0u32)
+    out.push_u32_be(bes.len().to_u32())
+    for i in 0u64..bes.len() {
+        let be = bes[i]
+        nbt_write_string("id", block_entity_id_name(be.kind), mut out)
+        nbt_write_int("x", be.x, mut out)
+        nbt_write_int("y", be.y, mut out)
+        nbt_write_int("z", be.z, mut out)
+        nbt_write_byte("keepPacked", 0i8, mut out)
+        if be.loot_table_id != LOOT_NONE {
+            nbt_write_string("LootTable", loot_table_name(be.loot_table_id), mut out)
+            nbt_write_long("LootTableSeed", be.loot_seed, mut out)
+        }
+        out.push(TAG_END)
+    }
 
-    // Close root compound
     out.push(TAG_END)
 }
 
@@ -398,8 +435,16 @@ priv fn floor_div_32(x: i32) -> i32 {
     if x >= 0i32 { x >> 5i32 } else { (x - 31i32) / 32i32 }
 }
 
-/// Summary returned by [[generate_world_mca]].
-@derive(Copy, Eq, Show)
+/// Resolves the Anvil region folder path for `dim` (`<dir>/region` or `<dir>/DIM-1/region`).
+pub fn dimension_region_dir(world_dir: str, dim: Dimension) -> str {
+    match dim {
+        .Overworld => std.path.join(world_dir, "region"),
+        .Nether => std.path.join(std.path.join(world_dir, "DIM-1"), "region"),
+    }
+}
+
+/// Summary returned by [[generate_world_mca_dim]].
+@derive(Eq, Show)
 pub struct WorldGenReport {
     pub seed: i64
     pub radius: i32
@@ -407,11 +452,12 @@ pub struct WorldGenReport {
     pub regions_written: u64
     pub total_mca_bytes: u64
     pub distinct_biomes: u64
+    pub block_entities_written: u64
     pub elapsed_ns: u64
     pub checksum: u64
 }
 
-/// Summary returned by [[verify_world_mca]].
+/// Summary returned by [[verify_world_mca_dim]].
 @derive(Copy, Eq, Show)
 pub struct WorldVerifyReport {
     pub regions_checked: u64
@@ -431,22 +477,23 @@ priv struct RegionBuildSlot {
     priv chunks_count: u64
     priv checksum: u64
     priv biome_mask: u64
+    priv block_entities_count: u64
     priv failed: bool
 }
 
 /// Generates a real multi-region Minecraft 1.21.1 Anvil world (`cx, cz in -radius..=radius`)
-/// in parallel via `std.tasks.PoolTasks`, writes `region/r.<rx>.<rz>.mca` and `level.dat`
-/// atomically under `out_dir`, and returns throughput/size stats.
-pub fn generate_world_mca(
+/// for either Overworld (`region/r.*.mca`) or Nether (`DIM-1/region/r.*.mca`) in parallel via
+/// `std.tasks.PoolTasks`, writes `.mca` files and `level.dat` atomically, and returns stats.
+pub fn generate_world_mca_dim(
     seed: i64,
     radius: i32,
     out_dir: str,
+    dim: Dimension,
 ) -> WorldGenReport needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, AnvilWriteError } {
     let t0: u64 = std.perf.now_ns()
-    let region_dir: str = std.path.join(out_dir, "region")
+    let region_dir: str = dimension_region_dir(out_dir, dim)
     std.sys.Fs.make_dir_all(region_dir)?
 
-    let router = OverworldNoiseRouter.new(seed)
     let min_rx: i32 = floor_div_32(-radius)
     let max_rx: i32 = floor_div_32(radius)
     let min_rz: i32 = floor_div_32(-radius)
@@ -476,6 +523,7 @@ pub fn generate_world_mca(
                 chunks_count: 0u64,
                 checksum: 0u64,
                 biome_mask: 0u64,
+                block_entities_count: 0u64,
                 failed: false,
             })
             rz += 1i32
@@ -484,80 +532,162 @@ pub fn generate_world_mca(
     }
 
     let n_regions: u64 = slots.len()
-    std.tasks.par_for_chunks_mut(mut slots.slice_mut(0u64, n_regions), 1u64, { _, mut batch =>
-        let scratch = ChunkScratch.new()
-        let nbt_buf: Vec<u8> = Vec.with_capacity_u8(65_536u64)
-        let comp_buf: Vec<u8> = Vec.with_capacity_u8(32_768u64)
-        let comp_scratch = std.compress.deflate.CompressScratch.new()
+    let spawn_y: i32 = 64i32
 
-        let out: Vec<u8> = Vec.with_capacity_u8(HEADER_BYTES + 262_144u64)
-        for _ in 0u64..HEADER_BYTES {
-            out.push(0u8)
-        }
+    match dim {
+        .Overworld => {
+            let router = OverworldNoiseRouter.new(seed)
+            std.tasks.par_for_chunks_mut(mut slots.slice_mut(0u64, n_regions), 1u64, { _, mut batch =>
+                let scratch = ChunkScratch.new()
+                let nbt_buf: Vec<u8> = Vec.with_capacity_u8(131_072u64)
+                let comp_buf: Vec<u8> = Vec.with_capacity_u8(65_536u64)
+                let comp_scratch = std.compress.deflate.CompressScratch.new()
 
-        let next_sector: u64 = 2u64
-        let csum: u64 = 0u64
-        let cnt: u64 = 0u64
-        let bmask: u64 = 0u64
-        let ts: u32 = 1735000000u32
+                let out: Vec<u8> = Vec.with_capacity_u8(HEADER_BYTES + 262_144u64)
+                for _ in 0u64..HEADER_BYTES { out.push(0u8) }
 
-        let cx: i32 = batch[0].min_cx
-        while cx <= batch[0].max_cx {
-            let cz: i32 = batch[0].min_cz
-            while cz <= batch[0].max_cz {
-                generate_chunk_into(router, cx, cz, mut scratch)
-                csum ^= chunk_scratch_checksum(scratch)
-                for bi in 0u64..256u64 {
-                    bmask |= 1u64 << scratch.col_biomes[bi].to_u64()
-                }
-                encode_chunk_nbt_into(scratch, mut nbt_buf)
-                comp_buf.clear()
-                let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(
-                    nbt_buf.view_of(),
-                    DEFAULT_ZLIB_LEVEL,
-                    mut comp_scratch,
-                    mut comp_buf,
-                )
+                let next_sector: u64 = 2u64
+                let csum: u64 = 0u64
+                let cnt: u64 = 0u64
+                let bmask: u64 = 0u64
+                let be_cnt: u64 = 0u64
+                let ts: u32 = 1735000000u32
 
-                let payload_len: u64 = 1u64 + comp_buf.len()
-                let total_bytes: u64 = 4u64 + payload_len
-                let sectors_needed: u64 = (total_bytes + SECTOR_BYTES - 1u64) / SECTOR_BYTES
-                if sectors_needed > MAX_CHUNK_SECTORS || next_sector > 0xFF_FFFFu64 {
-                    batch[0].failed = true
-                } else {
-                    let slot: u64 = chunk_slot(cx, cz)
-                    let hdr_off: u64 = slot * 4u64
-                    let loc_word: u32 = (next_sector.to_u32() << 8u32) | sectors_needed.to_u32()
-                    out.put_u32_be(hdr_off, loc_word)
-                    out.put_u32_be(SECTOR_BYTES + hdr_off, ts)
+                let cx: i32 = batch[0].min_cx
+                while cx <= batch[0].max_cx {
+                    let cz: i32 = batch[0].min_cz
+                    while cz <= batch[0].max_cz {
+                        generate_chunk_into(router, cx, cz, mut scratch)
+                        csum ^= chunk_scratch_checksum(scratch)
+                        be_cnt += scratch.block_entities.len()
+                        let active_bm: u64 = scratch.section_count * BIOME_SECTION_VOLUME
+                        for bi in 0u64..active_bm {
+                            bmask |= 1u64 << scratch.biomes[bi].to_u64()
+                        }
+                        encode_chunk_nbt_into(scratch, mut nbt_buf)
+                        comp_buf.clear()
+                        let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(
+                            nbt_buf.view_of(),
+                            DEFAULT_ZLIB_LEVEL,
+                            mut comp_scratch,
+                            mut comp_buf,
+                        )
 
-                    let padded_len: u64 = sectors_needed * SECTOR_BYTES
-                    out.reserve_u8(padded_len)
-                    out.push_u32_be(payload_len.to_u32())
-                    out.push(COMPRESSION_ZLIB)
-                    out.push_bytes(comp_buf.view_of())
-                    let pad: u64 = padded_len - total_bytes
-                    for _ in 0u64..pad {
-                        out.push(0u8)
+                        let payload_len: u64 = 1u64 + comp_buf.len()
+                        let total_bytes: u64 = 4u64 + payload_len
+                        let sectors_needed: u64 = (total_bytes + SECTOR_BYTES - 1u64) / SECTOR_BYTES
+                        if sectors_needed > MAX_CHUNK_SECTORS || next_sector > 0xFF_FFFFu64 {
+                            batch[0].failed = true
+                        } else {
+                            let slot: u64 = chunk_slot(cx, cz)
+                            let hdr_off: u64 = slot * 4u64
+                            let loc_word: u32 = (next_sector.to_u32() << 8u32) | sectors_needed.to_u32()
+                            out.put_u32_be(hdr_off, loc_word)
+                            out.put_u32_be(SECTOR_BYTES + hdr_off, ts)
+
+                            let padded_len: u64 = sectors_needed * SECTOR_BYTES
+                            out.reserve_u8(padded_len)
+                            out.push_u32_be(payload_len.to_u32())
+                            out.push(COMPRESSION_ZLIB)
+                            out.push_bytes(comp_buf.view_of())
+                            let pad: u64 = padded_len - total_bytes
+                            for _ in 0u64..pad { out.push(0u8) }
+                            next_sector += sectors_needed
+                            cnt += 1u64
+                        }
+                        cz += 1i32
                     }
-                    next_sector += sectors_needed
-                    cnt += 1u64
+                    cx += 1i32
                 }
-                cz += 1i32
-            }
-            cx += 1i32
-        }
 
-        batch[0].encoded_mca = move out
-        batch[0].chunks_count = cnt
-        batch[0].checksum = csum
-        batch[0].biome_mask = bmask
-    })
+                batch[0].encoded_mca = move out
+                batch[0].chunks_count = cnt
+                batch[0].checksum = csum
+                batch[0].biome_mask = bmask
+                batch[0].block_entities_count = be_cnt
+            })
+
+            let origin_scratch = ChunkScratch.new()
+            generate_chunk_into(router, 0i32, 0i32, mut origin_scratch)
+            let sy0: i32 = origin_scratch.surface_y[0].to_i32() + 1i32
+            spawn_y = if sy0 < 64i32 { 64i32 } else { sy0 }
+        },
+        .Nether => {
+            let nrouter = NetherNoiseRouter.new(seed)
+            std.tasks.par_for_chunks_mut(mut slots.slice_mut(0u64, n_regions), 1u64, { _, mut batch =>
+                let scratch = ChunkScratch.new()
+                let nbt_buf: Vec<u8> = Vec.with_capacity_u8(131_072u64)
+                let comp_buf: Vec<u8> = Vec.with_capacity_u8(65_536u64)
+                let comp_scratch = std.compress.deflate.CompressScratch.new()
+
+                let out: Vec<u8> = Vec.with_capacity_u8(HEADER_BYTES + 262_144u64)
+                for _ in 0u64..HEADER_BYTES { out.push(0u8) }
+
+                let next_sector: u64 = 2u64
+                let csum: u64 = 0u64
+                let cnt: u64 = 0u64
+                let bmask: u64 = 0u64
+                let ts: u32 = 1735000000u32
+
+                let cx: i32 = batch[0].min_cx
+                while cx <= batch[0].max_cx {
+                    let cz: i32 = batch[0].min_cz
+                    while cz <= batch[0].max_cz {
+                        generate_nether_chunk_into(nrouter, cx, cz, mut scratch)
+                        csum ^= chunk_scratch_checksum(scratch)
+                        for bi in 0u64..256u64 {
+                            bmask |= 1u64 << scratch.col_biomes[bi].to_u64()
+                        }
+                        encode_chunk_nbt_into(scratch, mut nbt_buf)
+                        comp_buf.clear()
+                        let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(
+                            nbt_buf.view_of(),
+                            DEFAULT_ZLIB_LEVEL,
+                            mut comp_scratch,
+                            mut comp_buf,
+                        )
+
+                        let payload_len: u64 = 1u64 + comp_buf.len()
+                        let total_bytes: u64 = 4u64 + payload_len
+                        let sectors_needed: u64 = (total_bytes + SECTOR_BYTES - 1u64) / SECTOR_BYTES
+                        if sectors_needed > MAX_CHUNK_SECTORS || next_sector > 0xFF_FFFFu64 {
+                            batch[0].failed = true
+                        } else {
+                            let slot: u64 = chunk_slot(cx, cz)
+                            let hdr_off: u64 = slot * 4u64
+                            let loc_word: u32 = (next_sector.to_u32() << 8u32) | sectors_needed.to_u32()
+                            out.put_u32_be(hdr_off, loc_word)
+                            out.put_u32_be(SECTOR_BYTES + hdr_off, ts)
+
+                            let padded_len: u64 = sectors_needed * SECTOR_BYTES
+                            out.reserve_u8(padded_len)
+                            out.push_u32_be(payload_len.to_u32())
+                            out.push(COMPRESSION_ZLIB)
+                            out.push_bytes(comp_buf.view_of())
+                            let pad: u64 = padded_len - total_bytes
+                            for _ in 0u64..pad { out.push(0u8) }
+                            next_sector += sectors_needed
+                            cnt += 1u64
+                        }
+                        cz += 1i32
+                    }
+                    cx += 1i32
+                }
+
+                batch[0].encoded_mca = move out
+                batch[0].chunks_count = cnt
+                batch[0].checksum = csum
+                batch[0].biome_mask = bmask
+                batch[0].block_entities_count = 0u64
+            })
+        },
+    }
 
     let total_chunks: u64 = 0u64
     let total_bytes: u64 = 0u64
     let total_checksum: u64 = 0u64
     let total_bmask: u64 = 0u64
+    let total_be: u64 = 0u64
 
     for i in 0u64..n_regions {
         if slots[i].failed {
@@ -570,13 +700,10 @@ pub fn generate_world_mca(
         total_bytes += slots[i].encoded_mca.len()
         total_checksum ^= slots[i].checksum
         total_bmask |= slots[i].biome_mask
+        total_be += slots[i].block_entities_count
     }
 
-    // Write valid Vanilla 1.21.1 GZip `level.dat`.
-    let origin_scratch = ChunkScratch.new()
-    generate_chunk_into(router, 0i32, 0i32, mut origin_scratch)
-    let spawn_y: i32 = origin_scratch.surface_y[0].to_i32() + 1i32
-    let level_dat_bytes = encode_level_dat_gzip(seed, if spawn_y < 64i32 { 64i32 } else { spawn_y })
+    let level_dat_bytes = encode_level_dat_gzip(seed, spawn_y)
     std.sys.Fs.write_atomic(std.path.join(out_dir, "level.dat"), level_dat_bytes.view_of())?
 
     let dt: u64 = std.perf.now_ns() - t0
@@ -587,16 +714,16 @@ pub fn generate_world_mca(
         regions_written: n_regions,
         total_mca_bytes: total_bytes,
         distinct_biomes: std.u64.popcount(total_bmask),
+        block_entities_written: total_be,
         elapsed_ns: dt,
         checksum: total_checksum,
     }
 }
 
-/// Validates every `.mca` file in `<world_dir>/region/` by checking 4096-byte alignment,
-/// parsing all 1024 header entries, inflating every Zlib chunk payload, and verifying the
-/// binary NBT root compound header + DataVersion + trailing TAG_End.
-pub fn verify_world_mca(world_dir: str) -> WorldVerifyReport needs { std.sys.Fs } fails { std.sys.IoError } {
-    let region_dir: str = std.path.join(world_dir, "region")
+/// Validates every `.mca` file in `<world_dir>/region/` (Overworld) or `<world_dir>/DIM-1/region/`
+/// (Nether) by checking 4096-byte alignment, header slots, Zlib inflation, and NBT framing.
+pub fn verify_world_mca_dim(world_dir: str, dim: Dimension) -> WorldVerifyReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let region_dir: str = dimension_region_dir(world_dir, dim)
     let entries = std.sys.Fs.list(region_dir)?
 
     let regions_checked: u64 = 0u64
@@ -604,7 +731,7 @@ pub fn verify_world_mca(world_dir: str) -> WorldVerifyReport needs { std.sys.Fs 
     let total_uncomp: u64 = 0u64
     let errors: u64 = 0u64
     let inflate_scratch = std.compress.deflate.InflateScratch.new()
-    let raw_buf: Vec<u8> = Vec.with_capacity_u8(65_536u64)
+    let raw_buf: Vec<u8> = Vec.with_capacity_u8(131_072u64)
 
     for i in 0u64..entries.len() {
         let name: str = entries[i].name

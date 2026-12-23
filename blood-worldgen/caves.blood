@@ -1,0 +1,337 @@
+/// Authentic Minecraft 1.21.1 Subterranean Biomes & Cave Features (Zero-Alloc):
+/// - `dripstone_caves`: dripstone blocks, hanging pointed_dripstone stalactites, standing stalagmites
+/// - `lush_caves`: moss blocks/carpets, azalea/flowering azalea, clay + water pools, hanging glow berries (`cave_vines`)
+/// - `deep_dark`: sculk patches, sculk veins, sculk catalysts, sculk sensors & sculk shriekers
+/// - Amethyst Geodes: layered smooth_basalt -> calcite -> amethyst_block/budding_amethyst + amethyst_cluster
+/// - Underground lava & water springs in stone/deepslate cave walls
+namespace worldgen
+
+@inline(always)
+priv fn is_replaceable_rock(b: u16) -> bool {
+    b == BLOCK_STONE || b == BLOCK_DEEPSLATE || b == BLOCK_DIRT || b == BLOCK_GRAVEL
+}
+
+/// Checks whether any of the 4 horizontal neighbors at `(lx, y_rel, lz)` is cave air.
+@inline(always)
+priv fn has_adjacent_cave_air(blocks: [u16], lx: u64, y_rel: u64, lz: u64) -> bool {
+    if lx > 0u64 && blocks[block_index(lx - 1u64, y_rel, lz)] == BLOCK_CAVE_AIR { return true }
+    if lx < 15u64 && blocks[block_index(lx + 1u64, y_rel, lz)] == BLOCK_CAVE_AIR { return true }
+    if lz > 0u64 && blocks[block_index(lx, y_rel, lz - 1u64)] == BLOCK_CAVE_AIR { return true }
+    if lz < 15u64 && blocks[block_index(lx, y_rel, lz + 1u64)] == BLOCK_CAVE_AIR { return true }
+    false
+}
+
+/// Places a deterministic layered Minecraft 1.21.1 Amethyst Geode (`smooth_basalt` -> `calcite` ->
+/// `amethyst_block`/`budding_amethyst` + inward `amethyst_cluster` crystals) if this chunk rolls one.
+priv fn try_place_amethyst_geode(
+    mut blocks: [u16],
+    mut rng: Xoroshiro128PlusPlus,
+) {
+    // Authentic Vanilla rarity (~1 in 24 chunks).
+    if rng.next_int_bound(24u32) != 0u32 {
+        return
+    }
+    // Center safely inside chunk bounds so the full 3-shell geode fits without seam artifacts.
+    let cx: i32 = 5i32 + rng.next_int_bound(6u32).to_i32()
+    let cz: i32 = 5i32 + rng.next_int_bound(6u32).to_i32()
+    let cy: i32 = -46i32 + rng.next_int_bound(68u32).to_i32()
+    let rad: i32 = 4i32 + rng.next_int_bound(2u32).to_i32()
+    let crack_dir: u32 = rng.next_int_bound(4u32)
+
+    let r_outer_sq: i32 = (rad + 1i32) * (rad + 1i32)
+    let r_calc_sq: i32 = rad * rad
+    let r_ameth_sq: i32 = (rad - 1i32) * (rad - 1i32)
+    let r_inner_sq: i32 = (rad - 2i32) * (rad - 2i32)
+
+    let outer: i32 = rad + 1i32
+    for dy in -outer..=outer {
+        let wy: i32 = cy + dy
+        if wy <= -58i32 || wy >= 48i32 {
+            continue
+        }
+        let y_rel: u64 = (wy - CHUNK_MIN_Y).to_u64()
+        for dz in -outer..=outer {
+            let lz: i32 = cz + dz
+            if lz < 0i32 || lz >= 16i32 {
+                continue
+            }
+            for dx in -outer..=outer {
+                let lx: i32 = cx + dx
+                if lx < 0i32 || lx >= 16i32 {
+                    continue
+                }
+                let d2: i32 = dx * dx + dy * dy + dz * dz
+                if d2 > r_outer_sq {
+                    continue
+                }
+                // Optional Vanilla-style side crack into the geode shell.
+                let is_crack: bool = if crack_dir == 0u32 {
+                    dx > 0i32 && dz >= -1i32 && dz <= 1i32 && dy >= -1i32 && dy <= 1i32
+                } else if crack_dir == 1u32 {
+                    dx < 0i32 && dz >= -1i32 && dz <= 1i32 && dy >= -1i32 && dy <= 1i32
+                } else if crack_dir == 2u32 {
+                    dz > 0i32 && dx >= -1i32 && dx <= 1i32 && dy >= -1i32 && dy <= 1i32
+                } else {
+                    false
+                }
+
+                let idx: u64 = block_index(lx.to_u64(), y_rel, lz.to_u64())
+                if blocks[idx] == BLOCK_BEDROCK {
+                    continue
+                }
+                if is_crack && d2 >= r_inner_sq {
+                    blocks[idx] = BLOCK_CAVE_AIR
+                } else if d2 < r_inner_sq {
+                    blocks[idx] = BLOCK_CAVE_AIR
+                } else if d2 < r_ameth_sq {
+                    // ~1 in 12 inner blocks is budding_amethyst (exact Vanilla 0.083 chance).
+                    if rng.next_int_bound(12u32) == 0u32 {
+                        blocks[idx] = BLOCK_BUDDING_AMETHYST
+                    } else {
+                        blocks[idx] = BLOCK_AMETHYST_BLOCK
+                    }
+                } else if d2 < r_calc_sq {
+                    blocks[idx] = BLOCK_CALCITE
+                } else {
+                    blocks[idx] = BLOCK_SMOOTH_BASALT
+                }
+            }
+        }
+    }
+
+    // Grow amethyst_cluster crystals into interior air adjacent to budding_amethyst.
+    let inner_r: i32 = rad - 2i32
+    for dy in -inner_r..=inner_r {
+        let wy: i32 = cy + dy
+        if wy <= -57i32 || wy >= 47i32 {
+            continue
+        }
+        let y_rel: u64 = (wy - CHUNK_MIN_Y).to_u64()
+        for dz in -inner_r..=inner_r {
+            let lz: i32 = cz + dz
+            if lz < 1i32 || lz >= 15i32 {
+                continue
+            }
+            for dx in -inner_r..=inner_r {
+                let lx: i32 = cx + dx
+                if lx < 1i32 || lx >= 15i32 {
+                    continue
+                }
+                let idx: u64 = block_index(lx.to_u64(), y_rel, lz.to_u64())
+                if blocks[idx] != BLOCK_CAVE_AIR {
+                    continue
+                }
+                let ux: u64 = lx.to_u64()
+                let uz: u64 = lz.to_u64()
+                let adj_bud: bool = blocks[block_index(ux, y_rel - 1u64, uz)] == BLOCK_BUDDING_AMETHYST
+                    || blocks[block_index(ux, y_rel + 1u64, uz)] == BLOCK_BUDDING_AMETHYST
+                    || blocks[block_index(ux - 1u64, y_rel, uz)] == BLOCK_BUDDING_AMETHYST
+                    || blocks[block_index(ux + 1u64, y_rel, uz)] == BLOCK_BUDDING_AMETHYST
+                    || blocks[block_index(ux, y_rel, uz - 1u64)] == BLOCK_BUDDING_AMETHYST
+                    || blocks[block_index(ux, y_rel, uz + 1u64)] == BLOCK_BUDDING_AMETHYST
+                if adj_bud && rng.next_int_bound(2u32) == 0u32 {
+                    blocks[idx] = BLOCK_AMETHYST_CLUSTER
+                }
+            }
+        }
+    }
+}
+
+/// Places deterministic underground water & lava springs in rock walls adjacent to cave air.
+priv fn place_underground_springs(mut blocks: [u16], mut rng: Xoroshiro128PlusPlus) {
+    // Water springs (`y = -48..48`)
+    for _ in 0u64..14u64 {
+        let lx: u64 = 1u64 + rng.next_int_bound(14u32).to_u64()
+        let lz: u64 = 1u64 + rng.next_int_bound(14u32).to_u64()
+        let wy: i32 = -48i32 + rng.next_int_bound(96u32).to_i32()
+        let y_rel: u64 = (wy - CHUNK_MIN_Y).to_u64()
+        let idx: u64 = block_index(lx, y_rel, lz)
+        if is_replaceable_rock(blocks[idx])
+            && is_replaceable_rock(blocks[block_index(lx, y_rel + 1u64, lz)])
+            && has_adjacent_cave_air(blocks, lx, y_rel, lz)
+        {
+            blocks[idx] = BLOCK_WATER
+        }
+    }
+    // Lava springs (`y = -52..16`)
+    for _ in 0u64..8u64 {
+        let lx: u64 = 1u64 + rng.next_int_bound(14u32).to_u64()
+        let lz: u64 = 1u64 + rng.next_int_bound(14u32).to_u64()
+        let wy: i32 = -52i32 + rng.next_int_bound(68u32).to_i32()
+        let y_rel: u64 = (wy - CHUNK_MIN_Y).to_u64()
+        let idx: u64 = block_index(lx, y_rel, lz)
+        if is_replaceable_rock(blocks[idx])
+            && is_replaceable_rock(blocks[block_index(lx, y_rel + 1u64, lz)])
+            && has_adjacent_cave_air(blocks, lx, y_rel, lz)
+        {
+            blocks[idx] = BLOCK_LAVA
+        }
+    }
+}
+
+/// Decorates subterranean cave biomes (`dripstone_caves`, `lush_caves`, `deep_dark`),
+/// amethyst geodes, and underground lava/water springs inside `scratch` with ZERO heap allocations.
+pub fn decorate_subterranean_caves(
+    router: OverworldNoiseRouter,
+    chunk_x: i32,
+    chunk_z: i32,
+    mut scratch: ChunkScratch,
+) {
+    let base_wx: i32 = chunk_x * 16i32
+    let base_wz: i32 = chunk_z * 16i32
+    let rng = router.random_factory.at(base_wx, -29i32, base_wz)
+
+    let blocks = scratch.blocks.slice_mut(0u64, CHUNK_VOLUME)
+    let biomes_ro = scratch.biomes.view_of()
+
+    // Quick scan of subterranean biome cells (`y = -56..44`, i.e., `by_total = 2..27`)
+    // to skip biome-specific passes entirely when none of those 3 biomes appear in this chunk.
+    let has_dripstone: bool = false
+    let has_lush: bool = false
+    let has_deep_dark: bool = false
+    for bx in 0u64..4u64 {
+        for bz in 0u64..4u64 {
+            let b_mid: u8 = biomes_ro[biome_index(bx, 16u64, bz)]
+            let b_deep: u8 = biomes_ro[biome_index(bx, 6u64, bz)]
+            if b_mid == BIOME_DRIPSTONE_CAVES || b_deep == BIOME_DRIPSTONE_CAVES { has_dripstone = true }
+            if b_mid == BIOME_LUSH_CAVES || b_deep == BIOME_LUSH_CAVES { has_lush = true }
+            if b_deep == BIOME_DEEP_DARK { has_deep_dark = true }
+        }
+    }
+
+    if has_dripstone || has_lush || has_deep_dark {
+        for lz in 0u64..16u64 {
+            let bz: u64 = lz >> 2u64
+            let wz: i32 = base_wz + lz.to_i32()
+            for lx in 0u64..16u64 {
+                let bx: u64 = lx >> 2u64
+                let wx: i32 = base_wx + lx.to_i32()
+                let sy_surf: i32 = scratch.surface_y[lz * 16u64 + lx].to_i32()
+                let max_cave_y: i32 = if sy_surf - 5i32 < 44i32 { sy_surf - 5i32 } else { 44i32 }
+                if max_cave_y <= -52i32 {
+                    continue
+                }
+
+                // Scan underground vertical band `y = -52..=max_cave_y` for cave ceilings & floors.
+                let y: i32 = -52i32
+                while y <= max_cave_y {
+                    let y_rel: u64 = (y - CHUNK_MIN_Y).to_u64()
+                    let idx: u64 = block_index(lx, y_rel, lz)
+                    if blocks[idx] == BLOCK_CAVE_AIR {
+                        let by_total: u64 = y_rel >> 2u64
+                        let sub_biome: u8 = biomes_ro[biome_index(bx, by_total, bz)]
+                        let below_idx: u64 = block_index(lx, y_rel - 1u64, lz)
+                        let above_idx: u64 = block_index(lx, y_rel + 1u64, lz)
+                        let below_b: u16 = blocks[below_idx]
+                        let above_b: u16 = blocks[above_idx]
+                        let h: u64 = pos_hash_10(router.seed, wx, y, wz)
+
+                        if sub_biome == BIOME_DRIPSTONE_CAVES {
+                            // Cave floor -> dripstone_block + stalagmites.
+                            if is_replaceable_rock(below_b) {
+                                if h < 620u64 {
+                                    blocks[below_idx] = BLOCK_DRIPSTONE_BLOCK
+                                }
+                                if h < 190u64 {
+                                    let len: u64 = 1u64 + (h % 4u64)
+                                    for k in 0u64..len {
+                                        if y + k.to_i32() >= max_cave_y { break }
+                                        let si: u64 = block_index(lx, y_rel + k, lz)
+                                        if blocks[si] != BLOCK_CAVE_AIR { break }
+                                        blocks[si] = BLOCK_POINTED_DRIPSTONE
+                                    }
+                                }
+                            }
+                            // Cave ceiling -> dripstone_block + hanging stalactites.
+                            if is_replaceable_rock(above_b) {
+                                if h < 660u64 {
+                                    blocks[above_idx] = BLOCK_DRIPSTONE_BLOCK
+                                }
+                                if h < 230u64 {
+                                    let len: u64 = 1u64 + ((h >> 3u64) % 5u64)
+                                    for k in 0u64..len {
+                                        if y_rel < k + 2u64 { break }
+                                        let si: u64 = block_index(lx, y_rel - k, lz)
+                                        if blocks[si] != BLOCK_CAVE_AIR { break }
+                                        blocks[si] = BLOCK_POINTED_DRIPSTONE
+                                    }
+                                }
+                            }
+                        } else if sub_biome == BIOME_LUSH_CAVES {
+                            // Cave floor -> moss_block / clay pools + azalea / moss_carpet / big_dripleaf.
+                            if is_replaceable_rock(below_b) {
+                                if h < 220u64 && y_rel >= 2u64 && blocks[block_index(lx, y_rel - 2u64, lz)] != BLOCK_CAVE_AIR {
+                                    // Terraced clay pool with shallow water.
+                                    blocks[below_idx] = BLOCK_CLAY
+                                    if h < 110u64 && lx > 0u64 && lx < 15u64 && lz > 0u64 && lz < 15u64 {
+                                        blocks[idx] = BLOCK_WATER
+                                    } else if h < 160u64 {
+                                        blocks[idx] = BLOCK_BIG_DRIPLEAF
+                                    }
+                                } else if h < 860u64 {
+                                    blocks[below_idx] = BLOCK_MOSS_BLOCK
+                                    if h < 300u64 {
+                                        blocks[idx] = BLOCK_MOSS_CARPET
+                                    } else if h < 345u64 {
+                                        blocks[idx] = BLOCK_AZALEA
+                                    } else if h < 375u64 {
+                                        blocks[idx] = BLOCK_FLOWERING_AZALEA
+                                    }
+                                }
+                            }
+                            // Cave ceiling -> moss_block / rooted_dirt + hanging glow berries (`cave_vines`).
+                            if is_replaceable_rock(above_b) {
+                                if h < 720u64 {
+                                    blocks[above_idx] = if h < 140u64 { BLOCK_ROOTED_DIRT } else { BLOCK_MOSS_BLOCK }
+                                }
+                                if h < 185u64 {
+                                    let vine_len: u64 = 1u64 + ((h >> 2u64) % 5u64)
+                                    let placed_end: u64 = 0u64
+                                    for k in 0u64..vine_len {
+                                        if y_rel < k + 3u64 { break }
+                                        let vi: u64 = block_index(lx, y_rel - k, lz)
+                                        if blocks[vi] != BLOCK_CAVE_AIR { break }
+                                        blocks[vi] = BLOCK_CAVE_VINES_PLANT
+                                        placed_end = k + 1u64
+                                    }
+                                    if placed_end > 0u64 {
+                                        // Tip emits glow berry light (level 14).
+                                        blocks[block_index(lx, y_rel - (placed_end - 1u64), lz)] = BLOCK_CAVE_VINES
+                                    }
+                                } else if h < 210u64 {
+                                    blocks[idx] = BLOCK_SPORE_BLOSSOM
+                                }
+                            }
+                        } else if sub_biome == BIOME_DEEP_DARK {
+                            // Deep dark floor -> sculk patches + sculk_vein + sensors/shriekers/catalysts.
+                            if is_replaceable_rock(below_b) {
+                                if h < 760u64 {
+                                    blocks[below_idx] = BLOCK_SCULK
+                                    if h < 42u64 {
+                                        blocks[idx] = BLOCK_SCULK_SHRIEKER
+                                    } else if h < 115u64 {
+                                        blocks[idx] = BLOCK_SCULK_SENSOR
+                                    } else if h < 148u64 {
+                                        blocks[below_idx] = BLOCK_SCULK_CATALYST
+                                    } else if h < 360u64 {
+                                        blocks[idx] = BLOCK_SCULK_VEIN
+                                    }
+                                } else if h < 900u64 {
+                                    blocks[idx] = BLOCK_SCULK_VEIN
+                                }
+                            }
+                            if is_replaceable_rock(above_b) && h < 420u64 {
+                                blocks[above_idx] = BLOCK_SCULK
+                            }
+                        }
+                    }
+                    y += 1i32
+                }
+            }
+        }
+    }
+
+    // Amethyst Geodes + Underground Water & Lava Springs (all Overworld chunks).
+    try_place_amethyst_geode(mut blocks, mut rng)
+    place_underground_springs(mut blocks, mut rng)
+}

@@ -1,10 +1,11 @@
 /// CLI & Throughput Benchmark Harness for `blood-worldgen`:
-/// - `gen-world --seed <n> --radius <r> --out <dir> [--verify]`
-/// - `verify --dir <dir>`
-/// - `bench [--seed <n>] [--chunks <n>]`
+/// - `gen-world --seed <n> --radius <r> --out <dir> [--dimension overworld|nether] [--verify]`
+/// - `verify --dir <dir> [--dimension overworld|nether]`
+/// - `bench [--seed <n>] [--chunks <n>] [--dimension overworld|nether]`
 ///
 /// Measures single-thread and `std.tasks.PoolTasks` multi-core chunk generation
-/// throughput (chunks/sec, ms/chunk, 0 hot-loop heap allocs, bit-exact determinism).
+/// throughput (chunks/sec, ms/chunk, 0 hot-loop heap allocs, bit-exact determinism)
+/// for both Overworld (`16x384x16`) and Nether (`16x256x16`).
 namespace worldgen
 
 priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -27,6 +28,21 @@ priv fn format_f64_1(v: f64) -> str {
     "${whole}.${frac}"
 }
 
+priv fn parse_dimension(s: str) -> Dimension {
+    if s == "nether" || s == "the_nether" || s == "DIM-1" {
+        .Nether
+    } else {
+        .Overworld
+    }
+}
+
+priv fn dimension_label(dim: Dimension) -> str {
+    match dim {
+        .Overworld => "overworld",
+        .Nether => "nether",
+    }
+}
+
 priv struct BenchWorker {
     priv scratch: ChunkScratch
     priv checksum: u64
@@ -44,12 +60,8 @@ priv fn BenchWorker.new() -> BenchWorker {
 }
 
 @overflow(wrap)
-priv fn run_bench(seed: i64, n_chunks: u64) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn run_bench(seed: i64, n_chunks: u64, dim: Dimension) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let threads: u64 = std.tasks.Tasks.width()
-    let t_init0: u64 = std.perf.now_ns()
-    let router = OverworldNoiseRouter.new(seed)
-    let init_ms: f64 = (std.perf.now_ns() - t_init0).to_f64() / 1_000_000.0
-
     let side: u64 = 1u64
     while side * side < n_chunks {
         side += 1u64
@@ -62,44 +74,14 @@ priv fn run_bench(seed: i64, n_chunks: u64) -> u8 needs { std.sys.Stdio, std.tas
         zs.push((i / side).to_i32() - half)
     }
 
-    // 1. Warmup + strict @budget(max_heap_allocs: 0) proof + SIMD/scalar cell parity gate.
     let st_scratch = ChunkScratch.new()
-    let wa0: u64 = std.perf.heap_allocs()
-    generate_chunk_into_zero_alloc(router, 0i32, 0i32, mut st_scratch)
-    let wa1: u64 = std.perf.heap_allocs()
-    assert wa1 == wa0
-    let scalar_check: Vec<f64> = Vec.filled<f64>(64u64, 0.0)
-    let simd_check: Vec<f64> = Vec.filled<f64>(64u64, 0.0)
-    interpolate_cell_4x4x4_simd(st_scratch.noise.corners.view_of(), 1u64, 16u64, 1u64, mut simd_check.slice_mut(0u64, 64u64))
-    interpolate_cell_4x4x4_scalar(st_scratch.noise.corners.view_of(), 1u64, 16u64, 1u64, mut scalar_check.slice_mut(0u64, 64u64))
-    for k in 0u64..64u64 {
-        assert abs_f64(simd_check[k] - scalar_check[k]) < 1.0e-14
-    }
-
-    // 2. Single-thread benchmark (3 timed runs).
+    let init_ms: f64 = 0.0
     let st_reps: u64 = 3u64
     let st_best_ns: u64 = std.u64.MAX
     let st_sum_ns: u64 = 0u64
     let st_checksum: u64 = 0u64
     let st_allocs: u64 = 0u64
 
-    for _ in 0u64..st_reps {
-        let a0: u64 = std.perf.heap_allocs()
-        let t0: u64 = std.perf.now_ns()
-        let csum: u64 = 0u64
-        for i in 0u64..n_chunks {
-            generate_chunk_into_zero_alloc(router, xs[i], zs[i], mut st_scratch)
-            csum ^= chunk_scratch_checksum(st_scratch)
-        }
-        let dt: u64 = std.perf.now_ns() - t0
-        let a1: u64 = std.perf.heap_allocs()
-        if dt < st_best_ns { st_best_ns = dt }
-        st_sum_ns += dt
-        st_checksum = csum
-        st_allocs = a1 - a0
-    }
-
-    // 3. Multi-core `PoolTasks` benchmark (5 timed runs, 0 hot allocs).
     let workers: Vec<BenchWorker> = Vec.with_capacity<BenchWorker>(threads)
     for _ in 0u64..threads {
         workers.push(BenchWorker.new())
@@ -107,46 +89,152 @@ priv fn run_bench(seed: i64, n_chunks: u64) -> u8 needs { std.sys.Stdio, std.tas
     let xs_ro = xs.view_of()
     let zs_ro = zs.view_of()
 
-    std.tasks.par_for_chunks_mut(mut workers.slice_mut(0u64, threads), 1u64, { w, mut slot =>
-        generate_chunk_into_zero_alloc(router, w.to_i32(), 0i32, mut slot[0].scratch)
-    })
-
     let mt_reps: u64 = 5u64
     let mt_best_ns: u64 = std.u64.MAX
     let mt_sum_ns: u64 = 0u64
     let mt_checksum: u64 = 0u64
     let mt_max_worker_allocs: u64 = 0u64
 
-    for _ in 0u64..mt_reps {
-        let t0: u64 = std.perf.now_ns()
-        std.tasks.par_for_chunks_mut(mut workers.slice_mut(0u64, threads), 1u64, { w, mut slot =>
-            let s_idx: u64 = (w * n_chunks) / threads
-            let e_idx: u64 = ((w + 1u64) * n_chunks) / threads
-            let a0: u64 = std.perf.heap_allocs()
-            let csum: u64 = 0u64
-            for i in s_idx..e_idx {
-                generate_chunk_into_zero_alloc(router, xs_ro[i], zs_ro[i], mut slot[0].scratch)
-                csum ^= chunk_scratch_checksum(slot[0].scratch)
-            }
-            let a1: u64 = std.perf.heap_allocs()
-            slot[0].checksum = csum
-            slot[0].chunks_done = e_idx - s_idx
-            slot[0].heap_alloc_delta = a1 - a0
-        })
-        let dt: u64 = std.perf.now_ns() - t0
-        if dt < mt_best_ns { mt_best_ns = dt }
-        mt_sum_ns += dt
+    match dim {
+        .Overworld => {
+            let t_init0: u64 = std.perf.now_ns()
+            let router = OverworldNoiseRouter.new(seed)
+            init_ms = (std.perf.now_ns() - t_init0).to_f64() / 1_000_000.0
 
-        let combined: u64 = 0u64
-        let max_wa: u64 = 0u64
-        for w in 0u64..threads {
-            combined ^= workers[w].checksum
-            if workers[w].heap_alloc_delta > max_wa {
-                max_wa = workers[w].heap_alloc_delta
+            // Warmup + strict @budget(max_heap_allocs: 0) proof + SIMD/scalar + nibble parity gates.
+            let wa0: u64 = std.perf.heap_allocs()
+            generate_chunk_into_zero_alloc(router, 0i32, 0i32, mut st_scratch)
+            let wa1: u64 = std.perf.heap_allocs()
+            assert wa1 == wa0
+
+            let scalar_check: Vec<f64> = Vec.filled<f64>(64u64, 0.0)
+            let simd_check: Vec<f64> = Vec.filled<f64>(64u64, 0.0)
+            interpolate_cell_4x4x4_simd(st_scratch.noise.corners.view_of(), 1u64, 16u64, 1u64, mut simd_check.slice_mut(0u64, 64u64))
+            interpolate_cell_4x4x4_scalar(st_scratch.noise.corners.view_of(), 1u64, 16u64, 1u64, mut scalar_check.slice_mut(0u64, 64u64))
+            for k in 0u64..64u64 {
+                assert abs_f64(simd_check[k] - scalar_check[k]) < 1.0e-14
             }
-        }
-        mt_checksum = combined
-        mt_max_worker_allocs = max_wa
+
+            let nib: Vec<u8> = Vec.with_capacity_u8(LIGHT_NIBBLE_BYTES)
+            let sky_top = st_scratch.sky_light.view_of()[(23u64 * SECTION_VOLUME)..(24u64 * SECTION_VOLUME)]
+            pack_light_nibbles_into(sky_top, mut nib)
+            assert read_light_nibble(nib.view_of(), 0u64) == 15u8
+            assert read_light_nibble(nib.view_of(), 4095u64) == 15u8
+
+            for _ in 0u64..st_reps {
+                let a0: u64 = std.perf.heap_allocs()
+                let t0: u64 = std.perf.now_ns()
+                let csum: u64 = 0u64
+                for i in 0u64..n_chunks {
+                    generate_chunk_into_zero_alloc(router, xs[i], zs[i], mut st_scratch)
+                    csum ^= chunk_scratch_checksum(st_scratch)
+                }
+                let dt: u64 = std.perf.now_ns() - t0
+                let a1: u64 = std.perf.heap_allocs()
+                if dt < st_best_ns { st_best_ns = dt }
+                st_sum_ns += dt
+                st_checksum = csum
+                st_allocs = a1 - a0
+            }
+
+            std.tasks.par_for_chunks_mut(mut workers.slice_mut(0u64, threads), 1u64, { w, mut slot =>
+                generate_chunk_into_zero_alloc(router, w.to_i32(), 0i32, mut slot[0].scratch)
+            })
+
+            for _ in 0u64..mt_reps {
+                let t0: u64 = std.perf.now_ns()
+                std.tasks.par_for_chunks_mut(mut workers.slice_mut(0u64, threads), 1u64, { w, mut slot =>
+                    let s_idx: u64 = (w * n_chunks) / threads
+                    let e_idx: u64 = ((w + 1u64) * n_chunks) / threads
+                    let a0: u64 = std.perf.heap_allocs()
+                    let csum: u64 = 0u64
+                    for i in s_idx..e_idx {
+                        generate_chunk_into_zero_alloc(router, xs_ro[i], zs_ro[i], mut slot[0].scratch)
+                        csum ^= chunk_scratch_checksum(slot[0].scratch)
+                    }
+                    let a1: u64 = std.perf.heap_allocs()
+                    slot[0].checksum = csum
+                    slot[0].chunks_done = e_idx - s_idx
+                    slot[0].heap_alloc_delta = a1 - a0
+                })
+                let dt: u64 = std.perf.now_ns() - t0
+                if dt < mt_best_ns { mt_best_ns = dt }
+                mt_sum_ns += dt
+
+                let combined: u64 = 0u64
+                let max_wa: u64 = 0u64
+                for w in 0u64..threads {
+                    combined ^= workers[w].checksum
+                    if workers[w].heap_alloc_delta > max_wa {
+                        max_wa = workers[w].heap_alloc_delta
+                    }
+                }
+                mt_checksum = combined
+                mt_max_worker_allocs = max_wa
+            }
+        },
+        .Nether => {
+            let t_init0: u64 = std.perf.now_ns()
+            let nrouter = NetherNoiseRouter.new(seed)
+            init_ms = (std.perf.now_ns() - t_init0).to_f64() / 1_000_000.0
+
+            let wa0: u64 = std.perf.heap_allocs()
+            generate_nether_chunk_into_zero_alloc(nrouter, 0i32, 0i32, mut st_scratch)
+            let wa1: u64 = std.perf.heap_allocs()
+            assert wa1 == wa0
+
+            for _ in 0u64..st_reps {
+                let a0: u64 = std.perf.heap_allocs()
+                let t0: u64 = std.perf.now_ns()
+                let csum: u64 = 0u64
+                for i in 0u64..n_chunks {
+                    generate_nether_chunk_into_zero_alloc(nrouter, xs[i], zs[i], mut st_scratch)
+                    csum ^= chunk_scratch_checksum(st_scratch)
+                }
+                let dt: u64 = std.perf.now_ns() - t0
+                let a1: u64 = std.perf.heap_allocs()
+                if dt < st_best_ns { st_best_ns = dt }
+                st_sum_ns += dt
+                st_checksum = csum
+                st_allocs = a1 - a0
+            }
+
+            std.tasks.par_for_chunks_mut(mut workers.slice_mut(0u64, threads), 1u64, { w, mut slot =>
+                generate_nether_chunk_into_zero_alloc(nrouter, w.to_i32(), 0i32, mut slot[0].scratch)
+            })
+
+            for _ in 0u64..mt_reps {
+                let t0: u64 = std.perf.now_ns()
+                std.tasks.par_for_chunks_mut(mut workers.slice_mut(0u64, threads), 1u64, { w, mut slot =>
+                    let s_idx: u64 = (w * n_chunks) / threads
+                    let e_idx: u64 = ((w + 1u64) * n_chunks) / threads
+                    let a0: u64 = std.perf.heap_allocs()
+                    let csum: u64 = 0u64
+                    for i in s_idx..e_idx {
+                        generate_nether_chunk_into_zero_alloc(nrouter, xs_ro[i], zs_ro[i], mut slot[0].scratch)
+                        csum ^= chunk_scratch_checksum(slot[0].scratch)
+                    }
+                    let a1: u64 = std.perf.heap_allocs()
+                    slot[0].checksum = csum
+                    slot[0].chunks_done = e_idx - s_idx
+                    slot[0].heap_alloc_delta = a1 - a0
+                })
+                let dt: u64 = std.perf.now_ns() - t0
+                if dt < mt_best_ns { mt_best_ns = dt }
+                mt_sum_ns += dt
+
+                let combined: u64 = 0u64
+                let max_wa: u64 = 0u64
+                for w in 0u64..threads {
+                    combined ^= workers[w].checksum
+                    if workers[w].heap_alloc_delta > max_wa {
+                        max_wa = workers[w].heap_alloc_delta
+                    }
+                }
+                mt_checksum = combined
+                mt_max_worker_allocs = max_wa
+            }
+        },
     }
 
     assert st_checksum == mt_checksum
@@ -161,10 +249,11 @@ priv fn run_bench(seed: i64, n_chunks: u64) -> u8 needs { std.sys.Stdio, std.tas
     let mt_ms_per: f64 = (mt_best_ns.to_f64() / 1_000_000.0) / n_chunks.to_f64()
     let mt_mean_ms_per: f64 = ((mt_sum_ns / mt_reps).to_f64() / 1_000_000.0) / n_chunks.to_f64()
     let speedup: f64 = st_best_ns.to_f64() / mt_best_ns.to_f64()
+    let dlabel: str = dimension_label(dim)
 
-    write_line("WORLDGEN_INIT seed=${seed} init_ms=${format_f64_3(init_ms)} chunks=${n_chunks} threads=${threads}")?
-    write_line("WORLDGEN_ST   threads=1 chunks=${n_chunks} chunks_per_sec=${format_f64_1(st_cps)} best_ms_per_chunk=${format_f64_3(st_ms_per)} mean_ms_per_chunk=${format_f64_3(st_mean_ms_per)} allocs=${st_allocs} checksum=${st_checksum}")?
-    write_line("WORLDGEN_MT   threads=${threads} chunks=${n_chunks} chunks_per_sec=${format_f64_1(mt_cps)} best_ms_per_chunk=${format_f64_3(mt_ms_per)} mean_ms_per_chunk=${format_f64_3(mt_mean_ms_per)} speedup=${format_f64_3(speedup)}x worker_max_allocs=${mt_max_worker_allocs} checksum=${mt_checksum}")?
+    write_line("WORLDGEN_INIT dim=${dlabel} seed=${seed} init_ms=${format_f64_3(init_ms)} chunks=${n_chunks} threads=${threads}")?
+    write_line("WORLDGEN_ST   dim=${dlabel} threads=1 chunks=${n_chunks} chunks_per_sec=${format_f64_1(st_cps)} best_ms_per_chunk=${format_f64_3(st_ms_per)} mean_ms_per_chunk=${format_f64_3(st_mean_ms_per)} allocs=${st_allocs} checksum=${st_checksum}")?
+    write_line("WORLDGEN_MT   dim=${dlabel} threads=${threads} chunks=${n_chunks} chunks_per_sec=${format_f64_1(mt_cps)} best_ms_per_chunk=${format_f64_3(mt_ms_per)} mean_ms_per_chunk=${format_f64_3(mt_mean_ms_per)} speedup=${format_f64_3(speedup)}x worker_max_allocs=${mt_max_worker_allocs} checksum=${mt_checksum}")?
     0u8
 }
 
@@ -186,13 +275,14 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() == 0u64 {
-            return run_bench(123456789i64, 256u64)?
+            return run_bench(123456789i64, 256u64, .Overworld)?
         }
 
         let cmd: str = args[0]
         if cmd == "bench" {
             let seed: i64 = 123456789i64
             let n_chunks: u64 = 256u64
+            let dim: Dimension = .Overworld
             let i: u64 = 1u64
             while i < args.len() {
                 if args[i] == "--seed" && i + 1u64 < args.len() {
@@ -201,15 +291,19 @@ pub fn main() -> u8 {
                 } else if args[i] == "--chunks" && i + 1u64 < args.len() {
                     n_chunks = parse_u64_or(args[i + 1u64], n_chunks)
                     i += 2u64
+                } else if args[i] == "--dimension" && i + 1u64 < args.len() {
+                    dim = parse_dimension(args[i + 1u64])
+                    i += 2u64
                 } else {
                     i += 1u64
                 }
             }
-            return run_bench(seed, n_chunks)?
+            return run_bench(seed, n_chunks, dim)?
         } else if cmd == "gen-world" {
             let seed: i64 = 123456789i64
             let radius: i32 = 16i32
             let out_dir: str = "out_world"
+            let dim: Dimension = .Overworld
             let do_verify: bool = false
             let i: u64 = 1u64
             while i < args.len() {
@@ -222,6 +316,9 @@ pub fn main() -> u8 {
                 } else if args[i] == "--out" && i + 1u64 < args.len() {
                     out_dir = args[i + 1u64].clone()
                     i += 2u64
+                } else if args[i] == "--dimension" && i + 1u64 < args.len() {
+                    dim = parse_dimension(args[i + 1u64])
+                    i += 2u64
                 } else if args[i] == "--verify" {
                     do_verify = true
                     i += 1u64
@@ -230,7 +327,7 @@ pub fn main() -> u8 {
                 }
             }
 
-            let rep = generate_world_mca(seed, radius, out_dir)?
+            let rep = generate_world_mca_dim(seed, radius, out_dir, dim)?
             let sec: f64 = rep.elapsed_ns.to_f64() / 1_000_000_000.0
             let cps: f64 = if sec > 0.0 { rep.chunks_generated.to_f64() / sec } else { 0.0 }
             let ms_per: f64 = if rep.chunks_generated > 0u64 {
@@ -238,11 +335,12 @@ pub fn main() -> u8 {
             } else {
                 0.0
             }
-            write_line("GEN_WORLD seed=${rep.seed} radius=${rep.radius} chunks=${rep.chunks_generated} regions=${rep.regions_written} mca_bytes=${rep.total_mca_bytes} biomes=${rep.distinct_biomes} elapsed_ms=${format_f64_1(rep.elapsed_ns.to_f64() / 1_000_000.0)} chunks_per_sec=${format_f64_1(cps)} ms_per_chunk=${format_f64_3(ms_per)} checksum=${rep.checksum}")?
+            let dlabel: str = dimension_label(dim)
+            write_line("GEN_WORLD dim=${dlabel} seed=${rep.seed} radius=${rep.radius} chunks=${rep.chunks_generated} regions=${rep.regions_written} mca_bytes=${rep.total_mca_bytes} biomes=${rep.distinct_biomes} block_entities=${rep.block_entities_written} elapsed_ms=${format_f64_1(rep.elapsed_ns.to_f64() / 1_000_000.0)} chunks_per_sec=${format_f64_1(cps)} ms_per_chunk=${format_f64_3(ms_per)} checksum=${rep.checksum}")?
 
             if do_verify {
-                let v = verify_world_mca(out_dir)?
-                write_line("VERIFY_WORLD regions=${v.regions_checked} chunks=${v.chunks_decoded} nbt_bytes=${v.total_uncompressed_nbt_bytes} errors=${v.errors}")?
+                let v = verify_world_mca_dim(out_dir, dim)?
+                write_line("VERIFY_WORLD dim=${dlabel} regions=${v.regions_checked} chunks=${v.chunks_decoded} nbt_bytes=${v.total_uncompressed_nbt_bytes} errors=${v.errors}")?
                 if v.errors != 0u64 || v.chunks_decoded != rep.chunks_generated {
                     return 2u8
                 }
@@ -250,20 +348,25 @@ pub fn main() -> u8 {
             return 0u8
         } else if cmd == "verify" {
             let dir: str = "out_world"
+            let dim: Dimension = .Overworld
             let i: u64 = 1u64
             while i < args.len() {
                 if args[i] == "--dir" && i + 1u64 < args.len() {
                     dir = args[i + 1u64].clone()
                     i += 2u64
+                } else if args[i] == "--dimension" && i + 1u64 < args.len() {
+                    dim = parse_dimension(args[i + 1u64])
+                    i += 2u64
                 } else {
                     i += 1u64
                 }
             }
-            let v = verify_world_mca(dir)?
-            write_line("VERIFY_WORLD regions=${v.regions_checked} chunks=${v.chunks_decoded} nbt_bytes=${v.total_uncompressed_nbt_bytes} errors=${v.errors}")?
+            let v = verify_world_mca_dim(dir, dim)?
+            let dlabel: str = dimension_label(dim)
+            write_line("VERIFY_WORLD dim=${dlabel} regions=${v.regions_checked} chunks=${v.chunks_decoded} nbt_bytes=${v.total_uncompressed_nbt_bytes} errors=${v.errors}")?
             return if v.errors == 0u64 { 0u8 } else { 2u8 }
         } else {
-            write_line("Usage: worldgen <bench|gen-world|verify> [options]")?
+            write_line("Usage: worldgen <bench|gen-world|verify> [--dimension overworld|nether] [options]")?
             return 1u8
         }
     } catch {

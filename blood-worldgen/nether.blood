@@ -1,0 +1,588 @@
+/// Pure-Blood Minecraft 1.21.1 Nether (`DIM-1`) 3D Cavernous Terrain, 5-Biome Climate,
+/// Lava Ocean (`y = 31`), Bedrock Floor (`y = 0..4`) & Ceiling (`y = 123..127`),
+/// Glowstone Clusters, Huge Crimson/Warped Fungi, and Quartz/Gold/Ancient Debris Ores.
+///
+/// Outputs standard 1.21.1 Nether chunks (`yPos = 0`, 16 sections `Y = 0..15`, active terrain
+/// `y = 0..127` + open Nether roof `y = 128..255`) with SIMD `f64x4` evaluation,
+/// `BlockLight` propagation, and ZERO hot-loop heap allocations via `ChunkScratch`.
+namespace worldgen
+
+pub const NETHER_MIN_Y: i32 = 0i32
+pub const NETHER_LOGICAL_MAX_Y: i32 = 127i32
+pub const NETHER_SECTIONS: u64 = 16u64
+pub const NETHER_VOLUME: u64 = 65_536u64
+pub const NETHER_BIOME_VOLUME: u64 = 1024u64
+pub const NETHER_LAVA_LEVEL: i32 = 31i32
+pub const NETHER_NOISE_CELLS_Y: u64 = 32u64
+pub const NETHER_NOISE_CORNERS_Y: u64 = 33u64
+
+/// Pre-seeded Minecraft 1.21.1 Nether noise router.
+pub struct NetherNoiseRouter {
+    pub seed: i64
+    pub random_factory: XoroshiroPositionalFactory
+    pub temperature: NormalNoise
+    pub humidity: NormalNoise
+    pub terrain_low: NormalNoise
+    pub terrain_high: NormalNoise
+    pub cave_noise: NormalNoise
+    pub surface: NormalNoise
+    pub soul_sand_layer: NormalNoise
+    pub gravel_layer: NormalNoise
+}
+
+priv fn nether_named_noise(
+    factory: XoroshiroPositionalFactory,
+    name: str,
+    first_octave: i32,
+    amplitudes: [f64],
+) -> NormalNoise {
+    let rng = factory.from_hash_of(name)
+    NormalNoise.create(mut rng, first_octave, amplitudes)
+}
+
+/// Builds a Minecraft 1.21.1 Nether noise router from `world_seed`.
+pub fn NetherNoiseRouter.new(world_seed: i64) -> NetherNoiseRouter {
+    let base_rng = Xoroshiro128PlusPlus.from_seed(world_seed)
+    let factory = base_rng.fork_positional()
+
+    let amp_clim: [f64; 2] = [1.0, 1.0]
+    let amp_low: [f64; 4] = [1.0, 1.0, 0.5, 0.25]
+    let amp_high: [f64; 3] = [1.0, 1.0, 0.5]
+    let amp_surf: [f64; 3] = [1.0, 1.0, 1.0]
+
+    NetherNoiseRouter {
+        seed: world_seed,
+        random_factory: factory,
+        temperature: nether_named_noise(factory, "minecraft:temperature", -7i32, amp_clim),
+        humidity: nether_named_noise(factory, "minecraft:vegetation", -7i32, amp_clim),
+        terrain_low: nether_named_noise(factory, "minecraft:nether_state_selector", -6i32, amp_low),
+        terrain_high: nether_named_noise(factory, "minecraft:netherrack", -7i32, amp_high),
+        cave_noise: nether_named_noise(factory, "minecraft:nether_wart", -6i32, amp_high),
+        surface: nether_named_noise(factory, "minecraft:surface", -6i32, amp_surf),
+        soul_sand_layer: nether_named_noise(factory, "minecraft:soul_sand_layer", -8i32, amp_clim),
+        gravel_layer: nether_named_noise(factory, "minecraft:gravel", -8i32, amp_clim),
+    }
+}
+
+/// Samples the Nether biome at world block `(wx, wz)` using exact 1.21.1 Nether climate points.
+@inline
+pub fn sample_nether_biome(router: NetherNoiseRouter, wx: i32, wz: i32) -> u8 {
+    let qx: f64 = wx.to_f64() * 0.25
+    let qz: f64 = wz.to_f64() * 0.25
+    let t: f64 = router.temperature.sample_2d(qx, qz)
+    let h: f64 = router.humidity.sample_2d(qx, qz)
+    classify_nether_biome(t, h)
+}
+
+/// Evaluates the Nether vertical floor/ceiling shaping bias for altitude `wy` (`0..128`).
+@inline(always)
+priv fn nether_vertical_bias(wy: f64) -> f64 {
+    let floor_push: f64 = if wy < 24.0 { (24.0 - wy) * 0.14 } else { 0.0 }
+    let ceil_push: f64 = if wy > 104.0 { (wy - 104.0) * 0.15 } else { 0.0 }
+    // Open cavernous middle band (`y = 28..100`) with sweeping ledges & overhangs.
+    let mid_hollow: f64 = -0.22
+    floor_push + ceil_push + mid_hollow
+}
+
+/// Places a deterministic hanging glowstone cluster on Nether ceilings (`y = 44..120`).
+priv fn place_glowstone_clusters(mut blocks: [u16], mut rng: Xoroshiro128PlusPlus) {
+    for _ in 0u64..8u64 {
+        let sx: i32 = 2i32 + rng.next_int_bound(12u32).to_i32()
+        let sz: i32 = 2i32 + rng.next_int_bound(12u32).to_i32()
+        let sy: i32 = 46i32 + rng.next_int_bound(72u32).to_i32()
+        let idx: u64 = block_index(sx.to_u64(), sy.to_u64(), sz.to_u64())
+        let above_idx: u64 = block_index(sx.to_u64(), (sy + 1i32).to_u64(), sz.to_u64())
+        let ab: u16 = blocks[above_idx]
+        if blocks[idx] != BLOCK_AIR || (ab != BLOCK_NETHERRACK && ab != BLOCK_BASALT && ab != BLOCK_BLACKSTONE && ab != BLOCK_SOUL_SOIL) {
+            continue
+        }
+        blocks[idx] = BLOCK_GLOWSTONE
+        for _ in 0u64..18u64 {
+            let dx: i32 = sx + rng.next_int_bound(5u32).to_i32() - 2i32
+            let dy: i32 = sy - rng.next_int_bound(5u32).to_i32()
+            let dz: i32 = sz + rng.next_int_bound(5u32).to_i32() - 2i32
+            if dx < 1i32 || dx > 14i32 || dz < 1i32 || dz > 14i32 || dy < 34i32 || dy > 122i32 {
+                continue
+            }
+            let ti: u64 = block_index(dx.to_u64(), dy.to_u64(), dz.to_u64())
+            if blocks[ti] != BLOCK_AIR {
+                continue
+            }
+            let ux: u64 = dx.to_u64()
+            let uy: u64 = dy.to_u64()
+            let uz: u64 = dz.to_u64()
+            let adj: u64 = (if blocks[block_index(ux + 1u64, uy, uz)] == BLOCK_GLOWSTONE { 1u64 } else { 0u64 })
+                + (if blocks[block_index(ux - 1u64, uy, uz)] == BLOCK_GLOWSTONE { 1u64 } else { 0u64 })
+                + (if blocks[block_index(ux, uy + 1u64, uz)] == BLOCK_GLOWSTONE { 1u64 } else { 0u64 })
+                + (if blocks[block_index(ux, uy - 1u64, uz)] == BLOCK_GLOWSTONE { 1u64 } else { 0u64 })
+                + (if blocks[block_index(ux, uy, uz + 1u64)] == BLOCK_GLOWSTONE { 1u64 } else { 0u64 })
+                + (if blocks[block_index(ux, uy, uz - 1u64)] == BLOCK_GLOWSTONE { 1u64 } else { 0u64 })
+            if adj == 1u64 || adj == 2u64 {
+                blocks[ti] = BLOCK_GLOWSTONE
+            }
+        }
+    }
+}
+
+/// Places a huge Crimson or Warped fungus (`stem`, `wart_block` cap, `shroomlight`, vines).
+priv fn place_huge_nether_fungus(
+    mut blocks: [u16],
+    mut rng: Xoroshiro128PlusPlus,
+    lx: i32,
+    base_y: i32,
+    lz: i32,
+    is_warped: bool,
+) {
+    let stem: u16 = if is_warped { BLOCK_WARPED_STEM } else { BLOCK_CRIMSON_STEM }
+    let wart: u16 = if is_warped { BLOCK_WARPED_WART_BLOCK } else { BLOCK_NETHER_WART_BLOCK }
+    let h: i32 = 5i32 + rng.next_int_bound(5u32).to_i32()
+    if base_y + h + 2i32 >= 122i32 {
+        return
+    }
+    // Check vertical headroom.
+    for dy in 0i32..(h + 2i32) {
+        if blocks[block_index(lx.to_u64(), (base_y + dy).to_u64(), lz.to_u64())] != BLOCK_AIR {
+            return
+        }
+    }
+    for dy in 0i32..h {
+        blocks[block_index(lx.to_u64(), (base_y + dy).to_u64(), lz.to_u64())] = stem
+    }
+    let top_y: i32 = base_y + h
+    for dy in -2i32..=1i32 {
+        let wy: i32 = top_y + dy
+        let rad: i32 = if dy == 1i32 { 1i32 } else { 2i32 }
+        for dz in -rad..=rad {
+            for dx in -rad..=rad {
+                let x: i32 = lx + dx
+                let z: i32 = lz + dz
+                if x < 0i32 || x >= 16i32 || z < 0i32 || z >= 16i32 { continue }
+                let idx: u64 = block_index(x.to_u64(), wy.to_u64(), z.to_u64())
+                if blocks[idx] == BLOCK_AIR {
+                    let blk: u16 = if dy == -1i32 && (dx == 1i32 || dx == -1i32) && dz == 0i32 && rng.next_int_bound(3u32) == 0u32 {
+                        BLOCK_SHROOMLIGHT
+                    } else {
+                        wart
+                    }
+                    blocks[idx] = blk
+                }
+            }
+        }
+    }
+    if !is_warped {
+        // Hanging weeping_vines below crimson wart cap edge.
+        let vx: i32 = lx + 1i32
+        if vx < 15i32 {
+            for k in 1i32..=3i32 {
+                let wy: i32 = top_y - 2i32 - k
+                if wy <= 32i32 { break }
+                let vi: u64 = block_index(vx.to_u64(), wy.to_u64(), lz.to_u64())
+                if blocks[vi] != BLOCK_AIR { break }
+                blocks[vi] = BLOCK_WEEPING_VINES
+            }
+        }
+    }
+}
+
+/// Places Nether Quartz, Nether Gold, and concealed Ancient Debris ore veins.
+priv fn place_nether_ores(mut blocks: [u16], mut rng: Xoroshiro128PlusPlus) {
+    // 1. Nether Quartz Ore (`y = 10..117`, 14 veins of size 10)
+    for _ in 0u64..14u64 {
+        let cx: i32 = rng.next_int_bound(16u32).to_i32()
+        let cy: i32 = 10i32 + rng.next_int_bound(108u32).to_i32()
+        let cz: i32 = rng.next_int_bound(16u32).to_i32()
+        for _ in 0u64..10u64 {
+            if cx >= 0i32 && cx < 16i32 && cz >= 0i32 && cz < 16i32 && cy >= 5i32 && cy <= 122i32 {
+                let idx: u64 = block_index(cx.to_u64(), cy.to_u64(), cz.to_u64())
+                if blocks[idx] == BLOCK_NETHERRACK {
+                    blocks[idx] = BLOCK_NETHER_QUARTZ_ORE
+                }
+            }
+            let dir: u32 = rng.next_int_bound(6u32)
+            if dir == 0u32 { cx += 1i32 }
+            else if dir == 1u32 { cx -= 1i32 }
+            else if dir == 2u32 { cy += 1i32 }
+            else if dir == 3u32 { cy -= 1i32 }
+            else if dir == 4u32 { cz += 1i32 }
+            else { cz -= 1i32 }
+        }
+    }
+
+    // 2. Nether Gold Ore (`y = 10..117`, 10 veins of size 8)
+    for _ in 0u64..10u64 {
+        let cx: i32 = rng.next_int_bound(16u32).to_i32()
+        let cy: i32 = 10i32 + rng.next_int_bound(108u32).to_i32()
+        let cz: i32 = rng.next_int_bound(16u32).to_i32()
+        for _ in 0u64..8u64 {
+            if cx >= 0i32 && cx < 16i32 && cz >= 0i32 && cz < 16i32 && cy >= 5i32 && cy <= 122i32 {
+                let idx: u64 = block_index(cx.to_u64(), cy.to_u64(), cz.to_u64())
+                if blocks[idx] == BLOCK_NETHERRACK {
+                    blocks[idx] = BLOCK_NETHER_GOLD_ORE
+                }
+            }
+            let dir: u32 = rng.next_int_bound(6u32)
+            if dir == 0u32 { cx += 1i32 }
+            else if dir == 1u32 { cx -= 1i32 }
+            else if dir == 2u32 { cy += 1i32 }
+            else if dir == 3u32 { cy -= 1i32 }
+            else if dir == 4u32 { cz += 1i32 }
+            else { cz -= 1i32 }
+        }
+    }
+
+    // 3. Ancient Debris (`y = 8..22` prime band + `y = 8..119` sparse; never exposed to air!)
+    for pass in 0u64..3u64 {
+        let cx: i32 = 1i32 + rng.next_int_bound(14u32).to_i32()
+        let cy: i32 = if pass < 2u64 {
+            8i32 + rng.next_int_bound(15u32).to_i32()
+        } else {
+            8i32 + rng.next_int_bound(111u32).to_i32()
+        }
+        let cz: i32 = 1i32 + rng.next_int_bound(14u32).to_i32()
+        let sz: u64 = if pass < 2u64 { 3u64 } else { 2u64 }
+        for _ in 0u64..sz {
+            if cx >= 1i32 && cx <= 14i32 && cz >= 1i32 && cz <= 14i32 && cy >= 6i32 && cy <= 121i32 {
+                let ux: u64 = cx.to_u64()
+                let uy: u64 = cy.to_u64()
+                let uz: u64 = cz.to_u64()
+                let idx: u64 = block_index(ux, uy, uz)
+                let cur: u16 = blocks[idx]
+                if cur == BLOCK_NETHERRACK || cur == BLOCK_BASALT || cur == BLOCK_BLACKSTONE {
+                    let exposed: bool = blocks[block_index(ux + 1u64, uy, uz)] == BLOCK_AIR
+                        || blocks[block_index(ux - 1u64, uy, uz)] == BLOCK_AIR
+                        || blocks[block_index(ux, uy + 1u64, uz)] == BLOCK_AIR
+                        || blocks[block_index(ux, uy - 1u64, uz)] == BLOCK_AIR
+                        || blocks[block_index(ux, uy, uz + 1u64)] == BLOCK_AIR
+                        || blocks[block_index(ux, uy, uz - 1u64)] == BLOCK_AIR
+                    if !exposed {
+                        blocks[idx] = BLOCK_ANCIENT_DEBRIS
+                    }
+                }
+            }
+            let dir: u32 = rng.next_int_bound(6u32)
+            if dir == 0u32 { cx += 1i32 }
+            else if dir == 1u32 { cx -= 1i32 }
+            else if dir == 2u32 { cy += 1i32 }
+            else if dir == 3u32 { cy -= 1i32 }
+            else if dir == 4u32 { cz += 1i32 }
+            else { cz -= 1i32 }
+        }
+    }
+}
+
+/// Generates one complete Minecraft 1.21.1 Nether (`DIM-1`) chunk (`16x256x16`, `y = 0..127`
+/// cavernous terrain + `y = 128..255` Nether roof air) into `scratch` with **ZERO heap allocations**.
+pub fn generate_nether_chunk_into(
+    router: NetherNoiseRouter,
+    chunk_x: i32,
+    chunk_z: i32,
+    mut scratch: ChunkScratch,
+) {
+    scratch.chunk_x = chunk_x
+    scratch.chunk_z = chunk_z
+    scratch.min_y = NETHER_MIN_Y
+    scratch.section_count = NETHER_SECTIONS
+    scratch.has_sky_light = false
+    scratch.block_entities.clear()
+
+    let base_wx: i32 = chunk_x * 16i32
+    let base_wz: i32 = chunk_z * 16i32
+
+    let biomes_out = scratch.biomes.slice_mut(0u64, NETHER_BIOME_VOLUME)
+    let col_biomes = scratch.col_biomes.slice_mut(0u64, 256u64)
+    let corners = scratch.noise.corners.slice_mut(0u64, NOISE_CORNER_COUNT)
+    let surf_noise = scratch.noise.col_surface_noise.slice_mut(0u64, 256u64)
+
+    // -----------------------------------------------------------------------
+    // 1. Sample 5-Biome Nether Climate (`4x4` quarts -> 16 sections x 64 cells).
+    // -----------------------------------------------------------------------
+    let grid_surf: [f64; 25] = [
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+    for gx in 0u64..5u64 {
+        let wx: i32 = base_wx + (gx * 4u64).to_i32()
+        for gz in 0u64..5u64 {
+            let wz: i32 = base_wz + (gz * 4u64).to_i32()
+            grid_surf[gx * 5u64 + gz] = router.surface.sample_2d(wx.to_f64(), wz.to_f64())
+            if gx < 4u64 && gz < 4u64 {
+                let b_id: u8 = sample_nether_biome(router, wx, wz)
+                for by_total in 0u64..64u64 {
+                    biomes_out[biome_index(gx, by_total, gz)] = b_id
+                }
+                let bx0: u64 = gx * 4u64
+                let bz0: u64 = gz * 4u64
+                for dz in 0u64..4u64 {
+                    let row: u64 = (bz0 + dz) * 16u64 + bx0
+                    col_biomes[row] = b_id
+                    col_biomes[row + 1u64] = b_id
+                    col_biomes[row + 2u64] = b_id
+                    col_biomes[row + 3u64] = b_id
+                }
+            }
+        }
+    }
+
+    for cx in 0u64..4u64 {
+        for cz in 0u64..4u64 {
+            let s00: f64 = grid_surf[cx * 5u64 + cz]
+            let s10: f64 = grid_surf[(cx + 1u64) * 5u64 + cz]
+            let s01: f64 = grid_surf[cx * 5u64 + (cz + 1u64)]
+            let s11: f64 = grid_surf[(cx + 1u64) * 5u64 + (cz + 1u64)]
+            for dz in 0u64..4u64 {
+                let tz: f64 = dz.to_f64() * 0.25
+                let a: f64 = lerp_f64(tz, s00, s01)
+                let b: f64 = lerp_f64(tz, s10, s11)
+                let lz: u64 = cz * 4u64 + dz
+                for dx in 0u64..4u64 {
+                    surf_noise[lz * 16u64 + (cx * 4u64 + dx)] = lerp_f64(dx.to_f64() * 0.25, a, b)
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Evaluate 3D Cavernous Nether Density on 5x33x5 Grid (4-lane SIMD along Y).
+    // -----------------------------------------------------------------------
+    for gx in 0u64..5u64 {
+        let wx: f64 = (base_wx + (gx * 4u64).to_i32()).to_f64()
+        for gz in 0u64..5u64 {
+            let wz: f64 = (base_wz + (gz * 4u64).to_i32()).to_f64()
+            let col_base: u64 = corner_index(gx, 0u64, gz)
+            let cy: u64 = 0u64
+            while cy + 4u64 <= NETHER_NOISE_CORNERS_Y {
+                let wy0: f64 = (cy * 4u64).to_f64()
+                let yv = std.simd.f64x4.from_array([wy0, wy0 + 4.0, wy0 + 8.0, wy0 + 12.0])
+                let low4 = std.simd.f64x4.to_array(router.terrain_low.sample_4y_simd(wx * 0.85, yv * std.simd.f64x4.splat(1.35), wz * 0.85))
+                let high4 = std.simd.f64x4.to_array(router.terrain_high.sample_4y_simd(wx * 1.4, yv * std.simd.f64x4.splat(1.7), wz * 1.4))
+                let cav4 = std.simd.f64x4.to_array(router.cave_noise.sample_4y_simd(wx * 0.5, yv * std.simd.f64x4.splat(0.75), wz * 0.5))
+                for lane in 0u64..4u64 {
+                    let wy: f64 = wy0 + (lane * 4u64).to_f64()
+                    let d: f64 = nether_vertical_bias(wy) + low4[lane] * 1.25 + high4[lane] * 0.55 + cav4[lane] * 0.65
+                    corners[col_base + cy + lane] = d
+                }
+                cy += 4u64
+            }
+            while cy < NETHER_NOISE_CORNERS_Y {
+                let wy: f64 = (cy * 4u64).to_f64()
+                let low: f64 = router.terrain_low.sample(wx * 0.85, wy * 1.35, wz * 0.85)
+                let high: f64 = router.terrain_high.sample(wx * 1.4, wy * 1.7, wz * 1.4)
+                let cav: f64 = router.cave_noise.sample(wx * 0.5, wy * 0.75, wz * 0.5)
+                corners[col_base + cy] = nether_vertical_bias(wy) + low * 1.25 + high * 0.55 + cav * 0.65
+                cy += 1u64
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. SIMD 4x4x4 Interpolation (`y = 0..127`) + Open Nether Roof (`y = 128..255`).
+    // -----------------------------------------------------------------------
+    let blocks = scratch.blocks.slice_mut(0u64, NETHER_VOLUME)
+    let cell_d = scratch.cell_densities.slice_mut(0u64, 64u64)
+    let corners_ro = scratch.noise.corners.view_of()
+    let col_biomes_ro = scratch.col_biomes.view_of()
+    let seed_i64: i64 = router.seed
+
+    // Fast-clear Nether roof sections `8..16` (`y = 128..255`).
+    for si in 8u64..NETHER_SECTIONS {
+        let base_s: u64 = si << 12u64
+        for k in 0u64..SECTION_VOLUME {
+            blocks[base_s + k] = BLOCK_AIR
+        }
+    }
+
+    for cell_y in 0u64..NETHER_NOISE_CELLS_Y {
+        let y0_rel: u64 = cell_y * 4u64
+        for cell_x in 0u64..4u64 {
+            let x0: u64 = cell_x * 4u64
+            for cell_z in 0u64..4u64 {
+                let z0: u64 = cell_z * 4u64
+                interpolate_cell_4x4x4_simd(corners_ro, cell_x, cell_y, cell_z, mut cell_d)
+
+                let di: u64 = 0u64
+                for dy in 0u64..4u64 {
+                    let y_rel: u64 = y0_rel + dy
+                    let wy: i32 = y_rel.to_i32()
+                    let sec_y_off: u64 = ((y_rel >> 4u64) << 12u64) | ((y_rel & 15u64) << 8u64)
+
+                    for dz in 0u64..4u64 {
+                        let lz: u64 = z0 + dz
+                        let row_off: u64 = sec_y_off | (lz << 4u64) | x0
+                        let col_row: u64 = lz * 16u64 + x0
+                        for dx in 0u64..4u64 {
+                            let dens: f64 = cell_d[di]
+                            di += 1u64
+                            let lx: u64 = x0 + dx
+                            let wx: i32 = base_wx + lx.to_i32()
+                            let wz: i32 = base_wz + lz.to_i32()
+                            let biome: u8 = col_biomes_ro[col_row + dx]
+
+                            let blk: u16 = if wy == 0i32 || wy == NETHER_LOGICAL_MAX_Y {
+                                BLOCK_BEDROCK
+                            } else if wy <= 4i32 {
+                                let thresh: u64 = wy.to_u64() * 204u64
+                                if pos_hash_10(seed_i64, wx, wy, wz) >= thresh { BLOCK_BEDROCK } else { BLOCK_NETHERRACK }
+                            } else if wy >= 123i32 {
+                                let thresh: u64 = (NETHER_LOGICAL_MAX_Y - wy).to_u64() * 204u64
+                                if pos_hash_10(seed_i64, wx, wy, wz) >= thresh { BLOCK_BEDROCK } else { BLOCK_NETHERRACK }
+                            } else if dens > 0.0 {
+                                if biome == BIOME_BASALT_DELTAS {
+                                    if (pos_hash_10(seed_i64, wx, wy, wz) & 3u64) == 0u64 {
+                                        BLOCK_BLACKSTONE
+                                    } else {
+                                        BLOCK_BASALT
+                                    }
+                                } else {
+                                    BLOCK_NETHERRACK
+                                }
+                            } else if wy <= NETHER_LAVA_LEVEL {
+                                BLOCK_LAVA
+                            } else {
+                                BLOCK_AIR
+                            }
+                            blocks[row_off + dx] = blk
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Biome Surface Rules (Nylium, Soul Sand/Soil, Basalt/Blackstone, Magma, Gravel).
+    // -----------------------------------------------------------------------
+    let surf_noise_ro = scratch.noise.col_surface_noise.view_of()
+    let surface_y = scratch.surface_y.slice_mut(0u64, 256u64)
+
+    for lz in 0u64..16u64 {
+        let wz: i32 = base_wz + lz.to_i32()
+        for lx in 0u64..16u64 {
+            let wx: i32 = base_wx + lx.to_i32()
+            let cidx: u64 = lz * 16u64 + lx
+            let biome: u8 = col_biomes_ro[cidx]
+            let sn: f64 = surf_noise_ro[cidx]
+            let best_floor_y: i32 = 32i32
+
+            for wy_u in 5u64..122u64 {
+                let idx: u64 = block_index(lx, wy_u, lz)
+                let b: u16 = blocks[idx]
+                if b != BLOCK_NETHERRACK && b != BLOCK_BASALT && b != BLOCK_BLACKSTONE {
+                    continue
+                }
+                let above: u16 = blocks[block_index(lx, wy_u + 1u64, lz)]
+                let below: u16 = blocks[block_index(lx, wy_u - 1u64, lz)]
+                let h: u64 = pos_hash_10(seed_i64, wx, wy_u.to_i32(), wz)
+
+                if above == BLOCK_AIR {
+                    if wy_u.to_i32() > 32i32 { best_floor_y = wy_u.to_i32() }
+                    if biome == BIOME_CRIMSON_FOREST {
+                        blocks[idx] = BLOCK_CRIMSON_NYLIUM
+                        if h < 55u64 {
+                            blocks[block_index(lx, wy_u + 1u64, lz)] = BLOCK_CRIMSON_FUNGUS
+                        }
+                    } else if biome == BIOME_WARPED_FOREST {
+                        blocks[idx] = BLOCK_WARPED_NYLIUM
+                        if h < 55u64 {
+                            blocks[block_index(lx, wy_u + 1u64, lz)] = BLOCK_WARPED_FUNGUS
+                        } else if h < 82u64 {
+                            blocks[block_index(lx, wy_u + 1u64, lz)] = BLOCK_TWISTING_VINES
+                        }
+                    } else if biome == BIOME_SOUL_SAND_VALLEY {
+                        blocks[idx] = if sn > 0.05 { BLOCK_SOUL_SOIL } else { BLOCK_SOUL_SAND }
+                        if wy_u > 6u64 && blocks[block_index(lx, wy_u - 1u64, lz)] == BLOCK_NETHERRACK {
+                            blocks[block_index(lx, wy_u - 1u64, lz)] = BLOCK_SOUL_SOIL
+                        }
+                        if blocks[idx] == BLOCK_SOUL_SOIL && h < 22u64 {
+                            blocks[block_index(lx, wy_u + 1u64, lz)] = BLOCK_SOUL_FIRE
+                        }
+                    } else if biome == BIOME_BASALT_DELTAS {
+                        if wy_u <= 34u64 && h < 350u64 {
+                            blocks[idx] = BLOCK_MAGMA_BLOCK
+                        } else if h < 450u64 {
+                            blocks[idx] = BLOCK_BLACKSTONE
+                        } else {
+                            blocks[idx] = BLOCK_BASALT
+                        }
+                    } else {
+                        // Nether Wastes: shoreline gravel/soul_sand + magma veins + rare fire.
+                        if wy_u >= 27u64 && wy_u <= 35u64 {
+                            if sn > 0.35 {
+                                blocks[idx] = BLOCK_GRAVEL
+                            } else if sn < -0.35 {
+                                blocks[idx] = BLOCK_SOUL_SAND
+                            } else if h < 210u64 {
+                                blocks[idx] = BLOCK_MAGMA_BLOCK
+                            }
+                        } else if h < 12u64 {
+                            blocks[block_index(lx, wy_u + 1u64, lz)] = BLOCK_FIRE
+                        }
+                    }
+                } else if below == BLOCK_AIR {
+                    if biome == BIOME_SOUL_SAND_VALLEY {
+                        blocks[idx] = if h < 400u64 { BLOCK_SOUL_SAND } else { BLOCK_SOUL_SOIL }
+                    } else if biome == BIOME_BASALT_DELTAS {
+                        blocks[idx] = BLOCK_BASALT
+                    }
+                }
+            }
+            surface_y[cidx] = best_floor_y.to_i16()
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Nether Features: Glowstone Clusters, Huge Crimson/Warped Fungi, Fossils, Ores.
+    // -----------------------------------------------------------------------
+    let feat_rng = router.random_factory.at(base_wx, 53i32, base_wz)
+    place_glowstone_clusters(mut blocks, mut feat_rng)
+
+    let center_b: u8 = col_biomes_ro[8u64 * 16u64 + 8u64]
+    if center_b == BIOME_CRIMSON_FOREST || center_b == BIOME_WARPED_FOREST {
+        let is_warped: bool = center_b == BIOME_WARPED_FOREST
+        for _ in 0u64..4u64 {
+            let lx: i32 = 2i32 + feat_rng.next_int_bound(12u32).to_i32()
+            let lz: i32 = 2i32 + feat_rng.next_int_bound(12u32).to_i32()
+            let fy: i32 = scratch.surface_y[lz.to_u64() * 16u64 + lx.to_u64()].to_i32()
+            if fy > 32i32 && fy < 110i32 {
+                let g: u16 = blocks[block_index(lx.to_u64(), fy.to_u64(), lz.to_u64())]
+                if g == BLOCK_CRIMSON_NYLIUM || g == BLOCK_WARPED_NYLIUM {
+                    place_huge_nether_fungus(mut blocks, mut feat_rng, lx, fy + 1i32, lz, is_warped)
+                }
+            }
+        }
+    } else if center_b == BIOME_SOUL_SAND_VALLEY && feat_rng.next_int_bound(4u32) == 0u32 {
+        // Small bone_block fossil rib arch.
+        let fx: i32 = 4i32 + feat_rng.next_int_bound(8u32).to_i32()
+        let fz: i32 = 4i32 + feat_rng.next_int_bound(8u32).to_i32()
+        let fy: i32 = scratch.surface_y[fz.to_u64() * 16u64 + fx.to_u64()].to_i32()
+        if fy > 33i32 && fy < 112i32 {
+            for k in 0i32..4i32 {
+                blocks[block_index(fx.to_u64(), (fy + k).to_u64(), fz.to_u64())] = BLOCK_BONE_BLOCK
+                blocks[block_index((fx + 3i32).to_u64(), (fy + k).to_u64(), fz.to_u64())] = BLOCK_BONE_BLOCK
+            }
+            for rx in 0i32..4i32 {
+                blocks[block_index((fx + rx).to_u64(), (fy + 4i32).to_u64(), fz.to_u64())] = BLOCK_BONE_BLOCK
+            }
+        }
+    }
+
+    place_nether_ores(mut blocks, mut feat_rng)
+
+    // -----------------------------------------------------------------------
+    // 6. BlockLight Propagation (Lava Sea, Glowstone, Shroomlight, Fire, Magma).
+    // -----------------------------------------------------------------------
+    compute_chunk_lighting(mut scratch)
+}
+
+/// Strict zero-allocation Nether chunk generation gate enforced via `@budget(max_heap_allocs: 0)`.
+@budget(max_heap_allocs: 0)
+pub fn generate_nether_chunk_into_zero_alloc(
+    router: NetherNoiseRouter,
+    chunk_x: i32,
+    chunk_z: i32,
+    mut scratch: ChunkScratch,
+) {
+    generate_nether_chunk_into(router, chunk_x, chunk_z, mut scratch)
+}

@@ -1,9 +1,11 @@
-/// Real Minecraft 1.21.1 Multi-Noise 6-Parameter Overworld Biome Climate & Classification.
+/// Real Minecraft 1.21.1 Multi-Noise 6-Parameter Overworld & Nether Biome Climate & Classification.
 ///
-/// Computes the 6 climate parameters (`temperature`, `humidity`, `continentalness`,
-/// `erosion`, `depth`, `weirdness`) plus `peaks_and_valleys(weirdness)` and maps them
-/// cleanly onto 15 authentic 1.21.1 Overworld biomes using `OverworldBiomeBuilder`
-/// climate parameter regions.
+/// Computes the 6 Overworld climate parameters (`temperature`, `humidity`, `continentalness`,
+/// `erosion`, `depth`, `weirdness`) plus `peaks_and_valleys(weirdness)` and maps them onto:
+/// - 15 authentic 1.21.1 Overworld surface biomes
+/// - 3 authentic 1.21.1 subterranean cave biomes (`dripstone_caves`, `lush_caves`, `deep_dark`)
+/// - 5 authentic 1.21.1 Nether biomes (`nether_wastes`, `crimson_forest`, `warped_forest`,
+///   `soul_sand_valley`, `basalt_deltas`) using exact Vanilla nearest-climate-point distance.
 namespace worldgen
 
 pub const BIOME_PLAINS: u8 = 0u8
@@ -22,7 +24,19 @@ pub const BIOME_STONY_PEAKS: u8 = 12u8
 pub const BIOME_BADLANDS: u8 = 13u8
 pub const BIOME_SWAMP: u8 = 14u8
 
-pub const BIOME_COUNT: u64 = 15u64
+// 1.21.1 Subterranean cave biomes
+pub const BIOME_DRIPSTONE_CAVES: u8 = 15u8
+pub const BIOME_LUSH_CAVES: u8 = 16u8
+pub const BIOME_DEEP_DARK: u8 = 17u8
+
+// 1.21.1 Nether biomes
+pub const BIOME_NETHER_WASTES: u8 = 18u8
+pub const BIOME_CRIMSON_FOREST: u8 = 19u8
+pub const BIOME_WARPED_FOREST: u8 = 20u8
+pub const BIOME_SOUL_SAND_VALLEY: u8 = 21u8
+pub const BIOME_BASALT_DELTAS: u8 = 22u8
+
+pub const BIOME_COUNT: u64 = 23u64
 
 /// Exact Minecraft 1.21.1 biome resource ID for Anvil `biomes.palette`.
 pub fn biome_name(id: u8) -> str {
@@ -42,6 +56,14 @@ pub fn biome_name(id: u8) -> str {
         12u8 => "minecraft:stony_peaks",
         13u8 => "minecraft:badlands",
         14u8 => "minecraft:swamp",
+        15u8 => "minecraft:dripstone_caves",
+        16u8 => "minecraft:lush_caves",
+        17u8 => "minecraft:deep_dark",
+        18u8 => "minecraft:nether_wastes",
+        19u8 => "minecraft:crimson_forest",
+        20u8 => "minecraft:warped_forest",
+        21u8 => "minecraft:soul_sand_valley",
+        22u8 => "minecraft:basalt_deltas",
         _ => "minecraft:plains",
     }
 }
@@ -68,8 +90,6 @@ pub fn peaks_and_valleys(weirdness: f64) -> f64 {
 /// Minecraft 1.21.1's `shift_x` / `shift_z` domain warping and vertical `depth`.
 @inline
 pub fn sample_climate(router: OverworldNoiseRouter, block_x: i32, block_y: i32, block_z: i32) -> ClimatePoint {
-    // Minecraft 1.21.1 samples climate in quarter-block coordinates (quart = block / 4),
-    // shifted by `minecraft:offset` * 4.0.
     let qx: f64 = block_x.to_f64() * 0.25
     let qz: f64 = block_z.to_f64() * 0.25
     let shift_x: f64 = router.shift.sample(qx, 0.0, qz) * 4.0
@@ -82,8 +102,6 @@ pub fn sample_climate(router: OverworldNoiseRouter, block_x: i32, block_y: i32, 
     let continentalness: f64 = router.continentalness.sample_2d(sx, sz)
     let erosion: f64 = router.erosion.sample_2d(sx, sz)
     let weirdness: f64 = router.ridge.sample_2d(sx, sz)
-
-    // Depth parameter: 0.0 at terrain surface (~y=64), positive underground, negative in sky.
     let depth: f64 = (64.0 - block_y.to_f64()) / 128.0
 
     ClimatePoint {
@@ -102,9 +120,6 @@ pub fn sample_climate(router: OverworldNoiseRouter, block_x: i32, block_y: i32, 
 pub fn evaluate_terrain_spline(c: f64, e: f64, w: f64) -> (f64, f64, f64) {
     let pv: f64 = peaks_and_valleys(w)
 
-    // Continentalness base elevation (in blocks relative to sea level y=63):
-    // Deep ocean (-0.455) -> y ~ 24, Ocean (-0.19) -> y ~ 46, Coast (-0.11) -> y ~ 64,
-    // Near inland (0.03) -> y ~ 72, Mid/Far inland (0.3..0.8) -> y ~ 82..118.
     let base_height: f64 = if c < -0.455 {
         let t: f64 = std.f64.clamp((c + 1.0) / 0.545, 0.0, 1.0)
         18.0 + t * 14.0
@@ -125,8 +140,6 @@ pub fn evaluate_terrain_spline(c: f64, e: f64, w: f64) -> (f64, f64, f64) {
         88.0 + t * 28.0
     }
 
-    // Erosion modulation: low erosion (`e < -0.22`) builds high plateaus & peaks;
-    // high erosion (`e > 0.45`) flattens terrain toward sea level (swamps / plains).
     let erosion_scale: f64 = if e < -0.375 {
         1.65
     } else if e < -0.2225 {
@@ -139,17 +152,14 @@ pub fn evaluate_terrain_spline(c: f64, e: f64, w: f64) -> (f64, f64, f64) {
         0.22
     }
 
-    // Peaks & Valleys ridge contribution on land (`c > -0.15`):
     let land_blend: f64 = std.f64.clamp((c + 0.19) / 0.14, 0.0, 1.0)
     let ridge_lift: f64 = if pv > 0.0 {
         pv * pv * 56.0 * erosion_scale * land_blend
     } else {
-        // River valley carving when `pv` dips near `-1.0` (`|weirdness| < 0.05`).
         let valley: f64 = std.f64.clamp((-pv - 0.72) / 0.28, 0.0, 1.0)
         -valley * 18.0 * land_blend
     }
 
-    // Extra mountain ridge lift for low-erosion inland peaks (stony_peaks / windswept_hills).
     let mountain_boost: f64 = if c > -0.05 && e < -0.15 && pv > 0.35 {
         let m: f64 = ((pv - 0.35) / 0.65) * ((-e - 0.15) / 0.85)
         std.f64.clamp(m, 0.0, 1.2) * 72.0
@@ -159,7 +169,6 @@ pub fn evaluate_terrain_spline(c: f64, e: f64, w: f64) -> (f64, f64, f64) {
 
     let target_y: f64 = base_height + ridge_lift + mountain_boost
 
-    // Squash factor controls steepness of 3D density overhang/cliff variation.
     let factor: f64 = if c < -0.19 {
         3.2
     } else if e > 0.45 {
@@ -170,7 +179,6 @@ pub fn evaluate_terrain_spline(c: f64, e: f64, w: f64) -> (f64, f64, f64) {
         2.3
     }
 
-    // Jaggedness active on high inland peaks.
     let jaggedness: f64 = if c > 0.0 && e < -0.15 && pv > 0.40 {
         std.f64.clamp((pv - 0.40) * 1.6, 0.0, 1.0) * 14.0
     } else {
@@ -181,7 +189,7 @@ pub fn evaluate_terrain_spline(c: f64, e: f64, w: f64) -> (f64, f64, f64) {
 }
 
 /// Classifies a 6-parameter Overworld [[ClimatePoint]] into one of the 15 authentic 1.21.1
-/// Overworld biomes following Minecraft's `OverworldBiomeBuilder` climate partition.
+/// Overworld surface biomes following Minecraft's `OverworldBiomeBuilder` climate partition.
 @inline
 pub fn classify_biome(pt: ClimatePoint) -> u8 {
     let t: f64 = pt.temperature
@@ -198,7 +206,7 @@ pub fn classify_biome(pt: ClimatePoint) -> u8 {
         return BIOME_OCEAN
     }
 
-    // 2. Rivers: narrow valley ribbons (`pv < -0.82` -> `|weirdness| < ~0.06`) on non-mountain land
+    // 2. Rivers: narrow valley ribbons (`pv < -0.82`) on non-mountain land
     if pv < -0.82 && e > -0.2225 {
         return BIOME_RIVER
     }
@@ -222,7 +230,6 @@ pub fn classify_biome(pt: ClimatePoint) -> u8 {
     // 5. Hot climate band (`t >= 0.35`) -> desert, badlands, savanna, jungle
     if t >= 0.35 {
         if h < -0.15 {
-            // Badlands on inland plateaus / lower erosion; desert elsewhere
             if c > 0.12 && e < 0.10 {
                 return BIOME_BADLANDS
             }
@@ -272,4 +279,70 @@ pub fn classify_biome(pt: ClimatePoint) -> u8 {
     } else {
         BIOME_FOREST
     }
+}
+
+/// Classifies a 3D Overworld climate point at altitude `world_y`, resolving authentic 1.21.1
+/// subterranean cave biomes (`deep_dark`, `dripstone_caves`, `lush_caves`) at depth while
+/// preserving `surface_biome` above underground depths.
+@inline
+pub fn classify_biome_3d(pt: ClimatePoint, world_y: i32, surface_biome: u8) -> u8 {
+    // Deep Dark: deep subterranean layer (`y <= -16`) beneath low-erosion inland terrain.
+    if world_y <= -16i32 && pt.erosion < -0.18 && pt.continentalness > -0.15 {
+        return BIOME_DEEP_DARK
+    }
+    // Underground cave biome band (`y <= 44`, below sea level & terrain crust).
+    if world_y <= 44i32 {
+        // Lush Caves: high-humidity subterranean pockets (matching Vanilla `humidity` band).
+        if pt.humidity > 0.28 {
+            return BIOME_LUSH_CAVES
+        }
+        // Dripstone Caves: high-continentalness inland caverns (matching Vanilla `continentalness` band).
+        if pt.continentalness > 0.18 {
+            return BIOME_DRIPSTONE_CAVES
+        }
+    }
+    surface_biome
+}
+
+/// Classifies a Nether `(temperature, humidity)` climate sample into one of the 5 authentic
+/// Minecraft 1.21.1 Nether biomes using exact Vanilla `MultiNoiseBiomeSourceParameterList.Preset.NETHER`
+/// target coordinates and squared-distance offsets.
+@inline
+pub fn classify_nether_biome(temperature: f64, humidity: f64) -> u8 {
+    // 1. minecraft:nether_wastes: (t=0.0, h=0.0, offset=0.0)
+    let best_id: u8 = BIOME_NETHER_WASTES
+    let best_d2: f64 = temperature * temperature + humidity * humidity
+
+    // 2. minecraft:soul_sand_valley: (t=0.0, h=-0.5, offset=0.0)
+    let dh_ssv: f64 = humidity + 0.5
+    let d2_ssv: f64 = temperature * temperature + dh_ssv * dh_ssv
+    if d2_ssv < best_d2 {
+        best_d2 = d2_ssv
+        best_id = BIOME_SOUL_SAND_VALLEY
+    }
+
+    // 3. minecraft:crimson_forest: (t=0.4, h=0.0, offset=0.0)
+    let dt_cf: f64 = temperature - 0.4
+    let d2_cf: f64 = dt_cf * dt_cf + humidity * humidity
+    if d2_cf < best_d2 {
+        best_d2 = d2_cf
+        best_id = BIOME_CRIMSON_FOREST
+    }
+
+    // 4. minecraft:warped_forest: (t=0.0, h=0.5, offset=0.375)
+    let dh_wf: f64 = humidity - 0.5
+    let d2_wf: f64 = temperature * temperature + dh_wf * dh_wf + (0.375 * 0.375)
+    if d2_wf < best_d2 {
+        best_d2 = d2_wf
+        best_id = BIOME_WARPED_FOREST
+    }
+
+    // 5. minecraft:basalt_deltas: (t=-0.5, h=0.0, offset=0.175)
+    let dt_bd: f64 = temperature + 0.5
+    let d2_bd: f64 = dt_bd * dt_bd + humidity * humidity + (0.175 * 0.175)
+    if d2_bd < best_d2 {
+        best_id = BIOME_BASALT_DELTAS
+    }
+
+    best_id
 }

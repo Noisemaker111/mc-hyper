@@ -1,9 +1,11 @@
 /// Authentic Minecraft 1.21.1 Overworld 3D Density Function Terrain, Caves, Aquifers,
-/// Bedrock/Deepslate Transition, Biome Surface Rules, Ore Veins, and Trees.
+/// Bedrock/Deepslate Transition, Biome Surface Rules, Ore Veins, Trees, Subterranean Biomes,
+/// Multi-Chunk Structures, and Sky/Block Lighting.
 ///
 /// Outputs exact Minecraft 1.21.1 protocol 767 default block state IDs (`16x384x16` =
-/// `24 * 4,096 = 98,304` blocks, `y = -64..=319`, sea level `y = 63`) and `4x4x4` biome
-/// cells (`24 * 64 = 1,536` entries) with ZERO hot-loop heap allocations via `ChunkScratch`.
+/// `24 * 4,096 = 98,304` blocks, `y = -64..=319`, sea level `y = 63`), `4x4x4` 3D biome
+/// cells (`24 * 64 = 1,536` entries), `SkyLight`/`BlockLight` arrays, and `block_entities`
+/// with ZERO hot-loop heap allocations via `ChunkScratch`.
 namespace worldgen
 
 pub const CHUNK_MIN_Y: i32 = -64i32
@@ -14,15 +16,70 @@ pub const SECTION_VOLUME: u64 = 4096u64
 pub const CHUNK_VOLUME: u64 = 98_304u64
 pub const BIOME_SECTION_VOLUME: u64 = 64u64
 pub const CHUNK_BIOME_VOLUME: u64 = 1536u64
+pub const LIGHT_NIBBLE_BYTES: u64 = 2048u64
+pub const LIGHT_QUEUE_CAP: u64 = 131_072u64
+pub const LIGHT_QUEUE_MASK: u64 = 131_071u64
+pub const MAX_CHUNK_BLOCK_ENTITIES: u64 = 64u64
 pub const SEA_LEVEL: i32 = 63i32
 pub const LAVA_LEVEL: i32 = -54i32
 pub const DATA_VERSION_1_21_1: i32 = 3955i32
 
-// Exact Minecraft 1.21.1 protocol 767 default block state IDs (matching `mc_world`).
+// Block entity kind IDs (stack-only Copy metadata for zero-alloc chunk generation).
+pub const BE_CHEST: u8 = 1u8
+pub const BE_FURNACE: u8 = 2u8
+pub const BE_BELL: u8 = 3u8
+
+// Loot table IDs for generated chest block entities.
+pub const LOOT_NONE: u8 = 0u8
+pub const LOOT_VILLAGE_PLAINS: u8 = 1u8
+pub const LOOT_RUINED_PORTAL: u8 = 2u8
+pub const LOOT_DESERT_PYRAMID: u8 = 3u8
+pub const LOOT_PILLAGER_OUTPOST: u8 = 4u8
+
+/// Maps a [[ChunkBlockEntity]] kind ID to its exact Minecraft 1.21.1 block entity ID.
+pub fn block_entity_id_name(kind: u8) -> str {
+    match kind {
+        1u8 => "minecraft:chest",
+        2u8 => "minecraft:furnace",
+        3u8 => "minecraft:bell",
+        _ => "minecraft:chest",
+    }
+}
+
+/// Maps a loot table ID to its exact Minecraft 1.21.1 loot table resource string.
+pub fn loot_table_name(id: u8) -> str {
+    match id {
+        1u8 => "minecraft:chests/village/village_plains_house",
+        2u8 => "minecraft:chests/ruined_portal",
+        3u8 => "minecraft:chests/desert_pyramid",
+        4u8 => "minecraft:chests/pillager_outpost",
+        _ => "",
+    }
+}
+
+/// Stack-only block entity descriptor emitted during zero-alloc chunk generation.
+@derive(Copy, Eq, Show)
+pub struct ChunkBlockEntity {
+    pub kind: u8
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub loot_table_id: u8
+    pub loot_seed: i64
+}
+
+// ---------------------------------------------------------------------------
+// Exact Minecraft 1.21.1 Protocol 767 Default Block State IDs
+// ---------------------------------------------------------------------------
 pub const BLOCK_AIR: u16 = 0u16
 pub const BLOCK_STONE: u16 = 1u16
 pub const BLOCK_GRASS_BLOCK: u16 = 9u16
 pub const BLOCK_DIRT: u16 = 10u16
+pub const BLOCK_COBBLESTONE: u16 = 14u16
+pub const BLOCK_OAK_PLANKS: u16 = 15u16
+pub const BLOCK_SPRUCE_PLANKS: u16 = 16u16
+pub const BLOCK_BIRCH_PLANKS: u16 = 17u16
+pub const BLOCK_DARK_OAK_PLANKS: u16 = 21u16
 pub const BLOCK_BEDROCK: u16 = 79u16
 pub const BLOCK_WATER: u16 = 80u16
 pub const BLOCK_LAVA: u16 = 96u16
@@ -35,11 +92,13 @@ pub const BLOCK_IRON_ORE: u16 = 125u16
 pub const BLOCK_DEEPSLATE_IRON_ORE: u16 = 126u16
 pub const BLOCK_COAL_ORE: u16 = 127u16
 pub const BLOCK_DEEPSLATE_COAL_ORE: u16 = 128u16
+pub const BLOCK_NETHER_GOLD_ORE: u16 = 129u16
 pub const BLOCK_OAK_LOG: u16 = 131u16
 pub const BLOCK_SPRUCE_LOG: u16 = 134u16
 pub const BLOCK_BIRCH_LOG: u16 = 137u16
 pub const BLOCK_JUNGLE_LOG: u16 = 140u16
 pub const BLOCK_ACACIA_LOG: u16 = 143u16
+pub const BLOCK_DARK_OAK_LOG: u16 = 149u16
 pub const BLOCK_OAK_LEAVES: u16 = 264u16
 pub const BLOCK_SPRUCE_LEAVES: u16 = 292u16
 pub const BLOCK_BIRCH_LEAVES: u16 = 320u16
@@ -48,29 +107,102 @@ pub const BLOCK_ACACIA_LEAVES: u16 = 376u16
 pub const BLOCK_LAPIS_ORE: u16 = 520u16
 pub const BLOCK_DEEPSLATE_LAPIS_ORE: u16 = 521u16
 pub const BLOCK_SANDSTONE: u16 = 535u16
+pub const BLOCK_CHISELED_SANDSTONE: u16 = 536u16
+pub const BLOCK_CUT_SANDSTONE: u16 = 537u16
 pub const BLOCK_SHORT_GRASS: u16 = 2005u16
 pub const BLOCK_DANDELION: u16 = 2075u16
 pub const BLOCK_POPPY: u16 = 2077u16
+pub const BLOCK_GOLD_BLOCK: u16 = 2091u16
+pub const BLOCK_TNT: u16 = 2095u16
+pub const BLOCK_MOSSY_COBBLESTONE: u16 = 2353u16
+pub const BLOCK_OBSIDIAN: u16 = 2354u16
+pub const BLOCK_TORCH: u16 = 2355u16
+pub const BLOCK_FIRE: u16 = 2391u16
+pub const BLOCK_SOUL_FIRE: u16 = 2872u16
+pub const BLOCK_OAK_STAIRS: u16 = 2885u16
+pub const BLOCK_CHEST: u16 = 2955u16
 pub const BLOCK_DIAMOND_ORE: u16 = 4274u16
 pub const BLOCK_DEEPSLATE_DIAMOND_ORE: u16 = 4275u16
+pub const BLOCK_CRAFTING_TABLE: u16 = 4277u16
+pub const BLOCK_WHEAT: u16 = 4278u16
+pub const BLOCK_FARMLAND: u16 = 4286u16
+pub const BLOCK_FURNACE: u16 = 4295u16
+pub const BLOCK_OAK_DOOR: u16 = 4601u16
+pub const BLOCK_STONE_PRESSURE_PLATE: u16 = 5651u16
 pub const BLOCK_REDSTONE_ORE: u16 = 5735u16
 pub const BLOCK_DEEPSLATE_REDSTONE_ORE: u16 = 5737u16
 pub const BLOCK_SNOW: u16 = 5772u16
 pub const BLOCK_ICE: u16 = 5780u16
 pub const BLOCK_SNOW_BLOCK: u16 = 5781u16
 pub const BLOCK_CLAY: u16 = 5798u16
+pub const BLOCK_OAK_FENCE: u16 = 5848u16
+pub const BLOCK_NETHERRACK: u16 = 5849u16
+pub const BLOCK_SOUL_SAND: u16 = 5850u16
+pub const BLOCK_SOUL_SOIL: u16 = 5851u16
+pub const BLOCK_BASALT: u16 = 5853u16
+pub const BLOCK_SOUL_TORCH: u16 = 5858u16
+pub const BLOCK_GLOWSTONE: u16 = 5863u16
+pub const BLOCK_STONE_BRICKS: u16 = 6537u16
+pub const BLOCK_CRACKED_STONE_BRICKS: u16 = 6539u16
+pub const BLOCK_IRON_BARS: u16 = 6772u16
+pub const BLOCK_GLASS_PANE: u16 = 6810u16
+pub const BLOCK_CARROTS: u16 = 8595u16
+pub const BLOCK_NETHER_QUARTZ_ORE: u16 = 9224u16
 pub const BLOCK_WHITE_TERRACOTTA: u16 = 9356u16
 pub const BLOCK_ORANGE_TERRACOTTA: u16 = 9357u16
 pub const BLOCK_YELLOW_TERRACOTTA: u16 = 9360u16
+pub const BLOCK_BLUE_TERRACOTTA: u16 = 9367u16
 pub const BLOCK_BROWN_TERRACOTTA: u16 = 9368u16
 pub const BLOCK_RED_TERRACOTTA: u16 = 9370u16
+pub const BLOCK_HAY_BLOCK: u16 = 10726u16
 pub const BLOCK_TERRACOTTA: u16 = 10744u16
 pub const BLOCK_RED_SANDSTONE: u16 = 11079u16
+pub const BLOCK_SMOOTH_SANDSTONE: u16 = 11307u16
+pub const BLOCK_DARK_OAK_FENCE: u16 = 11757u16
+pub const BLOCK_DIRT_PATH: u16 = 12513u16
+pub const BLOCK_MAGMA_BLOCK: u16 = 12543u16
+pub const BLOCK_NETHER_WART_BLOCK: u16 = 12544u16
+pub const BLOCK_BONE_BLOCK: u16 = 12547u16
 pub const BLOCK_CAVE_AIR: u16 = 12959u16
+pub const BLOCK_BELL: u16 = 18472u16
+pub const BLOCK_LANTERN: u16 = 18506u16
+pub const BLOCK_WARPED_STEM: u16 = 18580u16
+pub const BLOCK_WARPED_NYLIUM: u16 = 18591u16
+pub const BLOCK_WARPED_FUNGUS: u16 = 18592u16
+pub const BLOCK_WARPED_WART_BLOCK: u16 = 18593u16
+pub const BLOCK_CRIMSON_STEM: u16 = 18597u16
+pub const BLOCK_CRIMSON_NYLIUM: u16 = 18608u16
+pub const BLOCK_CRIMSON_FUNGUS: u16 = 18609u16
+pub const BLOCK_SHROOMLIGHT: u16 = 18610u16
+pub const BLOCK_WEEPING_VINES: u16 = 18611u16
+pub const BLOCK_TWISTING_VINES: u16 = 18638u16
+pub const BLOCK_ANCIENT_DEBRIS: u16 = 19448u16
+pub const BLOCK_CRYING_OBSIDIAN: u16 = 19449u16
+pub const BLOCK_BLACKSTONE: u16 = 19460u16
+pub const BLOCK_AMETHYST_BLOCK: u16 = 21031u16
+pub const BLOCK_BUDDING_AMETHYST: u16 = 21032u16
+pub const BLOCK_AMETHYST_CLUSTER: u16 = 21042u16
 pub const BLOCK_CALCITE: u16 = 22316u16
+pub const BLOCK_SCULK_SENSOR: u16 = 22320u16
+pub const BLOCK_SCULK: u16 = 22799u16
+pub const BLOCK_SCULK_VEIN: u16 = 22927u16
+pub const BLOCK_SCULK_CATALYST: u16 = 22929u16
+pub const BLOCK_SCULK_SHRIEKER: u16 = 22937u16
 pub const BLOCK_COPPER_ORE: u16 = 22942u16
 pub const BLOCK_DEEPSLATE_COPPER_ORE: u16 = 22943u16
+pub const BLOCK_POINTED_DRIPSTONE: u16 = 24753u16
+pub const BLOCK_DRIPSTONE_BLOCK: u16 = 24768u16
+pub const BLOCK_CAVE_VINES: u16 = 24770u16
+pub const BLOCK_CAVE_VINES_PLANT: u16 = 24822u16
+pub const BLOCK_SPORE_BLOSSOM: u16 = 24823u16
+pub const BLOCK_AZALEA: u16 = 24824u16
+pub const BLOCK_FLOWERING_AZALEA: u16 = 24825u16
+pub const BLOCK_MOSS_CARPET: u16 = 24826u16
+pub const BLOCK_MOSS_BLOCK: u16 = 24843u16
+pub const BLOCK_BIG_DRIPLEAF: u16 = 24845u16
+pub const BLOCK_ROOTED_DIRT: u16 = 24902u16
 pub const BLOCK_DEEPSLATE: u16 = 24905u16
+pub const BLOCK_SMOOTH_BASALT: u16 = 26557u16
 
 /// Maps any Minecraft 1.21.1 block state ID emitted by `blood-worldgen` to its exact
 /// `"minecraft:..."` resource name for Anvil NBT encoding.
@@ -80,6 +212,11 @@ pub fn state_id_to_block_name(state_id: u16) -> str {
         1u16 => "minecraft:stone",
         9u16 => "minecraft:grass_block",
         10u16 => "minecraft:dirt",
+        14u16 => "minecraft:cobblestone",
+        15u16 => "minecraft:oak_planks",
+        16u16 => "minecraft:spruce_planks",
+        17u16 => "minecraft:birch_planks",
+        21u16 => "minecraft:dark_oak_planks",
         79u16 => "minecraft:bedrock",
         80u16 => "minecraft:water",
         96u16 => "minecraft:lava",
@@ -92,11 +229,13 @@ pub fn state_id_to_block_name(state_id: u16) -> str {
         126u16 => "minecraft:deepslate_iron_ore",
         127u16 => "minecraft:coal_ore",
         128u16 => "minecraft:deepslate_coal_ore",
+        129u16 => "minecraft:nether_gold_ore",
         131u16 => "minecraft:oak_log",
         134u16 => "minecraft:spruce_log",
         137u16 => "minecraft:birch_log",
         140u16 => "minecraft:jungle_log",
         143u16 => "minecraft:acacia_log",
+        149u16 => "minecraft:dark_oak_log",
         264u16 => "minecraft:oak_leaves",
         292u16 => "minecraft:spruce_leaves",
         320u16 => "minecraft:birch_leaves",
@@ -105,29 +244,102 @@ pub fn state_id_to_block_name(state_id: u16) -> str {
         520u16 => "minecraft:lapis_ore",
         521u16 => "minecraft:deepslate_lapis_ore",
         535u16 => "minecraft:sandstone",
+        536u16 => "minecraft:chiseled_sandstone",
+        537u16 => "minecraft:cut_sandstone",
         2005u16 => "minecraft:short_grass",
         2075u16 => "minecraft:dandelion",
         2077u16 => "minecraft:poppy",
+        2091u16 => "minecraft:gold_block",
+        2095u16 => "minecraft:tnt",
+        2353u16 => "minecraft:mossy_cobblestone",
+        2354u16 => "minecraft:obsidian",
+        2355u16 => "minecraft:torch",
+        2391u16 => "minecraft:fire",
+        2872u16 => "minecraft:soul_fire",
+        2885u16 => "minecraft:oak_stairs",
+        2955u16 => "minecraft:chest",
         4274u16 => "minecraft:diamond_ore",
         4275u16 => "minecraft:deepslate_diamond_ore",
+        4277u16 => "minecraft:crafting_table",
+        4278u16 => "minecraft:wheat",
+        4286u16 => "minecraft:farmland",
+        4295u16 => "minecraft:furnace",
+        4601u16 => "minecraft:oak_door",
+        5651u16 => "minecraft:stone_pressure_plate",
         5735u16 => "minecraft:redstone_ore",
         5737u16 => "minecraft:deepslate_redstone_ore",
         5772u16 => "minecraft:snow",
         5780u16 => "minecraft:ice",
         5781u16 => "minecraft:snow_block",
         5798u16 => "minecraft:clay",
+        5848u16 => "minecraft:oak_fence",
+        5849u16 => "minecraft:netherrack",
+        5850u16 => "minecraft:soul_sand",
+        5851u16 => "minecraft:soul_soil",
+        5853u16 => "minecraft:basalt",
+        5858u16 => "minecraft:soul_torch",
+        5863u16 => "minecraft:glowstone",
+        6537u16 => "minecraft:stone_bricks",
+        6539u16 => "minecraft:cracked_stone_bricks",
+        6772u16 => "minecraft:iron_bars",
+        6810u16 => "minecraft:glass_pane",
+        8595u16 => "minecraft:carrots",
+        9224u16 => "minecraft:nether_quartz_ore",
         9356u16 => "minecraft:white_terracotta",
         9357u16 => "minecraft:orange_terracotta",
         9360u16 => "minecraft:yellow_terracotta",
+        9367u16 => "minecraft:blue_terracotta",
         9368u16 => "minecraft:brown_terracotta",
         9370u16 => "minecraft:red_terracotta",
+        10726u16 => "minecraft:hay_block",
         10744u16 => "minecraft:terracotta",
         11079u16 => "minecraft:red_sandstone",
+        11307u16 => "minecraft:smooth_sandstone",
+        11757u16 => "minecraft:dark_oak_fence",
+        12513u16 => "minecraft:dirt_path",
+        12543u16 => "minecraft:magma_block",
+        12544u16 => "minecraft:nether_wart_block",
+        12547u16 => "minecraft:bone_block",
         12959u16 => "minecraft:cave_air",
+        18472u16 => "minecraft:bell",
+        18506u16 => "minecraft:lantern",
+        18580u16 => "minecraft:warped_stem",
+        18591u16 => "minecraft:warped_nylium",
+        18592u16 => "minecraft:warped_fungus",
+        18593u16 => "minecraft:warped_wart_block",
+        18597u16 => "minecraft:crimson_stem",
+        18608u16 => "minecraft:crimson_nylium",
+        18609u16 => "minecraft:crimson_fungus",
+        18610u16 => "minecraft:shroomlight",
+        18611u16 => "minecraft:weeping_vines",
+        18638u16 => "minecraft:twisting_vines",
+        19448u16 => "minecraft:ancient_debris",
+        19449u16 => "minecraft:crying_obsidian",
+        19460u16 => "minecraft:blackstone",
+        21031u16 => "minecraft:amethyst_block",
+        21032u16 => "minecraft:budding_amethyst",
+        21042u16 => "minecraft:amethyst_cluster",
         22316u16 => "minecraft:calcite",
+        22320u16 => "minecraft:sculk_sensor",
+        22799u16 => "minecraft:sculk",
+        22927u16 => "minecraft:sculk_vein",
+        22929u16 => "minecraft:sculk_catalyst",
+        22937u16 => "minecraft:sculk_shrieker",
         22942u16 => "minecraft:copper_ore",
         22943u16 => "minecraft:deepslate_copper_ore",
+        24753u16 => "minecraft:pointed_dripstone",
+        24768u16 => "minecraft:dripstone_block",
+        24770u16 => "minecraft:cave_vines",
+        24822u16 => "minecraft:cave_vines_plant",
+        24823u16 => "minecraft:spore_blossom",
+        24824u16 => "minecraft:azalea",
+        24825u16 => "minecraft:flowering_azalea",
+        24826u16 => "minecraft:moss_carpet",
+        24843u16 => "minecraft:moss_block",
+        24845u16 => "minecraft:big_dripleaf",
+        24902u16 => "minecraft:rooted_dirt",
         24905u16 => "minecraft:deepslate",
+        26557u16 => "minecraft:smooth_basalt",
         _ => "minecraft:stone",
     }
 }
@@ -149,6 +361,19 @@ pub fn is_motion_blocking(id: u16) -> bool {
         && id != BLOCK_SHORT_GRASS
         && id != BLOCK_DANDELION
         && id != BLOCK_POPPY
+        && id != BLOCK_WHEAT
+        && id != BLOCK_CARROTS
+        && id != BLOCK_TORCH
+        && id != BLOCK_SOUL_TORCH
+        && id != BLOCK_FIRE
+        && id != BLOCK_SOUL_FIRE
+        && id != BLOCK_CRIMSON_FUNGUS
+        && id != BLOCK_WARPED_FUNGUS
+        && id != BLOCK_WEEPING_VINES
+        && id != BLOCK_TWISTING_VINES
+        && id != BLOCK_CAVE_VINES
+        && id != BLOCK_CAVE_VINES_PLANT
+        && id != BLOCK_SCULK_VEIN
 }
 
 @inline(always)
@@ -157,7 +382,7 @@ pub fn is_ocean_floor_solid(id: u16) -> bool {
 }
 
 /// Linear block index inside `ChunkScratch.blocks` (section-major YZX layout matching Anvil):
-/// `si = (y + 64) >> 4`, `ly = (y + 64) & 15`, `idx = (si << 12) | (ly << 8) | (lz << 4) | lx`.
+/// `si = y_rel >> 4`, `ly = y_rel & 15`, `idx = (si << 12) | (ly << 8) | (lz << 4) | lx`.
 @inline(always)
 pub fn block_index(lx: u64, y_rel: u64, lz: u64) -> u64 {
     let si: u64 = y_rel >> 4u64
@@ -165,7 +390,7 @@ pub fn block_index(lx: u64, y_rel: u64, lz: u64) -> u64 {
     (si << 12u64) | (ly << 8u64) | (lz << 4u64) | lx
 }
 
-/// Linear biome cell index inside `ChunkScratch.biomes` (`24 * 64 = 1,536`):
+/// Linear biome cell index inside `ChunkScratch.biomes`:
 /// `si = by_total >> 2`, `by = by_total & 3`, `idx = (si << 6) | (by << 4) | (bz << 2) | bx`.
 @inline(always)
 pub fn biome_index(bx: u64, by_total: u64, bz: u64) -> u64 {
@@ -174,14 +399,20 @@ pub fn biome_index(bx: u64, by_total: u64, bz: u64) -> u64 {
     (si << 6u64) | (by << 4u64) | (bz << 2u64) | bx
 }
 
-/// Pre-allocated per-worker chunk generation workspace.
+/// Pre-allocated per-worker chunk generation workspace shared by Overworld and Nether generators.
 /// Reused across any number of chunks with **0 hot-loop heap allocations**.
 pub struct ChunkScratch {
     pub chunk_x: i32
     pub chunk_z: i32
-    /// `98,304` block state IDs (24 sections x 4,096 blocks, section-major YZX).
+    /// Minimum world Y of the current dimension (`-64` Overworld, `0` Nether).
+    pub min_y: i32
+    /// Active section count (`24` Overworld, `16` Nether).
+    pub section_count: u64
+    /// Whether this dimension has sky light (`true` Overworld, `false` Nether).
+    pub has_sky_light: bool
+    /// Up to `98,304` block state IDs (`section_count * 4,096` active, section-major YZX).
     pub blocks: Vec<u16>
-    /// `1,536` biome IDs (24 sections x 64 biome cells, section-major YZX).
+    /// Up to `1,536` biome IDs (`section_count * 64` active, section-major YZX).
     pub biomes: Vec<u8>
     /// `256` column surface biome IDs (`lz * 16 + lx`).
     pub col_biomes: Vec<u8>
@@ -191,25 +422,48 @@ pub struct ChunkScratch {
     pub cell_densities: Vec<f64>
     /// Reusable noise corner & column scratch.
     pub noise: NoiseScratch
+    /// Per-voxel sky light `0..=15` (same YZX layout as `blocks`).
+    pub sky_light: Vec<u8>
+    /// Per-voxel block light `0..=15` (same YZX layout as `blocks`).
+    pub block_light: Vec<u8>
+    /// Pre-allocated BFS ring queue for zero-alloc sky & block light flood-fill.
+    pub light_queue: Vec<u32>
+    /// Pre-allocated block entity buffer (capacity `64`, cleared per chunk, 0 hot allocs).
+    pub block_entities: Vec<ChunkBlockEntity>
 }
 
 pub fn ChunkScratch.new() -> ChunkScratch {
     ChunkScratch {
         chunk_x: 0i32,
         chunk_z: 0i32,
+        min_y: CHUNK_MIN_Y,
+        section_count: SECTIONS_PER_CHUNK,
+        has_sky_light: true,
         blocks: Vec.filled<u16>(CHUNK_VOLUME, BLOCK_AIR),
         biomes: Vec.filled<u8>(CHUNK_BIOME_VOLUME, BIOME_PLAINS),
         col_biomes: Vec.filled<u8>(256u64, BIOME_PLAINS),
         surface_y: Vec.filled<i16>(256u64, 0i16),
         cell_densities: Vec.filled<f64>(64u64, 0.0),
         noise: NoiseScratch.new(),
+        sky_light: Vec.filled<u8>(CHUNK_VOLUME, 0u8),
+        block_light: Vec.filled<u8>(CHUNK_VOLUME, 0u8),
+        light_queue: Vec.filled<u32>(LIGHT_QUEUE_CAP, 0u32),
+        block_entities: Vec.with_capacity<ChunkBlockEntity>(MAX_CHUNK_BLOCK_ENTITIES),
+    }
+}
+
+/// Appends a block entity to `scratch.block_entities` without ever reallocating past `MAX_CHUNK_BLOCK_ENTITIES`.
+@inline
+pub fn push_block_entity(mut scratch: ChunkScratch, be: ChunkBlockEntity) {
+    if scratch.block_entities.len() < MAX_CHUNK_BLOCK_ENTITIES {
+        scratch.block_entities.push(be)
     }
 }
 
 /// Deterministic fast positional hash in `[0, 1023]` for bedrock/deepslate gradients & surface jitter.
 @inline(always)
 @overflow(wrap)
-priv fn pos_hash_10(seed: i64, x: i32, y: i32, z: i32) -> u64 {
+pub fn pos_hash_10(seed: i64, x: i32, y: i32, z: i32) -> u64 {
     let h: u64 = mth_get_seed(x, y, z).to_u64() ^ seed.to_u64()
     let m: u64 = mix_stafford_13(h)
     m & 1023u64
@@ -227,25 +481,20 @@ priv fn eval_density_corner(
     factor: f64,
     jaggedness: f64,
 ) -> f64 {
-    // Solid bedrock floor bottom clamp.
     if wy <= -60.0 {
         return 4.0
     }
-    // Pure sky fast path: well above maximum mountain + jaggedness displacement.
     if wy > target_y + 42.0 {
         return -4.0
     }
-    // Ceiling slide at top of world (`y = 256..319`).
     let ceiling_slide: f64 = if wy > 256.0 {
         (wy - 256.0) / 16.0
     } else {
         0.0
     }
 
-    // Base vertical gradient: positive below `target_y`, negative above.
     let base_grad: f64 = (target_y - wy) * (0.045 * factor)
 
-    // 3D terrain shaping noise active around surface & mountain cliff band.
     let terrain_3d: f64 = if wy >= target_y - 36.0 && wy <= target_y + 42.0 {
         let low: f64 = router.base_3d_low.sample(wx * 0.65, wy * 1.1, wz * 0.65)
         let high: f64 = router.base_3d_high.sample(wx * 1.25, wy * 1.5, wz * 1.25)
@@ -262,17 +511,13 @@ priv fn eval_density_corner(
 
     let density: f64 = base_grad + terrain_3d - ceiling_slide
 
-    // 3D Cheese + Spaghetti caves underground (below surface, above bedrock floor).
     if density > 0.0 && wy > -58.0 && wy < target_y + 6.0 {
-        // Protect ocean/river floors from draining into giant surface holes.
         let ocean_guard: bool = target_y < 58.0 && wy > target_y - 6.0
         if !ocean_guard {
-            // Cheese cavern pockets (broad subterranean chambers, strongest between y=-48..32).
             let cheese_raw: f64 = router.cave_cheese.sample(wx * 1.0, wy * 1.5, wz * 1.0)
             let depth_bias: f64 = if wy < 20.0 { 0.27 } else { 0.34 + (wy - 20.0) * 0.004 }
             let cheese_density: f64 = cheese_raw + depth_bias
             if cheese_density < 0.0 {
-                // Smoothly carve cavern while respecting floor ramp near y = -58..-52.
                 let floor_clamp: f64 = if wy < -57.0 { (-57.0 - wy) * 0.35 } else { 0.0 }
                 let carved: f64 = cheese_density * 2.2 + floor_clamp
                 if carved < density {
@@ -280,7 +525,6 @@ priv fn eval_density_corner(
                 }
             }
 
-            // 3D Spaghetti tunnels (`|n1| + |n2| < thickness` carves winding passages).
             let s1: f64 = abs_f64(router.spaghetti_1.sample(wx * 1.8, wy * 2.4, wz * 1.8))
             let s2: f64 = abs_f64(router.spaghetti_2.sample(wx * 1.8, wy * 2.4, wz * 1.8))
             let spag: f64 = s1 + s2
@@ -371,11 +615,9 @@ priv fn place_broadleaf_tree(
     log_id: u16,
     leaf_id: u16,
 ) {
-    // Ground under trunk becomes dirt.
     let g_idx: u64 = block_index(lx.to_u64(), (base_y - 1i32 - CHUNK_MIN_Y).to_u64(), lz.to_u64())
     blocks[g_idx] = BLOCK_DIRT
 
-    // Canopy layers (bottom 2 wide radius 2, top 2 narrower radius 1).
     let top_y: i32 = base_y + trunk_h
     for dy in -2i32..=1i32 {
         let wy: i32 = top_y + dy
@@ -394,7 +636,6 @@ priv fn place_broadleaf_tree(
         }
     }
 
-    // Vertical trunk.
     for h in 0i32..trunk_h {
         try_set_tree_block(mut blocks, lx, base_y + h, lz, log_id, true)
     }
@@ -451,8 +692,9 @@ priv fn place_jungle_tree(mut blocks: [u16], lx: i32, base_y: i32, lz: i32, trun
     }
 }
 
-/// Generates one complete Minecraft 1.21.1 Overworld chunk (`16x384x16`) into `scratch`
-/// with **ZERO heap allocations**.
+/// Generates one complete Minecraft 1.21.1 Overworld chunk (`16x384x16`) with subterranean
+/// biomes, cave features, geodes, springs, multi-chunk structures, block entities, and
+/// pre-computed SkyLight/BlockLight into `scratch` with **ZERO heap allocations**.
 pub fn generate_chunk_into(
     router: OverworldNoiseRouter,
     chunk_x: i32,
@@ -461,6 +703,10 @@ pub fn generate_chunk_into(
 ) {
     scratch.chunk_x = chunk_x
     scratch.chunk_z = chunk_z
+    scratch.min_y = CHUNK_MIN_Y
+    scratch.section_count = SECTIONS_PER_CHUNK
+    scratch.has_sky_light = true
+    scratch.block_entities.clear()
 
     let base_wx: i32 = chunk_x * 16i32
     let base_wz: i32 = chunk_z * 16i32
@@ -477,7 +723,7 @@ pub fn generate_chunk_into(
 
     // -----------------------------------------------------------------------
     // 1. Sample 6-parameter Overworld climate on the 5x5 cell corner grid
-    //    and populate 4x96x4 biome cells + 16x16 column biomes.
+    //    and populate 3D 4x96x4 biome cells (surface + subterranean cave biomes).
     // -----------------------------------------------------------------------
     let grid_surf: [f64; 25] = [
         0.0, 0.0, 0.0, 0.0, 0.0,
@@ -506,7 +752,6 @@ pub fn generate_chunk_into(
             col_jagged[gidx] = jag
             col_est_h[gidx] = ty
 
-            // Surface depth & aquifer level on 5x5 grid (interpolated across 16x16 below).
             grid_surf[gidx] = router.surface.sample_2d(wx.to_f64(), wz.to_f64())
             let fl: f64 = router.aquifer_floodedness.sample_2d(wx.to_f64(), wz.to_f64())
             let sp: f64 = router.aquifer_spread.sample_2d(wx.to_f64(), wz.to_f64())
@@ -519,20 +764,30 @@ pub fn generate_chunk_into(
             grid_aq[gidx] = aq_y
 
             if gx < 4u64 && gz < 4u64 {
-                let b_id: u8 = classify_biome(pt)
-                // Fill all 96 vertical biome cells in this 4x4 column.
-                for by_total in 0u64..96u64 {
-                    biomes_out[biome_index(gx, by_total, gz)] = b_id
+                let surf_b: u8 = classify_biome(pt)
+                let mid_b: u8 = classify_biome_3d(pt, 0i32, surf_b)
+                let deep_b: u8 = classify_biome_3d(pt, -32i32, surf_b)
+                // Vertical biome quart cells:
+                // by_total 0..12 => y = -64..-17 (deep underground / deep_dark)
+                // by_total 12..27 => y = -16..43 (mid underground / lush & dripstone caves)
+                // by_total 27..96 => y = 44..319 (surface & sky)
+                for by_total in 0u64..12u64 {
+                    biomes_out[biome_index(gx, by_total, gz)] = deep_b
                 }
-                // Fill corresponding 4x4 block columns in `col_biomes`.
+                for by_total in 12u64..27u64 {
+                    biomes_out[biome_index(gx, by_total, gz)] = mid_b
+                }
+                for by_total in 27u64..96u64 {
+                    biomes_out[biome_index(gx, by_total, gz)] = surf_b
+                }
                 let bx0: u64 = gx * 4u64
                 let bz0: u64 = gz * 4u64
                 for dz in 0u64..4u64 {
                     let row: u64 = (bz0 + dz) * 16u64 + bx0
-                    col_biomes[row] = b_id
-                    col_biomes[row + 1u64] = b_id
-                    col_biomes[row + 2u64] = b_id
-                    col_biomes[row + 3u64] = b_id
+                    col_biomes[row] = surf_b
+                    col_biomes[row + 1u64] = surf_b
+                    col_biomes[row + 2u64] = surf_b
+                    col_biomes[row + 3u64] = surf_b
                 }
             }
         }
@@ -595,7 +850,6 @@ pub fn generate_chunk_into(
                     corners[col_base + cy + 2u64] = 4.0
                     corners[col_base + cy + 3u64] = 4.0
                 } else if wy0 >= ty - 36.0 && wy3 <= ty + 42.0 && wy0 > -58.0 {
-                    // 4-lane SIMD 3D terrain noise along Y.
                     let yv = std.simd.f64x4.from_array([wy0, wy0 + 4.0, wy0 + 8.0, wy3])
                     let low4 = std.simd.f64x4.to_array(router.base_3d_low.sample_4y_simd(wx * 0.65, yv * std.simd.f64x4.splat(1.1), wz * 0.65))
                     let high4 = std.simd.f64x4.to_array(router.base_3d_high.sample_4y_simd(wx * 1.25, yv * std.simd.f64x4.splat(1.5), wz * 1.25))
@@ -630,7 +884,6 @@ pub fn generate_chunk_into(
                         corners[col_base + cy + lane] = d
                     }
                 } else if wy0 > -58.0 && wy3 < ty - 36.0 {
-                    // Pure underground cave band: 4-lane SIMD for cheese + spaghetti caves.
                     let yv = std.simd.f64x4.from_array([wy0, wy0 + 4.0, wy0 + 8.0, wy3])
                     let ch4 = std.simd.f64x4.to_array(router.cave_cheese.sample_4y_simd(wx, yv * std.simd.f64x4.splat(1.5), wz))
                     let s1_4 = std.simd.f64x4.to_array(router.spaghetti_1.sample_4y_simd(wx * 1.8, yv * std.simd.f64x4.splat(2.4), wz * 1.8))
@@ -676,7 +929,7 @@ pub fn generate_chunk_into(
     }
 
     // -----------------------------------------------------------------------
-    // 3. SIMD 4x4x4 Trilinear Interpolation -> 98,304 Voxels (Stone/Deepslate/Water/Lava/Air).
+    // 3. SIMD 4x4x4 Trilinear Interpolation -> 98,304 Voxels.
     // -----------------------------------------------------------------------
     let blocks = scratch.blocks.slice_mut(0u64, CHUNK_VOLUME)
     let cell_d = scratch.cell_densities.slice_mut(0u64, 64u64)
@@ -691,7 +944,6 @@ pub fn generate_chunk_into(
         max_active_cy_i32.to_u64()
     }
 
-    // Fast-clear pure-sky sections above `max_active_cy`.
     let first_sky_sec: u64 = (max_active_cy * 4u64 + 15u64) / 16u64
     for si in first_sky_sec..SECTIONS_PER_CHUNK {
         let base_s: u64 = si << 12u64
@@ -730,7 +982,6 @@ pub fn generate_chunk_into(
                             let blk: u16 = if wy == CHUNK_MIN_Y {
                                 BLOCK_BEDROCK
                             } else if wy <= -60i32 {
-                                // Bedrock floor vertical gradient (-64..=-60).
                                 let thresh: u64 = ((wy - CHUNK_MIN_Y).to_u64()) * 204u64
                                 if pos_hash_10(seed_i64, wx, wy, wz) >= thresh {
                                     BLOCK_BEDROCK
@@ -741,7 +992,6 @@ pub fn generate_chunk_into(
                                 if wy < 0i32 {
                                     BLOCK_DEEPSLATE
                                 } else if wy <= 7i32 {
-                                    // Authentic 1.21.1 deepslate transition band (`y = 0..7`).
                                     let thresh: u64 = (wy.to_u64() + 1u64) * 128u64
                                     if pos_hash_10(seed_i64, wx, wy, wz) >= thresh {
                                         BLOCK_DEEPSLATE
@@ -754,8 +1004,6 @@ pub fn generate_chunk_into(
                             } else if wy <= LAVA_LEVEL {
                                 BLOCK_LAVA
                             } else if wy < SEA_LEVEL {
-                                // Open ocean/river basins fill with water up to y = 62 (sea level 63);
-                                // deep underground caves use local aquifer level or cave_air.
                                 let est_h: f64 = scratch.noise.col_est_height[cell_x * 5u64 + cell_z]
                                 if est_h < 63.5 || wy <= aq_ro[col_row + dx] {
                                     BLOCK_WATER
@@ -773,7 +1021,6 @@ pub fn generate_chunk_into(
         }
     }
 
-    // Also clear any leftover blocks between `max_active_cy * 4` and `first_sky_sec * 16`.
     let clear_start_y: u64 = max_active_cy * 4u64
     let clear_end_y: u64 = first_sky_sec * 16u64
     for y_rel in clear_start_y..clear_end_y {
@@ -792,9 +1039,7 @@ pub fn generate_chunk_into(
     let top_scan_y: i32 = (max_active_cy * 4u64).to_i32() + CHUNK_MIN_Y - 1i32
 
     for lz in 0u64..16u64 {
-        let wz: i32 = base_wz + lz.to_i32()
         for lx in 0u64..16u64 {
-            let wx: i32 = base_wx + lx.to_i32()
             let cidx: u64 = lz * 16u64 + lx
             let biome: u8 = col_biomes_ro[cidx]
             let sn: f64 = surf_noise_ro[cidx]
@@ -803,7 +1048,6 @@ pub fn generate_chunk_into(
             let found_top: bool = false
             let top_solid_y: i32 = CHUNK_MIN_Y
 
-            // Freeze surface water in `snowy_plains` at y = 62 (sea level - 1).
             if biome == BIOME_SNOWY_PLAINS {
                 let ice_idx: u64 = block_index(lx, (SEA_LEVEL - 1i32 - CHUNK_MIN_Y).to_u64(), lz)
                 let above_idx: u64 = block_index(lx, (SEA_LEVEL - CHUNK_MIN_Y).to_u64(), lz)
@@ -837,7 +1081,6 @@ pub fn generate_chunk_into(
                         if depth_below_air == 0i32 && !underwater {
                             blocks[idx] = BLOCK_RED_SAND
                         } else if depth_below_air <= soil_depth + 6i32 {
-                            // Authentic stratified terracotta bands.
                             let band_y: i32 = y + floor_i32(sn * 2.5)
                             let band: i32 = (band_y & 15i32)
                             let tc: u16 = if band == 0i32 || band == 7i32 {
@@ -906,7 +1149,6 @@ pub fn generate_chunk_into(
                             blocks[idx] = BLOCK_GRAVEL
                         }
                     } else {
-                        // Plains, Forest, Birch Forest, Taiga, Savanna, Jungle, Swamp.
                         if !underwater {
                             if depth_below_air == 0i32 {
                                 blocks[idx] = BLOCK_GRASS_BLOCK
@@ -918,7 +1160,6 @@ pub fn generate_chunk_into(
                         }
                     }
 
-                    // Once past soil + sandstone + terracotta depth, only cave ceilings need checks.
                     if depth_below_air > 14i32 && y < 48i32 {
                         break
                     }
@@ -926,8 +1167,6 @@ pub fn generate_chunk_into(
                 y -= 1i32
             }
             surface_y[cidx] = top_solid_y.to_i16()
-            let _ = wx
-            let _ = wz
         }
     }
 
@@ -935,42 +1174,41 @@ pub fn generate_chunk_into(
     // 5. Authentic 1.21.1 Ore Veins (Deterministic per-chunk Xoroshiro128++).
     // -----------------------------------------------------------------------
     let ore_rng = router.random_factory.at(base_wx, 17i32, base_wz)
-    // Coal (y = 0..192)
     place_ore_vein(mut blocks, mut ore_rng, BLOCK_COAL_ORE, BLOCK_DEEPSLATE_COAL_ORE, 0i32, 192i32, 14u64, 18u64)
-    // Copper (y = -16..112)
     place_ore_vein(mut blocks, mut ore_rng, BLOCK_COPPER_ORE, BLOCK_DEEPSLATE_COPPER_ORE, -16i32, 112i32, 10u64, 14u64)
-    // Iron (y = -63..232, upper + middle distribution)
     place_ore_vein(mut blocks, mut ore_rng, BLOCK_IRON_ORE, BLOCK_DEEPSLATE_IRON_ORE, -24i32, 56i32, 9u64, 12u64)
     place_ore_vein(mut blocks, mut ore_rng, BLOCK_IRON_ORE, BLOCK_DEEPSLATE_IRON_ORE, 64i32, 232i32, 9u64, 8u64)
-    // Gold (y = -63..32)
     place_ore_vein(mut blocks, mut ore_rng, BLOCK_GOLD_ORE, BLOCK_DEEPSLATE_GOLD_ORE, -63i32, 32i32, 8u64, 5u64)
-    // Lapis (y = -63..64)
     place_ore_vein(mut blocks, mut ore_rng, BLOCK_LAPIS_ORE, BLOCK_DEEPSLATE_LAPIS_ORE, -63i32, 64i32, 7u64, 4u64)
-    // Redstone (y = -63..15)
     place_ore_vein(mut blocks, mut ore_rng, BLOCK_REDSTONE_ORE, BLOCK_DEEPSLATE_REDSTONE_ORE, -63i32, 15i32, 8u64, 8u64)
-    // Diamond (y = -63..16)
     place_ore_vein(mut blocks, mut ore_rng, BLOCK_DIAMOND_ORE, BLOCK_DEEPSLATE_DIAMOND_ORE, -63i32, 16i32, 6u64, 7u64)
 
     // -----------------------------------------------------------------------
-    // 6. Deterministic Trees & Surface Flora (Oak, Birch, Spruce, Jungle, Acacia).
+    // 6. Subterranean Biomes & Cave Features (Dripstone, Lush, Deep Dark, Geodes, Springs).
     // -----------------------------------------------------------------------
+    decorate_subterranean_caves(router, chunk_x, chunk_z, mut scratch)
+
+    // -----------------------------------------------------------------------
+    // 7. Deterministic Trees & Surface Flora.
+    // -----------------------------------------------------------------------
+    let blocks2 = scratch.blocks.slice_mut(0u64, CHUNK_VOLUME)
+    let col_biomes_ro2 = scratch.col_biomes.view_of()
     let tree_rng = router.random_factory.at(base_wx, 73i32, base_wz)
-    let center_biome: u8 = col_biomes_ro[8u64 * 16u64 + 8u64]
+    let center_biome: u8 = col_biomes_ro2[8u64 * 16u64 + 8u64]
     let tree_attempts: u64 = match center_biome {
-        1u8 => 8u64,  // forest
-        2u8 => 7u64,  // birch_forest
-        3u8 => 7u64,  // taiga
-        7u8 => 10u64, // jungle
-        14u8 => 3u64, // swamp
-        6u8 => 2u64,  // savanna
-        0u8 => 1u64,  // plains
-        4u8 => 1u64,  // snowy_plains
-        11u8 => 2u64, // windswept_hills
+        1u8 => 8u64,
+        2u8 => 7u64,
+        3u8 => 7u64,
+        7u8 => 10u64,
+        14u8 => 3u64,
+        6u8 => 2u64,
+        0u8 => 1u64,
+        4u8 => 1u64,
+        11u8 => 2u64,
         _ => 0u64,
     }
 
     for _ in 0u64..tree_attempts {
-        // Keep canopies cleanly within chunk bounds (`2..14`) for lock-free chunk generation.
         let lx: i32 = 2i32 + tree_rng.next_int_bound(12u32).to_i32()
         let lz: i32 = 2i32 + tree_rng.next_int_bound(12u32).to_i32()
         let cidx: u64 = lz.to_u64() * 16u64 + lx.to_u64()
@@ -980,39 +1218,37 @@ pub fn generate_chunk_into(
         }
         let g_idx: u64 = block_index(lx.to_u64(), (sy - CHUNK_MIN_Y).to_u64(), lz.to_u64())
         let a_idx: u64 = block_index(lx.to_u64(), (sy + 1i32 - CHUNK_MIN_Y).to_u64(), lz.to_u64())
-        let ground: u16 = blocks[g_idx]
-        let above: u16 = blocks[a_idx]
+        let ground: u16 = blocks2[g_idx]
+        let above: u16 = blocks2[a_idx]
         if (ground != BLOCK_GRASS_BLOCK && ground != BLOCK_DIRT) || (above != BLOCK_AIR && above != BLOCK_SNOW) {
             continue
         }
-        let b: u8 = col_biomes_ro[cidx]
+        let b: u8 = col_biomes_ro2[cidx]
         if b == BIOME_BIRCH_FOREST {
             let h: i32 = 5i32 + tree_rng.next_int_bound(3u32).to_i32()
-            place_broadleaf_tree(mut blocks, lx, sy + 1i32, lz, h, BLOCK_BIRCH_LOG, BLOCK_BIRCH_LEAVES)
+            place_broadleaf_tree(mut blocks2, lx, sy + 1i32, lz, h, BLOCK_BIRCH_LOG, BLOCK_BIRCH_LEAVES)
         } else if b == BIOME_TAIGA || b == BIOME_SNOWY_PLAINS || b == BIOME_WINDSWEPT_HILLS {
             let h: i32 = 6i32 + tree_rng.next_int_bound(4u32).to_i32()
-            place_spruce_tree(mut blocks, lx, sy + 1i32, lz, h)
+            place_spruce_tree(mut blocks2, lx, sy + 1i32, lz, h)
         } else if b == BIOME_JUNGLE {
             let h: i32 = 7i32 + tree_rng.next_int_bound(5u32).to_i32()
-            place_jungle_tree(mut blocks, lx, sy + 1i32, lz, h)
+            place_jungle_tree(mut blocks2, lx, sy + 1i32, lz, h)
         } else if b == BIOME_SAVANNA {
             let h: i32 = 5i32 + tree_rng.next_int_bound(2u32).to_i32()
-            place_broadleaf_tree(mut blocks, lx, sy + 1i32, lz, h, BLOCK_ACACIA_LOG, BLOCK_ACACIA_LEAVES)
+            place_broadleaf_tree(mut blocks2, lx, sy + 1i32, lz, h, BLOCK_ACACIA_LOG, BLOCK_ACACIA_LEAVES)
         } else if b == BIOME_FOREST {
             let h: i32 = 4i32 + tree_rng.next_int_bound(3u32).to_i32()
             if tree_rng.next_int_bound(4u32) == 0u32 {
-                place_broadleaf_tree(mut blocks, lx, sy + 1i32, lz, h, BLOCK_BIRCH_LOG, BLOCK_BIRCH_LEAVES)
+                place_broadleaf_tree(mut blocks2, lx, sy + 1i32, lz, h, BLOCK_BIRCH_LOG, BLOCK_BIRCH_LEAVES)
             } else {
-                place_broadleaf_tree(mut blocks, lx, sy + 1i32, lz, h, BLOCK_OAK_LOG, BLOCK_OAK_LEAVES)
+                place_broadleaf_tree(mut blocks2, lx, sy + 1i32, lz, h, BLOCK_OAK_LOG, BLOCK_OAK_LEAVES)
             }
         } else if b == BIOME_PLAINS || b == BIOME_SWAMP {
             let h: i32 = 4i32 + tree_rng.next_int_bound(3u32).to_i32()
-            place_broadleaf_tree(mut blocks, lx, sy + 1i32, lz, h, BLOCK_OAK_LOG, BLOCK_OAK_LEAVES)
+            place_broadleaf_tree(mut blocks2, lx, sy + 1i32, lz, h, BLOCK_OAK_LOG, BLOCK_OAK_LEAVES)
         }
     }
 
-    // Sparse grass & wildflowers using exact Minecraft `LegacyRandomSource` decoration seed
-    // + `Xoroshiro128PlusPlus.next_float` density roll.
     let flora_rng = LegacyRandomSource.from_seed(seed_i64)
     let dec_seed: i64 = flora_rng.set_decoration_seed(seed_i64, base_wx, base_wz)
     flora_rng.set_feature_seed(dec_seed, 2i32, 9i32)
@@ -1030,9 +1266,9 @@ pub fn generate_chunk_into(
             }
             let g_idx: u64 = block_index(lx, (sy - CHUNK_MIN_Y).to_u64(), lz)
             let a_idx: u64 = block_index(lx, (sy + 1i32 - CHUNK_MIN_Y).to_u64(), lz)
-            if blocks[g_idx] == BLOCK_GRASS_BLOCK && blocks[a_idx] == BLOCK_AIR {
+            if blocks2[g_idx] == BLOCK_GRASS_BLOCK && blocks2[a_idx] == BLOCK_AIR {
                 let roll: f32 = tree_rng.next_float()
-                blocks[a_idx] = if roll < 0.08f32 {
+                blocks2[a_idx] = if roll < 0.08f32 {
                     BLOCK_DANDELION
                 } else if roll < 0.16f32 {
                     BLOCK_POPPY
@@ -1042,6 +1278,16 @@ pub fn generate_chunk_into(
             }
         }
     }
+
+    // -----------------------------------------------------------------------
+    // 8. Authentic Multi-Chunk Overworld Structures (Villages, Portals, Temples, Outposts).
+    // -----------------------------------------------------------------------
+    place_overworld_structures(router, chunk_x, chunk_z, mut scratch)
+
+    // -----------------------------------------------------------------------
+    // 9. Exact SkyLight & BlockLight Propagation (Zero-Alloc Nibble-Ready Arrays).
+    // -----------------------------------------------------------------------
+    compute_chunk_lighting(mut scratch)
 }
 
 /// Strict zero-allocation chunk generation gate enforced via `@budget(max_heap_allocs: 0)`.
@@ -1055,22 +1301,31 @@ pub fn generate_chunk_into_zero_alloc(
     generate_chunk_into(router, chunk_x, chunk_z, mut scratch)
 }
 
-/// Computes a fast deterministic 64-bit checksum of all 98,304 blocks and 1,536 biome cells
-/// in `scratch` (zero allocations).
+/// Computes a fast deterministic 64-bit checksum of active blocks, biomes, lighting,
+/// and block entities in `scratch` (zero allocations).
 @overflow(wrap)
 @budget(max_heap_allocs: 0)
 pub fn chunk_scratch_checksum(scratch: ChunkScratch) -> u64 {
     let h: u64 = (scratch.chunk_x.to_u32().to_u64() << 32u64) ^ scratch.chunk_z.to_u32().to_u64()
+    let active_blocks: u64 = scratch.section_count * SECTION_VOLUME
+    let active_biomes: u64 = scratch.section_count * BIOME_SECTION_VOLUME
     let b = scratch.blocks.view_of()
-    for i in 0u64..CHUNK_VOLUME {
+    let sl = scratch.sky_light.view_of()
+    let bl = scratch.block_light.view_of()
+    for i in 0u64..active_blocks {
         let v: u64 = b[i].to_u64()
-        if v != 0u64 {
-            h = (h * 6364136223846793005u64) ^ (v + (i << 16u64))
+        let lv: u64 = ((sl[i].to_u64() << 4u64) | bl[i].to_u64())
+        if v != 0u64 || lv != 0u64 {
+            h = (h * 6364136223846793005u64) ^ (v + (lv << 16u64) + (i << 24u64))
         }
     }
     let bm = scratch.biomes.view_of()
-    for i in 0u64..CHUNK_BIOME_VOLUME {
+    for i in 0u64..active_biomes {
         h = (h * 1315423911u64) ^ bm[i].to_u64()
+    }
+    let bes = scratch.block_entities.view_of()
+    for i in 0u64..bes.len() {
+        h = (h * 1315423911u64) ^ bes[i].kind.to_u64() ^ (bes[i].x.to_u32().to_u64() << 8u64) ^ (bes[i].y.to_u32().to_u64() << 24u64)
     }
     h
 }

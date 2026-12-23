@@ -1,0 +1,380 @@
+/// Exact Minecraft 1.21.1 `SkyLight` & `BlockLight` Propagation Engine (Zero-Alloc).
+///
+/// Computes per-voxel `0..=15` sky light (Overworld: vertical sun column pass + 6-neighbor BFS
+/// under overhangs, canopies, caves, and structures) and block light (Overworld & Nether:
+/// lava, glowstone, shroomlight, torches, lanterns, glow berries, crying obsidian, fire,
+/// soul fire, magma, amethyst clusters, sculk catalyst/sensor/shrieker + 6-neighbor BFS),
+/// packing directly into standard 2048-byte Anvil nibble arrays with ZERO hot-loop heap allocs.
+namespace worldgen
+
+/// Returns Minecraft 1.21.1 block light emission (`0..=15`) for any block state ID.
+@inline(always)
+pub fn block_light_emission(id: u16) -> u8 {
+    match id {
+        96u16 => 15u8,    // lava
+        5863u16 => 15u8,  // glowstone
+        18610u16 => 15u8, // shroomlight
+        18506u16 => 15u8, // lantern
+        2391u16 => 15u8,  // fire
+        2355u16 => 14u8,  // torch
+        24770u16 => 14u8, // cave_vines (glow berries)
+        19449u16 => 10u8, // crying_obsidian
+        5858u16 => 10u8,  // soul_torch
+        2872u16 => 10u8,  // soul_fire
+        22929u16 => 6u8,  // sculk_catalyst
+        21042u16 => 5u8,  // amethyst_cluster
+        12543u16 => 3u8,  // magma_block
+        22320u16 => 1u8,  // sculk_sensor
+        22937u16 => 1u8,  // sculk_shrieker
+        _ => 0u8,
+    }
+}
+
+/// Returns vertical light opacity (`0` = transparent, `1` = water/leaves/ice, `15` = opaque).
+@inline(always)
+pub fn light_opacity(id: u16) -> u8 {
+    match id {
+        0u16 => 0u8,      // air
+        12959u16 => 0u8,  // cave_air
+        2005u16 => 0u8,   // short_grass
+        2075u16 => 0u8,   // dandelion
+        2077u16 => 0u8,   // poppy
+        2355u16 => 0u8,   // torch
+        5858u16 => 0u8,   // soul_torch
+        18506u16 => 0u8,  // lantern
+        6810u16 => 0u8,   // glass_pane
+        5848u16 => 0u8,   // oak_fence
+        11757u16 => 0u8,  // dark_oak_fence
+        6772u16 => 0u8,   // iron_bars
+        4278u16 => 0u8,   // wheat
+        8595u16 => 0u8,   // carrots
+        5772u16 => 0u8,   // snow
+        24753u16 => 0u8,  // pointed_dripstone
+        24826u16 => 0u8,  // moss_carpet
+        24824u16 => 0u8,  // azalea
+        24825u16 => 0u8,  // flowering_azalea
+        24770u16 => 0u8,  // cave_vines
+        24822u16 => 0u8,  // cave_vines_plant
+        24823u16 => 0u8,  // spore_blossom
+        24845u16 => 0u8,  // big_dripleaf
+        22927u16 => 0u8,  // sculk_vein
+        22320u16 => 0u8,  // sculk_sensor
+        22937u16 => 0u8,  // sculk_shrieker
+        21042u16 => 0u8,  // amethyst_cluster
+        18609u16 => 0u8,  // crimson_fungus
+        18592u16 => 0u8,  // warped_fungus
+        18611u16 => 0u8,  // weeping_vines
+        18638u16 => 0u8,  // twisting_vines
+        2391u16 => 0u8,   // fire
+        2872u16 => 0u8,   // soul_fire
+        5651u16 => 0u8,   // stone_pressure_plate
+        18472u16 => 0u8,  // bell
+        4601u16 => 0u8,   // oak_door
+        2955u16 => 0u8,   // chest
+        80u16 => 1u8,     // water
+        5780u16 => 1u8,   // ice
+        264u16 => 1u8,    // oak_leaves
+        292u16 => 1u8,    // spruce_leaves
+        320u16 => 1u8,    // birch_leaves
+        348u16 => 1u8,    // jungle_leaves
+        376u16 => 1u8,    // acacia_leaves
+        _ => 15u8,
+    }
+}
+
+/// Runs a 6-neighbor BFS light flood-fill over `light[0..vol]` using the pre-allocated
+/// ring buffer `queue[0..LIGHT_QUEUE_CAP]` starting from `[q_head..q_tail)`.
+@inline
+priv fn bfs_propagate_light(
+    blocks: [u16],
+    mut light: [u8],
+    mut queue: [u32],
+    height: u64,
+    mut q_head: u64,
+    mut q_tail: u64,
+) {
+    while q_head != q_tail {
+        let idx: u64 = queue[q_head & LIGHT_QUEUE_MASK].to_u64()
+        q_head += 1u64
+        let cur: u8 = light[idx]
+        if cur <= 1u8 {
+            continue
+        }
+
+        let lx: u64 = idx & 15u64
+        let lz: u64 = (idx >> 4u64) & 15u64
+        let y_rel: u64 = idx >> 8u64
+
+        // -X
+        if lx > 0u64 {
+            let n: u64 = idx - 1u64
+            let op: u8 = light_opacity(blocks[n])
+            if op < 15u8 {
+                let atten: u8 = if op > 1u8 { op } else { 1u8 }
+                if cur > atten {
+                    let nl: u8 = cur - atten
+                    if nl > light[n] {
+                        light[n] = nl
+                        if nl > 1u8 && (q_tail - q_head) < LIGHT_QUEUE_CAP {
+                            queue[q_tail & LIGHT_QUEUE_MASK] = n.to_u32()
+                            q_tail += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        // +X
+        if lx < 15u64 {
+            let n: u64 = idx + 1u64
+            let op: u8 = light_opacity(blocks[n])
+            if op < 15u8 {
+                let atten: u8 = if op > 1u8 { op } else { 1u8 }
+                if cur > atten {
+                    let nl: u8 = cur - atten
+                    if nl > light[n] {
+                        light[n] = nl
+                        if nl > 1u8 && (q_tail - q_head) < LIGHT_QUEUE_CAP {
+                            queue[q_tail & LIGHT_QUEUE_MASK] = n.to_u32()
+                            q_tail += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        // -Z
+        if lz > 0u64 {
+            let n: u64 = idx - 16u64
+            let op: u8 = light_opacity(blocks[n])
+            if op < 15u8 {
+                let atten: u8 = if op > 1u8 { op } else { 1u8 }
+                if cur > atten {
+                    let nl: u8 = cur - atten
+                    if nl > light[n] {
+                        light[n] = nl
+                        if nl > 1u8 && (q_tail - q_head) < LIGHT_QUEUE_CAP {
+                            queue[q_tail & LIGHT_QUEUE_MASK] = n.to_u32()
+                            q_tail += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        // +Z
+        if lz < 15u64 {
+            let n: u64 = idx + 16u64
+            let op: u8 = light_opacity(blocks[n])
+            if op < 15u8 {
+                let atten: u8 = if op > 1u8 { op } else { 1u8 }
+                if cur > atten {
+                    let nl: u8 = cur - atten
+                    if nl > light[n] {
+                        light[n] = nl
+                        if nl > 1u8 && (q_tail - q_head) < LIGHT_QUEUE_CAP {
+                            queue[q_tail & LIGHT_QUEUE_MASK] = n.to_u32()
+                            q_tail += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        // -Y
+        if y_rel > 0u64 {
+            let n: u64 = idx - 256u64
+            let op: u8 = light_opacity(blocks[n])
+            if op < 15u8 {
+                let atten: u8 = if op > 1u8 { op } else { 1u8 }
+                if cur > atten {
+                    let nl: u8 = cur - atten
+                    if nl > light[n] {
+                        light[n] = nl
+                        if nl > 1u8 && (q_tail - q_head) < LIGHT_QUEUE_CAP {
+                            queue[q_tail & LIGHT_QUEUE_MASK] = n.to_u32()
+                            q_tail += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        // +Y
+        if y_rel + 1u64 < height {
+            let n: u64 = idx + 256u64
+            let op: u8 = light_opacity(blocks[n])
+            if op < 15u8 {
+                let atten: u8 = if op > 1u8 { op } else { 1u8 }
+                if cur > atten {
+                    let nl: u8 = cur - atten
+                    if nl > light[n] {
+                        light[n] = nl
+                        if nl > 1u8 && (q_tail - q_head) < LIGHT_QUEUE_CAP {
+                            queue[q_tail & LIGHT_QUEUE_MASK] = n.to_u32()
+                            q_tail += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Computes exact `SkyLight` (when `scratch.has_sky_light`) and `BlockLight` across all active
+/// sections of `scratch` using ZERO heap allocations.
+pub fn compute_chunk_lighting(mut scratch: ChunkScratch) {
+    let sec_cnt: u64 = scratch.section_count
+    let vol: u64 = sec_cnt * SECTION_VOLUME
+    let height: u64 = sec_cnt * 16u64
+    let blocks = scratch.blocks.view_of()
+
+    // Find highest section containing any non-air block so pure-sky sections skip per-voxel work.
+    let top_active_sec: u64 = 0u64
+    let si_scan: i64 = sec_cnt.to_i64() - 1i64
+    while si_scan >= 0i64 {
+        let base_s: u64 = si_scan.to_u64() << 12u64
+        let found: bool = for k in 0u64..SECTION_VOLUME {
+            if blocks[base_s + k] != BLOCK_AIR { break true }
+        } else { false }
+        if found {
+            top_active_sec = si_scan.to_u64() + 1u64
+            break
+        }
+        si_scan -= 1i64
+    }
+    let active_vol: u64 = top_active_sec * SECTION_VOLUME
+    let active_h: u64 = top_active_sec * 16u64
+
+    // -----------------------------------------------------------------------
+    // 1. SkyLight (Overworld only; Nether sets sky_light = 0).
+    // -----------------------------------------------------------------------
+    let sky = scratch.sky_light.slice_mut(0u64, vol)
+    let queue = scratch.light_queue.slice_mut(0u64, LIGHT_QUEUE_CAP)
+
+    if scratch.has_sky_light {
+        // Fill pure open-sky sections strictly above `top_active_sec` with full skylight 15.
+        for i in active_vol..vol {
+            sky[i] = 15u8
+        }
+        if active_h > 0u64 {
+            // Vertical top-down sky column propagation in `0..active_h`.
+            for lz in 0u64..16u64 {
+                for lx in 0u64..16u64 {
+                    let col_off: u64 = (lz << 4u64) | lx
+                    let lv: u8 = 15u8
+                    let y: i64 = active_h.to_i64() - 1i64
+                    while y >= 0i64 {
+                        let idx: u64 = (y.to_u64() << 8u64) | col_off
+                        let b: u16 = blocks[idx]
+                        if b == BLOCK_AIR {
+                            sky[idx] = lv
+                        } else {
+                            let op: u8 = light_opacity(b)
+                            if op >= 15u8 {
+                                lv = 0u8
+                                sky[idx] = 0u8
+                            } else if op == 0u8 {
+                                sky[idx] = lv
+                            } else {
+                                lv = if lv > op { lv - op } else { 0u8 }
+                                sky[idx] = lv
+                            }
+                        }
+                        y -= 1i64
+                    }
+                }
+            }
+
+            // Seed BFS queue with sky-lit voxels adjacent to dimmer non-opaque neighbors
+            // (overhangs, caves, tree canopies, cottage doors/windows).
+            let q_head: u64 = 0u64
+            let q_tail: u64 = 0u64
+            for y_rel in 0u64..active_h {
+                let y_off: u64 = y_rel << 8u64
+                for lz in 0u64..16u64 {
+                    let row: u64 = y_off | (lz << 4u64)
+                    for lx in 0u64..16u64 {
+                        let idx: u64 = row | lx
+                        let s: u8 = sky[idx]
+                        if s < 2u8 { continue }
+                        let needs_seed: bool = (lx > 0u64 && sky[idx - 1u64] + 1u8 < s && light_opacity(blocks[idx - 1u64]) < 15u8)
+                            || (lx < 15u64 && sky[idx + 1u64] + 1u8 < s && light_opacity(blocks[idx + 1u64]) < 15u8)
+                            || (lz > 0u64 && sky[idx - 16u64] + 1u8 < s && light_opacity(blocks[idx - 16u64]) < 15u8)
+                            || (lz < 15u64 && sky[idx + 16u64] + 1u8 < s && light_opacity(blocks[idx + 16u64]) < 15u8)
+                        if needs_seed && q_tail < LIGHT_QUEUE_CAP {
+                            queue[q_tail] = idx.to_u32()
+                            q_tail += 1u64
+                        }
+                    }
+                }
+            }
+            if q_tail > 0u64 {
+                bfs_propagate_light(blocks, mut sky, mut queue, height, mut q_head, mut q_tail)
+            }
+        }
+    } else {
+        for i in 0u64..vol {
+            sky[i] = 0u8
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. BlockLight (Overworld & Nether emitters + 6-neighbor BFS flood-fill).
+    // -----------------------------------------------------------------------
+    let blk_l = scratch.block_light.slice_mut(0u64, vol)
+    for i in 0u64..vol {
+        blk_l[i] = 0u8
+    }
+
+    let bq_head: u64 = 0u64
+    let bq_tail: u64 = 0u64
+    for idx in 0u64..active_vol {
+        let b: u16 = blocks[idx]
+        // Fast skip for the overwhelmingly common non-emitting blocks.
+        if b == BLOCK_AIR || b == BLOCK_STONE || b == BLOCK_DEEPSLATE || b == BLOCK_NETHERRACK || b == BLOCK_WATER || b == BLOCK_CAVE_AIR || b == BLOCK_DIRT || b == BLOCK_GRASS_BLOCK {
+            continue
+        }
+        let em: u8 = block_light_emission(b)
+        if em == 0u8 {
+            continue
+        }
+        blk_l[idx] = em
+        if em <= 1u8 {
+            continue
+        }
+        // Only enqueue emitters touching at least one non-opaque neighbor (skips submerged lava interiors!).
+        let lx: u64 = idx & 15u64
+        let lz: u64 = (idx >> 4u64) & 15u64
+        let y_rel: u64 = idx >> 8u64
+        let exposed: bool = (lx > 0u64 && light_opacity(blocks[idx - 1u64]) < 15u8)
+            || (lx < 15u64 && light_opacity(blocks[idx + 1u64]) < 15u8)
+            || (lz > 0u64 && light_opacity(blocks[idx - 16u64]) < 15u8)
+            || (lz < 15u64 && light_opacity(blocks[idx + 16u64]) < 15u8)
+            || (y_rel > 0u64 && light_opacity(blocks[idx - 256u64]) < 15u8)
+            || (y_rel + 1u64 < height && light_opacity(blocks[idx + 256u64]) < 15u8)
+        if exposed && bq_tail < LIGHT_QUEUE_CAP {
+            queue[bq_tail] = idx.to_u32()
+            bq_tail += 1u64
+        }
+    }
+
+    if bq_tail > 0u64 {
+        bfs_propagate_light(blocks, mut blk_l, mut queue, height, mut bq_head, mut bq_tail)
+    }
+}
+
+/// Packs 4,096 per-voxel light levels (`0..=15`) into a standard 2,048-byte Minecraft Anvil
+/// nibble array (`even = low nibble`, `odd = high nibble`) appended directly into `out`.
+@inline
+pub fn pack_light_nibbles_into(light4096: [u8], mut out: Vec<u8>) requires light4096.len() == SECTION_VOLUME {
+    out.reserve_u8(LIGHT_NIBBLE_BYTES)
+    for i in 0u64..LIGHT_NIBBLE_BYTES {
+        let base: u64 = i << 1u64
+        let lo: u8 = light4096[base] & 0x0Fu8
+        let hi: u8 = light4096[base + 1u64] & 0x0Fu8
+        out.push(lo | (hi << 4u8))
+    }
+}
+
+/// Unpacks a single block's nibble light value (`0..=15`) from a 2,048-byte Anvil light array.
+@inline(always)
+pub fn read_light_nibble(nibbles: [u8], idx: u64) -> u8 requires nibbles.len() == LIGHT_NIBBLE_BYTES && idx < SECTION_VOLUME {
+    let b: u8 = nibbles[idx >> 1u64]
+    if (idx & 1u64) == 0u64 { b & 0x0Fu8 } else { (b >> 4u8) & 0x0Fu8 }
+}

@@ -1,0 +1,762 @@
+/// Authentic Minecraft 1.21.1 Deterministic Multi-Chunk Overworld Structures (Zero-Alloc):
+/// Uses exact Vanilla `RandomSpreadStructurePlacement` cell-grid + salt hashing so parallel
+/// `PoolTasks` chunks agree bit-for-bit on every multi-chunk structure without locks or state:
+/// - Plains Villages (`spacing=34, sep=8, salt=10387312`): central well + bell, dirt_path roads,
+///   street lamps, 3 oak/cobblestone cottages (doors, glass, crafting_table, furnace, loot chest,
+///   torches), and irrigated wheat/carrot farm plots + hay bales.
+/// - Ruined Portals (`spacing=40, sep=15, salt=34222645`): netherrack/magma/stone_bricks apron,
+///   broken obsidian + crying_obsidian frame, gold_block crown, and loot chest block entity.
+/// - Desert Temples (`spacing=32, sep=8, salt=14357617`): 21x21 stepped sandstone pyramid, twin
+///   front towers with orange/blue terracotta glyphs, hidden TNT pressure-plate trap chamber, and
+///   4 loot chest block entities.
+/// - Pillager Outposts (`spacing=32, sep=8, salt=165745296`): multi-story cobblestone & dark_oak
+///   watchtower with top-floor loot chest, torches, and perimeter hay/lantern camp.
+namespace worldgen
+
+pub const VILLAGE_SPACING: i32 = 34i32
+pub const VILLAGE_SEPARATION: i32 = 8i32
+pub const VILLAGE_SALT: i64 = 10387312i64
+
+pub const RUINED_PORTAL_SPACING: i32 = 40i32
+pub const RUINED_PORTAL_SEPARATION: i32 = 15i32
+pub const RUINED_PORTAL_SALT: i64 = 34222645i64
+
+pub const DESERT_TEMPLE_SPACING: i32 = 32i32
+pub const DESERT_TEMPLE_SEPARATION: i32 = 8i32
+pub const DESERT_TEMPLE_SALT: i64 = 14357617i64
+
+pub const PILLAGER_OUTPOST_SPACING: i32 = 32i32
+pub const PILLAGER_OUTPOST_SEPARATION: i32 = 8i32
+pub const PILLAGER_OUTPOST_SALT: i64 = 165745296i64
+
+@inline(always)
+priv fn floor_div_i32(a: i32, b: i32) -> i32 {
+    if a >= 0i32 { a / b } else { (a - b + 1i32) / b }
+}
+
+@inline(always)
+priv fn abs_i32(x: i32) -> i32 {
+    if x < 0i32 { -x } else { x }
+}
+
+/// Exact Vanilla 1.21.1 `RandomSpreadStructurePlacement.getPotentialStructureChunk`.
+@inline
+@overflow(wrap)
+pub fn potential_structure_chunk(
+    world_seed: i64,
+    cell_x: i32,
+    cell_z: i32,
+    spacing: i32,
+    separation: i32,
+    salt: i64,
+) -> (i32, i32) {
+    let s: i64 = cell_x.to_i64() * 341873128712i64
+        + cell_z.to_i64() * 132897987541i64
+        + world_seed
+        + salt
+    let rng = LegacyRandomSource.from_seed(s)
+    let bound: u32 = (spacing - separation).to_u32()
+    let cx: i32 = cell_x * spacing + rng.next_int_bound(bound).to_i32()
+    let cz: i32 = cell_z * spacing + rng.next_int_bound(bound).to_i32()
+    (cx, cz)
+}
+
+/// Computes deterministic ground height & surface biome at `(wx, wz)` directly from `router`
+/// so all chunks overlapping a multi-chunk structure share the exact same foundation elevation.
+@inline
+priv fn structure_anchor_surface(router: OverworldNoiseRouter, wx: i32, wz: i32) -> (i32, u8) {
+    let pt = sample_climate(router, wx, 64i32, wz)
+    let (ty, _, _) = evaluate_terrain_spline(pt.continentalness, pt.erosion, pt.weirdness)
+    let b: u8 = classify_biome(pt)
+    let y: i32 = floor_i32(ty)
+    let clamped_y: i32 = if y < SEA_LEVEL { SEA_LEVEL } else if y > 220i32 { 220i32 } else { y }
+    (clamped_y, b)
+}
+
+/// Clips and writes a block at world coordinates `(wx, wy, wz)` into `scratch` if it lies inside
+/// the current chunk (`[base_wx..base_wx+16, base_wz..base_wz+16]`).
+@inline(always)
+priv fn set_struct_block(
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    id: u16,
+) {
+    let lx: i32 = wx - base_wx
+    let lz: i32 = wz - base_wz
+    if lx < 0i32 || lx >= 16i32 || lz < 0i32 || lz >= 16i32 || wy <= CHUNK_MIN_Y || wy > CHUNK_MAX_Y {
+        return
+    }
+    let idx: u64 = block_index(lx.to_u64(), (wy - CHUNK_MIN_Y).to_u64(), lz.to_u64())
+    scratch.blocks[idx] = id
+}
+
+/// Places a chest block + registers its `minecraft:chest` block entity when inside this chunk.
+@inline
+priv fn set_struct_chest(
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    loot_table_id: u8,
+    loot_seed: i64,
+) {
+    let lx: i32 = wx - base_wx
+    let lz: i32 = wz - base_wz
+    if lx < 0i32 || lx >= 16i32 || lz < 0i32 || lz >= 16i32 || wy <= CHUNK_MIN_Y || wy > CHUNK_MAX_Y {
+        return
+    }
+    let idx: u64 = block_index(lx.to_u64(), (wy - CHUNK_MIN_Y).to_u64(), lz.to_u64())
+    scratch.blocks[idx] = BLOCK_CHEST
+    push_block_entity(mut scratch, ChunkBlockEntity {
+        kind: BE_CHEST,
+        x: wx,
+        y: wy,
+        z: wz,
+        loot_table_id,
+        loot_seed,
+    })
+}
+
+/// Places a furnace or bell block + registers its block entity when inside this chunk.
+@inline
+priv fn set_struct_be_block(
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    block_id: u16,
+    be_kind: u8,
+) {
+    let lx: i32 = wx - base_wx
+    let lz: i32 = wz - base_wz
+    if lx < 0i32 || lx >= 16i32 || lz < 0i32 || lz >= 16i32 || wy <= CHUNK_MIN_Y || wy > CHUNK_MAX_Y {
+        return
+    }
+    let idx: u64 = block_index(lx.to_u64(), (wy - CHUNK_MIN_Y).to_u64(), lz.to_u64())
+    scratch.blocks[idx] = block_id
+    push_block_entity(mut scratch, ChunkBlockEntity {
+        kind: be_kind,
+        x: wx,
+        y: wy,
+        z: wz,
+        loot_table_id: LOOT_NONE,
+        loot_seed: 0i64,
+    })
+}
+
+/// Extends foundation pillars downward into air/water up to `max_depth` blocks so structures
+/// sit cleanly on sloped terrain without floating.
+@inline
+priv fn fill_foundation_down(
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    wx: i32,
+    wy_start: i32,
+    wz: i32,
+    fill_id: u16,
+    max_depth: i32,
+) {
+    let lx: i32 = wx - base_wx
+    let lz: i32 = wz - base_wz
+    if lx < 0i32 || lx >= 16i32 || lz < 0i32 || lz >= 16i32 {
+        return
+    }
+    let ux: u64 = lx.to_u64()
+    let uz: u64 = lz.to_u64()
+    for d in 0i32..max_depth {
+        let wy: i32 = wy_start - d
+        if wy <= CHUNK_MIN_Y + 2i32 { break }
+        let idx: u64 = block_index(ux, (wy - CHUNK_MIN_Y).to_u64(), uz)
+        let cur: u16 = scratch.blocks[idx]
+        if !is_air_state(cur) && !is_fluid_state(cur) && cur != BLOCK_SHORT_GRASS && cur != BLOCK_DANDELION && cur != BLOCK_POPPY && cur != BLOCK_SNOW {
+            break
+        }
+        scratch.blocks[idx] = fill_id
+    }
+}
+
+/// Finds local ground surface Y at `(wx, wz)` inside the current chunk for road draping,
+/// falling back to `fallback_y` when outside.
+@inline
+priv fn local_surface_y_or(scratch: ChunkScratch, base_wx: i32, base_wz: i32, wx: i32, wz: i32, fallback_y: i32) -> i32 {
+    let lx: i32 = wx - base_wx
+    let lz: i32 = wz - base_wz
+    if lx < 0i32 || lx >= 16i32 || lz < 0i32 || lz >= 16i32 {
+        return fallback_y
+    }
+    let sy: i32 = scratch.surface_y[lz.to_u64() * 16u64 + lx.to_u64()].to_i32()
+    if sy < SEA_LEVEL { fallback_y } else { sy }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Plains Village (Well, Roads, Street Lamps, 3 Cottages, 2 Farm Plots)
+// ---------------------------------------------------------------------------
+
+priv fn place_village_cottage(
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    loot_seed: i64,
+) {
+    // Fast AABB reject against this chunk (`ox..ox+7`, `oz..oz+7`).
+    if ox + 7i32 < base_wx || ox - 1i32 >= base_wx + 16i32 || oz + 7i32 < base_wz || oz - 1i32 >= base_wz + 16i32 {
+        return
+    }
+    // 7x7 footprint, walls height 4, pitched oak_stairs roof.
+    for dx in 0i32..7i32 {
+        for dz in 0i32..7i32 {
+            let wx: i32 = ox + dx
+            let wz: i32 = oz + dz
+            // Cobblestone foundation & floor.
+            set_struct_block(mut scratch, base_wx, base_wz, wx, oy, wz, BLOCK_COBBLESTONE)
+            fill_foundation_down(mut scratch, base_wx, base_wz, wx, oy - 1i32, wz, BLOCK_COBBLESTONE, 8i32)
+
+            let edge_x: bool = dx == 0i32 || dx == 6i32
+            let edge_z: bool = dz == 0i32 || dz == 6i32
+            let corner: bool = edge_x && edge_z
+
+            for dy in 1i32..=3i32 {
+                let wy: i32 = oy + dy
+                if corner {
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_OAK_LOG)
+                } else if edge_x || edge_z {
+                    // Front doorway centered at `(dx=3, dz=0)`
+                    if dz == 0i32 && dx == 3i32 && dy <= 2i32 {
+                        set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, if dy == 1i32 { BLOCK_OAK_DOOR } else { BLOCK_AIR })
+                    } else if dy == 2i32 && ((edge_x && dz == 3i32) || (dz == 6i32 && dx == 3i32)) {
+                        set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_GLASS_PANE)
+                    } else if dy == 1i32 {
+                        set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_COBBLESTONE)
+                    } else {
+                        set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_OAK_PLANKS)
+                    }
+                } else {
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_AIR)
+                }
+            }
+
+            // Pitched gable roof (`dy = 4..6`).
+            let dist_mid: i32 = abs_i32(dx - 3i32)
+            let roof_y: i32 = oy + 4i32 + (3i32 - dist_mid)
+            for ry in (oy + 4i32)..roof_y {
+                if dz == 0i32 || dz == 6i32 {
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ry, wz, BLOCK_OAK_PLANKS)
+                } else {
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ry, wz, BLOCK_AIR)
+                }
+            }
+            set_struct_block(mut scratch, base_wx, base_wz, wx, roof_y, wz, if dist_mid == 0i32 { BLOCK_OAK_PLANKS } else { BLOCK_OAK_STAIRS })
+            // Clear air immediately above roof ridge so trees/hills don't clip through.
+            set_struct_block(mut scratch, base_wx, base_wz, wx, roof_y + 1i32, wz, BLOCK_AIR)
+        }
+    }
+
+    // Interior furnishings: crafting_table, furnace (BE), loot chest (BE), and lighting torches.
+    set_struct_block(mut scratch, base_wx, base_wz, ox + 1i32, oy + 1i32, oz + 5i32, BLOCK_CRAFTING_TABLE)
+    set_struct_be_block(mut scratch, base_wx, base_wz, ox + 2i32, oy + 1i32, oz + 5i32, BLOCK_FURNACE, BE_FURNACE)
+    set_struct_chest(mut scratch, base_wx, base_wz, ox + 5i32, oy + 1i32, oz + 5i32, LOOT_VILLAGE_PLAINS, loot_seed)
+    set_struct_block(mut scratch, base_wx, base_wz, ox + 3i32, oy + 3i32, oz + 3i32, BLOCK_TORCH)
+    // Exterior entrance torch.
+    set_struct_block(mut scratch, base_wx, base_wz, ox + 2i32, oy + 2i32, oz - 1i32, BLOCK_TORCH)
+}
+
+priv fn place_village_farm(
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    use_carrots: bool,
+) {
+    if ox + 9i32 < base_wx || ox >= base_wx + 16i32 || oz + 7i32 < base_wz || oz >= base_wz + 16i32 {
+        return
+    }
+    let crop: u16 = if use_carrots { BLOCK_CARROTS } else { BLOCK_WHEAT }
+    for dx in 0i32..9i32 {
+        for dz in 0i32..7i32 {
+            let wx: i32 = ox + dx
+            let wz: i32 = oz + dz
+            let border: bool = dx == 0i32 || dx == 8i32 || dz == 0i32 || dz == 6i32
+            fill_foundation_down(mut scratch, base_wx, base_wz, wx, oy - 1i32, wz, BLOCK_DIRT, 6i32)
+            if border {
+                set_struct_block(mut scratch, base_wx, base_wz, wx, oy, wz, BLOCK_OAK_LOG)
+                set_struct_block(mut scratch, base_wx, base_wz, wx, oy + 1i32, wz, BLOCK_AIR)
+            } else if dz == 3i32 {
+                set_struct_block(mut scratch, base_wx, base_wz, wx, oy, wz, BLOCK_WATER)
+                set_struct_block(mut scratch, base_wx, base_wz, wx, oy + 1i32, wz, BLOCK_AIR)
+            } else {
+                set_struct_block(mut scratch, base_wx, base_wz, wx, oy, wz, BLOCK_FARMLAND)
+                set_struct_block(mut scratch, base_wx, base_wz, wx, oy + 1i32, wz, crop)
+            }
+            set_struct_block(mut scratch, base_wx, base_wz, wx, oy + 2i32, wz, BLOCK_AIR)
+        }
+    }
+    // Hay bale stack beside the farm.
+    set_struct_block(mut scratch, base_wx, base_wz, ox + 1i32, oy + 1i32, oz - 1i32, BLOCK_HAY_BLOCK)
+    set_struct_block(mut scratch, base_wx, base_wz, ox + 2i32, oy + 1i32, oz - 1i32, BLOCK_HAY_BLOCK)
+    set_struct_block(mut scratch, base_wx, base_wz, ox + 1i32, oy + 2i32, oz - 1i32, BLOCK_HAY_BLOCK)
+}
+
+priv fn place_village_lamp(mut scratch: ChunkScratch, base_wx: i32, base_wz: i32, wx: i32, oy: i32, wz: i32) {
+    if wx < base_wx || wx >= base_wx + 16i32 || wz < base_wz || wz >= base_wz + 16i32 {
+        return
+    }
+    set_struct_block(mut scratch, base_wx, base_wz, wx, oy, wz, BLOCK_COBBLESTONE)
+    set_struct_block(mut scratch, base_wx, base_wz, wx, oy + 1i32, wz, BLOCK_OAK_FENCE)
+    set_struct_block(mut scratch, base_wx, base_wz, wx, oy + 2i32, wz, BLOCK_OAK_FENCE)
+    set_struct_block(mut scratch, base_wx, base_wz, wx, oy + 3i32, wz, BLOCK_OAK_FENCE)
+    set_struct_block(mut scratch, base_wx, base_wz, wx, oy + 4i32, wz, BLOCK_LANTERN)
+}
+
+priv fn place_plains_village(
+    router: OverworldNoiseRouter,
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    anchor_wx: i32,
+    anchor_wz: i32,
+    anchor_y: i32,
+) {
+    // 1. Central Village Well (6x6) + Town Bell.
+    for dx in -2i32..=3i32 {
+        for dz in -2i32..=3i32 {
+            let wx: i32 = anchor_wx + dx
+            let wz: i32 = anchor_wz + dz
+            let rim: bool = dx == -2i32 || dx == 3i32 || dz == -2i32 || dz == 3i32
+            let post: bool = (dx == -1i32 || dx == 2i32) && (dz == -1i32 || dz == 2i32)
+            fill_foundation_down(mut scratch, base_wx, base_wz, wx, anchor_y - 1i32, wz, BLOCK_COBBLESTONE, 8i32)
+            if rim {
+                set_struct_block(mut scratch, base_wx, base_wz, wx, anchor_y, wz, BLOCK_COBBLESTONE)
+                set_struct_block(mut scratch, base_wx, base_wz, wx, anchor_y + 1i32, wz, BLOCK_AIR)
+            } else {
+                // Water shaft (`y-4..y`)
+                for wy in (anchor_y - 4i32)..=anchor_y {
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_WATER)
+                }
+                set_struct_block(mut scratch, base_wx, base_wz, wx, anchor_y - 5i32, wz, BLOCK_COBBLESTONE)
+            }
+            if post {
+                set_struct_block(mut scratch, base_wx, base_wz, wx, anchor_y + 1i32, wz, BLOCK_OAK_FENCE)
+                set_struct_block(mut scratch, base_wx, base_wz, wx, anchor_y + 2i32, wz, BLOCK_OAK_FENCE)
+                set_struct_block(mut scratch, base_wx, base_wz, wx, anchor_y + 3i32, wz, BLOCK_OAK_FENCE)
+            }
+            if dx >= -1i32 && dx <= 2i32 && dz >= -1i32 && dz <= 2i32 {
+                set_struct_block(mut scratch, base_wx, base_wz, wx, anchor_y + 4i32, wz, BLOCK_OAK_PLANKS)
+            }
+        }
+    }
+    // Village bell + torches on well corners.
+    set_struct_be_block(mut scratch, base_wx, base_wz, anchor_wx + 3i32, anchor_y + 1i32, anchor_wz, BLOCK_BELL, BE_BELL)
+    set_struct_block(mut scratch, base_wx, base_wz, anchor_wx - 2i32, anchor_y + 1i32, anchor_wz - 2i32, BLOCK_TORCH)
+    set_struct_block(mut scratch, base_wx, base_wz, anchor_wx + 3i32, anchor_y + 1i32, anchor_wz + 3i32, BLOCK_TORCH)
+
+    // 2. Dirt Path Roads radiating 22 blocks along N/S/E/W (3 blocks wide).
+    for step in -22i32..=22i32 {
+        for w in -1i32..=1i32 {
+            // East-West road
+            let rx: i32 = anchor_wx + step
+            let rz: i32 = anchor_wz + w
+            if abs_i32(step) > 3i32 {
+                let ry: i32 = local_surface_y_or(scratch, base_wx, base_wz, rx, rz, anchor_y)
+                if abs_i32(ry - anchor_y) <= 8i32 {
+                    set_struct_block(mut scratch, base_wx, base_wz, rx, ry, rz, BLOCK_DIRT_PATH)
+                    set_struct_block(mut scratch, base_wx, base_wz, rx, ry + 1i32, rz, BLOCK_AIR)
+                }
+            }
+            // North-South road
+            let nx: i32 = anchor_wx + w
+            let nz: i32 = anchor_wz + step
+            if abs_i32(step) > 3i32 {
+                let ny: i32 = local_surface_y_or(scratch, base_wx, base_wz, nx, nz, anchor_y)
+                if abs_i32(ny - anchor_y) <= 8i32 {
+                    set_struct_block(mut scratch, base_wx, base_wz, nx, ny, nz, BLOCK_DIRT_PATH)
+                    set_struct_block(mut scratch, base_wx, base_wz, nx, ny + 1i32, nz, BLOCK_AIR)
+                }
+            }
+        }
+    }
+
+    // 3. Street Lamps along the crossroads.
+    place_village_lamp(mut scratch, base_wx, base_wz, anchor_wx + 9i32, anchor_y, anchor_wz - 2i32)
+    place_village_lamp(mut scratch, base_wx, base_wz, anchor_wx - 9i32, anchor_y, anchor_wz + 2i32)
+    place_village_lamp(mut scratch, base_wx, base_wz, anchor_wx + 2i32, anchor_y, anchor_wz + 9i32)
+    place_village_lamp(mut scratch, base_wx, base_wz, anchor_wx - 2i32, anchor_y, anchor_wz - 9i32)
+
+    // 4. Three Oak/Cobblestone Cottages across neighboring chunks.
+    let s1: i64 = mth_get_seed(anchor_wx + 6i32, anchor_y, anchor_wz + 5i32) ^ router.seed
+    let s2: i64 = mth_get_seed(anchor_wx - 14i32, anchor_y, anchor_wz + 5i32) ^ router.seed
+    let s3: i64 = mth_get_seed(anchor_wx + 6i32, anchor_y, anchor_wz - 14i32) ^ router.seed
+    place_village_cottage(mut scratch, base_wx, base_wz, anchor_wx + 6i32, anchor_y, anchor_wz + 5i32, s1)
+    place_village_cottage(mut scratch, base_wx, base_wz, anchor_wx - 14i32, anchor_y, anchor_wz + 5i32, s2)
+    place_village_cottage(mut scratch, base_wx, base_wz, anchor_wx + 6i32, anchor_y, anchor_wz - 14i32, s3)
+
+    // 5. Two Irrigated Farm Plots (Wheat + Carrots).
+    place_village_farm(mut scratch, base_wx, base_wz, anchor_wx - 16i32, anchor_y, anchor_wz - 13i32, false)
+    place_village_farm(mut scratch, base_wx, base_wz, anchor_wx + 15i32, anchor_y, anchor_wz - 4i32, true)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Ruined Portal (Obsidian, Crying Obsidian, Netherrack, Magma, Loot Chest)
+// ---------------------------------------------------------------------------
+
+priv fn place_ruined_portal(
+    router: OverworldNoiseRouter,
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    ax: i32,
+    ay: i32,
+    az: i32,
+) {
+    // 1. Netherrack / magma / stone_bricks scattered apron (`-5..=5`).
+    for dx in -5i32..=5i32 {
+        for dz in -5i32..=5i32 {
+            let d2: i32 = dx * dx + dz * dz
+            if d2 > 26i32 { continue }
+            let wx: i32 = ax + dx
+            let wz: i32 = az + dz
+            let h: u64 = pos_hash_10(router.seed, wx, ay, wz)
+            if d2 <= 9i32 || h < 620u64 {
+                let ground_b: u16 = if h < 140u64 {
+                    BLOCK_MAGMA_BLOCK
+                } else if h < 360u64 {
+                    BLOCK_STONE_BRICKS
+                } else if h < 480u64 {
+                    BLOCK_CRACKED_STONE_BRICKS
+                } else if h < 560u64 {
+                    BLOCK_MOSSY_COBBLESTONE
+                } else {
+                    BLOCK_NETHERRACK
+                }
+                set_struct_block(mut scratch, base_wx, base_wz, wx, ay, wz, ground_b)
+                fill_foundation_down(mut scratch, base_wx, base_wz, wx, ay - 1i32, wz, BLOCK_NETHERRACK, 5i32)
+                set_struct_block(mut scratch, base_wx, base_wz, wx, ay + 1i32, wz, BLOCK_AIR)
+                set_struct_block(mut scratch, base_wx, base_wz, wx, ay + 2i32, wz, BLOCK_AIR)
+            }
+        }
+    }
+
+    // 2. Broken Obsidian & Crying Obsidian Portal Arch (`5` wide x `6` tall).
+    for dx in -2i32..=2i32 {
+        for dy in 1i32..=6i32 {
+            let is_frame: bool = dx == -2i32 || dx == 2i32 || dy == 1i32 || dy == 6i32
+            if !is_frame {
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az, BLOCK_AIR)
+                continue
+            }
+            // Top-right corner intentionally ruined / missing like authentic Vanilla ruined portals.
+            if dx == 2i32 && dy >= 5i32 {
+                continue
+            }
+            let h: u64 = pos_hash_10(router.seed, ax + dx, ay + dy, az)
+            let frame_blk: u16 = if h < 260u64 { BLOCK_CRYING_OBSIDIAN } else { BLOCK_OBSIDIAN }
+            set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az, frame_blk)
+        }
+    }
+
+    // Gold block crown & fallen obsidian pieces.
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 7i32, az, BLOCK_GOLD_BLOCK)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 3i32, ay + 1i32, az + 1i32, BLOCK_OBSIDIAN)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 3i32, ay + 1i32, az + 2i32, BLOCK_CRYING_OBSIDIAN)
+
+    // Loot chest block entity (`minecraft:chests/ruined_portal`).
+    let loot_seed: i64 = mth_get_seed(ax - 3i32, ay + 1i32, az + 2i32) ^ router.seed
+    set_struct_chest(mut scratch, base_wx, base_wz, ax - 3i32, ay + 1i32, az + 2i32, LOOT_RUINED_PORTAL, loot_seed)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Desert Temple / Desert Pyramid (21x21 + Twin Towers + Hidden TNT Chamber)
+// ---------------------------------------------------------------------------
+
+priv fn place_desert_temple(
+    router: OverworldNoiseRouter,
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    ax: i32,
+    ay: i32,
+    az: i32,
+) {
+    // 1. Main 21x21 stepped sandstone pyramid (`dx, dz in -10..=10`, height 10).
+    for dy in 0i32..=10i32 {
+        let half: i32 = 10i32 - dy
+        for dx in -half..=half {
+            for dz in -half..=half {
+                let wx: i32 = ax + dx
+                let wz: i32 = az + dz
+                let shell: bool = abs_i32(dx) == half || abs_i32(dz) == half || dy == 0i32 || dy == 10i32
+                if dy == 0i32 {
+                    fill_foundation_down(mut scratch, base_wx, base_wz, wx, ay - 1i32, wz, BLOCK_SANDSTONE, 10i32)
+                }
+                if shell {
+                    let blk: u16 = if dy == 0i32 && (abs_i32(dx) == 0i32 && abs_i32(dz) == 0i32) {
+                        BLOCK_BLUE_TERRACOTTA
+                    } else if dy == 0i32 && (abs_i32(dx) == 2i32 || abs_i32(dz) == 2i32) && abs_i32(dx) <= 2i32 && abs_i32(dz) <= 2i32 {
+                        BLOCK_ORANGE_TERRACOTTA
+                    } else if dy == 1i32 && (abs_i32(dx) == half || abs_i32(dz) == half) {
+                        BLOCK_CUT_SANDSTONE
+                    } else if dy == 10i32 {
+                        BLOCK_SMOOTH_SANDSTONE
+                    } else {
+                        BLOCK_SANDSTONE
+                    }
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, blk)
+                } else {
+                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, BLOCK_AIR)
+                }
+            }
+        }
+    }
+
+    // Front entrance opening on `-Z` side (`dx in -1..=1, dy in 1..=3`).
+    for dx in -1i32..=1i32 {
+        for dy in 1i32..=3i32 {
+            set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az - 10i32, BLOCK_AIR)
+            set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az - 9i32, BLOCK_AIR)
+        }
+    }
+
+    // 2. Twin Front Towers (`5x5`, height `11`) with orange/chiseled sandstone glyphs.
+    for side in 0i32..2i32 {
+        let tx: i32 = if side == 0i32 { ax - 8i32 } else { ax + 8i32 }
+        let tz: i32 = az - 8i32
+        for dy in 0i32..=11i32 {
+            for dx in -2i32..=2i32 {
+                for dz in -2i32..=2i32 {
+                    let wall: bool = abs_i32(dx) == 2i32 || abs_i32(dz) == 2i32 || dy == 0i32 || dy == 11i32
+                    let blk: u16 = if !wall {
+                        BLOCK_AIR
+                    } else if dy == 4i32 && (dx == 0i32 || dz == 0i32) {
+                        BLOCK_ORANGE_TERRACOTTA
+                    } else if dy == 5i32 && (abs_i32(dx) == 1i32 || abs_i32(dz) == 1i32) {
+                        BLOCK_ORANGE_TERRACOTTA
+                    } else if dy == 6i32 {
+                        BLOCK_CHISELED_SANDSTONE
+                    } else if dy == 11i32 && ((dx + dz) & 1i32) == 0i32 {
+                        BLOCK_CUT_SANDSTONE
+                    } else {
+                        BLOCK_SANDSTONE
+                    }
+                    set_struct_block(mut scratch, base_wx, base_wz, tx + dx, ay + dy, tz + dz, blk)
+                }
+            }
+        }
+    }
+
+    // 3. Hidden Underground Treasure Shaft & TNT Trap Chamber (`ay - 12 .. ay - 1`).
+    for dy in -12i32..=-1i32 {
+        for dx in -2i32..=2i32 {
+            for dz in -2i32..=2i32 {
+                let wall: bool = abs_i32(dx) == 2i32 || abs_i32(dz) == 2i32 || dy == -12i32
+                let blk: u16 = if wall {
+                    BLOCK_CUT_SANDSTONE
+                } else if dy == -11i32 {
+                    BLOCK_TNT
+                } else if dy == -10i32 {
+                    BLOCK_SANDSTONE
+                } else {
+                    BLOCK_AIR
+                }
+                set_struct_block(mut scratch, base_wx, base_wz, ax + dx, ay + dy, az + dz, blk)
+            }
+        }
+    }
+    // Central pressure plate over the 3x3 TNT pit + 4 loot chests on cardinal sides.
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay - 9i32, az, BLOCK_STONE_PRESSURE_PLATE)
+    let ls: i64 = mth_get_seed(ax, ay - 9i32, az) ^ router.seed
+    set_struct_chest(mut scratch, base_wx, base_wz, ax + 1i32, ay - 9i32, az, LOOT_DESERT_PYRAMID, ls + 1i64)
+    set_struct_chest(mut scratch, base_wx, base_wz, ax - 1i32, ay - 9i32, az, LOOT_DESERT_PYRAMID, ls + 2i64)
+    set_struct_chest(mut scratch, base_wx, base_wz, ax, ay - 9i32, az + 1i32, LOOT_DESERT_PYRAMID, ls + 3i64)
+    set_struct_chest(mut scratch, base_wx, base_wz, ax, ay - 9i32, az - 1i32, LOOT_DESERT_PYRAMID, ls + 4i64)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Pillager Outpost (Cobblestone & Dark Oak Watchtower + Loot Chest)
+// ---------------------------------------------------------------------------
+
+priv fn place_pillager_outpost(
+    router: OverworldNoiseRouter,
+    mut scratch: ChunkScratch,
+    base_wx: i32,
+    base_wz: i32,
+    ax: i32,
+    ay: i32,
+    az: i32,
+) {
+    // 1. Stone/cobblestone base (`9x9`, `dy = 0..4`) + Dark Oak & Birch timber upper stories (`dy = 5..14`).
+    for dy in 0i32..=14i32 {
+        let half: i32 = if dy <= 4i32 { 4i32 } else if dy <= 10i32 { 3i32 } else { 4i32 }
+        for dx in -half..=half {
+            for dz in -half..=half {
+                let wx: i32 = ax + dx
+                let wz: i32 = az + dz
+                if dy == 0i32 {
+                    fill_foundation_down(mut scratch, base_wx, base_wz, wx, ay - 1i32, wz, BLOCK_COBBLESTONE, 10i32)
+                }
+                let edge_x: bool = abs_i32(dx) == half
+                let edge_z: bool = abs_i32(dz) == half
+                let corner: bool = edge_x && edge_z
+                let floor_lvl: bool = dy == 0i32 || dy == 5i32 || dy == 10i32 || dy == 14i32
+
+                let blk: u16 = if corner && dy <= 13i32 {
+                    BLOCK_DARK_OAK_LOG
+                } else if dy == 14i32 {
+                    if edge_x || edge_z { BLOCK_DARK_OAK_PLANKS } else { BLOCK_SPRUCE_PLANKS }
+                } else if dy == 11i32 && (edge_x || edge_z) {
+                    BLOCK_DARK_OAK_FENCE
+                } else if dy >= 12i32 && (edge_x || edge_z) {
+                    if ((dx + dz) & 1i32) == 0i32 { BLOCK_DARK_OAK_LOG } else { BLOCK_AIR }
+                } else if floor_lvl {
+                    if dy == 0i32 { BLOCK_COBBLESTONE } else { BLOCK_DARK_OAK_PLANKS }
+                } else if edge_x || edge_z {
+                    if dy <= 4i32 {
+                        if dz == -half && dx == 0i32 && dy <= 2i32 { BLOCK_AIR } else { BLOCK_COBBLESTONE }
+                    } else if dy == 7i32 && (dx == 0i32 || dz == 0i32) {
+                        BLOCK_IRON_BARS
+                    } else {
+                        BLOCK_BIRCH_PLANKS
+                    }
+                } else {
+                    BLOCK_AIR
+                }
+                set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, blk)
+            }
+        }
+    }
+
+    // Watchtower torches & top-floor loot chest (`minecraft:chests/pillager_outpost`).
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 3i32, ay + 12i32, az - 3i32, BLOCK_TORCH)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 3i32, ay + 12i32, az + 3i32, BLOCK_TORCH)
+    set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 6i32, az, BLOCK_TORCH)
+    let loot_seed: i64 = mth_get_seed(ax + 2i32, ay + 11i32, az) ^ router.seed
+    set_struct_chest(mut scratch, base_wx, base_wz, ax + 2i32, ay + 11i32, az, LOOT_PILLAGER_OUTPOST, loot_seed)
+
+    // Small camp target & lantern outside tower.
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 7i32, ay + 1i32, az, BLOCK_OAK_FENCE)
+    set_struct_block(mut scratch, base_wx, base_wz, ax + 7i32, ay + 2i32, az, BLOCK_HAY_BLOCK)
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 7i32, ay + 1i32, az, BLOCK_DARK_OAK_FENCE)
+    set_struct_block(mut scratch, base_wx, base_wz, ax - 7i32, ay + 2i32, az, BLOCK_LANTERN)
+}
+
+// ---------------------------------------------------------------------------
+// Public Multi-Chunk Structure Dispatcher (Zero-Alloc, Order-Independent)
+// ---------------------------------------------------------------------------
+
+/// Checks all deterministic structure cells within reach of `(chunk_x, chunk_z)` and stamps
+/// every overlapping piece of Plains Villages, Ruined Portals, Desert Temples, and Pillager
+/// Outposts cleanly clipped to this chunk with ZERO heap allocations.
+pub fn place_overworld_structures(
+    router: OverworldNoiseRouter,
+    chunk_x: i32,
+    chunk_z: i32,
+    mut scratch: ChunkScratch,
+) {
+    let base_wx: i32 = chunk_x * 16i32
+    let base_wz: i32 = chunk_z * 16i32
+    let seed: i64 = router.seed
+
+    // 1. Plains Villages (`reach = 2` chunks around anchor).
+    let vx0: i32 = floor_div_i32(chunk_x - 2i32, VILLAGE_SPACING)
+    let vx1: i32 = floor_div_i32(chunk_x + 2i32, VILLAGE_SPACING)
+    let vz0: i32 = floor_div_i32(chunk_z - 2i32, VILLAGE_SPACING)
+    let vz1: i32 = floor_div_i32(chunk_z + 2i32, VILLAGE_SPACING)
+    let gx: i32 = vx0
+    while gx <= vx1 {
+        let gz: i32 = vz0
+        while gz <= vz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, VILLAGE_SPACING, VILLAGE_SEPARATION, VILLAGE_SALT)
+            if abs_i32(acx - chunk_x) <= 2i32 && abs_i32(acz - chunk_z) <= 2i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let (ay, b) = structure_anchor_surface(router, awx, awz)
+                if b == BIOME_PLAINS || b == BIOME_SAVANNA {
+                    place_plains_village(router, mut scratch, base_wx, base_wz, awx, awz, ay)
+                }
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+
+    // 2. Ruined Portals (`reach = 1` chunk around anchor; spawns on any non-deep-ocean land).
+    let px0: i32 = floor_div_i32(chunk_x - 1i32, RUINED_PORTAL_SPACING)
+    let px1: i32 = floor_div_i32(chunk_x + 1i32, RUINED_PORTAL_SPACING)
+    let pz0: i32 = floor_div_i32(chunk_z - 1i32, RUINED_PORTAL_SPACING)
+    let pz1: i32 = floor_div_i32(chunk_z + 1i32, RUINED_PORTAL_SPACING)
+    gx = px0
+    while gx <= px1 {
+        let gz: i32 = pz0
+        while gz <= pz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, RUINED_PORTAL_SPACING, RUINED_PORTAL_SEPARATION, RUINED_PORTAL_SALT)
+            if abs_i32(acx - chunk_x) <= 1i32 && abs_i32(acz - chunk_z) <= 1i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let (ay, b) = structure_anchor_surface(router, awx, awz)
+                if b != BIOME_OCEAN && b != BIOME_DEEP_OCEAN {
+                    place_ruined_portal(router, mut scratch, base_wx, base_wz, awx, ay, awz)
+                }
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+
+    // 3. Desert Temples (`reach = 1` chunk around anchor; spawns in Desert).
+    let dx0: i32 = floor_div_i32(chunk_x - 1i32, DESERT_TEMPLE_SPACING)
+    let dx1: i32 = floor_div_i32(chunk_x + 1i32, DESERT_TEMPLE_SPACING)
+    let dz0: i32 = floor_div_i32(chunk_z - 1i32, DESERT_TEMPLE_SPACING)
+    let dz1: i32 = floor_div_i32(chunk_z + 1i32, DESERT_TEMPLE_SPACING)
+    gx = dx0
+    while gx <= dx1 {
+        let gz: i32 = dz0
+        while gz <= dz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, DESERT_TEMPLE_SPACING, DESERT_TEMPLE_SEPARATION, DESERT_TEMPLE_SALT)
+            if abs_i32(acx - chunk_x) <= 1i32 && abs_i32(acz - chunk_z) <= 1i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let (ay, b) = structure_anchor_surface(router, awx, awz)
+                if b == BIOME_DESERT {
+                    place_desert_temple(router, mut scratch, base_wx, base_wz, awx, ay, awz)
+                }
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+
+    // 4. Pillager Outposts (`reach = 1` chunk around anchor; Plains/Desert/Savanna/Taiga/Snowy Plains).
+    let ox0: i32 = floor_div_i32(chunk_x - 1i32, PILLAGER_OUTPOST_SPACING)
+    let ox1: i32 = floor_div_i32(chunk_x + 1i32, PILLAGER_OUTPOST_SPACING)
+    let oz0: i32 = floor_div_i32(chunk_z - 1i32, PILLAGER_OUTPOST_SPACING)
+    let oz1: i32 = floor_div_i32(chunk_z + 1i32, PILLAGER_OUTPOST_SPACING)
+    gx = ox0
+    while gx <= ox1 {
+        let gz: i32 = oz0
+        while gz <= oz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, PILLAGER_OUTPOST_SPACING, PILLAGER_OUTPOST_SEPARATION, PILLAGER_OUTPOST_SALT)
+            if abs_i32(acx - chunk_x) <= 1i32 && abs_i32(acz - chunk_z) <= 1i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let (ay, b) = structure_anchor_surface(router, awx, awz)
+                if b == BIOME_PLAINS || b == BIOME_DESERT || b == BIOME_SAVANNA || b == BIOME_TAIGA || b == BIOME_SNOWY_PLAINS {
+                    place_pillager_outpost(router, mut scratch, base_wx, base_wz, awx, ay, awz)
+                }
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+}
