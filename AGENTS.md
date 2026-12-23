@@ -1,9 +1,11 @@
 # MC Hyper
 
-Zero-JVM Minecraft server (`hyper-v1` trunk, Rust + pure-Blood stack: `blood-server/`, `blood-anvil/`, `blood-jvm/`, `blood-mod-aot/`), paired with `mc-client-hyper` (client) and `modding-accelerator` (version/loader rules & Java oracle). Update `scoreboard.md` after each measured step.
+Drop-in pure-Blood Minecraft server (`hyper-v1` trunk: `blood-jvm/`, `blood-mixin/`, `blood-mod-aot/`, `blood-worldgen/`, `blood-server/`, `blood-anvil/`). Point it at an existing server or modpack folder to run any mod, plugin, loader (NeoForge, Fabric, Forge, Quilt, Paper/Spigot), and version faster by executing real game and mod bytecode directly in Blood, keeping worlds compatible with stock Minecraft.
 
-- **Real game assets only (zero mocks/toy benches):** verify and benchmark against real unmodified Minecraft server JARs, real `.mca` regions, and real Fabric/NeoForge mod JARs with bit-for-bit parity against HotSpot JDK 25; keep copyrighted Mojang JARs out of Git.
-- **Real Mojang `.nbt` & Jigsaw templates only (`blood-worldgen/`):** `blood-worldgen` MUST load and assemble real Mojang `1.21.1` `.nbt` structure templates and `template_pool/*.json` Jigsaw graphs directly from the real read-only `1.21.1` server JAR (preserving exact blockstate `Name` + `Properties`, rotation, and mirroring) — NEVER hand-code boxy imitation structure rooms!
-- **Blood builds & gates:** run heavy Blood builds, scrubbed tests (`BLOOD_RT_SCRUB=1 blood test --release`), `blood check --all-errors`, explicit-file `blood lint`, and benchmarks on Linux `dev-box` (`ssh t3`). Keep `package.lock` at the workspace/package root.
-- **Rust golden guard:** `tools/land.ts` (`fixtures/golden/`). Keep public Rust module lists and dispatch tables alphabetical; keep missing providers explicit; leave live ARK servers untouched.
-- Land with `door` on `hyper-v1` (private repo, no push CI).
+## Working in this repo
+
+- `../modding-accelerator` (MMT) owns shared loader/version knowledge and the Java-vs-Blood oracle (`mmt.cmd dev oracle blood-compat --all-known`, `mmt.cmd dev oracle check --blood`); run it first to batch whole missing subsystems instead of one-by-one fixes.
+- Keep `blood-jvm/`, `blood-mixin/`, and `blood-mod-aot/` clean so they stay shareable with `../mc-client-hyper`, and update `scoreboard.md` after each measured step.
+- Verify against real read-only Mojang/modpack JARs and real `.nbt`/`.mca` data (using real Mojang `.nbt` and Jigsaw templates in `blood-worldgen/`) with bit-exact HotSpot parity; keep Mojang and mod JARs out of Git.
+- Run Linux `dev-box` builds and checks via `blood-t3 <pkg> -- verify` (`blood check --all-errors`, explicit-file `blood lint`, `BLOOD_RT_SCRUB=1 blood test --release`). Keep `package.lock` at the workspace root and leave live ARK servers untouched.
+- Land on `hyper-v1` with `door` (private repo, no push CI), checkpointing every 20-30 minutes instead of long unlanded loops.
