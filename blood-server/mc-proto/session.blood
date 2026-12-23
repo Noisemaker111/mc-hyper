@@ -1,0 +1,835 @@
+/// Per-connection MC 1.21.1 protocol state machine, multiplayer presence & movement
+/// synchronization driven by `mc_tick` SIMD `trackXZ`, and block break/place mutations
+/// backed by `mc_world.WorldRegions`.
+namespace mc_proto
+
+pub const PLAYER_TRACK_RANGE: i32 = 128i32
+pub const PLAYER_VIEW_RANGE: i32 = 128i32
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ConnPhase {
+    Handshaking,
+    Status,
+    Login,
+    ConfigWaitKnownPacks,
+    ConfigWaitFinishAck,
+    Play,
+    Closed,
+}
+
+pub enum ClientAction {
+    EnteredPlay,
+    ChatCommand { cmd: str },
+    ChatMessage { msg: str },
+    BreakBlock { pos: mc_world.BlockPos, sequence: i32 },
+    PlaceBlock { clicked: mc_world.BlockPos, face: i32, sequence: i32 },
+}
+
+pub struct ConnState {
+    pub id: u64
+    pub entity_id: i32
+    pub phase: ConnPhase
+    pub protocol_version: i32
+    pub compression_threshold: i32
+    pub username: str
+    pub uuid: Vec<u8>
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+    pub on_ground: bool
+    pub last_sent_x: f64
+    pub last_sent_y: f64
+    pub last_sent_z: f64
+    pub last_sent_yaw: f32
+    pub last_sent_pitch: f32
+    pub pos_dirty: bool
+    pub held_slot: i16
+    pub known_peers: Vec<i32>
+    pub tab_peers: Vec<i32>
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    pub should_close: bool
+    pub packets_in: u64
+    pub packets_out: u64
+}
+
+pub struct SessionSlot {
+    pub active: bool
+    pub raw_fd: i32
+    pub want_write: bool
+    pub conn: ConnState
+}
+
+priv fn default_uuid_bytes() -> Vec<u8> {
+    let u: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    for _ in 0u64..16u64 {
+        u.push(0u8)
+    }
+    u
+}
+
+pub fn new_conn_state(id: u64, entity_id: i32, spawn_x: f64, spawn_y: f64, spawn_z: f64) -> ConnState {
+    ConnState {
+        id,
+        entity_id,
+        phase: ConnPhase.Handshaking,
+        protocol_version: PROTOCOL_1_21_1,
+        compression_threshold: -1,
+        username: "",
+        uuid: default_uuid_bytes(),
+        x: spawn_x,
+        y: spawn_y,
+        z: spawn_z,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        on_ground: true,
+        last_sent_x: spawn_x,
+        last_sent_y: spawn_y,
+        last_sent_z: spawn_z,
+        last_sent_yaw: 0.0f32,
+        last_sent_pitch: 0.0f32,
+        pos_dirty: false,
+        held_slot: 0i16,
+        known_peers: [],
+        tab_peers: [],
+        rx: std.bytes.Bytes.with_capacity(4096u64),
+        tx: std.bytes.Bytes.with_capacity(16_384u64),
+        should_close: false,
+        packets_in: 0u64,
+        packets_out: 0u64,
+    }
+}
+
+pub fn empty_session_slot() -> SessionSlot {
+    SessionSlot {
+        active: false,
+        raw_fd: -1,
+        want_write: false,
+        conn: new_conn_state(0u64, 0, 0.5, 65.0, 0.5),
+    }
+}
+
+pub fn send_packet(mut conn: ConnState, packet_id: i32, payload: [u8]) {
+    encode_frame(mut conn.tx, packet_id, payload, conn.compression_threshold)
+    conn.packets_out += 1u64
+}
+
+pub fn count_online_players(slots: [SessionSlot]) -> i32 {
+    let count: i32 = 0
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.phase == ConnPhase.Play {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn vec_contains_i32(xs: [i32], target: i32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vec_remove_i32(mut xs: Vec<i32>, target: i32) {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == target {
+            let last_idx: u64 = xs.len() - 1u64
+            if i != last_idx {
+                xs[i] = xs[last_idx]
+            }
+            let _popped: i32 = xs.pop() catch {
+                NotFound { .. } => 0,
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn block_state_for_hotbar_slot(slot: i16) -> u16 {
+    match slot {
+        0i16 => mc_world.STONE_STATE,
+        1i16 => mc_world.COBBLESTONE_STATE,
+        2i16 => mc_world.OAK_PLANKS_STATE,
+        3i16 => mc_world.OAK_LOG_STATE,
+        4i16 => mc_world.GRASS_BLOCK_STATE,
+        5i16 => mc_world.DIRT_STATE,
+        6i16 => mc_world.SAND_STATE,
+        7i16 => mc_world.OAK_LEAVES_STATE,
+        8i16 => mc_world.DEEPSLATE_1211_STATE,
+        _ => mc_world.STONE_STATE,
+    }
+}
+
+priv fn offset_by_face(pos: mc_world.BlockPos, face: i32) -> mc_world.BlockPos {
+    match face {
+        0 => mc_world.BlockPos { x: pos.x, y: pos.y - 1, z: pos.z },
+        1 => mc_world.BlockPos { x: pos.x, y: pos.y + 1, z: pos.z },
+        2 => mc_world.BlockPos { x: pos.x, y: pos.y, z: pos.z - 1 },
+        3 => mc_world.BlockPos { x: pos.x, y: pos.y, z: pos.z + 1 },
+        4 => mc_world.BlockPos { x: pos.x - 1, y: pos.y, z: pos.z },
+        5 => mc_world.BlockPos { x: pos.x + 1, y: pos.y, z: pos.z },
+        _ => pos,
+    }
+}
+
+priv fn handle_handshake(mut conn: ConnState, payload: [u8]) fails { WireError } {
+    let (proto, p1) = read_varint(payload, 0u64)?
+    let (_addr, p2) = read_string(payload, p1)?
+    let (_port, p3) = read_u16_be(payload, p2)?
+    let (next_state, _p4) = read_varint(payload, p3)?
+    conn.protocol_version = proto
+    if next_state == 1 {
+        conn.phase = ConnPhase.Status
+    } else if next_state == 2 {
+        conn.phase = ConnPhase.Login
+    } else {
+        conn.should_close = true
+        conn.phase = ConnPhase.Closed
+    }
+}
+
+priv fn handle_status(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerConfig, online: i32) fails { WireError } {
+    if packet_id == 0x00 {
+        let json = "{\"version\":{\"name\":\"1.21.1\",\"protocol\":767},\"players\":{\"max\":${cfg.max_players},\"online\":${online}},\"description\":{\"text\":\"${cfg.motd}\"}}"
+        let body = std.bytes.Bytes.with_capacity(json.len() + 8u64)
+        write_string(mut body, json)
+        send_packet(mut conn, 0x00, body.view_of())
+    } else if packet_id == 0x01 {
+        let (ping_val, _end) = read_i64_be(payload, 0u64)?
+        let body = std.bytes.Bytes.with_capacity(8u64)
+        write_i64_be(mut body, ping_val)
+        send_packet(mut conn, 0x01, body.view_of())
+    }
+}
+
+priv fn handle_login(mut conn: ConnState, packet_id: i32, payload: [u8], cfg: ServerConfig, shared: SharedPayloads) fails { WireError } {
+    if packet_id == 0x00 {
+        let (name, p1) = read_string(payload, 0u64)?
+        if p1 + 16u64 > payload.len() {
+            fail WireError.Truncated
+        }
+        conn.username = name.clone()
+        conn.uuid.clear()
+        for i in 0u64..16u64 {
+            conn.uuid.push(payload[p1 + i])
+        }
+
+        // Optional SetCompression (0x03) before enabling threshold for LoginSuccess onward
+        if cfg.compression_threshold >= 0 {
+            let comp = std.bytes.Bytes.with_capacity(8u64)
+            write_varint(mut comp, cfg.compression_threshold)
+            send_packet(mut conn, 0x03, comp.view_of())
+            conn.compression_threshold = cfg.compression_threshold
+        }
+
+        // LoginSuccess (0x02): 16-byte UUID + username + 0 properties + strict=false
+        let ls = std.bytes.Bytes.with_capacity(32u64 + name.len())
+        ls.push_bytes(conn.uuid.view_of())
+        write_string(mut ls, name)
+        write_varint(mut ls, 0)
+        write_bool(mut ls, false)
+        send_packet(mut conn, 0x02, ls.view_of())
+    } else if packet_id == 0x03 {
+        // LoginAcknowledged -> enter Configuration and send SelectKnownPacks (0x0E)
+        conn.phase = ConnPhase.ConfigWaitKnownPacks
+        send_packet(mut conn, 0x0e, shared.select_known_packs.view_of())
+    }
+}
+
+priv fn handle_config(
+    mut conn: ConnState,
+    packet_id: i32,
+    payload: [u8],
+    cfg: ServerConfig,
+    shared: SharedPayloads,
+    mut host: WorldHost,
+    mut actions: Vec<ClientAction>,
+) fails { WireError } {
+    if conn.phase == ConnPhase.ConfigWaitKnownPacks {
+        if packet_id == 0x07 {
+            for i in 0u64..shared.registries.len() {
+                send_packet(mut conn, 0x07, shared.registries[i].view_of())
+            }
+            send_packet(mut conn, 0x0d, shared.update_tags.view_of())
+            let empty: [u8] = []
+            send_packet(mut conn, 0x03, empty)
+            conn.phase = ConnPhase.ConfigWaitFinishAck
+        } else if packet_id == 0x02 {
+            let (ch, rest) = read_string(payload, 0u64)?
+            if ch == "minecraft:register" || ch == "neoforge:register" {
+                let reply = std.bytes.Bytes.with_capacity(payload.len())
+                write_string(mut reply, ch)
+                reply.push_bytes(payload[rest..payload.len()])
+                send_packet(mut conn, 0x01, reply.view_of())
+            }
+        }
+    } else if conn.phase == ConnPhase.ConfigWaitFinishAck {
+        if packet_id == 0x03 {
+            conn.phase = ConnPhase.Play
+            emit_play_join_burst(mut conn, cfg, mut host)
+            actions.push(ClientAction.EnteredPlay)
+        }
+    }
+}
+
+/// Emits the full 1.21.1 Play join burst, streaming every loaded chunk in `host.chunk_cache`
+/// (5x5 = 25 varied Overworld chunks by default, serialized directly from `mc_world`).
+priv fn emit_play_join_burst(mut conn: ConnState, cfg: ServerConfig, mut host: WorldHost) {
+    let view_dist: i32 = if cfg.chunk_radius + 2 > 8 { cfg.chunk_radius + 2 } else { 8 }
+
+    // 1. VanillaPlayLoginS2C (0x2B)
+    let login = encode_play_login(conn.entity_id, cfg.max_players, view_dist)
+    send_packet(mut conn, S2C_LOGIN, login.view_of())
+
+    // 2. SetDefaultSpawnPositionS2C (0x56)
+    let spawn = std.bytes.Bytes.with_capacity(16u64)
+    spawn.push_u64_be(pack_block_pos_1211(0, host.spawn_y.to_i32(), 0))
+    write_f32_be(mut spawn, 0.0f32)
+    send_packet(mut conn, S2C_SET_DEFAULT_SPAWN, spawn.view_of())
+
+    // 3. SetHeldItemS2C (0x53)
+    let held = std.bytes.Bytes.with_capacity(1u64)
+    held.push_byte(0u8)
+    send_packet(mut conn, S2C_SET_HELD_ITEM, held.view_of())
+
+    // 4. GameEventS2C(13 = StartWaitingForLevelChunks) (0x22)
+    let ge = std.bytes.Bytes.with_capacity(5u64)
+    ge.push_byte(13u8)
+    write_f32_be(mut ge, 0.0f32)
+    send_packet(mut conn, S2C_GAME_EVENT, ge.view_of())
+
+    // 5. SetCenterChunk (0x54)
+    let center = std.bytes.Bytes.with_capacity(4u64)
+    write_varint(mut center, 0)
+    write_varint(mut center, 0)
+    send_packet(mut conn, S2C_SET_CENTER_CHUNK, center.view_of())
+
+    // 6. ChunkBatchStartS2C (0x0D)
+    let empty: [u8] = []
+    send_packet(mut conn, S2C_CHUNK_BATCH_START, empty)
+
+    // 7. Stream all real multi-chunk Overworld paletted chunks from mc_world (cached framed zlib)
+    let n_chunks: u64 = host.chunk_cache.len()
+    for ci in 0u64..n_chunks {
+        host.ensure_chunk_framed(ci, conn.compression_threshold)
+        conn.tx.push_bytes(host.chunk_cache[ci].framed_chunk.view_of())
+        conn.packets_out += 1u64
+    }
+
+    // 8. ChunkBatchFinishedS2C (0x0C)
+    let cbf = std.bytes.Bytes.with_capacity(4u64)
+    write_varint(mut cbf, n_chunks.to_i32())
+    send_packet(mut conn, S2C_CHUNK_BATCH_FINISHED, cbf.view_of())
+
+    // 9. Self PlayerInfoUpdate (0x3E) so client tab list has own entry immediately
+    let self_info = encode_player_info_add(conn.uuid.view_of(), conn.username, 1, 0)
+    send_packet(mut conn, S2C_PLAYER_INFO_UPDATE, self_info.view_of())
+
+    // 10. SynchronizePlayerPosition (0x40)
+    conn.x = host.spawn_x
+    conn.y = host.spawn_y
+    conn.z = host.spawn_z
+    conn.last_sent_x = host.spawn_x
+    conn.last_sent_y = host.spawn_y
+    conn.last_sent_z = host.spawn_z
+    let pos = std.bytes.Bytes.with_capacity(40u64)
+    write_f64_be(mut pos, conn.x)
+    write_f64_be(mut pos, conn.y)
+    write_f64_be(mut pos, conn.z)
+    write_f32_be(mut pos, 0.0f32)
+    write_f32_be(mut pos, 0.0f32)
+    pos.push_byte(0u8) // flags
+    write_varint(mut pos, 1) // teleport_id = 1
+    send_packet(mut conn, S2C_SYNC_PLAYER_POS, pos.view_of())
+
+    // 11. PlayKeepAliveS2C (0x26)
+    let ka = std.bytes.Bytes.with_capacity(8u64)
+    write_i64_be(mut ka, PLAY_KEEP_ALIVE_ID_BASE)
+    send_packet(mut conn, S2C_KEEP_ALIVE, ka.view_of())
+}
+
+priv fn handle_play(mut conn: ConnState, packet_id: i32, payload: [u8], mut actions: Vec<ClientAction>) fails { WireError } {
+    if packet_id == C2S_CHAT_COMMAND {
+        let (cmd, _end) = read_string(payload, 0u64)?
+        actions.push(ClientAction.ChatCommand { cmd })
+    } else if packet_id == C2S_CHAT_MESSAGE {
+        let (msg, _end) = read_string(payload, 0u64)?
+        actions.push(ClientAction.ChatMessage { msg })
+    } else if packet_id == C2S_SET_PLAYER_POS {
+        let (x, p1) = read_f64_be(payload, 0u64)?
+        let (y, p2) = read_f64_be(payload, p1)?
+        let (z, p3) = read_f64_be(payload, p2)?
+        let (on_ground, _p4) = read_bool(payload, p3)?
+        conn.x = x
+        conn.y = y
+        conn.z = z
+        conn.on_ground = on_ground
+        conn.pos_dirty = true
+    } else if packet_id == C2S_SET_PLAYER_POS_ROT {
+        let (x, p1) = read_f64_be(payload, 0u64)?
+        let (y, p2) = read_f64_be(payload, p1)?
+        let (z, p3) = read_f64_be(payload, p2)?
+        let (yaw, p4) = read_f32_be(payload, p3)?
+        let (pitch, p5) = read_f32_be(payload, p4)?
+        let (on_ground, _p6) = read_bool(payload, p5)?
+        conn.x = x
+        conn.y = y
+        conn.z = z
+        conn.yaw = yaw
+        conn.pitch = pitch
+        conn.on_ground = on_ground
+        conn.pos_dirty = true
+    } else if packet_id == C2S_SET_PLAYER_ROT {
+        let (yaw, p1) = read_f32_be(payload, 0u64)?
+        let (pitch, p2) = read_f32_be(payload, p1)?
+        let (on_ground, _p3) = read_bool(payload, p2)?
+        conn.yaw = yaw
+        conn.pitch = pitch
+        conn.on_ground = on_ground
+        conn.pos_dirty = true
+    } else if packet_id == C2S_SET_PLAYER_ON_GROUND {
+        let (on_ground, _p1) = read_bool(payload, 0u64)?
+        conn.on_ground = on_ground
+    } else if packet_id == C2S_SET_HELD_ITEM {
+        let (slot, _p1) = read_i16_be(payload, 0u64)?
+        if slot >= 0i16 && slot <= 8i16 {
+            conn.held_slot = slot
+        }
+    } else if packet_id == C2S_PLAYER_ACTION {
+        let (status, p1) = read_varint(payload, 0u64)?
+        let (packed, p2) = read_u64_be(payload, p1)?
+        let (_face, p3) = read_u8(payload, p2)?
+        let (sequence, _p4) = read_varint(payload, p3)?
+        // Status 0 = start destroy (creative instant break), status 2 = finish destroy
+        if status == 0 || status == 2 {
+            actions.push(ClientAction.BreakBlock {
+                pos: unpack_block_pos_1211(packed),
+                sequence,
+            })
+        }
+    } else if packet_id == C2S_USE_ITEM_ON {
+        let (_hand, p1) = read_varint(payload, 0u64)?
+        let (packed, p2) = read_u64_be(payload, p1)?
+        let (face, p3) = read_varint(payload, p2)?
+        let (_cx, p4) = read_f32_be(payload, p3)?
+        let (_cy, p5) = read_f32_be(payload, p4)?
+        let (_cz, p6) = read_f32_be(payload, p5)?
+        let (_inside, p7) = read_bool(payload, p6)?
+        let (sequence, _p8) = read_varint(payload, p7)?
+        actions.push(ClientAction.PlaceBlock {
+            clicked: unpack_block_pos_1211(packed),
+            face,
+            sequence,
+        })
+    }
+    // ConfirmTeleport (0x00), ChunkBatchReceived (0x08), KeepAlive (0x18), SwingArm (0x36),
+    // ClientInformation, etc. are accepted cleanly.
+}
+
+/// Decodes all buffered frames on `conn.rx` and collects any cross-player `actions`.
+pub fn process_conn_rx(
+    mut conn: ConnState,
+    cfg: ServerConfig,
+    shared: SharedPayloads,
+    online: i32,
+    mut host: WorldHost,
+    mut actions: Vec<ClientAction>,
+) {
+    while !conn.should_close && conn.rx.len() > 0u64 {
+        let decoded = try {
+            try_decode_frame(conn.rx.view_of(), conn.compression_threshold)?
+        } catch {
+            WireError.Truncated => {
+                conn.should_close = true
+                return
+            },
+            WireError.VarIntTooLong => {
+                conn.should_close = true
+                return
+            },
+            WireError.InvalidLength => {
+                conn.should_close = true
+                return
+            },
+            WireError.InvalidData => {
+                conn.should_close = true
+                return
+            },
+            WireError.DecompressFailed => {
+                conn.should_close = true
+                return
+            },
+        }
+        let .Some(frame) = decoded else {
+            return
+        }
+        conn.rx.consume(frame.consumed)
+        conn.packets_in += 1u64
+        let raw_payload = frame.payload.view_of()
+        let ok: bool = try {
+            match conn.phase {
+                ConnPhase.Handshaking => {
+                    if frame.packet_id == 0x00 {
+                        handle_handshake(mut conn, raw_payload)?
+                    } else {
+                        conn.should_close = true
+                    }
+                },
+                ConnPhase.Status => handle_status(mut conn, frame.packet_id, raw_payload, cfg, online)?,
+                ConnPhase.Login => handle_login(mut conn, frame.packet_id, raw_payload, cfg, shared)?,
+                ConnPhase.ConfigWaitKnownPacks => handle_config(mut conn, frame.packet_id, raw_payload, cfg, shared, mut host, mut actions)?,
+                ConnPhase.ConfigWaitFinishAck => handle_config(mut conn, frame.packet_id, raw_payload, cfg, shared, mut host, mut actions)?,
+                ConnPhase.Play => handle_play(mut conn, frame.packet_id, raw_payload, mut actions)?,
+                ConnPhase.Closed => { conn.should_close = true },
+            }
+            true
+        } catch {
+            WireError.Truncated => false,
+            WireError.VarIntTooLong => false,
+            WireError.InvalidLength => false,
+            WireError.InvalidData => false,
+            WireError.DecompressFailed => false,
+        }
+        if !ok {
+            conn.should_close = true
+            return
+        }
+    }
+}
+
+/// Broadcasts `PlayerInfoUpdate` between a newcomer in `slots[actor_idx]` and all other Play players.
+priv fn announce_player_join(mut slots: Vec<SessionSlot>, actor_idx: u64) {
+    let actor_eid: i32 = slots[actor_idx].conn.entity_id
+    let actor_name: str = slots[actor_idx].conn.username.clone()
+    let actor_uuid: Vec<u8> = slots[actor_idx].conn.uuid.clone()
+    let actor_info = encode_player_info_add(actor_uuid.view_of(), actor_name, 1, 0)
+
+    let n: u64 = slots.len()
+    for i in 0u64..n {
+        if i == actor_idx || !slots[i].active || slots[i].conn.phase != ConnPhase.Play {
+            continue
+        }
+        // Tell existing peer about newcomer
+        if !vec_contains_i32(slots[i].conn.tab_peers.view_of(), actor_eid) {
+            send_packet(mut slots[i].conn, S2C_PLAYER_INFO_UPDATE, actor_info.view_of())
+            slots[i].conn.tab_peers.push(actor_eid)
+        }
+        // Tell newcomer about existing peer
+        let peer_eid: i32 = slots[i].conn.entity_id
+        if !vec_contains_i32(slots[actor_idx].conn.tab_peers.view_of(), peer_eid) {
+            let peer_info = encode_player_info_add(slots[i].conn.uuid.view_of(), slots[i].conn.username, 1, 0)
+            send_packet(mut slots[actor_idx].conn, S2C_PLAYER_INFO_UPDATE, peer_info.view_of())
+            slots[actor_idx].conn.tab_peers.push(peer_eid)
+        }
+    }
+}
+
+/// Broadcasts a block mutation (`BlockUpdate` 0x09) to all Play players within tracking range.
+priv fn broadcast_block_update(mut slots: Vec<SessionSlot>, actor_idx: u64, pos: mc_world.BlockPos, new_state: u16, sequence: i32) {
+    let ack = encode_ack_block_change(sequence)
+    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+
+    let upd = encode_block_update(pos, new_state.to_i32())
+    let bx: f64 = pos.x.to_f64() + 0.5
+    let bz: f64 = pos.z.to_f64() + 0.5
+    let max_d2: f64 = (PLAYER_VIEW_RANGE * PLAYER_VIEW_RANGE).to_f64()
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].conn.phase != ConnPhase.Play {
+            continue
+        }
+        let dx: f64 = slots[i].conn.x - bx
+        let dz: f64 = slots[i].conn.z - bz
+        if i == actor_idx || (dx * dx + dz * dz <= max_d2) {
+            send_packet(mut slots[i].conn, S2C_BLOCK_UPDATE, upd.view_of())
+        }
+    }
+}
+
+/// Dispatches cross-player actions produced while decoding packets for `slots[actor_idx]`.
+pub fn dispatch_client_actions(
+    mut slots: Vec<SessionSlot>,
+    actor_idx: u64,
+    actions: [ClientAction],
+    mut host: WorldHost,
+) {
+    let need_vis_sync = false
+    for ai in 0u64..actions.len() {
+        match actions[ai] {
+            ClientAction.EnteredPlay => {
+                announce_player_join(mut slots, actor_idx)
+                need_vis_sync = true
+            },
+            ClientAction.ChatCommand { cmd } => {
+                let online: i32 = count_online_players(slots.view_of())
+                let reply: str = if cmd == "tps" || cmd.starts_with("tps ") {
+                    host.metrics.format_tps_report(online, host.chunk_cache.len())
+                } else {
+                    let tps_line = host.metrics.format_tps_report(online, host.chunk_cache.len())
+                    "/$cmd -> $tps_line"
+                }
+                let pkt = encode_system_chat(reply)
+                send_packet(mut slots[actor_idx].conn, S2C_SYSTEM_CHAT, pkt.view_of())
+            },
+            ClientAction.ChatMessage { msg } => {
+                let sender: str = slots[actor_idx].conn.username.clone()
+                let pkt = encode_system_chat("<$sender> $msg")
+                for i in 0u64..slots.len() {
+                    if slots[i].active && slots[i].conn.phase == ConnPhase.Play {
+                        send_packet(mut slots[i].conn, S2C_SYSTEM_CHAT, pkt.view_of())
+                    }
+                }
+            },
+            ClientAction.BreakBlock { pos, sequence } => {
+                let res = try host.set_block(pos, mc_world.AIR_STATE)
+                if res is .Ok(_) {
+                    host.metrics.blocks_broken += 1u64
+                    broadcast_block_update(mut slots, actor_idx, pos, mc_world.AIR_STATE, sequence)
+                } else {
+                    let ack = encode_ack_block_change(sequence)
+                    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+                }
+            },
+            ClientAction.PlaceBlock { clicked, face, sequence } => {
+                // If clicking a solid block face (standard Vanilla 1.21.1), place on the adjacent face;
+                // if targeting air/water directly, place at `clicked`.
+                let existing_res = try host.get_block(clicked)
+                let target_pos: mc_world.BlockPos = match existing_res {
+                    .Ok(existing) => {
+                        if !mc_world.is_air_state(existing) && existing != mc_world.WATER_STATE {
+                            offset_by_face(clicked, face)
+                        } else {
+                            clicked
+                        }
+                    },
+                    .Err(_) => offset_by_face(clicked, face),
+                }
+                let place_state: u16 = block_state_for_hotbar_slot(slots[actor_idx].conn.held_slot)
+                let res = try host.set_block(target_pos, place_state)
+                if res is .Ok(_) {
+                    host.metrics.blocks_placed += 1u64
+                    broadcast_block_update(mut slots, actor_idx, target_pos, place_state, sequence)
+                } else {
+                    let ack = encode_ack_block_change(sequence)
+                    send_packet(mut slots[actor_idx].conn, S2C_ACK_BLOCK_CHANGE, ack.view_of())
+                }
+            },
+        }
+    }
+    if need_vis_sync {
+        let _ = sync_player_visibility_simd(mut slots, mut host)
+    }
+}
+
+/// Cleans up a disconnecting Play player from all peers (`RemoveEntities` + `PlayerInfoRemove`).
+pub fn announce_player_disconnect(mut slots: Vec<SessionSlot>, closing_idx: u64) {
+    if !slots[closing_idx].active || slots[closing_idx].conn.phase != ConnPhase.Play {
+        return
+    }
+    let gone_eid: i32 = slots[closing_idx].conn.entity_id
+    let gone_uuid: Vec<u8> = slots[closing_idx].conn.uuid.clone()
+    let rem_ent = encode_remove_entity(gone_eid)
+    let rem_info = encode_player_info_remove(gone_uuid.view_of())
+    for i in 0u64..slots.len() {
+        if i == closing_idx || !slots[i].active || slots[i].conn.phase != ConnPhase.Play {
+            continue
+        }
+        if vec_contains_i32(slots[i].conn.known_peers.view_of(), gone_eid) {
+            send_packet(mut slots[i].conn, S2C_REMOVE_ENTITIES, rem_ent.view_of())
+            vec_remove_i32(mut slots[i].conn.known_peers, gone_eid)
+        }
+        if vec_contains_i32(slots[i].conn.tab_peers.view_of(), gone_eid) {
+            send_packet(mut slots[i].conn, S2C_PLAYER_INFO_REMOVE, rem_info.view_of())
+            vec_remove_i32(mut slots[i].conn.tab_peers, gone_eid)
+        }
+    }
+}
+
+priv fn abs_f64(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+/// Runs `mc_tick`'s `@derive(std.SoA)` + AVX2 `std.simd.f64x4` `sweep_track_xz_simd`
+/// visibility pass over all active Play players and emits `AddEntity`, `MoveEntityPosRot`,
+/// `TeleportEntity`, `RotateHead`, and `RemoveEntities` updates.
+pub fn sync_player_visibility_simd(mut slots: Vec<SessionSlot>, mut host: WorldHost) -> u64 {
+    let play_indices: Vec<u64> = []
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].conn.phase == ConnPhase.Play {
+            play_indices.push(i)
+        }
+    }
+    let n_play: u64 = play_indices.len()
+    if n_play <= 1u64 {
+        for k in 0u64..n_play {
+            let si: u64 = play_indices[k]
+            slots[si].conn.last_sent_x = slots[si].conn.x
+            slots[si].conn.last_sent_y = slots[si].conn.y
+            slots[si].conn.last_sent_z = slots[si].conn.z
+            slots[si].conn.last_sent_yaw = slots[si].conn.yaw
+            slots[si].conn.last_sent_pitch = slots[si].conn.pitch
+            slots[si].conn.pos_dirty = false
+        }
+        return n_play
+    }
+
+    // Populate mc_tick SoA Player + Entity tables from live Play sessions
+    let players_soa = mc_tick.Player.SoA.with_capacity(n_play)
+    let entities_soa = mc_tick.Entity.SoA.with_capacity(n_play)
+    for k in 0u64..n_play {
+        let si: u64 = play_indices[k]
+        let eid_u32: u32 = slots[si].conn.entity_id.to_u32()
+        players_soa.push(mc_tick.Player {
+            id: eid_u32,
+            x: slots[si].conn.x,
+            y: slots[si].conn.y,
+            z: slots[si].conn.z,
+            view_range: PLAYER_VIEW_RANGE,
+        })
+        entities_soa.push(mc_tick.Entity {
+            id: eid_u32,
+            x: slots[si].conn.x,
+            y: slots[si].conn.y,
+            z: slots[si].conn.z,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            track_range: PLAYER_TRACK_RANGE,
+            kind: ENTITY_TYPE_PLAYER.to_u16(),
+            flags: mc_tick.ENTITY_FLAG_ACTIVE,
+        })
+    }
+
+    let words: u64 = mc_tick.bitset_words(n_play)
+    let need_words: u64 = n_play * words
+    if host.visibility_bits.len() < need_words {
+        let extra: u64 = need_words - host.visibility_bits.len()
+        host.visibility_bits.reserve(extra)
+        for _ in 0u64..extra {
+            host.visibility_bits.push(0u64)
+        }
+    }
+    let visible_pairs: u64 = mc_tick.sweep_track_xz_simd(
+        players_soa,
+        entities_soa,
+        mut host.visibility_bits.slice_mut(0u64, need_words),
+        mut host.track_scratch,
+    )
+
+    // Reconcile each viewer's tracked entities against the SIMD visibility bitmask
+    for vi in 0u64..n_play {
+        let viewer_slot: u64 = play_indices[vi]
+        for ti in 0u64..n_play {
+            if vi == ti {
+                continue
+            }
+            let target_slot: u64 = play_indices[ti]
+            let target_eid: i32 = slots[target_slot].conn.entity_id
+            let is_vis: bool = mc_tick.is_entity_visible(host.visibility_bits.view_of(), vi, ti, words)
+            let already_known: bool = vec_contains_i32(slots[viewer_slot].conn.known_peers.view_of(), target_eid)
+
+            if is_vis && !already_known {
+                // Ensure Tab-list profile exists before AddEntity (Vanilla 1.21.1 requirement)
+                if !vec_contains_i32(slots[viewer_slot].conn.tab_peers.view_of(), target_eid) {
+                    let info = encode_player_info_add(
+                        slots[target_slot].conn.uuid.view_of(),
+                        slots[target_slot].conn.username,
+                        1,
+                        0,
+                    )
+                    send_packet(mut slots[viewer_slot].conn, S2C_PLAYER_INFO_UPDATE, info.view_of())
+                    slots[viewer_slot].conn.tab_peers.push(target_eid)
+                }
+                let spawn_pkt = encode_add_player_entity(
+                    target_eid,
+                    slots[target_slot].conn.uuid.view_of(),
+                    slots[target_slot].conn.x,
+                    slots[target_slot].conn.y,
+                    slots[target_slot].conn.z,
+                    slots[target_slot].conn.yaw,
+                    slots[target_slot].conn.pitch,
+                )
+                send_packet(mut slots[viewer_slot].conn, S2C_ADD_ENTITY, spawn_pkt.view_of())
+                let head_pkt = encode_rotate_head(target_eid, slots[target_slot].conn.yaw)
+                send_packet(mut slots[viewer_slot].conn, S2C_ROTATE_HEAD, head_pkt.view_of())
+                slots[viewer_slot].conn.known_peers.push(target_eid)
+            } else if is_vis && already_known && slots[target_slot].conn.pos_dirty {
+                let dx: f64 = slots[target_slot].conn.x - slots[target_slot].conn.last_sent_x
+                let dy: f64 = slots[target_slot].conn.y - slots[target_slot].conn.last_sent_y
+                let dz: f64 = slots[target_slot].conn.z - slots[target_slot].conn.last_sent_z
+                let tyaw: f32 = slots[target_slot].conn.yaw
+                let tpitch: f32 = slots[target_slot].conn.pitch
+                let tong: bool = slots[target_slot].conn.on_ground
+                if abs_f64(dx) < 7.9 && abs_f64(dy) < 7.9 && abs_f64(dz) < 7.9 {
+                    let qdx: i16 = (dx * 4096.0).to_i64().to_i16()
+                    let qdy: i16 = (dy * 4096.0).to_i64().to_i16()
+                    let qdz: i16 = (dz * 4096.0).to_i64().to_i16()
+                    let mv = encode_move_entity_pos_rot(target_eid, qdx, qdy, qdz, tyaw, tpitch, tong)
+                    send_packet(mut slots[viewer_slot].conn, S2C_MOVE_ENTITY_POS_ROT, mv.view_of())
+                } else {
+                    let tp = encode_teleport_entity(
+                        target_eid,
+                        slots[target_slot].conn.x,
+                        slots[target_slot].conn.y,
+                        slots[target_slot].conn.z,
+                        tyaw,
+                        tpitch,
+                        tong,
+                    )
+                    send_packet(mut slots[viewer_slot].conn, S2C_TELEPORT_ENTITY, tp.view_of())
+                }
+                let head_pkt = encode_rotate_head(target_eid, tyaw)
+                send_packet(mut slots[viewer_slot].conn, S2C_ROTATE_HEAD, head_pkt.view_of())
+            } else if !is_vis && already_known {
+                let rem = encode_remove_entity(target_eid)
+                send_packet(mut slots[viewer_slot].conn, S2C_REMOVE_ENTITIES, rem.view_of())
+                vec_remove_i32(mut slots[viewer_slot].conn.known_peers, target_eid)
+            }
+        }
+    }
+
+    for k in 0u64..n_play {
+        let si: u64 = play_indices[k]
+        slots[si].conn.last_sent_x = slots[si].conn.x
+        slots[si].conn.last_sent_y = slots[si].conn.y
+        slots[si].conn.last_sent_z = slots[si].conn.z
+        slots[si].conn.last_sent_yaw = slots[si].conn.yaw
+        slots[si].conn.last_sent_pitch = slots[si].conn.pitch
+        slots[si].conn.pos_dirty = false
+    }
+
+    visible_pairs
+}
+
+/// Executes one 20 TPS server tick: runs `mc_tick` SIMD `trackXZ` visibility & movement sync,
+/// optional periodic `PlayKeepAlive`, and records live MSPT/TPS metrics.
+pub fn step_server_tick(
+    mut slots: Vec<SessionSlot>,
+    mut host: WorldHost,
+    interval_ns: u64,
+    send_keepalive: bool,
+) {
+    let t0: u64 = std.perf.now_ns()
+    let visible_pairs: u64 = sync_player_visibility_simd(mut slots, mut host)
+
+    if send_keepalive {
+        let ka_id: i64 = PLAY_KEEP_ALIVE_ID_BASE + host.metrics.total_ticks.to_i64() + 1i64
+        let ka = std.bytes.Bytes.with_capacity(8u64)
+        write_i64_be(mut ka, ka_id)
+        let ka_view = ka.view_of()
+        for i in 0u64..slots.len() {
+            if slots[i].active && slots[i].conn.phase == ConnPhase.Play {
+                send_packet(mut slots[i].conn, S2C_KEEP_ALIVE, ka_view)
+            }
+        }
+    }
+
+    let work_ns: u64 = std.perf.now_ns() - t0
+    host.metrics.record(work_ns, interval_ns, visible_pairs)
+}

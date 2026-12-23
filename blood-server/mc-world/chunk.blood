@@ -375,3 +375,265 @@ pub fn Chunk.generate_overworld(pos: ChunkPos) -> Chunk {
         item_count: 0i64,
     }
 }
+
+/// Returns the highest non-air world Y in column `(lx, lz)`, or `CHUNK_MIN_Y` if empty.
+pub fn Chunk.surface_y(c: Chunk, lx: u8, lz: u8) -> i32 {
+    let si: u64 = c.sections.len()
+    while si > 0u64 {
+        si -= 1u64
+        if c.sections[si].is_empty_air() {
+            continue
+        }
+        let sec_min_y: i32 = (si.to_i32() - 4i32) * 16i32
+        let ly: i32 = 15i32
+        while ly >= 0i32 {
+            let idx: u64 = (ly.to_u64() << 8u64) | (lz.to_u64() << 4u64) | lx.to_u64()
+            let st: u16 = c.sections[si].blocks.get(idx)
+            if !is_air_state(st) {
+                return sec_min_y + ly
+            }
+            ly -= 1i32
+        }
+    }
+    CHUNK_MIN_Y
+}
+
+/// Computes the exact Vanilla 1.21.1 `MOTION_BLOCKING` heightmap for this chunk:
+/// 256 columns packed at 9 bits/entry (non-spanning, 7 entries per u64 = 37 longs).
+/// Entry value is `top_y - CHUNK_MIN_Y + 1` (0 if column is entirely air).
+pub fn Chunk.compute_motion_blocking_heightmap(c: Chunk) -> Vec<u64> {
+    let longs: Vec<u64> = Vec.with_capacity<u64>(37u64)
+    for _ in 0u64..37u64 {
+        longs.push(0u64)
+    }
+    let lmut = longs.slice_mut(0u64, 37u64)
+    for lz in 0u64..SECTION_DIM {
+        for lx in 0u64..SECTION_DIM {
+            let top_y: i32 = c.surface_y(lx.to_u8(), lz.to_u8())
+            let h_val: u64 = if top_y <= CHUNK_MIN_Y {
+                0u64
+            } else {
+                ((top_y - CHUNK_MIN_Y + 1i32).to_u64()) & 0x1FFu64
+            }
+            let col_idx: u64 = (lz << 4u64) | lx
+            let word_idx: u64 = col_idx / 7u64
+            let slot: u64 = col_idx % 7u64
+            lmut[word_idx] |= h_val << (slot * 9u64)
+        }
+    }
+    longs
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn smooth_grid_sample(gx: i64, gz: i64, seed: u64) -> i64 {
+    let h: u64 = terrain_hash3(gx.to_u64() ^ seed, seed * 0x9E37_79B9_7F4A_7C15u64, gz.to_u64())
+    (h & 255u64).to_i64()
+}
+
+@inline(always)
+priv fn floor_div_pow2(v: i64, shift: u64) -> i64 {
+    let step: i64 = (1u64 << shift).to_i64()
+    if v >= 0i64 {
+        v / step
+    } else {
+        (v - step + 1i64) / step
+    }
+}
+
+/// Smooth bilinear 2D value noise returning `0..=255` with continuous boundaries across chunks.
+priv fn bilinear_noise(wx: i64, wz: i64, shift: u64, seed: u64) -> i64 {
+    let step: i64 = (1u64 << shift).to_i64()
+    let gx: i64 = floor_div_pow2(wx, shift)
+    let gz: i64 = floor_div_pow2(wz, shift)
+    let fx: i64 = wx - gx * step
+    let fz: i64 = wz - gz * step
+    let v00: i64 = smooth_grid_sample(gx, gz, seed)
+    let v10: i64 = smooth_grid_sample(gx + 1i64, gz, seed)
+    let v01: i64 = smooth_grid_sample(gx, gz + 1i64, seed)
+    let v11: i64 = smooth_grid_sample(gx + 1i64, gz + 1i64, seed)
+    let ix0: i64 = (v00 * (step - fx) + v10 * fx) / step
+    let ix1: i64 = (v01 * (step - fx) + v11 * fx) / step
+    (ix0 * (step - fz) + ix1 * fz) / step
+}
+
+/// Deterministic rich Overworld surface height (continuous across chunks).
+/// Produces gentle rolling hills (`y = 58..73`), water basins below `SEA_LEVEL = 62`,
+/// and a dry grassy clearing around world origin `(0, 0)` at `y = 64`.
+pub fn rich_surface_height(wx: i64, wz: i64, seed: u64) -> i32 {
+    let broad: i64 = bilinear_noise(wx, wz, 4u64, seed)
+    let detail: i64 = bilinear_noise(wx, wz, 2u64, seed ^ 0x517C_C1B7u64)
+    // Combine into smooth range ~58..73
+    let raw_h: i64 = 57i64 + (broad * 13i64 + detail * 4i64) / 256i64
+    let d2: i64 = wx * wx + wz * wz
+    if d2 < 25i64 {
+        64i32
+    } else if d2 < 64i64 {
+        // Blend smoothly from spawn plateau (64) into surrounding terrain
+        let t: i64 = d2 - 25i64
+        ((64i64 * (39i64 - t) + raw_h * t) / 39i64).to_i32()
+    } else {
+        raw_h.to_i32()
+    }
+}
+
+priv fn set_block_in_bounds(mut c: Chunk, x: u8, y: i32, z: u8, state_id: u16) {
+    if x >= 16u8 || z >= 16u8 || y < CHUNK_MIN_Y || y > CHUNK_MAX_Y {
+        return
+    }
+    let si: u64 = ((y - CHUNK_MIN_Y) / 16i32).to_u64()
+    let ly: u8 = floor_mod_16(y)
+    let idx: u64 = (ly.to_u64() << 8u64) | (z.to_u64() << 4u64) | x.to_u64()
+    let old: u16 = c.sections[si].blocks.set(idx, state_id)
+    if old != state_id {
+        let was_air: bool = is_air_state(old)
+        let now_air: bool = is_air_state(state_id)
+        if was_air && !now_air {
+            c.sections[si].non_air_count += 1u16
+        } else if !was_air && now_air {
+            c.sections[si].non_air_count -= 1u16
+        }
+        c.sections[si].dirty_mesh = true
+        c.dirty_mesh = true
+    }
+}
+
+/// Rich Minecraft 1.21.1 Overworld terrain generator with exact Vanilla 1.21.1 block state IDs:
+/// - Bedrock (79), Deepslate (24905), Stone (1), Iron Ore (125)
+/// - Rolling hills with Dirt (10) & Grass Block (9)
+/// - Sandy shores (112) & Water lakes/ponds (80) up to `SEA_LEVEL = 62`
+/// - Oak trees (`OAK_LOG_STATE = 131` trunks + `OAK_LEAVES_STATE = 264` canopies)
+@overflow(wrap)
+pub fn Chunk.generate_overworld_rich(pos: ChunkPos, seed: u64) -> Chunk {
+    let heights: [i32; 256] = [64i32; 256]
+    let max_h: i32 = SEA_LEVEL + 1i32
+    let base_wx: i64 = pos.x.to_i64() * 16i64
+    let base_wz: i64 = pos.z.to_i64() * 16i64
+
+    for z in 0u64..SECTION_DIM {
+        for x in 0u64..SECTION_DIM {
+            let h: i32 = rich_surface_height(base_wx + x.to_i64(), base_wz + z.to_i64(), seed)
+            heights[(z << 4u64) | x] = h
+            if h > max_h {
+                max_h = h
+            }
+        }
+    }
+
+    let sections: Vec<ChunkSection> = Vec.with_capacity<ChunkSection>(SECTIONS_PER_CHUNK)
+    let buf: Vec<u16> = Vec.with_capacity<u16>(SECTION_VOLUME)
+    for _ in 0u64..SECTION_VOLUME {
+        buf.push(AIR_STATE)
+    }
+
+    for si in 0u64..SECTIONS_PER_CHUNK {
+        let sy_i32: i32 = si.to_i32() - 4i32
+        let sy: i8 = sy_i32.to_i8()
+        let sec_min_y: i32 = sy_i32 * 16i32
+        if sec_min_y > max_h && sec_min_y > SEA_LEVEL {
+            sections.push(ChunkSection.new_air(sy))
+            continue
+        }
+
+        let bmut = buf.slice_mut(0u64, SECTION_VOLUME)
+        for ly in 0u64..SECTION_DIM {
+            let wy: i32 = sec_min_y + ly.to_i32()
+            let wy_u: u64 = (wy + 64i32).to_u64()
+            let y_off: u64 = ly << 8u64
+            for lz in 0u64..SECTION_DIM {
+                let wz_u: u64 = (base_wz + lz.to_i64()).to_u64()
+                let yz_off: u64 = y_off | (lz << 4u64)
+                for lx in 0u64..SECTION_DIM {
+                    let h: i32 = heights[(lz << 4u64) | lx]
+                    let id: u16 = AIR_STATE
+                    if wy <= -61i32 {
+                        id = BEDROCK_1211_STATE
+                    } else if wy <= h {
+                        if wy == h {
+                            if h <= SEA_LEVEL + 1i32 {
+                                id = SAND_STATE
+                            } else {
+                                id = GRASS_BLOCK_STATE
+                            }
+                        } else if wy + 3i32 >= h {
+                            if h <= SEA_LEVEL + 1i32 {
+                                id = SAND_STATE
+                            } else {
+                                id = DIRT_STATE
+                            }
+                        } else {
+                            let wx_u: u64 = (base_wx + lx.to_i64()).to_u64()
+                            let ore: u64 = terrain_hash3(wx_u, wy_u, wz_u) & 63u64
+                            if ore == 0u64 {
+                                id = IRON_ORE_1211_STATE
+                            } else if wy < 0i32 {
+                                id = DEEPSLATE_1211_STATE
+                            } else {
+                                id = STONE_STATE
+                            }
+                        }
+                    } else if wy <= SEA_LEVEL {
+                        id = WATER_STATE
+                    }
+                    bmut[yz_off | lx] = id
+                }
+            }
+        }
+        sections.push(ChunkSection.from_states(sy, buf.view_of()))
+    }
+
+    let chunk = Chunk {
+        pos,
+        sections,
+        dirty_mesh: true,
+        dirty_save: false,
+        revision: 1u64,
+        item_count: 0i64,
+    }
+
+    // Plant 1-2 deterministic oak trees per chunk on dry grass (keeping canopies strictly
+    // inside chunk bounds 2..14 and clear of the spawn pad around (0, 0)).
+    for tree_slot in 0u64..2u64 {
+        let th: u64 = terrain_hash3(pos.x.to_i64().to_u64(), tree_slot + seed, pos.z.to_i64().to_u64())
+        if (th & 3u64) == 0u64 {
+            continue
+        }
+        let tx: i32 = 3i32 + ((th >> 4u64) % 10u64).to_i32()
+        let tz: i32 = 3i32 + ((th >> 12u64) % 10u64).to_i32()
+        let wx: i64 = base_wx + tx.to_i64()
+        let wz: i64 = base_wz + tz.to_i64()
+        if wx * wx + wz * wz < 36i64 {
+            continue
+        }
+        let ground_y: i32 = heights[(tz.to_u64() << 4u64) | tx.to_u64()]
+        if ground_y <= SEA_LEVEL + 1i32 || ground_y > 280i32 {
+            continue
+        }
+        let trunk_h: i32 = 4i32 + ((th >> 20u64) & 1u64).to_i32()
+        // Leaf canopy layers (y = ground_y + trunk_h - 1 ..= ground_y + trunk_h + 2)
+        for dy in -1i32..=2i32 {
+            let rad: i32 = if dy <= 0i32 { 2i32 } else { 1i32 }
+            let ly: i32 = ground_y + trunk_h + dy
+            for dz in -rad..=rad {
+                for dx in -rad..=rad {
+                    if dy == 2i32 && dx != 0i32 && dz != 0i32 {
+                        continue
+                    }
+                    if dy <= 0i32 && (dx == rad || dx == -rad) && (dz == rad || dz == -rad) && ((dx + dz + dy) & 1i32) == 0i32 {
+                        continue
+                    }
+                    let bx: u8 = (tx + dx).to_u8()
+                    let bz: u8 = (tz + dz).to_u8()
+                    set_block_in_bounds(mut chunk, bx, ly, bz, OAK_LEAVES_STATE)
+                }
+            }
+        }
+        // Oak log trunk (overwrites center leaf at top of trunk)
+        for step in 1i32..=trunk_h {
+            set_block_in_bounds(mut chunk, tx.to_u8(), ground_y + step, tz.to_u8(), OAK_LOG_STATE)
+        }
+    }
+
+    chunk.dirty_save = false
+    chunk
+}

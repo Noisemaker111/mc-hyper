@@ -1,0 +1,288 @@
+/// Server world host combining DPOR-verified `mc_world.WorldRegions` storage,
+/// lazy-invalidated 1.21.1 `ChunkData` wire caches, `mc_tick` SIMD `trackXZ` scratch,
+/// and live rolling 20 TPS MSPT/TPS telemetry.
+namespace mc_proto
+
+pub struct ServerConfig {
+    pub host: str
+    pub port: u16
+    pub compression_threshold: i32
+    pub motd: str
+    pub max_players: i32
+    pub chunk_radius: i32
+    pub seed: u64
+}
+
+pub fn ServerConfig.default() -> ServerConfig {
+    ServerConfig {
+        host: "127.0.0.1",
+        port: 25565u16,
+        compression_threshold: 256,
+        motd: "MC Hyper Pure-Blood 1.21.1 Server",
+        max_players: 100,
+        chunk_radius: 2,
+        seed: 42u64,
+    }
+}
+
+pub struct ChunkCacheEntry {
+    pub cx: i32
+    pub cz: i32
+    pub wire_payload: Vec<u8>
+    pub framed_chunk: Vec<u8>
+    pub framed_threshold: i32
+    pub dirty: bool
+}
+
+/// Rolling 20-tick server performance metrics for `/tps`.
+pub struct TickMetrics {
+    pub total_ticks: u64
+    pub work_ring_ns: Vec<u64>
+    pub interval_ring_ns: Vec<u64>
+    pub ring_pos: u64
+    pub sample_count: u64
+    pub last_work_ns: u64
+    pub last_visible_pairs: u64
+    pub blocks_broken: u64
+    pub blocks_placed: u64
+}
+
+pub fn TickMetrics.new() -> TickMetrics {
+    let work: Vec<u64> = Vec.with_capacity<u64>(20u64)
+    let inter: Vec<u64> = Vec.with_capacity<u64>(20u64)
+    for _ in 0u64..20u64 {
+        work.push(0u64)
+        inter.push(mc_tick.TICK_BUDGET_NS)
+    }
+    TickMetrics {
+        total_ticks: 0u64,
+        work_ring_ns: work,
+        interval_ring_ns: inter,
+        ring_pos: 0u64,
+        sample_count: 0u64,
+        last_work_ns: 0u64,
+        last_visible_pairs: 0u64,
+        blocks_broken: 0u64,
+        blocks_placed: 0u64,
+    }
+}
+
+pub fn TickMetrics.record(mut m: TickMetrics, work_ns: u64, interval_ns: u64, visible_pairs: u64) {
+    m.total_ticks += 1u64
+    m.last_work_ns = work_ns
+    m.last_visible_pairs = visible_pairs
+    let idx: u64 = m.ring_pos % 20u64
+    m.work_ring_ns[idx] = work_ns
+    m.interval_ring_ns[idx] = if interval_ns == 0u64 { mc_tick.TICK_BUDGET_NS } else { interval_ns }
+    m.ring_pos = (idx + 1u64) % 20u64
+    if m.sample_count < 20u64 {
+        m.sample_count += 1u64
+    }
+}
+
+/// Returns average tick work time in microseconds over the last <=20 ticks.
+pub fn TickMetrics.avg_mspt_us(m: TickMetrics) -> u64 {
+    if m.sample_count == 0u64 {
+        return 0u64
+    }
+    let sum: u64 = 0u64
+    for i in 0u64..m.sample_count {
+        sum += m.work_ring_ns[i]
+    }
+    (sum / m.sample_count) / 1000u64
+}
+
+/// Returns effective TPS scaled by 10 (e.g. `200` => `20.0`), clamped to `20.0`.
+pub fn TickMetrics.tps_x10(m: TickMetrics) -> u64 {
+    if m.sample_count == 0u64 {
+        return 200u64
+    }
+    let sum_ns: u64 = 0u64
+    for i in 0u64..m.sample_count {
+        sum_ns += m.interval_ring_ns[i]
+    }
+    let avg_ns: u64 = sum_ns / m.sample_count
+    if avg_ns <= mc_tick.TICK_BUDGET_NS {
+        return 200u64
+    }
+    let tps10: u64 = (10_000_000_000u64 + avg_ns / 2u64) / avg_ns
+    if tps10 > 200u64 { 200u64 } else { tps10 }
+}
+
+priv fn format_mspt(us: u64) -> str {
+    let ms: u64 = us / 1000u64
+    let frac: u64 = us % 1000u64
+    let pad: str = if frac < 10u64 { "00" } else if frac < 100u64 { "0" } else { "" }
+    "${ms}.${pad}${frac}"
+}
+
+pub fn TickMetrics.format_tps_report(m: TickMetrics, online: i32, loaded_chunks: u64) -> str {
+    let tps10: u64 = m.tps_x10()
+    let tps_w: u64 = tps10 / 10u64
+    let tps_f: u64 = tps10 % 10u64
+    let avg_ms: str = format_mspt(m.avg_mspt_us())
+    let last_ms: str = format_mspt(m.last_work_ns / 1000u64)
+    "TPS: ${tps_w}.${tps_f} | MSPT: ${avg_ms}ms avg (${last_ms}ms last) | ticks=${m.total_ticks} players=${online} chunks=${loaded_chunks} vis_pairs=${m.last_visible_pairs} broken=${m.blocks_broken} placed=${m.blocks_placed}"
+}
+
+/// Live server world holding DPOR-verified `mc_world.WorldRegions` buckets,
+/// sorted 1.21.1 `ChunkData` caches, and `mc_tick` SIMD visibility scratch.
+pub linear struct WorldHost {
+    pub regions: mc_world.WorldRegions
+    pub chunk_cache: Vec<ChunkCacheEntry>
+    pub spawn_x: f64
+    pub spawn_y: f64
+    pub spawn_z: f64
+    pub track_scratch: mc_tick.TrackScratch
+    pub visibility_bits: Vec<u64>
+    pub metrics: TickMetrics
+}
+
+priv fn abs_i32(v: i32) -> i32 {
+    if v < 0 { -v } else { v }
+}
+
+/// Generates a `(2*radius + 1)^2` multi-chunk Overworld around `(0, 0)` stored inside
+/// DPOR-verified `mc_world.WorldRegions` buckets, with chunks sorted center-out for streaming.
+pub fn WorldHost.generate(chunk_radius: i32, seed: u64) -> WorldHost {
+    let r: i32 = if chunk_radius < 0 { 0 } else if chunk_radius > 6 { 6 } else { chunk_radius }
+    let side: u64 = (r * 2 + 1).to_u64()
+    let total_chunks: u64 = side * side
+
+    // Collect chunk coordinates sorted by Manhattan distance from (0, 0) so spawn streams first.
+    let coords: Vec<mc_world.ChunkPos> = Vec.with_capacity<mc_world.ChunkPos>(total_chunks)
+    let max_dist: i32 = r * 2
+    for dist in 0i32..=max_dist {
+        for cz in -r..=r {
+            for cx in -r..=r {
+                if abs_i32(cx) + abs_i32(cz) == dist {
+                    coords.push(mc_world.ChunkPos { x: cx, z: cz })
+                }
+            }
+        }
+    }
+
+    let pending_regions: Vec<mc_world.Region> = []
+    let chunk_cache: Vec<ChunkCacheEntry> = Vec.with_capacity<ChunkCacheEntry>(total_chunks)
+    let spawn_surface_y: i32 = 64i32
+
+    for i in 0u64..coords.len() {
+        let cp = coords[i]
+        let chunk = mc_world.Chunk.generate_overworld_rich(cp, seed)
+        if cp.x == 0 && cp.z == 0 {
+            spawn_surface_y = chunk.surface_y(0u8, 0u8)
+        }
+        let wire_payload = encode_chunk_from_world(chunk)
+        chunk_cache.push(ChunkCacheEntry {
+            cx: cp.x,
+            cz: cp.z,
+            wire_payload,
+            framed_chunk: [],
+            framed_threshold: -2,
+            dirty: false,
+        })
+
+        let rp = cp.region_pos()
+        let found: u64 = for ri in 0u64..pending_regions.len() {
+            if pending_regions[ri].pos == rp { break ri }
+        } else { pending_regions.len() }
+
+        if found == pending_regions.len() {
+            pending_regions.push(mc_world.Region.new(rp))
+        }
+        let _ = pending_regions[found].insert_chunk(move chunk)
+    }
+
+    let regions = mc_world.WorldRegions.new()
+    while pending_regions.len() > 0u64 {
+        let .Ok(reg) = try pending_regions.pop() else { break }
+        regions.add_region(move reg)
+    }
+
+    WorldHost {
+        regions,
+        chunk_cache,
+        spawn_x: 0.5,
+        spawn_y: (spawn_surface_y + 1i32).to_f64(),
+        spawn_z: 0.5,
+        track_scratch: mc_tick.TrackScratch.new(128u64),
+        visibility_bits: Vec.with_capacity<u64>(256u64),
+        metrics: TickMetrics.new(),
+    }
+}
+
+/// Reads the current block state at `pos` from its DPOR-verified `RegionBucket`.
+pub fn WorldHost.get_block(host: WorldHost, pos: mc_world.BlockPos) -> u16 fails { mc_world.WorldError } {
+    let .Some(bucket) = host.regions.share_bucket(pos.region_pos()) else {
+        fail .ChunkNotFound
+    }
+    let res: Result<u16, mc_world.WorldError> = Shared.with_mutex(bucket.handle) { mut r =>
+        try r.get_block(pos)
+    }
+    bucket.release()
+    res?
+}
+
+/// Mutates a block inside its DPOR-verified `RegionBucket` and marks that chunk's wire cache dirty.
+pub fn WorldHost.set_block(mut host: WorldHost, pos: mc_world.BlockPos, state_id: u16) -> u16 fails { mc_world.WorldError } {
+    let .Some(bucket) = host.regions.share_bucket(pos.region_pos()) else {
+        fail .ChunkNotFound
+    }
+    let res: Result<u16, mc_world.WorldError> = Shared.with_mutex(bucket.handle) { mut r =>
+        try r.set_block(pos, state_id)
+    }
+    bucket.release()
+    let old: u16 = res?
+    if old != state_id {
+        let cp = pos.chunk_pos()
+        for i in 0u64..host.chunk_cache.len() {
+            if host.chunk_cache[i].cx == cp.x && host.chunk_cache[i].cz == cp.z {
+                host.chunk_cache[i].dirty = true
+                break
+            }
+        }
+    }
+    old
+}
+
+/// Ensures `chunk_cache[idx]` reflects the latest `mc_world.WorldRegions` state before sending.
+pub fn WorldHost.refresh_chunk_wire(mut host: WorldHost, idx: u64) {
+    if idx >= host.chunk_cache.len() || !host.chunk_cache[idx].dirty {
+        return
+    }
+    let cp = mc_world.ChunkPos { x: host.chunk_cache[idx].cx, z: host.chunk_cache[idx].cz }
+    let .Some(bucket) = host.regions.share_bucket(cp.region_pos()) else {
+        return
+    }
+    let encoded: Option<(Vec<u8>, Vec<u64>)> = Shared.with_mutex(bucket.handle) { mut r =>
+        r.encode_chunk_wire(cp)
+    }
+    bucket.release()
+    if encoded is .Some((sections, hm)) {
+        host.chunk_cache[idx].wire_payload = encode_chunk_data_packet(cp.x, cp.z, sections.view_of(), hm.view_of())
+        host.chunk_cache[idx].framed_chunk.clear()
+        host.chunk_cache[idx].framed_threshold = -2
+        host.chunk_cache[idx].dirty = false
+    }
+}
+
+/// Ensures `chunk_cache[idx].framed_chunk` holds the exact framed (and zlib-compressed if
+/// `threshold >= 0`) `ChunkData` packet ready for zero-recompression streaming to clients.
+pub fn WorldHost.ensure_chunk_framed(mut host: WorldHost, idx: u64, threshold: i32) {
+    if idx >= host.chunk_cache.len() {
+        return
+    }
+    host.refresh_chunk_wire(idx)
+    if host.chunk_cache[idx].framed_chunk.len() == 0u64 || host.chunk_cache[idx].framed_threshold != threshold {
+        let out = std.bytes.Bytes.with_capacity(4096u64)
+        encode_frame(mut out, S2C_CHUNK_DATA, host.chunk_cache[idx].wire_payload.view_of(), threshold)
+        host.chunk_cache[idx].framed_chunk = std.bytes.Bytes.into_vec(move out)
+        host.chunk_cache[idx].framed_threshold = threshold
+    }
+}
+
+/// Cleanly releases all linear `Shared<Mutex<Region>>` handles owned by `WorldHost`.
+pub fn WorldHost.release(move host: WorldHost) {
+    let WorldHost { regions, .. } = move host
+    regions.release()
+}

@@ -1,0 +1,323 @@
+/// Minecraft 1.21.1 (protocol 767) VarInt, primitive wire codecs, BlockPos packing,
+/// and zlib threshold packet framing (`std.compress.deflate`).
+namespace mc_proto
+
+pub const MAX_FRAME_BYTES: u64 = 2_097_152u64
+pub const MAX_STRING_BYTES: u64 = 32_767u64
+
+@derive(std.Eq, std.Show, Copy)
+pub enum WireError {
+    Truncated,
+    VarIntTooLong,
+    InvalidLength,
+    InvalidData,
+    DecompressFailed,
+}
+
+/// Encodes a signed 32-bit integer as Minecraft LEB128 VarInt (1..5 bytes).
+pub fn write_varint(mut out: std.bytes.Bytes, value: i32) {
+    let v: u32 = value.to_u32()
+    loop {
+        let low: u8 = (v & 0x7fu32).to_u8()
+        v = v >> 7u32
+        if v != 0u32 {
+            out.push_byte(low | 0x80u8)
+        } else {
+            out.push_byte(low)
+            break
+        }
+    }
+}
+
+/// Decodes a Minecraft LEB128 VarInt starting at `pos`, returning `(value, next_pos)`.
+pub fn read_varint(buf: [u8], pos: u64) -> (i32, u64) fails { WireError } {
+    let acc: u32 = 0u32
+    let shift: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let idx: u64 = pos + i
+        if idx >= buf.len() {
+            fail WireError.Truncated
+        }
+        let b: u8 = buf[idx]
+        acc = acc | (((b & 0x7fu8).to_u32()) << shift)
+        if (b & 0x80u8) == 0u8 {
+            return (acc.to_i32(), idx + 1u64)
+        }
+        shift = shift + 7u32
+        i = i + 1u64
+    }
+    fail WireError.VarIntTooLong
+}
+
+/// Byte count of a VarInt encoding without writing.
+pub fn varint_len(value: i32) -> u64 {
+    let v: u32 = value.to_u32()
+    let n: u64 = 1u64
+    while v >= 0x80u32 {
+        v = v >> 7u32
+        n = n + 1u64
+    }
+    n
+}
+
+pub fn write_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+pub fn write_i16_be(mut out: std.bytes.Bytes, v: i16) {
+    out.push_u16_be(v.to_u16())
+}
+
+pub fn write_i32_be(mut out: std.bytes.Bytes, v: i32) {
+    out.push_u32_be(v.to_u32())
+}
+
+pub fn write_i64_be(mut out: std.bytes.Bytes, v: i64) {
+    out.push_u64_be(v.to_u64())
+}
+
+pub fn write_f32_be(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_be(std.f32.to_bits(v))
+}
+
+pub fn write_f64_be(mut out: std.bytes.Bytes, v: f64) {
+    out.push_u64_be(std.f64.to_bits(v))
+}
+
+pub fn write_string(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    write_varint(mut out, raw.len().to_i32())
+    out.push_bytes(raw)
+}
+
+pub fn read_u8(buf: [u8], pos: u64) -> (u8, u64) fails { WireError } {
+    if pos >= buf.len() {
+        fail WireError.Truncated
+    }
+    (buf[pos], pos + 1u64)
+}
+
+pub fn read_bool(buf: [u8], pos: u64) -> (bool, u64) fails { WireError } {
+    let (b, next) = read_u8(buf, pos)?
+    (b != 0u8, next)
+}
+
+pub fn read_u16_be(buf: [u8], pos: u64) -> (u16, u64) fails { WireError } {
+    if pos + 2u64 > buf.len() {
+        fail WireError.Truncated
+    }
+    let hi: u16 = buf[pos].to_u16()
+    let lo: u16 = buf[pos + 1u64].to_u16()
+    ((hi << 8u16) | lo, pos + 2u64)
+}
+
+pub fn read_i16_be(buf: [u8], pos: u64) -> (i16, u64) fails { WireError } {
+    let (u, next) = read_u16_be(buf, pos)?
+    (u.to_i16(), next)
+}
+
+pub fn read_u32_be(buf: [u8], pos: u64) -> (u32, u64) fails { WireError } {
+    if pos + 4u64 > buf.len() {
+        fail WireError.Truncated
+    }
+    let b0: u32 = buf[pos].to_u32()
+    let b1: u32 = buf[pos + 1u64].to_u32()
+    let b2: u32 = buf[pos + 2u64].to_u32()
+    let b3: u32 = buf[pos + 3u64].to_u32()
+    ((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3, pos + 4u64)
+}
+
+pub fn read_u64_be(buf: [u8], pos: u64) -> (u64, u64) fails { WireError } {
+    if pos + 8u64 > buf.len() {
+        fail WireError.Truncated
+    }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        v = (v << 8u64) | buf[pos + i].to_u64()
+        i = i + 1u64
+    }
+    (v, pos + 8u64)
+}
+
+pub fn read_i64_be(buf: [u8], pos: u64) -> (i64, u64) fails { WireError } {
+    let (v, next) = read_u64_be(buf, pos)?
+    (v.to_i64(), next)
+}
+
+pub fn read_f32_be(buf: [u8], pos: u64) -> (f32, u64) fails { WireError } {
+    let (bits, next) = read_u32_be(buf, pos)?
+    let v: f32 = std.f32.from_bits(bits)
+    if v != v {
+        fail WireError.InvalidData
+    }
+    (v, next)
+}
+
+pub fn read_f64_be(buf: [u8], pos: u64) -> (f64, u64) fails { WireError } {
+    let (bits, next) = read_u64_be(buf, pos)?
+    let v: f64 = std.f64.from_bits(bits)
+    if v != v {
+        fail WireError.InvalidData
+    }
+    (v, next)
+}
+
+pub fn read_string(buf: [u8], pos: u64) -> (str, u64) fails { WireError } {
+    let (slen, next) = read_varint(buf, pos)?
+    if slen < 0 || slen.to_u64() > MAX_STRING_BYTES {
+        fail WireError.InvalidLength
+    }
+    let ulen: u64 = slen.to_u64()
+    if next + ulen > buf.len() {
+        fail WireError.Truncated
+    }
+    let s = try {
+        std.text.from_utf8_slice(buf[next..next + ulen])?
+    } catch {
+        std.Malformed { .. } => fail WireError.InvalidData,
+    }
+    (s, next + ulen)
+}
+
+/// Packs a 1.21.1 block position: `(x & 0x3FFFFFF) << 38 | (z & 0x3FFFFFF) << 12 | (y & 0xFFF)`.
+pub fn pack_block_pos_1211(x: i32, y: i32, z: i32) -> u64 {
+    let ux: u64 = x.to_i64().to_u64() & 0x3ff_ffffu64
+    let uz: u64 = z.to_i64().to_u64() & 0x3ff_ffffu64
+    let uy: u64 = y.to_i64().to_u64() & 0xfffu64
+    (ux << 38u64) | (uz << 12u64) | uy
+}
+
+/// Unpacks a 1.21.1 64-bit packed block position with exact 26-bit/12-bit sign extension.
+pub fn unpack_block_pos_1211(packed: u64) -> mc_world.BlockPos {
+    let raw_x: u64 = (packed >> 38u64) & 0x3ff_ffffu64
+    let raw_z: u64 = (packed >> 12u64) & 0x3ff_ffffu64
+    let raw_y: u64 = packed & 0xfffu64
+    let sx: i64 = if (raw_x & 0x200_0000u64) != 0u64 {
+        raw_x.to_i64() - 0x400_0000i64
+    } else {
+        raw_x.to_i64()
+    }
+    let sz: i64 = if (raw_z & 0x200_0000u64) != 0u64 {
+        raw_z.to_i64() - 0x400_0000i64
+    } else {
+        raw_z.to_i64()
+    }
+    let sy: i64 = if (raw_y & 0x800u64) != 0u64 {
+        raw_y.to_i64() - 0x1000i64
+    } else {
+        raw_y.to_i64()
+    }
+    mc_world.BlockPos { x: sx.to_i32(), y: sy.to_i32(), z: sz.to_i32() }
+}
+
+/// Quantizes a Minecraft angle in degrees to an unsigned byte (`1/256` of a full turn).
+@overflow(wrap)
+pub fn quantize_angle(deg: f32) -> u8 {
+    let scaled: f64 = (deg.to_f64() * 256.0) / 360.0
+    let floored: i64 = scaled.to_i64()
+    let adjusted: i64 = if floored.to_f64() > scaled { floored - 1i64 } else { floored }
+    (adjusted & 0xffi64).to_u8()
+}
+
+/// Encodes one Minecraft packet frame into `out`.
+/// When `threshold < 0`, emits uncompressed `[VarInt(body_len)][VarInt(packet_id)][payload]`.
+/// When `threshold >= 0`, emits the 1.21.1 threshold-compressed frame using `std.compress.deflate`.
+pub fn encode_frame(mut out: std.bytes.Bytes, packet_id: i32, payload: [u8], threshold: i32) {
+    let id_len: u64 = varint_len(packet_id)
+    let body_len: u64 = id_len + payload.len()
+    if threshold < 0 {
+        write_varint(mut out, body_len.to_i32())
+        write_varint(mut out, packet_id)
+        out.push_bytes(payload)
+        return
+    }
+    if body_len < threshold.to_u64() {
+        let frame_len: u64 = 1u64 + body_len
+        write_varint(mut out, frame_len.to_i32())
+        out.push_byte(0u8)
+        write_varint(mut out, packet_id)
+        out.push_bytes(payload)
+        return
+    }
+    let body = std.bytes.Bytes.with_capacity(body_len)
+    write_varint(mut body, packet_id)
+    body.push_bytes(payload)
+    let compressed = std.compress.deflate.deflate_zlib_level(body.view_of(), 4u8)
+    let dl_len: u64 = varint_len(body_len.to_i32())
+    let frame_len: u64 = dl_len + compressed.len()
+    write_varint(mut out, frame_len.to_i32())
+    write_varint(mut out, body_len.to_i32())
+    out.push_bytes(compressed.view_of())
+}
+
+pub struct DecodedFrame {
+    pub packet_id: i32
+    pub payload: Vec<u8>
+    pub consumed: u64
+}
+
+/// Attempts to decode one complete Minecraft packet frame from the front of `buf`.
+/// Returns `.None` when more bytes are needed; fails `WireError` on malformed framing.
+pub fn try_decode_frame(buf: [u8], threshold: i32) -> Option<DecodedFrame> fails { WireError } {
+    if buf.len() == 0u64 {
+        return .None
+    }
+    let (frame_len_i32, hdr_end) = try {
+        read_varint(buf, 0u64)?
+    } catch {
+        WireError.Truncated => return .None,
+        WireError.VarIntTooLong => fail WireError.VarIntTooLong,
+        WireError.InvalidLength => fail WireError.InvalidLength,
+        WireError.InvalidData => fail WireError.InvalidData,
+        WireError.DecompressFailed => fail WireError.DecompressFailed,
+    }
+    if frame_len_i32 <= 0 || frame_len_i32.to_u64() > MAX_FRAME_BYTES {
+        fail WireError.InvalidLength
+    }
+    let frame_len: u64 = frame_len_i32.to_u64()
+    let total: u64 = hdr_end + frame_len
+    if buf.len() < total {
+        return .None
+    }
+    let frame = buf[hdr_end..total]
+    if threshold < 0 {
+        let (packet_id, body_start) = read_varint(frame, 0u64)?
+        let payload: Vec<u8> = Vec.with_capacity<u8>(frame.len() - body_start)
+        for i in body_start..frame.len() {
+            payload.push(frame[i])
+        }
+        return .Some(DecodedFrame { packet_id, payload, consumed: total })
+    }
+    let (data_len_i32, dl_end) = read_varint(frame, 0u64)?
+    if data_len_i32 < 0 || data_len_i32.to_u64() > MAX_FRAME_BYTES {
+        fail WireError.InvalidLength
+    }
+    if data_len_i32 == 0 {
+        let inner = frame[dl_end..frame.len()]
+        let (packet_id, body_start) = read_varint(inner, 0u64)?
+        let payload: Vec<u8> = Vec.with_capacity<u8>(inner.len() - body_start)
+        for i in body_start..inner.len() {
+            payload.push(inner[i])
+        }
+        return .Some(DecodedFrame { packet_id, payload, consumed: total })
+    }
+    let opts = std.compress.deflate.Options {
+        max_out: MAX_FRAME_BYTES,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+    }
+    let .Ok(inflated) = try std.compress.deflate.inflate_zlib(frame[dl_end..frame.len()], opts) else {
+        fail WireError.DecompressFailed
+    }
+    if inflated.len() != data_len_i32.to_u64() {
+        fail WireError.InvalidLength
+    }
+    let raw = inflated.view_of()
+    let (packet_id, body_start) = read_varint(raw, 0u64)?
+    let payload: Vec<u8> = Vec.with_capacity<u8>(raw.len() - body_start)
+    for i in body_start..raw.len() {
+        payload.push(raw[i])
+    }
+    .Some(DecodedFrame { packet_id, payload, consumed: total })
+}

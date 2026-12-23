@@ -1,0 +1,72 @@
+/// Serializes real `mc_world.Chunk` paletted sections directly into Vanilla 1.21.1
+/// `ClientboundLevelChunkWithLightPacket` (Play S2C `0x27`) payloads.
+namespace mc_proto
+
+/// Builds a complete Vanilla 1.21.1 `ChunkData` (Play S2C `0x27`) payload from a
+/// pre-encoded 24-section byte slice (`mc_world.Chunk.encode_wire_data`) and
+/// 37-long `MOTION_BLOCKING` heightmap (`mc_world.Chunk.compute_motion_blocking_heightmap`).
+pub fn encode_chunk_data_packet(
+    chunk_x: i32,
+    chunk_z: i32,
+    sections_wire: [u8],
+    heightmap_longs: [u64],
+) -> Vec<u8> {
+    let hm_nbt = std.bytes.Bytes.with_capacity(384u64)
+    nbt_start_root(mut hm_nbt)
+    nbt_long_array(mut hm_nbt, "MOTION_BLOCKING", heightmap_longs)
+    nbt_end_compound(mut hm_nbt)
+    let hm_slice = hm_nbt.view_of()
+
+    let out = std.bytes.Bytes.with_capacity(hm_slice.len() + sections_wire.len() + 38_000u64)
+
+    // Chunk X, Z (big-endian i32)
+    write_i32_be(mut out, chunk_x)
+    write_i32_be(mut out, chunk_z)
+
+    // Anonymous network NBT heightmaps
+    out.push_bytes(hm_slice)
+
+    // VarInt-length-prefixed 24 paletted chunk sections from mc-world
+    write_varint(mut out, sections_wire.len().to_i32())
+    out.push_bytes(sections_wire)
+
+    // Block entity count = 0
+    write_varint(mut out, 0)
+
+    // 26 light sections (1 below + 24 chunk sections + 1 above).
+    // Bits 0..7 are underground (y = -80..47, empty sky light).
+    // Bits 8..25 (18 sections, y = 48..335) carry full daylight (0xFF) so valleys,
+    // lakes, shores, hills, and tree canopies render brightly lit.
+    let sky_mask: u64 = 0x03ff_ff00u64 // 18 bits (8..=25)
+    let empty_sky_mask: u64 = 0x0000_00ffu64 // 8 bits (0..=7)
+    let empty_block_mask: u64 = 0x03ff_ffffu64 // all 26 bits
+
+    write_varint(mut out, 1)
+    out.push_u64_be(sky_mask)
+    write_varint(mut out, 0)
+    write_varint(mut out, 1)
+    out.push_u64_be(empty_sky_mask)
+    write_varint(mut out, 1)
+    out.push_u64_be(empty_block_mask)
+
+    let full_light = std.bytes.Bytes.with_capacity(2048u64)
+    full_light.resize(2048u64, 0xffu8)
+    let light_slice = full_light.view_of()
+    write_varint(mut out, 18)
+    for _ in 0u64..18u64 {
+        write_varint(mut out, 2048)
+        out.push_bytes(light_slice)
+    }
+
+    // 0 block light arrays
+    write_varint(mut out, 0)
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Convenience helper encoding a `mc_world.Chunk` directly into a 1.21.1 `ChunkData` payload.
+pub fn encode_chunk_from_world(chunk: mc_world.Chunk) -> Vec<u8> {
+    let sections = chunk.encode_wire_data()
+    let heightmap = chunk.compute_motion_blocking_heightmap()
+    encode_chunk_data_packet(chunk.pos.x, chunk.pos.z, sections.view_of(), heightmap.view_of())
+}

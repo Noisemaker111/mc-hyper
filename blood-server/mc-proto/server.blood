@@ -1,0 +1,443 @@
+/// Non-blocking 20 TPS MC 1.21.1 TCP server loop built on `std.sys.Poll` + `std.sys.Signals`.
+///
+/// Uses `mc_tick.next_tick_deadline_ns` to drive `Poll.wait` with exact remaining nanoseconds
+/// until the next 50 ms tick deadline, retries cleanly on spurious `EINTR`, flushes outgoing
+/// packets immediately, and releases all linear `mc_world.WorldRegions` handles on shutdown.
+namespace mc_proto
+
+priv const TOKEN_LISTENER: u64 = 0u64
+priv const TOKEN_SIGNAL: u64 = 1u64
+priv const TOKEN_CONN_BASE: u64 = 2u64
+priv const KEEPALIVE_INTERVAL_TICKS: u64 = 200u64 // 10 seconds at 20 TPS
+
+priv fn find_free_slot(mut slots: Vec<SessionSlot>) -> u64 {
+    for i in 0u64..slots.len() {
+        if !slots[i].active {
+            return i
+        }
+    }
+    let idx: u64 = slots.len()
+    slots.push(empty_session_slot())
+    idx
+}
+
+priv fn poll_close_slot(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot>, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !slots[idx].active {
+        return
+    }
+    announce_player_disconnect(mut slots, idx)
+    if slots[idx].raw_fd >= 0 {
+        let _dereg_ok: bool = try {
+            std.sys.Poll.deregister(mut poller, slots[idx].raw_fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let fd = std.os.from_raw(slots[idx].raw_fd)
+        std.sys.Net.close_quiet(move fd)
+        slots[idx].raw_fd = -1
+    }
+    slots[idx].active = false
+    slots[idx].want_write = false
+    slots[idx].conn.phase = ConnPhase.Closed
+    slots[idx].conn.rx.clear()
+    slots[idx].conn.tx.clear()
+    slots[idx].conn.known_peers.clear()
+    slots[idx].conn.tab_peers.clear()
+}
+
+priv fn poll_update_interest(mut poller: std.sys.Poller, mut slot: SessionSlot, token_id: u64) needs { std.sys.Poll } {
+    if !slot.active || slot.raw_fd < 0 {
+        return
+    }
+    let need_w: bool = slot.conn.tx.len() > 0u64
+    if need_w == slot.want_write {
+        return
+    }
+    let interest = if need_w {
+        std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable)
+    } else {
+        std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    }
+    let mod_ok: bool = try {
+        std.sys.Poll.modify(mut poller, slot.raw_fd, std.sys.Token { raw: token_id }, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if mod_ok {
+        slot.want_write = need_w
+    }
+}
+
+/// Flushes queued `tx` bytes non-blockingly; returns `false` on fatal socket error.
+priv fn poll_flush_tx(mut slot: SessionSlot) -> bool needs { std.sys.Net } {
+    while slot.conn.tx.len() > 0u64 {
+        let fd = std.os.from_raw(slot.raw_fd)
+        let res = try {
+            let n = std.sys.Net.send_from(fd, slot.conn.tx, 0u64)?
+            (true, n)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.WouldBlock {
+                    (true, 0u64)
+                } else {
+                    (false, 0u64)
+                }
+            },
+        }
+        let _ = std.os.into_raw(move fd)
+        let (ok, n) = res
+        if !ok {
+            return false
+        }
+        if n == 0u64 {
+            return true
+        }
+        slot.conn.tx.consume(n)
+    }
+    true
+}
+
+/// Flushes all active sockets that have pending outgoing bytes, closing any broken peers.
+priv fn flush_all_pending(mut poller: std.sys.Poller, mut slots: Vec<SessionSlot>) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0u64
+    while i < slots.len() {
+        if slots[i].active {
+            let drop_conn: bool = slots[i].conn.should_close
+            if !drop_conn && slots[i].conn.tx.len() > 0u64 {
+                if !poll_flush_tx(mut slots[i]) {
+                    drop_conn = true
+                }
+            }
+            if drop_conn {
+                poll_close_slot(mut poller, mut slots, i)
+            } else {
+                poll_update_interest(mut poller, mut slots[i], i + TOKEN_CONN_BASE)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Runs the live 20 TPS MC 1.21.1 TCP server on `std.sys.Poll` + `std.sys.Signals`.
+pub fn serve_live_20tps(
+    listener: std.os.Fd,
+    cfg: ServerConfig,
+    shared: SharedPayloads,
+    move host: WorldHost,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        std.sys.IoError { kind, path } => {
+            host.release()
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, path } => {
+            host.release()
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    let linterest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    let reg_listener_ok: bool = try {
+        std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(listener), std.sys.Token { raw: TOKEN_LISTENER }, linterest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_listener_ok {
+        let _pc = try std.sys.Poll.close(mut poller)
+        host.release()
+        fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "listener" }
+    }
+
+    let watched = Vec.with_capacity<std.sys.Signal>(2u64)
+    watched.push(std.sys.Signal.Int)
+    watched.push(std.sys.Signal.Term)
+    let sig_res = try std.sys.Signals.open(watched)
+    let .Ok(sig_watcher) = sig_res else {
+        let _pc = try std.sys.Poll.close(mut poller)
+        host.release()
+        fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "signals" }
+    }
+    let sig_reg_ok: bool = match std.sys.Signals.poll_fd(sig_watcher) {
+        .Some { value: sfd } => try {
+            std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: TOKEN_SIGNAL }, linterest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        },
+        .None => true,
+    }
+    if !sig_reg_ok {
+        let _sc = try std.sys.Signals.close(move sig_watcher)
+        let _pc = try std.sys.Poll.close(mut poller)
+        host.release()
+        fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: "signalfd" }
+    }
+
+    let slots = Vec.with_capacity<SessionSlot>(64u64)
+    let events = Vec.with_capacity<std.sys.PollEvent>(128u64)
+    let actions = Vec.with_capacity<ClientAction>(16u64)
+    let next_conn_id: u64 = 1u64
+    let next_entity_id: i32 = 1
+    let stopping = false
+
+    let origin_ns: u64 = std.perf.now_ns()
+    let last_tick_ns: u64 = origin_ns
+    let next_tick_num: u64 = 1u64
+
+    while !stopping {
+        let now_ns: u64 = std.perf.now_ns()
+        let next_deadline: u64 = mc_tick.next_tick_deadline_ns(origin_ns, next_tick_num, mc_tick.TICK_BUDGET_NS)
+        let timeout_ns: u64 = if now_ns >= next_deadline {
+            0u64
+        } else {
+            let rem: u64 = next_deadline - now_ns
+            if rem > mc_tick.TICK_BUDGET_NS { mc_tick.TICK_BUDGET_NS } else { rem }
+        }
+
+        let waited: u64 = try {
+            std.sys.Poll.wait(mut poller, mut events, Option.Some(timeout_ns))?
+        } catch {
+            // Spike 2 EINTR lesson: retry cleanly after checking signals.
+            std.sys.IoError { .. } => 0u64,
+        }
+
+        if waited == 0u64 {
+            let sig = try {
+                std.sys.Signals.try_recv(sig_watcher)?
+            } catch {
+                std.sys.IoError { .. } => Option<std.sys.Signal>.None,
+            }
+            if sig.is_some() {
+                stopping = true
+            }
+        } else {
+            let ei: u64 = 0u64
+            while ei < events.len() {
+                let ev = events[ei]
+                if ev.token.raw == TOKEN_SIGNAL {
+                    let sig = try {
+                        std.sys.Signals.try_recv(sig_watcher)?
+                    } catch {
+                        std.sys.IoError { .. } => Option<std.sys.Signal>.None,
+                    }
+                    if sig.is_some() {
+                        stopping = true
+                        break
+                    }
+                } else if ev.token.raw == TOKEN_LISTENER {
+                    loop {
+                        let accepted: Option<i32> = try {
+                            let cfd = std.sys.Net.accept_nonblocking(listener)?
+                            Option.Some(std.os.into_raw(move cfd))
+                        } catch {
+                            std.sys.IoError { .. } => Option.None,
+                        }
+                        let .Some(raw_fd) = accepted else {
+                            break
+                        }
+                        let idx: u64 = find_free_slot(mut slots)
+                        let cid: u64 = next_conn_id
+                        let eid: i32 = next_entity_id
+                        next_conn_id += 1u64
+                        next_entity_id += 1
+                        slots[idx] = SessionSlot {
+                            active: true,
+                            raw_fd,
+                            want_write: false,
+                            conn: new_conn_state(cid, eid, host.spawn_x, host.spawn_y, host.spawn_z),
+                        }
+                        let tok = std.sys.Token { raw: idx + TOKEN_CONN_BASE }
+                        let reg_ok: bool = try {
+                            std.sys.Poll.register(mut poller, raw_fd, tok, std.sys.Interest.of(std.sys.InterestFlag.Readable))?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        if !reg_ok {
+                            poll_close_slot(mut poller, mut slots, idx)
+                        }
+                    }
+                } else if ev.token.raw >= TOKEN_CONN_BASE {
+                    let idx: u64 = ev.token.raw - TOKEN_CONN_BASE
+                    if idx < slots.len() && slots[idx].active {
+                        let drop_conn: bool = ev.error
+                        if !drop_conn && (ev.readable || ev.hangup) {
+                            loop {
+                                let fd = std.os.from_raw(slots[idx].raw_fd)
+                                let r: i32 = try {
+                                    let n = std.sys.Net.recv_upto(fd, mut slots[idx].conn.rx, 16_384u64)?
+                                    if n == 0u64 { 2 } else { 1 }
+                                } catch {
+                                    std.sys.IoError { kind, .. } => {
+                                        if kind == std.sys.IoKind.WouldBlock { 0 } else { 2 }
+                                    },
+                                }
+                                let _ = std.os.into_raw(move fd)
+                                if r == 0 {
+                                    break
+                                }
+                                if r == 2 {
+                                    drop_conn = true
+                                    break
+                                }
+                            }
+                            if slots[idx].conn.rx.len() > 0u64 {
+                                let online: i32 = count_online_players(slots.view_of())
+                                actions.clear()
+                                process_conn_rx(mut slots[idx].conn, cfg, shared, online, mut host, mut actions)
+                                if actions.len() > 0u64 {
+                                    dispatch_client_actions(mut slots, idx, actions.view_of(), mut host)
+                                    flush_all_pending(mut poller, mut slots)
+                                }
+                                if idx < slots.len() && slots[idx].active && slots[idx].conn.should_close {
+                                    drop_conn = true
+                                }
+                            }
+                        }
+                        if idx < slots.len() && slots[idx].active {
+                            if !drop_conn && (ev.writable || slots[idx].conn.tx.len() > 0u64) {
+                                if !poll_flush_tx(mut slots[idx]) {
+                                    drop_conn = true
+                                }
+                            }
+                            if drop_conn {
+                                poll_close_slot(mut poller, mut slots, idx)
+                                flush_all_pending(mut poller, mut slots)
+                            } else {
+                                poll_update_interest(mut poller, mut slots[idx], idx + TOKEN_CONN_BASE)
+                            }
+                        }
+                    }
+                }
+                ei += 1u64
+            }
+        }
+
+        // Service 20 TPS tick deadline whenever reached
+        let tick_now: u64 = std.perf.now_ns()
+        let tick_due: u64 = mc_tick.next_tick_deadline_ns(origin_ns, next_tick_num, mc_tick.TICK_BUDGET_NS)
+        if !stopping && tick_now >= tick_due {
+            let interval_ns: u64 = tick_now - last_tick_ns
+            let send_ka: bool = (next_tick_num % KEEPALIVE_INTERVAL_TICKS) == 0u64
+            step_server_tick(mut slots, mut host, interval_ns, send_ka)
+            flush_all_pending(mut poller, mut slots)
+            last_tick_ns = tick_now
+            next_tick_num += 1u64
+            // If stalled more than 5 ticks behind, resync deadline rather than spiral.
+            let next_after: u64 = mc_tick.next_tick_deadline_ns(origin_ns, next_tick_num, mc_tick.TICK_BUDGET_NS)
+            if tick_now > next_after + mc_tick.TICK_BUDGET_NS * 5u64 {
+                origin_ns = tick_now
+                next_tick_num = 1u64
+            }
+        }
+    }
+
+    // Graceful shutdown: close all client sockets, release linear WorldRegions, close watchers.
+    for j in 0u64..slots.len() {
+        poll_close_slot(mut poller, mut slots, j)
+    }
+    host.release()
+    let _sc = try std.sys.Signals.close(move sig_watcher)
+    let _pc = try std.sys.Poll.close(mut poller)
+}
+
+/// Parses CLI flags and runs the unified pure-Blood MC 1.21.1 server.
+pub fn run_cli_server() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let cfg = ServerConfig.default()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--host" && i + 1u64 < args.len() {
+            cfg.host = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--port" && i + 1u64 < args.len() {
+            let p: u64 = std.num.parse_u64(args[i + 1u64]) catch {
+                std.Malformed { .. } => 25565u64,
+                std.Overflow { .. } => 25565u64,
+            }
+            cfg.port = p.to_u16()
+            i += 2u64
+        } else if a == "--compress" && i + 1u64 < args.len() {
+            let c: i64 = std.num.parse_i64(args[i + 1u64]) catch {
+                std.Malformed { .. } => 256i64,
+                std.Overflow { .. } => 256i64,
+            }
+            cfg.compression_threshold = c.to_i32()
+            i += 2u64
+        } else if a == "--radius" && i + 1u64 < args.len() {
+            let r: i64 = std.num.parse_i64(args[i + 1u64]) catch {
+                std.Malformed { .. } => 2i64,
+                std.Overflow { .. } => 2i64,
+            }
+            cfg.chunk_radius = r.to_i32()
+            i += 2u64
+        } else if a == "--max-players" && i + 1u64 < args.len() {
+            let m: i64 = std.num.parse_i64(args[i + 1u64]) catch {
+                std.Malformed { .. } => 100i64,
+                std.Overflow { .. } => 100i64,
+            }
+            cfg.max_players = m.to_i32()
+            i += 2u64
+        } else if a == "--seed" && i + 1u64 < args.len() {
+            let s: u64 = std.num.parse_u64(args[i + 1u64]) catch {
+                std.Malformed { .. } => 42u64,
+                std.Overflow { .. } => 42u64,
+            }
+            cfg.seed = s
+            i += 2u64
+        } else if a == "--motd" && i + 1u64 < args.len() {
+            cfg.motd = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    let ip = std.sys.Ipv4Addr.parse(cfg.host) catch {
+        std.Malformed { .. } => std.sys.Ipv4Addr.LOCALHOST,
+    }
+    let addr = std.sys.SocketAddr.V4 { ip, port: cfg.port }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 256 }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("mchyper-blood: failed to bind ${cfg.host}:${cfg.port}")
+            return 1u8
+        },
+    }
+    let bound_port: u16 = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { .. } => cfg.port,
+    }
+    cfg.port = bound_port
+
+    let t0: u64 = std.perf.now_ns()
+    let shared = build_shared_payloads()
+    let host = WorldHost.generate(cfg.chunk_radius, cfg.seed)
+    let n_chunks: u64 = host.chunk_cache.len()
+    let n_regions: u64 = host.regions.len()
+    let gen_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+
+    let ready_line = "READY host=${cfg.host} port=${bound_port} chunks=${n_chunks} regions=${n_regions} spawn_y=${host.spawn_y.to_i32()} compress=${cfg.compression_threshold} gen_ms=${gen_ms}\n"
+    let _wrote: bool = try {
+        std.sys.Stdio.write_out(ready_line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+
+    let exit_code: u8 = try {
+        serve_live_20tps(listener, cfg, shared, move host)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("mchyper-blood: live 20 TPS poll loop failed")
+            1u8
+        },
+    }
+    std.sys.Net.close_quiet(move listener)
+    exit_code
+}

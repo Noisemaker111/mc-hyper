@@ -1,0 +1,313 @@
+/// Unit & multiplayer integration tests for `mc_proto` wired to `mc_world` and `mc_tick`.
+namespace mc_proto
+
+priv fn make_test_uuid(seed_byte: u8) -> Vec<u8> {
+    let u: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    for i in 0u64..16u64 {
+        u.push(if i == 15u64 { seed_byte } else { i.to_u8() })
+    }
+    u
+}
+
+priv fn drive_client_to_play(
+    mut slots: Vec<SessionSlot>,
+    slot_idx: u64,
+    name: str,
+    uuid_byte: u8,
+    cfg: ServerConfig,
+    shared: SharedPayloads,
+    mut host: WorldHost,
+) {
+    let actions: Vec<ClientAction> = []
+
+    // 1. Handshake (nextState = 2 -> Login)
+    let hs = std.bytes.Bytes.new()
+    write_varint(mut hs, PROTOCOL_1_21_1)
+    write_string(mut hs, "127.0.0.1")
+    hs.push_u16_be(25565u16)
+    write_varint(mut hs, 2)
+    encode_frame(mut slots[slot_idx].conn.rx, 0x00, hs.view_of(), -1)
+
+    // 2. LoginStart (0x00)
+    let ls = std.bytes.Bytes.new()
+    write_string(mut ls, name)
+    let u = make_test_uuid(uuid_byte)
+    ls.push_bytes(u.view_of())
+    encode_frame(mut slots[slot_idx].conn.rx, 0x00, ls.view_of(), -1)
+
+    let online0: i32 = count_online_players(slots.view_of())
+    process_conn_rx(mut slots[slot_idx].conn, cfg, shared, online0, mut host, mut actions)
+    assert slots[slot_idx].conn.phase == ConnPhase.Login
+    assert slots[slot_idx].conn.compression_threshold == cfg.compression_threshold
+    slots[slot_idx].conn.tx.clear()
+
+    // 3. LoginAcknowledged (0x03)
+    let empty: [u8] = []
+    encode_frame(mut slots[slot_idx].conn.rx, 0x03, empty, cfg.compression_threshold)
+    process_conn_rx(mut slots[slot_idx].conn, cfg, shared, online0, mut host, mut actions)
+    assert slots[slot_idx].conn.phase == ConnPhase.ConfigWaitKnownPacks
+    slots[slot_idx].conn.tx.clear()
+
+    // 4. SelectKnownPacksC2S (0x07)
+    let skp = std.bytes.Bytes.new()
+    write_varint(mut skp, 0)
+    encode_frame(mut slots[slot_idx].conn.rx, 0x07, skp.view_of(), cfg.compression_threshold)
+    process_conn_rx(mut slots[slot_idx].conn, cfg, shared, online0, mut host, mut actions)
+    assert slots[slot_idx].conn.phase == ConnPhase.ConfigWaitFinishAck
+    slots[slot_idx].conn.tx.clear()
+
+    // 5. AcknowledgeFinishConfiguration (0x03) -> enters Play & streams chunks
+    actions.clear()
+    encode_frame(mut slots[slot_idx].conn.rx, 0x03, empty, cfg.compression_threshold)
+    process_conn_rx(mut slots[slot_idx].conn, cfg, shared, online0, mut host, mut actions)
+    assert slots[slot_idx].conn.phase == ConnPhase.Play
+    dispatch_client_actions(mut slots, slot_idx, actions.view_of(), mut host)
+}
+
+priv fn drain_frames(mut buf: std.bytes.Bytes, threshold: i32) -> Vec<DecodedFrame> fails { WireError } {
+    let out: Vec<DecodedFrame> = []
+    while buf.len() > 0u64 {
+        let .Some(frame) = try_decode_frame(buf.view_of(), threshold)? else {
+            break
+        }
+        buf.consume(frame.consumed)
+        out.push(frame)
+    }
+    out
+}
+
+test "varint, BlockPos sign-extension, and threshold-compressed frame roundtrip" {
+    let cases: [i32; 8] = [0, 1, 127, 128, 767, 16384, -1, -2147483648]
+    for i in 0u64..cases.len() {
+        let v: i32 = cases[i]
+        let b = std.bytes.Bytes.new()
+        write_varint(mut b, v)
+        assert b.len() == varint_len(v)
+        let (dec, next) = read_varint(b.view_of(), 0u64)?
+        assert dec == v && next == b.len()
+    }
+
+    // Positive & negative BlockPos round-trip (crucial for negative chunk coords & Y < 0)
+    let p1 = mc_world.BlockPos { x: -32, y: -64, z: -17 }
+    let p2 = mc_world.BlockPos { x: 12345, y: 319, z: -9876 }
+    assert unpack_block_pos_1211(pack_block_pos_1211(p1.x, p1.y, p1.z)) == p1
+    assert unpack_block_pos_1211(pack_block_pos_1211(p2.x, p2.y, p2.z)) == p2
+
+    let payload = std.bytes.Bytes.new()
+    for i in 0u64..1024u64 {
+        payload.push_byte(((i / 8u64) & 15u64).to_u8())
+    }
+    let comp = std.bytes.Bytes.new()
+    encode_frame(mut comp, S2C_CHUNK_DATA, payload.view_of(), 256)
+    let .Some(f) = try_decode_frame(comp.view_of(), 256)? else {
+        assert false
+        return
+    }
+    assert f.packet_id == S2C_CHUNK_DATA
+    assert f.payload.len() == 1024u64
+}
+
+test "rich 5x5 Overworld generates varied terrain across 4 regions and streams 25 valid ChunkData packets" {
+    let host = WorldHost.generate(2, 42u64)
+    assert host.chunk_cache.len() == 25u64
+    // Radius 2 (-2..=2 x -2..=2) spans 4 distinct Anvil regions: (-1,-1), (-1,0), (0,-1), (0,0)
+    assert host.regions.len() == 4u64
+    // Center chunk (0, 0) is streamed first
+    assert host.chunk_cache[0].cx == 0 && host.chunk_cache[0].cz == 0
+    assert host.spawn_y >= 64.0
+
+    // Sample terrain across the 5x5 area to confirm varied real 1.21.1 blocks (not a flat slab)
+    let saw_bedrock = false
+    let saw_stone = false
+    let saw_grass = false
+    let saw_water_or_sand = false
+    let saw_tree = false
+    let check_res: Result<bool, mc_world.WorldError> = try {
+        for cz in -2i32..=2i32 {
+            for cx in -2i32..=2i32 {
+                let bx: i32 = cx * 16 + 7
+                let bz: i32 = cz * 16 + 7
+                if host.get_block(mc_world.BlockPos { x: bx, y: -64, z: bz })? == mc_world.BEDROCK_1211_STATE {
+                    saw_bedrock = true
+                }
+                if host.get_block(mc_world.BlockPos { x: bx, y: 20, z: bz })? == mc_world.STONE_STATE {
+                    saw_stone = true
+                }
+                for lz in 0i32..16i32 {
+                    for lx in 0i32..16i32 {
+                        let wx: i32 = cx * 16 + lx
+                        let wz: i32 = cz * 16 + lz
+                        for wy in 60i32..75i32 {
+                            let st: u16 = host.get_block(mc_world.BlockPos { x: wx, y: wy, z: wz })?
+                            if st == mc_world.GRASS_BLOCK_STATE { saw_grass = true }
+                            if st == mc_world.WATER_STATE || st == mc_world.SAND_STATE { saw_water_or_sand = true }
+                            if st == mc_world.OAK_LOG_STATE || st == mc_world.OAK_LEAVES_STATE { saw_tree = true }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+    assert host.chunk_cache[0].wire_payload.len() > 38_000u64
+    host.release()
+    assert check_res?
+    assert saw_bedrock && saw_stone && saw_grass && saw_water_or_sand && saw_tree
+}
+
+priv fn run_multiplayer_scenario(mut host: WorldHost) fails { WireError, mc_world.WorldError } {
+    let cfg = ServerConfig.default()
+    let shared = build_shared_payloads()
+
+    let slots: Vec<SessionSlot> = []
+    slots.push(SessionSlot {
+        active: true,
+        raw_fd: -1,
+        want_write: false,
+        conn: new_conn_state(1u64, 1, host.spawn_x, host.spawn_y, host.spawn_z),
+    })
+    slots.push(SessionSlot {
+        active: true,
+        raw_fd: -1,
+        want_write: false,
+        conn: new_conn_state(2u64, 2, host.spawn_x, host.spawn_y, host.spawn_z),
+    })
+
+    // 1. Alice joins Play -> receives all 25 chunks
+    drive_client_to_play(mut slots, 0u64, "Alice", 1u8, cfg, shared, mut host)
+    let alice_join = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    let alice_chunks: u64 = 0u64
+    for i in 0u64..alice_join.len() {
+        if alice_join[i].packet_id == S2C_CHUNK_DATA {
+            alice_chunks += 1u64
+        }
+    }
+    assert alice_chunks == 25u64
+
+    // 2. Bob joins Play -> Alice receives PlayerInfoUpdate + AddEntity(2), Bob receives AddEntity(1)
+    drive_client_to_play(mut slots, 1u64, "Bob", 2u8, cfg, shared, mut host)
+    let alice_sees_bob = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    let saw_bob_info = false
+    let saw_bob_spawn = false
+    for i in 0u64..alice_sees_bob.len() {
+        if alice_sees_bob[i].packet_id == S2C_PLAYER_INFO_UPDATE { saw_bob_info = true }
+        if alice_sees_bob[i].packet_id == S2C_ADD_ENTITY { saw_bob_spawn = true }
+    }
+    assert saw_bob_info && saw_bob_spawn
+
+    let bob_join = drain_frames(mut slots[1].conn.tx, cfg.compression_threshold)?
+    let saw_alice_spawn = false
+    let bob_chunks: u64 = 0u64
+    for i in 0u64..bob_join.len() {
+        if bob_join[i].packet_id == S2C_CHUNK_DATA { bob_chunks += 1u64 }
+        if bob_join[i].packet_id == S2C_ADD_ENTITY { saw_alice_spawn = true }
+    }
+    assert bob_chunks == 25u64 && saw_alice_spawn
+
+    // 3. Alice moves 2 blocks -> 20 TPS tick runs mc_tick SIMD trackXZ -> Bob receives MoveEntityPosRot
+    let mv = std.bytes.Bytes.new()
+    write_f64_be(mut mv, 2.5)
+    write_f64_be(mut mv, host.spawn_y)
+    write_f64_be(mut mv, 1.5)
+    write_f32_be(mut mv, 90.0f32)
+    write_f32_be(mut mv, 10.0f32)
+    write_bool(mut mv, true)
+    encode_frame(mut slots[0].conn.rx, C2S_SET_PLAYER_POS_ROT, mv.view_of(), cfg.compression_threshold)
+    let actions: Vec<ClientAction> = []
+    process_conn_rx(mut slots[0].conn, cfg, shared, 2, mut host, mut actions)
+    step_server_tick(mut slots, mut host, mc_tick.TICK_BUDGET_NS, false)
+
+    let bob_after_move = drain_frames(mut slots[1].conn.tx, cfg.compression_threshold)?
+    let saw_move = false
+    for i in 0u64..bob_after_move.len() {
+        if bob_after_move[i].packet_id == S2C_MOVE_ENTITY_POS_ROT { saw_move = true }
+    }
+    assert saw_move
+
+    // 4. Alice breaks block (2, 64, 2) via PlayerAction (0x24) -> WorldRegions updates to AIR + both see BlockUpdate
+    let target_break = mc_world.BlockPos { x: 2, y: 64, z: 2 }
+    let pa = std.bytes.Bytes.new()
+    write_varint(mut pa, 0) // start destroy (creative break)
+    pa.push_u64_be(pack_block_pos_1211(target_break.x, target_break.y, target_break.z))
+    pa.push_byte(1u8)
+    write_varint(mut pa, 7) // sequence 7
+    encode_frame(mut slots[0].conn.rx, C2S_PLAYER_ACTION, pa.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 2, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert host.get_block(target_break)? == mc_world.AIR_STATE
+    assert host.metrics.blocks_broken == 1u64
+
+    let bob_break = drain_frames(mut slots[1].conn.tx, cfg.compression_threshold)?
+    let saw_break_update = false
+    for i in 0u64..bob_break.len() {
+        if bob_break[i].packet_id == S2C_BLOCK_UPDATE {
+            let (packed, next) = read_u64_be(bob_break[i].payload.view_of(), 0u64)?
+            let (st, _) = read_varint(bob_break[i].payload.view_of(), next)?
+            if unpack_block_pos_1211(packed) == target_break && st == 0 {
+                saw_break_update = true
+            }
+        }
+    }
+    assert saw_break_update
+    slots[0].conn.tx.clear()
+
+    // 5. Alice places stone at (2, 64, 2) via UseItemOn (0x38) -> WorldRegions updates to STONE + both see BlockUpdate
+    let uio = std.bytes.Bytes.new()
+    write_varint(mut uio, 0) // main hand
+    uio.push_u64_be(pack_block_pos_1211(target_break.x, target_break.y - 1, target_break.z)) // click block below
+    write_varint(mut uio, 1) // face +Y
+    write_f32_be(mut uio, 0.5f32)
+    write_f32_be(mut uio, 1.0f32)
+    write_f32_be(mut uio, 0.5f32)
+    write_bool(mut uio, false)
+    write_varint(mut uio, 8) // sequence 8
+    encode_frame(mut slots[0].conn.rx, C2S_USE_ITEM_ON, uio.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 2, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    assert host.get_block(target_break)? == mc_world.STONE_STATE
+    assert host.metrics.blocks_placed == 1u64
+
+    let bob_place = drain_frames(mut slots[1].conn.tx, cfg.compression_threshold)?
+    let saw_place_update = false
+    for i in 0u64..bob_place.len() {
+        if bob_place[i].packet_id == S2C_BLOCK_UPDATE {
+            let (packed, next) = read_u64_be(bob_place[i].payload.view_of(), 0u64)?
+            let (st, _) = read_varint(bob_place[i].payload.view_of(), next)?
+            if unpack_block_pos_1211(packed) == target_break && st == mc_world.STONE_STATE.to_i32() {
+                saw_place_update = true
+            }
+        }
+    }
+    assert saw_place_update
+    slots[0].conn.tx.clear()
+
+    // 6. Alice runs /tps -> receives SystemChatMessage reporting live MSPT & TPS
+    let cmd_buf = std.bytes.Bytes.new()
+    write_string(mut cmd_buf, "tps")
+    encode_frame(mut slots[0].conn.rx, C2S_CHAT_COMMAND, cmd_buf.view_of(), cfg.compression_threshold)
+    actions.clear()
+    process_conn_rx(mut slots[0].conn, cfg, shared, 2, mut host, mut actions)
+    dispatch_client_actions(mut slots, 0u64, actions.view_of(), mut host)
+    let alice_chat = drain_frames(mut slots[0].conn.tx, cfg.compression_threshold)?
+    assert alice_chat.len() == 1u64 && alice_chat[0].packet_id == S2C_SYSTEM_CHAT
+
+    // 7. Alice disconnects -> Bob receives RemoveEntities + PlayerInfoRemove
+    announce_player_disconnect(mut slots, 0u64)
+    let bob_gone = drain_frames(mut slots[1].conn.tx, cfg.compression_threshold)?
+    let saw_rem_ent = false
+    let saw_rem_info = false
+    for i in 0u64..bob_gone.len() {
+        if bob_gone[i].packet_id == S2C_REMOVE_ENTITIES { saw_rem_ent = true }
+        if bob_gone[i].packet_id == S2C_PLAYER_INFO_REMOVE { saw_rem_info = true }
+    }
+    assert saw_rem_ent && saw_rem_info
+}
+
+test "multiplayer join, mc_tick SIMD movement sync, block break/place in WorldRegions, /tps, and disconnect" {
+    let host = WorldHost.generate(2, 42u64)
+    let ok: Option<()> = try run_multiplayer_scenario(mut host)
+    host.release()
+    assert ok.is_some()
+}
