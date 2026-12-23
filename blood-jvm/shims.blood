@@ -36,6 +36,19 @@ pub fn heap_ref_instanceof(heap: JvmHeap, classes: [LoadedClass], rid: u32, targ
         .ArgsObj { .. } => target == "org/spongepowered/asm/mixin/injection/invoke/arg/Args"
         .LoggerObj { .. } => target == "org/slf4j/Logger" || target == "org/apache/logging/log4j/Logger" || target == "java/util/logging/Logger"
         .IteratorObj { .. } => target == "java/util/Iterator"
+        .StreamObj { .. } => target == "java/util/stream/Stream" || target == "java/util/stream/BaseStream"
+        .CollectorObj { .. } => target == "java/util/stream/Collector"
+        .ClassObj { .. } => target == "java/lang/Class"
+        .ReflectFieldObj { .. } => target == "java/lang/reflect/Field" || target == "java/lang/reflect/AccessibleObject" || target == "java/lang/reflect/Member"
+        .ReflectMethodObj { .. } => target == "java/lang/reflect/Method" || target == "java/lang/reflect/Executable" || target == "java/lang/reflect/AccessibleObject" || target == "java/lang/reflect/Member"
+        .IntArray { .. } => target == "[I" || target == "java/lang/Cloneable" || target == "java/io/Serializable"
+        .LongArray { .. } => target == "[J" || target == "java/lang/Cloneable" || target == "java/io/Serializable"
+        .FloatArray { .. } => target == "[F" || target == "java/lang/Cloneable" || target == "java/io/Serializable"
+        .DoubleArray { .. } => target == "[D" || target == "java/lang/Cloneable" || target == "java/io/Serializable"
+        .ByteArray { .. } => target == "[B" || target == "[Z" || target == "java/lang/Cloneable" || target == "java/io/Serializable"
+        .CharArray { .. } => target == "[C" || target == "java/lang/Cloneable" || target == "java/io/Serializable"
+        .ShortArray { .. } => target == "[S" || target == "java/lang/Cloneable" || target == "java/io/Serializable"
+        .RefArray { .. } => target.starts_with("[L") || target.starts_with("[[") || target == "java/lang/Cloneable" || target == "java/io/Serializable"
         .BoxedInt { .. } => target == "java/lang/Integer" || target == "java/lang/Number" || target == "java/lang/Comparable"
         .BoxedLong { .. } => target == "java/lang/Long" || target == "java/lang/Number" || target == "java/lang/Comparable"
         .BoxedFloat { .. } => target == "java/lang/Float" || target == "java/lang/Number" || target == "java/lang/Comparable"
@@ -208,6 +221,22 @@ pub fn format_jval_with_desc(v: JvmVal, desc: str, heap: JvmHeap, classes: [Load
                     "java.nio.HeapByteBuffer[pos=${bb.pos} lim=${bb.limit} cap=${bb.capacity}]"
                 }
                 .LoggerObj { idx: lidx } => "Logger(${heap.loggers.view_of()[lidx.to_u64()]})"
+                .ClassObj { idx: cidx } => {
+                    let cname = heap.class_objs.view_of()[cidx.to_u64()]
+                    if is_primitive_class_name(cname) {
+                        format_java_class_name(cname)
+                    } else {
+                        "class ${format_java_class_name(cname)}"
+                    }
+                }
+                .ReflectFieldObj { idx: fidx } => {
+                    let rf = heap.reflect_fields.view_of()[fidx.to_u64()]
+                    "${format_java_class_name(rf.owner)}.${rf.name}"
+                }
+                .ReflectMethodObj { idx: midx } => {
+                    let rm = heap.reflect_methods.view_of()[midx.to_u64()]
+                    "${format_java_class_name(rm.owner)}.${rm.name}${rm.desc}"
+                }
                 .HostStub { tag } => {
                     if tag == HOST_STUB_BYTEORDER_BE { "BIG_ENDIAN" }
                     else if tag == HOST_STUB_BYTEORDER_LE { "LITTLE_ENDIAN" }
@@ -332,6 +361,25 @@ pub fn jval_equals(a: JvmVal, b: JvmVal, heap: JvmHeap) -> bool {
                 jval_equals(heap.optionals.view_of()[ia.to_u64()], heap.optionals.view_of()[ib.to_u64()], heap)
             } else { false }
         }
+        .ClassObj { idx: ia } => {
+            if kb is .ClassObj { idx: ib } {
+                heap.class_objs.view_of()[ia.to_u64()] == heap.class_objs.view_of()[ib.to_u64()]
+            } else { false }
+        }
+        .ReflectFieldObj { idx: ia } => {
+            if kb is .ReflectFieldObj { idx: ib } {
+                let fa = heap.reflect_fields.view_of()[ia.to_u64()]
+                let fb = heap.reflect_fields.view_of()[ib.to_u64()]
+                fa.owner == fb.owner && fa.name == fb.name
+            } else { false }
+        }
+        .ReflectMethodObj { idx: ia } => {
+            if kb is .ReflectMethodObj { idx: ib } {
+                let ma = heap.reflect_methods.view_of()[ia.to_u64()]
+                let mb = heap.reflect_methods.view_of()[ib.to_u64()]
+                ma.owner == mb.owner && ma.name == mb.name && ma.desc == mb.desc
+            } else { false }
+        }
         _ => false
     }
 }
@@ -369,6 +417,7 @@ pub fn jval_hashcode(v: JvmVal, heap: JvmHeap) -> i32 {
                 }
                 .BitSetObj { idx: bidx } => bitset_hash_code(heap.bit_sets.view_of()[bidx.to_u64()].view_of())
                 .OptionalObj { idx: oidx } => jval_hashcode(heap.optionals.view_of()[oidx.to_u64()], heap)
+                .ClassObj { idx: cidx } => java_string_hash(heap.class_objs.view_of()[cidx.to_u64()])
                 _ => id.to_i32()
             }
         }
@@ -920,22 +969,30 @@ pub fn try_host_static_field(owner: str, name: str, mut state: VmState) -> Optio
     if owner == "java/lang/Boolean" {
         if name == "TRUE" { return .Some(.Ref { id: state.heap.alloc_boxed_bool(true) }) }
         if name == "FALSE" { return .Some(.Ref { id: state.heap.alloc_boxed_bool(false) }) }
+        if name == "TYPE" { return .Some(.Ref { id: state.heap.alloc_class_obj("Z") }) }
     }
     if owner == "java/lang/Byte" {
         if name == "MAX_VALUE" { return .Some(jval_int(127i32)) }
         if name == "MIN_VALUE" { return .Some(jval_int(-128i32)) }
+        if name == "TYPE" { return .Some(.Ref { id: state.heap.alloc_class_obj("B") }) }
     }
     if owner == "java/lang/Short" {
         if name == "MAX_VALUE" { return .Some(jval_int(32767i32)) }
         if name == "MIN_VALUE" { return .Some(jval_int(-32768i32)) }
+        if name == "TYPE" { return .Some(.Ref { id: state.heap.alloc_class_obj("S") }) }
+    }
+    if owner == "java/lang/Character" {
+        if name == "TYPE" { return .Some(.Ref { id: state.heap.alloc_class_obj("C") }) }
     }
     if owner == "java/lang/Integer" {
         if name == "MAX_VALUE" { return .Some(jval_int(2147483647i32)) }
         if name == "MIN_VALUE" { return .Some(jval_int(-2147483648i32)) }
+        if name == "TYPE" { return .Some(.Ref { id: state.heap.alloc_class_obj("I") }) }
     }
     if owner == "java/lang/Long" {
         if name == "MAX_VALUE" { return .Some(jval_long(9223372036854775807i64)) }
         if name == "MIN_VALUE" { return .Some(jval_long(-9223372036854775808i64)) }
+        if name == "TYPE" { return .Some(.Ref { id: state.heap.alloc_class_obj("J") }) }
     }
     if owner == "java/lang/Math" {
         if name == "PI" { return .Some(jval_double(3.141592653589793f64)) }
@@ -946,11 +1003,16 @@ pub fn try_host_static_field(owner: str, name: str, mut state: VmState) -> Optio
         if name == "POSITIVE_INFINITY" { return .Some(.Float { bits: 0x7f80_0000u32 }) }
         if name == "NEGATIVE_INFINITY" { return .Some(.Float { bits: 0xff80_0000u32 }) }
         if name == "MAX_VALUE" { return .Some(.Float { bits: 0x7f7f_ffffu32 }) }
+        if name == "TYPE" { return .Some(.Ref { id: state.heap.alloc_class_obj("F") }) }
     }
     if owner == "java/lang/Double" {
         if name == "NaN" { return .Some(.Double { bits: 0x7ff8_0000_0000_0000u64 }) }
         if name == "POSITIVE_INFINITY" { return .Some(.Double { bits: 0x7ff0_0000_0000_0000u64 }) }
         if name == "NEGATIVE_INFINITY" { return .Some(.Double { bits: 0xfff0_0000_0000_0000u64 }) }
+        if name == "TYPE" { return .Some(.Ref { id: state.heap.alloc_class_obj("D") }) }
+    }
+    if owner == "java/lang/Void" {
+        if name == "TYPE" { return .Some(.Ref { id: state.heap.alloc_class_obj("V") }) }
     }
     .None
 }
@@ -1118,6 +1180,12 @@ priv fn try_phase2_java_base_native(
                         let snap: Vec<JvmVal> = Vec.with_capacity(items.len())
                         for it in items { snap.push(it) }
                         return .Some(.Some(.Ref { id: state.heap.alloc_iterator(move snap) }))
+                    }
+                    if name == "stream" && desc == "()Ljava/util/stream/Stream;" {
+                        let items = state.heap.hash_sets.view_of()[sidx.to_u64()].view_of()
+                        let snap: Vec<JvmVal> = Vec.with_capacity(items.len())
+                        for it in items { snap.push(it) }
+                        return .Some(.Some(.Ref { id: state.heap.alloc_stream(move snap) }))
                     }
                     if name == "toArray" && desc == "()[Ljava/lang/Object;" {
                         let items = state.heap.hash_sets.view_of()[sidx.to_u64()].view_of()
@@ -2166,6 +2234,7 @@ priv fn try_phase2_java_base_native(
                 if r != 0u32 {
                     match state.heap.kinds.view_of()[r.to_u64() - 1u64] {
                         .StringObj { idx: sidx } => state.heap.strings.view_of()[sidx.to_u64()].clone()
+                        .ClassObj { idx: cidx } => format_java_class_name(state.heap.class_objs.view_of()[cidx.to_u64()])
                         _ => "mod"
                     }
                 } else { "mod" }
@@ -2471,6 +2540,13 @@ pub fn try_extended_host_native(
             state.native_calls += 1u64
             let s = format_jval_with_desc(args[0u64], "Ljava/lang/Object;", state.heap, classes)
             return .Some(.Some(.Ref { id: state.heap.alloc_string(move s) }))
+        }
+        if name == "getClass" && desc == "()Ljava/lang/Class;" {
+            state.native_calls += 1u64
+            let r = jval_as_ref(args[0u64])?
+            if r == 0u32 { fail .NullPointer { pc: 0u64 } }
+            let cname = heap_ref_internal_class_name(state.heap, classes, r)
+            return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(move cname) }))
         }
     }
 
@@ -3601,6 +3677,12 @@ pub fn try_extended_host_native(
                         let iid = state.heap.alloc_iterator(move snap)
                         return .Some(.Some(.Ref { id: iid }))
                     }
+                    if name == "stream" && desc == "()Ljava/util/stream/Stream;" {
+                        let items = state.heap.array_lists.view_of()[lidx.to_u64()].view_of()
+                        let snap: Vec<JvmVal> = Vec.with_capacity(items.len())
+                        for it in items { snap.push(it) }
+                        return .Some(.Some(.Ref { id: state.heap.alloc_stream(move snap) }))
+                    }
                     if name == "toArray" && desc == "()[Ljava/lang/Object;" {
                         let items = state.heap.array_lists.view_of()[lidx.to_u64()].view_of()
                         let refs: Vec<u32> = Vec.with_capacity(items.len())
@@ -3991,6 +4073,10 @@ pub fn try_extended_host_native(
         return .Some(res)
     }
 
+    if try_phase3_stream_and_reflect_native(owner, name, desc, args, classes, mut state)? is .Some(res) {
+        return .Some(res)
+    }
+
     // ── java/util/Arrays ──
     if owner == "java/util/Arrays" {
         state.native_calls += 1u64
@@ -4275,6 +4361,17 @@ pub fn try_extended_host_native(
             state.heap.int_arrays[ai.to_u64()].sort()
             return .Some(.None)
         }
+        if name == "stream" && desc == "([Ljava/lang/Object;)Ljava/util/stream/Stream;" {
+            let ar = jval_as_ref(args[0u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            let items: Vec<JvmVal> = []
+            if state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .RefArray { idx: ri } {
+                for r in state.heap.ref_arrays.view_of()[ri.to_u64()].view_of() {
+                    items.push(.Ref { id: r })
+                }
+            }
+            return .Some(.Some(.Ref { id: state.heap.alloc_stream(move items) }))
+        }
         if name == "toString" && desc == "([I)Ljava/lang/String;" {
             let ar = jval_as_ref(args[0u64])?
             if ar == 0u32 { return .Some(.Some(.Ref { id: state.heap.alloc_string("null") })) }
@@ -4290,6 +4387,932 @@ pub fn try_extended_host_native(
             }
             b.push_str("]")
             return .Some(.Some(.Ref { id: state.heap.alloc_string(b.finish()) }))
+        }
+    }
+
+    .None
+}
+
+// ── Phase 3: `java.util.stream` + `java.lang.Class` + `java.lang.reflect` shims ──
+
+pub fn is_primitive_class_name(cname: str) -> bool {
+    cname == "I" || cname == "J" || cname == "Z" || cname == "B"
+        || cname == "S" || cname == "C" || cname == "F" || cname == "D" || cname == "V"
+}
+
+pub fn format_java_class_name(cname: str) -> str {
+    if cname == "I" { return "int" }
+    if cname == "J" { return "long" }
+    if cname == "Z" { return "boolean" }
+    if cname == "B" { return "byte" }
+    if cname == "S" { return "short" }
+    if cname == "C" { return "char" }
+    if cname == "F" { return "float" }
+    if cname == "D" { return "double" }
+    if cname == "V" { return "void" }
+    cname.replace("/", ".")
+}
+
+priv fn format_simple_class_name(cname: str) -> str {
+    if is_primitive_class_name(cname) {
+        return format_java_class_name(cname)
+    }
+    if cname.starts_with("[") {
+        let elem = field_desc_to_class_name(cname[1u64..cname.len()].clone())
+        return "${format_simple_class_name(elem)}[]"
+    }
+    let last: u64 = 0u64
+    let found = false
+    for i in 0u64..cname.len() {
+        let b = cname.byte(i)
+        if b == 47u8 || b == 36u8 {
+            last = i
+            found = true
+        }
+    }
+    if found && last + 1u64 < cname.len() {
+        cname[last + 1u64..cname.len()].clone()
+    } else {
+        cname.clone()
+    }
+}
+
+priv fn class_name_to_field_desc(cname: str) -> str {
+    if is_primitive_class_name(cname) || cname.starts_with("[") {
+        cname.clone()
+    } else {
+        "L$cname;"
+    }
+}
+
+priv fn field_desc_to_class_name(desc: str) -> str {
+    if desc.starts_with("L") && desc.ends_with(";") && desc.len() >= 3u64 {
+        desc[1u64..desc.len() - 1u64].clone()
+    } else {
+        desc.clone()
+    }
+}
+
+priv fn heap_ref_internal_class_name(heap: JvmHeap, classes: [LoadedClass], rid: u32) -> str {
+    match heap.kinds.view_of()[rid.to_u64() - 1u64] {
+        .Instance { idx: iidx } => {
+            let cid = heap.instances.view_of()[iidx.to_u64()].class_id.to_u64()
+            if cid < classes.len() { classes[cid].name.clone() } else { "java/lang/Object" }
+        }
+        .IntArray { .. } => "[I"
+        .LongArray { .. } => "[J"
+        .FloatArray { .. } => "[F"
+        .DoubleArray { .. } => "[D"
+        .ByteArray { .. } => "[B"
+        .CharArray { .. } => "[C"
+        .ShortArray { .. } => "[S"
+        .RefArray { .. } => "[Ljava/lang/Object;"
+        .StringObj { .. } => "java/lang/String"
+        .StringBuilderObj { .. } => "java/lang/StringBuilder"
+        .ArrayListObj { .. } => "java/util/ArrayList"
+        .HashMapObj { .. } => "java/util/HashMap"
+        .HashSetObj { .. } => "java/util/HashSet"
+        .BitSetObj { .. } => "java/util/BitSet"
+        .UuidObj { .. } => "java/util/UUID"
+        .ByteBufferObj { .. } => "java/nio/ByteBuffer"
+        .AtomicObj { .. } => "java/util/concurrent/atomic/AtomicReference"
+        .OptionalObj { .. } => "java/util/Optional"
+        .ArgsObj { .. } => "org/spongepowered/asm/mixin/injection/invoke/arg/Args"
+        .LoggerObj { .. } => "org/slf4j/Logger"
+        .IteratorObj { .. } => "java/util/Iterator"
+        .StreamObj { .. } => "java/util/stream/Stream"
+        .CollectorObj { .. } => "java/util/stream/Collector"
+        .ClassObj { .. } => "java/lang/Class"
+        .ReflectFieldObj { .. } => "java/lang/reflect/Field"
+        .ReflectMethodObj { .. } => "java/lang/reflect/Method"
+        .BoxedInt { .. } => "java/lang/Integer"
+        .BoxedLong { .. } => "java/lang/Long"
+        .BoxedFloat { .. } => "java/lang/Float"
+        .BoxedDouble { .. } => "java/lang/Double"
+        .BoxedBool { .. } => "java/lang/Boolean"
+        .BoxedChar { .. } => "java/lang/Character"
+        .BoxedByte { .. } => "java/lang/Byte"
+        .BoxedShort { .. } => "java/lang/Short"
+        .HostExceptionObj { idx: eidx } => heap.exceptions.view_of()[eidx.to_u64()].class_name.clone()
+        _ => "java/lang/Object"
+    }
+}
+
+priv fn find_loaded_class_idx(classes: [LoadedClass], cname: str) -> Option<u64> {
+    for i in 0u64..classes.len() {
+        if classes[i].name == cname {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_reflect_field_raw(
+    rf: ReflectFieldData,
+    target_val: JvmVal,
+    classes: [LoadedClass],
+    state: VmState,
+) -> JvmVal fails { JvmError } {
+    if rf.is_static {
+        let .Some(cid) = find_loaded_class_idx(classes, rf.owner) else {
+            fail .ClassNotFound { name: rf.owner.clone() }
+        }
+        let .Some(slot) = classes[cid].static_field_slots.lookup(rf.name) else {
+            fail .FieldNotFound { class_name: rf.owner.clone(), name: rf.name.clone() }
+        }
+        return state.statics.view_of()[cid].view_of()[slot]
+    }
+    let tr = jval_as_ref(target_val)?
+    if tr == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let .Instance { idx: iidx } = state.heap.kinds.view_of()[tr.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "Field.get target is not an instance" }
+    }
+    let inst_cid = state.heap.instances.view_of()[iidx.to_u64()].class_id.to_u64()
+    let .Some(slot) = classes[inst_cid].instance_field_slots.lookup(rf.name) else {
+        fail .FieldNotFound { class_name: rf.owner.clone(), name: rf.name.clone() }
+    }
+    state.heap.instances.view_of()[iidx.to_u64()].fields.view_of()[slot]
+}
+
+priv fn write_reflect_field_raw(
+    rf: ReflectFieldData,
+    target_val: JvmVal,
+    new_val: JvmVal,
+    classes: [LoadedClass],
+    mut state: VmState,
+) fails { JvmError } {
+    if rf.is_static {
+        let .Some(cid) = find_loaded_class_idx(classes, rf.owner) else {
+            fail .ClassNotFound { name: rf.owner.clone() }
+        }
+        let .Some(slot) = classes[cid].static_field_slots.lookup(rf.name) else {
+            fail .FieldNotFound { class_name: rf.owner.clone(), name: rf.name.clone() }
+        }
+        state.statics[cid][slot] = new_val
+        return
+    }
+    let tr = jval_as_ref(target_val)?
+    if tr == 0u32 { fail .NullPointer { pc: 0u64 } }
+    let .Instance { idx: iidx } = state.heap.kinds.view_of()[tr.to_u64() - 1u64] else {
+        fail .TypeMismatch { detail: "Field.set target is not an instance" }
+    }
+    let inst_cid = state.heap.instances.view_of()[iidx.to_u64()].class_id.to_u64()
+    let .Some(slot) = classes[inst_cid].instance_field_slots.lookup(rf.name) else {
+        fail .FieldNotFound { class_name: rf.owner.clone(), name: rf.name.clone() }
+    }
+    state.heap.instances[iidx.to_u64()].fields[slot] = new_val
+}
+
+priv fn build_param_prefix_from_class_array(arr_ref: u32, heap: JvmHeap) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("(")
+    if arr_ref != 0u32 {
+        if heap.kinds.view_of()[arr_ref.to_u64() - 1u64] is .RefArray { idx: ri } {
+            for r in heap.ref_arrays.view_of()[ri.to_u64()].view_of() {
+                if r != 0u32 {
+                    if heap.kinds.view_of()[r.to_u64() - 1u64] is .ClassObj { idx: ci } {
+                        b.push_str(class_name_to_field_desc(heap.class_objs.view_of()[ci.to_u64()]))
+                    }
+                }
+            }
+        }
+    }
+    b.push_str(")")
+    b.finish()
+}
+
+priv fn try_phase3_stream_and_reflect_native(
+    owner: str,
+    name: str,
+    desc: str,
+    args: [JvmVal],
+    classes: [LoadedClass],
+    mut state: VmState,
+) -> Option<Option<JvmVal>> fails { JvmError } {
+    // ── java/util/stream/Collectors ──
+    if owner == "java/util/stream/Collectors" {
+        state.native_calls += 1u64
+        if name == "toList" || name == "toUnmodifiableList" {
+            return .Some(.Some(.Ref { id: state.heap.alloc_collector(1u32, "", "", "") }))
+        }
+        if name == "toSet" || name == "toUnmodifiableSet" {
+            return .Some(.Some(.Ref { id: state.heap.alloc_collector(2u32, "", "", "") }))
+        }
+        if name == "joining" && desc == "()Ljava/util/stream/Collector;" {
+            return .Some(.Some(.Ref { id: state.heap.alloc_collector(3u32, "", "", "") }))
+        }
+        if name == "joining" && desc == "(Ljava/lang/CharSequence;)Ljava/util/stream/Collector;" {
+            let d = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            return .Some(.Some(.Ref { id: state.heap.alloc_collector(3u32, move d, "", "") }))
+        }
+        if name == "joining" && desc == "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/util/stream/Collector;" {
+            let d = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let p = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
+            let s = heap_read_string(state.heap, jval_as_ref(args[2u64])?)?
+            return .Some(.Some(.Ref { id: state.heap.alloc_collector(3u32, move d, move p, move s) }))
+        }
+        if name == "counting" {
+            return .Some(.Some(.Ref { id: state.heap.alloc_collector(4u32, "", "", "") }))
+        }
+    }
+
+    // ── java/util/stream/Stream & BaseStream ──
+    if owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream" {
+        if name == "empty" && desc == "()Ljava/util/stream/Stream;" {
+            state.native_calls += 1u64
+            let empty: Vec<JvmVal> = []
+            return .Some(.Some(.Ref { id: state.heap.alloc_stream(move empty) }))
+        }
+        if name == "of" && desc == "(Ljava/lang/Object;)Ljava/util/stream/Stream;" {
+            state.native_calls += 1u64
+            let items: Vec<JvmVal> = [args[0u64]]
+            return .Some(.Some(.Ref { id: state.heap.alloc_stream(move items) }))
+        }
+        if name == "of" && desc == "([Ljava/lang/Object;)Ljava/util/stream/Stream;" {
+            state.native_calls += 1u64
+            let ar = jval_as_ref(args[0u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            let items: Vec<JvmVal> = []
+            if state.heap.kinds.view_of()[ar.to_u64() - 1u64] is .RefArray { idx: ri } {
+                for r in state.heap.ref_arrays.view_of()[ri.to_u64()].view_of() {
+                    items.push(.Ref { id: r })
+                }
+            }
+            return .Some(.Some(.Ref { id: state.heap.alloc_stream(move items) }))
+        }
+        if name == "ofNullable" && desc == "(Ljava/lang/Object;)Ljava/util/stream/Stream;" {
+            state.native_calls += 1u64
+            let r = jval_as_ref(args[0u64])?
+            let items: Vec<JvmVal> = []
+            if r != 0u32 { items.push(.Ref { id: r }) }
+            return .Some(.Some(.Ref { id: state.heap.alloc_stream(move items) }))
+        }
+        if name == "concat" && desc == "(Ljava/util/stream/Stream;Ljava/util/stream/Stream;)Ljava/util/stream/Stream;" {
+            state.native_calls += 1u64
+            let ra = jval_as_ref(args[0u64])?
+            let rb = jval_as_ref(args[1u64])?
+            if ra == 0u32 || rb == 0u32 { fail .NullPointer { pc: 0u64 } }
+            let items: Vec<JvmVal> = []
+            if state.heap.kinds.view_of()[ra.to_u64() - 1u64] is .StreamObj { idx: ia } {
+                for it in state.heap.streams.view_of()[ia.to_u64()].view_of() { items.push(it) }
+            }
+            if state.heap.kinds.view_of()[rb.to_u64() - 1u64] is .StreamObj { idx: ib } {
+                for it in state.heap.streams.view_of()[ib.to_u64()].view_of() { items.push(it) }
+            }
+            return .Some(.Some(.Ref { id: state.heap.alloc_stream(move items) }))
+        }
+
+        if !args.is_empty() {
+            let sr = jval_as_ref(args[0u64])?
+            if sr == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if state.heap.kinds.view_of()[sr.to_u64() - 1u64] is .StreamObj { idx: sidx } {
+                state.native_calls += 1u64
+                if name == "count" && desc == "()J" {
+                    let ln = state.heap.streams.view_of()[sidx.to_u64()].len().to_i64()
+                    return .Some(.Some(jval_long(ln)))
+                }
+                if name == "toList" && desc == "()Ljava/util/List;" {
+                    let src = state.heap.streams.view_of()[sidx.to_u64()].view_of()
+                    let snap: Vec<JvmVal> = Vec.with_capacity(src.len())
+                    for it in src { snap.push(it) }
+                    let lid = state.heap.alloc_array_list()
+                    let .ArrayListObj { idx: lidx } = state.heap.kinds.view_of()[lid.to_u64() - 1u64] else {
+                        fail .TypeMismatch { detail: "Stream.toList" }
+                    }
+                    state.heap.array_lists[lidx.to_u64()] = move snap
+                    return .Some(.Some(.Ref { id: lid }))
+                }
+                if name == "toArray" && desc == "()[Ljava/lang/Object;" {
+                    let src = state.heap.streams.view_of()[sidx.to_u64()].view_of()
+                    let refs: Vec<u32> = Vec.with_capacity(src.len())
+                    for it in src {
+                        let r = match it { .Ref { id } => id, _ => 0u32 }
+                        refs.push(r)
+                    }
+                    return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+                }
+                if (name == "findFirst" || name == "findAny") && desc == "()Ljava/util/Optional;" {
+                    let src = state.heap.streams.view_of()[sidx.to_u64()].view_of()
+                    let v = if src.is_empty() { jval_null() } else { src[0u64] }
+                    return .Some(.Some(.Ref { id: state.heap.alloc_optional(v) }))
+                }
+                if name == "limit" && desc == "(J)Ljava/util/stream/Stream;" {
+                    let lim = jval_as_long(args[1u64])?
+                    if lim < 0i64 { fail .Arithmetic { detail: "IllegalArgumentException: negative limit" } }
+                    let src = state.heap.streams.view_of()[sidx.to_u64()].view_of()
+                    let n = if lim.to_u64() < src.len() { lim.to_u64() } else { src.len() }
+                    let out: Vec<JvmVal> = Vec.with_capacity(n)
+                    for i in 0u64..n { out.push(src[i]) }
+                    return .Some(.Some(.Ref { id: state.heap.alloc_stream(move out) }))
+                }
+                if name == "skip" && desc == "(J)Ljava/util/stream/Stream;" {
+                    let sk = jval_as_long(args[1u64])?
+                    if sk < 0i64 { fail .Arithmetic { detail: "IllegalArgumentException: negative skip" } }
+                    let src = state.heap.streams.view_of()[sidx.to_u64()].view_of()
+                    let start = if sk.to_u64() < src.len() { sk.to_u64() } else { src.len() }
+                    let out: Vec<JvmVal> = Vec.with_capacity(src.len() - start)
+                    for i in start..src.len() { out.push(src[i]) }
+                    return .Some(.Some(.Ref { id: state.heap.alloc_stream(move out) }))
+                }
+                if name == "distinct" && desc == "()Ljava/util/stream/Stream;" {
+                    let src = state.heap.streams.view_of()[sidx.to_u64()].view_of()
+                    let out: Vec<JvmVal> = []
+                    for it in src {
+                        let dup = for e in out.view_of() {
+                            if jval_equals(e, it, state.heap) { break true }
+                        } else { false }
+                        if !dup { out.push(it) }
+                    }
+                    return .Some(.Some(.Ref { id: state.heap.alloc_stream(move out) }))
+                }
+                if name == "sequential" || name == "parallel" || name == "unordered" {
+                    return .Some(.Some(.Ref { id: sr }))
+                }
+                if name == "close" && desc == "()V" {
+                    return .Some(.None)
+                }
+                if name == "iterator" && desc == "()Ljava/util/Iterator;" {
+                    let src = state.heap.streams.view_of()[sidx.to_u64()].view_of()
+                    let snap: Vec<JvmVal> = Vec.with_capacity(src.len())
+                    for it in src { snap.push(it) }
+                    return .Some(.Some(.Ref { id: state.heap.alloc_iterator(move snap) }))
+                }
+                if name == "collect" && desc == "(Ljava/util/stream/Collector;)Ljava/lang/Object;" {
+                    let cr = jval_as_ref(args[1u64])?
+                    if cr == 0u32 { fail .NullPointer { pc: 0u64 } }
+                    let .CollectorObj { idx: cidx } = state.heap.kinds.view_of()[cr.to_u64() - 1u64] else {
+                        fail .TypeMismatch { detail: "Stream.collect expected Collector" }
+                    }
+                    let ckind = state.heap.collectors.view_of()[cidx.to_u64()].kind
+                    let src = state.heap.streams.view_of()[sidx.to_u64()].view_of()
+                    let snap: Vec<JvmVal> = Vec.with_capacity(src.len())
+                    for it in src { snap.push(it) }
+
+                    if ckind == 1u32 {
+                        let lid = state.heap.alloc_array_list()
+                        let .ArrayListObj { idx: lidx } = state.heap.kinds.view_of()[lid.to_u64() - 1u64] else {
+                            fail .TypeMismatch { detail: "Collectors.toList" }
+                        }
+                        state.heap.array_lists[lidx.to_u64()] = move snap
+                        return .Some(.Some(.Ref { id: lid }))
+                    }
+                    if ckind == 2u32 {
+                        let sid = state.heap.alloc_hash_set()
+                        let .HashSetObj { idx: hsidx } = state.heap.kinds.view_of()[sid.to_u64() - 1u64] else {
+                            fail .TypeMismatch { detail: "Collectors.toSet" }
+                        }
+                        for it in snap.view_of() {
+                            let dup = for e in state.heap.hash_sets.view_of()[hsidx.to_u64()].view_of() {
+                                if jval_equals(e, it, state.heap) { break true }
+                            } else { false }
+                            if !dup { state.heap.hash_sets[hsidx.to_u64()].push(it) }
+                        }
+                        return .Some(.Some(.Ref { id: sid }))
+                    }
+                    if ckind == 3u32 {
+                        let delim = state.heap.collectors.view_of()[cidx.to_u64()].delim.clone()
+                        let prefix = state.heap.collectors.view_of()[cidx.to_u64()].prefix.clone()
+                        let suffix = state.heap.collectors.view_of()[cidx.to_u64()].suffix.clone()
+                        let sb = std.text.Builder.new()
+                        sb.push_str(prefix)
+                        for i in 0u64..snap.len() {
+                            if i > 0u64 { sb.push_str(delim) }
+                            sb.push_str(format_jval_with_desc(snap.view_of()[i], "Ljava/lang/Object;", state.heap, classes))
+                        }
+                        sb.push_str(suffix)
+                        return .Some(.Some(.Ref { id: state.heap.alloc_string(sb.finish()) }))
+                    }
+                    if ckind == 4u32 {
+                        return .Some(.Some(.Ref { id: state.heap.alloc_boxed_long(snap.len().to_i64()) }))
+                    }
+                }
+            }
+        }
+    }
+
+    // ── java/lang/Class ──
+    if owner == "java/lang/Class" {
+        state.native_calls += 1u64
+        if name == "forName" && (desc == "(Ljava/lang/String;)Ljava/lang/Class;" || desc == "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;") {
+            let s = heap_read_string(state.heap, jval_as_ref(args[0u64])?)?
+            let internal = s.replace(".", "/")
+            return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(move internal) }))
+        }
+        if !args.is_empty() {
+            let cr = jval_as_ref(args[0u64])?
+            if cr == 0u32 { fail .NullPointer { pc: 0u64 } }
+            let cname: str = match state.heap.kinds.view_of()[cr.to_u64() - 1u64] {
+                .ClassObj { idx: cidx } => state.heap.class_objs.view_of()[cidx.to_u64()].clone()
+                .StringObj { idx: sidx } => state.heap.strings.view_of()[sidx.to_u64()].clone()
+                _ => fail .TypeMismatch { detail: "Class method on non-Class" }
+            }
+            if name == "getName" && desc == "()Ljava/lang/String;" {
+                return .Some(.Some(.Ref { id: state.heap.alloc_string(format_java_class_name(cname)) }))
+            }
+            if name == "getSimpleName" && desc == "()Ljava/lang/String;" {
+                return .Some(.Some(.Ref { id: state.heap.alloc_string(format_simple_class_name(cname)) }))
+            }
+            if name == "isPrimitive" && desc == "()Z" {
+                return .Some(.Some(jval_int(if is_primitive_class_name(cname) { 1i32 } else { 0i32 })))
+            }
+            if name == "isArray" && desc == "()Z" {
+                return .Some(.Some(jval_int(if cname.starts_with("[") { 1i32 } else { 0i32 })))
+            }
+            if name == "getComponentType" && desc == "()Ljava/lang/Class;" {
+                if !cname.starts_with("[") {
+                    return .Some(.Some(jval_null()))
+                }
+                let comp = field_desc_to_class_name(cname[1u64..cname.len()].clone())
+                return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(move comp) }))
+            }
+            if name == "getSuperclass" && desc == "()Ljava/lang/Class;" {
+                if cname == "java/lang/Object" || is_primitive_class_name(cname) {
+                    return .Some(.Some(jval_null()))
+                }
+                if find_loaded_class_idx(classes, cname) is .Some(cid) {
+                    let sup = classes[cid].super_name.clone()
+                    if sup.is_empty() { return .Some(.Some(jval_null())) }
+                    return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(move sup) }))
+                }
+                return .Some(.Some(.Ref { id: state.heap.alloc_class_obj("java/lang/Object") }))
+            }
+            if name == "isInstance" && desc == "(Ljava/lang/Object;)Z" {
+                let obj_r = jval_as_ref(args[1u64])?
+                let ok = heap_ref_instanceof(state.heap, classes, obj_r, cname)
+                return .Some(.Some(jval_int(if ok { 1i32 } else { 0i32 })))
+            }
+            if name == "cast" && desc == "(Ljava/lang/Object;)Ljava/lang/Object;" {
+                let obj_r = jval_as_ref(args[1u64])?
+                if obj_r != 0u32 && !heap_ref_instanceof(state.heap, classes, obj_r, cname) {
+                    fail .TypeMismatch { detail: "ClassCastException" }
+                }
+                return .Some(.Some(args[1u64]))
+            }
+            if name == "getDeclaredField" && desc == "(Ljava/lang/String;)Ljava/lang/reflect/Field;" {
+                let fname = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
+                let .Some(cid) = find_loaded_class_idx(classes, cname) else {
+                    fail .FieldNotFound { class_name: cname.clone(), name: move fname }
+                }
+                for fm in classes[cid].fields_meta.view_of() {
+                    if fm.name == fname {
+                        let is_st = (fm.access_flags & ACC_STATIC) != 0u16
+                        let fid = state.heap.alloc_reflect_field(
+                            cname.clone(),
+                            fm.name.clone(),
+                            fm.descriptor.clone(),
+                            is_st,
+                            fm.access_flags,
+                        )
+                        return .Some(.Some(.Ref { id: fid }))
+                    }
+                }
+                fail .FieldNotFound { class_name: cname.clone(), name: move fname }
+            }
+            if name == "getField" && desc == "(Ljava/lang/String;)Ljava/lang/reflect/Field;" {
+                let fname = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
+                let cur_opt = find_loaded_class_idx(classes, cname)
+                while cur_opt is .Some(cid) {
+                    for fm in classes[cid].fields_meta.view_of() {
+                        if fm.name == fname && (fm.access_flags & ACC_PUBLIC) != 0u16 {
+                            let is_st = (fm.access_flags & ACC_STATIC) != 0u16
+                            let fid = state.heap.alloc_reflect_field(
+                                classes[cid].name.clone(),
+                                fm.name.clone(),
+                                fm.descriptor.clone(),
+                                is_st,
+                                fm.access_flags,
+                            )
+                            return .Some(.Some(.Ref { id: fid }))
+                        }
+                    }
+                    cur_opt = match classes[cid].super_id {
+                        .Some(sid) => .Some(sid.to_u64())
+                        .None => .None
+                    }
+                }
+                fail .FieldNotFound { class_name: cname.clone(), name: move fname }
+            }
+            if name == "getDeclaredFields" && desc == "()[Ljava/lang/reflect/Field;" {
+                let refs: Vec<u32> = []
+                if find_loaded_class_idx(classes, cname) is .Some(cid) {
+                    for fm in classes[cid].fields_meta.view_of() {
+                        let is_st = (fm.access_flags & ACC_STATIC) != 0u16
+                        let fid = state.heap.alloc_reflect_field(
+                            cname.clone(),
+                            fm.name.clone(),
+                            fm.descriptor.clone(),
+                            is_st,
+                            fm.access_flags,
+                        )
+                        refs.push(fid)
+                    }
+                }
+                return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+            }
+            if name == "getDeclaredMethod" && desc == "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;" {
+                let mname = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
+                let param_arr = jval_as_ref(args[2u64])?
+                let param_prefix = build_param_prefix_from_class_array(param_arr, state.heap)
+                let .Some(cid) = find_loaded_class_idx(classes, cname) else {
+                    fail .MethodNotFound { class_name: cname.clone(), name: move mname, descriptor: move param_prefix }
+                }
+                for m in classes[cid].methods.view_of() {
+                    if m.name == mname && m.descriptor.starts_with(param_prefix) {
+                        let is_st = (m.access_flags & ACC_STATIC) != 0u16
+                        let mid = state.heap.alloc_reflect_method(
+                            cname.clone(),
+                            m.name.clone(),
+                            m.descriptor.clone(),
+                            is_st,
+                            m.access_flags,
+                        )
+                        return .Some(.Some(.Ref { id: mid }))
+                    }
+                }
+                fail .MethodNotFound { class_name: cname.clone(), name: move mname, descriptor: move param_prefix }
+            }
+            if name == "getMethod" && desc == "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;" {
+                let mname = heap_read_string(state.heap, jval_as_ref(args[1u64])?)?
+                let param_arr = jval_as_ref(args[2u64])?
+                let param_prefix = build_param_prefix_from_class_array(param_arr, state.heap)
+                let cur_opt = find_loaded_class_idx(classes, cname)
+                while cur_opt is .Some(cid) {
+                    for m in classes[cid].methods.view_of() {
+                        if m.name == mname && m.descriptor.starts_with(param_prefix) && (m.access_flags & ACC_PUBLIC) != 0u16 {
+                            let is_st = (m.access_flags & ACC_STATIC) != 0u16
+                            let mid = state.heap.alloc_reflect_method(
+                                classes[cid].name.clone(),
+                                m.name.clone(),
+                                m.descriptor.clone(),
+                                is_st,
+                                m.access_flags,
+                            )
+                            return .Some(.Some(.Ref { id: mid }))
+                        }
+                    }
+                    cur_opt = match classes[cid].super_id {
+                        .Some(sid) => .Some(sid.to_u64())
+                        .None => .None
+                    }
+                }
+                fail .MethodNotFound { class_name: cname.clone(), name: move mname, descriptor: move param_prefix }
+            }
+            if name == "getDeclaredMethods" && desc == "()[Ljava/lang/reflect/Method;" {
+                let refs: Vec<u32> = []
+                if find_loaded_class_idx(classes, cname) is .Some(cid) {
+                    for m in classes[cid].methods.view_of() {
+                        if m.name == "<init>" || m.name == "<clinit>" { continue }
+                        let is_st = (m.access_flags & ACC_STATIC) != 0u16
+                        let mid = state.heap.alloc_reflect_method(
+                            cname.clone(),
+                            m.name.clone(),
+                            m.descriptor.clone(),
+                            is_st,
+                            m.access_flags,
+                        )
+                        refs.push(mid)
+                    }
+                }
+                return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+            }
+        }
+    }
+
+    // ── java/lang/reflect/Field ──
+    if owner == "java/lang/reflect/Field" || owner == "java/lang/reflect/AccessibleObject" {
+        if !args.is_empty() {
+            let fref = jval_as_ref(args[0u64])?
+            if fref != 0u32 {
+                if state.heap.kinds.view_of()[fref.to_u64() - 1u64] is .ReflectFieldObj { idx: rfi } {
+                    state.native_calls += 1u64
+                    if name == "setAccessible" && desc == "(Z)V" {
+                        state.heap.reflect_fields[rfi.to_u64()].accessible = jval_as_int(args[1u64])? != 0i32
+                        return .Some(.None)
+                    }
+                    if name == "trySetAccessible" && desc == "()Z" {
+                        state.heap.reflect_fields[rfi.to_u64()].accessible = true
+                        return .Some(.Some(jval_int(1i32)))
+                    }
+                    if name == "isAccessible" && desc == "()Z" {
+                        return .Some(.Some(jval_int(if state.heap.reflect_fields.view_of()[rfi.to_u64()].accessible { 1i32 } else { 0i32 })))
+                    }
+                    let rf_view = state.heap.reflect_fields.view_of()[rfi.to_u64()]
+                    let rf = ReflectFieldData {
+                        owner: rf_view.owner.clone(),
+                        name: rf_view.name.clone(),
+                        desc: rf_view.desc.clone(),
+                        is_static: rf_view.is_static,
+                        access_flags: rf_view.access_flags,
+                        accessible: rf_view.accessible,
+                    }
+                    if name == "getName" && desc == "()Ljava/lang/String;" {
+                        return .Some(.Some(.Ref { id: state.heap.alloc_string(rf.name.clone()) }))
+                    }
+                    if name == "getModifiers" && desc == "()I" {
+                        return .Some(.Some(jval_int(rf.access_flags.to_i32())))
+                    }
+                    if name == "getType" && desc == "()Ljava/lang/Class;" {
+                        return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(field_desc_to_class_name(rf.desc)) }))
+                    }
+                    if name == "getDeclaringClass" && desc == "()Ljava/lang/Class;" {
+                        return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(rf.owner.clone()) }))
+                    }
+                    if name == "get" && desc == "(Ljava/lang/Object;)Ljava/lang/Object;" {
+                        let raw = read_reflect_field_raw(rf, args[1u64], classes, state)?
+                        let boxed = adapt_jval_for_desc(raw, rf.desc, "Ljava/lang/Object;", mut state.heap)
+                        return .Some(.Some(boxed))
+                    }
+                    if name == "set" && desc == "(Ljava/lang/Object;Ljava/lang/Object;)V" {
+                        let adapted = adapt_jval_for_desc(args[2u64], "Ljava/lang/Object;", rf.desc, mut state.heap)
+                        write_reflect_field_raw(rf, args[1u64], adapted, classes, mut state)?
+                        return .Some(.None)
+                    }
+                    if (name == "getInt" && desc == "(Ljava/lang/Object;)I") || (name == "getBoolean" && desc == "(Ljava/lang/Object;)Z") {
+                        let raw = read_reflect_field_raw(rf, args[1u64], classes, state)?
+                        return .Some(.Some(raw))
+                    }
+                    if name == "getLong" && desc == "(Ljava/lang/Object;)J" {
+                        let raw = read_reflect_field_raw(rf, args[1u64], classes, state)?
+                        return .Some(.Some(raw))
+                    }
+                    if name == "getFloat" && desc == "(Ljava/lang/Object;)F" {
+                        let raw = read_reflect_field_raw(rf, args[1u64], classes, state)?
+                        return .Some(.Some(raw))
+                    }
+                    if name == "getDouble" && desc == "(Ljava/lang/Object;)D" {
+                        let raw = read_reflect_field_raw(rf, args[1u64], classes, state)?
+                        return .Some(.Some(raw))
+                    }
+                    if (name == "setInt" && desc == "(Ljava/lang/Object;I)V")
+                        || (name == "setBoolean" && desc == "(Ljava/lang/Object;Z)V")
+                        || (name == "setLong" && desc == "(Ljava/lang/Object;J)V")
+                        || (name == "setFloat" && desc == "(Ljava/lang/Object;F)V")
+                        || (name == "setDouble" && desc == "(Ljava/lang/Object;D)V")
+                    {
+                        write_reflect_field_raw(rf, args[1u64], args[2u64], classes, mut state)?
+                        return .Some(.None)
+                    }
+                }
+            }
+        }
+    }
+
+    // ── java/lang/reflect/Method ──
+    if owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Executable" || owner == "java/lang/reflect/AccessibleObject" {
+        if !args.is_empty() {
+            let mref = jval_as_ref(args[0u64])?
+            if mref != 0u32 {
+                if state.heap.kinds.view_of()[mref.to_u64() - 1u64] is .ReflectMethodObj { idx: rmi } {
+                    state.native_calls += 1u64
+                    if name == "setAccessible" && desc == "(Z)V" {
+                        state.heap.reflect_methods[rmi.to_u64()].accessible = jval_as_int(args[1u64])? != 0i32
+                        return .Some(.None)
+                    }
+                    if name == "trySetAccessible" && desc == "()Z" {
+                        state.heap.reflect_methods[rmi.to_u64()].accessible = true
+                        return .Some(.Some(jval_int(1i32)))
+                    }
+                    if name == "isAccessible" && desc == "()Z" {
+                        return .Some(.Some(jval_int(if state.heap.reflect_methods.view_of()[rmi.to_u64()].accessible { 1i32 } else { 0i32 })))
+                    }
+                    let rm_owner = state.heap.reflect_methods.view_of()[rmi.to_u64()].owner.clone()
+                    let rm_name = state.heap.reflect_methods.view_of()[rmi.to_u64()].name.clone()
+                    let rm_desc = state.heap.reflect_methods.view_of()[rmi.to_u64()].desc.clone()
+                    let rm_flags = state.heap.reflect_methods.view_of()[rmi.to_u64()].access_flags
+                    if name == "getName" && desc == "()Ljava/lang/String;" {
+                        return .Some(.Some(.Ref { id: state.heap.alloc_string(move rm_name) }))
+                    }
+                    if name == "getModifiers" && desc == "()I" {
+                        return .Some(.Some(jval_int(rm_flags.to_i32())))
+                    }
+                    if name == "getDeclaringClass" && desc == "()Ljava/lang/Class;" {
+                        return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(move rm_owner) }))
+                    }
+                    if name == "getReturnType" && desc == "()Ljava/lang/Class;" {
+                        let rdesc = parse_method_return_desc(rm_desc)
+                        return .Some(.Some(.Ref { id: state.heap.alloc_class_obj(field_desc_to_class_name(rdesc)) }))
+                    }
+                    if name == "getParameterCount" && desc == "()I" {
+                        let pds = parse_method_param_descs(rm_desc)
+                        return .Some(.Some(jval_int(pds.len().to_i32())))
+                    }
+                    if name == "getParameterTypes" && desc == "()[Ljava/lang/Class;" {
+                        let pds = parse_method_param_descs(rm_desc)
+                        let refs: Vec<u32> = Vec.with_capacity(pds.len())
+                        for pd in pds.view_of() {
+                            refs.push(state.heap.alloc_class_obj(field_desc_to_class_name(pd)))
+                        }
+                        return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move refs) }))
+                    }
+                }
+            }
+        }
+    }
+
+    // ── java/lang/reflect/Array ──
+    if owner == "java/lang/reflect/Array" {
+        state.native_calls += 1u64
+        if name == "newInstance" && desc == "(Ljava/lang/Class;I)Ljava/lang/Object;" {
+            let cr = jval_as_ref(args[0u64])?
+            let length = jval_as_int(args[1u64])?
+            if cr == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if length < 0i32 { fail .ArrayIndexOutOfBounds { index: length, len: 0u64 } }
+            let n = length.to_u64()
+            let comp: str = match state.heap.kinds.view_of()[cr.to_u64() - 1u64] {
+                .ClassObj { idx: ci } => state.heap.class_objs.view_of()[ci.to_u64()].clone()
+                .StringObj { idx: si } => state.heap.strings.view_of()[si.to_u64()].clone()
+                _ => fail .TypeMismatch { detail: "Array.newInstance expected Class" }
+            }
+            if comp == "I" {
+                let d: Vec<i32> = Vec.with_capacity(n)
+                for _ in 0u64..n { d.push(0i32) }
+                return .Some(.Some(.Ref { id: state.heap.alloc_int_array(move d) }))
+            }
+            if comp == "J" {
+                let d: Vec<i64> = Vec.with_capacity(n)
+                for _ in 0u64..n { d.push(0i64) }
+                return .Some(.Some(.Ref { id: state.heap.alloc_long_array(move d) }))
+            }
+            if comp == "F" {
+                let d: Vec<f32> = Vec.with_capacity(n)
+                for _ in 0u64..n { d.push(0.0f32) }
+                return .Some(.Some(.Ref { id: state.heap.alloc_float_array(move d) }))
+            }
+            if comp == "D" {
+                let d: Vec<f64> = Vec.with_capacity(n)
+                for _ in 0u64..n { d.push(0.0f64) }
+                return .Some(.Some(.Ref { id: state.heap.alloc_double_array(move d) }))
+            }
+            if comp == "B" || comp == "Z" {
+                let d: Vec<i8> = Vec.with_capacity(n)
+                for _ in 0u64..n { d.push(0i8) }
+                return .Some(.Some(.Ref { id: state.heap.alloc_byte_array(move d) }))
+            }
+            if comp == "C" {
+                let d: Vec<u16> = Vec.with_capacity(n)
+                for _ in 0u64..n { d.push(0u16) }
+                return .Some(.Some(.Ref { id: state.heap.alloc_char_array(move d) }))
+            }
+            if comp == "S" {
+                let d: Vec<i16> = Vec.with_capacity(n)
+                for _ in 0u64..n { d.push(0i16) }
+                return .Some(.Some(.Ref { id: state.heap.alloc_short_array(move d) }))
+            }
+            let d: Vec<u32> = Vec.with_capacity(n)
+            for _ in 0u64..n { d.push(0u32) }
+            return .Some(.Some(.Ref { id: state.heap.alloc_ref_array(move d) }))
+        }
+        if name == "getLength" && desc == "(Ljava/lang/Object;)I" {
+            let ar = jval_as_ref(args[0u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            let ln: u64 = match state.heap.kinds.view_of()[ar.to_u64() - 1u64] {
+                .IntArray { idx: ai } => state.heap.int_arrays.view_of()[ai.to_u64()].len()
+                .LongArray { idx: ai } => state.heap.long_arrays.view_of()[ai.to_u64()].len()
+                .FloatArray { idx: ai } => state.heap.float_arrays.view_of()[ai.to_u64()].len()
+                .DoubleArray { idx: ai } => state.heap.double_arrays.view_of()[ai.to_u64()].len()
+                .ByteArray { idx: ai } => state.heap.byte_arrays.view_of()[ai.to_u64()].len()
+                .CharArray { idx: ai } => state.heap.char_arrays.view_of()[ai.to_u64()].len()
+                .ShortArray { idx: ai } => state.heap.short_arrays.view_of()[ai.to_u64()].len()
+                .RefArray { idx: ai } => state.heap.ref_arrays.view_of()[ai.to_u64()].len()
+                _ => fail .TypeMismatch { detail: "Array.getLength on non-array" }
+            }
+            return .Some(.Some(jval_int(ln.to_i32())))
+        }
+        if name == "get" && desc == "(Ljava/lang/Object;I)Ljava/lang/Object;" {
+            let ar = jval_as_ref(args[0u64])?
+            let idx = jval_as_int(args[1u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if idx < 0i32 { fail .ArrayIndexOutOfBounds { index: idx, len: 0u64 } }
+            let iu = idx.to_u64()
+            match state.heap.kinds.view_of()[ar.to_u64() - 1u64] {
+                .IntArray { idx: ai } => {
+                    let s = state.heap.int_arrays.view_of()[ai.to_u64()].view_of()
+                    if iu >= s.len() { fail .ArrayIndexOutOfBounds { index: idx, len: s.len() } }
+                    return .Some(.Some(.Ref { id: state.heap.alloc_boxed_int(s[iu]) }))
+                }
+                .LongArray { idx: ai } => {
+                    let s = state.heap.long_arrays.view_of()[ai.to_u64()].view_of()
+                    if iu >= s.len() { fail .ArrayIndexOutOfBounds { index: idx, len: s.len() } }
+                    return .Some(.Some(.Ref { id: state.heap.alloc_boxed_long(s[iu]) }))
+                }
+                .FloatArray { idx: ai } => {
+                    let s = state.heap.float_arrays.view_of()[ai.to_u64()].view_of()
+                    if iu >= s.len() { fail .ArrayIndexOutOfBounds { index: idx, len: s.len() } }
+                    return .Some(.Some(.Ref { id: state.heap.alloc_boxed_float(std.f32.to_bits(s[iu])) }))
+                }
+                .DoubleArray { idx: ai } => {
+                    let s = state.heap.double_arrays.view_of()[ai.to_u64()].view_of()
+                    if iu >= s.len() { fail .ArrayIndexOutOfBounds { index: idx, len: s.len() } }
+                    return .Some(.Some(.Ref { id: state.heap.alloc_boxed_double(std.f64.to_bits(s[iu])) }))
+                }
+                .ByteArray { idx: ai } => {
+                    let s = state.heap.byte_arrays.view_of()[ai.to_u64()].view_of()
+                    if iu >= s.len() { fail .ArrayIndexOutOfBounds { index: idx, len: s.len() } }
+                    return .Some(.Some(.Ref { id: state.heap.alloc_boxed_byte(s[iu]) }))
+                }
+                .CharArray { idx: ai } => {
+                    let s = state.heap.char_arrays.view_of()[ai.to_u64()].view_of()
+                    if iu >= s.len() { fail .ArrayIndexOutOfBounds { index: idx, len: s.len() } }
+                    return .Some(.Some(.Ref { id: state.heap.alloc_boxed_char(s[iu]) }))
+                }
+                .ShortArray { idx: ai } => {
+                    let s = state.heap.short_arrays.view_of()[ai.to_u64()].view_of()
+                    if iu >= s.len() { fail .ArrayIndexOutOfBounds { index: idx, len: s.len() } }
+                    return .Some(.Some(.Ref { id: state.heap.alloc_boxed_short(s[iu]) }))
+                }
+                .RefArray { idx: ai } => {
+                    let s = state.heap.ref_arrays.view_of()[ai.to_u64()].view_of()
+                    if iu >= s.len() { fail .ArrayIndexOutOfBounds { index: idx, len: s.len() } }
+                    return .Some(.Some(.Ref { id: s[iu] }))
+                }
+                _ => fail .TypeMismatch { detail: "Array.get on non-array" }
+            }
+        }
+        if name == "set" && desc == "(Ljava/lang/Object;ILjava/lang/Object;)V" {
+            let ar = jval_as_ref(args[0u64])?
+            let idx = jval_as_int(args[1u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            if idx < 0i32 { fail .ArrayIndexOutOfBounds { index: idx, len: 0u64 } }
+            let iu = idx.to_u64()
+            match state.heap.kinds.view_of()[ar.to_u64() - 1u64] {
+                .IntArray { idx: ai } => {
+                    let ln = state.heap.int_arrays.view_of()[ai.to_u64()].len()
+                    if iu >= ln { fail .ArrayIndexOutOfBounds { index: idx, len: ln } }
+                    let v = jval_as_int(adapt_jval_for_desc(args[2u64], "Ljava/lang/Object;", "I", mut state.heap))?
+                    state.heap.int_arrays[ai.to_u64()][iu] = v
+                    return .Some(.None)
+                }
+                .LongArray { idx: ai } => {
+                    let ln = state.heap.long_arrays.view_of()[ai.to_u64()].len()
+                    if iu >= ln { fail .ArrayIndexOutOfBounds { index: idx, len: ln } }
+                    let v = jval_as_long(adapt_jval_for_desc(args[2u64], "Ljava/lang/Object;", "J", mut state.heap))?
+                    state.heap.long_arrays[ai.to_u64()][iu] = v
+                    return .Some(.None)
+                }
+                .FloatArray { idx: ai } => {
+                    let ln = state.heap.float_arrays.view_of()[ai.to_u64()].len()
+                    if iu >= ln { fail .ArrayIndexOutOfBounds { index: idx, len: ln } }
+                    let v = jval_as_float(adapt_jval_for_desc(args[2u64], "Ljava/lang/Object;", "F", mut state.heap))?
+                    state.heap.float_arrays[ai.to_u64()][iu] = v
+                    return .Some(.None)
+                }
+                .DoubleArray { idx: ai } => {
+                    let ln = state.heap.double_arrays.view_of()[ai.to_u64()].len()
+                    if iu >= ln { fail .ArrayIndexOutOfBounds { index: idx, len: ln } }
+                    let v = jval_as_double(adapt_jval_for_desc(args[2u64], "Ljava/lang/Object;", "D", mut state.heap))?
+                    state.heap.double_arrays[ai.to_u64()][iu] = v
+                    return .Some(.None)
+                }
+                .ByteArray { idx: ai } => {
+                    let ln = state.heap.byte_arrays.view_of()[ai.to_u64()].len()
+                    if iu >= ln { fail .ArrayIndexOutOfBounds { index: idx, len: ln } }
+                    let v = jval_as_int(adapt_jval_for_desc(args[2u64], "Ljava/lang/Object;", "B", mut state.heap))?.to_i8()
+                    state.heap.byte_arrays[ai.to_u64()][iu] = v
+                    return .Some(.None)
+                }
+                .CharArray { idx: ai } => {
+                    let ln = state.heap.char_arrays.view_of()[ai.to_u64()].len()
+                    if iu >= ln { fail .ArrayIndexOutOfBounds { index: idx, len: ln } }
+                    let v = jval_as_int(adapt_jval_for_desc(args[2u64], "Ljava/lang/Object;", "C", mut state.heap))?.to_u16()
+                    state.heap.char_arrays[ai.to_u64()][iu] = v
+                    return .Some(.None)
+                }
+                .ShortArray { idx: ai } => {
+                    let ln = state.heap.short_arrays.view_of()[ai.to_u64()].len()
+                    if iu >= ln { fail .ArrayIndexOutOfBounds { index: idx, len: ln } }
+                    let v = jval_as_int(adapt_jval_for_desc(args[2u64], "Ljava/lang/Object;", "S", mut state.heap))?.to_i16()
+                    state.heap.short_arrays[ai.to_u64()][iu] = v
+                    return .Some(.None)
+                }
+                .RefArray { idx: ai } => {
+                    let ln = state.heap.ref_arrays.view_of()[ai.to_u64()].len()
+                    if iu >= ln { fail .ArrayIndexOutOfBounds { index: idx, len: ln } }
+                    let r = jval_as_ref(args[2u64])?
+                    state.heap.ref_arrays[ai.to_u64()][iu] = r
+                    return .Some(.None)
+                }
+                _ => fail .TypeMismatch { detail: "Array.set on non-array" }
+            }
+        }
+        if name == "getInt" && desc == "(Ljava/lang/Object;I)I" {
+            let ar = jval_as_ref(args[0u64])?
+            let idx = jval_as_int(args[1u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            let .IntArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { fail .TypeMismatch { detail: "Array.getInt" } }
+            let s = state.heap.int_arrays.view_of()[ai.to_u64()].view_of()
+            if idx < 0i32 || idx.to_u64() >= s.len() { fail .ArrayIndexOutOfBounds { index: idx, len: s.len() } }
+            return .Some(.Some(jval_int(s[idx.to_u64()])))
+        }
+        if name == "setInt" && desc == "(Ljava/lang/Object;II)V" {
+            let ar = jval_as_ref(args[0u64])?
+            let idx = jval_as_int(args[1u64])?
+            let v = jval_as_int(args[2u64])?
+            if ar == 0u32 { fail .NullPointer { pc: 0u64 } }
+            let .IntArray { idx: ai } = state.heap.kinds.view_of()[ar.to_u64() - 1u64] else { fail .TypeMismatch { detail: "Array.setInt" } }
+            let ln = state.heap.int_arrays.view_of()[ai.to_u64()].len()
+            if idx < 0i32 || idx.to_u64() >= ln { fail .ArrayIndexOutOfBounds { index: idx, len: ln } }
+            state.heap.int_arrays[ai.to_u64()][idx.to_u64()] = v
+            return .Some(.None)
         }
     }
 

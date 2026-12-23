@@ -726,17 +726,17 @@ priv fn load_jar_depth(
     mut max_major: u16,
 ) -> (u64, u64) fails { JarError } {
     let opts = jar_zip_options()
-    let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
+    let archive = try { mixin.JarArchive.open(data, opts)? } catch {
         err => fail .Zip { err }
     }
-    let entries = archive.entries()
-    let scratch = zip.DecodeScratch.new()
+    let n_entries = archive.len()
+    let scratch = mixin.JarDecodeScratch.new()
     let buf: Vec<u8> = Vec.with_capacity(32_768u64)
     let nested_jars: u64 = 0u64
     let nested_classes: u64 = 0u64
 
-    for i in 0u64..entries.len() {
-        let path = entries[i].path
+    for i in 0u64..n_entries {
+        let path = archive.entry_path(i)
         if matches_class_filter(path, prefix, exact_classes) {
             buf.clear()
             let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {

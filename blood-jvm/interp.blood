@@ -149,6 +149,11 @@ pub enum HeapKind {
     ArgsObj { idx: u32 }
     LoggerObj { idx: u32 }
     IteratorObj { idx: u32 }
+    StreamObj { idx: u32 }
+    CollectorObj { idx: u32 }
+    ClassObj { idx: u32 }
+    ReflectFieldObj { idx: u32 }
+    ReflectMethodObj { idx: u32 }
     BoxedInt { value: i32 }
     BoxedLong { value: i64 }
     BoxedFloat { bits: u32 }
@@ -209,6 +214,32 @@ pub struct IteratorData {
     pub pos: u64
 }
 
+pub struct CollectorData {
+    /// 1 = toList, 2 = toSet, 3 = joining, 4 = counting
+    pub kind: u32
+    pub delim: str
+    pub prefix: str
+    pub suffix: str
+}
+
+pub struct ReflectFieldData {
+    pub owner: str
+    pub name: str
+    pub desc: str
+    pub is_static: bool
+    pub access_flags: u16
+    pub accessible: bool
+}
+
+pub struct ReflectMethodData {
+    pub owner: str
+    pub name: str
+    pub desc: str
+    pub is_static: bool
+    pub access_flags: u16
+    pub accessible: bool
+}
+
 pub struct JvmHeap {
     pub kinds: Vec<HeapKind>
     pub instances: Vec<HeapInstance>
@@ -234,6 +265,11 @@ pub struct JvmHeap {
     pub args_objs: Vec<Vec<JvmVal>>
     pub loggers: Vec<str>
     pub iterators: Vec<IteratorData>
+    pub streams: Vec<Vec<JvmVal>>
+    pub collectors: Vec<CollectorData>
+    pub class_objs: Vec<str>
+    pub reflect_fields: Vec<ReflectFieldData>
+    pub reflect_methods: Vec<ReflectMethodData>
     pub exceptions: Vec<HostExceptionData>
 }
 
@@ -263,6 +299,11 @@ pub fn JvmHeap.new() -> JvmHeap {
         args_objs: [],
         loggers: [],
         iterators: [],
+        streams: [],
+        collectors: [],
+        class_objs: [],
+        reflect_fields: [],
+        reflect_methods: [],
         exceptions: [],
     }
 }
@@ -398,6 +439,69 @@ pub fn JvmHeap.alloc_iterator(mut h: JvmHeap, move items: Vec<JvmVal>) -> u32 {
     let idx = h.iterators.len().to_u32()
     h.iterators.push(IteratorData { items: move items, pos: 0u64 })
     h.kinds.push(.IteratorObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_stream(mut h: JvmHeap, move items: Vec<JvmVal>) -> u32 {
+    let idx = h.streams.len().to_u32()
+    h.streams.push(move items)
+    h.kinds.push(.StreamObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_collector(mut h: JvmHeap, kind: u32, move delim: str, move prefix: str, move suffix: str) -> u32 {
+    let idx = h.collectors.len().to_u32()
+    h.collectors.push(CollectorData { kind, delim: move delim, prefix: move prefix, suffix: move suffix })
+    h.kinds.push(.CollectorObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_class_obj(mut h: JvmHeap, move internal_name: str) -> u32 {
+    let idx = h.class_objs.len().to_u32()
+    h.class_objs.push(move internal_name)
+    h.kinds.push(.ClassObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_reflect_field(
+    mut h: JvmHeap,
+    move owner: str,
+    move name: str,
+    move desc: str,
+    is_static: bool,
+    access_flags: u16,
+) -> u32 {
+    let idx = h.reflect_fields.len().to_u32()
+    h.reflect_fields.push(ReflectFieldData {
+        owner: move owner,
+        name: move name,
+        desc: move desc,
+        is_static,
+        access_flags,
+        accessible: false,
+    })
+    h.kinds.push(.ReflectFieldObj { idx })
+    h.kinds.len().to_u32()
+}
+
+pub fn JvmHeap.alloc_reflect_method(
+    mut h: JvmHeap,
+    move owner: str,
+    move name: str,
+    move desc: str,
+    is_static: bool,
+    access_flags: u16,
+) -> u32 {
+    let idx = h.reflect_methods.len().to_u32()
+    h.reflect_methods.push(ReflectMethodData {
+        owner: move owner,
+        name: move name,
+        desc: move desc,
+        is_static,
+        access_flags,
+        accessible: false,
+    })
+    h.kinds.push(.ReflectMethodObj { idx })
     h.kinds.len().to_u32()
 }
 
@@ -600,6 +704,12 @@ pub struct OwnFieldSpec {
     pub default_val: JvmVal
 }
 
+pub struct LoadedFieldMeta {
+    pub name: str
+    pub descriptor: str
+    pub access_flags: u16
+}
+
 pub struct LoadedMethod {
     pub name: str
     pub descriptor: str
@@ -621,6 +731,7 @@ pub struct LoadedClass {
     pub access_flags: u16
     pub cp_resolved: Vec<ResolvedCp>
     pub bootstrap_methods: Vec<ResolvedBsm>
+    pub fields_meta: Vec<LoadedFieldMeta>
     pub own_instance_fields: Vec<OwnFieldSpec>
     pub instance_field_count: u64
     pub instance_field_slots: Map<str, u64>
@@ -779,11 +890,17 @@ pub fn Vm.load_class(mut vm: Vm, cf: ClassFile) -> u32 fails { JvmError } {
         interface_names.push(iname.clone())
     }
 
+    let fields_meta: Vec<LoadedFieldMeta> = Vec.with_capacity(cf.fields.len())
     let own_instance_fields: Vec<OwnFieldSpec> = []
     let static_slots: Map<str, u64> = Map.new()
     let static_defaults: Vec<JvmVal> = []
     let cp_view = cf.cp.view_of()
     for f in cf.fields.view_of() {
+        fields_meta.push(LoadedFieldMeta {
+            name: f.name.clone(),
+            descriptor: f.descriptor.clone(),
+            access_flags: f.access_flags,
+        })
         let def_v = if f.constant_value_index is .Some(cvi) {
             let idx = cvi.to_u64()
             if idx > 0u64 && idx < cp_view.len() {
@@ -929,6 +1046,7 @@ pub fn Vm.load_class(mut vm: Vm, cf: ClassFile) -> u32 fails { JvmError } {
         access_flags: cf.access_flags,
         cp_resolved: move cp_resolved,
         bootstrap_methods: move bootstrap_methods,
+        fields_meta: move fields_meta,
         own_instance_fields: move own_instance_fields,
         instance_field_count: 0u64,
         instance_field_slots: Map.new(),
@@ -1922,6 +2040,234 @@ priv fn invoke_receiver_dispatch(
     }
 }
 
+/// Higher-order callback & reflective-execution host shims that may re-enter the JVM
+/// interpreter (`java/util/stream/Stream` filter/map/flatMap/peek/forEach/anyMatch/allMatch/noneMatch/reduce,
+/// `java/lang/reflect/Method.invoke`, and `<clinit>`-triggering static `Field.get`/`set`).
+priv fn try_callback_host_native(
+    owner: str,
+    mname: str,
+    mdesc: str,
+    has_recv: bool,
+    call_args: [JvmVal],
+    classes: [LoadedClass],
+    class_map: Map<str, u32>,
+    mut state: VmState,
+    sp: u64,
+    next_local_base: u64,
+) -> Option<Option<JvmVal>> needs { AotBridgeC } fails { JvmError } {
+    // ── java/util/stream/Stream higher-order operations ──
+    if has_recv && (owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream") {
+        let sr = jval_as_ref(call_args[0u64])?
+        if sr == 0u32 { fail .NullPointer { pc: 0u64 } }
+        if state.heap.kinds.view_of()[sr.to_u64() - 1u64] is .StreamObj { idx: sidx } {
+            let src_view = state.heap.streams.view_of()[sidx.to_u64()].view_of()
+            let snap: Vec<JvmVal> = Vec.with_capacity(src_view.len())
+            for it in src_view { snap.push(it) }
+
+            if mname == "filter" && mdesc == "(Ljava/util/function/Predicate;)Ljava/util/stream/Stream;" {
+                state.native_calls += 1u64
+                let pred = call_args[1u64]
+                let out: Vec<JvmVal> = []
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [pred, it]
+                    let r = invoke_receiver_dispatch(classes, class_map, mut state, "test", "(Ljava/lang/Object;)Z", cb_args.view_of(), sp, next_local_base)? ?? jval_int(0i32)
+                    if jval_as_int(r)? != 0i32 {
+                        out.push(it)
+                    }
+                }
+                return .Some(.Some(.Ref { id: state.heap.alloc_stream(move out) }))
+            }
+            if mname == "map" && mdesc == "(Ljava/util/function/Function;)Ljava/util/stream/Stream;" {
+                state.native_calls += 1u64
+                let mapper = call_args[1u64]
+                let out: Vec<JvmVal> = Vec.with_capacity(snap.len())
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [mapper, it]
+                    let r = invoke_receiver_dispatch(classes, class_map, mut state, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+                    out.push(r)
+                }
+                return .Some(.Some(.Ref { id: state.heap.alloc_stream(move out) }))
+            }
+            if mname == "flatMap" && mdesc == "(Ljava/util/function/Function;)Ljava/util/stream/Stream;" {
+                state.native_calls += 1u64
+                let mapper = call_args[1u64]
+                let out: Vec<JvmVal> = []
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [mapper, it]
+                    let r = invoke_receiver_dispatch(classes, class_map, mut state, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+                    let sub_r = jval_as_ref(r)?
+                    if sub_r != 0u32 {
+                        if state.heap.kinds.view_of()[sub_r.to_u64() - 1u64] is .StreamObj { idx: sub_i } {
+                            for sub_it in state.heap.streams.view_of()[sub_i.to_u64()].view_of() {
+                                out.push(sub_it)
+                            }
+                        }
+                    }
+                }
+                return .Some(.Some(.Ref { id: state.heap.alloc_stream(move out) }))
+            }
+            if mname == "peek" && mdesc == "(Ljava/util/function/Consumer;)Ljava/util/stream/Stream;" {
+                state.native_calls += 1u64
+                let cons = call_args[1u64]
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [cons, it]
+                    let _r = invoke_receiver_dispatch(classes, class_map, mut state, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+                }
+                return .Some(.Some(.Ref { id: state.heap.alloc_stream(move snap) }))
+            }
+            if (mname == "forEach" || mname == "forEachOrdered") && mdesc == "(Ljava/util/function/Consumer;)V" {
+                state.native_calls += 1u64
+                let cons = call_args[1u64]
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [cons, it]
+                    let _r = invoke_receiver_dispatch(classes, class_map, mut state, "accept", "(Ljava/lang/Object;)V", cb_args.view_of(), sp, next_local_base)?
+                }
+                return .Some(.None)
+            }
+            if mname == "anyMatch" && mdesc == "(Ljava/util/function/Predicate;)Z" {
+                state.native_calls += 1u64
+                let pred = call_args[1u64]
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [pred, it]
+                    let r = invoke_receiver_dispatch(classes, class_map, mut state, "test", "(Ljava/lang/Object;)Z", cb_args.view_of(), sp, next_local_base)? ?? jval_int(0i32)
+                    if jval_as_int(r)? != 0i32 {
+                        return .Some(.Some(jval_int(1i32)))
+                    }
+                }
+                return .Some(.Some(jval_int(0i32)))
+            }
+            if mname == "allMatch" && mdesc == "(Ljava/util/function/Predicate;)Z" {
+                state.native_calls += 1u64
+                let pred = call_args[1u64]
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [pred, it]
+                    let r = invoke_receiver_dispatch(classes, class_map, mut state, "test", "(Ljava/lang/Object;)Z", cb_args.view_of(), sp, next_local_base)? ?? jval_int(0i32)
+                    if jval_as_int(r)? == 0i32 {
+                        return .Some(.Some(jval_int(0i32)))
+                    }
+                }
+                return .Some(.Some(jval_int(1i32)))
+            }
+            if mname == "noneMatch" && mdesc == "(Ljava/util/function/Predicate;)Z" {
+                state.native_calls += 1u64
+                let pred = call_args[1u64]
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [pred, it]
+                    let r = invoke_receiver_dispatch(classes, class_map, mut state, "test", "(Ljava/lang/Object;)Z", cb_args.view_of(), sp, next_local_base)? ?? jval_int(0i32)
+                    if jval_as_int(r)? != 0i32 {
+                        return .Some(.Some(jval_int(0i32)))
+                    }
+                }
+                return .Some(.Some(jval_int(1i32)))
+            }
+            if mname == "reduce" && mdesc == "(Ljava/lang/Object;Ljava/util/function/BinaryOperator;)Ljava/lang/Object;" {
+                state.native_calls += 1u64
+                let acc = call_args[1u64]
+                let op_fn = call_args[2u64]
+                for it in snap.view_of() {
+                    let cb_args: Vec<JvmVal> = [op_fn, acc, it]
+                    acc = invoke_receiver_dispatch(classes, class_map, mut state, "apply", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", cb_args.view_of(), sp, next_local_base)? ?? jval_null()
+                }
+                return .Some(.Some(acc))
+            }
+        }
+    }
+
+    // ── java/lang/reflect/Method.invoke(Object, Object[]) -> Object ──
+    if has_recv && owner == "java/lang/reflect/Method" && mname == "invoke" && mdesc == "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;" {
+        let mref = jval_as_ref(call_args[0u64])?
+        if mref == 0u32 { fail .NullPointer { pc: 0u64 } }
+        if state.heap.kinds.view_of()[mref.to_u64() - 1u64] is .ReflectMethodObj { idx: rmi } {
+            state.native_calls += 1u64
+            let rm_view = state.heap.reflect_methods.view_of()[rmi.to_u64()]
+            let rm_owner = rm_view.owner.clone()
+            let rm_name = rm_view.name.clone()
+            let rm_desc = rm_view.desc.clone()
+            let rm_static = rm_view.is_static
+            let target_val = call_args[1u64]
+            let arr_ref = jval_as_ref(call_args[2u64])?
+
+            let pdescs = parse_method_param_descs(rm_desc)
+            let rdesc = parse_method_return_desc(rm_desc)
+            let passed: Vec<JvmVal> = []
+            if arr_ref != 0u32 {
+                if state.heap.kinds.view_of()[arr_ref.to_u64() - 1u64] is .RefArray { idx: ri } {
+                    for r in state.heap.ref_arrays.view_of()[ri.to_u64()].view_of() {
+                        passed.push(.Ref { id: r })
+                    }
+                }
+            }
+            if passed.len() != pdescs.len() {
+                fail .TypeMismatch { detail: "IllegalArgumentException: wrong number of arguments" }
+            }
+
+            let full_args: Vec<JvmVal> = Vec.with_capacity(pdescs.len() + 1u64)
+            if !rm_static {
+                let target_r = jval_as_ref(target_val)?
+                if target_r == 0u32 { fail .NullPointer { pc: 0u64 } }
+                full_args.push(target_val)
+            }
+            for i in 0u64..pdescs.len() {
+                full_args.push(adapt_jval_for_desc(passed.view_of()[i], "Ljava/lang/Object;", pdescs.view_of()[i], mut state.heap))
+            }
+
+            let raw_ret: Option<JvmVal> = if try_host_native(rm_owner, rm_name, rm_desc, full_args.view_of(), classes, mut state)? is .Some(nret) {
+                nret
+            } else {
+                let target_cid: u32 = if rm_static {
+                    let .Some(cid) = class_map.lookup(rm_owner) else {
+                        fail .ClassNotFound { name: rm_owner.clone() }
+                    }
+                    ensure_class_init(classes, class_map, mut state, cid, sp, next_local_base)?
+                    cid
+                } else {
+                    let tr = jval_as_ref(target_val)?
+                    let .Instance { idx: iidx } = state.heap.kinds.view_of()[tr.to_u64() - 1u64] else {
+                        fail .TypeMismatch { detail: "Method.invoke target is not an instance" }
+                    }
+                    state.heap.instances.view_of()[iidx.to_u64()].class_id
+                }
+                let key = "$rm_name$rm_desc"
+                let .Some(resolved) = resolve_method_walk(classes, target_cid, key) else {
+                    fail .MethodNotFound { class_name: rm_owner.clone(), name: rm_name.clone(), descriptor: rm_desc.clone() }
+                }
+                let lslot: u64 = next_local_base
+                for av in full_args.view_of() {
+                    state.locals_buf[lslot] = av
+                    lslot += if jval_is_cat2(av) { 2u64 } else { 1u64 }
+                }
+                exec_frame(classes, class_map, mut state, resolved.0, resolved.1, sp, next_local_base)?
+            }
+
+            if rdesc == "V" {
+                return .Some(.Some(jval_null()))
+            }
+            let boxed = match raw_ret {
+                .Some(rv) => adapt_jval_for_desc(rv, rdesc, "Ljava/lang/Object;", mut state.heap)
+                .None => jval_null()
+            }
+            return .Some(.Some(boxed))
+        }
+    }
+
+    // ── Ensure `<clinit>` before static `java/lang/reflect/Field.get*`/`set*` ──
+    if has_recv && owner == "java/lang/reflect/Field" && (mname.starts_with("get") || mname.starts_with("set")) && mname != "getName" && mname != "getType" && mname != "getModifiers" && mname != "getDeclaringClass" && mname != "setAccessible" {
+        let fref = jval_as_ref(call_args[0u64])?
+        if fref != 0u32 {
+            if state.heap.kinds.view_of()[fref.to_u64() - 1u64] is .ReflectFieldObj { idx: rfi } {
+                if state.heap.reflect_fields.view_of()[rfi.to_u64()].is_static {
+                    let fowner = state.heap.reflect_fields.view_of()[rfi.to_u64()].owner.clone()
+                    if class_map.lookup(fowner) is .Some(cid) {
+                        ensure_class_init(classes, class_map, mut state, cid, sp, next_local_base)?
+                    }
+                }
+            }
+        }
+    }
+
+    .None
+}
+
 pub fn is_known_host_exception_class(cname: str) -> bool {
     cname == "java/lang/Throwable"
         || cname == "java/lang/Exception"
@@ -1941,6 +2287,12 @@ pub fn is_known_host_exception_class(cname: str) -> bool {
         || cname == "java/lang/AssertionError"
         || cname == "java/io/IOException"
         || cname == "java/util/NoSuchElementException"
+        || cname == "java/lang/ReflectiveOperationException"
+        || cname == "java/lang/NoSuchFieldException"
+        || cname == "java/lang/NoSuchMethodException"
+        || cname == "java/lang/ClassNotFoundException"
+        || cname == "java/lang/IllegalAccessException"
+        || cname == "java/lang/reflect/InvocationTargetException"
 }
 
 pub fn is_host_exception_subclass(sub_name: str, target_name: str) -> bool {
@@ -2270,8 +2622,13 @@ priv fn handle_aot_host_req(
         if cached != 0u32 {
             return cached.to_u64()
         }
+        let kind = state.aot.modules[mi].host_consts[a0.to_u64()].kind
         let val = state.aot.modules[mi].host_consts[a0.to_u64()].value.clone()
-        let sid = state.heap.alloc_string(move val)
+        let sid = if kind == 2u8 {
+            state.heap.alloc_class_obj(move val)
+        } else {
+            state.heap.alloc_string(move val)
+        }
         state.aot.modules[mi].host_consts[a0.to_u64()].cached_ref = sid
         return sid.to_u64()
     }
@@ -2457,6 +2814,12 @@ priv fn handle_aot_host_req(
                 }
             }
         }
+        if try_callback_host_native(owner, mname, mdesc, has_recv, call_args.view_of(), classes, class_map, mut state, sp, next_local_base)? is .Some(ret_opt) {
+            return match ret_opt {
+                .Some(rv) => pack_jval_u64(rv)
+                .None => 0u64
+            }
+        }
 
         // Native Blood host bridge & JDK shims
         if try_host_native(owner, mname, mdesc, call_args.view_of(), classes, mut state)? is .Some(ret_opt) {
@@ -2491,7 +2854,7 @@ priv fn handle_aot_host_req(
                         return match ret_opt { .Some(rv) => pack_jval_u64(rv), .None => 0u64 }
                     }
                 }
-                .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .UuidObj { .. } | .BitSetObj { .. } | .OptionalObj { .. } | .AtomicObj { .. } | .HashSetObj { .. } | .HashMapObj { .. } | .ArrayListObj { .. } | .ByteBufferObj { .. } | .LoggerObj { .. } => {
+                .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .UuidObj { .. } | .BitSetObj { .. } | .OptionalObj { .. } | .AtomicObj { .. } | .HashSetObj { .. } | .HashMapObj { .. } | .ArrayListObj { .. } | .ByteBufferObj { .. } | .LoggerObj { .. } | .StreamObj { .. } | .CollectorObj { .. } | .ClassObj { .. } | .ReflectFieldObj { .. } | .ReflectMethodObj { .. } | .IntArray { .. } | .LongArray { .. } | .FloatArray { .. } | .DoubleArray { .. } | .ByteArray { .. } | .CharArray { .. } | .ShortArray { .. } | .RefArray { .. } => {
                     if try_host_native("java/lang/Object", mname, mdesc, call_args.view_of(), classes, mut state)? is .Some(ret_opt) {
                         return match ret_opt { .Some(rv) => pack_jval_u64(rv), .None => 0u64 }
                     }
@@ -3099,7 +3462,7 @@ priv fn exec_frame(
                         .Ref { id }
                     }
                     .ClassRef { name } => {
-                        let id = state.heap.alloc_string(name.clone())
+                        let id = state.heap.alloc_class_obj(name.clone())
                         .Ref { id }
                     }
                     _ => fail .TypeMismatch { detail: "unsupported ldc entry" }
@@ -4179,6 +4542,22 @@ priv fn exec_frame(
                         }
                     }
                 }
+                if owner == "java/util/stream/Stream" || owner == "java/util/stream/BaseStream" || owner == "java/lang/reflect/Method" || owner == "java/lang/reflect/Field" {
+                    let cb_call_args: Vec<JvmVal> = Vec.with_capacity(arg_count)
+                    for ai in 0u64..arg_count {
+                        cb_call_args.push(state.eval_stack.view_of()[sp + ai])
+                    }
+                    if try_callback_host_native(owner, mname, mdesc, has_receiver, cb_call_args.view_of(), classes, class_map, mut state, sp, next_local_base)? is .Some(ret_opt) {
+                        state.ops_executed += local_ops
+                        local_ops = 0u64
+                        if ret_opt is .Some(rv) {
+                            state.eval_stack[sp] = rv
+                            sp += 1u64
+                        }
+                        pc += step_len
+                        continue
+                    }
+                }
 
                 // Fast check for native Blood host bridge
                 let call_args: [JvmVal] = state.eval_stack.view_of()[sp..sp + arg_count]
@@ -4242,7 +4621,7 @@ priv fn exec_frame(
                                     continue
                                 }
                             }
-                            .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .UuidObj { .. } | .BitSetObj { .. } | .OptionalObj { .. } | .AtomicObj { .. } | .HashSetObj { .. } | .HashMapObj { .. } | .ArrayListObj { .. } | .ByteBufferObj { .. } | .LoggerObj { .. } => {
+                            .BoxedInt { .. } | .BoxedLong { .. } | .BoxedFloat { .. } | .BoxedDouble { .. } | .BoxedBool { .. } | .BoxedChar { .. } | .BoxedByte { .. } | .BoxedShort { .. } | .UuidObj { .. } | .BitSetObj { .. } | .OptionalObj { .. } | .AtomicObj { .. } | .HashSetObj { .. } | .HashMapObj { .. } | .ArrayListObj { .. } | .ByteBufferObj { .. } | .LoggerObj { .. } | .StreamObj { .. } | .CollectorObj { .. } | .ClassObj { .. } | .ReflectFieldObj { .. } | .ReflectMethodObj { .. } | .IntArray { .. } | .LongArray { .. } | .FloatArray { .. } | .DoubleArray { .. } | .ByteArray { .. } | .CharArray { .. } | .ShortArray { .. } | .RefArray { .. } => {
                                 let fallback = try_host_native("java/lang/Object", mname, mdesc, state.eval_stack.view_of()[sp..sp + arg_count], classes, mut state)?
                                 if fallback is .Some(ret_opt) {
                                     if ret_opt is .Some(rv) {

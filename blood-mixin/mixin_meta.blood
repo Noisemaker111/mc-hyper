@@ -193,6 +193,13 @@ pub struct ModifyReturnValueSpec {
     pub remap: bool
 }
 
+pub struct ExprDefSpec {
+    pub id: str
+    pub types: Vec<str>
+    pub methods: Vec<str>
+    pub fields: Vec<str>
+}
+
 pub struct WrapOperationSpec {
     pub handler_name: str
     pub handler_desc: str
@@ -200,6 +207,8 @@ pub struct WrapOperationSpec {
     pub target_methods: Vec<str>
     pub at_points: Vec<AtSpec>
     pub local_params: Vec<LocalParamSpec>
+    pub expressions: Vec<str>
+    pub expr_defs: Vec<ExprDefSpec>
     pub require: i32
     pub remap: bool
 }
@@ -211,6 +220,8 @@ pub struct ModifyExpressionValueSpec {
     pub target_methods: Vec<str>
     pub at_points: Vec<AtSpec>
     pub local_params: Vec<LocalParamSpec>
+    pub expressions: Vec<str>
+    pub expr_defs: Vec<ExprDefSpec>
     pub require: i32
     pub remap: bool
 }
@@ -222,6 +233,8 @@ pub struct WrapWithConditionSpec {
     pub target_methods: Vec<str>
     pub at_points: Vec<AtSpec>
     pub local_params: Vec<LocalParamSpec>
+    pub expressions: Vec<str>
+    pub expr_defs: Vec<ExprDefSpec>
     pub require: i32
     pub remap: bool
 }
@@ -281,6 +294,8 @@ pub struct ModifyReceiverSpec {
     pub target_methods: Vec<str>
     pub at_points: Vec<AtSpec>
     pub local_params: Vec<LocalParamSpec>
+    pub expressions: Vec<str>
+    pub expr_defs: Vec<ExprDefSpec>
     pub require: i32
     pub remap: bool
 }
@@ -583,6 +598,89 @@ priv fn extract_local_params(param_anns: [Vec<AnnotationNode>]) -> Vec<LocalPara
     out
 }
 
+priv fn clone_expr_defs(defs: [ExprDefSpec]) -> Vec<ExprDefSpec> {
+    let out: Vec<ExprDefSpec> = Vec.with_capacity(defs.len())
+    for d in defs {
+        out.push(ExprDefSpec {
+            id: d.id.clone(),
+            types: clone_str_vec(d.types.view_of()),
+            methods: clone_str_vec(d.methods.view_of()),
+            fields: clone_str_vec(d.fields.view_of()),
+        })
+    }
+    out
+}
+
+priv fn ann_class_desc_list(pairs: [AnnPair], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(i) = find_pair(pairs, name) else { return out }
+    match pairs[i].value {
+        .ClassDesc { desc } => out.push(descriptor_to_internal_name(desc))
+        .Array { items } => {
+            for item in items.view_of() {
+                if item is .ClassDesc { desc } {
+                    out.push(descriptor_to_internal_name(desc))
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn extract_expressions(anns: [AnnotationNode]) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in anns {
+        if a.type_desc == "Lcom/llamalad7/mixinextras/expression/Expression;" {
+            for s in ann_str_list(a.pairs.view_of(), "value").view_of() {
+                out.push(s.clone())
+            }
+        } else if a.type_desc == "Lcom/llamalad7/mixinextras/expression/Expressions;" {
+            if find_pair(a.pairs.view_of(), "value") is .Some(vi) {
+                if a.pairs.view_of()[vi].value is .Array { items } {
+                    for item in items.view_of() {
+                        if item is .Nested { pairs: np, .. } {
+                            for s in ann_str_list(np.view_of(), "value").view_of() {
+                                out.push(s.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_one_expr_def(pairs: [AnnPair]) -> ExprDefSpec {
+    ExprDefSpec {
+        id: ann_str(pairs, "id", ""),
+        types: ann_class_desc_list(pairs, "type"),
+        methods: ann_str_list(pairs, "method"),
+        fields: ann_str_list(pairs, "field"),
+    }
+}
+
+priv fn extract_expr_definitions(anns: [AnnotationNode]) -> Vec<ExprDefSpec> {
+    let out: Vec<ExprDefSpec> = []
+    for a in anns {
+        if a.type_desc == "Lcom/llamalad7/mixinextras/expression/Definition;" {
+            out.push(parse_one_expr_def(a.pairs.view_of()))
+        } else if a.type_desc == "Lcom/llamalad7/mixinextras/expression/Definitions;" {
+            if find_pair(a.pairs.view_of(), "value") is .Some(vi) {
+                if a.pairs.view_of()[vi].value is .Array { items } {
+                    for item in items.view_of() {
+                        if item is .Nested { pairs: np, .. } {
+                            out.push(parse_one_expr_def(np.view_of()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 priv fn parse_at_list(pairs: [AnnPair]) -> Vec<AtSpec> {
     let out: Vec<AtSpec> = []
     let .Some(i) = find_pair(pairs, "at") else { return out }
@@ -757,6 +855,8 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
         let is_mutable = has_annotation(ma, "Lorg/spongepowered/asm/mixin/Mutable;")
         let is_final = has_annotation(ma, "Lorg/spongepowered/asm/mixin/Final;")
         let local_params = extract_local_params(m.param_annotations.view_of())
+        let expressions = extract_expressions(ma)
+        let expr_defs = extract_expr_definitions(ma)
 
         if has_annotation(ma, "Lorg/spongepowered/asm/mixin/Shadow;") {
             shadow_methods.push(ShadowMember {
@@ -928,6 +1028,18 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
             let ps = ma[ai].pairs.view_of()
             let tms = ann_str_list(ps, "method")
             let ats = parse_at_list(ps)
+            let consts = parse_constant_list(ps)
+            for c in consts.view_of() {
+                let cargs: Vec<str> = []
+                if c.has_int { cargs.push("intValue=${c.int_value}") }
+                if c.has_long { cargs.push("longValue=${c.long_value}") }
+                if c.has_float { cargs.push("floatValue=${std.f32.from_bits(c.float_bits)}") }
+                if c.has_double { cargs.push("doubleValue=${std.f64.from_bits(c.double_bits)}") }
+                if c.has_string { cargs.push("stringValue=${c.string_value}") }
+                if c.has_class { cargs.push("classValue=${c.class_desc}") }
+                if c.null_value { cargs.push("nullValue=true") }
+                ats.push(AtSpec { value: "CONSTANT", target: "", ordinal: c.ordinal, shift: "", opcode: -1i32, args: move cargs })
+            }
             let req = ann_int(ps, "require", -1i32)
             let remap = ann_bool(ps, "remap", true)
             wrap_operations.push(WrapOperationSpec {
@@ -937,6 +1049,8 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
                 target_methods: move tms,
                 at_points: move ats,
                 local_params: clone_local_params(local_params.view_of()),
+                expressions: clone_str_vec(expressions.view_of()),
+                expr_defs: clone_expr_defs(expr_defs.view_of()),
                 require: req,
                 remap,
             })
@@ -954,6 +1068,8 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
                 target_methods: move tms,
                 at_points: move ats,
                 local_params: clone_local_params(local_params.view_of()),
+                expressions: clone_str_vec(expressions.view_of()),
+                expr_defs: clone_expr_defs(expr_defs.view_of()),
                 require: req,
                 remap,
             })
@@ -975,6 +1091,8 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
                 target_methods: move tms,
                 at_points: move ats,
                 local_params: clone_local_params(local_params.view_of()),
+                expressions: clone_str_vec(expressions.view_of()),
+                expr_defs: clone_expr_defs(expr_defs.view_of()),
                 require: req,
                 remap,
             })
@@ -1045,6 +1163,8 @@ pub fn extract_mixin_class_spec(cf: ClassFile) -> Option<MixinClassSpec> {
                 target_methods: move tms,
                 at_points: move ats,
                 local_params: clone_local_params(local_params.view_of()),
+                expressions: clone_str_vec(expressions.view_of()),
+                expr_defs: clone_expr_defs(expr_defs.view_of()),
                 require: req,
                 remap,
             })
@@ -1874,6 +1994,8 @@ pub fn apply_refmap_to_spec(
             target_methods: move tms,
             at_points: move ats,
             local_params: clone_local_params(wo.local_params.view_of()),
+            expressions: clone_str_vec(wo.expressions.view_of()),
+            expr_defs: clone_expr_defs(wo.expr_defs.view_of()),
             require: wo.require,
             remap: wo.remap,
         })
@@ -1894,6 +2016,8 @@ pub fn apply_refmap_to_spec(
             target_methods: move tms,
             at_points: move ats,
             local_params: clone_local_params(me.local_params.view_of()),
+            expressions: clone_str_vec(me.expressions.view_of()),
+            expr_defs: clone_expr_defs(me.expr_defs.view_of()),
             require: me.require,
             remap: me.remap,
         })
@@ -1914,6 +2038,8 @@ pub fn apply_refmap_to_spec(
             target_methods: move tms,
             at_points: move ats,
             local_params: clone_local_params(wc.local_params.view_of()),
+            expressions: clone_str_vec(wc.expressions.view_of()),
+            expr_defs: clone_expr_defs(wc.expr_defs.view_of()),
             require: wc.require,
             remap: wc.remap,
         })
@@ -1985,6 +2111,8 @@ pub fn apply_refmap_to_spec(
             target_methods: move tms,
             at_points: move ats,
             local_params: clone_local_params(mrc.local_params.view_of()),
+            expressions: clone_str_vec(mrc.expressions.view_of()),
+            expr_defs: clone_expr_defs(mrc.expr_defs.view_of()),
             require: mrc.require,
             remap: mrc.remap,
         })
@@ -2143,25 +2271,25 @@ priv fn load_mod_jar_depth(
     mut out: ModWeaveBundle,
 ) fails { MetaError } {
     let opts = jar_zip_options()
-    let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
+    let archive = try { JarArchive.open(data, opts)? } catch {
         err => fail .Zip { err }
     }
-    let entries = archive.entries()
+    let n_entries = archive.len()
     let path_to_idx: Map<str, u64> = Map.new()
-    for i in 0u64..entries.len() {
-        path_to_idx.insert(entries[i].path.clone(), i)
+    for i in 0u64..n_entries {
+        path_to_idx.insert(archive.entry_path(i), i)
     }
 
     let mixin_paths: Vec<str> = []
     let refmap_paths: Vec<str> = []
     let aw_paths: Vec<str> = []
     let at_paths: Vec<str> = []
-    let scratch = zip.DecodeScratch.new()
+    let scratch = JarDecodeScratch.new()
     let buf: Vec<u8> = Vec.with_capacity(32_768u64)
 
     // 1. Inspect loader descriptors & conventional paths
-    for i in 0u64..entries.len() {
-        let p = entries[i].path
+    for i in 0u64..n_entries {
+        let p = archive.entry_path(i)
         if p == "fabric.mod.json" {
             buf.clear()
             let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch { err => fail .Zip { err } }
@@ -2262,8 +2390,8 @@ priv fn load_mod_jar_depth(
 
     // 5. Recurse into nested Jar-in-Jar (`META-INF/jars/*.jar`)
     if depth < max_depth {
-        for i in 0u64..entries.len() {
-            let p = entries[i].path
+        for i in 0u64..n_entries {
+            let p = archive.entry_path(i)
             if p.starts_with("META-INF/jars/") && p.ends_with(".jar") {
                 out.nested_jar_count += 1u64
                 buf.clear()

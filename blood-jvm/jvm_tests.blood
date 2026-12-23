@@ -1152,3 +1152,69 @@ test "phase2_expanded_java_base_shims_and_mixin_args" {
         assert(try_extended_host_native("org/spongepowered/asm/mixin/injection/invoke/arg/Args", "get", "(I)Ljava/lang/Object;", [.Ref { id: args_id }, jval_int(0i32)], ec, mut vm.state)? == .Some(.Some(.Ref { id: v2 })))
     }
 }
+
+
+test "phase3_stream_collectors_and_reflect_shims" {
+    provide { AotBridgeC } {
+        let vm = Vm.new()
+        let cb = ClassBuilder.new()
+        cb.this_class_idx = cb.add_class("test/ReflectTarget")
+        cb.super_class_idx = cb.add_class("java/lang/Object")
+        cb.add_field(ACC_PRIVATE, "secret", "I")
+        cb.add_field(ACC_PRIVATE | ACC_STATIC, "counter", "I")
+        // static int add(int a, int b) { return a + b; }
+        cb.add_method(ACC_PRIVATE | ACC_STATIC, "add", "(II)I", 2u16, 2u16, [0x1au8, 0x1bu8, 0x60u8, 0xacu8])
+        let raw = cb.build(ACC_PUBLIC | ACC_SUPER)
+        let _cid = vm.load_class_bytes(raw.view_of())?
+        vm.link_classes()
+        let cls_v = vm.classes.view_of()
+
+        // 1. Stream.of + count + toList + Collectors.joining
+        let s1 = vm.state.heap.alloc_string("alpha")
+        let s2 = vm.state.heap.alloc_string("beta")
+        let s3 = vm.state.heap.alloc_string("gamma")
+        let arr_id = vm.state.heap.alloc_ref_array([s1, s2, s3])
+        let .Some(.Some(.Ref { id: st_id })) = try_extended_host_native("java/util/stream/Stream", "of", "([Ljava/lang/Object;)Ljava/util/stream/Stream;", [.Ref { id: arr_id }], cls_v, mut vm.state)? else { assert(false); return }
+        assert(try_extended_host_native("java/util/stream/Stream", "count", "()J", [.Ref { id: st_id }], cls_v, mut vm.state)? == .Some(.Some(jval_long(3i64))))
+        let .Some(.Some(.Ref { id: list_id })) = try_extended_host_native("java/util/stream/Stream", "toList", "()Ljava/util/List;", [.Ref { id: st_id }], cls_v, mut vm.state)? else { assert(false); return }
+        assert(try_extended_host_native("java/util/List", "size", "()I", [.Ref { id: list_id }], cls_v, mut vm.state)? == .Some(.Some(jval_int(3i32))))
+        let comma_id = vm.state.heap.alloc_string(",")
+        let .Some(.Some(.Ref { id: join_col })) = try_extended_host_native("java/util/stream/Collectors", "joining", "(Ljava/lang/CharSequence;)Ljava/util/stream/Collector;", [.Ref { id: comma_id }], cls_v, mut vm.state)? else { assert(false); return }
+        let .Some(.Some(.Ref { id: joined })) = try_extended_host_native("java/util/stream/Stream", "collect", "(Ljava/util/stream/Collector;)Ljava/lang/Object;", [.Ref { id: st_id }, .Ref { id: join_col }], cls_v, mut vm.state)? else { assert(false); return }
+        assert(heap_read_string(vm.state.heap, joined)? == "alpha,beta,gamma")
+
+        // 2. Class.forName + getDeclaredField + Field.get/set (instance + static)
+        let cname_id = vm.state.heap.alloc_string("test.ReflectTarget")
+        let .Some(.Some(.Ref { id: cls_obj })) = try_extended_host_native("java/lang/Class", "forName", "(Ljava/lang/String;)Ljava/lang/Class;", [.Ref { id: cname_id }], cls_v, mut vm.state)? else { assert(false); return }
+        let .Some(.Some(.Ref { id: got_name })) = try_extended_host_native("java/lang/Class", "getName", "()Ljava/lang/String;", [.Ref { id: cls_obj }], cls_v, mut vm.state)? else { assert(false); return }
+        assert(heap_read_string(vm.state.heap, got_name)? == "test.ReflectTarget")
+
+        let inst_id = vm.state.heap.alloc_instance(0u32, [jval_int(10i32)])
+        let fname_id = vm.state.heap.alloc_string("secret")
+        let .Some(.Some(.Ref { id: f_obj })) = try_extended_host_native("java/lang/Class", "getDeclaredField", "(Ljava/lang/String;)Ljava/lang/reflect/Field;", [.Ref { id: cls_obj }, .Ref { id: fname_id }], cls_v, mut vm.state)? else { assert(false); return }
+        let _sa = try_extended_host_native("java/lang/reflect/Field", "setAccessible", "(Z)V", [.Ref { id: f_obj }, jval_int(1i32)], cls_v, mut vm.state)?
+        let boxed_99 = vm.state.heap.alloc_boxed_int(99i32)
+        let _fs = try_extended_host_native("java/lang/reflect/Field", "set", "(Ljava/lang/Object;Ljava/lang/Object;)V", [.Ref { id: f_obj }, .Ref { id: inst_id }, .Ref { id: boxed_99 }], cls_v, mut vm.state)?
+        let .Some(.Some(.Ref { id: fg_id })) = try_extended_host_native("java/lang/reflect/Field", "get", "(Ljava/lang/Object;)Ljava/lang/Object;", [.Ref { id: f_obj }, .Ref { id: inst_id }], cls_v, mut vm.state)? else { assert(false); return }
+        assert(vm.state.heap.kinds.view_of()[fg_id.to_u64() - 1u64] == .BoxedInt { value: 99i32 })
+
+        // 3. Array.newInstance(int.class, 4) + set/get/getLength
+        let int_cls = vm.state.heap.alloc_class_obj("I")
+        let .Some(.Some(.Ref { id: iarr })) = try_extended_host_native("java/lang/reflect/Array", "newInstance", "(Ljava/lang/Class;I)Ljava/lang/Object;", [.Ref { id: int_cls }, jval_int(4i32)], cls_v, mut vm.state)? else { assert(false); return }
+        assert(try_extended_host_native("java/lang/reflect/Array", "getLength", "(Ljava/lang/Object;)I", [.Ref { id: iarr }], cls_v, mut vm.state)? == .Some(.Some(jval_int(4i32))))
+        let _as = try_extended_host_native("java/lang/reflect/Array", "set", "(Ljava/lang/Object;ILjava/lang/Object;)V", [.Ref { id: iarr }, jval_int(2i32), .Ref { id: boxed_99 }], cls_v, mut vm.state)?
+        assert(try_extended_host_native("java/lang/reflect/Array", "getInt", "(Ljava/lang/Object;I)I", [.Ref { id: iarr }, jval_int(2i32)], cls_v, mut vm.state)? == .Some(.Some(jval_int(99i32))))
+
+        // 4. Class.getDeclaredMethod("add", int.class, int.class) + Method.invoke
+        let mname_id = vm.state.heap.alloc_string("add")
+        let ptypes_arr = vm.state.heap.alloc_ref_array([int_cls, int_cls])
+        let .Some(.Some(.Ref { id: m_obj })) = try_extended_host_native("java/lang/Class", "getDeclaredMethod", "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;", [.Ref { id: cls_obj }, .Ref { id: mname_id }, .Ref { id: ptypes_arr }], cls_v, mut vm.state)? else { assert(false); return }
+        let b17 = vm.state.heap.alloc_boxed_int(17i32)
+        let b25 = vm.state.heap.alloc_boxed_int(25i32)
+        let iargs_arr = vm.state.heap.alloc_ref_array([b17, b25])
+        let inv_args: Vec<JvmVal> = [.Ref { id: m_obj }, jval_null(), .Ref { id: iargs_arr }]
+        let inv_res = try_callback_host_native("java/lang/reflect/Method", "invoke", "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;", true, inv_args.view_of(), vm.classes.view_of(), vm.class_map, mut vm.state, 0u64, 0u64)?
+        let .Some(.Some(.Ref { id: sum_ref })) = inv_res else { assert(false); return }
+        assert(vm.state.heap.kinds.view_of()[sum_ref.to_u64() - 1u64] == .BoxedInt { value: 42i32 })
+    }
+}

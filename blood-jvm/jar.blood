@@ -259,14 +259,14 @@ priv fn is_jij_path(path: str) -> bool {
 priv fn scan_jar_bytes_depth(data: [u8], label: str, depth: u32, max_depth: u32) -> JarScanStats fails { JarError } {
     let t0 = std.perf.now_ns()
     let opts = jar_zip_options()
-    let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
+    let archive = try { JarArchive.open(data, opts)? } catch {
         err => fail .Zip { err }
     }
-    let entries = archive.entries()
-    let scratch = zip.DecodeScratch.new()
+    let n_entries = archive.len()
+    let scratch = JarDecodeScratch.new()
     let buf: Vec<u8> = Vec.with_capacity(65_536u64)
 
-    let entries_total: u64 = entries.len()
+    let entries_total: u64 = n_entries
     let class_count: u64 = 0u64
     let method_count: u64 = 0u64
     let code_method_count: u64 = 0u64
@@ -284,8 +284,8 @@ priv fn scan_jar_bytes_depth(data: [u8], label: str, depth: u32, max_depth: u32)
     let main_class: str = ""
     let has_paper_yml = false
 
-    for i in 0u64..entries.len() {
-        let path = entries[i].path
+    for i in 0u64..n_entries {
+        let path = archive.entry_path(i)
         if path.ends_with(".class") {
             buf.clear()
             let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
@@ -440,7 +440,7 @@ pub fn scan_jar_bytes(data: [u8], label: str) -> JarScanStats fails { JarError }
 /// Load a single `.class` entry by internal JVM name (e.g. `"net/minecraft/util/Mth"`) from a `.jar`.
 pub fn load_class_from_jar(data: [u8], internal_name: str) -> ClassFile fails { JarError } {
     let opts = jar_zip_options()
-    let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
+    let archive = try { JarArchive.open(data, opts)? } catch {
         err => fail .Zip { err }
     }
     let entry_path = "$internal_name.class"
@@ -461,17 +461,17 @@ priv fn load_jar_bundle_depth(
     mut mods: Vec<ModMetadata>,
 ) -> (u64, u64) fails { JarError } {
     let opts = jar_zip_options()
-    let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
+    let archive = try { JarArchive.open(data, opts)? } catch {
         err => fail .Zip { err }
     }
-    let entries = archive.entries()
-    let scratch = zip.DecodeScratch.new()
+    let n_entries = archive.len()
+    let scratch = JarDecodeScratch.new()
     let buf: Vec<u8> = Vec.with_capacity(32_768u64)
     let nested_jars: u64 = 0u64
     let nested_classes: u64 = 0u64
 
-    for i in 0u64..entries.len() {
-        let path = entries[i].path
+    for i in 0u64..n_entries {
+        let path = archive.entry_path(i)
         if path.ends_with(".class") && (prefix.is_empty() || path.starts_with(prefix)) {
             buf.clear()
             let _n = try { archive.bytes_at_into(i, opts, mut scratch, mut buf)? } catch {
@@ -541,12 +541,12 @@ pub fn load_jar_classes(data: [u8], prefix: str) -> Vec<ClassFile> fails { JarEr
 /// matching `jar_substring` from a bundler JAR, and extract `internal_name`.
 pub fn load_class_from_nested_jar(data: [u8], jar_substring: str, internal_name: str) -> ClassFile fails { JarError } {
     let opts = jar_zip_options()
-    let archive = try { zip.Archive.from_bytes_with(data, opts)? } catch {
+    let archive = try { JarArchive.open(data, opts)? } catch {
         err => fail .Zip { err }
     }
-    let entries = archive.entries()
-    for i in 0u64..entries.len() {
-        let path = entries[i].path
+    let n_entries = archive.len()
+    for i in 0u64..n_entries {
+        let path = archive.entry_path(i)
         if path.ends_with(".jar") && path.contains(jar_substring) {
             let nested = try { archive.bytes(path, opts)? } catch {
                 err => fail .Zip { err }

@@ -633,6 +633,8 @@ test "weave_phase2_mixinextras_wrap_op_mod_expr_wrap_cond_mod_args_mod_const_and
                 target_methods: ["run(I)I"],
                 at_points: [AtSpec { value: "INVOKE", target: "Lnet/example/Engine;mul(II)I", ordinal: 0i32, shift: "", opcode: -1i32, args: [] }],
                 local_params: [LocalParamSpec { param_index: 3u64, is_local: true, ordinal: 1i32, index: -1i32, args_only: false, names: [] }],
+                expressions: [],
+                expr_defs: [],
                 require: 1i32,
                 remap: false,
             },
@@ -645,6 +647,8 @@ test "weave_phase2_mixinextras_wrap_op_mod_expr_wrap_cond_mod_args_mod_const_and
                 target_methods: ["run(I)I"],
                 at_points: [AtSpec { value: "CONSTANT", target: "", ordinal: 0i32, shift: "", opcode: -1i32, args: ["intValue=3"] }],
                 local_params: [],
+                expressions: [],
+                expr_defs: [],
                 require: 1i32,
                 remap: false,
             },
@@ -657,6 +661,8 @@ test "weave_phase2_mixinextras_wrap_op_mod_expr_wrap_cond_mod_args_mod_const_and
                 target_methods: ["run(I)I"],
                 at_points: [AtSpec { value: "INVOKE", target: "Lnet/example/Engine;notifyTick(I)V", ordinal: 0i32, shift: "", opcode: -1i32, args: [] }],
                 local_params: [],
+                expressions: [],
+                expr_defs: [],
                 require: 1i32,
                 remap: false,
             },
@@ -708,4 +714,216 @@ test "weave_phase2_mixinextras_wrap_op_mod_expr_wrap_cond_mod_args_mod_const_and
     let bytes = write_class(target)?
     let reparsed = parse_class(bytes.view_of())?
     assert(reparsed.bootstrap_methods.len() == 1u64)
+}
+
+// ── Phase 3: Tolerant duplicate-entry JAR + WrapOperation(NEW/CONSTANT) + @Expression ──
+
+priv fn push_le_u16(mut b: std.bytes.Bytes, v: u16) {
+    b.push_u16_le(v)
+}
+
+priv fn push_le_u32(mut b: std.bytes.Bytes, v: u32) {
+    b.push_u32_le(v)
+}
+
+priv fn build_stored_zip_with_entries(items: [(str, Vec<u8>)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let offsets: Vec<u32> = []
+    let crcs: Vec<u32> = []
+    for item in items {
+        let name = item.0
+        let payload = item.1.view_of()
+        let crc = std.hash.crc32(payload)
+        offsets.push(out.len().to_u32())
+        crcs.push(crc)
+        let nbytes = std.bytes.of_str(name)
+        push_le_u32(mut out, 0x0403_4b50u32)
+        push_le_u16(mut out, 20u16)
+        push_le_u16(mut out, 0x0800u16)
+        push_le_u16(mut out, 0u16)
+        push_le_u16(mut out, 0u16)
+        push_le_u16(mut out, 0u16)
+        push_le_u32(mut out, crc)
+        push_le_u32(mut out, payload.len().to_u32())
+        push_le_u32(mut out, payload.len().to_u32())
+        push_le_u16(mut out, nbytes.len().to_u16())
+        push_le_u16(mut out, 0u16)
+        out.push_bytes(nbytes.view_of())
+        out.push_bytes(payload)
+    }
+    let cd_start = out.len().to_u32()
+    for i in 0u64..items.len() {
+        let name = items[i].0
+        let payload = items[i].1.view_of()
+        let nbytes = std.bytes.of_str(name)
+        push_le_u32(mut out, 0x0201_4b50u32)
+        push_le_u16(mut out, 20u16)
+        push_le_u16(mut out, 20u16)
+        push_le_u16(mut out, 0x0800u16)
+        push_le_u16(mut out, 0u16)
+        push_le_u16(mut out, 0u16)
+        push_le_u16(mut out, 0u16)
+        push_le_u32(mut out, crcs.view_of()[i])
+        push_le_u32(mut out, payload.len().to_u32())
+        push_le_u32(mut out, payload.len().to_u32())
+        push_le_u16(mut out, nbytes.len().to_u16())
+        push_le_u16(mut out, 0u16)
+        push_le_u16(mut out, 0u16)
+        push_le_u16(mut out, 0u16)
+        push_le_u16(mut out, 0u16)
+        push_le_u32(mut out, 0u32)
+        push_le_u32(mut out, offsets.view_of()[i])
+        out.push_bytes(nbytes.view_of())
+    }
+    let cd_size = out.len().to_u32() - cd_start
+    push_le_u32(mut out, 0x0605_4b50u32)
+    push_le_u16(mut out, 0u16)
+    push_le_u16(mut out, 0u16)
+    push_le_u16(mut out, items.len().to_u16())
+    push_le_u16(mut out, items.len().to_u16())
+    push_le_u32(mut out, cd_size)
+    push_le_u32(mut out, cd_start)
+    push_le_u16(mut out, 0u16)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "tolerant_jar_archive_handles_duplicate_entries" {
+    let entries: Vec<(str, Vec<u8>)> = [
+        ("META-INF/LICENSE.txt", std.bytes.of_str("first-license")),
+        ("META-INF/LICENSE.txt", std.bytes.of_str("second-license")),
+        ("com/example/Mod.txt", std.bytes.of_str("hello-mod")),
+    ]
+    let raw = build_stored_zip_with_entries(entries.view_of())
+    let opts = jar_zip_options()
+    let arc = JarArchive.open(raw.view_of(), opts)?
+    assert(arc.len() == 2u64)
+    let scratch = JarDecodeScratch.new()
+    let buf: Vec<u8> = []
+    assert(arc.entry_path(0u64) == "META-INF/LICENSE.txt")
+    let _n0 = arc.bytes_at_into(0u64, opts, mut scratch, mut buf)?
+    assert(std.text.from_utf8_slice(buf.view_of())? == "second-license")
+    buf.clear()
+    assert(arc.entry_path(1u64) == "com/example/Mod.txt")
+    let _n1 = arc.bytes_at_into(1u64, opts, mut scratch, mut buf)?
+    assert(std.text.from_utf8_slice(buf.view_of())? == "hello-mod")
+}
+
+test "weave_phase3_wrap_op_new_constant_and_expression_mev" {
+    let target = make_empty_class("net/example/Phase3Target", "java/lang/Object", ACC_PUBLIC | ACC_SUPER)?
+    let box_cls = cp_add_class(mut target.cp, "net/example/Box")?
+    let inner_cls = cp_add_class(mut target.cp, "net/example/Inner")?
+    let inner_init = cp_add_methodref(mut target.cp, "net/example/Inner", "<init>", "()V")?
+    let box_init = cp_add_methodref(mut target.cp, "net/example/Box", "<init>", "(Lnet/example/Inner;I)V")?
+
+    // static Box makeBox(int v): return new Box(new Inner(), v);
+    let mb_bc: Vec<u8> = [
+        0xbbu8, ((box_cls >> 8u16) & 0xffu16).to_u8(), (box_cls & 0xffu16).to_u8(),
+        0x59u8,
+        0xbbu8, ((inner_cls >> 8u16) & 0xffu16).to_u8(), (inner_cls & 0xffu16).to_u8(),
+        0x59u8,
+        0xb7u8, ((inner_init >> 8u16) & 0xffu16).to_u8(), (inner_init & 0xffu16).to_u8(),
+        0x1au8,
+        0xb7u8, ((box_init >> 8u16) & 0xffu16).to_u8(), (box_init & 0xffu16).to_u8(),
+        0xb0u8,
+    ]
+    add_method_code(mut target, ACC_PUBLIC | ACC_STATIC, "makeBox", "(I)Lnet/example/Box;", 5u16, 1u16, move mb_bc, [])?
+
+    // static boolean check(Object o, int n):
+    //   if (n > 12) return false;
+    //   return o instanceof Box;
+    let chk_bc: Vec<u8> = [
+        0x1bu8,
+        0x10u8, 12u8,
+        0xa4u8, 0u8, 5u8, // if_icmple +5 (pc 8)
+        0x03u8, 0xacu8,
+        0x2au8,
+        0xc1u8, ((box_cls >> 8u16) & 0xffu16).to_u8(), (box_cls & 0xffu16).to_u8(),
+        0xacu8,
+    ]
+    add_method_code(mut target, ACC_PUBLIC | ACC_STATIC, "check", "(Ljava/lang/Object;I)Z", 2u16, 2u16, move chk_bc, [])?
+
+    let mx = make_empty_class("com/mod/Phase3Mixin", "java/lang/Object", ACC_PUBLIC | ACC_SUPER)?
+    // @WrapOperation(NEW Box)
+    add_method_code(mut mx, ACC_PRIVATE | ACC_STATIC, "wrapBox", "(Lnet/example/Inner;ILcom/llamalad7/mixinextras/injector/wrapoperation/Operation;)Lnet/example/Box;", 2u16, 3u16, [0x01u8, 0xb0u8], [])?
+    // @WrapOperation(CONSTANT classValue=Box)
+    add_method_code(mut mx, ACC_PRIVATE | ACC_STATIC, "wrapIof", "(Ljava/lang/Object;Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;)Z", 1u16, 2u16, [0x04u8, 0xacu8], [])?
+    // @ModifyExpressionValue(MIXINEXTRAS:EXPRESSION "? > @(12)")
+    add_method_code(mut mx, ACC_PRIVATE | ACC_STATIC, "bumpLimit", "(I)I", 2u16, 1u16, [0x1au8, 0x05u8, 0x60u8, 0xacu8], [])?
+
+    let spec = MixinClassSpec {
+        mixin_class: "com/mod/Phase3Mixin",
+        target_classes: ["net/example/Phase3Target"],
+        priority: 1000i32,
+        is_interface: false,
+        shadow_fields: [],
+        shadow_methods: [],
+        unique_fields: [],
+        unique_methods: [],
+        injects: [],
+        overwrites: [],
+        accessors: [],
+        invokers: [],
+        redirects: [],
+        modify_vars: [],
+        modify_args: [],
+        modify_returns: [],
+        wrap_operations: [
+            WrapOperationSpec {
+                handler_name: "wrapBox",
+                handler_desc: "(Lnet/example/Inner;ILcom/llamalad7/mixinextras/injector/wrapoperation/Operation;)Lnet/example/Box;",
+                is_static: true,
+                target_methods: ["makeBox(I)Lnet/example/Box;"],
+                at_points: [AtSpec { value: "NEW", target: "Lnet/example/Box;", ordinal: -1i32, shift: "", opcode: -1i32, args: [] }],
+                local_params: [],
+                expressions: [],
+                expr_defs: [],
+                require: 1i32,
+                remap: false,
+            },
+            WrapOperationSpec {
+                handler_name: "wrapIof",
+                handler_desc: "(Ljava/lang/Object;Lcom/llamalad7/mixinextras/injector/wrapoperation/Operation;)Z",
+                is_static: true,
+                target_methods: ["check(Ljava/lang/Object;I)Z"],
+                at_points: [AtSpec { value: "CONSTANT", target: "", ordinal: -1i32, shift: "", opcode: -1i32, args: ["classValue=net/example/Box"] }],
+                local_params: [],
+                expressions: [],
+                expr_defs: [],
+                require: 1i32,
+                remap: false,
+            },
+        ],
+        modify_exprs: [
+            ModifyExpressionValueSpec {
+                handler_name: "bumpLimit",
+                handler_desc: "(I)I",
+                is_static: true,
+                target_methods: ["check(Ljava/lang/Object;I)Z"],
+                at_points: [AtSpec { value: "MIXINEXTRAS:EXPRESSION", target: "", ordinal: -1i32, shift: "", opcode: -1i32, args: [] }],
+                local_params: [],
+                expressions: ["? > @(12)"],
+                expr_defs: [],
+                require: 1i32,
+                remap: false,
+            },
+        ],
+        wrap_conditions: [],
+        modify_args_multi: [],
+        modify_constants: [],
+        wrap_methods: [],
+        modify_receivers: [],
+        phase2_hooks: [],
+    }
+
+    let stats = empty_weave_stats()
+    let seq: u64 = 0u64
+    let ok = weave_mixin_into_class(mx, spec, mut target, mut seq, mut stats)?
+    assert(ok)
+    assert(stats.wrap_operations_woven == 2u64)
+    assert(stats.modify_expr_woven == 1u64)
+    assert(stats.phase2_mixinextras == 0u64)
+
+    let bytes = write_class(target)?
+    let reparsed = parse_class(bytes.view_of())?
+    assert(reparsed.bootstrap_methods.len() == 2u64)
 }

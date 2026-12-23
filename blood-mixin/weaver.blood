@@ -4313,12 +4313,92 @@ priv fn find_instanceof_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<Simple
     out
 }
 
-/// Find `invokespecial <init>` sites for `@At("NEW")` (returning the `invokespecial` PC/len so
-/// `@ModifyExpressionValue` can splice immediately after the initialized object reference is on top of stack).
-priv fn find_new_init_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<MemberSite> fails { WeaveError } {
-    let out: Vec<MemberSite> = []
+priv struct NewInitSite {
+    new_pc: u64
+    has_dup: bool
+    init_pc: u64
+    init_ilen: u64
+    owner: str
+    desc: str
+}
+
+priv fn skip_verif_type_info(raw: [u8], pos: u64, mut has_uninit_pc: bool, target_pc: u64) -> u64 {
+    if pos >= raw.len() { return raw.len() }
+    let tag = raw[pos]
+    if tag == 7u8 {
+        if pos + 3u64 <= raw.len() { pos + 3u64 } else { raw.len() }
+    } else if tag == 8u8 {
+        if pos + 3u64 <= raw.len() {
+            let off = read_be_u16(raw, pos + 1u64).to_u64()
+            if off == target_pc { has_uninit_pc = true }
+            pos + 3u64
+        } else { raw.len() }
+    } else {
+        pos + 1u64
+    }
+}
+
+/// Check whether `code`'s `StackMapTable` references `Uninitialized_variable_info(new_pc)`.
+priv fn smt_references_uninit_pc(code: CodeAttr, new_pc: u64) -> bool {
+    for a in code.attrs.view_of() {
+        if a.name != "StackMapTable" { continue }
+        let raw = a.data.view_of()
+        if raw.len() < 2u64 { continue }
+        let num_entries = read_be_u16(raw, 0u64).to_u64()
+        let pos: u64 = 2u64
+        let found = false
+        for _ in 0u64..num_entries {
+            if pos >= raw.len() { break }
+            let ft = raw[pos]
+            pos += 1u64
+            if ft <= 63u8 {
+                // same_frame
+            } else if ft <= 127u8 {
+                pos = skip_verif_type_info(raw, pos, mut found, new_pc)
+            } else if ft == 247u8 {
+                pos += 2u64
+                pos = skip_verif_type_info(raw, pos, mut found, new_pc)
+            } else if ft >= 248u8 && ft <= 251u8 {
+                pos += 2u64
+            } else if ft >= 252u8 && ft <= 254u8 {
+                pos += 2u64
+                let k = (ft - 251u8).to_u64()
+                for _ in 0u64..k {
+                    pos = skip_verif_type_info(raw, pos, mut found, new_pc)
+                }
+            } else if ft == 255u8 {
+                if pos + 4u64 > raw.len() { break }
+                pos += 2u64
+                let nl = read_be_u16(raw, pos).to_u64()
+                pos += 2u64
+                for _ in 0u64..nl {
+                    pos = skip_verif_type_info(raw, pos, mut found, new_pc)
+                }
+                if pos + 2u64 > raw.len() { break }
+                let ns = read_be_u16(raw, pos).to_u64()
+                pos += 2u64
+                for _ in 0u64..ns {
+                    pos = skip_verif_type_info(raw, pos, mut found, new_pc)
+                }
+            } else {
+                break
+            }
+            if found { return true }
+        }
+    }
+    false
+}
+
+/// Find matched `(new C, invokespecial C.<init>)` pairs using a proper nesting stack
+/// so nested constructors like `new Outer(new Inner(...), ...)` resolve accurately.
+priv fn find_new_init_sites_full(
+    cf: ClassFile,
+    bc: [u8],
+    at: AtSpec,
+    want_arity: i32,
+) -> Vec<NewInitSite> fails { WeaveError } {
+    let out: Vec<NewInitSite> = []
     let raw_t = at.target.trim()
-    // Target forms: `Lnet/foo/Bar;`, `net/foo/Bar`, `(I)Lnet/foo/Bar;`, `Lnet/foo/Bar;<init>(I)V`
     let want_owner: str = ""
     let want_params: str = ""
     let paren_opt: Option<u64> = try { .Some(raw_t.find("(")?) } catch { NotFound => .None }
@@ -4326,7 +4406,6 @@ priv fn find_new_init_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<MemberSi
         let close_opt: Option<u64> = try { .Some(raw_t.find_from(")", pi)?) } catch { NotFound => .None }
         if close_opt is .Some(ci) {
             if pi == 0u64 {
-                // `(args)Lowner;` form
                 want_params = raw_t[0u64..ci + 1u64].clone()
                 want_owner = ref_desc_to_checkcast_name(raw_t[ci + 1u64..raw_t.len()].trim().replace(".", "/"))
             } else {
@@ -4346,8 +4425,8 @@ priv fn find_new_init_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<MemberSi
     let cp = cf.cp.view_of()
     let pc: u64 = 0u64
     let match_ord: i32 = 0i32
-    let last_new_was_dup = false
-    let last_new_owner: str = ""
+    let open_news: Vec<(u64, str, bool)> = []
+
     while pc < bc.len() {
         let ilen = instr_len(bc, pc)?
         let op = bc[pc]
@@ -4357,10 +4436,8 @@ priv fn find_new_init_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<MemberSi
                 ClassError.InvalidCpIndex { .. } | ClassError.InvalidCpKind { .. } | ClassError.InvalidUtf8 { .. } | ClassError.BadMagic { .. } | ClassError.Truncated { .. } | ClassError.InvalidCpTag { .. } | ClassError.InvalidAnnotationTag { .. } | ClassError.AttributeOverflow { .. } | ClassError.CpOverflow { .. } => .None
             }
             if cname_opt is .Some(cname) {
-                last_new_owner = move cname
-                last_new_was_dup = (pc + ilen < bc.len() && bc[pc + ilen] == 0x59u8)
-            } else {
-                last_new_was_dup = false
+                let has_dup = pc + ilen < bc.len() && bc[pc + ilen] == 0x59u8
+                open_news.push((pc, move cname, has_dup))
             }
         } else if op == 0xb7u8 {
             let cpi = read_be_u16(bc, pc + 1u64)
@@ -4370,18 +4447,297 @@ priv fn find_new_init_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<MemberSi
                     continue
                 }
             }
-            if mr.1 == "<init>" && mr.0 == want_owner && last_new_was_dup && last_new_owner == want_owner {
-                let desc_ok = want_params.is_empty() || mr.2 == "${want_params}V"
-                if desc_ok {
-                    if at.ordinal < 0i32 || at.ordinal == match_ord {
-                        out.push(MemberSite { pc, ilen, opcode: op, owner: move mr.0, name: move mr.1, desc: move mr.2 })
+            if mr.1 == "<init>" && !open_news.is_empty() {
+                // Pop the innermost matching open `new` for `mr.0` (ignores super()/this() calls)
+                let found_idx: Option<u64> = .None
+                let k = open_news.len()
+                while k > 0u64 {
+                    k -= 1u64
+                    if open_news.view_of()[k].1 == mr.0 {
+                        found_idx = .Some(k)
+                        break
                     }
-                    match_ord += 1i32
                 }
-                last_new_was_dup = false
+                if found_idx is .Some(fi) {
+                    let entry_new_pc = open_news.view_of()[fi].0
+                    let entry_has_dup = open_news.view_of()[fi].2
+                    let next_open: Vec<(u64, str, bool)> = Vec.with_capacity(open_news.len() - 1u64)
+                    for oi in 0u64..open_news.len() {
+                        if oi != fi {
+                            let e = open_news.view_of()[oi]
+                            next_open.push((e.0, e.1.clone(), e.2))
+                        }
+                    }
+                    open_news = move next_open
+
+                    if mr.0 == want_owner {
+                        let desc_ok = want_params.is_empty() || mr.2 == "${want_params}V"
+                        let arity_ok = if want_arity < 0i32 {
+                            true
+                        } else {
+                            let csig = parse_method_descriptor(mr.2)?
+                            csig.params.len() == want_arity.to_u64()
+                        }
+                        if desc_ok && arity_ok {
+                            if at.ordinal < 0i32 || at.ordinal == match_ord {
+                                out.push(NewInitSite {
+                                    new_pc: entry_new_pc,
+                                    has_dup: entry_has_dup,
+                                    init_pc: pc,
+                                    init_ilen: ilen,
+                                    owner: move mr.0,
+                                    desc: move mr.2,
+                                })
+                            }
+                            match_ord += 1i32
+                        }
+                    }
+                }
             }
         }
         pc += ilen
+    }
+    out
+}
+
+/// Find `invokespecial <init>` sites for `@At("NEW")` (returning the `invokespecial` PC/len so
+/// `@ModifyExpressionValue` can splice immediately after the initialized object reference is on top of stack).
+priv fn find_new_init_sites(cf: ClassFile, bc: [u8], at: AtSpec) -> Vec<MemberSite> fails { WeaveError } {
+    let full = find_new_init_sites_full(cf, bc, at, -1i32)?
+    let out: Vec<MemberSite> = Vec.with_capacity(full.len())
+    for s in full.view_of() {
+        if s.has_dup {
+            out.push(MemberSite {
+                pc: s.init_pc,
+                ilen: s.init_ilen,
+                opcode: 0xb7u8,
+                owner: s.owner.clone(),
+                name: "<init>",
+                desc: s.desc.clone(),
+            })
+        }
+    }
+    out
+}
+
+// ── MixinExtras `@Expression` / `@Definition` bytecode site matcher ─────────
+
+priv fn lookup_expr_def_type(defs: [ExprDefSpec], id: str) -> str {
+    for d in defs {
+        if d.id == id && !d.types.is_empty() {
+            return d.types.view_of()[0u64].clone()
+        }
+    }
+    ""
+}
+
+priv fn parse_expr_const_spec(lit_raw: str, ordinal: i32) -> Option<ConstantSpec> {
+    let s = lit_raw.trim()
+    if s.is_empty() { return .None }
+    let c = ConstantSpec {
+        has_int: false, int_value: 0i32,
+        has_float: false, float_bits: 0u32,
+        has_long: false, long_value: 0i64,
+        has_double: false, double_bits: 0u64,
+        has_string: false, string_value: "",
+        has_class: false, class_desc: "",
+        null_value: false, ordinal,
+    }
+    if s == "null" {
+        c.null_value = true
+        return .Some(move c)
+    }
+    if s.len() >= 2u64 && ((s.starts_with("'") && s.ends_with("'")) || (s.starts_with("\"") && s.ends_with("\""))) {
+        c.has_string = true
+        c.string_value = s[1u64..s.len() - 1u64].clone()
+        return .Some(move c)
+    }
+    if s.ends_with("L") || s.ends_with("l") {
+        let v = std.num.parse_i64(s[0u64..s.len() - 1u64].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        c.has_long = true
+        c.long_value = v
+        return .Some(move c)
+    }
+    if s.ends_with("F") || s.ends_with("f") {
+        let v = std.num.parse_f64(s[0u64..s.len() - 1u64].clone()) catch { std.Malformed { .. } => return .None }
+        c.has_float = true
+        c.float_bits = std.f32.to_bits(v.to_f32())
+        return .Some(move c)
+    }
+    if s.contains(".") || s.ends_with("D") || s.ends_with("d") {
+        let clean = if s.ends_with("D") || s.ends_with("d") { s[0u64..s.len() - 1u64].clone() } else { s.clone() }
+        let v = std.num.parse_f64(clean) catch { std.Malformed { .. } => return .None }
+        c.has_double = true
+        c.double_bits = std.f64.to_bits(v)
+        return .Some(move c)
+    }
+    let iv = std.num.parse_i64(s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    c.has_int = true
+    c.int_value = iv.to_i32()
+    .Some(move c)
+}
+
+priv fn cmp_op_matches_next_bytecode(cmp_op: str, next_op: u8) -> bool {
+    if cmp_op.is_empty() { return true }
+    if cmp_op == ">" {
+        next_op == 0xa4u8 || next_op == 0xa3u8 || next_op == 0x94u8 || next_op == 0x95u8 || next_op == 0x96u8 || next_op == 0x97u8 || next_op == 0x98u8
+    } else if cmp_op == ">=" {
+        next_op == 0xa1u8 || next_op == 0xa2u8 || next_op == 0x94u8 || next_op == 0x95u8 || next_op == 0x96u8 || next_op == 0x97u8 || next_op == 0x98u8
+    } else if cmp_op == "<" {
+        next_op == 0xa2u8 || next_op == 0xa1u8 || next_op == 0x94u8 || next_op == 0x95u8 || next_op == 0x96u8 || next_op == 0x97u8 || next_op == 0x98u8
+    } else if cmp_op == "<=" {
+        next_op == 0xa3u8 || next_op == 0xa4u8 || next_op == 0x94u8 || next_op == 0x95u8 || next_op == 0x96u8 || next_op == 0x97u8 || next_op == 0x98u8
+    } else if cmp_op == "==" {
+        next_op == 0xa0u8 || next_op == 0x9fu8 || next_op == 0xa6u8 || next_op == 0xa5u8
+    } else if cmp_op == "!=" {
+        next_op == 0x9fu8 || next_op == 0xa0u8 || next_op == 0xa5u8 || next_op == 0xa6u8
+    } else {
+        true
+    }
+}
+
+priv fn extract_ident_token(s: str) -> str {
+    let t = s.trim()
+    let end: u64 = 0u64
+    while end < t.len() {
+        let b = t.byte(end)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 36u8 || b == 47u8 || b == 46u8
+        if !ok { break }
+        end += 1u64
+    }
+    t[0u64..end].clone()
+}
+
+/// Match MixinExtras `@Expression` + `@Definition` patterns for `@ModifyExpressionValue`:
+/// - `? instanceof <TypeId>`
+/// - `new <TypeId>(...)`
+/// - `... <cmp> @(<const>)` / `@(<const>)`
+/// - defined method/field expressions
+priv fn find_expression_mev_sites(
+    cf: ClassFile,
+    bc: [u8],
+    exprs: [str],
+    defs: [ExprDefSpec],
+    want_ty: JvmType,
+    ordinal: i32,
+) -> Vec<(u64, JvmType)> fails { WeaveError } {
+    let out: Vec<(u64, JvmType)> = []
+    for raw_e in exprs {
+        let e = raw_e.trim()
+        if e.is_empty() { continue }
+
+        // 1. `@(<const>)` sub-expression marker (e.g. `? > @(12)`, `? >= @(12)`)
+        let at_m: Option<u64> = try { .Some(e.find("@(")?) } catch { NotFound => .None }
+        if at_m is .Some(ai) {
+            let close_m: Option<u64> = try { .Some(e.find_from(")", ai + 2u64)?) } catch { NotFound => .None }
+            if close_m is .Some(ci) {
+                let inner = e[ai + 2u64..ci].trim()
+                if parse_expr_const_spec(inner, -1i32) is .Some(cspec) {
+                    let prefix = e[0u64..ai].trim()
+                    let cmp_op: str = if prefix.ends_with(">=") { ">=" }
+                        else if prefix.ends_with("<=") { "<=" }
+                        else if prefix.ends_with("==") { "==" }
+                        else if prefix.ends_with("!=") { "!=" }
+                        else if prefix.ends_with(">") { ">" }
+                        else if prefix.ends_with("<") { "<" }
+                        else { "" }
+                    let sites = find_constant_sites(cf, bc, cspec, want_ty)?
+                    let ord: i32 = 0i32
+                    for site in sites.view_of() {
+                        let spc = site.pc + site.ilen
+                        if spc >= bc.len() { continue }
+                        if !cmp_op_matches_next_bytecode(cmp_op, bc[spc]) { continue }
+                        if ordinal < 0i32 || ordinal == ord {
+                            out.push((spc, clone_jvm_type(want_ty)))
+                        }
+                        ord += 1i32
+                    }
+                    continue
+                }
+            }
+        }
+
+        // 2. `instanceof <TypeId>`
+        let iof_m: Option<u64> = try { .Some(e.find("instanceof ")?) } catch { NotFound => .None }
+        if iof_m is .Some(ii) {
+            let tid = extract_ident_token(e[ii + 11u64..e.len()].clone())
+            let resolved = lookup_expr_def_type(defs, tid)
+            let target_cls = if !resolved.is_empty() { move resolved } else { tid.replace(".", "/") }
+            let synth_at = AtSpec { value: "INSTANCEOF", target: move target_cls, ordinal, shift: "", opcode: -1i32, args: [] }
+            let sites = find_instanceof_sites(cf, bc, synth_at)?
+            for site in sites.view_of() {
+                let spc = site.pc + site.ilen
+                if spc < bc.len() {
+                    out.push((spc, .Boolean))
+                }
+            }
+            continue
+        }
+
+        // 3. `new <TypeId>(...)`
+        if e.starts_with("new ") {
+            let rest = e[4u64..e.len()].trim()
+            let tid = extract_ident_token(rest)
+            let resolved = lookup_expr_def_type(defs, tid)
+            let target_cls = if !resolved.is_empty() { move resolved } else { tid.replace(".", "/") }
+            let want_arity: i32 = -1i32
+            let po: Option<u64> = try { .Some(rest.find("(")?) } catch { NotFound => .None }
+            if po is .Some(pi) {
+                let co: Option<u64> = try { .Some(rest.find_from(")", pi)?) } catch { NotFound => .None }
+                if co is .Some(ci) {
+                    let inside = rest[pi + 1u64..ci].trim()
+                    if inside.is_empty() {
+                        want_arity = 0i32
+                    } else {
+                        let commas: i32 = 1i32
+                        for k in 0u64..inside.len() {
+                            if inside.byte(k) == 44u8 { commas += 1i32 }
+                        }
+                        want_arity = commas
+                    }
+                }
+            }
+            let synth_at = AtSpec { value: "NEW", target: move target_cls, ordinal, shift: "", opcode: -1i32, args: [] }
+            let sites = find_new_init_sites_full(cf, bc, synth_at, want_arity)?
+            for site in sites.view_of() {
+                if !site.has_dup { continue }
+                let spc = site.init_pc + site.init_ilen
+                if spc < bc.len() {
+                    out.push((spc, .Ref { desc: "L${site.owner};" }))
+                }
+            }
+            continue
+        }
+
+        // 4. Fallback: resolve any `@Definition(method = ...)` or `@Definition(field = ...)` referenced by `e`
+        for d in defs {
+            if d.id.is_empty() || !e.contains(d.id) { continue }
+            for mt in d.methods.view_of() {
+                let synth_at = AtSpec { value: "INVOKE", target: mt.clone(), ordinal, shift: "", opcode: -1i32, args: [] }
+                let sites = find_invoke_sites(cf, bc, synth_at)?
+                for site in sites.view_of() {
+                    let csig = parse_method_descriptor(site.desc)?
+                    if csig.ret is .Void || !jvm_types_ref_compat(csig.ret, want_ty) { continue }
+                    let spc = site.pc + site.ilen
+                    if spc < bc.len() {
+                        out.push((spc, clone_jvm_type(csig.ret)))
+                    }
+                }
+            }
+            for ft in d.fields.view_of() {
+                let synth_at = AtSpec { value: "FIELD", target: ft.clone(), ordinal, shift: "", opcode: -1i32, args: [] }
+                let sites = find_field_sites(cf, bc, synth_at)?
+                for site in sites.view_of() {
+                    if site.opcode != 0xb2u8 && site.opcode != 0xb4u8 { continue }
+                    let fty = parse_field_type(site.desc)?
+                    if !jvm_types_ref_compat(fty, want_ty) { continue }
+                    let spc = site.pc + site.ilen
+                    if spc < bc.len() {
+                        out.push((spc, move fty))
+                    }
+                }
+            }
+        }
     }
     out
 }
@@ -4591,6 +4947,30 @@ priv fn weave_modify_expression_value(
                         patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0, cancel_frame: .None })
                         stats.modify_expr_woven += 1u64
                     }
+                } else if at.value == "MIXINEXTRAS:EXPRESSION" && !spec.expressions.is_empty() {
+                    let esites = find_expression_mev_sites(
+                        target_cf, bc_v, spec.expressions.view_of(), spec.expr_defs.view_of(), p0, at.ordinal,
+                    )?
+                    for es in esites.view_of() {
+                        let splice_pc = es.0
+                        let expr_ty = es.1
+                        if !jvm_types_ref_compat(expr_ty, p0) { continue }
+                        if !handler_added {
+                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
+                            handler_added = true
+                        }
+                        let built = build_modify_expr_stub(
+                            mut target_cf, cur_code, lvt.view_of(), splice_pc,
+                            tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
+                            spec.local_params.view_of(), expr_ty, cur_code.max_locals, mut stats,
+                        )?
+                        if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                        if built.2 > max_min_locals { max_min_locals = built.2 }
+                        patches.push(BytecodePatch { pc: splice_pc, replace_len: 0u64, stub: move built.0, cancel_frame: .None })
+                        stats.modify_expr_woven += 1u64
+                    }
                 } else {
                     stats.phase2_mixinextras += 1u64
                 }
@@ -4658,6 +5038,50 @@ priv fn synthesize_operation_adapter(
         CodeAttr {
             max_stack,
             max_locals,
+            bytecode: move bc,
+            exception_table: [],
+            attrs: [],
+        },
+    )?
+}
+
+/// Synthesize `private static Object blood_mixin$$wo_orig$N(Object[] args)` for `@WrapOperation(@At("NEW"))`,
+/// executing `new <owner>; dup; <unbox args>; invokespecial <owner>.<init>; areturn`.
+priv fn synthesize_new_operation_adapter(
+    mut target_cf: ClassFile,
+    adapter_name: str,
+    owner: str,
+    init_desc: str,
+    stack_args: [JvmType],
+) fails { WeaveError } {
+    let cls_idx = try { cp_add_class(mut target_cf.cp, owner)? } catch { err => fail .Class { err } }
+    let init_mref = try { cp_add_methodref(mut target_cf.cp, owner, "<init>", init_desc)? } catch { err => fail .Class { err } }
+
+    let bc: Vec<u8> = []
+    bc.push(0xbbu8) // new
+    emit_u16(mut bc, cls_idx)
+    bc.push(0x59u8) // dup
+
+    let max_stack: u16 = 6u16
+    for i in 0u64..stack_args.len() {
+        emit_load(mut bc, .Ref { desc: "[Ljava/lang/Object;" }, 0u16)
+        emit_int_const(mut target_cf, mut bc, i.to_i32())?
+        bc.push(0x32u8) // aaload
+        emit_unbox_or_cast(mut target_cf, mut bc, stack_args[i])?
+        max_stack += type_slots(stack_args[i]) + 2u16
+    }
+    bc.push(0xb7u8) // invokespecial <init>
+    emit_u16(mut bc, init_mref)
+    bc.push(0xb0u8) // areturn
+
+    add_synthesized_method(
+        mut target_cf,
+        ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC,
+        adapter_name,
+        "([Ljava/lang/Object;)Ljava/lang/Object;",
+        CodeAttr {
+            max_stack,
+            max_locals: 1u16,
             bytecode: move bc,
             exception_table: [],
             attrs: [],
@@ -4920,6 +5344,109 @@ priv fn weave_wrap_operation(
                         if built.2 > max_min_locals { max_min_locals = built.2 }
                         patches.push(BytecodePatch { pc: site.pc, replace_len: site.ilen, stub: move built.0, cancel_frame: .None })
                         stats.wrap_operations_woven += 1u64
+                    }
+                } else if at.value == "NEW" {
+                    let sites = find_new_init_sites_full(target_cf, bc_v, at, -1i32)?
+                    for site in sites.view_of() {
+                        if smt_references_uninit_pc(cur_code, site.new_pc) { continue }
+                        let csig = parse_method_descriptor(site.desc)?
+                        let stack_args: Vec<JvmType> = []
+                        for p in csig.params.view_of() { stack_args.push(clone_jvm_type(p)) }
+                        let n_s = stack_args.len()
+                        let expect_ret: JvmType = .Ref { desc: "L${site.owner};" }
+                        if hsig.params.len() <= n_s || !is_operation_type(hsig.params.view_of()[n_s]) { continue }
+                        let args_ok = for ai in 0u64..n_s {
+                            if !jvm_types_ref_compat(stack_args.view_of()[ai], hsig.params.view_of()[ai]) { break false }
+                        } else { true }
+                        if !args_ok { continue }
+                        if !jvm_types_ref_compat(hsig.ret, expect_ret) { continue }
+
+                        if !handler_added {
+                            let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                            let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                            add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
+                            handler_added = true
+                        }
+                        adapter_seq += 1u64
+                        let adapter_name = "blood_mixin$$wo_orig${handler_seq}_${adapter_seq}"
+                        synthesize_new_operation_adapter(mut target_cf, adapter_name, site.owner, site.desc, stack_args.view_of())?
+                        let indy_idx = add_operation_indy(mut target_cf, adapter_name, "([Ljava/lang/Object;)Ljava/lang/Object;", false)?
+
+                        let built = build_wrap_operation_stub(
+                            mut target_cf, cur_code, lvt.view_of(), site.init_pc,
+                            tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
+                            spec.local_params.view_of(), stack_args.view_of(), expect_ret,
+                            indy_idx, false, cur_code.max_locals, mut stats,
+                        )?
+                        let stub_bc = built.0
+                        if !site.has_dup {
+                            stub_bc.push(0x57u8) // pop discarded constructor result
+                        }
+                        if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                        if built.2 > max_min_locals { max_min_locals = built.2 }
+                        let new_del_len: u64 = if site.has_dup { 4u64 } else { 3u64 }
+                        patches.push(BytecodePatch { pc: site.new_pc, replace_len: new_del_len, stub: [0x00u8], cancel_frame: .None })
+                        patches.push(BytecodePatch { pc: site.init_pc, replace_len: site.init_ilen, stub: move stub_bc, cancel_frame: .None })
+                        stats.wrap_operations_woven += 1u64
+                    }
+                } else if at.value == "CONSTANT" {
+                    let cspec = parse_at_constant_args(at)
+                    if cspec.has_class && hsig.params.len() >= 2u64 && is_operation_type(hsig.params.view_of()[1u64]) && (hsig.ret is .Boolean || hsig.ret is .Int) {
+                        // SpongePowered Mixin `@At(value = "CONSTANT", args = "classValue=...")` wraps `instanceof`
+                        let iof_at = AtSpec { value: "INSTANCEOF", target: cspec.class_desc.clone(), ordinal: cspec.ordinal, shift: "", opcode: -1i32, args: [] }
+                        let sites = find_instanceof_sites(target_cf, bc_v, iof_at)?
+                        for site in sites.view_of() {
+                            let stack_args: Vec<JvmType> = [.Ref { desc: "Ljava/lang/Object;" }]
+                            if !handler_added {
+                                let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                                let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                                add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
+                                handler_added = true
+                            }
+                            adapter_seq += 1u64
+                            let adapter_name = "blood_mixin$$wo_orig${handler_seq}_${adapter_seq}"
+                            let orig_slice = bc_v[site.pc..site.pc + site.ilen]
+                            synthesize_operation_adapter(mut target_cf, adapter_name, stack_args.view_of(), orig_slice, .Boolean, false)?
+                            let indy_idx = add_operation_indy(mut target_cf, adapter_name, "([Ljava/lang/Object;)Ljava/lang/Object;", false)?
+
+                            let built = build_wrap_operation_stub(
+                                mut target_cf, cur_code, lvt.view_of(), site.pc,
+                                tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
+                                spec.local_params.view_of(), stack_args.view_of(), .Boolean,
+                                indy_idx, false, cur_code.max_locals, mut stats,
+                            )?
+                            if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                            if built.2 > max_min_locals { max_min_locals = built.2 }
+                            patches.push(BytecodePatch { pc: site.pc, replace_len: site.ilen, stub: move built.0, cancel_frame: .None })
+                            stats.wrap_operations_woven += 1u64
+                        }
+                    } else if is_operation_type(hsig.params.view_of()[0u64]) {
+                        let sites = find_constant_sites(target_cf, bc_v, cspec, hsig.ret)?
+                        for site in sites.view_of() {
+                            let stack_args: Vec<JvmType> = []
+                            if !handler_added {
+                                let rh = remap_code_attr(mixin_cf, mut target_cf, src_code, mixin_cf.this_name, target_cf.this_name)?
+                                let hf: u16 = if spec.is_static { ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC } else { ACC_PRIVATE | ACC_SYNTHETIC }
+                                add_synthesized_method(mut target_cf, hf, synthetic_name, handler_desc, move rh)?
+                                handler_added = true
+                            }
+                            adapter_seq += 1u64
+                            let adapter_name = "blood_mixin$$wo_orig${handler_seq}_${adapter_seq}"
+                            let orig_slice = bc_v[site.pc..site.pc + site.ilen]
+                            synthesize_operation_adapter(mut target_cf, adapter_name, stack_args.view_of(), orig_slice, hsig.ret, false)?
+                            let indy_idx = add_operation_indy(mut target_cf, adapter_name, "([Ljava/lang/Object;)Ljava/lang/Object;", false)?
+
+                            let built = build_wrap_operation_stub(
+                                mut target_cf, cur_code, lvt.view_of(), site.pc,
+                                tm_is_static, target_sig, synthetic_name, handler_desc, spec.is_static,
+                                spec.local_params.view_of(), stack_args.view_of(), hsig.ret,
+                                indy_idx, false, cur_code.max_locals, mut stats,
+                            )?
+                            if built.1 > max_extra_stack { max_extra_stack = built.1 }
+                            if built.2 > max_min_locals { max_min_locals = built.2 }
+                            patches.push(BytecodePatch { pc: site.pc, replace_len: site.ilen, stub: move built.0, cancel_frame: .None })
+                            stats.wrap_operations_woven += 1u64
+                        }
                     }
                 } else {
                     stats.phase2_mixinextras += 1u64
@@ -6124,11 +6651,11 @@ pub fn weave_jar_bytes_in_memory(
     }
 
     let opts = jar_zip_options()
-    let archive = try { zip.Archive.from_bytes_with(target_jar_bytes, opts)? } catch {
+    let archive = try { JarArchive.open(target_jar_bytes, opts)? } catch {
         err => fail .Zip { err }
     }
-    let entries = archive.entries()
-    let scratch = zip.DecodeScratch.new()
+    let n_entries = archive.len()
+    let scratch = JarDecodeScratch.new()
     let buf: Vec<u8> = Vec.with_capacity(65_536u64)
 
     let classes_out: Vec<WovenClassBytes> = []
@@ -6137,8 +6664,8 @@ pub fn weave_jar_bytes_in_memory(
     let classes_modified: u64 = 0u64
     let bundles_v = bundles.view_of()
 
-    for ei in 0u64..entries.len() {
-        let ep = entries[ei].path
+    for ei in 0u64..n_entries {
+        let ep = archive.entry_path(ei)
         if !ep.ends_with(".class") || ep == "module-info.class" || ep.ends_with("/module-info.class") {
             continue
         }

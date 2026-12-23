@@ -74,14 +74,14 @@ priv fn cmd_roundtrip(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
                 return 1u8
             }
         }
-        let archive = try { zip.Archive.from_bytes_with(raw.view_of(), opts)? } catch {
+        let archive = try { JarArchive.open(raw.view_of(), opts)? } catch {
             _err => {
                 write_line("ZIP_FAIL $path")?
                 return 1u8
             }
         }
-        let entries = archive.entries()
-        let scratch = zip.DecodeScratch.new()
+        let n_entries = archive.len()
+        let scratch = JarDecodeScratch.new()
         let buf: Vec<u8> = Vec.with_capacity(32_768u64)
         let jar_classes: u64 = 0u64
         let jar_exact: u64 = 0u64
@@ -89,8 +89,8 @@ priv fn cmd_roundtrip(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
         let jar_bytes: u64 = 0u64
         let t0 = std.perf.now_ns()
 
-        for ei in 0u64..entries.len() {
-            let ep = entries[ei].path
+        for ei in 0u64..n_entries {
+            let ep = archive.entry_path(ei)
             if !ep.ends_with(".class") {
                 continue
             }
@@ -302,14 +302,14 @@ priv fn cmd_weave(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
         }
     }
     let opts = jar_zip_options()
-    let archive = try { zip.Archive.from_bytes_with(target_raw.view_of(), opts)? } catch {
+    let archive = try { JarArchive.open(target_raw.view_of(), opts)? } catch {
         _err => {
             write_line("TARGET_ZIP_FAIL $target_jar_path")?
             return 1u8
         }
     }
-    let entries = archive.entries()
-    let scratch = zip.DecodeScratch.new()
+    let n_entries = archive.len()
+    let scratch = JarDecodeScratch.new()
     let buf: Vec<u8> = Vec.with_capacity(65_536u64)
 
     let stats = empty_weave_stats()
@@ -322,8 +322,8 @@ priv fn cmd_weave(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
 
     let t_weave_start = std.perf.now_ns()
     let bundles_v = bundles.view_of()
-    for ei in 0u64..entries.len() {
-        let ep = entries[ei].path
+    for ei in 0u64..n_entries {
+        let ep = archive.entry_path(ei)
         if !ep.ends_with(".class") {
             continue
         }
