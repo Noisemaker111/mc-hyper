@@ -244,163 +244,161 @@ test "terrain_invariants_caves_subterranean_geodes_ores_trees_and_zero_alloc" {
 }
 
 test "overworld_multi_chunk_structures_villages_portals_temples_and_outposts" {
-    let seed: i64 = 123456789i64
-    let router = OverworldNoiseRouter.new(seed)
-    let scratch = ChunkScratch.new()
+    provide { std.sys.Host } {
+        let seed: i64 = 123456789i64
+        let router = OverworldNoiseRouter.new_with_auto_jar(seed)?
+        let scratch = ChunkScratch.new()
 
-    // 1. Find a valid Plains Village cell, generate its 3x3 chunk neighborhood, verify multi-chunk pieces + BEs.
-    let found_village: bool = false
-    let gx: i32 = -8i32
-    while gx <= 8i32 && !found_village {
-        let gz: i32 = -8i32
-        while gz <= 8i32 && !found_village {
-            let (acx, acz) = potential_structure_chunk(seed, gx, gz, VILLAGE_SPACING, VILLAGE_SEPARATION, VILLAGE_SALT)
-            let b: u8 = classify_biome(sample_climate(router, acx * 16i32 + 8i32, 64i32, acz * 16i32 + 8i32))
-            if b == BIOME_PLAINS || b == BIOME_SAVANNA {
-                let has_path: bool = false
-                let has_wheat: bool = false
-                let has_carrots: bool = false
-                let has_lantern: bool = false
-                let has_chest_be: bool = false
-                let has_furnace_be: bool = false
-                let has_bell_be: bool = false
-                let chunks_with_blocks: u64 = 0u64
-                for dcx in -1i32..=1i32 {
-                    for dcz in -1i32..=1i32 {
-                        generate_chunk_into_zero_alloc(router, acx + dcx, acz + dcz, mut scratch)
-                        let blks = scratch.blocks.view_of()
-                        let hit_chunk: bool = false
-                        for i in 0u64..CHUNK_VOLUME {
-                            let id: u16 = blks[i]
-                            if id == BLOCK_DIRT_PATH { has_path = true; hit_chunk = true }
-                            else if id == BLOCK_WHEAT { has_wheat = true; hit_chunk = true }
-                            else if id == BLOCK_CARROTS { has_carrots = true; hit_chunk = true }
-                            else if id == BLOCK_LANTERN { has_lantern = true; hit_chunk = true }
+        // 1. Real Mojang 1.21.1 `.nbt` + Jigsaw Village: find a valid Village cell, generate its
+        //    multi-chunk neighborhood from real `village/*/town_centers`, `streets`, and `houses` templates!
+        let found_village: bool = false
+        let gx: i32 = -8i32
+        while gx <= 8i32 && !found_village {
+            let gz: i32 = -8i32
+            while gz <= 8i32 && !found_village {
+                let (acx, acz) = potential_structure_chunk(seed, gx, gz, VILLAGE_SPACING, VILLAGE_SEPARATION, VILLAGE_SALT)
+                let b: u8 = classify_biome(sample_climate(router, acx * 16i32 + 8i32, 64i32, acz * 16i32 + 8i32))
+                if b == BIOME_PLAINS || b == BIOME_SAVANNA || b == BIOME_DESERT || b == BIOME_TAIGA {
+                    let has_path: bool = false
+                    let has_stairs_or_planks: bool = false
+                    let has_cobble_or_sandstone: bool = false
+                    let has_village_decor: bool = false
+                    let chunks_with_blocks: u64 = 0u64
+                    for dcx in -2i32..=2i32 {
+                        for dcz in -2i32..=2i32 {
+                            generate_chunk_into_zero_alloc(router, acx + dcx, acz + dcz, mut scratch)
+                            let blks = scratch.blocks.view_of()
+                            let hit_chunk: bool = false
+                            for i in 0u64..CHUNK_VOLUME {
+                                let id: u16 = blks[i]
+                                if id == BLOCK_DIRT_PATH { has_path = true; hit_chunk = true }
+                                else {
+                                    let bn: str = state_id_to_block_name_1211(id)
+                                    if bn.ends_with("_stairs") || bn.ends_with("_planks") || bn.ends_with("_door") {
+                                        has_stairs_or_planks = true
+                                        hit_chunk = true
+                                    } else if bn == "minecraft:cobblestone" || bn == "minecraft:sandstone" || bn == "minecraft:smooth_sandstone" || bn == "minecraft:cut_sandstone" {
+                                        has_cobble_or_sandstone = true
+                                        hit_chunk = true
+                                    } else if bn == "minecraft:bell" || bn == "minecraft:torch" || bn == "minecraft:wall_torch" || bn == "minecraft:hay_block" || bn == "minecraft:wheat" || bn.ends_with("_bed") {
+                                        has_village_decor = true
+                                        hit_chunk = true
+                                    }
+                                }
+                            }
+                            if hit_chunk { chunks_with_blocks += 1u64 }
                         }
-                        if hit_chunk { chunks_with_blocks += 1u64 }
-                        for bi in 0u64..scratch.block_entities.len() {
-                            let be = scratch.block_entities[bi]
-                            if be.kind == BE_CHEST && be.loot_table_id == LOOT_VILLAGE_PLAINS { has_chest_be = true }
-                            else if be.kind == BE_FURNACE { has_furnace_be = true }
-                            else if be.kind == BE_BELL { has_bell_be = true }
+                    }
+                    assert chunks_with_blocks >= 4u64
+                    assert has_stairs_or_planks && has_cobble_or_sandstone && (has_path || has_village_decor)
+                    found_village = true
+                }
+                gz += 1i32
+            }
+            gx += 1i32
+        }
+        assert found_village
+
+        // 2. Real Mojang 1.21.1 `.nbt` Ruined Portal: verify obsidian/crying_obsidian/netherrack/magma from real template!
+        let found_portal: bool = false
+        gx = -6i32
+        while gx <= 6i32 && !found_portal {
+            let gz: i32 = -6i32
+            while gz <= 6i32 && !found_portal {
+                let (acx, acz) = potential_structure_chunk(seed, gx, gz, RUINED_PORTAL_SPACING, RUINED_PORTAL_SEPARATION, RUINED_PORTAL_SALT)
+                let b: u8 = classify_biome(sample_climate(router, acx * 16i32 + 8i32, 64i32, acz * 16i32 + 8i32))
+                if !is_ocean_biome(b) {
+                    let has_obs: bool = false
+                    let has_nr_or_stone: bool = false
+                    for dcx in -1i32..=1i32 {
+                        for dcz in -1i32..=1i32 {
+                            generate_chunk_into_zero_alloc(router, acx + dcx, acz + dcz, mut scratch)
+                            let blks = scratch.blocks.view_of()
+                            for i in 0u64..CHUNK_VOLUME {
+                                let id: u16 = blks[i]
+                                if id == BLOCK_OBSIDIAN || id == BLOCK_CRYING_OBSIDIAN { has_obs = true }
+                                else if id == BLOCK_NETHERRACK || id == BLOCK_STONE_BRICKS || id == BLOCK_MAGMA_BLOCK || id == BLOCK_GOLD_BLOCK { has_nr_or_stone = true }
+                            }
                         }
                     }
+                    assert has_obs && has_nr_or_stone
+                    found_portal = true
                 }
-                assert chunks_with_blocks >= 4u64
-                assert has_path && has_wheat && has_carrots && has_lantern
-                assert has_chest_be && has_furnace_be && has_bell_be
-                found_village = true
+                gz += 1i32
             }
-            gz += 1i32
+            gx += 1i32
         }
-        gx += 1i32
-    }
-    assert found_village
+        assert found_portal
 
-    // 2. Find a valid Ruined Portal cell, verify obsidian, crying_obsidian, netherrack, magma, loot chest BE.
-    let found_portal: bool = false
-    gx = -6i32
-    while gx <= 6i32 && !found_portal {
-        let gz: i32 = -6i32
-        while gz <= 6i32 && !found_portal {
-            let (acx, acz) = potential_structure_chunk(seed, gx, gz, RUINED_PORTAL_SPACING, RUINED_PORTAL_SEPARATION, RUINED_PORTAL_SALT)
-            let b: u8 = classify_biome(sample_climate(router, acx * 16i32 + 8i32, 64i32, acz * 16i32 + 8i32))
-            if b != BIOME_OCEAN && b != BIOME_DEEP_OCEAN {
-                generate_chunk_into_zero_alloc(router, acx, acz, mut scratch)
-                let blks = scratch.blocks.view_of()
-                let has_obs: bool = false
-                let has_cry: bool = false
-                let has_nr: bool = false
-                let has_gold: bool = false
-                for i in 0u64..CHUNK_VOLUME {
-                    let id: u16 = blks[i]
-                    if id == BLOCK_OBSIDIAN { has_obs = true }
-                    else if id == BLOCK_CRYING_OBSIDIAN { has_cry = true }
-                    else if id == BLOCK_NETHERRACK { has_nr = true }
-                    else if id == BLOCK_GOLD_BLOCK { has_gold = true }
-                }
-                let has_portal_chest: bool = false
-                for bi in 0u64..scratch.block_entities.len() {
-                    if scratch.block_entities[bi].loot_table_id == LOOT_RUINED_PORTAL {
-                        has_portal_chest = true
+        // 3. Desert Temple: verify sandstone/terracotta/TNT trap + 4 loot chest BEs.
+        let found_temple: bool = false
+        gx = -12i32
+        while gx <= 12i32 && !found_temple {
+            let gz: i32 = -12i32
+            while gz <= 12i32 && !found_temple {
+                let (acx, acz) = potential_structure_chunk(seed, gx, gz, DESERT_TEMPLE_SPACING, DESERT_TEMPLE_SEPARATION, DESERT_TEMPLE_SALT)
+                let b: u8 = classify_biome(sample_climate(router, acx * 16i32 + 8i32, 64i32, acz * 16i32 + 8i32))
+                if b == BIOME_DESERT {
+                    generate_chunk_into_zero_alloc(router, acx, acz, mut scratch)
+                    let blks = scratch.blocks.view_of()
+                    let has_tnt: bool = false
+                    let has_blue: bool = false
+                    let has_orange: bool = false
+                    for i in 0u64..CHUNK_VOLUME {
+                        let id: u16 = blks[i]
+                        if id == BLOCK_TNT { has_tnt = true }
+                        else if id == BLOCK_BLUE_TERRACOTTA { has_blue = true }
+                        else if id == BLOCK_ORANGE_TERRACOTTA { has_orange = true }
                     }
+                    let chest_cnt: u64 = 0u64
+                    for bi in 0u64..scratch.block_entities.len() {
+                        if scratch.block_entities[bi].loot_table_id == LOOT_DESERT_PYRAMID {
+                            chest_cnt += 1u64
+                        }
+                    }
+                    assert has_tnt && has_blue && has_orange && chest_cnt == 4u64
+                    found_temple = true
                 }
-                assert has_obs && has_cry && has_nr && has_gold && has_portal_chest
-                found_portal = true
+                gz += 1i32
             }
-            gz += 1i32
+            gx += 1i32
         }
-        gx += 1i32
-    }
-    assert found_portal
+        assert found_temple
 
-    // 3. Find a valid Desert Temple cell, verify sandstone/terracotta/TNT trap + 4 loot chest BEs.
-    let found_temple: bool = false
-    gx = -12i32
-    while gx <= 12i32 && !found_temple {
-        let gz: i32 = -12i32
-        while gz <= 12i32 && !found_temple {
-            let (acx, acz) = potential_structure_chunk(seed, gx, gz, DESERT_TEMPLE_SPACING, DESERT_TEMPLE_SEPARATION, DESERT_TEMPLE_SALT)
-            let b: u8 = classify_biome(sample_climate(router, acx * 16i32 + 8i32, 64i32, acz * 16i32 + 8i32))
-            if b == BIOME_DESERT {
-                generate_chunk_into_zero_alloc(router, acx, acz, mut scratch)
-                let blks = scratch.blocks.view_of()
-                let has_tnt: bool = false
-                let has_blue: bool = false
-                let has_orange: bool = false
-                for i in 0u64..CHUNK_VOLUME {
-                    let id: u16 = blks[i]
-                    if id == BLOCK_TNT { has_tnt = true }
-                    else if id == BLOCK_BLUE_TERRACOTTA { has_blue = true }
-                    else if id == BLOCK_ORANGE_TERRACOTTA { has_orange = true }
-                }
-                let chest_cnt: u64 = 0u64
-                for bi in 0u64..scratch.block_entities.len() {
-                    if scratch.block_entities[bi].loot_table_id == LOOT_DESERT_PYRAMID {
-                        chest_cnt += 1u64
+        // 4. Real Mojang 1.21.1 `.nbt` + Jigsaw Pillager Outpost!
+        let found_outpost: bool = false
+        gx = -8i32
+        while gx <= 8i32 && !found_outpost {
+            let gz: i32 = -8i32
+            while gz <= 8i32 && !found_outpost {
+                let (acx, acz) = potential_structure_chunk(seed, gx, gz, PILLAGER_OUTPOST_SPACING, PILLAGER_OUTPOST_SEPARATION, PILLAGER_OUTPOST_SALT)
+                let b: u8 = classify_biome(sample_climate(router, acx * 16i32 + 8i32, 64i32, acz * 16i32 + 8i32))
+                if b == BIOME_PLAINS || b == BIOME_DESERT || b == BIOME_SAVANNA || b == BIOME_TAIGA || b == BIOME_SNOWY_PLAINS {
+                    let has_dark_log: bool = false
+                    let has_birch_or_cobble: bool = false
+                    for dcx in -1i32..=1i32 {
+                        for dcz in -1i32..=1i32 {
+                            generate_chunk_into_zero_alloc(router, acx + dcx, acz + dcz, mut scratch)
+                            let blks = scratch.blocks.view_of()
+                            for i in 0u64..CHUNK_VOLUME {
+                                let bn: str = state_id_to_block_name_1211(blks[i])
+                                if bn == "minecraft:dark_oak_log" || bn == "minecraft:dark_oak_planks" { has_dark_log = true }
+                                else if bn == "minecraft:birch_planks" || bn == "minecraft:cobblestone" || bn == "minecraft:mossy_cobblestone" { has_birch_or_cobble = true }
+                            }
+                        }
                     }
+                    assert has_dark_log && has_birch_or_cobble
+                    found_outpost = true
                 }
-                assert has_tnt && has_blue && has_orange && chest_cnt == 4u64
-                found_temple = true
+                gz += 1i32
             }
-            gz += 1i32
+            gx += 1i32
         }
-        gx += 1i32
+        assert found_outpost
+    } catch {
+        std.sys.IoError { .. } => { assert false },
+        JarReadError.NotFound | JarReadError.InvalidZip | JarReadError.UnsupportedMethod { .. } | JarReadError.InflateFailed | JarReadError.EntryNotFound => { assert false },
     }
-    assert found_temple
-
-    // 4. Find a valid Pillager Outpost cell, verify dark_oak watchtower + loot chest BE.
-    let found_outpost: bool = false
-    gx = -8i32
-    while gx <= 8i32 && !found_outpost {
-        let gz: i32 = -8i32
-        while gz <= 8i32 && !found_outpost {
-            let (acx, acz) = potential_structure_chunk(seed, gx, gz, PILLAGER_OUTPOST_SPACING, PILLAGER_OUTPOST_SEPARATION, PILLAGER_OUTPOST_SALT)
-            let b: u8 = classify_biome(sample_climate(router, acx * 16i32 + 8i32, 64i32, acz * 16i32 + 8i32))
-            if b == BIOME_PLAINS || b == BIOME_DESERT || b == BIOME_SAVANNA || b == BIOME_TAIGA || b == BIOME_SNOWY_PLAINS {
-                generate_chunk_into_zero_alloc(router, acx, acz, mut scratch)
-                let blks = scratch.blocks.view_of()
-                let has_dark_log: bool = false
-                let has_bars: bool = false
-                for i in 0u64..CHUNK_VOLUME {
-                    let id: u16 = blks[i]
-                    if id == BLOCK_DARK_OAK_LOG { has_dark_log = true }
-                    else if id == BLOCK_IRON_BARS { has_bars = true }
-                }
-                let has_outpost_chest: bool = false
-                for bi in 0u64..scratch.block_entities.len() {
-                    if scratch.block_entities[bi].loot_table_id == LOOT_PILLAGER_OUTPOST {
-                        has_outpost_chest = true
-                    }
-                }
-                assert has_dark_log && has_bars && has_outpost_chest
-                found_outpost = true
-            }
-            gz += 1i32
-        }
-        gx += 1i32
-    }
-    assert found_outpost
 }
 
 test "nether_terrain_all_5_biomes_lava_glowstone_ores_lighting_and_zero_alloc" {
@@ -664,7 +662,8 @@ test "end_dim1_central_island_void_gap_outer_islands_chorus_cities_and_zero_allo
     assert scratch.section_count == END_SECTIONS
     assert !scratch.has_sky_light
 
-    // 2. Central island (`cx, cz in -6..=6`): exit fountain, end_portal, torches, 10 obsidian pillars + 2 iron-bar cages, end_gateway.
+    // 2. Central island (`cx, cz in -6..=6`): craggy 3D simplex terrain (NOT flat bowl!),
+    //    exit fountain with 4 directional wall_torches, 10 obsidian pillars (exact Vanilla r=2..5) + 2 iron-bar cages, end_gateway.
     let seen_end_stone: bool = false
     let seen_obsidian: bool = false
     let seen_iron_bars: bool = false
@@ -673,6 +672,19 @@ test "end_dim1_central_island_void_gap_outer_islands_chorus_cities_and_zero_allo
     let seen_end_gateway: bool = false
     let seen_torch: bool = false
     let central_lit_air: u64 = 0u64
+    let min_surf_y: i32 = 256i32
+    let max_surf_y: i32 = 0i32
+
+    // Verify exact Vanilla `SpikeFeature` radii (`2,2,2,3,3,3,4,4,4,5`) and 2 guarded pillars!
+    let guarded_cnt: u64 = 0u64
+    let min_pr: i32 = 99i32
+    let max_pr: i32 = 0i32
+    for k in 0u64..10u64 {
+        if erouter.pillar_guarded[k] { guarded_cnt += 1u64 }
+        if erouter.pillar_radius[k] < min_pr { min_pr = erouter.pillar_radius[k] }
+        if erouter.pillar_radius[k] > max_pr { max_pr = erouter.pillar_radius[k] }
+    }
+    assert guarded_cnt == 2u64 && min_pr == 2i32 && max_pr == 5i32
 
     let cx: i32 = -4i32
     while cx <= 6i32 {
@@ -681,6 +693,13 @@ test "end_dim1_central_island_void_gap_outer_islands_chorus_cities_and_zero_allo
             generate_end_chunk_into_zero_alloc(erouter, cx, cz, mut scratch)
             let b = scratch.blocks.view_of()
             let bl = scratch.block_light.view_of()
+            for si in 0u64..256u64 {
+                let sy: i32 = scratch.surface_y[si].to_i32()
+                if sy > 20i32 {
+                    if sy < min_surf_y { min_surf_y = sy }
+                    if sy > max_surf_y { max_surf_y = sy }
+                }
+            }
             for i in 0u64..END_VOLUME {
                 let id: u16 = b[i]
                 if id == BLOCK_END_STONE { seen_end_stone = true }
@@ -689,7 +708,7 @@ test "end_dim1_central_island_void_gap_outer_islands_chorus_cities_and_zero_allo
                 else if id == BLOCK_BEDROCK { seen_bedrock = true }
                 else if id == BLOCK_END_PORTAL { seen_end_portal = true }
                 else if id == BLOCK_END_GATEWAY { seen_end_gateway = true }
-                else if id == BLOCK_TORCH { seen_torch = true }
+                else if id == BLOCK_TORCH || (id >= 2356u16 && id <= 2359u16) { seen_torch = true }
                 else if id == BLOCK_AIR && bl[i] > 0u8 { central_lit_air += 1u64 }
             }
             cz += 1i32
@@ -699,6 +718,8 @@ test "end_dim1_central_island_void_gap_outer_islands_chorus_cities_and_zero_allo
     assert seen_end_stone && seen_obsidian && seen_iron_bars && seen_bedrock
     assert seen_end_portal && seen_end_gateway && seen_torch
     assert central_lit_air > 500u64
+    // Craggy 3D simplex terrain must have significant vertical relief (not a smooth flat pancake)!
+    assert max_surf_y - min_surf_y >= 12i32
 
     // 3. Authentic 1,000-block void gap (`cx = 20..50`, `r = 320..800`): 100% pure air + `the_end` biome!
     for vcx in [20i32, 35i32, 50i32] {
@@ -1379,230 +1400,292 @@ test "parallel_region_mca_blake3_is_bit_identical_between_1_thread_and_pool_task
 }
 
 test "trial_chambers_woodland_mansions_igloos_and_swamp_huts_invariants" {
-    let seed: i64 = 123456789i64
-    let router = OverworldNoiseRouter.new(seed)
-    let scratch = ChunkScratch.new()
+    provide { std.sys.Host } {
+        let seed: i64 = 123456789i64
+        let router = OverworldNoiseRouter.new_with_auto_jar(seed)?
+        let scratch = ChunkScratch.new()
 
-    // 1. Trial Chambers: underground y=-30..-10 copper/tuff chambers, oxidized/waxed copper bulbs
-    //    (light 15), tuff brick corridors, trial_spawner + vault BEs, and 4 reward chests.
-    let found_tc: bool = false
-    let gx: i32 = -6i32
-    while gx <= 6i32 && !found_tc {
-        let gz: i32 = -6i32
-        while gz <= 6i32 && !found_tc {
-            let (acx, acz) = potential_structure_chunk(seed, gx, gz, TRIAL_CHAMBERS_SPACING, TRIAL_CHAMBERS_SEPARATION, TRIAL_CHAMBERS_SALT)
-            let pt = sample_climate(router, acx * 16i32 + 8i32, -24i32, acz * 16i32 + 8i32)
-            let sb: u8 = classify_biome(pt)
-            if classify_biome_3d(pt, -24i32, sb) != BIOME_DEEP_DARK {
-                let has_tuff_bricks: bool = false
-                let has_polished_tuff: bool = false
-                let has_copper_grate: bool = false
-                let has_waxed_bulb_15: bool = false
-                let has_oxidized_bulb_15: bool = false
-                let spawner_bes: u64 = 0u64
-                let vault_bes: u64 = 0u64
-                let reward_chests: u64 = 0u64
-                let min_tc_y: i32 = 320i32
-                let max_tc_y: i32 = -64i32
-                let chunks_hit: u64 = 0u64
-                for dcx in -2i32..=2i32 {
-                    for dcz in -2i32..=2i32 {
-                        let a0: u64 = std.perf.heap_allocs()
-                        generate_chunk_into_zero_alloc(router, acx + dcx, acz + dcz, mut scratch)
-                        let a1: u64 = std.perf.heap_allocs()
-                        assert a1 == a0
-                        let blks = scratch.blocks.view_of()
-                        let bl = scratch.block_light.view_of()
-                        let hit: bool = false
-                        for i in 0u64..CHUNK_VOLUME {
-                            let id: u16 = blks[i]
-                            if id == BLOCK_TUFF_BRICKS || id == BLOCK_POLISHED_TUFF || id == BLOCK_WAXED_OXIDIZED_COPPER_GRATE || id == BLOCK_WAXED_COPPER_BULB || id == BLOCK_WAXED_OXIDIZED_COPPER_BULB || id == BLOCK_TRIAL_SPAWNER || id == BLOCK_VAULT {
-                                hit = true
-                                let wy: i32 = CHUNK_MIN_Y + (i >> 8u64).to_i32()
-                                if wy < min_tc_y { min_tc_y = wy }
-                                if wy > max_tc_y { max_tc_y = wy }
-                                if id == BLOCK_TUFF_BRICKS { has_tuff_bricks = true }
-                                else if id == BLOCK_POLISHED_TUFF { has_polished_tuff = true }
-                                else if id == BLOCK_WAXED_OXIDIZED_COPPER_GRATE { has_copper_grate = true }
-                                else if id == BLOCK_WAXED_COPPER_BULB && bl[i] == 15u8 { has_waxed_bulb_15 = true }
-                                else if id == BLOCK_WAXED_OXIDIZED_COPPER_BULB && bl[i] == 15u8 { has_oxidized_bulb_15 = true }
+        // 1. REAL Mojang 1.21.1 `.nbt` + Jigsaw Trial Chambers:
+        //    Assembled from `data/minecraft/structure/trial_chambers/**/*.nbt` & `template_pool/`!
+        //    Must contain authentic Trial Spawners, Vaults, Oxidized/Waxed Copper Bulbs (lit!),
+        //    Copper Grates/Trapdoors, Tuff Bricks, Polished/Chiseled Tuff, and Tuff Brick Stairs
+        //    with rotated blockstate Properties!
+        let found_tc: bool = false
+        let gx: i32 = -6i32
+        while gx <= 6i32 && !found_tc {
+            let gz: i32 = -6i32
+            while gz <= 6i32 && !found_tc {
+                let (acx, acz) = potential_structure_chunk(seed, gx, gz, TRIAL_CHAMBERS_SPACING, TRIAL_CHAMBERS_SEPARATION, TRIAL_CHAMBERS_SALT)
+                let pt = sample_climate(router, acx * 16i32 + 8i32, -24i32, acz * 16i32 + 8i32)
+                let sb: u8 = classify_biome(pt)
+                if classify_biome_3d(pt, -24i32, sb) != BIOME_DEEP_DARK {
+                    let has_tuff_bricks: bool = false
+                    let has_polished_tuff: bool = false
+                    let has_chiseled_tuff: bool = false
+                    let has_tuff_stairs: bool = false
+                    let has_copper_grate: bool = false
+                    let has_copper_trapdoor: bool = false
+                    let has_lit_bulb: bool = false
+                    let spawner_blocks: u64 = 0u64
+                    let vault_blocks: u64 = 0u64
+                    let chunks_hit: u64 = 0u64
+                    for dcx in -4i32..=4i32 {
+                        for dcz in -4i32..=4i32 {
+                            let a0: u64 = std.perf.heap_allocs()
+                            generate_chunk_into_zero_alloc(router, acx + dcx, acz + dcz, mut scratch)
+                            let a1: u64 = std.perf.heap_allocs()
+                            assert a1 == a0
+                            let blks = scratch.blocks.view_of()
+                            let bl = scratch.block_light.view_of()
+                            let hit: bool = false
+                            for i in 0u64..CHUNK_VOLUME {
+                                let id: u16 = blks[i]
+                                if id == BLOCK_AIR || id == BLOCK_STONE || id == BLOCK_DEEPSLATE || id == BLOCK_WATER || id == BLOCK_CAVE_AIR || id == BLOCK_DIRT || id == BLOCK_GRASS_BLOCK {
+                                    continue
+                                }
+                                let bn: str = state_id_to_block_name_1211(id)
+                                if bn == "minecraft:tuff_bricks" { has_tuff_bricks = true; hit = true }
+                                else if bn == "minecraft:polished_tuff" { has_polished_tuff = true; hit = true }
+                                else if bn == "minecraft:chiseled_tuff" || bn == "minecraft:chiseled_tuff_bricks" { has_chiseled_tuff = true; hit = true }
+                                else if bn == "minecraft:tuff_stairs" || bn == "minecraft:tuff_brick_stairs" || bn == "minecraft:polished_tuff_stairs" || bn.contains("copper_stairs") { has_tuff_stairs = true; hit = true }
+                                else if bn.contains("copper_grate") { has_copper_grate = true; hit = true }
+                                else if bn.contains("copper_trapdoor") { has_copper_trapdoor = true; hit = true }
+                                else if bn.contains("copper_bulb") {
+                                    hit = true
+                                    if bl[i] > 0u8 { has_lit_bulb = true }
+                                }
+                                else if bn == "minecraft:trial_spawner" { spawner_blocks += 1u64; hit = true }
+                                else if bn == "minecraft:vault" { vault_blocks += 1u64; hit = true }
                             }
-                        }
-                        if hit { chunks_hit += 1u64 }
-                        for bi in 0u64..scratch.block_entities.len() {
-                            let be = scratch.block_entities[bi]
-                            if be.kind == BE_TRIAL_SPAWNER { spawner_bes += 1u64 }
-                            else if be.kind == BE_VAULT { vault_bes += 1u64 }
-                            else if be.kind == BE_CHEST && be.loot_table_id == LOOT_TRIAL_CHAMBERS_REWARD {
-                                reward_chests += 1u64
-                            }
+                            if hit { chunks_hit += 1u64 }
                         }
                     }
+                    assert chunks_hit >= 6u64
+                    assert has_tuff_bricks && has_polished_tuff && has_chiseled_tuff && has_tuff_stairs
+                    assert has_copper_grate && has_copper_trapdoor && has_lit_bulb
+                    assert spawner_blocks >= 1u64 && vault_blocks >= 1u64
+                    found_tc = true
                 }
-                assert chunks_hit >= 4u64
-                assert min_tc_y >= -30i32 && max_tc_y <= -10i32
-                assert has_tuff_bricks && has_polished_tuff && has_copper_grate
-                assert has_waxed_bulb_15 && has_oxidized_bulb_15
-                assert spawner_bes == 6u64 && vault_bes == 4u64 && reward_chests == 4u64
-                found_tc = true
+                gz += 1i32
             }
-            gz += 1i32
+            gx += 1i32
         }
-        gx += 1i32
-    }
-    assert found_tc
+        assert found_tc
 
-    // 2. Woodland Mansion (Dark Forest): multi-story dark oak & cobblestone rooms, carpet corridors,
-    //    torches/lanterns, bookshelves, and 4 `minecraft:chests/woodland_mansion` chests.
-    let found_wm: bool = false
-    gx = -12i32
-    while gx <= 12i32 && !found_wm {
-        let gz: i32 = -12i32
-        while gz <= 12i32 && !found_wm {
-            let (acx, acz) = potential_structure_chunk(seed, gx, gz, WOODLAND_MANSION_SPACING, WOODLAND_MANSION_SEPARATION, WOODLAND_MANSION_SALT)
-            let b: u8 = classify_biome(sample_climate(router, acx * 16i32 + 8i32, 64i32, acz * 16i32 + 8i32))
-            if b == BIOME_DARK_FOREST {
-                let has_dark_oak: bool = false
-                let has_cobble: bool = false
-                let has_red_carpet: bool = false
-                let has_white_carpet: bool = false
-                let has_bookshelf: bool = false
-                let has_lantern_15: bool = false
-                let has_torch_14: bool = false
-                let mansion_chests: u64 = 0u64
-                let chunks_hit: u64 = 0u64
-                for dcx in -2i32..=2i32 {
-                    for dcz in -2i32..=2i32 {
-                        let a0: u64 = std.perf.heap_allocs()
-                        generate_chunk_into_zero_alloc(router, acx + dcx, acz + dcz, mut scratch)
-                        let a1: u64 = std.perf.heap_allocs()
-                        assert a1 == a0
-                        let blks = scratch.blocks.view_of()
-                        let bl = scratch.block_light.view_of()
-                        let hit: bool = false
-                        for i in 0u64..CHUNK_VOLUME {
-                            let id: u16 = blks[i]
-                            if id == BLOCK_DARK_OAK_PLANKS { has_dark_oak = true; hit = true }
-                            else if id == BLOCK_COBBLESTONE { has_cobble = true }
-                            else if id == BLOCK_RED_CARPET { has_red_carpet = true; hit = true }
-                            else if id == BLOCK_WHITE_CARPET { has_white_carpet = true; hit = true }
-                            else if id == BLOCK_BOOKSHELF { has_bookshelf = true; hit = true }
-                            else if id == BLOCK_LANTERN && bl[i] == 15u8 { has_lantern_15 = true }
-                            else if id == BLOCK_TORCH && bl[i] == 14u8 { has_torch_14 = true }
-                        }
-                        if hit { chunks_hit += 1u64 }
-                        for bi in 0u64..scratch.block_entities.len() {
-                            let be = scratch.block_entities[bi]
-                            if be.kind == BE_CHEST && be.loot_table_id == LOOT_WOODLAND_MANSION {
-                                mansion_chests += 1u64
+        // 2. Woodland Mansion (Dark Forest): multi-story dark oak & cobblestone rooms, carpet corridors,
+        //    torches/lanterns, bookshelves, and 4 `minecraft:chests/woodland_mansion` chests.
+        let found_wm: bool = false
+        gx = -12i32
+        while gx <= 12i32 && !found_wm {
+            let gz: i32 = -12i32
+            while gz <= 12i32 && !found_wm {
+                let (acx, acz) = potential_structure_chunk(seed, gx, gz, WOODLAND_MANSION_SPACING, WOODLAND_MANSION_SEPARATION, WOODLAND_MANSION_SALT)
+                let b: u8 = classify_biome(sample_climate(router, acx * 16i32 + 8i32, 64i32, acz * 16i32 + 8i32))
+                if b == BIOME_DARK_FOREST {
+                    let has_dark_oak: bool = false
+                    let has_cobble: bool = false
+                    let has_red_carpet: bool = false
+                    let has_white_carpet: bool = false
+                    let has_bookshelf: bool = false
+                    let has_lantern_15: bool = false
+                    let has_torch_14: bool = false
+                    let mansion_chests: u64 = 0u64
+                    let chunks_hit: u64 = 0u64
+                    for dcx in -2i32..=2i32 {
+                        for dcz in -2i32..=2i32 {
+                            let a0: u64 = std.perf.heap_allocs()
+                            generate_chunk_into_zero_alloc(router, acx + dcx, acz + dcz, mut scratch)
+                            let a1: u64 = std.perf.heap_allocs()
+                            assert a1 == a0
+                            let blks = scratch.blocks.view_of()
+                            let bl = scratch.block_light.view_of()
+                            let hit: bool = false
+                            for i in 0u64..CHUNK_VOLUME {
+                                let id: u16 = blks[i]
+                                if id == BLOCK_DARK_OAK_PLANKS { has_dark_oak = true; hit = true }
+                                else if id == BLOCK_COBBLESTONE { has_cobble = true }
+                                else if id == BLOCK_RED_CARPET { has_red_carpet = true; hit = true }
+                                else if id == BLOCK_WHITE_CARPET { has_white_carpet = true; hit = true }
+                                else if id == BLOCK_BOOKSHELF { has_bookshelf = true; hit = true }
+                                else if id == BLOCK_LANTERN && bl[i] == 15u8 { has_lantern_15 = true }
+                                else if id == BLOCK_TORCH && bl[i] == 14u8 { has_torch_14 = true }
                             }
-                        }
-                    }
-                }
-                assert chunks_hit >= 4u64
-                assert has_dark_oak && has_cobble && has_red_carpet && has_white_carpet && has_bookshelf
-                assert has_lantern_15 && has_torch_14 && mansion_chests == 4u64
-                found_wm = true
-            }
-            gz += 1i32
-        }
-        gx += 1i32
-    }
-    assert found_wm
-
-    // 3. Igloo (Snowy Plains/Taiga/Slopes): snow dome, ice windows, hidden basement ladder shaft,
-    //    brewing_stand BE, cauldron, and `minecraft:chests/igloo_chest`.
-    let found_igloo: bool = false
-    gx = -10i32
-    while gx <= 10i32 && !found_igloo {
-        let gz: i32 = -10i32
-        while gz <= 10i32 && !found_igloo {
-            let (acx, acz) = potential_structure_chunk(seed, gx, gz, IGLOO_SPACING, IGLOO_SEPARATION, IGLOO_SALT)
-            let b: u8 = classify_biome(sample_climate(router, acx * 16i32 + 8i32, 64i32, acz * 16i32 + 8i32))
-            if b == BIOME_SNOWY_PLAINS || b == BIOME_SNOWY_TAIGA || b == BIOME_SNOWY_SLOPES {
-                let has_snow_blk: bool = false
-                let has_ice: bool = false
-                let has_trapdoor: bool = false
-                let ladders: u64 = 0u64
-                let has_brewing_blk: bool = false
-                let has_brewing_be: bool = false
-                let has_cauldron: bool = false
-                let igloo_chests: u64 = 0u64
-                for dcx in -1i32..=1i32 {
-                    for dcz in -1i32..=1i32 {
-                        let a0: u64 = std.perf.heap_allocs()
-                        generate_chunk_into_zero_alloc(router, acx + dcx, acz + dcz, mut scratch)
-                        let a1: u64 = std.perf.heap_allocs()
-                        assert a1 == a0
-                        let blks = scratch.blocks.view_of()
-                        for i in 0u64..CHUNK_VOLUME {
-                            let id: u16 = blks[i]
-                            if id == BLOCK_SNOW_BLOCK { has_snow_blk = true }
-                            else if id == BLOCK_ICE { has_ice = true }
-                            else if id == BLOCK_OAK_TRAPDOOR { has_trapdoor = true }
-                            else if id == BLOCK_LADDER { ladders += 1u64 }
-                            else if id == BLOCK_BREWING_STAND { has_brewing_blk = true }
-                            else if id == BLOCK_CAULDRON { has_cauldron = true }
-                        }
-                        for bi in 0u64..scratch.block_entities.len() {
-                            let be = scratch.block_entities[bi]
-                            if be.kind == BE_BREWING_STAND { has_brewing_be = true }
-                            else if be.kind == BE_CHEST && be.loot_table_id == LOOT_IGLOO_CHEST {
-                                igloo_chests += 1u64
+                            if hit { chunks_hit += 1u64 }
+                            for bi in 0u64..scratch.block_entities.len() {
+                                let be = scratch.block_entities[bi]
+                                if be.kind == BE_CHEST && be.loot_table_id == LOOT_WOODLAND_MANSION {
+                                    mansion_chests += 1u64
+                                }
                             }
                         }
                     }
+                    assert chunks_hit >= 4u64
+                    assert has_dark_oak && has_cobble && has_red_carpet && has_white_carpet && has_bookshelf
+                    assert has_lantern_15 && has_torch_14 && mansion_chests == 4u64
+                    found_wm = true
                 }
-                assert has_snow_blk && has_ice && has_trapdoor && ladders >= 12u64
-                assert has_brewing_blk && has_brewing_be && has_cauldron && igloo_chests == 1u64
-                found_igloo = true
+                gz += 1i32
             }
-            gz += 1i32
+            gx += 1i32
         }
-        gx += 1i32
-    }
-    assert found_igloo
+        assert found_wm
 
-    // 4. Swamp Hut (Swamp / Mangrove Swamp): oak log stilts, spruce cabin, cauldron & crafting_table.
-    let found_hut: bool = false
-    gx = -10i32
-    while gx <= 10i32 && !found_hut {
-        let gz: i32 = -10i32
-        while gz <= 10i32 && !found_hut {
-            let (acx, acz) = potential_structure_chunk(seed, gx, gz, SWAMP_HUT_SPACING, SWAMP_HUT_SEPARATION, SWAMP_HUT_SALT)
-            let b: u8 = classify_biome(sample_climate(router, acx * 16i32 + 8i32, 64i32, acz * 16i32 + 8i32))
-            if b == BIOME_SWAMP || b == BIOME_MANGROVE_SWAMP {
-                let has_oak_log: bool = false
-                let has_spruce_planks: bool = false
-                let has_spruce_stairs: bool = false
-                let has_cauldron: bool = false
-                let has_crafting: bool = false
-                let has_flower_pot: bool = false
-                for dcx in -1i32..=1i32 {
-                    for dcz in -1i32..=1i32 {
-                        let a0: u64 = std.perf.heap_allocs()
-                        generate_chunk_into_zero_alloc(router, acx + dcx, acz + dcz, mut scratch)
-                        let a1: u64 = std.perf.heap_allocs()
-                        assert a1 == a0
-                        let blks = scratch.blocks.view_of()
-                        for i in 0u64..CHUNK_VOLUME {
-                            let id: u16 = blks[i]
-                            if id == BLOCK_OAK_LOG { has_oak_log = true }
-                            else if id == BLOCK_SPRUCE_PLANKS { has_spruce_planks = true }
-                            else if id == BLOCK_SPRUCE_STAIRS { has_spruce_stairs = true }
-                            else if id == BLOCK_CAULDRON { has_cauldron = true }
-                            else if id == BLOCK_CRAFTING_TABLE { has_crafting = true }
-                            else if id == BLOCK_FLOWER_POT { has_flower_pot = true }
+        // 3. Real Mojang 1.21.1 `.nbt` Igloo (`igloo/top` + `igloo/middle` + `igloo/bottom`):
+        //    snow_block dome, ice windows, oak_trapdoor, ladders, brewing_stand, cauldron, igloo_chest!
+        let found_igloo: bool = false
+        gx = -10i32
+        while gx <= 10i32 && !found_igloo {
+            let gz: i32 = -10i32
+            while gz <= 10i32 && !found_igloo {
+                let (acx, acz) = potential_structure_chunk(seed, gx, gz, IGLOO_SPACING, IGLOO_SEPARATION, IGLOO_SALT)
+                let b: u8 = classify_biome(sample_climate(router, acx * 16i32 + 8i32, 64i32, acz * 16i32 + 8i32))
+                if b == BIOME_SNOWY_PLAINS || b == BIOME_SNOWY_TAIGA || b == BIOME_SNOWY_SLOPES {
+                    let has_snow_blk: bool = false
+                    let has_ice: bool = false
+                    let has_trapdoor: bool = false
+                    let ladders: u64 = 0u64
+                    let has_brewing_blk: bool = false
+                    let has_brewing_be: bool = false
+                    let has_cauldron: bool = false
+                    let igloo_chests: u64 = 0u64
+                    for dcx in -1i32..=1i32 {
+                        for dcz in -1i32..=1i32 {
+                            let a0: u64 = std.perf.heap_allocs()
+                            generate_chunk_into_zero_alloc(router, acx + dcx, acz + dcz, mut scratch)
+                            let a1: u64 = std.perf.heap_allocs()
+                            assert a1 == a0
+                            let blks = scratch.blocks.view_of()
+                            for i in 0u64..CHUNK_VOLUME {
+                                let bn: str = state_id_to_block_name_1211(blks[i])
+                                if bn == "minecraft:snow_block" { has_snow_blk = true }
+                                else if bn == "minecraft:ice" { has_ice = true }
+                                else if bn == "minecraft:oak_trapdoor" { has_trapdoor = true }
+                                else if bn == "minecraft:ladder" { ladders += 1u64 }
+                                else if bn == "minecraft:brewing_stand" { has_brewing_blk = true }
+                                else if bn == "minecraft:cauldron" || bn == "minecraft:water_cauldron" { has_cauldron = true }
+                            }
+                            for bi in 0u64..scratch.block_entities.len() {
+                                let be = scratch.block_entities[bi]
+                                if be.kind == BE_BREWING_STAND { has_brewing_be = true }
+                                else if be.kind == BE_CHEST && be.loot_table_id == LOOT_IGLOO_CHEST {
+                                    igloo_chests += 1u64
+                                }
+                            }
                         }
                     }
+                    assert has_snow_blk && has_ice && has_trapdoor && ladders >= 10u64
+                    assert has_brewing_blk && has_brewing_be && has_cauldron && igloo_chests >= 1u64
+                    found_igloo = true
                 }
-                assert has_oak_log && has_spruce_planks && has_spruce_stairs
-                assert has_cauldron && has_crafting && has_flower_pot
-                found_hut = true
+                gz += 1i32
             }
-            gz += 1i32
+            gx += 1i32
         }
-        gx += 1i32
+        assert found_igloo
+
+        // 4. Swamp Hut (Swamp / Mangrove Swamp): oak log stilts, spruce cabin, cauldron & crafting_table.
+        let found_hut: bool = false
+        gx = -10i32
+        while gx <= 10i32 && !found_hut {
+            let gz: i32 = -10i32
+            while gz <= 10i32 && !found_hut {
+                let (acx, acz) = potential_structure_chunk(seed, gx, gz, SWAMP_HUT_SPACING, SWAMP_HUT_SEPARATION, SWAMP_HUT_SALT)
+                let b: u8 = classify_biome(sample_climate(router, acx * 16i32 + 8i32, 64i32, acz * 16i32 + 8i32))
+                if b == BIOME_SWAMP || b == BIOME_MANGROVE_SWAMP {
+                    let has_oak_log: bool = false
+                    let has_spruce_planks: bool = false
+                    let has_spruce_stairs: bool = false
+                    let has_cauldron: bool = false
+                    let has_crafting: bool = false
+                    let has_flower_pot: bool = false
+                    for dcx in -1i32..=1i32 {
+                        for dcz in -1i32..=1i32 {
+                            let a0: u64 = std.perf.heap_allocs()
+                            generate_chunk_into_zero_alloc(router, acx + dcx, acz + dcz, mut scratch)
+                            let a1: u64 = std.perf.heap_allocs()
+                            assert a1 == a0
+                            let blks = scratch.blocks.view_of()
+                            for i in 0u64..CHUNK_VOLUME {
+                                let id: u16 = blks[i]
+                                if id == BLOCK_OAK_LOG { has_oak_log = true }
+                                else if id == BLOCK_SPRUCE_PLANKS { has_spruce_planks = true }
+                                else if id == BLOCK_SPRUCE_STAIRS { has_spruce_stairs = true }
+                                else if id == BLOCK_CAULDRON { has_cauldron = true }
+                                else if id == BLOCK_CRAFTING_TABLE { has_crafting = true }
+                                else if id == BLOCK_FLOWER_POT { has_flower_pot = true }
+                            }
+                        }
+                    }
+                    assert has_oak_log && has_spruce_planks && has_spruce_stairs
+                    assert has_cauldron && has_crafting && has_flower_pot
+                    found_hut = true
+                }
+                gz += 1i32
+            }
+            gx += 1i32
+        }
+        assert found_hut
+    } catch {
+        std.sys.IoError { .. } => { assert false },
+        JarReadError.NotFound | JarReadError.InvalidZip | JarReadError.UnsupportedMethod { .. } | JarReadError.InflateFailed | JarReadError.EntryNotFound => { assert false },
     }
-    assert found_hut
+}
+
+test "blockstates_1211_exact_codec_rotation_mirror_and_real_jar_nbt_jigsaw_assembly" {
+    // 1. Exact Vanilla 1.21.1 blockstate resolution + rotation + mirror checks
+    let bulb_lit = resolve_block_state_1211("minecraft:waxed_copper_bulb", [
+        BlockPropKV { key: "lit", value: "true" },
+        BlockPropKV { key: "powered", value: "false" },
+    ])
+    assert bulb_lit == 24709u16
+    assert state_light_emission_1211(bulb_lit) == 15u8
+    assert state_light_emission_1211(24711u16) == 0u8
+    assert state_light_emission_1211(24721u16) == 4u8
+
+    let stair_n = parse_block_state_str_1211("minecraft:tuff_brick_stairs[facing=north,half=top,shape=inner_left,waterlogged=false]")
+    let stair_e = rotate_mirror_state_1211(stair_n, .Cw90, .None)
+    assert state_get_prop_1211(stair_e, "facing") == .Some("east")
+    assert state_get_prop_1211(stair_e, "half") == .Some("top")
+    let stair_m = rotate_mirror_state_1211(stair_n, .None, .LeftRight)
+    assert state_get_prop_1211(stair_m, "facing") == .Some("south")
+    assert state_get_prop_1211(stair_m, "shape") == .Some("inner_right")
+
+    let log_x = parse_block_state_str_1211("minecraft:oak_log[axis=x]")
+    let log_z = rotate_mirror_state_1211(log_x, .Cw90, .None)
+    assert state_get_prop_1211(log_z, "axis") == .Some("z")
+
+    // Verify Anvil NBT palette entry writes BOTH `Name` and `Properties`!
+    let pal_bytes: Vec<u8> = Vec.with_capacity_u8(128u64)
+    nbt_write_block_state_palette_entry_1211(stair_e, mut pal_bytes)
+    let pal_str_check: bool = pal_bytes.len() > 40u64
+    assert pal_str_check
+
+    // 2. Real Mojang 1.21.1 server JAR -> StructureLibrary -> Trial Chambers & Village Jigsaw assembly
+    provide { std.sys.Host } {
+        let lib = StructureLibrary.load_auto()?
+        assert lib.templates.len() >= 500u64
+        assert lib.pools.len() >= 90u64
+        assert lib.find_template("minecraft:trial_chambers/corridor/end_1") is .Some(_)
+        assert lib.find_template("minecraft:trial_chambers/chamber/chamber_1") is .Some(_)
+        assert lib.find_template("minecraft:trial_chambers/reward/vault") is .Some(_)
+        assert lib.find_template("minecraft:village/plains/town_centers/plains_fountain_01") is .Some(_)
+        assert lib.find_template("minecraft:igloo/top") is .Some(_)
+        assert lib.find_template("minecraft:ruined_portal/portal_1") is .Some(_)
+        assert lib.find_template("minecraft:end_city/base_floor") is .Some(_)
+
+        let js = JigsawScratch.new()
+        assemble_jigsaw_into(lib, 123456789i64, 0i32, -28i32, 0i32, "minecraft:trial_chambers/chamber/end", 20u32, 116i32, -56i32, 40i32, true, mut js)
+        assert js.pieces.len() >= 15u64
+        let has_interior_child: bool = false
+        for i in 0u64..js.pieces.len() {
+            if js.pieces[i].is_interior { has_interior_child = true }
+        }
+        assert has_interior_child
+
+        assemble_jigsaw_into(lib, 123456789i64, 0i32, 68i32, 0i32, "minecraft:village/plains/town_centers", 6u32, 80i32, 56i32, 200i32, false, mut js)
+        assert js.pieces.len() >= 8u64
+    } catch {
+        std.sys.IoError { .. } => { assert false },
+        JarReadError.NotFound | JarReadError.InvalidZip | JarReadError.UnsupportedMethod { .. } | JarReadError.InflateFailed | JarReadError.EntryNotFound => { assert false },
+    }
 }

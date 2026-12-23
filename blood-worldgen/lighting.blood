@@ -1,5 +1,7 @@
 /// Exact Minecraft 1.21.1 `SkyLight` & `BlockLight` Propagation Engine (Zero-Alloc)
-/// + Fast Multi-Chunk Cross-Border Relight (`lx = 0/15`, `lz = 0/15` Seams).
+/// + Fast Multi-Chunk Cross-Border Relight (`lx = 0/15`, `lz = 0/15` Seams),
+/// porting `net/minecraft/world/level/lighting/BlockLightEngine.propagateIncrease` and
+/// `net/minecraft/world/level/lighting/SkyLightEngine.propagateIncrease`.
 ///
 /// Computes per-voxel `0..=15` sky light (Overworld: vertical sun column pass + 6-neighbor BFS
 /// under overhangs, canopies, caves, and structures) and block light (Overworld, Nether & End:
@@ -9,141 +11,16 @@
 /// directly into standard 2048-byte Anvil nibble arrays with ZERO hot-loop heap allocs.
 namespace worldgen
 
-/// Returns Minecraft 1.21.1 block light emission (`0..=15`) for any block state ID.
+/// Returns Minecraft 1.21.1 block light emission (`0..=15`) for any of the 26,684 block state IDs.
 @inline(always)
 pub fn block_light_emission(id: u16) -> u8 {
-    match id {
-        96u16 => 15u8,    // lava
-        5863u16 => 15u8,  // glowstone
-        10724u16 => 15u8, // sea_lantern
-        18610u16 => 15u8, // shroomlight
-        18506u16 => 15u8, // lantern
-        2391u16 => 15u8,  // fire
-        7406u16 => 15u8,  // end_portal
-        12514u16 => 15u8, // end_gateway
-        24695u16 => 15u8, // copper_bulb (lit)
-        24707u16 => 15u8, // oxidized_copper_bulb (lit)
-        24711u16 => 15u8, // waxed_copper_bulb (lit)
-        24723u16 => 15u8, // waxed_oxidized_copper_bulb (lit)
-        2355u16 => 14u8,  // torch
-        12338u16 => 14u8, // end_rod
-        24770u16 => 14u8, // cave_vines (glow berries)
-        18510u16 => 10u8, // soul_lantern
-        19449u16 => 10u8, // crying_obsidian
-        5858u16 => 10u8,  // soul_torch
-        2872u16 => 10u8,  // soul_fire
-        22929u16 => 6u8,  // sculk_catalyst
-        12933u16 => 6u8,  // sea_pickle (waterlogged default light 6)
-        26654u16 => 6u8,  // vault
-        21042u16 => 5u8,  // amethyst_cluster
-        26644u16 => 4u8,  // trial_spawner
-        12543u16 => 3u8,  // magma_block
-        7397u16 => 1u8,   // brewing_stand
-        7411u16 => 1u8,   // end_portal_frame
-        22320u16 => 1u8,  // sculk_sensor
-        22937u16 => 1u8,  // sculk_shrieker
-        _ => 0u8,
-    }
+    state_light_emission_1211(id)
 }
 
-/// Returns vertical light opacity (`0` = transparent, `1` = water/leaves/ice/cobweb/spawner, `15` = opaque).
+/// Returns vertical light opacity (`0` = transparent, `1` = water/leaves/ice/cobweb/spawner/vault, `15` = opaque).
 @inline(always)
 pub fn light_opacity(id: u16) -> u8 {
-    match id {
-        0u16 => 0u8,      // air
-        12959u16 => 0u8,  // cave_air
-        2005u16 => 0u8,   // short_grass
-        2075u16 => 0u8,   // dandelion
-        2077u16 => 0u8,   // poppy
-        2079u16 => 0u8,   // allium
-        2080u16 => 0u8,   // azure_bluet
-        2085u16 => 0u8,   // oxeye_daisy
-        2086u16 => 0u8,   // cornflower
-        10748u16 => 0u8,  // sunflower
-        24827u16 => 0u8,  // pink_petals
-        2007u16 => 0u8,   // dead_bush
-        5782u16 => 0u8,   // cactus
-        7271u16 => 0u8,   // lily_pad
-        12945u16 => 0u8,  // bamboo
-        2355u16 => 0u8,   // torch
-        5858u16 => 0u8,   // soul_torch
-        18506u16 => 0u8,  // lantern
-        18510u16 => 0u8,  // soul_lantern
-        6810u16 => 0u8,   // glass_pane
-        5947u16 => 0u8,   // magenta_stained_glass
-        5848u16 => 0u8,   // oak_fence
-        7304u16 => 0u8,   // nether_brick_fence
-        7385u16 => 0u8,   // nether_wart
-        11757u16 => 0u8,  // dark_oak_fence
-        6772u16 => 0u8,   // iron_bars
-        6776u16 => 0u8,   // chain
-        4278u16 => 0u8,   // wheat
-        8595u16 => 0u8,   // carrots
-        5772u16 => 0u8,   // snow
-        24753u16 => 0u8,  // pointed_dripstone
-        24826u16 => 0u8,  // moss_carpet
-        24824u16 => 0u8,  // azalea
-        24825u16 => 0u8,  // flowering_azalea
-        24770u16 => 0u8,  // cave_vines
-        24822u16 => 0u8,  // cave_vines_plant
-        24823u16 => 0u8,  // spore_blossom
-        24845u16 => 0u8,  // big_dripleaf
-        22927u16 => 0u8,  // sculk_vein
-        22320u16 => 0u8,  // sculk_sensor
-        22937u16 => 0u8,  // sculk_shrieker
-        21042u16 => 0u8,  // amethyst_cluster
-        18609u16 => 0u8,  // crimson_fungus
-        18592u16 => 0u8,  // warped_fungus
-        18611u16 => 0u8,  // weeping_vines
-        18638u16 => 0u8,  // twisting_vines
-        2391u16 => 0u8,   // fire
-        2872u16 => 0u8,   // soul_fire
-        5651u16 => 0u8,   // stone_pressure_plate
-        18472u16 => 0u8,  // bell
-        4601u16 => 0u8,   // oak_door
-        5663u16 => 0u8,   // iron_door
-        4663u16 => 0u8,   // rail
-        2955u16 => 0u8,   // chest
-        7406u16 => 0u8,   // end_portal
-        7411u16 => 0u8,   // end_portal_frame
-        12338u16 => 0u8,  // end_rod
-        12403u16 => 0u8,  // chorus_plant
-        12404u16 => 0u8,  // chorus_flower
-        12514u16 => 0u8,  // end_gateway
-        1915u16 => 0u8,   // red_bed
-        4655u16 => 0u8,   // ladder
-        5976u16 => 0u8,   // oak_trapdoor
-        7397u16 => 0u8,   // brewing_stand
-        7398u16 => 0u8,   // cauldron
-        8567u16 => 0u8,   // flower_pot
-        10728u16 => 0u8,  // white_carpet
-        10735u16 => 0u8,  // gray_carpet
-        10742u16 => 0u8,  // red_carpet
-        10743u16 => 0u8,  // black_carpet
-        24677u16 => 0u8,  // copper_grate
-        24685u16 => 0u8,  // waxed_copper_grate
-        24691u16 => 0u8,  // waxed_oxidized_copper_grate
-        80u16 => 1u8,     // water
-        5780u16 => 1u8,   // ice
-        2004u16 => 1u8,   // cobweb
-        2873u16 => 1u8,   // spawner
-        26644u16 => 1u8,  // trial_spawner
-        26654u16 => 1u8,  // vault
-        264u16 => 1u8,    // oak_leaves
-        292u16 => 1u8,    // spruce_leaves
-        320u16 => 1u8,    // birch_leaves
-        348u16 => 1u8,    // jungle_leaves
-        376u16 => 1u8,    // acacia_leaves
-        404u16 => 1u8,    // cherry_leaves
-        432u16 => 1u8,    // dark_oak_leaves
-        460u16 => 1u8,    // mangrove_leaves
-        155u16 => 1u8,    // mangrove_roots
-        2008u16 => 1u8,   // seagrass (waterlogged)
-        12760u16 => 1u8,  // kelp (waterlogged)
-        12933u16 => 1u8,  // sea_pickle (waterlogged)
-        22318u16 => 1u8,  // powder_snow
-        _ => 15u8,
-    }
+    state_light_opacity_1211(id)
 }
 
 /// Runs a 6-neighbor BFS light flood-fill over `light[0..vol]` using the power-of-two

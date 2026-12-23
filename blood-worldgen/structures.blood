@@ -1,4 +1,6 @@
-/// Authentic Minecraft 1.21.1 Deterministic Multi-Chunk Overworld Structures (Zero-Alloc):
+/// Authentic Minecraft 1.21.1 Deterministic Multi-Chunk Overworld Structures (Zero-Alloc)
+/// porting `net/minecraft/world/level/levelgen/structure/placement/RandomSpreadStructurePlacement.getPotentialStructureChunk`
+/// and `net/minecraft/world/level/levelgen/structure/pools/JigsawPlacement.addPieces`:
 /// Uses exact Vanilla `RandomSpreadStructurePlacement` cell-grid + salt hashing so parallel
 /// `PoolTasks` chunks agree bit-for-bit on every multi-chunk structure without locks or state:
 /// - Plains Villages (`spacing=34, sep=8, salt=10387312`): central well + bell, dirt_path roads,
@@ -270,228 +272,461 @@ priv fn fill_foundation_down(
     }
 }
 
-/// Finds local ground surface Y at `(wx, wz)` inside the current chunk for road draping,
-/// falling back to `fallback_y` when outside.
+// ---------------------------------------------------------------------------
+// 1. Real Mojang 1.21.1 `.nbt` + Jigsaw Assemblers (Trial Chambers, Villages,
+//    Igloos, Ruined Portals, Pillager Outposts, Ancient Cities)
+// ---------------------------------------------------------------------------
+
+/// Maps a surface biome ID to its pre-resolved Vanilla 1.21.1 Village start pool index (`-1` if none).
+priv fn village_start_pool_idx_for_biome(lib: StructureLibrary, b: u8) -> i32 {
+    if b == BIOME_PLAINS || b == BIOME_MEADOW || b == BIOME_SUNFLOWER_PLAINS {
+        lib.pool_village_plains
+    } else if b == BIOME_DESERT {
+        lib.pool_village_desert
+    } else if b == BIOME_SAVANNA || b == BIOME_SAVANNA_PLATEAU {
+        lib.pool_village_savanna
+    } else if b == BIOME_TAIGA || b == BIOME_OLD_GROWTH_PINE_TAIGA || b == BIOME_OLD_GROWTH_SPRUCE_TAIGA {
+        lib.pool_village_taiga
+    } else if b == BIOME_SNOWY_PLAINS || b == BIOME_SNOWY_TAIGA {
+        lib.pool_village_snowy
+    } else {
+        -1i32
+    }
+}
+
+/// Deterministic rotation helper from `(seed, x, y, z)`.
 @inline
-priv fn local_surface_y_or(scratch: ChunkScratch, base_wx: i32, base_wz: i32, wx: i32, wz: i32, fallback_y: i32) -> i32 {
-    let lx: i32 = wx - base_wx
-    let lz: i32 = wz - base_wz
-    if lx < 0i32 || lx >= 16i32 || lz < 0i32 || lz >= 16i32 {
-        return fallback_y
+priv fn struct_rot_at(seed: i64, x: i32, y: i32, z: i32) -> StructureRotation {
+    let h: u64 = pos_hash_10(seed, x, y, z)
+    match h & 3u64 {
+        0u64 => .None,
+        1u64 => .Cw90,
+        2u64 => .Cw180,
+        _ => .Ccw90,
     }
-    let sy: i32 = scratch.surface_y[lz.to_u64() * 16u64 + lx.to_u64()].to_i32()
-    if sy < SEA_LEVEL { fallback_y } else { sy }
 }
 
-// ---------------------------------------------------------------------------
-// 1. Plains Village (Well, Roads, Street Lamps, 3 Cottages, 2 Farm Plots)
-// ---------------------------------------------------------------------------
-
-priv fn place_village_cottage(
-    mut scratch: ChunkScratch,
-    base_wx: i32,
-    base_wz: i32,
-    ox: i32,
-    oy: i32,
-    oz: i32,
-    loot_seed: i64,
+/// Assembles a real Mojang 1.21.1 Trial Chamber (`minecraft:trial_chambers/chamber/end`,
+/// depth 20, max_dist 116, exact spawner `pool_aliases`, and copper bulb degradation)
+/// directly into `mut jscratch` with ZERO heap allocations!
+priv fn assemble_trial_chamber_jigsaw(
+    lib: StructureLibrary,
+    seed: i64,
+    ax: i32,
+    ay: i32,
+    az: i32,
+    mut jscratch: JigsawScratch,
 ) {
-    // Fast AABB reject against this chunk (`ox..ox+7`, `oz..oz+7`).
-    if ox + 7i32 < base_wx || ox - 1i32 >= base_wx + 16i32 || oz + 7i32 < base_wz || oz - 1i32 >= base_wz + 16i32 {
+    assemble_jigsaw_pool_idx_into(
+        lib,
+        seed,
+        ax,
+        ay,
+        az,
+        lib.pool_trial_chambers,
+        20u32,
+        116i32,
+        -56i32,
+        40i32,
+        true,
+        mut jscratch,
+    )
+}
+
+/// Assembles a real Mojang 1.21.1 Village (`plains`/`desert`/`savanna`/`taiga`/`snowy`,
+/// depth 6, max_dist 80) directly into `mut jscratch` with ZERO heap allocations!
+priv fn assemble_village_jigsaw(
+    lib: StructureLibrary,
+    seed: i64,
+    ax: i32,
+    ay: i32,
+    az: i32,
+    start_pidx: i32,
+    mut jscratch: JigsawScratch,
+) {
+    assemble_jigsaw_pool_idx_into(
+        lib,
+        seed,
+        ax,
+        ay,
+        az,
+        start_pidx,
+        6u32,
+        80i32,
+        SEA_LEVEL - 8i32,
+        250i32,
+        false,
+        mut jscratch,
+    )
+}
+
+/// Assembles a real Mojang 1.21.1 Ruined Portal `.nbt` template (`portal_1..10` / `giant_portal_1..3`)
+/// into `mut jscratch` with ZERO heap allocations.
+priv fn assemble_ruined_portal_nbt(
+    lib: StructureLibrary,
+    seed: i64,
+    ax: i32,
+    ay: i32,
+    az: i32,
+    mut jscratch: JigsawScratch,
+) {
+    jscratch.pieces.clear()
+    let h: u64 = pos_hash_10(seed, ax, ay, az)
+    let tidx_i: i32 = lib.tmpls_ruined_portal[h % 13u64]
+    if tidx_i < 0i32 { return }
+    let tidx: u32 = tidx_i.to_u32()
+    let tmpl = lib.templates[tidx.to_u64()]
+    let rot: StructureRotation = struct_rot_at(seed, ax, ay, az)
+    let (smin_x, _, smin_z, smax_x, _, smax_z) = template_world_aabb(0i32, 0i32, 0i32, tmpl.size_x, tmpl.size_y, tmpl.size_z, rot, .None)
+    let ox: i32 = ax - (smin_x + smax_x) / 2i32
+    let oz: i32 = az - (smin_z + smax_z) / 2i32
+    let (min_x, min_y, min_z, max_x, max_y, max_z) = template_world_aabb(ox, ay, oz, tmpl.size_x, tmpl.size_y, tmpl.size_z, rot, .None)
+    jscratch.pieces.push(PlacedJigsawPiece {
+        template_idx: tidx,
+        ox,
+        oy: ay,
+        oz,
+        min_x,
+        min_y,
+        min_z,
+        max_x,
+        max_y,
+        max_z,
+        rot,
+        mir: .None,
+        terrain_matching: false,
+        proc_kind: TEMPLATE_PROC_NONE,
+        is_interior: false,
+        parent_piece_idx: -1i32,
+        depth: 0u32,
+    })
+}
+
+/// Assembles a real Mojang 1.21.1 Igloo (`igloo/top` + basement `igloo/middle` shaft + `igloo/bottom` lab)
+/// into `mut jscratch` with ZERO heap allocations!
+priv fn assemble_igloo_nbt(
+    lib: StructureLibrary,
+    seed: i64,
+    ax: i32,
+    ay: i32,
+    az: i32,
+    mut jscratch: JigsawScratch,
+) {
+    jscratch.pieces.clear()
+    if lib.tmpl_igloo_top < 0i32 { return }
+    let top_idx: u32 = lib.tmpl_igloo_top.to_u32()
+    let top_t = lib.templates[top_idx.to_u64()]
+    let rot: StructureRotation = struct_rot_at(seed, ax, ay, az)
+    let (smin_x, _, smin_z, smax_x, _, smax_z) = template_world_aabb(0i32, 0i32, 0i32, top_t.size_x, top_t.size_y, top_t.size_z, rot, .None)
+    let ox: i32 = ax - (smin_x + smax_x) / 2i32
+    let oz: i32 = az - (smin_z + smax_z) / 2i32
+    let (min_x, min_y, min_z, max_x, max_y, max_z) = template_world_aabb(ox, ay, oz, top_t.size_x, top_t.size_y, top_t.size_z, rot, .None)
+    jscratch.pieces.push(PlacedJigsawPiece {
+        template_idx: top_idx,
+        ox,
+        oy: ay,
+        oz,
+        min_x,
+        min_y,
+        min_z,
+        max_x,
+        max_y,
+        max_z,
+        rot,
+        mir: .None,
+        terrain_matching: false,
+        proc_kind: TEMPLATE_PROC_NONE,
+        is_interior: false,
+        parent_piece_idx: -1i32,
+        depth: 0u32,
+    })
+
+    // Authentic Vanilla Igloo basement: `igloo/middle` ladder shaft + `igloo/bottom` laboratory!
+    if lib.tmpl_igloo_middle >= 0i32 && lib.tmpl_igloo_bottom >= 0i32 {
+        let mid_idx: u32 = lib.tmpl_igloo_middle.to_u32()
+        let bot_idx: u32 = lib.tmpl_igloo_bottom.to_u32()
+        let mid_t = lib.templates[mid_idx.to_u64()]
+        let bot_t = lib.templates[bot_idx.to_u64()]
+        // Vanilla offsets: `middle` at local `(2, -3, 4)` relative to `top`, `bottom` at local `(1, -18, 2)`
+        let (mdx, _, mdz) = transform_template_pos(2i32, 0i32, 4i32, rot, .None)
+        for seg in 0i32..4i32 {
+            let my: i32 = ay - (seg + 1i32) * 3i32
+            let mox: i32 = ox + mdx
+            let moz: i32 = oz + mdz
+            let (m0x, m0y, m0z, m1x, m1y, m1z) = template_world_aabb(mox, my, moz, mid_t.size_x, mid_t.size_y, mid_t.size_z, rot, .None)
+            jscratch.pieces.push(PlacedJigsawPiece {
+                template_idx: mid_idx,
+                ox: mox,
+                oy: my,
+                oz: moz,
+                min_x: m0x,
+                min_y: m0y,
+                min_z: m0z,
+                max_x: m1x,
+                max_y: m1y,
+                max_z: m1z,
+                rot,
+                mir: .None,
+                terrain_matching: false,
+                proc_kind: TEMPLATE_PROC_NONE,
+                is_interior: false,
+                parent_piece_idx: 0i32,
+                depth: 1u32,
+            })
+        }
+        let (bdx, _, bdz) = transform_template_pos(1i32, 0i32, 2i32, rot, .None)
+        let box_x: i32 = ox + bdx
+        let box_y: i32 = ay - 18i32
+        let box_z: i32 = oz + bdz
+        let (b0x, b0y, b0z, b1x, b1y, b1z) = template_world_aabb(box_x, box_y, box_z, bot_t.size_x, bot_t.size_y, bot_t.size_z, rot, .None)
+        jscratch.pieces.push(PlacedJigsawPiece {
+            template_idx: bot_idx,
+            ox: box_x,
+            oy: box_y,
+            oz: box_z,
+            min_x: b0x,
+            min_y: b0y,
+            min_z: b0z,
+            max_x: b1x,
+            max_y: b1y,
+            max_z: b1z,
+            rot,
+            mir: .None,
+            terrain_matching: false,
+            proc_kind: TEMPLATE_PROC_NONE,
+            is_interior: false,
+            parent_piece_idx: 0i32,
+            depth: 2u32,
+        })
+    }
+}
+
+/// Assembles a real Mojang 1.21.1 Pillager Outpost (`pillager_outpost/base_plates` Jigsaw pool).
+priv fn assemble_pillager_outpost_jigsaw(
+    lib: StructureLibrary,
+    seed: i64,
+    ax: i32,
+    ay: i32,
+    az: i32,
+    mut jscratch: JigsawScratch,
+) {
+    assemble_jigsaw_pool_idx_into(
+        lib,
+        seed,
+        ax,
+        ay,
+        az,
+        lib.pool_pillager_outpost,
+        7u32,
+        80i32,
+        SEA_LEVEL - 8i32,
+        250i32,
+        false,
+        mut jscratch,
+    )
+}
+
+/// Assembles a real Mojang 1.21.1 Ancient City (`ancient_city/city_center` Jigsaw pool, `y = -51`).
+priv fn assemble_ancient_city_jigsaw(
+    lib: StructureLibrary,
+    seed: i64,
+    ax: i32,
+    az: i32,
+    mut jscratch: JigsawScratch,
+) {
+    assemble_jigsaw_pool_idx_into(
+        lib,
+        seed,
+        ax,
+        -51i32,
+        az,
+        lib.pool_ancient_city,
+        7u32,
+        116i32,
+        -58i32,
+        16i32,
+        false,
+        mut jscratch,
+    )
+}
+
+/// Pre-assembles every real Mojang 1.21.1 `.nbt` & Jigsaw structure overlapping the world
+/// chunk rectangle `[min_cx..=max_cx] x [min_cz..=max_cz]` ONCE before parallel chunk generation.
+/// Guarantees 100% bit-exact determinism across any `BLOOD_THREADS` count and zero hot-loop allocs!
+pub fn preassemble_overworld_structures_for_bounds(
+    mut router: OverworldNoiseRouter,
+    min_cx: i32,
+    max_cx: i32,
+    min_cz: i32,
+    max_cz: i32,
+) {
+    router.preassembled.clear()
+    let .Some(lib) = router.structures else {
         return
     }
-    // 7x7 footprint, walls height 4, pitched oak_stairs roof.
-    for dx in 0i32..7i32 {
-        for dz in 0i32..7i32 {
-            let wx: i32 = ox + dx
-            let wz: i32 = oz + dz
-            // Cobblestone foundation & floor.
-            set_struct_block(mut scratch, base_wx, base_wz, wx, oy, wz, BLOCK_COBBLESTONE)
-            fill_foundation_down(mut scratch, base_wx, base_wz, wx, oy - 1i32, wz, BLOCK_COBBLESTONE, 8i32)
+    let seed: i64 = router.seed
+    let jscratch = JigsawScratch.new()
 
-            let edge_x: bool = dx == 0i32 || dx == 6i32
-            let edge_z: bool = dz == 0i32 || dz == 6i32
-            let corner: bool = edge_x && edge_z
-
-            for dy in 1i32..=3i32 {
-                let wy: i32 = oy + dy
-                if corner {
-                    set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_OAK_LOG)
-                } else if edge_x || edge_z {
-                    // Front doorway centered at `(dx=3, dz=0)`
-                    if dz == 0i32 && dx == 3i32 && dy <= 2i32 {
-                        set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, if dy == 1i32 { BLOCK_OAK_DOOR } else { BLOCK_AIR })
-                    } else if dy == 2i32 && ((edge_x && dz == 3i32) || (dz == 6i32 && dx == 3i32)) {
-                        set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_GLASS_PANE)
-                    } else if dy == 1i32 {
-                        set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_COBBLESTONE)
-                    } else {
-                        set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_OAK_PLANKS)
+    // 1. Trial Chambers (reach = 8 chunks for full 116-block radius real Jigsaw complexes!)
+    let tcx0: i32 = floor_div_i32(min_cx - 8i32, TRIAL_CHAMBERS_SPACING)
+    let tcx1: i32 = floor_div_i32(max_cx + 8i32, TRIAL_CHAMBERS_SPACING)
+    let tcz0: i32 = floor_div_i32(min_cz - 8i32, TRIAL_CHAMBERS_SPACING)
+    let tcz1: i32 = floor_div_i32(max_cz + 8i32, TRIAL_CHAMBERS_SPACING)
+    let gx: i32 = tcx0
+    while gx <= tcx1 {
+        let gz: i32 = tcz0
+        while gz <= tcz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, TRIAL_CHAMBERS_SPACING, TRIAL_CHAMBERS_SEPARATION, TRIAL_CHAMBERS_SALT)
+            if acx >= min_cx - 8i32 && acx <= max_cx + 8i32 && acz >= min_cz - 8i32 && acz <= max_cz + 8i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let pt = sample_climate(router, awx, -24i32, awz)
+                let sb: u8 = classify_biome(pt)
+                if classify_biome_3d(pt, -24i32, sb) != BIOME_DEEP_DARK {
+                    let h: u64 = pos_hash_10(seed, awx, -24i32, awz)
+                    let ay: i32 = -40i32 + (h % 21u64).to_i32()
+                    assemble_jigsaw_into(lib, seed, awx, ay, awz, "minecraft:trial_chambers/chamber/end", 20u32, 116i32, -56i32, 40i32, true, mut jscratch)
+                    if snapshot_assembled_structure(jscratch) is .Some(st) {
+                        router.preassembled.push(move st)
                     }
-                } else {
-                    set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_AIR)
                 }
             }
-
-            // Pitched gable roof (`dy = 4..6`).
-            let dist_mid: i32 = abs_i32(dx - 3i32)
-            let roof_y: i32 = oy + 4i32 + (3i32 - dist_mid)
-            for ry in (oy + 4i32)..roof_y {
-                if dz == 0i32 || dz == 6i32 {
-                    set_struct_block(mut scratch, base_wx, base_wz, wx, ry, wz, BLOCK_OAK_PLANKS)
-                } else {
-                    set_struct_block(mut scratch, base_wx, base_wz, wx, ry, wz, BLOCK_AIR)
-                }
-            }
-            set_struct_block(mut scratch, base_wx, base_wz, wx, roof_y, wz, if dist_mid == 0i32 { BLOCK_OAK_PLANKS } else { BLOCK_OAK_STAIRS })
-            // Clear air immediately above roof ridge so trees/hills don't clip through.
-            set_struct_block(mut scratch, base_wx, base_wz, wx, roof_y + 1i32, wz, BLOCK_AIR)
+            gz += 1i32
         }
+        gx += 1i32
     }
 
-    // Interior furnishings: crafting_table, furnace (BE), loot chest (BE), and lighting torches.
-    set_struct_block(mut scratch, base_wx, base_wz, ox + 1i32, oy + 1i32, oz + 5i32, BLOCK_CRAFTING_TABLE)
-    set_struct_be_block(mut scratch, base_wx, base_wz, ox + 2i32, oy + 1i32, oz + 5i32, BLOCK_FURNACE, BE_FURNACE)
-    set_struct_chest(mut scratch, base_wx, base_wz, ox + 5i32, oy + 1i32, oz + 5i32, LOOT_VILLAGE_PLAINS, loot_seed)
-    set_struct_block(mut scratch, base_wx, base_wz, ox + 3i32, oy + 3i32, oz + 3i32, BLOCK_TORCH)
-    // Exterior entrance torch.
-    set_struct_block(mut scratch, base_wx, base_wz, ox + 2i32, oy + 2i32, oz - 1i32, BLOCK_TORCH)
-}
-
-priv fn place_village_farm(
-    mut scratch: ChunkScratch,
-    base_wx: i32,
-    base_wz: i32,
-    ox: i32,
-    oy: i32,
-    oz: i32,
-    use_carrots: bool,
-) {
-    if ox + 9i32 < base_wx || ox >= base_wx + 16i32 || oz + 7i32 < base_wz || oz >= base_wz + 16i32 {
-        return
-    }
-    let crop: u16 = if use_carrots { BLOCK_CARROTS } else { BLOCK_WHEAT }
-    for dx in 0i32..9i32 {
-        for dz in 0i32..7i32 {
-            let wx: i32 = ox + dx
-            let wz: i32 = oz + dz
-            let border: bool = dx == 0i32 || dx == 8i32 || dz == 0i32 || dz == 6i32
-            fill_foundation_down(mut scratch, base_wx, base_wz, wx, oy - 1i32, wz, BLOCK_DIRT, 6i32)
-            if border {
-                set_struct_block(mut scratch, base_wx, base_wz, wx, oy, wz, BLOCK_OAK_LOG)
-                set_struct_block(mut scratch, base_wx, base_wz, wx, oy + 1i32, wz, BLOCK_AIR)
-            } else if dz == 3i32 {
-                set_struct_block(mut scratch, base_wx, base_wz, wx, oy, wz, BLOCK_WATER)
-                set_struct_block(mut scratch, base_wx, base_wz, wx, oy + 1i32, wz, BLOCK_AIR)
-            } else {
-                set_struct_block(mut scratch, base_wx, base_wz, wx, oy, wz, BLOCK_FARMLAND)
-                set_struct_block(mut scratch, base_wx, base_wz, wx, oy + 1i32, wz, crop)
-            }
-            set_struct_block(mut scratch, base_wx, base_wz, wx, oy + 2i32, wz, BLOCK_AIR)
-        }
-    }
-    // Hay bale stack beside the farm.
-    set_struct_block(mut scratch, base_wx, base_wz, ox + 1i32, oy + 1i32, oz - 1i32, BLOCK_HAY_BLOCK)
-    set_struct_block(mut scratch, base_wx, base_wz, ox + 2i32, oy + 1i32, oz - 1i32, BLOCK_HAY_BLOCK)
-    set_struct_block(mut scratch, base_wx, base_wz, ox + 1i32, oy + 2i32, oz - 1i32, BLOCK_HAY_BLOCK)
-}
-
-priv fn place_village_lamp(mut scratch: ChunkScratch, base_wx: i32, base_wz: i32, wx: i32, oy: i32, wz: i32) {
-    if wx < base_wx || wx >= base_wx + 16i32 || wz < base_wz || wz >= base_wz + 16i32 {
-        return
-    }
-    set_struct_block(mut scratch, base_wx, base_wz, wx, oy, wz, BLOCK_COBBLESTONE)
-    set_struct_block(mut scratch, base_wx, base_wz, wx, oy + 1i32, wz, BLOCK_OAK_FENCE)
-    set_struct_block(mut scratch, base_wx, base_wz, wx, oy + 2i32, wz, BLOCK_OAK_FENCE)
-    set_struct_block(mut scratch, base_wx, base_wz, wx, oy + 3i32, wz, BLOCK_OAK_FENCE)
-    set_struct_block(mut scratch, base_wx, base_wz, wx, oy + 4i32, wz, BLOCK_LANTERN)
-}
-
-priv fn place_plains_village(
-    router: OverworldNoiseRouter,
-    mut scratch: ChunkScratch,
-    base_wx: i32,
-    base_wz: i32,
-    anchor_wx: i32,
-    anchor_wz: i32,
-    anchor_y: i32,
-) {
-    // 1. Central Village Well (6x6) + Town Bell.
-    for dx in -2i32..=3i32 {
-        for dz in -2i32..=3i32 {
-            let wx: i32 = anchor_wx + dx
-            let wz: i32 = anchor_wz + dz
-            let rim: bool = dx == -2i32 || dx == 3i32 || dz == -2i32 || dz == 3i32
-            let post: bool = (dx == -1i32 || dx == 2i32) && (dz == -1i32 || dz == 2i32)
-            fill_foundation_down(mut scratch, base_wx, base_wz, wx, anchor_y - 1i32, wz, BLOCK_COBBLESTONE, 8i32)
-            if rim {
-                set_struct_block(mut scratch, base_wx, base_wz, wx, anchor_y, wz, BLOCK_COBBLESTONE)
-                set_struct_block(mut scratch, base_wx, base_wz, wx, anchor_y + 1i32, wz, BLOCK_AIR)
-            } else {
-                // Water shaft (`y-4..y`)
-                for wy in (anchor_y - 4i32)..=anchor_y {
-                    set_struct_block(mut scratch, base_wx, base_wz, wx, wy, wz, BLOCK_WATER)
-                }
-                set_struct_block(mut scratch, base_wx, base_wz, wx, anchor_y - 5i32, wz, BLOCK_COBBLESTONE)
-            }
-            if post {
-                set_struct_block(mut scratch, base_wx, base_wz, wx, anchor_y + 1i32, wz, BLOCK_OAK_FENCE)
-                set_struct_block(mut scratch, base_wx, base_wz, wx, anchor_y + 2i32, wz, BLOCK_OAK_FENCE)
-                set_struct_block(mut scratch, base_wx, base_wz, wx, anchor_y + 3i32, wz, BLOCK_OAK_FENCE)
-            }
-            if dx >= -1i32 && dx <= 2i32 && dz >= -1i32 && dz <= 2i32 {
-                set_struct_block(mut scratch, base_wx, base_wz, wx, anchor_y + 4i32, wz, BLOCK_OAK_PLANKS)
-            }
-        }
-    }
-    // Village bell + torches on well corners.
-    set_struct_be_block(mut scratch, base_wx, base_wz, anchor_wx + 3i32, anchor_y + 1i32, anchor_wz, BLOCK_BELL, BE_BELL)
-    set_struct_block(mut scratch, base_wx, base_wz, anchor_wx - 2i32, anchor_y + 1i32, anchor_wz - 2i32, BLOCK_TORCH)
-    set_struct_block(mut scratch, base_wx, base_wz, anchor_wx + 3i32, anchor_y + 1i32, anchor_wz + 3i32, BLOCK_TORCH)
-
-    // 2. Dirt Path Roads radiating 22 blocks along N/S/E/W (3 blocks wide).
-    for step in -22i32..=22i32 {
-        for w in -1i32..=1i32 {
-            // East-West road
-            let rx: i32 = anchor_wx + step
-            let rz: i32 = anchor_wz + w
-            if abs_i32(step) > 3i32 {
-                let ry: i32 = local_surface_y_or(scratch, base_wx, base_wz, rx, rz, anchor_y)
-                if abs_i32(ry - anchor_y) <= 8i32 {
-                    set_struct_block(mut scratch, base_wx, base_wz, rx, ry, rz, BLOCK_DIRT_PATH)
-                    set_struct_block(mut scratch, base_wx, base_wz, rx, ry + 1i32, rz, BLOCK_AIR)
+    // 2. Villages (all 5 Vanilla biome types: plains, desert, savanna, taiga, snowy; reach = 6 chunks)
+    let vx0: i32 = floor_div_i32(min_cx - 6i32, VILLAGE_SPACING)
+    let vx1: i32 = floor_div_i32(max_cx + 6i32, VILLAGE_SPACING)
+    let vz0: i32 = floor_div_i32(min_cz - 6i32, VILLAGE_SPACING)
+    let vz1: i32 = floor_div_i32(max_cz + 6i32, VILLAGE_SPACING)
+    gx = vx0
+    while gx <= vx1 {
+        let gz: i32 = vz0
+        while gz <= vz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, VILLAGE_SPACING, VILLAGE_SEPARATION, VILLAGE_SALT)
+            if acx >= min_cx - 6i32 && acx <= max_cx + 6i32 && acz >= min_cz - 6i32 && acz <= max_cz + 6i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let (ay, b) = structure_anchor_surface(router, awx, awz)
+                let vpidx: i32 = village_start_pool_idx_for_biome(lib, b)
+                if vpidx >= 0i32 {
+                    assemble_village_jigsaw(lib, seed, awx, ay, awz, vpidx, mut jscratch)
+                    if snapshot_assembled_structure(jscratch) is .Some(st) {
+                        router.preassembled.push(move st)
+                    }
                 }
             }
-            // North-South road
-            let nx: i32 = anchor_wx + w
-            let nz: i32 = anchor_wz + step
-            if abs_i32(step) > 3i32 {
-                let ny: i32 = local_surface_y_or(scratch, base_wx, base_wz, nx, nz, anchor_y)
-                if abs_i32(ny - anchor_y) <= 8i32 {
-                    set_struct_block(mut scratch, base_wx, base_wz, nx, ny, nz, BLOCK_DIRT_PATH)
-                    set_struct_block(mut scratch, base_wx, base_wz, nx, ny + 1i32, nz, BLOCK_AIR)
-                }
-            }
+            gz += 1i32
         }
+        gx += 1i32
     }
 
-    // 3. Street Lamps along the crossroads.
-    place_village_lamp(mut scratch, base_wx, base_wz, anchor_wx + 9i32, anchor_y, anchor_wz - 2i32)
-    place_village_lamp(mut scratch, base_wx, base_wz, anchor_wx - 9i32, anchor_y, anchor_wz + 2i32)
-    place_village_lamp(mut scratch, base_wx, base_wz, anchor_wx + 2i32, anchor_y, anchor_wz + 9i32)
-    place_village_lamp(mut scratch, base_wx, base_wz, anchor_wx - 2i32, anchor_y, anchor_wz - 9i32)
+    // 3. Ruined Portals (real `.nbt` templates; reach = 2 chunks)
+    let px0: i32 = floor_div_i32(min_cx - 2i32, RUINED_PORTAL_SPACING)
+    let px1: i32 = floor_div_i32(max_cx + 2i32, RUINED_PORTAL_SPACING)
+    let pz0: i32 = floor_div_i32(min_cz - 2i32, RUINED_PORTAL_SPACING)
+    let pz1: i32 = floor_div_i32(max_cz + 2i32, RUINED_PORTAL_SPACING)
+    gx = px0
+    while gx <= px1 {
+        let gz: i32 = pz0
+        while gz <= pz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, RUINED_PORTAL_SPACING, RUINED_PORTAL_SEPARATION, RUINED_PORTAL_SALT)
+            if acx >= min_cx - 2i32 && acx <= max_cx + 2i32 && acz >= min_cz - 2i32 && acz <= max_cz + 2i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let (ay, b) = structure_anchor_surface(router, awx, awz)
+                if !is_ocean_biome(b) {
+                    assemble_ruined_portal_nbt(lib, seed, awx, ay, awz, mut jscratch)
+                    if snapshot_assembled_structure(jscratch) is .Some(st) {
+                        router.preassembled.push(move st)
+                    }
+                }
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
 
-    // 4. Three Oak/Cobblestone Cottages across neighboring chunks.
-    let s1: i64 = mth_get_seed(anchor_wx + 6i32, anchor_y, anchor_wz + 5i32) ^ router.seed
-    let s2: i64 = mth_get_seed(anchor_wx - 14i32, anchor_y, anchor_wz + 5i32) ^ router.seed
-    let s3: i64 = mth_get_seed(anchor_wx + 6i32, anchor_y, anchor_wz - 14i32) ^ router.seed
-    place_village_cottage(mut scratch, base_wx, base_wz, anchor_wx + 6i32, anchor_y, anchor_wz + 5i32, s1)
-    place_village_cottage(mut scratch, base_wx, base_wz, anchor_wx - 14i32, anchor_y, anchor_wz + 5i32, s2)
-    place_village_cottage(mut scratch, base_wx, base_wz, anchor_wx + 6i32, anchor_y, anchor_wz - 14i32, s3)
+    // 4. Pillager Outposts (real Jigsaw `pillager_outpost/base_plates`; reach = 5 chunks)
+    let ox0: i32 = floor_div_i32(min_cx - 5i32, PILLAGER_OUTPOST_SPACING)
+    let ox1: i32 = floor_div_i32(max_cx + 5i32, PILLAGER_OUTPOST_SPACING)
+    let oz0: i32 = floor_div_i32(min_cz - 5i32, PILLAGER_OUTPOST_SPACING)
+    let oz1: i32 = floor_div_i32(max_cz + 5i32, PILLAGER_OUTPOST_SPACING)
+    gx = ox0
+    while gx <= ox1 {
+        let gz: i32 = oz0
+        while gz <= oz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, PILLAGER_OUTPOST_SPACING, PILLAGER_OUTPOST_SEPARATION, PILLAGER_OUTPOST_SALT)
+            if acx >= min_cx - 5i32 && acx <= max_cx + 5i32 && acz >= min_cz - 5i32 && acz <= max_cz + 5i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let (ay, b) = structure_anchor_surface(router, awx, awz)
+                if b == BIOME_PLAINS || b == BIOME_DESERT || b == BIOME_SAVANNA || b == BIOME_TAIGA || b == BIOME_SNOWY_PLAINS || b == BIOME_SNOWY_TAIGA || b == BIOME_MEADOW || b == BIOME_CHERRY_GROVE || b == BIOME_GROVE || b == BIOME_SUNFLOWER_PLAINS || b == BIOME_SAVANNA_PLATEAU {
+                    assemble_pillager_outpost_jigsaw(lib, seed, awx, ay, awz, mut jscratch)
+                    if snapshot_assembled_structure(jscratch) is .Some(st) {
+                        router.preassembled.push(move st)
+                    }
+                }
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
 
-    // 5. Two Irrigated Farm Plots (Wheat + Carrots).
-    place_village_farm(mut scratch, base_wx, base_wz, anchor_wx - 16i32, anchor_y, anchor_wz - 13i32, false)
-    place_village_farm(mut scratch, base_wx, base_wz, anchor_wx + 15i32, anchor_y, anchor_wz - 4i32, true)
+    // 5. Igloos (real `igloo/top` + `igloo/middle` + `igloo/bottom` `.nbt`; reach = 2 chunks)
+    let igx0: i32 = floor_div_i32(min_cx - 2i32, IGLOO_SPACING)
+    let igx1: i32 = floor_div_i32(max_cx + 2i32, IGLOO_SPACING)
+    let igz0: i32 = floor_div_i32(min_cz - 2i32, IGLOO_SPACING)
+    let igz1: i32 = floor_div_i32(max_cz + 2i32, IGLOO_SPACING)
+    gx = igx0
+    while gx <= igx1 {
+        let gz: i32 = igz0
+        while gz <= igz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, IGLOO_SPACING, IGLOO_SEPARATION, IGLOO_SALT)
+            if acx >= min_cx - 2i32 && acx <= max_cx + 2i32 && acz >= min_cz - 2i32 && acz <= max_cz + 2i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let (ay, b) = structure_anchor_surface(router, awx, awz)
+                if b == BIOME_SNOWY_PLAINS || b == BIOME_SNOWY_TAIGA || b == BIOME_SNOWY_SLOPES {
+                    assemble_igloo_nbt(lib, seed, awx, ay, awz, mut jscratch)
+                    if snapshot_assembled_structure(jscratch) is .Some(st) {
+                        router.preassembled.push(move st)
+                    }
+                }
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
+
+    // 6. Ancient Cities (real Jigsaw `ancient_city/city_center`; reach = 8 chunks)
+    let acx0: i32 = floor_div_i32(min_cx - 8i32, ANCIENT_CITY_SPACING)
+    let acx1: i32 = floor_div_i32(max_cx + 8i32, ANCIENT_CITY_SPACING)
+    let acz0: i32 = floor_div_i32(min_cz - 8i32, ANCIENT_CITY_SPACING)
+    let acz1: i32 = floor_div_i32(max_cz + 8i32, ANCIENT_CITY_SPACING)
+    gx = acx0
+    while gx <= acx1 {
+        let gz: i32 = acz0
+        while gz <= acz1 {
+            let (acx, acz) = potential_structure_chunk(seed, gx, gz, ANCIENT_CITY_SPACING, ANCIENT_CITY_SEPARATION, ANCIENT_CITY_SALT)
+            if acx >= min_cx - 8i32 && acx <= max_cx + 8i32 && acz >= min_cz - 8i32 && acz <= max_cz + 8i32 {
+                let awx: i32 = acx * 16i32 + 8i32
+                let awz: i32 = acz * 16i32 + 8i32
+                let pt = sample_climate(router, awx, -51i32, awz)
+                let sb: u8 = classify_biome(pt)
+                if classify_biome_3d(pt, -51i32, sb) == BIOME_DEEP_DARK {
+                    assemble_ancient_city_jigsaw(lib, seed, awx, awz, mut jscratch)
+                    if snapshot_assembled_structure(jscratch) is .Some(st) {
+                        router.preassembled.push(move st)
+                    }
+                }
+            }
+            gz += 1i32
+        }
+        gx += 1i32
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1474,276 +1709,10 @@ priv fn place_ancient_city(
 }
 
 // ---------------------------------------------------------------------------
-// 9. Trial Chambers (Underground y=-30..-10 Copper/Tuff Chambers, Bulbs, Spawners, Vaults)
+// 9. Trial Chambers: 100% Real Mojang 1.21.1 `.nbt` + Jigsaw Assembly!
+//    (Zero hand-coded boxy knockoff rooms — assembled via `assemble_trial_chamber_jigsaw`
+//     directly from `data/minecraft/structure/trial_chambers/**/*.nbt` & `template_pool/`.)
 // ---------------------------------------------------------------------------
-
-/// Deterministic Trial Chambers masonry helper blending tuff bricks and chiseled tuff.
-@inline(always)
-priv fn trial_tuff_wall(seed: i64, wx: i32, wy: i32, wz: i32) -> u16 {
-    let h: u64 = pos_hash_10(seed, wx, wy, wz)
-    if h < 720u64 {
-        BLOCK_TUFF_BRICKS
-    } else if h < 900u64 {
-        BLOCK_POLISHED_TUFF
-    } else {
-        BLOCK_TUFF
-    }
-}
-
-/// Stamps a multi-chunk Vanilla 1.21.1 Trial Chamber underground (`y = -30..-10`):
-/// - Central `17x15x17` copper/tuff combat atrium with elevated catwalks, oxidized & waxed
-///   copper bulbs (light 15), 4 `trial_spawner`s, and 2 `vault`s
-/// - Four radiating tuff-brick corridors (`-22..=22`) with copper grates & bulb ceiling lamps
-/// - East & West reward vault rooms with additional `trial_spawner`s, `vault`s, and
-///   4 `minecraft:chests/trial_chambers/reward` `LootTable` chests.
-priv fn place_trial_chamber(
-    router: OverworldNoiseRouter,
-    mut scratch: ChunkScratch,
-    base_wx: i32,
-    base_wz: i32,
-    ax: i32,
-    ay: i32,
-    az: i32,
-) {
-    // Fast overall AABB reject (`ax-22..=ax+22, az-22..=az+22`).
-    if ax + 22i32 < base_wx || ax - 22i32 >= base_wx + 16i32 || az + 22i32 < base_wz || az - 22i32 >= base_wz + 16i32 {
-        return
-    }
-    let seed: i64 = router.seed
-
-    // 1. Central Copper/Tuff Combat Atrium (`dx, dz in -8..=8, dy in 0..=14`, spans `y = -28..-11`).
-    if ax + 8i32 >= base_wx && ax - 8i32 < base_wx + 16i32 && az + 8i32 >= base_wz && az - 8i32 < base_wz + 16i32 {
-        for dy in 0i32..=14i32 {
-            for dx in -8i32..=8i32 {
-                let wx: i32 = ax + dx
-                if wx < base_wx || wx >= base_wx + 16i32 { continue }
-                for dz in -8i32..=8i32 {
-                    let wz: i32 = az + dz
-                    if wz < base_wz || wz >= base_wz + 16i32 { continue }
-                    let adx: i32 = abs_i32(dx)
-                    let adz: i32 = abs_i32(dz)
-                    let edge_x: bool = adx == 8i32
-                    let edge_z: bool = adz == 8i32
-                    let on_wall: bool = edge_x || edge_z
-
-                    let blk: u16 = if dy == 0i32 {
-                        if adx <= 1i32 || adz <= 1i32 {
-                            BLOCK_WAXED_CUT_COPPER
-                        } else if ((dx + dz) & 3i32) == 0i32 {
-                            BLOCK_WAXED_OXIDIZED_COPPER_GRATE
-                        } else if ((dx + dz) & 1i32) == 0i32 {
-                            BLOCK_TUFF_BRICKS
-                        } else {
-                            BLOCK_POLISHED_TUFF
-                        }
-                    } else if dy == 14i32 {
-                        if (adx == 4i32 && adz == 4i32) || (dx == 0i32 && dz == 0i32) {
-                            BLOCK_WAXED_COPPER_BULB
-                        } else if (adx == 4i32 && dz == 0i32) || (dx == 0i32 && adz == 4i32) {
-                            BLOCK_WAXED_OXIDIZED_COPPER_BULB
-                        } else if adx == 4i32 || adz == 4i32 {
-                            BLOCK_WAXED_OXIDIZED_COPPER
-                        } else {
-                            BLOCK_TUFF_BRICKS
-                        }
-                    } else if on_wall {
-                        // Cardinal doorways into the 4 tuff-brick corridors (`dy = 1..4, coord in -1..=1`).
-                        let is_door: bool = dy >= 1i32 && dy <= 4i32 && ((edge_x && adz <= 1i32) || (edge_z && adx <= 1i32))
-                        if is_door {
-                            BLOCK_AIR
-                        } else if dy == 3i32 && ((edge_x && adz == 4i32) || (edge_z && adx == 4i32)) {
-                            BLOCK_WAXED_COPPER_BULB
-                        } else if dy == 9i32 && ((edge_x && adz == 4i32) || (edge_z && adx == 4i32)) {
-                            BLOCK_WAXED_OXIDIZED_COPPER_BULB
-                        } else if dy == 1i32 || dy == 6i32 || dy == 13i32 {
-                            BLOCK_CHISELED_TUFF_BRICKS
-                        } else if dy == 7i32 {
-                            BLOCK_WAXED_OXIDIZED_CUT_COPPER
-                        } else if adx == 8i32 && adz == 8i32 {
-                            BLOCK_WAXED_COPPER_BLOCK
-                        } else {
-                            trial_tuff_wall(seed, wx, ay + dy, wz)
-                        }
-                    } else if dy == 6i32 && (adx == 7i32 || adz == 7i32 || (adx == 6i32 && adz >= 4i32) || (adz == 6i32 && adx >= 4i32)) {
-                        // Elevated copper catwalk gallery around the atrium perimeter.
-                        if ((dx + dz) & 1i32) == 0i32 {
-                            BLOCK_WAXED_CUT_COPPER
-                        } else {
-                            BLOCK_WAXED_OXIDIZED_COPPER_GRATE
-                        }
-                    } else if adx == 5i32 && adz == 5i32 && dy <= 13i32 {
-                        // Four interior copper/tuff structural pillars.
-                        if dy == 1i32 || dy == 6i32 || dy == 13i32 {
-                            BLOCK_WAXED_CHISELED_COPPER
-                        } else if dy == 10i32 {
-                            BLOCK_WAXED_COPPER_BULB
-                        } else {
-                            BLOCK_POLISHED_TUFF
-                        }
-                    } else {
-                        BLOCK_AIR
-                    }
-                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, blk)
-                }
-            }
-        }
-
-        // Solid subfloor beneath copper grates (`dy = -1`, still >= -29).
-        for dx in -8i32..=8i32 {
-            let wx: i32 = ax + dx
-            if wx < base_wx || wx >= base_wx + 16i32 { continue }
-            for dz in -8i32..=8i32 {
-                let wz: i32 = az + dz
-                if wz < base_wz || wz >= base_wz + 16i32 { continue }
-                set_struct_block(mut scratch, base_wx, base_wz, wx, ay - 1i32, wz, BLOCK_TUFF)
-            }
-        }
-
-        // 4 Trial Spawners on chiseled tuff brick pedestals in the combat atrium.
-        let sp_dx: [i32; 4] = [-3i32, 3i32, -3i32, 3i32]
-        let sp_dz: [i32; 4] = [-3i32, -3i32, 3i32, 3i32]
-        for si in 0u64..4u64 {
-            let sx: i32 = ax + sp_dx[si]
-            let sz: i32 = az + sp_dz[si]
-            set_struct_block(mut scratch, base_wx, base_wz, sx, ay + 1i32, sz, BLOCK_CHISELED_TUFF_BRICKS)
-            set_struct_be_block(mut scratch, base_wx, base_wz, sx, ay + 2i32, sz, BLOCK_TRIAL_SPAWNER, BE_TRIAL_SPAWNER)
-        }
-
-        // 2 Trial Vaults framed in oxidized chiseled copper alcoves on the N/S atrium sides.
-        set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 1i32, az - 6i32, BLOCK_WAXED_OXIDIZED_CHISELED_COPPER)
-        set_struct_be_block(mut scratch, base_wx, base_wz, ax, ay + 2i32, az - 6i32, BLOCK_VAULT, BE_VAULT)
-        set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 1i32, az + 6i32, BLOCK_WAXED_OXIDIZED_CHISELED_COPPER)
-        set_struct_be_block(mut scratch, base_wx, base_wz, ax, ay + 2i32, az + 6i32, BLOCK_VAULT, BE_VAULT)
-
-        // Hanging central copper bulb lantern fixture (`light = 15`).
-        set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 13i32, az, BLOCK_CHAIN)
-        set_struct_block(mut scratch, base_wx, base_wz, ax, ay + 12i32, az, BLOCK_WAXED_COPPER_BULB)
-    }
-
-    // 2. East-West Tuff Brick Corridors (`dx in -20..-9` and `9..=20`, `dz in -2..=2, dy in 0..=6`).
-    if az + 2i32 >= base_wz && az - 2i32 < base_wz + 16i32 {
-        for dx in -20i32..=20i32 {
-            if abs_i32(dx) <= 8i32 { continue }
-            let wx: i32 = ax + dx
-            if wx < base_wx || wx >= base_wx + 16i32 { continue }
-            for dz in -2i32..=2i32 {
-                let wz: i32 = az + dz
-                if wz < base_wz || wz >= base_wz + 16i32 { continue }
-                let wall_z: bool = abs_i32(dz) == 2i32
-                for dy in 0i32..=6i32 {
-                    let blk: u16 = if dy == 0i32 {
-                        if dz == 0i32 { BLOCK_WAXED_CUT_COPPER } else { BLOCK_POLISHED_TUFF }
-                    } else if dy == 6i32 {
-                        if dz == 0i32 && (abs_i32(dx) == 12i32 || abs_i32(dx) == 16i32) {
-                            if abs_i32(dx) == 12i32 { BLOCK_WAXED_COPPER_BULB } else { BLOCK_WAXED_OXIDIZED_COPPER_BULB }
-                        } else {
-                            BLOCK_TUFF_BRICKS
-                        }
-                    } else if wall_z {
-                        if dy == 3i32 && ((dx & 3i32) == 0i32) {
-                            BLOCK_WAXED_OXIDIZED_COPPER_GRATE
-                        } else if (dx & 3i32) == 0i32 {
-                            BLOCK_CHISELED_TUFF
-                        } else {
-                            trial_tuff_wall(seed, wx, ay + dy, wz)
-                        }
-                    } else {
-                        BLOCK_AIR
-                    }
-                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, blk)
-                }
-            }
-        }
-    }
-
-    // 3. North-South Tuff Brick Corridors (`dz in -20..-9` and `9..=20`, `dx in -2..=2, dy in 0..=6`).
-    if ax + 2i32 >= base_wx && ax - 2i32 < base_wx + 16i32 {
-        for dz in -20i32..=20i32 {
-            if abs_i32(dz) <= 8i32 { continue }
-            let wz: i32 = az + dz
-            if wz < base_wz || wz >= base_wz + 16i32 { continue }
-            for dx in -2i32..=2i32 {
-                let wx: i32 = ax + dx
-                if wx < base_wx || wx >= base_wx + 16i32 { continue }
-                let wall_x: bool = abs_i32(dx) == 2i32
-                for dy in 0i32..=6i32 {
-                    let blk: u16 = if dy == 0i32 {
-                        if dx == 0i32 { BLOCK_WAXED_CUT_COPPER } else { BLOCK_POLISHED_TUFF }
-                    } else if dy == 6i32 {
-                        if dx == 0i32 && (abs_i32(dz) == 12i32 || abs_i32(dz) == 16i32) {
-                            if abs_i32(dz) == 12i32 { BLOCK_WAXED_COPPER_BULB } else { BLOCK_WAXED_OXIDIZED_COPPER_BULB }
-                        } else {
-                            BLOCK_TUFF_BRICKS
-                        }
-                    } else if wall_x {
-                        if dy == 3i32 && ((dz & 3i32) == 0i32) {
-                            BLOCK_WAXED_COPPER_GRATE
-                        } else if (dz & 3i32) == 0i32 {
-                            BLOCK_CHISELED_TUFF
-                        } else {
-                            trial_tuff_wall(seed, wx, ay + dy, wz)
-                        }
-                    } else {
-                        BLOCK_AIR
-                    }
-                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, blk)
-                }
-            }
-        }
-    }
-
-    // 4. East & West Trial Vault Reward Chambers (`dx in 16..=22` and `-22..=-16`, `dz in -4..=4, dy in 0..=7`).
-    for side in 0i32..2i32 {
-        let rx0: i32 = if side == 0i32 { ax - 22i32 } else { ax + 16i32 }
-        let rx1: i32 = rx0 + 6i32
-        if rx1 < base_wx || rx0 >= base_wx + 16i32 || az + 4i32 < base_wz || az - 4i32 >= base_wz + 16i32 {
-            continue
-        }
-        for dx in 0i32..=6i32 {
-            let wx: i32 = rx0 + dx
-            if wx < base_wx || wx >= base_wx + 16i32 { continue }
-            for dz in -4i32..=4i32 {
-                let wz: i32 = az + dz
-                if wz < base_wz || wz >= base_wz + 16i32 { continue }
-                let on_x: bool = dx == 0i32 || dx == 6i32
-                let on_z: bool = abs_i32(dz) == 4i32
-                let entry_x: bool = (side == 0i32 && dx == 6i32) || (side == 1i32 && dx == 0i32)
-                for dy in 0i32..=7i32 {
-                    let blk: u16 = if dy == 0i32 {
-                        if abs_i32(dz) <= 1i32 { BLOCK_WAXED_OXIDIZED_CUT_COPPER } else { BLOCK_TUFF_BRICKS }
-                    } else if dy == 7i32 {
-                        if dx == 3i32 && dz == 0i32 {
-                            BLOCK_WAXED_OXIDIZED_COPPER_BULB
-                        } else {
-                            BLOCK_TUFF_BRICKS
-                        }
-                    } else if on_x || on_z {
-                        if entry_x && abs_i32(dz) <= 1i32 && dy >= 1i32 && dy <= 4i32 {
-                            BLOCK_AIR
-                        } else if dy == 4i32 && dx == 3i32 && on_z {
-                            BLOCK_WAXED_COPPER_BULB
-                        } else if dy == 1i32 || dy == 6i32 {
-                            BLOCK_CHISELED_TUFF_BRICKS
-                        } else {
-                            BLOCK_TUFF_BRICKS
-                        }
-                    } else {
-                        BLOCK_AIR
-                    }
-                    set_struct_block(mut scratch, base_wx, base_wz, wx, ay + dy, wz, blk)
-                }
-            }
-        }
-        let cx_mid: i32 = rx0 + 3i32
-        let far_x: i32 = if side == 0i32 { rx0 + 1i32 } else { rx0 + 5i32 }
-        set_struct_be_block(mut scratch, base_wx, base_wz, cx_mid, ay + 1i32, az, BLOCK_TRIAL_SPAWNER, BE_TRIAL_SPAWNER)
-        set_struct_be_block(mut scratch, base_wx, base_wz, far_x, ay + 1i32, az, BLOCK_VAULT, BE_VAULT)
-        let ls1: i64 = mth_get_seed(far_x, ay + 1i32, az - 2i32) ^ seed
-        let ls2: i64 = mth_get_seed(far_x, ay + 1i32, az + 2i32) ^ seed
-        set_struct_chest(mut scratch, base_wx, base_wz, far_x, ay + 1i32, az - 2i32, LOOT_TRIAL_CHAMBERS_REWARD, ls1)
-        set_struct_chest(mut scratch, base_wx, base_wz, far_x, ay + 1i32, az + 2i32, LOOT_TRIAL_CHAMBERS_REWARD, ls2)
-    }
-}
 
 // ---------------------------------------------------------------------------
 // 10. Woodland Mansion (Dark Forest Multi-Story Dark Oak & Cobblestone Rooms)
@@ -2163,8 +2132,9 @@ priv fn place_swamp_hut(
 // ---------------------------------------------------------------------------
 
 /// Checks all deterministic structure cells within reach of `(chunk_x, chunk_z)` and stamps
-/// every overlapping piece of Plains Villages, Ruined Portals, Desert Temples, and Pillager
-/// Outposts cleanly clipped to this chunk with ZERO heap allocations.
+/// every overlapping real Mojang 1.21.1 `.nbt` / Jigsaw structure (Trial Chambers, Villages,
+/// Igloos, Ruined Portals, Pillager Outposts, Ancient Cities) plus procedural Vanilla structures
+/// cleanly clipped to this chunk with ZERO heap allocations.
 pub fn place_overworld_structures(
     router: OverworldNoiseRouter,
     chunk_x: i32,
@@ -2175,50 +2145,310 @@ pub fn place_overworld_structures(
     let base_wz: i32 = chunk_z * 16i32
     let seed: i64 = router.seed
 
-    // 1. Plains Villages (`reach = 2` chunks around anchor).
-    let vx0: i32 = floor_div_i32(chunk_x - 2i32, VILLAGE_SPACING)
-    let vx1: i32 = floor_div_i32(chunk_x + 2i32, VILLAGE_SPACING)
-    let vz0: i32 = floor_div_i32(chunk_z - 2i32, VILLAGE_SPACING)
-    let vz1: i32 = floor_div_i32(chunk_z + 2i32, VILLAGE_SPACING)
-    let gx: i32 = vx0
-    while gx <= vx1 {
-        let gz: i32 = vz0
-        while gz <= vz1 {
-            let (acx, acz) = potential_structure_chunk(seed, gx, gz, VILLAGE_SPACING, VILLAGE_SEPARATION, VILLAGE_SALT)
-            if abs_i32(acx - chunk_x) <= 2i32 && abs_i32(acz - chunk_z) <= 2i32 {
-                let awx: i32 = acx * 16i32 + 8i32
-                let awz: i32 = acz * 16i32 + 8i32
-                let (ay, b) = structure_anchor_surface(router, awx, awz)
-                if b == BIOME_PLAINS || b == BIOME_SAVANNA || b == BIOME_MEADOW || b == BIOME_SUNFLOWER_PLAINS {
-                    place_plains_village(router, mut scratch, base_wx, base_wz, awx, awz, ay)
+    // -----------------------------------------------------------------------
+    // A. Real Mojang 1.21.1 `.nbt` & Jigsaw Structures (from `server-1.21.1.jar`)
+    // -----------------------------------------------------------------------
+    let used_nbt_lib: bool = false
+    if router.structures is .Some(lib) {
+        used_nbt_lib = true
+        if router.preassembled.len() > 0u64 {
+            for si in 0u64..router.preassembled.len() {
+                let st = router.preassembled[si]
+                if st.max_x < base_wx || st.min_x >= base_wx + 16i32 || st.max_z < base_wz || st.min_z >= base_wz + 16i32 {
+                    continue
                 }
+                stamp_jigsaw_pieces_clipped(lib, st.pieces.view_of(), seed, CHUNK_MIN_Y, CHUNK_MAX_Y, base_wx, base_wz, mut scratch)
             }
-            gz += 1i32
+        } else {
+            // Zero-alloc on-demand assembly directly via `scratch.jigsaw` for single-chunk callers!
+            // 1. Trial Chambers (reach = 8 chunks)
+            let tcx0: i32 = floor_div_i32(chunk_x - 8i32, TRIAL_CHAMBERS_SPACING)
+            let tcx1: i32 = floor_div_i32(chunk_x + 8i32, TRIAL_CHAMBERS_SPACING)
+            let tcz0: i32 = floor_div_i32(chunk_z - 8i32, TRIAL_CHAMBERS_SPACING)
+            let tcz1: i32 = floor_div_i32(chunk_z + 8i32, TRIAL_CHAMBERS_SPACING)
+            let gx: i32 = tcx0
+            while gx <= tcx1 {
+                let gz: i32 = tcz0
+                while gz <= tcz1 {
+                    let (acx, acz) = potential_structure_chunk(seed, gx, gz, TRIAL_CHAMBERS_SPACING, TRIAL_CHAMBERS_SEPARATION, TRIAL_CHAMBERS_SALT)
+                    if abs_i32(acx - chunk_x) <= 8i32 && abs_i32(acz - chunk_z) <= 8i32 {
+                        let awx: i32 = acx * 16i32 + 8i32
+                        let awz: i32 = acz * 16i32 + 8i32
+                        let pt = sample_climate(router, awx, -24i32, awz)
+                        let sb: u8 = classify_biome(pt)
+                        if classify_biome_3d(pt, -24i32, sb) != BIOME_DEEP_DARK {
+                            let h: u64 = pos_hash_10(seed, awx, -24i32, awz)
+                            let ay: i32 = -40i32 + (h % 21u64).to_i32()
+                            assemble_trial_chamber_jigsaw(lib, seed, awx, ay, awz, mut scratch.jigsaw)
+                            let n_p: u64 = scratch.jigsaw.pieces.len()
+                            for pi in 0u64..n_p {
+                                let p = scratch.jigsaw.pieces[pi]
+                                if p.max_x >= base_wx && p.min_x < base_wx + 16i32 && p.max_z >= base_wz && p.min_z < base_wz + 16i32 {
+                                    let tmpl = lib.templates[p.template_idx.to_u64()]
+                                    stamp_structure_template_clipped(tmpl, seed, p.ox, p.oy, p.oz, p.rot, p.mir, p.terrain_matching, p.proc_kind, CHUNK_MIN_Y, CHUNK_MAX_Y, base_wx, base_wz, mut scratch)
+                                }
+                            }
+                        }
+                    }
+                    gz += 1i32
+                }
+                gx += 1i32
+            }
+
+            // 2. Villages (all 5 Vanilla biome types; reach = 6 chunks)
+            let vx0: i32 = floor_div_i32(chunk_x - 6i32, VILLAGE_SPACING)
+            let vx1: i32 = floor_div_i32(chunk_x + 6i32, VILLAGE_SPACING)
+            let vz0: i32 = floor_div_i32(chunk_z - 6i32, VILLAGE_SPACING)
+            let vz1: i32 = floor_div_i32(chunk_z + 6i32, VILLAGE_SPACING)
+            gx = vx0
+            while gx <= vx1 {
+                let gz: i32 = vz0
+                while gz <= vz1 {
+                    let (acx, acz) = potential_structure_chunk(seed, gx, gz, VILLAGE_SPACING, VILLAGE_SEPARATION, VILLAGE_SALT)
+                    if abs_i32(acx - chunk_x) <= 6i32 && abs_i32(acz - chunk_z) <= 6i32 {
+                        let awx: i32 = acx * 16i32 + 8i32
+                        let awz: i32 = acz * 16i32 + 8i32
+                        let (ay, b) = structure_anchor_surface(router, awx, awz)
+                        let vpidx: i32 = village_start_pool_idx_for_biome(lib, b)
+                        if vpidx >= 0i32 {
+                            assemble_village_jigsaw(lib, seed, awx, ay, awz, vpidx, mut scratch.jigsaw)
+                            let n_p: u64 = scratch.jigsaw.pieces.len()
+                            for pi in 0u64..n_p {
+                                let p = scratch.jigsaw.pieces[pi]
+                                if p.max_x >= base_wx && p.min_x < base_wx + 16i32 && p.max_z >= base_wz && p.min_z < base_wz + 16i32 {
+                                    let tmpl = lib.templates[p.template_idx.to_u64()]
+                                    stamp_structure_template_clipped(tmpl, seed, p.ox, p.oy, p.oz, p.rot, p.mir, p.terrain_matching, p.proc_kind, CHUNK_MIN_Y, CHUNK_MAX_Y, base_wx, base_wz, mut scratch)
+                                }
+                            }
+                        }
+                    }
+                    gz += 1i32
+                }
+                gx += 1i32
+            }
+
+            // 3. Ruined Portals (real `.nbt`; reach = 2 chunks)
+            let px0: i32 = floor_div_i32(chunk_x - 2i32, RUINED_PORTAL_SPACING)
+            let px1: i32 = floor_div_i32(chunk_x + 2i32, RUINED_PORTAL_SPACING)
+            let pz0: i32 = floor_div_i32(chunk_z - 2i32, RUINED_PORTAL_SPACING)
+            let pz1: i32 = floor_div_i32(chunk_z + 2i32, RUINED_PORTAL_SPACING)
+            gx = px0
+            while gx <= px1 {
+                let gz: i32 = pz0
+                while gz <= pz1 {
+                    let (acx, acz) = potential_structure_chunk(seed, gx, gz, RUINED_PORTAL_SPACING, RUINED_PORTAL_SEPARATION, RUINED_PORTAL_SALT)
+                    if abs_i32(acx - chunk_x) <= 2i32 && abs_i32(acz - chunk_z) <= 2i32 {
+                        let awx: i32 = acx * 16i32 + 8i32
+                        let awz: i32 = acz * 16i32 + 8i32
+                        let (ay, b) = structure_anchor_surface(router, awx, awz)
+                        if !is_ocean_biome(b) {
+                            assemble_ruined_portal_nbt(lib, seed, awx, ay, awz, mut scratch.jigsaw)
+                            let n_p: u64 = scratch.jigsaw.pieces.len()
+                            for pi in 0u64..n_p {
+                                let p = scratch.jigsaw.pieces[pi]
+                                if p.max_x >= base_wx && p.min_x < base_wx + 16i32 && p.max_z >= base_wz && p.min_z < base_wz + 16i32 {
+                                    let tmpl = lib.templates[p.template_idx.to_u64()]
+                                    stamp_structure_template_clipped(tmpl, seed, p.ox, p.oy, p.oz, p.rot, p.mir, p.terrain_matching, p.proc_kind, CHUNK_MIN_Y, CHUNK_MAX_Y, base_wx, base_wz, mut scratch)
+                                }
+                            }
+                        }
+                    }
+                    gz += 1i32
+                }
+                gx += 1i32
+            }
+
+            // 4. Pillager Outposts (real Jigsaw; reach = 5 chunks)
+            let ox0: i32 = floor_div_i32(chunk_x - 5i32, PILLAGER_OUTPOST_SPACING)
+            let ox1: i32 = floor_div_i32(chunk_x + 5i32, PILLAGER_OUTPOST_SPACING)
+            let oz0: i32 = floor_div_i32(chunk_z - 5i32, PILLAGER_OUTPOST_SPACING)
+            let oz1: i32 = floor_div_i32(chunk_z + 5i32, PILLAGER_OUTPOST_SPACING)
+            gx = ox0
+            while gx <= ox1 {
+                let gz: i32 = oz0
+                while gz <= oz1 {
+                    let (acx, acz) = potential_structure_chunk(seed, gx, gz, PILLAGER_OUTPOST_SPACING, PILLAGER_OUTPOST_SEPARATION, PILLAGER_OUTPOST_SALT)
+                    if abs_i32(acx - chunk_x) <= 5i32 && abs_i32(acz - chunk_z) <= 5i32 {
+                        let awx: i32 = acx * 16i32 + 8i32
+                        let awz: i32 = acz * 16i32 + 8i32
+                        let (ay, b) = structure_anchor_surface(router, awx, awz)
+                        if b == BIOME_PLAINS || b == BIOME_DESERT || b == BIOME_SAVANNA || b == BIOME_TAIGA || b == BIOME_SNOWY_PLAINS || b == BIOME_SNOWY_TAIGA || b == BIOME_MEADOW || b == BIOME_CHERRY_GROVE || b == BIOME_GROVE || b == BIOME_SUNFLOWER_PLAINS || b == BIOME_SAVANNA_PLATEAU {
+                            assemble_pillager_outpost_jigsaw(lib, seed, awx, ay, awz, mut scratch.jigsaw)
+                            let n_p: u64 = scratch.jigsaw.pieces.len()
+                            for pi in 0u64..n_p {
+                                let p = scratch.jigsaw.pieces[pi]
+                                if p.max_x >= base_wx && p.min_x < base_wx + 16i32 && p.max_z >= base_wz && p.min_z < base_wz + 16i32 {
+                                    let tmpl = lib.templates[p.template_idx.to_u64()]
+                                    stamp_structure_template_clipped(tmpl, seed, p.ox, p.oy, p.oz, p.rot, p.mir, p.terrain_matching, p.proc_kind, CHUNK_MIN_Y, CHUNK_MAX_Y, base_wx, base_wz, mut scratch)
+                                }
+                            }
+                        }
+                    }
+                    gz += 1i32
+                }
+                gx += 1i32
+            }
+
+            // 5. Igloos (real `.nbt`; reach = 2 chunks)
+            let igx0: i32 = floor_div_i32(chunk_x - 2i32, IGLOO_SPACING)
+            let igx1: i32 = floor_div_i32(chunk_x + 2i32, IGLOO_SPACING)
+            let igz0: i32 = floor_div_i32(chunk_z - 2i32, IGLOO_SPACING)
+            let igz1: i32 = floor_div_i32(chunk_z + 2i32, IGLOO_SPACING)
+            gx = igx0
+            while gx <= igx1 {
+                let gz: i32 = igz0
+                while gz <= igz1 {
+                    let (acx, acz) = potential_structure_chunk(seed, gx, gz, IGLOO_SPACING, IGLOO_SEPARATION, IGLOO_SALT)
+                    if abs_i32(acx - chunk_x) <= 2i32 && abs_i32(acz - chunk_z) <= 2i32 {
+                        let awx: i32 = acx * 16i32 + 8i32
+                        let awz: i32 = acz * 16i32 + 8i32
+                        let (ay, b) = structure_anchor_surface(router, awx, awz)
+                        if b == BIOME_SNOWY_PLAINS || b == BIOME_SNOWY_TAIGA || b == BIOME_SNOWY_SLOPES {
+                            assemble_igloo_nbt(lib, seed, awx, ay, awz, mut scratch.jigsaw)
+                            let n_p: u64 = scratch.jigsaw.pieces.len()
+                            for pi in 0u64..n_p {
+                                let p = scratch.jigsaw.pieces[pi]
+                                if p.max_x >= base_wx && p.min_x < base_wx + 16i32 && p.max_z >= base_wz && p.min_z < base_wz + 16i32 {
+                                    let tmpl = lib.templates[p.template_idx.to_u64()]
+                                    stamp_structure_template_clipped(tmpl, seed, p.ox, p.oy, p.oz, p.rot, p.mir, p.terrain_matching, p.proc_kind, CHUNK_MIN_Y, CHUNK_MAX_Y, base_wx, base_wz, mut scratch)
+                                }
+                            }
+                        }
+                    }
+                    gz += 1i32
+                }
+                gx += 1i32
+            }
+
+            // 6. Ancient Cities (real Jigsaw; reach = 8 chunks)
+            let acx0: i32 = floor_div_i32(chunk_x - 8i32, ANCIENT_CITY_SPACING)
+            let acx1: i32 = floor_div_i32(chunk_x + 8i32, ANCIENT_CITY_SPACING)
+            let acz0: i32 = floor_div_i32(chunk_z - 8i32, ANCIENT_CITY_SPACING)
+            let acz1: i32 = floor_div_i32(chunk_z + 8i32, ANCIENT_CITY_SPACING)
+            gx = acx0
+            while gx <= acx1 {
+                let gz: i32 = acz0
+                while gz <= acz1 {
+                    let (acx, acz) = potential_structure_chunk(seed, gx, gz, ANCIENT_CITY_SPACING, ANCIENT_CITY_SEPARATION, ANCIENT_CITY_SALT)
+                    if abs_i32(acx - chunk_x) <= 8i32 && abs_i32(acz - chunk_z) <= 8i32 {
+                        let awx: i32 = acx * 16i32 + 8i32
+                        let awz: i32 = acz * 16i32 + 8i32
+                        let pt = sample_climate(router, awx, -51i32, awz)
+                        let sb: u8 = classify_biome(pt)
+                        if classify_biome_3d(pt, -51i32, sb) == BIOME_DEEP_DARK {
+                            assemble_ancient_city_jigsaw(lib, seed, awx, awz, mut scratch.jigsaw)
+                            let n_p: u64 = scratch.jigsaw.pieces.len()
+                            for pi in 0u64..n_p {
+                                let p = scratch.jigsaw.pieces[pi]
+                                if p.max_x >= base_wx && p.min_x < base_wx + 16i32 && p.max_z >= base_wz && p.min_z < base_wz + 16i32 {
+                                    let tmpl = lib.templates[p.template_idx.to_u64()]
+                                    stamp_structure_template_clipped(tmpl, seed, p.ox, p.oy, p.oz, p.rot, p.mir, p.terrain_matching, p.proc_kind, CHUNK_MIN_Y, CHUNK_MAX_Y, base_wx, base_wz, mut scratch)
+                                }
+                            }
+                        }
+                    }
+                    gz += 1i32
+                }
+                gx += 1i32
+            }
         }
-        gx += 1i32
     }
 
-    // 2. Ruined Portals (`reach = 1` chunk around anchor; spawns on any non-ocean land).
-    let px0: i32 = floor_div_i32(chunk_x - 1i32, RUINED_PORTAL_SPACING)
-    let px1: i32 = floor_div_i32(chunk_x + 1i32, RUINED_PORTAL_SPACING)
-    let pz0: i32 = floor_div_i32(chunk_z - 1i32, RUINED_PORTAL_SPACING)
-    let pz1: i32 = floor_div_i32(chunk_z + 1i32, RUINED_PORTAL_SPACING)
-    gx = px0
-    while gx <= px1 {
-        let gz: i32 = pz0
-        while gz <= pz1 {
-            let (acx, acz) = potential_structure_chunk(seed, gx, gz, RUINED_PORTAL_SPACING, RUINED_PORTAL_SEPARATION, RUINED_PORTAL_SALT)
-            if abs_i32(acx - chunk_x) <= 1i32 && abs_i32(acz - chunk_z) <= 1i32 {
-                let awx: i32 = acx * 16i32 + 8i32
-                let awz: i32 = acz * 16i32 + 8i32
-                let (ay, b) = structure_anchor_surface(router, awx, awz)
-                if !is_ocean_biome(b) {
-                    place_ruined_portal(router, mut scratch, base_wx, base_wz, awx, ay, awz)
+    // -----------------------------------------------------------------------
+    // B. Procedural Vanilla Structures (`net/minecraft/world/level/levelgen/structure/structures/DesertPyramidStructure.findGenerationPoint`,
+    //    Mineshaft, Ocean Monument, Woodland Mansion, Swamp Hut, Stronghold).
+    // -----------------------------------------------------------------------
+    let gx: i32 = 0i32
+    if !used_nbt_lib {
+        // Non-Fs path for pure `OverworldNoiseRouter.new` callers (`net/minecraft/world/level/levelgen/structure/structures/RuinedPortalStructure.findGenerationPoint`; Trial Chambers and Villages always require the real 1.21.1 JAR).
+        let px0: i32 = floor_div_i32(chunk_x - 1i32, RUINED_PORTAL_SPACING)
+        let px1: i32 = floor_div_i32(chunk_x + 1i32, RUINED_PORTAL_SPACING)
+        let pz0: i32 = floor_div_i32(chunk_z - 1i32, RUINED_PORTAL_SPACING)
+        let pz1: i32 = floor_div_i32(chunk_z + 1i32, RUINED_PORTAL_SPACING)
+        gx = px0
+        while gx <= px1 {
+            let gz: i32 = pz0
+            while gz <= pz1 {
+                let (acx, acz) = potential_structure_chunk(seed, gx, gz, RUINED_PORTAL_SPACING, RUINED_PORTAL_SEPARATION, RUINED_PORTAL_SALT)
+                if abs_i32(acx - chunk_x) <= 1i32 && abs_i32(acz - chunk_z) <= 1i32 {
+                    let awx: i32 = acx * 16i32 + 8i32
+                    let awz: i32 = acz * 16i32 + 8i32
+                    let (ay, b) = structure_anchor_surface(router, awx, awz)
+                    if !is_ocean_biome(b) {
+                        place_ruined_portal(router, mut scratch, base_wx, base_wz, awx, ay, awz)
+                    }
                 }
+                gz += 1i32
             }
-            gz += 1i32
+            gx += 1i32
         }
-        gx += 1i32
+
+        let ox0: i32 = floor_div_i32(chunk_x - 1i32, PILLAGER_OUTPOST_SPACING)
+        let ox1: i32 = floor_div_i32(chunk_x + 1i32, PILLAGER_OUTPOST_SPACING)
+        let oz0: i32 = floor_div_i32(chunk_z - 1i32, PILLAGER_OUTPOST_SPACING)
+        let oz1: i32 = floor_div_i32(chunk_z + 1i32, PILLAGER_OUTPOST_SPACING)
+        gx = ox0
+        while gx <= ox1 {
+            let gz: i32 = oz0
+            while gz <= oz1 {
+                let (acx, acz) = potential_structure_chunk(seed, gx, gz, PILLAGER_OUTPOST_SPACING, PILLAGER_OUTPOST_SEPARATION, PILLAGER_OUTPOST_SALT)
+                if abs_i32(acx - chunk_x) <= 1i32 && abs_i32(acz - chunk_z) <= 1i32 {
+                    let awx: i32 = acx * 16i32 + 8i32
+                    let awz: i32 = acz * 16i32 + 8i32
+                    let (ay, b) = structure_anchor_surface(router, awx, awz)
+                    if b == BIOME_PLAINS || b == BIOME_DESERT || b == BIOME_SAVANNA || b == BIOME_TAIGA || b == BIOME_SNOWY_PLAINS || b == BIOME_SNOWY_TAIGA || b == BIOME_MEADOW || b == BIOME_CHERRY_GROVE || b == BIOME_GROVE || b == BIOME_SUNFLOWER_PLAINS || b == BIOME_SAVANNA_PLATEAU {
+                        place_pillager_outpost(router, mut scratch, base_wx, base_wz, awx, ay, awz)
+                    }
+                }
+                gz += 1i32
+            }
+            gx += 1i32
+        }
+
+        let acx0: i32 = floor_div_i32(chunk_x - 2i32, ANCIENT_CITY_SPACING)
+        let acx1: i32 = floor_div_i32(chunk_x + 2i32, ANCIENT_CITY_SPACING)
+        let acz0: i32 = floor_div_i32(chunk_z - 2i32, ANCIENT_CITY_SPACING)
+        let acz1: i32 = floor_div_i32(chunk_z + 2i32, ANCIENT_CITY_SPACING)
+        gx = acx0
+        while gx <= acx1 {
+            let gz: i32 = acz0
+            while gz <= acz1 {
+                let (acx, acz) = potential_structure_chunk(seed, gx, gz, ANCIENT_CITY_SPACING, ANCIENT_CITY_SEPARATION, ANCIENT_CITY_SALT)
+                if abs_i32(acx - chunk_x) <= 2i32 && abs_i32(acz - chunk_z) <= 2i32 {
+                    let awx: i32 = acx * 16i32 + 8i32
+                    let awz: i32 = acz * 16i32 + 8i32
+                    let pt = sample_climate(router, awx, -51i32, awz)
+                    let sb: u8 = classify_biome(pt)
+                    if classify_biome_3d(pt, -51i32, sb) == BIOME_DEEP_DARK {
+                        place_ancient_city(router, mut scratch, base_wx, base_wz, awx, awz)
+                    }
+                }
+                gz += 1i32
+            }
+            gx += 1i32
+        }
+
+        let igx0: i32 = floor_div_i32(chunk_x - 1i32, IGLOO_SPACING)
+        let igx1: i32 = floor_div_i32(chunk_x + 1i32, IGLOO_SPACING)
+        let igz0: i32 = floor_div_i32(chunk_z - 1i32, IGLOO_SPACING)
+        let igz1: i32 = floor_div_i32(chunk_z + 1i32, IGLOO_SPACING)
+        gx = igx0
+        while gx <= igx1 {
+            let gz: i32 = igz0
+            while gz <= igz1 {
+                let (acx, acz) = potential_structure_chunk(seed, gx, gz, IGLOO_SPACING, IGLOO_SEPARATION, IGLOO_SALT)
+                if abs_i32(acx - chunk_x) <= 1i32 && abs_i32(acz - chunk_z) <= 1i32 {
+                    let awx: i32 = acx * 16i32 + 8i32
+                    let awz: i32 = acz * 16i32 + 8i32
+                    let (ay, b) = structure_anchor_surface(router, awx, awz)
+                    if b == BIOME_SNOWY_PLAINS || b == BIOME_SNOWY_TAIGA || b == BIOME_SNOWY_SLOPES {
+                        place_igloo(router, mut scratch, base_wx, base_wz, awx, ay, awz)
+                    }
+                }
+                gz += 1i32
+            }
+            gx += 1i32
+        }
     }
 
     // 3. Desert Temples (`reach = 1` chunk around anchor; spawns in Desert).
@@ -2237,29 +2467,6 @@ pub fn place_overworld_structures(
                 let (ay, b) = structure_anchor_surface(router, awx, awz)
                 if b == BIOME_DESERT {
                     place_desert_temple(router, mut scratch, base_wx, base_wz, awx, ay, awz)
-                }
-            }
-            gz += 1i32
-        }
-        gx += 1i32
-    }
-
-    // 4. Pillager Outposts (`reach = 1` chunk around anchor; Plains/Meadow/Cherry/Desert/Savanna/Taiga/Snowy/Peaks).
-    let ox0: i32 = floor_div_i32(chunk_x - 1i32, PILLAGER_OUTPOST_SPACING)
-    let ox1: i32 = floor_div_i32(chunk_x + 1i32, PILLAGER_OUTPOST_SPACING)
-    let oz0: i32 = floor_div_i32(chunk_z - 1i32, PILLAGER_OUTPOST_SPACING)
-    let oz1: i32 = floor_div_i32(chunk_z + 1i32, PILLAGER_OUTPOST_SPACING)
-    gx = ox0
-    while gx <= ox1 {
-        let gz: i32 = oz0
-        while gz <= oz1 {
-            let (acx, acz) = potential_structure_chunk(seed, gx, gz, PILLAGER_OUTPOST_SPACING, PILLAGER_OUTPOST_SEPARATION, PILLAGER_OUTPOST_SALT)
-            if abs_i32(acx - chunk_x) <= 1i32 && abs_i32(acz - chunk_z) <= 1i32 {
-                let awx: i32 = acx * 16i32 + 8i32
-                let awz: i32 = acz * 16i32 + 8i32
-                let (ay, b) = structure_anchor_surface(router, awx, awz)
-                if b == BIOME_PLAINS || b == BIOME_DESERT || b == BIOME_SAVANNA || b == BIOME_TAIGA || b == BIOME_SNOWY_PLAINS || b == BIOME_SNOWY_TAIGA || b == BIOME_MEADOW || b == BIOME_CHERRY_GROVE || b == BIOME_GROVE || b == BIOME_SUNFLOWER_PLAINS || b == BIOME_SAVANNA_PLATEAU {
-                    place_pillager_outpost(router, mut scratch, base_wx, base_wz, awx, ay, awz)
                 }
             }
             gz += 1i32
@@ -2316,56 +2523,6 @@ pub fn place_overworld_structures(
         gx += 1i32
     }
 
-    // 7. Ancient Cities (`reach = 2` chunks around anchor; Deep Dark biome at `y = -51`).
-    let acx0: i32 = floor_div_i32(chunk_x - 2i32, ANCIENT_CITY_SPACING)
-    let acx1: i32 = floor_div_i32(chunk_x + 2i32, ANCIENT_CITY_SPACING)
-    let acz0: i32 = floor_div_i32(chunk_z - 2i32, ANCIENT_CITY_SPACING)
-    let acz1: i32 = floor_div_i32(chunk_z + 2i32, ANCIENT_CITY_SPACING)
-    gx = acx0
-    while gx <= acx1 {
-        let gz: i32 = acz0
-        while gz <= acz1 {
-            let (acx, acz) = potential_structure_chunk(seed, gx, gz, ANCIENT_CITY_SPACING, ANCIENT_CITY_SEPARATION, ANCIENT_CITY_SALT)
-            if abs_i32(acx - chunk_x) <= 2i32 && abs_i32(acz - chunk_z) <= 2i32 {
-                let awx: i32 = acx * 16i32 + 8i32
-                let awz: i32 = acz * 16i32 + 8i32
-                let pt = sample_climate(router, awx, -51i32, awz)
-                let sb: u8 = classify_biome(pt)
-                if classify_biome_3d(pt, -51i32, sb) == BIOME_DEEP_DARK {
-                    place_ancient_city(router, mut scratch, base_wx, base_wz, awx, awz)
-                }
-            }
-            gz += 1i32
-        }
-        gx += 1i32
-    }
-
-    // 8. Trial Chambers (`reach = 2` chunks around anchor; underground `y = -30..-10` outside Deep Dark).
-    let tcx0: i32 = floor_div_i32(chunk_x - 2i32, TRIAL_CHAMBERS_SPACING)
-    let tcx1: i32 = floor_div_i32(chunk_x + 2i32, TRIAL_CHAMBERS_SPACING)
-    let tcz0: i32 = floor_div_i32(chunk_z - 2i32, TRIAL_CHAMBERS_SPACING)
-    let tcz1: i32 = floor_div_i32(chunk_z + 2i32, TRIAL_CHAMBERS_SPACING)
-    gx = tcx0
-    while gx <= tcx1 {
-        let gz: i32 = tcz0
-        while gz <= tcz1 {
-            let (acx, acz) = potential_structure_chunk(seed, gx, gz, TRIAL_CHAMBERS_SPACING, TRIAL_CHAMBERS_SEPARATION, TRIAL_CHAMBERS_SALT)
-            if abs_i32(acx - chunk_x) <= 2i32 && abs_i32(acz - chunk_z) <= 2i32 {
-                let awx: i32 = acx * 16i32 + 8i32
-                let awz: i32 = acz * 16i32 + 8i32
-                let pt = sample_climate(router, awx, -24i32, awz)
-                let sb: u8 = classify_biome(pt)
-                if classify_biome_3d(pt, -24i32, sb) != BIOME_DEEP_DARK {
-                    let h: u64 = pos_hash_10(seed, awx, -24i32, awz)
-                    let ay: i32 = -28i32 + (h % 4u64).to_i32()
-                    place_trial_chamber(router, mut scratch, base_wx, base_wz, awx, ay, awz)
-                }
-            }
-            gz += 1i32
-        }
-        gx += 1i32
-    }
-
     // 9. Woodland Mansions (`reach = 2` chunks around anchor; Dark Forest biomes only).
     let wmx0: i32 = floor_div_i32(chunk_x - 2i32, WOODLAND_MANSION_SPACING)
     let wmx1: i32 = floor_div_i32(chunk_x + 2i32, WOODLAND_MANSION_SPACING)
@@ -2382,29 +2539,6 @@ pub fn place_overworld_structures(
                 let (ay, b) = structure_anchor_surface(router, awx, awz)
                 if b == BIOME_DARK_FOREST {
                     place_woodland_mansion(router, mut scratch, base_wx, base_wz, awx, ay, awz)
-                }
-            }
-            gz += 1i32
-        }
-        gx += 1i32
-    }
-
-    // 10. Igloos (`reach = 1` chunk around anchor; Snowy Plains / Snowy Taiga / Snowy Slopes).
-    let igx0: i32 = floor_div_i32(chunk_x - 1i32, IGLOO_SPACING)
-    let igx1: i32 = floor_div_i32(chunk_x + 1i32, IGLOO_SPACING)
-    let igz0: i32 = floor_div_i32(chunk_z - 1i32, IGLOO_SPACING)
-    let igz1: i32 = floor_div_i32(chunk_z + 1i32, IGLOO_SPACING)
-    gx = igx0
-    while gx <= igx1 {
-        let gz: i32 = igz0
-        while gz <= igz1 {
-            let (acx, acz) = potential_structure_chunk(seed, gx, gz, IGLOO_SPACING, IGLOO_SEPARATION, IGLOO_SALT)
-            if abs_i32(acx - chunk_x) <= 1i32 && abs_i32(acz - chunk_z) <= 1i32 {
-                let awx: i32 = acx * 16i32 + 8i32
-                let awz: i32 = acz * 16i32 + 8i32
-                let (ay, b) = structure_anchor_surface(router, awx, awz)
-                if b == BIOME_SNOWY_PLAINS || b == BIOME_SNOWY_TAIGA || b == BIOME_SNOWY_SLOPES {
-                    place_igloo(router, mut scratch, base_wx, base_wz, awx, ay, awz)
                 }
             }
             gz += 1i32

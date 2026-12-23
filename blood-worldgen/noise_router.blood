@@ -1,5 +1,7 @@
 /// Bit-exact Minecraft 1.21.1 `ImprovedNoise`, `PerlinNoise`, `NormalNoise` (Double Perlin),
-/// and SIMD `std.simd.f64x4` `4x4x4` chunk noise cell interpolation (`OverworldNoiseRouter`).
+/// and SIMD `std.simd.f64x4` `4x4x4` chunk noise cell interpolation (`OverworldNoiseRouter`),
+/// porting `net/minecraft/world/level/levelgen/synth/ImprovedNoise.noise` and
+/// `net/minecraft/world/level/levelgen/NoiseChunk.fillSlice`.
 ///
 /// Matches Minecraft 1.21.1's `net.minecraft.world.level.levelgen.synth.*` algorithms and
 /// noise parameter octave definitions. All per-chunk noise evaluation and trilinear
@@ -420,6 +422,10 @@ pub struct OverworldNoiseRouter {
     pub surface: NormalNoise
     pub surface_secondary: NormalNoise
     pub badlands_pillar: NormalNoise
+    /// Real Mojang 1.21.1 `.nbt` Structure Templates & `.json` Template Pools loaded from `server-1.21.1.jar`.
+    pub structures: Option<StructureLibrary>
+    /// Pre-assembled real Jigsaw structures for fast zero-alloc parallel region generation.
+    pub preassembled: Vec<AssembledStructure>
 }
 
 priv fn named_noise(
@@ -475,7 +481,28 @@ pub fn OverworldNoiseRouter.new(world_seed: i64) -> OverworldNoiseRouter {
         surface: named_noise(factory, "minecraft:surface", -6i32, amp_surf),
         surface_secondary: named_noise(factory, "minecraft:surface_secondary", -6i32, amp_surf2),
         badlands_pillar: named_noise(factory, "minecraft:badlands_pillar", -2i32, amp_bad),
+        structures: .None,
+        preassembled: [],
     }
+}
+
+/// Builds a Minecraft 1.21.1 Overworld noise router attached to a loaded real Mojang `1.21.1` [[StructureLibrary]].
+pub fn OverworldNoiseRouter.with_structure_library(world_seed: i64, move lib: StructureLibrary) -> OverworldNoiseRouter {
+    let r = OverworldNoiseRouter.new(world_seed)
+    r.structures = .Some(move lib)
+    r
+}
+
+/// Builds a Minecraft 1.21.1 Overworld noise router loading real `.nbt` & Jigsaw templates from `jar_path`.
+pub fn OverworldNoiseRouter.new_with_jar(world_seed: i64, jar_path: str) -> OverworldNoiseRouter needs { std.sys.Fs } fails { std.sys.IoError, JarReadError } {
+    let lib = StructureLibrary.load_from_jar(jar_path)?
+    OverworldNoiseRouter.with_structure_library(world_seed, move lib)
+}
+
+/// Builds a Minecraft 1.21.1 Overworld noise router by auto-locating a real read-only `1.21.1` server JAR.
+pub fn OverworldNoiseRouter.new_with_auto_jar(world_seed: i64) -> OverworldNoiseRouter needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, JarReadError } {
+    let lib = StructureLibrary.load_auto()?
+    OverworldNoiseRouter.with_structure_library(world_seed, move lib)
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,1024 @@
+/// Pure-Blood Mojang 1.21.1 Template Pool Loader & Socket-to-Socket Jigsaw Assembler
+/// porting `net/minecraft/world/level/levelgen/structure/pools/JigsawPlacement.addPieces` and
+/// `net/minecraft/world/level/levelgen/structure/pools/JigsawPlacement$Placer.tryPlacingChildren`.
+///
+/// Loads real Vanilla `data/minecraft/worldgen/template_pool/**/*.json` and
+/// `data/minecraft/structure/**/*.nbt` directly from a read-only Mojang `1.21.1` server JAR,
+/// resolves `pool_aliases` (e.g. Trial Chambers melee/ranged/small_melee spawner bindings),
+/// and assembles multi-piece structures via authentic `minecraft:jigsaw` socket-to-socket
+/// matching (`front_dir == opposite(parent.front_dir)`, `joint == aligned` top alignment,
+/// `selection_priority` / `placement_priority` ordering, weighted pool sampling, fallback
+/// pools, interior vs exterior AABB collision rules, and `max_distance_from_center` bounds).
+///
+/// Zero hand-coded knockoff rooms. Deterministic across Linux and Windows.
+namespace worldgen
+
+pub const JIGSAW_MAX_PIECES: u64 = 384u64
+pub const JIGSAW_MAX_QUEUE: u64 = 768u64
+
+/// One weighted entry inside a Vanilla `template_pool/*.json`.
+@derive(Eq, Show)
+pub struct PoolElement {
+    pub location: str
+    pub weight: u32
+    pub terrain_matching: bool
+    pub proc_kind: u8
+    pub is_empty: bool
+    /// Pre-resolved index into `StructureLibrary.templates` (`-1` if empty or unloaded).
+    pub template_idx: i32
+}
+
+/// One parsed Vanilla `data/minecraft/worldgen/template_pool/**/*.json`.
+pub struct TemplatePool {
+    pub id: str
+    pub fallback: str
+    /// Pre-resolved index into `StructureLibrary.pools` (`-1` if `"minecraft:empty"` or unloaded).
+    pub fallback_pool_idx: i32
+    pub elements: Vec<PoolElement>
+    pub total_weight: u32
+}
+
+/// One placed piece output by [[assemble_jigsaw_into]] (pure `Copy`, stack/flat-buffer friendly!).
+@derive(Copy, Eq, Show)
+pub struct PlacedJigsawPiece {
+    pub template_idx: u32
+    pub ox: i32
+    pub oy: i32
+    pub oz: i32
+    pub min_x: i32
+    pub min_y: i32
+    pub min_z: i32
+    pub max_x: i32
+    pub max_y: i32
+    pub max_z: i32
+    pub rot: StructureRotation
+    pub mir: StructureMirror
+    pub terrain_matching: bool
+    pub proc_kind: u8
+    pub is_interior: bool
+    pub parent_piece_idx: i32
+    pub depth: u32
+}
+
+/// One pending open jigsaw socket in the BFS assembly queue (pure `Copy`, zero heap allocs).
+@derive(Copy, Eq, Show)
+priv struct OpenJigsawSocket {
+    priv piece_idx: u32
+    priv jigsaw_idx: u32
+    priv world_x: i32
+    priv world_y: i32
+    priv world_z: i32
+    priv front_dir: u8
+    priv top_dir: u8
+    priv depth: u32
+    priv placement_priority: i32
+    priv selection_priority: i32
+}
+
+/// Deterministic Trial Chambers pool-alias binding chosen once per Trial Chamber anchor.
+@derive(Copy, Eq, Show)
+pub struct TrialSpawnerAliases {
+    pub ranged_kind: u8      // 0=skeleton, 1=stray, 2=poison_skeleton
+    pub melee_kind: u8       // 0=zombie, 1=husk, 2=spider
+    pub small_melee_kind: u8 // 0=slime, 1=cave_spider, 2=silverfish, 3=baby_zombie
+}
+
+/// Pre-allocated scratch buffers for zero-alloc Jigsaw assembly inside `ChunkScratch`.
+pub struct JigsawScratch {
+    pub pieces: Vec<PlacedJigsawPiece>
+    priv queue: Vec<OpenJigsawSocket>
+    priv cand_order: Vec<u32>
+}
+
+pub fn JigsawScratch.new() -> JigsawScratch {
+    JigsawScratch {
+        pieces: Vec.with_capacity<PlacedJigsawPiece>(JIGSAW_MAX_PIECES),
+        queue: Vec.with_capacity<OpenJigsawSocket>(JIGSAW_MAX_QUEUE),
+        cand_order: Vec.with_capacity<u32>(64u64),
+    }
+}
+
+/// One pre-assembled multi-chunk structure cached for fast zero-alloc chunk stamping.
+pub struct AssembledStructure {
+    pub min_x: i32
+    pub min_z: i32
+    pub max_x: i32
+    pub max_z: i32
+    pub pieces: Vec<PlacedJigsawPiece>
+}
+
+/// Immutable library of real Mojang 1.21.1 `.nbt` Structure Templates & `.json` Template Pools
+/// loaded directly from a read-only `1.21.1` server JAR.
+/// All hot-path pool/template IDs are pre-resolved to `i32` indices at load time for zero-alloc assembly.
+pub struct StructureLibrary {
+    pub jar_path: str
+    pub templates: Vec<StructureTemplate>
+    pub template_index: Map<str, u32>
+    pub pools: Vec<TemplatePool>
+    pub pool_index: Map<str, u32>
+    pub trial_ranged_pools: [i32; 3]
+    pub trial_slow_ranged_pools: [i32; 3]
+    pub trial_melee_pools: [i32; 3]
+    pub trial_small_melee_pools: [i32; 4]
+    pub pool_trial_chambers: i32
+    pub pool_village_plains: i32
+    pub pool_village_desert: i32
+    pub pool_village_savanna: i32
+    pub pool_village_taiga: i32
+    pub pool_village_snowy: i32
+    pub pool_pillager_outpost: i32
+    pub pool_ancient_city: i32
+    pub tmpl_igloo_top: i32
+    pub tmpl_igloo_middle: i32
+    pub tmpl_igloo_bottom: i32
+    pub tmpls_ruined_portal: [i32; 13]
+}
+
+// ---------------------------------------------------------------------------
+// JSON Template Pool Parser & Jar Loader
+// ---------------------------------------------------------------------------
+
+priv fn proc_kind_from_name(s: str) -> u8 {
+    if s == "minecraft:trial_chambers_copper_bulb_degradation" {
+        TEMPLATE_PROC_TRIAL_COPPER_BULB
+    } else if s == "minecraft:mossify_10_percent" {
+        TEMPLATE_PROC_MOSSIFY_10
+    } else if s == "minecraft:mossify_20_percent" {
+        TEMPLATE_PROC_MOSSIFY_20
+    } else if s == "minecraft:street_plains" {
+        TEMPLATE_PROC_STREET_PLAINS
+    } else {
+        TEMPLATE_PROC_NONE
+    }
+}
+
+priv fn parse_template_pool_json(pool_id: str, raw: [u8]) -> TemplatePool {
+    let fallback: str = "minecraft:empty"
+    let elements: Vec<PoolElement> = []
+    let total_weight: u32 = 0u32
+
+    let root = std.json.Cursor.new(raw)
+    let fb_res = try root.opt_str("fallback")
+    if fb_res is .Ok(.Some(fb)) {
+        fallback = fb
+    }
+
+    let elems_res = try root.opt_field("elements")
+    if elems_res is .Ok(.Some(elems_cur)) {
+        let cur = elems_cur
+        loop {
+            let next_res = try cur.next_elem()
+            let .Ok(.Some(item)) = next_res else { break }
+            let w_res = try item.u64_or("weight", 1u64)
+            let weight: u32 = match w_res {
+                .Ok(w) => if w == 0u64 { 1u32 } else { w.to_u32() },
+                .Err(_) => 1u32,
+            }
+            let el_res = try item.opt_field("element")
+            if el_res is .Ok(.Some(el)) {
+                let et_res = try el.str_or("element_type", "")
+                let etype: str = match et_res {
+                    .Ok(s) => s,
+                    .Err(_) => "",
+                }
+                if etype == "minecraft:empty_pool_element" {
+                    elements.push(PoolElement {
+                        location: "",
+                        weight,
+                        terrain_matching: false,
+                        proc_kind: TEMPLATE_PROC_NONE,
+                        is_empty: true,
+                        template_idx: -1i32,
+                    })
+                    total_weight += weight
+                } else if etype == "minecraft:single_pool_element" || etype == "minecraft:legacy_single_pool_element" {
+                    let loc_res = try el.str_or("location", "")
+                    let loc: str = match loc_res {
+                        .Ok(s) => s,
+                        .Err(_) => "",
+                    }
+                    let proj_res = try el.str_or("projection", "rigid")
+                    let proj: str = match proj_res {
+                        .Ok(s) => s,
+                        .Err(_) => "rigid",
+                    }
+                    let proc_res = try el.opt_str("processors")
+                    let proc_name: str = match proc_res {
+                        .Ok(.Some(pn)) => pn,
+                        _ => "",
+                    }
+                    if !loc.is_empty() {
+                        elements.push(PoolElement {
+                            location: loc,
+                            weight,
+                            terrain_matching: proj == "terrain_matching",
+                            proc_kind: proc_kind_from_name(proc_name),
+                            is_empty: false,
+                            template_idx: -1i32,
+                        })
+                        total_weight += weight
+                    }
+                } else if etype == "minecraft:list_pool_element" {
+                    // Vanilla list_pool_element (e.g. `pillager_outpost/towers` -> `watchtower` + overlay):
+                    // take the primary single element from `elements[0]` so Jigsaw sockets align identically!
+                    let sub_res = try el.opt_field("elements")
+                    if sub_res is .Ok(.Some(sub_cur)) {
+                        let scur = sub_cur
+                        let first_res = try scur.next_elem()
+                        if first_res is .Ok(.Some(sub_el)) {
+                            let loc_res = try sub_el.str_or("location", "")
+                            let loc: str = match loc_res { .Ok(s) => s, .Err(_) => "" }
+                            let proj_res = try sub_el.str_or("projection", "rigid")
+                            let proj: str = match proj_res { .Ok(s) => s, .Err(_) => "rigid" }
+                            let proc_res = try sub_el.opt_str("processors")
+                            let proc_name: str = match proc_res { .Ok(.Some(pn)) => pn, _ => "" }
+                            if !loc.is_empty() {
+                                elements.push(PoolElement {
+                                    location: loc,
+                                    weight,
+                                    terrain_matching: proj == "terrain_matching",
+                                    proc_kind: proc_kind_from_name(proc_name),
+                                    is_empty: false,
+                                    template_idx: -1i32,
+                                })
+                                total_weight += weight
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    TemplatePool {
+        id: pool_id.clone(),
+        fallback,
+        fallback_pool_idx: -1i32,
+        elements: move elements,
+        total_weight,
+    }
+}
+
+priv fn should_load_structure_entry(name: str) -> bool {
+    if !name.starts_with("data/minecraft/structure/") || !name.ends_with(".nbt") {
+        return false
+    }
+    // Load Trial Chambers, Villages (all 5 biome types + common, skip zombie variants to save RAM/init time),
+    // Igloos, Ruined Portals, Ancient Cities, Pillager Outposts, and End Cities!
+    if name.starts_with("data/minecraft/structure/trial_chambers/") { return true }
+    if name.starts_with("data/minecraft/structure/village/") {
+        return !name.contains("/zombie/")
+    }
+    if name.starts_with("data/minecraft/structure/igloo/") { return true }
+    if name.starts_with("data/minecraft/structure/ruined_portal/") { return true }
+    if name.starts_with("data/minecraft/structure/pillager_outpost/") { return true }
+    if name.starts_with("data/minecraft/structure/end_city/") { return true }
+    if name.starts_with("data/minecraft/structure/ancient_city/") { return true }
+    false
+}
+
+priv fn should_load_pool_entry(name: str) -> bool {
+    if !name.starts_with("data/minecraft/worldgen/template_pool/") || !name.ends_with(".json") {
+        return false
+    }
+    if name == "data/minecraft/worldgen/template_pool/empty.json" { return true }
+    if name.starts_with("data/minecraft/worldgen/template_pool/trial_chambers/") { return true }
+    if name.starts_with("data/minecraft/worldgen/template_pool/village/") {
+        return !name.contains("/zombie/")
+    }
+    if name.starts_with("data/minecraft/worldgen/template_pool/pillager_outpost/") { return true }
+    if name.starts_with("data/minecraft/worldgen/template_pool/ancient_city/") { return true }
+    false
+}
+
+/// Loads all real Mojang 1.21.1 `.nbt` structure templates and `.json` template pools
+/// directly from the read-only `server-1.21.1.jar` (or outer Mojang bundler `server.jar`).
+pub fn StructureLibrary.load_from_jar(jar_path: str) -> StructureLibrary needs { std.sys.Fs } fails { std.sys.IoError, JarReadError } {
+    let jar = JarArchive.open_mc_1211(jar_path)?
+
+    // Sort archive names for 100% deterministic template & pool index assignment across platforms!
+    let struct_paths: Vec<str> = []
+    let pool_paths: Vec<str> = []
+    for i in 0u64..jar.names.len() {
+        let nm: str = jar.names[i]
+        if should_load_structure_entry(nm) {
+            struct_paths.push(nm.clone())
+        } else if should_load_pool_entry(nm) {
+            pool_paths.push(nm.clone())
+        }
+    }
+    struct_paths.sort()
+    pool_paths.sort()
+
+    let templates: Vec<StructureTemplate> = Vec.with_capacity<StructureTemplate>(struct_paths.len())
+    let template_index: Map<str, u32> = Map.new()
+    let sp_prefix_len: u64 = 25u64 // "data/minecraft/structure/".len()
+
+    for i in 0u64..struct_paths.len() {
+        let ep: str = struct_paths[i]
+        let short_id: str = ep[sp_prefix_len..(ep.len() - 4u64)]
+        let res_id: str = "minecraft:${short_id}"
+        let raw_nbt_res = try jar.read_entry(ep)
+        if raw_nbt_res is .Ok(raw_bytes) {
+            let parsed_res = try parse_structure_template_nbt(res_id, raw_bytes.view_of())
+            if parsed_res is .Ok(tmpl) {
+                let idx: u32 = templates.len().to_u32()
+                template_index.insert(res_id, idx)
+                templates.push(move tmpl)
+            }
+        }
+    }
+
+    let pools: Vec<TemplatePool> = Vec.with_capacity<TemplatePool>(pool_paths.len())
+    let pool_index: Map<str, u32> = Map.new()
+    let pp_prefix_len: u64 = 38u64 // "data/minecraft/worldgen/template_pool/".len()
+
+    for i in 0u64..pool_paths.len() {
+        let ep: str = pool_paths[i]
+        let short_id: str = ep[pp_prefix_len..(ep.len() - 5u64)]
+        let res_id: str = "minecraft:${short_id}"
+        let raw_json_res = try jar.read_entry(ep)
+        if raw_json_res is .Ok(raw_bytes) {
+            let pool = parse_template_pool_json(res_id, raw_bytes.view_of())
+            // Pre-resolve every element's `template_idx` for O(1) zero-alloc Jigsaw assembly!
+            for ei in 0u64..pool.elements.len() {
+                if !pool.elements[ei].is_empty {
+                    if template_index.lookup(pool.elements[ei].location) is .Some(tidx) {
+                        pool.elements[ei].template_idx = tidx.to_i32()
+                    }
+                }
+            }
+            let pidx: u32 = pools.len().to_u32()
+            pool_index.insert(res_id, pidx)
+            pools.push(move pool)
+        }
+    }
+
+    // Pre-resolve every pool's `net/minecraft/world/level/levelgen/structure/pools/StructureTemplatePool.getFallback`
+    // index & every template jigsaw's pool index / alias group so hot chunk generation performs ZERO string allocations or Map lookups!
+    for pi in 0u64..pools.len() {
+        let fb_id: str = pools[pi].fallback
+        if !fb_id.is_empty() && fb_id != "minecraft:empty" {
+            if pool_index.lookup(fb_id) is .Some(fb_idx) {
+                pools[pi].fallback_pool_idx = fb_idx.to_i32()
+            }
+        }
+    }
+    for ti in 0u64..templates.len() {
+        for ji in 0u64..templates[ti].jigsaws.len() {
+            let jp: str = templates[ti].jigsaws[ji].pool
+            if jp == "minecraft:trial_chambers/spawner/contents/ranged" {
+                templates[ti].jigsaws[ji].trial_alias_group = 1u8
+            } else if jp == "minecraft:trial_chambers/spawner/contents/slow_ranged" {
+                templates[ti].jigsaws[ji].trial_alias_group = 2u8
+            } else if jp == "minecraft:trial_chambers/spawner/contents/melee" {
+                templates[ti].jigsaws[ji].trial_alias_group = 3u8
+            } else if jp == "minecraft:trial_chambers/spawner/contents/small_melee" {
+                templates[ti].jigsaws[ji].trial_alias_group = 4u8
+            } else if !jp.is_empty() && jp != "minecraft:empty" {
+                if pool_index.lookup(jp) is .Some(pidx) {
+                    templates[ti].jigsaws[ji].pool_idx = pidx.to_i32()
+                }
+            }
+        }
+    }
+
+    let lib = StructureLibrary {
+        jar_path: jar_path.clone(),
+        templates: move templates,
+        template_index: move template_index,
+        pools: move pools,
+        pool_index: move pool_index,
+        trial_ranged_pools: [-1i32, -1i32, -1i32],
+        trial_slow_ranged_pools: [-1i32, -1i32, -1i32],
+        trial_melee_pools: [-1i32, -1i32, -1i32],
+        trial_small_melee_pools: [-1i32, -1i32, -1i32, -1i32],
+        pool_trial_chambers: -1i32,
+        pool_village_plains: -1i32,
+        pool_village_desert: -1i32,
+        pool_village_savanna: -1i32,
+        pool_village_taiga: -1i32,
+        pool_village_snowy: -1i32,
+        pool_pillager_outpost: -1i32,
+        pool_ancient_city: -1i32,
+        tmpl_igloo_top: -1i32,
+        tmpl_igloo_middle: -1i32,
+        tmpl_igloo_bottom: -1i32,
+        tmpls_ruined_portal: [-1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32],
+    }
+
+    lib.trial_ranged_pools = [
+        match lib.find_pool("minecraft:trial_chambers/spawner/ranged/skeleton") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_pool("minecraft:trial_chambers/spawner/ranged/stray") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_pool("minecraft:trial_chambers/spawner/ranged/poison_skeleton") { .Some(v) => v.to_i32(), .None => -1i32 },
+    ]
+    lib.trial_slow_ranged_pools = [
+        match lib.find_pool("minecraft:trial_chambers/spawner/slow_ranged/skeleton") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_pool("minecraft:trial_chambers/spawner/slow_ranged/stray") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_pool("minecraft:trial_chambers/spawner/slow_ranged/poison_skeleton") { .Some(v) => v.to_i32(), .None => -1i32 },
+    ]
+    lib.trial_melee_pools = [
+        match lib.find_pool("minecraft:trial_chambers/spawner/melee/zombie") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_pool("minecraft:trial_chambers/spawner/melee/husk") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_pool("minecraft:trial_chambers/spawner/melee/spider") { .Some(v) => v.to_i32(), .None => -1i32 },
+    ]
+    lib.trial_small_melee_pools = [
+        match lib.find_pool("minecraft:trial_chambers/spawner/small_melee/slime") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_pool("minecraft:trial_chambers/spawner/small_melee/cave_spider") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_pool("minecraft:trial_chambers/spawner/small_melee/silverfish") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_pool("minecraft:trial_chambers/spawner/small_melee/baby_zombie") { .Some(v) => v.to_i32(), .None => -1i32 },
+    ]
+    lib.pool_trial_chambers = match lib.find_pool("minecraft:trial_chambers/chamber/end") { .Some(v) => v.to_i32(), .None => -1i32 }
+    lib.pool_village_plains = match lib.find_pool("minecraft:village/plains/town_centers") { .Some(v) => v.to_i32(), .None => -1i32 }
+    lib.pool_village_desert = match lib.find_pool("minecraft:village/desert/town_centers") { .Some(v) => v.to_i32(), .None => -1i32 }
+    lib.pool_village_savanna = match lib.find_pool("minecraft:village/savanna/town_centers") { .Some(v) => v.to_i32(), .None => -1i32 }
+    lib.pool_village_taiga = match lib.find_pool("minecraft:village/taiga/town_centers") { .Some(v) => v.to_i32(), .None => -1i32 }
+    lib.pool_village_snowy = match lib.find_pool("minecraft:village/snowy/town_centers") { .Some(v) => v.to_i32(), .None => -1i32 }
+    lib.pool_pillager_outpost = match lib.find_pool("minecraft:pillager_outpost/base_plates") { .Some(v) => v.to_i32(), .None => -1i32 }
+    lib.pool_ancient_city = match lib.find_pool("minecraft:ancient_city/city_center") { .Some(v) => v.to_i32(), .None => -1i32 }
+    lib.tmpl_igloo_top = match lib.find_template("minecraft:igloo/top") { .Some(v) => v.to_i32(), .None => -1i32 }
+    lib.tmpl_igloo_middle = match lib.find_template("minecraft:igloo/middle") { .Some(v) => v.to_i32(), .None => -1i32 }
+    lib.tmpl_igloo_bottom = match lib.find_template("minecraft:igloo/bottom") { .Some(v) => v.to_i32(), .None => -1i32 }
+    lib.tmpls_ruined_portal = [
+        match lib.find_template("minecraft:ruined_portal/portal_1") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_template("minecraft:ruined_portal/portal_2") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_template("minecraft:ruined_portal/portal_3") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_template("minecraft:ruined_portal/portal_4") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_template("minecraft:ruined_portal/portal_5") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_template("minecraft:ruined_portal/portal_6") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_template("minecraft:ruined_portal/portal_7") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_template("minecraft:ruined_portal/portal_8") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_template("minecraft:ruined_portal/portal_9") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_template("minecraft:ruined_portal/portal_10") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_template("minecraft:ruined_portal/giant_portal_1") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_template("minecraft:ruined_portal/giant_portal_2") { .Some(v) => v.to_i32(), .None => -1i32 },
+        match lib.find_template("minecraft:ruined_portal/giant_portal_3") { .Some(v) => v.to_i32(), .None => -1i32 },
+    ]
+    lib
+}
+
+/// Auto-locates a real local Mojang 1.21.1 server JAR and loads its structure library.
+pub fn StructureLibrary.load_auto() -> StructureLibrary needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, JarReadError } {
+    let .Some(jar_path) = locate_mc_1211_server_jar() else {
+        fail .NotFound
+    }
+    StructureLibrary.load_from_jar(jar_path)?
+}
+
+/// Looks up a template index by `"minecraft:..."` resource ID.
+pub fn StructureLibrary.find_template(lib: StructureLibrary, id: str) -> Option<u32> {
+    lib.template_index.lookup(id)
+}
+
+/// Looks up a template pool index by `"minecraft:..."` resource ID.
+pub fn StructureLibrary.find_pool(lib: StructureLibrary, id: str) -> Option<u32> {
+    lib.pool_index.lookup(id)
+}
+
+// ---------------------------------------------------------------------------
+// Authentic Socket-to-Socket Jigsaw Assembler (Zero-Alloc via JigsawScratch)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn rotation_from_u32(v: u32) -> StructureRotation {
+    match v & 3u32 {
+        0u32 => .None,
+        1u32 => .Cw90,
+        2u32 => .Cw180,
+        _ => .Ccw90,
+    }
+}
+
+@inline(always)
+priv fn aabb_intersects(
+    ax0: i32, ay0: i32, az0: i32, ax1: i32, ay1: i32, az1: i32,
+    bx0: i32, by0: i32, bz0: i32, bx1: i32, by1: i32, bz1: i32,
+) -> bool {
+    ax0 <= bx1 && ax1 >= bx0 && ay0 <= by1 && ay1 >= by0 && az0 <= bz1 && az1 >= bz0
+}
+
+@inline(always)
+priv fn point_inside_box(
+    px: i32, py: i32, pz: i32,
+    x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32,
+) -> bool {
+    px >= x0 && px <= x1 && py >= y0 && py <= y1 && pz >= z0 && pz <= z1
+}
+
+@inline
+priv fn resolve_jigsaw_pool_idx(lib: StructureLibrary, j: TemplateJigsaw, use_trial_aliases: bool, aliases: TrialSpawnerAliases) -> i32 {
+    if use_trial_aliases && j.trial_alias_group != 0u8 {
+        match j.trial_alias_group {
+            1u8 => lib.trial_ranged_pools[aliases.ranged_kind.to_u64() % 3u64],
+            2u8 => lib.trial_slow_ranged_pools[aliases.ranged_kind.to_u64() % 3u64],
+            3u8 => lib.trial_melee_pools[aliases.melee_kind.to_u64() % 3u64],
+            4u8 => lib.trial_small_melee_pools[aliases.small_melee_kind.to_u64() % 4u64],
+            _ => -1i32,
+        }
+    } else {
+        j.pool_idx
+    }
+}
+
+/// Checks whether a candidate piece AABB collides with already-placed pieces under exact Vanilla
+/// `JigsawPlacement` interior-vs-exterior containment semantics:
+/// - If `is_interior` (socket faces into `parent_piece`): collides only with other interior
+///   children of the same parent (or if it escapes the structure's outer bounds).
+/// - If exterior: collides with any placed exterior piece!
+priv fn piece_box_fits(
+    pieces: [PlacedJigsawPiece],
+    min_x: i32, min_y: i32, min_z: i32,
+    max_x: i32, max_y: i32, max_z: i32,
+    bounds_x0: i32, bounds_y0: i32, bounds_z0: i32,
+    bounds_x1: i32, bounds_y1: i32, bounds_z1: i32,
+    is_interior: bool,
+    parent_idx: i32,
+) -> bool {
+    if min_x < bounds_x0 || max_x > bounds_x1 || min_y < bounds_y0 || max_y > bounds_y1 || min_z < bounds_z0 || max_z > bounds_z1 {
+        return false
+    }
+    if is_interior {
+        for i in 0u64..pieces.len() {
+            let p = pieces[i]
+            if p.is_interior && p.parent_piece_idx == parent_idx {
+                if aabb_intersects(min_x, min_y, min_z, max_x, max_y, max_z, p.min_x, p.min_y, p.min_z, p.max_x, p.max_y, p.max_z) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+    for i in 0u64..pieces.len() {
+        let p = pieces[i]
+        if !p.is_interior {
+            if aabb_intersects(min_x, min_y, min_z, max_x, max_y, max_z, p.min_x, p.min_y, p.min_z, p.max_x, p.max_y, p.max_z) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Enqueues every open outgoing jigsaw socket of newly placed `piece_idx` (excluding `skip_jigsaw_idx`
+/// which just connected back to its parent) in deterministic priority order.
+priv fn enqueue_piece_jigsaws(
+    tmpl: StructureTemplate,
+    piece_idx: u32,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    rot: StructureRotation,
+    mir: StructureMirror,
+    depth: u32,
+    skip_jigsaw_idx: i32,
+    mut queue: Vec<OpenJigsawSocket>,
+) {
+    let n_js: u64 = tmpl.jigsaws.len()
+    for ji in 0u64..n_js {
+        if ji.to_i32() == skip_jigsaw_idx {
+            continue
+        }
+        if queue.len() >= JIGSAW_MAX_QUEUE {
+            break
+        }
+        let j = tmpl.jigsaws[ji]
+        if j.pool_idx < 0i32 && j.trial_alias_group == 0u8 {
+            continue
+        }
+        let (rx, ry, rz) = transform_template_pos(j.x, j.y, j.z, rot, mir)
+        let fdir: u8 = transform_jigsaw_dir(j.front_dir, rot, mir)
+        let tdir: u8 = transform_jigsaw_dir(j.top_dir, rot, mir)
+        queue.push(OpenJigsawSocket {
+            piece_idx,
+            jigsaw_idx: ji.to_u32(),
+            world_x: ox + rx,
+            world_y: oy + ry,
+            world_z: oz + rz,
+            front_dir: fdir,
+            top_dir: tdir,
+            depth,
+            placement_priority: j.placement_priority,
+            selection_priority: j.selection_priority,
+        })
+    }
+}
+
+/// Deterministically shuffles indices `0..pool.elements.len()` weighted by `element.weight`
+/// into `out_order` (zero allocs once `out_order` has capacity).
+priv fn build_weighted_candidate_order(
+    pool: TemplatePool,
+    mut rng: LegacyRandomSource,
+    mut out_order: Vec<u32>,
+) {
+    out_order.clear()
+    let n: u64 = pool.elements.len()
+    if n == 0u64 { return }
+    // Expand weighted picks without replacement (capped at 48 elements).
+    let used: [bool; 64] = [
+        false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false,
+    ]
+    let limit: u64 = if n < 64u64 { n } else { 64u64 }
+    let rem_weight: u32 = 0u32
+    for i in 0u64..limit {
+        rem_weight += pool.elements[i].weight
+    }
+    for _ in 0u64..limit {
+        if rem_weight == 0u32 { break }
+        let roll: u32 = rng.next_int_bound(rem_weight)
+        let acc: u32 = 0u32
+        let picked: u64 = limit
+        for i in 0u64..limit {
+            if used[i] { continue }
+            acc += pool.elements[i].weight
+            if roll < acc {
+                picked = i
+                break
+            }
+        }
+        if picked >= limit { break }
+        used[picked] = true
+        rem_weight -= pool.elements[picked].weight
+        out_order.push(picked.to_u32())
+    }
+}
+
+/// Assembles a complete real Mojang 1.21.1 Jigsaw structure into `jscratch.pieces` starting from
+/// `start_pool_id` at `(anchor_x, anchor_y, anchor_z)` with ZERO heap allocations!
+pub fn assemble_jigsaw_into(
+    lib: StructureLibrary,
+    world_seed: i64,
+    anchor_x: i32,
+    anchor_y: i32,
+    anchor_z: i32,
+    start_pool_id: str,
+    max_depth: u32,
+    max_dist: i32,
+    min_y_limit: i32,
+    max_y_limit: i32,
+    use_trial_aliases: bool,
+    mut jscratch: JigsawScratch,
+) {
+    jscratch.pieces.clear()
+    let .Some(start_pidx) = lib.find_pool(start_pool_id) else {
+        return
+    }
+    assemble_jigsaw_pool_idx_into(
+        lib,
+        world_seed,
+        anchor_x,
+        anchor_y,
+        anchor_z,
+        start_pidx.to_i32(),
+        max_depth,
+        max_dist,
+        min_y_limit,
+        max_y_limit,
+        use_trial_aliases,
+        mut jscratch,
+    )
+}
+
+/// Zero-alloc, zero-string-lookup Jigsaw assembler keyed directly by pre-resolved `start_pidx`.
+pub fn assemble_jigsaw_pool_idx_into(
+    lib: StructureLibrary,
+    world_seed: i64,
+    anchor_x: i32,
+    anchor_y: i32,
+    anchor_z: i32,
+    start_pidx: i32,
+    max_depth: u32,
+    max_dist: i32,
+    min_y_limit: i32,
+    max_y_limit: i32,
+    use_trial_aliases: bool,
+    mut jscratch: JigsawScratch,
+) {
+    jscratch.pieces.clear()
+    jscratch.queue.clear()
+    jscratch.cand_order.clear()
+
+    if start_pidx < 0i32 || start_pidx.to_u64() >= lib.pools.len() {
+        return
+    }
+    let start_pool = lib.pools[start_pidx.to_u64()]
+    if start_pool.elements.len() == 0u64 {
+        return
+    }
+
+    let struct_seed: i64 = mth_get_seed(anchor_x, anchor_y, anchor_z) ^ world_seed ^ 0x4A49_4753_4157i64
+    let rng = LegacyRandomSource.from_seed(struct_seed)
+
+    // Choose Trial Chambers spawner pool aliases deterministically (matching `trial_chambers.json`).
+    let aliases = TrialSpawnerAliases {
+        ranged_kind: rng.next_int_bound(3u32).to_u8(),
+        melee_kind: rng.next_int_bound(3u32).to_u8(),
+        small_melee_kind: rng.next_int_bound(4u32).to_u8(),
+    }
+
+    build_weighted_candidate_order(start_pool, mut rng, mut jscratch.cand_order)
+    let start_el_idx: i32 = -1i32
+    for ci in 0u64..jscratch.cand_order.len() {
+        let el = start_pool.elements[jscratch.cand_order[ci].to_u64()]
+        if !el.is_empty && el.template_idx >= 0i32 {
+            start_el_idx = jscratch.cand_order[ci].to_i32()
+            break
+        }
+    }
+    if start_el_idx < 0i32 {
+        return
+    }
+
+    let start_el = start_pool.elements[start_el_idx.to_u64()]
+    let start_tidx: u32 = start_el.template_idx.to_u32()
+    let start_tmpl = lib.templates[start_tidx.to_u64()]
+    let start_rot: StructureRotation = rotation_from_u32(rng.next_int_bound(4u32))
+
+    // Center the start piece around `(anchor_x, anchor_y, anchor_z)` so it sits cleanly at the structure cell.
+    let (smin_x0, _, smin_z0, smax_x0, _, smax_z0) = template_world_aabb(0i32, 0i32, 0i32, start_tmpl.size_x, start_tmpl.size_y, start_tmpl.size_z, start_rot, .None)
+    let start_ox: i32 = anchor_x - (smin_x0 + smax_x0) / 2i32
+    let start_oy: i32 = anchor_y
+    let start_oz: i32 = anchor_z - (smin_z0 + smax_z0) / 2i32
+    let (min_x, min_y, min_z, max_x, max_y, max_z) = template_world_aabb(start_ox, start_oy, start_oz, start_tmpl.size_x, start_tmpl.size_y, start_tmpl.size_z, start_rot, .None)
+
+    jscratch.pieces.push(PlacedJigsawPiece {
+        template_idx: start_tidx,
+        ox: start_ox,
+        oy: start_oy,
+        oz: start_oz,
+        min_x,
+        min_y,
+        min_z,
+        max_x,
+        max_y,
+        max_z,
+        rot: start_rot,
+        mir: .None,
+        terrain_matching: start_el.terrain_matching,
+        proc_kind: start_el.proc_kind,
+        is_interior: false,
+        parent_piece_idx: -1i32,
+        depth: 0u32,
+    })
+
+    enqueue_piece_jigsaws(start_tmpl, 0u32, start_ox, start_oy, start_oz, start_rot, .None, 0u32, -1i32, mut jscratch.queue)
+
+    let bounds_x0: i32 = anchor_x - max_dist
+    let bounds_x1: i32 = anchor_x + max_dist
+    let bounds_z0: i32 = anchor_z - max_dist
+    let bounds_z1: i32 = anchor_z + max_dist
+
+    let q_head: u64 = 0u64
+    while q_head < jscratch.queue.len() && jscratch.pieces.len() < JIGSAW_MAX_PIECES {
+        // Exact Vanilla `SequencedPriorityIterator` order:
+        // highest `placement_priority` across the open queue, tie-breaking by lowest `depth`
+        // then highest `selection_priority` (so rooms/spawners/vaults place before low-priority dispensers!).
+        let best_q: u64 = q_head
+        let best_pp: i32 = jscratch.queue[q_head].placement_priority
+        let best_sp: i32 = jscratch.queue[q_head].selection_priority
+        let best_d: u32 = jscratch.queue[q_head].depth
+        let q_len: u64 = jscratch.queue.len()
+        for qi in (q_head + 1u64)..q_len {
+            let s = jscratch.queue[qi]
+            let better: bool = if s.placement_priority != best_pp {
+                s.placement_priority > best_pp
+            } else if s.depth != best_d {
+                s.depth < best_d
+            } else {
+                s.selection_priority > best_sp
+            }
+            if better {
+                best_q = qi
+                best_pp = s.placement_priority
+                best_sp = s.selection_priority
+                best_d = s.depth
+            }
+        }
+        if best_q != q_head {
+            let tmp = jscratch.queue[q_head]
+            jscratch.queue[q_head] = jscratch.queue[best_q]
+            jscratch.queue[best_q] = tmp
+        }
+
+        let sock = jscratch.queue[q_head]
+        q_head += 1u64
+
+        let parent_piece = jscratch.pieces[sock.piece_idx.to_u64()]
+        let parent_tmpl = lib.templates[parent_piece.template_idx.to_u64()]
+        let parent_j = parent_tmpl.jigsaws[sock.jigsaw_idx.to_u64()]
+
+        let (step_x, step_y, step_z) = jigsaw_dir_step(sock.front_dir)
+        let attach_x: i32 = sock.world_x + step_x
+        let attach_y: i32 = sock.world_y + step_y
+        let attach_z: i32 = sock.world_z + step_z
+
+        // Exact Vanilla interior containment inheritance:
+        // 1. If `attach_pos` is inside `parent_piece`'s AABB -> interior child of `parent_piece` (or its container!).
+        // 2. If `parent_piece` is ALREADY an interior piece inside container room `R` (e.g. Trial Chambers
+        //    `spawner/connectors/ranged` -> `spawner/ranged/skeleton` hanging below it) and `attach_pos`
+        //    still lies inside `R`'s AABB -> inherit container `R` so the spawner isn't blocked by `R`!
+        let direct_inside: bool = point_inside_box(
+            attach_x, attach_y, attach_z,
+            parent_piece.min_x, parent_piece.min_y, parent_piece.min_z,
+            parent_piece.max_x, parent_piece.max_y, parent_piece.max_z,
+        )
+        let container_idx: i32 = if parent_piece.is_interior && parent_piece.parent_piece_idx >= 0i32 {
+            let cont = jscratch.pieces[parent_piece.parent_piece_idx.to_u64()]
+            if point_inside_box(attach_x, attach_y, attach_z, cont.min_x, cont.min_y, cont.min_z, cont.max_x, cont.max_y, cont.max_z) {
+                parent_piece.parent_piece_idx
+            } else if direct_inside {
+                sock.piece_idx.to_i32()
+            } else {
+                -1i32
+            }
+        } else if direct_inside {
+            sock.piece_idx.to_i32()
+        } else {
+            -1i32
+        }
+        let is_interior: bool = container_idx >= 0i32
+
+        let primary_pidx: i32 = resolve_jigsaw_pool_idx(lib, parent_j, use_trial_aliases, aliases)
+        if primary_pidx < 0i32 {
+            continue
+        }
+        let primary_pool = lib.pools[primary_pidx.to_u64()]
+        let fallback_pidx: i32 = primary_pool.fallback_pool_idx
+
+        // Port `net/minecraft/world/level/levelgen/structure/pools/JigsawPlacement$Placer.tryPlacingChildren`:
+        // try primary pool if `sock.depth < max_depth`, else `StructureTemplatePool.getFallback()` if nothing fit.
+        let placed: bool = false
+        for pass in 0u64..2u64 {
+            if placed { break }
+            let use_pidx: i32 = if pass == 0u64 {
+                if sock.depth < max_depth { primary_pidx } else { -1i32 }
+            } else {
+                fallback_pidx
+            }
+            if use_pidx < 0i32 { continue }
+
+            let pool = lib.pools[use_pidx.to_u64()]
+            build_weighted_candidate_order(pool, mut rng, mut jscratch.cand_order)
+
+            let want_front: u8 = jigsaw_dir_opposite(sock.front_dir)
+            let is_vert: bool = sock.front_dir == JIGSAW_DIR_UP || sock.front_dir == JIGSAW_DIR_DOWN
+            let rot_start: u32 = rng.next_int_bound(4u32)
+
+            for ci in 0u64..jscratch.cand_order.len() {
+                if placed { break }
+                let el = pool.elements[jscratch.cand_order[ci].to_u64()]
+                if el.is_empty {
+                    placed = true
+                    break
+                }
+                if el.template_idx < 0i32 { continue }
+                let cand_tidx: u32 = el.template_idx.to_u32()
+                let cand_tmpl = lib.templates[cand_tidx.to_u64()]
+                if cand_tmpl.jigsaws.len() == 0u64 { continue }
+
+                // Test all 4 rotations starting from deterministic `rot_start`.
+                for roff in 0u32..4u32 {
+                    if placed { break }
+                    let cand_rot: StructureRotation = rotation_from_u32((rot_start + roff) & 3u32)
+
+                    for cji in 0u64..cand_tmpl.jigsaws.len() {
+                        let cj = cand_tmpl.jigsaws[cji]
+                        if cj.name != parent_j.target { continue }
+                        let cf: u8 = transform_jigsaw_dir(cj.front_dir, cand_rot, .None)
+                        if cf != want_front { continue }
+                        if parent_j.joint_aligned || is_vert {
+                            let ct: u8 = transform_jigsaw_dir(cj.top_dir, cand_rot, .None)
+                            if ct != sock.top_dir { continue }
+                        }
+
+                        // Compute world origin so `cj` lands EXACTLY on `(attach_x, attach_y, attach_z)`.
+                        let (cj_rx, cj_ry, cj_rz) = transform_template_pos(cj.x, cj.y, cj.z, cand_rot, .None)
+                        let child_ox: i32 = attach_x - cj_rx
+                        let child_oy: i32 = attach_y - cj_ry
+                        let child_oz: i32 = attach_z - cj_rz
+
+                        let (cmin_x, cmin_y, cmin_z, cmax_x, cmax_y, cmax_z) = template_world_aabb(
+                            child_ox, child_oy, child_oz,
+                            cand_tmpl.size_x, cand_tmpl.size_y, cand_tmpl.size_z,
+                            cand_rot, .None,
+                        )
+
+                        if piece_box_fits(
+                            jscratch.pieces.view_of(),
+                            cmin_x, cmin_y, cmin_z, cmax_x, cmax_y, cmax_z,
+                            bounds_x0, min_y_limit, bounds_z0,
+                            bounds_x1, max_y_limit, bounds_z1,
+                            is_interior,
+                            container_idx,
+                        ) {
+                            let new_pidx: u32 = jscratch.pieces.len().to_u32()
+                            jscratch.pieces.push(PlacedJigsawPiece {
+                                template_idx: cand_tidx,
+                                ox: child_ox,
+                                oy: child_oy,
+                                oz: child_oz,
+                                min_x: cmin_x,
+                                min_y: cmin_y,
+                                min_z: cmin_z,
+                                max_x: cmax_x,
+                                max_y: cmax_y,
+                                max_z: cmax_z,
+                                rot: cand_rot,
+                                mir: .None,
+                                terrain_matching: el.terrain_matching,
+                                proc_kind: el.proc_kind,
+                                is_interior,
+                                parent_piece_idx: container_idx,
+                                depth: sock.depth + 1u32,
+                            })
+                            enqueue_piece_jigsaws(
+                                cand_tmpl,
+                                new_pidx,
+                                child_ox,
+                                child_oy,
+                                child_oz,
+                                cand_rot,
+                                .None,
+                                sock.depth + 1u32,
+                                cji.to_i32(),
+                                mut jscratch.queue,
+                            )
+                            placed = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Stamps all pieces in `pieces` overlapping the current chunk (`[base_wx..base_wx+16, base_wz..base_wz+16]`)
+/// with ZERO heap allocations!
+pub fn stamp_jigsaw_pieces_clipped(
+    lib: StructureLibrary,
+    pieces: [PlacedJigsawPiece],
+    world_seed: i64,
+    min_y: i32,
+    max_y: i32,
+    base_wx: i32,
+    base_wz: i32,
+    mut scratch: ChunkScratch,
+) {
+    for i in 0u64..pieces.len() {
+        let p = pieces[i]
+        if p.max_x < base_wx || p.min_x >= base_wx + 16i32 || p.max_z < base_wz || p.min_z >= base_wz + 16i32 {
+            continue
+        }
+        let tmpl = lib.templates[p.template_idx.to_u64()]
+        stamp_structure_template_clipped(
+            tmpl,
+            world_seed,
+            p.ox,
+            p.oy,
+            p.oz,
+            p.rot,
+            p.mir,
+            p.terrain_matching,
+            p.proc_kind,
+            min_y,
+            max_y,
+            base_wx,
+            base_wz,
+            mut scratch,
+        )
+    }
+}
+
+/// Copies `jscratch.pieces` into an immutable [[AssembledStructure]] bounding box for world-level caching.
+pub fn snapshot_assembled_structure(jscratch: JigsawScratch) -> Option<AssembledStructure> {
+    if jscratch.pieces.len() == 0u64 {
+        return .None
+    }
+    let min_x: i32 = jscratch.pieces[0].min_x
+    let min_z: i32 = jscratch.pieces[0].min_z
+    let max_x: i32 = jscratch.pieces[0].max_x
+    let max_z: i32 = jscratch.pieces[0].max_z
+    let out_p: Vec<PlacedJigsawPiece> = Vec.with_capacity<PlacedJigsawPiece>(jscratch.pieces.len())
+    for i in 0u64..jscratch.pieces.len() {
+        let p = jscratch.pieces[i]
+        if p.min_x < min_x { min_x = p.min_x }
+        if p.min_z < min_z { min_z = p.min_z }
+        if p.max_x > max_x { max_x = p.max_x }
+        if p.max_z > max_z { max_z = p.max_z }
+        out_p.push(p)
+    }
+    .Some(AssembledStructure {
+        min_x,
+        min_z,
+        max_x,
+        max_z,
+        pieces: move out_p,
+    })
+}

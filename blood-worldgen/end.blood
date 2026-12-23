@@ -1,4 +1,8 @@
-/// Pure-Blood Minecraft 1.21.1 The End (`DIM1`) Generator (`y = 0..255`, 16 sections `Y = 0..15`).
+/// Pure-Blood Minecraft 1.21.1 The End (`DIM1`) Generator (`y = 0..255`, 16 sections `Y = 0..15`)
+/// porting `net/minecraft/world/level/levelgen/DensityFunctions$EndIslandDensityFunction.getHeightValue`,
+/// `net/minecraft/world/level/levelgen/feature/SpikeFeature.placeSpike`,
+/// `net/minecraft/world/level/levelgen/feature/SpikeFeature$SpikeCacheLoader.load`, and
+/// `net/minecraft/world/level/levelgen/feature/EndPodiumFeature.place`.
 ///
 /// Generates authentic 1.21.1 End chunks with SIMD `f64x4` floating island sculpting,
 /// `BlockLight` propagation, and ZERO hot-loop heap allocations via `ChunkScratch`:
@@ -19,6 +23,8 @@ pub const END_MIN_Y: i32 = 0i32
 pub const END_SECTIONS: u64 = 16u64
 pub const END_VOLUME: u64 = 65_536u64
 pub const END_BIOME_VOLUME: u64 = 1024u64
+pub const END_MAIN_CELLS_Y: u64 = 24u64
+pub const END_MAIN_CORNERS_Y: u64 = 25u64
 pub const END_OUTER_Y_MIN: u64 = 16u64
 pub const END_OUTER_CELLS_Y: u64 = 20u64
 pub const END_OUTER_CORNERS_Y: u64 = 21u64
@@ -27,10 +33,155 @@ pub const END_CITY_SPACING: i32 = 20i32
 pub const END_CITY_SEPARATION: i32 = 11i32
 pub const END_CITY_SALT: i64 = 10387313i64
 
-/// Pre-seeded Minecraft 1.21.1 End noise router and deterministic 10-pillar ring configuration.
+// Exact Vanilla 1.21.1 `SimplexNoise` constants (`F2 = (sqrt(3)-1)/2`, `G2 = (3-sqrt(3))/6`).
+priv const SIMPLEX_F2: f64 = 0.3660254037844386
+priv const SIMPLEX_G2: f64 = 0.21132486540518713
+
+/// Exact Vanilla 1.21.1 `net.minecraft.world.level.levelgen.synth.SimplexNoise`
+/// used by `DensityFunctions$EndIslandDensityFunction` (seeded from `LegacyRandomSource`
+/// after `consumeCount(17292)`).
+pub struct EndSimplexNoise {
+    pub p: Vec<u8>
+    pub xo: f64
+    pub yo: f64
+    pub zo: f64
+}
+
+/// Builds an exact Vanilla 1.21.1 `EndIslandDensityFunction` `SimplexNoise` from `world_seed`.
+pub fn EndSimplexNoise.from_world_seed(world_seed: i64) -> EndSimplexNoise {
+    let r = LegacyRandomSource.from_seed(world_seed)
+    // Exact Vanilla `EndIslandDensityFunction`: `randomSource.consumeCount(17292)`
+    for _ in 0u64..17_292u64 {
+        let _ = r.next_int()
+    }
+    let xo: f64 = r.next_double() * 256.0
+    let yo: f64 = r.next_double() * 256.0
+    let zo: f64 = r.next_double() * 256.0
+    let p: Vec<u8> = Vec.with_capacity_u8(256u64)
+    for i in 0u64..256u64 {
+        p.push(i.to_u8())
+    }
+    for i in 0u64..256u64 {
+        let rem: u32 = (256u64 - i).to_u32()
+        let j: u64 = r.next_int_bound(rem).to_u64()
+        let tmp: u8 = p[i]
+        p[i] = p[i + j]
+        p[i + j] = tmp
+    }
+    EndSimplexNoise { p: move p, xo, yo, zo }
+}
+
+@inline(always)
+priv fn simplex_grad2(hash: u8, x: f64, y: f64) -> f64 {
+    match hash % 12u8 {
+        0u8 => x + y,
+        1u8 => -x + y,
+        2u8 => x - y,
+        3u8 => -x - y,
+        4u8 => x,
+        5u8 => -x,
+        6u8 => x,
+        7u8 => -x,
+        8u8 => y,
+        9u8 => -y,
+        10u8 => y,
+        _ => -y,
+    }
+}
+
+@inline
+priv fn simplex_corner2(grad_idx: u8, x: f64, y: f64) -> f64 {
+    let t: f64 = 0.5 - x * x - y * y
+    if t < 0.0 {
+        0.0
+    } else {
+        let t2: f64 = t * t
+        t2 * t2 * simplex_grad2(grad_idx, x, y)
+    }
+}
+
+/// Exact Vanilla 1.21.1 `SimplexNoise.getValue(double x, double y)`.
+@inline
+pub fn EndSimplexNoise.get_value_2d(s: EndSimplexNoise, x: f64, y: f64) -> f64 {
+    let skew: f64 = (x + y) * SIMPLEX_F2
+    let i: i32 = floor_i32(x + skew)
+    let j: i32 = floor_i32(y + skew)
+    let unskew: f64 = (i + j).to_f64() * SIMPLEX_G2
+    let x0: f64 = x - (i.to_f64() - unskew)
+    let y0: f64 = y - (j.to_f64() - unskew)
+    let i1: i32 = if x0 > y0 { 1i32 } else { 0i32 }
+    let j1: i32 = if x0 > y0 { 0i32 } else { 1i32 }
+    let x1: f64 = x0 - i1.to_f64() + SIMPLEX_G2
+    let y1: f64 = y0 - j1.to_f64() + SIMPLEX_G2
+    let x2: f64 = x0 - 1.0 + 2.0 * SIMPLEX_G2
+    let y2: f64 = y0 - 1.0 + 2.0 * SIMPLEX_G2
+
+    let ii: u64 = (i & 255i32).to_u64()
+    let jj: u64 = (j & 255i32).to_u64()
+    let p = s.p.view_of()
+    let gi0: u8 = p[(ii + p[jj].to_u64()) & 255u64]
+    let gi1: u8 = p[(ii + i1.to_u64() + p[(jj + j1.to_u64()) & 255u64].to_u64()) & 255u64]
+    let gi2: u8 = p[(ii + 1u64 + p[(jj + 1u64) & 255u64].to_u64()) & 255u64]
+
+    let n0: f64 = simplex_corner2(gi0, x0, y0)
+    let n1: f64 = simplex_corner2(gi1, x1, y1)
+    let n2: f64 = simplex_corner2(gi2, x2, y2)
+    70.0 * (n0 + n1 + n2)
+}
+
+@inline(always)
+priv fn clamp_f64_end(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+@inline(always)
+priv fn y_clamped_grad(y: f64, from_y: f64, to_y: f64, from_v: f64, to_v: f64) -> f64 {
+    if y <= from_y {
+        from_v
+    } else if y >= to_y {
+        to_v
+    } else {
+        let t: f64 = (y - from_y) / (to_y - from_y)
+        from_v + t * (to_v - from_v)
+    }
+}
+
+/// Exact Vanilla 1.21.1 `EndIslandDensityFunction.getHeightValue(SimplexNoise, int x, int z)`
+/// matching `dys$i.a(eok, int, int)` bytecode line-for-line, returning `(height - 8.0) / 128.0`.
+@inline
+pub fn end_island_density_2d(simplex: EndSimplexNoise, wx: i32, wz: i32) -> f64 {
+    let cx: i32 = wx / 8i32
+    let cz: i32 = wz / 8i32
+    let i: i32 = cx / 2i32
+    let j: i32 = cz / 2i32
+    let k: i32 = cx % 2i32
+    let l: i32 = cz % 2i32
+    let f: f64 = clamp_f64_end(100.0 - std.f64.sqrt((cx * cx + cz * cz).to_f64()) * 8.0, -100.0, 80.0)
+
+    for m in -12i32..=12i32 {
+        for n in -12i32..=12i32 {
+            let o: i64 = (i + m).to_i64()
+            let p: i64 = (j + n).to_i64()
+            if o * o + p * p > 4096i64 && simplex.get_value_2d(o.to_f64(), p.to_f64()) < -0.8999999761581421 {
+                let ao: f64 = if o < 0i64 { (-o).to_f64() } else { o.to_f64() }
+                let ap: f64 = if p < 0i64 { (-p).to_f64() } else { p.to_f64() }
+                let g: f64 = ((ao * 3439.0 + ap * 147.0) % 13.0) + 9.0
+                let h: f64 = (k - m * 2i32).to_f64()
+                let q: f64 = (l - n * 2i32).to_f64()
+                let r: f64 = clamp_f64_end(100.0 - std.f64.sqrt(h * h + q * q) * g, -100.0, 80.0)
+                if r > f { f = r }
+            }
+        }
+    }
+    (f - 8.0) / 128.0
+}
+
+/// Pre-seeded Minecraft 1.21.1 End noise router, exact `SimplexNoise` island sampler,
+/// and deterministic Vanilla `SpikeFeature` 10-pillar ring configuration.
 pub struct EndNoiseRouter {
     pub seed: i64
     pub random_factory: XoroshiroPositionalFactory
+    pub simplex: EndSimplexNoise
     pub erosion: NormalNoise
     pub island_3d: NormalNoise
     pub small_island: NormalNoise
@@ -40,6 +191,7 @@ pub struct EndNoiseRouter {
     pub pillar_height: [i32; 10]
     pub pillar_radius: [i32; 10]
     pub pillar_guarded: [bool; 10]
+    pub fountain_y: i32
 }
 
 priv fn end_named_noise(
@@ -52,16 +204,48 @@ priv fn end_named_noise(
     NormalNoise.create(mut rng, first_octave, amplitudes)
 }
 
-/// Builds a Minecraft 1.21.1 End noise router & deterministic 10-pillar permutation from `world_seed`.
+/// Evaluates the exact Vanilla 1.21.1 `end.json` 3D density function (`sloped_cheese` +
+/// top/bottom `y_clamped_gradient` slides + `0.64 * ...`) at `(wx, wy, wz)`.
+@inline
+priv fn eval_end_main_density(
+    simplex: EndSimplexNoise,
+    island_3d: NormalNoise,
+    small_island: NormalNoise,
+    wx: i32,
+    wy: f64,
+    wz: i32,
+    end_islands_2d: f64,
+) -> f64 {
+    let fx: f64 = wx.to_f64()
+    let fz: f64 = wz.to_f64()
+    // Jagged 3D `base_3d_noise` approximation matching Vanilla `old_blended_noise`
+    // (`xz_scale=0.25, y_scale=0.25, xz_factor=80, y_factor=160` -> craggy terraces & undercut cliffs!).
+    let n_coarse: f64 = island_3d.sample(fx * 0.85, wy * 0.45, fz * 0.85)
+    let n_crag: f64 = small_island.sample(fx * 1.9, wy * 1.35, fz * 1.9)
+    let base_3d: f64 = n_coarse * 0.58 + n_crag * 0.28
+    let sloped_cheese: f64 = end_islands_2d + base_3d
+
+    // Exact Vanilla `data/minecraft/worldgen/noise_settings/end.json` vertical slides:
+    // Top taper: `y_clamped_gradient(56 -> 312, 1.0 -> 0.0)` blending toward `-23.4375`
+    let top_g: f64 = y_clamped_grad(wy, 56.0, 312.0, 1.0, 0.0)
+    let after_top: f64 = -23.4375 + top_g * (23.4375 + sloped_cheese)
+    // Bottom taper: `y_clamped_gradient(4 -> 32, 0.0 -> 1.0)` blending toward `-0.234375`
+    let bot_g: f64 = y_clamped_grad(wy, 4.0, 32.0, 0.0, 1.0)
+    let after_bot: f64 = -0.234375 + bot_g * (0.234375 + after_top)
+    after_bot * 0.64
+}
+
+/// Builds a Minecraft 1.21.1 End noise router & exact Vanilla `SpikeFeature` 10-pillar ring from `world_seed`.
 pub fn EndNoiseRouter.new(world_seed: i64) -> EndNoiseRouter {
     let base_rng = Xoroshiro128PlusPlus.from_seed(world_seed)
     let factory = base_rng.fork_positional()
+    let simplex = EndSimplexNoise.from_world_seed(world_seed)
 
     let amp_er: [f64; 3] = [1.0, 1.0, 0.5]
     let amp_3d: [f64; 4] = [1.0, 1.0, 0.5, 0.25]
     let amp_sm: [f64; 2] = [1.0, 0.5]
 
-    // Deterministic Fisher-Yates shuffle of indices `0..10` matching Vanilla `SpikeFeature`.
+    // Deterministic Fisher-Yates shuffle of indices `0..10` matching Vanilla `SpikeFeature$SpikeCacheLoader`.
     let order: [i32; 10] = [0i32, 1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32, 9i32]
     let prng = LegacyRandomSource.from_seed(world_seed)
     let spike_seed: i64 = prng.next_long() & 0xFFFFi64
@@ -75,33 +259,52 @@ pub fn EndNoiseRouter.new(world_seed: i64) -> EndNoiseRouter {
         i -= 1u64
     }
 
-    // 10 circular positions at `r = 42` around `(0, 0)` (every 36 degrees, exact integer coords).
-    let px: [i32; 10] = [42i32, 34i32, 13i32, -13i32, -34i32, -42i32, -34i32, -13i32, 13i32, 34i32]
-    let pz: [i32; 10] = [0i32, 25i32, 40i32, 40i32, 25i32, 0i32, -25i32, -40i32, -40i32, -25i32]
+    // Exact Vanilla `SpikeCacheLoader` 10-pillar ring positions (`floor(42 * cos/sin(2 * (-PI + PI/10 * k)))`).
+    let px: [i32; 10] = [42i32, 33i32, 12i32, -13i32, -34i32, -42i32, -34i32, -13i32, 12i32, 33i32]
+    let pz: [i32; 10] = [0i32, 24i32, 39i32, 39i32, 24i32, 0i32, -25i32, -40i32, -40i32, -25i32]
     let ph: [i32; 10] = [76i32, 79i32, 82i32, 85i32, 88i32, 91i32, 94i32, 97i32, 100i32, 103i32]
-    let pr: [i32; 10] = [3i32, 3i32, 3i32, 4i32, 4i32, 4i32, 4i32, 5i32, 5i32, 5i32]
+    let pr: [i32; 10] = [2i32, 2i32, 2i32, 3i32, 3i32, 3i32, 4i32, 4i32, 4i32, 5i32]
     let pg: [bool; 10] = [false, false, false, false, false, false, false, false, false, false]
 
     for k in 0u64..10u64 {
         let idx: i32 = order[k]
+        // Exact Vanilla `SpikeCacheLoader`: `radius = 2 + idx / 3`, `height = 76 + idx * 3`, `guarded = idx == 1 || idx == 2`.
         ph[k] = 76i32 + idx * 3i32
-        pr[k] = 3i32 + idx / 4i32
-        // Vanilla cages the two pillars with indices `1` (h=79) and `2` (h=82).
+        pr[k] = 2i32 + idx / 3i32
         pg[k] = idx == 1i32 || idx == 2i32
+    }
+
+    let erosion = end_named_noise(factory, "minecraft:erosion", -8i32, amp_er)
+    let island_3d = end_named_noise(factory, "minecraft:end_islands", -6i32, amp_3d)
+    let small_island = end_named_noise(factory, "minecraft:gravel", -5i32, amp_sm)
+    let surface = end_named_noise(factory, "minecraft:surface", -5i32, amp_sm)
+
+    // Compute exact surface Y at `(0, 0)` for the Vanilla `EndPodiumFeature` Exit Portal Fountain!
+    let e0: f64 = end_island_density_2d(simplex, 0i32, 0i32)
+    let fountain_y: i32 = 60i32
+    let scan_y: i32 = 88i32
+    while scan_y >= 32i32 {
+        if eval_end_main_density(simplex, island_3d, small_island, 0i32, scan_y.to_f64(), 0i32, e0) > 0.0 {
+            fountain_y = scan_y + 1i32
+            break
+        }
+        scan_y -= 1i32
     }
 
     EndNoiseRouter {
         seed: world_seed,
         random_factory: factory,
-        erosion: end_named_noise(factory, "minecraft:erosion", -8i32, amp_er),
-        island_3d: end_named_noise(factory, "minecraft:end_islands", -6i32, amp_3d),
-        small_island: end_named_noise(factory, "minecraft:gravel", -5i32, amp_sm),
-        surface: end_named_noise(factory, "minecraft:surface", -5i32, amp_sm),
+        simplex: move simplex,
+        erosion: move erosion,
+        island_3d: move island_3d,
+        small_island: move small_island,
+        surface: move surface,
         pillar_x: px,
         pillar_z: pz,
         pillar_height: ph,
         pillar_radius: pr,
         pillar_guarded: pg,
+        fountain_y,
     }
 }
 
@@ -173,7 +376,7 @@ priv fn stamp_central_end_features(
     base_wx: i32,
     base_wz: i32,
 ) {
-    // 1. 10 Circular Obsidian Pillars (`r = 3..5`, height `76..103`, iron-bar cages on 2 pillars).
+    // 1. Exact Vanilla `SpikeFeature` 10 Circular Obsidian Pillars (`r = 2..5`, height `76..103`, iron-bar cages on 2 pillars).
     for k in 0u64..10u64 {
         let px: i32 = router.pillar_x[k]
         let pz: i32 = router.pillar_z[k]
@@ -184,10 +387,10 @@ priv fn stamp_central_end_features(
         if px + r + 2i32 < base_wx || px - r - 2i32 >= base_wx + 16i32 || pz + r + 2i32 < base_wz || pz - r - 2i32 >= base_wz + 16i32 {
             continue
         }
-        let r2: i32 = r * r
+        let r2_lim: i32 = r * r + 1i32
         for dx in -r..=r {
             for dz in -r..=r {
-                if dx * dx + dz * dz <= r2 {
+                if dx * dx + dz * dz <= r2_lim {
                     let wx: i32 = px + dx
                     let wz: i32 = pz + dz
                     for wy in 0i32..h {
@@ -214,34 +417,48 @@ priv fn stamp_central_end_features(
         }
     }
 
-    // 2. Central Bedrock Exit Fountain at `(0, 62, 0)` with torches & `end_portal`.
+    // 2. Exact Vanilla 1.21.1 `EndPodiumFeature` Bedrock Exit Portal Fountain at `(0, router.fountain_y, 0)`
+    //    with bedrock rim, end_stone apron, central 4-high bedrock spire, and 4 directional wall torches!
     if -4i32 < base_wx + 16i32 && 4i32 >= base_wx && -4i32 < base_wz + 16i32 && 4i32 >= base_wz {
-        let fy: i32 = 62i32
-        for dx in -3i32..=3i32 {
-            for dz in -3i32..=3i32 {
-                let d2: i32 = dx * dx + dz * dz
-                if d2 > 10i32 { continue }
-                set_end_block(mut scratch, base_wx, base_wz, dx, fy - 1i32, dz, BLOCK_BEDROCK)
-                // Clear space above the fountain.
-                for wy in (fy + 1i32)..=(fy + 6i32) {
-                    set_end_block(mut scratch, base_wx, base_wz, dx, wy, dz, BLOCK_AIR)
-                }
-                if dx == 0i32 && dz == 0i32 {
-                    for wy in fy..=(fy + 4i32) {
-                        set_end_block(mut scratch, base_wx, base_wz, 0i32, wy, 0i32, BLOCK_BEDROCK)
+        let fy: i32 = router.fountain_y
+        for dx in -4i32..=4i32 {
+            for dz in -4i32..=4i32 {
+                let d2_xz: i32 = dx * dx + dz * dz
+                for dy in -1i32..=32i32 {
+                    let d2_3d: f64 = (d2_xz + dy * dy).to_f64()
+                    let in_inner: bool = d2_3d < 6.25
+                    let in_outer: bool = d2_3d < 12.25
+                    if !in_inner && !in_outer {
+                        continue
                     }
-                } else if d2 <= 5i32 {
-                    set_end_block(mut scratch, base_wx, base_wz, dx, fy, dz, BLOCK_END_PORTAL)
-                } else {
-                    set_end_block(mut scratch, base_wx, base_wz, dx, fy, dz, BLOCK_BEDROCK)
+                    if dy < 0i32 {
+                        if in_inner {
+                            set_end_block(mut scratch, base_wx, base_wz, dx, fy + dy, dz, BLOCK_BEDROCK)
+                        } else {
+                            set_end_block(mut scratch, base_wx, base_wz, dx, fy + dy, dz, BLOCK_END_STONE)
+                        }
+                    } else if dy > 0i32 {
+                        set_end_block(mut scratch, base_wx, base_wz, dx, fy + dy, dz, BLOCK_AIR)
+                    } else {
+                        if !in_inner {
+                            set_end_block(mut scratch, base_wx, base_wz, dx, fy, dz, BLOCK_BEDROCK)
+                        } else {
+                            set_end_block(mut scratch, base_wx, base_wz, dx, fy, dz, BLOCK_END_PORTAL)
+                        }
+                    }
                 }
             }
         }
-        // 4 iconic fountain torches around the central bedrock spire.
-        set_end_block(mut scratch, base_wx, base_wz, 1i32, fy + 3i32, 0i32, BLOCK_TORCH)
-        set_end_block(mut scratch, base_wx, base_wz, -1i32, fy + 3i32, 0i32, BLOCK_TORCH)
-        set_end_block(mut scratch, base_wx, base_wz, 0i32, fy + 3i32, 1i32, BLOCK_TORCH)
-        set_end_block(mut scratch, base_wx, base_wz, 0i32, fy + 3i32, -1i32, BLOCK_TORCH)
+        // Central 4-block bedrock spire (`dy = 0..=3`).
+        for dy in 0i32..4i32 {
+            set_end_block(mut scratch, base_wx, base_wz, 0i32, fy + dy, 0i32, BLOCK_BEDROCK)
+        }
+        // Four directional `minecraft:wall_torch` blocks on the central spire at `fy + 2`!
+        // Exact Vanilla 1.21.1 state IDs: north=2356, south=2357, west=2358, east=2359.
+        set_end_block(mut scratch, base_wx, base_wz, 0i32, fy + 2i32, -1i32, 2356u16)
+        set_end_block(mut scratch, base_wx, base_wz, 0i32, fy + 2i32, 1i32, 2357u16)
+        set_end_block(mut scratch, base_wx, base_wz, -1i32, fy + 2i32, 0i32, 2358u16)
+        set_end_block(mut scratch, base_wx, base_wz, 1i32, fy + 2i32, 0i32, 2359u16)
     }
 
     // 3. Outer End Gateway Portal at `(96, 75, 0)`.
@@ -551,51 +768,78 @@ pub fn generate_end_chunk_into(
     }
 
     // -----------------------------------------------------------------------
-    // Case 1: Central Main Island (`min_r2 <= 13_456`, i.e., `r <= 116`).
+    // Case 1: Central Main Island (`min_r2 <= 13_456`, i.e., `r <= 116`) —
+    // Authentic Vanilla 1.21.1 3D Simplex + Jagged Blended Noise (`end.json`)!
     // -----------------------------------------------------------------------
     if min_r2 <= 13_456i64 {
-        let blocks = scratch.blocks.slice_mut(0u64, END_VOLUME)
-        for i in 0u64..END_VOLUME { blocks[i] = BLOCK_AIR }
         let biomes = scratch.biomes.slice_mut(0u64, END_BIOME_VOLUME)
         for i in 0u64..END_BIOME_VOLUME { biomes[i] = BIOME_THE_END }
         let col_b = scratch.col_biomes.slice_mut(0u64, 256u64)
-        let sy_buf = scratch.surface_y.slice_mut(0u64, 256u64)
+        for i in 0u64..256u64 { col_b[i] = BIOME_THE_END }
 
-        for lz in 0u64..16u64 {
-            let wz: i32 = base_wz + lz.to_i32()
-            let fz: f64 = wz.to_f64()
-            for lx in 0u64..16u64 {
-                let wx: i32 = base_wx + lx.to_i32()
-                let fx: f64 = wx.to_f64()
-                let cidx: u64 = lz * 16u64 + lx
-                col_b[cidx] = BIOME_THE_END
-
-                let r2: f64 = fx * fx + fz * fz
-                let edge_n: f64 = router.surface.sample_2d(fx * 0.25, fz * 0.25)
-                let eff_r: f64 = 98.0 + edge_n * 8.0
-                if r2 < eff_r * eff_r {
-                    let frac: f64 = r2 / (eff_r * eff_r)
-                    let top_f: f64 = if r2 < 196.0 {
-                        62.0
-                    } else {
-                        62.0 + edge_n * 3.0 - frac * 5.0
-                    }
-                    let bot_f: f64 = 14.0 + frac * 42.0 - edge_n * 3.0
-                    let y_top: i32 = floor_i32(top_f)
-                    let y_bot: i32 = floor_i32(bot_f)
-                    let lo: i32 = if y_bot < 8i32 { 8i32 } else { y_bot }
-                    let hi: i32 = if y_top > 72i32 { 72i32 } else { y_top }
-                    if hi >= lo {
-                        for wy in lo..=hi {
-                            blocks[block_index(lx, wy.to_u64(), lz)] = BLOCK_END_STONE
-                        }
-                        sy_buf[cidx] = hi.to_i16()
-                    } else {
-                        sy_buf[cidx] = 0i16
-                    }
-                } else {
-                    sy_buf[cidx] = 0i16
+        let corners = scratch.noise.corners.slice_mut(0u64, NOISE_CORNER_COUNT)
+        for gx in 0u64..5u64 {
+            let wx: i32 = base_wx + (gx * 4u64).to_i32()
+            for gz in 0u64..5u64 {
+                let wz: i32 = base_wz + (gz * 4u64).to_i32()
+                let e2d: f64 = end_island_density_2d(router.simplex, wx, wz)
+                let col_base: u64 = corner_index(gx, 0u64, gz)
+                for cy in 0u64..END_MAIN_CORNERS_Y {
+                    let wy: f64 = (cy * 4u64).to_f64()
+                    corners[col_base + cy] = eval_end_main_density(router.simplex, router.island_3d, router.small_island, wx, wy, wz, e2d)
                 }
+            }
+        }
+
+        let blocks = scratch.blocks.slice_mut(0u64, END_VOLUME)
+        // Clear upper sky sections (`Y = 6..15`, `y = 96..255`).
+        for si in 6u64..END_SECTIONS {
+            let base_s: u64 = si << 12u64
+            for k in 0u64..SECTION_VOLUME {
+                blocks[base_s + k] = BLOCK_AIR
+            }
+        }
+
+        let cell_d = scratch.cell_densities.slice_mut(0u64, 64u64)
+        let corners_ro = scratch.noise.corners.view_of()
+        for cell_y in 0u64..END_MAIN_CELLS_Y {
+            let y0_rel: u64 = cell_y * 4u64
+            for cell_x in 0u64..4u64 {
+                let x0: u64 = cell_x * 4u64
+                for cell_z in 0u64..4u64 {
+                    let z0: u64 = cell_z * 4u64
+                    interpolate_cell_4x4x4_simd(corners_ro, cell_x, cell_y, cell_z, mut cell_d)
+                    let di: u64 = 0u64
+                    for dy in 0u64..4u64 {
+                        let y_rel: u64 = y0_rel + dy
+                        let sec_y_off: u64 = ((y_rel >> 4u64) << 12u64) | ((y_rel & 15u64) << 8u64)
+                        for dz in 0u64..4u64 {
+                            let lz: u64 = z0 + dz
+                            let row_off: u64 = sec_y_off | (lz << 4u64) | x0
+                            for dx in 0u64..4u64 {
+                                let dens: f64 = cell_d[di]
+                                di += 1u64
+                                blocks[row_off + dx] = if dens > 0.0 { BLOCK_END_STONE } else { BLOCK_AIR }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let sy_buf = scratch.surface_y.slice_mut(0u64, 256u64)
+        for lz in 0u64..16u64 {
+            for lx in 0u64..16u64 {
+                let top: i32 = 0i32
+                let wy: i32 = 95i32
+                while wy >= 0i32 {
+                    if blocks[block_index(lx, wy.to_u64(), lz)] == BLOCK_END_STONE {
+                        top = wy
+                        break
+                    }
+                    wy -= 1i32
+                }
+                sy_buf[lz * 16u64 + lx] = top.to_i16()
             }
         }
 

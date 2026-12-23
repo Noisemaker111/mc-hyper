@@ -1,5 +1,7 @@
 /// Real Minecraft 1.21.1 Palette Container Encoding, Binary NBT Encoder, and Anvil `.mca`
-/// Multi-Region World Writer & Round-Trip Verifier (100% Pure Blood, zero C FFI).
+/// Multi-Region World Writer & Round-Trip Verifier (100% Pure Blood, zero C FFI),
+/// porting `net/minecraft/world/level/chunk/storage/ChunkSerializer.write` and
+/// `net/minecraft/world/level/chunk/storage/RegionFile.write`.
 ///
 /// Outputs standard Minecraft 1.21.1 Anvil `.mca` region files (`DataVersion = 3955`,
 /// `isLightOn = 1`, `sections` with non-spanning packed `block_states` and `biomes`,
@@ -251,8 +253,7 @@ priv fn nbt_write_block_states_compound_fast(
         nbt_write_tag_hdr(TAG_LIST, "palette", mut out)
         out.push(TAG_COMPOUND)
         out.push_u32_be(1u32)
-        nbt_write_string("Name", state_id_to_block_name(first), mut out)
-        out.push(TAG_END)
+        nbt_write_block_state_palette_entry_1211(first, mut out)
         out.push(TAG_END)
         return
     }
@@ -302,8 +303,7 @@ priv fn nbt_write_block_states_compound_fast(
     out.push(TAG_COMPOUND)
     out.push_u32_be(pal_len.to_u32())
     for j in 0u64..pal_len {
-        nbt_write_string("Name", state_id_to_block_name(pack.pal_states[j]), mut out)
-        out.push(TAG_END)
+        nbt_write_block_state_palette_entry_1211(pack.pal_states[j], mut out)
     }
 
     let bpe: u8 = block_bits_per_entry(pal_len)
@@ -1144,7 +1144,7 @@ priv fn relight_and_flush_prev_row(
 /// region `r.0.0.mca`) for Overworld (`region/r.*.mca`), Nether (`DIM-1/region/r.*.mca`), or End
 /// (`DIM1/region/r.*.mca`) in parallel via `std.tasks.PoolTasks`.
 /// Produces 100% bit-identical `.mca` files (verified by `mca_blake3_hex`) regardless of `BLOOD_THREADS`.
-pub fn generate_world_mca_bounds(
+pub fn generate_world_mca_bounds_with_jar(
     seed: i64,
     min_cx: i32,
     max_cx: i32,
@@ -1152,7 +1152,8 @@ pub fn generate_world_mca_bounds(
     max_cz: i32,
     out_dir: str,
     dim: Dimension,
-) -> WorldGenReport needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, AnvilWriteError } {
+    jar_path: str,
+) -> WorldGenReport needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, AnvilWriteError } {
     let t0: u64 = std.perf.now_ns()
     let region_dir: str = dimension_region_dir(out_dir, dim)
     std.sys.Fs.make_dir_all(region_dir)?
@@ -1225,7 +1226,17 @@ pub fn generate_world_mca_bounds(
 
     match dim {
         .Overworld => {
-            let router = OverworldNoiseRouter.new(seed)
+            let router_opt: Option<OverworldNoiseRouter> = if !jar_path.is_empty() {
+                try OverworldNoiseRouter.new_with_jar(seed, jar_path)
+            } else {
+                try OverworldNoiseRouter.new_with_auto_jar(seed)
+            }
+            let router = match router_opt {
+                .Some(r) => move r,
+                .None => fail .RegionBuildFailed,
+            }
+            preassemble_overworld_structures_for_bounds(mut router, min_cx, max_cx, min_cz, max_cz)
+
             let origin_pt = sample_climate(router, 0i32, 64i32, 0i32)
             let (ty0, _, _) = evaluate_terrain_spline(origin_pt.continentalness, origin_pt.erosion, origin_pt.weirdness)
             let sy0: i32 = floor_i32(ty0) + 1i32
@@ -1339,6 +1350,18 @@ pub fn generate_world_mca_bounds(
     }
 }
 
+pub fn generate_world_mca_bounds(
+    seed: i64,
+    min_cx: i32,
+    max_cx: i32,
+    min_cz: i32,
+    max_cz: i32,
+    out_dir: str,
+    dim: Dimension,
+) -> WorldGenReport needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, AnvilWriteError } {
+    generate_world_mca_bounds_with_jar(seed, min_cx, max_cx, min_cz, max_cz, out_dir, dim, "")?
+}
+
 /// Generates a real multi-region Minecraft 1.21.1 Anvil world centered at `(center_cx, center_cz)`
 /// with chunk radius `radius` (`cx in center_cx-radius..=center_cx+radius`, `cz in center_cz-radius..=center_cz+radius`)
 /// for Overworld (`region/r.*.mca`), Nether (`DIM-1/region/r.*.mca`), or End (`DIM1/region/r.*.mca`).
@@ -1349,8 +1372,8 @@ pub fn generate_world_mca_centered(
     radius: i32,
     out_dir: str,
     dim: Dimension,
-) -> WorldGenReport needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, AnvilWriteError } {
-    generate_world_mca_bounds(seed, center_cx - radius, center_cx + radius, center_cz - radius, center_cz + radius, out_dir, dim)?
+) -> WorldGenReport needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, AnvilWriteError } {
+    generate_world_mca_bounds_with_jar(seed, center_cx - radius, center_cx + radius, center_cz - radius, center_cz + radius, out_dir, dim, "")?
 }
 
 /// Generates a real multi-region Minecraft 1.21.1 Anvil world centered at `(0, 0)` with
@@ -1360,7 +1383,7 @@ pub fn generate_world_mca_dim(
     radius: i32,
     out_dir: str,
     dim: Dimension,
-) -> WorldGenReport needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, AnvilWriteError } {
+) -> WorldGenReport needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, AnvilWriteError } {
     generate_world_mca_centered(seed, 0i32, 0i32, radius, out_dir, dim)?
 }
 
@@ -1453,38 +1476,7 @@ pub fn verify_world_mca_dim(world_dir: str, dim: Dimension) -> WorldVerifyReport
 /// Maps a `"minecraft:..."` block name from Anvil NBT `block_states.palette` directly
 /// to its Minecraft 1.21.1 light opacity (`0`, `1`, or `15`) for seam auditing.
 priv fn block_name_light_opacity(name: str) -> u8 {
-    match name {
-        "minecraft:air" | "minecraft:cave_air" | "minecraft:short_grass" | "minecraft:dandelion"
-        | "minecraft:poppy" | "minecraft:allium" | "minecraft:azure_bluet" | "minecraft:oxeye_daisy"
-        | "minecraft:cornflower" | "minecraft:sunflower" | "minecraft:pink_petals"
-        | "minecraft:dead_bush" | "minecraft:cactus" | "minecraft:lily_pad" | "minecraft:bamboo"
-        | "minecraft:torch" | "minecraft:soul_torch" | "minecraft:lantern" | "minecraft:soul_lantern"
-        | "minecraft:glass_pane" | "minecraft:magenta_stained_glass" | "minecraft:oak_fence"
-        | "minecraft:nether_brick_fence" | "minecraft:nether_wart" | "minecraft:dark_oak_fence"
-        | "minecraft:iron_bars" | "minecraft:chain" | "minecraft:wheat" | "minecraft:carrots"
-        | "minecraft:snow" | "minecraft:pointed_dripstone" | "minecraft:moss_carpet"
-        | "minecraft:azalea" | "minecraft:flowering_azalea" | "minecraft:cave_vines"
-        | "minecraft:cave_vines_plant" | "minecraft:spore_blossom" | "minecraft:big_dripleaf"
-        | "minecraft:sculk_vein" | "minecraft:sculk_sensor" | "minecraft:sculk_shrieker"
-        | "minecraft:amethyst_cluster" | "minecraft:crimson_fungus" | "minecraft:warped_fungus"
-        | "minecraft:weeping_vines" | "minecraft:twisting_vines" | "minecraft:fire"
-        | "minecraft:soul_fire" | "minecraft:stone_pressure_plate" | "minecraft:bell"
-        | "minecraft:oak_door" | "minecraft:iron_door" | "minecraft:rail" | "minecraft:chest"
-        | "minecraft:end_portal" | "minecraft:end_portal_frame" | "minecraft:end_rod"
-        | "minecraft:chorus_plant" | "minecraft:chorus_flower" | "minecraft:end_gateway"
-        | "minecraft:red_bed" | "minecraft:ladder" | "minecraft:oak_trapdoor"
-        | "minecraft:brewing_stand" | "minecraft:cauldron" | "minecraft:flower_pot"
-        | "minecraft:white_carpet" | "minecraft:gray_carpet" | "minecraft:red_carpet"
-        | "minecraft:black_carpet" | "minecraft:copper_grate" | "minecraft:waxed_copper_grate"
-        | "minecraft:waxed_oxidized_copper_grate" => 0u8,
-        "minecraft:water" | "minecraft:ice" | "minecraft:cobweb" | "minecraft:spawner"
-        | "minecraft:oak_leaves" | "minecraft:spruce_leaves" | "minecraft:birch_leaves"
-        | "minecraft:jungle_leaves" | "minecraft:acacia_leaves" | "minecraft:cherry_leaves"
-        | "minecraft:dark_oak_leaves" | "minecraft:mangrove_leaves" | "minecraft:mangrove_roots"
-        | "minecraft:seagrass" | "minecraft:kelp" | "minecraft:sea_pickle"
-        | "minecraft:powder_snow" | "minecraft:trial_spawner" | "minecraft:vault" => 1u8,
-        _ => 15u8,
-    }
+    block_name_light_opacity_1211(name)
 }
 
 priv struct BorderFacesChunk {

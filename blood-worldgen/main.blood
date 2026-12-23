@@ -1,5 +1,7 @@
-/// CLI & Throughput Benchmark Harness for `blood-worldgen`:
-/// - `gen-world --seed <n> --radius <r> --out <dir> [--dimension overworld|nether|end] [--center-cx <cx>] [--center-cz <cz>] [--verify]`
+/// CLI & Throughput Benchmark Harness for `blood-worldgen`
+/// (drives `net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator.doFill` &
+/// `net/minecraft/world/level/levelgen/structure/pools/JigsawPlacement.addPieces` ports):
+/// - `gen-world --seed <n> --radius <r> --out <dir> [--jar <path>] [--dimension overworld|nether|end] [--center-cx <cx>] [--center-cz <cz>] [--verify]`
 /// - `verify --dir <dir> [--dimension overworld|nether|end]`
 /// - `bench [--seed <n>] [--chunks <n>] [--dimension overworld|nether|end]`
 ///
@@ -127,6 +129,7 @@ priv fn run_bench(seed: i64, n_chunks: u64, dim: Dimension) -> u8 needs { std.sy
             let nbt_check: Vec<u8> = Vec.with_capacity_u8(65_536u64)
             encode_chunk_nbt_into(st_scratch, mut nbt_check)
             assert nbt_check.len() > 2048u64 && nbt_check[0] == 10u8
+            assert state_id_to_block_name(BLOCK_TRIAL_SPAWNER) == "minecraft:trial_spawner"
 
             for _ in 0u64..st_reps {
                 let a0: u64 = std.perf.heap_allocs()
@@ -383,6 +386,7 @@ pub fn main() -> u8 {
             let center_cx: i32 = 0i32
             let center_cz: i32 = 0i32
             let out_dir: str = "out_world"
+            let jar_path: str = ""
             let dim: Dimension = .Overworld
             let do_verify: bool = false
             let i: u64 = 1u64
@@ -405,6 +409,9 @@ pub fn main() -> u8 {
                 } else if args[i] == "--out" && i + 1u64 < args.len() {
                     out_dir = args[i + 1u64].clone()
                     i += 2u64
+                } else if args[i] == "--jar" && i + 1u64 < args.len() {
+                    jar_path = args[i + 1u64].clone()
+                    i += 2u64
                 } else if args[i] == "--dimension" && i + 1u64 < args.len() {
                     dim = parse_dimension(args[i + 1u64])
                     i += 2u64
@@ -417,7 +424,13 @@ pub fn main() -> u8 {
             }
 
             let threads: u64 = std.tasks.Tasks.width()
-            let rep = if size > 0i32 {
+            let rep = if !jar_path.is_empty() {
+                if size > 0i32 {
+                    generate_world_mca_bounds_with_jar(seed, center_cx, center_cx + size - 1i32, center_cz, center_cz + size - 1i32, out_dir, dim, jar_path)?
+                } else {
+                    generate_world_mca_bounds_with_jar(seed, center_cx - radius, center_cx + radius, center_cz - radius, center_cz + radius, out_dir, dim, jar_path)?
+                }
+            } else if size > 0i32 {
                 generate_world_mca_bounds(seed, center_cx, center_cx + size - 1i32, center_cz, center_cz + size - 1i32, out_dir, dim)?
             } else if center_cx == 0i32 && center_cz == 0i32 {
                 generate_world_mca_dim(seed, radius, out_dir, dim)?
